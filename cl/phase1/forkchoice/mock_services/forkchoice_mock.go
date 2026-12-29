@@ -92,6 +92,7 @@ type ForkChoiceStorageMock struct {
 	ParticipationVal map[uint64]*solid.ParticipationBitList
 
 	IsRootOptimisticVal bool
+	IsRootOptimisticFn  func(common.Hash) bool
 
 	StateAtBlockRootVal                                map[common.Hash]*state.CachingBeaconState
 	BlockRewardsVal                                    map[common.Hash]*eth2.BlockRewardsCollector
@@ -546,10 +547,6 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 		attesterSlashing,
 	)
 	return nil
-}
-
-func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
-	return f.OnAttesterSlashing(attesterSlashing, false, false)
 }
 
 func (f *ForkChoiceStorageMock) OnBlock(
@@ -1059,6 +1056,9 @@ func (f *ForkChoiceStorageMock) ProcessAttestingIndicies(
 }
 
 func (f *ForkChoiceStorageMock) IsRootOptimistic(root common.Hash) bool {
+	if f.IsRootOptimisticFn != nil {
+		return f.IsRootOptimisticFn(root)
+	}
 	return f.IsRootOptimisticVal
 }
 

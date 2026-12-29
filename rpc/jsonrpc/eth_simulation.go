@@ -256,7 +256,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 
 	// Create a simulator instance to help with input sanitisation and execution of the simulated blocks.
 	engine := api.engineForReplay(ctx, tx, chainConfig)
-	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api._blockReader, api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
+	sim := newSimulator(&req, header, chainConfig, api.dirs, engine, api._txNumReader, api.viewReader(), api.logger, api.GasCap, api.ReturnDataLimit, api.evmCallTimeout, commitmentHistory)
 	simulatedBlocks, err := sim.sanitizeSimulatedBlocks(req.BlockStateCalls)
 	if err != nil {
 		return nil, err

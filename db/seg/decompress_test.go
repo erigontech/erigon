@@ -103,6 +103,63 @@ func TestNextReportsPackedLiteral(t *testing.T) {
 	require.Equal(t, word, []byte(d._mmapHandle[literalOffset:literalOffset+literalLength]))
 }
 
+func TestNextLiteralGaps(t *testing.T) {
+	var corpus []testWord
+	var literal byte
+	for _, n := range []int{0, 1, 16, 17, 40} {
+		var word []byte
+		for range n {
+			word = append(word, literal)
+			literal++
+			word = append(word, "abcdefgh"...)
+		}
+		corpus = append(corpus, testWord{data: append(word, literal), compressed: true})
+		literal++
+	}
+	d, err := NewDecompressor(compressCorpus(t, corpus, 1))
+	require.NoError(t, err)
+	defer d.Close()
+	require.Equal(t, 1, d.DictWords())
+
+	g, s := d.MakeGetter(), d.MakeGetter()
+	buf := make([]byte, 1, 512)
+	buf[0] = 0xff
+	for _, w := range corpus {
+		got, end := g.Next(buf)
+		require.Same(t, &buf[0], &got[0])
+		require.Equal(t, append([]byte{0xff}, w.data...), got)
+		off, size := s.Skip()
+		require.Equal(t, off, end)
+		require.Len(t, w.data, size)
+	}
+	require.False(t, g.HasNext())
+}
+
+func TestNextOverlappingPatterns(t *testing.T) {
+	word := []byte("abcdefghijklmn!")
+	corpus := []testWord{{data: word, compressed: true}}
+	for range 10 {
+		corpus = append(corpus, testWord{data: word[:8], compressed: true}, testWord{data: word[6:14], compressed: true})
+	}
+	d, err := NewDecompressor(compressCorpus(t, corpus, 1))
+	require.NoError(t, err)
+	defer d.Close()
+
+	g := d.MakeGetter()
+	g.nextPosClean()
+	require.Equal(t, uint64(1), g.nextPos())
+	require.Equal(t, word[:8], g.nextPattern())
+	require.Equal(t, uint64(7), g.nextPos())
+	require.Equal(t, word[6:14], g.nextPattern())
+	require.Zero(t, g.nextPos())
+
+	g.Reset(0)
+	got, end := g.Next(nil)
+	require.Equal(t, word, got)
+	off, _ := d.MakeGetter().Skip()
+	require.Equal(t, off, end)
+}
+
 func TestDecompressSkip(t *testing.T) {
 	loremStrings := append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
 	d := prepareLoremDict(t)

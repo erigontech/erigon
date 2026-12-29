@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sync"
@@ -78,7 +79,6 @@ const (
 	maxTargetCheckpointBlockAge        = 4
 	allowedCachedStates                = 8
 	queueCacheSize                     = 128
-	gossipEnvelopeCacheSize            = 4
 	pendingELPayloadsShrinkCap         = 256 // drain releases the backing array when cap exceeds this
 	maxPendingELPayloads               = 1024
 )
@@ -190,6 +190,11 @@ type ForkChoiceStore struct {
 	// Bit set of the indices in attester slashings that passed validation. It differs from equivocatingIndicies, which
 	// also gets the indices of a slashing with no slashable validator.
 	seenAttesterSlashingIndices []byte
+	// unappliedSlashings maps the hashes of block slashings that failed the check against the justified state to the
+	// slot of the carrying block. Gossip ignores a copy while it cannot slash on the head, or while there is no head. The
+	// hash is of the SSZ encoding: the hash tree root depends on the indices limit of the fork, and one aggregate
+	// signature can fit several signer lists.
+	unappliedSlashings map[[sha256.Size]byte]uint64
 
 	forkGraph   fork_graph.ForkGraph
 	blobStorage blob_storage.BlobStorage
@@ -483,7 +488,7 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](gossipEnvelopeCacheSize)
+	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	if err != nil {
 		return nil, err
 	}
@@ -678,6 +683,13 @@ func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common
 }
 
 func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
+	finalizedSlot := f.FinalizedSlot()
+	for _, blockRoot := range f.gossipEnvelopes.Keys() {
+		held, ok := f.gossipEnvelopes.Peek(blockRoot)
+		if ok && (held.Message.Payload.SlotNumber < finalizedSlot || f.forkGraph.HasEnvelope(blockRoot)) {
+			f.gossipEnvelopes.Remove(blockRoot)
+		}
+	}
 	f.gossipEnvelopes.Add(signedEnvelope.Message.BeaconBlockRoot, signedEnvelope)
 }
 

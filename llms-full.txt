@@ -7535,7 +7535,7 @@ Performs multiple call traces on top of the same block. i.e. transaction `n` wil
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
 
-All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, so a call left with less than its intrinsic gas returns `-38013`, and a call that finds the budget used up returns `-38026`. With `--rpc.gascap=0` there is no budget.
+All calls of a request share one `--rpc.gascap` budget: each call spends the gas it used. A call that starts keeps its whole gas limit, even above the gas left in the budget, so the last call can overrun it. If the budget is used up before a call starts, the request fails with `-38026`. With `--rpc.gascap=0` there is no budget.
 
 If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 

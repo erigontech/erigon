@@ -527,7 +527,7 @@ func (api *BaseAPI) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chain
 		return nil, err
 	}
 	getHash := func(n uint64) (common.Hash, error) {
-		hash, ok, err := api._blockReader.CanonicalHash(ctx, tx, n)
+		hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, n)
 		if err == nil && !ok {
 			err = fmt.Errorf("canonical hash of block %d: %w", n, rules.ErrUnknownAncestor)
 		}
