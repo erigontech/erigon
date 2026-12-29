@@ -325,21 +325,40 @@ func TestGloasNodeOptimismAfterFuluForwardSync(t *testing.T) {
 
 	graph := newOptimisticTestGraph(store)
 	graph.blocks[parentRoot] = parent
-	root, mismatch, grandchild := common.Hash{2}, common.Hash{3}, common.Hash{4}
-	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: hash, SlotNumber: parent.Block.Slot + 1}
-	graph.addBlock(root, child).Block.ParentRoot = parentRoot
-	graph.addBlock(mismatch, &cltypes.Eth1Block{ParentHash: common.Hash{13}}).Block.ParentRoot = parentRoot
-	graph.addBlock(grandchild, &cltypes.Eth1Block{ParentHash: hash}).Block.ParentRoot = root
-	require.False(t, store.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}))
-	require.False(t, store.IsRootOptimistic(mismatch))
-	require.False(t, store.IsRootOptimistic(grandchild))
-	t.Run("PENDING", func(t *testing.T) { require.True(t, store.IsRootOptimistic(root)) })
-	empty := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}
-	t.Run("EMPTY", func(t *testing.T) { require.True(t, store.IsNodeOptimistic(empty)) })
-	store.OnHeadPayloadValidated(root, hash)
-	require.False(t, store.IsRootOptimistic(root))
-	require.False(t, store.IsNodeOptimistic(empty))
-	require.False(t, store.IsPayloadVerified(root))
+	addBlock := func(root, parentRoot, blockHash, parentHash common.Hash) *cltypes.SignedBeaconBlock {
+		slot := graph.blocks[parentRoot].Block.Slot + 1
+		block := graph.addBlock(root, &cltypes.Eth1Block{BlockHash: blockHash, ParentHash: parentHash, SlotNumber: slot})
+		block.Block.ParentRoot = parentRoot
+		bid := block.Block.Body.SignedExecutionPayloadBid.Message
+		bid.Slot, bid.ParentBlockRoot = slot, parentRoot
+		return block
+	}
+	root, mismatch, grandchild, fullParent := common.Hash{2}, common.Hash{3}, common.Hash{4}, common.Hash{5}
+	childHash := common.Hash{12}
+	child := addBlock(root, parentRoot, childHash, hash)
+	addBlock(mismatch, parentRoot, common.Hash{13}, common.Hash{0xff})
+	emptyChild := addBlock(grandchild, root, common.Hash{14}, hash)
+	fullChild := addBlock(fullParent, root, common.Hash{15}, childHash)
+	require.Equal(t, cltypes.PayloadStatusEmpty, ParentPayloadStatusFromBids(child, emptyChild.Block))
+	require.Equal(t, cltypes.PayloadStatusFull, ParentPayloadStatusFromBids(child, fullChild.Block))
+	requireOptimistic(t, store, false, mismatch, fullParent)
+	for _, r := range []common.Hash{root, grandchild} {
+		require.False(t, store.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusFull}))
+	}
+	t.Run("PENDING", func(t *testing.T) {
+		require.True(t, store.IsRootOptimistic(root))
+		require.True(t, store.IsRootOptimistic(grandchild))
+	})
+	t.Run("EMPTY", func(t *testing.T) {
+		require.True(t, store.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}))
+		require.True(t, store.IsNodeOptimistic(ForkChoiceNode{Root: grandchild, PayloadStatus: cltypes.PayloadStatusEmpty}))
+	})
+	store.OnHeadPayloadValidated(grandchild, hash)
+	for _, r := range []common.Hash{root, grandchild} {
+		require.False(t, store.IsRootOptimistic(r))
+		require.False(t, store.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusEmpty}))
+		require.False(t, store.IsPayloadVerified(r))
+	}
 }
 
 func TestValidHeadLeavesNoVerdictForPrunedBlock(t *testing.T) {

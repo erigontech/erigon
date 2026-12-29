@@ -1765,15 +1765,7 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 			if optimistic || node.PayloadStatus == cltypes.PayloadStatusFull {
 				return optimistic
 			}
-			block, ok := f.forkGraph.GetBlock(node.Root)
-			if !ok || block == nil {
-				return false
-			}
-			parentRoot := block.Block.ParentRoot
-			parent, ok := f.forkGraph.GetBlock(parentRoot)
-			return ok && parent != nil && parent.Version() < clparams.GloasVersion &&
-				hasInlinePayload(parent) && parent.Block.Body.ExecutionPayload.BlockHash == hash &&
-				f.hasUnverifiedInlinePayload(parentRoot)
+			return f.hasUnverifiedInlineAncestor(node.Root, hash)
 		}
 	}
 	if f.optimisticStore == nil || !f.optimisticStore.IsOptimistic(node.Root) {
@@ -1785,6 +1777,29 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 		}
 	}
 	return true
+}
+
+func (f *ForkChoiceStore) hasUnverifiedInlineAncestor(root, hash common.Hash) bool {
+	block, ok := f.forkGraph.GetBlock(root)
+	if !ok || block == nil || block.Block == nil {
+		return false
+	}
+	for {
+		parentRoot := block.Block.ParentRoot
+		parent, ok := f.forkGraph.GetBlock(parentRoot)
+		if !ok || parent == nil || parent.Block == nil || parent.Block.Body == nil || parent.Block.Slot >= block.Block.Slot {
+			return false
+		}
+		if parent.Version() < clparams.GloasVersion {
+			return hasInlinePayload(parent) && parent.Block.Body.ExecutionPayload.BlockHash == hash &&
+				f.hasUnverifiedInlinePayload(parentRoot)
+		}
+		bid := parent.Block.Body.GetSignedExecutionPayloadBid()
+		if bid == nil || bid.Message == nil || bid.Message.BlockHash == hash || bid.Message.ParentBlockHash != hash {
+			return false
+		}
+		block = parent
+	}
 }
 
 func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
