@@ -71,6 +71,9 @@ func TLS(tlsCACert, tlsCertFile, tlsKeyFile string) (credentials.TransportCreden
 		//nolint:gosec
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
+			if len(cs.VerifiedChains) > 0 { // ClientAuth has already verified the client certificate
+				return nil
+			}
 			intermediates := x509.NewCertPool()
 			for _, cert := range cs.PeerCertificates[1:] {
 				intermediates.AddCert(cert)
@@ -78,7 +81,7 @@ func TLS(tlsCACert, tlsCertFile, tlsKeyFile string) (credentials.TransportCreden
 			_, err := cs.PeerCertificates[0].Verify(x509.VerifyOptions{
 				Roots:         caCertPool,
 				Intermediates: intermediates,
-				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
+				KeyUsages:     []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 			})
 			return err
 		},

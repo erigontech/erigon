@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/credentials"
 )
 
 type testCA struct {
@@ -65,8 +66,8 @@ func newTestCA(t *testing.T) testCA {
 	return testCA{cert, key, writePEM(t, "ca.pem", "CERTIFICATE", der)}
 }
 
-// issueWithoutHostName makes a certificate like the ones from the rpcdaemon README.
-func (ca testCA) issueWithoutHostName(t *testing.T) (certFile, keyFile string) {
+// issueWithoutHostName without usages makes a certificate like the ones from the rpcdaemon README.
+func (ca testCA) issueWithoutHostName(t *testing.T, usages ...x509.ExtKeyUsage) (certFile, keyFile string) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -75,6 +76,7 @@ func (ca testCA) issueWithoutHostName(t *testing.T) (certFile, keyFile string) {
 		Subject:      pkix.Name{Organization: []string{"node"}},
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  usages,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
 	require.NoError(t, err)
@@ -83,39 +85,57 @@ func (ca testCA) issueWithoutHostName(t *testing.T) (certFile, keyFile string) {
 	return writePEM(t, "cert.pem", "CERTIFICATE", der), writePEM(t, "key.pem", "EC PRIVATE KEY", keyDER)
 }
 
-func TestTLSClientChecksServerCA(t *testing.T) {
+func TestTLSChecksPeerCertificate(t *testing.T) {
 	trusted, other := newTestCA(t), newTestCA(t)
-
-	handshake := func(t *testing.T, serverCA testCA) error {
+	creds := func(t *testing.T, issuer testCA, usages ...x509.ExtKeyUsage) credentials.TransportCredentials {
 		t.Helper()
-		certFile, keyFile := serverCA.issueWithoutHostName(t)
-		server, err := TLS(trusted.file, certFile, keyFile)
+		certFile, keyFile := issuer.issueWithoutHostName(t, usages...)
+		c, err := TLS(trusted.file, certFile, keyFile)
 		require.NoError(t, err)
-		certFile, keyFile = trusted.issueWithoutHostName(t)
-		client, err := TLS(trusted.file, certFile, keyFile)
-		require.NoError(t, err)
-
+		return c
+	}
+	handshake := func(t *testing.T, server, client credentials.TransportCredentials) (clientErr, serverErr error) {
+		t.Helper()
 		listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		defer listener.Close()
+		serverDone := make(chan error, 1)
 		go func() {
-			if conn, acceptErr := listener.Accept(); acceptErr == nil {
-				defer conn.Close()
-				server.ServerHandshake(conn) //nolint:errcheck
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				serverDone <- acceptErr
+				return
 			}
+			defer conn.Close()
+			_, _, handshakeErr := server.ServerHandshake(conn)
+			serverDone <- handshakeErr
 		}()
 		conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
 		require.NoError(t, err)
 		defer conn.Close()
-		_, _, err = client.ClientHandshake(t.Context(), "erigon:9090", conn)
-		return err
+		_, _, clientErr = client.ClientHandshake(t.Context(), "erigon:9090", conn)
+		return clientErr, <-serverDone
 	}
 
 	t.Run("same CA without host name", func(t *testing.T) {
-		require.NoError(t, handshake(t, trusted))
+		clientErr, serverErr := handshake(t, creds(t, trusted), creds(t, trusted))
+		require.NoError(t, clientErr)
+		require.NoError(t, serverErr)
 	})
-	t.Run("other CA", func(t *testing.T) {
+	t.Run("server from other CA", func(t *testing.T) {
+		clientErr, _ := handshake(t, creds(t, other), creds(t, trusted))
 		var unknownAuthority x509.UnknownAuthorityError
-		require.ErrorAs(t, handshake(t, other), &unknownAuthority)
+		require.ErrorAs(t, clientErr, &unknownAuthority)
+	})
+	t.Run("client-only certificate", func(t *testing.T) {
+		clientOnly := creds(t, trusted, x509.ExtKeyUsageClientAuth)
+		clientErr, serverErr := handshake(t, creds(t, trusted), clientOnly)
+		require.NoError(t, clientErr)
+		require.NoError(t, serverErr)
+
+		clientErr, _ = handshake(t, clientOnly, creds(t, trusted))
+		var invalid x509.CertificateInvalidError
+		require.ErrorAs(t, clientErr, &invalid)
+		require.Equal(t, x509.IncompatibleUsage, invalid.Reason)
 	})
 }
