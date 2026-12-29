@@ -542,14 +542,12 @@ func TestTxCursorOps(t *testing.T) {
 		return nil
 	}))
 	stream := &scriptedTxStream{ctx: t.Context()}
-	want := []string{"", ""} // the replies to the open stream and the open cursor
+	want := []string{""} // the first reply has no row
 	send := func(op remoteproto.Op, k, v, reply string) {
 		stream.recv = append(stream.recv, func() *remoteproto.Cursor {
 			return &remoteproto.Cursor{Op: op, Cursor: 1, BucketName: kv.TblAccountHistoryVals, K: []byte(k), V: []byte(v)}
 		})
-		if op != remoteproto.Op_OPEN_DUP_SORT {
-			want = append(want, reply)
-		}
+		want = append(want, reply)
 	}
 	send(remoteproto.Op_OPEN_DUP_SORT, "", "", "")
 	send(remoteproto.Op_FIRST, "", "", "a1")
