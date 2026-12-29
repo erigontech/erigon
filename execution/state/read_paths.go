@@ -213,9 +213,8 @@ type readPathResult struct {
 	hdr      ReadHeader
 	recordVR bool
 
-	// life is the account lifecycle verdict resolved under the same RLock as the
-	// storage/code floor read (Live default for every other path), so the Done-case
-	// wipe check consumes it instead of taking e.mu a second time.
+	// ReadNonceLife, ReadCodeLife, ReadCodeHashLife, ReadCodeSizeLife and ReadStorageLife resolve
+	// the lifecycle under the same lock as the field. Other paths default to LifecycleLive.
 	life lifecycleVerdict
 
 	source  ReadSource
@@ -242,58 +241,27 @@ func wipedFieldOutcome(s *TransactionState, addr accounts.Address) readPathOutco
 
 // wipeFieldRead is the single authority for the lifecycle wipe rule on a per-account
 // field read (balance excepted — its preserve-vs-burn verdict is decided on the
-// self-destruct-probe path). A field reads its post-wipe default when the account was
-// self-destructed below the read (lifecycle non-Live) and no write to this field sits
-// above the destruct — belowDestruct is true when the read found no cell, or found one
-// at/below the destruct. The wipe is decided from the lifecycle verdict, never the latest
-// SelfDestruct cell, which a revival flips to false. Per field: storage and nonce read
-// zero anchored on canonicalVer; code and code-size read empty anchored on canonicalVer;
-// the code hash reads empty anchored on the stale cell's own version (GetCodeHash recovers
-// EmptyCodeHash). It records the wiped self-destruct and the per-field wiped read so
-// validation re-checks the destruct and any later revival of the field, then sets the
-// result and returns true. A non-wiped read (live, a cell above the destruct, or balance)
-// returns false for the caller's normal handling.
-func wipeFieldRead(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader, belowDestruct, commited bool, r *readPathResult) bool {
-	if r.life.state == LifecycleLive || !belowDestruct {
+// self-destruct-probe path). The caller has found no write to the field above the destruct.
+// The wipe is decided from the lifecycle verdict, never the latest SelfDestruct cell, which
+// a revival flips to false. The current marker and the original wipe are recorded separately,
+// so validation re-checks the destruct and any later revival of the field. Returns false for
+// a live account, for the caller's normal handling.
+func wipeFieldRead(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, r *readPathResult) bool {
+	if r.life.state == LifecycleLive {
 		return false
 	}
-	r.source = MapRead
-	switch path {
-	case CodePath, CodeSizePath:
-		if !commited {
-			recordWipedSelfDestruct(s, addr, r.life)
-			recordWipedCodeRead(s, addr, path, Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc})
-		}
-		r.outcome = outcomeReturnDefault
-		r.version = r.life.canonicalVer
-		return true
-	case CodeHashPath:
-		if !commited {
-			recordWipedSelfDestruct(s, addr, r.life)
-			s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{ReadHeader: hdr})
-		}
-		r.outcome = outcomeReturnDefault
-		r.version = hdr.Version
-		return true
-	case StoragePath, NoncePath:
-		if !commited {
-			recordWipedSelfDestruct(s, addr, r.life)
-			if path == StoragePath {
-				recordWipedStorageRead(s, addr, key, r.life)
-			}
-		}
-		r.outcome = outcomeReturnZero
-		r.version = r.life.canonicalVer
-		return true
+	r.outcome = outcomeReturnZero
+	if path == CodeHashPath && r.life.state == LifecycleRevived {
+		r.outcome = outcomeReturnEmpty
 	}
-	return false
+	if !commited {
+		recordWipedRead(s, addr, path, key, r.life, r.outcome)
+	}
+	r.source = MapRead
+	r.version = r.life.canonicalVer
+	return true
 }
 
-// readCore drives the type-independent part of a versionMap-aware read
-// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
-// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
-// miss, for callers that resolve the value themselves. Result is written into *r
-// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func (ts *TransactionState) wroteAccountLifecycle(addr accounts.Address) bool {
 	_, created := ts.writes.GetCreateContract(addr)
 	_, destructed := ts.writes.GetSelfDestruct(addr)
@@ -311,19 +279,32 @@ func (ts *TransactionState) ReusesCallee(addr accounts.Address) bool {
 	return !codeWritten && !ts.wroteAccountLifecycle(addr)
 }
 
+// readCore drives the type-independent part of a versionMap-aware read
+// (writeSet/versionMap/readSet tier probes plus destruct/revival logic); typed
+// wrappers consume the result. skipStorage suppresses the storage-read fallback on a
+// miss, for callers that resolve the value themselves. Result is written into *r
+// (caller stack, passed pre-zeroed) to avoid a return-value copy per read.
 func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, commited bool, skipStorage bool, r *readPathResult) {
 	// Block-STM read-once: a value already recorded for (addr, path, key) this attempt
 	// must be returned unchanged. Re-resolving and re-recording would let a later-diverged
 	// writer overwrite the recorded read, so seal-time re-validation would compare the
 	// re-resolved version against itself and miss the divergence. Per-cell, not per-address:
-	// only the tx's own write to this exact cell takes precedence (via writeHit below).
+	// only the tx's own write to this exact cell takes precedence. An own write needs no
+	// version-map lookup: the reads behind it are recorded, and seal validation checks them.
+	if !commited && s.writeHit(addr, path, key, r) {
+		if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
+			fmt.Printf("%d (%d.%d) RD (%s) %x %s\n", s.blockNum, s.txIndex, s.version, WriteSetRead, addr, AccountKey{path, key})
+		}
+		r.outcome = outcomeWriteSetHit
+		r.source = WriteSetRead
+		r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
+		return
+	}
 	// A committed read wants the pre-tx value, which is what the tx's first read of the cell
 	// recorded: a read after the tx's own write is served from the write set and not recorded.
 	// A tx that created or destroyed the account answers otherwise.
-	if !commited && !s.writes.Has(WriteHeader{Address: addr, Path: path, Key: key}) ||
-		commited && path == StoragePath && !s.wroteAccountLifecycle(addr) {
-		if prHeader, ok := s.reads.getHeader(addr, path, key); ok &&
-			(prHeader.Source == MapRead || prHeader.Source == StorageRead) {
+	if !commited || path == StoragePath && !s.wroteAccountLifecycle(addr) {
+		if prHeader, ok := s.reads.getHeader(addr, path, key); ok && (commited || !s.hasWrite(addr, path, key)) && warmSource(prHeader.Source) {
 			r.outcome = outcomeReadSetHit
 			r.source = prHeader.Source
 			r.version = prHeader.Version
@@ -331,7 +312,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 		}
 	}
 
-	var destructedVersion Version
 	destructed, sdRes, ok := s.readSelfDestructMemo(addr)
 	// An in-flight self-destruct may burn a field whose own cell already reads as Done.
 	if ok && sdRes.Status() == MVReadResultDependency {
@@ -339,15 +319,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 	}
 	if ok && sdRes.resolved() && destructed {
 		destructTxIndex := sdRes.DepIdx()
-		// A tx always observes its own same-tx write, even after a prior tx's self-destruct.
-		if !commited {
-			if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-				r.outcome = outcomeWriteSetHit
-				r.source = WriteSetRead
-				r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-				return
-			}
-		}
 		// Per-path revival: the field is revived only if a write to THIS path exists at a
 		// strictly higher TxIndex, so a field with no post-SD write reads as the fresh zero.
 		revived := false
@@ -387,28 +358,12 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 						ReadHeader: ReadHeader{Source: MapRead, Version: sdVersion},
 						Val:        true,
 					})
-					// Record the wiped zero anchored on the destruct so validation checks the
-					// destruct and a later revival of the field, not the stale pre-destruct floor.
-					hdr := ReadHeader{Source: MapRead, Version: sdVersion}
-					switch path {
-					case StoragePath:
-						s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{ReadHeader: hdr})
-					case BalancePath:
-						hdr.wiped = true
-						s.reads.SetBalance(addr, VersionedRead[uint256.Int]{ReadHeader: hdr})
-					case NoncePath:
-						s.reads.SetNonce(addr, VersionedRead[uint64]{ReadHeader: hdr})
-					case CodeSizePath:
-						s.reads.SetCodeSize(addr, VersionedRead[int]{ReadHeader: hdr})
-					}
 					r.outcome = wipedFieldOutcome(s, addr)
+					recordWipedFieldRead(s, addr, path, key, sdVersion, r.outcome)
 					r.source = MapRead
 					r.version = sdVersion
 					return
 				}
-				// Revived (SelfDestructPath=false): fall through, recording
-				// destructedVersion for the stale-readSet dependency check.
-				destructedVersion = Version{TxIndex: destructTxIndex}
 			}
 		}
 	}
@@ -444,39 +399,6 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 
 	hdr := ReadHeader{Version: Version{TxIndex: res.DepIdx(), Incarnation: res.Incarnation()}, accSource: res.accSource()}
 
-	if !commited {
-		if hasWrite := s.writeHit(addr, path, key, r); hasWrite {
-			if res.Status() == MVReadResultDone {
-				if prHeader, prOK := s.reads.getHeader(addr, path, key); prOK {
-					// An earlier read recorded wiped at an in-block destruct still holds over a floor
-					// at or below it, even after a revival has written false to the SelfDestruct cell.
-					wipedRead := r.life.state != LifecycleLive && hdr.Version.TxIndex <= r.life.destroyedAt &&
-						prHeader.Version == Version{TxIndex: r.life.destroyedAt, Incarnation: r.life.wipeInc}
-					if !wipedRead && hdr.Version.TxIndex > destructedVersion.TxIndex && hdr.Version != prHeader.Version {
-						s.recordDep(hdr.Version.TxIndex)
-						if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-							fmt.Printf("%d (%d.%d) WR DEP (%d.%d)!=(%d.%d) %x %s\n",
-								s.blockNum, s.txIndex, s.version,
-								prHeader.Version.TxIndex, prHeader.Version.Incarnation,
-								hdr.Version.TxIndex, hdr.Version.Incarnation,
-								addr, AccountKey{path, key})
-						}
-						s.reads.SetHeader(addr, path, key, hdr)
-					}
-				}
-			}
-			if dbg.TraceTransactionIO && (s.trace || dbg.TraceAccount(addr.Value())) {
-				fmt.Printf("%d (%d.%d) RD (%s) %x %s\n",
-					s.blockNum, s.txIndex, s.version, WriteSetRead,
-					addr, AccountKey{path, key})
-			}
-			r.outcome = outcomeWriteSetHit
-			r.source = WriteSetRead
-			r.version = Version{TxIndex: s.txIndex, Incarnation: s.version}
-			return
-		}
-	}
-
 	switch res.Status() {
 	case MVReadResultDone, MVReadResultValidated:
 		hdr.Source = MapRead
@@ -496,11 +418,7 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 			r.version = prHeader.Version
 			return
 		}
-		// A field cell written before an in-block SELFDESTRUCT is wiped by it; a revival
-		// that rewrote no cell for this field must not resurrect the pre-destruct value.
-		// wipeFieldRead is the single lifecycle-wipe authority (see its doc); the cell
-		// here is stale only when it sits at/below the destruct.
-		if wipeFieldRead(s, addr, path, key, hdr, hdr.Version.TxIndex <= r.life.destroyedAt, commited, r) {
+		if hdr.Version.TxIndex <= r.life.destroyedAt && wipeFieldRead(s, addr, path, key, commited, r) {
 			return
 		}
 		if (path == NoncePath || path == CodeHashPath) && createSupersedesField(r.life, hdr.Version) &&
@@ -602,29 +520,24 @@ func readCore(s *TransactionState, addr accounts.Address, path AccountPath, key 
 					readCore(s, addr, path, key, commited, skipStorage, r)
 					return
 				}
+				r.outcome = wipedFieldOutcome(s, addr)
 				if !commited {
 					s.reads.SetSelfDestruct(addr, VersionedRead[bool]{
 						ReadHeader: ReadHeader{Source: MapRead, Version: sdVer},
 						Val:        true,
 					})
-					recordWipedCodeRead(s, addr, path, sdVer)
+					recordWipedFieldRead(s, addr, path, key, sdVer, r.outcome)
 				}
-				r.outcome = outcomeReturnZero
 				r.source = MapRead
 				r.version = sdVer
 				return
 			}
 		}
 
-		// A storage slot or code/code-size with no cell after an in-block destruct reads
-		// its post-wipe default: there is no write above the destruct, so the same
-		// lifecycle-wipe authority decides it (anchored on canonicalVer). This covers the
-		// revived case the ReadSelfDestruct probe above misses — a revival flips the latest
-		// SelfDestruct cell to false, but the lifecycle verdict still sees the destruct, so
-		// code/code-size do not fall through to the committed pre-destruct code. Nonce and
-		// code-hash with no cell are reconstructed from the (recreated) account record below.
+		// A revival flips the latest SelfDestruct cell to false, so the probe above misses it.
+		// Nonce and code hash with no cell are reconstructed from the account record below.
 		if (path == StoragePath || path == CodePath || path == CodeSizePath) &&
-			wipeFieldRead(s, addr, path, key, hdr, true, commited, r) {
+			wipeFieldRead(s, addr, path, key, commited, r) {
 			return
 		}
 		if path == StoragePath && storageClearedByCreate(r.life, false, UnknownDep) {
@@ -815,7 +728,10 @@ func seedStorageOrigin(s *TransactionState, addr accounts.Address, key accounts.
 		return
 	}
 	if cc, ok := s.ownCreateContract(addr); !(ok && cc) {
-		s.recordStorageOrigin(addr, key, val) // origin write-set, published at flush (not a mid-read versionMap write)
+		// A read at originIndex survives a revert, also one of fresh storage that collected no origin.
+		if tr, ok := s.reads.GetStorage(addr, key); !ok || tr.Version.TxIndex != originIndex || !s.origins.hasSlot(addr, key) {
+			s.recordStorageOrigin(addr, key, val) // origin set, published at flush (not a mid-read versionMap write)
+		}
 	}
 	r.hdr.Version = Version{TxIndex: originIndex}
 	r.version = Version{TxIndex: originIndex}
@@ -850,7 +766,7 @@ func seedOrigin(s *TransactionState, addr accounts.Address) (acc *accounts.Accou
 		return nil, UnknownSource, UnknownVersion, false, nil
 	}
 	origin := *committed
-	s.recordAddressOrigin(addr, &origin) // origin write-set, published to the origin map at flush
+	s.recordAddressOrigin(addr, &origin) // origin set, published to the origin map at flush
 	ver = Version{TxIndex: originIndex}
 	// A destructed origin reads absent and is NOT recorded as a ValuesPath read (its
 	// SD dependency travels on the field reads). Only an alive origin is recorded, so its
@@ -1005,13 +921,13 @@ func readIncarnation(s *TransactionState, addr accounts.Address) (uint64, ReadSo
 	return acc.Incarnation, src, ver, nil
 }
 
-// recordWipedSelfDestruct records the SelfDestruct cell a wiped read resolves
-// through; after a revival that cell holds false.
-func recordWipedSelfDestruct(s *TransactionState, addr accounts.Address, life lifecycleVerdict) {
+func recordWipedRead(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, life lifecycleVerdict, outcome readPathOutcome) {
 	s.reads.SetSelfDestruct(addr, VersionedRead[bool]{
 		ReadHeader: ReadHeader{Source: MapRead, Version: life.canonicalVer},
 		Val:        life.state == LifecycleAbsent,
 	})
+	wipe := Version{TxIndex: life.destroyedAt, Incarnation: life.wipeInc}
+	recordWipedFieldRead(s, addr, path, key, wipe, outcome)
 }
 
 // readClearedByCreate reads as zero a slot that a contract creation below the read replaced,
@@ -1061,24 +977,18 @@ func fieldFromCreatedRecord(s *TransactionState, addr accounts.Address, path Acc
 	return true
 }
 
-// recordWipedStorageRead records a zero slot read at the destruct that wiped it,
-// as liveStorageValue resolves it, so a later store above the destruct invalidates it.
-func recordWipedStorageRead(s *TransactionState, addr accounts.Address, key accounts.StorageKey, life lifecycleVerdict) {
-	s.reads.SetStorage(addr, key, VersionedRead[uint256.Int]{
-		ReadHeader: ReadHeader{Source: MapRead, Version: Version{TxIndex: life.destroyedAt, Incarnation: life.wipeInc}},
-	})
-}
-
-// recordWipedCodeRead records an empty code / zero code-size read at the destruct that
-// wiped it. A re-create above the destruct writes code but no SelfDestruct cell, so only
-// this record lets that write invalidate the read.
-func recordWipedCodeRead(s *TransactionState, addr accounts.Address, path AccountPath, destructVer Version) {
-	hdr := ReadHeader{Source: MapRead, Version: destructVer}
+// A later write can change a wiped field without updating the self-destruct marker.
+func recordWipedFieldRead(s *TransactionState, addr accounts.Address, path AccountPath, key accounts.StorageKey, wipe Version, outcome readPathOutcome) {
+	hdr := ReadHeader{Source: MapRead, Version: wipe, wiped: path != StoragePath}
 	switch path {
-	case CodePath:
-		s.reads.SetCode(addr, VersionedRead[accounts.Code]{ReadHeader: hdr})
-	case CodeSizePath:
-		s.reads.SetCodeSize(addr, VersionedRead[int]{ReadHeader: hdr})
+	case CodeHashPath:
+		hash := accounts.NilCodeHash
+		if outcome == outcomeReturnEmpty {
+			hash = accounts.EmptyCodeHash
+		}
+		s.reads.SetCodeHash(addr, VersionedRead[accounts.CodeHash]{ReadHeader: hdr, Val: hash})
+	case BalancePath, NoncePath, CodePath, CodeSizePath, StoragePath:
+		s.reads.SetHeader(addr, path, key, hdr)
 	}
 }
 

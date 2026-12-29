@@ -225,6 +225,9 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if err != nil {
 		return nil, err
 	}
+	if len(activeIdxs) == 0 {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("active validator indices not found for epoch %d", epoch))
+	}
 
 	committeesPerSlot := max(min(a.beaconChainCfg.MaxCommitteesPerSlot, uint64(len(activeIdxs))/a.beaconChainCfg.SlotsPerEpoch/a.beaconChainCfg.TargetCommitteeSize), 1)
 

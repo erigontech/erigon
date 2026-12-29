@@ -85,7 +85,7 @@ func defaultHarnessOpts(c harnessConfig) []beacontest.HarnessOption {
 		fcu.LCUpdates[2] = fcu.NewestLCUpdate
 	}
 
-	if c.v == clparams.Phase0Version && c.finalized {
+	if c.finalized {
 		startSlot := handler.beaconChainCfg.RoundSlotToEpoch(blocks[len(blocks)-1].Block.Slot)
 		writeFinalizedCheckpoint(c.t, db, handler.beaconChainCfg, startSlot, startSlot+handler.beaconChainCfg.SlotsPerEpoch, postState.FinalizedCheckpoint().Epoch)
 	}

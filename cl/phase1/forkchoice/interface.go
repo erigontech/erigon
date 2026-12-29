@@ -106,7 +106,11 @@ type ForkChoiceStorageReader interface {
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
+	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
+	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
+	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
 	// waiting for its block or its data columns.
@@ -131,8 +135,7 @@ type ForkChoiceStorageReader interface {
 	// validators can set the blob_data_available flag independently of payload_present.
 	// Returns true if: (a) the block has no blob commitments (trivially available), or
 	// (b) PeerDAS confirms all custody columns are locally available.
-	// Returns false if the envelope does not exist or blob data is missing.
-	IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool
+	IsBlobDataAvailable(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ShouldExtendPayload returns whether the payload for the given
 	// root should be extended. Used by prepare_execution_payload to decide FULL vs EMPTY path.
 	ShouldExtendPayload(root common.Hash) bool
@@ -141,7 +144,6 @@ type ForkChoiceStorageReader interface {
 	ShouldBuildOnFull(head ForkChoiceNode, proposalSlot uint64) bool
 
 	GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
-	GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
 	GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)
 	GetValidatorSet(blockRoot common.Hash) (*solid.ValidatorSet, error)
 	GetCurrentParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)
@@ -150,7 +152,7 @@ type ForkChoiceStorageReader interface {
 	GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool)
 	GetPendingDeposits(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingDeposit], bool)
 	GetPendingPartialWithdrawals(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingPartialWithdrawal], bool)
-	GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool)
+	GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool)
 
 	ValidateOnAttestation(attestation *solid.Attestation) error
 	IsRootOptimistic(root common.Hash) bool
@@ -175,6 +177,7 @@ type ForkChoiceStorageWriter interface {
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
 	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error

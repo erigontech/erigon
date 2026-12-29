@@ -90,7 +90,6 @@ type patternArena struct {
 	slots     []uint32 // backing store for all patternTable.patterns slices
 	cwIdx     int
 	tableIdx  int
-	slotIdx   int
 }
 
 func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, ptr *patternTable) (uint32, *codeword) {
@@ -110,62 +109,43 @@ func newSlots(n int) []uint32 {
 	return s
 }
 
-func (a *patternArena) allocTable(bitLen int) *patternTable {
-	sz := 1 << bitLen
-	t := &a.tables[a.tableIdx]
-	a.tableIdx++
-	t.bitLen = bitLen
-	t.patterns = a.slots[a.slotIdx : a.slotIdx+sz]
-	a.slotIdx += sz
-	return t
-}
-
 // posArena pre-allocates all storage for a decompressor's Huffman position table
 // up front, to reduce per-table heap allocations and GC pressure.
 type posArena struct {
 	tables     []posTable
 	entriesArr []posEntry
 	tableIdx   int
-	slotIdx    int
 }
 
-func (a *posArena) allocTable(bitLen int) (uint32, *posTable) {
-	sz := 1 << bitLen
-	idx := a.tableIdx
-	t := &a.tables[idx]
-	a.tableIdx++
-	t.bitLen = bitLen
-	t.mask = uint16(1)<<bitLen - 1
-	t.entries = a.entriesArr[a.slotIdx : a.slotIdx+sz]
-	a.slotIdx += sz
-	return uint32(idx), t
-}
-
-// countHuffmanArena mirrors the recursive build logic to count, without allocating,
-// the exact number of sub-tables and total slots needed for either a pattern or
-// position Huffman table. Both tables share the same tree structure.
-// Returns (patternsConsumed, extraSlots, numSubTables).
-// For pattern tables: numCW = len(patterns) + numSubTables (terminals + routing nodes).
-func countHuffmanArena(depths []uint64, bits int, depth, maxDepth uint64) (consumed, extraSlots, numSubTables int) {
-	if len(depths) == 0 {
-		return
+func huffmanTableWidthsInPreorder(depths []uint64) (widths []uint8, slots int) {
+	widths = make([]uint8, 0, len(depths))
+	var visit func(depth uint64) int
+	visit = func(depth uint64) int {
+		if len(depths) == 0 || depth > depths[0] {
+			return 0
+		}
+		if depth == depths[0] {
+			depths = depths[1:]
+			return 0
+		}
+		i := len(widths)
+		if depth%9 == 0 {
+			widths = append(widths, 0)
+		}
+		left := visit(depth + 1)
+		right := visit(depth + 1)
+		width := min(9, 1+max(left, right))
+		if depth%9 == 0 {
+			widths[i] = uint8(width)
+			slots += 1 << width
+		}
+		return width
 	}
-	if depth == depths[0] {
-		return 1, 0, 0
+	visit(0)
+	if len(widths) == 0 {
+		return append(widths, 0), 1
 	}
-	if depth > depths[0] {
-		return
-	}
-	if bits == 9 {
-		c, s, nt := countHuffmanArena(depths, 0, depth, maxDepth)
-		return c, s + (1 << min(int(maxDepth), 9)), nt + 1
-	}
-	if maxDepth == 0 {
-		return
-	}
-	c0, s0, nt0 := countHuffmanArena(depths, bits+1, depth+1, maxDepth-1)
-	c1, s1, nt1 := countHuffmanArena(depths[c0:], bits+1, depth+1, maxDepth-1)
-	return c0 + c1, s0 + s1, nt0 + nt1
+	return widths, slots
 }
 
 type ErrCompressedFileCorrupted struct {
@@ -336,7 +316,6 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	var depths []uint64
 	var patterns [][]byte
 	var dictPos uint64
-	var patternMaxDepth uint64
 
 	for dictPos < dictSize {
 		depth, ns := binary.Uvarint(data[dictPos:])
@@ -350,9 +329,6 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			}
 		}
 		depths = append(depths, depth)
-		if depth > patternMaxDepth {
-			patternMaxDepth = depth
-		}
 		dictPos += uint64(ns)
 		l, n := binary.Uvarint(data[dictPos:])
 		if n <= 0 {
@@ -366,23 +342,23 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	d.dictWords = len(patterns)
 
 	if dictSize > 0 {
-		var bitLen int
-		if patternMaxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(patternMaxDepth)
-		}
-		// Pre-count exact arena sizes, then build with a single set of large allocations
-		// instead of O(N) individual ones — reduces GC pressure when many files are open.
-		_, extraSlots, numSubTables := countHuffmanArena(depths, 0, 0, patternMaxDepth)
+		widths, slots := huffmanTableWidthsInPreorder(depths)
 		d.patArena = &patternArena{
-			codewords: make([]codeword, len(patterns)+numSubTables), // terminals + routing nodes
-			tables:    make([]patternTable, 1+numSubTables),
-			slots:     newSlots((1 << bitLen) + extraSlots),
+			codewords: make([]codeword, len(patterns)+len(widths)-1),
+			tables:    make([]patternTable, len(widths)),
+			slots:     newSlots(slots),
 		}
-		d.dict = d.patArena.allocTable(bitLen)
-		if _, err = buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, patternMaxDepth, d.patArena); err != nil {
+		remaining := d.patArena.slots
+		for i, width := range widths {
+			n := 1 << width
+			d.patArena.tables[i] = patternTable{patterns: remaining[:n], bitLen: int(width)}
+			remaining = remaining[n:]
+		}
+		d.dict = &d.patArena.tables[0]
+		if n, err := buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, d.patArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
+		} else if n != len(patterns) {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing pattern dictionary entries"}
 		}
 	}
 
@@ -407,7 +383,6 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 
 	var posDepths []uint64
 	var poss []uint64
-	var posMaxDepth uint64
 
 	dictPos = 0
 	for dictPos < dictSize {
@@ -419,9 +394,6 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("posMaxDepth=%d", depth)}
 		}
 		posDepths = append(posDepths, depth)
-		if depth > posMaxDepth {
-			posMaxDepth = depth
-		}
 		dictPos += uint64(ns)
 		dp, n := binary.Uvarint(data[dictPos:])
 		if n <= 0 {
@@ -433,22 +405,22 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	d.dictLens = len(poss)
 
 	if dictSize > 0 {
-		var bitLen int
-		if posMaxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(posMaxDepth)
-		}
-		// Pre-count exact arena sizes, then build with a single set of large allocations.
-		_, extraSlots, numSubTables := countHuffmanArena(posDepths, 0, 0, posMaxDepth)
-		totalSlots := (1 << bitLen) + extraSlots
+		widths, slots := huffmanTableWidthsInPreorder(posDepths)
 		d.posArena = &posArena{
-			tables:     make([]posTable, 1+numSubTables),
-			entriesArr: make([]posEntry, totalSlots),
+			tables:     make([]posTable, len(widths)),
+			entriesArr: make([]posEntry, slots),
 		}
-		_, d.posDict = d.posArena.allocTable(bitLen)
-		if _, err = buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, posMaxDepth, d.posArena); err != nil {
+		remaining := d.posArena.entriesArr
+		for i, width := range widths {
+			n := 1 << width
+			d.posArena.tables[i] = posTable{entries: remaining[:n], bitLen: int(width), mask: uint16(n - 1)}
+			remaining = remaining[n:]
+		}
+		d.posDict = &d.posArena.tables[0]
+		if n, err := buildPosTable(posDepths, poss, d.posDict, 0, 0, 0, d.posArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
+		} else if n != len(poss) {
+			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing position dictionary entries"}
 		}
 	}
 	d.wordsStart = pos + dictSize
@@ -464,59 +436,42 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	return d, nil
 }
 
-func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [][]byte, code uint16, bits int, depth uint64, maxDepth uint64, arena *patternArena) (int, error) {
-	if maxDepth > maxAllowedDepth {
-		return 0, fmt.Errorf("buildCondensedPatternTable: maxDepth=%d is too deep", maxDepth)
-	}
-
+func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [][]byte, code uint16, bits int, depth uint64, arena *patternArena) (int, error) {
 	if len(depths) == 0 {
-		return 0, nil
+		return 0, errors.New("missing pattern leaf")
 	}
 	if depth > depths[0] {
 		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
-		//fmt.Printf("depth=%d, maxDepth=%d, code=[%b], codeLen=%d, pattern=[%x]\n", depth, maxDepth, code, bits, pattern)
 		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), nil)
 		table.insertWord(idx, cw)
 		return 1, nil
 	}
 	if bits == 9 {
-		var bitLen int
-		if maxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(maxDepth)
-		}
-		subTable := arena.allocTable(bitLen)
+		arena.tableIdx++
+		subTable := &arena.tables[arena.tableIdx]
 		idx, cw := arena.allocCW(code, nil, 0, subTable)
 		table.insertWord(idx, cw)
-		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, maxDepth, arena)
+		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, arena)
 	}
-	if maxDepth == 0 {
-		return 0, errors.New("buildCondensedPatternTable: maxDepth reached zero")
-	}
-	b0, err := buildCondensedPatternTable(table, depths, patterns, code, bits+1, depth+1, maxDepth-1, arena)
+	b0, err := buildCondensedPatternTable(table, depths, patterns, code, bits+1, depth+1, arena)
 	if err != nil {
 		return 0, err
 	}
-	b1, err := buildCondensedPatternTable(table, depths[b0:], patterns[b0:], (uint16(1)<<bits)|code, bits+1, depth+1, maxDepth-1, arena)
+	b1, err := buildCondensedPatternTable(table, depths[b0:], patterns[b0:], (uint16(1)<<bits)|code, bits+1, depth+1, arena)
 	return b0 + b1, err
 }
 
-func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16, bits int, depth uint64, maxDepth uint64, arena *posArena) (int, error) {
-	if maxDepth > maxAllowedDepth {
-		return 0, fmt.Errorf("buildPosTable: maxDepth=%d is too deep", maxDepth)
-	}
+func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16, bits int, depth uint64, arena *posArena) (int, error) {
 	if len(depths) == 0 {
-		return 0, nil
+		return 0, errors.New("missing position leaf")
 	}
 	if depth > depths[0] {
 		return 0, fmt.Errorf("buildPosTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
 		p := poss[0]
-		//fmt.Printf("depth=%d, maxDepth=%d, code=[%b], codeLen=%d, pos=%d\n", depth, maxDepth, code, bits, p)
 		entry := posEntry{pos: uint32(p), bits: uint8(bits)}
 		if table.bitLen == bits {
 			table.entries[code] = entry
@@ -531,24 +486,16 @@ func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16,
 		return 1, nil
 	}
 	if bits == 9 {
-		var bitLen int
-		if maxDepth > 9 {
-			bitLen = 9
-		} else {
-			bitLen = int(maxDepth)
-		}
-		newIdx, newTable := arena.allocTable(bitLen)
-		table.entries[code] = posEntry{pos: newIdx} // bits==0 marks a subtable
-		return buildPosTable(depths, poss, newTable, 0, 0, depth, maxDepth, arena)
+		arena.tableIdx++
+		newTable := &arena.tables[arena.tableIdx]
+		table.entries[code] = posEntry{pos: uint32(arena.tableIdx)} // bits==0 marks a subtable
+		return buildPosTable(depths, poss, newTable, 0, 0, depth, arena)
 	}
-	if maxDepth == 0 {
-		return 0, errors.New("buildPosTable: maxDepth reached zero")
-	}
-	b0, err := buildPosTable(depths, poss, table, code, bits+1, depth+1, maxDepth-1, arena)
+	b0, err := buildPosTable(depths, poss, table, code, bits+1, depth+1, arena)
 	if err != nil {
 		return 0, err
 	}
-	b1, err := buildPosTable(depths[b0:], poss[b0:], table, (uint16(1)<<bits)|code, bits+1, depth+1, maxDepth-1, arena)
+	b1, err := buildPosTable(depths[b0:], poss[b0:], table, (uint16(1)<<bits)|code, bits+1, depth+1, arena)
 	return b0 + b1, err
 }
 

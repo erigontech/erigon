@@ -1900,6 +1900,8 @@ func TestMetamorphicShadowedDestruct_ReaderValidatorRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(0), nonce)
 		require.Equal(t, VersionValid, validate(vm, ts))
+		vm.WriteNonce(addr, Version{TxIndex: 4}, 2, true)
+		require.Equal(t, VersionInvalid, validate(vm, ts))
 	})
 	t.Run("code size read serves the wipe and validates", func(t *testing.T) {
 		addr := getAddress(222)

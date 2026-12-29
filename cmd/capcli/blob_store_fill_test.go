@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -51,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 )
 
@@ -64,7 +66,6 @@ type fillFixture struct {
 	sidecars map[common.Hash][]*cltypes.BlobSidecar
 	tip      common.Hash // the last block added; the next one builds on it
 	payload  common.Hash
-	frozen   uint64 // the frozen blob frontier
 	version  clparams.StateVersion
 }
 
@@ -78,6 +79,28 @@ func newFillFixture(t *testing.T) *fillFixture {
 		sidecars: map[common.Hash][]*cltypes.BlobSidecar{},
 		version:  clparams.DenebVersion,
 	}
+}
+
+type blobKZG struct {
+	commitment goethkzg.KZGCommitment
+	proof      goethkzg.KZGProof
+}
+
+// fillBlobKZGs caches the commitment and proof of each fixture blob: its first two bytes determine the rest.
+var fillBlobKZGs = map[[2]byte]blobKZG{}
+
+func fillBlobKZG(t *testing.T, blob *goethkzg.Blob) blobKZG {
+	t.Helper()
+	key := [2]byte{blob[0], blob[1]}
+	if cached, ok := fillBlobKZGs[key]; ok {
+		return cached
+	}
+	commitment, err := kzg.Ctx().BlobToKZGCommitment(blob, 0)
+	require.NoError(t, err)
+	proof, err := kzg.Ctx().ComputeBlobKZGProof(blob, commitment, 0)
+	require.NoError(t, err)
+	fillBlobKZGs[key] = blobKZG{commitment, proof}
+	return fillBlobKZGs[key]
 }
 
 // addBlock makes slot hold a canonical block of the fixture's version with valid sidecars for blobs blobs, which the
@@ -105,19 +128,22 @@ func (f *fillFixture) addBlockWithTransactions(slot uint64, blobs int, txs bool)
 		block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{0x02, 0x01}})
 	}
 	data := make([]goethkzg.Blob, blobs)
-	commitments := make([]goethkzg.KZGCommitment, blobs)
+	kzgs := make([]blobKZG, blobs)
 	for i := range data {
 		data[i][0], data[i][1] = byte(slot), byte(i+1)
-		var err error
-		commitments[i], err = kzg.Ctx().BlobToKZGCommitment(&data[i], 0)
-		require.NoError(t, err)
-		block.Block.Body.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitments[i]))
+		// Mostly-zero blobs make the snapshot compressor's pattern search very slow.
+		rng := rand.New(rand.NewPCG(uint64(data[i][0]), uint64(data[i][1])))
+		for fe := 32; fe < len(data[i]); fe += 32 {
+			for b := fe + 1; b < fe+32; b++ {
+				data[i][b] = byte(rng.Uint32())
+			}
+		}
+		kzgs[i] = fillBlobKZG(t, &data[i])
+		block.Block.Body.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&kzgs[i].commitment))
 	}
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	for i := range data {
-		proof, err := kzg.Ctx().ComputeBlobKZGProof(&data[i], commitments[i], 0)
-		require.NoError(t, err)
 		inclusion := solid.NewHashVector(cltypes.CommitmentBranchSize)
 		if f.version < clparams.GloasVersion {
 			branch, err := block.Block.Body.KzgCommitmentMerkleProof(i)
@@ -127,7 +153,7 @@ func (f *fillFixture) addBlockWithTransactions(slot uint64, blobs int, txs bool)
 			}
 		}
 		f.sidecars[root] = append(f.sidecars[root], cltypes.NewBlobSidecar(uint64(i), (*cltypes.Blob)(&data[i]),
-			common.Bytes48(commitments[i]), common.Bytes48(proof), block.SignedBeaconBlockHeader(), inclusion))
+			common.Bytes48(kzgs[i].commitment), common.Bytes48(kzgs[i].proof), block.SignedBeaconBlockHeader(), inclusion))
 	}
 	require.NoError(t, f.db.Update(t.Context(), func(tx kv.RwTx) error {
 		if err := beacon_indicies.WriteHeaderSlot(tx, root, slot); err != nil {
@@ -215,7 +241,7 @@ func (f *fillFixture) fill(cmd *BlobArchiveStoreFill, store blob_storage.BlobSto
 	if store == nil {
 		store = f.store
 	}
-	return cmd.fill(f.t.Context(), f.db, f.blocks, store, f.frozen)
+	return cmd.fill(f.t.Context(), f.db, f.blocks, store, nil)
 }
 
 func TestBlobArchiveStoreFillBuildsGloasSidecarsFromBlobs(t *testing.T) {
@@ -933,14 +959,63 @@ func TestBlobArchiveStoreFillKeepsTheEndpointQuery(t *testing.T) {
 	require.EqualValues(t, 1, requestsFor(requests, root))
 }
 
+func newStoreBoundary(t *testing.T) (*repairFixture, common.Hash, common.Hash) {
+	t.Helper()
+	f := &repairFixture{fillFixture: newFillFixture(t), dirs: datadir.New(t.TempDir()), from: 8_650_000}
+	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
+	require.NoError(t, err)
+	defer db.Close()
+	f.db = db
+	hot := f.addBlock(f.from-1, 2)
+	frozen := f.addBlock(f.from, 2)
+	f.to = f.from + repairSpan
+	f.addBlock(f.to, 1)
+	f.writeBeaconSegment(f.from - repairSpan)
+	f.writeBeaconSegment(f.from)
+	f.writeBeaconSegment(f.to)
+	writeCapcliSnapshotSegment(t, f.dirs, snaptype.BlobSidecars, f.from, f.to, func(slot uint64) []byte {
+		if slot == f.from {
+			return encodeSidecars(t, f.sidecars[frozen])
+		}
+		return nil
+	})
+	return f, hot, frozen
+}
+
+func TestBlobArchiveStoreFillFillsOnlyTheSlotBeforeTheFirstSegment(t *testing.T) {
+	f, hot, frozen := newStoreBoundary(t)
+	url, requests := f.endpoint(false)
+	cmd := BlobArchiveStoreFill{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:     f.from - 1,
+		ToSlot:       f.to + 1,
+		Endpoints:    []string{url},
+	}
+	require.ErrorContains(t, cmd.Run(t.Context()), "past the local chain")
+	require.Zero(t, requestsFor(requests, hot))
+	cmd.ToSlot = f.from
+	require.NoError(t, cmd.Run(t.Context()))
+	require.Zero(t, requestsFor(requests, frozen))
+	store, closeStore, err := cmd.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	defer closeStore()
+	require.True(t, storedBlobsValid(t.Context(), store, f.from-1, hot, f.blocks.blocks[f.from-1]))
+}
+
 func TestBlobArchiveStoreFillRefusesSlotsBelowTheFrozenFrontier(t *testing.T) {
-	f := newFillFixture(t)
-	f.addBlock(fillTestSlot, 1)
-	f.frozen = fillTestSlot + 1
+	f, _, _ := newStoreBoundary(t)
 	url, requests := f.endpoint(false)
 
-	err := f.fill(&BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot}, nil)
-	require.ErrorContains(t, err, "served from blob segments")
+	cmd := BlobArchiveStoreFill{
+		chainCfg:     chainCfg{Chain: networkname.Mainnet},
+		outputFolder: outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:     f.from,
+		ToSlot:       f.from,
+		Endpoints:    []string{url},
+	}
+	err := cmd.Run(t.Context())
+	require.ErrorContains(t, err, "covered by blob segments")
 	n := 0
 	requests.Range(func(any, any) bool { n++; return true })
 	require.Zero(t, n)
@@ -1099,7 +1174,7 @@ func TestBlobArchiveStoreFillSparseWindowReads(t *testing.T) {
 	url, _ := f.endpoint(false)
 	reader := &fillReadCounter{BeaconSnapshotReader: f.blocks}
 	cmd := &BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot + slots - 1, DryRun: true}
-	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, 0))
+	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, nil))
 	t.Logf("sparse slots=%d reads=%d", slots, reader.reads.Load())
 	require.LessOrEqual(t, reader.reads.Load(), 2*slots+64, "the window search scanned a blob-free interval more than once")
 }
@@ -1137,7 +1212,7 @@ func TestBlobArchiveStoreFillDenseWindowReads(t *testing.T) {
 	url, _, _, requests := f.prunedChain(notServedAnswers["400"])
 	reader := &fillReadCounter{BeaconSnapshotReader: f.blocks}
 	cmd := &BlobArchiveStoreFill{Endpoints: []string{url}, FromSlot: fillTestSlot, ToSlot: fillTestSlot + windowTestSlots - 1, DryRun: true}
-	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, 0))
+	require.NoError(t, cmd.fill(t.Context(), f.db, reader, f.store, nil))
 	t.Logf("dense slots=%d reads=%d requests=%d", windowTestSlots, reader.reads.Load(), requests.Load())
 	require.EqualValues(t, fillTestSlot+windowTestServedFrom, cmd.windows[0].from.Load())
 	require.LessOrEqual(t, reader.reads.Load(), uint64(windowTestSlots+64))
@@ -1151,7 +1226,7 @@ func TestBlobArchiveStoreCheckPassesAfterFillingASkippedGloasPayload(t *testing.
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, false)
 	require.NoError(t, err)
 	require.Zero(t, mismatched)
 }
@@ -1171,7 +1246,7 @@ func TestBlobArchiveStoreCheckKeepsTheBlobsOfASkippedGloasPayload(t *testing.T) 
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, true)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, true)
 	require.NoError(t, err)
 	require.Zero(t, mismatched)
 	require.True(t, f.storedValid(fillTestSlot+1, skipped))
@@ -1192,7 +1267,7 @@ func TestBlobArchiveStoreCheckFlagsPartialBlobsOfASkippedGloasPayload(t *testing
 	tx, err := f.db.BeginRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, fillTestSlot+2, fillTestSlot, true)
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, blobSlotRanges{{fillTestSlot, fillTestSlot + 2}}, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched)
 	require.Zero(t, unresolved)

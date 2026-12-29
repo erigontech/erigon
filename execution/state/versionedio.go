@@ -73,7 +73,7 @@ type ReadHeader struct {
 	Source       ReadSource
 	Version      Version
 	internal     bool // conflict-detection only; excluded from the block access list
-	wiped        bool // a balance read of the zero a destruct left, at the destruct's version
+	wiped        bool // the field was cleared by the self-destruct at Version
 	recordServed bool // a balance/nonce/code-hash field composed from the ValuesPath record, with no field cell of its own
 	accSource    AccountSource
 }
@@ -433,10 +433,7 @@ func (s *ReadSet) hasAnyReadAt(addr accounts.Address) bool {
 	return false
 }
 
-// setHeader records a header-only read (zero value) at (addr, path, key).
-// Used on the dependency-conflict paths where readCore records the
-// read purely for ValidateVersion's version check — the value is never
-// consulted there (it was zero in the legacy VersionedRead path too).
+// SetHeader records the path's zero value with the given dependency.
 func (s *ReadSet) SetHeader(addr accounts.Address, path AccountPath, key accounts.StorageKey, hdr ReadHeader) {
 	switch path {
 	case ValuesPath:
@@ -3272,10 +3269,26 @@ func anyCommonKey[K comparable, A, B any](a map[K]A, b map[K]B) bool {
 	return false
 }
 
-// DependsOn reports whether a write of h can invalidate a read in s: a read of the same
-// cell, or any read of the address when h changes the account lifecycle.
+// A balance or nonce write can revive an account without writing its code hash.
+// A wiped hash then changes from NilCodeHash to EmptyCodeHash.
+const codeHashRevivalPaths uint16 = 1<<BalancePath | 1<<NoncePath
+
+// DependencyMask includes the paths to index for this read. Whole-account
+// writes already match every path at the address.
+func (h ReadHeader) DependencyMask(path AccountPath) uint16 {
+	mask := uint16(1) << path
+	if h.wiped && path == CodeHashPath {
+		mask |= codeHashRevivalPaths
+	}
+	return mask
+}
+
+// DependsOn reports whether a write of h can invalidate a read in s.
 func (s ReadSet) DependsOn(h WriteHeader) bool {
 	if _, ok := s.getHeader(h.Address, h.Path, h.Key); ok {
+		return true
+	}
+	if codeHashRevivalPaths&(1<<h.Path) != 0 && s.codeHash[h.Address].wiped {
 		return true
 	}
 	return h.Path.AffectsAccountLifecycle() && s.hasAnyReadAt(h.Address)

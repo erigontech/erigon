@@ -2157,10 +2157,8 @@ func (result *execResult) calcFees(
 		newBurntBalance.Add(&newBurntBalance, &result.ExecutionResult.FeeBurnt)
 	}
 
-	// cbOverride: a sender==coinbase tx's worker wrote the coinbase balance directly
-	// (the gas debit). calcFees must then re-materialize the coinbase (Balance + its
-	// ValuesPath sibling) even when the net change is zero, else the worker's raw
-	// gas-debit value is left behind and a later whole-account read gets a stale balance.
+	// cbOverride means TxOut supplies the post-transaction balance. The fee write
+	// must replace it even when the net balance change is zero.
 	// The worker destroyed the coinbase (its balance write is stamped ValueDeleted) and
 	// the destruct leaves it gone: either the fee left it empty, or it was a tip-burning
 	// destruct (burnCoinbaseTip), which removes the account regardless of a non-zero
@@ -2210,8 +2208,9 @@ func (result *execResult) calcFees(
 		// Empty() is true, and a mid-tx CALL-with-value is charged a stale CallNewAccountGas).
 		// A live coinbase that already has a record can keep it.
 		cbLifecycle, _, _, _ := vm.AccountLifecycleAt(result.Coinbase, txIndex)
+		_, cbDeferred := result.DeferredCredits[result.Coinbase]
 		stableCoinbase := !chainRules.IsAmsterdam && burntAddr.IsNil() && !cbNonceWritten && !coinbaseHasCodeHashWrite && (coinbaseNonce != 0 || !coinbaseEmptyCodeHash)
-		skipAddress := ((vm.HasBAL || stableCoinbase) && !cbOverride) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
+		skipAddress := (((vm.HasBAL || stableCoinbase) && !cbOverride) || cbDeferred) && coinbaseAcc != nil && !coinbaseNetDestructed && !coinbaseSelfdestructed && cbLifecycle == state.LifecycleLive
 		addrAcc := emitResolvedBalance(addWrites, vm, result.Coinbase, taskVersion, txIndex,
 			newCoinbaseBalance, coinbaseAcc, coinbaseNonce, coinbaseCodeHash,
 			coinbaseNetDestructed, coinbaseSelfdestructed, coinbaseWasContract, skipAddress, chainRules.IsAmsterdam)
@@ -2384,8 +2383,28 @@ func precompileCallRunsOutOfGas(txTask *exec.TxTask, to accounts.Address) bool {
 	return err == nil && protocol.PrecompileCallRunsOutOfGas(msg, txTask.Rules())
 }
 
-// chargeSenderAtValidation returns the sender charge writes and the account it charged, or nil when the sender's nonce or balance after prior txs rejects the tx.
-func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, *accounts.Account, error) {
+// applyDeferredCredits returns the published balance writes for a deferred-credit
+// batch. A nil write set means a recipient is absent before this tx, so the caller
+// must re-run the tx without deferral.
+func applyDeferredCredits(credits map[accounts.Address]uint256.Int, version state.Version, vm *state.VersionMap, stateReader state.StateReader) (*state.WriteSet, error) {
+	writes := &state.WriteSet{}
+	reader := vm.ApplyView(version.TxIndex, stateReader)
+	for addr, amount := range credits {
+		acc, err := reader.ReadAccountData(addr)
+		if err != nil {
+			return nil, err
+		}
+		if acc == nil {
+			return nil, nil
+		}
+		balance := acc.Balance
+		balance.Add(&balance, &amount)
+		writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath, Version: version}, Val: balance})
+	}
+	return writes, nil
+}
+
+func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version state.Version, vm *state.VersionMap, stateReader state.StateReader, ws *state.WriteSet) (*state.WriteSet, *accounts.Account, error) {
 	msg, err := txTask.TxMessage()
 	if err != nil {
 		return nil, nil, err
@@ -2412,7 +2431,9 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	if result.ExecutionResult.Err == nil {
 		charge = u256.Add(charge, *msg.Value())
 	}
-	ws := &state.WriteSet{}
+	if ws == nil {
+		ws = &state.WriteSet{}
+	}
 	ws.SetBalance(sender, &state.VersionedWrite[uint256.Int]{
 		WriteHeader: state.WriteHeader{Address: sender, Path: state.BalancePath, Version: version},
 		Val:         u256.Sub(acc.Balance, charge),
@@ -2423,7 +2444,8 @@ func chargeSenderAtValidation(txTask *exec.TxTask, result *execResult, version s
 	})
 	// A run that skipped the transfer frame left the recipient credit to validation.
 	if to := msg.To(); !to.IsNil() && to != sender && result.ExecutionResult.Err == nil && !msg.Value().IsZero() {
-		if _, credited := result.TxOut.GetBalance(to); !credited {
+		_, deferred := result.DeferredCredits[to]
+		if _, credited := result.TxOut.GetBalance(to); !credited && !deferred {
 			recipient, err := reader.ReadAccountData(to)
 			if err != nil {
 				return nil, nil, err
@@ -2647,7 +2669,8 @@ type blockExecutor struct {
 	pool      *taskPool
 	// runInc[i] is the highest incarnation ever RUN for task i, enforcing that each
 	// execution uses a strictly ascending incarnation. Init -1.
-	runInc []atomic.Int64
+	runInc            []atomic.Int64
+	noDeferredCredits []atomic.Bool
 	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
 	// already owns: the worker owns all re-execution, so the scheduler dispatches
 	// each task exactly once. Touched only on the exec-loop goroutine.
@@ -2698,13 +2721,14 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 // bits only accumulate across incarnations, so the mask over-approximates the latest read
 // set; the DependsOn re-check filters stale entries at the cost of a redundant check.
 func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
-	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, _ state.ReadHeader) bool {
+	rs.RangeFullHeaders(func(a accounts.Address, p state.AccountPath, _ accounts.StorageKey, hdr state.ReadHeader) bool {
+		paths := hdr.DependencyMask(p)
 		l := be.readerByAddr[a]
 		i, found := slices.BinarySearchFunc(l, taskIdx, cmpReaderTx)
 		if found {
-			l[i].paths |= pathBit(p)
+			l[i].paths |= paths
 		} else {
-			be.readerByAddr[a] = slices.Insert(l, i, addrReader{taskIdx, pathBit(p)})
+			be.readerByAddr[a] = slices.Insert(l, i, addrReader{taskIdx, paths})
 		}
 		return true
 	})
@@ -2920,22 +2944,27 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				}
 			}
 			var ownedWrites *state.WriteSet // a copy this loop made, so it can be extended in place, unlike the worker's TxOut
-			publish := func(ws *state.WriteSet) {
-				be.blockState.FlushWrites(ws, false)
-				if ownedWrites != nil {
-					ownedWrites.MergeFrom(ws)
-				} else {
-					ownedWrites = be.slotWrites(txVersion.TxIndex).Merge(ws)
-				}
-				be.recordWrites(txVersion, ownedWrites)
-				txResult.TxOut = ownedWrites
-			}
-			if chainTx := txTask; chainTx.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
-				senderWrites, charged, err := chargeSenderAtValidation(chainTx, txResult, txVersion, be.blockState.VersionMap, *stateReader)
+			var preFeeWrites *state.WriteSet
+			var err error
+			if len(txResult.DeferredCredits) > 0 {
+				preFeeWrites, err = applyDeferredCredits(txResult.DeferredCredits, txVersion, be.blockState.VersionMap, *stateReader)
 				if err != nil {
 					return nil, err
 				}
-				if senderWrites == nil {
+				if preFeeWrites == nil {
+					be.noDeferredCredits[tx].Store(true)
+					be.validateTasks.clearComplete(tx)
+					be.signalSelfLoopReexec(tx, tx-1)
+					break
+				}
+			}
+			if txTask.ChargesSenderAtValidation(int(txVersion.Incarnation)) {
+				var charged *accounts.Account
+				preFeeWrites, charged, err = chargeSenderAtValidation(txTask, txResult, txVersion, be.blockState.VersionMap, *stateReader, preFeeWrites)
+				if err != nil {
+					return nil, err
+				}
+				if preFeeWrites == nil {
 					be.validateTasks.clearComplete(tx)
 					be.signalSelfLoopReexec(tx, tx-1)
 					break
@@ -2943,23 +2972,26 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// Serial execution reads the sender before charging it; the block access list
 				// needs that read to tell a balance spent to zero from a no-op touch.
 				reads := be.slotReads(txVersion.TxIndex)
-				if sender, err := chainTx.TxSender(); err == nil {
+				if sender, err := txTask.TxSender(); err == nil {
 					reads.SetBalance(sender, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Balance})
 					reads.SetNonce(sender, state.VersionedRead[uint64]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: charged.Nonce})
 				}
 				be.recordReads(txVersion, reads)
+			}
+			if preFeeWrites != nil {
+				be.blockState.FlushWrites(preFeeWrites, false)
+				ownedWrites = be.slotWrites(txVersion.TxIndex).Merge(preFeeWrites)
+				be.recordWrites(txVersion, ownedWrites)
 				// A charge-at-validation sender's gas debit is not in the worker's TxOut, so
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
-				publish(senderWrites)
-				if ownedWrites != nil {
-					txResult.TxOut = ownedWrites
-				}
+				txResult.TxOut = ownedWrites
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
 				return nil, err
 			}
+			txResult.DeferredCredits = nil
 			if !tipWrites.IsEmpty() {
 				// Flush the tip as an Estimate; the whole tx is promoted to Done at the seal point below.
 				be.blockState.FlushWrites(tipWrites, false)
@@ -3649,6 +3681,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		be.poolTasks = make([]*poolTask, len(be.tasks))
 		be.pool = pe.pool
 		be.runInc = make([]atomic.Int64, len(be.tasks))
+		be.noDeferredCredits = make([]atomic.Bool, len(be.tasks))
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}

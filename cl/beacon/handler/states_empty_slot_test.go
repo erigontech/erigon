@@ -353,7 +353,7 @@ func TestStateAtEmptySlotSyncCommittees(t *testing.T) {
 	committee := f.state.CurrentSyncCommittee().GetCommittee()
 	require.Len(t, got.Validators, len(committee))
 	for i, pubkey := range committee {
-		index, ok := f.state.ValidatorIndexByPubkey(pubkey)
+		index, ok := f.state.ValidatorIndexByPubkey(pubkey[:])
 		require.True(t, ok)
 		require.Equal(t, strconv.FormatUint(index, 10), got.Validators[i])
 	}
@@ -414,7 +414,7 @@ func TestStateAtEmptySlotProposerLookahead(t *testing.T) {
 	require.Equal(t, clparams.FuluVersion, f.state.Version())
 	f.fcu.StateAtBlockRootVal[f.parentRoot] = f.parent
 
-	requireJSONData(t, proposerLookaheadIndices(f.state.GetProposerLookahead()), f.get(t, "/proposer_lookahead").Data)
+	requireProposerLookaheadJSONAndSSZ(t, f.server, strconv.FormatUint(slot, 10), false, true, f.state.GetProposerLookahead())
 	testEmptySlotFullState(t, f)
 }
 

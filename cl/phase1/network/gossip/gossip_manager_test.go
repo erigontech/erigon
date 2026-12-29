@@ -2120,6 +2120,9 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(psA.ListPeers(topic)) == 2 && len(psB.ListPeers(topic)) > 0 && len(psC.ListPeers(topic)) > 0
 	}, 5*time.Second, 10*time.Millisecond, "gossip topic never became known to all hosts")
+	require.Eventually(t, func() bool {
+		return hostA.ConnManager().IsProtected(hostC.ID(), "pubsub:"+topic)
+	}, 5*time.Second, 10*time.Millisecond, "A never grafted C into its mesh")
 
 	// B may publish before gossipsub has grafted A into its mesh, so retry
 	// with fresh payloads until A's validator has seen one.
@@ -2317,55 +2320,59 @@ func requireSubscribedEventually(t *testing.T, gm *GossipManager, topic string) 
 }
 
 func TestForkResubscribeCopiesTopicsRegisteredAfterFirstTick(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
-	currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
-	upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
-	clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
-		return slot / cfg.SlotsPerEpoch
-	}).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
-		if epoch >= 1 {
-			return upcomingDigest, nil
-		}
-		return currentDigest, nil
-	}).AnyTimes()
-	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+		currentDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+		upcomingDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+		clock.EXPECT().CurrentForkDigest().Return(currentDigest, nil).AnyTimes()
+		clock.EXPECT().GetCurrentSlot().Return(uint64(5)).AnyTimes()
+		clock.EXPECT().GetSlotTime(gomock.Any()).Return(time.Now().Add(time.Hour)).AnyTimes()
+		clock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+		clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+			return slot / cfg.SlotsPerEpoch
+		}).AnyTimes()
+		clock.EXPECT().ComputeForkDigest(gomock.Any()).DoAndReturn(func(epoch uint64) (common.Bytes4, error) {
+			if epoch >= 1 {
+				return upcomingDigest, nil
+			}
+			return currentDigest, nil
+		}).AnyTimes()
+		gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	registerTestTopic(t, gm, "early_topic")
-	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
+		registerTestTopic(t, gm, "early_topic")
+		requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "early_topic"))
 
-	registerTestTopic(t, gm, "late_topic")
-	requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+		registerTestTopic(t, gm, "late_topic")
+		requireSubscribedEventually(t, gm, composeTopic(upcomingDigest, "late_topic"))
+	})
 }
 
 func TestForkResubscribeCopiesOldDigestTopicsAfterActivation(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
-	oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
-	newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
-	clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
-	clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
-	clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
-	clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
-		return slot / cfg.SlotsPerEpoch
-	}).AnyTimes()
-	clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
-	gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		cfg := &clparams.BeaconChainConfig{SlotsPerEpoch: 8, SecondsPerSlot: 1}
+		oldDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
+		newDigest := common.Bytes4{0x12, 0x34, 0x56, 0x78}
+		clock.EXPECT().CurrentForkDigest().Return(newDigest, nil).AnyTimes()
+		clock.EXPECT().GetCurrentSlot().Return(uint64(8)).AnyTimes()
+		clock.EXPECT().GetCurrentEpoch().Return(uint64(1)).AnyTimes()
+		clock.EXPECT().GetEpochAtSlot(gomock.Any()).DoAndReturn(func(slot uint64) uint64 {
+			return slot / cfg.SlotsPerEpoch
+		}).AnyTimes()
+		clock.EXPECT().ComputeForkDigest(gomock.Any()).Return(newDigest, nil).AnyTimes()
+		gm := NewScoredGossipManagerForTest(t, ctrl, clock, cfg)
 
-	const name = "registered_before_activation"
-	service := &mockService{namesFunc: func() []string { return []string{name} }}
-	subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
-	require.NoError(t, err)
-	require.Equal(t, 1, subscribed)
+		const name = "registered_before_activation"
+		service := &mockService{namesFunc: func() []string { return []string{name} }}
+		subscribed, _, err := gm.addService(GossipService{Service: service, names: service.Names(), validator: gm.newPubsubValidator(service)}, oldDigest)
+		require.NoError(t, err)
+		require.Equal(t, 1, subscribed)
 
-	requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
+		requireSubscribedEventually(t, gm, composeTopic(newDigest, name))
+	})
 }
 
 type forkTransition struct {

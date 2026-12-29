@@ -190,6 +190,8 @@ type BlockResolver interface {
 
 	Miner(ctx context.Context, obj *model.Block, block *uint64) (*model.Account, error)
 
+	OmmerAt(ctx context.Context, obj *model.Block, index int) (*model.Block, error)
+
 	TransactionAt(ctx context.Context, obj *model.Block, index int) (*model.Transaction, error)
 	Logs(ctx context.Context, obj *model.Block, filter model.BlockFilterCriteria) ([]*model.Log, error)
 	Account(ctx context.Context, obj *model.Block, address string) (*model.Account, error)
@@ -2517,7 +2519,8 @@ func (ec *executionContext) _Block_ommerAt(ctx context.Context, field graphql.Co
 			return ec.fieldContext_Block_ommerAt(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.OmmerAt, nil
+			fc := graphql.GetFieldContext(ctx)
+			return ec.Resolvers.Block().OmmerAt(ctx, obj, fc.Args["index"].(int))
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v *model.Block) graphql.Marshaler {
@@ -2531,8 +2534,8 @@ func (ec *executionContext) fieldContext_Block_ommerAt(ctx context.Context, fiel
 	fc = &graphql.FieldContext{
 		Object:     "Block",
 		Field:      field,
-		IsMethod:   false,
-		IsResolver: false,
+		IsMethod:   true,
+		IsResolver: true,
 		Child: func(ctx context.Context, field graphql.CollectedField) (*graphql.FieldContext, error) {
 			return ec.childFields_Block(ctx, field)
 		},
@@ -6216,10 +6219,11 @@ func (ec *executionContext) _Block(ctx context.Context, sel ast.SelectionSet, ob
 				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "ommerAt":
-			out.Values[i] = ec._Block_ommerAt(ctx, field, obj)
-			if out.Values[i] == graphql.RequiredNull {
-				atomic.AddUint32(&out.Invalids, 1)
-			}
+			out.ResolveConcurrently(ec.OperationContext, &deferred, i,
+				true, false,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Block_ommerAt(ctx, field, obj)
+				})
 		case "ommerHash":
 			out.Values[i] = ec._Block_ommerHash(ctx, field, obj)
 			if out.Values[i] == graphql.Null {
@@ -7267,13 +7271,13 @@ func (ec *executionContext) marshalNAddress2string(ctx context.Context, sel ast.
 }
 
 func (ec *executionContext) unmarshalNBigInt2string(ctx context.Context, v any) (string, error) {
-	res, err := graphql.UnmarshalString(v)
+	res, err := scalar.UnmarshalBigInt(v)
 	return res, graphql.ErrorOnPath(ctx, err)
 }
 
 func (ec *executionContext) marshalNBigInt2string(ctx context.Context, sel ast.SelectionSet, v string) graphql.Marshaler {
 	_ = sel
-	res := graphql.MarshalString(v)
+	res := scalar.MarshalBigInt(v)
 	if res == graphql.Null {
 		graphql.AddInvalidNullFromMarshaler(ctx, "BigInt!")
 	}
@@ -7705,7 +7709,7 @@ func (ec *executionContext) unmarshalOBigInt2ᚖstring(ctx context.Context, v an
 	if v == nil {
 		return nil, nil
 	}
-	res, err := graphql.UnmarshalString(v)
+	res, err := scalar.UnmarshalBigInt(v)
 	return &res, graphql.ErrorOnPath(ctx, err)
 }
 
@@ -7715,7 +7719,7 @@ func (ec *executionContext) marshalOBigInt2ᚖstring(ctx context.Context, sel as
 	}
 	_ = sel
 	_ = ctx
-	res := graphql.MarshalString(*v)
+	res := scalar.MarshalBigInt(*v)
 	return res
 }
 

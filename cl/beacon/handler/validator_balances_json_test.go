@@ -112,6 +112,19 @@ func TestValidatorBalancesHTTPGetAndPostExactBytes(t *testing.T) {
 				wantIndices: allIndices,
 			},
 			{
+				name:        "POST without a body",
+				method:      http.MethodPost,
+				path:        "/eth/v1/beacon/states/head/validator_balances",
+				wantIndices: allIndices,
+			},
+			{
+				name:        "POST whitespace body",
+				method:      http.MethodPost,
+				path:        "/eth/v1/beacon/states/head/validator_balances",
+				body:        " \n",
+				wantIndices: allIndices,
+			},
+			{
 				name:        "GET filtered unsorted duplicates and out of bounds",
 				method:      http.MethodGet,
 				path:        "/eth/v1/beacon/states/head/validator_balances?id=5,1,5,3,1,999999," + pubkey2,
@@ -159,8 +172,8 @@ func TestValidatorBalancesHTTPGetAndPostExactBytes(t *testing.T) {
 		reqSSZ.Header.Set("Accept", "application/octet-stream")
 		recSSZ := httptest.NewRecorder()
 		h.mux.ServeHTTP(recSSZ, reqSSZ)
-		require.Equal(t, http.StatusBadRequest, recSSZ.Code)
-		require.Contains(t, recSSZ.Body.String(), beaconhttp.ErrorSszNotSupported.Error())
+		require.Equal(t, http.StatusNotAcceptable, recSSZ.Code)
+		require.Contains(t, recSSZ.Body.String(), "content type must include application/json, got application/octet-stream")
 
 		reqWeighted := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/head/validator_balances?id=0", http.NoBody)
 		reqWeighted.Header.Set("Accept", "application/octet-stream;q=1, application/json;q=0.9")
@@ -403,4 +416,24 @@ func TestResponseValidatorsBalancesUsesTypedFastPathAndStreams(t *testing.T) {
 	marshaledNil, err := json.Marshal(nilBalances)
 	require.NoError(t, err)
 	require.Equal(t, "null", string(marshaledNil))
+}
+
+func TestReadOptionalValidatorIDsBlankBody(t *testing.T) {
+	for _, tc := range []struct {
+		body    string
+		wantErr bool
+	}{
+		{"", false},
+		{" \t\r\n", false},
+		{"\f", true},
+		{"\v", true},
+		{"\u00a0", true},
+	} {
+		t.Run(fmt.Sprintf("%q", tc.body), func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(tc.body))
+			ids, err := readOptionalValidatorIDs(httptest.NewRecorder(), req)
+			require.Equal(t, tc.wantErr, err != nil, err)
+			require.Empty(t, ids)
+		})
+	}
 }

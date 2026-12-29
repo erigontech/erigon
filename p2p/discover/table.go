@@ -27,8 +27,8 @@ package discover
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"slices"
 	"sync"
@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mclock"
 	"github.com/erigontech/erigon/p2p/enode"
-	"github.com/erigontech/erigon/p2p/enr"
 	"github.com/erigontech/erigon/p2p/netutil"
 )
 
@@ -210,10 +209,15 @@ func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	nursery := make([]*enode.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if n.Hostname() != "" && !n.IPAddr().IsValid() {
-			resolved, err := resolveBootnodeHostname(n, tab.log)
+			resolved, err := n.ResolveHostname(context.Background(), tab.cfg.lookupIP, tab.cfg.NetRestrict)
+			if errors.Is(err, enode.ErrNetRestrict) {
+				tab.log.Error("[p2p] Bootstrap node filtered by netrestrict", "id", n.ID(), "err", err)
+				continue
+			}
 			if err != nil {
 				return fmt.Errorf("bad bootstrap node %q: %w", n, err)
 			}
+			tab.log.Debug("Resolved bootstrap node hostname", "name", n.Hostname(), "ip", resolved.IP())
 			n = resolved
 		}
 		if err := n.ValidateComplete(); err != nil {
@@ -227,42 +231,6 @@ func (tab *Table) setFallbackNodes(nodes []*enode.Node) error {
 	}
 	tab.nursery = nursery
 	return nil
-}
-
-// resolveBootnodeHostname resolves the DNS hostname of a bootstrap node to an IP address.
-func resolveBootnodeHostname(n *enode.Node, logger log.Logger) (*enode.Node, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", n.Hostname())
-	if err != nil {
-		return nil, fmt.Errorf("DNS lookup failed for %q: %w", n.Hostname(), err)
-	}
-
-	var ip4, ip6 netip.Addr
-	for _, ip := range ips {
-		if ip.Is4() && !ip4.IsValid() {
-			ip4 = ip
-		}
-		if ip.Is6() && !ip6.IsValid() {
-			ip6 = ip
-		}
-	}
-	if !ip4.IsValid() && !ip6.IsValid() {
-		return nil, fmt.Errorf("no IP addresses found for hostname %q", n.Hostname())
-	}
-
-	rec := n.Record()
-	if ip4.IsValid() {
-		rec.Set(enr.IPv4Addr(ip4))
-	}
-	if ip6.IsValid() {
-		rec.Set(enr.IPv6Addr(ip6))
-	}
-	rec.SetSeq(n.Seq())
-	resolved := enode.SignNull(rec, n.ID()).WithHostname(n.Hostname())
-	logger.Debug("Resolved bootstrap node hostname", "name", n.Hostname(), "ip", resolved.IP())
-	return resolved, nil
 }
 
 // isInitDone returns whether the table's initial seeding procedure has completed.

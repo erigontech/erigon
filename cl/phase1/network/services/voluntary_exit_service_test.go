@@ -761,11 +761,13 @@ func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOther
 		"a second exit of the validator must be ignored however many other validators exited")
 }
 
-func (t *voluntaryExitTestSuite) TestGossipExitOfAnUnknownValidatorLeavesTheSeenSetEmpty() {
+func (t *voluntaryExitTestSuite) TestGossipExitOfAnUnknownValidatorIsRejectedAndLeavesTheSeenSetEmpty() {
 	service, msg := t.exitAtEpochs(100, 100, 0, 0, math.MaxUint64)
 	msg.ImmediateVerification = false
 	msg.SignedVoluntaryExit.VoluntaryExit.ValidatorIndex = 1 << 20
 
-	t.Require().Error(service.ProcessMessage(context.Background(), nil, msg))
+	err := service.ProcessMessage(context.Background(), nil, msg)
+	t.Require().ErrorIs(err, raw.ErrInvalidValidatorIndex)
+	t.Require().NotErrorIs(err, ErrIgnore)
 	t.Require().Empty(service.seen.bits)
 }

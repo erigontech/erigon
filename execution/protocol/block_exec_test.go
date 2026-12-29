@@ -17,6 +17,7 @@
 package protocol
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -257,4 +258,16 @@ func TestExecuteBlockEphemerallyNumbersOnLogBlockWide(t *testing.T) {
 		state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
 	require.NoError(t, err)
 	require.Equal(t, []uint{0, 1}, indices)
+}
+
+func TestExecuteBlockEphemerallyStatelessFailsOnReadError(t *testing.T) {
+	t.Parallel()
+	txn := types.NewContractCreation(0, uint256.NewInt(0), 100_000, uint256.NewInt(0), []byte{byte(vm.PUSH1), 0, byte(vm.BLOCKHASH), byte(vm.STOP)})
+	txn.SetSender(accounts.InternAddress(common.HexToAddress("0xaa")))
+	block := types.NewBlock(&types.Header{Number: *uint256.NewInt(1), GasLimit: 1_000_000}, []types.Transaction{txn}, nil, nil, nil, nil)
+	readErr := errors.New("header read failed")
+	res, err := ExecuteBlockEphemerally(chain.TestChainBerlinConfig, &vm.Config{StatelessExec: true}, func(uint64) (common.Hash, error) { return common.Hash{}, readErr },
+		ethash.NewFaker(), block, state.NewNoopReader(), state.NewNoopWriter(), nil, nil, log.New())
+	require.ErrorIs(t, err, readErr)
+	require.Nil(t, res)
 }

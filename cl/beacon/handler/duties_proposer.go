@@ -204,7 +204,7 @@ func (a *ApiHandler) getDutiesProposerForVersion(r *http.Request, v2 bool) (*bea
 		advanceSlot := advanceEpoch * a.beaconChainCfg.SlotsPerEpoch
 		if err := transition.DefaultMachine.ProcessSlots(stateToAdvance, advanceSlot); err != nil {
 			log.Warn("getDutiesProposer: failed to advance state", "epoch", epoch, "stateEpoch", stateEpoch, "stateVersion", stateVersion, "targetVersion", targetVersion, "err", err)
-			if errors.Is(err, state.ErrNoActiveValidators) || errors.Is(err, shuffling2.ErrNoUnslashedProposers) {
+			if errors.Is(err, shuffling2.ErrNoValidatorsToSelect) {
 				return nil, proposerDutiesUnavailable(epoch, stateEpoch)
 			}
 			return nil, err
@@ -314,7 +314,7 @@ func fillProposerDuties(duties []proposerDuties, s *raw.BeaconState, expectedSlo
 			return err
 		}
 		duties[i] = proposerDuties{
-			Pubkey:         pk,
+			Pubkey:         common.Bytes48(pk),
 			ValidatorIndex: proposerIndex,
 			Slot:           expectedSlot + uint64(i),
 		}
