@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapcfg"
 	chainidentity "github.com/erigontech/erigon/execution/chain/identity"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -99,20 +100,19 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	}
 	defer unlock()
 
-	identity, chainNameErr := getChainNameFromChainData(ctx, logger, dirs.Chaindata)
-	if chainNameErr != nil {
-		logger.Warn("error getting chain name from chaindata", "err", chainNameErr)
-		if !errors.Is(chainNameErr, errChainDataMissing) {
-			return fmt.Errorf("cannot read chaindata; remove %s and run snapshots reset again with --chain: %w", dirs.Chaindata, chainNameErr)
-		}
-	}
-
 	// Check the lineage, we don't want to use the mainnet default, but due to how urfave/cli@v2
 	// works we shouldn't randomly re-add the chain flag in the current command context.
 	explicit := isSetLineage(cliCtx, utils.ChainFlag.Name)
-	requested := cliCtx.String(utils.ChainFlag.Name)
+	var requested string
 	if explicit {
-		identity = identity.WithExplicitName(requested)
+		requested = cliCtx.String(utils.ChainFlag.Name)
+	}
+	identity, err := readChainIdentity(ctx, logger, dirs.Chaindata, requested)
+	if err != nil && !errors.Is(err, errChainDataMissing) && !(explicit && errors.Is(err, rawdb.ErrUnsupportedPolygon)) {
+		if rawdb.CorruptChaindata(err) {
+			return fmt.Errorf("cannot read chaindata; remove %s and run snapshots reset again with --chain: %w", dirs.Chaindata, err)
+		}
+		return err
 	}
 	if identity.Kind == chainidentity.Custom {
 		return fmt.Errorf("chaindata contains a custom or unrecognized genesis %s for stored chain %q", identity.Hash, identity.Name)
@@ -191,39 +191,36 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 	return
 }
 
-func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (chainidentity.Identity, error) {
-	chainDataInfo, err := os.Lstat(chainDataDir)
+func statLink(path string) (os.FileInfo, bool, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil, false, nil
+	}
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(path)
+	}
+	return info, err == nil, err
+}
+
+func readChainIdentity(ctx context.Context, logger log.Logger, chainDataDir, requested string) (chainidentity.Identity, error) {
+	info, exists, err := statLink(chainDataDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return chainidentity.Identity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
-		}
 		return chainidentity.Identity{}, err
 	}
-	if chainDataInfo.Mode()&os.ModeSymlink != 0 {
-		chainDataInfo, err = os.Stat(chainDataDir)
-		if err != nil {
-			return chainidentity.Identity{}, fmt.Errorf("stat chaindata target: %w", err)
-		}
+	if !exists {
+		return chainidentity.Identity{}, fmt.Errorf("%w: %s", errChainDataMissing, chainDataDir)
 	}
-	if !chainDataInfo.IsDir() {
+	if !info.IsDir() {
 		return chainidentity.Identity{}, fmt.Errorf("chaindata path is not a directory: %s", chainDataDir)
 	}
-	databasePath := filepath.Join(chainDataDir, "mdbx.dat")
-	databaseInfo, err := os.Lstat(databasePath)
-	if os.IsNotExist(err) {
-		return chainidentity.Identity{}, nil
-	} else if err != nil {
-		return chainidentity.Identity{}, fmt.Errorf("stat chaindata database: %w", err)
-	}
-	if databaseInfo.Mode()&os.ModeSymlink != 0 {
-		if _, err = os.Stat(databasePath); err != nil {
-			return chainidentity.Identity{}, fmt.Errorf("stat chaindata database target: %w", err)
-		}
+	if _, exists, err := statLink(filepath.Join(chainDataDir, "mdbx.dat")); err != nil || !exists {
+		return chainidentity.Identity{}, err
 	}
 	// Open with only the tables we actually need. Using the full ChaindataTablesCfg
 	// would fail in Accede+Readonly mode if the database was created by an older version
 	// that is missing tables added since then (e.g. GLOAS/ePBS tables added in v3.5.0).
 	db, err := mdbx.New(dbcfg.ChainDB, logger).Path(chainDataDir).
+		Readonly(true).
 		Accede(true).
 		WithTableCfg(ChaindataSchemaForGenesis).
 		Open(ctx)
@@ -234,7 +231,11 @@ func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainData
 	// See tool.ChainConfigFromDB for another example, but that panics on errors.
 	var result chainidentity.Identity
 	err = db.View(ctx, func(tx kv.Tx) (err error) {
-		result, _, err = genesiswrite.ReadGenesisIdentity(tx, nil, nil, true)
+		identity, _, config, err := genesiswrite.ReadGenesisIdentity(tx, nil, nil, true)
+		if err == nil && identity.Kind != chainidentity.Empty && config == nil {
+			return errors.New("missing genesis config")
+		}
+		result = identity.WithName(requested, config)
 		return err
 	})
 	if err != nil {

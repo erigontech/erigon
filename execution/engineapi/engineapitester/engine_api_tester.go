@@ -40,7 +40,6 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -366,7 +365,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		ctx,
 		ethNode,
 		&ethConfig,
-		args.DownloaderCfg,
+		nil,
 		logger,
 		nil,
 		eth.WithStateTransitionObserver(args.StateTransitionObserver),
@@ -493,7 +492,6 @@ type EngineApiTesterInitArgs struct {
 	MaintenanceObserver     state.MaintenanceObserver
 	EnableTestingAPI        bool
 	EnableDebugAPI          bool
-	DownloaderCfg           *downloadercfg.Cfg
 	NoGenesisCommit         bool
 }
 

@@ -64,11 +64,8 @@ func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logge
 	var chainConfig *chain.Config
 	var genesisBlock *types.Block
 	if err := db.Update(context.Background(), func(tx kv.RwTx) (err error) {
-		identity, err := resolveChainIdentity(tx, config)
-		if err != nil {
-			return err
-		}
-		chainConfig, genesisBlock, err = setupGenesisTx(tx, config, identity.Name, dirs, logger)
+		var identity chainidentity.Identity
+		identity, chainConfig, genesisBlock, err = setupGenesisTx(tx, config, dirs, logger)
 		if err == nil {
 			config.Snapshot.ChainName = identity.PublicName()
 		}
@@ -360,6 +357,7 @@ func ParseStartArgsForTest(t *testing.T, cfg *ethconfig.Config, args ...string) 
 		new(utils.ChainFlag), new(utils.DownloaderAddrFlag), new(utils.NetworkIdFlag), new(utils.SnapChainTomlURLFlag), &utils.WebSeedsFlag,
 		new(utils.CaplinArchiveBlocksFlag), new(utils.CaplinArchiveStatesFlag), new(utils.CaplinArchiveBlobsFlag), new(utils.CaplinArchiveBlobsFromSlotFlag), new(utils.CaplinEnableSnapshotGeneration),
 		new(utils.DevSlotTimeFlag), new(utils.DevValidatorSeedFlag), new(utils.DevValidatorCountFlag), new(utils.OverrideGenesisFlag), new(utils.NoDiscoverFlag), new(utils.KeepStoredChainConfigFlag),
+		new(utils.ExternalConsensusFlag),
 	}
 	argv := append([]string{"erigon"}, args...)
 	var dl *downloadercfg.Cfg

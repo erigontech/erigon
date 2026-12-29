@@ -32,7 +32,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/erigontech/mdbx-go/mdbx"
 	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -87,7 +86,6 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/chainreader"
 	execp2p "github.com/erigontech/erigon/execution/p2p"
-	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync"
@@ -326,10 +324,7 @@ func New(
 	stack.Config().ExecWorkerCount = config.Sync.ExecWorkerCount
 	rawChainDB, err := node.OpenDatabase(ctx, stack.Config(), dbcfg.ChainDB, "", false, logger)
 	if err != nil {
-		if errors.Is(err, mdbx.Invalid) || errors.Is(err, mdbx.Corrupted) {
-			return nil, unreadableChaindata(err)
-		}
-		return nil, err
+		return nil, unreadableChaindata(err)
 	}
 	latestBlockBuiltStore := builder.NewLatestBlockBuiltStore()
 	var identity chainidentity.Identity
@@ -337,11 +332,7 @@ func New(
 	var genesis *types.Block
 
 	if err := rawChainDB.Update(context.Background(), func(tx kv.RwTx) (err error) {
-		identity, err = resolveChainIdentity(tx, config)
-		if err != nil {
-			return err
-		}
-		chainConfig, genesis, err = setupGenesisTx(tx, config, identity.Name, dirs, logger)
+		identity, chainConfig, genesis, err = setupGenesisTx(tx, config, dirs, logger)
 		if err != nil {
 			return err
 		}
@@ -1243,6 +1234,9 @@ func (s *Ethereum) ChainKV() kv.RwDB            { return s.chainDB }
 func (s *Ethereum) NetVersion() (uint64, error) { return s.networkID, nil }
 
 func unreadableChaindata(err error) error {
+	if !rawdb.CorruptChaindata(err) {
+		return err
+	}
 	return fmt.Errorf("cannot read chaindata; remove the chaindata directory and run again with --chain: %w", err)
 }
 
@@ -1251,7 +1245,7 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 	if config.GenesisFromFile {
 		osaka, amsterdam = nil, nil
 	}
-	identity, saved, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam, !config.GenesisFromFile)
+	identity, saved, storedConfig, err := genesiswrite.ReadGenesisIdentity(tx, osaka, amsterdam, !config.GenesisFromFile)
 	if err != nil {
 		return chainidentity.Identity{}, unreadableChaindata(err)
 	}
@@ -1283,57 +1277,43 @@ func resolveChainIdentity(tx kv.Tx, config *ethconfig.Config) (chainidentity.Ide
 		if hash != identity.Hash {
 			return chainidentity.Identity{}, &genesiswrite.GenesisMismatchError{Stored: identity.Hash, New: hash}
 		}
+		if identity.Kind == chainidentity.Known && genesis.Config.ChainName != identity.Name && chainidentity.New(hash, genesis.Config.ChainName).Kind == chainidentity.Known {
+			g := *genesis
+			g.Config = storedConfig
+			config.Genesis = &g
+		}
 	}
 	checkName := config.ExplicitChain || (!config.GenesisFromFile && effective != "")
-	if checkName && !config.ExplicitChain && identity.Kind == chainidentity.Custom && identity.Name == "" {
-		spec, err := chainspec.ChainSpecByName(effective)
-		if err != nil {
-			return identity, err
-		}
-		storedConfig, err := rawdb.ReadChainConfig(tx, identity.Hash)
-		if err != nil {
-			return identity, err
-		}
-		if storedConfig == nil {
-			saved, readErr := rawdb.ReadGenesis(tx)
-			if readErr != nil {
-				return identity, readErr
-			}
-			if saved != nil {
-				storedConfig = saved.Config
-			}
-		}
-		if storedConfig == nil || storedConfig.ChainID == nil || spec.Config == nil || spec.Config.ChainID == nil || !storedConfig.ChainID.Eq(spec.Config.ChainID) {
-			checkName = false
-		}
-	}
-	if checkName {
-		identity = identity.WithExplicitName(effective)
+	if checkName && (storedConfig != nil || config.ExplicitChain) {
+		identity = identity.WithName(effective, storedConfig)
 	}
 	if identity.Kind == chainidentity.Known && checkName && identity.Name != effective {
 		return identity, fmt.Errorf("stored chain %q does not match effective chain %q", identity.Name, effective)
 	}
-	if identity.Kind == chainidentity.Custom && config.ExplicitChain && effective != networkname.Dev {
-		return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
+	if identity.Kind == chainidentity.Custom && config.ExplicitChain {
+		if effective != networkname.Dev || storedConfig == nil || storedConfig.ChainID == nil || !storedConfig.ChainID.Eq(chainspec.DeveloperGenesisBlock().Config.ChainID) {
+			return identity, fmt.Errorf("explicit chain %q does not match custom genesis %x", effective, identity.Hash)
+		}
 	}
 	return identity, nil
 }
 
-func setupGenesisTx(tx kv.RwTx, config *ethconfig.Config, chainName string, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+func setupGenesisTx(tx kv.RwTx, config *ethconfig.Config, dirs datadir.Dirs, logger log.Logger) (chainidentity.Identity, *chain.Config, *types.Block, error) {
+	identity, err := resolveChainIdentity(tx, config)
+	if err != nil {
+		return identity, nil, nil, err
+	}
 	genesisSpec, err := selectGenesis(tx, config)
 	if err != nil {
-		return nil, nil, err
+		return identity, nil, nil, unreadableChaindata(err)
 	}
-	chainConfig, genesisBlock, err := genesiswrite.WriteGenesisBlock(tx, genesisSpec, chainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
-	if errors.Is(err, protocol.ErrNoGenesis) {
-		return nil, nil, unreadableChaindata(err)
-	}
+	chainConfig, genesisBlock, err := genesiswrite.WriteGenesisBlock(tx, genesisSpec, identity.Name, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
 	if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
 		// The rejected config is not written, so starting would run this process on a schedule
 		// the database contradicts, with no path back to agreement short of a rewind.
-		return nil, nil, fmt.Errorf("incompatible chain config: %w", err)
+		return identity, nil, nil, fmt.Errorf("incompatible chain config: %w", err)
 	}
-	return chainConfig, genesisBlock, err
+	return identity, chainConfig, genesisBlock, unreadableChaindata(err)
 }
 
 func notifyBlockchainInit(tracer *tracers.Tracer, chainConfig *chain.Config) {

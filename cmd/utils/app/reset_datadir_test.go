@@ -74,10 +74,6 @@ func TestGetChainNameFromChainData_OldSchema(t *testing.T) {
 	logger := log.New()
 	chainDataDir := filepath.Join(t.TempDir(), "chaindata")
 
-	// Create a database with ONLY the two tables needed for chain-name discovery.
-	// This is the most extreme old-schema scenario: everything except the metadata
-	// tables is missing. If getChainNameFromChainData depends on any other table,
-	// this test catches it.
 	db, err := mdbx.New(dbcfg.ChainDB, logger).
 		Path(chainDataDir).
 		WithTableCfg(ChaindataSchemaForGenesis).
@@ -87,7 +83,7 @@ func TestGetChainNameFromChainData_OldSchema(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "mainnet", 1)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
+	result, err := readChainIdentity(ctx, logger, chainDataDir, "")
 	require.NoError(t, err, "should not fail on a DB with only metadata tables")
 	require.NotEqual(t, common.Hash{}, result.Hash, "chain name should be detected")
 	require.Equal(t, "mainnet", result.Name)
@@ -110,7 +106,7 @@ func TestGetChainNameFromChainData_CurrentSchema(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "mainnet", 1)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
+	result, err := readChainIdentity(ctx, logger, chainDataDir, "")
 	require.NoError(t, err, "should not fail on a current-schema DB")
 	require.NotEqual(t, common.Hash{}, result.Hash)
 	require.Equal(t, "mainnet", result.Name)
@@ -132,7 +128,7 @@ func TestGetChainNameFromChainData_NonMainnet(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "sepolia", 11155111)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
+	result, err := readChainIdentity(ctx, logger, chainDataDir, "")
 	require.NoError(t, err)
 	require.NotEqual(t, common.Hash{}, result.Hash)
 	require.Equal(t, "sepolia", result.Name)
@@ -154,7 +150,7 @@ func TestGetChainNameFromChainData_EmptyDB(t *testing.T) {
 	db.Close()
 
 	// No chain metadata written — the function should return Ok=false with no error.
-	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
+	result, err := readChainIdentity(ctx, logger, chainDataDir, "")
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, result.Hash, "empty DB should not yield a chain name")
 }
@@ -166,7 +162,7 @@ func TestGetChainNameFromChainData_NonExistentDir(t *testing.T) {
 	logger := log.New()
 	chainDataDir := filepath.Join(t.TempDir(), "nonexistent", "chaindata")
 
-	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
+	result, err := readChainIdentity(ctx, logger, chainDataDir, "")
 	require.Error(t, err)
 	require.Equal(t, common.Hash{}, result.Hash)
 }
@@ -274,6 +270,11 @@ func writeResetIdentity(t *testing.T, dirs datadir.Dirs, name string, hash commo
 	if spec, err := chainspec.ChainSpecByName(name); err == nil {
 		cfg.ChainID = spec.Config.ChainID
 	}
+	writeResetConfig(t, dirs, hash, cfg)
+}
+
+func writeResetConfig(t *testing.T, dirs datadir.Dirs, hash common.Hash, cfg *chain.Config) {
+	t.Helper()
 	writeResetDB(t, dirs, func(tx kv.RwTx) error {
 		if err := rawdb.WriteCanonicalHash(tx, hash, 0); err != nil {
 			return err
@@ -434,6 +435,19 @@ func TestResetWithoutChainUsesStoredNameOnSharedGenesis(t *testing.T) {
 	}
 }
 
+func TestResetRejectsUnnamedShadowFork(t *testing.T) {
+	resetCase(t, "mainnet", func(t *testing.T, dirs datadir.Dirs) {
+		spec := chainspec.Mainnet
+		cfg := spec.Config.Copy()
+		cfg.ChainName = ""
+		cfg.OsakaTime = common.NewUint64(*cfg.OsakaTime + 1)
+		writeResetConfig(t, dirs, spec.GenesisHash, cfg)
+		err := runSnapshotsReset(t, dirs, spec.Name)
+		require.ErrorContains(t, err, "custom")
+		requireNoReset(t, dirs, true)
+	})
+}
+
 func TestResetAcceptsMatchingChain(t *testing.T) {
 	for _, spec := range []chainspec.Spec{chainspec.Sepolia, chainspec.Mainnet, chainspec.Bloatnet} {
 		resetCase(t, spec.Name, func(t *testing.T, dirs datadir.Dirs) {
@@ -442,7 +456,9 @@ func TestResetAcceptsMatchingChain(t *testing.T) {
 		})
 	}
 	resetCase(t, "empty_name", func(t *testing.T, dirs datadir.Dirs) {
-		writeResetIdentity(t, dirs, "", chainspec.Sepolia.GenesisHash)
+		cfg := chainspec.Sepolia.Config.Copy()
+		cfg.ChainName = ""
+		writeResetConfig(t, dirs, chainspec.Sepolia.GenesisHash, cfg)
 		requireResetByChain(t, dirs, "sepolia", "sepolia")
 	})
 }
@@ -480,7 +496,7 @@ func writeUnreadableResetDB(t *testing.T, dirs datadir.Dirs, badConfig bool) {
 		})
 	} else {
 		require.NoError(t, os.Mkdir(dirs.Chaindata, 0o700))
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), []byte("invalid MDBX"), 0o600))
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Chaindata, "mdbx.dat"), []byte(strings.Repeat("invalid MDBX", 4096)), 0o600))
 		addResetSentinel(t, dirs)
 	}
 }
@@ -560,6 +576,7 @@ func TestResetRejectsMalformedBlockZeroHash(t *testing.T) {
 			})
 			err := runSnapshotsReset(t, dirs, "sepolia")
 			require.Error(t, err)
+			requireNoDeleteAdvice(t, dirs, err)
 			requireNoReset(t, dirs, true)
 		})
 	}

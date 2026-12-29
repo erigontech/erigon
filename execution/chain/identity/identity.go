@@ -17,7 +17,10 @@
 package chainidentity
 
 import (
+	"reflect"
+
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -47,13 +50,24 @@ func New(hash common.Hash, name string) Identity {
 	return id
 }
 
-func (id Identity) WithExplicitName(name string) Identity {
-	if id.Kind == Custom && id.Name == "" {
-		if named := New(id.Hash, name); named.Kind == Known {
-			return named
-		}
+func SameConfigExceptName(a, b *chain.Config) bool {
+	if a == nil || b == nil {
+		return false
 	}
-	return id
+	c := a.Copy()
+	c.ChainName = b.ChainName
+	return reflect.DeepEqual(c, b)
+}
+
+func (id Identity) WithName(name string, stored *chain.Config) Identity {
+	if id.Kind != Custom || id.Name != "" {
+		return id
+	}
+	spec, err := chainspec.ChainSpecByName(name)
+	if err != nil || spec.GenesisHash != id.Hash || (stored != nil && !SameConfigExceptName(stored, spec.Config)) {
+		return id
+	}
+	return Identity{Hash: id.Hash, Name: name, Kind: Known}
 }
 
 func (id Identity) PublicName() string {

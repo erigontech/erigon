@@ -2530,8 +2530,6 @@ func boolFlagOpt(ctx *cli.Command, flag *cli.BoolFlag) g.Option[bool] {
 	return g.None[bool]()
 }
 
-// setOverrideGenesis must run after chain defaults so they cannot replace
-// the supplied genesis or network ID, or restore default DNS discovery.
 func setOverrideGenesis(ctx *cli.Command, cfg *ethconfig.Config) error {
 	// An explicitly empty path must fail instead of selecting the default chain.
 	if !ctx.IsSet(OverrideGenesisFlag.Name) {
@@ -2558,9 +2556,6 @@ func setOverrideGenesis(ctx *cli.Command, cfg *ethconfig.Config) error {
 	}
 	cfg.Genesis = genesis
 	cfg.GenesisFromFile = true
-	if !ctx.IsSet(DNSDiscoveryFlag.Name) {
-		cfg.EthDiscoveryURLs = nil
-	}
 	return nil
 }
 
