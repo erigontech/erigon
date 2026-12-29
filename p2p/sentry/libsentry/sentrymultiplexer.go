@@ -562,6 +562,10 @@ func (m *sentryMultiplexer) PeerById(ctx context.Context, in *sentryproto.PeerBy
 }
 
 func (m *sentryMultiplexer) PeerEvents(ctx context.Context, in *sentryproto.PeerEventsRequest, opts ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+	// Replay starts on a successful open. Fan-in reports open errors only on Recv.
+	if len(m.clients) == 1 {
+		return m.clients[0].PeerEvents(ctx, in, opts...)
+	}
 	return streamFanIn(ctx, m.clients,
 		func(gctx context.Context, client *client) (sentryproto.Sentry_PeerEventsClient, error) {
 			return client.PeerEvents(gctx, in, opts...)

@@ -46,6 +46,61 @@ import (
 	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
 
+func expectPeerStream(t *testing.T, client *direct.MockSentryClient) *libsentry.SentryStreamS[*sentryproto.PeerEvent] {
+	t.Helper()
+	server, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
+	client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *sentryproto.PeerEventsRequest, _ ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+			stream.Ctx = ctx
+			return stream, nil
+		})
+	return server
+}
+
+func TestPeerTrackerFailedReconnect(t *testing.T) {
+	for _, failure := range []string{"SetStatus", "PeerEvents"} {
+		t.Run(failure, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				test := newMessageListenerTest(t)
+				defer test.ctxCancel()
+				client := test.sentryClient
+				test.messageListener.sentryClient = libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{client})
+				client.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil)
+				first := expectPeerStream(t, client)
+				unavailable := status.Error(codes.Unavailable, "offline")
+				if failure == "SetStatus" {
+					client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil)
+					client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
+				} else {
+					client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
+				}
+				client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
+				expectPeerStream(t, client)
+				tracker := NewPeerTracker(test.logger, test.messageListener)
+				done := make(chan error, 1)
+				go func() { done <- tracker.Run(test.ctx) }()
+				peer := PeerIdFromUint64(1)
+				require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}))
+				synctest.Wait()
+				require.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+				first.Err(unavailable)
+				synctest.Wait()
+				time.Sleep(3500 * time.Millisecond)
+				synctest.Wait()
+				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+				time.Sleep(2 * time.Second)
+				synctest.Wait()
+				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+				time.Sleep(time.Second)
+				synctest.Wait()
+				require.Empty(t, tracker.ListPeers(), "the replacement stream has an empty replay")
+				test.ctxCancel()
+				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
+}
+
 func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		test := newMessageListenerTest(t)
@@ -53,8 +108,8 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		offline := direct.NewMockSentryClient(gomock.NewController(t))
 		clients := []sentryproto.SentryClient{offline, test.sentryClient}
 		test.messageListener.sentryClient = libsentry.NewSentryMultiplexer(clients)
-		first, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
-		other, healthy := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
+		first := expectPeerStream(t, offline)
+		other := expectPeerStream(t, test.sentryClient)
 		for _, c := range []*direct.MockSentryClient{offline, test.sentryClient} {
 			c.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil).AnyTimes()
 			c.EXPECT().MarkDisconnected().AnyTimes()
@@ -62,8 +117,6 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		offline.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil)
 		offline.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, status.Error(codes.Unavailable, "offline")).MinTimes(1)
 		test.sentryClient.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
-		offline.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
-		test.sentryClient.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(healthy, nil)
 		pt := NewPeerTracker(test.logger, test.messageListener)
 		done := make(chan error, 1)
 		go func() { done <- pt.Run(test.ctx) }()
@@ -94,7 +147,7 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		synctest.Wait()
 		first.Close()
 		synctest.Wait()
-		time.Sleep(6 * time.Second)
+		time.Sleep(11 * time.Second)
 		synctest.Wait()
 		require.ElementsMatch(t, []*PeerId{shared, keep}, pt.ListPeers())
 		require.Equal(t, []*PeerId{shared}, pt.ListPeersMayHaveBlockNum(100))
@@ -137,7 +190,7 @@ func TestPeerTrackerUnavailableReplay(t *testing.T) {
 	testPeerTrackerStreamReplay(t, func(first *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
 		first.Err(status.Error(codes.Unavailable, "reconnect"))
 		synctest.Wait()
-		time.Sleep(time.Second)
+		time.Sleep(2900 * time.Millisecond)
 	}, true)
 }
 
@@ -159,11 +212,8 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 	synctest.Test(t, func(t *testing.T) {
 		test := newMessageListenerTest(t)
 		defer test.ctxCancel()
-		first, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
-		second, replay := libsentry.NewSentryStream[*sentryproto.PeerEvent](test.ctx)
-		for _, source := range []sentryproto.Sentry_PeerEventsClient{stream, replay} {
-			test.sentryClient.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
-		}
+		first := expectPeerStream(t, test.sentryClient)
+		second := expectPeerStream(t, test.sentryClient)
 		test.mockSentryStreams()
 		tracker := NewPeerTracker(test.logger, test.messageListener)
 		done := make(chan error, 1)
@@ -185,7 +235,7 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 		require.Empty(t, tracker.ListPeers())
 		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))
 		synctest.Wait()
-		time.Sleep(6 * time.Second) // An old expiry must not clear the new stream.
+		time.Sleep(11 * time.Second) // An old expiry must not clear the new stream.
 		synctest.Wait()
 		require.Equal(t, []*PeerId{keep}, tracker.ListPeers())
 		require.Empty(t, tracker.ListPeersMayHaveBlockNum(100))

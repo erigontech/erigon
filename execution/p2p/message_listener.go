@@ -200,14 +200,14 @@ func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.
 			withdraw()
 			replaced := make(chan struct{})
 			current = replaced
-			// The pump cancels streamCtx when it exits. Bridge the usual 3s
-			// reconnect delay but expire the snapshot if setup stays blocked.
+			// Allow several reconnect attempts before expiring this source.
+			// A replacement stops the old timer even during rapid reconnects.
 			wg.Go(func() {
 				<-streamCtx.Done()
 				select {
 				case <-ctx.Done():
 				case <-replaced:
-				case <-time.After(5 * time.Second):
+				case <-time.After(10 * time.Second):
 					mu.Lock()
 					defer mu.Unlock()
 					if current == replaced {

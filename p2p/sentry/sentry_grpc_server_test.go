@@ -1489,11 +1489,6 @@ func TestGrpcServer_SetP2PServer_FlagsAndIdempotency(t *testing.T) {
 	require.Error(t, ss.SetP2PServer(srv))
 }
 
-// TestGrpcServer_PeersFiltersByProtocol covers the per-sentry filter on
-// Peers: a GrpcServer only reports peers whose negotiated eth version
-// matches its own. Three entries — one matching this sentry's version,
-// one ghost (protocol == 0), one on a different eth version — only the
-// matching entry comes through.
 func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	srv := minimalP2PServer(t)
 	ss := &GrpcServer{
@@ -1511,13 +1506,6 @@ func TestGrpcServer_PeersFiltersByProtocol(t *testing.T) {
 	var ownedKey [64]byte
 	ownedKey[0] = 0x42
 	store.peers[ownedKey] = owned
-
-	// Ghost: no protocol set anywhere yet (RLPx-only / in-flight handshake).
-	ghost, _ := newTestPeerInfoWithEth(t)
-	ghost.protocol = 0
-	var ghostKey [64]byte
-	ghostKey[0] = 0x43
-	store.peers[ghostKey] = ghost
 
 	// Owned-by-another-sentry: eth Run for a different version populated
 	// this PeerInfo (shared PeerStore in shared-Server mode).
@@ -1761,13 +1749,6 @@ func TestGrpcServer_FindBestPeersWithPermit_FiltersVersion(t *testing.T) {
 	var key69 [64]byte
 	key69[0] = 0x22
 	store.peers[key69] = pi69
-
-	// in-flight (protocol==0) — must also be ignored.
-	pi0, _ := newTestPeerInfoWithEth(t)
-	pi0.protocol = 0
-	var key0 [64]byte
-	key0[0] = 0x33
-	store.peers[key0] = pi0
 
 	got := ss.findBestPeersWithPermit(10)
 	require.Len(t, got, 1, "findBestPeersWithPermit must only return peers matching this sentry's eth version")

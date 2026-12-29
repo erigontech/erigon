@@ -197,10 +197,6 @@ func (pi *PeerInfo) Height() uint64 {
 
 // SetEthProtocol sets the negotiated ETH protocol version.
 func (pi *PeerInfo) SetEthProtocol(version uint) {
-	if version == 0 {
-		return
-	}
-
 	pi.lock.Lock()
 	pi.protocol = version
 	pi.lock.Unlock()
@@ -920,11 +916,7 @@ func (ss *GrpcServer) rangePeers(f func(peerInfo *PeerInfo) bool) {
 	store.mu.RLock()
 	defer store.mu.RUnlock()
 	for _, peerInfo := range store.peers {
-		if peerInfo == nil {
-			continue
-		}
-		cont := f(peerInfo)
-		if !cont {
+		if !f(peerInfo) {
 			break
 		}
 	}

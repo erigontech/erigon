@@ -188,7 +188,6 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	defer pt.mu.Unlock()
 
 	delete(pt.peerSyncProgresses, *peerId)
-	pt.previousProgress.Remove(*peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
 
