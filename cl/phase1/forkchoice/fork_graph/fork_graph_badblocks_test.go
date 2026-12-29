@@ -279,6 +279,7 @@ func TestForkGraphBelowBoundaryCommitKeepsBlockInvalid(t *testing.T) {
 			sawValid.Store(!g.IsBlockInvalid(root))
 		}
 	})
+	defer stop.Store(true)
 	for range 200_000 {
 		_, result, err := g.CommitChainSegment(seg)
 		require.NoError(t, err)
