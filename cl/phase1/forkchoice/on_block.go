@@ -1169,8 +1169,9 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 	}
 	if !local {
 		// An identical copy may have lowered the receipt time while NewPayload ran.
-		receivedAt := f.forgetPendingEnvelopeArrival(pending)
-		if sameSignature && !receivedAt.IsZero() {
+		if !sameSignature {
+			f.forgetPendingEnvelopeArrival(pending)
+		} else if receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{}); !receivedAt.IsZero() {
 			f.RecordKnownEnvelopeArrival(pending, receivedAt)
 		}
 	}

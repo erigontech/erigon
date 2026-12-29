@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"sync"
 
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -43,6 +44,8 @@ type envelopeIndexRepairToken struct {
 	blockNumber uint64
 	blockHash   common.Hash
 	signature   common.Bytes96
+	// Only the caller holds the disk copy. The repair queue stores index values alone.
+	persisted *cltypes.SignedExecutionPayloadEnvelope
 }
 
 type envelopeIndexRepairTracker struct {

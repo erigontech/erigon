@@ -372,7 +372,7 @@ func (s *executionPayloadService) processMessage(
 	s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
 	if preclaimedAdmission == nil && s.pending.count.Load() == 0 {
 		// This live copy just passed gossip validation.
-		s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
+		s.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
 	} else if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
 		if preclaimedAdmission == nil {
 			receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)

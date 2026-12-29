@@ -311,7 +311,7 @@ type ForkChoiceStore struct {
 	executionPayloadFirstSeen   map[common.Hash]executionPayloadArrival
 	pendingEnvelopeArrivalOnce  sync.Once
 	pendingEnvelopeArrivalMu    sync.Mutex
-	pendingEnvelopeArrival      *statelru.Cache[pendingEnvelopeArrivalKey, time.Time]
+	pendingEnvelopeArrival      *statelru.Cache[pendingEnvelopeArrivalKey, pendingEnvelopeReceipt]
 
 	// db is used to persist execution payload indices (block number/hash) when an envelope
 	// is accepted in OnExecutionPayload. May be nil (e.g. in tests), in which case the
@@ -328,6 +328,11 @@ type envelopeIndexWrite struct {
 type pendingEnvelopeArrivalKey struct {
 	root     common.Hash
 	envelope *cltypes.SignedExecutionPayloadEnvelope
+}
+
+type pendingEnvelopeReceipt struct {
+	receivedAt time.Time
+	validated  bool
 }
 
 type executionPayloadArrival struct {

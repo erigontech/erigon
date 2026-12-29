@@ -818,6 +818,39 @@ func TestPostEnvelopeHeldByGossip(t *testing.T) {
 	}
 }
 
+func TestPostEnvelopeWithoutClaimKeepsReceipt(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		claimErr error
+		status   int
+	}{
+		{name: "busy", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, status: http.StatusServiceUnavailable},
+		{name: "client left while waiting", claimErr: context.Canceled, status: http.StatusBadRequest},
+	} {
+		for _, mode := range []string{"gossip", "consensus"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					f := newEnvelopeContentsFixture(t, 0, 2)
+					early := time.Now()
+					var remembered time.Time
+					f.forkchoice.RememberEnvelopeArrivalFunc = func(signed *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
+						require.True(t, signed.Equal(f.signedEnvelope))
+						remembered = at
+					}
+					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+						time.Sleep(2 * time.Millisecond)
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
+					}
+					response := f.postAllBlobs(false, "?broadcast_validation="+mode)
+					require.Equal(t, tc.status, response.Code, response.Body.String())
+					require.Equal(t, early, remembered)
+					f.requireNoArrival()
+				})
+			})
+		}
+	}
+}
+
 func TestPostEnvelopeAlreadySeenSkipsLaterRead(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
 	f.markSeenThroughGossip()
