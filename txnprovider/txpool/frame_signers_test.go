@@ -31,27 +31,22 @@ import (
 
 func TestFramePoolSignerLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name                 string
-		canonical, paymaster bool
-		limit                int
+		name      string
+		canonical bool
+		limit     int
 	}{
 		{name: "other", limit: 16},
 		{name: "canonical", canonical: true, limit: 64},
-		{name: "paymaster other", paymaster: true, limit: 16},
-		{name: "paymaster canonical", paymaster: true, canonical: true, limit: 64},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := chain.AllProtocolChanges.Copy()
 			cfg.BogotaTime = common.NewUint64(0)
 			ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
-			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true, Canonical: tc.canonical, Paymaster: tc.paymaster}
-			backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, paymaster: tc.paymaster, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(common.Address{9}), CodeAllowed: true, Canonical: tc.canonical}
+			backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			pool.ethBackend = backend
-			add := func(senderID, payerID int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
+			add := func(senderID int, tip, fee uint64) (*TxnSlot, txpoolcfg.DiscardReason) {
 				sender := common.Address{1, byte(senderID)}
-				if tc.paymaster {
-					backend.payer = common.Address{2, byte(payerID)}
-				}
 				slot := framePoolSlot(t, sender, tip, fee)
 				var txns TxnSlots
 				txns.Append(slot, sender[:], true)
@@ -60,21 +55,17 @@ func TestFramePoolSignerLimits(t *testing.T) {
 				return slot, reasons[0]
 			}
 			for i := range tc.limit {
-				_, reason := add(i, i, 1, 2)
+				_, reason := add(i, 1, 2)
 				require.Equal(t, txpoolcfg.Success, reason)
 			}
-			_, reason := add(tc.limit, tc.limit, 1, 2)
+			_, reason := add(tc.limit, 1, 2)
 			require.Equal(t, txpoolcfg.FrameSignerLimit, reason)
-			replacement, reason := add(0, 0, 2, 4)
+			replacement, reason := add(0, 2, 4)
 			require.Equal(t, txpoolcfg.Success, reason, "a replacement reuses its signer slot")
-			if tc.paymaster {
-				replacement, reason = add(0, tc.limit+2, 4, 8)
-				require.Equal(t, txpoolcfg.Success, reason, "a replacement can transfer its slot to another paymaster")
-			}
-			_, reason = add(tc.limit, tc.limit, 3, 6)
+			_, reason = add(tc.limit, 3, 6)
 			require.Equal(t, txpoolcfg.FrameSignerLimit, reason, "replacement preserves the full share")
 			signer.Canonical = !tc.canonical
-			_, reason = add(tc.limit, 0, 2, 4)
+			_, reason = add(tc.limit, 2, 4)
 			require.Equal(t, txpoolcfg.Success, reason, "the other digest share remains available")
 			signer.Canonical = tc.canonical
 			pool.lock.Lock()
@@ -82,7 +73,7 @@ func TestFramePoolSignerLimits(t *testing.T) {
 			pool.removeFromSubPool(previous, "test removal")
 			pool.discardLocked(previous, txpoolcfg.Mined)
 			pool.lock.Unlock()
-			_, reason = add(tc.limit+1, tc.limit+1, 1, 2)
+			_, reason = add(tc.limit+1, 1, 2)
 			require.Equal(t, txpoolcfg.Success, reason, "removal releases the signer slot")
 		})
 	}
@@ -118,7 +109,7 @@ func TestFramePoolSignerCodeClass(t *testing.T) {
 			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 			address := common.Address{9}
 			signer := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(address), CodeAllowed: tc.initialCodeAllowed}
-			backend := &frameValidationBackend{payer: sender, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
+			backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{signer}}
 			if tc.helper {
 				backend.dependencies = append(backend.dependencies, signer.Address)
 			}
@@ -163,7 +154,7 @@ func TestFramePoolSignerRevalidationLimit(t *testing.T) {
 	ctx, pool, _, _, _ := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash, cfg)
 	full, changing := common.Address{9}, common.Address{10}
 	dependency := &remoteproto.FrameSignerDependency{Address: gointerfaces.ConvertAddressToH160(full), CodeAllowed: true}
-	backend := &frameValidationBackend{payer: common.Address{8}, balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{dependency}}
+	backend := &frameValidationBackend{balance: 100_000_000, valid: true, signers: []*remoteproto.FrameSignerDependency{dependency}}
 	pool.ethBackend = backend
 	var last *TxnSlot
 	for i := 0; i <= frameSignerOtherLimit; i++ {

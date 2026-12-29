@@ -19,6 +19,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/node/gointerfaces/sentinelproto"
 )
@@ -125,4 +127,36 @@ func TestPeerFilterKeepsEachValueOnce(t *testing.T) {
 	filter, err := peerFilter(r, "state", peerStates)
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"connected", "disconnected"}, filter)
+}
+
+func TestNodePeersResponseCountsListedPeers(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		query string
+		peers []*sentinelproto.Peer
+		count int
+	}{
+		{name: "all", peers: testPeers(), count: 3},
+		{name: "filtered", query: "?state=connected", peers: testPeers(), count: 2},
+		{name: "filtered to nothing", query: "?state=connecting", peers: testPeers()},
+		{name: "no peers"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			h := &ApiHandler{
+				sentinel:  peersSentinelClient{peers: test.peers},
+				routerCfg: &beacon_router_configuration.RouterConfiguration{Node: true},
+			}
+			h.init()
+			response := get(t, h, "/eth/v1/node/peers"+test.query)
+			require.Equal(t, http.StatusOK, response.Code)
+
+			raw := response.Body.Bytes()
+			var body map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(raw, &body))
+			require.JSONEq(t, fmt.Sprintf(`{"count":%d}`, test.count), string(body["meta"]))
+			var data []json.RawMessage
+			require.NoError(t, json.Unmarshal(body["data"], &data))
+			require.Len(t, data, test.count)
+		})
+	}
 }

@@ -805,7 +805,7 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 	code := func(db kv.TemporalRoDB, block rpc.BlockNumber) (hexutil.Bytes, string, error, error) {
 		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
 		rpcCode, rpcErr := ethGetCode(newEthApiForTest(base, db, nil, nil), m.Ctx, contractAddr, &blockNrOrHash)
-		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, block)
+		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, blockNrOrHash)
 		return rpcCode, gqlCode, rpcErr, gqlErr
 	}
 	// The contract is deployed in block 1.
@@ -937,7 +937,7 @@ func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 	require.Equal(t, common.Hash{}, common.BytesToHash(values[historyAddr][0]))
 
 	gql := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{})
-	stored, err := gql.GetAccountStorage(context.Background(), historyAddr, hexutil.EncodeUint64(bn), rpc.BlockNumber(bn))
+	stored, err := gql.GetAccountStorage(context.Background(), historyAddr, hexutil.EncodeUint64(bn), rpc.BlockNumberOrHashWithNumber(bn))
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, common.HexToHash(stored))
 

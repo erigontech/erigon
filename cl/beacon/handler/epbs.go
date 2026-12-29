@@ -172,7 +172,7 @@ func (a *ApiHandler) PostEthV1ValidatorDutiesPtc(w http.ResponseWriter, r *http.
 					return err
 				}
 				duties = append(duties, ptcDutyResponse{
-					Pubkey:         pk,
+					Pubkey:         common.Bytes48(pk),
 					ValidatorIndex: validatorIndex,
 					Slot:           slot,
 				})
@@ -310,10 +310,7 @@ func (a *ApiHandler) GetEthV1ValidatorPayloadAttestationData(w http.ResponseWrit
 	payloadPresent := a.forkchoiceStore.ExecutionPayloadReceivedBefore(headRoot, payloadDeadline)
 
 	// Check blob data availability independently via PeerDAS.
-	// blob_data_available is true when the envelope exists AND either:
-	// (a) the block has no blob commitments (trivially available), or
-	// (b) all local custody columns are present per PeerDAS.
-	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(slot, headRoot)
+	blobDataAvailable := a.forkchoiceStore.IsBlobDataAvailable(headRoot)
 
 	return newBeaconResponse(&cltypes.PayloadAttestationData{
 		BeaconBlockRoot:   headRoot,
@@ -824,7 +821,10 @@ func (a *ApiHandler) recordPreferredFeeRecipients(reqs []*cltypes.SignedProposer
 		var genesisValidatorsRoot common.Hash
 		err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			var err error
-			pubkey, err = headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			pubkeyBytes, err := headState.ValidatorPublicKey(int(req.Message.ValidatorIndex))
+			if err == nil {
+				pubkey = common.Bytes48(pubkeyBytes)
+			}
 			genesisValidatorsRoot = headState.GenesisValidatorsRoot()
 			return err
 		})

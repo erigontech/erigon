@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"math/big"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -27,12 +28,19 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
+	"github.com/erigontech/erigon/execution/vm/program"
 )
 
 var parallelHub = common.HexToAddress("0x00000000000000000000000000000000000000d3")
@@ -51,14 +59,14 @@ type hubCreditCase struct {
 
 func TestParallelHubCreditMatchesSerial(t *testing.T) {
 	for _, tc := range []hubCreditCase{
-		{name: "credit", code: []byte{0x00}, balance: 120, laterReader: true},
-		{name: "top-level", code: []byte{0x60, 0x00, 0x50, 0x00}, balance: 120, direct: true},
-		{name: "observed", code: []byte{0x47, 0x5f, 0x55, 0x00}, balance: 120},
-		{name: "reverted", code: []byte{0x5f, 0x5f, 0xfd}, balance: 100},
-		{name: "coinbase", code: []byte{0x00}, balance: 120, coinbase: true, laterReader: true},
+		{name: "credit", code: program.New().Op(vm.STOP).Bytes(), balance: 120, laterReader: true},
+		{name: "top-level", code: program.New().Push(0).Op(vm.POP, vm.STOP).Bytes(), balance: 120, direct: true},
+		{name: "observed", code: program.New().Op(vm.SELFBALANCE).Push(0).Op(vm.SSTORE, vm.STOP).Bytes(), balance: 120},
+		{name: "reverted", code: program.New().Push(0).Push(0).Op(vm.REVERT).Bytes(), balance: 100},
+		{name: "coinbase", code: program.New().Op(vm.STOP).Bytes(), balance: 120, coinbase: true, laterReader: true},
 		{name: "coinbase-eoa", balance: 120, coinbase: true, nonce: 1},
 		{name: "coinbase-eoa-zero-nonce", balance: 120, coinbase: true},
-		{name: "coinbase-after-fee", code: []byte{0x00}, balance: 119, coinbase: true, feeFirst: true},
+		{name: "coinbase-after-fee", code: program.New().Op(vm.STOP).Bytes(), balance: 119, coinbase: true, feeFirst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) { checkParallelHubCredit(t, tc) })
 	}
@@ -159,8 +167,7 @@ func checkParallelHubCredit(t *testing.T, tc hubCreditCase) {
 
 func TestParallelDeferredCreditSelfdestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f001")
-	code := append([]byte{0x73}, beneficiary[:]...)
-	code = append(code, 0xff)
+	code := program.New().Selfdestruct(beneficiary).Bytes()
 	checkParallelHubCredit(t, hubCreditCase{code: code, beneficiary: &beneficiary})
 }
 
@@ -186,8 +193,7 @@ func TestParallelRepeatedHubCreditMatchesSerial(t *testing.T) {
 
 func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T) {
 	beneficiary := common.HexToAddress("0x000000000000000000000000000000000000f002")
-	hubCode := append([]byte{0x34, 0x15, 0x60, 0x06, 0x57, 0x00, 0x5b, 0x73}, beneficiary[:]...)
-	hubCode = append(hubCode, 0xff)
+	hubCode := program.New().Op(vm.CALLVALUE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Selfdestruct(beneficiary).Bytes()
 	const n, destructAt = 20, 10
 	alloc := types.GenesisAlloc{
 		parallelHub: {Balance: big.NewInt(100), Code: hubCode},
@@ -198,8 +204,7 @@ func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T)
 		if i == destructAt {
 			value = 0
 		}
-		code := append([]byte{0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, value, 0x73}, parallelHub[:]...)
-		return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50, 0x00)
+		return append(creditCall(parallelHub, value), byte(vm.STOP))
 	})
 	m, _ := runParallelBlockWith(t, chain.TestChainBerlinConfig, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
 		for i := range n {
@@ -217,6 +222,41 @@ func TestParallelDeferredCreditsThenPreCancunDestructMatchesSerial(t *testing.T)
 		require.NoError(t, err)
 		require.NotNil(t, heir)
 		require.Equal(t, uint64(1+100+destructAt), heir.Balance.Uint64())
+		return nil
+	}))
+}
+
+func TestParallelHubWithdrawalAfterDeferredDepositsMatchesSerial(t *testing.T) {
+	payee := common.HexToAddress("0x000000000000000000000000000000000000f003")
+	hubCode := program.New().Op(vm.CALLVALUE, vm.ISZERO).Push(6).Op(vm.JUMPI, vm.STOP, vm.JUMPDEST).Append(creditCall(payee, 2)).Op(vm.STOP).Bytes()
+	const n = 24
+	alloc := types.GenesisAlloc{
+		parallelHub: {Balance: new(big.Int), Code: hubCode},
+		payee:       {Balance: big.NewInt(1), Nonce: 1},
+	}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	m, _ := runParallelBlock(t, alloc, keys[0], func(b *blockgen.BlockGen, signer *types.Signer) {
+		for i := range n {
+			destination, value := parallelHub, uint256.NewInt(0)
+			switch i % 3 {
+			case 0:
+				value = uint256.NewInt(1)
+			case 1:
+				destination = routers[i]
+			}
+			addSignedTx(t, b, signer, keys[i], destination, value)
+		}
+	})
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		reader := m.NewStateReader(tx)
+		hub, err := reader.ReadAccountData(accounts.InternAddress(parallelHub))
+		require.NoError(t, err)
+		require.NotNil(t, hub)
+		require.True(t, hub.Balance.IsZero())
+		paid, err := reader.ReadAccountData(accounts.InternAddress(payee))
+		require.NoError(t, err)
+		require.NotNil(t, paid)
+		require.Equal(t, *uint256.NewInt(1 + 2*n/3), paid.Balance)
 		return nil
 	}))
 }
@@ -289,6 +329,104 @@ func TestParallelCreditToAuthorityCreatedInSameTxMatchesSerial(t *testing.T) {
 	}))
 }
 
+func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
+	delegate := common.HexToAddress("0x00000000000000000000000000000000000000e1")
+	const n = 8
+	alloc := types.GenesisAlloc{delegate: {Code: []byte{0x00}}}
+	authorityKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7a}, 32))
+	require.NoError(t, err)
+	authority := crypto.PubkeyToAddress(authorityKey.PublicKey)
+	alloc[authority] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: append([]byte{0xef, 0x01, 0x00}, delegate[:]...)}
+	senderKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7b}, 32))
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(senderKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	payerKey, err := crypto.ToECDSA(common.LeftPadBytes([]byte{0x7c}, 32))
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(payerKey.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	payer := common.HexToAddress("0x00000000000000000000000000000000006f0002")
+	alloc[payer] = types.GenesisAccount{Balance: big.NewInt(1000), Code: append(creditCall(authority, 1), 0x00)}
+	keys, routers := addParallelSenders(t, alloc, n, func(int) []byte { return hubCreditCode() })
+	alloc[parallelHub] = types.GenesisAccount{Balance: big.NewInt(100), Code: []byte{0x00}}
+	config := chain.TestChainOsakaConfig
+	clear, err := types.SignAuthorization(authorityKey, *config.ChainID, common.Address{}, 1)
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithKey(keys[0]), execmoduletester.WithExecWorkerCount(8), execmoduletester.WithGenesisSpec(&types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000}))
+	signer := types.LatestSignerForChainID(config.ChainID)
+	blocks, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for i := range n {
+			addSignedTx(t, b, signer, keys[i], routers[i], uint256.NewInt(0))
+			switch i {
+			case 1:
+				setCode, err := types.SignTx(&types.SetCodeTransaction{
+					DynamicFeeTransaction: types.DynamicFeeTransaction{
+						CommonTx: types.CommonTx{GasLimit: 200_000, To: &delegate},
+						ChainID:  *config.ChainID,
+						TipCap:   *uint256.NewInt(1_000_000_000),
+						FeeCap:   *uint256.NewInt(10_000_000_000),
+					},
+					Authorizations: []types.Authorization{clear},
+				}, *signer, senderKey)
+				require.NoError(t, err)
+				b.AddTx(setCode)
+			case n / 2:
+				addSignedTx(t, b, signer, payerKey, payer, uint256.NewInt(0))
+			}
+		}
+	})
+	require.NoError(t, err)
+	block := blocks.Blocks[0]
+	txs := block.Transactions()
+	clearIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.Type() == types.SetCodeTxType })
+	payerIdx := slices.IndexFunc(txs, func(txn types.Transaction) bool { return txn.GetTo() != nil && *txn.GetTo() == payer })
+	require.GreaterOrEqual(t, clearIdx, 0)
+	require.Less(t, clearIdx, payerIdx)
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		header := block.HeaderNoCopy()
+		reader := m.NewStateReader(tx)
+		blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
+		clearTs := state.AcquireExec(reader, nil, header.Number.Uint64(), clearIdx)
+		defer state.ReleaseExec(clearTs)
+		execute := func(ts *state.TransactionState, txIndex int) *exec.TxResult {
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
+			task := &exec.TxTask{TxIndex: txIndex, BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: txs, EvmBlockContext: blockContext, BlockState: clearTs.BlockState(), DeferFinalization: true}}
+			require.NoError(t, task.Reset(evm, ts))
+			result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
+			require.NoError(t, result.Err)
+			require.False(t, result.ExecutionResult.Failed())
+			require.Equal(t, state.UnknownDep, result.Dep)
+			return result
+		}
+		cleared := execute(clearTs, clearIdx)
+		clearTs.VersionMap().FlushWrites(cleared.TxOut, true)
+		payerTs := state.AcquireExec(reader, clearTs.BlockState(), header.Number.Uint64(), payerIdx)
+		defer state.ReleaseExec(payerTs)
+		paid := execute(payerTs, payerIdx)
+		authorityAddr := accounts.InternAddress(authority)
+		require.Equal(t, *uint256.NewInt(1), paid.TxOut.RelativeBalanceCredits()[authorityAddr])
+		_, wroteBalance := paid.TxOut.GetBalance(authorityAddr)
+		require.False(t, wroteBalance)
+		codeHash, ok := paid.TxIn.GetCodeHash(authorityAddr)
+		require.True(t, ok)
+		require.Equal(t, clearIdx, codeHash.Version.TxIndex)
+		require.Equal(t, accounts.EmptyCodeHash, codeHash.Val)
+		nonce, ok := paid.TxIn.GetNonce(authorityAddr)
+		require.True(t, ok)
+		require.Equal(t, clearIdx, nonce.Version.TxIndex)
+		require.Equal(t, uint64(2), nonce.Val)
+		return nil
+	}))
+	require.NoError(t, m.InsertChain(blocks))
+	require.NoError(t, m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) error {
+		account, err := m.NewStateReader(tx).ReadAccountData(accounts.InternAddress(authority))
+		require.NoError(t, err)
+		require.NotNil(t, account)
+		require.Equal(t, uint64(1), account.Balance.Uint64())
+		require.Equal(t, uint64(2), account.Nonce)
+		require.True(t, account.CodeHash.IsEmpty())
+		return nil
+	}))
+}
+
 func TestParallelCreditToCoinbaseCreatedInSameTxMatchesSerial(t *testing.T) {
 	coinbase := common.HexToAddress("0x00000000000000000000000000000000000c0b01")
 	const n = 8
@@ -316,17 +454,15 @@ func TestParallelCreditToCoinbaseCreatedInSameTxMatchesSerial(t *testing.T) {
 }
 
 func creditCall(to common.Address, value byte) []byte {
-	code := append([]byte{0x5f, 0x5f, 0x5f, 0x5f, 0x60, value, 0x73}, to[:]...)
-	return append(code, 0x61, 0x75, 0x30, 0xf1, 0x50)
+	return program.New().Call(uint256.NewInt(30_000), to, value, 0, 0, 0, 0).Op(vm.POP).Bytes()
 }
 
 func hubCreditCode() []byte {
-	return append(creditCall(parallelHub, 1), 0x00)
+	return program.New().Append(creditCall(parallelHub, 1)).Op(vm.STOP).Bytes()
 }
 
 func hubBalanceLoggerCode() []byte {
-	code := append([]byte{0x73}, parallelHub[:]...)
-	return append(code, 0x31, 0x80, 0x5f, 0x55, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xa0, 0x00)
+	return program.New().Push(parallelHub).Op(vm.BALANCE, vm.DUP1).Push(0).Op(vm.SSTORE).Push(0).Op(vm.MSTORE).Push(32).Push(0).Op(vm.LOG0).Bytes()
 }
 
 func addParallelSenders(t *testing.T, alloc types.GenesisAlloc, n int, routerCode func(i int) []byte) ([]*ecdsa.PrivateKey, []common.Address) {

@@ -697,7 +697,7 @@ func (w diffTrackingWriter) CreateContract(address accounts.Address) error {
 }
 
 // maxSimReplacedSlots bounds the "state" overrides of one request: replacing an account's storage loads all its stored slots into memory.
-const maxSimReplacedSlots = 100_000
+var maxSimReplacedSlots = 100_000
 
 func (s *simulator) checkStorageReplacements(ctx context.Context, stateOverrides *ethapi.StateOverrides, sd *execctx.SharedDomains, tx kv.TemporalTx, latest bool, firstMinTxNum uint64, limit int) error {
 	for addr, account := range *stateOverrides {
@@ -881,8 +881,15 @@ func (s *simulator) simulateBlock(
 	if !ok {
 		return nil, nil, errors.New("rules engine reader does not support full rules.Engine")
 	}
-	// System calls run in the block context of the calls, with its overrides and blob base fee.
-	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, _ *types.Header, constCall bool) ([]byte, error) {
+	// System calls run in the block context of the calls, with its overrides and blob base fee. A call for another block's
+	// header runs in that block's context, as on import.
+	systemCallCustom := func(contract accounts.Address, data []byte, ts *state.TransactionState, h *types.Header, constCall bool) ([]byte, error) {
+		if h == nil {
+			return nil, protocolrules.ErrUnknownAncestor
+		}
+		if h.Number != header.Number {
+			return protocol.SysCallContract(contract, data, s.chainConfig, ts, h, engine, constCall, vmConfig, blockCtx.GetHash)
+		}
 		return protocol.SysCallContractWithBlockContext(contract, data, s.chainConfig, ts, blockCtx, constCall, vmConfig)
 	}
 	chainReader := &simulatedChainReader{

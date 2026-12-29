@@ -27,8 +27,11 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 // Characterization of Empty() over the parallel (versionMap) path, pinning the
@@ -36,7 +39,7 @@ import (
 // rationalizing the whole-account refresh it drives. Empty keys off ValuesPath
 // existence and the {Balance,Nonce,CodeHash} fields; it never consults
 // Incarnation, and (EIP-6780) a same-tx self-destruct leaves the account alive.
-func emptyCharTS(reader *accountStateReader, vm *VersionMap, txIndex int) *TransactionState {
+func emptyCharTS(reader StateReader, vm *VersionMap, txIndex int) *TransactionState {
 	ts := New(NewVersionedStateReader(txIndex, ReadSet{}, vm, reader))
 	ts.WithTxContext(0, txIndex)
 	ts.SetVersion(0)
@@ -332,21 +335,26 @@ func TestEmpty_WarmReadsNeedTheDecidingField(t *testing.T) {
 			_, _ = ts.GetCodeHash(addr)
 		}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			addr := getAddress(40)
-			account := accounts.NewAccount()
-			tc.set(&account)
-			reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
-			ts := emptyCharTS(reader, NewVersionMap(nil), 3)
-			tc.reads(ts, addr)
+		for _, relativeCreditsOn := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/defer=%v", tc.name, relativeCreditsOn), func(t *testing.T) {
+				t.Parallel()
+				addr := getAddress(40)
+				account := accounts.NewAccount()
+				tc.set(&account)
+				reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{addr: &account}}
+				ts := emptyCharTS(reader, NewVersionMap(nil), 3)
+				if relativeCreditsOn {
+					ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
+				}
+				tc.reads(ts, addr)
 
-			_, ok := ts.emptyFromWarmReads(addr)
-			require.False(t, ok, "the recorded reads cannot decide")
-			empty, err := ts.Empty(addr)
-			require.NoError(t, err)
-			require.False(t, empty)
-		})
+				_, ok := ts.emptyFromWarmReads(addr)
+				require.False(t, ok, "the recorded reads cannot decide")
+				empty, err := ts.Empty(addr)
+				require.NoError(t, err)
+				require.False(t, empty)
+			})
+		}
 	}
 }
 
@@ -415,4 +423,57 @@ func TestDeferredCredits_EmptyCoinbaseStaysNonEmpty(t *testing.T) {
 	empty, err := ts.Empty(coinbase)
 	require.NoError(t, err)
 	require.False(t, empty, "a pending relative credit makes the balance strictly positive, so Empty must report the account non-empty")
+}
+
+// An authority whose delegation an earlier tx cleared keeps a non-zero nonce, so a credit to
+// it may stay deferred, and lands like a serial credit.
+func TestDeferredCredits_ToClearedDelegation(t *testing.T) {
+	t.Parallel()
+	addr := getAddress(40)
+	account := accounts.NewAccount()
+	account.Balance = *uint256.NewInt(100)
+	account.Nonce = 5
+	delegation := types.AddressToDelegation(getAddress(43))
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(delegation))
+	reader := &codeReader{addr: addr, account: &account, code: delegation}
+	rules := (&evmtypes.BlockContext{BlockNumber: 1}).Rules(chain.TestChainOsakaConfig)
+	vm := NewVersionMap(nil)
+	clear := NewWithVersionMap(reader, vm)
+	clear.WithTxContext(0, 1)
+	require.NoError(t, clear.SetNonce(addr, 6, tracing.NonceChangeUnspecified))
+	require.NoError(t, clear.SetCode(addr, nil, tracing.CodeChangeUnspecified))
+	writes, err := clear.FinalizedWrites(rules)
+	require.NoError(t, err)
+	vm.FlushWrites(writes, true)
+
+	for _, relativeCreditsOn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("defer=%v", relativeCreditsOn), func(t *testing.T) {
+			ts := NewWithVersionMap(reader, vm)
+			ts.WithTxContext(0, 3)
+			if relativeCreditsOn {
+				ts.EnableRelativeCredits(getAddress(41), getAddress(42), accounts.NilAddress)
+			}
+			empty, err := ts.Empty(addr)
+			require.NoError(t, err)
+			require.False(t, empty)
+			require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
+			if relativeCreditsOn {
+				require.Equal(t, map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}, ts.writes.RelativeBalanceCredits())
+				reads := ts.Reads()
+				codeHash, ok := reads.GetCodeHash(addr)
+				require.True(t, ok)
+				require.Equal(t, 1, codeHash.Version.TxIndex)
+				require.True(t, codeHash.Val.IsEmpty())
+				nonce, ok := reads.GetNonce(addr)
+				require.True(t, ok)
+				require.Equal(t, 1, nonce.Version.TxIndex)
+				require.Equal(t, uint64(6), nonce.Val)
+			} else {
+				require.Nil(t, ts.writes.RelativeBalanceCredits())
+			}
+			balance, err := ts.GetBalance(addr)
+			require.NoError(t, err)
+			require.Equal(t, *uint256.NewInt(107), balance)
+		})
+	}
 }

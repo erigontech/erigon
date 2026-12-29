@@ -501,7 +501,8 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			//fmt.Printf("txNum=%d, blockNum=%d, Genesis\n", t.TxNum, t.BlockNum)
 			if genesis != nil {
 				var genesisTs *state.TransactionState
-				_, genesisTs, err = genesiswrite.GenesisToBlock(genesis)
+				head, _ := genesiswrite.GenesisWithoutStateToBlock(genesis)
+				genesisTs, _, err = genesiswrite.GenesisState(genesis, head)
 				if err != nil {
 					panic(err)
 				}
