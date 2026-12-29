@@ -174,15 +174,18 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 		if entry.ancestor.hash != (common.Hash{}) {
 			confirmed = entry.ancestor.hash
 		}
-		parentHash := cmp.Or(entry.ancestor.failedParent, entry.parentHash)
-		for _, hash := range [...]common.Hash{parentHash, entry.ancestor.BadAncestorHash} {
+		parentToCheck := entry.ancestor.failedParent
+		if entry.ancestor.BadAncestorHash == (common.Hash{}) {
+			parentToCheck = cmp.Or(parentToCheck, entry.parentHash)
+		}
+		for _, hash := range [...]common.Hash{entry.parentHash, entry.ancestor.failedParent, entry.ancestor.BadAncestorHash} {
 			if hash == (common.Hash{}) || seen[hash] {
 				continue
 			}
 			seen[hash] = true
 			if next, bad := e.BadHeader(hash); bad {
 				pending = append(pending, next)
-			} else if hash == entry.ancestor.failedParent || entry.ancestor.BadAncestorHash == (common.Hash{}) {
+			} else if hash == parentToCheck {
 				parentsToCheck = append(parentsToCheck, hash)
 			}
 		}
@@ -190,16 +193,20 @@ func (e *EngineBlockDownloader) ValidAncestorForBadPayload(ctx context.Context, 
 	if confirmed != (common.Hash{}) {
 		return e.ResolveValidAncestor(ctx, confirmed)
 	}
+	var unresolved ValidAncestor
+	if len(parentsToCheck) == 1 && len(pending) == 0 {
+		unresolved.failedParent = parentsToCheck[0]
+	}
 	for _, hash := range parentsToCheck {
 		valid, err := e.chainRW.IsKnownValid(ctx, hash)
 		if err != nil {
-			return ValidAncestor{}, err
+			return unresolved, err
 		}
 		if valid {
 			return e.ResolveValidAncestor(ctx, hash)
 		}
 	}
-	return ValidAncestor{}, nil
+	return unresolved, nil
 }
 
 func (e *EngineBlockDownloader) ResolveValidAncestor(ctx context.Context, hash common.Hash) (ValidAncestor, error) {

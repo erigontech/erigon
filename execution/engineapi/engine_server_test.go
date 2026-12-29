@@ -856,6 +856,40 @@ func TestNewPayloadInvalidBlockNumberWithStoredParent(t *testing.T) {
 	require.Equal(t, new(parent.Hash()), status.LatestValidHash)
 }
 
+func TestNewPayloadRetainsFailedParentAcrossCacheEviction(t *testing.T) {
+	for _, count := range []int{execmodule.BadHeaderCacheSize, execmodule.BadHeaderCacheSize + 1} {
+		t.Run(fmt.Sprintf("%d rejected payloads", count), func(t *testing.T) {
+			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: preCancunChainConfig()}))
+			chain, err := m.GenerateChain(2, nil)
+			require.NoError(t, err)
+			parent := chain.Blocks[0]
+			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 2)
+			require.NoError(t, srv.chainRW.InsertBlocks(t.Context(), []*types.Block{parent}))
+
+			tip := withHeaderChange(chain.Blocks[1], func(h *types.Header) { h.Number.AddUint64(&h.Number, 1) })
+			status := newPayloadV2(t, srv, tip)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.EqualError(t, status.ValidationError.Error(), "invalid block number")
+			require.Nil(t, status.LatestValidHash)
+			for range count - 1 {
+				tip = withHeaderChange(tip, func(h *types.Header) {
+					h.ParentHash = tip.Hash()
+					h.Number.AddUint64(&h.Number, 1)
+					h.Time++
+				})
+				status = newPayloadV2(t, srv, tip)
+				require.Equal(t, engine_types.InvalidStatus, status.Status)
+				require.Nil(t, status.LatestValidHash)
+			}
+
+			require.Equal(t, engine_types.ValidStatus, newPayloadV2(t, srv, parent).Status)
+			status = newPayloadV2(t, srv, tip)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.Equal(t, new(parent.Hash()), status.LatestValidHash)
+		})
+	}
+}
+
 type failingPurgeDB struct {
 	*temporal.DB
 	failNextWrite atomic.Bool
