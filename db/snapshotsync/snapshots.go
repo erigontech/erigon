@@ -191,10 +191,13 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
-	if !gg.HasNext() {
-		return nil, nil
+	var buf []byte
+	if gg.HasNext() {
+		buf, _ = gg.Next(nil)
 	}
-	buf, _ := gg.Next(nil)
+	if buf == nil {
+		return nil, fmt.Errorf("%s: cannot read ID %d at offset %d", gg.FileName(), globalId, blockOffset)
+	}
 	if len(buf) == 0 {
 		return nil, nil
 	}

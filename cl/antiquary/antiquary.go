@@ -178,7 +178,7 @@ func (s *Antiquary) Loop() error {
 	}
 
 	defer logInterval.Stop()
-	indexedTo, err := rebuildBeaconSnapshotIndex(s.ctx, s.mainDB, s.sn.BlocksAvailable, s.sn.ReadHeader,
+	indexedTo, err := rebuildBeaconSnapshotIndex(s.ctx, s.mainDB, s.sn.BlocksAvailable, s.sn.ReadHeaderWithCoverage,
 		antiquaryIndexBatchSlots, func(slot uint64) {
 			select {
 			case <-logInterval.C:
@@ -259,7 +259,7 @@ func (s *Antiquary) retirementTick(blocks, merges, blobs *retirementStep) {
 
 func (s *Antiquary) shuttingDown() bool { return s.ctx.Err() != nil }
 
-type readBeaconSnapshotHeaderFunc func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error)
+type readBeaconSnapshotHeaderFunc func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error)
 
 func clampBeaconSnapshotProgress(progress, available uint64) uint64 {
 	if progress > available {
@@ -339,11 +339,17 @@ func nextBatchEnd(from, to, batchSize uint64) uint64 {
 
 func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeaconSnapshotHeaderFunc, onProgress func(slot uint64)) error {
 	for slot := from; slot < to; slot++ {
-		header, elBlockNumber, elBlockHash, err := readHeader(slot, tx)
+		header, elBlockNumber, elBlockHash, covered, err := readHeader(slot, tx)
 		if err != nil {
 			return err
 		}
+		if !covered {
+			continue
+		}
 		if header == nil {
+			if err := beacon_indicies.DeleteCanonicalBlockRoot(tx, slot); err != nil {
+				return err
+			}
 			continue
 		}
 		blockRoot, err := header.Header.HashSSZ()
@@ -351,11 +357,6 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 			return err
 		}
 		if err := beacon_indicies.MarkRootCanonical(tx, header.Header.Slot, blockRoot); err != nil {
-			return err
-		}
-		// A block that was reorged out can still have a root at an empty slot. Clear the roots between
-		// parent and child, because a nil header can also mean that no segment covers the slot.
-		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, header.Header.ParentRoot, header.Header.Slot); err != nil {
 			return err
 		}
 		if err := beacon_indicies.WriteHeaderSlot(tx, blockRoot, header.Header.Slot); err != nil {

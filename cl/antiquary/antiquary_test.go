@@ -98,7 +98,7 @@ func TestIndexBeaconSnapshotsCommitsPerBatchAndPersistsProgress(t *testing.T) {
 	ctx := context.Background()
 	to := uint64(snaptype.CaplinMergeLimit + 2)
 
-	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
 		stateRoot := common.Hash{byte(slot % 251)}
 		parentRoot := common.Hash{byte((slot + 1) % 251)}
 		return &cltypes.SignedBeaconBlockHeader{
@@ -107,7 +107,7 @@ func TestIndexBeaconSnapshotsCommitsPerBatchAndPersistsProgress(t *testing.T) {
 				Root:       stateRoot,
 				ParentRoot: parentRoot,
 			},
-		}, slot + 1, common.Hash{byte((slot + 2) % 251)}, nil
+		}, slot + 1, common.Hash{byte((slot + 2) % 251)}, true, nil
 	}
 
 	require.NoError(t, indexBeaconSnapshots(ctx, db, 0, to, antiquaryIndexBatchSlots, readHeader, nil))
@@ -140,9 +140,9 @@ func TestIndexBeaconSnapshotsDoesNotAdvanceProgressOnFailedBatch(t *testing.T) {
 	failingSlot := uint64(antiquaryIndexBatchSlots)
 	wantErr := errors.New("read header failed")
 
-	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
 		if slot == failingSlot {
-			return nil, 0, common.Hash{}, wantErr
+			return nil, 0, common.Hash{}, true, wantErr
 		}
 		return &cltypes.SignedBeaconBlockHeader{
 			Header: &cltypes.BeaconBlockHeader{
@@ -150,7 +150,7 @@ func TestIndexBeaconSnapshotsDoesNotAdvanceProgressOnFailedBatch(t *testing.T) {
 				Root:       common.Hash{byte(slot % 251)},
 				ParentRoot: common.Hash{byte((slot + 1) % 251)},
 			},
-		}, slot + 1, common.Hash{byte((slot + 2) % 251)}, nil
+		}, slot + 1, common.Hash{byte((slot + 2) % 251)}, true, nil
 	}
 
 	require.ErrorIs(t, indexBeaconSnapshots(ctx, db, 0, to, antiquaryIndexBatchSlots, readHeader, nil), wantErr)
@@ -190,8 +190,8 @@ func TestIndexBeaconSnapshotsClearsCanonicalRootsOfEmptySlots(t *testing.T) {
 		}
 		return nil
 	}))
-	readHeader := func(slot uint64, _ kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
-		return headers[slot], slot, common.Hash{}, nil
+	readHeader := func(slot uint64, _ kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
+		return headers[slot], slot, common.Hash{}, slot >= firstSlot, nil
 	}
 
 	require.NoError(t, indexBeaconSnapshots(t.Context(), db, 0, to, batchSize, readHeader, nil))
@@ -910,14 +910,14 @@ func TestRetirementLoopReturnsOnContextCancellation(t *testing.T) {
 	}
 }
 
-func staticSnapshotHeaderReader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+func staticSnapshotHeaderReader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
 	return &cltypes.SignedBeaconBlockHeader{
 		Header: &cltypes.BeaconBlockHeader{
 			Slot:       slot,
 			Root:       common.Hash{byte(slot % 251)},
 			ParentRoot: common.Hash{byte((slot + 1) % 251)},
 		},
-	}, slot + 1, common.Hash{byte((slot + 2) % 251)}, nil
+	}, slot + 1, common.Hash{byte((slot + 2) % 251)}, true, nil
 }
 
 // BlocksAvailable is the inclusive last readable slot and ReadBeaconBlockBodyBySlot serves that slot
