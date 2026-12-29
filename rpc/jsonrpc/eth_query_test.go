@@ -23,24 +23,29 @@ import (
 	"fmt"
 	"maps"
 	"math/big"
+	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
-	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
 type queryChain struct {
@@ -85,7 +90,7 @@ func newQueryChain(t *testing.T) *queryChain {
 	return &queryChain{
 		m:        m,
 		eth:      newEthApiForTest(base, m.DB, nil, nil),
-		query:    NewQueryAPI(base, m.DB, NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{}), 0),
+		query:    NewQueryAPI(base, m.DB, 0),
 		emitters: emitters,
 		topics:   topics,
 	}
@@ -673,8 +678,7 @@ func TestQueryExceptionalHalt(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(pack))
 	base := newBaseApiForTest(m)
-	trace := NewTraceAPI(base, m.DB, &rpccfg.TraceApiConfig{Compatibility: true})
-	query := NewQueryAPI(base, m.DB, trace, 0)
+	query := NewQueryAPI(base, m.DB, 0)
 	for _, filter := range []string{"", fmt.Sprintf(`,"from":%q`, sender.Hex())} {
 		req := fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x1","filter":{"includeReverted":true%s},"fields":{"traces":["gas","gasUsed","reverted","to","error"]}}`, filter)
 		page, err := query.QueryTraces(m.Ctx, json.RawMessage(req))
@@ -687,7 +691,6 @@ func TestQueryExceptionalHalt(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, wire(t, page).Data["transfers"])
 	}
-	require.True(t, trace.compatibility)
 }
 
 func TestQueryRevertedCreation(t *testing.T) {
@@ -778,4 +781,274 @@ func TestQueryContextCancellation(t *testing.T) {
 		_, err := fn(ctx, req)
 		require.ErrorIs(t, err, context.Canceled)
 	}
+}
+
+func TestQueryRemotePinnedToCanonicalView(t *testing.T) {
+	t.Parallel()
+	chain := func(topic byte) (*execmoduletester.ExecModuleTester, remoteproto.ETHBACKENDClient, []*types.Block) {
+		m := newLogsTestModule(t)
+		blocks, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+			for j := range 2 {
+				logTopicAt(t, -1, common.Hash{topic, byte(j)})(i, b)
+			}
+		})
+		require.NoError(t, err)
+		require.NoError(t, m.InsertChain(blocks))
+		_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+		return m, remoteproto.NewETHBACKENDClient(conn), blocks.Blocks
+	}
+	m, first, blocks := chain(1)
+	_, second, other := chain(2)
+	require.NotEqual(t, blocks[0].Hash(), other[0].Hash())
+	require.NotEqual(t, blocks[1].Hash(), other[1].Hash())
+
+	db, _ := remoteHistoryDB(t, m.DB)
+	newQuery := func(client remoteproto.ETHBACKENDClient) *QueryAPIImpl {
+		base := remoteLogBase(m, db, client)
+		return NewQueryAPI(base, db, 0)
+	}
+
+	t.Run("pinnedAcrossReorg", func(t *testing.T) {
+		client := &logBlockClient{ETHBACKENDClient: first, canonical: second}
+		q := newQuery(client)
+
+		res, err := q.QueryBlocks(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x2"}`))
+		require.NoError(t, err)
+		w := wire(t, res)
+		require.Equal(t, blocks[0].Hash(), w.FromBlock.Hash)
+		require.Equal(t, blocks[1].Hash(), w.ToBlock.Hash)
+		gotBlocks := decodeObjects(t, w.Data["blocks"])
+		require.Len(t, gotBlocks, 2)
+		for i, b := range blocks {
+			var hash common.Hash
+			require.NoError(t, json.Unmarshal(gotBlocks[i]["hash"], &hash))
+			require.Equal(t, b.Hash(), hash)
+		}
+
+		res, err = q.QueryTransactions(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x2"}`))
+		require.NoError(t, err)
+		gotTxs := decodeObjects(t, wire(t, res).Data["transactions"])
+		require.Len(t, gotTxs, 4)
+		for idx, o := range gotTxs {
+			b := blocks[idx/2]
+			var blockHash, txHash common.Hash
+			require.NoError(t, json.Unmarshal(o["blockHash"], &blockHash))
+			require.NoError(t, json.Unmarshal(o["hash"], &txHash))
+			require.Equal(t, b.Hash(), blockHash)
+			require.Equal(t, b.Transactions()[idx%2].Hash(), txHash)
+		}
+
+		res, err = q.QueryLogs(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x2","fields":{"logs":"all","transactions":"all","blocks":"all"}}`))
+		require.NoError(t, err)
+		w = wire(t, res)
+		gotLogs := decodeObjects(t, w.Data["logs"])
+		require.Len(t, gotLogs, 4)
+		for idx, o := range gotLogs {
+			b := blocks[idx/2]
+			var blockHash, txHash common.Hash
+			require.NoError(t, json.Unmarshal(o["blockHash"], &blockHash))
+			require.NoError(t, json.Unmarshal(o["transactionHash"], &txHash))
+			require.Equal(t, b.Hash(), blockHash)
+			require.Equal(t, b.Transactions()[idx%2].Hash(), txHash)
+		}
+		joinedTxs := decodeObjects(t, w.Data["transactions"])
+		require.Len(t, joinedTxs, 4)
+		for idx, o := range joinedTxs {
+			var txHash common.Hash
+			require.NoError(t, json.Unmarshal(o["hash"], &txHash))
+			require.Equal(t, blocks[idx/2].Transactions()[idx%2].Hash(), txHash)
+		}
+
+		for _, req := range []string{
+			`{"fromBlock":"0x1","toBlock":"0x2"}`,
+			fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x2","filter":{"from":%q}}`, m.Address.Hex()),
+		} {
+			res, err = q.QueryTraces(m.Ctx, json.RawMessage(req))
+			require.NoError(t, err)
+			gotTraces := decodeObjects(t, wire(t, res).Data["traces"])
+			require.Len(t, gotTraces, 4)
+			for idx, o := range gotTraces {
+				b := blocks[idx/2]
+				var blockHash, txHash common.Hash
+				require.NoError(t, json.Unmarshal(o["blockHash"], &blockHash))
+				require.NoError(t, json.Unmarshal(o["transactionHash"], &txHash))
+				require.Equal(t, b.Hash(), blockHash)
+				require.Equal(t, b.Transactions()[idx%2].Hash(), txHash)
+			}
+		}
+	})
+
+	t.Run("wrongBlockNotCached", func(t *testing.T) {
+		wrong, err := rlp.EncodeToBytes(other[0])
+		require.NoError(t, err)
+		client := &logBlockClient{ETHBACKENDClient: first, override: &remoteproto.BlockReply{BlockRlp: wrong}}
+		q := newQuery(client)
+
+		_, err = q.QueryBlocks(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		require.ErrorContains(t, err, "block hash mismatch")
+
+		client.override = nil
+		res, err := q.QueryBlocks(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		require.NoError(t, err)
+		require.Equal(t, blocks[0].Hash(), wire(t, res).FromBlock.Hash)
+	})
+}
+
+func TestQueryPreByzantiumPostState(t *testing.T) {
+	t.Parallel()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	emitter := common.Address{0xe1}
+	emitterCode := common.FromHex("0x60203560003560006000a200")
+	cfg := byzantiumChainConfig(10)
+	alloc := types.GenesisAlloc{
+		sender:  {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
+		emitter: {Code: emitterCode, Balance: new(big.Int)},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: cfg, Alloc: alloc}), execmoduletester.WithKey(key))
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	topic := common.Hash{0xaa}
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for nonce := range uint64(2) {
+			txn, err := types.SignTx(types.NewTransaction(nonce, emitter, uint256.NewInt(1), 100_000, uint256.NewInt(100*common.GWei), slices.Concat(topic[:], topic[:])), *signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+
+	base := newBaseApiForTest(m)
+	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
+	query := NewQueryAPI(base, m.DB, 0)
+
+	// Warm the lightweight log receipt cache first.
+	logRes, err := query.QueryLogs(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+	require.NoError(t, err)
+	require.Len(t, wire(t, logRes).Data["logs"], 2)
+
+	wantReceipts, err := ethAPI.GetBlockReceipts(m.Ctx, rpc.BlockNumberOrHashWithNumber(1))
+	require.NoError(t, err)
+	require.Len(t, wantReceipts, 2)
+	for _, r := range wantReceipts {
+		require.NotEmpty(t, r.Root)
+		require.Nil(t, r.Status)
+	}
+
+	txRes, err := query.QueryTransactions(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+	require.NoError(t, err)
+	gotTxs := decodeObjects(t, wire(t, txRes).Data["transactions"])
+	require.Len(t, gotTxs, 2)
+	for i, o := range gotTxs {
+		require.NotContains(t, o, "status")
+		var root hexutil.Bytes
+		require.NoError(t, json.Unmarshal(o["root"], &root))
+		require.Equal(t, wantReceipts[i].Root, root)
+	}
+
+	// Also verify joined transactions on QueryLogs after log cache is populated.
+	joinRes, err := query.QueryLogs(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1","fields":{"logs":["logIndex"],"transactions":["root","status","gasUsed"]}}`))
+	require.NoError(t, err)
+	joinedTxs := decodeObjects(t, wire(t, joinRes).Data["transactions"])
+	require.Len(t, joinedTxs, 2)
+	for i, o := range joinedTxs {
+		require.NotContains(t, o, "status")
+		var root hexutil.Bytes
+		require.NoError(t, json.Unmarshal(o["root"], &root))
+		require.Equal(t, wantReceipts[i].Root, root)
+	}
+}
+
+type workerPrunedDB struct {
+	kv.TemporalRoDB
+	calls      atomic.Int32
+	startTxNum uint64
+}
+
+func (db *workerPrunedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // Ownership passes to the caller.
+	if err != nil {
+		return nil, err
+	}
+	if db.calls.Add(1) == 1 {
+		return tx, nil
+	}
+	return historyFloorTx{TemporalTx: tx, startTxNum: db.startTxNum}, nil
+}
+
+func TestQueryTracesWorkerChecksPrunedHistory(t *testing.T) {
+	prev := runtime.GOMAXPROCS(16)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	queryTraceWorkersInUse.Store(0)
+	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
+
+	c := newQueryChain(t)
+	for name, req := range map[string]string{
+		"filtered":   fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x14","filter":{"to":%q}}`, c.emitters[0].Hex()),
+		"unfiltered": `{"fromBlock":"0x1","toBlock":"0x14"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := &workerPrunedDB{TemporalRoDB: c.m.DB, startTxNum: 10_000}
+			base := newBaseApiForTest(c.m)
+			query := NewQueryAPI(base, db, 0)
+			_, err := query.QueryTraces(c.m.Ctx, json.RawMessage(req))
+			var notFound *rpc.ResourceNotFoundError
+			require.ErrorAs(t, err, &notFound)
+			require.Greater(t, db.calls.Load(), int32(1))
+		})
+	}
+}
+
+func TestQueryUnfilteredTracesRespectWorkerBudget(t *testing.T) {
+	prev := runtime.GOMAXPROCS(16)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	queryTraceWorkersInUse.Store(0)
+	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := crypto.PubkeyToAddress(key.PublicKey)
+	emitter := common.Address{0xe1}
+	emitterCode := common.FromHex("0x6000600060006000600060045af15000")
+	alloc := types.GenesisAlloc{
+		sender:  {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
+		emitter: {Code: emitterCode, Balance: new(big.Int)},
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc}), execmoduletester.WithKey(key))
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for nonce := range uint64(8) {
+			txn, err := types.SignTx(types.NewTransaction(nonce, emitter, uint256.NewInt(1), 100_000, uint256.NewInt(100*common.GWei), nil), *signer, key)
+			require.NoError(t, err)
+			b.AddTx(txn)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+
+	const limit = 100
+	t.Run("exhaustedBudgetStaysSequential", func(t *testing.T) {
+		queryTraceWorkersInUse.Store(8) // procs/2 == 8
+		defer queryTraceWorkersInUse.Store(0)
+		db := newReadTxLimitDB(m.DB, limit)
+		base := newBaseApiForTest(m)
+		query := NewQueryAPI(base, db, 0)
+		res, err := query.QueryTraces(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		require.NoError(t, err)
+		require.Len(t, wire(t, res).Data["traces"], 16)
+		require.EqualValues(t, 1, limit-db.left.Load(), "must not open worker read txs when shared budget is exhausted")
+	})
+
+	t.Run("cappedAtMaxQueryTraceWorkers", func(t *testing.T) {
+		queryTraceWorkersInUse.Store(0)
+		db := newReadTxLimitDB(m.DB, limit)
+		base := newBaseApiForTest(m)
+		query := NewQueryAPI(base, db, 0)
+		res, err := query.QueryTraces(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		require.NoError(t, err)
+		require.Len(t, wire(t, res).Data["traces"], 16)
+		require.LessOrEqual(t, limit-db.left.Load(), int32(1+maxQueryTraceWorkers), "unfiltered query must cap worker read txs at maxQueryTraceWorkers")
+		require.Equal(t, int64(0), queryTraceWorkersInUse.Load())
+	})
 }

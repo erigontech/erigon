@@ -1717,7 +1717,6 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			var ot OeTracer
 			ot.config = oeConfig
 			ot.compat = api.compatibility
-			ot.gasOnFailure = api.gasOnFailure
 			ot.r = traceResult
 			if traceTypeTrace {
 				ot.traceAddr = []int{}

@@ -46,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/tracing/tracers/config"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm"
@@ -54,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
+	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/jsonstream/ethjson"
 	"github.com/erigontech/erigon/rpc/rpchelper"
@@ -64,16 +64,11 @@ import (
 type QueryAPIImpl struct {
 	*BaseAPI
 	db         kv.TemporalRoDB
-	trace      *TraceAPIImpl
 	maxObjects int
 }
 
-func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, trace *TraceAPIImpl, maxObjects int) *QueryAPIImpl {
-	// OpenEthereum compatibility suppresses failed top-level creations on trace_* only.
-	replay := *trace
-	replay.compatibility = false
-	replay.gasOnFailure = true
-	return &QueryAPIImpl{BaseAPI: base, db: db, trace: &replay, maxObjects: maxObjects}
+func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, maxObjects int) *QueryAPIImpl {
+	return &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects}
 }
 
 type QueryBlockRef struct {
@@ -476,7 +471,7 @@ func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx
 		if bn >= 0 && uint64(bn) > latest {
 			return 0, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d is beyond the latest executed block %d", bn, latest)}
 		}
-		n, err := api.resolveCommittedBlockNumber(ctx, tx, rpc.BlockNumberOrHashWithNumber(bn))
+		n, _, _, err := rpchelper.GetCanonicalBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(bn), tx, api.viewReader())
 		return n, unknownBlockAsResourceNotFound(err)
 	}
 	first, last := rpc.EarliestBlockNumber, rpc.LatestExecutedBlockNumber
@@ -495,12 +490,49 @@ func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx
 	return from, to, nil
 }
 
-func (api *QueryAPIImpl) header(ctx context.Context, tx kv.Tx, n uint64) (*types.Header, error) {
-	h, err := api._blockReader.HeaderByNumber(ctx, tx, n)
-	if err == nil && h == nil {
-		err = &rpc.ResourceNotFoundError{Message: fmt.Sprintf("header %d not found", n)}
+func (api *QueryAPIImpl) queryHeaderAndBlock(ctx context.Context, tx kv.Tx, n uint64) (*types.Header, *types.Block, error) {
+	if !api.remoteBlocks {
+		h, err := api._blockReader.HeaderByNumber(ctx, tx, n)
+		if err == nil && h == nil {
+			err = &rpc.ResourceNotFoundError{Message: fmt.Sprintf("header %d not found", n)}
+		}
+		return h, nil, err
 	}
+	block, err := api.queryBlock(ctx, tx, n)
+	if err != nil {
+		return nil, nil, err
+	}
+	header := block.HeaderNoCopy()
+	return header, block, nil
+}
+
+func (api *QueryAPIImpl) header(ctx context.Context, tx kv.Tx, n uint64) (*types.Header, error) {
+	h, _, err := api.queryHeaderAndBlock(ctx, tx, n)
 	return h, err
+}
+
+func (api *QueryAPIImpl) queryTxn(ctx context.Context, tx kv.Tx, n uint64, txIndex int, block *types.Block) (types.Transaction, error) {
+	if block == nil && api.remoteBlocks {
+		var err error
+		if block, err = api.queryBlock(ctx, tx, n); err != nil {
+			return nil, err
+		}
+	}
+	if block != nil {
+		txns := block.Transactions()
+		if txIndex < 0 || txIndex >= len(txns) {
+			return nil, fmt.Errorf("transaction not found at block %d, index %d", n, txIndex)
+		}
+		return txns[txIndex], nil
+	}
+	txn, found, err := api._txnReader.TxnByIdxInBlock(ctx, tx, n, txIndex)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return nil, fmt.Errorf("transaction not found at block %d, index %d", n, txIndex)
+	}
+	return txn, nil
 }
 
 func (api *QueryAPIImpl) blockRef(ctx context.Context, tx kv.Tx, n uint64) (QueryBlockRef, error) {
@@ -606,6 +638,12 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return nil, err
 		}
 		needReceipt := needsReceiptFields(sel)
+		var commitmentHistory bool
+		if needReceipt {
+			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
+				return nil, err
+			}
+		}
 		var txs []queryObject
 		for i := 0; i < len(page); {
 			blkNum := page[i].block
@@ -616,10 +654,11 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 					unique++
 				}
 			}
+			needPostState := needReceipt && receipts.PostStateCalculated(cfg, blkNum, commitmentHistory, api._blockReader)
 			var header *types.Header
 			var block *types.Block
 			var blockHash common.Hash
-			if unique > 4 {
+			if unique > 4 || api.remoteBlocks || needPostState {
 				if block, err = api.queryBlock(ctx, tx, blkNum); err != nil {
 					return nil, err
 				}
@@ -630,24 +669,23 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 				}
 				blockHash = header.Hash()
 			}
+			var cacheable bool
+			var postState *receipts.PostStateInfo
+			if needPostState {
+				postState = &receipts.PostStateInfo{Txns: block.Transactions(), CommitmentHistory: commitmentHistory}
+			} else if needReceipt {
+				cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
+			}
 			for m := i; m < j; m++ {
 				if m > i && page[m-1].txIndex == page[m].txIndex {
 					continue
 				}
 				o := page[m]
-				var txn types.Transaction
-				if block != nil {
-					txn = block.Transactions()[o.txIndex]
-				} else {
-					var found bool
-					if txn, found, err = api._txnReader.TxnByIdxInBlock(ctx, tx, blkNum, o.txIndex); err != nil {
-						return nil, err
-					}
-					if !found {
-						return nil, fmt.Errorf("transaction not found at block %d, index %d", blkNum, o.txIndex)
-					}
+				txn, err := api.queryTxn(ctx, tx, blkNum, o.txIndex, block)
+				if err != nil {
+					return nil, err
 				}
-				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt)
+				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, cacheable, postState)
 				if err != nil {
 					return nil, err
 				}
@@ -684,11 +722,12 @@ func (api *QueryAPIImpl) blockObject(ctx context.Context, tx kv.TemporalTx, n ui
 }
 
 func (api *QueryAPIImpl) blockObjectFromHeader(ctx context.Context, tx kv.TemporalTx, h *types.Header, needSize bool) (queryBlockObj, error) {
-	head := ethapi.RPCMarshalHeader(h, h.Hash())
+	hash := h.Hash()
+	head := ethapi.RPCMarshalHeader(h, hash)
 	if !needSize {
 		return queryBlockObj{head: head}, nil
 	}
-	block, err := api.queryBlock(ctx, tx, h.Number.Uint64())
+	block, err := api.queryBlockByHash(ctx, tx, hash, h.Number.Uint64())
 	if err != nil {
 		return queryBlockObj{}, err
 	}
@@ -800,6 +839,9 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 		}
 		match := types.NewLogFilter(crit.Addresses, crit.Topics)
 		var header *types.Header
+		var block *types.Block
+		var txnHashes []common.Hash
+		var cacheable bool
 		var page []queryObject
 		var logs types.Logs
 		for it.HasNext() {
@@ -816,14 +858,19 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 				}
 			}
 			if blockChanged {
-				if header, err = api.header(ctx, tx, blockNum); err != nil {
+				if header, block, err = api.queryHeaderAndBlock(ctx, tx, blockNum); err != nil {
 					return err
 				}
+				txnHashes = nil
+				if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
+					txnHashes = b.txnHashes
+				}
+				cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
 			}
 			if isSystemTxn {
 				continue
 			}
-			receipt, err := api.queryReceipt(ctx, tx, cfg, header, nil, txIndex, txNum)
+			receipt, err := api.queryLogReceipt(ctx, tx, cfg, header, block, txnHashes, cacheable, txIndex, txNum)
 			if err != nil {
 				return err
 			}
@@ -843,32 +890,78 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 	})
 }
 
-func (api *QueryAPIImpl) queryBlock(ctx context.Context, tx kv.TemporalTx, n uint64) (*types.Block, error) {
-	block, err := api.blockByNumberWithSenders(ctx, tx, n)
-	if err == nil && block == nil {
-		err = &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
+func (api *QueryAPIImpl) queryBlockByHash(ctx context.Context, tx kv.Tx, hash common.Hash, n uint64) (*types.Block, error) {
+	if api.blocksLRU != nil {
+		if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
+			return block, nil
+		}
 	}
-	return block, err
+	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, n)
+	if err != nil {
+		return nil, err
+	}
+	if block == nil {
+		return nil, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
+	}
+	if block.Hash() != hash {
+		return nil, fmt.Errorf("block hash mismatch at height %d", n)
+	}
+	if api.blocksLRU != nil && block.Transactions().Len() > 0 {
+		api.blocksLRU.Add(hash, block)
+	}
+	return block, nil
 }
 
-// queryReceipt returns the receipt of one transaction as eth_getLogs reads it: from the receipt cache,
-// the persisted receipts, or by re-executing only that transaction.
-func (api *QueryAPIImpl) queryReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, txn types.Transaction, txIndex int, txNum uint64) (*types.Receipt, error) {
+func (api *QueryAPIImpl) queryBlock(ctx context.Context, tx kv.Tx, n uint64) (*types.Block, error) {
+	hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, n)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
+	}
+	return api.queryBlockByHash(ctx, tx, hash, n)
+}
+
+// queryLogReceipt returns the receipt of one transaction as eth_getLogs reads it: from the receipt
+// cache, the persisted receipts, or by re-executing only that transaction without post-state.
+func (api *QueryAPIImpl) queryLogReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, block *types.Block, txnHashes []common.Hash, cacheable bool, txIndex int, txNum uint64) (*types.Receipt, error) {
 	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
 		return r, nil
 	}
-	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum)
+	var txn types.Transaction
+	var txnHash common.Hash
+	var err error
+	if txIndex >= 0 && txIndex < len(txnHashes) {
+		txnHash = txnHashes[txIndex]
+	} else if block != nil {
+		if txn, err = api.queryTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
+			return nil, err
+		}
+		txnHash = txn.Hash()
+	}
+	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
 	if err != nil || ok {
 		return r, err
 	}
 	if txn == nil {
-		txn, ok, err = api._txnReader.TxnByIdxInBlock(ctx, tx, header.Number.Uint64(), txIndex)
-		if err != nil {
+		if txn, err = api.queryTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
 			return nil, err
 		}
-		if !ok {
-			return nil, fmt.Errorf("transaction not found at block %d, index %d", header.Number.Uint64(), txIndex)
-		}
+	}
+	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
+}
+
+func (api *QueryAPIImpl) queryTxReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, txn types.Transaction, txIndex int, txNum uint64, cacheable bool, postState *receipts.PostStateInfo) (*types.Receipt, error) {
+	if postState != nil {
+		return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, postState)
+	}
+	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
+		return r, nil
+	}
+	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txn.Hash(), cacheable)
+	if err != nil || ok {
+		return r, err
 	}
 	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
 }
@@ -910,7 +1003,7 @@ func needsReceiptFields(sel map[string]bool) bool {
 
 // txObjectsFromHeader returns a transaction and its receipt as eth_getBlockByNumber and
 // eth_getBlockReceipts give them, without copying or marshaling receipt logs.
-func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt bool) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
+func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt, cacheable bool, postState *receipts.PostStateInfo) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
 	blobFee, err := api.frameBlobBaseFee(ctx, tx, header, txn)
 	if err != nil {
 		return nil, nil, err
@@ -918,7 +1011,7 @@ func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.Temporal
 	var gasUsed uint64
 	var r *types.Receipt
 	if needReceipt {
-		if r, err = api.queryReceipt(ctx, tx, cfg, header, txn, i, txNum); err != nil {
+		if r, err = api.queryTxReceipt(ctx, tx, cfg, header, txn, i, txNum, cacheable, postState); err != nil {
 			return nil, nil, err
 		}
 		gasUsed = r.GasUsed
@@ -981,8 +1074,23 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			}
 		}
 		needReceipt := needsReceiptFields(r.fields["transactions"])
+		var commitmentHistory bool
+		if needReceipt {
+			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
+				return err
+			}
+		}
+		receiptCtx := func(block *types.Block) (bool, *receipts.PostStateInfo) {
+			if !needReceipt {
+				return false, nil
+			}
+			if receipts.PostStateCalculated(cfg, block.NumberU64(), commitmentHistory, api._blockReader) {
+				return false, &receipts.PostStateInfo{Txns: block.Transactions(), CommitmentHistory: commitmentHistory}
+			}
+			return api.receiptsGenerator.ReceiptCacheable(ctx, tx, block.HeaderNoCopy()), nil
+		}
 		var page []queryObject
-		add := func(block *types.Block, i int, txNum uint64) error {
+		add := func(block *types.Block, i int, txNum uint64, cacheable bool, postState *receipts.PostStateInfo) error {
 			txn := block.Transactions()[i]
 			if !toOK(txn.GetTo()) || !selectorOK(txn.GetData()) {
 				return nil
@@ -992,7 +1100,7 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 					return nil
 				}
 			}
-			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt)
+			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt, cacheable, postState)
 			if err != nil {
 				return err
 			}
@@ -1011,13 +1119,14 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				if err != nil {
 					return true, err
 				}
+				cacheable, postState := receiptCtx(block)
 				txns := block.Transactions()
 				for k := range txns {
 					i := k
 					if r.desc {
 						i = len(txns) - 1 - k
 					}
-					if err := add(block, i, first+1+uint64(i)); err != nil {
+					if err := add(block, i, first+1+uint64(i), cacheable, postState); err != nil {
 						return true, err
 					}
 				}
@@ -1031,6 +1140,8 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 		it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), from)
 		defer it.Close()
 		var block *types.Block
+		var cacheable bool
+		var postState *receipts.PostStateInfo
 		for it.HasNext() {
 			if err := ctx.Err(); err != nil {
 				return err
@@ -1048,11 +1159,12 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				if block, err = api.queryBlock(ctx, tx, blockNum); err != nil {
 					return err
 				}
+				cacheable, postState = receiptCtx(block)
 			}
 			if isSystemTxn {
 				continue
 			}
-			if err := add(block, txIndex, txNum); err != nil {
+			if err := add(block, txIndex, txNum, cacheable, postState); err != nil {
 				return err
 			}
 		}
@@ -1289,7 +1401,7 @@ func (api *QueryAPIImpl) traceTxAt(ctx context.Context, tx kv.TemporalTx, engine
 	result := &TraceCallResult{Trace: []*ParityTrace{}}
 	var ot OeTracer
 	ot.config.IncludePrecompiles = true
-	ot.gasOnFailure = api.trace.gasOnFailure
+	ot.gasOnFailure = true
 	ot.r = result
 	ot.traceAddr = []int{}
 	tracer := ot.Tracer()
@@ -1306,8 +1418,8 @@ func (api *QueryAPIImpl) traceTxAt(ctx context.Context, tx kv.TemporalTx, engine
 	}
 	stop := context.AfterFunc(ctx, evm.Cancel)
 	var timer *time.Timer
-	if api.trace.evmCallTimeout > 0 {
-		timer = time.AfterFunc(api.trace.evmCallTimeout, evm.Cancel)
+	if api.evmCallTimeout > 0 {
+		timer = time.AfterFunc(api.evmCallTimeout, evm.Cancel)
 	}
 	execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
 	stop()
@@ -1317,7 +1429,7 @@ func (api *QueryAPIImpl) traceTxAt(ctx context.Context, tx kv.TemporalTx, engine
 	if evm.Cancelled() {
 		execErr = ctx.Err()
 		if execErr == nil {
-			execErr = fmt.Errorf("execution aborted (timeout = %v)", api.trace.evmCallTimeout)
+			execErr = fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
 		}
 	}
 	if execErr != nil {
@@ -1336,6 +1448,8 @@ type traceJob struct {
 	blockNum uint64
 	index    int
 	txNum    uint64
+	header   *types.Header
+	txn      types.Transaction
 }
 
 func (api *QueryAPIImpl) traceBatch(
@@ -1348,6 +1462,7 @@ func (api *QueryAPIImpl) traceBatch(
 	runWorker := func(wctx context.Context, wtx kv.TemporalTx, next *atomic.Int64) error {
 		var lastNum uint64
 		var lastHeader *types.Header
+		var lastBlock *types.Block
 		var lastHash common.Hash
 		var blockCtx evmtypes.BlockContext
 		var signer *types.Signer
@@ -1358,21 +1473,27 @@ func (api *QueryAPIImpl) traceBatch(
 			}
 			j := jobs[idx]
 			if lastHeader == nil || lastNum != j.blockNum {
-				h, err := api.header(wctx, wtx, j.blockNum)
-				if err != nil {
-					return err
+				h := j.header
+				var b *types.Block
+				if h == nil {
+					var err error
+					h, b, err = api.queryHeaderAndBlock(wctx, wtx, j.blockNum)
+					if err != nil {
+						return err
+					}
 				}
-				lastNum, lastHeader, lastHash = j.blockNum, h, h.Hash()
-				blockCtx = transactions.NewEVMBlockContext(engine, h, true /* requireCanonical */, wtx, api._blockReader, cfg)
+				lastNum, lastHeader, lastBlock, lastHash = j.blockNum, h, b, h.Hash()
+				blockCtx = transactions.NewEVMBlockContext(wctx, engine, h, wtx, api.viewReader(), cfg)
 				signer = types.MakeSigner(cfg, blockCtx.BlockNumber, blockCtx.Time)
 				rules = blockCtx.Rules(cfg)
 			}
-			txn, found, err := api._txnReader.TxnByIdxInBlock(wctx, wtx, j.blockNum, j.index)
-			if err != nil {
-				return err
-			}
-			if !found {
-				return fmt.Errorf("transaction not found at block %d, index %d", j.blockNum, j.index)
+			txn := j.txn
+			if txn == nil {
+				var err error
+				txn, err = api.queryTxn(wctx, wtx, j.blockNum, j.index, lastBlock)
+				if err != nil {
+					return err
+				}
 			}
 			msg, err := txn.AsMessage(*signer, &blockCtx.BaseFee, rules)
 			if err != nil {
@@ -1388,9 +1509,16 @@ func (api *QueryAPIImpl) traceBatch(
 	}
 
 	procs := runtime.GOMAXPROCS(0)
-	claimed := acquireQueryTraceWorkers(min(maxQueryTraceWorkers, procs/4, len(jobs)), procs/2)
+	var claimed int
+	if !api.remoteBlocks {
+		claimed = acquireQueryTraceWorkers(min(maxQueryTraceWorkers, procs/4, len(jobs)), procs/2)
+	}
 	defer func() { releaseQueryTraceWorkers(claimed) }()
 	if claimed > 1 {
+		minJob := jobs[0]
+		if last := jobs[len(jobs)-1]; last.txNum < minJob.txNum {
+			minJob = last
+		}
 		anchorNum := max(jobs[0].blockNum, jobs[len(jobs)-1].blockNum)
 		anchorHash, err := canonicalHashAt(callerTx, anchorNum)
 		if err != nil {
@@ -1403,6 +1531,9 @@ func (api *QueryAPIImpl) traceBatch(
 			for _, wtx := range wtxs {
 				g.Go(func() error {
 					defer wtx.Rollback()
+					if _, herr := rpchelper.CreateHistoryStateReaderAtTxNum(gctx, wtx, minJob.blockNum, minJob.txNum, api._txNumReader); herr != nil {
+						return herr
+					}
 					canonical, cerr := stillCanonical(wtx, anchorNum, anchorHash)
 					if cerr != nil {
 						return cerr
@@ -1459,7 +1590,7 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 		}
 		var page []queryObject
 		if len(clauses) == 0 {
-			traceConfig := &config.TraceConfig{TracerConfig: new(json.RawMessage(`{"includePrecompiles":true}`))}
+			var jobs []traceJob
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
 				block, err := api.queryBlock(ctx, tx, n)
 				if err != nil {
@@ -1473,20 +1604,23 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				if err != nil {
 					return true, err
 				}
-				all, _, err := api.trace.callBlock(ctx, tx, block, []string{TraceTypeTrace}, cfg, traceConfig, nil)
-				if err != nil {
-					return true, err
-				}
-				blockHash := block.Hash()
+				header := block.HeaderNoCopy()
+				_ = block.Hash()
+				jobs = jobs[:0]
 				for k := range txns {
 					i := k
 					if r.desc {
 						i = len(txns) - 1 - k
 					}
-					frames := filterTraceFrames(blockHash, n, txns[i].Hash(), i, all[i].Trace, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
-					txNum := first + 1 + uint64(i)
-					for j := range frames {
-						page = append(page, queryObject{block: n, txIndex: i, txNum: txNum, parts: [2]jsonstream.Marshaler{&frames[j]}})
+					jobs = append(jobs, traceJob{blockNum: n, index: i, txNum: first + 1 + uint64(i), header: header, txn: txns[i]})
+				}
+				results, err := api.traceBatch(ctx, tx, cfg, jobs, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
+				if err != nil {
+					return true, err
+				}
+				for idx, job := range jobs {
+					for j := range results[idx] {
+						page = append(page, queryObject{block: n, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&results[idx][j]}})
 					}
 				}
 				return visit(n, page)

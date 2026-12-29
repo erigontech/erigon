@@ -135,7 +135,7 @@ func APIList(db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPool txpoolproto.Tx
 			}, rpc.API{
 				Namespace: "eth",
 				Public:    true,
-				Service:   NewQueryAPI(base, db, traceImpl, cfg.GetLogsMaxResults),
+				Service:   NewQueryAPI(base, db, cfg.GetLogsMaxResults),
 				Version:   "1.0",
 			})
 		case "debug":
