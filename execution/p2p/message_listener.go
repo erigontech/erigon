@@ -168,8 +168,11 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 		// we always need to open a new stream to replay connected peers
 		ctx, cancel := context.WithCancel(options.replayConnectedCtx)
 		if options.onStreamEnd != nil {
-			ml.trackPeerSources(ctx, observer, options.onStreamEnd)
-			return UnregisterFunc(cancel)
+			wait := ml.trackPeerSources(ctx, observer, options.onStreamEnd)
+			return func() {
+				cancel()
+				wait()
+			}
 		}
 		go ml.listenPeerEvents(ctx, ml.sentryClient, uuid.New().String(), nil, func(peerEvent *sentryproto.PeerEvent) error {
 			observer(peerEvent)
@@ -182,18 +185,11 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 
 // Keep independent replay streams for the tracker. A peer can be visible on
 // more than one sentry, so only its last source can withdraw it.
-func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.Observer[*sentryproto.PeerEvent], reset func(map[PeerId]int)) {
+func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.Observer[*sentryproto.PeerEvent], reset func(map[PeerId]int)) func() {
 	var mu sync.Mutex
 	counts := make(map[PeerId]int)
-	sources := libsentry.PeerEventSources(ml.sentryClient)
-	if len(sources) == 1 {
-		go ml.listenPeerEvents(ctx, sources[0], uuid.New().String(), func() { reset(nil) }, func(msg *sentryproto.PeerEvent) error {
-			observer(msg)
-			return nil
-		})
-		return
-	}
-	for _, source := range sources {
+	var wg sync.WaitGroup
+	for _, source := range libsentry.PeerEventSources(ml.sentryClient) {
 		live := make(map[PeerId]bool)
 		drop := func(id PeerId) {
 			delete(live, id)
@@ -210,7 +206,7 @@ func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.
 			}
 			reset(counts)
 		}
-		go ml.listenPeerEvents(ctx, source, uuid.New().String(), onEnd, func(msg *sentryproto.PeerEvent) error {
+		handle := func(msg *sentryproto.PeerEvent) error {
 			id := *PeerIdFromH512(msg.PeerId)
 			mu.Lock()
 			defer mu.Unlock()
@@ -230,8 +226,12 @@ func (ml *MessageListener) trackPeerSources(ctx context.Context, observer event.
 			}
 			observer(msg)
 			return nil
+		}
+		wg.Go(func() {
+			ml.listenPeerEvents(ctx, source, uuid.New().String(), onEnd, handle)
 		})
 	}
+	return wg.Wait
 }
 
 func (ml *MessageListener) listenInboundMessages(ctx context.Context) {

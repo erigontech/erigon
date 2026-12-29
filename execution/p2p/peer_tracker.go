@@ -169,27 +169,23 @@ func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
 	}
 	pt.progressLimit = max(pt.progressLimit, len(pt.peerSyncProgresses))
 	saved := make(map[PeerId]*peerSyncProgress)
-	room := pt.progressLimit
-	for id, progress := range pt.peerSyncProgresses {
-		if remaining[id] != 0 {
-			continue
-		}
-		saved[id] = progress
-		delete(pt.peerSyncProgresses, id)
-		delete(pt.peerKnownBlockAnnounces, id)
-		if progress.hasMissingRange() {
-			room--
+	// Prefer unexpired missing ranges, breaking ties in favor of the newest stream.
+	for _, missingOnly := range []bool{true, false} {
+		for _, peers := range []map[PeerId]*peerSyncProgress{pt.peerSyncProgresses, pt.previousProgress} {
+			for id, progress := range peers {
+				if len(saved) == pt.progressLimit {
+					break
+				}
+				if remaining[id] == 0 && (!missingOnly || progress.hasMissingRange()) {
+					saved[id] = progress
+				}
+			}
 		}
 	}
-	for _, missing := range []bool{true, false} {
-		for id, progress := range pt.previousProgress {
-			if room == 0 || !missing && len(saved) >= pt.progressLimit {
-				break
-			}
-			if saved[id] == nil && remaining[id] == 0 && progress.hasMissingRange() == missing {
-				saved[id] = progress
-				room--
-			}
+	for id := range pt.peerSyncProgresses {
+		if remaining[id] == 0 {
+			delete(pt.peerSyncProgresses, id)
+			delete(pt.peerKnownBlockAnnounces, id)
 		}
 	}
 	pt.previousProgress = saved

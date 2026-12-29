@@ -402,6 +402,8 @@ func TestPeerTrackerProgressAcrossDisjointReplays(t *testing.T) {
 	pt.resetPeers(nil)
 	pt.PeerConnected(fresh)
 	pt.resetPeers(nil)
+	require.Len(t, pt.previousProgress, pt.progressLimit)
+	require.Contains(t, pt.previousProgress, *old)
 	pt.PeerConnected(old)
 	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
 	pt.resetPeers(nil)

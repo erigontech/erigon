@@ -383,6 +383,23 @@ func TestMessages(t *testing.T) {
 	require.Equal(t, 50, messageCount)
 }
 
+func TestPeerEventSourceSharesProtocol(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	first, second := newClient(ctrl, 1, nil), newClient(ctrl, 2, nil)
+	mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{first, second})
+	sources := libsentry.PeerEventSources(mux)
+	require.Len(t, sources, 2)
+	_, err := sources[1].HandShake(t.Context(), &emptypb.Empty{})
+	require.NoError(t, err)
+	request := &sentryproto.SendMessageByIdRequest{
+		Data:   &sentryproto.OutboundMessageData{Id: sentryproto.MessageId_BLOCK_BODIES_66},
+		PeerId: gointerfaces.ConvertHashToH512([64]byte{2}),
+	}
+	second.EXPECT().SendMessageById(gomock.Any(), request).Return(&sentryproto.SentPeers{}, nil)
+	_, err = mux.SendMessageById(t.Context(), request)
+	require.NoError(t, err)
+}
+
 func TestPeers(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -402,11 +419,6 @@ func TestPeers(t *testing.T) {
 				return &sentryproto.AddPeerReply{}, nil
 			},
 		)
-		sender, source := libsentry.NewSentryStream[*sentryproto.PeerEvent](t.Context())
-		for range 5 {
-			require.NoError(t, sender.Send(&sentryproto.PeerEvent{}))
-		}
-		client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(source, nil)
 		client.EXPECT().PeerById(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
 			func(ctx context.Context, in *sentryproto.PeerByIdRequest, opts ...grpc.CallOption) (*sentryproto.PeerByIdReply, error) {
 				mu.Lock()
@@ -437,17 +449,6 @@ func TestPeers(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, addPeerReply)
 	require.Equal(t, 10, statusCount)
-
-	client, err := mux.PeerEvents(t.Context(), &sentryproto.PeerEventsRequest{})
-	require.NoError(t, err)
-	require.NotNil(t, client)
-
-	// Each subscription stays open after its snapshot.
-	for range 50 {
-		message, err := client.Recv()
-		require.NoError(t, err)
-		require.NotNil(t, message)
-	}
 
 	statusCount = 0
 

@@ -61,7 +61,7 @@ const maxAlternatesPerPeer = 4096
 
 const maxFetchRequests = 64 * 1024
 
-// disconnectedPeerMemory bounds how long to remember disconnects and unconfirmed repeats.
+// disconnectedPeerMemory is longer than an announcement of a peer waits in the inbound queue.
 const disconnectedPeerMemory = time.Minute
 
 // maxRetryRequestsPerPeer bounds a peer's unanswered retry requests well under sentry's 32-message outbound queue,
@@ -74,9 +74,8 @@ const maxRetryRequestsPerPeer = 8
 const initialRequestID uint64 = 1
 
 type retrySlot struct {
-	unsent bool
-	id     uint64
-	sent   time.Time
+	id   uint64
+	sent time.Time
 }
 
 // retryAnswerTimeout frees the slot of a retry left unanswered this long. A full 32-message sentry queue drains
@@ -88,64 +87,11 @@ type fetchPeer struct {
 	peerID [64]byte
 }
 
-// Initial requests share one wire ID. The batch pointer distinguishes
-// reservations even if the same peer and hash are reused at the same time.
-type fetchBatch struct {
-	at time.Time
-}
-
 type fetchRequest struct {
-	at           time.Time
-	peer         fetchPeer
-	alternates   []fetchPeer
-	requestID    uint64 // retained through the send so a late result cannot affect a newer retry
-	unsent       bool
-	replay       *pendingReplay
-	owner        *requestOwner
-	initialBatch *fetchBatch
-}
-
-// Batches share an owner until the next connection boundary, even before
-// the first Connect. Only peers explicitly awaiting replay use a private owner.
-type requestOwner struct{ requests int }
-
-// Connect consumes the repeat. For each interruption, the first repeat
-// starts the wait. Further duplicates only refresh the announcement's expiry.
-type pendingReplay struct{ peers map[fetchPeer]time.Time }
-
-func (r *fetchRequest) awaitingReplay() bool {
-	return r.replay != nil && len(r.replay.peers) > 0
-}
-
-func (f *Fetch) waitingForConnect(r *fetchRequest, now time.Time, disconnectedOnly bool) bool {
-	if !r.awaitingReplay() {
-		return false
-	}
-	for peer, first := range r.replay.peers {
-		d, gone := f.disconnected[peer]
-		if !gone && disconnectedOnly {
-			continue
-		}
-		// A repeat can predate the loss by the entire wait for retry room.
-		if gone && (now.Sub(d.since) < txFetchTimeout || now.Sub(r.at) < 2*txFetchTimeout) {
-			return true
-		}
-		if now.Sub(first) < txFetchTimeout {
-			return true
-		}
-	}
-	return false
-}
-
-type replayAnnouncement struct {
-	request *pendingReplay
-	at      time.Time
-}
-
-type disconnectedPeer struct {
-	since    time.Time
-	lastLoss time.Time
-	inferred bool // an empty send result can precede the corresponding Disconnect
+	at         time.Time
+	peer       fetchPeer
+	alternates []fetchPeer
+	unsent     bool // reserved for peer, but its request is not sent yet, so it cannot time out
 }
 
 type pendingFetch struct {
@@ -194,18 +140,11 @@ type Fetch struct {
 	waitingReady             bool                      // a waiting request's alternate may have room again
 	retriesOutstanding       map[fetchPeer][]retrySlot // the retries a peer has not answered, oldest first
 	lastRetryID              uint64
-	lastReplayPrune          time.Time
-	connected                map[fetchPeer]struct{} // current peer stream membership, including idle peers
-	owners                   map[fetchPeer]*requestOwner
-	alternatesOf             map[fetchPeer]int              // hashes each peer waits on as an alternate
-	disconnected             map[fetchPeer]disconnectedPeer // suppress alternates, not requests for new hashes
-	// Repeats can precede Disconnect on the independent message stream.
-	// Keep them with the request across owner changes until Connect or eviction.
-	replays             map[fetchPeer]map[[32]byte]replayAnnouncement
-	replayAnnouncements int
-	now                 func() time.Time
-	newBlocks           atomic.Uint64
-	logger              log.Logger
+	alternatesOf             map[fetchPeer]int       // hashes each peer waits on as an alternate
+	disconnected             map[fetchPeer]time.Time // recently disconnected peers: an announcement buffered before the disconnect or a failed send must not keep them
+	now                      func() time.Time
+	newBlocks                atomic.Uint64
+	logger                   log.Logger
 }
 
 type StateChangesClient interface {
@@ -244,11 +183,8 @@ func NewFetch(
 		requested:            requested,
 		retriesOutstanding:   map[fetchPeer][]retrySlot{},
 		lastRetryID:          initialRequestID,
-		connected:            make(map[fetchPeer]struct{}),
-		owners:               make(map[fetchPeer]*requestOwner),
-		replays:              make(map[fetchPeer]map[[32]byte]replayAnnouncement),
 		alternatesOf:         map[fetchPeer]int{},
-		disconnected:         map[fetchPeer]disconnectedPeer{},
+		disconnected:         map[fetchPeer]time.Time{},
 		now:                  time.Now,
 		wg:                   options.p2pFetcherWg,
 		logger:               logger,
@@ -295,19 +231,17 @@ func announceKey(txHash []byte, peerHash uint64) [40]byte {
 
 // skipRecentlyRequested drops hashes already requested less than txFetchTimeout ago and keeps
 // the announcer as an alternate for them.
-func (f *Fetch) skipRecentlyRequested(hashes Hashes, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) (Hashes, *fetchBatch) {
+func (f *Fetch) skipRecentlyRequested(hashes Hashes, sentryClient sentryproto.SentryClient, peerID *typesproto.H512) (Hashes, time.Time) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
 	now := f.now()
 	peer := fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(peerID)}
-	_, disconnected := f.disconnected[peer]
-	var batch *fetchBatch
 	var toRequest Hashes
 	for i := 0; i < len(hashes); i += 32 {
 		h := hashes[i : i+32]
 		r, ok := f.requested.Get(h)
-		if ok && (disconnected || now.Sub(r.at) < txFetchTimeout || len(r.alternates) > 0 || r.unsent) {
-			f.rememberAnnouncer(r, peer, h) // a timed-out request asks its waiting alternates first
+		if ok && (now.Sub(r.at) < txFetchTimeout || len(r.alternates) > 0 || r.unsent) {
+			f.addAlternate(r, peer) // a timed-out request asks its waiting alternates first
 			continue
 		}
 		// An announcement flood: forget the oldest requests before the insert, so a full LRU evicts no other
@@ -326,20 +260,15 @@ func (f *Fetch) skipRecentlyRequested(hashes Hashes, sentryClient sentryproto.Se
 				r, ok = f.requested.Get(h)
 			}
 		}
-		if batch == nil {
-			batch = &fetchBatch{at: now}
-		}
 		if ok {
-			f.releaseOwner(r)
-			r.at, r.peer, r.requestID, r.unsent = now, peer, initialRequestID, true
-			r.initialBatch = batch
+			r.at, r.peer, r.unsent = now, peer, true
 		} else {
-			f.requested.Set(h, &fetchRequest{at: now, peer: peer, requestID: initialRequestID, unsent: true, initialBatch: batch})
+			f.requested.Set(h, &fetchRequest{at: now, peer: peer, unsent: true})
 		}
 		f.pending = append(f.pending, pendingFetch{[32]byte(h), now})
 		toRequest = append(toRequest, h...)
 	}
-	return toRequest, batch
+	return toRequest, now
 }
 
 // retryLoop runs the one timeout sweep shared by all sentry streams.
@@ -370,30 +299,23 @@ func (f *Fetch) retryTimedOutRequests(ctx context.Context) {
 
 // retryPlan groups a sweep's retries for one peer into requests a responder answers in full.
 type retryPlan struct {
-	reqs  []retryRequest
-	size  int // announced bytes in the last request
-	limit int // requests the peer's budget still allows
+	firstID uint64
+	reqs    []Hashes
+	size    int // announced bytes in the last request
+	limit   int // requests the peer's budget still allows
 }
 
-type retryRequest struct {
-	id     uint64
-	hashes Hashes
-}
-
-// Reserve the retry ID from planning until the send returns. A disconnect
-// can revoke the slot even while the send is in progress. Zero means full.
-func (f *Fetch) addRetry(p *retryPlan, hash []byte, size int) uint64 {
-	if n := len(p.reqs); n == 0 || len(p.reqs[n-1].hashes) == 256*32 || p.size >= p2pTxPacketLimit {
+// add reports false when the hash needs a request beyond the peer's remaining budget (limit).
+func (p *retryPlan) add(hash []byte, size int) bool {
+	if n := len(p.reqs); n == 0 || len(p.reqs[n-1]) == 256*32 || p.size >= p2pTxPacketLimit {
 		if n == p.limit {
-			return 0
+			return false
 		}
-		f.lastRetryID++
-		p.reqs, p.size = append(p.reqs, retryRequest{id: f.lastRetryID}), 0
+		p.reqs, p.size = append(p.reqs, nil), 0
 	}
-	req := &p.reqs[len(p.reqs)-1]
-	req.hashes = append(req.hashes, hash...)
+	p.reqs[len(p.reqs)-1] = append(p.reqs[len(p.reqs)-1], hash...)
 	p.size += size
-	return req.id
+	return true
 }
 
 // announcedSize is the size the peer announced for the hash. An unknown size counts as a full
@@ -416,12 +338,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	f.requestedLock.Lock()
 	now := f.now()
 	f.expireRetries(now)
-	// Recheck parked repeats at most once per timeout, even if no slot opens.
-	recheck := now.Sub(f.lastReplayPrune) >= txFetchTimeout && (len(f.disconnected) != 0 || f.replayAnnouncements != 0)
-	if recheck {
-		f.pruneDisconnected(now)
-	}
-	scanWaiting := f.waitingReady || recheck && f.replayAnnouncements != 0
+	scanWaiting := f.waitingReady
 	var expired Hashes
 	if scanWaiting {
 		f.waitingReady = false
@@ -432,7 +349,7 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 				continue // stale
 			}
 			kept = append(kept, p)
-			if len(r.alternates) == 0 || f.hasRetryRoom(r) || recheck && r.awaitingReplay() {
+			if len(r.alternates) == 0 || f.hasRetryRoom(r) { // an exhausted hash is looked up too: its body may be queued
 				expired = append(expired, p.hash[:]...)
 			}
 		}
@@ -441,12 +358,6 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	for _, p := range f.pending {
 		if now.Sub(p.at) < txFetchTimeout {
 			break
-		}
-		// Avoid looking up the same parked hashes on every sweep.
-		if f.replayAnnouncements > 0 {
-			if r, ok := f.requested.Peek(p.hash[:]); ok && len(r.alternates) == 0 && f.waitingForConnect(r, now, true) {
-				continue
-			}
 		}
 		expired = append(expired, p.hash[:]...)
 	}
@@ -490,52 +401,40 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 		if !ok || !r.at.Equal(p.at) {
 			continue
 		}
-		// Connect may have arrived while the pool lookup ran. Recheck a
-		// skipped hash on the next sweep before sending a retry.
-		_, lookedUp := checked[p.hash]
-		if r.unsent || !fromWaiting && !lookedUp {
+		if r.unsent { // it times out from its send; until then it keeps its entry for cleanup and admission
 			deferred = append(deferred, p)
 			continue
 		}
-		isHeld, found := state[p.hash]
-		if isHeld {
-			f.forget(p.hash[:], r)
+		if _, lookedUp := checked[p.hash]; fromWaiting && (!lookedUp || len(r.alternates) > 0 && !f.hasRetryRoom(r)) {
+			waiting = append(waiting, p) // room that opened during the unlocked lookup waits for the next sweep's lookup
 			continue
 		}
-		if fromWaiting && (!lookedUp || len(r.alternates) > 0 && !f.hasRetryRoom(r)) {
-			waiting = append(waiting, p)
-			continue
-		}
-		if found {
+		if isHeld, found := state[p.hash]; found {
+			if isHeld {
+				f.forget(p.hash[:], r)
+				continue
+			}
 			r.at = sent // a queued body may still fail validation; keep the alternates
 			f.pending = append(f.pending, pendingFetch{p.hash, sent})
 			continue
 		}
 		if len(r.alternates) == 0 {
-			if f.waitingForConnect(r, now, false) {
-				deferred = append(deferred, p)
-				continue
-			}
-			f.forget(p.hash[:], r) // exhausted: free the slot for live requests
+			f.requested.Delete(p.hash[:]) // exhausted: free the slot for live requests
 			continue
 		}
-		var retryID uint64
 		picked := slices.IndexFunc(r.alternates, func(alt fetchPeer) bool {
 			plan := plans[alt]
 			if plan == nil {
 				plan = &retryPlan{limit: maxRetryRequestsPerPeer - len(f.retriesOutstanding[alt])}
 				plans[alt] = plan
 			}
-			retryID = f.addRetry(plan, p.hash[:], f.announcedSize(p.hash[:], alt))
-			return retryID != 0
+			return plan.add(p.hash[:], f.announcedSize(p.hash[:], alt))
 		})
 		if picked < 0 { // no alternate has retry room: wait until one answers
 			waiting = append(waiting, p)
 			continue
 		}
-		f.releaseOwner(r)
-		r.at, r.peer = sent, f.removeAlternate(r, picked)
-		r.requestID, r.unsent, r.initialBatch = retryID, true, nil
+		r.at, r.peer, r.unsent = sent, f.removeAlternate(r, picked), true
 		f.pending = append(f.pending, pendingFetch{p.hash, sent})
 	}
 	if len(deferred) > 0 {
@@ -543,8 +442,10 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	}
 	f.waiting = waiting
 	for peer, plan := range plans { // counted before the sends, so a reply that beats its send's return frees a slot
-		for _, req := range plan.reqs {
-			f.retriesOutstanding[peer] = append(f.retriesOutstanding[peer], retrySlot{id: req.id, sent: sent, unsent: true})
+		plan.firstID = f.lastRetryID + 1
+		for range plan.reqs {
+			f.lastRetryID++
+			f.retriesOutstanding[peer] = append(f.retriesOutstanding[peer], retrySlot{f.lastRetryID, sent})
 		}
 	}
 	f.requestedLock.Unlock()
@@ -561,17 +462,20 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 			sendCtx, cancel := context.WithTimeout(ctx, txFetchTimeout)
 			defer cancel()
 			for _, peer := range peers {
-				for _, req := range plans[peer].reqs {
-					id, hashes := req.id, req.hashes
-					_, n, err := f.requestPooledTxns(sendCtx, peer, id, hashes, &fetchBatch{at: sent})
+				for i, hashes := range plans[peer].reqs {
+					id := plans[peer].firstID + uint64(i)
+					unsent, at, n, err := f.requestPooledTxns(sendCtx, peer, id, hashes, sent)
+					if n == 0 {
+						f.releaseRetry(peer, id)
+					}
 					if err != nil {
 						f.logger.Debug("[txpool.fetch] request from alternate", "err", err)
+						if errors.Is(err, errPeerGone) {
+							f.dropAlternate(peer) // its Disconnect event may have been lost
+						} else {
+							f.keepAlternate(peer, unsent, at)
+						}
 					}
-					if n == 0 && err == nil {
-						f.releaseRetry(peer, id)
-						continue
-					}
-					f.finishRetry(peer, id, hashes, err)
 				}
 			}
 		})
@@ -579,125 +483,50 @@ func (f *Fetch) requestFromAlternates(ctx context.Context, tx kv.Tx) {
 	wg.Wait()
 }
 
-// Caller holds requestedLock. Only retries have a slot to revoke.
-func (f *Fetch) retrySlot(peer fetchPeer, id uint64) *retrySlot {
-	slots := f.retriesOutstanding[peer]
-	for i := range slots {
-		if slots[i].id == id {
-			return &slots[i]
-		}
-	}
-	return nil
-}
-
-// Caller holds requestedLock. An old request must not release the owner
-// of a newer connection with the same peer ID.
-func (f *Fetch) releaseOwner(r *fetchRequest) {
-	if r.owner == nil {
-		return
-	}
-
-	r.owner.requests--
-	if r.owner.requests == 0 && f.owners[r.peer] == r.owner {
-		delete(f.owners, r.peer)
-	}
-	r.owner = nil
-}
-
-// claimUnsent starts the timeout only for hashes this request still owns.
-// Revoked retries release their peer and keep the original sweep deadline.
-func (f *Fetch) claimUnsent(peer fetchPeer, requestID uint64, hashes Hashes, batch *fetchBatch) Hashes {
+// claimUnsent keeps the hashes still reserved and unsent for peer at reservedAt, marks them sent and restamps
+// them, so their timeout runs from this send.
+func (f *Fetch) claimUnsent(peer fetchPeer, hashes Hashes, reservedAt time.Time) (Hashes, time.Time) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
 	now := f.now()
-	revoked := false
-	if requestID > initialRequestID {
-		slot := f.retrySlot(peer, requestID)
-		revoked = slot == nil
-		if slot != nil {
-			slot.unsent = false
-		}
-	}
-	owner := f.owners[peer]
 	var claimed Hashes
 	for i := 0; i < len(hashes); i += 32 {
 		r, ok := f.requested.Get(hashes[i : i+32])
-		if !ok || r.peer != peer || !r.at.Equal(batch.at) || !r.unsent || r.requestID != requestID {
-			continue
-		}
-		if requestID == initialRequestID && r.initialBatch != batch {
+		if !ok || r.peer != peer || !r.at.Equal(reservedAt) || !r.unsent {
 			continue
 		}
 		r.unsent = false
-		if revoked {
-			r.peer = fetchPeer{}
-			continue
-		}
-		if owner == nil {
-			owner = new(requestOwner)
-			// A send during replay cannot identify the connection. Keep its
-			// owner private to this batch so a later Connect can retry it.
-			if _, waiting := f.disconnected[peer]; !waiting {
-				f.owners[peer] = owner
-			}
-		}
-		r.owner = owner
-		owner.requests++
-		if !now.Equal(batch.at) {
+		if !now.Equal(reservedAt) {
 			r.at = now
 			f.pending = append(f.pending, pendingFetch{[32]byte(hashes[i : i+32]), now})
 		}
 		claimed = append(claimed, hashes[i:i+32]...)
 	}
-	return claimed
+	return claimed, now
 }
 
-// A failed send owns no hashes. Keep only requests with a live or replaying alternate.
-func (f *Fetch) releaseRequested(peer fetchPeer, hashes Hashes, batch *fetchBatch) {
+// releaseRequested forgets hashes whose request was not sent and that have no alternate to retry, so the
+// next announcement asks at once; hashes with alternates retry one after the timeout.
+func (f *Fetch) releaseRequested(peer fetchPeer, hashes Hashes) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
 	for i := 0; i < len(hashes); i += 32 {
-		hash := hashes[i : i+32]
-		r, ok := f.requested.Get(hash)
-		if !ok || r.peer != peer || r.initialBatch != batch {
-			continue
+		if r, ok := f.requested.Get(hashes[i : i+32]); ok && r.peer == peer && len(r.alternates) == 0 {
+			f.requested.Delete(hashes[i : i+32])
 		}
-		if len(r.alternates) == 0 && !r.awaitingReplay() {
-			f.forget(hash, r)
-			continue
-		}
-		f.releaseOwner(r)
-		r.peer, r.initialBatch = fetchPeer{}, nil
 	}
 }
 
-// A fresh announcement can arrive while a revoked send is still in flight.
-// Only the same connection can make an announcement redundant.
-func (f *Fetch) finishRetry(peer fetchPeer, id uint64, hashes Hashes, err error) {
+// keepAlternate puts a peer whose retry request was not sent back among the hashes' alternates, even at its
+// quota: it held that slot before the send.
+func (f *Fetch) keepAlternate(peer fetchPeer, hashes Hashes, sent time.Time) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
-	released := err != nil && f.releaseRetryLocked(peer, id)
-	if released && errors.Is(err, errPeerGone) {
-		f.dropAlternateLocked(peer, true)
+	if _, gone := f.disconnected[peer]; gone {
 		return
 	}
 	for i := 0; i < len(hashes); i += 32 {
-		r, ok := f.requested.Peek(hashes[i : i+32])
-		if !ok || r.requestID != id || r.peer != peer {
-			continue
-		}
-		r.requestID = 0
-		switch {
-		case err == nil:
-			if duplicate := slices.Index(r.alternates, peer); duplicate >= 0 && r.owner == f.owners[peer] {
-				f.removeAlternate(r, duplicate)
-			}
-		case !released:
-			// A stale failure cannot restore an old connection or penalize its replacement.
-			f.releaseOwner(r)
-			r.peer = fetchPeer{}
-		default:
-			// Restore the alternate even at its quota. It held that slot before the send.
+		if r, ok := f.requested.Get(hashes[i : i+32]); ok && r.peer == peer && r.at.Equal(sent) && !slices.Contains(r.alternates, peer) {
 			r.alternates = append(r.alternates, peer)
 			f.alternatesOf[peer]++
 		}
@@ -722,64 +551,23 @@ func (f *Fetch) keepAnnouncersOfTracked(hashes, unknown Hashes, sentryClient sen
 			continue
 		}
 		if r, ok := f.requested.Get(h); ok {
-			f.rememberAnnouncer(r, peer, h)
+			f.addAlternate(r, peer)
 			keep = append(keep, h...)
 		}
 	}
 	return keep
 }
 
-func (f *Fetch) rememberAnnouncer(r *fetchRequest, peer fetchPeer, hash []byte) {
-	d, gone := f.disconnected[peer]
-	if !gone {
-		if repeat := f.addAlternate(r, peer); !repeat {
-			return
-		}
-	}
-	key := [32]byte(hash)
-	entries := f.replays[peer]
-	prev, exists := entries[key]
-	if !exists {
-		if len(entries) >= maxAlternatesPerPeer || f.replayAnnouncements >= maxFetchRequests {
-			return
-		}
-		if entries == nil {
-			entries = make(map[[32]byte]replayAnnouncement)
-			f.replays[peer] = entries
-		}
-		f.replayAnnouncements++
-	} else if prev.request != r.replay {
-		delete(prev.request.peers, peer)
-	}
-	now := f.now()
-	if r.replay == nil {
-		r.replay = &pendingReplay{peers: make(map[fetchPeer]time.Time)}
-	}
-	if !exists || prev.request != r.replay || prev.at.Before(d.lastLoss) {
-		r.replay.peers[peer] = now
-	}
-	entries[key] = replayAnnouncement{request: r.replay, at: now}
-}
-
-// addAlternate reports a repeat that may belong to a new connection.
-func (f *Fetch) addAlternate(r *fetchRequest, peer fetchPeer) (repeat bool) {
-	if slices.Contains(r.alternates, peer) {
-		return true
-	}
-	if peer == r.peer && (r.owner == nil || r.owner == f.owners[peer]) {
-		if r.requestID <= initialRequestID || f.retrySlot(peer, r.requestID) != nil {
-			return r.owner != nil || r.requestID > initialRequestID // a disconnect can revoke an unclaimed retry
-		}
-	}
-	if f.alternatesOf[peer] >= maxAlternatesPerPeer {
-		return false
+// addAlternate keeps an announcer to ask after the requested peer.
+func (f *Fetch) addAlternate(r *fetchRequest, peer fetchPeer) {
+	if _, gone := f.disconnected[peer]; peer == r.peer || gone || slices.Contains(r.alternates, peer) || f.alternatesOf[peer] >= maxAlternatesPerPeer {
+		return
 	}
 	r.alternates = append(r.alternates, peer)
 	f.alternatesOf[peer]++
 	if len(f.waiting) > 0 && len(f.retriesOutstanding[peer]) < maxRetryRequestsPerPeer {
 		f.waitingReady = true // a waiting request may have gained an alternate with room
 	}
-	return false
 }
 
 func (f *Fetch) removeAlternate(r *fetchRequest, i int) fetchPeer {
@@ -793,42 +581,33 @@ func (f *Fetch) removeAlternate(r *fetchRequest, i int) fetchPeer {
 
 // forget drops a request and its alternates.
 func (f *Fetch) forget(hash []byte, r *fetchRequest) {
-	f.releaseOwner(r)
-	if r.replay != nil {
-		for peer := range r.replay.peers {
-			delete(f.replays[peer], [32]byte(hash))
-			if len(f.replays[peer]) == 0 {
-				delete(f.replays, peer)
-			}
-			f.replayAnnouncements--
-		}
-		r.replay = nil
-	}
 	for len(r.alternates) > 0 {
 		f.removeAlternate(r, len(r.alternates)-1)
 	}
 	f.requested.Delete(hash)
 }
 
-func (f *Fetch) requestUnknown(hashes Hashes, batch *fetchBatch, peer fetchPeer) error {
+// requestPooledTxns sends the hashes reserved for peer at reservedAt in requests of 256, because a responder
+// answers only the first 256. Each request claims its hashes when it is sent, so an earlier stalled send cannot
+// make a later one stale. On a failed send it returns the hashes not sent and when they were claimed.
+func (f *Fetch) requestUnknown(hashes Hashes, reservedAt time.Time, peer fetchPeer) error {
 	if len(hashes) == 0 {
 		return nil
 	}
 	sendCtx, cancel := context.WithTimeout(f.ctx, txFetchTimeout) // a blocked send must not strand later chunks as unsent
 	defer cancel()
-	unsent, _, err := f.requestPooledTxns(sendCtx, peer, initialRequestID, hashes, batch)
+	unsent, _, _, err := f.requestPooledTxns(sendCtx, peer, initialRequestID, hashes, reservedAt)
 	if err != nil {
-		f.releaseRequested(peer, unsent, batch)
+		f.releaseRequested(peer, unsent)
 	}
 	return err
 }
 
-// Responders answer at most 256 hashes. Claim each batch just before sending
-// so an earlier stalled send cannot make later batches time out.
-func (f *Fetch) requestPooledTxns(ctx context.Context, peer fetchPeer, requestID uint64, hashes Hashes, batch *fetchBatch) (unsent Hashes, sent int, err error) {
+func (f *Fetch) requestPooledTxns(ctx context.Context, peer fetchPeer, requestID uint64, hashes Hashes, reservedAt time.Time) (unsent Hashes, at time.Time, sent int, err error) {
 	for start := 0; start < len(hashes); start += 256 * 32 {
 		end := min(start+256*32, len(hashes))
-		chunk := f.claimUnsent(peer, requestID, hashes[start:end], batch)
+		var chunk Hashes
+		chunk, at = f.claimUnsent(peer, hashes[start:end], reservedAt)
 		if len(chunk) == 0 {
 			continue
 		}
@@ -845,12 +624,12 @@ func (f *Fetch) requestPooledTxns(ctx context.Context, peer fetchPeer, requestID
 			}
 		}
 		if err != nil {
-			rest := f.claimUnsent(peer, requestID, hashes[end:], batch)
-			return append(chunk, rest...), sent, err
+			rest, _ := f.claimUnsent(peer, hashes[end:], reservedAt)
+			return append(chunk, rest...), at, sent, err
 		}
 		sent++
 	}
-	return nil, sent, nil
+	return nil, time.Time{}, sent, nil
 }
 
 // hasRetryRoom reports whether one of r's alternates can take another retry request; caller holds requestedLock.
@@ -879,14 +658,10 @@ func (f *Fetch) expireRetries(now time.Time) {
 func (f *Fetch) releaseRetry(peer fetchPeer, id uint64) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
-	f.releaseRetryLocked(peer, id)
-}
-
-func (f *Fetch) releaseRetryLocked(peer fetchPeer, id uint64) bool {
 	slots := f.retriesOutstanding[peer]
 	i := slices.IndexFunc(slots, func(s retrySlot) bool { return s.id == id })
 	if i < 0 {
-		return false
+		return
 	}
 	if len(slots) == 1 {
 		delete(f.retriesOutstanding, peer)
@@ -894,7 +669,6 @@ func (f *Fetch) releaseRetryLocked(peer fetchPeer, id uint64) bool {
 		f.retriesOutstanding[peer] = slices.Delete(slots, i, i+1)
 	}
 	f.waitingReady = true
-	return true
 }
 
 // recordAnnouncement remembers the (type, size) a peer promised for each
@@ -1340,8 +1114,8 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 			return err
 		}
 		f.keepAnnouncersOfTracked(hashes, unknownHashes, sentryClient, req.PeerId)
-		unknownHashes, batch := f.skipRecentlyRequested(unknownHashes, sentryClient, req.PeerId)
-		if err := f.requestUnknown(unknownHashes, batch, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}); err != nil {
+		unknownHashes, reservedAt := f.skipRecentlyRequested(unknownHashes, sentryClient, req.PeerId)
+		if err := f.requestUnknown(unknownHashes, reservedAt, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}); err != nil {
 			return err
 		}
 	case sentryproto.MessageId_NEW_POOLED_TRANSACTION_HASHES_68:
@@ -1365,9 +1139,9 @@ func (f *Fetch) handleInboundMessageWithTx(ctx context.Context, tx kv.Tx, req *s
 		// Record only for hashes a reply can still come back for: unknown ones and tracked ones (a tracked one
 		// the pool already holds stays until the next sweep forgets it).
 		f.recordAnnouncement(req.PeerId, txTypes, sizes, hashes, f.keepAnnouncersOfTracked(hashes, unknownHashes, sentryClient, req.PeerId))
-		unknownHashes, batch := f.skipRecentlyRequested(unknownHashes, sentryClient, req.PeerId)
+		unknownHashes, reservedAt := f.skipRecentlyRequested(unknownHashes, sentryClient, req.PeerId)
 
-		if err := f.requestUnknown(unknownHashes, batch, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}); err != nil {
+		if err := f.requestUnknown(unknownHashes, reservedAt, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}); err != nil {
 			return err
 		}
 	case sentryproto.MessageId_GET_POOLED_TRANSACTIONS_66:
@@ -1581,7 +1355,6 @@ func (f *Fetch) receivePeer(sentryClient sentryproto.SentryClient) error {
 	defer func() {
 		if f.ctx.Err() == nil { // the stream is opened again
 			f.pool.PeerEventsEnded(sentryClient)
-			f.dropSentryAlternates(sentryClient)
 		}
 	}()
 
@@ -1620,13 +1393,7 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	case sentryproto.PeerEvent_Connect:
 		f.pool.AddNewGoodPeer(sentryClient, req.PeerId)
 		f.requestedLock.Lock()
-		peer := fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)}
-		if _, live := f.connected[peer]; !live {
-			// The first Connect may follow sends made during a stream outage.
-			f.revokeConnection(peer, true)
-		}
-		f.connected[peer] = struct{}{}
-		f.finishReplay(peer, true)
+		delete(f.disconnected, fetchPeer{sentryClient, gointerfaces.ConvertH512ToHash(req.PeerId)})
 		f.requestedLock.Unlock()
 	case sentryproto.PeerEvent_Disconnect:
 		f.pool.PeerDisconnected(sentryClient, req.PeerId)
@@ -1635,166 +1402,29 @@ func (f *Fetch) handleNewPeer(sentryClient sentryproto.SentryClient, req *sentry
 	return nil
 }
 
-// Caller holds requestedLock. Release each reservation once, also when a
-// second disconnect discards it without a Connect.
-func (f *Fetch) finishReplay(peer fetchPeer, connected bool) {
-	entries := f.replays[peer]
-	delete(f.replays, peer)
-	delete(f.disconnected, peer)
-	f.replayAnnouncements -= len(entries)
-	now := f.now()
-	for hash, replay := range entries {
-		delete(replay.request.peers, peer)
-		if connected && now.Sub(replay.at) < disconnectedPeerMemory {
-			if r, live := f.requested.Peek(hash[:]); live && r.replay == replay.request {
-				f.addAlternate(r, peer)
-			}
-		}
-	}
-}
-
-// Outstanding sends on the old connection cannot revoke the new one.
-func (f *Fetch) revokeConnection(peer fetchPeer, keepUnsent bool) {
-	delete(f.owners, peer)
-	slots := f.retriesOutstanding[peer]
-	if keepUnsent {
-		// First Connect invalidates old send results, but packets that have
-		// not been claimed yet will use the newly confirmed connection.
-		slots = slices.DeleteFunc(slots, func(s retrySlot) bool { return !s.unsent })
-	} else {
-		slots = nil
-	}
-	if len(slots) < len(f.retriesOutstanding[peer]) {
-		f.waitingReady = true
-	}
-	if len(slots) == 0 {
-		delete(f.retriesOutstanding, peer)
-	} else {
-		f.retriesOutstanding[peer] = slots
-	}
-}
-
 // dropAlternate removes a disconnected peer from the hashes it waits on as an alternate: fresh peer IDs would
 // otherwise grow the alternates without bound.
 func (f *Fetch) dropAlternate(peer fetchPeer) {
 	f.requestedLock.Lock()
 	defer f.requestedLock.Unlock()
-	f.dropAlternateLocked(peer, false)
-}
-
-func (f *Fetch) dropAlternateLocked(peer fetchPeer, inferred bool) {
-	now := f.disconnectTime()
-	if d := f.disconnected[peer]; d.inferred && !inferred {
-		// The empty send already revoked this connection. Preserve announcements since then.
-		d.inferred = false
-		f.disconnected[peer] = d
-		return
-	}
-	if _, alreadyGone := f.disconnected[peer]; alreadyGone {
-		f.finishReplay(peer, false)
-	}
-	f.disconnected[peer] = disconnectedPeer{since: now, lastLoss: now, inferred: inferred}
-	delete(f.connected, peer)
-	f.revokeConnection(peer, false)
-	count := f.alternatesOf[peer]
-	delete(f.alternatesOf, peer)
-	f.removeAlternates(count, func(p fetchPeer) bool { return p == peer })
-}
-
-// After stream loss, wait for Connect or expiry for each known peer.
-func (f *Fetch) dropSentryAlternates(sentry sentryproto.SentryClient) {
-	f.requestedLock.Lock()
-	defer f.requestedLock.Unlock()
-	now := f.disconnectTime()
-	awaitReplay := func(peer fetchPeer) {
-		d, known := f.disconnected[peer]
-		if !known {
-			d.since = now
-		}
-		// A new stream loss only extends the wait for hashes announced again.
-		d.lastLoss = now
-		f.disconnected[peer] = d
-	}
-	// A buffered announcement may be an idle peer's first request.
-	// Treat it as unconfirmed until the new stream reports Connect.
-	for peer := range f.connected {
-		if peer.sentry == sentry {
-			awaitReplay(peer)
-			delete(f.connected, peer)
-		}
-	}
-	for peer := range f.replays {
-		if peer.sentry == sentry {
-			awaitReplay(peer)
-		}
-	}
-	for peer := range f.owners {
-		if peer.sentry == sentry {
-			awaitReplay(peer)
-			f.revokeConnection(peer, false)
-		}
-	}
-	for peer := range f.retriesOutstanding {
-		if peer.sentry == sentry {
-			awaitReplay(peer)
-			f.revokeConnection(peer, false)
-		}
-	}
-	count := 0
-	for peer, n := range f.alternatesOf {
-		if peer.sentry == sentry {
-			awaitReplay(peer)
-			count += n
-			delete(f.alternatesOf, peer)
-		}
-	}
-	f.removeAlternates(count, func(p fetchPeer) bool { return p.sentry == sentry })
-}
-
-// Peer events can start before the pool runs its retry sweeps.
-func (f *Fetch) disconnectTime() time.Time {
 	now := f.now()
-	if now.Sub(f.lastReplayPrune) >= disconnectedPeerMemory {
-		f.pruneDisconnected(now)
-	}
-	return now
-}
-
-func (f *Fetch) pruneDisconnected(now time.Time) {
-	f.lastReplayPrune = now
-	// A repeat can expire even if the peer stays connected.
-	for peer, entries := range f.replays {
-		for hash, a := range entries {
-			if now.Sub(a.at) >= disconnectedPeerMemory {
-				delete(entries, hash)
-				delete(a.request.peers, peer)
-				f.replayAnnouncements--
-			}
-		}
-		if len(entries) == 0 {
-			delete(f.replays, peer)
+	for p, at := range f.disconnected {
+		if now.Sub(at) >= disconnectedPeerMemory {
+			delete(f.disconnected, p)
 		}
 	}
-	for peer, d := range f.disconnected {
-		if now.Sub(d.since) >= disconnectedPeerMemory && len(f.replays[peer]) == 0 {
-			delete(f.disconnected, peer)
-		}
-	}
-}
-
-// Scan both queues once, even when a whole sentry disconnects. The caller
-// holds requestedLock and has removed the matching counts from alternatesOf.
-func (f *Fetch) removeAlternates(count int, matches func(fetchPeer) bool) {
-	f.waitingReady = true
+	f.disconnected[peer] = now
+	delete(f.retriesOutstanding, peer)
+	f.waitingReady = true // a waiting request may have lost its last alternate
 	for _, queue := range [][]pendingFetch{f.pending, f.waiting} {
 		for _, p := range queue {
-			if count == 0 {
+			if f.alternatesOf[peer] == 0 {
 				return
 			}
-			if r, ok := f.requested.Peek(p.hash[:]); ok && r.at.Equal(p.at) {
-				before := len(r.alternates)
-				r.alternates = slices.DeleteFunc(r.alternates, matches)
-				count -= before - len(r.alternates)
+			if r, ok := f.requested.Get(p.hash[:]); ok && r.at.Equal(p.at) {
+				if i := slices.Index(r.alternates, peer); i >= 0 {
+					f.removeAlternate(r, i)
+				}
 			}
 		}
 	}

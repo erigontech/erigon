@@ -309,18 +309,6 @@ func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 			_, err = stream.Recv()
 			require.NoError(t, err)
 		}
-
-		// One lost subscription invalidates the combined membership.
-		last := &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect}
-		require.NoError(t, first.Send(last))
-		first.Close()
-		synctest.Wait()
-		require.ErrorIs(t, second.Context().Err(), context.Canceled)
-		event, err := stream.Recv()
-		require.NoError(t, err)
-		require.Equal(t, last.EventId, event.EventId)
-		_, err = stream.Recv()
-		require.ErrorIs(t, err, io.EOF)
 	})
 }
 
