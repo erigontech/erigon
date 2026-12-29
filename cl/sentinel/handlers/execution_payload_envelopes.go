@@ -379,14 +379,22 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
+		envelope, _ := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
+		if c.forkChoiceReader.HasEnvelope(blockRoot) {
+			var readErr error
+			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
+			if readErr != nil {
+				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
+				return true
+			}
+		}
 		slot, readErr := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
 		if readErr != nil {
 			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
 			return true
 		}
 		if slot == nil {
-			if !held {
+			if envelope == nil {
 				return true
 			}
 			slot = &envelope.Message.Payload.SlotNumber
@@ -401,13 +409,6 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		if c.forkChoiceReader.HasEnvelope(blockRoot) {
-			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
-			if readErr != nil {
-				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
-				return true
-			}
-		}
 		if envelope == nil {
 			if c.envelopeRebuilder != nil {
 				rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
