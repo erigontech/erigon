@@ -757,7 +757,7 @@ func (c pruneSeekCursor) Seek(key []byte) ([]byte, []byte, error) {
 	return c.RwCursor.Seek(key)
 }
 
-func TestPruneBlocksLimitSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T) {
+func TestPruneBlocksRangeSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T) {
 	for _, tc := range []struct {
 		from, first uint64
 		limit, tail int
