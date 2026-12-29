@@ -1713,8 +1713,6 @@ func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *exe
 	return result, task
 }
 
-// A tip reviving a coinbase destroyed earlier in the block must shadow the
-// pre-destruct nonce left in the version map, or the commitment resurrects it.
 func TestCalcFees_RevivedCoinbaseShadowsStaleNonce(t *testing.T) {
 	t.Parallel()
 	coinbase := fAddr("coinbase")
