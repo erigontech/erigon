@@ -104,3 +104,12 @@ func TestMsgIDUsesInvalidDomainAbovePayloadBounds(t *testing.T) {
 	msg = &pubsubpb.Message{Data: inefficient, Topic: &blockTopic}
 	require.Equal(t, expectedID(n.MessageDomainInvalidSnappy, blockTopic, inefficient), s.msgId(msg), "data above max_compressed_len")
 }
+
+func TestMsgIDAllocatesOnlyTheID(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_attestation_1/ssz_snappy"
+	msg := &pubsubpb.Message{Data: snappy.Encode(nil, make([]byte, 300)), Topic: &topic}
+	// The returned string is the only allocation a warm call needs; the bound leaves room for a sync.Pool miss.
+	allocs := testing.AllocsPerRun(100, func() { MsgID(msg, &clparams.MainnetBeaconConfig, &n) })
+	require.LessOrEqual(t, allocs, 2.0)
+}

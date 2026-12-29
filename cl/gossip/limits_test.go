@@ -18,6 +18,14 @@ func TestExtractTopicName(t *testing.T) {
 	require.Equal(t, "beacon_block", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block/ssz_snappy"))
 	require.Equal(t, "", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block"))
 	require.Equal(t, "", gossip.ExtractTopicName(""))
+	require.Equal(t, "", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block/ssz_snappy/extra"))
+	require.Equal(t, "", gossip.ExtractTopicName("////"))
+	require.Equal(t, "c", gossip.ExtractTopicName("a/b//c/"))
+}
+
+func TestExtractTopicNameDoesNotAllocate(t *testing.T) {
+	allocs := testing.AllocsPerRun(100, func() { gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block/ssz_snappy") })
+	require.Zero(t, allocs)
 }
 
 // Pins the hand-derived bounds to the largest encodings Erigon's own types report.
