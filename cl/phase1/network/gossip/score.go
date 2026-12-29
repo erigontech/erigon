@@ -5,6 +5,7 @@ import (
 	"math"
 	"time"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/common/log/v3"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
@@ -62,7 +63,7 @@ const (
 
 func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams {
 	switch {
-	case topic == gossip.TopicNameBeaconBlock || gossip.IsTopicBlobSidecar(topic):
+	case topic == gossip.TopicNameBeaconBlock || gossip.IsTopicBlobSidecar(topic) || gossip.IsTopicDataColumnSidecar(topic):
 		return g.defaultBlockTopicParams()
 	case topic == gossip.TopicNameExecutionPayload:
 		return g.defaultExecutionPayloadTopicParams()
@@ -71,9 +72,17 @@ func (g *GossipManager) topicScoreParams(topic string) *pubsub.TopicScoreParams 
 	case topic == gossip.TopicNamePayloadAttestation:
 		return g.defaultPayloadAttestationTopicParams()
 	case topic == gossip.TopicNameProposerPreferences:
-		return g.defaultProposerPreferencesTopicParams()
+		return g.operationTopicParams(proposerPreferencesWeight)
 	case topic == gossip.TopicNameVoluntaryExit:
-		return g.defaultVoluntaryExitTopicParams()
+		return g.operationTopicParams(voluntaryExitWeight)
+	case topic == gossip.TopicNameAttesterSlashing:
+		return g.operationTopicParams(attesterSlashingWeight)
+	case topic == gossip.TopicNameProposerSlashing:
+		return g.operationTopicParams(proposerSlashingWeight)
+	case topic == gossip.TopicNameBlsToExecutionChange:
+		return g.operationTopicParams(blsToExecutionChangeWeight)
+	case topic == gossip.TopicNameSyncCommitteeContributionAndProof:
+		return g.operationTopicParams(syncContributionWeight)
 	case gossip.IsTopicBeaconAttestation(topic):
 		return g.defaultAggregateSubnetTopicParams()
 	case gossip.IsTopicSyncCommittee(topic):
@@ -187,38 +196,17 @@ func (g *GossipManager) defaultPayloadAttestationTopicParams() *pubsub.TopicScor
 	}
 }
 
-// defaultProposerPreferencesTopicParams returns scoring parameters for the proposer_preferences topic.
-// Low-frequency messages from proposers. [New in Gloas:EIP7732]
-func (g *GossipManager) defaultProposerPreferencesTopicParams() *pubsub.TopicScoreParams {
+// operationTopicParams returns scoring parameters for an operation topic without mesh delivery requirements, such as
+// voluntary exits, slashings, proposer preferences and sync committee contributions. Its invalid-message penalty
+// graylists a peer that keeps sending messages that fail validation.
+func (g *GossipManager) operationTopicParams(weight float64) *pubsub.TopicScoreParams {
 	return &pubsub.TopicScoreParams{
-		TopicWeight:                     proposerPreferencesWeight,
+		TopicWeight:                     weight,
 		TimeInMeshWeight:                maxInMeshScore / g.inMeshCap(),
 		TimeInMeshQuantum:               g.oneSlotDuration(),
 		TimeInMeshCap:                   g.inMeshCap(),
 		FirstMessageDeliveriesWeight:    2,
-		FirstMessageDeliveriesDecay:     g.scoreDecay(100 * g.oneEpochDuration()),
-		FirstMessageDeliveriesCap:       5,
-		MeshMessageDeliveriesWeight:     0,
-		MeshMessageDeliveriesDecay:      0,
-		MeshMessageDeliveriesCap:        0,
-		MeshMessageDeliveriesThreshold:  0,
-		MeshMessageDeliveriesWindow:     0,
-		MeshMessageDeliveriesActivation: 0,
-		MeshFailurePenaltyWeight:        0,
-		MeshFailurePenaltyDecay:         0,
-		InvalidMessageDeliveriesWeight:  -2000,
-		InvalidMessageDeliveriesDecay:   g.scoreDecay(50 * g.oneEpochDuration()),
-	}
-}
-
-func (g *GossipManager) defaultVoluntaryExitTopicParams() *pubsub.TopicScoreParams {
-	return &pubsub.TopicScoreParams{
-		TopicWeight:                     voluntaryExitWeight,
-		TimeInMeshWeight:                maxInMeshScore / g.inMeshCap(),
-		TimeInMeshQuantum:               g.oneSlotDuration(),
-		TimeInMeshCap:                   g.inMeshCap(),
-		FirstMessageDeliveriesWeight:    2,
-		FirstMessageDeliveriesDecay:     g.scoreDecay(100 * g.oneEpochDuration()),
+		FirstMessageDeliveriesDecay:     g.scoreDecay(clparams.MaxEpochsPerTimer * g.oneEpochDuration()),
 		FirstMessageDeliveriesCap:       5,
 		MeshMessageDeliveriesWeight:     0,
 		MeshMessageDeliveriesDecay:      0,
@@ -250,13 +238,9 @@ func (g *GossipManager) defaultSyncSubnetTopicParams(activeValidators uint64) *p
 	firstDecayDuration := 1 * g.oneEpochDuration()
 	meshDecayDuration := 4 * g.oneEpochDuration()
 
-	rate := subnetWeight * 2 / gossip.GossipSubD
-	if rate == 0 {
-		log.Warn("rate is 0, skipping initializing topic scoring")
-		return nil
-	}
+	rate := float64(subnetWeight) * 2 / gossip.GossipSubD
 	// Determine expected first deliveries based on the message rate.
-	firstMessageCap, err := decayLimit(g.scoreDecay(firstDecayDuration), float64(rate))
+	firstMessageCap, err := decayLimit(g.scoreDecay(firstDecayDuration), rate)
 	if err != nil {
 		log.Warn("Skipping initializing topic scoring")
 		return nil
@@ -359,13 +343,9 @@ func (g *GossipManager) defaultAggregateSubnetTopicParams() *pubsub.TopicScorePa
 		firstDecayDuration = 4 * g.oneEpochDuration()
 		meshDecayDuration = 16 * g.oneEpochDuration()
 	}
-	rate := numPerSlot * 2 / gossip.GossipSubD
-	if rate == 0 {
-		log.Trace("rate is 0, skipping initializing topic scoring")
-		return nil
-	}
+	rate := float64(numPerSlot) * 2 / gossip.GossipSubD
 	// Determine expected first deliveries based on the message rate.
-	firstMessageCap, err := decayLimit(g.scoreDecay(firstDecayDuration), float64(rate))
+	firstMessageCap, err := decayLimit(g.scoreDecay(firstDecayDuration), rate)
 	if err != nil {
 		log.Trace("skipping initializing topic scoring", "err", err)
 		return nil
@@ -408,7 +388,7 @@ func (g *GossipManager) oneEpochDuration() time.Duration {
 
 // the cap for `inMesh` time scoring.
 func (g *GossipManager) inMeshCap() float64 {
-	return float64((3600 * time.Second) / g.oneSlotDuration())
+	return float64((clparams.MaxSecondsPerSlot * time.Second) / g.oneSlotDuration())
 }
 
 // determines the decay rate from the provided time period till

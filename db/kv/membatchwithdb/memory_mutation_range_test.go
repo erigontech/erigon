@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/stream"
 )
 
@@ -99,9 +100,9 @@ func TestRangeDescWithLimitCountsNonDeletedRows(t *testing.T) {
 
 func TestRangeDupSortKeepsLastDbValue(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.5")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.5")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -232,9 +233,9 @@ func TestRangeOnReadViewIsSafeAgainstConcurrentDelete(t *testing.T) {
 
 func TestRangeDupSortSkipsDeletedDbKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Delete(kv.TblAccountVals, []byte("key1")))
+	require.NoError(t, batch.Delete(kv.TblAccountHistoryVals, []byte("key1")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -257,17 +258,17 @@ func TestRangeWithLimitCountsNonDeletedRows(t *testing.T) {
 func TestRangeDupSortWithLimitCountsNonDeletedValues(t *testing.T) {
 	_, rwTx := newTestTx(t)
 	initializeDbDupSort(t, rwTx)
-	require.NoError(t, rwTx.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.5")))
+	require.NoError(t, rwTx.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.5")))
 	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
 	require.NoError(t, err)
 	defer batch.Close()
 
-	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	c, err := batch.RwCursorDupSort(kv.TblAccountHistoryVals)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 
-	it, err := batch.RangeDupSort(kv.TblAccountVals, []byte("key1"), nil, nil, order.Asc, 2)
+	it, err := batch.RangeDupSort(kv.TblAccountHistoryVals, []byte("key1"), nil, nil, order.Asc, 2)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -277,12 +278,12 @@ func TestRangeDupSortWithLimitCountsNonDeletedValues(t *testing.T) {
 func TestRangeOnDupSortHonorsDeletedDups(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
 
-	c, err := batch.RwCursorDupSort(kv.TblAccountVals)
+	c, err := batch.RwCursorDupSort(kv.TblAccountHistoryVals)
 	require.NoError(t, err)
 	defer c.Close()
 	require.NoError(t, c.DeleteExact([]byte("key1"), []byte("value1.1")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -291,9 +292,9 @@ func TestRangeOnDupSortHonorsDeletedDups(t *testing.T) {
 
 func TestRangeOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.2")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.2")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	keys, values := collectStream(t, it)
 
@@ -303,9 +304,9 @@ func TestRangeOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 
 func TestRangeDescOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.2")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.2")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Desc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Desc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
@@ -314,11 +315,76 @@ func TestRangeDescOnDupSortTableKeepsDbValuesUnderSharedKey(t *testing.T) {
 
 func TestRangeOnDupSortTableCollapsesIdenticalValue(t *testing.T) {
 	batch := newBatchOverDbDupSort(t)
-	require.NoError(t, batch.Put(kv.TblAccountVals, []byte("key1"), []byte("value1.1")))
+	require.NoError(t, batch.Put(kv.TblAccountHistoryVals, []byte("key1"), []byte("value1.1")))
 
-	it, err := batch.Range(kv.TblAccountVals, nil, nil, order.Asc, kv.Unlim)
+	it, err := batch.Range(kv.TblAccountHistoryVals, nil, nil, order.Asc, kv.Unlim)
 	require.NoError(t, err)
 	_, values := collectStream(t, it)
 
 	require.Equal(t, []string{"value1.1", "value1.3", "value3.1", "value3.3"}, values)
+}
+
+func TestCursorLastSkipsDeletedDbTail(t *testing.T) {
+	batch := newBatchOverDbNonDupSort(t)
+	require.NoError(t, batch.Delete(kv.HeaderNumber, []byte("CCAA")))
+
+	c, err := batch.Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer c.Close()
+	k, v, err := c.Last()
+	require.NoError(t, err)
+	require.Equal(t, "CBAA", string(k))
+	require.Equal(t, "value2", string(v))
+}
+
+func TestTxNumsLastAfterTruncateOnOverlay(t *testing.T) {
+	_, rwTx := newTestTx(t)
+	for blockNum := range uint64(5) {
+		require.NoError(t, rawdbv3.TxNums.Append(rwTx, blockNum, blockNum*10+9))
+	}
+	batch, err := membatchwithdb.NewMemoryBatch(rwTx)
+	require.NoError(t, err)
+	t.Cleanup(batch.Close)
+
+	require.NoError(t, rawdbv3.TxNums.Truncate(batch, 3))
+	blockNum, txNum, err := rawdbv3.TxNums.Last(batch)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), blockNum)
+	require.Equal(t, uint64(29), txNum)
+}
+
+func TestCursorLastSkipsDeletedTailOnNestedBatch(t *testing.T) {
+	parent := newBatchOverDbNonDupSort(t)
+	child, err := membatchwithdb.NewMemoryBatch(parent)
+	require.NoError(t, err)
+	t.Cleanup(child.Close)
+	require.NoError(t, child.Delete(kv.HeaderNumber, []byte("CCAA")))
+
+	c, err := child.Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer c.Close()
+	k, v, err := c.Last()
+	require.NoError(t, err)
+	require.Equal(t, "CBAA", string(k))
+	require.Equal(t, "value2", string(v))
+}
+
+func TestCursorLastKeepsEmptyValueOnNestedBatch(t *testing.T) {
+	parent := newBatchOverDbNonDupSort(t)
+	require.NoError(t, parent.Put(kv.HeaderNumber, []byte("AAAA"), []byte{}))
+	child, err := membatchwithdb.NewMemoryBatch(parent)
+	require.NoError(t, err)
+	t.Cleanup(child.Close)
+	for _, k := range []string{"CAAA", "CBAA", "CCAA"} {
+		require.NoError(t, child.Delete(kv.HeaderNumber, []byte(k)))
+	}
+
+	c, err := child.Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer c.Close()
+	k, v, err := c.Last()
+	require.NoError(t, err)
+	require.Equal(t, "AAAA", string(k))
+	require.NotNil(t, v)
+	require.Empty(t, v)
 }

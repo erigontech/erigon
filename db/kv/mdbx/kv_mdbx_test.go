@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -120,6 +123,21 @@ func iteration(t *testing.T, c kv.RwCursorDupSort, start []byte, val []byte) ([]
 	}
 
 	return keys, values
+}
+
+// A served request and a caller that must not wait are both refused at the read-tx limit of a local database.
+func TestBeginRoRefusesAtReadTxLimit(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).InMem(t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = db.BeginRo(kv.WithRequestAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
 }
 
 func TestSeekBothRange(t *testing.T) {
@@ -269,6 +287,17 @@ func TestRangeDupSort(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, vals, 1)
 	})
+}
+
+func TestRangeDupSortDescFromPrefixWithoutSuccessor(t *testing.T) {
+	_, tx, _ := BaseCase(t)
+	for _, from := range [][]byte{{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, {}} {
+		it, err := tx.RangeDupSort("Table", []byte("key1"), from, nil, order.Desc, -1)
+		require.NoError(t, err)
+		_, vals, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("value1.3"), []byte("value1.1")}, vals, "from=%x", from)
+	}
 }
 
 // TestRangeRwTxInterleavedWrite verifies that Range iterators remain correct
@@ -865,6 +894,40 @@ func TestCloseWaitsAfterTxBegin(t *testing.T) {
 	})
 }
 
+func TestCloseRacesBeginRo(t *testing.T) {
+	for range 200 {
+		db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).MustOpen()
+		start := make(chan struct{})
+		var reads atomic.Int64
+		var wg sync.WaitGroup
+		for range 8 {
+			read := func() bool {
+				tx, err := db.BeginRo(context.Background())
+				if err != nil {
+					assert.EqualError(t, err, "db closed")
+					return false
+				}
+				defer tx.Rollback()
+				_, err = tx.GetOne(kv.Sequence, []byte("k"))
+				assert.NoError(t, err)
+				reads.Add(1)
+				return true
+			}
+			wg.Go(func() {
+				<-start
+				for read() {
+				}
+			})
+		}
+		close(start)
+		for reads.Load() < 8 { // Close only once readers are running
+			runtime.Gosched()
+		}
+		db.Close()
+		wg.Wait()
+	}
+}
+
 // u64tob converts a uint64 into an 8-byte slice.
 func u64tob(v uint64) []byte {
 	b := make([]byte, 8)
@@ -1328,46 +1391,30 @@ func TestDeferredSyncLeavesATipSizedCommitUnsynced(t *testing.T) {
 }
 
 func TestDeferredSyncBoundsAWriterThatNeverReleasesTheLock(t *testing.T) {
-	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(10 * time.Millisecond).SyncInCommitIfUnsyncedFor(300 * time.Millisecond).
+	period := time.Second
+	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(time.Hour).SyncInCommitIfUnsyncedFor(period).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
 	t.Cleanup(db.Close)
-	val := make([]byte, 4000)
-	write := func(i int) error {
-		return db.Update(context.Background(), func(tx kv.RwTx) error {
-			for j := range 80 {
-				if err := tx.Put(kv.HeaderTD, binary.BigEndian.AppendUint64(nil, uint64(i*80+j)), val); err != nil {
-					return err
-				}
-			}
-			time.Sleep(40 * time.Millisecond)
-			return nil
-		})
-	}
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	var writeErr error
-	wg.Go(func() {
-		for i := 0; ; i++ {
-			select {
-			case <-stop:
-				return
-			default:
-			}
-			if writeErr = write(i); writeErr != nil {
-				return
-			}
+	env := db.(*mdbx.MdbxKV).Env()
+	val := make([]byte, 4096)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.HeaderTD, []byte("first"), val)
+	}))
+	before, err := env.Info(nil)
+	require.NoError(t, err)
+	require.NotZero(t, before.UnsyncedBytes, "the first commit already synced")
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Put(kv.HeaderTD, []byte("second"), val); err != nil {
+			return err
 		}
-	})
-	var worst time.Duration
-	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		info, err := db.(*mdbx.MdbxKV).Env().Info(nil)
-		require.NoError(t, err)
-		worst = max(worst, info.SinceSync)
-	}
-	close(stop)
-	wg.Wait()
-	require.NoError(t, writeErr)
-	require.Less(t, worst, time.Second, "a writer that re-takes the lock at once kept its data unsynced")
+		time.Sleep(2 * period)
+		return nil
+	}))
+	after, err := env.Info(nil)
+	require.NoError(t, err)
+	require.Greater(t, after.PageOps.Fsync, before.PageOps.Fsync,
+		"no sync ran inside the commit of a writer that held the lock past the deadline")
 }
 
 func TestDeferredSyncLeavesTheDeadlineToThePoller(t *testing.T) {
@@ -1505,4 +1552,82 @@ func TestRangeDupSortSeekRespectsLimit(t *testing.T) {
 	got, err := stream.ToArrayU64(stream.Intersect[uint64](limited, stream.Array([]uint64{10}), order.Asc, kv.Unlim))
 	require.NoError(t, err)
 	require.Empty(t, got)
+}
+
+func TestCursorUnknownTable(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = tx.Cursor("NoSuchTable")
+	require.Error(t, err)
+}
+
+func TestClearTableUnknownNameKeepsGC(t *testing.T) {
+	db := BaseCaseDB(t)
+	ctx := t.Context()
+	val := make([]byte, 1024)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		for i := range uint64(1000) {
+			if err := tx.Put(kv.Sequence, binary.BigEndian.AppendUint64(nil, i), val); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error { return tx.ClearTable(kv.Sequence) }))
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	gcBefore, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.NotZero(t, gcBefore.Entries)
+
+	require.ErrorContains(t, tx.ClearTable("NoSuchTable"), "table NoSuchTable not found")
+
+	gcAfter, err := tx.(*mdbx.MdbxTx).BucketStat("gc")
+	require.NoError(t, err)
+	require.Equal(t, gcBefore.Entries, gcAfter.Entries)
+}
+
+func TestSpaceDirtyWriteTxMatchesReaderScan(t *testing.T) {
+	db := BaseCaseDB(t)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for i := range 1000 {
+		require.NoError(t, tx.Put("Table", fmt.Appendf(nil, "key%04d", i), fmt.Appendf(nil, "value%04d", i)))
+	}
+
+	dirty, _, err := tx.(*mdbx.MdbxTx).SpaceDirty()
+	require.NoError(t, err)
+	scanned, err := mdbx.ScannedSpaceDirty(tx.(*mdbx.MdbxTx))
+	require.NoError(t, err)
+	require.Positive(t, dirty)
+	require.Equal(t, scanned, dirty)
+}
+
+func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).WithMetrics().MustOpen()
+	t.Cleanup(db.Close)
+	label := string(dbcfg.TemporaryDB)
+	size := kv.MDBXGauges.DbSize.WithLabelValues(label)
+	limit := kv.MDBXGauges.TxLimit.WithLabelValues(label)
+	size.SetUint64(0)
+	limit.SetUint64(0)
+
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+	require.NoError(t, ro.(*mdbx.MdbxTx).Commit())
+	require.Zero(t, size.GetValueUint64())
+	require.Zero(t, limit.GetValueUint64())
+
+	rw, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer rw.Rollback()
+	require.NoError(t, rw.Commit())
+	require.Positive(t, size.GetValueUint64())
+	require.Positive(t, limit.GetValueUint64())
 }

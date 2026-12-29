@@ -20,6 +20,7 @@ package shutter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -29,11 +30,16 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/abi/bind"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/txnprovider/shutter/internal/contracts"
 	"github.com/erigontech/erigon/txnprovider/shutter/shuttercfg"
 )
+
+var noActiveKeyperSetRevertData = hexutil.Encode(crypto.Keccak256([]byte("NoActiveKeyperSet()"))[:4])
 
 type EonTracker interface {
 	Run(ctx context.Context) error
@@ -144,7 +150,7 @@ func (et *KsmEonTracker) recentEon(index EonIndex) (Eon, bool) {
 
 func (et *KsmEonTracker) trackCurrentEon(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
-	blockEventC := make(chan BlockEvent)
+	blockEventC := make(chan BlockEvent, 1)
 	unregisterBlockEventObserver := et.blockListener.RegisterObserver(func(blockEvent BlockEvent) {
 		select {
 		case <-ctx.Done(): // no-op
@@ -172,7 +178,30 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	defer et.mu.Unlock()
 
 	blockNum := blockEvent.LatestBlockNum
+	if et.currentEon != nil && blockNum < et.currentEon.ActivationBlock {
+		var invalidated []Eon
+		rolledBack := *et.currentEon
+		et.currentEon = nil
+		et.recentEons.DescendLessOrEqual(rolledBack, func(eon Eon) bool {
+			if eon.ActivationBlock > blockNum {
+				invalidated = append(invalidated, eon)
+				return true // continue
+			}
+			et.currentEon = &eon
+			return false // stop
+		})
+		for _, eon := range invalidated {
+			et.recentEons.Delete(eon)
+		}
+	}
 	eon, ok, err := et.readEonAtNewBlockEvent(blockNum)
+	if errors.Is(err, bind.ErrNoCode) || isNoActiveKeyperSet(err) {
+		// A reset or unwind can precede deployment or the first keyper set activation.
+		et.currentEon = nil
+		et.recentEons.Clear(false)
+		et.lastCleanupBlockNum = 0
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("read eon at block event (blockNum=%d): %w", blockNum, err)
 	}
@@ -191,6 +220,11 @@ func (et *KsmEonTracker) handleBlockEvent(blockEvent BlockEvent) error {
 	return nil
 }
 
+func isNoActiveKeyperSet(err error) bool {
+	dataErr, ok := errors.AsType[rpc.DataError](err)
+	return ok && dataErr.ErrorData() == noActiveKeyperSetRevertData
+}
+
 func (et *KsmEonTracker) readEonAtNewBlockEvent(blockNum uint64) (_ Eon, _ bool, err error) {
 	var cached bool
 	startTime := time.Now()
@@ -204,7 +238,8 @@ func (et *KsmEonTracker) readEonAtNewBlockEvent(blockNum uint64) (_ Eon, _ bool,
 
 	callOpts := &bind.CallOpts{BlockNumber: uint256.NewInt(blockNum)}
 	if et.currentEon == nil {
-		numKeyperSets, err := et.ksmContract.GetNumKeyperSets(callOpts)
+		var numKeyperSets uint64
+		numKeyperSets, err = et.ksmContract.GetNumKeyperSets(callOpts)
 		if err != nil {
 			return Eon{}, false, fmt.Errorf("get num keyper sets: %w", err)
 		}
@@ -215,7 +250,8 @@ func (et *KsmEonTracker) readEonAtNewBlockEvent(blockNum uint64) (_ Eon, _ bool,
 			return Eon{}, false, nil
 		}
 
-		activationBlock, err := et.ksmContract.GetKeyperSetActivationBlock(callOpts, 0)
+		var activationBlock uint64
+		activationBlock, err = et.ksmContract.GetKeyperSetActivationBlock(callOpts, 0)
 		if err != nil {
 			return Eon{}, false, fmt.Errorf("initial get keyper set activation block: %w", err)
 		}

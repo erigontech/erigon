@@ -27,8 +27,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -36,10 +34,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
-	pbtengine "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
@@ -54,7 +50,6 @@ func withBinCommitmentDatadir(t *testing.T) {
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	statecfg.ExperimentalParallelCommitment = false
 }
 
 func withCommitmentHistory(t *testing.T) {
@@ -131,78 +126,35 @@ func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blo
 	if systemCalls {
 		config.AmsterdamTime = &amsterdam
 	} else {
-		config = chain.AllProtocolChanges.Copy()
-		config.ShanghaiTime = nil
-		config.CancunTime = nil
-		config.PragueTime = nil
-		config.OsakaTime = nil
+		config.ShanghaiTime = &activation
+		config.CancunTime = &activation
+		config.PragueTime = &activation
+		config.OsakaTime = &activation
 		config.AmsterdamTime = &activation
 	}
-	if generator != nil {
-		if systemCalls {
-			require.True(t, config.IsCancun(0))
-			require.True(t, config.IsPrague(0))
-		}
+	if generator != nil && systemCalls {
+		require.True(t, config.IsCancun(0))
+		require.True(t, config.IsPrague(0))
 	}
 	if !hexOnly {
 		config.BinaryTrieTime = &activation
 	}
 	balance := new(big.Int).Mul(big.NewInt(10), new(big.Int).SetUint64(common.Ether))
 	genesis := &types.Genesis{Config: config, Difficulty: uint256.NewInt(0), Alloc: types.GenesisAlloc{from: {Balance: new(big.Int).Set(balance)}, to: {Balance: big.NewInt(0), Nonce: 1, Code: common.FromHex("0x60003560005500")}}, GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
-	maps.Copy(genesis.Alloc, extraAlloc)
 	for i := range 256 {
 		genesis.Alloc[common.BytesToAddress([]byte{0x02, byte(i)})] = types.GenesisAccount{Balance: big.NewInt(1)}
 	}
+	if systemCalls {
+		execmoduletester.AddPBTRequestContracts(genesis)
+		if generator != nil {
+			genesis.Alloc[params.BeaconRootsAddress.Value()] = types.GenesisAccount{Balance: new(big.Int), Nonce: 1, Code: pbinBeaconRootsCode}
+			history := params.HistoryStorageAddress.Value()
+			genesis.Alloc[history] = chainspec.DeveloperGenesisBlock().Alloc[history]
+		}
+	}
+	maps.Copy(genesis.Alloc, extraAlloc)
 	m := execmoduletester.New(t, append(options, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))...)
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, true) }))
-	if systemCalls {
-		tx, err := m.DB.BeginTemporalRw(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
-		addresses := []common.Address{
-			config.GetWithdrawalRequestContract().Value(),
-			config.GetConsolidationRequestContract().Value(),
-		}
-		if generator != nil {
-			addresses = append(addresses, params.BeaconRootsAddress.Value(), params.HistoryStorageAddress.Value())
-		}
-		for _, address := range addresses {
-			code, _, err := tx.GetLatest(kv.CodeDomain, address[:], kv.GetLatestOptions{})
-			require.NoError(t, err)
-			if len(code) == 0 {
-				switch address {
-				case params.BeaconRootsAddress.Value():
-					code = pbinBeaconRootsCode
-				case params.HistoryStorageAddress.Value():
-					code = chainspec.DeveloperGenesisBlock().Alloc[params.HistoryStorageAddress.Value()].Code
-				}
-			}
-			require.NotEmpty(t, code)
-			genesis.Alloc[address] = types.GenesisAccount{Balance: big.NewInt(0), Nonce: 1, Code: append([]byte(nil), code...)}
-		}
-		require.NoError(t, tx.Delete(kv.ConfigTable, kv.GenesisKey))
-		require.NoError(t, rawdb.WriteGenesisIfNotExist(tx, genesis))
-		domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithoutCommitmentSeek())
-		require.NoError(t, err)
-		root, ibs, err := genesiswrite.ComputeGenesisCommitment(t.Context(), genesis, tx, domains, m.Genesis.Header())
-		require.NoError(t, err)
-		ibs.Close()
-		header := m.Genesis.Header()
-		header.Root = common.BytesToHash(root)
-		m.Genesis = m.Genesis.WithSeal(header)
-		require.NoError(t, rawdb.WriteBlock(tx, m.Genesis))
-		require.NoError(t, rawdb.WriteChainConfig(tx, m.Genesis.Hash(), config))
-		require.NoError(t, rawdb.WriteTd(tx, m.Genesis.Hash(), 0, *genesis.Difficulty))
-		require.NoError(t, rawdb.WriteCanonicalHash(tx, m.Genesis.Hash(), 0))
-		rawdb.WriteHeadBlockHash(tx, m.Genesis.Hash())
-		require.NoError(t, rawdb.WriteHeadHeaderHash(tx, m.Genesis.Hash()))
-		require.NoError(t, domains.Commit(t.Context(), tx))
-		domains.Close()
-		require.NoError(t, tx.Commit())
-	}
-	if systemCalls {
-		require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
-	}
 	signer := types.LatestSignerForChainID(config.ChainID)
 	pack, err := m.GenerateChain(blockCount, func(i int, b *blockgen.BlockGen) {
 		if generator != nil {
@@ -246,28 +198,6 @@ func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blo
 		b.AddTx(txn)
 	})
 	require.NoError(t, err)
-	for i, block := range pack.Blocks {
-		header := block.Header()
-		if i > 0 {
-			header.ParentHash = pack.Blocks[i-1].Hash()
-		}
-		if generator == nil && config.IsBinaryTrie(block.Time()) {
-			alloc := maps.Clone(genesis.Alloc)
-			alloc[from] = types.GenesisAccount{Balance: new(big.Int).Sub(balance, big.NewInt(int64(i+1))), Nonce: uint64(i + 1)}
-			alloc[to] = types.GenesisAccount{Balance: big.NewInt(int64(i + 1)), Nonce: 1, Code: common.FromHex("0x60003560005500"), Storage: map[common.Hash]common.Hash{{}: common.BigToHash(big.NewInt(int64(i + 1)))}}
-			address := config.GetBuilderExitContract().Value()
-			account := alloc[address]
-			account.Storage = nil
-			alloc[address] = account
-			rootBlock, state, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, Difficulty: uint256.NewInt(0), Alloc: alloc, Timestamp: activation}, datadir.New(t.TempDir()), log.New())
-			require.NoError(t, err)
-			state.Close()
-			header.Root = rootBlock.Root()
-		}
-		pack.Blocks[i] = block.WithSeal(header)
-		pack.Headers[i] = pack.Blocks[i].HeaderNoCopy()
-	}
-	pack.TopBlock = pack.Blocks[len(pack.Blocks)-1]
 	if beforeInsert == nil {
 		require.NoError(t, m.InsertChain(pack))
 	} else {
@@ -277,47 +207,6 @@ func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blo
 	api._chainConfig.Store(m.ChainConfig)
 	api._genesis.Store(m.Genesis)
 	return api, m
-}
-
-func repairPBinPreForkShadows(t *testing.T, m *execmoduletester.ExecModuleTester, activation uint64) {
-	t.Helper()
-	commitmentDomain := kv.CommitmentBinDomain
-	if !statecfg.ExperimentalHexBinCommitment {
-		commitmentDomain = kv.CommitmentDomain
-	}
-	tx, err := m.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	roots := make(map[uint64]common.Hash)
-	for blockNum := uint64(0); ; blockNum++ {
-		header := rawdb.ReadHeaderByNumber(tx, blockNum)
-		if header == nil {
-			break
-		}
-		if header.Time >= activation {
-			continue
-		}
-		maxTxNum, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, blockNum)
-		require.NoError(t, err)
-		data, ok, err := tx.GetAsOf(commitmentDomain, pbtengine.GlobalRootKey(), maxTxNum+1)
-		require.NoError(t, err)
-		require.True(t, ok, "missing binary root record for block %d", blockNum)
-		record, err := pbtengine.DecodeRecord(pbtengine.GlobalRootKey(), data)
-		require.NoError(t, err)
-		root, err := pbtengine.Fold(pbtengine.GlobalRootKey(), &record)
-		require.NoError(t, err)
-		roots[blockNum] = root
-	}
-	tx.Rollback()
-	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		for blockNum, root := range roots {
-			header := rawdb.ReadHeaderByNumber(tx, blockNum)
-			if err := rawdb.WriteShadowStateRoot(tx, header.Hash(), blockNum, root[:]); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
 }
 
 func TestPBinExecutionWitnessServedBinOnly(t *testing.T) {

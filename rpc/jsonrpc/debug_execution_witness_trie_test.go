@@ -171,8 +171,8 @@ func TestWitnessCacheOnlyRejectsNonDefaultTrie(t *testing.T) {
 }
 
 func TestExecutionWitnessPBTServed(t *testing.T) {
-	api, m := pbinWitnessFixture(t, 20)
-	repairPBinPreForkShadows(t, m, 20)
+	api, _ := pbinWitnessFixture(t, 20)
+
 	pbt := "pbt"
 	mpt := "mpt"
 	tests := []struct {
@@ -206,7 +206,7 @@ func TestExecutionWitnessPBTRefusesHexOnly(t *testing.T) {
 
 func TestExecutionWitnessPBTMissingShadowRoot(t *testing.T) {
 	api, m := pbinWitnessFixture(t, 20)
-	repairPBinPreForkShadows(t, m, 20)
+
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		header := rawdb.ReadHeaderByNumber(tx, 1)
 		return tx.Delete(kv.ShadowStateRoot, dbutils.BlockBodyKey(1, header.Hash()))
@@ -239,7 +239,7 @@ func TestExecutionWitnessAcceptsEmptyPBTShadowRoot(t *testing.T) {
 
 func TestExecutionWitnessPBTBuilderRootMismatchStopsBeforeCache(t *testing.T) {
 	api, m := pbinWitnessFixture(t, 20)
-	repairPBinPreForkShadows(t, m, 20)
+
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		header := rawdb.ReadHeaderByNumber(tx, 1)
 		badRoot := make([]byte, len(common.Hash{}))
@@ -316,7 +316,7 @@ func TestExecutionWitnessMPTAvailability(t *testing.T) {
 func TestExecutionWitnessPBTAvailability(t *testing.T) {
 	t.Run("frozen", func(t *testing.T) {
 		api, m := pbinWitnessFixture(t, 20)
-		repairPBinPreForkShadows(t, m, 20)
+
 		tx, err := m.DB.BeginTemporalRo(t.Context())
 		require.NoError(t, err)
 		defer tx.Rollback()
@@ -337,7 +337,7 @@ func TestExecutionWitnessPBTAvailability(t *testing.T) {
 	t.Run("stopped", func(t *testing.T) {
 		t.Run("last parent served", func(t *testing.T) {
 			api, m := pbinWitnessFixture(t, 20)
-			repairPBinPreForkShadows(t, m, 20)
+
 			agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 				return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentBinDomain)
@@ -351,7 +351,7 @@ func TestExecutionWitnessPBTAvailability(t *testing.T) {
 
 		t.Run("first parent refused", func(t *testing.T) {
 			api, m := pbinWitnessFixture(t, 20)
-			repairPBinPreForkShadows(t, m, 20)
+
 			agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 				for _, table := range m.DB.Debug().DomainTables(kv.CommitmentBinDomain) {
@@ -371,7 +371,7 @@ func TestExecutionWitnessPBTAvailability(t *testing.T) {
 
 	t.Run("pruned", func(t *testing.T) {
 		api, m := pbinWitnessFixture(t, 20)
-		repairPBinPreForkShadows(t, m, 20)
+
 		tx, err := m.DB.BeginTemporalRw(t.Context())
 		require.NoError(t, err)
 		defer tx.Rollback()

@@ -39,79 +39,74 @@ var errOperationOrder = fmt.Errorf("operation list must be sorted by key with at
 
 func Drop(prefix []byte) Op { return Op{Drop: bytes.Clone(prefix)} }
 
-func MergeGroupKey(op Op) []byte {
-	if op.merge == nil {
-		return nil
-	}
-	key := bytes.Clone(op.Key)
-	key[len(key)-1] = eip8297.BasicDataLeafKey
-	return key
-}
-
 type Trie struct {
-	ctx                    commitment.PatriciaContext
-	ctxFactory             commitment.TrieContextFactory
-	phaseBase              commitment.PatriciaContext
-	phaseHook              func(phaseTask, *Op) error
-	joinHook               func(phaseTask, commitment.PatriciaContext) error
-	bucketBatch            int
-	phaseSchedule          phaseSchedule
-	deferUpdates           bool
-	deferred               [][]commitment.BranchDelta
-	deferredRoot           []byte
-	deferredRootSet        bool
-	coreApplyHook          func(phaseTask, *Op) error
-	coreEncodeHook         func(phaseTask, []byte) error
-	coreActivityHook       func(bool)
-	foldHook               func([]byte)
-	coreTask               *phaseTask
-	ownedPrefix            *eip8297.Bitpath
-	suppressRoot           bool
-	suppressBucketRecords  bool
-	rootKey                []byte
-	rootPath               eip8297.Bitpath
-	bucketMode             bool
-	upperOnly              bool
-	upperStops             []eip8297.Bitpath
-	root                   *treeRoot
-	rootLoaded             bool
-	verifyOnly             bool
-	roundPending           bool
-	rootDirty              bool
-	foldedRoot             common.Hash
-	foldedRootReady        bool
-	rows                   map[string]*rowNode
-	dirtyRows              map[string]*rowNode
-	routingRows            []*rowNode
-	rowChunks              []*rowChunk
-	rowChunkIndex          int
-	cellChunks             []*cellChunk
-	cellChunkIndex         int
-	bucketDirty            map[string][]byte
-	scheduledBucketRecords map[string][]byte
-	deltas                 []commitment.BranchDelta
-	roundPrev              map[string][]byte
-	originalLeafSeen       map[string]struct{}
-	originalLeaves         map[string]*Cell
-	droppedLeafKeys        map[string]struct{}
-	mergeCreatedStems      map[string]struct{}
-	verifiedBucketKeys     map[string]struct{}
-	verifiedChains         map[string]verifiedChain
-	verifyProgress         func([]byte)
-	verifyRows             map[string][]byte
-	verifyRowsUsed         map[string]struct{}
-	verifyRowsExact        bool
-	verifyUpperRows        map[string][]byte
-	verifyUpperRowsUsed    map[string]struct{}
-	verifyTaskRows         uint64
-	verifyTaskBytes        uint64
-	verifyTaskLoaded       bool
-	verifyReferencedKeys   uint64
-	verifyStats            *VerifyStats
+	ctx                   commitment.PatriciaContext
+	ctxFactory            commitment.TrieContextFactory
+	phaseBase             commitment.PatriciaContext
+	phaseHook             func(phaseTask, *Op) error
+	joinHook              func(phaseTask, commitment.PatriciaContext) error
+	bucketBatch           int
+	phaseSchedule         phaseSchedule
+	deferUpdates          bool
+	deferred              [][]commitment.BranchDelta
+	deferredRoot          []byte
+	deferredRootSet       bool
+	coreApplyHook         func(phaseTask, *Op) error
+	coreEncodeHook        func(phaseTask, []byte) error
+	coreActivityHook      func(bool)
+	foldHook              func([]byte)
+	coreTask              *phaseTask
+	ownedPrefix           *eip8297.Bitpath
+	suppressRoot          bool
+	suppressBucketRecords bool
+	rootKey               []byte
+	rootPath              eip8297.Bitpath
+	bucketMode            bool
+	upperOnly             bool
+	upperStops            []eip8297.Bitpath
+	root                  *treeRoot
+	rootLoaded            bool
+	verifyOnly            bool
+	roundPending          bool
+	rootDirty             bool
+	foldedRoot            common.Hash
+	foldedRootReady       bool
+	rows                  map[string]*rowNode
+	dirtyRows             map[string]*rowNode
+	routingRows           []*rowNode
+	rowChunks             []*rowChunk
+	rowChunkIndex         int
+	cellChunks            []*cellChunk
+	cellChunkIndex        int
+	bucketDirty           map[string][]byte
+	deltas                []commitment.BranchDelta
+	roundPrev             map[string][]byte
+	originalLeaves        map[string]*Cell
+	droppedLeafKeys       map[string]struct{}
+	mergeCreatedStems     map[string]struct{}
+	verifiedBucketKeys    map[string]struct{}
+	verifiedChains        map[string]verifiedChain
+	verifyProgress        func([]byte)
+	verifyRows            map[string][]byte
+	verifyRowsUsed        map[string]struct{}
+	verifyRowsExact       bool
+	verifyUpperRows       map[string][]byte
+	verifyUpperRowsUsed   map[string]struct{}
+	verifyTaskRows        uint64
+	verifyTaskBytes       uint64
+	verifyTaskLoaded      bool
+	verifyReferencedKeys  uint64
+	verifyStats           *VerifyStats
 }
 
 func NewTrie(ctx commitment.PatriciaContext) *Trie {
-	return &Trie{ctx: ctx, rows: make(map[string]*rowNode), dirtyRows: make(map[string]*rowNode), bucketDirty: make(map[string][]byte), mergeCreatedStems: make(map[string]struct{})}
+	return &Trie{
+		ctx:               ctx,
+		rows:              make(map[string]*rowNode),
+		dirtyRows:         make(map[string]*rowNode),
+		bucketDirty:       make(map[string][]byte),
+		mergeCreatedStems: make(map[string]struct{}),
+	}
 }
 
 func (t *Trie) SetVerifyProgress(progress func([]byte)) {
@@ -129,16 +124,11 @@ func newBucketTrie(ctx commitment.PatriciaContext, key []byte) (*Trie, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Trie{
-		ctx:               ctx,
-		rootKey:           bytes.Clone(key),
-		rootPath:          path,
-		bucketMode:        true,
-		rows:              make(map[string]*rowNode),
-		dirtyRows:         make(map[string]*rowNode),
-		bucketDirty:       make(map[string][]byte),
-		mergeCreatedStems: make(map[string]struct{}),
-	}, nil
+	t := NewTrie(ctx)
+	t.rootKey = bytes.Clone(key)
+	t.rootPath = path
+	t.bucketMode = true
+	return t, nil
 }
 
 func newSubtreeTrie(ctx commitment.PatriciaContext, prefix eip8297.Bitpath, descriptor bucketDescriptor, present bool) (*Trie, error) {
@@ -146,20 +136,14 @@ func newSubtreeTrie(ctx commitment.PatriciaContext, prefix eip8297.Bitpath, desc
 	if err != nil {
 		return nil, err
 	}
-	t := &Trie{
-		ctx:                   ctx,
-		rootKey:               key,
-		rootPath:              prefix,
-		ownedPrefix:           &prefix,
-		suppressRoot:          true,
-		suppressBucketRecords: true,
-		rootLoaded:            true,
-		root:                  &treeRoot{form: RowRoot},
-		rows:                  make(map[string]*rowNode),
-		dirtyRows:             make(map[string]*rowNode),
-		bucketDirty:           make(map[string][]byte),
-		mergeCreatedStems:     make(map[string]struct{}),
-	}
+	t := NewTrie(ctx)
+	t.rootKey = key
+	t.rootPath = prefix
+	t.ownedPrefix = &prefix
+	t.suppressRoot = true
+	t.suppressBucketRecords = true
+	t.rootLoaded = true
+	t.root = &treeRoot{form: RowRoot}
 	if !present {
 		return t, nil
 	}
@@ -284,10 +268,8 @@ func (t *Trie) ResetContext(ctx commitment.PatriciaContext) {
 	if t.bucketDirty == nil {
 		t.bucketDirty = make(map[string][]byte)
 	}
-	t.scheduledBucketRecords = nil
 	t.deltas = nil
 	t.roundPrev = nil
-	t.originalLeafSeen = nil
 	t.originalLeaves = nil
 	t.droppedLeafKeys = nil
 	if t.mergeCreatedStems == nil {
@@ -328,16 +310,7 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 	} else {
 		clear(t.roundPrev)
 	}
-	if t.originalLeafSeen == nil {
-		t.originalLeafSeen = make(map[string]struct{})
-	} else {
-		clear(t.originalLeafSeen)
-	}
-	if t.originalLeaves == nil {
-		t.originalLeaves = make(map[string]*Cell)
-	} else {
-		clear(t.originalLeaves)
-	}
+	clear(t.originalLeaves)
 	if t.droppedLeafKeys == nil {
 		t.droppedLeafKeys = make(map[string]struct{})
 	} else {
@@ -440,20 +413,20 @@ func (t *Trie) rootHash() (common.Hash, error) {
 }
 
 func (t *Trie) write() error {
-	final := make(map[string][]byte, len(t.dirtyRows)+len(t.bucketDirty)+1)
-	prev := make(map[string][]byte, len(t.dirtyRows)+len(t.bucketDirty)+1)
-	rows := make(map[string]*rowNode, len(t.dirtyRows))
+	type recordChange struct {
+		data, prev []byte
+	}
+	final := make(map[string]recordChange, len(t.dirtyRows)+len(t.bucketDirty)+1)
 	for key, row := range t.dirtyRows {
 		if !t.ownsRecordKey(row.key) {
 			continue
 		}
-		rows[key] = row
-		prev[key] = t.previousRecord([]byte(key), row.prev)
+		prev := t.previousRecord([]byte(key), row.prev)
 		if err := t.coreEncode(row.key); err != nil {
 			return err
 		}
 		if row.tombstone {
-			final[key] = []byte{}
+			final[key] = recordChange{[]byte{}, prev}
 			continue
 		}
 		record := row.record()
@@ -461,13 +434,13 @@ func (t *Trie) write() error {
 		if err != nil {
 			return err
 		}
-		final[key] = data
+		final[key] = recordChange{data, prev}
 	}
 	rootKeyBytes := t.rootRecordKey()
 	rootKey := string(rootKeyBytes)
 	if !t.suppressRoot && t.rootDirty && t.ownsRecordKey(rootKeyBytes) && (t.root.form != RowRoot || t.root.row == nil) {
 		data := []byte{}
-		if t.root.form != RowRoot || t.root.row != nil {
+		if t.root.form != RowRoot {
 			record := t.rootRecord()
 			if err := t.coreEncode(rootKeyBytes); err != nil {
 				return err
@@ -478,8 +451,7 @@ func (t *Trie) write() error {
 			}
 			data = encoded
 		}
-		final[rootKey] = data
-		prev[rootKey] = t.previousRecord(rootKeyBytes, t.root.prev)
+		final[rootKey] = recordChange{data, t.previousRecord(rootKeyBytes, t.root.prev)}
 	}
 	for key, bucketKey := range t.bucketDirty {
 		if t.suppressBucketRecords || !t.ownsRecordKey(bucketKey) {
@@ -489,16 +461,15 @@ func (t *Trie) write() error {
 		if err != nil {
 			return err
 		}
-		old, err := t.bucketRecordPrevious(bucketKey)
+		prev, err := t.bucketRecordPrevious(bucketKey)
 		if err != nil {
 			return err
 		}
-		prev[key] = old
 		if err := t.coreEncode(bucketKey); err != nil {
 			return err
 		}
 		if !ok {
-			final[key] = []byte{}
+			final[key] = recordChange{[]byte{}, prev}
 			continue
 		}
 		record := descriptor.record()
@@ -506,34 +477,34 @@ func (t *Trie) write() error {
 		if err != nil {
 			return err
 		}
-		final[key] = data
+		final[key] = recordChange{data, prev}
 	}
 	keys := slices.AppendSeq(make([]string, 0, len(final)), maps.Keys(final))
 	slices.Sort(keys)
 	for _, key := range keys {
-		data, old := final[key], prev[key]
-		if bytes.Equal(data, old) {
+		change := final[key]
+		if bytes.Equal(change.data, change.prev) {
 			continue
 		}
+		delta := commitment.BranchDelta{Key: []byte(key), Data: change.data, Prev: change.prev}
 		if !t.deferBaseWrites() {
-			if err := t.ctx.PutBranch([]byte(key), data, old); err != nil {
+			if err := t.ctx.PutBranch(delta.Key, delta.Data, delta.Prev); err != nil {
 				return err
 			}
 		}
-		t.addDelta([]byte(key), data, old)
+		t.deltas = append(t.deltas, delta)
 	}
-	for key, row := range rows {
-		data := final[key]
-		stored := bytes.Clone(data)
-		row.raw = stored
-		row.prev = stored
-		row.dirty = false
-		row.tombstone = len(data) == 0
+	for key, row := range t.dirtyRows {
+		if change, ok := final[key]; ok {
+			row.raw = bytes.Clone(change.data)
+			row.prev = row.raw
+			row.dirty = false
+			row.tombstone = len(change.data) == 0
+		}
 	}
-	if data, ok := final[rootKey]; ok {
-		stored := bytes.Clone(data)
-		t.root.raw = stored
-		t.root.prev = stored
+	if change, ok := final[rootKey]; ok {
+		t.root.raw = bytes.Clone(change.data)
+		t.root.prev = t.root.raw
 	}
 	clear(t.dirtyRows)
 	clear(t.bucketDirty)

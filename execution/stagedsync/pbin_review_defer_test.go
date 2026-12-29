@@ -28,7 +28,7 @@ import (
 
 func TestPBinReviewEmptyBlockAfterDeferredUnwind(t *testing.T) {
 	tx, doms := pbinOnlyStepTest(t)
-	setDeferCommitmentUpdates(doms, true, false, false)
+	doms.SetDeferCommitmentUpdates(true)
 	defer doms.SetDeferCommitmentUpdates(false)
 	putPBinDeferAccounts(t, tx, doms, 1, 8, 0, 1)
 	root1, err := doms.ComputeCommitment(t.Context(), tx, true, 1, 1, "review", nil)

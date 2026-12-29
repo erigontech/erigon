@@ -18,10 +18,10 @@ package caplin1
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"time"
 
@@ -49,10 +49,13 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/cl/phase1/core/checkpoint_sync"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/phase1/envelope_history"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/phase1/network"
 	"github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/registry"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
@@ -60,6 +63,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/sentinel"
+	"github.com/erigontech/erigon/cl/sentinel/handlers"
 	"github.com/erigontech/erigon/cl/sentinel/service"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
@@ -83,32 +87,30 @@ import (
 )
 
 func OpenCaplinDatabase(ctx context.Context,
-	beaconConfig *clparams.BeaconChainConfig,
 	dbPath string,
 	blobDir string,
-	engine execution_client.ExecutionEngine,
 	wipeout bool,
-) (kv.RwDB, blob_storage.BlobStorage, error) {
+) (kv.RwDB, blob_storage.BlobStorage, func(), error) {
 	dataDirIndexer := path.Join(dbPath, "beacon_indicies")
 	blobDbPath := path.Join(blobDir, "chaindata")
 
 	if wipeout {
 		if err := dir.RemoveAll(dataDirIndexer); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := dir.RemoveAll(blobDbPath); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 	}
 
 	if err := os.MkdirAll(dbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(dataDirIndexer, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if err := os.MkdirAll(blobDbPath, 0o700); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 
 	db := mdbx.New(dbcfg.CaplinDB, log.New()).Path(dbPath).
@@ -122,21 +124,18 @@ func OpenCaplinDatabase(ctx context.Context,
 
 	tx, err := db.BeginRw(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	defer tx.Rollback()
 
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	{ // start ticking forkChoice
-		go func() {
-			<-ctx.Done()
-			db.Close()
-			blobDB.Close() // close blob database here
-		}()
+	closeDBs := func() {
+		db.Close()
+		blobDB.Close()
 	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), nil
+	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -186,9 +185,38 @@ func upgradeGenesisState(s *state.CachingBeaconState, from, to clparams.StateVer
 			if err := s.UpgradeToGloas(); err != nil {
 				return err
 			}
+		case clparams.HezeVersion:
+			if err := s.UpgradeToHeze(); err != nil {
+				return err
+			}
+		default:
+			return fmt.Errorf("no genesis state upgrade to version %d", v)
 		}
 	}
 	return nil
+}
+
+func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.Dirs, hasDownloader bool, logger log.Logger) *freezeblocks.CaplinSnapshots {
+	freezeCfg := ethconfig.Defaults.Snapshot
+	freezeCfg.ChainName = beaconConfig.ConfigName
+	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
+	if err := csn.RemoveOwnTmpFiles(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
+	}
+	if hasDownloader {
+		complete, err := dir.FileExist(dirs.PreverifiedPath())
+		if err != nil {
+			logger.Warn("[CaplinSnapshots] could not check preverified.toml", "err", err)
+			return csn
+		}
+		if !complete {
+			return csn
+		}
+	}
+	if err := csn.OpenFolderOptimistically(); err != nil {
+		logger.Warn("[CaplinSnapshots] could not open snapshot folder", "err", err)
+	}
+	return csn
 }
 
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
@@ -198,23 +226,28 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
-	var err error
-
-	var genesisState *state.CachingBeaconState
-	var genesisDb genesisdb.GenesisDB
-
-	if config.IsDevnet() {
+	isDevnet := config.IsDevnet()
+	if isDevnet {
 		config.NetworkId = clparams.CustomNetwork // Force custom network
-		if config.HaveInvalidDevnetParams() {
-			return errors.New("devnet config and genesis state paths must be set together")
-		}
-		customBeaconCfg, customNetworkCfg, err := clparams.CustomConfig(config.CustomConfigPath)
+		var err error
+		beaconConfig, networkConfig, err = config.LoadDevnetConfig()
 		if err != nil {
 			return err
 		}
-		beaconConfig = &customBeaconCfg
-		networkConfig = &customNetworkCfg
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	} else {
+		if _, ok := clparams.BeaconConfigs[config.NetworkId]; !ok {
+			return fmt.Errorf("unknown Caplin network ID: %d", config.NetworkId)
+		}
+		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
+		if err := beaconConfig.CheckForkSupport(); err != nil {
+			return err
+		}
+	}
+
+	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
+	var genesisState *state.CachingBeaconState
+	var expectedGenesisValidatorsRoot common.Hash
+	if isDevnet {
 		stateBytes, err := os.ReadFile(config.CustomGenesisStatePath)
 		if err != nil {
 			return fmt.Errorf("could not read provided genesis state file: %w", err)
@@ -239,6 +272,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisState.DecodeSSZ(stateBytes, int(actualVersion)); err != nil {
 			return fmt.Errorf("could not decode genesis state (detected version %s): %w", actualVersion, err)
 		}
+		expectedGenesisValidatorsRoot = genesisState.GenesisValidatorsRoot()
 
 		// If the genesis SSZ is at an older fork version than expected, apply sequential upgrades.
 		if actualVersion < targetVersion {
@@ -248,20 +282,20 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			}
 		}
 	} else {
-		networkConfig, beaconConfig = clparams.GetConfigsByNetwork(config.NetworkId)
-		genesisDb = genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
-
 		isGenesisDBInitialized, err := genesisDb.IsInitialized()
 		if err != nil {
 			return err
 		}
 
-		// If genesis state is provided and is hardcoded, use it
-		if initial_state.IsGenesisStateSupported(config.NetworkId) && !isGenesisDBInitialized {
+		if !isGenesisDBInitialized {
 			genesisState, err = initial_state.GetGenesisState(ctx, config.NetworkId)
 			if err != nil {
 				return err
 			}
+		}
+		expectedGenesisValidatorsRoot, err = initial_state.GetGenesisValidatorsRoot(config.NetworkId)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -288,22 +322,33 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		if err := genesisDb.Initialize(genesisState); err != nil {
 			return err
 		}
-	} else {
-		genesisState, err = genesisDb.ReadGenesisState()
-		if err != nil {
-			return err
-		}
+	}
+	genesisBytes, err := genesisDb.ReadGenesisStateBytes()
+	if err != nil {
+		return err
+	}
+	if err := raw.ValidateGenesisValidatorsRootSSZ(expectedGenesisValidatorsRoot, genesisBytes, ""); err != nil {
+		return err
+	}
+	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
+	if err != nil {
+		return err
 	}
 
-	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisDb)
+	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisState)
 	if err != nil {
 		return err
 	}
 	ethClock := eth_clock.NewEthereumClock(state.GenesisTime(), state.GenesisValidatorsRoot(), beaconConfig)
 
-	indexDB, blobStorage, err := OpenCaplinDatabase(ctx, beaconConfig, dirs.CaplinIndexing, dirs.CaplinBlobs, engine, false)
+	indexDB, blobStorage, closeDBs, err := OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
 	if err != nil {
 		return err
+	}
+	// Join maintenance before closing the databases it uses.
+	defer closeDBs()
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		return fmt.Errorf("forget blob history: %w", err)
 	}
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
@@ -321,10 +366,10 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
 		caplinOptions = append(caplinOptions, builderOption)
 		if skippedLegacy {
-			log.Warn("builder api enable but relay url not set. Skipping builder mode")
+			log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
 		}
 	} else if skippedLegacy {
-		log.Warn("builder api enable but relay url not set. Skipping builder mode")
+		log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
 	}
 	log.Info("Starting caplin")
 
@@ -345,17 +390,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	config.NetworkId = clparams.CustomNetwork // Force custom network
-	freezeCfg := ethconfig.Defaults.Snapshot
-	freezeCfg.ChainName = beaconConfig.ConfigName
-	csn := freezeblocks.NewCaplinSnapshots(freezeCfg, beaconConfig, dirs, logger)
-	// Nothing else sweeps caplin's .tmp: CaplinSnapshots never calls RemoveOverlaps, and each
-	// interrupted compression leaves a differently-suffixed multi-GB file behind. Swept here
-	// rather than in NewCaplinSnapshots because read-only tools construct that against a live
-	// node's datadir, and only this path runs before the antiquary compresses anything.
-	if err := csn.RemoveOwnTmpFiles(); err != nil {
-		logger.Warn("[CaplinSnapshots] could not sweep leftover .tmp files", "err", err)
-	}
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
@@ -394,12 +429,15 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		logger.Error("Could not create forkchoice", "err", err)
 		return err
 	}
+	if config.AcceptAttesterSlashings {
+		forkChoice.AcceptAttesterSlashings()
+	}
+	if config.EnableFastConfirmation {
+		forkChoice.EnableFastConfirmation(state.CurrentJustifiedCheckpoint())
+	}
+	go forkChoice.RunNextEpochPrecompute(ctx)
 	bls.SetEnabledCaching(true)
 
-	forkDigest, err := ethClock.CurrentForkDigest()
-	if err != nil {
-		return err
-	}
 	activeIndicies := state.GetActiveValidatorsIndices(state.Slot() / beaconConfig.SlotsPerEpoch)
 
 	// Parse --caplin.nat into a NAT interface so both P2P managers advertise the correct
@@ -441,6 +479,16 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
+	defer stopCleanup()
+	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
+	var envelopeRebuilder interface {
+		handlers.EnvelopeRebuilder
+		Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
+	}
+	if engine != nil {
+		envelopeRebuilder = envelope_history.NewRebuilder(beaconConfig, rcsn, engine)
+	}
 	sentinel, localNode, err := service.StartSentinelService(ctx, &sentinel.SentinelConfig{
 		P2PConfig: clp2p.P2PConfig{
 			IpAddr:             config.CaplinDiscoveryAddr,
@@ -464,6 +512,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		SubscribeAllTopics:           config.SubscribeAllTopics,
 		EnableBlocks:                 true,
 		ActiveIndicies:               uint64(len(activeIndicies)),
+		EnvelopeRebuilder:            envelopeRebuilder,
+		BlobSegments:                 csn,
 	}, rcsn, blobStorage, indexDB, &service.ServerConfig{
 		Network: "tcp",
 		Addr:    fmt.Sprintf("%s:%d", config.SentinelAddr, config.SentinelPort),
@@ -477,7 +527,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			// us for head_root/head_slot mismatch (-20 score, eventually banned).
 			anchorRoot := forkChoice.AnchorRoot()
 			return &cltypes.Status{
-				ForkDigest:     forkDigest,
 				FinalizedRoot:  anchorRoot,
 				FinalizedEpoch: forkChoice.FinalizedCheckpoint().Epoch,
 				HeadSlot:       0,
@@ -498,27 +547,32 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	peerDas := das.NewPeerDas(beaconRpc, beaconConfig, &config, columnStorage, blobStorage, sentinel, localNode.ID(), ethClock, peerDasState, gossipManager, rcsn, indexDB)
 	forkChoice.InitPeerDas(peerDas)   // hack init
 	peerDas.SetForkChoice(forkChoice) // [New in Gloas:EIP7732] Set forkChoice for GLOAS kzg_commitments lookup
-	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool)
+	committeeSub := committee_subscription.NewCommitteeSubscribeManagement(beaconConfig, networkConfig, syncedDataManager, gossipManager, aggregationPool, ethClock, validatorParameters)
+	go committeeSub.RunProposalWindows(ctx)
 	batchSignatureVerifier := services.NewBatchSignatureVerifier(ctx, sentinel)
 	// Define gossip services
-	blockService := services.NewBlockService(ctx, indexDB, forkChoice, syncedDataManager, ethClock, beaconConfig, emitters)
-	blobService := services.NewBlobSidecarService(beaconConfig, forkChoice, syncedDataManager, ethClock, emitters, false)
-	dataColumnSidecarService := services.NewDataColumnSidecarService(ctx, beaconConfig, ethClock, forkChoice, syncedDataManager, columnStorage, emitters)
+	blobService := services.NewBlobSidecarService(ctx, beaconConfig, forkChoice, syncedDataManager, ethClock, emitters, false)
+	dataColumnSidecarService := services.NewDataColumnSidecarService(ctx, beaconConfig, ethClock, forkChoice, syncedDataManager, columnStorage, emitters, gossipManager)
+	peerDas.SetColumnPublisher(dataColumnSidecarService.PublishColumns)
+	blockService := services.NewBlockService(ctx, indexDB, forkChoice, engine, dataColumnSidecarService, syncedDataManager, ethClock, beaconConfig, emitters, func(ctx context.Context, root common.Hash, validate func(*cltypes.SignedExecutionPayloadEnvelope) error) (*cltypes.SignedExecutionPayloadEnvelope, func(context.Context), error) {
+		return network.FetchEnvelopeByRoot(ctx, beaconRpc, beaconConfig, forkChoice.GetBlock, root, validate)
+	})
 	syncCommitteeMessagesService := services.NewSyncCommitteeMessagesService(beaconConfig, ethClock, syncedDataManager, syncContributionPool, batchSignatureVerifier, false)
-	attestationService := services.NewAttestationService(ctx, forkChoice, aggregationPool, ethClock, syncedDataManager, beaconConfig, networkConfig, emitters, batchSignatureVerifier)
+	attestationService := services.NewAttestationService(ctx, forkChoice, aggregationPool, ethClock, syncedDataManager, beaconConfig, networkConfig, emitters, batchSignatureVerifier, config.EnableFastConfirmation)
 	syncContributionService := services.NewSyncContributionService(syncedDataManager, beaconConfig, syncContributionPool, ethClock, emitters, batchSignatureVerifier, validatorParameters, false)
-	aggregateAndProofService := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, pool, false, batchSignatureVerifier, validatorParameters)
+	aggregateAndProofService := services.NewAggregateAndProofService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, networkConfig, pool, false, batchSignatureVerifier, config.EnableFastConfirmation)
 	voluntaryExitService := services.NewVoluntaryExitService(pool, emitters, syncedDataManager, beaconConfig, ethClock, batchSignatureVerifier)
-	blsToExecutionChangeService := services.NewBLSToExecutionChangeService(pool, emitters, syncedDataManager, beaconConfig, batchSignatureVerifier)
+	blsToExecutionChangeService := services.NewBLSToExecutionChangeService(pool, emitters, syncedDataManager, beaconConfig, ethClock, batchSignatureVerifier)
 	proposerSlashingService := services.NewProposerSlashingService(pool, syncedDataManager, beaconConfig, ethClock, emitters)
 	attesterSlashingService := services.NewAttesterSlashingService(forkChoice)
-	executionPayloadService := services.NewExecutionPayloadService(ctx, forkChoice, beaconConfig, emitters)
+	executionPayloadService := services.NewExecutionPayloadService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, emitters, gossipManager)
 	payloadAttestationService := services.NewPayloadAttestationService(ctx, forkChoice, ethClock, networkConfig, epbsPool, emitters, batchSignatureVerifier)
 	proposerPreferencesService := services.NewProposerPreferencesService(syncedDataManager, forkChoice, ethClock, beaconConfig, epbsPool, emitters)
-	executionPayloadBidService := services.NewExecutionPayloadBidService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, epbsPool, emitters)
+	executionPayloadBidService := services.NewExecutionPayloadBidService(ctx, syncedDataManager, forkChoice, ethClock, beaconConfig, epbsPool, emitters, validatorParameters)
 	registry.RegisterGossipServices(
 		gossipManager,
 		forkChoice,
+		syncedDataManager.SelectedHeadMatchesPublished,
 		ethClock,
 		beaconConfig,
 		syncedDataManager.ActiveValidatorCount,
@@ -544,19 +598,15 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		go batchSignatureVerifier.Start()
 	}
 
-	{ // start ticking forkChoice
-		go func() {
-			tickInterval := time.NewTicker(2 * time.Millisecond)
-			for {
-				select {
-				case <-tickInterval.C:
-					forkChoice.OnTick(uint64(time.Now().UnixMilli()))
-				case <-ctx.Done():
-					return
-				}
+	var onFastConfirmation func(uint64)
+	if config.EnableFastConfirmation {
+		onFastConfirmation = func(nowMs uint64) {
+			if err := forkChoice.OnFastConfirmation(ctx, nowMs, batchSignatureVerifier.FlushAttestations); err != nil {
+				logger.Debug("Fast confirmation unavailable", "err", err)
 			}
-		}()
+		}
 	}
+	go runForkChoiceClock(ctx, ethClock, beaconConfig, forkChoice.OnTick, onFastConfirmation)
 
 	logger.Info("Started Ethereum 2.0 Gossip Service")
 
@@ -588,15 +638,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 
-	vTables := state_accessors.NewStaticValidatorTable()
-	// Read the current table
-	if config.ArchiveStates {
-		if err := state_accessors.ReadValidatorsTable(tx, vTables); err != nil {
-			return err
-		}
+	vTables, err := state_accessors.LoadStaticValidatorTable(tx, config.Retention.States, antiquary.StateHistoryEnabled(config.Retention.States, config.Retention.Blocks, beaconConfig))
+	if err != nil {
+		return err
 	}
-	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB), logger)
-	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.ArchiveStates, config.ArchiveBlocks, config.ArchiveBlobs, config.SnapshotGenerationEnabled, snBuildSema)
+	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
+	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
 	go func() {
 		keepGoing := true
@@ -606,7 +653,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				return
 			case <-time.After(10 * time.Second):
 				if err := antiq.Loop(); err != nil {
-					logger.Debug("Antiquary failed", "err", err)
+					logger.Warn("Antiquary failed", "err", err)
 				} else {
 					keepGoing = false
 				}
@@ -661,8 +708,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			executionPayloadBidService,
 			payloadAttestationService,
 			proposerPreferencesService,
+			envelopeRebuilder,
+			p2p.PeerHeads(),
 		)
 		apiHandler.StartPayloadPreparation(ctx)
+		apiHandler.StartPayloadAttributes(ctx)
 		go func() {
 			if err := beacon.ListenAndServe(ctx, &beacon.LayeredBeaconHandler{
 				ArchiveApi: apiHandler,
@@ -672,6 +722,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}()
 		log.Info("Beacon API started", "addr", config.BeaconAPIRouter.Address)
 		apiHandler.LogGraffitiIdentification()
+	}
+
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
 	}
 
 	stageCfg := stages.ClStagesCfg(
@@ -696,9 +752,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		peerDas,
 	)
 	defer stageCfg.Close()
+	stopMaintenance := stageCfg.StartSidecarMaintenance(ctx, logger)
+	defer stopMaintenance()
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")
+	go stages.RunStallProbe(ctx, stageCfg)
 	err = sync.StartWithStage(ctx, "DownloadHistoricalBlocks", logger, stageCfg)
 	logger.Info("[Caplin] exiting clstages loop")
 	if err != nil {

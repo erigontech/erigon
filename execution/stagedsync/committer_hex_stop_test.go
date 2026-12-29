@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -36,10 +37,8 @@ import (
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestHexShadowStopWindowKeepsActivationWindow(t *testing.T) {
@@ -90,9 +89,7 @@ func TestNewCommitmentCalculatorReadsFinalizedBlock(t *testing.T) {
 	require.NoError(t, rawdb.WriteHeader(tx, finalized))
 	rawdb.WriteForkchoiceFinalized(tx, finalized.Hash())
 	require.NoError(t, doms.Commit(t.Context(), tx))
-	cc, err := newCommitmentCalculator(t.Context(), t.Context(), doms, db, &chain.Config{}, "test", log.New(), false, math.MaxUint64, nil, nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(cc.Stop)
+	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
 	require.Equal(t, uint64(42), cc.finalizedBlockNum)
 }
 
@@ -139,6 +136,29 @@ func TestCommitmentCalculatorResolvesActivationFromBatchTargets(t *testing.T) {
 	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "the crossing target must resolve the activation block")
 }
 
+func TestCommitmentCalculatorStartsAtActivation(t *testing.T) {
+	for _, first := range []uint64{0, 5} {
+		t.Run(fmt.Sprint(first), func(t *testing.T) {
+			activationTime := uint64(10)
+			cc := &commitmentCalculator{
+				chainConfig:       &chain.Config{BinaryTrieTime: &activationTime},
+				blockReader:       hexStopHeaderReader{},
+				pending:           map[uint64]*pendingBlock{},
+				hexStopWindow:     2,
+				finalizedBlockNum: first,
+			}
+			cc.handleBlockRequest(t.Context(), &blockRequest{blockNum: first, blockTime: activationTime})
+			for n := first; n <= first+3; n++ {
+				target := commitTarget{blockNum: n, blockTime: activationTime}
+				cc.recordBlockTarget(target)
+				cc.stopHexShadowAtWindow(t.Context(), target)
+				require.Equal(t, n == first+3, cc.ShadowDomainStopped(kv.CommitmentDomain), "block %d", n)
+			}
+			require.Equal(t, first, cc.activationBlock)
+		})
+	}
+}
+
 func TestCommitmentCalculatorSearchesBelowRestartBlock(t *testing.T) {
 	activationTime := uint64(10)
 	cc := &commitmentCalculator{
@@ -164,39 +184,21 @@ func TestCommitmentCalculatorDiscardsLocalStopAfterRejectedBlock(t *testing.T) {
 }
 
 func TestCommitmentCalculatorStopsFoldingHexAtWindowEnd(t *testing.T) {
-	db, tx, doms := dualCalculatorTest(t)
-	roTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(roTx.Rollback)
-	doms.SetInMemHistoryReads(true)
-	doms.SetDisableInlineTouchKey(true)
+	db, _, doms := dualCalculatorTest(t)
+	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
 	activationTime := uint64(10)
-	cc := &commitmentCalculator{
-		doms:              doms,
-		db:                db,
-		roTx:              roTx,
-		chainConfig:       &chain.Config{BinaryTrieTime: &activationTime},
-		hexStopWindow:     2,
-		finalizedBlockNum: 10,
-	}
+	cc.chainConfig.BinaryTrieTime = &activationTime
+	cc.hexStopWindow = 2
+	cc.finalizedBlockNum = 10
 	address := common.Address{0x42}
-	reader := &asOfStateReader{sd: doms, roTx: roTx, commitmentDomain: kv.CommitmentDomain}
 	var roots [4][]byte
 	cc.recordBlockTarget(commitTarget{blockNum: 9, blockTime: activationTime - 1})
 	for blockNum := uint64(10); blockNum <= 13; blockNum++ {
 		cc.recordBlockTarget(commitTarget{blockNum: blockNum, blockTime: activationTime})
-		account := accounts.Account{Nonce: blockNum, Balance: *uint256.NewInt(blockNum), CodeHash: accounts.EmptyCodeHash}
-		accountBytes := accounts.SerialiseV3(&account)
-		previous, _, err := doms.GetLatest(kv.AccountsDomain, tx, address[:])
-		require.NoError(t, err)
-		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, address[:], accountBytes, blockNum, previous))
-		updates := commitment.NewUpdates(commitment.ModeUpdate, t.TempDir(), commitment.KeyToHexNibbleHash)
-		updates.TouchPlainKey(string(address[:]), accountBytes, updates.TouchAccount)
-		feed := dualHexFeed(address[:], commitment.Update{Flags: commitment.BalanceUpdate | commitment.NonceUpdate | commitment.CodeUpdate, Nonce: blockNum})
-		result, err := cc.computeDualFromUpdatesWithRole(t.Context(), commitTarget{blockNum: blockNum, lastTxNum: blockNum, blockTime: activationTime}, updates, reader,
-			doms.GetCommitmentCtxForDomain(kv.CommitmentDomain), doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain), feed, nil)
-		updates.Close()
-		require.NoError(t, err)
+		changes := nonceBAL(address, blockNum)
+		changes[0].BalanceChanges = []*types.BalanceChange{{Index: 0, Value: *uint256.NewInt(blockNum)}}
+		result := foldTestBAL(t, cc, commitTarget{blockNum: blockNum, lastTxNum: blockNum, blockTime: activationTime}, changes)
+		var err error
 		require.NotEmpty(t, result.canonicalRoot)
 		roots[blockNum-10], err = doms.GetCommitmentCtxForDomain(kv.CommitmentDomain).Trie().RootHash()
 		require.NoError(t, err)

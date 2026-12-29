@@ -24,37 +24,33 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
-type registeredTrie struct {
+type CommitmentTrie struct {
 	*Trie
 	workers int
 	stats   commitment.PBinCodeStats
 }
 
-func init() {
-	commitment.NewCommitmentBinTrie = newRegisteredTrie
+func NewCommitmentTrie(tmpdir string, cfg commitment.TrieConfig) (commitment.Trie, *commitment.Updates) {
+	return &CommitmentTrie{Trie: NewTrie(nil), workers: cfg.PBinWorkersOrDefault()}, commitment.NewUpdates(commitment.ModeDirect, tmpdir, commitment.KeyToHexNibbleHash)
 }
 
-func newRegisteredTrie(tmpdir string, cfg commitment.TrieConfig) (commitment.Trie, *commitment.Updates) {
-	return &registeredTrie{Trie: NewTrie(nil), workers: cfg.PBinWorkersOrDefault()}, commitment.NewUpdates(commitment.ModeDirect, tmpdir, commitment.KeyToHexNibbleHash)
-}
-
-func (t *registeredTrie) RootHash() ([]byte, error) {
+func (t *CommitmentTrie) RootHash() ([]byte, error) {
 	hash, err := t.Trie.RootHash()
 	if err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), hash[:]...), nil
+	return hash[:], nil
 }
 
-func (t *registeredTrie) SetTraceWriter(io.Writer) {}
+func (t *CommitmentTrie) SetTraceWriter(io.Writer) {}
 
-func (t *registeredTrie) Variant() commitment.TrieVariant { return commitment.VariantBinPatriciaTrie }
+func (t *CommitmentTrie) Variant() commitment.TrieVariant { return commitment.VariantBinPatriciaTrie }
 
-func (t *registeredTrie) Process(context.Context, *commitment.Updates, string, func(*commitment.CommitProgress), commitment.WarmupConfig) ([]byte, error) {
+func (t *CommitmentTrie) Process(context.Context, *commitment.Updates, string, func(*commitment.CommitProgress), commitment.WarmupConfig) ([]byte, error) {
 	return nil, errors.New("pbin: binary rows require a PBinFeed")
 }
 
-func (t *registeredTrie) ProcessPBinFeed(ctx context.Context, feed *commitment.PBinFeed, onProgress func(*commitment.CommitProgress)) ([]byte, error) {
+func (t *CommitmentTrie) ProcessPBinFeed(ctx context.Context, feed *commitment.PBinFeed, onProgress func(*commitment.CommitProgress)) ([]byte, error) {
 	ops, err := TranslateFeed(feed)
 	if err != nil {
 		return nil, err
@@ -63,7 +59,7 @@ func (t *registeredTrie) ProcessPBinFeed(ctx context.Context, feed *commitment.P
 	return t.ProcessPBinOps(ctx, ops, onProgress)
 }
 
-func (t *registeredTrie) ProcessPBinOps(ctx context.Context, ops []Op, onProgress func(*commitment.CommitProgress)) ([]byte, error) {
+func (t *CommitmentTrie) ProcessPBinOps(ctx context.Context, ops []Op, onProgress func(*commitment.CommitProgress)) ([]byte, error) {
 	hash, err := t.Trie.ProcessParallelContext(ctx, ops, t.workers)
 	if err != nil {
 		return nil, err
@@ -71,7 +67,7 @@ func (t *registeredTrie) ProcessPBinOps(ctx context.Context, ops []Op, onProgres
 	if onProgress != nil {
 		onProgress(&commitment.CommitProgress{KeyIndex: uint64(len(ops)), UpdateCount: uint64(len(ops))})
 	}
-	return append([]byte(nil), hash[:]...), nil
+	return hash[:], nil
 }
 
-func (t *registeredTrie) CodeStats() commitment.PBinCodeStats { return t.stats }
+func (t *CommitmentTrie) CodeStats() commitment.PBinCodeStats { return t.stats }

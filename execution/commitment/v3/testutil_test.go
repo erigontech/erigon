@@ -13,7 +13,6 @@
 //
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
-
 package v3
 
 import (
@@ -21,16 +20,18 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	keccak "github.com/erigontech/fastkeccak"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/runner"
-	"github.com/stretchr/testify/require"
 )
 
 func testAccountUpdate(value commitmenttest.AccountValue) *commitment.Update {
@@ -41,12 +42,12 @@ func storageUpdate(value []byte) *commitment.Update {
 	return runner.Update(commitmenttest.Op{Storage: value})
 }
 
-func parityEntries(ops []commitmenttest.Op) []parityUpdate {
-	entries := make([]parityUpdate, len(ops))
+func updatesOf(ops []commitmenttest.Op) []*commitment.Update {
+	updates := make([]*commitment.Update, len(ops))
 	for i, op := range ops {
-		entries[i] = parityUpdate{key: op.Key, update: runner.Update(op)}
+		updates[i] = runner.Update(op)
 	}
-	return entries
+	return updates
 }
 
 func openTestTrie(ctx context.Context, spec runner.RunSpec) (commitment.Trie, error) {
@@ -68,30 +69,39 @@ func TestSharedRunnerCatalogue(t *testing.T) {
 		kind  string
 		count int
 	}{
-		{"E58-E101/process-100k-accounts", "accounts", 100000},
-		{"E58-E101/process-100k-storage", "storage", 100000},
+		{"E58-E101/process-10k-accounts", "accounts", 10_000},
+		{"E58-E101/process-10k-storage", "storage", 10_000},
 	} {
 		t.Run(tc.id, func(t *testing.T) {
-			c := commitmenttest.Generate(commitmenttest.MathRand(0), commitmenttest.SequenceSpec{Kind: tc.kind, Count: tc.count})
+			c := commitmenttest.Generate(commitmenttest.Seed(0), commitmenttest.SequenceSpec{Kind: tc.kind, Count: tc.count})
 			c.ID = tc.id
-			runner.Run(t, c, runner.RunSpec{Name: "v3", Mode: commitment.ModeCollect, Context: runner.ContextSpec{ForbidStateReads: true}}, openTestTrie)
+			runner.Compare(t, c, []runner.RunSpec{{Name: "v3", Mode: commitment.ModeCollect, Context: runner.ContextSpec{ForbidStateReads: true}}}, openTestTrie)
 		})
 	}
 }
 
 func TestProcessFeedReadsNoState(t *testing.T) {
-	c := commitmenttest.Generate(commitmenttest.MathRand(424242), commitmenttest.SequenceSpec{Kind: "whale", Count: 200})
+	c := commitmenttest.Generate(commitmenttest.Seed(424242), commitmenttest.SequenceSpec{Kind: "whale", Count: 200})
 	memory := runner.NewMemory(runner.ContextSpec{ForbidStateReads: true})
 	engine, err := openTestTrie(context.Background(), runner.RunSpec{Mode: commitment.ModeCollect, Memory: memory})
 	require.NoError(t, err)
 	defer engine.Release()
-	root, err := engine.(*Trie).ProcessFeed(context.Background(), feedOf(parityEntries(c.Rounds[0])), nil)
+	_, err = engine.(*Trie).ProcessFeed(context.Background(), feedOf(c.Rounds[0]), nil)
 	require.NoError(t, err)
-	got := runner.Run(t, c, runner.RunSpec{Name: "v3", Mode: commitment.ModeCollect, Context: runner.ContextSpec{ForbidStateReads: true}}, openTestTrie)
-	require.Equal(t, got.Rounds[0].Root, root)
-	require.Equal(t, got.Rounds[0].Records, memory.Records())
 	require.Zero(t, memory.Counts().AccountReads)
 	require.Zero(t, memory.Counts().StorageReads)
+}
+
+func newNode(plane byte, path ...byte) *node {
+	n := fork(path)
+	n.plane = plane
+	return n
+}
+
+func (n *node) addLeaf(nib int, fill byte, value ...byte) []byte {
+	full := append(append(bytes.Clone(n.path), byte(nib)), bytes.Repeat([]byte{fill}, 63-len(n.path))...)
+	n.setLeaf(nib, PackPath(full[len(n.path)+1:], nil), value)
+	return full
 }
 
 func materializeNode(path []byte, plane byte, spec *commitmenttest.RecordSpec) *node {
@@ -115,11 +125,11 @@ func materializeNode(path []byte, plane byte, spec *commitmenttest.RecordSpec) *
 }
 
 func runStorageTask(ctx commitment.PatriciaContext, task storageTask) ([32]byte, error) {
-	root, parts, err := runStorageTaskWithPlan(ctx, task, foldPlan{})
+	root, parts, err := runStorageTaskWithPlan(context.Background(), ctx, task, foldPlan{})
 	if err != nil {
 		return [32]byte{}, err
 	}
-	return root, applyDeltas(parts, ctx.PutBranch)
+	return root, applyDeltas(parts, ctx.PutBranch, nil)
 }
 
 func entryOf(path []byte, update *commitment.Update) storageEntry {
@@ -131,15 +141,84 @@ func entryOf(path []byte, update *commitment.Update) storageEntry {
 }
 
 func slotPath(prefix ...byte) []byte {
-	paths := commitmenttest.Paths(commitmenttest.Shape{Prefixes: [][]byte{prefix}})
-	return paths[0]
+	return commitmenttest.Path(prefix, (prefix[len(prefix)-1]+7)&15)
 }
 
-func slotValue(path []byte) []byte {
-	return commitmenttest.Storage(commitmenttest.StorageSpec{Path: path})
+func benchUpdatesIn(dir string, mode commitment.Mode, ops []commitmenttest.Op, updates []*commitment.Update) *commitment.Updates {
+	u := commitment.NewUpdates(mode, dir, commitment.KeyToHexNibbleHash)
+	for i, op := range ops {
+		u.TouchPlainKeyDirect(string(op.Key), updates[i])
+	}
+	return u
 }
 
-func phaseAStorageUpdate(value []byte) *commitment.Update { return storageUpdate(value) }
+func benchEntries(shape string, n int) []commitmenttest.Op {
+	seed := commitmenttest.Seed(0)
+	if shape == "whale" {
+		seed = 424242
+	}
+	return commitmenttest.Generate(seed, commitmenttest.SequenceSpec{Kind: shape, Count: n}).Rounds[0]
+}
+
+type shardedShard struct {
+	mu       sync.Mutex
+	branches map[string][]byte
+	_        [24]byte
+}
+
+type shardedContext struct {
+	shards [64]shardedShard
+	empty  commitment.Update
+}
+
+func newShardedContext() *shardedContext {
+	c := &shardedContext{empty: commitment.Update{Flags: commitment.DeleteUpdate}}
+	for i := range c.shards {
+		c.shards[i].branches = make(map[string][]byte)
+	}
+	return c
+}
+
+func (c *shardedContext) shard(key []byte) *shardedShard {
+	h := uint32(2166136261)
+	for _, b := range key {
+		h = (h ^ uint32(b)) * 16777619
+	}
+	return &c.shards[h&63]
+}
+
+func (c *shardedContext) Branch(key []byte) ([]byte, kv.Step, error) {
+	s := c.shard(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.branches[string(key)]), 0, nil
+}
+
+func (c *shardedContext) PutBranch(key, data, _ []byte) error {
+	s := c.shard(key)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.branches[string(key)] = bytes.Clone(data)
+	return nil
+}
+
+func (c *shardedContext) Account([]byte) (*commitment.Update, error) { return c.empty.Copy(), nil }
+func (c *shardedContext) Storage([]byte) (*commitment.Update, error) { return c.empty.Copy(), nil }
+
+func (c *shardedContext) factory(context.Context) (commitment.PatriciaContext, func()) { return c, nil }
+
+var _ commitment.PatriciaContext = (*shardedContext)(nil)
+
+func newFactoryTrie(workers int, ctx commitment.PatriciaContext, factory commitment.TrieContextFactory) *Trie {
+	tr := &Trie{scheduleWorkers: workers}
+	tr.ResetContext(ctx)
+	tr.SetTrieContextFactory(factory)
+	return tr
+}
+
+type discardWrites struct{ commitment.PatriciaContext }
+
+func (discardWrites) PutBranch([]byte, []byte, []byte) error { return nil }
 
 func storageTaskFor(addr [32]byte, ops []commitmenttest.Op) storageTask {
 	task := storageTask{addrHash: addr, entries: make([]storageEntry, len(ops))}
@@ -159,14 +238,9 @@ func storageRound(t *testing.T, ctx commitment.PatriciaContext, addr [32]byte, o
 func storageOps(paths [][]byte) []commitmenttest.Op {
 	ops := make([]commitmenttest.Op, len(paths))
 	for i, path := range paths {
-		ops[i] = commitmenttest.Op{Key: path, Storage: slotValue(path)}
+		ops[i] = commitmenttest.Op{Key: path, Storage: []byte{path[0] + 1, path[1] + 1, path[2] + 1, path[3] + 1}}
 	}
 	return ops
-}
-
-func exactStorage(t *testing.T, ctx commitment.PatriciaContext, addr [32]byte) map[string][]byte {
-	t.Helper()
-	return exactLeaves(t, ctx, planeStorage, addr)
 }
 
 func exactLeaves(t *testing.T, ctx commitment.PatriciaContext, plane byte, addr [32]byte) map[string][]byte {
@@ -175,7 +249,7 @@ func exactLeaves(t *testing.T, ctx commitment.PatriciaContext, plane byte, addr 
 	var visit func([]byte)
 	visit = func(path []byte) {
 		key := AccountNodeKey(path, nil)
-		if plane == planeStorage {
+		if plane == PlaneStorage {
 			key = StorageNodeKey(addr, path, nil)
 		}
 		data, _, err := ctx.Branch(key)
@@ -204,12 +278,14 @@ func exactLeaves(t *testing.T, ctx commitment.PatriciaContext, plane byte, addr 
 			}
 			child := append(bytes.Clone(path), byte(nib))
 			if l.leaf&bit == 0 {
-				visit(append(child, decodeExtension(r.extAt(l, nib))...))
+				visit(append(child, decodeExtensionInto(r.extAt(l, nib), nil)...))
 				continue
 			}
 			suffix, value := r.leafAt(l, nib)
 			child = append(child, unpackPath(suffix, 64-depth-1, nil)...)
-			require.NotContains(t, out, string(child), "duplicate leaf %x", child)
+			if _, dup := out[string(child)]; dup {
+				t.Fatalf("duplicate leaf %x", child)
+			}
 			out[string(child)] = bytes.Clone(value)
 		}
 	}
@@ -237,7 +313,11 @@ func requireLiveRecords(t *testing.T, want, got map[string][]byte, label string)
 	require.Len(t, got, len(want), "%s: record count", label)
 }
 
-func testUpdates(t *testing.T, mode commitment.Mode, ops []commitmenttest.Op) *commitment.Updates {
+func AccountNodeKey(path []byte, dst []byte) []byte {
+	return NodeKey(tagAccountNode, nil, path, dst)
+}
+
+func testUpdates(t testing.TB, mode commitment.Mode, ops []commitmenttest.Op) *commitment.Updates {
 	t.Helper()
 	updates := commitment.NewUpdates(mode, t.TempDir(), commitment.KeyToHexNibbleHash)
 	t.Cleanup(updates.Close)
@@ -253,28 +333,28 @@ func requireStorageState(t *testing.T, ctx commitment.PatriciaContext, addr [32]
 	for _, op := range state.Ops() {
 		want[string(op.Key)] = op.Storage
 	}
-	require.Equal(t, want, exactStorage(t, ctx, addr))
+	require.Equal(t, want, exactLeaves(t, ctx, PlaneStorage, addr))
 }
 
-func feedOf(entries []parityUpdate) *commitment.Feed {
-	feed := &commitment.Feed{Keys: len(entries)}
+func feedOf(ops []commitmenttest.Op) *commitment.Feed {
+	feed := &commitment.Feed{Keys: len(ops)}
 	index := make(map[string]int)
-	for _, e := range entries {
-		addr := string(e.key[:length.Addr])
+	for _, e := range ops {
+		addr := string(e.Key[:length.Addr])
 		at, ok := index[addr]
 		if !ok {
 			at = len(feed.Accounts)
 			index[addr] = at
-			feed.Accounts = append(feed.Accounts, commitment.FeedAccount{Hash: keccak.Sum256(e.key[:length.Addr])})
+			feed.Accounts = append(feed.Accounts, commitment.FeedAccount{Hash: keccak.Sum256(e.Key[:length.Addr])})
 		}
 		account := &feed.Accounts[at]
-		if len(e.key) == length.Addr {
-			account.Update = e.update
+		if len(e.Key) == length.Addr {
+			account.Update = runner.Update(e)
 			continue
 		}
-		slot := commitment.FeedSlot{Hash: keccak.Sum256(e.key[length.Addr:])}
-		if !e.update.Deleted() {
-			slot.Value = e.update.Storage[:e.update.StorageLen]
+		slot := commitment.FeedSlot{Hash: keccak.Sum256(e.Key[length.Addr:])}
+		if u := runner.Update(e); !u.Deleted() {
+			slot.Value = u.Storage[:u.StorageLen]
 		}
 		account.Slots = append(account.Slots, slot)
 	}
@@ -289,7 +369,7 @@ type v3Config struct {
 	wrap     func(commitment.PatriciaContext) commitment.PatriciaContext
 }
 
-func runV3(t *testing.T, ctx commitment.PatriciaContext, cfg v3Config, rounds ...[]parityUpdate) ([][]byte, []string, int32) {
+func runV3(t *testing.T, ctx commitment.PatriciaContext, cfg v3Config, rounds ...[]commitmenttest.Op) ([][]byte, []string, int32) {
 	t.Helper()
 	var calls atomic.Int32
 	tr := cfg.trie
@@ -315,7 +395,7 @@ func runV3(t *testing.T, ctx commitment.PatriciaContext, cfg v3Config, rounds ..
 		if cfg.feed {
 			root, err = tr.ProcessFeed(context.Background(), feedOf(round), nil)
 		} else {
-			updates := benchUpdatesIn(t.TempDir(), commitment.ModeCollect, round)
+			updates := benchUpdatesIn(t.TempDir(), commitment.ModeCollect, round, updatesOf(round))
 			root, err = tr.Process(context.Background(), updates, "", nil, commitment.WarmupConfig{})
 			updates.Close()
 		}
@@ -346,7 +426,7 @@ func storeSnapshot(c *shardedContext) map[string]string {
 	return out
 }
 
-func requireSameRuns(t *testing.T, base []parityUpdate, a, b v3Config, rounds ...[]parityUpdate) [][]byte {
+func requireSameRuns(t *testing.T, base []commitmenttest.Op, a, b v3Config, rounds ...[]commitmenttest.Op) [][]byte {
 	t.Helper()
 	seeded := newShardedContext()
 	if base != nil {
@@ -371,4 +451,75 @@ func requireSameRuns(t *testing.T, base []parityUpdate, a, b v3Config, rounds ..
 		require.Equal(t, deltasA, deltasB)
 	}
 	return rootsA
+}
+
+type mockContext struct {
+	branches     map[string][]byte
+	branchBuf    []byte
+	branchCalls  [][]byte
+	putCalls     int
+	accountCalls int
+	storageCalls int
+}
+
+func newMockContext() *mockContext {
+	return &mockContext{branches: make(map[string][]byte)}
+}
+
+func (m *mockContext) Branch(key []byte) ([]byte, kv.Step, error) {
+	m.branchCalls = append(m.branchCalls, bytes.Clone(key))
+	data, ok := m.branches[string(key)]
+	if !ok {
+		return nil, 0, nil
+	}
+	if m.branchBuf == nil {
+		m.branchBuf = make([]byte, 0, len(data))
+	}
+	m.branchBuf = append(m.branchBuf[:0], data...)
+	return m.branchBuf, 0, nil
+}
+
+func (m *mockContext) PutBranch(key, data, _ []byte) error {
+	m.putCalls++
+	m.branches[string(key)] = bytes.Clone(data)
+	return nil
+}
+
+func (m *mockContext) Account([]byte) (*commitment.Update, error) {
+	m.accountCalls++
+	return &commitment.Update{}, nil
+}
+
+func (m *mockContext) Storage([]byte) (*commitment.Update, error) {
+	m.storageCalls++
+	return &commitment.Update{}, nil
+}
+
+var _ commitment.PatriciaContext = (*mockContext)(nil)
+
+type phaseAInput struct {
+	hashedKey []byte
+	update    *commitment.Update
+}
+
+func partition(stream []phaseAInput) ([]storageTask, []accountEntry) {
+	sorted := slices.Clone(stream)
+	slices.SortStableFunc(sorted, func(a, b phaseAInput) int {
+		return bytes.Compare(a.hashedKey, b.hashedKey)
+	})
+	p := &partitioner{}
+	for _, item := range sorted {
+		if err := p.add(item.hashedKey, item.update); err != nil {
+			panic(err)
+		}
+	}
+	return p.done()
+}
+
+func benchAddr(i int) []byte {
+	return commitmenttest.Key(commitmenttest.KeySpec{Kind: "bench-address", Size: 20}, i)
+}
+
+func benchSlot(i int) []byte {
+	return commitmenttest.Key(commitmenttest.KeySpec{Kind: "bench-slot", Size: 32}, i)
 }

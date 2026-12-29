@@ -17,12 +17,19 @@
 package state
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
+	"github.com/c2h5oh/datasize"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func (a *Aggregator) StepAlignedEnd(stepSize uint64) (end, stoppedEnd uint64, err error) {
@@ -34,18 +41,74 @@ func (a *Aggregator) StepAlignedEnd(stepSize uint64) (end, stoppedEnd uint64, er
 			return 0, 0, fmt.Errorf("%s domain is frozen, its files cannot be merged", d)
 		}
 	}
+	dirty := a.DebugBeginDirtyFilesRo()
+	defer dirty.Close()
 	at := a.BeginFilesRo()
 	defer at.Close()
-	return at.stepAlignedEnd(stepSize, a.stoppedCommitmentDomains())
-}
-
-func (a *Aggregator) stoppedCommitmentDomains() (stopped []kv.Domain) {
-	for _, d := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		if a.CommitmentDomainStopped(d) {
-			stopped = append(stopped, d)
+	check := func(name string, files []*FilesItem, visible visibleFiles, accessors statecfg.Accessors) error {
+		srcs := make([]*FilesItem, 0, len(visible))
+		for _, f := range visible {
+			srcs = append(srcs, f.src)
+		}
+		for _, item := range files {
+			if item.canDelete.Load() || checkForVisibility(item, accessors, false) {
+				continue
+			}
+			if !slices.ContainsFunc(srcs, item.isProperSubsetOf) && !coveredByVisibleFiles(item, srcs, accessors) {
+				return fmt.Errorf("%s snapshot [%d,%d) is not indexed; build or repair its accessors before rebasing", name, item.startTxNum, item.endTxNum)
+			}
+		}
+		return nil
+	}
+	for i, d := range dirty.domain {
+		if d == nil {
+			continue
+		}
+		dt := at.d[i]
+		if err := check(d.d.FilenameBase, d.files, dt.files, d.d.Accessors); err != nil {
+			return 0, 0, err
+		}
+		if err := check(d.d.FilenameBase+" history", d.history.files, dt.ht.files, d.history.h.Accessors); err != nil {
+			return 0, 0, err
+		}
+		if err := check(d.d.FilenameBase+" history index", d.history.ii.files, dt.ht.iit.files, d.history.ii.ii.Accessors); err != nil {
+			return 0, 0, err
 		}
 	}
-	return stopped
+	for i, ii := range dirty.ii {
+		if ii != nil {
+			if err := check(ii.ii.FilenameBase, ii.files, at.iis[i].files, ii.ii.Accessors); err != nil {
+				return 0, 0, err
+			}
+		}
+	}
+	// a gap cuts every visible list, and a rebase deletes the files past the cut
+	visibleEnd := uint64(math.MaxUint64)
+	lowest := func(files []*FilesItem, visible visibleFiles) {
+		if len(files) > 0 {
+			visibleEnd = min(visibleEnd, visible.EndTxNum())
+		}
+	}
+	for i, d := range dirty.domain {
+		if d == nil || a.CommitmentDomainStopped(kv.Domain(i)) {
+			continue
+		}
+		lowest(d.files, at.d[i].files)
+		lowest(d.history.files, at.d[i].ht.files)
+		lowest(d.history.ii.files, at.d[i].ht.iit.files)
+	}
+	for i, ii := range dirty.ii {
+		if ii != nil {
+			lowest(ii.files, at.iis[i].files)
+		}
+	}
+	a.dirtyFilesLock.Lock()
+	filesEnd := a.dirtyFilesEndTxNumMinimax()
+	a.dirtyFilesLock.Unlock()
+	if visibleEnd < filesEnd {
+		return 0, 0, fmt.Errorf("files are not readable past txNum %d, a gap before their end %d: a rebase would delete them; repair the files first", visibleEnd, filesEnd)
+	}
+	return at.stepAlignedEnd(stepSize)
 }
 
 func (a *Aggregator) StepAlignedNames() (names []string) {
@@ -63,21 +126,17 @@ func (a *Aggregator) StepAlignedNames() (names []string) {
 }
 
 func (a *Aggregator) AlignFilesToStepSize(ctx context.Context, stepSize uint64) (end, stoppedEnd uint64, err error) {
-	stopped := a.stoppedCommitmentDomains()
 	end, stoppedEnd, err = a.StepAlignedEnd(stepSize)
 	if err != nil {
 		return 0, 0, err
 	}
-	for _, d := range stopped {
-		a.stoppedCommitment[d].Store(false)
+	a.PresetOfflineMerge()
+	if a.CommitmentDomainStopped(kv.CommitmentBinDomain) {
+		a.stoppedCommitment[kv.CommitmentBinDomain].Store(false)
+		defer a.StopCommitmentDomain(kv.CommitmentBinDomain)
 	}
-	defer func() {
-		for _, d := range stopped {
-			a.StopCommitmentDomain(d)
-		}
-	}()
 	for {
-		merged, err := a.mergeStepAligned(ctx, stepSize, end, stoppedEnd, stopped)
+		merged, err := a.mergeStepAligned(ctx, stepSize, end, stoppedEnd)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -87,34 +146,61 @@ func (a *Aggregator) AlignFilesToStepSize(ctx context.Context, stepSize uint64) 
 	}
 }
 
-func (a *Aggregator) mergeStepAligned(ctx context.Context, stepSize, end, stoppedEnd uint64, stopped []kv.Domain) (bool, error) {
+func (a *Aggregator) mergeStepAligned(ctx context.Context, stepSize, end, stoppedEnd uint64) (bool, error) {
 	at := a.BeginFilesRo()
-	defer at.Close()
-	r, err := at.stepAlignedMergeRanges(stepSize, end, stoppedEnd, stopped)
+	merges, err := at.stepAlignedMerges(stepSize, end, stoppedEnd)
+	at.Close()
 	if err != nil {
 		return false, err
 	}
-	if !r.any() {
+	if len(merges) == 0 {
 		a.cleanAfterMerge(nil)
 		return false, nil
 	}
-	outs, err := at.filesInRange(r)
-	if err != nil {
-		return false, err
+	slices.SortStableFunc(merges, func(x, y stepAlignedMerge) int { return cmp.Compare(y.size, x.size) })
+	var input int64
+	for _, m := range merges {
+		input += m.size
 	}
-	in, err := at.mergeFiles(ctx, outs, r)
-	if err != nil {
-		in.Close()
-		return false, err
+	compressWorkers := max(1, a.d[kv.AccountsDomain].CompressCfg.Workers)
+	limit := max(1, estimate.CompressSnapshot.WorkersByRAMOnly()/(compressWorkers*max(1, a.workers.getMerge())))
+	a.logger.Info("[snapshots] step alignment", "merges", len(merges), "input", datasize.ByteSize(input).HR(), "concurrent", limit, "compress_workers", compressWorkers)
+	var g errgroup.Group
+	g.SetLimit(limit)
+	for _, m := range merges {
+		g.Go(func() error {
+			in, mergeErr := a.mergeStepAlignedRange(ctx, m)
+			if mergeErr != nil {
+				return mergeErr
+			}
+			a.integrateMergedDirtyFiles(in)
+			return nil
+		})
 	}
-	a.integrateMergedDirtyFiles(in)
-	return true, nil
+	err = g.Wait()
+	return err == nil, err
 }
 
-func (at *AggregatorRoTx) stepAlignedFileLists(stopped []kv.Domain, ofStopped bool) []visibleFiles {
+func (a *Aggregator) mergeStepAlignedRange(ctx context.Context, m stepAlignedMerge) (*MergeResult, error) {
+	start := time.Now()
+	at := a.BeginFilesRo()
+	defer at.Close()
+	outs, err := at.filesInRange(m.r)
+	if err != nil {
+		return nil, err
+	}
+	in, err := at.mergeFiles(ctx, outs, m.r)
+	if err != nil {
+		return in, err
+	}
+	a.logger.Info("[snapshots] step alignment merged", "files", m.r.String(), "size", datasize.ByteSize(m.size).HR(), "took", time.Since(start))
+	return in, nil
+}
+
+func (at *AggregatorRoTx) stepAlignedFileLists(ofStopped bool) []visibleFiles {
 	var lists []visibleFiles
 	for id, d := range at.d {
-		if d == nil || !d.d.Enabled || slices.Contains(stopped, kv.Domain(id)) != ofStopped {
+		if d == nil || !d.d.Enabled || at.CommitmentDomainStopped(kv.Domain(id)) != ofStopped {
 			continue
 		}
 		lists = append(lists, d.files, d.ht.files, d.ht.iit.files)
@@ -131,20 +217,20 @@ func (at *AggregatorRoTx) stepAlignedFileLists(stopped []kv.Domain, ofStopped bo
 	return lists
 }
 
-func (at *AggregatorRoTx) stepAlignedEnd(stepSize uint64, stopped []kv.Domain) (end, stoppedEnd uint64, err error) {
-	if end, err = stepAlignedListsEnd(at.stepAlignedFileLists(stopped, false), stepSize, math.MaxUint64); err != nil {
+func (at *AggregatorRoTx) stepAlignedEnd(stepSize uint64) (end, stoppedEnd uint64, err error) {
+	if end, err = stepAlignedListsEnd(at.stepAlignedFileLists(false), stepSize, math.MaxUint64); err != nil {
 		return 0, 0, err
 	}
-	if com := at.d[kv.CommitmentDomain]; com != nil && com.d.Enabled && slices.ContainsFunc(com.files, func(file visibleFile) bool {
+	if com := at.d[kv.CommitmentDomain]; com != nil && com.d.Enabled && (at.a.trieVariant != TrieVariantBin || slices.ContainsFunc(com.files, func(file visibleFile) bool {
 		return file.endTxNum <= end && CommitmentBranchReferenced(file.Version(), at.StepSize(), file.startTxNum, file.endTxNum)
-	}) {
+	})) {
 		for _, d := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain} {
 			if dt := at.d[d]; dt != nil && dt.d.Enabled && !slices.Equal(fileRangesUpTo(dt.files, end), fileRangesUpTo(com.files, end)) {
 				return 0, 0, fmt.Errorf("%s and commitment files differ below txNum %d", d, end)
 			}
 		}
 	}
-	stoppedLists := at.stepAlignedFileLists(stopped, true)
+	stoppedLists := at.stepAlignedFileLists(true)
 	if !slices.ContainsFunc(stoppedLists, func(files visibleFiles) bool { return len(files) > 0 }) {
 		return end, end, nil
 	}
@@ -202,7 +288,7 @@ func fileRangesUpTo(files visibleFiles, end uint64) (ranges [][2]uint64) {
 	return ranges
 }
 
-func stepAlignedMergeRange(files visibleFiles, stepSize, end uint64) MergeRange {
+func stepAlignedMergeRanges(files visibleFiles, stepSize, end uint64) (ranges []MergeRange) {
 	var from uint64
 	n := 0
 	for _, f := range files {
@@ -215,45 +301,85 @@ func stepAlignedMergeRange(files visibleFiles, stepSize, end uint64) MergeRange 
 		n++
 		if f.endTxNum%stepSize == 0 {
 			if n > 1 {
-				return MergeRange{needMerge: true, from: from, to: f.endTxNum}
+				ranges = append(ranges, MergeRange{needMerge: true, from: from, to: f.endTxNum})
 			}
 			n = 0
 		}
 	}
-	return MergeRange{}
+	return ranges
 }
 
-func (at *AggregatorRoTx) stepAlignedMergeRanges(stepSize, end, stoppedEnd uint64, stopped []kv.Domain) (*Ranges, error) {
-	r := &Ranges{}
+func filesSizeIn(files visibleFiles, mr MergeRange) (size int64) {
+	for _, f := range files {
+		if mr.from <= f.startTxNum && f.endTxNum <= mr.to {
+			size += f.src.decompressor.Size()
+		}
+	}
+	return size
+}
+
+type stepAlignedMerge struct {
+	size int64
+	r    *Ranges
+}
+
+func (at *AggregatorRoTx) stepAlignedMerges(stepSize, end, stoppedEnd uint64) ([]stepAlignedMerge, error) {
+	var merges []stepAlignedMerge
+	add := func(size int64, set func(r *Ranges)) {
+		r := &Ranges{}
+		for id, d := range at.d {
+			if d != nil {
+				r.domain[id] = DomainRanges{name: d.name, aggStep: d.stepSize}
+			}
+		}
+		set(r)
+		merges = append(merges, stepAlignedMerge{size: size, r: r})
+	}
+	coupled := make(map[[2]uint64]int)
 	for id, d := range at.d {
 		if d == nil || !d.d.Enabled {
 			continue
 		}
 		domainEnd := end
-		if slices.Contains(stopped, kv.Domain(id)) {
+		if kv.Domain(id) == kv.CommitmentBinDomain {
 			domainEnd = stoppedEnd
 		}
-		r.domain[id] = DomainRanges{name: d.name, aggStep: d.stepSize, values: stepAlignedMergeRange(d.files, stepSize, domainEnd)}
-		if r.domain[id].values.needMerge {
-			continue
+		for _, mr := range stepAlignedMergeRanges(d.files, stepSize, domainEnd) {
+			size, set := filesSizeIn(d.files, mr), func(r *Ranges) { r.domain[id].values = mr }
+			if !slices.Contains([]kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CommitmentDomain}, kv.Domain(id)) {
+				add(size, set)
+				continue
+			}
+			key := [2]uint64{mr.from, mr.to}
+			if i, ok := coupled[key]; ok {
+				set(merges[i].r)
+				merges[i].size += size
+				continue
+			}
+			coupled[key] = len(merges)
+			add(size, set)
 		}
-		history := stepAlignedMergeRange(d.ht.files, stepSize, domainEnd)
-		index := stepAlignedMergeRange(d.ht.iit.files, stepSize, domainEnd)
-		if history.needMerge && !(index.needMerge && history.Equal(&index)) {
-			return nil, fmt.Errorf("%s history merge %d-%d has no index merge over the same range", d.name, history.from, history.to)
+		history := stepAlignedMergeRanges(d.ht.files, stepSize, domainEnd)
+		for _, index := range stepAlignedMergeRanges(d.ht.iit.files, stepSize, domainEnd) {
+			hr := HistoryRanges{index: index}
+			if i := slices.IndexFunc(history, func(h MergeRange) bool { return h.Equal(&index) }); i >= 0 {
+				hr.history = index
+				history = slices.Delete(history, i, i+1)
+			}
+			add(filesSizeIn(d.ht.files, index)+filesSizeIn(d.ht.iit.files, index), func(r *Ranges) { r.domain[id].history = hr })
 		}
-		r.domain[id].history = HistoryRanges{history: history, index: index}
-	}
-	if r.anyDomainValues() {
-		return r, nil
+		if len(history) > 0 {
+			return nil, fmt.Errorf("%s history merge %d-%d has no index merge over the same range", d.name, history[0].from, history[0].to)
+		}
 	}
 	for id, ii := range at.iis {
 		if ii == nil || !ii.ii.Enabled {
 			continue
 		}
-		mr := stepAlignedMergeRange(ii.files, stepSize, end)
-		mr.name = ii.name.String()
-		r.invertedIndex[id] = &mr
+		for _, mr := range stepAlignedMergeRanges(ii.files, stepSize, end) {
+			mr.name = ii.name.String()
+			add(filesSizeIn(ii.files, mr), func(r *Ranges) { r.invertedIndex[id] = &mr })
+		}
 	}
-	return r, nil
+	return merges, nil
 }

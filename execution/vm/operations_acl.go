@@ -57,7 +57,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			stateCreate = 0
 		}
 
-		ibs := evm.IntraBlockState()
+		ts := evm.TransactionState()
 		cached := -1
 		if callContext.slots.on {
 			cached = callContext.lookupSlot(evm)
@@ -69,9 +69,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			slot = callContext.slots.key[cached]
 		} else {
 			slot = callContext.peekStorageKey(evm)
-			slotPresent = ibs.SlotKnownWarm(callContext.Address(), slot)
+			slotPresent = ts.SlotKnownWarm(callContext.Address(), slot)
 			if !slotPresent {
-				_, slotPresent = ibs.SlotInAccessList(callContext.Address(), slot)
+				_, slotPresent = ts.SlotInAccessList(callContext.Address(), slot)
 			}
 		}
 		if !slotPresent {
@@ -81,7 +81,7 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			return mdgas.MdGasCost{}, ErrOutOfGas
 		}
 		if !slotPresent {
-			ibs.AddSlotToAccessList(callContext.Address(), slot)
+			ts.AddSlotToAccessList(callContext.Address(), slot)
 		}
 		var value uint256.Int
 		value.Set(callContext.Stack.back(1))
@@ -90,9 +90,9 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 			current = callContext.slots.val[cached]
 		} else {
 			word := *callContext.Stack.peek()
-			current, _ = ibs.GetState(callContext.Address(), slot)
+			current, _ = ts.GetState(callContext.Address(), slot)
 			if callContext.slots.on {
-				stamp, _ := ibs.ReadStamp()
+				stamp, _ := ts.ReadStamp()
 				callContext.slots.put(stamp, word, slot, current)
 			}
 		}
@@ -100,31 +100,40 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 		if current.Eq(&value) { // noop (1)
 			return mdgas.MdGasCost{Execution: access}, nil
 		}
-		original, _ := evm.IntraBlockState().GetCommittedState(callContext.Address(), slot)
+		original, _ := evm.TransactionState().GetCommittedState(callContext.Address(), slot)
 		if original.Eq(&current) {
 			if original.IsZero() { // create slot (2.1.1)
+				if evm.FrameContext != nil {
+					// EIP-8141 attributes later refills to the frame that paid for the slot.
+					// The journal restores ownership if the subsequent gas charge fails.
+					// https://eips.ethereum.org/EIPS/eip-8141#state-gas-attribution-and-refills
+					evm.FrameContext.RecordStorageCharge(callContext.Address(), slot)
+				}
 				return mdgas.MdGasCost{Execution: access + writeCreate, State: int64(stateCreate)}, nil
 			}
 			if value.IsZero() { // delete slot (2.1.2b)
-				evm.IntraBlockState().AddRefund(clearRefund)
+				evm.TransactionState().AddRefund(clearRefund)
 			}
 			return mdgas.MdGasCost{Execution: access + writeExisting}, nil // write existing slot (2.1.2)
 		}
 		if !original.IsZero() {
 			if current.IsZero() { // recreate slot (2.2.1.1)
-				if err := evm.IntraBlockState().SubRefund(clearRefund); err != nil {
+				if err := evm.TransactionState().SubRefund(clearRefund); err != nil {
 					return mdgas.MdGasCost{}, err
 				}
 			} else if value.IsZero() { // delete slot (2.2.1.2)
-				evm.IntraBlockState().AddRefund(clearRefund)
+				evm.TransactionState().AddRefund(clearRefund)
 			}
 		}
 		if original.Eq(&value) {
 			if original.IsZero() { // reset to original inexistent slot (2.2.2.1)
-				evm.IntraBlockState().AddRefund(writeCreate)
+				evm.TransactionState().AddRefund(writeCreate)
+				if evm.FrameContext != nil {
+					evm.FrameContext.RefillStorageGas(callContext.Address(), slot, stateCreate)
+				}
 				return mdgas.MdGasCost{Execution: access, State: -int64(stateCreate)}, nil
 			} else { // reset to original existing slot (2.2.2.2)
-				evm.IntraBlockState().AddRefund(writeExisting)
+				evm.TransactionState().AddRefund(writeExisting)
 			}
 		}
 		return mdgas.MdGasCost{Execution: access}, nil // dirty update (2.2)
@@ -143,10 +152,10 @@ func gasSLoadEIP2929(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, m
 		return mdgas.MdGasCost{Execution: params.WarmStorageReadCostEIP2929}, nil
 	}
 	addr, slot := callContext.Address(), callContext.peekStorageKey(evm)
-	if evm.IntraBlockState().SlotKnownWarm(addr, slot) {
+	if evm.TransactionState().SlotKnownWarm(addr, slot) {
 		return mdgas.MdGasCost{Execution: params.WarmStorageReadCostEIP2929}, nil
 	}
-	if _, slotMod := evm.IntraBlockState().AddSlotToAccessList(addr, slot); slotMod {
+	if _, slotMod := evm.TransactionState().AddSlotToAccessList(addr, slot); slotMod {
 		return mdgas.MdGasCost{Execution: coldStorageAccessCost(evm.chainRules)}, nil
 	}
 	return mdgas.MdGasCost{Execution: params.WarmStorageReadCostEIP2929}, nil
@@ -165,7 +174,7 @@ func gasExtCodeCopyEIP2929(evm *EVM, callContext *CallContext, scopeGas mdgas.Md
 	}
 	addr := callContext.peekAddress(evm)
 	// Check slot presence in the access list
-	if evm.IntraBlockState().AddAddressToAccessList(addr) {
+	if evm.TransactionState().AddAddressToAccessList(addr) {
 		var overflow bool
 		// We charge (cold-warm), since 'warm' is already charged as constantGas
 		if gas.Execution, overflow = math.SafeAdd(gas.Execution, coldAccountAccessCost(evm.chainRules)-params.WarmStorageReadCostEIP2929); overflow {
@@ -186,7 +195,7 @@ func gasExtCodeCopyEIP2929(evm *EVM, callContext *CallContext, scopeGas mdgas.Md
 func gasEip2929AccountCheck(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
 	addr := callContext.peekAddress(evm)
 	// If the caller cannot afford the cost, this change will be rolled back
-	if evm.IntraBlockState().AddAddressToAccessList(addr) {
+	if evm.TransactionState().AddAddressToAccessList(addr) {
 		// The warm storage read cost is already charged as constantGas
 		return mdgas.MdGasCost{Execution: coldAccountAccessCost(evm.chainRules) - params.WarmStorageReadCostEIP2929}, nil
 	}
@@ -195,18 +204,18 @@ func gasEip2929AccountCheck(evm *EVM, callContext *CallContext, scopeGas mdgas.M
 
 func makeCallVariantGasCallEIP2929(oldCalculator gasFunc) gasFunc {
 	return func(evm *EVM, callContext *CallContext, scopeGas mdgas.MdGas, memorySize uint64) (mdgas.MdGasCost, error) {
-		addr := evm.internAddress(callContext.Stack.back(1))
+		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
 		// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
 		// the cost to charge for cold access, if any, is Cold - Warm
 		coldCost := params.ColdAccountAccessCostEIP2929 - params.WarmStorageReadCostEIP2929
-		warmAccess := evm.IntraBlockState().AddressInAccessList(addr)
+		warmAccess := evm.TransactionState().AddressInAccessList(addr)
 		if !warmAccess {
 			// Charge the remaining difference here already, to correctly calculate available
 			// gas for call
 			if scopeGas.Execution < coldCost {
 				return mdgas.MdGasCost{}, ErrOutOfGas
 			}
-			evm.IntraBlockState().AddAddressToAccessList(addr)
+			evm.TransactionState().AddAddressToAccessList(addr)
 			scopeGas.Execution -= coldCost
 		}
 
@@ -267,26 +276,26 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
 			return mdgas.MdGasCost{}, ErrWriteProtection
 		}
 		// If the caller cannot afford the cost, this change will be rolled back
-		if !evm.IntraBlockState().AddressInAccessList(address) {
+		if !evm.TransactionState().AddressInAccessList(address) {
 			gas.Execution = coldAccountAccessCost(evm.chainRules)
 			if scopeGas.Execution < gas.Execution {
 				return mdgas.MdGasCost{}, ErrOutOfGas
 			}
-			evm.IntraBlockState().AddAddressToAccessList(address)
+			evm.TransactionState().AddAddressToAccessList(address)
 		}
 
 		// if empty and transfers value
-		empty, err := evm.IntraBlockState().Empty(address)
+		empty, err := evm.TransactionState().Empty(address)
 		if err != nil {
 			return mdgas.MdGasCost{}, err
 		}
-		balance, err := evm.IntraBlockState().GetBalance(callContext.Address())
+		balance, err := evm.TransactionState().GetBalance(callContext.Address())
 		if err != nil {
 			return mdgas.MdGasCost{}, err
 		}
 		// Per EIP-7928, SELFDESTRUCT is a state access on the beneficiary
 		// independently of any value transfer, so record it unconditionally.
-		evm.IntraBlockState().MarkAddressAccess(address, false)
+		evm.TransactionState().MarkAddressAccess(address, false)
 		if empty && !balance.IsZero() {
 			if evm.chainRules.IsAmsterdam {
 				gas.Execution += accountWriteCost(evm.chainRules)
@@ -300,12 +309,12 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
 		// SelfDestructPath read, which under parallel execution races another
 		// tx's SELFDESTRUCT of the same contract for no observable effect.
 		if refundsEnabled {
-			hasSelfdestructed, err := evm.IntraBlockState().HasSelfdestructed(callContext.Address())
+			hasSelfdestructed, err := evm.TransactionState().HasSelfdestructed(callContext.Address())
 			if err != nil {
 				return mdgas.MdGasCost{}, err
 			}
 			if !hasSelfdestructed {
-				evm.IntraBlockState().AddRefund(params.SelfdestructRefundGas)
+				evm.TransactionState().AddRefund(params.SelfdestructRefundGas)
 			}
 		}
 		return gas, nil
@@ -327,11 +336,15 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		if rejectStaticValueTransfer && evm.readOnly && !callContext.Stack.back(2).IsZero() {
 			return mdgas.MdGasCost{}, ErrWriteProtection
 		}
-		addr := evm.internAddress(callContext.Stack.back(1))
+		addr := evm.intraBlockState.InternAddress(callContext.Stack.back(1))
+		repeat := callContext.callee.addr == addr && evm.intraBlockState.ReusesCallee(addr) && evm.intraBlockState.AddressInAccessList(addr)
+		if !repeat {
+			callContext.callee.addr, callContext.callee.code = accounts.Address{}, accounts.Code{}
+		}
 		coldAccountAccess := coldAccountAccessCost(evm.ChainRules())
 		// Check slot presence in the access list
 		var accessGas uint64
-		if !evm.intraBlockState.AddressInAccessList(addr) {
+		if !repeat && !evm.intraBlockState.AddressInAccessList(addr) {
 			// The WarmStorageReadCostEIP2929 (100) is already deducted in the form of a constant cost, so
 			// the cost to charge for cold access, if any, is Cold - Warm
 			accessGas = coldAccountAccess - params.WarmStorageReadCostEIP2929
@@ -371,16 +384,25 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 		availableGas.Execution -= executionBase
 
 		if statefulBaseGas.State > 0 {
-			var used mdgas.MdGasUsage
-			if !mdgas.Consume(&availableGas, &used, uint64(statefulBaseGas.State), mdgas.StateGas) {
-				return mdgas.MdGasCost{}, ErrOutOfGas
+			if evm.FrameContext != nil {
+				if uint64(statefulBaseGas.State) > evm.FrameContext.StateGasLeft() {
+					return mdgas.MdGasCost{}, ErrOutOfGas
+				}
+			} else {
+				var used mdgas.MdGasUsage
+				if !mdgas.Consume(&availableGas, &used, uint64(statefulBaseGas.State), mdgas.StateGas) {
+					return mdgas.MdGasCost{}, ErrOutOfGas
+				}
 			}
 		}
 
 		// Check if code is a delegation and if so, charge for resolution.
-		dd, ok, err := evm.intraBlockState.GetDelegatedDesignation(addr)
-		if err != nil {
-			return mdgas.MdGasCost{}, err
+		var dd accounts.Address
+		var ok bool
+		if !repeat {
+			if dd, ok, err = evm.CallDelegation(addr); err != nil {
+				return mdgas.MdGasCost{}, err
+			}
 		}
 
 		var delegationGas uint64
@@ -399,6 +421,9 @@ func makeCallVariantGasCallEIP7702(statelessCalculator statelessGasFunc, statefu
 			}
 			availableGas.Execution -= delegationGas
 			evm.intraBlockState.AddAddressToAccessList(dd)
+		}
+		if !ok && !callContext.callee.off && (repeat || evm.intraBlockState.ReusesCallee(addr)) {
+			callContext.callee.addr = addr
 		}
 
 		// 63/64ths rule with the reduced gas (after base + state + delegation).

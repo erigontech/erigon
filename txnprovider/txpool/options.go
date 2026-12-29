@@ -19,16 +19,10 @@ package txpool
 import (
 	"sync"
 
-	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 type Option func(*options)
-
-func WithFeeCalculator(f FeeCalculator) Option {
-	return func(o *options) {
-		o.feeCalculator = f
-	}
-}
 
 func WithPoolDBInitializer(init poolDBInitializer) Option {
 	return func(o *options) {
@@ -48,11 +42,17 @@ func WithP2PSenderWg(wg *sync.WaitGroup) Option {
 	}
 }
 
+func WithSenderCache(senders *types.SenderCache) Option {
+	return func(o *options) {
+		o.senderCache = senders
+	}
+}
+
 type options struct {
-	feeCalculator     FeeCalculator
 	poolDBInitializer poolDBInitializer
 	p2pSenderWg       *sync.WaitGroup
 	p2pFetcherWg      *sync.WaitGroup
+	senderCache       *types.SenderCache
 }
 
 func applyOpts(opts ...Option) options {
@@ -65,5 +65,4 @@ func applyOpts(opts ...Option) options {
 
 var defaultOptions = options{
 	poolDBInitializer: defaultPoolDBInitializer,
-	feeCalculator:     misc.Eip1559FeeCalculator,
 }

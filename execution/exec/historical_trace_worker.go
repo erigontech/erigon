@@ -18,7 +18,6 @@ package exec
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -37,12 +36,9 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/protocol/aa"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/tracing"
-	"github.com/erigontech/erigon/execution/tracing/calltracer"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -55,7 +51,6 @@ type HistoricalTraceWorker struct {
 	out      *ResultsQueue
 
 	stateReader *state.HistoryReaderV3
-	ibs         *state.IntraBlockState
 	evm         *vm.EVM
 
 	chainTx     kv.TemporalTx
@@ -68,8 +63,6 @@ type HistoricalTraceWorker struct {
 	execArgs *ExecArgs
 
 	taskGasPool *protocol.GasPool
-
-	vmCfg *vm.Config
 }
 
 type TraceConsumer interface {
@@ -105,10 +98,8 @@ func NewHistoricalTraceWorker(
 		stateReader: state.NewHistoryReaderV3(nil, 0),
 
 		taskGasPool: new(protocol.GasPool),
-		vmCfg:       &vm.Config{},
 	}
-	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, *ie.vmCfg)
-	ie.ibs = state.New(ie.stateReader)
+	ie.evm = vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, execArgs.ChainConfig, vm.Config{})
 	return ie
 }
 
@@ -121,9 +112,8 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 		}
 	}()
 	defer rw.LogStats()
-	defer rw.ibs.Close()
 	for txTask, ok := rw.in.Next(rw.ctx); ok; txTask, ok = rw.in.Next(rw.ctx) {
-		result := rw.RunTxTask(txTask.(*TxTask))
+		result := rw.RunTxTask(txTask)
 		if err := rw.out.Add(rw.ctx, result); err != nil {
 			return err
 		}
@@ -133,7 +123,7 @@ func (rw *HistoricalTraceWorker) Run() (err error) {
 
 func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result := TxResult{
-		Task: txTask,
+		TxTask: txTask,
 	}
 
 	if rw.background && rw.chainTx == nil {
@@ -148,22 +138,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	result.Err = nil
 	rw.stateReader.SetTxNum(txTask.TxNum)
 	rw.stateWriter = state.NewNoopWriter()
-	rw.vmCfg.Tracer = nil
 
-	rw.ibs.Reset()
-	ibs, cc := rw.ibs, rw.execArgs.ChainConfig
+	ts, cc := state.NewPooled(rw.stateReader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex), rw.execArgs.ChainConfig
+	defer state.ReleasePooled(ts)
+	ts.SetNoConflictDetection()
 
-	ibs.SetTrace(txTask.Trace)
+	ts.SetTrace(txTask.Trace)
 	rw.stateReader.SetTrace(txTask.Trace, "")
 
 	rules := txTask.Rules()
 	header := txTask.Header
-
-	var hooks *tracing.Hooks
-	if tracer := txTask.Tracer; tracer != nil {
-		hooks = tracer.Tracer().Hooks
-		ibs.SetHooks(hooks)
-	}
 
 	var err error
 
@@ -171,64 +155,55 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 	case txTask.TxIndex == -1:
 		if txTask.BlockNumber() == 0 {
 			// Genesis block
-			var genesisIbs *state.IntraBlockState
-			_, genesisIbs, err = genesiswrite.GenesisToBlock(rw.execArgs.Genesis, rw.execArgs.Dirs, rw.logger)
+			var genesisTs *state.TransactionState
+			head, _ := genesiswrite.GenesisWithoutStateToBlock(rw.execArgs.Genesis)
+			genesisTs, _, err = genesiswrite.GenesisState(rw.execArgs.Genesis, head)
 			if err != nil {
-				panic(fmt.Errorf("GenesisToBlock: %w", err))
+				panic(fmt.Errorf("GenesisState: %w", err))
 			}
-			// This state replaces rw.ibs for the genesis task only, so it needs its
-			// own close; rw.ibs stays owned by the worker.
-			defer genesisIbs.Close()
-			ibs = genesisIbs
+			// The genesis task runs on its own state, which owns its close; the
+			// per-run pooled state acquired above is released unused.
+			defer genesisTs.Close()
+			ts = genesisTs
 			// For Genesis, rules should be empty, so that empty accounts can be included
 			rules = &chain.Rules{} //nolint
 			break
 		}
 
+		getHash := protocol.GetHashFnFromChain(header, rw.chain)
 		// Block initialisation
 		// fmt.Printf("txNum=%d, blockNum=%d, initialisation of the block\n", txTask.TxNum, txTask.BlockNum)
-		syscall := func(contract accounts.Address, data []byte, ibs *state.IntraBlockState, header *types.Header, constCall bool) ([]byte, error) {
-			ret, err := protocol.SysCallContract(contract, data, cc, ibs, header, rw.execArgs.Engine, constCall /* constCall */, *rw.vmCfg)
+		syscall := func(contract accounts.Address, data []byte, ts *state.TransactionState, header *types.Header, constCall bool) ([]byte, error) {
+			ret, err := protocol.SysCallContract(contract, data, cc, ts, header, rw.execArgs.Engine, constCall /* constCall */, vm.Config{}, getHash)
 			return ret, err
 		}
-		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ibs, syscall, rw.logger, hooks)
+		result.Err = rw.execArgs.Engine.Initialize(cc, rw.chain, header, ts, syscall, rw.logger, nil)
 		if result.Err == nil {
-			result.Err = ibs.FinalizeTx(rules, noop)
+			result.Err = ts.StateReadError()
+		}
+		if result.Err == nil {
+			ts.EndTransaction()
 		}
 	case txTask.IsBlockEnd():
-		// this is handled by the reducer in process results
+		if txTask.BlockNumber() == 0 {
+			break
+		}
+		result.TraceTos = map[accounts.Address]struct{}{}
+		result.TraceTos[accounts.InternAddress(header.Coinbase)] = struct{}{}
+		for _, uncle := range txTask.Uncles {
+			result.TraceTos[accounts.InternAddress(uncle.Coinbase)] = struct{}{}
+		}
 	default:
-		tracer := calltracer.NewCallTracer(nil)
 		result.Err = func() error {
 			rw.taskGasPool.Reset(txTask.Tx().GetGasLimit(), txTask.Tx().GetBlobGas())
-			rw.vmCfg.Tracer = tracer.Tracer().Hooks
-			ibs.SetTxContext(txTask.BlockNumber(), txTask.TxIndex)
-			txn := txTask.Tx()
-
-			if txTask.Tx().Type() == types.AccountAbstractionTxType {
-				if !cc.AllowAA {
-					return errors.New("account abstraction transactions are not allowed")
-				}
-
-				msg, err := txn.AsMessage(types.Signer{}, nil, nil)
-				if err != nil {
-					return err
-				}
-
-				rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, protocol.NewEVMTxContext(msg), ibs, *rw.vmCfg, rules)
-				result := rw.execAATxn(txTask, tracer)
-				return result.Err
-			}
 
 			msg, err := txTask.TxMessage()
 			if err != nil {
 				return err
 			}
 			txContext := protocol.NewEVMTxContext(msg)
-			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ibs, *rw.vmCfg, rules)
-			if hooks != nil && hooks.OnTxStart != nil {
-				hooks.OnTxStart(rw.evm.GetVMContext(), txn, msg.From())
-			}
+			rw.evm.ResetBetweenBlocks(txTask.EvmBlockContext, txContext, ts, vm.Config{}, rules)
+			rw.evm.RecordTraceAddresses()
 
 			// MA applytx
 			applyRes, err := protocol.ApplyMessage(rw.evm, msg, rw.taskGasPool, true /* refunds */, false /* gasBailout */, rw.execArgs.Engine)
@@ -236,91 +211,16 @@ func (rw *HistoricalTraceWorker) RunTxTask(txTask *TxTask) *TxResult {
 				return err
 			} else {
 				result.ExecutionResult = *applyRes
-				// Update the state with pending changes
-				ibs.SoftFinalise()
+				// End the tx, clearing the journal for the next one.
+				ts.EndTransaction()
 
-				result.Logs = ibs.GetRawLogs(txTask.TxIndex)
-				result.TraceFroms = tracer.Froms()
-				result.TraceTos = tracer.Tos()
+				result.Logs = ts.GetRawLogs(txTask.TxIndex)
+				result.TraceFroms, result.TraceTos = rw.evm.TakeTraceAddresses()
 			}
 			return nil
 		}()
 	}
-	rw.vmCfg.Tracer = nil
 	return &result
-}
-
-func (rw *HistoricalTraceWorker) execAATxn(txTask *TxTask, tracer *calltracer.CallTracer) *TxResult {
-	result := &TxResult{}
-
-	if !txTask.InBatch {
-		// this is the first transaction in an AA transaction batch, run all validation frames, then execute execution frames in its own txtask
-		startIdx := uint64(txTask.TxIndex)
-		endIdx := startIdx + txTask.AAValidationBatchSize
-
-		validationResults := make([]AAValidationResult, txTask.AAValidationBatchSize+1)
-		log.Info("🕵️‍♂️[aa] found AA bundle", "startIdx", startIdx, "endIdx", endIdx)
-
-		var outerErr error
-		for i := startIdx; i <= endIdx; i++ {
-			// check if next n transactions are AA transactions and run validation
-			if txTask.Txs[i].Type() == types.AccountAbstractionTxType {
-				aaTxn, ok := txTask.Txs[i].(*types.AccountAbstractionTransaction)
-				if !ok {
-					outerErr = fmt.Errorf("invalid transaction type, expected AccountAbstractionTx, got %T", txTask.Tx)
-					break
-				}
-
-				paymasterContext, validationGasUsed, err := aa.ValidateAATransaction(aaTxn, rw.ibs, rw.taskGasPool, txTask.Header, rw.evm, rw.execArgs.ChainConfig)
-				if err != nil {
-					outerErr = err
-					break
-				}
-
-				validationResults[i-startIdx] = AAValidationResult{
-					PaymasterContext: paymasterContext,
-					GasUsed:          validationGasUsed,
-				}
-			} else {
-				outerErr = fmt.Errorf("invalid txcount, expected txn %d to be type %d", i, types.AccountAbstractionTxType)
-				break
-			}
-		}
-
-		if outerErr != nil {
-			result.Err = outerErr
-			return result
-		}
-		log.Info("✅[aa] validated AA bundle", "len", endIdx-startIdx+1)
-
-		result.ValidationResults = validationResults
-	}
-
-	if len(result.ValidationResults) == 0 {
-		result.Err = fmt.Errorf("found RIP-7560 but no remaining validation results, txIndex %d", txTask.TxIndex)
-		return result
-	}
-
-	aaTxn := txTask.Tx().(*types.AccountAbstractionTransaction) // type cast checked earlier
-	validationRes := result.ValidationResults[0]
-	result.ValidationResults = result.ValidationResults[1:]
-
-	status, gasUsed, err := aa.ExecuteAATransaction(aaTxn, validationRes.PaymasterContext, validationRes.GasUsed, rw.taskGasPool, rw.evm, txTask.Header, rw.ibs)
-	if err != nil {
-		result.Err = err
-		return result
-	}
-
-	result.ExecutionResult.ReceiptGasUsed = gasUsed
-	result.ExecutionResult.BlockExecutionGasUsed = gasUsed
-	// Update the state with pending changes
-	rw.ibs.SoftFinalise()
-	result.Logs = rw.ibs.GetLogs(txTask.TxIndex, txTask.TxHash(), txTask.BlockNumber(), txTask.BlockHash())
-	result.TraceFroms = tracer.Froms()
-	result.TraceTos = tracer.Tos()
-
-	log.Info("🚀[aa] executed AA bundle transaction", "txIndex", txTask.TxIndex, "status", status)
-	return result
 }
 
 func (rw *HistoricalTraceWorker) ResetTx(chainTx kv.TemporalTx) {
@@ -444,7 +344,7 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 	outputTxNum = outputTxNumIn
 	for rwsIt.Has(outputTxNum) {
 		result := rwsIt.PopNext()
-		txTask := result.Task.(*TxTask)
+		txTask := result.TxTask
 		outputTxNum++
 
 		hooks := result.TracingHooks()
@@ -473,25 +373,35 @@ func (p *historicalResultProcessor) processResults(consumer TraceConsumer, cfg *
 
 		if result.IsBlockEnd() {
 			if result.BlockNumber() > 0 {
+				var stateErr error
 				func() {
 					chainReader := consensuschain.NewReader(cfg.ChainConfig, tx, cfg.BlockReader, logger)
-					// End of block transaction in a block
-					reader := state.NewHistoryReaderV3(tx, outputTxNum)
-					ibs := state.New(reader)
-					defer ibs.Close()
-					ibs.SetTxContext(txTask.BlockNumber(), txTask.TxIndex)
+					// End of block transaction in a block.
+					// Re-execute Finalize on the state before this block-end txNum
+					// (outputTxNum was already advanced past it). AuRa reward
+					// contracts must see post-tx state, not their own prior writes.
+					reader := state.NewHistoryReaderV3(tx, result.Version().TxNum)
+					ts := state.New(reader).WithTxContext(txTask.BlockNumber(), txTask.TxIndex)
+					defer ts.Close()
+					ts.SetNoConflictDetection()
+					getHash := protocol.GetHashFnFromChain(txTask.Header, chainReader)
 					syscall := func(contract accounts.Address, data []byte) ([]byte, error) {
-						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ibs, txTask.Header, txTask.Engine, false /* constCall */, vm.Config{})
+						return protocol.SysCallContract(contract, data, cfg.ChainConfig, ts, txTask.Header, cfg.Engine, false /* constCall */, vm.Config{}, getHash)
 					}
 
-					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ibs, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
+					_, err := cfg.Engine.Finalize(cfg.ChainConfig, types.CopyHeader(txTask.Header), ts, txTask.Uncles, p.blockResult.Receipts, txTask.Withdrawals, chainReader, syscall, true /* skipReceiptsEval */, logger)
+					if stateErr = ts.StateReadError(); stateErr != nil {
+						return
+					}
 					if err != nil {
 						result.Err = err
 						return
 					}
-
-					result.Logs = append(result.Logs, ibs.GetRawLogs(txTask.TxIndex)...)
+					result.Logs = append(result.Logs, ts.GetRawLogs(txTask.TxIndex)...)
 				}()
+				if stateErr != nil {
+					return outputTxNum, false, fmt.Errorf("bn=%d, tn=%d: %w", result.BlockNumber(), result.Version().TxNum, stateErr)
+				}
 			}
 
 			p.blockResult.Complete = true
@@ -620,23 +530,19 @@ func CustomTraceMapReduce(ctx context.Context, fromBlock, toBlock uint64, consum
 			return f(n)
 		}
 		blockContext := protocol.NewEVMBlockContext(header, getHashFn, cfg.Engine, accounts.NilAddress /* author */, chainConfig)
+		bc := &BlockContext{
+			Header:          header,
+			Uncles:          b.Uncles(),
+			Txs:             txs,
+			EvmBlockContext: blockContext,
+			Withdrawals:     b.Withdrawals(),
+			Config:          cfg.ChainConfig,
+			// use history reader instead of state reader to catch up to the tx where we left off
+			HistoryExecution: true,
+		}
 		for txIndex := -1; txIndex <= len(txs); txIndex++ {
 			// Do not oversend, wait for the result heap to go under certain size
-			txTask := &TxTask{
-				Header:          header,
-				Uncles:          b.Uncles(),
-				Txs:             txs,
-				TxNum:           inputTxNum,
-				TxIndex:         txIndex,
-				EvmBlockContext: blockContext,
-				Withdrawals:     b.Withdrawals(),
-				Config:          cfg.ChainConfig,
-				// use history reader instead of state reader to catch up to the tx where we left off
-				HistoryExecution: true,
-				// Trace:            true,
-			}
-
-			in.Add(ctx, txTask)
+			in.Add(ctx, bc.NewTask(inputTxNum, txIndex))
 			inputTxNum++
 		}
 
@@ -690,13 +596,4 @@ func BlkRangeToSteps(ctx context.Context, tx kv.TemporalTx, fromBlock, toBlock u
 
 	stepSize := tx.Debug().StepSize()
 	return float64(fromTxNum) / float64(stepSize), float64(toTxNum) / float64(stepSize), nil
-}
-
-func BlkRangeToStepsOnDB(ctx context.Context, db kv.TemporalRoDB, fromBlock, toBlock uint64, txNumsReader rawdbv3.TxNumsReader) (float64, float64, error) {
-	tx, err := db.BeginTemporalRo(ctx)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback()
-	return BlkRangeToSteps(ctx, tx, fromBlock, toBlock, txNumsReader)
 }

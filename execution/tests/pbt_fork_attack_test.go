@@ -27,15 +27,12 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -58,26 +55,11 @@ type pbtForkChain struct {
 }
 
 func newPBTForkChain(t *testing.T, options ...execmoduletester.Option) *pbtForkChain {
-	return newPBTForkChainWithAlloc(t, nil, options...)
+	return newPBTForkChainWithAlloc(t, nil, true, options...)
 }
 
-func newPBTForkChainWithAlloc(t *testing.T, extra types.GenesisAlloc, options ...execmoduletester.Option) *pbtForkChain {
-	commitmentflags.Restore(t)
-	previousExec3Parallel := dbg.Exec3Parallel
-	previousBatchCommitments := dbg.BatchCommitments
-	t.Cleanup(func() {
-		dbg.Exec3Parallel = previousExec3Parallel
-		dbg.BatchCommitments = previousBatchCommitments
-	})
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	dbg.Exec3Parallel = true
-	dbg.BatchCommitments = false
-
+func newPBTForkChainWithAlloc(t *testing.T, extra types.GenesisAlloc, useBAL bool, options ...execmoduletester.Option) *pbtForkChain {
+	setPBTTestMode(t, true, useBAL)
 	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
 	require.NoError(t, err)
 	amsterdamTime := uint64(0)
@@ -108,10 +90,7 @@ func newPBTForkChainWithAlloc(t *testing.T, extra types.GenesisAlloc, options ..
 		execmoduletester.WithGenesisSpec(c.genesis),
 		execmoduletester.WithKey(key),
 		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-		execmoduletester.WithExperimentalBAL(),
 	}, options...)...)
-	seedDualGenesis(t, c.m, c.genesis)
-	require.NoError(t, c.m.ExecModule.ResetCurrentContext(t.Context()))
 	c.api = jsonrpc.NewPrivateDebugAPI(
 		jsonrpc.NewBaseApi(nil, c.m.StateCache, c.m.BlockReader, c.m.Engine, &rpccfg.BaseApiConfig{Dirs: c.m.Dirs}),
 		c.m.DB, nil, &rpccfg.DebugApiConfig{},
@@ -121,10 +100,9 @@ func newPBTForkChainWithAlloc(t *testing.T, extra types.GenesisAlloc, options ..
 
 func (c *pbtForkChain) generate(parent *types.Block, n int, base byte, firstBlockOffset int64) *blockgen.ChainPack {
 	signer := types.LatestSignerForChainID(c.config.ChainID)
-	pack, err := c.m.GenerateChainFrom(parent, n, func(i int, b *blockgen.BlockGen) {
-		if i == 0 && firstBlockOffset != 0 {
-			b.OffsetTime(firstBlockOffset)
-		}
+	offsets := make([]int64, n)
+	offsets[0] = firstBlockOffset
+	pack, err := c.m.GenerateChainWithTimeOffsets(parent, offsets, func(i int, b *blockgen.BlockGen) {
 		value := uint64(base) + uint64(i) + 1
 		data := common.BigToHash(new(big.Int).SetUint64(value))
 		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(c.from), c.contract,
@@ -141,6 +119,7 @@ func (c *pbtForkChain) roots(pack *blockgen.ChainPack, nonce, total uint64) []pb
 	for i, block := range pack.Blocks {
 		require.Len(c.t, pack.Receipts[i], 1)
 		require.Equal(c.t, uint64(1), pack.Receipts[i][0].Status)
+		require.Greater(c.t, pack.Receipts[i][0].GasUsed, uint64(21_000))
 		value := block.Transactions()[0].GetValue().Uint64()
 		nonce++
 		total += value
@@ -161,9 +140,15 @@ func (c *pbtForkChain) roots(pack *blockgen.ChainPack, nonce, total uint64) []pb
 		builderAccount.Storage = nil
 		alloc[builderExit] = builderAccount
 		roots[i] = pbtRootsFromAllocation(c.t, c.config, alloc, pbtForkActivationTime)
-		require.Equal(c.t, roots[i].hex, block.Root(), "generated hex root at block %d", block.NumberU64())
+		if i > 0 {
+			require.NotEqual(c.t, roots[i-1], roots[i])
+		}
+		want := roots[i].hex
+		if c.config.IsBinaryTrie(block.Time()) {
+			want = roots[i].bin
+		}
+		require.Equal(c.t, want, block.Root(), "generated root at block %d", block.NumberU64())
 	}
-	setPBTRoots(pack, roots, c.config)
 	return roots
 }
 

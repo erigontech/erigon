@@ -340,6 +340,11 @@ func (a *ApiHandler) preparePayloadLoopWith(
 	failureLog := rate.Sometimes{Interval: time.Minute}
 	pendingLog := rate.Sometimes{Interval: time.Minute}
 	var scratch payloadPreparationScratch
+	// After the PTC deadline the next quarter-slot tick can come after the state-work cutoff, so a
+	// skip in that window retries sooner until an outcome settles or the cutoff passes.
+	// postPTCTarget is the target slot of a current-slot Gloas head with no settled outcome since.
+	postPTCRetry := slotDuration / 48
+	var postPTCTarget uint64
 	immediate := true
 	for {
 		if immediate {
@@ -349,10 +354,16 @@ func (a *ApiHandler) preparePayloadLoopWith(
 			default:
 			}
 		} else {
+			var retry <-chan time.Time
+			if postPTCTarget != 0 && postPTCTarget == a.ethClock.GetCurrentSlot()+1 &&
+				time.Until(a.ethClock.GetSlotTime(postPTCTarget)) > minimumLead+postPTCRetry {
+				retry = time.After(postPTCRetry)
+			}
 			select {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+			case <-retry:
 			}
 		}
 		immediate = false
@@ -451,6 +462,7 @@ func (a *ApiHandler) preparePayloadLoopWith(
 			// older selected head has already crossed its payload-decision boundary.
 			if selectedSlot == currentSlot &&
 				selectedVersion.AfterOrEqual(clparams.GloasVersion) {
+				postPTCTarget = targetSlot
 				if delay := gloasPayloadDecisionDelay(
 					time.Now(),
 					currentSlotStart,
@@ -488,11 +500,13 @@ func (a *ApiHandler) preparePayloadLoopWith(
 		}
 		if current == lastSettled {
 			payloadPreparationOutcomes.WithLabelValues("unchanged").Inc()
+			postPTCTarget = 0
 			continue
 		}
 		if gloasPathRequiresForkChoiceUpdate(current.gloasPath) {
 			observePreparationOutcome(errGloasPathNeedsForkChoice)
 			lastSettled = current
+			postPTCTarget = 0
 			scratch.release()
 			continue
 		}
@@ -504,6 +518,7 @@ func (a *ApiHandler) preparePayloadLoopWith(
 		observePreparationOutcome(err)
 		if isSettledPreparationOutcome(err) {
 			lastSettled = outcome
+			postPTCTarget = 0
 			scratch.release()
 		}
 		if err != nil && !isExpectedPreparationSkip(err) {
@@ -644,9 +659,9 @@ func isSettledPreparationOutcome(err error) bool {
 		errors.Is(err, errGloasPathNeedsForkChoice)
 }
 
-// A direct builder start cannot change the EL head, so these paths must wait for production's FCU.
+// A proposer-specific FULL-to-EMPTY decision must wait for production's FCU.
 func gloasPathRequiresForkChoiceUpdate(path gloasPayloadPath) bool {
-	return path == gloasPayloadPathFull || path == gloasPayloadPathReorgToEmpty
+	return path == gloasPayloadPathReorgToEmpty
 }
 
 // preparePayloadForWithScratch returns the inputs actually used, keeping sampled values for
@@ -674,7 +689,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 		key.headRoot = root
 		// Beyond the proposer lookahead the index has to be reshuffled from the seed, which is far
 		// too costly to repeat every tick on a large validator set.
-		if a.proposerLookupTooFarAhead(headState, targetSlot) {
+		if a.proposerLookupTooFarAhead(headState.Slot(), targetSlot) {
 			return errHeadTooFarBack
 		}
 
@@ -746,7 +761,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	if gloasPathRequiresForkChoiceUpdate(payloadSource.gloasPath) {
 		return key, errGloasPathNeedsForkChoice
 	}
-	withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, payloadSource)
+	withdrawalsState, err := parentPayloadAppliedState(baseState, payloadSource)
 	if err != nil {
 		return key, fmt.Errorf("prepare payload: derive withdrawals state: %w", err)
 	}
@@ -758,7 +773,7 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	attrs := a.payloadBuildAttributes(
 		baseState, baseBlockRoot, targetSlot, feeRecipient, withdrawals, &slotNumber, targetGasLimit, stateVersion,
 	)
-	payloadID, err := a.startPayloadBuildForPreparation(ctx, targetSlot, baseBlockRoot, payloadSource.head, attrs)
+	payloadID, err := a.startPayloadBuildForPreparation(ctx, targetSlot, baseBlockRoot, payloadSource.head, payloadSource.gloasPath, attrs)
 	if err != nil {
 		return key, err
 	}
@@ -768,6 +783,9 @@ func (a *ApiHandler) preparePayloadForWithScratch(
 	selectedRoot, _, selected := a.syncedData.SelectedHead()
 	if !selected || selectedRoot != baseBlockRoot {
 		return key, errPreparationHeadChanged
+	}
+	if err := a.checkPreparationParent(baseBlockRoot, targetSlot, payloadSource.gloasPath); err != nil {
+		return key, err
 	}
 
 	a.preparedPayload.set(targetSlot, payloadID, baseBlockRoot, time.Now())
@@ -787,9 +805,9 @@ func (a *ApiHandler) registeredProposer(beaconState *state.CachingBeaconState, t
 	return proposerIndex, feeRecipient, nil
 }
 
-func (a *ApiHandler) proposerLookupTooFarAhead(beaconState *state.CachingBeaconState, targetSlot uint64) bool {
+func (a *ApiHandler) proposerLookupTooFarAhead(headSlot, targetSlot uint64) bool {
 	slotsPerEpoch := a.beaconChainCfg.SlotsPerEpoch
-	return targetSlot/slotsPerEpoch > beaconState.Slot()/slotsPerEpoch+a.beaconChainCfg.MinSeedLookahead
+	return targetSlot/slotsPerEpoch > headSlot/slotsPerEpoch+a.beaconChainCfg.MinSeedLookahead
 }
 
 func (a *ApiHandler) precheckPreparationInputs(key preparationKey) (preparationKey, error) {
@@ -797,7 +815,7 @@ func (a *ApiHandler) precheckPreparationInputs(key preparationKey) (preparationK
 		if root != key.headRoot {
 			return errPreparationHeadChanged
 		}
-		if a.proposerLookupTooFarAhead(headState, key.targetSlot) {
+		if a.proposerLookupTooFarAhead(headState.Slot(), key.targetSlot) {
 			return errHeadTooFarBack
 		}
 		// Before Fulu, finding the proposer may require an epoch transition, so the sampled
@@ -830,6 +848,7 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 	targetSlot uint64,
 	baseBlockRoot common.Hash,
 	head common.Hash,
+	path gloasPayloadPath,
 	attrs *engine_types.PayloadAttributes,
 ) ([]byte, error) {
 	payloadBuilder, ok := a.engine.(execution_client.PayloadBuilder)
@@ -844,6 +863,9 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 		selectedRoot, selectedSlot, selected := a.syncedData.SelectedHead()
 		if !selected || selectedRoot != baseBlockRoot {
 			return nil, errPreparationHeadChanged
+		}
+		if err := a.checkPreparationParent(baseBlockRoot, targetSlot, path); err != nil {
+			return nil, err
 		}
 		payloadID, err := a.startPayloadBuildAttempt(ctx, payloadBuilder, preparationSlot, selectedSlot, head, attrs)
 		if err == nil {
@@ -861,6 +883,20 @@ func (a *ApiHandler) startPayloadBuildForPreparation(
 			return nil, context.Cause(ctx)
 		}
 	}
+}
+
+func (a *ApiHandler) checkPreparationParent(root common.Hash, targetSlot uint64, path gloasPayloadPath) error {
+	if path == gloasPayloadPathPreFork {
+		return nil
+	}
+	currentPath, err := a.resolveGloasPayloadPath(root, targetSlot)
+	if err != nil {
+		return err
+	}
+	if currentPath != path {
+		return errGloasPayloadPending
+	}
+	return nil
 }
 
 func (a *ApiHandler) startPayloadBuildAttempt(
@@ -925,7 +961,10 @@ type executionPayloadSource struct {
 	fallbackCause           error
 }
 
-func withdrawalsStateForExecutionPayloadSource(
+// parentPayloadAppliedState returns the state that the parent's execution payload has been applied
+// to: the base state for a pre-Gloas parent, whose payload is already part of it; a copy of the base
+// state with the FULL parent payload applied; or nil for a non-FULL Gloas parent.
+func parentPayloadAppliedState(
 	baseState *state.CachingBeaconState,
 	payloadSource executionPayloadSource,
 ) (*state.CachingBeaconState, error) {
@@ -937,8 +976,8 @@ func withdrawalsStateForExecutionPayloadSource(
 	if payloadSource.parentExecutionRequests == nil {
 		return nil, nil
 	}
-	// Applying a FULL parent mutates Gloas withdrawal state. Other production inputs must keep
-	// reading the unmodified base state.
+	// Block processing applies the FULL parent itself, so the produced block is processed on the
+	// unmodified base state.
 	withdrawalsState, err := baseState.Copy()
 	if err != nil {
 		return nil, fmt.Errorf("copy state for FULL parent payload: %w", err)
@@ -1018,6 +1057,9 @@ func (a *ApiHandler) executionPayloadSourceForGloasPath(
 			fallbackCause: err,
 		}
 	}
+	if baseState.Version().IsHezeLineage() && !requests.Version().IsHezeLineage() {
+		requests = requests.ToHeze()
+	}
 	return executionPayloadSource{
 		head:                    parentBid.BlockHash,
 		parentExecutionRequests: requests,
@@ -1048,7 +1090,11 @@ func (a *ApiHandler) resolveGloasPayloadPath(baseBlockRoot common.Hash, targetSl
 	if err != nil {
 		return gloasPayloadPathPending, err
 	}
-	return a.gloasPayloadPathForHead(head, targetSlot), nil
+	path := a.gloasPayloadPathForHead(head, targetSlot)
+	if path == gloasPayloadPathFull && !a.forkchoiceStore.IsPayloadVerified(head.Root) {
+		return gloasPayloadPathPending, errGloasPayloadPending
+	}
+	return path, nil
 }
 
 func (a *ApiHandler) gloasPayloadPathForHead(head forkchoice.ForkChoiceNode, targetSlot uint64) gloasPayloadPath {

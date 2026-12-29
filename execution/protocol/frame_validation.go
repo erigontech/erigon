@@ -1,0 +1,439 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package protocol
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"slices"
+	"time"
+
+	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+)
+
+// FrameValidation describes a successful pool simulation at one state snapshot.
+// The execution frames can still fail.
+//
+// Dependencies lists the accounts the pool watches for changes.
+// MaxCost is the amount debited from the payer at payment approval using the
+// simulated fees. The pool reserves the full signed MaxFee, which can be higher.
+type FrameValidation struct {
+	Payer          common.Address
+	MaxCost        uint256.Int
+	PayerBalance   uint256.Int
+	Deadline       uint64
+	Dependencies   []common.Address
+	Signers        []FrameSignerDependency
+	CreationNonces []FrameCreationNonce
+}
+
+// FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
+// including reads that reject the signer. CodeAllowed means the raw code is
+// empty or an EIP-7702 delegation indicator.
+// Canonical means the digest equals the signature hash.
+type FrameSignerDependency struct {
+	Address     common.Address
+	CodeAllowed bool
+	Canonical   bool
+}
+
+// FrameCreationNonce bounds the creator nonce that preserves validation. CREATE
+// uses an exact nonce; CREATE2 can use a range bounded by nonce overflow.
+type FrameCreationNonce struct {
+	Address  common.Address
+	MinNonce uint64
+	MaxNonce uint64
+}
+
+// framePrefix records the result of shape and gas budget checks. Approval and
+// other state-dependent conditions still require simulation.
+type framePrefix struct {
+	paymentFrame    int
+	deploymentFrame int    // -1 when the prefix has no deployment frame
+	deadline        uint64 // meaningful only with an expiry frame; zero is a valid deadline
+}
+
+// frameValidationTracer enforces pool-only restrictions through EVM hooks, so
+// simulation shares the consensus executor without restricting mined transactions.
+type frameValidationTracer struct {
+	FrameValidation
+	framePrefix
+	evm          *vm.EVM
+	err          error
+	dependencies map[common.Address]struct{}
+	creations    map[common.Address]frameCreationTrace
+	recoveryHash common.Hash
+}
+
+type frameCreationTrace struct {
+	count uint64
+	exact bool
+}
+
+const (
+	maxFrameValidationExecutionGas = 100_000
+	maxFrameValidationStateGas     = 500_000
+
+	frameParamExecutionGasUsed = 0x0a
+)
+
+var errFrameValidationPrefix = errors.New("unrecognized frame validation prefix")
+
+var frameExpiryCode = common.FromHex("60083614600a575f5ffd5b5f3560c01c4211601657005b5f5ffd")
+
+// FrameValidationTime estimates the next block's timestamp for pool validation.
+// If the next slot after the head has passed, it uses the current time.
+func FrameValidationTime(config *chain.Config, headTime uint64) uint64 {
+	return max(headTime+config.SecondsPerSlot(), uint64(time.Now().Unix()))
+}
+
+// ValidateFrameTransactionPrefix checks public-pool structure and gas budgets
+// without verifying proofs or accessing state.
+func ValidateFrameTransactionPrefix(tx *types.FrameTransaction) error {
+	_, err := parseFrameValidationPrefix(tx)
+	return err
+}
+
+// ValidateFrameTransaction applies public-mempool policy to the validation prefix,
+// stopping after payment approval and reverting all simulated state changes.
+func ValidateFrameTransaction(evm *vm.EVM, tx *types.FrameTransaction) (*FrameValidation, error) {
+	prefix, err := parseFrameValidationPrefix(tx)
+	if err != nil {
+		return nil, err
+	}
+	msg, err := tx.AsMessage(types.Signer{}, &evm.Context.BaseFee, evm.ChainRules())
+	if err != nil {
+		return nil, err
+	}
+	if prefix.deadline < evm.Context.Time && tx.ExpiryFrame() != nil {
+		return nil, errors.New("expired frame transaction")
+	}
+	validation := &frameValidationTracer{
+		FrameValidation: FrameValidation{Deadline: prefix.deadline},
+		framePrefix:     prefix,
+		evm:             evm,
+	}
+	config, txContext := evm.Config(), evm.TxContext
+	defer evm.ResetBetweenBlocks(evm.Context, txContext, evm.TransactionState(), config, evm.ChainRules())
+	validation.dependencies = map[common.Address]struct{}{tx.SenderAddress: {}}
+	config.Tracer = &tracing.Hooks{
+		OnOpcodeV2:    validation.onOpcode,
+		OnEnterV2:     validation.onEnter,
+		OnAccountRead: validation.onAccountRead,
+	}
+	evm.ResetBetweenBlocks(evm.Context, NewEVMTxContext(msg), evm.TransactionState(), config, evm.ChainRules())
+	st := NewTxnExecutor(evm, msg, NewGasPool(msg.Gas(), tx.GetBlobGas()))
+	if _, err := st.executeFrameTransaction(tx, true, validation); err != nil {
+		return nil, err
+	}
+	validation.Dependencies = make([]common.Address, 0, len(validation.dependencies))
+	validation.Dependencies = slices.AppendSeq(validation.Dependencies, maps.Keys(validation.dependencies))
+	// Simulation has reverted state, so these bounds use the pre-prefix nonce.
+	for address, creation := range validation.creations {
+		nonce, err := evm.TransactionState().GetNonce(accounts.InternAddress(address))
+		if err != nil {
+			return nil, err
+		}
+		// Counting reverted attempts too only narrows the safe CREATE2 range.
+		dependency := FrameCreationNonce{Address: address, MaxNonce: math.MaxUint64 - creation.count}
+		if creation.exact || nonce > dependency.MaxNonce {
+			// A prefix may ignore a failed creation. Preserve its overflow outcome too.
+			dependency.MinNonce, dependency.MaxNonce = nonce, nonce
+		}
+		validation.CreationNonces = append(validation.CreationNonces, dependency)
+	}
+	return &validation.FrameValidation, nil
+}
+
+// parseFrameValidationPrefix recognizes zero or more leading PROOF frames at
+// protocol verifiers, then optional expiry and deployment frames in that order.
+// The sender VERIFY frame comes last and approves both execution and payment.
+// The pool caps the total gas of this prefix and rejects any later VERIFY or PROOF.
+func parseFrameValidationPrefix(tx *types.FrameTransaction) (framePrefix, error) {
+	if len(tx.Frames) == 0 {
+		return framePrefix{}, errFrameValidationPrefix
+	}
+	prefix := framePrefix{deploymentFrame: -1}
+	i := 0
+	for i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameProof {
+		if !types.IsProtocolVerifier(accounts.InternAddress(tx.Frames[i].ResolvedTarget(tx.SenderAddress))) {
+			return framePrefix{}, errFrameValidationPrefix
+		}
+		i++
+	}
+	if i < len(tx.Frames) && tx.Frames[i].IsExpiryVerifier() {
+		f := &tx.Frames[i]
+		if len(f.Data) != 8 || f.Flags != 0 || f.Limits.State != 0 {
+			return framePrefix{}, errFrameValidationPrefix
+		}
+		prefix.deadline = binary.BigEndian.Uint64(f.Data)
+		i++
+	}
+	if i < len(tx.Frames) && tx.Frames[i].Mode == types.FrameDefault && tx.Frames[i].Flags == 0 {
+		prefix.deploymentFrame = i
+		i++
+	}
+	if i >= len(tx.Frames) {
+		return framePrefix{}, errFrameValidationPrefix
+	}
+	verify := &tx.Frames[i]
+	if verify.Mode != types.FrameVerify || verify.Flags != types.FrameApproveBoth ||
+		verify.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
+		return framePrefix{}, errFrameValidationPrefix
+	}
+	prefix.paymentFrame = i
+	var execution, state uint64
+	for j, frame := range tx.Frames {
+		if j > prefix.paymentFrame {
+			if frame.Mode == types.FrameVerify || frame.Mode == types.FrameProof {
+				return framePrefix{}, errFrameValidationPrefix
+			}
+			continue
+		}
+		if frame.Limits.Execution > maxFrameValidationExecutionGas-execution ||
+			frame.Limits.State > maxFrameValidationStateGas-state {
+			return framePrefix{}, errors.New("frame validation exceeds gas limit")
+		}
+		execution += frame.Limits.Execution
+		state += frame.Limits.State
+	}
+	return prefix, nil
+}
+
+func (v *frameValidationTracer) fail(err error) {
+	if v.err == nil {
+		v.err = err
+		v.evm.Cancel()
+	}
+}
+
+// During validation, only the sender may be a delegated target, and only at
+// the top level. The pool tracks both the sender and
+// its wallet because a code change at either address can affect validation.
+func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) {
+	if v.err != nil {
+		return
+	}
+	v.dependencies[address.Value()] = struct{}{}
+	if _, ok := vm.Precompiles(v.evm.ChainRules())[address]; ok {
+		return
+	}
+	code, err := v.evm.TransactionState().GetCode(address)
+	if err != nil {
+		v.fail(err)
+		return
+	}
+	ctx := v.evm.FrameContext
+	mode := ctx.Transaction.Frames[ctx.Index].Mode
+	isSender := address.Value() == ctx.Transaction.SenderAddress
+	allowDelegation := top && isSender
+	allowEmptyCode := isSender || (top && mode == types.FrameVerify)
+	if delegate, ok := types.ParseDelegationForExecution(code, true); ok {
+		if !allowDelegation {
+			v.fail(errors.New("delegated validation target"))
+			return
+		}
+		// A frame at a keyed account loads nothing from its delegate.
+		if !bytes.Equal(code, types.FrameKeyedAccountCode) {
+			v.dependencies[delegate.Value()] = struct{}{}
+		}
+	}
+	if len(code) == 0 && !allowEmptyCode {
+		v.fail(errors.New("validation target has no code"))
+	}
+}
+
+func (v *frameValidationTracer) beforeFrame() error {
+	ctx := v.evm.FrameContext
+	f := &ctx.Transaction.Frames[ctx.Index]
+	target := accounts.InternAddress(f.ResolvedTarget(ctx.Transaction.SenderAddress))
+	if f.Mode == types.FrameProof {
+		return nil
+	}
+	if ctx.Index == v.deploymentFrame {
+		hash, err := v.evm.TransactionState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
+		if err != nil {
+			return err
+		}
+		if !hash.IsEmpty() {
+			return errors.New("deployment frame sender already has code")
+		}
+	}
+	v.checkTarget(target, true)
+	if ctx.Index == v.paymentFrame {
+		// APPROVE debits MaxCost. Reservations need the payer's balance before
+		// that debit so the same transaction is not counted twice.
+		var err error
+		v.PayerBalance, err = v.evm.TransactionState().GetBalance(target)
+		if err != nil {
+			return err
+		}
+	}
+	return v.err
+}
+
+func (v *frameValidationTracer) afterFrame() error {
+	if v.err != nil {
+		return v.err
+	}
+	ctx := v.evm.FrameContext
+	f := &ctx.Transaction.Frames[ctx.Index]
+	missingExecutionApproval := f.Flags&types.FrameApproveExecution != 0 && !ctx.SenderApproved
+	missingPaymentApproval := f.Flags&types.FrameApprovePayment != 0 && ctx.Payer.IsNil()
+	if missingExecutionApproval || missingPaymentApproval {
+		return errors.New("validation frame did not approve its scope")
+	}
+	if ctx.Index == v.deploymentFrame {
+		hash, err := v.evm.TransactionState().GetCodeHash(accounts.InternAddress(ctx.Transaction.SenderAddress))
+		if err != nil {
+			return err
+		}
+		if hash.IsEmpty() {
+			return errors.New("deployment frame did not install sender code")
+		}
+	}
+	v.Payer, v.MaxCost = ctx.Payer.Value(), ctx.MaxCost
+	return nil
+}
+
+func (v *frameValidationTracer) onAccountRead(addr accounts.Address) {
+	ctx := v.evm.FrameContext
+	code, err := v.evm.TransactionState().GetCode(addr)
+	if err != nil {
+		v.fail(err)
+		return
+	}
+	dependency := FrameSignerDependency{
+		Address:     addr.Value(),
+		CodeAllowed: types.EcrecoverCodeAllowed(code),
+		Canonical:   v.recoveryHash == ctx.SigningHash(),
+	}
+	if !slices.Contains(v.Signers, dependency) {
+		v.Signers = append(v.Signers, dependency)
+	}
+}
+
+func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, scope tracing.OpContext, rData []byte, depth int, opErr error) {
+	// Attempting SETSELFDELEGATE disqualifies the validation prefix even if the opcode faults.
+	if v.err != nil || (opErr != nil && vm.OpCode(op) != vm.SETSELFDELEGATE) {
+		return
+	}
+	ctx := v.evm.FrameContext
+	deploying := ctx.Index == v.deploymentFrame
+	// The sender's VERIFY frame may only reach other accounts through a
+	// STATICCALL to a precompile that reads no state.
+	verifying := ctx.Index == v.paymentFrame
+	stack := scope.StackData()
+	banned := false
+	switch vm.OpCode(op) {
+	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
+		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
+		vm.BALANCE, vm.SELFBALANCE,
+		vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
+		banned = true
+	case vm.TIMESTAMP:
+		frame := &ctx.Transaction.Frames[ctx.Index]
+		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)
+	case vm.GAS:
+		code := scope.Code()
+		banned = pc+1 >= uint64(len(code))
+		if !banned {
+			next := vm.OpCode(code[pc+1])
+			banned = next != vm.STATICCALL && (verifying || (next != vm.CALL && next != vm.CALLCODE && next != vm.DELEGATECALL))
+		}
+	case vm.CREATE, vm.CREATE2:
+		banned = !deploying
+		// Helper balances are not allowed dependencies under EIP-8141's pool policy:
+		// https://eips.ethereum.org/EIPS/eip-8141#policy-summary
+		if len(stack) > 0 && !stack[len(stack)-1].IsZero() {
+			v.fail(errors.New("value transfer during frame validation"))
+			return
+		}
+		if !banned {
+			if v.creations == nil {
+				v.creations = make(map[common.Address]frameCreationTrace)
+			}
+			address := scope.Address().Value()
+			creation := v.creations[address]
+			creation.count++
+			creation.exact = creation.exact || vm.OpCode(op) == vm.CREATE
+			v.creations[address] = creation
+		}
+	case vm.SSTORE:
+		banned = !deploying || scope.Address().Value() != ctx.Transaction.SenderAddress
+	case vm.SLOAD:
+		banned = scope.Address().Value() != ctx.Transaction.SenderAddress
+	case vm.EXTCODESIZE, vm.EXTCODEHASH, vm.EXTCODECOPY:
+		banned = verifying
+		if !banned && len(stack) > 0 {
+			address := accounts.InternAddress(common.Address(stack[len(stack)-1].Bytes20()))
+			if vm.OpCode(op) == vm.EXTCODEHASH {
+				// Empty and funded precompiles have different EXTCODEHASH results,
+				// exposing a helper balance forbidden by the pool policy:
+				// https://eips.ethereum.org/EIPS/eip-8141#policy-summary
+				// Proposed clarification: https://github.com/ethereum/EIPs/pull/12596
+				_, banned = vm.Precompiles(v.evm.ChainRules())[address]
+			}
+			v.checkTarget(address, false)
+		}
+	case vm.CALL, vm.CALLCODE, vm.DELEGATECALL, vm.STATICCALL:
+		if len(stack) > 1 {
+			target := accounts.InternAddress(common.Address(stack[len(stack)-2].Bytes20()))
+			banned = verifying && (vm.OpCode(op) != vm.STATICCALL || !v.evm.IsPurePrecompile(target))
+			if !banned {
+				v.checkTarget(target, false)
+			}
+		}
+	case vm.FRAMEPARAM:
+		if verifying && len(stack) > 1 {
+			selector := &stack[len(stack)-2]
+			banned = selector.IsUint64() && selector.Uint64() == frameParamExecutionGasUsed
+		}
+	case vm.APPROVE:
+		if len(stack) >= 3 {
+			banned = !stack[len(stack)-3].IsUint64() || stack[len(stack)-3].Uint64() != uint64(ctx.Transaction.Frames[ctx.Index].Flags)
+		}
+	}
+	if banned {
+		v.fail(fmt.Errorf("opcode %s is not allowed in frame validation", vm.OpCode(op)))
+	}
+}
+
+func (v *frameValidationTracer) onEnter(depth int, typ byte, from, to accounts.Address, precompile bool, input []byte, gas mdgas.MdGas, value uint256.Int, code []byte) {
+	v.recoveryHash = common.Hash{}
+	copy(v.recoveryHash[:], input)
+	ctx := v.evm.FrameContext
+	if typ == byte(vm.CREATE) || typ == byte(vm.CREATE2) {
+		if ctx.Index != v.deploymentFrame || to.Value() != ctx.Transaction.SenderAddress {
+			v.fail(errors.New("validation may only create the sender account"))
+		}
+	} else if !value.IsZero() {
+		v.fail(errors.New("value transfer during frame validation"))
+	}
+}

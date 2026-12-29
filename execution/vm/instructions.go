@@ -20,8 +20,11 @@
 package vm
 
 import (
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 
 	"github.com/c2h5oh/datasize"
@@ -29,7 +32,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -145,27 +147,64 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		} else {
 			exponent.SetAllOne()
 		}
-	default:
-		if base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64 {
-			result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
-			for power != 0 {
-				if power&1 != 0 {
-					result *= factor
-				}
-				factor *= factor
-				power >>= 1
+	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
+		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
+		for power != 0 {
+			if power&1 != 0 {
+				result *= factor
 			}
-			exponent.SetUint64(result)
-		} else {
-			exponent.Exp(base, exponent)
+			factor *= factor
+			power >>= 1
 		}
+		exponent.SetUint64(result)
+	case base[0]&1 == 0 && expEven(exponent, base, exponent):
+	default:
+		exponent.Exp(base, exponent)
 	}
 	return pc, nil, nil
 }
 
+// expEven sets z = b**e mod 2**256 for even b = 2**k * m with odd m, and e >= 2, when the result is zero
+// (k*e >= 256) or a shift (m = 1), and reports whether it did.
+func expEven(z, b, e *uint256.Int) bool {
+	if !e.LtUint64(256) {
+		z.Clear()
+		return true
+	}
+	i := 0
+	for b[i] == 0 {
+		i++
+	}
+	k := uint64(i*64 + bits.TrailingZeros64(b[i]))
+	switch n := k * e.Uint64(); {
+	case n >= 256:
+		z.Clear()
+	case b.BitLen() == int(k)+1:
+		z.SetOne().Lsh(z, uint(n))
+	default:
+		return false
+	}
+	return true
+}
+
 func opSignExtend(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	back, num := scope.Stack.pop1Peek1()
-	num.ExtendSign(num, back)
+	back, x := scope.Stack.pop1Peek1()
+	// uint256.ExtendSign in place: run's case holds the whole body, with no call and no copy of x onto itself.
+	if back.LtUint64(31) {
+		word, shift := back[0]>>3, (back[0]&7)<<3
+		w := x[word&3]
+		sext := uint64(int64(int8(w>>shift))) << shift
+		x[word&3] = sext | w&^(math.MaxUint64<<shift)
+		fill := uint64(int64(sext) >> 63)
+		switch word {
+		case 0:
+			x[1], x[2], x[3] = fill, fill, fill
+		case 1:
+			x[2], x[3] = fill, fill
+		case 2:
+			x[3] = fill
+		}
+	}
 	return pc, nil, nil
 }
 
@@ -322,7 +361,24 @@ func stAddmod(_ uint64, scope *CallContext) string {
 
 func opMulmod(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	x, y, z := scope.Stack.pop2Peek1()
-	z.MulMod(x, y, z)
+	if z[3] == 0 {
+		z.MulMod(x, y, z)
+		return pc, nil, nil
+	}
+	if *z != scope.mulmodModulus {
+		// mulDiv takes the high half of a product modulo 2^256-1: MulMod reduces it with one fold,
+		// and the reciprocal cache keeps the modulus the contract divides by.
+		if z[0]&z[1]&z[2]&z[3] == math.MaxUint64 {
+			z.MulMod(x, y, z)
+			return pc, nil, nil
+		}
+		if x.IsZero() || y.IsZero() {
+			z.Clear()
+			return pc, nil, nil
+		}
+		scope.mulmodModulus, scope.mulmodReciprocal = *z, uint256.Reciprocal(z)
+	}
+	z.MulModWithReciprocal(x, y, z, &scope.mulmodReciprocal)
 	return pc, nil, nil
 }
 
@@ -337,9 +393,18 @@ func stMulmod(_ uint64, scope *CallContext) string {
 func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Lsh in place for a shift within a word, from the top word: run's case holds the body, with no
+		// call and no copy of value onto itself.
+		n := shift[0] & 63
+		value[3] = value[3]<<n | value[2]>>1>>(63-n)
+		value[2] = value[2]<<n | value[1]>>1>>(63-n)
+		value[1] = value[1]<<n | value[0]>>1>>(63-n)
+		value[0] <<= n
+	case shift.LtUint64(256):
 		value.Lsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil
@@ -351,9 +416,17 @@ func opSHL(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 func opSHR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	// Note, second operand is left in the stack; accumulate result into it, and no need to push it afterwards
 	shift, value := scope.Stack.pop1Peek1()
-	if shift.LtUint64(256) {
+	switch {
+	case shift.LtUint64(64):
+		// uint256.Rsh in place for a shift within a word, as in opSHL, from word 0.
+		n := shift[0] & 63
+		value[0] = value[0]>>n | value[1]<<1<<(63-n)
+		value[1] = value[1]>>n | value[2]<<1<<(63-n)
+		value[2] = value[2]>>n | value[3]<<1<<(63-n)
+		value[3] >>= n
+	case shift.LtUint64(256):
 		value.Rsh(value, uint(shift.Uint64()))
-	} else {
+	default:
 		value.Clear()
 	}
 	return pc, nil, nil
@@ -380,11 +453,14 @@ func opSAR(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 
 func opKeccak256(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	offset, size := scope.Stack.pop1Peek1()
-	data := scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
-
-	hash := crypto.Keccak256Hash(data)
-	size.SetBytes(hash[:])
+	keccakWord(size, scope.Memory.GetPtr(offset.Uint64(), size.Uint64()))
 	return pc, nil, nil
+}
+
+// keccakWord sets z to the Keccak-256 hash of data.
+func keccakWord(z *uint256.Int, data []byte) {
+	hash := crypto.Keccak256Hash(data)
+	z.SetBytes32(hash[:])
 }
 
 func (ctx *CallContext) addressWord(index addressWordIndex, address accounts.Address) *uint256.Int {
@@ -409,10 +485,10 @@ func opBalance(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 	address := scope.peekAddress(evm)
 	slot := scope.Stack.peek()
 	// BAL: BALANCE is a real state access per EIP-7928 — mark as non-revertable.
-	evm.IntraBlockState().MarkAddressAccess(address, false)
-	balance, err := evm.IntraBlockState().GetBalance(address)
+	evm.TransactionState().MarkAddressAccess(address, false)
+	balance, err := evm.TransactionState().GetBalance(address)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.Set(&balance)
 	return pc, nil, nil
@@ -440,12 +516,24 @@ func opCallValue(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error
 
 func opCallDataLoad(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	x := scope.Stack.peek()
-	if offset, overflow := x.Uint64WithOverflow(); !overflow {
-		data := getData(scope.input, offset, 32)
-		x.SetBytes(data)
-	} else {
+	offset, overflow := x.Uint64WithOverflow()
+	if overflow {
 		x.Clear()
+		return pc, nil, nil
 	}
+	// Common case: 32 bytes are in range, so skip getData's bounds checks and
+	// RightPadBytes' allocation.
+	if end := offset + 32; end >= offset && end <= uint64(len(scope.input)) {
+		x.SetBytes32(scope.input[offset:end])
+		return pc, nil, nil
+	}
+	// Past the end of calldata the word is all zeros; Clear avoids the 32-byte
+	// allocation RightPadBytes would make on every op.
+	if offset >= uint64(len(scope.input)) {
+		x.Clear()
+		return pc, nil, nil
+	}
+	x.SetBytes(getData(scope.input, offset, 32))
 	return pc, nil, nil
 }
 
@@ -552,10 +640,10 @@ func opExtCodeSize(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	addr := scope.peekAddress(evm)
 	slot := scope.Stack.peek()
 	// BAL: EXTCODESIZE is a real state access per EIP-7928.
-	evm.IntraBlockState().MarkAddressAccess(addr, false)
-	codeSize, err := evm.IntraBlockState().GetCodeSize(addr)
+	evm.TransactionState().MarkAddressAccess(addr, false)
+	codeSize, err := evm.TransactionState().GetCodeSize(addr)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.SetUint64(uint64(codeSize))
 	return pc, nil, nil
@@ -582,25 +670,22 @@ func opExtCodeCopy(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	stack.drop() // consume addr
 	memOffset, codeOffset, length := stack.pop3()
 	// BAL: EXTCODECOPY is a real state access per EIP-7928.
-	evm.IntraBlockState().MarkAddressAccess(addr, false)
+	evm.TransactionState().MarkAddressAccess(addr, false)
 	len64 := length.Uint64()
-
-	code, err := evm.IntraBlockState().GetCode(addr)
-	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
-	}
 
 	codeOffset64, overflow := codeOffset.Uint64WithOverflow()
 	if overflow {
 		codeOffset64 = math.MaxUint64
 	}
-	scope.Memory.SetFromData(memOffset.Uint64(), len64, codeOffset64, code)
+	if err := evm.TransactionState().ReadCodeSegmentTo(addr, codeOffset64, scope.Memory.GetPtr(memOffset.Uint64(), len64)); err != nil {
+		return pc, nil, stateFailed(err)
+	}
 	return pc, nil, nil
 }
 
 // opExtCodeHash returns the code hash of a specified account.
 // There are several cases when the function is called, while we can relay everything
-// to `IntraBlockState.GetCodeHash` to ensure the correctness.
+// to `TransactionState.GetCodeHash` to ensure the correctness.
 //
 //	(1) Caller tries to get the code hash of a normal contract account, state
 //
@@ -642,9 +727,9 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	// BAL: EXTCODEHASH is a real state access per EIP-7928 — mark as
 	// non-revertable.  Also ensures non-existent accounts appear in the BAL
 	// when Empty() returns true and GetCodeHash is never called.
-	evm.IntraBlockState().MarkAddressAccess(address, false)
+	evm.TransactionState().MarkAddressAccess(address, false)
 
-	empty, err := evm.IntraBlockState().Empty(address)
+	empty, err := evm.TransactionState().Empty(address)
 	if err != nil {
 		return pc, nil, err
 	}
@@ -652,9 +737,9 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		slot.Clear()
 	} else {
 		var codeHash accounts.CodeHash
-		codeHash, err = evm.IntraBlockState().GetCodeHash(address)
+		codeHash, err = evm.TransactionState().GetCodeHash(address)
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		codeHashValue := codeHash.Value()
 		slot.SetBytes(codeHashValue[:])
@@ -685,6 +770,7 @@ func opBlockhash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error
 	if arg64 >= lower && arg64 < upper {
 		hash, err := evm.Context.GetHash(arg64)
 		if err != nil {
+			evm.TransactionState().RecordStateReadError(err)
 			arg.Clear()
 			return pc, nil, err
 		}
@@ -787,7 +873,7 @@ func opMstore8(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 func opSload(pc uint64, evm *EVM, scope *CallContext) (_ uint64, _ []byte, err error) {
 	loc := scope.Stack.peek()
 	if !scope.slots.on {
-		*loc, err = evm.IntraBlockState().GetState(scope.Contract.Address(), scope.peekStorageKey(evm))
+		*loc, err = evm.TransactionState().GetState(scope.Contract.Address(), scope.peekStorageKey(evm))
 		return pc, nil, err
 	}
 	i := scope.slots.memo
@@ -798,10 +884,10 @@ func opSload(pc uint64, evm *EVM, scope *CallContext) (_ uint64, _ []byte, err e
 		*loc = scope.slots.val[i]
 		return pc, nil, nil
 	}
-	ibs := evm.IntraBlockState()
+	ts := evm.TransactionState()
 	word, key := *loc, scope.peekStorageKey(evm)
-	if *loc, err = ibs.GetState(scope.Contract.Address(), key); err == nil {
-		stamp, _ := ibs.ReadStamp()
+	if *loc, err = ts.GetState(scope.Contract.Address(), key); err == nil {
+		stamp, _ := ts.ReadStamp()
 		scope.slots.put(stamp, word, key, *loc)
 	}
 	return pc, nil, err
@@ -819,7 +905,7 @@ func opSstore(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	key := scope.peekStorageKey(evm)
 	scope.Stack.drop()
 	val := scope.Stack.popCopy()
-	return pc, nil, evm.IntraBlockState().SetState(scope.Contract.Address(), key, val)
+	return pc, nil, evm.TransactionState().SetState(scope.Contract.Address(), key, val)
 }
 
 func stSstore(_ uint64, scope *CallContext) string {
@@ -985,6 +1071,9 @@ func opCreate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		offset, size = o.Uint64(), sz.Uint64()
 		input        = scope.Memory.GetPtr(offset, size)
 	)
+	if scope.create.overridden {
+		input = scope.create.initCode
+	}
 	return execCreate(pc, evm, scope, value, input, nil)
 }
 
@@ -997,7 +1086,7 @@ func stCreate(_ uint64, scope *CallContext) string {
 		input  = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, &scope.gas)
+	return fmt.Sprintf("%s %d %x %d", CREATE.String(), &value, input, scope.gas)
 }
 
 func opCreate2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1008,8 +1097,7 @@ func opCreate2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 		salt         = scope.Stack.popCopy()
 		input        = scope.create.initCode
 	)
-	scope.create.initCode = nil
-	if !evm.chainRules.IsAmsterdam {
+	if !scope.create.ready {
 		input = scope.Memory.GetPtr(offset, size)
 	}
 	return execCreate(pc, evm, scope, endowment, input, &salt)
@@ -1026,11 +1114,15 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var preparation createPreparation
 	var suberr error
 	switch {
-	case evm.chainRules.IsAmsterdam:
+	case scope.create.ready:
 		address = scope.create.address
 		codeAndHash.hash = scope.create.codeHash
 		preparation = scope.create.preparation
 		suberr = scope.create.err
+		if suberr != nil && evm.config.OnInitCodeOverrideError != nil {
+			evm.config.OnInitCodeOverrideError(address, suberr)
+		}
+		scope.create = createGasPreparation{}
 		if suberr != nil && suberr != ErrDepth && suberr != ErrInsufficientBalance && suberr != ErrNonceUintOverflow { //nolint:errorlint // intentional bare sentinel check
 			return pc, nil, suberr
 		}
@@ -1039,7 +1131,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	default:
 		nonce, err := evm.intraBlockState.GetNonce(scope.Contract.Address())
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrIntraBlockStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		address = accounts.InternAddress(types.CreateAddress(scope.Contract.Address().Value(), nonce))
 	}
@@ -1079,18 +1171,32 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var res []byte
 	var addr accounts.Address
 	if suberr == nil {
+		evm.loopCall = true
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
-	} else if tracer := evm.Config().Tracer; forwarded && (tracer.HasEnterHook() || tracer.HasExitHook() || tracer.HasGasChangeHook() || dbg.TraceTransactionIO) {
-		evm.captureBegin(evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
-		evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+		if suberr == errEnterFrame { //nolint:errorlint // sentinel from createPrepared
+			evm.callStack.frames[len(evm.callStack.frames)-1].chargeNewAccount = preparation.chargeNewAccount
+			return pc, nil, errEnterFrame
+		}
+	} else if forwarded {
+		traced := evm.callTracingEnabled()
+		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
+		if traced {
+			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
+		}
 	}
-	scope.Contract.selfBalanceCached = false
+	scope.createReturned(evm, res, addr, returnGas, childGasUsed, suberr, forwarded, preparation.chargeNewAccount)
+	return pc, evm.returnData, nil
+}
+
+// createReturned ends a CREATE or CREATE2 opcode after its constructor's frame ended, or when no frame was pushed.
+func (ctx *CallContext) createReturned(evm *EVM, res []byte, addr accounts.Address, returnGas mdgas.MdGas, childGasUsed mdgas.MdGasUsage, suberr error, forwarded, chargeNewAccount bool) {
+	ctx.Contract.selfBalanceCached = false
 	if forwarded {
-		scope.restoreChildGas(returnGas, evm.config.Tracer)
-		if suberr != nil && preparation.chargeNewAccount {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+		ctx.restoreChildGas(returnGas, evm.config.Tracer)
+		if suberr != nil && chargeNewAccount {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		} else if suberr == nil {
-			scope.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
+			ctx.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
 		}
 	}
 	// Push item on the stack based on the returned error. If the ruleset is
@@ -1107,13 +1213,12 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 		addrVal := addr.Value()
 		result.SetBytes(addrVal[:])
 	}
-	scope.Stack.push(result)
+	ctx.Stack.push(result)
 	if suberr == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
 		evm.returnData = res // set REVERT data to return data buffer
-		return pc, res, nil
+		return
 	}
 	evm.returnData = nil // clear dirty return data buffer
-	return pc, nil, nil
 }
 
 func stCreate2(_ uint64, scope *CallContext) string {
@@ -1125,7 +1230,7 @@ func stCreate2(_ uint64, scope *CallContext) string {
 		input        = scope.Memory.GetPtr(offset.Uint64(), size.Uint64())
 	)
 
-	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, &scope.gas)
+	return fmt.Sprintf("%s %d %d %x %d", CREATE2.String(), &endowment, &salt, input, scope.gas)
 }
 
 func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1137,7 +1242,7 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	addr, value := stack.pop2()
 	inOffset, inSize := stack.pop2Uint64()
 	retOffset, retSize := stack.pop2Uint64()
-	toAddr := evm.internAddress(addr)
+	toAddr := evm.intraBlockState.InternAddress(addr)
 	// Get the arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset, inSize)
 
@@ -1155,28 +1260,46 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
-	ret, returnGas, childGasUsage, err := evm.Call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */)
-	res := stack.pushRef()
+	evm.loopCall = true
+	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
+	scope.callReturned(evm, CALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
+	return pc, ret, nil
+}
+
+// setReturnArea records where the top frame, the callee, leaves its return data in its caller's memory.
+func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
+	f := &evm.callStack.frames[len(evm.callStack.frames)-1]
+	f.retOffset, f.retSize = retOffset, retSize
+}
+
+// callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode after the callee ended.
+func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, stateSpill uint64, err error) {
+	res := ctx.Stack.pushRef()
 	if err != nil {
 		res.Clear()
 	} else {
 		res.SetOne()
 	}
 	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+		ctx.Memory.Set(retOffset, retSize, ret)
 	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
+	ctx.restoreChildGas(returnGas, evm.config.Tracer)
 	if evm.chainRules.IsAmsterdam {
 		if err == nil {
-			scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-		} else if scope.newAccountCharged {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+			ctx.mergeChildStateGas(stateSpill, evm.config.Tracer)
+		} else if typ == CALL && ctx.newAccountCharged {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		}
 	}
-	scope.Contract.selfBalanceCached = false
+	// APPROVE can debit the payer even inside a static call.
+	if typ != STATICCALL || evm.FrameContext != nil {
+		ctx.Contract.selfBalanceCached = false
+	}
 	evm.returnData = ret
-	return pc, ret, nil
 }
 
 func stCall(_ uint64, scope *CallContext) string {
@@ -1198,7 +1321,7 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 	addr, value := stack.pop2()
 	inOffset, inSize := stack.pop2Uint64()
 	retOffset, retSize := stack.pop2Uint64()
-	toAddr := evm.internAddress(addr)
+	toAddr := evm.intraBlockState.InternAddress(addr)
 	// Get arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset, inSize)
 
@@ -1208,23 +1331,13 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.CallCode(scope.Contract.Address(), toAddr, args, gas, *value)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, CALLCODE, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 
@@ -1237,29 +1350,19 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	addr := stack.pop()
 	inOffset, inSize := stack.pop2Uint64()
 	retOffset, retSize := stack.pop2Uint64()
-	toAddr := evm.internAddress(addr)
+	toAddr := evm.intraBlockState.InternAddress(addr)
 	// Get arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset, inSize)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.DelegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, DELEGATECALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 
@@ -1282,28 +1385,19 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 	addr := stack.pop()
 	inOffset, inSize := stack.pop2Uint64()
 	retOffset, retSize := stack.pop2Uint64()
-	toAddr := evm.internAddress(addr)
+	toAddr := evm.intraBlockState.InternAddress(addr)
 	// Get arguments from the memory.
 	args := scope.Memory.GetPtr(inOffset, inSize)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, gas)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	evm.returnData = ret
+	scope.callReturned(evm, STATICCALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 
@@ -1322,26 +1416,44 @@ func (evm *EVM) output(mem *Memory, offset, size uint64) []byte {
 		*buf = append((*buf)[:0], mem.GetPtr(offset, size)...)
 		return slices.Clip(*buf)
 	}
+	if size > maxKeptCallOutput && evm.reusesOutput(evm.depth) {
+		ret := mem.store[offset : offset+size : offset+size]
+		evm.callOutputs().lent, mem.store = mem.store[:0], nil
+		return ret
+	}
 	return mem.GetCopy(offset, size)
 }
 
 // outputBuffer returns where the output of a frame at depth goes, or nil for a fresh copy.
-// Tracers that see outputs may keep them, and a buffer that outgrows the cap is not kept.
+// Tracers that see outputs may keep them, and a nested output above the cap is not kept.
 // maxKeptCallOutput bounds each per-depth output buffer; an EVM keeps one per depth, up to 16.
 const maxKeptCallOutput = uint64(256 * datasize.KB)
 
 func (evm *EVM) outputBuffer(depth int, size uint64) *[]byte {
+	if t := evm.config.Tracer; t.HasExitHook() || t.HasOpcodeHook() {
+		return nil
+	}
 	if depth == 1 {
 		return evm.txOutput
 	}
-	t := evm.config.Tracer
-	if depth >= len(evm.outputs) || size > maxKeptCallOutput || t.HasExitHook() || t.HasOpcodeHook() {
+	if depth >= len(callOutputs{}.byDepth) || size > maxKeptCallOutput {
 		return nil
 	}
+	return &evm.callOutputs().byDepth[depth]
+}
+
+// reusesOutput reports whether the output of a nested frame at depth may live in memory the EVM
+// reuses after the caller's next call. Tracers that see outputs may keep them.
+func (evm *EVM) reusesOutput(depth int) bool {
+	t := evm.config.Tracer
+	return depth > 1 && !t.HasExitHook() && !t.HasOpcodeHook()
+}
+
+func (evm *EVM) callOutputs() *callOutputs {
 	if evm.outputs == nil {
-		evm.outputs = new([16][]byte)
+		evm.outputs = new(callOutputs)
 	}
-	return &evm.outputs[depth]
+	return evm.outputs
 }
 
 func opReturn(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -1364,6 +1476,19 @@ func opStop(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, errStopToken
 }
 
+func opSetSelfDelegate(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+	if !scope.hasDelegation {
+		return pc, nil, ErrSelfDelegateWithoutDelegation
+	}
+	delegate := scope.peekAddress(evm)
+	scope.Stack.drop()
+	if delegate == accounts.ZeroAddress {
+		return pc, nil, ErrSelfDelegateToZeroAddress
+	}
+	evm.TransactionState().SetPendingDelegation(scope.Address(), delegate)
+	return pc, nil, errStopToken
+}
+
 func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	if evm.readOnly {
 		return pc, nil, ErrWriteProtection
@@ -1371,21 +1496,23 @@ func opSelfdestruct(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.IntraBlockState()
-	balance, err := ibs.GetBalance(self)
+	ts := evm.TransactionState()
+	balance, err := ts.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
 	}
 
-	if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+	if err := ts.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
 		return pc, nil, err
 	}
-	if _, err := ibs.Selfdestruct(self, false); err != nil {
+	if _, err := ts.Selfdestruct(self, false); err != nil {
 		return pc, nil, err
 	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
-	tracer.EmitEnter(evm.depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
-	tracer.EmitExit(evm.depth, []byte{}, mdgas.MdGasUsage{}, nil, false)
+	depth := evm.callTraceDepth(evm.depth)
+	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
+	tracer.EmitExit(depth, []byte{}, mdgas.MdGasUsage{}, nil, false)
 	return pc, nil, errStopToken
 }
 
@@ -1396,63 +1523,41 @@ func opSelfdestruct6780(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte
 	beneficiaryAddr := scope.peekAddress(evm)
 	scope.Stack.drop()
 	self := scope.Contract.Address()
-	ibs := evm.IntraBlockState()
-	balance, err := ibs.GetBalance(self)
-	if err != nil {
-		return pc, nil, err
-	}
-	newContract, err := ibs.IsNewContract(self)
+	ts := evm.TransactionState()
+	balance, err := ts.GetBalance(self)
 	if err != nil {
 		return pc, nil, err
 	}
 	rules := evm.ChainRules()
-	eip8246 := rules.IsAmsterdam
-	switch {
-	case eip8246:
-		// EIP-8246: SELFDESTRUCT no longer burns. The balance moves to the
-		// beneficiary (a no-op when it is self); a same-tx-created contract is
-		// still cleared at finalization but keeps any residual balance.
-		if self != beneficiaryAddr {
-			if err := ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
-				return pc, nil, err
-			}
-			if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
-				return pc, nil, err
-			}
-		}
-		if newContract {
-			_, err = ibs.Selfdestruct(self, true)
-			if err != nil {
-				return pc, nil, err
-			}
-		}
-	case newContract: // Contract is new and will actually be deleted.
-		if err := ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
-			return pc, nil, err
-		}
-		if self != beneficiaryAddr {
-			if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
-				return pc, nil, err
-			}
-		}
-		_, err = ibs.Selfdestruct(self, false)
-		if err != nil {
-			return pc, nil, err
-		}
-	case self != beneficiaryAddr: // Contract already exists, only do transfer if beneficiary is not self.
-		if err := ibs.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
-			return pc, nil, err
-		}
-		if err := ibs.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+	clearContract := ts.ContractCreatedInTx(self)
+	toOtherAccount := self != beneficiaryAddr
+	// Before Amsterdam, a contract created in this transaction burns its balance
+	// when it names itself as the beneficiary.
+	if toOtherAccount || (clearContract && !rules.IsAmsterdam) {
+		if err := ts.SubBalance(self, balance, tracing.BalanceDecreaseSelfdestruct); err != nil {
 			return pc, nil, err
 		}
 	}
-	if rules.IsEIPEnabled(7708) && !balance.IsZero() && self != beneficiaryAddr { // EIP-7708
-		ibs.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+	if toOtherAccount {
+		if err := ts.AddBalance(beneficiaryAddr, balance, tracing.BalanceIncreaseSelfdestruct); err != nil {
+			return pc, nil, err
+		}
 	}
+	if clearContract {
+		// Amsterdam preserves any balance left in the account when the contract
+		// is cleared at transaction end.
+		if _, err := ts.Selfdestruct(self, rules.IsAmsterdam); err != nil {
+			return pc, nil, err
+		}
+	}
+	if rules.IsEIPEnabled(7708) && !balance.IsZero() && toOtherAccount { // EIP-7708
+		ts.AddLog(misc.EthTransferLog(self.Value(), beneficiaryAddr.Value(), balance))
+	}
+	evm.TraceFrame(scope.Contract.Address(), beneficiaryAddr)
 	tracer := evm.Config().Tracer
-	tracer.EmitEnter(evm.depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
-	tracer.EmitExit(evm.depth, []byte{}, mdgas.MdGasUsage{}, nil, false)
+	depth := evm.callTraceDepth(evm.depth)
+	tracer.EmitEnter(depth, byte(SELFDESTRUCT), scope.Contract.Address(), beneficiaryAddr, false, []byte{}, mdgas.MdGas{}, balance, nil)
+	tracer.EmitExit(depth, []byte{}, mdgas.MdGasUsage{}, nil, false)
 	return pc, nil, errStopToken
 }
 
@@ -1557,7 +1662,7 @@ func makeLog(size int) executionFunc {
 		if evm.readOnly {
 			return pc, nil, ErrWriteProtection
 		}
-		stack, ibs := &scope.Stack, evm.IntraBlockState()
+		stack, ts := &scope.Stack, evm.TransactionState()
 		mStart, mSize := stack.pop2Uint64()
 		if evm.config.NoReceipts && (evm.config.Tracer == nil || evm.config.Tracer.OnLog == nil) {
 			for range size {
@@ -1566,7 +1671,7 @@ func makeLog(size int) executionFunc {
 			return pc, nil, nil
 		}
 		mem := scope.Memory.GetPtr(mStart, mSize)
-		log := ibs.AllocLog(scope.Contract.Address().Value(), size, 0)
+		log := ts.AllocLog(scope.Contract.Address().Value(), size, 0)
 		// This is a non-consensus field, but assigned here because
 		// execution/state doesn't know the current block number.
 		log.BlockNumber = hexutil.Uint64(evm.Context.BlockNumber)
@@ -1575,7 +1680,7 @@ func makeLog(size int) executionFunc {
 		}
 		// Append fills a new buffer without zeroing it before the copy.
 		log.Data = append(log.Data, mem...)
-		ibs.NotifyLog(log)
+		ts.NotifyLog(log)
 		return pc, nil, nil
 	}
 }
@@ -1621,11 +1726,30 @@ func opPush2(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	return pc, nil, nil
 }
 
+var pushMasks = func() (m [33]uint256.Int) {
+	for n := range m {
+		m[n].SetBytes(bytes.Repeat([]byte{0xff}, n))
+	}
+	return m
+}()
+
+func setBytes32Masked(z *uint256.Int, w *[32]byte, mask *uint256.Int) {
+	z[3] = binary.BigEndian.Uint64(w[0:8]) & mask[3]
+	z[2] = binary.BigEndian.Uint64(w[8:16]) & mask[2]
+	z[1] = binary.BigEndian.Uint64(w[16:24]) & mask[1]
+	z[0] = binary.BigEndian.Uint64(w[24:32]) & mask[0]
+}
+
 // make push instruction function
 func makePush(size uint64, pushByteSize int) executionFunc {
 	return func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-		if end := pc + 1 + size; end <= uint64(len(scope.Contract.Code)) {
-			scope.Stack.pushRef().SetBytes(scope.Contract.Code[pc+1 : end])
+		code := scope.Contract.Code
+		if end := pc + 1 + size; end <= uint64(len(code)) {
+			if end < 32 {
+				scope.Stack.pushRef().SetBytes(code[pc+1 : end])
+				return pc + size, nil, nil
+			}
+			setBytes32Masked(scope.Stack.pushRef(), (*[32]byte)(code[end-32:end]), &pushMasks[size])
 			return pc + size, nil, nil
 		}
 		codeLen := len(scope.Contract.Code)

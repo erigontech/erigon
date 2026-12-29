@@ -103,31 +103,35 @@ func TestOpenFolderAcceptsFreshPBinDatadir(t *testing.T) {
 func TestOpenFolderRejectsLegacyPBinStateInFiles(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	for _, v3 := range []bool{false, true} {
+		t.Run("v3="+strconv.FormatBool(v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			dirs := datadir.New(t.TempDir())
+			variant, hash := state.TrieVariantBin, commitment.PBinHashBlake3
+			settings := &state.ErigonDBSettings{StepSize: 1, StepsInFrozenFile: 1, TrieVariant: &variant, TrieHash: &hash}
+			initialSettings := &state.ErigonDBSettings{StepSize: 1, StepsInFrozenFile: 1}
+			require.NoError(t, state.WriteErigonDBSettings(dirs, initialSettings))
+			path := filepath.Join(dirs.SnapDomain, statecfg.Schema.CommitmentDomain.FileVersion.DataKV.String()+"-commitment.0-1.kv")
+			compressor, err := seg.NewCompressor(t.Context(), "legacy-pbin-state", path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+			require.NoError(t, err)
+			require.NoError(t, compressor.AddWord(commitmentdb.KeyCommitmentState))
+			require.NoError(t, compressor.AddWord(pbinOpenStateEnvelope([]byte{commitment.PBinStateMarker, 0x10, 0, 0})))
+			require.NoError(t, compressor.Compress())
+			compressor.Close()
 
-	dirs := datadir.New(t.TempDir())
-	variant, hash := state.TrieVariantBin, commitment.PBinHashBlake3
-	settings := &state.ErigonDBSettings{StepSize: 1, StepsInFrozenFile: 1, TrieVariant: &variant, TrieHash: &hash}
-	initialSettings := &state.ErigonDBSettings{StepSize: 1, StepsInFrozenFile: 1}
-	require.NoError(t, state.WriteErigonDBSettings(dirs, initialSettings))
-	path := filepath.Join(dirs.SnapDomain, "v3.0-commitment.0-1.kv")
-	compressor, err := seg.NewCompressor(t.Context(), "legacy-pbin-state", path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
-	require.NoError(t, err)
-	require.NoError(t, compressor.AddWord(commitmentdb.KeyCommitmentState))
-	require.NoError(t, compressor.AddWord(pbinOpenStateEnvelope([]byte{commitment.PBinStateMarker, 0x10, 0, 0})))
-	require.NoError(t, compressor.Compress())
-	compressor.Close()
-
-	output := state.NewTest(dirs).StepSize(1).WithErigonDBSettings(initialSettings).Logger(log.New()).MustOpen(t.Context())
-	t.Cleanup(output.Close)
-	require.NoError(t, output.OpenFolder(nil))
-	require.NoError(t, output.BuildMissedAccessors(t.Context(), nil, 2))
-	output.Close()
-	require.NoError(t, state.WriteErigonDBSettings(dirs, settings))
-	output = state.NewTest(dirs).StepSize(1).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
-	err = output.OpenFolder(nil)
-	require.ErrorContains(t, err, "OpenFolder")
-	require.ErrorContains(t, err, "commitment convert-pbt")
+			output := state.NewTest(dirs).StepSize(1).WithErigonDBSettings(initialSettings).Logger(log.New()).MustOpen(t.Context())
+			t.Cleanup(output.Close)
+			require.NoError(t, output.OpenFolder(nil))
+			require.NoError(t, output.BuildMissedAccessors(t.Context(), nil, 2))
+			output.Close()
+			require.NoError(t, state.WriteErigonDBSettings(dirs, settings))
+			output = state.NewTest(dirs).StepSize(1).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
+			t.Cleanup(output.Close)
+			err = output.OpenFolder(nil)
+			require.ErrorContains(t, err, "OpenFolder")
+			require.ErrorContains(t, err, "commitment convert-pbt")
+		})
+	}
 }
 
 func TestOpenFolderRejectsLegacyPBinStateInDualDomain(t *testing.T) {

@@ -116,7 +116,7 @@ func TestResolveErigonDBStepSizeReadsExistingSettings(t *testing.T) {
 }
 
 func TestEnableCommitmentV3FromFiles(t *testing.T) {
-	commitmentflags.Restore(t)
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v3.0-commitment.0-1.kv"), nil, 0o644))
 	detected, err := EnableCommitmentV3FromFiles(dirs)
@@ -126,6 +126,7 @@ func TestEnableCommitmentV3FromFiles(t *testing.T) {
 }
 
 func TestEnableCommitmentV3FromFilesIgnoresV3HistoryIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	dirs := datadir.New(t.TempDir())
 	files := []string{
 		"v2.0-commitment.0-1.kv",
@@ -142,6 +143,8 @@ func TestEnableCommitmentV3FromFilesIgnoresV3HistoryIndex(t *testing.T) {
 	detected, err := EnableCommitmentV3FromFiles(dirs)
 	require.NoError(t, err)
 	require.False(t, detected)
+	require.False(t, statecfg.ExperimentalCommitmentV3)
+	require.False(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
 	entries, err := os.ReadDir(dirs.SnapDomain)
 	require.NoError(t, err)
 	require.Len(t, entries, len(files))
@@ -176,6 +179,21 @@ func TestEnableCommitmentV3FromFilesIgnoresBinDatadir(t *testing.T) {
 	detected, err := EnableCommitmentV3FromFiles(dirs)
 	require.NoError(t, err)
 	require.False(t, detected)
+}
+
+func TestEnableCommitmentV3FromFilesPBTWithoutFiles(t *testing.T) {
+	for _, variant := range []string{TrieVariantBin, TrieVariantHexBin} {
+		t.Run(variant, func(t *testing.T) {
+			want := variant == TrieVariantHexBin
+			t.Cleanup(statecfg.SetCommitmentV3(!want))
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
+			_, err := EnableCommitmentV3FromFiles(dirs)
+			require.NoError(t, err)
+			require.Equal(t, want, statecfg.ExperimentalCommitmentV3)
+			require.Equal(t, want, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
+		})
+	}
 }
 
 func TestErigonDBSettingsTrieVariantRoundTrip(t *testing.T) {

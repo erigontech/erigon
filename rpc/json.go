@@ -146,21 +146,21 @@ func writeResultResponse(s *jsonstream.Stream, id json.RawMessage, write func(*j
 		s.Field("id")
 		s.WriteRawBytes(id)
 	}
-	err := WriteFieldOrError(s, "result", write)
+	err := WriteFieldOrRewind(s, "result", write)
+	HandleError(err, s)
 	s.WriteObjectEnd()
 	return err
 }
 
-// WriteFieldOrError writes field with the value write streams. When write fails, a field that got no
-// value is taken back so the object carries only "error"; a partial value is closed and "error" follows.
-func WriteFieldOrError(s *jsonstream.Stream, field string, write func(*jsonstream.Stream) error) error {
+// WriteFieldOrRewind writes field with the value write streams and returns the error of write. When write
+// fails, a field that got no value is taken back; a partial value is closed. The caller writes the error.
+func WriteFieldOrRewind(s *jsonstream.Stream, field string, write func(*jsonstream.Stream) error) error {
 	mark, depth := len(s.Buffer()), s.Depth()
 	s.Field(field)
 	err := write(s)
 	if err == nil || !s.RewindField(mark, depth) {
 		_ = s.ClosePending(uint(depth)) // null for a field that got no value, the ends of a partial one
 	}
-	HandleError(err, s)
 	return err
 }
 
@@ -253,9 +253,10 @@ type jsonCodec struct {
 	closeCh chan any          // closed on Close
 	decode  func(v any) error // decoder to allow multiple transports
 	// readFrame is set only by transports that delimit messages themselves. Each
-	// call must return bytes it does not reuse: parsed messages point into them
-	// and are handled asynchronously, so they outlive the call that read them. A
-	// frame that holds resources comes with what releases them, nil otherwise.
+	// call must return bytes the transport does not reuse before the frame's release
+	// function runs: parsed messages point into them and are handled asynchronously,
+	// so they outlive the call that read them. The release function is nil when the
+	// frame holds nothing.
 	readFrame    func() ([]byte, func(), error)
 	release      func()            // releases the last frame read, until taken
 	encMu        sync.Mutex        // guards the encoder
@@ -312,7 +313,7 @@ func NewCodec(conn Conn) ServerCodec {
 
 // newJSONEncoder returns the writer side every JSON transport shares.
 func newJSONEncoder(conn Conn) func(v any) error {
-	enc := json.NewEncoder(conn)
+	var enc *json.Encoder
 	return func(v any) error {
 		switch r := v.(type) {
 		case rawResponse:
@@ -325,6 +326,9 @@ func newJSONEncoder(conn Conn) func(v any) error {
 			s.WriteRaw("\n")
 			return s.Flush()
 		default:
+			if enc == nil {
+				enc = json.NewEncoder(conn)
+			}
 			return enc.Encode(v)
 		}
 	}
@@ -339,14 +343,18 @@ func (c *jsonCodec) peerInfo() PeerInfo {
 	return PeerInfo{Transport: "ipc", RemoteAddr: c.remote}
 }
 
-func (c *jsonCodec) ReadBatch() (messages []*jsonrpcMessage, batch bool, err error) {
+func (c *jsonCodec) ReadBatch(batchLimit int) (messages []*jsonrpcMessage, batch bool, err error) {
 	rawmsg, err := c.readMessage()
 	if err != nil {
 		return nil, false, err
 	}
-	messages, batch, err = parseMessage(rawmsg)
+	messages, batch, err = parseMessage(rawmsg, batchLimit)
 	if err != nil {
-		c.releaseFrame()
+		// A batch over the limit keeps its frame until its error, which holds the frame's
+		// id, is written.
+		if _, tooLarge := errors.AsType[*batchTooLargeError](err); !tooLarge {
+			c.releaseFrame()
+		}
 		return nil, false, err
 	}
 	for i, msg := range messages {
@@ -377,7 +385,7 @@ func (c *jsonCodec) readMessage() (json.RawMessage, error) {
 	}
 	c.release = release
 	if !validJSON(frame) {
-		c.releaseFrame()
+		defer c.releaseFrame()
 		// Decode the broken message to report where it went wrong. validJSON
 		// only ever accepts more than Unmarshal, so it fails here too. The
 		// fallback only guards against the two ever disagreeing.
@@ -452,7 +460,7 @@ func (c *jsonCodec) closed() <-chan any {
 // checks in this function because the raw message has already been syntax-checked when it
 // is called. Any non-JSON-RPC messages in the input return the zero value of
 // jsonrpcMessage.
-func parseMessage(raw json.RawMessage) ([]*jsonrpcMessage, bool, error) {
+func parseMessage(raw json.RawMessage, batchLimit int) ([]*jsonrpcMessage, bool, error) {
 	if !isBatch(raw) {
 		// ReadBatch turns a nil message into a zero one, which is how null is rejected.
 		if isJSONNull(raw) {
@@ -462,8 +470,18 @@ func parseMessage(raw json.RawMessage) ([]*jsonrpcMessage, bool, error) {
 		fillMessage(raw, msg)
 		return []*jsonrpcMessage{msg}, false, nil
 	}
+	if batchLimit > 0 {
+		size := 0
+		ForEachJSONElement(raw, func([]byte) bool {
+			size++
+			return true
+		})
+		if size > batchLimit {
+			return nil, true, &batchTooLargeError{limit: batchLimit, size: size, id: firstCallID(raw)}
+		}
+	}
 	var msgs []*jsonrpcMessage
-	forEachJSONElement(raw, func(elem []byte) bool {
+	ForEachJSONElement(raw, func(elem []byte) bool {
 		if isJSONNull(elem) {
 			msgs = append(msgs, nil)
 			return true
@@ -476,12 +494,49 @@ func parseMessage(raw json.RawMessage) ([]*jsonrpcMessage, bool, error) {
 	return msgs, true, nil
 }
 
+// batchTooLargeError rejects a batch with more elements than the server's limit.
+type batchTooLargeError struct {
+	limit int
+	size  int
+	id    json.RawMessage // of the first call, nil when the batch has none
+}
+
+func (e *batchTooLargeError) Error() string {
+	return fmt.Sprintf("batch limit %d exceeded (can increase by --rpc.batch.limit). Requested batch of size: %d", e.limit, e.size)
+}
+
+// firstCallID returns the id of the first element of the batch raw that fillMessage would
+// make a call, nil when there is none. It reads only the id and method fields, so it
+// allocates nothing.
+func firstCallID(raw []byte) json.RawMessage {
+	var id json.RawMessage
+	ForEachJSONElement(raw, func(elem []byte) bool {
+		var msg jsonrpcMessage
+		hasMethod := false
+		ForEachJSONField(elem, func(key, value []byte) {
+			switch {
+			case jsonKeyIs(key, "id"):
+				msg.ID = value
+			case jsonKeyIs(key, "method") && !isJSONNull(value):
+				// As in decodeStringField: null keeps the name, a non-empty string sets one.
+				hasMethod = len(value) > 2 && value[0] == '"'
+			}
+		})
+		if hasMethod && msg.hasValidID() {
+			id = msg.ID
+			return false
+		}
+		return true
+	})
+	return id
+}
+
 // fillMessage picks a message apart into msg. Input that does not hold an object
 // leaves msg zero, and the handler rejects it later.
 func fillMessage(input []byte, msg *jsonrpcMessage) {
 	// The raw fields point into input rather than being copied out of it, which
 	// matters because params is nearly all of a large request.
-	forEachJSONField(input, func(key, value []byte) {
+	ForEachJSONField(input, func(key, value []byte) {
 		if bytes.IndexByte(key, '\\') >= 0 {
 			// encoding/json unescapes object keys, so an escaped spelling of a
 			// known field has to match too.
@@ -579,7 +634,7 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 	// A json.Decoder would walk every argument twice, once to find where it ends.
 	args := make([]reflect.Value, 0, len(types))
 	var scanErr error
-	forEachJSONElement(rawArgs, func(elem []byte) bool {
+	ForEachJSONElement(rawArgs, func(elem []byte) bool {
 		i := len(args)
 		if i >= len(types) {
 			scanErr = fmt.Errorf("too many arguments, want at most %d", len(types))
@@ -590,7 +645,7 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 			return false
 		}
 		argval := reflect.New(types[i])
-		if err := decodeArgument(elem, argval.Interface()); err != nil {
+		if err := decodeArgument(elem, argval); err != nil {
 			scanErr = fmt.Errorf("invalid argument %d: %w", i, err)
 			return false
 		}
@@ -600,14 +655,24 @@ func parseArgumentArray(rawArgs json.RawMessage, types []reflect.Type) ([]reflec
 	return args, scanErr
 }
 
-// decodeArgument decodes one already syntax-checked argument value.
-func decodeArgument(elem []byte, arg any) error {
+// decodeArgument decodes one already syntax-checked argument value into arg,
+// a pointer to the argument.
+func decodeArgument(elem []byte, arg reflect.Value) error {
+	if isJSONNull(elem) {
+		return json.Unmarshal(elem, arg.Interface())
+	}
+	// An optional argument is a pointer: allocate its value here, so that a
+	// value type which unmarshals itself also takes the direct call below.
+	if ptr := arg.Elem(); ptr.Kind() == reflect.Pointer {
+		ptr.Set(reflect.New(ptr.Type().Elem()))
+		arg = ptr
+	}
 	// A type that unmarshals itself is called directly, which skips the
 	// validation pass json.Unmarshal runs first.
-	if u, ok := arg.(json.Unmarshaler); ok && !isJSONNull(elem) {
+	if u, ok := reflect.TypeAssert[json.Unmarshaler](arg); ok {
 		return u.UnmarshalJSON(elem)
 	}
-	return json.Unmarshal(elem, arg)
+	return json.Unmarshal(elem, arg.Interface())
 }
 
 func isJSONNull(raw json.RawMessage) bool {

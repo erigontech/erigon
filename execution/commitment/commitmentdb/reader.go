@@ -7,13 +7,10 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/holiman/uint256"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
-	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -113,16 +110,19 @@ func (r *LatestStateReader) BindsWorkerTx() bool { return false }
 // bytes it hands back alias a buffer its next read reuses, so the copy is made
 // under the same lock.
 type syncStateReader struct {
-	mu  *sync.Mutex
-	src StateReader
-	buf []byte
+	mu    *sync.Mutex
+	src   StateReader
+	buf   []byte
+	owned bool
 }
 
 var _ StateReader = (*syncStateReader)(nil)
 
 func newSyncStateReader(mu *sync.Mutex, src StateReader) *syncStateReader {
-	return &syncStateReader{mu: mu, src: src}
+	return &syncStateReader{mu: mu, src: src, owned: ownsBranches(src)}
 }
+
+func (r *syncStateReader) OwnsBranches() bool { return r.owned }
 
 func (r *syncStateReader) WithHistory() bool { return r.src.WithHistory() }
 
@@ -136,8 +136,8 @@ func (r *syncStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) ([
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	enc, step, err := r.src.Read(d, plainKey, stepSize)
-	if err != nil || enc == nil {
-		return nil, step, err
+	if err != nil || enc == nil || (r.owned && (d == kv.CommitmentDomain || d == kv.CommitmentBinDomain)) {
+		return enc, step, err
 	}
 	r.buf = append(r.buf[:0], enc...)
 	return r.buf, step, nil
@@ -343,21 +343,18 @@ type ParentRecords struct {
 	BlockNum   uint64
 	BlockHash  common.Hash
 	ParentHash common.Hash
-	Deleted    [][]byte
 	Get        func(key []byte) ([]byte, kv.Step, bool)
 	State      ParentState
 }
 
 type ParentState interface {
 	GetCommittedAccount(addr accounts.Address) (*accounts.Account, bool)
-	GetCommittedStorage(addr accounts.Address, key accounts.StorageKey) (uint256.Int, bool)
+	GetCommittedStorage(addr accounts.Address, key accounts.StorageKey) ([]byte, bool)
 }
 
 var (
-	parentRecords      atomic.Pointer[ParentRecords]
-	parentReadsWanted  atomic.Bool
-	mxParentRecordHit  = metrics.GetOrCreateCounter("witness_parent_record_hits_total")
-	mxParentRecordMiss = metrics.GetOrCreateCounter("witness_parent_record_misses_total")
+	parentRecords     atomic.Pointer[ParentRecords]
+	parentReadsWanted atomic.Bool
 )
 
 func WantParentReads(want bool) { parentReadsWanted.Store(want) }
@@ -374,10 +371,10 @@ func ParentRecordsFor(blockNum uint64, blockHash, parentHash common.Hash) *Paren
 	return r
 }
 
-// txLatestReader reads directly from a pinned RO transaction, bypassing
-// SharedDomains memory so commitment reads remain on the pinned parent view.
+// txLatestReader reads directly from a pinned parent view, bypassing the
+// build's SharedDomains memory so commitment reads remain on that view.
 type txLatestReader struct {
-	tx   kv.TemporalTx
+	tx   kv.TemporalGetter
 	recs *ParentRecords
 }
 
@@ -387,10 +384,8 @@ func (r *txLatestReader) CheckDataAvailable(kv.Domain, kv.Step) error { return n
 func (r *txLatestReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) ([]byte, kv.Step, error) {
 	if d == kv.CommitmentDomain && r.recs != nil {
 		if enc, step, ok := r.recs.Get(plainKey); ok {
-			mxParentRecordHit.Inc()
 			return bytes.Clone(enc), step, nil
 		}
-		mxParentRecordMiss.Inc()
 	}
 	enc, step, err := r.tx.GetLatest(d, plainKey, kv.GetLatestOptions{})
 	if err != nil {
@@ -420,11 +415,11 @@ func (r *txLatestReader) BindsWorkerTx() bool { return false }
 // while account/storage/code resolve from committedTx's history at plainStateAsOf.
 // withHistory=false so the collapse-detection fold's PutBranch calls accumulate
 // branches in the build's own in-memory batch (discarded on Close, never flushed).
-func NewHeadCaptureStateReader(pinnedParentTx kv.TemporalTx, committedTx kv.TemporalTx, plainStateAsOf uint64) *CommitmentReplayStateReader {
+func NewHeadCaptureStateReader(pinnedParentTx kv.TemporalGetter, committedTx kv.TemporalTx, plainStateAsOf uint64) *CommitmentReplayStateReader {
 	return NewHeadCaptureStateReaderForDomain(pinnedParentTx, committedTx, kv.CommitmentDomain, plainStateAsOf)
 }
 
-func NewHeadCaptureStateReaderForDomain(pinnedParentTx kv.TemporalTx, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64) *CommitmentReplayStateReader {
+func NewHeadCaptureStateReaderForDomain(pinnedParentTx kv.TemporalGetter, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64) *CommitmentReplayStateReader {
 	return newHeadCaptureStateReader(pinnedParentTx, committedTx, commitmentDomain, plainStateAsOf, false)
 }
 
@@ -433,15 +428,15 @@ func NewHeadCaptureStateReaderForDomain(pinnedParentTx kv.TemporalTx, committedT
 // the read-only witness-capture fold's PutBranch calls no-op, matching the durable path
 // (whose trie phase uses a history reader). Writing branches during capture would corrupt
 // the captured node set.
-func NewHeadCaptureTrieStateReader(pinnedParentTx kv.TemporalTx, committedTx kv.TemporalTx, plainStateAsOf uint64) *CommitmentReplayStateReader {
+func NewHeadCaptureTrieStateReader(pinnedParentTx kv.TemporalGetter, committedTx kv.TemporalTx, plainStateAsOf uint64) *CommitmentReplayStateReader {
 	return NewHeadCaptureTrieStateReaderForDomain(pinnedParentTx, committedTx, kv.CommitmentDomain, plainStateAsOf)
 }
 
-func NewHeadCaptureTrieStateReaderForDomain(pinnedParentTx kv.TemporalTx, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64) *CommitmentReplayStateReader {
+func NewHeadCaptureTrieStateReaderForDomain(pinnedParentTx kv.TemporalGetter, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64) *CommitmentReplayStateReader {
 	return newHeadCaptureStateReader(pinnedParentTx, committedTx, commitmentDomain, plainStateAsOf, true)
 }
 
-func newHeadCaptureStateReader(pinnedParentTx kv.TemporalTx, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64, withHistory bool) *CommitmentReplayStateReader {
+func newHeadCaptureStateReader(pinnedParentTx kv.TemporalGetter, committedTx kv.TemporalTx, commitmentDomain kv.Domain, plainStateAsOf uint64, withHistory bool) *CommitmentReplayStateReader {
 	return &CommitmentReplayStateReader{
 		NewCommitmentSplitStateReader(
 			&txLatestReader{tx: pinnedParentTx},

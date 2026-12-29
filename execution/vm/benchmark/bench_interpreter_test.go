@@ -21,7 +21,7 @@ func BenchmarkPureArithmetic(b *testing.B) {
 		b.Run("add/"+name, func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, gas)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			// Warmup
 			callOOG(b, vmenv, addrContract)
@@ -37,7 +37,7 @@ func BenchmarkPureArithmetic(b *testing.B) {
 	b.Run("mul/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, mulCode)
 		callOOG(b, vmenv, addrContract)
 		for b.Loop() {
@@ -59,7 +59,7 @@ func BenchmarkStackOps(b *testing.B) {
 	b.Run("dup-swap/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		callOOG(b, vmenv, addrContract)
 		for b.Loop() {
@@ -79,7 +79,7 @@ func BenchmarkMemoryOps(b *testing.B) {
 	b.Run("mstore-mload/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		callOOG(b, vmenv, addrContract)
 		for b.Loop() {
@@ -103,7 +103,7 @@ func BenchmarkMemoryOps(b *testing.B) {
 	b.Run("mstore-growing/10M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 10_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, growCode)
 		callOOG(b, vmenv, addrContract)
 		for b.Loop() {
@@ -122,7 +122,7 @@ func BenchmarkKeccak256(b *testing.B) {
 		b.Run(formatSize(size)+"/100M", func(b *testing.B) {
 			b.ReportAllocs()
 			vmenv := benchConfig(b, 100_000_000)
-			statedb := vmenv.IntraBlockState()
+			statedb := vmenv.TransactionState()
 			deployContract(b, statedb, addrContract, code)
 			callOOG(b, vmenv, addrContract)
 			for b.Loop() {
@@ -152,7 +152,7 @@ func BenchmarkMixedCompute(b *testing.B) {
 	b.Run("mixed/100M", func(b *testing.B) {
 		b.ReportAllocs()
 		vmenv := benchConfig(b, 100_000_000)
-		statedb := vmenv.IntraBlockState()
+		statedb := vmenv.TransactionState()
 		deployContract(b, statedb, addrContract, code)
 		callOOG(b, vmenv, addrContract)
 		for b.Loop() {

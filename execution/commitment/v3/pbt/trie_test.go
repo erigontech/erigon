@@ -108,11 +108,7 @@ func assertPersistedTrie(t *testing.T, ctx *trieTestContext, entries []Op) {
 	t.Helper()
 	ordered := append([]Op(nil), entries...)
 	sort.Slice(ordered, func(i, j int) bool { return bytes.Compare(ordered[i].Key, ordered[j].Key) < 0 })
-	wantEntries := make([]eip8297.Entry, len(ordered))
-	for i, entry := range ordered {
-		wantEntries[i] = eip8297.Entry{Key: entry.Key, Value: entry.Value[:]}
-	}
-	wantRoot := eip8297.StateRootWithHash(wantEntries, eip8297.SelectedHash())
+	wantRoot := eip8297.StateRootWithHash(entriesFromOps(ordered), eip8297.SelectedHash())
 
 	reopened := NewTrie(ctx)
 	gotRoot := eip8297.EmptyTreeHash

@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -37,7 +38,6 @@ import (
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 )
@@ -84,13 +84,14 @@ func (r *CommitmentReplay) ComputeCustomCommitmentFromStateHistory(
 		InMem(replayDirs.Tmp).MapSize(mapSize).GrowthStep(1 * datasize.MB).MustOpen()
 	defer db.Close()
 
-	erigonDBSettings, err := dbstate.ResolveErigonDBSettings(r.dirs, r.logger, false)
-	if err != nil {
+	settings, err := dbstate.ReadErigonDBSettings(r.dirs)
+	if errors.Is(err, os.ErrNotExist) {
+		settings = &dbstate.ErigonDBSettings{StepSize: tx.Debug().StepSize(), StepsInFrozenFile: config3.DefaultStepsInFrozenFile}
+	} else if err != nil {
 		return nil, err
 	}
-	replaySettings := *erigonDBSettings
-	replaySettings.FrozenAtTxNum = nil
-	agg, err := dbstate.New(replayDirs).Logger(r.logger).WithErigonDBSettings(&replaySettings).Open(ctx)
+	settings.FrozenAtTxNum = nil
+	agg, err := dbstate.New(replayDirs).Logger(r.logger).WithErigonDBSettings(settings).Open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -132,16 +133,11 @@ func (r *CommitmentReplay) ComputeCustomCommitmentFromStateHistory(
 		return nil, err
 	}
 	defer tsd.Close()
-	_, ibs, err := genesiswrite.ComputeGenesisCommitment(ctx, genesis, ttx, tsd, genesisHeader)
+	genesisRoot, ts, err := genesiswrite.ComputeGenesisCommitment(ctx, genesis, ttx, tsd, genesisHeader)
 	if err != nil {
 		return nil, err
 	}
-	ibs.Close()
-
-	genesisRoot, err := tsd.GetCommitmentCtx().Trie().RootHash()
-	if err != nil {
-		return nil, err
-	}
+	ts.Close()
 	r.logger.Debug("Genesis", "root", common.Bytes2Hex(genesisRoot))
 
 	if baseBlockNum > 0 {
@@ -154,31 +150,18 @@ func (r *CommitmentReplay) ComputeCustomCommitmentFromStateHistory(
 		if err != nil {
 			return nil, err
 		}
-		if tsd.GetCommitmentCtx().Trie().Variant() == commitment.VariantCommitmentV3 {
-			state, _, err := tx.GetAsOf(commitmentDomain, commitment.KeyCommitmentV3State, maxTxNum+1)
-			if err != nil {
-				return nil, err
-			}
-			stateful, ok := tsd.GetCommitmentCtx().Trie().(commitment.TrieStateCodec)
-			if !ok {
-				return nil, errors.New("commitment v3 replay trie is not stateful")
-			}
-			if _, _, err = stateful.RestoreState(state); err != nil {
-				return nil, err
-			}
-		} else {
-			tsd.GetCommitmentCtx().SetStateReader(commitmentdb.NewCommitmentReplayStateReaderForDomain(ttx, tx, tsd, tsd.GetCommitmentCtx().CommitmentDomain(), maxTxNum+1))
-			r.logger.Debug("Touch historical keys", "fromTxNum", minTxNum, "toTxNum", maxTxNum+1)
-			_, _, err = tsd.TouchChangedKeysFromHistory(tx, minTxNum, maxTxNum+1)
-			if err != nil {
-				return nil, err
-			}
-			historicalStateRoot, err := tsd.ComputeCommitment(ctx, ttx, true, baseBlockNum, maxTxNum, "commitment-from-history", nil)
-			if err != nil {
-				return nil, err
-			}
-			r.logger.Debug("Historical state", "historicalStateRoot", common.Bytes2Hex(historicalStateRoot))
+		trie := tsd.GetCommitmentCtx()
+		trie.SetStateReader(commitmentdb.NewCommitmentReplayStateReaderForDomain(ttx, tx, tsd, trie.CommitmentDomain(), maxTxNum+1))
+		r.logger.Debug("Touch historical keys", "fromTxNum", minTxNum, "toTxNum", maxTxNum+1)
+		_, _, err = tsd.TouchChangedKeysFromHistory(tx, minTxNum, maxTxNum+1)
+		if err != nil {
+			return nil, err
 		}
+		historicalStateRoot, err := tsd.ComputeCommitment(ctx, ttx, true, baseBlockNum, maxTxNum, "commitment-from-history", nil)
+		if err != nil {
+			return nil, err
+		}
+		r.logger.Debug("Historical state", "historicalStateRoot", common.Bytes2Hex(historicalStateRoot))
 	}
 
 	// Apply custom delta computation to produce the final state root

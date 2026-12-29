@@ -26,6 +26,8 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/stretchr/testify/require"
+
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 )
 
 type openFunc func(context.Context, RunSpec) (commitment.Trie, error)
@@ -45,15 +47,10 @@ type RunSpec struct {
 }
 
 type roundResult struct {
-	State    []byte
-	BlockNum uint64
-	TxNum    uint64
-	Root     []byte
-	Records  map[string][]byte
-	Counts   counts
-	Deltas   []commitment.BranchDelta
-	Err      error
-	Rebuilt  bool
+	Root    []byte
+	Records map[string][]byte
+	Counts  counts
+	Err     error
 }
 
 type observation struct {
@@ -64,20 +61,19 @@ type observation struct {
 
 func OpenHPH(ctx context.Context, spec RunSpec) (commitment.Trie, error) {
 	if spec.Mode == commitment.ModeParallel {
-		return commitment.NewParallelPatriciaHashed(spec.Memory.Open, 20, commitment.DefaultTrieConfig()), nil
+		return v2.NewParallelPatriciaHashed(spec.Memory.Open, 20, commitment.DefaultTrieConfig()), nil
 	}
 	if spec.Mode != commitment.ModeUpdate {
 		return nil, fmt.Errorf("unsupported HPH mode: %s", spec.Mode)
 	}
 	reader, _ := spec.Memory.Open(ctx)
-	return commitment.NewHexPatriciaHashed(20, reader, commitment.DefaultTrieConfig()), nil
+	return v2.NewHexPatriciaHashed(20, reader, commitment.DefaultTrieConfig()), nil
 }
 
 func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) observation {
 	tb.Helper()
 	got := observation{Name: spec.Name, Rounds: make([]roundResult, 0, len(c.Rounds))}
 	state := make(commitmenttest.State)
-	dir := tb.TempDir()
 	var engine commitment.Trie
 	defer func() {
 		if engine != nil {
@@ -91,17 +87,17 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 			engine.Release()
 			engine = nil
 		}
-		round := roundResult{Rebuilt: engine == nil && i != 0}
+		var round roundResult
 		if engine == nil {
 			spec.Memory = NewMemory(spec.Context)
 			engine, round.Err = open(context.Background(), spec)
-			if round.Rebuilt || spec.Fresh {
+			if i != 0 || spec.Fresh {
 				ops = state.Ops()
 			}
 		}
 		spec.Memory.Apply(ops)
 		if round.Err == nil {
-			round.Root, round.Err = process(engine, spec.Mode, dir, ops)
+			round.Root, round.Err = process(engine, spec.Mode, ops)
 			round.Root = bytes.Clone(round.Root)
 			if round.Err == nil && spec.Mode == commitment.ModeCollect {
 				root, err := engine.RootHash()
@@ -120,14 +116,14 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 			engine, round.Err = open(context.Background(), spec)
 			require.NoError(tb, round.Err, label)
 			spec.Memory.Apply(state.Ops())
-			round.Root, round.Err = process(engine, spec.Mode, dir, state.Ops())
+			round.Root, round.Err = process(engine, spec.Mode, state.Ops())
 			require.NoError(tb, round.Err, label)
 			require.Equal(tb, spec.expected[i].Root, round.Root, "%s: rebuilt HPH disagrees", label)
 		}
 		if round.Err == nil && spec.Reload {
-			engine = reload(tb, engine, spec, open, &round, uint64(i+1))
+			engine = reload(engine, spec, open, &round, uint64(i+1))
 		}
-		round.Counts, round.Records, round.Deltas = spec.Memory.Counts(), spec.Memory.Records(), spec.Memory.Deltas()
+		round.Counts, round.Records = spec.Memory.Counts(), spec.Memory.Records()
 		got.Rounds = append(got.Rounds, round)
 		if round.Err != nil && engine != nil {
 			engine.Release()
@@ -137,15 +133,15 @@ func execute(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) 
 	return got
 }
 
-func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64) commitment.Trie {
-	tb.Helper()
+func reload(engine commitment.Trie, spec RunSpec, open openFunc, round *roundResult, number uint64) commitment.Trie {
 	codec, ok := engine.(commitment.TrieStateCodec)
 	if !ok {
 		round.Err = fmt.Errorf("engine %s has no state codec", spec.Name)
 		return engine
 	}
-	round.State, round.Err = codec.EncodeState(number, number, nil)
-	if round.Err != nil {
+	state, err := codec.EncodeState(number, number)
+	if err != nil {
+		round.Err = err
 		return engine
 	}
 	engine.Release()
@@ -154,13 +150,14 @@ func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, 
 		return engine
 	}
 	codec = engine.(commitment.TrieStateCodec)
-	round.BlockNum, round.TxNum, round.Err = codec.RestoreState(round.State)
-	if round.Err != nil {
+	blockNum, txNum, err := codec.RestoreState(state)
+	if err != nil {
+		round.Err = err
 		return engine
 	}
-	root, err := process(engine, spec.Mode, tb.TempDir(), nil)
+	root, err := process(engine, spec.Mode, nil)
 	round.Err = err
-	if err == nil && (!bytes.Equal(root, round.Root) || round.BlockNum != number || round.TxNum != number) {
+	if err == nil && (!bytes.Equal(root, round.Root) || blockNum != number || txNum != number) {
 		round.Err = fmt.Errorf("restored root or metadata differs")
 	}
 	return engine
@@ -169,25 +166,16 @@ func reload(tb testing.TB, engine commitment.Trie, spec RunSpec, open openFunc, 
 func check(tb testing.TB, c commitmenttest.Case, got observation) {
 	tb.Helper()
 	require.Len(tb, got.Rounds, len(c.Rounds), "case=%s seed=%d engine=%s", c.ID, c.Seed, got.Name)
-	checkStateReads := len(c.Assertions.StateReadEngines) == 0 || slices.Contains(c.Assertions.StateReadEngines, got.Name)
+	checkStateReads := slices.Contains(c.Assertions.StateReadEngines, got.Name)
 	for i := range got.Rounds {
 		round := &got.Rounds[i]
 		label := fmt.Sprintf("case=%s seed=%d engine=%s round=%d", c.ID, c.Seed, got.Name, i)
 		require.NoError(tb, round.Err, label)
-		if checkStateReads && c.Assertions.ZeroAccountReads {
+		if checkStateReads {
 			require.Zero(tb, round.Counts.AccountReads, label)
-		}
-		if checkStateReads && c.Assertions.ZeroStorageReads {
 			require.Zero(tb, round.Counts.StorageReads, label)
 		}
 	}
-}
-
-func Run(tb testing.TB, c commitmenttest.Case, spec RunSpec, open openFunc) observation {
-	tb.Helper()
-	got := execute(tb, c, spec, open)
-	check(tb, c, got)
-	return got
 }
 
 func Compare(tb testing.TB, c commitmenttest.Case, runs []RunSpec, open openFunc) []observation {
@@ -214,11 +202,14 @@ func Compare(tb testing.TB, c commitmenttest.Case, runs []RunSpec, open openFunc
 	return observations
 }
 
-func process(engine commitment.Trie, mode commitment.Mode, dir string, ops []commitmenttest.Op) ([]byte, error) {
-	updates := commitment.NewUpdates(mode, dir, commitment.KeyToHexNibbleHash)
+func process(engine commitment.Trie, mode commitment.Mode, ops []commitmenttest.Op) ([]byte, error) {
+	updates := commitment.NewUpdates(mode, "", commitment.KeyToHexNibbleHash)
 	defer updates.Close()
 	for _, op := range ops {
 		if op.Read {
+			if engine.Variant() == commitment.VariantCommitmentV3 {
+				continue
+			}
 			updates.TouchPlainKey(string(op.Key), nil, func(*commitment.KeyUpdate, []byte) {})
 		} else {
 			updates.TouchPlainKeyDirect(string(op.Key), Update(op))

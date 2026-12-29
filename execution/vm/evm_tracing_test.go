@@ -17,6 +17,8 @@
 package vm
 
 import (
+	"bytes"
+	"math/big"
 	"slices"
 	"strconv"
 	"testing"
@@ -25,6 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -51,8 +54,8 @@ func TestFrameV2Gas(t *testing.T) {
 		{name: "create", typ: CREATE},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			var entered []mdgas.MdGas
 			var exited []mdgas.MdGasUsage
 			hooks := &tracing.Hooks{
@@ -74,7 +77,7 @@ func TestFrameV2Gas(t *testing.T) {
 					exited = append(exited, gasUsed)
 				},
 			}
-			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
 			initial := mdgas.MdGas{Execution: 200_000, State: params.StateGasPerStorageSet / 2}
 			code := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
 			var remaining mdgas.MdGas
@@ -84,7 +87,7 @@ func TestFrameV2Gas(t *testing.T) {
 				_, _, remaining, used, err = evm.Create(accounts.ZeroAddress, code, initial, uint256.Int{}, nil, false)
 			} else {
 				address := accounts.InternAddress(common.HexToAddress("0x1000"))
-				require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(address, code, tracing.CodeChangeUnspecified))
 				_, remaining, used, err = evm.CallCode(accounts.ZeroAddress, address, nil, initial, uint256.Int{})
 			}
 			require.NoError(t, err)
@@ -106,8 +109,8 @@ func TestFrameV2Selfdestruct(t *testing.T) {
 		{name: "Amsterdam", config: chain.AllProtocolChanges},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			var enters int
 			var exits int
 			hooks := &tracing.Hooks{
@@ -128,8 +131,8 @@ func TestFrameV2Selfdestruct(t *testing.T) {
 				},
 			}
 			address := accounts.InternAddress(common.HexToAddress("0x1000"))
-			require.NoError(t, ibs.SetCode(address, []byte{byte(PUSH1), 0xff, byte(SELFDESTRUCT)}, tracing.CodeChangeUnspecified))
-			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, tc.config, Config{Tracer: hooks})
+			require.NoError(t, ts.SetCode(address, []byte{byte(PUSH1), 0xff, byte(SELFDESTRUCT)}, tracing.CodeChangeUnspecified))
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, tc.config, Config{Tracer: hooks})
 			_, _, _, err := evm.CallCode(address, address, nil, mdgas.MdGas{Execution: 200_000}, uint256.Int{})
 			require.NoError(t, err)
 			require.Equal(t, 1, enters)
@@ -139,8 +142,8 @@ func TestFrameV2Selfdestruct(t *testing.T) {
 }
 
 func TestOpcodeV2StateGas(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	type step struct {
 		pc   uint64
 		op   OpCode
@@ -154,8 +157,8 @@ func TestOpcodeV2StateGas(t *testing.T) {
 		require.NotNil(t, scope)
 		steps = append(steps, step{pc: pc, op: OpCode(op), gas: gas, cost: cost})
 	}}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
 	initial := mdgas.MdGas{Execution: 200_000, State: params.StateGasPerStorageSet}
 	_, remaining, _, err := evm.Run(contract, initial, nil, false)
@@ -170,8 +173,8 @@ func TestOpcodeV2StateGas(t *testing.T) {
 
 func TestOpcodeV2StateRefill(t *testing.T) {
 	for _, reservoir := range []uint64{0, params.StateGasPerStorageSet / 2, params.StateGasPerStorageSet} {
-		ibs := state.New(state.NewNoopReader())
-		t.Cleanup(ibs.Close)
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
 		var costs []int64
 		hooks := &tracing.Hooks{OnOpcodeV2: func(_ uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, _ tracing.OpContext, _ []byte, _ int, err error) {
 			require.NoError(t, err)
@@ -179,8 +182,8 @@ func TestOpcodeV2StateRefill(t *testing.T) {
 				costs = append(costs, cost.State)
 			}
 		}}
-		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-		contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+		contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		contract.Code = []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(SSTORE)}
 		initial := mdgas.MdGas{Execution: 200_000, State: reservoir}
 		_, remaining, used, err := evm.Run(contract, initial, nil, false)
@@ -220,8 +223,8 @@ func TestOpcodeV2ChargeFailure(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			var failures int
 			hooks := &tracing.Hooks{
 				OnOpcodeV2: func(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.MdGasCost, _ tracing.OpContext, _ []byte, _ int, err error) {
@@ -239,8 +242,8 @@ func TestOpcodeV2ChargeFailure(t *testing.T) {
 					t.Fatal("charging failures must use the opcode hook")
 				},
 			}
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-			contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+			contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			contract.Code = tc.code
 			_, _, _, err := evm.Run(contract, tc.initial, nil, false)
 			require.ErrorIs(t, err, ErrOutOfGas)
@@ -250,8 +253,8 @@ func TestOpcodeV2ChargeFailure(t *testing.T) {
 }
 
 func TestFaultV2(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var faults int
 	hooks := &tracing.Hooks{
 		OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, err error) {
@@ -271,8 +274,8 @@ func TestFaultV2(t *testing.T) {
 			require.ErrorIs(t, err, ErrInvalidJump)
 		},
 	}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH1), 0xff, byte(JUMP)}
 	_, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 100, State: 50}, nil, false)
 	require.ErrorIs(t, err, ErrInvalidJump)
@@ -280,14 +283,14 @@ func TestFaultV2(t *testing.T) {
 }
 
 func TestGasChangeV2FailedOpcodeCharge(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var changes []gasChange
 	hooks := &tracing.Hooks{OnGasChangeV2: func(old, new mdgas.MdGas, reason tracing.GasChangeReason) {
 		changes = append(changes, gasChange{old: old, new: new, reason: reason})
 	}}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(MSTORE)}
 	_, remaining, _, err := evm.Run(contract, mdgas.MdGas{Execution: 11}, nil, false)
 	require.ErrorIs(t, err, ErrOutOfGas)
@@ -299,14 +302,14 @@ func TestGasChangeV2FailedOpcodeCharge(t *testing.T) {
 }
 
 func TestGasChangeV2StateCharge(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var changes []gasChange
 	hooks := &tracing.Hooks{OnGasChangeV2: func(old, new mdgas.MdGas, reason tracing.GasChangeReason) {
 		changes = append(changes, gasChange{old: old, new: new, reason: reason})
 	}}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(STOP)}
 	initial := mdgas.MdGas{Execution: 200_000, State: params.StateGasPerStorageSet}
 	_, remaining, used, err := evm.Run(contract, initial, nil, false)
@@ -324,13 +327,13 @@ func TestGasChangeV2StateCharge(t *testing.T) {
 }
 
 func TestGasChangeV2Revert(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	address := accounts.InternAddress(common.HexToAddress("0x1000"))
 	code := []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE), byte(PUSH0), byte(PUSH0), byte(REVERT)}
-	require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(address, code, tracing.CodeChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 	initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
 	_, remaining, _, err := evm.CallCode(accounts.ZeroAddress, address, nil, initial, uint256.Int{})
 	require.ErrorIs(t, err, ErrExecutionReverted)
@@ -341,15 +344,15 @@ func TestGasChangeV2Revert(t *testing.T) {
 }
 
 func TestGasChangeV2NestedCall(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	parent := accounts.InternAddress(common.HexToAddress("0x1000"))
 	child := accounts.InternAddress(common.HexToAddress("0x1001"))
 	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 1, byte(GAS), byte(DELEGATECALL), byte(STOP)}
-	require.NoError(t, ibs.SetCode(parent, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(child, []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(parent, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(child, []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, tracing.CodeChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 	initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
 	_, remaining, used, err := evm.CallCode(accounts.ZeroAddress, parent, nil, initial, uint256.Int{})
 	require.NoError(t, err)
@@ -367,8 +370,8 @@ func TestGasChangeV2NestedCall(t *testing.T) {
 }
 
 func TestGasChangeV2OpcodeReportsCurrentBalance(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var scope *CallContext
 	var opcodeGasChanges int
 	hooks := &tracing.Hooks{
@@ -386,8 +389,8 @@ func TestGasChangeV2OpcodeReportsCurrentBalance(t *testing.T) {
 			}
 		},
 	}
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
-	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 1, byte(GAS), byte(DELEGATECALL)}
 	_, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 200_000, State: 50_000}, nil, false)
 	require.NoError(t, err)
@@ -446,10 +449,10 @@ func TestGasChangeV2Precompile(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			recorder := &gasTraceRecorder{t: t}
-			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 			initial := mdgas.MdGas{Execution: tc.executionGas, State: 50_000}
 			_, remaining, used, err := evm.CallCode(accounts.ZeroAddress, accounts.InternAddress(common.HexToAddress("0x04")), nil, initial, uint256.Int{})
 			require.ErrorIs(t, err, tc.err)
@@ -461,19 +464,86 @@ func TestGasChangeV2Precompile(t *testing.T) {
 	}
 }
 
-func TestGasChangeV2CodeDeposit(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(_ evmtypes.IntraBlockState, _ accounts.Address, value uint256.Int) (bool, error) {
-		return value.IsZero(), nil
-	}}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
-	_, _, _, _, err := evm.Create(accounts.ZeroAddress, []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)},
-		mdgas.MdGas{Execution: 200_000, State: 50_000}, uint256.Int{}, nil, false)
+func TestGasChangeV2Ecrecover(t *testing.T) {
+	tests, err := loadJson("ecRecover")
 	require.NoError(t, err)
-	require.True(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
-		return change.reason == tracing.GasChangeCallCodeStorage && change.old.State == change.new.State+params.CostPerStateByte
-	}))
+	for _, test := range tests {
+		if test.Expected == "" {
+			continue
+		}
+		t.Run(test.Name, func(t *testing.T) {
+			config := chain.AllProtocolChanges.Copy()
+			config.BogotaTime = new(uint64)
+			input, expected := common.FromHex(test.Input), common.FromHex(test.Expected)
+			signer := accounts.InternAddress(common.BytesToAddress(expected))
+			precompile := accounts.InternAddress(common.HexToAddress("0x01"))
+			for _, tc := range []struct {
+				name    string
+				code    []byte
+				output  []byte
+				gas     uint64
+				gasUsed uint64
+				warm    bool
+				err     error
+			}{
+				{name: "base out of gas", gas: 2999, gasUsed: 2999, err: ErrOutOfGas},
+				{name: "empty after base", gas: 3000, gasUsed: 3000, err: ErrOutOfGas},
+				{name: "cold check out of gas", gas: 6099, gasUsed: 6099, err: ErrOutOfGas},
+				{name: "empty code", output: expected, gas: 10_000, gasUsed: 6100},
+				{name: "warm check out of gas", gas: 3199, gasUsed: 3199, warm: true, err: ErrOutOfGas},
+				{name: "rejected code", code: []byte{byte(STOP)}, gas: 10_000, gasUsed: 3200, warm: true},
+				{name: "delegation", code: types.AddressToDelegation(accounts.ZeroAddress), output: expected, gas: 10_000, gasUsed: 3200, warm: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					ts := state.New(state.NewNoopReader())
+					defer ts.Close()
+					require.NoError(t, ts.SetCode(signer, tc.code, tracing.CodeChangeUnspecified))
+					if tc.warm {
+						ts.AddAddressToAccessList(signer)
+					}
+					recorder := &gasTraceRecorder{t: t}
+					evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+					initial := mdgas.MdGas{Execution: tc.gas, State: 50_000}
+					output, remaining, used, err := evm.StaticCall(accounts.ZeroAddress, precompile, input, initial)
+					require.ErrorIs(t, err, tc.err)
+					require.Equal(t, tc.output, output)
+					require.Equal(t, mdgas.MdGas{Execution: initial.Execution - tc.gasUsed, State: initial.State}, remaining)
+					require.Equal(t, mdgas.MdGasUsage{Execution: tc.gasUsed}, used)
+					var tracedGas uint64
+					for _, change := range recorder.changes {
+						if change.reason == tracing.GasChangeCallPrecompiledContract || change.reason == tracing.GasChangeCallFailedExecution {
+							tracedGas += change.old.Execution - change.new.Execution
+						}
+					}
+					require.Equal(t, tc.gasUsed, tracedGas)
+				})
+			}
+		})
+	}
+}
+
+func TestGasChangeV2CodeDeposit(t *testing.T) {
+	for _, frame := range []bool{false, true} {
+		t.Run(map[bool]string{false: "ordinary", true: "frame"}[frame], func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			recorder := &gasTraceRecorder{t: t}
+			evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(_ evmtypes.TransactionState, _ accounts.Address, value uint256.Int) (bool, error) {
+				return value.IsZero(), nil
+			}}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+			initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
+			if frame {
+				tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: initial}}}
+				evm.FrameContext = ts.NewFrameContext(tx, uint256.Int{})
+			}
+			_, _, _, _, err := evm.Create(accounts.ZeroAddress, []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)},
+				initial, uint256.Int{}, nil, false)
+			require.NoError(t, err)
+			require.True(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
+				return change.reason == tracing.GasChangeCallCodeStorage && change.old.State == change.new.State+params.CostPerStateByte
+			}))
+		})
+	}
 }
 
 func TestGasChangeV2FailedCodeDeposit(t *testing.T) {
@@ -497,10 +567,10 @@ func TestGasChangeV2FailedCodeDeposit(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			recorder := &gasTraceRecorder{t: t}
-			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 			ret, _, remaining, used, err := evm.Create(accounts.ZeroAddress, []byte{byte(PUSH1), 1, byte(PUSH0), byte(RETURN)},
 				tc.initial, uint256.Int{}, nil, false)
 			require.ErrorIs(t, err, ErrCodeStoreOutOfGas)
@@ -522,15 +592,15 @@ func TestGasChangeV2NestedCreate(t *testing.T) {
 	for _, op := range []OpCode{CREATE, CREATE2} {
 		for _, reservoir := range []uint64{0, params.StateGasNewAccount / 2, params.StateGasNewAccount} {
 			t.Run(op.String()+"/"+strconv.FormatUint(reservoir, 10), func(t *testing.T) {
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
 				address := accounts.InternAddress(common.HexToAddress("0x1000"))
 				code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0)}
 				if op == CREATE2 {
 					code = append(code, byte(PUSH0))
 				}
 				code = append(code, byte(op))
-				require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(address, code, tracing.CodeChangeUnspecified))
 				recorder := &gasTraceRecorder{t: t}
 				hooks := recorder.hooks()
 				var costs []mdgas.MdGasCost
@@ -540,7 +610,7 @@ func TestGasChangeV2NestedCreate(t *testing.T) {
 						costs = append(costs, cost)
 					}
 				}
-				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
+				evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
 				_, _, used, err := evm.CallCode(accounts.ZeroAddress, address, nil, mdgas.MdGas{Execution: 500_000, State: reservoir}, uint256.Int{})
 				require.NoError(t, err)
 				require.Len(t, costs, 1)
@@ -559,23 +629,23 @@ func TestGasChangeV2NestedCreate(t *testing.T) {
 }
 
 func gasTraceBlockContext() evmtypes.BlockContext {
-	return evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(ibs evmtypes.IntraBlockState, address accounts.Address, value uint256.Int) (bool, error) {
-		balance, err := ibs.GetBalance(address)
+	return evmtypes.BlockContext{Transfer: misc.Transfer, CanTransfer: func(ts evmtypes.TransactionState, address accounts.Address, value uint256.Int) (bool, error) {
+		balance, err := ts.GetBalance(address)
 		return balance.Cmp(&value) >= 0, err
 	}}
 }
 
 func TestGasChangeV2CallStipend(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	parent := accounts.InternAddress(common.HexToAddress("0x1000"))
 	child := accounts.InternAddress(common.HexToAddress("0x1001"))
 	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x10, 1, byte(GAS), byte(CALL)}
-	require.NoError(t, ibs.SetCode(parent, code, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(child, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetBalance(accounts.ZeroAddress, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(parent, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(child, []byte{byte(STOP)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(accounts.ZeroAddress, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 	initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
 	_, remaining, _, err := evm.CallCode(accounts.ZeroAddress, parent, nil, initial, uint256.Int{})
 	require.NoError(t, err)
@@ -592,13 +662,13 @@ func TestGasChangeV2CallStipend(t *testing.T) {
 }
 
 func TestGasChangeV2FailedCreateRefund(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	address := accounts.InternAddress(common.HexToAddress("0x1000"))
 	code := []byte{byte(PUSH1), byte(INVALID), byte(PUSH0), byte(MSTORE8), byte(PUSH1), 1, byte(PUSH0), byte(PUSH0), byte(CREATE)}
-	require.NoError(t, ibs.SetCode(address, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(address, code, tracing.CodeChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 	_, remaining, _, err := evm.CallCode(accounts.ZeroAddress, address, nil, mdgas.MdGas{Execution: 200_000, State: 50_000}, uint256.Int{})
 	require.NoError(t, err)
 	require.EqualValues(t, 50_000, remaining.State)
@@ -607,13 +677,58 @@ func TestGasChangeV2FailedCreateRefund(t *testing.T) {
 	}))
 }
 
-func TestGasChangeV2CreateCollision(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	address := accounts.InternAddress(types.CreateAddress(accounts.ZeroAddress.Value(), 0))
-	require.NoError(t, ibs.SetNonce(address, 1, tracing.NonceChangeUnspecified))
+// newAccountCharged stays set after a CALL charged a new account; a later failing call of
+// another type in the same frame must not refund that charge.
+func TestGasChangeV2FailedStaticCallRefundsNoAccount(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	empty := accounts.InternAddress(common.HexToAddress("0x2000"))
+	reverter := common.HexToAddress("0x1001")
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP),
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL),
+		byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN), // return the STATICCALL result
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetBalance(caller, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(reverter), []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
 	recorder := &gasTraceRecorder{t: t}
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, make([]byte, 32), ret, "the STATICCALL failed")
+	balance, err := ts.GetBalance(empty)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), balance.Uint64(), "the CALL created the account")
+	require.False(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
+		return change.reason == tracing.GasChangeRefundAccountCreation
+	}))
+}
+
+func TestGasChangeV2FailedCallRefundsNewAccount(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	// CALL value 1 to the empty 0x2000 without the balance for it
+	code := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH1), 1, byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL), byte(POP)}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	recorder := &gasTraceRecorder{t: t}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(recorder.changes, func(change gasChange) bool {
+		return change.reason == tracing.GasChangeRefundAccountCreation && change.new == mdgas.MdGas{Execution: change.old.Execution, State: change.old.State + params.StateGasNewAccount}
+	}))
+}
+
+func TestGasChangeV2CreateCollision(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	address := accounts.InternAddress(types.CreateAddress(accounts.ZeroAddress.Value(), 0))
+	require.NoError(t, ts.SetNonce(address, 1, tracing.NonceChangeUnspecified))
+	recorder := &gasTraceRecorder{t: t}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 	initial := mdgas.MdGas{Execution: 200_000, State: 50_000}
 	_, _, remaining, _, err := evm.Create(accounts.ZeroAddress, nil, initial, uint256.Int{}, nil, false)
 	require.ErrorIs(t, err, ErrContractAddressCollision)
@@ -625,11 +740,79 @@ func TestGasChangeV2CreateCollision(t *testing.T) {
 	}, recorder.changes)
 }
 
+func TestGasChangeV2ProtocolVerifierCall(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
+	gas := mdgas.MdGas{Execution: 10_000, State: 50}
+	for _, op := range []OpCode{CALL, CALLCODE, DELEGATECALL, STATICCALL} {
+		t.Run(op.String(), func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			recorder := &gasTraceRecorder{t: t}
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+			var left mdgas.MdGas
+			var err error
+			switch op {
+			case CALL:
+				_, left, _, err = evm.Call(accounts.ZeroAddress, verifier, nil, gas, uint256.Int{}, false)
+			case CALLCODE:
+				_, left, _, err = evm.CallCode(accounts.ZeroAddress, verifier, nil, gas, uint256.Int{})
+			case DELEGATECALL:
+				_, left, _, err = evm.DelegateCall(accounts.ZeroAddress, accounts.ZeroAddress, verifier, nil, uint256.Int{}, gas)
+			case STATICCALL:
+				_, left, _, err = evm.StaticCall(accounts.ZeroAddress, verifier, nil, gas)
+			}
+			require.ErrorIs(t, err, ErrProtocolVerifierCall)
+			require.Equal(t, mdgas.MdGas{State: gas.State}, left)
+			require.Equal(t, []gasChange{
+				{new: gas, reason: tracing.GasChangeCallInitialBalance},
+				{old: gas, new: left, reason: tracing.GasChangeCallFailedExecution},
+				{old: left, reason: tracing.GasChangeCallLeftOverReturned},
+			}, recorder.changes)
+		})
+	}
+}
+
+func TestGasChangeV2ContractProof(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	target := common.HexToAddress("0x1000")
+	for _, tc := range []struct {
+		name    string
+		code    []byte
+		err     error
+		unspent uint64
+		reason  tracing.GasChangeReason
+	}{
+		{"success", []byte{byte(PUSH0), byte(STOP)}, nil, 6_998, tracing.GasChangeCallProof},
+		{"exceptional halt", []byte{byte(PUSH0), byte(INVALID)}, &ErrInvalidOpCode{}, 6_998, tracing.GasChangeCallFailedExecution},
+		{"empty verifier", nil, ErrExecutionReverted, 7_000, tracing.GasChangeCallFailedExecution},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(accounts.InternAddress(target), tc.code, tracing.CodeChangeUnspecified))
+			recorder := &gasTraceRecorder{t: t}
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, config, Config{Tracer: recorder.hooks()})
+			claimKey, claimMsg := common.Hash{1}, common.Hash{}
+			frame := types.NewFrameClaim(target, claimKey[:], claimMsg[:]).ProofFrame(nil, 10_000)
+			evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{frame}}, uint256.Int{})
+			_, left, err := evm.ExecuteTransactionFrame()
+			require.ErrorIs(t, err, tc.err)
+			require.Zero(t, left)
+			require.Equal(t, gasChange{old: frame.Limits, new: mdgas.MdGas{Execution: 7_000}, reason: tracing.GasChangeCallFrameEntry}, recorder.changes[1])
+			last := recorder.changes[len(recorder.changes)-1]
+			require.Equal(t, gasChange{old: mdgas.MdGas{Execution: tc.unspent}, reason: tc.reason}, last)
+		})
+	}
+}
+
 func TestGasChangeV2ChildRefill(t *testing.T) {
 	for _, revert := range []bool{false, true} {
 		t.Run(map[bool]string{false: "success", true: "revert"}[revert], func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
 			parent := accounts.InternAddress(common.HexToAddress("0x1000"))
 			child := accounts.InternAddress(common.HexToAddress("0x1001"))
 			code := []byte{byte(PUSH1), 1, byte(PUSH0), byte(SSTORE), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 1, byte(GAS), byte(DELEGATECALL)}
@@ -637,10 +820,10 @@ func TestGasChangeV2ChildRefill(t *testing.T) {
 			if revert {
 				childCode = append(childCode, byte(PUSH0), byte(PUSH0), byte(REVERT))
 			}
-			require.NoError(t, ibs.SetCode(parent, code, tracing.CodeChangeUnspecified))
-			require.NoError(t, ibs.SetCode(child, childCode, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(parent, code, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(child, childCode, tracing.CodeChangeUnspecified))
 			recorder := &gasTraceRecorder{t: t}
-			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
+			evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: recorder.hooks()})
 			_, _, used, err := evm.CallCode(accounts.ZeroAddress, parent, nil, mdgas.MdGas{Execution: 500_000}, uint256.Int{})
 			require.NoError(t, err)
 			if revert {
@@ -674,10 +857,10 @@ func (r *gasTraceRecorder) hooks() *tracing.Hooks {
 }
 
 func TestGasChangeV2FrameBalances(t *testing.T) {
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	address := accounts.InternAddress(common.HexToAddress("0x1000"))
-	require.NoError(t, ibs.SetCode(address, []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(address, []byte{byte(PUSH1), 1, byte(PUSH1), 0, byte(SSTORE)}, tracing.CodeChangeUnspecified))
 	var balance mdgas.MdGas
 	var changes []gasChange
 	hooks := &tracing.Hooks{OnGasChangeV2: func(old, new mdgas.MdGas, reason tracing.GasChangeReason) {
@@ -685,7 +868,7 @@ func TestGasChangeV2FrameBalances(t *testing.T) {
 		balance = new
 		changes = append(changes, gasChange{old: old, new: new, reason: reason})
 	}}
-	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, Config{Tracer: hooks})
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
 	initial := mdgas.MdGas{Execution: 200_000, State: 2 * params.StateGasPerStorageSet}
 	_, remaining, _, err := evm.CallCode(accounts.ZeroAddress, address, nil, initial, uint256.Int{})
 	require.NoError(t, err)
@@ -693,4 +876,301 @@ func TestGasChangeV2FrameBalances(t *testing.T) {
 	require.Equal(t, gasChange{new: initial, reason: tracing.GasChangeCallInitialBalance}, changes[0])
 	require.Equal(t, gasChange{old: remaining, reason: tracing.GasChangeCallLeftOverReturned}, changes[len(changes)-1])
 	require.Zero(t, balance)
+}
+
+func callerOf(callee byte) []byte {
+	return []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, callee, byte(GAS), byte(CALL)}
+}
+
+func creatorOf(initCode []byte) []byte {
+	var code []byte
+	for i, b := range initCode {
+		code = append(code, byte(PUSH1), b, byte(PUSH1), byte(i), byte(MSTORE8))
+	}
+	return append(code, byte(PUSH1), byte(len(initCode)), byte(PUSH0), byte(PUSH0), byte(CREATE), byte(POP))
+}
+
+func TestCallHooksInstalledMidCallTraceOnlyLaterCalls(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	callTwice := slices.Concat(callerOf(0x01), []byte{byte(POP)}, callerOf(0x01), []byte{byte(POP)})
+	require.NoError(t, ts.SetCode(caller, callTwice, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.HexToAddress("0x1001")), []byte{byte(PUSH0), byte(POP)}, tracing.CodeChangeUnspecified))
+	var enters, exits int
+	hooks := &tracing.Hooks{}
+	hooks.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+		if depth == 2 && hooks.OnExit == nil {
+			hooks.OnEnter = func(int, byte, accounts.Address, accounts.Address, bool, []byte, uint64, uint256.Int, []byte) {
+				enters++
+			}
+			hooks.OnExit = func(int, []byte, uint64, error, bool) { exits++ }
+		}
+	}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, enters, "the second call")
+	require.Equal(t, 1, exits, "the second call")
+}
+
+func TestRunFromRefundHookKeepsCallResult(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	// slot 0 = the CALL result
+	require.NoError(t, ts.SetCode(caller, append(callerOf(0x01), byte(PUSH0), byte(SSTORE)), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.HexToAddress("0x1001")), []byte{byte(PUSH0), byte(POP)}, tracing.CodeChangeUnspecified))
+	var evm *EVM
+	ran := false
+	hooks := &tracing.Hooks{OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+		if reason != tracing.GasChangeCallLeftOverRefunded || ran {
+			return
+		}
+		ran = true
+		contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+		contract.Code = []byte{byte(PUSH1), 0x55, byte(PUSH1), 0x55, byte(PUSH1), 0x55}
+		_, _, _, err := evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, false)
+		require.NoError(t, err)
+	}}
+	evm = NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.True(t, ran)
+	v, err := ts.GetState(caller, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64())
+}
+
+func TestOpcodeHookGetsNoErrorAcrossFrames(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ts.SetCode(caller, append(callerOf(0x01), byte(POP)), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.HexToAddress("0x1001")), []byte{byte(PUSH0), byte(PUSH0), byte(REVERT)}, tracing.CodeChangeUnspecified))
+	ops := 0
+	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, _ int, err error) {
+		ops++
+		require.NoError(t, err)
+	}}
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Positive(t, ops)
+}
+
+func newHookTestEVM(t *testing.T, hooks *tracing.Hooks, codes map[uint16][]byte) (*EVM, *state.TransactionState) {
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	for addr, code := range codes {
+		require.NoError(t, ts.SetCode(accounts.InternAddress(common.BigToAddress(new(big.Int).SetUint64(uint64(addr)))), code, tracing.CodeChangeUnspecified))
+	}
+	return NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks}), ts
+}
+
+func callHookTestEVM(evm *EVM) error {
+	_, _, _, err := evm.Call(accounts.ZeroAddress, accounts.InternAddress(common.HexToAddress("0x1000")), nil, mdgas.MdGas{Execution: 200_000, State: 1 << 20}, uint256.Int{}, false)
+	return err
+}
+
+func TestCallFromOpcodeHookRunsBesideTheCallee(t *testing.T) {
+	callee := accounts.InternAddress(common.HexToAddress("0x1001"))
+	var evm *EVM
+	var hookErr error
+	called := false
+	hooks := &tracing.Hooks{OnOpcode: func(_ uint64, op byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+		if depth == 2 && OpCode(op) == SSTORE && !called {
+			called = true
+			_, _, _, hookErr = evm.StaticCall(callee, accounts.InternAddress(common.HexToAddress("0x1002")), nil, mdgas.MdGas{Execution: 10_000})
+		}
+	}}
+	evm, ts := newHookTestEVM(t, hooks, map[uint16][]byte{
+		0x1000: append(callerOf(0x01), byte(POP)),
+		0x1001: {byte(PUSH1), 1, byte(PUSH0), byte(SSTORE)}, // slot 0 = 1
+		0x1002: {byte(PUSH0), byte(POP)},
+	})
+	require.NoError(t, callHookTestEVM(evm))
+	require.True(t, called)
+	require.NoError(t, hookErr)
+	v, err := ts.GetState(callee, accounts.InternKey(common.Hash{}))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64(), "the callee's SSTORE ran after the hook's call")
+}
+
+func TestPanicReportsExitsOfOpenCalls(t *testing.T) {
+	var exits []int
+	hooks := &tracing.Hooks{
+		OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if depth == 2 {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) { exits = append(exits, d) },
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.Equal(t, []int{1, 0}, exits)
+}
+
+func TestPanickingExitHookReportsExitsOfOpenCalls(t *testing.T) {
+	var exits []int
+	hooks := &tracing.Hooks{
+		OnOpcode: func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+			if depth == 2 {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+			exits = append(exits, d)
+			panic(d)
+		},
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, 0, func() { _ = callHookTestEVM(evm) })
+	require.Equal(t, []int{1, 0}, exits)
+	require.Zero(t, evm.depth)
+}
+
+func TestRunFromRootGasHookKeepsTheRootResult(t *testing.T) {
+	to := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returnOnes := Contract{Code: []byte{byte(PUSH0), byte(NOT), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}}
+	var evm *EVM
+	var inner []byte
+	hooks := &tracing.Hooks{OnGasChange: func(_, _ uint64, reason tracing.GasChangeReason) {
+		if reason == tracing.GasChangeCallLeftOverReturned && inner == nil {
+			var err error
+			inner, _, _, err = evm.Run(returnOnes, mdgas.MdGas{Execution: 10_000}, nil, false)
+			require.NoError(t, err)
+		}
+	}}
+	evm, ts := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: {byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}})
+	prepareTx(evm, ts, to)
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, to, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{0xff}, 32), inner)
+	require.Equal(t, make([]byte, 32), ret)
+}
+
+func TestExitHookRunsAtTheCallerDepth(t *testing.T) {
+	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(GAS), byte(STATICCALL), byte(POP)}
+	var evm *EVM
+	var depths []int
+	var readOnly []bool
+	hooks := &tracing.Hooks{OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+		depths, readOnly = append(depths, evm.depth), append(readOnly, evm.readOnly)
+	}}
+	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: staticCall, 0x1001: {byte(PUSH0), byte(POP)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, []int{1, 0}, depths)
+	require.Equal(t, []bool{false, false}, readOnly)
+}
+
+func TestOpcodeHookInstalledOnEnterTracesTheCallee(t *testing.T) {
+	calleeOps := 0
+	hooks := &tracing.Hooks{}
+	hooks.OnEnter = func(d int, _ byte, _, _ accounts.Address, _ bool, _ []byte, _ uint64, _ uint256.Int, _ []byte) {
+		if d == 1 {
+			hooks.OnOpcode = func(_ uint64, _ byte, _, _ uint64, _ tracing.OpContext, _ []byte, depth int, _ error) {
+				if depth == 2 {
+					calleeOps++
+				}
+			}
+		}
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, 3, calleeOps, "PUSH0, POP and the STOP past the end")
+}
+
+func TestExitHookSnapshotSurvivesItsPanic(t *testing.T) {
+	var ts *state.TransactionState
+	hookSnapshot := -1
+	hooks := &tracing.Hooks{OnExit: func(d int, _ []byte, _ uint64, _ error, _ bool) {
+		if d == 1 {
+			hookSnapshot = ts.PushSnapshot()
+			panic("boom")
+		}
+	}}
+	var evm *EVM
+	evm, ts = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: append(callerOf(0x01), byte(POP)), 0x1001: {byte(PUSH0), byte(POP)}})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.NotPanics(t, func() { ts.RevertToSnapshot(hookSnapshot, nil) })
+}
+
+func TestPanicPickingTheLoopLeavesNoFrame(t *testing.T) {
+	traceInstructions := dbg.TraceInstructions
+	dbg.TraceInstructions = true
+	t.Cleanup(func() { dbg.TraceInstructions = traceInstructions })
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
+	contract.Code = []byte{byte(PUSH0), byte(POP)}
+	require.Panics(t, func() { _, _, _, _ = evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, true) })
+	require.Zero(t, evm.depth)
+	require.False(t, evm.readOnly)
+}
+
+func TestPanickingFailureGasHookReportsTheFailedCall(t *testing.T) {
+	type exit struct {
+		gasUsed  uint64
+		err      error
+		reverted bool
+	}
+	exits := map[int]exit{}
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallFailedExecution {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, gasUsed uint64, err error, reverted bool) {
+			exits[d] = exit{gasUsed, err, reverted}
+		},
+	}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{
+		0x1000: append(callerOf(0x01), byte(POP)),
+		0x1001: {byte(PUSH0), byte(PUSH0), byte(INVALID)},
+	})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.Contains(t, exits, 1)
+	require.Error(t, exits[1].err)
+	require.True(t, exits[1].reverted)
+	require.Equal(t, uint64(2*GasQuickStep), exits[1].gasUsed, "two PUSH0")
+}
+
+func TestFailureGasHookRunsInTheCallerContext(t *testing.T) {
+	staticCall := []byte{byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x10, 0x01, byte(PUSH2), 0x27, 0x10, byte(STATICCALL), byte(POP)}
+	var evm *EVM
+	var depths []int
+	var readOnly []bool
+	hooks := &tracing.Hooks{OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+		if reason == tracing.GasChangeCallFailedExecution {
+			depths, readOnly = append(depths, evm.depth), append(readOnly, evm.readOnly)
+		}
+	}}
+	evm, _ = newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: slices.Concat(staticCall, creatorOf([]byte{byte(INVALID)})), 0x1001: {byte(INVALID)}})
+	require.NoError(t, callHookTestEVM(evm))
+	require.Equal(t, []int{1, 1}, depths, "the STATICCALL and the CREATE")
+	require.Equal(t, []bool{false, false}, readOnly)
+}
+
+func TestPanickingFailureGasHookReportsTheFailedCreate(t *testing.T) {
+	var exitErr error
+	var reverted bool
+	hooks := &tracing.Hooks{
+		OnGasChangeV2: func(_, _ mdgas.MdGas, reason tracing.GasChangeReason) {
+			if reason == tracing.GasChangeCallFailedExecution {
+				panic("boom")
+			}
+		},
+		OnExit: func(d int, _ []byte, _ uint64, err error, r bool) {
+			if d == 1 {
+				exitErr, reverted = err, r
+			}
+		},
+	}
+	returnEF := []byte{byte(PUSH1), 0xEF, byte(PUSH0), byte(MSTORE8), byte(PUSH1), 1, byte(PUSH0), byte(RETURN)}
+	evm, _ := newHookTestEVM(t, hooks, map[uint16][]byte{0x1000: creatorOf(returnEF)})
+	require.PanicsWithValue(t, "boom", func() { _ = callHookTestEVM(evm) })
+	require.ErrorIs(t, exitErr, ErrInvalidCode)
+	require.True(t, reverted)
 }

@@ -43,6 +43,44 @@ func (m *MockDataColumnSidecarService) EXPECT() *MockDataColumnSidecarServiceMoc
 	return m.recorder
 }
 
+// ClaimColumns mocks base method.
+func (m *MockDataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSidecar) func(context.Context) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ClaimColumns", sidecars)
+	ret0, _ := ret[0].(func(context.Context))
+	return ret0
+}
+
+// ClaimColumns indicates an expected call of ClaimColumns.
+func (mr *MockDataColumnSidecarServiceMockRecorder) ClaimColumns(sidecars any) *MockDataColumnSidecarServiceClaimColumnsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ClaimColumns", reflect.TypeOf((*MockDataColumnSidecarService)(nil).ClaimColumns), sidecars)
+	return &MockDataColumnSidecarServiceClaimColumnsCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceClaimColumnsCall wrap *gomock.Call
+type MockDataColumnSidecarServiceClaimColumnsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceClaimColumnsCall) Return(publish func(context.Context)) *MockDataColumnSidecarServiceClaimColumnsCall {
+	c.Call = c.Call.Return(publish)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceClaimColumnsCall) Do(f func([]*cltypes.DataColumnSidecar) func(context.Context)) *MockDataColumnSidecarServiceClaimColumnsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceClaimColumnsCall) DoAndReturn(f func([]*cltypes.DataColumnSidecar) func(context.Context)) *MockDataColumnSidecarServiceClaimColumnsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // DecodeGossipMessage mocks base method.
 func (m *MockDataColumnSidecarService) DecodeGossipMessage(pid peer.ID, data []byte, version clparams.StateVersion) (*cltypes.DataColumnSidecar, error) {
 	m.ctrl.T.Helper()
@@ -154,6 +192,116 @@ func (c *MockDataColumnSidecarServiceProcessMessageCall) Do(f func(context.Conte
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockDataColumnSidecarServiceProcessMessageCall) DoAndReturn(f func(context.Context, *uint64, *cltypes.DataColumnSidecar) error) *MockDataColumnSidecarServiceProcessMessageCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// PublishColumns mocks base method.
+func (m *MockDataColumnSidecarService) PublishColumns(ctx context.Context, sidecars []*cltypes.DataColumnSidecar) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PublishColumns", ctx, sidecars)
+}
+
+// PublishColumns indicates an expected call of PublishColumns.
+func (mr *MockDataColumnSidecarServiceMockRecorder) PublishColumns(ctx, sidecars any) *MockDataColumnSidecarServicePublishColumnsCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishColumns", reflect.TypeOf((*MockDataColumnSidecarService)(nil).PublishColumns), ctx, sidecars)
+	return &MockDataColumnSidecarServicePublishColumnsCall{Call: call}
+}
+
+// MockDataColumnSidecarServicePublishColumnsCall wrap *gomock.Call
+type MockDataColumnSidecarServicePublishColumnsCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServicePublishColumnsCall) Return() *MockDataColumnSidecarServicePublishColumnsCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServicePublishColumnsCall) Do(f func(context.Context, []*cltypes.DataColumnSidecar)) *MockDataColumnSidecarServicePublishColumnsCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServicePublishColumnsCall) DoAndReturn(f func(context.Context, []*cltypes.DataColumnSidecar)) *MockDataColumnSidecarServicePublishColumnsCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SetELColumnsImport mocks base method.
+func (m *MockDataColumnSidecarService) SetELColumnsImport(start func(context.Context, *cltypes.DataColumnSidecar)) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetELColumnsImport", start)
+}
+
+// SetELColumnsImport indicates an expected call of SetELColumnsImport.
+func (mr *MockDataColumnSidecarServiceMockRecorder) SetELColumnsImport(start any) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetELColumnsImport", reflect.TypeOf((*MockDataColumnSidecarService)(nil).SetELColumnsImport), start)
+	return &MockDataColumnSidecarServiceSetELColumnsImportCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceSetELColumnsImportCall wrap *gomock.Call
+type MockDataColumnSidecarServiceSetELColumnsImportCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) Return() *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) Do(f func(func(context.Context, *cltypes.DataColumnSidecar))) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) DoAndReturn(f func(func(context.Context, *cltypes.DataColumnSidecar))) *MockDataColumnSidecarServiceSetELColumnsImportCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// ValidatePartial mocks base method.
+func (m *MockDataColumnSidecarService) ValidatePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ValidatePartial", ctx, columnIndex, groupID, sidecar)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ValidatePartial indicates an expected call of ValidatePartial.
+func (mr *MockDataColumnSidecarServiceMockRecorder) ValidatePartial(ctx, columnIndex, groupID, sidecar any) *MockDataColumnSidecarServiceValidatePartialCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidatePartial", reflect.TypeOf((*MockDataColumnSidecarService)(nil).ValidatePartial), ctx, columnIndex, groupID, sidecar)
+	return &MockDataColumnSidecarServiceValidatePartialCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceValidatePartialCall wrap *gomock.Call
+type MockDataColumnSidecarServiceValidatePartialCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceValidatePartialCall) Return(arg0 error) *MockDataColumnSidecarServiceValidatePartialCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceValidatePartialCall) Do(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) error) *MockDataColumnSidecarServiceValidatePartialCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceValidatePartialCall) DoAndReturn(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) error) *MockDataColumnSidecarServiceValidatePartialCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

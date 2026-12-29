@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/big"
 
 	"github.com/holiman/uint256"
 
@@ -39,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	witnesstypes "github.com/erigontech/erigon/execution/commitment/witness"
+	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -52,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 	"github.com/erigontech/erigon/rpc/transactions"
 )
@@ -63,7 +65,7 @@ var (
 )
 
 func rejectPendingState(blockNrOrHash rpc.BlockNumberOrHash) error {
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		return errPendingStateNotSupported
 	}
 	return nil
@@ -99,72 +101,80 @@ const (
 )
 
 // Call implements eth_call. Executes a new message call immediately without creating a transaction on the block chain.
-func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (hexutil.Bytes, error) {
+func (api *APIImpl) Call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, stream *jsonstream.Stream) error {
+	return wrapPrunedHistory(api.call(ctx, args, requestedBlock, stateOverrides, blockOverrides, stream.WriteHex))
+}
+
+// CallBytes is eth_call for Go callers: it returns a copy of the return data.
+func CallBytes(api *APIImpl, ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash) (ret []byte, err error) {
+	err = api.call(ctx, args, blockNrOrHash, nil, nil, func(b []byte) { ret = bytes.Clone(b) })
+	return ret, err
+}
+
+// call passes the return data to use before the pooled call state is released.
+func (api *APIImpl) call(ctx context.Context, args ethapi2.CallArgs, requestedBlock *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides, use func([]byte)) error {
 	blockNrOrHash := blockOrLatest(requestedBlock)
 	if err := rejectPendingState(blockNrOrHash); err != nil {
-		return nil, err
+		return err
 	}
 
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback()
 
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if err := ethapi2.CheckChainID(args.ChainID, chainConfig.ChainID); err != nil {
-		return nil, err
+		return err
 	}
 	engine := api.engine()
 
-	if args.Gas == nil || uint64(*args.Gas) == 0 {
-		args.Gas = (*hexutil.Uint64)(&api.GasCap)
-	}
-
 	header, isLatest, err := api.canonicalHeaderByNumberOrHash(ctx, tx, blockNrOrHash)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if header == nil {
-		return nil, fmt.Errorf("header not found")
+		return fmt.Errorf("header not found")
 	}
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, tx, header.Number.Uint64())
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	err = rpchelper.CheckBlockExecuted(tx, header.Number.Uint64())
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	result, release, err := transactions.DoCall(ctx, engine, args, tx, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api.viewReader(), api.evmCallTimeout)
 	if err != nil {
-		return nil, err
+		return err
 	}
-
-	result, err := transactions.DoCall(ctx, engine, args, tx, blockNrOrHash, header, stateOverrides, blockOverrides, api.GasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
-	if err != nil {
-		return nil, err
-	}
+	defer release()
 
 	if len(result.ReturnData) > api.ReturnDataLimit {
-		return nil, fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.ReturnDataLimit)
+		return fmt.Errorf("call returned result on length %d exceeding --rpc.returndata.limit %d", len(result.ReturnData), api.ReturnDataLimit)
 	}
 
 	if errors.Is(result.Err, vm.ErrExecutionReverted) {
-		return nil, ethapi2.NewRevertError(result)
+		return ethapi2.NewRevertError(result)
 	}
 
-	return result.Return(), result.Err
+	if result.Err != nil {
+		return result.Err
+	}
+	use(result.ReturnData)
+	return nil
 }
 
 // EstimateGas implements eth_estimateGas. Returns an estimate of how much gas is necessary to allow the transaction to complete. The transaction will not be added to the blockchain.
-func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (hexutil.Uint64, error) {
+func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, blockOverrides *ethapi2.BlockOverrides) (_ hexutil.Uint64, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	var args ethapi2.CallArgs
 	// if we actually get CallArgs here, we use them
 	if argsOrNil != nil {
@@ -183,7 +193,7 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	}
 	// The pending block is a proposal with no executed state behind it, so
 	// estimate at the latest executed block instead.
-	if number, ok := blockNrOrHash.Number(); ok && number == rpc.PendingBlockNumber {
+	if blockNrOrHash.IsPending() {
 		blockNrOrHash = &latestExecutedNumOrHash
 	}
 
@@ -210,17 +220,12 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 
 	blockNum := header.Number
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNum.Uint64())
+	err = api.BaseAPI.checkPruneState(ctx, dbtx, blockNum.Uint64())
 	if err != nil {
 		return 0, err
 	}
 
-	err = rpchelper.CheckBlockExecuted(dbtx, header.Number.Uint64())
-	if err != nil {
-		return 0, err
-	}
-
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, dbtx, blockNum.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return 0, err
 	}
@@ -248,19 +253,17 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		hi = params.MaxTxnGasLimit
 	}
 
-	var feeCap *big.Int
+	var feeCap uint256.Int
 	switch {
 	case args.GasPrice != nil && (args.MaxFeePerGas != nil || args.MaxPriorityFeePerGas != nil):
 		return 0, errors.New("both gasPrice and (maxFeePerGas or maxPriorityFeePerGas) specified")
 	case args.GasPrice != nil:
-		feeCap = args.GasPrice.ToInt()
+		feeCap = uint256.Int(*args.GasPrice)
 	case args.MaxFeePerGas != nil:
-		feeCap = args.MaxFeePerGas.ToInt()
-	default:
-		feeCap = common.Big0
+		feeCap = uint256.Int(*args.MaxFeePerGas)
 	}
 
-	caller, err := transactions.NewReusableCaller(engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, *blockNrOrHash, dbtx, api._blockReader, chainConfig, api.evmCallTimeout)
+	caller, err := transactions.NewReusableCaller(ctx, engine, stateReader, stateOverrides, blockOverrides, effectiveHeader, args, api.GasCap, dbtx, api.viewReader(), chainConfig, api.evmCallTimeout)
 	if err != nil {
 		return 0, err
 	}
@@ -269,8 +272,8 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	msg := caller.Message()
 	plainTransfer := len(msg.Data()) == 0 && !msg.To().IsNil() && len(msg.Authorizations()) == 0
 
-	var initialState *state.IntraBlockState
-	if feeCap.Sign() != 0 || plainTransfer {
+	var initialState *state.TransactionState
+	if !feeCap.IsZero() || plainTransfer {
 		initialState, _, err = caller.InitialState()
 		if err != nil {
 			return 0, err
@@ -278,27 +281,26 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 	}
 
 	// Recap the highest gas limit with account's available balance.
-	if feeCap.Sign() != 0 {
+	if !feeCap.IsZero() {
 		balance, err := initialState.GetBalance(accounts.InternAddress(*args.From)) // from can't be nil
 		if err != nil {
 			return 0, err
 		}
-		available := balance.ToBig()
-		value := msg.Value().ToBig()
-		if value.Cmp(available) >= 0 {
+		available := balance
+		if !msg.Value().Lt(&available) {
 			return 0, errors.New("insufficient funds for transfer")
 		}
-		available.Sub(available, value)
+		available.Sub(&available, msg.Value())
 
 		if blobGas := msg.BlobGas(); blobGas > 0 && chainConfig.IsCancun(effectiveHeader.Time) {
-			blobFee := new(big.Int).Mul(msg.MaxFeePerBlobGas().ToBig(), new(big.Int).SetUint64(blobGas))
-			if blobFee.Cmp(available) >= 0 {
+			blobFee, overflow := new(uint256.Int).MulOverflow(msg.MaxFeePerBlobGas(), uint256.NewInt(blobGas))
+			if overflow || !blobFee.Lt(&available) {
 				return 0, protocol.ErrInsufficientFunds
 			}
-			available.Sub(available, blobFee)
+			available.Sub(&available, blobFee)
 		}
 
-		allowance := new(big.Int).Div(available, feeCap)
+		allowance := new(uint256.Int).Div(&available, &feeCap)
 
 		// If the allowance is larger than maximum uint64, skip checking
 		if allowance.IsUint64() && hi > allowance.Uint64() {
@@ -306,8 +308,8 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 			if transfer == nil {
 				transfer = new(hexutil.U256)
 			}
-			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", balance,
-				"sent", transfer.ToInt(), "maxFeePerGas", feeCap, "fundable", allowance)
+			log.Warn("Gas estimation capped by limited funds", "original", hi, "balance", &balance,
+				"sent", (*uint256.Int)(transfer), "maxFeePerGas", &feeCap, "fundable", allowance)
 			hi = allowance.Uint64()
 		}
 	}
@@ -317,11 +319,6 @@ func (api *APIImpl) EstimateGas(ctx context.Context, argsOrNil *ethapi2.CallArgs
 		log.Warn("Caller gas above allowance, capping", "requested", hi, "cap", api.GasCap)
 		hi = api.GasCap
 	}
-
-	// If the transaction is a plain value transfer, short circuit estimation and
-	// directly try 21000. Returning 21000 without any execution is dangerous as
-	// some tx field combos might bump the price up even for plain transfers (e.g.
-	// unused access list items). Ever so slightly wasteful, but safer overall.
 
 	if plainTransfer {
 		codeSize, err := initialState.GetCodeSize(accounts.InternAddress(*args.To))
@@ -440,8 +437,9 @@ func (s StorageKeysInfo) EncodeKey() string {
 	return u.Hex()
 }
 
-// StorageKeys are the storage keys of an eth_getProof request. The spec allows up to 64 hex
-// digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted and read as 0x01.
+// StorageKeys are the storage keys of an eth_getProof or eth_getStorageValues request. The spec
+// allows up to 64 hex digits, so unlike hexutil.Bytes an odd-length key such as 0x1 is accepted
+// and read as 0x01, and a key of more than 32 bytes is rejected.
 type StorageKeys []hexutil.Bytes
 
 // UnmarshalJSON implements json.Unmarshaler.
@@ -459,6 +457,11 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 		if err := keys[i].UnmarshalJSON(key); err != nil {
 			return err
 		}
+		// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
+		// be read as a different slot.
+		if len(keys[i]) > length.Hash {
+			return fmt.Errorf("storage key too long (max %d bytes, got %d)", length.Hash, len(keys[i]))
+		}
 	}
 	*k = keys
 	return nil
@@ -466,48 +469,37 @@ func (k *StorageKeys) UnmarshalJSON(input []byte) error {
 
 // GetProof implements eth_getProof; historical blocks are supported as far back as the commitment history allows.
 func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (*accounts.AccProofResult, error) {
+	proof, _, err := api.proofAt(ctx, address, storageKeys, blockNrOrHashArg)
+	return proof, err
+}
+
+// proofAt builds the proof of eth_getProof and reports whether the account is in the state trie.
+func (api *APIImpl) proofAt(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNrOrHashArg *rpc.BlockNumberOrHash) (*accounts.AccProofResult, bool, error) {
 	blockNrOrHash := blockOrLatest(blockNrOrHashArg)
 	if len(storageKeys) > maxGetProofKeys {
-		return nil, &rpc.CustomError{
+		return nil, false, &rpc.CustomError{
 			Message: fmt.Sprintf("too many storage keys requested (max %d, got %d)", maxGetProofKeys, len(storageKeys)),
 			Code:    rpc.ErrCodeInvalidParams,
 		}
 	}
-	// Hash.SetBytes keeps only the trailing 32 bytes, so an over-long key would silently
-	// be answered with a valid proof for a different slot.
-	for _, storageKey := range storageKeys {
-		if len(storageKey) > length.Hash {
-			return nil, &rpc.CustomError{
-				Message: fmt.Sprintf("storage key too long (max %d bytes, got %d)", length.Hash, len(storageKey)),
-				Code:    rpc.ErrCodeInvalidParams,
-			}
-		}
-	}
 	if err := rejectPendingState(blockNrOrHash); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	roTx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer roTx.Rollback()
 
-	blockNumber, _, isLatest, err := rpchelper.GetCanonicalBlockNumber(ctx, blockNrOrHash, roTx, api._blockReader)
+	blockNumber, _, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, roTx, api._blockReader)
 	if err != nil {
-		return nil, err
-	}
-
-	// A canonical hash exists for blocks the header stage has downloaded but
-	// execution has not reached; the commitment history getProof needs is only
-	// written by execution.
-	if err := rpchelper.CheckBlockExecuted(roTx, blockNumber); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	err = api.BaseAPI.checkPruneState(ctx, roTx, blockNumber)
 	if err != nil {
-		return nil, err
+		return nil, false, wrapPrunedHistory(err)
 	}
 
 	storageKeysConverted := make([]StorageKeysInfo, len(storageKeys))
@@ -515,24 +507,46 @@ func (api *APIImpl) GetProof(ctx context.Context, address common.Address, storag
 		storageKeysConverted[i].Hash.SetBytes(s)
 		storageKeysConverted[i].KeyLength = len(s)
 	}
-	return api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
+	proof, exists, err := api.getProof(ctx, roTx, address, storageKeysConverted, blockNumber, isLatest, api.logger)
+	if err != nil {
+		return nil, false, wrapPrunedHistory(err)
+	}
+	return proof, exists, nil
 }
 
-func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, error) {
+// Account is eth_getAccount's answer.
+type Account struct {
+	Balance     hexutil.U256   `json:"balance"`
+	Nonce       hexutil.Uint64 `json:"nonce"`
+	CodeHash    common.Hash    `json:"codeHash"`
+	StorageRoot common.Hash    `json:"storageRoot"`
+}
+
+// GetAccount implements eth_getAccount. Returns the account at a given address, or nil if it does not exist. The storage
+// root is only in the state trie, so it reads the account as eth_getProof does, with the same block limits.
+func (api *APIImpl) GetAccount(ctx context.Context, address common.Address, blockNrOrHashArg *rpc.BlockNumberOrHash) (*Account, error) {
+	proof, exists, err := api.proofAt(ctx, address, nil, blockNrOrHashArg)
+	if err != nil || !exists {
+		return nil, err
+	}
+	return &Account{Balance: *proof.Balance, Nonce: proof.Nonce, CodeHash: proof.CodeHash, StorageRoot: proof.StorageHash}, nil
+}
+
+func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address common.Address, storageKeys []StorageKeysInfo, blockNumber uint64, isLatest bool, logger log.Logger) (*accounts.AccProofResult, bool, error) {
 	// get the root hash from header to validate proofs along the way
 	header, err := api._blockReader.HeaderByNumber(ctx, roTx, blockNumber)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if header == nil {
-		return nil, fmt.Errorf("header not found for block %d", blockNumber)
+		return nil, false, fmt.Errorf("header not found for block %d", blockNumber)
 	}
 	chainConfig, err := api.chainConfig(ctx, roTx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if chainConfig.IsBinaryTrie(header.Time) {
-		return nil, execctx.ErrBinCommitmentUnsupported
+		return nil, false, execctx.ErrBinCommitmentUnsupported
 	}
 
 	if !isLatest {
@@ -540,28 +554,39 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 	}
 	domains, err := execctx.NewSharedDomains(ctx, roTx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithoutSharedBranchCache(), execctx.WithHexCommitmentOnly())
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer domains.Close()
 	sdCtx := domains.GetCommitmentContext()
 
 	if !isLatest {
+		commitmentHistory, err := api.commitmentHistoryEnabled(roTx)
+		if err != nil {
+			return nil, false, err
+		}
+		if !commitmentHistory {
+			return nil, false, fmt.Errorf("%w: an earlier block requires commitment history, which this node does not keep: sync the node with --prune.include-commitment-history", state.ErrPruned)
+		}
 		// Get first txnum of blockNumber+1 to ensure that correct state root will be restored as of blockNumber has been executed
 		lastTxnInBlock, err := api._txNumReader.Min(ctx, roTx, blockNumber+1)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		commitmentStartingTxNum, err := roTx.Debug().HistoryStartFrom(kv.CommitmentDomain)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if lastTxnInBlock < commitmentStartingTxNum {
-			return nil, fmt.Errorf("%w: commitment start: %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, lastTxnInBlock)
+			return nil, false, fmt.Errorf("%w: commitment start: %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, lastTxnInBlock)
 		}
 
 		sdCtx.SetHistoryStateReader(roTx, lastTxnInBlock)
-		if _, _, err := domains.SeekCommitment(context.Background(), roTx); err != nil {
-			return nil, err
+		_, seekBlockNum, err := domains.SeekCommitment(context.Background(), roTx)
+		if err != nil {
+			return nil, false, err
+		}
+		if seekBlockNum != blockNumber {
+			return nil, false, fmt.Errorf("%w: commitment trie for block %d is at block %d", state.ErrPruned, blockNumber, seekBlockNum)
 		}
 	}
 
@@ -572,10 +597,10 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 
 	nodes, root, err := sdCtx.WitnessNodesByHash(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !bytes.Equal(root, header.Root[:]) {
-		return nil, fmt.Errorf("witness root %x does not match header root %x", root, header.Root[:])
+		return nil, false, fmt.Errorf("witness root %x does not match header root %x", root, header.Root[:])
 	}
 	// set initial response fields
 	proof := &accounts.AccProofResult{
@@ -587,15 +612,15 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 		StorageProof: make([]accounts.StorProofResult, len(storageKeys)),
 	}
 
-	accountProof, accountRLP, err := trie.ProofFromNodes(nodes, root, crypto.Keccak256(address[:]))
+	accountProof, accountRLP, err := witnesstypes.ProofFromNodes(nodes, root, crypto.Keccak256(address[:]))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	proof.AccountProof = toHexBytes(accountProof)
 	var acc accounts.Account
 	if accountRLP != nil {
 		if err := acc.DecodeForHashing(accountRLP); err != nil {
-			return nil, fmt.Errorf("decode account %x from its proof: %w", address, err)
+			return nil, false, fmt.Errorf("decode account %x from its proof: %w", address, err)
 		}
 		proof.Balance = (*hexutil.U256)(new(uint256.Int).Set(&acc.Balance))
 		proof.Nonce = hexutil.Uint64(acc.Nonce)
@@ -610,25 +635,25 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 				Proof: []hexutil.Bytes{},
 			}
 		}
-		return proof, assertProofVerifies(header.Root, proof)
+		return proof, accountRLP != nil, assertProofVerifies(header.Root, proof)
 	}
 
 	// get storage key proofs
 	for i, storageKey := range storageKeys {
 		// Stop early if the RPC request was canceled while proofs are being built.
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		proof.StorageProof[i].Key = storageKey.EncodeKey()
-		storageProof, leaf, err := trie.ProofFromNodes(nodes, acc.Root[:], crypto.Keccak256(storageKey.Hash[:]))
+		storageProof, leaf, err := witnesstypes.ProofFromNodes(nodes, acc.Root[:], crypto.Keccak256(storageKey.Hash[:]))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		value := new(uint256.Int)
 		if leaf != nil {
 			b, _, err := rlp.SplitString(leaf)
 			if err != nil {
-				return nil, fmt.Errorf("decode storage %x of %x from its proof: %w", storageKey.Hash, address, err)
+				return nil, false, fmt.Errorf("decode storage %x of %x from its proof: %w", storageKey.Hash, address, err)
 			}
 			value.SetBytes(b)
 		}
@@ -640,7 +665,7 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 			proof.StorageProof[i].Proof = toHexBytes(storageProof)
 		}
 	}
-	return proof, assertProofVerifies(header.Root, proof)
+	return proof, true, assertProofVerifies(header.Root, proof)
 }
 
 // assertProofVerifies runs only under ERIGON_ASSERT: a serving node relies on the root check.
@@ -668,11 +693,13 @@ func toHexBytes(in [][]byte) []hexutil.Bytes {
 }
 
 func (api *APIImpl) GetWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNrOrHash, 0, true, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *APIImpl) GetTxWitness(ctx context.Context, blockNr rpc.BlockNumberOrHash, txIndex hexutil.Uint) (hexutil.Bytes, error) {
-	return api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	witness, err := api.getWitness(ctx, api.db, blockNr, txIndex, false, api.logger)
+	return witness, wrapPrunedHistory(err)
 }
 
 func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrOrHash rpc.BlockNumberOrHash, txIndex hexutil.Uint, fullBlock bool, logger log.Logger) (hexutil.Bytes, error) {
@@ -720,7 +747,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("eth_getWitness requires commitment history: restart the node with --prune.experimental.include-commitment-history")
+		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
@@ -751,7 +778,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 	if firstTxNumInBlock < commitmentStartingTxNum {
-		return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
+		return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
 	}
 
 	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
@@ -776,7 +803,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if err != nil {
 		return nil, err
 	}
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 	fullEngine, ok := engine.(rules.Engine)
 	if !ok {
 		return nil, errors.New("engine is not rules.Engine")
@@ -796,36 +823,8 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	// debug_executionWitness format that does not apply to this op-stream witness.
 	accessed.Addresses[common.Address(params.SystemAddress.Value())] = struct{}{}
 
-	// A self-destruct / empty-account delete never traverses the account's storage
-	// trie, so the recording reader saw none of its slots. The stateless verifier's
-	// DeleteSubtree clears that subtree structurally and needs it in the witness, so
-	// range the deleted account's parent-state storage and add its slots to the access
-	// set — they become proved keys, so the fold materializes the subtree and the lean
-	// prune keeps it.
-	for delAddr := range accessed.Deleted {
-		to, ok := kv.NextSubtree(delAddr[:])
-		if !ok {
-			to = nil
-		}
-		it, err := tx.RangeAsOf(kv.StorageDomain, delAddr[:], to, firstTxNumInBlock, order.Asc, kv.Unlim)
-		if err != nil {
-			return nil, err
-		}
-		for it.HasNext() {
-			k, v, err := it.Next()
-			if err != nil {
-				it.Close()
-				return nil, err
-			}
-			if len(v) == 0 {
-				continue
-			}
-			if accessed.Storage[delAddr] == nil {
-				accessed.Storage[delAddr] = make(map[common.Hash]struct{})
-			}
-			accessed.Storage[delAddr][common.BytesToHash(k[len(delAddr):])] = struct{}{}
-		}
-		it.Close()
+	if err := addDeletedAccountStorage(tx, firstTxNumInBlock, accessed); err != nil {
+		return nil, err
 	}
 
 	domains, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithoutSharedBranchCache(), execctx.WithHexCommitmentOnly())
@@ -856,7 +855,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	// fold superset, so the op-stream carries the same data and the stateless verifier isn't
 	// fed redundant memoizationOff nodes. leanNodes is the same set, root first, without code
 	// attached — the form the node-set self-verifier consumes.
-	witnessTrie, leanNodes, witnessRoot, err := sdCtx.WitnessLean(ctx, accessed.CodeReads, true /* produceExclusionProofs */)
+	leanNodes, witnessRoot, err := sdCtx.WitnessNodes(ctx, true /* produceExclusionProofs */)
 	if err != nil {
 		return nil, err
 	}
@@ -864,7 +863,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, fmt.Errorf("witness root hash mismatch actual(%x)!=expected(%x)", witnessRoot, expectedParentRoot[:])
 	}
 
-	witness, err := witnessTrie.ExtractWitness(false, nil)
+	witness, err := opstream.Encode(leanNodes, accessed.CodeReads)
 	if err != nil {
 		return nil, err
 	}
@@ -876,10 +875,9 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 
 	if dbg.AssertEnabled {
 		// Gate on the serialized op-stream we actually return: decode it back and confirm it
-		// reconstructs the parent state root. Any lossy/malformed serialization yields a
-		// different (hence wrong) root, so this catches an ExtractWitness/WriteInto defect the
-		// pre-serialization witness-root check above cannot.
-		decodedWitness, err := trie.NewWitnessFromReader(bytes.NewReader(witnessBuffer.Bytes()), false)
+		// rebuilds the parent state root, so an Encode/WriteInto defect that drops or changes a
+		// trie node fails here; the pre-serialization witness-root check above cannot see it.
+		decodedWitness, err := opstream.NewWitnessFromReader(bytes.NewReader(witnessBuffer.Bytes()), false)
 		if err != nil {
 			return nil, fmt.Errorf("decode produced witness: %w", err)
 		}
@@ -918,10 +916,36 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	return bytes.Clone(witnessBuffer.Bytes()), nil
 }
 
+func addDeletedAccountStorage(tx kv.TemporalTx, firstTxNum uint64, accessed *accessedState) error {
+	for delAddr := range accessed.Deleted {
+		to, _ := kv.NextSubtree(delAddr[:])
+		it, err := tx.RangeAsOf(kv.StorageDomain, delAddr[:], to, firstTxNum, order.Asc, kv.Unlim)
+		if err != nil {
+			return err
+		}
+		for it.HasNext() {
+			k, v, err := it.Next()
+			if err != nil {
+				it.Close()
+				return err
+			}
+			if len(v) == 0 {
+				continue
+			}
+			if accessed.Storage[delAddr] == nil {
+				accessed.Storage[delAddr] = make(map[common.Hash]struct{})
+			}
+			accessed.Storage[delAddr][common.BytesToHash(k[len(delAddr):])] = struct{}{}
+		}
+		it.Close()
+	}
+	return nil
+}
+
 // emptyWitnessBytes serializes an empty op-stream witness, used for genesis and
 // empty-touch blocks.
 func emptyWitnessBytes() (hexutil.Bytes, error) {
-	w := trie.NewWitness(make([]trie.WitnessOperator, 0))
+	w := opstream.NewWitness(make([]opstream.WitnessOperator, 0))
 	var buf bytes.Buffer
 	if _, err := w.WriteInto(&buf); err != nil {
 		return nil, err
@@ -960,13 +984,12 @@ func excludeAuthorities(msg *types.Message, chainRules *chain.Rules, excl map[co
 	return nil
 }
 
-// checkIntrinsicGas rejects a message whose gas cannot cover the intrinsic cost of
-// its authorizations. It leaves out the access list, which the tracer strips of
-// excluded addresses before the executor prices it, so the figure stays at or below
-// what the executor charges and a call it would run is never refused here.
+// checkIntrinsicGas checks a lower bound on intrinsic gas before authority
+// recovery. It includes calldata and every authorization. The tracer filters
+// the access list before execution prices it, so this check leaves it out.
 //
-// The EIP-7825 cap the executor applies beside this comparison is gated on CheckGas,
-// which ToMessage leaves false, so enforcing it here would reject calls too.
+// ToMessage leaves CheckGas false, so these calls skip the EIP-7825 cap on
+// declared gas. Execution checks Amsterdam's cap on intrinsic gas separately.
 func checkIntrinsicGas(msg *types.Message, chainRules *chain.Rules) error {
 	contractCreation := msg.To().IsNil()
 	intrinsic, overflow := mdgas.IntrinsicGas(mdgas.IntrinsicGasCalcArgs{
@@ -986,8 +1009,8 @@ func checkIntrinsicGas(msg *types.Message, chainRules *chain.Rules) error {
 	if overflow {
 		return protocol.ErrGasUintOverflow
 	}
-	if required := max(intrinsic.ExecutionGas, intrinsic.FloorGasCost); msg.Gas() < required {
-		return fmt.Errorf("%w: have %d, want %d", protocol.ErrIntrinsicGas, msg.Gas(), required)
+	if intrinsic.ExceedsGasLimit(msg.Gas()) {
+		return fmt.Errorf("%w: have %d, want %d", protocol.ErrIntrinsicGas, msg.Gas(), intrinsic.RequiredGas())
 	}
 	return nil
 }
@@ -995,7 +1018,8 @@ func checkIntrinsicGas(msg *types.Message, chainRules *chain.Rules) error {
 // CreateAccessList implements eth_createAccessList. It creates an access list for the given transaction.
 // If the accesslist creation fails an error is returned.
 // If the transaction itself fails, an vmErr is returned.
-func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (*accessListResult, error) {
+func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, stateOverrides *ethapi2.StateOverrides, optimizeGas *bool) (_ *accessListResult, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	bNrOrHash := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
 	if blockNrOrHash != nil {
 		bNrOrHash = *blockNrOrHash
@@ -1003,6 +1027,8 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	if err := rejectPendingState(bNrOrHash); err != nil {
 		return nil, err
 	}
+	ctx, storeEVM, stopEVMTimeout := setupEVMTimeout(ctx, api.evmCallTimeout)
+	defer stopEVMTimeout()
 
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
@@ -1037,17 +1063,12 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		stateReader = rpchelper.CreateLatestCachedStateReader(cacheView, tx)
 	} else {
 
-		err = api.BaseAPI.checkPruneTransactionHistory(ctx, tx, blockNumber+1)
+		err = api.BaseAPI.checkPruneState(ctx, tx, blockNumber)
 		if err != nil {
 			return nil, err
 		}
 
-		err = rpchelper.CheckBlockExecuted(tx, header.Number.Uint64())
-		if err != nil {
-			return nil, err
-		}
-
-		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, 0, api._txNumReader)
+		stateReader, err = rpchelper.CreateHistoryStateReader(ctx, tx, blockNumber+1, -1, api._txNumReader)
 		if err != nil {
 			return nil, err
 		}
@@ -1062,15 +1083,17 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 	}
 
 	// Retrieve the precompiles since they don't need to be added to the access list
-	blockCtx := transactions.NewEVMBlockContext(engine, header, bNrOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api.viewReader(), chainConfig)
 	args.ZeroUnpricedBlobBaseFee(&blockCtx)
 	rules := blockCtx.Rules(chainConfig)
 	precompiles := vm.ActivePrecompiles(rules)
 	excl := make(map[common.Address]struct{})
-	// Exclude 'from' and precompiles — they are pre-warmed by EIP-2929.
-	// 'to' is intentionally not excluded: its storage slots must appear in the
-	// access list so they are warmed (EIP-2929 warms the address, not its slots).
+	// EIP-2929 pre-warms 'from', 'to' and the precompiles. The tracer leaves an excluded address
+	// out of the list but still records its storage slots, so it appears only with slots.
 	excl[*args.From] = struct{}{}
+	if args.To != nil {
+		excl[*args.To] = struct{}{}
+	}
 	for _, pc := range precompiles {
 		excl[pc.Value()] = struct{}{}
 	}
@@ -1086,32 +1109,45 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 	}
 
+	// State, code and balance overrides are read through the base view; only a
+	// MovePrecompileTo override changes the EVM's precompile set.
+	reader := stateReader
+	var activePrecompiles vm.PrecompiledContracts
+	if stateOverrides != nil {
+		reader, err = ethapi2.NewOverrideReader(stateReader, stateOverrides)
+		if err != nil {
+			return nil, err
+		}
+		if activePrecompiles, err = stateOverrides.ActivePrecompiles(rules); err != nil {
+			return nil, err
+		}
+	}
+
+	// Convergence re-runs the whole message, so the state is reset per iteration
+	// rather than rebuilt: ResetCall keeps the reader and the read-set maps.
+	ts := state.NewPooled(reader)
+	defer state.ReleasePooled(ts)
+
+	// EIP-2929 also pre-warms the created contract, whose address the EVM derives from the
+	// sender's nonce in the state, not from the request.
+	if args.To == nil {
+		nonce, err := ts.GetNonce(accounts.InternAddress(*args.From))
+		if err != nil {
+			return nil, err
+		}
+		excl[types.CreateAddress(*args.From, nonce)] = struct{}{}
+	}
+
 	// Create an initial tracer
 	prevTracer := logger.NewAccessListTracer(nil, excl, nil)
 	if args.AccessList != nil {
 		prevTracer = logger.NewAccessListTracer(*args.AccessList, excl, nil)
 	}
 
-	// Convergence re-runs the whole message, so the state is reset per iteration
-	// rather than rebuilt: Reset keeps the reader and the pooled maps behind it.
-	ibs := state.NewPooled(stateReader)
-	defer state.ReleasePooled(ibs)
-
 	// One convergence iteration: a non-nil result means the access list converged,
 	// otherwise the returned tracer seeds the next iteration.
 	step := func(prevTracer *logger.AccessListTracer) (*accessListResult, *logger.AccessListTracer, error) {
-		ibs.Reset()
-		transactions.VersionedCallState(ibs)
-
-		// Override the fields of specified contracts before execution. Override
-		// edits the precompile set it is given, so each iteration starts fresh.
-		var activePrecompiles vm.PrecompiledContracts
-		if stateOverrides != nil {
-			activePrecompiles = vm.ActivePrecompiledContracts(rules)
-			if err := stateOverrides.Override(ibs, activePrecompiles, rules); err != nil {
-				return nil, nil, err
-			}
-		}
+		transactions.VersionedCallState(ts)
 
 		// The message needs the list; the next tracer is seeded from the maps.
 		accessList := prevTracer.AccessList()
@@ -1132,16 +1168,19 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 
 		// Apply the transaction with the access list tracer
-		tracer := prevTracer.SeedNew(ibs)
+		tracer := prevTracer.SeedNew(ts)
 		config := vm.Config{Tracer: tracer.Hooks(), NoBaseFee: true}
 		txCtx := protocol.NewEVMTxContext(msg)
 
-		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ibs, chainConfig, config)
+		evm := vm.NewEVM(vm.ZeroUnpricedBaseFee(blockCtx, txCtx, config), txCtx, ts, chainConfig, config)
 		evm.SetPrecompiles(activePrecompiles)
-		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		res, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+		storeEVM(evm)
+		res, err := transactions.ApplyCallMessage(evm, msg, engine)
 		if err != nil {
 			return nil, nil, err
+		}
+		if evm.Cancelled() {
+			return nil, nil, fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
 		}
 		if !tracer.Equal(prevTracer) {
 			return nil, tracer, nil
@@ -1152,11 +1191,11 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			errString = res.Err.Error()
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
-		if args.To != nil {
-			optimizeWarmAddrAndAdjustGas(result, *args.To)
-		}
 		if optimizeGas != nil && *optimizeGas {
-			optimizeWarmAddrInAccessList(result, header.Coinbase)
+			// The coinbase is warm since Shanghai (EIP-3651), and always when excl has it.
+			if _, warm := excl[header.Coinbase]; warm || rules.IsShanghai {
+				optimizeWarmAddrInAccessList(result, header.Coinbase)
+			}
 			for addr := range tracer.CreatedContracts() {
 				if !tracer.UsedBeforeCreation(addr) {
 					optimizeWarmAddrInAccessList(result, addr)
@@ -1168,6 +1207,9 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 
 	for {
 		if err := ctx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
+			}
 			return nil, err
 		}
 		result, tracer, err := step(prevTracer)
@@ -1178,6 +1220,7 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 			return result, nil
 		}
 		prevTracer = tracer
+		ts.ResetCall()
 	}
 }
 
@@ -1209,23 +1252,4 @@ func optimizeWarmAddrInAccessList(accessList *accessListResult, addr common.Addr
 
 func removeIndex(s types.AccessList, index int) types.AccessList {
 	return append(s[:index], s[index+1:]...)
-}
-
-// optimizeWarmAddrAndAdjustGas removes a zero-slot entry for addr from the access list
-// and subtracts TxAccessListAddressGas from GasUsed. Use for the recipient address:
-// EIP-2929 pre-warms it for free, so an address-only entry is pure intrinsic-gas overhead
-// with no EVM benefit. Entries with storage keys are left untouched.
-func optimizeWarmAddrAndAdjustGas(accessList *accessListResult, addr common.Address) {
-	for i, entry := range *accessList.Accesslist {
-		if entry.Address != addr {
-			continue
-		}
-		if len(entry.StorageKeys) == 0 {
-			if uint64(accessList.GasUsed) >= params.TxAccessListAddressGas {
-				accessList.GasUsed -= hexutil.Uint64(params.TxAccessListAddressGas)
-			}
-			*accessList.Accesslist = removeIndex(*accessList.Accesslist, i)
-		}
-		return
-	}
 }

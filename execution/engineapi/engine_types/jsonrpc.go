@@ -17,10 +17,13 @@
 package engine_types
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -28,9 +31,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/node/gointerfaces"
-	"github.com/erigontech/erigon/node/gointerfaces/executionproto"
-	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
+	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
 // ExecutionPayload represents an execution payload (aka block)
@@ -57,11 +59,193 @@ type ExecutionPayload struct {
 	SSZVersion      clparams.StateVersion `json:"-"`
 }
 
+func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
+	rest, hexFields := cutHexFields(input)
+	return p.unmarshalJSON(rest, hexFields)
+}
+
+// payloadHexFields are the payload fields that hold most of its bytes.
+type payloadHexFields struct {
+	txs []hexutil.Bytes
+	bal *hexutil.Bytes
+}
+
+// cutHexFields decodes transactions and blockAccessList of the payload object in input, which must be valid JSON, and
+// returns input without them. encoding/json/v2 would check each byte of their strings before hexutil checks it again;
+// hexutil accepts only hex digits, so it is check enough. When a field is not in its plain form or may be duplicated,
+// it returns input and no fields: encoding/json/v2 then decodes all of input and reports any error.
+func cutHexFields(input []byte) (rest []byte, f payloadHexFields) {
+	ok := true
+	var kept [][]byte
+	rpc.ForEachJSONField(input, func(key, value []byte) {
+		switch {
+		case !ok:
+		case string(key) == "transactions":
+			ok = f.txs == nil
+			f.txs = decodeHexList(value)
+			ok = ok && f.txs != nil
+		case string(key) == "blockAccessList":
+			ok = f.bal == nil
+			f.bal = new(hexutil.Bytes)
+			ok = ok && f.bal.UnmarshalJSON(value) == nil
+		default:
+			// An escaped name may spell a field cut here.
+			ok = bytes.IndexByte(key, '\\') < 0
+			// key and value are subslices of input: their capacities give their offsets.
+			kept = append(kept, input[cap(input)-cap(key)-1:cap(input)-cap(value)+len(value)])
+		}
+	})
+	if !ok || f.txs == nil && f.bal == nil {
+		return input, payloadHexFields{}
+	}
+	return slices.Concat([]byte{'{'}, bytes.Join(kept, []byte{','}), []byte{'}'}), f
+}
+
+// decodeHexList decodes a JSON array of hex strings, or returns nil when value is anything else.
+func decodeHexList(value []byte) []hexutil.Bytes {
+	if len(value) == 0 || value[0] != '[' {
+		return nil
+	}
+	list := []hexutil.Bytes{}
+	rpc.ForEachJSONElement(value, func(elem []byte) bool {
+		var b hexutil.Bytes
+		if b.UnmarshalJSON(elem) != nil {
+			list = nil
+			return false
+		}
+		list = append(list, b)
+		return true
+	})
+	return list
+}
+
+func (p *ExecutionPayload) unmarshalJSON(input []byte, hexFields payloadHexFields) error {
+	type plain ExecutionPayload
+	type withdrawal struct {
+		Index     *hexutil.Uint64 `json:"index"`
+		Validator *hexutil.Uint64 `json:"validatorIndex"`
+		Address   *common.Address `json:"address"`
+		Amount    *hexutil.Uint64 `json:"amount"`
+	}
+	var dec struct {
+		plain
+		ParentHash   *common.Hash    `json:"parentHash"`
+		FeeRecipient *common.Address `json:"feeRecipient"`
+		StateRoot    *common.Hash    `json:"stateRoot"`
+		ReceiptsRoot *common.Hash    `json:"receiptsRoot"`
+		LogsBloom    *hexutil.Bytes  `json:"logsBloom"`
+		PrevRandao   *common.Hash    `json:"prevRandao"`
+		BlockNumber  *hexutil.Uint64 `json:"blockNumber"`
+		GasLimit     *hexutil.Uint64 `json:"gasLimit"`
+		GasUsed      *hexutil.Uint64 `json:"gasUsed"`
+		Timestamp    *hexutil.Uint64 `json:"timestamp"`
+		ExtraData    *hexutil.Bytes  `json:"extraData"`
+		BlockHash    *common.Hash    `json:"blockHash"`
+		Withdrawals  []*withdrawal   `json:"withdrawals"`
+	}
+	if err := jsonv2.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	if hexFields.txs != nil {
+		dec.Transactions = hexFields.txs
+	}
+	if hexFields.bal != nil {
+		dec.BlockAccessList = hexFields.bal
+	}
+	switch {
+	case dec.ParentHash == nil:
+		return errors.New("missing required field 'parentHash' for ExecutionPayload")
+	case dec.FeeRecipient == nil:
+		return errors.New("missing required field 'feeRecipient' for ExecutionPayload")
+	case dec.StateRoot == nil:
+		return errors.New("missing required field 'stateRoot' for ExecutionPayload")
+	case dec.ReceiptsRoot == nil:
+		return errors.New("missing required field 'receiptsRoot' for ExecutionPayload")
+	case dec.LogsBloom == nil:
+		return errors.New("missing required field 'logsBloom' for ExecutionPayload")
+	case dec.PrevRandao == nil:
+		return errors.New("missing required field 'prevRandao' for ExecutionPayload")
+	case dec.BlockNumber == nil:
+		return errors.New("missing required field 'blockNumber' for ExecutionPayload")
+	case dec.GasLimit == nil:
+		return errors.New("missing required field 'gasLimit' for ExecutionPayload")
+	case dec.GasUsed == nil:
+		return errors.New("missing required field 'gasUsed' for ExecutionPayload")
+	case dec.Timestamp == nil:
+		return errors.New("missing required field 'timestamp' for ExecutionPayload")
+	case dec.ExtraData == nil:
+		return errors.New("missing required field 'extraData' for ExecutionPayload")
+	case dec.BaseFeePerGas == nil:
+		return errors.New("missing required field 'baseFeePerGas' for ExecutionPayload")
+	case dec.BlockHash == nil:
+		return errors.New("missing required field 'blockHash' for ExecutionPayload")
+	case dec.Transactions == nil:
+		return errors.New("missing required field 'transactions' for ExecutionPayload")
+	}
+	*p = ExecutionPayload(dec.plain)
+	p.ParentHash = *dec.ParentHash
+	p.FeeRecipient = *dec.FeeRecipient
+	p.StateRoot = *dec.StateRoot
+	p.ReceiptsRoot = *dec.ReceiptsRoot
+	p.LogsBloom = *dec.LogsBloom
+	p.PrevRandao = *dec.PrevRandao
+	p.BlockNumber = *dec.BlockNumber
+	p.GasLimit = *dec.GasLimit
+	p.GasUsed = *dec.GasUsed
+	p.Timestamp = *dec.Timestamp
+	p.ExtraData = *dec.ExtraData
+	p.BlockHash = *dec.BlockHash
+	if dec.Withdrawals != nil {
+		p.Withdrawals = make([]*types.Withdrawal, len(dec.Withdrawals))
+		for i, w := range dec.Withdrawals {
+			switch {
+			case w == nil:
+				continue
+			case w.Index == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].index' for ExecutionPayload", i)
+			case w.Validator == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].validatorIndex' for ExecutionPayload", i)
+			case w.Address == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].address' for ExecutionPayload", i)
+			case w.Amount == nil:
+				return fmt.Errorf("missing required field 'withdrawals[%d].amount' for ExecutionPayload", i)
+			}
+			p.Withdrawals[i] = &types.Withdrawal{Index: *w.Index, Validator: *w.Validator, Address: *w.Address, Amount: *w.Amount}
+		}
+	}
+	return nil
+}
+
 // ForkChoiceState is the head/safe/finalized triple of engine_forkchoiceUpdated.
 type ForkChoiceState struct {
 	HeadHash           common.Hash `json:"headBlockHash"`
 	SafeBlockHash      common.Hash `json:"safeBlockHash"`
 	FinalizedBlockHash common.Hash `json:"finalizedBlockHash"`
+}
+
+// UnmarshalJSON requires all three fields: an explicit zero hash is valid, a missing one is not.
+func (s *ForkChoiceState) UnmarshalJSON(input []byte) error {
+	type forkChoiceState struct {
+		HeadHash           *common.Hash `json:"headBlockHash"`
+		SafeBlockHash      *common.Hash `json:"safeBlockHash"`
+		FinalizedBlockHash *common.Hash `json:"finalizedBlockHash"`
+	}
+	var dec forkChoiceState
+	// encoding/json/v2 matches names exactly and rejects duplicates, so only the exact field name counts as present.
+	if err := jsonv2.Unmarshal(input, &dec); err != nil {
+		return err
+	}
+	if dec.HeadHash == nil {
+		return errors.New("missing required field 'headBlockHash' for ForkChoiceState")
+	}
+	if dec.SafeBlockHash == nil {
+		return errors.New("missing required field 'safeBlockHash' for ForkChoiceState")
+	}
+	if dec.FinalizedBlockHash == nil {
+		return errors.New("missing required field 'finalizedBlockHash' for ForkChoiceState")
+	}
+	*s = ForkChoiceState{HeadHash: *dec.HeadHash, SafeBlockHash: *dec.SafeBlockHash, FinalizedBlockHash: *dec.FinalizedBlockHash}
+	return nil
 }
 
 // PayloadAttributes represent the attributes required to start assembling a payload
@@ -97,25 +281,32 @@ func BlobsBundleFromTransactions(txs types.Transactions) (*BlobsBundle, error) {
 		Blobs:       make([]hexutil.Bytes, 0),
 	}
 	for i, txn := range txs {
-		if txn.Type() != types.BlobTxType {
+		if txn.Type() != types.BlobTxType && txn.GetBlobGas() == 0 {
 			continue
 		}
-		blobTx, ok := txn.(*types.BlobTxWrapper)
-		if !ok {
-			return nil, fmt.Errorf("expected BlobTxWrapper for tx %d, got %T", i, txn)
+		var blobs types.Blobs
+		var commitments types.BlobKzgs
+		var proofs types.KZGProofs
+		switch tx := txn.(type) {
+		case *types.BlobTxWrapper:
+			blobs, commitments, proofs = tx.Blobs, tx.Commitments, tx.Proofs
+		case *types.FrameTxWrapper:
+			blobs, commitments, proofs = tx.Blobs, tx.Commitments, tx.Proofs
+		default:
+			return nil, fmt.Errorf("missing blob sidecar for tx %d (%T)", i, txn)
 		}
-		for _, c := range blobTx.Commitments {
+		for _, c := range commitments {
 			cp := make([]byte, len(c))
 			copy(cp, c[:])
 			bundle.Commitments = append(bundle.Commitments, cp)
 		}
-		for _, p := range blobTx.Proofs {
+		for _, p := range proofs {
 			pp := make([]byte, len(p))
 			copy(pp, p[:])
 			bundle.Proofs = append(bundle.Proofs, pp)
 		}
 		//nolint:gocritic // rangeValCopy: iterating over 128KB blob byte array directly
-		for _, b := range blobTx.Blobs {
+		for _, b := range blobs {
 			bp := make([]byte, len(b))
 			copy(bp, b[:])
 			bundle.Blobs = append(bundle.Blobs, bp)
@@ -160,10 +351,12 @@ type ExecutionPayloadBodyV2 struct {
 	BlockAccessList *hexutil.Bytes    `json:"blockAccessList" ethjson:"data"`
 }
 
+//go:generate go run github.com/erigontech/erigon/cmd/tools/jsongen -type PayloadStatus
+
 type PayloadStatus struct {
-	Status          EngineStatus      `json:"status"`
-	ValidationError *StringifiedError `json:"validationError"`
-	LatestValidHash *common.Hash      `json:"latestValidHash"`
+	Status          EngineStatus      `json:"status" ethjson:"string"`
+	ValidationError *StringifiedError `json:"validationError" ethjson:"objects"`
+	LatestValidHash *common.Hash      `json:"latestValidHash" ethjson:"data"`
 	CriticalError   error             `json:"-"`
 }
 
@@ -231,6 +424,15 @@ func (e *StringifiedError) MarshalJSON() ([]byte, error) {
 	return json.Marshal(e.err.Error())
 }
 
+func (e *StringifiedError) MarshalFastJSONTo(s *jsonstream.Stream) error {
+	b, err := e.MarshalJSON()
+	if err != nil {
+		return err
+	}
+	s.WriteRawBytes(b)
+	return nil
+}
+
 func (e *StringifiedError) UnmarshalJSON(data []byte) error {
 	if len(data) == 0 || string(data) == "null" {
 		return nil
@@ -245,153 +447,6 @@ func (e *StringifiedError) UnmarshalJSON(data []byte) error {
 
 func (e *StringifiedError) Error() error {
 	return e.err
-}
-
-func ConvertRpcBlockToExecutionPayload(payload *executionproto.Block) *ExecutionPayload {
-	header := payload.Header
-	body := payload.Body
-
-	var bloom types.Bloom = gointerfaces.ConvertH2048ToBloom(header.LogsBloom)
-	baseFee := gointerfaces.ConvertH256ToUint256Int(header.BaseFeePerGas)
-
-	// Convert slice of hexutil.Bytes to a slice of slice of bytes
-	transactions := make([]hexutil.Bytes, len(body.Transactions))
-	for i, transaction := range body.Transactions {
-		transactions[i] = transaction
-	}
-
-	res := &ExecutionPayload{
-		ParentHash:    gointerfaces.ConvertH256ToHash(header.ParentHash),
-		FeeRecipient:  gointerfaces.ConvertH160toAddress(header.Coinbase),
-		StateRoot:     gointerfaces.ConvertH256ToHash(header.StateRoot),
-		ReceiptsRoot:  gointerfaces.ConvertH256ToHash(header.ReceiptRoot),
-		LogsBloom:     bloom[:],
-		PrevRandao:    gointerfaces.ConvertH256ToHash(header.PrevRandao),
-		BlockNumber:   hexutil.Uint64(header.BlockNumber),
-		GasLimit:      hexutil.Uint64(header.GasLimit),
-		GasUsed:       hexutil.Uint64(header.GasUsed),
-		Timestamp:     hexutil.Uint64(header.Timestamp),
-		ExtraData:     header.ExtraData,
-		BaseFeePerGas: (*hexutil.U256)(baseFee),
-		BlockHash:     gointerfaces.ConvertH256ToHash(header.BlockHash),
-		Transactions:  transactions,
-	}
-	if header.WithdrawalHash != nil {
-		res.Withdrawals = ConvertWithdrawalsFromRpc(body.Withdrawals)
-	}
-	if header.BlobGasUsed != nil {
-		blobGasUsed := *header.BlobGasUsed
-		res.BlobGasUsed = (*hexutil.Uint64)(&blobGasUsed)
-		excessBlobGas := *header.ExcessBlobGas
-		res.ExcessBlobGas = (*hexutil.Uint64)(&excessBlobGas)
-	}
-	if header.SlotNumber != nil {
-		slotNumber := *header.SlotNumber
-		res.SlotNumber = (*hexutil.Uint64)(&slotNumber)
-	}
-	return res
-}
-
-func ConvertPayloadFromRpc(payload *typesproto.ExecutionPayload) *ExecutionPayload {
-	var bloom types.Bloom = gointerfaces.ConvertH2048ToBloom(payload.LogsBloom)
-	baseFee := gointerfaces.ConvertH256ToUint256Int(payload.BaseFeePerGas)
-
-	// Convert slice of hexutil.Bytes to a slice of slice of bytes
-	transactions := make([]hexutil.Bytes, len(payload.Transactions))
-	for i, transaction := range payload.Transactions {
-		transactions[i] = transaction
-	}
-
-	res := &ExecutionPayload{
-		ParentHash:    gointerfaces.ConvertH256ToHash(payload.ParentHash),
-		FeeRecipient:  gointerfaces.ConvertH160toAddress(payload.Coinbase),
-		StateRoot:     gointerfaces.ConvertH256ToHash(payload.StateRoot),
-		ReceiptsRoot:  gointerfaces.ConvertH256ToHash(payload.ReceiptRoot),
-		LogsBloom:     bloom[:],
-		PrevRandao:    gointerfaces.ConvertH256ToHash(payload.PrevRandao),
-		BlockNumber:   hexutil.Uint64(payload.BlockNumber),
-		GasLimit:      hexutil.Uint64(payload.GasLimit),
-		GasUsed:       hexutil.Uint64(payload.GasUsed),
-		Timestamp:     hexutil.Uint64(payload.Timestamp),
-		ExtraData:     payload.ExtraData,
-		BaseFeePerGas: (*hexutil.U256)(baseFee),
-		BlockHash:     gointerfaces.ConvertH256ToHash(payload.BlockHash),
-		Transactions:  transactions,
-	}
-	if payload.Version >= 2 {
-		res.Withdrawals = ConvertWithdrawalsFromRpc(payload.Withdrawals)
-	}
-	if payload.Version >= 3 {
-		blobGasUsed := *payload.BlobGasUsed
-		res.BlobGasUsed = (*hexutil.Uint64)(&blobGasUsed)
-		excessBlobGas := *payload.ExcessBlobGas
-		res.ExcessBlobGas = (*hexutil.Uint64)(&excessBlobGas)
-	}
-	if payload.Version >= 4 {
-		if payload.SlotNumber != nil {
-			slotNumber := *payload.SlotNumber
-			res.SlotNumber = (*hexutil.Uint64)(&slotNumber)
-		}
-		bal := types.ConvertBlockAccessListFromTypesProto(payload.BlockAccessList)
-		if bal == nil {
-			bal = hexutil.Bytes{}
-		}
-		res.BlockAccessList = &bal
-	}
-	return res
-}
-
-func ConvertBlobsFromRpc(bundle *typesproto.BlobsBundle) *BlobsBundle {
-	if bundle == nil {
-		return nil
-	}
-	res := &BlobsBundle{
-		Commitments: make([]hexutil.Bytes, len(bundle.Commitments)),
-		Proofs:      make([]hexutil.Bytes, len(bundle.Proofs)),
-		Blobs:       make([]hexutil.Bytes, len(bundle.Blobs)),
-	}
-	for i, commitment := range bundle.Commitments {
-		res.Commitments[i] = hexutil.Bytes(commitment)
-	}
-	for i, proof := range bundle.Proofs {
-		res.Proofs[i] = hexutil.Bytes(proof)
-	}
-	for i, blob := range bundle.Blobs {
-		res.Blobs[i] = hexutil.Bytes(blob)
-	}
-	return res
-}
-
-func ConvertWithdrawalsToRpc(in []*types.Withdrawal) []*typesproto.Withdrawal {
-	if in == nil {
-		return nil
-	}
-	out := make([]*typesproto.Withdrawal, 0, len(in))
-	for _, w := range in {
-		out = append(out, &typesproto.Withdrawal{
-			Index:          uint64(w.Index),
-			ValidatorIndex: uint64(w.Validator),
-			Address:        gointerfaces.ConvertAddressToH160(w.Address),
-			Amount:         uint64(w.Amount),
-		})
-	}
-	return out
-}
-
-func ConvertWithdrawalsFromRpc(in []*typesproto.Withdrawal) []*types.Withdrawal {
-	if in == nil {
-		return nil
-	}
-	out := make([]*types.Withdrawal, 0, len(in))
-	for _, w := range in {
-		out = append(out, &types.Withdrawal{
-			Index:     hexutil.Uint64(w.Index),
-			Validator: hexutil.Uint64(w.ValidatorIndex),
-			Address:   gointerfaces.ConvertH160toAddress(w.Address),
-			Amount:    hexutil.Uint64(w.Amount),
-		})
-	}
-	return out
 }
 
 func ConvertPayloadId(payloadId uint64) *hexutil.Bytes {

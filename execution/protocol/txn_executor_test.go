@@ -28,11 +28,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
@@ -45,14 +47,14 @@ import (
 
 // newTestEVM creates a minimal EVM suitable for state transition tests.
 // Uses NoBaseFee + zero gas prices so no sender balance is required.
-func newTestEVM(ibs *state.IntraBlockState, cfg *chain.Config, blockGasLimit uint64) *vm.EVM {
+func newTestEVM(ts *state.TransactionState, cfg *chain.Config, blockGasLimit uint64) *vm.EVM {
 	blockCtx := evmtypes.BlockContext{
 		CanTransfer: CanTransfer,
 		Transfer:    misc.Transfer,
 		GasLimit:    blockGasLimit,
 	}
 	txCtx := evmtypes.TxContext{}
-	return vm.NewEVM(blockCtx, txCtx, ibs, cfg, vm.Config{NoBaseFee: true})
+	return vm.NewEVM(blockCtx, txCtx, ts, cfg, vm.Config{NoBaseFee: true})
 }
 
 // newSimpleTransferMsg creates a zero-value transfer message with the given gas limit.
@@ -67,6 +69,36 @@ func newSimpleTransferMsg(from, to accounts.Address, gas uint64, checkGas bool) 
 		false, // isFree
 		nil,   // maxFeePerBlobGas
 	)
+}
+
+// panicOnBalanceReader panics on the first account read, standing in for a genuine
+// infrastructure failure during versioned transition execution.
+type panicOnBalanceReader struct {
+	*state.NoopReader
+}
+
+func (panicOnBalanceReader) ReadAccountData(accounts.Address) (*accounts.Account, error) {
+	panic("injected exec panic")
+}
+
+// TestExecute_VersionedPanicWrapsErrExecPanic pins that a panic recovered inside
+// versioned transition execution surfaces as ErrExecPanic, so downstream (TxTask.Execute)
+// can route it operationally rather than condemning the block as invalid.
+func TestExecute_VersionedPanicWrapsErrExecPanic(t *testing.T) {
+	t.Parallel()
+	const blockGasLimit = 30_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+
+	ts := state.NewWithVersionMap(panicOnBalanceReader{state.NewNoopReader()}, state.NewVersionMap(nil))
+	defer ts.Close()
+	ts.WithTxContext(0, 0)
+	evm := newTestEVM(ts, chain.TestChainOsakaConfig, blockGasLimit)
+	msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
+
+	_, err := NewTxnExecutor(evm, msg, new(GasPool).AddGas(blockGasLimit)).Execute(true, false)
+	require.ErrorIs(t, err, ErrExecPanic,
+		"a panic in versioned execution must surface as ErrExecPanic (operational, not a block verdict)")
 }
 
 type nilBlobFeeCapMessage struct {
@@ -125,9 +157,9 @@ func TestEIP7825_GasPoolPreservedOnReject(t *testing.T) {
 	cfg := chain.TestChainOsakaConfig
 
 	t.Run("rejected tx preserves gas pool", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		evm := newTestEVM(ibs, cfg, blockGasLimit)
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		evm := newTestEVM(ts, cfg, blockGasLimit)
 		msg := newSimpleTransferMsg(sender, recipient, params.MaxTxnGasLimit+1, true)
 		gp := new(GasPool).AddGas(blockGasLimit)
 
@@ -140,9 +172,9 @@ func TestEIP7825_GasPoolPreservedOnReject(t *testing.T) {
 	})
 
 	t.Run("valid tx debits gas pool normally", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		evm := newTestEVM(ibs, cfg, blockGasLimit)
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		evm := newTestEVM(ts, cfg, blockGasLimit)
 		msg := newSimpleTransferMsg(sender, recipient, params.MaxTxnGasLimit, true)
 		gp := new(GasPool).AddGas(blockGasLimit)
 
@@ -156,11 +188,11 @@ func TestEIP7825_GasPoolPreservedOnReject(t *testing.T) {
 	})
 
 	t.Run("consecutive txs after rejection", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
 		gp := new(GasPool).AddGas(blockGasLimit)
 
-		evm1 := newTestEVM(ibs, cfg, blockGasLimit)
+		evm1 := newTestEVM(ts, cfg, blockGasLimit)
 		msg1 := newSimpleTransferMsg(sender, recipient, params.MaxTxnGasLimit+1, true)
 		st1 := NewTxnExecutor(evm1, msg1, gp)
 		_, err := st1.Execute(true, false)
@@ -170,7 +202,7 @@ func TestEIP7825_GasPoolPreservedOnReject(t *testing.T) {
 		require.Equal(t, uint64(blockGasLimit), poolAfterReject,
 			"gas pool must be unchanged after rejected tx")
 
-		evm2 := newTestEVM(ibs, cfg, blockGasLimit)
+		evm2 := newTestEVM(ts, cfg, blockGasLimit)
 		msg2 := newSimpleTransferMsg(sender, recipient, 100_000, true)
 		st2 := NewTxnExecutor(evm2, msg2, gp)
 		result, err := st2.Execute(true, false)
@@ -199,12 +231,12 @@ func TestIntrinsicGasReject_NoStateMutation(t *testing.T) {
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 	cfg := chain.TestChainOsakaConfig // Prague active (EIP-7623 floor), Amsterdam inactive
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	initialBalance := uint256.NewInt(1_000_000_000_000_000_000)
-	require.NoError(t, ibs.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
 
-	evm := newTestEVM(ibs, cfg, blockGasLimit)
+	evm := newTestEVM(ts, cfg, blockGasLimit)
 	gasPrice := uint256.NewInt(1_000_000_000)
 	msg := types.NewMessage(
 		sender, recipient, 0, uint256.NewInt(0), gasLimit,
@@ -222,11 +254,11 @@ func TestIntrinsicGasReject_NoStateMutation(t *testing.T) {
 	require.ErrorIs(t, err, ErrIntrinsicGas, "tx below the EIP-7623 floor must be rejected")
 	require.ErrorContains(t, err, "have 21404, want 22000")
 
-	nonce, err := ibs.GetNonce(sender)
+	nonce, err := ts.GetNonce(sender)
 	require.NoError(t, err)
 	require.Zero(t, nonce, "sender nonce must not be incremented when the tx is rejected for intrinsic gas")
 
-	balance, err := ibs.GetBalance(sender)
+	balance, err := ts.GetBalance(sender)
 	require.NoError(t, err)
 	require.Equal(t, *initialBalance, balance, "sender balance must not be debited when the tx is rejected for intrinsic gas")
 }
@@ -242,11 +274,11 @@ func TestPreCheck_InsufficientFundsBeforeIntrinsicGas(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	cfg := chain.TestChainOsakaConfig
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.AddBalance(sender, *uint256.NewInt(5120), tracing.BalanceChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.AddBalance(sender, *uint256.NewInt(5120), tracing.BalanceChangeUnspecified))
 
-	evm := newTestEVM(ibs, cfg, blockGasLimit)
+	evm := newTestEVM(ts, cfg, blockGasLimit)
 	gasPrice := uint256.NewInt(20)
 	msg := types.NewMessage(
 		sender, accounts.NilAddress, 0, uint256.NewInt(366), 21000,
@@ -276,8 +308,8 @@ func TestEIP8037_GasPoolTracksExecutionAndStateIndependently(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	gp := NewGasPool(blockGasLimit, 0)
 	blockCtx := evmtypes.BlockContext{
 		CanTransfer: CanTransfer,
@@ -287,7 +319,7 @@ func TestEIP8037_GasPoolTracksExecutionAndStateIndependently(t *testing.T) {
 
 	// TX 1: Contract creation — state gas dominates (intrinsic NEW_ACCOUNT
 	// state >> execution). Initcode = STOP (0x00): creates account, deploys no code.
-	evm1 := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{NoBaseFee: true})
+	evm1 := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{NoBaseFee: true})
 	msg1 := types.NewMessage(
 		sender, accounts.NilAddress, 0, uint256.NewInt(0), 300_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -315,7 +347,7 @@ func TestEIP8037_GasPoolTracksExecutionAndStateIndependently(t *testing.T) {
 		"state pool must drop by blockStateGasUsed only")
 
 	// TX 2: 0-value transfer — execution gas only, no state gas.
-	evm2 := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{NoBaseFee: true})
+	evm2 := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{NoBaseFee: true})
 	msg2 := newSimpleTransferMsg(sender, recipient, 100_000, true)
 	st2 := NewTxnExecutor(evm2, msg2, gp)
 	result2, err := st2.Execute(true, false)
@@ -349,9 +381,9 @@ func TestEIP2780AuthorizationChargesAtRuntime(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
-	evm := newTestEVM(ibs, eip2780TestConfig(t), blockGasLimit)
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	evm := newTestEVM(ts, eip2780TestConfig(t), blockGasLimit)
 	msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
 	msg.SetAuthorizations([]types.Authorization{auth})
 
@@ -362,13 +394,44 @@ func TestEIP2780AuthorizationChargesAtRuntime(t *testing.T) {
 	require.Equal(t, uint64(params.StateGasAuthBase), result.BlockStateGasUsed)
 	require.Equal(t, result.BlockExecutionGasUsed+result.BlockStateGasUsed, result.ReceiptGasUsed)
 
-	nonce, err := ibs.GetNonce(authority)
+	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce+1, nonce)
-	delegatedTo, ok, err := ibs.GetDelegatedDesignation(authority)
+	delegatedTo, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, accounts.InternAddress(auth.Address), delegatedTo)
+}
+
+func TestECDSADisabledDelegationRejectsOrdinaryTxAndSkipsAuthorization(t *testing.T) {
+	const gasLimit = 1_000_000
+	auth, authority := eip2780TestAuthorization()
+	cfg := eip2780TestConfig(t)
+	cfg.BogotaTime = new(uint64)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	wallet := accounts.InternAddress(common.Address{19: 0x42})
+	indicator := types.AddressToECDSADisabledDelegation(wallet)
+	require.NoError(t, ts.SetCode(authority, indicator, tracing.CodeChangeSelfDelegation))
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	evm := newTestEVM(ts, cfg, gasLimit)
+	recipient := accounts.InternAddress(common.Address{19: 0x30})
+	msg := newSimpleTransferMsg(authority, recipient, 100_000, true)
+	msg.SetCheckTransaction(true)
+	_, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.ErrorIs(t, err, ErrSenderNoEOA)
+
+	msg = newSimpleTransferMsg(accounts.InternAddress(common.Address{19: 0x40}), recipient, 100_000, true)
+	msg.SetAuthorizations([]types.Authorization{auth})
+	result, err := NewTxnExecutor(evm, msg, NewGasPool(gasLimit, gasLimit)).Execute(true, false)
+	require.NoError(t, err)
+	require.NoError(t, result.Err)
+	got, err := ts.GetCode(authority)
+	require.NoError(t, err)
+	require.Equal(t, indicator, got)
+	nonce, err := ts.GetNonce(authority)
+	require.NoError(t, err)
+	require.Equal(t, auth.Nonce, nonce)
 }
 
 func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
@@ -379,9 +442,9 @@ func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 	gasLimit := params.TxBaseEIP2780 + params.ColdAccountAccessEIP2780 + params.ExecutionPerAuthBaseCostEIP8038 + params.AccountWriteCostEIP8038 + params.StateGasAuthBase - 1
 
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
-	evm := newTestEVM(ibs, eip2780TestConfig(t), blockGasLimit)
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+	evm := newTestEVM(ts, eip2780TestConfig(t), blockGasLimit)
 	msg := newSimpleTransferMsg(sender, recipient, gasLimit, true)
 	msg.SetAuthorizations([]types.Authorization{auth})
 
@@ -392,10 +455,10 @@ func TestEIP2780AuthorizationOutOfGasRollsBack(t *testing.T) {
 	require.Equal(t, gasLimit, result.BlockExecutionGasUsed)
 	require.Zero(t, result.BlockStateGasUsed)
 
-	nonce, err := ibs.GetNonce(authority)
+	nonce, err := ts.GetNonce(authority)
 	require.NoError(t, err)
 	require.Equal(t, auth.Nonce, nonce)
-	_, ok, err := ibs.GetDelegatedDesignation(authority)
+	_, ok, err := ts.GetDelegatedDesignation(authority, false)
 	require.NoError(t, err)
 	require.False(t, ok)
 }
@@ -410,19 +473,19 @@ func TestEIP2780AuthorizationOutOfGasProducesCallTrace(t *testing.T) {
 
 	for _, tracerName := range []string{"callTracer", "flatCallTracer"} {
 		t.Run(tracerName, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetNonce(authority, auth.Nonce, tracing.NonceChangeUnspecified))
 
 			tracer, err := tracers.New(tracerName, &tracers.Context{}, json.RawMessage("{}"))
 			require.NoError(t, err)
-			ibs.SetHooks(tracer.Hooks)
+			ts.SetHooks(tracer.Hooks)
 			blockCtx := evmtypes.BlockContext{
 				CanTransfer: CanTransfer,
 				Transfer:    misc.Transfer,
 				GasLimit:    blockGasLimit,
 			}
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, eip2780TestConfig(t), vm.Config{
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, eip2780TestConfig(t), vm.Config{
 				NoBaseFee: true,
 				Tracer:    tracer.Hooks,
 			})
@@ -458,19 +521,19 @@ func TestEIP2780TopLevelCallTraceStartsBeforeStateChanges(t *testing.T) {
 		{name: "value transfer log", value: 1, tracerCfg: `{"withLog":true}`, wantTxLogs: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(tc.value), tracing.BalanceChangeUnspecified))
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(tc.value), tracing.BalanceChangeUnspecified))
 
 			tracer, err := tracers.New("callTracer", &tracers.Context{}, json.RawMessage(tc.tracerCfg))
 			require.NoError(t, err)
-			ibs.SetHooks(tracer.Hooks)
+			ts.SetHooks(tracer.Hooks)
 			blockCtx := evmtypes.BlockContext{
 				CanTransfer: CanTransfer,
 				Transfer:    misc.Transfer,
 				GasLimit:    blockGasLimit,
 			}
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.AllProtocolChanges, vm.Config{
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{
 				NoBaseFee: true,
 				Tracer:    tracer.Hooks,
 			})
@@ -505,11 +568,11 @@ func TestEIP2780RecipientStartsWarm(t *testing.T) {
 
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetCode(recipient, []byte{byte(vm.ADDRESS), byte(vm.BALANCE), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(recipient, []byte{byte(vm.ADDRESS), byte(vm.BALANCE), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
 	result, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
 	require.NoError(t, err)
@@ -529,9 +592,9 @@ func TestEIP2780DelegationTargetAccessUsesWarmCost(t *testing.T) {
 	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
 	accessList := types.AccessList{{Address: delegatedTo.Value()}}
 
-	ibs := state.New(state.NewNoopReader())
-	require.NoError(t, ibs.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	ts := state.New(state.NewNoopReader())
+	require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender, recipient, 0, uint256.NewInt(0), 100_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -556,6 +619,29 @@ func TestEIP2780DelegationTargetAccessUsesWarmCost(t *testing.T) {
 	require.Zero(t, result.BlockStateGasUsed)
 }
 
+func TestECDSADisabledDelegationTargetIsChargedLikeEIP7702(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cfg := chain.AllProtocolChanges.Copy()
+	cfg.BogotaTime = new(uint64)
+	used := func(code []byte) uint64 {
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.SetCode(recipient, code, tracing.CodeChangeUnspecified))
+		evm := newTestEVM(ts, cfg, blockGasLimit)
+		msg := newSimpleTransferMsg(sender, recipient, 100_000, true)
+		result, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		return result.BlockExecutionGasUsed
+	}
+	enabled := used(types.AddressToDelegation(delegatedTo))
+	require.Equal(t, used(nil)+params.ColdAccountAccessCostEIP8038, enabled, "the delegate's access is charged")
+	require.Equal(t, enabled, used(types.AddressToECDSADisabledDelegation(delegatedTo)))
+}
+
 func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing.T) {
 	const blockGasLimit = 1_000_000
 
@@ -563,9 +649,9 @@ func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
 	reader := &codeAccessRecordingReader{StateReader: state.NewNoopReader()}
-	ibs := state.New(reader)
-	require.NoError(t, ibs.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
-	require.NoError(t, ibs.SetCode(delegatedTo, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	ts := state.New(reader)
+	require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(delegatedTo, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
 
 	intrinsic, overflow := mdgas.IntrinsicGas(mdgas.IntrinsicGasCalcArgs{
 		IsEIP2:    true,
@@ -577,7 +663,7 @@ func TestEIP2780DelegationTargetIsNotReadWhenAccessChargeRunsOutOfGas(t *testing
 	})
 	require.False(t, overflow)
 	gasLimit := intrinsic.ExecutionGas + params.ColdAccountAccessEIP2780 - 1
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := newSimpleTransferMsg(sender, recipient, gasLimit, true)
 
 	result, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
@@ -598,17 +684,17 @@ func TestEIP2780RecipientRuntimeOutOfGasPrecedesTransfer(t *testing.T) {
 		params.TxValueCostEIP2780
 	gasLimit := intrinsic + params.StateGasNewAccount - 1
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetBalance(sender, *value, tracing.BalanceChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetBalance(sender, *value, tracing.BalanceChangeUnspecified))
 
 	var logs int
-	ibs.SetHooks(&tracing.Hooks{
+	ts.SetHooks(&tracing.Hooks{
 		OnLog: func(*types.Log) {
 			logs++
 		},
 	})
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender, recipient, 0, value, gasLimit,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -639,8 +725,8 @@ func TestEIP2780CalldataFloorBindsBlockExecutionGas(t *testing.T) {
 	require.False(t, overflow)
 	require.Greater(t, intrinsic.FloorGasCost, intrinsic.ExecutionGas)
 
-	ibs := state.New(state.NewNoopReader())
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	ts := state.New(state.NewNoopReader())
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender, recipient, 0, uint256.NewInt(0), 100_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -676,15 +762,15 @@ func TestGasRefundWithCalldataFloor(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 			recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetCode(recipient, []byte{
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(recipient, []byte{
 				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE),
 				byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.SSTORE),
 				byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			var changes []gasChange
-			evm := gasTracingEVM(ibs, chain.AllProtocolChanges, &changes)
+			evm := gasTracingEVM(ts, chain.AllProtocolChanges, &changes)
 			msg := types.NewMessage(
 				sender, recipient, 0, uint256.NewInt(0), test.gasLimit,
 				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -697,7 +783,7 @@ func TestGasRefundWithCalldataFloor(t *testing.T) {
 			require.Equal(t, result.MaxGasUsed, result.ReceiptGasUsed)
 			require.Equal(t, result.ReceiptGasUsed, result.BlockExecutionGasUsed)
 			require.Zero(t, result.BlockStateGasUsed)
-			require.EqualValues(t, 10_000, ibs.GetRefund())
+			require.EqualValues(t, 10_000, ts.GetRefund())
 			require.Equal(t, test.wantRefund, result.GasRefund)
 			var txnChanges []gasChange
 			for _, change := range changes {
@@ -768,16 +854,16 @@ func TestEIP8037IntrinsicGasCapWithoutCheckGas(t *testing.T) {
 				t.Parallel()
 				sender := accounts.InternAddress(common.HexToAddress("0x1000"))
 				recipient := accounts.InternAddress(common.HexToAddress("0x2000"))
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(gasLimit), tracing.BalanceChangeUnspecified))
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(gasLimit), tracing.BalanceChangeUnspecified))
 				msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(0), gasLimit,
 					uint256.NewInt(1), uint256.NewInt(1), uint256.NewInt(1), test.data,
 					test.accessList, false, false, false, false, nil)
 				msg.SetSkipExecutionGasCap(skipExecutionGasCap)
 				gp := NewGasPool(gasLimit, 0)
-				executor := NewTxnExecutor(newTestEVM(ibs, chain.AllProtocolChanges, gasLimit), msg, gp)
-				intrinsic, overflow := executor.calcIntrinsicGas(false, nil, test.accessList)
+				executor := NewTxnExecutor(newTestEVM(ts, chain.AllProtocolChanges, gasLimit), msg, gp)
+				intrinsic, overflow := intrinsicGas(msg, executor.evm.ChainRules(), false)
 				require.False(t, overflow)
 				require.Equal(t, test.wantErr, max(intrinsic.ExecutionGas, intrinsic.FloorGasCost) > params.MaxTxnGasLimit)
 
@@ -789,7 +875,7 @@ func TestEIP8037IntrinsicGasCapWithoutCheckGas(t *testing.T) {
 				}
 				require.ErrorIs(t, err, ErrIntrinsicGas)
 				require.Equal(t, uint64(gasLimit), gp.Gas())
-				balance, err := ibs.GetBalance(sender)
+				balance, err := ts.GetBalance(sender)
 				require.NoError(t, err)
 				require.Equal(t, *uint256.NewInt(gasLimit), balance)
 			})
@@ -810,15 +896,15 @@ func TestEIP8037SkipExecutionGasCap(t *testing.T) {
 	// Writes a new slot: PUSH1 1 PUSH1 1 SSTORE STOP
 	sstore := accounts.InternAddress(common.HexToAddress("0x3000"))
 	run := func(t *testing.T, to accounts.Address, skip bool, gp *GasPool) (*evmtypes.ExecutionResult, error) {
-		ibs := state.New(state.NewNoopReader())
-		t.Cleanup(ibs.Close)
-		require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(gasLimit), tracing.BalanceChangeUnspecified))
-		require.NoError(t, ibs.SetCode(gasLeft, common.FromHex("0x5a6301312d0081106011575f5260205ff35b5f5ffd"), tracing.CodeChangeUnspecified))
-		require.NoError(t, ibs.SetCode(sstore, common.FromHex("0x600160015500"), tracing.CodeChangeUnspecified))
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(gasLimit), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(gasLeft, common.FromHex("0x5a6301312d0081106011575f5260205ff35b5f5ffd"), tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(sstore, common.FromHex("0x600160015500"), tracing.CodeChangeUnspecified))
 		msg := types.NewMessage(sender, to, 0, uint256.NewInt(0), gasLimit,
 			uint256.NewInt(1), uint256.NewInt(1), uint256.NewInt(1), nil, nil, false, false, false, false, nil)
 		msg.SetSkipExecutionGasCap(skip)
-		return NewTxnExecutor(newTestEVM(ibs, chain.AllProtocolChanges, gasLimit), msg, gp).Execute(true, false)
+		return NewTxnExecutor(newTestEVM(ts, chain.AllProtocolChanges, gasLimit), msg, gp).Execute(true, false)
 	}
 
 	t.Run("execution gas", func(t *testing.T) {
@@ -873,16 +959,16 @@ func TestGasChangeTxReturn(t *testing.T) {
 				const initialBalance = 30_000_000
 				sender := accounts.InternAddress(common.HexToAddress("0x1000"))
 				recipient := accounts.InternAddress(common.HexToAddress("0x2000"))
-				ibs := state.New(state.NewNoopReader())
-				defer ibs.Close()
-				require.NoError(t, ibs.SetBalance(sender, *uint256.NewInt(initialBalance), tracing.BalanceChangeUnspecified))
+				ts := state.New(state.NewNoopReader())
+				defer ts.Close()
+				require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(initialBalance), tracing.BalanceChangeUnspecified))
 				code := []byte{byte(vm.STOP)}
 				if test.fail {
 					code = []byte{byte(vm.INVALID)}
 				}
-				require.NoError(t, ibs.SetCode(recipient, code, tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(recipient, code, tracing.CodeChangeUnspecified))
 				var changes []gasChange
-				evm := gasTracingEVM(ibs, test.config, &changes)
+				evm := gasTracingEVM(ts, test.config, &changes)
 				if hook == "v1" {
 					hooks := evm.Config().Tracer
 					record := hooks.OnGasChangeV2
@@ -921,7 +1007,7 @@ func TestGasChangeTxReturn(t *testing.T) {
 					wantChanges = append(wantChanges, gasChange{old: gasLeft, reason: tracing.GasChangeTxLeftOverReturned})
 				}
 				require.Equal(t, wantChanges, txnChanges)
-				balance, err := ibs.GetBalance(sender)
+				balance, err := ts.GetBalance(sender)
 				require.NoError(t, err)
 				require.Equal(t, *uint256.NewInt(initialBalance - result.ReceiptGasUsed), balance)
 			})
@@ -929,33 +1015,21 @@ func TestGasChangeTxReturn(t *testing.T) {
 	}
 }
 
-type completionErrorWriter struct {
-	state.StateWriter
-	err error
-}
-
-func (w *completionErrorWriter) UpdateAccountData(accounts.Address, *accounts.Account, *accounts.Account) error {
-	return w.err
-}
-
 func TestApplyTransactionTxEndV2(t *testing.T) {
-	finalizeErr := errors.New("finalization failed")
 	for _, test := range []struct {
 		name       string
 		noReceipts bool
-		writerErr  error
 	}{
 		{name: "receipt"},
 		{name: "without receipt", noReceipts: true},
-		{name: "finalization failure", writerErr: finalizeErr},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			const blockGasLimit = 1_000_000
 			sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 			recipient := common.HexToAddress("0x2222222222222222222222222222222222222222")
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			require.NoError(t, ibs.SetCode(accounts.InternAddress(recipient), []byte{
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(accounts.InternAddress(recipient), []byte{
 				byte(vm.PUSH1), 1, byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP),
 			}, tracing.CodeChangeUnspecified))
 			txn := &types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 200_000, To: &recipient}}
@@ -972,19 +1046,14 @@ func TestApplyTransactionTxEndV2(t *testing.T) {
 					calls++
 				},
 			}}
-			evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+			evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 			var gasUsed GasUsed
-			writer := &completionErrorWriter{StateWriter: state.NewNoopWriter(), err: test.writerErr}
-			receipt, err := applyTransaction(chain.AllProtocolChanges, nil, NewGasPool(blockGasLimit, 0), ibs,
-				writer, &types.Header{GasLimit: blockGasLimit}, txn, &gasUsed, evm, cfg)
-			require.ErrorIs(t, err, test.writerErr)
+			receipt, err := applyTransaction(chain.AllProtocolChanges, nil, NewGasPool(blockGasLimit, 0), ts,
+				&types.Header{GasLimit: blockGasLimit}, txn, &gasUsed, evm, cfg)
+			require.NoError(t, err)
 			require.Equal(t, 1, calls)
-			require.ErrorIs(t, completionErr, test.writerErr)
+			require.NoError(t, completionErr)
 			require.EqualValues(t, params.StateGasPerStorageSet, received.BlockStateGasUsed)
-			if test.writerErr != nil {
-				require.Nil(t, receivedReceipt)
-				return
-			}
 			require.Equal(t, mdgas.TxnGasUsage{
 				BlockExecutionGasUsed: gasUsed.BlockExecution,
 				BlockStateGasUsed:     params.StateGasPerStorageSet,
@@ -1018,8 +1087,8 @@ func TestEIP2780ContractCreationRuntimeOutOfGasKeepsSenderNonce(t *testing.T) {
 	require.False(t, overflow)
 	gasLimit := intrinsic.ExecutionGas + params.StateGasNewAccount - 1
 
-	ibs := state.New(state.NewNoopReader())
-	evm := newTestEVM(ibs, chain.AllProtocolChanges, blockGasLimit)
+	ts := state.New(state.NewNoopReader())
+	evm := newTestEVM(ts, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender, accounts.NilAddress, 0, uint256.NewInt(0), gasLimit,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -1033,11 +1102,11 @@ func TestEIP2780ContractCreationRuntimeOutOfGasKeepsSenderNonce(t *testing.T) {
 	require.Equal(t, gasLimit, result.BlockExecutionGasUsed)
 	require.Zero(t, result.BlockStateGasUsed)
 
-	nonce, err := ibs.GetNonce(sender)
+	nonce, err := ts.GetNonce(sender)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), nonce)
 	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 0))
-	exists, err := ibs.Exist(created)
+	exists, err := ts.Exist(created)
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -1055,7 +1124,7 @@ func TestEIP2780ContractCreationNonceReadErrorIsExecutionFailure(t *testing.T) {
 		versionMap,
 	)
 	defer statedb.Close()
-	statedb.SetTxContext(1, 1)
+	statedb.WithTxContext(1, 1)
 	evm := newTestEVM(statedb, chain.AllProtocolChanges, blockGasLimit)
 	msg := types.NewMessage(
 		sender,
@@ -1101,8 +1170,8 @@ func TestEIP2780ContractCreationFrameStartsAfterRuntimeCharge(t *testing.T) {
 	})
 	require.False(t, overflow)
 	gasLimit := intrinsic.ExecutionGas + params.StateGasNewAccount + frameGas
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	var enteredGas uint64
 	hooks := &tracing.Hooks{
 		OnEnter: func(depth int, typ byte, _ accounts.Address, _ accounts.Address, _ bool, _ []byte, gas uint64, _ uint256.Int, _ []byte) {
@@ -1119,7 +1188,7 @@ func TestEIP2780ContractCreationFrameStartsAfterRuntimeCharge(t *testing.T) {
 	evm := vm.NewEVM(
 		blockCtx,
 		evmtypes.TxContext{},
-		ibs,
+		ts,
 		chain.AllProtocolChanges,
 		vm.Config{
 			NoBaseFee: true,
@@ -1156,11 +1225,11 @@ func TestContractCreationDoesNotWarmZeroAddressDelegationTarget(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	require.NoError(t, ibs.SetCode(accounts.ZeroAddress, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(accounts.ZeroAddress, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
 
-	evm := newTestEVM(ibs, chain.TestChainOsakaConfig, blockGasLimit)
+	evm := newTestEVM(ts, chain.TestChainOsakaConfig, blockGasLimit)
 	msg := types.NewMessage(
 		sender, accounts.NilAddress, 0, uint256.NewInt(0), 100_000,
 		uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -1169,7 +1238,7 @@ func TestContractCreationDoesNotWarmZeroAddressDelegationTarget(t *testing.T) {
 	result, err := NewTxnExecutor(evm, msg, new(GasPool).AddGas(blockGasLimit)).Execute(true, false)
 	require.NoError(t, err)
 	require.NoError(t, result.Err)
-	require.False(t, ibs.AddressInAccessList(delegatedTo))
+	require.False(t, ts.AddressInAccessList(delegatedTo))
 }
 
 // TestPreCheckErrorOrdering_GasBeforeFeeCap asserts the geth-aligned
@@ -1195,15 +1264,15 @@ func TestPreCheckErrorOrdering_GasBeforeFeeCap(t *testing.T) {
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 
 	t.Run("tx-gas > block-gas-limit AND fee-cap < baseFee returns ErrGasLimitReached", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
 		blockCtx := evmtypes.BlockContext{
 			CanTransfer: CanTransfer,
 			Transfer:    misc.Transfer,
 			GasLimit:    blockGasLimit,
 			BaseFee:     *uint256.NewInt(100), // non-zero baseFee
 		}
-		evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, cfg, vm.Config{})
+		evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, cfg, vm.Config{})
 
 		// feeCap=1, baseFee=100 -> would fail ErrFeeCapTooLow
 		// gas=blockGasLimit+1 -> must fail ErrGasLimitReached first
@@ -1292,9 +1361,9 @@ func TestBlobGasPreservedOnReject(t *testing.T) {
 	}
 
 	t.Run("rejected tx preserves blob pool", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		evm := newTestEVM(ibs, cfg, blockGasLimit)
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		evm := newTestEVM(ts, cfg, blockGasLimit)
 		gp := new(GasPool).AddGas(blockGasLimit).AddBlobGas(blockBlobGas)
 
 		_, err := NewTxnExecutor(evm, newBlobMsg(100_000), gp).Execute(true, false)
@@ -1305,10 +1374,10 @@ func TestBlobGasPreservedOnReject(t *testing.T) {
 	})
 
 	t.Run("valid blob tx consumes blob pool", func(t *testing.T) {
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		require.NoError(t, ibs.AddBalance(sender, *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
-		evm := newTestEVM(ibs, cfg, blockGasLimit)
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.AddBalance(sender, *uint256.NewInt(1_000_000_000_000_000_000), tracing.BalanceChangeUnspecified))
+		evm := newTestEVM(ts, cfg, blockGasLimit)
 		gp := new(GasPool).AddGas(blockGasLimit).AddBlobGas(blockBlobGas)
 
 		_, err := NewTxnExecutor(evm, newBlobMsg(100_000), gp).Execute(true, false)
@@ -1333,9 +1402,9 @@ func TestPreCheck_NilMaxFeePerBlobGas(t *testing.T) {
 		BaseFee:     *uint256.NewInt(1),
 		BlobBaseFee: *uint256.NewInt(1),
 	}
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, vm.Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{})
 	msg := types.NewMessage(
 		sender, recipient, 0, uint256.NewInt(0), 100_000,
 		uint256.NewInt(1), uint256.NewInt(1), uint256.NewInt(1),
@@ -1349,9 +1418,55 @@ func TestPreCheck_NilMaxFeePerBlobGas(t *testing.T) {
 	require.ErrorIs(t, err, ErrMaxFeePerBlobGas)
 }
 
+// With NoBaseFee a blob call with no blob fee cap pays no blob fee, even when the blob fee
+// at the blob base fee would overflow; without NoBaseFee the cap check rejects it.
+func TestPreCheck_NilMaxFeePerBlobGasNoBaseFee(t *testing.T) {
+	t.Parallel()
+
+	const blockGasLimit = 30_000_000
+
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	for _, blobBaseFee := range []*uint256.Int{uint256.NewInt(2), new(uint256.Int).Lsh(uint256.NewInt(1), 239)} {
+		for _, noBaseFee := range []bool{true, false} {
+			t.Run(fmt.Sprintf("blobBaseFee=%s/noBaseFee=%t", blobBaseFee.Hex(), noBaseFee), func(t *testing.T) {
+				t.Parallel()
+
+				blockCtx := evmtypes.BlockContext{
+					CanTransfer: CanTransfer,
+					Transfer:    misc.Transfer,
+					GasLimit:    blockGasLimit,
+					BlobBaseFee: *blobBaseFee,
+				}
+				ibs := state.New(state.NewNoopReader())
+				defer ibs.Close()
+				evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: noBaseFee})
+				msg := types.NewMessage(
+					sender, recipient, 0, uint256.NewInt(0), 100_000,
+					uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+					nil, nil,
+					false, false, true, false, nil,
+				)
+				msg.SetBlobVersionedHashes([]common.Hash{{1}})
+				gp := new(GasPool).AddGas(blockGasLimit).AddBlobGas(params.GasPerBlob)
+
+				_, err := NewTxnExecutor(evm, nilBlobFeeCapMessage{msg}, gp).Execute(true, false)
+				if !noBaseFee {
+					require.ErrorIs(t, err, ErrMaxFeePerBlobGas)
+					return
+				}
+				require.NoError(t, err)
+				balance, err := ibs.GetBalance(sender)
+				require.NoError(t, err)
+				require.True(t, balance.IsZero(), "balance %s", balance.Hex())
+			})
+		}
+	}
+}
+
 // TestType4Prereq_NoStateMutationOnReject verifies that SetCode prerequisites
-// take precedence over affordability and intrinsic gas, leaving sender state
-// unchanged on rejection.
+// take precedence over insufficient funds and a gas limit below the intrinsic
+// cost. Rejection must preserve the sender's balance and nonce.
 func TestType4Prereq_NoStateMutationOnReject(t *testing.T) {
 	t.Parallel()
 
@@ -1359,12 +1474,12 @@ func TestType4Prereq_NoStateMutationOnReject(t *testing.T) {
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 	cfg := chain.TestChainBerlinConfig // pre-Prague: type-4 not allowed
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	initialBalance := uint256.NewInt(1)
-	require.NoError(t, ibs.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
 
-	evm := newTestEVM(ibs, cfg, 30_000_000)
+	evm := newTestEVM(ts, cfg, 30_000_000)
 	gasPrice := uint256.NewInt(1_000_000_000)
 	msg := types.NewMessage(
 		sender, recipient, 0, uint256.NewInt(0), 1_000,
@@ -1378,11 +1493,11 @@ func TestType4Prereq_NoStateMutationOnReject(t *testing.T) {
 	_, err := NewTxnExecutor(evm, msg, gp).Execute(true, false)
 	require.EqualError(t, err, "SetCode transaction not allowed before Prague fork")
 
-	nonce, nErr := ibs.GetNonce(sender)
+	nonce, nErr := ts.GetNonce(sender)
 	require.NoError(t, nErr)
 	require.Zero(t, nonce, "nonce must be untouched on a type-4 prerequisite rejection")
 
-	bal, bErr := ibs.GetBalance(sender)
+	bal, bErr := ts.GetBalance(sender)
 	require.NoError(t, bErr)
 	require.Equal(t, *initialBalance, bal, "balance must be untouched on a type-4 prerequisite rejection")
 }
@@ -1397,12 +1512,12 @@ func TestMaxInitCodeSizeReject_NoStateMutation(t *testing.T) {
 	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
 	cfg := chain.TestChainOsakaConfig // Shanghai active -> EIP-3860 initcode limit
 
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
 	initialBalance := uint256.NewInt(1_000_000_000_000_000_000)
-	require.NoError(t, ibs.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
+	require.NoError(t, ts.AddBalance(sender, *initialBalance, tracing.BalanceChangeUnspecified))
 
-	evm := newTestEVM(ibs, cfg, blockGasLimit)
+	evm := newTestEVM(ts, cfg, blockGasLimit)
 	gasPrice := uint256.NewInt(1)
 	// One byte over the EIP-3860 limit, with ample gas to clear intrinsic gas.
 	initcode := make([]byte, params.MaxInitCodeSize+1)
@@ -1417,11 +1532,11 @@ func TestMaxInitCodeSizeReject_NoStateMutation(t *testing.T) {
 	_, err := NewTxnExecutor(evm, msg, gp).Execute(true, false)
 	require.ErrorIs(t, err, vm.ErrMaxInitCodeSizeExceeded)
 
-	nonce, nErr := ibs.GetNonce(sender)
+	nonce, nErr := ts.GetNonce(sender)
 	require.NoError(t, nErr)
 	require.Zero(t, nonce, "nonce must be untouched on an oversized-initcode rejection")
 
-	bal, bErr := ibs.GetBalance(sender)
+	bal, bErr := ts.GetBalance(sender)
 	require.NoError(t, bErr)
 	require.Equal(t, *initialBalance, bal, "balance must be untouched on an oversized-initcode rejection")
 }
@@ -1447,9 +1562,9 @@ func TestExecute_NilMaxFeePerBlobGas(t *testing.T) {
 				blobGas = params.GasPerBlob
 			}
 
-			ibs := state.New(state.NewNoopReader())
-			defer ibs.Close()
-			evm := newTestEVM(ibs, chain.TestChainOsakaConfig, 30_000_000)
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := newTestEVM(ts, chain.TestChainOsakaConfig, 30_000_000)
 			gp := new(GasPool).AddGas(30_000_000).AddBlobGas(blobGas)
 
 			var err error
@@ -1472,11 +1587,11 @@ func TestPreCheckNonceMismatchError(t *testing.T) {
 
 	preCheckWithNonce := func(t *testing.T, stateNonce, msgNonce uint64) error {
 		t.Helper()
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		require.NoError(t, ibs.SetNonce(sender, stateNonce, tracing.NonceChangeGenesis))
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.SetNonce(sender, stateNonce, tracing.NonceChangeGenesis))
 
-		evm := newTestEVM(ibs, chain.TestChainOsakaConfig, 30_000_000)
+		evm := newTestEVM(ts, chain.TestChainOsakaConfig, 30_000_000)
 		msg := types.NewMessage(
 			sender, recipient, msgNonce, uint256.NewInt(0), 100_000,
 			uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
@@ -1518,9 +1633,9 @@ func TestPreCheckNonceMismatchError(t *testing.T) {
 // runPreCheckMsg executes msg against cfg and returns the resulting error.
 func runPreCheckMsg(t *testing.T, cfg *chain.Config, msg *types.Message, blobGas uint64) error {
 	t.Helper()
-	ibs := state.New(state.NewNoopReader())
-	defer ibs.Close()
-	evm := newTestEVM(ibs, cfg, 30_000_000)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := newTestEVM(ts, cfg, 30_000_000)
 	gp := new(GasPool).AddGas(30_000_000).AddBlobGas(blobGas)
 	_, err := NewTxnExecutor(evm, msg, gp).Execute(true, false)
 	return err
@@ -1585,9 +1700,9 @@ func TestPreCheckDynamicFeeArgsRequireLondon(t *testing.T) {
 	// fail on its fee fields.
 	run := func(t *testing.T, cfg *chain.Config, gasPrice, feeCap, tipCap uint64, dynamicFeeArgs bool) error {
 		t.Helper()
-		ibs := state.New(state.NewNoopReader())
-		defer ibs.Close()
-		require.NoError(t, ibs.AddBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		require.NoError(t, ts.AddBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
 		msg := types.NewMessage(
 			sender, recipient, 0, uint256.NewInt(0), 100_000,
 			uint256.NewInt(gasPrice), uint256.NewInt(feeCap), uint256.NewInt(tipCap),
@@ -1595,7 +1710,7 @@ func TestPreCheckDynamicFeeArgsRequireLondon(t *testing.T) {
 			false, false, false, false, nil,
 		)
 		msg.SetDynamicFeeArgs(dynamicFeeArgs)
-		evm := newTestEVM(ibs, cfg, 30_000_000)
+		evm := newTestEVM(ts, cfg, 30_000_000)
 		_, err := NewTxnExecutor(evm, msg, new(GasPool).AddGas(30_000_000)).Execute(true, false)
 		return err
 	}
@@ -1684,18 +1799,243 @@ func TestNoBALSkipsAccessRecording(t *testing.T) {
 	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
 	coinbase := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
 	entries := map[string]func(*TxnExecutor) error{
-		"Execute":    func(st *TxnExecutor) error { _, err := st.Execute(true, false); return err },
-		"ApplyFrame": func(st *TxnExecutor) error { _, err := st.ApplyFrame(); return err },
+		"Execute": func(st *TxnExecutor) error { _, err := st.Execute(true, false); return err },
 	}
 	for name, apply := range entries {
 		for _, noBAL := range []bool{false, true} {
-			ibs := state.New(state.NewNoopReader())
+			ts := state.New(state.NewNoopReader())
 			blockCtx := evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000, Coinbase: coinbase}
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ibs, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true, NoBAL: noBAL})
+			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true, NoBAL: noBAL})
 			require.NoError(t, apply(NewTxnExecutor(evm, newSimpleTransferMsg(sender, recipient, 21_000, false), new(GasPool).AddGas(30_000_000))))
-			require.Equal(t, !noBAL, ibs.AccessedAddr(recipient), "%s NoBAL=%v", name, noBAL)
-			require.Equal(t, !noBAL, ibs.AccessedAddr(coinbase), "%s NoBAL=%v: Prepare marks the coinbase", name, noBAL)
-			ibs.Close()
+			require.Equal(t, !noBAL, ts.AccessedAddr(recipient), "%s NoBAL=%v", name, noBAL)
+			require.Equal(t, !noBAL, ts.AccessedAddr(coinbase), "%s NoBAL=%v: Prepare marks the coinbase", name, noBAL)
+			ts.Close()
 		}
+	}
+}
+
+type serviceTxEngine struct {
+	rules.EngineReader
+	service bool
+}
+
+func (e *serviceTxEngine) IsServiceTransaction(accounts.Address, rules.SystemCall) bool {
+	return e.service
+}
+
+// A re-executed tx reuses its message, so the service-tx decision must be taken
+// again on every application rather than stay on the message.
+func TestApplyMessage_ServiceTxDecisionNotKeptOnReusedMessage(t *testing.T) {
+	t.Parallel()
+
+	const blockGasLimit = 30_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	msg := newSimpleTransferMsg(sender, recipient, 21000, true)
+	engine := &serviceTxEngine{}
+
+	apply := func(service bool) error {
+		ts := state.New(state.NewNoopReader())
+		defer ts.Close()
+		blockCtx := evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: blockGasLimit, BaseFee: *uint256.NewInt(1)}
+		evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{})
+		engine.service = service
+		_, err := ApplyMessage(evm, msg, new(GasPool).AddGas(blockGasLimit), true, false, engine)
+		return err
+	}
+
+	require.NoError(t, apply(true))
+	require.ErrorIs(t, apply(false), ErrFeeCapTooLow)
+}
+
+type accountsReader struct {
+	*state.NoopReader
+	accounts map[accounts.Address]*accounts.Account
+}
+
+func (r accountsReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	return r.accounts[addr], nil
+}
+
+// A transfer to a code-less recipient that validation credits skips the frame, but a call tracer
+// still sees its top-level CALL, and the trace index records it with and without hooks.
+func TestRecipientCreditedAtValidationReportsCallToTracer(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	run := func(hooks *tracing.Hooks) (froms, tos map[accounts.Address]struct{}) {
+		existing := accounts.NewAccount()
+		ts := state.New(accountsReader{accounts: map[accounts.Address]*accounts.Account{recipient: &existing}})
+		defer ts.Close()
+		evm := vm.NewEVM(evmtypes.BlockContext{CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: blockGasLimit},
+			evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true, Tracer: hooks})
+		msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(5), blockGasLimit,
+			uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
+		evm.RecordTraceAddresses()
+		result, err := ApplyMessageChargeSenderAtValidation(evm, msg, NewGasPool(blockGasLimit, 0), nil)
+		require.NoError(t, err)
+		require.NoError(t, result.Err)
+		balance, err := ts.GetBalance(recipient)
+		require.NoError(t, err)
+		require.True(t, balance.IsZero(), "the run credited the recipient; validation must do it")
+		return evm.TakeTraceAddresses()
+	}
+
+	type frame struct {
+		depth    int
+		typ      byte
+		to       accounts.Address
+		value    uint256.Int
+		exitSeen bool
+	}
+	var frames []frame
+	hooks := &tracing.Hooks{
+		OnEnter: func(depth int, typ byte, _, to accounts.Address, _ bool, _ []byte, _ uint64, value uint256.Int, _ []byte) {
+			frames = append(frames, frame{depth: depth, typ: typ, to: to, value: value})
+		},
+		OnExit: func(depth int, _ []byte, _ uint64, err error, reverted bool) {
+			require.Equal(t, 0, depth)
+			require.NoError(t, err)
+			require.False(t, reverted)
+			frames[len(frames)-1].exitSeen = true
+		},
+	}
+	wantFroms, wantTos := map[accounts.Address]struct{}{sender: {}}, map[accounts.Address]struct{}{recipient: {}}
+	froms, tos := run(hooks)
+	require.Equal(t, []frame{{depth: 0, typ: byte(vm.CALL), to: recipient, value: *uint256.NewInt(5), exitSeen: true}}, frames)
+	require.Equal(t, wantFroms, froms)
+	require.Equal(t, wantTos, tos)
+	froms, tos = run(nil)
+	require.Equal(t, wantFroms, froms)
+	require.Equal(t, wantTos, tos)
+}
+
+// TestApplyTransactionTxEndSeesTxWrites pins that a tracer reading state at tx end sees the tx's own writes.
+func TestApplyTransactionTxEndSeesTxWrites(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	sender := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	to := common.HexToAddress("0x2222222222222222222222222222222222222222")
+	coinbase := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cfg := chain.TestChainOsakaConfig
+	signer := types.MakeSigner(cfg, 1, 0)
+	txn, err := types.SignTx(types.NewTransaction(0, to, uint256.NewInt(7), 100_000, uint256.NewInt(0), nil), *signer, key)
+	require.NoError(t, err)
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+	require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1e18), tracing.BalanceChangeUnspecified))
+	var balance uint256.Int
+	var nonce uint64
+	hooks := &tracing.Hooks{OnTxEndV2: func(*types.Receipt, mdgas.TxnGasUsage, error) {
+		balance, err = ts.GetBalance(accounts.InternAddress(to))
+		require.NoError(t, err)
+		nonce, err = ts.GetNonce(sender)
+		require.NoError(t, err)
+	}}
+	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
+	_, err = ApplyTransaction(cfg, func(uint64) (common.Hash, error) { return common.Hash{}, nil }, nil, coinbase,
+		NewGasPool(header.GasLimit, 0), ts, header, txn, &GasUsed{}, vm.Config{Tracer: hooks, NoBaseFee: true})
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), balance.Uint64())
+	require.Equal(t, uint64(1), nonce)
+}
+
+// A precompile frame that cannot pay the precompile gas fails and reverts the transfer, so the
+// call writes nothing to the recipient.
+func TestPrecompileCallRunsOutOfGas(t *testing.T) {
+	rules := &chain.Rules{IsHomestead: true, IsIstanbul: true, IsBerlin: true, IsPrague: true, IsOsaka: true}
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	ecrecover := accounts.InternAddress(common.BytesToAddress([]byte{1}))
+	plain := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	call := func(to accounts.Address, gas uint64) Message {
+		return types.NewMessage(sender, to, 0, uint256.NewInt(1), gas, uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+			nil, nil, false, false, true, false, nil)
+	}
+	require.True(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas), rules))
+	require.True(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas+params.EcrecoverGas-1), rules))
+	require.False(t, PrecompileCallRunsOutOfGas(call(ecrecover, params.TxGas+params.EcrecoverGas), rules))
+	require.False(t, PrecompileCallRunsOutOfGas(call(plain, params.TxGas), rules))
+
+	sha256 := accounts.InternAddress(common.BytesToAddress([]byte{2}))
+	words := make([]byte, 64)
+	hash := func(gas uint64) Message {
+		return types.NewMessage(sender, sha256, 0, uint256.NewInt(1), gas, uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+			words, nil, false, false, true, false, nil)
+	}
+	// From Prague the calldata floor leaves execution more gas than this precompile price, so the boundary needs earlier rules.
+	beforeFloor := &chain.Rules{IsHomestead: true, IsIstanbul: true, IsBerlin: true}
+	need := params.TxGas + uint64(len(words))*params.TxDataZeroGas + params.Sha256BaseGas + 2*params.Sha256PerWordGas
+	require.True(t, PrecompileCallRunsOutOfGas(hash(need-1), beforeFloor), "the per-word price counts")
+	require.False(t, PrecompileCallRunsOutOfGas(hash(need), beforeFloor))
+}
+
+// Before Prague, EIP-3607 rejects senders whose code matches the EIP-7702
+// delegation indicator just as it rejects senders with any other code.
+func TestSenderWithDelegationDesignatorIsNotEOABeforePrague(t *testing.T) {
+	const blockGasLimit = 1_000_000
+	const gasLimit = 100_000
+
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	recipient := accounts.InternAddress(common.HexToAddress("0x2222222222222222222222222222222222222222"))
+	delegatedTo := accounts.InternAddress(common.HexToAddress("0x3333333333333333333333333333333333333333"))
+	cancun := chain.TestChainOsakaConfig.Copy()
+	cancun.PragueTime = nil
+	cancun.OsakaTime = nil
+
+	for _, tc := range []struct {
+		name   string
+		config *chain.Config
+		prague bool
+	}{
+		{"cancun", cancun, false},
+		{"prague", chain.TestChainOsakaConfig, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			require.NoError(t, ts.SetCode(sender, types.AddressToDelegation(delegatedTo), tracing.CodeChangeUnspecified))
+
+			evm := newTestEVM(ts, tc.config, blockGasLimit)
+			msg := types.NewMessage(
+				sender, recipient, 0, uint256.NewInt(0), gasLimit,
+				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0),
+				nil, nil,
+				false, // checkNonce
+				true,  // checkTransaction
+				true,  // checkGas
+				false, // isFree
+				nil,   // maxFeePerBlobGas
+			)
+			_, err := NewTxnExecutor(evm, msg, NewGasPool(blockGasLimit, 0)).Execute(true, false)
+			if tc.prague {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrSenderNoEOA)
+		})
+	}
+}
+
+func TestNestedReadErrorFailsMessage(t *testing.T) {
+	t.Parallel()
+	readErr := errors.New("header read failed")
+	sender := accounts.InternAddress(common.HexToAddress("0x1111111111111111111111111111111111111111"))
+	outer, inner := common.HexToAddress("0xc0de"), common.HexToAddress("0xc0df")
+	outerCode := []byte{byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH1), 0, byte(vm.PUSH20)}
+	outerCode = append(outerCode, inner[:]...)
+	outerCode = append(outerCode, byte(vm.PUSH2), 0x20, 0, byte(vm.CALL), byte(vm.STOP))
+	for _, hashErr := range []error{nil, readErr} {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetCode(accounts.InternAddress(outer), outerCode, tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(accounts.InternAddress(inner), []byte{byte(vm.PUSH1), 9, byte(vm.BLOCKHASH), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		evm := vm.NewEVM(evmtypes.BlockContext{
+			CanTransfer: CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000, BlockNumber: 10,
+			GetHash: func(uint64) (common.Hash, error) { return common.Hash{}, hashErr },
+		}, evmtypes.TxContext{}, ts, chain.TestChainOsakaConfig, vm.Config{NoBaseFee: true})
+		result, err := ApplyMessage(evm, newSimpleTransferMsg(sender, accounts.InternAddress(outer), 200_000, true), new(GasPool).AddGas(1_000_000), true, false, nil)
+		require.ErrorIs(t, err, hashErr)
+		require.Equal(t, hashErr == nil, result != nil)
 	}
 }

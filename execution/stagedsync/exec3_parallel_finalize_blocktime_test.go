@@ -21,7 +21,6 @@ import (
 	"math"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -31,8 +30,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
 )
 
 func TestParallelFinalizeResultCarriesBlockTimeToStepBoundary(t *testing.T) {
@@ -45,24 +44,21 @@ func TestParallelFinalizeResultCarriesBlockTimeToStepBoundary(t *testing.T) {
 	beneficiary := accounts.InternAddress(common.Address{19: 0x42})
 	pe.cfg.engine = rulesEngineWithFinalizeBalance{Engine: pe.cfg.engine, beneficiary: beneficiary}
 
-	be, task := newParallelResultTestBlock(config)
-	header := &types.Header{Number: *uint256.NewInt(1), GasLimit: 10_000_000, Time: binaryTrieTime}
-	be.block = types.NewBlockFromStorage(common.Hash{}, header, nil, nil, nil, nil)
-	be.applyResults = make(chan applyResult, 8)
-	txTask := task.Task.(*exec.TxTask)
-	txTask.Header = header
-	txTask.TxNum = stepEdgeTxNum
-	task.version.TxNum = stepEdgeTxNum
+	pe.cfg.vmConfig = &vm.Config{}
+	be, task := newParallelResultTestBlock(t, pe, config)
+	task.Header.Time = binaryTrieTime
+	task.TxNum = stepEdgeTxNum
+	driveToFinalize(be, task)
 
 	result, err := be.nextResult(context.Background(), pe, &exec.TxResult{
-		Task:  task,
-		TxIn:  state.ReadSet{},
-		TxOut: &state.WriteSet{},
+		TxTask: task,
+		TxIn:   state.ReadSet{},
+		TxOut:  &state.WriteSet{},
 	}, roTx)
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.NoError(t, result.Err)
-	close(be.applyResults)
+	be.consumers.close()
 
 	dualDB, tx, _ := dualCalculatorTest(t)
 	binDoms, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithCommitmentDomain(kv.CommitmentBinDomain))
@@ -71,18 +67,20 @@ func TestParallelFinalizeResultCarriesBlockTimeToStepBoundary(t *testing.T) {
 	binDoms.SetInMemHistoryReads(true)
 	binDoms.SetDisableInlineTouchKey(true)
 	out := make(chan commitmentResult, 8)
-	cc, err := newCommitmentCalculator(t.Context(), t.Context(), binDoms, dualDB, &chain.Config{BinaryTrieTime: &binaryTrieTime}, "test", log.New(), false, math.MaxUint64, nil, nil, out)
+	cc, err := newCommitmentCalculator(t.Context(), t.Context(), binDoms, dualDB, &chain.Config{BinaryTrieTime: &binaryTrieTime}, "test", log.New(), false, math.MaxUint64, nil, nil, out, state.NewLayeredDomainReader(binDoms, nil, nil), nil)
 	require.NoError(t, err)
 	t.Cleanup(cc.Stop)
 	cc.stopShadowDomain(kv.CommitmentDomain)
 
 	sawFinalizeWrites := false
-	for r := range be.applyResults {
+	for r := range be.consumers.sinks[0].ch {
 		tr, ok := r.(*txResult)
-		if !ok || tr.writes.IsEmpty() {
+		if !ok || !tr.isFinalize || tr.writes == nil || tr.writes.IsEmpty() {
 			continue
 		}
 		sawFinalizeWrites = true
+		require.Equal(t, binaryTrieTime, tr.blockTime)
+		require.Equal(t, stepEdgeTxNum, tr.txNum)
 		cc.handleMessage(t.Context(), tr)
 	}
 	require.True(t, sawFinalizeWrites, "the producer must emit a finalize result with writes")

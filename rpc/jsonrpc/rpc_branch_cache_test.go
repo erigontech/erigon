@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
@@ -42,9 +43,9 @@ func poisonSharedBranchCache(t *testing.T, db kv.TemporalRoDB) (branchKey, branc
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	provider, ok := tx.AggTx().(commitment.BranchCacheProvider)
+	provider, ok := tx.AggTx().(branchcache.BranchCacheProvider)
 	require.True(t, ok)
-	cache := provider.BranchCache(kv.CommitmentDomain)
+	cache := provider.BranchCache()
 	require.NotNil(t, cache)
 	cache.Clear()
 	t.Cleanup(cache.Clear)
@@ -57,7 +58,7 @@ func poisonSharedBranchCache(t *testing.T, db kv.TemporalRoDB) (branchKey, branc
 	for it.HasNext() {
 		key, value, err := it.Next()
 		require.NoError(t, err)
-		if bytes.Equal(key, commitment.KeyCommitmentState) || len(value) == 0 {
+		if commitment.IsCommitmentStateKey(key) || len(value) == 0 {
 			continue
 		}
 		key = bytes.Clone(key)
@@ -117,7 +118,7 @@ func TestSimulateV1IgnoresSharedBranchCache(t *testing.T) {
 			Value: value,
 			Gas:   &gas,
 		}}}},
-	}, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	}, new(rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)))
 	require.NoError(t, err)
 	require.Len(t, result, 1)
 	assertPoisoned()

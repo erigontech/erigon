@@ -38,7 +38,7 @@ func TestPBinSixRangesFit256Descriptors(t *testing.T) {
 	selectPBinRangeWriterHash(t)
 	db, agg := commitmenttemporal.Open(t, 8)
 	writePBinRangeWriterAccounts(t, db, 56)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 6, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 6, collateAll, false))
 	agg.WaitForFiles()
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)

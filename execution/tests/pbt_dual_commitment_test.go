@@ -21,7 +21,10 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -48,128 +51,44 @@ import (
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
 
+func setPBTTestMode(t *testing.T, dual, useBAL bool) {
+	t.Helper()
+	commitmentflags.Restore(t)
+	batch, ignore, driven := dbg.BatchCommitments, dbg.IgnoreBAL, dbg.BALDrivenCommitment
+	t.Cleanup(func() {
+		dbg.BatchCommitments, dbg.IgnoreBAL, dbg.BALDrivenCommitment = batch, ignore, driven
+	})
+	dbg.BatchCommitments, dbg.IgnoreBAL, dbg.BALDrivenCommitment = false, !useBAL, useBAL
+	statecfg.ExperimentalBinCommitment = true
+	statecfg.ExperimentalHexBinCommitment = dual
+	statecfg.ExperimentalCommitmentV3 = dual
+	if dual {
+		statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	}
+	statecfg.BinCommitmentHash = ""
+}
+
 func TestPBTDualCommitmentFlipAndReorg(t *testing.T) {
-	for _, parallel := range []bool{true, false} {
-		t.Run(fmt.Sprintf("exec3_parallel=%t", parallel), func(t *testing.T) {
-			testPBTDualCommitmentFlipAndReorg(t, parallel)
+	for _, useBAL := range []bool{true, false} {
+		t.Run(fmt.Sprintf("bal=%t", useBAL), func(t *testing.T) {
+			testPBTDualCommitmentFlipAndReorg(t, useBAL)
 		})
 	}
 }
 
-func testPBTDualCommitmentFlipAndReorg(t *testing.T, parallel bool) {
-	commitmentflags.Restore(t)
-	previousExec3Parallel := dbg.Exec3Parallel
-	previousBatchCommitments := dbg.BatchCommitments
-	t.Cleanup(func() {
-		dbg.Exec3Parallel = previousExec3Parallel
-		dbg.BatchCommitments = previousBatchCommitments
-	})
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	dbg.Exec3Parallel = parallel
-	dbg.BatchCommitments = false
-
-	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	require.NoError(t, err)
-	from := crypto.PubkeyToAddress(key.PublicKey)
-	amsterdamTime := uint64(0)
-	activationTime := uint64(30)
-	config := chain.AllProtocolChanges.Copy()
-	config.AmsterdamTime = &amsterdamTime
-	config.BinaryTrieTime = &activationTime
-	contract := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	code := common.FromHex("0x60003560005500")
-	initialBalance := new(big.Int).Mul(big.NewInt(10), new(big.Int).SetUint64(common.Ether))
-	genesis := &types.Genesis{
-		Config: config,
-		Alloc: types.GenesisAlloc{
-			from:     {Balance: new(big.Int).Set(initialBalance)},
-			contract: {Balance: big.NewInt(0), Nonce: 1, Code: code},
-		},
-		GasLimit: 30_000_000,
-		BaseFee:  uint256.NewInt(0),
-	}
-
-	options := []execmoduletester.Option{
-		execmoduletester.WithGenesisSpec(genesis),
-		execmoduletester.WithKey(key),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	}
-	if parallel {
-		options = append(options, execmoduletester.WithExperimentalBAL())
-	} else {
-		options = append(options, execmoduletester.WithoutExperimentalBAL())
-	}
-	m := execmoduletester.New(t, options...)
-	seedDualGenesis(t, m, genesis)
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
-
-	signer := types.LatestSignerForChainID(config.ChainID)
-	generate := func(base byte) func(int, *blockgen.BlockGen) {
-		return func(i int, b *blockgen.BlockGen) {
-			value := uint64(base) + uint64(i) + 1
-			data := common.BigToHash(new(big.Int).SetUint64(value))
-			txn, signErr := types.SignTx(types.NewTransaction(b.TxNonce(from), contract,
-				uint256.NewInt(value), 2_000_000, uint256.NewInt(0), data[:]), *signer, key)
-			require.NoError(t, signErr)
-			b.AddTx(txn)
-		}
-	}
-	expected := func(pack *blockgen.ChainPack, nonce, total uint64) []pbtBlockRoots {
-		roots := make([]pbtBlockRoots, len(pack.Blocks))
-		for i, block := range pack.Blocks {
-			require.Len(t, pack.Receipts[i], 1)
-			require.Equal(t, uint64(1), pack.Receipts[i][0].Status)
-			require.Greater(t, pack.Receipts[i][0].GasUsed, uint64(21_000))
-			value := block.Transactions()[0].GetValue().Uint64()
-			nonce++
-			total += value
-			alloc := types.GenesisAlloc{
-				from: {Balance: new(big.Int).Sub(initialBalance, new(big.Int).SetUint64(total)), Nonce: nonce},
-				contract: {
-					Balance: new(big.Int).SetUint64(total), Nonce: 1, Code: code,
-					Storage: map[common.Hash]common.Hash{{}: common.BigToHash(new(big.Int).SetUint64(value))},
-				},
-			}
-			for address, account := range genesis.Alloc {
-				if address != from && address != contract {
-					alloc[address] = account
-				}
-			}
-			builderExit := config.GetBuilderExitContract().Value()
-			builderAccount := alloc[builderExit]
-			builderAccount.Storage = nil
-			alloc[builderExit] = builderAccount
-			roots[i] = pbtRootsFromAllocation(t, config, alloc, activationTime)
-			require.Equal(t, roots[i].hex, block.Root(), "generated hex root at block %d", block.NumberU64())
-			if i > 0 {
-				require.NotEqual(t, roots[i-1], roots[i])
-			}
-		}
-		setPBTRoots(pack, roots, config)
-		return roots
-	}
-	mainChain, err := m.GenerateChain(4, generate(0x10))
-	require.NoError(t, err)
-	mainRoots := expected(mainChain, 0, 0)
+func testPBTDualCommitmentFlipAndReorg(t *testing.T, useBAL bool) {
+	c := newPBTForkChainWithAlloc(t, nil, useBAL)
+	m, debugAPI := c.m, c.api
+	mainChain := c.generate(m.Genesis, 4, 0x10, 0)
+	mainRoots := c.roots(mainChain, 0, 0)
 	prefix := mainChain.Slice(0, 2)
 	for i := range prefix.Blocks {
 		require.NoError(t, m.InsertChain(prefix.Slice(i, i+1)))
 		assertBlockCommitments(t, m, prefix.Blocks[i], mainRoots[i])
 	}
-	alternateChain, err := m.GenerateChainFrom(prefix.TopBlock, 3, generate(0x30))
-	require.NoError(t, err)
-	alternateRoots := expected(alternateChain, 2, 0x11+0x12)
+	alternateChain := c.generate(prefix.TopBlock, 3, 0x30, 0)
+	alternateRoots := c.roots(alternateChain, 2, 0x11+0x12)
 	require.NotEqual(t, mainRoots[2], alternateRoots[0])
-
-	debugAPI := jsonrpc.NewPrivateDebugAPI(
-		jsonrpc.NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs}),
-		m.DB, nil, &rpccfg.DebugApiConfig{},
-	)
 	for i := 2; i < len(mainChain.Blocks); i++ {
 		require.NoError(t, m.InsertChain(mainChain.Slice(i, i+1)))
 		assertBlockCommitments(t, m, mainChain.Blocks[i], mainRoots[i])
@@ -204,94 +123,29 @@ func testPBTDualCommitmentFlipAndReorg(t *testing.T, parallel bool) {
 }
 
 func TestPBTCommittedHexStopContinuesInSameProcess(t *testing.T) {
-	commitmentflags.Restore(t)
-	previousExec3Parallel := dbg.Exec3Parallel
-	previousBatchCommitments := dbg.BatchCommitments
-	t.Cleanup(func() {
-		dbg.Exec3Parallel = previousExec3Parallel
-		dbg.BatchCommitments = previousBatchCommitments
-	})
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	dbg.Exec3Parallel = false
-	dbg.BatchCommitments = false
-
-	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	require.NoError(t, err)
-	from := crypto.PubkeyToAddress(key.PublicKey)
-	amsterdamTime := uint64(0)
-	activationTime := uint64(30)
-	config := chain.AllProtocolChanges.Copy()
-	config.AmsterdamTime = &amsterdamTime
-	config.BinaryTrieTime = &activationTime
-	contract := common.HexToAddress("0x1000000000000000000000000000000000000001")
-	code := common.FromHex("0x60003560005500")
-	initialBalance := new(big.Int).Mul(big.NewInt(10), new(big.Int).SetUint64(common.Ether))
-	genesis := &types.Genesis{
-		Config: config,
-		Alloc: types.GenesisAlloc{
-			from:     {Balance: new(big.Int).Set(initialBalance)},
-			contract: {Balance: big.NewInt(0), Nonce: 1, Code: code},
-		},
-		GasLimit: 30_000_000,
-		BaseFee:  uint256.NewInt(0),
-	}
-	dirs := datadir.New(t.TempDir())
-	m := execmoduletester.New(t,
-		execmoduletester.WithGenesisSpec(genesis),
-		execmoduletester.WithKey(key),
-		execmoduletester.WithDataDir(dirs),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-		execmoduletester.WithoutExperimentalBAL(),
-		execmoduletester.WithMaxReorgDepth(1),
-	)
-	seedDualGenesis(t, m, genesis)
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
-
-	signer := types.LatestSignerForChainID(config.ChainID)
-	generate := func(i int, b *blockgen.BlockGen) {
-		value := uint64(i + 1)
-		data := common.BigToHash(new(big.Int).SetUint64(value))
-		txn, signErr := types.SignTx(types.NewTransaction(b.TxNonce(from), contract, uint256.NewInt(value), 2_000_000, uint256.NewInt(0), data[:]), *signer, key)
-		require.NoError(t, signErr)
-		b.AddTx(txn)
-	}
-	pack, err := m.GenerateChain(39, generate)
-	require.NoError(t, err)
-	roots := make([]pbtBlockRoots, len(pack.Blocks))
-	total := uint64(0)
-	for i, block := range pack.Blocks {
-		total += uint64(i + 1)
-		alloc := types.GenesisAlloc{
-			from: {Balance: new(big.Int).Sub(initialBalance, new(big.Int).SetUint64(total)), Nonce: uint64(i + 1)},
-			contract: {
-				Balance: new(big.Int).SetUint64(total), Nonce: 1, Code: code,
-				Storage: map[common.Hash]common.Hash{{}: common.BigToHash(new(big.Int).SetUint64(uint64(i + 1)))},
-			},
-		}
-		for address, account := range genesis.Alloc {
-			if address != from && address != contract {
-				alloc[address] = account
+	var armed atomic.Bool
+	ready, release := make(chan struct{}), make(chan struct{})
+	resume := sync.OnceFunc(func() { close(release) })
+	defer resume()
+	c := newPBTForkChainWithAlloc(t, nil, false,
+		execmoduletester.WithDataDir(datadir.New(t.TempDir())),
+		execmoduletester.WithMaxReorgDepth(2),
+		execmoduletester.WithParallelStateFlushing(true),
+		execmoduletester.WithStateTransitionObserver(func(ctx context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionCommitReady && armed.Swap(false) {
+				close(ready)
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
 			}
-		}
-		builderExit := config.GetBuilderExitContract().Value()
-		builderAccount := alloc[builderExit]
-		builderAccount.Storage = nil
-		alloc[builderExit] = builderAccount
-		roots[i] = pbtRootsFromAllocation(t, config, alloc, activationTime)
-		require.Equal(t, roots[i].hex, block.Root())
-	}
-	setPBTRoots(pack, roots, config)
-	debugAPI := jsonrpc.NewPrivateDebugAPI(
-		jsonrpc.NewBaseApi(nil, m.StateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs}),
-		m.DB, nil, &rpccfg.DebugApiConfig{},
+		}),
 	)
+	m, debugAPI := c.m, c.api
+	pack := c.generate(m.Genesis, 40, 0, 0)
+	roots := c.roots(pack, 0, 0)
 	last := len(pack.Blocks) - 1
-	for i, block := range pack.Blocks[:last-1] {
+	for i, block := range pack.Blocks[:last-2] {
 		require.NoError(t, m.InsertChain(pack.Slice(i, i+1)))
 		if i >= 4 {
 			assertPBTBinRoot(t, m, block, roots[i])
@@ -301,13 +155,46 @@ func TestPBTCommittedHexStopContinuesInSameProcess(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, progress.ShadowStopped, "past the window, the hex shadow must stay live while the activation block is not finalized")
 	activation := pack.Blocks[2].Hash()
-	_, err = m.InsertBlocks(t.Context(), pack.Blocks[last-1:last])
+	c.requireInserted(pack.Blocks[last-2:last-1], activation)
+	m.ExecModule.WaitIdle(t.Context())
+	assertPBTBinRoot(t, m, pack.Blocks[last-2], roots[last-2])
+	status, err := m.InsertBlocks(t.Context(), pack.Blocks[last-1:])
 	require.NoError(t, err)
-	fcu, err := m.UpdateForkChoice(t.Context(), pack.Blocks[last-1].Header(), execmoduletester.WithSafeHash(activation), execmoduletester.WithFinalisedHash(activation))
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	parent, child := pack.Blocks[last-1], pack.Blocks[last]
+	validation, err := m.ValidateChain(t.Context(), parent)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+	armed.Store(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	fcu, err := m.ExecModule.UpdateForkChoice(ctx, parent.Hash(), activation, activation)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
-	assertPBTBinRoot(t, m, pack.Blocks[last-1], roots[last-1])
-	require.NoError(t, m.InsertChain(pack.Slice(last, last+1)))
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal("fork choice did not reach the commit barrier")
+	}
+	progress, err = debugAPI.MigrationProgress(t.Context())
+	require.NoError(t, err)
+	require.False(t, progress.ShadowStopped)
+	validation, err = m.ExecModule.ValidateChain(ctx, child)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBusy, validation.ValidationStatus)
+	resume()
+	m.ExecModule.WaitIdle(t.Context())
+	assertPBTBinRoot(t, m, parent, roots[last-1])
+	progress, err = debugAPI.MigrationProgress(t.Context())
+	require.NoError(t, err)
+	require.True(t, progress.ShadowStopped)
+	validation, err = m.ValidateChain(t.Context(), child)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus)
+	fcu, err = m.UpdateForkChoice(t.Context(), child.Header(), execmoduletester.WithSafeHash(activation), execmoduletester.WithFinalisedHash(activation))
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.WaitIdle(t.Context())
 	assertPBTBinRoot(t, m, pack.TopBlock, roots[last])
 	progress, err = debugAPI.MigrationProgress(t.Context())
 	require.NoError(t, err)
@@ -316,8 +203,8 @@ func TestPBTCommittedHexStopContinuesInSameProcess(t *testing.T) {
 
 	reopened := execmoduletester.New(t,
 		execmoduletester.WithExistingDataDir(m.Dirs),
-		execmoduletester.WithGenesisSpec(genesis),
-		execmoduletester.WithKey(key),
+		execmoduletester.WithGenesisSpec(c.genesis),
+		execmoduletester.WithKey(c.key),
 		execmoduletester.WithStepSize(1),
 		execmoduletester.WithoutGenesisCommit(),
 		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
@@ -332,21 +219,6 @@ func TestPBTCommittedHexStopContinuesInSameProcess(t *testing.T) {
 	assertPBTBinRoot(t, reopened, pack.TopBlock, roots[len(roots)-1])
 }
 
-func seedDualGenesis(t *testing.T, m *execmoduletester.ExecModuleTester, genesis *types.Genesis) {
-	t.Helper()
-	tx, err := m.DB.BeginTemporalRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	domains, err := execctx.NewSharedDomains(context.Background(), tx, log.New(), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
-	_, statedb, err := genesiswrite.ComputeGenesisCommitment(context.Background(), genesis, tx, domains, m.Genesis.Header())
-	require.NoError(t, err)
-	statedb.Close()
-	require.NoError(t, domains.Commit(context.Background(), tx))
-	require.NoError(t, tx.Commit())
-}
-
 type pbtBlockRoots struct {
 	hex common.Hash
 	bin common.Hash
@@ -355,7 +227,7 @@ type pbtBlockRoots struct {
 func pbtRootsFromAllocation(t *testing.T, config *chain.Config, alloc types.GenesisAlloc, activationTime uint64) pbtBlockRoots {
 	t.Helper()
 	root := func(timestamp uint64) common.Hash {
-		block, state, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, Alloc: alloc, Timestamp: timestamp}, datadir.New(t.TempDir()), log.New())
+		block, state, err := genesiswrite.GenesisToBlock(&types.Genesis{Config: config, Alloc: alloc, Timestamp: timestamp})
 		require.NoError(t, err)
 		state.Close()
 		return block.Root()
@@ -363,21 +235,6 @@ func pbtRootsFromAllocation(t *testing.T, config *chain.Config, alloc types.Gene
 	roots := pbtBlockRoots{hex: root(0), bin: root(activationTime)}
 	require.NotEqual(t, roots.hex, roots.bin)
 	return roots
-}
-
-func setPBTRoots(pack *blockgen.ChainPack, roots []pbtBlockRoots, config *chain.Config) {
-	for i, block := range pack.Blocks {
-		header := block.Header()
-		if i > 0 {
-			header.ParentHash = pack.Blocks[i-1].Hash()
-		}
-		if config.IsBinaryTrie(block.Time()) {
-			header.Root = roots[i].bin
-		}
-		pack.Blocks[i] = block.WithSeal(header)
-		pack.Headers[i] = pack.Blocks[i].HeaderNoCopy()
-	}
-	pack.TopBlock = pack.Blocks[len(pack.Blocks)-1]
 }
 
 func assertBlockCommitments(t *testing.T, m *execmoduletester.ExecModuleTester, block *types.Block, want pbtBlockRoots) {
@@ -409,17 +266,10 @@ func assertBlockCommitments(t *testing.T, m *execmoduletester.ExecModuleTester, 
 
 func assertPBTBinRoot(t *testing.T, m *execmoduletester.ExecModuleTester, block *types.Block, want pbtBlockRoots) {
 	t.Helper()
-	tx, err := m.DB.BeginTemporalRo(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	domains, err := execctx.NewSharedDomains(context.Background(), tx, log.New())
-	require.NoError(t, err)
-	defer domains.Close()
-	binRoot, err := domains.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
-	require.NoError(t, err)
-	require.Equal(t, want.bin, common.BytesToHash(binRoot))
+	binRoot := edgeBinRoot(t, m)
+	require.Equal(t, want.bin, binRoot)
 	if m.ChainConfig.IsBinaryTrie(block.Time()) {
-		require.Equal(t, block.Root(), common.BytesToHash(binRoot))
+		require.Equal(t, block.Root(), binRoot)
 	}
 }
 
@@ -454,6 +304,7 @@ func TestPBinBALGenesisAccountFirstTransactionKeepsStorage(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	zero := uint64(0)
 	config.BinaryTrieTime = &zero
+	config.AmsterdamTime = &zero
 	genesis := &types.Genesis{
 		Config: config,
 		Alloc: types.GenesisAlloc{
@@ -463,8 +314,8 @@ func TestPBinBALGenesisAccountFirstTransactionKeepsStorage(t *testing.T) {
 		BaseFee:  uint256.NewInt(0),
 	}
 
-	balRoot := runPBinBALFirstTransaction(t, genesis, key, from, to, true)
-	plainRoot := runPBinBALFirstTransaction(t, genesis, key, from, to, false)
+	balRoot := runPBinBALBlock(t, genesis, key, from, to, 1, true)
+	plainRoot := runPBinBALBlock(t, genesis, key, from, to, 1, false)
 	require.Equal(t, plainRoot, balRoot)
 }
 
@@ -476,6 +327,7 @@ func TestPBinBALLegacyContractFirstCreateKeepsStorage(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	zero := uint64(0)
 	config.BinaryTrieTime = &zero
+	config.AmsterdamTime = &zero
 	code := common.FromHex("0x600060006000f05000")
 	genesis := &types.Genesis{
 		Config: config,
@@ -487,50 +339,25 @@ func TestPBinBALLegacyContractFirstCreateKeepsStorage(t *testing.T) {
 		BaseFee:  uint256.NewInt(0),
 	}
 
-	balRoot := runPBinBALContractCreate(t, genesis, key, from, contract, true)
-	plainRoot := runPBinBALContractCreate(t, genesis, key, from, contract, false)
+	balRoot := runPBinBALBlock(t, genesis, key, from, contract, 0, true)
+	plainRoot := runPBinBALBlock(t, genesis, key, from, contract, 0, false)
 	require.Equal(t, plainRoot, balRoot)
 }
 
-func runPBinBALFirstTransaction(t *testing.T, genesis *types.Genesis, key *ecdsa.PrivateKey, from, to common.Address, useBAL bool) common.Hash {
+func runPBinBALBlock(t *testing.T, genesis *types.Genesis, key *ecdsa.PrivateKey, from, to common.Address, value uint64, useBAL bool) common.Hash {
 	t.Helper()
-	return runPBinBALBlock(t, genesis, key, from, to, useBAL, func(b *blockgen.BlockGen) {
-		signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-		tx, signErr := types.SignTx(types.NewTransaction(b.TxNonce(from), to, uint256.NewInt(1), 2_000_000, uint256.NewInt(0), nil), *signer, key)
-		require.NoError(t, signErr)
-		b.AddTx(tx)
-	})
-}
-
-func runPBinBALContractCreate(t *testing.T, genesis *types.Genesis, key *ecdsa.PrivateKey, from, contract common.Address, useBAL bool) common.Hash {
-	t.Helper()
-	return runPBinBALBlock(t, genesis, key, from, contract, useBAL, func(b *blockgen.BlockGen) {
-		signer := types.LatestSignerForChainID(genesis.Config.ChainID)
-		tx, signErr := types.SignTx(types.NewTransaction(b.TxNonce(from), contract, uint256.NewInt(0), 2_000_000, uint256.NewInt(0), nil), *signer, key)
-		require.NoError(t, signErr)
-		b.AddTx(tx)
-	})
-}
-
-func runPBinBALBlock(t *testing.T, genesis *types.Genesis, key *ecdsa.PrivateKey, from, to common.Address, useBAL bool, makeTx func(*blockgen.BlockGen)) common.Hash {
-	t.Helper()
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.ExperimentalParallelCommitment = false
+	setPBTTestMode(t, false, useBAL)
 	options := []execmoduletester.Option{
 		execmoduletester.WithGenesisSpec(genesis),
 		execmoduletester.WithKey(key),
 	}
-	if useBAL {
-		options = append(options, execmoduletester.WithExperimentalBAL())
-	} else {
-		options = append(options, execmoduletester.WithoutExperimentalBAL())
-	}
 	m := execmoduletester.New(t, options...)
-	seedDualGenesis(t, m, genesis)
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
-	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { makeTx(b) })
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		signer := types.LatestSignerForChainID(genesis.Config.ChainID)
+		txn, err := types.SignTx(types.NewTransaction(b.TxNonce(from), to, uint256.NewInt(value), 2_000_000, uint256.NewInt(0), nil), *signer, key)
+		require.NoError(t, err)
+		b.AddTx(txn)
+	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(pack))
 	tx, err := m.DB.BeginTemporalRo(t.Context())

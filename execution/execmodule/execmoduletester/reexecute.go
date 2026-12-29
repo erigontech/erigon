@@ -20,6 +20,9 @@ import (
 	"context"
 	"fmt"
 
+	"github.com/c2h5oh/datasize"
+
+	"github.com/erigontech/erigon/common/log/v3"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/exec"
@@ -29,32 +32,14 @@ import (
 )
 
 func (emt *ExecModuleTester) ReExecuteTo(ctx context.Context, toBlock uint64) error {
-	cfg := stagedsync.StageExecuteBlocksCfg(
-		emt.DB,
-		emt.cfg.Prune,
-		emt.cfg.BatchSize,
-		emt.ChainConfig,
-		emt.Engine,
-		&vm.Config{},
-		emt.Notifications,
-		emt.cfg.StateStream,
-		true,
-		emt.Dirs,
-		emt.BlockReader,
-		emt.cfg.Genesis,
-		emt.cfg.Sync,
-		false,
-		exec.NewBlockReadAheader(),
-	)
-	if agg, ok := emt.DB.(dbstate.HasAgg); ok {
-		if aggT, okT := agg.Agg().(*dbstate.Aggregator); okT {
-			aggT.PresetOfflineExecution()
-		}
-	}
+	return emt.reExecuteTo(ctx, toBlock, setupOfflineExec(emt, emt.cfg.BatchSize, true), emt.Log)
+}
+
+func (emt *ExecModuleTester) reExecuteTo(ctx context.Context, toBlock uint64, cfg stagedsync.ExecuteBlockCfg, logger log.Logger) error {
 	var previous uint64
 	havePrevious := false
 	for {
-		progress, err := emt.reExecuteBatch(ctx, toBlock, cfg)
+		progress, err := execOneBatch(ctx, emt, cfg, toBlock, logger)
 		if err != nil {
 			return err
 		}
@@ -69,36 +54,67 @@ func (emt *ExecModuleTester) ReExecuteTo(ctx context.Context, toBlock uint64) er
 	}
 }
 
-func (emt *ExecModuleTester) reExecuteBatch(ctx context.Context, toBlock uint64, cfg stagedsync.ExecuteBlockCfg) (uint64, error) {
+// setupOfflineExec rebuilds the exec-stage cfg directly (execmoduletester's own
+// copy is buried in emt.Sync) and locks the offline-execution writers like the
+// integration tool does, so periodic snapshot retiring doesn't fight the re-exec.
+func setupOfflineExec(emt *ExecModuleTester, batchSize datasize.ByteSize, badBlockHalt bool) stagedsync.ExecuteBlockCfg {
+	cfg := stagedsync.StageExecuteBlocksCfg(
+		emt.DB,
+		emt.cfg.Prune,
+		batchSize,
+		emt.ChainConfig,
+		emt.Engine,
+		&vm.Config{},
+		emt.Notifications,
+		emt.cfg.StateStream,
+		badBlockHalt,
+		emt.Dirs,
+		emt.BlockReader,
+		emt.cfg.Genesis,
+		emt.cfg.Sync,
+		exec.NewBlockReadAheader(),
+	)
+	if agg, ok := emt.DB.(dbstate.HasAgg); ok {
+		if aggT, okT := agg.Agg().(*dbstate.Aggregator); okT {
+			aggT.PresetOfflineExecution()
+		}
+	}
+	return cfg
+}
+
+// execOneBatch runs a single batch in its own rwtx and its own SharedDomains
+// (a fresh one per call avoids reusing a committed, spent one — same as the
+// integration tool). doms.Commit commits the tx and refreshes the BranchCache.
+// Returns the Execution stage progress after the batch.
+func execOneBatch(ctx context.Context, emt *ExecModuleTester, cfg stagedsync.ExecuteBlockCfg, toBlock uint64, logger log.Logger) (uint64, error) {
 	tx, err := emt.DB.BeginTemporalRw(ctx)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback()
-	doms, err := execctx.NewSharedDomains(ctx, tx, emt.Log)
+
+	doms, err := execctx.NewSharedDomains(ctx, tx, logger)
 	if err != nil {
 		return 0, err
 	}
+	defer doms.Close()
 	doms.SetInMemHistoryReads(false)
+
 	s, err := emt.Sync.StageState(stages.Execution, tx, true, false)
 	if err != nil {
-		doms.Close()
 		return 0, err
 	}
-	err = stagedsync.SpawnExecuteBlocksStage(s, emt.Sync, doms, tx, toBlock, ctx, cfg, emt.Log)
+
+	err = stagedsync.SpawnExecuteBlocksStage(s, emt.Sync, doms, tx, toBlock, ctx, cfg, logger)
 	if err != nil && !stagedsync.IsOnlyLoopExhausted(err) {
-		doms.Close()
 		return 0, err
 	}
-	progress, progressErr := stages.GetStageProgress(tx, stages.Execution)
-	if progressErr == nil {
-		progressErr = doms.Commit(ctx, tx)
+
+	progress, err := stages.GetStageProgress(tx, stages.Execution)
+	if err != nil {
+		return 0, err
 	}
-	doms.Close()
-	if progressErr != nil {
-		return 0, progressErr
-	}
-	if err := tx.Commit(); err != nil {
+	if err := doms.Commit(ctx, tx); err != nil {
 		return 0, err
 	}
 	return progress, nil

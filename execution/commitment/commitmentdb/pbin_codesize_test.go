@@ -158,3 +158,21 @@ func TestPBinFeedWithNoPlainUpdatesIsProcessed(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, make([]byte, 32), root)
 }
+
+func TestPBinComputeConsumesPlainUpdates(t *testing.T) {
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantBinPatriciaTrie
+	sd, tx := pbinCodeSizeSharedDomains(t, []execctx.SharedDomainOption{execctx.WithTrieConfig(cfg)}, pbinCodeSizeAddr(7), pbinCodeSizeAccount(empty.CodeHash), nil)
+	ctx := sd.GetCommitmentCtx()
+	require.Equal(t, commitment.VariantBinPatriciaTrie, ctx.Trie().Variant())
+	require.Equal(t, uint64(1), ctx.KeysCount())
+	root, err := sd.ComputeCommitment(t.Context(), tx, false, 1, 1, "", nil)
+	require.NoError(t, err)
+	require.Zero(t, ctx.KeysCount(), "plain updates left after successful PBT fold")
+
+	var processed uint64
+	next, err := sd.ComputeCommitment(t.Context(), tx, false, 2, 2, "", func(p *commitment.CommitProgress) { processed += p.UpdateCount })
+	require.NoError(t, err)
+	require.Zero(t, processed)
+	require.Equal(t, root, next)
+}

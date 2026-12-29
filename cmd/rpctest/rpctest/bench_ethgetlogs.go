@@ -24,7 +24,6 @@ import (
 	"maps"
 	"math/rand"
 	"slices"
-	"sort"
 	"sync"
 	"time"
 
@@ -137,7 +136,7 @@ func BenchEthGetLogs(erigonURL, gethURL string, needCompare bool, blockFrom uint
 // EthGetLogsInvariants checks that logs found by a block-wide eth_getLogs are also found
 // when the same block is queried by address or by topic. queryLimit is the server's
 // --rpc.logs.querylimit: filters wider than that are split into several requests.
-func EthGetLogsInvariants(ctx context.Context, erigonURL, gethURL string, needCompare bool, blockFrom, blockTo uint64, latest, failFast bool, queryLimit int) error {
+func EthGetLogsInvariants(ctx context.Context, erigonURL, gethURL string, blockFrom, blockTo uint64, failFast bool, queryLimit int) error {
 	setRoutes(erigonURL, gethURL)
 
 	reqGen := &RequestGenerator{}
@@ -357,9 +356,6 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 
 	go func() {
 		lastPrint := time.Now()
-		p50 := float64(0)
-		p90 := float64(0)
-		p99 := float64(0)
 		rps := float64(0)
 
 		for {
@@ -367,15 +363,8 @@ func BenchEthGetLogsRandomBlock(erigonURL string, concurentRequests int) error {
 			time.Sleep(time.Second)
 			m.Lock()
 
-			toPrint := make([]int, len(latency))
-			copy(toPrint, latency)
-
-			if len(toPrint) > 0 {
-				sort.Ints(toPrint)
-
-				p50 = float64(toPrint[len(toPrint)/2]) / 1000 // convert to ms
-				p90 = float64(toPrint[len(toPrint)/10*9]) / 1000
-				p99 = float64(toPrint[len(toPrint)/100*99]) / 1000
+			p50, p90, p99 := latencyPercentiles(latency)
+			if len(latency) > 0 {
 				rps = float64(finishedRequests) / float64(time.Since(lastPrint).Seconds())
 
 				lastPrint = time.Now()

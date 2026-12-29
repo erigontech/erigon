@@ -143,7 +143,7 @@ func pbtCorpusChain(t *testing.T) (*DebugAPIImpl, *execmoduletester.ExecModuleTe
 			addSigned(&types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{Nonce: b.TxNonce(bank), GasLimit: 500_000, To: &setCodeTarget}, ChainID: *chain.AllProtocolChanges.ChainID, TipCap: *uint256.NewInt(1_000_000_000), FeeCap: *uint256.NewInt(10_000_000_000)}, Authorizations: []types.Authorization{clearAuth}})
 		}
 	})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	return api, m
 }
 
@@ -291,9 +291,9 @@ func TestPBinExecutionWitnessSystemCallReadsSystemAddress(t *testing.T) {
 		system:                            {Balance: big.NewInt(5)},
 		params.BeaconRootsAddress.Value(): {Nonce: 1, Code: beaconCode},
 	}
-	api, m := pbinWitnessFixtureWithGeneratorNAlloc(t, 1000, 1, nil, func(int, *blockgen.BlockGen, func(common.Address, *uint256.Int, []byte), func(*uint256.Int, []byte), func(types.Transaction), func(common.Address, *uint256.Int, []byte)) {
+	api, _ := pbinWitnessFixtureWithGeneratorNAlloc(t, 1000, 1, nil, func(int, *blockgen.BlockGen, func(common.Address, *uint256.Int, []byte), func(*uint256.Int, []byte), func(types.Transaction), func(common.Address, *uint256.Int, []byte)) {
 	}, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	pbt := "pbt"
 	result, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1)), nil, &pbt)
 	require.NoError(t, err)
@@ -343,7 +343,7 @@ func pbtSystemAddressFixture(t *testing.T, runtime []byte) (*DebugAPIImpl, *exec
 			addTransaction(caller, uint256.NewInt(0), nil)
 		}
 	}, types.GenesisAlloc{system: {Balance: big.NewInt(5)}})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	return api, m, caller
 }
 
@@ -397,7 +397,7 @@ func TestPBinExecutionWitnessRejectsMissingSystemCodeDuringSystemCall(t *testing
 	}
 	api, m := pbinWitnessFixtureWithGeneratorNAlloc(t, 1000, 1, nil, func(int, *blockgen.BlockGen, func(common.Address, *uint256.Int, []byte), func(*uint256.Int, []byte), func(types.Transaction), func(common.Address, *uint256.Int, []byte)) {
 	}, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	result := pbtExecutionWitnessAt(t, api, m, 1)
 	block := pbtWitnessTestBlock(t, m, 1)
 	parentRoot, postRoot := pbtDualAnchors(t, m, 1, witnessTriePBT)
@@ -423,7 +423,7 @@ func TestPBinExecutionWitnessDelegationToSystemAddressProof(t *testing.T) {
 			addTransaction(delegated, uint256.NewInt(0), nil)
 		}
 	}, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	mptName := "mpt"
 	mpt, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(2)), nil, &mptName)
 	require.NoError(t, err)
@@ -442,7 +442,7 @@ func TestPBinExecutionWitnessAccessListOnlyDoesNotAddSystemProof(t *testing.T) {
 	bank := pbtCorpusBank(t)
 	system := params.SystemAddress.Value()
 	var target common.Address
-	api, m := pbinWitnessFixtureWithGeneratorNAlloc(t, 1000, 2, nil, func(i int, b *blockgen.BlockGen, _ func(common.Address, *uint256.Int, []byte), addContract func(*uint256.Int, []byte), addSigned func(types.Transaction), _ func(common.Address, *uint256.Int, []byte)) {
+	api, _ := pbinWitnessFixtureWithGeneratorNAlloc(t, 1000, 2, nil, func(i int, b *blockgen.BlockGen, _ func(common.Address, *uint256.Int, []byte), addContract func(*uint256.Int, []byte), addSigned func(types.Transaction), _ func(common.Address, *uint256.Int, []byte)) {
 		switch i {
 		case 0:
 			target = types.CreateAddress(bank, b.TxNonce(bank))
@@ -454,7 +454,7 @@ func TestPBinExecutionWitnessAccessListOnlyDoesNotAddSystemProof(t *testing.T) {
 			})
 		}
 	}, types.GenesisAlloc{system: {Balance: big.NewInt(5)}})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	mptName := "mpt"
 	mpt, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(2)), nil, &mptName)
 	require.NoError(t, err)
@@ -495,7 +495,7 @@ func TestPBinExecutionWitnessRevertedDelegationToSystemAddressProof(t *testing.T
 					addTransaction(caller, uint256.NewInt(0), nil)
 				}
 			}, alloc)
-			repairPBinPreForkShadows(t, m, 1000)
+
 			result := pbtExecutionWitnessAt(t, api, m, 2)
 			block := pbtWitnessTestBlock(t, m, 2)
 			parentRoot, postRoot := pbtDualAnchors(t, m, 2, witnessTriePBT)
@@ -548,7 +548,7 @@ func TestPBinExecutionWitnessDesignatorLoadDoesNotRequireDelegationTargetProof(t
 			} else {
 				api, m = pbinWitnessFixtureWithGeneratorNAllocNoSystemCalls(t, 1000, 1, generator, alloc)
 			}
-			repairPBinPreForkShadows(t, m, 1000)
+
 			result := pbtExecutionWitnessAt(t, api, m, 1)
 			cache := new(eip8297.DigestCache)
 			stem := cache.AccountHeaderStem(system[:])
@@ -582,7 +582,7 @@ func TestPBinExecutionWitnessRejectsMissingCodeForOutOfGasCall(t *testing.T) {
 		}
 	}
 	api, m := pbinWitnessFixtureWithGeneratorNAllocNoSystemCalls(t, 1000, 1, generator, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	result := pbtExecutionWitnessAt(t, api, m, 1)
 	block := pbtWitnessTestBlock(t, m, 1)
 	parentRoot, postRoot := pbtDualAnchors(t, m, 1, witnessTriePBT)
@@ -618,7 +618,7 @@ func TestPBinExecutionWitnessCreate2SelfDestructRecreate(t *testing.T) {
 		}
 	}
 	api, m := pbinWitnessFixtureWithGeneratorNAllocNoSystemCalls(t, 1000, 1, generator, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	result := pbtExecutionWitnessAt(t, api, m, 1)
 	block := pbtWitnessTestBlock(t, m, 1)
 	require.Len(t, block.Transactions(), 6)
@@ -687,7 +687,7 @@ func TestPBinExecutionWitnessProvesOverflowOnlyAccountCodeHashRead(t *testing.T)
 			addTransaction(caller, uint256.NewInt(0), nil)
 		}
 	}, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	result := pbtExecutionWitnessAt(t, api, m, 1)
 	cache := new(eip8297.DigestCache)
 	headerStem := cache.AccountHeaderStem(victim[:])
@@ -728,7 +728,7 @@ func TestPBinExecutionWitnessDeletesPersistedEmptyStorageAccount(t *testing.T) {
 			addTransaction(toucher, uint256.NewInt(0), nil)
 		}
 	}, alloc)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	pbt := "pbt"
 	parentRoot, postRoot := pbtDualAnchors(t, m, 1, witnessTriePBT)
 	result, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(1), nil, &pbt)

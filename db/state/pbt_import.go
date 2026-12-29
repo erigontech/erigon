@@ -29,6 +29,10 @@ import (
 )
 
 func ForEachPBinArtifactLeaf(snapshot io.ReaderAt, snapshotSize int64, hashFn eip8297.HashFn, emit func(PBinLeaf) error) (common.Hash, error) {
+	return WalkPBinArtifact(snapshot, snapshotSize, hashFn, nil, emit)
+}
+
+func WalkPBinArtifact(snapshot io.ReaderAt, snapshotSize int64, hashFn eip8297.HashFn, onHeader func(artifact.Header) error, emit func(PBinLeaf) error) (common.Hash, error) {
 	if snapshot == nil || emit == nil {
 		return common.Hash{}, fmt.Errorf("pbt import: missing artifact input")
 	}
@@ -42,8 +46,22 @@ func ForEachPBinArtifactLeaf(snapshot io.ReaderAt, snapshotSize int64, hashFn ei
 		}
 		return emit(PBinLeaf{Key: key, Value: value[:]})
 	}
+	addEntries := func(zone byte, position []byte, offset byte, entries []artifact.GroupEntry) error {
+		for _, entry := range entries {
+			key := eip8297.TreeKey(zone, position, offset+entry.Index)
+			if addErr := add(key, eip8297.RightAlign32(entry.Value)); addErr != nil {
+				return addErr
+			}
+		}
+		return nil
+	}
 	meta, err := artifact.ReadSnapshotStreamAt(snapshot, snapshotSize, artifact.SnapshotStreamCallbacks{
 		Header: func(header artifact.Header) error {
+			if onHeader != nil {
+				if headerErr := onHeader(header); headerErr != nil {
+					return headerErr
+				}
+			}
 			codeSize := uint64(0)
 			switch header.Kind {
 			case 1:
@@ -64,42 +82,24 @@ func ForEachPBinArtifactLeaf(snapshot io.ReaderAt, snapshotSize int64, hashFn ei
 					return addErr
 				}
 			case 2:
-				code := append(append([]byte(nil), eip8297.DelegationMarker[:]...), header.Target[:]...)
-				if addErr := add(eip8297.TreeKey(eip8297.AccountZone, header.AddressHash[:], eip8297.DelegationLeafKey), eip8297.EncodeDelegation(code)); addErr != nil {
+				var code [eip8297.DelegationCodeLength]byte
+				copy(code[:], eip8297.DelegationMarker[:])
+				copy(code[len(eip8297.DelegationMarker):], header.Target[:])
+				if addErr := add(eip8297.TreeKey(eip8297.AccountZone, header.AddressHash[:], eip8297.DelegationLeafKey), eip8297.EncodeDelegation(code[:])); addErr != nil {
 					return addErr
 				}
 			}
-			for _, slot := range header.Slots {
-				if addErr := add(eip8297.TreeKey(eip8297.AccountZone, header.AddressHash[:], eip8297.HeaderStorageOffset+slot.Index), eip8297.EncodeStorageValue(slot.Value)); addErr != nil {
-					return addErr
-				}
-			}
-			return nil
+			return addEntries(eip8297.AccountZone, header.AddressHash[:], eip8297.HeaderStorageOffset, header.Slots)
 		},
 		Code: func(group artifact.Group) error {
-			for _, entry := range group.Entries {
-				var value [eip8297.ValueLength]byte
-				copy(value[eip8297.ValueLength-len(entry.Value):], entry.Value)
-				if addErr := add(eip8297.TreeKey(eip8297.CodeZone, group.StemHash[:], entry.Index), value); addErr != nil {
-					return addErr
-				}
-			}
-			return nil
+			return addEntries(eip8297.CodeZone, group.StemHash[:], 0, group.Entries)
 		},
 		Storage: func(addressHash common.Hash, groups func(func(artifact.Group) error) error) error {
+			var position [2 * len(addressHash)]byte
+			copy(position[:], addressHash[:])
 			return groups(func(group artifact.Group) error {
-				position := append(append([]byte(nil), addressHash[:]...), group.StemHash[:]...)
-				for _, entry := range group.Entries {
-					key := eip8297.TreeKey(eip8297.StorageZone, position, entry.Index)
-					value, decodeErr := eip8297.DecodeLeafValue(key, entry.Value)
-					if decodeErr != nil {
-						return decodeErr
-					}
-					if addErr := add(key, value); addErr != nil {
-						return addErr
-					}
-				}
-				return nil
+				copy(position[len(addressHash):], group.StemHash[:])
+				return addEntries(eip8297.StorageZone, position[:], 0, group.Entries)
 			})
 		},
 	})

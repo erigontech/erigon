@@ -29,7 +29,16 @@ import (
 // 5.0 - BlockTransaction table now has canonical ids (txs of non-canonical blocks moving to NonCanonicalTransaction table)
 // 6.0 - BlockTransaction table now has system-txs before and after block (records are absent if block has no system-tx, but sequence increasing)
 // 6.1 - Canonical/NonCanonical/BadBlock transitions now stored in same table: kv.EthTx. Add kv.BadBlockNumber table
-var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 0, Patch: 0}
+// 7.1 - standalone InvertedIndex values tables store chunks of txNums per dup
+// 7.2 - domain values tables are keyed by ^step + key
+// 7.3 - TxLookup is keyed by ^(blockNum/1000) + txnHash
+var DBSchemaVersion = typesproto.VersionReply{Major: 7, Minor: 3, Patch: 0}
+
+// HasLegacyDomainVals reports whether domain values have keys from before schema 7.2, when their tables were DupSort.
+func HasLegacyDomainVals(db RoDB) bool {
+	t := db.AllTables()
+	return (t[TblAccountVals].Flags|t[TblStorageVals].Flags|t[TblCommitmentVals].Flags|t[TblCommitmentBinVals].Flags|t[TblReceiptVals].Flags)&DupSort != 0
+}
 
 const ChangeSets3 = "ChangeSets3"
 
@@ -43,6 +52,9 @@ const (
 	// value - storage value(common.hash)
 	HashedAccountsDeprecated = "HashedAccount"
 	HashedStorageDeprecated  = "HashedStorage"
+
+	// CodeCacheDeprecated held decompressed contract code keyed by code hash.
+	CodeCacheDeprecated = "CodeCache"
 )
 
 const (
@@ -83,7 +95,7 @@ const (
 	EthTx    = "BlockTransaction" // tx_id_u64 -> rlp(tx)
 	MaxTxNum = "MaxTxNum"         // block_number_u64 -> max_tx_num_in_block_u64
 
-	TxLookup = "BlockTransactionLookup" // hash -> transaction/receipt lookup metadata
+	TxLookup = "BlockTransactionLookup" // ^(block_num/1000)_u32 + hash -> transaction/receipt lookup metadata
 
 	ConfigTable = "Config" // config prefix for the db
 
@@ -182,6 +194,8 @@ const (
 
 	// [slot + block root] => [signature + block without execution payload]
 	BeaconBlocks = "BeaconBlock"
+	// [slot + block root] => [execution payload envelope signature]
+	ExecutionPayloadEnvelopeSignatures = "ExecutionPayloadEnvelopeSignature"
 
 	EffectiveBalancesDump = "EffectiveBalancesDump"
 	BalancesDump          = "BalancesDump"
@@ -251,16 +265,21 @@ const (
 
 	// GLOAS (EIP-7732)
 	BuildersDump                      = "BuildersDump"                   // slot => dump
-	Builders                          = "Builders"                       // slot => queue_diffs
+	Builders                          = "Builders"                       // slot => per-index builders diff
 	BuilderPendingWithdrawalsDump     = "BuilderPendingWithdrawalsDump"  // slot => dump
 	BuilderPendingWithdrawals         = "BuilderPendingWithdrawals"      // slot => queue_diffs
 	PayloadExpectedWithdrawalsDump    = "PayloadExpectedWithdrawalsDump" // slot => dump
 	PayloadExpectedWithdrawals        = "PayloadExpectedWithdrawals"     // slot => queue_diffs
 	ExecutionPayloadAvailabilityTable = "ExecutionPayloadAvailability"   // slot => bitvector SSZ
 	BuilderPendingPaymentsTable       = "BuilderPendingPayments"         // slot => vector SSZ
-	PtcWindowTable                    = "PtcWindow"                      // slot => ptc window SSZ
+	PtcWindowTable                    = "PtcWindow"                      // legacy table; no longer written
 	LatestExecutionPayloadBidTable    = "LatestExecutionPayloadBid"      // slot => compressed SSZ
+	PtcWindowEpochTable               = "PtcWindowEpoch"                 // epoch-start slot => compressed ptc window SSZ
 	// End GLOAS
+
+	// Heze
+	PQRegistrations = "PQRegistrations" // slot => kind byte (full or diff) + previous row slot (4 bytes) + zstd(ssz of both lists, or diff against the previous row)
+	// End Heze
 
 	StatesProcessingProgress = "StatesProcessingProgress"
 	StatesPruneProgress      = "StatesPruneProgress" // table name => slot
@@ -292,6 +311,10 @@ var (
 
 	StatesProcessingKey          = []byte("StatesProcessing")
 	MinimumPrunableStepDomainKey = []byte("MinimumPrunableStepDomainKey")
+
+	CaplinBlobsArchiveFromSlotKey = []byte("caplinBlobsArchiveFromSlot")
+
+	CaplinBlobsHistoryEndKey = []byte("caplinBlobsHistoryEnd")
 )
 
 // Vals
@@ -377,6 +400,7 @@ var ChaindataTables = []string{
 
 	// Beacon stuff
 	BeaconBlocks,
+	ExecutionPayloadEnvelopeSignatures,
 	CanonicalBlockRoots,
 	BlockRootToSlot,
 	BlockRootToStateRoot,
@@ -431,6 +455,9 @@ var ChaindataTables = []string{
 	BuilderPendingPaymentsTable,
 	PtcWindowTable,
 	LatestExecutionPayloadBidTable,
+	PtcWindowEpochTable,
+	// Heze
+	PQRegistrations,
 }
 
 const (
@@ -477,6 +504,7 @@ var ChaindataDeprecatedTables = []string{
 	StorageChangeSetDeprecated,
 	E2AccountsHistory,
 	E2StorageHistory,
+	CodeCacheDeprecated, // dropped by the drop_code_cache_table migration
 }
 
 // Diagnostics tables
@@ -522,12 +550,10 @@ var ChaindataTablesCfg = TableCfg{
 	AccountChangeSetDeprecated: {Flags: DupSort},
 	StorageChangeSetDeprecated: {Flags: DupSort},
 
-	TblAccountVals:        {Flags: DupSort},
 	TblAccountHistoryKeys: {Flags: DupSort},
 	TblAccountHistoryVals: {Flags: DupSort},
 	TblAccountIdx:         {Flags: DupSort},
 
-	TblStorageVals:        {Flags: DupSort},
 	TblStorageHistoryKeys: {Flags: DupSort},
 	TblStorageHistoryVals: {Flags: DupSort},
 	TblStorageIdx:         {Flags: DupSort},
@@ -535,17 +561,14 @@ var ChaindataTablesCfg = TableCfg{
 	TblCodeHistoryKeys: {Flags: DupSort},
 	TblCodeIdx:         {Flags: DupSort},
 
-	TblCommitmentVals:        {Flags: DupSort},
 	TblCommitmentHistoryKeys: {Flags: DupSort},
 	TblCommitmentHistoryVals: {Flags: DupSort},
 	TblCommitmentIdx:         {Flags: DupSort},
 
-	TblCommitmentBinVals:        {Flags: DupSort},
 	TblCommitmentBinHistoryKeys: {Flags: DupSort},
 	TblCommitmentBinHistoryVals: {Flags: DupSort},
 	TblCommitmentBinIdx:         {Flags: DupSort},
 
-	TblReceiptVals:        {Flags: DupSort},
 	TblReceiptHistoryKeys: {Flags: DupSort},
 	TblReceiptHistoryVals: {Flags: DupSort},
 	TblReceiptIdx:         {Flags: DupSort},

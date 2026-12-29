@@ -17,7 +17,9 @@
 package native
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -25,24 +27,29 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	executionstate "github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
-var _ tracing.IntraBlockState = (*postTxIBS)(nil)
+var _ tracing.TransactionState = (*postTxIBS)(nil)
 
-// postTxIBS simulates the IntraBlockState *after* a transaction where deletedAddr
+// postTxIBS simulates the TransactionState *after* a transaction where deletedAddr
 // no longer exists (GetCodeHash returns NilCodeHash) and all other accounts are
 // codeless-but-existent (EmptyCodeHash).
 type postTxIBS struct {
 	deletedAddr accounts.Address
+	err         error // returned by GetCode and GetState
 }
 
 func (m *postTxIBS) GetBalance(accounts.Address) (uint256.Int, error) { return uint256.Int{}, nil }
 func (m *postTxIBS) GetNonce(accounts.Address) (uint64, error)        { return 0, nil }
-func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, nil }
+func (m *postTxIBS) GetCode(accounts.Address) ([]byte, error)         { return nil, m.err }
 func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error) {
 	if addr == m.deletedAddr {
 		return accounts.NilCodeHash, nil
@@ -51,29 +58,29 @@ func (m *postTxIBS) GetCodeHash(addr accounts.Address) (accounts.CodeHash, error
 }
 
 func (m *postTxIBS) GetState(accounts.Address, accounts.StorageKey) (uint256.Int, error) {
-	return uint256.Int{}, nil
+	return uint256.Int{}, m.err
 }
-func (m *postTxIBS) Exist(accounts.Address) (bool, error) { return false, nil }
-func (m *postTxIBS) GetRefund() uint64                    { return 0 }
+func (m *postTxIBS) Exist(accounts.Address) (bool, error)             { return false, nil }
+func (m *postTxIBS) HasSelfdestructed(accounts.Address) (bool, error) { return false, nil }
+func (m *postTxIBS) GetRefund() uint64                                { return 0 }
 
 func newTestPrestateTracer(cfg prestateTracerConfig) *prestateTracer {
 	return &prestateTracer{
-		pre:     state{},
-		post:    state{},
-		config:  cfg,
-		created: make(map[accounts.Address]bool),
-		deleted: make(map[accounts.Address]bool),
+		pre:    state{},
+		post:   state{},
+		config: cfg,
 	}
 }
 
 // fakeOpContext is a minimal tracing.OpContext carrying only a stack and the
 // executing contract address, as seen by OnOpcode.
 type fakeOpContext struct {
-	stack []uint256.Int
-	addr  accounts.Address
+	stack  []uint256.Int
+	addr   accounts.Address
+	memory []byte
 }
 
-func (c *fakeOpContext) MemoryData() []byte          { return nil }
+func (c *fakeOpContext) MemoryData() []byte          { return c.memory }
 func (c *fakeOpContext) StackData() []uint256.Int    { return c.stack }
 func (c *fakeOpContext) Gas() mdgas.MdGas            { return mdgas.MdGas{} }
 func (c *fakeOpContext) Caller() accounts.Address    { return c.addr }
@@ -82,6 +89,7 @@ func (c *fakeOpContext) CallValue() uint256.Int      { return uint256.Int{} }
 func (c *fakeOpContext) CallInput() []byte           { return nil }
 func (c *fakeOpContext) Code() []byte                { return nil }
 func (c *fakeOpContext) CodeHash() accounts.CodeHash { return accounts.EmptyCodeHash }
+func (c *fakeOpContext) RefundBeforeOpcode() uint64  { return 0 }
 
 // TestPrestateTracerOnOpcodeFaultedSkipsLookup verifies that an opcode invoked
 // with a non-nil err (fault path, e.g. out-of-gas at the opcode itself) does not
@@ -93,7 +101,7 @@ func TestPrestateTracerOnOpcodeFaultedSkipsLookup(t *testing.T) {
 
 	tr := newTestPrestateTracer(prestateTracerConfig{})
 	tr.env = &tracing.VMContext{
-		IntraBlockState: &postTxIBS{},
+		TransactionState: &postTxIBS{},
 	}
 	tr.lookupAccount(caller)
 
@@ -119,6 +127,38 @@ func TestPrestateTracerOnOpcodeFaultedSkipsLookup(t *testing.T) {
 		"storage slot referenced by a faulted SLOAD must not be recorded in the prestate")
 }
 
+// codeIBS serves one contract whose code hash is stored apart from its code, as the
+// state stores it.
+type codeIBS struct {
+	postTxIBS
+	code     []byte
+	codeHash accounts.CodeHash
+}
+
+func (m *codeIBS) GetCode(accounts.Address) ([]byte, error) { return m.code, nil }
+func (m *codeIBS) GetCodeHash(accounts.Address) (accounts.CodeHash, error) {
+	return m.codeHash, nil
+}
+
+// The state already holds each account's code hash, so lookupAccount reports it
+// instead of hashing the whole bytecode again. The fake's hash is not keccak(code),
+// which shows where the reported hash comes from.
+func TestPrestateTracerTakesCodeHashFromState(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0x0000000000000000000000000000000000003333"))
+	stateHash := common.HexToHash("0x0101010101010101010101010101010101010101010101010101010101010101")
+
+	tr := newTestPrestateTracer(prestateTracerConfig{})
+	tr.env = &tracing.VMContext{
+		TransactionState: &codeIBS{code: []byte{0x60, 0x00, 0x60, 0x00, 0xf3}, codeHash: accounts.InternCodeHash(stateHash)},
+	}
+	tr.lookupAccount(addr)
+
+	acc, ok := tr.pre[addr]
+	require.True(t, ok)
+	require.NotNil(t, acc.CodeHash)
+	require.Equal(t, stateHash, *acc.CodeHash)
+}
+
 // TestPrestateTracerDiffModeDeletedAccount verifies that an account deleted during
 // a tx appears in the diff-mode post state with codeHash == 0x000...000.
 func TestPrestateTracerDiffModeDeletedAccount(t *testing.T) {
@@ -129,7 +169,7 @@ func TestPrestateTracerDiffModeDeletedAccount(t *testing.T) {
 	tr.pre[deletedAddr] = &account{Balance: new(hexutil.U256)}
 
 	tr.env = &tracing.VMContext{
-		IntraBlockState: &postTxIBS{deletedAddr: deletedAddr},
+		TransactionState: &postTxIBS{deletedAddr: deletedAddr},
 	}
 
 	tr.processDiffState()
@@ -140,6 +180,86 @@ func TestPrestateTracerDiffModeDeletedAccount(t *testing.T) {
 	require.Equal(t, common.Hash{}, *post.CodeHash, "deleted account must have zero codeHash")
 }
 
+func TestPrestateTracerDiffModeAfterFinalization(t *testing.T) {
+	ts := executionstate.New(executionstate.NewNoopReader())
+	t.Cleanup(ts.Close)
+	from := accounts.InternAddress(common.HexToAddress("0x1000"))
+	contract := accounts.InternAddress(common.HexToAddress("0x2000"))
+	require.NoError(t, ts.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	tracer, err := newPrestateTracer(nil, json.RawMessage(`{"diffMode":true}`))
+	require.NoError(t, err)
+	tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
+	tracer.OnTxStart(&tracing.VMContext{ChainConfig: &chain.Config{}, Coinbase: accounts.ZeroAddress, TransactionState: ts}, tx, from)
+	tracer.OnOpcodeV2(0, byte(vm.SELFDESTRUCT), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{addr: contract, stack: []uint256.Int{{1}}}, nil, 1, nil)
+	_, err = ts.Selfdestruct(contract, false)
+	require.NoError(t, err)
+	tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+	ts.EndTransaction()
+	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	var diff struct {
+		Pre  map[common.Address]json.RawMessage `json:"pre"`
+		Post map[common.Address]json.RawMessage `json:"post"`
+	}
+	require.NoError(t, json.Unmarshal(result, &diff))
+	require.Contains(t, diff.Pre, contract.Value())
+	require.NotContains(t, diff.Post, contract.Value())
+}
+
+func TestPrestateTracerRetainedBalance(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		amsterdam bool
+		prefund   uint64
+	}{
+		{name: "Amsterdam", amsterdam: true},
+		{name: "unchanged balance", amsterdam: true, prefund: 7},
+		{name: "before Amsterdam"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := executionstate.New(executionstate.NewNoopReader())
+			t.Cleanup(ts.Close)
+			from := accounts.InternAddress(common.HexToAddress("0x1000"))
+			contract := accounts.InternAddress(common.HexToAddress("0x2000"))
+			require.NoError(t, ts.SetBalance(contract, *uint256.NewInt(tc.prefund), tracing.BalanceChangeUnspecified))
+			cfg := &chain.Config{}
+			if tc.amsterdam {
+				cfg.AmsterdamTime = common.NewUint64(0)
+			}
+			tracer, err := newPrestateTracer(nil, json.RawMessage(`{"diffMode":true}`))
+			require.NoError(t, err)
+			tx := types.NewTransaction(0, contract.Value(), new(uint256.Int), 100_000, new(uint256.Int), nil)
+			tracer.OnTxStart(&tracing.VMContext{ChainConfig: cfg, Coinbase: accounts.ZeroAddress, TransactionState: ts}, tx, from)
+			require.NoError(t, ts.CreateAccount(contract, true))
+			require.NoError(t, ts.SetNonce(contract, 1, tracing.NonceChangeUnspecified))
+			require.NoError(t, ts.SetCode(contract, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			tracer.OnOpcodeV2(0, byte(vm.SSTORE), mdgas.MdGas{}, mdgas.MdGasCost{}, &fakeOpContext{addr: contract, stack: []uint256.Int{{1}, {}}}, nil, 1, nil)
+			require.NoError(t, ts.SetState(contract, accounts.InternKey(common.Hash{}), uint256.Int{1}))
+			_, err = ts.Selfdestruct(contract, tc.amsterdam)
+			require.NoError(t, err)
+			tracer.EmitExit(0, nil, mdgas.MdGasUsage{}, nil, false)
+			// Settlement can credit an account after the root call has returned.
+			require.NoError(t, ts.SetBalance(contract, uint256.Int{7}, tracing.BalanceChangeUnspecified))
+			tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+			result, err := tracer.GetResult()
+			require.NoError(t, err)
+			var diff struct {
+				Pre  map[common.Address]json.RawMessage `json:"pre"`
+				Post map[common.Address]json.RawMessage `json:"post"`
+			}
+			require.NoError(t, json.Unmarshal(result, &diff))
+			require.NotContains(t, diff.Pre, contract.Value())
+			if tc.amsterdam && tc.prefund == 0 {
+				require.Contains(t, diff.Post, contract.Value())
+				require.JSONEq(t, `{"balance":"0x7"}`, string(diff.Post[contract.Value()]))
+			} else {
+				require.NotContains(t, diff.Post, contract.Value())
+			}
+		})
+	}
+}
+
 // TestPrestateTracerOnTxEndExcludesAccountEmptyBeforeStorageTouched pins the
 // account.empty invariant (see its field doc) against a virgin-SLOAD account.
 func TestPrestateTracerOnTxEndExcludesAccountEmptyBeforeStorageTouched(t *testing.T) {
@@ -148,7 +268,7 @@ func TestPrestateTracerOnTxEndExcludesAccountEmptyBeforeStorageTouched(t *testin
 
 	tr := newTestPrestateTracer(prestateTracerConfig{})
 	tr.env = &tracing.VMContext{
-		IntraBlockState: &postTxIBS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.lookupAccount(addr)
@@ -172,7 +292,7 @@ func TestPrestateTracerDiffModeCodelessUnchanged(t *testing.T) {
 	tr.pre[addr] = &account{Balance: new(hexutil.U256)}
 
 	tr.env = &tracing.VMContext{
-		IntraBlockState: &postTxIBS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.processDiffState()
@@ -198,7 +318,7 @@ func TestPrestateTracerDiffModeZeroStorageUnmodified(t *testing.T) {
 	}
 
 	tr.env = &tracing.VMContext{
-		IntraBlockState: &postTxIBS{deletedAddr: otherAddr},
+		TransactionState: &postTxIBS{deletedAddr: otherAddr},
 	}
 
 	tr.processDiffState()
@@ -356,4 +476,58 @@ func TestAccountHasNoJSONMarshaler(t *testing.T) {
 	t.Parallel()
 	_, bad := any(&account{}).(json.Marshaler)
 	require.False(t, bad, "account must not implement json.Marshaler")
+}
+
+type fastJSON func(*jsonstream.Stream) error
+
+func (f fastJSON) MarshalFastJSONTo(s *jsonstream.Stream) error { return f(s) }
+
+// fastJSONTestState holds the shapes encoding/json treats differently: an empty account kept by
+// includeEmpty, code cleared to 0x, absent fields, and keys inserted out of their sorted order.
+func fastJSONTestState() state {
+	code, cleared := hexutil.Bytes{0x60, 0x00}, hexutil.Bytes{}
+	codeHash := common.HexToHash("0xc0de")
+	return state{
+		accounts.InternAddress(common.HexToAddress("0xff00")): {
+			Balance:  (*hexutil.U256)(uint256.NewInt(1 << 40)),
+			Code:     &code,
+			CodeHash: &codeHash,
+			Nonce:    7,
+			Storage: map[common.Hash]common.Hash{
+				common.HexToHash("0x02"): common.HexToHash("0xbb"),
+				common.HexToHash("0x01"): common.HexToHash("0xaa"),
+				common.HexToHash("0xf0"): {},
+			},
+		},
+		accounts.InternAddress(common.HexToAddress("0x00ff")): {Balance: new(hexutil.U256), Storage: map[common.Hash]common.Hash{}},
+		accounts.InternAddress(common.HexToAddress("0x0a00")): {Code: &cleared},
+		accounts.InternAddress(common.HexToAddress("0x00a0")): {Nonce: 1},
+	}
+}
+
+func TestPrestateTracerFastJSONMatchesGetResult(t *testing.T) {
+	t.Parallel()
+	for _, cfg := range []prestateTracerConfig{{}, {IncludeEmpty: true}, {DiffMode: true}} {
+		tr := newTestPrestateTracer(cfg)
+		tr.pre = fastJSONTestState()
+		if cfg.DiffMode {
+			tr.post = fastJSONTestState()
+		}
+		want, err := tr.GetResult()
+		require.NoError(t, err)
+		got, err := jsonstream.Marshal(fastJSON(tr.MarshalFastJSONTo))
+		require.NoError(t, err)
+		require.Equal(t, string(want), string(got), "config %+v", cfg)
+	}
+}
+
+func TestPrestateTracerFastJSONStoppedWritesNothing(t *testing.T) {
+	t.Parallel()
+	tr := newTestPrestateTracer(prestateTracerConfig{})
+	tr.pre = fastJSONTestState()
+	tr.Stop(errors.New("stopped"))
+	var buf bytes.Buffer
+	s := jsonstream.New(&buf)
+	require.EqualError(t, tr.MarshalFastJSONTo(s), "stopped")
+	require.Empty(t, s.Buffer(), "a stopped tracer writes nothing")
 }

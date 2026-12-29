@@ -84,7 +84,7 @@ type SimulatedBackend struct {
 	pendingBlock    *types.Block      // Currently pending block that will be imported on request
 	pendingReader   state.StateReader
 	pendingReaderTx kv.TemporalTx
-	pendingState    *state.IntraBlockState // Currently pending state that will be the active on request
+	pendingState    *state.TransactionState // Currently pending state that will be the active on request
 
 	logsFeed event.Feed
 }
@@ -198,11 +198,18 @@ func (b *SimulatedBackend) emptyPendingBlock() {
 }
 
 // stateByBlockNumber retrieves a state by a given blocknumber.
-func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uint256.Int) *state.IntraBlockState {
+func (b *SimulatedBackend) stateByBlockNumber(db kv.TemporalTx, blockNumber *uint256.Int) *state.TransactionState {
 	if blockNumber == nil {
-		return state.New(b.m.NewHistoryStateReader(b.pendingBlock.NumberU64()+1, db))
+		return newCallState(b.m.NewHistoryStateReader(b.pendingBlock.NumberU64()+1, db))
 	}
-	return state.New(b.m.NewHistoryStateReader(blockNumber.Uint64()+1, db))
+	return newCallState(b.m.NewHistoryStateReader(blockNumber.Uint64()+1, db))
+}
+
+// newCallState puts a one-shot read or call on the versioned state, like the RPC call sites.
+func newCallState(r state.StateReader) *state.TransactionState {
+	s := state.New(r)
+	s.SetNoConflictDetection()
+	return s
 }
 
 // CodeAt returns the code associated with a certain account in the blockchain.
@@ -579,7 +586,9 @@ func (b *SimulatedBackend) CallContract(ctx context.Context, call bind.CallMsg, 
 	}
 	var res *evmtypes.ExecutionResult
 	if err := b.m.DB.ViewTemporal(context.Background(), func(tx kv.TemporalTx) (err error) {
-		s := state.New(b.m.NewStateReader(tx))
+		s := newCallState(b.m.NewStateReader(tx))
+		defer s.Close()
+		s.WithTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions()))
 		res, err = b.callContract(ctx, call, b.pendingBlock, s)
 		if err != nil {
 			return err
@@ -676,7 +685,7 @@ func (b *SimulatedBackend) EstimateGas(ctx context.Context, call bind.CallMsg) (
 		}
 	}
 	gasCap = hi
-	b.pendingState.SetTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions()))
+	b.pendingState.WithTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions()))
 
 	// Create a helper to check if a gas allowance results in an executable transaction
 	executable := func(gas uint64) (bool, *evmtypes.ExecutionResult, error) {
@@ -734,7 +743,7 @@ func (b *SimulatedBackend) EstimateGas(ctx context.Context, call bind.CallMsg) (
 
 // callContract implements common code between normal and pending contract calls.
 // state is modified during execution, make sure to copy it if necessary.
-func (b *SimulatedBackend) callContract(_ context.Context, call bind.CallMsg, block *types.Block, statedb *state.IntraBlockState) (*evmtypes.ExecutionResult, error) {
+func (b *SimulatedBackend) callContract(_ context.Context, call bind.CallMsg, block *types.Block, statedb *state.TransactionState) (*evmtypes.ExecutionResult, error) {
 	const baseFeeUpperLimit = 880000000
 	const defaultCallGas = 50000000
 	// Ensure message is initialized properly.
@@ -764,11 +773,9 @@ func (b *SimulatedBackend) callContract(_ context.Context, call bind.CallMsg, bl
 		call.MaxFeePerBlobGas = new(uint256.Int)
 	}
 	// Set infinite balance to the fake caller account.
-	from, err := statedb.GetOrNewStateObject(accounts.InternAddress(call.From))
-	if err != nil {
+	if err := statedb.SetBalance(accounts.InternAddress(call.From), *(&uint256.Int{}).SetAllOne(), tracing.BalanceChangeUnspecified); err != nil {
 		return nil, err
 	}
-	from.SetBalance(*(&uint256.Int{}).SetAllOne(), true, tracing.BalanceChangeUnspecified)
 	// Execute the call.
 	msg := callMsg{call}
 
@@ -803,18 +810,26 @@ func (b *SimulatedBackend) SendTransaction(ctx context.Context, txn types.Transa
 		return fmt.Errorf("invalid transaction nonce: got %d, want %d", txn.GetNonce(), nonce)
 	}
 
-	b.pendingState.SetTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions()))
+	b.pendingState.WithTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions()))
 	//fmt.Printf("==== Start producing block %d, header: %d\n", b.pendingBlock.NumberU64(), b.pendingHeader.Number.Uint64())
 	if _, err := protocol.ApplyTransaction(
 		b.m.ChainConfig, protocol.GetHashFn(b.pendingHeader, b.getHeader), b.m.Engine,
 		accounts.InternAddress(b.pendingHeader.Coinbase), b.gasPool,
-		b.pendingState, state.NewNoopWriter(),
+		b.pendingState,
 		b.pendingHeader, txn,
 		b.pendingGasUsed,
 		vm.Config{},
 	); err != nil {
 		return err
 	}
+	blockContext := protocol.NewEVMBlockContext(b.pendingHeader, protocol.GetHashFn(b.pendingHeader, b.getHeader), b.m.Engine, accounts.InternAddress(b.pendingHeader.Coinbase), b.m.ChainConfig)
+	writes, err := b.pendingState.FinalizedWrites(blockContext.Rules(b.m.ChainConfig))
+	if err != nil {
+		return err
+	}
+	b.pendingState.FlushWritesToVersionMap(writes)
+	b.pendingState.ResetIO()
+	b.pendingState.WithTxContext(b.pendingBlock.NumberU64(), len(b.pendingBlock.Transactions())+1)
 	protocol.SetGasUsed(b.pendingHeader, b.pendingGasUsed)
 	//fmt.Printf("==== Start producing block %d\n", (b.prependBlock.NumberU64() + 1))
 	chain, err := b.m.GenerateChainFrom(b.prependBlock, 1, func(number int, block *blockgen.BlockGen) {
@@ -862,12 +877,7 @@ func (b *SimulatedBackend) AdjustTime(adjustment time.Duration) error {
 		return errors.New("could not adjust time on non-empty block")
 	}
 
-	chain, err := b.m.GenerateChainFrom(b.prependBlock, 1, func(number int, block *blockgen.BlockGen) {
-		for _, txn := range b.pendingBlock.Transactions() {
-			block.AddTxWithChain(b.getHeader, b.m.Engine, txn)
-		}
-		block.OffsetTime(int64(adjustment.Seconds()))
-	})
+	chain, err := b.m.GenerateChainWithTimeOffsets(b.prependBlock, []int64{int64(adjustment / time.Second)}, nil)
 	if err != nil {
 		return err
 	}
@@ -905,6 +915,8 @@ func (m callMsg) Authorizations() []types.Authorization { return m.CallMsg.Autho
 func (m callMsg) DynamicFeeArgs() bool                  { return false }
 func (m callMsg) IsFree() bool                          { return false }
 func (m callMsg) SetIsFree(_ bool)                      {}
+
+func (m callMsg) Authorities(*uint256.Int) *types.RecoveredAuthorities { return nil }
 
 func (m callMsg) BlobGas() uint64                { return misc.GetBlobGasUsed(len(m.CallMsg.BlobHashes)) }
 func (m callMsg) MaxFeePerBlobGas() *uint256.Int { return m.CallMsg.MaxFeePerBlobGas }

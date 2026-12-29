@@ -94,3 +94,20 @@ func TestPBinCommitmentStateHeaderMatchesHex(t *testing.T) {
 	require.Equal(t, blockNum, restoredBlock)
 	require.Equal(t, txNum, restoredTx)
 }
+
+func TestRestoreRejectsTruncatedCommitmentState(t *testing.T) {
+	for _, variant := range []commitment.TrieVariant{commitment.VariantHexPatriciaTrie, commitment.VariantBinPatriciaTrie} {
+		ctx := pbinStateTestCtx(t, variant)
+		state, err := ctx.encodeCommitmentState(1, 3)
+		require.NoError(t, err)
+		for name, size := range map[string]int{"header": 16, "payload": len(state) - 1} {
+			t.Run(string(variant)+"/"+name, func(t *testing.T) {
+				var restoreErr error
+				require.NotPanics(t, func() {
+					_, _, restoreErr = ctx.restorePatriciaState(state[:size:size])
+				})
+				require.Error(t, restoreErr)
+			})
+		}
+	}
+}

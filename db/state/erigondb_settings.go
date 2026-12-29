@@ -101,6 +101,13 @@ func (s *ErigonDBSettings) ConversionPoint() (blockNum, txNum uint64, ok bool, e
 	return *s.ConversionBlockNum, *s.ConversionTxNum, true, nil
 }
 
+func resolveTrieVariant(s *ErigonDBSettings, logger log.Logger) error {
+	if s.TrieVariantName() == TrieVariantBin && statecfg.ExperimentalCommitmentV3 {
+		statecfg.SetCommitmentV3(false)
+	}
+	return reconcileTrieVariant(s, logger)
+}
+
 func reconcileTrieVariant(s *ErigonDBSettings, logger log.Logger) error {
 	switch s.TrieVariantName() {
 	case TrieVariantBin, TrieVariantHexBin:
@@ -166,11 +173,12 @@ func ReadErigonDBSettings(dirs datadir.Dirs) (*ErigonDBSettings, error) {
 
 func EnableCommitmentV3FromFiles(dirs datadir.Dirs) (bool, error) {
 	settings, err := ReadErigonDBSettings(dirs)
-	if err == nil && settings.TrieVariantName() == TrieVariantBin {
-		return false, nil
-	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
+	}
+	if settings != nil && settings.TrieVariantName() == TrieVariantBin {
+		statecfg.SetCommitmentV3(false)
+		return false, nil
 	}
 	hasLegacy, detected, err := commitmentFileVersions(dirs)
 	if err != nil {
@@ -179,13 +187,12 @@ func EnableCommitmentV3FromFiles(dirs datadir.Dirs) (bool, error) {
 	if hasLegacy && detected {
 		return false, errors.New("commitment files straddle v3.0")
 	}
-	if detected {
-		statecfg.ExperimentalCommitmentV3 = true
-		statecfg.InitSchemas()
-		statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-		return true, nil
+	if hasLegacy || detected {
+		statecfg.SetCommitmentV3(detected)
+	} else if settings != nil && settings.TrieVariantName() == TrieVariantHexBin {
+		statecfg.SetCommitmentV3(true)
 	}
-	return false, nil
+	return detected, nil
 }
 
 func commitmentFileVersions(dirs datadir.Dirs) (bool, bool, error) {
@@ -324,7 +331,7 @@ func resolveErigonDBSettings(dirs datadir.Dirs, logger log.Logger, noDownloader 
 		if err != nil {
 			return nil, err
 		}
-		if err := reconcileTrieVariant(settings, logger); err != nil {
+		if err := resolveTrieVariant(settings, logger); err != nil {
 			return nil, err
 		}
 		if refsFirstStart != nil {
@@ -396,7 +403,7 @@ func resolveErigonDBSettings(dirs datadir.Dirs, logger log.Logger, noDownloader 
 		TrieVariant:                    trieVariant,
 		TrieHash:                       trieHash,
 	}
-	if err := reconcileTrieVariant(settings, logger); err != nil {
+	if err := resolveTrieVariant(settings, logger); err != nil {
 		return nil, err
 	}
 	// A bin datadir persists its variant right away even with a downloader running:

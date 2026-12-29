@@ -66,7 +66,7 @@ func TestPBinDualCommitmentReplayGenesis(t *testing.T) {
 	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = true, true
 	statecfg.ExperimentalCommitmentV3 = true
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.ExperimentalParallelCommitment, statecfg.BinCommitmentHash = false, "blake3"
+	statecfg.BinCommitmentHash = "blake3"
 	require.NoError(t, commitment.SetPBinHashSuite("blake3"))
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 	activation := uint64(30)
@@ -115,6 +115,9 @@ func TestPBinDualCommitmentReplayGenesis(t *testing.T) {
 				frozenAt, frozen := settings.FrozenAt(kv.CommitmentDomain)
 				require.True(t, frozen)
 				require.Equal(t, uint64(10), frozenAt)
+			} else {
+				_, err := dbstate.ReadErigonDBSettings(replayDirs)
+				require.ErrorIs(t, err, os.ErrNotExist)
 			}
 		})
 	}

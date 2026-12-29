@@ -22,15 +22,6 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
-func (t *Trie) addDelta(key, data, prev []byte) {
-	if bytes.Equal(data, prev) {
-		return
-	}
-	t.deltas = append(t.deltas, commitment.BranchDelta{
-		Key: bytes.Clone(key), Data: data, Prev: prev,
-	})
-}
-
 func (t *Trie) takeDeltaPart() []commitment.BranchDelta {
 	deltas := t.deltas
 	t.deltas = nil

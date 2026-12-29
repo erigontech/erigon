@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 
 	"github.com/erigontech/erigon/cl/phase1/core/state/shuffling"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -57,7 +58,7 @@ func IsAggregator(cfg *clparams.BeaconChainConfig, committeeLength uint64, slotS
 }
 
 // GetTotalBalance return the sum of all balances within the given validator set.
-func GetTotalBalance(b abstract.BeaconStateBasic, validatorSet []uint64) (uint64, error) {
+func GetTotalBalance(b abstract.BeaconStateBasic, validatorSet []uint32) (uint64, error) {
 	var total uint64
 	for _, validatorIndex := range validatorSet {
 		// Should be in bounds.
@@ -108,71 +109,87 @@ func InactivityLeaking(b abstract.BeaconState) bool {
 	return FinalityDelay(b) > b.BeaconConfig().MinEpochsToInactivityPenalty
 }
 
-// IsUnslashedParticipatingIndex
-func IsUnslashedParticipatingIndex(validatorSet *solid.ValidatorSet, previousEpochParticipation *solid.ParticipationBitList, epoch, index uint64, flagIdx int) bool {
-	validator := validatorSet.Get(int(index))
-	return validator.Active(epoch) && cltypes.ParticipationFlags(previousEpochParticipation.Get(int(index))).HasFlag(flagIdx) && !validator.Slashed()
+// EligibleValidatorsIndicies Implementation of get_eligible_validator_indices as defined in the eth 2.0 specs.
+func EligibleValidatorsIndicies(b abstract.BeaconState) []uint64 {
+	return eligibleValidators(b, nil, nil)
 }
 
-// EligibleValidatorsIndicies Implementation of get_eligible_validator_indices as defined in the eth 2.0 specs.
-func EligibleValidatorsIndicies(b abstract.BeaconState) (eligibleValidators []uint64) {
+func EligibleValidatorsAndParticipation(b abstract.BeaconState) ([]uint64, [][]bool) {
+	if b.Version() < clparams.AltairVersion {
+		return EligibleValidatorsIndicies(b), nil
+	}
+	flags := make([][]bool, len(b.BeaconConfig().ParticipationWeights()))
+	for i := range flags {
+		flags[i] = make([]bool, b.ValidatorLength())
+	}
+	eligible := eligibleValidators(b, b.PreviousEpochParticipation(), flags)
+	return eligible, flags
+}
+
+func eligibleValidators(b abstract.BeaconState, participation *solid.ParticipationBitList, flags [][]bool) []uint64 {
 	/* This is a parallel implementation of get_eligible_validator_indices*/
 
 	// We divide computation into multiple threads to speed up the process.
 	numThreads := runtime.NumCPU()
 	wp := threading.NewParallelExecutor()
-	eligibleValidatorsShards := make([][]uint64, numThreads)
-	shardSize := b.ValidatorLength() / numThreads
-	for i := range eligibleValidatorsShards {
-		eligibleValidatorsShards[i] = make([]uint64, 0, shardSize)
-	}
+	shards := make([][]uint64, numThreads)
+	buffer := make([]uint64, b.ValidatorLength())
+	shardSize := len(buffer) / numThreads
 	previousEpoch := PreviousEpoch(b)
-	// Iterate over all validators and include the active ones that have flag_index enabled and are not slashed.
-	for i := range numThreads {
-		workerID := i
+	// Collect eligible indices and record participation for active, unslashed validators.
+	for workerID := range numThreads {
 		wp.AddWork(func() error {
 			from := workerID * shardSize
 			to := (workerID + 1) * shardSize
 			if workerID == numThreads-1 {
-				to = b.ValidatorLength()
+				to = len(buffer)
 			}
-			for j := from; j < to; j++ {
-				validator, err := b.ValidatorForValidatorIndex(j)
-				if err != nil {
-					panic(err)
+			indices := buffer[from:from:to]
+			for j, validator := range b.ValidatorSet().All(from, to) {
+				active, slashed := validator.Active(previousEpoch), validator.Slashed()
+				if active || (slashed && previousEpoch+1 < validator.WithdrawableEpoch()) {
+					indices = append(indices, uint64(j))
 				}
-				if validator.Active(previousEpoch) || (validator.Slashed() && previousEpoch+1 < validator.WithdrawableEpoch()) {
-					eligibleValidatorsShards[workerID] = append(eligibleValidatorsShards[workerID], uint64(j))
+				if active && !slashed && flags != nil {
+					bits := cltypes.ParticipationFlags(participation.Get(j))
+					for k := range flags {
+						flags[k][j] = bits.HasFlag(k)
+					}
 				}
 			}
+			shards[workerID] = indices
 			return nil
 		})
 	}
-	// Every job above returns nil unconditionally (the only fallible op inside
-	// panics instead), so Execute can never return a non-nil error here.
 	_ = wp.Execute()
 	// Merge the results from all threads.
-	total := 0
-	for i := range eligibleValidatorsShards {
-		total += len(eligibleValidatorsShards[i])
+	eligible := buffer[:0]
+	for _, shard := range shards {
+		eligible = append(eligible, shard...)
 	}
-	if total == 0 {
+	if len(eligible) == 0 {
 		return nil
 	}
-	eligibleValidators = make([]uint64, 0, total)
-	for i := range eligibleValidatorsShards {
-		eligibleValidators = append(eligibleValidators, eligibleValidatorsShards[i]...)
-	}
-
-	return
+	return slices.Clip(eligible)
 }
 
 func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
-	inds := att.AttestingIndices
-	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), inds); err != nil {
+	if err := ValidateIndexedAttestationIndices(b.BeaconConfig(), b.Version(), att.AttestingIndices); err != nil {
 		return false, err
 	}
+	return verifyIndexedAttestationSignature(b, att)
+}
 
+// IsValidUniqueIndexedAttestation is IsValidIndexedAttestation for indices that may be in any order but must be unique.
+func IsValidUniqueIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	if err := validateIndexedAttestationIndicesLength(b.BeaconConfig(), b.Version(), att.AttestingIndices); err != nil {
+		return false, err
+	}
+	return verifyIndexedAttestationSignature(b, att)
+}
+
+func verifyIndexedAttestationSignature(b abstract.BeaconStateBasic, att *cltypes.IndexedAttestation) (bool, error) {
+	inds := att.AttestingIndices
 	pks := make([][]byte, 0, inds.Length())
 	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := b.ValidatorForValidatorIndex(int(v))
@@ -207,22 +224,8 @@ func IsValidIndexedAttestation(b abstract.BeaconStateBasic, att *cltypes.Indexed
 }
 
 func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
-	if inds == nil || inds.Length() == 0 {
-		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
-	}
-	if cfg == nil {
-		return errors.New("isValidIndexedAttestation: beacon config is nil")
-	}
-	limit := cfg.MaxValidatorsPerCommittee
-	if version >= clparams.ElectraVersion {
-		if cfg.MaxCommitteesPerSlot != 0 && limit > ^uint64(0)/cfg.MaxCommitteesPerSlot {
-			limit = ^uint64(0)
-		} else {
-			limit *= cfg.MaxCommitteesPerSlot
-		}
-	}
-	if uint64(inds.Length()) > limit {
-		return fmt.Errorf("isValidIndexedAttestation: too many attesting indices: %d > %d", inds.Length(), limit)
+	if err := validateIndexedAttestationIndicesLength(cfg, version, inds); err != nil {
+		return err
 	}
 	if !solid.IsUint64SortedSet(inds) {
 		return errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
@@ -230,11 +233,36 @@ func ValidateIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version 
 	return nil
 }
 
+func validateIndexedAttestationIndicesLength(cfg *clparams.BeaconChainConfig, version clparams.StateVersion, inds *solid.RawUint64List) error {
+	if inds == nil || inds.Length() == 0 {
+		return errors.New("isValidIndexedAttestation: attesting indices are empty")
+	}
+	if cfg == nil {
+		return errors.New("isValidIndexedAttestation: beacon config is nil")
+	}
+	if limit := MaxIndexedAttestationIndices(cfg, version); uint64(inds.Length()) > limit {
+		return fmt.Errorf("isValidIndexedAttestation: too many attesting indices: %d > %d", inds.Length(), limit)
+	}
+	return nil
+}
+
+func MaxIndexedAttestationIndices(cfg *clparams.BeaconChainConfig, version clparams.StateVersion) uint64 {
+	limit := cfg.MaxValidatorsPerCommittee
+	if version < clparams.ElectraVersion {
+		return limit
+	}
+	committees := cfg.MaxCommitteesPerSlot
+	if committees != 0 && limit > ^uint64(0)/committees {
+		return ^uint64(0)
+	}
+	return limit * committees
+}
+
 // IsValidatorEligibleForActivationQueue returns whether the validator is eligible to be placed into the activation queue.
 // Implementation of is_eligible_for_activation_queue.
 // Specs at: https://github.com/ethereum/consensus-specs/blob/dev/specs/phase0/beacon-chain.md#is_eligible_for_activation_queue
 // updated for Electra: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#modified-is_eligible_for_activation_queue
-func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.Validator) bool {
+func IsValidatorEligibleForActivationQueue(b abstract.BeaconState, validator solid.ValidatorView) bool {
 	if b.Version() <= clparams.DenebVersion {
 		return validator.ActivationEligibilityEpoch() == b.BeaconConfig().FarFutureEpoch &&
 			validator.EffectiveBalance() == b.BeaconConfig().MaxEffectiveBalance
@@ -285,7 +313,7 @@ func GetPendingPartialWithdrawals(b abstract.BeaconState, withdrawalIndex uint64
 			return false
 		}
 
-		if int(w.ValidatorIndex) >= validatorSetLen {
+		if w.ValidatorIndex >= uint64(validatorSetLen) {
 			rangeErr = fmt.Errorf("GetPendingPartialWithdrawals: validator_index %d out of range (validators length %d)", w.ValidatorIndex, validatorSetLen)
 			return false
 		}
@@ -574,5 +602,8 @@ func GetNextSyncCommitteeIndices(b *CachingBeaconState) ([]uint64, error) {
 	seed := shuffling.GetSeed(mix, epoch, conf.DomainSyncCommittee)
 
 	indices := b.GetActiveValidatorsIndices(epoch)
+	if len(indices) == 0 {
+		return nil, fmt.Errorf("cannot compute next sync committee: %w at epoch %d", ErrNoActiveValidators, epoch)
+	}
 	return shuffling.ComputeBalanceWeightedSelection(b.BeaconState, indices, seed, conf.SyncCommitteeSize, true)
 }

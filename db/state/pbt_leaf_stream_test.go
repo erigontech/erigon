@@ -94,6 +94,8 @@ func TestForEachPBinLeafEIP8297ZeroValuesAndDeletionDropsCodeWhenLastHolderIsDel
 	previous, _, err := sd.GetLatest(kv.AccountsDomain, tx, address)
 	require.NoError(t, err)
 	require.NoError(t, sd.DomainDel(kv.AccountsDomain, tx, address, pbinLeafStreamStepSize, previous))
+	slot := bytes.Repeat([]byte{0x17}, length.Hash)
+	require.NoError(t, sd.DomainPut(kv.StorageDomain, tx, append(bytes.Clone(address), slot...), []byte{1}, pbinLeafStreamStepSize, nil))
 	require.NoError(t, sd.Flush(t.Context(), tx))
 	require.NoError(t, tx.Commit())
 	writePBinLeafStreamStates(t, db, pbinLeafStreamStepSize, []pbinLeafStreamAccount{
@@ -102,12 +104,14 @@ func TestForEachPBinLeafEIP8297ZeroValuesAndDeletionDropsCodeWhenLastHolderIsDel
 	writePBinLeafStreamStates(t, db, 2*pbinLeafStreamStepSize, []pbinLeafStreamAccount{
 		{address: pbinLeafStreamAddress(0x33), nonce: 3, balance: 3},
 	})
-	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, collateAll))
 	leaves := pbinLeafStreamLeaves(t, db, agg, true)
 	codeChunkKey := eip8297.TreeKeyCodeChunk(crypto.Keccak256Hash(code), 0)
+	storageKey := eip8297.TreeKeyStorage(address, slot)
 	entries := make([]eip8297.Entry, 0, len(leaves))
 	for _, leaf := range leaves {
 		require.NotEqual(t, codeChunkKey, leaf.Key)
+		require.NotEqual(t, storageKey, leaf.Key)
 		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
 	}
 	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
@@ -131,22 +135,19 @@ func TestForEachPBinLeafIgnoresClearedDelegationResidue(t *testing.T) {
 		{address: address, nonce: 1, balance: 2},
 		{address: pbinLeafStreamAddress(0x68), nonce: 1, balance: 1},
 	})
-	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, collateAll))
 	leaves := pbinLeafStreamLeaves(t, db, agg, true)
 	require.NotEmpty(t, leaves)
-	require.Contains(t, func() []string {
-		keys := make([]string, 0, len(leaves))
-		for _, leaf := range leaves {
-			keys = append(keys, string(leaf.Key))
-		}
-		return keys
-	}(), string(eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey)))
+	values := make(map[string][]byte)
 	for _, leaf := range leaves {
 		require.NotEqual(t, eip8297.CodeZone, leaf.Key[0])
-		if bytes.Equal(eip8297.TreeKeyAccount(address, eip8297.DelegationLeafKey), leaf.Key) {
-			require.Equal(t, make([]byte, eip8297.ValueLength), leaf.Value)
-		}
+		values[string(leaf.Key)] = leaf.Value
 	}
+	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(2), 0)
+	require.NoError(t, err)
+	require.Equal(t, basic[:], values[string(eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey))])
+	require.Equal(t, empty.CodeHash[:], values[string(eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey))])
+	require.NotContains(t, values, string(eip8297.TreeKeyAccount(address, eip8297.DelegationLeafKey)))
 	entries := make([]eip8297.Entry, 0, len(leaves))
 	for _, leaf := range leaves {
 		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
@@ -173,7 +174,7 @@ func TestForEachPBinLeafCombinesStamps(t *testing.T) {
 		{address: addressA, code: code, codeWritten: true, nonce: 1, balance: 1},
 		{address: addressB, codeHash: codeHash, hasCodeHash: true, nonce: 1, balance: 2},
 	})
-	require.NoError(t, agg.BuildFiles(db, pbinLeafStreamStepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, pbinLeafStreamStepSize, collateAll))
 	writePBinLeafStreamStates(t, db, pbinLeafStreamStepSize, []pbinLeafStreamAccount{
 		{address: addressA, codeHash: codeHash, hasCodeHash: true, nonce: 2, balance: 3},
 		{address: addressB, code: code, codeWritten: true, nonce: 1, balance: 2},
@@ -201,7 +202,7 @@ func selectPBinLeafStreamHash(t *testing.T) {
 func pbinLeafStreamDatadir(t *testing.T) (kv.TemporalRwDB, *state.Aggregator) {
 	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	writePBinLeafStreamRange(t, db, 0, 2*pbinLeafStreamStepSize, pbinLeafStreamAccounts())
-	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, collateAll))
 	return db, agg
 }
 
@@ -308,7 +309,7 @@ func TestPBinLeafProgressAllocatedBytes(t *testing.T) {
 		{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1},
 		{address: pbinLeafStreamAddress(0x55), nonce: 2, balance: 2},
 	})
-	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, unboundedFinalityCtx))
+	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, collateAll))
 	previousInterval := state.PBTProgressInterval
 	state.PBTProgressInterval = time.Nanosecond
 	t.Cleanup(func() { state.PBTProgressInterval = previousInterval })

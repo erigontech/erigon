@@ -52,12 +52,13 @@ func TestForEachPBinLeafWithWorkersStopsSiblingsOnError(t *testing.T) {
 	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithoutCommitmentSeek())
 	require.NoError(t, err)
 	defer sd.Close()
+	sd.SetDisableInlineTouchKey(true)
 	corrupt := make([]byte, length.Addr)
 	corrupt[length.Addr-1] = 1
 	require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, corrupt, []byte{0, 0, 0}, 1, nil))
 	require.NoError(t, sd.Flush(t.Context(), tx))
 	require.NoError(t, tx.Commit())
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 
 	previousHandler := log.Root().GetHandler()

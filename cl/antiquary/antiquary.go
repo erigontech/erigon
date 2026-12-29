@@ -18,6 +18,7 @@ package antiquary
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -42,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/diagnostics/metrics"
+	"github.com/erigontech/erigon/execution/chain"
 )
 
 const (
@@ -54,6 +57,7 @@ var (
 	mxAntiquaryPruneBatchSeconds = metrics.GetOrCreateSummary(`caplin_antiquary_batch_seconds{phase="prune"}`)
 	mxAntiquaryIndexBatchSlots   = metrics.GetOrCreateGauge(`caplin_antiquary_batch_items{phase="index"}`)
 	mxAntiquaryPruneBatchBlocks  = metrics.GetOrCreateGauge(`caplin_antiquary_batch_items{phase="prune"}`)
+	mxBlobRetirementGapSlot      = metrics.GetOrCreateGauge(`caplin_antiquary_blob_retirement_gap_slot`) // gap slot the last completeness check found; 0 once a check passes
 	mxAntiquaryPrunedBlocks      = metrics.GetOrCreateCounter("caplin_antiquary_pruned_blocks_total")
 )
 
@@ -64,6 +68,9 @@ type Antiquary struct {
 	dirs                           datadir.Dirs
 	downloader                     dbservices.DownloaderClient
 	logger                         log.Logger
+	lastBlobGapLog                 time.Time
+	lastCanonicalHeadCapLog        time.Time
+	blobCheckedTo                  uint64 // every blob below it, from the next blob segment's start, was stored at the last scan
 	sn                             *freezeblocks.CaplinSnapshots
 	stateSn                        *snapshotsync.CaplinStateSnapshots
 	snReader                       freezeblocks.BeaconSnapshotReader
@@ -73,13 +80,19 @@ type Antiquary struct {
 	blobBackfilled                 *atomic.Bool
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
+	blobsArchiveFromSlot           uint64
+	currentSlot                    func() uint64
 
 	validatorsTable *state_accessors.StaticValidatorTable
 	genesisState    *state.CachingBeaconState
 	syncedData      synced_data.SyncedData
 	// set to nil
-	currentState *state.CachingBeaconState
-	balances32   []byte
+	currentState        *state.CachingBeaconState
+	balances32          []byte
+	rawBuf              []byte
+	stateScannedThrough uint64
+	stateMerges         retirementStep
+	stateFilesSeeded    bool
 	// maxSlotsPerCommit bounds how many slots the antiquary accumulates into one
 	// mdbx transaction. A very large commit overflows libmdbx's gc_fill_returned
 	// while serializing the transaction's retired-page list; bounding it avoids that.
@@ -91,12 +104,19 @@ type Antiquary struct {
 	statePruneBoundaryFn func(table string) uint64
 }
 
-func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, genesisState *state.CachingBeaconState, validatorsTable *state_accessors.StaticValidatorTable, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs, downloaderClient dbservices.DownloaderClient, mainDB kv.RwDB, stateSn *snapshotsync.CaplinStateSnapshots, sn *freezeblocks.CaplinSnapshots, reader freezeblocks.BeaconSnapshotReader, syncedData synced_data.SyncedData, logger log.Logger, states, blocks, blobs, snapgen bool, snBuildSema *semaphore.Weighted) *Antiquary {
+func StateHistoryEnabled(states, blocks bool, cfg *clparams.BeaconChainConfig) bool {
+	return states && blocks && clparams.SupportBackfilling(cfg.DepositNetworkID)
+}
+
+func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, genesisState *state.CachingBeaconState, validatorsTable *state_accessors.StaticValidatorTable, cfg *clparams.BeaconChainConfig, dirs datadir.Dirs, downloaderClient dbservices.DownloaderClient, mainDB kv.RwDB, stateSn *snapshotsync.CaplinStateSnapshots, sn *freezeblocks.CaplinSnapshots, reader freezeblocks.BeaconSnapshotReader, syncedData synced_data.SyncedData, logger log.Logger, states, blocks, blobs, snapgen bool, blobsArchiveFromSlot uint64, currentSlot func() uint64, snBuildSema *semaphore.Weighted) *Antiquary {
+	if currentSlot == nil {
+		currentSlot = func() uint64 { return 0 }
+	}
 	backfilled := &atomic.Bool{}
 	blobBackfilled := &atomic.Bool{}
 	backfilled.Store(false)
 	blobBackfilled.Store(false)
-	return &Antiquary{
+	s := &Antiquary{
 		mainDB:          mainDB,
 		blobStorage:     blobStorage,
 		dirs:            dirs,
@@ -118,10 +138,19 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 		stateSn:         stateSn,
 		syncedData:      syncedData,
 
+		blobsArchiveFromSlot: blobsArchiveFromSlot,
+		currentSlot:          currentSlot,
+
 		maxSlotsPerCommit:  stateAntiquaryMaxSlotsPerCommit,
 		statePruneDisabled: dbg.EnvBool("CAPLIN_STATE_PRUNE_DISABLE", false),
 		statePruneTimeout:  dbg.EnvDuration("CAPLIN_STATE_PRUNE_TIMEOUT", 0),
 	}
+	s.stateMerges = retirementStep{
+		run:     s.mergeStates,
+		onError: func(err error) { s.logger.Warn("[Antiquary] Failed to merge state segments", "err", err) },
+		backoff: retirementBackoff{maxSkip: maxStateMergeSkipPasses},
+	}
+	return s
 }
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
@@ -160,16 +189,23 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 	logInterval := time.NewTicker(30 * time.Second)
+	defer logInterval.Stop()
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
+	s.removeBlockOverlaps()
 	if s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
 		}
+		if err := s.stateSn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+			if s.shuttingDown() {
+				return nil
+			}
+			s.logger.Warn("[Antiquary] Failed to index state segments", "err", err)
+		}
 	}
 
-	defer logInterval.Stop()
 	indexedTo, err := rebuildBeaconSnapshotIndex(s.ctx, s.mainDB, s.sn.BlocksAvailable, s.sn.ReadHeader,
 		antiquaryIndexBatchSlots, func(slot uint64) {
 			select {
@@ -195,7 +231,7 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, indexedTo, indexedTo, snaptype.CaplinMergeLimit); err != nil {
+	if err := s.pruneVisibleBlocks(indexedTo, indexedTo); err != nil {
 		return err
 	}
 
@@ -212,6 +248,10 @@ func (s *Antiquary) retirementLoop() error {
 		run:     s.antiquate,
 		onError: func(err error) { log.Warn("[Antiquary] Failed to antiquate", "err", err) },
 	}
+	merges := &retirementStep{
+		run:     s.mergeBlocks,
+		onError: func(err error) { log.Warn("[Antiquary] Failed to merge beacon blocks", "err", err) },
+	}
 	blobs := &retirementStep{
 		run:     s.antiquateBlobs,
 		onError: func(err error) { log.Error("[Antiquary] Failed to antiquate blobs", "err", err) },
@@ -222,23 +262,24 @@ func (s *Antiquary) retirementLoop() error {
 	for {
 		select {
 		case <-retirementTicker.C:
-			s.retirementTick(blocks, blobs)
+			s.retirementTick(blocks, merges, blobs)
 		case <-s.ctx.Done():
 			return nil
 		}
 	}
 }
 
-func (s *Antiquary) retirementTick(blocks, blobs *retirementStep) {
+func (s *Antiquary) retirementTick(blocks, merges, blobs *retirementStep) {
 	if !s.backfilled.Load() {
 		return
 	}
 	blocks.attempt(s.shuttingDown)
+	merges.attempt(s.shuttingDown)
 
 	if s.cfg.DenebForkEpoch == math.MaxUint64 {
 		return
 	}
-	if !s.blobBackfilled.Load() {
+	if !s.blobs && !s.blobBackfilled.Load() { // a node without a blob archive has pruned the blobs
 		return
 	}
 	blobs.attempt(s.shuttingDown)
@@ -340,6 +381,11 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 		if err := beacon_indicies.MarkRootCanonical(tx, header.Header.Slot, blockRoot); err != nil {
 			return err
 		}
+		// A block that was reorged out can still have a root at an empty slot. Clear the roots between
+		// parent and child, because a nil header can also mean that no segment covers the slot.
+		if err := beacon_indicies.DeleteCanonicalRootsAboveParent(tx, header.Header.ParentRoot, header.Header.Slot); err != nil {
+			return err
+		}
 		if err := beacon_indicies.WriteHeaderSlot(tx, blockRoot, header.Header.Slot); err != nil {
 			return err
 		}
@@ -362,7 +408,7 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 	return nil
 }
 
-func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo, progress, batchLimit uint64) error {
+func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneFrom, pruneTo, progress, batchLimit uint64) error {
 	if batchLimit == 0 {
 		batchLimit = snaptype.CaplinMergeLimit
 	}
@@ -372,7 +418,7 @@ func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneTo,
 		start := time.Now()
 		if err := db.Update(ctx, func(tx kv.RwTx) error {
 			if pruneTo != 0 {
-				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneTo, int(batchLimit))
+				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneFrom, pruneTo, int(batchLimit))
 				if err != nil {
 					return err
 				}
@@ -408,7 +454,7 @@ func (s *Antiquary) antiquate() error {
 		return nil
 	}
 
-	var from, to uint64
+	var from, to, canonicalHead uint64
 
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
 		// read the last beacon snapshots
@@ -419,14 +465,29 @@ func (s *Antiquary) antiquate() error {
 			return err
 		}
 		to = highest
-		return nil
+		canonicalHead, _, err = beacon_indicies.ReadCanonicalHead(roTx)
+		return err
 	}); err != nil {
 		return err
 	}
 
 	from = (from / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-	to = min(to, to-safetyMargin) // We don't want to retire snapshots that are too close to the finalized head
+	to -= min(to, safetyMargin) // We don't want to retire snapshots that are too close to the finalized head
+	uncapped := to
+	to = min(to, canonicalHead+1)
 	to = (to / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
+	s.sn.WalkDirtySegments(snaptype.CaplinEnums.BeaconBlocks, func(sn *snapshotsync.DirtySegment) bool {
+		if segFrom, _ := sn.GetRange(); segFrom >= from && sn.IsIndexed() {
+			to = min(to, segFrom)
+			uncapped = min(uncapped, segFrom)
+			return false
+		}
+		return true
+	})
+	uncapped = (uncapped / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
+	if uncapped > max(from, to) {
+		s.reportCanonicalHeadCap(canonicalHead, uncapped, time.Now())
+	}
 
 	if from >= to || to-from < snaptype.CaplinMergeLimit {
 		return nil
@@ -442,15 +503,10 @@ func (s *Antiquary) antiquate() error {
 	if err := freezeblocks.DumpBeaconBlocks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger); err != nil {
 		return err
 	}
-	if err := s.sn.OpenFolder(); err != nil {
+	if err := s.reopenAndPruneBlocks(to); err != nil {
 		return err
 	}
-	if err := pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, to, to-1, snaptype.CaplinMergeLimit); err != nil {
-		return err
-	}
-	if err := s.sn.OpenFolder(); err != nil {
-		return err
-	}
+	s.removeBlockOverlaps()
 
 	paths := s.sn.SegFileNames(from, to)
 	if s.downloader != nil {
@@ -463,13 +519,101 @@ func (s *Antiquary) antiquate() error {
 	return nil
 }
 
+func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
+	if err := s.sn.OpenFolder(); err != nil {
+		return err
+	}
+	return s.pruneVisibleBlocks(to, to-1)
+}
+
+func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
+	view := s.sn.View()
+	segments := view.BeaconBlocks()
+	var from, reach uint64
+	if len(segments) != 0 {
+		from, reach = segments[0].From(), segments[len(segments)-1].To()
+	}
+	view.Close()
+	if reach < to {
+		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
+		return nil
+	}
+	if to != 0 {
+		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+			return err
+		}
+	}
+	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
+}
+
+func (s *Antiquary) mergeBlocks() error {
+	if !s.snapgen {
+		return nil
+	}
+	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
+	if len(ranges) == 0 {
+		return nil
+	}
+	onMerge, onDelete := s.mergeHooks()
+	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
+		return err
+	}
+	s.removeBlockOverlaps()
+	return nil
+}
+
+func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(context.Context, []string) error) {
+	if s.downloader != nil {
+		onMerge = func(l []string) error { return s.downloader.Seed(s.ctx, l) }
+		onDelete = s.downloader.Delete
+	}
+	return onMerge, onDelete
+}
+
+func (s *Antiquary) removeBlockOverlaps() {
+	var onDelete func(l []string) error
+	if s.downloader != nil {
+		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }
+	}
+	if err := s.sn.RemoveOverlaps(onDelete); err != nil {
+		s.logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
+	}
+}
+
+func (s *Antiquary) GenesisBlockRoot() (common.Hash, error) {
+	if s.genesisState.Slot() != 0 {
+		return common.Hash{}, nil
+	}
+	return s.genesisState.BlockRoot()
+}
+
 func (s *Antiquary) NotifyBackfilled() {
 	// we set up the range for [lowestRawSlot, finalized]
 	s.backfilled.Store(true) // this is the lowest slot not in snapshots
 }
 
+// Backfilled reports whether NotifyBackfilled has been called.
+func (s *Antiquary) Backfilled() bool {
+	return s.backfilled.Load()
+}
+
 func (s *Antiquary) NotifyBlobBackfilled(completed bool) {
 	s.blobBackfilled.Store(completed)
+}
+
+// RetireBlobSnapshotsBelow drops blob snapshot segments that hold nothing at or above floor
+// and stops seeding them.
+func (s *Antiquary) RetireBlobSnapshotsBelow(floor uint64) error {
+	if s == nil || s.sn == nil {
+		return nil
+	}
+	var onDelete func([]string) error
+	if s.downloader != nil {
+		onDelete = func(paths []string) error { return s.downloader.Delete(s.ctx, paths) }
+	}
+	_, err := s.sn.RetireBlobsBelow(floor, onDelete)
+	return err
 }
 
 const caplinSnapshotBuildSemaWeight int64 = 1
@@ -480,8 +624,8 @@ const caplinSnapshotBuildSemaWeight int64 = 1
 // One worker keeps steady-state retirement from competing with execution. Catching up may use the
 // full estimate, but only while holding the limiter that admits one kind of snapshot build at a
 // time, since EL retirement sizes its own workers from the same estimate of the host. A limiter it
-// cannot take drops the dump to one worker rather than skipping it: the blob gate stays shut until
-// the whole range lands, so retiring slowly beats not retiring.
+// cannot take drops the dump to one worker rather than skipping it, since retiring slowly beats not
+// retiring.
 func (s *Antiquary) blobCompressWorkers(from, to uint64) (int, func()) {
 	noop := func() {}
 	if !isBlobBacklog(from, to) {
@@ -500,9 +644,6 @@ func (s *Antiquary) blobCompressWorkers(from, to uint64) (int, func()) {
 
 // isBlobBacklog reports whether the pending range is a catch-up rather than the single chunk
 // retired at the tip, which is what decides how many workers the compression may use.
-//
-// The span is the one DumpBlobsSidecar counts chunks with: it breaks once `toSlot-i` drops below a
-// merge limit, so two chunks are compressed exactly when the span reaches two of them.
 func isBlobBacklog(from, to uint64) bool {
 	return to >= from && to-from >= 2*snaptype.CaplinMergeLimit
 }
@@ -515,16 +656,76 @@ type blobRetirementSnapshots interface {
 // nextBlobSegment returns the dump bounds of the next blob segment to retire and the end of
 // the whole pending backlog, which decides the compression parallelism. Retiring one segment
 // per attempt publishes each segment as soon as it is written, instead of after the backlog.
-func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig) (from, to, backlogTo uint64, ok bool) {
+func nextBlobSegment(sn blobRetirementSnapshots, cfg *clparams.BeaconChainConfig, archiveFromSlot, floor uint64) (from, checkFrom, to, backlogTo uint64, ok bool) {
 	// Both frontiers are exclusive segment ends: BlocksAvailable is the last frozen slot and
 	// would hold every blob segment back by one block segment.
 	frozenBlobs, frozenBlocks := sn.FrozenBlobs(), sn.VisibleSegmentsMaxTo(snaptype.BeaconBlocks.Enum())
-	minimumBlobsProgress := ((cfg.DenebForkEpoch * cfg.SlotsPerEpoch) / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
-	from = max(frozenBlobs, minimumBlobsProgress)
-	if frozenBlocks < from+snaptype.CaplinMergeLimit {
-		return 0, 0, 0, false
+	deneb := cfg.DenebForkEpoch * cfg.SlotsPerEpoch
+	from = max(frozenBlobs, deneb/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
+	checkFrom = from
+	if frozenBlobs == 0 && archiveFromSlot > 0 {
+		from = snaptype.FirstBlobSegmentStart(deneb, archiveFromSlot)
+		checkFrom = floor
 	}
-	return from, from + snaptype.CaplinMergeLimit, frozenBlocks, true
+	if frozenBlocks < from+snaptype.CaplinMergeLimit {
+		return 0, 0, 0, 0, false
+	}
+	return from, checkFrom, from + snaptype.CaplinMergeLimit, frozenBlocks, true
+}
+
+const blobRetirementGapLogInterval = 10 * time.Minute
+
+// blobSegmentComplete reports whether [from, to) can retire. An unfillable gap keeps backfill incomplete, but the
+// segments below it are still complete.
+func (s *Antiquary) blobSegmentComplete(tx kv.Tx, from, to uint64, blobCount freezeblocks.BlobCountBySlotFn) (bool, error) {
+	start := max(from, s.blobCheckedTo)
+	for slot := start; slot < to; slot++ {
+		want, skipped, err := blobCount(tx, slot)
+		if err != nil {
+			return false, err
+		}
+		if skipped {
+			continue
+		}
+		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+		if err != nil {
+			return false, err
+		}
+		stored, err := blob_storage.BlobsStored(s.ctx, s.blobStorage, slot, blockRoot, int(want))
+		if err != nil {
+			return false, err
+		}
+		if !stored {
+			s.blobCheckedTo = slot
+			s.reportBlobRetirementGap(from, slot, time.Now())
+			return false, nil
+		}
+	}
+	if start > from {
+		s.blobCheckedTo = from
+		return s.blobSegmentComplete(tx, from, to, blobCount)
+	}
+	mxBlobRetirementGapSlot.SetUint64(0)
+	return true, nil
+}
+
+const canonicalHeadCapLogInterval = 10 * time.Minute
+
+func (s *Antiquary) reportCanonicalHeadCap(canonicalHead, to uint64, now time.Time) {
+	if now.Sub(s.lastCanonicalHeadCapLog) < canonicalHeadCapLogInterval {
+		return
+	}
+	s.lastCanonicalHeadCapLog = now
+	s.logger.Info("[Antiquary] Block freezing waits for the canonical index", "canonicalHead", canonicalHead, "freezeBound", to)
+}
+
+func (s *Antiquary) reportBlobRetirementGap(from, gap uint64, now time.Time) {
+	mxBlobRetirementGapSlot.SetUint64(gap)
+	if now.Sub(s.lastBlobGapLog) < blobRetirementGapLogInterval {
+		return
+	}
+	s.lastBlobGapLog = now
+	s.logger.Info("[Antiquary] Blob retirement waits for a missing blob slot", "segmentFrom", from, "gapSlot", gap)
 }
 
 func (s *Antiquary) antiquateBlobs() error {
@@ -543,34 +744,43 @@ func (s *Antiquary) antiquateBlobs() error {
 	}
 	defer roTx.Rollback()
 	// perform blob antiquation if it is time to.
-	currentBlobsProgress, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg)
+	floor := uint64(0)
+	if s.blobsArchiveFromSlot > 0 {
+		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
+		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+	}
+	currentBlobsProgress, checkFrom, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot, floor)
 	if !ok {
+		return nil
+	}
+	finalized, err := beacon_indicies.ReadHighestFinalized(roTx)
+	if err != nil || finalized == 0 {
+		return err
+	}
+	blobCount := freezeblocks.BlobCountFromBlocks(s.ctx, s.sn, s.snReader)
+	complete, err := s.blobSegmentComplete(roTx, checkFrom, to, blobCount)
+	if err != nil {
+		return err
+	}
+	if !complete {
+		if s.blobCheckedTo < floor {
+			return fmt.Errorf("blob snapshots end at slot %d and cannot be extended: the blobs of slot %d are missing and the backfill does not fetch them; "+
+				"remove the blob snapshot files (freezing then starts at the next %d-slot boundary at or above the archive start), "+
+				"or lower the start slot from %d to %d or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>), "+
+				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs",
+				currentBlobsProgress, s.blobCheckedTo, snaptype.CaplinMergeLimit, s.blobsArchiveFromSlot, currentBlobsProgress)
+		}
 		return nil
 	}
 	roTx.Rollback()
 	s.logger.Info("[Antiquary] Antiquating blobs", "from", currentBlobsProgress, "to", to, "backlogTo", backlogTo)
-	blobCountFn := func(slot uint64) (uint64, error) {
-		block, err := s.snReader.ReadBeaconBlockBodyBySlot(s.ctx, nil, slot)
-		if err != nil {
-			return 0, err
-		}
-		if block == nil {
-			return 0, nil
-		}
-		commitments := block.Block.Body.GetBlobKzgCommitments()
-		if commitments == nil {
-			return 0, nil
-		}
-		return uint64(commitments.Len()), nil
-	}
-
 	// now, we need to retire the blobs
 	// The build slot is held for the compression only: opening the folder, seeding and pruning
 	// below draw nothing from the build budget, and EL retirement blocks on the same slot.
 	if err := func() error {
 		compressWorkers, releaseBuildSlot := s.blobCompressWorkers(currentBlobsProgress, backlogTo)
 		defer releaseBuildSlot()
-		return freezeblocks.DumpBlobsSidecar(s.ctx, s.blobStorage, s.mainDB, currentBlobsProgress, to, s.sn.Salt, s.dirs, compressWorkers, blobCountFn, log.LvlDebug, s.logger)
+		return freezeblocks.DumpBlobsSidecar(s.ctx, s.blobStorage, s.mainDB, currentBlobsProgress, to, s.sn.Salt, s.dirs, compressWorkers, blobCount, log.LvlDebug, s.logger)
 	}(); err != nil {
 		return err
 	}
@@ -578,6 +788,11 @@ func (s *Antiquary) antiquateBlobs() error {
 	s.logger.Info("[Antiquary] Finished Antiquating blobs", "from", currentBlobsProgress, "to", to)
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
+	}
+	s.removeBlockOverlaps()
+
+	if frozen := s.sn.FrozenBlobs(); frozen < to {
+		return fmt.Errorf("blob segment [%d, %d) is not visible, blob snapshots end at slot %d; it is not seeded and the hot blobs are kept", currentBlobsProgress, to, frozen)
 	}
 
 	paths := s.sn.SegFileNames(currentBlobsProgress, to)

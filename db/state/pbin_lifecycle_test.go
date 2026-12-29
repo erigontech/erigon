@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	v2branch "github.com/erigontech/erigon/execution/commitment/v2/branch"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -94,7 +95,7 @@ func TestPBinLaggingShadowBuildsItsMissingStepFromDB(t *testing.T) {
 	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
 	generateDomainFiles(t, "commitment-bin", agg.Dirs(), []testFileRange{{0, 1}})
 	require.NoError(t, agg.OpenFolder(db))
-	writeDupSortStepBacklog(t, db, agg.d[kv.CommitmentBinDomain], alignStepSize, 4, 8, 1)
+	writeStepBacklog(t, db, agg.d[kv.CommitmentBinDomain], alignStepSize, 4, 8, 1)
 
 	before := agg.BeginFilesRo()
 	var emptyDomains []kv.Domain
@@ -112,7 +113,7 @@ func TestPBinLaggingShadowBuildsItsMissingStepFromDB(t *testing.T) {
 	before.Close()
 	require.NotEmpty(t, emptyIIs)
 
-	fin, started := agg.buildFilesInBackground(asTemporalRoDB(db), 4*alignStepSize, false, unboundedFinalityCtx)
+	fin, started := agg.buildFilesInBackground(db, 4*alignStepSize, false, collateAll)
 	require.True(t, started)
 	<-fin
 
@@ -144,9 +145,9 @@ func TestPBinLaggingShadowBatchesItsMissingSteps(t *testing.T) {
 	generateDomainFiles(t, "commitment-bin", agg.Dirs(), []testFileRange{{0, 1}})
 	require.NoError(t, agg.OpenFolder(db))
 	bin := agg.d[kv.CommitmentBinDomain]
-	want := writeDupSortStepBacklog(t, db, bin, alignStepSize, 7, 40, 5)
+	want := writeStepBacklog(t, db, bin, alignStepSize, 7, 40, 5)
 
-	fin, started := agg.buildFilesInBackground(asTemporalRoDB(db), 7*alignStepSize, false, unboundedFinalityCtx)
+	fin, started := agg.buildFilesInBackground(db, 7*alignStepSize, false, collateAll)
 	require.True(t, started)
 	<-fin
 
@@ -186,9 +187,11 @@ func TestPBinCanonicalRoleDoesNotChangeHexReferences(t *testing.T) {
 func TestPBinLaggingHexShadowDoesNotClampVisibleFiles(t *testing.T) {
 	db, agg := pbinDualAggregator(t)
 	generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
-	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
 	generateCommitmentFile(t, agg.Dirs(), []testFileRange{{0, 1}})
 	generateDomainFiles(t, "commitment-bin", agg.Dirs(), []testFileRange{{0, 1}, {1, 2}})
+	require.NoError(t, agg.OpenFolder(db))
+	require.False(t, agg.checker.CheckDependentPresent(FromDomain(kv.AccountsDomain), All, alignStepSize, 2*alignStepSize))
+	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
 	require.NoError(t, agg.OpenFolder(db))
 	at := agg.BeginFilesRo()
 	defer at.Close()
@@ -199,6 +202,7 @@ func TestPBinLaggingHexShadowDoesNotClampVisibleFiles(t *testing.T) {
 
 func pbinDualAggregator(t *testing.T) (kv.RwDB, *Aggregator) {
 	t.Helper()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	agg.trieVariant = TrieVariantHexBin
 	binCfg := statecfg.Schema.GetDomainCfg(kv.CommitmentBinDomain)
@@ -234,7 +238,7 @@ func TestPBinFrozenHexReferencesSurviveStateMerge(t *testing.T) {
 			dirs := agg.Dirs()
 			generateStateFiles(t, dirs, []testFileRange{{0, 2}})
 			generateCommitmentFile(t, dirs, []testFileRange{{0, 2}})
-			generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 4}})
+			generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 2}, {2, 4}})
 			account := bytes.Repeat([]byte{1}, 20)
 			storage := bytes.Repeat([]byte{2}, 52)
 			for name, key := range map[string][]byte{"accounts": account, "storage": storage} {
@@ -254,7 +258,7 @@ func TestPBinFrozenHexReferencesSurviveStateMerge(t *testing.T) {
 				require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
 				require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, 2*alignStepSize-1))
 			}
-			branch := commitment.BranchData{0, 1, 0, 1, 6, 1, 0, 1, 0}
+			branch := v2branch.BranchData{0, 1, 0, 1, 6, 1, 0, 1, 0}
 			expected, err := branch.ReplacePlainKeys(nil, func(_ []byte, isStorage bool) ([]byte, error) {
 				if isStorage {
 					return storage, nil
@@ -263,6 +267,7 @@ func TestPBinFrozenHexReferencesSurviveStateMerge(t *testing.T) {
 			})
 			require.NoError(t, err)
 			before := agg.BeginFilesRo()
+			require.EqualValues(t, 2*alignStepSize, before.TxNumsInFiles(kv.StateDomains(kv.CommitmentDomain)...))
 			expanded, err := before.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
 			require.NoError(t, err)
 			require.Equal(t, expected, expanded)
@@ -325,8 +330,11 @@ func TestPBinFrozenPlainHexDoesNotRetainStateFiles(t *testing.T) {
 	dirs := agg.Dirs()
 	generateStateFiles(t, dirs, []testFileRange{{0, 1}})
 	generateCommitmentFile(t, dirs, []testFileRange{{0, 1}})
-	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 2}})
+	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 1}, {1, 2}})
 	require.NoError(t, agg.OpenFolder(db))
+	before := agg.BeginFilesRo()
+	require.EqualValues(t, alignStepSize, before.TxNumsInFiles(kv.StateDomains(kv.CommitmentBinDomain)...))
+	before.Close()
 	agg.setFrozenAtTxNums(map[string]uint64{kv.CommitmentDomain.String(): alignStepSize - 1})
 	generateStateFiles(t, dirs, []testFileRange{{0, 2}})
 	require.NoError(t, agg.OpenFolder(db))
@@ -404,6 +412,7 @@ func TestPBinPrunePreservesCommitmentWithoutSnapshots(t *testing.T) {
 }
 
 func TestPBinOnlyMergePreservesBranchRecords(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, alignStepSize)
 	agg.trieVariant = TrieVariantBin
 	for _, domain := range kv.StateDomains(kv.CommitmentDomain) {
@@ -472,6 +481,7 @@ func TestPBinOnlyDomainDisablesHexReferences(t *testing.T) {
 	agg := NewTest(dirs).WithErigonDBSettings(settings).MustOpen(t.Context())
 	defer agg.Close()
 	require.False(t, agg.d[kv.CommitmentDomain].ReferencesInCommitmentBranches)
+	require.True(t, agg.checker.CheckDependentPresent(FromDomain(kv.AccountsDomain), All, 0, alignStepSize))
 	require.Equal(t, version.V2_2, agg.d[kv.CommitmentDomain].kvWriteVersion())
 	require.Nil(t, agg.d[kv.CommitmentDomain].branchCache)
 	agg.applyReferencesInCommitmentBranches(true)

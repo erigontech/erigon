@@ -127,7 +127,7 @@ func newCommitmentFreezeTest(t *testing.T, blockTime uint64) (kv.TemporalRwTx, *
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
 	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	state, err := commitment.EncodeCommitmentV3State(empty.RootHash[:], 1, 3, nil)
+	state, err := commitment.EncodeCommitmentV3State(empty.RootHash[:], 1, 3)
 	require.NoError(t, err)
 	binaryState, err := commitmentdb.NewCommitmentState(3, 1, nil).Encode()
 	require.NoError(t, err)

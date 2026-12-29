@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,17 +36,30 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/spf13/afero"
 )
 
 type storeCheckReader struct {
 	freezeblocks.BeaconSnapshotReader
-	blocks map[uint64]*cltypes.SignedBeaconBlock
+	blocks     map[uint64]*cltypes.SignedBeaconBlock
+	blindedErr error
 }
 
 func (r *storeCheckReader) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
 	return r.blocks[slot], nil
+}
+
+func (r *storeCheckReader) ReadBlindedBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
+	if r.blindedErr != nil {
+		return nil, r.blindedErr
+	}
+	if r.blocks[slot] == nil {
+		return nil, nil
+	}
+	return r.blocks[slot].Blinded()
 }
 
 // storeCheckFixture builds a slot whose sidecars are stored under its canonical root, with the
@@ -89,7 +103,7 @@ func TestBlobArchiveStoreCheckReadsTheCountUnderTheCanonicalRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Zero(t, mismatched, "a slot complete under its canonical root must not be reported as a gap")
 }
@@ -109,7 +123,7 @@ func TestBlobArchiveStoreCheckDoesNotDeleteUnlessAsked(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched, "the short slot must still be reported")
 }
@@ -137,10 +151,35 @@ func TestBlobArchiveStoreCheckFailsWhenASlotHasNoCanonicalRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, false)
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
 	require.Error(t, err, "an unresolvable slot must not let the audit report success")
 	require.Equal(t, uint64(1), unresolved, "the slot must be counted as unchecked")
 	require.Zero(t, mismatched, "an unchecked slot is not a mismatch")
+}
+
+func TestBlobArchiveStoreCheckFailsWhenAGloasPayloadIsUnresolved(t *testing.T) {
+	const slot = uint64(1_000)
+	ctrl := gomock.NewController(t)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+	block.Block.Slot = slot
+	block.Block.Body.GetBlobKzgCommitments().Append(&cltypes.KZGCommitment{})
+	canonical := common.HexToHash("0xc0ffee")
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		return beacon_indicies.MarkRootCanonical(tx, slot, canonical)
+	}))
+	reader := &storeCheckReader{blocks: map[uint64]*cltypes.SignedBeaconBlock{slot: block}}
+	storage := blob_mock_services.NewMockBlobStorage(ctrl)
+	storage.EXPECT().KzgCommitmentsCount(gomock.Any(), canonical).Return(uint32(0), nil)
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, false)
+	require.Error(t, err)
+	require.Zero(t, mismatched)
+	require.Equal(t, uint64(1), unresolved)
 }
 
 // The opt-in delete flag has to exist on the command the CLI actually builds, and be assigned when
@@ -167,7 +206,7 @@ func TestBlobArchiveStoreCheckExposesTheRemoveFlag(t *testing.T) {
 	require.True(t, b.RemoveMismatched, "parsing --remove-mismatched must set the field")
 }
 
-// PruneBelow removes sidecar files but leaves their BlockRootToKzgCommitments rows, so a count can
+// A BlockRootToKzgCommitments row does not prove its sidecar files are on disk, so a count can
 // match for a slot whose files are gone. Accepting metadata equality as completeness makes the audit
 // report a clean datadir right before it is published from. The old wrong-root lookup missed every
 // count and flagged these by accident; reading the canonical root removes that accident.
@@ -193,7 +232,7 @@ func TestBlobArchiveStoreCheckFlagsCountEqualSlotsWithNoFiles(t *testing.T) {
 	}
 	storage := blob_storage.NewBlobStore(db, fs)
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), canonical, []*cltypes.BlobSidecar{sidecar}))
-	require.NoError(t, storage.PruneBelow(10_000))
+	require.NoError(t, fs.RemoveAll("0"))
 
 	// The state: the count row survives, the file does not.
 	count, err := storage.KzgCommitmentsCount(t.Context(), canonical)
@@ -205,7 +244,7 @@ func TestBlobArchiveStoreCheckFlagsCountEqualSlotsWithNoFiles(t *testing.T) {
 	defer tx.Rollback()
 
 	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, reader,
-		blob_storage.NewBlobStore(db, fs), slot, slot, false)
+		blob_storage.NewBlobStore(db, fs), blobSlotRanges{{slot, slot}}, false)
 	require.NoError(t, err)
 	require.Zero(t, unresolved)
 	require.Equal(t, uint64(1), mismatched, "a count-equal slot with no files must not pass the audit")
@@ -225,7 +264,7 @@ func TestBlobArchiveStoreCheckDeletesWhenAsked(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, slot, slot, true)
+	mismatched, _, err := checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, true)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1), mismatched)
 }
@@ -245,6 +284,112 @@ func TestBlobArchiveStoreCheckPropagatesDeleteFailure(t *testing.T) {
 	require.NoError(t, err)
 	defer tx.Rollback()
 
-	_, _, err = checkBlobStore(t.Context(), tx, reader, storage, slot, slot, true)
+	_, _, err = checkBlobStore(t.Context(), tx, reader, storage, blobSlotRanges{{slot, slot}}, true)
 	require.ErrorIs(t, err, wantErr, "a failed delete must not be swallowed")
+}
+
+// slotRecorder records which slots the check reads; every slot is empty.
+type slotRecorder struct {
+	freezeblocks.BeaconSnapshotReader
+	read []uint64
+}
+
+func (r *slotRecorder) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.read = append(r.read, slot)
+	return nil, nil
+}
+
+// The scan counts down on unsigned slots. It must stop after a floor of 0 (hoodi has Deneb at
+// genesis), check every slot when it starts at the largest slot, and check nothing for an empty range.
+func TestBlobArchiveStoreCheckScansEverySlotOfTheRange(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for name, tc := range map[string]struct {
+		from, floor uint64
+		read        []uint64
+	}{
+		"floor of zero":   {3, 0, []uint64{3, 2, 1, 0}},
+		"largest slot":    {math.MaxUint64, math.MaxUint64 - 2, []uint64{math.MaxUint64, math.MaxUint64 - 1, math.MaxUint64 - 2}},
+		"one slot":        {7, 7, []uint64{7}},
+		"below the floor": {6, 7, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reader := &slotRecorder{}
+			_, _, err := checkBlobStore(t.Context(), tx, reader, nil, blobSlotRanges{{tc.floor, tc.from}}, false)
+			require.NoError(t, err)
+			require.Equal(t, tc.read, reader.read)
+		})
+	}
+}
+
+func TestBlobArchiveStoreCheckRemovesOnlyTheMismatchBeforeTheFirstSegment(t *testing.T) {
+	f, hot, frozen := newStoreBoundary(t)
+	db, err := openCaplinDB(t.Context(), f.dirs.CaplinIndexing, false)
+	require.NoError(t, err)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.TruncateCanonicalChain(tx, f.to)
+	}))
+	db.Close()
+	fill := BlobArchiveStoreFill{}
+	store, closeStore, err := fill.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	for _, root := range []common.Hash{hot, frozen} {
+		require.NoError(t, store.WriteBlobSidecars(t.Context(), root, f.sidecars[root][:1]))
+	}
+	closeStore()
+
+	cmd := BlobArchiveStoreCheck{
+		chainCfg:         chainCfg{Chain: networkname.Mainnet},
+		outputFolder:     outputFolder{Datadir: f.dirs.DataDir},
+		FromSlot:         f.to,
+		RemoveMismatched: true,
+	}
+	require.ErrorContains(t, cmd.Run(t.Context()), "1 slots could not be checked")
+	store, closeStore, err = fill.openBlobStore(t.Context(), f.dirs)
+	require.NoError(t, err)
+	defer closeStore()
+	count, err := store.KzgCommitmentsCount(t.Context(), hot)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	count, err = store.KzgCommitmentsCount(t.Context(), frozen)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, count)
+}
+
+func TestBlobArchiveStoreCheckSkipsPrunedSlotsBelowTheMinimum(t *testing.T) {
+	const minSlot = 8_649_998
+	f := newFillFixture(t)
+	f.addBlock(8_630_100, 1)
+	f.storeValid(f.addBlock(minSlot, 1))
+	f.addBlock(minSlot+1, 1)
+	f.addBlock(8_650_000, 1)
+
+	b := &BlobArchiveStoreCheck{}
+	cmd := b.command()
+	cmd.Action = func(_ context.Context, c *cli.Command) error { return b.fromCmd(c) }
+	require.NoError(t, cmd.Run(t.Context(), []string{"capcli", "--datadir", t.TempDir(), "--from-slot", "8650000", "--min-slot", "8649998"}))
+	segments := []*snapshotsync.VisibleSegment{{Range: snapshotsync.NewRange(8_650_000, 8_660_000)}}
+	ranges := b.storeCheckRanges(&clparams.MainnetBeaconConfig, segments)
+
+	tx, err := f.db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	mismatched, unresolved, err := checkBlobStore(t.Context(), tx, f.blocks, f.store, ranges, false)
+	require.NoError(t, err)
+	require.Zero(t, unresolved)
+	require.EqualValues(t, 1, mismatched)
+	require.Equal(t, blobSlotRanges{{minSlot, minSlot + 1}}, ranges)
+}
+
+func TestStoreCheckFloorIsTheFrozenBlobFrontier(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	deneb := cfg.DenebForkEpoch * cfg.SlotsPerEpoch
+	segments := []*snapshotsync.VisibleSegment{{Range: snapshotsync.NewRange(deneb, deneb+1000)}}
+	b := BlobArchiveStoreCheck{FromSlot: deneb + 1000}
+	require.Equal(t, deneb, b.storeCheckRanges(cfg, nil)[0].first)
+	require.Equal(t, deneb+1000, b.storeCheckRanges(cfg, segments)[0].first)
+	b.MinSlot = deneb - 1
+	require.Equal(t, deneb, b.storeCheckRanges(cfg, nil)[0].first)
 }

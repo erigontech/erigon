@@ -18,6 +18,7 @@ package forkchoice
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"runtime"
@@ -29,9 +30,11 @@ import (
 
 	lru "github.com/hashicorp/golang-lru/v2"
 	dto "github.com/prometheus/client_model/go"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -40,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/optimistic"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2"
@@ -89,24 +93,34 @@ func TestHasImportedDescendantAfterCountsDescendantsOnly(t *testing.T) {
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, grandchild.Block.Slot-1))
 }
 
-func TestHasImportedDescendantAfterSkipsBlocksCutOffByAnInvalidPayload(t *testing.T) {
-	store, anchorRoot, child := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
-	require.Equal(t, cltypes.PayloadStatusFull, store.getParentPayloadStatus(child.Block))
+func TestHasImportedDescendantAfterInvalidatedGloasPayload(t *testing.T) {
+	parentHash := common.Hash{0xe1}
+	for _, tc := range []struct {
+		name      string
+		buildsOn  common.Hash
+		reachable bool
+	}{
+		{"FULL", parentHash, false},
+		{"EMPTY", common.Hash{}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, root, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			parent, ok := store.forkGraph.GetBlock(root)
+			require.True(t, ok)
+			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = tc.buildsOn
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			require.True(t, store.HasImportedDescendantAfter(root, 0))
 
-	// The child builds on the anchor's payload, so an INVALID verdict leaves no path to it.
-	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
-	require.False(t, store.HasImportedDescendantAfter(anchorRoot, 0))
-}
-
-func TestHasImportedDescendantAfterKeepsBlocksOnTheEmptyVariantOfAnInvalidPayload(t *testing.T) {
-	store, anchorRoot, child := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
-	anchorBlock, ok := store.forkGraph.GetBlock(anchorRoot)
-	require.True(t, ok)
-	anchorBlock.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xe1}
-	require.Equal(t, cltypes.PayloadStatusEmpty, store.getParentPayloadStatus(child.Block))
-
-	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
-	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0))
+			store.RecordGloasPayloadResult(root, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+			require.False(t, store.IsBlockInvalid(root))
+			require.Equal(t, tc.reachable, store.HasImportedDescendantAfter(root, 0))
+			store.verifiedExecutionPayloadHashes.Remove(root)
+			store.eth2Roots.Remove(root)
+			store.executionPayloadStatus.Remove(parentHash)
+			require.Equal(t, tc.reachable, store.HasImportedDescendantAfter(root, 0))
+		})
+	}
 }
 
 // A pre-Gloas block has no EMPTY alternative: an invalid one cuts off itself and every child,
@@ -177,8 +191,31 @@ func TestNewForkChoiceStoreAnchorCheckpointEpoch(t *testing.T) {
 			want := solid.Checkpoint{Epoch: tc.wantEpoch, Root: anchorRoot}
 			require.Equal(t, want, store.FinalizedCheckpoint())
 			require.Equal(t, want, store.JustifiedCheckpoint())
+			require.Equal(t, tc.wantEpoch*cfg.SlotsPerEpoch, store.FinalizedSlot())
 		})
 	}
+}
+
+func TestAnchorFinalityCheckpoints(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	anchor := state.New(&cfg)
+	finalized, justified, previous := solid.Checkpoint{Epoch: 1, Root: common.Hash{1}}, solid.Checkpoint{Epoch: 3, Root: common.Hash{3}}, solid.Checkpoint{Epoch: 2, Root: common.Hash{2}}
+	anchor.SetFinalizedCheckpoint(finalized)
+	anchor.SetCurrentJustifiedCheckpoint(justified)
+	anchor.SetPreviousJustifiedCheckpoint(previous)
+	root, err := anchor.BlockRoot()
+	require.NoError(t, err)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, graph, nil, nil, nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+
+	gotFinalized, gotJustified, gotPrevious, ok := store.GetFinalityCheckpoints(root)
+	require.True(t, ok)
+	require.Equal(t, []solid.Checkpoint{finalized, justified, previous}, []solid.Checkpoint{gotFinalized, gotJustified, gotPrevious})
+
+	_, _, _, ok = store.GetFinalityCheckpoints(common.Hash{9})
+	require.False(t, ok)
 }
 
 func (g *embeddedPtcVoteForkGraph) AddChainSegment(block *cltypes.SignedBeaconBlock, _ bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
@@ -194,6 +231,51 @@ func (g *embeddedPtcVoteForkGraph) AddChainSegment(block *cltypes.SignedBeaconBl
 
 func (g *embeddedPtcVoteForkGraph) HasEnvelope(root common.Hash) bool {
 	return g.envelopes[root]
+}
+
+func TestGloasBlockEventUsesParentPayloadOptimism(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		status       execution_client.PayloadStatus
+		optimistic   bool
+		builderIndex uint64
+	}{
+		{"pending", execution_client.PayloadStatusNotValidated, true, 7},
+		{"validated", execution_client.PayloadStatusValidated, false, 7},
+		// Index 0 is the first registered builder and must still be emitted
+		{"builder index 0", execution_client.PayloadStatusValidated, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, parentRoot, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			parentHash := common.Hash{0xe1}
+			parent, ok := store.forkGraph.GetBlock(parentRoot)
+			require.True(t, ok)
+			parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
+			child.Block.Body.SignedExecutionPayloadBid.Message.BuilderIndex = tc.builderIndex
+			child.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = common.Hash{0xb1}
+			status, recorded := store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, tc.status, nil)
+			require.True(t, recorded)
+			require.Equal(t, tc.status, status)
+
+			events := make(chan *beaconevents.EventStream, 8)
+			sub := store.emitters.State().Subscribe(events)
+			defer sub.Unsubscribe()
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			childRoot, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			for len(events) > 0 {
+				if event := <-events; event.Event == beaconevents.StateBlock {
+					encoded, err := json.Marshal(event.Data)
+					require.NoError(t, err)
+					require.JSONEq(t, fmt.Sprintf(`{"slot":"%d","block":%q,"execution_optimistic":%t,"builder_index":"%d","block_hash":%q}`,
+						child.Block.Slot, common.Hash(childRoot).Hex(), tc.optimistic, tc.builderIndex, common.Hash{0xb1}.Hex()), string(encoded))
+					return
+				}
+			}
+			t.Fatal("missing block event")
+		})
+	}
 }
 
 func TestOnBlockFromForwardSyncExpandsEmbeddedPtcVotesForDuplicateValidator(t *testing.T) {
@@ -330,6 +412,7 @@ func TestGloasHeadUsesAnchorWhenJustifiedRootIsPrunedDuringLookup(t *testing.T) 
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, anchorRoot, head.Root)
+	require.False(t, store.IsHeadOptimistic())
 }
 
 func TestOnBlockEmbeddedPtcVoteOverridesConflictingGossipVote(t *testing.T) {
@@ -400,6 +483,32 @@ func runEmbeddedPtcVoteBlock(
 	return store, anchorRoot, child
 }
 
+func gloasTestConfig() clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 0
+	cfg.InitializeForkSchedule()
+	return cfg
+}
+
+func newGloasPayloadTestStore(t *testing.T) *ForkChoiceStore {
+	t.Helper()
+	cfg := gloasTestConfig()
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchor.SetSlot(1))
+	// The production cache tracks which beacon roots still reference an execution hash after eviction.
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.OperationsPool{}, nil, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	return store
+}
+
 func prepareEmbeddedPtcVoteBlock(
 	t *testing.T,
 	configuredPtcSize uint64,
@@ -409,17 +518,8 @@ func prepareEmbeddedPtcVoteBlock(
 	beforeBlock func(*ForkChoiceStore, common.Hash),
 ) (*ForkChoiceStore, common.Hash, *cltypes.SignedBeaconBlock) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
+	cfg := gloasTestConfig()
 	cfg.PtcSize = configuredPtcSize
-	cfg.AltairForkEpoch = 0
-	cfg.BellatrixForkEpoch = 0
-	cfg.CapellaForkEpoch = 0
-	cfg.DenebForkEpoch = 0
-	cfg.ElectraForkEpoch = 0
-	cfg.FuluForkEpoch = 0
-	cfg.GloasForkEpoch = 0
-	cfg.InitializeForkSchedule()
-
 	anchor := state.New(&cfg)
 	anchor.SetVersion(clparams.GloasVersion)
 	require.NoError(t, anchor.SetSlot(1))
@@ -497,6 +597,157 @@ func prepareEmbeddedPtcVoteBlock(
 	})
 
 	return store, anchorRoot, child
+}
+
+func TestValidateParentPayloadPathWithRejectedAnchor(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	cfg.GloasForkEpoch = 0
+	cfg.InitializeForkSchedule()
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchor.SetSlot(64))
+	anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 64})
+	bid := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion).Body.SignedExecutionPayloadBid.Message
+	bid.Slot = 64
+	bid.BlockHash = common.Hash{1}
+	bid.ParentBlockHash = common.Hash{2}
+	anchor.SetLatestExecutionPayloadBid(bid)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	root := graph.AnchorRoot()
+	_, hasBlock := graph.GetBlock(root)
+	require.False(t, hasBlock)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), graph, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	store.RejectEnvelope(root)
+	require.True(t, store.IsEnvelopeRejected(root))
+
+	for _, test := range []struct {
+		name       string
+		parentHash common.Hash
+		wantErr    bool
+	}{
+		{name: "FULL", parentHash: bid.BlockHash, wantErr: true},
+		{name: "EMPTY", parentHash: bid.ParentBlockHash},
+		{name: "unrelated execution parent", parentHash: common.Hash{3}, wantErr: true},
+	} {
+		for _, requireEngineAcceptance := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/requireEngineAcceptance=%t", test.name, requireEngineAcceptance), func(t *testing.T) {
+				child := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion)
+				child.Slot = 65
+				child.ParentRoot = root
+				child.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = test.parentHash
+
+				err := store.validateParentPayloadPath(child, requireEngineAcceptance)
+				if test.wantErr {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, ErrParentEnvelopePending)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func TestValidateParentPayloadPathWithInvalidAnchorAfterCacheEviction(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	cfg.GloasForkEpoch = 0
+	cfg.InitializeForkSchedule()
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchor.SetSlot(64))
+	anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 64})
+	bid := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion).Body.SignedExecutionPayloadBid.Message
+	bid.Slot = 64
+	bid.BlockHash = common.Hash{1}
+	bid.ParentBlockHash = common.Hash{2}
+	anchor.SetLatestExecutionPayloadBid(bid)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	root := graph.AnchorRoot()
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), graph, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	store.MarkPayloadInvalid(root, bid.BlockHash)
+	require.True(t, store.executionHashMarkedInvalid(bid.BlockHash))
+
+	store.verifiedExecutionPayloadHashes.Resize(1)
+	store.verifiedExecutionPayloadHashes.Add(common.Hash{3}, common.Hash{4})
+	_, marked := store.invalidatedExecutionPayloads.Load(bid.BlockHash)
+	require.False(t, marked, "evicting the last root mapping removes the hash verdict")
+	store.executionPayloadStatus.Resize(1)
+	store.executionPayloadStatus.Add(common.Hash{4}, execution_client.PayloadStatusValidated)
+	store.payloadStatusByRoot.Resize(1)
+	store.payloadStatusByRoot.Add(common.Hash{3}, execution_client.PayloadStatusValidated)
+	require.False(t, store.executionHashMarkedInvalid(bid.BlockHash))
+	require.False(t, store.payloadStatusByRoot.Contains(root))
+	require.True(t, store.IsBlockInvalid(root))
+	_, retained := graph.GetHeader(root)
+	require.True(t, retained)
+
+	for _, test := range []struct {
+		name       string
+		parentHash common.Hash
+		invalid    bool
+	}{
+		{name: "FULL", parentHash: bid.BlockHash, invalid: true},
+		{name: "EMPTY", parentHash: bid.ParentBlockHash},
+	} {
+		for _, requireEngineAcceptance := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/requireEngineAcceptance=%t", test.name, requireEngineAcceptance), func(t *testing.T) {
+				child := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion)
+				child.Slot = 65
+				child.ParentRoot = root
+				child.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = test.parentHash
+
+				err := store.validateParentPayloadPath(child, requireEngineAcceptance)
+				if test.invalid {
+					require.ErrorContains(t, err, "parent execution payload is invalid")
+					require.NotErrorIs(t, err, ErrParentEnvelopePending)
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
+}
+
+func TestParentPayloadPathWithPreGloasAnchorStateUpgradedToGloas(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	cfg.AltairForkEpoch = 0
+	cfg.BellatrixForkEpoch = 0
+	cfg.CapellaForkEpoch = 0
+	cfg.DenebForkEpoch = 0
+	cfg.ElectraForkEpoch = 0
+	cfg.FuluForkEpoch = 0
+	cfg.GloasForkEpoch = 2
+	cfg.InitializeForkSchedule()
+	forkSlot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.GloasVersion)
+	require.NoError(t, anchor.SetSlot(forkSlot))
+	anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: forkSlot - 1})
+	bid := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion).Body.SignedExecutionPayloadBid.Message
+	bid.Slot = forkSlot - 1
+	bid.BlockHash = common.Hash{1}
+	anchor.SetLatestExecutionPayloadBid(bid)
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), graph, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	child := cltypes.NewBeaconBlock(&cfg, clparams.GloasVersion)
+	child.Slot = forkSlot
+	child.ParentRoot = graph.AnchorRoot()
+	child.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = bid.BlockHash
+
+	require.NoError(t, store.validateParentPayloadPath(child, true))
+	require.Equal(t, cltypes.PayloadStatusEmpty, store.getParentPayloadStatus(child))
 }
 
 func TestNewForkChoiceStorePreservesAnchorExecutionPayloadBuilderIndex(t *testing.T) {
@@ -579,6 +830,12 @@ func TestNewForkChoiceStoreSeedsAnchorExecutionHash(t *testing.T) {
 			legacyHeader.BlockHash = legacyHash
 			anchor.SetLatestExecutionPayloadHeader(legacyHeader)
 			anchor.SetLatestBlockHash(latestHash)
+			if tc.version >= clparams.GloasVersion {
+				anchor.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
+					Slot:            tc.slot,
+					ParentBlockHash: latestHash,
+				})
+			}
 			anchorRoot, err := anchor.BlockRoot()
 			require.NoError(t, err)
 			graph := &getFinalizedExecutionHashForkGraph{
@@ -606,6 +863,21 @@ type headerOnlyAnchorForkGraph struct {
 	fork_graph.ForkGraph
 	root common.Hash
 	slot uint64
+}
+
+type stateReadCountingForkGraph struct {
+	fork_graph.ForkGraph
+	reads int
+}
+
+func (g *stateReadCountingForkGraph) CurrentStateLocked(root common.Hash) *state.CachingBeaconState {
+	g.reads++
+	return g.ForkGraph.CurrentStateLocked(root)
+}
+
+func (g *stateReadCountingForkGraph) ReplayState(root common.Hash) (*state.CachingBeaconState, error) {
+	g.reads++
+	return g.ForkGraph.ReplayState(root)
 }
 
 func (g headerOnlyAnchorForkGraph) AnchorRoot() common.Hash { return g.root }
@@ -676,6 +948,174 @@ func TestGetHeadNodeDoesNotFailDuringCacheInvalidation(t *testing.T) {
 	}
 }
 
+func TestGetHeadOnceReusesCachedHead(t *testing.T) {
+	store, graph := newHeadSnapshotTestStore()
+	store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+	store.beaconCfg.InitializeForkSchedule()
+
+	root := common.HexToHash("0xbb")
+	graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 10}
+	wantHead := ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}
+	store.headHash = root
+	store.headSlot = 10
+	store.headPayloadStatus = cltypes.PayloadStatusFull
+	store.weights = map[common.Hash]uint64{root: 17}
+
+	head, slot, ok, err := store.getHeadOnce(nil, store.JustifiedCheckpoint(), false)
+
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, wantHead, head)
+	require.Equal(t, uint64(10), slot)
+	require.Equal(t, map[common.Hash]uint64{root: 17}, store.weights)
+	require.Equal(t, wantHead, store.selectedHead.Load().ForkChoiceNode)
+}
+
+func TestTryGetHeadNodeDoesNotWaitForStoreLock(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	want := ForkChoiceNode{Root: common.HexToHash("0xbb"), PayloadStatus: cltypes.PayloadStatusFull}
+	store.headHash = want.Root
+	store.headSlot = 10
+	store.headPayloadStatus = want.PayloadStatus
+
+	store.mu.Lock()
+	ok := tryGetHeadNodeWhileLockHeld(t, store, store.mu.Unlock)
+	require.False(t, ok)
+
+	got, ok := store.TryGetHeadNode()
+	require.True(t, ok)
+	require.Equal(t, want, got)
+
+	store.mu.Lock()
+	store.headHash = common.Hash{}
+	ok = tryGetHeadNodeWhileLockHeld(t, store, store.mu.Unlock)
+	require.False(t, ok)
+
+	store.mu.RLock()
+	ok = tryGetHeadNodeWhileLockHeld(t, store, store.mu.RUnlock)
+	require.False(t, ok)
+}
+
+func tryGetHeadNodeWhileLockHeld(t *testing.T, store *ForkChoiceStore, unlock func()) bool {
+	t.Helper()
+	done := make(chan bool, 1)
+	go func() {
+		_, ok := store.TryGetHeadNode()
+		done <- ok
+	}()
+	select {
+	case ok := <-done:
+		unlock()
+		return ok
+	case <-time.After(100 * time.Millisecond):
+		unlock()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("TryGetHeadNode did not return after the lock was released")
+		}
+		t.Fatal("TryGetHeadNode waited for the store lock")
+		return false
+	}
+}
+
+func TestTryGetHeadNodeDoesNotWaitForPreGloasRecomputeLock(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+	store.beaconCfg.InitializeForkSchedule()
+	store.mu.RLock()
+
+	ok := tryGetHeadNodeWhileLockHeld(t, store, store.mu.RUnlock)
+
+	require.False(t, ok)
+}
+
+func TestTryGetHeadNodeDoesNotWaitForAnchorLock(t *testing.T) {
+	anchorRoot := common.HexToHash("0xa1")
+	store := &ForkChoiceStore{
+		forkGraph: headerOnlyAnchorForkGraph{root: anchorRoot, slot: 42},
+		beaconCfg: &clparams.MainnetBeaconConfig,
+	}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.HexToHash("0xb2")})
+	store.mu.RLock()
+
+	ok := tryGetHeadNodeWhileLockHeld(t, store, store.mu.RUnlock)
+
+	require.False(t, ok)
+}
+
+func TestTryGetHeadNodeRequiresCachedCheckpointState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		preGloas bool
+	}{
+		{name: "Gloas"},
+		{name: "pre-Gloas", preGloas: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, graph := newHeadSnapshotTestStore()
+			if tc.preGloas {
+				store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+				store.beaconCfg.InitializeForkSchedule()
+			}
+			countingGraph := &stateReadCountingForkGraph{ForkGraph: graph}
+			store.forkGraph = countingGraph
+			checkpoint := store.JustifiedCheckpoint()
+			store.checkpointStates.Delete(checkpoint)
+
+			_, ok := store.TryGetHeadNode()
+
+			require.False(t, ok)
+			require.Zero(t, countingGraph.reads)
+			_, cached := store.checkpointStates.Load(checkpoint)
+			require.False(t, cached)
+		})
+	}
+}
+
+func TestTryGetHeadNodeRecomputesFromCachedCheckpointState(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		preGloas bool
+	}{
+		{name: "Gloas"},
+		{name: "pre-Gloas", preGloas: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, _ := newHeadSnapshotTestStore()
+			if tc.preGloas {
+				store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+				store.beaconCfg.InitializeForkSchedule()
+			}
+			want, _, err := store.GetHeadNode()
+			require.NoError(t, err)
+			store.mu.Lock()
+			store.headHash = common.Hash{}
+			store.mu.Unlock()
+
+			got, ok := store.TryGetHeadNode()
+
+			require.True(t, ok)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestTryGetHeadNodeRecomputesAnchorFallback(t *testing.T) {
+	anchorRoot := common.HexToHash("0xa1")
+	store := &ForkChoiceStore{
+		forkGraph: headerOnlyAnchorForkGraph{root: anchorRoot, slot: 42},
+		beaconCfg: &clparams.MainnetBeaconConfig,
+	}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{Root: common.HexToHash("0xb2")})
+
+	head, ok := store.TryGetHeadNode()
+
+	require.True(t, ok)
+	require.Equal(t, anchorRoot, head.Root)
+	require.Equal(t, cltypes.PayloadStatusPending, head.PayloadStatus)
+}
+
 func TestBlockProcessingTracksQueuedAndOverlappingImports(t *testing.T) {
 	store := &ForkChoiceStore{}
 	require.False(t, store.BlockProcessing())
@@ -728,6 +1168,8 @@ func TestBlockProcessingTracksQueuedAndOverlappingImports(t *testing.T) {
 }
 
 func TestGetFinalizedExecutionHash(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.GloasForkEpoch = 1
 	cache, err := lru.New[common.Hash, common.Hash](16)
 	require.NoError(t, err)
 
@@ -749,19 +1191,38 @@ func TestGetFinalizedExecutionHash(t *testing.T) {
 	missingExecutionHash := common.Hash{0xdd}
 	cache.Add(missingRoot, missingExecutionHash)
 
+	anchorRoot := common.Hash{0x04}
+	anchorBid := &cltypes.ExecutionPayloadBid{
+		Slot:            cfg.SlotsPerEpoch,
+		BlockHash:       common.Hash{0xee},
+		ParentBlockHash: common.Hash{0xff},
+	}
+	cache.Add(anchorRoot, anchorBid.BlockHash)
+
 	store := &ForkChoiceStore{
+		beaconCfg: &cfg,
 		forkGraph: &getFinalizedExecutionHashForkGraph{
 			blocks: map[common.Hash]*cltypes.SignedBeaconBlock{
 				gloasRoot:    gloasBlock,
 				preGloasRoot: preGloasBlock,
 			},
+			anchorRoot: anchorRoot,
+			anchorSlot: anchorBid.Slot,
 		},
-		eth2Roots: cache,
+		eth2Roots:                 cache,
+		anchorExecutionPayloadBid: anchorBid,
 	}
 
 	require.Equal(t, gloasParentBlockHash, store.GetFinalizedExecutionHash(gloasRoot))
 	require.Equal(t, preGloasExecutionHash, store.GetFinalizedExecutionHash(preGloasRoot))
 	require.Equal(t, missingExecutionHash, store.GetFinalizedExecutionHash(missingRoot))
+	t.Run("Gloas anchor", func(t *testing.T) {
+		require.Equal(t, anchorBid.ParentBlockHash, store.GetFinalizedExecutionHash(anchorRoot))
+	})
+	t.Run("pre-Gloas anchor with upgraded state", func(t *testing.T) {
+		anchorBid.Slot--
+		require.Equal(t, anchorBid.BlockHash, store.GetFinalizedExecutionHash(anchorRoot))
+	})
 }
 
 func TestAddChainSegmentDoesNotQueueLightClientEventsOnError(t *testing.T) {
@@ -785,7 +1246,7 @@ func TestAddChainSegmentDoesNotQueueLightClientEventsOnError(t *testing.T) {
 }
 
 func TestAddChainSegmentQueuesLightClientEventsOnSuccess(t *testing.T) {
-	update := &cltypes.LightClientUpdate{}
+	update := cltypes.NewLightClientUpdate(clparams.AltairVersion, &clparams.MainnetBeaconConfig)
 	store := &ForkChoiceStore{
 		forkGraph: &getFinalizedExecutionHashForkGraph{
 			afterUpdate:           update,
@@ -800,6 +1261,128 @@ func TestAddChainSegmentQueuesLightClientEventsOnSuccess(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, fork_graph.Success, status)
 	require.Len(t, store.queuedEmits, 1)
+}
+
+// Light client events take the fork of the update's attested header, which at a fork boundary is older than the
+// block's.
+func TestLightClientEventsTakeTheAttestedHeaderFork(t *testing.T) {
+	update := cltypes.NewLightClientUpdate(clparams.DenebVersion, &clparams.MainnetBeaconConfig)
+	store := &ForkChoiceStore{
+		forkGraph: &getFinalizedExecutionHashForkGraph{
+			afterUpdate:           update,
+			afterFinalityUpdate:   update,
+			addChainSegmentStatus: fork_graph.Success,
+		},
+		emitters: beaconevents.NewEventEmitter(),
+	}
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := store.emitters.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
+
+	_, _, err := store.addChainSegmentAndQueueLightClientEvents(block, true)
+	require.NoError(t, err)
+	require.Len(t, store.queuedEmits, 1)
+	store.queuedEmits[0]()
+
+	finality := (<-events).Data.(*beaconevents.LightClientFinalityUpdateData)
+	optimistic := (<-events).Data.(*beaconevents.LightClientOptimisticUpdateData)
+	require.Equal(t, clparams.DenebVersion.String(), finality.Version)
+	require.Equal(t, clparams.DenebVersion.String(), optimistic.Version)
+}
+
+// An update without finality is only an optimistic update: no finality event is sent for it.
+func TestLightClientUpdateWithoutFinalitySendsOnlyTheOptimisticEvent(t *testing.T) {
+	update := cltypes.NewLightClientUpdate(clparams.DenebVersion, &clparams.MainnetBeaconConfig)
+	store := &ForkChoiceStore{
+		forkGraph: &getFinalizedExecutionHashForkGraph{
+			afterUpdate:           update,
+			addChainSegmentStatus: fork_graph.Success,
+		},
+		emitters: beaconevents.NewEventEmitter(),
+	}
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := store.emitters.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
+
+	_, _, err := store.addChainSegmentAndQueueLightClientEvents(block, true)
+	require.NoError(t, err)
+	require.Len(t, store.queuedEmits, 1)
+	store.queuedEmits[0]()
+
+	require.IsType(t, &beaconevents.LightClientOptimisticUpdateData{}, (<-events).Data)
+	require.Empty(t, events)
+}
+
+// A newer finalized checkpoint settles the fork graph's light client update candidates, once.
+func TestUpdateCheckpointsKeepsFinalizedLightClientUpdates(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	finalizedRoot := common.Hash{0x51}
+	graph := &getFinalizedExecutionHashForkGraph{headers: map[common.Hash]*cltypes.BeaconBlockHeader{finalizedRoot: {}}}
+	store := &ForkChoiceStore{forkGraph: graph, beaconCfg: &cfg, emitters: beaconevents.NewEventEmitter()}
+	store.justifiedCheckpoint.Store(solid.Checkpoint{})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{})
+
+	store.updateCheckpoints(solid.Checkpoint{}, solid.Checkpoint{Epoch: 2, Root: finalizedRoot})
+	store.updateCheckpoints(solid.Checkpoint{}, solid.Checkpoint{Epoch: 2, Root: finalizedRoot})
+
+	require.Equal(t, []common.Hash{finalizedRoot}, graph.keptLightClientRoots)
+}
+
+func TestHeadStaysWhenJustifiedAndFinalizedRootsAreEqual(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			store, graph := newHeadSnapshotTestStore()
+			cfg := store.beaconCfg
+			if version < clparams.GloasVersion {
+				cfg.GloasForkEpoch = cfg.FarFutureEpoch
+				cfg.InitializeForkSchedule()
+			}
+			addBlock := func(root, parent common.Hash, slot uint64) {
+				block := cltypes.NewSignedBeaconBlock(cfg, version)
+				block.Block.Slot = slot
+				block.Block.ParentRoot = parent
+				graph.headers[root] = block.SignedBeaconBlockHeader().Header
+				graph.blocks[root] = block
+				store.updateChildren(slot-1, parent, root)
+			}
+			old, finalized, late, head := common.Hash{0x1}, common.Hash{0x2}, common.Hash{0x3}, common.Hash{0x4}
+			finalizedSlot := cfg.SlotsPerEpoch
+			headSlot := 2*cfg.SlotsPerEpoch + 1
+			addBlock(finalized, old, finalizedSlot)
+			addBlock(head, finalized, headSlot)
+			addBlock(late, finalized, finalizedSlot+1)
+			justified := solid.Checkpoint{Epoch: 2, Root: finalized}
+			graph.currentJustified = justified
+			store.unrealizedJustifications.Store(head, justified)
+			store.checkpointStates.Store(justified, &checkpointState{beaconConfig: cfg})
+			store.setTimeWithSlotStartsRun(headSlot * cfg.SecondsPerSlot * 1000)
+			store.emitters = beaconevents.NewEventEmitter()
+
+			store.mu.Lock()
+			store.updateCheckpoints(justified, solid.Checkpoint{Epoch: 1, Root: finalized})
+			store.mu.Unlock()
+
+			got, slot, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, head, got.Root)
+			require.Equal(t, headSlot, slot)
+			require.Empty(t, store.children(old))
+		})
+	}
+}
+
+// The updates are looked up on the selected head's chain, and only among settled updates without a selected head.
+func TestGetLightClientUpdatesUsesTheSelectedHead(t *testing.T) {
+	graph := &getFinalizedExecutionHashForkGraph{}
+	store := &ForkChoiceStore{forkGraph: graph}
+
+	store.GetLightClientUpdates(1, 3)
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: common.Hash{0x61}}})
+	store.GetLightClientUpdates(1, 3)
+
+	require.Equal(t, []common.Hash{{}, {0x61}}, graph.lightClientHeads)
 }
 
 func TestUpdateCheckpointsPrunesOperationsWithExactFinalizedState(t *testing.T) {
@@ -874,7 +1457,7 @@ func TestUpdateCheckpointsPrunesOperationsWithExactFinalizedState(t *testing.T) 
 
 func TestAllAttesterSlashingIndicesSeen(t *testing.T) {
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000110},
+		seenAttesterSlashingIndices: []byte{0b00000110},
 	}
 
 	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 2}))
@@ -882,9 +1465,9 @@ func TestAllAttesterSlashingIndicesSeen(t *testing.T) {
 	require.True(t, store.allAttesterSlashingIndicesSeen(nil))
 }
 
-func TestAttesterSlashingIgnoresDisjointIndices(t *testing.T) {
+func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{}
+	store := attesterSlashingTestStore(state.New(&cfg))
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
@@ -894,16 +1477,16 @@ func TestAttesterSlashingIgnoresDisjointIndices(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
-	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorIs(t, err, ErrAttesterSlashingEmptyIntersection)
+	require.NotErrorIs(t, err, ErrIgnore)
 }
 
 func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
-	}
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
@@ -913,16 +1496,43 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
-func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
+// A slashing whose indices were all already seen is ignored without the fork-choice write lock, so such
+// messages cannot hold up block and attestation processing.
+func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
+		operationsPool:              pool.NewOperationsPool(&cfg),
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
+	slashing := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
+		},
+		Attestation_2: &cltypes.IndexedAttestation{
+			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1}),
+		},
+	}
+	store.mu.RLock()
+	done := make(chan error, 1)
+	go func() { done <- store.OnAttesterSlashing(slashing, false, false) }()
+	select {
+	case err := <-done:
+		store.mu.RUnlock()
+		require.ErrorIs(t, err, ErrIgnore)
+	case <-time.After(time.Second):
+		t.Fatal("OnAttesterSlashing waited for the fork-choice write lock")
+	}
+}
+
+func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{2, 1}),
@@ -932,16 +1542,15 @@ func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
 func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
-	}
+	store := attesterSlashingTestStore(state.New(&cfg))
+	store.seenAttesterSlashingIndices = []byte{0b00000010}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(1, []uint64{2, 1}),
@@ -951,7 +1560,7 @@ func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 		},
 	}
 
-	err := store.onProcessAttesterSlashing(slashing, state.New(&cfg), false)
+	err := store.OnAttesterSlashing(slashing, false, false)
 
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
@@ -959,7 +1568,7 @@ func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 
 func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
-	store := &ForkChoiceStore{}
+	store := attesterSlashingTestStore(state.New(&cfg))
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
 			AttestingIndices: solid.NewRawUint64List(2048, []uint64{1 << 63}),
@@ -971,33 +1580,64 @@ func TestAttesterSlashingSeenCheckHandlesHugeIndex(t *testing.T) {
 
 	var err error
 	require.NotPanics(t, func() {
-		err = store.onProcessAttesterSlashing(slashing, state.New(&cfg), false)
+		err = store.OnAttesterSlashing(slashing, false, false)
 	})
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
 func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
-	store, s, slashing := attesterSlashingFixture(t, true)
+	store, _, slashing := attesterSlashingFixture(t, true)
 
-	err := store.onProcessAttesterSlashing(slashing, s, true)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
-	require.EqualError(t, err, "no slashable validators in intersection")
+	require.ErrorIs(t, err, errAttesterSlashingNotSlashable)
 	require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 	require.True(t, store.isUnequivocating(0))
 	require.True(t, store.isUnequivocating(1))
 }
 
 func TestAttesterSlashingAcceptsWhenAnyValidatorIsSlashable(t *testing.T) {
-	store, s, slashing := attesterSlashingFixture(t, false)
+	store, _, slashing := attesterSlashingFixture(t, false)
 
-	err := store.onProcessAttesterSlashing(slashing, s, true)
+	err := store.OnAttesterSlashing(slashing, true, false)
 
 	require.NoError(t, err)
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 }
 
-func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
+func TestAttesterSlashingIgnoresPooledSlashingBeforeValidation(t *testing.T) {
+	store, _, valid := attesterSlashingFixture(t, false)
+	invalid := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
+		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
+	}
+	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(invalid), valid)
+
+	require.ErrorIs(t, store.OnAttesterSlashing(invalid, false, false), ErrIgnore)
+}
+
+func TestAttesterSlashingValidatesSeenSlashingWhenRequested(t *testing.T) {
+	store, _, valid := attesterSlashingFixture(t, false)
+	invalid := &cltypes.AttesterSlashing{
+		Attestation_1: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_1.AttestingIndices},
+		Attestation_2: &cltypes.IndexedAttestation{AttestingIndices: valid.Attestation_2.AttestingIndices},
+	}
+	store.markAttesterSlashingIndicesSeen([]uint64{0, 1})
+
+	require.EqualError(t, store.OnAttesterSlashing(invalid, false, true), "invalid attester slashing data")
+	require.ErrorIs(t, store.OnAttesterSlashing(valid, true, true), ErrIgnore)
+	require.Empty(t, store.operationsPool.AttesterSlashingsPool.Raw())
+}
+
+func TestAttesterSlashingRejectsKnownSlashingWithoutSlashableValidators(t *testing.T) {
+	store, _, slashing := attesterSlashingFixture(t, true)
+	store.markAttesterSlashingIndicesSeen([]uint64{0, 1})
+
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, true, true), errAttesterSlashingNotSlashable)
+}
+
+func attesterSlashingFixture(t testing.TB, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := state.New(&cfg)
@@ -1030,7 +1670,7 @@ func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkCh
 			},
 		},
 	}
-	return &ForkChoiceStore{operationsPool: pool.NewOperationsPool(&cfg)}, s, slashing
+	return attesterSlashingTestStore(s), s, slashing
 }
 
 func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {
@@ -1040,7 +1680,7 @@ func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {
 	}
 
 	require.NotPanics(t, func() {
-		require.Error(t, store.OnAttesterSlashing(&cltypes.AttesterSlashing{}, false))
+		require.Error(t, store.OnAttesterSlashing(&cltypes.AttesterSlashing{}, false, false))
 	})
 }
 
@@ -1102,7 +1742,7 @@ func TestOnAttesterSlashingIgnoresMissingJustifiedStateWhileSyncing(t *testing.T
 
 			for _, slashingCase := range slashings {
 				t.Run(slashingCase.name, func(t *testing.T) {
-					err := store.OnAttesterSlashing(slashingCase.slashing, true)
+					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
 					require.ErrorIs(t, err, synced_data.ErrNotSynced)
 				})
 			}
@@ -1177,7 +1817,7 @@ func TestOnAttesterSlashingRejectsInvalidSlashingWhileSyncing(t *testing.T) {
 					}
 					store.justifiedCheckpoint.Store(solid.Checkpoint{Root: root})
 
-					err := store.OnAttesterSlashing(slashingCase.slashing, true)
+					err := store.OnAttesterSlashing(slashingCase.slashing, true, false)
 					require.ErrorContains(t, err, slashingCase.errorContains)
 					require.NotErrorIs(t, err, ErrIgnore)
 					require.NotErrorIs(t, err, synced_data.ErrNotSynced)
@@ -1666,6 +2306,8 @@ type getFinalizedExecutionHashForkGraph struct {
 	blocks                map[common.Hash]*cltypes.SignedBeaconBlock
 	headers               map[common.Hash]*cltypes.BeaconBlockHeader
 	states                map[common.Hash]*state.CachingBeaconState
+	getHeaderCalls        int
+	getBlockCalls         int
 	getStateMu            sync.Mutex
 	getStateRoots         []common.Hash
 	getStateStarted       chan common.Hash
@@ -1676,6 +2318,8 @@ type getFinalizedExecutionHashForkGraph struct {
 	currentStateRelease   chan struct{}
 	beforeUpdate          *cltypes.LightClientUpdate
 	afterUpdate           *cltypes.LightClientUpdate
+	afterFinalityUpdate   *cltypes.LightClientUpdate
+	lightClientHeads      []common.Hash
 	addChainSegmentStatus fork_graph.ChainSegmentInsertionResult
 	addChainSegmentErr    error
 	addChainSegmentCalled bool
@@ -1683,6 +2327,11 @@ type getFinalizedExecutionHashForkGraph struct {
 	anchorSlot            uint64
 	currentJustified      solid.Checkpoint
 	hasBlockEquivocation  bool
+	keptLightClientRoots  []common.Hash
+}
+
+func (g *getFinalizedExecutionHashForkGraph) KeepFinalizedLightClientUpdates(finalized common.Hash) {
+	g.keptLightClientRoots = append(g.keptLightClientRoots, finalized)
 }
 
 func (g *getFinalizedExecutionHashForkGraph) HasBlockEquivocation(uint64, uint64, common.Hash) bool {
@@ -1709,14 +2358,41 @@ func (g *getFinalizedExecutionHashForkGraph) AddChainSegment(*cltypes.SignedBeac
 	return nil, g.addChainSegmentStatus, g.addChainSegmentErr
 }
 
+func (g *getFinalizedExecutionHashForkGraph) BeginChainSegment(*cltypes.SignedBeaconBlock, common.Hash, bool) (*fork_graph.ChainSegment, fork_graph.ChainSegmentInsertionResult, error) {
+	return nil, fork_graph.ReplayRequired, nil
+}
+
+func (g *getFinalizedExecutionHashForkGraph) CommitChainSegment(*fork_graph.ChainSegment) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {
+	panic("BeginChainSegment never starts a segment")
+}
+
+func (g *getFinalizedExecutionHashForkGraph) SetNextEpochState(common.Hash, *state.CachingBeaconState) {
+}
+
+func (g *getFinalizedExecutionHashForkGraph) ViewNextEpochState(common.Hash, uint64, func(*state.CachingBeaconState) error) (bool, error) {
+	return false, nil
+}
+
 func (g *getFinalizedExecutionHashForkGraph) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	g.getStateMu.Lock()
+	g.getHeaderCalls++
+	g.getStateMu.Unlock()
 	header := g.headers[blockRoot]
 	return header, header != nil
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	g.getStateMu.Lock()
+	g.getBlockCalls++
+	g.getStateMu.Unlock()
 	block := g.blocks[blockRoot]
 	return block, block != nil
+}
+
+func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
+	for root, block := range g.blocks {
+		visit(root, block.Block)
+	}
 }
 
 func (g *getFinalizedExecutionHashForkGraph) HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool {
@@ -1766,6 +2442,12 @@ func (g *getFinalizedExecutionHashForkGraph) stateRoots() []common.Hash {
 	return slices.Clone(g.getStateRoots)
 }
 
+func (g *getFinalizedExecutionHashForkGraph) forkGraphCalls() (int, int) {
+	g.getStateMu.Lock()
+	defer g.getStateMu.Unlock()
+	return g.getHeaderCalls, g.getBlockCalls
+}
+
 func (g *getFinalizedExecutionHashForkGraph) GetCurrentJustifiedCheckpoint(common.Hash) (solid.Checkpoint, bool) {
 	return g.currentJustified, true
 }
@@ -1785,6 +2467,14 @@ func (g *getFinalizedExecutionHashForkGraph) MarkHeaderAsInvalid(common.Hash) {
 func (g *getFinalizedExecutionHashForkGraph) IsBlockInvalid(common.Hash) bool {
 	return false
 }
+
+func (g *getFinalizedExecutionHashForkGraph) FailedStateTransition(common.Hash) bool {
+	return false
+}
+
+func (g *getFinalizedExecutionHashForkGraph) IsPayloadProcessed(common.Hash) bool { return false }
+func (g *getFinalizedExecutionHashForkGraph) IsEnvelopeRejected(common.Hash) bool { return false }
+func (g *getFinalizedExecutionHashForkGraph) RejectEnvelope(common.Hash) bool     { return false }
 
 func (g *getFinalizedExecutionHashForkGraph) MarkPayloadUnavailable(common.Hash) {}
 func (g *getFinalizedExecutionHashForkGraph) MarkPayloadAvailable(common.Hash)   {}
@@ -1821,6 +2511,13 @@ func (g *getFinalizedExecutionHashForkGraph) GetLightClientBootstrap(common.Hash
 	panic("not used")
 }
 
+func (g *getFinalizedExecutionHashForkGraph) NewestLightClientFinalityUpdate() *cltypes.LightClientUpdate {
+	if g.addChainSegmentCalled {
+		return g.afterFinalityUpdate
+	}
+	return nil
+}
+
 func (g *getFinalizedExecutionHashForkGraph) NewestLightClientUpdate() *cltypes.LightClientUpdate {
 	if g.addChainSegmentCalled {
 		return g.afterUpdate
@@ -1828,15 +2525,12 @@ func (g *getFinalizedExecutionHashForkGraph) NewestLightClientUpdate() *cltypes.
 	return g.beforeUpdate
 }
 
-func (g *getFinalizedExecutionHashForkGraph) GetLightClientUpdate(uint64) (*cltypes.LightClientUpdate, bool) {
-	panic("not used")
+func (g *getFinalizedExecutionHashForkGraph) GetLightClientUpdates(_, _ uint64, head common.Hash) []*cltypes.LightClientUpdate {
+	g.lightClientHeads = append(g.lightClientHeads, head)
+	return nil
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetBalances(common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("not used")
-}
-
-func (g *getFinalizedExecutionHashForkGraph) GetInactivitiesScores(common.Hash) (solid.Uint64ListSSZ, error) {
 	panic("not used")
 }
 
@@ -1849,6 +2543,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetCurrentParticipationIndicies(uin
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetPreviousParticipationIndicies(uint64) (*solid.ParticipationBitList, error) {
+	panic("not used")
+}
+
+func (g *getFinalizedExecutionHashForkGraph) HasBeaconStateOnDisk(common.Hash) bool {
 	panic("not used")
 }
 
@@ -1887,7 +2585,7 @@ func TestHasImportedDescendantAfterFollowsTheServedVariant(t *testing.T) {
 		return store, anchorRoot
 	}
 	serve := func(store *ForkChoiceStore, root common.Hash, status cltypes.PayloadStatus) {
-		store.selectedHead.Store(&ForkChoiceNode{Root: root, PayloadStatus: status})
+		store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: status}})
 	}
 
 	t.Run("served EMPTY, child on an available FULL", func(t *testing.T) {
@@ -1934,7 +2632,7 @@ func newViabilityTree(t testing.TB) *viabilityTree {
 	graph.blocks[justified.Root].Block.Slot = 32
 	graph.headers[justified.Root].Slot = 32
 	store.justifiedCheckpoint.Store(justified)
-	store.timeMs.Store(128 * store.beaconCfg.SecondsPerSlot * 1000)
+	store.setTimeWithSlotStartsRun(128 * store.beaconCfg.SecondsPerSlot * 1000)
 	store.checkpointStates.Store(justified, &checkpointState{
 		beaconConfig: store.beaconCfg, validatorSetSize: 1,
 		balances: []uint64{32}, actives: []byte{1}, slasheds: []byte{0},
@@ -1965,6 +2663,165 @@ func (v *viabilityTree) add(root, parent common.Hash, slot uint64, full, viable 
 	v.store.unrealizedJustifications.Store(root, source)
 }
 
+func TestGloasHeadFallsBackWhenJustifiedParentPayloadIsInvalid(t *testing.T) {
+	v := newViabilityTree(t)
+	store, root := v.store, v.justified.Root
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	parentRoot, parentHash := common.Hash{1}, common.Hash{11}
+	parent := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	parent.Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parentHash
+	v.graph.blocks[parentRoot] = parent
+	v.graph.headers[parentRoot] = parent.SignedBeaconBlockHeader().Header
+	justifiedBlock := v.graph.blocks[root].Block
+	justifiedBlock.ParentRoot = parentRoot
+	justifiedBlock.Body.SignedExecutionPayloadBid.Message.ParentBlockHash = parentHash
+	v.graph.headers[root] = v.graph.blocks[root].SignedBeaconBlockHeader().Header
+	v.add(common.Hash{2}, root, 65, true, true)
+	nodes, _, _ := store.getFilteredNodeTree(v.justified, store.Slot())
+	require.NotEmpty(t, nodes)
+
+	store.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+	nodes, _, _ = store.getFilteredNodeTree(v.justified, store.Slot())
+	require.Empty(t, nodes)
+	head, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+	require.True(t, store.IsHeadOptimistic())
+}
+
+func TestGloasHeadExcludesInvalidPreGloasBranch(t *testing.T) {
+	v := newViabilityTree(t)
+	f, justified := v.store, v.justified.Root
+	f.beaconCfg.GloasForkEpoch = 2
+	f.beaconCfg.InitializeForkSchedule()
+	f.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, f.beaconCfg)
+	f.optimisticStore = optimistic.NewOptimisticStore()
+	var err error
+	f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
+	require.NoError(t, err)
+	v.graph.noEnvelope = make(map[common.Hash]bool)
+	addBlock := func(root, parent common.Hash, slot uint64, payload *cltypes.Eth1Block) {
+		version := f.beaconCfg.GetCurrentStateVersion(f.computeEpochAtSlot(slot))
+		block := cltypes.NewSignedBeaconBlock(f.beaconCfg, version)
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		if version < clparams.GloasVersion {
+			block.Block.Body.ExecutionPayload.BlockHash = payload.BlockHash
+			block.Block.Body.ExecutionPayload.ParentHash = payload.ParentHash
+		} else {
+			bid := block.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, payload.ParentHash
+		}
+		v.graph.blocks[root] = block
+		v.graph.headers[root] = block.SignedBeaconBlockHeader().Header
+		v.graph.noEnvelope[root] = true
+		if root != justified {
+			f.updateChildren(v.graph.headers[parent].Slot, parent, root)
+			f.unrealizedJustifications.Store(root, v.justified)
+		}
+	}
+	latestValid := common.Hash{10}
+	parentRoot, childRoot := common.Hash{2}, common.Hash{3}
+	parent := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: latestValid}
+	child := &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: parent.BlockHash}
+	addBlock(justified, common.Hash{}, 32, &cltypes.Eth1Block{BlockHash: latestValid})
+	addBlock(parentRoot, justified, 63, parent)
+	addBlock(childRoot, parentRoot, 65, child)
+	f.trackOptimisticPayloadLocked(parentRoot, parent, payloadInBeaconBlock)
+	f.setLatestMessage(0, LatestMessage{Slot: 65, Root: childRoot})
+	ancestor := ForkChoiceNode{Root: justified, PayloadStatus: cltypes.PayloadStatusPending}
+	requireEmptyHead := func(root common.Hash, wantOptimistic bool) {
+		t.Helper()
+		head, _, err := f.GetHeadNode()
+		require.NoError(t, err)
+		require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+		require.Equal(t, wantOptimistic, f.IsHeadOptimistic())
+	}
+	requireEmptyHead(childRoot, true)
+	require.EqualValues(t, 32, f.gloasWeightTree.GetAttestationScore(ancestor))
+
+	f.RecordGloasPayloadResult(childRoot, child, execution_client.PayloadStatusInvalidated,
+		&execution_client.InvalidPayloadError{LatestValidHash: latestValid})
+	require.True(t, f.IsBlockInvalid(parentRoot))
+	require.True(t, readOptimismDuringImport(t, f, f.IsHeadOptimistic), "the last published EMPTY head builds on the invalid parent")
+	requireEmptyHead(justified, true)
+	optimistic, matched := f.SelectedHeadOptimism(justified)
+	require.True(t, matched)
+	require.True(t, optimistic, "Gloas fork choice fell back to a pre-Gloas checkpoint")
+	require.Zero(t, f.gloasWeightTree.GetAttestationScore(ancestor), "votes below the invalid block cannot count for its ancestors")
+
+	// A skipped fork slot can leave a pre-Gloas block as the first Gloas checkpoint.
+	checkpoint := solid.Checkpoint{Epoch: 2, Root: parentRoot}
+	f.unrealizedJustifications.Store(childRoot, checkpoint)
+	nodes, _, fallbackOptimistic := f.getFilteredNodeTree(checkpoint, f.Slot())
+	require.Empty(t, nodes)
+	require.True(t, fallbackOptimistic)
+
+	f.unrealizedJustifications.Store(childRoot, solid.Checkpoint{})
+	nodes, _, fallbackOptimistic = f.getFilteredNodeTree(v.justified, f.Slot())
+	require.Empty(t, nodes)
+	require.False(t, fallbackOptimistic, "the invalid branch also fails the checkpoint rules")
+
+	// The parent becomes a candidate when every child is cut off and its own checkpoint agrees.
+	f.unrealizedJustifications.Store(justified, v.justified)
+	f.invalidateCachedHead()
+	requireEmptyHead(justified, false)
+
+	sibling := common.Hash{4}
+	addBlock(sibling, justified, 66, &cltypes.Eth1Block{BlockHash: common.Hash{13}, ParentHash: latestValid})
+	f.invalidateCachedHead()
+	requireEmptyHead(sibling, false)
+}
+
+func TestGloasFallbackOptimismRequiresInvalidatingAViableBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		childViable    bool
+		invalidate     bool
+		rejectEnvelope bool
+		wantOptimistic bool
+	}{
+		{name: "checkpoint rules alone"},
+		{name: "invalidated branch also fails checkpoint rules", invalidate: true},
+		{name: "invalidation cuts off the last viable child", childViable: true, invalidate: true, wantOptimistic: true},
+		{name: "rejected envelope with an invalid execution hash", childViable: true, invalidate: true, rejectEnvelope: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newViabilityTree(t)
+			f, root := v.store, v.justified.Root
+			f.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, f.beaconCfg)
+			var err error
+			f.eth2Roots, err = lru.New[common.Hash, common.Hash](16)
+			require.NoError(t, err)
+			bid := v.graph.blocks[root].Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash = common.Hash{11}
+			bid.ParentBlockHash = common.Hash{10}
+			f.unrealizedJustifications.Store(root, solid.Checkpoint{})
+			v.add(common.Hash{2}, root, 65, true, tc.childViable)
+			nodes, _, _ := f.getFilteredNodeTree(v.justified, f.Slot())
+			require.Equal(t, tc.childViable, len(nodes) > 0)
+			payload := &cltypes.Eth1Block{BlockHash: bid.BlockHash, ParentHash: bid.ParentBlockHash}
+			if tc.invalidate {
+				f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, nil)
+			}
+			if tc.rejectEnvelope {
+				f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusInvalidated, execution_client.ErrInvalidEnvelope)
+			}
+			require.Equal(t, tc.wantOptimistic, f.IsHeadOptimistic())
+			head, _, err := f.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+
+			healthyChild := common.Hash{3}
+			v.add(healthyChild, root, 66, false, true)
+			f.invalidateCachedHead()
+			head, _, err = f.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, healthyChild, head.Root)
+			require.False(t, f.IsHeadOptimistic())
+		})
+	}
+}
+
 // A descendant on a branch get_head filters out for its justification does not make the head
 // lag; the same descendant with a viable justification does. The served head H/EMPTY at slot 64
 // has a viable FULL child at slot 65 and an EMPTY child at slot 98.
@@ -1988,8 +2845,52 @@ func TestHasImportedDescendantAfterSkipsNonViableBranches(t *testing.T) {
 			filtered := store.getFilteredBlockTree(v.justified.Root, v.justified, store.Slot())
 			require.Contains(t, filtered, fullChild)
 			require.Equal(t, tc.viable, filtered[emptyChild] != nil)
-			store.selectedHead.Store(&ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
+			store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}})
 			require.Equal(t, tc.lagging, store.HasImportedDescendantAfter(headRoot, 64+store.beaconCfg.SlotsPerEpoch))
+		})
+	}
+}
+
+func TestHasImportedDescendantAfterSkipsRejectedEnvelopeBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		full          bool
+		rejectSibling bool
+		wantLag       bool
+	}{
+		{name: "rejected FULL branch", full: true},
+		{name: "EMPTY branch", wantLag: true},
+		{name: "valid sibling FULL branch", full: true, rejectSibling: true, wantLag: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newViabilityTree(t)
+			headRoot, childRoot, descendantRoot := common.Hash{0xbb}, common.Hash{0xcc}, common.Hash{0xdd}
+			v.add(headRoot, v.justified.Root, 64, true, true)
+			v.add(childRoot, headRoot, 65, tc.full, true)
+			v.add(descendantRoot, childRoot, 98, true, true)
+			rejectedRoot := headRoot
+			if tc.rejectSibling {
+				rejectedRoot = common.Hash{0xee}
+				v.add(rejectedRoot, v.justified.Root, 64, true, true)
+				siblingBid := v.graph.blocks[rejectedRoot].Block.Body.GetSignedExecutionPayloadBid().Message
+				siblingBid.BlockHash = v.graph.blocks[headRoot].Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash
+			}
+			v.store.setLatestMessage(0, LatestMessage{Slot: 100, Root: descendantRoot})
+			toleranceSlot := uint64(64) + v.store.beaconCfg.SlotsPerEpoch
+			require.True(t, v.store.HasImportedDescendantAfter(headRoot, toleranceSlot))
+
+			v.store.RejectEnvelope(rejectedRoot)
+
+			require.True(t, v.store.IsEnvelopeRejected(rejectedRoot))
+			require.False(t, v.store.IsBlockInvalid(rejectedRoot))
+			head, _, err := v.store.GetHeadNode()
+			require.NoError(t, err)
+			if tc.wantLag {
+				require.Equal(t, descendantRoot, head.Root)
+			} else {
+				require.Equal(t, ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, head)
+			}
+			require.Equal(t, tc.wantLag, v.store.HasImportedDescendantAfter(headRoot, toleranceSlot))
 		})
 	}
 }
@@ -2016,7 +2917,7 @@ func TestHasImportedDescendantAfterSkipsABlockViableOnlyThroughAnInvalidatedPayl
 			if tc.invalid {
 				v.graph.invalid = map[common.Hash]bool{c: true}
 			}
-			v.store.selectedHead.Store(&ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty})
+			v.store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: headRoot, PayloadStatus: cltypes.PayloadStatusEmpty}})
 
 			require.Equal(t, tc.lagging, v.store.HasImportedDescendantAfter(headRoot, 64+v.store.beaconCfg.SlotsPerEpoch))
 		})
@@ -2051,7 +2952,7 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	require.True(t, ok)
 	anchorBlock.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{0xe1}
 	require.Equal(t, cltypes.PayloadStatusEmpty, store.getParentPayloadStatus(child.Block))
-	store.selectedHead.Store(&ForkChoiceNode{Root: anchorRoot, PayloadStatus: cltypes.PayloadStatusFull})
+	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: anchorRoot, PayloadStatus: cltypes.PayloadStatusFull}})
 	require.False(t, store.HasImportedDescendantAfter(anchorRoot, 0))
 
 	store.MarkPayloadStatus(anchorRoot, common.Hash{0xe1}, execution_client.PayloadStatusInvalidated)
@@ -2059,11 +2960,107 @@ func TestHasImportedDescendantAfterCountsBothVariantsAfterAPayloadDecisionChange
 	require.True(t, store.HasImportedDescendantAfter(anchorRoot, 0), "the FULL head is ruled out, so its EMPTY child counts")
 }
 
+// API requests must be able to read the published head while block import holds the store lock.
+func readOptimismDuringImport(t *testing.T, store *ForkChoiceStore, read func() bool) bool {
+	t.Helper()
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	result := make(chan bool, 1)
+	go func() { result <- read() }()
+	select {
+	case optimistic := <-result:
+		return optimistic
+	case <-time.After(lockScopeTimeout):
+		t.Fatal("reading head optimism waited for block import")
+		return false
+	}
+}
+
+func TestGloasHeadOptimisticBeforeFirstPublication(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	require.True(t, readOptimismDuringImport(t, store, store.IsHeadOptimistic))
+	root := store.JustifiedCheckpoint().Root
+	require.False(t, readOptimismDuringImport(t, store, func() bool {
+		_, ok := store.SelectedHeadOptimism(root)
+		return ok
+	}))
+}
+
+func TestPreGloasHeadOptimismUsesSyncedHead(t *testing.T) {
+	store, _ := newHeadSnapshotTestStore()
+	store.beaconCfg.GloasForkEpoch = store.beaconCfg.FarFutureEpoch
+	store.beaconCfg.InitializeForkSchedule()
+	store.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, store.beaconCfg)
+	store.optimisticStore = optimistic.NewOptimisticStore()
+	store.syncedDataManager = synced_data.NewSyncedDataManager(store.beaconCfg, true)
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.FuluVersion)
+	block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.NoError(t, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(state.New(store.beaconCfg), root))
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(root, block.Block))
+	require.True(t, store.IsHeadOptimistic())
+	optimistic, ok := store.SelectedHeadOptimism(root)
+	require.True(t, ok)
+	require.True(t, optimistic)
+	store.optimisticStore.ValidateChain(root)
+	require.False(t, store.IsHeadOptimistic())
+	optimistic, ok = store.SelectedHeadOptimism(root)
+	require.True(t, ok)
+	require.False(t, optimistic)
+}
+
+func TestHeadOptimismAfterParentPayloadValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status execution_client.PayloadStatus
+	}{
+		{"VALID", execution_client.PayloadStatusValidated},
+		{"INVALID", execution_client.PayloadStatusInvalidated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, parentRoot, child := prepareEmbeddedPtcVoteBlock(t, 0, nil, nil, false, nil)
+			graph := store.forkGraph.(*embeddedPtcVoteForkGraph)
+			parent := &cltypes.Eth1Block{BlockHash: common.Hash{10}}
+			payload := &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: parent.BlockHash}
+			graph.blocks[parentRoot].Block.Body.SignedExecutionPayloadBid.Message.BlockHash = parent.BlockHash
+			bid := child.Block.Body.SignedExecutionPayloadBid.Message
+			bid.BlockHash, bid.ParentBlockHash = payload.BlockHash, parent.BlockHash
+			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusNotValidated, nil)
+			require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+			root, err := child.Block.HashSSZ()
+			require.NoError(t, err)
+			graph.envelopes[root] = true
+			store.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+			require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(graph.postState, root))
+
+			head, _, err := store.GetHeadNode()
+			require.NoError(t, err)
+			require.Equal(t, ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}, head)
+			require.True(t, store.IsHeadOptimistic())
+
+			store.RecordGloasPayloadResult(parentRoot, parent, execution_client.PayloadStatusValidated, nil)
+			require.False(t, store.IsRootOptimistic(root))
+			require.True(t, readOptimismDuringImport(t, store, store.IsHeadOptimistic), "the FULL head's own payload still has no VALID verdict")
+			require.True(t, readOptimismDuringImport(t, store, func() bool {
+				optimistic, ok := store.SelectedHeadOptimism(root)
+				return ok && optimistic
+			}), "the debug response must use the published FULL head while import holds the lock")
+			store.RecordGloasPayloadResult(root, payload, tc.status, nil)
+			require.Equal(t, tc.status == execution_client.PayloadStatusInvalidated, readOptimismDuringImport(t, store, store.IsHeadOptimistic), "an invalidated FULL head cannot be reported as verified")
+			require.False(t, store.IsHeadOptimistic(), "fork choice now selects a node with a validated execution head")
+		})
+	}
+}
+
 func TestGetHeadPublishesTheSelectedNode(t *testing.T) {
 	store, _, _ := runEmbeddedPtcVoteBlock(t, clparams.MaxPtcSize, []uint64{42}, []int{0}, false, nil)
 	head, _, err := store.GetHeadNode()
 	require.NoError(t, err)
-	require.Equal(t, &head, store.selectedHead.Load())
+	require.Equal(t, head, store.selectedHead.Load().ForkChoiceNode)
+	_, matches := store.SelectedHeadOptimism(common.Hash{0xff})
+	require.False(t, matches, "another root cannot use the published variant")
 }
 
 // The case behind the stuck head: a child imported on the FULL variant of a parent whose payload
@@ -2101,4 +3098,160 @@ func TestHasImportedDescendantAfterIsFalseForTheSelectedHead(t *testing.T) {
 			require.False(t, store.HasImportedDescendantAfter(head.Root, 0))
 		})
 	}
+}
+
+func newPreGloasStore(t *testing.T) *ForkChoiceStore {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	anchor := state.New(&cfg)
+	anchor.SetVersion(clparams.DenebVersion)
+	require.NoError(t, anchor.SetSlot(64))
+	anchor.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{Slot: 64})
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	store, err := NewForkChoiceStore(nil, anchor, nil, pool.NewOperationsPool(&cfg), graph, nil, nil, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	return store
+}
+
+func TestIsPayloadProcessedHashAndForkGraphVerdicts(t *testing.T) {
+	const (
+		validated   = execution_client.PayloadStatusValidated
+		invalidated = execution_client.PayloadStatusInvalidated
+		notValid    = execution_client.PayloadStatusNotValidated
+	)
+	root, sibling, hash := common.Hash{0xa1}, common.Hash{0xa2}, common.Hash{0xa3}
+	for _, test := range []struct {
+		name    string
+		own     execution_client.PayloadStatus
+		sibling execution_client.PayloadStatus
+		evicted bool
+		want    bool
+	}{
+		{"own validated", validated, 0, false, true},
+		{"own invalidated", invalidated, 0, false, true},
+		{"own not validated", notValid, 0, false, false},
+		{"not validated, sibling validated", notValid, validated, false, true},
+		{"not validated, sibling invalidated", notValid, invalidated, false, true},
+		{"own validated, evicted", validated, 0, true, true},
+		{"own invalidated, evicted", invalidated, 0, true, true},
+		{"own not validated, evicted", notValid, 0, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			store := newPreGloasStore(t)
+			store.MarkPayloadStatus(root, hash, test.own)
+			if test.sibling != 0 {
+				store.MarkPayloadStatus(sibling, hash, test.sibling)
+			}
+			if test.evicted {
+				store.executionPayloadStatus.Purge()
+				store.payloadStatusByRoot.Purge()
+			}
+			require.Equal(t, test.want, store.IsPayloadProcessed(root))
+		})
+	}
+}
+
+func TestSharedValidVerdictSurvivesEth2RootsEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	parent, sibling, hash := common.Hash{0xc1}, common.Hash{0xc2}, common.Hash{0xc3}
+	store.MarkPayloadStatus(parent, hash, execution_client.PayloadStatusNotValidated)
+	for i := range checkpointsPerCache - 1 {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	store.MarkPayloadStatus(sibling, hash, execution_client.PayloadStatusValidated)
+	_, mapped := store.eth2Roots.Peek(parent)
+	require.False(t, mapped)
+
+	require.True(t, store.IsPayloadProcessed(parent))
+}
+
+func TestIsPayloadProcessedByRootInvalidatedHash(t *testing.T) {
+	store := newPreGloasStore(t)
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.DenebVersion)
+	block.Block.Slot = 10
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	_, status, err := store.forkGraph.AddChainSegment(block, true)
+	require.NoError(t, err)
+	require.Equal(t, fork_graph.BelowAnchor, status)
+
+	hash := common.Hash{0xb3}
+	store.MarkPayloadStatus(root, hash, execution_client.PayloadStatusNotValidated)
+	store.MarkPayloadStatus(common.Hash{0xb2}, hash, execution_client.PayloadStatusInvalidated)
+	store.executionPayloadStatus.Purge()
+	store.payloadStatusByRoot.Purge()
+
+	require.True(t, store.IsPayloadProcessed(root))
+}
+
+func TestSharedValidVerdictSurvivesStatusEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	parent, sibling, hash := common.Hash{0xc1}, common.Hash{0xc2}, common.Hash{0xc3}
+	store.MarkPayloadStatus(parent, hash, execution_client.PayloadStatusNotValidated)
+	store.MarkPayloadStatus(sibling, hash, execution_client.PayloadStatusValidated)
+	for i := range checkpointsPerCache {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	_, statusKept := store.executionPayloadStatus.Peek(hash)
+	require.False(t, statusKept)
+
+	require.True(t, store.IsPayloadProcessed(parent))
+}
+
+func TestStatusLookupsKeepHeadExecutionHash(t *testing.T) {
+	store := newPreGloasStore(t)
+	root := func(i int) common.Hash { return common.Hash{0xa0, byte(i), byte(i >> 8)} }
+	hash := func(i int) common.Hash { return common.Hash{0xb0, byte(i), byte(i >> 8)} }
+	// Forward sync records only the execution hash of a block.
+	for i := 1; i <= checkpointsPerCache; i++ {
+		store.eth2Roots.Add(root(i), hash(i))
+	}
+	head := checkpointsPerCache
+	// The gossip check of the head's child asks for the payload status of each ancestor.
+	for i := head; i >= 1; i-- {
+		_, seen := store.GetRecentExecutionPayloadStatusByRoot(root(i))
+		require.False(t, seen)
+	}
+	store.MarkPayloadStatus(root(head+1), hash(head+1), execution_client.PayloadStatusValidated)
+
+	require.Equal(t, hash(head), store.GetEth1Hash(root(head)))
+}
+
+type retainedBlockGraph struct {
+	fork_graph.ForkGraph
+	root  common.Hash
+	block *cltypes.SignedBeaconBlock
+}
+
+func (g retainedBlockGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	if root == g.root {
+		return g.block, true
+	}
+	return g.ForkGraph.GetBlock(root)
+}
+
+func TestInvalidatedHashCoversForwardSyncedBlockAfterEth2RootsEviction(t *testing.T) {
+	store := newPreGloasStore(t)
+	hash := common.Hash{0xb3}
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.DenebVersion)
+	block.Block.Slot = 70
+	block.Block.Body.ExecutionPayload.BlockHash = hash
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	store.forkGraph = retainedBlockGraph{ForkGraph: store.forkGraph, root: root, block: block}
+	// Forward sync records only the execution hash of a block.
+	store.eth2Roots.Add(root, hash)
+	store.MarkPayloadStatus(common.Hash{0xb2}, hash, execution_client.PayloadStatusInvalidated)
+	for i := range checkpointsPerCache {
+		store.MarkPayloadStatus(common.Hash{0xd0, byte(i), byte(i >> 8)}, common.Hash{0xe0, byte(i), byte(i >> 8)}, execution_client.PayloadStatusNotValidated)
+	}
+	_, mapped := store.eth2Roots.Peek(root)
+	require.False(t, mapped)
+
+	status, seen := store.GetRecentExecutionPayloadStatusByRoot(root)
+	require.True(t, seen)
+	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
 }

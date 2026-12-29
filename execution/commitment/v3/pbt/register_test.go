@@ -17,7 +17,6 @@
 package pbt
 
 import (
-	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,29 +24,20 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
-func TestInitializeTrieAndUpdatesBinUsesRows(t *testing.T) {
-	trie, updates, err := commitment.InitializeTrieAndUpdates(commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie})
-	require.NoError(t, err)
+func TestCommitmentTrie(t *testing.T) {
+	trie, updates := NewCommitmentTrie(t.TempDir(), commitment.DefaultTrieConfig())
 	defer updates.Close()
 	defer trie.Release()
 
-	require.IsType(t, &registeredTrie{}, trie)
+	bin, ok := trie.(*CommitmentTrie)
+	require.True(t, ok)
+	require.Implements(t, (*commitment.StatefulTrie)(nil), trie)
 	require.Equal(t, commitment.VariantBinPatriciaTrie, trie.Variant())
-	_, ok := trie.(interface {
-		ProcessPBinFeed(context.Context, *commitment.PBinFeed, func(*commitment.CommitProgress)) ([]byte, error)
-	})
-	require.True(t, ok)
-}
-
-func TestRegisteredTrieStateUsesRowFormat(t *testing.T) {
-	trie, updates, err := commitment.InitializeTrieAndUpdates(commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie})
+	require.Equal(t, commitment.ModeDirect, updates.Mode())
+	bin.ResetContext(newTrieTestContext())
+	_, err := bin.ProcessPBinFeed(t.Context(), &commitment.PBinFeed{}, nil)
 	require.NoError(t, err)
-	defer updates.Close()
-	defer trie.Release()
-
-	stateful, ok := trie.(commitment.StatefulTrie)
-	require.True(t, ok)
-	state, err := stateful.EncodeCurrentState(nil)
+	state, err := bin.EncodeCurrentState(nil)
 	require.NoError(t, err)
 	require.Equal(t, byte(commitment.PBinStateMarker), state[0])
 	require.Equal(t, byte(commitment.PBinRowStateFormat), state[1])
@@ -60,16 +50,4 @@ func TestRowStateFormatRejectsLegacyFormats(t *testing.T) {
 		require.Error(t, err, "legacy flags %d must be rejected", format)
 	}
 	require.Error(t, commitment.PBinValidateRowStateFormat([]byte{commitment.PBinStateMarker, 0x10}))
-}
-
-func TestInitializeTrieAndUpdatesBinReturnsRegistrationError(t *testing.T) {
-	previous := commitment.NewCommitmentBinTrie
-	t.Cleanup(func() { commitment.NewCommitmentBinTrie = previous })
-	commitment.NewCommitmentBinTrie = nil
-
-	var err error
-	require.NotPanics(t, func() {
-		_, _, err = commitment.InitializeTrieAndUpdates(commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie})
-	})
-	require.EqualError(t, err, "commitment: binary trie selected without importing execution/commitment/v3/pbt")
 }

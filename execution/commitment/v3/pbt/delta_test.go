@@ -23,6 +23,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 )
 
@@ -60,14 +61,8 @@ func TestTrieDeltasRestoreRoundStartRecords(t *testing.T) {
 	require.NoError(t, err)
 	deltas := trie.TakeDeltas()
 	require.NotEmpty(t, deltas)
-	for _, delta := range deltas {
-		require.Equal(t, start[string(delta.Key)], delta.Prev)
-	}
 	assertPersistedTrie(t, ctx, []Op{{Key: keyA, Value: testTrieValue(3)}})
-	for _, delta := range slices.Backward(deltas) {
-		require.NoError(t, ctx.PutBranch(delta.Key, delta.Prev, delta.Data))
-	}
-	require.Equal(t, start, ctx.records)
+	requireDeltaRollback(t, ctx, start, deltas)
 }
 
 func TestTrieRootFormChangeKeepsRoundStartPreviousRecord(t *testing.T) {
@@ -82,8 +77,16 @@ func TestTrieRootFormChangeKeepsRoundStartPreviousRecord(t *testing.T) {
 	rewrite := testTrieValue(2)
 	_, err := trie.Process([]Op{{Key: key, Value: rewrite}, {Key: storage, Value: testTrieValue(3)}})
 	require.NoError(t, err)
-	deltas := trie.TakeDeltas()
+	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
+}
+
+func requireDeltaRollback(t *testing.T, ctx *trieTestContext, start map[string][]byte, deltas []commitment.BranchDelta) {
+	t.Helper()
+	seen := make(map[string]struct{}, len(deltas))
 	for _, delta := range deltas {
+		_, duplicate := seen[string(delta.Key)]
+		require.False(t, duplicate, "duplicate delta %x", delta.Key)
+		seen[string(delta.Key)] = struct{}{}
 		require.Equal(t, start[string(delta.Key)], delta.Prev, "delta %x", delta.Key)
 	}
 	for _, delta := range slices.Backward(deltas) {

@@ -17,6 +17,7 @@
 package caplincli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -30,8 +31,7 @@ import (
 	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/utils"
-	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/datadir"
 )
 
@@ -62,7 +62,9 @@ type CaplinCliCfg struct {
 	AllowedOrigins            []string `json:"allowed_origins"`
 	AllowCredentials          bool     `json:"allow_credentials"`
 	PreserveGraffiti          bool     `json:"preserve_graffiti"`
+	EnableFastConfirmation    bool     `json:"enable_fast_confirmation"`
 	DisablePayloadPreparation bool     `json:"disable_payload_preparation"`
+	AcceptAttesterSlashings   bool     `json:"accept_attester_slashings"`
 	SubscribeAllTopics        bool     `json:"subscribe_all_topics"`
 
 	Dirs datadir.Dirs
@@ -90,7 +92,9 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.BeaconAddr = fmt.Sprintf("%s:%d", ctx.String(caplinflags.BeaconApiAddr.Name), ctx.Uint(caplinflags.BeaconApiPort.Name))
 	cfg.AllowCredentials = ctx.Bool(utils.BeaconApiAllowCredentialsFlag.Name)
 	cfg.PreserveGraffiti = ctx.Bool(utils.BeaconApiPreserveGraffitiFlag.Name)
+	cfg.EnableFastConfirmation = ctx.Bool(utils.EnableFastConfirmationFlag.Name)
 	cfg.DisablePayloadPreparation = ctx.Bool(utils.CaplinPayloadPreparationDisableFlag.Name)
+	cfg.AcceptAttesterSlashings = ctx.Bool(utils.CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.AllowedMethods = ctx.StringSlice(utils.BeaconApiAllowMethodsFlag.Name)
 	cfg.AllowedOrigins = ctx.StringSlice(utils.BeaconApiAllowOriginsFlag.Name)
 	cfg.BeaconProtocol = "tcp"
@@ -102,12 +106,9 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.EngineAPIAddr = ctx.String(caplinflags.EngineApiHostFlag.Name)
 	cfg.EngineAPIPort = int(ctx.Uint(caplinflags.EngineApiPortFlag.Name))
 	if cfg.RunEngineAPI {
-		secret, err := ObtainJwtSecret(ctx)
+		cfg.JwtSecret, err = ObtainJwtSecret(ctx)
 		if err != nil {
-			log.Error("Failed to obtain jwt secret", "err", err)
-			cfg.RunEngineAPI = false
-		} else {
-			cfg.JwtSecret = secret
+			return nil, fmt.Errorf("--%s: %w", caplinflags.JwtSecret.Name, err)
 		}
 	}
 
@@ -138,10 +139,9 @@ func ObtainJwtSecret(ctx *cli.Command) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	jwtSecret := common.FromHex(strings.TrimSpace(string(data)))
-	if len(jwtSecret) == 32 {
-		return jwtSecret, nil
+	jwtSecret := make([]byte, 32)
+	if err := hexutil.UnmarshalFixedUnprefixedText("JWT secret", bytes.TrimSpace(data), jwtSecret); err != nil {
+		return nil, fmt.Errorf("invalid JWT secret at %s: %w", path, err)
 	}
-
-	return nil, fmt.Errorf("invalid JWT secret at %s, invalid size", path)
+	return jwtSecret, nil
 }

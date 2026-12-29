@@ -18,25 +18,24 @@ package state
 
 import (
 	"bytes"
-	"sort"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 )
 
 func pbinRebuildBatches(ops []pbt.Op, tmpDir string, maxOps, maxBytes int) ([][]pbt.Op, error) {
 	var batches [][]pbt.Op
-	err := pbinForEachRebuildOpStream(tmpDir, maxOps, maxBytes, func(batch []pbt.Op, _ []uint64, _ [][]byte, _ bool) error {
-		batches = append(batches, append([]pbt.Op(nil), batch...))
+	err := pbinForEachLeafBatch(tmpDir, maxOps, maxBytes, func(batch []pbt.Op, _ []uint64, _ [][]byte, _ bool) error {
+		batches = append(batches, slices.Clone(batch))
 		return nil
-	}, func(emit func(pbt.Op, uint64) error) error {
+	}, func(emit func(PBinLeaf) error) error {
 		for i := range ops {
-			if err := emit(ops[i], 0); err != nil {
+			if err := emit(PBinLeaf{Key: ops[i].Key, Value: ops[i].Value[:], Stamp: uint64(i)}); err != nil {
 				return err
 			}
 		}
@@ -46,24 +45,9 @@ func pbinRebuildBatches(ops []pbt.Op, tmpDir string, maxOps, maxBytes int) ([][]
 }
 
 func pbinSortedOps(ops []pbt.Op) []pbt.Op {
-	sorted := append([]pbt.Op(nil), ops...)
-	sort.Slice(sorted, func(i, j int) bool {
-		return bytes.Compare(batchOperationKey(sorted[i]), batchOperationKey(sorted[j])) < 0
-	})
+	sorted := slices.Clone(ops)
+	slices.SortFunc(sorted, func(a, b pbt.Op) int { return bytes.Compare(a.Key, b.Key) })
 	return sorted
-}
-
-func TestPBinRebuildBatchCopiesContainersOnly(t *testing.T) {
-	key := []byte{1, 2, 3}
-	ops := []pbt.Op{{Key: key}}
-	clonedOps := clonePBinOps(ops)
-	require.NotSame(t, &ops[0], &clonedOps[0])
-	require.Same(t, &key[0], &clonedOps[0].Key[0])
-
-	keys := [][]byte{key}
-	clonedKeys := clonePBinKeys(keys)
-	require.NotSame(t, &keys[0], &clonedKeys[0])
-	require.Same(t, &key[0], &clonedKeys[0][0])
 }
 
 func TestPBinRebuildBatchesRejectUnorderedStream(t *testing.T) {
@@ -109,49 +93,6 @@ func TestPBinRebuildBatchesFollowTreeKeyOrder(t *testing.T) {
 		}
 	}
 	require.Equal(t, len(ops), seen)
-}
-
-func TestPBinRebuildBatchesKeepMergeGroupsAcrossPartitions(t *testing.T) {
-	var ops []pbt.Op
-	emitter := pbt.NewRebuildFeedOpEmitter()
-	for i := range 64 {
-		account := commitment.PBinFeedAccount{Address: bytes.Repeat([]byte{byte(i + 1)}, 20), Exists: true, Nonce: uint64(i + 1)}
-		require.NoError(t, emitter.EmitAccount(account, func(op pbt.Op) error {
-			ops = append(ops, op)
-			return nil
-		}))
-	}
-	ops = pbinSortedOps(ops)
-	groups := make(map[string]int)
-	partitions := make(map[pbinPartition]struct{})
-	for _, op := range ops {
-		if group := pbt.MergeGroupKey(op); len(group) != 0 {
-			groups[string(group)]++
-			partitions[pbinPartitionOf(op.Key)] = struct{}{}
-		}
-	}
-	require.Len(t, groups, 64)
-	require.Greater(t, len(partitions), 8)
-	for _, maxOps := range []int{1, 3, 1000} {
-		batches, err := pbinRebuildBatches(ops, t.TempDir(), maxOps, 1<<20)
-		require.NoError(t, err)
-		batchOf := make(map[string]int)
-		count := 0
-		for index, batch := range batches {
-			for _, op := range batch {
-				count++
-				group := pbt.MergeGroupKey(op)
-				if len(group) == 0 {
-					continue
-				}
-				if first, ok := batchOf[string(group)]; ok {
-					require.Equal(t, first, index, "maxOps=%d: merge group %x split across batches", maxOps, group)
-				}
-				batchOf[string(group)] = index
-			}
-		}
-		require.Equal(t, len(ops), count, "maxOps=%d", maxOps)
-	}
 }
 
 func TestPBinRebuildBatchesEmpty(t *testing.T) {

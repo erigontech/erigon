@@ -22,22 +22,6 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-type FeedSlot struct {
-	Hash  [32]byte
-	Value []byte
-}
-
-type FeedAccount struct {
-	Hash   [32]byte
-	Update *Update
-	Slots  []FeedSlot
-}
-
-type Feed struct {
-	Accounts []FeedAccount
-	Keys     int
-}
-
 type PBinFeed struct {
 	Accounts []PBinFeedAccount
 }

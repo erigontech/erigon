@@ -26,7 +26,6 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -36,21 +35,10 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
-
-// MaxTxTTL - kv interface provide high-consistancy guaranties: Serializable Isolations Level https://en.wikipedia.org/wiki/Isolation_(database_systems)
-// But it comes with cost: DB will start grow if run too long read transactions (hours)
-// We decided limit TTL of transaction to `MaxTxTTL`
-//
-// It means you sill have `Serializable` if tx living < `MaxTxTTL`
-// You start have Read Committed Level if tx living > `MaxTxTTL`
-//
-// It's done by `renew` method: after `renew` call reader will see all changes committed after last `renew` call.
-//
-// Erigon has much Historical data - which is immutable: reading of historical data for hours still gives you consistent data.
-const MaxTxTTL = 60 * time.Second
 
 // KvServiceAPIVersion - use it to track changes in API
 // 1.1.0 - added pending transactions, add methods eth_getRawTransactionByHash, eth_retRawTransactionByBlockHashAndIndex, eth_retRawTransactionByBlockNumberAndIndex| Yes     |                                            |
@@ -67,16 +55,21 @@ const MaxTxTTL = 60 * time.Second
 // 7.2.0 - Add MaxPrunableStepsBacklog
 // 7.3.0 - Remove HasPrefix from the remote KV service
 // 7.3.1 - Include pinned history-file generations in transaction replies
-var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 3, Patch: 1}
+// 7.3.2 - Add IndexJoin
+// 7.4.0 - Include block slots and completeness in state-change notifications
+// 7.5.0 - kv.TxLookup is keyed by ^(blockNum/1000) + txnHash
+// 7.5.1 - Tx keeps one view until rollback, view_id and history_files_generation are only in the first reply
+var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 5, Patch: 1}
 
 type KvServer struct {
 	remoteproto.UnimplementedKVServer // must be embedded to have forward compatible implementations.
 
-	kv                 kv.TemporalRoDB
-	stateChangeStreams *StateChangePubSub
-	blockSnapshots     Snapshots
-	historySnapshots   Snapshots
-	ctx                context.Context
+	kv                   kv.TemporalRoDB
+	stateChangeStreams   *StateChangePubSub
+	stateChangesSnapshot func(context.Context) (*remoteproto.StateChangeBatch, error)
+	blockSnapshots       Snapshots
+	historySnapshots     Snapshots
+	ctx                  context.Context
 
 	// v3 fields
 	txIdGen    atomic.Uint64
@@ -135,51 +128,42 @@ func (s *KvServer) begin(ctx context.Context) (id uint64, err error) {
 	if s.trace {
 		s.logger.Info(fmt.Sprintf("[kv_server] begin %d %s\n", id, dbg.Stack()))
 	}
-	s.txsMapLock.Lock()
-	defer s.txsMapLock.Unlock()
 	tx, errBegin := s.kv.BeginTemporalRo(ctx) //nolint:gocritic // tx is stored in s.txs and rolled back by rollback(); defer would close it prematurely
 	if errBegin != nil {
 		return 0, errBegin
 	}
 	id = s.txIdGen.Add(1)
-	s.txs[id] = &threadSafeTx{TemporalTx: tx}
-	return id, nil
-}
-
-// renew - rollback and begin tx without changing it's `id`
-func (s *KvServer) renew(ctx context.Context, id uint64) (err error) {
-	if s.trace {
-		s.logger.Info(fmt.Sprintf("[kv_server] renew %d %s\n", id, dbg.Stack()[:2]))
-	}
 	s.txsMapLock.Lock()
 	defer s.txsMapLock.Unlock()
-	tx, ok := s.txs[id]
-	if ok {
-		tx.Lock()
-		defer tx.Unlock()
-		tx.Rollback()
-	}
-	newTx, errBegin := s.kv.BeginTemporalRo(ctx) //nolint:gocritic // tx is stored in s.txs and rolled back by rollback(); defer would close it prematurely
-	if errBegin != nil {
-		return fmt.Errorf("kvserver: %w", errBegin)
-	}
-	s.txs[id] = &threadSafeTx{TemporalTx: newTx}
-	return nil
+	s.txs[id] = &threadSafeTx{TemporalTx: tx}
+	return id, nil
 }
 
 func (s *KvServer) rollback(id uint64) {
 	if s.trace {
 		s.logger.Info(fmt.Sprintf("[kv_server] rollback %d %s\n", id, dbg.Stack()[:2]))
 	}
-	s.txsMapLock.Lock()
-	defer s.txsMapLock.Unlock()
-	tx, ok := s.txs[id]
+	tx, ok := s.takeTx(id)
 	if ok {
 		tx.Lock()
 		defer tx.Unlock()
 		tx.Rollback() //nolint
-		delete(s.txs, id)
 	}
+}
+
+func (s *KvServer) lookupTx(id uint64) (*threadSafeTx, bool) {
+	s.txsMapLock.RLock()
+	defer s.txsMapLock.RUnlock()
+	tx, ok := s.txs[id]
+	return tx, ok
+}
+
+func (s *KvServer) takeTx(id uint64) (*threadSafeTx, bool) {
+	s.txsMapLock.Lock()
+	defer s.txsMapLock.Unlock()
+	tx, ok := s.txs[id]
+	delete(s.txs, id)
+	return tx, ok
 }
 
 // with - provides exclusive access to `tx` object. Use it if you need open Cursor or run another method of `tx` object.
@@ -191,9 +175,7 @@ func (s *KvServer) rollback(id uint64) {
 //	client, portion of data it to client, then read next portion in another `with` call.
 //	It will allow cooperative access to `tx` object
 func (s *KvServer) with(id uint64, f func(kv.TemporalTx) error) error {
-	s.txsMapLock.RLock()
-	tx, ok := s.txs[id]
-	s.txsMapLock.RUnlock()
+	tx, ok := s.lookupTx(id)
 	if !ok {
 		return fmt.Errorf("txn %d already rollback", id)
 	}
@@ -214,56 +196,31 @@ func (s *KvServer) with(id uint64, f func(kv.TemporalTx) error) error {
 	return f(tx.TemporalTx)
 }
 
-type txViewStream struct {
-	remoteproto.KV_TxServer
-	viewID                 uint64
-	historyFilesGeneration *uint64
-}
-
-func (s *txViewStream) setView(tx kv.TemporalTx) {
-	s.viewID = tx.ViewID()
-	s.historyFilesGeneration = nil
-	if files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 }); ok {
-		s.historyFilesGeneration = new(files.HistoryFilesGeneration())
-	}
-}
-
-func (s *txViewStream) Send(pair *remoteproto.Pair) error {
-	pair.ViewId = s.viewID
-	pair.HistoryFilesGeneration = s.historyFilesGeneration
-	return s.KV_TxServer.Send(pair)
-}
-
 func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
-	viewStream := &txViewStream{KV_TxServer: stream}
-	stream = viewStream
 	id, errBegin := s.begin(stream.Context())
 	if errBegin != nil {
 		return fmt.Errorf("server-side error: %w", errBegin)
 	}
 	defer s.rollback(id)
 
+	opened := &remoteproto.Pair{TxId: id}
 	if err := s.with(id, func(tx kv.TemporalTx) error {
-		viewStream.setView(tx)
+		opened.ViewId = tx.ViewID()
+		if files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 }); ok {
+			opened.HistoryFilesGeneration = new(files.HistoryFilesGeneration())
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("kvserver: %w", err)
 	}
-	if err := stream.Send(&remoteproto.Pair{TxId: id}); err != nil {
+	if err := stream.Send(opened); err != nil {
 		return fmt.Errorf("server-side error: %w", err)
 	}
 
 	var CursorID uint32
-	type CursorInfo struct {
-		bucket string
-		c      kv.Cursor
-		k, v   []byte // fields to save current position of cursor - used when Tx reopen
-	}
-	cursors := map[uint32]*CursorInfo{}
+	cursors := map[uint32]kv.Cursor{}
 
-	txTicker := time.NewTicker(MaxTxTTL)
-	defer txTicker.Stop()
-
+	// TODO: protect against client - which doesn't send any requests
 	// send all items to client, if k==nil - still send it to client and break loop
 	for {
 		in, recvErr := stream.Recv()
@@ -274,61 +231,9 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			return fmt.Errorf("server-side error: %w", recvErr)
 		}
 
-		// TODO: protect against client - which doesn't send any requests
-		select {
-		default:
-		case <-txTicker.C:
-			for _, c := range cursors { // save positions of cursor, will restore after Tx reopening
-				k, v, err := c.c.Current()
-				if err != nil {
-					return fmt.Errorf("kvserver: %w", err)
-				}
-				c.k = bytes.Clone(k)
-				c.v = bytes.Clone(v)
-			}
-
-			if err := s.renew(stream.Context(), id); err != nil {
-				return err
-			}
-			if err := s.with(id, func(tx kv.TemporalTx) error {
-				viewStream.setView(tx)
-				for _, c := range cursors { // restore all cursors position
-					var err error
-					c.c, err = tx.Cursor(c.bucket) //nolint:gocritic
-					if err != nil {
-						return err
-					}
-					switch casted := c.c.(type) {
-					case kv.CursorDupSort:
-						v, err := casted.SeekBothRange(c.k, c.v)
-						if err != nil {
-							return fmt.Errorf("server-side error: %w", err)
-						}
-						if v == nil { // it may happen that key where we stopped disappeared after transaction reopen, then just move to next key
-							_, _, err = casted.Next()
-							if err != nil {
-								return fmt.Errorf("server-side error: %w", err)
-							}
-						}
-					case kv.Cursor:
-						if _, _, err := c.c.Seek(c.k); err != nil {
-							return fmt.Errorf("server-side error: %w", err)
-						}
-					}
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
-
-		var c kv.Cursor
-		if in.BucketName == "" {
-			cInfo, ok := cursors[in.Cursor]
-			if !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
-			c = cInfo.c
+		c, ok := cursors[in.Cursor]
+		if !ok && in.Op != remoteproto.Op_OPEN && in.Op != remoteproto.Op_OPEN_DUP_SORT {
+			return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
 		}
 		switch in.Op {
 		case remoteproto.Op_OPEN:
@@ -343,10 +248,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &CursorInfo{
-				bucket: in.BucketName,
-				c:      c,
-			}
+			cursors[CursorID] = c
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
@@ -363,20 +265,13 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &CursorInfo{
-				bucket: in.BucketName,
-				c:      c,
-			}
+			cursors[CursorID] = c
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
 			continue
 		case remoteproto.Op_CLOSE:
-			cInfo, ok := cursors[in.Cursor]
-			if !ok {
-				return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
-			}
-			cInfo.c.Close()
+			c.Close()
 			delete(cursors, in.Cursor)
 			if err := stream.Send(&remoteproto.Pair{}); err != nil {
 				return fmt.Errorf("server-side error: %w", err)
@@ -431,7 +326,6 @@ func handleOp(c kv.Cursor, stream remoteproto.KV_TxServer, in *remoteproto.Curso
 	if err != nil {
 		return err
 	}
-
 	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
 		return err
 	}
@@ -448,14 +342,45 @@ type SubscriptionReadyNotifier interface {
 }
 
 func (s *KvServer) StateChanges(_ *remoteproto.StateChangeRequest, server remoteproto.KV_StateChangesServer) error {
-	ch, remove := s.stateChangeStreams.Sub()
+	var ch chan stateChangeEvent
+	var remove func()
+	for {
+		if err := server.Context().Err(); err != nil {
+			return err
+		}
+		snapshotSequence := s.stateChangeStreams.Sequence()
+		var reset *remoteproto.StateChangeBatch
+		if s.stateChangesSnapshot != nil {
+			var err error
+			reset, err = s.stateChangesSnapshot(server.Context())
+			if err != nil {
+				return err
+			}
+		}
+		var retry bool
+		ch, remove, retry = s.stateChangeStreams.Sub(reset, snapshotSequence)
+		if !retry {
+			break
+		}
+	}
 	defer remove()
+	var lastSequence uint64
+	first := true
 	if n, ok := server.(SubscriptionReadyNotifier); ok {
 		n.NotifySubscribed()
 	}
 	for {
 		select {
-		case reply := <-ch:
+		case event := <-ch:
+			reply := event.batch
+			// A new subscription or a queue gap may leave earlier changes unseen.
+			// Batches are shared, so mark only this subscriber's response incomplete.
+			if !reply.StateChangesIncomplete && (first || event.sequence != lastSequence+1) {
+				reply = proto.Clone(reply).(*remoteproto.StateChangeBatch)
+				reply.StateChangesIncomplete = true
+			}
+			lastSequence = event.sequence
+			first = false
 			if err := server.Send(reply); err != nil {
 				return err
 			}
@@ -467,8 +392,17 @@ func (s *KvServer) StateChanges(_ *remoteproto.StateChangeRequest, server remote
 	}
 }
 
+// SetStateChangesSnapshot installs the committed-head reader before serving subscriptions.
+func (s *KvServer) SetStateChangesSnapshot(snapshot func(context.Context) (*remoteproto.StateChangeBatch, error)) {
+	s.stateChangesSnapshot = snapshot
+}
+
 func (s *KvServer) SendStateChanges(_ context.Context, sc *remoteproto.StateChangeBatch) {
 	s.stateChangeStreams.Pub(sc)
+}
+
+func (s *KvServer) HasStateChangeSubscribers() bool {
+	return s.stateChangeStreams.Len() > 0
 }
 
 func (s *KvServer) Snapshots(_ context.Context, _ *remoteproto.SnapshotsRequest) (reply *remoteproto.SnapshotsReply, err error) {
@@ -510,34 +444,83 @@ func (s *KvServer) Sequence(_ context.Context, req *remoteproto.SequenceReq) (re
 	return reply, nil
 }
 
+// Sequence numbers detect queue drops; block heights and state versions can repeat.
+type stateChangeEvent struct {
+	sequence uint64
+	batch    *remoteproto.StateChangeBatch
+}
+
 type StateChangePubSub struct {
-	chans map[uint]chan *remoteproto.StateChangeBatch
-	id    uint
-	mu    sync.RWMutex
+	chans    map[uint]chan stateChangeEvent
+	id       uint
+	sequence uint64
+	reset    stateChangeEvent
+	mu       sync.RWMutex
 }
 
 func newStateChangeStreams() *StateChangePubSub {
 	return &StateChangePubSub{}
 }
 
-func (s *StateChangePubSub) Sub() (ch chan *remoteproto.StateChangeBatch, remove func()) {
+func (s *StateChangePubSub) Sequence() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sequence
+}
+
+func (s *StateChangePubSub) Sub(reset *remoteproto.StateChangeBatch, snapshotSequence uint64) (ch chan stateChangeEvent, remove func(), retry bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	published := s.reset.batch
+	// Finality can change without advancing the state version. If a publication
+	// races a snapshot read at the same version, read a fresh committed snapshot
+	// before choosing the subscription reset.
+	if reset != nil && published != nil && published.StateVersionId == reset.StateVersionId && s.reset.sequence > snapshotSequence {
+		return nil, nil, true
+	}
 	if s.chans == nil {
-		s.chans = make(map[uint]chan *remoteproto.StateChangeBatch)
+		s.chans = make(map[uint]chan stateChangeEvent)
 	}
 	s.id++
 	id := s.id
-	ch = make(chan *remoteproto.StateChangeBatch, 8)
+	ch = make(chan stateChangeEvent, 8)
+	if published != nil && (reset == nil || published.StateVersionId > reset.StateVersionId) {
+		reset = published
+	}
+	if reset != nil {
+		ch <- stateChangeEvent{sequence: s.sequence, batch: reset}
+	}
 	s.chans[id] = ch
-	return ch, func() { s.remove(id) }
+	return ch, func() { s.remove(id) }, false
 }
 
 func (s *StateChangePubSub) Pub(reply *remoteproto.StateChangeBatch) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sequence++
+	if len(reply.ChangeBatch) > 0 {
+		head := reply.ChangeBatch[len(reply.ChangeBatch)-1]
+		// Retain only head metadata: replaying old deltas could restore orphaned
+		// transactions or overwrite state that has already been committed.
+		reset := &remoteproto.StateChangeBatch{
+			StateVersionId:         reply.StateVersionId,
+			StateChangesIncomplete: true,
+			PendingBlockBaseFee:    reply.PendingBlockBaseFee,
+			PendingBlobFeePerGas:   reply.PendingBlobFeePerGas,
+			BlockGasLimit:          reply.BlockGasLimit,
+			FinalizedBlock:         reply.FinalizedBlock,
+			ChangeBatch: []*remoteproto.StateChange{{
+				BlockHeight: head.BlockHeight,
+				BlockHash:   head.BlockHash,
+				BlockTime:   head.BlockTime,
+				SlotNumber:  head.SlotNumber,
+			}},
+		}
+		s.reset = stateChangeEvent{sequence: s.sequence, batch: reset}
+	}
+	event := stateChangeEvent{sequence: s.sequence, batch: reply}
 	for _, ch := range s.chans {
-		common.PrioritizedSend(ch, reply)
+		common.PrioritizedSend(ch, event)
 	}
 }
 
@@ -648,7 +631,11 @@ func (s *KvServer) IndexRange(_ context.Context, req *remoteproto.IndexRangeReq)
 			limit--
 
 			if len(reply.Timestamps) == int(req.PageSize) && it.HasNext() {
-				reply.NextPageToken, err = marshalPagination(&remoteproto.IndexPagination{NextTimeStamp: int64(v), Limit: int64(limit)})
+				next, err := it.Next()
+				if err != nil {
+					return err
+				}
+				reply.NextPageToken, err = marshalPagination(&remoteproto.IndexPagination{NextTimeStamp: int64(next), Limit: int64(limit)})
 				if err != nil {
 					return err
 				}
@@ -660,6 +647,82 @@ func (s *KvServer) IndexRange(_ context.Context, req *remoteproto.IndexRangeReq)
 		return nil, err
 	}
 	return reply, nil
+}
+
+func (s *KvServer) IndexJoin(ctx context.Context, req *remoteproto.IndexJoinReq) (*remoteproto.IndexRangeReply, error) {
+	q := kv.IndexQuery{Clauses: make([][]kv.IndexKey, len(req.Clauses)), FromTs: int(req.FromTs), ToTs: int(req.ToTs), Asc: order.By(req.OrderAscend)}
+	for i, clause := range req.Clauses {
+		q.Clauses[i] = make([]kv.IndexKey, len(clause.Keys))
+		for j, k := range clause.Keys {
+			ii, err := kv.String2InvertedIdx(k.Table)
+			if err != nil {
+				return nil, err
+			}
+			q.Clauses[i][j] = kv.IndexKey{Idx: ii, Key: k.K}
+		}
+	}
+	if req.PageToken != "" {
+		var pagination remoteproto.IndexPagination
+		if err := unmarshalPagination(req.PageToken, &pagination); err != nil {
+			return nil, err
+		}
+		q.FromTs = int(pagination.NextTimeStamp)
+	}
+	if req.PageSize <= 0 || req.PageSize > PageSizeLimit {
+		req.PageSize = PageSizeLimit
+	}
+
+	reply := &remoteproto.IndexRangeReply{}
+	if err := s.with(req.TxId, func(tx kv.TemporalTx) error {
+		it, err := kv.JoinIndexRanges(q, func(name kv.InvertedIdx, k []byte, fromTs, toTs int, asc order.By, limit int) (stream.U64, error) {
+			it, err := tx.IndexRange(name, k, fromTs, toTs, asc, limit)
+			return &ctxU64{U64: it, ctx: ctx}, err
+		})
+		if err != nil {
+			return err
+		}
+		defer it.Close()
+		for it.HasNext() {
+			v, err := it.Next()
+			if err != nil {
+				return err
+			}
+			if len(reply.Timestamps) == int(req.PageSize) {
+				reply.NextPageToken, err = marshalPagination(&remoteproto.IndexPagination{NextTimeStamp: int64(v)})
+				return err
+			}
+			reply.Timestamps = append(reply.Timestamps, v)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+// ctxU64 stops a stream once ctx is done: a join can scan far more entries than it returns.
+type ctxU64 struct {
+	stream.U64
+	ctx context.Context
+}
+
+func (it *ctxU64) Next() (uint64, error) {
+	if err := it.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return it.U64.Next()
+}
+
+func (it *ctxU64) CanSeek() bool {
+	s, ok := it.U64.(stream.Seeker[uint64])
+	return ok && s.CanSeek()
+}
+
+func (it *ctxU64) Seek(v uint64) error {
+	if err := it.ctx.Err(); err != nil {
+		return err
+	}
+	return it.U64.(stream.Seeker[uint64]).Seek(v)
 }
 
 func (s *KvServer) HistoryRange(_ context.Context, req *remoteproto.HistoryRangeReq) (*remoteproto.Pairs, error) {
@@ -728,7 +791,11 @@ func (s *KvServer) RangeAsOf(_ context.Context, req *remoteproto.RangeAsOfReq) (
 			limit--
 
 			if len(reply.Keys) == int(req.PageSize) && it.HasNext() {
-				reply.NextPageToken, err = marshalPagination(&remoteproto.PairsPagination{NextKey: k, Limit: int64(limit)})
+				nextK, _, err := it.Next()
+				if err != nil {
+					return err
+				}
+				reply.NextPageToken, err = marshalPagination(&remoteproto.PairsPagination{NextKey: nextK, Limit: int64(limit)})
 				if err != nil {
 					return err
 				}
@@ -743,42 +810,20 @@ func (s *KvServer) RangeAsOf(_ context.Context, req *remoteproto.RangeAsOfReq) (
 }
 
 func (s *KvServer) Range(_ context.Context, req *remoteproto.RangeReq) (*remoteproto.Pairs, error) {
-	from, limit := req.FromPrefix, int(req.Limit)
-	if req.PageToken != "" {
-		var pagination remoteproto.PairsPagination
-		if err := unmarshalPagination(req.PageToken, &pagination); err != nil {
-			return nil, err
-		}
-		from, limit = pagination.NextKey, int(pagination.Limit)
-	}
-	if req.PageSize <= 0 || req.PageSize > PageSizeLimit {
-		req.PageSize = PageSizeLimit
-	}
-
 	reply := &remoteproto.Pairs{}
 	if err := s.with(req.TxId, func(tx kv.TemporalTx) error {
-		it, err := tx.Range(req.Table, from, req.ToPrefix, order.FromBool(req.OrderAscend), limit)
+		it, err := tx.Range(req.Table, req.FromPrefix, req.ToPrefix, order.FromBool(req.OrderAscend), int(req.Limit))
 		if err != nil {
 			return err
 		}
+		defer it.Close()
 		for it.HasNext() {
 			k, v, err := it.Next()
 			if err != nil {
 				return err
 			}
-			reply.Keys = append(reply.Keys, k)
-			reply.Values = append(reply.Values, v)
-			limit--
-		}
-		if len(reply.Keys) == PageSizeLimit && it.HasNext() {
-			nextK, _, err := it.Next()
-			if err != nil {
-				return err
-			}
-			reply.NextPageToken, err = marshalPagination(&remoteproto.PairsPagination{NextKey: nextK, Limit: int64(limit)})
-			if err != nil {
-				return err
-			}
+			reply.Keys = append(reply.Keys, bytes.Clone(k))
+			reply.Values = append(reply.Values, bytes.Clone(v))
 		}
 		return nil
 	}); err != nil {

@@ -18,6 +18,8 @@ package txpool
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -36,6 +38,60 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+func BenchmarkCountContent(b *testing.B) {
+	for _, frames := range []int{0, 100, 10_000} {
+		b.Run(fmt.Sprintf("frames=%d", frames), func(b *testing.B) {
+			pool := &TxPool{
+				pending: NewPendingSubPool(PendingSubPool, frames),
+				baseFee: NewSubPool(BaseFeeSubPool, frames),
+				queued:  NewSubPool(QueuedSubPool, frames),
+				byHash:  make(map[string]*metaTxn, frames),
+				all:     &BySenderAndNonce{senderIDFrameTxn: make(map[uint64]*metaTxn, frames)},
+			}
+			for i := range frames {
+				mt := &metaTxn{}
+				pool.byHash[fmt.Sprint(i)] = mt
+				pool.all.senderIDFrameTxn[uint64(i)] = mt
+			}
+			pending, baseFee, queued := pool.CountContent()
+			require.Zero(b, pending+baseFee)
+			require.Equal(b, frames, queued)
+			b.ReportAllocs()
+			for b.Loop() {
+				pool.CountContent()
+			}
+		})
+	}
+}
+
+func BenchmarkRejectRemoteTxns(b *testing.B) {
+	for _, reason := range []string{"duplicate", "byte budget"} {
+		b.Run(reason, func(b *testing.B) {
+			pool := &TxPool{
+				unprocessedRemoteTxns:   &TxnSlots{},
+				unprocessedRemoteByHash: make(map[string]*TxnSlot),
+			}
+			var packet TxnSlots
+			sender := common.Address{1}
+			for i := range 256 {
+				txn := newTestTxnSlot(uint64(i), 0, 1, 2, 21_000)
+				txn.Rlp, txn.Size = make([]byte, 512), 512
+				binary.BigEndian.PutUint64(txn.IDHash[24:], uint64(i))
+				packet.Append(txn, sender[:], false)
+			}
+			pool.AddRemoteTxns(b.Context(), packet, nil, nil)
+			if reason == "byte budget" {
+				pool.unprocessedRemoteBytes = remoteTxnQueueByteLimit - 1
+				clear(pool.unprocessedRemoteByHash)
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				pool.AddRemoteTxns(b.Context(), packet, nil, nil)
+			}
+		})
+	}
+}
+
 func BenchmarkProcessRemoteTxns(b *testing.B) {
 	require := require.New(b)
 	ch := make(chan Announcements, 100)
@@ -45,9 +101,9 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	b.Cleanup(cancel)
 	cfg := txpoolcfg.DefaultConfig
 	sendersCache := kvcache.New(kvcache.DefaultCoherentConfig)
-	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New(), WithFeeCalculator(nil))
+	pool, err := New(ctx, ch, db, coreDB, cfg, sendersCache, chain.AllProtocolChanges, nil, nil, func() {}, nil, nil, log.New())
 	require.NoError(err)
-	require.NotEqual(pool, nil)
+	require.NotNil(pool)
 
 	// Start the transaction pool
 	err = pool.start(ctx)
@@ -116,4 +172,99 @@ func BenchmarkProcessRemoteTxns(b *testing.B) {
 	// Log final pool statistics after processing all transactions
 	pending, baseFee, queued := pool.CountContent()
 	b.Logf("Final pool stats - pending: %d, baseFee: %d, queued: %d", pending, baseFee, queued)
+}
+
+func BenchmarkOnNewBlockQueuedSenders(b *testing.B) {
+	b.Run("committed", func(b *testing.B) {
+		benchmarkOnNewBlockQueuedSenders(b, false)
+	})
+	b.Run("beforeCommit", func(b *testing.B) {
+		benchmarkOnNewBlockQueuedSenders(b, true)
+	})
+}
+
+func benchmarkOnNewBlockQueuedSenders(b *testing.B, beforeCommit bool) {
+	const senderCount = 10_000
+
+	ctx := b.Context()
+	_, pool, _, coreDB := newTestPool(b, chain.TestChainOsakaConfig)
+	senders, txns := queuedSenderFixture(senderCount)
+	initial := newBlockChangeForAccounts(common.Hash{1}, 0, senders...)
+	initial.PendingBlockBaseFee = 100
+	initial.BlockGasLimit = 60_000_000
+	require.NoError(b, pool.OnNewBlock(ctx, initial, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	reasons, err := pool.AddLocalTxns(ctx, txns)
+	require.NoError(b, err)
+	require.Len(b, reasons, senderCount)
+	for _, reason := range reasons {
+		require.Equal(b, txpoolcfg.Success, reason)
+	}
+	require.Equal(b, senderCount, pool.queued.Len())
+	block := newBlockChangeForAccounts(common.Hash{2}, 0, senders[:min(len(senders), 256)]...)
+	block.PendingBlockBaseFee = initial.PendingBlockBaseFee
+	block.BlockGasLimit = initial.BlockGasLimit
+	block.ChangeBatch[0].BlockHeight = 1
+	committedVersion := committedPoolTestVersion(b, ctx, coreDB)
+	if !beforeCommit {
+		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if beforeCommit {
+			block.StateVersionId = committedVersion + 1
+			block.ChangeBatch[0].BlockHeight++
+		}
+		require.NoError(b, pool.OnNewBlock(ctx, block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+		if beforeCommit {
+			b.StopTimer()
+			committedVersion = commitPoolTestStateVersion(b, ctx, coreDB)
+			b.StartTimer()
+		}
+	}
+}
+
+func BenchmarkNonceRetryPrepare(b *testing.B) {
+	for _, tc := range []struct {
+		name, fork      string
+		txnNonce        uint64
+		senderNonce     uint64
+		cached          bool
+		ordinarySenders uint8
+	}{
+		{name: "fresh_blob_cancun", fork: "Cancun"},
+		{name: "distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true},
+		{name: "eligible_cancun", fork: "Cancun", txnNonce: 1000, senderNonce: 1000, cached: true},
+		{name: "mixed_distant_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 1},
+		{name: "mixed_128_senders_cancun", fork: "Cancun", txnNonce: 1000, cached: true, ordinarySenders: 128},
+		{name: "fresh_blob_osaka", fork: "Osaka"},
+		{name: "distant_osaka", fork: "Osaka", txnNonce: 1000, cached: true},
+		{name: "eligible_osaka", fork: "Osaka", txnNonce: 1000, senderNonce: 1000, cached: true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			pool, slot := nonceRetryBlob(b, tc.fork, tc.txnNonce)
+			sender := common.Address{1}
+			var txns TxnSlots
+			txns.Append(slot, sender[:], false)
+			if tc.cached {
+				reasons, err := pool.AddLocalTxns(b.Context(), txns)
+				require.NoError(b, err)
+				require.Equal(b, []txpoolcfg.DiscardReason{txpoolcfg.NonceTooDistant}, reasons)
+			}
+			if tc.senderNonce != 0 {
+				nonceRetrySender(b, pool, tc.senderNonce)
+			}
+			for i := range tc.ordinarySenders {
+				ordinarySender := common.Address{i + 1}
+				txns.Append(newTestTxnSlot(0, 0, 300_000, 300_000, 100_000), ordinarySender[:], false)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				_, err := pool.prepareTxns(b.Context(), txns, nil)
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }

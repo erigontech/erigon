@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -31,15 +32,19 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	mdbx2 "github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/mvcc"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/estimate"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/datastruct/existence"
@@ -92,20 +97,23 @@ type Domain struct {
 	checker *DependencyIntegrityChecker
 
 	// Long-lived commitment-branch cache; non-nil only on the commitment domain.
-	branchCache *commitment.BranchCache
+	branchCache *branchcache.BranchCache
 	// Adaptive pin controller, co-located with branchCache so pin residency ages
 	// by block-access recency across all SharedDomains rather than per-SD.
-	adaptivePinController *commitment.AdaptivePinController
+	adaptivePinController *branchcache.AdaptivePinController
 
 	// _testBuildAccessorHook - test-only: called with the recsplit and decompressor
 	// before the build loop in buildHashMapAccessor.
 	_testBuildAccessorHook func(rs *recsplit.RecSplit, data *seg.Decompressor)
+
+	btBudget *btInMemBudget // set by AggOpts.BtIndexInMem, shared by the aggregator's domains
+	// DOMAIN_BT_MEM and DOMAIN_BT_MMAP as read at start, kept per domain so tests can clear them locally.
+	btForceInMem, btForceMmap []string
 }
 
 type domainVisible struct {
-	files  visibleFiles
-	name   kv.Domain
-	caches *sync.Pool
+	files visibleFiles
+	name  kv.Domain
 }
 
 func NewDomain(cfg statecfg.DomainCfg, stepSize, stepsInFrozenFile uint64, dirs datadir.Dirs, logger log.Logger) (*Domain, error) {
@@ -117,8 +125,10 @@ func NewDomain(cfg statecfg.DomainCfg, stepSize, stepsInFrozenFile uint64, dirs 
 	}
 
 	d := &Domain{
-		DomainCfg:  cfg,
-		dirtyFiles: newDirtyFiles(),
+		DomainCfg:    cfg,
+		dirtyFiles:   newDirtyFiles(),
+		btForceInMem: domainBtForceInMem,
+		btForceMmap:  domainBtForceMmap,
 	}
 
 	var err error
@@ -149,13 +159,13 @@ func (d *Domain) SetChecker(checker *DependencyIntegrityChecker) {
 // BranchCache returns the long-lived commitment-trie branch cache attached
 // to this domain. Non-nil only on the commitment domain. Lifetime is the
 // owning Aggregator's lifetime.
-func (d *Domain) BranchCache() *commitment.BranchCache {
+func (d *Domain) BranchCache() *branchcache.BranchCache {
 	return d.branchCache
 }
 
 // AdaptivePinController returns the aggregator-lifetime pin controller
 // co-located with BranchCache. Non-nil only on the commitment domain.
-func (d *Domain) AdaptivePinController() *commitment.AdaptivePinController {
+func (d *Domain) AdaptivePinController() *branchcache.AdaptivePinController {
 	return d.adaptivePinController
 }
 
@@ -214,10 +224,129 @@ func (d *Domain) kvBtAccessorNewFilePathIn(baseDir string, fromStep, toStep kv.S
 
 var (
 	domainExistenceForceInMem    = dbg.EnvStrings("DOMAIN_EXISTENCE_MEM", ",", nil)
+	domainExistenceMemFromStep   = kv.Step(dbg.EnvUint("DOMAIN_EXISTENCE_MEM_FROM_STEP", 0))
 	domainExistenceForceWillNeed = dbg.EnvStrings("DOMAIN_EXISTENCE_WILLNEED", ",", nil)
 	domainExistenceForceNormal   = dbg.EnvStrings("DOMAIN_EXISTENCE_NORMAL", ",", nil)
 	domainExistenceForceRandom   = dbg.EnvStrings("DOMAIN_EXISTENCE_RANDOM", ",", nil)
+
+	domainBtForceInMem = dbg.EnvStrings("DOMAIN_BT_MEM", ",", nil)
+	domainBtForceMmap  = dbg.EnvStrings("DOMAIN_BT_MMAP", ",", nil)
 )
+
+// btInMemMaxShare caps the .bt files read into memory at this fraction of the total memory.
+const btInMemMaxShare = 10
+
+// btInMemDefaultDomains are the domains whose .bt files the node reads into memory by default:
+// the state that block execution reads at the chain tip.
+var btInMemDefaultDomains = []string{kv.AccountsDomain.String(), kv.StorageDomain.String(), kv.CodeDomain.String()}
+
+// btInMemBudget counts the bytes of .bt files a node holds in memory, against a share of its memory.
+// One budget serves all domains of an aggregator, whose merges run together.
+type btInMemBudget struct {
+	limit int64
+
+	mu       sync.Mutex
+	resident int64                        // bytes of the open in-memory indexes it admitted
+	retiring int64                        // part of resident whose indexes a merge replaces; freed when they close
+	indexes  map[*btindex.BtIndex]*btSlot // admitted indexes still open
+}
+
+type btSlot struct {
+	size     int64
+	retiring bool
+}
+
+// newBtInMemBudget admits nothing below smallMemExistenceFilterTotal, where existence filters also leave the heap.
+func newBtInMemBudget(totalMemory uint64) *btInMemBudget {
+	if totalMemory < smallMemExistenceFilterTotal {
+		return &btInMemBudget{}
+	}
+	return &btInMemBudget{limit: int64(totalMemory / btInMemMaxShare)}
+}
+
+// reserve admits size more bytes, not counting indexes that merges replace. A reader can keep replaced indexes
+// open across several merges, so all resident bytes, replaced ones included, stay within twice the limit.
+func (b *btInMemBudget) reserve(size int64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.resident-b.retiring+size > b.limit || b.resident+size > 2*b.limit {
+		return false
+	}
+	b.resident += size
+	return true
+}
+
+// admit records an index opened with a reservation of size; closing it releases the reservation.
+func (b *btInMemBudget) admit(bt *btindex.BtIndex, size int64) {
+	b.mu.Lock()
+	if b.indexes == nil {
+		b.indexes = map[*btindex.BtIndex]*btSlot{}
+	}
+	b.indexes[bt] = &btSlot{size: size}
+	b.mu.Unlock()
+	bt.OnClose(func() { b.release(bt, size) })
+}
+
+// release frees a reservation; bt is nil when the open failed before admit.
+func (b *btInMemBudget) release(bt *btindex.BtIndex, size int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if slot, ok := b.indexes[bt]; ok {
+		if slot.retiring {
+			b.retiring -= slot.size
+		}
+		delete(b.indexes, bt)
+	}
+	b.resident -= size
+}
+
+// setRetiring marks the admitted indexes among bts as replaced by a merge, or unmarks them after a failed one.
+func (b *btInMemBudget) setRetiring(bts []*btindex.BtIndex, retiring bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, bt := range bts {
+		if slot, ok := b.indexes[bt]; ok && slot.retiring != retiring {
+			slot.retiring = retiring
+			if retiring {
+				b.retiring += slot.size
+			} else {
+				b.retiring -= slot.size
+			}
+		}
+	}
+}
+
+// openBtIndex reads a .bt file into memory instead of mapping it, so state reads at the chain tip do not wait for
+// index pages the page cache dropped, when DOMAIN_BT_MEM lists the domain, or for btInMemDefaultDomains while
+// the budget admits it. DOMAIN_BT_MMAP keeps a domain mapped and wins over both.
+func (d *Domain) openBtIndex(fPath string, r *seg.Reader) (*btindex.BtIndex, error) {
+	name := d.Name.String()
+	switch {
+	case slices.Contains(d.btForceMmap, name):
+	case slices.Contains(d.btForceInMem, name):
+		return btindex.OpenBtreeIndexInMem(fPath, r)
+	case d.btBudget != nil && slices.Contains(btInMemDefaultDomains, name):
+		st, err := os.Stat(fPath) // follows symlinks, like the open does
+		if err != nil || !d.btBudget.reserve(st.Size()) {
+			break
+		}
+		bt, err := btindex.OpenBtreeIndexInMem(fPath, r)
+		if err != nil {
+			d.btBudget.release(nil, st.Size())
+			return nil, err
+		}
+		d.btBudget.admit(bt, st.Size())
+		return bt, nil
+	}
+	return btindex.OpenBtreeIndexWithDecompressor(fPath, r)
+}
+
+func (d *Domain) buildBtIndex(btPath, kveiPath string, r *seg.Reader, salt uint32, ps *background.ProgressSet) (*btindex.BtIndex, error) {
+	if err := btindex.BuildBtreeIndexWithDecompressor(btPath, kveiPath, r, ps, d.dirs.Tmp, salt, d.logger, d.noFsync, d.Accessors); err != nil {
+		return nil, err
+	}
+	return d.openBtIndex(btPath, r)
+}
 
 func (d *Domain) existenceFilterMode() statecfg.ExistenceFilterMode {
 	name := d.Name.String()
@@ -231,8 +360,17 @@ func (d *Domain) existenceFilterMode() statecfg.ExistenceFilterMode {
 	case slices.Contains(domainExistenceForceRandom, name):
 		return statecfg.ExistenceFilterRandom
 	default:
-		return d.ExistenceFilter
+		return defaultExistenceFilterMode(d.ExistenceFilter, estimate.TotalMemory())
 	}
+}
+
+const smallMemExistenceFilterTotal = 20 << 30
+
+func defaultExistenceFilterMode(mode statecfg.ExistenceFilterMode, total uint64) statecfg.ExistenceFilterMode {
+	if mode == statecfg.ExistenceFilterInMem && total > 0 && total < smallMemExistenceFilterTotal {
+		return statecfg.ExistenceFilterRandom
+	}
+	return mode
 }
 
 func (d *Domain) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
@@ -244,6 +382,9 @@ func (d *Domain) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
 	switch mode {
 	case statecfg.ExistenceFilterInMem:
 		accessor.ForceExistenceFilterInRAM()
+		if d.Name == kv.CommitmentDomain { // the trie fold looks up every branch it reads in this index
+			accessor.ForceHashInRAM()
+		}
 	case statecfg.ExistenceFilterNormal:
 		accessor.ForceExistenceFilterNormal()
 	case statecfg.ExistenceFilterWillNeed:
@@ -254,12 +395,15 @@ func (d *Domain) openHashMapAccessor(fPath string) (*recsplit.Index, error) {
 	return accessor, nil
 }
 
-func (d *Domain) openExistenceFilter(fPath string) (*existence.Filter, error) {
-	filter, err := existence.OpenFilter(fPath, false)
+func (d *Domain) openExistenceFilter(fPath string, fromStep kv.Step) (*existence.Filter, error) {
+	filter, err := existence.OpenFilter(fPath)
 	if err != nil {
 		return nil, err
 	}
 	mode := d.existenceFilterMode()
+	if fromStep < domainExistenceMemFromStep && slices.Contains(domainExistenceForceInMem, d.Name.String()) {
+		mode = statecfg.ExistenceFilterRandom
+	}
 	switch mode {
 	case statecfg.ExistenceFilterInMem:
 		filter.ForceInMem()
@@ -309,18 +453,7 @@ func (d *Domain) maxStepInDBNoHistory(tx kv.Tx) (lstInDb kv.Step) {
 	if len(firstKey) == 0 {
 		return 0
 	}
-	if d.LargeValues {
-		stepBytes := firstKey[len(firstKey)-8:]
-		return kv.Step(^binary.BigEndian.Uint64(stepBytes))
-	}
-	firstVal, err := tx.GetOne(d.ValuesTable, firstKey)
-	if err != nil {
-		d.logger.Warn("[agg] Domain.maxStepInDBNoHistory", "firstKey", firstKey, "err", err)
-		return 0
-	}
-
-	stepBytes := firstVal[:8]
-	return kv.Step(^binary.BigEndian.Uint64(stepBytes))
+	return valsKeyStep(firstKey)
 }
 
 func (d *Domain) minStepInDB(tx kv.Tx) (lstInDb uint64) {
@@ -382,7 +515,7 @@ func (d *Domain) closeFilesAfterStep(lowerBound kv.Step) {
 	d.History.InvertedIndex.dirtyFiles.CloseIf(pred)
 }
 
-func (d *Domain) scanDirtyFiles(fileNames []string) (garbageFiles []*FilesItem) {
+func (d *Domain) scanDirtyFiles(fileNames []string) {
 	if d.FilenameBase == "" {
 		panic("assert: empty `filenameBase`")
 	}
@@ -392,7 +525,6 @@ func (d *Domain) scanDirtyFiles(fileNames []string) (garbageFiles []*FilesItem) 
 			d.dirtyFiles.Set(dirtyFile)
 		}
 	}
-	return garbageFiles
 }
 
 func (d *Domain) closeWhatNotInList(fNames []string) {
@@ -403,18 +535,22 @@ func (d *Domain) retireFilesNotInList(fNames []string) retiredFiles {
 	return retireFilesNotInList(mvcc.RetireReasonWasDeletedFromDisk, d.dirtyFiles, fNames, d.FilenameBase, d.logger)
 }
 
+// dependentsPresent reports whether a file's range has the dependent files it needs to be visible; nil: no dependency.
+func (d *Domain) dependentsPresent() func(startTxNum, endTxNum uint64) bool {
+	if d.checker == nil {
+		return nil
+	}
+	ue := FromDomain(d.Name)
+	return func(startTxNum, endTxNum uint64) bool {
+		return d.checker.CheckDependentPresent(ue, All, startTxNum, endTxNum)
+	}
+}
+
 // calcVisibleFiles is pure — it does not mutate d, d.History, or d.History.InvertedIndex.
 // Aggregator.recalcVisibleFiles uses it to assemble a cross-entity consistent
 // snapshot that is published via a single atomic store.
 func (d *Domain) calcVisibleFiles(toTxNum uint64) (*domainVisible, visibleFiles, *iiVisible) {
-	var checker func(startTxNum, endTxNum uint64) bool
-	if d.checker != nil {
-		ue := FromDomain(d.Name)
-		checker = func(startTxNum, endTxNum uint64) bool {
-			return d.checker.CheckDependentPresent(ue, All, startTxNum, endTxNum)
-		}
-	}
-	dv := newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, checker, false, toTxNum))
+	dv := newDomainVisible(d.Name, calcVisibleFiles(d.dirtyFiles, d.Accessors, d.dependentsPresent(), false, toTxNum))
 	hv, hiv := d.History.calcVisibleFiles(toTxNum)
 	return dv, hv, hiv
 }
@@ -484,7 +620,6 @@ func (dt *DomainRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *Domain
 	w := &DomainBufferedWriter{
 		discard:   discard,
 		valsTable: dt.d.ValuesTable,
-		largeVals: dt.d.LargeValues,
 		name:      dt.d.Name,
 		h:         dt.ht.newWriter(db, tmpdir, discardHistory),
 	}
@@ -498,12 +633,9 @@ type DomainBufferedWriter struct {
 	discard bool
 
 	valsTable string
-	largeVals bool
 
-	stepBytes [8]byte // current inverted step representation
-	aux       []byte  // auxilary buffer for key1 + key2
-	aux2      []byte  // auxilary buffer for step + val
-	diff      *kv.DomainDiff
+	aux  []byte // auxilary buffer for step + val and step + key
+	diff *kv.DomainDiff
 
 	h *historyBufferedWriter
 }
@@ -518,6 +650,14 @@ func (w *DomainBufferedWriter) Close() {
 	}
 }
 
+func (w *DomainBufferedWriter) detach() *DomainBufferedWriter {
+	detached := *w
+	detached.h = w.h.detach()
+	detached.aux = nil
+	w.values = nil
+	return &detached
+}
+
 func (w *DomainBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if w.discard {
 		return nil
@@ -525,34 +665,24 @@ func (w *DomainBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if err := w.h.Flush(ctx, tx); err != nil {
 		return err
 	}
+	return w.flushValues(ctx, tx)
+}
+
+func (w *DomainBufferedWriter) flushValues(ctx context.Context, tx kv.RwTx) error {
 	if w.values == nil {
 		w.Close()
 		return nil
 	}
 
-	if w.largeVals {
-		if err := w.values.Load(tx, w.valsTable, loadFunc, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
-			return err
-		}
-		w.Close()
-		return nil
-	}
-
-	valuesCursor, err := tx.RwCursorDupSort(w.valsTable)
+	valuesCursor, err := tx.RwCursor(w.valsTable)
 	if err != nil {
 		return err
 	}
 	defer valuesCursor.Close()
-	if err := w.values.Load(tx, w.valsTable, func(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) error {
-		foundVal, err := valuesCursor.SeekBothRange(k, v[:8])
-		if err != nil {
-			return err
-		}
-		if len(foundVal) == 0 || !bytes.Equal(foundVal[:8], v[:8]) {
-			return valuesCursor.Put(k, v)
-		}
-		return valuesCursor.PutCurrent(k, v) // DeleteCurrent+Put
-	}, etl.TransformArgs{Quit: ctx.Done(), EmptyVals: true}); err != nil {
+	if err := w.values.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
+		w.aux = append(append(w.aux[:0], v[:8]...), k...)
+		return valuesCursor.Put(w.aux, v[8:])
+	}, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
 	w.Close()
@@ -571,46 +701,46 @@ func (w *DomainBufferedWriter) addValue(k, value []byte, step kv.Step) error {
 	if w.discard {
 		return nil
 	}
-	binary.BigEndian.PutUint64(w.stepBytes[:], ^uint64(step))
+	w.aux = append(binary.BigEndian.AppendUint64(w.aux[:0], ^uint64(step)), value...)
+	return w.valsCollector().Collect(k, w.aux)
+}
 
-	if w.largeVals {
-		kl := len(k)
-		w.aux = append(append(w.aux[:0], k...), w.stepBytes[:]...)
-		fullkey := w.aux[:kl+8]
-		if asserts {
-			seeStep := kv.Step(^binary.BigEndian.Uint64(w.stepBytes[:]))
-			if step != seeStep {
-				panic(fmt.Sprintf("assert: %d != %d", step, ^binary.BigEndian.Uint64(w.stepBytes[:])))
-			}
+// valsKey is the key of a domain values table: ^step + key. One step is one
+// contiguous key range and the newest step comes first, so a flush touches only
+// the pages of its own step and prune drops the tail of the table.
+func valsKey(buf, key []byte, step kv.Step) []byte {
+	return append(binary.BigEndian.AppendUint64(buf[:0], ^uint64(step)), key...)
+}
+
+func valsKeyStep(k []byte) kv.Step { return kv.Step(^binary.BigEndian.Uint64(k)) }
+
+// seekVals finds the newest row of key with a step in [minStep, maxStep].
+func seekVals(c kv.Cursor, buf, key []byte, minStep, maxStep kv.Step) (v []byte, step kv.Step, found bool, err error) {
+	for step = maxStep; ; {
+		k, v, err := c.Seek(valsKey(buf, key, step))
+		if err != nil {
+			return nil, 0, false, err
 		}
-
-		if err := w.valsCollector().Collect(fullkey, value); err != nil {
-			return err
+		if k == nil || valsKeyStep(k) < minStep {
+			return nil, 0, false, nil
 		}
-		return nil
-	}
-
-	w.aux2 = append(append(w.aux2[:0], w.stepBytes[:]...), value...)
-
-	if asserts {
-		seeStep := kv.Step(^binary.BigEndian.Uint64(w.stepBytes[:]))
-		if step != seeStep {
-			panic(fmt.Sprintf("assert: %d != %d", step, ^binary.BigEndian.Uint64(w.stepBytes[:])))
+		if rowStep := valsKeyStep(k); rowStep < step {
+			step = rowStep // nothing in the requested step: look up the key in this older one
+			continue
 		}
+		if bytes.Equal(k[8:], key) {
+			return v, step, true, nil
+		}
+		if step <= minStep {
+			return nil, 0, false, nil
+		}
+		step--
 	}
-
-	//defer func() {
-	//	fmt.Printf("addValue     [%p;tx=%d] '%x' -> '%x'\n", w, w.h.ii.txNum, fullkey, value)
-	//}()
-
-	if err := w.valsCollector().Collect(k, w.aux2); err != nil {
-		return err
-	}
-	return nil
 }
 
 // DomainRoTx allows accesing the same domain from multiple go-routines
 type DomainRoTx struct {
+	probe    *mmap.Probe // set only while PrefetchLatest plans its page batches
 	files    visibleFiles
 	visible  *domainVisible
 	name     kv.Domain
@@ -626,10 +756,10 @@ type DomainRoTx struct {
 
 	lookupFullKey []byte // scratch buffer for lookupByShortenedKey
 
-	valsC      kv.Cursor
-	valCViewID uint64 // to make sure that valsC reading from the same view with given kv.Tx
-
-	getFromFileCache *DomainGetFromFileCache
+	valsC       kv.Cursor
+	valsMaxStep kv.Step // newest step in DB; known only for a read-only tx, where it can't change
+	valsKeyBuf  []byte
+	valCViewID  uint64 // to make sure that valsC reading from the same view with given kv.Tx
 }
 
 func domainReadMetric(name kv.Domain, level int) metrics.Summary {
@@ -640,12 +770,14 @@ func domainReadMetric(name kv.Domain, level int) metrics.Summary {
 }
 
 func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint64) (v []byte, ok bool, offset uint64, err error) {
-	if dbg.KVReadLevelledMetrics {
+	if dbg.KVFileReadSummaries {
 		defer domainReadMetric(dt.name, i).ObserveDuration(time.Now())
 	}
 
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
-		_, v, offset, ok, err = dt.statelessBtree(i).Get(filekey, buf, dt.reusableReader(i))
+		g := dt.reusableReader(i)
+		g.SetProbe(dt.probe)
+		_, v, offset, ok, err = dt.statelessBtree(i).Get(filekey, buf, g)
 		if err != nil || !ok {
 			return nil, false, 0, err
 		}
@@ -657,11 +789,12 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 		if reader.Empty() {
 			return nil, false, 0, nil
 		}
-		offset, ok := reader.TwoLayerLookupByHash(hi, lo)
+		offset, ok := reader.TwoLayerLookupByHashProbe(hi, lo, dt.probe)
 		if !ok {
 			return nil, false, 0, nil
 		}
 		g := dt.reusableReader(i)
+		g.SetProbe(dt.probe)
 		g.Reset(offset)
 
 		if g.MatchCmp(filekey) != 0 { // MPH false-positives protection
@@ -674,7 +807,7 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 }
 
 func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uint64) (size int, ok bool, err error) {
-	if dbg.KVReadLevelledMetrics {
+	if dbg.KVFileReadSummaries {
 		defer domainReadMetric(dt.name, i).ObserveDuration(time.Now())
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
@@ -697,21 +830,6 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 		return g.PeekSize(), true, nil
 	}
 	return 0, false, errors.New("no index defined")
-}
-
-// beginForTests recomputes visible files from dirtyFiles directly instead of
-// using Aggregator's published snapshot. Unsafe to mix with an Aggregator,
-// because it can observe an unsynchronized/torn view of dirtyFiles across
-// entities. Production code goes through Aggregator.BeginFilesRo.
-func (d *Domain) beginForTests() *DomainRoTx {
-	dv, hv, iv := d.calcVisibleFiles(d.dirtyFilesEndTxNumMinimax())
-	return d.beginFilesRo(dv, hv, iv)
-}
-
-func (d *Domain) beginFilesRo(dv *domainVisible, hf visibleFiles, hiv *iiVisible) *DomainRoTx {
-	dt := &DomainRoTx{}
-	d.initFilesRo(dt, &HistoryRoTx{}, &InvertedIndexRoTx{}, dv, hf, hiv)
-	return dt
 }
 
 // initFilesRo builds into caller-provided storage, letting Aggregator.BeginFilesRo back a
@@ -747,55 +865,29 @@ func (c Collation) Close() {
 	c.HistoryCollation.Close()
 }
 
-func (d *Domain) dumpStepRangeOnDisk(ctx context.Context, stepFrom, stepTo kv.Step, batch *TemporalMemBatch, vt valueTransformer) error {
-	return d.dumpStepRangeToPath(ctx, stepFrom, stepTo, batch, vt, "", true)
-}
-
-// dumpStepRangeToPath writes the [stepFrom, stepTo) range of this domain to disk.
-//
-//   - dstDir: empty means d.dirs.SnapDomain (the live snapshots dir); a non-empty value redirects
-//     the .kv plus all its accessor outputs (.bt/.kvi/.kvei) to that directory instead.
-//   - integrate: when true, the new dirty files are integrated into the aggregator view via
-//     d.integrateDirtyFiles. When false, the on-disk files are produced but the aggregator's
-//     view of the snapshots dir is untouched (used by offline tools that build into a staging
-//     directory). The in-memory static handles are closed in the !integrate case so they do
-//     not leak; the files themselves remain on disk in dstDir.
-func (d *Domain) dumpStepRangeToPath(ctx context.Context, stepFrom, stepTo kv.Step, batch *TemporalMemBatch, vt valueTransformer, dstDir string, integrate bool) error {
+// dumpStepRangeToPath builds the [stepFrom, stepTo) file from the domain writer.
+// Once the build starts, it closes the writer on return.
+// An empty dstDir uses the live snapshots directory. The caller must publish
+// the returned files through the aggregator or close their handles.
+func (d *Domain) dumpStepRangeToPath(ctx context.Context, stepFrom, stepTo kv.Step, writer *DomainBufferedWriter, dstDir string) (StaticFiles, error) {
 	if !d.Enabled || stepFrom == stepTo {
-		return nil
+		return StaticFiles{}, nil
 	}
-	wal := batch.domainWriters[d.Name]
-
 	if stepFrom > stepTo {
 		panic(fmt.Errorf("assert: stepFrom=%d > stepTo=%d", stepFrom, stepTo))
 	}
 
-	coll, err := d.collateETL(ctx, stepFrom, stepTo, wal.valsCollector(), vt, dstDir)
-	defer wal.Close()
+	defer writer.Close()
+	coll, err := d.collateETL(ctx, stepFrom, stepTo, writer.valsCollector(), dstDir)
 	if err != nil {
-		return err
+		return StaticFiles{}, err
 	}
-
-	ps := background.NewProgressSet()
-	static, err := d.buildFileRange(ctx, stepFrom, stepTo, coll, ps, dstDir, nil)
-	wal.Close() // munmap ETL temp files after buildFileRange consumed the zero-copy data
-	if err != nil {
-		return err
-	}
-
-	if integrate {
-		d.integrateDirtyFiles(static, uint64(stepFrom)*d.stepSize, uint64(stepTo)*d.stepSize)
-		return nil
-	}
-	// Files remain on disk in dstDir; close in-memory handles so they don't leak.
-	static.CleanupOnError()
-	return nil
+	return d.buildFileRange(ctx, stepFrom, stepTo, coll, background.NewProgressSet(), dstDir)
 }
 
-// [stepFrom; stepTo)
-// In contrast to collate function collateETL puts contents of wal into file.
-// dstDir overrides the output directory; empty means d.dirs.SnapDomain.
-func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *etl.Collector, vt valueTransformer, dstDir string) (coll Collation, err error) {
+// collateETL writes the domain writer's buffered values for [stepFrom, stepTo).
+// An empty dstDir uses the domain snapshot directory.
+func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *etl.Collector, dstDir string) (coll Collation, err error) {
 	if !d.Enabled {
 		return Collation{}, err
 	}
@@ -822,44 +914,15 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	}
 	comp := seg.NewWriter(coll.valuesComp, compress)
 
-	var fromTxNum, endTxNum uint64 = 0, uint64(stepTo) * d.stepSize
-	if stepFrom > 0 {
-		fromTxNum = uint64(stepFrom-1) * d.stepSize
-	}
-
 	var lastK, lastV []byte
 	var hasLast bool
 	write := func(k, v []byte) error {
-		if d.LargeValues {
-			bareKey := k[:len(k)-8]
-			val := v
-			if vt != nil {
-				val, err = vt(v, fromTxNum, endTxNum)
-				if err != nil {
-					return fmt.Errorf("vt: %w", err)
-				}
-			}
-			if _, err = comp.Write(bareKey); err != nil {
-				return fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, bareKey, err)
-			}
-			if _, err = comp.Write(val); err != nil {
-				return fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, bareKey, val, err)
-			}
-		} else {
-			if vt != nil {
-				v, err = vt(v[8:], fromTxNum, endTxNum)
-				if err != nil {
-					return fmt.Errorf("vt: %w", err)
-				}
-			} else {
-				v = v[8:]
-			}
-			if _, err = comp.Write(k); err != nil {
-				return fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
-			}
-			if _, err = comp.Write(v); err != nil {
-				return fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k, v, err)
-			}
+		v = v[8:] // step
+		if _, err := comp.Write(k); err != nil {
+			return fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
+		}
+		if _, err := comp.Write(v); err != nil {
+			return fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k, v, err)
 		}
 		return nil
 	}
@@ -876,7 +939,7 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 		err = write(lastK, lastV)
 	}
 	if err != nil {
-		return Collation{}, err
+		return coll, err
 	}
 
 	closeCollation = false
@@ -885,18 +948,9 @@ func (d *Domain) collateETL(ctx context.Context, stepFrom, stepTo kv.Step, wal *
 	return coll, nil
 }
 
-// collate gathers domain changes over the specified step, using read-only transaction,
-// and returns compressors, elias fano, and bitmaps
-// [txFrom; txTo)
+// collate gathers domain changes for [txFrom, txTo) into a Collation.
 func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64, roTx kv.Tx) (coll Collation, err error) {
-	return d.collateWithValues(ctx, step, txFrom, txTo, roTx, nil)
-}
-
-func (d *Domain) collateWithValues(ctx context.Context, step kv.Step, txFrom, txTo uint64, roTx kv.Tx, values *seg.Compressor) (coll Collation, err error) {
 	if !d.Enabled {
-		if values != nil {
-			values.Close()
-		}
 		return Collation{}, nil
 	}
 
@@ -914,9 +968,6 @@ func (d *Domain) collateWithValues(ctx context.Context, step kv.Step, txFrom, tx
 
 	coll.HistoryCollation, err = d.History.collate(ctx, step, txFrom, txTo, roTx)
 	if err != nil {
-		if values != nil {
-			values.Close()
-		}
 		return Collation{}, err
 	}
 
@@ -928,78 +979,31 @@ func (d *Domain) collateWithValues(ctx context.Context, step kv.Step, txFrom, tx
 	}()
 
 	coll.valuesPath = d.kvNewFilePath(step, step+1)
-	if values != nil {
-		coll.valuesComp = values
-		closeCollation = false
-		coll.valuesCount = coll.valuesComp.Count() / 2
-		mxCollationSize.SetUint64(uint64(coll.valuesCount))
-		return coll, nil
-	}
 	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", coll.valuesPath, d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
-		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
+		return coll, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
 	// Don't use `d.compress` config in collate. Because collat+build must be very-very fast (to keep db small).
 	// Compress files only in `merge` which ok to be slow.
 	comp := seg.NewWriter(coll.valuesComp, seg.CompressNone)
 
-	stepVal := ^uint64(step)
-
-	if d.LargeValues {
-		valsCursor, err := roTx.Cursor(d.ValuesTable)
+	valsCursor, err := roTx.Cursor(d.ValuesTable)
+	if err != nil {
+		return coll, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+	}
+	defer valsCursor.Close()
+	for k, v, err := valsCursor.Seek(valsKey(nil, nil, step)); k != nil; k, v, err = valsCursor.Next() {
 		if err != nil {
-			return Collation{}, fmt.Errorf("create %s values cursor: %w", d.FilenameBase, err)
+			return coll, err
 		}
-		defer valsCursor.Close()
-		for k, v, err := valsCursor.First(); k != nil; k, v, err = valsCursor.Next() {
-			if err != nil {
-				return coll, err
-			}
-			if binary.BigEndian.Uint64(k[len(k)-8:]) != stepVal {
-				continue
-			}
-			bareKey := k[:len(k)-8]
-			if _, err = comp.Write(bareKey); err != nil {
-				return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, bareKey, err)
-			}
-			if _, err = comp.Write(v); err != nil {
-				return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, bareKey, v, err)
-			}
+		if valsKeyStep(k) != step {
+			break
 		}
-	} else {
-		keysCursor, err := roTx.CursorDupSort(d.ValuesTable)
-		if err != nil {
-			return Collation{}, fmt.Errorf("create %s keys cursorDupsort: %w", d.FilenameBase, err)
+		if _, err = comp.Write(k[8:]); err != nil {
+			return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k[8:], err)
 		}
-		defer keysCursor.Close()
-		valsCursor, err := roTx.CursorDupSort(d.ValuesTable)
-		if err != nil {
-			return Collation{}, fmt.Errorf("create %s values cursorDupsort: %w", d.FilenameBase, err)
-		}
-		defer valsCursor.Close()
-		stepPrefix := make([]byte, 8)
-		binary.BigEndian.PutUint64(stepPrefix, stepVal)
-		for k, v, err := keysCursor.First(); k != nil; k, v, err = keysCursor.NextNoDup() {
-			if err != nil {
-				return coll, err
-			}
-			if binary.BigEndian.Uint64(v[:8]) < stepVal {
-				if v, err = valsCursor.SeekBothRange(k, stepPrefix); err != nil {
-					return coll, err
-				}
-				if v == nil {
-					continue
-				}
-			}
-			if binary.BigEndian.Uint64(v[:8]) != stepVal {
-				continue
-			}
-			if _, err = comp.Write(k); err != nil {
-				return coll, fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
-			}
-			if _, err = comp.Write(v[8:]); err != nil {
-				return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k, v[8:], err)
-			}
+		if _, err = comp.Write(v); err != nil {
+			return coll, fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k[8:], v, err)
 		}
 	}
 
@@ -1007,94 +1011,6 @@ func (d *Domain) collateWithValues(ctx context.Context, step kv.Step, txFrom, tx
 	coll.valuesCount = coll.valuesComp.Count() / 2
 	mxCollationSize.SetUint64(uint64(coll.valuesCount))
 	return coll, nil
-}
-
-func (d *Domain) collateValuesBatch(ctx context.Context, stepFrom, stepTo kv.Step, roTx kv.Tx) (comps []*seg.Compressor, err error) {
-	if !d.Enabled || d.LargeValues || stepTo <= stepFrom {
-		return nil, nil
-	}
-	defer func() {
-		if err != nil {
-			for _, comp := range comps {
-				comp.Close()
-			}
-			comps = nil
-		}
-	}()
-	writers := make([]*seg.Writer, 0, int(stepTo-stepFrom))
-	for step := stepFrom; step < stepTo; step++ {
-		comp, err := seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", d.kvNewFilePath(step, step+1), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger)
-		if err != nil {
-			return comps, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
-		}
-		comps = append(comps, comp)
-		writers = append(writers, seg.NewWriter(comp, seg.CompressNone))
-	}
-	keysCursor, err := roTx.CursorDupSort(d.ValuesTable)
-	if err != nil {
-		return comps, fmt.Errorf("create %s keys cursorDupsort: %w", d.FilenameBase, err)
-	}
-	defer keysCursor.Close()
-	valsCursor, err := roTx.CursorDupSort(d.ValuesTable)
-	if err != nil {
-		return comps, fmt.Errorf("create %s values cursorDupsort: %w", d.FilenameBase, err)
-	}
-	defer valsCursor.Close()
-	newest, oldest := ^uint64(stepTo-1), ^uint64(stepFrom)
-	newestPrefix := make([]byte, 8)
-	binary.BigEndian.PutUint64(newestPrefix, newest)
-	write := func(k, v []byte) error {
-		w := writers[^binary.BigEndian.Uint64(v[:8])-uint64(stepFrom)]
-		if _, err := w.Write(k); err != nil {
-			return fmt.Errorf("add %s values key [%x]: %w", d.FilenameBase, k, err)
-		}
-		if _, err := w.Write(v[8:]); err != nil {
-			return fmt.Errorf("add %s values [%x]=>[%x]: %w", d.FilenameBase, k, v[8:], err)
-		}
-		return nil
-	}
-	for k, v, err := keysCursor.First(); k != nil; k, v, err = keysCursor.NextNoDup() {
-		if err != nil {
-			return comps, err
-		}
-		stepVal := binary.BigEndian.Uint64(v[:8])
-		if stepVal > oldest {
-			continue
-		}
-		dups, err := keysCursor.CountDuplicates()
-		if err != nil {
-			return comps, err
-		}
-		if dups == 1 {
-			if stepVal >= newest {
-				if err := write(k, v); err != nil {
-					return comps, err
-				}
-			}
-			continue
-		}
-		if v, err = valsCursor.SeekBothRange(k, newestPrefix); err != nil {
-			return comps, err
-		}
-		written := false
-		var lastStepVal uint64
-		for v != nil {
-			stepVal = binary.BigEndian.Uint64(v[:8])
-			if stepVal > oldest {
-				break
-			}
-			if !written || stepVal != lastStepVal {
-				if err := write(k, v); err != nil {
-					return comps, err
-				}
-				written, lastStepVal = true, stepVal
-			}
-			if _, v, err = valsCursor.NextDup(); err != nil {
-				return comps, err
-			}
-		}
-	}
-	return comps, nil
 }
 
 type StaticFiles struct {
@@ -1105,7 +1021,7 @@ type StaticFiles struct {
 	existenceFilter *existence.Filter
 }
 
-// CleanupOnError - call it on collation fail. It closing all files
+// CleanupOnError closes the data and index handles, leaving the files on disk.
 func (sf StaticFiles) CleanupOnError() {
 	if sf.valuesDecomp != nil {
 		sf.valuesDecomp.Close()
@@ -1123,8 +1039,8 @@ func (sf StaticFiles) CleanupOnError() {
 }
 
 // skips history files; dstDir overrides where index files land (empty = d.dirs.SnapDomain).
-func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, collation Collation, ps *background.ProgressSet, dstDir string, pbtRange *pbtRangeProgress) (StaticFiles, error) {
-	return d.buildFileRangeWithWorkers(ctx, stepFrom, stepTo, collation, ps, dstDir, pbtRange, d.BuildAccessorsWorkers)
+func (d *Domain) buildFileRange(ctx context.Context, stepFrom, stepTo kv.Step, collation Collation, ps *background.ProgressSet, dstDir string) (StaticFiles, error) {
+	return d.buildFileRangeWithWorkers(ctx, stepFrom, stepTo, collation, ps, dstDir, nil, d.BuildAccessorsWorkers)
 }
 
 func (d *Domain) buildFileRangeWithWorkers(ctx context.Context, stepFrom, stepTo kv.Step, collation Collation, ps *background.ProgressSet, dstDir string, pbtRange *pbtRangeProgress, accessorWorkers int) (StaticFiles, error) {
@@ -1221,7 +1137,7 @@ func (d *Domain) buildFileRangeWithWorkers(ctx context.Context, stepFrom, stepTo
 	if d.Accessors.Has(statecfg.AccessorBTree) {
 		btPath := d.kvBtAccessorNewFilePathIn(dstDir, stepFrom, stepTo)
 		kveiPath := d.kvExistenceIdxNewFilePathIn(dstDir, stepFrom, stepTo)
-		bt, err = btindex.CreateBtreeIndexWithDecompressor(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps, d.dirs.Tmp, d.logger, d.noFsync, d.Accessors)
+		bt, err = d.buildBtIndex(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("build %s .bt idx: %w", d.FilenameBase, err)
 		}
@@ -1233,7 +1149,7 @@ func (d *Domain) buildFileRangeWithWorkers(ctx context.Context, stepFrom, stepTo
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			existenceFilter, err = existence.OpenFilter(fPath, false)
+			existenceFilter, err = d.openExistenceFilter(fPath, stepFrom)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
@@ -1324,7 +1240,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 	if d.Accessors.Has(statecfg.AccessorBTree) {
 		btPath := d.kvBtAccessorNewFilePath(step, step+1)
 		kveiPath := d.kvExistenceIdxNewFilePath(step, step+1)
-		bt, err = btindex.CreateBtreeIndexWithDecompressor(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps, d.dirs.Tmp, d.logger, d.noFsync, d.Accessors)
+		bt, err = d.buildBtIndex(btPath, kveiPath, d.dataReader(valuesDecomp), *d.salt.Load(), ps)
 		if err != nil {
 			return StaticFiles{}, fmt.Errorf("build %s .bt idx: %w", d.FilenameBase, err)
 		}
@@ -1336,7 +1252,7 @@ func (d *Domain) buildFiles(ctx context.Context, step kv.Step, collation Collati
 			return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 		}
 		if exists {
-			bloom, err = existence.OpenFilter(fPath, false)
+			bloom, err = d.openExistenceFilter(fPath, step)
 			if err != nil {
 				return StaticFiles{}, fmt.Errorf("build %s .kvei: %w", d.FilenameBase, err)
 			}
@@ -1536,18 +1452,18 @@ func buildHashMapAccessor(ctx context.Context, decomp *seg.Decompressor, compres
 	return nil
 }
 
-func (d *Domain) integrateDirtyFiles(sf StaticFiles, txNumFrom, txNumTo uint64) {
+func (d *Domain) integrateDirtyFiles(sf StaticFiles, txNumFrom, txNumTo uint64) retiredFiles {
 	if !d.Enabled {
-		return
+		return nil
 	}
 	if txNumFrom == txNumTo {
 		panic(fmt.Sprintf("assert: txNumFrom(%d) == txNumTo(%d)", txNumFrom, txNumTo))
 	}
 	if sf.valuesDecomp == nil {
-		return // build was skipped for this domain — don't overwrite existing dirty files
+		return nil // build was skipped for this domain — don't overwrite existing dirty files
 	}
 
-	d.History.integrateDirtyFiles(sf.HistoryFiles, txNumFrom, txNumTo)
+	retired := d.History.integrateDirtyFiles(sf.HistoryFiles, txNumFrom, txNumTo)
 
 	fi := newFilesItem(txNumFrom, txNumTo)
 	fi.version, _ = version.ParseVersion(filepath.Base(sf.valuesDecomp.FilePath()))
@@ -1555,14 +1471,20 @@ func (d *Domain) integrateDirtyFiles(sf StaticFiles, txNumFrom, txNumTo uint64) 
 	fi.index = sf.valuesIdx
 	fi.bindex = sf.valuesBt
 	fi.existence = sf.existenceFilter
-	d.dirtyFiles.Set(fi)
+	return append(retired, d.dirtyFiles.replace(fi)...)
 }
 
-// unwind is similar to prune but the difference is that it restores domain values from the history as of txFrom
-// context Flush should be managed by caller.
-func (dt *DomainRoTx) unwind(ctx context.Context, rwTx kv.RwTx, step, txNumUnwindTo uint64, domainDiffs []kv.DomainEntryDiff) error {
-	// fmt.Printf("[domain][%s] unwinding domain to txNum=%d, step %d\n", d.filenameBase, txNumUnwindTo, step)
+// unwind restores the state before txNumUnwindTo using the supplied diffs
+// and prunes history from txNumUnwindTo onward. The caller manages flushing.
+func (dt *DomainRoTx) unwind(
+	ctx context.Context,
+	rwTx kv.RwTx,
+	txNumUnwindTo uint64,
+	domainDiffs []kv.DomainEntryDiff,
+	expandBranch func([]byte, branch.BranchData, uint64, uint64) (branch.BranchData, error),
+) error {
 	d := dt.d
+	step := kv.Step(txNumUnwindTo / dt.stepSize)
 
 	sf := time.Now()
 	defer mxUnwindTook.ObserveDuration(sf)
@@ -1571,75 +1493,73 @@ func (dt *DomainRoTx) unwind(ctx context.Context, rwTx kv.RwTx, step, txNumUnwin
 	logEvery := time.NewTicker(time.Second * 30)
 	defer logEvery.Stop()
 
-	valsCursor, err := rwTx.RwCursorDupSort(d.ValuesTable)
+	valsCursor, err := rwTx.RwCursor(d.ValuesTable)
 	if err != nil {
 		return err
 	}
 	defer valsCursor.Close()
-	// Revert keys using diff entries.
-	// Always: delete current entry at the write step, restore prevValue at unwind target step.
-	//
-	// DomainEntryDiff.Value semantics:
-	//   - nil            → "different step" — prev value lives at another step, skip the restore
-	//                       (only produced by legacy V0 changesets where valueLen==0 deserializes as nil)
-	//   - []byte{}       → "no previous value" — key was absent before this step, so write an
-	//                       empty tombstone to prevent getLatestFromDb falling through to files
-	//                       (which have no concept of deletions) and returning stale data
-	//   - non-empty      → restore the actual previous value
-	unwindStepBytes := make([]byte, 8)
-	binary.BigEndian.PutUint64(unwindStepBytes, ^uint64(step))
+	var keyBuf []byte
 
-	for i := range domainDiffs {
-		keyStr, value := domainDiffs[i].Key, domainDiffs[i].Value
-		key := common.ToBytesZeroCopy(keyStr)
-		if dt.d.LargeValues {
-			// Delete the entry at the write step
-			if err := rwTx.Delete(d.ValuesTable, key); err != nil {
+	for _, diff := range domainDiffs {
+		diffKey := common.ToBytesZeroCopy(diff.Key)
+		diffStep, domainKey := kv.Step(^binary.BigEndian.Uint64(diffKey[len(diffKey)-8:])), diffKey[:len(diffKey)-8]
+		keyBuf = slices.Grow(keyBuf[:0], len(diffKey))
+		var retainedValue []byte
+		var found bool
+		for maxStep := kv.NoStepBound; ; {
+			value, storedStep, ok, err := seekVals(valsCursor, keyBuf, domainKey, dt.FirstStepNotInFiles(), maxStep)
+			if err != nil {
 				return err
 			}
-			// nil = different step, skip; []byte{} = absent previously, write empty tombstone
-			if value != nil {
-				// key aliases the diff's immutable string, and dropping its trailing
-				// step leaves exactly the 8 bytes of spare capacity the append needs,
-				// so appending in place would rewrite that string. Build a new key.
-				unwindKey := make([]byte, 0, len(key))
-				unwindKey = append(unwindKey, key[:len(key)-8]...)
-				unwindKey = append(unwindKey, unwindStepBytes...)
-				if err := rwTx.Put(d.ValuesTable, unwindKey, value); err != nil {
+			if !ok {
+				break
+			}
+			// Earlier restores can leave newer versions absent from this branch's diffs.
+			if storedStep <= step && storedStep != diffStep {
+				retainedValue, found = value, true
+				break
+			}
+			if err := valsCursor.DeleteCurrent(); err != nil {
+				return err
+			}
+			if storedStep == 0 {
+				break
+			}
+			maxStep = storedStep - 1
+		}
+		// Only the partially retained step needs its overwritten value restored.
+		if diff.Value == nil || txNumUnwindTo%dt.stepSize == 0 || diffStep != step {
+			continue
+		}
+		// A branch absent from the trie may still have unreachable bytes in storage.
+		// Creating an empty version for it would leave a restore no retained update owns.
+		if d.Name == kv.CommitmentDomain && !d.CommitmentV3Records && len(diff.Value) == 0 {
+			continue
+		}
+		// A value already supplied by an older version needs no new entry.
+		// Otherwise that entry could outlive the changesets of this step.
+		if !found {
+			var fileStartTxNum, fileEndTxNum uint64
+			retainedValue, found, fileStartTxNum, fileEndTxNum, err = dt.getLatestFromFiles(domainKey, nil, kv.NoStepBound)
+			if err != nil {
+				return err
+			}
+			if found && expandBranch != nil {
+				// Changesets contain full keys, even when the file uses references.
+				retainedValue, err = expandBranch(domainKey, retainedValue, fileStartTxNum, fileEndTxNum)
+				if err != nil {
 					return err
 				}
 			}
+		}
+		if bytes.Equal(retainedValue, diff.Value) {
 			continue
 		}
-		stepBytes := key[len(key)-8:]
-		fullKey := key[:len(key)-8]
-		// Delete the current entry at the write step
-		valInDB, err := valsCursor.SeekBothRange(fullKey, stepBytes)
+		err = valsCursor.Put(valsKey(keyBuf, domainKey, step), diff.Value)
 		if err != nil {
 			return err
 		}
-		if len(valInDB) > 0 {
-			stepInDB := valInDB[:8]
-			if bytes.Equal(stepInDB, stepBytes) {
-				if err := valsCursor.DeleteCurrent(); err != nil {
-					return err
-				}
-			}
-		}
-
-		// A key changed at several steps in the range has one diff per step, sorted
-		// by key then descending step; only the lowest step's value is the value at
-		// txNumUnwindTo. Restore once, on the last (lowest-step) diff — else the
-		// DupSort table keeps several dups at the unwind step and getLatestFromDb
-		// returns the smallest. nil = different step, skip; []byte{} = absent, write tombstone.
-		lastForKey := i+1 == len(domainDiffs) || domainDiffs[i+1].Key[:len(domainDiffs[i+1].Key)-8] != keyStr[:len(keyStr)-8]
-		if value != nil && lastForKey {
-			if err := valsCursor.Put(fullKey, append(unwindStepBytes, value...)); err != nil { //nolint:makezero
-				return err
-			}
-		}
 	}
-	// Compare valsKV with prevSeenKeys
 	if _, err := dt.ht.prune(ctx, rwTx, txNumUnwindTo, math.MaxUint64, math.MaxUint64, true, logEvery); err != nil {
 		return fmt.Errorf("[domain][%s] unwinding, prune history to txNum=%d, step %d: %w", dt.d.FilenameBase, txNumUnwindTo, step, err)
 	}
@@ -1663,6 +1583,24 @@ func (dt *DomainRoTx) getLatestFromFiles(k, buf []byte, maxStep kv.Step) (v []by
 	return dt.lookupLatestFromFiles(k, buf, maxTxNum, true)
 }
 
+// mayContainInFiles reports whether some file may hold k. Only filters in the heap reject a key: a mapped filter
+// would read its pages one at a time here, so its key stays for the probed lookup, which batches those pages.
+func (dt *DomainRoTx) mayContainInFiles(k []byte) bool {
+	if len(dt.files) == 0 {
+		return false
+	}
+	if !dt.d.Accessors.Has(statecfg.AccessorExistence) {
+		return true
+	}
+	hi, _ := dt.ht.iit.hashKey(k)
+	for _, f := range slices.Backward(dt.files) {
+		if f.src.existence == nil || !f.src.existence.InMem() || f.src.existence.ContainsHash(hi) {
+			return true
+		}
+	}
+	return false
+}
+
 func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, bounded bool) (v []byte, found bool, fileStartTxNum uint64, fileEndTxNum uint64, err error) {
 	if len(dt.files) == 0 {
 		return
@@ -1671,23 +1609,7 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 		maxTxNum = math.MaxUint64
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
-	useCache := dt.name != kv.CommitmentDomain && !bounded && buf == nil
-
 	hi, lo := dt.ht.iit.hashKey(k)
-
-	getFromFileCache := dt.getFromFileCache
-
-	if useCache && getFromFileCache == nil {
-		if dt.getFromFileCache == nil {
-			dt.getFromFileCache = dt.visible.newGetFromFileCache()
-		}
-		getFromFileCache = dt.getFromFileCache
-	}
-	if getFromFileCache != nil && useCache {
-		if cv, ok := getFromFileCache.Get(hi); ok {
-			return cv.v, true, dt.files[cv.lvl].startTxNum, dt.files[cv.lvl].endTxNum, nil
-		}
-	}
 
 	// Walk newest→oldest; skip files starting strictly after maxTxNum so a key's
 	// last write in an older .kv is still found (walkback bounded by maxTxNum).
@@ -1698,7 +1620,8 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 		// fmt.Printf("getLatestFromFiles: lim=%d %d %d %d %d\n", maxTxNum, dt.files[i].startTxNum, dt.files[i].endTxNum, dt.files[i].startTxNum/dt.stepSize, dt.files[i].endTxNum/dt.stepSize)
 		if useExistenceFilter {
 			if f.src.existence != nil {
-				if !f.src.existence.ContainsHash(hi) {
+				maybe := dt.probe == nil && f.src.existence.ContainsHash(hi) || dt.probe != nil && f.src.existence.ContainsHashProbe(hi, dt.probe)
+				if !maybe {
 					if traceGetLatest == dt.name {
 						fmt.Printf("GetLatest(%s, %x) -> existence index %s -> false\n", dt.d.FilenameBase, k, f.src.existence.FileName)
 					}
@@ -1706,10 +1629,8 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 				} else if traceGetLatest == dt.name {
 					fmt.Printf("GetLatest(%s, %x) -> existence index %s -> true\n", dt.d.FilenameBase, k, f.src.existence.FileName)
 				}
-			} else {
-				if traceGetLatest == dt.name {
-					fmt.Printf("GetLatest(%s, %x) -> existence index is nil %s\n", dt.name.String(), k, f.src.decompressor.FileName())
-				}
+			} else if traceGetLatest == dt.name {
+				fmt.Printf("GetLatest(%s, %x) -> existence index is nil %s\n", dt.name.String(), k, f.src.decompressor.FileName())
 			}
 		}
 
@@ -1726,18 +1647,10 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 		if traceGetLatest == dt.name {
 			fmt.Printf("GetLatest(%s, %x) -> found in file %s\n", dt.name.String(), k, f.src.decompressor.FileName())
 		}
-
-		if dt.getFromFileCache != nil && useCache {
-			dt.getFromFileCache.Add(hi, domainGetFromFileCacheItem{lvl: uint8(i), v: v})
-		}
 		return v, true, f.startTxNum, f.endTxNum, nil
 	}
 	if traceGetLatest == dt.name {
 		fmt.Printf("GetLatest(%s, %x) -> not found in %d files\n", dt.name.String(), k, len(dt.files))
-	}
-
-	if dt.getFromFileCache != nil && useCache {
-		dt.getFromFileCache.Add(hi, domainGetFromFileCacheItem{lvl: 0, v: nil})
 	}
 	return nil, false, 0, 0, nil
 }
@@ -1750,14 +1663,7 @@ func (dt *DomainRoTx) getLatestFromFilesValSize(k []byte, maxTxNum uint64) (size
 		maxTxNum = math.MaxUint64
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
-	useCache := dt.name != kv.CommitmentDomain && maxTxNum == math.MaxUint64
 	hi, lo := dt.ht.iit.hashKey(k)
-
-	if useCache && dt.getFromFileCache != nil {
-		if cv, ok := dt.getFromFileCache.Get(hi); ok {
-			return len(cv.v), true, nil
-		}
-	}
 	for i, f := range slices.Backward(dt.files) {
 		if maxTxNum != math.MaxUint64 && f.startTxNum > maxTxNum {
 			continue
@@ -1796,6 +1702,19 @@ func (dt *DomainRoTx) HistoryStartFrom(tx kv.Tx) (uint64, error) {
 		return dt.ht.h.minTxNumInDB(tx)
 	}
 	return dt.ht.files[0].startTxNum, nil
+}
+
+// HistoryCoverageStart returns the first txNum the domain's history covers, as
+// opposed to the first txNum it happens to hold a record for. With history
+// files that is the later start of the values and the index files, since a read
+// needs both. Without them the DB holds every change made after the domain's
+// frozen files, since pruning never reaches past them. This does not hold for a
+// history with snapshots disabled, which is pruned on its own.
+func (dt *DomainRoTx) HistoryCoverageStart() uint64 {
+	if len(dt.ht.files) == 0 || len(dt.ht.iit.files) == 0 {
+		return dt.files.EndTxNum()
+	}
+	return max(dt.ht.files[0].startTxNum, dt.ht.iit.files[0].startTxNum)
 }
 
 // GetAsOf does not always require usage of roTx. If it is possible to determine
@@ -1852,8 +1771,6 @@ func (dt *DomainRoTx) Close() {
 	}
 	dt.mapReaders = nil
 	dt.ht.Close()
-
-	dt.visible.returnGetFromFileCache(dt.getFromFileCache)
 }
 
 // reusableReader - for short read-and-forget operations. Must Reset this reader before use
@@ -1952,12 +1869,20 @@ func (dt *DomainRoTx) valsCursor(tx kv.Tx) (c kv.Cursor, err error) {
 	if asserts {
 		dt.valCViewID = tx.ViewID()
 	}
-	if dt.d.LargeValues {
-		dt.valsC, err = tx.Cursor(dt.d.ValuesTable)
-		return dt.valsC, err
+	if dt.valsC, err = tx.Cursor(dt.d.ValuesTable); err != nil {
+		return nil, err
 	}
-	dt.valsC, err = tx.CursorDupSort(dt.d.ValuesTable)
-	return dt.valsC, err
+	dt.valsMaxStep = kv.NoStepBound
+	if ro, ok := tx.(*mdbx.MdbxTx); ok && ro.IsRo() {
+		k, _, err := dt.valsC.First()
+		if err != nil {
+			return nil, err
+		}
+		if k != nil {
+			dt.valsMaxStep = valsKeyStep(k)
+		}
+	}
+	return dt.valsC, nil
 }
 
 func (dt *DomainRoTx) getLatestFromDb(key []byte, roTx kv.Tx, maxStep kv.Step) ([]byte, kv.Step, bool, error) {
@@ -1969,67 +1894,18 @@ func (dt *DomainRoTx) getLatestFromDb(key []byte, roTx kv.Tx, maxStep kv.Step) (
 	if err != nil {
 		return nil, 0, false, err
 	}
-	var v, foundInvStep []byte
-
-	if dt.d.LargeValues {
-		var fullkey []byte
-		if maxStep == kv.NoStepBound {
-			fullkey, v, err = valsC.Seek(key)
-		} else {
-			seekKey := make([]byte, len(key)+8)
-			copy(seekKey, key)
-			binary.BigEndian.PutUint64(seekKey[len(key):], ^uint64(maxStep))
-			fullkey, v, err = valsC.Seek(seekKey)
-		}
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
-		}
-		if len(fullkey) == 0 {
-			return nil, 0, false, nil // This key is not in DB
-		}
-		if !bytes.Equal(fullkey[:len(fullkey)-8], key) {
-			return nil, 0, false, nil // This key is not in DB
-		}
-		foundInvStep = fullkey[len(fullkey)-8:]
-	} else {
-		var stepWithVal []byte
-		if maxStep == kv.NoStepBound {
-			_, stepWithVal, err = func() (_ []byte, _ []byte, err error) {
-				defer func() {
-					if rec := recover(); rec != nil {
-						fmt.Println(fmt.Sprintf("%p: seek failed for: %d", dt, roTx.ViewID()), "reason", rec, "stack", dbg.Stack())
-						err = fmt.Errorf("paniced ")
-					}
-				}()
-				return valsC.SeekExact(key)
-			}()
-		} else {
-			var invStep [8]byte
-			binary.BigEndian.PutUint64(invStep[:], ^uint64(maxStep))
-			stepWithVal, err = valsC.(kv.CursorDupSort).SeekBothRange(key, invStep[:])
-		}
-		if err != nil {
-			return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
-		}
-		if len(stepWithVal) == 0 {
-			return nil, 0, false, nil
-		}
-
-		v = stepWithVal[8:]
-		foundInvStep = stepWithVal[:8]
+	dt.valsKeyBuf = slices.Grow(dt.valsKeyBuf[:0], 8+len(key))
+	// Rows of steps covered by files are superseded by them.
+	v, step, found, err := seekVals(valsC, dt.valsKeyBuf, key, dt.FirstStepNotInFiles(), min(maxStep, dt.valsMaxStep))
+	if err != nil {
+		return nil, 0, false, fmt.Errorf("valsCursor.Seek: %w", err)
 	}
-
-	foundStep := kv.Step(^binary.BigEndian.Uint64(foundInvStep))
-
-	if foundStep.LastTxNum(dt.stepSize) >= dt.files.EndTxNum() {
-		return v, foundStep, true, nil
-	}
-
-	return nil, 0, false, err
+	return v, step, found, nil
 }
 
-// GetLatest returns value, step in which the value last changed, and bool value which is true if the value
-// is present, and false if it is not present (not set or deleted)
+// GetLatest returns the latest value and its MDBX row step or snapshot file's
+// exclusive end step. The step does not establish when the value became valid.
+// The boolean can be true for an empty deletion record.
 func (dt *DomainRoTx) GetLatest(key []byte, roTx kv.Tx) ([]byte, kv.Step, bool, error) {
 	return dt.getLatest(key, roTx, kv.GetLatestOptions{})
 }
@@ -2124,9 +2000,7 @@ func (dt *DomainRoTx) debugRangeLatest(roTx kv.Tx, fromKey, toKey []byte, limit 
 	s := &DomainLatestIterFile{
 		from: fromKey, to: toKey, limit: limit,
 		orderAscend: order.Asc,
-		aggStep:     dt.stepSize,
 		roTx:        roTx,
-		valsTable:   dt.d.ValuesTable,
 		fileOffsets: fileOffsets,
 		logger:      dt.d.logger,
 		h:           &CursorHeap{},
@@ -2164,7 +2038,6 @@ func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upp
 			currentOffset := offset
 			key, _ := reader.Next(keyBuf[:0])
 			keyBuf = key
-			valueNeeded := false
 			path, err := eip8297.DecodeBitPath(key)
 			if err == nil && path.BitLen >= upperBits {
 				prefix := path.Words[0] >> uint(64-upperBits)
@@ -2173,10 +2046,6 @@ func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upp
 				}
 			}
 			if bytes.Equal(key, rootKey) || err == nil && path.BitLen < upperBits {
-				valueNeeded = true
-				result.upperRows[string(key)] = nil
-			}
-			if valueNeeded {
 				value, nextOffset := reader.Next(valueBuf[:0])
 				valueBuf = value
 				result.upperRows[string(key)] = bytes.Clone(value)
@@ -2233,68 +2102,16 @@ func (dt *DomainRoTx) debugVerifyUpperRowsFromDB(roTx kv.Tx, rootKey []byte, upp
 		path, err := eip8297.DecodeBitPath(key)
 		return err == nil && path.BitLen < upperBits
 	}
-	filesEndTxNum := dt.files.EndTxNum()
-	if dt.d.LargeValues {
-		cursor, err := roTx.Cursor(dt.d.ValuesTable)
-		if err != nil {
-			return err
-		}
-		defer cursor.Close()
-		key, value, err := cursor.Seek(nil)
-		for err == nil && key != nil {
-			if len(key) <= 8 {
-				key, value, err = cursor.Next()
-				continue
-			}
-			baseKey := key[:len(key)-8]
-			step := ^binary.BigEndian.Uint64(key[len(key)-8:])
-			if step*dt.stepSize >= filesEndTxNum && isUpper(baseKey) {
-				if len(value) == 0 {
-					delete(upperRows, string(baseKey))
-				} else {
-					upperRows[string(baseKey)] = bytes.Clone(value)
-				}
-			}
-			for len(key) > 8 && bytes.Equal(key[:len(key)-8], baseKey) {
-				key, value, err = cursor.Next()
+	return dt.walkLatestInDB(nil, nil, roTx, func(key, value []byte) bool {
+		if isUpper(key) {
+			if len(value) == 0 {
+				delete(upperRows, string(key))
+			} else {
+				upperRows[string(key)] = value
 			}
 		}
-		return err
-	}
-	cursor, err := roTx.CursorDupSort(dt.d.ValuesTable)
-	if err != nil {
-		return err
-	}
-	defer cursor.Close()
-	key, value, err := cursor.Seek(nil)
-	for err == nil && key != nil {
-		baseKey := bytes.Clone(key)
-		for {
-			if len(value) < 8 {
-				return fmt.Errorf("%s: malformed verification value for key %x", dt.name, key)
-			}
-			step := ^binary.BigEndian.Uint64(value[:8])
-			if step*dt.stepSize >= filesEndTxNum {
-				if isUpper(key) {
-					if len(value[8:]) == 0 {
-						delete(upperRows, string(key))
-					} else {
-						upperRows[string(key)] = bytes.Clone(value[8:])
-					}
-				}
-				break
-			}
-			key, value, err = cursor.NextDup()
-			if err != nil || key == nil || !bytes.Equal(key, baseKey) {
-				break
-			}
-		}
-		if err != nil {
-			return err
-		}
-		key, value, err = cursor.NextNoDup()
-	}
-	return err
+		return true
+	})
 }
 
 func (dt *DomainRoTx) debugRangeLatestFromFilesAfter(fromKey, toKey []byte, limit int, minFileEndTxNum uint64) (*DomainLatestIterFile, error) {
@@ -2305,7 +2122,6 @@ func (dt *DomainRoTx) debugRangeLatestFromFiles(fromKey, toKey []byte, limit int
 	s := &DomainLatestIterFile{
 		from: fromKey, to: toKey, limit: limit,
 		orderAscend:     order.Asc,
-		aggStep:         dt.stepSize,
 		filesOnly:       true,
 		includeEmpty:    includeEmpty,
 		minFileEndTxNum: minFileEndTxNum,
@@ -2330,11 +2146,6 @@ func (dt *DomainRoTx) CanPruneUntil(tx kv.Tx, untilTx uint64) bool {
 	canDomain, _ := dt.canScanPruneDomainTables(tx, untilTx)
 	canHistory, _ := dt.ht.canPruneUntil(tx, untilTx)
 	return canHistory || canDomain
-}
-
-func (dt *DomainRoTx) canBuild(dbtx kv.Tx) bool { //nolint
-	maxStepInFiles := kv.Step(dt.files.EndTxNum() / dt.stepSize)
-	return maxStepInFiles < dt.d.maxStepInDB(dbtx)
 }
 
 func (dt *DomainRoTx) checkFilesDBGap(tx kv.Tx) error {
@@ -2397,7 +2208,6 @@ type DomainPruneStat struct {
 	MinStep  kv.Step
 	MaxStep  kv.Step
 	Values   uint64
-	Dups     uint64
 	Progress prune.Progress
 	History  *InvertedIndexPruneStat
 }
@@ -2411,7 +2221,7 @@ func (dc *DomainPruneStat) String() (kvstr string) {
 		return ""
 	}
 	if dc.Values > 0 {
-		kvstr = fmt.Sprintf("kv: %s %s from steps %d-%d; status: %s", common.PrettyCounter(dc.Values), common.PrettyCounter(dc.Dups), dc.MinStep, dc.MaxStep, dc.Progress)
+		kvstr = fmt.Sprintf("kv: %s from steps %d-%d; status: %s", common.PrettyCounter(dc.Values), dc.MinStep, dc.MaxStep, dc.Progress)
 	}
 	if dc.History != nil {
 		if kvstr != "" {
@@ -2439,17 +2249,8 @@ func (dc *DomainPruneStat) Accumulate(other *DomainPruneStat) {
 	}
 }
 
-func (dt *DomainRoTx) OldPrune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txFrom, txTo, limit uint64, logEvery *time.Ticker) (stat *DomainPruneStat, err error) {
-	if dt.name == kv.CommitmentDomain || dt.name == kv.CommitmentBinDomain || dt.files.EndTxNum() > 0 {
-		txTo = min(txTo, dt.files.EndTxNum())
-	}
-	return dt.prune(ctx, rwTx, step, txFrom, txTo, limit, logEvery)
-}
-
 func (dt *DomainRoTx) Prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txFrom, txTo, limit uint64, logEvery *time.Ticker) (stat *DomainPruneStat, err error) {
-	if dt.name == kv.CommitmentDomain || dt.name == kv.CommitmentBinDomain || dt.files.EndTxNum() > 0 {
-		txTo = min(txTo, dt.files.EndTxNum())
-	}
+	txTo = min(txTo, dt.files.EndTxNum())
 	return dt.prune(ctx, rwTx, step, txFrom, txTo, limit, logEvery)
 }
 
@@ -2470,76 +2271,57 @@ func (dt *DomainRoTx) prune(ctx context.Context, rwTx kv.RwTx, step kv.Step, txF
 		stat.Progress = prune.Done
 		return stat, nil
 	}
-	if prg == nil {
-		prg = &prune.Stat{}
-	}
-	// Rolling scan: preserve the B-tree key cursor across txTo advances.
-	// Only reset to First when the previous rotation completed.
-	if prg.ValueProgress == prune.Done {
-		prg.ValueProgress = prune.First
-		prg.LastPrunedValue = nil
-		prg.LastPrunedKey = nil
-	}
-	prg.TxFrom = txFrom
-	prg.TxTo = txTo
 
 	mxPruneInProgress.Inc()
 	defer mxPruneInProgress.Dec()
-	var valsCursor kv.PseudoDupSortRwCursor
-	var mode prune.StorageMode
-	if dt.d.LargeValues {
-		mode = prune.StepKeyStorageMode
-		valsRwCursor, err := rwTx.RwCursor(dt.d.ValuesTable)
-		if err != nil {
-			return stat, fmt.Errorf("create %s domain values cursor: %w", dt.name.String(), err)
-		}
-		defer valsRwCursor.Close()
-
-		switch c := valsRwCursor.(type) {
-		case *mdbx2.MdbxCursor:
-			valsCursor = &mdbx2.MdbxCursorPseudoDupSort{MdbxCursor: c}
-		case *mdbx2.MdbxDupSortCursor:
-			valsCursor = valsRwCursor.(*mdbx2.MdbxDupSortCursor)
-		default:
-			valsCursor = &kv.RwCursorPseudoDupSort{RwCursor: c}
-		}
-		defer valsCursor.Close()
-	} else {
-		mode = prune.StepValueStorageMode
-		valsCursor, err = rwTx.RwCursorDupSort(dt.d.ValuesTable)
-		if err != nil {
-			return stat, fmt.Errorf("create %s domain values cursor: %w", dt.name.String(), err)
-		}
-		defer valsCursor.Close()
+	if err := dt.pruneValues(ctx, rwTx, txFrom, txTo, stat); err != nil {
+		return stat, fmt.Errorf("prune %s domain values [%d, %d): %w", dt.name, txFrom, txTo, err)
 	}
+	mxPruneSizeDomain.AddUint64(stat.Values)
+	return stat, SavePruneValProgress(rwTx, dt.d.ValuesTable, &prune.Stat{
+		TxFrom: txFrom, TxTo: txTo, KeyProgress: prune.Done, ValueProgress: stat.Progress,
+	})
+}
 
-	prg.KeyProgress = prune.Done // domains don't have key tables
+// pruneValuesBatch keeps one delete short: it can't be interrupted, and newPayload may wait for it.
+const pruneValuesBatch = 2_000
 
-	pruneStat, err := prune.TableScanningPrune(ctx, "domain "+dt.name.String(), dt.d.FilenameBase, txFrom, txTo, dt.stepSize,
-		logEvery, dt.d.logger, nil, valsCursor, prg, mode)
+// pruneValues deletes the steps that start in [txFrom, txTo).
+func (dt *DomainRoTx) pruneValues(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64, stat *DomainPruneStat) error {
+	stat.Progress = prune.Done
+	if txFrom >= txTo {
+		return nil
+	}
+	c, err := rwTx.Cursor(dt.d.ValuesTable)
 	if err != nil {
-		return stat, err
+		return err
 	}
-	defer func() {
-		pruneStat.TxFrom, pruneStat.TxTo = txFrom, txTo
-		err = SavePruneValProgress(rwTx, dt.d.ValuesTable, pruneStat)
+	defer c.Close()
+	for maxStep := kv.Step((txTo - 1) / dt.stepSize); ; {
+		k, _, err := c.Seek(valsKey(nil, nil, maxStep))
 		if err != nil {
-			dt.d.logger.Error("prune val progress", "name", dt.name, "err", err)
+			return err
 		}
-	}()
-	if pruneStat == nil {
-		return stat, errors.New("prune stat is nil")
+		if k == nil || valsKeyStep(k).ToTxNum(dt.stepSize) < txFrom {
+			return nil
+		}
+		if ctx.Err() != nil {
+			stat.Progress = prune.InProgress
+			return nil
+		}
+		step := valsKeyStep(k)
+		var to []byte
+		if step > 0 {
+			to = valsKey(nil, nil, step-1)
+		}
+		deleted, err := rwTx.DeleteRange(dt.d.ValuesTable, valsKey(nil, nil, step), to, pruneValuesBatch)
+		if err != nil {
+			return err
+		}
+		stat.Values += deleted
+		stat.MinStep, stat.MaxStep = min(stat.MinStep, step), max(stat.MaxStep, step)
+		maxStep = step
 	}
-	mxPruneSizeDomain.AddUint64(pruneStat.PruneCountValues)
-	mxDupsPruneSizeIndex.AddUint64(pruneStat.DupsDeleted)
-
-	stat.MinStep = kv.Step(pruneStat.MinTxNum / dt.stepSize)
-	stat.MaxStep = kv.Step(pruneStat.MaxTxNum / dt.stepSize)
-	stat.Values = pruneStat.PruneCountValues
-	stat.Dups = pruneStat.DupsDeleted
-	stat.Progress = pruneStat.ValueProgress
-
-	return stat, err
 }
 
 func (dt *DomainRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {

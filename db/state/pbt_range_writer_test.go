@@ -63,10 +63,7 @@ import (
 func TestNewPBinRangeWriter(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalHexBinCommitment = true
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
+	_, agg := pbinRangeWriterDB(t)
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 22)
 	require.NoError(t, err)
 	require.NotNil(t, writer)
@@ -75,10 +72,7 @@ func TestNewPBinRangeWriter(t *testing.T) {
 func TestNewPBinRangeWriterExtendsPastStateFrontier(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalHexBinCommitment = true
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
+	_, agg := pbinRangeWriterDB(t)
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 39)
 	require.NoError(t, err, "import must create an empty range after the state-file frontier")
 	require.NotNil(t, writer)
@@ -86,22 +80,10 @@ func TestNewPBinRangeWriterExtendsPastStateFrontier(t *testing.T) {
 
 func TestPBinRangeWriterWithinFilesKeepsUnalignedStateOutsideFiles(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	statecfg.ExperimentalHexBinCommitment = true
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
+	run := openPBinRangeWriterState(t, 0)
+	agg, tx, domains := run.agg, run.tx, run.domains
 	at := agg.BeginFilesRo()
 	t.Cleanup(at.Close)
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
 	writer, err := state.NewPBinRangeWriterWithinFiles(agg, kv.CommitmentBinDomain, 39)
 	require.NoError(t, err)
 	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
@@ -124,22 +106,10 @@ func TestPBinRangeWriterWithinFilesKeepsUnalignedStateOutsideFiles(t *testing.T)
 
 func TestPBinRangeWriterStreamsLeavesIntoBinFiles(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	statecfg.ExperimentalHexBinCommitment = true
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
+	run := openPBinRangeWriterState(t, 0)
+	agg, tx, domains := run.agg, run.tx, run.domains
 	at := agg.BeginFilesRo()
 	t.Cleanup(at.Close)
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
 	var leaves []state.PBinLeaf
@@ -169,22 +139,10 @@ func TestPBinRangeWriterStreamsLeavesIntoBinFiles(t *testing.T) {
 
 func TestPBinRangeWriterStreamsLeavesIntoBinFilesWithTinyBatches(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	statecfg.ExperimentalHexBinCommitment = true
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
+	run := openPBinRangeWriterState(t, 0)
+	agg, tx, domains := run.agg, run.tx, run.domains
 	at := agg.BeginFilesRo()
 	t.Cleanup(at.Close)
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
 	writer, err := state.NewPBinRangeWriterWithLimitsForTest(agg, kv.CommitmentBinDomain, 23, 2, 1<<20)
 	require.NoError(t, err)
 	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
@@ -212,7 +170,7 @@ func TestPBinRangeWriterWritesEmptyTargetRange(t *testing.T) {
 	sourceDB, err := dbtemporal.New(raw, sourceAgg, nil)
 	require.NoError(t, err)
 	writePBinRangeWriterAccounts(t, sourceDB, 32)
-	require.NoError(t, sourceAgg.BuildFiles2(t.Context(), sourceDB, 0, 3, unboundedFinalityCtx, false))
+	require.NoError(t, sourceAgg.BuildFiles2(t.Context(), sourceDB, 0, 3, collateAll, false))
 	sourceAgg.WaitForFiles()
 	sourceAgg.Close()
 
@@ -270,19 +228,8 @@ func TestPBinRangeWriterWritesEmptyTargetRange(t *testing.T) {
 
 func TestPBinRangeWriterWritesEmptyStateAtNewestRange(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
+	run := openPBinRangeWriterState(t, 0)
+	agg, tx, domains := run.agg, run.tx, run.domains
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
 	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(func(state.PBinLeaf) error) error {
@@ -302,70 +249,59 @@ func TestPBinRangeWriterWritesEmptyStateAtNewestRange(t *testing.T) {
 	require.Zero(t, blockNum)
 }
 
+func TestPBinRangeWriterRejectsPopulatedTarget(t *testing.T) {
+	selectPBinRangeWriterHash(t)
+	run := openPBinRangeWriterRun(t, 7, 0, 23)
+	first := make([]byte, 34)
+	first[0] = eip8297.CodeZone
+	second := append([]byte(nil), first...)
+	second[33] = 0x10
+	ops := []pbt.Op{{Key: first}, {Key: second}}
+	for i := range ops {
+		copy(ops[i].Value[:], pbinRangeWriterCodeValue(1))
+	}
+	run.domains.GetCommitmentCtx().SetPBinOps(ops)
+	_, err := run.domains.GetCommitmentCtx().ComputeCommitmentWithDiff(t.Context(), run.tx, true, 0, 23, "seed", nil, nil, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, run.domains.Flush(t.Context(), run.tx))
+	_, err = run.write(t.Context(), []state.PBinLeaf{{Key: first, Value: pbinRangeWriterCodeValue(2), Stamp: 23}})
+	require.ErrorContains(t, err, "already holds rows", "the range writer must refuse a target that holds rows")
+}
+
 func TestPBinRangeWriterReleasesFinishedRows(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	counts := make([]int, 0, 2)
-	for _, accountCount := range []byte{8, 80} {
-		func() {
-			db, agg := commitmenttemporal.Open(t, 8)
-			writePBinRangeWriterAccounts(t, db, 32)
-			require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-			agg.WaitForFiles()
-			tx, err := db.BeginTemporalRw(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			cfg := commitment.DefaultTrieConfig()
-			cfg.Variant = commitment.VariantCommitmentV3
-			cfg.EnableTrieWarmup = false
-			domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-			require.NoError(t, err)
-			writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
-			require.NoError(t, err)
-			entries := make([]eip8297.Entry, 0, int(accountCount))
-			for i := byte(1); i <= accountCount; i++ {
-				entries = append(entries, eip8297.EmbedState([][]eip8297.State{{{
-					Address: bytes.Repeat([]byte{i}, length.Addr),
-					Nonce:   uint64(i),
-					Balance: *uint256.NewInt(uint64(i)),
-				}}})...)
-			}
-			sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-			_, err = writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
-				for _, entry := range entries {
-					if emitErr := emit(state.PBinLeaf{Key: entry.Key, Value: entry.Value}); emitErr != nil {
-						return emitErr
-					}
+	count := func(accountCount byte) int {
+		run := openPBinRangeWriterState(t, 0)
+		agg, tx, domains := run.agg, run.tx, run.domains
+		writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
+		require.NoError(t, err)
+		entries := make([]eip8297.Entry, 0, int(accountCount))
+		for i := byte(1); i <= accountCount; i++ {
+			entries = append(entries, eip8297.EmbedState([][]eip8297.State{{{
+				Address: bytes.Repeat([]byte{i}, length.Addr),
+				Nonce:   uint64(i),
+				Balance: *uint256.NewInt(uint64(i)),
+			}}})...)
+		}
+		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
+		_, err = writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
+			for _, entry := range entries {
+				if emitErr := emit(state.PBinLeaf{Key: entry.Key, Value: entry.Value}); emitErr != nil {
+					return emitErr
 				}
-				return nil
-			}, 0)
-			require.NoError(t, err)
-			counts = append(counts, domains.GetMemBatch().(*state.TemporalMemBatch).DomainLen(kv.CommitmentBinDomain))
-			domains.Close()
-			tx.Rollback()
-			agg.Close()
-			db.Close()
-		}()
+			}
+			return nil
+		}, 0)
+		require.NoError(t, err)
+		return domains.GetMemBatch().(*state.TemporalMemBatch).CommitmentBranchCount(kv.CommitmentBinDomain)
 	}
-	require.Equal(t, counts[0], counts[1])
+	require.Equal(t, count(8), count(80))
 }
 
 func TestPBinRangeWriterStampsRowsByMaximumLeafAndKeepsEmptyRanges(t *testing.T) {
 	selectPBinRangeWriterHash(t)
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	at := agg.BeginFilesRo()
-	t.Cleanup(at.Close)
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomain(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	defer domains.Close()
+	run := openPBinRangeWriterState(t, 0)
+	agg, tx, domains := run.agg, run.tx, run.domains
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
 	entries := eip8297.EmbedState([][]eip8297.State{{
@@ -778,7 +714,8 @@ func readPBinRangeWriterSnapshot(t testing.TB, agg *state.Aggregator, root commo
 			key, _ := reader.Next(nil)
 			require.True(t, reader.HasNext(), "key %x has no value in %s", key, visible.Fullpath())
 			value, _ := reader.Next(nil)
-			if bytes.Equal(key, commitment.KeyCommitmentState) {
+			if commitment.IsCommitmentStateKey(key) {
+				require.Equal(t, []byte("state"), key, "wrong state key in %s", visible.Fullpath())
 				require.Nil(t, snapshot.state, "second state record in %s", visible.Fullpath())
 				snapshot.state = bytes.Clone(value)
 			}
@@ -806,12 +743,18 @@ type pbinRangeWriterRun struct {
 	activity *atomic.Int32
 }
 
-func openPBinRangeWriterRun(t testing.TB, maxOps, workers int, endTxNum uint64) *pbinRangeWriterRun {
+func pbinRangeWriterDB(t testing.TB) (kv.TemporalRwDB, *state.Aggregator) {
 	t.Helper()
 	db, agg := commitmenttemporal.Open(t, 8)
 	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, collateAll, false))
 	agg.WaitForFiles()
+	return db, agg
+}
+
+func openPBinRangeWriterState(t testing.TB, workers int) *pbinRangeWriterRun {
+	t.Helper()
+	db, agg := pbinRangeWriterDB(t)
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)
@@ -836,7 +779,14 @@ func openPBinRangeWriterRun(t testing.TB, maxOps, workers int, endTxNum uint64) 
 			}
 		})
 	}
-	run.writer, err = state.NewPBinRangeWriterWithLimitsForTest(agg, kv.CommitmentBinDomain, endTxNum, maxOps, 1<<30)
+	return run
+}
+
+func openPBinRangeWriterRun(t testing.TB, maxOps, workers int, endTxNum uint64) *pbinRangeWriterRun {
+	t.Helper()
+	run := openPBinRangeWriterState(t, workers)
+	var err error
+	run.writer, err = state.NewPBinRangeWriterWithLimitsForTest(run.agg, kv.CommitmentBinDomain, endTxNum, maxOps, 1<<30)
 	require.NoError(t, err)
 	return run
 }
@@ -861,7 +811,6 @@ func runPBinRangeWriterCorpusWith(t *testing.T, leaves []state.PBinLeaf, maxOps,
 	root, err := run.write(t.Context(), leaves)
 	require.NoError(t, err)
 	require.Positive(t, stampLookups(), "no row stamp was looked up")
-	pbinReviewRewritePersistedStateKey(t, agg)
 	snapshot := readPBinRangeWriterSnapshot(t, agg, root)
 	if workers > 0 && maxOps > 1 {
 		require.Greater(t, phaseActivity.Load(), int32(1), "maxOps=%d: the parallel round did not run", maxOps)
@@ -1027,8 +976,6 @@ func TestPBinDecodeFailureStopsQueuedCompute(t *testing.T) {
 		binary.BigEndian.PutUint64(key[len(key)-8:], uint64(i+1))
 		leaves[i] = state.PBinLeaf{Key: key, Value: pbinRangeWriterValue(1), Stamp: 1}
 	}
-	encoded, encodeErr := pbt.EncodeOp(pbt.Op{Key: leaves[0].Key})
-	require.NoError(t, encodeErr)
 	var path string
 	var queuedBatchFlushes atomic.Int32
 	run.writer.SetPipelineHookForTest(func(stage string, index int) error {
@@ -1046,7 +993,11 @@ func TestPBinDecodeFailureStopsQueuedCompute(t *testing.T) {
 				return err
 			}
 			defer file.Close()
-			_, err = file.WriteAt([]byte{0, 0, 0, 0}, int64(70*(4+8+len(encoded))))
+			info, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			_, err = file.WriteAt([]byte{0}, 70*(info.Size()/int64(len(leaves))))
 			return err
 		}
 		if stage == "stage2" && index == 0 {
@@ -1065,7 +1016,7 @@ func TestPBinDecodeFailureStopsQueuedCompute(t *testing.T) {
 		return nil
 	})
 	_, writeErr := run.write(t.Context(), leaves)
-	require.ErrorContains(t, writeErr, "operation record of 0 bytes")
+	require.ErrorContains(t, writeErr, "unexpected leaf partition")
 	require.Zero(t, queuedBatchFlushes.Load(), "stage 1 decode failed, but queued batch 1 still completed compute and reached collect: %d", queuedBatchFlushes.Load())
 }
 
@@ -1152,7 +1103,7 @@ func TestPBinRejectedEndCleansRanges(t *testing.T) {
 	selectPBinRangeWriterPipeline(t)
 	db, agg := commitmenttemporal.Open(t, 8)
 	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, collateAll, false))
 	agg.WaitForFiles()
 	pattern := filepath.Join(agg.Dirs().Tmp, "pbin-range-*")
 	before, err := filepath.Glob(pattern)

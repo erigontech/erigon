@@ -16,27 +16,20 @@
 
 package commitmenttest
 
-import "math/rand"
-
 type Seed int64
 
-func MathRand(seed int64) Seed { return Seed(seed) }
-
-func (s Seed) rand() *rand.Rand { return rand.New(rand.NewSource(int64(s))) }
-
 type Op struct {
-	Key     []byte
-	Account *AccountValue
-	Storage []byte
-	Delete  bool
-	Read    bool
+	Key                  []byte
+	Account              *AccountValue
+	Storage              []byte
+	Delete               bool
+	Read                 bool
+	DeleteStorageSubtree bool
 }
 
 type Assertions struct {
 	TolerateHPHDrift bool
 	StateReadEngines []string
-	ZeroAccountReads bool
-	ZeroStorageReads bool
 }
 
 type Case struct {

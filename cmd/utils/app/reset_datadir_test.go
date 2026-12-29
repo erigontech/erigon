@@ -18,19 +18,26 @@ package app
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 )
 
@@ -75,7 +82,7 @@ func TestGetChainNameFromChainData_OldSchema(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "mainnet", 1)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, nil, logger, chainDataDir)
+	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err, "should not fail on a DB with only metadata tables")
 	require.True(t, result.Ok, "chain name should be detected")
 	require.Equal(t, "mainnet", result.Value)
@@ -98,7 +105,7 @@ func TestGetChainNameFromChainData_CurrentSchema(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "mainnet", 1)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, nil, logger, chainDataDir)
+	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err, "should not fail on a current-schema DB")
 	require.True(t, result.Ok)
 	require.Equal(t, "mainnet", result.Value)
@@ -120,7 +127,7 @@ func TestGetChainNameFromChainData_NonMainnet(t *testing.T) {
 	writeChainMetadata(t, ctx, db, "sepolia", 11155111)
 	db.Close()
 
-	result, err := getChainNameFromChainData(ctx, nil, logger, chainDataDir)
+	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err)
 	require.True(t, result.Ok)
 	require.Equal(t, "sepolia", result.Value)
@@ -142,7 +149,7 @@ func TestGetChainNameFromChainData_EmptyDB(t *testing.T) {
 	db.Close()
 
 	// No chain metadata written — the function should return Ok=false with no error.
-	result, err := getChainNameFromChainData(ctx, nil, logger, chainDataDir)
+	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.NoError(t, err)
 	require.False(t, result.Ok, "empty DB should not yield a chain name")
 }
@@ -154,7 +161,7 @@ func TestGetChainNameFromChainData_NonExistentDir(t *testing.T) {
 	logger := log.New()
 	chainDataDir := filepath.Join(t.TempDir(), "nonexistent", "chaindata")
 
-	result, err := getChainNameFromChainData(ctx, nil, logger, chainDataDir)
+	result, err := getChainNameFromChainData(ctx, logger, chainDataDir)
 	require.Error(t, err)
 	require.False(t, result.Ok)
 }
@@ -190,5 +197,65 @@ func TestResetKeepLocalSnapshotsFlag(t *testing.T) {
 		}
 		require.NoError(t, err, "%v", tc.args)
 		require.Equal(t, tc.keep, keep, "%v", tc.args)
+	}
+}
+
+func newTestResetCommand() *cli.Command {
+	dataDir, chainFlag, dryRun, keepLocal, local, mixed, preverified := utils.DataDirFlag, utils.ChainFlag, dryRunFlag, keepLocalSnapshotsFlag, removeLocalFlag, allowMixedStateFlag, PreverifiedFlag
+	return &cli.Command{
+		Name:   "reset",
+		Flags:  []cli.Flag{&dataDir, &chainFlag, &dryRun, &keepLocal, &local, &mixed, &preverified},
+		Action: resetCliAction,
+	}
+}
+
+func TestResetOnLegacyDatadirLoadsTheDefaultTrie(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+		t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+		require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'domain/v2.0-commitment.0-1.kv' = '0000000000000000000000000000000000000000'\n"), 0o644))
+
+		require.NoError(t, newTestResetCommand().Run(t.Context(), []string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--dry-run", "--preverified", "local"}))
+		require.Equal(t, statecfg.DefaultCommitmentV3, statecfg.ExperimentalCommitmentV3, "reset is the way off the legacy trie, so the legacy files must not select the manifest")
+	})
+}
+
+func TestResetKeepsMarkerWithRetainedBeaconSegment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	t.Setenv(snapcfg.RemotePreverifiedEnvKey, "")
+	const name = "v1.1-000000-000100-beaconblocks.seg"
+	for _, tc := range []struct {
+		title    string
+		marked   bool
+		args     []string
+		segment  bool
+		markerAt bool
+	}{
+		{title: "no marker", segment: true},
+		{title: "default", marked: true},
+		{title: "keep local", marked: true, args: []string{"--keep-local-snapshots"}, segment: true, markerAt: true},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			require.NoError(t, os.WriteFile(dirs.PreverifiedPath(), []byte("'"+name+"' = '1212121212121212121212121212121212121212'\n"), 0o600))
+			marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+			segment := filepath.Join(dirs.Snap, name)
+			require.NoError(t, os.WriteFile(segment, []byte("local build"), 0o600))
+			if tc.marked {
+				require.NoError(t, os.WriteFile(marker, []byte("private\n"), 0o600))
+			}
+
+			require.NoError(t, newTestResetCommand().Run(t.Context(), append([]string{"reset", "--datadir", dirs.DataDir, "--chain", "mainnet", "--preverified", "local"}, tc.args...)))
+
+			_, segmentErr := os.Stat(segment)
+			_, markerErr := os.Stat(marker)
+			if tc.marked && segmentErr == nil {
+				require.NoError(t, markerErr, "reset kept private data under its published name without the marker")
+			}
+			require.Equal(t, tc.segment, segmentErr == nil, "segment kept")
+			require.Equal(t, tc.markerAt, markerErr == nil, "marker kept")
+		})
 	}
 }

@@ -39,10 +39,10 @@ import (
 type GetHeaderFunc = func(hash common.Hash, number uint64) (*types.Header, error)
 
 // DeriveForRange replays transactions fromIdx..toIdx-1 (0-based within the block)
-// against the provided IntraBlockState and returns receipts for each.
+// against the provided TransactionState and returns receipts for each.
 //
 // The caller is responsible for:
-//   - Creating the IntraBlockState with the correct state reader (history or live)
+//   - Creating the TransactionState with the correct state reader (history or live)
 //   - Providing a GasPool with the block's gas limit
 //   - Providing the GetHeader function for BLOCKHASH resolution
 //
@@ -55,7 +55,7 @@ func DeriveForRange(
 	txns types.Transactions,
 	fromIdx int,
 	toIdx int,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -71,9 +71,13 @@ func DeriveForRange(
 
 	blockNum := header.Number.Uint64()
 	gasUsed := new(protocol.GasUsed)
-	noopWriter := state.NewNoopWriter()
 	hashFn := protocol.GetHashFn(header, getHeader)
 	vmCfg := vm.Config{}
+
+	// Each tx runs in a fresh per-transaction state over the one shared block store,
+	// not a single reused state re-pointed across the block; EndTx publishes each tx's
+	// writes to that store so the next tx reads them.
+	bs, reader := ts.BlockState(), ts.StateReader()
 
 	// If starting mid-block, we need to replay 0..fromIdx-1 first to get
 	// cumulative gas and state to the right point. We discard those receipts.
@@ -83,9 +87,13 @@ func DeriveForRange(
 			return nil, ctx.Err()
 		default:
 		}
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
-		_, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, noopWriter, header, txns[i], gasUsed, vmCfg, evm)
+		cur := state.AcquireExec(reader, bs, blockNum, i)
+		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+		_, err := protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
+		if err == nil {
+			err = EndTx(cur, evm.ChainRules(), nil)
+		}
+		state.ReleasePooled(cur)
 		if err != nil {
 			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d (warmup): %w", i, err)
 		}
@@ -99,22 +107,49 @@ func DeriveForRange(
 			return nil, ctx.Err()
 		default:
 		}
-		ibs.SetTxContext(blockNum, i)
-		evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, ibs, header, vmCfg)
-
-		receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
-			return protocol.ApplyTransactionWithEVM(cfg, engine, gp, ibs, noopWriter, header, txns[i], gasUsed, vmCfg, evm)
-		})
+		receipt, err := func() (*types.Receipt, error) {
+			cur := state.AcquireExec(reader, bs, blockNum, i)
+			defer state.ReleasePooled(cur)
+			evm := protocol.CreateEVM(cfg, hashFn, engine, accounts.NilAddress, cur, header, vmCfg)
+			receipt, err := applyCancellable(ctx, evm, func() (*types.Receipt, error) {
+				return protocol.ApplyTransactionWithEVM(cfg, engine, gp, cur, header, txns[i], gasUsed, vmCfg, evm)
+			})
+			if err != nil {
+				return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
+			}
+			if evm.Cancelled() {
+				return nil, fmt.Errorf("receipts.DeriveForRange: execution aborted (context cancelled)")
+			}
+			if err := EndTx(cur, evm.ChainRules(), nil); err != nil {
+				return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
+			}
+			return receipt, nil
+		}()
 		if err != nil {
-			return nil, fmt.Errorf("receipts.DeriveForRange: replay tx %d: %w", i, err)
-		}
-		if evm.Cancelled() {
-			return nil, fmt.Errorf("receipts.DeriveForRange: execution aborted (context cancelled)")
+			return nil, err
 		}
 		receipts = append(receipts, receipt)
 	}
 
 	return receipts, nil
+}
+
+// EndTx publishes a versioned state's finished tx to its version map, where the next tx reads it.
+// A non-nil stateWriter also receives the tx's writes.
+func EndTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	writes, err := ts.FinalizedWrites(rules)
+	defer writes.ReleaseMaps() // the flush copies values into version-map cells
+	if err != nil {
+		return err
+	}
+	ts.FlushWritesToVersionMap(writes)
+	if stateWriter != nil {
+		if err := ts.WriteFlushedTo(writes, stateWriter); err != nil {
+			return err
+		}
+	}
+	ts.ResetCallIO()
+	return nil
 }
 
 // applyCancellable runs apply with the EVM wired to ctx: a cancelled context aborts it
@@ -133,11 +168,11 @@ func DeriveBlockReceipts(
 	engine rules.EngineReader,
 	header *types.Header,
 	txns types.Transactions,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
-	return DeriveForRange(ctx, cfg, engine, header, txns, 0, len(txns), ibs, gp, getHeader)
+	return DeriveForRange(ctx, cfg, engine, header, txns, 0, len(txns), ts, gp, getHeader)
 }
 
 // DeriveFields populates BlockHash, FirstLogIndexWithinBlock, and (when
@@ -174,7 +209,7 @@ func DerivePriorReceipts(
 	startTxIndex int,
 	blockStartTxNum uint64,
 	tx kv.TemporalTx,
-	ibs *state.IntraBlockState,
+	ts *state.TransactionState,
 	gp *protocol.GasPool,
 	getHeader GetHeaderFunc,
 ) (types.Receipts, error) {
@@ -197,8 +232,11 @@ func DerivePriorReceipts(
 			TxnHash:       txns[i].Hash(),
 			TxNum:         txNum,
 			DontCalcBloom: true,
-		})
-		if err != nil || !ok {
+		}, i)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
 			allCached = false
 			break
 		}
@@ -209,5 +247,5 @@ func DerivePriorReceipts(
 	}
 
 	// Fall back to replay.
-	return DeriveForRange(ctx, cfg, engine, header, txns, 0, startTxIndex, ibs, gp, getHeader)
+	return DeriveForRange(ctx, cfg, engine, header, txns, 0, startTxIndex, ts, gp, getHeader)
 }

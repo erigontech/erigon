@@ -39,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -166,10 +165,8 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		defer func() { _ = dir.RemoveAll(outputDirs.DataDir) }()
 	}
 
-	oldBin, oldHexBin, oldV3, oldHash, oldSchema := statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema
-	defer func() {
-		statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema = oldBin, oldHexBin, oldV3, oldHash, oldSchema
-	}()
+	restoreConfig := capturePBTCommitmentConfig()
+	defer restoreConfig()
 
 	sourceSettings, err := dbstate.ReadErigonDBSettings(sourceDirs)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -243,7 +240,7 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 			return err
 		}
 	}
-	sourceRawDB, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, sourceDirs.Chaindata), true)
+	sourceRawDB, err := openPBTChaindata(ctx, sourceDirs.Chaindata, true)
 	if err != nil {
 		return fmt.Errorf("commitment convert-pbt: open source: %w", err)
 	}
@@ -581,10 +578,10 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 	} else if found {
 		hexRoot = hexRootValue.Hex()
 	} else if detectedV3 {
-		oldBin, oldHexBin, oldV3, oldHash, oldSchema := statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema
+		restoreTarget := capturePBTCommitmentConfig()
 		statecfg.ConfigureCommitmentV3Records(true)
 		hexRootValue, sourceFound, hexErr := pbtAttachHexRoot(ctx, sourceDirs, sourceSettings, point.BlockNum, point.TxNum, logger)
-		statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema = oldBin, oldHexBin, oldV3, oldHash, oldSchema
+		restoreTarget()
 		if hexErr != nil {
 			return hexErr
 		}
@@ -730,7 +727,7 @@ func pbtResumeRejectOutputMDBXState(ctx context.Context, dirs datadir.Dirs) erro
 	} else if err != nil {
 		return fmt.Errorf("commitment convert-pbt: inspect output MDBX: %w", err)
 	}
-	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	db, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return fmt.Errorf("commitment convert-pbt: inspect output MDBX: %w", err)
 	}
@@ -764,7 +761,7 @@ func checkPBTChainName(ctx context.Context, dirs datadir.Dirs, expected, command
 	if expected == "" {
 		return nil
 	}
-	rawDB, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	rawDB, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return fmt.Errorf("%s: open %s chain config: %w", command, role, err)
 	}
@@ -838,9 +835,9 @@ func readPBTResumeBase(ctx context.Context, sourceDirs, outputDirs datadir.Dirs,
 		if manifest.TrieHash != settings.TrieHashName() {
 			return pbtResumeBase{}, fmt.Errorf("commitment convert-pbt: resume manifest trie_hash %q differs from settings %q", manifest.TrieHash, settings.TrieHashName())
 		}
-		sourceConfig := capturePBTCommitmentConfig()
+		restoreSource := capturePBTCommitmentConfig()
 		configurePBTSourceVariant(settings)
-		defer sourceConfig.restore()
+		defer restoreSource()
 		point, err := readPBinSourcePoint(ctx, outputDirs, settings, false, logger)
 		if err != nil {
 			return pbtResumeBase{}, err
@@ -868,33 +865,13 @@ func readPBTResumeBase(ctx context.Context, sourceDirs, outputDirs datadir.Dirs,
 	return pbtResumeBase{settings: sourceSettings, point: point, state: state, stateEnd: stateEnd}, nil
 }
 
-type pbtCommitmentConfig struct {
-	bin      bool
-	hexBin   bool
-	parallel bool
-	v3       bool
-	hash     string
-	schema   statecfg.SchemaGen
-}
-
-func capturePBTCommitmentConfig() pbtCommitmentConfig {
-	return pbtCommitmentConfig{
-		bin:      statecfg.ExperimentalBinCommitment,
-		hexBin:   statecfg.ExperimentalHexBinCommitment,
-		parallel: statecfg.ExperimentalParallelCommitment,
-		v3:       statecfg.ExperimentalCommitmentV3,
-		hash:     statecfg.BinCommitmentHash,
-		schema:   statecfg.Schema,
+func capturePBTCommitmentConfig() func() {
+	bin, hexBin := statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment
+	v3, hash, schema := statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema
+	return func() {
+		statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = bin, hexBin
+		statecfg.ExperimentalCommitmentV3, statecfg.BinCommitmentHash, statecfg.Schema = v3, hash, schema
 	}
-}
-
-func (c *pbtCommitmentConfig) restore() {
-	statecfg.ExperimentalBinCommitment = c.bin
-	statecfg.ExperimentalHexBinCommitment = c.hexBin
-	statecfg.ExperimentalParallelCommitment = c.parallel
-	statecfg.ExperimentalCommitmentV3 = c.v3
-	statecfg.BinCommitmentHash = c.hash
-	statecfg.Schema = c.schema
 }
 
 func readPBTResumeState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, logger log.Logger) ([]byte, uint64, error) {
@@ -1354,75 +1331,20 @@ func pbtResumeSourceFilesEnd(dirs datadir.Dirs, stepSize uint64) (uint64, error)
 }
 
 func pbtResumeRejectMDBXState(tx kv.TemporalTx, stepSize, sourceEnd uint64) error {
-	tables := []struct {
-		domain kv.Domain
-		table  string
-	}{
-		{domain: kv.AccountsDomain, table: kv.TblAccountVals},
-		{domain: kv.StorageDomain, table: kv.TblStorageVals},
-	}
-	for _, item := range tables {
-		if err := pbtResumeRejectMDBXTable(tx, item.domain, item.table, stepSize, sourceEnd); err != nil {
-			return err
+	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
+		key, err := kv.FirstKey(tx, statecfg.Schema.GetDomainCfg(domain).ValuesTable)
+		if err != nil {
+			return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s: %w", domain, err)
 		}
-	}
-	cursor, err := tx.Cursor(kv.TblCodeVals)
-	if err != nil {
-		return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s: %w", kv.CodeDomain, err)
-	}
-	defer cursor.Close()
-	var previousKey []byte
-	for key, _, cursorErr := cursor.First(); key != nil; key, _, cursorErr = cursor.Next() {
-		if cursorErr != nil {
-			cursor.Close()
-			return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s: %w", kv.CodeDomain, cursorErr)
-		}
-		if len(key) < 8 {
-			cursor.Close()
-			return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s row %x has invalid step", kv.CodeDomain, key)
-		}
-		bareKey := key[:len(key)-8]
-		if bytes.Equal(bareKey, previousKey) {
+		if key == nil {
 			continue
 		}
-		previousKey = bytes.Clone(bareKey)
-		step := kv.Step(^binary.BigEndian.Uint64(key[len(key)-8:]))
-		if err := pbtResumeCheckMDBXRow(kv.CodeDomain, bareKey, step, stepSize, sourceEnd); err != nil {
-			cursor.Close()
-			return err
-		}
-	}
-	cursor.Close()
-	return nil
-}
-
-func pbtResumeRejectMDBXTable(tx kv.TemporalTx, domain kv.Domain, table string, stepSize, sourceEnd uint64) error {
-	cursor, err := tx.CursorDupSort(table)
-	if err != nil {
-		return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s: %w", domain, err)
-	}
-	defer cursor.Close()
-	for key, value, cursorErr := cursor.First(); key != nil; key, value, cursorErr = cursor.NextNoDup() {
-		if cursorErr != nil {
-			cursor.Close()
-			return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s: %w", domain, cursorErr)
-		}
-		if len(value) < 8 {
-			cursor.Close()
+		if len(key) < 8 {
 			return fmt.Errorf("commitment convert-pbt: inspect source MDBX %s row %x has invalid step", domain, key)
 		}
-		step := kv.Step(^binary.BigEndian.Uint64(value[:8]))
-		if err := pbtResumeCheckMDBXRow(domain, key, step, stepSize, sourceEnd); err != nil {
-			cursor.Close()
-			return err
+		if ^binary.BigEndian.Uint64(key) > sourceEnd/stepSize {
+			return fmt.Errorf("commitment convert-pbt: source MDBX %s row %x is past source files end txNum %d", domain, key[8:], sourceEnd)
 		}
-	}
-	return nil
-}
-
-func pbtResumeCheckMDBXRow(domain kv.Domain, key []byte, step kv.Step, stepSize, sourceEnd uint64) error {
-	if step.ToTxNum(stepSize) > sourceEnd {
-		return fmt.Errorf("commitment convert-pbt: source MDBX %s row %x is past source files end txNum %d", domain, key, sourceEnd)
 	}
 	return nil
 }

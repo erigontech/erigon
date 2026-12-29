@@ -1,11 +1,8 @@
 package registry
 
 import (
-	"maps"
 	"sync"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 type timeBasedRateLimiter struct {
@@ -44,45 +41,44 @@ func (r *timeBasedRateLimiter) tryAcquire() bool {
 	return false
 }
 
-type tokenBucketLimiter struct {
-	limiter    *rate.Limiter
-	lastAccess time.Time
+// peerLimiterNow is the clock of new per-peer limiters, so that a test can keep a registered limiter in one window.
+var peerLimiterNow = time.Now
+
+// peerTimeBasedRateLimiter gives every key its own counter. All keys share one window and one limit, read once per
+// window.
+type peerTimeBasedRateLimiter struct {
+	mu          sync.Mutex
+	duration    time.Duration
+	maxRequests func() int
+	start       time.Time
+	limit       int
+	counters    map[string]int
+	now         func() time.Time
 }
 
-type tokenBucketRateLimiter struct {
-	limiter   map[string]*tokenBucketLimiter
-	mu        sync.Mutex
-	rate      rate.Limit
-	burst     int
-	lastSweep time.Time
-}
-
-func newTokenBucketRateLimiter(ratePerSecond float64, burst int) *tokenBucketRateLimiter {
-	return &tokenBucketRateLimiter{
-		limiter: make(map[string]*tokenBucketLimiter),
-		rate:    rate.Limit(ratePerSecond),
-		burst:   burst,
+func newPeerTimeBasedRateLimiter(duration time.Duration, maxRequests func() int) *peerTimeBasedRateLimiter {
+	return &peerTimeBasedRateLimiter{
+		duration:    duration,
+		maxRequests: maxRequests,
+		counters:    make(map[string]int),
+		now:         peerLimiterNow,
 	}
 }
 
-func (r *tokenBucketRateLimiter) acquire(key string) bool {
+func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	now := time.Now()
-	if now.Sub(r.lastSweep) > 10*time.Second {
-		r.lastSweep = now
-		maps.DeleteFunc(r.limiter, func(_ string, l *tokenBucketLimiter) bool {
-			return now.Sub(l.lastAccess) > 3*time.Minute
-		})
+	now := r.now()
+	if now.Sub(r.start) > r.duration {
+		r.start = now
+		r.limit = r.maxRequests()
+		r.counters = make(map[string]int)
 	}
 
-	limiter, ok := r.limiter[key]
-	if !ok {
-		limiter = &tokenBucketLimiter{limiter: rate.NewLimiter(r.rate, r.burst)}
-		r.limiter[key] = limiter
+	if r.counters[key] >= r.limit {
+		return false
 	}
-
-	limiter.lastAccess = now
-	return limiter.limiter.Allow()
+	r.counters[key]++
+	return true
 }

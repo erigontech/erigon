@@ -19,6 +19,9 @@ package jsonrpc
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
+	"math/big"
 	"strings"
 	"testing"
 
@@ -29,26 +32,43 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/commitment/witness/opstream"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
+	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
+	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/rpc/transactions"
 )
 
 // fakeStateReader is a minimal state.StateReader backed by an in-memory account
 // map, used to exercise RecordingState predicates without a database.
 type fakeStateReader struct {
 	accounts map[common.Address]*accounts.Account
+	codes    map[common.Address][]byte
 }
 
 func (r *fakeStateReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
@@ -72,9 +92,13 @@ func (r *fakeStateReader) ReadAccountStorage(address accounts.Address, key accou
 	return uint256.Int{}, false, nil
 }
 
-func (r *fakeStateReader) ReadAccountCode(address accounts.Address) ([]byte, error) { return nil, nil }
+func (r *fakeStateReader) ReadAccountCode(address accounts.Address) ([]byte, error) {
+	return r.codes[address.Value()], nil
+}
 
-func (r *fakeStateReader) ReadAccountCodeSize(address accounts.Address) (int, error) { return 0, nil }
+func (r *fakeStateReader) ReadAccountCodeSize(address accounts.Address) (int, error) {
+	return len(r.codes[address.Value()]), nil
+}
 
 func (r *fakeStateReader) ReadAccountIncarnation(address accounts.Address) (uint64, error) {
 	return 0, nil
@@ -220,12 +244,8 @@ func TestEmptyCodeTrigger_OnAccountLoad(t *testing.T) {
 	})
 }
 
-// TestCollectAccessedState_Legacy7702Designator asserts the legacy code set carries the
-// EIP-7702 delegation designator. For a delegated account the designator is read first
-// (AccessedCode[A]=designator) then overwritten by the resolved target code on the second
-// read (AccessedCode[A]=target, last-write-wins); the designator survives only in
-// PreStateCode. Without it, stateless verification of a block touching the delegated
-// account recomputes the wrong state root.
+// A legacy witness needs the original EIP-7702 delegation indicator to verify
+// the state root, even when AccessedCode holds only the delegate's code.
 func TestCollectAccessedState_Legacy7702Designator(t *testing.T) {
 	eoa := common.HexToAddress("0x1111111111111111111111111111111111111111")
 	target := common.HexToAddress("0x3fc8c2b6e4ea901721aef251c67bc7c2591a1e1f")
@@ -250,6 +270,86 @@ func TestCollectAccessedState_Legacy7702Designator(t *testing.T) {
 	if !sawDesignator {
 		t.Fatal("legacy witness codes missing the EIP-7702 designator (present only in PreStateCode)")
 	}
+}
+
+func TestRecordingStateCodeReadAfterRevertedWrite(t *testing.T) {
+	for _, operation := range []string{"code", "size", "delegation"} {
+		t.Run(operation, func(t *testing.T) {
+			writer := accounts.InternAddress(common.HexToAddress("0x11"))
+			reader := accounts.InternAddress(common.HexToAddress("0x22"))
+			code := []byte{0x60, 0x01, 0x00}
+			codeHash := accounts.InternCodeHash(crypto.Keccak256Hash(code))
+			inner := &fakeStateReader{
+				accounts: map[common.Address]*accounts.Account{
+					writer.Value(): {Nonce: 1, Root: empty.RootHash, CodeHash: accounts.EmptyCodeHash},
+					reader.Value(): {Nonce: 1, Root: empty.RootHash, CodeHash: codeHash},
+				},
+				codes: map[common.Address][]byte{reader.Value(): code},
+			}
+			recorded := NewRecordingState(inner)
+			ts := state.New(recorded)
+			defer ts.Close()
+			transactions.VersionedBlockState(ts)
+			ts.WithTxContext(1, 0)
+			read := func() error {
+				switch operation {
+				case "size":
+					_, err := ts.GetCodeSize(reader)
+					return err
+				case "delegation":
+					_, _, err := ts.GetDelegatedDesignation(reader, false)
+					return err
+				default:
+					_, err := ts.GetCode(reader)
+					return err
+				}
+			}
+			snapshot := ts.PushSnapshot()
+			require.NoError(t, ts.SetCode(writer, code, tracing.CodeChangeContractCreation))
+			require.NoError(t, read())
+			require.Empty(t, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
+			ts.RevertToSnapshot(snapshot, nil)
+			require.NoError(t, read())
+			require.Equal(t, []hexutil.Bytes{code}, collectAccessedState(recorded, witnessModeCanonical).SortedCodes)
+		})
+	}
+}
+
+func TestWitnessReplayRevertsCodeWrites(t *testing.T) {
+	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
+	ts := state.NewVersionedBlock(replay)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
+	outer := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.Address{1}), code.Bytes, tracing.CodeChangeContractCreation))
+	inner := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(accounts.InternAddress(common.Address{2}), code.Bytes, tracing.CodeChangeContractCreation))
+
+	ts.RevertToSnapshot(inner, nil)
+	require.Equal(t, code.Bytes, replay.codeUpdates[code.Hash.Value()])
+	ts.RevertToSnapshot(outer, nil)
+	require.Empty(t, replay.codeUpdates)
+}
+
+func TestWitnessReplayRevertsRedelegation(t *testing.T) {
+	replay := &witnessStateless{t: trie.NewInMemoryTrie(nil), codeUpdates: make(map[common.Hash][]byte)}
+	ts := state.NewVersionedBlock(replay)
+	defer ts.Close()
+	ts.WithTxContext(1, 0)
+
+	authority := accounts.InternAddress(common.Address{1})
+	first := accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{2})))
+	second := accounts.NewCode(types.AddressToDelegation(accounts.InternAddress(common.Address{3})))
+	require.NoError(t, ts.SetCode(authority, first.Bytes, tracing.CodeChangeAuthorization))
+	snapshot := ts.PushSnapshot()
+	require.NoError(t, ts.SetCode(authority, second.Bytes, tracing.CodeChangeAuthorization))
+	require.Equal(t, second.Bytes, replay.codeUpdates[second.Hash.Value()])
+
+	ts.RevertToSnapshot(snapshot, nil)
+	require.NotContains(t, replay.codeUpdates, second.Hash.Value())
+	require.Equal(t, first.Bytes, replay.codeUpdates[first.Hash.Value()])
 }
 
 // TestCollectAccessedState_KeysOnlyExistingAccounts asserts that a 20-byte address
@@ -482,74 +582,58 @@ func TestWitnessReaderComposition(t *testing.T) {
 // TestBuildWitnessResultHeadCapture_FailsClosedOnBadParent drives the head-capture build
 // with a tip-pinned tx used as the parent of an older block, so the pinned commitment
 // plane does not match parent(B). The build must fail a validation gate and return no
-// result — a wrong witness is never produced.
+// result — a wrong witness is never produced. On a cache-only head-capture node nothing
+// is cached and the block serves out-of-window: a miss never falls through to a history
+// recompute.
 func TestBuildWitnessResultHeadCapture_FailsClosedOnBadParent(t *testing.T) {
-	previousSchema := statecfg.Schema
-	statecfg.EnableHistoricalCommitment()
-	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	for _, tc := range []struct {
+		name      string
+		cacheOnly bool
+	}{
+		{"nil cache", false},
+		{"cache only", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			previousSchema := statecfg.Schema
+			statecfg.EnableHistoricalCommitment()
+			t.Cleanup(func() { statecfg.Schema = previousSchema })
 
-	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	ctx := context.Background()
+			m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+			ctx := context.Background()
 
-	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
-	}))
+			require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+				return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+			}))
 
-	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+			api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+			if tc.cacheOnly {
+				api.witnessCache = newWitnessResultCache(96, 0, true /*headCapture*/, true /*cacheOnly*/)
+			}
 
-	tx, err := api.db.BeginTemporalRo(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
+			tx, err := api.db.BeginTemporalRo(ctx)
+			require.NoError(t, err)
+			defer tx.Rollback()
 
-	// Block 3 is a non-empty old block; a tx pinned at the committed tip carries the
-	// wrong parent commitment for it.
-	const blockNum = uint64(3)
-	bn := rpc.BlockNumber(blockNum)
-	info, err := api.resolveWitnessBlock(ctx, tx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.NoError(t, err)
+			// Block 3 is a non-empty old block; a tx pinned at the committed tip carries the
+			// wrong parent commitment for it.
+			const blockNum = uint64(3)
+			bn := rpc.BlockNumber(blockNum)
+			info, err := api.resolveWitnessBlock(ctx, tx, rpc.BlockNumberOrHash{BlockNumber: &bn})
+			require.NoError(t, err)
 
-	result, err := api.buildWitnessResultHeadCapture(ctx, tx, &rollingPin{tx: tx}, nil, info, witnessModeLegacy, witnessTrieMPT)
-	require.Error(t, err, "a mispinned parent must fail a validation gate")
-	require.Nil(t, result, "no witness is produced on gate failure")
-}
+			result, err := api.buildWitnessResultHeadCapture(ctx, tx, &rollingPin{tx: tx}, nil, info, witnessModeLegacy, witnessTrieMPT)
+			require.Error(t, err, "a mispinned parent must fail a validation gate")
+			require.Nil(t, result, "no witness is produced on gate failure")
+			if !tc.cacheOnly {
+				return
+			}
+			require.Equal(t, 0, api.witnessCache.Len(), "a gate failure caches nothing")
 
-// TestHeadCaptureFailClosedYieldsOutOfWindow is the end-to-end fail-closed guard: a stale
-// parent view (the committed tip pinned as the parent of an older block) fails a witness
-// validation gate, so the build returns an error and no result. On a cache-only head-capture
-// node nothing is cached and the block serves out-of-window — a wrong witness is never
-// produced and a miss never falls through to a history recompute.
-func TestHeadCaptureFailClosedYieldsOutOfWindow(t *testing.T) {
-	previousSchema := statecfg.Schema
-	statecfg.EnableHistoricalCommitment()
-	t.Cleanup(func() { statecfg.Schema = previousSchema })
-
-	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	ctx := context.Background()
-	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
-		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
-	}))
-
-	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
-	api.witnessCache = newWitnessResultCache(96, 0, true /*headCapture*/, true /*cacheOnly*/)
-
-	tx, err := api.db.BeginTemporalRo(ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	const blockNum = uint64(3)
-	bn := rpc.BlockNumber(blockNum)
-	info, err := api.resolveWitnessBlock(ctx, tx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.NoError(t, err)
-
-	// The tip-pinned tx carries block 13's commitment, not parent(3): a validation gate fails.
-	result, err := api.buildWitnessResultHeadCapture(ctx, tx, &rollingPin{tx: tx}, nil, info, witnessModeLegacy, witnessTrieMPT)
-	require.Error(t, err, "a stale parent view must fail a validation gate")
-	require.Nil(t, result, "no wrong witness is produced on gate failure")
-	require.Equal(t, 0, api.witnessCache.Len(), "a gate failure caches nothing")
-
-	served, err := api.ExecutionWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn}, nil, nil)
-	require.ErrorIs(t, err, errWitnessOutOfWindow, "cache-only never recomputes a failed block from history")
-	require.Nil(t, served)
+			served, err := api.ExecutionWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn}, nil, nil)
+			require.ErrorIs(t, err, errWitnessOutOfWindow, "cache-only never recomputes a failed block from history")
+			require.Nil(t, served)
+		})
+	}
 }
 
 // TestExecutionWitnessCacheOnlyServe pins the Task 7 cache-only serve contract for a
@@ -579,6 +663,9 @@ func TestExecutionWitnessCacheOnlyServe(t *testing.T) {
 		result, err := api.ExecutionWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn}, nil, nil)
 		require.ErrorIs(t, err, errWitnessOutOfWindow)
 		require.Nil(t, result, "a cache-only miss must not build a witness")
+		result, err = api.ExecutionWitness(ctx, rpc.BlockNumberOrHashWithNumber(1_000_000), nil, nil)
+		require.ErrorIs(t, err, errWitnessOutOfWindow)
+		require.Nil(t, result)
 	})
 
 	t.Run("canonical mode returns canonical-unavailable, not out-of-window", func(t *testing.T) {
@@ -706,6 +793,10 @@ func TestGetWitnessHeadCaptureOutOfWindowWhenPruned(t *testing.T) {
 // tests do not reach: genesis, a block hash, an unknown block, and the transaction
 // index bound.
 func TestGetWitness(t *testing.T) {
+	runCommitmentV3Tests(t, testGetWitness)
+}
+
+func testGetWitness(t *testing.T, v3 bool) {
 	previousAssert, previousSchema := dbg.AssertEnabled, statecfg.Schema
 	dbg.AssertEnabled = true
 	statecfg.EnableHistoricalCommitment()
@@ -716,6 +807,7 @@ func TestGetWitness(t *testing.T) {
 	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
+	requireCommitmentVariant(t, m, v3)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	// An empty witness is the one-byte version header, not zero bytes.
@@ -795,6 +887,46 @@ func TestGetWitness(t *testing.T) {
 	}
 }
 
+func TestGetWitnessV3HistoryPastBlock(t *testing.T) {
+	m, testChain := newV3HistoryTestExecModule(t)
+	require.NoError(t, m.InsertChain(testChain))
+	requireCommitmentVariant(t, m, true)
+	ctx := context.Background()
+	debugAPI := newDebugApiForTest(m)
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	bn := rpc.BlockNumber(3)
+	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+
+	witness, err := ethAPI.GetWitness(ctx, at)
+	require.NoError(t, err)
+	require.NotEmpty(t, witness)
+	txWitness, err := ethAPI.GetTxWitness(ctx, at, 0)
+	require.NoError(t, err)
+	require.Equal(t, witness, txWitness)
+	decodedTrie := witnessStreamTrie(t, witness)
+	require.Equal(t, testChain.Blocks[1].Root(), decodedTrie.Hash())
+
+	for _, mode := range []string{"legacy", "canonical"} {
+		result, err := debugAPI.ExecutionWitness(ctx, at, &mode, nil)
+		require.NoError(t, err, "mode %s", mode)
+		require.NotEmpty(t, result.State, "mode %s state", mode)
+		require.NotEmpty(t, result.Keys, "mode %s keys", mode)
+		var accountKeys int
+		for _, key := range result.Keys {
+			if len(key) != len(common.Address{}) {
+				continue
+			}
+			accountKeys++
+			_, resolved := decodedTrie.GetAccount(crypto.Keccak256(key))
+			require.True(t, resolved, "mode %s account %x must resolve from eth_getWitness", mode, key)
+		}
+		require.NotZero(t, accountKeys, "mode %s account keys", mode)
+		root, err := ReplayExecutionWitness(result, testChain.Blocks[2], m.ChainConfig, m.Engine)
+		require.NoError(t, err, "mode %s stateless replay", mode)
+		require.Equal(t, testChain.Blocks[2].Root(), root, "mode %s post-state root", mode)
+	}
+}
+
 // TestGetWitnessRequiresCommitmentHistory pins that eth_getWitness reports the missing
 // prerequisite rather than failing deeper in the build.
 func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
@@ -806,9 +938,96 @@ func TestGetWitnessRequiresCommitmentHistory(t *testing.T) {
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 
 	bn := rpc.BlockNumber(1)
-	got, err := api.GetWitness(ctx, rpc.BlockNumberOrHash{BlockNumber: &bn})
-	require.ErrorContains(t, err, "requires commitment history")
+	at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+	got, err := api.GetWitness(ctx, at)
+	require.ErrorContains(t, err, "eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
 	require.Nil(t, got)
+
+	got, err = api.GetTxWitness(ctx, at, 0)
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, got)
+
+	witness, err := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil, nil)
+	require.ErrorContains(t, err, "debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
+	requirePrunedHistoryCode(t, err)
+	require.Nil(t, witness)
+
+	missing := rpc.BlockNumberOrHashWithNumber(1_000_000)
+	_, err = api.GetWitness(ctx, missing)
+	require.ErrorContains(t, err, "block not found")
+	_, err = newDebugApiForTest(m).ExecutionWitness(ctx, missing, nil, nil)
+	require.ErrorContains(t, err, "block not found")
+	require.NotErrorIs(t, err, state.ErrPruned)
+}
+
+func TestGetWitnessCommitmentNotAtParentBlock(t *testing.T) {
+	runCommitmentV3Tests(t, testGetWitnessCommitmentNotAtParentBlock)
+}
+
+func testGetWitnessCommitmentNotAtParentBlock(t *testing.T, v3 bool) {
+	m, _ := chainWithoutStoredCommitmentHistory(t, v3)
+	ctx := t.Context()
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	at := rpc.BlockNumberOrHashWithNumber(1)
+
+	_, witnessErr := ethAPI.GetWitness(ctx, at)
+	_, txWitnessErr := ethAPI.GetTxWitness(ctx, at, 0)
+	_, executionWitnessErr := newDebugApiForTest(m).ExecutionWitness(ctx, at, nil, nil)
+	for name, err := range map[string]error{
+		"eth_getWitness":         witnessErr,
+		"eth_getTxWitness":       txWitnessErr,
+		"debug_executionWitness": executionWitnessErr,
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorContains(t, err, "commitment trie for block 1")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
+}
+
+func TestGetWitnessRejectsPrunedCommitmentHistory(t *testing.T) {
+	previousSchema := statecfg.Schema
+	statecfg.EnableHistoricalCommitment()
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	debugAPI := newDebugApiForTest(m)
+
+	const blockNumber = 3
+	var firstTxNum uint64
+	require.NoError(t, m.DB.ViewTemporal(ctx, func(tx kv.TemporalTx) (err error) {
+		firstTxNum, err = ethAPI._txNumReader.Min(ctx, tx, blockNumber)
+		return err
+	}))
+	at := rpc.BlockNumberOrHashWithNumber(blockNumber)
+	calls := map[string]func() error{
+		"eth_getWitness":         func() error { _, err := ethAPI.GetWitness(ctx, at); return err },
+		"eth_getTxWitness":       func() error { _, err := ethAPI.GetTxWitness(ctx, at, 0); return err },
+		"debug_executionWitness": func() error { _, err := debugAPI.ExecutionWitness(ctx, at, nil, nil); return err },
+	}
+	setCommitmentStart := func(txNum uint64) {
+		db := historyFloorDB{TemporalRoDB: m.DB, starts: map[kv.Domain]uint64{kv.CommitmentDomain: txNum}}
+		ethAPI.db, debugAPI.db = db, db
+	}
+
+	setCommitmentStart(firstTxNum)
+	for name, call := range calls {
+		require.NoError(t, call(), name)
+	}
+	setCommitmentStart(firstTxNum + 1)
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorContains(t, err, "commitment history pruned")
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 // A witness whose state nodes are wrong is caught only by the stateless replay, so the
@@ -847,9 +1066,196 @@ func TestWitnessStatelessVerifyOnlyRunsUnderAssert(t *testing.T) {
 		"under the gate the stateless replay rejects a wrong witness")
 }
 
+func TestCanonicalWitnessReplaysCodeDeployedInTransaction(t *testing.T) {
+	factory, existing := common.Address{0xa1}, common.Address{0xb1}
+	runtimeCode := program.New().Sstore(1, 42).Op(vm.STOP).Bytes()
+	initcode := program.New().ReturnData(runtimeCode).Bytes()
+	factoryCode := program.New().Mstore(initcode, 0).
+		Push(len(initcode)).Push(0).Push(0).Op(vm.CREATE, vm.POP).
+		Call(nil, existing, 0, 0, 0, 0, 0).Op(vm.STOP).Bytes()
+	eth, at := replayCanonicalWitnessWithCalls(t, types.GenesisAlloc{
+		factory:  {Nonce: 1, Code: factoryCode},
+		existing: {Nonce: 1, Code: runtimeCode},
+	}, runtimeCode, factory)
+	stored, err := eth.GetStorageAt(t.Context(), existing, "0x1", &at)
+	require.NoError(t, err)
+	require.Equal(t, common.HexToHash("0x2a"), stored)
+}
+
+func TestCanonicalWitnessReplaysCodeDestroyedInEarlierTransaction(t *testing.T) {
+	factory, existing, beneficiary := common.Address{0xa1}, common.Address{0xb1}, common.Address{0xc1}
+	runtimeCode := program.New().Selfdestruct(beneficiary).Bytes()
+	initcode := program.New().ReturnData(runtimeCode).Bytes()
+	eth, at := replayCanonicalWitnessWithCalls(t, types.GenesisAlloc{
+		factory:  {Nonce: 1, Code: program.New().Create2ThenCall(initcode, 0).Bytes()},
+		existing: {Nonce: 1, Code: runtimeCode},
+	}, runtimeCode, factory, existing)
+	created := types.CreateAddress2(factory, [32]byte{}, accounts.NewCode(initcode).Hash)
+	code, err := ethGetCode(eth, t.Context(), created, &at)
+	require.NoError(t, err)
+	require.Empty(t, code)
+	balance, err := eth.GetBalance(t.Context(), beneficiary, &at)
+	require.NoError(t, err)
+	require.Equal(t, uint256.NewInt(1), (*uint256.Int)(balance))
+}
+
+func replayCanonicalWitnessWithCalls(t *testing.T, alloc types.GenesisAlloc, deployedCode []byte, calls ...common.Address) (*APIImpl, rpc.BlockNumberOrHash) {
+	t.Helper()
+	previousSchema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
+	statecfg.EnableHistoricalCommitment()
+
+	key, err := crypto.HexToECDSA("0000000000000000000000000000000000000000000000000000000000000001")
+	require.NoError(t, err)
+	alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(common.Ether)}
+	genesis := &types.Genesis{
+		Config:   chain.TestChainBerlinConfig,
+		GasLimit: 10_000_000,
+		Alloc:    alloc,
+	}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key))
+	witnessBenchEnableHistory(t, m)
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		for _, to := range calls {
+			b.AddTx(witnessBenchSignedCall(t, b, key, to, nil))
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+
+	mode := "canonical"
+	block := pack.Blocks[0]
+	at := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
+	witness, err := newDebugApiForTest(m).ExecutionWitness(t.Context(), at, &mode, nil)
+	require.NoError(t, err)
+	require.NotContains(t, witness.Codes, hexutil.Bytes(deployedCode))
+	root, err := ReplayExecutionWitness(witness, block, m.ChainConfig, m.Engine)
+	require.NoError(t, err)
+	require.Equal(t, block.Root(), root)
+	return newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil), at
+}
+
+func TestWitnessParentForAuRaGasLimit(t *testing.T) {
+	config := &chain.Config{Aura: &chain.AuRaConfig{
+		StepDuration:                     common.NewUint64(5),
+		Validators:                       &chain.ValidatorSetJson{List: []common.Address{{1}}},
+		BlockGasLimitContractTransitions: map[uint64]common.Address{0: {2}},
+	}}
+	engine, err := aura.NewAuRa(config.Aura, mdbxtest.NewTestDB(t, dbcfg.ChainDB))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, engine.Close()) })
+
+	parent := &types.Header{Number: *uint256.NewInt(1)}
+	header := &types.Header{Number: *uint256.NewInt(2), ParentHash: parent.Hash(), Difficulty: *uint256.NewInt(1)}
+	reader := witnessHeaderReader{config: config, parent: parent}
+	var gasLimitHeader *types.Header
+	syscall := func(_ accounts.Address, _ []byte, _ *state.TransactionState, h *types.Header, _ bool) ([]byte, error) {
+		gasLimitHeader = h
+		return nil, nil
+	}
+	require.NoError(t, engine.Initialize(config, reader, header, nil, syscall, nil, nil))
+	require.NotNil(t, gasLimitHeader)
+	require.Equal(t, parent.Hash(), gasLimitHeader.Hash())
+	require.Nil(t, reader.GetHeaderByHash(header.Hash()))
+}
+
+func TestExecBlockStatelesslyBalancer(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		parentTime  uint64
+		wantRewrite bool
+	}{
+		{name: "activation", parentTime: 99, wantRewrite: true},
+		{name: "after activation", parentTime: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			witness, block, config := balancerReplayWitness(t, tc.parentTime, tc.wantRewrite)
+			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()), block.Root())
+			require.NoError(t, err)
+			require.Equal(t, block.Root(), root)
+		})
+	}
+}
+
+func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
+	witness, block, config := balancerReplayWitness(t, 99, true)
+	parentNumber := block.NumberU64() - 1
+	parent := witness.headerByNumber[parentNumber]
+	parentAtWrongHeight := types.CopyHeader(parent)
+	parentAtWrongHeight.Number.SetUint64(block.NumberU64())
+
+	for _, tc := range []struct {
+		name          string
+		parent        *types.Header
+		requestedHash common.Hash
+	}{
+		{name: "missing", requestedHash: parent.Hash()},
+		{name: "wrong hash", parent: parent, requestedHash: common.Hash{}},
+		{name: "wrong number", parent: parentAtWrongHeight, requestedHash: parentAtWrongHeight.Hash()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testWitness := *witness
+			testWitness.headerByNumber = make(map[uint64]*types.Header)
+			if tc.parent != nil {
+				testWitness.headerByNumber[parentNumber] = tc.parent
+			}
+			header := block.Header()
+			header.ParentHash = tc.requestedHash
+			testBlock := types.NewBlockWithHeader(header, nil)
+			_, _, err := execBlockStatelessly(&testWitness, testBlock, config, merge.New(ethash.NewFaker()), testBlock.Root())
+			require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+		})
+	}
+}
+
+func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
+	t.Helper()
+	target := common.HexToAddress("0xc0de")
+	code := accounts.NewCode([]byte{byte(vm.STOP)})
+	config := chain.AllProtocolChanges.Copy()
+	config.BalancerTime = common.NewUint64(100)
+	config.BalancerRewriteBytecode = map[common.Address]hexutil.Bytes{target: code.Bytes}
+
+	rewriteAccount := accounts.NewAccount()
+	rewriteAccount.Balance.SetUint64(100)
+	stateTrie := trie.NewInMemoryTrie(nil)
+	addressHash := crypto.Keccak256(target[:])
+	stateTrie.UpdateAccount(addressHash, &rewriteAccount)
+	requestContract := accounts.NewAccount()
+	requestContract.Nonce = 1
+	requestContract.CodeHash = code.Hash
+	for _, address := range []accounts.Address{
+		config.GetWithdrawalRequestContract(), config.GetConsolidationRequestContract(),
+		config.GetBuilderDepositContract(), config.GetBuilderExitContract(),
+		config.GetValidatorPQRegistrationContract(), config.GetBuilderPQRegistrationContract(),
+	} {
+		value := address.Value()
+		stateTrie.UpdateAccount(crypto.Keccak256(value[:]), &requestContract)
+	}
+	nodes, err := stateTrie.RLPEncode()
+	require.NoError(t, err)
+	witness := &ExecutionWitnessResult{Codes: []hexutil.Bytes{code.Bytes}}
+	for _, node := range nodes {
+		witness.State = append(witness.State, node)
+	}
+
+	parent := &types.Header{Number: *uint256.NewInt(1), Time: parentTime, Root: stateTrie.Hash()}
+	witness.headerByNumber = map[uint64]*types.Header{1: parent}
+
+	if wantRewrite {
+		rewriteAccount.CodeHash = code.Hash
+		stateTrie.UpdateAccount(addressHash, &rewriteAccount)
+	}
+	header := &types.Header{
+		Number: *uint256.NewInt(2), Time: parentTime + 1, ParentHash: parent.Hash(),
+		GasLimit: 30_000_000, Root: stateTrie.Hash(),
+	}
+	return witness, types.NewBlockWithHeader(header, nil), config
+}
+
 type fixedParentState struct {
 	acc  map[accounts.Address]*accounts.Account
-	slot map[accounts.StorageKey]uint256.Int
+	slot map[accounts.StorageKey][]byte
 }
 
 func (p fixedParentState) GetCommittedAccount(addr accounts.Address) (*accounts.Account, bool) {
@@ -857,7 +1263,7 @@ func (p fixedParentState) GetCommittedAccount(addr accounts.Address) (*accounts.
 	return a, ok
 }
 
-func (p fixedParentState) GetCommittedStorage(_ accounts.Address, key accounts.StorageKey) (uint256.Int, bool) {
+func (p fixedParentState) GetCommittedStorage(_ accounts.Address, key accounts.StorageKey) ([]byte, bool) {
 	v, ok := p.slot[key]
 	return v, ok
 }
@@ -888,7 +1294,7 @@ func TestParentStateReaderServesTheValidationsParentState(t *testing.T) {
 	}
 	parent := fixedParentState{
 		acc:  map[accounts.Address]*accounts.Account{cached: {Nonce: 7}, absent: nil},
-		slot: map[accounts.StorageKey]uint256.Int{full: *uint256.NewInt(5), empty: {}},
+		slot: map[accounts.StorageKey][]byte{full: {5}, empty: nil},
 	}
 	for _, asserts := range []bool{false, true} {
 		dbg.AssertEnabled = asserts
@@ -918,7 +1324,7 @@ func TestParentStateReaderServesTheValidationsParentState(t *testing.T) {
 	}
 
 	dbg.AssertEnabled = true
-	wrong := fixedParentState{acc: map[accounts.Address]*accounts.Account{cached: {Nonce: 1}}, slot: map[accounts.StorageKey]uint256.Int{full: *uint256.NewInt(4)}}
+	wrong := fixedParentState{acc: map[accounts.Address]*accounts.Account{cached: {Nonce: 1}}, slot: map[accounts.StorageKey][]byte{full: {4}}}
 	r := &parentStateReader{StateReader: history, parent: wrong}
 	_, err := r.ReadAccountData(cached)
 	require.Error(t, err, "asserts reject a cached account that differs from history")
@@ -944,4 +1350,164 @@ func TestBuildAccessedStateStopsOnCancelledContext(t *testing.T) {
 	cancel()
 	_, _, err = api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil)
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+type chainWitnesses struct {
+	Legacy     [][]byte
+	Canonical  [][]byte
+	GetWitness []hexutil.Bytes
+}
+
+func requireWitnessStateSuperset(t *testing.T, hph, v3 []hexutil.Bytes, label string) {
+	t.Helper()
+	missing := countMissing(byteSet(hph), byteSet(v3))
+	require.Zero(t, missing, "%s missing %d HPH state nodes", label, missing)
+}
+
+func witnessStreamTrie(t *testing.T, witness hexutil.Bytes) *trie.Trie {
+	t.Helper()
+	decoded, err := opstream.NewWitnessFromReader(bytes.NewReader(witness), false)
+	require.NoError(t, err)
+	decodedTrie, err := trie.BuildTrieFromWitness(decoded, false)
+	require.NoError(t, err)
+	return decodedTrie
+}
+
+func witnessStreamNodes(t *testing.T, witness hexutil.Bytes) []hexutil.Bytes {
+	t.Helper()
+	nodes, err := witnessStreamTrie(t, witness).RLPEncode()
+	require.NoError(t, err)
+	out := make([]hexutil.Bytes, len(nodes))
+	for i, node := range nodes {
+		out[i] = node
+	}
+	return out
+}
+
+func requireWitnessStreamSuperset(t *testing.T, hph, v3 hexutil.Bytes, label string) {
+	t.Helper()
+	missing := countMissing(byteSet(witnessStreamNodes(t, hph)), byteSet(witnessStreamNodes(t, v3)))
+	require.Zero(t, missing, "%s missing %d HPH witness nodes", label, missing)
+}
+
+func collectChainWitnesses(t *testing.T, commitmentV3 bool, m *execmoduletester.ExecModuleTester, testChain *blockgen.ChainPack) chainWitnesses {
+	previousAssert := dbg.AssertEnabled
+	t.Cleanup(func() { dbg.AssertEnabled = previousAssert })
+	dbg.AssertEnabled = true
+	t.Cleanup(statecfg.SetCommitmentV3(commitmentV3))
+	statecfg.EnableHistoricalCommitment()
+
+	ctx := context.Background()
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	var latest uint64
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		var err error
+		latest, err = stages.GetStageProgress(tx, stages.Execution)
+		return err
+	}))
+	require.Positive(t, latest)
+	require.Equal(t, uint64(testChain.Length()), latest)
+	requireCommitmentVariant(t, m, commitmentV3)
+
+	debugAPI := newDebugApiForTest(m)
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	var out chainWitnesses
+	for n := uint64(1); n <= latest; n++ {
+		bn := rpc.BlockNumber(n)
+		at := rpc.BlockNumberOrHash{BlockNumber: &bn}
+		for _, mode := range []string{"legacy", "canonical"} {
+			result, err := debugAPI.ExecutionWitness(ctx, at, &mode, nil)
+			require.NoError(t, err, "block %d mode %s", n, mode)
+			encoded, err := json.Marshal(result)
+			require.NoError(t, err)
+			if mode == "legacy" {
+				out.Legacy = append(out.Legacy, encoded)
+			} else {
+				out.Canonical = append(out.Canonical, encoded)
+			}
+		}
+		witness, err := ethAPI.GetWitness(ctx, at)
+		require.NoError(t, err, "block %d eth_getWitness", n)
+		out.GetWitness = append(out.GetWitness, witness)
+	}
+	return out
+}
+
+func assertDualCommitmentState(t *testing.T, m *execmoduletester.ExecModuleTester, blockNum uint64) {
+	t.Helper()
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	blockHash, _, err := m.BlockReader.CanonicalHash(t.Context(), tx, blockNum)
+	require.NoError(t, err)
+	shadowRoot, err := rawdb.ReadShadowStateRoot(tx, blockHash, blockNum)
+	require.NoError(t, err)
+	require.Len(t, shadowRoot, 32)
+	require.NotEqual(t, common.Hash{}, common.BytesToHash(shadowRoot))
+	maxTxNum, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, blockNum)
+	require.NoError(t, err)
+	state, ok, err := tx.GetAsOf(kv.CommitmentBinDomain, commitmentdb.KeyCommitmentState, maxTxNum+1)
+	require.NoError(t, err)
+	require.True(t, ok)
+	_, stateBlockNum := commitmentdb.DecodeTxBlockNums(state)
+	require.Equal(t, blockNum, stateBlockNum)
+}
+
+func TestWitnessesMatchHPHUnderCommitmentV3(t *testing.T) {
+	var hph, v3, dual chainWitnesses
+	require.True(t, t.Run("hph", func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(false))
+		statecfg.EnableHistoricalCommitment()
+		m, testChain, _ := rpcdaemontest.CreateTestExecModule(t)
+		hph = collectChainWitnesses(t, false, m, testChain)
+	}))
+	require.True(t, t.Run("v3", func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(true))
+		statecfg.EnableHistoricalCommitment()
+		m, testChain, _ := rpcdaemontest.CreateTestExecModule(t)
+		v3 = collectChainWitnesses(t, true, m, testChain)
+	}))
+	require.True(t, t.Run("v3 hex+bin", func(t *testing.T) {
+		configurePBTWitnessGlobals(t, true, true)
+		m, testChain := rpcdaemontest.CreateTestExecModuleNoInsert(t, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain))
+		require.NoError(t, m.InsertChain(testChain))
+		dual = collectChainWitnesses(t, true, m, testChain)
+		for n := range dual.Legacy {
+			assertDualCommitmentState(t, m, uint64(n+1))
+		}
+	}))
+	require.Equal(t, v3, dual)
+	require.NotEmpty(t, hph.Legacy)
+	for n := range hph.Legacy {
+		var hphLegacy, v3Legacy ExecutionWitnessResult
+		require.NoError(t, json.Unmarshal(hph.Legacy[n], &hphLegacy))
+		require.NoError(t, json.Unmarshal(v3.Legacy[n], &v3Legacy))
+		requireWitnessStateSuperset(t, hphLegacy.State, v3Legacy.State, fmt.Sprintf("debug_executionWitness legacy, block %d", n+1))
+		require.Equal(t, string(hph.Canonical[n]), string(v3.Canonical[n]), "debug_executionWitness canonical, block %d", n+1)
+		requireWitnessStreamSuperset(t, hph.GetWitness[n], v3.GetWitness[n], fmt.Sprintf("eth_getWitness, block %d", n+1))
+	}
+}
+
+func TestHeadCaptureRejectsWrongTracedRoot(t *testing.T) {
+	m, testChain := newV3HistoryTestExecModule(t)
+	require.NoError(t, m.InsertChain(testChain.Slice(0, 1)))
+	pin, err := openRollingPin(t.Context(), m.DB)
+	require.NoError(t, err)
+	t.Cleanup(pin.close)
+	require.NoError(t, m.InsertChain(testChain.Slice(1, 2)))
+	committed, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer committed.Rollback()
+	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+	bn := rpc.BlockNumber(2)
+	info, err := api.resolveWitnessBlock(t.Context(), committed, rpc.BlockNumberOrHash{BlockNumber: &bn})
+	require.NoError(t, err)
+	header := info.Block.Header()
+	header.Root = common.Hash{0xde, 0xad}
+	info.Block = info.Block.WithSeal(header)
+	result, err := api.buildWitnessResultHeadCapture(t.Context(), committed, pin, &commitmentdb.ParentRecords{}, info, witnessModeLegacy, witnessTrieMPT)
+	require.ErrorContains(t, err, "commitment root mismatch (traced=true)")
+	require.Nil(t, result)
 }

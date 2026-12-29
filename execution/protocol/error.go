@@ -85,10 +85,6 @@ var (
 	// by a transaction is higher than what's left in the block.
 	ErrBlobGasLimitReached = errors.New("blob gas limit reached")
 
-	// ErrMaxInitCodeSizeExceeded is returned if creation transaction provides the init code bigger
-	// than init code size limit.
-	ErrMaxInitCodeSizeExceeded = errors.New("max initcode size exceeded")
-
 	// ErrInsufficientFunds is returned if the total cost of executing a transaction
 	// is higher than the balance of the user's account.
 	ErrInsufficientFunds = errors.New("insufficient funds for gas * price + value")
@@ -112,7 +108,7 @@ var (
 	// See EIP-3607: Reject transactions from senders with deployed code.
 	ErrSenderNoEOA = errors.New("sender not an eoa")
 
-	// ErrGasLimitTooHigh is returned if the gas limit of a transaction exceeds MaxTxnGasLimit.
-	// See EIP-7825: Transaction Gas Limit Cap and EIP-8037.
+	// ErrGasLimitTooHigh is returned when the declared gas limit exceeds the cap
+	// for the active fork (EIP-7825 and EIP-8037).
 	ErrGasLimitTooHigh = errors.New("gas limit too high")
 )

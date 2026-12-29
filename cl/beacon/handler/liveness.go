@@ -18,7 +18,6 @@ package handler
 
 import (
 	"cmp"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"slices"
@@ -47,7 +46,7 @@ func (a *ApiHandler) liveness(w http.ResponseWriter, r *http.Request) (*beaconht
 	}
 
 	var idxsStr []string
-	if err := json.NewDecoder(r.Body).Decode(&idxsStr); err != nil {
+	if err := readJSONBody(w, r, maxValidatorListRequestSize, &idxsStr); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("could not decode request body: %w. request body is required", err))
 	}
 	if len(idxsStr) == 0 {
@@ -99,7 +98,7 @@ func (a *ApiHandler) liveness(w http.ResponseWriter, r *http.Request) (*beaconht
 		return nil, err
 	}
 	if currentEpochParticipation == nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not find participations for epoch %d, if this was an historical query, turn on --caplin.archive", epoch))
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("could not find participations for epoch %d, if this was an historical query, turn on --caplin.archive", epoch))
 	}
 	for idx, live := range liveSet {
 		if live.IsLive {
@@ -111,9 +110,11 @@ func (a *ApiHandler) liveness(w http.ResponseWriter, r *http.Request) (*beaconht
 		live.IsLive = currentEpochParticipation.Get(int(idx)) != 0
 	}
 
-	resp := []*live{}
+	resp := make([]*live, len(liveSet))
+	i := 0
 	for _, v := range liveSet {
-		resp = append(resp, v)
+		resp[i] = v
+		i++
 	}
 	slices.SortFunc(resp, func(a, b *live) int {
 		return cmp.Compare(a.Index, b.Index)

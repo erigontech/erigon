@@ -34,7 +34,7 @@ var beaconState []byte
 
 func TestHashTreeRoot(t *testing.T) {
 	bs := state.New(&clparams.MainnetBeaconConfig)
-	require.NoError(t, utils.DecodeSSZSnappy(bs, beaconState, int(clparams.DenebVersion)))
+	require.NoError(t, utils.DecodeSSZSnappy(bs.BeaconState, beaconState, int(clparams.DenebVersion)))
 	root, err := bs.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(root), common.HexToHash("0x9f684cf34c4ac8eb9056051f93498c552b59de6b0977c453ee099be68e58d90c"))
@@ -95,4 +95,22 @@ func TestBitlistRootWithLimitNoSentinel(t *testing.T) {
 	wellFormed, err := merkle_tree.BitlistRootWithLimit([]byte{0x03}, limit)
 	require.NoError(t, err)
 	require.NotEqual(t, empty, wellFormed)
+}
+
+func TestProgressiveContainerProofInactiveField(t *testing.T) {
+	first := common.Hash{1}
+	third := common.Hash{2}
+	zero := common.Hash{}
+	activeFields := []bool{true, false, true}
+
+	proof, err := merkle_tree.ProgressiveContainerProof(activeFields, 2, first[:], third[:])
+	require.NoError(t, err)
+
+	dense, err := merkle_tree.ProgressiveContainerProofAll(2, first[:], zero[:], third[:])
+	require.NoError(t, err)
+	require.Equal(t, dense[:len(dense)-1], proof[:len(proof)-1])
+	require.Equal(t, common.Hash{0b101}, common.Hash(proof[len(proof)-1]))
+
+	_, err = merkle_tree.ProgressiveContainerProof(activeFields, 1, first[:], third[:])
+	require.Error(t, err)
 }

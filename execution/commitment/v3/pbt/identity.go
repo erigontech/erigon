@@ -17,7 +17,6 @@
 package pbt
 
 import (
-	"encoding/binary"
 	"fmt"
 
 	"github.com/erigontech/erigon/db/kv"
@@ -34,33 +33,31 @@ func ValidateEngineIdentity(state []byte, records []StoredRecord) error {
 		return err
 	}
 	for i, record := range records {
-		if len(record.Value) == 0 || commitment.IsCommitmentStateKey(record.Key) {
-			continue
-		}
-		if _, err := DecodeRecord(record.Key, record.Value); err != nil {
-			return fmt.Errorf("stored record %d key %x: %w", i, record.Key, err)
+		if err := validateStoredRecord(i, record.Key, record.Value); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
+func validateStoredRecord(i int, key, value []byte) error {
+	if len(value) == 0 || commitment.IsCommitmentStateKey(key) {
+		return nil
+	}
+	if _, err := DecodeRecord(key, value); err != nil {
+		return fmt.Errorf("stored record %d key %x: %w", i, key, err)
+	}
+	return nil
+}
+
 func ValidateEngineStateBlob(state []byte) error {
-	if commitment.IsPBinState(state) {
-		return commitment.PBinValidateRowStateFormat(state)
-	}
-	if len(state) < 18 {
-		return fmt.Errorf("commitment state is %d bytes, want a pbin blob or envelope", len(state))
-	}
-	stateLen := int(binary.BigEndian.Uint16(state[16:18]))
-	if len(state) != 18+stateLen {
-		return fmt.Errorf("commitment state envelope claims %d bytes, %d present", stateLen, len(state)-18)
-	}
-	return commitment.PBinValidateRowStateFormat(state[18:])
+	_, err := commitment.PBinStateRootRecord(state)
+	return err
 }
 
 func ValidateEngineIdentityFromTx(tx kv.TemporalTx, domain kv.Domain) error {
 	var state []byte
-	for _, key := range [][]byte{commitment.KeyCommitmentV3State, commitment.KeyCommitmentState} {
+	for _, key := range commitment.CommitmentStateKeys {
 		value, _, err := tx.GetLatest(domain, key, kv.GetLatestOptions{})
 		if err != nil {
 			return err
@@ -71,18 +68,22 @@ func ValidateEngineIdentityFromTx(tx kv.TemporalTx, domain kv.Domain) error {
 		state = value
 		break
 	}
+	if err := ValidateEngineStateBlob(state); err != nil {
+		return err
+	}
 	iterator, err := tx.Debug().RangeLatest(domain, nil, nil, kv.Unlim)
 	if err != nil {
 		return err
 	}
 	defer iterator.Close()
-	records := make([]StoredRecord, 0)
-	for iterator.HasNext() {
+	for i := 0; iterator.HasNext(); i++ {
 		key, value, err := iterator.Next()
 		if err != nil {
 			return err
 		}
-		records = append(records, StoredRecord{Key: append([]byte(nil), key...), Value: append([]byte(nil), value...)})
+		if err := validateStoredRecord(i, key, value); err != nil {
+			return err
+		}
 	}
-	return ValidateEngineIdentity(state, records)
+	return nil
 }

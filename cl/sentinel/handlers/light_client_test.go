@@ -22,7 +22,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"math"
 	"testing"
+	"time"
 
 	"github.com/libp2p/go-libp2p"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -43,6 +45,102 @@ import (
 )
 
 var altairSlot = clparams.MainnetBeaconConfig.AltairForkEpoch*clparams.MainnetBeaconConfig.SlotsPerEpoch + 1
+
+func TestLightClientUnavailableInPhase0(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clock := eth_clock.NewEthereumClockWithNow(0, common.Hash{}, &cfg, func() time.Time { return time.Unix(0, 0) })
+	f := mock_services.NewForkChoiceStorageMock(t)
+	c := &ConsensusHandlers{beaconConfig: &cfg, ethClock: clock, forkChoiceReader: f, rateLimiter: newPeerRateLimiter()}
+	requireUnavailable := func(t *testing.T, stream *envelopeHandlerStream, err error) {
+		t.Helper()
+		require.NoError(t, err)
+		code, err := stream.response.ReadByte()
+		require.NoError(t, err)
+		require.Equal(t, byte(ResourceUnavailablePrefix), code)
+	}
+	t.Run("empty range", func(t *testing.T) {
+		stream := newHandlerTestStream(t, communication.LightClientUpdatesByRangeProtocolV1,
+			&cltypes.LightClientUpdatesByRangeRequest{StartPeriod: 0, Count: 1})
+		require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
+		_, err := stream.response.ReadByte()
+		require.ErrorIs(t, err, io.EOF)
+	})
+	update := cltypes.NewLightClientUpdate(clparams.AltairVersion, &cfg)
+	update.AttestedHeader.Beacon.Slot = altairSlot
+	f.NewestLCUpdate = update
+	f.NewestLCFinalityUpdate = update
+	t.Run("optimistic", func(t *testing.T) {
+		stream := &envelopeHandlerStream{}
+		requireUnavailable(t, stream, c.optimisticLightClientUpdateHandler(stream))
+	})
+	t.Run("finality", func(t *testing.T) {
+		stream := &envelopeHandlerStream{}
+		requireUnavailable(t, stream, c.finalityLightClientUpdateHandler(stream))
+	})
+	t.Run("bootstrap", func(t *testing.T) {
+		root := common.Hash{1}
+		bootstrap := cltypes.NewLightClientBootstrap(clparams.AltairVersion, &cfg)
+		bootstrap.Header.Beacon.Slot = altairSlot
+		f.LightClientBootstraps[root] = bootstrap
+		stream := newHandlerTestStream(t, communication.LightClientBootstrapProtocolV1, &cltypes.Root{Root: root})
+		requireUnavailable(t, stream, c.lightClientBootstrapHandler(stream))
+	})
+}
+
+func TestLightClientUpdatesRequestCost(t *testing.T) {
+	for _, tc := range []struct {
+		count uint64
+		cost  int
+	}{{0, 0}, {1, 0}, {3, 2}, {100, 99}, {101, 99}, {math.MaxUint64 - 1, 99}} {
+		t.Run(fmt.Sprint(tc.count), func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			c := &ConsensusHandlers{
+				beaconConfig: &cfg, ethClock: getEthClock(t),
+				forkChoiceReader: mock_services.NewForkChoiceStorageMock(t), rateLimiter: newPeerRateLimiter(),
+			}
+			stream := newHandlerTestStream(t, communication.LightClientUpdatesByRangeProtocolV1,
+				&cltypes.LightClientUpdatesByRangeRequest{StartPeriod: 1, Count: tc.count})
+			bucket := admitHandlerTestRequest(t, c, stream)
+			require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
+			require.Empty(t, stream.response.Bytes())
+			require.Equal(t, bucket.maxTokens-1-float64(tc.cost), bucket.tokens)
+		})
+	}
+}
+
+func TestLightClientUpdatesRejectsOverflow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	c := &ConsensusHandlers{beaconConfig: &cfg, ethClock: getEthClock(t), rateLimiter: newPeerRateLimiter()}
+	stream := newHandlerTestStream(t, communication.LightClientUpdatesByRangeProtocolV1,
+		&cltypes.LightClientUpdatesByRangeRequest{StartPeriod: math.MaxUint64 - 1, Count: 2})
+	require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
+	code, err := stream.response.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(InvalidRequestPrefix), code)
+}
+
+func TestLightClientUpdatesStopsAtGap(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	f := mock_services.NewForkChoiceStorageMock(t)
+	start := cfg.SyncCommitteePeriod(altairSlot) + 1
+	for _, offset := range []uint64{0, 2, 3} {
+		update := cltypes.NewLightClientUpdate(clparams.AltairVersion, &cfg)
+		update.AttestedHeader.Beacon.Slot = (start + offset) * cfg.SlotsPerEpoch * cfg.EpochsPerSyncCommitteePeriod
+		f.LCUpdates[start+offset] = update
+	}
+	c := &ConsensusHandlers{beaconConfig: &cfg, ethClock: getEthClock(t), forkChoiceReader: f, rateLimiter: newPeerRateLimiter()}
+	stream := newHandlerTestStream(t, communication.LightClientUpdatesByRangeProtocolV1,
+		&cltypes.LightClientUpdatesByRangeRequest{StartPeriod: start - 1, Count: 5})
+
+	require.NoError(t, c.lightClientUpdatesByRangeHandler(stream))
+	code, err := stream.response.ReadByte()
+	require.NoError(t, err)
+	require.Equal(t, byte(SuccessfulResponsePrefix), code)
+	update := cltypes.NewLightClientUpdate(clparams.AltairVersion, &cfg)
+	require.NoError(t, decodeAndRead(&stream.response, update, c.ethClock))
+	require.Equal(t, f.LCUpdates[start], update)
+	require.Zero(t, stream.response.Len())
+}
 
 func TestLightClientOptimistic(t *testing.T) {
 	ctx := context.Background()
@@ -88,7 +186,7 @@ func TestLightClientOptimistic(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, f, nil, nil, nil, true,
+		nil, f, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -134,7 +232,7 @@ func TestLightClientFinality(t *testing.T) {
 
 	f := mock_services.NewForkChoiceStorageMock(t)
 
-	f.NewestLCUpdate = &cltypes.LightClientUpdate{
+	f.NewestLCFinalityUpdate = &cltypes.LightClientUpdate{
 		AttestedHeader:          cltypes.NewLightClientHeader(clparams.AltairVersion),
 		NextSyncCommittee:       solid.NewSyncCommittee(),
 		SignatureSlot:           altairSlot,
@@ -143,7 +241,7 @@ func TestLightClientFinality(t *testing.T) {
 		FinalityBranch:          solid.NewHashVector(cltypes.FinalizedBranchSize),
 		NextSyncCommitteeBranch: solid.NewHashVector(cltypes.SyncCommitteeBranchSize),
 	}
-	f.NewestLCUpdate.AttestedHeader.Beacon.Slot = altairSlot
+	f.NewestLCFinalityUpdate.AttestedHeader.Beacon.Slot = altairSlot
 	ethClock := getEthClock(t)
 
 	_, beaconCfg := clparams.GetConfigsByNetwork(1)
@@ -156,7 +254,7 @@ func TestLightClientFinality(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, f, nil, nil, nil, true,
+		nil, f, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -176,11 +274,11 @@ func TestLightClientFinality(t *testing.T) {
 	err = decodeAndRead(stream, got, ethClock)
 	require.NoError(t, err)
 
-	require.Equal(t, got.AttestedHeader, f.NewestLCUpdate.AttestedHeader)
-	require.Equal(t, got.SyncAggregate, f.NewestLCUpdate.SyncAggregate)
-	require.Equal(t, got.FinalizedHeader, f.NewestLCUpdate.FinalizedHeader)
-	require.Equal(t, got.FinalityBranch, f.NewestLCUpdate.FinalityBranch)
-	require.Equal(t, got.SignatureSlot, f.NewestLCUpdate.SignatureSlot)
+	require.Equal(t, got.AttestedHeader, f.NewestLCFinalityUpdate.AttestedHeader)
+	require.Equal(t, got.SyncAggregate, f.NewestLCFinalityUpdate.SyncAggregate)
+	require.Equal(t, got.FinalizedHeader, f.NewestLCFinalityUpdate.FinalizedHeader)
+	require.Equal(t, got.FinalityBranch, f.NewestLCFinalityUpdate.FinalityBranch)
+	require.Equal(t, got.SignatureSlot, f.NewestLCFinalityUpdate.SignatureSlot)
 }
 
 func TestLightClientBootstrap(t *testing.T) {
@@ -232,7 +330,7 @@ func TestLightClientBootstrap(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, f, nil, nil, nil, true,
+		nil, f, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -248,6 +346,7 @@ func TestLightClientBootstrap(t *testing.T) {
 	reqData := bytes.Clone(reqBuf.Bytes())
 	_, err = stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = stream.Read(firstByte)
@@ -305,7 +404,7 @@ func TestLightClientUpdates(t *testing.T) {
 		nil,
 		beaconCfg,
 		ethClock,
-		nil, f, nil, nil, nil, true,
+		nil, f, nil, nil, nil, nil, true, nil,
 	)
 	c.Start()
 
@@ -321,6 +420,7 @@ func TestLightClientUpdates(t *testing.T) {
 	reqData := bytes.Clone(reqBuf.Bytes())
 	_, err = stream.Write(reqData)
 	require.NoError(t, err)
+	require.NoError(t, stream.CloseWrite())
 
 	firstByte := make([]byte, 1)
 	_, err = stream.Read(firstByte)

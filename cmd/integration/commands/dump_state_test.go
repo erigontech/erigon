@@ -180,24 +180,20 @@ func seedTestAccounts(t *testing.T) kv.TemporalTx {
 	st := state.New(state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{})))
 	defer st.Close()
 
-	_, err = st.GetOrNewStateObject(eoaAddr)
-	require.NoError(t, err)
+	require.NoError(t, st.CreateAccount(eoaAddr, false))
 	require.NoError(t, st.SetNonce(eoaAddr, 5, tracing.NonceChangeUnspecified))
 	require.NoError(t, st.AddBalance(eoaAddr, *uint256.NewInt(1000), tracing.BalanceChangeUnspecified))
 
-	_, err = st.GetOrNewStateObject(contractAddr)
-	require.NoError(t, err)
+	require.NoError(t, st.CreateAccount(contractAddr, false))
 	require.NoError(t, st.SetNonce(contractAddr, 1, tracing.NonceChangeUnspecified))
 	require.NoError(t, st.SetCode(contractAddr, []byte{0x01, 0x02, 0x03}, tracing.CodeChangeUnspecified))
 
-	_, err = st.GetOrNewStateObject(dustAddr)
-	require.NoError(t, err)
+	require.NoError(t, st.CreateAccount(dustAddr, false))
 	require.NoError(t, st.AddBalance(dustAddr, *uint256.NewInt(1), tracing.BalanceChangeUnspecified))
 
-	w := state.NewWriter(domains.AsPutDel(tx), nil, txNum)
-	require.NoError(t, st.FinalizeTx(&chainpkg.Rules{}, w))
-	blockWriter := state.NewWriter(domains.AsPutDel(tx), nil, txNum)
-	require.NoError(t, st.CommitBlock(&chainpkg.Rules{}, blockWriter))
+	writes, err := st.FinalizedWrites(&chainpkg.Rules{})
+	require.NoError(t, err)
+	require.NoError(t, state.ApplyWrites(writes, domains, tx, 1, txNum, false))
 	require.NoError(t, domains.Flush(context.Background(), tx))
 
 	return tx
@@ -232,8 +228,7 @@ func seedManyAccounts(t testing.TB, n int) kv.TemporalTx {
 		binary.BigEndian.PutUint64(raw[12:], uint64(i+1))
 		addr := accounts.InternAddress(raw)
 
-		_, err = st.GetOrNewStateObject(addr)
-		require.NoError(t, err)
+		require.NoError(t, st.CreateAccount(addr, false))
 		require.NoError(t, st.SetNonce(addr, uint64(i), tracing.NonceChangeUnspecified))
 		require.NoError(t, st.AddBalance(addr, *uint256.NewInt(uint64(i) + 1), tracing.BalanceChangeUnspecified))
 		if i%6 == 0 {
@@ -242,10 +237,9 @@ func seedManyAccounts(t testing.TB, n int) kv.TemporalTx {
 		}
 	}
 
-	w := state.NewWriter(domains.AsPutDel(tx), nil, txNum)
-	require.NoError(t, st.FinalizeTx(&chainpkg.Rules{}, w))
-	blockWriter := state.NewWriter(domains.AsPutDel(tx), nil, txNum)
-	require.NoError(t, st.CommitBlock(&chainpkg.Rules{}, blockWriter))
+	writes, err := st.FinalizedWrites(&chainpkg.Rules{})
+	require.NoError(t, err)
+	require.NoError(t, state.ApplyWrites(writes, domains, tx, 1, txNum, false))
 	require.NoError(t, domains.Flush(context.Background(), tx))
 
 	return tx
@@ -627,10 +621,8 @@ func TestResolveExecTarget_ChainTipLoopReachesTarget(t *testing.T) {
 	require.Equal(t, []uint64{101}, executed, "--limit=1 must execute exactly the next block")
 }
 
-// TestExecCommandsExposeParallelCommitment pins the flag on every integration
-// command that computes commitment. Without it the flag is unknown on stage_exec,
-// so integration is stuck on whatever COMMITMENT_PARALLEL selected and
-// cannot switch tries.
+// TestExecCommandsExposeParallelCommitment pins the deprecated flag on every
+// integration command that computes commitment, so old scripts still parse.
 func TestExecCommandsExposeParallelCommitment(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -643,7 +635,7 @@ func TestExecCommandsExposeParallelCommitment(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NotNil(t, tc.cmd.Flags().Lookup(utils.ExperimentalParallelCommitmentFlag.Name),
-				"command cannot select the commitment trie")
+				"command rejects the deprecated flag")
 		})
 	}
 }
@@ -658,23 +650,7 @@ func TestDumpStateExposesCommitmentV3(t *testing.T) {
 	statecfg.ExperimentalCommitmentV3 = true
 	dumpState.PreRun(dumpState, nil)
 	require.True(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
-}
-
-func TestWithExperimentalCommitmentResolution(t *testing.T) {
-	defer func(v bool) { statecfg.ExperimentalParallelCommitment = v }(statecfg.ExperimentalParallelCommitment)
-
-	resolve := func(seed bool, args ...string) bool {
-		statecfg.ExperimentalParallelCommitment = seed
-		cmd := &cobra.Command{Use: "probe"}
-		withExperimentalCommitment(cmd)
-		require.NoError(t, cmd.Flags().Parse(args))
-		return statecfg.ExperimentalParallelCommitment
-	}
-
-	for _, seed := range []bool{true, false} {
-		require.Equal(t, seed, resolve(seed),
-			"integration overrode COMMITMENT_PARALLEL with the flag default")
-		require.True(t, resolve(seed, "--"+utils.ExperimentalParallelCommitmentFlag.Name+"=true"))
-		require.False(t, resolve(seed, "--"+utils.ExperimentalParallelCommitmentFlag.Name+"=false"))
-	}
+	statecfg.ExperimentalCommitmentV3 = false
+	dumpState.PreRun(dumpState, nil)
+	require.False(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
 }

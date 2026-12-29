@@ -60,22 +60,14 @@ func (r *pbinConversionResumeStateReader) WithHistory() bool { return false }
 func (r *pbinConversionResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
 
 func (r *pbinConversionResumeStateReader) Read(domain kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
-	if domain == kv.CommitmentDomain || domain == kv.CommitmentBinDomain {
+	if len(r.state) != 0 && (domain == kv.CommitmentDomain || domain == kv.CommitmentBinDomain) {
+		step := kv.Step((r.baseTxNum + 1) / stepSize)
 		if bytes.Equal(key, commitment.KeyCommitmentState) {
-			if len(r.state) != 0 {
-				return bytes.Clone(r.state), kv.Step((r.baseTxNum + 1) / stepSize), nil
-			}
+			return bytes.Clone(r.state), step, nil
 		}
 		if bytes.Equal(key, pbt.GlobalRootKey()) {
-			state := r.state
-			if len(state) != 0 {
-				if !commitment.IsPBinState(state) && len(state) >= 18 {
-					state = state[18:]
-				}
-				if len(state) >= 5 {
-					return bytes.Clone(state[5:]), kv.Step((r.baseTxNum + 1) / stepSize), nil
-				}
-			}
+			record, err := commitment.PBinStateRootRecord(r.state)
+			return bytes.Clone(record), step, err
 		}
 	}
 	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, r.limitTxNum)

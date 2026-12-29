@@ -43,3 +43,28 @@ func PBinValidateRowStateFormat(buf []byte) error {
 	}
 	return nil
 }
+
+func CommitmentStatePayload(state []byte) ([]byte, error) {
+	if len(state) < 18 {
+		return nil, fmt.Errorf("commitment state is %d bytes, want at least 18", len(state))
+	}
+	size := int(binary.BigEndian.Uint16(state[16:18]))
+	if len(state) != 18+size {
+		return nil, fmt.Errorf("commitment state envelope claims %d bytes, %d present", size, len(state)-18)
+	}
+	return state[18:], nil
+}
+
+func PBinStateRootRecord(state []byte) ([]byte, error) {
+	if !IsPBinState(state) {
+		var err error
+		state, err = CommitmentStatePayload(state)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := PBinValidateRowStateFormat(state); err != nil {
+		return nil, err
+	}
+	return state[5:], nil
+}

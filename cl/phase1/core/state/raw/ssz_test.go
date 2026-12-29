@@ -17,6 +17,7 @@
 package raw
 
 import (
+	"bytes"
 	"fmt"
 	"testing"
 
@@ -26,6 +27,18 @@ import (
 	ssz2 "github.com/erigontech/erigon/cl/ssz"
 	"github.com/stretchr/testify/require"
 )
+
+func TestStateDecodeRejectsUnimplementedVersions(t *testing.T) {
+	encoded, err := newTestState(clparams.GloasVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []int{-1, int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion)} {
+		want := fmt.Sprintf("unknown state version %d", version)
+		state := newTestState(clparams.GloasVersion)
+		require.EqualError(t, state.DecodeSSZ(encoded, version), want)
+		require.EqualError(t, state.DecodeCanonicalSSZFrom(bytes.NewReader(encoded), len(encoded), version), want)
+		require.Equal(t, clparams.GloasVersion, state.Version())
+	}
+}
 
 // newTestState creates a properly initialized BeaconState for the given version
 // that can be safely encoded/decoded without nil pointer panics.
@@ -201,7 +214,13 @@ func TestBeaconStateSSZRoundtrip(t *testing.T) {
 			require.Equal(t, len(encoded1), len(encoded2),
 				"encoded length mismatch: first=%d second=%d", len(encoded1), len(encoded2))
 			require.Equal(t, encoded1, encoded2,
-				fmt.Sprintf("encoded bytes differ after roundtrip (len1=%d, len2=%d)", len(encoded1), len(encoded2)))
+				"encoded bytes differ after roundtrip (len1=%d, len2=%d)", len(encoded1), len(encoded2))
 		})
 	}
+}
+
+func TestEncodeSSZToFailsOnSizeMismatch(t *testing.T) {
+	st := newTestState(clparams.FuluVersion)
+	st.slashings = solid.NewUint64VectorSSZ(int(st.beaconConfig.EpochsPerSlashingsVector) + 1)
+	require.Error(t, st.EncodeSSZTo(&bytes.Buffer{}))
 }

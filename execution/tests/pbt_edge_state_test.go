@@ -19,10 +19,8 @@ package executiontests
 import (
 	"bytes"
 	"crypto/ecdsa"
-	"fmt"
 	"maps"
 	"math/big"
-	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -60,11 +58,9 @@ type pbtEdgeCase struct {
 	check func(t *testing.T, allocs []types.GenesisAlloc)
 }
 
-type pbtEdgeRun struct {
+type pbtEdgeOracle struct {
 	hex    []common.Hash
-	bin    []common.Hash
 	allocs []types.GenesisAlloc
-	failed string
 }
 
 func (e *pbtEdgeEnv) send(t *testing.T, b *blockgen.BlockGen, to *common.Address, value, gas uint64, data []byte) {
@@ -304,25 +300,23 @@ func edgeGenerate(t *testing.T, m *execmoduletester.ExecModuleTester, e *pbtEdge
 	return pack
 }
 
-func edgeOracle(t *testing.T, tc pbtEdgeCase, env *pbtEdgeEnv) *pbtEdgeRun {
+func edgeOracle(t *testing.T, tc pbtEdgeCase, env *pbtEdgeEnv) *pbtEdgeOracle {
 	commitmentflags.Restore(t)
-	previousExec3Parallel := dbg.Exec3Parallel
-	t.Cleanup(func() { dbg.Exec3Parallel = previousExec3Parallel })
+	previousIgnoreBAL := dbg.IgnoreBAL
+	t.Cleanup(func() { dbg.IgnoreBAL = previousIgnoreBAL })
 	statecfg.ExperimentalBinCommitment = false
 	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.ExperimentalParallelCommitment = false
 	statecfg.ExperimentalCommitmentV3 = false
-	dbg.Exec3Parallel = false
+	dbg.IgnoreBAL = true
 	config := env.config.Copy()
 	config.BinaryTrieTime = nil
 	oracleEnv := &pbtEdgeEnv{config: config, key: env.key, from: env.from}
 	m := execmoduletester.New(t,
 		execmoduletester.WithGenesisSpec(edgeGenesis(config, env, tc)),
 		execmoduletester.WithKey(env.key),
-		execmoduletester.WithoutExperimentalBAL(),
 	)
 	pack := edgeGenerate(t, m, oracleEnv, tc)
-	run := &pbtEdgeRun{}
+	run := &pbtEdgeOracle{}
 	for i, block := range pack.Blocks {
 		require.NoError(t, m.InsertChain(pack.Slice(i, i+1)))
 		alloc := edgeAccountDump(t, m)
@@ -352,71 +346,36 @@ func edgeGenesis(config *chain.Config, env *pbtEdgeEnv, tc pbtEdgeCase) *types.G
 	return &types.Genesis{Config: config, Alloc: alloc, GasLimit: 30_000_000, BaseFee: uint256.NewInt(0)}
 }
 
-func edgeDual(t *testing.T, tc pbtEdgeCase, oracle *pbtEdgeRun, bal bool) *pbtEdgeRun {
+func edgeDual(t *testing.T, tc pbtEdgeCase, oracle *pbtEdgeOracle, bal bool) []common.Hash {
 	extra := edgeExtraAlloc(tc)
-	options := []execmoduletester.Option{execmoduletester.WithoutExperimentalBAL()}
-	if bal {
-		options = []execmoduletester.Option{}
-	}
-	c := newPBTForkChainWithAlloc(t, extra, options...)
-	dbg.Exec3Parallel = bal
+	c := newPBTForkChainWithAlloc(t, extra, bal)
 	require.NoError(t, c.m.ExecModule.ResetCurrentContext(t.Context()))
 	env := &pbtEdgeEnv{config: c.config, key: c.key, from: c.from}
 	pack := edgeGenerate(t, c.m, env, tc)
 	roots := make([]pbtBlockRoots, len(pack.Blocks))
 	for i, block := range pack.Blocks {
-		oracle.bin = append(oracle.bin, pbtRootsFromAllocation(t, c.config, oracle.allocs[i], pbtForkActivationTime).bin)
-		roots[i] = pbtBlockRoots{hex: oracle.hex[i], bin: oracle.bin[i]}
-		if !c.config.IsBinaryTrie(block.Time()) {
+		roots[i] = pbtRootsFromAllocation(t, c.config, oracle.allocs[i], pbtForkActivationTime)
+		if c.config.IsBinaryTrie(block.Time()) {
+			require.Equal(t, roots[i].bin, block.Root(), "block %d: generated binary root differs from the oracle state", i+1)
+		} else {
 			require.Equal(t, oracle.hex[i], block.Root(), "block %d: generated hex root differs from the oracle chain", i+1)
 		}
 	}
-	setPBTRoots(pack, roots, c.config)
-	run := &pbtEdgeRun{}
+	var allocs []types.GenesisAlloc
+	var binaryRoots []common.Hash
 	for i, block := range pack.Blocks {
-		if err := c.m.InsertChain(pack.Slice(i, i+1)); err != nil {
-			run.failed = fmt.Sprintf("block %d (post-fork=%t) rejected: %v", i+1, c.config.IsBinaryTrie(block.Time()), err)
-			t.Errorf("%s", run.failed)
-			t.Logf("oracle hex root %x", oracle.hex[i])
-			for address, a := range oracle.allocs[i] {
-				if address[0] == 0xed {
-					t.Logf("oracle dump %x nonce %d bal %v code %d storage %v", address, a.Nonce, a.Balance, len(a.Code), a.Storage)
-				}
-			}
-			return run
-		}
+		require.NoError(t, c.m.InsertChain(pack.Slice(i, i+1)), "block %d (post-fork=%t)", i+1, c.config.IsBinaryTrie(block.Time()))
 		alloc := edgeAccountDump(t, c.m)
-		run.allocs = append(run.allocs, alloc)
-		binRoot := edgeBinRoot(t, c.m)
-		run.bin = append(run.bin, binRoot)
-		genesisBin := pbtRootsFromAllocation(t, c.config, alloc, pbtForkActivationTime).bin
-		if binRoot != genesisBin || binRoot != oracle.bin[i] {
-			run.failed = fmt.Sprintf("block %d: bin root %x, GenesisToBlock(dump) %x, GenesisToBlock(oracle dump) %x", i+1, binRoot, genesisBin, oracle.bin[i])
-			t.Errorf("%s", run.failed)
-			t.Logf("dump vs oracle dump: %s", edgeAllocDiff(alloc, oracle.allocs[i]))
-			for address, a := range alloc {
-				t.Logf("dump %x nonce %d bal %v code %d storage %v", address, a.Nonce, a.Balance, len(a.Code), a.Storage)
-			}
-		}
+		allocs = append(allocs, alloc)
+		bin := edgeBinRoot(t, c.m)
+		binaryRoots = append(binaryRoots, bin)
+		require.Equal(t, roots[i].bin, bin, "oracle root at block %d", i+1)
+		require.Equal(t, pbtRootsFromAllocation(t, c.config, alloc, pbtForkActivationTime).bin, bin, "rebuilt root at block %d", i+1)
 	}
-	return run
-}
-
-func edgeAllocDiff(a, b types.GenesisAlloc) string {
-	var out []string
-	for address, x := range a {
-		y, ok := b[address]
-		if !ok || x.Nonce != y.Nonce || x.Balance.Cmp(y.Balance) != 0 || !bytes.Equal(x.Code, y.Code) || fmt.Sprint(x.Storage) != fmt.Sprint(y.Storage) {
-			out = append(out, fmt.Sprintf("%x: dual{nonce %d bal %v code %d storage %v} oracle{present %t nonce %d bal %v code %d storage %v}",
-				address, x.Nonce, x.Balance, len(x.Code), x.Storage, ok, y.Nonce, y.Balance, len(y.Code), y.Storage))
-		}
+	if tc.check != nil {
+		tc.check(t, allocs)
 	}
-	for address := range b {
-		if _, ok := a[address]; !ok {
-			out = append(out, fmt.Sprintf("%x only in oracle", address))
-		}
-	}
-	return strings.Join(out, "; ")
+	return binaryRoots
 }
 
 func TestPBTEdgeStateBinaryRootMatchesFullStateRebuild(t *testing.T) {
@@ -430,31 +389,15 @@ func TestPBTEdgeStateBinaryRootMatchesFullStateRebuild(t *testing.T) {
 	env := &pbtEdgeEnv{config: config, key: key, from: crypto.PubkeyToAddress(key.PublicKey)}
 	for _, tc := range append(pbtEdgeCases(t), pbtEdgeVectorCases(t)...) {
 		t.Run(tc.name, func(t *testing.T) {
-			var oracle, on, off *pbtEdgeRun
-			t.Run("oracle", func(t *testing.T) { oracle = edgeOracle(t, tc, env) })
-			if oracle == nil || len(oracle.allocs) != pbtEdgeBlocks {
-				t.FailNow()
+			var oracle *pbtEdgeOracle
+			if !t.Run("oracle", func(t *testing.T) { oracle = edgeOracle(t, tc, env) }) {
+				return
 			}
+			require.Len(t, oracle.allocs, pbtEdgeBlocks)
+			var on, off []common.Hash
 			t.Run("bal_on", func(t *testing.T) { on = edgeDual(t, tc, oracle, true) })
 			t.Run("bal_off", func(t *testing.T) { off = edgeDual(t, tc, oracle, false) })
-			if on == nil || off == nil {
-				t.FailNow()
-			}
-			var lines []string
-			for i := range pbtEdgeBlocks {
-				equal := i < len(on.bin) && i < len(off.bin) && on.bin[i] == off.bin[i]
-				lines = append(lines, fmt.Sprintf("block %d bal_on_off_equal=%t", i+1, equal))
-				if !equal {
-					t.Errorf("block %d: BAL-driven bin root differs from the serial one", i+1)
-				}
-			}
-			if tc.check != nil {
-				for _, run := range []*pbtEdgeRun{on, off} {
-					require.Len(t, run.allocs, pbtEdgeBlocks)
-					tc.check(t, run.allocs)
-				}
-			}
-			t.Logf("%s | %s", tc.name, strings.Join(lines, " | "))
+			require.Equal(t, on, off, "BAL and incremental roots must agree at every block")
 		})
 	}
 }

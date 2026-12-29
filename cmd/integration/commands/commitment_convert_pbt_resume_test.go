@@ -258,28 +258,18 @@ func pbtResumeFixtureWithSource(t *testing.T, frozen uint64, sourceTxCounts []in
 	require.NoError(t, err)
 	require.NoError(t, base.Tester.InsertChain(base.Chain))
 	base.Tester.Close()
-	buildPBTResumeFiles(t, base, pbtAcceptanceLastTxNumRaw(t, base.Tester.Dirs.Chaindata), mergeBase)
+	buildPBTAcceptanceFilesAtWithMerge(t, base, pbtAcceptanceLastTxNumRaw(t, base.Tester.Dirs.Chaindata), mergeBase)
 	output := filepath.Join(t.TempDir(), "base-output")
 	require.NoError(t, convertPBT(t.Context(), base.Tester.Dirs.DataDir, output, true, "", log.New()))
 	source, err := execmoduletester.NewPBTAcceptanceChainWithTxCounts(t, true, true, 1, frozen, sourceTxCounts)
 	require.NoError(t, err)
 	source.Tester.Close()
 	copyPBTStateSalt(t, base, source)
-	source.Tester = execmoduletester.New(
-		t,
-		execmoduletester.WithExistingDataDir(source.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(source.Genesis),
-		execmoduletester.WithKey(source.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-		execmoduletester.WithoutGenesisCommit(),
-	)
-	require.NoError(t, source.Tester.InsertChain(source.Chain))
-	source.Tester.Close()
+	insertPBTResumeChain(t, source)
 	if sourceEnd == 0 {
 		sourceEnd = pbtAcceptanceLastTxNumRaw(t, source.Tester.Dirs.Chaindata)
 	}
-	buildPBTResumeFiles(t, source, sourceEnd, mergeSource)
+	buildPBTAcceptanceFilesAtWithMerge(t, source, sourceEnd, mergeSource)
 	return source, output
 }
 

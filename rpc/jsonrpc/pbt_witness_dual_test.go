@@ -89,9 +89,7 @@ func TestPBinDualExecutionWitness(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, m := pbinWitnessFixture(t, tc.activation)
-			if tc.activation > 0 {
-				repairPBinPreForkShadows(t, m, tc.activation)
-			}
+
 			for _, number := range tc.blocks {
 				for _, trie := range tc.tries {
 					t.Run(pbtDualTrieName(trie)+"/"+rpc.BlockNumber(number).String(), func(t *testing.T) {
@@ -162,7 +160,7 @@ func TestPBinHeadCaptureWithoutCommitmentHistory(t *testing.T) {
 	}, nil)
 	require.NotNil(t, pin)
 	t.Cleanup(pin.close)
-	repairPBinPreForkShadows(t, m, 1000)
+
 	tx, err := m.DB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	t.Cleanup(tx.Rollback)

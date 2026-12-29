@@ -28,6 +28,7 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"slices"
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
@@ -844,7 +845,7 @@ type Block struct {
 
 // Copy transaction senders from body into the transactions
 func (b *Body) SendersToTxs(senders []common.Address) {
-	if senders == nil {
+	if len(senders) == 0 {
 		return
 	}
 	for i, txn := range b.Transactions {
@@ -1304,25 +1305,50 @@ func (b *Block) DecodeRLP(s *rlp.Stream) error {
 }
 
 func (b *Block) payloadSize() (payloadSize int, txsLen, unclesLen, withdrawalsLen int) {
-	// size of Header
-	headerLen := b.header.EncodingSize()
-	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
+	txsLen = EncodingSizeGenericList(b.transactions)
+	payloadSize, unclesLen, withdrawalsLen = blockPayloadSize(b.header, txsLen, b.uncles, b.withdrawals)
+	return payloadSize, txsLen, unclesLen, withdrawalsLen
+}
 
-	// size of Transactions
-	txsLen += EncodingSizeGenericList(b.transactions)
+// blockPayloadSize is the payload size of a block whose txn list content takes txsLen bytes.
+func blockPayloadSize(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) (payloadSize, unclesLen, withdrawalsLen int) {
+	headerLen := header.EncodingSize()
+	payloadSize += rlp.ListPrefixLen(headerLen) + headerLen
 	payloadSize += rlp.ListPrefixLen(txsLen) + txsLen
 
-	// size of Uncles
-	unclesLen += EncodingSizeGenericList(b.uncles)
+	unclesLen = EncodingSizeGenericList(uncles)
 	payloadSize += rlp.ListPrefixLen(unclesLen) + unclesLen
 
-	// size of Withdrawals
-	if b.withdrawals != nil {
-		withdrawalsLen += EncodingSizeGenericList(b.withdrawals)
+	if withdrawals != nil {
+		withdrawalsLen = EncodingSizeGenericList(withdrawals)
 		payloadSize += rlp.ListPrefixLen(withdrawalsLen) + withdrawalsLen
 	}
+	return payloadSize, unclesLen, withdrawalsLen
+}
 
-	return payloadSize, txsLen, unclesLen, withdrawalsLen
+// BlockSizeWithTxnsLen is Size for a block read without its txns, whose encodings in the block's
+// txn list take txsLen bytes (see TxnLenInBlock).
+func BlockSizeWithTxnsLen(header *Header, txsLen int, uncles []*Header, withdrawals []*Withdrawal) uint64 {
+	payloadSize, _, _ := blockPayloadSize(header, txsLen, uncles, withdrawals)
+	return uint64(rlp.ListPrefixLen(payloadSize) + payloadSize)
+}
+
+// SplitTxnHashes returns b without its txns, the hashes of its txns and its size.
+func SplitTxnHashes(b *Block) (*Block, []common.Hash, uint64) {
+	txnHashes := make([]common.Hash, len(b.transactions))
+	for i, txn := range b.transactions {
+		txnHashes[i] = txn.Hash()
+	}
+	return NewBlockFromStorage(b.Hash(), b.header, nil, b.uncles, b.withdrawals, nil), txnHashes, uint64(b.Size())
+}
+
+// TxnLenInBlock is the length that the stored encoding of a txn takes in a block's txn list: a
+// typed txn stored in its binary encoding is wrapped in an RLP string there.
+func TxnLenInBlock(stored []byte) int {
+	if len(stored) == 0 || stored[0] >= 0x80 {
+		return len(stored)
+	}
+	return rlp.StringLen(stored)
 }
 
 func (b *Block) EncodingSize() int {
@@ -1416,9 +1442,7 @@ func (b *Block) HeaderNoCopy() *Header { return b.header }
 
 // Body returns the non-header content of the block.
 func (b *Block) Body() *Body {
-	bd := &Body{Transactions: b.transactions, Uncles: b.uncles, Withdrawals: b.withdrawals}
-	bd.SendersFromTxs()
-	return bd
+	return &Body{Transactions: b.transactions, Uncles: b.uncles, Withdrawals: b.withdrawals}
 }
 
 func (b *Block) SendersToTxs(senders []common.Address) {
@@ -1437,9 +1461,7 @@ func rlpFromBinaryTxn(binaryTxn []byte) []byte {
 	if len(binaryTxn) == 0 || binaryTxn[0] >= 0x80 {
 		return binaryTxn
 	}
-	wrapped := make([]byte, rlp.StringLen(binaryTxn))
-	rlp.EncodeStringToBuf(binaryTxn, wrapped)
-	return wrapped
+	return appendRlpFromBinaryTxn(nil, binaryTxn)
 }
 
 // BinaryFromStoredTxn is the inverse of rlpFromBinaryTxn: it returns the binary (canonical
@@ -1467,6 +1489,25 @@ func BinaryFromStoredTxn(stored []byte) ([]byte, error) {
 	return binary, nil
 }
 
+func AppendRlpFromStoredTxn(dst, stored []byte) ([]byte, error) {
+	binary, err := BinaryFromStoredTxn(stored)
+	if err != nil {
+		return dst, err
+	}
+	if stored[0] >= 0x80 {
+		return append(dst, stored...), nil
+	}
+	return appendRlpFromBinaryTxn(dst, binary), nil
+}
+
+func appendRlpFromBinaryTxn(dst, binaryTxn []byte) []byte {
+	n := len(dst)
+	size := rlp.StringLen(binaryTxn)
+	dst = slices.Grow(dst, size)[:n+size]
+	rlp.EncodeStringToBuf(binaryTxn, dst[n:])
+	return dst
+}
+
 // txnFieldCount is how many RLP fields each transaction type carries. An unknown type is not
 // listed, so checkTxnShape decodes it in full rather than guessing.
 var txnFieldCount = map[byte]int{
@@ -1475,8 +1516,7 @@ var txnFieldCount = map[byte]int{
 	DynamicFeeTxType: 12,
 	BlobTxType:       14,
 	SetCodeTxType:    13,
-
-	AccountAbstractionTxType: 19,
+	FrameTxType:      FrameTxPayloadFields,
 }
 
 // checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the
@@ -1566,16 +1606,15 @@ func (b *Body) RawBody() *RawBody {
 	return br
 }
 
-// Size returns the true RLP encoded storage size of the block, either by encoding
-// and returning it, or returning a previously cached value.
+// Size returns the RLP-encoded size of the block, computed from the encoding
+// lengths or taken from the cached value.
 func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	c := writeCounter(0)
-	_ = rlp.Encode(&c, b)
-	b.size.Store(uint64(c))
-	return common.StorageSize(c)
+	size := uint64(rlp.ListLen(b.EncodingSize()))
+	b.size.Store(size)
+	return common.StorageSize(size)
 }
 
 // SanityCheck can be used to prevent that unbounded fields are
@@ -1606,13 +1645,6 @@ func (b *Block) HashCheck(fullCheck bool) error {
 	return nil
 }
 
-type writeCounter common.StorageSize
-
-func (c *writeCounter) Write(b []byte) (int, error) {
-	*c += writeCounter(len(b))
-	return len(b), nil
-}
-
 func CalcUncleHash(uncles []*Header) common.Hash {
 	if len(uncles) == 0 {
 		return empty.UncleHash
@@ -1630,14 +1662,18 @@ func CopyTxs(in Transactions) Transactions {
 		panic(fmt.Errorf("DecodeTransactions failed: %w", err))
 	}
 	for i, txn := range in {
-		if txWrapper, ok := txn.(*BlobTxWrapper); ok {
+		switch txWrapper := txn.(type) {
+		case *BlobTxWrapper:
 			blobTx := out[i].(*BlobTx)
 			out[i] = &BlobTxWrapper{
-				Tx:          blobTx.copyData(),
-				Commitments: txWrapper.Commitments.copy(),
-				Blobs:       txWrapper.Blobs.copy(),
-				Proofs:      txWrapper.Proofs.copy(),
+				Tx:             blobTx.copyData(),
+				WrapperVersion: txWrapper.WrapperVersion,
+				Commitments:    txWrapper.Commitments.copy(),
+				Blobs:          txWrapper.Blobs.copy(),
+				Proofs:         txWrapper.Proofs.copy(),
 			}
+		case *FrameTxWrapper:
+			out[i] = &FrameTxWrapper{FrameTransaction: out[i].(*FrameTransaction), WrapperVersion: txWrapper.WrapperVersion, Blobs: txWrapper.Blobs.copy(), Commitments: txWrapper.Commitments.copy(), Proofs: txWrapper.Proofs.copy()}
 		}
 	}
 	return out

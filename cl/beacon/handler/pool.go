@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"time"
 
@@ -40,12 +41,104 @@ import (
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	libmath "github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
-// Above the largest request the spec allows, about 17 MB: MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE
-// aggregates, each with a full Electra aggregation bitlist.
-const maxAggregateAndProofsRequestSize = 32 << 20
+// This limit applies to SSZ aggregate batches. With full Electra aggregation bitlists,
+// MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregates take about 17 MB
+// on mainnet. JSON batches use a separate byte budget.
+const maxAggregateAndProofsSSZSize = 32 << 20
+
+const (
+	attesterSlashingJSONOverhead = 4 << 10
+	// Each of the two lists carries decimal uint64 strings with JSON delimiters.
+	attesterSlashingJSONBytesPerIndexPair = 2 * 32
+)
+
+// Each element budget fits an indented element with the widest field values. Hex bitfields, which grow with the
+// chain configuration, are added to it.
+const (
+	poolJSONOverhead              = 4 << 10
+	attestationJSONBytes          = 1 << 10
+	singleAttestationJSONBytes    = 1 << 10
+	voluntaryExitJSONBytes        = 1 << 10
+	proposerSlashingJSONBytes     = 2 << 10
+	blsToExecutionChangeJSONBytes = 1 << 10
+	aggregateAndProofJSONBytes    = 2 << 10
+	syncCommitteeMessageJSONBytes = 1 << 10
+	contributionAndProofJSONBytes = 2 << 10
+	// The Beacon API leaves the batch size open for BLS-to-execution changes.
+	// This cap bounds the number of changes one request can submit for validation.
+	maxBLSToExecutionChangesPerRequest = 16384
+)
+
+var errJSONBodyLimitExceedsRange = errors.New("request body limit exceeds supported range")
+
+// jsonBodyLimit computes a byte budget from the item count, estimated bytes per item, and fixed overhead.
+// The result must fit in an int64 for http.MaxBytesReader. Callers enforce the item count separately
+// because more items can fit within the same byte budget when their encodings are smaller.
+func jsonBodyLimit(overhead, maxElements, elementBytes uint64) (int64, error) {
+	if elementBytes == 0 || maxElements > (math.MaxInt64-overhead)/elementBytes {
+		return 0, errJSONBodyLimitExceedsRange
+	}
+	return int64(overhead + maxElements*elementBytes), nil
+}
+
+func maxPoolJSONSize(maxElements, elementBytes uint64) (int64, error) {
+	return jsonBodyLimit(poolJSONOverhead, maxElements, elementBytes)
+}
+
+func decodePoolJSONList[T any](w http.ResponseWriter, r *http.Request, maxItems, itemBytes uint64) ([]*T, error) {
+	maxBytes, err := maxPoolJSONSize(maxItems, itemBytes)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
+	items, err := decodeJSONList[T](w, r, maxBytes, maxItems)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return items, nil
+}
+
+type poolItem[T any] struct {
+	value *T
+	err   error
+}
+
+// Keep item errors for the response, but validate the full list before publishing.
+func decodeAttestationList[T any](w http.ResponseWriter, r *http.Request, maxItems, budgetItems, itemBytes uint64) ([]poolItem[T], error) {
+	maxBytes, err := maxPoolJSONSize(budgetItems, itemBytes)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
+	var raw json.RawMessage
+	items, err := decodeJSONListWith(w, r, maxBytes, maxItems, func(dec *json.Decoder, index int) (poolItem[T], error) {
+		var item poolItem[T]
+		if err := dec.Decode(&raw); err != nil {
+			return item, err
+		}
+		item.err = json.Unmarshal(raw, &item.value)
+		if item.err == nil && item.value == nil {
+			item.err = nullElementError(index)
+		}
+		return item, nil
+	})
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return items, nil
+}
+
+// hexBitlistJSONBytes is the hex length of an SSZ bitlist of up to maxBits bits.
+func hexBitlistJSONBytes(maxBits uint64) uint64 {
+	return 2 * (maxBits/8 + 1)
+}
+
+// A slot has at most one attestation per committee member.
+func maxAttestationsPerSlot(cfg *clparams.BeaconChainConfig) uint64 {
+	return cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee
+}
 
 const blockArrivalPollInterval = 50 * time.Millisecond
 
@@ -126,37 +219,59 @@ func (a *ApiHandler) GetEthV2BeaconPoolAttestations(w http.ResponseWriter, r *ht
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	atts := a.operationsPool.AttestationsPool.Raw()
-	if slot == nil && committeeIndex == nil {
-		return newBeaconResponse(atts), nil
+	epoch := a.ethClock.GetCurrentEpoch()
+	if slot != nil {
+		epoch = *slot / a.beaconChainCfg.SlotsPerEpoch
 	}
-	ret := make([]any, 0, len(atts))
-	for i := range atts {
-		if slot != nil && atts[i].Data.Slot != *slot {
+	version := a.beaconChainCfg.GetCurrentStateVersion(epoch)
+	hasCommitteeBits := version >= clparams.ElectraVersion
+	atts := a.operationsPool.AttestationsPool.Raw()
+	ret := make([]*solid.Attestation, 0, len(atts))
+	for _, att := range atts {
+		if (att.CommitteeBits != nil) != hasCommitteeBits {
+			continue
+		}
+		if slot != nil && att.Data.Slot != *slot {
 			continue
 		}
 		if committeeIndex != nil {
-			indices := atts[i].CommitteeBits.GetOnIndices()
-			if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+			if hasCommitteeBits {
+				indices := att.CommitteeBits.GetOnIndices()
+				if len(indices) != 1 || uint64(indices[0]) != *committeeIndex {
+					continue
+				}
+			} else if att.Data.CommitteeIndex != *committeeIndex {
 				continue
 			}
 		}
-		ret = append(ret, atts[i])
+		ret = append(ret, att)
 	}
 
-	return newBeaconResponse(ret), nil
+	return newBeaconResponse(ret).WithVersion(version), nil
+}
+
+func (a *ApiHandler) GetEthV2BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	version := a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch())
+	return newBeaconResponse(a.operationsPool.AttesterSlashingsPool.Raw()).WithVersion(version), nil
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *http.Request) {
-	req := []*solid.Attestation{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	itemBytes := attestationJSONBytes + hexBitlistJSONBytes(a.beaconChainCfg.MaxValidatorsPerCommittee)
+	maxItems := maxAttestationsPerSlot(a.beaconChainCfg)
+	req, err := decodeAttestationList[solid.Attestation](w, r, maxItems, maxItems, itemBytes)
+	if err != nil {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 
 	blockDeadline := time.Now().Add(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
 	failures := []poolingFailure{}
-	for i, attestation := range req {
+	for i, item := range req {
+		if item.err != nil {
+			failures = append(failures, poolingFailure{Index: i, Message: item.err.Error()})
+			continue
+		}
+		attestation := item.value
 		if a.syncedData.Syncing() {
 			beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head state not available")).WriteTo(w)
 			return
@@ -165,7 +280,6 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			slot                      = attestation.Data.Slot
 			epoch                     = slot / a.beaconChainCfg.SlotsPerEpoch
 			cIndex                    = attestation.Data.CommitteeIndex
-			committeeCountPerSlot     = a.syncedData.CommitteeCount(epoch)
 			attestationWithGossipData = &services.AttestationForGossip{
 				Attestation:      attestation,
 				ImmediateProcess: true, // we want to process attestation immediately
@@ -177,14 +291,13 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 		attestationWithGossipData.TopicForkDigest = &topicForkDigest
-		subnet := subnets.ComputeSubnetForAttestation(committeeCountPerSlot, slot, cIndex, a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount)
 		encodedSSZ, err := attestation.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
 
-		if err := a.processPoolAttestation(r.Context(), blockDeadline, &subnet, attestationWithGossipData, attestation.Data.BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
+		if err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.Data.BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
 			if errors.Is(err, services.ErrIgnore) {
@@ -198,7 +311,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(subnet), encodedSSZ); err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -232,23 +345,32 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 		return
 	}
 
-	req := []*solid.SingleAttestation{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	maxItems := maxAttestationsPerSlot(a.beaconChainCfg)
+	req, err := decodeAttestationList[solid.SingleAttestation](w, r, maxItems, maxItems, singleAttestationJSONBytes)
+	if err != nil {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	blockDeadline := time.Now().Add(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
 	failures := []poolingFailure{}
-	for i, attestation := range req {
+	for i, item := range req {
+		if item.err != nil {
+			failures = append(failures, poolingFailure{Index: i, Message: item.err.Error()})
+			continue
+		}
+		attestation := item.value
 		if a.syncedData.Syncing() {
 			beaconhttp.NewEndpointError(http.StatusServiceUnavailable, errors.New("head state not available")).WriteTo(w)
 			return
+		}
+		if attestation.Data == nil {
+			failures = append(failures, poolingFailure{Index: i, Message: "attestation is missing data"})
+			continue
 		}
 		var (
 			slot                      = attestation.AttestationData().Slot
 			epoch                     = slot / a.beaconChainCfg.SlotsPerEpoch
 			cIndex                    = attestation.CommitteeIndex
-			committeeCountPerSlot     = a.syncedData.CommitteeCount(epoch)
 			attestationWithGossipData = &services.AttestationForGossip{
 				SingleAttestation: attestation,
 				ImmediateProcess:  true, // we want to process attestation immediately
@@ -260,14 +382,13 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			return
 		}
 		attestationWithGossipData.TopicForkDigest = &topicForkDigest
-		subnet := subnets.ComputeSubnetForAttestation(committeeCountPerSlot, slot, cIndex, a.beaconChainCfg.SlotsPerEpoch, a.netConfig.AttestationSubnetCount)
 		encodedSSZ, err := attestation.EncodeSSZ(nil)
 		if err != nil {
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
 
-		if err := a.processPoolAttestation(r.Context(), blockDeadline, &subnet, attestationWithGossipData, attestation.AttestationData().BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
+		if err := a.processPoolAttestation(r.Context(), blockDeadline, attestationWithGossipData, attestation.AttestationData().BeaconBlockRoot); errors.Is(err, services.ErrAttestationAlreadySeen) {
 			continue
 		} else if err != nil {
 			if errors.Is(err, services.ErrIgnore) {
@@ -281,7 +402,7 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 			})
 			continue
 		}
-		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(subnet), encodedSSZ); err != nil {
+		if err := a.gossipManager.PublishToForkDigest(r.Context(), topicForkDigest, gossip.TopicNameBeaconAttestation(attestationWithGossipData.SubnetID), encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attestation to gossip", "err", err)
 			failures = append(failures, poolingFailure{
 				Index:   i,
@@ -300,12 +421,12 @@ func (a *ApiHandler) PostEthV2BeaconPoolAttestations(w http.ResponseWriter, r *h
 
 // processPoolAttestation processes a submitted attestation. A validator client may attest before the node imports the
 // block it votes for, e.g. while blob data is still awaited, so it waits for that block until the deadline and retries.
-func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, subnet *uint64, att *services.AttestationForGossip, blockRoot common.Hash) error {
-	err := a.attestationService.ProcessMessage(ctx, subnet, att)
+func (a *ApiHandler) processPoolAttestation(ctx context.Context, blockDeadline time.Time, att *services.AttestationForGossip, blockRoot common.Hash) error {
+	err := a.attestationService.ProcessMessage(ctx, nil, att)
 	if !errors.Is(err, services.ErrBlockNotSeen) || !a.awaitBlock(ctx, blockDeadline, blockRoot) {
 		return err
 	}
-	return a.attestationService.ProcessMessage(ctx, subnet, att)
+	return a.attestationService.ProcessMessage(ctx, nil, att)
 }
 
 func (a *ApiHandler) awaitBlock(ctx context.Context, deadline time.Time, blockRoot common.Hash) bool {
@@ -325,9 +446,18 @@ func (a *ApiHandler) awaitBlock(ctx context.Context, deadline time.Time, blockRo
 	}
 }
 
+// poolSubmissionError reports a node without a usable state as unavailable and any other
+// rejection of a submitted operation as a bad request.
+func poolSubmissionError(err error) *beaconhttp.EndpointError {
+	if errors.Is(err, synced_data.ErrNotSynced) {
+		return beaconhttp.WrapEndpointError(err)
+	}
+	return beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+}
+
 func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r *http.Request) {
 	req := cltypes.SignedVoluntaryExit{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := readJSONBody(w, r, poolJSONOverhead+voluntaryExitJSONBytes, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -338,15 +468,29 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 		return
 	}
 
-	if err := a.voluntaryExitService.ProcessMessage(r.Context(), nil, &services.SignedVoluntaryExitForGossip{
+	err = a.voluntaryExitService.ProcessMessage(r.Context(), nil, &services.SignedVoluntaryExitForGossip{
 		SignedVoluntaryExit:   &req,
 		ImmediateVerification: true,
-	}); err != nil && !errors.Is(err, services.ErrIgnore) {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	})
+	if errors.Is(err, services.ErrIgnore) {
+		// The exit is valid but its validator already has a known exit, so gossip only the pooled copy.
+		pooled, ok := a.operationsPool.VoluntaryExitsPool.Get(req.VoluntaryExit.ValidatorIndex)
+		if !ok {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if encodedSSZ, err = pooled.EncodeSSZ(nil); err != nil {
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
+		}
+	} else if err != nil {
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameVoluntaryExit, encodedSSZ); err != nil {
 		a.logger.Debug("[Beacon REST] failed to publish voluntary exit to gossip", "err", err)
+		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+		return
 	}
 	// Only write 200
 	w.WriteHeader(http.StatusOK)
@@ -354,14 +498,54 @@ func (a *ApiHandler) PostEthV1BeaconPoolVoluntaryExits(w http.ResponseWriter, r 
 
 func (a *ApiHandler) PostEthV1BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) {
 	clVersion := a.beaconChainCfg.GetCurrentStateVersion(a.ethClock.GetCurrentEpoch())
-
-	req := cltypes.NewAttesterSlashing(clVersion)
-	if err := json.NewDecoder(r.Body).Decode(req); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	req, err := a.readAttesterSlashing(w, r, clVersion)
+	if err != nil {
+		err.WriteTo(w)
 		return
 	}
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	a.submitAttesterSlashing(w, r, req)
+}
+
+func (a *ApiHandler) PostEthV2BeaconPoolAttesterSlashings(w http.ResponseWriter, r *http.Request) {
+	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
+	if err != nil {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version header: %w", err)).WriteTo(w)
+		return
+	}
+	req, endpointErr := a.readAttesterSlashing(w, r, version)
+	if endpointErr != nil {
+		endpointErr.WriteTo(w)
+		return
+	}
+	a.submitAttesterSlashing(w, r, req)
+}
+
+func (a *ApiHandler) readAttesterSlashing(w http.ResponseWriter, r *http.Request, version clparams.StateVersion) (*cltypes.AttesterSlashing, *beaconhttp.EndpointError) {
+	maxIndices := state.MaxIndexedAttestationIndices(a.beaconChainCfg, version)
+	if maxIndices > uint64(math.MaxInt) {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, errors.New("attester slashing limits exceed supported range"))
+	}
+	maxBodySize, err := jsonBodyLimit(attesterSlashingJSONOverhead, maxIndices, attesterSlashingJSONBytesPerIndexPair)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
+	}
+	req := cltypes.NewAttesterSlashing(version)
+	req.Attestation_1.AttestingIndices.SetCap(int(maxIndices))
+	req.Attestation_2.AttestingIndices.SetCap(int(maxIndices))
+	if err := readJSONBody(w, r, maxBodySize, req); err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return req, nil
+}
+
+func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Request, req *cltypes.AttesterSlashing) {
+	if a.forkchoiceStore.RejectsStandaloneAttesterSlashings() {
+		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
+		return
+	}
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.forkchoiceStore.OnAttesterSlashing(req, false, true); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
@@ -373,6 +557,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttesterSlashings(w http.ResponseWriter,
 		}
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameAttesterSlashing, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish attester slashing to gossip", "err", err)
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
 		}
 	}
 	// Only write 200
@@ -380,18 +566,14 @@ func (a *ApiHandler) PostEthV1BeaconPoolAttesterSlashings(w http.ResponseWriter,
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter, r *http.Request) {
-	req := cltypes.ProposerSlashing{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req := &cltypes.ProposerSlashing{}
+	if err := readJSONBody(w, r, poolJSONOverhead+proposerSlashingJSONBytes, req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
-	err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, &req)
-	if errors.Is(err, services.ErrIgnore) {
-		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	// An API submission is validated before it is ignored, so an ignored one is broadcast too.
+	if err := a.proposerSlashingService.ProcessMessage(r.Context(), nil, req); err != nil && !errors.Is(err, services.ErrIgnore) {
+		poolSubmissionError(err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
@@ -403,6 +585,8 @@ func (a *ApiHandler) PostEthV1BeaconPoolProposerSlashings(w http.ResponseWriter,
 		}
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameProposerSlashing, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish proposer slashing to gossip", "err", err)
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
 		}
 	}
 	// Only write 200
@@ -431,28 +615,42 @@ func (a *ApiHandler) writePoolingFailures(w http.ResponseWriter, failures []pool
 }
 
 func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWriter, r *http.Request) {
-	req := []*cltypes.SignedBLSToExecutionChange{}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	req, err := decodePoolJSONList[cltypes.SignedBLSToExecutionChange](w, r, maxBLSToExecutionChangesPerRequest, blsToExecutionChangeJSONBytes)
+	if err != nil {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
 	failures := []poolingFailure{}
-	for idx, v := range req {
-		encodedSSZ, err := v.EncodeSSZ(nil)
-		if err != nil {
-			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+	ctx := r.Context()
+	for idx, change := range req {
+		if ctx.Err() != nil {
 			return
 		}
 
-		if err := a.blsToExecutionChangeService.ProcessMessage(r.Context(), nil, &services.SignedBLSToExecutionChangeForGossip{
-			SignedBLSToExecutionChange: v,
-		}); err != nil && !errors.Is(err, services.ErrIgnore) {
+		err := a.blsToExecutionChangeService.ProcessMessage(ctx, nil, &services.SignedBLSToExecutionChangeForGossip{
+			SignedBLSToExecutionChange: change,
+			ImmediateVerification:      true,
+		})
+		if errors.Is(err, services.ErrIgnore) {
+			// Gossip only a change the pool holds; a verified change that was not stored stays unpublished.
+			pooled, ok := a.operationsPool.BLSToExecutionChangesPool.Get(change.Signature)
+			if !ok {
+				continue
+			}
+			change = pooled
+		} else if err != nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 			continue
 		}
 
-		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameBlsToExecutionChange, encodedSSZ); err != nil {
+		encodedSSZ, err := change.EncodeSSZ(nil)
+		if err != nil {
+			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
+			return
+		}
+		if err := a.gossipManager.Publish(ctx, gossip.TopicNameBlsToExecutionChange, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish bls-to-execution-change to gossip", "err", err)
+			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}
 	}
 
@@ -464,32 +662,38 @@ func (a *ApiHandler) PostEthV1BeaconPoolBlsToExecutionChanges(w http.ResponseWri
 	w.WriteHeader(http.StatusOK)
 }
 
-func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *http.Request) ([]*cltypes.SignedAggregateAndProof, error) {
+func (a *ApiHandler) decodeSignedAggregatesAndProofs(w http.ResponseWriter, r *http.Request) ([]poolItem[cltypes.SignedAggregateAndProof], error) {
 	contentType, err := requestContentType(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, err)
 	}
+	targetPerSlot, overflow := libmath.SafeMul(a.beaconChainCfg.MaxCommitteesPerSlot, a.beaconChainCfg.TargetAggregatorsPerCommittee)
+	if overflow {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, errJSONBodyLimitExceedsRange)
+	}
 	if contentType != "application/octet-stream" {
-		req := []*cltypes.SignedAggregateAndProof{}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
-		}
-		return req, nil
+		itemBytes := aggregateAndProofJSONBytes + hexBitlistJSONBytes(maxAttestationsPerSlot(a.beaconChainCfg))
+		// In committees smaller than twice TARGET_AGGREGATORS_PER_COMMITTEE, every member qualifies.
+		// Allow twice the target in JSON within the same byte budget. SSZ uses the Beacon API list limit.
+		return decodeAttestationList[cltypes.SignedAggregateAndProof](w, r, 2*targetPerSlot, targetPerSlot, itemBytes)
 	}
 	version, err := clparams.StringToClVersion(r.Header.Get("Eth-Consensus-Version"))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, fmt.Errorf("invalid Eth-Consensus-Version header: %w", err))
 	}
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxAggregateAndProofsRequestSize))
+	body, err := io.ReadAll(limitedRequestBody(w, r, maxAggregateAndProofsSSZSize))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	limit := a.beaconChainCfg.MaxCommitteesPerSlot * a.beaconChainCfg.TargetAggregatorsPerCommittee
-	req, err := ssz.DecodeDynamicListStrict[*cltypes.SignedAggregateAndProof](body, 0, uint32(len(body)), limit, int(version))
+	req, err := ssz.DecodeDynamicListStrict[*cltypes.SignedAggregateAndProof](body, 0, uint32(len(body)), targetPerSlot, int(version))
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	return req, nil
+	items := make([]poolItem[cltypes.SignedAggregateAndProof], len(req))
+	for i, proof := range req {
+		items[i].value = proof
+	}
+	return items, nil
 }
 
 func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter, r *http.Request) {
@@ -500,7 +704,12 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 	}
 
 	failures := []poolingFailure{}
-	for idx, v := range req {
+	for idx, item := range req {
+		if item.err != nil {
+			failures = append(failures, poolingFailure{Index: idx, Message: item.err.Error()})
+			continue
+		}
+		v := item.value
 		if v == nil || v.Message == nil || v.Message.Aggregate == nil || v.Message.Aggregate.Data == nil || v.Message.Aggregate.AggregationBits == nil {
 			failures = append(failures, poolingFailure{Index: idx, Message: "invalid aggregate and proof"})
 			continue
@@ -536,7 +745,7 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 		switch {
 		case errors.Is(err, services.ErrAggregatorAlreadySeen):
 			// The service validated this exact aggregate earlier; its publication may have failed.
-		case errors.Is(err, services.ErrAggregatorAlreadyKnown):
+		case errors.Is(err, services.ErrAggregatorAlreadyKnown), errors.Is(err, services.ErrAggregateAlreadyCovered):
 			log.Debug("[Beacon REST] aggregate ignored", "err", err, "slot", v.Message.Aggregate.Data.Slot)
 			continue
 		case errors.Is(err, services.ErrIgnore):
@@ -565,12 +774,19 @@ func (a *ApiHandler) PostEthV1ValidatorAggregatesAndProof(w http.ResponseWriter,
 // PostEthV1BeaconPoolSyncCommittees is a handler for POST /eth/v1/beacon/pool/sync_committees.
 // it receives a list of sync committee messages and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r *http.Request) {
-	msgs := []*cltypes.SyncCommitteeMessage{}
-	if err := json.NewDecoder(r.Body).Decode(&msgs); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	msgs, err := decodePoolJSONList[cltypes.SyncCommitteeMessage](w, r, a.beaconChainCfg.SyncCommitteeSize, syncCommitteeMessageJSONBytes)
+	if err != nil {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
 		return
 	}
-	var err error
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
+		return
+	}
 
 	failures := []poolingFailure{}
 	var admissionErr error
@@ -579,7 +795,7 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 		var publishingSubnets []uint64
 		if err := a.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 			// A phase0 head has zero-filled sync committees, so no validator would be found in them.
-			if headState.Version() < clparams.AltairVersion {
+			if !headState.Version().HasSyncCommittee() {
 				return errors.New("head state is before Altair and has no sync committee")
 			}
 			publishingSubnets, err = subnets.ComputeSubnetsForSyncCommittee(headState, v.Slot, v.ValidatorIndex)
@@ -665,17 +881,32 @@ func (a *ApiHandler) PostEthV1BeaconPoolSyncCommittees(w http.ResponseWriter, r 
 	w.WriteHeader(http.StatusOK)
 }
 
-// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contributions_and_proofs.
+// PostEthV1ValidatorContributionsAndProofs is a handler for POST /eth/v1/validator/contribution_and_proofs.
 // it receives a list of signed contributions and proofs and adds them to the sync committee pool.
 func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWriter, r *http.Request) {
-	msgs := []*cltypes.SignedContributionAndProof{}
-	if err := json.NewDecoder(r.Body).Decode(&msgs); err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+	contributionBytes := contributionAndProofJSONBytes + 2*uint64(a.beaconChainCfg.SyncCommitteeAggregationBitsSize())
+	msgs, err := decodePoolJSONList[cltypes.SignedContributionAndProof](w, r, a.beaconChainCfg.SyncCommitteeSize, contributionBytes)
+	if err != nil {
+		beaconhttp.WrapEndpointError(err).WriteTo(w)
+		return
+	}
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil && len(msgs) > 0 {
+		failures := make([]poolingFailure, len(msgs))
+		for idx := range failures {
+			failures[idx] = poolingFailure{Index: idx, Message: err.Message}
+		}
+		a.writePoolingFailures(w, failures)
 		return
 	}
 	failures := []poolingFailure{}
+	bitsSize := a.beaconChainCfg.SyncCommitteeAggregationBitsSize()
 	for idx, v := range msgs {
-		if bytes.Equal(v.Message.Contribution.AggregationBits, make([]byte, len(v.Message.Contribution.AggregationBits))) {
+		if v.Message == nil || v.Message.Contribution == nil {
+			failures = append(failures, poolingFailure{Index: idx, Message: "missing contribution"})
+			continue
+		}
+		// An empty contribution of the wrong length goes to the service, which rejects its length.
+		if bits := v.Message.Contribution.AggregationBits; len(bits) == bitsSize && bytes.Equal(bits, make([]byte, bitsSize)) {
 			continue // skip empty contributions
 		}
 
@@ -699,6 +930,7 @@ func (a *ApiHandler) PostEthV1ValidatorContributionsAndProofs(w http.ResponseWri
 
 		if err := a.gossipManager.Publish(r.Context(), gossip.TopicNameSyncCommitteeContributionAndProof, encodedSSZ); err != nil {
 			a.logger.Debug("[Beacon REST] failed to publish sync committee contribution to gossip", "err", err)
+			failures = append(failures, poolingFailure{Index: idx, Message: err.Error()})
 		}
 	}
 

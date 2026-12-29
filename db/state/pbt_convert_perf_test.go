@@ -95,7 +95,7 @@ func TestConvertPBinRunsWalkAndRoundOnSeveralWorkers(t *testing.T) {
 	selectPBinBinOnlyHash(t)
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 	barrier := &pbinWorkerBarrier{met: make(chan struct{})}
 	convertPBin(t, db, agg, db, agg, 7, func(options *state.PBinConvertOptions) {
@@ -114,7 +114,7 @@ func TestConvertPBinDetachDoesNotReadMDBX(t *testing.T) {
 	selectPBinConvertHash(t)
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 	sourceTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)

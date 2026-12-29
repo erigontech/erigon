@@ -99,11 +99,8 @@ func WithParaTrieDB(db kv.TemporalRoDB) SharedDomainOption {
 	return func(o *sharedDomainOptions) { o.paraTrieDB = db }
 }
 
-// WithSequentialCommitment forces the sequential HexPatriciaHashed trie regardless
-// of the experimental parallel/concurrent flags — for one-shot / empty-DB paths
-// (e.g. genesis) that wire no trie-context factory for the parallel trie. The bin
-// variant is a persisted whole-datadir property and stays bin: demoting it would
-// compute a hex root over a datadir the executor reads as bin.
+// WithSequentialCommitment replaces the parallel trie with the sequential
+// HexPatriciaHashed trie. It leaves commitment v3 unchanged.
 func WithSequentialCommitment() SharedDomainOption {
 	return func(o *sharedDomainOptions) {
 		if o.trieCfg.Variant == commitment.VariantParallelHexPatricia {

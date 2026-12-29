@@ -19,15 +19,16 @@ package execmodule
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -101,6 +102,9 @@ func (e *ExecModule) resolveSegment(ctx context.Context, tx kv.Tx, blockHash *co
 		// Only number: resolve canonical hash
 		hash, err := e.canonicalHash(ctx, tx, *blockNumber)
 		if err != nil {
+			return common.Hash{}, 0, err
+		}
+		if hash == (common.Hash{}) {
 			return common.Hash{}, 0, errNotFound
 		}
 		return hash, *blockNumber, nil
@@ -151,6 +155,54 @@ func (e *ExecModule) GetHeader(ctx context.Context, blockHash *common.Hash, bloc
 	return e.getHeader(ctx, tx, hash, number)
 }
 
+func (e *ExecModule) GetHeadersByRange(ctx context.Context, start, count uint64) ([]*types.Header, error) {
+	tx, cleanup, err := e.beginOverlayOrRo(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: could not begin database tx %w", err)
+	}
+	defer cleanup()
+
+	// The head marker and its number survive header pruning. Read them in the
+	// same view so gaps in the headers do not look like the end of the chain.
+	headHash, err := tx.GetOne(kv.HeadHeaderKey, []byte(kv.HeadHeaderKey))
+	if err != nil {
+		return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: read head hash: %w", err)
+	}
+	if len(headHash) == 0 {
+		return nil, nil
+	}
+	headNumber, err := tx.GetOne(kv.HeaderNumber, headHash)
+	if err != nil {
+		return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: read head number: %w", err)
+	}
+	if len(headNumber) != 8 {
+		return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: invalid head number length: %d", len(headNumber))
+	}
+	head := binary.BigEndian.Uint64(headNumber)
+
+	headers := make([]*types.Header, 0, count)
+	for i := range count {
+		number := start + i
+		if number < start || number > head {
+			break
+		}
+		hash, err := e.canonicalHash(ctx, tx, number)
+		if err != nil {
+			return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: canonicalHash error %w", err)
+		}
+		if hash == (common.Hash{}) {
+			headers = append(headers, nil)
+			continue
+		}
+		header, err := e.getHeader(ctx, tx, hash, number)
+		if err != nil {
+			return nil, fmt.Errorf("ethereumExecutionModule.GetHeadersByRange: getHeader error %w", err)
+		}
+		headers = append(headers, header)
+	}
+	return headers, nil
+}
+
 func (e *ExecModule) GetBodiesByHashes(ctx context.Context, hashes []common.Hash) ([]*types.RawBody, error) {
 	tx, cleanup, err := e.beginOverlayOrRo(ctx)
 	if err != nil {
@@ -199,15 +251,6 @@ func (e *ExecModule) GetBodiesByRange(ctx context.Context, start, count uint64) 
 			return nil, fmt.Errorf("ethereumExecutionModule.GetBodiesByRange: getRawBody error %w", err)
 		}
 		bodies = append(bodies, body)
-	}
-	// Remove trailing nil values as per spec
-	// See point 4 in https://github.com/ethereum/execution-apis/blob/main/src/engine/shanghai.md#specification-4
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
 	}
 	return bodies, nil
 }
@@ -303,14 +346,6 @@ func (e *ExecModule) GetPayloadBodiesByRange(ctx context.Context, start, count u
 			BlockAccessList: balBytes,
 		})
 	}
-	// Remove trailing nil values
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -357,18 +392,21 @@ func (e *ExecModule) isCanonicalHash(ctx context.Context, tx kv.Tx, hash common.
 		return false, nil
 	}
 
-	expectedHash, err := e.canonicalHash(ctx, tx, *blockNumber)
+	// The TD of a frozen block can be pruned.
+	if *blockNumber > e.blockReader.FrozenBlocksInView(tx) {
+		td, err := rawdb.ReadTd(tx, hash, *blockNumber)
+		if err != nil {
+			return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
+		}
+		if td == nil {
+			return false, nil
+		}
+	}
+	canonical, err := e.blockReader.IsCanonical(ctx, tx, hash, *blockNumber)
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: could not read canonical hash %w", err)
 	}
-	td, err := rawdb.ReadTd(tx, hash, *blockNumber)
-	if err != nil {
-		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
-	}
-	if td == nil {
-		return false, nil
-	}
-	return expectedHash == hash, nil
+	return canonical, nil
 }
 
 func (e *ExecModule) IsValidated(blockHash common.Hash) bool {
@@ -386,7 +424,22 @@ func (e *ExecModule) IsCanonicalHash(ctx context.Context, blockHash common.Hash)
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.IsCanonicalHash: could not read canonical hash %w", err)
 	}
-	return isCanonical, nil
+	if !isCanonical {
+		return false, nil
+	}
+	// Forkchoice commits canonical hashes ahead of the Execution stage during catch-up.
+	blockNumber, err := e.blockReader.HeaderNumber(ctx, tx, blockHash)
+	if err != nil {
+		return false, fmt.Errorf("ethereumExecutionModule.IsCanonicalHash: could not read block number %w", err)
+	}
+	if blockNumber == nil {
+		return false, nil
+	}
+	executedTo, err := stages.GetStageProgress(tx, stages.Execution)
+	if err != nil {
+		return false, fmt.Errorf("ethereumExecutionModule.IsCanonicalHash: could not read execution progress %w", err)
+	}
+	return executedTo >= *blockNumber, nil
 }
 
 func (e *ExecModule) CurrentHeader(ctx context.Context) (*types.Header, error) {

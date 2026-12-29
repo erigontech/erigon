@@ -33,6 +33,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/c2h5oh/datasize"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
@@ -44,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/db/datastruct/existence"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/stream"
@@ -63,8 +65,9 @@ type InvertedIndex struct {
 	salt    *atomic.Pointer[uint32]
 	noFsync bool // fsync is enabled by default, but tests can manually disable
 
-	stepSize          uint64 // amount of transactions inside single aggregation step
-	stepsInFrozenFile uint64 // starting from this number of steps, the file is considered frozen
+	lastInDB          atomic.Pointer[lastTxNumInView] // lastTxNumInDB of the latest read-only view
+	stepSize          uint64                          // amount of transactions inside single aggregation step
+	stepsInFrozenFile uint64                          // starting from this number of steps, the file is considered frozen
 
 	// dirtyFiles - list of ALL files - including: un-indexed-yet, garbage, merged-into-bigger-one, ...
 	// thread-safe, but maybe need 1 RWLock for all trees in Aggregator
@@ -230,15 +233,19 @@ func (ii *InvertedIndex) SetChecker(checker *DependencyIntegrityChecker) {
 // calcVisibleFiles is pure — it does not mutate ii. Used by the Aggregator to
 // assemble a cross-entity snapshot published atomically as aggregatorVisible.
 func (ii *InvertedIndex) calcVisibleFiles(toTxNum uint64) *iiVisible {
-	var checker func(startTxNum, endTxNum uint64) bool
+	return newIIVisible(ii.FilenameBase, calcVisibleFiles(ii.dirtyFiles, ii.Accessors, ii.dependentsPresent(), false, toTxNum))
+}
+
+// dependentsPresent is Domain.dependentsPresent for an index.
+func (ii *InvertedIndex) dependentsPresent() func(startTxNum, endTxNum uint64) bool {
 	c := ii.checker
-	if c != nil {
-		ue := FromII(ii.Name)
-		checker = func(startTxNum, endTxNum uint64) bool {
-			return c.CheckDependentPresent(ue, All, startTxNum, endTxNum)
-		}
+	if c == nil {
+		return nil
 	}
-	return newIIVisible(ii.FilenameBase, calcVisibleFiles(ii.dirtyFiles, ii.Accessors, checker, false, toTxNum))
+	ue := FromII(ii.Name)
+	return func(startTxNum, endTxNum uint64) bool {
+		return c.CheckDependentPresent(ue, All, startTxNum, endTxNum)
+	}
 }
 
 func (ii *InvertedIndex) MissedMapAccessors() (l []*FilesItem) {
@@ -348,6 +355,9 @@ type InvertedIndexBufferedWriter struct {
 	stepSize   uint64
 	txNumBytes [8]byte
 	name       kv.InvertedIdx
+
+	group    *iiGroup
+	groupRAM datasize.ByteSize
 }
 
 // loadFunc - is analog of etl.Identity, but it signaling to etl - use .Put instead of .AppendDup - to allow duplicates
@@ -358,27 +368,36 @@ func loadFunc(k, v []byte, table etl.CurrentTableReader, next etl.LoadNextFunc) 
 
 // Add - !NotThreadSafe. Must use WalRLock/BatchHistoryWriteEnd
 func (w *InvertedIndexBufferedWriter) Add(key []byte, txNum uint64) error {
-	return w.add(key, key, txNum)
-}
-
-func (w *InvertedIndexBufferedWriter) add(key, indexKey []byte, txNum uint64) error {
 	if w.discard {
 		return nil
 	}
-	binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
-
-	if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
-		return err
+	if w.index != nil {
+		binary.BigEndian.PutUint64(w.txNumBytes[:], txNum)
+		if err := w.keysCollector().Collect(w.txNumBytes[:], key); err != nil {
+			return err
+		}
+		return w.index.Collect(key, w.txNumBytes[:])
 	}
-	if w.index == nil {
-		w.index = newWriterCollector(w.filenameBase+".ii.vals", w.tmpdir, w.logger)
+	if len(key) > etl.MaxKeyLen { // the etl path rejects it at Add too
+		return fmt.Errorf("%s: key of %d bytes exceeds %d", w.filenameBase+".ii.vals", len(key), etl.MaxKeyLen)
 	}
-	return w.index.Collect(indexKey, w.txNumBytes[:])
+	if w.group == nil {
+		w.group = &iiGroup{ids: map[string]int32{}}
+	}
+	if w.group.add(key, txNum) <= w.groupRAM.Bytes() {
+		return nil
+	}
+	return w.spillGroup()
 }
 
 func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) error {
 	if w.discard {
 		return nil
+	}
+	if w.group != nil {
+		if err := w.flushGroup(ctx, tx); err != nil {
+			return err
+		}
 	}
 	if w.index != nil {
 		if err := w.flushIndex(ctx, tx); err != nil {
@@ -395,16 +414,30 @@ func (w *InvertedIndexBufferedWriter) Flush(ctx context.Context, tx kv.RwTx) err
 }
 
 func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx) error {
+	c, err := tx.RwCursorDupSort(w.indexTable)
+	if err != nil {
+		return err
+	}
+	defer c.Close()
+	chunks := &iiChunkWriter{c: c}
+	if err := w.loadIndex(ctx, chunks); err != nil {
+		return err
+	}
+	return chunks.flush()
+}
+
+func (w *InvertedIndexBufferedWriter) loadIndex(ctx context.Context, chunks *iiChunkWriter) error {
+	add := func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error { return chunks.add(k, v) }
 	if w.prefetcher == nil {
-		return w.index.Load(tx, w.indexTable, loadFunc, etl.TransformArgs{Quit: ctx.Done()})
+		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
 	}
 	if err := w.prefetcher.open(ctx); err != nil {
 		w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
-		return w.index.Load(tx, w.indexTable, loadFunc, etl.TransformArgs{Quit: ctx.Done()})
+		return w.index.Load(nil, "", add, etl.TransformArgs{Quit: ctx.Done()})
 	}
 	defer w.prefetcher.close()
 	pairs := make([][2][]byte, 0, w.prefetchBatchSize)
-	flush := func(next etl.LoadNextFunc) error {
+	flush := func() error {
 		if err := w.prefetcher.prefetch(ctx, pairs); err != nil {
 			w.logger.Warn("inverted index flush prefetch failed", "table", w.indexTable, "err", err)
 		}
@@ -412,23 +445,23 @@ func (w *InvertedIndexBufferedWriter) flushIndex(ctx context.Context, tx kv.RwTx
 			return err
 		}
 		for _, pair := range pairs {
-			if err := next(pair[0], pair[0], pair[1]); err != nil {
+			if err := chunks.add(pair[0], pair[1]); err != nil {
 				return err
 			}
 		}
 		pairs = pairs[:0]
 		return nil
 	}
-	if err := w.index.Load(tx, w.indexTable, func(k, v []byte, _ etl.CurrentTableReader, next etl.LoadNextFunc) error {
+	if err := w.index.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 		pairs = append(pairs, [2][]byte{k, v})
 		if uint64(len(pairs)) >= w.prefetchBatchSize {
-			return flush(next)
+			return flush()
 		}
 		return nil
 	}, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
-	return flush(func(_, k, v []byte) error { return tx.Put(w.indexTable, k, v) })
+	return flush()
 }
 
 func (w *InvertedIndexBufferedWriter) keysCollector() *etl.Collector {
@@ -455,6 +488,13 @@ func (w *InvertedIndexBufferedWriter) close() {
 	if w.indexKeys != nil {
 		w.indexKeys.Close()
 	}
+	w.index, w.indexKeys, w.group = nil, nil, nil
+}
+
+func (w *InvertedIndexBufferedWriter) detach() *InvertedIndexBufferedWriter {
+	detached := *w
+	w.index, w.indexKeys, w.group = nil, nil, nil
+	return &detached
 }
 
 func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool) *InvertedIndexBufferedWriter {
@@ -477,19 +517,9 @@ func (iit *InvertedIndexRoTx) newWriter(db kv.RoDB, tmpdir string, discard bool)
 		stepSize:          iit.stepSize,
 		indexKeysTable:    iit.ii.KeysTable,
 		indexTable:        iit.ii.ValuesTable,
+		groupRAM:          iiGroupRAM,
 	}
 	return w
-}
-
-func (ii *InvertedIndex) beginForTests() *InvertedIndexRoTx {
-	iv := ii.calcVisibleFiles(ii.dirtyFilesEndTxNumMinimax())
-	return ii.beginFilesRo(iv)
-}
-
-func (ii *InvertedIndex) beginFilesRo(iv *iiVisible) *InvertedIndexRoTx {
-	iit := &InvertedIndexRoTx{}
-	ii.initFilesRo(iit, iv)
-	return iit
 }
 
 // initFilesRo fills a zero iit field by field: assigning a whole literal would zero it again and
@@ -588,16 +618,27 @@ func (iit *InvertedIndexRoTx) statelessIdxReader(i int) *recsplit.IndexReader {
 	return r
 }
 
-func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool, equalOrHigherTxNum uint64, err error) {
+// iiSeekResult locates a key's next txNum at or above the requested one, plus
+// where that value sits: the key's ordinal in the .ef file and the rank of the
+// txNum in that key's list. The .vi accessor is addressed by the pair,
+// and only the .vi built from fileIdx's .ef can resolve it.
+type iiSeekResult struct {
+	txNum      uint64
+	keyOrdinal uint64
+	rank       uint64
+	fileIdx    int
+}
+
+func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool, res iiSeekResult, err error) {
 	if len(iit.files) == 0 {
-		return false, 0, nil
+		return false, res, nil
 	}
 
 	if txNum < iit.files[0].startTxNum {
-		return false, 0, fmt.Errorf("seekInFiles(invIndex=%s,txNum=%d) but data before txNum=%d not available", iit.name.String(), txNum, iit.files[0].startTxNum)
+		return false, res, fmt.Errorf("seekInFiles(invIndex=%s,txNum=%d) but data before txNum=%d not available", iit.name.String(), txNum, iit.files[0].startTxNum)
 	}
 	if iit.files[len(iit.files)-1].endTxNum <= txNum {
-		return false, 0, nil
+		return false, res, nil
 	}
 
 	var seq multiencseq.SequenceReader
@@ -609,14 +650,18 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 
 	if iit.seekInFilesCache != nil {
 		iit.seekInFilesCache.total++
-		fromCache, ok := iit.seekInFilesCache.Get(hi)
+		fromCache, ok := iit.seekInFilesCache.get(key, hi)
+		// A miss is stored as found=0, and a hit is only stored when found>txNum,
+		// so found=0 is unambiguous. It has to be tested first: txNum=0 also
+		// satisfies txNum<=found and would turn the miss into a hit.
 		if ok && fromCache.requested <= txNum {
+			if fromCache.found == 0 {
+				iit.seekInFilesCache.hit++
+				return false, res, nil
+			}
 			if txNum <= fromCache.found {
 				iit.seekInFilesCache.hit++
-				return true, fromCache.found, nil
-			} else if fromCache.found == 0 { // not found
-				iit.seekInFilesCache.hit++
-				return false, 0, nil
+				return true, iiSeekResult{txNum: fromCache.found, keyOrdinal: fromCache.keyOrdinal, rank: fromCache.rank, fileIdx: fromCache.fileIdx}, nil
 			}
 		}
 	}
@@ -625,7 +670,7 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 		if iit.files[i].endTxNum <= txNum {
 			continue
 		}
-		offset, ok := iit.statelessIdxReader(i).TwoLayerLookupByHash(hi, lo)
+		offset, keyOrdinal, ok := iit.statelessIdxReader(i).TwoLayerLookupByHashWithOrdinal(hi, lo)
 		if !ok {
 			continue
 		}
@@ -638,24 +683,24 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 		encodedSeq, _ := g.Next(nil)
 
 		seq.Reset(iit.files[i].startTxNum, encodedSeq)
-		equalOrHigherTxNum, _, found = seq.Seek(txNum)
+		equalOrHigherTxNum, rank, found := seq.Seek(txNum)
 		if !found {
 			continue
 		}
 
 		if equalOrHigherTxNum < iit.files[i].startTxNum || equalOrHigherTxNum >= iit.files[i].endTxNum {
-			return false, equalOrHigherTxNum, fmt.Errorf("inverted_index(%s) at (%x, %d) returned value %d, but it out-of-bounds %d-%d. it may signal that .ef file is broke - can detect by `erigon snapshots integrity --check=InvertedIndex`, or re-download files", g.FileName(), key, txNum, iit.files[i].startTxNum, iit.files[i].endTxNum, equalOrHigherTxNum)
+			return false, iiSeekResult{txNum: equalOrHigherTxNum}, fmt.Errorf("inverted_index(%s) at (%x, %d) returned value %d, but it out-of-bounds %d-%d. it may signal that .ef file is broke - can detect by `erigon snapshots integrity --check=InvertedIndex`, or re-download files", g.FileName(), key, txNum, iit.files[i].startTxNum, iit.files[i].endTxNum, equalOrHigherTxNum)
 		}
 		if iit.seekInFilesCache != nil && equalOrHigherTxNum-txNum > 0 { // > 0 to improve cache hit-rate
-			iit.seekInFilesCache.Add(hi, iiSeekInFilesCacheItem{requested: txNum, found: equalOrHigherTxNum})
+			iit.seekInFilesCache.add(key, hi, iiSeekInFilesCacheItem{requested: txNum, found: equalOrHigherTxNum, keyOrdinal: keyOrdinal, rank: rank, fileIdx: i})
 		}
-		return true, equalOrHigherTxNum, nil
+		return true, iiSeekResult{txNum: equalOrHigherTxNum, keyOrdinal: keyOrdinal, rank: rank, fileIdx: i}, nil
 	}
 
 	if iit.seekInFilesCache != nil {
-		iit.seekInFilesCache.Add(hi, iiSeekInFilesCacheItem{requested: txNum, found: 0})
+		iit.seekInFilesCache.add(key, hi, iiSeekInFilesCacheItem{requested: txNum, found: 0})
 	}
-	return false, 0, nil
+	return false, res, nil
 }
 
 // IdxRange - return range of txNums for given `key`
@@ -684,15 +729,15 @@ func (iit *InvertedIndexRoTx) recentIterateRange(key []byte, startTxNum, endTxNu
 			return stream.EmptyU64, nil
 		}
 	} else {
-		isFrozenRange := len(iit.files) > 0 && startTxNum >= 0 && iit.files.EndTxNum() >= uint64(startTxNum)
+		isFrozenRange := len(iit.files) > 0 && startTxNum >= 0 && iit.files.EndTxNum() > uint64(startTxNum)
 		if isFrozenRange {
 			return stream.EmptyU64, nil
 		}
 	}
 
 	// Adjust DB query bounds to exclude the range already covered by files.
-	// RangeDupSort semantics: asc=[from,to), desc=(to,from].
-	// Files cover [0, filesEndTxNum).
+	// Range semantics: asc=[from,to), desc=(to,from].
+	// Files cover up to filesEndTxNum; below the first file this assumes the files were retired and the DB was pruned.
 	// Asc:  DB should cover [filesEndTxNum, endTxNum) — adjust inclusive lower bound.
 	// Desc: DB should cover (filesEndTxNum-1, startTxNum] — adjust exclusive lower bound.
 	//       filesEndTxNum-1 because `to` is exclusive, so value > (filesEndTxNum-1) ≡ value >= filesEndTxNum.
@@ -706,25 +751,7 @@ func (iit *InvertedIndexRoTx) recentIterateRange(key []byte, startTxNum, endTxNu
 			dbEndTxNum = max(dbEndTxNum, filesEndTxNum-1)
 		}
 	}
-
-	var from []byte
-	if dbStartTxNum >= 0 {
-		from = make([]byte, 8)
-		binary.BigEndian.PutUint64(from, uint64(dbStartTxNum))
-	}
-
-	var to []byte
-	if dbEndTxNum >= 0 {
-		to = make([]byte, 8)
-		binary.BigEndian.PutUint64(to, uint64(dbEndTxNum))
-	}
-	it, err := roTx.RangeDupSort(iit.ii.ValuesTable, key, from, to, asc, limit)
-	if err != nil {
-		return nil, err
-	}
-	return stream.TransformKV2U64Seekable(it, func(_, v []byte) (uint64, error) {
-		return binary.BigEndian.Uint64(v), nil
-	}, binary.BigEndian.AppendUint64), nil
+	return newIIChunkStream(roTx, iit.ii.ValuesTable, key, dbStartTxNum, dbEndTxNum, asc, limit)
 }
 
 // IdxRange is to be used in public API, therefore it relies on read-only transaction
@@ -826,12 +853,6 @@ func (iit *InvertedIndexRoTx) CanPrune(tx kv.Tx, untilTx uint64) bool {
 	return min == 0 || min < iit.files.EndTxNum() || pruneInProgress || untilTx > stat.TxTo
 }
 
-func (iit *InvertedIndexRoTx) canBuild(dbtx kv.Tx) bool { //nolint
-	maxStepInFiles := iit.files.EndTxNum() / iit.stepSize
-	maxStepInDB := iit.ii.maxTxNumInDB(dbtx) / iit.stepSize
-	return maxStepInFiles < maxStepInDB
-}
-
 type InvertedIndexPruneStat struct {
 	MinTxNum         uint64
 	MaxTxNum         uint64
@@ -854,7 +875,7 @@ func (is *InvertedIndexPruneStat) String() string {
 		vstr = fmt.Sprintf("values: %s, dups: %s,", common.PrettyCounter(is.PruneCountValues),
 			common.PrettyCounter(is.DupsDeleted))
 	}
-	return fmt.Sprintf("%s txns: %d from %s-%s",
+	return fmt.Sprintf("%s keys: %d from %s-%s",
 		vstr, is.PruneCountTx, common.PrettyCounter(is.MinTxNum), common.PrettyCounter(is.MaxTxNum))
 }
 
@@ -881,9 +902,7 @@ func (iit *InvertedIndexRoTx) unwind(ctx context.Context, rwTx kv.RwTx, txFrom, 
 // forced - prune even if CanPrune returns false, so its true only when we do Unwind.
 func (iit *InvertedIndexRoTx) TableScanningPrune(ctx context.Context, tx kv.RwTx, txFrom, txTo, limit uint64, logEvery *time.Ticker, forced bool, valDelCursor kv.PseudoDupSortRwCursor, valTable *string, pruneSizeMetric metrics.Counter, mode prune.StorageMode) (stat *InvertedIndexPruneStat, err error) {
 	if !forced {
-		if iit.files.EndTxNum() > 0 {
-			txTo = min(txTo, iit.files.EndTxNum())
-		}
+		txTo = min(txTo, iit.files.EndTxNum())
 		if !iit.CanPrune(tx, txTo) && valTable == nil /* it's not a history prune */ {
 			return &InvertedIndexPruneStat{MinTxNum: math.MaxUint64, Progress: prune.Done}, nil
 		}
@@ -896,9 +915,7 @@ func (iit *InvertedIndexRoTx) TableScanningPrune(ctx context.Context, tx kv.RwTx
 
 func (iit *InvertedIndexRoTx) HashSeekingPrune(ctx context.Context, tx kv.RwTx, txFrom, txTo, limit uint64, logEvery *time.Ticker, forced bool, valDelCursor kv.PseudoDupSortRwCursor, pruneSizeMetric metrics.Counter, mode prune.StorageMode) (stat *InvertedIndexPruneStat, err error) {
 	if !forced {
-		if iit.files.EndTxNum() > 0 {
-			txTo = min(txTo, iit.files.EndTxNum())
-		}
+		txTo = min(txTo, iit.files.EndTxNum())
 		if !iit.CanHashPrune(tx) {
 			return &InvertedIndexPruneStat{MinTxNum: math.MaxUint64}, nil
 		}
@@ -916,12 +933,15 @@ func (iit *InvertedIndexRoTx) hashSeekingPrune(ctx context.Context, rwTx kv.RwTx
 	}
 	defer keysCursor.Close()
 	if valDelCursor == nil {
-		valDelCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable)
-		if err != nil {
+		var chunksCursor kv.RwCursorDupSort
+		if chunksCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable); err != nil {
 			return nil, err
 		}
+		defer chunksCursor.Close()
+		valDelCursor = iiChunkPruneCursor{RwCursorDupSort: chunksCursor, d: newIIChunkDeleter(chunksCursor)}
+	} else {
+		defer valDelCursor.Close()
 	}
-	defer valDelCursor.Close()
 
 	if pruneSizeMetric == nil {
 		pruneSizeMetric = mxPruneSizeIndex
@@ -948,18 +968,15 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 	mxPruneInProgress.Inc()
 	defer mxPruneInProgress.Dec()
 	defer func(t time.Time) { mxPruneTookIndex.ObserveDuration(t) }(time.Now())
-	keysCursor, err := rwTx.RwCursorDupSort(iit.ii.KeysTable)
-	if err != nil {
-		return stat, fmt.Errorf("create %s keys cursor: %w", iit.ii.FilenameBase, err)
-	}
-	defer keysCursor.Close()
+	var chunksCursor kv.RwCursorDupSort // values of a standalone index: pruned here, not by the prune package
 	if valDelCursor == nil {
-		valDelCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable)
-		if err != nil {
+		if chunksCursor, err = rwTx.RwCursorDupSort(iit.ii.ValuesTable); err != nil {
 			return nil, err
 		}
+		defer chunksCursor.Close()
+	} else {
+		defer valDelCursor.Close()
 	}
-	defer valDelCursor.Close()
 
 	if pruneSizeMetric == nil {
 		pruneSizeMetric = mxPruneSizeIndex
@@ -990,13 +1007,16 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		prs.ValueProgress = prune.First
 		prs.LastPrunedValue = nil
 		prs.KeyProgress = prune.First
-		prs.LastPrunedKey = nil
 	}
 	prs.TxFrom = txFrom
 	prs.TxTo = txTo
 
-	pruneStat, err := prune.TableScanningPrune(ctx, name, iit.ii.FilenameBase, txFrom, txTo, iit.stepSize,
-		logEvery, iit.ii.logger, keysCursor, valDelCursor, prs, mode)
+	pruneKeys := func() (uint64, bool, error) { return iit.pruneKeys(ctx, rwTx, txFrom, txTo) }
+	pruneStat, err := prune.TableScanningPrune(ctx, name, iit.ii.FilenameBase, txFrom, txTo,
+		logEvery, iit.ii.logger, pruneKeys, valDelCursor, prs, mode)
+	if err == nil && chunksCursor != nil && pruneStat.KeyProgress == prune.Done {
+		err = iit.pruneChunks(ctx, chunksCursor, txFrom, txTo, logEvery, pruneStat)
+	}
 	if err != nil {
 		iit.ii.logger.Error("prune table", "name", iit.ii.FilenameBase, "err", err)
 		return nil, err
@@ -1021,6 +1041,41 @@ func (iit *InvertedIndexRoTx) tableScanningPrune(ctx context.Context, rwTx kv.Rw
 		DupsDeleted:      pruneStat.DupsDeleted,
 		Progress:         min(pruneStat.ValueProgress, pruneStat.KeyProgress),
 	}, nil
+}
+
+// pruneKeysChunk is the number of txNums deleted between two ctx checks.
+const pruneKeysChunk = 4096
+
+// pruneKeys deletes the keys table rows of txNums [txFrom, txTo). done is false when ctx stopped it.
+func (iit *InvertedIndexRoTx) pruneKeys(ctx context.Context, rwTx kv.RwTx, txFrom, txTo uint64) (rows uint64, done bool, err error) {
+	keysCursor, err := rwTx.CursorDupSort(iit.ii.KeysTable)
+	if err != nil {
+		return 0, false, err
+	}
+	defer keysCursor.Close()
+
+	var from, to [8]byte
+	for {
+		binary.BigEndian.PutUint64(from[:], txFrom)
+		k, _, err := keysCursor.Seek(from[:])
+		if err != nil {
+			return rows, false, err
+		}
+		if k == nil || binary.BigEndian.Uint64(k) >= txTo {
+			return rows, true, nil
+		}
+		if ctx.Err() != nil {
+			return rows, false, nil
+		}
+		txFrom = binary.BigEndian.Uint64(k)
+		txFrom += min(txTo-txFrom, pruneKeysChunk)
+		binary.BigEndian.PutUint64(to[:], txFrom)
+		n, err := rwTx.DeleteRange(iit.ii.KeysTable, from[:], to[:], 0)
+		if err != nil {
+			return rows, false, err
+		}
+		rows += n
+	}
 }
 
 // collate [stepFrom, stepTo)
@@ -1285,18 +1340,18 @@ func (ii *InvertedIndex) buildMapAccessorAt(ctx context.Context, idxPath string,
 	return nil
 }
 
-func (ii *InvertedIndex) integrateDirtyFiles(sf InvertedFiles, txNumFrom, txNumTo uint64) {
+func (ii *InvertedIndex) integrateDirtyFiles(sf InvertedFiles, txNumFrom, txNumTo uint64) retiredFiles {
 	if txNumFrom == txNumTo {
 		panic(fmt.Sprintf("assert: txNumFrom(%d) == txNumTo(%d)", txNumFrom, txNumTo))
 	}
 	if sf.decomp == nil {
-		return // build was skipped — don't overwrite existing dirty files
+		return nil // build was skipped — don't overwrite existing dirty files
 	}
 	fi := newFilesItem(txNumFrom, txNumTo)
 	fi.decompressor = sf.decomp
 	fi.index = sf.index
 	fi.existence = sf.existence
-	ii.dirtyFiles.Set(fi)
+	return ii.dirtyFiles.replace(fi)
 }
 
 func (iit *InvertedIndexRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {
@@ -1315,6 +1370,24 @@ func (iit *InvertedIndexRoTx) stepsRangeInDB(tx kv.Tx) (from, to float64) {
 	return from, to
 }
 
+// HasTxNumsInDB reports whether the DB holds index records for any txNum in
+// [fromTxNum, toTxNum). It seeks the txNum-ordered keys table, so the cost does
+// not grow with the number of keys the index holds.
+func (iit *InvertedIndexRoTx) HasTxNumsInDB(fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {
+	c, err := tx.CursorDupSort(iit.ii.KeysTable)
+	if err != nil {
+		return false, err
+	}
+	defer c.Close()
+	var from [8]byte
+	binary.BigEndian.PutUint64(from[:], fromTxNum)
+	k, _, err := c.Seek(from[:])
+	if err != nil || k == nil {
+		return false, err
+	}
+	return binary.BigEndian.Uint64(k) < toTxNum, nil
+}
+
 func (ii *InvertedIndex) minTxNumInDB(tx kv.Tx) (uint64, error) {
 	fst, err := kv.FirstKey(tx, ii.KeysTable)
 	if err != nil {
@@ -1327,6 +1400,25 @@ func (ii *InvertedIndex) minTxNumInDB(tx kv.Tx) (uint64, error) {
 }
 
 func (ii *InvertedIndex) lastTxNumInDB(tx kv.Tx) (uint64, bool) {
+	// Read-only MDBX txs of one snapshot share its ID, so they share this answer.
+	if ro, ok := tx.(*mdbx.MdbxTx); ok && ro.IsRo() {
+		id := ro.ViewID()
+		if last := ii.lastInDB.Load(); last != nil && last.viewID == id {
+			return last.txNum, last.ok
+		}
+		txNum, found := ii.readLastTxNumInDB(tx)
+		ii.lastInDB.Store(&lastTxNumInView{viewID: id, txNum: txNum, ok: found})
+		return txNum, found
+	}
+	return ii.readLastTxNumInDB(tx)
+}
+
+type lastTxNumInView struct {
+	viewID, txNum uint64
+	ok            bool
+}
+
+func (ii *InvertedIndex) readLastTxNumInDB(tx kv.Tx) (uint64, bool) {
 	lst, _ := kv.LastKey(tx, ii.KeysTable)
 	if len(lst) == 0 {
 		return 0, false

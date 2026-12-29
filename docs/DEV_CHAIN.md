@@ -28,7 +28,7 @@ This starts a node that:
 | `--beacon.api=beacon,validator,node,config` | —        | **Required.** Enables the Beacon API endpoints used by the embedded validator.   |
 | `--dev-validator-seed`                      | `devnet` | Deterministic seed for BLS key derivation. Change to run independent dev chains. |
 | `--dev-validator-count`                     | `64`     | Number of genesis validators.                                                    |
-| `--dev.slot-time`                           | `6`      | Seconds per slot (minimum: 2). Lower values produce blocks faster.               |
+| `--dev.slot-time`                           | `6`      | Seconds per slot (2 to 3600). Lower values produce blocks faster.                |
 | `--datadir`                                 | `dev`    | Data directory. Each run creates fresh state (ephemeral mode).                   |
 
 ### Optional flags
@@ -98,7 +98,8 @@ Using PoS dev mode  seed=devnet validators=64 signer=0x78eF752367584ee389aCB8824
 
 2. **Consensus**: Caplin runs the same fork choice and state transition as mainnet.
    The embedded validator checks proposer duties each slot and produces blocks via
-   the standard Beacon API (`/eth/v3/validator/blocks/{slot}`).
+   the standard Beacon API (`GET /eth/v3/validator/blocks/{slot}`, or
+   `POST /eth/v4/validator/blocks/{slot}` from the Gloas fork).
 
 3. **Execution**: Block payloads are assembled by the EL's `AssembleBlock`, including
    any pending transactions from the txpool. The CL signs and submits the block,

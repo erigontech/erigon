@@ -14,6 +14,7 @@ linters:
     - bodyclose
     - durationcheck
     - fatcontext
+    - forbidigo
     - gochecksumtype
     - gocritic
     - gosmopolitan
@@ -28,12 +29,18 @@ linters:
     - errorlint
     - unused
     - testifylint
+    - nosprintfhostport
+    - gocheckcompilerdirectives
+    - gosec
+    - usetesting
+    - loggercheck
+    - wastedassign
+    - revive
+    - gomoddirectives
   disable:
     - contextcheck
     - err113
     - exhaustive
-    - gocheckcompilerdirectives
-    - gosec
     - musttag
     - nilerr
     - protogetter
@@ -43,11 +50,92 @@ linters:
     - sqlclosecheck # we don't use SQL
     - rowserrcheck # we don't use SQL
     - zerologlint # not don't use Zerolog
-    - wastedassign # `ineffassign` linter is enabled by default
     - spancheck # we don't use OpenTelemetry
-    - loggercheck # we don't use Zap
     - unconvert # not enough profit from always enabling
   settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^runtime\.ReadMemStats$'
+          pkg: '^runtime$'
+          msg: runtime.ReadMemStats stops the Go runtime. Use dbg.MemUsage or runtime/metrics.
+    gomoddirectives:
+      replace-allow-list:
+        - github.com/holiman/bloomfilter/v2
+        - github.com/holiman/uint256
+        - github.com/libp2p/go-libp2p-pubsub
+    revive:
+      rules:
+        - name: atomic
+        - name: inefficient-map-lookup
+        - name: string-of-int
+        - name: time-date
+        - name: time-equal
+        - name: unconditional-recursion
+        - name: useless-fallthrough
+        - name: waitgroup-by-value
+        - name: unreachable-code
+        - name: defer
+          arguments:
+            - ["immediate-recover", "return"]
+    loggercheck:
+      rules:
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Trace
+        - github.com/erigontech/erigon/common/log/v3.Trace
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Debug
+        - github.com/erigontech/erigon/common/log/v3.Debug
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Info
+        - github.com/erigontech/erigon/common/log/v3.Info
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Warn
+        - github.com/erigontech/erigon/common/log/v3.Warn
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Error
+        - github.com/erigontech/erigon/common/log/v3.Error
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Crit
+        - github.com/erigontech/erigon/common/log/v3.Crit
+        - (github.com/erigontech/erigon/common/log/v3.Logger).Log
+        - github.com/erigontech/erigon/common/log/v3.Log
+        - (github.com/erigontech/erigon/common/log/v3.Logger).New
+        - github.com/erigontech/erigon/common/log/v3.New
+    gosec:
+      includes:
+        - G102
+        - G106
+        - G107
+        - G108
+        - G109
+        - G110
+        - G111
+        - G112
+        - G113
+        - G114
+        - G117
+        - G119
+        - G120
+        - G121
+        - G123
+        - G124
+        - G203
+        - G303
+        - G305
+        - G307
+        - G402
+        - G403
+        - G405
+        - G408
+        - G502
+        - G503
+        - G504
+        - G506
+        - G701
+        - G702
+        - G704
+        - G706
+        - G707
+        - G708
+        - G709
+        - G710
+    usetesting:
+      os-mkdir-temp: false
     goconst:
       min-len: 2
       min-occurrences: 2
@@ -75,18 +163,21 @@ linters:
       enable:
         - error-is-as
         - go-require
+        - formatter
+        - useless-assert
+        - suite-broken-parallel
+        - suite-method-signature
+        - suite-subtest-run
+        - nil-compare
     modernize:
       # newexpr wants //go:fix inline on common.NewUint64 (391 call sites) — its own PR.
+      # embedlit flags 856 struct literals — its own PR.
       disable:
         - newexpr
+        - embedlit
     staticcheck:
-      # The only place staticcheck checks are turned off. A text: exclusion runs
-      # the check and drops its output, which is how the SA/S1 gap this list
-      # replaces went unnoticed. SA1019 waits on 42 deprecations; the rest are
-      # golangci's own default-off ST plus the ST/QF we find too noisy.
       checks:
         - all
-        - -SA1019
         - -QF1001
         - -QF1002
         - -QF1003
@@ -106,22 +197,22 @@ linters:
         - -ST1029
         - -ST5011
     govet:
-      enable:
-        - nilness
-        - unusedwrite
-        - shadow
+      enable-all: true
       disable:
         - deepequalerrors
         - fieldalignment
-        - unsafeptr
+        - reflectvaluecompare
   exclusions:
     generated: lax
     presets:
       - comments
       - common-false-positives
-      - legacy
       - std-error-handling
     rules:
+      - linters:
+          - forbidigo
+        path: '_test\.go$'
+        text: 'runtime\.ReadMemStats'
       - linters:
           - modernize
         path: _grpc\.pb\.go
@@ -131,11 +222,11 @@ linters:
           - errcheck
         text: "^Error return value is not checked"
         source: "^\\s*(case\\s+)?<-"
-      # shadow runs under db/ only for now; the rest of the tree is not swept yet.
+      # shadow is gated only under these dirs; the rest of the tree is not swept yet.
       - linters:
           - govet
         text: "^shadow:"
-        path-except: "^db/"
+        path-except: "^(db|common|diagnostics|internal|node|plugins|txnprovider)/"
       # Bootstrap exclusion: files with baseline shadow findings, migrated one
       # file per PR. Remove a file from the list once it is clean; a file that is
       # not listed is gated, so a fixed file cannot silently regress.
@@ -220,6 +311,150 @@ linters:
           |db/test/domain_shared_bench_test\\.go\
           |db/test/domains_restart_test\\.go\
           |db/test/lifecycle_bench_test\\.go\
+          |node/eth/backend\\.go\
+          |txnprovider/txpool/pool\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/ecdsa\.PrivateKey\)\.D) '
+        path: "^(\
+          common/crypto/.*\
+          |cl/clparams/devgenesis/devgenesis_test\\.go\
+          |cl/p2p/config\\.go\
+          |cl/p2p/config_test\\.go\
+          |p2p/discover/v5wire/crypto\\.go\
+          |p2p/discover/v5wire/crypto_test\\.go\
+          |p2p/discover/v5wire/encoding_test\\.go\
+          |p2p/enode/idscheme_test\\.go\
+          |txnprovider/shutter/block_building_integration_test\\.go\
+          |txnprovider/shutter/decryption_keys_source\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/ecdsa\.PublicKey\)\.X|\(crypto/ecdsa\.PublicKey\)\.Y) '
+        path: "^(\
+          common/crypto/.*\
+          |cl/p2p/utils\\.go\
+          |p2p/discover/v4wire/v4wire\\.go\
+          |p2p/discover/v5wire/crypto\\.go\
+          |p2p/enode/urlv4\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/elliptic\.Curve\)\.IsOnCurve) '
+        path: "^(\
+          common/crypto/ecies/ecies\\.go\
+          |common/crypto/secp256r1/publickey\\.go\
+          |p2p/discover/v4wire/v4wire\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(crypto/elliptic\.Curve\)\.ScalarMult) '
+        path: "^common/crypto/ecies/ecies\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(\*github\.com/anacrolix/torrent/metainfo\.MetaInfo\)\.Magnet) '
+        path: "^cmd/downloader/main\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (github\.com/containerd/cgroups/v3/cgroup1\.WithHiearchy) '
+        path: "^common/estimate/total_memory_cgroups\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (github\.com/erigontech/erigon/cl/clparams\.PtcSize) '
+        path: "^(\
+          cl/phase1/forkchoice/block_import\\.go\
+          |cl/phase1/forkchoice/block_import_equivalence_test\\.go\
+          |cl/phase1/forkchoice/forkchoice\\.go\
+          |cl/phase1/forkchoice/forkchoice_test\\.go\
+          |cl/phase1/forkchoice/on_payload_attestation_message\\.go\
+          |cl/phase1/forkchoice/payload_attestation_validation\\.go\
+          |cl/phase1/forkchoice/payload_attestation_validation_test\\.go\
+          |cl/phase1/forkchoice/payload_vote\\.go\
+          |cl/phase1/forkchoice/payload_vote_test\\.go\
+          |cl/phase1/network/services/payload_attestation_service\\.go\
+          |cl/spectest/consensus_tests/fork_choice\\.go\
+          |cl/transition/impl/eth2/statechange/process_ptc_window_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (github\.com/erigontech/erigon/db/rawdb\.ReadStorageBodyRLP) '
+        path: "^db/snapshotsync/freezeblocks/block_snapshots\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(\*github\.com/erigontech/erigon/p2p/enode\.Node\)\.ValidateComplete) '
+        path: "^(\
+          p2p/discover/table\\.go\
+          |p2p/discover/v4_udp\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (github\.com/erigontech/erigon/p2p/enode\.OpenDB) '
+        path: "^(\
+          cl/beacon/handler/block_production_test\\.go\
+          |cl/das/custody_backfill_test\\.go\
+          |cl/das/peer_das_cgc_test\\.go\
+          |cl/das/peer_das_test\\.go\
+          |cl/das/state/cgc_enr_test\\.go\
+          |cl/phase1/network/services/block_service_el_blobs_test\\.go\
+          |p2p/discover/table_test\\.go\
+          |p2p/discover/table_util_test\\.go\
+          |p2p/discover/v4_udp_test\\.go\
+          |p2p/discover/v5_udp_test\\.go\
+          |p2p/discover/v5wire/encoding_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (github\.com/erigontech/mdbx-go/mdbx\.OptDpReverseLimit) '
+        path: "^db/kv/mdbx/kv_mdbx\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (golang\.org/x/crypto/ripemd160) '
+        path: "^execution/vm/contracts\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (\(golang\.org/x/net/http2\.Transport\)\.MaxReadFrameSize|\(golang\.org/x/net/http2\.Transport\)\.PingTimeout|\(golang\.org/x/net/http2\.Transport\)\.ReadIdleTimeout|\(golang\.org/x/net/http2\.Transport\)\.WriteByteTimeout|golang\.org/x/net/http2\.ConfigureTransports) '
+        path: "^db/downloader/downloader\\.go$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (google\.golang\.org/grpc\.Dial) '
+        path: "^(\
+          cmd/capcli/cli\\.go\
+          |db/kv/mdbx/kv_abstract_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (google\.golang\.org/grpc\.DialContext) '
+        path: "^(\
+          cmd/rpcdaemon/rpcdaemontest/test_util\\.go\
+          |db/downloader/downloadergrpc/client\\.go\
+          |node/gointerfaces/grpcutil/utils\\.go\
+          |p2p/sentry/sentry_multi_client/sentry_multi_client\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (google\.golang\.org/grpc\.WithInsecure) '
+        path: "^(\
+          cmd/capcli/cli\\.go\
+          |db/kv/mdbx/kv_abstract_test\\.go\
+          |node/gointerfaces/grpcutil/utils\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (math/rand\.Read) '
+        path: "^(\
+          db/seg/decompress_test\\.go\
+          |execution/commitment/commitmentdb/commitment_context_test\\.go\
+          |execution/commitment/v2/commitment_test\\.go\
+          |execution/commitment/v2/testutil_test\\.go\
+          |rpc/jsonrpc/eth_filters_test\\.go\
+          )$"
+      - linters:
+          - staticcheck
+        text: '^SA1019: (math/rand\.Seed) '
+        path: "^(\
+          db/seg/decompress_test\\.go\
+          |execution/types/transaction_test\\.go\
           )$"
       - linters:
           - gosec

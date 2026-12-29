@@ -1,27 +1,47 @@
 package handlers
 
 import (
+	"context"
 	"errors"
+	"slices"
+	"time"
 
+	"github.com/erigontech/erigon/cl/blobfetch"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
 var errInvalidDataColumnIndex = errors.New("invalid column index")
 
+// columnsByRangeRequestMaxSize is the SSZ size of a request for every column: start slot, count, the offset of
+// the column list and the column indices.
+func columnsByRangeRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
+	return 8 + 8 + 4 + 8*cfg.NumberOfColumns
+}
+
+// columnsByRootRequestMaxSize is the SSZ size of MAX_REQUEST_BLOCKS_DENEB identifiers that each ask for every
+// column: per identifier its list offset, the block root, the offset of the column list and the column indices.
+func columnsByRootRequestMaxSize(cfg *clparams.BeaconChainConfig) uint64 {
+	return cfg.MaxRequestBlocksDeneb * (4 + length.Hash + 4 + 8*cfg.NumberOfColumns)
+}
+
 func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) error {
+	start := c.now()
 	curEpoch := c.ethClock.GetCurrentEpoch()
 
 	// Use current epoch's version for decoding (supports Fulu and GLOAS)
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := &cltypes.ColumnSidecarsByRangeRequest{}
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, columnsByRangeRequestMaxSize(c.beaconConfig)); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 	if curEpoch < c.beaconConfig.FuluForkEpoch {
@@ -55,25 +75,68 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
-	if cost := dataColumnSidecarsRequestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars); !c.consumeRateLimit(s, cost) {
+	if startSlot > c.ethClock.GetCurrentSlot() {
 		return nil
 	}
+
+	// Consume additional rate-limit tokens: slots × columns per slot, capped at config max.
+	cost := requestCost(endSlot-startSlot, uint64(req.Columns.Length()), c.beaconConfig.MaxRequestDataColumnSidecars)
+	limit, waited, err := c.startDBRequest(s, cost)
+	if err != nil {
+		return err
+	}
+	start = start.Add(waited)
+	scanTime := StreamDeadline
+	if limit <= cost {
+		scanTime -= maxRateLimitWait
+	}
+	requestCtx, cancel := context.WithTimeout(c.ctx, scanTime)
+	defer cancel()
 
 	curSlot := c.ethClock.GetCurrentSlot()
 	if startSlot > curSlot {
 		return nil
 	}
 
-	tx, err := c.indiciesDB.BeginRo(c.ctx)
+	tx, err := c.indiciesDB.BeginRo(requestCtx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	return c.writeColumnsByRange(requestCtx, s, tx, req, start, startSlot, endSlot, curSlot, uint64(limit))
+}
 
-	count := 0
-	var responseErr error
-	for slot := startSlot; slot < endSlot; slot++ {
+// writeColumnsByRange serves whole blocks. Columns a block does not store take none of the response limit.
+func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.Stream, tx kv.Tx, req *cltypes.ColumnSidecarsByRangeRequest, start time.Time, startSlot, endSlot, curSlot, limit uint64) error {
+	windowStart := c.beaconConfig.DataColumnSidecarServeRangeStartSlot(curSlot)
+	earliest := c.peerdasStateReader.GetEarliestAvailableSlot()
+	var custody map[cltypes.CustodyIndex]bool
+	if max(startSlot, windowStart) < min(endSlot, earliest) {
+		var err error
+		custody, err = peerdasutils.GetCustodyColumns(c.me.ID(), c.peerdasStateReader.GetAdvertisedCgc())
+		if err != nil {
+			return err
+		}
+	}
+	requested := make([]uint64, 0, req.Columns.Length())
+	req.Columns.Range(func(_ int, columnIndex uint64, _ int) bool {
+		requested = append(requested, columnIndex)
+		return true
+	})
+	slices.Sort(requested)
+	requested = slices.Compact(requested)
+	served := uint64(0)
+	refuse := func() error {
+		if served == 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			return ssz_snappy.EncodeAndWrite(s, &emptyString{}, ResourceUnavailablePrefix)
+		}
+		return nil
+	}
+	nextSlot := max(startSlot, windowStart, 1)
+	for slot := startSlot; slot < endSlot && served < limit && ctx.Err() == nil; slot++ {
 		if slot > curSlot {
 			// slot is in the future
 			break
@@ -85,75 +148,124 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRangeHandler(s network.Stream) e
 			continue
 		}
 
+		low := windowStart <= slot && slot < earliest
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
 		if err != nil {
+			if low {
+				return refuse()
+			}
 			return err
+		}
+		if low {
+			gapEnd := slot
+			if blockRoot == (common.Hash{}) {
+				if slot+1 < min(endSlot, earliest) && slot < curSlot {
+					continue
+				}
+				gapEnd++
+			}
+			if nextSlot < gapEnd && !c.columnRangeSkipped(tx, nextSlot, gapEnd) {
+				return refuse()
+			}
+			nextSlot = slot + 1
 		}
 		if blockRoot == (common.Hash{}) {
 			continue
 		}
 
-		req.Columns.Range(func(index int, columnIndex uint64, length int) bool {
-			if count >= int(c.beaconConfig.MaxRequestDataColumnSidecars) {
-				// max number of sidecars reached
-				return false
+		columns := make([]uint64, 0, len(requested))
+		missingCustodyColumn := false
+		for _, columnIndex := range requested {
+			if ctx.Err() != nil {
+				break
 			}
+			var exists bool
+			if exists, err = c.dataColumnStorage.ColumnSidecarExists(ctx, slot, blockRoot, int64(columnIndex)); err != nil {
+				break
+			}
+			if exists {
+				columns = append(columns, columnIndex)
+			} else if low && custody[columnIndex] {
+				missingCustodyColumn = true
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if err != nil {
+			log.Debug("failed to check if data column sidecar exists", "error", err)
+			if low {
+				return refuse()
+			}
+			return err
+		}
+		if missingCustodyColumn && (len(columns) > 0 || !c.blockHasNoBlobs(ctx, tx, slot, blockRoot)) {
+			return refuse()
+		}
+		if len(columns) == 0 {
+			continue
+		}
+		if served > 0 && served+uint64(len(columns)) > limit {
+			break
+		}
 
-			exists, err := c.dataColumnStorage.ColumnSidecarExists(c.ctx, slot, blockRoot, int64(columnIndex))
-			if err != nil {
-				log.Debug("failed to check if data column sidecar exists", "error", err)
-				responseErr = err
-				return false
+		forkDigest, err := c.ethClock.ComputeForkDigest(epoch)
+		if err != nil {
+			log.Debug("failed to compute fork digest", "error", err)
+			return err
+		}
+		for _, columnIndex := range columns {
+			if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+				log.Debug("failed to write chunk header", "error", err)
+				return err
 			}
-			if !exists {
-				// skip
-				return true
-			}
-
-			forkDigest, err := c.ethClock.ComputeForkDigest(slot / c.beaconConfig.SlotsPerEpoch)
-			if err != nil {
-				log.Debug("failed to compute fork digest", "error", err)
-				responseErr = err
-				return false
-			}
-			if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-				log.Debug("failed to write success byte", "error", err)
-				responseErr = err
-				return false
-			}
-
-			if _, err := s.Write(forkDigest[:]); err != nil {
-				log.Debug("failed to write fork digest", "error", err)
-				responseErr = err
-				return false
-			}
-
 			if err := c.dataColumnStorage.WriteStream(s, slot, blockRoot, columnIndex); err != nil {
 				log.Debug("failed to write stream data column sidecar", "error", err)
-				responseErr = err
-				return false
+				return err
 			}
-			count++
-			return true
-		})
-		if responseErr != nil {
-			break
 		}
-		if count >= int(c.beaconConfig.MaxRequestDataColumnSidecars) {
-			// max number of sidecars reached
-			break
-		}
+		served += uint64(len(columns))
 	}
-	return responseErr
+	if served == 0 {
+		return ctx.Err() // an aborted scan must not look like an empty range
+	}
+	return nil
+}
+
+func (c *ConsensusHandlers) columnRangeSkipped(tx kv.Tx, startSlot, endSlot uint64) bool {
+	head, headSlot, err := c.forkChoiceReader.GetHeadNode()
+	if err != nil || headSlot < startSlot {
+		return false
+	}
+	root := c.forkChoiceReader.Ancestor(head.Root, endSlot-1).Root
+	if header, ok := c.forkChoiceReader.GetHeader(root); ok {
+		return header.Slot < startSlot
+	}
+	empty, err := c.indexedRangeIsEmpty(tx, startSlot, endSlot)
+	return err == nil && empty
+}
+
+func (c *ConsensusHandlers) blockHasNoBlobs(ctx context.Context, tx kv.Tx, slot uint64, blockRoot common.Hash) bool {
+	saved, err := c.dataColumnStorage.GetSavedColumnIndex(ctx, slot, blockRoot)
+	if err != nil || len(saved) > 0 {
+		return false
+	}
+	block, err := c.beaconDB.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+	if err != nil || block == nil {
+		return false
+	}
+	n, unresolved, err := blobfetch.ExpectedBlobs(ctx, tx, c.beaconDB, blockRoot, block)
+	return err == nil && !unresolved && n == 0
 }
 
 func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) error {
+	start := c.now()
 	curEpoch := c.ethClock.GetCurrentEpoch()
 
 	// Use current epoch's version for decoding (supports Fulu and GLOAS)
 	version := c.beaconConfig.GetCurrentStateVersion(curEpoch)
 	req := solid.NewDynamicListSSZ[*cltypes.DataColumnsByRootIdentifier](int(c.beaconConfig.MaxRequestBlocksDeneb))
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, columnsByRootRequestMaxSize(c.beaconConfig)); err != nil {
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 	if req.Len() > int(c.beaconConfig.MaxRequestBlocksDeneb) {
@@ -183,9 +295,11 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	if totalColumns == 0 {
 		return nil
 	}
-	if cost := dataColumnSidecarsRequestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars); !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, waited, err := c.startDBRequest(s, requestCost(1, uint64(totalColumns), c.beaconConfig.MaxRequestDataColumnSidecars))
+	if err != nil {
+		return err
 	}
+	start = start.Add(waited)
 
 	curSlot := c.ethClock.GetCurrentSlot()
 	curEpoch = curSlot / c.beaconConfig.SlotsPerEpoch
@@ -197,8 +311,19 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	defer tx.Rollback()
 
 	count := 0
+	budgetSpent := false
+	outOfBudget := func() bool {
+		if !budgetSpent && c.responseBudgetSpent(start, count) {
+			budgetSpent = true
+			log.Debug("[pubsubhandler] data column sidecars by root response budget spent", "peer", s.Conn().RemotePeer().String(), "served", count, "requested", totalColumns)
+		}
+		return budgetSpent
+	}
 	var responseErr error
 	for i := 0; i < req.Len(); i++ {
+		if count >= limit || outOfBudget() {
+			break
+		}
 		id := req.Get(i)
 		blockRoot := id.BlockRoot
 		columns := id.Columns
@@ -225,8 +350,11 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 		}
 
 		columns.Range(func(index int, columnIndex uint64, length int) bool {
-			if count >= int(c.beaconConfig.MaxRequestDataColumnSidecars) {
+			if count >= limit {
 				// max number of sidecars reached
+				return false
+			}
+			if outOfBudget() {
 				return false
 			}
 
@@ -240,6 +368,9 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				// skip
 				return true
 			}
+			if outOfBudget() {
+				return false
+			}
 
 			forkDigest, err := c.ethClock.ComputeForkDigest(*slot / c.beaconConfig.SlotsPerEpoch)
 			if err != nil {
@@ -247,14 +378,8 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				responseErr = err
 				return false
 			}
-			if _, err := s.Write([]byte{SuccessfulResponsePrefix}); err != nil {
-				log.Debug("failed to write success byte", "error", err)
-				responseErr = err
-				return false
-			}
-
-			if _, err := s.Write(forkDigest[:]); err != nil {
-				log.Debug("failed to write fork digest", "error", err)
+			if err := c.writeChunkHeader(s, start, forkDigest); err != nil {
+				log.Debug("failed to write chunk header", "error", err)
 				responseErr = err
 				return false
 			}
@@ -274,13 +399,14 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 	return responseErr
 }
 
-func dataColumnSidecarsRequestCost(slots, columns, maxSidecars uint64) int {
-	if slots == 0 || columns == 0 || maxSidecars == 0 {
+// requestCost returns the estimated additional tokens to charge after admission.
+// Check the cap by division so large counts cannot overflow the multiplication.
+func requestCost(count, multiplier, limit uint64) int {
+	if count == 0 || multiplier == 0 || limit == 0 {
 		return 0
 	}
-	if slots > maxSidecars/columns {
-		return int(maxSidecars) - 1
+	if count > limit/multiplier {
+		return int(limit) - 1
 	}
-	sidecars := min(slots*columns, maxSidecars)
-	return int(sidecars) - 1
+	return int(count*multiplier) - 1
 }

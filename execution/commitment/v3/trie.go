@@ -21,7 +21,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/common/empty"
@@ -31,24 +30,21 @@ import (
 var errTrieContext = errors.New("commitment v3: missing Patricia context")
 
 type Trie struct {
-	ctx             commitment.PatriciaContext
-	ctxFactory      commitment.TrieContextFactory
-	root            []byte
-	scheduleWorkers int
-	fanOutMin       int
-	deferUpdates    bool
-	deferred        deltaParts
-	collapseTracer  commitment.CollapseTracer
-	preRecs         map[string][]byte
-	preRoot         []byte
+	ctx               commitment.PatriciaContext
+	ctxFactory        commitment.TrieContextFactory
+	root              []byte
+	scheduleWorkers   int
+	storageWorkersMax int
+	fanOutMin         int
+	deferUpdates      bool
+	deferred          deltaParts
+	collapseTracer    commitment.CollapseTracer
+	preRecs           map[string][]byte
+	preRoot           []byte
 }
 
-func NewTrie(tmpdir string, _ commitment.TrieConfig) (commitment.Trie, *commitment.Updates) {
+func NewTrie(tmpdir string) (commitment.Trie, *commitment.Updates) {
 	return &Trie{}, commitment.NewUpdates(commitment.ModeCollect, tmpdir, commitment.KeyToHexNibbleHash)
-}
-
-func init() {
-	commitment.NewCommitmentV3Trie = NewTrie
 }
 
 func (t *Trie) RootHash() ([]byte, error) {
@@ -58,12 +54,9 @@ func (t *Trie) RootHash() ([]byte, error) {
 	return bytes.Clone(t.root), nil
 }
 
-func (t *Trie) EncodeState(blockNum, txNum uint64, dst []byte) ([]byte, error) {
-	root, err := t.RootHash()
-	if err != nil {
-		return nil, err
-	}
-	return commitment.EncodeCommitmentV3State(root, blockNum, txNum, dst)
+func (t *Trie) EncodeState(blockNum, txNum uint64) ([]byte, error) {
+	root, _ := t.RootHash()
+	return commitment.EncodeCommitmentV3State(root, blockNum, txNum)
 }
 
 func (t *Trie) RestoreState(value []byte) (uint64, uint64, error) {
@@ -95,10 +88,20 @@ func (t *Trie) SetDeferCommitmentUpdates(deferUpdates bool) { t.deferUpdates = d
 
 func (t *Trie) SetStorageFanOutMin(n int) { t.fanOutMin = n }
 
+func (t *Trie) SetStorageWorkersMax(n int) { t.storageWorkersMax = n }
+
 func (t *Trie) SetCollapseTracer(tracer commitment.CollapseTracer) { t.collapseTracer = tracer }
 
 func (t *Trie) TakeDeferredDeltas() [][]commitment.BranchDelta {
 	parts := t.deferred
+	writes, writeBytes := 0, 0
+	for _, part := range parts {
+		writes += len(part)
+		for _, delta := range part {
+			writeBytes += len(delta.Data)
+		}
+	}
+	commitment.PublishBranchWrites(writes, writeBytes, nil)
 	t.deferred = nil
 	return parts
 }
@@ -126,34 +129,32 @@ func (t *Trie) Process(
 			t.preRecs, t.preRoot = cache.recs, bytes.Clone(t.root)
 			defer func() { t.ctx = inner }()
 		}
-		sorted = func(items []feedEntry) error { return traceCollapses(t.ctx, items, t.collapseTracer) }
+		sorted = func(items []feedEntry) error { return traceCollapsesDeletes(t.ctx, items, t.collapseTracer) }
 	}
 	return t.round(ctx, onProgress, func() ([]storageTask, []accountEntry, int, error) {
 		return partitionUpdates(ctx, updates, t.scheduleWorkers, sorted)
 	})
 }
 
-func (t *Trie) TraceCollapses(ctx context.Context, updates *commitment.Updates, tracer commitment.CollapseTracer) error {
+func (t *Trie) TraceCollapsesRoot(ctx context.Context, updates *commitment.Updates, tracer commitment.CollapseTracer) ([]byte, error) {
 	if t.ctx == nil {
-		return errTrieContext
+		return nil, errTrieContext
 	}
 	if updates == nil || updates.Mode() != commitment.ModeCollect {
-		return errors.New("commitment v3: TraceCollapses requires ModeCollect updates")
+		return nil, errors.New("commitment v3: TraceCollapses requires ModeCollect updates")
 	}
-	items, err := drainFeed(ctx, updates, t.scheduleWorkers)
-	if err != nil {
-		return err
-	}
-	slices.SortFunc(items, compareFeed)
 	cache := &recordCache{PatriciaContext: t.ctx, recs: make(map[string][]byte)}
 	t.preRecs, t.preRoot = cache.recs, bytes.Clone(t.root)
-	return traceCollapses(cache, items, tracer)
+	inner, rootBefore, deferredBefore, deferUpdatesBefore := t.ctx, bytes.Clone(t.root), t.deferred, t.deferUpdates
+	t.ctx, t.deferred, t.deferUpdates = cache, nil, true
+	root, err := t.round(ctx, nil, func() ([]storageTask, []accountEntry, int, error) {
+		return partitionUpdates(ctx, updates, t.scheduleWorkers, func(items []feedEntry) error { return traceCollapsesDeletes(cache, items, tracer) })
+	})
+	t.ctx, t.root, t.deferred, t.deferUpdates = inner, rootBefore, deferredBefore, deferUpdatesBefore
+	return root, err
 }
 
 func (t *Trie) ProcessFeed(ctx context.Context, feed *commitment.Feed, onProgress func(*commitment.CommitProgress)) ([]byte, error) {
-	if feed == nil {
-		return nil, errors.New("commitment v3: nil feed")
-	}
 	return t.round(ctx, onProgress, func() ([]storageTask, []accountEntry, int, error) {
 		storage, accounts := partitionAccounts(feed.Accounts, t.scheduleWorkers)
 		return storage, accounts, feed.Keys, nil
@@ -176,14 +177,13 @@ func (t *Trie) round(ctx context.Context, onProgress func(*commitment.CommitProg
 	if err != nil {
 		return nil, err
 	}
-	root, parts, err := runScheduledPhases(ctx, metered, metered.wrapFactory(t.ctxFactory), storage, accounts, t.scheduleWorkers, t.fanOutMin)
+	root, parts, err := runScheduledPhases(ctx, metered, metered.wrapFactory(t.ctxFactory), storage, accounts, t.scheduleWorkers, t.storageWorkersMax, t.fanOutMin)
 	if err != nil {
 		return nil, err
 	}
-	metered.countDeltas(parts)
 	if t.deferUpdates {
 		t.deferred = parts
-	} else if err := applyDeltas(parts, t.ctx.PutBranch); err != nil {
+	} else if err := applyDeltas(parts, t.ctx.PutBranch, metered.countDelta); err != nil {
 		return nil, err
 	}
 	t.root = append(t.root[:0], root[:]...)

@@ -109,10 +109,7 @@ func PBinResumeLeaves(ctx context.Context, at *AggregatorRoTx, opts PBinResumeOp
 			}
 			reported = done
 		}
-		if err := emit(leaf); err != nil {
-			return err
-		}
-		return nil
+		return emit(leaf)
 	}, nil)
 	if done != reported && opts.Progress != nil {
 		opts.Progress(done - reported)
@@ -158,28 +155,11 @@ func pbinResumeBaseEnd(baseTxNum uint64) uint64 {
 }
 
 func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange pbinLeafAddressRange, opts PBinResumeOptions, collector *etl.Collector) error {
-	domains := [...]kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.StorageDomain}
-	var cursors [len(domains)]pbinLatestCursor
-	for i, domain := range domains {
-		iter, err := at.d[domain].debugRangeLatestFromFilesAfter(addressRange.from, addressRange.to, kv.Unlim, pbinResumeBaseEnd(opts.BaseTxNum))
-		if err != nil {
-			for j := range i {
-				cursors[j].close()
-			}
-			return err
-		}
-		cursors[i] = pbinLatestCursor{iter: iter}
+	cursors, err := openPBinCursors(at, nil, true, addressRange, pbinResumeBaseEnd(opts.BaseTxNum))
+	if err != nil {
+		return err
 	}
-	defer func() {
-		for i := range cursors {
-			cursors[i].close()
-		}
-	}()
-	for i := range cursors {
-		if err := cursors[i].advance(); err != nil {
-			return err
-		}
-	}
+	defer cursors.close()
 	reader := &pbinResumeStateReader{at: at, sourceTxNum: opts.SourceTxNum, stepSize: at.StepSize()}
 	for cursors[0].ok || cursors[1].ok || cursors[2].ok {
 		select {

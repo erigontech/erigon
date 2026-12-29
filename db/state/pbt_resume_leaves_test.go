@@ -50,7 +50,7 @@ func TestPBinResumeLeavesMatchesSourceState(t *testing.T) {
 		{address: addressB, nonce: 2, balance: 2, slots: map[string][]byte{string(slotB): {2}}},
 		{address: addressD, nonce: 4, balance: 4, slots: map[string][]byte{string(slotD): {4}}},
 	})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 
 	writePBinLeafStreamRange(t, db, pbinLeafStreamStepSize, 2*pbinLeafStreamStepSize, []pbinLeafStreamAccount{
@@ -64,10 +64,10 @@ func TestPBinResumeLeavesMatchesSourceState(t *testing.T) {
 		{address: addressD, nonce: 4, balance: 4},
 	})
 	deletePBinResumeKey(t, db, kv.CodeDomain, addressD, 2*pbinLeafStreamStepSize)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 1, 2, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 1, 2, collateAll, false))
 	agg.WaitForFiles()
 	base := pbinResumeLeafMap(t, agg)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 2, 3, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 2, 3, collateAll, false))
 	agg.WaitForFiles()
 	agg.SetErigondbDomainStepsInFrozenFile(1)
 	require.NoError(t, agg.MergeLoop(t.Context()))
@@ -131,7 +131,7 @@ func TestPBinResumeLeavesKeepsShortStorageSlotsDistinct(t *testing.T) {
 		balance: 2,
 		slots:   map[string][]byte{string(slotOne): {0x11}, string(slot256): {0x22}},
 	}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, collateAll, false))
 	agg.WaitForFiles()
 	at := agg.BeginFilesRo()
 	t.Cleanup(at.Close)
@@ -157,10 +157,10 @@ func TestPBinResumeLeavesSkipsFileEndingAtBase(t *testing.T) {
 	converted := pbinLeafStreamAddress(0x11)
 	gap := pbinLeafStreamAddress(0x22)
 	writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: converted, nonce: 1, balance: 1}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 	writePBinLeafStreamRange(t, db, pbinLeafStreamStepSize, 2*pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: gap, nonce: 2, balance: 2}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 1, 2, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 1, 2, collateAll, false))
 	agg.WaitForFiles()
 
 	at := agg.BeginFilesRo()
@@ -183,7 +183,7 @@ func TestPBinResumeLeavesIgnoresOnlyBaseFileBeforeCancun(t *testing.T) {
 	selectPBinLeafStreamHash(t)
 	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 
 	at := agg.BeginFilesRo()
@@ -204,7 +204,7 @@ func TestPBinResumeLeavesRefusesUnsafeSource(t *testing.T) {
 	selectPBinLeafStreamHash(t)
 	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	writePBinLeafStreamRange(t, db, 0, 2*pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, collateAll, false))
 	agg.WaitForFiles()
 	for _, test := range []struct {
 		name string

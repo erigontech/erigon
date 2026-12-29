@@ -85,3 +85,13 @@ func (w *PBinRangeWriter) RowLaneTempDirsForTest() []string {
 	}
 	return dirs
 }
+
+func (sd *TemporalMemBatch) CommitmentBranchCount(domain kv.Domain) int {
+	sd.rlockDomain(domain)
+	defer sd.runlockDomain(domain)
+	n := 0
+	for i := range sd.latest[domain] {
+		n += len(sd.latest[domain][i].m)
+	}
+	return n
+}

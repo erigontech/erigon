@@ -89,3 +89,17 @@ func TestMarshalNetworkTypes(t *testing.T) {
 		require.NoError(t, unmarshalDestinations[i].DecodeSSZ(marshalledBytes, int(clparams.CapellaVersion)))
 	}
 }
+
+func TestMetadataDecodeAcceptsOnlyItsVersionSizes(t *testing.T) {
+	for size := range 27 {
+		err := (&cltypes.Metadata{}).DecodeSSZ(make([]byte, size), 0)
+		switch {
+		case size == 16 || size == 17 || size == 25:
+			require.NoError(t, err, "size %d", size)
+		case size > 25:
+			require.ErrorIs(t, err, ssz.ErrTrailingBytes, "size %d", size)
+		default:
+			require.ErrorIs(t, err, ssz.ErrLowBufferSize, "size %d", size)
+		}
+	}
+}

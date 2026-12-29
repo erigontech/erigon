@@ -87,31 +87,9 @@ func withBinCommitmentProcess(t *testing.T, hash string) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.BinCommitmentHash = hash
-	statecfg.ExperimentalParallelCommitment = false
 	if hash != "" {
 		require.NoError(t, commitment.SetPBinHashSuite(hash))
 	}
-}
-
-func snapshotTree(t *testing.T, root string) map[string]string {
-	t.Helper()
-	got := map[string]string{}
-	require.NoError(t, filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
-		if err != nil || entry.IsDir() {
-			return err
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil {
-			return err
-		}
-		got[rel] = string(data)
-		return nil
-	}))
-	return got
 }
 
 func domainFileNames(t *testing.T, snapDomain string) []string {
@@ -130,17 +108,14 @@ func TestResolveCommitmentRebuildTargetUsesProcessFlags(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = false
 	for _, test := range []struct {
-		name     string
-		parallel bool
-		v3       bool
-		variant  commitment.TrieVariant
+		name    string
+		v3      bool
+		variant commitment.TrieVariant
 	}{
-		{name: "flagless", variant: commitment.VariantHexPatriciaTrie},
-		{name: "parallel", parallel: true, variant: commitment.VariantParallelHexPatricia},
+		{name: "flagless", variant: commitment.VariantParallelHexPatricia},
 		{name: "v3", v3: true, variant: commitment.VariantCommitmentV3},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			statecfg.ExperimentalParallelCommitment = test.parallel
 			statecfg.ExperimentalCommitmentV3 = test.v3
 			target, err := resolveCommitmentRebuildTarget()
 			require.NoError(t, err)

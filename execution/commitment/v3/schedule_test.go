@@ -18,207 +18,202 @@ package v3
 
 import (
 	"context"
-	"fmt"
+	"errors"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/internal/commitmenttest/runner"
 )
 
-type barrierContext struct {
-	commitment.PatriciaContext
-	arrived bool
-	want    int32
-	seen    *atomic.Int32
-	release chan struct{}
+func TestStorageWorkerCountHonoursTheCap(t *testing.T) {
+	require.Equal(t, 16*storageOversubscribe, storageWorkerCount(0, 16, 0), "no cap: procs oversubscribed")
+	require.Equal(t, 15, storageWorkerCount(0, 16, 15), "the cap bounds the oversubscribed count")
+	require.Equal(t, 4, storageWorkerCount(4, 16, 15), "explicit workers below the cap")
+	require.Equal(t, 2, storageWorkerCount(4, 16, 2), "the cap bounds explicit workers")
 }
 
-func (c *barrierContext) Branch(key []byte) ([]byte, kv.Step, error) {
-	if !c.arrived {
-		c.arrived = true
-		if c.seen.Add(1) == c.want {
-			close(c.release)
-		}
+type waitingStorageContext struct {
+	commitment.PatriciaContext
+	ctx      context.Context
+	released chan struct{}
+	account  bool
+}
+
+func (c *waitingStorageContext) Branch(key []byte) ([]byte, kv.Step, error) {
+	if key[0] == tagStorageNode {
 		select {
-		case <-c.release:
-		case <-time.After(15 * time.Second):
-			return nil, 0, fmt.Errorf("only %d of %d storage workers ever claimed a task", c.seen.Load(), c.want)
+		case <-c.released:
+		case <-c.ctx.Done():
+			return nil, 0, c.ctx.Err()
 		}
+	} else {
+		c.account = true
 	}
 	return c.PatriciaContext.Branch(key)
 }
 
-func TestScheduling(t *testing.T) {
-	t.Run("E47-E58-E101/worker-smoke", func(t *testing.T) {
-		for _, shape := range []string{"storage", "accounts"} {
-			entries := benchEntries(shape, 100000)
-			for _, workers := range []int{1, 2, 4, 8, 18, 36} {
-				for iter := range 3 {
-					t.Run(fmt.Sprintf("%s/workers=%d/iteration=%d", shape, workers, iter), func(t *testing.T) {
-						tr := &Trie{scheduleWorkers: workers}
-						tr.ResetContext(newParityContext())
-						defer tr.Release()
-						updates := benchUpdatesIn(t.TempDir(), commitment.ModeCollect, entries)
-						defer updates.Close()
-						_, err := tr.Process(context.Background(), updates, "", nil, commitment.WarmupConfig{})
-						require.NoError(t, err)
-					})
+func TestAccountFoldWorkerContexts(t *testing.T) {
+	var seed, update, split commitment.Feed
+	account := func(first, second byte, nonce uint64) commitment.FeedAccount {
+		return commitment.FeedAccount{Hash: [32]byte{first, second}, Update: &commitment.Update{Flags: commitment.NonceUpdate, Nonce: nonce}}
+	}
+	for i := range byte(16) {
+		nib := i << 4
+		seed.Accounts = append(seed.Accounts, account(nib, 0, 1), account(nib, 0x10, 1), account(nib+1, 0, 1))
+		update.Accounts = append(update.Accounts, account(nib, 0, 2))
+		split.Accounts = append(split.Accounts, account(nib+1, 0x10, 3))
+	}
+	for _, feed := range []*commitment.Feed{&seed, &update, &split} {
+		feed.Keys = len(feed.Accounts)
+	}
+	seedTrie := func(t *testing.T) (*Trie, *runner.Memory) {
+		t.Helper()
+		mem := runner.NewMemory(runner.ContextSpec{Borrowed: true, CheckPrevious: true})
+		tr := newFactoryTrie(1, mem, nil)
+		t.Cleanup(tr.Release)
+		_, err := tr.ProcessFeed(t.Context(), &seed, nil)
+		require.NoError(t, err)
+		tr.SetDeferCommitmentUpdates(true)
+		return tr, mem
+	}
+	run := func(t *testing.T, workers int, feed *commitment.Feed) ([]byte, []commitment.BranchDelta, int32) {
+		t.Helper()
+		tr, mem := seedTrie(t)
+		var opens, closes, reads atomic.Int32
+		tr.scheduleWorkers = workers
+		tr.SetTrieContextFactory(func(ctx context.Context) (commitment.PatriciaContext, func()) {
+			opens.Add(1)
+			reader, _ := mem.Open(ctx)
+			return failAfterReads{PatriciaContext: reader, reads: &reads, after: 16, err: errors.New("extra branch read")}, func() { closes.Add(1) }
+		})
+		root, err := tr.ProcessFeed(t.Context(), feed, nil)
+		require.NoError(t, err)
+		if workers > 1 {
+			require.Equal(t, int32(16), reads.Load())
+		}
+		require.Equal(t, opens.Load(), closes.Load())
+		return root, slices.Concat(tr.TakeDeferredDeltas()...), opens.Load()
+	}
+	for _, tc := range []struct {
+		name    string
+		feed    *commitment.Feed
+		workers int
+		passes  int
+	}{
+		{"loaded", &update, 16, 1},
+		{"reuse", &update, 2, 1},
+		{"split", &split, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, deltas, _ := run(t, 1, tc.feed)
+			root, got, calls := run(t, tc.workers, tc.feed)
+			require.Equal(t, want, root)
+			require.NotEmpty(t, deltas)
+			require.Equal(t, deltas, got)
+			require.Positive(t, calls)
+			require.LessOrEqual(t, calls, int32(tc.workers*tc.passes))
+		})
+	}
+	t.Run("split_read_error", func(t *testing.T) {
+		tr, mem := seedTrie(t)
+		want := errors.New("previous branch read failed")
+		var opens, closes atomic.Int32
+		tr.scheduleWorkers = 2
+		tr.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) {
+			opens.Add(1)
+			return failingReadContext{PatriciaContext: mem, err: want}, func() { closes.Add(1) }
+		})
+		_, err := tr.ProcessFeed(t.Context(), &split, nil)
+		require.ErrorIs(t, err, want)
+		require.Empty(t, tr.TakeDeferredDeltas())
+		require.Equal(t, opens.Load(), closes.Load())
+		require.LessOrEqual(t, opens.Load(), int32(4))
+	})
+	t.Run("release_before_storage_wait", func(t *testing.T) {
+		tr, mem := seedTrie(t)
+		released := make(chan struct{})
+		var opens atomic.Int32
+		tr.scheduleWorkers = 2
+		tr.SetTrieContextFactory(func(ctx context.Context) (commitment.PatriciaContext, func()) {
+			opens.Add(1)
+			reader, _ := mem.Open(ctx)
+			worker := &waitingStorageContext{PatriciaContext: reader, ctx: ctx, released: released}
+			return worker, func() {
+				if worker.account {
+					close(released)
 				}
 			}
-		}
+		})
+		dirty := account(0x11, 0, 2)
+		dirty.Slots = []commitment.FeedSlot{{Hash: [32]byte{1}, Value: []byte{1}}}
+		feed := commitment.Feed{Accounts: []commitment.FeedAccount{account(1, 0x10, 3), dirty}, Keys: 3}
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		_, err := tr.ProcessFeed(ctx, &feed, nil)
+		require.NoError(t, err)
+		require.LessOrEqual(t, opens.Load(), int32(4))
 	})
-	storage := benchEntries("storage", 256)
-	t.Run("deferred_builds_worker_contexts", func(t *testing.T) {
-		_, _, calls := runV3(t, newShardedContext(), v3Config{deferred: true}, storage)
-		require.Greater(t, calls, int32(1), "deferred rounds must still build per-worker contexts for the storage phase")
-	})
+}
 
-	t.Run("worker_bound_during_trie_process", func(t *testing.T) {
-		first := commitment.KeyToHexNibbleHash(parityAddress(0))[0]
-		entries := make([]parityUpdate, 0, 16)
-		for i := 0; i < 256 && len(entries) < 16; i++ {
-			address := parityAddress(i)
-			if commitment.KeyToHexNibbleHash(address)[0] != first {
-				continue
+func TestStorageFoldWorkerContexts(t *testing.T) {
+	var paths [][]byte
+	for nib := range byte(16) {
+		paths = append(paths, slotPath(nib, 1), slotPath(nib, 2))
+	}
+	task := storageTaskFor([32]byte{1}, storageOps(paths))
+	serial := newMockContext()
+	want, parts, err := runStorageTaskWithPlan(t.Context(), serial, task, foldPlan{})
+	require.NoError(t, err)
+	for _, full := range []bool{false, true} {
+		var opens, closes atomic.Int32
+		factory := func(ctx context.Context) (commitment.PatriciaContext, func()) {
+			opens.Add(1)
+			cleanup := func() { closes.Add(1) }
+			if !kv.IsNonBlockingAcquire(ctx) {
+				t.Error("nested worker requested a blocking read")
 			}
-			entries = append(entries, parityUpdate{key: address, update: accountParityUpdate(i)}, parityUpdate{key: slotKey(address, paritySlot(i)), update: storageParityUpdate(i)})
-		}
-		require.Len(t, entries, 16)
-		_, _, calls := runV3(t, newShardedContext(), v3Config{workers: 2}, entries)
-		require.Equal(t, int32(2), calls)
-	})
-
-	t.Run("storage_phase_spreads_tasks_across_workers", func(t *testing.T) {
-		const workers = 4
-		var seen atomic.Int32
-		release := make(chan struct{})
-		runV3(t, newShardedContext(), v3Config{workers: workers, wrap: func(ctx commitment.PatriciaContext) commitment.PatriciaContext {
-			return &barrierContext{PatriciaContext: ctx, want: workers, seen: &seen, release: release}
-		}}, benchEntries("storage", 2*workers))
-	})
-
-	t.Run("storage_phase_worker_contexts", func(t *testing.T) {
-		calls := func(tasks []storageTask, workers, fanOutMin int) int32 {
-			var calls atomic.Int32
-			factory := func(context.Context) (commitment.PatriciaContext, func()) {
-				calls.Add(1)
-				return newMockContext(), nil
+			if full {
+				return nil, cleanup
 			}
-			require.NoError(t, runStoragePhase(context.Background(), newMockContext(), factory, tasks, make([][32]byte, len(tasks)), make([]deltaParts, len(tasks)), workers, fanOutMin))
-			return calls.Load()
+			return newMockContext(), cleanup
 		}
-		wipes := make([]storageTask, 64)
-		for i := range wipes {
-			wipes[i].wipe = true
-			wipes[i].addrHash[0] = byte(i)
+		plan := foldPlan{ctx: t.Context(), factory: factory, workers: 2, fanOutMin: 1}
+		caller := newMockContext()
+		root, got, err := runStorageTaskWithPlan(t.Context(), caller, task, plan)
+		require.NoError(t, err)
+		require.Equal(t, want, root)
+		require.Equal(t, slices.Concat(parts...), slices.Concat(got...))
+		require.Equal(t, opens.Load(), closes.Load())
+		require.Positive(t, opens.Load())
+		if full {
+			require.Equal(t, serial.branchCalls, caller.branchCalls)
+		} else {
+			require.Len(t, caller.branchCalls, 1)
+			require.LessOrEqual(t, opens.Load(), int32(2*plan.workers))
 		}
-		wide := func() []storageTask {
-			task := storageTask{addrHash: [32]byte{1}}
-			for i := range 64 {
-				path := make([]byte, 64)
-				path[0], path[1] = byte(i%16), byte(i/16)
-				task.entries = append(task.entries, storageEntry{path: path, value: []byte{byte(i + 1)}, op: storagePut})
-			}
-			return []storageTask{task}
+	}
+}
+
+func TestFoldWorkerCleanupOnError(t *testing.T) {
+	want := errors.New("worker failed")
+	var opens, closes atomic.Int32
+	plan := foldPlan{ctx: t.Context(), workers: 2, factory: func(context.Context) (commitment.PatriciaContext, func()) {
+		opens.Add(1)
+		return newMockContext(), func() { closes.Add(1) }
+	}}
+	err := plan.run(newMockContext(), []int{0, 1, 2, 3}, func(_ commitment.PatriciaContext, k, _ int) error {
+		if k == 2 {
+			return want
 		}
-		require.Equal(t, int32(4), calls(wipes, 4, 0))
-		require.Equal(t, int32(1), calls(wide(), 2, 1<<20))
-		require.Greater(t, calls(wide(), 2, 16), int32(1))
+		return nil
 	})
-
-	t.Run("field_update_preserves_storage_root", func(t *testing.T) {
-		address := parityAddress(3)
-		ctx := newShardedContext()
-		storageRoot := func() []byte {
-			root, err := unfold(ctx, nil, planeAccount, nil)
-			require.NoError(t, err)
-			value, ok, _ := accountLeafAt(root, commitment.KeyToHexNibbleHash(address))
-			require.True(t, ok)
-			_, _, _, storageRoot, err := decodeAccountLeaf(value)
-			require.NoError(t, err)
-			return storageRoot
-		}
-		runV3(t, ctx, v3Config{workers: 1}, []parityUpdate{{key: address, update: accountParityUpdate(3)}, {key: slotKey(address, paritySlot(3)), update: storageParityUpdate(3)}})
-		before := storageRoot()
-		runV3(t, ctx, v3Config{workers: 1}, []parityUpdate{{key: address, update: &commitment.Update{Flags: commitment.BalanceUpdate, Balance: *uint256.NewInt(99)}}})
-		require.Equal(t, before, storageRoot())
-	})
-
-	whale := benchAddr(7)
-	whaleSeed := []parityUpdate{{key: whale, update: accountParityUpdate(7)}}
-	whaleNext := []parityUpdate{{key: whale, update: accountParityUpdate(8)}}
-	for i := range 5 * defaultStorageFanOutMin {
-		slot := slotKey(whale, benchSlot(i))
-		switch {
-		case i >= 4*defaultStorageFanOutMin:
-			whaleNext = append(whaleNext, parityUpdate{key: slot, update: storageParityUpdate(i)})
-		case i%3 == 0:
-			whaleNext = append(whaleNext, parityUpdate{key: slot, update: &commitment.Update{Flags: commitment.DeleteUpdate}})
-		case i%3 == 1:
-			whaleNext = append(whaleNext, parityUpdate{key: slot, update: storageParityUpdate(i + 1)})
-		}
-		if i < 4*defaultStorageFanOutMin {
-			whaleSeed = append(whaleSeed, parityUpdate{key: slot, update: storageParityUpdate(i)})
-		}
-	}
-
-	contracts := make([]parityUpdate, 0, 64)
-	for i := range 32 {
-		contracts = append(contracts, parityUpdate{key: parityAddress(i), update: accountParityUpdate(i)}, parityUpdate{key: slotKey(parityAddress(i), paritySlot(i)), update: storageParityUpdate(i)})
-	}
-
-	var sparse, dense []int
-	for i := 0; len(dense) < 1500 || len(sparse) < 2; i++ {
-		h := commitment.KeyToHexNibbleHash(parityAddress(i))
-		switch {
-		case h[0] != 0:
-			if len(dense) < 1500 {
-				dense = append(dense, i)
-			}
-		case len(sparse) == 0:
-			sparse = append(sparse, i)
-		case len(sparse) == 1 && h[1] != commitment.KeyToHexNibbleHash(parityAddress(sparse[0]))[1]:
-			sparse = append(sparse, i)
-		}
-	}
-	groupSeed := make([]parityUpdate, 0, 2*len(dense))
-	for _, i := range append(append([]int(nil), dense...), sparse...) {
-		groupSeed = append(groupSeed, parityUpdate{key: parityAddress(i), update: accountParityUpdate(i)})
-		if i%3 == 0 {
-			groupSeed = append(groupSeed, parityUpdate{key: slotKey(parityAddress(i), paritySlot(i)), update: storageParityUpdate(i)})
-		}
-	}
-	deleted := &commitment.Update{Flags: commitment.DeleteUpdate}
-	groupNext := []parityUpdate{{key: parityAddress(sparse[0]), update: deleted}, {key: parityAddress(dense[3]), update: deleted}}
-	for k, i := range dense[10:400] {
-		groupNext = append(groupNext, parityUpdate{key: parityAddress(i), update: accountParityUpdate(i + 1)})
-		if k%4 == 0 {
-			groupNext = append(groupNext, parityUpdate{key: slotKey(parityAddress(i), paritySlot(i+7)), update: storageParityUpdate(i + 2)})
-		}
-	}
-	for i := 100000; i < 100200; i++ {
-		if commitment.KeyToHexNibbleHash(parityAddress(i))[0] != 0 {
-			groupNext = append(groupNext, parityUpdate{key: parityAddress(i), update: accountParityUpdate(i)})
-		}
-	}
-
-	for _, tc := range []struct {
-		name   string
-		base   []parityUpdate
-		rounds [][]parityUpdate
-		a, b   v3Config
-	}{
-		{"deferred_matches_inline", nil, [][]parityUpdate{storage}, v3Config{}, v3Config{deferred: true}},
-		{"account_fold_parallel_matches_serial", nil, [][]parityUpdate{benchEntries("storage", 512)}, v3Config{workers: 1}, v3Config{workers: 8}},
-		{"storage_fan_out_matches_serial", nil, [][]parityUpdate{whaleSeed, whaleNext}, v3Config{workers: 1}, v3Config{workers: 8}},
-		{"many_contracts_match_serial", nil, [][]parityUpdate{contracts}, v3Config{workers: 1}, v3Config{workers: 4}},
-		{"pipelined_account_groups_match_serial", groupSeed, [][]parityUpdate{groupNext}, v3Config{workers: 1}, v3Config{workers: 4}},
-	} {
-		t.Run(tc.name, func(t *testing.T) { requireSameRuns(t, tc.base, tc.a, tc.b, tc.rounds...) })
-	}
+	require.ErrorIs(t, err, want)
+	require.Equal(t, opens.Load(), closes.Load())
+	require.LessOrEqual(t, opens.Load(), int32(plan.workers))
 }

@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"sync"
 
 	"github.com/holiman/uint256"
 
@@ -135,10 +136,10 @@ func RegisterChainSpec(name string, spec Spec) {
 }
 
 type Spec struct {
-	Name             string      // normalized chain name, e.g. "mainnet", "sepolia", etc. Never empty.
-	GenesisHash      common.Hash // block hash of the genesis block
-	GenesisStateRoot common.Hash // state root of the genesis block
-	Genesis          *types.Genesis
+	Name             string                // normalized chain name, e.g. "mainnet", "sepolia", etc. Never empty.
+	GenesisHash      common.Hash           // block hash of the genesis block
+	GenesisStateRoot common.Hash           // state root of the genesis block
+	Genesis          func() *types.Genesis // decoded on first call; embedded allocs are too slow to decode at every process start
 	Config           *chain.Config
 	Bootnodes        []string // list of bootnodes for the chain, if any
 	DNSNetwork       string   // address of a public DNS-based node list. See https://github.com/ethereum/discv4-dns-lists for more information.
@@ -163,7 +164,7 @@ var (
 		GenesisHash: common.HexToHash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"),
 		Bootnodes:   mainnetBootnodes,
 		Config:      ReadChainConfig(chainspecs, "chainspecs/mainnet.json"),
-		Genesis:     MainnetGenesisBlock(),
+		Genesis:     sync.OnceValue(MainnetGenesisBlock),
 		DNSNetwork:  dnsPrefix + "all.mainnet.ethdisco.net",
 	}
 
@@ -172,7 +173,7 @@ var (
 		GenesisHash: common.HexToHash("0x25a5cc106eea7138acab33231d7160d69cb777ee0c2c553fcddf5138993e6dd9"),
 		Bootnodes:   sepoliaBootnodes,
 		Config:      ReadChainConfig(chainspecs, "chainspecs/sepolia.json"),
-		Genesis:     SepoliaGenesisBlock(),
+		Genesis:     sync.OnceValue(SepoliaGenesisBlock),
 		DNSNetwork:  dnsPrefix + "all.sepolia.ethdisco.net",
 	}
 
@@ -181,7 +182,7 @@ var (
 		GenesisHash: common.HexToHash("0xbbe312868b376a3001692a646dd2d7d1e4406380dfd86b98aa8a34d1557c971b"),
 		Config:      ReadChainConfig(chainspecs, "chainspecs/hoodi.json"),
 		Bootnodes:   hoodiBootnodes,
-		Genesis:     HoodiGenesisBlock(),
+		Genesis:     sync.OnceValue(HoodiGenesisBlock),
 		DNSNetwork:  dnsPrefix + "all.hoodi.ethdisco.net",
 	}
 
@@ -191,7 +192,7 @@ var (
 		GenesisStateRoot: common.HexToHash("0x40cf4430ecaa733787d1a65154a3b9efb560c95d9e324a23b97f0609b539133b"),
 		Config:           ReadChainConfig(chainspecs, "chainspecs/gnosis.json"),
 		Bootnodes:        gnosisBootnodes,
-		Genesis:          GnosisGenesisBlock(),
+		Genesis:          sync.OnceValue(GnosisGenesisBlock),
 	}
 
 	Chiado = Spec{
@@ -200,7 +201,7 @@ var (
 		GenesisStateRoot: common.HexToHash("0x9ec3eaf4e6188dfbdd6ade76eaa88289b57c63c9a2cde8d35291d5a29e143d31"),
 		Config:           ReadChainConfig(chainspecs, "chainspecs/chiado.json"),
 		Bootnodes:        chiadoBootnodes,
-		Genesis:          ChiadoGenesisBlock(),
+		Genesis:          sync.OnceValue(ChiadoGenesisBlock),
 	}
 
 	Test = Spec{
@@ -209,7 +210,7 @@ var (
 		GenesisStateRoot: empty.RootHash,
 		Config:           chain.TestChainBerlinConfig,
 		// Bootnodes:   TestBootnodes,
-		Genesis: TestGenesisBlock(),
+		Genesis: sync.OnceValue(TestGenesisBlock),
 	}
 
 	Bloatnet = Spec{
@@ -217,7 +218,7 @@ var (
 		GenesisHash: common.HexToHash("0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3"), // Same as mainnet
 		Bootnodes:   bloatnetBootnodes,
 		Config:      ReadChainConfig(chainspecs, "chainspecs/bloatnet.json"),
-		Genesis:     BloatnetGenesisBlock(),
+		Genesis:     sync.OnceValue(BloatnetGenesisBlock),
 		DNSNetwork:  "", // No DNS discovery
 		NetworkID:   12159,
 	}

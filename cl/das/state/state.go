@@ -23,8 +23,15 @@ type PeerDasState struct {
 	realCgc       uint64 // real custody group count
 	advertisedCgc uint64 // advertised custody group count
 
-	// earliest available slot
+	// earliestAvailableSlot is the floor of stored columns; GetEarliestAvailableSlot also
+	// applies custodyRaiseSlot.
 	earliestAvailableSlot atomic.Uint64
+	// prunedFloor is the floor set by pruning only. It gates local reads, unlike the
+	// advertised earliestAvailableSlot, which is also initialized at startup.
+	prunedFloor atomic.Uint64
+	// custodyRaiseSlot is the first slot custodied with the current custody columns; older
+	// slots lack the columns of the groups that the last raise added.
+	custodyRaiseSlot atomic.Uint64
 
 	// cache
 	custodyColumnsCache atomic.Pointer[map[cltypes.CustodyIndex]bool] // map[cltypes.CustodyIndex]bool
@@ -41,11 +48,26 @@ func NewPeerDasState(beaconConfig *clparams.BeaconChainConfig, networkConfig *cl
 }
 
 func (s *PeerDasState) GetEarliestAvailableSlot() uint64 {
-	return s.earliestAvailableSlot.Load()
+	return max(s.earliestAvailableSlot.Load(), s.custodyRaiseSlot.Load())
 }
 
 func (s *PeerDasState) SetEarliestAvailableSlot(slot uint64) {
 	s.earliestAvailableSlot.Store(slot)
+}
+
+func (s *PeerDasState) GetLocalReadFloor() uint64 {
+	return max(s.prunedFloor.Load(), s.custodyRaiseSlot.Load())
+}
+
+func (s *PeerDasState) SetLocalReadFloor(slot uint64) {
+	s.prunedFloor.Store(slot)
+}
+
+// AdvancePruneFloor stops offering expired slots before a bucket disappears.
+// The single pruning worker reconciles both values after the exact scan.
+func (s *PeerDasState) AdvancePruneFloor(slot uint64) {
+	s.prunedFloor.Store(max(slot, s.prunedFloor.Load()))
+	s.earliestAvailableSlot.Store(max(slot, s.earliestAvailableSlot.Load()))
 }
 
 func (s *PeerDasState) GetRealCgc() uint64 {
@@ -54,11 +76,32 @@ func (s *PeerDasState) GetRealCgc() uint64 {
 	return s.realCgc
 }
 
-func (s *PeerDasState) SetCustodyGroupCount(cgc uint64) bool {
+// SetCustodyGroupCount sets the real count and raises the advertised one. A raise that adds
+// custody columns moves the custody raise slot up to raiseSlot(), read after the new custody
+// columns are installed.
+func (s *PeerDasState) SetCustodyGroupCount(cgc uint64, raiseSlot func() uint64) bool {
 	s.cgcMutex.Lock()
 	defer s.cgcMutex.Unlock()
 	s.realCgc = cgc
-	return s.raiseAdvertisedCgcLocked(cgc)
+	custodied := s.custodiedGroupCountLocked()
+	if !s.raiseAdvertisedCgcLocked(cgc) {
+		return false
+	}
+	if s.custodiedGroupCountLocked() > custodied {
+		// The clock behind raiseSlot can step back.
+		s.custodyRaiseSlot.Store(max(raiseSlot(), s.custodyRaiseSlot.Load()))
+	}
+	return true
+}
+
+func (s *PeerDasState) GetCustodyRaiseSlot() uint64 {
+	return s.custodyRaiseSlot.Load()
+}
+
+func (s *PeerDasState) SetCustodyRaiseSlot(slot uint64) {
+	s.cgcMutex.Lock()
+	defer s.cgcMutex.Unlock()
+	s.custodyRaiseSlot.Store(max(slot, s.custodyRaiseSlot.Load()))
 }
 
 func (s *PeerDasState) RaiseAdvertisedCgc(cgc uint64) bool {
@@ -76,7 +119,6 @@ func (s *PeerDasState) raiseAdvertisedCgcLocked(cgc uint64) bool {
 		}
 		s.advertisedCgc = cgc
 		s.custodyColumnsCache.Store(nil) // clear the cache
-		// maybe need to update earliest available slot
 		log.Debug("SetCustodyGroupCount", "cgc", cgc)
 		return true
 	}
@@ -102,13 +144,16 @@ func (s *PeerDasState) GetMyCustodyColumns() (map[cltypes.CustodyIndex]bool, err
 	}
 	s.cgcMutex.RLock()
 	defer s.cgcMutex.RUnlock()
-	sampleSize := max(clparams.GetBeaconConfig().SamplesPerSlot, s.advertisedCgc)
-	updatedCustodyColumns, err := peerdasutils.GetCustodyColumns(node.ID(), sampleSize)
+	updatedCustodyColumns, err := peerdasutils.GetCustodyColumns(node.ID(), s.custodiedGroupCountLocked())
 	if err != nil {
 		return nil, err
 	}
 	s.custodyColumnsCache.Store(&updatedCustodyColumns)
 	return updatedCustodyColumns, nil
+}
+
+func (s *PeerDasState) custodiedGroupCountLocked() uint64 {
+	return max(s.beaconConfig.SamplesPerSlot, s.advertisedCgc)
 }
 
 func (s *PeerDasState) SetLocalNodeID(localNode *enode.LocalNode) {

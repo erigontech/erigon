@@ -18,6 +18,7 @@ package state
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -31,6 +32,7 @@ import (
 	"time"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
@@ -39,18 +41,21 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/seg"
-	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/commitment"
+	commitmentconvert "github.com/erigontech/erigon/execution/commitment/convert"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 )
 
 const commitmentV3HistoryBatch = 256
+
+var convertHistoryAfterFileHook func(idx int) error
 
 type commitmentV3HistoryStage struct {
 	history, idx, accessor string
@@ -75,10 +80,12 @@ type historyChainBatch struct {
 	spans  [][2]int
 	txNums []uint64
 	vals   [][2]int
+	weight int64
 }
 
 func (b *historyChainBatch) reset() {
 	b.buf, b.keys, b.spans, b.txNums, b.vals = b.buf[:0], b.keys[:0], b.spans[:0], b.txNums[:0], b.vals[:0]
+	b.weight = 0
 }
 
 func (b *historyChainBatch) span(p []byte) [2]int {
@@ -97,7 +104,7 @@ type historyVersion struct {
 
 type historyVersionEntry struct {
 	k0, k1, v1 int
-	kind       v3.LegacyKind
+	kind       commitmentconvert.LegacyKind
 }
 
 const (
@@ -115,10 +122,10 @@ type accountStorage struct {
 func (h *historyVersion) reset() { h.buf, h.ents, h.accounts = h.buf[:0], h.ents[:0], h.accounts[:0] }
 
 func (h *historyVersion) parseAccounts(legacyValue []byte) error {
-	if len(legacyValue) < 4 || binary.BigEndian.Uint16(legacyValue[2:4]) == 0 {
+	if branch.BranchData(legacyValue).ChildCount() == 0 {
 		return nil
 	}
-	return commitment.BranchData(legacyValue).ForEachCell(func(_ int, c commitment.BranchCell) error {
+	return branch.BranchData(legacyValue).ForEachCell(func(_ int, c branch.BranchCell) error {
 		if len(c.AccountAddr) == 0 {
 			return nil
 		}
@@ -161,7 +168,7 @@ func (h *historyVersion) valueOf(key []byte) []byte {
 	return nil
 }
 
-func (h *historyVersion) add(k, v []byte, kind v3.LegacyKind) error {
+func (h *historyVersion) add(k, v []byte, kind commitmentconvert.LegacyKind) error {
 	k0 := len(h.buf)
 	h.buf = append(append(h.buf, k...), v...)
 	h.ents = append(h.ents, historyVersionEntry{k0: k0, k1: k0 + len(k), v1: len(h.buf), kind: kind})
@@ -175,6 +182,7 @@ type legacyHistoryValues struct {
 	accounts, storage *DomainRoTx
 	asOf              uint64
 	cache             map[string]historyValue
+	cacheCap          int
 }
 
 type historyValue struct {
@@ -194,27 +202,29 @@ func (v *legacyHistoryValues) lookup(dt *DomainRoTx, plainKey []byte) ([]byte, e
 	if c, ok := v.cache[string(plainKey)]; ok && c.from <= v.asOf && v.asOf <= c.until {
 		return c.value, nil
 	}
-	found, nextWrite, err := dt.ht.iit.seekInFiles(plainKey, v.asOf)
+	found, seek, err := dt.ht.iit.seekInFiles(plainKey, v.asOf)
 	if err != nil {
 		return nil, err
 	}
 	var value []byte
 	until := uint64(1<<64 - 1)
 	if found {
-		if value, _, err = dt.ht.historyValueAt(plainKey, nextWrite, v.asOf); err != nil {
+		if value, _, err = dt.ht.historyValueAt(plainKey, seek, v.asOf); err != nil {
 			return nil, err
 		}
-		until = nextWrite
+		until = seek.txNum
 	} else if value, _, _, _, err = dt.getLatestFromFiles(plainKey, nil, kv.NoStepBound); err != nil {
 		return nil, err
 	}
-	if len(v.cache) >= 1<<20 {
+	if len(v.cache) >= v.cacheCap {
 		clear(v.cache)
 	}
 	c := historyValue{value: bytes.Clone(value), from: v.asOf, until: until}
 	v.cache[string(plainKey)] = c
 	return c.value, nil
 }
+
+const historyValueCacheTotal = 1 << 20
 
 func appendEscapedKey(dst, key []byte) []byte {
 	for _, b := range key {
@@ -274,14 +284,8 @@ func appendFileTxNums(dst []uint64, iit *InvertedIndexRoTx, from, to uint64, key
 		return dst, err
 	}
 	defer it.Close()
-	for it.HasNext() {
-		txNum, err := it.Next()
-		if err != nil {
-			return dst, err
-		}
-		dst = append(dst, txNum)
-	}
-	return dst, nil
+	txNums, err := stream.ToArrayU64(it)
+	return append(dst, txNums...), err
 }
 
 func encodeLegacyPrefix(path []byte, keysV2 bool) []byte {
@@ -307,10 +311,10 @@ type legacyChild struct {
 }
 
 func appendLegacyChildren(dst []legacyChild, prefix, value []byte) ([]legacyChild, error) {
-	if len(value) < 4 || binary.BigEndian.Uint16(value[2:4]) == 0 {
+	if branch.BranchData(value).ChildCount() == 0 {
 		return dst, nil
 	}
-	err := commitment.BranchData(value).ForEachCell(func(nib int, c commitment.BranchCell) error {
+	err := branch.BranchData(value).ForEachCell(func(nib int, c branch.BranchCell) error {
 		if len(c.Hash) != length.Hash || len(c.StorageAddr) != 0 {
 			return nil
 		}
@@ -340,11 +344,13 @@ func legacyCommitTxNums(dt *DomainRoTx, fromTxNum, toTxNum uint64) ([]uint64, er
 	return appendFileTxNums(commits, iit, fromTxNum, toTxNum, commitment.KeyCommitmentState)
 }
 
+var legacyCommitTxNumsFn = legacyCommitTxNums
+
 func convertStateOrEmpty(legacy []byte) ([]byte, error) {
 	if len(legacy) == 0 {
 		return nil, nil
 	}
-	return v3.ConvertLegacyState(legacy)
+	return commitmentconvert.ConvertLegacyState(legacy)
 }
 
 func stateRootsDiffer(a, b []byte) bool {
@@ -356,51 +362,211 @@ func stateRootsDiffer(a, b []byte) bool {
 	return errA != nil || errB != nil || !bytes.Equal(rootA, rootB)
 }
 
-func legacyCommitmentAsOf(dt *DomainRoTx, key []byte, txNum uint64) ([]byte, error) {
+func legacyCommitmentAsOf(dt *DomainRoTx, key []byte, txNum uint64, expand func([]byte, uint64, uint64) ([]byte, error)) ([]byte, error) {
 	v, found, err := dt.ht.historySeekInFiles(key, txNum)
 	if err != nil {
 		return nil, err
 	}
 	if !found {
-		if v, _, _, _, err = dt.getLatestFromFiles(key, nil, kv.NoStepBound); err != nil {
+		var fromTxNum, toTxNum uint64
+		if v, _, fromTxNum, toTxNum, err = dt.getLatestFromFiles(key, nil, kv.NoStepBound); err != nil {
 			return nil, err
+		}
+		if expand != nil && !commitment.IsCommitmentStateKey(key) &&
+			CommitmentBranchReferenced(dt.fileVersionByRange(fromTxNum, toTxNum), dt.d.stepSize, fromTxNum, toTxNum) {
+			v, err = expand(v, fromTxNum, toTxNum)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return bytes.Clone(v), nil
 }
 
-func resolveLegacyHistory(key []byte, entries []v3.LegacyEntry) ([]byte, error) {
+var legacyShapeMinVersions uint64 = 64
+
+const legacyShapeTableBytes = 1 << 30
+
+type legacyShapeRun struct {
+	lastTxNum uint64
+	shape     uint32
+}
+
+type legacyShapeTable struct {
+	runs   map[string][]legacyShapeRun
+	shapes [][]byte
+}
+
+func (s *legacyShapeTable) asOf(key []byte, txNum uint64) ([]byte, bool) {
+	runs := s.runs[string(key)]
+	i, _ := slices.BinarySearchFunc(runs, txNum, func(r legacyShapeRun, t uint64) int { return cmp.Compare(r.lastTxNum, t) })
+	if i == len(runs) {
+		return nil, false
+	}
+	return s.shapes[runs[i].shape], true
+}
+
+func legacyBranchShape(dst, v []byte) []byte {
+	dst = append(dst[:0], v...)
+	if branch.BranchData(dst).ForEachCell(func(_ int, c branch.BranchCell) error {
+		clear(c.Hash)
+		clear(c.StateHash)
+		return nil
+	}) != nil {
+		return append(dst[:0], v...)
+	}
+	dst[0], dst[1] = dst[2], dst[3]
+	return dst
+}
+
+type legacyHotKey struct {
+	key                       []byte
+	offset, ordinal, versions uint64
+}
+
+func hotLegacyHistoryKeys(ctx context.Context, ii *InvertedIndex, efFile visibleFile) ([]legacyHotKey, error) {
+	view, err := efFile.src.decompressor.OpenSequentialView()
+	if err != nil {
+		return nil, err
+	}
+	defer view.Close()
+	r := seg.NewReader(view.MakeGetter(), ii.Compression)
+	var hot []legacyHotKey
+	var key, seq []byte
+	var offset uint64
+	for ordinal := uint64(0); r.HasNext(); ordinal++ {
+		if ordinal%(1<<16) == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		keyOffset := offset
+		key, _ = r.Next(key[:0])
+		if !r.HasNext() {
+			return nil, fmt.Errorf("%s truncated at key %x", efFile.Fullpath(), key)
+		}
+		seq, offset = r.Next(seq[:0])
+		if n := multiencseq.Count(seq); n >= legacyShapeMinVersions && !commitment.IsCommitmentStateKey(key) {
+			hot = append(hot, legacyHotKey{key: bytes.Clone(key), offset: keyOffset, ordinal: ordinal, versions: n})
+		}
+	}
+	slices.SortFunc(hot, func(a, b legacyHotKey) int { return cmp.Compare(b.versions, a.versions) })
+	return hot, nil
+}
+
+func buildLegacyShapeTable(ctx context.Context, at *AggregatorRoTx, efFile visibleFile, workers int, baseName string, logger log.Logger) (*legacyShapeTable, error) {
+	started := time.Now()
+	ii := at.d[kv.CommitmentDomain].ht.h.InvertedIndex
+	hot, err := hotLegacyHistoryKeys(ctx, ii, efFile)
+	if err != nil {
+		return nil, err
+	}
+	table := &legacyShapeTable{runs: make(map[string][]legacyShapeRun, len(hot))}
+	ids := map[string]uint32{}
+	var mu sync.Mutex
+	var next, size, runsTotal atomic.Int64
+	intern := func(shape []byte) uint32 {
+		mu.Lock()
+		defer mu.Unlock()
+		if id, ok := ids[string(shape)]; ok {
+			return id
+		}
+		id, k := uint32(len(table.shapes)), string(shape)
+		ids[k] = id
+		table.shapes = append(table.shapes, []byte(k))
+		size.Add(int64(2*len(k) + 64))
+		return id
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	pin := at.Pin()
+	defer pin.Close()
+	for range workers {
+		g.Go(func() error {
+			wat := pin.BeginFilesRo()
+			defer wat.Close()
+			ht := wat.d[kv.CommitmentDomain].ht
+			fileIdx := slices.IndexFunc(ht.iit.files, func(f visibleFile) bool {
+				return f.startTxNum == efFile.startTxNum && f.endTxNum == efFile.endTxNum
+			})
+			if fileIdx < 0 {
+				return fmt.Errorf("%s is not visible", efFile.Fullpath())
+			}
+			er := seg.NewReader(efFile.src.decompressor.MakeGetter(), ii.Compression)
+			var seq multiencseq.SequenceReader
+			var it multiencseq.SequenceIterator
+			var seqBuf, shape, last []byte
+			var runs []legacyShapeRun
+			for {
+				i := next.Add(1) - 1
+				if i >= int64(len(hot)) || size.Load() >= legacyShapeTableBytes {
+					return nil
+				}
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				h := hot[i]
+				er.Reset(h.offset)
+				if er.MatchCmp(h.key) != 0 {
+					return fmt.Errorf("%s holds no key %x at offset %d", efFile.Fullpath(), h.key, h.offset)
+				}
+				seqBuf, _ = er.Next(seqBuf[:0])
+				seq.Reset(efFile.startTxNum, seqBuf)
+				it.Reset(&seq, 0)
+				runs = runs[:0]
+				for rank := uint64(0); it.HasNext(); rank++ {
+					txNum, err := it.Next()
+					if err != nil {
+						return err
+					}
+					v, _, err := ht.historyValueAt(h.key, iiSeekResult{txNum: txNum, keyOrdinal: h.ordinal, rank: rank, fileIdx: fileIdx}, txNum)
+					if err != nil {
+						return err
+					}
+					shape = legacyBranchShape(shape, v)
+					if len(runs) > 0 && bytes.Equal(shape, last) {
+						runs[len(runs)-1].lastTxNum = txNum
+						continue
+					}
+					last = append(last[:0], shape...)
+					runs = append(runs, legacyShapeRun{lastTxNum: txNum, shape: intern(shape)})
+				}
+				mu.Lock()
+				table.runs[string(h.key)] = slices.Clone(runs)
+				mu.Unlock()
+				runsTotal.Add(int64(len(runs)))
+				size.Add(int64(len(h.key) + 16*len(runs) + 64))
+			}
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+	logger.Info(fmt.Sprintf("[commitment_convert] v3 history file=%s shape table: keys=%s/%s runs=%s shapes=%s size=%s in %s",
+		baseName, common.PrettyCounter(len(table.runs)), common.PrettyCounter(len(hot)), common.PrettyCounter(runsTotal.Load()),
+		common.PrettyCounter(len(table.shapes)), common.ByteCount(uint64(size.Load())), time.Since(started).Round(time.Millisecond)))
+	return table, nil
+}
+
+func resolveLegacyHistory(key []byte, entries []commitmentconvert.LegacyEntry) ([]byte, error) {
 	var value []byte
-	var kind v3.LegacyKind
+	var kind commitmentconvert.LegacyKind
 	for _, e := range entries {
 		switch {
 		case len(e.Value) == 0 || e.Kind < kind:
 		case value == nil || e.Kind > kind:
 			value, kind = e.Value, e.Kind
 		case !bytes.Equal(e.Value, value):
-			return nil, fmt.Errorf("%w: two history values for %x", v3.ErrLegacyConflict, key)
+			return nil, fmt.Errorf("%w: two history values for %x", commitmentconvert.ErrLegacyConflict, key)
 		}
 	}
 	return value, nil
 }
 
-func detectHistoryKeysV2(ii *InvertedIndex, ef *seg.Decompressor, samples int) (bool, error) {
-	keys := ef.Count() / 2
-	if keys == 0 {
+func detectHistoryKeysV2(ii *InvertedIndex, ef *FilesItem) (bool, error) {
+	if ef.decompressor.Count() == 0 {
 		return false, nil
 	}
-	stride := max(1, keys/samples)
-	r := seg.NewReader(ef.MakeGetter(), ii.Compression)
-	var pairs []sampledPair
-	for i := 0; r.HasNext(); i++ {
-		if i%stride != 0 {
-			r.Skip()
-			r.Skip()
-			continue
-		}
-		k, _ := r.Next(nil)
-		r.Skip()
-		pairs = append(pairs, sampledPair{k: k})
+	pairs, err := sampleViaStride(seg.NewReader(ef.decompressor.MakeGetter(), ii.Compression), ef, 48)
+	if err != nil {
+		return false, err
 	}
 	keysV2, err := detectKeyEncoding(pairs)
 	if errors.Is(err, errNoNonStateSamples) {
@@ -412,9 +578,6 @@ func detectHistoryKeysV2(ii *InvertedIndex, ef *seg.Decompressor, samples int) (
 func pendingCommitmentHistoryV3(dt *DomainRoTx) ([]visibleFile, []visibleFile, error) {
 	var vs, efs []visibleFile
 	for _, v := range dt.ht.files {
-		if !v.Version().Less(version.V3_0) {
-			continue
-		}
 		j := slices.IndexFunc(dt.ht.iit.files, func(ef visibleFile) bool { return ef.startTxNum == v.startTxNum && ef.endTxNum == v.endTxNum })
 		if j < 0 {
 			return nil, nil, fmt.Errorf("commitment history %s has no .ef of the same range", v.Fullpath())
@@ -424,7 +587,22 @@ func pendingCommitmentHistoryV3(dt *DomainRoTx) ([]visibleFile, []visibleFile, e
 	return vs, efs, nil
 }
 
-func convertCommitmentHistoryV3(ctx context.Context, at *AggregatorRoTx, stage commitmentV3HistoryStage, logger log.Logger) ([]commitmentHistoryRange, error) {
+func checkCommitmentHistoryV3Start(dt *DomainRoTx, stepSize uint64) error {
+	if dt.ht.h.SnapshotsDisabled {
+		return nil
+	}
+	vs, _, err := pendingCommitmentHistoryV3(dt)
+	if err != nil || len(vs) == 0 || vs[0].startTxNum == 0 {
+		return err
+	}
+	_, found, err := lastWriteBefore(dt.ht.iit, commitment.KeyCommitmentState, vs[0].startTxNum)
+	if err != nil || found {
+		return err
+	}
+	return fmt.Errorf("[commitment_convert] commitment history below step %d is missing; %s needs the commit before it", vs[0].startTxNum/stepSize, filepath.Base(vs[0].Fullpath()))
+}
+
+func convertCommitmentHistoryV3(ctx context.Context, at *AggregatorRoTx, stage commitmentV3HistoryStage, resume bool, logger log.Logger) ([]commitmentHistoryRange, error) {
 	dt := at.d[kv.CommitmentDomain]
 	if dt.ht.h.SnapshotsDisabled {
 		return nil, nil
@@ -433,40 +611,82 @@ func convertCommitmentHistoryV3(ctx context.Context, at *AggregatorRoTx, stage c
 	if err != nil || len(vs) == 0 {
 		return nil, err
 	}
-	for _, d := range []string{stage.history, stage.idx, stage.accessor} {
-		if err := dir.RemoveAll(d); err != nil {
-			return nil, err
+	stepSize := at.StepSize()
+	ranges := make([]commitmentHistoryRange, len(vs))
+	done := make([]bool, len(vs))
+	keep := map[string]bool{}
+	for i, v := range vs {
+		ranges[i] = commitmentHistoryRange{fromStep: kv.Step(v.startTxNum / stepSize), toStep: kv.Step(v.endTxNum / stepSize)}
+		if !resume {
+			continue
 		}
+		outputs := commitmentHistoryV3Outputs(dt.ht.h, stage, ranges[i])
+		done[i] = !slices.ContainsFunc(outputs[:], func(p string) bool {
+			_, statErr := os.Stat(p)
+			return statErr != nil
+		})
+		for _, p := range outputs {
+			keep[p] = done[i]
+		}
+	}
+	for _, d := range []string{stage.history, stage.idx, stage.accessor} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
 		}
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range entries {
+			if p := filepath.Join(d, e.Name()); !keep[p] {
+				if err := dir.RemoveAll(p); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
 	started := time.Now()
-	ranges := make([]commitmentHistoryRange, 0, len(vs))
+	converted := 0
 	for i := range vs {
-		r, err := convertCommitmentHistoryFileV3(ctx, at, vs[i], efs[i], stage, i+1, len(vs), logger)
-		if err != nil {
+		if done[i] {
+			logger.Info(fmt.Sprintf("[commitment_convert] v3 history: %s is already converted (%d/%d files)", filepath.Base(vs[i].Fullpath()), i+1, len(vs)))
+			continue
+		}
+		if err := convertCommitmentHistoryFileV3(ctx, at, vs[i], efs[i], ranges[i], stage, i+1, len(vs), logger); err != nil {
 			return nil, fmt.Errorf("convertCommitmentHistoryFileV3 %q: %w", vs[i].Fullpath(), err)
 		}
-		ranges = append(ranges, r)
+		converted++
+		if convertHistoryAfterFileHook != nil {
+			if err := convertHistoryAfterFileHook(i); err != nil {
+				return nil, err
+			}
+		}
 	}
-	logger.Info(fmt.Sprintf("[commitment_convert] v3 history: converted %d files in %s", len(ranges), time.Since(started).Round(time.Millisecond)))
+	logger.Info(fmt.Sprintf("[commitment_convert] v3 history: converted %d files, reused %d, in %s", converted, len(vs)-converted, time.Since(started).Round(time.Millisecond)))
 	return ranges, nil
 }
 
-func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFile, efFile visibleFile, stage commitmentV3HistoryStage, fileIdx, fileTotal int, logger log.Logger) (commitmentHistoryRange, error) {
+func commitmentHistoryV3Outputs(h *History, stage commitmentV3HistoryStage, r commitmentHistoryRange) [4]string {
+	ii := h.InvertedIndex
+	return [4]string{
+		filepath.Join(stage.history, filepath.Base(h.vNewFilePath(r.fromStep, r.toStep))),
+		filepath.Join(stage.accessor, filepath.Base(h.vAccessorNewFilePath(r.fromStep, r.toStep))),
+		filepath.Join(stage.idx, filepath.Base(ii.efNewFilePath(r.fromStep, r.toStep))),
+		filepath.Join(stage.accessor, filepath.Base(ii.efAccessorNewFilePath(r.fromStep, r.toStep))),
+	}
+}
+
+func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFile, efFile visibleFile, r commitmentHistoryRange, stage commitmentV3HistoryStage, fileIdx, fileTotal int, logger log.Logger) error {
 	dt := at.d[kv.CommitmentDomain]
 	h := dt.ht.h
 	ii := h.InvertedIndex
-	stepSize := at.StepSize()
 	fromTxNum, toTxNum := vFile.startTxNum, vFile.endTxNum
-	r := commitmentHistoryRange{fromStep: kv.Step(fromTxNum / stepSize), toStep: kv.Step(toTxNum / stepSize)}
 	baseName := filepath.Base(vFile.Fullpath())
 	fileStart := time.Now()
 
-	keysV2, keysErr := detectHistoryKeysV2(ii, efFile.src.decompressor, 48)
+	keysV2, keysErr := detectHistoryKeysV2(ii, efFile.src)
 	if keysErr != nil {
-		return r, keysErr
+		return keysErr
 	}
 	pageValues := vFile.src.decompressor.CompressedPageValuesCount()
 	if vFile.src.decompressor.CompressionFormatVersion() == seg.FileCompressionFormatV0 {
@@ -474,13 +694,48 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 	}
 
 	workers := max(1, runtime.GOMAXPROCS(0))
+	shapes, shapesErr := buildLegacyShapeTable(ctx, at, efFile, workers, baseName, logger)
+	if shapesErr != nil {
+		return shapesErr
+	}
 	collectors, closeCollectors := newV3Collectors("commitment_convert_v3_history", at.Dirs().Tmp, workers, logger)
 	defer closeCollectors()
 	in := make(chan *historyChainBatch, workers*2)
 	out := make(chan *convertedBatch, workers*2)
+	inFlightBudget := int64(commitmentV3BatchBytes * workers * 2)
+	inFlight := semaphore.NewWeighted(inFlightBudget)
 	var chains, versions atomic.Uint64
+	commits, commitsErr := legacyCommitTxNumsFn(dt, fromTxNum, toTxNum)
+	if commitsErr != nil {
+		return commitsErr
+	}
+	leavesAsOf := func(txNum uint64) uint64 {
+		i, _ := slices.BinarySearch(commits, txNum)
+		if i == 0 {
+			return 0
+		}
+		return commits[i-1] + 1
+	}
+	rootLegacyKey := encodeLegacyPrefix(nil, keysV2)
 
 	g, gctx := errgroup.WithContext(ctx)
+	collectDone := make(chan struct{})
+	g.Go(func() error {
+		logEvery := time.NewTicker(30 * time.Second)
+		defer logEvery.Stop()
+		totalKeys := uint64(efFile.src.decompressor.Count() / 2)
+		for {
+			select {
+			case <-logEvery.C:
+				n := versions.Load()
+				logger.Info(fmt.Sprintf("[commitment_convert] v3 history file=%s keys=%s/%s entries=%s (%s entries/s) (%d/%d files)",
+					baseName, common.PrettyCounter(chains.Load()), common.PrettyCounter(totalKeys),
+					common.PrettyCounter(n), formatRate(n, time.Since(fileStart)), fileIdx, fileTotal))
+			case <-collectDone:
+				return nil
+			}
+		}
+	})
 	g.Go(func() error {
 		defer close(in)
 		vView, openErr := vFile.src.decompressor.OpenSequentialView()
@@ -501,12 +756,18 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 		batch := historyChainBatchPool.Get().(*historyChainBatch)
 		batch.reset()
 		send := func() error {
+			weight := min(int64(len(batch.buf)), inFlightBudget)
+			if err := inFlight.Acquire(gctx, weight); err != nil {
+				return err
+			}
+			batch.weight = weight
 			select {
 			case in <- batch:
 				batch = historyChainBatchPool.Get().(*historyChainBatch)
 				batch.reset()
 				return nil
 			case <-gctx.Done():
+				inFlight.Release(weight)
 				return gctx.Err()
 			}
 		}
@@ -532,10 +793,19 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 				_, v, valBuf, _ = vReader.Next2(valBuf[:0])
 				batch.txNums = append(batch.txNums, txNum)
 				batch.vals = append(batch.vals, batch.span(v))
+				if len(batch.buf) >= commitmentV3BatchBytes && it.HasNext() {
+					batch.keys = append(batch.keys, key)
+					batch.spans = append(batch.spans, [2]int{start, len(batch.txNums)})
+					if sendErr := send(); sendErr != nil {
+						return sendErr
+					}
+					key, start = batch.span(keyBuf), 0
+				}
 			}
+			chains.Add(1)
 			batch.keys = append(batch.keys, key)
 			batch.spans = append(batch.spans, [2]int{start, len(batch.txNums)})
-			if len(batch.keys) == commitmentV3HistoryBatch {
+			if len(batch.keys) == commitmentV3HistoryBatch || len(batch.buf) >= commitmentV3BatchBytes {
 				if sendErr := send(); sendErr != nil {
 					return sendErr
 				}
@@ -550,312 +820,307 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 		return send()
 	})
 
-	commits, commitsErr := legacyCommitTxNums(dt, fromTxNum, toTxNum)
-	if commitsErr != nil {
-		return r, commitsErr
-	}
-	leavesAsOf := func(txNum uint64) uint64 {
-		i, _ := slices.BinarySearch(commits, txNum)
-		if i == 0 {
-			return 0
+	pin := at.Pin()
+	defer pin.Close()
+	goWorkers(g, workers, func() error {
+		wat := pin.BeginFilesRo()
+		defer wat.Close()
+		wdt := wat.d[kv.CommitmentDomain]
+		expand := func(value []byte, fromTxNum, toTxNum uint64) ([]byte, error) {
+			return expandSqueezedCommitmentBranch(wat, value, fromTxNum, toTxNum)
 		}
-		return commits[i-1] + 1
-	}
-	rootLegacyKey := encodeLegacyPrefix(nil, keysV2)
-
-	var converting sync.WaitGroup
-	for range workers {
-		converting.Add(1)
-		g.Go(func() error {
-			defer converting.Done()
-			wat := at.a.BeginFilesRo()
-			defer wat.Close()
-			wdt := wat.d[kv.CommitmentDomain]
-			vals := &legacyHistoryValues{accounts: wat.d[kv.AccountsDomain], storage: wat.d[kv.StorageDomain], cache: map[string]historyValue{}}
-			conv := v3.NewLegacyConverter(vals, keysV2, false)
-			var cur, nextVersion, childCur, childNext, scratch historyVersion
-			var beforeChildren, afterChildren []legacyChild
-			var key, rootKey []byte
-			var res *convertedBatch
-			emit := func(k []byte, txNum uint64, v []byte, kind v3.LegacyKind) error {
-				key = binary.BigEndian.AppendUint64(appendEscapedKey(key[:0], k), txNum)
-				return res.emit(key, v, kind)
+		vals := &legacyHistoryValues{accounts: wat.d[kv.AccountsDomain], storage: wat.d[kv.StorageDomain], cache: map[string]historyValue{}, cacheCap: max(1<<14, historyValueCacheTotal/workers)}
+		conv := commitmentconvert.NewLegacyConverter(vals, keysV2, false)
+		var cur, nextVersion, childCur, childNext, scratch historyVersion
+		var beforeChildren, afterChildren []legacyChild
+		var key, rootKey []byte
+		sink := &convertedSink{ctx: gctx, out: out, res: getConvertedBatch()}
+		emit := func(k []byte, txNum uint64, v []byte, kind commitmentconvert.LegacyKind) error {
+			key = binary.BigEndian.AppendUint64(appendEscapedKey(key[:0], k), txNum)
+			return sink.emit(key, v, kind)
+		}
+		convert := func(legacyKey, value []byte, asOf uint64, dst *historyVersion) error {
+			dst.reset()
+			vals.asOf = asOf
+			if convErr := conv.Convert(legacyKey, value, nil, dst.add); convErr != nil {
+				return fmt.Errorf("legacy %x as of txNum %d: %w", legacyKey, asOf, convErr)
 			}
-			convert := func(legacyKey, value []byte, asOf uint64, dst *historyVersion) error {
-				dst.reset()
-				vals.asOf = asOf
-				if convErr := conv.Convert(legacyKey, value, nil, dst.add); convErr != nil {
-					return fmt.Errorf("legacy %x as of txNum %d: %w", legacyKey, asOf, convErr)
-				}
-				if parseErr := dst.parseAccounts(value); parseErr != nil {
-					return fmt.Errorf("legacy %x as of txNum %d: accounts: %w", legacyKey, asOf, parseErr)
-				}
-				return nil
+			if parseErr := dst.parseAccounts(value); parseErr != nil {
+				return fmt.Errorf("legacy %x as of txNum %d: accounts: %w", legacyKey, asOf, parseErr)
 			}
-			branchRootAsOf := func(addrHash [32]byte, txNum uint64) ([]byte, error) {
-				path := make([]byte, 64)
-				nibbles.Expand(addrHash[:], path)
-				legacyKey := encodeLegacyPrefix(path, keysV2)
-				value, err := legacyCommitmentAsOf(wdt, legacyKey, txNum)
-				if err != nil {
-					return nil, err
-				}
-				if err := convert(legacyKey, value, leavesAsOf(txNum), &scratch); err != nil {
-					return nil, err
-				}
-				root := scratch.valueOf(rootKey)
-				if len(root) == 0 {
-					return nil, fmt.Errorf("account %x has a storage branch before txNum %d but legacy %x holds none", addrHash, txNum, legacyKey)
-				}
-				return root, nil
+			return nil
+		}
+		branchRootAsOf := func(addrHash [32]byte, txNum uint64) ([]byte, error) {
+			path := make([]byte, 64)
+			nibbles.Expand(addrHash[:], path)
+			legacyKey := encodeLegacyPrefix(path, keysV2)
+			value, err := legacyCommitmentAsOf(wdt, legacyKey, txNum, expand)
+			if err != nil {
+				return nil, err
 			}
-			var reachTxNum uint64
-			reach := &legacyReach{keysV2: keysV2, read: func(key []byte) ([]byte, error) {
-				return legacyCommitmentAsOf(wdt, key, reachTxNum)
-			}}
-			reachableAsOf := func(legacyKey, value []byte, txNum uint64) (bool, error) {
-				reachTxNum, reach.chain = txNum, reach.chain[:0]
-				return reach.reachable(legacyKey, value)
+			if err := convert(legacyKey, value, leavesAsOf(txNum), &scratch); err != nil {
+				return nil, err
 			}
-			emitBoundary := func(txNum uint64, cur, next *historyVersion) error {
-				for _, e := range cur.ents {
-					if e.kind == v3.LegacySynthesized {
-						continue
-					}
-					k, v := cur.key(e), cur.value(e)
-					if e.kind == v3.LegacyDirect && next.hasValue(k, v) {
-						continue
-					}
-					if err := emit(k, txNum, v, e.kind); err != nil {
-						return err
-					}
-				}
-				for _, a := range cur.accounts {
-					rootKey = v3.StorageNodeKey(a.addrHash, nil, rootKey[:0])
-					after, inNext := next.account(a.addrHash)
-					var before []byte
-					switch a.class {
-					case storageSingleton, storageExtension:
-						before = cur.valueOf(rootKey)
-						if inNext && after.class != storageNone && after.class != storageBranch && bytes.Equal(before, next.valueOf(rootKey)) {
-							continue
-						}
-					case storageBranch:
-						if inNext && after.class == storageBranch {
-							continue
-						}
-						var err error
-						if before, err = branchRootAsOf(a.addrHash, txNum); err != nil {
-							return err
-						}
-					default:
-						continue
-					}
-					if err := emit(rootKey, txNum, before, v3.LegacySynthesized); err != nil {
-						return err
-					}
-				}
-				for _, a := range next.accounts {
-					if a.class == storageNone {
-						continue
-					}
-					if b, inCur := cur.account(a.addrHash); inCur && b.class != storageNone {
-						continue
-					}
-					rootKey = v3.StorageNodeKey(a.addrHash, nil, rootKey[:0])
-					if err := emit(rootKey, txNum, nil, v3.LegacySynthesized); err != nil {
-						return err
-					}
-				}
-				return nil
+			root := scratch.valueOf(rootKey)
+			if len(root) == 0 {
+				return nil, fmt.Errorf("account %x has a storage branch before txNum %d but legacy %x holds none", addrHash, txNum, legacyKey)
 			}
-			var childChanged func(childKey []byte, txNum uint64, persists bool) error
-			childChanged = func(childKey []byte, txNum uint64, persists bool) error {
-				found, written, err := wdt.ht.iit.seekInFiles(childKey, txNum)
-				if err != nil {
+			return root, nil
+		}
+		var reachTxNum uint64
+		reach := &legacyReach{keysV2: keysV2, read: func(key []byte) ([]byte, error) {
+			if v, ok := shapes.asOf(key, reachTxNum); ok {
+				return v, nil
+			}
+			return legacyCommitmentAsOf(wdt, key, reachTxNum, expand)
+		}}
+		reachableAsOf := func(legacyKey, value []byte, txNum uint64) (bool, error) {
+			reachTxNum, reach.chain = txNum, reach.chain[:0]
+			return reach.reachable(legacyKey, value)
+		}
+		emitBoundary := func(txNum uint64, cur, next *historyVersion) error {
+			for _, e := range cur.ents {
+				if e.kind == commitmentconvert.LegacySynthesized {
+					continue
+				}
+				k, v := cur.key(e), cur.value(e)
+				if e.kind == commitmentconvert.LegacyDirect && next.hasValue(k, v) {
+					continue
+				}
+				if err := emit(k, txNum, v, e.kind); err != nil {
 					return err
 				}
-				if found && written == txNum {
-					return nil
+			}
+			for _, a := range cur.accounts {
+				rootKey = v3.StorageNodeKey(a.addrHash, nil, rootKey[:0])
+				after, inNext := next.account(a.addrHash)
+				var before []byte
+				switch a.class {
+				case storageSingleton, storageExtension:
+					before = cur.valueOf(rootKey)
+					if inNext && after.class != storageNone && after.class != storageBranch && bytes.Equal(before, next.valueOf(rootKey)) {
+						continue
+					}
+				case storageBranch:
+					if inNext && after.class == storageBranch {
+						continue
+					}
+					var err error
+					if before, err = branchRootAsOf(a.addrHash, txNum); err != nil {
+						return err
+					}
+				default:
+					continue
 				}
-				value, err := legacyCommitmentAsOf(wdt, childKey, txNum)
-				if err != nil {
+				if err := emit(rootKey, txNum, before, commitmentconvert.LegacySynthesized); err != nil {
 					return err
 				}
-				if len(value) < 4 || binary.BigEndian.Uint16(value[2:4]) == 0 {
-					return fmt.Errorf("legacy %x is referenced at txNum %d but holds no record", childKey, txNum)
+			}
+			for _, a := range next.accounts {
+				if a.class == storageNone {
+					continue
 				}
-				if convErr := convert(childKey, value, leavesAsOf(txNum), &childCur); convErr != nil {
+				if b, inCur := cur.account(a.addrHash); inCur && b.class != storageNone {
+					continue
+				}
+				rootKey = v3.StorageNodeKey(a.addrHash, nil, rootKey[:0])
+				if err := emit(rootKey, txNum, nil, commitmentconvert.LegacySynthesized); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		var childChanged func(childKey []byte, txNum uint64, persists bool) error
+		childChanged = func(childKey []byte, txNum uint64, persists bool) error {
+			found, written, err := wdt.ht.iit.seekInFiles(childKey, txNum)
+			if err != nil {
+				return err
+			}
+			if found && written.txNum == txNum {
+				return nil
+			}
+			value, err := legacyCommitmentAsOf(wdt, childKey, txNum, expand)
+			if err != nil {
+				return err
+			}
+			if branch.BranchData(value).ChildCount() == 0 {
+				return fmt.Errorf("legacy %x is referenced at txNum %d but holds no record", childKey, txNum)
+			}
+			if convErr := convert(childKey, value, leavesAsOf(txNum), &childCur); convErr != nil {
+				return convErr
+			}
+			childNext.reset()
+			if persists {
+				if convErr := convert(childKey, value, txNum+1, &childNext); convErr != nil {
 					return convErr
 				}
-				childNext.reset()
-				if persists {
-					if convErr := convert(childKey, value, txNum+1, &childNext); convErr != nil {
-						return convErr
-					}
-				}
-				if err = emitBoundary(txNum, &childCur, &childNext); err != nil || persists {
+			}
+			if err = emitBoundary(txNum, &childCur, &childNext); err != nil || persists {
+				return err
+			}
+			prefix, err := decodeLegacyPrefix(childKey, keysV2)
+			if err != nil {
+				return err
+			}
+			removed, err := appendLegacyChildren(nil, prefix, value)
+			if err != nil {
+				return fmt.Errorf("children of removed %x at txNum %d: %w", childKey, txNum, err)
+			}
+			for _, c := range removed {
+				if err := childChanged(encodeLegacyPrefix(c.path, keysV2), txNum, false); err != nil {
 					return err
 				}
-				prefix, err := decodeLegacyPrefix(childKey, keysV2)
-				if err != nil {
+			}
+			return nil
+		}
+		childrenChanged := func(prefix, before, after []byte, txNum uint64) error {
+			var err error
+			if beforeChildren, err = appendLegacyChildren(beforeChildren[:0], prefix, before); err != nil {
+				return fmt.Errorf("children of %x before txNum %d: %w", prefix, txNum, err)
+			}
+			if afterChildren, err = appendLegacyChildren(afterChildren[:0], prefix, after); err != nil {
+				return fmt.Errorf("children of %x after txNum %d: %w", prefix, txNum, err)
+			}
+			for _, b := range beforeChildren {
+				j := slices.IndexFunc(afterChildren, func(a legacyChild) bool { return bytes.Equal(a.path, b.path) })
+				if j >= 0 && afterChildren[j].hash == b.hash {
+					continue
+				}
+				if err := childChanged(encodeLegacyPrefix(b.path, keysV2), txNum, j >= 0); err != nil {
 					return err
 				}
-				removed, err := appendLegacyChildren(nil, prefix, value)
-				if err != nil {
-					return fmt.Errorf("children of removed %x at txNum %d: %w", childKey, txNum, err)
-				}
-				for _, c := range removed {
-					if err := childChanged(encodeLegacyPrefix(c.path, keysV2), txNum, false); err != nil {
-						return err
-					}
-				}
-				return nil
 			}
-			childrenChanged := func(prefix, before, after []byte, txNum uint64) error {
-				var err error
-				if beforeChildren, err = appendLegacyChildren(beforeChildren[:0], prefix, before); err != nil {
-					return fmt.Errorf("children of %x before txNum %d: %w", prefix, txNum, err)
+			for _, a := range afterChildren {
+				if slices.ContainsFunc(beforeChildren, func(b legacyChild) bool { return bytes.Equal(a.path, b.path) }) {
+					continue
 				}
-				if afterChildren, err = appendLegacyChildren(afterChildren[:0], prefix, after); err != nil {
-					return fmt.Errorf("children of %x after txNum %d: %w", prefix, txNum, err)
+				if err := childChanged(encodeLegacyPrefix(a.path, keysV2), txNum, true); err != nil {
+					return err
 				}
-				for _, b := range beforeChildren {
-					j := slices.IndexFunc(afterChildren, func(a legacyChild) bool { return bytes.Equal(a.path, b.path) })
-					if j >= 0 && afterChildren[j].hash == b.hash {
-						continue
-					}
-					if err := childChanged(encodeLegacyPrefix(b.path, keysV2), txNum, j >= 0); err != nil {
-						return err
-					}
-				}
-				for _, a := range afterChildren {
-					if slices.ContainsFunc(beforeChildren, func(b legacyChild) bool { return bytes.Equal(a.path, b.path) }) {
-						continue
-					}
-					if err := childChanged(encodeLegacyPrefix(a.path, keysV2), txNum, true); err != nil {
-						return err
-					}
-				}
-				return nil
 			}
-			for batch := range in {
-				res = convertedBatchPool.Get().(*convertedBatch)
-				res.buf, res.ents = res.buf[:0], res.ents[:0]
-				for c, span := range batch.spans {
-					legacyKey := batch.buf[batch.keys[c][0]:batch.keys[c][1]]
-					txNums := batch.txNums[span[0]:span[1]]
-					value := func(i int) []byte { return batch.buf[batch.vals[span[0]+i][0]:batch.vals[span[0]+i][1]] }
-					after := func(i int) ([]byte, error) {
-						if i+1 < len(txNums) {
-							return value(i + 1), nil
-						}
-						return legacyCommitmentAsOf(wdt, legacyKey, toTxNum)
+			return nil
+		}
+		for batch := range in {
+			for c, span := range batch.spans {
+				legacyKey := batch.buf[batch.keys[c][0]:batch.keys[c][1]]
+				txNums := batch.txNums[span[0]:span[1]]
+				value := func(i int) []byte { return batch.buf[batch.vals[span[0]+i][0]:batch.vals[span[0]+i][1]] }
+				after := func(i int) ([]byte, error) {
+					if i+1 < len(txNums) {
+						return value(i + 1), nil
 					}
-					chains.Add(1)
-					versions.Add(uint64(len(txNums)))
-					if commitment.IsCommitmentStateKey(legacyKey) {
-						for i, txNum := range txNums {
-							before, err := convertStateOrEmpty(value(i))
-							if err != nil {
-								return fmt.Errorf("state before txNum %d: %w", txNum, err)
-							}
-							if emitErr := emit(commitment.KeyCommitmentV3State, txNum, before, v3.LegacyDirect); emitErr != nil {
-								return emitErr
-							}
-							next, err := after(i)
-							if err != nil {
-								return err
-							}
-							afterState, err := convertStateOrEmpty(next)
-							if err != nil {
-								return fmt.Errorf("state after txNum %d: %w", txNum, err)
-							}
-							if stateRootsDiffer(before, afterState) {
-								if err := childChanged(rootLegacyKey, txNum, true); err != nil {
-									return err
-								}
-							}
-						}
-						continue
-					}
-					prefix, err := decodeLegacyPrefix(legacyKey, keysV2)
-					if err != nil {
-						return err
-					}
+					return legacyCommitmentAsOf(wdt, legacyKey, txNums[i]+1, expand)
+				}
+				versions.Add(uint64(len(txNums)))
+				if commitment.IsCommitmentStateKey(legacyKey) {
 					for i, txNum := range txNums {
+						before, err := convertStateOrEmpty(value(i))
+						if err != nil {
+							return fmt.Errorf("state before txNum %d: %w", txNum, err)
+						}
+						if emitErr := emit(commitment.KeyCommitmentV3State, txNum, before, commitmentconvert.LegacyDirect); emitErr != nil {
+							return emitErr
+						}
 						next, err := after(i)
 						if err != nil {
 							return err
 						}
-						before := value(i)
-						live, err := reachableAsOf(legacyKey, before, txNum)
+						afterState, err := convertStateOrEmpty(next)
+						if err != nil {
+							return fmt.Errorf("state after txNum %d: %w", txNum, err)
+						}
+						rootKey, beforeExt, err := conv.RootExtensionRecord(value(i))
 						if err != nil {
 							return err
 						}
-						if !live {
-							before = nil
-						}
-						if err := convert(legacyKey, before, leavesAsOf(txNum), &cur); err != nil {
+						beforeExt = bytes.Clone(beforeExt)
+						_, afterExt, err := conv.RootExtensionRecord(next)
+						if err != nil {
 							return err
 						}
-						if err := convert(legacyKey, next, txNum+1, &nextVersion); err != nil {
-							return err
+						if !bytes.Equal(beforeExt, afterExt) {
+							kind := commitmentconvert.LegacySynthesized
+							if len(beforeExt) == 0 {
+								kind = commitmentconvert.LegacyTombstone
+							}
+							if emitErr := emit(rootKey, txNum, beforeExt, kind); emitErr != nil {
+								return emitErr
+							}
 						}
-						if err := emitBoundary(txNum, &cur, &nextVersion); err != nil {
-							return err
-						}
-						if err := childrenChanged(prefix, before, next, txNum); err != nil {
-							return err
+						if len(beforeExt) == 0 && len(afterExt) == 0 && stateRootsDiffer(before, afterState) {
+							if err := childChanged(rootLegacyKey, txNum, true); err != nil {
+								return err
+							}
 						}
 					}
+					continue
 				}
-				historyChainBatchPool.Put(batch)
-				select {
-				case out <- res:
-				case <-gctx.Done():
-					return gctx.Err()
+				prefix, err := decodeLegacyPrefix(legacyKey, keysV2)
+				if err != nil {
+					return err
+				}
+				for i, txNum := range txNums {
+					next, err := after(i)
+					if err != nil {
+						return err
+					}
+					before := value(i)
+					live, err := reachableAsOf(legacyKey, before, txNum)
+					if err != nil {
+						return err
+					}
+					if !live {
+						before = nil
+					}
+					if err := convert(legacyKey, before, leavesAsOf(txNum), &cur); err != nil {
+						return err
+					}
+					if err := convert(legacyKey, next, txNum+1, &nextVersion); err != nil {
+						return err
+					}
+					if err := emitBoundary(txNum, &cur, &nextVersion); err != nil {
+						return err
+					}
+					if err := childrenChanged(prefix, before, next, txNum); err != nil {
+						return err
+					}
 				}
 			}
-			return nil
-		})
-	}
-	g.Go(func() error {
-		converting.Wait()
-		close(out)
+			inFlight.Release(batch.weight)
+			historyChainBatchPool.Put(batch)
+			if err := sink.send(); err != nil {
+				return err
+			}
+		}
 		return nil
-	})
+	}, func() { close(out); close(collectDone) })
 	collectConverted(g, out, collectors)
 	if err := g.Wait(); err != nil {
-		return r, err
+		return err
 	}
 	collected := time.Now()
 
-	vPath := filepath.Join(stage.history, filepath.Base(h.vNewFilePath(r.fromStep, r.toStep)))
-	viPath := filepath.Join(stage.accessor, filepath.Base(h.vAccessorNewFilePath(r.fromStep, r.toStep)))
-	efPath := filepath.Join(stage.idx, filepath.Base(ii.efNewFilePath(r.fromStep, r.toStep)))
-	efiPath := filepath.Join(stage.accessor, filepath.Base(ii.efAccessorNewFilePath(r.fromStep, r.toStep)))
+	outputs := commitmentHistoryV3Outputs(h, stage, r)
+	vPath, viPath, efPath, efiPath := outputs[0], outputs[1], outputs[2], outputs[3]
 	vComp, compErr := seg.NewCompressor(ctx, "commitment_convert_v3 .v", vPath, h.dirs.Tmp, h.CompressorCfg, log.LvlTrace, logger)
 	if compErr != nil {
-		return r, compErr
+		return compErr
 	}
 	defer vComp.Close()
 	efComp, compErr := seg.NewCompressor(ctx, "commitment_convert_v3 .ef", efPath, h.dirs.Tmp, ii.CompressorCfg, log.LvlTrace, logger)
 	if compErr != nil {
-		return r, compErr
+		return compErr
 	}
 	defer efComp.Close()
 	vWriter := h.dataWriter(ctx, vComp)
 	efWriter := ii.dataWriter(efComp, false)
 
 	var (
-		groupKey, histKey, efBytes []byte
-		curKey, nextKey            []byte
-		group                      []v3.LegacyEntry
-		groupVals                  []byte
-		keyTxNums                  []uint64
-		builder                    multiencseq.SequenceBuilder
-		records, keys              uint64
+		histKey, efBytes []byte
+		curKey, nextKey  []byte
+		keyTxNums        []uint64
+		builder          multiencseq.SequenceBuilder
+		records, keys    uint64
 	)
 	finishKey := func() error {
 		if len(keyTxNums) == 0 {
@@ -874,10 +1139,7 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 		_, err := efWriter.Write(efBytes)
 		return err
 	}
-	flush := func() error {
-		if len(group) == 0 {
-			return nil
-		}
+	loadErr := mergeLoadGroups(ctx, "commitment_convert_v3_history", collectors, func(groupKey []byte, group []commitmentconvert.LegacyEntry) error {
 		value, err := resolveLegacyHistory(groupKey, group)
 		if err != nil {
 			return err
@@ -896,33 +1158,18 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 		records++
 		histKey = historyKey(txNum, curKey, histKey)
 		return vWriter.Add(histKey, value)
-	}
-	loadErr := etl.MergeLoad("commitment_convert_v3_history", collectors, func(k, v []byte) error {
-		if len(group) == 0 || !bytes.Equal(k, groupKey) {
-			if err := flush(); err != nil {
-				return err
-			}
-			groupKey, groupVals, group = append(groupKey[:0], k...), groupVals[:0], group[:0]
-		}
-		start := len(groupVals)
-		groupVals = append(groupVals, v[1:]...)
-		group = append(group, v3.LegacyEntry{Kind: v3.LegacyKind(v[0]), Value: groupVals[start:]})
-		return nil
-	}, etl.TransformArgs{Quit: ctx.Done()})
-	if loadErr == nil {
-		loadErr = flush()
-	}
+	})
 	if loadErr == nil {
 		loadErr = finishKey()
 	}
 	if loadErr != nil {
-		return r, fmt.Errorf("resolve: %w", loadErr)
+		return fmt.Errorf("resolve: %w", loadErr)
 	}
 	if err := vWriter.Compress(); err != nil {
-		return r, err
+		return err
 	}
 	if err := efWriter.Compress(); err != nil {
-		return r, err
+		return err
 	}
 	vComp.Close()
 	efComp.Close()
@@ -931,19 +1178,19 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 	ps := background.NewProgressSet()
 	efDecomp, err := seg.NewDecompressor(efPath)
 	if err != nil {
-		return r, err
+		return err
 	}
 	defer efDecomp.Close()
 	vDecomp, err := seg.NewDecompressor(vPath)
 	if err != nil {
-		return r, err
+		return err
 	}
 	defer vDecomp.Close()
 	if err := ii.buildMapAccessorAt(ctx, efiPath, efDecomp, ps); err != nil {
-		return r, err
+		return err
 	}
 	if err := h.buildVI(ctx, viPath, vDecomp, efDecomp, fromTxNum, ps); err != nil {
-		return r, err
+		return err
 	}
 
 	legacySize := vFile.src.decompressor.Size() + efFile.src.decompressor.Size()
@@ -956,27 +1203,16 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 		elapsed.Round(time.Millisecond), formatRate(versions.Load(), elapsed),
 		collected.Sub(fileStart).Round(time.Millisecond), written.Sub(collected).Round(time.Millisecond), time.Since(written).Round(time.Millisecond),
 		fileIdx, fileTotal))
-	return r, nil
+	return nil
 }
 
 func convertHistoryPhase3(dirs datadir.Dirs, backupRoot string, ranges []commitmentHistoryRange) (int, error) {
 	moved := 0
 	for _, pair := range [][2]string{{dirs.SnapHistory, "history"}, {dirs.SnapIdx, "idx"}, {dirs.SnapAccessors, "accessor"}} {
-		dst := filepath.Join(backupRoot, pair[1])
-		if err := os.MkdirAll(dst, 0o755); err != nil {
+		n, err := convertPhase3(pair[0], filepath.Join(backupRoot, pair[1]), ranges)
+		moved += n
+		if err != nil {
 			return moved, err
-		}
-		for _, r := range ranges {
-			matches, err := filepath.Glob(filepath.Join(pair[0], fmt.Sprintf("*-commitment.%d-%d.*", r.fromStep, r.toStep)))
-			if err != nil {
-				return moved, err
-			}
-			for _, src := range matches {
-				if err := os.Rename(src, filepath.Join(dst, filepath.Base(src))); err != nil {
-					return moved, err
-				}
-				moved++
-			}
 		}
 	}
 	return moved, nil
@@ -997,30 +1233,20 @@ func convertHistoryPhase4(dirs datadir.Dirs, stage commitmentV3HistoryStage) (in
 	return moved, nil
 }
 
-func verifyCommitmentV3History(ctx context.Context, a *Aggregator, ranges []commitmentHistoryRange, logger log.Logger) error {
-	started := time.Now()
+func commitmentV3HistorySamples(a *Aggregator) ([]uint64, error) {
 	at := a.BeginFilesRo()
+	defer at.Close()
 	iit := at.d[kv.CommitmentDomain].ht.iit
-	stepSize := at.StepSize()
 	var samples []uint64
-	for _, r := range ranges {
-		txNums, err := appendFileTxNums(nil, iit, uint64(r.fromStep)*stepSize, uint64(r.toStep)*stepSize, commitment.KeyCommitmentV3State)
+	for _, f := range iit.files {
+		txNums, err := appendFileTxNums(nil, iit, f.startTxNum, f.endTxNum, commitment.KeyCommitmentV3State)
 		if err != nil {
-			at.Close()
-			return err
+			return nil, err
 		}
 		if len(txNums) == 0 {
-			at.Close()
-			return fmt.Errorf("commitment history %d-%d has no state entries", r.fromStep, r.toStep)
+			return nil, fmt.Errorf("commitment history %s has no state entries", f.src.decompressor.FileName())
 		}
-		samples = append(samples, txNums[len(txNums)/2]+1, txNums[len(txNums)-1]+1)
+		samples = append(samples, txNums[0]+1)
 	}
-	at.Close()
-	for _, txNum := range samples {
-		if _, err := DebugCommitmentV3RootAsOf(ctx, a, txNum); err != nil {
-			return fmt.Errorf("as of txNum %d: %w", txNum, err)
-		}
-	}
-	logger.Info("[commitment_convert] v3 history verified", "files", len(ranges), "samples", len(samples), "took", time.Since(started).Round(time.Millisecond))
-	return nil
+	return samples, nil
 }

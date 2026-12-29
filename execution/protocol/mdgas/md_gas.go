@@ -67,7 +67,7 @@ type MdGasUsage struct {
 type TxnGasUsage struct {
 	BlockExecutionGasUsed uint64 // Execution contribution to block gas
 	BlockStateGasUsed     uint64 // State contribution to block gas
-	GasRefund             uint64 // Capped refund before applying the calldata floor
+	GasRefund             uint64 // Capped refund before applying the execution gas floor
 }
 
 // PlusIntrinsic folds intrinsic execution gas into the frame-usage report.
@@ -147,6 +147,15 @@ func (t MdGasType) String() string {
 	default:
 		panic(fmt.Errorf("unknown gas type: %d", t))
 	}
+}
+
+// ExceedsDeclaredGasCap checks the EIP-7825 cap on a transaction's declared gas
+// limit. Amsterdam raises the cap to allow for state gas.
+func ExceedsDeclaredGasCap(gasLimit uint64, isAmsterdam bool) bool {
+	if isAmsterdam {
+		return gasLimit > params.MaxTxnTotalGasLimit
+	}
+	return gasLimit > params.MaxTxnGasLimit
 }
 
 // SplitTxnGasLimit splits a transaction's gas limit into execution and state dimensions.

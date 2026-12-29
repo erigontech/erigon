@@ -8,7 +8,9 @@ before opening the datadir.
 
 ## Conversion and publication
 
-Run conversion against a source that is not being written:
+Stop the node before conversion. If the command reports an older database
+schema, start Erigon once to upgrade the datadir. Stop it again before you
+retry. Conversion, attach and import require the current domain key layout.
 
 ```sh
 integration commitment convert-pbt \
@@ -184,6 +186,24 @@ then run
 Export defaults to BLAKE3 and has no block flag. `export-preimages` uses the same pin for a
 preimage-only operation. Export does not require restoring every shadow domain;
 a lagging or frozen shadow is not the pin.
+
+## Verify a BLAKE3 export
+
+Use the block number from `pbt-snapshot.meta.json` and a datadir with the
+canonical header for that block. The header must still use the hex state root.
+The verifier checks the binary root, joins the preimages and rebuilds the hex
+root for comparison with that header.
+
+```sh
+erigon snapshots verify-pbt \
+  --datadir=<datadir> --block=<B> \
+  --snapshot=<export-dir>/pbt-snapshot.bin \
+  --preimages=<export-dir>/framed.bin --tmpdir=<scratch-dir>
+```
+
+The verifier sorts accounts and storage on disk. Allow room for temporary
+files on the scratch volume. Exit code 1 indicates an invalid artifact or
+a root mismatch. Exit code 2 indicates a usage, configuration or I/O error.
 
 ## Import (test-only)
 

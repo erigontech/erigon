@@ -18,7 +18,6 @@ package pbt
 
 import (
 	"bytes"
-	"context"
 	"runtime"
 	"sort"
 	"sync/atomic"
@@ -28,8 +27,16 @@ import (
 
 	"github.com/erigontech/erigon/common/race"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/eip8297"
 )
+
+func countHashes(t *testing.T) *atomic.Int64 {
+	t.Helper()
+	var calls atomic.Int64
+	prev := hashHook
+	hashHook = func([]byte) { calls.Add(1) }
+	t.Cleanup(func() { hashHook = prev })
+	return &calls
+}
 
 func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 	keyA := trieCodeKey(0, 0, 1)
@@ -40,10 +47,7 @@ func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 	require.NoError(t, err)
 
 	folded := make(map[string]int)
-	var hashCalls atomic.Int64
-	previousHashHook := hashHook
-	hashHook = func([]byte) { hashCalls.Add(1) }
-	t.Cleanup(func() { hashHook = previousHashHook })
+	hashCalls := countHashes(t)
 	trie := NewTrie(ctx)
 	trie.SetFoldHook(func(key []byte) { folded[string(bytes.Clone(key))]++ })
 	_, err = trie.Process([]Op{{Key: keyA, Value: testTrieValue(4)}, {Key: keyB, Value: testTrieValue(5)}})
@@ -57,12 +61,8 @@ func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 
 func TestTrieHashHookSeesParallelRows(t *testing.T) {
 	ctx := newTrieTestContext()
-	var hashCalls atomic.Int64
-	previousHashHook := hashHook
-	hashHook = func([]byte) { hashCalls.Add(1) }
-	t.Cleanup(func() { hashHook = previousHashHook })
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	hashCalls := countHashes(t)
+	trie := parallelTestTrie(ctx)
 	_, err := trie.ProcessParallel([]Op{
 		{Key: trieCodeKey(0, 0, 1), Value: testTrieValue(1)},
 		{Key: trieCodeKey(0x80, 0, 2), Value: testTrieValue(2)},
@@ -72,42 +72,29 @@ func TestTrieHashHookSeesParallelRows(t *testing.T) {
 }
 
 func TestTrieRowArenaReusesAllChunksAfterReset(t *testing.T) {
-	ops := make([]Op, 1000)
-	for i := range ops {
-		ops[i] = Op{Key: trieCodeKey(byte(i>>8), byte(i), byte(i)), Value: testTrieValue(byte(i))}
-	}
-	trie := NewTrie(newTrieTestContext())
-	chunks := 0
-	for range 10 {
-		trie.ResetContext(newTrieTestContext())
-		_, err := trie.Process(ops)
-		require.NoError(t, err)
-		if chunks == 0 {
-			chunks = len(trie.rowChunks)
-		}
-		if len(trie.rowChunks) != chunks {
-			t.Fatalf("row arena retained %d chunks", len(trie.rowChunks))
-		}
-	}
+	requireArenaReuse(t, func(trie *Trie) int { return len(trie.rowChunks) })
 }
 
 func TestTrieCellArenaReusesAllChunksAfterReset(t *testing.T) {
+	requireArenaReuse(t, func(trie *Trie) int { return len(trie.cellChunks) })
+}
+
+func requireArenaReuse(t *testing.T, chunks func(*Trie) int) {
+	t.Helper()
 	ops := make([]Op, 1000)
 	for i := range ops {
 		ops[i] = Op{Key: trieCodeKey(byte(i>>8), byte(i), byte(i)), Value: testTrieValue(byte(i))}
 	}
 	trie := NewTrie(newTrieTestContext())
-	chunks := 0
-	for range 10 {
+	var initial int
+	for i := range 10 {
 		trie.ResetContext(newTrieTestContext())
 		_, err := trie.Process(ops)
 		require.NoError(t, err)
-		if chunks == 0 {
-			chunks = len(trie.cellChunks)
+		if i == 0 {
+			initial = chunks(trie)
 		}
-		if len(trie.cellChunks) != chunks {
-			t.Fatalf("cell arena retained %d chunks", len(trie.cellChunks))
-		}
+		require.Equal(t, initial, chunks(trie))
 	}
 }
 
@@ -149,8 +136,7 @@ func TestTrieParallelSteadyStateAllocations(t *testing.T) {
 		ops = append(ops, Op{Key: trieCodeKey(byte(i*4), byte(i), byte(i+1)), Value: testTrieValue(byte(i))})
 	}
 	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	_, err := trie.ProcessParallel(ops, 2)
 	require.NoError(t, err)
 	allocs := testing.AllocsPerRun(10, func() {
@@ -168,19 +154,8 @@ func TestTrieParallelSteadyStateAllocations(t *testing.T) {
 }
 
 func TestTrieHashHookCountsBucketAndJoinRows(t *testing.T) {
-	address := bytes.Repeat([]byte{0x77}, 20)
-	ops := make([]Op, 0, 16)
-	stem := eip8297.TreeKeyStorage(address, storageSlot(64))[:33]
-	for slot := range 8 {
-		ops = append(ops,
-			Op{Key: storageKeyWithSuffix(stem, 0x20, byte(slot)), Value: testTrieValue(byte(slot))},
-			Op{Key: storageKeyWithSuffix(stem, 0x40, byte(slot)), Value: testTrieValue(byte(slot + 8))})
-	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	var hashCalls atomic.Int64
-	previousHashHook := hashHook
-	hashHook = func([]byte) { hashCalls.Add(1) }
-	t.Cleanup(func() { hashHook = previousHashHook })
+	ops := whaleOps()
+	hashCalls := countHashes(t)
 	trie := NewTrie(newTrieTestContext())
 	_, err := trie.ProcessParallelWithThreshold(ops, 2, 8)
 	require.NoError(t, err)
@@ -197,22 +172,17 @@ func TestTrieDirtyPathFoldUsesCachedInternalHashes(t *testing.T) {
 		ctx.refs[key] = cachedLeafRef{data: bytes.Clone(data), refs: ComputeLeafRefs([]byte(key), data)}
 	}
 
-	var hashCalls atomic.Int64
+	hashCalls := countHashes(t)
 	var foldedRows atomic.Int64
 	var foldedRowsWithRefs atomic.Int64
-	previousHashHook := hashHook
 	previousFoldRefHook := foldRefHook
-	hashHook = func([]byte) { hashCalls.Add(1) }
 	foldRefHook = func(hasRefs bool) {
 		foldedRows.Add(1)
 		if hasRefs {
 			foldedRowsWithRefs.Add(1)
 		}
 	}
-	t.Cleanup(func() {
-		hashHook = previousHashHook
-		foldRefHook = previousFoldRefHook
-	})
+	t.Cleanup(func() { foldRefHook = previousFoldRefHook })
 	_, err = trie.Process([]Op{{Key: ops[7].Key, Value: testTrieValue(0xf7)}})
 	require.NoError(t, err)
 	require.LessOrEqual(t, hashCalls.Load(), int64(6))

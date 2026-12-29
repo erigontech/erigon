@@ -57,10 +57,10 @@ func TestIsSlotCurrentSlotWithMaximumClockDisparityFollowsSpecWindow(t *testing.
 	}{
 		{"the slot itself, mid-slot", start.Add(6 * time.Second), testSlot, true},
 		{"the next slot, early in the slot", start.Add(time.Second), testSlot + 1, false},
-		{"the next slot, exactly one disparity before it starts", next.Add(-maximumClockDisparity), testSlot + 1, true},
-		{"the next slot, just more than one disparity before it starts", next.Add(-maximumClockDisparity - time.Millisecond), testSlot + 1, false},
-		{"the previous slot, exactly one disparity after it ends", start.Add(maximumClockDisparity), testSlot - 1, true},
-		{"the previous slot, just more than one disparity after it ends", start.Add(maximumClockDisparity + time.Millisecond), testSlot - 1, false},
+		{"the next slot, exactly one disparity before it starts", next.Add(-MaximumClockDisparity), testSlot + 1, true},
+		{"the next slot, just more than one disparity before it starts", next.Add(-MaximumClockDisparity - time.Millisecond), testSlot + 1, false},
+		{"the previous slot, exactly one disparity after it ends", start.Add(MaximumClockDisparity), testSlot - 1, true},
+		{"the previous slot, just more than one disparity after it ends", start.Add(MaximumClockDisparity + time.Millisecond), testSlot - 1, false},
 		{"two slots ahead", start.Add(11 * time.Second), testSlot + 2, false},
 		{"two slots behind", start.Add(100 * time.Millisecond), testSlot - 2, false},
 	} {
@@ -83,8 +83,8 @@ func TestIsSlotCurrentSlotWithMaximumClockDisparityRejectsSlotsThatAliasToNow(t 
 
 func TestIsSlotCurrentSlotWithMaximumClockDisparityAtGenesis(t *testing.T) {
 	genesis := testSlotStart(0)
-	require.True(t, clockAt(genesis.Add(-maximumClockDisparity)).IsSlotCurrentSlotWithMaximumClockDisparity(0))
-	require.False(t, clockAt(genesis.Add(-maximumClockDisparity-time.Millisecond)).IsSlotCurrentSlotWithMaximumClockDisparity(0))
+	require.True(t, clockAt(genesis.Add(-MaximumClockDisparity)).IsSlotCurrentSlotWithMaximumClockDisparity(0))
+	require.False(t, clockAt(genesis.Add(-MaximumClockDisparity-time.Millisecond)).IsSlotCurrentSlotWithMaximumClockDisparity(0))
 }
 
 func TestGetCurrentEpochUsesClockTime(t *testing.T) {

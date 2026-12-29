@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 
@@ -84,7 +85,7 @@ func BuildGenesisState(
 	elGenesisHash common.Hash,
 ) (*state.CachingBeaconState, []*bls.PrivateKey, error) {
 	if validatorCount == 0 {
-		return nil, nil, fmt.Errorf("validator count must be > 0")
+		return nil, nil, errors.New("validator count must be > 0")
 	}
 
 	// Derive BLS keys.
@@ -129,7 +130,7 @@ func BuildGenesisState(
 	beaconState.SetEth1DepositIndex(uint64(validatorCount))
 
 	// Collect pubkeys for sync committee initialization.
-	var allPubkeys []common.Bytes48
+	allPubkeys := make([]common.Bytes48, validatorCount)
 
 	// Add validators.
 	maxEffectiveBalance := cfg.MaxEffectiveBalance
@@ -160,13 +161,13 @@ func BuildGenesisState(
 		if err := beaconState.AddValidator(validator, maxEffectiveBalance); err != nil {
 			return nil, nil, fmt.Errorf("add validator: %w", err)
 		}
-		allPubkeys = append(allPubkeys, common.Bytes48(pubkeyBytes))
+		allPubkeys[i] = common.Bytes48(pubkeyBytes)
 	}
 
 	// Initialize sync committees (Altair+). Fill with validator pubkeys
 	// cycling through the set to reach SyncCommitteeSize.
 	version := cfg.GetCurrentStateVersion(0)
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		committeeSize := int(cfg.SyncCommitteeSize)
 		committeePubkeys := make([]common.Bytes48, committeeSize)
 		for i := range committeeSize {
@@ -192,7 +193,8 @@ func BuildGenesisState(
 			return nil, nil, fmt.Errorf("set next sync committee: %w", err)
 		}
 
-		// Initialize epoch participation flags and inactivity scores.
+	}
+	if version >= clparams.AltairVersion {
 		beaconState.SetPreviousEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetCurrentEpochParticipationFlags(make(cltypes.ParticipationFlagsList, validatorCount))
 		beaconState.SetInactivityScores(make([]uint64, validatorCount))
@@ -200,6 +202,7 @@ func BuildGenesisState(
 
 	// Compute genesis validators root.
 	var validatorsRoot [32]byte
+	beaconState.Validators().SetProgressiveHashing(version >= clparams.GloasVersion)
 	if version >= clparams.GloasVersion {
 		validatorsRoot, err = beaconState.Validators().HashSSZProgressive()
 	} else {
@@ -208,7 +211,6 @@ func BuildGenesisState(
 	if err != nil {
 		return nil, nil, fmt.Errorf("hash validators: %w", err)
 	}
-	beaconState.Validators().SetProgressiveHashing(version >= clparams.GloasVersion)
 	beaconState.SetGenesisValidatorsRoot(common.Hash(validatorsRoot))
 
 	// Initialize RANDAO mixes with the genesis validators root.
@@ -227,7 +229,7 @@ func BuildGenesisState(
 		}
 		genesisBid = &cltypes.ExecutionPayloadBid{
 			ParentBlockHash:       elGenesisHash,
-			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48),
+			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobCommitmentsForConfig(cfg), 48),
 			ExecutionRequestsRoot: emptyRequestsRoot,
 		}
 		beaconState.SetLatestExecutionPayloadBid(genesisBid)
@@ -251,7 +253,7 @@ func BuildGenesisState(
 			genesisBody.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 		}
 	}
-	if version >= clparams.AltairVersion {
+	if version.HasSyncCommittee() {
 		genesisBody.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
 	}
 	bodyRoot, err := genesisBody.HashSSZ()

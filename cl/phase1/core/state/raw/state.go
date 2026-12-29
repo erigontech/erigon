@@ -18,6 +18,7 @@ package raw
 
 import (
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,37 @@ const (
 	// slot offset in the state = genesis time + genesis validators root
 	SlotOffsetSSZ = 8 + length.Hash
 )
+
+type GenesisValidatorsRootMismatchError struct {
+	Expected common.Hash
+	Actual   common.Hash
+	Endpoint string
+}
+
+func (e *GenesisValidatorsRootMismatchError) Error() string {
+	if e.Endpoint != "" {
+		return fmt.Sprintf("caplin genesis validators root mismatch: endpoint %s serves a state of another network: expected %s, got %s", e.Endpoint, e.Expected, e.Actual)
+	}
+	return fmt.Sprintf("caplin genesis validators root mismatch: expected %s, got %s; state is from a different network; check --chain, --datadir or the custom genesis first; remove <datadir>/caplin and resync only if they are correct", e.Expected, e.Actual)
+}
+
+func GenesisValidatorsRootFromSSZ(encoded []byte) (common.Hash, error) {
+	if len(encoded) < SlotOffsetSSZ {
+		return common.Hash{}, fmt.Errorf("beacon state is too short: %d bytes, need %d for the genesis validators root", len(encoded), SlotOffsetSSZ)
+	}
+	return common.BytesToHash(encoded[8:SlotOffsetSSZ]), nil
+}
+
+func ValidateGenesisValidatorsRootSSZ(expected common.Hash, encoded []byte, endpoint string) error {
+	actual, err := GenesisValidatorsRootFromSSZ(encoded)
+	if err != nil {
+		return err
+	}
+	if expected == actual {
+		return nil
+	}
+	return &GenesisValidatorsRootMismatchError{Expected: expected, Actual: actual, Endpoint: endpoint}
+}
 
 type BeaconState struct {
 	// State fields
@@ -103,14 +135,19 @@ type BeaconState struct {
 	payloadExpectedWithdrawals   *solid.ListSSZ[*cltypes.Withdrawal]               // List[Withdrawal, MAX_WITHDRAWALS_PER_PAYLOAD]
 	ptcWindow                    *solid.VectorSSZ[solid.Uint64VectorSSZ]           // Vector[Vector[uint64, PTC_SIZE], (2 + MIN_SEED_LOOKAHEAD) * SLOTS_PER_EPOCH]
 
+	// Heze
+	validatorPQRegistrations *solid.ListSSZ[*solid.ValidatorPQRegistration] // ProgressiveList[ValidatorPQRegistration]
+	builderPQRegistrations   *solid.ListSSZ[*solid.BuilderPQRegistration]   // ProgressiveList[BuilderPQRegistration]
+
 	//  leaves for computing hashes
 	leaves        []byte          // Pre-computed leaves.
 	touchedLeaves []atomic.Uint32 // Maps each leaf to whether they were touched or not.
 
 	// cl version
-	version      clparams.StateVersion // State version
-	beaconConfig *clparams.BeaconChainConfig
-	events       Events
+	version        clparams.StateVersion // State version
+	targetBalances targetBalanceCache
+	beaconConfig   *clparams.BeaconChainConfig
+	events         Events
 
 	mu sync.RWMutex
 }
@@ -153,16 +190,22 @@ func New(cfg *clparams.BeaconChainConfig) *BeaconState {
 		latestBlockHash:              common.Hash{},
 		payloadExpectedWithdrawals:   solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), new(cltypes.Withdrawal).EncodingSizeSSZ()),
 		ptcWindow:                    solid.NewUint64VectorOfVectors(int((2+cfg.MinSeedLookahead)*cfg.SlotsPerEpoch), int(cfg.PtcSize)),
+		// heze
+		validatorPQRegistrations: solid.NewValidatorPQRegistrationList(cfg.ValidatorRegistryLimit),
+		builderPQRegistrations:   solid.NewBuilderPQRegistrationList(cfg.BuilderRegistryLimit),
 	}
 	state.init()
 	return state
 }
 
 func (b *BeaconState) SetValidatorSet(validatorSet *solid.ValidatorSet) {
+	validatorSet.SetProgressiveHashing(b.version >= clparams.GloasVersion)
 	b.validators = validatorSet
+	b.invalidateTargetBalances()
 }
 
 func (b *BeaconState) init() {
+	clear(b.leaves)
 	b.touchedLeaves = make([]atomic.Uint32, StateLeafSizeLatest)
 }
 
@@ -197,8 +240,10 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 
 	if b.version >= clparams.AltairVersion {
 		obj["inactivity_scores"] = b.inactivityScores
-		obj["current_sync_committee"] = b.currentSyncCommittee
-		obj["next_sync_committee"] = b.nextSyncCommittee
+		if b.version.HasSyncCommittee() {
+			obj["current_sync_committee"] = b.currentSyncCommittee
+			obj["next_sync_committee"] = b.nextSyncCommittee
+		}
 	}
 	if b.version >= clparams.BellatrixVersion {
 		obj["latest_execution_payload_header"] = b.latestExecutionPayloadHeader
@@ -227,17 +272,19 @@ func (b *BeaconState) MarshalJSON() ([]byte, error) {
 		obj["latest_execution_payload_bid"] = b.latestExecutionPayloadBid
 		obj["builders"] = b.builders
 		obj["next_withdrawal_builder_index"] = strconv.FormatInt(int64(b.nextWithdrawalBuilderIndex), 10)
-		// Serialize as raw bytes so Go's JSON encoder emits base64
-		// (the standard Go encoding for []byte), matching what assertoor and
-		// other Go-based Eth2 tooling expect for Bitvector fields.
-		epaBuf := make([]byte, b.executionPayloadAvailability.EncodingSizeSSZ())
-		epaBuf, _ = b.executionPayloadAvailability.EncodeSSZ(epaBuf)
-		obj["execution_payload_availability"] = epaBuf
+		obj["execution_payload_availability"] = b.executionPayloadAvailability
 		obj["builder_pending_payments"] = b.builderPendingPayments
 		obj["builder_pending_withdrawals"] = b.builderPendingWithdrawals
 		obj["latest_block_hash"] = b.latestBlockHash
 		obj["payload_expected_withdrawals"] = b.payloadExpectedWithdrawals
 		obj["ptc_window"] = b.ptcWindow
+	}
+	if b.version.IsHezeLineage() {
+		for _, removed := range []string{"eth1_data", "eth1_data_votes", "eth1_deposit_index", "deposit_requests_start_index"} {
+			delete(obj, removed)
+		}
+		obj["validator_pq_registrations"] = b.validatorPQRegistrations
+		obj["builder_pq_registrations"] = b.builderPQRegistrations
 	}
 	return json.Marshal(obj)
 }
@@ -259,17 +306,16 @@ func (b *BeaconState) HistoricalRootsLength() uint64 {
 	return uint64(b.historicalRoots.Length())
 }
 
-// Dangerous
-func (b *BeaconState) RawInactivityScores() []byte {
-	return b.inactivityScores.Bytes()
+// RawInactivityScores appends the SSZ encoding of the inactivity scores to dst.
+func (b *BeaconState) RawInactivityScores(dst []byte) []byte {
+	out, _ := b.inactivityScores.EncodeSSZ(dst)
+	return out
 }
 
-func (b *BeaconState) RawBalances() []byte {
-	return b.balances.Bytes()
-}
-
-func (b *BeaconState) RawValidatorSet() []byte {
-	return b.validators.Bytes()
+// RawBalances appends the SSZ encoding of the balances to dst.
+func (b *BeaconState) RawBalances(dst []byte) []byte {
+	out, _ := b.balances.EncodeSSZ(dst)
+	return out
 }
 
 func (b *BeaconState) RawPreviousEpochParticipation() []byte {

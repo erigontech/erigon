@@ -25,14 +25,19 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/commitment"
 	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
 func pbinSimulationCall(n uint64) SimulatedBlock {
@@ -51,7 +56,7 @@ func TestPBinBinOnlySimulation(t *testing.T) {
 	for _, history := range []bool{true, false} {
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, history) }))
 		api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1)))
+		result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: blocks}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1))))
 		require.NoError(t, err)
 		require.Len(t, result, len(blocks))
 		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
@@ -62,6 +67,62 @@ func TestPBinBinOnlySimulation(t *testing.T) {
 		}))
 	}
 	assertPBinEngineIdentity(t, m.DB, kv.CommitmentDomain)
+}
+
+type pbinReplayTx struct {
+	kv.TemporalTx
+	t *testing.T
+}
+
+func (tx pbinReplayTx) GetAsOf(d kv.Domain, key []byte, ts uint64) ([]byte, bool, error) {
+	tx.t.Helper()
+	require.NotEqual(tx.t, kv.CommitmentDomain, d, "replay must read trie branches from its temporary database")
+	return tx.TemporalTx.GetAsOf(d, key, ts)
+}
+
+func TestPBinReplayFromPlainHistory(t *testing.T) {
+	_, m := pbinWitnessFixture(t, 0)
+	tx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	replay := rpchelper.NewCommitmentReplay(m.Dirs, rawdbv3.TxNums, log.New())
+	root, err := replay.ComputeCustomCommitmentFromStateHistory(t.Context(), pbinReplayTx{tx, t}, 2, func(_ context.Context, _ kv.TemporalTx, sd *execctx.SharedDomains) ([]byte, error) {
+		return sd.GetCommitmentCtx().Trie().RootHash()
+	})
+	require.NoError(t, err)
+	require.Equal(t, rawdb.ReadHeaderByNumber(tx, 2).Root, common.BytesToHash(root))
+}
+
+func TestPBinSimulationStorageReplacement(t *testing.T) {
+	contract := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000001"))
+	for _, chain := range []struct {
+		name       string
+		activation uint64
+	}{{"binary", 0}, {"dual", 30}} {
+		t.Run(chain.name, func(t *testing.T) {
+			_, m := pbinWitnessFixture(t, chain.activation)
+			for _, tc := range []struct {
+				name    string
+				base    rpc.BlockNumber
+				history bool
+			}{{"latest", rpc.LatestBlockNumber, true}, {"historical", 3, true}, {"replay", 3, false}} {
+				t.Run(tc.name, func(t *testing.T) {
+					require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, tc.history) }))
+					api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+					simulate := func(override ethapi.Account) common.Hash {
+						block := SimulatedBlock{StateOverrides: &ethapi.StateOverrides{contract: override}}
+						result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{block}}, new(rpc.BlockNumberOrHashWithNumber(tc.base)))
+						require.NoError(t, err)
+						require.Len(t, result, 1)
+						return result[0].StateRoot
+					}
+					want := simulate(ethapi.Account{StateDiff: &map[common.Hash]common.Hash{{}: {}}})
+					require.NotEqual(t, simulate(ethapi.Account{}), want)
+					require.Equal(t, want, simulate(ethapi.Account{State: &map[common.Hash]common.Hash{}}))
+				})
+			}
+		})
+	}
 }
 
 func TestPBinDualSimulation(t *testing.T) {
@@ -77,7 +138,7 @@ func TestPBinDualSimulation(t *testing.T) {
 		{"cross_activation", 1, []SimulatedBlock{call(2), call(3), call(4)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tc.base)))
+			result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(tc.base))))
 			require.NoError(t, err)
 			require.Len(t, result, len(tc.blocks))
 			require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
@@ -99,20 +160,20 @@ func TestPBinDualSimulation(t *testing.T) {
 			return SimulationRequest{BlockStateCalls: []SimulatedBlock{first, call(3)}}
 		}
 		selector := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1))
-		expected, err := api.SimulateV1(t.Context(), request(), selector)
+		expected, err := api.SimulateV1(t.Context(), request(), &selector)
 		require.NoError(t, err)
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, false) }))
 		t.Cleanup(func() {
 			require.NoError(t, m.DB.Update(context.Background(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, true) }))
 		})
 		replayAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
-		result, err := replayAPI.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{call(4)}}, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(3)))
+		result, err := replayAPI.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{call(4)}}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(3))))
 		require.NoError(t, err)
 		require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
 			require.Equal(t, rawdb.ReadHeaderByNumber(tx, 4).Root, result[0].StateRoot)
 			return nil
 		}))
-		actual, err := replayAPI.SimulateV1(t.Context(), request(), selector)
+		actual, err := replayAPI.SimulateV1(t.Context(), request(), &selector)
 		require.NoError(t, err)
 		for i := range expected {
 			require.Equal(t, expected[i].StateRoot, actual[i].StateRoot)
@@ -132,7 +193,7 @@ func TestPBinDualSimulation(t *testing.T) {
 		before := make([]SimulationResult, len(cases))
 		for i, tc := range cases {
 			var err error
-			before[i], err = api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, rpc.BlockNumberOrHashWithNumber(tc.base))
+			before[i], err = api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, new(rpc.BlockNumberOrHashWithNumber(tc.base)))
 			require.NoError(t, err)
 		}
 		_, state := readDualCommittedCommitmentState(t, t.Context(), m.DB)
@@ -142,7 +203,7 @@ func TestPBinDualSimulation(t *testing.T) {
 		require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				after, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, rpc.BlockNumberOrHashWithNumber(tc.base))
+				after, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, new(rpc.BlockNumberOrHashWithNumber(tc.base)))
 				require.NoError(t, err)
 				require.Equal(t, before[i], after)
 			})

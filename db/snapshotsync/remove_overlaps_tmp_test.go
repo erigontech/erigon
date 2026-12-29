@@ -32,8 +32,7 @@ import (
 
 // Caplin compresses blob sidecars into the same directory the block snapshots merge in, and its
 // in-progress target is a .tmp. Deleting every .tmp here destroys that file mid-write: the dump
-// then fails on rename and, because the blob frontier only advances once the whole range is
-// dumped, every already-compressed range in that run is redone.
+// then fails on rename.
 func TestRemoveOverlapsKeepsTmpOfForeignTypes(t *testing.T) {
 	dir := t.TempDir()
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},
@@ -157,10 +156,6 @@ func TestRemoveOwnTmpFilesToleratesAlreadyGone(t *testing.T) {
 	require.NoError(t, s.RemoveOwnTmpFiles())
 }
 
-// By the time RemoveOverlaps sweeps, the merge is committed: subsumed segments are retired and
-// orphan indexes are gone. Failing the call would tell the caller the merge did not happen, and a
-// leftover nothing can unlink — a root-owned file after a container run — would make that
-// permanent rather than transient.
 func TestRemoveOverlapsSurvivesUnsweepableTmp(t *testing.T) {
 	dir := t.TempDir()
 	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet},

@@ -3,6 +3,7 @@ package state
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/stream"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
 	"github.com/erigontech/erigon/db/version"
 )
@@ -258,5 +260,184 @@ func (iit *InvertedIndexRoTx) IntegrityInvertedIndexAllValuesAreInRange(ctx cont
 		return err
 	}
 
+	return nil
+}
+
+// IntegrityHistoryValueAccessor re-derives every .v offset the way buildVI does and
+// compares it with what the .vi answers. It also covers a v1 .vi, which is asked
+// the same question by txNum+key.
+func (at *AggregatorRoTx) IntegrityHistoryValueAccessor(ctx context.Context, domain kv.Domain, failFast bool, fromStep uint64) error {
+	return at.d[domain].ht.IntegrityHistoryValueAccessor(ctx, failFast, fromStep)
+}
+
+func (ht *HistoryRoTx) IntegrityHistoryValueAccessor(ctx context.Context, failFast bool, fromStep uint64) error {
+	fromTxNum := fromStep * ht.h.stepSize
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(estimate.AlmostAllCPUs())
+
+	// a .vi that fails to open hides its .v and .ef from the visible lists walked below
+	for _, item := range ht.h.dirtyFiles.Items() {
+		if item.decompressor == nil || item.endTxNum <= fromTxNum || item.index != nil || item.vAccessor != nil {
+			continue
+		}
+		err := fmt.Errorf("[integrity] %s has no .vi accessor open", item.decompressor.FileName())
+		if failFast {
+			return err
+		}
+		log.Warn(err.Error())
+	}
+
+	logEvery := time.NewTicker(30 * time.Second)
+	defer logEvery.Stop()
+
+	for _, efItem := range ht.iit.files {
+		if efItem.src.decompressor == nil || efItem.endTxNum <= fromTxNum {
+			continue
+		}
+		g.Go(func() error {
+			err := ht.checkValueAccessorOfFile(ctx, efItem, logEvery)
+			if err != nil && !failFast && ctx.Err() == nil {
+				log.Warn(err.Error())
+				return nil
+			}
+			return err
+		})
+	}
+	return g.Wait()
+}
+
+func (ht *HistoryRoTx) checkValueAccessorOfFile(ctx context.Context, efItem visibleFile, logEvery *time.Ticker) error {
+	vItem, ok := ht.pairedFile(efItem)
+	if !ok {
+		return fmt.Errorf("[integrity] no .v file paired with %s", efItem.src.decompressor.FileName())
+	}
+	hist := vItem.src.decompressor
+	pageSize := ht.h.valuesPerPage(hist)
+
+	efReader := ht.iit.dataReader(efItem.src.decompressor)
+	efReader.Reset(0)
+	histReader := ht.dataReader(hist)
+	histReader.Reset(0)
+
+	var key, encodedSeq []byte
+	var seq multiencseq.SequenceReader
+	var it multiencseq.SequenceIterator
+	var valOffset, value uint64
+	for keyOrdinal := uint64(0); efReader.HasNext(); keyOrdinal++ {
+		key, _ = efReader.Next(key[:0])
+		encodedSeq, _ = efReader.Next(encodedSeq[:0])
+		seq.Reset(efItem.startTxNum, encodedSeq)
+		it.Reset(&seq, 0)
+		for rank := uint64(0); it.HasNext(); rank++ {
+			txNum, err := it.Next()
+			if err != nil {
+				return err
+			}
+			if value%pageSize == 0 && !histReader.HasNext() {
+				return fmt.Errorf("[integrity] .vi of %s: key %x at txNum %d is on a page past the end of .v",
+					hist.FileName(), common.Shorten(key, 8), txNum)
+			}
+			got, ok := vItem.src.vOffset(keyOrdinal, rank, txNum, key)
+			if !ok {
+				return fmt.Errorf("[integrity] .vi of %s: no offset for key %x at txNum %d (run %d, item %d)",
+					hist.FileName(), common.Shorten(key, 8), txNum, keyOrdinal, rank)
+			}
+			if got != valOffset {
+				return fmt.Errorf("[integrity] .vi of %s: key %x at txNum %d resolves to offset %d, .v holds it at %d",
+					hist.FileName(), common.Shorten(key, 8), txNum, got, valOffset)
+			}
+			value++
+			if value%pageSize == 0 {
+				valOffset, _ = histReader.Skip()
+			}
+		}
+		if keyOrdinal%1024 == 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-logEvery.C:
+				log.Info(fmt.Sprintf("[integrity] HistoryVi: %s, prefix=%x", hist.FileName(), common.Shorten(key, 8)))
+			default:
+			}
+		}
+	}
+	return nil
+}
+
+const accessorSaltSampleKeys = 64
+
+func (at *AggregatorRoTx) IntegrityAccessorSalt(ctx context.Context, failFast bool, fromStep uint64) error {
+	fromTxNum := fromStep * at.StepSize()
+	iis := slices.Clone(at.standaloneIIs())
+	for _, dt := range at.d {
+		if dt != nil {
+			iis = append(iis, dt.ht.iit)
+		}
+	}
+
+	var errs []error
+	add := func(err error) bool {
+		if err != nil {
+			errs = append(errs, err)
+		}
+		return failFast && len(errs) > 0
+	}
+	for _, dt := range at.d {
+		if dt == nil {
+			continue
+		}
+		for _, item := range dt.d.dirtyFiles.Items() {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *dt.salt)) || add(dt.existenceSaltErr(item)) {
+				return errors.Join(errs...)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	for _, iit := range iis {
+		for _, item := range iit.ii.dirtyFiles.Items() {
+			if item.endTxNum <= fromTxNum {
+				continue
+			}
+			if add(hashMapSaltErr(item.index, *iit.salt)) {
+				return errors.Join(errs...)
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func hashMapSaltErr(idx *recsplit.Index, salt uint32) error {
+	if idx == nil || idx.Salt() == salt {
+		return nil
+	}
+	return fmt.Errorf("%s: salt %d, salt-state.txt has %d", idx.FileName(), idx.Salt(), salt)
+}
+
+func (dt *DomainRoTx) existenceSaltErr(item *FilesItem) (err error) {
+	if item.existence == nil || item.decompressor == nil {
+		return nil
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s: reading the keys to probe %s: %v", item.decompressor.FileName(), item.existence.FileName, r)
+		}
+	}()
+	r := dt.dataReader(item.decompressor)
+	var key []byte
+	for i := 0; i < accessorSaltSampleKeys && r.HasNext(); i++ {
+		key, _ = r.Next(key[:0])
+		if hi, _ := dt.ht.iit.hashKey(key); !item.existence.ContainsHash(hi) {
+			return fmt.Errorf("%s: key %x of %s is absent under salt-state.txt salt %d", item.existence.FileName, key, item.decompressor.FileName(), *dt.salt)
+		}
+		r.Skip()
+	}
 	return nil
 }

@@ -19,24 +19,18 @@ package engineapi
 import (
 	"context"
 	"errors"
-	"math/big"
 	"slices"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
+	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/p2p"
-	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -58,74 +52,53 @@ func (f *chainFetcher) FetchHeadersBackwards(_ context.Context, hash common.Hash
 	return p2p.FetcherResponse[[]*types.Header]{Data: headers}, nil
 }
 
+func (f *chainFetcher) FetchHeaders(context.Context, uint64, uint64, *p2p.PeerId, ...p2p.FetcherOption) (p2p.FetcherResponse[[]*types.Header], error) {
+	return p2p.FetcherResponse[[]*types.Header]{}, errors.New("unknown header")
+}
+
+// FetchBodies round-trips the bodies through RLP, as a body from a peer is decoded.
 func (f *chainFetcher) FetchBodies(_ context.Context, headers []*types.Header, _ *p2p.PeerId, _ ...p2p.FetcherOption) (p2p.FetcherResponse[[]*types.Body], error) {
 	bodies := make([]*types.Body, len(headers))
 	for i, h := range headers {
-		bodies[i] = f.blocks[h.Hash()].Body()
+		enc, err := rlp.EncodeToBytes(f.blocks[h.Hash()].Body())
+		if err != nil {
+			return p2p.FetcherResponse[[]*types.Body]{}, err
+		}
+		bodies[i] = new(types.Body)
+		if err := rlp.DecodeBytes(enc, bodies[i]); err != nil {
+			return p2p.FetcherResponse[[]*types.Body]{}, err
+		}
 	}
 	return p2p.FetcherResponse[[]*types.Body]{Data: bodies}, nil
 }
 
-func newExecLagEngineServer(t *testing.T, loopBlockLimit uint, lag int) (*EngineServer, *blockgen.ChainPack) {
+// newDownloadingEngineServer gives the downloader a test peer that serves the supplied blocks.
+func newDownloadingEngineServer(t *testing.T, m *execmoduletester.ExecModuleTester, module execmodule.ExecutionModule, blocks []*types.Block) *EngineServer {
 	t.Helper()
-	ctx := t.Context()
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	addr := crypto.PubkeyToAddress(key.PublicKey)
-	genesis := &types.Genesis{Config: chain.AllProtocolChanges, Alloc: types.GenesisAlloc{addr: {Balance: big.NewInt(1e18)}}}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis), execmoduletester.WithKey(key), execmoduletester.WithLoopBlockLimit(loopBlockLimit))
-	chainPack, err := m.GenerateChain(lag+3, func(i int, b *blockgen.BlockGen) {
-		txn, err := types.SignTx(types.NewTransaction(uint64(i), addr, uint256.NewInt(1), 50000, uint256.NewInt(m.Genesis.BaseFee().Uint64()), nil), *types.LatestSignerForChainID(nil), key)
-		require.NoError(t, err)
-		b.AddTx(txn)
-	})
-	require.NoError(t, err)
-	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[:1]))
-
-	lagging := chainPack.Blocks[1 : 1+lag]
-	_, err = m.InsertBlocks(ctx, lagging)
-	require.NoError(t, err)
-	head := lagging[len(lagging)-1].NumberU64()
-	require.NoError(t, m.DB.UpdateTemporal(ctx, func(tx kv.TemporalRwTx) error {
-		maxTxNum, err := rawdbv3.TxNums.Max(ctx, tx, 1)
-		if err != nil {
-			return err
-		}
-		for _, b := range lagging {
-			maxTxNum += uint64(len(b.Transactions())) + 2
-			if err := rawdbv3.TxNums.Append(tx, b.NumberU64(), maxTxNum); err != nil {
-				return err
-			}
-			if err := rawdb.WriteCanonicalHash(tx, b.Hash(), b.NumberU64()); err != nil {
-				return err
-			}
-		}
-		for _, stage := range []stages.SyncStage{stages.Headers, stages.Bodies, stages.Senders} {
-			if err := stages.SaveStageProgress(tx, stage, head); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
-
-	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block, len(chainPack.Blocks))}
-	for _, b := range chainPack.Blocks {
-		fetcher.blocks[b.Hash()] = b
+	fetcher := &chainFetcher{blocks: make(map[common.Hash]*types.Block, len(blocks))}
+	for _, block := range blocks {
+		fetcher.blocks[block.Hash()] = block
 	}
 	peerTracker := p2p.NewPeerTracker(m.Log, nil)
 	peerTracker.PeerConnected(p2p.PeerIdFromUint64(1))
-	bbd := p2p.NewBackwardBlockDownloader(m.Log, fetcher, &p2p.PeerPenalizer{}, peerTracker, t.TempDir())
+	bbd := p2p.NewBackwardBlockDownloader(m.Log, fetcher, peerTracker, t.TempDir())
 	syncCfg := m.Cfg().Sync
-	downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, m.Log, m.ExecModule, m.BlockReader, m.DB, m.ChainConfig, syncCfg, bbd)
-	srv := NewEngineServer(m.Log, m.ChainConfig, m.ExecModule, downloader, false, false, false, true, nil, nil, 0, syncCfg.MaxReorgDepth)
-	return srv, chainPack
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), m.Log, module, m.BlockReader, m.DB, m.ChainConfig, syncCfg, bbd)
+	return NewEngineServer(m.Log, m.ChainConfig, module, downloader, false, false, false, true, nil, nil, 0, syncCfg.MaxReorgDepth)
+}
+
+func newExecLagEngineServer(t *testing.T, loopBlockLimit uint, lag int) (*EngineServer, *blockgen.ChainPack) {
+	t.Helper()
+	m, chainPack := execmoduletester.NewWithExecLag(t, lag, 2, execmoduletester.WithLoopBlockLimit(loopBlockLimit))
+
+	return newDownloadingEngineServer(t, m, m.ExecModule, chainPack.Blocks), chainPack
 }
 
 func TestNewPayloadBeyondLoopBlockLimitIsAccepted(t *testing.T) {
 	const lag = 12
 	srv, chainPack := newExecLagEngineServer(t, 5, lag)
 
-	status, err := srv.HandleNewPayload(t.Context(), "test", chainPack.Blocks[1+lag])
+	status, err := srv.HandleNewPayload(t.Context(), "test", chainPack.Blocks[1+lag], nil)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.AcceptedStatus, status.Status)
 	require.Nil(t, status.LatestValidHash)
@@ -135,8 +108,37 @@ func TestNewPayloadWithDownloadedParentBeyondLoopBlockLimitIsAccepted(t *testing
 	const lag = 12
 	srv, chainPack := newExecLagEngineServer(t, 5, lag)
 
-	status, err := srv.HandleNewPayload(t.Context(), "test", chainPack.Blocks[2+lag])
+	status, err := srv.HandleNewPayload(t.Context(), "test", chainPack.Blocks[2+lag], nil)
 	require.NoError(t, err)
 	require.Equal(t, engine_types.AcceptedStatus, status.Status)
 	require.Nil(t, status.LatestValidHash)
+}
+
+func TestNewPayloadOfCanonicalUnexecutedBlockIsNotValid(t *testing.T) {
+	const lag = 12
+	srv, chainPack := newExecLagEngineServer(t, 5, lag)
+
+	block := chainPack.Blocks[lag]
+	status, err := srv.getQuickPayloadStatusIfPossible(t.Context(), block.Hash(), block.NumberU64(), block.ParentHash(), nil, true, defaultReadinessWait)
+	require.NoError(t, err)
+	require.Nil(t, status)
+}
+
+func TestNewPayloadWithBadHeaderWhileLaggingIsInvalidWithNullLatestValidHash(t *testing.T) {
+	srv, chainPack := newExecLagEngineServer(t, 5, 2)
+	tip := chainPack.Blocks[3]
+	badHeader := types.CopyHeader(tip.Header())
+	badHeader.Time = chainPack.Blocks[2].Time()
+	bad := tip.WithSeal(badHeader)
+
+	status, err := srv.HandleNewPayload(t.Context(), "test", bad, nil)
+	require.NoError(t, err)
+	require.Equal(t, engine_types.InvalidStatus, status.Status)
+	require.Nil(t, status.LatestValidHash)
+
+	cached, err := srv.getQuickPayloadStatusIfPossible(t.Context(), bad.Hash(), bad.NumberU64(), bad.ParentHash(), nil, true, defaultReadinessWait)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+	require.Equal(t, engine_types.InvalidStatus, cached.Status)
+	require.Nil(t, cached.LatestValidHash)
 }

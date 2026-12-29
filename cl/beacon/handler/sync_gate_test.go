@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 )
@@ -198,6 +199,7 @@ func TestBlockProductionRefusesHeadBehindImportedBlocks(t *testing.T) {
 	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.HighestImportedDescendantVal = postState.Slot() + handler.beaconChainCfg.SlotsPerEpoch + 1
 	targetSlot := postState.Slot() + 1
+	startBuilderHandoffWindow(handler, targetSlot)
 	engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 	engine.EXPECT().ForkChoiceUpdate(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 		Return(nil, errors.New("block production passed the gate")).AnyTimes()
@@ -217,6 +219,72 @@ func TestBlockProductionRefusesHeadBehindImportedBlocks(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, endpointErr.Code)
 }
 
+func TestBlockProductionRefusesHistoricSlot(t *testing.T) {
+	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	handler.beaconChainCfg.FuluForkEpoch = 0
+	handler.beaconChainCfg.GloasForkEpoch = 0
+	handler.beaconChainCfg.InitializeForkSchedule()
+	targetSlot := postState.Slot() + 1
+	currentSlot := targetSlot + 1
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().Return(currentSlot).AnyTimes()
+	handler.ethClock = clock
+	fcu.HighestImportedDescendantVal = postState.Slot() + handler.beaconChainCfg.SlotsPerEpoch + 1
+
+	requests := []struct {
+		name, method, path, body string
+		headers                  map[string]string
+	}{
+		{
+			name:   "v4 POST",
+			method: http.MethodPost,
+			path:   fmt.Sprintf("/eth/v4/validator/blocks/%d?randao_reveal=%s&skip_randao_verification=true&include_payload=true", targetSlot, (common.Bytes96{}).String()),
+			body:   `{"min_bid":"0","builder_boost_factor":"100","builders":[]}`,
+			headers: map[string]string{
+				"Content-Type":          "application/json",
+				"Eth-Consensus-Version": "gloas",
+			},
+		},
+	}
+	for _, request := range requests {
+		t.Run(request.name, func(t *testing.T) {
+			httpRequest := httptest.NewRequestWithContext(t.Context(), request.method, request.path, strings.NewReader(request.body))
+			for name, value := range request.headers {
+				httpRequest.Header.Set(name, value)
+			}
+			recorder := httptest.NewRecorder()
+			handler.mux.ServeHTTP(recorder, httpRequest)
+			require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+			require.Contains(t, recorder.Body.String(), "historic slot")
+		})
+	}
+
+	for _, slot := range []uint64{currentSlot, currentSlot + 1} {
+		recorder := httptest.NewRecorder()
+		handler.mux.ServeHTTP(recorder, postV4BlockRequest(t.Context(), slot, true, "", v4RequestBody(0, 100)))
+		require.Equal(t, http.StatusServiceUnavailable, recorder.Code, recorder.Body.String())
+		require.NotContains(t, recorder.Body.String(), "historic slot")
+	}
+}
+
+func TestBlockProductionV3RefusesHistoricSlotPreGloas(t *testing.T) {
+	_, _, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	handler.beaconChainCfg.GloasForkEpoch = handler.beaconChainCfg.FarFutureEpoch
+	handler.beaconChainCfg.InitializeForkSchedule()
+	targetSlot := postState.Slot() + 1
+	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+	clock.EXPECT().GetCurrentSlot().Return(targetSlot + 1).AnyTimes()
+	handler.ethClock = clock
+	fcu.HighestImportedDescendantVal = postState.Slot() + handler.beaconChainCfg.SlotsPerEpoch + 1
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, fmt.Sprintf(
+		"/eth/v3/validator/blocks/%d?randao_reveal=%s&skip_randao_verification=true", targetSlot, (common.Bytes96{}).String()), http.NoBody)
+	recorder := httptest.NewRecorder()
+	handler.mux.ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
+	require.Contains(t, recorder.Body.String(), "historic slot")
+}
+
 // Validator endpoints refuse to serve a head that trails the imported blocks, as block
 // production does: data built on it cannot become canonical.
 func TestValidatorEndpointsRefuseHeadBehindImportedBlocks(t *testing.T) {
@@ -228,7 +296,7 @@ func TestValidatorEndpointsRefuseHeadBehindImportedBlocks(t *testing.T) {
 		{http.MethodPost, "/eth/v1/validator/duties/attester/0", `["1"]`},
 		{http.MethodGet, "/eth/v1/validator/duties/proposer/0", ""},
 		{http.MethodGet, "/eth/v2/validator/duties/proposer/0", ""},
-		{http.MethodPost, "/eth/v1/validator/duties/sync/0", `["1"]`},
+		{http.MethodPost, "/eth/v1/validator/duties/sync/1", `["1"]`},
 		{http.MethodPost, "/eth/v1/validator/duties/ptc/0", `["1"]`},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {

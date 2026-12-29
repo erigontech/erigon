@@ -15,6 +15,8 @@ on:
       - 'docker_pectra'
     paths-ignore:
       - '.github/**'
+  schedule:
+    - cron: '0 22 * * *'
   workflow_dispatch:
     inputs:
       checkout_ref:
@@ -22,6 +24,11 @@ on:
         type: string
         default: ''
         description: 'The branch to checkout and build artifacts from (in case of a manual run). Important: the Docker image tag is generated automatically from the branch name by removing everything before the last slash. For example, for the branch "feature/user/my-cool-change", the tag will be "my-cool-change". Default is "".'
+      nightly:
+        required: false
+        type: boolean
+        default: false
+        description: 'Build the nightly image from main now, as the 22:00 UTC schedule does: push the "nightly" and "nightly-<short commit id>" tags. Fails for any branch other than main.'
 
 permissions:
   contents: read
@@ -58,6 +65,8 @@ jobs:
         ##   commit id image: erigontech/erigon:${tag_name}-${short_commit_id}
         env:
           BRANCH_REF: ${{ inputs.checkout_ref == '' && github.ref_name || inputs.checkout_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+          NIGHTLY: ${{ inputs.nightly }}
         run: |
           branch_name="$BRANCH_REF"
           case "$branch_name" in
@@ -81,6 +90,15 @@ jobs:
               export binaries="erigon"
               ;;
           esac
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$NIGHTLY" = "true" ]; then
+            if [ "$branch_name" != "main" ]; then
+              echo "ERROR: nightly images are built only from main, not from ${branch_name}"
+              exit 1
+            fi
+            export tag_name='nightly'
+            export keep_images=30
+            export latest_suffix=''
+          fi
           echo "tag_name=${tag_name}" >> $GITHUB_OUTPUT
           echo "keep_images=${keep_images}" >> $GITHUB_OUTPUT
           echo "latest_suffix=${latest_suffix}" >> $GITHUB_OUTPUT
@@ -183,6 +201,10 @@ jobs:
           echo "$DOCKERHUB_REPOSITORY:$BUILD_VERSION_LATEST"
           echo "$BUILD_VERSION_CONDITION (empty, if keep_images is 0)"
           echo
+          if [ "$KEEP_IMAGES" -eq 0 ]; then
+            echo "keep_images is 0: no cleanup."
+            exit 0
+          fi
           echo "Cleanup old docker images matching pattern tag ~= $TAG_KEY-XXXXXXX (where XXXXXXX is a short commit id)"
           echo "Only last $KEEP_IMAGES images will be kept."
           curl_cmd="curl -s -H \"Authorization: Bearer ${DOCKER_JWT}\" "
@@ -193,8 +215,8 @@ jobs:
             next_page="$dockerhub_url/tags?page=1&page_size=100"
             while [ "$next_page" != "null" ]
               do
-              # Print tags and push dates for tags matching "$TAG_KEY-":
-              $curl_cmd $next_page | jq -r '.results|.[]|.name + " " + .tag_last_pushed' | grep "$TAG_KEY-" || true
+              # Print tags and push dates for tags named "$TAG_KEY-<short commit id>":
+              $curl_cmd $next_page | jq -r '.results|.[]|.name + " " + .tag_last_pushed' | grep -E "^${TAG_KEY}-[0-9a-f]{7} " || true
               next_page=`$curl_cmd $next_page | jq '.next' | sed -e 's/^\"//' -e 's/\"$//'`
             done
             }
@@ -233,7 +255,7 @@ jobs:
               output_code=$(curl --write-out %{http_code} --output curl-output.log \
                     -s -X DELETE -H "Accept: application/json" \
                     -H "Authorization: Bearer ${DOCKER_JWT}" \
-                    https://hub.docker.com/v2/repositories/erigontech/erigon/tags/${current_image} )
+                    "https://hub.docker.com/v2/repositories/erigontech/erigon/tags/${current_image}" )
               if [ $output_code -ne 204 ]; then
                 echo "ERROR: failed to remove docker image erigon:${current_image}"
                 echo "ERROR: API response: $(cat curl-output.log)."
@@ -253,7 +275,7 @@ jobs:
       - name: Notify Discord on failure
         # Alert only on the automated main-branch builds; manual dispatch runs
         # are watched by whoever triggered them. No-op when the webhook is unset.
-        if: ${{ failure() && github.event_name == 'push' }}
+        if: ${{ failure() && github.event_name != 'workflow_dispatch' }}
         env:
           DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}

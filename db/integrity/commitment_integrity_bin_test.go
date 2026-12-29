@@ -31,9 +31,11 @@ import (
 	"github.com/erigontech/erigon/db/integrity"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/types"
@@ -42,10 +44,42 @@ import (
 	commitmenttemporal "github.com/erigontech/erigon/internal/commitmenttest/temporal"
 )
 
+func TestCheckPBinCommitmentStateFilesRejectsMissingState(t *testing.T) {
+	selectPBinIntegritySuite(t)
+	db, _ := commitmenttemporal.Open(t, 8)
+	err := integrity.CheckCommitmentRoot(t.Context(), db, pbinIntegrityBlockReader{}, true, log.New())
+	require.ErrorContains(t, err, "commitment state is missing from binary files")
+}
+
 func TestCheckCommitmentRootAcceptsConvertedHexBin(t *testing.T) {
 	fixture := newPBinIntegrityFixture(t)
 	reader := fixture.blockReader(t)
 	require.NoError(t, integrity.CheckCommitmentRoot(t.Context(), fixture.db, reader, true, log.New()))
+}
+
+func TestCheckCommitmentRootBinaryHeader(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			fixture := newPBinIntegrityFixtureWith(t, domain)
+			reader := pbinIntegrityBlockReader{root: fixture.binRoot}
+			tx, err := fixture.db.BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			genesis := common.Hash{1}
+			require.NoError(t, rawdb.WriteCanonicalHash(tx, genesis, 0))
+			require.NoError(t, rawdb.WriteChainConfig(tx, genesis, &chain.Config{BinaryTrieTime: new(uint64)}))
+			if domain == kv.CommitmentBinDomain {
+				fixture.agg.SetCanonicalCommitmentDomain(domain)
+				header, err := reader.HeaderByNumber(t.Context(), tx, 1)
+				require.NoError(t, err)
+				require.NoError(t, rawdb.WriteShadowStateRoot(tx, header.Hash(), 1, fixture.hexRoot))
+			}
+			require.NoError(t, tx.Commit())
+			require.NoError(t, integrity.CheckCommitmentRoot(t.Context(), fixture.db, reader, true, log.New()))
+			reader.root[0] ^= 1
+			require.ErrorIs(t, integrity.CheckCommitmentRoot(t.Context(), fixture.db, reader, true, log.New()), integrity.ErrIntegrity)
+		})
+	}
 }
 
 func TestCheckCommitmentRootRejectsDualDatadirWithoutLatestBinCheckpoint(t *testing.T) {
@@ -66,7 +100,7 @@ func TestCheckCommitmentRootRejectsDualDatadirWithoutLatestBinCheckpoint(t *test
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 2, 9))
 	require.NoError(t, tx.Commit())
 	domains.Close()
-	require.NoError(t, fixture.agg.BuildFiles2(t.Context(), fixture.db, 1, 2, unboundedFinalityCtx, false))
+	require.NoError(t, fixture.agg.BuildFiles2(t.Context(), fixture.db, 1, 2, collateAll, false))
 	fixture.agg.WaitForFiles()
 	require.Error(t, integrity.CheckCommitmentRoot(t.Context(), fixture.db, fixture.blockReader(t), true, log.New()))
 }
@@ -84,7 +118,7 @@ func TestCheckCommitmentRootRejectsCorruptedBinRoot(t *testing.T) {
 }
 
 func TestCheckCommitmentRootAcceptsZeroBinRoot(t *testing.T) {
-	fixture := newPBinIntegrityFixtureWith(t, false)
+	fixture := newPBinIntegrityFixtureWith(t, kv.DomainLen)
 	tx, err := fixture.db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -103,66 +137,48 @@ func TestCheckCommitmentRootAcceptsZeroBinRoot(t *testing.T) {
 }
 
 type pbinIntegrityFixture struct {
-	db  kv.TemporalRwDB
-	agg *state.Aggregator
+	db      kv.TemporalRwDB
+	agg     *state.Aggregator
+	hexRoot []byte
+	binRoot common.Hash
 }
 
 func newPBinIntegrityFixture(t *testing.T) pbinIntegrityFixture {
-	return newPBinIntegrityFixtureWith(t, true)
+	return newPBinIntegrityFixtureWith(t, kv.CommitmentBinDomain)
 }
 
-func newPBinIntegrityFixtureWith(t *testing.T, convert bool) pbinIntegrityFixture {
+func newPBinIntegrityFixtureWith(t *testing.T, target kv.Domain) pbinIntegrityFixture {
 	selectPBinIntegritySuite(t)
+	if target == kv.CommitmentDomain {
+		statecfg.ExperimentalHexBinCommitment = false
+		t.Cleanup(statecfg.SetCommitmentV3(false))
+	}
 	db, agg := commitmenttemporal.Open(t, 8)
-	probeTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer probeTx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), probeTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	address := bytes.Repeat([]byte{0x11}, length.Addr)
-	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}
-	require.NoError(t, domains.DomainPut(kv.AccountsDomain, probeTx, address, accounts.SerialiseV3(&account), 1, nil))
-	slot := append(bytes.Clone(address), bytes.Repeat([]byte{0x22}, length.Hash)...)
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, probeTx, slot, []byte{1}, 1, nil))
-	updates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	updates.TouchPlainKey(string(address), accounts.SerialiseV3(&account), updates.TouchAccount)
-	updates.TouchPlainKey(string(slot), []byte{1}, updates.TouchStorage)
-	hexCtx := domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	hexCtx.SetUpdates(updates)
-	hexRoot, err := hexCtx.ComputeCommitment(t.Context(), probeTx, false, 1, 7, "integrity-bin-test", nil)
-	require.NoError(t, err)
-	domains.Close()
-	probeTx.Rollback()
+	fixture := pbinIntegrityFixture{db: db, agg: agg}
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	domains, err = execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
+	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithParaTrieDB(db), execctx.WithoutCommitmentSeek())
 	require.NoError(t, err)
+	address := bytes.Repeat([]byte{0x11}, length.Addr)
+	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, address, accounts.SerialiseV3(&account), 1, nil))
+	slot := append(bytes.Clone(address), bytes.Repeat([]byte{0x22}, length.Hash)...)
 	require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, slot, []byte{1}, 1, nil))
-	hexState, err := commitment.EncodeCommitmentV3State(hexRoot, 1, 7, nil)
-	require.NoError(t, err)
-	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, hexState, 7, nil))
-	updates = commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	updates.TouchPlainKey(string(address), accounts.SerialiseV3(&account), updates.TouchAccount)
-	updates.TouchPlainKey(string(slot), []byte{1}, updates.TouchStorage)
-	hexCtx = domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	hexCtx.SetUpdates(updates)
-	computedRoot, err := hexCtx.ComputeCommitment(t.Context(), tx, false, 1, 7, "integrity-bin-test", nil)
-	require.NoError(t, err)
-	require.Equal(t, hexRoot, computedRoot)
+	if target != kv.CommitmentDomain {
+		hexCtx := domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
+		fixture.hexRoot, err = hexCtx.ComputeCommitment(t.Context(), tx, true, 1, 7, "integrity-bin-test", nil)
+		require.NoError(t, err)
+	}
 	require.NoError(t, domains.Flush(t.Context(), tx))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 0))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 7))
 	require.NoError(t, tx.Commit())
 	domains.Close()
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
-	if !convert {
-		return pbinIntegrityFixture{db: db, agg: agg}
+	if target == kv.DomainLen {
+		return fixture
 	}
 	sourceTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
@@ -170,12 +186,12 @@ func newPBinIntegrityFixtureWith(t *testing.T, convert bool) pbinIntegrityFixtur
 	targetTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer targetTx.Rollback()
-	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
+	fixture.binRoot, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
 		SourceAggregator: agg,
 		SourceTx:         sourceTx,
 		TargetAggregator: agg,
 		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentBinDomain,
+		TargetDomain:     target,
 		BlockNum:         1,
 		EndTxNum:         7,
 		Hash:             eip8297.HashBytes,
@@ -183,7 +199,7 @@ func newPBinIntegrityFixtureWith(t *testing.T, convert bool) pbinIntegrityFixtur
 	require.NoError(t, err)
 	targetTx.Rollback()
 	sourceTx.Rollback()
-	return pbinIntegrityFixture{db: db, agg: agg}
+	return fixture
 }
 
 func (f pbinIntegrityFixture) blockReader(t *testing.T) dbservices.FullBlockReader {
@@ -195,6 +211,7 @@ func (f pbinIntegrityFixture) blockReader(t *testing.T) dbservices.FullBlockRead
 	require.True(t, found)
 	root, _, _, err := integrity.ExtractCommitmentStateRoot(commitment.KeyCommitmentV3State, value)
 	require.NoError(t, err)
+	require.Equal(t, f.hexRoot, root)
 	return pbinIntegrityBlockReader{root: common.BytesToHash(root)}
 }
 
@@ -247,8 +264,8 @@ type pbinIntegrityBlockReader struct {
 	root common.Hash
 }
 
-func (r pbinIntegrityBlockReader) HeaderByNumber(context.Context, kv.Getter, uint64) (*types.Header, error) {
-	return &types.Header{Root: r.root}, nil
+func (r pbinIntegrityBlockReader) HeaderByNumber(_ context.Context, _ kv.Getter, number uint64) (*types.Header, error) {
+	return &types.Header{Root: r.root, Number: *uint256.NewInt(number)}, nil
 }
 
 func (r pbinIntegrityBlockReader) TxnumReader() rawdbv3.TxNumsReader {

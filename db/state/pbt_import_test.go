@@ -50,7 +50,8 @@ func TestForEachPBinArtifactLeafKeepsCodeZoneLeaves(t *testing.T) {
 	var balance uint256.Int
 	balance.SetUint64(1)
 	entries := eip8297.EmbedState([][]eip8297.State{{
-		{Address: []byte{1}, Balance: balance, Code: []byte{1, 2, 3}},
+		{Address: []byte{1}, Balance: balance, Code: []byte{1, 2, 3}, Slots: map[string][]byte{"\x01": {1}, "\x41": {2, 0}, "\x42": {3}}},
+		{Address: []byte{2}, Nonce: 2, Code: append(bytes.Clone(eip8297.DelegationMarker[:]), bytes.Repeat([]byte{3}, 20)...)},
 	}})
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	wantRoot := eip8297.StateRootWithHash(entries, eip8297.HashBytes)
@@ -73,7 +74,9 @@ func TestForEachPBinArtifactLeafKeepsCodeZoneLeaves(t *testing.T) {
 	require.Equal(t, wantRoot, root)
 	require.Equal(t, len(entries), len(got))
 	codeLeaves := 0
-	for _, leaf := range got {
+	for i, leaf := range got {
+		require.Equal(t, entries[i].Key, leaf.Key)
+		require.Equal(t, entries[i].Value, leaf.Value)
 		if leaf.Key[0] == eip8297.CodeZone {
 			codeLeaves++
 		}

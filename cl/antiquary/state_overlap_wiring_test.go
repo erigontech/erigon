@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,7 @@ type recordingDownloader struct {
 	calls     []string // "delete" / "seed", in the order they happened
 	deleted   [][]string
 	seeded    [][]string
+	seedErr   error
 	deleteErr error
 }
 
@@ -58,16 +60,24 @@ func (d *recordingDownloader) Seed(_ context.Context, paths []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls = append(d.calls, "seed")
-	d.seeded = append(d.seeded, paths)
-	return nil
+	relativize(paths)
+	d.seeded = append(d.seeded, slices.Clone(paths))
+	return d.seedErr
 }
 
 func (d *recordingDownloader) Delete(_ context.Context, paths []string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.calls = append(d.calls, "delete")
-	d.deleted = append(d.deleted, paths)
+	relativize(paths)
+	d.deleted = append(d.deleted, slices.Clone(paths))
 	return d.deleteErr
+}
+
+func relativize(paths []string) {
+	for i := range paths {
+		paths[i] = filepath.Base(paths[i])
+	}
 }
 
 func (d *recordingDownloader) seededNames() []string {
@@ -171,7 +181,19 @@ func TestRemoveStateOverlapsRunsWithoutDump(t *testing.T) {
 
 	require.NotEmpty(t, d.deleted, "removal must run when no dump is due")
 	require.NoFileExists(t, subSeg, "the covered subset must be unlinked")
-	require.Empty(t, d.seeded, "nothing was dumped, so nothing to announce")
+	require.Equal(t, []string{"delete"}, d.calls)
+}
+
+func TestFailedOverlapRemovalDoesNotReseedWithoutADump(t *testing.T) {
+	d := &recordingDownloader{deleteErr: errors.New("downloader unreachable")}
+	a, subSeg := overlapAntiquary(t, d)
+	a.snapgen = true
+
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+
+	require.Equal(t, []string{"delete", "seed", "delete"}, d.calls)
+	require.FileExists(t, subSeg)
 }
 
 // A failed Delete makes RemoveOverlaps return before retiring anything, so SegFileNames still
@@ -179,6 +201,7 @@ func TestRemoveStateOverlapsRunsWithoutDump(t *testing.T) {
 func TestRemoveStateOverlapsStillSeedsWhenRemovalFails(t *testing.T) {
 	d := &recordingDownloader{deleteErr: errors.New("downloader unreachable")}
 	a, subSeg := overlapAntiquary(t, d)
+	a.snapgen = true
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 
@@ -197,6 +220,7 @@ func TestRemoveStateOverlapsStillSeedsWhenRemovalFails(t *testing.T) {
 func TestRemoveStateOverlapsDeletesBeforeSeeding(t *testing.T) {
 	d := &recordingDownloader{}
 	a, subSeg := overlapAntiquary(t, d)
+	a.snapgen = true
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 
@@ -225,12 +249,13 @@ func TestIncrementBeaconStateRemovesOverlapsWithSnapgenOff(t *testing.T) {
 	ctx := context.Background()
 
 	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, dirs, d, db,
-		stateSn, nil, reader, sd, log.New(), true, true, true, false /* snapgen off */, nil)
+		stateSn, nil, reader, sd, log.New(), true, true, true, false /* snapgen off */, 0, nil, nil)
 
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 
 	require.NotEmpty(t, d.deleted, "removal must run from IncrementBeaconState with snapgen off")
 	require.NoFileExists(t, subSeg, "the covered subset must be unlinked")
+	require.Empty(t, d.seeded)
 }
 
 func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *testing.T) {
@@ -238,10 +263,15 @@ func TestRemoveStateOverlapsWithoutDownloaderStillUnlinksSubsetAndTorrent(t *tes
 	subTorrent := subSeg + ".torrent"
 	require.NoError(t, os.WriteFile(subTorrent, []byte("x"), 0o644))
 
-	a := &Antiquary{stateSn: stateSn, logger: log.New(), dirs: dirs}
+	a := &Antiquary{stateSn: stateSn, logger: log.New(), dirs: dirs, snapgen: true}
 
 	a.removeStateOverlapsAndSeed(context.Background(), 150_000)
 
 	require.NoFileExists(t, subSeg, "removal must not depend on a seeder")
 	require.NoFileExists(t, subTorrent, "the .torrent goes with the .seg, not via the callback")
+
+	d := &recordingDownloader{}
+	a.downloader = d
+	a.removeStateOverlapsAndSeed(t.Context(), 0)
+	require.Equal(t, []string{"seed"}, d.calls)
 }

@@ -17,14 +17,12 @@
 package v3
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"math/bits"
 
-	keccak "github.com/erigontech/fastkeccak"
-
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
 
@@ -40,64 +38,40 @@ func fold(n *node, depth int) ([32]byte, error) {
 	if n.childMask == 0 {
 		return empty.RootHash, nil
 	}
-	if n.plane != planeAccount && n.plane != planeStorage {
+	if n.plane != PlaneAccount && n.plane != PlaneStorage {
 		return [32]byte{}, fmt.Errorf("%w: 0x%02x", errFoldPlane, n.plane)
 	}
 	if len(n.path) > 63 {
 		return [32]byte{}, fmt.Errorf("%w: path %d", errFoldNode, len(n.path))
 	}
 
-	if depth == 0 && len(n.path) == 0 && bits.OnesCount16(n.childMask) == 1 && n.leafMask == n.childMask {
+	if depth == 0 && n.isLeafRoot() {
 		nib := bits.TrailingZeros16(n.childMask)
 		var rootRef [32]byte
 		ref, err := foldLeaf(n, nib, true, rootRef[:0])
 		if err != nil {
 			return [32]byte{}, err
 		}
-		if len(ref) != 32 {
-			return keccak.Sum256(ref), nil
-		}
 		return [32]byte(ref), nil
 	}
-	if depth == 0 && len(n.path) != 0 && bits.OnesCount16(n.childMask) == 1 && n.leafMask == 0 {
+	if depth == 0 && n.isExtension() {
 		nib := bits.TrailingZeros16(n.childMask)
-		var childHash []byte
-		if child := n.child(nib); child != nil {
-			hash, err := fold(child, len(child.path))
-			if err != nil {
-				return [32]byte{}, err
-			}
-			childHash = hash[:]
-		} else {
-			childHash = n.childHashAt(nib)
-		}
+		childHash := n.childHashAt(nib)
 		if len(childHash) != 32 {
 			return [32]byte{}, fmt.Errorf("%w: root child %d hash", errFoldNode, nib)
 		}
 		return extensionRef(n.path, childHash), nil
 	}
 
-	var refs [16][]byte
 	var refStore [16][32]byte
-	for nib := range 16 {
-		bit := uint16(1) << nib
-		if n.childMask&bit == 0 {
-			continue
-		}
-		var ref []byte
-		var err error
-		if n.leafMask&bit != 0 {
-			ref, err = foldLeaf(n, nib, false, refStore[nib][:0])
-		} else {
-			ref, err = foldBranchChild(n, nib)
-		}
-		if err != nil {
-			return [32]byte{}, err
-		}
-		refs[nib] = ref
+	refs, err := branchRefs(n, &refStore)
+	if err != nil {
+		return [32]byte{}, err
 	}
-
-	branchHash := branchRef(&refs)
+	branchHash, err := branchRef(&refs)
+	if err != nil {
+		return [32]byte{}, err
+	}
 	if depth == 0 && len(n.path) != 0 {
 		return extensionRef(n.path, branchHash[:]), nil
 	}
@@ -108,55 +82,94 @@ func foldLeaf(n *node, nib int, includeNib bool, out []byte) ([]byte, error) {
 	if ref, ok := n.cachedLeafRef(nib); ok && !includeNib {
 		return append(out, ref...), nil
 	}
-	suffixCount := 64 - len(n.path) - 1
-	suffix, payload := n.leafAt(nib)
-	if len(suffix) != packedLen(suffixCount) {
-		return nil, fmt.Errorf("%w: leaf %d suffix", errFoldNode, nib)
-	}
-	var keyScratch [65]byte
-	key := keyScratch[:0]
-	if includeNib {
-		key = append(key, byte(nib))
-	}
-	start := len(key)
-	key = key[:start+suffixCount]
-	unpackPath(suffix, suffixCount, key[start:start+suffixCount:start+suffixCount])
-	key = append(key, nibbles.Terminator)
-	var compactScratch [34]byte
-	compact := nibbles.HexToCompactInto(compactScratch[:0], key)
 	var encScratch [leafRefScratch]byte
-	if n.plane == planeAccount {
-		nonce, balance, codeHash, storageRoot, err := decodeAccountLeaf(payload)
-		if err != nil {
-			return nil, fmt.Errorf("%w: account leaf %d: %w", errFoldNode, nib, err)
-		}
-		var accScratch [accountRLPScratch]byte
-		payload = accountConsensusRLP(nonce, &balance, storageRoot, codeHash, accScratch[:0])
-		return append(out, leafRef(compact, payload, encScratch[:0])...), nil
+	encoded, err := appendLeafEncoding(n, nib, includeNib, encScratch[:0])
+	if err != nil {
+		return nil, err
 	}
-	return append(out, storageLeafRef(compact, payload, encScratch[:0])...), nil
+	return append(out, hashLongRef(encoded)...), nil
 }
 
-func foldBranchChild(parent *node, nib int) ([]byte, error) {
-	depth := len(parent.path)
-	var ext, hash []byte
-	if child := parent.child(nib); child != nil {
-		if len(child.path) <= depth || !bytes.HasPrefix(child.path, parent.path) || child.path[depth] != byte(nib) {
-			return nil, fmt.Errorf("%w: child %d path", errFoldNode, nib)
+func appendLeafEncoding(n *node, nib int, includeNib bool, out []byte) ([]byte, error) {
+	var keyScratch [65]byte
+	var compactScratch [34]byte
+	var payloadScratch [accountRLPScratch]byte
+	compact, _, _, payload, err := leafParts(n, nib, includeNib, keyScratch[:0], compactScratch[:0], payloadScratch[:0])
+	if err != nil {
+		return nil, err
+	}
+	if n.plane == PlaneAccount {
+		return appendLeafRLP(out, compact, payload), nil
+	}
+	return appendStorageLeafRLP(out, compact, payload), nil
+}
+
+func branchRefs(n *node, refStore *[16][32]byte) (refs [16][]byte, err error) {
+	for m := n.childMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
+		bit := uint16(1) << nib
+		if n.leafMask&bit == 0 {
+			if err := foldBranchChild(n, nib, &refStore[nib]); err != nil {
+				return refs, err
+			}
+			refs[nib] = refStore[nib][:]
+			continue
 		}
-		childHash, err := fold(child, len(child.path))
+		ref, err := foldLeaf(n, nib, false, refStore[nib][:0])
 		if err != nil {
-			return nil, err
+			return refs, err
 		}
-		ext, hash = child.path[depth+1:], childHash[:]
-	} else if !parent.hasChildHash(nib) {
-		return nil, fmt.Errorf("%w: child %d hash", errFoldNode, nib)
-	} else {
-		ext, hash = parent.childExtAt(nib), parent.childHashAt(nib)
+		if len(ref) > 32 {
+			return refs, fmt.Errorf("%w: leaf %d ref length %d", errFoldNode, nib, len(ref))
+		}
+		refs[nib] = refStore[nib][:copy(refStore[nib][:], ref)]
 	}
-	if len(ext) == 0 {
-		return hash, nil
+	return refs, nil
+}
+
+func leafParts(n *node, nib int, includeNib bool, keyDst, compactDst, payloadDst []byte) (compact, leafKey, rawPayload, encodedPayload []byte, err error) {
+	suffixCount := 64 - len(n.path) - 1
+	suffix, rawPayload := n.leafAt(nib)
+	if len(suffix) != PackedLen(suffixCount) {
+		return nil, nil, nil, nil, fmt.Errorf("%w: leaf %d suffix", errFoldNode, nib)
 	}
-	wrapped := extensionRef(ext, hash)
-	return wrapped[:], nil
+	leafKey = keyDst[:0]
+	if includeNib {
+		leafKey = append(leafKey, byte(nib))
+	}
+	start := len(leafKey)
+	leafKey = append(leafKey, make([]byte, suffixCount)...)
+	unpackPath(suffix, suffixCount, leafKey[start:start+suffixCount:start+suffixCount])
+	var compactKey [65]byte
+	copy(compactKey[:], leafKey)
+	compactKey[len(leafKey)] = nibbles.Terminator
+	compact = nibbles.HexToCompactInto(compactDst[:0], compactKey[:len(leafKey)+1])
+	encodedPayload = rawPayload
+	if n.plane == PlaneAccount {
+		nonce, balance, codeHash, storageRoot, decodeErr := decodeAccountLeaf(rawPayload)
+		if decodeErr != nil {
+			return nil, nil, nil, nil, fmt.Errorf("%w: account leaf %d: %w", errFoldNode, nib, decodeErr)
+		}
+		encodedPayload = accountConsensusRLP(nonce, &balance, storageRoot, codeHash, payloadDst)
+	} else if len(rawPayload) > length.Hash {
+		return nil, nil, nil, nil, fmt.Errorf("%w: storage leaf %d payload length %d", errFoldNode, nib, len(rawPayload))
+	}
+	return compact, leafKey, rawPayload, encodedPayload, nil
+}
+
+func foldBranchChild(parent *node, nib int, dst *[32]byte) error {
+	if !parent.hasChildHash(nib) {
+		return fmt.Errorf("%w: child %d hash", errFoldNode, nib)
+	}
+	var extScratch [64]byte
+	ext, hash := parent.childExtAtInto(nib, extScratch[:0]), parent.childHashAt(nib)
+	if len(ext) != 0 {
+		*dst = extensionRef(ext, hash)
+		return nil
+	}
+	if len(hash) != 32 {
+		return fmt.Errorf("%w: child %d hash length %d", errFoldNode, nib, len(hash))
+	}
+	*dst = [32]byte(hash)
+	return nil
 }

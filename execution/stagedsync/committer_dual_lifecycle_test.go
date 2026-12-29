@@ -27,7 +27,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/erigontech/erigon/common/crypto"
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -40,14 +42,12 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
-	"github.com/holiman/uint256"
-	"github.com/stretchr/testify/require"
 )
 
 func dualCalculatorTest(t *testing.T) (kv.TemporalRwDB, kv.TemporalRwTx, *execctx.SharedDomains) {
 	t.Helper()
 	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalParallelCommitment = true, true, false
+	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = true, true
 	statecfg.ExperimentalCommitmentV3 = true
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
 	return setupStepTest(t)
@@ -65,9 +65,7 @@ func TestDualCalculatorUsesHexCollectorWithBinarySelected(t *testing.T) {
 	t.Cleanup(doms.Close)
 	doms.SetInMemHistoryReads(true)
 	doms.SetDisableInlineTouchKey(true)
-	cc, err := newCommitmentCalculator(t.Context(), t.Context(), doms, db, &chain.Config{}, "test", log.New(), false, math.MaxUint64, nil, nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(cc.Stop)
+	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
 	require.Equal(t, commitment.VariantCommitmentV3, doms.GetCommitmentCtxForDomain(kv.CommitmentDomain).Trie().Variant())
 	require.Equal(t, commitment.ModeCollect, cc.updates.Mode())
 	require.True(t, cc.forcePerBlockCompute)
@@ -78,11 +76,10 @@ func TestBinComputeCommitmentUsesProductionWorkerFactory(t *testing.T) {
 	dbg.PBTWorkers = 8
 	t.Cleanup(func() { dbg.PBTWorkers = workers })
 	db, tx, doms := dualCalculatorTest(t)
-	cc, err := newCommitmentCalculator(t.Context(), t.Context(), doms, db, &chain.Config{}, "prefetch", log.New(), false, math.MaxUint64, nil, nil, nil)
-	require.NoError(t, err)
-	t.Cleanup(cc.Stop)
-	require.NotNil(t, cc.state.branchPrefetch)
-	require.True(t, cc.state.branchPrefetch.bin[kv.CommitmentBinDomain])
+	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
+	require.NotNil(t, cc.branchPrefetch)
+	require.Equal(t, kv.CommitmentBinDomain, cc.branchPrefetch.binDomain)
+	require.NotNil(t, cc.branchPrefetch.bin)
 	binCtx := doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
 	trie, ok := binCtx.Trie().(interface{ SetCoreActivityHook(func(bool)) })
 	require.True(t, ok)
@@ -119,17 +116,9 @@ func TestBinComputeCommitmentUsesProductionWorkerFactory(t *testing.T) {
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	binCtx.SetPBinOps(ops)
-	_, err = binCtx.ComputeCommitment(t.Context(), tx, false, 1, 1, "factory", nil)
+	_, err := binCtx.ComputeCommitment(t.Context(), tx, false, 1, 1, "factory", nil)
 	require.NoError(t, err)
 	require.Greater(t, peak.Load(), int32(1))
-	_ = db
-}
-
-func dualHexFeed(key []byte, update commitment.Update) *commitment.Feed {
-	hash := crypto.Keccak256(key)
-	var feedHash [32]byte
-	copy(feedHash[:], hash)
-	return &commitment.Feed{Keys: 1, Accounts: []commitment.FeedAccount{{Hash: feedHash, Update: &update}}}
 }
 
 func TestStoppedShadowIsDiscardedWithCalculator(t *testing.T) {

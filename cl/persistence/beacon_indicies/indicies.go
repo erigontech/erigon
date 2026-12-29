@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -32,33 +33,18 @@ import (
 	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/snaptype"
 )
 
 // Encoder options must not change the output: these bytes are copied verbatim into
 // the caplin .seg files.
-var zstdWriterPool = &sync.Pool{
-	New: func() any {
-		encoder, err := zstd.NewWriter(nil,
-			zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
-			zstd.WithLowerEncoderMem(true))
-		if err != nil {
-			panic(err)
-		}
-		return encoder
-	},
-}
-
-// getZstdWriter returns a pooled encoder writing to w. Release with putZstdWriter.
-func getZstdWriter(w io.Writer) *zstd.Encoder {
-	encoder := zstdWriterPool.Get().(*zstd.Encoder)
-	encoder.Reset(w)
-	return encoder
-}
-
-func putZstdWriter(v *zstd.Encoder) {
-	v.Reset(nil)
-	zstdWriterPool.Put(v)
-}
+var (
+	zstdWriterMu  sync.Mutex
+	zstdWriter, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedBetterCompression),
+		zstd.WithLowerEncoderMem(true))
+)
 
 func WriteHighestFinalized(tx kv.RwTx, slot uint64) error {
 	return tx.Put(kv.HighestFinalized, kv.HighestFinalizedKey, base_encoding.Encode64ToBytes4(slot))
@@ -90,6 +76,30 @@ func WriteHighestCustodyGroupCount(tx kv.RwTx, cgc uint64) error {
 
 func ReadHighestCustodyGroupCount(tx kv.Tx) (uint64, error) {
 	val, err := tx.GetOne(kv.DatabaseInfo, highestCustodyGroupCountKey)
+	if err != nil {
+		return 0, err
+	}
+	if len(val) == 0 {
+		return 0, nil
+	}
+	return base_encoding.Decode64FromBytes4(val), nil
+}
+
+var custodyRaiseSlotKey = []byte("CustodyRaiseSlot")
+
+func WriteCustodyRaiseSlot(tx kv.RwTx, slot uint64) error {
+	stored, err := ReadCustodyRaiseSlot(tx)
+	if err != nil {
+		return err
+	}
+	if slot <= stored {
+		return nil
+	}
+	return tx.Put(kv.DatabaseInfo, custodyRaiseSlotKey, base_encoding.Encode64ToBytes4(slot))
+}
+
+func ReadCustodyRaiseSlot(tx kv.Tx) (uint64, error) {
+	val, err := tx.GetOne(kv.DatabaseInfo, custodyRaiseSlotKey)
 	if err != nil {
 		return 0, err
 	}
@@ -153,6 +163,9 @@ func ReadBlockRootByStateRoot(tx kv.Tx, stateRoot common.Hash) (common.Hash, err
 
 func ReadCanonicalBlockRoot(tx kv.Tx, slot uint64) (common.Hash, error) {
 	var blockRoot common.Hash
+	if slot > math.MaxUint32 {
+		return blockRoot, nil // beyond the 4-byte slot keys, so no block can be stored at it
+	}
 
 	bRoot, err := tx.GetOne(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
@@ -161,6 +174,22 @@ func ReadCanonicalBlockRoot(tx kv.Tx, slot uint64) (common.Hash, error) {
 
 	copy(blockRoot[:], bRoot)
 	return blockRoot, nil
+}
+
+func ReadLastCanonicalBlockRootBefore(tx kv.Tx, slot uint64) (common.Hash, error) {
+	if slot == 0 {
+		return common.Hash{}, nil
+	}
+	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(min(slot-1, math.MaxUint32)), nil, order.Desc, 1)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer roots.Close()
+	if !roots.HasNext() {
+		return common.Hash{}, nil
+	}
+	_, blockRoot, err := roots.Next()
+	return common.BytesToHash(blockRoot), err
 }
 
 func ReadCanonicalHead(tx kv.Tx) (uint64, common.Hash, error) {
@@ -206,6 +235,31 @@ func WriteExecutionBlockNumber(tx kv.RwTx, blockRoot common.Hash, blockNumber ui
 
 func WriteExecutionBlockHash(tx kv.RwTx, blockRoot, blockHash common.Hash) error {
 	return tx.Put(kv.BlockRootToBlockHash, blockRoot[:], blockHash[:])
+}
+
+func WriteExecutionPayloadEnvelopeSignature(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature common.Bytes96) error {
+	return tx.Put(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, blockRoot), signature[:])
+}
+
+func WriteExecutionPayloadEnvelopeSignatureIfAbsent(tx kv.RwTx, slot uint64, blockRoot common.Hash, signature common.Bytes96) error {
+	_, found, err := ReadExecutionPayloadEnvelopeSignature(tx, slot, blockRoot)
+	if err != nil || found {
+		return err
+	}
+	return WriteExecutionPayloadEnvelopeSignature(tx, slot, blockRoot, signature)
+}
+
+func ReadExecutionPayloadEnvelopeSignature(tx kv.Tx, slot uint64, blockRoot common.Hash) (common.Bytes96, bool, error) {
+	value, err := tx.GetOne(kv.ExecutionPayloadEnvelopeSignatures, dbutils.BlockBodyKey(slot, blockRoot))
+	if err != nil {
+		return common.Bytes96{}, false, err
+	}
+	if len(value) != len(common.Bytes96{}) {
+		return common.Bytes96{}, false, nil
+	}
+	var signature common.Bytes96
+	copy(signature[:], value)
+	return signature, true, nil
 }
 
 // WriteExecutionPayloadEnvelopeIndicies writes execution block number and hash indices
@@ -310,13 +364,35 @@ func TruncateCanonicalChain(tx kv.RwTx, slot uint64) error {
 	})
 }
 
+func DeleteCanonicalRootsBetween(tx kv.RwTx, parentSlot, childSlot uint64) error {
+	if childSlot <= parentSlot+1 {
+		return nil
+	}
+	_, err := tx.DeleteRange(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1), base_encoding.Encode64ToBytes4(childSlot), 0)
+	return err
+}
+
+func DeleteCanonicalRootsAboveParent(tx kv.RwTx, parentRoot common.Hash, slot uint64) error {
+	parentSlot, err := ReadBlockSlotByBlockRoot(tx, parentRoot)
+	if err != nil || parentSlot == nil {
+		return err
+	}
+	for i := *parentSlot + 1; i < slot; i++ {
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func RangeBlockRoots(tx kv.Tx, fromSlot, toSlot uint64, fn func(slot uint64, beaconBlockRoot common.Hash) bool) error {
 	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
 	if err != nil {
 		return err
 	}
 	defer cursor.Close()
-	for k, v, err := cursor.Seek(base_encoding.Encode64ToBytes4(fromSlot)); err == nil && k != nil && base_encoding.Decode64FromBytes4(k) <= toSlot; k, v, err = cursor.Next() {
+	k, v, err := cursor.Seek(base_encoding.Encode64ToBytes4(fromSlot))
+	for ; err == nil && k != nil && base_encoding.Decode64FromBytes4(k) <= toSlot; k, v, err = cursor.Next() {
 		if !fn(base_encoding.Decode64FromBytes4(k), common.BytesToHash(v)) {
 			break
 		}
@@ -329,22 +405,39 @@ func WriteBeaconBlock(tx kv.RwTx, block *cltypes.SignedBeaconBlock) error {
 	if err != nil {
 		return err
 	}
-	// take a buffer and encoder
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
-	encoder := getZstdWriter(buf)
-	defer putZstdWriter(encoder)
-	_, err = snapshot_format.WriteBlockForSnapshot(encoder, block, nil)
+	if err := compressBlock(buf, block); err != nil {
+		return err
+	}
+	return tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), bytes.Clone(buf.Bytes()))
+}
+
+func compressBlock(w io.Writer, block *cltypes.SignedBeaconBlock) error {
+	zstdWriterMu.Lock()
+	defer zstdWriterMu.Unlock()
+	zstdWriter.Reset(w)
+	defer zstdWriter.Reset(nil)
+	if _, err := snapshot_format.WriteBlockForSnapshot(zstdWriter, block, nil); err != nil {
+		return err
+	}
+	return zstdWriter.Close()
+}
+
+// ReadBlockRootsAtSlot returns the roots of the blocks stored at slot, canonical or not.
+func ReadBlockRootsAtSlot(tx kv.Tx, slot uint64) ([]common.Hash, error) {
+	cursor, err := tx.Cursor(kv.BeaconBlocks)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := encoder.Close(); err != nil {
-		return err
+	defer cursor.Close()
+	prefix := dbutils.EncodeBlockNumber(slot)
+	var roots []common.Hash
+	k, _, err := cursor.Seek(prefix)
+	for ; err == nil && bytes.HasPrefix(k, prefix); k, _, err = cursor.Next() {
+		roots = append(roots, common.BytesToHash(k[len(prefix):]))
 	}
-	if err := tx.Put(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot), bytes.Clone(buf.Bytes())); err != nil {
-		return err
-	}
-	return nil
+	return roots, err
 }
 
 func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, canonical bool) error {
@@ -387,18 +480,57 @@ func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, c
 	return nil
 }
 
+// PruneBlocks deletes at most snaptype.CaplinMergeLimit rows below to from each of the block
+// and envelope signature tables, so one call never holds a long write transaction; periodic
+// callers delete the rest later.
 func PruneBlocks(tx kv.RwTx, to uint64) error {
-	_, _, err := PruneBlocksLimit(tx, to, 0)
-	return err
+	if _, _, err := PruneBlocksLimit(tx, 0, to, snaptype.CaplinMergeLimit); err != nil {
+		return err
+	}
+	return PruneExecutionPayloadEnvelopeSignatures(tx, to)
 }
 
-func PruneBlocksLimit(tx kv.RwTx, to uint64, limit int) (deleted int, hasMore bool, err error) {
+func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
+	cursor, err := tx.RwCursor(kv.ExecutionPayloadEnvelopeSignatures)
+	if err != nil {
+		return err
+	}
+	defer cursor.Close()
+	deleted := 0
+	for key, _, err := cursor.First(); ; key, _, err = cursor.Next() {
+		if err != nil {
+			return err
+		}
+		if key == nil {
+			return nil
+		}
+		if len(key) != 40 {
+			continue
+		}
+		slot, err := dbutils.DecodeBlockNumber(key[:8])
+		if err != nil {
+			return err
+		}
+		if slot >= to {
+			return nil
+		}
+		if err := cursor.DeleteCurrent(); err != nil {
+			return err
+		}
+		deleted++
+		if deleted >= snaptype.CaplinMergeLimit {
+			return nil
+		}
+	}
+}
+
+func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.First(); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

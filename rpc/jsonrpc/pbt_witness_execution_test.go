@@ -73,7 +73,7 @@ func pbtExecutionWitnessAt(t *testing.T, api *DebugAPIImpl, m *execmoduletester.
 	return result
 }
 
-func pbtStateAfterBlock(t *testing.T, m *execmoduletester.ExecModuleTester, number uint64) *state.IntraBlockState {
+func pbtStateAfterBlock(t *testing.T, m *execmoduletester.ExecModuleTester, number uint64) *state.TransactionState {
 	t.Helper()
 	tx, err := m.DB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
@@ -120,7 +120,7 @@ func TestPBinExecutionWitnessEndToEnd(t *testing.T) {
 			addTransaction(large, uint256.NewInt(0), pbtCorpusStoreCalldata(common.BigToHash(big.NewInt(2)), 7))
 		}
 	})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	for number := uint64(1); number <= 7; number++ {
 		result := pbtExecutionWitnessAt(t, api, m, number)
 		requirePbtBlockReceipts(t, m, number)
@@ -164,7 +164,7 @@ func TestPBinWitnessConsecutiveDeploys(t *testing.T) {
 		runtime[len(runtime)-1] = byte(i)
 		addContract(uint256.NewInt(0), pbtCorpusDeployCode(runtime))
 	})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	witnesses := make([]*ExecutionWitnessResult, 0, 3)
 	for number := uint64(1); number <= 3; number++ {
 		result := pbtExecutionWitnessAt(t, api, m, number)
@@ -186,7 +186,7 @@ func TestPBinWitnessConsecutiveDeploys(t *testing.T) {
 func TestPBinExecutionWitnessEmptyBlock(t *testing.T) {
 	api, m := pbinWitnessFixtureWithGeneratorNNoSystemCalls(t, 1000, 2, func(int, *blockgen.BlockGen, func(common.Address, *uint256.Int, []byte), func(*uint256.Int, []byte), func(types.Transaction), func(common.Address, *uint256.Int, []byte)) {
 	})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	tx, err := m.DB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -208,7 +208,7 @@ func TestPBinExecutionWitnessFreshAccountAndContract(t *testing.T) {
 		}
 		addTransaction(common.HexToAddress("0x7300000000000000000000000000000000000000"), uint256.NewInt(0), nil)
 	})
-	repairPBinPreForkShadows(t, m, 1000)
+
 	for number := uint64(1); number <= 2; number++ {
 		require.NotEmpty(t, pbtExecutionWitnessAt(t, api, m, number).State)
 	}

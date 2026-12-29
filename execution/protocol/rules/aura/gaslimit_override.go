@@ -23,6 +23,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -65,24 +66,32 @@ func (c *AuRa) HasGasLimitContract() bool {
 	return len(c.cfg.BlockGasLimitContractTransitions) != 0
 }
 
-func (c *AuRa) GetBlockGasLimitFromContract(_ *chain.Config, syscall rules.SystemCall) uint64 {
+func (c *AuRa) GetBlockGasLimitFromContract(_ *chain.Config, syscall rules.SystemCall) (uint64, error) {
 	// var blockLimitContract
 	addr, ok := c.cfg.BlockGasLimitContractTransitions[0]
 	if !ok {
-		return 0
+		return 0, nil
 	}
-	gasLimit := callBlockGasLimitAbi(addr, syscall)
-	return gasLimit.Uint64()
+	gasLimit, err := callBlockGasLimitAbi(addr, syscall)
+	if err != nil {
+		return 0, err
+	}
+	return gasLimit.Uint64(), nil
 }
 
-func (c *AuRa) verifyGasLimitOverride(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.IntraBlockState, syscallCustom rules.SysCallCustom) error {
+func (c *AuRa) verifyGasLimitOverride(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header, state *state.TransactionState, syscallCustom rules.SysCallCustom) error {
 	// IsPoSHeader check is necessary as merge.go calls Initialize on AuRa indiscriminately
 	gasLimitOverride := c.HasGasLimitContract() && !misc.IsPoSHeader(header)
 	if gasLimitOverride {
 		syscallPrevHeader := func(addr accounts.Address, data []byte) ([]byte, error) {
 			return syscallCustom(addr, data, state, chain.GetHeaderByHash(header.ParentHash), true)
 		}
-		blockGasLimit := c.GetBlockGasLimitFromContract(config, syscallPrevHeader)
+		blockGasLimit, err := c.GetBlockGasLimitFromContract(config, syscallPrevHeader)
+		if err != nil {
+			// A contract that fails sets no limit, the same as one that returns nothing.
+			log.Warn("[aura] block gas limit contract call failed, gas limit not overridden", "block", header.Number.Uint64(), "err", err)
+			return nil
+		}
 
 		if blockGasLimit > 0 {
 			if header.GasLimit != blockGasLimit {

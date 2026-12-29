@@ -27,29 +27,19 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol/rules"
 )
-
-// Draws a validator nonce modulo number of validators.
-func GetFromValidatorSet(set ValidatorSet, parent common.Hash, nonce uint, call rules.Call) (common.Address, error) {
-	//d, err := set.defaultCaller(parent)
-	//if err != nil {
-	//	return common.Address{}, err
-	//}
-	return set.getWithCaller(parent, nonce, call)
-}
 
 func newValidatorSetFromJson(j *chain.ValidatorSetJson, posdaoTransition *uint64) ValidatorSet {
 	if j.List != nil {
 		return &SimpleList{validators: j.List}
 	}
 	if j.SafeContract != nil {
-		return NewValidatorSafeContract(*j.SafeContract, posdaoTransition, nil)
+		return NewValidatorSafeContract(*j.SafeContract, posdaoTransition)
 	}
 	if j.Contract != nil {
 		return &ValidatorContract{
 			contractAddress:  *j.Contract,
-			validators:       NewValidatorSafeContract(*j.Contract, posdaoTransition, nil),
+			validators:       NewValidatorSafeContract(*j.Contract, posdaoTransition),
 			posdaoTransition: posdaoTransition,
 		}
 	}

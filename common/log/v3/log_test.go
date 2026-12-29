@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"regexp"
 	"runtime"
@@ -90,7 +91,7 @@ func TestCtx(t *testing.T) {
 	t.Parallel()
 
 	l, _, r := testLogger()
-	l.Info("", Ctx{"x": 1, "y": "foo", "tester": t})
+	l.Info("", Ctx{"x": 1, "y": "foo", "tester": t}) //nolint:loggercheck // a single Ctx is expanded into pairs
 	if len(r.Ctx) != 6 {
 		t.Fatalf("Expecting Ctx tansformed into %d ctx args, got %d: %v", 6, len(r.Ctx), r.Ctx)
 	}
@@ -153,6 +154,45 @@ func TestJSONMap(t *testing.T) {
 	checkMap("name", mv["name"])
 	checkMap("age", mv["age"])
 	checkMap("language", mv["language"])
+}
+
+func TestJSONFormatMarshalErrorNotLineSeparated(t *testing.T) {
+	t.Parallel()
+
+	l, buf := testFormatter(JsonFormatEx(false, false))
+	l.Info("invalid value", "value", math.NaN())
+
+	if !json.Valid(buf.Bytes()) || bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+		t.Fatalf("want JSON without a trailing newline, got %q", buf.Bytes())
+	}
+}
+
+func TestJSONFormatMarshalErrorDoesNotJoinNextRecord(t *testing.T) {
+	t.Parallel()
+
+	l, buf := testFormatter(JsonFormat())
+	l.Info("invalid value", "value", math.Inf(1))
+	l.Info("next record")
+
+	lines := bytes.Split(bytes.TrimSuffix(buf.Bytes(), []byte("\n")), []byte("\n"))
+	if len(lines) != 2 {
+		t.Fatalf("got %d log lines, want 2 (output: %q)", len(lines), buf.Bytes())
+	}
+	for i, line := range lines {
+		if !json.Valid(line) {
+			t.Errorf("line %d is not valid JSON: %s", i, line)
+		}
+	}
+	if !bytes.Contains(lines[0], []byte(errorKey)) {
+		t.Errorf("first line does not contain %q: %s", errorKey, lines[0])
+	}
+	var v map[string]any
+	if err := json.Unmarshal(lines[1], &v); err != nil {
+		t.Fatalf("second line is not decodable: %v (output: %q)", err, lines[1])
+	}
+	if v["msg"] != "next record" {
+		t.Errorf("second line msg: got %v, want %q", v["msg"], "next record")
+	}
 }
 
 type testtype struct {
@@ -271,7 +311,7 @@ func TestMapCtx(t *testing.T) {
 	t.Parallel()
 
 	l, _, r := testLogger()
-	l.Crit("test", Ctx{"foo": "bar"})
+	l.Crit("test", Ctx{"foo": "bar"}) //nolint:loggercheck // a single Ctx is expanded into pairs
 
 	if len(r.Ctx) != 2 {
 		t.Fatalf("Wrong context length, got %d, expected %d", len(r.Ctx), 2)
@@ -342,9 +382,9 @@ func TestNetHandler(t *testing.T) {
 	}()
 
 	lg := New()
-	h, err := NetHandler("tcp", l.Addr().String(), LogfmtFormat())
-	if err != nil {
-		t.Fatal(err)
+	h, handlerErr := NetHandler("tcp", l.Addr().String(), LogfmtFormat())
+	if handlerErr != nil {
+		t.Fatal(handlerErr)
 	}
 	lg.SetHandler(h)
 	lg.Info("test", "x", 1)

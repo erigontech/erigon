@@ -24,7 +24,9 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"fmt"
+	"math"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -50,13 +52,17 @@ import (
 	"github.com/erigontech/erigon/common"
 	libkzg "github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/iouring"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader/downloadercfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/metrics"
@@ -64,6 +70,8 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -120,7 +128,7 @@ var (
 	}
 	DevSlotTimeFlag = cli.IntFlag{
 		Name:  "dev.slot-time",
-		Usage: "Slot duration in seconds for PoS dev mode (minimum: 2)",
+		Usage: "Slot duration in seconds for PoS dev mode (minimum: 2, maximum: 3600)",
 		Value: 6,
 	}
 	ChainFlag = cli.StringFlag{
@@ -149,6 +157,10 @@ var (
 	OverrideBinaryTrieFlag = cli.Uint64Flag{
 		Name:  "override.binary-trie",
 		Usage: "Manually specify the EIP-8297 binary trie fork time (binaryTrieTime), overriding the bundled setting",
+	}
+	OverrideGenesisFlag = cli.StringFlag{
+		Name:  "override.genesis",
+		Usage: "Load the genesis block and chain config from this JSON file instead of the --chain network's; written on first start like `erigon init`, and must match a genesis already in the datadir",
 	}
 	KeepStoredChainConfigFlag = cli.BoolFlag{
 		Name:  "keep.stored.chain.config",
@@ -209,7 +221,7 @@ var (
 	}
 	TxPoolAccountSlotsFlag = cli.Uint64Flag{
 		Name:  "txpool.accountslots",
-		Usage: "Minimum number of executable transaction slots guaranteed per account",
+		Usage: "Per-sender spam threshold for ordinary transactions received from peers",
 		Value: txpoolcfg.DefaultConfig.AccountSlots,
 	}
 	TxPoolBlobSlotsFlag = cli.Uint64Flag{
@@ -252,6 +264,11 @@ var (
 		Usage: "Evict queued transactions from senders with no on-chain state changes for this duration (e.g. 3h, 2h30m; 0 to disable)",
 		Value: txpoolcfg.DefaultConfig.QueuedDormancyDuration,
 	}
+	TxPoolNewPeerAnnouncementsFlag = cli.Uint64Flag{
+		Name:  "txpool.newpeer.announcements",
+		Usage: "Maximum number of transaction hashes announced to a newly connected peer, pending first, then base-fee; queued are never announced (0 = no limit)",
+		Value: txpoolcfg.DefaultConfig.NewPeerAnnouncementsLimit,
+	}
 
 	// Block builder/proposer settings
 	ProposingDisableFlag = cli.BoolFlag{
@@ -276,10 +293,6 @@ var (
 		Usage: "Cap the number of blob transactions included in a built block",
 	}
 
-	VMEnableDebugFlag = cli.BoolFlag{
-		Name:  "vmdebug",
-		Usage: "Record information useful for VM and contract debugging",
-	}
 	InsecureUnlockAllowedFlag = cli.BoolFlag{
 		Name:  "allow-insecure-unlock",
 		Usage: "Allow insecure account unlocking when account-related RPCs are exposed by http",
@@ -400,6 +413,11 @@ var (
 		Usage: "Enable compression over HTTP-RPC. Use --http.compression=false to disable it",
 		Value: true,
 	}
+	HttpCompressionLoopbackFlag = cli.BoolFlag{
+		Name:  "http.compression.loopback",
+		Usage: "Also compress HTTP-RPC responses to clients connecting from a loopback address (127.0.0.1, ::1). Off by default: on loopback compression only costs CPU and latency. Requests with an X-Forwarded-For or Forwarded header are treated as remote. Enable it when a reverse proxy on the same host sets neither header and does not compress itself",
+		Value: false,
+	}
 	WsCompressionFlag = cli.BoolFlag{
 		Name:  "ws.compression",
 		Usage: "Enable compression over WebSocket (enabled by default in case WS-RPC is enabled). Use --ws.enabled=false to disable it",
@@ -460,7 +478,7 @@ var (
 	}
 	DBReadConcurrencyFlag = cli.IntFlag{
 		Name:  "db.read.concurrency",
-		Usage: "Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers when --experimental.parallel-commitment is on, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon uses the value as given. To actually reduce read concurrency, lower --exec.workers instead",
+		Usage: "Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead",
 		Value: httpcfg.DefaultDBReadConcurrency(),
 	}
 	RpcMaxConcurrentRequestsFlag = cli.IntFlag{
@@ -534,12 +552,6 @@ var (
 	TxpoolApiAddrFlag = cli.StringFlag{
 		Name:  "txpool.api.addr",
 		Usage: "TxPool api network address, for example: 127.0.0.1:9090 (default: use value of --private.api.addr)",
-	}
-
-	TraceMaxtracesFlag = cli.UintFlag{
-		Name:  "trace.maxtraces",
-		Usage: "Sets a limit on traces that can be returned in trace_filter",
-		Value: 200,
 	}
 
 	TLSFlag = cli.BoolFlag{
@@ -895,12 +907,6 @@ var (
 		Value: "",
 	}
 
-	AAFlag = cli.BoolFlag{
-		Name:  "aa",
-		Usage: "Enable AA transactions",
-		Value: false,
-	}
-
 	ConfigFlag = cli.StringFlag{
 		Name:  "config",
 		Usage: "Sets erigon flags from YAML/TOML file",
@@ -954,7 +960,8 @@ var (
 	CaplinNATFlag = cli.StringFlag{
 		Name: "caplin.nat",
 		Usage: `NAT port mapping for Caplin P2P. Sets the external IP advertised in the discv5 ENR and libp2p
-		multiaddrs while the socket still binds to --caplin.discovery.addr (typically 0.0.0.0).
+		multiaddrs while the socket still binds to --caplin.discovery.addr (default 0.0.0.0), or to
+		--discovery.addr in the standalone caplin command (default 127.0.0.1).
 		Required when running inside Docker or behind NAT to allow incoming peer connections.
 		         ""               Default — no NAT, use bind address as-is
 		         "extip:1.2.3.4"  Explicit public IP (recommended for VPS/Docker with static IP)
@@ -1004,6 +1011,15 @@ var (
 		Name:  "caplin.validator-monitor",
 		Usage: "Enable caplin validator monitoring metrics",
 		Value: false,
+	}
+	EnableFastConfirmationFlag = cli.BoolFlag{
+		Name:    "caplin.fast-confirmation",
+		Aliases: []string{"enable-fast-confirmation"},
+		Usage:   "Use Caplin fast confirmations for the execution RPC safe block tag. Fork choice includes single gossip attestations and ignores aggregate votes for blocks newer than the attestation slot.",
+	}
+	CaplinAcceptAttesterSlashingsFlag = cli.BoolFlag{
+		Name:  "caplin.accept-attester-slashings",
+		Usage: "Accept attester slashings from ATTESTER_SLASHINGS_DISABLED_EPOCH on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.",
 	}
 	CaplinPayloadPreparationDisableFlag = cli.BoolFlag{
 		Name:  "caplin.payload-preparation.disable",
@@ -1085,34 +1101,64 @@ var (
 		Usage: "Print in logs RPC requests slower than given threshold: 100ms, 1s, 1m. Excluded methods: " + strings.Join(rpccfg.SlowLogBlackList, ","),
 		Value: 0,
 	}
+	CaplinPruneModeFlag = cli.StringFlag{
+		Name:  "caplin.prune.mode",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal (default) keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal.",
+	}
+	CaplinPruneDistanceFlag = cli.StringFlag{
+		Name:  "caplin.prune.distance",
+		Usage: "beacon blocks to keep beyond the block serving window: keep-all (a number is not available yet)",
+	}
+	CaplinPruneSidecarsFlag = cli.StringFlag{
+		Name:  "caplin.prune.sidecars",
+		Usage: "A slot count keeps blobs and data column sidecars for that many slots behind the current slot. The minimum is one serving window. Caplin backfills only one window for a slot count. from:<slot> keeps blobs from that slot. keep-all keeps all blobs. Both need --caplin.prune.distance=keep-all and keep data column sidecars only for the serving window. Any value makes Caplin take all data columns and store whole blobs.",
+	}
+	CaplinPruneStatesFlag = cli.StringFlag{
+		Name:  "caplin.prune.states",
+		Usage: "historical beacon states to keep: 0 or keep-all (keep-all needs --caplin.prune.distance=keep-all)",
+	}
 	CaplinArchiveBlocksFlag = cli.BoolFlag{
 		Name:  "caplin.blocks-archive",
-		Usage: "sets whether backfilling is enabled for caplin",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all) Download and keep all beacon blocks.",
 		Value: false,
 	}
 	CaplinArchiveStatesFlag = cli.BoolFlag{
 		Name:  "caplin.states-archive",
-		Usage: "enables archival node for historical states in caplin (it will enable block archival as well)",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all) Keep all beacon states and blocks.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "sets whether backfilling is enabled for caplin",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Archive blobs and beacon blocks. Changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
 		Value: false,
+	}
+	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
+		Name:  "caplin.blobs-archive-from-slot",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
+		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-immediate-backfill",
-		Usage: "sets whether caplin should immediately backfill blobs (4096 epochs)",
+		Usage: "(DEPRECATED: Use --caplin.prune.sidecars with the chain's sidecar window) Backfill one blob serving window.",
 		Value: false,
+	}
+	CaplinBlobsBackfillEndpointFlag = cli.StringSliceFlag{
+		Name:  "caplin.blobs-backfill-endpoint",
+		Usage: "beacon API endpoint that the blob backfill asks for a block's blobs before peers; repeat for fallback endpoints. Blobs are verified against the block before they are stored. Without a blob archive, Caplin backfills only the blob serving window.",
+	}
+	CaplinBlobsBackfillEndpointWorkersFlag = cli.IntFlag{
+		Name:  "caplin.blobs-backfill-endpoint-workers",
+		Usage: "number of KZG proofs the blob backfill computes at a time, one CPU each, for blobs from --caplin.blobs-backfill-endpoint whose proof the endpoint left out (up to twice as many blocks are fetched at a time; verifying them costs about 2% of computing proofs and is not limited). 0 picks a quarter of the CPUs the process may use (GOMAXPROCS, which follows a container's CPU limit), at least 1; set it to the CPUs the node can spare (lower keeps a validator node responsive, a dedicated archive node can use more)",
+		Value: 0,
 	}
 	CaplinDisableBlobPruningFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-no-pruning",
-		Usage: "disable blob pruning in caplin",
+		Usage: "(DEPRECATED: No replacement) Disable blob pruning in Caplin.",
 		Value: false,
 	}
 	CaplinColumnKeepSlotsFlag = cli.Uint64Flag{
 		Name:  "caplin.columns-keep-slots",
-		Usage: "number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
+		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
 		Value: 0,
 	}
 	CaplinDisableCheckpointSyncFlag = cli.BoolFlag{
@@ -1179,9 +1225,15 @@ var (
 		Usage: "Use to override the default p2p listen port (defaults to 23102)",
 	}
 	ExperimentalParallelCommitmentFlag = cli.BoolFlag{
-		Name:  "experimental.parallel-commitment",
-		Usage: "Compute commitment on the parallel trie (ParallelPatriciaHashed). Pass =false for the sequential trie.",
-		Value: statecfg.DefaultParallelCommitment,
+		Name:   "experimental.parallel-commitment",
+		Usage:  "(DEPRECATED: No longer has any effect) Commitment always runs on the parallel trie.",
+		Value:  true,
+		Hidden: true,
+	}
+	ExperimentalCommitmentV3Flag = cli.BoolFlag{
+		Name:  "experimental.commitment-v3",
+		Usage: "Compute commitment on the v3 trie.",
+		Value: statecfg.DefaultCommitmentV3,
 	}
 	// ExperimentalBinCommitmentFlag selects the EIP-8297 binary commitment trie.
 	// A whole-datadir property: honoured on a fresh datadir, persisted to
@@ -1199,11 +1251,6 @@ var (
 		// Empty, not "keccak": an unset flag must stay distinguishable from an
 		// explicit one, which a hex datadir refuses.
 		Value: "",
-	}
-	ExperimentalCommitmentV3Flag = cli.BoolFlag{
-		Name:  "experimental.commitment-v3",
-		Usage: "Compute commitment on the v3 trie. Takes precedence over --experimental.parallel-commitment.",
-		Value: statecfg.DefaultCommitmentV3,
 	}
 	GDBMeFlag = cli.BoolFlag{
 		Name:  "gdbme",
@@ -1293,9 +1340,10 @@ var (
 		Value: false,
 	}
 	ExecNoPruneFlag = cli.BoolFlag{
-		Name:  "exec.no-prune",
-		Usage: "Disable all DB pruning: state-aggregator (Domain/InvertedIndex) plus stage-level pruning (Execution: ChangeSets3/BlockAccessList; TxLookup; Snapshots: PruneAncientBlocks/canonical markers/retirement) (equivalent to NO_PRUNE=true). Diagnostic / perf-comparison use only.",
-		Value: false,
+		Name:    "debug.exec.no-prune",
+		Aliases: []string{"exec.no-prune"},
+		Usage:   "Disable all DB pruning: state-aggregator (Domain/InvertedIndex) plus stage-level pruning (Execution: ChangeSets3/BlockAccessList; TxLookup; Snapshots: PruneAncientBlocks/canonical markers/old transaction files; block files are still built) (equivalent to NO_PRUNE=true). Diagnostic / perf-comparison use only: chaindata grows without bound and --prune.mode is not enforced. The --exec.no-prune alias is deprecated and will be removed in the next release.",
+		Value:   false,
 	}
 	ExecNoBackgroundMaintenanceFlag = cli.BoolFlag{
 		Name:  "exec.no-background-maintenance",
@@ -1655,7 +1703,11 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 
 	cfg.Dirs.Log = logging.LogDirPath(ctx)
 
-	cfg.MdbxPageSize = flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	pageSize, err := flags.DBPageSizeFlagUnmarshal(ctx, DbPageSizeFlag.Name, DbPageSizeFlag.Usage)
+	if err != nil {
+		return err
+	}
+	cfg.MdbxPageSize = pageSize
 	if err := cfg.MdbxDBSizeLimit.UnmarshalText([]byte(ctx.String(DbSizeLimitFlag.Name))); err != nil {
 		return fmt.Errorf("failed to parse --%s: %w", DbSizeLimitFlag.Name, err)
 	}
@@ -1667,10 +1719,6 @@ func setDataDir(ctx *cli.Command, cfg *nodecfg.Config) error {
 	if szLimit%256 != 0 || szLimit < 256 {
 		return fmt.Errorf("invalid --%s: %s=%d, see: %s", DbSizeLimitFlag.Name, ctx.String(DbSizeLimitFlag.Name),
 			szLimit, DbSizeLimitFlag.Usage)
-	}
-
-	if err := cfg.Dirs.RenameOldVersions(false); err != nil {
-		return fmt.Errorf("failed to rename old versions: %w", err)
 	}
 
 	return nil
@@ -1692,7 +1740,8 @@ func setDataDirCobra(f *pflag.FlagSet, cfg *nodecfg.Config) {
 	}
 }
 
-func setGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
+// SetGPO applies the --gpo.* flags to cfg.
+func SetGPO(ctx *cli.Command, cfg *gaspricecfg.Config) {
 	if ctx.IsSet(GpoBlocksFlag.Name) {
 		cfg.Blocks = ctx.Int(GpoBlocksFlag.Name)
 	}
@@ -1751,11 +1800,13 @@ func setTxPool(ctx *cli.Command, dbDir string, fullCfg *ethconfig.Config) {
 	if ctx.IsSet(TxPoolGossipDisableFlag.Name) {
 		cfg.NoGossip = ctx.Bool(TxPoolGossipDisableFlag.Name)
 	}
-	cfg.AllowAA = ctx.Bool(AAFlag.Name)
 	cfg.LogEvery = 3 * time.Minute
 	cfg.CommitEvery = common.RandomizeDuration(ctx.Duration(TxPoolCommitEveryFlag.Name))
 	if ctx.IsSet(TxPoolQueuedDormancyFlag.Name) {
 		cfg.QueuedDormancyDuration = ctx.Duration(TxPoolQueuedDormancyFlag.Name)
+	}
+	if ctx.IsSet(TxPoolNewPeerAnnouncementsFlag.Name) {
+		cfg.NewPeerAnnouncementsLimit = ctx.Uint64(TxPoolNewPeerAnnouncementsFlag.Name)
 	}
 	cfg.DBDir = dbDir
 	fullCfg.TxPool = cfg
@@ -1907,6 +1958,8 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 }
 
 func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
+	cfg.CaplinConfig.EnableFastConfirmation = ctx.Bool(EnableFastConfirmationFlag.Name)
+	cfg.CaplinConfig.AcceptAttesterSlashings = ctx.Bool(CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.CaplinConfig.EnableEngineAPI = ctx.Bool(CaplinUseEngineApiFlag.Name)
 	cfg.CaplinConfig.DisableIPBlockLimits = ctx.Bool(CaplinIPBlockLimitsDisableFlag.Name)
 	trustedCIDRs := ctx.StringSlice(CaplinIPBlockLimitsTrustedCIDRsFlag.Name)
@@ -1914,29 +1967,65 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		Fatalf("Option %s: %v", CaplinIPBlockLimitsTrustedCIDRsFlag.Name, err)
 	}
 	cfg.CaplinConfig.TrustedCIDRs = trustedCIDRs
+	if !cfg.CaplinConfig.IsDevnet() {
+		cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
+		cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
+	}
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		cfg.CaplinConfig.ArchiveBlocks = ctx.Bool(CaplinArchiveBlocksFlag.Name) || ctx.Bool(CaplinArchiveStatesFlag.Name) || ctx.Bool(CaplinArchiveBlobsFlag.Name)
-		cfg.CaplinConfig.ArchiveBlobs = ctx.Bool(CaplinArchiveBlobsFlag.Name)
+		if caplinPruneFlagsSet(ctx) {
+			retention, err := caplinPruneRetention(ctx, cfg)
+			if err != nil {
+				Fatalf("%v", err)
+			}
+			cfg.CaplinConfig.Retention = retention
+		} else {
+			archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
+			archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
+			cfg.CaplinConfig.Retention = clparams.CaplinRetention{
+				Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
+				States:   archiveStates,
+				Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
+			}
+		}
+		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
+		if cfg.CaplinConfig.Retention.Sidecars.Slot > maxStart {
+			option := CaplinArchiveBlobsFromSlotFlag.Name
+			if ctx.IsSet(CaplinPruneSidecarsFlag.Name) {
+				option = CaplinPruneSidecarsFlag.Name
+			}
+			Fatalf("Option --%s must be at most %d to fit a full blob segment", option, maxStart)
+		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
-		cfg.CaplinConfig.ArchiveStates = ctx.Bool(CaplinArchiveStatesFlag.Name)
 	} else {
+		if caplinPruneFlagsSet(ctx) {
+			log.Warn("Caplin's prune flags are ignored when engine API is enabled")
+		}
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
 			log.Warn("Caplin's block backfilling is disabled when engine API is enabled")
 		}
 		if ctx.IsSet(CaplinArchiveStatesFlag.Name) {
 			log.Warn("Caplin's state backfilling is disabled when engine API is enabled")
 		}
-		if ctx.IsSet(CaplinArchiveBlobsFlag.Name) {
-			log.Warn("Caplin's blob backfilling is disabled when engine API is enabled")
+		if ctx.IsSet(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name) {
+			log.Warn("Caplin's blob archive flags are ignored when engine API is enabled")
 		}
-		if ctx.IsSet(CaplinImmediateBlobBackfillFlag.Name) {
-			log.Warn("Caplin's immediate blob backfilling is disabled when engine API is enabled")
+		if ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) {
+			log.Warn("Caplin still backfills one blob serving window when engine API is enabled")
 		}
 	}
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
+	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
+		if u, err := url.Parse(endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			// The value is not echoed: it can carry an API key.
+			Fatalf("Option %s: value %d is not an http or https URL", CaplinBlobsBackfillEndpointFlag.Name, i+1)
+		}
+		cfg.CaplinConfig.BlobsBackfillEndpoints = append(cfg.CaplinConfig.BlobsBackfillEndpoints, endpoint)
+	}
+	cfg.CaplinConfig.BlobsBackfillEndpointWorkers = ctx.Int(CaplinBlobsBackfillEndpointWorkersFlag.Name)
 	cfg.CaplinConfig.SnapshotGenerationEnabled = ctx.Bool(CaplinEnableSnapshotGeneration.Name)
 	cfg.CaplinConfig.DisabledCheckpointSync = ctx.Bool(CaplinDisableCheckpointSyncFlag.Name)
 	cfg.CaplinConfig.ResumeMaxStalenessEpochs = ctx.Uint64(CaplinResumeMaxStalenessEpochsFlag.Name)
@@ -1948,8 +2037,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	if checkpointUrls := ctx.StringSlice(CaplinCheckpointSyncUrlFlag.Name); len(checkpointUrls) > 0 {
 		clparams.ConfigurableCheckpointsURLs = checkpointUrls
 	}
-	cfg.CaplinConfig.CustomConfigPath = ctx.String(CaplinCustomConfigFlag.Name)
-	cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 }
 
 // CheckExclusive verifies that only a single instance of the provided flags was
@@ -1993,20 +2080,119 @@ func CheckExclusive(ctx *cli.Command, args ...any) {
 	}
 }
 
-func setParallelCommitment(ctx *cli.Command) {
+func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 	if ctx.IsSet(ExperimentalParallelCommitmentFlag.Name) {
-		statecfg.ExperimentalParallelCommitment = ctx.Bool(ExperimentalParallelCommitmentFlag.Name)
+		logger.Warn("[DEPRECATED] --experimental.parallel-commitment has no effect; commitment always runs on the parallel trie")
 	}
-	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
-		v3 := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
-		if !v3 && statecfg.ExperimentalCommitmentV3 {
-			Fatalf("--%s=false conflicts with COMMITMENT_V3=true", ExperimentalCommitmentV3Flag.Name)
-		}
-		statecfg.ExperimentalCommitmentV3 = v3
-		if statecfg.ExperimentalCommitmentV3 {
-			statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	for _, name := range []string{"COMMITMENT_PARALLEL", dbg.ErigonEnvPrefix + "COMMITMENT_PARALLEL"} {
+		if _, ok := os.LookupEnv(name); ok {
+			logger.Warn("[DEPRECATED] " + name + " has no effect; commitment always runs on the parallel trie")
 		}
 	}
+}
+
+func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
+	v3, found, _, err := selectCommitmentV3(dirs, ctx)
+	if err != nil {
+		Fatalf("%v", err)
+	}
+	if found {
+		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
+		if !v3 {
+			warnLegacyCommitmentDatadir(dirs, chain, logger, !snCfg.NoDownloader && !snCfg.DisableDownloadE3, hasSnapshotListOverride(snCfg))
+		}
+	}
+}
+
+func CheckCommitmentV3Env() error {
+	_, _, _, err := commitmentV3Env()
+	return err
+}
+
+func commitmentV3Env() (v3, set bool, name string, err error) {
+	name = "COMMITMENT_V3"
+	value, set := os.LookupEnv(name)
+	if !set {
+		name = dbg.ErigonEnvPrefix + name
+		value, set = os.LookupEnv(name)
+	}
+	if !set || value == "" {
+		return false, false, "", nil
+	}
+	switch {
+	case strings.EqualFold(value, "true"):
+		return true, true, name, nil
+	case strings.EqualFold(value, "false"):
+		return false, true, name, nil
+	default:
+		return false, true, name, fmt.Errorf("%s=%q is invalid; accepted values are true or false", name, value)
+	}
+}
+
+func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, envName string, err error) {
+	return selectCommitmentV3(dirs, nil)
+}
+
+func selectCommitmentV3(dirs datadir.Dirs, cmd *cli.Command) (v3, found bool, envName string, err error) {
+	v3, explicit, name, err := commitmentV3Env()
+	if err != nil {
+		return false, false, "", err
+	}
+	if cmd != nil && cmd.IsSet(ExperimentalCommitmentV3Flag.Name) {
+		on := cmd.Bool(ExperimentalCommitmentV3Flag.Name)
+		if explicit && v3 != on {
+			return false, false, "", fmt.Errorf("--%s=%t conflicts with %s=%t", ExperimentalCommitmentV3Flag.Name, on, name, v3)
+		}
+		v3, explicit, name = on, true, "--"+ExperimentalCommitmentV3Flag.Name
+	}
+	settings, err := dbstate.ReadErigonDBSettings(dirs)
+	if err != nil && !os.IsNotExist(err) {
+		return false, false, "", err
+	}
+	variant := dbstate.TrieVariantHex
+	if settings != nil {
+		variant = settings.TrieVariantName()
+	} else if statecfg.ExperimentalBinCommitment || cmd != nil && cmd.Bool(ExperimentalBinCommitmentFlag.Name) {
+		variant = dbstate.TrieVariantBin
+		if statecfg.ExperimentalHexBinCommitment {
+			variant = dbstate.TrieVariantHexBin
+		}
+	}
+	if variant == dbstate.TrieVariantBin || variant == dbstate.TrieVariantHexBin {
+		required := variant == dbstate.TrieVariantHexBin
+		if explicit && v3 != required {
+			return false, false, "", fmt.Errorf("%s=%t conflicts with trie_variant=%q, which requires --%s=%t", name, v3, variant, ExperimentalCommitmentV3Flag.Name, required)
+		}
+		v3 = required
+	} else if !explicit {
+		v3, found, err = dbstate.CommitmentV3OfFiles(dirs)
+		if err != nil || !found {
+			return false, false, "", err
+		}
+	}
+	statecfg.SetCommitmentV3(v3)
+	return v3, found, name, nil
+}
+
+func hasSnapshotListOverride(snCfg ethconfig.BlocksFreezing) bool {
+	return snapcfg.HasPreverifiedOverride() || snCfg.ChainTomlURL != "" || snCfg.P2PManifest
+}
+
+func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Logger, downloadsEnabled, snapshotListOverride bool) {
+	logger.Warn("[commitment] the datadir holds legacy commitment, so erigon keeps the legacy commitment trie; new datadirs use the v3 trie")
+	if _, known := snapcfg.KnownCfg(chain); known && downloadsEnabled {
+		if snapshotListOverride {
+			logger.Warn("[commitment] the snapshot list override must be removed before moving this node to the v3 trie")
+		} else {
+			datadirArg := `"` + dirs.DataDir + `"`
+			if runtime.GOOS != "windows" {
+				datadirArg = dir.ShellQuote(dirs.DataDir)
+			}
+			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
+			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
+		}
+	}
+	logger.Warn(fmt.Sprintf("[commitment] to keep the legacy trie without these warnings, start erigon with --%s=false", ExperimentalCommitmentV3Flag.Name))
 }
 
 // RpcGasCap reads the rpc.gascap flag; the accessor must match its registered UintFlag type.
@@ -2015,7 +2201,8 @@ func RpcGasCap(ctx *cli.Command) uint64 {
 }
 
 // SetEthConfig applies eth-related command line flags to the config.
-func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) {
+// SetEthConfig returns a nil downloader config when an external downloader is used.
+func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg.Config, cfg *ethconfig.Config, logger log.Logger) (downloaderCfg *downloadercfg.Cfg) {
 	if !ctx.Bool(MCPDisableFlag.Name) && ctx.String(MCPAddrFlag.Name) != "" {
 		cfg.MCPAddress = fmt.Sprintf("%s:%d", ctx.String(MCPAddrFlag.Name), ctx.Uint(MCPPortFlag.Name))
 	}
@@ -2094,7 +2281,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	nodeConfig.Http.Snap = cfg.Snapshot
 
 	setEtherbase(ctx, cfg)
-	setGPO(ctx, &cfg.GPO)
+	SetGPO(ctx, &cfg.GPO)
 
 	setTxPool(ctx, nodeConfig.Dirs.TxPool, cfg)
 	setShutter(ctx, chain, nodeConfig, cfg)
@@ -2105,12 +2292,11 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if err := setBeaconAPI(ctx, cfg); err != nil {
 		log.Error("Failed to set beacon API", "err", err)
 	}
-	setCaplin(ctx, cfg)
 
-	cfg.AllowAA = ctx.Bool(AAFlag.Name)
 	cfg.Ethstats = ctx.String(EthStatsURLFlag.Name)
 
-	setParallelCommitment(ctx)
+	warnParallelCommitmentDeprecated(ctx, logger)
+	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
 
 	if ctx.Bool(ExperimentalBinCommitmentFlag.Name) {
 		cfg.ExperimentalBinCommitment = true
@@ -2165,13 +2351,11 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		dbg.FilesBlockingAsyncIO = false
 		dbg.FilesBlockingAsyncIOMultiPage = false
 	}
+	disableBALBatchPrefetchWithoutIOUring(iouring.Available())
 	if c := ctx.Int(DBReadConcurrencyFlag.Name); c > 0 {
 		warmupWorkers := dbg.BALCommitmentWarmupReaders()
 		blockReadAheadWorkers := dbg.ReadAheadWorkerReaders()
-		parallelCommitmentReaders := 0
-		if statecfg.ExperimentalParallelCommitment {
-			parallelCommitmentReaders = commitment.ParallelCommitmentReadTxs()
-		}
+		parallelCommitmentReaders := v2.ParallelCommitmentReadTxs() + v3.BranchPrefetchWorkers()
 		if limit := httpcfg.RoTxsLimit(c, cfg.ExecWorkerCount, parallelCommitmentReaders, warmupWorkers, blockReadAheadWorkers); int64(c) < limit {
 			logger.Warn("db.read.concurrency below the exec read-tx floor; raising to avoid a parallel-exec deadlock",
 				"configured", c, "using", limit, "execWorkers", cfg.ExecWorkerCount,
@@ -2184,6 +2368,9 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	}
 	if ctx.IsSet(ExecNoPruneFlag.Name) {
 		dbg.SetNoPrune(ctx.Bool(ExecNoPruneFlag.Name))
+	}
+	if dbg.NoPrune() {
+		logger.Warn("DB pruning is disabled by --debug.exec.no-prune or NO_PRUNE: chaindata grows without bound and --prune.mode is not enforced. This is a diagnostic setting, not for production; remove it unless you are sure you need it. The --exec.no-prune alias will be removed in the next release")
 	}
 	if ctx.IsSet(ExecNoBackgroundMaintenanceFlag.Name) {
 		dbg.SetNoBackgroundMaintenance(ctx.Bool(ExecNoBackgroundMaintenanceFlag.Name))
@@ -2218,7 +2405,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			Fatalf("ChainDB name is not recognized: %s %s", chain, err)
 			return
 		}
-		cfg.Genesis = spec.Genesis
+		cfg.Genesis = spec.Genesis()
 		SetDNSDiscoveryDefaults(cfg, spec)
 	case "":
 		if cfg.NetworkID == 1 {
@@ -2227,6 +2414,11 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	case networkname.Dev:
 		setDevnetEthConfig(ctx, cfg, logger)
 	}
+
+	if err := setOverrideGenesis(ctx, cfg); err != nil {
+		Fatalf("%v", err)
+	}
+	setCaplin(ctx, cfg)
 
 	if ctx.IsSet(OverrideOsakaFlag.Name) {
 		v := ctx.Uint64(OverrideOsakaFlag.Name)
@@ -2263,11 +2455,11 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 			// Unfortunately we don't take webseed URL here in the native format.
 			webseedsList = common.CliString2Array(ctx.String(WebSeedsFlag.Name))
 		} else {
-			if known, ok := snapcfg.GetEmbeddedWebseeds(chain); ok {
+			if known, ok := snapcfg.Webseeds(nodeCtx, chain); ok {
 				webseedsList = append(webseedsList, known...)
 			}
 		}
-		cfg.Downloader, err = downloadercfg.New(
+		downloaderCfg, err = downloadercfg.New(
 			nodeCtx,
 			cfg.Dirs,
 			version,
@@ -2289,7 +2481,13 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		if err != nil {
 			panic(err)
 		}
-		downloadernat.DoNat(nodeConfig.P2P.NAT, cfg.Downloader.ClientConfig, logger)
+		downloaderCfg.WaitPublicIp = downloadernat.DoNat(nodeConfig.P2P.NAT, downloaderCfg.ClientConfig, logger)
+		if ctx.Bool(DisableIPV6.Name) {
+			downloaderCfg.ClientConfig.DisableIPv6 = true
+		}
+		if ctx.Bool(DisableIPV4.Name) {
+			downloaderCfg.ClientConfig.DisableIPv4 = true
+		}
 	}
 
 	if ctx.IsSet(ErigondbDomainStepsInFrozenFileFlag.Name) {
@@ -2310,6 +2508,7 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.ErigondbDomainStepsInFrozenFile = &v
 	}
 	cfg.CommitmentPlainValues = CommitmentPlainValuesFromCtx(ctx)
+	return downloaderCfg
 }
 
 // CommitmentPlainValuesFromCtx returns the parsed --commitment.plainValues override:
@@ -2384,11 +2583,11 @@ func setDevnetEthConfig(ctx *cli.Command, cfg *ethconfig.Config, logger log.Logg
 	genesisTime := uint64(time.Now().Unix())
 	// Compute the EL genesis block hash so the beacon state's Eth1Data
 	// matches the actual chain genesis.
-	elGenesisBlock, ibs, err := genesiswrite.GenesisToBlock(cfg.Genesis, cfg.Dirs, logger)
+	elGenesisBlock, ts, err := genesiswrite.GenesisToBlock(cfg.Genesis)
 	if err != nil {
 		Fatalf("Failed to compute dev EL genesis hash: %v", err)
 	}
-	defer ibs.Close()
+	defer ts.Close()
 
 	elGenesisHash := elGenesisBlock.Hash()
 	beaconState, _, err := devgenesis.BuildGenesisState(seed, validatorCount, &beaconCfg, genesisTime, elGenesisHash)
@@ -2475,6 +2674,40 @@ func boolFlagOpt(ctx *cli.Command, flag *cli.BoolFlag) g.Option[bool] {
 	return g.None[bool]()
 }
 
+// setOverrideGenesis must run after chain defaults so they cannot replace
+// the supplied genesis or network ID, or restore default DNS discovery.
+func setOverrideGenesis(ctx *cli.Command, cfg *ethconfig.Config) error {
+	// An explicitly empty path must fail instead of selecting the default chain.
+	if !ctx.IsSet(OverrideGenesisFlag.Name) {
+		return nil
+	}
+	if ctx.IsSet(ChainFlag.Name) {
+		return fmt.Errorf("--%s and --%s are mutually exclusive", OverrideGenesisFlag.Name, ChainFlag.Name)
+	}
+	genesis, err := ReadGenesisFile(ctx.String(OverrideGenesisFlag.Name))
+	if err != nil {
+		return err
+	}
+	if !ctx.IsSet(NetworkIdFlag.Name) {
+		if !genesis.Config.ChainID.IsUint64() {
+			return fmt.Errorf("--%s: genesis chain id %v exceeds 64 bits, so --%s must be set to a nonzero network id", OverrideGenesisFlag.Name, genesis.Config.ChainID, NetworkIdFlag.Name)
+		}
+		networkID := genesis.Config.ChainID.Uint64()
+		// Sentry treats local status with network ID 0 as incomplete,
+		// so it cannot proceed with peer handshakes.
+		if networkID == 0 {
+			return fmt.Errorf("--%s: genesis chain id %v maps to network id 0, so --%s must be set to a nonzero network id", OverrideGenesisFlag.Name, genesis.Config.ChainID, NetworkIdFlag.Name)
+		}
+		cfg.NetworkID = networkID
+	}
+	cfg.Genesis = genesis
+	cfg.GenesisFromFile = true
+	if !ctx.IsSet(DNSDiscoveryFlag.Name) {
+		cfg.EthDiscoveryURLs = nil
+	}
+	return nil
+}
+
 // SetDNSDiscoveryDefaults configures DNS discovery with the given URL if
 // no URLs are set.
 func SetDNSDiscoveryDefaults(cfg *ethconfig.Config, spec chainspec.Spec) {
@@ -2521,4 +2754,17 @@ func CobraFlags(cmd *cobra.Command, urfaveCliFlagsLists ...[]cli.Flag) {
 			}
 		}
 	}
+}
+
+// disableBALBatchPrefetchWithoutIOUring turns the BAL batch prefetch off on every platform where io_uring cannot run
+// its reads, so the exec-side planner does not walk the BAL keys for nothing.
+func disableBALBatchPrefetchWithoutIOUring(ioUring bool) {
+	if !dbg.BALBatchPrefetch || ioUring {
+		return
+	}
+	if runtime.GOOS == "linux" {
+		log.Info("BAL batch prefetch needs io_uring, which is unavailable (unsupported kernel, or blocked by a seccomp sandbox such as Docker's default profile); disabling it")
+	}
+	dbg.BALBatchPrefetch = false
+	mmap.BatchPrefetch = false
 }

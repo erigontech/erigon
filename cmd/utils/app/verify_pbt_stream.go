@@ -12,13 +12,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
-	"encoding/gob"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -29,8 +29,8 @@ import (
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/artifact"
-	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/trie"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -52,13 +52,6 @@ func (p *pbtVerifyProgress) add(key []byte) {
 	}
 	p.next = now.Add(30 * time.Second)
 	p.logger.Info(p.msg, "phase", p.phase, "records", p.count, "key_prefix", hex.EncodeToString(key[:min(len(key), 8)]))
-}
-
-type pbtVerifyAccountRecord struct {
-	Nonce    uint64
-	Balance  []byte
-	Root     common.Hash
-	CodeHash common.Hash
 }
 
 type pbtVerifyKVReader struct {
@@ -133,115 +126,106 @@ func pbtVerifyFlushCollector(collector *etl.Collector, path, phase string) error
 	return err
 }
 
-func pbtVerifyEncode(value any) ([]byte, error) {
-	var buffer bytes.Buffer
-	err := gob.NewEncoder(&buffer).Encode(value)
-	return buffer.Bytes(), err
-}
-
-func pbtVerifyDecode(value []byte, target any) error {
-	return gob.NewDecoder(bytes.NewReader(value)).Decode(target)
-}
-
 func verifyPBTStreamingState(snapshot io.ReaderAt, snapshotSize int64, preimages io.ReaderAt, preimageSize int64, scratch string, maxCodeSize uint64) (common.Hash, error) {
-	headers, err := os.Create(filepath.Join(scratch, "headers.bin"))
-	if err != nil {
-		return common.Hash{}, fmt.Errorf("read snapshot: %w", err)
-	}
-	defer headers.Close()
-	headerEncoder := gob.NewEncoder(headers)
-	leaves := pbtVerifyNewCollector("pbt-verify-leaves", scratch)
-	codeActual := pbtVerifyNewCollector("pbt-verify-code-actual", scratch)
-	codeRequirements := pbtVerifyNewCollector("pbt-verify-code-requirements", scratch)
 	addresses := pbtVerifyNewCollector("pbt-verify-addresses", scratch)
-	joinedSlots := pbtVerifyNewCollector("pbt-verify-slots", scratch)
-	collectors := []*etl.Collector{leaves, codeActual, codeRequirements, addresses, joinedSlots}
-	defer func() {
-		for _, collector := range collectors {
-			collector.Close()
-		}
-	}()
-	cache := eip8297.DigestCache{Sum: pbtVerifyHash}
-	meta, err := artifact.ReadSnapshotStreamAt(snapshot, snapshotSize, artifact.SnapshotStreamCallbacks{
-		Header: func(header artifact.Header) error {
-			if header.Kind == 1 {
-				codeSize := dbstate.PBinIntegerUint64(header.CodeSize)
-				if codeSize > maxCodeSize {
-					return fmt.Errorf("%w: code size %d exceeds --max-code-size=%d", errVerifyPBTConfig, codeSize, maxCodeSize)
-				}
+	defer addresses.Close()
+	if err := pbtVerifyCollectAddresses(preimages, preimageSize, addresses); err != nil {
+		return common.Hash{}, fmt.Errorf("preimage records: %w", err)
+	}
+	addressPath := filepath.Join(scratch, "addresses.sorted")
+	if err := pbtVerifyFlushCollector(addresses, addressPath, "verify addresses"); err != nil {
+		return common.Hash{}, err
+	}
+	addressFile, addressReader, err := pbtVerifyOpenKV(addressPath)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer addressFile.Close()
+	accountFacts := pbtVerifyNewCollector("pbt-verify-mpt-accounts", scratch)
+	defer accountFacts.Close()
+	accountsPath := filepath.Join(scratch, "mpt-accounts.sorted")
+	codeRequirements := pbtVerifyNewCollector("pbt-verify-code-requirements", scratch)
+	defer codeRequirements.Close()
+	leavesPath := filepath.Join(scratch, "leaves.sorted")
+	codePath := filepath.Join(scratch, "code-actual.sorted")
+	err = pbtVerifySplitLeaves(snapshot, snapshotSize, leavesPath, codePath, func(header artifact.Header) error {
+		if header.Kind == 1 {
+			size := dbstate.PBinIntegerUint64(header.CodeSize)
+			if size > maxCodeSize {
+				return fmt.Errorf("%w: code size %d exceeds --max-code-size=%d", errVerifyPBTConfig, size, maxCodeSize)
 			}
-			if err := headerEncoder.Encode(header); err != nil {
+			var codeSize [8]byte
+			binary.BigEndian.PutUint64(codeSize[:], size)
+			if err := codeRequirements.Collect(header.CodeHash[:], codeSize[:]); err != nil {
 				return err
 			}
-			if header.Kind == 1 {
-				var codeSize [8]byte
-				binary.BigEndian.PutUint64(codeSize[:], dbstate.PBinIntegerUint64(header.CodeSize))
-				if err := codeRequirements.Collect(header.CodeHash[:], codeSize[:]); err != nil {
-					return err
-				}
-			}
-			return nil
-		},
+		}
+		key, address, ok, err := addressReader.next()
+		if err != nil {
+			return err
+		}
+		if !ok || !bytes.Equal(key, header.AddressHash[:]) || len(address) != length.Addr {
+			return fmt.Errorf("missing address preimage for %x", header.AddressHash)
+		}
+		account, err := pbtVerifyAccount(header, accountsPath)
+		if err != nil {
+			return err
+		}
+		return accountFacts.Collect(crypto.Keccak256(address), accounts.SerialiseV3(&account))
 	})
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("snapshot records: %w", err)
 	}
-	if err := headers.Sync(); err != nil {
+	if _, _, more, err := addressReader.next(); err != nil {
+		return common.Hash{}, err
+	} else if more {
+		return common.Hash{}, fmt.Errorf("surplus address row")
+	}
+	if err := pbtVerifyFlushCollector(accountFacts, accountsPath, "verify MPT accounts"); err != nil {
 		return common.Hash{}, err
 	}
-	leafProgress := pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "snapshot leaves", next: time.Now()}
-	root, err := dbstate.ForEachPBinArtifactLeaf(snapshot, snapshotSize, pbtVerifyHash, func(leaf dbstate.PBinLeaf) error {
-		leafProgress.add(leaf.Key)
-		if err := leaves.Collect(leaf.Key, leaf.Value); err != nil {
-			return err
-		}
-		if leaf.Key[0] == eip8297.CodeZone {
-			if err := codeActual.Collect(leaf.Key, leaf.Value); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return common.Hash{}, fmt.Errorf("snapshot leaf stream: %w", err)
-	}
-	if root != meta.Root {
-		return common.Hash{}, fmt.Errorf("pbt root %x differs from trailer %x", root, meta.Root)
-	}
-	if err := pbtVerifyCollectAddresses(preimages, preimageSize, addresses); err != nil {
-		return common.Hash{}, fmt.Errorf("preimage records: %w", err)
-	}
-	joinProgress := pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "preimage join", next: time.Now()}
-	if err := artifact.JoinAt(snapshot, snapshotSize, preimages, preimageSize, pbtVerifyHash, func(address common.Address, slot [32]byte) error {
-		joinProgress.add(address[:])
-		return joinedSlots.Collect(cache.StorageKey(address[:], slot[:]), append(append([]byte{}, address[:]...), slot[:]...))
-	}, scratch); err != nil {
-		return common.Hash{}, fmt.Errorf("join preimages: %w", err)
-	}
-	paths := make([]string, 5)
-	for i, pair := range []struct {
-		collector *etl.Collector
-		name      string
-	}{
-		{leaves, "leaves"},
-		{codeActual, "code-actual"},
-		{codeRequirements, "code-requirements"},
-		{addresses, "addresses"},
-		{joinedSlots, "joined-slots"},
-	} {
-		paths[i] = filepath.Join(scratch, pair.name+".sorted")
-		if err := pbtVerifyFlushCollector(pair.collector, paths[i], "verify "+pair.name); err != nil {
-			return common.Hash{}, err
-		}
+	requirementsPath := filepath.Join(scratch, "code-requirements.sorted")
+	if err := pbtVerifyFlushCollector(codeRequirements, requirementsPath, "verify code requirements"); err != nil {
+		return common.Hash{}, err
 	}
 	codeExpectedPath := filepath.Join(scratch, "code-expected.sorted")
-	if err := pbtVerifyGenerateCodeExpected(paths[2], codeExpectedPath, scratch); err != nil {
+	if err := pbtVerifyGenerateCodeExpected(requirementsPath, codeExpectedPath, scratch); err != nil {
 		return common.Hash{}, err
 	}
-	if err := pbtVerifyCode(paths[1], codeExpectedPath, scratch); err != nil {
+	if err := pbtVerifyCode(codePath, codeExpectedPath, scratch); err != nil {
 		return common.Hash{}, err
 	}
-	return pbtVerifyMPT(paths[0], paths[4], paths[3], headers.Name(), scratch)
+	return pbtVerifyMPT(snapshot, snapshotSize, preimages, preimageSize, leavesPath, accountsPath, scratch)
+}
+
+func pbtVerifySplitLeaves(snapshot io.ReaderAt, size int64, leavesPath, codePath string, onHeader func(artifact.Header) error) error {
+	storage, err := os.Create(leavesPath)
+	if err != nil {
+		return err
+	}
+	code, err := os.Create(codePath)
+	if err != nil {
+		return errors.Join(err, storage.Close())
+	}
+	slots := bufio.NewWriterSize(storage, 1<<20)
+	chunks := bufio.NewWriterSize(code, 1<<20)
+	progress := pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "snapshot leaves", next: time.Now()}
+	_, err = dbstate.WalkPBinArtifact(snapshot, size, pbtVerifyHash, onHeader, func(leaf dbstate.PBinLeaf) error {
+		progress.add(leaf.Key)
+		switch leaf.Key[0] {
+		case eip8297.CodeZone:
+			return pbtVerifyWriteKV(chunks, leaf.Key, leaf.Value)
+		case eip8297.AccountZone:
+			if leaf.Key[len(leaf.Key)-1] < eip8297.HeaderStorageOffset {
+				return nil
+			}
+		}
+		return pbtVerifyWriteKV(slots, leaf.Key, leaf.Value)
+	})
+	if err == nil {
+		err = errors.Join(slots.Flush(), chunks.Flush())
+	}
+	return errors.Join(err, storage.Close(), code.Close())
 }
 
 func pbtVerifyCollectAddresses(src io.ReaderAt, size int64, collector *etl.Collector) error {
@@ -371,7 +355,7 @@ func pbtVerifyCollectCodeRow(collector *etl.Collector, key, metadata, chunk []by
 	rowValue = append(rowValue, chunk...)
 	codeHash := common.BytesToHash(metadata[:32])
 	index := binary.BigEndian.Uint64(metadata[40:])
-	rowKey := append(append([]byte{}, codeHash[:]...), make([]byte, 8)...)
+	rowKey := slices.Concat(codeHash[:], make([]byte, 8))
 	binary.BigEndian.PutUint64(rowKey[32:], index)
 	return collector.Collect(rowKey, rowValue)
 }
@@ -382,14 +366,18 @@ func pbtVerifyCheckCodeRows(path string) error {
 		return err
 	}
 	defer f.Close()
-	key, value, ok, err := reader.next()
+	next := func() ([]byte, []byte, bool, error) {
+		key, value, ok, err := reader.next()
+		if ok && (len(key) != 40 || len(value) < 8 || len(value) > 8+eip8297.ValueLength || binary.BigEndian.Uint64(value) > uint64(^uint32(0))) {
+			return nil, nil, false, fmt.Errorf("%w: %s: invalid code row", errPBTVerifyScratchIO, path)
+		}
+		return key, value, ok, err
+	}
+	key, value, ok, err := next()
 	if err != nil {
 		return err
 	}
 	for ok {
-		if len(key) != 40 || len(value) < 8 || uint64(len(value)-8) > eip8297.ValueLength {
-			return fmt.Errorf("invalid code row")
-		}
 		codeHash := common.BytesToHash(key[:32])
 		codeSize := binary.BigEndian.Uint64(value[:8])
 		chunks := (codeSize + eip8297.ChunkDataLen - 1) / eip8297.ChunkDataLen
@@ -411,7 +399,7 @@ func pbtVerifyCheckCodeRows(path string) error {
 			written := min(uint64(eip8297.ChunkDataLen), codeSize-codeRead)
 			code = append(code, full[1:1+written]...)
 			codeRead += written
-			key, value, ok, err = reader.next()
+			key, value, ok, err = next()
 			if err != nil {
 				return err
 			}
@@ -439,190 +427,114 @@ func pbtVerifyCheckCodeRows(path string) error {
 	return nil
 }
 
-func pbtVerifyMPT(leavesPath, slotsPath, addressesPath, headersPath, scratch string) (common.Hash, error) {
+func pbtVerifyMPT(snapshot io.ReaderAt, snapshotSize int64, preimages io.ReaderAt, preimageSize int64, leavesPath, accountsPath, scratch string) (common.Hash, error) {
 	leafFile, leafReader, err := pbtVerifyOpenKV(leavesPath)
 	if err != nil {
 		return common.Hash{}, err
 	}
 	defer leafFile.Close()
-	slotFile, slotReader, err := pbtVerifyOpenKV(slotsPath)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	defer slotFile.Close()
 	storageRows := pbtVerifyNewCollector("pbt-verify-mpt-storage", scratch)
 	defer storageRows.Close()
-	leafKey, leafValue, leafOK, err := leafReader.next()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	slotKey, slotValue, slotOK, err := slotReader.next()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	for slotOK {
-		for leafOK && bytes.Compare(leafKey, slotKey) < 0 {
-			leafKey, leafValue, leafOK, err = leafReader.next()
-			if err != nil {
-				return common.Hash{}, err
-			}
-		}
-		if !leafOK || !bytes.Equal(leafKey, slotKey) {
-			return common.Hash{}, fmt.Errorf("missing joined leaf %x", slotKey)
-		}
-		if len(slotValue) != length.Addr+length.Hash || len(leafValue) != eip8297.ValueLength {
-			return common.Hash{}, fmt.Errorf("invalid joined storage row")
-		}
-		accountKey := crypto.Keccak256(slotValue[:length.Addr])
-		storageKey := crypto.Keccak256(slotValue[length.Addr:])
-		key := append(append(append([]byte{}, accountKey...), make([]byte, length.Incarnation)...), storageKey...)
-		if err := storageRows.Collect(key, bytes.TrimLeft(leafValue, "\x00")); err != nil {
-			return common.Hash{}, err
-		}
-		slotKey, slotValue, slotOK, err = slotReader.next()
+	cache := eip8297.DigestCache{Sum: pbtVerifyHash}
+	err = artifact.JoinAt(snapshot, snapshotSize, preimages, preimageSize, pbtVerifyHash, func(address common.Address, slot [32]byte) error {
+		leafKey, value, ok, err := leafReader.next()
 		if err != nil {
-			return common.Hash{}, err
+			return err
 		}
+		key := cache.StorageKey(address[:], slot[:])
+		if !ok || !bytes.Equal(leafKey, key) || len(value) != eip8297.ValueLength {
+			return fmt.Errorf("%w: %s: invalid joined leaf %x", errPBTVerifyScratchIO, leavesPath, key)
+		}
+		mptKey := slices.Concat(crypto.Keccak256(address[:]), crypto.Keccak256(slot[:]))
+		return storageRows.Collect(mptKey, bytes.TrimLeft(value, "\x00"))
+	}, scratch)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("join preimages: %w", err)
+	}
+	if _, _, more, err := leafReader.next(); err != nil {
+		return common.Hash{}, err
+	} else if more {
+		return common.Hash{}, fmt.Errorf("%w: %s: surplus storage leaf", errPBTVerifyScratchIO, leavesPath)
 	}
 	storagePath := filepath.Join(scratch, "mpt-storage.sorted")
 	if err := pbtVerifyFlushCollector(storageRows, storagePath, "verify storage"); err != nil {
 		return common.Hash{}, err
 	}
-	addressFile, addressReader, err := pbtVerifyOpenKV(addressesPath)
+	return pbtVerifyHashMPT(accountsPath, storagePath)
+}
+
+func pbtVerifyHashMPT(accountsPath, storagePath string) (common.Hash, error) {
+	accountFile, accountsIn, err := pbtVerifyOpenKV(accountsPath)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	defer addressFile.Close()
-	headerFile, err := os.Open(headersPath)
+	defer accountFile.Close()
+	storageFile, slots, err := pbtVerifyOpenKV(storagePath)
 	if err != nil {
 		return common.Hash{}, err
 	}
-	defer headerFile.Close()
-	headerDecoder := gob.NewDecoder(headerFile)
-	accountFacts := pbtVerifyNewCollector("pbt-verify-mpt-accounts", scratch)
-	defer accountFacts.Close()
-	addressKey, addressValue, addressOK, err := addressReader.next()
+	defer storageFile.Close()
+	var accountRoot, storageRoot trie.StateRoot
+	var encoded [1 + length.Hash]byte
+	progress := pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "MPT storage roots", next: time.Now()}
+	slot, value, more, err := slots.next()
 	if err != nil {
 		return common.Hash{}, err
 	}
 	for {
-		var record artifact.Header
-		if err := headerDecoder.Decode(&record); err != nil {
-			if errors.Is(err, io.EOF) {
-				break
-			}
-			return common.Hash{}, fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, headersPath, err)
+		key, data, ok, err := accountsIn.next()
+		if err != nil {
+			return common.Hash{}, err
 		}
-		for addressOK && bytes.Compare(addressKey, record.AddressHash[:]) < 0 {
-			addressKey, addressValue, addressOK, err = addressReader.next()
+		if !ok {
+			break
+		}
+		if len(key) != length.Hash {
+			return common.Hash{}, fmt.Errorf("%w: %s: invalid account key", errPBTVerifyScratchIO, accountsPath)
+		}
+		progress.add(key)
+		var account accounts.Account
+		if err := accounts.DeserialiseV3(&account, data); err != nil {
+			return common.Hash{}, fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, accountsPath, err)
+		}
+		if account.Balance.ByteLen() > 16 || account.Incarnation != 0 || !bytes.Equal(data, accounts.SerialiseV3(&account)) {
+			return common.Hash{}, fmt.Errorf("%w: %s: invalid account encoding", errPBTVerifyScratchIO, accountsPath)
+		}
+		for more && bytes.HasPrefix(slot, key) {
+			if len(slot) != 2*length.Hash || len(value) == 0 || len(value) > length.Hash {
+				return common.Hash{}, fmt.Errorf("%w: %s: invalid storage row", errPBTVerifyScratchIO, storagePath)
+			}
+			n := rlp.EncodeStringToBuf(value, encoded[:])
+			if err := storageRoot.Add(slot[length.Hash:], encoded[:n]); err != nil {
+				return common.Hash{}, fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, storagePath, err)
+			}
+			slot, value, more, err = slots.next()
 			if err != nil {
 				return common.Hash{}, err
 			}
 		}
-		if !addressOK || !bytes.Equal(addressKey, record.AddressHash[:]) || len(addressValue) != length.Addr {
-			return common.Hash{}, fmt.Errorf("missing address preimage for %x", record.AddressHash)
-		}
-		var address common.Address
-		copy(address[:], addressValue)
-		accountKey := crypto.Keccak256(address[:])
-		encoded, err := pbtVerifyEncode(record)
-		if err != nil {
-			return common.Hash{}, err
-		}
-		if err := accountFacts.Collect(accountKey, encoded); err != nil {
-			return common.Hash{}, err
-		}
-		addressKey, addressValue, addressOK, err = addressReader.next()
-		if err != nil {
-			return common.Hash{}, err
+		account.Root = storageRoot.Root()
+		if err := accountRoot.Add(key, account.RLP()); err != nil {
+			return common.Hash{}, fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, accountsPath, err)
 		}
 	}
-	if addressOK {
-		return common.Hash{}, fmt.Errorf("surplus address row")
+	if more {
+		return common.Hash{}, fmt.Errorf("%w: %s: surplus storage row for %x", errPBTVerifyScratchIO, storagePath, slot)
 	}
-	accountFactsPath := filepath.Join(scratch, "mpt-accounts.sorted")
-	if err := pbtVerifyFlushCollector(accountFacts, accountFactsPath, "verify MPT accounts"); err != nil {
-		return common.Hash{}, err
-	}
-	accountRows := pbtVerifyNewCollector("pbt-verify-mpt-account-rows", scratch)
-	defer accountRows.Close()
-	if err := pbtVerifyBuildAccountRows(accountFactsPath, storagePath, accountRows); err != nil {
-		return common.Hash{}, err
-	}
-	accountRowsPath := filepath.Join(scratch, "mpt-account-rows.sorted")
-	if err := pbtVerifyFlushCollector(accountRows, accountRowsPath, "verify MPT account rows"); err != nil {
-		return common.Hash{}, err
-	}
-	return pbtVerifyHashMPT(accountRowsPath)
+	return accountRoot.Root(), nil
 }
 
-func pbtVerifyBuildAccountRows(accountsPath, storagePath string, output *etl.Collector) error {
-	accountFile, accountReader, err := pbtVerifyOpenKV(accountsPath)
-	if err != nil {
-		return err
-	}
-	defer accountFile.Close()
-	storageFile, storageReader, err := pbtVerifyOpenKV(storagePath)
-	if err != nil {
-		return err
-	}
-	defer storageFile.Close()
-	storage := &pbtVerifyStorageIterator{reader: storageReader}
-	accountProgress := pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "MPT storage roots", next: time.Now()}
-	accountKey, accountValue, accountOK, err := accountReader.next()
-	if err != nil {
-		return err
-	}
-	for accountOK {
-		accountProgress.add(accountKey)
-		if len(accountKey) != length.Hash {
-			return fmt.Errorf("invalid account key")
-		}
-		var header artifact.Header
-		if err := pbtVerifyDecode(accountValue, &header); err != nil {
-			return fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, accountsPath, err)
-		}
-		storage.prefix = accountKey
-		root, err := trie.StreamHashIterator(storage, 40, trie.NewHashBuilder(false), false)
-		if err != nil {
-			return err
-		}
-		if storage.err != nil {
-			return storage.err
-		}
-		account, err := pbtVerifyAccount(header, root, accountsPath)
-		if err != nil {
-			return err
-		}
-		encoded, err := pbtVerifyEncode(account)
-		if err != nil {
-			return err
-		}
-		if err := output.Collect(accountKey, encoded); err != nil {
-			return err
-		}
-		accountKey, accountValue, accountOK, err = accountReader.next()
-		if err != nil {
-			return err
-		}
-	}
-	if storage.hasKey {
-		return fmt.Errorf("surplus storage row for %x", storage.key)
-	}
-	return nil
-}
-
-func pbtVerifyAccount(header artifact.Header, root common.Hash, path string) (pbtVerifyAccountRecord, error) {
+func pbtVerifyAccount(header artifact.Header, path string) (accounts.Account, error) {
 	if len(header.Nonce) > 8 {
-		return pbtVerifyAccountRecord{}, fmt.Errorf("%w: %s: header nonce has width %d", errPBTVerifyScratchIO, path, len(header.Nonce))
+		return accounts.Account{}, fmt.Errorf("%w: %s: header nonce has width %d", errPBTVerifyScratchIO, path, len(header.Nonce))
 	}
 	if len(header.CodeSize) > 4 {
-		return pbtVerifyAccountRecord{}, fmt.Errorf("%w: %s: header code size has width %d", errPBTVerifyScratchIO, path, len(header.CodeSize))
+		return accounts.Account{}, fmt.Errorf("%w: %s: header code size has width %d", errPBTVerifyScratchIO, path, len(header.CodeSize))
 	}
 	if len(header.Balance) > 16 {
-		return pbtVerifyAccountRecord{}, fmt.Errorf("%w: %s: header balance has width %d", errPBTVerifyScratchIO, path, len(header.Balance))
+		return accounts.Account{}, fmt.Errorf("%w: %s: header balance has width %d", errPBTVerifyScratchIO, path, len(header.Balance))
 	}
-	account := accounts.Account{Nonce: dbstate.PBinIntegerUint64(header.Nonce), Root: root}
+	account := accounts.Account{Nonce: dbstate.PBinIntegerUint64(header.Nonce)}
 	account.Balance.SetBytes(header.Balance)
 	switch header.Kind {
 	case 0:
@@ -630,89 +542,10 @@ func pbtVerifyAccount(header artifact.Header, root common.Hash, path string) (pb
 	case 1:
 		account.CodeHash = accounts.InternCodeHash(header.CodeHash)
 	case 2:
-		code := append(append([]byte{}, eip8297.DelegationMarker[:]...), header.Target[:]...)
+		code := slices.Concat(eip8297.DelegationMarker[:], header.Target[:])
 		account.CodeHash = accounts.InternCodeHash(common.BytesToHash(crypto.Keccak256(code)))
 	default:
-		return pbtVerifyAccountRecord{}, fmt.Errorf("%w: %s: unknown account kind %d", errPBTVerifyScratchIO, path, header.Kind)
+		return accounts.Account{}, fmt.Errorf("%w: %s: unknown account kind %d", errPBTVerifyScratchIO, path, header.Kind)
 	}
-	return pbtVerifyAccountRecord{Nonce: account.Nonce, Balance: account.Balance.Bytes(), Root: account.Root, CodeHash: account.CodeHash.Value()}, nil
-}
-
-type pbtVerifyStorageIterator struct {
-	reader *pbtVerifyKVReader
-	prefix []byte
-	key    []byte
-	value  []byte
-	hasKey bool
-	err    error
-}
-
-func (it *pbtVerifyStorageIterator) Next() (trie.StreamItem, []byte, *accounts.Account, []byte, []byte, []byte) {
-	if !it.hasKey {
-		it.key, it.value, it.hasKey, it.err = it.reader.next()
-		if it.err != nil || !it.hasKey {
-			return trie.NoItem, nil, nil, nil, nil, nil
-		}
-	}
-	if len(it.key) != 2*length.Hash+length.Incarnation || !bytes.HasPrefix(it.key, it.prefix) {
-		return trie.NoItem, nil, nil, nil, nil, nil
-	}
-	key := nibbles.KeybytesToHex(it.key)
-	value := it.value
-	it.hasKey = false
-	return trie.StorageStreamItem, key[:len(key)-1], nil, nil, nil, value
-}
-
-func pbtVerifyHashMPT(path string) (common.Hash, error) {
-	f, reader, err := pbtVerifyOpenKV(path)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	defer f.Close()
-	iterator := &pbtVerifyMPTIterator{reader: reader, progress: &pbtVerifyProgress{logger: log.Root(), msg: "PBT verify progress", phase: "MPT account trie", next: time.Now()}}
-	root, err := trie.StreamHashIterator(iterator, 40, trie.NewHashBuilder(false), false)
-	if err != nil {
-		return common.Hash{}, err
-	}
-	if iterator.err != nil {
-		return common.Hash{}, iterator.err
-	}
-	if root == (common.Hash{}) {
-		return common.Hash{}, fmt.Errorf("empty MPT root")
-	}
-	return root, nil
-}
-
-type pbtVerifyMPTIterator struct {
-	reader   *pbtVerifyKVReader
-	progress *pbtVerifyProgress
-	err      error
-}
-
-func (it *pbtVerifyMPTIterator) Next() (trie.StreamItem, []byte, *accounts.Account, []byte, []byte, []byte) {
-	key, value, ok, err := it.reader.next()
-	if err != nil {
-		it.err = err
-		return trie.NoItem, nil, nil, nil, nil, nil
-	}
-	if !ok {
-		return trie.NoItem, nil, nil, nil, nil, nil
-	}
-	if len(key) == length.Hash {
-		it.progress.add(key)
-		var record pbtVerifyAccountRecord
-		if err := pbtVerifyDecode(value, &record); err != nil {
-			it.err = fmt.Errorf("%w: %s: %w", errPBTVerifyScratchIO, it.reader.path, err)
-			return trie.NoItem, nil, nil, nil, nil, nil
-		}
-		if len(record.Balance) > 16 {
-			it.err = fmt.Errorf("%w: %s: account balance has width %d", errPBTVerifyScratchIO, it.reader.path, len(record.Balance))
-			return trie.NoItem, nil, nil, nil, nil, nil
-		}
-		account := &accounts.Account{Nonce: record.Nonce, Root: record.Root, CodeHash: accounts.InternCodeHash(record.CodeHash)}
-		account.Balance.SetBytes(record.Balance)
-		hexKey := nibbles.KeybytesToHex(key)
-		return trie.AccountStreamItem, hexKey[:len(hexKey)-1], account, nil, nil, nil
-	}
-	return trie.NoItem, nil, nil, nil, nil, nil
+	return account, nil
 }

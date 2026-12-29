@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
 )
 
 type pbinStubSharedDomains struct{ sharedCache bool }
@@ -84,7 +85,7 @@ func TestPBinCtorRefusesSharedBranchCache(t *testing.T) {
 func TestPBinBranchCacheTrunkSlotCollision(t *testing.T) {
 	t.Parallel()
 
-	cache := commitment.NewBranchCache(commitment.DefaultBranchCacheTailCapacity)
+	cache := branchcache.NewBranchCache(branchcache.DefaultBranchCacheTailCapacity)
 	defer cache.Close()
 
 	// 3-bit path 000 and 3-bit path 001: both index depth-2 slot d2[0x03].
@@ -133,7 +134,7 @@ func TestPBinSharedDomainsHasNoSharedBranchCache(t *testing.T) {
 	cfg := commitment.DefaultTrieConfig()
 	cfg.Variant = commitment.VariantBinPatriciaTrie
 
-	require.NotNil(t, tx.AggTx().(commitment.BranchCacheProvider).BranchCache(kv.CommitmentDomain))
+	require.NotNil(t, tx.AggTx().(branchcache.BranchCacheProvider).BranchCache())
 	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg))
 	require.NoError(t, err)
 	defer sd.Close()

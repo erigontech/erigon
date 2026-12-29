@@ -24,7 +24,6 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
 func TestRebuildTargetResolve(t *testing.T) {
@@ -50,22 +49,15 @@ func TestRebuildTargetResolve(t *testing.T) {
 }
 
 func TestRebuildCommitmentFilesV3Target(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalBinCommitment = false
-	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	target, err := state.DefaultRebuildTarget().Resolve()
 	require.NoError(t, err)
 	require.Equal(t, commitment.VariantCommitmentV3, target.Variant)
 }
 
 func TestRebuildCommitmentFilesDefaultTargetIsProcessVariant(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = false
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	target, err := state.DefaultRebuildTarget().Resolve()
 	require.NoError(t, err)
-	require.Equal(t, commitment.VariantHexPatriciaTrie, target.Variant)
+	require.Equal(t, commitment.VariantParallelHexPatricia, target.Variant)
 }

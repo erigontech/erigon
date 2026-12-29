@@ -20,16 +20,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
+	"slices"
 
 	"github.com/RoaringBitmap/roaring/v2"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
@@ -92,32 +94,36 @@ func (api *ErigonImpl) GetLogsByHash(ctx context.Context, hash common.Hash) ([]t
 	return logs, nil
 }
 
-// logRangeLatestOnly resolves a filter range where the only negative tag accepted for
-// FromBlock/ToBlock is "latest"; other tags (pending, safe, finalized) are rejected.
-func logRangeLatestOnly(tx kv.Tx, crit filters.FilterCriteria) (begin, end uint64, err error) {
+// logRangeLatestOrEarliest resolves a filter range where the only tags accepted for
+// FromBlock/ToBlock are "latest" and "earliest"; other tags (pending, safe,
+// finalized) are rejected.
+func logRangeLatestOrEarliest(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, crit filters.FilterCriteria) (begin, end uint64, err error) {
 	latest, err := rpchelper.GetLatestBlockNumber(tx)
 	if err != nil {
 		return 0, 0, err
 	}
-	begin, err = resolveLogBound(crit.FromBlock, 0, "FromBlock")
+	earliest := func() (uint64, error) { return rpchelper.ResolveEarliestBlock(ctx, tx, br) }
+	begin, err = resolveLogBound(crit.FromBlock, 0, latest, earliest, "FromBlock")
 	if err != nil {
 		return 0, 0, err
 	}
-	end, err = resolveLogBound(crit.ToBlock, latest, "ToBlock")
+	end, err = resolveLogBound(crit.ToBlock, latest, latest, earliest, "ToBlock")
 	if err != nil {
 		return 0, 0, err
 	}
 	return begin, end, nil
 }
 
-func resolveLogBound(bound *big.Int, def uint64, name string) (uint64, error) {
+func resolveLogBound(bound *big.Int, def, latest uint64, earliest func() (uint64, error), name string) (uint64, error) {
 	switch {
 	case bound == nil:
 		return def, nil
 	case bound.Sign() >= 0:
 		return bound.Uint64(), nil
 	case bound.IsInt64() && bound.Int64() == int64(rpc.LatestBlockNumber):
-		return def, nil
+		return latest, nil
+	case bound.IsInt64() && bound.Int64() == int64(rpc.EarliestBlockNumber):
+		return earliest()
 	default:
 		return 0, &rpc.CustomError{Message: fmt.Sprintf("negative value for %s: %v", name, bound), Code: rpc.ErrCodeInvalidParams}
 	}
@@ -128,6 +134,9 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return nil, err
 	}
+	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
 
 	var begin, end uint64
 
@@ -136,6 +145,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		return nil, beginErr
 	}
 	defer tx.Rollback()
+	tx = rpchelper.PinToOverlay(tx, nil)
 
 	if crit.BlockHash != nil {
 		number, err := api.BaseAPI.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
@@ -145,7 +155,7 @@ func (api *ErigonImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria)
 		begin, end = number, number
 	} else {
 		var err error
-		begin, end, err = logRangeLatestOnly(tx, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
@@ -183,6 +193,24 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	if logOptions.LogCount != 0 && logOptions.BlockCount != 0 {
 		return nil, errors.New("logs count & block count are ambigious")
 	}
+	if !logOptions.IgnoreTopicsOrder {
+		if err := crit.ValidateTopicPositions(); err != nil {
+			return nil, err
+		}
+	}
+	topicsMap := make(map[common.Hash]struct{})
+	for i := range crit.Topics {
+		for j := range crit.Topics[i] {
+			topicsMap[crit.Topics[i][j]] = struct{}{}
+		}
+	}
+	indexCrit := crit
+	if logOptions.IgnoreTopicsOrder {
+		indexCrit.Topics = [][]common.Hash{slices.Collect(maps.Keys(topicsMap))}
+	}
+	if err := checkLogQueryLimit(indexCrit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
 	ignoreTopicOrder := logOptions.IgnoreTopicsOrder
 	userProvidedCountLimit := logOptions.LogCount != 0 || logOptions.BlockCount != 0
 	if !userProvidedCountLimit {
@@ -202,6 +230,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		return nil, beginErr
 	}
 	defer tx.Rollback()
+	// Committed view only: GetReceipt must not wrap this tx in a newer overlay.
+	tx = rpchelper.PinToOverlay(tx, nil)
 
 	rpcLogs := types.Logs{}
 
@@ -216,7 +246,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		begin = number
 		end = number
 	} else {
-		begin, end, err = logRangeLatestOnly(tx, crit)
+		begin, end, err = logRangeLatestOrEarliest(ctx, tx, api._blockReader, crit)
 		if err != nil {
 			return nil, err
 		}
@@ -225,8 +255,13 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		return nil, &rpc.CustomError{Message: fmt.Sprintf("invalid block range: end (%d) < begin (%d)", end, begin), Code: rpc.ErrCodeInvalidParams}
 	}
 
-	if !userProvidedCountLimit && api.blockRangeLimit != 0 && (end-begin) > uint64(api.blockRangeLimit) {
-		return nil, &rpc.CustomError{Message: fmt.Sprintf("%s: %d", errExceedBlockRange, api.blockRangeLimit), Code: rpc.ErrCodeInvalidParams}
+	if api.blockRangeLimit != 0 && (end-begin) > uint64(api.blockRangeLimit) {
+		if userProvidedCountLimit {
+			// A count asks for the latest logs, so the scan keeps the newest blocks of the range.
+			begin = end - uint64(api.blockRangeLimit)
+		} else {
+			return nil, &rpc.CustomError{Message: fmt.Sprintf("%s: %d", errExceedBlockRange, api.blockRangeLimit), Code: rpc.ErrCodeInvalidParams}
+		}
 	}
 
 	// A count-limited scan may finish before reaching the pruned part of its range.
@@ -256,24 +291,14 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 	if err != nil {
 		return nil, err
 	}
-	exec := exec.NewTraceWorker(tx, chainConfig, api.engine(), api._blockReader, nil)
-	defer exec.Close()
-
-	// The Logs should retrieve from latest to oldest order=Descend
-	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, crit, order.Desc)
-	if err != nil {
-		return nil, err
-	}
-
 	addrMap := make(map[common.Address]struct{}, len(crit.Addresses))
 	for _, v := range crit.Addresses {
 		addrMap[v] = struct{}{}
 	}
-	topicsMap := make(map[common.Hash]struct{})
-	for i := range crit.Topics {
-		for j := range crit.Topics[i] {
-			topicsMap[crit.Topics[i][j]] = struct{}{}
-		}
+	// The Logs should retrieve from latest to oldest order=Descend
+	txNumbers, err := applyFiltersV3(api._txNumReader, tx, begin, end, indexCrit, order.Desc)
+	if err != nil {
+		return nil, err
 	}
 	filter := types.NewLogFilter(crit.Addresses, crit.Topics)
 
@@ -284,7 +309,8 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 
 	var blockHash common.Hash
 	var header *types.Header
-	var logCount, blockCount, timestamp uint64
+	var block *types.Block
+	var blockCount, timestamp uint64
 	checkRange := api.checkPruneBlocksRange
 	// Block-count queries must not return a partial block when older
 	// log-index entries are missing.
@@ -296,7 +322,7 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		txNum, blockNum, txIndex, isFinalTxn, blockNumChanged, err := it.Next()
+		txNum, blockNum, txIndex, isFinalTxn, isSystemTxn, blockNumChanged, err := it.Next()
 		if err != nil {
 			return nil, err
 		}
@@ -314,26 +340,18 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 					return nil, err
 				}
 			}
-			if header, err = api._blockReader.HeaderByNumber(ctx, tx, blockNum); err != nil {
+			if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 				return nil, err
 			}
-			if header == nil {
-				return nil, fmt.Errorf("header not found: %d", blockNum)
-			}
 			blockHash = header.Hash()
-			exec.ChangeBlock(header)
 			timestamp = header.Time
-			blockCount++
 		}
-		var logIndex uint
-		var blockLogs types.Logs
-
-		txn, ok, err := api._txnReader.TxnByIdxInBlock(ctx, tx, blockNum, txIndex)
+		if isSystemTxn {
+			continue
+		}
+		txn, err := api.logTxn(ctx, tx, blockNum, txIndex, block)
 		if err != nil {
 			return nil, err
-		}
-		if !ok {
-			continue
 		}
 
 		if rangeErr != nil && logOptions.LogCount != 0 {
@@ -341,63 +359,40 @@ func (api *ErigonImpl) GetLatestLogs(ctx context.Context, crit filters.FilterCri
 				return nil, err
 			}
 		}
-		err = exec.ExecTxn(txNum, txIndex, txn, true)
+		receipt, err := api.receiptsGenerator.GetReceipt(ctx, chainConfig, tx, header, txn, txIndex, txNum, nil)
 		if err != nil {
 			return nil, err
 		}
-
-		blockLogs = exec.GetRawLogs(txIndex)
-		for _, log := range blockLogs {
-			log.Index = hexutil.Uint(logIndex)
-			logIndex++
-		}
+		blockLogs := receipt.Logs
 		var filtered types.Logs
-		var maxLogCount uint64
-		maxLogCount = 0
-		if logOptions.LogCount != 0 {
-			maxLogCount = logOptions.LogCount - logCount
-		}
 		if logOptions.IgnoreTopicsOrder {
-			filtered = blockLogs.ContainingTopics(addrMap, topicsMap, maxLogCount)
+			filtered = blockLogs.ContainingTopics(addrMap, topicsMap, 0)
 		} else {
-			filtered = blockLogs.FilterWith(filter, maxLogCount)
+			filtered = blockLogs.FilterWith(filter, 0)
+		}
+		if left := logOptions.LogCount - uint64(len(rpcLogs)); logOptions.LogCount != 0 && uint64(len(filtered)) > left {
+			filtered = filtered[uint64(len(filtered))-left:]
 		}
 		if len(filtered) == 0 {
 			continue
 		}
 
-		for i := range filtered {
-			filtered[i].TxIndex = hexutil.Uint(txIndex)
-			logCount++
+		if len(rpcLogs) == 0 || uint64(rpcLogs[len(rpcLogs)-1].BlockNumber) != blockNum {
+			blockCount++
 		}
 
-		if len(blockLogs) == 0 {
-			continue
-		}
-
-		body, err := api._blockReader.BodyWithTransactions(ctx, tx, blockHash, blockNum)
-		if err != nil {
-			return nil, err
-		}
-		if body == nil {
-			return nil, fmt.Errorf("block not found %d", blockNum)
-		}
 		for _, log := range filtered {
 			if api.getLogsMaxResults != 0 && len(rpcLogs) >= api.getLogsMaxResults {
 				return nil, &rpc.CustomError{Message: fmt.Sprintf("%s: %d", errExceedLogResults, api.getLogsMaxResults), Code: rpc.ErrCodeInvalidParams}
 			}
-			txi := int(log.TxIndex)
-			if txi >= len(body.Transactions) {
-				return nil, fmt.Errorf("log txIndex %d out of range in block %d with %d txns", txi, blockNum, len(body.Transactions))
-			}
 			rpcLog := types.StampedLog(log, timestamp)
 			rpcLog.BlockNumber = hexutil.Uint64(blockNum)
 			rpcLog.BlockHash = blockHash
-			rpcLog.TxHash = body.Transactions[txi].Hash()
+			rpcLog.TxHash = txn.Hash()
 			rpcLogs = append(rpcLogs, rpcLog)
 		}
 
-		if logOptions.LogCount != 0 && logOptions.LogCount <= logCount {
+		if logOptions.LogCount != 0 && logOptions.LogCount <= uint64(len(rpcLogs)) {
 			return rpcLogs, nil
 		}
 	}
@@ -414,26 +409,15 @@ func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonic
 	}
 	defer tx.Rollback()
 
-	{
-		blockNum, err := api._blockReader.HeaderNumber(ctx, tx, cannonicalBlockHash)
-		if err != nil {
-			return nil, err
-		}
-		if blockNum == nil {
-			return nil, fmt.Errorf("block not found %x", cannonicalBlockHash)
-		}
-		isCanonicalHash, err := api._blockReader.IsCanonical(ctx, tx, cannonicalBlockHash, *blockNum)
-		if err != nil {
-			return nil, err
-		}
-		if !isCanonicalHash {
-			return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
-		}
-	}
-
-	blockNum, _, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithHash(cannonicalBlockHash, true), tx, api._blockReader)
+	blockNum, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, cannonicalBlockHash, tx, api._blockReader)
 	if err != nil {
 		return nil, err
+	}
+	if !known {
+		return nil, fmt.Errorf("block not found %x", cannonicalBlockHash)
+	}
+	if !canonical {
+		return nil, fmt.Errorf("the hash %s is not cannonical", cannonicalBlockHash)
 	}
 
 	err = api.BaseAPI.checkBlockReceiptsAvailable(ctx, tx, blockNum)
@@ -460,7 +444,7 @@ func (api *ErigonImpl) GetBlockReceiptsByBlockHash(ctx context.Context, cannonic
 	result := make(ethutils.RPCReceipts, 0, len(receipts))
 	for _, receipt := range receipts {
 		txn := block.Transactions()[receipt.TransactionIndex]
-		result = append(result, ethutils.MarshalReceipt(receipt, txn, chainConfig, block.HeaderNoCopy(), true, false))
+		result = append(result, ethutils.MarshalReceipt(receipt, txn, chainConfig, block.HeaderNoCopy(), true))
 	}
 
 	return result, nil

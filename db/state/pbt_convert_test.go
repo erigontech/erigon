@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/internal/commitmenttest/temporal"
@@ -46,7 +47,7 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 	selectPBinConvertHash(t)
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 
 	sourceTx, err := db.BeginTemporalRo(t.Context())
@@ -62,7 +63,6 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 
 	targetTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
-	defer targetTx.Rollback()
 	defer targetTx.Rollback()
 	root, err := state.ConvertPBin(t.Context(), state.PBinConvertOptions{
 		SourceAggregator: agg,
@@ -80,8 +80,6 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.HashBytes), root)
-
-	targetTx.Rollback()
 }
 
 func TestConvertPBinEmptyStreamHasZeroRoot(t *testing.T) {
@@ -105,30 +103,86 @@ func TestConvertPBinEmptyStreamHasZeroRoot(t *testing.T) {
 	require.Equal(t, eip8297.EmptyTreeHash, root)
 }
 
-func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
-	selectPBinBinOnlyHash(t)
+func TestPBinConversionRejectsMDBXOnlyRows(t *testing.T) {
+	selectPBinConvertHash(t)
+	workers := dbg.PBTWorkers
+	t.Cleanup(func() { dbg.PBTWorkers = workers })
+	dbg.PBTWorkers = 4
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 	sourceTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
+	files := agg.BeginFilesRo()
+	defer files.Close()
+	targetDB, targetAgg := temporal.Open(t, 8)
+	targetFiles := targetAgg.BeginFilesRo()
+	require.Empty(t, targetFiles.Files(kv.CommitmentBinDomain))
+	targetFiles.Close()
+	var ops []pbt.Op
+	require.NoError(t, state.ForEachPBinLeaf(files, sourceTx, true, func(leaf state.PBinLeaf) error {
+		op := pbt.Op{Key: bytes.Clone(leaf.Key)}
+		copy(op.Value[:], leaf.Value)
+		ops = append(ops, op)
+		return nil
+	}))
+	records := newPBinSequentialContext()
+	_, err = pbt.NewTrie(records).Process(ops)
+	require.NoError(t, err)
+
+	seedTx, err := targetDB.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer seedTx.Rollback()
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantBinPatriciaTrie
+	domains, err := execctx.NewSharedDomains(t.Context(), seedTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
+	require.NoError(t, err)
+	defer domains.Close()
+	seeded := make(map[string][]byte)
+	for key, value := range records.Records {
+		path, decodeErr := eip8297.DecodeBitPath([]byte(key))
+		if decodeErr != nil || path.BitLen <= 12 {
+			continue
+		}
+		require.NoError(t, domains.DomainPut(kv.CommitmentBinDomain, seedTx, []byte(key), value, 7, nil))
+		seeded[key] = value
+	}
+	require.NotEmpty(t, seeded)
+	require.NoError(t, domains.Flush(t.Context(), seedTx))
+	require.NoError(t, seedTx.Commit())
+
+	targetTx, err := targetDB.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer targetTx.Rollback()
-	root, err := state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentDomain,
-		EndTxNum:         7,
-		Hash:             eip8297.HashBytes,
+	for key, value := range seeded {
+		stored, _, found, readErr := targetTx.Debug().GetLatestFromDB(kv.CommitmentBinDomain, []byte(key))
+		require.NoError(t, readErr)
+		require.True(t, found)
+		require.Equal(t, value, stored)
+	}
+	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
+		SourceAggregator: agg, SourceTx: sourceTx,
+		TargetAggregator: targetAgg, TargetTx: targetTx, TargetDB: targetDB,
+		TargetDomain: kv.CommitmentBinDomain, EndTxNum: 7, Hash: eip8297.HashBytes,
 	})
-	require.NoError(t, err)
-	require.NotEqual(t, eip8297.EmptyTreeHash, root)
-	targetTx.Rollback()
+	require.ErrorContains(t, err, "already holds rows")
+}
+
+func convertedPBinDB(t *testing.T, accounts int) (kv.TemporalRwDB, *state.Aggregator) {
+	t.Helper()
+	selectPBinBinOnlyHash(t)
+	db, agg := temporal.Open(t, 8)
+	writePBinConvertStateN(t, db, accounts)
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
+	agg.WaitForFiles()
+	require.NotEqual(t, eip8297.EmptyTreeHash, convertPBinAt(t, db, agg, 7))
+	return db, agg
+}
+
+func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
+	db, agg := convertedPBinDB(t, 2)
 
 	at := agg.BeginFilesRo()
 	iter, err := at.DebugRangeLatestFromFiles(kv.CommitmentDomain, nil, nil, kv.Unlim)
@@ -169,28 +223,7 @@ func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
 }
 
 func TestVerifyPBinDomainAcceptsBinOnlyConversion(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertState(t, db)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
-	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentDomain,
-		EndTxNum:         7,
-		Hash:             eip8297.HashBytes,
-	})
-	require.NoError(t, err)
-	targetTx.Rollback()
+	db, agg := convertedPBinDB(t, 2)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -199,28 +232,7 @@ func TestVerifyPBinDomainAcceptsBinOnlyConversion(t *testing.T) {
 }
 
 func TestVerifyPBinDomainReportsProgress(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
-	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentDomain,
-		EndTxNum:         7,
-		Hash:             eip8297.HashBytes,
-	})
-	require.NoError(t, err)
-	targetTx.Rollback()
+	db, agg := convertedPBinDB(t, 1024)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -386,23 +398,7 @@ func verifyPBinDomainWith(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregato
 }
 
 func TestVerifyPBinDomainVerifiesChainsOnPinnedWorkerViews(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
-	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg, SourceTx: sourceTx, TargetAggregator: agg, TargetTx: targetTx,
-		TargetDomain: kv.CommitmentDomain, EndTxNum: 7, Hash: eip8297.HashBytes,
-	})
-	require.NoError(t, err)
-	targetTx.Rollback()
+	db, agg := convertedPBinDB(t, 1024)
 
 	verifyErr, begun := verifyPBinDomainWith(t, db, agg, 4, false)
 	require.NoError(t, verifyErr)

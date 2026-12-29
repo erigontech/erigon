@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cl/validator/validator_params"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -51,27 +52,26 @@ type seenBidKey struct {
 
 type seenBidStore struct {
 	mu     sync.RWMutex
-	bySlot map[uint64]map[seenBidKey]struct{}
+	bySlot map[uint64]map[seenBidKey]uint64
 }
 
 func newSeenBidStore() *seenBidStore {
-	return &seenBidStore{bySlot: make(map[uint64]map[seenBidKey]struct{})}
+	return &seenBidStore{bySlot: make(map[uint64]map[seenBidKey]uint64)}
 }
 
-func (s *seenBidStore) Contains(key seenBidKey) bool {
+func (s *seenBidStore) Count(key seenBidKey) uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	_, ok := s.bySlot[key.slot][key]
-	return ok
+	return s.bySlot[key.slot][key]
 }
 
 func (s *seenBidStore) Add(key seenBidKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.bySlot[key.slot] == nil {
-		s.bySlot[key.slot] = make(map[seenBidKey]struct{})
+		s.bySlot[key.slot] = make(map[seenBidKey]uint64)
 	}
-	s.bySlot[key.slot][key] = struct{}{}
+	s.bySlot[key.slot][key]++
 }
 
 func (s *seenBidStore) PruneExpired(clock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, now time.Time) {
@@ -100,10 +100,29 @@ type bidValidationStateKey struct {
 
 type bidValidationStateEntry struct {
 	mu            sync.Mutex
-	state         *state.CachingBeaconState
+	view          *bidValidationView
 	parentSlot    uint64
 	parentVersion clparams.StateVersion
 	parentRandao  common.Hash
+}
+
+// bidValidationView holds the values bid validation reads from the bid-slot state.
+// It is immutable after construction.
+type bidValidationView struct {
+	builders           []bidBuilder
+	latestBidBlockHash common.Hash
+	hasLatestBid       bool
+	domain             common.Hash
+}
+
+type bidBuilder struct {
+	pubkey           common.Bytes48
+	executionAddress common.Address
+	version          uint8
+	active           bool
+	hasBidCapacity   bool
+	maxBidValueGwei  uint64
+	maxForwardedBids uint64
 }
 
 type parentBuilderExitsCall struct {
@@ -140,6 +159,7 @@ type executionPayloadBidService struct {
 	emitters          *beaconevents.EventEmitter
 	now               func() time.Time
 
+	validators           *validator_params.ValidatorParams
 	seenCache            *seenBidStore
 	bidStoreMu           sync.Mutex
 	validationStateMu    sync.Mutex
@@ -160,6 +180,7 @@ func NewExecutionPayloadBidService(
 	beaconCfg *clparams.BeaconChainConfig,
 	epbsPool *pool.EpbsPool,
 	emitters *beaconevents.EventEmitter,
+	validators *validator_params.ValidatorParams,
 ) ExecutionPayloadBidService {
 	validationStateCache := lru.NewWithTTL[bidValidationStateKey, *bidValidationStateEntry](
 		"execution_payload_bid_validation_states",
@@ -180,7 +201,8 @@ func NewExecutionPayloadBidService(
 		beaconCfg:            beaconCfg,
 		epbsPool:             epbsPool,
 		emitters:             emitters,
-		now:                  time.Now,
+		now:                  ethClock.Now,
+		validators:           validators,
 		seenCache:            newSeenBidStore(),
 		validationStateCache: validationStateCache,
 		parentExitsCalls:     make(map[common.Hash]*parentBuilderExitsCall),
@@ -207,7 +229,7 @@ func (s *executionPayloadBidService) DecodeGossipMessage(_ peer.ID, data []byte,
 // [New in Gloas:EIP7732]
 func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint64, msg *cltypes.SignedExecutionPayloadBid) error {
 	if msg == nil || msg.Message == nil {
-		return fmt.Errorf("nil execution payload bid message")
+		return errors.New("nil execution payload bid message")
 	}
 
 	bid := msg.Message
@@ -221,22 +243,23 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		"parentBlockHash", bid.ParentBlockHash)
 
 	now := s.now()
-	// [IGNORE] bid.slot is the current or next slot
-	if !isCurrentOrNextSlot(s.ethClock, s.beaconCfg, now, slot, maximumGossipClockDisparity) {
+	// A bid must be for the current or next slot, allowing for gossip clock disparity.
+	// Its window opens at the previous slot's payload attestation deadline. Slot zero
+	// has no previous deadline.
+	if slot == 0 || !isCurrentOrNextSlot(s.ethClock, s.beaconCfg, now, slot, maximumGossipClockDisparity) {
 		return fmt.Errorf("%w: bid slot %d is not current or next slot", ErrIgnore, slot)
 	}
-	s.epbsPool.HighestBids.PruneSlots(func(entrySlot uint64) bool {
+	previousSlot := s.ethClock.GetSlotTime(slot - 1)
+	if now.Before(previousSlot.Add(time.Duration(s.beaconCfg.PayloadAttestationDueMs()) * time.Millisecond)) {
+		return fmt.Errorf("%w: before previous slot's payload attestation deadline", ErrIgnore)
+	}
+	s.epbsPool.PruneBids(func(entrySlot uint64) bool {
 		return isPastBidWindow(s.ethClock, s.beaconCfg, now, entrySlot)
 	})
 	s.epbsPool.ProposerPreferences.PruneSlots(func(entrySlot uint64) bool {
 		return isPastBidWindow(s.ethClock, s.beaconCfg, now, entrySlot)
 	})
 
-	seenKey := newSeenBidKey(bid)
-	if s.seenCache.Contains(seenKey) {
-		return fmt.Errorf("%w: already seen bid from builder %d for slot %d",
-			ErrIgnore, builderIndex, slot)
-	}
 	if err := s.validateHighestBid(bid); err != nil {
 		return err
 	}
@@ -266,12 +289,9 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 		return fmt.Errorf("%w: bid fee_recipient %v does not match proposer preferences %v",
 			ErrIgnore, bid.FeeRecipient, prefs.FeeRecipient)
 	}
-	if _, ok := s.forkchoiceStore.GetRecentExecutionPayloadStatus(bid.ParentBlockHash); !ok {
-		return fmt.Errorf("%w: parent_block_hash %v not known in fork choice", ErrIgnore, bid.ParentBlockHash)
-	}
-	parentGasLimit, ok := s.forkchoiceStore.GetExecutionPayloadGasLimit(bid.ParentBlockHash)
+	parentGasLimit, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(bid.ParentBlockHash)
 	if !ok {
-		return fmt.Errorf("%w: gas limit for parent_block_hash %v not available", ErrIgnore, bid.ParentBlockHash)
+		return fmt.Errorf("%w: parent_block_hash %v not seen on execution payload gossip", ErrIgnore, bid.ParentBlockHash)
 	}
 	if !IsGasLimitTargetCompatible(parentGasLimit, bid.GasLimit, prefs.TargetGasLimit) {
 		return fmt.Errorf("%w: bid gas_limit %d not compatible with target %d (parent %d)",
@@ -288,13 +308,28 @@ func (s *executionPayloadBidService) ProcessMessage(ctx context.Context, _ *uint
 	if err != nil {
 		return err
 	}
-	if err := s.validateBidAuthentication(ctx, msg, validationStateEntry, now); err != nil {
+	localProposer := s.validators != nil && s.validators.HasAttachedValidator(prefs.ValidatorIndex)
+	builder, err := validationStateEntry.builderForBid(bid, s.beaconCfg)
+	if err != nil {
+		return fmt.Errorf("bid validation failed: %w", err)
+	}
+	overLimit := s.seenCache.Count(newSeenBidKey(bid)) >= builder.maxForwardedBids
+	if !localProposer && overLimit {
+		return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
+	}
+	if err := s.validateBidAuthentication(ctx, msg, validationStateEntry, builder, now); err != nil {
+		if overLimit {
+			return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
+		}
 		return err
 	}
-	if err := s.storeValidBidAt(msg, now); err != nil {
+	if err := s.storeValidBidAt(msg, now, builder.maxForwardedBids, localProposer); err != nil {
 		return err
 	}
-	s.emitters.Operation().SendExecutionPayloadBid(msg)
+	s.emitters.Operation().SendExecutionPayloadBid(&beaconevents.VersionedSignedExecutionPayloadBid{
+		Version: s.beaconCfg.GetCurrentStateVersion(slot / s.beaconCfg.SlotsPerEpoch).String(),
+		Data:    msg,
+	})
 	log.Trace("Processed execution payload bid via gossip", "slot", slot, "builderIndex", builderIndex,
 		"value", bid.Value, "parentBlockHash", bid.ParentBlockHash)
 	return nil
@@ -326,7 +361,11 @@ func (s *executionPayloadBidService) ValidateBid(ctx context.Context, msg *cltyp
 	if err != nil {
 		return err
 	}
-	return s.validateBidAuthentication(ctx, msg, validationStateEntry, now)
+	builder, err := validationStateEntry.builderForBid(bid, s.beaconCfg)
+	if err != nil {
+		return fmt.Errorf("bid validation failed: %w", err)
+	}
+	return s.validateBidAuthentication(ctx, msg, validationStateEntry, builder, now)
 }
 
 func isCurrentOrNextSlot(clock eth_clock.EthereumClock, beaconCfg *clparams.BeaconChainConfig, now time.Time, slot uint64, disparity time.Duration) bool {
@@ -425,38 +464,27 @@ func bidValidationStateCacheTTL(beaconCfg *clparams.BeaconChainConfig) time.Dura
 	return time.Duration(secondsPerSlot*bidValidationStateTTLSlots) * time.Second
 }
 
-func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Context, msg *cltypes.SignedExecutionPayloadBid, validationStateEntry *bidValidationStateEntry, now time.Time) error {
+func (entry *bidValidationStateEntry) builderForBid(bid *cltypes.ExecutionPayloadBid, cfg *clparams.BeaconChainConfig) (bidBuilder, error) {
+	if bid.Slot <= entry.parentSlot {
+		return bidBuilder{}, fmt.Errorf("bid slot %d is not greater than parent block slot %d", bid.Slot, entry.parentSlot)
+	}
+	if bid.PrevRandao != entry.parentRandao {
+		return bidBuilder{}, errors.New("bid prev_randao does not match parent state randao mix")
+	}
+	return entry.view.builderForBid(bid, cfg)
+}
+
+func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Context, msg *cltypes.SignedExecutionPayloadBid, validationStateEntry *bidValidationStateEntry, builder bidBuilder, now time.Time) error {
 	bid := msg.Message
-	if bid.Slot <= validationStateEntry.parentSlot {
-		return fmt.Errorf("bid slot %d is not greater than parent block slot %d", bid.Slot, validationStateEntry.parentSlot)
-	}
-	validationStateEntry.mu.Lock()
-	if bid.PrevRandao != validationStateEntry.parentRandao {
-		validationStateEntry.mu.Unlock()
-		return fmt.Errorf("bid prev_randao does not match parent state randao mix")
-	}
-	builder, err := s.validateBuilderAvailability(bid, validationStateEntry.state)
-	if err != nil {
-		validationStateEntry.mu.Unlock()
-		return fmt.Errorf("bid validation failed: %w", err)
-	}
-	builderPubkey := builder.Pubkey
-	builderAddress := builder.ExecutionAddress
+	builderPubkey := builder.pubkey
+	builderAddress := builder.executionAddress
 	parentVersion := validationStateEntry.parentVersion
 	var parentPayloadHash common.Hash
 	if parentVersion >= clparams.GloasVersion {
-		parentPayloadBid := validationStateEntry.state.GetLatestExecutionPayloadBid()
-		if parentPayloadBid == nil {
-			validationStateEntry.mu.Unlock()
+		if !validationStateEntry.view.hasLatestBid {
 			return fmt.Errorf("%w: bid validation failed: latest execution payload bid unavailable", ErrIgnore)
 		}
-		parentPayloadHash = parentPayloadBid.BlockHash
-	}
-	epoch := state.GetEpochAtSlot(s.beaconCfg, bid.Slot)
-	domain, err := validationStateEntry.state.GetDomain(s.beaconCfg.DomainBeaconBuilder, epoch)
-	validationStateEntry.mu.Unlock()
-	if err != nil {
-		return fmt.Errorf("%w: bid validation failed: failed to get domain: %w", ErrIgnore, err)
+		parentPayloadHash = validationStateEntry.view.latestBidBlockHash
 	}
 	if parentVersion >= clparams.GloasVersion && bid.ParentBlockHash == parentPayloadHash {
 		exits, err := s.parentBuilderExitRequests(ctx, bid.ParentBlockRoot, now)
@@ -469,7 +497,7 @@ func (s *executionPayloadBidService) validateBidAuthentication(ctx context.Conte
 			}
 		}
 	}
-	if err := validateBuilderBidSignature(msg, domain, builderPubkey); err != nil {
+	if err := validateBuilderBidSignature(msg, validationStateEntry.view.domain[:], builderPubkey); err != nil {
 		return fmt.Errorf("bid validation failed: %w", err)
 	}
 
@@ -606,7 +634,7 @@ func (s *executionPayloadBidService) readParentBuilderExitRequests(root common.H
 	return requests, nil
 }
 
-func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutionPayloadBid, now time.Time) error {
+func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutionPayloadBid, now time.Time, maxForwardedBids uint64, localProposer bool) error {
 	bid := msg.Message
 	seenKey := newSeenBidKey(bid)
 
@@ -614,20 +642,22 @@ func (s *executionPayloadBidService) storeValidBidAt(msg *cltypes.SignedExecutio
 	defer s.bidStoreMu.Unlock()
 	if !now.IsZero() {
 		s.seenCache.PruneExpired(s.ethClock, s.beaconCfg, now)
-		s.epbsPool.HighestBids.PruneSlots(func(entrySlot uint64) bool {
+		s.epbsPool.PruneBids(func(entrySlot uint64) bool {
 			return isPastBidWindow(s.ethClock, s.beaconCfg, now, entrySlot)
 		})
 	}
 
-	if s.seenCache.Contains(seenKey) {
-		return fmt.Errorf("%w: already seen bid from builder %d for slot %d",
-			ErrIgnore, bid.BuilderIndex, bid.Slot)
-	}
 	if err := s.validateHighestBid(bid); err != nil {
 		return err
 	}
-	s.seenCache.Add(seenKey)
 	bidKey := pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
+	if s.seenCache.Count(seenKey) >= maxForwardedBids {
+		if localProposer {
+			s.epbsPool.ConsiderProposerBid(bidKey, msg)
+		}
+		return fmt.Errorf("%w: builder bid limit reached", ErrIgnore)
+	}
+	s.seenCache.Add(seenKey)
 	s.epbsPool.StoreHighestBid(bidKey, msg)
 	return nil
 }
@@ -646,35 +676,47 @@ func (s *executionPayloadBidService) isBidCompatibleWithHead(bid *cltypes.Execut
 	if hasBlock && headBlock != nil && headBlock.Block != nil && headBlock.Block.Body != nil {
 		signedHeadBid := headBlock.Block.Body.GetSignedExecutionPayloadBid()
 		if signedHeadBid != nil && signedHeadBid.Message != nil {
-			return bidCompatibleWithHead(bid, headRoot, headHeader, signedHeadBid.Message, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
+			return s.bidCompatibleWithHead(bid, headRoot, headHeader, signedHeadBid.Message, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
 		}
 		if headPayload := headBlock.Block.Body.ExecutionPayload; headPayload != nil {
 			return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
 		}
 	}
-	headState, err := s.forkchoiceStore.GetStateAtBlockRoot(headRoot)
-	if err != nil || headState == nil {
+	var (
+		gloas           bool
+		headBid         *cltypes.ExecutionPayloadBid
+		headPayloadHash *common.Hash
+	)
+	if err := s.forkchoiceStore.ViewStateAtBlockRoot(headRoot, func(headState *state.CachingBeaconState) error {
+		if gloas = headState.Version() >= clparams.GloasVersion; gloas {
+			if b := headState.GetLatestExecutionPayloadBid(); b != nil {
+				headBid = b.Copy()
+			}
+		} else if h := headState.LatestExecutionPayloadHeader(); h != nil {
+			hash := h.BlockHash
+			headPayloadHash = &hash
+		}
+		return nil
+	}); err != nil {
 		return false, fmt.Errorf("%w: head state unavailable", errBidDependencyUnavailable)
 	}
-	if headState.Version() >= clparams.GloasVersion {
-		headBid := headState.GetLatestExecutionPayloadBid()
+	if gloas {
 		if headBid == nil {
 			return false, fmt.Errorf("%w: head bid unavailable", errBidDependencyUnavailable)
 		}
-		return bidCompatibleWithHead(bid, headRoot, headHeader, headBid, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
+		return s.bidCompatibleWithHead(bid, headRoot, headHeader, headBid, s.forkchoiceStore.ShouldBuildOnFull(headNode, bid.Slot)), nil
 	}
-	headPayload := headState.LatestExecutionPayloadHeader()
-	if headPayload == nil {
+	if headPayloadHash == nil {
 		return false, fmt.Errorf("%w: head execution payload unavailable", errBidDependencyUnavailable)
 	}
-	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == headPayload.BlockHash, nil
+	return bid.ParentBlockRoot == headRoot && bid.ParentBlockHash == *headPayloadHash, nil
 }
 
-func bidCompatibleWithHead(bid *cltypes.ExecutionPayloadBid, headRoot common.Hash, headHeader *cltypes.BeaconBlockHeader, headBid *cltypes.ExecutionPayloadBid, buildOnFull bool) bool {
+func (s *executionPayloadBidService) bidCompatibleWithHead(bid *cltypes.ExecutionPayloadBid, headRoot common.Hash, headHeader *cltypes.BeaconBlockHeader, headBid *cltypes.ExecutionPayloadBid, buildOnFull bool) bool {
 	buildsOnParentBlock := bid.ParentBlockRoot == headHeader.ParentRoot
 	buildsOnParentPayload := bid.ParentBlockHash == headBid.ParentBlockHash
 	if buildsOnParentBlock && buildsOnParentPayload {
-		return true
+		return bid.Slot != 0 && bid.Slot-1 == headHeader.Slot && (s.forkchoiceStore.IsHeadLate(headRoot) || s.forkchoiceStore.HasBlockEquivocation(headHeader.Slot, headHeader.ProposerIndex, headRoot))
 	}
 	if bid.ParentBlockRoot != headRoot {
 		return false
@@ -687,13 +729,13 @@ func bidCompatibleWithHead(bid *cltypes.ExecutionPayloadBid, headRoot common.Has
 
 func (s *executionPayloadBidService) validateHighestBid(bid *cltypes.ExecutionPayloadBid) error {
 	bidKey := pool.HighestBidKey{Slot: bid.Slot, ParentBlockHash: bid.ParentBlockHash, ParentBlockRoot: bid.ParentBlockRoot}
-	existing, found := s.epbsPool.GetHighestBid(bidKey)
-	if !found || existing == nil || existing.Message == nil {
+	existing, found := s.epbsPool.ForwardedBidValues.Get(bidKey)
+	if !found {
 		return nil
 	}
-	if bid.Value <= existing.Message.Value {
+	if bid.Value <= existing {
 		return fmt.Errorf("%w: bid value %d is not higher than existing %d for slot %d",
-			ErrIgnore, bid.Value, existing.Message.Value, bid.Slot)
+			ErrIgnore, bid.Value, existing, bid.Slot)
 	}
 	return nil
 }
@@ -710,37 +752,82 @@ func (s *executionPayloadBidService) bidValidationState(parentBlockRoot common.H
 
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if entry.state != nil {
+	if entry.view != nil {
 		return entry, nil
 	}
+	loaded := false
+	defer func() {
+		if !loaded {
+			s.removeBidValidationState(cacheKey, entry)
+		}
+	}()
 
-	// Fetch the parent state only on a cache miss; holding entry.mu also
-	// dedups concurrent fetches for the same (parent, slot).
-	parentState, err := s.forkchoiceStore.GetStateAtBlockRoot(parentBlockRoot)
-	if err != nil || parentState == nil {
-		s.removeBidValidationState(cacheKey, entry)
+	bidEpoch := state.GetEpochAtSlot(s.beaconCfg, bidSlot)
+	var ownedState *state.CachingBeaconState
+	var view *bidValidationView
+	var parentSlot uint64
+	var parentVersion clparams.StateVersion
+	var parentRandao common.Hash
+	var validationErr error
+	viewErr := s.forkchoiceStore.ViewStateAtBlockRoot(parentBlockRoot, func(parentState *state.CachingBeaconState) error {
+		parentSlot, parentVersion, parentRandao, validationErr = s.captureBidValidationParent(parentState, bidSlot)
+		if validationErr != nil {
+			return nil
+		}
+		if state.Epoch(parentState) != bidEpoch {
+			var err error
+			ownedState, err = parentState.Copy()
+			if err != nil {
+				validationErr = fmt.Errorf("%w: copy parent state: %w", errBidDependencyUnavailable, err)
+			}
+			return nil
+		}
+		var err error
+		view, err = newBidValidationView(parentState, s.beaconCfg, bidEpoch)
+		if err != nil {
+			validationErr = fmt.Errorf("%w: build bid validation view: %w", errBidDependencyUnavailable, err)
+		}
+		return nil
+	})
+	if viewErr != nil {
 		return nil, fmt.Errorf("%w: state for parent_block_root %v not available", errBidDependencyUnavailable, parentBlockRoot)
 	}
-	if parentState.Slot() > bidSlot {
-		s.removeBidValidationState(cacheKey, entry)
-		return nil, fmt.Errorf("parent state slot %d is after bid slot %d", parentState.Slot(), bidSlot)
+	if validationErr != nil {
+		return nil, validationErr
 	}
-	entry.parentSlot = parentState.Slot()
-	entry.parentVersion = parentState.Version()
-	entry.parentRandao = parentState.GetRandaoMixes(state.Epoch(parentState))
-	proposalEpoch := state.GetEpochAtSlot(s.beaconCfg, bidSlot)
-	if proposalEpoch > state.Epoch(parentState)+s.beaconCfg.MinSeedLookahead {
-		s.removeBidValidationState(cacheKey, entry)
-		return nil, fmt.Errorf("%w: bid slot is past the parent's proposer lookahead", ErrIgnore)
-	}
-	if parentState.Slot() != bidSlot {
-		if err := transition.DefaultMachine.ProcessSlots(parentState, bidSlot); err != nil {
-			s.removeBidValidationState(cacheKey, entry)
+	if ownedState != nil {
+		if err := transition.DefaultMachine.ProcessSlots(ownedState, bidSlot); err != nil {
 			return nil, fmt.Errorf("%w: advance bid validation state: %w", errBidDependencyUnavailable, err)
 		}
+		var err error
+		view, err = newBidValidationView(ownedState, s.beaconCfg, bidEpoch)
+		if err != nil {
+			return nil, fmt.Errorf("%w: build bid validation view: %w", errBidDependencyUnavailable, err)
+		}
 	}
-	entry.state = parentState
+	if view == nil {
+		return nil, fmt.Errorf("%w: state for parent_block_root %v not available", errBidDependencyUnavailable, parentBlockRoot)
+	}
+	entry.parentSlot = parentSlot
+	entry.parentVersion = parentVersion
+	entry.parentRandao = parentRandao
+	entry.view = view
+	loaded = true
 	return entry, nil
+}
+
+func (s *executionPayloadBidService) captureBidValidationParent(parentState *state.CachingBeaconState, bidSlot uint64) (uint64, clparams.StateVersion, common.Hash, error) {
+	if parentState.Slot() > bidSlot {
+		return 0, 0, common.Hash{}, fmt.Errorf("parent state slot %d is after bid slot %d", parentState.Slot(), bidSlot)
+	}
+	parentSlot := parentState.Slot()
+	parentVersion := parentState.Version()
+	parentRandao := parentState.GetRandaoMixes(state.Epoch(parentState))
+	proposalEpoch := state.GetEpochAtSlot(s.beaconCfg, bidSlot)
+	if proposalEpoch > state.Epoch(parentState)+s.beaconCfg.MinSeedLookahead {
+		return 0, 0, common.Hash{}, fmt.Errorf("%w: bid slot is past the parent's proposer lookahead", ErrIgnore)
+	}
+	return parentSlot, parentVersion, parentRandao, nil
 }
 
 func (s *executionPayloadBidService) removeBidValidationState(cacheKey bidValidationStateKey, entry *bidValidationStateEntry) {
@@ -762,35 +849,78 @@ func validateBuilderBidSignature(msg *cltypes.SignedExecutionPayloadBid, domain 
 		return fmt.Errorf("signature verification error: %w", err)
 	}
 	if !valid {
-		return fmt.Errorf("invalid builder signature")
+		return errors.New("invalid builder signature")
 	}
 	return nil
 }
 
-func (s *executionPayloadBidService) validateBuilderAvailability(
-	bid *cltypes.ExecutionPayloadBid,
-	validationState *state.CachingBeaconState,
-) (*cltypes.Builder, error) {
-	builderIndex := bid.BuilderIndex
-	builders := validationState.GetBuilders()
+func newBidValidationView(s *state.CachingBeaconState, cfg *clparams.BeaconChainConfig, bidEpoch uint64) (*bidValidationView, error) {
+	domain, err := s.GetDomain(cfg.DomainBeaconBuilder, bidEpoch)
+	if err != nil {
+		return nil, err
+	}
+	view := &bidValidationView{}
+	copy(view.domain[:], domain)
+	if latestBid := s.GetLatestExecutionPayloadBid(); latestBid != nil {
+		view.latestBidBlockHash = latestBid.BlockHash
+		view.hasLatestBid = true
+	}
+	builders := s.GetBuilders()
 	if builders == nil {
-		return nil, fmt.Errorf("builders list not available")
+		return view, nil
 	}
-	if builderIndex >= uint64(builders.Len()) {
-		return nil, fmt.Errorf("builder index %d out of range (max: %d)", builderIndex, builders.Len())
+	view.builders = make([]bidBuilder, builders.Len())
+	pending := make([]uint64, builders.Len())
+	addPending := func(builderIndex, amount uint64) {
+		if builderIndex >= uint64(len(pending)) {
+			return
+		}
+		if amount > math.MaxUint64-pending[builderIndex] {
+			pending[builderIndex] = math.MaxUint64
+			return
+		}
+		pending[builderIndex] += amount
 	}
-	builder := builders.Get(int(builderIndex))
-	if builder == nil {
-		return nil, fmt.Errorf("builder %d not found", builderIndex)
+	state.ForEachPendingBuilderWithdrawal(s, addPending)
+	stateCfg := s.BeaconConfig()
+	const gweiPerEther = common.Ether / common.GWei
+	builders.Range(func(index int, builder *cltypes.Builder, _ int) bool {
+		if builder == nil {
+			return true
+		}
+		pendingWithdrawals := pending[index]
+		maxBidValueGwei, hasBidCapacity := state.BuilderBidCapacity(builder.Balance, stateCfg.MinDepositAmount, pendingWithdrawals)
+		view.builders[index] = bidBuilder{
+			pubkey:           builder.Pubkey,
+			executionAddress: builder.ExecutionAddress,
+			version:          builder.Version,
+			active:           state.IsActiveBuilder(s, uint64(index)),
+			hasBidCapacity:   hasBidCapacity,
+			maxBidValueGwei:  maxBidValueGwei,
+			maxForwardedBids: (builder.Balance - min(builder.Balance, pendingWithdrawals)) / gweiPerEther,
+		}
+		return true
+	})
+	return view, nil
+}
+
+func (v *bidValidationView) builderForBid(bid *cltypes.ExecutionPayloadBid, cfg *clparams.BeaconChainConfig) (bidBuilder, error) {
+	builderIndex := bid.BuilderIndex
+	if v.builders == nil {
+		return bidBuilder{}, errors.New("builders list not available")
 	}
-	if builder.Version != s.beaconCfg.PayloadBuilderVersion {
-		return nil, fmt.Errorf("builder %d has unsupported version %d", builderIndex, builder.Version)
+	if builderIndex >= uint64(len(v.builders)) {
+		return bidBuilder{}, fmt.Errorf("builder index %d out of range (max: %d)", builderIndex, len(v.builders))
 	}
-	if !state.IsActiveBuilder(validationState, builderIndex) {
-		return nil, fmt.Errorf("builder %d is not active", builderIndex)
+	builder := v.builders[builderIndex]
+	if builder.version != cfg.PayloadBuilderVersion {
+		return bidBuilder{}, fmt.Errorf("builder %d has unsupported version %d", builderIndex, builder.version)
 	}
-	if !state.CanBuilderCoverBid(validationState, builderIndex, bid.Value) {
-		return nil, fmt.Errorf("%w: builder %d cannot cover bid value %d", ErrIgnore, builderIndex, bid.Value)
+	if !builder.active {
+		return bidBuilder{}, fmt.Errorf("builder %d is not active", builderIndex)
+	}
+	if !builder.hasBidCapacity || bid.Value > builder.maxBidValueGwei {
+		return bidBuilder{}, fmt.Errorf("%w: builder %d cannot cover bid value %d", ErrIgnore, builderIndex, bid.Value)
 	}
 	return builder, nil
 }

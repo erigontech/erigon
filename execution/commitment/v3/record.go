@@ -60,7 +60,7 @@ func (r Record) SelfExt() []byte {
 	if len(r.data) == 0 || r.data[0]&hdrHasSelfExt == 0 || r.isLeafRoot() || len(r.data) < 2 {
 		return nil
 	}
-	n := packedLen(int(r.data[1]))
+	n := PackedLen(int(r.data[1]))
 	if len(r.data) < 2+n {
 		return nil
 	}
@@ -87,11 +87,9 @@ func (r Record) leafAt(l layout, nib int) (suffix, value []byte) {
 	if !ok {
 		return nil, nil
 	}
-	suffixLen := packedLen(64 - r.depth - 1)
-	for i := range 16 {
-		if l.leaf&(uint16(1)<<i) == 0 {
-			continue
-		}
+	suffixLen := PackedLen(64 - r.depth - 1)
+	for m := l.leaf; m != 0; m &= m - 1 {
+		i := bits.TrailingZeros16(m)
 		suffixEnd := off + suffixLen
 		if suffixEnd >= len(r.data) {
 			return nil, nil
@@ -116,7 +114,7 @@ func (r Record) extAt(l layout, nib int) []byte {
 	if !ok || off >= len(r.data) {
 		return nil
 	}
-	end := off + 1 + packedLen(int(r.data[off]))
+	end := off + 1 + PackedLen(int(r.data[off]))
 	if end > len(r.data) {
 		return nil
 	}
@@ -128,14 +126,11 @@ func (r Record) skipExt(l layout, upto int) (int, bool) {
 	if off > len(r.data) {
 		return 0, false
 	}
-	for i := range upto {
-		if l.ext&(uint16(1)<<i) == 0 {
-			continue
-		}
+	for range bits.OnesCount16(l.ext & (uint16(1)<<upto - 1)) {
 		if len(r.data) <= off {
 			return 0, false
 		}
-		off += 1 + packedLen(int(r.data[off]))
+		off += 1 + PackedLen(int(r.data[off]))
 		if off > len(r.data) {
 			return 0, false
 		}
@@ -150,6 +145,9 @@ func Validate(data []byte, depth int) error {
 	if data[0]&(hdrFormatMask|hdrHasEmb) != recordFormat {
 		return ErrRecordFormat
 	}
+	if depth < 0 || depth > 63 {
+		return fmt.Errorf("%w: depth %d", ErrRecordRoot, depth)
+	}
 	r := Record{data: data, depth: depth}
 	if r.isLeafRoot() {
 		if data[0]&(hdrHasSelfExt|hdrHasChildExt) != 0 || depth != 0 {
@@ -163,13 +161,14 @@ func Validate(data []byte, depth int) error {
 		}
 		return nil
 	}
-	if data[0]&hdrHasSelfExt != 0 {
+	selfExt := data[0]&hdrHasSelfExt != 0
+	if selfExt {
 		if len(data) < 2 {
 			return ErrRecordTruncated
 		}
 		extLen := int(data[1])
-		end := 2 + packedLen(extLen)
-		if extLen == 0 || extLen > 64 {
+		end := 2 + PackedLen(extLen)
+		if extLen == 0 || extLen > 63 {
 			return fmt.Errorf("%w: self extension length %d", ErrRecordRoot, extLen)
 		}
 		if end > len(data) {
@@ -184,29 +183,26 @@ func Validate(data []byte, depth int) error {
 		return ErrRecordTruncated
 	}
 	child, leaf, ext := l.child, l.leaf, l.ext
-	if leaf&^child != 0 || ext&leaf != 0 || ext&^child != 0 {
+	if child == 0 || (!selfExt && bits.OnesCount16(child) < 2) || leaf&^child != 0 || ext&leaf != 0 || ext&^child != 0 {
 		return ErrRecordMasks
 	}
-	if data[0]&hdrHasSelfExt != 0 && (depth != 0 || bits.OnesCount16(child) != 1) {
-		return fmt.Errorf("%w: self extension needs depth 0 and one child", ErrRecordRoot)
+	if selfExt && (depth != 0 || bits.OnesCount16(child) != 1 || leaf != 0 || ext != 0) {
+		return fmt.Errorf("%w: self extension needs depth 0 and one non-leaf child without an extension", ErrRecordRoot)
 	}
 	off := l.trailerStart()
 	if off > len(data) {
 		return ErrRecordTruncated
 	}
 	suffixCount := 64 - depth - 1
-	for i := range 16 {
-		if ext&(uint16(1)<<i) == 0 {
-			continue
-		}
+	for range bits.OnesCount16(ext) {
 		if off >= len(data) {
 			return ErrRecordTruncated
 		}
 		extLen := int(data[off])
-		if extLen > suffixCount {
+		if extLen == 0 || extLen >= suffixCount {
 			return fmt.Errorf("%w: extension length %d", ErrRecordTrailer, extLen)
 		}
-		end := off + 1 + packedLen(extLen)
+		end := off + 1 + PackedLen(extLen)
 		if end > len(data) {
 			return ErrRecordTruncated
 		}
@@ -215,11 +211,8 @@ func Validate(data []byte, depth int) error {
 		}
 		off = end
 	}
-	suffixLen := packedLen(suffixCount)
-	for i := range 16 {
-		if leaf&(uint16(1)<<i) == 0 {
-			continue
-		}
+	suffixLen := PackedLen(suffixCount)
+	for range bits.OnesCount16(leaf) {
 		if off+suffixLen >= len(data) {
 			return ErrRecordTruncated
 		}
@@ -252,7 +245,7 @@ func (r Record) layout() (l layout) {
 			return layout{}
 		}
 		l.selfExtLen = int(r.data[off])
-		off += 1 + packedLen(l.selfExtLen)
+		off += 1 + PackedLen(l.selfExtLen)
 	}
 	if len(r.data) < off+4 {
 		return layout{}
@@ -281,7 +274,7 @@ func encodeRecord(n *node, depth int, dst []byte) []byte {
 
 	selfExt := depth == 0 && len(n.path) != 0
 	if selfExt {
-		if bits.OnesCount16(n.childMask) != 1 || n.leafMask != 0 {
+		if !n.isExtension() {
 			panic("commitment v3: root extension needs one non-leaf child")
 		}
 	} else if depth == 0 && bits.OnesCount16(n.childMask) < 2 {
@@ -305,8 +298,8 @@ func encodeRecord(n *node, depth int, dst []byte) []byte {
 		out[0] |= hdrHasSelfExt
 		out = append(out, byte(len(n.path)))
 		at := len(out)
-		out = append(out, make([]byte, packedLen(len(n.path)))...)
-		packPath(n.path, out[at:])
+		out = append(out, make([]byte, PackedLen(len(n.path)))...)
+		PackPath(n.path, out[at:])
 	}
 	out = binary.BigEndian.AppendUint16(out, n.childMask)
 	out = binary.BigEndian.AppendUint16(out, n.leafMask)
@@ -319,11 +312,8 @@ func encodeRecord(n *node, depth int, dst []byte) []byte {
 	slotStart := len(out)
 	slotCount := bits.OnesCount16(treeMask)
 	out = append(out, make([]byte, slotCount*32)...)
-	for nib := range 16 {
-		bit := uint16(1) << nib
-		if treeMask&bit == 0 {
-			continue
-		}
+	for m := treeMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
 		hash := n.childHashAt(nib)
 		if len(hash) != 32 {
 			panic(fmt.Sprintf("commitment v3: child %d has no stored hash", nib))
@@ -332,21 +322,15 @@ func encodeRecord(n *node, depth int, dst []byte) []byte {
 		slotStart += 32
 	}
 
-	for nib := range 16 {
-		bit := uint16(1) << nib
-		if extMask&bit == 0 {
-			continue
-		}
+	for m := extMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
 		out = n.appendChildExt(out, nib)
 	}
 
 	suffixCount := 64 - depth - 1
-	suffixLen := packedLen(suffixCount)
-	for nib := range 16 {
-		bit := uint16(1) << nib
-		if n.leafMask&bit == 0 {
-			continue
-		}
+	suffixLen := PackedLen(suffixCount)
+	for m := n.leafMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
 		suffix, value := n.leafAt(nib)
 		if len(suffix) != suffixLen {
 			panic(fmt.Sprintf("commitment v3: leaf %d has suffix length %d, want %d", nib, len(suffix), suffixLen))
@@ -364,7 +348,7 @@ func encodeRecord(n *node, depth int, dst []byte) []byte {
 func encodeLeafRoot(n *node, dst []byte) []byte {
 	nib := bits.TrailingZeros16(n.childMask)
 	suffix, value := n.leafAt(nib)
-	if len(n.path) != 0 || len(suffix) != packedLen(63) {
+	if len(n.path) != 0 || len(suffix) != PackedLen(63) {
 		panic("commitment v3: invalid leaf root path")
 	}
 	if len(value) > 255 {
@@ -375,7 +359,7 @@ func encodeLeafRoot(n *node, dst []byte) []byte {
 	fullPath[0] = byte(nib)
 	unpackPath(suffix, 63, fullPath[1:64:64])
 	var keyScratch [32]byte
-	key := packPath(fullPath, keyScratch[:0])
+	key := PackPath(fullPath, keyScratch[:0])
 	out := dst[:0]
 	out = append(out, hdrIsLeafRoot)
 	out = append(out, key...)

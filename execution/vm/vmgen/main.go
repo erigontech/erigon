@@ -16,8 +16,9 @@
 
 // vmgen writes run in vm_run_gen.go from runTraced in interpreter.go: the
 // same loop with anyTrace false and the fast-path switch, whose cases inline
-// the fastOps' execute funcs from instructions.go. It also writes
-// fast_path_gen_test.go. With -check it reports stale files instead of writing them.
+// the fastOps' and coldOps' execute funcs from instructions.go and eips.go. It also writes
+// runHooked in vm_run_hooked_gen.go, the same loop with the switch and the tracing
+// code, and fast_path_gen_test.go. With -check it reports stale files instead of writing them.
 package main
 
 import (
@@ -49,11 +50,16 @@ type fastOp struct {
 	execute    string // jump-table execute func, inlined as the case body; "" for the makeDup and makePush closures
 	gas        string
 	pop, push  int
-	memorySize string // set for memory ops, which take the fast path only when memory need not grow
+	memorySize string // set for memory ops, which take the fast path only when allocated holds or grow succeeds
 	dynamicGas string // the jump-table gas func of a memory op
 	allocated  string // a memory op's condition that memory need not grow
-	copyLen    string // the stack item a copy charges params.CopyGas per word of
+	grow       string // a memory op's call that grows memory when the gas covers it, run when allocated fails
+	copyLen    string // the stack item a copy charges wordGas per word of
+	wordGas    string // gas per word of copyLen
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
+	fork       bool   // the op is not in every fork, so the case checks that jt has it
+	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
+	minStack   string // the stack height such a shared case needs, in terms of index
 }
 
 func fastOps() []fastOp {
@@ -77,10 +83,12 @@ func fastOps() []fastOp {
 		op("AND", "opAnd", "GasFastestStep", 2, 1),
 		op("ISZERO", "opIszero", "GasFastestStep", 1, 1),
 		op("CALLVALUE", "opCallValue", "GasQuickStep", 0, 1),
-		{name: "MLOAD", execute: "opMload", gas: "GasFastestStep", pop: 1, push: 1, memorySize: "memoryMLoad", dynamicGas: "pureMemoryGascost", allocated: allocated32},
-		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32},
+		{name: "MLOAD", execute: "opMload", gas: "GasFastestStep", pop: 1, push: 1, memorySize: "memoryMLoad", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
+		{name: "MSTORE", execute: "opMstore", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore", dynamicGas: "pureMemoryGascost", allocated: allocated32, grow: expand32},
+		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
+		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
-		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)"},
+		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
 	}
 	for n := 3; n <= 32; n++ {
 		ops = append(ops, op(fmt.Sprintf("PUSH%d", n), "", "GasFastestStep", 0, 1))
@@ -88,13 +96,89 @@ func fastOps() []fastOp {
 	for n := 1; n <= 8; n++ {
 		ops = append(ops, op(fmt.Sprintf("DUP%d", n), "", "GasFastestStep", n, n+1))
 	}
-	for n := 1; n <= 4; n++ {
-		ops = append(ops, op(fmt.Sprintf("SWAP%d", n), fmt.Sprintf("opSwap%d", n), "GasFastestStep", n+1, n+1))
+	for n := 1; n <= 16; n++ {
+		ops = append(ops, fastOp{name: fmt.Sprintf("SWAP%d", n), execute: fmt.Sprintf("opSwap%d", n), gas: "GasFastestStep", pop: n + 1, push: n + 1, index: "int(op-SWAP1)", minStack: "int(op-SWAP1)+2"})
 	}
 	return ops
 }
 
-const allocated32 = "callContext.Memory.allocated32(stack.peek())"
+// coldOps are cheap constant-gas ops that run inline in a second switch after
+// the fastOps one. A separate switch keeps the hot ops' compare tree as shallow
+// as it was.
+func coldOps() []fastOp {
+	op := func(name, execute string) fastOp {
+		return fastOp{name: name, execute: execute, gas: "GasQuickStep", push: 1}
+	}
+	forked := func(o fastOp) fastOp {
+		o.fork = true
+		return o
+	}
+	alu := func(name, execute string, pop int) fastOp {
+		return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: pop, push: 1}
+	}
+	ops := []fastOp{
+		{name: "SIGNEXTEND", execute: "opSignExtend", gas: "GasFastStep", pop: 2, push: 1},
+		alu("SLT", "opSlt", 2),
+		alu("SGT", "opSgt", 2),
+		alu("OR", "opOr", 2),
+		alu("XOR", "opXor", 2),
+		alu("NOT", "opNot", 1),
+		alu("BYTE", "opByte", 2),
+		forked(alu("SHL", "opSHL", 2)),
+		forked(alu("SHR", "opSHR", 2)),
+		forked(alu("SAR", "opSAR", 2)),
+		op("ADDRESS", "opAddress"),
+		op("ORIGIN", "opOrigin"),
+		op("CALLER", "opCaller"),
+		op("CALLDATASIZE", "opCallDataSize"),
+		alu("CALLDATALOAD", "opCallDataLoad", 1),
+		op("CODESIZE", "opCodeSize"),
+		op("GASPRICE", "opGasprice"),
+		forked(op("RETURNDATASIZE", "opReturnDataSize")),
+		op("COINBASE", "opCoinbase"),
+		op("TIMESTAMP", "opTimestamp"),
+		op("NUMBER", "opNumber"),
+		op("DIFFICULTY", "opDifficulty"),
+		op("GASLIMIT", "opGasLimit"),
+		forked(op("CHAINID", "opChainID")),
+		forked(op("BASEFEE", "opBaseFee")),
+		forked(op("BLOBBASEFEE", "opBlobBaseFee")),
+		forked(op("SLOTNUM", "opSlotNum")),
+		op("PC", "opPc"),
+		op("MSIZE", "opMsize"),
+		{name: "MSTORE8", execute: "opMstore8", gas: "GasFastestStep", pop: 2, memorySize: "memoryMStore8", dynamicGas: "gasMStore8", allocated: "stack.peek().LtUint64(uint64(len(callContext.Memory.store)))"},
+		op("GAS", "opGas"),
+		copyOp("CALLDATACOPY", "opCallDataCopy", "memoryCallDataCopy", "gasCallDataCopy"),
+		copyOp("CODECOPY", "opCodeCopy", "memoryCodeCopy", "gasCodeCopy"),
+		copyOp("RETURNDATACOPY", "opReturnDataCopy", "memoryReturnDataCopy", "gasReturnDataCopy"),
+		// KECCAK256 of allocated memory, or of zero bytes at any offset.
+		{name: "KECCAK256", execute: "opKeccak256", gas: "params.Keccak256Gas", pop: 2, push: 1, memorySize: "memoryKeccak256", dynamicGas: "gasKeccak256", allocated: "callContext.Memory.allocatedWrite(stack.peek(), stack.back(1))", copyLen: "stack.back(1)", wordGas: "params.Keccak256WordGas"},
+		forked(alu("BLOBHASH", "opBlobHash", 1)),
+		forked(fastOp{name: "CLZ", execute: "opCLZ", gas: "GasFastStep", pop: 1, push: 1}),
+		forked(fastOp{name: "DUPN", execute: "opDupN", gas: "GasFastestStep", push: 1}),
+		forked(fastOp{name: "SWAPN", execute: "opSwapN", gas: "GasFastestStep"}),
+		forked(fastOp{name: "EXCHANGE", execute: "opExchange", gas: "GasFastestStep"}),
+	}
+	for n := 9; n <= 16; n++ {
+		ops = append(ops, fastOp{name: fmt.Sprintf("DUP%d", n), gas: "GasFastestStep", pop: n, push: n + 1, index: "int(op-DUP1)", minStack: "int(op-DUP1)+1"})
+	}
+	return ops
+}
+
+const (
+	allocated32 = "callContext.Memory.allocated32(stack.peek())"
+	expand32    = "callContext.Memory.expand32(stack.peek(), &callContext.gas, GasFastestStep)"
+)
+
+// copyOp is a copy into memory from outside it, which writes length bytes at the stack top.
+func copyOp(name, execute, memorySize, dynamicGas string) fastOp {
+	allocated := "callContext.Memory.allocatedWrite(stack.peek(), stack.back(2))"
+	if name == "RETURNDATACOPY" {
+		// RETURNDATACOPY is in the jump table only from Byzantium on.
+		allocated = "jt[RETURNDATACOPY].memorySize != nil && " + allocated
+	}
+	return fastOp{name: name, execute: execute, gas: "GasFastestStep", pop: 3, memorySize: memorySize, dynamicGas: dynamicGas, allocated: allocated, copyLen: "stack.back(2)", wordGas: "params.CopyGas"}
+}
 
 const switchHere = "// execution/vm/vmgen inserts the fastOps switch here.\n"
 
@@ -104,16 +188,20 @@ var runLocals = []string{"pc", "evm", "callContext", "res", "err", "gasLeft", "s
 // inlineBody returns o's execute func body as statements of run's loop: its
 // parameters renamed to run's pc, evm and callContext, and each return turned
 // into a step to the next op or a break out of the loop.
-func inlineBody(instructions []byte, o fastOp) string {
+func inlineBody(srcs map[string][]byte, o fastOp) string {
 	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "instructions.go", instructions, parser.SkipObjectResolution)
-	if err != nil {
-		log.Fatal(err)
+	var decls []ast.Decl
+	for name, src := range srcs {
+		f, err := parser.ParseFile(fset, name, src, parser.SkipObjectResolution)
+		if err != nil {
+			log.Fatal(err)
+		}
+		decls = append(decls, f.Decls...)
 	}
 	var typ *ast.FuncType
 	var body *ast.BlockStmt
 	rename := map[string]string{}
-	for _, d := range f.Decls {
+	for _, d := range decls {
 		fn, ok := d.(*ast.FuncDecl)
 		switch {
 		case !ok:
@@ -122,7 +210,7 @@ func inlineBody(instructions []byte, o fastOp) string {
 		case o.execute == "" && strings.HasPrefix(o.name, "DUP") && fn.Name.Name == "makeDup":
 			// The DUP closure reads depth, which makeDup derives from the DUP number.
 			n, _ := strconv.Atoi(strings.TrimPrefix(o.name, "DUP"))
-			rename["depth"] = strconv.Itoa(n - 1)
+			rename["depth"] = cmp.Or(o.index, strconv.Itoa(n-1))
 			typ, body = closure(fn)
 		case o.execute == "" && strings.HasPrefix(o.name, "PUSH") && fn.Name.Name == "makePush":
 			// One body serves every PUSH size, so all of them share one case.
@@ -131,7 +219,7 @@ func inlineBody(instructions []byte, o fastOp) string {
 		}
 	}
 	if body == nil {
-		log.Fatalf("%s: execute func %q not found in instructions.go", o.name, o.execute)
+		log.Fatalf("%s: execute func %q not found", o.name, o.execute)
 	}
 	i := 0
 	for _, field := range typ.Params.List {
@@ -147,9 +235,6 @@ func inlineBody(instructions []byte, o fastOp) string {
 			log.Fatalf("%s: a closure in the body would take the inlined returns", o.name)
 		case *ast.SelectorExpr:
 			fields[n.Sel] = true
-			if x, ok := n.X.(*ast.Ident); ok && rename[x.Name] == "callContext" && n.Sel.Name == "gas" {
-				log.Fatalf("%s: the body reads gas, which run keeps in gasLeft", o.name)
-			}
 		case *ast.AssignStmt:
 			for _, l := range n.Lhs {
 				if id, ok := l.(*ast.Ident); ok && n.Tok == token.DEFINE && slices.Contains(runLocals, id.Name) {
@@ -163,12 +248,30 @@ func inlineBody(instructions []byte, o fastOp) string {
 			id.Name = rename[id.Name]
 		}
 	}
+	astutil.Apply(body, nil, func(c *astutil.Cursor) bool {
+		switch n := c.Node().(type) {
+		case *ast.SelectorExpr:
+			// run keeps the gas in gasLeft and the stack in stack.
+			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "gas" {
+				c.Replace(ast.NewIdent("gasLeft"))
+			}
+			if x, ok := n.X.(*ast.Ident); ok && x.Name == "callContext" && n.Sel.Name == "Stack" {
+				c.Replace(&ast.Ident{NamePos: n.Pos(), Name: "stack"})
+			}
+		case *ast.BasicLit:
+			// A shared SWAP case swaps by the op's distance from SWAP1, not by its own constant.
+			if o.index != "" && strings.HasPrefix(o.name, "SWAP") && n.Value == strings.TrimPrefix(o.name, "SWAP") {
+				c.Replace(ast.NewIdent(o.index + "+1"))
+			}
+		}
+		return true
+	})
 	saveAroundCalls(body)
 	return inlineReturns(text(fset, body), o)
 }
 
 // outOfLine are the funcs run's inlined bodies call that Go does not inline.
-var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy"}
+var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Copy", "addressWord", "Slt", "Sgt", "Byte", "Lsh", "Rsh", "SRsh", "SetFromData"}
 
 // saveAroundCalls stores gasLeft and pc in callContext before each statement of body
 // that calls an outOfLine func, and loads them back after it. Neither is then live
@@ -176,37 +279,63 @@ var outOfLine = []string{"Mul", "Div", "SetBytes", "ILsh", "validJumpdest", "Cop
 func saveAroundCalls(body *ast.BlockStmt) {
 	save := mustStmt("callContext.gas, callContext.savedPC = gasLeft, pc")
 	load := mustStmt("gasLeft, pc = callContext.gas, callContext.savedPC")
-	ast.Inspect(body, func(n ast.Node) bool {
-		block, ok := n.(*ast.BlockStmt)
-		if !ok {
-			return true
-		}
+	withSaves := func(body []ast.Stmt) []ast.Stmt {
 		var list []ast.Stmt
-		for _, s := range block.List {
-			switch s.(type) {
+		for _, s := range body {
+			switch st := s.(type) {
 			case *ast.ExprStmt, *ast.AssignStmt:
 				if callsOutOfLine(s) {
+					list = append(list, save, s, load)
+					continue
+				}
+			case *ast.IfStmt:
+				// A call in the condition: the branches must reach the load after the if.
+				if st.Init == nil && callsOutOfLine(st.Cond) && !returns(st) {
 					list = append(list, save, s, load)
 					continue
 				}
 			}
 			list = append(list, s)
 		}
-		block.List = list
+		return list
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch b := n.(type) {
+		case *ast.BlockStmt:
+			b.List = withSaves(b.List)
+		case *ast.CaseClause:
+			b.Body = withSaves(b.Body)
+		}
 		return true
 	})
 }
 
-func callsOutOfLine(s ast.Stmt) (found bool) {
+func returns(n ast.Node) (found bool) {
+	ast.Inspect(n, func(n ast.Node) bool {
+		if _, ok := n.(*ast.ReturnStmt); ok {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func callsOutOfLine(s ast.Node) (found bool) {
 	ast.Inspect(s, func(n ast.Node) bool {
 		if c, ok := n.(*ast.CallExpr); ok {
-			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && slices.Contains(outOfLine, sel.Sel.Name) {
+			if sel, ok := c.Fun.(*ast.SelectorExpr); ok && (slices.Contains(outOfLine, sel.Sel.Name) || sel.Sel.Name == "Set" && isMemory(sel.X)) {
 				found = true
 			}
 		}
 		return !found
 	})
 	return found
+}
+
+// isMemory reports whether x is a Memory field: uint256's inlined Set has the same name as Memory.Set.
+func isMemory(x ast.Expr) bool {
+	sel, ok := x.(*ast.SelectorExpr)
+	return ok && sel.Sel.Name == "Memory"
 }
 
 // mustStmt parses src as a statement without positions, so the printer lays it
@@ -267,6 +396,8 @@ func inlineReturns(body string, o fastOp) string {
 			step = "res, err = " + res + ", " + err + "\nbreak run"
 		case res != "nil":
 			log.Fatalf("%s: a successful return with data cannot stay in the loop", o.name)
+		case next == "pc" && o.name == "JUMPDEST":
+			step = "pc++\nn := leadingJumpdests(callContext.Contract.Code[pc:], gasLeft/params.JumpdestGas)\ngasLeft -= n * params.JumpdestGas\npc += n\ncontinue run"
 		case next == "pc":
 			step = "pc++\ncontinue run"
 		case o.jump:
@@ -289,12 +420,17 @@ func text(fset *token.FileSet, n any) string {
 	return b.String()
 }
 
-func fastSwitch(instructions []byte, ops []fastOp) string {
-	var names, codes []string
+func fastCases(srcs map[string][]byte, ops []fastOp) (names, codes []string, caseOf []int) {
 	for i := range ops {
 		o := &ops[i]
 		var cond []string
-		if o.pop > 0 {
+		if o.fork {
+			cond = append(cond, "jt["+o.name+"].constantGas != 0")
+		}
+		switch {
+		case o.minStack != "":
+			cond = append(cond, "sLen >= "+o.minStack)
+		case o.pop > 0:
 			cond = append(cond, fmt.Sprintf("sLen >= %d", o.pop))
 		}
 		switch o.push - o.pop {
@@ -304,24 +440,41 @@ func fastSwitch(instructions []byte, ops []fastOp) string {
 		default:
 			log.Fatalf("%s: stack growth %d needs its own bound", o.name, o.push-o.pop)
 		}
+		stackCond := slices.Clone(cond)
 		if o.allocated != "" {
 			cond = append(cond, o.allocated)
 		}
 		gas := o.gas
 		if o.copyLen != "" {
-			gas += " + params.CopyGas*ToWordSize(" + o.copyLen + ".Uint64())"
+			if o.wordGas == "" {
+				log.Fatalf("%s: copyLen needs wordGas", o.name)
+			}
+			gas += " + " + o.wordGas + "*ToWordSize(" + o.copyLen + ".Uint64())"
 		}
 		cond = append(cond, "gasLeft >= "+gas)
-		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, inlineBody(instructions, *o))
-		// Ops with the same code share a case: each case deepens run's compare tree.
+		body := inlineBody(srcs, *o)
+		code := fmt.Sprintf("if %s {\ngasLeft -= %s\n%s\n}\n", strings.Join(cond, " && "), gas, body)
+		if o.grow != "" {
+			// The grow call is out of line: gasLeft and pc go through callContext around it, as saveAroundCalls does.
+			stackCond = append(stackCond, "gasLeft >= "+gas)
+			code += fmt.Sprintf("if %s {\ncallContext.gas, callContext.savedPC = gasLeft, pc\ngrown := %s\ngasLeft, pc = callContext.gas, callContext.savedPC\nif grown {\ngasLeft -= %s\n%s\n}\n}\n", strings.Join(stackCond, " && "), o.grow, gas, body)
+		}
+		// Ops with the same code share a case: each case deepens the hot switch's compare tree.
 		if n := len(codes); n > 0 && codes[n-1] == code {
 			names[n-1] += ", " + o.name
+			caseOf = append(caseOf, n-1)
 			continue
 		}
+		caseOf = append(caseOf, len(names))
 		names, codes = append(names, o.name), append(codes, code)
 	}
+	return names, codes, caseOf
+}
+
+func fastSwitch(srcs map[string][]byte, ops []fastOp) string {
+	names, codes, _ := fastCases(srcs, ops)
 	var b strings.Builder
-	b.WriteString("sLen := stack.len()\nswitch op {\n")
+	b.WriteString("switch op {\n")
 	for i := range names {
 		fmt.Fprintf(&b, "case %s:\n%s", names[i], codes[i])
 	}
@@ -329,14 +482,53 @@ func fastSwitch(instructions []byte, ops []fastOp) string {
 	return b.String()
 }
 
-// untraced returns runTraced as run in a file of its own, with anyTrace set
-// to false, without the code this makes dead, and with fast in place of the
-// switchHere comment.
-func untraced(traced []byte, fast string) []byte {
+// coldSwitch switches on the dense case number coldCase gives op, so on targets
+// with jump tables Go compiles it to one, and a generic op needs one lookup and
+// one branch to skip it.
+func coldSwitch(srcs map[string][]byte, ops []fastOp) (switches, table string) {
+	names, codes, caseOf := fastCases(srcs, ops)
+	var b, t strings.Builder
+	b.WriteString("switch coldCase[op] {\n")
+	for i := range names {
+		fmt.Fprintf(&b, "case %d: // %s\n%s", i+1, names[i], codes[i])
+	}
+	b.WriteString("}\n")
+	t.WriteString("\n// coldCase numbers the cases of run's second fast-path switch from 1; 0 is no case.\nvar coldCase = [256]uint8{\n")
+	for i := range ops {
+		fmt.Fprintf(&t, "%s: %d,\n", ops[i].name, caseOf[i]+1)
+	}
+	t.WriteString("}\n")
+	return b.String(), t.String()
+}
+
+// fastPathMaskDecl declares fastPathMask, which holds the ops of ops and STOP.
+func fastPathMaskDecl(ops []fastOp) string {
+	names := make([]string, 0, 1+len(ops))
+	names = append(names, "byte(STOP)")
+	for i := range ops {
+		names = append(names, "byte("+ops[i].name+")")
+	}
+	return "\n// fastPathMask holds the ops runHooked runs without the opcode hook: the fast-path\n" +
+		"// ops and the STOP past the end of the code.\n" +
+		"var fastPathMask = tracing.NewOpcodeMask(" + strings.Join(names, ", ") + ")\n"
+}
+
+// fastLoop returns runTraced in a file of its own, with fastPath set to true, fast
+// in place of the switchHere comment, and decls after it: as run, with anyTrace set
+// to false and without the code this makes dead, or, if hooked, as runHooked, which
+// keeps the tracing code but not the debug prints, as Run takes it only without them.
+func fastLoop(traced []byte, fast, decls string, hooked bool) []byte {
 	if !bytes.Contains(traced, []byte(switchHere)) {
 		log.Fatal("interpreter.go: the fast-path switch comment is missing")
 	}
-	src := dropDeadCode(bytes.Replace(traced, []byte(switchHere), []byte(fast), 1))
+	src := bytes.Replace(traced, []byte(switchHere), []byte(fast), 1)
+	name, doc := "runHooked", "// runHooked is runTraced with the fast path, whose ops emit no opcode hook.\n"
+	if hooked {
+		src = dropDeadCode(src, printOnly)
+	} else {
+		src = dropDeadCode(src, traceOnly)
+		name, doc = "run", "// run is runTraced without the tracing code and with the fast path.\n"
+	}
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "interpreter.go", src, parser.ParseComments)
 	if err != nil {
@@ -356,6 +548,9 @@ func untraced(traced []byte, fast string) []byte {
 	}
 	// The fast path charges params.JumpdestGas; runTraced itself does not use params.
 	astutil.AddImport(fset, f, "github.com/erigontech/erigon/execution/protocol/params")
+	if hooked {
+		astutil.AddImport(fset, f, "github.com/erigontech/erigon/execution/tracing")
+	}
 	var b bytes.Buffer
 	b.WriteString("// Code generated by execution/vm/vmgen from interpreter.go. DO NOT EDIT.\n\npackage vm\n\n")
 	for _, d := range f.Decls {
@@ -363,15 +558,18 @@ func untraced(traced []byte, fast string) []byte {
 		case *ast.GenDecl:
 			b.WriteString(text(fset, d) + "\n\n")
 		case *ast.FuncDecl:
-			d.Doc, d.Name.Name = nil, "run"
+			d.Doc, d.Name.Name = nil, name
 			for n := range ast.Preorder(d) {
-				if id, ok := n.(*ast.Ident); ok && id.Name == "anyTrace" {
+				if id, ok := n.(*ast.Ident); ok && id.Name == "fastPath" {
+					id.Name = "true"
+				} else if ok && id.Name == "anyTrace" && !hooked {
 					id.Name = "false"
 				}
 			}
-			b.WriteString("// run is runTraced without the tracing code and with the fast path.\n" + text(fset, &printer.CommentedNode{Node: d, Comments: f.Comments}) + "\n")
+			b.WriteString(doc + text(fset, &printer.CommentedNode{Node: d, Comments: f.Comments}) + "\n")
 		}
 	}
+	b.WriteString(decls)
 	out, err := format.Source(b.Bytes())
 	if err != nil {
 		log.Fatal(err)
@@ -379,10 +577,10 @@ func untraced(traced []byte, fast string) []byte {
 	return out
 }
 
-// dropDeadCode returns src without runTraced's statements that run with
-// anyTrace false never executes, the locals only they use, and their comments.
-// It edits the text, not the AST, so the printer leaves no gaps in their place.
-func dropDeadCode(src []byte) []byte {
+// dropDeadCode returns src without runTraced's if statements whose condition is
+// deadIf, the locals no other code reads, the assignments to them, and their
+// comments. It edits the text, not the AST, so the printer leaves no gaps in their place.
+func dropDeadCode(src []byte, deadIf func(ast.Expr) bool) []byte {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "interpreter.go", src, parser.ParseComments)
 	if err != nil {
@@ -399,19 +597,38 @@ func dropDeadCode(src []byte) []byte {
 		return slices.ContainsFunc(dead, func(n ast.Node) bool { return n.Pos() <= p && p < n.End() })
 	}
 	for n := range ast.Preorder(body) {
-		if s, ok := n.(*ast.IfStmt); ok && s.Init == nil && s.Else == nil && traceOnly(s.Cond) && !isDead(s.Pos()) {
+		if s, ok := n.(*ast.IfStmt); ok && s.Init == nil && s.Else == nil && deadIf(s.Cond) && !isDead(s.Pos()) {
 			dead = append(dead, s)
 		}
 	}
-	uses := map[string]int{}
+	written := map[*ast.Ident]bool{}
 	for n := range ast.Preorder(body) {
-		if id, ok := n.(*ast.Ident); ok && !isDead(id.Pos()) {
-			uses[id.Name]++
+		if s, ok := n.(*ast.AssignStmt); ok {
+			for _, l := range s.Lhs {
+				written[assignedVar(l)] = true
+			}
+		}
+	}
+	reads := map[string]int{}
+	for n := range ast.Preorder(body) {
+		if id, ok := n.(*ast.Ident); ok && !isDead(id.Pos()) && !written[id] {
+			reads[id.Name]++
+		}
+	}
+	// Each name is read once by its own declaration.
+	unread := map[string]bool{}
+	for n := range ast.Preorder(body) {
+		if s, ok := n.(*ast.ValueSpec); ok && !isDead(s.Pos()) &&
+			!slices.ContainsFunc(s.Names, func(id *ast.Ident) bool { return reads[id.Name] > 1 }) {
+			dead = append(dead, s)
+			for _, id := range s.Names {
+				unread[id.Name] = true
+			}
 		}
 	}
 	for n := range ast.Preorder(body) {
-		if s, ok := n.(*ast.ValueSpec); ok && !isDead(s.Pos()) &&
-			!slices.ContainsFunc(s.Names, func(id *ast.Ident) bool { return uses[id.Name] > 1 }) {
+		if s, ok := n.(*ast.AssignStmt); ok && s.Tok != token.DEFINE && !isDead(s.Pos()) &&
+			!slices.ContainsFunc(s.Lhs, func(l ast.Expr) bool { id := assignedVar(l); return id == nil || !unread[id.Name] }) {
 			dead = append(dead, s)
 		}
 	}
@@ -427,6 +644,30 @@ func dropDeadCode(src []byte) []byte {
 		src = append(src[:from:from], src[to:]...)
 	}
 	return src
+}
+
+// assignedVar returns the variable that l, the left side of an assignment, sets
+// whole or in part, or nil.
+func assignedVar(l ast.Expr) *ast.Ident {
+	if sel, ok := l.(*ast.SelectorExpr); ok {
+		l = sel.X
+	}
+	id, _ := l.(*ast.Ident)
+	return id
+}
+
+// printOnly reports whether cond is a conjunction with trace or dbg.TraceDynamicGas,
+// so is false in runHooked.
+func printOnly(cond ast.Expr) bool {
+	switch c := cond.(type) {
+	case *ast.Ident:
+		return c.Name == "trace"
+	case *ast.SelectorExpr:
+		return c.Sel.Name == "TraceDynamicGas"
+	case *ast.BinaryExpr:
+		return c.Op == token.LAND && (printOnly(c.X) || printOnly(c.Y))
+	}
+	return false
 }
 
 // traceOnly reports whether cond is anyTrace or anyTrace && x, so is false in run.
@@ -469,12 +710,16 @@ func read(name string) []byte {
 
 func main() {
 	check := len(os.Args) > 1 && os.Args[1] == "-check"
-	ops := fastOps()
+	srcs := map[string][]byte{"instructions.go": read("instructions.go"), "eips.go": read("eips.go")}
+	cold, coldTable := coldSwitch(srcs, coldOps())
+	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps()) + cold
+	ops := append(fastOps(), coldOps()...)
 	files := []struct {
 		name string
 		data []byte
 	}{
-		{"vm_run_gen.go", untraced(read("interpreter.go"), fastSwitch(read("instructions.go"), ops))},
+		{"vm_run_gen.go", fastLoop(read("interpreter.go"), switches, coldTable, false)},
+		{"vm_run_hooked_gen.go", fastLoop(read("interpreter.go"), switches, fastPathMaskDecl(ops), true)},
 		{"fast_path_gen_test.go", testTable(ops)},
 	}
 	var stale []string

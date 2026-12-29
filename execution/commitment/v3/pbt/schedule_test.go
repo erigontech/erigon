@@ -35,6 +35,12 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 )
 
+func parallelTestTrie(ctx commitment.PatriciaContext) *Trie {
+	trie := NewTrie(ctx)
+	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	return trie
+}
+
 func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
 	ctx := newTrieTestContext()
 	addressA := bytes.Repeat([]byte{0x51}, 20)
@@ -46,8 +52,7 @@ func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	started := make(chan struct{})
 	var count atomic.Int32
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
 		if task.kind != phaseBucket || op != nil {
 			return nil
@@ -75,8 +80,7 @@ func TestTrieParallelAccountChainRunsWithBucketTask(t *testing.T) {
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	bucketStarted := make(chan struct{})
 	accountStarted := make(chan struct{})
 	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
@@ -113,8 +117,7 @@ func TestTrieParallelStorageChainWaitsForBucketResult(t *testing.T) {
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	bucketFinished := make(chan struct{})
 	chainBeforeBucket := atomic.Bool{}
 	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
@@ -156,8 +159,7 @@ func TestTrieParallelPhaseAAttributesEveryOpOnce(t *testing.T) {
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	counts := make(map[string]int)
 	var mu sync.Mutex
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
@@ -197,8 +199,7 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 	applied := make(map[string]int)
 	encoded := make(map[string]phaseTaskKind)
 	var mu sync.Mutex
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	trie.SetCoreHooks(func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
@@ -239,39 +240,14 @@ func TestTrieParallelChainMutationRunsConcurrently(t *testing.T) {
 		{Key: eip8297.TreeKeyAccount(addressB, eip8297.BasicDataLeafKey), Value: testTrieValue(2)},
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	var started atomic.Int32
-	seen := make(map[string]struct{})
-	var seenMu sync.Mutex
-	bothStarted := make(chan struct{})
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
-	trie.SetCoreHooks(func(task phaseTask, op *Op) error {
-		if task.kind != phaseChain || op == nil {
-			return nil
-		}
-		name := string(eip8297.AppendBitPath(nil, &task.prefix))
-		seenMu.Lock()
-		if _, ok := seen[name]; !ok {
-			seen[name] = struct{}{}
-			if started.Add(1) == 2 {
-				close(bothStarted)
-			}
-		}
-		seenMu.Unlock()
-		select {
-		case <-bothStarted:
-			return nil
-		case <-time.After(time.Second):
-			return fmt.Errorf("chain mutation did not run concurrently")
-		}
-	}, nil)
-	_, err := trie.ProcessParallel(ops, 2)
-	require.NoError(t, err)
-	require.Equal(t, int32(2), started.Load())
+	requireConcurrentMutations(t, ops, phaseChain)
 }
 
 func TestTrieParallelWhaleMutationRunsConcurrently(t *testing.T) {
+	requireConcurrentMutations(t, whaleOps(), phaseBucketSubtask)
+}
+
+func whaleOps() []Op {
 	address := bytes.Repeat([]byte{0x77}, 20)
 	stem := eip8297.TreeKeyStorage(address, storageSlot(64))[:33]
 	ops := make([]Op, 0, 16)
@@ -282,36 +258,44 @@ func TestTrieParallelWhaleMutationRunsConcurrently(t *testing.T) {
 		)
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
+	return ops
+}
+
+func requireConcurrentMutations(t *testing.T, ops []Op, kind phaseTaskKind) {
+	t.Helper()
 	ctx := newTrieTestContext()
-	var started atomic.Int32
 	seen := make(map[string]struct{})
-	var seenMu sync.Mutex
+	var mu sync.Mutex
 	bothStarted := make(chan struct{})
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	trie.SetCoreHooks(func(task phaseTask, op *Op) error {
-		if task.kind != phaseBucketSubtask || op == nil {
+		if task.kind != kind || op == nil {
 			return nil
 		}
 		name := string(eip8297.AppendBitPath(nil, &task.prefix))
-		seenMu.Lock()
+		mu.Lock()
 		if _, ok := seen[name]; !ok {
 			seen[name] = struct{}{}
-			if started.Add(1) == 2 {
+			if len(seen) == 2 {
 				close(bothStarted)
 			}
 		}
-		seenMu.Unlock()
+		mu.Unlock()
 		select {
 		case <-bothStarted:
 			return nil
 		case <-time.After(time.Second):
-			return fmt.Errorf("whale mutation did not run concurrently")
+			return fmt.Errorf("mutations did not run concurrently")
 		}
 	}, nil)
-	_, err := trie.ProcessParallelWithThreshold(ops, 2, 2)
+	var err error
+	if kind == phaseChain {
+		_, err = trie.ProcessParallel(ops, 2)
+	} else {
+		_, err = trie.ProcessParallelWithThreshold(ops, 2, 2)
+	}
 	require.NoError(t, err)
-	require.Equal(t, int32(2), started.Load())
+	require.Len(t, seen, 2)
 }
 
 func TestSubtreeTaskRejectsForeignOperations(t *testing.T) {
@@ -329,23 +313,10 @@ func TestSubtreeTaskRejectsForeignOperations(t *testing.T) {
 		"drop":   Drop(foreignKey[:33]),
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := callSubtreeTask(t, ctx, phaseTask{kind: phaseBucket, key: string(bucketKey), ops: []Op{op}})
+			_, err := NewTrie(ctx).runSubtreeTask(t.Context(), ctx, phaseTask{kind: phaseBucket, key: string(bucketKey), ops: []Op{op}})
 			require.ErrorContains(t, err, "outside subtree prefix")
 		})
 	}
-}
-
-//nolint:gocritic
-func callSubtreeTask(t *testing.T, ctx commitment.PatriciaContext, task phaseTask) (err error) {
-	t.Helper()
-	trie := NewTrie(ctx)
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("subtree task panicked: %v", recovered)
-		}
-	}()
-	_, err = trie.runSubtreeTask(context.Background(), ctx, task)
-	return err
 }
 
 func TestTrieParallelRoundFailureLeavesContextUnchanged(t *testing.T) {
@@ -410,25 +381,11 @@ func assertParallelReopenUpdate(t *testing.T, initial, batch []Op) {
 	require.Equal(t, serialRoot, parallelRoot)
 	require.Equal(t, serialContext.records, parallelContext.records)
 	require.NoError(t, NewTrie(parallelContext).Verify())
-	want := append(append([]Op(nil), initial...), batch...)
-	for i := range want {
-		for j := i + 1; j < len(want); j++ {
-			if bytes.Equal(want[i].Key, want[j].Key) {
-				want[i] = want[j]
-				want = append(want[:j], want[j+1:]...)
-				j--
-			}
-		}
-	}
-	assertPersistedTrie(t, parallelContext, want)
-	deltas := parallelTrie.TakeDeltas()
-	for _, delta := range deltas {
-		require.Equal(t, start[string(delta.Key)], delta.Prev)
-	}
-	for _, delta := range slices.Backward(deltas) {
-		require.NoError(t, parallelContext.PutBranch(delta.Key, delta.Prev, delta.Data))
-	}
-	require.Equal(t, start, parallelContext.records)
+	want := make(map[string]Op)
+	updateChurnState(want, initial)
+	updateChurnState(want, batch)
+	assertPersistedTrie(t, parallelContext, churnEntries(want))
+	requireDeltaRollback(t, parallelContext, start, parallelTrie.TakeDeltas())
 }
 
 func TestTrieParallelParityWorkerCounts(t *testing.T) {
@@ -460,8 +417,7 @@ func TestTrieParallelParityWorkerCounts(t *testing.T) {
 			parallelContext := newTrieTestContext()
 			requireProcess(t, serialContext, initial)
 			requireProcess(t, parallelContext, initial)
-			trie := NewTrie(parallelContext)
-			trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return parallelContext, func() {} })
+			trie := parallelTestTrie(parallelContext)
 			serialRoot, err := NewTrie(serialContext).Process(batch)
 			require.NoError(t, err)
 			require.NoError(t, NewTrie(serialContext).Verify())
@@ -637,40 +593,12 @@ func TestBuildPhasePlanOwnsChainsAndBucketDependencies(t *testing.T) {
 }
 
 func TestRunPhasePlanWaitsForStorageBuckets(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{})
-	var bucketDone atomic.Bool
-	var chainBeforeBucket atomic.Bool
 	plan := phasePlan{tasks: []phaseTask{
 		{kind: phaseBucket, key: "bucket"},
 		{kind: phaseChain, zone: eip8297.StorageZone, nibble: 1, dependencies: []int{0}},
 		{kind: phaseJoin, dependencies: []int{1}},
 	}}
-	done := make(chan error, 1)
-	go func() {
-		done <- runPhasePlan(t.Context(), 2, plan, func(task phaseTask) error {
-			switch task.kind {
-			case phaseBucket:
-				close(started)
-				<-release
-				bucketDone.Store(true)
-			case phaseChain:
-				if !bucketDone.Load() {
-					chainBeforeBucket.Store(true)
-				}
-			}
-			return nil
-		})
-	}()
-	select {
-	case <-started:
-	case <-time.After(time.Second):
-		t.Fatal("phase A task did not start")
-	}
-	close(release)
-	require.NoError(t, <-done)
-	require.True(t, bucketDone.Load())
-	require.False(t, chainBeforeBucket.Load())
+	requireStorageChainWaits(t, plan)
 }
 
 func TestBuiltPlanStorageChainWaitsForItsBucket(t *testing.T) {
@@ -678,6 +606,11 @@ func TestBuiltPlanStorageChainWaitsForItsBucket(t *testing.T) {
 	key := eip8297.TreeKeyStorage(address, storageSlot(64))
 	plan, err := buildPhasePlan([]Op{{Key: key, Value: testTrieValue(1)}})
 	require.NoError(t, err)
+	requireStorageChainWaits(t, plan)
+}
+
+func requireStorageChainWaits(t *testing.T, plan phasePlan) {
+	t.Helper()
 	release := make(chan struct{})
 	started := make(chan struct{})
 	var bucketDone atomic.Bool
@@ -862,21 +795,9 @@ func TestTrieParallelParityWithWhaleBuckets(t *testing.T) {
 }
 
 func TestTrieParallelWhaleSubtasksRunConcurrently(t *testing.T) {
-	address := bytes.Repeat([]byte{0x77}, 20)
-	ops := make([]Op, 0, 16)
-	stem := eip8297.TreeKeyStorage(address, storageSlot(64))[:33]
-	for slot := range 8 {
-		key := storageKeyWithSuffix(stem, 0x20, byte(slot))
-		ops = append(ops, Op{Key: key, Value: testTrieValue(byte(slot))})
-	}
-	for slot := range 8 {
-		key := storageKeyWithSuffix(stem, 0x40, byte(slot))
-		ops = append(ops, Op{Key: key, Value: testTrieValue(byte(slot + 8))})
-	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
+	ops := whaleOps()
 	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+	trie := parallelTestTrie(ctx)
 	started := make(chan struct{})
 	var count atomic.Int32
 	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
@@ -923,18 +844,7 @@ func TestTrieParallelWhaleDeltasAllKeysHaveRoundStartPrev(t *testing.T) {
 	trie := NewTrie(ctx)
 	_, err := trie.ProcessParallelWithThreshold(batch, 2, 8)
 	require.NoError(t, err)
-	deltas := trie.TakeDeltas()
-	seen := make(map[string]struct{}, len(deltas))
-	for _, delta := range deltas {
-		_, duplicate := seen[string(delta.Key)]
-		require.False(t, duplicate, "duplicate delta %x", delta.Key)
-		seen[string(delta.Key)] = struct{}{}
-		require.Equal(t, start[string(delta.Key)], delta.Prev, "delta %x", delta.Key)
-	}
-	for _, delta := range slices.Backward(deltas) {
-		require.NoError(t, ctx.PutBranch(delta.Key, delta.Prev, delta.Data))
-	}
-	require.Equal(t, start, ctx.records)
+	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 }
 
 func TestTrieParallelWhaleDeltasHaveRoundStartPrev(t *testing.T) {
@@ -954,18 +864,7 @@ func TestTrieParallelWhaleDeltasHaveRoundStartPrev(t *testing.T) {
 	sort.Slice(batch, func(i, j int) bool { return bytes.Compare(batch[i].Key, batch[j].Key) < 0 })
 	_, err := trie.ProcessParallel(batch, 4)
 	require.NoError(t, err)
-	deltas := trie.TakeDeltas()
-	seen := make(map[string]struct{}, len(deltas))
-	for _, delta := range deltas {
-		_, duplicate := seen[string(delta.Key)]
-		require.False(t, duplicate, "duplicate delta %x", delta.Key)
-		seen[string(delta.Key)] = struct{}{}
-		require.Equal(t, start[string(delta.Key)], delta.Prev, "delta %x", delta.Key)
-	}
-	for _, delta := range slices.Backward(deltas) {
-		require.NoError(t, ctx.PutBranch(delta.Key, delta.Prev, delta.Data))
-	}
-	require.Equal(t, start, ctx.records)
+	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 }
 
 func TestTrieParallelWipeAndRewriteAcrossPhases(t *testing.T) {
@@ -1074,12 +973,7 @@ func TestTrieParallelRandomParity(t *testing.T) {
 				require.NoError(t, err, "seed=%d batch=%d", seed, batch)
 				require.Equal(t, serialRoot, parallelRoot, "seed=%d batch=%d", seed, batch)
 				require.Equal(t, serialContext.records, parallelContext.records, "seed=%d batch=%d", seed, batch)
-				entries := make([]Op, 0, len(state))
-				for _, op := range state {
-					entries = append(entries, op)
-				}
-				sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-				assertPersistedTrie(t, parallelContext, entries)
+				assertPersistedTrie(t, parallelContext, churnEntries(state))
 			}
 		})
 	}
@@ -1391,4 +1285,25 @@ func TestBuildPhasePlanGrainOrdersLargestFirst(t *testing.T) {
 			last = size
 		}
 	}
+}
+
+func TestPBinReviewExplicitNegativeThresholdKeepsOldPlanner(t *testing.T) {
+	ops := grainSortedOps(grainStorageOps(0x30, 129, false))
+	sequential := newTrieTestContext()
+	wantRoot, err := NewTrie(sequential).Process(ops)
+	require.NoError(t, err)
+	base := newParallelRoundBase(map[string][]byte{})
+	trie := base.trie()
+	var subtasks atomic.Int32
+	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+		if op == nil && task.kind == phaseBucketSubtask {
+			subtasks.Add(1)
+		}
+		return nil
+	})
+	gotRoot, err := trie.ProcessParallelWithThreshold(ops, 2, -1)
+	require.NoError(t, err)
+	require.Equal(t, wantRoot, gotRoot)
+	require.Equal(t, sequential.records, base.main.records)
+	require.Zero(t, subtasks.Load(), "explicit threshold -1 must keep the old unsplit planner")
 }

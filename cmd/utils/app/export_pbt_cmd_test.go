@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -51,7 +52,6 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/artifact"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -65,12 +65,7 @@ func runExportPBTWithReadbackHook(ctx context.Context, tx kv.TemporalTx, headerA
 }
 
 func TestRunExportPBTWritesStrictArtifacts(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	selectPBTExportSuite(t)
 	db, root := newPBTExportDB(t)
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
@@ -108,12 +103,7 @@ func TestRunExportPBTWritesStrictArtifacts(t *testing.T) {
 }
 
 func TestRunExportPBTRefusesChangedBinRecord(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	selectPBTExportSuite(t)
 	db, root := newPBTExportDB(t)
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
@@ -315,7 +305,6 @@ func TestDoExportPBTHexOnlyDefaultsToBlake3(t *testing.T) {
 	statecfg.ExperimentalBinCommitment = false
 	statecfg.ExperimentalHexBinCommitment = false
 	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
 	statecfg.BinCommitmentHash = ""
 	statecfg.InitSchemas()
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
@@ -411,7 +400,7 @@ func buildFrozenPBTExportDatadir(t *testing.T) datadir.Dirs {
 		require.True(t, found)
 		return err
 	}))
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, kv.Step(lastTxNum)+1, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums), false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, kv.Step(lastTxNum)+1, math.MaxUint64, false))
 	agg.WaitForFiles()
 	require.NoError(t, rawdbreset.ResetExec(t.Context(), db))
 	db.Close()
@@ -439,7 +428,6 @@ func selectPBTExportSuite(t *testing.T) {
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = true
 	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 }

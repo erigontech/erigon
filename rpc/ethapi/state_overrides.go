@@ -28,33 +28,34 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc"
 )
 
 type StateOverrides map[accounts.Address]Account
 
-func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.Address) error {
+func (so *StateOverrides) override(ts *state.TransactionState, addrs []accounts.Address) error {
 	for _, addr := range addrs {
 		account := (*so)[addr]
 		// Override account nonce.
 		if account.Nonce != nil {
-			if err := ibs.SetNonce(addr, uint64(*account.Nonce), tracing.NonceChangeUnspecified); err != nil {
+			if err := ts.SetNonce(addr, uint64(*account.Nonce), tracing.NonceChangeUnspecified); err != nil {
 				return err
 			}
 		}
 		// Override account (contract) code.
 		if account.Code != nil {
-			if err := ibs.SetCode(addr, *account.Code, tracing.CodeChangeUnspecified); err != nil {
+			if err := ts.SetCode(addr, *account.Code, tracing.CodeChangeUnspecified); err != nil {
 				return err
 			}
 		}
 		// Override account balance.
 		if account.Balance != nil {
-			if err := ibs.SetBalance(addr, uint256.Int(**account.Balance), tracing.BalanceChangeUnspecified); err != nil {
+			if err := ts.SetBalance(addr, uint256.Int(**account.Balance), tracing.BalanceChangeUnspecified); err != nil {
 				return err
 			}
 		}
 		if account.State != nil && account.StateDiff != nil {
-			return fmt.Errorf("account %s has both 'state' and 'stateDiff'", addr)
+			return &rpc.InvalidParamsError{Message: fmt.Sprintf("account %s has both 'state' and 'stateDiff'", addr)}
 		}
 		// Replace entire state if caller requires.
 		if account.State != nil {
@@ -63,27 +64,27 @@ func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.
 				intValue := *new(uint256.Int).SetBytes32(value[:])
 				intState[accounts.InternKey(key)] = intValue
 			}
-			if err := ibs.SetStorage(addr, intState); err != nil {
+			if err := ts.SetStorage(addr, intState); err != nil {
 				return err
 			}
 		}
 		// Apply state diff into specified accounts.
 		if account.StateDiff != nil {
-			// The versioned SetState does not create the absent account the materializing one creates.
-			if ibs.IsVersioned() && len(*account.StateDiff) > 0 {
-				exists, err := ibs.Exist(addr)
+			// SetState does not create an absent account.
+			if len(*account.StateDiff) > 0 {
+				exists, err := ts.Exist(addr)
 				if err != nil {
 					return err
 				}
 				if !exists {
-					if err := ibs.CreateAccount(addr, false); err != nil {
+					if err := ts.CreateAccount(addr, false); err != nil {
 						return err
 					}
 				}
 			}
 			for key, value := range *account.StateDiff {
 				intValue := *new(uint256.Int).SetBytes32(value[:])
-				if err := ibs.SetState(addr, accounts.InternKey(key), intValue); err != nil {
+				if err := ts.SetState(addr, accounts.InternKey(key), intValue); err != nil {
 					return err
 				}
 			}
@@ -93,11 +94,8 @@ func (so *StateOverrides) override(ibs *state.IntraBlockState, addrs []accounts.
 	return nil
 }
 
-func (so *StateOverrides) Override(ibs *state.IntraBlockState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
-	if precompiles == nil {
-		precompiles = make(vm.PrecompiledContracts)
-	}
-	// Sort addresses for deterministic iteration order across both loops (map iteration is random in Go).
+// sortedAddrs gives a deterministic iteration order (map iteration is random in Go).
+func (so *StateOverrides) sortedAddrs() []accounts.Address {
 	addrs := make([]accounts.Address, 0, len(*so))
 	for addr := range *so {
 		addrs = append(addrs, addr)
@@ -106,12 +104,48 @@ func (so *StateOverrides) Override(ibs *state.IntraBlockState, precompiles vm.Pr
 		av, bv := a.Value(), b.Value()
 		return bytes.Compare(av[:], bv[:])
 	})
+	return addrs
+}
 
-	err := so.override(ibs, addrs)
+func (so *StateOverrides) Override(ts *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules) error {
+	return so.OverrideTo(ts, precompiles, rules, nil)
+}
+
+// OverrideTo is Override that also hands the overridden accounts to stateWriter.
+func (so *StateOverrides) OverrideTo(ts *state.TransactionState, precompiles vm.PrecompiledContracts, rules *chain.Rules, stateWriter state.StateWriter) error {
+	if precompiles == nil {
+		precompiles = make(vm.PrecompiledContracts)
+	}
+	addrs := so.sortedAddrs()
+	err := so.override(ts, addrs)
 	if err != nil {
 		return err
 	}
+	if err := so.overridePrecompiles(precompiles, addrs); err != nil {
+		return err
+	}
 
+	// State overrides are synthetic pre-state and must not trigger EIP-161 account deletion.
+	overrideRules := *rules
+	overrideRules.DisabledEIPs = append(slices.Clone(rules.DisabledEIPs), 161)
+	return EndCallTx(ts, &overrideRules, stateWriter)
+}
+
+// ActivePrecompiles returns the precompile set of rules with the code overrides and precompile
+// moves applied, for a call that runs under other rules than the ones Override saw. It returns
+// nil, the chain's own set, when there are no overrides.
+func (so *StateOverrides) ActivePrecompiles(rules *chain.Rules) (vm.PrecompiledContracts, error) {
+	if so == nil {
+		return nil, nil
+	}
+	precompiles := vm.ActivePrecompiledContracts(rules)
+	if err := so.overridePrecompiles(precompiles, so.sortedAddrs()); err != nil {
+		return nil, err
+	}
+	return precompiles, nil
+}
+
+func (so *StateOverrides) overridePrecompiles(precompiles vm.PrecompiledContracts, addrs []accounts.Address) error {
 	// Tracks destinations of precompiles that were moved.
 	dirtyAddresses := make(map[accounts.Address]struct{})
 	for _, addr := range addrs {
@@ -139,41 +173,39 @@ func (so *StateOverrides) Override(ibs *state.IntraBlockState, precompiles vm.Pr
 			delete(precompiles, addr)
 		}
 	}
-
-	// State overrides are synthetic pre-state and must not trigger EIP-161 account deletion.
-	overrideRules := *rules
-	overrideRules.DisabledEIPs = append(slices.Clone(rules.DisabledEIPs), 161)
-	if err := FinalizeCallTx(ibs, &overrideRules); err != nil {
-		return err
-	}
-	if ibs.IsVersioned() {
-		ibs.SetTxContext(ibs.BlockNumber(), ibs.TxnIndex()+1)
-	}
 	return nil
 }
 
 // FinalizeCallTx ends one transaction of a request that runs several on the same state.
-// On the versioned path the writes go to the version map, where the next transaction index
-// reads them; on the materializing path FinalizeTx commits them to the state objects.
-func FinalizeCallTx(ibs *state.IntraBlockState, rules *chain.Rules) error {
-	if !ibs.IsVersioned() {
-		return ibs.FinalizeTx(rules, state.NewNoopWriter())
-	}
-	writes := ibs.FinalizedWrites(rules)
-	ibs.FlushWritesToVersionMap(writes)
-	// A touched empty account has no write of its own: its EIP-161 removal is derived and published.
-	normalized, err := writes.Normalize(ibs.VersionMap(), ibs.TxnIndex(), 0, ibs.StateReader(), nil, rules.IsEIP161Enabled(), rules.IsAura, rules.IsAmsterdam)
+// The writes go to the version map, where the next transaction index reads them.
+func FinalizeCallTx(ts *state.TransactionState, rules *chain.Rules) error {
+	return FinalizeCallTxTo(ts, rules, nil)
+}
+
+// FinalizeCallTxTo is FinalizeCallTx that also hands the tx's state changes to stateWriter;
+// a nil stateWriter takes none.
+func FinalizeCallTxTo(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	writes, err := ts.FinalizedWrites(rules)
 	if err != nil {
 		return err
 	}
-	for addr, removal := range normalized.SelfDestructs() {
-		if raw, ok := writes.GetSelfDestruct(addr); removal.Val && (!ok || !raw.Val) {
-			// The transaction's own cells of the account would read as its revival.
-			ibs.VersionMap().DeleteAll(addr, ibs.TxnIndex())
-			ibs.VersionMap().WriteSelfDestruct(addr, removal.Version, true, true)
+	ts.FlushWritesToVersionMap(writes)
+	if stateWriter != nil {
+		if err := ts.WriteFlushedTo(writes, stateWriter); err != nil {
+			return err
 		}
 	}
-	ibs.SoftFinalise()
-	ibs.ResetVersionedIO()
+	ts.EndTransaction()
+	ts.ResetCallIO()
+	return nil
+}
+
+// EndCallTx is FinalizeCallTxTo that also moves the state to the next tx index,
+// where the finished tx's writes read back.
+func EndCallTx(ts *state.TransactionState, rules *chain.Rules, stateWriter state.StateWriter) error {
+	if err := FinalizeCallTxTo(ts, rules, stateWriter); err != nil {
+		return err
+	}
+	ts.WithTxContext(ts.BlockNumber(), ts.TxnIndex()+1)
 	return nil
 }

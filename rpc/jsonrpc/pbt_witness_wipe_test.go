@@ -19,7 +19,6 @@ package jsonrpc
 import (
 	"crypto/ecdsa"
 	"maps"
-	"math"
 	"math/big"
 	"testing"
 
@@ -28,7 +27,9 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
@@ -78,7 +79,7 @@ func TestPBinExecutionWitnessCreateOverStorage(t *testing.T) {
 				pbtWipeBlock(t, m, bankKey, txs)
 				result := pbtExecutionWitnessAt(t, newDebugApiForTest(m), m, 1)
 				require.NotEmpty(t, result.State)
-				pbtWipeStateAfterBlock(t, m, func(st *state.IntraBlockState) {
+				pbtWipeStateAfterBlock(t, m, func(st *state.TransactionState) {
 					code, err := st.GetCode(accounts.InternAddress(victim))
 					require.NoError(t, err)
 					require.Equal(t, pbtCorpusStoreRuntime, code)
@@ -105,7 +106,7 @@ func TestPBinExecutionWitnessDeleteOverStorage(t *testing.T) {
 				pbtWipeBlock(t, m, bankKey, txs)
 				result := pbtExecutionWitnessAt(t, newDebugApiForTest(m), m, 1)
 				require.NotEmpty(t, result.State)
-				pbtWipeStateAfterBlock(t, m, func(st *state.IntraBlockState) {
+				pbtWipeStateAfterBlock(t, m, func(st *state.TransactionState) {
 					exists, err := st.Exist(accounts.InternAddress(victim))
 					require.NoError(t, err)
 					require.Equal(t, refund != 0, exists)
@@ -128,7 +129,7 @@ func TestPBinExecutionWitnessRecreateInBlock(t *testing.T) {
 		{CommonTx: types.CommonTx{To: &factory, GasLimit: 300_000, Data: childInit}},
 		{CommonTx: types.CommonTx{To: &factory, GasLimit: 300_000, Data: childInit, Value: *uint256.NewInt(1)}},
 	})
-	pbtWipeStateAfterBlock(t, m, func(st *state.IntraBlockState) {
+	pbtWipeStateAfterBlock(t, m, func(st *state.TransactionState) {
 		for _, slot := range []uint64{0, 1} {
 			value, err := st.GetState(accounts.InternAddress(factory), accounts.InternKey(pbtCorpusSlot(slot)))
 			require.NoError(t, err)
@@ -159,12 +160,14 @@ func pbtWipeTester(t *testing.T, bankKey *ecdsa.PrivateKey, extra types.GenesisA
 	t.Helper()
 	withCommitmentHistory(t)
 	withBinCommitmentDatadir(t)
+	statecfg.ExperimentalHexBinCommitment = true
+	statecfg.SetCommitmentV3(true)
 	alloc := types.GenesisAlloc{crypto.PubkeyToAddress(bankKey.PublicKey): {Balance: big.NewInt(1e18)}}
 	maps.Copy(alloc, extra)
 	for i := range 256 {
 		alloc[common.BytesToAddress([]byte{0x02, byte(i)})] = types.GenesisAccount{Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{pbtCorpusSlot(1 << 20): common.BigToHash(big.NewInt(1))}}
 	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.TestChainBerlinConfig.Copy(), Alloc: alloc}), execmoduletester.WithKey(bankKey))
+	m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain), execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.TestChainBerlinConfig.Copy(), Alloc: alloc}), execmoduletester.WithKey(bankKey))
 	enableCommitmentHistoryFlag(t, m.DB)
 	return m
 }
@@ -187,11 +190,11 @@ func pbtWipeBlock(t *testing.T, m *execmoduletester.ExecModuleTester, bankKey *e
 	for index, receipt := range pack.Receipts[0] {
 		require.EqualValues(t, types.ReceiptStatusSuccessful, receipt.Status, "transaction %d in block 1 failed", index)
 	}
-	repairPBinPreForkShadows(t, m, math.MaxUint64)
+
 	return pack.Blocks[0]
 }
 
-func pbtWipeStateAfterBlock(t *testing.T, m *execmoduletester.ExecModuleTester, check func(*state.IntraBlockState)) {
+func pbtWipeStateAfterBlock(t *testing.T, m *execmoduletester.ExecModuleTester, check func(*state.TransactionState)) {
 	t.Helper()
 	tx, err := m.DB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)

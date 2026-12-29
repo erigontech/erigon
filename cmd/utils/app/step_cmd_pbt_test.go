@@ -18,6 +18,7 @@ package app
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -33,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
@@ -349,7 +349,7 @@ func buildMergedStateFiles(t *testing.T, fixture *execmoduletester.PBTAcceptance
 		return err
 	}))
 	toStep := kv.Step(lastTxNum/settings.StepSize + 1)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, toStep, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums), true))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, toStep, math.MaxUint64, true))
 	agg.WaitForFiles()
 	db.Close()
 	agg.Close()

@@ -86,26 +86,18 @@ func (t *Trie) bucketDescriptor(key []byte) (bucketDescriptor, bool, error) {
 
 func (t *Trie) bucketRecordPrevious(key []byte) ([]byte, error) {
 	if data, ok := t.roundPrev[string(key)]; ok {
-		return bytes.Clone(data), nil
+		return data, nil
 	}
-	data, err := t.bucketRecord(key)
+	data, _, err := t.ctx.Branch(key)
 	if err != nil {
 		return nil, err
 	}
 	t.rememberPrev(key, data)
-	return data, nil
-}
-
-func (t *Trie) bucketRecord(key []byte) ([]byte, error) {
-	if data, ok := t.scheduledBucketRecords[string(key)]; ok {
-		return bytes.Clone(data), nil
-	}
-	data, _, err := t.ctx.Branch(key)
-	return data, err
+	return t.roundPrev[string(key)], nil
 }
 
 func (t *Trie) bucketKeysFromRecord(key []byte) ([][]byte, error) {
-	data, err := t.bucketRecord(key)
+	data, _, err := t.ctx.Branch(key)
 	if err != nil {
 		return nil, err
 	}

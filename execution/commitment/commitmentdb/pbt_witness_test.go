@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/witness"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 )
 
 type pbinWitnessDispatchTrie struct {
@@ -64,7 +65,7 @@ func TestPBinWitnessDispatchesBinaryDomains(t *testing.T) {
 }
 
 func TestPBinWitnessDispatchRefusesHex(t *testing.T) {
-	trie := commitment.NewHexPatriciaHashed(length.Addr, nil, commitment.DefaultTrieConfig())
+	trie := v2.NewHexPatriciaHashed(length.Addr, nil, commitment.DefaultTrieConfig())
 	sdc := &SharedDomainsCommitmentContext{commitmentDomain: kv.CommitmentDomain, variant: commitment.VariantCommitmentV3, patriciaTrie: trie}
 	_, _, _, err := sdc.PBinWitness(context.Background(), common.Hash{}, witness.PBinDriverInput{})
 	require.ErrorContains(t, err, "cannot build PBT witnesses")

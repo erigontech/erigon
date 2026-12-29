@@ -26,7 +26,7 @@ type Events struct {
 	OnNewBlockRoot                           func(index int, root common.Hash) error
 	OnNewStateRoot                           func(index int, root common.Hash) error
 	OnRandaoMixChange                        func(index int, mix [32]byte) error
-	OnNewValidator                           func(index int, v solid.Validator, balance uint64) error
+	OnNewValidator                           func(index int, v solid.ValidatorView, balance uint64) error
 	OnNewValidatorBalance                    func(index int, balance uint64) error
 	OnNewValidatorEffectiveBalance           func(index int, balance uint64) error
 	OnNewValidatorActivationEpoch            func(index int, epoch uint64) error
@@ -41,4 +41,16 @@ type Events struct {
 	OnNewCurrentSyncCommittee                func(committee *solid.SyncCommittee) error
 	OnAppendEth1Data                         func(data *cltypes.Eth1Data) error
 	OnResetParticipation                     func(previousParticipation *solid.ParticipationBitList) error
+}
+
+func (b *BeaconState) HasEffectiveBalanceHook() bool {
+	return b.events.OnNewValidatorEffectiveBalance != nil
+}
+
+func (b *BeaconState) HasRegistryHooks() bool {
+	return b.events.OnNewValidatorActivationEpoch != nil ||
+		b.events.OnNewValidatorActivationEligibilityEpoch != nil ||
+		b.events.OnNewValidatorExitEpoch != nil ||
+		b.events.OnNewValidatorWithdrawableEpoch != nil ||
+		b.events.OnNewValidatorBalance != nil
 }

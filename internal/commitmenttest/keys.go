@@ -17,15 +17,13 @@
 package commitmenttest
 
 import (
+	"bytes"
 	"encoding/binary"
-	"fmt"
 )
 
 type KeySpec struct {
-	Kind  string
-	Size  int
-	Start int
-	Count int
+	Kind string
+	Size int
 }
 
 func Key(spec KeySpec, number int) []byte {
@@ -48,84 +46,14 @@ func Key(spec KeySpec, number int) []byte {
 		for j := range key {
 			key[j] = byte(number*29 + j*3)
 		}
-	case "fold":
-		for j := range key {
-			key[j] = byte(number + j*17)
-		}
 	default:
 		panic("unknown key kind: " + spec.Kind)
 	}
 	return key
 }
 
-func Keys(seed Seed, spec KeySpec) [][]byte {
-	if spec.Count < 0 || spec.Size < 1 {
-		panic(fmt.Sprintf("invalid key spec: %+v", spec))
-	}
-	keys := make([][]byte, 0, spec.Count)
-	if spec.Kind != "random-distinct" {
-		switch spec.Kind {
-		case "integer":
-			if spec.Size < 8 {
-				panic(fmt.Sprintf("integer key size %d", spec.Size))
-			}
-		case "bench-address", "bench-slot":
-			if spec.Size < 16 {
-				panic(fmt.Sprintf("bench key size %d", spec.Size))
-			}
-		case "wrapping-address", "wrapping-slot", "fold":
-		default:
-			panic(fmt.Sprintf("unknown key kind: %s", spec.Kind))
-		}
-		for i := range spec.Count {
-			keys = append(keys, Key(spec, spec.Start+i))
-		}
-		return keys
-	}
-	if spec.Size < 8 && uint64(spec.Count) > uint64(1)<<(8*spec.Size) {
-		panic(fmt.Sprintf("too many distinct keys for size %d", spec.Size))
-	}
-	rng := seed.rand()
-	seen := make(map[string]struct{}, spec.Count)
-	for len(keys) < spec.Count {
-		key := make([]byte, spec.Size)
-		_, _ = rng.Read(key)
-		if _, ok := seen[string(key)]; ok {
-			continue
-		}
-		seen[string(key)] = struct{}{}
-		keys = append(keys, key)
-	}
-	return keys
-}
-
-type Shape struct {
-	Prefixes [][]byte
-}
-
-func Paths(spec Shape) [][]byte {
-	paths := make([][]byte, 0, len(spec.Prefixes))
-	for _, prefix := range spec.Prefixes {
-		if len(prefix) > 64 {
-			panic(fmt.Sprintf("prefix length %d", len(prefix)))
-		}
-		fill := byte(0xd)
-		if len(prefix) != 0 {
-			fill = (prefix[len(prefix)-1] + 7) & 15
-		}
-		path := make([]byte, 64)
-		copy(path, prefix)
-		for i := len(prefix); i < len(path); i++ {
-			path[i] = fill
-		}
-		paths = append(paths, path)
-	}
-	for _, path := range paths {
-		for _, nib := range path {
-			if nib > 15 {
-				panic(fmt.Sprintf("invalid nibble %d", nib))
-			}
-		}
-	}
-	return paths
+func Path(head []byte, fill byte) []byte {
+	path := bytes.Repeat([]byte{fill}, 64)
+	copy(path, head)
+	return path
 }

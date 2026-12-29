@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -40,6 +41,7 @@ func withBinCommitmentFlag(t *testing.T, on bool) {
 	t.Helper()
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = on
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 }
 
 func withDualCommitmentFlags(t *testing.T) {
@@ -47,8 +49,7 @@ func withDualCommitmentFlags(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 }
 
 // Bin is a persisted datadir property, so WithSequentialCommitment demotes only the
@@ -65,14 +66,15 @@ func TestPBinWithSequentialCommitmentKeepsBin(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withBinCommitmentFlag(t, tc.flag == commitment.VariantBinPatriciaTrie)
-			withCommitmentFlag(t, tc.flag)
 
 			db := newTestDb(t, 16)
 			tx, err := db.BeginTemporalRw(t.Context())
 			require.NoError(t, err)
 			defer tx.Rollback()
 
-			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithSequentialCommitment())
+			cfg := commitment.DefaultTrieConfig()
+			cfg.Variant = tc.flag
+			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithSequentialCommitment())
 			require.NoError(t, err)
 			defer sd.Close()
 
@@ -96,30 +98,18 @@ func TestPBinHexOnlyCommitmentRefusesBin(t *testing.T) {
 	require.Nil(t, sd)
 }
 
-func TestNewSharedDomainsReturnsBinRegistrationError(t *testing.T) {
-	withBinCommitmentFlag(t, true)
-	previous := commitment.NewCommitmentBinTrie
-	t.Cleanup(func() { commitment.NewCommitmentBinTrie = previous })
-	commitment.NewCommitmentBinTrie = nil
-
-	db := newTestDb(t, 16)
-	tx, err := db.BeginTemporalRw(t.Context())
+func TestPBinOnlyRequiresRegisteredDomain(t *testing.T) {
+	withBinCommitmentFlag(t, false)
+	tx, err := newTestDb(t, 16).BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-
-	var sd *execctx.SharedDomains
-	require.NotPanics(t, func() {
-		var setupErr error
-		sd, setupErr = execctx.NewSharedDomains(t.Context(), tx, log.New())
-		err = setupErr
-	})
-	require.ErrorContains(t, err, "binary trie selected without importing")
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithPBinOnly())
+	require.ErrorContains(t, err, "is not registered")
 	require.Nil(t, sd)
 }
 
 func TestPBinHexOnlyCommitmentDemotesParallel(t *testing.T) {
 	withBinCommitmentFlag(t, false)
-	withCommitmentFlag(t, commitment.VariantParallelHexPatricia)
 
 	db := newTestDb(t, 16)
 	tx, err := db.BeginTemporalRw(t.Context())
@@ -134,12 +124,7 @@ func TestPBinHexOnlyCommitmentDemotesParallel(t *testing.T) {
 }
 
 func TestSharedDomainsHexOnlyUsesConfiguredV3(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalBinCommitment = false
-	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 
 	db := newTestDb(t, 16)
 	tx, err := db.BeginTemporalRw(t.Context())
@@ -179,12 +164,7 @@ func TestSharedDomainsDualRejectsExplicitHPH(t *testing.T) {
 }
 
 func TestSharedDomainsV3SeekRestoresCommittedPosition(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalBinCommitment = false
-	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 
 	db := newTestDb(t, 16)
 	rwTx, err := db.BeginTemporalRw(t.Context())
@@ -244,10 +224,7 @@ func TestSharedDomainsBuildsContextsForEachCommitmentMode(t *testing.T) {
 			commitmentflags.Restore(t)
 			statecfg.ExperimentalBinCommitment = tc.bin
 			statecfg.ExperimentalHexBinCommitment = tc.hexBin
-			statecfg.ExperimentalCommitmentV3 = tc.hexBin
-			if tc.hexBin {
-				statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-			}
+			t.Cleanup(statecfg.SetCommitmentV3(tc.hexBin))
 
 			db := newTestDb(t, 16)
 			tx, err := db.BeginTemporalRw(t.Context())
@@ -267,26 +244,6 @@ func TestSharedDomainsBuildsContextsForEachCommitmentMode(t *testing.T) {
 			require.Len(t, sd.CommitmentDomains(), len(tc.variants))
 		})
 	}
-}
-
-func TestSharedDomainsDualDefaultUsesV3HexArm(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-
-	db := newTestDb(t, 16)
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-
-	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-	require.NoError(t, err)
-	defer sd.Close()
-
-	require.Equal(t, commitment.VariantCommitmentV3, sd.GetCommitmentCtxForDomain(kv.CommitmentDomain).Trie().Variant())
-	require.Equal(t, commitment.VariantBinPatriciaTrie, sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().Variant())
 }
 
 func TestHexBinDatadirWithoutV3FlagUsesV3HexArm(t *testing.T) {
@@ -401,12 +358,7 @@ func TestSharedDomainsDropsStoppedCommitmentPendingWrites(t *testing.T) {
 }
 
 func TestSharedDomainsRestoresAfterShadowStopsAdvancing(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = true, true
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-
+	withDualCommitmentFlags(t)
 	for _, mode := range []string{"frozen", "stopped"} {
 		t.Run(mode, func(t *testing.T) {
 			db := newTestDb(t, 16)
@@ -451,7 +403,6 @@ func TestSharedDomainsRestoresAfterShadowStopsAdvancing(t *testing.T) {
 			require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 3))
 			sd.SetTxNum(3)
 			require.NoError(t, sd.Commit(t.Context(), tx))
-			require.NoError(t, tx.Commit())
 			if mode == "frozen" {
 				require.NoError(t, agg.ReloadErigonDBSettings(true))
 			}
@@ -531,5 +482,76 @@ func TestPBinDeferredCommitmentMatchesInlineAfterFlush(t *testing.T) {
 	require.Equal(t, wantRecords, gotRecords)
 	for key := range gotRecords {
 		require.True(t, strings.HasPrefix(key, kv.CommitmentBinDomain.String()+"/"), "record %q outside the bin domain", key)
+	}
+}
+
+func TestEmptyShadowFoldBuffersState(t *testing.T) {
+	withDualCommitmentFlags(t)
+	tx, err := newTestDb(t, 16).BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			ctx := sd.GetCommitmentCtxForDomain(domain)
+			key := commitment.KeyCommitmentV3State
+			if domain == kv.CommitmentBinDomain {
+				ctx.SetPBinFeed(&commitment.PBinFeed{})
+				key = commitment.KeyCommitmentState
+			} else {
+				ctx.SetFeed(&commitment.Feed{})
+			}
+			var buffered *commitmentdb.BufferedPatriciaContext
+			_, err := ctx.ComputeCommitmentWithDiff(t.Context(), tx, true, 1, 3, "test", nil, nil, nil, func(inner commitment.PatriciaContext) commitment.PatriciaContext {
+				buffered = commitmentdb.NewBufferedPatriciaContext(inner)
+				return buffered
+			})
+			require.NoError(t, err)
+			state, _, err := sd.GetLatest(domain, tx, key)
+			require.NoError(t, err)
+			require.Empty(t, state, "shadow state visible before replay")
+			require.NotNil(t, buffered)
+			require.NoError(t, buffered.Replay())
+			state, _, err = sd.GetLatest(domain, tx, key)
+			require.NoError(t, err)
+			require.NotEmpty(t, state)
+		})
+	}
+}
+
+func TestFrozenCommitmentRejectsBatchAndDelete(t *testing.T) {
+	withDualCommitmentFlags(t)
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		t.Run(domain.String(), func(t *testing.T) {
+			tx, err := newTestDb(t, 16).BeginTemporalRw(t.Context())
+			require.NoError(t, err)
+			defer tx.Rollback()
+			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithCommitmentDomain(domain))
+			require.NoError(t, err)
+			defer sd.Close()
+			key, value := []byte{1}, []byte{2}
+			require.NoError(t, sd.DomainPut(domain, tx, key, value, 1, nil))
+			variant, hash := dbstate.TrieVariantHexBin, commitment.PBinHashSuiteName()
+			require.NoError(t, dbstate.WriteErigonDBSettings(tx.Debug().Dirs(), &dbstate.ErigonDBSettings{
+				StepSize: 16, StepsInFrozenFile: 8, TrieVariant: &variant, TrieHash: &hash,
+			}))
+			agg := tx.AggTx().(interface{ Agg() *dbstate.Aggregator }).Agg()
+			require.NoError(t, agg.FreezeDomain(domain, 1))
+			t.Run("batch", func(t *testing.T) {
+				deltas := [][]commitment.BranchDelta{{{Key: []byte{3}, Data: value}}}
+				require.ErrorContains(t, sd.PutCommitmentBranches(tx, deltas, 2, nil), "frozen")
+			})
+			t.Run("delete", func(t *testing.T) {
+				require.ErrorContains(t, sd.DomainDel(domain, tx, key, 2, value), "frozen")
+			})
+			got, _, err := sd.GetLatest(domain, tx, key)
+			require.NoError(t, err)
+			require.Equal(t, value, got)
+			got, _, err = sd.GetLatest(domain, tx, []byte{3})
+			require.NoError(t, err)
+			require.Empty(t, got)
+		})
 	}
 }

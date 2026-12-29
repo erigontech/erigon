@@ -19,6 +19,7 @@ package commands
 import (
 	"cmp"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx"
@@ -153,10 +153,10 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return fmt.Errorf("commitment import-pbt: incomplete marker does not match snapshot digest")
 	}
 
-	oldBin, oldHexBin, oldV3, oldParallel, oldHash, oldSchema := statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.ExperimentalParallelCommitment, statecfg.BinCommitmentHash, statecfg.Schema
+	restoreConfig := capturePBTCommitmentConfig()
 	oldSuite := commitment.PBinHashSuiteName()
 	defer func() {
-		statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.ExperimentalCommitmentV3, statecfg.ExperimentalParallelCommitment, statecfg.BinCommitmentHash, statecfg.Schema = oldBin, oldHexBin, oldV3, oldParallel, oldHash, oldSchema
+		restoreConfig()
 		_ = commitment.SetPBinHashSuite(oldSuite)
 	}()
 
@@ -209,7 +209,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return err
 	}
 
-	rawDB, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	rawDB, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return fmt.Errorf("commitment import-pbt: open target read-only: %w", err)
 	}
@@ -327,7 +327,9 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	}
 	checkpointState := writer.PBinCommitmentState()
 	checkpointInFiles := writer.PBinCommitmentStateInFiles()
+	var checkpointKey []byte
 	if !checkpointInFiles {
+		checkpointKey = append(binary.BigEndian.AppendUint64(nil, ^(meta.TxNum/targetAgg.StepSize())), commitment.KeyCommitmentState...)
 		if err := domains.DomainPut(kv.CommitmentBinDomain, targetTx, commitment.KeyCommitmentState, checkpointState, meta.TxNum, nil); err != nil {
 			domains.Close()
 			return err
@@ -386,7 +388,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		if !settingsWritten {
 			cleanupErr := removePBTImportFiles(moved)
 			if checkpointWritten {
-				_ = removePBTImportCheckpoint(ctx, dirs, common.HexToHash(meta.BlockHash), meta.Block)
+				cleanupErr = errors.Join(cleanupErr, removePBTImportCheckpoint(ctx, dirs, meta, checkpointKey))
 			}
 			if cleanupErr == nil {
 				_ = dbstate.RemovePBTImportMarker(dirs)
@@ -429,7 +431,7 @@ func verifyPBTImportRows(ctx context.Context, dirs datadir.Dirs, settings *dbsta
 	if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
 		return err
 	}
-	rawDB, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, chaindataPath), true)
+	rawDB, err := openPBTChaindata(ctx, chaindataPath, true)
 	if err != nil {
 		return err
 	}
@@ -438,24 +440,20 @@ func verifyPBTImportRows(ctx context.Context, dirs datadir.Dirs, settings *dbsta
 	return err
 }
 
-func removePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, blockHash common.Hash, blockNum uint64) error {
+func removePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, meta pbtImportMeta, checkpointKey []byte) error {
 	rawDB, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer rawDB.Close()
-	tx, err := rawDB.BeginRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := tx.Delete(kv.TblCommitmentBinVals, commitment.KeyCommitmentState); err != nil {
-		return err
-	}
-	if err := tx.Delete(kv.ShadowStateRoot, dbutils.BlockBodyKey(blockNum, blockHash)); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return rawDB.Update(ctx, func(tx kv.RwTx) error {
+		if checkpointKey != nil {
+			if err := tx.Delete(kv.TblCommitmentBinVals, checkpointKey); err != nil {
+				return err
+			}
+		}
+		return tx.Delete(kv.ShadowStateRoot, dbutils.BlockBodyKey(meta.Block, common.HexToHash(meta.BlockHash)))
+	})
 }
 
 func writePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, state []byte, writeState bool, txNum uint64, blockHash common.Hash, blockNum uint64, root common.Hash, logger log.Logger) error {

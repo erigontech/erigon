@@ -2,7 +2,7 @@ package spectest
 
 import (
 	"io/fs"
-	"path/filepath"
+	"path"
 	"testing"
 
 	"github.com/erigontech/erigon/cl/transition/machine"
@@ -14,7 +14,7 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 	cases, err := ReadTestCases(root)
 	require.NoError(t, err, "reading cases")
 	runLevel(t, cases, 0, func(t *testing.T, value TestCase) {
-		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" || value.ForkPhaseName == "heze" {
+		if value.ForkPhaseName == "whisk" || value.ForkPhaseName == "eip7594" {
 			t.Skipf("skipping %s", value.ForkPhaseName)
 		}
 		t.Run(value.CaseName, func(t *testing.T) {
@@ -22,16 +22,14 @@ func RunCases(t *testing.T, app Appendix, machineImpl machine.Interface, root fs
 				t.Parallel()
 				runner, ok := app[value.RunnerName]
 				if !ok {
-					t.Skipf("runner not found: %s", value.RunnerName)
-					return
+					t.Fatalf("runner not found: %s", value.RunnerName)
 				}
 				handler, err := runner.GetHandler(value.HandlerName)
 				if err != nil {
-					t.Skipf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
-					return
+					t.Fatalf("handler not found: %s/%s", value.RunnerName, value.HandlerName)
 				}
-				path := value.path()
-				subfs, err := fs.Sub(root, filepath.Join(path[:]...))
+				parts := value.path()
+				subfs, err := fs.Sub(root, path.Join(parts[:]...))
 				value.Machine = machineImpl
 				require.NoError(t, err)
 				err = handler.Run(t, subfs, value)

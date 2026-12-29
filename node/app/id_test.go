@@ -14,38 +14,34 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package app_test
+package app
 
 import (
-	"os"
 	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/node/app"
 )
 
-func TestMain(m *testing.M) {
-	_ = m
-	os.Exit(0)
-}
-
 func TestCreateDomains(t *testing.T) {
+	nextDomainLock.Lock()
+	start := nextDomainId
+	nextDomainLock.Unlock()
+
 	for i := range 10 {
-		d, err := app.NewDomain[int]()
+		d, err := NewDomain[int]()
 		require.NoError(t, err)
 		require.NotNil(t, d)
-		require.Equal(t, d.Id().String(), strconv.Itoa(i))
+		require.Equal(t, strconv.FormatUint(start+uint64(i), 10), d.Id().String())
 	}
 
-	d, err := app.NewNamedDomain[int]("test")
+	d, err := NewNamedDomain[int]("test")
 	require.NoError(t, err)
 	require.NotNil(t, d)
-	require.Equal(t, d.Id().String(), "test")
-	d1, err := app.NewNamedDomain[int]("test")
+	require.Equal(t, "test", d.Id().String())
+	d1, err := NewNamedDomain[int]("test")
 	require.NoError(t, err)
 	require.NotNil(t, d1)
-	require.Equal(t, d.Id().String(), "test")
+	require.Equal(t, "test", d1.Id().String())
 	require.True(t, d == d1)
 }

@@ -81,18 +81,16 @@ func TestPBinDeferCommitmentUpdatesIncludesBin(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
 		isForkValidation bool
-		parallel         bool
 		isApplyingBlocks bool
 		want             bool
 	}{
 		{name: "fork validation", isForkValidation: true, want: true},
-		{name: "parallel apply", parallel: true, isApplyingBlocks: true, want: true},
-		{name: "parallel not applying", parallel: true},
-		{name: "serial apply", isApplyingBlocks: true},
+		{name: "parallel apply", isApplyingBlocks: true, want: true},
+		{name: "not applying"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx, doms := pbinOnlyStepTest(t)
-			setDeferCommitmentUpdates(doms, tc.isForkValidation, tc.parallel, tc.isApplyingBlocks)
+			doms.SetDeferCommitmentUpdates(tc.isForkValidation || tc.isApplyingBlocks)
 			putPBinDeferAccounts(t, tx, doms, 1, 8, 0, 1)
 			_, err := doms.ComputeCommitment(t.Context(), tx, true, 1, 1, "defer", nil)
 			require.NoError(t, err)
@@ -113,7 +111,7 @@ func TestPBinForkValidationDeferredBlockFlushesAndUnwinds(t *testing.T) {
 	want2 := pbinDeferRecords(t, inlineTx, inline)
 
 	tx, doms := pbinOnlyStepTest(t)
-	setDeferCommitmentUpdates(doms, true, false, false)
+	doms.SetDeferCommitmentUpdates(true)
 	defer doms.SetDeferCommitmentUpdates(false)
 	putPBinDeferAccounts(t, tx, doms, 1, 40, 0, 1)
 	root1, err := doms.ComputeCommitment(t.Context(), tx, true, 1, 1, "deferred", nil)

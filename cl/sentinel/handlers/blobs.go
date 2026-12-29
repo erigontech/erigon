@@ -17,6 +17,7 @@
 package handlers
 
 import (
+	"io"
 	"math"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -26,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/libp2p/go-libp2p/core/network"
 )
 
@@ -37,19 +39,24 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandlerDeneb(s network.Stream) e
 
 func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, version clparams.StateVersion) error {
 	req := &cltypes.BlobsByRangeRequest{}
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
-		return err
+	if err := ssz_snappy.DecodeAndReadFixedSizeNoForkDigest(s, req, version); err != nil {
+		return replyInvalidRequestOnDecodeErr(s, err)
+	}
+	if req.StartSlot+req.Count < req.StartSlot {
+		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	// Consume additional rate-limit tokens. Estimate blob count as slots × max blobs per block,
-	// capped at the per-request throughput limit (72). Use BlobSchedule-aware lookup so Deneb
-	// requests (max 6 blobs) are not overcharged at the Electra rate (max 9 blobs).
-	// Note: blob sidecars are deprecated at Fulu (replaced by data columns), so the effective
-	// max here is always ≤ Electra's MaxBlobsPerBlock.
-	startEpoch := req.StartSlot / c.beaconConfig.SlotsPerEpoch
-	maxBlobs := int(c.beaconConfig.GetBlobParameters(startEpoch).MaxBlobsPerBlock)
-	if cost := min(int(req.Count)*maxBlobs, maxBlobsThroughputPerRequest) - 1; !c.consumeRateLimit(s, cost) {
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
 		return nil
+	}
+
+	// Estimate response work from the requested slots and the configured blob limit.
+	// Cap the charge at the response limit, since larger ranges cannot return more blobs.
+	startEpoch := req.StartSlot / c.beaconConfig.SlotsPerEpoch
+	maxBlobs := c.beaconConfig.GetBlobParameters(startEpoch).MaxBlobsPerBlock
+	limit, _, err := c.startDBRequest(s, requestCost(req.Count, maxBlobs, maxBlobsThroughputPerRequest))
+	if err != nil {
+		return err
 	}
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
@@ -61,7 +68,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	written := 0
 	maxIter := 32
 	currIter := 0
-	for slot := req.StartSlot; slot < req.StartSlot+req.Count; slot++ {
+	for slot := req.StartSlot; slot < req.StartSlot+req.Count && written < limit; slot++ {
 		if c.beaconConfig.FuluForkEpoch != math.MaxUint64 &&
 			slot >= c.beaconConfig.FuluForkEpoch*c.beaconConfig.SlotsPerEpoch {
 			// deprecated after Fulu upgrade
@@ -80,9 +87,18 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			continue
 		}
 
-		blobCount, err := c.blobsStorage.KzgCommitmentsCount(c.ctx, blockRoot)
+		frozen, _, err := freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, slot, blockRoot)
 		if err != nil {
 			return err
+		}
+		blobCount := uint32(len(frozen))
+		if blobCount == 0 {
+			if blobCount, err = c.blobsStorage.KzgCommitmentsCount(c.ctx, blockRoot); err != nil {
+				return err
+			}
+		}
+		if written > 0 && written+int(blobCount) > maxBlobsThroughputPerRequest {
+			break
 		}
 
 		for i := 0; i < int(blobCount) && written < maxBlobsThroughputPerRequest; i++ {
@@ -97,7 +113,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 			if _, err := s.Write(forkDigest[:]); err != nil {
 				return err
 			}
-			if err := c.blobsStorage.WriteStream(s, slot, blockRoot, uint64(i)); err != nil {
+			if err := c.writeBlobSidecar(s, frozen, slot, blockRoot, uint64(i)); err != nil {
 				return err
 			}
 			written++
@@ -111,14 +127,19 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandlerDeneb(s network.Stream) err
 }
 
 func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version clparams.StateVersion) error {
-	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](40269, 40)
-	if err := ssz_snappy.DecodeAndReadNoForkDigest(s, req, version); err != nil {
-		return err
+	// Blob requests retain their Deneb wire format when later forks change the size limit.
+	// Before Deneb activates, use its limit because this handler is already registered.
+	currentVersion := max(clparams.DenebVersion, c.beaconConfig.GetCurrentStateVersion(c.ethClock.GetCurrentEpoch()))
+	maxIDs := c.beaconConfig.MaxRequestBlobSidecarsByVersion(currentVersion)
+	identifierSize := new(cltypes.BlobIdentifier).EncodingSizeSSZ()
+	req := solid.NewStaticListSSZ[*cltypes.BlobIdentifier](maxIDs, identifierSize)
+	if err := ssz_snappy.DecodeAndReadNoForkDigestMax(s, req, version, uint64(maxIDs)*uint64(identifierSize)); err != nil {
+		return replyInvalidRequestOnDecodeErr(s, err)
 	}
 
-	// Consume additional rate-limit tokens: one per blob identifier.
-	if cost := min(req.Len(), maxBlobsThroughputPerRequest) - 1; !c.consumeRateLimit(s, cost) {
-		return nil
+	limit, _, err := c.startDBRequest(s, requestCost(uint64(req.Len()), 1, maxBlobsThroughputPerRequest))
+	if err != nil {
+		return err
 	}
 
 	tx, err := c.indiciesDB.BeginRo(c.ctx)
@@ -128,20 +149,29 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 	defer tx.Rollback()
 
 	written := 0
-	for i := 0; i < req.Len() && written < maxBlobsThroughputPerRequest; i++ {
+	var frozenRoot common.Hash
+	var frozen []*cltypes.BlobSidecar
+	frozenReads := 0
+	seen := make(map[cltypes.BlobIdentifier]struct{}, req.Len())
+	for i := 0; i < req.Len() && written < limit; i++ {
 
 		id := req.Get(i)
+		if _, ok := seen[*id]; ok {
+			continue
+		}
+		seen[*id] = struct{}{}
 		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, id.BlockRoot)
 		if err != nil {
 			return err
 		}
 		if slot == nil {
-			break
+			continue
 		}
 		version := c.beaconConfig.GetCurrentStateVersion(*slot / c.beaconConfig.SlotsPerEpoch)
 		if version >= clparams.FuluVersion {
-			// deprecated after Fulu upgrade
-			break
+			// Only serve blob sidecars for blocks before Fulu. Roots can appear in any
+			// slot order, so later identifiers may still refer to blocks we can serve.
+			continue
 		}
 
 		// Read the fork digest
@@ -150,11 +180,37 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 			return err
 		}
 
-		if exist, err := c.blobsStorage.BlobSidecarExists(c.ctx, *slot, id.BlockRoot, id.Index); err != nil {
-			log.Debug("failed to check if blob sidecar exists", "error", err)
+		if id.Index >= c.beaconConfig.MaxBlobsPerBlockByVersion(version) {
 			continue
-		} else if !exist {
-			// skip
+		}
+
+		if id.BlockRoot != frozenRoot {
+			frozenRoot, frozen = id.BlockRoot, nil
+			canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+			if err != nil {
+				return err
+			}
+			mayBeFrozen := canonicalRoot == id.BlockRoot || canonicalRoot == (common.Hash{})
+			if mayBeFrozen && frozenReads < maxBlobsThroughputPerRequest {
+				var decoded bool
+				if frozen, decoded, err = freezeblocks.ReadFrozenBlobSidecars(c.blobSegments, *slot, id.BlockRoot); err != nil {
+					return err
+				}
+				if decoded {
+					frozenReads++
+				}
+			}
+		}
+
+		if len(frozen) == 0 {
+			if exist, err := c.blobsStorage.BlobSidecarExists(c.ctx, *slot, id.BlockRoot, id.Index); err != nil {
+				log.Debug("failed to check if blob sidecar exists", "error", err)
+				continue
+			} else if !exist {
+				// skip
+				continue
+			}
+		} else if id.Index >= uint64(len(frozen)) {
 			continue
 		}
 		// exists, write successful response and blob sidecar
@@ -164,10 +220,17 @@ func (c *ConsensusHandlers) blobsSidecarsByIdsHandler(s network.Stream, version 
 		if _, err := s.Write(forkDigest[:]); err != nil {
 			return err
 		}
-		if err := c.blobsStorage.WriteStream(s, *slot, id.BlockRoot, id.Index); err != nil {
+		if err := c.writeBlobSidecar(s, frozen, *slot, id.BlockRoot, id.Index); err != nil {
 			return err
 		}
 		written++
 	}
 	return nil
+}
+
+func (c *ConsensusHandlers) writeBlobSidecar(w io.Writer, frozen []*cltypes.BlobSidecar, slot uint64, blockRoot common.Hash, index uint64) error {
+	if len(frozen) > 0 {
+		return ssz_snappy.EncodeAndWrite(w, frozen[index])
+	}
+	return c.blobsStorage.WriteStream(w, slot, blockRoot, index)
 }

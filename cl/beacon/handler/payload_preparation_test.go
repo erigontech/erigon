@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -33,6 +34,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	sync_mock_services "github.com/erigontech/erigon/cl/beacon/synced_data/mock_services"
@@ -155,7 +157,10 @@ func runPayloadPreparationLoop(t *testing.T, ctrl *gomock.Controller, run payloa
 	switch {
 	case run.shouldPrepare && run.checksProposer:
 		viewHead.MinTimes(2)
-	case run.shouldPrepare || run.checksProposer:
+	case run.checksProposer:
+		// Pending paths may repeat the proposer check before the test deadline.
+		viewHead.MinTimes(1)
+	case run.shouldPrepare:
 		viewHead.Times(1)
 	default:
 		viewHead.Times(0)
@@ -253,8 +258,10 @@ func payloadPreparationLoopConfig(secondsPerSlot, fuluForkEpoch, gloasForkEpoch 
 
 func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:   12,
-		IntervalsPerSlot: 3,
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 	slotStart := time.Unix(100, 0)
 
@@ -266,7 +273,7 @@ func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 		unpreparedAt        time.Duration
 		unpreparedPollUntil time.Duration
 	}{
-		{clparams.ElectraVersion, 2 * time.Second, 899_750 * time.Microsecond, 2_999_250 * time.Microsecond, 2_899_250 * time.Microsecond, 2_999_250 * time.Microsecond},
+		{clparams.ElectraVersion, 2 * time.Second, 900 * time.Millisecond, 3 * time.Second, 4*time.Second/3 - 100*time.Millisecond, 4 * time.Second / 3},
 		{clparams.GloasVersion, 1500 * time.Millisecond, 650 * time.Millisecond, 2250 * time.Millisecond, 900 * time.Millisecond, time.Second},
 	} {
 		t.Run(test.version.String(), func(t *testing.T) {
@@ -291,17 +298,33 @@ func TestBlockBuilderWindowTakesPreparedPayloadEarly(t *testing.T) {
 
 func TestBlockBuilderWindowUsesPartialWarmup(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:   12,
-		IntervalsPerSlot: 3,
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 	slotStart := time.Unix(100, 0)
 
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.ElectraVersion, time.Second)
-
-	// One second of work before production advances collection by one second. It does not have to
-	// cross a minimum-age threshold before it becomes useful.
-	require.Equal(t, slotStart.Add(1_999_250*time.Microsecond).Add(-minPayloadPollingWindow), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2_999_250*time.Microsecond), window.pollUntil)
+	for _, test := range []struct {
+		name      string
+		version   clparams.StateVersion
+		warmup    time.Duration
+		firstPoll time.Duration
+		pollUntil time.Duration
+	}{
+		// Work before production moves the first poll earlier by the same time, once that is earlier
+		// than the unprepared collection point.
+		{"pre-gloas advances the first poll", clparams.ElectraVersion, 1800 * time.Millisecond, 1100 * time.Millisecond, 3 * time.Second},
+		// A shorter warmup is first polled at the unprepared collection point, like an unprepared payload.
+		{"pre-gloas polls no later than unprepared", clparams.ElectraVersion, time.Second, 4*time.Second/3 - 100*time.Millisecond, 3 * time.Second},
+		{"gloas polls no later than unprepared", clparams.GloasVersion, 500 * time.Millisecond, 900 * time.Millisecond, 2250 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			window := computeBlockBuilderWindow(slotStart, slotStart, cfg, test.version, test.warmup)
+			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
+			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
+		})
+	}
 }
 
 func TestPreparedPayloadMatchesOnlyTheSamePrime(t *testing.T) {
@@ -334,11 +357,13 @@ func TestPreparedPayloadKeepsTheEarliestMatchingPrime(t *testing.T) {
 
 func TestMaximumPreparedAdvancePreservesRecentBuildTime(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:   12,
-		IntervalsPerSlot: 3,
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 
-	require.Equal(t, 1_999_500*time.Microsecond, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
+	require.Equal(t, 2*time.Second, maximumPreparedAdvance(cfg, clparams.ElectraVersion))
 	require.Equal(t, 1500*time.Millisecond, maximumPreparedAdvance(cfg, clparams.GloasVersion))
 }
 
@@ -619,50 +644,52 @@ func TestPreparePayloadLoopWaitsForCurrentSlotHead(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-			config := *handler.beaconChainCfg
-			config.SecondsPerSlot = 12
-			config.IntervalsPerSlot = 3
-			handler.beaconChainCfg = &config
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+				config := *handler.beaconChainCfg
+				config.SecondsPerSlot = 12
+				config.IntervalsPerSlot = 3
+				handler.beaconChainCfg = &config
 
-			currentSlot := postState.Slot() + 1
-			targetSlot := currentSlot + 1
-			if test.producedBlock {
-				completedAt := time.Now()
-				handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
-			}
-			if test.highestSeenCurrent {
-				forkchoiceStore.HighestSeenVal = currentSlot
-			}
-			forkchoiceStore.BlockProcessingVal = test.blockProcessing
-			if test.blockWork {
-				finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
-				defer finishBlockWork()
-			}
-			advancedState, err := postState.Copy()
-			require.NoError(t, err)
-			require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
-			proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
-			require.NoError(t, err)
-			validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
+				currentSlot := postState.Slot() + 1
+				targetSlot := currentSlot + 1
+				if test.producedBlock {
+					completedAt := time.Now()
+					handler.payloadPreparationGate.noteProducedBlock(currentSlot, currentSlot, completedAt, completedAt.Add(time.Minute))
+				}
+				if test.highestSeenCurrent {
+					forkchoiceStore.HighestSeenVal = currentSlot
+				}
+				forkchoiceStore.BlockProcessingVal = test.blockProcessing
+				if test.blockWork {
+					finishBlockWork := handler.payloadPreparationGate.beginBlockWork()
+					defer finishBlockWork()
+				}
+				advancedState, err := postState.Copy()
+				require.NoError(t, err)
+				require.NoError(t, transition.DefaultMachine.ProcessSlots(advancedState, targetSlot))
+				proposerIndex, err := advancedState.GetBeaconProposerIndexForSlot(targetSlot)
+				require.NoError(t, err)
+				validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
 
-			baseBlockRoot := common.Hash{0x41}
-			selectedSlot := postState.Slot()
-			if test.selectedCurrent {
-				selectedSlot = currentSlot
-			}
-			currentSlotStart := time.Now().Add(-test.elapsed)
-			runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
-				handler:         handler,
-				syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
-				headState:       postState,
-				baseBlockRoot:   baseBlockRoot,
-				selectedSlot:    selectedSlot,
-				currentSlot:     currentSlot,
-				targetSlot:      targetSlot,
-				targetSlotStart: currentSlotStart.Add(12 * time.Second),
-				shouldPrepare:   test.shouldPrepare,
+				baseBlockRoot := common.Hash{0x41}
+				selectedSlot := postState.Slot()
+				if test.selectedCurrent {
+					selectedSlot = currentSlot
+				}
+				currentSlotStart := time.Now().Add(-test.elapsed)
+				runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
+					handler:         handler,
+					syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
+					headState:       postState,
+					baseBlockRoot:   baseBlockRoot,
+					selectedSlot:    selectedSlot,
+					currentSlot:     currentSlot,
+					targetSlot:      targetSlot,
+					targetSlotStart: currentSlotStart.Add(12 * time.Second),
+					shouldPrepare:   test.shouldPrepare,
+				})
 			})
 		})
 	}
@@ -674,6 +701,7 @@ func TestPreparePayloadLoopPrimesGloasAfterPayloadDecision(t *testing.T) {
 		elapsed       time.Duration
 		staleHead     bool
 		fullHead      bool
+		unverified    bool
 		reorgToEmpty  bool
 		timeout       time.Duration
 		shouldPrepare bool
@@ -681,62 +709,72 @@ func TestPreparePayloadLoopPrimesGloasAfterPayloadDecision(t *testing.T) {
 		{name: "older head after empty-slot deadline", elapsed: 4 * time.Second, staleHead: true, shouldPrepare: true},
 		{name: "wakeup at PTC deadline", elapsed: 8900 * time.Millisecond, timeout: 2 * time.Second, shouldPrepare: true},
 		{name: "EMPTY head after PTC deadline", elapsed: 9100 * time.Millisecond, shouldPrepare: true},
-		{name: "FULL head", elapsed: 9100 * time.Millisecond, fullHead: true},
+		{name: "FULL head", elapsed: 9100 * time.Millisecond, fullHead: true, shouldPrepare: true},
+		{name: "unverified FULL head", elapsed: 9100 * time.Millisecond, fullHead: true, unverified: true},
 		{name: "FULL head with EMPTY decision", elapsed: 9100 * time.Millisecond, reorgToEmpty: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			ctrl := gomock.NewController(t)
-			postState, handler, syncedData, forkchoiceStore, validatorParams := setupGloasPreparationTest(t)
-			currentSlot := postState.Slot()
-			targetSlot := currentSlot + 1
-			baseBlockRoot := common.Hash{0x41}
-			forkchoiceStore.HeadVal = baseBlockRoot
-			parentHash := common.Hash{0xa1}
-			postState.SetLatestBlockHash(parentHash)
-			postState.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
-				ParentBlockHash: parentHash,
-				BlockHash:       common.Hash{0xb2},
-				GasLimit:        30_000_000,
-				Slot:            currentSlot,
-			})
-			forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
-			if test.fullHead {
-				forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
-				forkchoiceStore.Envelopes[baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{
-					Message: &cltypes.ExecutionPayloadEnvelope{
-						ExecutionRequests: cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion),
-					},
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				postState, handler, syncedData, forkchoiceStore, validatorParams := setupGloasPreparationTest(t)
+				currentSlot := postState.Slot()
+				targetSlot := currentSlot + 1
+				baseBlockRoot := common.Hash{0x41}
+				forkchoiceStore.HeadVal = baseBlockRoot
+				parentHash := common.Hash{0xa1}
+				postState.SetLatestBlockHash(parentHash)
+				postState.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
+					ParentBlockHash: parentHash,
+					BlockHash:       common.Hash{0xb2},
+					GasLimit:        30_000_000,
+					Slot:            currentSlot,
+				})
+				forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
+				if test.fullHead {
+					forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
+					forkchoiceStore.VerifiedPayloads = map[common.Hash]bool{baseBlockRoot: !test.unverified}
+					forkchoiceStore.Envelopes[baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{
+						Message: &cltypes.ExecutionPayloadEnvelope{
+							BeaconBlockRoot:   baseBlockRoot,
+							Payload:           &cltypes.Eth1Block{BlockHash: common.Hash{0xb2}},
+							ExecutionRequests: cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion),
+						},
+					}
 				}
-			}
-			if test.reorgToEmpty {
-				forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
-				buildOnFull := false
-				forkchoiceStore.ShouldBuildOnFullVal = &buildOnFull
-			}
-			proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
-			require.NoError(t, err)
-			validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
+				if test.reorgToEmpty {
+					forkchoiceStore.HeadPayloadStatusVal = cltypes.PayloadStatusFull
+					buildOnFull := false
+					forkchoiceStore.ShouldBuildOnFullVal = &buildOnFull
+				}
+				proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
+				require.NoError(t, err)
+				validatorParams.SetFeeRecipient(proposerIndex, common.Address{0x11})
 
-			selectedSlot := currentSlot
-			if test.staleHead {
-				selectedSlot--
-			}
-			currentSlotStart := time.Now().Add(-test.elapsed)
-			runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
-				handler:         handler,
-				syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
-				headState:       postState,
-				baseBlockRoot:   baseBlockRoot,
-				selectedSlot:    selectedSlot,
-				currentSlot:     currentSlot,
-				targetSlot:      targetSlot,
-				targetSlotStart: currentSlotStart.Add(12 * time.Second),
-				timeout:         test.timeout,
-				shouldPrepare:   test.shouldPrepare,
-				checksProposer:  true,
-				checkBuild: func(head common.Hash, _ *engine_types.PayloadAttributes) {
-					require.Equal(t, parentHash, head)
-				},
+				selectedSlot := currentSlot
+				if test.staleHead {
+					selectedSlot--
+				}
+				currentSlotStart := time.Now().Add(-test.elapsed)
+				runPayloadPreparationLoop(t, ctrl, payloadPreparationLoopRun{
+					handler:         handler,
+					syncedData:      syncedData.(*sync_mock_services.MockSyncedData),
+					headState:       postState,
+					baseBlockRoot:   baseBlockRoot,
+					selectedSlot:    selectedSlot,
+					currentSlot:     currentSlot,
+					targetSlot:      targetSlot,
+					targetSlotStart: currentSlotStart.Add(12 * time.Second),
+					timeout:         test.timeout,
+					shouldPrepare:   test.shouldPrepare,
+					checksProposer:  true,
+					checkBuild: func(head common.Hash, _ *engine_types.PayloadAttributes) {
+						if test.fullHead {
+							require.Equal(t, common.Hash{0xb2}, head)
+						} else {
+							require.Equal(t, parentHash, head)
+						}
+					},
+				})
 			})
 		})
 	}
@@ -866,9 +904,11 @@ func TestPreparePayloadLoopClassifiesGloasPathWarnings(t *testing.T) {
 		name             string
 		headChanged      bool
 		lookupErr        error
+		unverifiedFull   bool
 		wantFirstWarning string
 	}{
 		{name: "pending", wantFirstWarning: pendingWarning},
+		{name: "unverified FULL", unverifiedFull: true},
 		{name: "head changed", headChanged: true},
 		{name: "lookup failed", lookupErr: errors.New("head lookup failed"), wantFirstWarning: failureWarning},
 	} {
@@ -886,11 +926,20 @@ func TestPreparePayloadLoopClassifiesGloasPathWarnings(t *testing.T) {
 				handler.logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
 				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 				defer cancel()
+				if test.unverifiedFull {
+					buildOnFull := true
+					forkchoiceStore.ShouldBuildOnFullVal = &buildOnFull
+					forkchoiceStore.Envelopes[baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{}
+				}
 				reads := 0
 				var firstOutput string
 				forkchoiceStore.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
 					reads++
-					head := forkchoice.ForkChoiceNode{Root: baseBlockRoot, PayloadStatus: cltypes.PayloadStatusPending}
+					status := cltypes.PayloadStatusPending
+					if test.unverifiedFull {
+						status = cltypes.PayloadStatusFull
+					}
+					head := forkchoice.ForkChoiceNode{Root: baseBlockRoot, PayloadStatus: status}
 					switch reads {
 					case 1:
 						if test.headChanged {
@@ -926,8 +975,12 @@ func TestPreparePayloadLoopClassifiesGloasPathWarnings(t *testing.T) {
 				if test.wantFirstWarning != pendingWarning {
 					require.NotContains(t, firstOutput, pendingWarning)
 				}
-				// A lookup failure must not consume the warning budget for a pending payload.
-				require.Equal(t, 1, strings.Count(output.String(), pendingWarning))
+				if test.unverifiedFull {
+					require.NotContains(t, output.String(), pendingWarning)
+				} else {
+					// A lookup failure must not consume the warning budget for a pending payload.
+					require.Equal(t, 1, strings.Count(output.String(), pendingWarning))
+				}
 			})
 		})
 	}
@@ -1046,7 +1099,7 @@ func TestExecutionPayloadSourceAtGloasGenesis(t *testing.T) {
 
 			require.Equal(t, genesisHash, source.head)
 			require.Equal(t, gloasPayloadPathEmpty, source.gloasPath)
-			withdrawalsState, err := withdrawalsStateForExecutionPayloadSource(baseState, source)
+			withdrawalsState, err := parentPayloadAppliedState(baseState, source)
 			require.NoError(t, err)
 			require.Nil(t, withdrawalsState, "an EMPTY genesis parent must keep the cached withdrawals")
 		})
@@ -1556,6 +1609,73 @@ func TestPreparePayloadLoopMemoizesTheGloasPathItResolved(t *testing.T) {
 	})
 }
 
+func TestPreparePayloadLoopRetriesBusySkipAfterPTCDeadline(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		blockWorkEnds time.Duration
+		shouldPrepare bool
+	}{
+		{name: "block work ends before the cutoff", blockWorkEnds: 9100 * time.Millisecond, shouldPrepare: true},
+		{name: "block work ends after the cutoff", blockWorkEnds: 10100 * time.Millisecond},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctrl := gomock.NewController(t)
+				config := payloadPreparationLoopConfig(12, 1, 1)
+				currentSlot := config.GloasForkEpoch*config.SlotsPerEpoch + 1
+				targetSlot := currentSlot + 1
+				handler, baseBlockRoot, forkchoiceStore, syncedData := newPayloadPreparationLoopHarness(
+					t, ctrl, &config, currentSlot, currentSlot, 0,
+				)
+				// Start at the current slot's beginning, so quarter-slot ticks land at 3, 6, 9 and 12 s.
+				currentSlotStart := time.Now()
+				slotDuration := 12 * time.Second
+				clock := eth_clock.NewMockEthereumClock(ctrl)
+				clock.EXPECT().GetCurrentSlot().DoAndReturn(func() uint64 {
+					return currentSlot + uint64(time.Since(currentSlotStart)/slotDuration)
+				}).AnyTimes()
+				clock.EXPECT().GetSlotTime(gomock.Any()).DoAndReturn(func(slot uint64) time.Time {
+					return currentSlotStart.Add(time.Duration(slot-currentSlot) * slotDuration)
+				}).AnyTimes()
+				handler.ethClock = clock
+				syncedData.EXPECT().SelectedHead().Return(baseBlockRoot, currentSlot, true).AnyTimes()
+				forkchoiceStore.GetHeadNodeFn = func() (forkchoice.ForkChoiceNode, uint64, error) {
+					return forkchoice.ForkChoiceNode{Root: baseBlockRoot, PayloadStatus: cltypes.PayloadStatusEmpty}, currentSlot, nil
+				}
+
+				// Block work holds the gate across the 9 s PTC deadline.
+				go func() {
+					time.Sleep(8999 * time.Millisecond)
+					finish := handler.payloadPreparationGate.beginBlockWork()
+					time.Sleep(test.blockWorkEnds - 8999*time.Millisecond)
+					finish()
+				}()
+
+				ctx, cancel := context.WithTimeout(t.Context(), slotDuration)
+				defer cancel()
+				var attempts []time.Duration
+				handler.preparePayloadLoopWith(ctx, func(
+					_ context.Context,
+					key preparationKey,
+					_ *payloadPreparationScratch,
+				) (preparationKey, error) {
+					require.Equal(t, targetSlot, key.targetSlot)
+					attempts = append(attempts, time.Since(currentSlotStart))
+					return key, nil
+				})
+
+				if !test.shouldPrepare {
+					require.Empty(t, attempts, "no state work may start after the cutoff")
+					return
+				}
+				require.Len(t, attempts, 1, "a busy skip at the PTC deadline must be retried once before the cutoff")
+				require.Greater(t, attempts[0], test.blockWorkEnds)
+				require.Less(t, attempts[0], slotDuration-stateWorkLead(slotDuration))
+			})
+		})
+	}
+}
+
 func TestInvalidProductionRequestDoesNotWaitForPreparation(t *testing.T) {
 	handler := &ApiHandler{}
 	finishPreparation, ok := handler.payloadPreparationGate.tryBeginPreparation(0, 0)
@@ -1678,8 +1798,8 @@ func TestFailedBlockGossipKeepsProducedBlockMarker(t *testing.T) {
 	handler.blobStoage = storage
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
 	blockPublishErr := errors.New("block publish failed")
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(blockPublishErr)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBlobSidecar(0), gomock.Any()).Times(0)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.DenebVersion)
@@ -1706,7 +1826,7 @@ func TestMissingLegacySelfBuildEnvelopeDoesNotFailBlockPublication(t *testing.T)
 	fcu.OnTickFn = func(uint64) {}
 	handler.indiciesDB = updateFailingDB{RwDB: handler.indiciesDB, err: errors.New("stop after persistence")}
 	gossipManager := gossip_mock.NewMockGossip(ctrl)
-	gossipManager.EXPECT().Publish(gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
+	gossipManager.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameBeaconBlock, gomock.Any()).Return(nil)
 	handler.gossipManager = gossipManager
 
 	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
@@ -1859,40 +1979,42 @@ func TestPreparePayloadLoopSkipsStateWorkWithoutItsLead(t *testing.T) {
 // A deterministic rejection cannot change while the slot, selected head, and validator
 // registrations stay fixed. Retrying it on every tick would repeat the expensive state work.
 func TestPreparePayloadLoopMemoizesStableFailure(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	_, _, _, _, postState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
-	targetSlot := postState.Slot() + 1
-	proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
-	require.NoError(t, err)
-	// A registration for another validator starts the loop but leaves this proposal unregistered.
-	validatorParams.SetFeeRecipient(proposerIndex+1, common.Address{0x11})
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		_, _, _, _, postState, handler, _, syncedData, _, validatorParams := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+		targetSlot := postState.Slot() + 1
+		proposerIndex, err := postState.GetBeaconProposerIndexForSlot(targetSlot)
+		require.NoError(t, err)
+		// A registration for another validator starts the loop but leaves this proposal unregistered.
+		validatorParams.SetFeeRecipient(proposerIndex+1, common.Address{0x11})
 
-	config := *handler.beaconChainCfg
-	config.SecondsPerSlot = 1
-	config.IntervalsPerSlot = 3
-	handler.beaconChainCfg = &config
-	baseBlockRoot := common.Hash{0x41}
-	syncedDataMock := syncedData.(*sync_mock_services.MockSyncedData)
-	syncedDataMock.EXPECT().SelectedHead().Return(baseBlockRoot, postState.Slot(), true).AnyTimes()
-	syncedDataMock.EXPECT().HeadRoot().Return(baseBlockRoot).AnyTimes()
-	syncedDataMock.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).
-		DoAndReturn(func(view synced_data.ViewHeadStateWithIdentityFn) error {
-			return view(postState, baseBlockRoot, postState.Slot())
-		}).Times(1)
+		config := *handler.beaconChainCfg
+		config.SecondsPerSlot = 1
+		config.IntervalsPerSlot = 3
+		handler.beaconChainCfg = &config
+		baseBlockRoot := common.Hash{0x41}
+		syncedDataMock := syncedData.(*sync_mock_services.MockSyncedData)
+		syncedDataMock.EXPECT().SelectedHead().Return(baseBlockRoot, postState.Slot(), true).AnyTimes()
+		syncedDataMock.EXPECT().HeadRoot().Return(baseBlockRoot).AnyTimes()
+		syncedDataMock.EXPECT().ViewHeadStateWithIdentity(gomock.Any()).
+			DoAndReturn(func(view synced_data.ViewHeadStateWithIdentityFn) error {
+				return view(postState, baseBlockRoot, postState.Slot())
+			}).Times(1)
 
-	engine := newPayloadBuildEngine(t, ctrl)
-	handler.engine = engine
+		engine := newPayloadBuildEngine(t, ctrl)
+		handler.engine = engine
 
-	clock := eth_clock.NewMockEthereumClock(ctrl)
-	clock.EXPECT().GetCurrentSlot().Return(targetSlot - 1).AnyTimes()
-	clock.EXPECT().GetSlotTime(targetSlot).DoAndReturn(func(uint64) time.Time {
-		return time.Now().Add(800 * time.Millisecond)
-	}).AnyTimes()
-	handler.ethClock = clock
+		clock := eth_clock.NewMockEthereumClock(ctrl)
+		clock.EXPECT().GetCurrentSlot().Return(targetSlot - 1).AnyTimes()
+		clock.EXPECT().GetSlotTime(targetSlot).DoAndReturn(func(uint64) time.Time {
+			return time.Now().Add(800 * time.Millisecond)
+		}).AnyTimes()
+		handler.ethClock = clock
 
-	ctx, cancel := context.WithTimeout(t.Context(), 650*time.Millisecond)
-	defer cancel()
-	handler.preparePayloadLoop(ctx)
+		ctx, cancel := context.WithTimeout(t.Context(), 650*time.Millisecond)
+		defer cancel()
+		handler.preparePayloadLoop(ctx)
+	})
 }
 
 func TestPreparePayloadLoopRetriesExecutionFailures(t *testing.T) {
@@ -2295,17 +2417,28 @@ func TestPayloadPreparationKeepsBuilderStartedBeforeDeadline(t *testing.T) {
 	require.Equal(t, payloadID, id)
 }
 
-func TestPreparePayloadForSkipsGloasPaths(t *testing.T) {
+func TestPreparePayloadForGloasPaths(t *testing.T) {
 	for _, test := range []struct {
-		name          string
-		payloadStatus cltypes.PayloadStatus
-		buildOnFull   bool
-		hasEnvelope   bool
-		wantErr       error
+		name                 string
+		payloadStatus        cltypes.PayloadStatus
+		buildOnFull          bool
+		hasEnvelope          bool
+		unverified           bool
+		invalidateAfterBuild bool
+		wantBuild            bool
+		wantErr              error
 	}{
 		{
 			name: "FULL parent", payloadStatus: cltypes.PayloadStatusFull,
-			buildOnFull: true, hasEnvelope: true, wantErr: errGloasPathNeedsForkChoice,
+			buildOnFull: true, hasEnvelope: true, wantBuild: true,
+		},
+		{
+			name: "unverified FULL parent", payloadStatus: cltypes.PayloadStatusFull,
+			buildOnFull: true, hasEnvelope: true, unverified: true, wantErr: errGloasPayloadPending,
+		},
+		{
+			name: "invalidated during builder startup", payloadStatus: cltypes.PayloadStatusFull,
+			buildOnFull: true, hasEnvelope: true, invalidateAfterBuild: true, wantBuild: true, wantErr: errGloasPayloadPending,
 		},
 		{
 			name: "pending head", payloadStatus: cltypes.PayloadStatusPending,
@@ -2326,6 +2459,7 @@ func TestPreparePayloadForSkipsGloasPaths(t *testing.T) {
 			targetSlot := postState.Slot() + 1
 			baseBlockRoot := common.Hash{0x41}
 			forkchoiceStore.HeadVal = baseBlockRoot
+			forkchoiceStore.VerifiedPayloads = map[common.Hash]bool{baseBlockRoot: !test.unverified}
 			postState.SetLatestExecutionPayloadBid(&cltypes.ExecutionPayloadBid{
 				ParentBlockHash: common.Hash{0xa1},
 				BlockHash:       common.Hash{0xb2},
@@ -2336,6 +2470,8 @@ func TestPreparePayloadForSkipsGloasPaths(t *testing.T) {
 			if test.hasEnvelope {
 				forkchoiceStore.Envelopes[baseBlockRoot] = &cltypes.SignedExecutionPayloadEnvelope{
 					Message: &cltypes.ExecutionPayloadEnvelope{
+						BeaconBlockRoot:   baseBlockRoot,
+						Payload:           &cltypes.Eth1Block{BlockHash: common.Hash{0xb2}},
 						ExecutionRequests: cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion),
 					},
 				}
@@ -2356,6 +2492,9 @@ func TestPreparePayloadForSkipsGloasPaths(t *testing.T) {
 			engine := newPayloadBuildEngine(t, ctrl)
 			engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
 				buildStarted = true
+				if test.invalidateAfterBuild {
+					forkchoiceStore.VerifiedPayloads[baseBlockRoot] = false
+				}
 				return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
 			}
 			handler.engine = engine
@@ -2364,8 +2503,13 @@ func TestPreparePayloadForSkipsGloasPaths(t *testing.T) {
 			handler.ethClock = clock
 
 			_, err = preparePayloadForTest(t, handler, targetSlot)
-			require.ErrorIs(t, err, test.wantErr)
-			require.False(t, buildStarted)
+			if test.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, test.wantErr)
+				require.Empty(t, handler.preparedPayload.payloads)
+			}
+			require.Equal(t, test.wantBuild, buildStarted)
 		})
 	}
 }
@@ -2384,6 +2528,33 @@ func TestFullPayloadSourceReusesDecodedRequests(t *testing.T) {
 		require.Same(t, requests, source.parentExecutionRequests)
 	}
 	require.Equal(t, 1, reads)
+}
+
+func TestFullPayloadSourceConvertsPreHezeParentRequests(t *testing.T) {
+	beaconState, handler, _, store, _ := setupGloasPreparationTest(t)
+	requests := cltypes.NewExecutionRequestsWithVersion(handler.beaconChainCfg, clparams.GloasVersion)
+	requests.BuilderExits.Append(&solid.BuilderExitRequest{PubKey: common.Bytes48{1}})
+	store.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{ExecutionRequests: requests}}, nil
+	}
+
+	gloasSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{1}, gloasPayloadPathFull)
+	require.Same(t, requests, gloasSource.parentExecutionRequests)
+
+	beaconState.SetVersion(clparams.HezeVersion)
+	hezeSource := handler.executionPayloadSourceForGloasPath(beaconState, common.Hash{2}, gloasPayloadPathFull)
+	require.Nil(t, hezeSource.fallbackCause)
+	converted := hezeSource.parentExecutionRequests
+	require.Equal(t, clparams.HezeVersion, converted.Version())
+	require.Equal(t, 1, converted.BuilderExits.Len())
+	require.Zero(t, converted.ValidatorPQRegistrations.Len())
+	require.Zero(t, converted.BuilderPQRegistrations.Len())
+
+	oldRoot, err := requests.HashSSZ()
+	require.NoError(t, err)
+	gloasRoot, err := converted.ToGloas().HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, oldRoot, gloasRoot)
 }
 
 func TestFullPayloadSourceCoalescesConcurrentRequestReads(t *testing.T) {
@@ -2581,6 +2752,34 @@ func TestExecutionPayloadSourceRejectsHeadLookupFailure(t *testing.T) {
 	require.Zero(t, source, "a failed head lookup must not yield an EMPTY fallback")
 }
 
+// fuluPreparationState and gloasPreparationState are the Electra fixture post state upgraded to Fulu and Gloas.
+// The upgrades compute the proposer lookahead and the PTC window, which are slow under the race detector,
+// so they run once and each test copies the result with copyUpgradedFixture.
+var fuluPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	_, _, postState := tests.GetElectraRandom()
+	return postState, postState.UpgradeToFulu()
+})
+
+var gloasPreparationState = sync.OnceValues(func() (*state.CachingBeaconState, error) {
+	fulu, err := fuluPreparationState()
+	if err != nil {
+		return nil, err
+	}
+	gloas, err := fulu.Copy()
+	if err != nil {
+		return nil, err
+	}
+	return gloas, gloas.UpgradeToGloas()
+})
+
+// copyUpgradedFixture overwrites dst, which must hold the unmodified Electra fixture post state, with its upgrade.
+func copyUpgradedFixture(t *testing.T, upgraded func() (*state.CachingBeaconState, error), dst *state.CachingBeaconState) {
+	t.Helper()
+	src, err := upgraded()
+	require.NoError(t, err)
+	require.NoError(t, src.CopyInto(dst))
+}
+
 func setupGloasPreparationTest(t *testing.T) (
 	*state.CachingBeaconState,
 	*ApiHandler,
@@ -2592,8 +2791,7 @@ func setupGloasPreparationTest(t *testing.T) (
 	_, _, _, _, postState, handler, _, syncedData, forkchoiceStore, validatorParams := setupTestingHandler(
 		t, clparams.ElectraVersion, log.Root(), false,
 	)
-	require.NoError(t, postState.UpgradeToFulu())
-	require.NoError(t, postState.UpgradeToGloas())
+	copyUpgradedFixture(t, gloasPreparationState, postState)
 	config := *handler.beaconChainCfg
 	currentEpoch := postState.Slot() / config.SlotsPerEpoch
 	config.FuluForkEpoch = currentEpoch
@@ -2654,7 +2852,7 @@ func TestPayloadBuildPanicReleasesPreparationGate(t *testing.T) {
 	handler.engine = engine
 
 	require.Panics(t, func() {
-		_, _ = handler.startPayloadBuildForPreparation(t.Context(), 11, baseBlockRoot, common.Hash{0x42}, new(engine_types.PayloadAttributes))
+		_, _ = handler.startPayloadBuildForPreparation(t.Context(), 11, baseBlockRoot, common.Hash{0x42}, gloasPayloadPathPreFork, new(engine_types.PayloadAttributes))
 	})
 
 	finishPreparation, ok := handler.payloadPreparationGate.tryBeginPreparation(0, 0)
@@ -3084,36 +3282,38 @@ func TestPreparePayloadLoopRecoversAfterExecutionRetryCutoff(t *testing.T) {
 }
 
 func TestPreparePayloadBuildBacksOffWhileExecutionHeadDiffers(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	handler := &ApiHandler{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
-	baseBlockRoot := common.Hash{0x41}
-	syncedData := sync_mock_services.NewMockSyncedData(ctrl)
-	syncedData.EXPECT().SelectedHead().Return(baseBlockRoot, uint64(10), true).AnyTimes()
-	handler.syncedData = syncedData
+	synctest.Test(t, func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		handler := &ApiHandler{forkchoiceStore: mock_services.NewForkChoiceStorageMock(t)}
+		baseBlockRoot := common.Hash{0x41}
+		syncedData := sync_mock_services.NewMockSyncedData(ctrl)
+		syncedData.EXPECT().SelectedHead().Return(baseBlockRoot, uint64(10), true).AnyTimes()
+		handler.syncedData = syncedData
 
-	buildAttempts := 0
-	engine := newPayloadBuildEngine(t, ctrl)
-	engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
-		buildAttempts++
-		if buildAttempts == 1 {
-			return nil, execution_client.ErrPayloadBuildHeadMismatch
+		buildAttempts := 0
+		engine := newPayloadBuildEngine(t, ctrl)
+		engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
+			buildAttempts++
+			if buildAttempts == 1 {
+				return nil, execution_client.ErrPayloadBuildHeadMismatch
+			}
+			return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
 		}
-		return []byte{1, 2, 3, 4, 5, 6, 7, 8}, nil
-	}
-	handler.engine = engine
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	minimumObservedBackoff := 400 * time.Millisecond
-	startedAt := time.Now()
+		handler.engine = engine
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		minimumObservedBackoff := 400 * time.Millisecond
+		startedAt := time.Now()
 
-	payloadID, err := handler.startPayloadBuildForPreparation(
-		ctx, 11, baseBlockRoot, common.Hash{0x42}, new(engine_types.PayloadAttributes),
-	)
+		payloadID, err := handler.startPayloadBuildForPreparation(
+			ctx, 11, baseBlockRoot, common.Hash{0x42}, gloasPayloadPathPreFork, new(engine_types.PayloadAttributes),
+		)
 
-	require.NoError(t, err)
-	require.Len(t, payloadID, 8)
-	require.Equal(t, 2, buildAttempts)
-	require.GreaterOrEqual(t, time.Since(startedAt), minimumObservedBackoff)
+		require.NoError(t, err)
+		require.Len(t, payloadID, 8)
+		require.Equal(t, 2, buildAttempts)
+		require.GreaterOrEqual(t, time.Since(startedAt), minimumObservedBackoff)
+	})
 }
 
 func TestPreparePayloadForStopsRetryWhenTheHeadChanges(t *testing.T) {
@@ -3574,39 +3774,72 @@ func TestPreparedPayloadCopiesTheID(t *testing.T) {
 	require.Zero(t, preparedWarmup(&p, 10, id, now.Add(time.Second)))
 }
 
-func TestBlockBuilderWindowGloasLateStartKeepsMinimumBuildTime(t *testing.T) {
+func TestGloasPreparationRechecksParentDuringExecutionRetry(t *testing.T) {
+	for _, change := range []string{"head", "payload status", "verification", "PTC decision"} {
+		t.Run(change, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			root, payload := common.Hash{1}, common.Hash{2}
+			store := mock_services.NewForkChoiceStorageMock(t)
+			store.HeadVal, store.HeadPayloadStatusVal = root, cltypes.PayloadStatusFull
+			store.VerifiedPayloads = map[common.Hash]bool{root: true}
+			store.SetEnvelope(root, &cltypes.SignedExecutionPayloadEnvelope{})
+			synced := sync_mock_services.NewMockSyncedData(ctrl)
+			synced.EXPECT().SelectedHead().Return(root, uint64(10), true).AnyTimes()
+			engine := newPayloadBuildEngine(t, ctrl)
+			calls := 0
+			engine.startPayloadBuild = func(context.Context, common.Hash, *engine_types.PayloadAttributes) ([]byte, error) {
+				calls++
+				if calls > 1 {
+					return nil, errors.New("unexpected builder retry after parent changed")
+				}
+				switch change {
+				case "head":
+					store.HeadVal = common.Hash{9}
+				case "payload status":
+					store.HeadPayloadStatusVal = cltypes.PayloadStatusEmpty
+				case "verification":
+					store.VerifiedPayloads[root] = false
+				case "PTC decision":
+					buildFull := false
+					store.ShouldBuildOnFullVal = &buildFull
+				}
+				return nil, chainreader.ErrExecutionBusy
+			}
+			handler := &ApiHandler{engine: engine, syncedData: synced, forkchoiceStore: store}
+			id, err := handler.startPayloadBuildForPreparation(t.Context(), 11, root, payload, gloasPayloadPathFull, new(engine_types.PayloadAttributes))
+			require.Error(t, err)
+			require.Empty(t, id)
+			require.Equal(t, 1, calls, "a changed parent must stop retries before another builder call")
+			require.True(t, handler.payloadPreparationGate.idle())
+		})
+	}
+}
+
+func TestBlockBuilderWindowLateStartKeepsMinimumBuildTime(t *testing.T) {
 	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:   12,
-		IntervalsPerSlot: 3,
+		SecondsPerSlot:         12,
+		IntervalsPerSlot:       3,
+		AttestationDueBps:      clparams.AttestationDueBps,
+		AttestationDueBpsGloas: clparams.AttestationDueBpsGloas,
 	}
 	slotStart := time.Unix(100, 0)
 
 	for _, test := range []struct {
 		name      string
+		version   clparams.StateVersion
 		startedAt time.Duration
 		firstPoll time.Duration
 		pollUntil time.Duration
 	}{
-		{"after the unprepared collection point", 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
-		{"capped at the prepared collection point", 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
+		{"pre-gloas minimum build time ends after the unprepared collection point", clparams.ElectraVersion, time.Second, 1400 * time.Millisecond, 1500 * time.Millisecond},
+		{"pre-gloas capped at the prepared collection point", clparams.ElectraVersion, 2700 * time.Millisecond, 2900 * time.Millisecond, 3 * time.Second},
+		{"gloas after the unprepared collection point", clparams.GloasVersion, 1300 * time.Millisecond, 1700 * time.Millisecond, 1800 * time.Millisecond},
+		{"gloas capped at the prepared collection point", clparams.GloasVersion, 2 * time.Second, 2150 * time.Millisecond, 2250 * time.Millisecond},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, clparams.GloasVersion, 0)
+			window := computeBlockBuilderWindow(slotStart.Add(test.startedAt), slotStart, cfg, test.version, 0)
 			require.Equal(t, slotStart.Add(test.firstPoll), window.firstGetAt)
 			require.Equal(t, slotStart.Add(test.pollUntil), window.pollUntil)
 		})
 	}
-}
-
-func TestBlockBuilderWindowShortGloasWarmupPollsNoLaterThanUnprepared(t *testing.T) {
-	cfg := &clparams.BeaconChainConfig{
-		SecondsPerSlot:   12,
-		IntervalsPerSlot: 3,
-	}
-	slotStart := time.Unix(100, 0)
-
-	window := computeBlockBuilderWindow(slotStart, slotStart, cfg, clparams.GloasVersion, 500*time.Millisecond)
-
-	require.Equal(t, slotStart.Add(900*time.Millisecond), window.firstGetAt)
-	require.Equal(t, slotStart.Add(2250*time.Millisecond), window.pollUntil)
 }

@@ -23,15 +23,18 @@ import (
 	"fmt"
 	"math/bits"
 	"slices"
+	"sync/atomic"
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
 var (
 	errNodeKey    = errors.New("commitment v3: invalid node key")
 	errNodeRecord = errors.New("commitment v3: invalid node record")
+	errNoWorker   = errors.New("commitment v3: no worker context available")
 )
 
 type graph struct {
@@ -49,16 +52,10 @@ func (g graph) loadRoot(ctx commitment.PatriciaContext) (*node, error) {
 		root.loaded = true
 	}
 	root.plane = g.plane
-	if len(root.path) == 0 || root.leafMask != 0 || bits.OnesCount16(root.childMask) != 1 {
+	if !root.isExtension() {
 		return root, nil
 	}
 	nib := bits.TrailingZeros16(root.childMask)
-	if root.child(nib) != nil {
-		return root, nil
-	}
-	if !root.hasChildHash(nib) {
-		return root, errNodeRecord
-	}
 	child, err := g.unfoldChild(ctx, root.path)
 	if err != nil {
 		return root, err
@@ -75,11 +72,14 @@ func (g graph) unfoldChild(ctx commitment.PatriciaContext, path []byte) (*node, 
 	if child == nil {
 		return nil, fmt.Errorf("%w: missing child at depth %d", errNodeRecord, len(path))
 	}
+	if len(child.raw) == 0 {
+		return nil, errNodeRecord
+	}
 	return child, nil
 }
 
 func rootExtensionChild(n *node) *node {
-	if n == nil || len(n.path) == 0 || n.leafMask != 0 || bits.OnesCount16(n.childMask) != 1 {
+	if n == nil || !n.isExtension() {
 		return nil
 	}
 	child := n.child(bits.TrailingZeros16(n.childMask))
@@ -98,7 +98,7 @@ func (g graph) ensurePath(ctx commitment.PatriciaContext, n *node, path []byte) 
 	}
 	nib := int(path[len(n.path)])
 	bit := uint16(1) << nib
-	if len(n.path) != 0 && bits.OnesCount16(n.childMask) == 1 && n.leafMask == 0 {
+	if n.isExtension() {
 		nib = bits.TrailingZeros16(n.childMask)
 		if child := n.child(nib); child != nil && bytes.Equal(child.path, n.path) {
 			return g.ensurePath(ctx, child, path)
@@ -153,7 +153,13 @@ func (p *deltaParts) add(d recordDelta) {
 	n := len(*p)
 	switch {
 	case n == 0:
-		*p = append(*p, nil)
+		// Most parts hold a single delta: allocate it together with the outer slice.
+		first := new(struct {
+			parts [1][]recordDelta
+			delta [1]recordDelta
+		})
+		first.parts[0] = first.delta[:0]
+		*p = first.parts[:]
 	case len((*p)[n-1]) == deltaChunk:
 		*p = append(*p, make([]recordDelta, 0, deltaChunk))
 	}
@@ -161,25 +167,25 @@ func (p *deltaParts) add(d recordDelta) {
 	*last = append(*last, d)
 }
 
-func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error) error {
+func applyDeltas(parts deltaParts, putBranch func(key, data, prev []byte) error, applied func(recordDelta)) error {
 	for _, part := range parts {
 		for _, delta := range part {
 			if err := putBranch(delta.Key, delta.Data, delta.Prev); err != nil {
 				return err
+			}
+			if applied != nil {
+				applied(delta)
 			}
 		}
 	}
 	return nil
 }
 
-func (g graph) materialize(ctx commitment.PatriciaContext, n, root *node, acc *deltaParts) ([32]byte, error) {
+func (g graph) materialize(runCtx context.Context, ctx brancher, n, root *node, acc *deltaParts) ([32]byte, error) {
 	g.dropDead(n, n.dead, acc)
 	n.dead = nil
-	for nib := range 16 {
-		bit := uint16(1) << nib
-		if n.childMask&bit == 0 || n.leafMask&bit != 0 {
-			continue
-		}
+	for m := n.childMask &^ n.leafMask; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
 		child := n.child(nib)
 		if child == nil {
 			if !n.hasChildHash(nib) {
@@ -187,7 +193,7 @@ func (g graph) materialize(ctx commitment.PatriciaContext, n, root *node, acc *d
 			}
 			continue
 		}
-		childHash, err := g.materialize(ctx, child, root, acc)
+		childHash, err := g.materialize(runCtx, ctx, child, root, acc)
 		if err != nil {
 			return [32]byte{}, err
 		}
@@ -203,9 +209,12 @@ func (g graph) materialize(ctx commitment.PatriciaContext, n, root *node, acc *d
 	if err != nil {
 		return [32]byte{}, err
 	}
-	key := nodeKey(g.plane, g.addrHash, path, nil)
+	key := NodeKey(g.plane, g.addrHash, path, nil)
 	prev := n.raw
 	if !n.loaded {
+		if err := runCtx.Err(); err != nil {
+			return [32]byte{}, err
+		}
 		if prev, _, err = branchOwned(ctx, key); err != nil {
 			return [32]byte{}, err
 		}
@@ -221,7 +230,7 @@ func (g graph) materialize(ctx commitment.PatriciaContext, n, root *node, acc *d
 func (g graph) dropDead(holder *node, dead []*node, acc *deltaParts) {
 	for _, d := range dead {
 		if len(d.raw) != 0 && !hasNodeAt(holder, d.path) {
-			acc.add(recordDelta{Key: nodeKey(g.plane, g.addrHash, d.path, nil), Data: []byte{}, Prev: d.raw})
+			acc.add(recordDelta{Key: NodeKey(g.plane, g.addrHash, d.path, nil), Data: []byte{}, Prev: d.raw})
 		}
 		g.dropDead(holder, d.dead, acc)
 	}
@@ -257,7 +266,87 @@ func (p foldPlan) parallel() bool {
 	return p.factory != nil && p.workers > 1
 }
 
-func (g graph) materializeRootChildren(root *node, plan foldPlan) ([]deltaParts, error) {
+type foldWorker struct {
+	ctx     context.Context
+	factory commitment.TrieContextFactory
+	reader  commitment.PatriciaContext
+	cleanup func()
+}
+
+func (w *foldWorker) acquire() commitment.PatriciaContext {
+	if w.reader == nil {
+		w.reader, w.cleanup = w.factory(kv.WithNonBlockingAcquire(w.ctx))
+		if w.reader == nil {
+			w.close()
+		}
+	}
+	return w.reader
+}
+
+func (w *foldWorker) close() {
+	if w.cleanup != nil {
+		w.cleanup()
+	}
+	w.reader, w.cleanup = nil, nil
+}
+
+func (w *foldWorker) Branch(key []byte) ([]byte, kv.Step, error) {
+	return w.BranchOwned(key)
+}
+
+func (w *foldWorker) BranchOwned(key []byte) ([]byte, kv.Step, error) {
+	reader := w.acquire()
+	if reader == nil {
+		return nil, 0, errNoWorker
+	}
+	return branchOwned(reader, key)
+}
+
+func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(commitment.PatriciaContext, int, int) error) error {
+	eg, egCtx := errgroup.WithContext(p.ctx)
+	var next atomic.Int32
+	var left [16]bool
+	for range min(p.workers, len(nibs)) {
+		eg.Go(func() error {
+			worker := foldWorker{ctx: egCtx, factory: p.factory}
+			defer worker.close()
+			for {
+				k := int(next.Add(1)) - 1
+				if k >= len(nibs) {
+					return nil
+				}
+				if err := egCtx.Err(); err != nil {
+					return err
+				}
+				workerCtx := worker.acquire()
+				if workerCtx == nil {
+					left[k] = true
+					continue
+				}
+				if err := fn(workerCtx, k, nibs[k]); err != nil {
+					return err
+				}
+			}
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+	for k, nib := range nibs {
+		if !left[k] {
+			continue
+		}
+		if err := p.ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(caller, k, nib); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (g graph) materializeRootChildren(runCtx context.Context, ctx commitment.PatriciaContext, root *node, plan foldPlan) ([]deltaParts, error) {
 	nibs := make([]int, 0, 16)
 	for nib := range 16 {
 		if root.child(nib) != nil {
@@ -270,23 +359,12 @@ func (g graph) materializeRootChildren(root *node, plan foldPlan) ([]deltaParts,
 
 	accs := make([]deltaParts, len(nibs))
 	hashes := make([][32]byte, len(nibs))
-	eg, egCtx := errgroup.WithContext(plan.ctx)
-	eg.SetLimit(min(plan.workers, len(nibs)))
-	for k, nib := range nibs {
-		eg.Go(func() error {
-			workerCtx, cleanup := plan.factory(egCtx)
-			if cleanup != nil {
-				defer cleanup()
-			}
-			if workerCtx == nil {
-				return errNodeRecord
-			}
-			hash, err := g.materialize(workerCtx, root.child(nib), root, &accs[k])
-			hashes[k] = hash
-			return err
-		})
-	}
-	if err := eg.Wait(); err != nil {
+	err := plan.run(ctx, nibs, func(workerCtx commitment.PatriciaContext, k, nib int) error {
+		hash, err := g.materialize(runCtx, workerCtx, root.child(nib), root, &accs[k])
+		hashes[k] = hash
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
 	for k, nib := range nibs {
@@ -295,9 +373,9 @@ func (g graph) materializeRootChildren(root *node, plan foldPlan) ([]deltaParts,
 	return accs, nil
 }
 
-func (g graph) persistGraph(ctx commitment.PatriciaContext, root *node, plan foldPlan) (deltaParts, error) {
+func (g graph) persistGraph(runCtx context.Context, ctx commitment.PatriciaContext, root *node, plan foldPlan) (deltaParts, [32]byte, error) {
 	if err := promoteRootExtension(root); err != nil {
-		return nil, err
+		return nil, [32]byte{}, err
 	}
 	var acc deltaParts
 	g.dropDead(root, root.dead, &acc)
@@ -305,12 +383,13 @@ func (g graph) persistGraph(ctx commitment.PatriciaContext, root *node, plan fol
 	var accs []deltaParts
 	if plan.parallel() && len(root.path) == 0 {
 		var err error
-		if accs, err = g.materializeRootChildren(root, plan); err != nil {
-			return nil, err
+		if accs, err = g.materializeRootChildren(runCtx, ctx, root, plan); err != nil {
+			return nil, [32]byte{}, err
 		}
 	}
-	if _, err := g.materialize(ctx, root, root, &acc); err != nil {
-		return nil, err
+	hash, err := g.materialize(runCtx, ctx, root, root, &acc)
+	if err != nil {
+		return nil, [32]byte{}, err
 	}
-	return append(slices.Concat(accs...), acc...), nil
+	return append(slices.Concat(accs...), acc...), hash, nil
 }

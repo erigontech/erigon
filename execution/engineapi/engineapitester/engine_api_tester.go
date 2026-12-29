@@ -25,6 +25,7 @@ import (
 	"net"
 	"path"
 	"slices"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -48,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/engineapi"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester/txpoolwait"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -145,6 +147,7 @@ func DefaultEngineApiTesterGenesis() (*types.Genesis, *ecdsa.PrivateKey, error) 
 			},
 		},
 	}
+	execmoduletester.AddPQRegistrationContracts(genesis)
 	return genesis, coinbasePrivKey, nil
 }
 
@@ -250,6 +253,9 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if args.EnableTestingAPI {
 		httpAPIs = append(httpAPIs, "testing")
 	}
+	if args.EnableDebugAPI {
+		httpAPIs = append(httpAPIs, "debug")
+	}
 	httpConfig := httpcfg.HttpCfg{
 		Enabled:                  true,
 		HttpServerEnabled:        true,
@@ -269,6 +275,9 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		HTTPTimeouts:             rpccfg.DefaultHTTPTimeouts,
 		RpcTxSyncDefaultTimeout:  rpccfg.DefaultRpcTxSyncDefaultTimeout,
 		RpcTxSyncMaxTimeout:      rpccfg.DefaultRpcTxSyncMaxTimeout,
+	}
+	if args.EngineApiClientTimeout != nil {
+		httpConfig.AuthRpcTimeouts.ReadTimeout = max(httpConfig.AuthRpcTimeouts.ReadTimeout, *args.EngineApiClientTimeout)
 	}
 	nodeKeyConfig := p2p.NodeKeyConfig{}
 	nodeKey, err := nodeKeyConfig.LoadOrGenerateAndSave(nodeKeyConfig.DefaultPath(args.DataDir))
@@ -355,6 +364,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		ctx,
 		ethNode,
 		&ethConfig,
+		nil,
 		logger,
 		nil,
 		eth.WithStateTransitionObserver(args.StateTransitionObserver),
@@ -365,7 +375,17 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("eth.New: %w", err)
 	}
-	err = ethBackend.Init(ethNode, &ethConfig, genesis.Config)
+	var stateAgg *state.Aggregator
+	if aggHolder, ok := ethBackend.ChainDB().(state.HasAgg); ok {
+		stateAgg, _ = aggHolder.Agg().(*state.Aggregator)
+	}
+	if args.MaintenanceObserver != nil {
+		if stateAgg == nil {
+			return EngineApiTester{}, fmt.Errorf("maintenance observer requires a state aggregator")
+		}
+		stateAgg.SetMaintenanceObserver(args.MaintenanceObserver)
+	}
+	err = ethBackend.Init(ethNode, &ethConfig)
 	if err != nil {
 		return EngineApiTester{}, fmt.Errorf("ethBackend.Init: %w", err)
 	}
@@ -392,7 +412,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	if args.EngineApiClientTimeout != nil {
 		engineApiClientOpts = append(engineApiClientOpts, engineapi.WithJsonRpcClientTimeout(*args.EngineApiClientTimeout))
 	}
-	engineApiUrl := fmt.Sprintf("http://%s:%d", httpConfig.AuthRpcHTTPListenAddress, httpConfig.AuthRpcPort)
+	engineApiUrl := "http://" + net.JoinHostPort(httpConfig.AuthRpcHTTPListenAddress, strconv.Itoa(httpConfig.AuthRpcPort))
 	engineApiClient, err := engineapi.DialJsonRpcClient(
 		engineApiUrl,
 		jwtSecret,
@@ -408,27 +428,27 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 	} else {
 		mockCl = NewMockCl(logger, engineApiClient, genesisBlock, args.Genesis.Config)
 	}
-	if pool := ethBackend.TxPool(); pool != nil {
+	pool := ethBackend.TxPool()
+	if pool != nil {
 		blockReader, _ := ethBackend.BlockIO()
 		mockCl.waitForTxPool = func(ctx context.Context, parentHash common.Hash) error {
 			return txpoolwait.WaitForParent(ctx, ethBackend.ChainDB(), blockReader, pool, parentHash)
 		}
 	}
 	if !args.NoEmptyBlock1 {
-		// build 1 empty block before proceeding to properly initialise everything
+		// Execute block 1 so tests start with post-genesis state.
 		_, err = mockCl.BuildCanonicalBlock(ctx)
 		if err != nil {
 			return EngineApiTester{}, fmt.Errorf("build initial empty block 1: %w", err)
 		}
 	}
+	if err := txpoolwait.WaitForStartup(ctx, pool, 5*time.Second); err != nil {
+		return EngineApiTester{}, err
+	}
 	// Cancel runs as the FIRST cleanup on Close (cleanups are LIFO, so this
 	// must be appended last) — that way ctx-watching background goroutines
 	// see Done before downstream resources (DB, node) are torn down.
 	addCleanup(func() error { cancel(); return nil })
-	var stateAgg *state.Aggregator
-	if aggHolder, ok := ethBackend.ChainDB().(state.HasAgg); ok {
-		stateAgg, _ = aggHolder.Agg().(*state.Aggregator)
-	}
 	success = true
 	return EngineApiTester{
 		GenesisBlock:         genesisBlock,
@@ -448,6 +468,7 @@ func InitialiseEngineApiTester(ctx context.Context, args EngineApiTesterInitArgs
 		StateAgg:             stateAgg,
 		ChainDB:              ethBackend.ChainDB().(kv.TemporalRoDB),
 		ExecutionModule:      ethBackend.ExecutionModule(),
+		StateChangesClient:   ethBackend.StateDiffClient(),
 		cleanup:              cleanup,
 	}, nil
 }
@@ -465,7 +486,9 @@ type EngineApiTesterInitArgs struct {
 	DisableSentry           bool
 	MdbxDBSizeLimit         datasize.ByteSize
 	StateTransitionObserver execmodule.StateTransitionObserver
+	MaintenanceObserver     state.MaintenanceObserver
 	EnableTestingAPI        bool
+	EnableDebugAPI          bool
 }
 
 type EngineApiTester struct {
@@ -485,7 +508,8 @@ type EngineApiTester struct {
 	NodeKey              *ecdsa.PrivateKey
 	StateAgg             *state.Aggregator
 	ChainDB              kv.TemporalRoDB
-	ExecutionModule      execmodule.ExecutionModule
+	ExecutionModule      *execmodule.ExecModule
+	StateChangesClient   direct.StateDiffClient
 	cleanup              *cleanupHandle
 }
 

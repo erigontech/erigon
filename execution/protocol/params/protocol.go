@@ -39,8 +39,13 @@ const (
 	CallNewAccountGas     uint64 = 25000 // Paid for CALL when the destination address didn't exist prior.
 	TxGas                 uint64 = 21000 // Per transaction not creating a contract. NOTE: Not payable on data of calls between transactions.
 	TxGasContractCreation uint64 = 53000 // Per transaction that creates a contract. NOTE: Not payable on data of calls between transactions.
-	TxAAGas               uint64 = 15000 // Per account abstraction transaction
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
+
+	FrameIntrinsicGas uint64 = 12_000
+	// A protocol verifier accepts only a valid proof of one fixed length, so its
+	// proof cannot carry arbitrary data and pays a lower floor than other bytes.
+	FrameProofFloorGasPerByte uint64 = 48
+	FrameOverheadGas          uint64 = 475
 
 	QuadCoeffDiv uint64 = 512  // Divisor for the quadratic particle of the memory cost equation.
 	LogDataGas   uint64 = 8    // Per byte in a LOG* operation's data.
@@ -202,6 +207,11 @@ const (
 	P256VerifyGas        uint64 = 3450
 	P256VerifyGasEIP7951 uint64 = 6900
 
+	// EIP-8141 prices native proof verification independently of precompiles.
+	// The warm account access at frame entry is charged separately.
+	Secp256k1VerifyGasEIP8141 uint64 = 3_000
+	LeanSphincsVerifyGas      uint64 = 23_500
+
 	// EIP-2935: Historical block hashes in state
 	BlockHashOldWindow uint64 = 256
 
@@ -258,10 +268,12 @@ const (
 	MaxTransactionsBytesPerInclusionListEIP7805 uint64 = 8192 // MAX_TRANSACTIONS_BYTES_PER_INCLUSION_LIST
 )
 
-// EIP-7702: Set EOA account code
+// Both delegation indicators point to the code to execute. EIP-7702 keeps
+// ECDSA authorization enabled, while EIP-7851 disables it.
 var (
-	DelegatedDesignationPrefix = []byte{0xef, 0x01, 0x00}
-	DelegatedCodeHash          = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
+	DelegatedDesignationPrefix    = []byte{0xef, 0x01, 0x00}
+	ECDSADisabledDelegationPrefix = []byte{0xef, 0x01, 0x01}
+	DelegatedCodeHash             = common.HexToHash("0xeadcdba66a79ab5dce91622d1d75c8cff5cff0b96944c3bf1072cd08ce018329")
 )
 
 // SystemAddress is where the system-transaction is sent from as per EIP-4788
@@ -296,6 +308,22 @@ var BuilderDepositAddress = accounts.InternAddress(
 // Nick's-method derived address from the builder exit contract deployment transaction.
 var BuilderExitAddress = accounts.InternAddress(
 	common.HexToAddress("0x000064D678505AD48F8CCB093BC65613800E8282"),
+)
+
+// EIP-8483 - The validator and builder PQ registration addresses, deployed
+// through the EIP-7997 CREATE2 factory.
+var ValidatorPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483"),
+)
+
+var BuilderPQRegistrationAddress = accounts.InternAddress(
+	common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483"),
+)
+
+// EIP-8483 - The leanXMSS verifier the registration contracts call. Their
+// bytecode hardcodes this address.
+var LeanXMSSVerifierAddress = accounts.InternAddress(
+	common.HexToAddress("0x0435CdB9d078c10dD7bf49838f916C1A260c8483"),
 )
 
 // See EIP-7840: Add blob schedule to EL config files

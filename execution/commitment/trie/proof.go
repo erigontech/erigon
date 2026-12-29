@@ -18,8 +18,11 @@ package trie
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
+
+	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -224,11 +227,11 @@ func WitnessNodesForKeysFromNodes(nodes, hexKeys [][]byte) ([][]byte, error) {
 		byHash[string(h[:])] = n
 	}
 	rootHash := crypto.Keccak256Hash(nodes[0])
-	return WitnessNodesForKeysByHash(byHash, rootHash[:], hexKeys)
+	return WitnessNodesForKeysByHash(byHash, rootHash[:], hexKeys, true)
 }
 
 // WitnessNodesForKeysByHash is WitnessNodesForKeysFromNodes over nodes already indexed by their hash.
-func WitnessNodesForKeysByHash(byHash map[string][]byte, root []byte, hexKeys [][]byte) ([][]byte, error) {
+func WitnessNodesForKeysByHash(byHash map[string][]byte, root []byte, hexKeys [][]byte, produceExclusionProofs bool) ([][]byte, error) {
 	if len(byHash) == 0 {
 		return nil, nil
 	}
@@ -311,15 +314,21 @@ func WitnessNodesForKeysByHash(byHash map[string][]byte, root []byte, hexKeys []
 				if terminating {
 					nKey = nKey[:len(nKey)-1]
 				}
+				if !produceExclusionProofs && bytes.Equal(nKey, k) {
+					node = nil
+					break
+				}
 				if len(k) < len(nKey) || !bytes.Equal(nKey, k[:len(nKey)]) {
-					behind, behindRLP, err := resolve(n.Val)
-					if err != nil {
-						return nil, err
-					}
-					switch behind.(type) {
-					case *FullNode, *ShortNode:
-						if err := emit(behind, behindRLP); err != nil {
+					if produceExclusionProofs {
+						behind, behindRLP, err := resolve(n.Val)
+						if err != nil {
 							return nil, err
+						}
+						switch behind.(type) {
+						case *FullNode, *ShortNode:
+							if err := emit(behind, behindRLP); err != nil {
+								return nil, err
+							}
 						}
 					}
 					node = nil
@@ -420,7 +429,10 @@ func decodeShort(elems []byte) (*ShortNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	kb := CompactToKeybytes(kbuf)
+	kb, err := CompactToKeybytes(kbuf)
+	if err != nil {
+		return nil, err
+	}
 	if kb.Terminating {
 		val, _, err := rlp.SplitString(rest)
 		if err != nil {
@@ -559,12 +571,14 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 		return fmt.Errorf("could not verify proof: %w", err)
 	}
 
+	balance := cmp.Or(proof.Balance, new(hexutil.U256))
+
 	if value == nil {
 		// A nil value proves the account does not exist.
 		switch {
 		case proof.Nonce != 0:
 			return errors.New("account is not in state, but has non-zero nonce")
-		case proof.Balance.ToInt().Sign() != 0:
+		case !(*uint256.Int)(balance).IsZero():
 			return errors.New("account is not in state, but has balance")
 		case proof.StorageHash != common.Hash{}:
 			return errors.New("account is not in state, but has non-empty storage hash")
@@ -577,7 +591,7 @@ func VerifyAccountProofByHash(stateRoot common.Hash, accountKey common.Hash, pro
 
 	expected, err := rlp.EncodeToBytes([]any{
 		uint64(proof.Nonce),
-		proof.Balance.ToInt().Bytes(),
+		(*uint256.Int)(balance).Bytes(),
 		proof.StorageHash,
 		proof.CodeHash,
 	})
@@ -599,7 +613,7 @@ func VerifyStorageProof(storageRoot common.Hash, proof accounts.StorProofResult)
 	return VerifyStorageProofByHash(storageRoot, storageKey, proof)
 }
 
-// VerifyAccountProofByHash will verify a storage proof under the assumption
+// VerifyStorageProofByHash verifies a storage proof under the assumption
 // that the pre-image of the storage key hashes to the provided keyHash.
 // Consequently, the Key of the proof is ignored in the validation.
 func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proof accounts.StorProofResult) error {
@@ -607,7 +621,7 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 		proof.Value = new(hexutil.U256)
 	}
 	if storageRoot == empty.RootHash || storageRoot == (common.Hash{}) {
-		if proof.Value.ToInt().Sign() != 0 {
+		if !(*uint256.Int)(proof.Value).IsZero() {
 			return errors.New("empty storage root cannot have non-zero values")
 		}
 		// if storage root is zero (0000000) then we should have an empty proof
@@ -638,8 +652,8 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 	}
 
 	var expected []byte
-	if value != nil || proof.Value.ToInt().Sign() != 0 {
-		expected, err = rlp.EncodeToBytes(proof.Value.ToInt().Bytes())
+	if value != nil || !(*uint256.Int)(proof.Value).IsZero() {
+		expected, err = rlp.EncodeToBytes((*uint256.Int)(proof.Value).Bytes())
 		if err != nil {
 			return err
 		}
@@ -650,94 +664,4 @@ func VerifyStorageProofByHash(storageRoot common.Hash, keyHash common.Hash, proo
 	}
 
 	return nil
-}
-
-// ProofFromNodes returns the proof for key (keybytes) and its leaf value, which is nil when key is absent.
-func ProofFromNodes(byHash map[string][]byte, root, key []byte) (proof [][]byte, value []byte, err error) {
-	enc, ok := byHash[string(root)]
-	if !ok {
-		if common.BytesToHash(root) == empty.RootHash { // an empty trie proves absence with no nodes at all
-			return nil, nil, nil
-		}
-		return nil, nil, fmt.Errorf("proof node %x absent", root)
-	}
-	path := nibbles.KeybytesToHex(key)[:2*len(key)] // without the terminator nibble
-	for enc != nil {
-		// An inline child is carried inside its parent, so emitting it again would leave the
-		// verifier an element it never asks for.
-		if len(proof) == 0 || len(enc) >= length.Hash {
-			proof = append(proof, enc)
-		}
-		elems, _, err := rlp.SplitList(enc)
-		if err != nil {
-			return nil, nil, err
-		}
-		n, err := rlp.CountValues(elems)
-		if err != nil {
-			return nil, nil, err
-		}
-		switch n {
-		case 2:
-			compact, rest, err := rlp.SplitString(elems)
-			if err != nil {
-				return nil, nil, err
-			}
-			nodeKey := nibbles.CompactToHex(compact)
-			leaf := nibbles.HasTerm(nodeKey)
-			if leaf {
-				nodeKey = nodeKey[:len(nodeKey)-1]
-			}
-			if !bytes.HasPrefix(path, nodeKey) {
-				return proof, nil, nil
-			}
-			path = path[len(nodeKey):]
-			if leaf {
-				if len(path) != 0 {
-					return proof, nil, nil
-				}
-				value, _, err = rlp.SplitString(rest)
-				return proof, value, err
-			}
-			if enc, err = childNode(byHash, rest); err != nil {
-				return nil, nil, err
-			}
-		case 17:
-			rest := elems
-			if len(path) == 0 {
-				return nil, nil, errors.New("key ends at a branch node")
-			}
-			for range path[0] {
-				if _, _, rest, err = rlp.Split(rest); err != nil {
-					return nil, nil, err
-				}
-			}
-			path = path[1:]
-			if enc, err = childNode(byHash, rest); err != nil {
-				return nil, nil, err
-			}
-		default:
-			return nil, nil, fmt.Errorf("invalid number of list elements: %d", n)
-		}
-	}
-	return proof, nil, nil
-}
-
-func childNode(byHash map[string][]byte, buf []byte) ([]byte, error) {
-	kind, val, rest, err := rlp.Split(buf)
-	switch {
-	case err != nil:
-		return nil, err
-	case kind == rlp.List:
-		return buf[:len(buf)-len(rest)], nil
-	case len(val) == 0:
-		return nil, nil
-	case len(val) == 32:
-		enc, ok := byHash[string(val)]
-		if !ok {
-			return nil, fmt.Errorf("proof node %x absent", val)
-		}
-		return enc, nil
-	default:
-		return nil, fmt.Errorf("invalid child reference of %d bytes", len(val))
-	}
 }

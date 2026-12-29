@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/seg"
@@ -40,9 +41,12 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
 type testAggConfig struct {
@@ -56,7 +60,7 @@ func testDbAggregatorWithFiles(tb testing.TB, cfg *testAggConfig) (kv.TemporalRw
 	db, agg := testDbAggregatorWithNoFiles(tb, txCount, cfg)
 
 	// build files out of db
-	err := agg.BuildFiles(db, uint64(txCount), unboundedFinalityCtx)
+	err := agg.BuildFiles(db, uint64(txCount), collateAll)
 	require.NoError(tb, err)
 	return db, agg
 }
@@ -212,6 +216,7 @@ func testDbAggregatorWithNoFiles(tb testing.TB, txCount int, cfg *testAggConfig)
 }
 
 func TestAggregator_SqueezeCommitment(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	if testing.Short() {
 		t.Skip()
 	}
@@ -280,6 +285,7 @@ func TestAggregator_SqueezeCommitment(t *testing.T) {
 // and validates. This exercises ExpandShortenedKeysInBranch via the public read-path API
 // (DebugGetLatestFromFiles → replaceShortenedKeysInBranch → ExpandShortenedKeysInBranch).
 func TestExpandShortenedKeysInBranch_ReadPath(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	if testing.Short() {
 		t.Skip()
 	}
@@ -322,8 +328,8 @@ func TestExpandShortenedKeysInBranch_ReadPath(t *testing.T) {
 			}
 			require.NotEmpty(t, v)
 
-			expanded := commitment.BranchData(v)
-			require.NoError(t, expanded.Validate(k),
+			expanded := branch.BranchData(v)
+			require.NoError(t, v2.ValidateBranchData(expanded, k),
 				"expanded BranchData failed Validate for key %x in %s", k, vf.Fullpath())
 
 			// Walk embedded plain-key fields and assert each is full-length.
@@ -375,9 +381,9 @@ func testRebuildCommitmentBasedOnFiles(t *testing.T, v3 bool) {
 		ac := state.AggTx(tx)
 
 		// collect latest root from each available file
-		stateVal, ok, _, _, _ := ac.DebugGetLatestFromFiles(kv.CommitmentDomain, commitmentdb.KeyCommitmentState, math.MaxUint64)
+		stateVal, ok, _, _, _ := ac.DebugGetLatestFromFiles(kv.CommitmentDomain, commitmenttest.StateKey(), math.MaxUint64)
 		require.True(t, ok)
-		rootInFiles, _, _, err = commitment.HexTrieExtractStateRoot(stateVal)
+		_, _, rootInFiles, err = commitmenttest.DecodeState(stateVal)
 		require.NoError(t, err)
 
 		for _, f := range ac.Files(kv.CommitmentDomain) {
@@ -388,13 +394,17 @@ func testRebuildCommitmentBasedOnFiles(t *testing.T, v3 bool) {
 		//db.Close()
 	}
 
-	useCommitmentSchema(t, v3)
+	t.Cleanup(statecfg.SetCommitmentV3(v3))
+	rebuildCommitmentFromScratch(t, db, agg, rootInFiles, fPaths, true, v3)
+}
+
+func rebuildCommitmentFromScratch(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregator, rootInFiles []byte, fPaths []string, rebuildFiles, foldV3 bool) {
+	t.Helper()
 	agg = testAgg(t, agg.Dirs(), agg.StepSize(), log.New())
 	db, err := temporal.New(db, agg, nil)
 	require.NoError(t, err)
 	defer db.Close()
 
-	// now clean all commitment files along with related db buckets
 	rwTx, err := db.BeginRw(t.Context())
 	require.NoError(t, err)
 	defer rwTx.Rollback()
@@ -403,10 +413,6 @@ func testRebuildCommitmentBasedOnFiles(t *testing.T, v3 bool) {
 	require.NoError(t, err)
 	for _, b := range buckets {
 		if strings.Contains(strings.ToLower(b), kv.CommitmentDomain.String()) {
-			//size, err := rwTx.BucketSize(b)
-			//require.NoError(t, err)
-			//t.Logf("cleaned table %s: %d keys", b, size)
-
 			err = rwTx.ClearTable(b)
 			require.NoError(t, err)
 		}
@@ -416,24 +422,22 @@ func testRebuildCommitmentBasedOnFiles(t *testing.T, v3 bool) {
 	for _, fn := range fPaths {
 		if strings.Contains(fn, kv.CommitmentDomain.String()) {
 			require.NoError(t, dir.RemoveFile(fn))
-			//t.Logf("removed file %s", filepath.Base(fn))
 		}
 	}
 	err = agg.OpenFolder(db)
 	require.NoError(t, err)
 
 	ctx := t.Context()
-	finalRoot, _, err := state.RebuildCommitmentFiles(ctx, db, &rawdbv3.TxNums, log.New(), true, state.RebuildTarget{})
+	finalRoot, _, err := state.RebuildCommitmentFiles(ctx, db, &rawdbv3.TxNums, log.New(), rebuildFiles, state.RebuildTarget{})
 	require.NoError(t, err)
 	require.NotEmpty(t, finalRoot)
 	require.NotEqual(t, empty.RootHash[:], finalRoot)
 
 	require.Equal(t, rootInFiles, finalRoot)
-	if v3 {
-		check, err := state.FoldCommitmentV3(ctx, agg, math.MaxUint64)
+	if foldV3 {
+		checks, err := state.FoldCommitmentV3(ctx, agg, []uint64{math.MaxUint64}, nil)
 		require.NoError(t, err)
-		require.Zero(t, check.Orphans)
-		require.Equal(t, finalRoot, check.Root)
+		require.Equal(t, finalRoot, checks[0].Root)
 	}
 }
 
@@ -481,17 +485,8 @@ func TestAggregator_RebuildCommitmentWithHistory(t *testing.T) {
 	}
 }
 
-func useCommitmentSchema(t *testing.T, v3 bool) {
-	schema, enabled := statecfg.Schema, statecfg.ExperimentalCommitmentV3
-	t.Cleanup(func() { statecfg.Schema, statecfg.ExperimentalCommitmentV3 = schema, enabled })
-	if v3 {
-		statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-		statecfg.ExperimentalCommitmentV3 = true
-	}
-}
-
 func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, resume bool) {
-	useCommitmentSchema(t, v3)
+	t.Cleanup(statecfg.SetCommitmentV3(v3))
 	statecfg.EnableHistoricalCommitment()
 	const stepSize = 16
 	db, agg := testDbAndAggregatorv3(t, stepSize)
@@ -560,7 +555,7 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 			require.NoError(t, domains.Flush(ctx, rwTx))
 			domains.Close()
 			require.NoError(t, rwTx.Commit())
-			require.NoError(t, agg.BuildFiles(db, txNum, unboundedFinalityCtx))
+			require.NoError(t, agg.BuildFiles(db, txNum, collateAll))
 			rwTx, err = db.BeginTemporalRw(ctx) //nolint:gocritic
 			require.NoError(t, err)
 			domains, err = execctx.NewSharedDomains(ctx, rwTx, log.New(), execctx.WithParaTrieDB(db))
@@ -572,7 +567,7 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 	require.NoError(t, domains.Flush(ctx, rwTx))
 	require.NoError(t, rwTx.Commit())
 	if txNum < filesBoundary {
-		require.NoError(t, agg.BuildFiles(db, txNum, unboundedFinalityCtx))
+		require.NoError(t, agg.BuildFiles(db, txNum, collateAll))
 	}
 
 	dirs := agg.Dirs()
@@ -581,6 +576,7 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 	tdb, err := temporal.New(db, agg, nil)
 	require.NoError(t, err)
 	defer tdb.Close()
+	history := commitmentHistory(t, tdb, txNum)
 
 	clearTx, err := tdb.BeginRw(ctx)
 	require.NoError(t, err)
@@ -607,7 +603,7 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 
 		logger, flushes := log.New(), &flushRecorder{}
 		logger.SetHandler(flushes)
-		root, err := state.RebuildCommitmentFilesWithHistory(ctx, tdb, roots, unboundedFinalityCtx, logger, false)
+		root, err := state.RebuildCommitmentFilesWithHistory(ctx, tdb, roots, collateAll, logger, false)
 		require.NoError(t, err)
 		require.Equal(t, roots[toBlock], common.Hash(root))
 		return flushes.direct
@@ -633,6 +629,7 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 		direct[0] = false
 	}
 	require.Equal(t, direct, rebuild(lastBlock), "steps with state files go straight to files, the rest and a resumed step through the DB")
+	require.Equal(t, history, commitmentHistory(t, tdb, txNum), "the rebuilt commitment history reads as the original")
 	if !v3 {
 		return
 	}
@@ -641,11 +638,105 @@ func testRebuildCommitmentWithHistory(t *testing.T, v3 bool, filedSteps uint64, 
 		if last >= filesEnd {
 			break
 		}
-		check, err := state.FoldCommitmentV3(ctx, agg, last+1)
+		checks, err := state.FoldCommitmentV3(ctx, agg, []uint64{last + 1}, nil)
 		require.NoError(t, err, "block %d", b)
-		require.Zero(t, check.Orphans, "block %d", b)
-		require.Equal(t, uint64(b), check.BlockNum)
-		require.Equal(t, roots[uint64(b)], common.Hash(check.Root), "block %d", b)
+		require.Equal(t, uint64(b), checks[0].BlockNum)
+		require.Equal(t, roots[uint64(b)], common.Hash(checks[0].Root), "block %d", b)
+	}
+}
+
+func TestDumpCommitmentStepClosesCollationOnBuildError(t *testing.T) {
+	schema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = schema })
+	statecfg.EnableHistoricalCommitment()
+	db, agg := testDbAndAggregatorv3(t, 16)
+	ctx := t.Context()
+
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, rwTx, []byte("key1"), []byte("value1"), 1, nil))
+
+	dirs := agg.Dirs()
+	require.NoError(t, dir.RemoveFile(dirs.SnapHistory), "no history file is open yet, so the empty dir can go and History.buildFiles cannot write .ef")
+	require.Error(t, state.DumpCommitmentStepForTest(ctx, agg, domains, 0))
+	leftovers, err := filepath.Glob(filepath.Join(dirs.Tmp, "*.idt"))
+	require.NoError(t, err)
+	require.Empty(t, leftovers, "the domain values compressor is closed when buildFiles fails")
+}
+
+func TestRebuildCommitmentShardSkipsEmptyKeyOfExhaustedIterator(t *testing.T) {
+	db, _ := testDbAndAggregatorv3(t, 16)
+	ctx := t.Context()
+
+	rwTx, err := db.BeginTemporalRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New())
+	require.NoError(t, err)
+	defer domains.Close()
+
+	const n = 3
+	var served byte
+	next := func() (bool, []byte, []byte) {
+		if served == n {
+			return false, nil, nil
+		}
+		served++
+		return true, bytes.Repeat([]byte{served}, length.Addr), nil
+	}
+	keys, err := state.RebuildCommitmentShardKeysForTest(ctx, domains, rwTx, next)
+	require.NoError(t, err)
+	require.Equal(t, uint64(n), keys, "the (false, nil) that ends the iterator is not a key")
+}
+
+func commitmentHistory(t *testing.T, db kv.TemporalRoDB, toTxNum uint64) map[string][]byte {
+	t.Helper()
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.HistoryRange(kv.CommitmentDomain, 0, int(toTxNum), order.Asc, -1)
+	require.NoError(t, err)
+	keys := map[string]struct{}{}
+	for it.HasNext() {
+		k, _, err := it.Next()
+		require.NoError(t, err)
+		if !commitment.IsCommitmentStateKey(k) {
+			keys[string(k)] = struct{}{}
+		}
+	}
+	it.Close()
+	require.NotEmpty(t, keys)
+	values := map[string][]byte{}
+	for k := range keys {
+		for ts := uint64(0); ts < toTxNum; ts += 3 {
+			v, _, err := tx.HistorySeek(kv.CommitmentDomain, []byte(k), ts)
+			require.NoError(t, err)
+			values[fmt.Sprintf("%x@%d", k, ts)] = bytes.Clone(v)
+		}
+	}
+	return values
+}
+
+func storageSlotsSharingFirstNibble(tb testing.TB) [][]byte {
+	tb.Helper()
+	byNibble := map[byte][][]byte{}
+	for i := uint64(1); ; i++ {
+		slot := make([]byte, length.Hash)
+		binary.BigEndian.PutUint64(slot[length.Hash-8:], i)
+		nibble := crypto.Keccak256(slot)[0] >> 4
+		byNibble[nibble] = append(byNibble[nibble], slot)
+		if len(byNibble[nibble]) < 2 {
+			continue
+		}
+		for other := range byte(16) {
+			if other != nibble && len(byNibble[other]) != 0 {
+				return [][]byte{byNibble[nibble][0], byNibble[nibble][1], byNibble[other][0]}
+			}
+		}
 	}
 }
 
@@ -713,26 +804,14 @@ func TestAggregatorV3_RestartOnDatadir(t *testing.T) {
 
 	t.Parallel()
 
-	t.Run("BPlus", func(t *testing.T) {
-		rc := runCfg{
-			aggStep:  50,
-			useBplus: true,
-		}
-		aggregatorV3_RestartOnDatadir(t, rc)
-	})
-	t.Run("B", func(t *testing.T) {
-		rc := runCfg{
-			aggStep: 50,
-		}
-		aggregatorV3_RestartOnDatadir(t, rc)
-	})
+	rc := runCfg{
+		aggStep: 50,
+	}
+	aggregatorV3_RestartOnDatadir(t, rc)
 }
 
 type runCfg struct {
-	aggStep      uint64
-	useBplus     bool
-	compressVals bool
-	largeVals    bool
+	aggStep uint64
 }
 
 // here we create a bunch of updates for further aggregation.
@@ -804,7 +883,7 @@ func aggregatorV3_RestartOnDatadir(t *testing.T, rc runCfg) {
 	err = tx.Commit()
 	require.NoError(t, err)
 
-	err = agg.BuildFiles(db, txs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, txs, collateAll)
 	require.NoError(t, err)
 
 	agg.Close()
@@ -1022,7 +1101,7 @@ func TestGenerateCommitmentRebuildData(t *testing.T) {
 
 	// Build files
 	t.Logf("Building files for %d txs...", totalTxs)
-	err = agg.BuildFiles(db, totalTxs, unboundedFinalityCtx)
+	err = agg.BuildFiles(db, totalTxs, collateAll)
 	require.NoError(t, err)
 
 	// Validate
@@ -1185,7 +1264,7 @@ func TestAggregatorV3_SharedDomains(t *testing.T) {
 }
 
 func TestMergeCommitmentV3RecordsWithReferencesEnabled(t *testing.T) {
-	useCommitmentSchema(t, true)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	_, agg := testDbAggregatorWithFiles(t, &testAggConfig{stepSize: 10})
 	require.NoError(t, agg.MergeLoop(t.Context()))
 }

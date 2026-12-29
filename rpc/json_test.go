@@ -263,7 +263,7 @@ func TestParseMessage(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, batch, err := parseMessage(json.RawMessage(tt.input))
+			got, batch, err := parseMessage(json.RawMessage(tt.input), 0)
 			require.NoError(t, err)
 			require.Equal(t, tt.batch, batch)
 			require.Len(t, got, len(tt.want))
@@ -330,10 +330,11 @@ func TestParsePositionalArgumentsScan(t *testing.T) {
 	t.Parallel()
 
 	var (
-		tInt  = reflect.TypeFor[int]()
-		tPtr  = reflect.TypeFor[*int]()
-		tStr  = reflect.TypeFor[string]()
-		tSelf = reflect.TypeFor[selfDecoding]()
+		tInt     = reflect.TypeFor[int]()
+		tPtr     = reflect.TypeFor[*int]()
+		tStr     = reflect.TypeFor[string]()
+		tSelf    = reflect.TypeFor[selfDecoding]()
+		tSelfPtr = reflect.TypeFor[*selfDecoding]()
 	)
 	tests := []struct {
 		name    string
@@ -348,6 +349,9 @@ func TestParsePositionalArgumentsScan(t *testing.T) {
 		{"missing optional", `[1]`, []reflect.Type{tInt, tPtr}, []any{1, (*int)(nil)}, ""},
 		{"string with structural bytes", `["},{"]`, []reflect.Type{tStr}, []any{"},{"}, ""},
 		{"self-decoding argument", `["abc"]`, []reflect.Type{tSelf}, []any{selfDecoding{Text: "abc"}}, ""},
+		{"optional self-decoding argument", `["abc"]`, []reflect.Type{tSelfPtr}, []any{&selfDecoding{Text: "abc"}}, ""},
+		{"null optional self-decoding argument", `[null]`, []reflect.Type{tSelfPtr}, []any{(*selfDecoding)(nil)}, ""},
+		{"bad optional self-decoding argument", `[1]`, []reflect.Type{tSelfPtr}, nil, "invalid argument 0: selfDecoding: not a string"},
 		{"empty params", ``, nil, nil, ""},
 		{"null params", `null`, nil, nil, ""},
 		{"too many arguments", `[1,2]`, []reflect.Type{tInt}, nil, "too many arguments"},
@@ -391,7 +395,7 @@ func FuzzJSONScanFields(f *testing.F) {
 			return // not an object
 		}
 		got := make(map[string]json.RawMessage)
-		forEachJSONField(data, func(key, value []byte) {
+		ForEachJSONField(data, func(key, value []byte) {
 			// The scan hands back the key still escaped, so unescape it the same
 			// way the map decode did before comparing.
 			var k string
@@ -423,9 +427,9 @@ func TestJSONScanMalformedTerminates(t *testing.T) {
 				t.Fatalf("no progress on %q", input)
 			}
 		}
-		forEachJSONElement([]byte(input), func([]byte) bool { count(); return true })
+		ForEachJSONElement([]byte(input), func([]byte) bool { count(); return true })
 		calls = 0
-		forEachJSONField([]byte(input), func(_, _ []byte) { count() })
+		ForEachJSONField([]byte(input), func(_, _ []byte) { count() })
 	}
 }
 
@@ -444,7 +448,7 @@ func FuzzJSONScanElements(f *testing.F) {
 			return // not an array
 		}
 		var got []json.RawMessage
-		forEachJSONElement(data, func(value []byte) bool {
+		ForEachJSONElement(data, func(value []byte) bool {
 			got = append(got, value)
 			return true
 		})
@@ -848,4 +852,17 @@ func BenchmarkValidJSON(b *testing.B) {
 			})
 		})
 	}
+}
+
+// The frame of an invalid message is read once more to report the error, so it goes back only after that.
+func TestInvalidMessageFrameReleasedAfterTheErrorIsFound(t *testing.T) {
+	frame := []byte(`{"id":1,`)
+	var releases int
+	codec := newFuncCodec(nil, nil, nil, func() ([]byte, func(), error) {
+		return frame, func() { releases++; copy(frame, `{}      `) }, nil
+	})
+	_, err := codec.readMessage()
+	var syntaxErr *json.SyntaxError
+	require.ErrorAs(t, err, &syntaxErr)
+	require.Equal(t, 1, releases)
 }

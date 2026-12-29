@@ -19,10 +19,10 @@ package stagedsync
 import (
 	"bytes"
 	"context"
-	"fmt"
-	"runtime/debug"
-	"sort"
+	"encoding/binary"
+	"runtime"
 	"testing"
+	"time"
 
 	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
@@ -32,158 +32,108 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 )
 
-func TestBranchPrefetchRejectsChangedRecordBytes(t *testing.T) {
-	p := newPrefetchRecords()
-	key := []byte{0x08}
-	data := []byte{0x01, 0x02}
-	rk := prefetchRecordKey(kv.CommitmentDomain, key)
-	p.shard(rk).records[rk] = prefetchedRecord{
-		data: bytes.Clone(data),
-		refs: &commitment.LeafRefs{Mask: 1, Refs: make([][32]byte, 1)},
-	}
-	changed := bytes.Clone(data)
-	changed[0]++
-	require.Nil(t, p.leafRefs(key, changed))
-}
-
 func TestBranchPrefetchBudgetChargesCompleteLeafRefs(t *testing.T) {
-	p := newTestBranchPrefetcher()
+	ctx := &calcPBinTrieContext{MapBranchStore: commitmenttest.NewMapBranchStore()}
 	ops := make([]pbt.Op, 16)
-	for slot := range ops {
-		ops[slot] = pbt.Op{Key: branchPrefetchCodeKey(byte(slot<<4), 0, byte(slot+1)), Value: branchPrefetchValue(byte(slot + 1))}
+	for i := range ops {
+		position := [32]byte{byte(i << 4)}
+		ops[i].Key = eip8297.TreeKey(eip8297.CodeZone, position[:], 1)
+		ops[i].Value[31] = byte(i + 1)
 	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	ctx := newBranchPrefetchTrieContext()
 	_, err := pbt.NewTrie(ctx).Process(ops)
 	require.NoError(t, err)
-	var key []byte
-	var data []byte
-	var refs *commitment.LeafRefs
-	for rawKey, rawData := range ctx.Records {
-		candidate := pbt.ComputeLeafRefs([]byte(rawKey), rawData)
-		if candidate != nil && len(candidate.PBinInternal) != 0 {
-			key, data, refs = []byte(rawKey), rawData, candidate
-			break
-		}
-	}
-	require.NotEmpty(t, key)
-	require.NotNil(t, refs)
-	p.putDomain(kv.CommitmentDomain, key, data, 1)
-	want := int64(len(prefetchRecordKey(kv.CommitmentDomain, key)) + len(data) + 32*len(refs.Refs))
-	for _, prefix := range refs.Prefixes {
-		want += int64(len(prefix))
-	}
-	for i := range refs.PBinInternal {
-		ref := &refs.PBinInternal[i]
-		want += int64(2 + 2 + 2 + 32 + 32 + 32 + len(ref.Prefix))
-	}
-	require.Equal(t, want, p.bytes.Load())
-}
-
-func TestBranchPrefetchFoldRejectsStaleRecordRefs(t *testing.T) {
-	ops := make([]pbt.Op, 32)
-	for slot := range 16 {
-		ops[2*slot] = pbt.Op{Key: branchPrefetchCodeKey(byte(slot<<4), 0, 1), Value: branchPrefetchValue(1)}
-		ops[2*slot+1] = pbt.Op{Key: branchPrefetchCodeKey(byte(slot<<4), 0, 2), Value: branchPrefetchValue(2)}
-	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	plain := newBranchPrefetchTrieContext()
-	cached := newBranchPrefetchTrieContext()
-	plainTrie := pbt.NewTrie(plain)
-	cachedTrie := pbt.NewTrie(cached)
-	_, err := plainTrie.Process(ops)
-	require.NoError(t, err)
-	cached.Records = cloneBranchPrefetchRecords(plain.Records)
-	p := newTestBranchPrefetcher()
-	for key, data := range cached.Records {
-		p.putDomain(kv.CommitmentDomain, []byte(key), data, 1)
-	}
-	cached.prefetcher = p
-	insert := pbt.Op{Key: branchPrefetchCodeKey(1, 0, 3), Value: branchPrefetchValue(3)}
-	update := pbt.Op{Key: branchPrefetchCodeKey(0xf0, 0, 1), Value: branchPrefetchValue(9)}
-	_, err = plainTrie.Process([]pbt.Op{insert})
-	require.NoError(t, err)
-	_, err = cachedTrie.Process([]pbt.Op{insert})
-	require.NoError(t, err)
-	plainRoot, err := plainTrie.Process([]pbt.Op{update})
-	require.NoError(t, err)
-	cachedRoot, err := cachedTrie.Process([]pbt.Op{update})
-	require.NoError(t, err)
-	require.Equal(t, plainRoot, cachedRoot)
-	require.Equal(t, plain.Records, cached.Records)
-}
-
-func newTestBranchPrefetcher() *branchPrefetcher {
 	p := newPrefetchRecords()
-	p.bin = map[kv.Domain]bool{kv.CommitmentDomain: true}
-	return p
-}
-
-type branchPrefetchTrieContext struct {
-	commitmenttest.MapBranchStore
-	prefetcher *branchPrefetcher
-}
-
-func newBranchPrefetchTrieContext() *branchPrefetchTrieContext {
-	return &branchPrefetchTrieContext{MapBranchStore: commitmenttest.NewMapBranchStore()}
-}
-
-func (c *branchPrefetchTrieContext) Account([]byte) (*commitment.Update, error) {
-	return nil, fmt.Errorf("unexpected account read")
-}
-
-func (c *branchPrefetchTrieContext) Storage([]byte) (*commitment.Update, error) {
-	return nil, fmt.Errorf("unexpected storage read")
-}
-
-func (c *branchPrefetchTrieContext) LeafRefs(key, data []byte) *commitment.LeafRefs {
-	if c.prefetcher == nil {
-		return nil
+	for k, data := range ctx.Records {
+		refs := pbt.ComputeLeafRefs([]byte(k), data)
+		if refs == nil || len(refs.PBinInternal) == 0 {
+			continue
+		}
+		p.put([]byte(k), data, 1, nil)
+		want := len(k) + len(data) + 32*len(refs.Refs)
+		for _, prefix := range refs.Prefixes {
+			want += len(prefix)
+		}
+		for i := range refs.PBinInternal {
+			want += 3*2 + 3*32 + len(refs.PBinInternal[i].Prefix)
+		}
+		require.Equal(t, int64(want), p.bytes.Load())
+		return
 	}
-	return c.prefetcher.leafRefsDomain(kv.CommitmentDomain, key, data)
+	t.Fatal("no internal references in binary records")
 }
 
-func cloneBranchPrefetchRecords(records map[string][]byte) map[string][]byte {
-	clone := make(map[string][]byte, len(records))
-	for key, data := range records {
-		clone[key] = bytes.Clone(data)
+func TestDualPrefetchSharesBudget(t *testing.T) {
+	db, _, doms := dualCalculatorTest(t)
+	cc, _ := newAheadCalculator(t, doms, db, ^uint64(0))
+	p := cc.branchPrefetch
+	p.bin.bytes.Store(branchPrefetchMaxBytes)
+	p.put([]byte("overflow"), []byte("dropped"), 0, &pathLeafRefs{})
+	_, _, ok := p.get([]byte("overflow"))
+	require.False(t, ok)
+}
+
+func TestBinaryPrefetchVisitsFullKeys(t *testing.T) {
+	defer func(prev bool) { dbg.IgnoreBAL = prev }(dbg.IgnoreBAL)
+	dbg.IgnoreBAL = false
+	address, slot, code := common.Address{1}, common.Hash{31: 80}, []byte{1}
+	p := &branchPrefetcher{work: make(chan prefetchItem, 8)}
+	cc := &commitmentCalculator{
+		binOnly: true, binFeed: new(commitment.PBinFeed), branchPrefetch: p,
+		signalCtx: t.Context(), pending: map[uint64]*pendingBlock{},
+		hasFirstBlock: true, firstBlockNum: 4,
 	}
-	return clone
-}
-
-func branchPrefetchCodeKey(first, second, seed byte) []byte {
-	key := make([]byte, eip8297.CodeKeyLength)
-	key[0] = eip8297.CodeZone
-	key[1] = first
-	key[2] = second
-	key[len(key)-1] = seed
-	return key
-}
-
-func branchPrefetchValue(seed byte) [eip8297.ValueLength]byte {
-	var value [eip8297.ValueLength]byte
-	value[len(value)-1] = seed
-	return value
+	cc.handleBlockRequest(t.Context(), &blockRequest{blockNum: 5, bal: types.BlockAccessList{{
+		Address:        address,
+		CodeChanges:    []*types.CodeChange{{Bytecode: code}},
+		StorageChanges: []types.SlotChanges{{Slot: accounts.InternKey(slot), Changes: []*types.StorageChange{{Value: *uint256.NewInt(1)}}}},
+	}}})
+	var want, got [][]byte
+	for _, key := range [][]byte{
+		eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey),
+		eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey),
+		eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey),
+		eip8297.TreeKeyCodeChunk(keccak.Sum256(code), 0),
+		eip8297.TreeKeyStorage(address[:], slot[:]),
+	} {
+		path := eip8297.PathFromBits(key, int16(len(key)*8))
+		row, err := pbt.EncodeRowKey(&path)
+		require.NoError(t, err)
+		want = append(want, row)
+	}
+	for len(p.work) > 0 {
+		it := <-p.work
+		var last []byte
+		it.touch(nil, func(k []byte) []byte {
+			last = k
+			return nil
+		})
+		got = append(got, last)
+	}
+	require.ElementsMatch(t, want, got)
 }
 
 func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
 	_, tx, doms := setupStepTest(t)
 	p := newPrefetchRecords()
-	r := &asOfStateReader{sd: doms, roTx: tx, commitmentDomain: kv.CommitmentDomain, prefetched: p}
+	r := &asOfStateReader{sd: doms, roTx: tx, prefetched: p}
 
 	flushed, untouched, absent := []byte{0x40, 0x12, 0x02}, []byte{0x40, 0x34, 0x02}, []byte{0x40, 0x56, 0x02}
-	p.put(flushed, []byte("prefetched-flushed"), 3)
-	p.put(untouched, []byte("prefetched-untouched"), 3)
+	p.put(flushed, []byte("prefetched-flushed"), 3, &pathLeafRefs{})
+	p.put(untouched, []byte("prefetched-untouched"), 3, &pathLeafRefs{})
 	require.NoError(t, doms.DomainPut(kv.CommitmentDomain, tx, flushed, []byte("mem-flushed"), 5, nil))
 
 	got, _, err := r.Read(kv.CommitmentDomain, flushed, 16)
@@ -199,44 +149,59 @@ func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, got)
 
-	require.Equal(t, uint64(1), p.hits.Load(), "only the untouched key is served from the map")
-	require.Equal(t, uint64(1), p.misses.Load(), "only the absent key falls through the map")
+	outside := []byte{0x40, 0x78, 0x02}
+	var unwound [kv.DomainLen][]kv.DomainEntryDiff
+	unwound[kv.CommitmentDomain] = []kv.DomainEntryDiff{{Key: string(outside) + string(binary.BigEndian.AppendUint64(nil, ^uint64(2)))}}
+	doms.Unwind(32, &unwound)
+	p.put(outside, []byte("prefetched-past-unwind"), 3, &pathLeafRefs{})
+	_, maxStep, inMem := doms.GetLatestFromMemory(kv.CommitmentDomain, outside)
+	require.False(t, inMem)
+	require.NotEqual(t, kv.NoStepBound, maxStep)
+	got, _, err = r.Read(kv.CommitmentDomain, outside, 16)
+	require.NoError(t, err)
+	require.Empty(t, got)
 }
 
-func TestBranchPrefetcherCountsDroppedAndDrained(t *testing.T) {
+func TestBranchPrefetcherStopsAtByteCap(t *testing.T) {
+	p := newPrefetchRecords()
+	p.put([]byte("kept"), []byte("value"), 0, &pathLeafRefs{})
+	p.bytes.Store(branchPrefetchMaxBytes)
+	p.put([]byte("overflow"), []byte("dropped"), 0, &pathLeafRefs{})
+	_, _, ok := p.get([]byte("overflow"))
+	require.False(t, ok)
+	value, _, ok := p.get([]byte("kept"))
+	require.True(t, ok)
+	require.Equal(t, []byte("value"), value)
+}
+
+func TestBranchPrefetcherLeafRefsOnlyForTheStoredRecord(t *testing.T) {
+	p := newPrefetchRecords()
+	key, data, refs := []byte{0x42, 0x00}, []byte{1, 2, 3}, &commitment.LeafRefs{Mask: 1}
+	p.shard(key).records[string(key)] = prefetchedRecord{data: data, refs: refs}
+	require.Same(t, refs, p.leafRefs(key, data))
+	require.Nil(t, p.leafRefs(key, bytes.Clone(data)))
+}
+
+func TestBranchPrefetcherCountsDropped(t *testing.T) {
 	p := &branchPrefetcher{work: make(chan prefetchItem, 1)}
-	p.add(prefetchItem{account: common.Hash{1}})
-	p.add(prefetchItem{account: common.Hash{2}})
+	p.add(prefetchKey(make([]byte, 32), nil))
+	p.add(prefetchKey(make([]byte, 32), nil))
 	require.Equal(t, uint64(1), p.dropped.Load(), "an item that finds the queue full is dropped")
-	p.pause()
-	p.resume()
-	require.Equal(t, uint64(1), p.drained.Load(), "an item still queued when compute starts is drained")
-}
-
-func TestBranchPrefetcherChunkStopsOnPause(t *testing.T) {
-	p := &branchPrefetcher{work: make(chan prefetchItem, 2*branchPrefetchPerTx)}
-	for i := range 2 * branchPrefetchPerTx {
-		p.add(prefetchItem{account: common.Hash{byte(i), byte(i >> 8)}})
-	}
-	touch := func(prefetchItem) {}
-	require.Equal(t, branchPrefetchPerTx, p.walkChunk(<-p.work, touch), "an unpaused worker walks a full chunk")
-	p.pausing.Store(true)
-	require.Equal(t, 1, p.walkChunk(<-p.work, touch), "a pending pause stops the chunk after the item in hand")
-	require.Len(t, p.work, branchPrefetchPerTx-1)
 }
 
 func TestParentRecordsOnlyForOneVerifiedChildOfTheReadHead(t *testing.T) {
+	t.Cleanup(func() { commitmentdb.PublishParentRecords(nil) })
 	p := newPrefetchRecords()
-	p.put([]byte{0x12}, []byte("parent-record"), 4)
+	p.put([]byte{0x12}, []byte("parent-record"), 4, &pathLeafRefs{})
 	head := common.Hash{9}
 	child := commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: head}
 	calc := func() *commitmentCalculator {
-		return &commitmentCalculator{state: &calcState{branchPrefetch: p}, readAtNum: 9, readAtHash: head}
+		return &commitmentCalculator{branchPrefetch: p, readAtNum: 9, readAtHash: head}
 	}
 
 	cc := calc()
 	require.Nil(t, cc.parentRecords(), "nothing verified")
-	cc.noteVerified(child, nil)
+	cc.noteVerified(child)
 	r := cc.parentRecords()
 	require.NotNil(t, r)
 	require.Equal(t, child.blockHash, r.BlockHash)
@@ -246,96 +211,49 @@ func TestParentRecordsOnlyForOneVerifiedChildOfTheReadHead(t *testing.T) {
 	require.Equal(t, kv.Step(4), step)
 
 	cc = calc()
-	cc.noteVerified(commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: common.Hash{8}}, nil)
+	cc.noteVerified(commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: common.Hash{8}})
 	require.Nil(t, cc.parentRecords(), "a block whose parent is not the head the records were read at")
 
 	cc = calc()
-	cc.noteVerified(child, nil)
-	cc.noteVerified(commitTarget{blockNum: 11, blockHash: common.Hash{11}, parentHash: child.blockHash}, nil)
+	cc.noteVerified(child)
+	cc.noteVerified(commitTarget{blockNum: 11, blockHash: common.Hash{11}, parentHash: child.blockHash})
 	require.Nil(t, cc.parentRecords(), "a calculator that verified two blocks")
+
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	previous := commitmentdb.ParentReadsWanted()
+	commitmentdb.WantParentReads(true)
+	t.Cleanup(func() { commitmentdb.WantParentReads(previous) })
+	ctx := t.Context()
+	db, _, doms := setupStepTest(t)
+	out := make(chan commitmentResult, 1)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	require.NoError(t, err)
+	defer cc.Stop()
+	cc.readAtNum, cc.readAtHash = 9, head
+	child.stateRoot = common.Hash{0xde, 0xad}
+	doms.SavePastChangesetAccumulator(child.blockHash, child.blockNum, &changeset.StateChangeSet{})
+	cc.compute(ctx, child, computeMode{checkRoot: true})
+	require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+	require.Nil(t, cc.parentRecords(), "a wrong root is never verified")
 }
 
-type carryDB struct{ kv.TemporalRoDB }
-
-func TestBranchCarryAdoptsVerifiedDeltasOnlyAtItsHead(t *testing.T) {
-	t.Cleanup(dropBranchCarry)
-	db := &carryDB{}
+func TestStopDoesNotPublishParentRecordsWhenNotWanted(t *testing.T) {
+	previous := commitmentdb.ParentReadsWanted()
+	commitmentdb.WantParentReads(false)
+	t.Cleanup(func() { commitmentdb.WantParentReads(previous) })
 	p := newPrefetchRecords()
-	p.block = 10
-	p.put([]byte{0x01}, []byte("kept"), 3)
-	p.put([]byte{0x02}, []byte("old"), 3)
-	head := commitTarget{blockNum: 10, blockHash: common.Hash{10}}
-	deltas := [][]commitment.BranchDelta{{{Key: []byte{0x02}, Data: []byte("new")}, {Key: []byte{0x03}, Data: []byte("born")}}}
-
-	storeBranchCarry(db, p, head, deltas, 5)
-	require.Nil(t, takeBranchCarry(db, 10, common.Hash{9}), "another block at the carry's height")
-	require.Nil(t, takeBranchCarry(db, 10, common.Hash{10}), "a mismatch drops the carry")
-
-	storeBranchCarry(db, p, head, deltas, 5)
-	require.Nil(t, takeBranchCarry(&carryDB{}, 10, common.Hash{10}), "another database")
-
-	storeBranchCarry(db, p, head, deltas, 5)
-	got := takeBranchCarry(db, 10, common.Hash{10})
-	require.Same(t, p, got)
-	want := map[byte]string{0x01: "kept", 0x02: "new", 0x03: "born"}
-	for _, stage := range []string{"attached", "merged"} {
-		for key, w := range want {
-			data, _, ok := got.get([]byte{key})
-			require.True(t, ok, stage)
-			require.Equal(t, w, string(data), stage)
-		}
-		_, step, _ := got.get([]byte{0x02})
-		require.Equal(t, kv.Step(5), step, stage)
-		got.mergeOverlay()
+	p.work = make(chan prefetchItem, 1)
+	cc := &commitmentCalculator{
+		branchPrefetch: p,
+		done:           make(chan struct{}),
+		readAtNum:      9,
+		readAtHash:     common.Hash{9},
+		logger:         log.New(),
+		handoff:        &commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: common.Hash{9}},
 	}
-	require.Nil(t, got.overlay.Load())
-	require.Nil(t, takeBranchCarry(db, 10, common.Hash{10}), "a carry is taken once")
-}
 
-func TestBranchCarryEvictsRecordsOlderThanTheWindow(t *testing.T) {
-	p := newPrefetchRecords()
-	p.block = 1
-	p.put([]byte{0x01}, []byte("stale"), 0)
-	p.put([]byte{0x03}, []byte("refreshed"), 0)
-	p.block = 40
-	p.put([]byte{0x02}, []byte("recent"), 0)
-	p.put([]byte{0x03}, []byte("refreshed"), 0)
-	before := p.bytes.Load()
-
-	ov := map[string]prefetchedRecord{}
-	p.overlay.Store(&ov)
-	p.overlayBlock = 1 + branchCarryBlocks
-	p.mergeOverlay()
-
-	_, _, ok := p.get([]byte{0x01})
-	require.False(t, ok, "a record last filled more than the window ago is evicted")
-	for _, key := range []byte{0x02, 0x03} {
-		_, _, ok := p.get([]byte{key})
-		require.True(t, ok)
-	}
-	require.Equal(t, before-int64(len(prefetchRecordKey(kv.CommitmentDomain, []byte{0x01}))+len("stale")), p.bytes.Load())
-}
-
-func TestParentRecordsStopServingOnceTheCarryMovesOn(t *testing.T) {
-	p := newPrefetchRecords()
-	key := []byte{0x12}
-	p.put(key, []byte("parent"), 1)
-	head := common.Hash{9}
-	cc := &commitmentCalculator{state: &calcState{branchPrefetch: p}, readAtNum: 9, readAtHash: head}
-	cc.noteVerified(commitTarget{blockNum: 10, blockHash: common.Hash{10}, parentHash: head}, nil)
-	r := cc.parentRecords()
-	data, _, ok := r.Get(key)
-	require.True(t, ok)
-	require.Equal(t, []byte("parent"), data)
-
-	ov := overlayOf([][]commitment.BranchDelta{{{Key: key, Data: []byte("child")}}}, 10, 2)
-	p.overlay.Store(&ov)
-	data, _, ok = r.Get(key)
-	require.True(t, ok)
-	require.Equal(t, []byte("parent"), data, "an attached overlay does not reach block 10's witness")
-	p.mergeOverlay()
-	_, _, ok = r.Get(key)
-	require.False(t, ok, "records handed to block 10's witness stop serving once the carry holds block 10's own writes")
+	cc.Stop()
+	require.Nil(t, commitmentdb.ParentRecordsFor(10, common.Hash{10}, common.Hash{9}))
 }
 
 func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
@@ -344,12 +262,14 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 
 	p := &branchPrefetcher{work: make(chan prefetchItem, 16)}
 	cc := &commitmentCalculator{
-		state:         &calcState{branchPrefetch: p},
-		pending:       map[uint64]*pendingBlock{},
-		computedAhead: map[uint64]bool{},
-		balRoots:      map[uint64][]byte{},
-		hasFirstBlock: true,
-		firstBlockNum: 100,
+		branchPrefetch: p,
+		balBlock:       true,
+		signalCtx:      context.Background(),
+		pending:        map[uint64]*pendingBlock{},
+		computedAhead:  map[uint64]bool{},
+		balRoots:       map[uint64][]byte{},
+		hasFirstBlock:  true,
+		firstBlockNum:  100,
 	}
 	balanceOnly, storageOnly, readOnly := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}
 	slotA, slotB := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2})
@@ -364,74 +284,26 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 
 	hash := keccak.Sum256
 	sa, sb := slotA.Value(), slotB.Value()
+	balance, storage := hash(balanceOnly[:]), hash(storageOnly[:])
+	a, b := hash(sa[:]), hash(sb[:])
 	want := []prefetchItem{
-		{account: hash(balanceOnly[:]), address: balanceOnly},
-		{account: hash(storageOnly[:]), address: storageOnly},
-		{account: hash(storageOnly[:]), slot: hash(sa[:]), address: storageOnly, plainSlot: sa, storage: true},
-		{account: hash(storageOnly[:]), slot: hash(sb[:]), address: storageOnly, plainSlot: sb, storage: true},
+		prefetchKey(balance[:], nil),
+		prefetchKey(storage[:], nil),
+		prefetchKey(storage[:], a[:]),
+		prefetchKey(storage[:], b[:]),
 	}
 	var got []prefetchItem
 	for len(p.work) > 0 {
 		got = append(got, <-p.work)
 	}
-	require.ElementsMatch(t, want, got, "BAL writes queue their account and slot walks; storage-only accounts get the account walk, read-only accounts get nothing")
-}
-
-func TestHandleBlockRequestQueuesBinaryBALKeys(t *testing.T) {
-	previousIgnoreBAL := dbg.IgnoreBAL
-	t.Cleanup(func() { dbg.IgnoreBAL = previousIgnoreBAL })
-	dbg.IgnoreBAL = false
-
-	_, tx, _ := setupStepTest(t)
-	p := newPrefetchRecords()
-	p.work = make(chan prefetchItem, 16)
-	p.bin = map[kv.Domain]bool{kv.CommitmentDomain: true}
-	cc := &commitmentCalculator{
-		state:         &calcState{branchPrefetch: p},
-		pending:       map[uint64]*pendingBlock{},
-		computedAhead: map[uint64]bool{},
-		balRoots:      map[uint64][]byte{},
-		hasFirstBlock: true,
-		firstBlockNum: 100,
-	}
-	address := common.Address{0x46}
-	slot := accounts.InternKey(common.Hash{0x80})
-	code := bytes.Repeat([]byte{0x60}, eip8297.ChunkDataLen+1)
-	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: types.BlockAccessList{{
-		Address: address,
-		StorageChanges: []types.SlotChanges{{
-			Slot:    slot,
-			Changes: []*types.StorageChange{{Index: 0, Value: *uint256.NewInt(1)}},
-		}},
-		CodeChanges: []*types.CodeChange{{Index: 0, Bytecode: code}},
-	}}})
-
-	for len(p.work) > 0 {
-		p.touch(tx, <-p.work)
-	}
-
-	plainSlot := slot.Value()
-	storageKey := eip8297.TreeKeyStorage(address[:], plainSlot[:])
-	storagePath := eip8297.PathFromBits(storageKey, 268)
-	storageRowKey, err := pbt.EncodeRowKey(&storagePath)
-	require.NoError(t, err)
-	_, _, ok := p.getDomain(kv.CommitmentDomain, storageRowKey)
-	require.True(t, ok, "BAL storage write must prefetch its binary storage row")
-
-	codeHash := keccak.Sum256(code)
-	codeKey := eip8297.TreeKeyCodeChunk(common.BytesToHash(codeHash[:]), 0)
-	codePath := eip8297.PathFromBits(codeKey, 268)
-	codeRowKey, err := pbt.EncodeRowKey(&codePath)
-	require.NoError(t, err)
-	_, _, ok = p.getDomain(kv.CommitmentDomain, codeRowKey)
-	require.True(t, ok, "BAL code change must prefetch code chunk zero")
+	require.ElementsMatch(t, want, got, "BAL writes queue their account and slot walks at the request, whatever block came before; storage-only accounts get the account walk, read-only accounts get nothing")
 }
 
 func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
-	defer func(v bool) { statecfg.ExperimentalCommitmentV3 = v }(statecfg.ExperimentalCommitmentV3)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	defer func(v bool) { dbg.BALDrivenCommitment = v }(dbg.BALDrivenCommitment)
 	defer func(v bool) { dbg.IgnoreBAL = v }(dbg.IgnoreBAL)
-	statecfg.ExperimentalCommitmentV3, dbg.BALDrivenCommitment, dbg.IgnoreBAL = true, true, false
+	dbg.BALDrivenCommitment, dbg.IgnoreBAL = true, false
 
 	ctx := context.Background()
 	logger := log.New()
@@ -439,16 +311,17 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
 	require.NoError(t, err)
 	defer cc.Stop()
-	p := cc.state.branchPrefetch
+	p := cc.branchPrefetch
 	require.NotNil(t, p)
 	cc.hasFirstBlock, cc.firstBlockNum = true, 1
 
 	addr := common.Address{19: 1}
 	acc := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
+	p.put([]byte{0x40, 0x00}, []byte{0x0f}, 0, &pathLeafRefs{})
 	cc.handleBlockRequest(ctx, &blockRequest{
 		blockNum:   1,
 		firstTxNum: 1,
@@ -461,44 +334,150 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 		}},
 	})
 
-	require.NotZero(t, p.hits.Load()+p.misses.Load(), "compute-ahead must read commitment records through the prefetch map")
+	require.Len(t, out, 1)
+	require.ErrorIs(t, (<-out).err, v3.ErrRecordFormat, "compute-ahead must read commitment records through the prefetch map")
 }
 
-func TestBranchPrefetchUsesBinaryTreeKeys(t *testing.T) {
-	_, tx, _ := setupStepTest(t)
+func TestBranchPrefetcherKeepsTheFirstRecordOfAKey(t *testing.T) {
 	p := newPrefetchRecords()
-	p.bin = map[kv.Domain]bool{kv.CommitmentDomain: true}
-	address := [20]byte{0x46}
-	slot := [32]byte{0x80}
-	p.touch(tx, prefetchItem{address: address, plainSlot: slot, storage: true})
-
-	treeKey := eip8297.TreeKeyStorage(address[:], slot[:])
-	path := eip8297.PathFromBits(treeKey, 268)
-	rowKey, err := pbt.EncodeRowKey(&path)
-	require.NoError(t, err)
-	_, _, ok := p.getDomain(kv.CommitmentDomain, rowKey)
+	key := []byte{0x42, 0x00}
+	first := p.put(key, []byte{1, 2, 3}, 4, &pathLeafRefs{})
+	size := p.bytes.Load()
+	second := p.put(key, []byte{1, 2, 3}, 4, &pathLeafRefs{})
+	require.Same(t, &first[0], &second[0], "a second read of a key must not replace the record a fold may already hold")
+	got, _, ok := p.get(key)
 	require.True(t, ok)
+	require.Same(t, &first[0], &got[0])
+	require.Equal(t, size, p.bytes.Load())
 }
 
-func TestRaiseGCPercentRestores(t *testing.T) {
-	prev := debug.SetGCPercent(150)
-	defer debug.SetGCPercent(prev)
-	restore := raiseGCPercent()
-	require.Equal(t, computeGCPercent, debug.SetGCPercent(computeGCPercent))
-	restore()
-	require.Equal(t, 150, debug.SetGCPercent(150))
-
-	debug.SetGCPercent(-1)
-	raiseGCPercent()()
-	require.Equal(t, -1, debug.SetGCPercent(-1))
+// storageLeafRecord is a depth-1 storage record with two long leaves of value v.
+func storageLeafRecord(v byte) []byte {
+	suffix := v3.PackPath(bytes.Repeat([]byte{1}, 62), nil)
+	value := bytes.Repeat([]byte{v}, 32)
+	return commitmenttest.Record(&commitmenttest.RecordSpec{
+		ChildMask: 0x000a, LeafMask: 0x000a,
+		Leaves: [16]commitmenttest.Leaf{1: {Suffix: suffix, Value: value}, 3: {Suffix: suffix, Value: value}},
+	})
 }
 
-func TestRaiseGCPercentOverlappingComputesRestore(t *testing.T) {
-	prev := debug.SetGCPercent(150)
-	defer debug.SetGCPercent(prev)
-	first, second := raiseGCPercent(), raiseGCPercent()
-	first()
-	require.Equal(t, computeGCPercent, debug.SetGCPercent(computeGCPercent), "a compute still running keeps the raised percent")
-	second()
-	require.Equal(t, 150, debug.SetGCPercent(150), "the last compute to finish restores the percent the first one saw")
+func TestBranchPrefetcherSetsLeafRefsAfterThePath(t *testing.T) {
+	keys := [][]byte{v3.StorageNodeKey([32]byte{1}, []byte{5}, nil), v3.StorageNodeKey([32]byte{1}, []byte{6}, nil)}
+	records := [][]byte{storageLeafRecord(7), storageLeafRecord(9)}
+	p := newPrefetchRecords()
+	var refs pathLeafRefs
+	stored := make([][]byte, 2)
+	for i := range keys {
+		stored[i] = p.put(keys[i], records[i], 0, &refs)
+		require.Nil(t, p.leafRefs(keys[i], stored[i]), "refs are set once the path is walked")
+	}
+	require.Equal(t, int64(len(keys[0])+len(records[0])+64)*2, p.bytes.Load(), "the queued hashes are charged at once")
+	p.put(keys[0], records[0], 0, &refs)
+	require.Len(t, refs.refs, 2, "a record another put stored first is not hashed again")
+	size := p.bytes.Load()
+	refs.set(p)
+	for i := range keys {
+		want, err := v3.ComputeLeafRefs(keys[i], records[i])
+		require.NoError(t, err)
+		require.Len(t, want.Refs, 2)
+		require.Equal(t, want, p.leafRefs(keys[i], stored[i]), "key %x", keys[i])
+	}
+	require.Equal(t, size, p.bytes.Load())
+	require.Empty(t, refs.refs)
+}
+
+func TestBranchPrefetcherCapCountsQueuedLeafRefs(t *testing.T) {
+	key, data := v3.StorageNodeKey([32]byte{1}, []byte{5}, nil), storageLeafRecord(7)
+	p := newPrefetchRecords()
+	var refs pathLeafRefs
+	p.bytes.Store(branchPrefetchMaxBytes - int64(len(key)+len(data)) - 1)
+	p.put(key, data, 0, &refs)
+	other := v3.StorageNodeKey([32]byte{2}, []byte{5}, nil)
+	p.put(other, data, 0, &refs)
+	_, _, ok := p.get(other)
+	require.False(t, ok, "the first record's two queued hashes take the cache over its cap")
+}
+
+// walkChunk sets the refs of each path before it walks the next one, and each record gets its own refs.
+func TestBranchPrefetcherSetsLeafRefsPerPath(t *testing.T) {
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 1)
+	root := commitmenttest.Record(&commitmenttest.RecordSpec{ChildMask: 0x000a}) // hash children at nibbles 1 and 3
+	var keys []string
+	stored := map[string][]byte{}
+	var refs pathLeafRefs
+	read := func(key []byte) []byte {
+		if data, _, ok := p.get(key); ok {
+			return data
+		}
+		data := root
+		if key[len(key)-1] != 0 {
+			if len(keys) == 1 {
+				require.NotNil(t, p.leafRefs([]byte(keys[0]), stored[keys[0]]), "the first path's refs are set before the second path starts")
+			}
+			data = storageLeafRecord(byte(7 + 2*len(keys)))
+			keys = append(keys, string(key))
+		}
+		data = p.put(key, data, 0, &refs)
+		stored[string(key)] = data
+		return data
+	}
+	account, a, b := common.Hash{1}, common.Hash{0x10}, common.Hash{0x30}
+	p.work <- prefetchKey(account[:], b[:])
+	p.walkChunk(prefetchKey(account[:], a[:]), read, nil, &refs)
+	require.Len(t, keys, 2)
+	var got []*commitment.LeafRefs
+	for _, k := range keys {
+		want, err := v3.ComputeLeafRefs([]byte(k), stored[k])
+		require.NoError(t, err)
+		require.Len(t, want.Refs, 2)
+		got = append(got, p.leafRefs([]byte(k), stored[k]))
+		require.Equal(t, want, got[len(got)-1], "key %x", k)
+	}
+	require.NotEqual(t, got[0].Refs, got[1].Refs)
+}
+
+func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
+	first := newBranchPrefetcher(context.Background(), nil)
+	queue := first.work
+	first.close()
+	second := newBranchPrefetcher(context.Background(), nil)
+	defer second.close()
+	require.True(t, queue == second.work, "a new prefetcher must take the queue of a closed one instead of allocating a new one")
+}
+
+type blockingPrefetchDB struct {
+	kv.TemporalRoDB
+	started chan struct{}
+	release chan struct{}
+}
+
+func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, error) {
+	db.started <- struct{}{}
+	<-db.release
+	return nil, context.Canceled
+}
+
+func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	select {
+	case <-spareQueue:
+	default:
+	}
+	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
+	p := newBranchPrefetcher(context.Background(), db)
+	for range 2 * v3.BranchPrefetchWorkers() {
+		p.add(prefetchKey(make([]byte, 32), nil))
+	}
+	for range v3.BranchPrefetchWorkers() {
+		<-db.started
+	}
+	closed := make(chan struct{})
+	go func() { p.close(); close(closed) }()
+	require.Never(t, func() bool { return len(spareQueue) > 0 }, 100*time.Millisecond, time.Millisecond,
+		"the queue must not reach the next prefetcher while a worker of the closed one can still read it")
+	close(db.release)
+	<-closed
+	queue := <-spareQueue
+	require.Zero(t, len(queue), "the handed-off queue must be drained")
 }

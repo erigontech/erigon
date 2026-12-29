@@ -24,6 +24,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestCopyIntoWithTotalActiveBalanceMatchesRescannedCopy(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	clparams.ApplyMinimalPreset(&cfg)
+	source := New(&cfg)
+	source.SetVersion(clparams.AltairVersion)
+
+	require.NoError(t, addValidator(source, activeValidatorWithIndex(0), 32_000_000_000))
+	require.NoError(t, source.InitBeaconState())
+
+	rescanned, err := source.Copy()
+	require.NoError(t, err)
+	rescannedTotal := rescanned.GetTotalActiveBalance()
+	seeded := New(&cfg)
+	require.NoError(t, source.CopyIntoWithTotalActiveBalance(seeded, rescannedTotal))
+	require.Equal(t, rescannedTotal, seeded.GetTotalActiveBalance())
+	require.Equal(t, rescanned.BaseRewardPerIncrement(), seeded.BaseRewardPerIncrement())
+
+	clamped := New(&cfg)
+	require.NoError(t, source.CopyIntoWithTotalActiveBalance(clamped, cfg.EffectiveBalanceIncrement-1))
+	require.Equal(t, cfg.EffectiveBalanceIncrement, clamped.GetTotalActiveBalance())
+}
+
 func TestGloasCopyIntoReusedSpareMatchesFreshDecode(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	clparams.ApplyMinimalPreset(&cfg)
@@ -47,7 +69,7 @@ func TestGloasCopyIntoReusedSpareMatchesFreshDecode(t *testing.T) {
 	require.Equal(t, sourceRoot, spareRoot)
 	require.Equal(t, freshRoot, spareRoot)
 
-	require.NoError(t, spare.AddValidator(activeValidatorWithIndex(2_000), 32_000_000_000))
+	require.NoError(t, addValidator(spare, activeValidatorWithIndex(2_000), 32_000_000_000))
 	spare.SetEpochParticipationForValidatorIndex(true, 0, 3)
 	mutatedSpareRoot, err := spare.HashSSZ()
 	require.NoError(t, err)
@@ -62,7 +84,7 @@ func gloasCopyTestState(t *testing.T, cfg *clparams.BeaconChainConfig, count int
 	beaconState := New(cfg)
 	beaconState.SetVersion(clparams.GloasVersion)
 	for index := range count {
-		require.NoError(t, beaconState.AddValidator(activeValidatorWithIndex(firstIndex+uint64(index)), 32_000_000_000))
+		require.NoError(t, addValidator(beaconState, activeValidatorWithIndex(firstIndex+uint64(index)), 32_000_000_000))
 	}
 	beaconState.SetInactivityScores(make([]uint64, count))
 	previousParticipation := solid.NewParticipationBitList(count, int(cfg.ValidatorRegistryLimit))

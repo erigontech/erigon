@@ -81,9 +81,12 @@ func (h *hasher) hashInternal(n Node, force bool, storeTo []byte, bufOffset int)
 		copy(storeTo, hn.hash)
 		return length.Hash, nil
 	}
-	if len(n.reference()) > 0 {
-		copy(storeTo, n.reference())
-		return len(n.reference()), nil
+	if ref := n.reference(); len(ref) > 0 {
+		if force && len(ref) < length.Hash {
+			return h.nodeRef(ref, true, storeTo)
+		}
+		copy(storeTo, ref)
+		return len(ref), nil
 	}
 	// Trie not processed yet or needs storage, walk the hasState
 	nodeRlp, err := h.hashChildren(n, bufOffset)

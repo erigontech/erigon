@@ -17,8 +17,9 @@
 package commitmentflags
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -28,7 +29,6 @@ func TestRestore(t *testing.T) {
 	previousBin := statecfg.ExperimentalBinCommitment
 	previousHexBin := statecfg.ExperimentalHexBinCommitment
 	previousV3 := statecfg.ExperimentalCommitmentV3
-	previousParallel := statecfg.ExperimentalParallelCommitment
 	previousHash := statecfg.BinCommitmentHash
 	previousSchema := statecfg.Schema
 	previousSuite := commitment.PBinHashSuiteName()
@@ -38,40 +38,22 @@ func TestRestore(t *testing.T) {
 		statecfg.ExperimentalBinCommitment = !previousBin
 		statecfg.ExperimentalHexBinCommitment = !previousHexBin
 		statecfg.ExperimentalCommitmentV3 = !previousV3
-		statecfg.ExperimentalParallelCommitment = !previousParallel
 		statecfg.BinCommitmentHash = previousHash + "changed"
 		statecfg.Schema = statecfg.SchemaGen{}
 		suite := "blake3"
 		if previousSuite == suite {
 			suite = "keccak"
 		}
-		if err := commitment.SetPBinHashSuite(suite); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, commitment.SetPBinHashSuite(suite))
 	})
 
-	if statecfg.ExperimentalBinCommitment != previousBin {
-		t.Fatalf("binary commitment flag was not restored")
-	}
-	if statecfg.ExperimentalHexBinCommitment != previousHexBin {
-		t.Fatalf("hex+bin commitment flag was not restored")
-	}
-	if statecfg.ExperimentalCommitmentV3 != previousV3 {
-		t.Fatalf("v3 commitment flag was not restored")
-	}
-	if statecfg.ExperimentalParallelCommitment != previousParallel {
-		t.Fatalf("parallel commitment flag was not restored")
-	}
-	if statecfg.BinCommitmentHash != previousHash {
-		t.Fatalf("binary commitment hash was not restored")
-	}
+	require.Equal(t, previousBin, statecfg.ExperimentalBinCommitment)
+	require.Equal(t, previousHexBin, statecfg.ExperimentalHexBinCommitment)
+	require.Equal(t, previousV3, statecfg.ExperimentalCommitmentV3)
+	require.Equal(t, previousHash, statecfg.BinCommitmentHash)
 	restoredSchema := statecfg.Schema
 	previousSchema.CommitmentDomain.KVWriteVersion = nil
 	restoredSchema.CommitmentDomain.KVWriteVersion = nil
-	if !reflect.DeepEqual(restoredSchema, previousSchema) {
-		t.Fatalf("commitment schema was not restored")
-	}
-	if commitment.PBinHashSuiteName() != previousSuite {
-		t.Fatalf("binary commitment hash suite was not restored")
-	}
+	require.Equal(t, previousSchema, restoredSchema)
+	require.Equal(t, previousSuite, commitment.PBinHashSuiteName())
 }

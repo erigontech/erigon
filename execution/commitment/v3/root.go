@@ -37,7 +37,7 @@ func insertRoot(n *node, path, value []byte) error {
 	if n.childMask == 0 {
 		n.path = nil
 		var packScratch [32]byte
-		n.setLeaf(int(path[0]), packPath(path[1:], packScratch[:0]), value)
+		n.setLeaf(int(path[0]), PackPath(path[1:], packScratch[:0]), value)
 		return nil
 	}
 	if len(n.path) != 0 {
@@ -49,14 +49,11 @@ func insertRoot(n *node, path, value []byte) error {
 			return insert(child, path, value)
 		}
 	}
-	if n.leafMask == n.childMask && bits.OnesCount16(n.childMask) == 1 {
-		return insertLeafRoot(n, path, value)
-	}
 	return insert(n, path, value)
 }
 
 func splitRootExtension(n *node, path, value []byte, common int) error {
-	if bits.OnesCount16(n.childMask) != 1 || n.leafMask != 0 {
+	if !n.isExtension() {
 		return ErrRootShape
 	}
 	nib := bits.TrailingZeros16(n.childMask)
@@ -87,33 +84,6 @@ func splitRootExtension(n *node, path, value []byte, common int) error {
 	return nil
 }
 
-func insertLeafRoot(n *node, path, value []byte) error {
-	oldNib := bits.TrailingZeros16(n.childMask)
-	oldSuffix, oldValue := n.leafAt(oldNib)
-	var pathScratch [64]byte
-	pathScratch[0] = byte(oldNib)
-	unpackPath(oldSuffix, 63, pathScratch[1:1:64])
-	oldPath := pathScratch[:]
-	var packScratch [32]byte
-	if bytes.Equal(oldPath, path) {
-		n.setLeaf(oldNib, packPath(path[1:], packScratch[:0]), value)
-		return nil
-	}
-	if oldNib != int(path[0]) {
-		n.setLeaf(int(path[0]), packPath(path[1:], packScratch[:0]), value)
-		return nil
-	}
-	common := nibbles.CommonPrefixLen(oldPath, path)
-	branch := newBranch(path, common, value)
-	branch.setLeaf(int(oldPath[common]), packPath(oldPath[common+1:], packScratch[:0]), oldValue)
-	root := fork(oldPath[:common])
-	root.plane = n.plane
-	root.dead = n.dead
-	root.setChild(int(oldPath[0]), branch)
-	*n = *root
-	return nil
-}
-
 func removeRoot(n *node, path []byte) error {
 	if n == nil || len(path) != 64 {
 		return ErrRootPath
@@ -128,7 +98,7 @@ func removeRoot(n *node, path []byte) error {
 		n.path = nil
 		switch state.kind {
 		case removalLeaf:
-			n.setLeaf(int(state.path[0]), packPath(state.path[1:], nil), state.value)
+			n.setLeaf(int(state.path[0]), PackPath(state.path[1:], nil), state.value)
 		case removalBranch:
 			n.path = append(n.path, state.path...)
 			n.setStoredChild(int(state.path[0]), state.hash, nil)

@@ -79,10 +79,15 @@ type beaconStatesCollector struct {
 	payloadExpectedWithdrawalsCollectorDump *etl.Collector
 	executionPayloadAvailabilityCollector   *etl.Collector
 	builderPendingPaymentsCollector         *etl.Collector
-	ptcWindowCollector                      *etl.Collector
+	ptcWindowEpochCollector                 *etl.Collector
 	latestExecutionPayloadBidCollector      *etl.Collector
+	// heze -- collectors
+	pqRegistrationsCollector *etl.Collector
+	lastPQRegistrations      *solid.PQRegistrations
+	lastPQRoots              [2]common.Hash
+	lastPQRowSlot            uint64
 	// gloas -- diffs data structures
-	buildersWriter                   *base_encoding.SSZQueueEncoder[*cltypes.Builder]
+	buildersWriter                   *state_accessors.BuildersDiffWriter
 	builderPendingWithdrawalsWriter  *base_encoding.SSZQueueEncoder[*cltypes.BuilderPendingWithdrawal]
 	payloadExpectedWithdrawalsWriter *base_encoding.SSZQueueEncoder[*cltypes.Withdrawal]
 
@@ -140,10 +145,12 @@ func newBeaconStatesCollector(beaconCfg *clparams.BeaconChainConfig, tmpdir stri
 		payloadExpectedWithdrawalsCollectorDump: etl.NewCollectorWithAllocator(kv.PayloadExpectedWithdrawalsDump, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
 		executionPayloadAvailabilityCollector:   etl.NewCollectorWithAllocator(kv.ExecutionPayloadAvailabilityTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
 		builderPendingPaymentsCollector:         etl.NewCollectorWithAllocator(kv.BuilderPendingPaymentsTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
-		ptcWindowCollector:                      etl.NewCollectorWithAllocator(kv.PtcWindowTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
+		ptcWindowEpochCollector:                 etl.NewCollectorWithAllocator(kv.PtcWindowEpochTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
 		latestExecutionPayloadBidCollector:      etl.NewCollectorWithAllocator(kv.LatestExecutionPayloadBidTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
+		pqRegistrationsCollector:                etl.NewCollectorWithAllocator(kv.PQRegistrations, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
+		lastPQRowSlot:                           base_encoding.PQRegistrationsNoPreviousRow,
 
-		buildersWriter:                   base_encoding.NewSSZQueueEncoder[*cltypes.Builder](func(a, b *cltypes.Builder) bool { return *a == *b }),
+		buildersWriter:                   new(state_accessors.BuildersDiffWriter),
 		builderPendingWithdrawalsWriter:  base_encoding.NewSSZQueueEncoder[*cltypes.BuilderPendingWithdrawal](func(a, b *cltypes.BuilderPendingWithdrawal) bool { return *a == *b }),
 		payloadExpectedWithdrawalsWriter: base_encoding.NewSSZQueueEncoder[*cltypes.Withdrawal](func(a, b *cltypes.Withdrawal) bool { return *a == *b }),
 
@@ -163,17 +170,17 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 
 	events := state_accessors.NewStateEvents()
 
-	state.ForEachValidator(func(v solid.Validator, index, total int) bool {
+	state.ForEachValidator(func(v solid.ValidatorView, index, total int) bool {
 		events.AddValidator(uint64(index), v)
 		return true
 	})
 	roundedSlotToDump := slot - (slot % clparams.SlotsPerDump)
 
-	if err := antiquateField(roundedSlotToDump, state.RawBalances(), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
+	if err := antiquateField(roundedSlotToDump, state.RawBalances(nil), i.buf, i.compressor, i.balancesDumpsCollector); err != nil {
 		return err
 	}
 
-	if err := i.collectEffectiveBalancesDump(slot, state.RawValidatorSet()); err != nil {
+	if err := i.collectEffectiveBalancesDump(slot, state.ValidatorSet()); err != nil {
 		return err
 	}
 	if err := antiquateFullUint64List(i.slashingsCollector, roundedSlotToDump, state.RawSlashings(), i.buf, i.compressor); err != nil {
@@ -183,12 +190,18 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 	if err := i.storeEpochData(state); err != nil {
 		return err
 	}
+	epoch := slot / i.beaconCfg.SlotsPerEpoch
+	if err := i.collectActiveIndices(epoch, state.GetActiveValidatorsIndices(epoch)); err != nil {
+		return err
+	}
 
 	if state.Version() >= clparams.AltairVersion {
 		// dump inactivity scores
-		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(), i.buf, i.compressor); err != nil {
+		if err := antiquateFullUint64List(i.inactivityScoresCollector, slot, state.RawInactivityScores(nil), i.buf, i.compressor); err != nil {
 			return err
 		}
+	}
+	if state.Version().HasSyncCommittee() {
 		committeeSlot := i.beaconCfg.RoundSlotToSyncCommitteePeriod(slot)
 		committee := *state.CurrentSyncCommittee()
 		if err := i.currentSyncCommitteeCollector.Collect(base_encoding.Encode64ToBytes4(committeeSlot), committee.Bytes()); err != nil {
@@ -215,6 +228,14 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 		if err := antiquateListSSZ(slot, state.GetBuilders(), i.buf, i.compressor, i.buildersCollectorDump); err != nil {
 			return err
 		}
+		i.buildersWriter.Initialize(state.GetBuilders())
+		i.buf.Reset()
+		if err := i.buildersWriter.WriteDiff(i.buf, state.GetBuilders()); err != nil {
+			return err
+		}
+		if err := i.buildersCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes()); err != nil {
+			return err
+		}
 		if err := antiquateListSSZ(slot, state.GetBuilderPendingWithdrawals(), i.buf, i.compressor, i.builderPendingWithdrawalsCollectorDump); err != nil {
 			return err
 		}
@@ -227,10 +248,15 @@ func (i *beaconStatesCollector) addGenesisState(state *state.CachingBeaconState)
 		if err := i.collectBuilderPendingPayments(slot, state.GetBuilderPendingPayments()); err != nil {
 			return err
 		}
-		if err := i.collectPtcWindow(slot, state.GetPtcWindow()); err != nil {
+		if err := i.collectPtcWindowEpoch(state); err != nil {
 			return err
 		}
 		if err := i.collectLatestExecutionPayloadBid(slot, state.GetLatestExecutionPayloadBid()); err != nil {
+			return err
+		}
+	}
+	if state.Version().IsHezeLineage() {
+		if err := i.collectPQRegistrations(slot, state, true); err != nil {
 			return err
 		}
 	}
@@ -246,7 +272,7 @@ func (i *beaconStatesCollector) storeEpochData(st *state.CachingBeaconState) err
 	i.buf.Reset()
 	epochData := state_accessors.EpochDataFromBeaconState(st)
 
-	if err := epochData.WriteTo(i.buf); err != nil {
+	if err := epochData.Serialize(i.buf); err != nil {
 		return err
 	}
 	roundedSlot := i.beaconCfg.RoundSlotToEpoch(st.Slot())
@@ -262,17 +288,17 @@ func (i *beaconStatesCollector) storeSlotData(st *state.CachingBeaconState, rewa
 		slotData.AttesterSlashings = rewardsCollector.AttesterSlashings
 		slotData.ProposerSlashings = rewardsCollector.ProposerSlashings
 	}
-	if err := slotData.WriteTo(i.buf); err != nil {
+	if err := slotData.Serialize(i.buf); err != nil {
 		return err
 	}
 	return i.slotDataCollector.Collect(base_encoding.Encode64ToBytes4(st.Slot()), i.buf.Bytes())
 }
 
-func (i *beaconStatesCollector) collectEffectiveBalancesDump(slot uint64, uncompressed []byte) error {
+func (i *beaconStatesCollector) collectEffectiveBalancesDump(slot uint64, validators *solid.ValidatorSet) error {
 	i.buf.Reset()
 	i.compressor.Reset(i.buf)
 
-	i.effBalScratch = base_encoding.AppendEffectiveBalances(i.effBalScratch[:0], uncompressed)
+	i.effBalScratch = base_encoding.AppendEffectiveBalances(i.effBalScratch[:0], validators)
 	if _, err := i.compressor.Write(i.effBalScratch); err != nil {
 		return err
 	}
@@ -430,8 +456,11 @@ func (i *beaconStatesCollector) collectBuilderPendingPayments(slot uint64, bpp *
 	return i.builderPendingPaymentsCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
 }
 
-func (i *beaconStatesCollector) collectPtcWindow(slot uint64, ptcWindow *solid.VectorSSZ[solid.Uint64VectorSSZ]) error {
-	encoded, err := ptcWindow.EncodeSSZ(nil)
+func (i *beaconStatesCollector) collectPtcWindowEpoch(st *state.CachingBeaconState) error {
+	if st.Version() < clparams.GloasVersion {
+		return nil
+	}
+	encoded, err := st.GetPtcWindow().EncodeSSZ(nil)
 	if err != nil {
 		return err
 	}
@@ -443,7 +472,8 @@ func (i *beaconStatesCollector) collectPtcWindow(slot uint64, ptcWindow *solid.V
 	if err := i.compressor.Close(); err != nil {
 		return err
 	}
-	return i.ptcWindowCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
+	slot := i.beaconCfg.RoundSlotToEpoch(st.Slot())
+	return i.ptcWindowEpochCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
 }
 
 func (i *beaconStatesCollector) collectLatestExecutionPayloadBid(slot uint64, bid *cltypes.ExecutionPayloadBid) error {
@@ -460,6 +490,69 @@ func (i *beaconStatesCollector) collectLatestExecutionPayloadBid(slot uint64, bi
 		return err
 	}
 	return i.latestExecutionPayloadBidCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
+}
+
+// collectPQRegistrations writes a row for the PQ registration lists at required slots and whenever they differ from the
+// last written row, so the lists at any slot are the last full row at or before it with the later diff rows applied.
+// Required slots and slots without a baseline get a full row; the other slots get a diff against the last written
+// lists.
+func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.CachingBeaconState, dump bool) error {
+	last := i.lastPQRegistrations
+	roots, err := pqRegistrationsRoots(st)
+	if err != nil {
+		return err
+	}
+	if !dump && last != nil && roots == i.lastPQRoots {
+		return nil
+	}
+	post := copyPQRegistrations(st)
+	var kind byte
+	var payload []byte
+	if dump || last == nil {
+		kind = base_encoding.PQRegistrationsRowFull
+		payload, err = post.EncodeSSZ(nil)
+	} else {
+		kind = base_encoding.PQRegistrationsRowDiff
+		payload, err = base_encoding.EncodePQRegistrationsDiff(last, post)
+	}
+	if err != nil {
+		return err
+	}
+	i.buf.Reset()
+	i.buf.Write(base_encoding.AppendPQRegistrationsRowHeader(nil, kind, i.lastPQRowSlot))
+	i.compressor.Reset(i.buf)
+	if _, err := i.compressor.Write(payload); err != nil {
+		return err
+	}
+	if err := i.compressor.Close(); err != nil {
+		return err
+	}
+	i.lastPQRegistrations, i.lastPQRoots, i.lastPQRowSlot = post, roots, slot
+	return i.pqRegistrationsCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
+}
+
+func pqRegistrationsRoots(st *state.CachingBeaconState) (roots [2]common.Hash, err error) {
+	if roots[0], err = st.GetValidatorPQRegistrations().HashSSZ(); err != nil {
+		return roots, err
+	}
+	roots[1], err = st.GetBuilderPQRegistrations().HashSSZ()
+	return roots, err
+}
+
+func copyPQRegistrations(st *state.CachingBeaconState) *solid.PQRegistrations {
+	return &solid.PQRegistrations{
+		Validators: st.GetValidatorPQRegistrations().CopyWithoutRoots(),
+		Builders:   st.GetBuilderPQRegistrations().CopyWithoutRoots(),
+	}
+}
+
+func (i *beaconStatesCollector) seedPQRegistrationsFromState(st *state.CachingBeaconState, lastRowSlot uint64) error {
+	roots, err := pqRegistrationsRoots(st)
+	if err != nil {
+		return err
+	}
+	i.lastPQRegistrations, i.lastPQRoots, i.lastPQRowSlot = copyPQRegistrations(st), roots, lastRowSlot
+	return nil
 }
 
 func (i *beaconStatesCollector) collectIntraEpochRandaoMix(slot uint64, randao common.Hash) error {
@@ -479,7 +572,7 @@ func (i *beaconStatesCollector) collectBlockRoot(slot uint64, blockRoot common.H
 	return i.blockRootsCollector.Collect(base_encoding.Encode64ToBytes4(slot), blockRoot[:])
 }
 
-func (i *beaconStatesCollector) collectActiveIndices(epoch uint64, activeIndices []uint64) error {
+func (i *beaconStatesCollector) collectActiveIndices(epoch uint64, activeIndices []uint32) error {
 	i.buf.Reset()
 	if err := base_encoding.WriteRabbits(activeIndices, i.buf); err != nil {
 		return err
@@ -623,10 +716,13 @@ func (i *beaconStatesCollector) flush(ctx context.Context, tx kv.RwTx) error {
 	if err := i.builderPendingPaymentsCollector.Load(tx, kv.BuilderPendingPaymentsTable, etl.IdentityLoadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
-	if err := i.ptcWindowCollector.Load(tx, kv.PtcWindowTable, etl.IdentityLoadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+	if err := i.ptcWindowEpochCollector.Load(tx, kv.PtcWindowEpochTable, etl.IdentityLoadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
 	if err := i.latestExecutionPayloadBidCollector.Load(tx, kv.LatestExecutionPayloadBidTable, etl.IdentityLoadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
+		return err
+	}
+	if err := i.pqRegistrationsCollector.Load(tx, kv.PQRegistrations, etl.IdentityLoadFunc, etl.TransformArgs{Quit: ctx.Done()}); err != nil {
 		return err
 	}
 
@@ -666,8 +762,9 @@ func (i *beaconStatesCollector) close() {
 	i.payloadExpectedWithdrawalsCollectorDump.Close()
 	i.executionPayloadAvailabilityCollector.Close()
 	i.builderPendingPaymentsCollector.Close()
-	i.ptcWindowCollector.Close()
+	i.ptcWindowEpochCollector.Close()
 	i.latestExecutionPayloadBidCollector.Close()
+	i.pqRegistrationsCollector.Close()
 }
 
 // antiquateFullUint64List goes on mdbx as it is full of common repeated patter always and thus fits with 16KB pages.

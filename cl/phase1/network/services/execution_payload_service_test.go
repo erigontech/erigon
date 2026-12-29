@@ -24,27 +24,82 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/mock/gomock"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
+	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 )
+
+func newTestEnvelopeClock(currentSlot uint64) eth_clock.EthereumClock {
+	cfg := &clparams.MainnetBeaconConfig
+	now := time.Unix(int64(currentSlot*cfg.SecondsPerSlot), 0)
+	return eth_clock.NewEthereumClockWithNow(0, common.Hash{}, cfg, func() time.Time { return now })
+}
 
 func setupExecutionPayloadService(t *testing.T) (ExecutionPayloadService, *mock_services.ForkChoiceStorageMock) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, beaconevents.NewEventEmitter())
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	return service, forkchoiceMock
+}
+
+type pendingHoldSeenObserver struct {
+	*mock_services.ForkChoiceStorageMock
+	service      *executionPayloadService
+	seenKey      seenEnvelopeKey
+	seenAtBegins []bool
+}
+
+func (f *pendingHoldSeenObserver) BeginPendingPayloadEnvelope(blockRoot common.Hash) func() {
+	if blockRoot == f.seenKey.beaconBlockRoot {
+		f.seenAtBegins = append(f.seenAtBegins, f.service.seenEnvelopesCache.Contains(f.seenKey))
+	}
+	return f.ForkChoiceStorageMock.BeginPendingPayloadEnvelope(blockRoot)
+}
+
+func requireEnvelopeImportKeptSeen(t *testing.T, fcu *mock_services.ForkChoiceStorageMock, blockRoot common.Hash, builderIndex uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(ctx, blockRoot, builderIndex)
+	require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
+}
+
+func requireEnvelopeImportReleased(t *testing.T, fcu *mock_services.ForkChoiceStorageMock, blockRoot common.Hash, builderIndex uint64) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	token, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(ctx, blockRoot, builderIndex)
+	require.NoError(t, err)
+	fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+}
+
+func receiveWithTimeout[T any](t *testing.T, ch <-chan T, message string) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal(message)
+		var zero T
+		return zero
+	}
 }
 
 func newTestSignedEnvelope(slot uint64, blockRoot common.Hash, builderIndex uint64) *cltypes.SignedExecutionPayloadEnvelope {
@@ -59,10 +114,14 @@ func newTestSignedEnvelope(slot uint64, blockRoot common.Hash, builderIndex uint
 		envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
 		envelope.Payload.BlockAccessList = solid.NewByteListSSZ(clparams.MainnetBeaconConfig.MaxBytesPerTransaction)
 	}
-	return &cltypes.SignedExecutionPayloadEnvelope{
+	signed := &cltypes.SignedExecutionPayloadEnvelope{
 		Message:   envelope,
 		Signature: common.Bytes96{},
 	}
+	if builderIndex < testEnvelopeBuilders {
+		signEnvelope(signed, testEnvelopeKey("builder", int(builderIndex)))
+	}
+	return signed
 }
 
 func newTestGloasBlock(slot, builderIndex uint64, stateRoot ...common.Hash) *cltypes.SignedBeaconBlock {
@@ -78,6 +137,12 @@ func newTestGloasBlock(slot, builderIndex uint64, stateRoot ...common.Hash) *clt
 	if len(stateRoot) != 0 {
 		block.Block.StateRoot = stateRoot[0]
 	}
+	return block
+}
+
+func newTestGloasBlockWithBidHash(slot, builderIndex uint64, blockHash common.Hash) *cltypes.SignedBeaconBlock {
+	block := newTestGloasBlock(slot, builderIndex)
+	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = blockHash
 	return block
 }
 
@@ -150,6 +215,25 @@ func TestExecutionPayloadServiceRejectsUnsupportedEnvelopeVersions(t *testing.T)
 	decoded, err := service.DecodeGossipMessage("", encoded, clparams.GloasVersion)
 	require.NoError(t, err)
 	require.NotNil(t, decoded)
+}
+
+func TestExecutionPayloadServiceDecodesTheEnvelopeLayoutOfTheFork(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	cfg := &clparams.MainnetBeaconConfig
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)}
+	envelope.Message.Payload.Extra = solid.NewExtraData()
+	envelope.Message.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
+	envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions([][]byte{{0xc0}})
+	envelope.Message.ExecutionRequests.ValidatorPQRegistrations.Append(&solid.ValidatorPQRegistrationRequest{})
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	decoded, err := service.DecodeGossipMessage("", encoded, clparams.HezeVersion)
+	require.NoError(t, err)
+	require.Equal(t, 1, decoded.Message.ExecutionRequests.ValidatorPQRegistrations.Len())
+
+	_, err = service.DecodeGossipMessage("", encoded, clparams.GloasVersion)
+	require.Error(t, err)
 }
 
 func TestExecutionPayloadServiceRejectsMalformedEnvelopeBeforePendingHash(t *testing.T) {
@@ -235,7 +319,7 @@ func TestExecutionPayloadServiceDoesNotReportQueuedWhenPendingQueueFull(t *testi
 	impl.pending.capacity = 1
 
 	queuedRoot := common.HexToHash("0x1111")
-	queued, err := impl.queuePendingEnvelope(queuedRoot, newTestSignedEnvelope(100, queuedRoot, 1), time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(queuedRoot, newTestSignedEnvelope(100, queuedRoot, 1), time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
 	require.Equal(t, int32(1), impl.pending.count.Load())
@@ -252,10 +336,32 @@ func TestExecutionPayloadServiceDoesNotReportQueuedWhenPendingQueueFull(t *testi
 	require.Equal(t, ownedBytes, impl.pendingBytes.Load())
 }
 
+func TestExecutionPayloadServiceIgnoresFutureSlotEnvelopeForUnknownBlock(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+
+	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(1_000_000+1000, common.Hash{1}, 1))
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Contains(t, err.Error(), "future slot")
+	require.Equal(t, int32(0), impl.pending.count.Load())
+	require.Equal(t, uint64(0), impl.pendingBytes.Load())
+}
+
+func TestExecutionPayloadServiceQueuesCurrentSlotEnvelopeForUnknownBlock(t *testing.T) {
+	service, _ := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+
+	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(1_000_000, common.Hash{1}, 1))
+
+	require.ErrorIs(t, err, ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+}
+
 func TestExecutionPayloadServicePreservesIngressTimeWhileWaitingForBlock(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, beaconevents.NewEventEmitter())
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	impl := service.(*executionPayloadService)
 	early := time.Unix(1_700_000_000, 250_000_000)
@@ -329,9 +435,9 @@ func TestExecutionPayloadServiceEmitsGossipEvent(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
-	events := make(chan *beaconevents.EventStream, 1)
+	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
 	defer subscription.Unsubscribe()
 
@@ -348,7 +454,8 @@ func TestExecutionPayloadServiceEmitsGossipEvent(t *testing.T) {
 	envelope := newTestSignedEnvelope(100, blockRoot, 7)
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
-	require.Equal(t, beaconevents.OpExecutionPayloadGossip, (<-events).Event)
+	require.Equal(t, beaconevents.OpExecutionPayloadGossip, receiveWithTimeout(t, events, "gossip event was not emitted").Event)
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 	require.Zero(t, stateCopies.Load())
 }
 
@@ -356,7 +463,7 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -375,13 +482,61 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	default:
 		t.Fatal("validated gossip envelope did not emit execution_payload_gossip while waiting for columns")
 	}
+	held, ok := forkchoiceMock.GetGossipEnvelope(blockRoot)
+	require.True(t, ok)
+	require.Same(t, envelope, held)
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
+}
+
+func TestExecutionPayloadServiceNotifiesArrivalOfValidatedEnvelope(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	emitter := beaconevents.NewEventEmitter()
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
+	service.(*executionPayloadService).pending.stopAndWait()
+
+	blockRoot := common.Hash{1}
+	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 7)
+	forkchoiceMock.OnExecutionPayloadErr = forkchoice.ErrEIP7594ColumnDataNotAvailable
+
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7)))
+	select {
+	case root := <-emitter.EnvelopeArrived():
+		require.Equal(t, blockRoot, root)
+	default:
+		t.Fatal("validated gossip envelope did not notify its arrival")
+	}
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
+}
+
+func TestExecutionPayloadServiceNotifiesArrivalOfPendingEnvelopeOnceItsBlockIsKnown(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	emitter := beaconevents.NewEventEmitter()
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
+
+	blockRoot := common.Hash{1}
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7)), ErrIgnore)
+	require.Empty(t, emitter.EnvelopeArrived())
+
+	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 7)
+	impl.pending.processPending(t.Context())
+
+	select {
+	case root := <-emitter.EnvelopeArrived():
+		require.Equal(t, blockRoot, root)
+	default:
+		t.Fatal("validated pending envelope did not notify its arrival")
+	}
 }
 
 func TestExecutionPayloadServiceDoesNotEmitStaleHeadV2AfterReorg(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	stateEvents := make(chan *beaconevents.EventStream, 1)
 	stateSubscription := emitter.State().Subscribe(stateEvents)
@@ -409,13 +564,14 @@ func TestExecutionPayloadServiceDoesNotEmitStaleHeadV2AfterReorg(t *testing.T) {
 		t.Fatalf("emitted stale event after reorg: %#v", event)
 	default:
 	}
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
 func TestExecutionPayloadServiceDoesNotEmitFullHeadV2AfterStatusChanges(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	stateEvents := make(chan *beaconevents.EventStream, 1)
 	stateSubscription := emitter.State().Subscribe(stateEvents)
@@ -443,13 +599,14 @@ func TestExecutionPayloadServiceDoesNotEmitFullHeadV2AfterStatusChanges(t *testi
 		t.Fatalf("emitted full head event after status changed: %#v", event)
 	default:
 	}
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
 func TestExecutionPayloadServiceDoesNotEmitGossipWhenValidationFails(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -457,21 +614,24 @@ func TestExecutionPayloadServiceDoesNotEmitGossipWhenValidationFails(t *testing.
 
 	blockRoot := common.Hash{1}
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 7)
-	forkchoiceMock.OnExecutionPayloadErr = fmt.Errorf("%w: invalid envelope signature", forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	forkchoiceMock.ValidateExecutionPayloadEnvelopeForGossipErr = errors.New("invalid envelope signature")
 
-	require.Error(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7)))
+	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7))
+	require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	require.False(t, forkchoiceMock.OnExecutionPayloadCalled)
 	select {
 	case event := <-events:
 		t.Fatalf("emitted gossip event for invalid envelope: %#v", event)
 	default:
 	}
+	require.Empty(t, emitter.EnvelopeArrived())
 }
 
 func TestExecutionPayloadServiceProgressesWhileEventFeedIsBlocked(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), forkchoiceMock, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	slow := make(chan *beaconevents.EventStream)
 	slowSubscription := emitter.Operation().Subscribe(slow)
@@ -484,7 +644,7 @@ func TestExecutionPayloadServiceProgressesWhileEventFeedIsBlocked(t *testing.T) 
 		emitter.Operation().SendAttestation(&beaconevents.AttestationData{})
 		close(blockedSendDone)
 	}()
-	<-ready
+	receiveWithTimeout(t, ready, "event feed did not become ready")
 
 	blockRoot := common.Hash{1}
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 7)
@@ -504,6 +664,7 @@ func TestExecutionPayloadServiceProgressesWhileEventFeedIsBlocked(t *testing.T) 
 	case <-time.After(time.Second):
 		t.Fatal("legacy event send remained blocked after unsubscribe")
 	}
+	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
 func TestExecutionPayloadServiceAlreadySeen(t *testing.T) {
@@ -524,6 +685,7 @@ func TestExecutionPayloadServiceAlreadySeen(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.Contains(t, err.Error(), "already seen envelope")
+	requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
 }
 
 func TestExecutionPayloadServiceSharesSeenEnvelopeAdmissionWithREST(t *testing.T) {
@@ -591,33 +753,35 @@ func TestExecutionPayloadServiceRollsBackOnlyLookupRequiredAlreadySeen(t *testin
 	}
 }
 
-func TestExecutionPayloadServiceQueuesEnvelopeWhileAdmissionIsBusy(t *testing.T) {
-	service, fcu := setupExecutionPayloadService(t)
-	tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
-	for i := range 1024 {
-		token, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), common.Hash{byte(i), byte(i >> 8)}, uint64(i))
-		require.NoError(t, err)
-		tokens = append(tokens, token)
-	}
+func TestExecutionPayloadServiceQueuesSignedEnvelopeWhileAdmissionIsBusy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		tokens := make([]forkchoice.ExecutionPayloadEnvelopeAdmissionToken, 0, 1024)
+		for i := range 1024 {
+			token, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), common.Hash{byte(i), byte(i >> 8)}, uint64(i))
+			require.NoError(t, err)
+			tokens = append(tokens, token)
+		}
 
-	blockRoot := common.HexToHash("0xffff")
-	envelope := newTestSignedEnvelope(100, blockRoot, 7)
-	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
-	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
-	impl := service.(*executionPayloadService)
-	require.Equal(t, int32(1), impl.pending.count.Load())
-	impl.pending.processPending(t.Context())
-	require.Equal(t, int32(1), impl.pending.count.Load())
-	require.False(t, fcu.OnExecutionPayloadCalled)
+		blockRoot := common.HexToHash("0xffff")
+		envelope := newTestSignedEnvelope(100, blockRoot, 7)
+		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 7)
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+		impl := service.(*executionPayloadService)
+		require.Equal(t, int32(1), impl.pending.count.Load())
+		require.False(t, fcu.OnExecutionPayloadCalled)
 
-	for _, token := range tokens {
-		fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
-	}
-	impl.pending.processPending(t.Context())
+		for _, token := range tokens {
+			fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+		}
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
-	require.Zero(t, impl.pending.count.Load())
-	require.True(t, fcu.OnExecutionPayloadCalled)
-	require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 7}))
+		synctest.Wait()
+		impl.pending.processPending(t.Context())
+		require.Zero(t, impl.pending.count.Load())
+		require.True(t, fcu.HasEnvelope(blockRoot))
+		require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 7}))
+	})
 }
 
 func TestAdmissionBusyEnvelopeDoesNotHoldPayloadPreparation(t *testing.T) {
@@ -635,7 +799,7 @@ func TestAdmissionBusyEnvelopeDoesNotHoldPayloadPreparation(t *testing.T) {
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	require.NoError(t, context.Cause(ctx))
 	finish()
-	require.Equal(t, int32(1), service.(*executionPayloadService).pending.count.Load())
+	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
 	_, finish, ok = store.TryBeginPayloadPreparation(t.Context(), 100, 101)
 	require.True(t, ok)
 	finish()
@@ -647,7 +811,8 @@ func TestExecutionPayloadServiceDropsPersistedPendingEnvelopeWhenAdmissionIsSatu
 	blockRoot := common.HexToHash("0xffff")
 	envelope := newTestSignedEnvelope(100, blockRoot, 7)
 	duplicate := newTestSignedEnvelope(100, blockRoot, 7)
-	duplicate.Signature[0] = 1
+	duplicate.Message.Payload.GasUsed++
+	signEnvelope(duplicate, testEnvelopeKey("builder", 7))
 
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, duplicate), ErrIgnore)
@@ -702,69 +867,73 @@ func TestExecutionPayloadServicePendingTryClaimRollsBackOnlyLookupRequiredAlread
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			service, fcu := setupExecutionPayloadService(t)
-			impl := service.(*executionPayloadService)
-			blockRoot := common.HexToHash("0x1234")
-			envelope := newTestSignedEnvelope(100, blockRoot, 1)
-			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
-			require.Equal(t, int32(1), impl.pending.count.Load())
-			fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-			var reads atomic.Int32
-			fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
-				reads.Add(1)
-				if tc.persistedEnvelope {
-					return envelope, nil
-				}
-				return nil, errors.New("unexpected persisted envelope read")
-			}
-			if tc.claimError == nil {
-				if tc.staleFirstCheck {
-					fcu.HasEnvelopeFunc = func(common.Hash) bool { return true }
-				} else {
-					var hasEnvelopeCalls atomic.Int32
-					fcu.HasEnvelopeFunc = func(common.Hash) bool { return hasEnvelopeCalls.Add(1) > 1 }
-				}
-			} else {
-				owner, err := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
-				require.NoError(t, err)
-				fcu.EnvelopeGossipAdmissions.Finish(owner, true)
-				fcu.TryClaimExecutionPayloadEnvelopeForGossipFunc = func(common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
-					return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimError
-				}
-			}
-
-			impl.pending.processPending(t.Context())
-
-			if tc.wantKept {
+			synctest.Test(t, func(t *testing.T) {
+				service, fcu := setupExecutionPayloadService(t)
+				impl := service.(*executionPayloadService)
+				blockRoot := common.HexToHash("0x1234")
+				envelope := newTestSignedEnvelope(100, blockRoot, 1)
+				require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
 				require.Equal(t, int32(1), impl.pending.count.Load())
-				owner, err := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
-				require.NoError(t, err)
-				fcu.EnvelopeGossipAdmissions.Finish(owner, true)
+				fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+				var reads atomic.Int32
+				fcu.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+					reads.Add(1)
+					if tc.persistedEnvelope {
+						return envelope, nil
+					}
+					return nil, errors.New("unexpected persisted envelope read")
+				}
+				if tc.claimError == nil {
+					if tc.staleFirstCheck {
+						fcu.HasEnvelopeFunc = func(common.Hash) bool { return true }
+					} else {
+						var hasEnvelopeCalls atomic.Int32
+						fcu.HasEnvelopeFunc = func(common.Hash) bool { return hasEnvelopeCalls.Add(1) > 1 }
+					}
+				} else {
+					owner, err := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
+					require.NoError(t, err)
+					fcu.EnvelopeGossipAdmissions.Finish(owner, true)
+					fcu.TryClaimExecutionPayloadEnvelopeForGossipFunc = func(common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimError
+					}
+				}
+
 				impl.pending.processPending(t.Context())
+
+				if tc.wantKept {
+					require.Equal(t, int32(1), impl.pending.count.Load())
+					owner, err := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
+					require.NoError(t, err)
+					fcu.EnvelopeGossipAdmissions.Finish(owner, true)
+					impl.pending.processPending(t.Context())
+					require.Equal(t, tc.wantReads, reads.Load())
+					_, err = fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
+					require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
+					fcu.ForgetExecutionPayloadEnvelopeForGossip(blockRoot, 1)
+				} else {
+					require.Zero(t, impl.pending.count.Load())
+				}
+				require.False(t, fcu.OnExecutionPayloadCalled)
 				require.Equal(t, tc.wantReads, reads.Load())
-				_, err = fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
-				require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
-				fcu.ForgetExecutionPayloadEnvelopeForGossip(blockRoot, 1)
-			} else {
-				require.Zero(t, impl.pending.count.Load())
-			}
-			require.False(t, fcu.OnExecutionPayloadCalled)
-			require.Equal(t, tc.wantReads, reads.Load())
-			require.Equal(t, tc.wantLocalSeen, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
-			fcu.HasEnvelopeFunc = func(common.Hash) bool { return false }
-			token, claimErr := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
-			if tc.wantForgotten || tc.wantKept {
-				require.NoError(t, claimErr)
-				fcu.EnvelopeGossipAdmissions.Finish(token, false)
-			} else {
-				require.ErrorIs(t, claimErr, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
-			}
-			if tc.wantKept {
-				impl.pending.processPending(t.Context())
-				require.Zero(t, impl.pending.count.Load())
-				require.True(t, fcu.OnExecutionPayloadCalled)
-				require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
-			}
+				require.Equal(t, tc.wantLocalSeen, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
+				fcu.HasEnvelopeFunc = func(common.Hash) bool { return false }
+				token, claimErr := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
+				if tc.wantForgotten || tc.wantKept {
+					require.NoError(t, claimErr)
+					fcu.EnvelopeGossipAdmissions.Finish(token, false)
+				} else {
+					require.ErrorIs(t, claimErr, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
+				}
+				if tc.wantKept {
+					impl.pending.processPending(t.Context())
+					require.Zero(t, impl.pending.count.Load())
+					synctest.Wait()
+					_, claimErr := fcu.EnvelopeGossipAdmissions.TryClaim(blockRoot, 1)
+					require.ErrorIs(t, claimErr, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
+					require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
+				}
+			})
 		})
 	}
 }
@@ -775,7 +944,8 @@ func TestExecutionPayloadServicePacesPendingLookupPerIdentity(t *testing.T) {
 	blockRoot := common.HexToHash("0x1234")
 	first := newTestSignedEnvelope(100, blockRoot, 1)
 	second := newTestSignedEnvelope(100, blockRoot, 1)
-	second.Signature[0] = 1
+	second.Message.Payload.GasUsed++
+	signEnvelope(second, testEnvelopeKey("builder", 1))
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, first), ErrIgnore)
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, second), ErrIgnore)
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
@@ -837,21 +1007,21 @@ func TestExecutionPayloadServicePendingBusyIdentityDoesNotBlockOtherJobs(t *test
 	fcu.TryClaimExecutionPayloadEnvelopeForGossipFunc = func(root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 		return fcu.EnvelopeGossipAdmissions.TryClaim(root, builderIndex)
 	}
-	queued, err := impl.queuePendingEnvelope(rootA, envelopeA, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(rootA, envelopeA, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
-	queued, err = impl.queuePendingEnvelope(rootB, envelopeB, time.Now(), true)
+	queued, err = impl.queuePendingEnvelope(rootB, envelopeB, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
-	processed := make([]common.Hash, 0, 2)
+	processed := make(chan common.Hash, 2)
 	fcu.OnExecutionPayloadFn = func(_ context.Context, envelope *cltypes.SignedExecutionPayloadEnvelope, _, _ bool) error {
-		processed = append(processed, envelope.Message.BeaconBlockRoot)
+		processed <- envelope.Message.BeaconBlockRoot
 		return nil
 	}
 
 	impl.pending.processPending(t.Context())
 
-	require.Equal(t, []common.Hash{rootB}, processed)
+	require.Equal(t, rootB, receiveWithTimeout(t, processed, "second pending envelope was not processed"))
 	require.Equal(t, int32(1), impl.pending.count.Load())
 	hashA, err := envelopeA.HashSSZ()
 	require.NoError(t, err)
@@ -860,7 +1030,7 @@ func TestExecutionPayloadServicePendingBusyIdentityDoesNotBlockOtherJobs(t *test
 
 	fcu.EnvelopeGossipAdmissions.Finish(owner, false)
 	impl.pending.processPending(t.Context())
-	require.Equal(t, []common.Hash{rootB, rootA}, processed)
+	require.Equal(t, rootA, receiveWithTimeout(t, processed, "first pending envelope was not processed"))
 	require.Zero(t, impl.pending.count.Load())
 }
 
@@ -944,29 +1114,6 @@ func TestExecutionPayloadServiceRejectsFinalizedUnknownBlockBeforeQueue(t *testi
 	require.Zero(t, impl.pendingBytes.Load())
 }
 
-func TestExecutionPayloadServiceRejectsKnownFinalizedBlockWithForgedEnvelopeSlot(t *testing.T) {
-	service, fcu := setupExecutionPayloadService(t)
-	blockRoot := common.HexToHash("0x1234")
-	fcu.Blocks[blockRoot] = newTestGloasBlock(63, 1)
-	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 2}
-	envelope := newTestSignedEnvelope(100, blockRoot, 1)
-	validationCalled := false
-	fcu.OnExecutionPayloadFn = func(_ context.Context, got *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error {
-		validationCalled = true
-		require.Same(t, envelope, got)
-		require.True(t, checkBlobData)
-		require.True(t, validatePayload)
-		return fmt.Errorf("%w: block slot 63 != envelope.payload.slot_number 100", forkchoice.ErrInvalidExecutionPayloadEnvelope)
-	}
-
-	err := service.ProcessMessage(t.Context(), nil, envelope)
-
-	require.Error(t, err)
-	require.NotErrorIs(t, err, ErrIgnore)
-	require.Contains(t, err.Error(), "block slot 63 != envelope.payload.slot_number 100")
-	require.True(t, validationCalled)
-}
-
 func TestExecutionPayloadServiceUsesFinalizedEpochStartBoundary(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -984,11 +1131,12 @@ func TestExecutionPayloadServiceUsesFinalizedEpochStartBoundary(t *testing.T) {
 
 			err := service.ProcessMessage(context.Background(), nil, newTestSignedEnvelope(tc.slot, root, 1))
 			require.NoError(t, err)
+			requireEnvelopeImportKeptSeen(t, fcu, root, 1)
 		})
 	}
 }
 
-func TestExecutionPayloadServiceRechecksFinalizedBoundaryAfterApply(t *testing.T) {
+func TestExecutionPayloadServiceImportDoesNotChangeAcceptedGossipVerdict(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		processErr error
@@ -1007,25 +1155,31 @@ func TestExecutionPayloadServiceRechecksFinalizedBoundaryAfterApply(t *testing.T
 			envelope := newTestSignedEnvelope(100, blockRoot, 1)
 			fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 			fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3}
+			imported := make(chan struct{})
 			fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
 				fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 4}
+				close(imported)
 				return tc.processErr
 			}
 
 			err := service.ProcessMessage(context.Background(), nil, envelope)
 
-			require.ErrorIs(t, err, ErrIgnore)
-			require.ErrorContains(t, err, "envelope slot 100 < finalized slot 128")
+			require.NoError(t, err)
+			receiveWithTimeout(t, imported, "payload import did not run")
 			seenKey := seenEnvelopeKey{beaconBlockRoot: blockRoot, builderIndex: 1}
-			require.False(t, impl.seenEnvelopesCache.Contains(seenKey))
+			if tc.processErr == nil {
+				requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
+				require.True(t, impl.seenEnvelopesCache.Contains(seenKey))
+			} else {
+				requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
+				require.False(t, impl.seenEnvelopesCache.Contains(seenKey))
+			}
 			select {
 			case event := <-events:
-				t.Fatalf("finalized envelope emitted event %s", event.Event)
+				require.Equal(t, beaconevents.OpExecutionPayloadGossip, event.Event)
 			default:
+				t.Fatal("accepted gossip envelope did not emit an event")
 			}
-			token, claimErr := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), blockRoot, 1)
-			require.NoError(t, claimErr)
-			fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
 		})
 	}
 }
@@ -1035,6 +1189,8 @@ func TestExecutionPayloadServiceSuccess(t *testing.T) {
 
 	blockRoot := common.HexToHash("0x1234")
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
+	envelope.Message.Payload.BlockHash = common.HexToHash("0xb10c")
+	envelope.Message.Payload.GasLimit = 31_000_000
 
 	// Add block to forkchoice
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
@@ -1043,6 +1199,7 @@ func TestExecutionPayloadServiceSuccess(t *testing.T) {
 	// Process should succeed
 	err := service.ProcessMessage(context.Background(), nil, envelope)
 	require.NoError(t, err)
+	require.Equal(t, map[common.Hash]uint64{envelope.Message.Payload.BlockHash: 31_000_000}, fcu.GossipExecutionPayloadGasLimitMap)
 
 	// Verify envelope was marked as seen
 	impl := service.(*executionPayloadService)
@@ -1051,53 +1208,361 @@ func TestExecutionPayloadServiceSuccess(t *testing.T) {
 		builderIndex:    1,
 	}
 	require.True(t, impl.seenEnvelopesCache.Contains(seenKey))
+	requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
 }
 
-func TestExecutionPayloadServiceIgnoresLocalCancellation(t *testing.T) {
+func TestExecutionPayloadServiceAcceptsAndRollsBackSeenWhenImportIsCanceled(t *testing.T) {
 	for _, processErr := range []error{context.Canceled, context.DeadlineExceeded} {
 		t.Run(processErr.Error(), func(t *testing.T) {
 			service, fcu := setupExecutionPayloadService(t)
+			impl := service.(*executionPayloadService)
 			blockRoot := common.HexToHash("0x1234")
 			fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 			fcu.FinalizedSlotVal = 50
-			fcu.OnExecutionPayloadErr = processErr
+			imported := make(chan struct{})
+			fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+				close(imported)
+				return processErr
+			}
 
 			err := service.ProcessMessage(context.Background(), nil, newTestSignedEnvelope(100, blockRoot, 1))
-			require.ErrorIs(t, err, ErrIgnore)
+			require.NoError(t, err)
+			receiveWithTimeout(t, imported, "payload import did not run")
+			requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
+			require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 		})
 	}
 }
 
-func TestExecutionPayloadServiceIgnoresLocalProcessingFailure(t *testing.T) {
+func TestExecutionPayloadServiceAcceptsAndRollsBackSeenWhenImportFailsLocally(t *testing.T) {
 	service, fcu := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
 	blockRoot := common.HexToHash("0x1234")
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	fcu.OnExecutionPayloadErr = errors.New("engine unavailable")
+	imported := make(chan struct{})
+	fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+		close(imported)
+		return errors.New("engine unavailable")
+	}
 
 	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1))
 
-	require.ErrorIs(t, err, ErrIgnore)
+	require.NoError(t, err)
+	receiveWithTimeout(t, imported, "payload import did not run")
+	requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
+	require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 }
 
-func TestExecutionPayloadServiceRejectsInvalidEnvelopeProcessingFailure(t *testing.T) {
-	service, fcu := setupExecutionPayloadService(t)
+func TestExecutionPayloadServiceAcceptsEnvelopeWhenImportRejectsPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "EL invalid", err: fmt.Errorf("%w: execution payload is invalid", forkchoice.ErrInvalidExecutionPayloadEnvelope)},
+		{name: "invalid signature", err: fmt.Errorf("%w: invalid envelope signature", forkchoice.ErrInvalidExecutionPayloadEnvelope)},
+		{name: "commitment mismatch", err: fmt.Errorf("%w: prev_randao does not match bid", forkchoice.ErrInvalidExecutionPayloadEnvelope)},
+		{name: "state transition failure", err: fmt.Errorf("%w: state transition failed", forkchoice.ErrInvalidExecutionPayloadEnvelope)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			blockRoot := common.HexToHash("0x1234")
+			fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+			imported := make(chan struct{})
+			fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+				close(imported)
+				return tc.err
+			}
+			envelope := newTestSignedEnvelope(100, blockRoot, 1)
+
+			require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+			receiveWithTimeout(t, imported, "payload import did not run")
+			requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
+			require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+		})
+	}
+}
+
+func TestExecutionPayloadServiceReturnsGossipVerdictBeforeImportFinishes(t *testing.T) {
+	serviceCtx, cancelService := context.WithCancel(t.Context())
+	defer cancelService()
+	fcu := mock_services.NewForkChoiceStorageMock(t)
+	emitter := beaconevents.NewEventEmitter()
+	service := NewExecutionPayloadService(serviceCtx, newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, emitter, nil)
+	receivedAt := time.Unix(1_700_000_000, 250_000_000)
+	service.(*executionPayloadService).now = func() time.Time { return receivedAt }
+	events := make(chan *beaconevents.EventStream, 1)
+	subscription := emitter.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
 	blockRoot := common.HexToHash("0x1234")
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	fcu.OnExecutionPayloadErr = fmt.Errorf("%w: invalid envelope signature", forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	importStarted := make(chan context.Context, 1)
+	releaseImport := make(chan struct{})
+	importDone := make(chan struct{})
+	var releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(releaseImport) }) })
+	fcu.OnExecutionPayloadAtFn = func(ctx context.Context, _ *cltypes.SignedExecutionPayloadEnvelope, _, _ bool, _ time.Time) error {
+		importStarted <- ctx
+		<-releaseImport
+		close(importDone)
+		return nil
+	}
+	gossipCtx, cancelGossip := context.WithCancel(t.Context())
+	verdict := make(chan error, 1)
+	go func() {
+		verdict <- service.ProcessMessage(gossipCtx, nil, newTestSignedEnvelope(100, blockRoot, 1))
+	}()
 
-	err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1))
+	var importCtx context.Context
+	select {
+	case importCtx = <-importStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("payload import did not start")
+	}
+	deadline, bounded := importCtx.Deadline()
+	require.True(t, bounded)
+	require.WithinDuration(t, time.Now().Add(executionPayloadImportTimeout), deadline, time.Second)
+	select {
+	case err := <-verdict:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("gossip verdict waited for payload import")
+	}
+	require.True(t, fcu.ExecutionPayloadReceivedBefore(blockRoot, receivedAt.Add(time.Nanosecond)))
+	select {
+	case event := <-events:
+		require.Equal(t, beaconevents.OpExecutionPayloadGossip, event.Event)
+	default:
+		t.Fatal("gossip event was not emitted before payload import finished")
+	}
+	cancelGossip()
+	require.NoError(t, importCtx.Err())
+	waitCtx, cancelWait := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancelWait()
+	_, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(waitCtx, blockRoot, 1)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 
-	require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
-	require.NotErrorIs(t, err, ErrIgnore)
+	releaseOnce.Do(func() { close(releaseImport) })
+	select {
+	case <-importDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("payload import did not finish")
+	}
+	requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
+}
+
+func TestExecutionPayloadServiceRejectsEnvelopeThatFailsGossipValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation error
+		wantIgnore bool
+	}{
+		{name: "reject", validation: errors.New("signature does not match block")},
+		{name: "ignore", validation: fmt.Errorf("%w: state unavailable", forkchoice.ErrIgnore), wantIgnore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			fcu := mock_services.NewForkChoiceStorageMock(t)
+			emitter := beaconevents.NewEventEmitter()
+			service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
+			service.(*executionPayloadService).pending.stopAndWait()
+			events := make(chan *beaconevents.EventStream, 1)
+			subscription := emitter.Operation().Subscribe(events)
+			defer subscription.Unsubscribe()
+			blockRoot := common.HexToHash("0x1234")
+			fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+			fcu.ValidateExecutionPayloadEnvelopeForGossipErr = tc.validation
+			var imports atomic.Int32
+			fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+				imports.Add(1)
+				return nil
+			}
+
+			err := service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1))
+
+			if tc.wantIgnore {
+				require.ErrorIs(t, err, ErrIgnore)
+			} else {
+				require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+				require.NotErrorIs(t, err, ErrIgnore)
+			}
+			require.Zero(t, imports.Load())
+			require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+			require.Empty(t, fcu.GossipEnvelopes)
+			require.False(t, service.(*executionPayloadService).seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
+			select {
+			case event := <-events:
+				t.Fatalf("rejected envelope emitted event %s", event.Event)
+			default:
+			}
+		})
+	}
+}
+
+func TestExecutionPayloadServiceParksEnvelopeOnlyWhenGossipStateIsUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation error
+		parked     bool
+	}{
+		{name: "state unavailable", validation: forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, parked: true},
+		{name: "replay failed", validation: fmt.Errorf("%w: state replay failed", forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			impl := service.(*executionPayloadService)
+			root := common.Hash{1}
+			builderIndex := uint64(1)
+			envelope := newTestSignedEnvelope(100, root, builderIndex)
+			fcu.Blocks[root] = newTestGloasBlock(100, builderIndex)
+			fcu.ValidateExecutionPayloadEnvelopeForGossipErr = tc.validation
+			var imports atomic.Int32
+			fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+				imports.Add(1)
+				return nil
+			}
+
+			err := service.ProcessMessage(t.Context(), nil, envelope)
+
+			require.ErrorIs(t, err, ErrIgnore)
+			require.Equal(t, tc.parked, fcu.HasPendingExecutionPayloadEnvelope(root))
+			require.Zero(t, imports.Load())
+			require.Empty(t, fcu.GossipEnvelopes)
+			require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{root, builderIndex}))
+			token, err := fcu.TryClaimExecutionPayloadEnvelopeForGossip(root, builderIndex)
+			require.NoError(t, err)
+			fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+		})
+	}
+}
+
+func TestExecutionPayloadServiceRollsBackSeenAfterTransientImportFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		blockRoot := common.HexToHash("0x1234")
+		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		imports := make(chan int, 2)
+		var calls atomic.Int32
+		fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+			call := int(calls.Add(1))
+			imports <- call
+			if call == 1 {
+				return errors.New("engine temporarily unavailable")
+			}
+			return nil
+		}
+		envelope := newTestSignedEnvelope(100, blockRoot, 1)
+
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+		require.Equal(t, 1, receiveWithTimeout(t, imports, "first payload import did not run"))
+		synctest.Wait() // the import's rollback must finish before the retry can claim the envelope
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+		require.Equal(t, 2, receiveWithTimeout(t, imports, "second payload import did not run"))
+		requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 1)
+	})
+}
+
+func TestExecutionPayloadServiceHoldsPayloadPreparationUntilImportEnds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		serviceCtx, cancelService := context.WithCancel(t.Context())
+		defer cancelService()
+		fcu := mock_services.NewForkChoiceStorageMock(t)
+		service := NewExecutionPayloadService(serviceCtx, newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), nil)
+		blockRoot := common.HexToHash("0x1234")
+		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		started := make(chan struct{})
+		release := make(chan struct{})
+		done := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+			close(started)
+			<-release
+			close(done)
+			return nil
+		}
+		verdict := make(chan error, 1)
+		go func() {
+			verdict <- service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1))
+		}()
+		receiveWithTimeout(t, started, "payload import did not start")
+		select {
+		case err := <-verdict:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("gossip verdict waited for payload import")
+		}
+
+		_, _, ok := fcu.TryBeginPayloadPreparation(t.Context(), 100, 100)
+		require.False(t, ok)
+		releaseOnce.Do(func() { close(release) })
+		receiveWithTimeout(t, done, "payload import did not finish")
+		synctest.Wait()
+		_, finish, available := fcu.TryBeginPayloadPreparation(t.Context(), 100, 100)
+		require.True(t, available)
+		if available {
+			finish()
+		}
+	})
+}
+
+func TestExecutionPayloadServiceReleasesOwnershipWhenGossipEmitPanics(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	root := common.Hash{1}
+	builderIndex := uint64(1)
+	fcu.Blocks[root] = newTestGloasBlock(100, builderIndex)
+	impl.emitters = nil
+
+	require.Panics(t, func() {
+		_ = service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, root, builderIndex))
+	})
+
+	require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{root, builderIndex}))
+	token, err := fcu.TryClaimExecutionPayloadEnvelopeForGossip(root, builderIndex)
+	require.NoError(t, err)
+	fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+	_, finish, ok := fcu.TryBeginPayloadPreparation(t.Context(), 100, 100)
+	require.True(t, ok)
+	finish()
+	require.True(t, impl.backgroundImportBytes.TryAcquire(int64(maxBackgroundImportBytes)))
+	impl.backgroundImportBytes.Release(int64(maxBackgroundImportBytes))
+}
+
+func TestExecutionPayloadServiceRecoversPanickingImport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		output := captureServiceLogs(t)
+		service, fcu := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		blockRoot := common.HexToHash("0x1234")
+		fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		importStarted := make(chan struct{})
+		fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+			close(importStarted)
+			panic("payload import panic")
+		}
+
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1)))
+		receiveWithTimeout(t, importStarted, "payload import did not start")
+		requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
+		require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
+		synctest.Wait()
+		_, finish, available := fcu.TryBeginPayloadPreparation(t.Context(), 100, 100)
+		require.True(t, available)
+		if available {
+			finish()
+		}
+		require.Contains(t, output.String(), "Recovered from panicking execution payload envelope import")
+		require.Contains(t, output.String(), "payload import panic")
+	})
 }
 
 func TestExecutionPayloadServiceAcceptsValidatedEnvelopeWithIndicesPending(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), fcu, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
-	events := make(chan *beaconevents.EventStream, 1)
+	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
 	defer subscription.Unsubscribe()
 
@@ -1105,8 +1570,15 @@ func TestExecutionPayloadServiceAcceptsValidatedEnvelopeWithIndicesPending(t *te
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 	var calls atomic.Int32
 	var validations atomic.Int32
+	var persisted atomic.Bool
+	imports := make(chan struct{}, 1)
+	fcu.HasEnvelopeFunc = func(root common.Hash) bool {
+		return root == blockRoot && persisted.Load()
+	}
 	fcu.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
 		calls.Add(1)
+		persisted.Store(true)
+		imports <- struct{}{}
 		return forkchoice.ErrExecutionPayloadEnvelopeIndicesPending
 	}
 	fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -1116,21 +1588,35 @@ func TestExecutionPayloadServiceAcceptsValidatedEnvelopeWithIndicesPending(t *te
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
-	require.Equal(t, beaconevents.OpExecutionPayloadGossip, (<-events).Event)
+	require.Equal(t, beaconevents.OpExecutionPayloadGossip, receiveWithTimeout(t, events, "gossip event was not emitted").Event)
 	impl := service.(*executionPayloadService)
 	seenKey := seenEnvelopeKey{blockRoot, 1}
+	receiveWithTimeout(t, imports, "payload import did not run")
+	waitCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(waitCtx, blockRoot, 1)
+	require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
 	require.True(t, impl.seenEnvelopesCache.Contains(seenKey))
-	impl.seenEnvelopesCache.Remove(seenKey)
 	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	select {
+	case <-imports:
+		t.Fatal("already seen envelope was imported again")
+	default:
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("already seen envelope emitted event %s", event.Event)
+	default:
+	}
 	require.Equal(t, int32(1), calls.Load())
 	require.Equal(t, int32(1), validations.Load())
 }
 
-func TestExecutionPayloadServiceRejectsUnvalidatedEnvelopeWithIndicesPending(t *testing.T) {
+func TestExecutionPayloadServiceRejectsEnvelopeThatFailsValidationWithoutImporting(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), fcu, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
@@ -1138,7 +1624,10 @@ func TestExecutionPayloadServiceRejectsUnvalidatedEnvelopeWithIndicesPending(t *
 
 	blockRoot := common.HexToHash("0x1234")
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	fcu.OnExecutionPayloadErr = forkchoice.ErrExecutionPayloadEnvelopeIndicesPending
+	fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+		t.Error("import ran")
+		return nil
+	}
 	fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
 		return errors.New("forged signature")
 	}
@@ -1147,6 +1636,8 @@ func TestExecutionPayloadServiceRejectsUnvalidatedEnvelopeWithIndicesPending(t *
 	err := service.ProcessMessage(t.Context(), nil, envelope)
 
 	require.ErrorContains(t, err, "forged signature")
+	require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	require.NotErrorIs(t, err, ErrIgnore)
 	impl := service.(*executionPayloadService)
 	require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 	select {
@@ -1154,58 +1645,55 @@ func TestExecutionPayloadServiceRejectsUnvalidatedEnvelopeWithIndicesPending(t *
 		t.Fatalf("unvalidated envelope emitted event %s", event.Event)
 	default:
 	}
-	token, claimErr := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), blockRoot, 1)
-	require.NoError(t, claimErr)
-	fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+	requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
 }
 
-func TestExecutionPayloadServiceIgnoresIndicesPendingWhenRevalidationCrossesFinality(t *testing.T) {
+func TestExecutionPayloadServiceDropsQueuedEnvelopeWhenFinalityPassesItsSlot(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), fcu, cfg, emitter)
-	service.(*executionPayloadService).pending.stopAndWait()
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 1)
 	subscription := emitter.Operation().Subscribe(events)
 	defer subscription.Unsubscribe()
 	blockRoot := common.HexToHash("0x1234")
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
-	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 3}
-	fcu.OnExecutionPayloadErr = forkchoice.ErrExecutionPayloadEnvelopeIndicesPending
-	validationStarted := make(chan struct{})
-	releaseValidation := make(chan struct{})
-	fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
-		close(validationStarted)
-		<-releaseValidation
-		finalizedSlot := fcu.FinalizedCheckpointVal.Epoch * cfg.SlotsPerEpoch
-		return fmt.Errorf("%w: envelope slot %d is before finalized slot %d", forkchoice.ErrIgnore, envelope.Message.Payload.SlotNumber, finalizedSlot)
-	}
-	done := make(chan error, 1)
-	go func() { done <- service.ProcessMessage(t.Context(), nil, envelope) }()
-	<-validationStarted
-	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 4}
-	close(releaseValidation)
 
-	err := <-done
-	require.ErrorIs(t, err, ErrIgnore)
-	impl := service.(*executionPayloadService)
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+
+	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Epoch: 4}
+	fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+		t.Error("validation ran")
+		return nil
+	}
+	fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+		t.Error("import ran")
+		return nil
+	}
+
+	impl.pending.processPending(t.Context())
+
+	require.Zero(t, impl.pending.count.Load())
+	require.Zero(t, impl.pendingBytes.Load())
 	require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{blockRoot, 1}))
 	select {
 	case event := <-events:
 		t.Fatalf("finalized envelope emitted event %s", event.Event)
 	default:
 	}
-	token, claimErr := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), blockRoot, 1)
-	require.NoError(t, claimErr)
-	fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
+	requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
 }
 
 func TestExecutionPayloadServiceAcceptsPersistenceFailureWithoutMarkingSeen(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	fcu := mock_services.NewForkChoiceStorageMock(t)
 	emitter := beaconevents.NewEventEmitter()
-	service := NewExecutionPayloadService(canceledPendingQueueContext(t), fcu, cfg, emitter)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), fcu, newTestEnvelopeClock(1_000_000), cfg, emitter, nil)
 	service.(*executionPayloadService).pending.stopAndWait()
 	events := make(chan *beaconevents.EventStream, 2)
 	subscription := emitter.Operation().Subscribe(events)
@@ -1214,24 +1702,27 @@ func TestExecutionPayloadServiceAcceptsPersistenceFailureWithoutMarkingSeen(t *t
 	blockRoot := common.HexToHash("0x1234")
 	fcu.Blocks[blockRoot] = newTestGloasBlock(100, 1)
 	var calls atomic.Int32
+	imports := make(chan struct{}, 2)
 	fcu.OnExecutionPayloadFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool) error {
 		calls.Add(1)
+		imports <- struct{}{}
 		return forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed
 	}
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
 	impl := service.(*executionPayloadService)
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
-	require.Equal(t, beaconevents.OpExecutionPayloadGossip, (<-events).Event)
+	require.Equal(t, beaconevents.OpExecutionPayloadGossip, receiveWithTimeout(t, events, "first gossip event was not emitted").Event)
+	receiveWithTimeout(t, imports, "first payload import did not run")
 	seenKey := seenEnvelopeKey{blockRoot, 1}
+	requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
 	require.False(t, impl.seenEnvelopesCache.Contains(seenKey))
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
-	require.Equal(t, beaconevents.OpExecutionPayloadGossip, (<-events).Event)
+	require.Equal(t, beaconevents.OpExecutionPayloadGossip, receiveWithTimeout(t, events, "second gossip event was not emitted").Event)
+	receiveWithTimeout(t, imports, "second payload import did not run")
+	requireEnvelopeImportReleased(t, fcu, blockRoot, 1)
 	require.False(t, impl.seenEnvelopesCache.Contains(seenKey))
 	require.Equal(t, int32(2), calls.Load())
-	token, err := fcu.ClaimExecutionPayloadEnvelopeForGossip(t.Context(), blockRoot, 1)
-	require.NoError(t, err)
-	fcu.FinishExecutionPayloadEnvelopeForGossip(token, false)
 }
 
 func TestExecutionPayloadServicePendingEnvelopeExpiry(t *testing.T) {
@@ -1241,6 +1732,7 @@ func TestExecutionPayloadServicePendingEnvelopeExpiry(t *testing.T) {
 
 	// Use a stopped queue so expiry is processed explicitly.
 	impl := &executionPayloadService{
+		ctx:             t.Context(),
 		forkchoiceStore: forkchoiceMock,
 		beaconCfg:       cfg,
 		emitters:        beaconevents.NewEventEmitter(),
@@ -1281,9 +1773,11 @@ func TestExecutionPayloadServicePendingEnvelopeProcessing(t *testing.T) {
 
 	// Use a stopped queue so pending jobs are processed explicitly.
 	impl := &executionPayloadService{
-		forkchoiceStore: forkchoiceMock,
-		beaconCfg:       cfg,
-		emitters:        beaconevents.NewEventEmitter(),
+		ctx:                   t.Context(),
+		forkchoiceStore:       forkchoiceMock,
+		beaconCfg:             cfg,
+		emitters:              beaconevents.NewEventEmitter(),
+		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
 	}
 	impl.pending = impl.newPendingQueue(canceledPendingQueueContext(t))
 	impl.pending.stopAndWait()
@@ -1329,9 +1823,11 @@ func TestExecutionPayloadServiceMultiplePendingForSameBlock(t *testing.T) {
 	ctx := t.Context()
 
 	impl := &executionPayloadService{
-		forkchoiceStore: forkchoiceMock,
-		beaconCfg:       cfg,
-		emitters:        beaconevents.NewEventEmitter(),
+		ctx:                   t.Context(),
+		forkchoiceStore:       forkchoiceMock,
+		beaconCfg:             cfg,
+		emitters:              beaconevents.NewEventEmitter(),
+		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
 	}
 	impl.pending = impl.newPendingQueue(canceledPendingQueueContext(t))
 	impl.pending.stopAndWait()
@@ -1373,6 +1869,7 @@ func TestExecutionPayloadServicePendingQueueCap(t *testing.T) {
 	seenCache, err := lru.New[seenEnvelopeKey, struct{}]("seen_envelopes", seenEnvelopeCacheSize)
 	require.NoError(t, err)
 	impl := &executionPayloadService{
+		ctx:                t.Context(),
 		forkchoiceStore:    forkchoiceMock,
 		beaconCfg:          cfg,
 		emitters:           beaconevents.NewEventEmitter(),
@@ -1386,7 +1883,7 @@ func TestExecutionPayloadServicePendingQueueCap(t *testing.T) {
 	blockRoot := common.HexToHash("0xffff")
 	envelope := newTestSignedEnvelope(100, blockRoot, 999)
 
-	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 	require.ErrorIs(t, err, errPendingJobQueueFull)
 	require.False(t, queued)
 
@@ -1404,6 +1901,7 @@ func TestExecutionPayloadServicePendingQueueCapConcurrent(t *testing.T) {
 	seenCache, err := lru.New[seenEnvelopeKey, struct{}]("seen_envelopes", seenEnvelopeCacheSize)
 	require.NoError(t, err)
 	impl := &executionPayloadService{
+		ctx:                t.Context(),
 		forkchoiceStore:    forkchoiceMock,
 		beaconCfg:          cfg,
 		emitters:           beaconevents.NewEventEmitter(),
@@ -1419,7 +1917,7 @@ func TestExecutionPayloadServicePendingQueueCapConcurrent(t *testing.T) {
 		wg.Go(func() {
 			blockRoot := common.Hash{byte(i), byte(i >> 8)}
 			envelope := newTestSignedEnvelope(100, blockRoot, uint64(10000+i))
-			_, _ = impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+			_, _ = impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 		})
 	}
 	wg.Wait()
@@ -1441,21 +1939,145 @@ func TestExecutionPayloadServicePendingQueueOwnsBoundedBytes(t *testing.T) {
 		return nil
 	}
 
-	largeTransaction := make([]byte, int(clparams.MaxChunkSize)-1024)
-	for i := range 5 {
+	largeTransaction := make([]byte, int(clparams.MaxPayloadSize)-1024)
+	for i := range 7 {
 		root := common.Hash{byte(i + 1)}
 		envelope := newTestSignedEnvelope(100, root, uint64(i+1))
 		envelope.Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{largeTransaction})
+		signEnvelope(envelope, testEnvelopeKey("builder", i+1))
 		err := service.ProcessMessage(t.Context(), nil, envelope)
 		require.ErrorIs(t, err, ErrIgnore)
-		if i == 4 {
+		if i == 6 {
 			require.ErrorContains(t, err, "capacity reached")
 		}
 	}
 
 	impl := service.(*executionPayloadService)
-	require.Equal(t, int32(4), impl.pending.count.Load())
+	require.Equal(t, int32(6), impl.pending.count.Load())
 	require.Zero(t, forkchoiceAdmissions.Load())
+}
+
+func TestExecutionPayloadServiceQueuesValidatedEnvelopeWhenBackgroundImportBytesAreExhausted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &clparams.MainnetBeaconConfig
+		fcu := mock_services.NewForkChoiceStorageMock(t)
+		observer := &pendingHoldSeenObserver{
+			ForkChoiceStorageMock: fcu,
+			seenKey:               seenEnvelopeKey{common.Hash{5}, 5},
+		}
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), observer, newTestEnvelopeClock(1_000_000), cfg, beaconevents.NewEventEmitter(), nil)
+		impl := service.(*executionPayloadService)
+		observer.service = impl
+		impl.pending.stopAndWait()
+		largeTransaction := make([]byte, int(clparams.MaxChunkSize)-1024)
+		envelopes := make([]*cltypes.SignedExecutionPayloadEnvelope, 6)
+		for i := range envelopes {
+			slot := uint64(100)
+			if i == 4 {
+				slot = 200
+			}
+			root := common.Hash{byte(i + 1)}
+			builderIndex := uint64(i + 1)
+			fcu.Blocks[root] = newTestGloasBlock(slot, builderIndex)
+			envelopes[i] = newTestSignedEnvelope(slot, root, builderIndex)
+			envelopes[i].Message.Payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{largeTransaction})
+		}
+
+		importsStarted := make(chan struct{}, len(envelopes))
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+		var imports atomic.Int32
+		fcu.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+			imports.Add(1)
+			importsStarted <- struct{}{}
+			<-release
+			return nil
+		}
+
+		for _, envelope := range envelopes[:4] {
+			require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+		}
+		for range 4 {
+			receiveWithTimeout(t, importsStarted, "payload import did not start")
+		}
+
+		fifth := envelopes[4]
+		err := service.ProcessMessage(t.Context(), nil, fifth)
+		require.ErrorIs(t, err, ErrIgnore)
+		require.Equal(t, int32(1), impl.pending.count.Load())
+		require.Equal(t, uint64(fifth.EncodingSizeSSZ()), impl.pendingBytes.Load())
+		require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{fifth.Message.BeaconBlockRoot, fifth.Message.BuilderIndex}))
+		requireEnvelopeImportReleased(t, fcu, fifth.Message.BeaconBlockRoot, fifth.Message.BuilderIndex)
+		_, _, ok := fcu.TryBeginPayloadPreparation(t.Context(), 200, 201)
+		require.False(t, ok)
+
+		releaseOnce.Do(func() { close(release) })
+		synctest.Wait()
+		_, finish, available := fcu.TryBeginPayloadPreparation(t.Context(), 100, 101)
+		require.True(t, available)
+		if available {
+			finish()
+		}
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelopes[5]))
+		receiveWithTimeout(t, importsStarted, "sixth payload import did not start")
+
+		impl.pending.processPending(t.Context())
+		receiveWithTimeout(t, importsStarted, "pending payload import did not start")
+		require.Zero(t, impl.pending.count.Load())
+		require.Zero(t, impl.pendingBytes.Load())
+		require.True(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{fifth.Message.BeaconBlockRoot, fifth.Message.BuilderIndex}))
+		_, finish, ok = fcu.TryBeginPayloadPreparation(t.Context(), 200, 201)
+		require.True(t, ok)
+		finish()
+		require.Equal(t, int32(6), imports.Load())
+		require.NotContains(t, observer.seenAtBegins, true)
+	})
+}
+
+func TestExecutionPayloadServiceIgnoresEnvelopeWhenBackgroundImportBytesAreExhaustedAndPendingQueueRefuses(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		occupy func(t *testing.T, impl *executionPayloadService, envelope *cltypes.SignedExecutionPayloadEnvelope)
+	}{
+		{name: "pending bytes full", occupy: func(_ *testing.T, impl *executionPayloadService, _ *cltypes.SignedExecutionPayloadEnvelope) {
+			impl.pendingBytes.Store(maxPendingEnvelopeBytes)
+		}},
+		{name: "already pending", occupy: func(t *testing.T, impl *executionPayloadService, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			queued, err := impl.queuePendingEnvelope(envelope.Message.BeaconBlockRoot, envelope, time.Now())
+			require.NoError(t, err)
+			require.True(t, queued)
+			key, err := newPendingEnvelopeKey(envelope.Message.BeaconBlockRoot, envelope)
+			require.NoError(t, err)
+			job, ok := impl.pending.jobs.Load(key)
+			require.True(t, ok)
+			job.(*pendingJob[*pendingEnvelopeJob]).msg.finishPendingEnvelope()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			impl := service.(*executionPayloadService)
+			root := common.Hash{1}
+			fcu.Blocks[root] = newTestGloasBlock(100, 1)
+			envelope := newTestSignedEnvelope(100, root, 1)
+			tc.occupy(t, impl, envelope)
+			pendingCount, pendingBytes := impl.pending.count.Load(), impl.pendingBytes.Load()
+			require.True(t, impl.backgroundImportBytes.TryAcquire(int64(maxBackgroundImportBytes)))
+
+			err := service.ProcessMessage(t.Context(), nil, envelope)
+
+			require.ErrorIs(t, err, ErrIgnore)
+			require.Equal(t, pendingCount, impl.pending.count.Load())
+			require.Equal(t, pendingBytes, impl.pendingBytes.Load())
+			require.False(t, impl.seenEnvelopesCache.Contains(seenEnvelopeKey{root, 1}))
+			requireEnvelopeImportReleased(t, fcu, root, 1)
+			_, finish, ok := fcu.TryBeginPayloadPreparation(t.Context(), 100, 101)
+			require.True(t, ok)
+			finish()
+			impl.backgroundImportBytes.Release(int64(maxBackgroundImportBytes))
+			require.True(t, impl.backgroundImportBytes.TryAcquire(int64(maxBackgroundImportBytes)))
+		})
+	}
 }
 
 func TestExecutionPayloadServiceProcessesEnvelopeWhenBlockArrivesAfterAdmission(t *testing.T) {
@@ -1484,30 +2106,149 @@ func TestExecutionPayloadServiceProcessesEnvelopeWhenBlockArrivesAfterAdmission(
 	require.Zero(t, service.(*executionPayloadService).pendingBytes.Load())
 }
 
-func TestExecutionPayloadServiceProcessesEnvelopeWhenBlockArrivesBeforeAdmission(t *testing.T) {
-	service, forkchoiceMock := setupExecutionPayloadService(t)
+// The envelope was ignored on gossip while its block was unknown, so it was not
+// forwarded; once it validates from the pending queue it must be published.
+func TestExecutionPayloadServiceRepublishesPendingEnvelopeAfterBlockArrives(t *testing.T) {
+	gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
+	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
 	blockRoot := common.Hash{1}
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
-	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
-	var calls atomic.Int32
-	forkchoiceMock.OnExecutionPayloadFn = func(_ context.Context, got *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error {
-		require.Same(t, envelope, got)
-		require.True(t, checkBlobData)
-		require.True(t, validatePayload)
-		calls.Add(1)
-		return nil
-	}
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
 
-	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
-	require.Equal(t, int32(1), calls.Load())
-	require.Zero(t, service.(*executionPayloadService).pending.count.Load())
-	require.Zero(t, service.(*executionPayloadService).pendingBytes.Load())
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+	gossipMock.EXPECT().RelayBackground(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	impl.pending.processPending(t.Context())
+
+	require.Zero(t, impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServiceRepublishesPendingEnvelopeOnItsSlotFork(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch, cfg.HezeForkEpoch = 0, 0, 0, 4
+	cfg.InitializeForkSchedule()
+	now := time.Unix(int64(1_000_000*cfg.SecondsPerSlot), 0)
+	clock := eth_clock.NewEthereumClockWithNow(0, common.Hash{}, &cfg, func() time.Time { return now })
+	envelopeDigest, err := clock.ComputeForkDigest(100 / cfg.SlotsPerEpoch)
+	require.NoError(t, err)
+	currentDigest, err := clock.CurrentForkDigest()
+	require.NoError(t, err)
+	require.NotEqual(t, envelopeDigest, currentDigest)
+
+	gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
+	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+	service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, clock, &cfg, beaconevents.NewEventEmitter(), gossipMock)
+	impl := service.(*executionPayloadService)
+	impl.pending.stopAndWait()
+	blockRoot := common.Hash{1}
+	envelope := signEnvelopeWithConfig(&cfg, newTestSignedEnvelope(100, blockRoot, 1), testEnvelopeKey("builder", 1))
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+	gossipMock.EXPECT().RelayBackground(envelopeDigest, gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+	impl.pending.processPending(t.Context())
+
+	require.Zero(t, impl.pending.count.Load())
+}
+
+func TestExecutionPayloadServicePendingEnvelopePublicationUsesGossipVerdict(t *testing.T) {
+	t.Run("gossip validation failure", func(t *testing.T) {
+		gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
+		forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+		impl := service.(*executionPayloadService)
+		impl.pending.stopAndWait()
+		blockRoot := common.Hash{1}
+		envelope := newTestSignedEnvelope(100, blockRoot, 1)
+		forkchoiceMock.ValidateExecutionPayloadEnvelopeForGossipErr = errors.New("invalid signature")
+
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+		forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		impl.pending.processPending(t.Context())
+
+		require.False(t, forkchoiceMock.OnExecutionPayloadCalled)
+		require.Zero(t, impl.pending.count.Load())
+	})
+
+	t.Run("import failure after acceptance", func(t *testing.T) {
+		gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
+		forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
+		service := NewExecutionPayloadService(t.Context(), newTestHeadSyncedData(t), forkchoiceMock, newTestEnvelopeClock(1_000_000), &clparams.MainnetBeaconConfig, beaconevents.NewEventEmitter(), gossipMock)
+		impl := service.(*executionPayloadService)
+		impl.pending.stopAndWait()
+		blockRoot := common.Hash{1}
+		envelope := newTestSignedEnvelope(100, blockRoot, 1)
+		encoded, err := envelope.EncodeSSZ(nil)
+		require.NoError(t, err)
+		imported := make(chan struct{})
+		forkchoiceMock.OnExecutionPayloadAtFn = func(context.Context, *cltypes.SignedExecutionPayloadEnvelope, bool, bool, time.Time) error {
+			close(imported)
+			return forkchoice.ErrInvalidExecutionPayloadEnvelope
+		}
+
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, envelope), ErrIgnore)
+		forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		gossipMock.EXPECT().RelayBackground(gomock.Any(), gossip.TopicNameExecutionPayload, encoded, gomock.Any()).Return(nil).Times(1)
+		impl.pending.processPending(t.Context())
+		receiveWithTimeout(t, imported, "pending envelope was not imported")
+
+		require.Zero(t, impl.pending.count.Load())
+	})
+}
+
+func TestExecutionPayloadServiceProcessesEnvelopeWhenBlockArrivesBeforeAdmission(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, forkchoiceMock := setupExecutionPayloadService(t)
+		blockRoot := common.Hash{1}
+		envelope := newTestSignedEnvelope(100, blockRoot, 1)
+		forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
+		type importCall struct {
+			envelope        *cltypes.SignedExecutionPayloadEnvelope
+			checkBlobData   bool
+			validatePayload bool
+		}
+		imports := make(chan importCall, 1)
+		forkchoiceMock.OnExecutionPayloadFn = func(_ context.Context, got *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool) error {
+			imports <- importCall{got, checkBlobData, validatePayload}
+			return nil
+		}
+
+		require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+		select {
+		case got := <-imports:
+			require.Same(t, envelope, got.envelope)
+			require.True(t, got.checkBlobData)
+			require.True(t, got.validatePayload)
+		case <-time.After(5 * time.Second):
+			t.Fatal("payload import did not run")
+		}
+		claimCtx, cancelClaim := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancelClaim()
+		_, err := forkchoiceMock.ClaimExecutionPayloadEnvelopeForGossip(claimCtx, blockRoot, 1)
+		require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)
+		synctest.Wait()
+		_, finish, available := forkchoiceMock.TryBeginPayloadPreparation(t.Context(), 100, 100)
+		require.True(t, available)
+		if available {
+			finish()
+		}
+		require.Zero(t, service.(*executionPayloadService).pending.count.Load())
+		require.Zero(t, service.(*executionPayloadService).pendingBytes.Load())
+	})
 }
 
 func TestExecutionPayloadServicePendingByteAdmissionConcurrent(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
 	impl := &executionPayloadService{
+		ctx:             t.Context(),
 		forkchoiceStore: forkchoiceMock,
 		beaconCfg:       cfg,
 		emitters:        beaconevents.NewEventEmitter(),
@@ -1529,7 +2270,6 @@ func TestExecutionPayloadServicePendingByteAdmissionConcurrent(t *testing.T) {
 				common.Hash{byte(i), byte(i >> 8)},
 				newTestSignedEnvelope(100, common.Hash{byte(i), byte(i >> 8)}, uint64(i+1)),
 				time.Now(),
-				true,
 			)
 			results <- result{queued: queued, err: err}
 		})
@@ -1573,7 +2313,7 @@ func TestExecutionPayloadServiceConcurrentDuplicateRemovalConservesOwnership(t *
 	impl := service.(*executionPayloadService)
 	blockRoot := common.Hash{1}
 	envelope := newTestSignedEnvelope(100, blockRoot, 1)
-	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+	queued, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 	require.NoError(t, err)
 	require.True(t, queued)
 	forkchoiceMock.Blocks[blockRoot] = newTestGloasBlock(100, 1)
@@ -1587,7 +2327,7 @@ func TestExecutionPayloadServiceConcurrentDuplicateRemovalConservesOwnership(t *
 	})
 	for range 50 {
 		wg.Go(func() {
-			_, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now(), true)
+			_, err := impl.queuePendingEnvelope(blockRoot, envelope, time.Now())
 			results <- err
 		})
 	}
@@ -1664,4 +2404,310 @@ func TestValidateEnvelopeLimitsRequiresWithdrawalsList(t *testing.T) {
 
 	envelope.Payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 	require.NoError(t, validateEnvelopeLimits(&cfg, envelope))
+}
+
+func TestExecutionPayloadServiceRejectsEnvelopeForInvalidBlock(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	blockRoot := common.HexToHash("0x1234")
+	fcu.InvalidBlocks = map[common.Hash]struct{}{blockRoot: {}}
+	malformed := newTestSignedEnvelope(100, blockRoot, 1)
+	malformed.Message.Payload.Withdrawals = nil
+
+	for _, envelope := range []*cltypes.SignedExecutionPayloadEnvelope{newTestSignedEnvelope(100, blockRoot, 1), malformed} {
+		err := service.ProcessMessage(t.Context(), nil, envelope)
+		require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+		require.NotErrorIs(t, err, ErrIgnore)
+	}
+	impl := service.(*executionPayloadService)
+	require.Zero(t, impl.pending.count.Load())
+	require.Zero(t, impl.pendingBytes.Load())
+}
+
+func TestExecutionPayloadServiceDropsPendingEnvelopeWhenBlockIsInvalid(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	blockRoot := common.HexToHash("0x1234")
+	require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 1)), ErrIgnore)
+	impl := service.(*executionPayloadService)
+	require.Equal(t, int32(1), impl.pending.count.Load())
+
+	fcu.InvalidBlocks = map[common.Hash]struct{}{blockRoot: {}}
+	impl.pending.processPending(t.Context())
+
+	require.Zero(t, impl.pending.count.Load())
+	require.Zero(t, impl.pendingBytes.Load())
+}
+
+func (q *pendingJobQueue[K, M]) stopAndWait() {
+	q.cancelLoop()
+	q.loopWG.Wait()
+}
+
+type duplicatePath struct {
+	name  string
+	setup func(service *executionPayloadService, fcu *mock_services.ForkChoiceStorageMock, blockRoot common.Hash)
+}
+
+func duplicatePaths() []duplicatePath {
+	return []duplicatePath{
+		{
+			name: "seen cache",
+			setup: func(service *executionPayloadService, _ *mock_services.ForkChoiceStorageMock, blockRoot common.Hash) {
+				service.seenEnvelopesCache.Add(seenEnvelopeKey{blockRoot, 1}, struct{}{})
+			},
+		},
+		{
+			name: "claim error",
+			setup: func(_ *executionPayloadService, fcu *mock_services.ForkChoiceStorageMock, blockRoot common.Hash) {
+				token, _ := fcu.ClaimExecutionPayloadEnvelopeForGossip(context.Background(), blockRoot, 1)
+				fcu.FinishExecutionPayloadEnvelopeForGossip(token, true)
+			},
+		},
+		{
+			name: "lookup with persisted envelope",
+			setup: func(_ *executionPayloadService, fcu *mock_services.ForkChoiceStorageMock, blockRoot common.Hash) {
+				fcu.Envelopes[blockRoot] = newTestSignedEnvelope(100, blockRoot, 1)
+			},
+		},
+	}
+}
+
+// processDuplicate sends a duplicate of an envelope that this node already holds, through the gossip path
+// or through the pending queue, and returns the gossip verdict (nil for the pending path).
+func processDuplicate(t *testing.T, service ExecutionPayloadService, fcu *mock_services.ForkChoiceStorageMock, duplicate *cltypes.SignedExecutionPayloadEnvelope, block *cltypes.SignedBeaconBlock, pending bool, path duplicatePath) error {
+	t.Helper()
+	impl := service.(*executionPayloadService)
+	blockRoot := duplicate.Message.BeaconBlockRoot
+	if pending {
+		require.ErrorIs(t, service.ProcessMessage(t.Context(), nil, duplicate), ErrIgnore)
+		require.Equal(t, int32(1), impl.pending.count.Load())
+	}
+	fcu.Blocks[blockRoot] = block
+	path.setup(impl, fcu, blockRoot)
+	if pending {
+		impl.pending.processPending(t.Context())
+		require.Zero(t, impl.pending.count.Load(), "a duplicate leaves the pending queue")
+		return nil
+	}
+	return service.ProcessMessage(t.Context(), nil, duplicate)
+}
+
+func TestExecutionPayloadServiceDuplicateIsValidatedAndRecorded(t *testing.T) {
+	blockHash := common.HexToHash("0xb10c")
+	for _, pending := range []bool{false, true} {
+		for _, path := range duplicatePaths() {
+			for _, valid := range []bool{true, false} {
+				t.Run(fmt.Sprintf("pending=%v %s valid=%v", pending, path.name, valid), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						service, fcu := setupExecutionPayloadService(t)
+						duplicate := newTestSignedEnvelope(100, common.HexToHash("0x1234"), 1)
+						duplicate.Message.Payload.BlockHash = blockHash
+						duplicate.Message.Payload.GasLimit = 31_000_000
+						signEnvelope(duplicate, testEnvelopeKey("builder", 1))
+						var validations atomic.Int32
+						fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+							validations.Add(1)
+							if valid {
+								return nil
+							}
+							return errors.New("too many transactions")
+						}
+
+						err := processDuplicate(t, service, fcu, duplicate, newTestGloasBlockWithBidHash(100, 1, blockHash), pending, path)
+
+						require.Equal(t, int32(1), validations.Load())
+						require.False(t, fcu.OnExecutionPayloadCalled)
+						switch {
+						case valid:
+							require.Equal(t, map[common.Hash]uint64{blockHash: 31_000_000}, fcu.GossipExecutionPayloadGasLimitMap)
+							if !pending {
+								require.ErrorIs(t, err, ErrIgnore)
+							}
+						default:
+							require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+							if !pending {
+								require.ErrorIs(t, err, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+								require.NotErrorIs(t, err, ErrIgnore)
+							}
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestExecutionPayloadServiceDuplicateSkipsValidation(t *testing.T) {
+	recordedHash := common.HexToHash("0xb10c")
+	for _, pending := range []bool{false, true} {
+		for _, path := range duplicatePaths() {
+			for _, recorded := range []bool{true, false} {
+				t.Run(fmt.Sprintf("pending=%v %s recorded=%v", pending, path.name, recorded), func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						service, fcu := setupExecutionPayloadService(t)
+						duplicate := newTestSignedEnvelope(100, common.HexToHash("0x1234"), 1)
+						bidHash := recordedHash
+						if recorded {
+							duplicate.Message.Payload.BlockHash = recordedHash
+							fcu.RecordGossipExecutionPayload(recordedHash, 31_000_000)
+						} else {
+							duplicate.Message.Payload.BlockHash = common.HexToHash("0xdead")
+						}
+						signEnvelope(duplicate, testEnvelopeKey("builder", 1))
+						var validations atomic.Int32
+						fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+							validations.Add(1)
+							return nil
+						}
+
+						err := processDuplicate(t, service, fcu, duplicate, newTestGloasBlockWithBidHash(100, 1, bidHash), pending, path)
+
+						if !pending {
+							require.ErrorIs(t, err, ErrIgnore)
+						}
+						require.Zero(t, validations.Load())
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestExecutionPayloadServiceConcurrentDuplicatesValidateOneAtATime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		blockRoot, blockHash := common.HexToHash("0x1234"), common.HexToHash("0xb10c")
+		fcu.Blocks[blockRoot] = newTestGloasBlockWithBidHash(100, 1, blockHash)
+		service.(*executionPayloadService).seenEnvelopesCache.Add(seenEnvelopeKey{blockRoot, 1}, struct{}{})
+		var validations atomic.Int32
+		release := make(chan struct{})
+		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+			validations.Add(1)
+			<-release
+			return errors.New("bad signature")
+		}
+		const copies = 8
+		results := make(chan error, copies)
+		for i := range copies {
+			forged := newTestSignedEnvelope(100, blockRoot, 1)
+			forged.Message.Payload.BlockHash = blockHash
+			forged.Signature[0] = byte(i + 1)
+			go func() { results <- service.ProcessMessage(t.Context(), nil, forged) }()
+		}
+		synctest.Wait()
+
+		require.Equal(t, int32(1), validations.Load())
+		for range copies - 1 {
+			require.ErrorIs(t, <-results, ErrIgnore)
+		}
+		close(release)
+		require.ErrorIs(t, <-results, forkchoice.ErrInvalidExecutionPayloadEnvelope)
+	})
+}
+
+func TestExecutionPayloadServiceDuplicateOfOtherPayloadIsNotBlocked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		impl := service.(*executionPayloadService)
+		hashA, hashB := common.HexToHash("0xa"), common.HexToHash("0xb")
+		rootA, rootB := common.HexToHash("0x1"), common.HexToHash("0x2")
+		validatingA, release := make(chan struct{}), make(chan struct{})
+		releaseA := sync.OnceFunc(func() { close(release) })
+		defer releaseA()
+		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(envelope *cltypes.SignedExecutionPayloadEnvelope) error {
+			if envelope.Message.Payload.BlockHash == hashA {
+				close(validatingA)
+				<-release
+			}
+			return nil
+		}
+		send := func(root, hash common.Hash) chan error {
+			fcu.Blocks[root] = newTestGloasBlockWithBidHash(100, 1, hash)
+			impl.seenEnvelopesCache.Add(seenEnvelopeKey{root, 1}, struct{}{})
+			duplicate := newTestSignedEnvelope(100, root, 1)
+			duplicate.Message.Payload.BlockHash = hash
+			result := make(chan error, 1)
+			go func() { result <- service.ProcessMessage(t.Context(), nil, duplicate) }()
+			return result
+		}
+		resultA := send(rootA, hashA)
+		<-validatingA
+
+		require.ErrorIs(t, <-send(rootB, hashB), ErrIgnore)
+
+		_, ok := fcu.GetGossipExecutionPayloadGasLimit(hashB)
+		require.True(t, ok)
+		releaseA()
+		require.ErrorIs(t, <-resultA, ErrIgnore)
+		_, ok = fcu.GetGossipExecutionPayloadGasLimit(hashA)
+		require.True(t, ok)
+	})
+}
+
+func TestExecutionPayloadServiceCanceledClaimIsNotADuplicate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		service, fcu := setupExecutionPayloadService(t)
+		blockRoot, blockHash := common.HexToHash("0x1234"), common.HexToHash("0xb10c")
+		fcu.Blocks[blockRoot] = newTestGloasBlockWithBidHash(100, 1, blockHash)
+		fcu.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+			return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, context.Canceled
+		}
+		var validations atomic.Int32
+		fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+			validations.Add(1)
+			return nil
+		}
+		envelope := newTestSignedEnvelope(100, blockRoot, 1)
+		envelope.Message.Payload.BlockHash = blockHash
+
+		err := service.ProcessMessage(t.Context(), nil, envelope)
+
+		require.ErrorIs(t, err, ErrIgnore)
+		require.Zero(t, validations.Load())
+		require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+	})
+}
+
+func TestExecutionPayloadServiceDuplicateStateReplayFailureIsRememberedForOneSlot(t *testing.T) {
+	for _, replayErr := range []error{forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable} {
+		t.Run(replayErr.Error(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				service, fcu := setupExecutionPayloadService(t)
+				blockRoot, blockHash := common.HexToHash("0x1234"), common.HexToHash("0xb10c")
+				fcu.Blocks[blockRoot] = newTestGloasBlockWithBidHash(100, 1, blockHash)
+				service.(*executionPayloadService).seenEnvelopesCache.Add(seenEnvelopeKey{blockRoot, 1}, struct{}{})
+				var validations atomic.Int32
+				var validationFixed atomic.Bool
+				fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+					validations.Add(1)
+					if validationFixed.Load() {
+						return nil
+					}
+					return replayErr
+				}
+				send := func(copyID byte) error {
+					duplicate := newTestSignedEnvelope(100, blockRoot, 1)
+					duplicate.Message.Payload.BlockHash = blockHash
+					duplicate.Signature[0] = copyID
+					return service.ProcessMessage(t.Context(), nil, duplicate)
+				}
+
+				for i := range 4 {
+					require.ErrorIs(t, send(byte(i)), ErrIgnore)
+				}
+				slot := time.Duration(clparams.MainnetBeaconConfig.SecondsPerSlot) * time.Second
+				time.Sleep(slot - time.Second)
+				require.ErrorIs(t, send(4), ErrIgnore)
+				require.Equal(t, int32(1), validations.Load())
+				require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
+				require.Empty(t, fcu.PendingEnvelopeRoots)
+
+				time.Sleep(2 * time.Second)
+				validationFixed.Store(true)
+				require.ErrorIs(t, send(9), ErrIgnore)
+				require.Equal(t, int32(2), validations.Load())
+				_, ok := fcu.GetGossipExecutionPayloadGasLimit(blockHash)
+				require.True(t, ok)
+			})
+		})
+	}
 }

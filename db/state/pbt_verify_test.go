@@ -34,12 +34,7 @@ import (
 )
 
 func TestPBinVerifyStreamsRowsWithoutPointLookups(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 1024)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -58,12 +53,7 @@ func TestPBinVerifyStreamsRowsWithoutPointLookups(t *testing.T) {
 }
 
 func TestPBinVerifyDataKeepsOnlyUpperRows(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 1024)
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -97,7 +87,7 @@ func TestPBinVerifySerialManyStorageSlots(t *testing.T) {
 	selectPBinBinOnlyHash(t)
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertStateManyStorageSlots(t, db)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
 	agg.WaitForFiles()
 	convertPBinAt(t, db, agg, 7)
 
@@ -112,12 +102,7 @@ func TestPBinVerifySerialManyStorageSlots(t *testing.T) {
 }
 
 func TestPBinVerifySerialUsesPlannedRangeOffsets(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 1024)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -152,12 +137,7 @@ type pbinUnreferencedRowSelector func(*testing.T, map[string][]byte) ([]byte, []
 
 func verifyPBinRejectsUnreferencedRow(t *testing.T, selectRow pbinUnreferencedRowSelector) {
 	t.Helper()
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 1024)
 	rows := pbinCommitmentRows(t, agg)
 	extraKey, extraValue := selectRow(t, rows)
 	require.NotEmpty(t, extraKey)
@@ -312,12 +292,7 @@ func pbinUnreferencedRowAboveChainDepth(t *testing.T, rows map[string][]byte) ([
 }
 
 func TestPBinVerifyCountsActualRootPointReads(t *testing.T) {
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 1024)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 1024)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -349,12 +324,7 @@ func TestPBinVerifyStorageRowsStayBounded(t *testing.T) {
 		maxLiveRows  = 1024
 		maxLiveBytes = 1 << 20
 	)
-	selectPBinBinOnlyHash(t)
-	db, agg := temporal.Open(t, 8)
-	writePBinConvertStateN(t, db, 4096)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, unboundedFinalityCtx, false))
-	agg.WaitForFiles()
-	convertPBinAt(t, db, agg, 7)
+	db, agg := convertedPBinDB(t, 4096)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()

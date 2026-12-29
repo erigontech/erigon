@@ -18,13 +18,16 @@ package seg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
@@ -115,6 +118,75 @@ func (w *multyBytesWriter) Compress() error                { return nil }
 func (w *multyBytesWriter) Reset()                         { w.buffer = nil }
 func (w *multyBytesWriter) SetMetadata([]byte)             {}
 func (w *multyBytesWriter) GetValuesOnCompressedPage() int { return w.pageSize }
+
+type stuckWriter struct {
+	multyBytesWriter
+	release chan struct{}
+	err     error
+}
+
+func (w *stuckWriter) Write(p []byte) (int, error) {
+	<-w.release
+	if w.err != nil {
+		return 0, w.err
+	}
+	return w.multyBytesWriter.Write(p)
+}
+
+func newStuckPagedWriter(t *testing.T, ctx context.Context, writeErr error, pages int) (*PagedWriter, *stuckWriter) {
+	t.Helper()
+	parent := &stuckWriter{multyBytesWriter: multyBytesWriter{pageSize: 2}, release: make(chan struct{}), err: writeErr}
+	w := NewPagedWriter(ctx, parent, true, 2)
+	for i := range 2 * pages {
+		require.NoError(t, w.Add(fmt.Appendf(nil, "k %d", i), fmt.Appendf(nil, "v %d", i)))
+	}
+	return w, parent
+}
+
+func TestPagedWriterAddReturnsWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errWrite := errors.New("no space left on device")
+		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+		close(parent.release)
+		synctest.Wait()
+
+		var err error
+		for i := 0; err == nil && i < 100; i++ {
+			err = w.Add([]byte("k"), []byte("v"))
+		}
+		require.ErrorIs(t, err, errWrite)
+	})
+}
+
+func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errWrite := errors.New("no space left on device")
+		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 4)
+		go func() {
+			synctest.Wait()
+			close(parent.release)
+		}()
+		require.ErrorIs(t, w.Flush(), errWrite)
+	})
+}
+
+func TestPagedWriterCancelledFlushReportsMissingPages(t *testing.T) {
+	for range 50 {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			w, parent := newStuckPagedWriter(t, ctx, nil, 7)
+			go func() {
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				close(parent.release)
+			}()
+			if err := w.Flush(); err == nil {
+				require.Equal(t, 7, w.PagesCompressed(), "Flush hides missing pages")
+			}
+		})
+	}
+}
 
 func TestPage(t *testing.T) {
 	sampling := 2
@@ -584,14 +656,15 @@ func TestReaderBinarySearch(t *testing.T) {
 
 	// Test 1: find every existing key
 	for i, k := range keys {
-		foundOffset, ok := g.BinarySearch(k, numPairs, getOffset)
+		foundOffset, ordinal, ok := g.BinarySearch(k, numPairs, getOffset)
 		require.True(t, ok, "key %d not found: %x", i, k)
 		require.Equal(t, offsets[i], foundOffset, "key %d: wrong offset", i)
+		require.Equal(t, uint64(i), ordinal, "key %d: wrong ordinal", i)
 	}
 
 	// Test 2: key smaller than all — should find first
 	smallKey := make([]byte, 20)
-	foundOffset, ok := g.BinarySearch(smallKey, numPairs, getOffset)
+	foundOffset, _, ok := g.BinarySearch(smallKey, numPairs, getOffset)
 	if ok {
 		require.Equal(t, offsets[0], foundOffset, "small key should find first entry")
 	}
@@ -601,7 +674,7 @@ func TestReaderBinarySearch(t *testing.T) {
 	for i := range bigKey {
 		bigKey[i] = 0xFF
 	}
-	_, ok = g.BinarySearch(bigKey, numPairs, getOffset)
+	_, _, ok = g.BinarySearch(bigKey, numPairs, getOffset)
 	require.False(t, ok, "big key should not be found")
 
 	// Test 4: MatchPrefix/MatchCmp on last key with prefix beyond it

@@ -19,9 +19,23 @@ package cltypes
 import (
 	"testing"
 
-	"github.com/erigontech/erigon/cl/merkle_tree"
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/merkle_tree"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/types"
 )
+
+func TestVersionedHashesFromCommitmentsPreservesOrder(t *testing.T) {
+	first, second := KZGCommitment{1}, KZGCommitment{2}
+	commitments := solid.NewStaticListSSZFromList([]*KZGCommitment{&first, &second}, 2, len(first))
+	want := []common.Hash{
+		types.KZGCommitment(first).ComputeVersionedHash(),
+		types.KZGCommitment(second).ComputeVersionedHash(),
+	}
+	require.Equal(t, want, VersionedHashesFromCommitments(commitments))
+}
 
 func TestKZGCommitmentCopy(t *testing.T) {
 	require := require.New(t)

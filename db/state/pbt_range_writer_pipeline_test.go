@@ -48,7 +48,6 @@ func pbinPipelineSnapshot(t *testing.T, run *pbinRangeWriterRun, leaves []state.
 	t.Helper()
 	root, err := run.write(t.Context(), leaves)
 	require.NoError(t, err)
-	pbinReviewRewritePersistedStateKey(t, run.agg)
 	return readPBinRangeWriterSnapshot(t, run.agg, root)
 }
 

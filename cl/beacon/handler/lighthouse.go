@@ -39,11 +39,12 @@ type LighthouseValidatorInclusionGlobal struct {
 
 // the block root hash of the highest numbered slot that actually exists
 func (a *ApiHandler) findEpochRoot(tx kv.Tx, epoch uint64) (common.Hash, error) {
+	firstSlot := epoch * a.beaconChainCfg.SlotsPerEpoch
 	var currentBlockRoot common.Hash
 	var err error
-	for i := (epoch+1)*a.beaconChainCfg.SlotsPerEpoch - 1; i >= epoch*a.beaconChainCfg.SlotsPerEpoch; i-- {
+	for remaining := a.beaconChainCfg.SlotsPerEpoch; remaining > 0; remaining-- {
 		// read the block roots from the back
-		currentBlockRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, i)
+		currentBlockRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, firstSlot+remaining-1)
 		if err != nil {
 			return common.Hash{}, err
 		}
@@ -56,10 +57,30 @@ func (a *ApiHandler) findEpochRoot(tx kv.Tx, epoch uint64) (common.Hash, error) 
 	return common.Hash{}, nil
 }
 
+// lastBlockOfEpoch returns the root and the slot of the last canonical block in the epoch. Historical
+// states have no entry for a missed slot, so the state at the end of an epoch has to be read there.
+func (a *ApiHandler) lastBlockOfEpoch(tx kv.Tx, epoch uint64) (common.Hash, uint64, error) {
+	root, err := a.findEpochRoot(tx, epoch)
+	if err != nil {
+		return common.Hash{}, 0, err
+	}
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
+		return common.Hash{}, 0, err
+	}
+	if slot == nil {
+		return common.Hash{}, 0, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no block found for this epoch"))
+	}
+	return root, *slot, nil
+}
+
 func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if epochSlotOverflows(epoch, a.beaconChainCfg.SlotsPerEpoch) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch slot range overflows"))
 	}
 	ret, ok := a.lighthouseInclusionCache.Load(epoch)
 	if ok {
@@ -120,7 +141,7 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 		if previousEpochParticipation == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 		}
-		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
 	}
 
 	// read the epoch datas first
@@ -139,17 +160,21 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for previous epoch"))
 	}
 
-	// read the validator set
-	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, slot)
+	_, lastSlot, err := a.lastBlockOfEpoch(tx, epoch)
 	if err != nil {
 		return nil, err
+	}
+	// read the validator set
+	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, lastSlot)
+	if err != nil {
+		return nil, historicalValidatorsError(err)
 	}
 	if validatorSet == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for current epoch"))
 	}
-	currentEpochParticipation, previousEpochParticipation, err := a.stateReader.ReadParticipations(tx, stateGetter, slot+(a.beaconChainCfg.SlotsPerEpoch-1))
+	currentEpochParticipation, previousEpochParticipation, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
 	if err != nil {
-		return nil, err
+		return nil, missingHistoryError(err)
 	}
 	if currentEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
@@ -157,13 +182,16 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 	if previousEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 	}
-	return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(epoch, epochData.TotalActiveBalance, prevEpochData.TotalActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+	inclusion := a.computeLighthouseValidatorInclusionGlobal(epochData.TotalActiveBalance, prevEpochData.TotalActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)
+	// Only historical states are final. Fork choice data of an epoch can still change.
+	a.lighthouseInclusionCache.Store(epoch, inclusion)
+	return newBeaconResponse(inclusion), nil
 }
 
-func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(epoch, currentActiveGwei, previousActiveGwei uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusionGlobal {
+func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(currentActiveGwei, previousActiveGwei uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusionGlobal {
 	var currentEpochTargetAttestingGwei, previousEpochTargetAttestingGwei, previousEpochHeadAttestingGwei uint64
-	for i := 0; i < validatorSet.Length(); i++ {
-		validatorBalance := validatorSet.Get(i).EffectiveBalance()
+	for i, validator := range validatorSet.All(0, validatorSet.Length()) {
+		validatorBalance := validator.EffectiveBalance()
 		prevFlags := cltypes.ParticipationFlags(previousEpochParticipation.Get(i))
 		currFlags := cltypes.ParticipationFlags(currentEpochParticipation.Get(i))
 		if prevFlags.HasFlag(int(a.beaconChainCfg.TimelyHeadFlagIndex)) {
@@ -176,16 +204,13 @@ func (a *ApiHandler) computeLighthouseValidatorInclusionGlobal(epoch, currentAct
 			previousEpochTargetAttestingGwei += validatorBalance
 		}
 	}
-	ret := &LighthouseValidatorInclusionGlobal{
+	return &LighthouseValidatorInclusionGlobal{
 		CurrentEpochActiveGwei:           currentActiveGwei,
 		PreviousEpochActiveGwei:          previousActiveGwei,
 		CurrentEpochTargetAttestingGwei:  currentEpochTargetAttestingGwei,
 		PreviousEpochTargetAttestingGwei: previousEpochTargetAttestingGwei,
 		PreviousEpochHeadAttestingGwei:   previousEpochHeadAttestingGwei,
 	}
-	a.lighthouseInclusionCache.Store(epoch, ret)
-
-	return ret
 }
 
 // {
@@ -216,6 +241,9 @@ func (a *ApiHandler) GetLighthouseValidatorInclusion(w http.ResponseWriter, r *h
 	epoch, err := beaconhttp.EpochFromRequest(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	if epochSlotOverflows(epoch, a.beaconChainCfg.SlotsPerEpoch) {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch slot range overflows"))
 	}
 	tx, err := a.indiciesDB.BeginRo(r.Context())
 	if err != nil {
@@ -277,7 +305,11 @@ func (a *ApiHandler) GetLighthouseValidatorInclusion(w http.ResponseWriter, r *h
 		if previousEpochParticipation == nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 		}
-		return newBeaconResponse(a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+		inclusion, err := a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, validatorSet, currentEpochParticipation, previousEpochParticipation)
+		if err != nil {
+			return nil, err
+		}
+		return newBeaconResponse(inclusion), nil
 	}
 
 	snRoTx := a.caplinStateSnapshots.View()
@@ -298,17 +330,21 @@ func (a *ApiHandler) GetLighthouseValidatorInclusion(w http.ResponseWriter, r *h
 	if prevEpochData == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("epoch data not found for previous epoch"))
 	}
-	// read the validator set
-	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, slot)
+	_, lastSlot, err := a.lastBlockOfEpoch(tx, epoch)
 	if err != nil {
 		return nil, err
+	}
+	// read the validator set
+	validatorSet, err := a.stateReader.ReadValidatorsForHistoricalState(tx, stateGetter, lastSlot)
+	if err != nil {
+		return nil, historicalValidatorsError(err)
 	}
 	if validatorSet == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for current epoch"))
 	}
-	currentEpochParticipation, previousEpochParticipation, err := a.stateReader.ReadParticipations(tx, stateGetter, slot+(a.beaconChainCfg.SlotsPerEpoch-1))
+	currentEpochParticipation, previousEpochParticipation, err := a.stateReader.ReadParticipations(tx, stateGetter, lastSlot)
 	if err != nil {
-		return nil, err
+		return nil, missingHistoryError(err)
 	}
 	if currentEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
@@ -316,10 +352,21 @@ func (a *ApiHandler) GetLighthouseValidatorInclusion(w http.ResponseWriter, r *h
 	if previousEpochParticipation == nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
 	}
-	return newBeaconResponse(a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+	inclusion, err := a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, validatorSet, currentEpochParticipation, previousEpochParticipation)
+	if err != nil {
+		return nil, err
+	}
+	return newBeaconResponse(inclusion), nil
 }
 
-func (a *ApiHandler) computeLighthouseValidatorInclusion(idx int, prevEpoch, epoch uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) *LighthouseValidatorInclusion {
+func (a *ApiHandler) computeLighthouseValidatorInclusion(idx int, prevEpoch, epoch uint64, validatorSet *solid.ValidatorSet, currentEpochParticipation, previousEpochParticipation *solid.ParticipationBitList) (*LighthouseValidatorInclusion, error) {
+	if idx < 0 || idx >= validatorSet.Length() {
+		return nil, nil
+	}
+	if idx >= currentEpochParticipation.Length() || idx >= previousEpochParticipation.Length() {
+		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, errors.New("participation data inconsistent with validator set"))
+	}
+
 	validator := validatorSet.Get(idx)
 	prevFlags := cltypes.ParticipationFlags(previousEpochParticipation.Get(idx))
 	currFlags := cltypes.ParticipationFlags(currentEpochParticipation.Get(idx))
@@ -333,5 +380,5 @@ func (a *ApiHandler) computeLighthouseValidatorInclusion(idx int, prevEpoch, epo
 		IsCurrentEpochTargetAttester:     currFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
 		IsPreviousEpochTargetAttester:    prevFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
 		IsPreviousEpochHeadAttester:      prevFlags.HasFlag(int(a.beaconChainCfg.TimelyHeadFlagIndex)),
-	}
+	}, nil
 }

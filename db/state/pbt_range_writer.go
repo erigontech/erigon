@@ -284,8 +284,8 @@ func (p *pbinFoldPipeline) submitBatch(batch []pbt.Op, stamps []uint64, lookahea
 		return err
 	}
 	queued := &pbinFoldBatch{
-		batch:     clonePBinOps(batch),
-		lookahead: clonePBinKeys(lookahead),
+		batch:     slices.Clone(batch),
+		lookahead: slices.Clone(lookahead),
 		final:     final,
 		index:     index,
 		tracker:   cloned.clone(),
@@ -965,7 +965,7 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 			return nil
 		},
 		release: func(key []byte) {
-			domains.GetMemBatch().(*TemporalMemBatch).ForgetLatest(w.domain, key)
+			domains.GetMemBatch().(*TemporalMemBatch).forgetCommitmentBranch(w.domain, key)
 		},
 	}
 	pipeline, _ = newPBinFoldPipeline(ctx, tracker,
@@ -1006,22 +1006,7 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		batchIndex++
 		return pipeline.submitBatch(batch, stamps, lookahead, final, index)
 	}
-	stream := func(emit func(pbt.Op, uint64) error) error {
-		progress := NewPBTProgress(PBTProgressConfig{Message: "PBT range writer progress", Phase: "range leaf stream", TempDir: w.aggregator.Dirs().Tmp})
-		batch := &pbtProgressBatch{progress: progress, threshold: 4096}
-		defer batch.Done()
-		return leaves(func(leaf PBinLeaf) error {
-			batch.Add(1)
-			if len(leaf.Value) != eip8297.ValueLength {
-				return fmt.Errorf("pbin range writer: leaf %x has value length %d", leaf.Key, len(leaf.Value))
-			}
-			var value [eip8297.ValueLength]byte
-			copy(value[:], leaf.Value)
-			op := pbt.Op{Key: bytes.Clone(leaf.Key), Value: value}
-			return emit(op, leaf.Stamp)
-		})
-	}
-	streamErr := pbinForEachRebuildOpStream(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, visit, stream)
+	streamErr := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, visit, leaves)
 	if streamErr != nil && pipeline != nil {
 		pipeline.cancel()
 	}

@@ -26,12 +26,61 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
 )
+
+func TestPruneRunsForkchoicePipeline(t *testing.T) {
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(4, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(t.Context(), chain.Blocks))
+	m.ExecModule.Drain()
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return stages.SaveStagePruneProgress(tx, stages.Execution, 0)
+	}))
+	provider, ok := m.DB.(state.HasAgg)
+	require.True(t, ok)
+	agg, ok := provider.Agg().(*state.Aggregator)
+	require.True(t, ok)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var observed []state.MaintenancePoint
+	agg.SetMaintenanceObserver(func(observerCtx context.Context, event state.MaintenanceEvent) {
+		if event.Point != state.MaintenancePruneReady && event.Point != state.MaintenancePruneCommitted {
+			return
+		}
+		observed = append(observed, event.Point)
+		ready, err := m.ExecModule.Ready(t.Context())
+		require.NoError(t, err)
+		require.False(t, ready, "pruning must hold the execution semaphore through commit")
+		cancel()
+		require.NoError(t, observerCtx.Err(), "caller cancellation must not release an active prune barrier")
+	})
+	defer agg.SetMaintenanceObserver(nil)
+
+	finished, err := m.ExecModule.Prune(ctx)
+	require.NoError(t, err)
+	require.NotNil(t, finished)
+	<-finished
+	require.Equal(t, []state.MaintenancePoint{state.MaintenancePruneReady, state.MaintenancePruneCommitted}, observed)
+	require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := stages.GetStagePruneProgress(tx, stages.Execution)
+		require.NoError(t, err)
+		require.Equal(t, chain.TopBlock.NumberU64(), progress, "the full pruning pipeline must run")
+		return nil
+	}))
+	ready, err := m.ExecModule.Ready(t.Context())
+	require.NoError(t, err)
+	require.True(t, ready, "pruning must release the execution semaphore")
+}
 
 func TestRepeatedForkchoicePersistsFinality(t *testing.T) {
 	for _, tc := range []struct {
@@ -172,6 +221,7 @@ func TestRepeatedForkchoicePersistsAfterCallerTimeout(t *testing.T) {
 	result, err := m.ExecModule.UpdateForkChoice(ctx, head, safe, finalized)
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBusy, result.Status, "changed markers cannot succeed before the durable write")
+	require.True(t, result.UpdateInProgress)
 	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
 	require.EventuallyWithT(t, func(collect *assert.CollectT) {
 		ready, err := m.ExecModule.Ready(t.Context())
@@ -179,6 +229,11 @@ func TestRepeatedForkchoicePersistsAfterCallerTimeout(t *testing.T) {
 		require.False(collect, ready, "the pending marker update must hold the execution semaphore")
 	}, time.Minute, 10*time.Millisecond)
 	assertPersistedForkchoice(t, m.DB, head, previousSafe, previousFinalized)
+
+	result, err = m.ExecModule.UpdateForkChoice(ctx, head, safe, finalized)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusBusy, result.Status)
+	require.False(t, result.UpdateInProgress)
 
 	writer.Rollback()
 	idleCtx, idleCancel := context.WithTimeout(t.Context(), time.Minute)
@@ -231,6 +286,76 @@ func TestRepeatedForkchoiceWithLaggingFinish(t *testing.T) {
 			assertPersistedForkchoice(t, m.DB, wantHead, wantSafe, wantFinalized)
 		})
 	}
+}
+
+func TestInvalidForkchoiceDoesNotCommitCatchup(t *testing.T) {
+	for _, field := range []string{"safe", "finalized"} {
+		t.Run(field, func(t *testing.T) {
+			m := execmoduletester.New(t)
+			chain, err := m.GenerateChain(99, nil)
+			require.NoError(t, err)
+			status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+			head := chain.Blocks[0].Hash()
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, head, head, head).Status)
+
+			safe, finalized := head, head
+			if field == "safe" {
+				safe = common.Hash{0xde}
+			} else {
+				finalized = common.Hash{0xde}
+			}
+			result := updateForkChoice(t, m, chain.TopBlock.Hash(), safe, finalized)
+			require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+			assertPersistedForkchoice(t, m.DB, head, head, head)
+			require.Zero(t, canonicalHashAt(t, m, 2))
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, head, head, head).Status)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, updateForkChoice(t, m, chain.TopBlock.Hash(), chain.Blocks[1].Hash(), head).Status)
+		})
+	}
+}
+
+func TestInvalidSafeHashStopsCatchupBeforeBlockExecution(t *testing.T) {
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(20, nil)
+	require.NoError(t, err)
+	bad := tamperBlockGasUsed(t, chain.TopBlock, 1)
+	chain.Blocks[len(chain.Blocks)-1] = bad
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+
+	result := updateForkChoice(t, m, bad.Hash(), common.Hash{0xde}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+	require.Zero(t, canonicalHashAt(t, m, 1))
+	result = updateForkChoice(t, m, bad.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+}
+
+func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
+	var commits int
+	m := execmoduletester.New(t, execmoduletester.WithBatchSize(1),
+		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+			if point == execmodule.StateTransitionFCUCatchupCommitComplete {
+				commits++
+			}
+		}))
+	chain, err := m.GenerateChain(30, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+
+	head, safe, finalized := chain.TopBlock.Hash(), chain.Blocks[28].Hash(), chain.Blocks[10].Hash()
+	result := updateForkChoice(t, m, head, common.Hash{0xde}, finalized)
+	require.Equal(t, execmodule.ExecutionStatusInvalidForkchoice, result.Status)
+	require.Zero(t, commits)
+
+	result = updateForkChoice(t, m, head, safe, finalized)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	require.Greater(t, commits, 1)
+	assertPersistedForkchoice(t, m.DB, head, safe, finalized)
 }
 
 func TestCatchupCommitObservations(t *testing.T) {
@@ -299,4 +424,86 @@ func TestForkchoiceMissingSegmentReportsMissingHeader(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusMissingSegment, result.Status)
 	require.Equal(t, missing.Hash(), result.MissingHash)
+}
+
+func TestForkchoiceAcceptsFrozenFinalityWithoutTotalDifficulty(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	m := execmoduletester.New(t, execmoduletester.WithE2RetireStep(10), execmoduletester.WithMaxReorgDepth(1))
+	require.NoError(t, m.WaitForBlockRetirement(ctx))
+	chain, err := m.GenerateChain(12, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(ctx, chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	for _, b := range chain.Blocks[10:] {
+		result, err := m.UpdateForkChoice(ctx, b.Header())
+		require.NoError(t, err)
+		require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+		require.NoError(t, m.WaitForBlockRetirement(ctx))
+	}
+	m.ExecModule.Drain()
+	require.NoError(t, m.BlockSnapshots.OpenFolder())
+	require.Equal(t, uint64(9), m.BlockReader.FrozenBlocks())
+
+	fork, err := m.GenerateChainFrom(chain.Blocks[3], 1, func(_ int, gen *blockgen.BlockGen) {
+		gen.SetCoinbase(common.Address{1})
+	})
+	require.NoError(t, err)
+	forkHeader := fork.TopBlock.Header()
+
+	// Blocks 1-8 lose the rows that pruneCanonicalMarkers deletes; blocks 9 and 10 lose only their TD.
+	// InsertBlocks skips frozen heights, so the side header is written directly and has no TD.
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeader(tx, forkHeader); err != nil {
+			return err
+		}
+		for i, b := range chain.Blocks[:10] {
+			hash := b.Hash()
+			if err := tx.Delete(kv.HeaderTD, dbutils.HeaderKey(b.NumberU64(), hash)); err != nil {
+				return err
+			}
+			if i >= 8 {
+				continue
+			}
+			if err := tx.Delete(kv.HeaderNumber, hash[:]); err != nil {
+				return err
+			}
+			if err := tx.Delete(kv.HeaderCanonical, hexutil.EncodeTs(b.NumberU64())); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+
+	head := chain.TopBlock.Hash()
+	frozenCanonical := chain.Blocks[4].Hash()
+	for _, tc := range []struct {
+		name            string
+		safe, finalized common.Hash
+		want            execmodule.ExecutionStatus
+	}{
+		{name: "frozen_canonical", safe: frozenCanonical, finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "frozen_non_canonical", safe: fork.TopBlock.Hash(), finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "unknown", safe: common.Hash{0xff}, finalized: common.Hash{0xff}, want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "last_frozen_without_td", safe: chain.Blocks[8].Hash(), finalized: chain.Blocks[8].Hash(), want: execmodule.ExecutionStatusSuccess},
+		{name: "unfrozen_without_td", safe: chain.Blocks[9].Hash(), finalized: chain.Blocks[9].Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_frozen_finalized_zero", safe: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "safe_frozen_finalized_side", safe: frozenCanonical, finalized: fork.TopBlock.Hash(), want: execmodule.ExecutionStatusInvalidForkchoice},
+		{name: "safe_unfrozen_finalized_frozen", safe: chain.Blocks[10].Hash(), finalized: frozenCanonical, want: execmodule.ExecutionStatusSuccess},
+		{name: "finalized_genesis", safe: frozenCanonical, finalized: m.Genesis.Hash(), want: execmodule.ExecutionStatusSuccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer m.ExecModule.Drain()
+			result, err := m.ExecModule.UpdateForkChoice(ctx, head, tc.safe, tc.finalized)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Status)
+			if tc.finalized == (common.Hash{}) {
+				return
+			}
+			canonical, err := m.ExecModule.IsCanonicalHash(ctx, tc.finalized)
+			require.NoError(t, err)
+			require.Equal(t, tc.want == execmodule.ExecutionStatusSuccess, canonical)
+		})
+	}
 }

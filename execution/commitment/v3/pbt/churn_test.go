@@ -18,8 +18,8 @@ package pbt
 
 import (
 	"bytes"
+	"fmt"
 	"math/rand"
-	"slices"
 	"sort"
 	"testing"
 
@@ -42,6 +42,31 @@ func TestTrieRandomizedChurn(t *testing.T) {
 			})
 		}
 	}
+}
+
+func FuzzPBinProcessMatchesOracle(f *testing.F) {
+	keys, prefixes := churnKeys()
+	f.Add([]byte{0, 0, 1, 0, 1, 2, 0, 0, 0})
+	f.Add([]byte{1, 10, 2, 255, 0, 0, 1, 10, 3})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		ctx := newTrieTestContext()
+		state := make(map[string]Op)
+		for i := 0; i+2 < len(data) && i < 192; i += 3 {
+			index := int(data[i])<<8 | int(data[i+1])
+			op := Op{Key: keys[index%len(keys)]}
+			if data[i] == 255 {
+				op = Drop(prefixes[index%len(prefixes)])
+			} else if data[i+2] != 0 {
+				op.Value = testTrieValue(data[i+2])
+			}
+			ops := []Op{op}
+			root, err := NewTrie(ctx).Process(ops)
+			require.NoError(t, err)
+			updateChurnState(state, ops)
+			want := eip8297.StateRootWithHash(entriesFromOps(churnEntries(state)), eip8297.SelectedHash())
+			require.Equal(t, want, root)
+		}
+	})
 }
 
 func TestTrieChurnWindowCoverage(t *testing.T) {
@@ -145,14 +170,11 @@ func runTrieChurn(t *testing.T, seed int64) {
 		if err != nil {
 			t.Fatalf("seed=%d batch=%d process: %v ops=%x", seed, batch, err, churnOpKeys(ops))
 		}
-		switch batch {
-		case 5:
-			updateChurnState(state, ops)
-		case 6:
+		if batch == 6 {
 			for _, entry := range mergeFinal {
 				state[string(entry.Key)] = entry
 			}
-		default:
+		} else {
 			updateChurnState(state, ops)
 		}
 		entries := churnEntries(state)
@@ -161,14 +183,7 @@ func runTrieChurn(t *testing.T, seed int64) {
 			t.Fatalf("seed=%d batch=%d root mismatch: got %x want %x ops=%x", seed, batch, root, want, churnOpKeys(ops))
 		}
 		if batch%31 == 0 {
-			deltas := trie.TakeDeltas()
-			for _, delta := range deltas {
-				require.Equal(t, start[string(delta.Key)], delta.Prev, "seed=%d batch=%d delta=%x", seed, batch, delta.Key)
-			}
-			for _, delta := range slices.Backward(deltas) {
-				require.NoError(t, ctx.PutBranch(delta.Key, delta.Prev, delta.Data))
-			}
-			require.Equal(t, start, ctx.records)
+			requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 			root, err = NewTrie(ctx).Process(ops)
 			if err != nil {
 				t.Fatalf("seed=%d batch=%d replay: %v", seed, batch, err)
@@ -353,26 +368,5 @@ func mergeChurnBatches() ([][]Op, []Op) {
 }
 
 func formatChurnSeed(seed int64) string {
-	return string([]byte{
-		hexDigit(byte(uint64(seed) >> 60)),
-		hexDigit(byte(uint64(seed) >> 56)),
-		hexDigit(byte(uint64(seed) >> 52)),
-		hexDigit(byte(uint64(seed) >> 48)),
-		hexDigit(byte(uint64(seed) >> 44)),
-		hexDigit(byte(uint64(seed) >> 40)),
-		hexDigit(byte(uint64(seed) >> 36)),
-		hexDigit(byte(uint64(seed) >> 32)),
-		hexDigit(byte(uint64(seed) >> 28)),
-		hexDigit(byte(uint64(seed) >> 24)),
-		hexDigit(byte(uint64(seed) >> 20)),
-		hexDigit(byte(uint64(seed) >> 16)),
-		hexDigit(byte(uint64(seed) >> 12)),
-		hexDigit(byte(uint64(seed) >> 8)),
-		hexDigit(byte(uint64(seed) >> 4)),
-		hexDigit(byte(seed)),
-	})
-}
-
-func hexDigit(value byte) byte {
-	return "0123456789abcdef"[value&0xf]
+	return fmt.Sprintf("%016x", uint64(seed))
 }

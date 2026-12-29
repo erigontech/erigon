@@ -56,7 +56,6 @@ func withBinCommitment(t *testing.T, on bool) {
 func withCommitmentVariant(t *testing.T, bin, hexBin bool) {
 	t.Helper()
 	withBinCommitment(t, bin)
-	commitmentflags.Restore(t)
 	statecfg.ExperimentalHexBinCommitment, statecfg.BinCommitmentHash = hexBin, ""
 	statecfg.ExperimentalCommitmentV3 = hexBin
 	if hexBin {
@@ -99,7 +98,7 @@ func TestPBinGenesisDelayedScheduleRequiresDualDatadir(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			withCommitmentVariant(t, tc.bin, tc.hexBin)
-			_, _, err := genesiswrite.GenesisToBlock(delayedPBinGenesis(), datadir.New(t.TempDir()), log.New())
+			_, _, err := genesiswrite.GenesisToBlockWithSettings(delayedPBinGenesis(), datadir.New(t.TempDir()), log.New())
 			if tc.wantErr {
 				require.ErrorContains(t, err, "binaryTrieTime")
 			} else {
@@ -114,7 +113,7 @@ func TestPBinGenesisRejectsBinaryTrieBeforeAmsterdam(t *testing.T) {
 	g := delayedPBinGenesis()
 	binaryTrieTime := uint64(5)
 	g.Config.BinaryTrieTime = &binaryTrieTime
-	_, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), log.New())
+	_, _, err := genesiswrite.GenesisToBlockWithSettings(g, datadir.New(t.TempDir()), log.New())
 	require.ErrorContains(t, err, "needs amsterdamTime")
 }
 
@@ -338,9 +337,9 @@ func TestPBinGenesisComputesBothRootsAtBlockZero(t *testing.T) {
 func TestHexGenesisWithoutScheduleIsStable(t *testing.T) {
 	withCommitmentVariant(t, false, false)
 	g := pbinTestGenesis()
-	first, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), log.New())
+	first, _, err := genesiswrite.GenesisToBlockWithSettings(g, datadir.New(t.TempDir()), log.New())
 	require.NoError(t, err)
-	second, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), log.New())
+	second, _, err := genesiswrite.GenesisToBlockWithSettings(g, datadir.New(t.TempDir()), log.New())
 	require.NoError(t, err)
 	require.Equal(t, first.Hash(), second.Hash())
 	require.Equal(t, first.Root(), second.Root())
@@ -354,11 +353,11 @@ func TestPBinGenesisComputesBinaryRoot(t *testing.T) {
 	g := pbinTestGenesis()
 
 	withBinCommitment(t, false)
-	hexBlock, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), logger)
+	hexBlock, _, err := genesiswrite.GenesisToBlockWithSettings(g, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 
 	withBinCommitment(t, true)
-	binBlock, _, err := genesiswrite.GenesisToBlock(g, datadir.New(t.TempDir()), logger)
+	binBlock, _, err := genesiswrite.GenesisToBlockWithSettings(g, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 
 	require.NotEqual(t, hexBlock.Root(), binBlock.Root(), "genesis under the bin variant returned the hex root")
@@ -398,14 +397,14 @@ func TestPBinGenesisDelayedScheduleRetryWithHexBin(t *testing.T) {
 		t.Run(fmt.Sprintf("bin=%t", bin), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			withCommitmentVariant(t, bin, false)
-			_, _, refused := genesiswrite.GenesisToBlock(delayedPBinGenesis(), dirs, log.New())
+			_, _, refused := genesiswrite.GenesisToBlockWithSettings(delayedPBinGenesis(), dirs, log.New())
 			require.ErrorContains(t, refused, "binaryTrieTime")
 			_, err := dbstate.ReadErigonDBSettings(dirs)
 			require.ErrorIs(t, err, fs.ErrNotExist)
 			require.ErrorContains(t, refused, "COMMITMENT_HEX_BIN")
 
 			withCommitmentVariant(t, false, true)
-			_, _, err = genesiswrite.GenesisToBlock(delayedPBinGenesis(), dirs, log.New())
+			_, _, err = genesiswrite.GenesisToBlockWithSettings(delayedPBinGenesis(), dirs, log.New())
 			require.NoError(t, err)
 			if bin {
 				pbinGenesisRootForDomain(t, delayedPBinGenesis(), kv.CommitmentBinDomain)

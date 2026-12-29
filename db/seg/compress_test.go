@@ -27,9 +27,38 @@ import (
 	"testing"
 	"time"
 
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+
+	"github.com/erigontech/erigon/common/log/v3"
 )
+
+func TestCountRepeats(t *testing.T) {
+	require.Zero(t, countRepeats(nil, nil, 8))
+	positions := []int32{63, 32, 1, 64, 31, 0, 39}
+	for _, size := range []int{67, 4064, 4065} {
+		scratch := make([]int32, size)
+		for i := range scratch {
+			scratch[i] = -1
+		}
+		require.Equal(t, 4, countRepeats(positions, scratch, 8))
+		require.Equal(t, 2, countRepeats(positions, scratch, 33))
+		require.Equal(t, 7, countRepeats(positions, scratch, 1))
+	}
+	sortedPositions := []int32{0, 1, 31, 32, 39, 63, 64}
+	scratch := make([]int32, 4064)
+	require.Equal(t, 4, countRepeats(sortedPositions, scratch, 8))
+	require.Equal(t, []int32{63, 32, 1, 64, 31, 0, 39}, positions)
+}
+
+func TestCompressLongCommonPrefix(t *testing.T) {
+	data := make([]byte, 256)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	word := testWord{data: data, compressed: true}
+	assertSameOutputEveryWorkerCount(t, []testWord{word, word}, 0x8d851d9d, 1, 4)
+}
 
 func TestCompressEmptyDict(t *testing.T) {
 	logger := log.New()
@@ -340,6 +369,28 @@ func Test_CompressWithMetadata(t *testing.T) {
 	}
 }
 
+func TestCompressorSameBasename(t *testing.T) {
+	tmpDir := t.TempDir()
+	first := filepath.Join(t.TempDir(), "same.seg")
+	second := filepath.Join(t.TempDir(), "same.seg")
+	a, err := NewCompressor(t.Context(), t.Name(), first, tmpDir, DefaultCfg, log.LvlTrace, log.New())
+	require.NoError(t, err)
+	defer a.Close()
+	b, err := NewCompressor(t.Context(), t.Name(), second, tmpDir, DefaultCfg, log.LvlTrace, log.New())
+	require.NoError(t, err)
+	defer b.Close()
+
+	require.NoError(t, b.AddUncompressedWord([]byte("B")))
+	require.NoError(t, b.Compress())
+	require.NoError(t, a.Compress())
+
+	data, err := os.ReadFile(first)
+	require.NoError(t, err)
+	want := make([]byte, 34)
+	want[0] = FileCompressionFormatV1
+	require.Equal(t, want, data)
+}
+
 // TestCompressNoWordPatterns exercises the compressNoWordPatterns fast path, which is
 // triggered when all words are added via AddUncompressedWord (noWordPatterns == true).
 // Verifies that the output is a valid compressed file that round-trips correctly.
@@ -550,4 +601,27 @@ func TestCompressorProgressCountsEmptyWords(t *testing.T) {
 	c.SetProgress(func(n uint64) { done += n })
 	require.NoError(t, c.Compress())
 	require.EqualValues(t, c.Count(), done, "successful compression must report every word, including empty values; done=%d total=%d", done, c.Count())
+}
+
+func TestCompressWithPatternCandidatesStopsWorkersOnCancel(t *testing.T) {
+	tmpDir := t.TempDir()
+	raw, err := NewRawWordsFile(filepath.Join(tmpDir, "raw"))
+	require.NoError(t, err)
+	defer raw.CloseAndRemove()
+	for i := range 4096 {
+		require.NoError(t, raw.Append(fmt.Appendf(nil, "word %d", i)))
+	}
+	require.NoError(t, raw.Flush())
+	cf, err := os.Create(filepath.Join(tmpDir, "out"))
+	require.NoError(t, err)
+	defer cf.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	cfg := DefaultCfg
+	cfg.Workers = 4
+	running := goleak.IgnoreCurrent()
+	err = compressWithPatternCandidates(ctx, false, cfg, t.Name(), filepath.Join(tmpDir, "seg"), cf, raw, &DictionaryBuilder{}, log.LvlDebug, log.New(), nil)
+	require.ErrorIs(t, err, context.Canceled)
+	goleak.VerifyNone(t, running)
 }

@@ -19,7 +19,6 @@ package pbt
 import (
 	"bytes"
 	"fmt"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -189,6 +188,21 @@ func TestTrieVerifyRejectsStaleBucketRecord(t *testing.T) {
 	require.Error(t, NewTrie(ctx).Verify())
 }
 
+func TestTrieBucketPrevWithReusedBranchBuffer(t *testing.T) {
+	ctx := newTrieTestContext()
+	ops := sortParallelRoundOps([]Op{
+		{Key: eip8297.TreeKeyStorage(bytes.Repeat([]byte{0x71}, 20), storageSlot(64)), Value: testTrieValue(1)},
+		{Key: eip8297.TreeKeyStorage(bytes.Repeat([]byte{0x72}, 20), storageSlot(64)), Value: testTrieValue(2)},
+	})
+	requireProcess(t, ctx, ops)
+	start := cloneRecords(ctx.records)
+	ops[0].Value, ops[1].Value = testTrieValue(3), testTrieValue(4)
+	trie := NewTrie(&pbinReusedBranchContext{trieTestContext: ctx})
+	_, err := trie.Process(ops)
+	require.NoError(t, err)
+	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
+}
+
 func TestTrieBucketRecordPrevAcrossReopenAndFormChanges(t *testing.T) {
 	address := bytes.Repeat([]byte{0x01}, 20)
 	key64 := eip8297.TreeKeyStorage(address, storageSlot(64))
@@ -203,15 +217,7 @@ func TestTrieBucketRecordPrevAcrossReopenAndFormChanges(t *testing.T) {
 	trie := NewTrie(ctx)
 	_, err := trie.Process([]Op{{Key: key256, Value: value256}})
 	require.NoError(t, err)
-	deltas := trie.TakeDeltas()
-	for _, delta := range deltas {
-		require.Equal(t, start[string(delta.Key)], delta.Prev, "delta %x", delta.Key)
-	}
-	for _, delta := range slices.Backward(deltas) {
-		require.NoError(t, ctx.PutBranch(delta.Key, delta.Prev, delta.Data))
-	}
-
-	require.Equal(t, start, ctx.records)
+	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 	require.NoError(t, NewTrie(ctx).Verify())
 }
 

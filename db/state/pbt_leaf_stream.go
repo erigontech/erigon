@@ -17,17 +17,21 @@
 package state
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"os"
 	"sync"
 	"sync/atomic"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
@@ -68,7 +72,7 @@ func ForEachPBinLeafWithWorkers(ctx context.Context, at *AggregatorRoTx, roTx kv
 	}
 	workers = max(workers, 1)
 	if workers > 1 && filesOnly {
-		return pbinForEachLeafParallel(ctx, at, roTx, filesOnly, workers, emit)
+		return pbinForEachLeafParallel(ctx, at, workers, emit)
 	}
 	return pbinForEachLeafSerial(ctx, at, roTx, filesOnly, emit)
 }
@@ -84,48 +88,26 @@ func VerifyPBinSourceStamps(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx,
 		workers = 1
 	}
 	workers = max(workers, 1)
-	ranges := pbinStampAddressRanges(workers)
+	ranges := pbinAddressRanges(workers)
 	pin := at.Pin()
 	defer pin.Close()
 	g, walkCtx := errgroup.WithContext(ctx)
 	for worker := range workers {
 		g.Go(func() error {
-			for rangeIndex := worker; rangeIndex < len(ranges); rangeIndex += workers {
-				if err := verifyPBinSourceStampRange(walkCtx, pin, roTx, filesOnly, ranges[rangeIndex], endTxNum, report); err != nil {
-					return err
-				}
-			}
-			return nil
+			workerAt := pin.BeginFilesRo()
+			defer workerAt.Close()
+			return verifyPBinSourceStampRange(walkCtx, workerAt, roTx, filesOnly, ranges[worker], endTxNum, report)
 		})
 	}
 	return g.Wait()
 }
 
-func verifyPBinSourceStampRange(ctx context.Context, pin *AggregatorFilesPin, roTx kv.Tx, filesOnly bool, addressRange pbinLeafAddressRange, endTxNum uint64, report func(uint64)) error {
-	domains := [...]kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.StorageDomain}
-	var cursors [len(domains)]pbinLatestCursor
-	workerAt := pin.BeginFilesRo()
-	defer workerAt.Close()
-	for i, domain := range domains {
-		var err error
-		cursors[i], err = pbinOpenLatestCursor(workerAt, roTx, domain, filesOnly, addressRange.from, addressRange.to)
-		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				cursors[j].close()
-			}
-			return err
-		}
+func verifyPBinSourceStampRange(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx, filesOnly bool, addressRange pbinLeafAddressRange, endTxNum uint64, report func(uint64)) error {
+	cursors, err := openPBinCursors(at, roTx, filesOnly, addressRange, 0)
+	if err != nil {
+		return err
 	}
-	defer func() {
-		for i := range cursors {
-			cursors[i].close()
-		}
-	}()
-	for i := range cursors {
-		if err := cursors[i].advance(); err != nil {
-			return err
-		}
-	}
+	defer cursors.close()
 	var done, reported uint64
 	defer func() {
 		if report != nil {
@@ -157,32 +139,10 @@ func verifyPBinSourceStampRange(ctx context.Context, pin *AggregatorFilesPin, ro
 }
 
 func pbinForEachLeafSerial(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx, filesOnly bool, emit func(PBinLeaf) error) error {
-	domains := [...]kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.StorageDomain}
-	var cursors [len(domains)]pbinLatestCursor
-	for i, domain := range domains {
-		var err error
-		cursors[i], err = pbinOpenLatestCursor(at, roTx, domain, filesOnly, nil, nil)
-		if err != nil {
-			for j := i - 1; j >= 0; j-- {
-				cursors[j].close()
-			}
-			return err
-		}
-	}
-	defer func() {
-		for i := len(cursors) - 1; i >= 0; i-- {
-			cursors[i].close()
-		}
-	}()
-	for i := range cursors {
-		if err := cursors[i].advance(); err != nil {
-			return err
-		}
-	}
 	collector := etl.NewCollector("pbin-leaf-stream", at.Dirs().Tmp, etl.NewSortableBuffer(etl.BufferOptimalSize), log.Root()).SortAndFlushInBackground(true).MergeInBackground(true)
 	defer collector.Close()
 	progress := NewPBTProgress(PBTProgressConfig{Message: "PBT leaf stream progress", Phase: "source leaf walk", TempDir: at.Dirs().Tmp})
-	err := pbinWalkLeafRange(ctx, cursors[0], cursors[1], cursors[2], collector, progress.Add)
+	err := pbinWalkLeafRange(ctx, at, roTx, filesOnly, pbinLeafAddressRange{}, collector, progress.Add)
 	progress.Done()
 	if err != nil {
 		return err
@@ -254,7 +214,7 @@ func pbinLeafWorkerBuffer(workers int) datasize.ByteSize {
 	return (pbinLeafBufferBytes / datasize.ByteSize(workers)) * 7 / 8
 }
 
-func pbinForEachLeafParallel(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx, filesOnly bool, workers int, emit func(PBinLeaf) error) error {
+func pbinForEachLeafParallel(ctx context.Context, at *AggregatorRoTx, workers int, emit func(PBinLeaf) error) error {
 	ranges := pbinLeafAddressRanges(workers)
 	collectors := make([]*etl.Collector, workers)
 	for i := range collectors {
@@ -288,37 +248,10 @@ func pbinForEachLeafParallel(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx
 				publisher.publish(worker, current, n)
 			}
 			for rangeIndex := worker; rangeIndex < len(ranges); rangeIndex += workers {
-				r := ranges[rangeIndex]
-				var cursors [3]pbinLatestCursor
-				domains := [...]kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.StorageDomain}
-				var err error
-				for i, domain := range domains {
-					cursors[i], err = pbinOpenLatestCursor(workerAt, roTx, domain, filesOnly, r.from, r.to)
-					if err != nil {
-						for j := i - 1; j >= 0; j-- {
-							cursors[j].close()
-						}
-						break
-					}
-				}
-				if err != nil {
+				if err := pbinWalkLeafRange(walkCtx, workerAt, nil, true, ranges[rangeIndex], collector, report); err != nil {
 					return err
 				}
-				for i := range cursors {
-					if err = cursors[i].advance(); err != nil {
-						break
-					}
-				}
-				if err == nil {
-					err = pbinWalkLeafRange(walkCtx, cursors[0], cursors[1], cursors[2], collector, report)
-					report(0)
-				}
-				for i := len(cursors) - 1; i >= 0; i-- {
-					cursors[i].close()
-				}
-				if err != nil {
-					return err
-				}
+				report(0)
 			}
 			return nil
 		})
@@ -339,10 +272,6 @@ func pbinForEachLeafParallel(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx
 
 func pbinLeafAddressRanges(workers int) []pbinLeafAddressRange {
 	return pbinAddressRanges(4 * workers)
-}
-
-func pbinStampAddressRanges(workers int) []pbinLeafAddressRange {
-	return pbinAddressRanges(workers)
 }
 
 func pbinAddressRanges(rangeCount int) []pbinLeafAddressRange {
@@ -366,7 +295,13 @@ func pbinAddressBoundary(value *big.Int) []byte {
 	return value.FillBytes(make([]byte, pbinAddressLength))
 }
 
-func pbinWalkLeafRange(ctx context.Context, accountsCursor, codeCursor, storageCursor pbinLatestCursor, collector *etl.Collector, report func(uint64)) error {
+func pbinWalkLeafRange(ctx context.Context, at *AggregatorRoTx, roTx kv.Tx, filesOnly bool, r pbinLeafAddressRange, collector *etl.Collector, report func(uint64)) error {
+	cursors, err := openPBinCursors(at, roTx, filesOnly, r, 0)
+	if err != nil {
+		return err
+	}
+	defer cursors.close()
+	accountsCursor, codeCursor, storageCursor := cursors[0], cursors[1], cursors[2]
 	emitter := pbt.NewRebuildFeedOpEmitter()
 	var leafCollector [8 + eip8297.ValueLength]byte
 	var sourceDone, sourceReported uint64
@@ -452,26 +387,42 @@ func pbinWalkLeafRange(ctx context.Context, accountsCursor, codeCursor, storageC
 	return nil
 }
 
-func pbinOpenLatestCursor(at *AggregatorRoTx, roTx kv.Tx, domain kv.Domain, filesOnly bool, from, to []byte) (pbinLatestCursor, error) {
-	domainRoTx := at.DbgDomain(domain)
-	if domainRoTx == nil {
-		return pbinLatestCursor{}, fmt.Errorf("pbin leaf stream: domain %s is unavailable", domain)
+type pbinCursors [3]pbinLatestCursor
+
+func openPBinCursors(at *AggregatorRoTx, roTx kv.Tx, filesOnly bool, r pbinLeafAddressRange, after uint64) (pbinCursors, error) {
+	var cursors pbinCursors
+	for i, domain := range [...]kv.Domain{kv.AccountsDomain, kv.CodeDomain, kv.StorageDomain} {
+		dt := at.DbgDomain(domain)
+		if dt == nil {
+			cursors.close()
+			return pbinCursors{}, fmt.Errorf("pbin leaf stream: domain %s is unavailable", domain)
+		}
+		var err error
+		switch {
+		case after != 0:
+			cursors[i].iter, err = dt.debugRangeLatestFromFilesAfter(r.from, r.to, kv.Unlim, after)
+		case filesOnly:
+			cursors[i].iter, err = dt.DebugRangeLatestFromFiles(r.from, r.to, kv.Unlim)
+		default:
+			cursors[i].iter, err = dt.DebugRangeLatest(roTx, r.from, r.to, kv.Unlim)
+		}
+		if err == nil {
+			err = cursors[i].advance()
+		}
+		if err != nil {
+			cursors.close()
+			return pbinCursors{}, err
+		}
 	}
-	var iter *DomainLatestIterFile
-	var err error
-	if filesOnly {
-		iter, err = domainRoTx.DebugRangeLatestFromFiles(from, to, kv.Unlim)
-	} else {
-		iter, err = domainRoTx.DebugRangeLatest(roTx, from, to, kv.Unlim)
-	}
-	if err != nil {
-		return pbinLatestCursor{}, err
-	}
-	return pbinLatestCursor{iter: iter}, nil
+	return cursors, nil
 }
 
-func (c *pbinLatestCursor) close() {
-	c.iter.Close()
+func (c *pbinCursors) close() {
+	for i := len(c) - 1; i >= 0; i-- {
+		if it := c[i].iter; it != nil {
+			it.Close()
+		}
+	}
 }
 
 func (c *pbinLatestCursor) advance() error {
@@ -552,4 +503,175 @@ func pbinLoadSortedLeafCollectors(ctx context.Context, collectors []*etl.Collect
 		return err
 	}
 	return flush()
+}
+
+type pbinPartition [2]byte
+
+func pbinPartitionOf(key []byte) pbinPartition {
+	if len(key) < 2 {
+		return pbinPartition{}
+	}
+	return pbinPartition{key[0], key[1] >> 4}
+}
+
+type pbinPartitionRange struct {
+	partition pbinPartition
+	offset    int64
+	size      int64
+	keyLen    int
+}
+
+type pbinPartitionCursor struct {
+	pbinPartitionRange
+	reader   *bufio.Reader
+	next     pbt.Op
+	stamp    uint64
+	stampBuf [8]byte
+}
+
+func (c *pbinPartitionCursor) advance() error {
+	if c.size == 0 {
+		c.next.Key = nil
+		return nil
+	}
+	c.next.Key = make([]byte, c.keyLen)
+	if _, err := io.ReadFull(c.reader, c.next.Key); err != nil {
+		return err
+	}
+	if pbinPartitionOf(c.next.Key) != c.partition {
+		return fmt.Errorf("commitment rebuild: unexpected leaf partition for key %x", c.next.Key)
+	}
+	if _, err := io.ReadFull(c.reader, c.next.Value[:]); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(c.reader, c.stampBuf[:]); err != nil {
+		return err
+	}
+	c.stamp = binary.BigEndian.Uint64(c.stampBuf[:])
+	c.size -= int64(c.keyLen + len(c.next.Value) + len(c.stampBuf))
+	return nil
+}
+
+func pbinForEachLeafBatch(tmpDir string, maxOps, maxBytes int, visit func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error, stream func(func(PBinLeaf) error) error) error {
+	sortedFile, createErr := os.CreateTemp(tmpDir, "pbin-ops-*.bin")
+	if createErr != nil {
+		return createErr
+	}
+	sortedPath := sortedFile.Name()
+	defer func() {
+		_ = sortedFile.Close()
+		_ = dir.RemoveFile(sortedPath)
+	}()
+	sortedWriter := bufio.NewWriter(sortedFile)
+	var stampBuf [8]byte
+	var partitions []pbinPartitionRange
+	var offset int64
+	var previousKey []byte
+	writeProgress := NewPBTProgress(PBTProgressConfig{Message: "PBT ETL progress", Phase: "pbin-ops file write", TempDir: tmpDir})
+	writeProgressBatch := &pbtProgressBatch{progress: writeProgress, threshold: 4096}
+	emit := func(leaf PBinLeaf) error {
+		key := leaf.Key
+		if len(key) == 0 {
+			return errors.New("commitment rebuild: empty leaf key")
+		}
+		if size, ok := eip8297.ZoneKeyLength(key[0]); !ok || len(key) != size {
+			return fmt.Errorf("commitment rebuild: invalid leaf key %x", key)
+		}
+		if len(leaf.Value) != eip8297.ValueLength {
+			return fmt.Errorf("pbin range writer: leaf %x has value length %d", key, len(leaf.Value))
+		}
+		if previousKey != nil && bytes.Compare(key, previousKey) <= 0 {
+			return fmt.Errorf("commitment rebuild: operation stream is not strictly ordered: key %x after %x", key, previousKey)
+		}
+		previousKey = append(previousKey[:0], key...)
+		if partition := pbinPartitionOf(key); len(partitions) == 0 || partitions[len(partitions)-1].partition != partition {
+			partitions = append(partitions, pbinPartitionRange{partition: partition, offset: offset, keyLen: len(key)})
+		}
+		binary.BigEndian.PutUint64(stampBuf[:], leaf.Stamp)
+		if _, err := sortedWriter.Write(key); err != nil {
+			return err
+		}
+		if _, err := sortedWriter.Write(leaf.Value); err != nil {
+			return err
+		}
+		if _, err := sortedWriter.Write(stampBuf[:]); err != nil {
+			return err
+		}
+		offset += int64(len(key) + len(leaf.Value) + len(stampBuf))
+		part := &partitions[len(partitions)-1]
+		part.size = offset - part.offset
+		writeProgressBatch.Add(1)
+		return nil
+	}
+	streamErr := stream(emit)
+	writeProgressBatch.Done()
+	if streamErr != nil {
+		return streamErr
+	}
+	if err := sortedWriter.Flush(); err != nil {
+		return err
+	}
+	if err := sortedFile.Close(); err != nil {
+		return err
+	}
+	if maxOps <= 0 {
+		maxOps = int(^uint(0) >> 1)
+	}
+	if maxBytes <= 0 {
+		maxBytes = int(^uint(0) >> 1)
+	}
+	readerFile, err := os.Open(sortedPath)
+	if err != nil {
+		return err
+	}
+	defer readerFile.Close()
+	streamProgress := NewPBTProgress(PBTProgressConfig{Message: "PBT range writer progress", Phase: "range leaf stream", TempDir: tmpDir, Total: writeProgressBatch.done})
+	defer streamProgress.Done()
+	live := make([]*pbinPartitionCursor, 0, len(partitions))
+	for _, partition := range partitions {
+		cursor := &pbinPartitionCursor{pbinPartitionRange: partition, reader: bufio.NewReader(io.NewSectionReader(readerFile, partition.offset, partition.size))}
+		if err := cursor.advance(); err != nil {
+			return err
+		}
+		live = append(live, cursor)
+	}
+	batch := make([]pbt.Op, 0, min(maxOps, 1024))
+	stamps := make([]uint64, 0, cap(batch))
+	lookahead := make([][]byte, 0, len(live))
+	for len(live) > 0 {
+		quota := max(1, maxOps/len(live))
+		batch, stamps = batch[:0], stamps[:0]
+		batchBytes := 0
+		full := false
+		for _, cursor := range live {
+			for taken := 0; taken < quota && cursor.next.Key != nil && !full; taken++ {
+				op := cursor.next
+				opBytes := len(op.Key) + len(op.Value)
+				if len(batch) > 0 && batchBytes+opBytes > maxBytes {
+					full = true
+					break
+				}
+				batch = append(batch, op)
+				stamps = append(stamps, cursor.stamp)
+				batchBytes += opBytes
+				if err := cursor.advance(); err != nil {
+					return err
+				}
+			}
+		}
+		next := live[:0]
+		lookahead = lookahead[:0]
+		for _, cursor := range live {
+			if cursor.next.Key != nil {
+				next = append(next, cursor)
+				lookahead = append(lookahead, cursor.next.Key)
+			}
+		}
+		live = next
+		streamProgress.Add(uint64(len(batch)))
+		if err := visit(batch, stamps, lookahead, len(live) == 0); err != nil {
+			return err
+		}
+	}
+	return nil
 }

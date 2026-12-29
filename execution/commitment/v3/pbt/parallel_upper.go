@@ -336,7 +336,7 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 				}
 			}
 			t.coreTask = &task
-			finalRoot, err = t.processUpperOps(nil, changed)
+			finalRoot, err = t.joinSubtrees(changed)
 			t.coreTask = nil
 			result.deltas = t.takeDeltaPart()
 		default:
@@ -410,7 +410,7 @@ func (t *Trie) runBucketJoin(workerCtx context.Context, workerContext commitment
 			return phaseBucketResult{}, err
 		}
 	}
-	if _, err := bucketTrie.processUpperOps(nil, changed); err != nil {
+	if _, err := bucketTrie.joinSubtrees(changed); err != nil {
 		return phaseBucketResult{}, err
 	}
 	deltas := append(childDeltas, bucketTrie.takeDeltaPart()...)
@@ -446,7 +446,7 @@ func (t *Trie) runChainTask(workerCtx context.Context, workerContext commitment.
 				}
 			}
 		}
-		if _, err := chainTrie.processUpperOps(nil, changed); err != nil {
+		if _, err := chainTrie.joinSubtrees(changed); err != nil {
 			return phaseBucketResult{}, err
 		}
 	} else {

@@ -70,6 +70,9 @@ jobs:
         make clean
         rm -rf $ERIGON_DATA_DIR
 
+    - name: Require GCC 14 or newer
+      uses: ./.github/actions/check-gcc
+
     - name: Build Erigon
       run: |
         make erigon rpcdaemon integration
@@ -150,6 +153,14 @@ jobs:
       with:
         name: fd-leak-analysis-${{ env.CHAIN }}-archive
         path: ${{ github.workspace }}/fd-leak-analysis-${{ env.CHAIN }}.md
+
+    - name: Upload goroutine stacks
+      if: failure()
+      uses: actions/upload-artifact@v7
+      with:
+        name: goroutine-stacks-${{ env.CHAIN }}-archive
+        path: ${{ github.workspace }}/goroutine-stacks.txt
+        if-no-files-found: ignore
 
     - name: Restore rpc-tests cache
       if: ${{ matrix.rpc_tests_supported }}

@@ -24,9 +24,23 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/backup"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	dbstate "github.com/erigontech/erigon/db/state"
 )
+
+func openPBTChaindata(ctx context.Context, path string, readonly bool) (kv.RwDB, error) {
+	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, path), readonly)
+	if err != nil {
+		return nil, err
+	}
+	if err := dbstate.CheckChaindataSchema(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return db, nil
+}
 
 func openPBTState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, rawDB kv.RwDB, logger log.Logger) (*dbstate.Aggregator, error) {
 	agg, err := dbstate.NewPBTStateAggregator(dirs, settings, logger).Open(ctx)

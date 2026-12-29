@@ -100,9 +100,6 @@ func withExportTx(ctx context.Context, cliCtx *cli.Command, fn func(datadir.Dirs
 	if err != nil {
 		return err
 	}
-	if _, err := state.EnableCommitmentV3FromFiles(dirs); err != nil {
-		return err
-	}
 	restoreHash, err := configurePBTExportHash(dirs, cliCtx)
 	if err != nil {
 		return err
@@ -115,7 +112,10 @@ func withExportTx(ctx context.Context, cliCtx *cli.Command, fn func(datadir.Dirs
 	defer chainDB.Close()
 	chainConfig := fromdb.ChainConfig(chainDB)
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainConfig.ChainName)
-	agg := openAgg(ctx, dirs, chainDB, logger)
+	agg, err := tryOpenAgg(ctx, dirs, chainDB, true, logger)
+	if err != nil {
+		return err
+	}
 	defer agg.Close()
 	blockSnaps := blocksnapshots.NewRoSnapshots(cfg, dirs.Snap, logger)
 	if err := blockSnaps.OpenFolder(); err != nil {

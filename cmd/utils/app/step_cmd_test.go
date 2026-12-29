@@ -20,11 +20,10 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
@@ -69,6 +68,40 @@ func TestStepRebaseKeepBlocksResetsExecStateAndKeepsChaindata(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint64(8), rebased.StepSize)
 	require.Equal(t, uint64(8), rebased.StepsInFrozenFile)
+}
+
+func TestStepRebaseKeepBlocksClearsChaindataOfTheOtherTrie(t *testing.T) {
+	for _, name := range []string{"COMMITMENT_V3", "ERIGON_COMMITMENT_V3"} {
+		t.Setenv(name, "")
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+	writeTestErigonDBSettings(t, dirs, 16, 4)
+	_, err := state.GetStateIndicesSalt(dirs, true, logger)
+	require.NoError(t, err)
+	writeTestChaindata(t, dirs)
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	legacyStateKey := append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, commitment.KeyCommitmentState...)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, legacyStateKey, []byte("legacy-state"))
+	}))
+	db.Close()
+
+	require.NoError(t, withStepRebaseAgg(t.Context(), dirs, true, logger, func(*state.Aggregator) error { return nil }))
+	settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
+	require.NoError(t, err)
+	plan, err := buildStepRebasePlan(dirs, settings, 8, true, 0, nil, nil, logger)
+	require.NoError(t, err)
+	require.NoError(t, applyStepRebasePlan(t.Context(), dirs, plan, logger))
+
+	tx, err := openTestChaindata(t, dirs).BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	legacyState, err := tx.Has(kv.TblCommitmentVals, legacyStateKey)
+	require.NoError(t, err)
+	require.False(t, legacyState)
 }
 
 func TestStepRebaseDeletesChaindataByDefault(t *testing.T) {
@@ -593,7 +626,7 @@ func runStepRebaseDecreasePlansPastGap(t *testing.T) {
 	db, closeDB := openTestTemporalDB(t, dirs, settings)
 	writeAccountSteps(t, db, 20)
 	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums), true))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 2, math.MaxUint64, true))
 	agg.WaitForFiles()
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return state.SavePruneValProgress(tx, kv.TblAccountVals, &prune.Stat{TxTo: 20, KeyProgress: prune.Done, ValueProgress: prune.Done})
@@ -611,7 +644,11 @@ func runStepRebaseDecreasePlansPastGap(t *testing.T) {
 
 func writeTestErigonDBSettings(t *testing.T, dirs datadir.Dirs, stepSize, stepsInFrozenFile uint64) {
 	t.Helper()
-	content := fmt.Sprintf("step_size = %d\nsteps_in_frozen_file = %d\n", stepSize, stepsInFrozenFile)
+	writeTestSettingsFile(t, dirs, fmt.Sprintf("step_size = %d\nsteps_in_frozen_file = %d\n", stepSize, stepsInFrozenFile))
+}
+
+func writeTestSettingsFile(t *testing.T, dirs datadir.Dirs, content string) {
+	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte(content), 0o644))
 }
 
@@ -641,4 +678,22 @@ func openTestChaindata(t *testing.T, dirs datadir.Dirs) kv.RwDB {
 func writeTestFile(t *testing.T, path string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte("x"), 0o644))
+}
+
+func TestStepRebaseKeepsReferencedCommitmentSetting(t *testing.T) {
+	logger := log.New()
+	dirs := datadir.New(t.TempDir())
+	refs := true
+	want := state.ErigonDBSettings{StepSize: 16, StepsInFrozenFile: 4, ReferencesInCommitmentBranches: &refs}
+	writeTestSettingsFile(t, dirs, "step_size = 16\nsteps_in_frozen_file = 4\nreferences_in_commitment_branches = true\n")
+	settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
+	require.NoError(t, err)
+	plan, err := buildStepRebasePlan(dirs, settings, 8, false, 0, nil, nil, logger)
+	require.NoError(t, err)
+	require.NoError(t, applyStepRebasePlan(context.Background(), dirs, plan, logger))
+	rebased, err := state.ResolveErigonDBSettings(dirs, logger, true)
+	require.NoError(t, err)
+	want.StepSize = 8
+	want.StepsInFrozenFile = 8
+	require.Equal(t, want, *rebased)
 }

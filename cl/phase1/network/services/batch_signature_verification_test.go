@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
+	"fmt"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -45,12 +47,12 @@ func newRepeatedSignatureEntry(signature byte, signatureCount int) *AggregateVer
 
 func TestBatchSignatureVerifierReportsEachEntryResult(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		if len(signatures) > 1 {
 			return false, nil
 		}
 		return signatures[0][0] == 1, nil
-	}
+	})
 
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 
@@ -110,7 +112,7 @@ func TestBatchSignatureVerifierChecksFailedBatchEntriesConcurrently(t *testing.T
 		firstStarted := make(chan struct{})
 		secondDone := make(chan struct{})
 		laterEntriesDone := make(chan struct{})
-		blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 			if len(signatures) > 1 {
 				return false, nil
 			}
@@ -127,7 +129,7 @@ func TestBatchSignatureVerifierChecksFailedBatchEntriesConcurrently(t *testing.T
 				close(laterEntriesDone)
 			}
 			return signature%2 == 1, nil
-		}
+		})
 
 		callbackOrder := make([]byte, 0, 2)
 		resultOrder := make(chan error, 3)
@@ -163,12 +165,12 @@ func TestBatchSignatureVerifierCapsFallbackWeightAtBudget(t *testing.T) {
 	t.Cleanup(func() { runtime.GOMAXPROCS(previousGOMAXPROCS) })
 
 	synctest.Test(t, func(t *testing.T) {
-		blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 			if signatures[0][0] == 1 && signatures[len(signatures)-1][0] == 2 {
 				return false, nil
 			}
 			return signatures[0][0] == 1, nil
-		}
+		})
 
 		results := make(chan error, 2)
 		entries := []*AggregateVerificationData{newRepeatedSignatureEntry(1, 3), newRepeatedSignatureEntry(2, 1)}
@@ -198,7 +200,7 @@ func TestBatchSignatureVerifierSharesFallbackConcurrencyBudget(t *testing.T) {
 		release := func() { releaseOnce.Do(func() { close(releaseFallbacks) }) }
 		t.Cleanup(release)
 		var inFlightWeight atomic.Int32
-		blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 			if signatures[0][0] == 1 && signatures[len(signatures)-1][0] == 2 {
 				return false, nil
 			}
@@ -211,7 +213,7 @@ func TestBatchSignatureVerifierSharesFallbackConcurrencyBudget(t *testing.T) {
 			<-releaseFallbacks
 			inFlightWeight.Add(-weight)
 			return true, nil
-		}
+		})
 
 		verifier := NewBatchSignatureVerifier(t.Context(), nil)
 		var group sync.WaitGroup
@@ -241,10 +243,7 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 	realVerifyMultipleSignatures := blsVerifyMultipleSignatures
 	firstBatchSize := make(chan int, 1)
 	var recordFirstBatch sync.Once
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
-		recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
-		return realVerifyMultipleSignatures(signatures, signRoots, pks)
-	}
+	ours := make(map[string]bool, count)
 
 	root := make([]byte, 32)
 	otherRoot := make([]byte, 32)
@@ -279,6 +278,7 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 			signature[0] = 0xc0
 			signature[len(signature)-1] = 1
 		}
+		ours[string(signature)] = true
 		valid, _ := bls.VerifyAggregate(signature, signingRoot, [][]byte{publicKey})
 		expectedValid = append(expectedValid, valid)
 		entries = append(entries, &AggregateVerificationData{
@@ -289,46 +289,114 @@ func TestVerifyPayloadAttestationBatchMatchesSinglePath(t *testing.T) {
 		})
 	}
 
-	verifier := NewBatchSignatureVerifier(t.Context(), nil)
-	results := make([]chan error, count)
-	for i := range entries {
-		results[i] = make(chan error, 1)
-		go func() {
-			results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
-		}()
+	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte, validatedKeys []bls.PublicKey) (bool, []bls.Signature, error) {
+		// A verifier left running by an earlier test can call this hook too: count only batches with this test's entries.
+		// Installed after ours is filled, so that verifier never reads the map while it is written.
+		if slices.ContainsFunc(signatures, func(s []byte) bool { return ours[string(s)] }) {
+			recordFirstBatch.Do(func() { firstBatchSize <- len(signatures) })
+		}
+		return realVerifyMultipleSignatures(signatures, signRoots, pks, validatedKeys)
 	}
-	waitForQueuedVerification(t, verifier.payloadAttestationVerify, count)
-	verifier.Start()
 
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	for i := range entries {
-		var err error
+	// Fake time: the 20 ms flush tick cannot fire while the queued entries are drained.
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer func() {
+			cancel()
+			synctest.Wait()
+		}()
+		verifier := NewBatchSignatureVerifier(ctx, nil)
+		results := make([]chan error, count)
+		for i := range entries {
+			results[i] = make(chan error, 1)
+			go func() {
+				results[i] <- verifier.VerifyPayloadAttestation(t.Context(), entries[i])
+			}()
+		}
+		synctest.Wait()
+		require.Len(t, verifier.payloadAttestationVerify, count)
+		verifier.Start()
+
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for i := range entries {
+			var err error
+			select {
+			case err = <-results[i]:
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for payload attestation result %d", i)
+			}
+			if expectedValid[i] {
+				require.NoError(t, err, "entry %d", i)
+				continue
+			}
+			require.Error(t, err, "entry %d", i)
+			require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
+		}
 		select {
-		case err = <-results[i]:
+		case size := <-firstBatchSize:
+			require.Equal(t, count, size)
 		case <-deadline.C:
-			t.Fatalf("timed out waiting for payload attestation result %d", i)
+			t.Fatal("timed out waiting for first payload attestation batch size")
 		}
-		if expectedValid[i] {
-			require.NoError(t, err, "entry %d", i)
-			continue
+	})
+}
+
+type verifierWaitContext struct {
+	context.Context
+	waits atomic.Int32
+}
+
+func (c *verifierWaitContext) Done() <-chan struct{} {
+	c.waits.Add(1)
+	return c.Context.Done()
+}
+
+func TestBatchSignatureVerifierSleepsWhileIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		wait := &verifierWaitContext{Context: t.Context()}
+		verifier := NewBatchSignatureVerifier(wait, nil)
+		go verifier.start(verifier.payloadAttestationVerify, nil, payloadAttestationBatchCheckInterval)
+		synctest.Wait()
+		before := wait.waits.Load()
+		synctest.Sleep(5 * payloadAttestationBatchCheckInterval)
+		require.Equal(t, before, wait.waits.Load())
+	})
+}
+
+func TestBatchSignatureVerifierKeepsTickDuringSlowBatch(t *testing.T) {
+	saveSignatureGlobals(t)
+	synctest.Test(t, func(t *testing.T) {
+		const interval = payloadAttestationBatchCheckInterval
+		blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
+			if signatures[0][0] == 1 {
+				time.Sleep(interval + interval/2)
+			}
+			return true, nil
+		})
+		verifier := NewBatchSignatureVerifier(t.Context(), nil)
+		verifier.startVerifier(verifier.payloadAttestationVerify, interval)
+		results := make(chan error, 2)
+		submit := func(id byte) {
+			entry := newRepeatedSignatureEntry(id, 1)
+			entry.F = func() {}
+			results <- verifier.VerifyPayloadAttestation(t.Context(), entry)
 		}
-		require.Error(t, err, "entry %d", i)
-		require.NotErrorIs(t, err, ErrIgnore, "entry %d", i)
-	}
-	select {
-	case size := <-firstBatchSize:
-		require.Equal(t, count, size)
-	case <-deadline.C:
-		t.Fatal("timed out waiting for first payload attestation batch size")
-	}
+		go submit(1)
+		time.Sleep(interval + interval/2)
+		go submit(2)
+		synctest.Sleep(interval)
+		require.Len(t, results, 2)
+		require.NoError(t, <-results)
+		require.NoError(t, <-results)
+	})
 }
 
 func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return true, nil
-	}
+	})
 	require.Equal(t, 20*time.Millisecond, payloadAttestationBatchCheckInterval)
 
 	synctest.Test(t, func(t *testing.T) {
@@ -361,19 +429,13 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt), err: err}
 			}()
 		}
-		verifyAsync := func(queue string, verify func(*AggregateVerificationData)) {
-			verify(newData(func() {
-				results <- verificationResult{queue: queue, elapsed: time.Since(startedAt)}
-			}))
-		}
-
 		verify("attestation", verifier.VerifyAttestation)
 		verify("aggregate proof", verifier.VerifyAggregateProof)
 		verify("bls to execution change", verifier.VerifyBlsToExecutionChange)
 		verify("voluntary exit", verifier.VerifyVoluntaryExit)
 		verify("payload attestation", verifier.VerifyPayloadAttestation)
-		verifyAsync("sync contribution", verifier.AsyncVerifySyncContribution)
-		verifyAsync("sync committee message", verifier.AsyncVerifySyncCommitteeMessage)
+		verify("sync committee message", verifier.VerifySyncCommitteeMessage)
+		verify("sync contribution", verifier.VerifySyncContribution)
 		synctest.Wait()
 
 		time.Sleep(payloadAttestationBatchCheckInterval)
@@ -434,17 +496,22 @@ func TestBatchSignatureVerifierUsesPayloadAttestationFlushInterval(t *testing.T)
 		result := <-partialBatchResult
 		require.NoError(t, result.err)
 		require.Equal(t, payloadAttestationBatchCheckInterval, result.elapsed)
+
+		time.Sleep(3*payloadAttestationBatchCheckInterval + payloadAttestationBatchCheckInterval/2)
+		afterIdle := time.Now()
+		require.NoError(t, verifier.VerifyPayloadAttestation(ctx, newData(func() {})))
+		require.Equal(t, payloadAttestationBatchCheckInterval/2, time.Since(afterIdle))
 	})
 }
 
 func TestBatchSignatureVerifierContinuesAfterBlockingBan(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		if len(signatures) > 1 {
 			return false, nil
 		}
 		return signatures[0][0] == 1, nil
-	}
+	})
 
 	banStarted := make(chan struct{})
 	releaseBan := make(chan struct{})
@@ -460,13 +527,13 @@ func TestBatchSignatureVerifierContinuesAfterBlockingBan(t *testing.T) {
 		release: releaseBan,
 	})
 
-	verifier.AsyncVerifySyncCommitteeMessage(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures:  [][]byte{{2}},
 		SignRoots:   [][]byte{{2}},
 		Pks:         [][]byte{{2}},
 		F:           func() {},
 		SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-	})
+	}
 	verifier.Start()
 
 	select {
@@ -496,12 +563,12 @@ func TestBatchSignatureVerifierContinuesAfterBlockingBan(t *testing.T) {
 
 func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		if len(signatures) > 1 {
 			return false, nil
 		}
 		return signatures[0][0] == 1, nil
-	}
+	})
 
 	banStarted := make(chan struct{})
 	releaseBan := make(chan struct{})
@@ -512,37 +579,42 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 	})
 	verifier.Start()
 
-	queueInvalidBatch := func() {
+	// Each batch comes from its own peer, so banPeer does not skip its ban as a
+	// duplicate and the bans fill and overflow peerBanQueue.
+	queueInvalidBatch := func(batch int) {
 		for range batchSignatureVerificationThreshold {
-			verifier.AsyncVerifySyncCommitteeMessage(&AggregateVerificationData{
+			verifier.syncContributionVerify <- &AggregateVerificationData{
 				Signatures:  [][]byte{{2}},
 				SignRoots:   [][]byte{{2}},
 				Pks:         [][]byte{{2}},
 				F:           func() {},
-				SendingPeer: &sentinelproto.Peer{Pid: "invalid-peer"},
-			})
+				SendingPeer: &sentinelproto.Peer{Pid: fmt.Sprintf("invalid-peer-%d", batch)},
+			}
 		}
 	}
 
-	queueInvalidBatch()
+	queueInvalidBatch(0)
 	select {
 	case <-banStarted:
 	case <-time.After(time.Second):
 		t.Fatal("peer ban did not start")
 	}
 	baselineGoroutines := runtime.NumGoroutine()
-	for range 319 {
-		queueInvalidBatch()
+	// One ban blocks in BanPeer and peerBanQueueSize wait in the queue; the
+	// remaining batches find the queue full.
+	const invalidBatches = peerBanQueueSize + 64
+	for batch := 1; batch < invalidBatches; batch++ {
+		queueInvalidBatch(batch)
 	}
 
 	validResult := make(chan error, 1)
-	verifier.AsyncVerifySyncCommitteeMessage(&AggregateVerificationData{
+	verifier.syncContributionVerify <- &AggregateVerificationData{
 		Signatures: [][]byte{{1}},
 		SignRoots:  [][]byte{{1}},
 		Pks:        [][]byte{{1}},
 		F:          func() {},
 		result:     validResult,
-	})
+	}
 	select {
 	case err := <-validResult:
 		require.NoError(t, err)
@@ -550,14 +622,22 @@ func TestBatchSignatureVerifierBoundsBlockingBans(t *testing.T) {
 		t.Fatal("later batch did not report its result")
 	}
 
+	// The valid entry is verified after every invalid batch before it, so all
+	// of their bans have been offered to the queue by now.
+	require.Len(t, verifier.peerBanQueue, peerBanQueueSize, "peer ban queue was not saturated")
+	verifier.pendingPeerBansMu.Lock()
+	pendingBans := len(verifier.pendingPeerBans)
+	verifier.pendingPeerBansMu.Unlock()
+	require.Equal(t, peerBanQueueSize+1, pendingBans, "only the blocked ban and the queued bans are pending")
+
 	require.LessOrEqual(t, runtime.NumGoroutine(), baselineGoroutines+4)
 }
 
 func TestBatchSignatureVerifierDoesNotBanWaitedEntry(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return false, nil
-	}
+	})
 
 	banStarted := make(chan struct{})
 	releaseBan := make(chan struct{})
@@ -592,9 +672,9 @@ func TestBatchSignatureVerifierDoesNotBanWaitedEntry(t *testing.T) {
 
 func TestBatchSignatureVerifierBansWhenWaiterCancelsAfterAdmission(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return false, nil
-	}
+	})
 
 	banStarted := make(chan struct{})
 	releaseBan := make(chan struct{})
@@ -650,9 +730,9 @@ func waitForQueuedVerification(t *testing.T, queue chan *AggregateVerificationDa
 
 func TestBatchSignatureVerifierReportsBeforeBlockingCallback(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return true, nil
-	}
+	})
 
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	verifier.Start()
@@ -702,9 +782,9 @@ func TestBatchSignatureVerifierReportsBeforeBlockingCallback(t *testing.T) {
 
 func TestBatchSignatureVerifierContinuesWhileCallbackBlocked(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return true, nil
-	}
+	})
 
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	verifier.Start()
@@ -786,9 +866,9 @@ func TestBatchSignatureVerifierContinuesWhileCallbackBlocked(t *testing.T) {
 
 func TestBatchSignatureVerifierImmediateVerificationRunsCallback(t *testing.T) {
 	saveSignatureGlobals(t)
-	blsVerifyMultipleSignatures = func(signatures, signRoots, pks [][]byte) (bool, error) {
+	blsVerifyMultipleSignatures = withoutDecompressed(func(signatures, signRoots, pks [][]byte) (bool, error) {
 		return true, nil
-	}
+	})
 
 	verifier := NewBatchSignatureVerifier(t.Context(), nil)
 	callbackRan := false
@@ -810,4 +890,257 @@ func TestBatchSignatureVerifierWaitReturnsIgnoreOnContextCancel(t *testing.T) {
 	cancel()
 	err := verifier.VerifyAttestation(ctx, &AggregateVerificationData{})
 	require.ErrorIs(t, err, ErrIgnore)
+}
+
+func TestBatchSignatureVerifierFlushWaitsForAttestationCallbacks(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return true, nil })
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	applied := make(chan struct{}, 2)
+	for _, queue := range []chan *AggregateVerificationData{verifier.attVerifyAndExecute, verifier.aggregateProofVerify} {
+		entry := newRepeatedSignatureEntry(1, 1)
+		entry.F = func() { applied <- struct{}{} }
+		queue <- entry
+		verifier.startVerifier(queue, time.Hour)
+	}
+	require.NoError(t, verifier.FlushAttestations(t.Context()))
+	require.Len(t, applied, 2)
+}
+
+func TestBatchVerificationHandsEachItemItsDecompressedSignatures(t *testing.T) {
+	root := make([]byte, 32)
+	items := make([]*AggregateVerificationData, 3)
+	for i := range items {
+		key, err := bls.GenerateKey()
+		require.NoError(t, err)
+		items[i] = &AggregateVerificationData{
+			Signatures: [][]byte{key.Sign(root).Bytes()},
+			SignRoots:  [][]byte{root},
+			Pks:        [][]byte{bls.CompressPublicKey(key.PublicKey())},
+			F:          func() {},
+		}
+	}
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+
+	_, err := verifier.processSignatureVerification(items)
+	require.NoError(t, err)
+	for _, item := range items {
+		require.NotNil(t, item.VerifiedSignature(0))
+		require.Equal(t, item.Signatures[0], item.VerifiedSignature(0).Bytes())
+		require.Nil(t, item.VerifiedSignature(1))
+	}
+}
+
+func TestBatchSignatureVerifierQueuesOneBanPerPeer(t *testing.T) {
+	verifier := NewBatchSignatureVerifier(t.Context(), &recordingBanSentinel{})
+
+	for range 2 * peerBanQueueSize {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	}
+	require.Len(t, verifier.peerBanQueue, 1)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 2)
+}
+
+func TestBatchSignatureVerifierSkipsPeerWhileItsBanRuns(t *testing.T) {
+	banStarted := make(chan struct{})
+	releaseBan := make(chan struct{})
+	t.Cleanup(func() { close(releaseBan) })
+	verifier := NewBatchSignatureVerifier(t.Context(), &blockingBanSentinel{
+		started: banStarted,
+		release: releaseBan,
+	})
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	select {
+	case <-banStarted:
+	case <-time.After(time.Second):
+		t.Fatal("peer ban did not start")
+	}
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Empty(t, verifier.peerBanQueue)
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "other-peer"})
+	require.Len(t, verifier.peerBanQueue, 1)
+}
+
+func TestBatchSignatureVerifierQueuesPeerAgainAfterItsBan(t *testing.T) {
+	sentinel := &recordingBanSentinel{banned: make(chan string, 2)}
+	verifier := NewBatchSignatureVerifier(t.Context(), sentinel)
+	verifier.Start()
+
+	verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+	require.Equal(t, "repeated-peer", <-sentinel.banned)
+
+	require.Eventually(t, func() bool {
+		verifier.banPeer(&sentinelproto.Peer{Pid: "repeated-peer"})
+		select {
+		case pid := <-sentinel.banned:
+			return pid == "repeated-peer"
+		default:
+			return false
+		}
+	}, time.Second, time.Millisecond)
+}
+
+func flushVerifier(verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData) error {
+	verifier.startVerifier(queue, time.Hour)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return verifier.flush(ctx, queue)
+}
+
+func requireFlushVerifier(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, queued int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(queue) == queued }, 5*time.Second, time.Millisecond)
+	require.NoError(t, flushVerifier(verifier, queue))
+}
+
+func processInOneBatch(t *testing.T, verifier *BatchSignatureVerifier, queue chan *AggregateVerificationData, calls ...func() error) []error {
+	t.Helper()
+	results := make([]chan error, len(calls))
+	for i, call := range calls {
+		results[i] = make(chan error, 1)
+		go func() { results[i] <- call() }()
+		require.Eventually(t, func() bool { return len(queue) == i+1 }, 5*time.Second, time.Millisecond)
+	}
+	requireFlushVerifier(t, verifier, queue, len(calls))
+	errs := make([]error, len(calls))
+	for i := range results {
+		errs[i] = <-results[i]
+	}
+	return errs
+}
+
+func aggregateOfKeys(keys []*bls.PrivateKey) bls.PublicKey {
+	affines := make([]*blst.P1Affine, len(keys))
+	for i, key := range keys {
+		affines[i] = (*blst.P1Affine)(key.PublicKey())
+	}
+	agg := new(blst.P1Aggregate)
+	agg.Aggregate(affines, false)
+	return agg.ToAffine()
+}
+
+func aggregateSignatureOf(t *testing.T, keys []*bls.PrivateKey, root []byte) []byte {
+	t.Helper()
+	signatures := make([][]byte, len(keys))
+	for i, key := range keys {
+		signatures[i] = key.Sign(root).Bytes()
+	}
+	aggregated, err := bls.AggregateSignatures(signatures)
+	require.NoError(t, err)
+	return aggregated
+}
+
+func generateKeys(t *testing.T, n int) []*bls.PrivateKey {
+	t.Helper()
+	keys := make([]*bls.PrivateKey, n)
+	for i := range keys {
+		key, err := bls.GenerateKey()
+		require.NoError(t, err)
+		keys[i] = key
+	}
+	return keys
+}
+
+func newRoot(i int) []byte {
+	root := make([]byte, 32)
+	root[0] = byte(i)
+	return root
+}
+
+func newSingleKeyEntry(t *testing.T, i int) *AggregateVerificationData {
+	key := generateKeys(t, 1)[0]
+	root := newRoot(i)
+	return &AggregateVerificationData{
+		Signatures: [][]byte{key.Sign(root).Bytes()},
+		SignRoots:  [][]byte{root},
+		Pks:        [][]byte{bls.CompressPublicKey(key.PublicKey())},
+		F:          func() {},
+	}
+}
+
+func newAggregateAndProofShapedEntry(t *testing.T, i int) *AggregateVerificationData {
+	keys := generateKeys(t, 6)
+	roots := [][]byte{newRoot(i), newRoot(i + 1), newRoot(i + 2)}
+	return &AggregateVerificationData{
+		Signatures: [][]byte{keys[0].Sign(roots[0]).Bytes(), keys[1].Sign(roots[1]).Bytes(), aggregateSignatureOf(t, keys[2:], roots[2])},
+		SignRoots:  roots,
+		Pks:        [][]byte{bls.CompressPublicKey(keys[0].PublicKey()), bls.CompressPublicKey(keys[1].PublicKey()), nil},
+		decodedPks: []bls.PublicKey{nil, nil, aggregateOfKeys(keys[2:])},
+		F:          func() {},
+	}
+}
+
+func TestBatchVerifierAcceptsDecodedAggregateKey(t *testing.T) {
+	saveSignatureGlobals(t)
+	keys := generateKeys(t, 3)
+	root := newRoot(1)
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	for name, signers := range map[string][]*bls.PrivateKey{"all signers": keys, "subset of signers": keys[:2]} {
+		ran := false
+		err := verifier.ImmediateVerification(&AggregateVerificationData{
+			Signatures: [][]byte{aggregateSignatureOf(t, signers, root)},
+			SignRoots:  [][]byte{root},
+			Pks:        [][]byte{nil},
+			decodedPks: []bls.PublicKey{aggregateOfKeys(keys)},
+			F:          func() { ran = true },
+		})
+		if name == "all signers" {
+			require.NoError(t, err)
+			require.True(t, ran)
+		} else {
+			require.ErrorIs(t, err, ErrInvalidBlsSignature)
+			require.False(t, ran)
+		}
+	}
+}
+
+func TestBatchVerificationAlignsDecodedKeys(t *testing.T) {
+	saveSignatureGlobals(t)
+	verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	for name, shape := range map[string]string{"S A S": "SAS", "A A S": "AAS", "S A": "SA"} {
+		t.Run(name, func(t *testing.T) {
+			var items []*AggregateVerificationData
+			for i, kind := range shape {
+				var item *AggregateVerificationData
+				if kind == 'S' {
+					item = newSingleKeyEntry(t, 10*i)
+				} else {
+					item = newAggregateAndProofShapedEntry(t, 10*i)
+				}
+				items = append(items, item)
+			}
+
+			callbacks, err := verifier.processSignatureVerification(items)
+			require.NoError(t, err)
+			require.Len(t, callbacks, len(items))
+			for _, item := range items {
+				for i, signature := range item.Signatures {
+					require.NotNil(t, item.VerifiedSignature(i))
+					require.Equal(t, signature, item.VerifiedSignature(i).Bytes())
+				}
+			}
+		})
+	}
+}
+
+func TestBatchVerifierFallbackUsesDecodedKeys(t *testing.T) {
+	saveSignatureGlobals(t)
+	invalid := newSingleKeyEntry(t, 1)
+	invalid.Pks = newSingleKeyEntry(t, 2).Pks
+	invalid.F = func() { t.Error("callback of the invalid entry ran") }
+	var validRan atomic.Bool
+	valid := newAggregateAndProofShapedEntry(t, 5)
+	valid.F = func() { validRan.Store(true) }
+
+	callbacks, err := NewBatchSignatureVerifier(t.Context(), nil).processSignatureVerification([]*AggregateVerificationData{invalid, valid})
+	require.Error(t, err)
+	require.Len(t, callbacks, 1)
+	callbacks[0]()
+	require.True(t, validRan.Load())
 }

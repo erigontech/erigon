@@ -27,16 +27,13 @@ import (
 )
 
 const (
-	planeAccount = tagAccountNode
-	planeStorage = tagStorageNode
+	PlaneAccount = tagAccountNode
+	PlaneStorage = tagStorageNode
 
-	// widest RLP a branch can produce: list prefix + 16 hash refs + the empty value slot
 	refScratch = 3 + 16*33 + 1
 
-	// widest account body: list prefix + nonce + balance + storage root + code hash
 	accountRLPScratch = 3 + 9 + 33 + 33 + 33
 
-	// widest leaf RLP before hashing: list prefix + compact suffix + account body
 	leafRefScratch = 3 + 34 + accountRLPScratch
 )
 
@@ -50,57 +47,25 @@ func appendLeafRLP(dst, suffix, payload []byte) []byte {
 	return dst[:pos]
 }
 
-func leafRef(suffix []byte, payload []byte, dst []byte) []byte {
-	start := len(dst)
-	dst = appendLeafRLP(dst, suffix, payload)
-	if len(dst)-start < 32 {
+func hashLongRef(dst []byte) []byte {
+	if len(dst) < 32 {
 		return dst
 	}
-	hash := keccak.Sum256(dst[start:])
-	return append(dst[:start], hash[:]...)
+	hash := keccak.Sum256(dst)
+	return append(dst[:0], hash[:]...)
 }
 
 func appendStorageLeafRLP(dst, suffix, payload []byte) []byte {
 	if len(payload) > length.Hash {
 		panic(fmt.Sprintf("commitment v3: storage leaf payload has length %d", len(payload)))
 	}
-	innerLen := rlp.StringLen(payload)
-	outerLen := innerLen
-	if innerLen > 1 || len(payload) == 0 {
-		outerLen++
-	}
-	contentLen := rlp.StringLen(suffix) + outerLen
-	start := len(dst)
-	dst = append(dst, make([]byte, rlp.ListLen(contentLen))...)
-	pos := start + rlp.EncodeListPrefixToBuf(contentLen, dst[start:])
-	pos += rlp.EncodeStringToBuf(suffix, dst[pos:])
-	if outerLen > innerLen {
-		dst[pos] = byte(0x80 + innerLen)
-		pos++
-	}
-	pos += rlp.EncodeStringToBuf(payload, dst[pos:])
-	return dst[:pos]
-}
-
-func storageLeafRef(suffix []byte, payload []byte, dst []byte) []byte {
-	start := len(dst)
-	dst = appendStorageLeafRLP(dst, suffix, payload)
-	if len(dst)-start < 32 {
-		return dst[start:]
-	}
-	hash := keccak.Sum256(dst[start:])
-	return append(dst[:start], hash[:]...)
+	var inner [1 + length.Hash]byte
+	return appendLeafRLP(dst, suffix, inner[:rlp.EncodeStringToBuf(payload, inner[:])])
 }
 
 func appendExtensionRLP(dst, ext, childHash []byte) []byte {
-	compact := nibbles.HexToCompact(ext)
-	contentLen := rlp.StringLen(compact) + rlp.StringLen(childHash)
-	start := len(dst)
-	dst = append(dst, make([]byte, rlp.ListLen(contentLen))...)
-	pos := start + rlp.EncodeListPrefixToBuf(contentLen, dst[start:])
-	pos += rlp.EncodeStringToBuf(compact, dst[pos:])
-	pos += rlp.EncodeStringToBuf(childHash, dst[pos:])
-	return dst[:pos]
+	var compact [34]byte
+	return appendLeafRLP(dst, nibbles.HexToCompactInto(compact[:0], ext), childHash)
 }
 
 func extensionRef(ext []byte, childHash []byte) [32]byte {
@@ -108,13 +73,13 @@ func extensionRef(ext []byte, childHash []byte) [32]byte {
 	return keccak.Sum256(appendExtensionRLP(scratch[:0], ext, childHash))
 }
 
-func branchRef(refs *[16][]byte) [32]byte {
+func branchRef(refs *[16][]byte) ([32]byte, error) {
 	var scratch [refScratch]byte
 	encoded := appendBranchRLP(scratch[:0], refs)
 	if len(encoded) < 32 {
-		panic("commitment v3: inlinable branch child")
+		return [32]byte{}, fmt.Errorf("%w: inlinable branch", errFoldNode)
 	}
-	return keccak.Sum256(encoded)
+	return keccak.Sum256(encoded), nil
 }
 
 func appendBranchRLP(dst []byte, refs *[16][]byte) []byte {

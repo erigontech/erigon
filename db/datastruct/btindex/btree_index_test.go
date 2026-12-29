@@ -718,6 +718,7 @@ func TestDecodeNodes(t *testing.T) {
 	for _, keys := range [][][]byte{
 		nil,
 		{[]byte("a")},
+		{[]byte("a"), []byte("b")},
 		{[]byte("a"), []byte("bcd"), bytes.Repeat([]byte{0xff}, 300)},
 	} {
 		var buf bytes.Buffer
@@ -734,11 +735,12 @@ func TestDecodeNodes(t *testing.T) {
 			require.Nil(t, got.nodeOfft)
 			continue
 		}
-		require.Len(t, got.nodeOfft, len(keys))
-		bp := &BpsTree{keysBlob: buf.Bytes(), nodeOfft: got.nodeOfft, nodeStride: M}
+		require.Equal(t, len(keys), got.count)
+		got.stride = M
+		bp := &BpsTree{keysBlob: buf.Bytes(), pivots: got}
 		for i := range keys {
 			require.Equal(t, uint64(i)*M, bp.nodeDi(i)) // di recomputed, not stored
-			require.True(t, bytes.Equal(keys[i], bp.nodeKey(i)))
+			require.Equal(t, keys[i], bp.nodeKey(i))
 		}
 	}
 }
@@ -763,7 +765,8 @@ func TestDecodeListNodesV0_Validation(t *testing.T) {
 	nd, _, err := decodeListNodesV0(build(0, 32, 64, 96))
 	require.NoError(t, err)
 	require.Equal(t, uint64(32), nd.stride)
-	require.Len(t, nd.nodeOfft, 4)
+	require.Equal(t, 4, nd.count)
+	require.Nil(t, nd.nodeOfft)
 
 	// di0==0 is required, so stride=di1 can't underflow; corrupt progressions are rejected
 	for name, dis := range map[string][]uint64{
@@ -842,4 +845,80 @@ func TestAddKeyRefusesNodeSectionOverUint32(t *testing.T) {
 	err = iw.AddKey([]byte("k1"), 1)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "node section offset")
+}
+
+func TestOpenBtreeIndexInMem(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	logger := log.New()
+	compressFlags := seg.CompressKeys | seg.CompressVals
+	dataPath := generateKV(t, tmp, 52, 180, 1000, logger, 0)
+	indexPath := filepath.Join(tmp, filepath.Base(dataPath)+".bt")
+	buildBtreeIndex(t, dataPath, indexPath, compressFlags, 1, logger, true)
+
+	kv, mapped, err := OpenBtreeIndexAndDataFile(indexPath, dataPath, compressFlags)
+	require.NoError(t, err)
+	defer kv.Close()
+	defer mapped.Close()
+	getter := seg.NewReader(kv.MakeGetter(), compressFlags)
+
+	inMem, err := OpenBtreeIndexInMem(indexPath, getter)
+	require.NoError(t, err)
+	defer inMem.Close()
+	require.False(t, mapped.InMem())
+	require.True(t, inMem.InMem())
+	require.Equal(t, mapped.KeyCount(), inMem.KeyCount())
+
+	keys, err := pivotKeysFromKV(dataPath)
+	require.NoError(t, err)
+	for i, key := range keys {
+		want, err := mapped.Seek(getter, key)
+		require.NoErrorf(t, err, "i=%d", i)
+		got, err := inMem.Seek(getter, key)
+		require.NoErrorf(t, err, "i=%d", i)
+		require.Equalf(t, want.Key(), got.Key(), "i=%d", i)
+		require.Equalf(t, want.Value(), got.Value(), "i=%d", i)
+		want.Close()
+		got.Close()
+	}
+
+	closed := 0
+	inMem.OnClose(func() { closed++ })
+	inMem.OnClose(func() { closed += 10 })
+	inMem.Close()
+	inMem.Close()
+	require.False(t, inMem.InMem(), "Close must release the in-memory buffer")
+	require.Equal(t, 11, closed, "every OnClose callback runs once")
+}
+
+func Test_BtreeIndex_OrdinalLookupAfterNext(t *testing.T) {
+	tmp := t.TempDir()
+	logger := log.New()
+	dataPath := generateKV(t, tmp, 52, 180, 16, logger, 0)
+	indexPath := filepath.Join(tmp, filepath.Base(dataPath)+".bti")
+	buildBtreeIndex(t, dataPath, indexPath, 0, 1, logger, true)
+
+	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, dataPath, 0)
+	require.NoError(t, err)
+	defer bt.Close()
+	defer kv.Close()
+
+	getter := seg.NewReader(kv.MakeGetter(), 0)
+	c, err := bt.Seek(getter, nil)
+	require.NoError(t, err)
+	require.True(t, c.Next())
+	c.Close()
+	require.Nil(t, c.Key())
+	require.Nil(t, c.Value())
+
+	k, v, _, err := bt.dataLookup(0, getter)
+	require.NoError(t, err)
+	k, v = bytes.Clone(k), bytes.Clone(v)
+
+	cur := bt.OrdinalLookup(getter, 0)
+	require.NotNil(t, cur)
+	require.Equal(t, k, cur.Key())
+	require.Equal(t, v, cur.Value())
+	cur.Close()
 }

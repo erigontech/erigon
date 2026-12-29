@@ -72,11 +72,16 @@ func Configure(Schema SchemaGen, a AggSetters, dirs datadir.Dirs, salt *uint32, 
 		return err
 	}
 
-	a.AddDependencyBtwnDomains(kv.AccountsDomain, kv.CommitmentDomain)
-	a.AddDependencyBtwnDomains(kv.StorageDomain, kv.CommitmentDomain)
+	for _, pair := range DomainDependencies() {
+		a.AddDependencyBtwnDomains(pair[0], pair[1])
+	}
 
 	a.KeepRecentTxnsOfHistoriesWithDisabledSnapshots(100_000) // ~1k blocks of history
 	return nil
+}
+
+func DomainDependencies() [2][2]kv.Domain {
+	return [2][2]kv.Domain{{kv.AccountsDomain, kv.CommitmentDomain}, {kv.StorageDomain, kv.CommitmentDomain}}
 }
 
 const MaxNonFuriousDirtySpacePerTx = 64 * datasize.MB
@@ -88,9 +93,19 @@ func init() {
 		Schema.CommitmentDomain.Accessors = AccessorBTree | AccessorExistence
 	}
 	InitSchemas()
+	legacyCommitmentDomain = Schema.CommitmentDomain
 	if ExperimentalCommitmentV3 {
 		EnableCommitmentV3Records(&Schema.CommitmentDomain)
 	}
+}
+
+var legacyCommitmentDomain DomainCfg
+
+func SetCommitmentV3(on bool) (restore func()) {
+	schema, v3 := Schema, ExperimentalCommitmentV3
+	ExperimentalCommitmentV3 = on
+	SetCommitmentFileVersions(on, on)
+	return func() { Schema, ExperimentalCommitmentV3 = schema, v3 }
 }
 
 type SchemaGen struct {
@@ -210,9 +225,12 @@ func commitmentKVWriteVersion(c *DomainCfg) version.Version {
 	return version.V2_2
 }
 
-const DefaultParallelCommitment = true
+const DefaultCommitmentV3 = true
 
-var ExperimentalParallelCommitment = dbg.EnvBool("COMMITMENT_PARALLEL", DefaultParallelCommitment)
+var ExperimentalCommitmentV3 = dbg.EnvBool("COMMITMENT_V3", DefaultCommitmentV3)
+
+const MixedCommitmentAdvice = "roll the conversion back with `integration commitment convert --restore`, " +
+	"or run `erigon seg reset` and restart erigon to download v3 files from the seeders"
 
 // ExperimentalBinCommitment selects the EIP-8297 binary commitment trie
 // (commitment.ModeDirect + VariantBinPatriciaTrie). A whole-datadir property:
@@ -227,10 +245,6 @@ var ExperimentalHexBinCommitment = dbg.EnvBool("COMMITMENT_HEX_BIN", false)
 // roots are incomparable across a change, so a datadir keeps the hash it was
 // built with.
 var BinCommitmentHash = dbg.EnvString("COMMITMENT_BIN_HASH", "")
-
-const DefaultCommitmentV3 = false
-
-var ExperimentalCommitmentV3 = dbg.EnvBool("COMMITMENT_V3", DefaultCommitmentV3)
 
 var Schema = SchemaGen{
 	AccountsDomain: DomainCfg{
@@ -451,19 +465,28 @@ func EnableCommitmentV3Records(c *DomainCfg) {
 }
 
 func ConfigureCommitmentV3Records(enabled bool) {
-	ExperimentalCommitmentV3 = enabled
-	InitSchemas()
-	if enabled {
-		EnableCommitmentV3Records(&Schema.CommitmentDomain)
-		return
-	}
-	DisableCommitmentV3Records(&Schema.CommitmentDomain)
-	DisableCommitmentV3Records(&Schema.CommitmentBinDomain)
+	SetCommitmentV3(enabled)
 }
 
 func DisableCommitmentV3Records(c *DomainCfg) {
 	c.CommitmentV3Records = false
-	c.Accessors = AccessorHashMap
+	c.Accessors = legacyCommitmentDomain.Accessors
+	c.FileVersion = legacyCommitmentDomain.FileVersion
+	c.Hist.FileVersion.DataV = legacyCommitmentDomain.Hist.FileVersion.DataV
+}
+
+func SetCommitmentFileVersions(domainV3, historyV3 bool) {
+	cfg := Schema.CommitmentDomain
+	d, h := legacyCommitmentDomain, legacyCommitmentDomain
+	if domainV3 {
+		EnableCommitmentV3Records(&d)
+	}
+	if historyV3 {
+		EnableCommitmentV3Records(&h)
+	}
+	cfg.CommitmentV3Records, cfg.Accessors, cfg.FileVersion = d.CommitmentV3Records, d.Accessors, d.FileVersion
+	cfg.Hist.FileVersion.DataV = h.Hist.FileVersion.DataV
+	Schema.CommitmentDomain = cfg
 }
 
 func EnableHistoricalCommitment() {

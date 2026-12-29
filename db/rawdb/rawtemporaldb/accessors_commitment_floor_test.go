@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestCanUnwindBlockFloorUsesConversionPoint(t *testing.T) {
@@ -110,7 +111,9 @@ func TestTemporalUnwindRejectsConversionPointAndKeepsValue(t *testing.T) {
 	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
 	defer domains.Close()
-	key, value := []byte{1}, []byte{2}
+	address := common.Address{1}
+	key := address[:]
+	value := accounts.SerialiseV3(&accounts.Account{Nonce: 2, CodeHash: accounts.EmptyCodeHash})
 	conversionBlock, conversionTx := uint64(5), uint64(53)
 	require.NoError(t, state.WriteErigonDBSettings(tx.Debug().Dirs(), &state.ErigonDBSettings{
 		ConversionBlockNum: &conversionBlock,

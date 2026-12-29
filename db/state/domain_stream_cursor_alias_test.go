@@ -23,13 +23,12 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 func TestDomainLatestIterFileKeepsKeyAfterCursorReuse(t *testing.T) {
-	logger := log.New()
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16, logger)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
 	ctx := t.Context()
 	tx, err := db.BeginRw(ctx)
 	require.NoError(t, err)
@@ -55,7 +54,6 @@ func TestDomainLatestIterFileKeepsKeyAfterCursorReuse(t *testing.T) {
 	defer viewA.Close()
 	viewB := d.beginForTests()
 	defer viewB.Close()
-	t.Logf("files in view: %d", len(viewA.files))
 
 	drain := func(it *DomainLatestIterFile) (ks, vs [][]byte) {
 		for it.HasNext() {
@@ -71,7 +69,6 @@ func TestDomainLatestIterFileKeepsKeyAfterCursorReuse(t *testing.T) {
 	wantK, wantV := drain(base)
 	base.Close()
 	require.NotEmpty(t, wantK)
-	t.Logf("expected keys: %d", len(wantK))
 
 	a, err := viewA.DebugRangeLatestFromFiles(nil, nil, -1)
 	require.NoError(t, err)
@@ -84,7 +81,6 @@ func TestDomainLatestIterFileKeepsKeyAfterCursorReuse(t *testing.T) {
 		gotK, gotV = append(gotK, k), append(gotV, v)
 	}
 	require.True(t, a.HasNext(), "A never reached the state heap-empty with pending key")
-	t.Logf("A paused with %d returned, pending nextKey=%x", len(gotK), a.nextKey)
 
 	var b *DomainLatestIterFile
 	for j := 2; j < 40; j++ {
@@ -96,13 +92,39 @@ func TestDomainLatestIterFileKeepsKeyAfterCursorReuse(t *testing.T) {
 	b, err = viewB.DebugRangeLatestFromFiles(append(bytes.Clone(wantK[len(wantK)-5]), 0), nil, -1)
 	require.NoError(t, err)
 	defer b.Close()
-	t.Logf("B opened; A.nextKey now=%x", a.nextKey)
 
 	k, v := drain(a)
 	gotK, gotV = append(gotK, k...), append(gotV, v...)
-	require.Equal(t, len(wantK), len(gotK))
-	for i := range wantK {
-		require.Equal(t, wantK[i], gotK[i], "key %d", i)
-		require.Equal(t, wantV[i], gotV[i], "val %d", i)
+	require.Equal(t, wantK, gotK)
+	require.Equal(t, wantV, gotV)
+}
+
+func TestDomainLatestIterFileKeepsEmptyFirstKey(t *testing.T) {
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
+	ctx := t.Context()
+	tx := mdbxtest.BeginRw(t, db)
+	rw := d.beginForTests()
+	w := rw.NewWriter(db)
+	require.NoError(t, w.PutWithPrev([]byte{}, []byte{0xaa}, 1, nil))
+	const n = 40
+	for i := uint64(2); i <= n; i++ {
+		var k [8]byte
+		binary.BigEndian.PutUint64(k[:], i)
+		require.NoError(t, w.PutWithPrev(k[:], k[:], i, nil))
 	}
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	rw.Close()
+	collateAndMerge(t, tx, d, n)
+
+	view := d.beginForTests()
+	defer view.Close()
+	it, err := view.DebugRangeLatestFromFiles(nil, nil, -1)
+	require.NoError(t, err)
+	defer it.Close()
+	require.True(t, it.HasNext())
+	k, v, err := it.Next()
+	require.NoError(t, err)
+	require.Empty(t, k)
+	require.Equal(t, []byte{0xaa}, v)
 }

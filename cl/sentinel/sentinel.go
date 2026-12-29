@@ -20,9 +20,8 @@ import (
 	"context"
 	"fmt"
 	"net/http"
-	"os/signal"
+	"slices"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -76,6 +75,7 @@ type Sentinel struct {
 	logger             log.Logger
 	forkChoiceReader   forkchoice.ForkChoiceStorageReader
 	pidToEnr           sync.Map
+	staticPeers        map[peer.ID]struct{} // never evicted as idle
 	pidToEnodeId       sync.Map
 	ethClock           eth_clock.EthereumClock
 	peerDasStateReader peerdasstate.PeerDasStateReader
@@ -140,7 +140,6 @@ func New(
 		Bootnodes:  enodes,
 	}
 
-	signal.Reset(syscall.SIGINT)
 	s.peers = peers.NewPool(s.p2p.Host())
 	s.p2p.SetDialPolicy(s.peers.Dialable)
 
@@ -148,7 +147,7 @@ func New(
 	mux.Get("/", httpreqresp.NewRequestHandler(s.p2p.Host()))
 	s.httpApi = mux
 
-	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader)
+	s.handshaker = handshake.New(ctx, s.ethClock, cfg.BeaconConfig, s.httpApi, peerDasStateReader, s.p2p.PeerHeads())
 
 	return s, nil
 }
@@ -175,7 +174,7 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 		s.p2p.Host(),
 		s.cfg.NetworkConfig,
 		s.p2p.UDPv5Listener().LocalNode(),
-		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks,
+		s.cfg.BeaconConfig, s.ethClock, s.handshaker, s.forkChoiceReader, s.blobStorage, s.cfg.BlobSegments, s.dataColumnStorage, s.peerDasStateReader, s.cfg.EnableBlocks, s.cfg.EnvelopeRebuilder,
 	).Start()
 
 	/*if err := s.connectToBootnodes(); err != nil {
@@ -189,10 +188,16 @@ func (s *Sentinel) Start() (*enode.LocalNode, error) {
 			log.Trace("[Sentinel] Peer disconnected", "peer", peerId, "direction", c.Stat().Direction, "addr", c.RemoteMultiaddr())
 		},
 	})
+	refreshTicker := time.NewTicker(statusRefreshInterval(s.cfg.BeaconConfig))
+	go func() {
+		defer refreshTicker.Stop()
+		s.statusRefreshLoop(refreshTicker.C)
+	}()
+	s.staticPeers = staticPeerIDs(s.cfg.NetworkConfig.StaticPeers)
 	go s.listenForPeers()
 	go s.proactiveSubnetPeerSearch() // Proactively search for peers when subnet coverage is low
 	_, connected, _ := s.GetPeersCount()
-	recordPeerMetrics(connected)
+	recordPeerMetrics(connected, s.peerCountsByDirection(""))
 	go s.updatePeerMetrics()
 	//go s.forkWatcher()
 
@@ -210,7 +215,7 @@ func (s *Sentinel) updatePeerMetrics() {
 			return
 		case <-ticker.C:
 			_, connected, _ := s.GetPeersCount()
-			recordPeerMetrics(connected)
+			recordPeerMetrics(connected, s.peerCountsByDirection(""))
 		}
 	}
 }
@@ -225,9 +230,44 @@ func (s *Sentinel) String() string {
 	return s.listener.Self().String()
 }
 
-func (s *Sentinel) HasTooManyPeers() bool {
-	active, _, _ := s.GetPeersCount()
-	return active >= int(s.cfg.MaxPeerCount)
+type peerCounts struct {
+	inbound  int
+	outbound int
+}
+
+func (c peerCounts) total() int {
+	return c.inbound + c.outbound
+}
+
+func outboundReserve(maxPeers int) int {
+	return maxPeers/5 + min(maxPeers%5, 1)
+}
+
+func canAcceptInbound(c peerCounts, maxPeers int) bool {
+	return c.inbound < maxPeers-outboundReserve(maxPeers) && c.total() < maxPeers
+}
+
+func wantsOutbound(c peerCounts, maxPeers int) bool {
+	return c.total() < maxPeers || c.outbound < outboundReserve(maxPeers)
+}
+
+func (s *Sentinel) peerCountsByDirection(exclude peer.ID) peerCounts {
+	var counts peerCounts
+	for _, pid := range s.p2p.Host().Network().Peers() {
+		if pid == exclude {
+			continue
+		}
+		conns := p2p.OpenConns(s.p2p.Host().Network(), pid)
+		if len(conns) == 0 {
+			continue
+		}
+		if p2p.PeerIsInbound(conns) {
+			counts.inbound++
+		} else {
+			counts.outbound++
+		}
+	}
+	return counts
 }
 
 func (s *Sentinel) GetPeersCount() (active int, connected int, disconnected int) {
@@ -257,15 +297,19 @@ func (s *Sentinel) GetPeersInfos() *sentinelproto.PeersInfoResponse {
 			entry.Address = peerInfo.Addrs[0].String()
 		}
 		entry.Pid = peerInfo.ID.String()
-		entry.State = "connected"
-		if s.p2p.Host().Network().Connectedness(p) != network.Connected {
-			entry.State = "disconnected"
-		}
+		// One snapshot gives the state and the direction. Relay is disabled, so a peer is connected when it has
+		// an open connection. A closed connection stays listed until libp2p removes it, so the direction comes
+		// from the first open one, or from the listed ones when none is open.
 		conns := s.p2p.Host().Network().ConnsToPeer(p)
-		if len(conns) == 0 || conns[0].Stat().Direction == network.DirOutbound {
-			entry.Direction = "outbound"
-		} else {
+		entry.State = "disconnected"
+		if i := slices.IndexFunc(conns, func(c network.Conn) bool { return !c.IsClosed() }); i >= 0 {
+			entry.State = "connected"
+			conns = conns[i:]
+		}
+		if p2p.PeerIsInbound(conns) {
 			entry.Direction = "inbound"
+		} else {
+			entry.Direction = "outbound"
 		}
 		if node, ok := s.pidToEnr.Load(p); ok {
 			entry.Enr = node.(*enode.Node).String()
@@ -300,7 +344,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 
 	nodeIP := s.listener.LocalNode().Node().IP()
 	if nodeIP == nil {
-		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check caplin.discovery.addr configuration and host IPv6 setup")
+		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check --caplin.discovery.addr (standalone: --discovery.addr) and host IPv6 setup")
 	} else {
 		protocol := "ip4"
 		if nodeIP.To4() == nil {
@@ -325,7 +369,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 	if err := s.listener.LocalNode().Node().Load(syncNetEnr); err != nil {
 		s.logger.Debug("[IDENTITY] Could not load sync subnet", "err", err)
 	}
-	cgc := s.forkChoiceReader.GetPeerDas().StateReader().GetAdvertisedCgc()
+	cgc := s.peerDasStateReader.GetAdvertisedCgc()
 	metadata = &cltypes.Metadata{
 		SeqNumber:         s.listener.LocalNode().Seq(),
 		Attnets:           [8]byte(subnetField),
@@ -349,10 +393,6 @@ func (s *Sentinel) Peers() *peers.Pool {
 
 func (s *Sentinel) Config() *SentinelConfig {
 	return s.cfg
-}
-
-func (s *Sentinel) Status() *cltypes.Status {
-	return s.handshaker.Status()
 }
 
 func (s *Sentinel) PeersList() []peer.AddrInfo {

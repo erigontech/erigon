@@ -103,6 +103,63 @@ func TestNextReportsPackedLiteral(t *testing.T) {
 	require.Equal(t, word, []byte(d._mmapHandle[literalOffset:literalOffset+literalLength]))
 }
 
+func TestNextLiteralGaps(t *testing.T) {
+	var corpus []testWord
+	var literal byte
+	for _, n := range []int{0, 1, 16, 17, 40} {
+		var word []byte
+		for range n {
+			word = append(word, literal)
+			literal++
+			word = append(word, "abcdefgh"...)
+		}
+		corpus = append(corpus, testWord{data: append(word, literal), compressed: true})
+		literal++
+	}
+	d, err := NewDecompressor(compressCorpus(t, corpus, 1))
+	require.NoError(t, err)
+	defer d.Close()
+	require.Equal(t, 1, d.DictWords())
+
+	g, s := d.MakeGetter(), d.MakeGetter()
+	buf := make([]byte, 1, 512)
+	buf[0] = 0xff
+	for _, w := range corpus {
+		got, end := g.Next(buf)
+		require.Same(t, &buf[0], &got[0])
+		require.Equal(t, append([]byte{0xff}, w.data...), got)
+		off, size := s.Skip()
+		require.Equal(t, off, end)
+		require.Len(t, w.data, size)
+	}
+	require.False(t, g.HasNext())
+}
+
+func TestNextOverlappingPatterns(t *testing.T) {
+	word := []byte("abcdefghijklmn!")
+	corpus := []testWord{{data: word, compressed: true}}
+	for range 10 {
+		corpus = append(corpus, testWord{data: word[:8], compressed: true}, testWord{data: word[6:14], compressed: true})
+	}
+	d, err := NewDecompressor(compressCorpus(t, corpus, 1))
+	require.NoError(t, err)
+	defer d.Close()
+
+	g := d.MakeGetter()
+	g.nextPosClean()
+	require.Equal(t, uint64(1), g.nextPos())
+	require.Equal(t, word[:8], g.nextPattern())
+	require.Equal(t, uint64(7), g.nextPos())
+	require.Equal(t, word[6:14], g.nextPattern())
+	require.Zero(t, g.nextPos())
+
+	g.Reset(0)
+	got, end := g.Next(nil)
+	require.Equal(t, word, got)
+	off, _ := d.MakeGetter().Skip()
+	require.Equal(t, off, end)
+}
+
 func TestDecompressSkip(t *testing.T) {
 	loremStrings := append(strings.Split(rmNewLine(lorem), " "), "") // including emtpy string - to trigger corner cases
 	d := prepareLoremDict(t)
@@ -586,6 +643,19 @@ func TestDecompressor_OpenCorrupted(t *testing.T) {
 		d, err := NewDecompressor(fpath)
 		require.ErrorIsf(t, err, &ErrCompressedFileCorrupted{},
 			"file contains incorrect dictionary size in bytes, got error %v", err)
+		require.Nil(t, d)
+	})
+	t.Run("truncatedAfterPatternDictionary", func(t *testing.T) {
+		aux := make([]byte, 32)
+		binary.BigEndian.PutUint64(aux[16:24], 1) // pattern dict size in bytes
+		aux[24] = 1
+
+		fpath := filepath.Join(tmpDir, "truncatedAfterPatternDictionary")
+		err := os.WriteFile(fpath, aux, 0o644)
+		require.NoError(t, err)
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIsf(t, err, &ErrCompressedFileCorrupted{}, "got error %v", err)
 		require.Nil(t, d)
 	})
 }
@@ -1384,4 +1454,124 @@ func TestGetterNextRejectsUnderflowedWordLen(t *testing.T) {
 	buf, offset := g.Next([]byte{1, 2, 3})
 	require.Nil(t, buf)
 	require.Zero(t, offset)
+}
+
+func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
+	// A 0x80 byte starts a varint that never terminates; 0x01 is a complete one-byte varint.
+	patternDict := func(dict ...byte) []byte {
+		aux := make([]byte, 24+len(dict)+8)                       // trailing bytes hold the position dict size
+		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict))) // pattern dict size in bytes
+		copy(aux[24:], dict)
+		return aux
+	}
+	positionDict := func(dict ...byte) []byte {
+		aux := make([]byte, 24+8+len(dict))
+		binary.BigEndian.PutUint64(aux[24:32], uint64(len(dict))) // position dict size in bytes
+		copy(aux[32:], dict)
+		return aux
+	}
+	withWord := func(data []byte) []byte {
+		binary.BigEndian.PutUint64(data, 1)
+		return append(data, 0)
+	}
+
+	for name, tc := range map[string]struct {
+		file   []byte
+		reason string
+	}{
+		"patternDepth":        {patternDict(0x80), "invalid pattern depth varint"},
+		"patternLength":       {patternDict(0x01, 0x80), "invalid pattern length varint"},
+		"positionDepth":       {positionDict(0x80), "invalid position depth varint"},
+		"positionValue":       {positionDict(0x01, 0x80), "invalid position varint"},
+		"trailingPatterns":    {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
+		"missingPattern":      {withWord(patternDict(1, 1, 'a')), "missing pattern leaf"},
+		"missingPosition":     {withWord(positionDict(1, 1)), "missing position leaf"},
+		"missingDeepPosition": {withWord(positionDict(10, 1)), "missing position leaf"},
+		"trailingPositions":   {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fpath := filepath.Join(t.TempDir(), name)
+			require.NoError(t, os.WriteFile(fpath, tc.file, 0o644))
+
+			d, err := NewDecompressor(fpath)
+			if d != nil {
+				d.Close()
+			}
+			require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+			require.Nil(t, d)
+
+			var corrupted *ErrCompressedFileCorrupted
+			require.ErrorAs(t, err, &corrupted)
+			require.Contains(t, corrupted.Reason, tc.reason)
+		})
+	}
+}
+
+func TestDecompressorRejectsDepthsOutOfTreeOrder(t *testing.T) {
+	t.Run("patterns", func(t *testing.T) {
+		dict := []byte{50, 0, 1, 0}
+		aux := make([]byte, 24+len(dict)+8)
+		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict)))
+		copy(aux[24:], dict)
+
+		fpath := filepath.Join(t.TempDir(), "patternDepths")
+		require.NoError(t, os.WriteFile(fpath, aux, 0o644))
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+		require.Nil(t, d)
+	})
+	t.Run("positions", func(t *testing.T) {
+		dict := []byte{50, 0, 1, 1}
+		aux := make([]byte, 24+8+len(dict))
+		binary.BigEndian.PutUint64(aux[24:32], uint64(len(dict)))
+		copy(aux[32:], dict)
+
+		fpath := filepath.Join(t.TempDir(), "positionDepths")
+		require.NoError(t, os.WriteFile(fpath, aux, 0o644))
+
+		d, err := NewDecompressor(fpath)
+		require.ErrorIs(t, err, &ErrCompressedFileCorrupted{})
+		require.Nil(t, d)
+	})
+}
+
+func TestHuffmanSubtableWidths(t *testing.T) {
+	var patterns, positions []byte
+	for i, depth := range []byte{1, 2, 3, 4, 5, 6, 7, 8, 10, 10, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 19} {
+		patterns = append(patterns, depth, 1, byte(i))
+		positions = append(positions, depth, byte(i))
+	}
+	var header [24]byte
+	binary.BigEndian.PutUint64(header[16:], uint64(len(patterns)))
+	data := append(header[:], patterns...)
+	data = binary.BigEndian.AppendUint64(data, uint64(len(positions)))
+	data = append(data, positions...)
+	path := filepath.Join(t.TempDir(), "subtables.seg")
+	require.NoError(t, os.WriteFile(path, data, 0o644))
+	d, err := NewDecompressor(path)
+	require.NoError(t, err)
+	defer d.Close()
+
+	for _, tc := range []struct {
+		code []byte
+		want byte
+		bits int
+	}{
+		{[]byte{0xff, 0xfc}, 8, 10},
+		{[]byte{0xff, 0xfe}, 9, 10},
+		{[]byte{0xff, 0xfd}, 10, 10},
+		{[]byte{0xff, 0xff, 0xff}, 20, 19},
+	} {
+		g := d.MakeGetter()
+		g.data = tc.code
+		require.Equal(t, []byte{tc.want}, g.nextPattern())
+		require.Equal(t, tc.bits, int(g.dataP)*8+g.dataBit)
+		g.Reset(0)
+		require.Equal(t, uint64(tc.want), g.nextPos())
+		require.Equal(t, tc.bits, int(g.dataP)*8+g.dataBit)
+	}
+	const slots = 512 + 2 + 512 + 2
+	require.Equal(t, slots, cap(d.patArena.slots))
+	require.Equal(t, slots, cap(d.posArena.entriesArr))
 }

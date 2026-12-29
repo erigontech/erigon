@@ -155,7 +155,13 @@ func NewCompressor(ctx context.Context, logPrefix, outputFile, tmpDir string, cf
 	_, fileName := filepath.Split(outputFile)
 
 	uncompressedPath := filepath.Join(tmpDir, fileName) + ".idt"
-	uncompressedFile, err := NewRawWordsFile(uncompressedPath)
+	f, err := os.OpenFile(uncompressedPath, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		if info, statErr := os.Lstat(uncompressedPath); statErr == nil && !info.Mode().IsRegular() {
+			return nil, err
+		}
+		f, err = os.CreateTemp(tmpDir, fileName+".*.idt")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -174,12 +180,11 @@ func NewCompressor(ctx context.Context, logPrefix, outputFile, tmpDir string, cf
 			extractPatternsInSuperstrings(ctx, superstrings, collector, cfg, logger)
 		})
 	}
-	_, outputFileName := filepath.Split(outputFile)
 	cc := &Compressor{
 		Cfg:              cfg,
-		uncompressedFile: uncompressedFile,
+		uncompressedFile: rawWordsFile(f),
 		outputFile:       outputFile,
-		outputFileName:   outputFileName,
+		outputFileName:   fileName,
 		tmpDir:           tmpDir,
 		logPrefix:        logPrefix,
 		ctx:              ctx,
@@ -307,7 +312,6 @@ func (c *Compressor) AddUncompressedWord(word []byte) error {
 		default:
 		}
 	}
-
 	c.uncompressedBytes += len(word)
 	return c.uncompressedFile.AppendUncompressed(word)
 }
@@ -888,6 +892,7 @@ type RawWordsFile struct {
 	filePath string
 	buf      []byte
 	count    uint64
+	posMap   map[uint64]uint64
 }
 
 func NewRawWordsFile(filePath string) (*RawWordsFile, error) {
@@ -895,7 +900,11 @@ func NewRawWordsFile(filePath string) (*RawWordsFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RawWordsFile{filePath: filePath, f: f, w: bufiopool.Writer(f), buf: make([]byte, 128)}, nil
+	return rawWordsFile(f), nil
+}
+
+func rawWordsFile(f *os.File) *RawWordsFile {
+	return &RawWordsFile{filePath: f.Name(), f: f, w: bufiopool.Writer(f), buf: make([]byte, 128), posMap: make(map[uint64]uint64)}
 }
 
 func (f *RawWordsFile) Flush() error {
@@ -918,6 +927,7 @@ func (f *RawWordsFile) CloseAndRemove() {
 }
 
 func (f *RawWordsFile) Append(v []byte) error {
+	f.posMap = nil
 	f.count++
 	// For compressed words, the length prefix is shifted to make lowest bit zero
 	n := binary.PutUvarint(f.buf, 2*uint64(len(v)))
@@ -934,6 +944,9 @@ func (f *RawWordsFile) Append(v []byte) error {
 
 func (f *RawWordsFile) AppendUncompressed(v []byte) error {
 	f.count++
+	if f.posMap != nil {
+		f.posMap[uint64(len(v))+1]++
+	}
 	// For uncompressed words, the length prefix is shifted to make lowest bit one
 	n := binary.PutUvarint(f.buf, 2*uint64(len(v))+1)
 	if _, e := f.w.Write(f.buf[:n]); e != nil {

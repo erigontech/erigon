@@ -5,8 +5,11 @@ import (
 	"context"
 	"os"
 	"slices"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -127,9 +130,112 @@ func TestDuplicateColumnWriteDoesNotEmitAnotherEvent(t *testing.T) {
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 1, sidecar))
 	event := <-events
 	require.Equal(t, beaconevents.OpDataColumnSidecar, event.Event)
+	select {
+	case notifiedRoot := <-emitters.DataColumnStored():
+		require.Equal(t, root, notifiedRoot)
+	default:
+		t.Fatal("new column write did not notify its block root")
+	}
 
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 1, sidecar))
 	require.Len(t, events, 0)
+	select {
+	case <-emitters.DataColumnStored():
+		t.Fatal("duplicate column write emitted another notification")
+	default:
+	}
+}
+
+func TestColumnWriteNotifiesBeforeOperationFeedDelivers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		emitters := beaconevents.NewEventEmitter()
+		events := make(chan *beaconevents.EventStream)
+		subscription := emitters.Operation().Subscribe(events)
+		defer subscription.Unsubscribe()
+		storage := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, emitters)
+		root := common.HexToHash("0x1234567890abcdef")
+
+		go func() {
+			assert.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(1000, 1)))
+		}()
+		synctest.Wait()
+		select {
+		case notifiedRoot := <-emitters.DataColumnStored():
+			require.Equal(t, root, notifiedRoot)
+		default:
+			t.Fatal("a blocked operation feed delayed the stored-column notification")
+		}
+		<-events
+	})
+}
+
+// Real time, not synctest: a goroutine blocked on a mutex is not durably blocked.
+func TestSavedColumnIndexDoesNotWaitForOperationFeed(t *testing.T) {
+	emitters := beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream)
+	subscription := emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+	storage := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, emitters)
+	root := common.HexToHash("0x1234567890abcdef")
+	const slot = 1000
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- storage.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1))
+	}()
+	select {
+	case notifiedRoot := <-emitters.DataColumnStored():
+		require.Equal(t, root, notifiedRoot)
+	case err := <-writeDone:
+		t.Fatalf("the write returned without a stored-column notification: %v", err)
+	}
+
+	scanDone := make(chan []uint64, 1)
+	go func() {
+		saved, err := storage.GetSavedColumnIndex(t.Context(), slot, root)
+		assert.NoError(t, err)
+		scanDone <- saved
+	}()
+	select {
+	case saved := <-scanDone:
+		require.Equal(t, []uint64{1}, saved)
+	case <-time.After(5 * time.Second):
+		<-events
+		t.Fatal("the saved column index scan waited for the operation feed")
+	}
+	<-events
+	require.NoError(t, <-writeDone)
+}
+
+type panicCreateFs struct{ afero.Fs }
+
+func (panicCreateFs) Create(string) (afero.File, error) { panic("create") }
+
+func TestColumnWritePanicReleasesLocks(t *testing.T) {
+	const slot = 1000
+	root := common.HexToHash("0x1234567890abcdef")
+	writes := map[string]func(storage DataColumnStorage){
+		"single": func(storage DataColumnStorage) {
+			_ = storage.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1))
+		},
+		"batch": func(storage DataColumnStorage) {
+			_ = storage.WriteColumnSidecarsBatch(t.Context(), root, []*cltypes.DataColumnSidecar{createTestDataColumnSidecar(slot, 1), createTestDataColumnSidecar(slot, 2)})
+		},
+	}
+	for name, write := range writes {
+		t.Run(name, func(t *testing.T) {
+			storage := NewDataColumnStore(panicCreateFs{afero.NewMemMapFs()}, globalBeaconConfig, beaconevents.NewEventEmitter())
+			impl := storage.(*dataColumnStorageImpl)
+			lock := impl.roots.retain(root)
+			require.Panics(t, func() { write(storage) })
+			require.True(t, lock.TryLock())
+			lock.Unlock()
+			lock.release()
+			require.Empty(t, impl.roots.active)
+			require.True(t, impl.pruneMutex.TryLock())
+			impl.pruneMutex.Unlock()
+		})
+	}
 }
 
 func TestDataColumnWholeSlotOperationsDoNotInterleaveWithWrite(t *testing.T) {
@@ -274,6 +380,90 @@ func TestReadColumnSidecarByColumnIndex(t *testing.T) {
 	// Test reading non-existent file
 	_, err = storage.ReadColumnSidecarByColumnIndex(ctx, 1000, blockRoot, 999)
 	assert.Error(t, err)
+}
+
+func TestReadColumnSidecarRejectsAFileHoldingAnotherColumn(t *testing.T) {
+	storage, fs, _ := setupTestDataColumnStorage(t)
+	blockRoot := common.HexToHash("0x1234567890abcdef")
+	require.NoError(t, storage.WriteColumnSidecars(t.Context(), blockRoot, 2, createTestDataColumnSidecar(1000, 2)))
+	impl := storage.(*dataColumnStorageImpl)
+	_, holdsTwo := impl.path(1000, blockRoot, 2)
+	_, namedOne := impl.path(1000, blockRoot, 1)
+	require.NoError(t, fs.Rename(holdsTwo, namedOne))
+
+	_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), 1000, blockRoot, 1)
+
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestReadColumnSidecarReturnsFileReadErrors(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.HexToHash("0x1234567890abcdef")
+	for name, tc := range map[string]struct {
+		columns   []int64
+		skipReads int
+	}{
+		"loose length prefix":  {[]int64{1}, 0},
+		"loose payload":        {[]int64{1}, 2},
+		"packed length prefix": {[]int64{0, 1}, 2},
+		"packed payload":       {[]int64{0, 1}, 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fs := &readFailingOnceFs{Fs: afero.NewMemMapFs(), match: func(string) bool { return true }, skipReads: tc.skipReads}
+			storage := newBatchHarness(t, fs).storage
+			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, tc.columns...)))
+			fs.armed = true
+
+			_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)
+
+			require.False(t, fs.armed)
+			require.ErrorIs(t, err, syscall.EIO)
+			require.ErrorIs(t, err, ErrColumnUnreadable)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			requireAllReadable(t, storage, slot, root, tc.columns...)
+		})
+	}
+}
+
+type openErrnoFs struct {
+	afero.Fs
+	errno  error
+	suffix string
+}
+
+func (f *openErrnoFs) Open(name string) (afero.File, error) {
+	if f.errno != nil && strings.HasSuffix(name, f.suffix) {
+		return nil, &os.PathError{Op: "open", Path: name, Err: f.errno}
+	}
+	return f.Fs.Open(name)
+}
+
+func TestReadColumnSidecarDoesNotCallAColumnUnreadableWhenItCannotBeOpened(t *testing.T) {
+	const slot = 100
+	root := common.HexToHash("0x1234567890abcdef")
+	for name, tc := range map[string]struct {
+		columns []int64
+		suffix  string
+	}{"loose": {[]int64{1}, "_1"}, "packed": {[]int64{0, 1}, ".pack"}} {
+		t.Run(name, func(t *testing.T) {
+			columns := tc.columns
+			fs := &openErrnoFs{Fs: afero.NewMemMapFs(), suffix: tc.suffix}
+			storage := newBatchHarness(t, fs).storage
+			require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, columns...)))
+
+			for _, errno := range []error{syscall.EMFILE, syscall.ENFILE, syscall.EACCES, syscall.ENOMEM, syscall.ESTALE, syscall.EIO} {
+				fs.errno = errno
+
+				_, err := storage.ReadColumnSidecarByColumnIndex(t.Context(), slot, root, 1)
+
+				require.ErrorIs(t, err, errno)
+				require.NotErrorIs(t, err, ErrColumnUnreadable)
+				require.NotErrorIs(t, err, os.ErrNotExist)
+			}
+			fs.errno = nil
+			requireAllReadable(t, storage, slot, root, columns...)
+		})
+	}
 }
 
 func TestColumnSidecarExists(t *testing.T) {
@@ -512,7 +702,7 @@ func TestDataColumnStorePruneBelowRemovesBucketsUnderTheFloor(t *testing.T) {
 		require.NoError(t, fs.MkdirAll(bucket, 0o755))
 	}
 
-	require.NoError(t, storage.PruneBelow(40000))
+	require.NoError(t, storage.PruneBelow(t.Context(), 40000))
 
 	for _, gone := range []string{"0", "1", "2", "3"} {
 		exists, err := afero.DirExists(fs, gone)
@@ -529,7 +719,7 @@ func TestDataColumnStorePruneBelowZeroRemovesNothing(t *testing.T) {
 	require.NoError(t, fs.MkdirAll("0", 0o755))
 	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 
-	require.NoError(t, storage.PruneBelow(0))
+	require.NoError(t, storage.PruneBelow(t.Context(), 0))
 	_, err := fs.Stat("0")
 	require.NoError(t, err)
 }
@@ -540,7 +730,7 @@ func TestDataColumnStorePruneBelowFloorAboveEveryBucketEmptiesTheStore(t *testin
 		require.NoError(t, fs.MkdirAll(bucket, 0o755))
 	}
 
-	require.NoError(t, storage.PruneBelow(50000))
+	require.NoError(t, storage.PruneBelow(t.Context(), 50000))
 
 	for _, gone := range []string{"0", "1"} {
 		exists, err := afero.DirExists(fs, gone)
@@ -559,7 +749,7 @@ func TestDataColumnStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), oldRoot, 0, createTestDataColumnSidecar(100, 0)))
 	<-events
 
-	require.NoError(t, storage.PruneBelow(500))
+	require.NoError(t, storage.PruneBelow(t.Context(), 500))
 	require.NoError(t, storage.RemoveColumnSidecars(t.Context(), 100, oldRoot, 0))
 	exists, err := storage.ColumnSidecarExists(t.Context(), 100, oldRoot, 0)
 	require.NoError(t, err)
@@ -579,7 +769,7 @@ func TestDataColumnStorePruneFloorRejectsLateWritesAndAllowsCleanup(t *testing.T
 	require.True(t, exists, "the floor itself remains writable")
 	require.Equal(t, beaconevents.OpDataColumnSidecar, (<-events).Event)
 
-	require.NoError(t, storage.PruneBelow(250))
+	require.NoError(t, storage.PruneBelow(t.Context(), 250))
 	lowerRoot := common.Hash{4}
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), lowerRoot, 0, createTestDataColumnSidecar(499, 0)))
 	exists, err = storage.ColumnSidecarExists(t.Context(), 499, lowerRoot, 0)
@@ -594,7 +784,7 @@ func TestDataColumnStorePartialPruneStillRejectsLateWrites(t *testing.T) {
 	require.NoError(t, fs.MkdirAll("0", 0o755))
 	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 
-	require.ErrorIs(t, storage.PruneBelow(subdivisionSlot), errInducedFailure)
+	require.ErrorIs(t, storage.PruneBelow(t.Context(), subdivisionSlot), errInducedFailure)
 	root := common.Hash{1}
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(subdivisionSlot-1, 0)))
 	exists, err := storage.ColumnSidecarExists(t.Context(), subdivisionSlot-1, root, 0)
@@ -609,7 +799,7 @@ func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {
 	for _, floor := range []uint64{500, 1_000} {
 		go func() {
 			<-start
-			errs <- storage.PruneBelow(floor)
+			errs <- storage.PruneBelow(t.Context(), floor)
 		}()
 	}
 	close(start)
@@ -630,7 +820,7 @@ func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {
 func TestBucketStorePruneFloorsAreIndependent(t *testing.T) {
 	first := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
 	second := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
-	require.NoError(t, first.PruneBelow(500))
+	require.NoError(t, first.PruneBelow(t.Context(), 500))
 	root := common.Hash{1}
 	sidecar := createTestDataColumnSidecar(499, 0)
 
@@ -722,4 +912,44 @@ func TestConcurrentAccess(t *testing.T) {
 		require.NoError(t, err)
 		assert.True(t, exists)
 	}
+}
+
+func TestWriteColumnSidecarsWithoutEventNotifiesStoredButSendsNoEvent(t *testing.T) {
+	emitters := beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream, 2)
+	subscription := emitters.Operation().Subscribe(events)
+	defer subscription.Unsubscribe()
+	storage := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, emitters)
+	root := common.HexToHash("0x1234567890abcdef")
+	sidecar := createTestDataColumnSidecar(1000, 1)
+
+	require.NoError(t, storage.WriteColumnSidecarsWithoutEvent(t.Context(), root, 1, sidecar))
+
+	require.Empty(t, events)
+	select {
+	case notifiedRoot := <-emitters.DataColumnStored():
+		require.Equal(t, root, notifiedRoot)
+	default:
+		t.Fatal("new column write did not notify its block root")
+	}
+	exists, err := storage.ColumnSidecarExists(t.Context(), 1000, root, 1)
+	require.NoError(t, err)
+	require.True(t, exists)
+}
+
+func TestColumnRootLockLifetime(t *testing.T) {
+	s := implOf(newBatchHarness(t, afero.NewMemMapFs()))
+	root := common.Hash{1}
+	first := s.roots.retain(root)
+	first.Lock()
+	waiter := s.roots.retain(root)
+	require.Same(t, first.lockEntry, waiter.lockEntry)
+	first.Unlock()
+	first.release()
+	// An arriving writer must still use the waiter's lock.
+	writer := s.roots.retain(root)
+	require.Same(t, waiter.lockEntry, writer.lockEntry)
+	writer.release()
+	waiter.release()
+	require.Empty(t, s.roots.active)
 }

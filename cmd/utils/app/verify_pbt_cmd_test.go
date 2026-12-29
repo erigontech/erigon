@@ -98,7 +98,7 @@ func TestVerifyPBTAcceptsSoundArtifacts(t *testing.T) {
 	storageTrie := trie.NewInMemoryTrie(nil)
 	storageTrie.Update(crypto.Keccak256(slot[:]), bytes.TrimLeft(slotValue[:], "\x00"))
 	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(2), Root: storageTrie.Hash(), CodeHash: accounts.EmptyCodeHash}
-	accountsTrie := trie.NewInMemoryTrieRLPEncoded(nil)
+	accountsTrie := trie.NewTestRLPTrie(common.Hash{})
 	accountsTrie.Update(crypto.Keccak256(address[:]), account.RLP())
 	header := &types.Header{Number: *uint256.NewInt(7), Root: accountsTrie.Hash()}
 	require.NoError(t, rawdb.WriteHeader(tx, header))
@@ -153,74 +153,64 @@ func TestVerifyPBTAcceptsSoundArtifacts(t *testing.T) {
 
 func TestVerifyPBTAccountRejectsOversizedIntegerFields(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mpt-accounts.sorted")
-	t.Run("nonce", func(t *testing.T) {
-		var record pbtVerifyAccountRecord
-		var err error
-		require.NotPanics(t, func() {
-			record, err = pbtVerifyAccount(artifact.Header{Nonce: make([]byte, 9)}, common.Hash{}, path)
+	for _, tc := range []struct {
+		name   string
+		header artifact.Header
+	}{
+		{"nonce", artifact.Header{Nonce: make([]byte, 9)}},
+		{"code size", artifact.Header{CodeSize: make([]byte, 5)}},
+		{"balance", artifact.Header{Balance: make([]byte, 17)}},
+		{"account kind", artifact.Header{Kind: 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			record, err := pbtVerifyAccount(tc.header, path)
+			require.Empty(t, record)
+			require.ErrorIs(t, err, errPBTVerifyScratchIO)
+			require.ErrorContains(t, err, path)
 		})
-		require.Empty(t, record)
-		require.ErrorIs(t, err, errPBTVerifyScratchIO)
-		require.ErrorContains(t, err, path)
-	})
-	t.Run("code size", func(t *testing.T) {
-		var record pbtVerifyAccountRecord
-		var err error
-		require.NotPanics(t, func() {
-			record, err = pbtVerifyAccount(artifact.Header{CodeSize: make([]byte, 5)}, common.Hash{}, path)
-		})
-		require.Empty(t, record)
-		require.ErrorIs(t, err, errPBTVerifyScratchIO)
-		require.ErrorContains(t, err, path)
-	})
-	t.Run("balance", func(t *testing.T) {
-		var record pbtVerifyAccountRecord
-		var err error
-		require.NotPanics(t, func() {
-			record, err = pbtVerifyAccount(artifact.Header{Balance: make([]byte, 17)}, common.Hash{}, path)
-		})
-		require.Empty(t, record)
-		require.ErrorIs(t, err, errPBTVerifyScratchIO)
-		require.ErrorContains(t, err, path)
-	})
-	t.Run("account kind", func(t *testing.T) {
-		var record pbtVerifyAccountRecord
-		var err error
-		require.NotPanics(t, func() {
-			record, err = pbtVerifyAccount(artifact.Header{Kind: 3}, common.Hash{}, path)
-		})
-		require.Empty(t, record)
-		require.ErrorIs(t, err, errPBTVerifyScratchIO)
-		require.ErrorContains(t, err, path)
-	})
-}
-
-func TestVerifyPBTRejectsOversizedScratchBalance(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "mpt-account-rows.sorted")
-	f, err := os.Create(path)
-	require.NoError(t, err)
-	w := bufio.NewWriter(f)
-	value, err := pbtVerifyEncode(pbtVerifyAccountRecord{Balance: make([]byte, 17)})
-	require.NoError(t, err)
-	require.NoError(t, pbtVerifyWriteKV(w, bytes.Repeat([]byte{1}, length.Hash), value))
-	require.NoError(t, w.Flush())
-	require.NoError(t, f.Close())
-
-	_, err = pbtVerifyHashMPT(path)
-	require.ErrorIs(t, err, errPBTVerifyScratchIO)
-	require.ErrorContains(t, err, path)
-}
-
-func TestVerifyPBTWrapsMalformedMPTHeadersAsScratchIO(t *testing.T) {
-	scratch := t.TempDir()
-	paths := make([]string, 4)
-	for i := range paths {
-		paths[i] = filepath.Join(scratch, fmt.Sprintf("input-%d", i))
-		require.NoError(t, os.WriteFile(paths[i], nil, 0o644))
 	}
-	require.NoError(t, os.WriteFile(paths[3], []byte{0xff}, 0o644))
-	_, err := pbtVerifyMPT(paths[0], paths[1], paths[2], paths[3], scratch)
-	require.ErrorIs(t, err, errPBTVerifyScratchIO)
+}
+
+func TestVerifyPBTRejectsMalformedScratchAccounts(t *testing.T) {
+	var oversized accounts.Account
+	oversized.Balance.SetBytes(bytes.Repeat([]byte{1}, 17))
+	for _, value := range [][]byte{{0xff}, accounts.SerialiseV3(&oversized), {9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 0, 0}} {
+		path := filepath.Join(t.TempDir(), "mpt-accounts.sorted")
+		f, err := os.Create(path)
+		require.NoError(t, err)
+		w := bufio.NewWriter(f)
+		require.NoError(t, pbtVerifyWriteKV(w, bytes.Repeat([]byte{1}, length.Hash), value))
+		require.NoError(t, w.Flush())
+		require.NoError(t, f.Close())
+		storage := filepath.Join(t.TempDir(), "storage")
+		require.NoError(t, os.WriteFile(storage, nil, 0o600))
+		_, err = pbtVerifyHashMPT(path, storage)
+		require.ErrorIs(t, err, errPBTVerifyScratchIO)
+		require.ErrorContains(t, err, path)
+	}
+}
+
+func TestVerifyPBTScratchRowOrderAndWidth(t *testing.T) {
+	rows := func(keys [][]byte, value []byte) string {
+		f, err := os.CreateTemp(t.TempDir(), "rows")
+		require.NoError(t, err)
+		w := bufio.NewWriter(f)
+		for _, key := range keys {
+			require.NoError(t, pbtVerifyWriteKV(w, key, value))
+		}
+		require.NoError(t, w.Flush())
+		require.NoError(t, f.Close())
+		return f.Name()
+	}
+	t.Run("accounts", func(t *testing.T) {
+		path := rows([][]byte{bytes.Repeat([]byte{1}, length.Hash), make([]byte, length.Hash)}, []byte{0, 1, 1, 0, 0})
+		_, err := pbtVerifyHashMPT(path, rows(nil, nil))
+		require.ErrorIs(t, err, errPBTVerifyScratchIO)
+	})
+	t.Run("code", func(t *testing.T) {
+		path := rows([][]byte{make([]byte, 40), {1}}, []byte{0, 0, 0, 0, 0, 0, 0, 1})
+		require.ErrorIs(t, pbtVerifyCheckCodeRows(path), errPBTVerifyScratchIO)
+	})
 }
 
 func TestVerifyPBTRejectsMalformedArtifactWithoutPanic(t *testing.T) {
@@ -495,66 +485,40 @@ func TestVerifyPBTScratchRowDecodeIsIO(t *testing.T) {
 }
 
 func TestVerifyPBTScratchDecodeErrorsAreIO(t *testing.T) {
-	for _, testCase := range []struct {
-		name string
-		call func(string) error
-	}{
-		{name: "mpt", call: func(path string) error {
-			_, err := pbtVerifyHashMPT(path)
-			return err
-		}},
-		{name: "account", call: func(path string) error {
-			storagePath := filepath.Join(filepath.Dir(path), "storage.sorted")
-			require.NoError(t, os.WriteFile(storagePath, nil, 0o644))
-			collector := pbtVerifyNewCollector("scratch-decode-test", filepath.Dir(path))
-			defer collector.Close()
-			return pbtVerifyBuildAccountRows(path, storagePath, collector)
-		}},
-	} {
-		t.Run(testCase.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "rows.sorted")
-			file, err := os.Create(path)
-			require.NoError(t, err)
-			writer := bufio.NewWriter(file)
-			require.NoError(t, pbtVerifyWriteKV(writer, bytes.Repeat([]byte{1}, length.Hash), []byte{0xff, 0xff, 0xff}))
-			require.NoError(t, writer.Flush())
-			require.NoError(t, file.Close())
-			err = testCase.call(path)
-			require.ErrorIs(t, err, errPBTVerifyScratchIO)
-		})
-	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "rows.sorted")
+	storage := filepath.Join(dir, "storage.sorted")
+	require.NoError(t, os.WriteFile(storage, nil, 0o600))
+	file, err := os.Create(path)
+	require.NoError(t, err)
+	writer := bufio.NewWriter(file)
+	require.NoError(t, pbtVerifyWriteKV(writer, bytes.Repeat([]byte{1}, length.Hash), []byte{0xff, 0xff, 0xff}))
+	require.NoError(t, writer.Flush())
+	require.NoError(t, file.Close())
+	_, err = pbtVerifyHashMPT(path, storage)
+	require.ErrorIs(t, err, errPBTVerifyScratchIO)
 }
 
 func TestMeasureVerifyPBTStreamingMemory(t *testing.T) {
-	peaks := make([]uint64, 0, 2)
-	for _, count := range []int{1000, 100000} {
-		peak := measureVerifyPBTPeak(t, count)
-		peaks = append(peaks, peak)
-		t.Logf("accounts=%d live_heap_delta=%d", count, peak)
+	retained := func(count int) uint64 {
+		t.Helper()
+		snapshot, preimages, root := buildMeasuredPBT(t, count)
+		anchor := newMeasuredPBTAnchor(t, root)
+		base := verifyPBTLiveHeap()
+		require.NoError(t, verifyPBTFilesWithMaxCodeSize(t.Context(), anchor, snapshot, preimages, 0, params.MaxCodeSizeAmsterdam, ""))
+		used := verifyPBTLiveHeap()
+		delta := max(base, used) - base
+		t.Logf("accounts=%d live_heap_delta=%d", count, delta)
+		return delta
 	}
-	delta := uint64(0)
-	if peaks[1] > peaks[0] {
-		delta = peaks[1] - peaks[0]
-	}
-	require.Less(t, delta, uint64(16<<20), "streaming verifier retained heap must have a constant margin")
-}
-
-func measureVerifyPBTPeak(t *testing.T, count int) uint64 {
-	t.Helper()
-	snapshot, preimages, root := buildMeasuredPBT(t, count)
-	anchor := newMeasuredPBTAnchor(t, root)
-	runtime.GC()
-	base := verifyPBTLiveHeap()
-	require.NoError(t, verifyPBTFilesWithMaxCodeSize(t.Context(), anchor, snapshot, preimages, 0, params.MaxCodeSizeAmsterdam, ""))
-	runtime.GC()
-	used := verifyPBTLiveHeap()
-	if used <= base {
-		return 0
-	}
-	return used - base
+	small := retained(1000)
+	large := retained(100000)
+	require.Less(t, large, small+uint64(16<<20), "streaming verifier retained heap must have a constant margin")
 }
 
 func verifyPBTLiveHeap() uint64 {
+	runtime.GC()
+	runtime.GC()
 	samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
 	metrics.Read(samples)
 	return samples[0].Value.Uint64()
@@ -614,7 +578,7 @@ func buildMeasuredPBT(t *testing.T, count int) (string, string, common.Hash) {
 }
 
 func measuredMPTRoot(addresses []common.Address) common.Hash {
-	accountsTrie := trie.NewInMemoryTrieRLPEncoded(nil)
+	accountsTrie := trie.NewTestRLPTrie(common.Hash{})
 	for _, address := range addresses {
 		storageTrie := trie.NewInMemoryTrie(nil)
 		slot := [32]byte{31: 1}

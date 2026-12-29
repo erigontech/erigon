@@ -17,7 +17,6 @@
 package v3
 
 import (
-	"bytes"
 	"fmt"
 	"math/bits"
 	"slices"
@@ -48,6 +47,14 @@ type node struct {
 	leafMask  uint16
 	hashMask  uint16
 	slotMask  uint16
+}
+
+func (n *node) isLeafRoot() bool {
+	return len(n.path) == 0 && bits.OnesCount16(n.childMask) == 1 && n.leafMask == n.childMask
+}
+
+func (n *node) isExtension() bool {
+	return len(n.path) != 0 && bits.OnesCount16(n.childMask) == 1 && n.leafMask == 0
 }
 
 func fork(prefix []byte) *node {
@@ -94,19 +101,22 @@ func (n *node) childHashAt(nib int) []byte {
 }
 
 func (n *node) childExtAt(nib int) []byte {
+	return n.childExtAtInto(nib, nil)
+}
+
+func (n *node) childExtAtInto(nib int, dst []byte) []byte {
 	if s := n.slot(nib); s != nil {
 		return s.ext
 	}
 	if !n.stored(nib) {
 		return nil
 	}
-	return decodeExtension(n.record.extAt(n.layout, nib))
+	return decodeExtensionInto(n.record.extAt(n.layout, nib), dst)
 }
 
 func (n *node) hasChildExt(nib int) bool {
 	if n.stored(nib) {
-		encoded := n.record.extAt(n.layout, nib)
-		return len(encoded) != 0 && encoded[0] != 0
+		return n.layout.ext&(uint16(1)<<nib) != 0
 	}
 	return len(n.childExtAt(nib)) != 0
 }
@@ -118,7 +128,7 @@ func (n *node) appendChildExt(out []byte, nib int) []byte {
 	ext := n.childExtAt(nib)
 	out = append(out, byte(len(ext)))
 	var extScratch [32]byte
-	return append(out, packPath(ext, extScratch[:0])...)
+	return append(out, PackPath(ext, extScratch[:0])...)
 }
 
 func (n *node) leafAt(nib int) (suffix, value []byte) {
@@ -147,7 +157,10 @@ func (n *node) ensureSlot(nib int) *childSlot {
 }
 
 func (n *node) setLeaf(nib int, suffix, value []byte) {
-	n.setLeafShared(nib, bytes.Clone(suffix), bytes.Clone(value))
+	buf := make([]byte, len(suffix)+len(value))
+	copy(buf, suffix)
+	copy(buf[len(suffix):], value)
+	n.setLeafShared(nib, buf[:len(suffix)], buf[len(suffix):])
 }
 
 func (n *node) setLeafShared(nib int, suffix, value []byte) {

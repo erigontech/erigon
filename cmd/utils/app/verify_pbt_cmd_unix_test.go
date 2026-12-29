@@ -51,7 +51,7 @@ func TestVerifyPBTScratchIOHelperProcess(t *testing.T) {
 }
 
 func TestVerifyPBTClassifiesMidstreamScratchIO(t *testing.T) {
-	snapshot, preimages, root := buildMeasuredPBT(t, 10_000)
+	snapshot, preimages, root := buildMeasuredPBT(t, 40_000)
 	anchor := newMeasuredPBTAnchor(t, root)
 	scratch := filepath.Join(t.TempDir(), "scratch")
 	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestVerifyPBTScratchIOHelperProcess$", "-test.v")

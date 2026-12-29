@@ -19,16 +19,14 @@ package v3
 import (
 	"fmt"
 	"math/bits"
-
-	"github.com/erigontech/erigon/execution/commitment"
 )
 
-func unfold(ctx commitment.PatriciaContext, path []byte, plane byte, addrHash []byte) (*node, error) {
+func unfold(ctx brancher, path []byte, plane byte, addrHash []byte) (*node, error) {
 	if len(path) > 63 {
 		return nil, fmt.Errorf("commitment v3: path depth %d", len(path))
 	}
 
-	key := nodeKey(plane, addrHash, path, nil)
+	key := NodeKey(plane, addrHash, path, nil)
 	data, _, err := branchOwned(ctx, key)
 	if err != nil {
 		return nil, err
@@ -39,6 +37,9 @@ func unfold(ctx commitment.PatriciaContext, path []byte, plane byte, addrHash []
 	if len(data) == 0 {
 		return fork(path), nil
 	}
+	if err := Validate(data, len(path)); err != nil {
+		return nil, fmt.Errorf("commitment v3: record %x: %w", key, err)
+	}
 
 	n := fork(path)
 	n.raw = data
@@ -46,12 +47,12 @@ func unfold(ctx commitment.PatriciaContext, path []byte, plane byte, addrHash []
 	n.loaded = true
 	n.plane = plane
 	if data[0]&hdrHasSelfExt != 0 {
-		n.path = unpackPath(record.SelfExt()[1:], int(data[1]), nil)
+		n.path = decodeExtensionInto(record.SelfExt(), nil)
 	}
 	l := record.layout()
 	if record.isLeafRoot() {
 		fullPath := unpackPath(data[1:33], 64, nil)
-		n.setLeaf(int(fullPath[0]), packPath(fullPath[1:], nil), data[34:])
+		n.setLeaf(int(fullPath[0]), PackPath(fullPath[1:], nil), data[34:])
 		return n, nil
 	}
 
@@ -62,25 +63,23 @@ func unfold(ctx commitment.PatriciaContext, path []byte, plane byte, addrHash []
 		return n, nil
 	}
 	n.slots = make([]childSlot, 0, bits.OnesCount16(l.child))
-	for nib := range 16 {
+	for m := l.child; m != 0; m &= m - 1 {
+		nib := bits.TrailingZeros16(m)
 		bit := uint16(1) << nib
-		if l.child&bit == 0 {
-			continue
-		}
 		if l.leaf&bit != 0 {
 			suffix, value := record.leafAt(l, nib)
 			n.setLeafShared(nib, suffix, value)
 			continue
 		}
 		hash := record.slotAt(l, nib)
-		n.setStoredChild(nib, hash, decodeExtension(record.extAt(l, nib)))
+		n.setStoredChild(nib, hash, decodeExtensionInto(record.extAt(l, nib), nil))
 	}
 	return n, nil
 }
 
-func decodeExtension(encoded []byte) []byte {
+func decodeExtensionInto(encoded, dst []byte) []byte {
 	if len(encoded) == 0 {
 		return nil
 	}
-	return unpackPath(encoded[1:], int(encoded[0]), nil)
+	return unpackPath(encoded[1:], int(encoded[0]), dst)
 }

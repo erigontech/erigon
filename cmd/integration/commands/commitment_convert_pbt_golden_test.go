@@ -160,7 +160,6 @@ func configurePBTGoldenSuite(t *testing.T, hash string, keepHex bool) {
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = keepHex
 	statecfg.ExperimentalCommitmentV3 = keepHex
-	statecfg.ExperimentalParallelCommitment = false
 	statecfg.BinCommitmentHash = hash
 	if keepHex {
 		statecfg.InitSchemas()

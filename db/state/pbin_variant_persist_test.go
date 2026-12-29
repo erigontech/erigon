@@ -34,11 +34,10 @@ import (
 )
 
 // Mutates process-wide statecfg flags, so no test in this file may run in parallel.
-func pbinWithVariantFlags(t *testing.T, bin, parallel bool) {
+func pbinWithVariantFlags(t *testing.T, bin bool) {
 	t.Helper()
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = bin
-	statecfg.ExperimentalParallelCommitment = parallel
 }
 
 func pbinWriteToml(t *testing.T, dirs datadir.Dirs, content string) string {
@@ -49,7 +48,7 @@ func pbinWriteToml(t *testing.T, dirs datadir.Dirs, content string) string {
 }
 
 func TestPBinVariantFirstStartPersistsBin(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 
 	settings, err := ResolveErigonDBSettings(dirs, log.New(), true)
@@ -63,7 +62,7 @@ func TestPBinVariantFirstStartPersistsBin(t *testing.T) {
 }
 
 func TestPBinVariantHexFirstStartWritesNoVariantKey(t *testing.T) {
-	pbinWithVariantFlags(t, false, false)
+	pbinWithVariantFlags(t, false)
 	dirs := datadir.New(t.TempDir())
 
 	settings, err := ResolveErigonDBSettings(dirs, log.New(), true)
@@ -76,7 +75,7 @@ func TestPBinVariantHexFirstStartWritesNoVariantKey(t *testing.T) {
 }
 
 func TestPBinVariantFlaglessRestartStaysBin(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 	_, err := ResolveErigonDBSettings(dirs, log.New(), true)
 	require.NoError(t, err)
@@ -91,7 +90,7 @@ func TestPBinVariantFlaglessRestartStaysBin(t *testing.T) {
 }
 
 func TestPBinVariantHexDatadirRefusesBinFlag(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 
 	for name, content := range map[string]string{
 		"absent_field": "step_size = 100\nsteps_in_frozen_file = 8\n",
@@ -106,25 +105,24 @@ func TestPBinVariantHexDatadirRefusesBinFlag(t *testing.T) {
 	}
 }
 
-func TestPBinVariantBinDatadirResolvesWithParallelDefault(t *testing.T) {
-	pbinWithVariantFlags(t, false, true)
+func TestPBinVariantBinDatadirResolvesWithV3Default(t *testing.T) {
+	pbinWithVariantFlags(t, false)
 	dirs := datadir.New(t.TempDir())
 	pbinWriteToml(t, dirs, "step_size = 100\nsteps_in_frozen_file = 8\ntrie_variant = \"bin\"\n")
-	require.Equal(t, commitment.VariantParallelHexPatricia, execctx.PickTrieVariant())
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	require.Equal(t, commitment.VariantCommitmentV3, execctx.PickTrieVariant())
 
 	settings, err := ResolveErigonDBSettings(dirs, log.New(), false)
 	require.NoError(t, err)
 	require.Equal(t, TrieVariantBin, settings.TrieVariantName())
-	require.True(t, statecfg.ExperimentalParallelCommitment)
+	require.False(t, statecfg.ExperimentalCommitmentV3)
 	require.True(t, statecfg.ExperimentalBinCommitment)
 	require.Equal(t, commitment.VariantBinPatriciaTrie, execctx.PickTrieVariant())
 }
 
-func TestPBinVariantHexBinAllowsParallelForHexArm(t *testing.T) {
-	pbinWithVariantFlags(t, false, true)
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+func TestPBinVariantHexBinAllowsV3ForHexArm(t *testing.T) {
+	pbinWithVariantFlags(t, false)
+	t.Cleanup(statecfg.SetCommitmentV3(true))
 	dirs := datadir.New(t.TempDir())
 	pbinWriteToml(t, dirs, "step_size = 100\nsteps_in_frozen_file = 8\nreferences_in_commitment_branches = true\ntrie_variant = \"hex+bin\"\ntrie_hash = \"blake3\"\n")
 
@@ -132,7 +130,7 @@ func TestPBinVariantHexBinAllowsParallelForHexArm(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, TrieVariantHexBin, settings.TrieVariantName())
 	require.True(t, settings.RefsInCommitmentBranches())
-	require.True(t, statecfg.ExperimentalParallelCommitment)
+	require.True(t, statecfg.ExperimentalCommitmentV3)
 	require.True(t, statecfg.ExperimentalBinCommitment)
 	require.Equal(t, commitment.PBinHashBlake3, settings.TrieHashName())
 }
@@ -140,7 +138,7 @@ func TestPBinVariantHexBinAllowsParallelForHexArm(t *testing.T) {
 func TestPBinVariantRejectsReferencesSetting(t *testing.T) {
 	for _, stored := range []bool{false, true} {
 		t.Run(fmt.Sprint(stored), func(t *testing.T) {
-			pbinWithVariantFlags(t, true, false)
+			pbinWithVariantFlags(t, true)
 			dirs := datadir.New(t.TempDir())
 			if stored {
 				pbinWriteToml(t, dirs, "step_size = 100\nsteps_in_frozen_file = 8\nreferences_in_commitment_branches = true\ntrie_variant = \"bin\"\n")
@@ -153,7 +151,7 @@ func TestPBinVariantRejectsReferencesSetting(t *testing.T) {
 }
 
 func TestPBinVariantLegacyDatadirRefusesBin(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, datadir.PreverifiedFileName), []byte(""), 0o644))
 
@@ -162,7 +160,7 @@ func TestPBinVariantLegacyDatadirRefusesBin(t *testing.T) {
 }
 
 func TestPBinVariantUnknownVariantRefused(t *testing.T) {
-	pbinWithVariantFlags(t, false, false)
+	pbinWithVariantFlags(t, false)
 	dirs := datadir.New(t.TempDir())
 	pbinWriteToml(t, dirs, "step_size = 100\nsteps_in_frozen_file = 8\ntrie_variant = \"verkle\"\n")
 
@@ -171,7 +169,7 @@ func TestPBinVariantUnknownVariantRefused(t *testing.T) {
 }
 
 func TestPBinVariantFreshWithDownloaderPersistsBin(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 
 	settings, err := ResolveErigonDBSettings(dirs, log.New(), false)
@@ -188,7 +186,7 @@ func TestPBinVariantFreshWithDownloaderPersistsBin(t *testing.T) {
 // snapshot hashes. Without a persisted variant that reads as a legacy datadir at the
 // next resolve, and the bin run gets refused on its own fresh datadir.
 func TestPBinVariantSurvivesEmptyPreverifiedFromSnapshotsStage(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 
 	_, err := ResolveErigonDBSettings(dirs, log.New(), false)
@@ -202,7 +200,7 @@ func TestPBinVariantSurvivesEmptyPreverifiedFromSnapshotsStage(t *testing.T) {
 }
 
 func TestPBinVariantFreshWithDownloaderRefusesDeliveredHexToml(t *testing.T) {
-	pbinWithVariantFlags(t, true, false)
+	pbinWithVariantFlags(t, true)
 	dirs := datadir.New(t.TempDir())
 
 	_, err := ResolveErigonDBSettings(dirs, log.New(), false)

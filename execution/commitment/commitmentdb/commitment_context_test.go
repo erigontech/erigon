@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,6 +16,9 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/stretchr/testify/require"
+
+	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 )
 
 func Test_EncodeCommitmentState(t *testing.T) {
@@ -58,8 +62,8 @@ func TestLegacyCommitmentStateDispatch(t *testing.T) {
 	t.Parallel()
 
 	variants := []commitment.Trie{
-		commitment.NewHexPatriciaHashed(length.Addr, nil, commitment.DefaultTrieConfig()),
-		commitment.NewParallelPatriciaHashed(nil, length.Addr, commitment.DefaultTrieConfig()),
+		v2.NewHexPatriciaHashed(length.Addr, nil, commitment.DefaultTrieConfig()),
+		v2.NewParallelPatriciaHashed(nil, length.Addr, commitment.DefaultTrieConfig()),
 	}
 	for _, trie := range variants {
 		sdc := &SharedDomainsCommitmentContext{patriciaTrie: trie}
@@ -70,18 +74,6 @@ func TestLegacyCommitmentStateDispatch(t *testing.T) {
 		require.Equal(t, uint64(34), decoded.txNum)
 		require.Equal(t, uint64(12), decoded.blockNum)
 	}
-}
-
-func TestCommitmentV3StateRejectsLegacyBlob(t *testing.T) {
-	t.Parallel()
-
-	cs := commitmentState{txNum: 2, blockNum: 1, trieState: []byte{3}}
-	legacy, err := cs.Encode()
-	require.NoError(t, err)
-
-	sdc := &SharedDomainsCommitmentContext{patriciaTrie: &stateCodecTrie{}}
-	_, _, err = sdc.restorePatriciaState(legacy)
-	require.ErrorContains(t, err, "invalid state variant marker")
 }
 
 type stateCodecTrie struct{ testTrie }
@@ -104,8 +96,8 @@ func (*testTrie) Process(context.Context, *commitment.Updates, string, func(*com
 
 func (*testTrie) Release() {}
 
-func (*stateCodecTrie) EncodeState(blockNum, txNum uint64, dst []byte) ([]byte, error) {
-	return append(dst, commitment.CommitmentV3StateMarker, byte(blockNum), byte(txNum)), nil
+func (*stateCodecTrie) EncodeState(blockNum, txNum uint64) ([]byte, error) {
+	return []byte{commitment.CommitmentV3StateMarker, byte(blockNum), byte(txNum)}, nil
 }
 
 func (*stateCodecTrie) RestoreState(value []byte) (uint64, uint64, error) {
@@ -640,7 +632,7 @@ func TestComputeCommitmentReportsItsDuration(t *testing.T) {
 
 type ownedTestStateReader struct{ *testStateReader }
 
-func (ownedTestStateReader) ReadsOwnedBranches() {}
+func (ownedTestStateReader) OwnsBranches() bool { return true }
 
 func TestTrieContextBranchOwnedCopiesOnlyBorrowedBytes(t *testing.T) {
 	t.Parallel()
@@ -655,4 +647,62 @@ func TestTrieContextBranchOwnedCopiesOnlyBorrowedBytes(t *testing.T) {
 	got, _, err = owned.BranchOwned([]byte{0xaa})
 	require.NoError(t, err)
 	require.Same(t, &data[0], &got[0])
+}
+
+type identityLeafRefsReader struct{ ownedTestStateReader }
+
+func (r identityLeafRefsReader) LeafRefs(_, data []byte) *commitment.LeafRefs {
+	if len(data) > 0 && &data[0] == &r.branchData[0] {
+		return &commitment.LeafRefs{}
+	}
+	return nil
+}
+
+func TestSyncStateReaderKeepsOwnedBranchIdentity(t *testing.T) {
+	t.Parallel()
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		var mu sync.Mutex
+		fake := identityLeafRefsReader{ownedTestStateReader{&testStateReader{commitmentDomain: domain, branchData: []byte{1, 2, 3}}}}
+		tc := &TrieContext{commitmentDomain: domain, stateReader: newSyncStateReader(&mu, fake)}
+
+		got, _, err := tc.BranchOwned([]byte{0xaa})
+		require.NoError(t, err)
+		require.NotNil(t, tc.LeafRefs([]byte{0xaa}, got), domain.String())
+	}
+}
+
+func TestInitializeTrieAndUpdates_Variants(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name         string
+		variant      commitment.TrieVariant
+		wantType     any
+		wantMode     commitment.Mode
+		wantParallel bool
+	}{
+		{"parallel", commitment.VariantParallelHexPatricia, (*v2.ParallelPatriciaHashed)(nil), commitment.ModeParallel, true},
+		{"hex unchanged", commitment.VariantHexPatriciaTrie, (*v2.HexPatriciaHashed)(nil), commitment.ModeDirect, false},
+		{"bin", commitment.VariantBinPatriciaTrie, (*pbt.CommitmentTrie)(nil), commitment.ModeDirect, false},
+		{"v3", commitment.VariantCommitmentV3, (*v3.Trie)(nil), commitment.ModeCollect, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := commitment.DefaultTrieConfig()
+			cfg.Variant = tc.variant
+			trie, upd := InitializeTrieAndUpdates(commitment.ModeDirect, t.TempDir(), cfg)
+			defer upd.Close()
+			defer trie.Release()
+
+			require.IsType(t, tc.wantType, trie)
+			require.Equal(t, tc.variant, trie.Variant())
+			require.Equal(t, tc.wantMode, upd.Mode())
+			if tc.wantParallel {
+				require.NotNil(t, upd.Parallel)
+			} else {
+				require.Nil(t, upd.Parallel)
+			}
+		})
+	}
 }

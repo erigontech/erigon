@@ -1,23 +1,21 @@
 package state
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/erigontech/erigon/db/version"
+	v2branch "github.com/erigontech/erigon/execution/commitment/v2/branch"
 
 	"github.com/c2h5oh/datasize"
 
@@ -39,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
-	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -346,11 +343,11 @@ func SqueezeCommitmentFiles(ctx context.Context, at *AggregatorRoTx, logger log.
 // BranchData.ReplacePlainKeys keeps the original bytes. A lookup miss returns an error naming
 // the offending shortened key.
 func ExpandShortenedKeysInBranch(
-	branch commitment.BranchData,
+	branch v2branch.BranchData,
 	accounts, storage *DomainRoTx,
 	accountFile, storageFile *FilesItem,
 	startTxNum, endTxNum uint64,
-) (commitment.BranchData, error) {
+) (v2branch.BranchData, error) {
 	storageGetter := storage.dataReader(storageFile.decompressor)
 	accountGetter := accounts.dataReader(accountFile.decompressor)
 	logger := log.Root()
@@ -498,7 +495,7 @@ func (b *historyBatch) TxNum(blockNum uint64) uint64 { return b.maxTxNums[blockN
 
 func (b *historyBatch) Close() { b.collector.Close() }
 
-func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB, blockReader rebuildBlockReader, finalityCtx kv.FinalityContext, logger log.Logger, squeeze bool) (latestRoot []byte, _ error) {
+func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB, blockReader rebuildBlockReader, collateToTxNum uint64, logger log.Logger, squeeze bool) (latestRoot []byte, _ error) {
 	txNumsReader := blockReader.TxnumReader()
 	a := rwDb.(HasAgg).Agg().(*Aggregator)
 	defer rwDb.Debug().EnableReadAhead().DisableReadAhead()
@@ -636,7 +633,7 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 			toStep++
 		}
 		logger.Info("[rebuild_commitment_history] build files", "fromStep", fromStep, "toStep", toStep, "lastToTxNum", lastToTxNum)
-		if err := rwDb.BuildFiles2(ctx, fromStep, toStep, finalityCtx, false); err != nil {
+		if err := rwDb.BuildFiles2(ctx, fromStep, toStep, collateToTxNum, false); err != nil {
 			return err
 		}
 		a.WaitForFiles()
@@ -695,8 +692,7 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 
 		select {
 		case <-logEvery.C:
-			var m runtime.MemStats
-			dbg.ReadMemStats(&m)
+			alloc, sys := dbg.MemUsage()
 			now := time.Now()
 			blkPerSec := float64(blockNum-lastLogBlock) / now.Sub(lastLogTime).Seconds()
 			lastLogTime = now
@@ -707,7 +703,7 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 				"keys", common.PrettyCounter(totalKeysProcessed),
 				"root", hex.EncodeToString(rh),
 				"memBatch", common.ByteCount(domains.Size()),
-				"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+				"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 		default:
 		}
 		return nil
@@ -754,6 +750,8 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 		}
 
 		curBlock := ^uint64(0) // sentinel: no block started yet
+		v3 := domains.GetCommitmentCtx().Trie().Variant() == commitment.VariantCommitmentV3
+		var prevKey []byte
 		if err := batch.Load(ctx, func(blockNum uint64, rawKey []byte) error {
 			if blockNum != curBlock {
 				// Finalize the previous keyed block (or, on first key, start from blockFrom).
@@ -774,6 +772,11 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 				domains.SetTxNum(toTxNum)
 				domains.GetCommitmentCtx().SetStateReader(commitmentdb.NewRebuildStateReader(rwTx, domains, toTxNum+1))
 				curBlock = blockNum
+			} else if v3 && bytes.Equal(rawKey, prevKey) {
+				return nil
+			}
+			if v3 {
+				prevKey = append(prevKey[:0], rawKey...)
 			}
 			if err := domains.GetCommitmentCtx().TouchKeyFromState(rwTx, rawKey); err != nil {
 				return fmt.Errorf("[rebuild_commitment_history] block %d: %w", blockNum, err)
@@ -827,12 +830,11 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 
 	latestRoot = rh
 
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 	logger.Info("[rebuild_commitment_history] done", "duration", time.Since(start),
 		"blocks", blockTo+1, "totalKeys", common.PrettyCounter(totalKeysProcessed),
 		"root", hex.EncodeToString(latestRoot),
-		"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+		"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 
 	if totalKeysProcessed == 0 {
 		return latestRoot, nil
@@ -939,9 +941,6 @@ type RebuildRangeReport struct {
 	Shards        []RebuildShardReport
 }
 
-// RebuildShardReport carries the code-hash reuse the chunk cache acts on. The
-// cache lives for one shard, so a ratio taken over the whole datadir overstates
-// what the rebuild saves.
 type RebuildShardReport struct {
 	StepFrom kv.Step
 	StepTo   kv.Step
@@ -1029,7 +1028,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 	rebuildTrieCfg := commitment.DefaultTrieConfig()
 	rebuildTrieCfg.EnableTrieWarmup = false
-	rebuildTrieCfg.Variant = execctx.PickTrieVariant()
+	rebuildTrieCfg.Variant = target.Variant
 	totalMemory := estimate.TotalMemory()
 
 	var totalKeysCommitted uint64
@@ -1119,6 +1118,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		roTx.Rollback()
 
 		for shardFrom < lastShard { // recreate this file range 1+ steps
+			// The stream reads the range's own file, so each value is the key's latest as of the range end.
 			nextKey := func() (ok bool, k, v []byte) {
 				if !keyIter.HasNext() {
 					return false, nil, nil
@@ -1141,10 +1141,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 			}
 			defer rwTx.Rollback() //nolint:gocritic
 
-			iterTrieCfg := rebuildTrieCfg
-			iterTrieCfg.Variant = target.Variant
-			sdOpts := []execctx.SharedDomainOption{execctx.WithTrieConfig(iterTrieCfg)}
-			domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New(), sdOpts...)
+			domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New(), execctx.WithTrieConfig(rebuildTrieCfg))
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1152,12 +1149,14 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 			domains.SetTxNum(lastTxnumInShard - 1)
 			currentTxNum := lastTxnumInShard - 1
 			domains.GetCommitmentCtx().SetStateReader(commitmentdb.NewFilesOnlyStateReader(rwTx, lastTxnumInShard-1))
-			if target.Variant == commitment.VariantParallelHexPatricia {
+			switch rebuildTrieCfg.Variant {
+			case commitment.VariantParallelHexPatricia, commitment.VariantCommitmentV3:
 				domains.EnableParaTrieDB(rwDb)
 			}
+			// A top-level v3 storage fold worker measured ~0.35 GB of heap; 2 GB each in half the memory leaves room for the rest of the rebuild.
+			domains.SetStorageWorkersMax(estimate.EstimatedRamPerWorker(2 * datasize.GB).WorkersByRAMOnly())
 
 			rebuiltCommit, err = rebuildCommitmentShard(ctx, domains, rwTx, nextKey, &rebuiltCommitment{
-				Variant:  target.Variant,
 				StepFrom: shardFrom,
 				StepTo:   shardTo,
 				TxnFrom:  rangeFromTxNum,
@@ -1174,14 +1173,10 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 			rangeReport.Shards = append(rangeReport.Shards, RebuildShardReport{
 				StepFrom: rebuiltCommit.StepFrom,
 				StepTo:   rebuiltCommit.StepTo,
-				Keys:     rebuiltCommit.KeysProcessed,
+				Keys:     rebuiltCommit.Keys,
 			})
 			domains.Close()
 
-			// make new file visible for all aggregator transactions
-			a.dirtyFilesLock.Lock()
-			a.recalcVisibleFiles(nil)
-			a.dirtyFilesLock.Unlock()
 			rwTx.Rollback()
 
 			for {
@@ -1216,10 +1211,9 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		rangeReport.RootHash = latestRoot
 		report.Ranges = append(report.Ranges, rangeReport)
 
-		var m runtime.MemStats
-		dbg.ReadMemStats(&m)
+		alloc, sys := dbg.MemUsage()
 		logger.Info("[rebuild_commitment] finished range", "stateRoot", rhx, "range", r.String("", a.StepSize()),
-			"block", blockNum, "totalKeysProcessed", common.PrettyCounter(totalKeysCommitted), "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+			"block", blockNum, "totalKeysProcessed", common.PrettyCounter(totalKeysCommitted), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 
 		for {
 			smthDone, err := a.mergeLoopStep(ctx, rangeToTxNum)
@@ -1233,9 +1227,8 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 	}
 
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
-	logger.Info("[rebuild_commitment] done", "duration", time.Since(start), "totalKeysProcessed", common.PrettyCounter(totalKeysCommitted), "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+	alloc, sys := dbg.MemUsage()
+	logger.Info("[rebuild_commitment] done", "duration", time.Since(start), "totalKeysProcessed", common.PrettyCounter(totalKeysCommitted), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 
 	acRo.Close()
 
@@ -1271,7 +1264,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 	return latestRoot, report, nil
 }
 
-func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, next func() (bool, []byte, []byte), cfg *rebuiltCommitment) (*rebuiltCommitment, error) {
+func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, next func() (ok bool, k, v []byte), cfg *rebuiltCommitment) (*rebuiltCommitment, error) {
 	aggTx := AggTx(tx)
 	sd.DiscardWrites(kv.AccountsDomain)
 	sd.DiscardWrites(kv.StorageDomain)
@@ -1284,20 +1277,10 @@ func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx k
 
 	sf := time.Now()
 	var processed uint64
-	var err error
-	// next() signals "no more keys" as (false, nil) but a shard boundary as
-	// (false, key), so the key has to be checked separately from ok.
-	for ok, key, value := next(); ; ok, key, value = next() {
-		if len(key) > 0 {
-			switch cfg.Variant {
-			case commitment.VariantCommitmentV3:
-				domain := kv.AccountsDomain
-				if len(key) > length.Addr {
-					domain = kv.StorageDomain
-				}
-				sd.GetCommitmentCtx().TouchKey(domain, string(key), value)
-			default:
-				sd.GetCommitmentCtx().TouchKey(kv.AccountsDomain, string(key), nil)
+	for ok, key, val := next(); ; ok, key, val = next() {
+		if len(key) != 0 {
+			if err := sd.GetCommitmentCtx().TouchKeyValue(key, val); err != nil {
+				return nil, err
 			}
 			processed++
 		}
@@ -1315,248 +1298,46 @@ func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx k
 		"keysInShard", common.PrettyCounter(processed), "keysInRange", common.PrettyCounter(cfg.Keys))
 
 	sb := time.Now()
-	err = aggTx.d[kv.CommitmentDomain].d.dumpStepRangeOnDisk(ctx, cfg.StepFrom, cfg.StepTo, sd.GetMemBatch().(*TemporalMemBatch), nil)
+	writer := sd.GetMemBatch().(*TemporalMemBatch).domainWriters[kv.CommitmentDomain]
+	files, err := aggTx.d[kv.CommitmentDomain].d.dumpStepRangeToPath(ctx, cfg.StepFrom, cfg.StepTo, writer, "")
 	if err != nil {
 		return nil, err
 	}
+	static := &AggV3StaticFiles{}
+	static.d[kv.CommitmentDomain] = files
+	aggTx.a.IntegrateDirtyFiles(static, aggTx.a.FirstTxNumOfStep(cfg.StepFrom), aggTx.a.FirstTxNumOfStep(cfg.StepTo))
 
 	logger.Info(cfg.LogPrefix+" finished", "block", cfg.BlockNumber, "txn", cfg.TxnNumber, "root", hex.EncodeToString(rh),
 		"keysInShard", common.PrettyCounter(processed), "keysInRange", common.PrettyCounter(cfg.Keys),
 		"spentCollecting", collectionSpent.String(), "spentComputing", time.Since(sf).String(), "spentDumpingOnDisk", time.Since(sb).String())
 
 	return &rebuiltCommitment{
-		RootHash:      rh,
-		StepFrom:      cfg.StepFrom,
-		StepTo:        cfg.StepTo,
-		TxnFrom:       cfg.TxnFrom,
-		TxnTo:         cfg.TxnTo,
-		Keys:          cfg.Keys,
-		KeysProcessed: processed,
+		RootHash: rh,
+		StepFrom: cfg.StepFrom,
+		StepTo:   cfg.StepTo,
+		TxnFrom:  cfg.TxnFrom,
+		TxnTo:    cfg.TxnTo,
+		Keys:     processed,
 	}, nil
 }
 
 type rebuiltCommitment struct {
-	Variant       commitment.TrieVariant
-	RootHash      []byte // root hash of this commitment. set once commit is finished
-	StepFrom      kv.Step
-	StepTo        kv.Step
-	TxnFrom       uint64
-	TxnTo         uint64
-	Keys          uint64 // amount of keys in this range
-	KeysProcessed uint64 // amount of keys this shard walked. set once commit is finished
-	BlockNumber   uint64 // block number for this commitment
-	TxnNumber     uint64 // tx number for this commitment
-	LogPrefix     string
-}
-
-type pbinPartition [2]byte
-
-func pbinPartitionOf(key []byte) pbinPartition {
-	if len(key) < 2 {
-		return pbinPartition{}
-	}
-	return pbinPartition{key[0], key[1] >> 4}
-}
-
-type pbinPartitionRange struct {
-	partition pbinPartition
-	offset    int64
-	size      int64
-	count     int
-}
-
-type pbinPartitionCursor struct {
-	partition pbinPartition
-	reader    *bufio.Reader
-	remaining int
-	next      pbt.Op
-	stamp     uint64
-	has       bool
-}
-
-func (c *pbinPartitionCursor) advance() error {
-	if c.remaining == 0 {
-		c.has = false
-		return nil
-	}
-	op, stamp, eof, err := readPBinRebuildOp(c.reader)
-	if err != nil {
-		return err
-	}
-	if eof {
-		return fmt.Errorf("commitment rebuild: partition %x ended early", c.partition[:])
-	}
-	c.remaining--
-	c.next, c.stamp, c.has = op, stamp, true
-	return nil
-}
-
-func pbinSameMergeGroup(a, b pbt.Op) bool {
-	group := pbt.MergeGroupKey(a)
-	return len(group) != 0 && bytes.Equal(group, pbt.MergeGroupKey(b))
-}
-
-func clonePBinOps(ops []pbt.Op) []pbt.Op {
-	return append([]pbt.Op(nil), ops...)
-}
-
-func clonePBinKeys(keys [][]byte) [][]byte {
-	return append([][]byte(nil), keys...)
-}
-
-func pbinForEachRebuildOpStream(tmpDir string, maxOps, maxBytes int, visit func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error, stream func(func(pbt.Op, uint64) error) error) error {
-	sortedFile, err := os.CreateTemp(tmpDir, "pbin-ops-*.bin")
-	if err != nil {
-		return err
-	}
-	sortedPath := sortedFile.Name()
-	defer func() {
-		_ = sortedFile.Close()
-		_ = dir.RemoveFile(sortedPath)
-	}()
-	sortedWriter := bufio.NewWriter(sortedFile)
-	var stampBuf [8]byte
-	var lengthBuf [4]byte
-	var partitions []pbinPartitionRange
-	var offset int64
-	var previousKey []byte
-	writeProgress := NewPBTProgress(PBTProgressConfig{Message: "PBT ETL progress", Phase: "pbin-ops file write", TempDir: tmpDir})
-	writeProgressBatch := &pbtProgressBatch{progress: writeProgress, threshold: 4096}
-	defer writeProgressBatch.Done()
-	emit := func(op pbt.Op, stamp uint64) error {
-		key := batchOperationKey(op)
-		if previousKey != nil && bytes.Compare(key, previousKey) <= 0 {
-			return fmt.Errorf("commitment rebuild: operation stream is not strictly ordered: key %x after %x", key, previousKey)
-		}
-		previousKey = bytes.Clone(key)
-		encoded, err := pbt.EncodeOp(op)
-		if err != nil {
-			return err
-		}
-		binary.BigEndian.PutUint64(stampBuf[:], stamp)
-		if partition := pbinPartitionOf(key); len(partitions) == 0 || partitions[len(partitions)-1].partition != partition {
-			partitions = append(partitions, pbinPartitionRange{partition: partition, offset: offset})
-		}
-		binary.BigEndian.PutUint32(lengthBuf[:], uint32(len(stampBuf)+len(encoded)))
-		if _, err := sortedWriter.Write(lengthBuf[:]); err != nil {
-			return err
-		}
-		if _, err := sortedWriter.Write(stampBuf[:]); err != nil {
-			return err
-		}
-		if _, err := sortedWriter.Write(encoded); err != nil {
-			return err
-		}
-		size := int64(len(lengthBuf) + len(stampBuf) + len(encoded))
-		offset += size
-		partitions[len(partitions)-1].size += size
-		partitions[len(partitions)-1].count++
-		writeProgressBatch.Add(1)
-		return nil
-	}
-	if err := stream(emit); err != nil {
-		return err
-	}
-	if err := sortedWriter.Flush(); err != nil {
-		return err
-	}
-	if err := sortedFile.Close(); err != nil {
-		return err
-	}
-	if maxOps <= 0 {
-		maxOps = int(^uint(0) >> 1)
-	}
-	if maxBytes <= 0 {
-		maxBytes = int(^uint(0) >> 1)
-	}
-	readerFile, err := os.Open(sortedPath)
-	if err != nil {
-		return err
-	}
-	defer readerFile.Close()
-	live := make([]*pbinPartitionCursor, 0, len(partitions))
-	for _, partition := range partitions {
-		cursor := &pbinPartitionCursor{partition: partition.partition, reader: bufio.NewReader(io.NewSectionReader(readerFile, partition.offset, partition.size)), remaining: partition.count}
-		if err := cursor.advance(); err != nil {
-			return err
-		}
-		live = append(live, cursor)
-	}
-	batch := make([]pbt.Op, 0, min(maxOps, 1024))
-	stamps := make([]uint64, 0, cap(batch))
-	lookahead := make([][]byte, 0, len(live))
-	for len(live) > 0 {
-		quota := max(1, maxOps/len(live))
-		batch, stamps = batch[:0], stamps[:0]
-		batchBytes := 0
-		full := false
-		for _, cursor := range live {
-			for taken := 0; cursor.has && !full; taken++ {
-				op := cursor.next
-				opBytes := len(op.Key) + len(op.Drop) + len(op.Value)
-				keepGroup := taken > 0 && pbinSameMergeGroup(batch[len(batch)-1], op)
-				if taken >= quota && !keepGroup {
-					break
-				}
-				if len(batch) > 0 && batchBytes+opBytes > maxBytes && !keepGroup {
-					full = true
-					break
-				}
-				batch = append(batch, op)
-				stamps = append(stamps, cursor.stamp)
-				batchBytes += opBytes
-				if err := cursor.advance(); err != nil {
-					return err
-				}
-			}
-		}
-		next := live[:0]
-		lookahead = lookahead[:0]
-		for _, cursor := range live {
-			if cursor.has {
-				next = append(next, cursor)
-				lookahead = append(lookahead, batchOperationKey(cursor.next))
-			}
-		}
-		live = next
-		if err := visit(clonePBinOps(batch), append([]uint64(nil), stamps...), clonePBinKeys(lookahead), len(live) == 0); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func batchOperationKey(op pbt.Op) []byte {
-	if len(op.Drop) != 0 {
-		return op.Drop
-	}
-	return op.Key
-}
-
-func readPBinRebuildOp(r io.Reader) (pbt.Op, uint64, bool, error) {
-	var lengthBuf [4]byte
-	if _, err := io.ReadFull(r, lengthBuf[:]); errors.Is(err, io.EOF) {
-		return pbt.Op{}, 0, true, nil
-	} else if err != nil {
-		return pbt.Op{}, 0, false, err
-	}
-	length := binary.BigEndian.Uint32(lengthBuf[:])
-	if length < 8 {
-		return pbt.Op{}, 0, false, fmt.Errorf("commitment rebuild: operation record of %d bytes", length)
-	}
-	encoded := make([]byte, length)
-	if _, err := io.ReadFull(r, encoded); err != nil {
-		return pbt.Op{}, 0, false, err
-	}
-	op, err := pbt.DecodeOp(encoded[8:])
-	return op, binary.BigEndian.Uint64(encoded[:8]), false, err
+	RootHash    []byte // root hash of this commitment. set once commit is finished
+	StepFrom    kv.Step
+	StepTo      kv.Step
+	TxnFrom     uint64
+	TxnTo       uint64
+	Keys        uint64 // amount of keys in this range
+	BlockNumber uint64 // block number for this commitment
+	TxnNumber   uint64 // tx number for this commitment
+	LogPrefix   string
 }
 
 func dumpCommitmentStep(ctx context.Context, a *Aggregator, sd *execctx.SharedDomains, step kv.Step) error {
 	d := a.d[kv.CommitmentDomain]
 	wal := sd.GetMemBatch().(*TemporalMemBatch).domainWriters[d.Name]
 	defer wal.Close()
-	coll, err := d.collateETL(ctx, step, step+1, wal.valsCollector(), nil, "")
+	coll, err := d.collateETL(ctx, step, step+1, wal.valsCollector(), "")
 	if err != nil {
 		return err
 	}
@@ -1564,14 +1345,14 @@ func dumpCommitmentStep(ctx context.Context, a *Aggregator, sd *execctx.SharedDo
 		coll.Close()
 		return err
 	}
+	defer coll.Close()
 	sf, err := d.buildFiles(ctx, step, coll, background.NewProgressSet())
 	if err != nil {
 		return err
 	}
-	a.dirtyFilesLock.Lock()
-	defer a.dirtyFilesLock.Unlock()
-	d.integrateDirtyFiles(sf, uint64(step)*a.StepSize(), uint64(step+1)*a.StepSize())
-	a.recalcVisibleFiles(nil)
+	static := &AggV3StaticFiles{}
+	static.d[kv.CommitmentDomain] = sf
+	a.IntegrateDirtyFiles(static, a.FirstTxNumOfStep(step), a.FirstTxNumOfStep(step+1))
 	return nil
 }
 

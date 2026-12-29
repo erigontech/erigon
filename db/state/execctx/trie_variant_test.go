@@ -26,26 +26,16 @@ import (
 )
 
 func TestPickTrieVariant(t *testing.T) {
-	parallel, v3 := statecfg.ExperimentalParallelCommitment, statecfg.ExperimentalCommitmentV3
-	t.Cleanup(func() {
-		statecfg.ExperimentalParallelCommitment, statecfg.ExperimentalCommitmentV3 = parallel, v3
-	})
-
-	for _, tc := range []struct {
-		parallel, v3 bool
-		want         commitment.TrieVariant
-	}{
-		{false, false, commitment.VariantHexPatriciaTrie},
-		{true, false, commitment.VariantParallelHexPatricia},
-		{false, true, commitment.VariantCommitmentV3},
-		{true, true, commitment.VariantCommitmentV3},
-	} {
-		statecfg.ExperimentalParallelCommitment, statecfg.ExperimentalCommitmentV3 = tc.parallel, tc.v3
-		require.Equal(t, tc.want, PickTrieVariant(), "parallel=%v v3=%v", tc.parallel, tc.v3)
-	}
+	v3 := statecfg.ExperimentalCommitmentV3
+	t.Cleanup(func() { statecfg.ExperimentalCommitmentV3 = v3 })
+	statecfg.ExperimentalCommitmentV3 = false
+	require.Equal(t, commitment.VariantParallelHexPatricia, PickTrieVariant())
+	statecfg.ExperimentalCommitmentV3 = true
+	require.Equal(t, commitment.VariantCommitmentV3, PickTrieVariant())
 }
 
 func TestParseTrieVariantKnowsV3(t *testing.T) {
+	require.Equal(t, commitment.VariantBinPatriciaTrie, commitment.ParseTrieVariant("bin"))
 	require.Equal(t, commitment.VariantCommitmentV3, commitment.ParseTrieVariant("v3"))
 	require.Equal(t, commitment.VariantParallelHexPatricia, commitment.ParseTrieVariant("parallel"))
 	require.Equal(t, commitment.VariantHexPatriciaTrie, commitment.ParseTrieVariant("hex"))

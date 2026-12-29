@@ -17,7 +17,6 @@
 package pbt
 
 import (
-	"context"
 	"fmt"
 	"math/rand"
 	"sort"
@@ -25,7 +24,6 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
@@ -46,10 +44,9 @@ func TestVerifyIsReadOnlyAcrossChurnRounds(t *testing.T) {
 func testVerifyReadOnlyChurn(t *testing.T, seed int64) {
 	ctx := newTrieTestContext()
 	reference := newTrieTestContext()
-	trie := NewTrie(ctx)
+	trie := parallelTestTrie(ctx)
 	keys, prefixes := churnKeys()
 	state := make(map[string]Op)
-	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
 	rng := rand.New(rand.NewSource(seed))
 	for batch := range 300 {
 		ops := churnBatch(rng, keys, prefixes, state)
@@ -64,8 +61,7 @@ func testVerifyReadOnlyChurn(t *testing.T, seed int64) {
 			trie.ResetContext(ctx)
 		}
 		if batch%9 == 7 {
-			trie = NewTrie(ctx)
-			trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
+			trie = parallelTestTrie(ctx)
 		}
 		require.NoError(t, trie.Verify(), "verify before batch %d", batch)
 		var root [32]byte

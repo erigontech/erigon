@@ -246,14 +246,14 @@ func TestComputeHeadGloasUsesCheckpointMatchingState(t *testing.T) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	expected, _, err := f.computeHeadGloasWithAnchorFallback(justified, cs)
+	expected, _, err := f.computeHeadGloasWithAnchorFallback(justified, cs, f.Slot())
 	require.NoError(t, err)
 
 	_, newRoot := decodeDiffBlock(t, diffBlockc2Enc)
 	require.NotEqual(t, justified.Root, newRoot)
 	f.justifiedCheckpoint.Store(solid.Checkpoint{Epoch: justified.Epoch + 1, Root: newRoot})
 
-	got, _, err := f.computeHeadGloasWithAnchorFallback(justified, cs)
+	got, _, err := f.computeHeadGloasWithAnchorFallback(justified, cs, f.Slot())
 	require.NoError(t, err)
 	require.Equal(t, expected, got)
 }

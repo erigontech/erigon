@@ -34,7 +34,7 @@ func isStoragePath(path *eip8297.Bitpath) bool {
 	return path.BitLen >= 8 && pathByte(path) == eip8297.StorageZone
 }
 
-func (t *Trie) processUpperOps(ops []Op, changed map[string]phaseBucketResult) (common.Hash, error) {
+func (t *Trie) joinSubtrees(changed map[string]phaseBucketResult) (common.Hash, error) {
 	t.foldedRoot = common.Hash{}
 	t.foldedRootReady = false
 	if t.roundPrev == nil {
@@ -55,23 +55,6 @@ func (t *Trie) processUpperOps(ops []Op, changed map[string]phaseBucketResult) (
 		t.upperOnly = false
 		t.upperStops = previousStops
 	}()
-	for i := range ops {
-		op := ops[i]
-		var err error
-		switch {
-		case op.Value == ([eip8297.ValueLength]byte{}):
-			err = t.remove(op.Key)
-		default:
-			err = t.insert(op.Key, op.Value)
-		}
-		if err != nil {
-			return common.Hash{}, fmt.Errorf("apply upper op %x: %w", op.Key, err)
-		}
-		if err := t.refreshRouting(); err != nil {
-			return common.Hash{}, fmt.Errorf("refresh upper op %x: %w", op.Key, err)
-		}
-		t.rootDirty = true
-	}
 	keys := slices.AppendSeq(make([]string, 0, len(changed)), maps.Keys(changed))
 	slices.Sort(keys)
 	for _, key := range keys {

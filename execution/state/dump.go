@@ -52,8 +52,8 @@ type DumpAccount struct {
 	CodeHash  hexutil.Bytes     `json:"codeHash"`
 	Code      hexutil.Bytes     `json:"code,omitempty"`
 	Storage   map[string]string `json:"storage,omitempty"`
-	Address   *common.Address   `json:"address,omitempty"` // Address only present in iterative (line-by-line) mode
-	SecureKey *hexutil.Bytes    `json:"key,omitempty"`     // If we don't have address, we can output the key
+	Address   *common.Address   `json:"address,omitempty"`
+	SecureKey *hexutil.Bytes    `json:"key,omitempty"`
 }
 
 // Dump represents the full dump in a collected format, as one large map.
@@ -62,16 +62,11 @@ type Dump struct {
 	Accounts map[common.Address]DumpAccount `json:"accounts"`
 }
 
-// iterativeDump is a 'collector'-implementation which dump output line-by-line iteratively.
-type iterativeDump struct {
-	*json.Encoder
-}
-
 // IteratorDump is an implementation for iterating over data.
 type IteratorDump struct {
 	Root     string                         `json:"root"`
 	Accounts map[common.Address]DumpAccount `json:"accounts"`
-	Next     []byte                         `json:"next,omitempty"` // nil if no more accounts
+	Next     hexutil.Bytes                  `json:"next,omitempty"` // nil if no more accounts
 }
 
 // DumpCollector interface which the state trie calls during iteration
@@ -100,33 +95,6 @@ func (d *IteratorDump) OnRoot(root common.Hash) {
 // OnAccount implements DumpCollector interface
 func (d *IteratorDump) OnAccount(addr common.Address, account DumpAccount) {
 	d.Accounts[addr] = account
-}
-
-// OnAccount implements DumpCollector interface
-func (d iterativeDump) OnAccount(addr common.Address, account DumpAccount) {
-	dumpAccount := &DumpAccount{
-		Balance:   account.Balance,
-		Nonce:     account.Nonce,
-		Root:      account.Root,
-		CodeHash:  account.CodeHash,
-		Code:      account.Code,
-		Storage:   account.Storage,
-		SecureKey: account.SecureKey,
-		Address:   nil,
-	}
-	if addr != (common.Address{}) {
-		dumpAccount.Address = &addr
-	}
-	//nolint:errcheck,errchkjson
-	_ = d.Encode(dumpAccount)
-}
-
-// OnRoot implements DumpCollector interface
-func (d iterativeDump) OnRoot(root common.Hash) {
-	//nolint:errcheck,errchkjson
-	_ = d.Encoder.Encode(struct {
-		Root common.Hash `json:"root"`
-	}{root})
 }
 
 func NewDumper(db kv.TemporalTx, txNumsReader rawdbv3.TxNumsReader, blockNumber uint64) *Dumper {
@@ -182,7 +150,7 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 			return nil, fmt.Errorf("decoding %x for %x: %w", v, k, e)
 		}
 		account := DumpAccount{
-			Balance:  acc.Balance.ToBig().String(),
+			Balance:  acc.Balance.Dec(),
 			Nonce:    acc.Nonce,
 			Root:     hexutil.Bytes(emptyHash[:]), // We cannot provide historical storage hash
 			CodeHash: hexutil.Bytes(empty.CodeHash[:]),
@@ -193,12 +161,12 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 			account.CodeHash = hexutil.Bytes(codeHashValue[:])
 
 			if !excludeCode {
-				r, _, err := ttx.GetLatest(kv.CodeDomain, k, kv.GetLatestOptions{})
+				r, _, err := ttx.GetAsOf(kv.CodeDomain, k, txNum)
 				if err != nil {
 					return nil, err
 				}
 				if r != nil {
-					account.Code = r
+					account.Code = bytes.Clone(r)
 				}
 			}
 		}
@@ -270,12 +238,6 @@ func (d *Dumper) Dump(excludeCode, excludeStorage bool) []byte {
 	return json
 }
 
-// IterativeDump dumps out accounts as json-objects, delimited by linebreaks on stdout
-func (d *Dumper) IterativeDump(excludeCode, excludeStorage bool, output *json.Encoder) {
-	//nolint:errcheck
-	d.DumpToCollector(context.Background(), iterativeDump{output}, excludeCode, excludeStorage, common.Address{}, 0)
-}
-
 // IteratorDump dumps out a batch of accounts starts with the given start key
 func (d *Dumper) IteratorDump(excludeCode, excludeStorage bool, start common.Address, maxResults int) (IteratorDump, error) {
 	iterator := &IteratorDump{
@@ -284,10 +246,6 @@ func (d *Dumper) IteratorDump(excludeCode, excludeStorage bool, start common.Add
 	var err error
 	iterator.Next, err = d.DumpToCollector(context.Background(), iterator, excludeCode, excludeStorage, start, maxResults)
 	return *iterator, err
-}
-
-func (d *Dumper) DefaultRawDump() Dump {
-	return d.RawDump(false, false)
 }
 
 // DefaultDump returns a JSON string representing the state with the default params

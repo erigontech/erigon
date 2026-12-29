@@ -1007,3 +1007,184 @@ func TestParallelRoundGrainSplitsLargeBucket(t *testing.T) {
 		requireParallelRoundMatches(t, seed.records, ops, workers, true, phaseScheduleGrain, 1, fmt.Sprintf("workers=%d", workers))
 	}
 }
+
+func TestReviewGateDelayedFactory(t *testing.T) {
+	initial, ops := parallelRoundChainCollapseCorpus()
+	seed := newTrieTestContext()
+	requireProcess(t, seed, sortParallelRoundOps(initial))
+	base := newParallelRoundBase(seed.records)
+	trie := base.trie()
+	holdFirstTaskForSecond(t, trie)
+	hook := trie.phaseHook
+	started := make(chan struct{})
+	var calls atomic.Int32
+	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+		if op == nil && calls.Add(1) == 1 {
+			close(started)
+		}
+		return hook(task, op)
+	})
+	var factories atomic.Int32
+	trie.SetTrieContextFactory(func(ctx context.Context) (commitment.PatriciaContext, func()) {
+		if factories.Add(1) == 2 {
+			<-started
+			time.Sleep(6 * time.Second)
+		}
+		return base.view(ctx)
+	})
+	_, err := trie.ProcessParallelContext(t.Context(), sortParallelRoundOps(ops), 2)
+	require.NoError(t, err, "a delayed second factory must not classify a two-worker round as serial")
+}
+
+func TestParallelRoundServedViewsRejectsIdleReader(t *testing.T) {
+	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
+	ops := corpus.updates(rand.New(rand.NewSource(102)), 200, 20)
+	base := newParallelRoundBase(corpus.snapshot)
+	trie := base.trie()
+	holdFirstTaskForSecondWithin(trie, 5*time.Second)
+	hook := trie.phaseHook
+	joined := make(chan struct{})
+	warmed := make(chan struct{})
+	var factories atomic.Int32
+	trie.SetTrieContextFactory(func(ctx context.Context) (commitment.PatriciaContext, func()) {
+		view, cleanup := base.view(ctx)
+		if factories.Add(1) == 1 {
+			<-warmed
+			return view, cleanup
+		}
+		_, _, _ = view.Branch(GlobalRootKey())
+		close(warmed)
+		select {
+		case <-joined:
+		case <-ctx.Done():
+		}
+		return view, cleanup
+	})
+	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+		if op == nil && task.kind == phaseJoin {
+			close(joined)
+		}
+		return hook(task, op)
+	})
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
+	require.ErrorIs(t, err, errParallelRoundSerial)
+}
+
+func TestReviewCachedStorageChainCollapse(t *testing.T) {
+	var initial, ops []Op
+	for _, first := range []byte{0x10, 0x11, 0x20, 0x21} {
+		stem := append([]byte{eip8297.StorageZone, first}, make([]byte, 31)...)
+		for _, suffix := range []byte{0x10, 0x20} {
+			key := storageKeyWithSuffix(stem, suffix, 1)
+			initial = append(initial, Op{Key: key, Value: testTrieValue(first + suffix)})
+			if first < 0x20 {
+				ops = append(ops, Op{Key: key})
+			} else {
+				ops = append(ops, Op{Key: key, Value: testTrieValue(99)})
+			}
+		}
+	}
+	seed := newTrieTestContext()
+	requireProcess(t, seed, sortParallelRoundOps(initial))
+	base := newParallelRoundBase(seed.records)
+	trie := base.trie()
+	holdFirstTaskForSecond(t, trie)
+	prefix := chainPrefix(eip8297.StorageZone, 2)
+	key := parallelRoundRowKey(t, prefix)
+	_, err := trie.loadRow(prefix)
+	require.NoError(t, err)
+	var joined, cached, stale bool
+	var branchErr error
+	trie.joinHook = func(task phaseTask, ctx commitment.PatriciaContext) error {
+		if task.kind != phaseJoin {
+			return nil
+		}
+		joined = true
+		row := trie.rows[string(key)]
+		cached = row != nil
+		if cached {
+			stale = !bytes.Equal(row.raw, ctx.(*phaseContext).records[string(key)])
+		}
+		_, _, branchErr = ctx.Branch(key)
+		_, err := trie.loadRow(prefix)
+		return err
+	}
+	_, err = trie.ProcessParallelContext(t.Context(), ops, 2)
+	require.True(t, joined)
+	require.True(t, cached, "the chain row must be cached before the join")
+	require.True(t, stale, "worker must rewrite the cached chain row")
+	require.ErrorContains(t, branchErr, "is owned by task")
+	require.ErrorContains(t, err, "is owned by task", "cached chain-owned row read was accepted by the join")
+}
+
+func TestReviewPhaseHookPreservesCallerOps(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		zone      byte
+		threshold int
+	}{
+		{"chain", eip8297.AccountZone, 0},
+		{"bucket", eip8297.StorageZone, 0},
+		{"subtask", eip8297.StorageZone, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			length, _ := eip8297.ZoneKeyLength(tc.zone)
+			first := make([]byte, length)
+			first[0], first[1], first[33] = tc.zone, 0x10, 1
+			second := append([]byte(nil), first...)
+			second[33] = 0x21
+			ops := []Op{{Key: first, Value: testTrieValue(1)}, {Key: second, Value: testTrieValue(2)}}
+			trie := newParallelRoundBase(map[string][]byte{}).trie()
+			trie.SetPhaseHook(func(_ phaseTask, op *Op) error {
+				if op != nil {
+					op.Value = testTrieValue(9)
+				}
+				return nil
+			})
+			_, err := trie.ProcessParallelWithThreshold(ops, 2, tc.threshold)
+			require.NoError(t, err)
+			require.Equal(t, testTrieValue(1), ops[0].Value)
+		})
+	}
+}
+
+func TestPBinReviewPhaseHookPreservesCallerKeyBytes(t *testing.T) {
+	first := parallelRoundKey(eip8297.CodeZone, 0x10, 1, 1)
+	second := parallelRoundKey(eip8297.CodeZone, 0x20, 2, 1)
+	ops := []Op{{Key: first, Value: testTrieValue(1)}, {Key: second, Value: testTrieValue(2)}}
+	original := bytes.Clone(first)
+	base := newParallelRoundBase(map[string][]byte{})
+	trie := base.trie()
+	trie.SetPhaseHook(func(_ phaseTask, op *Op) error {
+		if op != nil {
+			op.Key[len(op.Key)-1] = 2
+		}
+		return nil
+	})
+	_, err := trie.ProcessParallel(ops, 2)
+	require.NoError(t, err)
+	require.Equal(t, original, ops[0].Key)
+}
+
+func TestPBinReviewEmptyDeclarationAcrossRounds(t *testing.T) {
+	base := newParallelRoundBase(map[string][]byte{})
+	base.answerAbsent()
+	trie := base.trie()
+	_, err := trie.ProcessParallelContext(t.Context(), parallelRoundConvertOps(rand.New(rand.NewSource(9)), 300), 4)
+	require.NoError(t, err)
+	base.snapshot = base.main.records
+	key := GlobalRootKey()
+	require.NotEmpty(t, base.main.records[string(key)])
+	round := trie.newPhaseContext(base.main, nil)
+	err = round.PutBranch(key, []byte{0x42}, nil)
+	require.ErrorContains(t, err, "previous record mismatch", "Absent=%v, stored bytes=%d", base.main.Absent(key), len(base.main.records[string(key)]))
+}
+
+func TestPBinReviewPhaseHookPreservesCallerMerge(t *testing.T) {
+	ops := []Op{{Key: parallelRoundKey(eip8297.AccountZone, 0x10, 1, 0), merge: &feedMerge{kind: mergeBasicData, nonce: 7}}}
+	trie := NewTrie(newTrieTestContext())
+	trie.SetPhaseHook(func(_ phaseTask, op *Op) error { op.merge.nonce = 99; return nil })
+	task := phaseTask{ops: ops}
+	require.NoError(t, trie.phaseHookOps(&task))
+	require.Equal(t, uint64(7), ops[0].merge.nonce)
+}

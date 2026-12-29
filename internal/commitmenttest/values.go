@@ -61,21 +61,17 @@ func Account(spec AccountSpec) AccountValue {
 		value.Nonce = uint64(spec.Number + 1)
 		value.Balance.SetUint64(uint64(spec.Number + 1))
 		value.CodeHash = empty.CodeHash
-	case "fold":
-		value.Nonce = uint64(spec.Number)
-		value.Balance.SetUint64(uint64(spec.Number * 3))
-		value.CodeHash = empty.CodeHash
-	case "", "full":
+	case "":
 	default:
 		panic("unknown account kind: " + spec.Kind)
 	}
 	return value
 }
 
-func randomAccount(rng *rand.Rand) AccountValue {
+func RandomAccount(rng *rand.Rand) AccountValue {
 	value := AccountValue{Fields: allFields, Nonce: uint64(rng.Intn(1 << 20)), Balance: *uint256.NewInt(rng.Uint64()), CodeHash: empty.CodeHash}
 	if rng.Intn(3) == 0 {
-		value.CodeHash = common.BigToHash(uint256.NewInt(rng.Uint64()).ToBig())
+		value.CodeHash = uint256.NewInt(rng.Uint64()).Bytes32()
 	}
 	return value
 }
@@ -96,23 +92,11 @@ func SizedAccount(number int, contract bool, rng *rand.Rand) (AccountValue, []by
 	return value, root
 }
 
-type StorageSpec struct {
-	Number int
-	Value  []byte
-	Path   []byte
+func Storage(number int) []byte {
+	return []byte{byte(number), byte(number >> 8)}
 }
 
-func Storage(spec StorageSpec) []byte {
-	if spec.Value != nil {
-		return bytes.Clone(spec.Value)
-	}
-	if spec.Path != nil {
-		return []byte{spec.Path[0] + 1, spec.Path[1] + 1, spec.Path[2] + 1, spec.Path[3] + 1}
-	}
-	return []byte{byte(spec.Number), byte(spec.Number >> 8)}
-}
-
-func randomStorage(rng *rand.Rand) []byte {
+func RandomStorage(rng *rand.Rand) []byte {
 	value := make([]byte, 1+rng.Intn(32))
 	_, _ = rng.Read(value)
 	value[0] |= 1

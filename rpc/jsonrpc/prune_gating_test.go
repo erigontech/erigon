@@ -21,14 +21,17 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math/big"
+	"strings"
 	"testing"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -40,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
@@ -161,7 +165,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getCode", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetCode(ctx, testAddr, &bnh)
+		return ethGetCode(apis.eth, ctx, testAddr, &bnh)
 	}},
 	{"eth_getTransactionCount", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
@@ -173,20 +177,32 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_getStorageValues", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.eth.GetStorageValues(ctx, map[common.Address][]common.Hash{testAddr: {{}}}, &bnh)
+		return apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &bnh)
+	}},
+	{"eth_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
+		info, err := apis.eth.GetAccountInfo(ctx, testAddr, &bnh)
+		// It reads the same state as eth_getBalance, so it must fail with the same error.
+		if _, balanceErr := apis.eth.GetBalance(ctx, testAddr, &bnh); fmt.Sprint(err) != fmt.Sprint(balanceErr) {
+			return nil, fmt.Errorf("eth_getAccountInfo error %q, eth_getBalance error %q", fmt.Sprint(err), fmt.Sprint(balanceErr))
+		}
+		return info, err
 	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"graphql_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumber(ref.num))
+		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 		return []any{balance, nonce, code}, err
 	}},
 	{"graphql_getAccountStorage", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumber(ref.num))
+		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"debug_accountAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.AccountAt(ctx, ref.hash, 0, testAddr)
+	}},
+	{"debug_accountInfoAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.debug.AccountInfoAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr)
 	}},
 	{"debug_accountRange", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
@@ -284,6 +300,9 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"debug_getRawBlock", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawBlock(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
+	{"debug_getRawTransactions", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.debug.GetRawTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+	}},
 	{"debug_getRawTransaction", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawTransaction(ctx, ref.txHash)
 	}},
@@ -312,41 +331,75 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 			return apis.debug.TraceBlockByHash(ctx, ref.hash, &tracersConfig.TraceConfig{}, stream)
 		})
 	}},
+	// A supplied block is traced on its parent's end state, which only the state history keeps.
+	{"debug_traceBlock", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		rawParent, err := apis.debug.GetRawHeader(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true))
+		if err != nil {
+			return nil, err
+		}
+		var parent types.Header
+		if err := rlp.DecodeBytes(rawParent, &parent); err != nil {
+			return nil, err
+		}
+		tx, err := apis.debug.db.BeginTemporalRo(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		chainConfig, err := apis.debug.chainConfig(ctx, tx)
+		if err != nil {
+			return nil, err
+		}
+		header := &types.Header{ParentHash: ref.hash, UncleHash: empty.UncleHash, Number: *uint256.NewInt(ref.num + 1), GasLimit: parent.GasLimit, Time: parent.Time + 1, Difficulty: parent.Difficulty}
+		// The parent is before London, so the header has no base fee, but past the merge height it must pass the
+		// proof-of-stake header rules, which want one and difficulty 0.
+		if chainConfig.IsPostMerge(ref.num+1, header.Time) {
+			header.BaseFee = uint256.NewInt(params.InitialBaseFee)
+			header.Difficulty.Clear()
+		}
+		raw, err := rlp.EncodeToBytes(types.NewBlockWithHeader(header, nil))
+		if err != nil {
+			return nil, err
+		}
+		return streamedResult(func(stream *jsonstream.Stream) error {
+			return apis.debug.TraceBlock(ctx, raw, &tracersConfig.TraceConfig{}, stream)
+		})
+	}},
 	{"debug_traceTransaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return streamedResult(func(stream *jsonstream.Stream) error {
 			return apis.debug.TraceTransaction(ctx, ref.txHash, &tracersConfig.TraceConfig{}, stream)
 		})
 	}},
 	{"trace_block", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Block(ctx, rpc.BlockNumber(ref.num), new(bool), nil)
+		return apis.trace.Block(ctx, rpc.BlockNumber(ref.num), nil)
 	}},
 	{"trace_transaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Transaction(ctx, ref.txHash, new(bool), nil)
+		return apis.trace.Transaction(ctx, ref.txHash, nil)
 	}},
 	{"trace_get", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.Get(ctx, ref.txHash, nil, new(bool), nil)
+		return apis.trace.Get(ctx, ref.txHash, nil, nil)
 	}},
 	{"trace_filter", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return streamedResult(func(stream *jsonstream.Stream) error {
-			return apis.trace.Filter(ctx, blockTraceFilter(ref.num), new(bool), nil, stream)
+			return apis.trace.Filter(ctx, blockTraceFilter(ref.num), nil, stream)
 		})
 	}},
 	{"trace_replayTransaction", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.ReplayTransaction(ctx, ref.txHash, []string{TraceTypeTrace}, new(bool), nil)
+		return apis.trace.ReplayTransaction(ctx, ref.txHash, []string{TraceTypeTrace}, nil)
 	}},
 	{"trace_replayBlockTransactions", gatedByBlockHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.trace.ReplayBlockTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), []string{TraceTypeTrace}, new(bool), nil)
+		return apis.trace.ReplayBlockTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), []string{TraceTypeTrace}, nil)
 	}},
 	// A call is executed on the state a block leaves behind, which the body it came
 	// from is not needed for.
 	{"trace_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil)
+		return apis.trace.Call(ctx, TraceCallParam{From: &testAddr, To: &common.Address{}}, []string{TraceTypeTrace}, &bnh, nil, nil)
 	}},
 	{"debug_traceCall", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
 		return streamedResult(func(stream *jsonstream.Stream) error {
-			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &tracersConfig.TraceConfig{}, stream)
+			return apis.debug.TraceCall(ctx, ethapi.CallArgs{From: &testAddr, To: &common.Address{}}, &bnh, &DebugTraceCallConfig{}, stream)
 		})
 	}},
 	// A witness re-executes the block, so it reads the body and the state history
@@ -362,7 +415,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		res, err := apis.eth.Call(ctx, pruneGatingCallArgs(), &bnh, nil, nil)
+		res, err := ethCall(apis.eth, ctx, pruneGatingCallArgs(), &bnh, nil, nil)
 		return []any{res}, err
 	}},
 	{"eth_estimateGas", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
@@ -384,14 +437,14 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_simulateV1", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		req := SimulationRequest{BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{pruneGatingCallArgs()}}}}
-		return apis.eth.SimulateV1(ctx, req, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+		return apis.eth.SimulateV1(ctx, req, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))))
 	}},
 	{"graphql_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.Call(ctx, rpc.BlockNumber(ref.num), pruneGatingCallArgs())
+		return apis.graphql.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), pruneGatingCallArgs())
 	}},
 	{"trace_callMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
-		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil)
+		return apis.trace.CallMany(ctx, traceCallManyRequest(), &bnh, nil, nil)
 	}},
 	{"debug_traceCallMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bundles, simulate := pruneGatingBundle(ref.num)
@@ -571,6 +624,11 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.Len(t, feeHistory.GasUsedRatio, blocks)
 						} else if pruned {
 							require.ErrorIs(t, err, state.ErrPruned)
+							// The witness entry calls the resolution step, not the endpoint that
+							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
+							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+								requirePrunedHistoryCode(t, err)
+							}
 						} else {
 							require.NoError(t, err)
 							require.NotNil(t, res)
@@ -578,6 +636,60 @@ func TestPruneModeEndpointGating(t *testing.T) {
 					})
 				}
 			}
+		})
+	}
+}
+
+// requirePrunedHistoryCode checks that a pruned-history rejection reaches the client
+// as 4444, with the "Pruned history unavailable" prefix before the original message.
+func requirePrunedHistoryCode(t *testing.T, err error) {
+	t.Helper()
+	coded, ok := errors.AsType[rpc.Error](err)
+	require.True(t, ok, "error carries no RPC code: %v", err)
+	require.Equal(t, 4444, coded.ErrorCode())
+	require.True(t, strings.HasPrefix(coded.Error(), "Pruned history unavailable: "+state.ErrPruned.Error()), coded.Error())
+}
+
+func TestExecutionWitnessReportsPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: prune.KeepAllBlocksPruneMode},
+	})
+	require.NoError(t, apis.rwDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
+	}))
+	_, err := apis.debug.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)), nil, nil)
+	require.ErrorIs(t, err, state.ErrPruned)
+	requirePrunedHistoryCode(t, err)
+}
+
+// TestEthMethodsReportPrunedHistoryCode covers the eth_* entry points missing from pruneGatingEndpoints.
+func TestEthMethodsReportPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	old := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num))
+	for name, call := range map[string]func() error{
+		"eth_getBlockByHash_withNumber": func() error {
+			_, err := apis.eth.GetBlockByHash(t.Context(), old, false)
+			return err
+		},
+		"eth_getWitness": func() error {
+			_, err := apis.eth.GetWitness(t.Context(), old)
+			return err
+		},
+		"eth_getTxWitness": func() error {
+			_, err := apis.eth.GetTxWitness(t.Context(), old, 0)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorIs(t, err, state.ErrPruned)
+			requirePrunedHistoryCode(t, err)
 		})
 	}
 }
@@ -751,8 +863,7 @@ type prunedHistoryConfig struct {
 // advances, so the chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
-	defer cancel()
+	ctx := t.Context()
 	opts := []execmoduletester.Option{
 		execmoduletester.WithChainConfig(chain.AllProtocolChanges),
 		execmoduletester.WithMaxReorgDepth(prunedHistoryMaxReorgDepth),

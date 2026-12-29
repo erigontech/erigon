@@ -16,12 +16,14 @@
 package commands
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -30,13 +32,11 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/prune"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	execchain "github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
@@ -74,7 +74,7 @@ func newHexStopFixture(t *testing.T, stopDomains ...kv.Domain) hexStopFixture {
 	require.NoError(t, agg.OpenFolder(rawDB))
 	db, err := dbtemporal.New(rawDB, agg, nil)
 	require.NoError(t, err)
-	finality := execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)
+	finality := uint64(math.MaxUint64)
 	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, kv.Step(stopTx/settings.StepSize+1), finality, true))
 	agg.WaitForFiles()
 	for _, domain := range stopDomains {
@@ -294,7 +294,7 @@ func TestSnapshotsStageRefusesRestoredBinStopOnFreshChaindata(t *testing.T) {
 	chainConfig := f.config.Copy()
 	chainConfig.BinaryTrieTime = &activation
 	logger := log.New()
-	blockReader, _, snapshots, temporalDB, err := eth.SetUpBlockReader(t.Context(), rawDB, f.dirs, &config, chainConfig, 1, logger, semaphore.NewWeighted(1))
+	blockReader, _, snapshots, temporalDB, err := eth.SetUpBlockReader(t.Context(), rawDB, f.dirs, &config, chainConfig, logger, semaphore.NewWeighted(1))
 	require.NoError(t, err)
 	t.Cleanup(snapshots.Close)
 	t.Cleanup(temporalDB.Close)
@@ -305,7 +305,7 @@ func TestSnapshotsStageRefusesRestoredBinStopOnFreshChaindata(t *testing.T) {
 	require.NoError(t, stagedsync.CheckBinaryShadowRunning(roTx, chainConfig, logger))
 	roTx.Rollback()
 
-	cfg := stagedsync.StageSnapshotsCfg(temporalDB, chainConfig, ethconfig.Sync{}, f.dirs, nil, nil, blockReader, shards.NewNotifications(nil), false, false, false, prune.Mode{}, nil, nil)
+	cfg := stagedsync.StageSnapshotsCfg(temporalDB, chainConfig, ethconfig.Sync{}, f.dirs, nil, nil, blockReader, shards.NewNotifications(nil), clparams.CaplinRetention{}, prune.Mode{}, nil, nil)
 	sync := stagedsync.New(ethconfig.Sync{}, []*stagedsync.Stage{{
 		ID: stages.Snapshots,
 		Forward: func(_ bool, s *stagedsync.StageState, _ stagedsync.Unwinder, _ *execctx.SharedDomains, rwTx kv.TemporalRwTx, logger log.Logger) error {

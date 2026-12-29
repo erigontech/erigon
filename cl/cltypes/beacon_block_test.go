@@ -20,7 +20,10 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -31,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/ssz"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/types"
 )
@@ -670,13 +674,129 @@ func TestBeaconBodyGloasJSONRejectsNullRequiredFields(t *testing.T) {
 	}
 }
 
+func TestBeaconBodyJSONRejectsNullRequiredFields(t *testing.T) {
+	phase0 := []string{"eth1_data", "proposer_slashings", "attester_slashings", "attestations", "deposits", "voluntary_exits"}
+	altair := slices.Concat(phase0, []string{"sync_aggregate"})
+	capella := slices.Concat(altair, []string{"bls_to_execution_changes"})
+	deneb := slices.Concat(capella, []string{"execution_payload", "blob_kzg_commitments"})
+	for version, fields := range map[clparams.StateVersion][]string{
+		clparams.Phase0Version:    phase0,
+		clparams.AltairVersion:    altair,
+		clparams.BellatrixVersion: slices.Concat(altair, []string{"execution_payload"}),
+		clparams.CapellaVersion:   slices.Concat(capella, []string{"execution_payload"}),
+		clparams.DenebVersion:     deneb,
+		clparams.ElectraVersion:   slices.Concat(deneb, []string{"execution_requests"}),
+		clparams.FuluVersion:      slices.Concat(deneb, []string{"execution_requests"}),
+		clparams.GloasVersion:     capella,
+	} {
+		for _, field := range fields {
+			t.Run(version.String()+"/"+field, func(t *testing.T) {
+				body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
+				err := json.Unmarshal([]byte(`{"`+field+`":null}`), body)
+				require.ErrorContains(t, err, "beacon body contains null")
+			})
+		}
+	}
+}
+
+func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion, clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion, clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
+			require.NoError(t, json.Unmarshal([]byte(`{}`), body))
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
+	data, err := json.Marshal(solid.AttestationData{})
+	require.NoError(t, err)
+	deneb := `{"aggregation_bits":"0x03","data":` + string(data) + `}`
+	electra := `{"aggregation_bits":"0x03","data":` + string(data) + `,"committee_bits":"0x0100000000000000"}`
+	denebJSON := []byte(`{"attestations":[` + deneb + `]}`)
+	electraJSON := []byte(`{"attestations":[` + electra + `]}`)
+	mixedJSON := []byte(`{"attestations":[` + deneb + `,` + electra + `]}`)
+	cfg := &clparams.MainnetBeaconConfig
+
+	before := NewBeaconBody(cfg, clparams.DenebVersion)
+	require.NoError(t, json.Unmarshal(denebJSON, before))
+	require.ErrorContains(t, json.Unmarshal(electraJSON, before), "committee bits before Electra")
+	require.ErrorContains(t, json.Unmarshal(mixedJSON, before), "committee bits before Electra")
+	require.Equal(t, 1, before.Attestations.Len())
+
+	after := NewBeaconBody(cfg, clparams.ElectraVersion)
+	require.NoError(t, json.Unmarshal(electraJSON, after))
+	require.NotNil(t, after.Attestations.Get(0).CommitteeBits)
+	require.ErrorContains(t, json.Unmarshal(denebJSON, after), "missing committee bits after Electra")
+}
+
+func TestBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion} {
+		for _, tc := range incompleteOperationsJSON(version) {
+			t.Run(version.String()+"/"+tc.input, func(t *testing.T) {
+				body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
+				require.ErrorContains(t, json.Unmarshal([]byte(tc.input), body), tc.wantErr)
+			})
+		}
+	}
+}
+
+type incompleteOperationJSON struct {
+	input   string
+	wantErr string
+}
+
+// incompleteOperationsJSON returns body JSON whose operations omit or null a
+// field that SSZ encoding and hashing dereference.
+func incompleteOperationsJSON(version clparams.StateVersion) []incompleteOperationJSON {
+	signature := `"0x` + strings.Repeat("00", 96) + `"`
+	checkpoint := `{"epoch":"0","root":"0x` + strings.Repeat("00", 32) + `"}`
+	data := `{"slot":"1","index":"0","beacon_block_root":"0x` + strings.Repeat("00", 32) + `","source":` + checkpoint + `,"target":` + checkpoint + `}`
+	committeeBits := ""
+	if version >= clparams.ElectraVersion {
+		committeeBits = `,"committee_bits":"0x0100000000000000"`
+	}
+	const (
+		missingSyncCommitteeBits = "sync aggregate is missing sync committee bits"
+		missingExitMessage       = "signed voluntary exit is missing message"
+		missingChangeMessage     = "signed BLS to execution change is missing message"
+		incompleteAttestation    = "attestation is missing aggregation bits or data"
+	)
+	return []incompleteOperationJSON{
+		{`{"sync_aggregate":{"sync_committee_bits":null,"sync_committee_signature":` + signature + `}}`, missingSyncCommitteeBits},
+		{`{"sync_aggregate":{"sync_committee_signature":` + signature + `}}`, missingSyncCommitteeBits},
+		{`{"voluntary_exits":[{"message":null,"signature":` + signature + `}]}`, missingExitMessage},
+		{`{"voluntary_exits":[{"signature":` + signature + `}]}`, missingExitMessage},
+		{`{"bls_to_execution_changes":[{"message":null,"signature":` + signature + `}]}`, missingChangeMessage},
+		{`{"bls_to_execution_changes":[{"signature":` + signature + `}]}`, missingChangeMessage},
+		{`{"attestations":[{"aggregation_bits":null,"data":` + data + `,"signature":` + signature + committeeBits + `}]}`, incompleteAttestation},
+		{`{"attestations":[{"data":` + data + `,"signature":` + signature + committeeBits + `}]}`, incompleteAttestation},
+		{`{"attestations":[{"aggregation_bits":"0x01","data":null,"signature":` + signature + committeeBits + `}]}`, incompleteAttestation},
+		{`{"attestations":[{"aggregation_bits":"0x01","signature":` + signature + committeeBits + `}]}`, incompleteAttestation},
+	}
+}
+
 func TestBeaconBodyGloasProgressiveLimitsUseConfig(t *testing.T) {
-	for _, limit := range []uint64{32, math.MaxUint64} {
+	for _, test := range []struct {
+		limit   uint64
+		wantErr bool
+	}{
+		{limit: 32, wantErr: true},
+		{limit: 33},
+		{limit: math.MaxUint64},
+	} {
 		cfg := clparams.MainnetBeaconConfig
-		cfg.MaxProposerSlashings = limit
+		cfg.MaxProposerSlashings = test.limit
 		body := NewBeaconBody(&cfg, clparams.GloasVersion)
 
-		require.NoError(t, body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion)))
+		err := body.ProposerSlashings.DecodeSSZ(make([]byte, 33*416), int(clparams.GloasVersion))
+		if test.wantErr {
+			require.ErrorIs(t, err, ssz.ErrTooBigList)
+		} else {
+			require.NoError(t, err)
+		}
 	}
 }
 
@@ -685,12 +805,12 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 		name    string
 		ptcSize uint64
 		bits    string
-		wantErr string
+		wantErr error
 	}{
 		{name: "configured width", ptcSize: 16, bits: "0x0000"},
-		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: "invalid bitvector byte length"},
+		{name: "short width", ptcSize: 16, bits: "0x00", wantErr: ssz.ErrLowBufferSize},
 		{name: "non-byte-aligned width", ptcSize: 10, bits: "0x0003"},
-		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: "invalid bitvector unused bits"},
+		{name: "non-byte-aligned unused bits", ptcSize: 10, bits: "0x0004", wantErr: ssz.ErrBitvectorPadding},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
@@ -699,8 +819,8 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 			input := []byte(fmt.Sprintf(`{"message":{"body":{"payload_attestations":[{"aggregation_bits":%q,"data":{}}]}}}`, test.bits))
 
 			err := json.Unmarshal(input, block)
-			if test.wantErr != "" {
-				require.ErrorContains(t, err, test.wantErr)
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
 				return
 			}
 			require.NoError(t, err)
@@ -723,6 +843,305 @@ func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *tes
 			block := NewSignedBeaconBlock(&cfg, test.version)
 
 			require.NoError(t, json.Unmarshal([]byte(test.input), block))
+		})
+	}
+}
+
+func TestBlindedWithHeaderDoesNotReadTheBodyPayload(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	header := &Eth1Header{BlockHash: common.Hash{0x01}}
+
+	body := NewBeaconBody(cfg, clparams.ElectraVersion)
+	blinded, err := body.BlindedWithHeader(header)
+	require.NoError(t, err)
+	require.Same(t, header, blinded.ExecutionPayload)
+
+	_, err = NewBeaconBody(cfg, clparams.GloasVersion).BlindedWithHeader(header)
+	require.ErrorIs(t, err, ErrGloasCannotBlind)
+}
+
+func TestBeaconBodyDecodeRejectsUnimplementedVersions(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	encoded, err := gloasBodyRootCacheTestBody(t).EncodeSSZ(nil)
+	require.NoError(t, err)
+	decoders := map[string]func(*BeaconBody, []byte, int) error{
+		"DecodeSSZ":       (*BeaconBody).DecodeSSZ,
+		"DecodeSSZStrict": (*BeaconBody).DecodeSSZStrict,
+	}
+	for name, decode := range decoders {
+		t.Run(name+"/gloas", func(t *testing.T) {
+			require.NoError(t, decode(NewBeaconBody(&cfg, clparams.GloasVersion), encoded, int(clparams.GloasVersion)))
+		})
+		for _, version := range []int{int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion), -1} {
+			t.Run(fmt.Sprintf("%s/%d", name, version), func(t *testing.T) {
+				body := NewBeaconBody(&cfg, clparams.GloasVersion)
+				require.EqualError(t, decode(body, encoded, version), fmt.Sprintf("unsupported beacon body consensus version %d", version))
+				require.Equal(t, clparams.GloasVersion, body.Version)
+			})
+		}
+	}
+}
+
+func TestBeaconBodySyncAggregateJSON(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion} {
+		t.Run(version.String(), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			body := NewBeaconBody(cfg, version)
+			blinded := NewBlindedBeaconBody(cfg, version)
+			_, err := body.HashSSZ()
+			require.NoError(t, err)
+			_, err = blinded.HashSSZ()
+			require.NoError(t, err)
+			assert.Equal(t, version == clparams.AltairVersion, body.SyncAggregate != nil)
+			assert.Equal(t, version == clparams.AltairVersion, blinded.SyncAggregate != nil)
+			body.SyncAggregate = NewSyncAggregate()
+			blinded.SyncAggregate = NewSyncAggregate()
+			for _, b := range []any{body, blinded} {
+				data, err := json.Marshal(b)
+				require.NoError(t, err)
+				assert.Equal(t, version == clparams.AltairVersion, strings.Contains(string(data), `"sync_aggregate"`), "%T", b)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONForkFields(t *testing.T) {
+	for _, tc := range []struct {
+		version                clparams.StateVersion
+		wantExecutionChanges   bool
+		wantBlobKzgCommitments bool
+	}{
+		{version: clparams.BellatrixVersion},
+		{version: clparams.CapellaVersion, wantExecutionChanges: true},
+		{version: clparams.DenebVersion, wantExecutionChanges: true, wantBlobKzgCommitments: true},
+	} {
+		t.Run(tc.version.String(), func(t *testing.T) {
+			bodies := map[string]any{
+				"full":    NewBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+				"blinded": NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, tc.version),
+			}
+			for name, body := range bodies {
+				t.Run(name, func(t *testing.T) {
+					encoded, err := json.Marshal(body)
+					require.NoError(t, err)
+					var fields map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(encoded, &fields))
+
+					_, hasExecutionChanges := fields["bls_to_execution_changes"]
+					_, hasBlobKzgCommitments := fields["blob_kzg_commitments"]
+					assert.Equal(t, tc.wantExecutionChanges, hasExecutionChanges)
+					assert.Equal(t, tc.wantBlobKzgCommitments, hasBlobKzgCommitments)
+				})
+			}
+		})
+	}
+}
+
+func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	type bodyKind struct {
+		name    string
+		newBody func() any
+		fields  map[string]json.RawMessage
+	}
+	var kinds []bodyKind
+	allFields := map[string]json.RawMessage{}
+	for version := clparams.Phase0Version; version <= clparams.PQVersion; version++ {
+		kinds = append(kinds, bodyKind{name: version.String() + " beacon body", newBody: func() any { return NewBeaconBody(cfg, version) }})
+		if version < clparams.GloasVersion {
+			kinds = append(kinds, bodyKind{name: version.String() + " blinded beacon body", newBody: func() any { return NewBlindedBeaconBody(cfg, version) }})
+		}
+	}
+	for i, kind := range kinds {
+		// A new body leaves out sync_aggregate, a decoded one has all fields of its fork.
+		body := kind.newBody()
+		require.NoError(t, json.Unmarshal([]byte("{}"), body))
+		encoded, err := json.Marshal(body)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(encoded, &kinds[i].fields))
+		require.NoError(t, json.Unmarshal(encoded, kind.newBody()))
+		maps.Copy(allFields, kinds[i].fields)
+	}
+	for _, kind := range kinds {
+		for field, value := range allFields {
+			if _, ok := kind.fields[field]; ok {
+				continue
+			}
+			t.Run(kind.name+"/"+field, func(t *testing.T) {
+				for _, v := range []json.RawMessage{value, json.RawMessage("null")} {
+					fields := maps.Clone(kind.fields)
+					fields[field] = v
+					encoded, err := json.Marshal(fields)
+					require.NoError(t, err)
+					assert.ErrorContains(t, json.Unmarshal(encoded, kind.newBody()), kind.name+" contains "+field)
+				}
+			})
+		}
+	}
+}
+
+func TestBeaconBodyJSONUnknownFields(t *testing.T) {
+	for version := clparams.Phase0Version; version <= clparams.PQVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			err := json.Unmarshal([]byte(`{"no_such_field":1}`), NewBeaconBody(&clparams.MainnetBeaconConfig, version))
+			if version < clparams.GloasVersion {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, `unknown field "no_such_field"`)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyDepositsLimit(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newDeposit := func() *Deposit {
+		return &Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}}
+	}
+	for _, tc := range []struct {
+		version  clparams.StateVersion
+		deposits int
+		wantErr  bool
+	}{
+		{clparams.FuluVersion, 1, false},
+		{clparams.GloasVersion, 0, false},
+		{clparams.GloasVersion, 1, true},
+	} {
+		t.Run(fmt.Sprintf("%s/%d", tc.version, tc.deposits), func(t *testing.T) {
+			body := NewBeaconBody(cfg, tc.version)
+			for range tc.deposits {
+				body.Deposits.Append(newDeposit())
+			}
+			encoded, err := body.EncodeSSZ(nil)
+			require.NoError(t, err)
+			err = NewBeaconBody(cfg, tc.version).DecodeSSZ(encoded, int(tc.version))
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestBeaconBodyForkReuse(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, tc := range []struct {
+		from, to clparams.StateVersion
+	}{
+		{clparams.ElectraVersion, clparams.DenebVersion},
+		{clparams.DenebVersion, clparams.ElectraVersion},
+		{clparams.FuluVersion, clparams.GloasVersion},
+		{clparams.GloasVersion, clparams.FuluVersion},
+	} {
+		t.Run(tc.from.String()+"To"+tc.to.String(), func(t *testing.T) {
+			check := func(t *testing.T, fresh, reused solid.EncodableHashableSSZ, decode func([]byte, int) error) {
+				t.Helper()
+				want := requireSSZRoot(t, fresh)
+				encoded := requireEncodedSSZ(t, fresh)
+				requireSSZRoot(t, reused)
+				require.NoError(t, decode(encoded, int(tc.to)))
+				require.Equal(t, encoded, requireEncodedSSZ(t, reused))
+				assert.Equal(t, want, requireSSZRoot(t, reused))
+				expectedJSON, err := json.Marshal(fresh)
+				require.NoError(t, err)
+				actualJSON, err := json.Marshal(reused)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(expectedJSON), string(actualJSON))
+			}
+			t.Run("full", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+			})
+			t.Run("strict", func(t *testing.T) {
+				body := NewBeaconBody(cfg, tc.from)
+				check(t, NewBeaconBody(cfg, tc.to), body, body.DecodeSSZStrict)
+			})
+			if tc.from < clparams.GloasVersion && tc.to < clparams.GloasVersion {
+				t.Run("blinded", func(t *testing.T) {
+					body := NewBlindedBeaconBody(cfg, tc.from)
+					check(t, NewBlindedBeaconBody(cfg, tc.to), body, body.DecodeSSZ)
+				})
+			}
+		})
+	}
+}
+
+func TestBlindedBeaconBodySetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	requireSSZRoot(t, body)
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
+	data, err := json.Marshal(body)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), `"execution_requests"`)
+	fresh := NewBlindedBeaconBody(cfg, clparams.DenebVersion)
+	assert.Equal(t, requireSSZRoot(t, fresh), requireSSZRoot(t, body))
+}
+
+func TestBlindedBeaconBodySetVersionWithSlashing(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.MaxAttestations = 64
+	full := NewBeaconBody(&cfg, clparams.ElectraVersion)
+	full.AttesterSlashings.Append(configuredSlashing(full.Version, &cfg, 1))
+	original := requireSSZRoot(t, full.AttesterSlashings.Get(0))
+	body, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
+	assert.Equal(t, original, requireSSZRoot(t, full.AttesterSlashings.Get(0)))
+
+	fresh := NewBlindedBeaconBody(&cfg, clparams.DenebVersion)
+	fresh.AttesterSlashings.Append(configuredSlashing(fresh.Version, &cfg, 1))
+	encoded := requireEncodedSSZ(t, fresh)
+	assert.Equal(t, encoded, requireEncodedSSZ(t, body))
+	want := requireSSZRoot(t, fresh)
+	decoded := NewBlindedBeaconBody(&cfg, clparams.ElectraVersion)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(fresh.Version)))
+	for _, candidate := range []*BlindedBeaconBody{fresh, body, decoded} {
+		assert.Equal(t, int(cfg.MaxAttestations), candidate.Attestations.Cap())
+		assert.Equal(t, want, requireSSZRoot(t, candidate))
+	}
+}
+
+func TestBlindedBeaconBodyDecodeAfterSetVersion(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	body := NewBlindedBeaconBody(cfg, clparams.ElectraVersion)
+	body.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	require.NoError(t, body.SetVersion(clparams.DenebVersion))
+	encoded := requireEncodedSSZ(t, NewBlindedBeaconBody(cfg, body.Version))
+	require.NoError(t, body.DecodeSSZ(encoded, int(body.Version)))
+	require.Zero(t, body.Deposits.Len())
+}
+
+func TestDenebBodyJSONOmitsPreallocatedRequests(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	full := NewBeaconBody(cfg, clparams.DenebVersion)
+	full.ExecutionRequests = NewExecutionRequestsWithVersion(cfg, full.Version)
+	blinded, err := full.BlindedWithHeader(NewEth1Header(full.Version))
+	require.NoError(t, err)
+	for _, body := range []solid.EncodableHashableSSZ{full, blinded} {
+		requireSSZRoot(t, body)
+		data, err := json.Marshal(body)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), `"execution_requests"`)
+	}
+}
+
+func TestBeaconBodyReusedGloasReceiverDecodesFuluDeposits(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	fulu := NewBeaconBody(cfg, clparams.FuluVersion)
+	fulu.Deposits.Append(&Deposit{Proof: solid.NewHashVector(DepositProofLength), Data: &DepositData{}})
+	encoded, err := fulu.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	for name, decode := range map[string]func(*BeaconBody) error{
+		"ordinary": func(b *BeaconBody) error { return b.DecodeSSZ(encoded, int(clparams.FuluVersion)) },
+		"strict":   func(b *BeaconBody) error { return b.DecodeSSZStrict(encoded, int(clparams.FuluVersion)) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			receiver := NewBeaconBody(cfg, clparams.GloasVersion)
+			require.NoError(t, decode(receiver))
+			require.Equal(t, 1, receiver.Deposits.Len())
 		})
 	}
 }

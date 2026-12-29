@@ -80,8 +80,6 @@ func testPBTBuilderCanonicalCommitment(t *testing.T, dual bool) {
 		options = append(options, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain))
 	}
 	m := execmoduletester.New(t, options...)
-	seedDualGenesis(t, m, genesis)
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
 	parent := m.Genesis
 	cases := []string{"before_activation", "before_activation_again", "at_activation", "after_activation", "frozen_hex"}
 	if !dual {

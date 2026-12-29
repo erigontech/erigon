@@ -28,7 +28,6 @@ func Restore(t testing.TB) {
 	previousBin := statecfg.ExperimentalBinCommitment
 	previousHexBin := statecfg.ExperimentalHexBinCommitment
 	previousV3 := statecfg.ExperimentalCommitmentV3
-	previousParallel := statecfg.ExperimentalParallelCommitment
 	previousHash := statecfg.BinCommitmentHash
 	previousSchema := statecfg.Schema
 	previousSuite := commitment.PBinHashSuiteName()
@@ -36,7 +35,6 @@ func Restore(t testing.TB) {
 		statecfg.ExperimentalBinCommitment = previousBin
 		statecfg.ExperimentalHexBinCommitment = previousHexBin
 		statecfg.ExperimentalCommitmentV3 = previousV3
-		statecfg.ExperimentalParallelCommitment = previousParallel
 		statecfg.BinCommitmentHash = previousHash
 		statecfg.Schema = previousSchema
 		if err := commitment.SetPBinHashSuite(previousSuite); err != nil {

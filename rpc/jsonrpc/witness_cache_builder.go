@@ -29,6 +29,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -146,16 +148,17 @@ const headCaptureWarmTxs = 4
 
 // close rolls back the pinned tx and clears it, so a second call is a no-op.
 func (p *rollingPin) close() {
-	if p != nil && p.tx != nil {
+	if p == nil {
+		return
+	}
+	if p.tx != nil {
 		p.tx.Rollback()
 		p.tx = nil
 	}
-	if p != nil {
-		for _, tx := range p.warm {
-			tx.Rollback()
-		}
-		p.warm = nil
+	for _, tx := range p.warm {
+		tx.Rollback()
 	}
+	p.warm = nil
 }
 
 func pinHead(tx kv.TemporalTx) (uint64, common.Hash, error) {
@@ -187,8 +190,12 @@ func openRollingPin(ctx context.Context, db kv.TemporalRoDB) (*rollingPin, error
 	}
 	ok = true
 	p := &rollingPin{tx: tx, num: num, hash: hash}
+	if execctx.PickTrieVariant() != commitment.VariantCommitmentV3 {
+		return p, nil
+	}
+	warmCtx := kv.WithNonBlockingAcquire(ctx)
 	for range headCaptureWarmTxs - 1 {
-		w, err := db.BeginTemporalRo(ctx) //nolint:gocritic
+		w, err := db.BeginTemporalRo(warmCtx) //nolint:gocritic
 		if err != nil {
 			break
 		}
@@ -272,7 +279,7 @@ func RunWitnessCacheBuilder(ctx context.Context, dbg *DebugAPIImpl, headerCh <-c
 		return
 	}
 	headCapture := dbg.witnessCache.HeadCapture()
-	if headCapture {
+	if headCapture && execctx.PickTrieVariant() == commitment.VariantCommitmentV3 {
 		commitmentdb.WantParentReads(true)
 		defer commitmentdb.WantParentReads(false)
 	}

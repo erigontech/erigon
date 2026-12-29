@@ -951,7 +951,7 @@ func overwritePBTImportHexCheckpoint(t *testing.T, dataDir string, blockNum, che
 	require.NoError(t, err)
 	_, _, previousRoot, err := commitment.DecodeCommitmentV3State(previous)
 	require.NoError(t, err)
-	state, err := commitment.EncodeCommitmentV3State(previousRoot, blockNum, checkpointTx, nil)
+	state, err := commitment.EncodeCommitmentV3State(previousRoot, blockNum, checkpointTx)
 	require.NoError(t, err)
 	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, state, storageTx, previous))
 	require.NoError(t, domains.Flush(t.Context(), tx))

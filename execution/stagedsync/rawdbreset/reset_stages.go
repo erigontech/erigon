@@ -236,12 +236,10 @@ func resetExec(ctx context.Context, db kv.TemporalRwDB, keepStopped bool) error 
 			}
 			aggTx := agg.BeginFilesRo()
 			defer aggTx.Close()
-			for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-				if bc := aggTx.BranchCache(domain); bc != nil {
-					bc.Clear()
-					branchCacheCleared = true
-				}
+			if bc := aggTx.BranchCache(); bc != nil {
+				bc.Clear()
 			}
+			branchCacheCleared = true
 		}
 	}
 	if !branchCacheCleared {

@@ -19,8 +19,9 @@ package commitmenttest
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"math/rand"
-	"sort"
+	"slices"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
@@ -39,43 +40,23 @@ type SequenceSpec struct {
 
 func Generate(seed Seed, spec SequenceSpec) Case {
 	c := Case{ID: spec.Kind, Seed: seed}
-	if len(spec.BatchSizes) != 0 {
-		if spec.Count != 0 || (spec.Kind != "whale" && spec.Kind != "one-slot") {
-			panic("batch sizes require whale or one-slot without a count")
-		}
-		for _, size := range spec.BatchSizes {
-			if size < 0 {
-				panic(fmt.Sprintf("negative batch size %d", size))
-			}
-			spec.Count += size
-		}
+	for _, size := range spec.BatchSizes {
+		spec.Count += size
 	}
-	if spec.Count < 0 {
-		panic(fmt.Sprintf("negative count %d", spec.Count))
-	}
-	rng := seed.rand()
-	if spec.Kind == "stress" || spec.Kind == "root-collapse" {
-		if spec.Rounds < 0 || spec.Accounts < 1 {
-			panic("invalid stress dimensions")
-		}
-		if spec.Kind == "stress" {
-			if spec.Slots < 1 || spec.OpsPerRound < 1 {
-				panic("invalid stress operations")
-			}
-			c.Rounds = stressRounds(rng, spec)
-		} else {
-			c.Rounds = collapseRounds(rng, spec)
-		}
+	rng := rand.New(rand.NewSource(int64(seed)))
+	ops := make([]Op, 0, spec.Count)
+	address := func(i int) []byte { return Key(KeySpec{Kind: "bench-address", Size: 20}, i) }
+	switch spec.Kind {
+	case "stress":
+		c.Rounds = stressRounds(rng, spec)
 		return c
-	}
-	if spec.Kind == "incremental" {
+	case "root-collapse":
+		c.Rounds = collapseRounds(rng, spec)
+		return c
+	case "incremental":
 		c.Rounds = incrementalRounds()
 		return c
-	}
-	if spec.Kind == "one-slot" {
-		if len(spec.BatchSizes) != 2 {
-			panic("one-slot requires two batch sizes")
-		}
+	case "one-slot":
 		addrs, slots := make([][]byte, spec.Count), make([][]byte, spec.Count)
 		for i := range addrs {
 			addrs[i], slots[i] = make([]byte, 20), make([]byte, 32)
@@ -90,37 +71,28 @@ func Generate(seed Seed, spec SequenceSpec) Case {
 					start, generation = 0, 1
 				}
 			}
-			var ops []Op
+			var batch []Op
 			for i := start; i < start+count; i++ {
-				value := Account(AccountSpec{Kind: "parity", Number: i})
-				ops = append(ops, Op{Key: addrs[i], Account: &value}, Op{Key: append(bytes.Clone(addrs[i]), slots[i]...), Storage: Storage(StorageSpec{Number: i + generation*1000})})
+				batch = append(batch, AccountAt(addrs[i], AccountSpec{Kind: "parity", Number: i}), StorageAt(SlotKey(addrs[i], slots[i]), i+generation*1000))
 			}
-			c.Rounds = append(c.Rounds, ops)
+			c.Rounds = append(c.Rounds, batch)
 		}
 		return c
-	}
-	ops := make([]Op, 0, spec.Count)
-	addAccount := func(key []byte, number int) {
-		value := Account(AccountSpec{Kind: "parity", Number: number})
-		ops = append(ops, Op{Key: key, Account: &value})
-	}
-	address := func(i int) []byte { return Key(KeySpec{Kind: "bench-address", Size: 20}, i) }
-	switch spec.Kind {
 	case "accounts", "storage":
 		for i := range spec.Count {
-			addAccount(address(i), i)
+			ops = append(ops, AccountAt(address(i), AccountSpec{Kind: "parity", Number: i}))
 			if spec.Kind == "storage" {
-				ops = append(ops, Op{Key: append(address(i), Key(KeySpec{Kind: "bench-slot", Size: 32}, i)...), Storage: Storage(StorageSpec{Number: i})})
+				ops = append(ops, StorageAt(append(address(i), Key(KeySpec{Kind: "bench-slot", Size: 32}, i)...), i))
 			}
 		}
 	case "whale":
 		addr := make([]byte, 20)
 		_, _ = rng.Read(addr)
-		addAccount(addr, 1)
+		ops = append(ops, AccountAt(addr, AccountSpec{Kind: "parity", Number: 1}))
 		for i := range spec.Count {
 			slot := make([]byte, 32)
 			_, _ = rng.Read(slot)
-			ops = append(ops, Op{Key: append(bytes.Clone(addr), slot...), Storage: Storage(StorageSpec{Number: i})})
+			ops = append(ops, StorageAt(SlotKey(addr, slot), i))
 		}
 	default:
 		panic(fmt.Sprintf("unknown sequence kind: %s", spec.Kind))
@@ -143,7 +115,7 @@ func Generate(seed Seed, spec SequenceSpec) Case {
 func incrementalRounds() [][]Op {
 	a, b := bytes.Repeat([]byte{0x11}, 20), bytes.Repeat([]byte{0x22}, 20)
 	slot := func(addr []byte, number byte) []byte {
-		return append(bytes.Clone(addr), bytes.Repeat([]byte{number}, 32)...)
+		return SlotKey(addr, bytes.Repeat([]byte{number}, 32))
 	}
 	account := func(addr []byte, nonce, balance uint64) Op {
 		value := Account(AccountSpec{Nonce: nonce, Balance: balance, CodeHash: common.HexToHash("0x1234")})
@@ -160,6 +132,11 @@ type State map[string]Op
 
 func (s State) Apply(ops []Op) {
 	for _, op := range ops {
+		if op.DeleteStorageSubtree {
+			s.deleteStorage(op.Key)
+		}
+	}
+	for _, op := range ops {
 		if op.Read {
 			continue
 		}
@@ -167,14 +144,11 @@ func (s State) Apply(ops []Op) {
 		if op.Delete {
 			delete(s, key)
 			if len(op.Key) == 20 {
-				for k := range s {
-					if len(k) > 20 && bytes.HasPrefix([]byte(k), op.Key) {
-						delete(s, k)
-					}
-				}
+				s.deleteStorage(op.Key)
 			}
 			continue
 		}
+		op.DeleteStorageSubtree = false
 		op.Key = bytes.Clone(op.Key)
 		op.Storage = bytes.Clone(op.Storage)
 		if op.Account != nil {
@@ -197,12 +171,16 @@ func (s State) Apply(ops []Op) {
 	}
 }
 
-func (s State) Ops() []Op {
-	keys := make([]string, 0, len(s))
-	for key := range s {
-		keys = append(keys, key)
+func (s State) deleteStorage(addr []byte) {
+	for k := range s {
+		if len(k) > 20 && bytes.HasPrefix([]byte(k), addr) {
+			delete(s, k)
+		}
 	}
-	sort.Strings(keys)
+}
+
+func (s State) Ops() []Op {
+	keys := slices.Sorted(maps.Keys(s))
 	ops := make([]Op, 0, len(keys))
 	for _, key := range keys {
 		op := s[key]
@@ -233,23 +211,35 @@ func stressRounds(rng *rand.Rand, spec SequenceSpec) [][]Op {
 			case !alive:
 				touched[string(addr)] = struct{}{}
 				live[string(addr)] = struct{}{}
-				entries = append(entries, accountOp(addr, randomAccount(rng)))
+				entries = append(entries, accountOp(addr, RandomAccount(rng)))
 			case rng.Intn(16) == 0:
 				touched[string(addr)] = struct{}{}
 				delete(live, string(addr))
-				entries = append(entries, Op{Key: addr, Delete: true})
+				entries = append(entries, DeleteAt(addr))
+			case rng.Intn(24) == 0:
+				touched[string(addr)] = struct{}{}
+				if rng.Intn(2) == 0 {
+					entries = append(entries, DeleteAt(addr))
+				}
+				wipe := accountOp(addr, RandomAccount(rng))
+				wipe.DeleteStorageSubtree = true
+				entries = append(entries, wipe)
+				for range 1 + rng.Intn(3) {
+					key := SlotKey(addr, Key(KeySpec{Kind: "integer", Size: 32}, rng.Intn(spec.Slots)))
+					entries = append(entries, Op{Key: key, Storage: RandomStorage(rng)})
+				}
 			default:
 				touched[string(addr)] = struct{}{}
 				if rng.Intn(4) == 0 {
-					entries = append(entries, accountOp(addr, randomAccount(rng)))
+					entries = append(entries, accountOp(addr, RandomAccount(rng)))
 				}
 				for range 1 + rng.Intn(3) {
-					key := append(bytes.Clone(addr), Key(KeySpec{Kind: "integer", Size: 32}, rng.Intn(spec.Slots))...)
+					key := SlotKey(addr, Key(KeySpec{Kind: "integer", Size: 32}, rng.Intn(spec.Slots)))
 					if rng.Intn(5) == 0 {
-						entries = append(entries, Op{Key: key, Delete: true})
+						entries = append(entries, DeleteAt(key))
 						continue
 					}
-					entries = append(entries, Op{Key: key, Storage: randomStorage(rng)})
+					entries = append(entries, Op{Key: key, Storage: RandomStorage(rng)})
 				}
 			}
 		}
@@ -286,10 +276,18 @@ func collapseRounds(rng *rand.Rand, spec SequenceSpec) [][]Op {
 			}
 			delete(live, i)
 			touched[i] = struct{}{}
-			entries = append(entries, Op{Key: Key(KeySpec{Kind: "integer", Size: 20}, i), Delete: true})
+			entries = append(entries, DeleteAt(Key(KeySpec{Kind: "integer", Size: 20}, i)))
 		}
 		rounds = append(rounds, entries)
 	}
 	return rounds
 }
 func accountOp(key []byte, value AccountValue) Op { return Op{Key: key, Account: &value} }
+
+func AccountAt(key []byte, spec AccountSpec) Op { return accountOp(key, Account(spec)) }
+
+func StorageAt(key []byte, number int) Op { return Op{Key: key, Storage: Storage(number)} }
+
+func DeleteAt(key []byte) Op { return Op{Key: key, Delete: true} }
+
+func SlotKey(addr, slot []byte) []byte { return append(bytes.Clone(addr), slot...) }

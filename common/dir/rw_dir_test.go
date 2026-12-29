@@ -84,3 +84,15 @@ func TestWriteFileAtomic(t *testing.T) {
 	require.Len(t, entries, 1)
 	require.Equal(t, filepath.Base(path), entries[0].Name())
 }
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{
+		"/data/chaindata":       `'/data/chaindata'`,
+		"/data/my node":         `'/data/my node'`,
+		"/data/it's":            `'/data/it'\''s'`,
+		"/data/$HOME/`id`/$(x)": "'/data/$HOME/`id`/$(x)'",
+		"":                      `''`,
+	} {
+		require.Equal(t, want, ShellQuote(in), in)
+	}
+}

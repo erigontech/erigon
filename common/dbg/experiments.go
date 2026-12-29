@@ -29,7 +29,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unique"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/estimate"
@@ -45,13 +44,8 @@ var (
 	heapProfileFilePath         = EnvString("HEAP_PROFILE_FILE_PATH", "")
 	heapProfileThresholdPercent = EnvUint("HEAP_PROFILE_THRESHOLD", 35)
 	heapProfileFrequency        = EnvDuration("HEAP_PROFILE_FREQUENCY", 30*time.Second)
-	noMemstat                   = EnvBool("NO_MEMSTAT", false)
 
 	StagesOnlyBlocks = EnvBool("STAGES_ONLY_BLOCKS", false)
-	// CallNoMaterialize runs eth_call on the versioned state path, where reads
-	// go straight to the state reader instead of a resident stateObject.
-	CallNoMaterialize = EnvBool("CALL_NO_MATERIALIZE", true)
-
 	MdbxLockInRam    = EnvBool("MDBX_LOCK_IN_RAM", false)
 	MdbxNoSync       = EnvBool("MDBX_NO_FSYNC", false)
 	MdbxNoSyncUnsafe = EnvBool("MDBX_NO_FSYNC_UNSAFE", false)
@@ -83,11 +77,16 @@ var (
 
 	// force skipping of any non-Erigon2 .torrent files
 	DownloaderOnlyBlocks = EnvBool("DOWNLOADER_ONLY_BLOCKS", false)
+	// Build hybrid (BitTorrent v1 and v2) snapshot torrents. Erigon releases with
+	// older anacrolix/torrent versions lay a v2 single-file torrent out as a directory.
+	DownloaderHybridTorrents = EnvBool("DOWNLOADER_HYBRID_TORRENTS", true)
 
 	// allows to collect reading metrics for kv by file level. Read
 	// unsynchronised on every domain read, so it may only be written before any
 	// reader goroutine exists: flag parsing, or test setup before the first read.
 	KVReadLevelledMetrics = EnvBool("KV_READ_METRICS", false)
+
+	KVFileReadSummaries = KVReadLevelledMetrics // only KV_READ_METRICS enables it; the slow-block flag sets KVReadLevelledMetrics later
 
 	// allow simultaneous build of multiple snapshot types.
 	// Values from 1 to 4 makes sense since we have only 3 types of snapshots.
@@ -100,7 +99,6 @@ var (
 
 	CaplinSyncedDataMangerDeadlockDetection = EnvBool("CAPLIN_SYNCED_DATA_MANAGER_DEADLOCK_DETECTION", false)
 
-	Exec3Parallel        = EnvBool("EXEC3_PARALLEL", true)
 	numWorkers           = runtime.NumCPU()
 	Exec3Workers         = EnvInt("EXEC3_WORKERS", numWorkers)
 	ExecTerseLoggerLevel = EnvInt("EXEC_TERSE_LOGGER_LEVEL", int(log.LvlWarn))
@@ -113,7 +111,7 @@ var (
 	MergeThrottleMs = EnvInt("ERIGON_MERGE_THROTTLE_MS", 0)
 
 	// Trace is the umbrella switch: TRACE=true force-enables opcode + gas tracing
-	// for every tx (it makes IntraBlockState.Trace() true and turns on the
+	// for every tx (it makes TransactionState.Trace() true and turns on the
 	// instruction/gas sub-flags below), for debugging a single fixture end-to-end.
 	Trace                 = EnvBool("TRACE", false)
 	TraceAccounts         = EnvStrings("TRACE_ACCOUNTS", ",", nil)
@@ -143,23 +141,18 @@ var (
 	// BAL_DRIVEN_COMMITMENT=false (or IGNORE_BAL=true) to fall back to the
 	// incremental path if it ever misbehaves.
 	BALDrivenCommitment = EnvBool("BAL_DRIVEN_COMMITMENT", true)
+	BALBatchPrefetch    = EnvBool("BAL_BATCH_PREFETCH", true)
 	// BALShadowCompute (requires BALDrivenCommitment) also computes each
 	// BAL-driven block incrementally and asserts both roots match before
 	// publishing; without it the BAL-driven root is published directly.
-	BALShadowCompute = EnvBool("BAL_SHADOW_COMPUTE", false)
-	// CommitmentAfterExec makes the exec loop wait for the commitment
-	// calculator to handle block N's result before starting N+1. Diagnostic:
-	// it trades the block-level exec/commitment overlap for most of the
-	// SharedDomains.changesetMu contention. Mid-block computes (step-edge
-	// checkpoints) still run alongside exec.
-	CommitmentAfterExec           = EnvBool("COMMITMENT_AFTER_EXEC", false)
-	CommitmentBranchCarry         = EnvBool("COMMITMENT_BRANCH_CARRY", false)
+	BALShadowCompute              = EnvBool("BAL_SHADOW_COMPUTE", false)
 	CaplinEfficientReorg          = EnvBool("CAPLIN_EFFICIENT_REORG", true)
 	UseTxDependencies             = EnvBool("USE_TX_DEPENDENCIES", false)
 	UseStateCache                 = EnvBool("USE_STATE_CACHE", true)
 	DisableAdaptivePin            = EnvBool("DISABLE_ADAPTIVE_PIN", true)
 	AssertStateCache              = EnvBool("ASSERT_STATE_CACHE", false)
 	ReadAhead                     = EnvBool("READ_AHEAD", true)
+	MempoolWarmup                 = EnvBool("MEMPOOL_WARMUP", true)
 	ReadAheadWorkers              = EnvInt("READ_AHEAD_WORKERS", estimate.AllCPUs())
 	ReadAheadWait                 = EnvBool("READ_AHEAD_WAIT", false)
 	ReadAheadBALCode              = EnvBool("READ_AHEAD_BAL_CODE", false)
@@ -210,13 +203,6 @@ func WarnHeaderStateRootCheckDisabled() {
 		return
 	}
 	warnRootCheckOff()
-}
-
-func ReadMemStats(m *runtime.MemStats) {
-	if noMemstat {
-		return
-	}
-	runtime.ReadMemStats(m)
 }
 
 // MemUsage returns MemStats.Alloc and MemStats.Sys without the stop-the-world
@@ -313,17 +299,10 @@ func LogHashMismatchReason() bool {
 }
 
 type saveHeapOptions struct {
-	memStats *runtime.MemStats
-	logger   *log.Logger
+	logger *log.Logger
 }
 
 type SaveHeapOption func(options *saveHeapOptions)
-
-func SaveHeapWithMemStats(memStats *runtime.MemStats) SaveHeapOption {
-	return func(options *saveHeapOptions) {
-		options.memStats = memStats
-	}
-}
 
 func SaveHeapWithLogger(logger *log.Logger) SaveHeapOption {
 	return func(options *saveHeapOptions) {
@@ -343,23 +322,18 @@ func SaveHeapProfileNearOOM(opts ...SaveHeapOption) {
 
 	logger := common.Deref(options.logger)
 
-	var memStats runtime.MemStats
-	if options.memStats != nil {
-		memStats = *options.memStats
-	} else {
-		ReadMemStats(&memStats)
-	}
+	alloc, sys := MemUsage()
 
 	totalMemory := estimate.TotalMemory()
 	threshold := (totalMemory / 100) * heapProfileThresholdPercent
-	aboveThreshold := memStats.Alloc >= threshold
+	aboveThreshold := alloc >= threshold
 	if logger != nil {
 		logger.Info(
 			"[Experiment] heap check",
 			"threshold", common.ByteCount(threshold),
-			"alloc", common.ByteCount(memStats.Alloc),
+			"alloc", common.ByteCount(alloc),
 			"aboveThreshold", aboveThreshold,
-			"sys", common.ByteCount(memStats.Sys),
+			"sys", common.ByteCount(sys),
 			"total", common.ByteCount(totalMemory),
 		)
 	}
@@ -376,7 +350,7 @@ func SaveHeapProfileNearOOM(opts ...SaveHeapOption) {
 	}
 
 	if logger != nil {
-		logger.Info("[Experiment] saving heap profile as near OOM", "filePath", filePath, "alloc", common.ByteCount(memStats.Alloc))
+		logger.Info("[Experiment] saving heap profile as near OOM", "filePath", filePath, "alloc", common.ByteCount(alloc))
 	}
 
 	// Write heap profile to buffer first
@@ -452,7 +426,7 @@ var (
 	tracedBlocks    map[uint64]struct{}
 	traceAllBlocks  bool
 	tracedTxIndexes map[int64]struct{}
-	tracedAccounts  map[unique.Handle[common.Address]]struct{}
+	tracedAccounts  map[common.Address]struct{}
 	traceAllDomains bool
 	tracedDomains   map[uint16]struct{}
 )
@@ -471,10 +445,10 @@ func initTraceMaps() {
 	for _, index := range TraceTxIndexes {
 		tracedTxIndexes[index] = struct{}{}
 	}
-	tracedAccounts = map[unique.Handle[common.Address]]struct{}{}
+	tracedAccounts = map[common.Address]struct{}{}
 	for _, account := range TraceAccounts {
 		account, _ = strings.CutPrefix(strings.ToLower(account), "Ox")
-		tracedAccounts[unique.Make(common.HexToAddress(account))] = struct{}{}
+		tracedAccounts[common.HexToAddress(account)] = struct{}{}
 	}
 	if len(traceDomains) == 1 &&
 		(strings.EqualFold(traceDomains[0], "all") || strings.EqualFold(traceDomains[0], "any") ||
@@ -543,7 +517,7 @@ func TraceTx(blockNum uint64, txIndex int) bool {
 	return true
 }
 
-func TraceAccount(addr unique.Handle[common.Address]) bool {
+func TraceAccount(addr common.Address) bool {
 	traceInit.Do(initTraceMaps)
 	if len(tracedAccounts) != 0 {
 		_, ok := tracedAccounts[addr]

@@ -54,7 +54,6 @@ type gloasWeightTree struct {
 
 	nodes      map[common.Hash]*gloasWeightNode
 	applied    []gloasVoteContribution
-	dirty      map[uint64]struct{}
 	allDirty   bool
 	checkpoint solid.Checkpoint
 	state      *checkpointState
@@ -74,19 +73,23 @@ func newGloasWeightTree(f *ForkChoiceStore) *gloasWeightTree {
 	return &gloasWeightTree{
 		f:        f,
 		nodes:    make(map[common.Hash]*gloasWeightNode),
-		dirty:    make(map[uint64]struct{}),
 		allDirty: true,
 	}
 }
 
-// markDirty records a validator whose vote changed since the last prepare.
-// Without an applied baseline (t.state == nil) there is no delta to maintain:
-// marks are dropped and the next prepare's full rebuild covers every validator.
-func (t *gloasWeightTree) markDirty(validatorIndex uint64) {
-	if t == nil || t.state == nil {
+// update recounts one validator's vote. Without an applied baseline (t.state == nil) or
+// with a full rebuild pending, the next prepare's rebuild covers every validator.
+func (t *gloasWeightTree) update(validatorIndex uint64) {
+	if t == nil || t.state == nil || t.allDirty {
 		return
 	}
-	t.dirty[validatorIndex] = struct{}{}
+	vi := int(validatorIndex)
+	if validatorIndex >= uint64(t.state.validatorSetSize) || validatorIndex >= uint64(len(t.state.balances)) {
+		return
+	}
+	t.applied = growGloasContributions(t.applied, vi+1)
+	t.removeAppliedContribution(validatorIndex)
+	t.addValidatorContribution(validatorIndex, t.state)
 }
 
 func (t *gloasWeightTree) markAllDirty() {
@@ -94,9 +97,6 @@ func (t *gloasWeightTree) markAllDirty() {
 		return
 	}
 	t.allDirty = true
-	for vi := range t.dirty {
-		delete(t.dirty, vi)
-	}
 }
 
 func (t *gloasWeightTree) prepare(justified solid.Checkpoint, cs *checkpointState) WeightStore {
@@ -114,8 +114,6 @@ func (t *gloasWeightTree) prepare(justified solid.Checkpoint, cs *checkpointStat
 	t.ensureTopology(justified.Root)
 	if t.allDirty {
 		t.rebuildDirectWeights(cs)
-	} else {
-		t.applyDirtyValidators(cs)
 	}
 	t.recompute(justified.Root)
 	return t
@@ -140,17 +138,17 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 		if !ok {
 			node = &gloasWeightNode{parentPayloadStatus: cltypes.PayloadStatusPending}
 			t.nodes[current] = node
-			t.markMissingRootDirty(current)
+			t.updateMissingRootVotes(current)
 		}
 
-		parentBlock, hasParentBlock := t.f.forkGraph.GetBlock(current)
+		parentBid := t.f.executionPayloadBid(current)
 		liveCount := 0
 		for _, child := range t.f.children(current) {
 			if _, hasHeader := t.f.forkGraph.GetHeader(child); !hasHeader {
 				continue
 			}
 			block, hasBlock := t.f.forkGraph.GetBlock(child)
-			if !hasBlock || block == nil {
+			if !hasBlock || block == nil || t.f.invalidPreGloasBlock(child, block.Version()) {
 				continue
 			}
 			if liveCount < len(node.children) {
@@ -164,13 +162,9 @@ func (t *gloasWeightTree) ensureTopology(root common.Hash) {
 			if !ok {
 				childNode = &gloasWeightNode{}
 				t.nodes[child] = childNode
-				t.markMissingRootDirty(child)
+				t.updateMissingRootVotes(child)
 			}
-			if !hasParentBlock || parentBlock == nil {
-				childNode.parentPayloadStatus = cltypes.PayloadStatusEmpty
-			} else {
-				childNode.parentPayloadStatus = ParentPayloadStatusFromBids(parentBlock, block.Block)
-			}
+			childNode.parentPayloadStatus = parentPayloadStatusFromBid(parentBid, block.Block)
 			t.stack = append(t.stack, child)
 		}
 		node.children = node.children[:liveCount]
@@ -183,45 +177,18 @@ func (t *gloasWeightTree) rebuildDirectWeights(cs *checkpointState) {
 		node.directEmpty = 0
 		node.directFull = 0
 	}
-	t.applied = growGloasContributions(t.applied, t.f.latestMessages.latestMessagesCount())
+	count := t.f.latestMessages.latestMessagesCount()
+	t.applied = growGloasContributions(t.applied, count)
 	for i := range t.applied {
 		t.applied[i] = gloasVoteContribution{}
 	}
 	if t.missingRootVotes != nil {
 		clear(t.missingRootVotes)
 	}
-	for i := 0; i < t.f.latestMessages.latestMessagesCount(); i++ {
+	for i := range count {
 		t.addValidatorContribution(uint64(i), cs)
 	}
 	t.allDirty = false
-	for vi := range t.dirty {
-		delete(t.dirty, vi)
-	}
-}
-
-func (t *gloasWeightTree) applyDirtyValidators(cs *checkpointState) {
-	if len(t.dirty) == 0 {
-		return
-	}
-	maxIndex := -1
-	for vi := range t.dirty {
-		if int(vi) >= cs.validatorSetSize || int(vi) >= len(cs.balances) {
-			delete(t.dirty, vi)
-			continue
-		}
-		if int(vi) > maxIndex {
-			maxIndex = int(vi)
-		}
-	}
-	if maxIndex < 0 {
-		return
-	}
-	t.applied = growGloasContributions(t.applied, maxIndex+1)
-	for vi := range t.dirty {
-		t.removeAppliedContribution(vi)
-		t.addValidatorContribution(vi, cs)
-		delete(t.dirty, vi)
-	}
 }
 
 func growGloasContributions(applied []gloasVoteContribution, size int) []gloasVoteContribution {
@@ -256,7 +223,7 @@ func (t *gloasWeightTree) addValidatorContribution(validatorIndex uint64, cs *ch
 
 func (t *gloasWeightTree) removeAppliedContribution(validatorIndex uint64) {
 	vi := int(validatorIndex)
-	if vi >= len(t.applied) || !t.applied[vi].set {
+	if validatorIndex >= uint64(len(t.applied)) || !t.applied[vi].set {
 		return
 	}
 	if t.applied[vi].direct {
@@ -318,15 +285,12 @@ func (t *gloasWeightTree) untrackMissingRootVote(root common.Hash, validatorInde
 	}
 }
 
-func (t *gloasWeightTree) markMissingRootDirty(root common.Hash) {
+func (t *gloasWeightTree) updateMissingRootVotes(root common.Hash) {
 	votes := t.missingRootVotes[root]
-	if votes == nil {
-		return
-	}
-	for validatorIndex := range votes {
-		t.dirty[validatorIndex] = struct{}{}
-	}
 	delete(t.missingRootVotes, root)
+	for validatorIndex := range votes {
+		t.update(validatorIndex)
+	}
 }
 
 func applyWeightDelta(weight, delta uint64, add bool) uint64 {
@@ -382,6 +346,12 @@ func (t *gloasWeightTree) recompute(root common.Hash) {
 			case cltypes.PayloadStatusFull:
 				node.fullWeight += childNode.pendingWeight
 			}
+		}
+		if node.fullWeight > 0 && t.f != nil && t.f.forkGraph != nil && t.f.fullPayloadInvalid(item.root) {
+			// Ancestors inherit pendingWeight. Clearing fullWeight alone would still
+			// count votes for the invalid FULL branch at every ancestor.
+			node.pendingWeight -= node.fullWeight
+			node.fullWeight = 0
 		}
 	}
 }

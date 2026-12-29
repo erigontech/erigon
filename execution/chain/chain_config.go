@@ -117,6 +117,10 @@ type Config struct {
 	// (Optional) EIP-8282: The Builder Exit Addresses
 	BuilderExitContract *common.Address `json:"builderExitContractAddress,omitempty"`
 
+	// (Optional) EIP-8483: The validator and builder PQ registration addresses
+	ValidatorPQRegistrationContract *common.Address `json:"validatorPQRegistrationContractAddress,omitempty"`
+	BuilderPQRegistrationContract   *common.Address `json:"builderPQRegistrationContractAddress,omitempty"`
+
 	DefaultBlockGasLimit *uint64 `json:"defaultBlockGasLimit,omitempty"`
 
 	// Various rules engines
@@ -133,9 +137,6 @@ type Config struct {
 	// their parent fork is active. Used for devnets where the reference
 	// client doesn't yet implement certain EIPs (e.g. [7708, 7778, 7928]).
 	DisabledEIPs []int `json:"disabledEIPs,omitempty"`
-
-	// Account Abstraction
-	AllowAA bool
 }
 
 // IsEIPEnabled reports whether the given EIP is active at the given block time:
@@ -517,6 +518,10 @@ func (c *Config) SecondsPerSlot() uint64 {
 
 func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	contracts := map[string]accounts.Address{}
+	if c.IsBogota(time) {
+		contracts["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetBuilderPQRegistrationContract()
+		contracts["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] = c.GetValidatorPQRegistrationContract()
+	}
 	if c.IsAmsterdam(time) {
 		contracts["BUILDER_DEPOSIT_CONTRACT_ADDRESS"] = c.GetBuilderDepositContract()
 		contracts["BUILDER_EXIT_CONTRACT_ADDRESS"] = c.GetBuilderExitContract()
@@ -533,40 +538,47 @@ func (c *Config) SystemContracts(time uint64) map[string]accounts.Address {
 	return contracts
 }
 
+func configuredContractAddress(override *common.Address, fallback accounts.Address) accounts.Address {
+	if override != nil {
+		return accounts.InternAddress(*override)
+	}
+	return fallback
+}
+
 // GetWithdrawalRequestContract returns the configured EIP-7002 withdrawal request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetWithdrawalRequestContract() accounts.Address {
-	if c.WithdrawalRequestContract != nil {
-		return accounts.InternAddress(*c.WithdrawalRequestContract)
-	}
-	return params.WithdrawalRequestAddress
+	return configuredContractAddress(c.WithdrawalRequestContract, params.WithdrawalRequestAddress)
 }
 
 // GetConsolidationRequestContract returns the configured EIP-7251 consolidation request contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetConsolidationRequestContract() accounts.Address {
-	if c.ConsolidationRequestContract != nil {
-		return accounts.InternAddress(*c.ConsolidationRequestContract)
-	}
-	return params.ConsolidationRequestAddress
+	return configuredContractAddress(c.ConsolidationRequestContract, params.ConsolidationRequestAddress)
 }
 
 // GetBuilderDepositContract returns the configured EIP-8282 builder deposit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderDepositContract() accounts.Address {
-	if c.BuilderDepositContract != nil {
-		return accounts.InternAddress(*c.BuilderDepositContract)
-	}
-	return params.BuilderDepositAddress
+	return configuredContractAddress(c.BuilderDepositContract, params.BuilderDepositAddress)
 }
 
 // GetBuilderExitContract returns the configured EIP-8282 builder exit contract address,
 // falling back to the default if not set in the chain config.
 func (c *Config) GetBuilderExitContract() accounts.Address {
-	if c.BuilderExitContract != nil {
-		return accounts.InternAddress(*c.BuilderExitContract)
-	}
-	return params.BuilderExitAddress
+	return configuredContractAddress(c.BuilderExitContract, params.BuilderExitAddress)
+}
+
+// GetValidatorPQRegistrationContract returns the configured EIP-8483 validator PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetValidatorPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.ValidatorPQRegistrationContract, params.ValidatorPQRegistrationAddress)
+}
+
+// GetBuilderPQRegistrationContract returns the configured EIP-8483 builder PQ registration
+// contract address, falling back to the default if not set in the chain config.
+func (c *Config) GetBuilderPQRegistrationContract() accounts.Address {
+	return configuredContractAddress(c.BuilderPQRegistrationContract, params.BuilderPQRegistrationAddress)
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported
@@ -634,48 +646,44 @@ func (c *Config) forkBlockNumbers() []forkBlockNumber {
 }
 
 type forkTimestamp struct {
-	name       string // the config field, as it is spelled in JSON
-	what       string // how the fork is named in a compatibility error
-	timestamp  *uint64
-	outOfOrder bool // exempt from the ordering check
+	name        string // the config field, as it is spelled in JSON
+	what        string // how the fork is named in a compatibility error
+	timestamp   *uint64
+	predecessor string // name of an earlier entry; empty for the first timestamp fork
 }
 
-// forkTimestamps is the one inventory of time-based forks. CheckConfigForkOrder reads it
-// as a monotonic sequence, so an entry belongs in its chronological slot rather than at
-// the end, and anything whose slot is not settled is marked outOfOrder -- a wrong guess
-// there refuses a valid schedule at startup, which is worse than a missed inversion.
+// forkTimestamps is the shared inventory for fork ordering and compatibility checks.
+// Predecessors must appear earlier in the list so validation can resolve them in one pass.
+// BPO forks can fall before or after Amsterdam, and Balancer runs before Osaka on Gnosis;
+// explicit predecessors let each branch keep its own order.
 func (c *Config) forkTimestamps() []forkTimestamp {
 	return []forkTimestamp{
 		{name: "shanghaiTime", what: "Shanghai fork timestamp", timestamp: c.ShanghaiTime},
-		{name: "cancunTime", what: "Cancun fork timestamp", timestamp: c.CancunTime},
-		{name: "pragueTime", what: "Prague fork timestamp", timestamp: c.PragueTime},
-		{name: "osakaTime", what: "Osaka fork timestamp", timestamp: c.OsakaTime},
-		{name: "bpo1Time", what: "BPO1 fork timestamp", timestamp: c.Bpo1Time},
-		{name: "bpo2Time", what: "BPO2 fork timestamp", timestamp: c.Bpo2Time},
-		{name: "bpo3Time", what: "BPO3 fork timestamp", timestamp: c.Bpo3Time},
-		{name: "bpo4Time", what: "BPO4 fork timestamp", timestamp: c.Bpo4Time},
-		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time},
-		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, outOfOrder: true},
-		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, outOfOrder: true},
-		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, outOfOrder: true},
-		{name: "binaryTrieTime", what: "Binary trie fork timestamp", timestamp: c.BinaryTrieTime, outOfOrder: true},
+		{name: "cancunTime", what: "Cancun fork timestamp", timestamp: c.CancunTime, predecessor: "shanghaiTime"},
+		{name: "pragueTime", what: "Prague fork timestamp", timestamp: c.PragueTime, predecessor: "cancunTime"},
+		{name: "osakaTime", what: "Osaka fork timestamp", timestamp: c.OsakaTime, predecessor: "pragueTime"},
+		{name: "bpo1Time", what: "BPO1 fork timestamp", timestamp: c.Bpo1Time, predecessor: "osakaTime"},
+		{name: "bpo2Time", what: "BPO2 fork timestamp", timestamp: c.Bpo2Time, predecessor: "bpo1Time"},
+		{name: "bpo3Time", what: "BPO3 fork timestamp", timestamp: c.Bpo3Time, predecessor: "bpo2Time"},
+		{name: "bpo4Time", what: "BPO4 fork timestamp", timestamp: c.Bpo4Time, predecessor: "bpo3Time"},
+		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time, predecessor: "bpo4Time"},
+		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, predecessor: "osakaTime"},
+		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, predecessor: "amsterdamTime"},
+		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, predecessor: "pragueTime"},
+		{name: "binaryTrieTime", what: "Binary trie fork timestamp", timestamp: c.BinaryTrieTime, predecessor: "amsterdamTime"},
 	}
 }
 
 // SameTimestampForks reports whether every time-based fork is scheduled identically.
-// When they are, no head time can produce a timestamp conflict, so the caller need not
-// establish one.
 func (c *Config) SameTimestampForks(newcfg *Config) bool {
-	newTimes := newcfg.forkTimestamps()
-	for i, f := range c.forkTimestamps() {
-		if !numEqual(f.timestamp, newTimes[i].timestamp) {
-			return false
-		}
-	}
-	return true
+	return slices.EqualFunc(c.forkTimestamps(), newcfg.forkTimestamps(), func(a, b forkTimestamp) bool {
+		return numEqual(a.timestamp, b.timestamp)
+	})
 }
 
-// CheckConfigForkOrder checks that we don't "skip" any forks
+// CheckConfigForkOrder rejects missing predecessors and reversed activation schedules.
+// Future forks may remain unscheduled, but an enabled fork requires its mandatory
+// predecessors to be enabled no later. Equal activation points are allowed.
 func (c *Config) CheckConfigForkOrder() error {
 	if c != nil && c.ChainID != nil && c.ChainID.Uint64() == 77 {
 		return nil
@@ -702,21 +710,28 @@ func (c *Config) CheckConfigForkOrder() error {
 			lastFork = fork
 		}
 	}
+	// At the switch from block heights to timestamps, only the predecessor's presence
+	// can be checked: its activation value cannot be compared across the two units.
+	if lastFork.blockNumber == nil && c.ShanghaiTime != nil {
+		return fmt.Errorf("unsupported fork ordering: %v not enabled, but shanghaiTime enabled at %v",
+			lastFork.name, *c.ShanghaiTime)
+	}
 
-	// Time-based forks are all optional -- every one is still ahead of some supported
-	// chain -- so only their ordering relative to each other is checked. Amsterdam is
-	// exempt because no shipped spec schedules it yet and BPO3-5 may well follow it;
-	// Balancer because Gnosis schedules it below its own osakaTime.
-	var lastTime forkTimestamp
+	timestamps := make(map[string]*uint64)
 	for _, fork := range c.forkTimestamps() {
-		if fork.timestamp == nil || fork.outOfOrder {
+		timestamps[fork.name] = fork.timestamp
+		if fork.timestamp == nil || fork.predecessor == "" {
 			continue
 		}
-		if lastTime.timestamp != nil && *lastTime.timestamp > *fork.timestamp {
-			return fmt.Errorf("unsupported fork ordering: %v enabled at %v, but %v enabled at %v",
-				lastTime.name, *lastTime.timestamp, fork.name, *fork.timestamp)
+		previous := timestamps[fork.predecessor]
+		if previous == nil {
+			return fmt.Errorf("unsupported fork ordering: %v not enabled, but %v enabled at %v",
+				fork.predecessor, fork.name, *fork.timestamp)
 		}
-		lastTime = fork
+		if *previous > *fork.timestamp {
+			return fmt.Errorf("unsupported fork ordering: %v enabled at %v, but %v enabled at %v",
+				fork.predecessor, *previous, fork.name, *fork.timestamp)
+		}
 	}
 	return nil
 }
@@ -887,18 +902,18 @@ func uint64PtrStr(p *uint64) string {
 }
 
 func (err *ConfigCompatError) Error() string {
-	blocks := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
+	blockMessage := fmt.Sprintf("mismatching %s in database (have %s, want %s, rewindto %d)",
 		err.What, uint64PtrStr(err.StoredConfig), uint64PtrStr(err.NewConfig), err.RewindTo)
-	times := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
-		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
-	switch {
-	case !err.HasTimestampConflict():
-		return blocks
-	case !err.HasBlockConflict():
-		return times
-	default:
-		return blocks + "; " + times
+	if !err.HasTimestampConflict() {
+		return blockMessage
 	}
+
+	timeMessage := fmt.Sprintf("mismatching %s in database (have timestamp %s, want timestamp %s, rewindto timestamp %d)",
+		err.WhatTime, uint64PtrStr(err.StoredTime), uint64PtrStr(err.NewTime), err.RewindToTime)
+	if err.HasBlockConflict() {
+		return blockMessage + "; " + timeMessage
+	}
+	return timeMessage
 }
 
 // HasBlockConflict reports whether a block-based fork conflicts.
@@ -946,7 +961,7 @@ type Rules struct {
 	IsByzantium, IsConstantinople, IsPetersburg       bool
 	IsIstanbul, IsBerlin, IsLondon, IsShanghai        bool
 	IsCancun                                          bool
-	IsPrague, IsOsaka, IsAmsterdam                    bool
+	IsPrague, IsOsaka, IsAmsterdam, IsBogota          bool
 	DisabledEIPs                                      []int
 	IsAura                                            bool
 

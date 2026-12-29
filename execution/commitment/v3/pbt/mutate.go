@@ -117,22 +117,27 @@ func (t *Trie) droppedLeaf(key []byte) bool {
 
 func (t *Trie) originalLeaf(key []byte) (*Cell, error) {
 	name := string(key)
-	if _, ok := t.originalLeafSeen[name]; !ok {
-		lookup := t.lookupLeafRaw
-		if t.ownedPrefix != nil {
-			lookup = t.lookupLeaf
-		}
-		cell, found, err := lookup(key)
-		if err != nil {
-			return nil, err
-		}
-		t.originalLeafSeen[name] = struct{}{}
-		if found {
-			copyCell := cell
-			t.originalLeaves[name] = &copyCell
-		}
+	if cached, ok := t.originalLeaves[name]; ok {
+		return cached, nil
 	}
-	return t.originalLeaves[name], nil
+	lookup := t.lookupLeafRaw
+	if t.ownedPrefix != nil {
+		lookup = t.lookupLeaf
+	}
+	cell, found, err := lookup(key)
+	if err != nil {
+		return nil, err
+	}
+	if t.originalLeaves == nil {
+		t.originalLeaves = make(map[string]*Cell)
+	}
+	if !found {
+		t.originalLeaves[name] = nil
+		return nil, nil
+	}
+	cached := cell
+	t.originalLeaves[name] = &cached
+	return &cached, nil
 }
 
 func (t *Trie) lookupLeaf(key []byte) (Cell, bool, error) {

@@ -17,15 +17,25 @@
 package initial_state
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"fmt"
 	"io"
 	"net/http"
 
+	"github.com/klauspost/compress/zstd"
+
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/common"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+)
+
+const (
+	hoodiGenesisValidatorsRoot = "0x212f13fc4df078b6cb7db228f1c8307566dcecf900867401a92023d7ba99cb5f"
+	hoodiGenesisURL            = "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz"
 )
 
 func downloadGenesisState(ctx context.Context, url string) ([]byte, error) {
@@ -44,67 +54,101 @@ func downloadGenesisState(ctx context.Context, url string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
-//go:embed mainnet.state.ssz
-var mainnetStateSSZ []byte
+//go:embed mainnet.state.ssz.zst
+var mainnetStateCompressed []byte
 
-//go:embed sepolia.state.ssz
-var sepoliaStateSSZ []byte
+//go:embed sepolia.state.ssz.zst
+var sepoliaStateCompressed []byte
 
-//go:embed gnosis.state.ssz
-var gnosisStateSSZ []byte
+//go:embed gnosis.state.ssz.zst
+var gnosisStateCompressed []byte
 
-//go:embed chiado.state.ssz
-var chiadoStateSSZ []byte
+//go:embed chiado.state.ssz.zst
+var chiadoStateCompressed []byte
 
-//go:embed bloatnet.state.ssz
-var bloatnetStateSSZ []byte
+//go:embed bloatnet.state.ssz.zst
+var bloatnetStateCompressed []byte
+
+func embeddedGenesisState(network clparams.NetworkType) ([]byte, clparams.StateVersion, bool) {
+	switch network {
+	case chainspec.MainnetChainID:
+		return mainnetStateCompressed, clparams.Phase0Version, true
+	case chainspec.SepoliaChainID:
+		return sepoliaStateCompressed, clparams.Phase0Version, true
+	case chainspec.GnosisChainID:
+		return gnosisStateCompressed, clparams.Phase0Version, true
+	case chainspec.ChiadoChainID:
+		return chiadoStateCompressed, clparams.Phase0Version, true
+	case chainspec.BloatnetNetworkID:
+		return bloatnetStateCompressed, clparams.ElectraVersion, true
+	default:
+		return nil, 0, false
+	}
+}
+
+func GetGenesisValidatorsRoot(network clparams.NetworkType) (common.Hash, error) {
+	if network == chainspec.HoodiChainID {
+		return common.HexToHash(hoodiGenesisValidatorsRoot), nil
+	}
+	compressed, _, ok := embeddedGenesisState(network)
+	if !ok {
+		return common.Hash{}, fmt.Errorf("genesis validators root is not embedded for network %d", network)
+	}
+
+	decoder, err := zstd.NewReader(bytes.NewReader(compressed))
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer decoder.Close()
+	prefix := make([]byte, raw.SlotOffsetSSZ)
+	if _, err := io.ReadFull(decoder, prefix); err != nil {
+		return common.Hash{}, err
+	}
+	return raw.GenesisValidatorsRootFromSSZ(prefix)
+}
 
 // Return genesis state
 func GetGenesisState(ctx context.Context, network clparams.NetworkType) (*state.CachingBeaconState, error) {
 	_, config := clparams.GetConfigsByNetwork(network)
 	returnState := state.New(config)
 
-	switch network {
-	case chainspec.MainnetChainID:
-		if err := returnState.DecodeSSZ(mainnetStateSSZ, int(clparams.Phase0Version)); err != nil {
-			return nil, err
-		}
-	case chainspec.SepoliaChainID:
-		if err := returnState.DecodeSSZ(sepoliaStateSSZ, int(clparams.Phase0Version)); err != nil {
-			return nil, err
-		}
-	case chainspec.GnosisChainID:
-		if err := returnState.DecodeSSZ(gnosisStateSSZ, int(clparams.Phase0Version)); err != nil {
-			return nil, err
-		}
-	case chainspec.ChiadoChainID:
-		if err := returnState.DecodeSSZ(chiadoStateSSZ, int(clparams.Phase0Version)); err != nil {
-			return nil, err
-		}
-	case chainspec.HoodiChainID:
+	compressed, version, embedded := embeddedGenesisState(network)
+	if network == chainspec.HoodiChainID {
 		// Download genesis state by wget the url
-		encodedState, err := downloadGenesisState(ctx, "https://github.com/eth-clients/hoodi/raw/main/metadata/genesis.ssz")
+		encodedState, err := downloadGenesisState(ctx, hoodiGenesisURL)
 		if err != nil {
+			return nil, err
+		}
+		if err := raw.ValidateGenesisValidatorsRootSSZ(common.HexToHash(hoodiGenesisValidatorsRoot), encodedState, hoodiGenesisURL); err != nil {
 			return nil, err
 		}
 		if err := returnState.DecodeSSZ(encodedState, int(clparams.DenebVersion)); err != nil {
 			return nil, err
 		}
-	case chainspec.BloatnetNetworkID:
-		if err := returnState.DecodeSSZ(bloatnetStateSSZ, int(clparams.ElectraVersion)); err != nil {
-			return nil, err
-		}
-	default:
+		return returnState, nil
+	}
+	if !embedded {
 		return nil, nil
+	}
+	decoder, err := zstd.NewReader(nil)
+	if err != nil {
+		return nil, err
+	}
+	defer decoder.Close()
+	encodedState, err := decoder.DecodeAll(compressed, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := returnState.DecodeSSZ(encodedState, int(version)); err != nil {
+		return nil, err
 	}
 	return returnState, nil
 }
 
 func IsGenesisStateSupported(network clparams.NetworkType) bool {
-	return network == chainspec.MainnetChainID ||
-		network == chainspec.SepoliaChainID ||
-		network == chainspec.GnosisChainID ||
-		network == chainspec.ChiadoChainID ||
-		network == chainspec.HoodiChainID ||
-		network == chainspec.BloatnetNetworkID
+	if network == chainspec.HoodiChainID {
+		return true
+	}
+	_, _, embedded := embeddedGenesisState(network)
+	return embedded
 }

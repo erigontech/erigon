@@ -17,12 +17,12 @@
 package snapshotsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -44,7 +45,6 @@ import (
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
-	"github.com/erigontech/erigon/diagnostics/diaglib"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -52,59 +52,6 @@ import (
 type SortedRange interface {
 	GetRange() (from, to uint64)
 	GetGrouping() string
-}
-
-// NoOverlaps - keep largest ranges and avoid overlap
-func NoOverlaps[T SortedRange](in []T) (res []T) {
-	if len(in) == 1 {
-		return in
-	}
-
-	for i := 0; i < len(in); i++ {
-		r := in[i]
-		iFrom, iTo := r.GetRange()
-		if iFrom == iTo {
-			continue
-		}
-		for j := i + 1; j < len(in); j++ {
-			r2 := in[j]
-			jFrom, jTo := r2.GetRange()
-			if jFrom == jTo {
-				continue
-			}
-			if jFrom > iFrom {
-				break
-			}
-			r = r2
-			i++
-		}
-		res = append(res, r)
-	}
-	return res
-}
-
-func NoGaps[T SortedRange](in []T) (out []T, missingRanges []Range) {
-	if len(in) == 0 {
-		return nil, nil
-	}
-	if len(in) == 1 {
-		return in, nil
-	}
-
-	prevTo, _ := in[0].GetRange()
-	for _, f := range in {
-		from, to := f.GetRange()
-		if to <= prevTo {
-			continue
-		}
-		if from != prevTo { // no gaps
-			missingRanges = append(missingRanges, Range{prevTo, from})
-			continue
-		}
-		prevTo = to
-		out = append(out, f)
-	}
-	return out, missingRanges
 }
 
 func findOverlaps[T SortedRange](in []T) (res []T, overlapped []T) {
@@ -208,8 +155,6 @@ type DirtySegment struct {
 	frozen bool
 
 	canDelete atomic.Bool
-	// keepIdxFiles marks a segment whose index files a same-range survivor also resolves to.
-	keepIdxFiles atomic.Bool
 }
 
 func NewDirtySegment(segType snaptype.Type, version snaptype.Version, from uint64, to uint64, frozen bool) *DirtySegment {
@@ -241,7 +186,10 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	if idxSlot == nil {
 		return nil, nil
 	}
-	blockOffset := idxSlot.OrdinalLookup(globalId - idxSlot.BaseDataID())
+	blockOffset, err := SlotOffset(idxSlot, globalId)
+	if err != nil {
+		return nil, err
+	}
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
@@ -254,6 +202,16 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	}
 
 	return buf, nil
+}
+
+func SlotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+	if slot < idx.BaseDataID() {
+		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
+	}
+	if end := idx.BaseDataID() + idx.KeyCount(); slot >= end {
+		return 0, fmt.Errorf("slot %d is at or after the index end %d", slot, end)
+	}
+	return idx.OrdinalLookup(slot - idx.BaseDataID()), nil
 }
 
 func DirtySegmentLess(i, j *DirtySegment) bool {
@@ -338,11 +296,27 @@ func (s *DirtySegment) isSubSetOf(j *DirtySegment) bool {
 	return (j.from <= s.from && s.to <= j.to) && (j.from != s.from || s.to != j.to)
 }
 
-func (s *DirtySegment) Open(dir string) (err error) {
+func (s *DirtySegment) Open(dir string) error {
 	if s.Decompressor != nil {
 		return nil
 	}
-	s.Decompressor, err = seg.NewDecompressor(filepath.Join(dir, s.FileName()))
+	f, err := s.openFile(dir)
+	if err != nil {
+		return err
+	}
+	return s.decompress(f)
+}
+
+func (s *DirtySegment) openFile(dir string) (*os.File, error) {
+	f, err := openSegmentFile(filepath.Join(dir, s.FileName()))
+	if err != nil {
+		return nil, fmt.Errorf("%w, fileName: %s", err, s.FileName())
+	}
+	return f, nil
+}
+
+func (s *DirtySegment) decompress(f *os.File) (err error) {
+	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
 	}
@@ -374,19 +348,20 @@ func (s *DirtySegment) close() {
 	}
 }
 
-func (s *DirtySegment) closeAndRemoveFiles() {
+func (s *DirtySegment) closeAndRemoveFiles(heldIdxFiles map[string]bool) {
 	if s != nil {
 		toRemove := make([]string, 0, 1+len(s.indexes))
 		if s.Decompressor != nil {
 			toRemove = append(toRemove, s.FilePath())
 		}
-		if !s.keepIdxFiles.Load() {
-			for _, index := range s.indexes {
-				if index == nil {
-					continue
-				}
-				toRemove = append(toRemove, index.FilePath())
+		for _, index := range s.indexes {
+			if index == nil {
+				continue
 			}
+			if heldIdxFiles[index.FilePath()] {
+				continue
+			}
+			toRemove = append(toRemove, index.FilePath())
 		}
 		s.closeIdx()
 		s.closeSeg()
@@ -399,7 +374,7 @@ func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []s
 		return nil
 	}
 
-	// An unindexed segment is never visible (RecalcVisibleSegments requires IsIndexed),
+	// An unindexed segment is never visible (recalcVisibleFiles requires IsIndexed),
 	// so it is never pinned by a reader — building its index races nobody.
 	err = s.openIdx(dir, dirEntries)
 	if err != nil {
@@ -509,13 +484,12 @@ type BaseRoSnapshots struct {
 	// deleting a generation's retired files once its refcnt hits 0. Mutated under dirtyLock.
 	oldestVisible *snapshotVisible
 
-	dir            string
-	dirtyMaxByType map[snaptype.Enum]*atomic.Uint64 // max height per segment type, indexed or not
-	idxMax         atomic.Uint64                    // all types of .idx files are available - up to this number
-	cfg            ethconfig.BlocksFreezing
-	snCfg          *snapcfg.Cfg
-	logger         log.Logger
-	removeFile     func(string) error
+	dir        string
+	idxMax     atomic.Uint64 // all types of .idx files are available - up to this number
+	cfg        ethconfig.BlocksFreezing
+	snCfg      *snapcfg.Cfg
+	logger     log.Logger
+	removeFile func(string) error
 
 	ready     ready
 	operators map[snaptype.Enum]*retireOperators
@@ -523,6 +497,7 @@ type BaseRoSnapshots struct {
 	// keepUnindexedlyCovered opts RemoveOverlaps into refusing to unlink a subset whose only
 	// covering superset has no index. EL relies on the plain behaviour; caplin state does not.
 	keepUnindexedlyCovered bool
+	anchoredAtLowestDirty  []snaptype.Enum
 
 	// (type, from, to) of files a producer is currently building — a merge
 	// output, a dump, or a missed-index rebuild. The data file can be on disk
@@ -544,6 +519,12 @@ var ErrRangeBuildInProgress = errors.New("range build is already in progress")
 // TryAcquireRange atomically claims (enum, from, to) for building. Returns false
 // if another builder already holds it, in which case the caller must skip it.
 func (s *BaseRoSnapshots) TryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	return s.tryAcquireRange(enum, from, to)
+}
+
+func (s *BaseRoSnapshots) tryAcquireRange(enum snaptype.Enum, from, to uint64) bool {
 	_, loaded := s.rangesInProgress.LoadOrStore(rangeKey{enum, from, to}, struct{}{})
 	return !loaded
 }
@@ -562,9 +543,9 @@ type snapshotVisible struct {
 	segmentsMax uint64            // max visible (indexed, non-subsumed, gap-free) segment height across all types
 	generation  uint64            // identity of this published immutable view
 
-	refcnt  atomic.Int32     // live readers pinning this generation
-	retired retiredSegments  // segments this generation is the last to reference; unlinked on head-drain
-	next    *snapshotVisible // oldest->newest chain link (set under dirtyLock)
+	refcnt  concurrent.ShardedCounter // live readers pinning this generation
+	retired retiredSegments           // segments this generation is the last to reference; unlinked on head-drain
+	next    *snapshotVisible          // oldest->newest chain link (set under dirtyLock)
 }
 
 // NewBaseRoSnapshots - opens all snapshots. But to simplify everything:
@@ -594,11 +575,10 @@ func newRoSnapshots(cfg ethconfig.BlocksFreezing, snapDir string, types []snapty
 	s := &BaseRoSnapshots{
 		dir: snapDir, cfg: cfg, snCfg: snCfg, logger: logger,
 		types: types, enums: enums, baseSegType: baseSegType,
-		removeFile:     dir.RemoveFile,
-		dirty:          make(DirtyFiles, snaptype.MaxEnum),
-		alignMin:       alignMin,
-		operators:      map[snaptype.Enum]*retireOperators{},
-		dirtyMaxByType: make(map[snaptype.Enum]*atomic.Uint64),
+		removeFile: dir.RemoveFile,
+		dirty:      make(DirtyFiles, snaptype.MaxEnum),
+		alignMin:   alignMin,
+		operators:  map[snaptype.Enum]*retireOperators{},
 	}
 	for _, snapType := range types {
 		s.dirty[snapType.Enum()] = btree.NewBTreeGOptions[*DirtySegment](DirtySegmentLess, btree.Options{Degree: 128, NoLocks: false})
@@ -606,10 +586,6 @@ func newRoSnapshots(cfg ethconfig.BlocksFreezing, snapDir string, types []snapty
 	empty := &snapshotVisible{segments: make([]VisibleSegments, snaptype.MaxEnum), generation: 1}
 	s.visible.Store(empty)
 	s.oldestVisible = empty
-
-	for _, t := range s.enums {
-		s.dirtyMaxByType[t] = &atomic.Uint64{}
-	}
 
 	s.dirtyLock.Lock()
 	s.recalcVisibleFiles(s.alignMin, nil)
@@ -630,51 +606,6 @@ func (s *BaseRoSnapshots) BlocksAvailable() uint64 {
 	}
 
 	return s.idxMax.Load()
-}
-
-func (s *BaseRoSnapshots) DirtyBlocksAvailable(t snaptype.Enum) uint64 {
-	return s.dirtyIdxAvailability(t)
-}
-
-func (s *BaseRoSnapshots) VisibleBlocksAvailable(t snaptype.Enum) uint64 {
-	return s.visibleIdxAvailability(t)
-}
-
-// DirtySegmentsMax is the tip of the data on disk, index or no index: unlike
-// DirtyBlocksAvailable it does not stop at the first unindexed segment, so a producer
-// can see a range it has dumped but not yet indexed.
-// DirtySegmentsMax is read per downloaded block, so it serves a value cached by
-// storeDirtyMax rather than walking the dirty set under a lock.
-func (s *BaseRoSnapshots) DirtySegmentsMax(t snaptype.Enum) uint64 {
-	u, ok := s.dirtyMaxByType[t]
-	if !ok {
-		return 0
-	}
-	return u.Load()
-}
-
-// storeDirtyMax refreshes the cache for t. Must be called with dirtyLock held, from the
-// single publish point every dirty mutation funnels through.
-func (s *BaseRoSnapshots) storeDirtyMax(t snaptype.Enum) {
-	u, ok := s.dirtyMaxByType[t]
-	if !ok {
-		return
-	}
-	dirty := s.dirty[t]
-	if dirty == nil {
-		u.Store(0)
-		return
-	}
-	var _max uint64
-	dirty.Walk(func(segments []*DirtySegment) bool {
-		for _, sn := range segments {
-			if sn.to > 0 && sn.to-1 > _max {
-				_max = sn.to - 1
-			}
-		}
-		return true
-	})
-	u.Store(_max)
 }
 
 func (s *BaseRoSnapshots) DownloadComplete() {
@@ -723,11 +654,10 @@ func (s *BaseRoSnapshots) SetIndexBuilder(t snaptype.Type, indexBuilder snaptype
 }
 
 func (s *BaseRoSnapshots) LogStat(label string) {
-	var m runtime.MemStats
-	dbg.ReadMemStats(&m)
+	alloc, sys := dbg.MemUsage()
 	s.logger.Info(fmt.Sprintf("[snapshots:%s] Stat", label),
 		"blocks", common.PrettyExact(s.SegmentsMax()+1), "indices", common.PrettyExact(s.IndicesMax()+1),
-		"alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+		"alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 }
 
 func (s *BaseRoSnapshots) Types() []snaptype.Type { return s.types }
@@ -794,15 +724,12 @@ func (s *BaseRoSnapshots) MadvNormal() *BaseRoSnapshots {
 	return s
 }
 
-func RecalcVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment]) VisibleSegments {
-	return truncateAtGap(buildVisibleSegments(dirtySegments))
-}
-
-func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment]) VisibleSegments {
+// buildVisibleSegments picks the largest indexed segments that are not hidden.
+func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment], hidden map[*DirtySegment]bool) VisibleSegments {
 	newVisibleSegments := make(VisibleSegments, 0, dirtySegments.Len())
 	dirtySegments.Walk(func(segments []*DirtySegment) bool {
 		for _, sn := range segments {
-			if !sn.IsIndexed() {
+			if !sn.IsIndexed() || hidden[sn] {
 				continue
 			}
 
@@ -843,6 +770,25 @@ func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment]) VisibleSeg
 	return newVisibleSegments
 }
 
+func dirtyReachesWithoutHole(dirtySegments *btree.BTreeG[*DirtySegment], slot uint64) bool {
+	var end uint64
+	started, reached := false, false
+	dirtySegments.Walk(func(segments []*DirtySegment) bool {
+		for _, sn := range segments {
+			if started && sn.from > end {
+				return false
+			}
+			started, end = true, max(end, sn.to)
+			if end >= slot {
+				reached = true
+				return false
+			}
+		}
+		return true
+	})
+	return reached
+}
+
 func truncateAtGap(segments VisibleSegments) VisibleSegments {
 	// protect from gaps
 	if len(segments) > 0 {
@@ -856,6 +802,120 @@ func truncateAtGap(segments VisibleSegments) VisibleSegments {
 	}
 
 	return segments
+}
+
+// indexedDirtyFilePaths returns the files of the indexed dirty segment named like path, relative to snapDir, or nil.
+func (s *BaseRoSnapshots) indexedDirtyFilePaths(t snaptype.Enum, path, snapDir string) []string {
+	name := filepath.Base(path)
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	sn, ok := findOpenSegment(s.dirty[t], func(sn *DirtySegment) bool { return sn.IsIndexed() && sn.FileName() == name })
+	if !ok {
+		return nil
+	}
+	return sn.FilePaths(snapDir)
+}
+
+// mergedFilesNotInEveryType returns the indexed segments that other types lack and that have smaller segments of
+// their own type inside them, so the type shows those smaller segments instead and a merge range does not cut
+// through a visible file. A segment whose hiding would lose a block at some aligned height stays visible. Only a
+// collection whose types share one height (block files) has one layout; Caplin merges its types apart.
+func (s *BaseRoSnapshots) mergedFilesNotInEveryType() map[*DirtySegment]bool {
+	if !s.alignMin {
+		return nil
+	}
+	indexed := make(map[snaptype.Enum][]*DirtySegment, len(s.enums))
+	ranges := make(map[snaptype.Enum][]Range, len(s.enums))
+	types := map[Range]int{}
+	for _, t := range s.enums {
+		s.dirty[t].Walk(func(segments []*DirtySegment) bool {
+			for _, sn := range segments {
+				if !sn.IsIndexed() {
+					continue
+				}
+				indexed[t] = append(indexed[t], sn)
+				if rs := ranges[t]; len(rs) == 0 || rs[len(rs)-1] != sn.Range { // equal ranges are adjacent
+					ranges[t] = append(rs, sn.Range)
+					types[sn.Range]++
+				}
+			}
+			return true
+		})
+	}
+	hidden := map[*DirtySegment]bool{}
+	for t, segments := range indexed {
+		rs := ranges[t]
+		slices.SortFunc(rs, func(a, b Range) int { return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(b.to, a.to)) })
+		var candidates []*DirtySegment
+		for _, sn := range segments {
+			if types[sn.Range] < len(s.enums) && hasSmallerInside(rs, sn.Range) {
+				candidates = append(candidates, sn)
+			}
+		}
+		if len(candidates) == 0 {
+			continue
+		}
+		// The largest first: a nested candidate that would shorten the span is left visible on its own.
+		slices.SortFunc(candidates, func(a, b *DirtySegment) int { return cmp.Compare(b.to-b.from, a.to-a.from) })
+		before := truncateAtGap(buildVisibleSegments(s.dirty[t], nil))
+		for _, sn := range candidates {
+			hidden[sn] = true
+			after := truncateAtGap(buildVisibleSegments(s.dirty[t], hidden))
+			if !keepsEveryEnd(before, after) {
+				delete(hidden, sn)
+			}
+		}
+	}
+	return hidden
+}
+
+// keepsEveryEnd reports whether after starts where before starts and ends a segment wherever before does, so
+// cutting both at any aligned height leaves after with at least as many blocks.
+func keepsEveryEnd(before, after VisibleSegments) bool {
+	if len(after) == 0 || after[0].from != before[0].from {
+		return false
+	}
+	i := 0
+	for _, b := range before {
+		for i < len(after) && after[i].to < b.to {
+			i++
+		}
+		if i == len(after) || after[i].to != b.to {
+			return false
+		}
+	}
+	return true
+}
+
+// hasSmallerInside reports whether sorted, ordered by start with the longest range first, holds a range inside r
+// other than r.
+func hasSmallerInside(sorted []Range, r Range) bool {
+	first, _ := slices.BinarySearchFunc(sorted, r.from, func(a Range, from uint64) int { return cmp.Compare(a.from, from) })
+	for _, small := range sorted[first:] {
+		if small.from >= r.to {
+			return false
+		}
+		if small != r && small.to <= r.to {
+			return true
+		}
+	}
+	return false
+}
+
+// hiddenFiles reports the files recalcVisibleFiles hides in favour of their smaller files.
+func (s *BaseRoSnapshots) hiddenFiles() func(snaptype.FileInfo) bool {
+	type key struct {
+		t snaptype.Enum
+		r Range
+	}
+	s.dirtyLock.RLock()
+	hidden := s.mergedFilesNotInEveryType()
+	s.dirtyLock.RUnlock()
+	keys := make(map[key]bool, len(hidden))
+	for sn := range hidden {
+		keys[key{sn.segType.Enum(), sn.Range}] = true
+	}
+	return func(f snaptype.FileInfo) bool { return keys[key{f.Type.Enum(), NewRange(f.From, f.To)}] }
 }
 
 // recalcVisibleFiles publishes a fresh visible bundle from dirty and retires `retired`
@@ -878,9 +938,12 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 	visible := make([]VisibleSegments, snaptype.MaxEnum) // create new pointer - only new readers will see it. old-alive readers will continue use previous pointer
 	maxVisibleBlocks := make([]uint64, 0, len(s.types))
 
+	hidden := s.mergedFilesNotInEveryType()
 	for _, t := range s.enums {
-		s.storeDirtyMax(t)
-		newVisibleSegments := RecalcVisibleSegments(s.dirty[t])
+		newVisibleSegments := truncateAtGap(buildVisibleSegments(s.dirty[t], hidden))
+		if len(newVisibleSegments) > 0 && slices.Contains(s.anchoredAtLowestDirty, t) && !dirtyReachesWithoutHole(s.dirty[t], newVisibleSegments[0].from) {
+			newVisibleSegments = nil
+		}
 		visible[t] = newVisibleSegments
 		var to uint64
 		if len(newVisibleSegments) > 0 {
@@ -927,7 +990,7 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 
 	// `recalcVisibleFiles` is rare background operation under `dirtyFilesLock`
 	// it's good idea to delete files here, then hot reader-Close path will more likely be lock-free
-	reclaimSegments(s.reclaimRetiredLocked())
+	s.reclaimRetiredLocked()
 }
 
 // acquireVisible pins the current generation. Load and increment are not atomic together,
@@ -944,10 +1007,12 @@ func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 	}
 }
 
-// releaseVisible drops a pin taken by acquireVisible; the last reader of a superseded
-// generation triggers reclamation of drained generations' retired files.
+// releaseVisible drops a pin taken by acquireVisible. A release that leaves a superseded
+// generation unpinned triggers reclamation of drained generations' retired files; while v is
+// current, the publisher reclaims after it swaps in the next one.
 func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
-	if v.refcnt.Add(-1) == 0 {
+	v.refcnt.Add(-1)
+	if s.visible.Load() != v && v.refcnt.Load() == 0 {
 		s.reclaimRetired()
 	}
 }
@@ -980,24 +1045,68 @@ func (s *BaseRoSnapshots) forEachRetired(fn func(*DirtySegment)) {
 	}
 }
 
-// reclaimRetiredLocked walks the oldest->newest chain from the head, collecting the
+func (s *BaseRoSnapshots) retainedIndexPaths() map[string]bool {
+	held := make(map[string]bool)
+	last := make(map[string]*DirtySegment)
+	s.forEachRetired(func(sn *DirtySegment) {
+		last[sn.FileName()] = sn
+		if sn.canDelete.Load() {
+			for _, index := range sn.indexes {
+				if index != nil {
+					held[index.FilePath()] = false
+				}
+			}
+		}
+	})
+	for _, sn := range last {
+		if sn.canDelete.Load() || sn.Decompressor == nil {
+			continue
+		}
+		for _, index := range sn.indexes {
+			if index == nil {
+				continue
+			}
+			if kept, pending := held[index.FilePath()]; !pending || kept {
+				continue
+			}
+			if _, reopened := s.dirty[sn.Type().Enum()].Get(sn); reopened {
+				break
+			}
+			exists, err := dir.FileExist(sn.FilePath())
+			held[index.FilePath()] = exists || err != nil
+		}
+	}
+	return held
+}
+
+// reclaimRetiredLocked walks the oldest->newest chain from the head, reclaiming the
 // retired files of every fully-drained generation older than the current one. Must be
-// called with dirtyLock held; the returned files are deleted by the caller off-lock.
-func (s *BaseRoSnapshots) reclaimRetiredLocked() (toDelete retiredSegments) {
+// called with dirtyLock held; the files are deleted before the lock is released.
+func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 	cur := s.visible.Load()
+	var held map[string]bool
+	var toDelete retiredSegments
 	for h := s.oldestVisible; h != cur && h.refcnt.Load() == 0; h = h.next {
-		toDelete = append(toDelete, h.retired...)
+		if len(h.retired) != 0 && held == nil {
+			held = s.retainedIndexPaths()
+		}
+		for _, sn := range h.retired {
+			if sn.canDelete.Load() {
+				toDelete = append(toDelete, sn)
+			} else {
+				sn.close()
+			}
+		}
 		h.retired = nil
 		s.oldestVisible = h.next
 	}
-	return toDelete
+	s.reclaimSegments(toDelete, held)
 }
 
 func (s *BaseRoSnapshots) reclaimRetired() {
 	s.dirtyLock.Lock()
-	toDelete := s.reclaimRetiredLocked()
+	s.reclaimRetiredLocked()
 	s.dirtyLock.Unlock()
-	reclaimSegments(toDelete)
 }
 
 // retiredSegments were removed from the dirty set and handed to the outgoing visible
@@ -1024,16 +1133,21 @@ func retire(reason mvcc.RetireReason, segs retiredSegments) {
 	}
 }
 
-// reclaimSegments closes each retired segment, additionally deleting it from disk when it
-// is marked deletable (canDelete). Segments an external actor already removed from disk are
-// close-only, so a same-name recreation before the pinning readers drain is never clobbered.
-func reclaimSegments(segs retiredSegments) {
+// reclaimSegments removes deletable segments after drained close-only handles have closed.
+func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]bool) {
 	for _, sn := range segs {
-		if sn.canDelete.Load() {
-			sn.closeAndRemoveFiles()
-		} else {
-			sn.close()
-		}
+		s.dirty[sn.Type().Enum()].Ascend(&DirtySegment{Range: sn.Range}, func(survivor *DirtySegment) bool {
+			if survivor.Range != sn.Range {
+				return false
+			}
+			for _, index := range survivor.indexes {
+				if index != nil {
+					held[index.FilePath()] = true
+				}
+			}
+			return true
+		})
+		sn.closeAndRemoveFiles(held)
 	}
 }
 
@@ -1062,33 +1176,6 @@ func (s *BaseRoSnapshots) idxAvailabilityOf(visible *snapshotVisible) uint64 {
 	return maxIdx
 }
 
-func (s *BaseRoSnapshots) dirtyIdxAvailability(segtype snaptype.Enum) uint64 {
-	s.dirtyLock.RLock()
-	defer s.dirtyLock.RUnlock()
-
-	dirty := s.dirty[segtype]
-
-	if dirty == nil {
-		return 0
-	}
-
-	var _max uint64
-
-	dirty.Walk(func(segments []*DirtySegment) bool {
-		for _, seg := range segments {
-			if !seg.IsIndexed() {
-				break
-			}
-
-			_max = seg.to - 1
-		}
-
-		return true
-	})
-
-	return _max
-}
-
 // WalkDirtySegments calls f for every dirty segment of segtype, lowest range first,
 // stopping when f returns false. dirtyLock is held for the walk, so f must not open,
 // close or republish files.
@@ -1111,13 +1198,8 @@ func (s *BaseRoSnapshots) WalkDirtySegments(segtype snaptype.Enum, f func(*Dirty
 	})
 }
 
-func (s *BaseRoSnapshots) visibleIdxAvailability(segtype snaptype.Enum) (maxVisibleIdx uint64) {
-	visibleFiles := s.visible.Load().segments[segtype]
-	if len(visibleFiles) > 0 {
-		maxVisibleIdx = visibleFiles[len(visibleFiles)-1].to - 1
-	}
-
-	return
+func (s *BaseRoSnapshots) AnchorVisibleAtLowestDirty(segtype snaptype.Enum) {
+	s.anchoredAtLowestDirty = append(s.anchoredAtLowestDirty, segtype)
 }
 
 // VisibleSegmentsMaxTo is the exclusive upper bound of the last visible segment of segtype.
@@ -1202,20 +1284,18 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 	}
 
-	// A repeated name resolves to the same DirtySegment twice and would schedule two
-	// concurrent OpenIdxIfNeed on it, which race on its index slice.
 	seen := make(map[string]struct{}, len(fileNames))
+	indexJobs := make(map[*DirtySegment]struct{}, len(fileNames))
 	pendingUnlink := s.pendingUnlinkNames()
-
+	files := make([]snaptype.FileInfo, 0, len(fileNames))
 	for _, fName := range fileNames {
-		if _, dup := seen[fName]; dup {
+		if _, ok := seen[fName]; ok {
 			continue
 		}
 		seen[fName] = struct{}{}
 		if _, dead := pendingUnlink[fName]; dead {
 			continue
 		}
-
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue
@@ -1226,23 +1306,63 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		if s.isInProgress(f.Type.Enum(), f.From, f.To) {
 			continue
 		}
+		files = append(files, f)
+		if !snaptype.IsCaplinType(f.Type.Enum()) || f.Type.Versions().Supports(f.Version) {
+			continue
+		}
+		var candidates []string
+		if f.Ext == ".seg" {
+			candidates = append(candidates, filepath.Base(fName))
+		}
+		if !f.Version.IsZero() && f.To >= f.From {
+			candidates = append(candidates, f.Type.FileName(f.Version, f.From, f.To))
+		}
+		for _, segmentName := range candidates {
+			if exists, err := dir.FileExist(filepath.Join(s.dir, segmentName)); err == nil && exists {
+				f.Type.Versions().MustSupport(f.Version, segmentName)
+			}
+		}
+	}
 
+	var openErr error
+
+	for i := range files {
+		f := &files[i]
 		segtype := s.dirty[f.Type.Enum()]
 		if segtype == nil {
 			log.Debug("[snapshot] rebuildSegments: unknown type", "t", f.Type.Enum().String())
 			continue
 		}
 
-		sn, exists := FindOpenSegment(segtype, fName)
-		if !exists {
-			sn = &DirtySegment{segType: f.Type, version: f.Version, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(f)}
+		segmentVersion := f.Version
+		if f.Ext == ".idx" && segmentVersion.IsZero() {
+			segmentVersion = f.Type.Versions().Current
+		}
+		sn := &DirtySegment{segType: f.Type, version: segmentVersion, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		existing, exists := segtype.Get(sn)
+		if exists {
+			sn = existing
 		}
 
 		if open {
-			if err := sn.Open(s.dir); err != nil {
+			var err error
+			if sn.Decompressor == nil {
+				file, openErr := sn.openFile(s.dir)
+				err = openErr
+				if err == nil && snaptype.IsCaplinType(f.Type.Enum()) && !sn.Version().IsZero() && !f.Type.Versions().Supports(sn.Version()) {
+					file.Close()
+					_ = wg.Wait()
+					f.Type.Versions().MustSupport(sn.Version(), sn.FileName())
+				}
+				if err == nil {
+					err = sn.decompress(file)
+				}
+			}
+			if err != nil {
 				stop, failErr := ClassifyOpenErr(err, optimistic)
 				if failErr != nil {
-					return failErr
+					openErr = failErr
+					break
 				}
 				if stop {
 					break
@@ -1258,21 +1378,21 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 		}
 
 		if open {
+			if _, scheduled := indexJobs[sn]; scheduled {
+				continue
+			}
+			indexJobs[sn] = struct{}{}
 			wg.Go(func() error {
-				if err := sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries); err != nil {
-					return err
-				}
-				return nil
+				return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 			})
 		}
 
 	}
 
-	if err := wg.Wait(); err != nil {
-		return err
+	if err := wg.Wait(); openErr == nil {
+		openErr = err
 	}
-
-	return nil
+	return openErr
 }
 
 func (s *BaseRoSnapshots) Ranges(align bool) []Range {
@@ -1320,9 +1440,13 @@ func (s *BaseRoSnapshots) OpenFolder() error {
 	return nil
 }
 
-// OpenList opens exactly the named files, retiring whatever else the collection
-// still holds. Same shape as OpenFolder, but the caller supplies the list instead
-// of a directory scan. optimistic=true keeps going past a broken file.
+// OpenList retires segments whose filenames are absent from fileNames, then opens
+// segments selected by the list. A recognized index name selects the segment of
+// the same type, range and version. A v0.0 index selects the current version.
+// Strict mode stops at the first missing segment without an error and fails on
+// any other open error; optimistic mode skips each segment it cannot open. Both
+// modes skip ranges held by builders and panic if the version check finds an
+// unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	var retired retiredSegments
 	err := func() error {
@@ -1409,11 +1533,9 @@ func (s *BaseRoSnapshots) detachNotInList(protect []string) retiredSegments {
 	detached := make([]*DirtySegment, 0, total)
 	for _, t := range s.enums {
 		toDelete := make([]*DirtySegment, 0, s.dirty[t].Len())
-		keptRanges := make(map[Range]struct{})
 		s.dirty[t].Walk(func(segs []*DirtySegment) bool {
 			for _, seg := range segs {
 				if _, ok := protectFiles[seg.FileName()]; ok {
-					keptRanges[seg.Range] = struct{}{}
 					continue
 				}
 				toDelete = append(toDelete, seg)
@@ -1421,33 +1543,11 @@ func (s *BaseRoSnapshots) detachNotInList(protect []string) retiredSegments {
 			return true
 		})
 		for _, seg := range toDelete {
-			// openIdx masks the version, so a kept segment of the same range resolves to
-			// the very files this one holds; unlinking them strips the survivor's index.
-			if _, shared := keptRanges[seg.Range]; shared {
-				seg.keepIdxFiles.Store(true)
-			}
 			s.dirty[t].Delete(seg)
 		}
 		detached = append(detached, toDelete...)
 	}
 	return detached
-}
-
-func closeAndDropNotProtected(tree *btree.BTreeG[*DirtySegment], protectFiles map[string]struct{}, nameOf func(*DirtySegment) string) {
-	var toClose []*DirtySegment
-	tree.Walk(func(segs []*DirtySegment) bool {
-		for _, seg := range segs {
-			if _, ok := protectFiles[nameOf(seg)]; ok {
-				continue
-			}
-			toClose = append(toClose, seg)
-		}
-		return true
-	})
-	for _, delSeg := range toClose {
-		delSeg.close()
-		tree.Delete(delSeg)
-	}
 }
 
 // FindOpenSegment returns tree's already-open segment named fName, if any.
@@ -1582,7 +1682,11 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	}
 	list = slices.DeleteFunc(list, notOwned)
 	list, superseded := supersededEqualRangeVersions(list)
-	keepSegments, segmentsToRemove := findOverlaps(list)
+	// A hidden file covers nothing yet: its smaller files stay until every type has its range.
+	hidden := s.hiddenFiles()
+	keepHidden := slices.DeleteFunc(slices.Clone(list), func(f snaptype.FileInfo) bool { return !hidden(f) })
+	keepSegments, segmentsToRemove := findOverlaps(slices.DeleteFunc(list, hidden))
+	keepSegments = append(keepSegments, keepHidden...)
 	segmentsToRemove = append(segmentsToRemove, superseded...)
 	if s.keepUnindexedlyCovered {
 		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s.dir, keepSegments, segmentsToRemove)
@@ -1599,8 +1703,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	}
 	idxList = slices.DeleteFunc(idxList, notOwned)
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
-	_, accessorsToRemove := findOverlaps(idxList)
-	accessorsToRemove = append(accessorsToRemove, supersededIdx...)
+	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
+	accessorsToRemove := slices.Concat(coveredIdx, supersededIdx)
 
 	// Notify the seeder before deletion. Includes idx overlaps whose .seg is already gone
 	// (kill between deletes): those have no DirtySegment, so reclamation can't reach them.
@@ -1623,10 +1727,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		}
 	}
 
-	// Retire the subsumed segments. The pin taken here mirrors the Aggregator's
-	// cleanAfterMerge: recalc's reclaim skips the generation it holds, and v.Close drops
-	// the pin so the actual unlink (of each segment's .seg + indexes) happens off-lock —
-	// or defers to the true watermark if another reader still holds the generation.
+	// Retire the subsumed segments. The pin defers reclaim until v.Close or the last
+	// reader drains. Reclaim unlinks files under dirtyLock.
 	v := s.View()
 	defer v.Close()
 	func() {
@@ -1636,13 +1738,27 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
-	s.removeOrphanedIdx(supersededIdx)
-
 	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
 	// be reported as a failed merge.
 	if err := s.RemoveOwnTmpFiles(); err != nil {
 		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
 	}
+
+	entries, err := dir.ReadDir(s.dir)
+	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for covered indexes", "err", err)
+	}
+	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
+		if err != nil || idx.To < idx.From {
+			return true
+		}
+		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
+		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			matched, _ := filepath.Match(mask, e.Name())
+			return matched && filepath.Ext(e.Name()) != ".torrent"
+		})
+	})
+	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
 	return nil
 }
 
@@ -1749,17 +1865,11 @@ func (s *BaseRoSnapshots) BuildMissedIndices(ctx context.Context, logPrefix stri
 	}
 
 	// wait for Downloader service to download all expected snapshots
-	indexWorkers := estimate.IndexSnapshot.Workers()
-	newIdxBuilt, err := s.buildMissedIndices(logPrefix, ctx, dirs, cc, indexWorkers, logger)
-	if err != nil {
+	if _, err := snaptype.GetIndexSalt(dirs.Snap, logger); err != nil {
 		return fmt.Errorf("can't build missed indices: %w", err)
 	}
-
-	if newIdxBuilt {
-		if err := s.OpenFolder(); err != nil {
-			return err
-		}
-		s.LogStat("missed-idx:open")
+	if err := s.IndexMissed(ctx, logPrefix, dirs.Tmp, cc, logger); err != nil {
+		return err
 	}
 	if notifier != nil {
 		notifier.OnNewSnapshot()
@@ -1829,7 +1939,7 @@ func (s *BaseRoSnapshots) retireFiles(reason mvcc.RetireReason, fileNames ...str
 // RetireFilesBelow retires VISIBLE segments of type typ ending below blockTo, handing their
 // files (.seg + indexes) to onDelete for the seeder. Reads visible only — invisible garbage
 // is the merge clean-up's job. The View pins the generation for both the read and the
-// deferred off-lock unlink.
+// deferred unlink.
 func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, onDelete func(l []string) error) (bool, error) {
 	if s == nil {
 		return false, nil
@@ -1869,9 +1979,10 @@ func (s *BaseRoSnapshots) RetireFilesBelow(typ snaptype.Type, blockTo uint64, on
 	return true, nil
 }
 
-// RetireFilesAbove retires VISIBLE segments whose range ends at or beyond blockNum — the extra
-// files downloaded past a SnapshotDownloadToBlock target — handing their files (.seg + indexes)
-// to onDelete for the seeder. Reads visible only; unlink is deferred to the reader watermark.
+// RetireFilesAbove keeps all files when blockNum is zero. Otherwise it retires
+// visible segments and merged segments hidden for alignment if their exclusive
+// end exceeds blockNum. If supplied, onDelete receives their segment and index
+// paths before retirement. Pinned readers delay file removal.
 func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []string) error) error {
 	if s == nil {
 		return nil
@@ -1880,15 +1991,22 @@ func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []st
 	v := s.View()
 	defer v.Close()
 	var names, paths []string
-	for _, t := range s.types {
-		for _, sn := range v.Segments(t) {
-			if sn.To() < blockNum {
-				continue
-			}
-			names = append(names, sn.src.FileName())
-			paths = append(paths, sn.src.FilePaths(s.dir)...)
+	retire := func(sn *DirtySegment) {
+		if !BlockFileRetainedUnderCap(sn.To(), blockNum) {
+			names = append(names, sn.FileName())
+			paths = append(paths, sn.FilePaths(s.dir)...)
 		}
 	}
+	for _, t := range s.types {
+		for _, sn := range v.Segments(t) {
+			retire(sn.src)
+		}
+	}
+	s.dirtyLock.RLock()
+	for sn := range s.mergedFilesNotInEveryType() { // not visible, but shown again once the files under it are gone
+		retire(sn)
+	}
+	s.dirtyLock.RUnlock()
 	if len(names) == 0 {
 		return nil
 	}
@@ -1901,16 +2019,46 @@ func (s *BaseRoSnapshots) RetireFilesAbove(blockNum uint64, onDelete func(l []st
 	return s.retireFiles(mvcc.RetireReasonAged, names...)
 }
 
-func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Context, dirs datadir.Dirs, chainConfig *chain.Config, workers int, logger log.Logger) (newIdxBuilt bool, err error) {
-	if s == nil {
-		return
-	}
+type indexJob struct {
+	t            snaptype.Enum
+	from, to     uint64
+	info         snaptype.FileInfo
+	indexBuilder snaptype.IndexBuilder
+}
 
-	if _, err = snaptype.GetIndexSalt(dirs.Snap, logger); err != nil {
-		return
-	}
+func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
 
-	dir, tmpDir := dirs.Snap, dirs.Tmp
+	var jobs []indexJob
+	for _, t := range s.enums {
+		s.dirty[t].Reverse(func(segment *DirtySegment) bool {
+			if segment.IsIndexed() {
+				return true
+			}
+			if t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum && hasWrongWordCount(segment) {
+				return true
+			}
+			// Skip if a merge/dump/another recovery is already building this
+			// (type, range); otherwise claim it so we don't double-build.
+			from, to := segment.From(), segment.To()
+			if !s.tryAcquireRange(t, from, to) {
+				return true
+			}
+			info, _, ok := snaptype.ParseFileName(s.dir, segment.FileName())
+			if !ok {
+				s.ReleaseRange(t, from, to)
+				return true
+			}
+			segment.closeIdx()
+			jobs = append(jobs, indexJob{t: t, from: from, to: to, info: info, indexBuilder: s.IndexBuilder(t.Type())})
+			return true
+		})
+	}
+	return jobs
+}
+
+func (s *BaseRoSnapshots) IndexMissed(ctx context.Context, logPrefix, tmpDir string, chainConfig *chain.Config, logger log.Logger) error {
 	//log.Log(lvl, "[snapshots] Build indices", "from", min)
 
 	ps := background.NewProgressSet()
@@ -1920,17 +2068,15 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 	defer logEvery.Stop()
 
 	g, gCtx := errgroup.WithContext(ctx)
-	g.SetLimit(workers)
+	g.SetLimit(estimate.IndexSnapshot.Workers())
 	finish := make(chan struct{})
 
 	go func() {
 		for {
 			select {
 			case <-logEvery.C:
-				var m runtime.MemStats
-				dbg.ReadMemStats(&m)
-				sendDiagnostics(startIndexingTime, ps.DiagnosticsData(), m.Alloc, m.Sys)
-				logger.Info(fmt.Sprintf("[%s] Indexing", logPrefix), "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(m.Alloc), "sys", common.ByteCount(m.Sys))
+				alloc, sys := dbg.MemUsage()
+				logger.Info(fmt.Sprintf("[%s] Indexing", logPrefix), "progress", ps.String(), "total-indexing-time", time.Since(startIndexingTime).Round(time.Second).String(), "alloc", common.ByteCount(alloc), "sys", common.ByteCount(sys))
 			case <-finish:
 				return
 			case <-ctx.Done():
@@ -1941,43 +2087,23 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 
 	var fmu sync.Mutex
 	failedIndexes := make(map[string]error, 0)
+	jobs := s.claimIndexJobs()
+	newIdxBuilt := len(jobs) > 0
 
-	for _, t := range s.enums {
-		s.dirty[t].Walk(func(segs []*DirtySegment) bool {
-			for _, segment := range segs {
-				if segment.IsIndexed() {
-					continue
-				}
-				// Skip if a merge/dump/another recovery is already building this
-				// (type, range); otherwise claim it so we don't double-build.
-				from, to := segment.From(), segment.To()
-				if !s.TryAcquireRange(t, from, to) {
-					continue
-				}
-				info := segment.FileInfo(dir)
-
-				newIdxBuilt = true
-
-				segment.closeIdx()
-
-				indexBuilder := s.IndexBuilder(t.Type())
-
-				g.Go(func() error {
-					defer s.ReleaseRange(t, from, to)
-					p := &background.Progress{}
-					ps.Add(p)
-					defer notifySegmentIndexingFinished(info.Name())
-					defer ps.Delete(p)
-					if err := t.BuildIndexes(gCtx, info, indexBuilder, chainConfig, tmpDir, p, log.LvlInfo, logger); err != nil {
-						// unsuccessful indexing should allow other indexing to finish
-						fmu.Lock()
-						failedIndexes[info.Name()] = err
-						fmu.Unlock()
-					}
-					return nil
-				})
+	for i := range jobs {
+		job := jobs[i]
+		g.Go(func() error {
+			defer s.ReleaseRange(job.t, job.from, job.to)
+			p := &background.Progress{}
+			ps.Add(p)
+			defer ps.Delete(p)
+			if err := job.t.BuildIndexes(gCtx, job.info, job.indexBuilder, chainConfig, tmpDir, p, log.LvlInfo, logger); err != nil {
+				// unsuccessful indexing should allow other indexing to finish
+				fmu.Lock()
+				failedIndexes[job.info.Name()] = err
+				fmu.Unlock()
 			}
-			return true
+			return nil
 		})
 	}
 
@@ -1999,13 +2125,19 @@ func (s *BaseRoSnapshots) buildMissedIndices(logPrefix string, ctx context.Conte
 	// Block main thread
 	select {
 	case <-finish:
-		if err = g.Wait(); err != nil {
-			return
-		}
-		return newIdxBuilt, ie
 	case <-ctx.Done():
-		return newIdxBuilt, ctx.Err()
+		return fmt.Errorf("can't build missed indices: %w", ctx.Err())
 	}
+	if ie != nil {
+		return fmt.Errorf("can't build missed indices: %w", ie)
+	}
+	if newIdxBuilt {
+		if err := s.OpenFolder(); err != nil {
+			return err
+		}
+		s.LogStat("missed-idx:open")
+	}
+	return nil
 }
 
 // View pins one whole generation of files for its entire life: a tx passes through
@@ -2123,72 +2255,9 @@ func (v *View) Ranges(align bool) (ranges []Range) {
 	return ranges
 }
 
-func notifySegmentIndexingFinished(name string) {
-	dts := []diaglib.SnapshotSegmentIndexingStatistics{
-		{
-			SegmentName: name,
-			Percent:     100,
-			Alloc:       0,
-			Sys:         0,
-		},
-	}
-	diaglib.Send(diaglib.SnapshotIndexingStatistics{
-		Segments:    dts,
-		TimeElapsed: -1,
-	})
-}
-
-func sendDiagnostics(startIndexingTime time.Time, indexPercent map[string]int, alloc uint64, sys uint64) {
-	segmentsStats := make([]diaglib.SnapshotSegmentIndexingStatistics, 0, len(indexPercent))
-	for k, v := range indexPercent {
-		segmentsStats = append(segmentsStats, diaglib.SnapshotSegmentIndexingStatistics{
-			SegmentName: k,
-			Percent:     v,
-			Alloc:       alloc,
-			Sys:         sys,
-		})
-	}
-	diaglib.Send(diaglib.SnapshotIndexingStatistics{
-		Segments:    segmentsStats,
-		TimeElapsed: time.Since(startIndexingTime).Round(time.Second).Seconds(),
-	})
-}
-
 func removeOldFiles(toDel []string) {
 	for _, f := range toDel {
 		_ = dir.RemoveFile(f)
 		_ = dir.RemoveFile(f + ".torrent")
 	}
-}
-
-func SegmentsCaplin(dir string) (res []snaptype.FileInfo, missingSnapshots []Range, err error) {
-	list, err := snaptype.Segments(dir)
-	if err != nil {
-		return nil, missingSnapshots, err
-	}
-
-	{
-		var l, lSidecars []snaptype.FileInfo
-		var m []Range
-		for i := range list {
-			f := &list[i]
-			if f.Type != nil && f.Type.Enum() != snaptype.CaplinEnums.BeaconBlocks && f.Type.Enum() != snaptype.CaplinEnums.BlobSidecars {
-				continue
-			}
-			if f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BlobSidecars {
-				lSidecars = append(lSidecars, *f) // blobs are an exception
-				continue
-			}
-			l = append(l, *f)
-		}
-		l, m = NoGaps(NoOverlaps(l))
-		if len(m) > 0 {
-			lst := m[len(m)-1]
-			log.Debug("[snapshots] see gap", "type", snaptype.CaplinEnums.BeaconBlocks, "from", lst.From())
-		}
-		res = append(res, l...)
-		res = append(res, lSidecars...)
-		missingSnapshots = append(missingSnapshots, m...)
-	}
-	return res, missingSnapshots, nil
 }

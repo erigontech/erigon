@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -313,6 +314,8 @@ type getPayloadStubModule struct {
 
 func (s *getPayloadStubModule) AddSendersRecovery(common.Hash, *exec.SendersRecovery) {}
 
+func (s *getPayloadStubModule) SenderCache() *types.SenderCache { return nil }
+
 func (s *getPayloadStubModule) GetAssembledBlock(ctx context.Context, payloadID uint64) (execmodule.AssembledBlockResult, error) {
 	return s.getAssembledBlockFunc(ctx, payloadID)
 }
@@ -321,11 +324,19 @@ func (s *getPayloadStubModule) InsertBlocks(_ context.Context, _ []*types.Block)
 	panic("not implemented")
 }
 
-func (s *getPayloadStubModule) ValidateChain(_ context.Context, _ common.Hash, _ uint64) (execmodule.ValidationResult, error) {
+func (s *getPayloadStubModule) InsertBlockWithCheck(context.Context, *types.Block, func() error) (execmodule.ExecutionStatus, error) {
 	panic("not implemented")
 }
 
-func (s *getPayloadStubModule) UpdateForkChoice(_ context.Context, _, _, _ common.Hash) (execmodule.ForkChoiceResult, error) {
+func (s *getPayloadStubModule) ValidateChain(_ context.Context, _ *types.Block) (execmodule.ValidationResult, error) {
+	panic("not implemented")
+}
+
+func (s *getPayloadStubModule) ScheduleBadBlockPurge(common.Hash, uint64) {
+	panic("not implemented")
+}
+
+func (s *getPayloadStubModule) UpdateForkChoice(_ context.Context, _, _, _ common.Hash, _ ...func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	panic("not implemented")
 }
 
@@ -334,6 +345,10 @@ func (s *getPayloadStubModule) GetForkChoice(_ context.Context) (execmodule.Fork
 }
 
 func (s *getPayloadStubModule) AssembleBlock(_ context.Context, _ *builder.Parameters) (execmodule.AssembleBlockResult, error) {
+	panic("not implemented")
+}
+
+func (s *getPayloadStubModule) ValidateChainAndView(context.Context, *types.Block, time.Duration, execmodule.BlockStateView) (execmodule.ValidationResult, func() error, error) {
 	panic("not implemented")
 }
 
@@ -346,6 +361,10 @@ func (s *getPayloadStubModule) CurrentHeader(_ context.Context) (*types.Header, 
 }
 
 func (s *getPayloadStubModule) GetHeader(_ context.Context, _ *common.Hash, _ *uint64) (*types.Header, error) {
+	panic("not implemented")
+}
+
+func (s *getPayloadStubModule) GetHeadersByRange(_ context.Context, _, _ uint64) ([]*types.Header, error) {
 	panic("not implemented")
 }
 

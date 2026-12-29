@@ -18,6 +18,7 @@ package commands
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -43,7 +44,6 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chainpkg "github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/execfinality"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
@@ -79,40 +79,17 @@ func TestCommitmentRebuildRunResetOnExecutedHexBinDatadir(t *testing.T) {
 	reset = true
 	statecfg.ExperimentalBinCommitment = false
 
-	cmd := &cobra.Command{Use: "rebuild", Run: cmdCommitmentRebuild.Run}
+	cmd := &cobra.Command{Use: "rebuild", RunE: cmdCommitmentRebuild.RunE}
 	utils.CobraFlags(cmd, debug.Flags, utils.MetricFlags, logging.Flags)
 	cmd.Flags().AddFlagSet(cmd.PersistentFlags())
 	cmd.SetContext(t.Context())
-	cmd.Run(cmd, nil)
+	require.NoError(t, cmd.RunE(cmd, nil))
 
 	require.Equal(t, uint64(0), readExecutionStageProgress(t, fixture.rawPath))
 	require.Equal(t, beforeFiles, snapshotTree(t, fixture.dirs.Snap))
 	root, state := reopenBinSource(t, fixture.dirs.DataDir, fixture.rawPath)
 	require.Equal(t, fixture.root, root)
 	require.Equal(t, fixture.state, state)
-}
-
-func TestCommitmentRebuildEnablesFilesGapSkipForV3(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	rawDB.Close()
-	previousDatadir, previousChaindata := datadirCli, chaindata
-	commitmentflags.Restore(t)
-	previousSkip := skipFilesDBGapCheck
-	t.Cleanup(func() {
-		datadirCli, chaindata = previousDatadir, previousChaindata
-		skipFilesDBGapCheck = previousSkip
-	})
-	datadirCli = dirs.DataDir
-	chaindata = dirs.Chaindata
-	statecfg.ExperimentalCommitmentV3 = true
-	skipFilesDBGapCheck = false
-
-	cmd := &cobra.Command{Use: "rebuild"}
-	cmd.SetContext(t.Context())
-	err := runCommitmentRebuild(cmd, nil, log.New(), cmd.Context())
-	require.Error(t, err)
-	require.True(t, skipFilesDBGapCheck)
 }
 
 func setExecutionProgress(t *testing.T, rawPath string, progress uint64) {
@@ -150,7 +127,6 @@ func newExecutedHexBinRebuildFixture(t *testing.T, hash string) executedHexBinRe
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = true
 	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.ExperimentalParallelCommitment = false
 	statecfg.BinCommitmentHash = hash
 	require.NoError(t, commitment.SetPBinHashSuite(hash))
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
@@ -200,60 +176,43 @@ func newExecutedHexBinRebuildFixture(t *testing.T, hash string) executedHexBinRe
 	for block := uint64(1); block <= 2; block++ {
 		require.NoError(t, rawdbv3.TxNums.Append(firstTx, block, block*stepSize))
 	}
-	sd, err := execctx.NewSharedDomains(t.Context(), firstTx, log.New(), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	updates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	touch := func(updates *commitment.Updates, key []byte) {
-		updates.TouchPlainKey(string(key), nil, func(*commitment.KeyUpdate, []byte) {})
-	}
-	for txNum := range frozenTxNum {
-		for accountIndex := range 3 {
-			address := make([]byte, length.Addr)
-			address[0] = 0x10
-			address[length.Addr-1] = byte(accountIndex + 1)
-			account := accounts.Account{
-				Nonce:    txNum + uint64(accountIndex) + 1,
-				Balance:  *uint256.NewInt(txNum*100 + uint64(accountIndex)),
-				CodeHash: accounts.EmptyCodeHash,
+	writeRange := func(tx kv.TemporalRwTx, start, end, block uint64) []byte {
+		t.Helper()
+		sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+		require.NoError(t, err)
+		defer sd.Close()
+		bin := sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
+		for n := start; n < end; n++ {
+			put := func(domain kv.Domain, key, value []byte) {
+				previous, _, err := sd.GetLatest(domain, tx, key)
+				require.NoError(t, err)
+				require.NoError(t, sd.DomainPut(domain, tx, key, value, n, previous))
+				bin.TouchKey(domain, string(key), value)
 			}
-			previous, _, err := sd.GetLatest(kv.AccountsDomain, firstTx, address)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.AccountsDomain, firstTx, address, accounts.SerialiseV3(&account), txNum, previous))
-			touch(updates, address)
-			slot := append(append([]byte{}, address...), make([]byte, length.Hash)...)
-			slot[len(slot)-1] = byte(txNum + uint64(accountIndex) + 1)
-			previous, _, err = sd.GetLatest(kv.StorageDomain, firstTx, slot)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.StorageDomain, firstTx, slot, []byte{1, byte(txNum + 1)}, txNum, previous))
-			touch(updates, slot)
+			for i := range uint64(3) {
+				address := common.Address{0x10, length.Addr - 1: byte(i + 1)}
+				account := accounts.Account{Nonce: n + i + 1, Balance: *uint256.NewInt(n*100 + i), CodeHash: accounts.EmptyCodeHash}
+				put(kv.AccountsDomain, address[:], accounts.SerialiseV3(&account))
+				slot := make([]byte, length.Addr+length.Hash)
+				copy(slot, address[:])
+				slot[len(slot)-1] = byte(n + i + 1)
+				put(kv.StorageDomain, slot, []byte{1, byte(n + 1)})
+			}
 		}
-	}
-	require.NoError(t, sd.Flush(t.Context(), firstTx))
-	hexCtx := sd.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	hexCtx.SetUpdates(updates)
-	_, err = hexCtx.ComputeCommitment(t.Context(), firstTx, true, 2, frozenTxNum-1, "fixture", nil)
-	require.NoError(t, err, "hex commitment")
-	binUpdates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	for txNum := range frozenTxNum {
-		for accountIndex := range 3 {
-			address := make([]byte, length.Addr)
-			address[0] = 0x10
-			address[length.Addr-1] = byte(accountIndex + 1)
-			touch(binUpdates, address)
-			slot := append(append([]byte{}, address...), make([]byte, length.Hash)...)
-			slot[len(slot)-1] = byte(txNum + uint64(accountIndex) + 1)
-			touch(binUpdates, slot)
+		var root []byte
+		if block > 0 {
+			_, err = sd.ComputeCommitment(t.Context(), tx, true, block, end-1, "fixture", nil)
+			require.NoError(t, err, "hex commitment")
+			root, err = bin.ComputeCommitment(t.Context(), tx, true, block, end-1, "fixture", nil)
+			require.NoError(t, err, "binary commitment")
 		}
+		require.NoError(t, sd.Flush(t.Context(), tx))
+		return bytes.Clone(root)
 	}
-	binCtx := sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
-	binCtx.SetUpdates(binUpdates)
-	_, err = binCtx.ComputeCommitment(t.Context(), firstTx, true, 2, frozenTxNum-1, "fixture", nil)
-	require.NoError(t, err)
-	require.NoError(t, sd.Flush(t.Context(), firstTx))
-	sd.Close()
+	writeRange(firstTx, 0, frozenTxNum, 2)
 	require.NoError(t, firstTx.Commit())
 	agg := rwDB.Agg().(*dbstate.Aggregator)
-	finality := execfinality.NewContext(^uint64(0), ^uint64(0), 0, false, rawdbv3.TxNums)
+	finality := uint64(math.MaxUint64)
 	require.NoError(t, agg.BuildFiles(rwDB, frozenTxNum, finality))
 
 	secondTx, err := rwDB.BeginTemporalRw(t.Context())
@@ -262,73 +221,12 @@ func newExecutedHexBinRebuildFixture(t *testing.T, hash string) executedHexBinRe
 	for block := uint64(3); block <= 4; block++ {
 		require.NoError(t, rawdbv3.TxNums.Append(secondTx, block, block*stepSize))
 	}
-	sd, err = execctx.NewSharedDomains(t.Context(), secondTx, log.New())
-	require.NoError(t, err)
-	secondUpdates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	secondBinUpdates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	for txNum := frozenTxNum; txNum < frozenTxNum+stepSize; txNum++ {
-		for accountIndex := range 3 {
-			address := make([]byte, length.Addr)
-			address[0] = 0x10
-			address[length.Addr-1] = byte(accountIndex + 1)
-			account := accounts.Account{
-				Nonce:    txNum + uint64(accountIndex) + 1,
-				Balance:  *uint256.NewInt(txNum*100 + uint64(accountIndex)),
-				CodeHash: accounts.EmptyCodeHash,
-			}
-			previous, _, err := sd.GetLatest(kv.AccountsDomain, secondTx, address)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.AccountsDomain, secondTx, address, accounts.SerialiseV3(&account), txNum, previous))
-			touch(secondUpdates, address)
-			touch(secondBinUpdates, address)
-			slot := append(append([]byte{}, address...), make([]byte, length.Hash)...)
-			slot[len(slot)-1] = byte(txNum + uint64(accountIndex) + 1)
-			previous, _, err = sd.GetLatest(kv.StorageDomain, secondTx, slot)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.StorageDomain, secondTx, slot, []byte{1, byte(txNum + 1)}, txNum, previous))
-			touch(secondUpdates, slot)
-			touch(secondBinUpdates, slot)
-		}
-	}
-	require.NoError(t, sd.Flush(t.Context(), secondTx))
-	hexCtx = sd.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	hexCtx.SetUpdates(secondUpdates)
-	_, err = hexCtx.ComputeCommitment(t.Context(), secondTx, true, 3, frozenTxNum+stepSize-1, "fixture", nil)
-	require.NoError(t, err, "hex commitment")
-	binCtx = sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
-	binCtx.SetUpdates(secondBinUpdates)
-	root, err := binCtx.ComputeCommitment(t.Context(), secondTx, true, 3, frozenTxNum+stepSize-1, "fixture", nil)
-	require.NoError(t, err)
-	require.NoError(t, sd.Flush(t.Context(), secondTx))
-	sd.Close()
+	root := writeRange(secondTx, frozenTxNum, frozenTxNum+stepSize, 3)
 	require.NoError(t, secondTx.Commit())
 	tailTx, err := rwDB.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tailTx.Rollback()
-	sd, err = execctx.NewSharedDomains(t.Context(), tailTx, log.New())
-	require.NoError(t, err)
-	for txNum := frozenTxNum + stepSize; txNum < totalTxNum; txNum++ {
-		for accountIndex := range 3 {
-			address := make([]byte, length.Addr)
-			address[0] = 0x10
-			address[length.Addr-1] = byte(accountIndex + 1)
-			account := accounts.Account{
-				Nonce:    txNum + uint64(accountIndex) + 1,
-				Balance:  *uint256.NewInt(txNum*100 + uint64(accountIndex)),
-				CodeHash: accounts.EmptyCodeHash,
-			}
-			previous, _, err := sd.GetLatest(kv.AccountsDomain, tailTx, address)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tailTx, address, accounts.SerialiseV3(&account), txNum, previous))
-			slot := append(append([]byte{}, address...), make([]byte, length.Hash)...)
-			slot[len(slot)-1] = byte(txNum + uint64(accountIndex) + 1)
-			previous, _, err = sd.GetLatest(kv.StorageDomain, tailTx, slot)
-			require.NoError(t, err)
-			require.NoError(t, sd.DomainPut(kv.StorageDomain, tailTx, slot, []byte{1, byte(txNum + 1)}, txNum, previous))
-		}
-	}
-	require.NoError(t, sd.Flush(t.Context(), tailTx))
-	sd.Close()
+	writeRange(tailTx, frozenTxNum+stepSize, totalTxNum, 0)
 	require.NoError(t, tailTx.Commit())
 	require.NoError(t, agg.BuildFiles(rwDB, totalTxNum, finality))
 	entries, err := os.ReadDir(dirs.SnapDomain)

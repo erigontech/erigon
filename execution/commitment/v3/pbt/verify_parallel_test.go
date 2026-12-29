@@ -185,3 +185,67 @@ func TestVerifyParallelMissingUpperRowKeepsTraversalOrder(t *testing.T) {
 	parallel := NewTrie(base.main).VerifyContext(t.Context(), 4, base.view)
 	require.EqualError(t, parallel, sequential.Error())
 }
+
+type pbinReviewDelayedRead struct {
+	commitment.PatriciaContext
+	ctx context.Context
+	key []byte
+}
+
+func (v *pbinReviewDelayedRead) Branch(key []byte) ([]byte, kv.Step, error) {
+	if bytes.Equal(key, v.key) {
+		select {
+		case <-v.ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return v.PatriciaContext.Branch(key)
+}
+
+func TestPBinReviewVerifyErrorOrder(t *testing.T) {
+	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
+	probe := NewTrie(&trieTestContext{records: corpus.snapshot}).newVerifier()
+	root, err := probe.loadRoot()
+	require.NoError(t, err)
+	var paths []eip8297.Bitpath
+	require.NoError(t, probe.collectChainPaths(root.row, &paths, make(map[string]struct{})))
+	require.Greater(t, len(paths), 1)
+	first, err := rowKeyForPath(&paths[0])
+	require.NoError(t, err)
+	last, err := rowKeyForPath(&paths[len(paths)-1])
+	require.NoError(t, err)
+	records := maps.Clone(corpus.snapshot)
+	delete(records, string(first))
+	delete(records, string(last))
+	sequential := NewTrie(&trieTestContext{records: records}).Verify()
+	require.ErrorContains(t, sequential, "is missing")
+	base := newParallelRoundBase(records)
+	parallel := NewTrie(base.main).VerifyContext(t.Context(), 4, func(ctx context.Context) (commitment.PatriciaContext, func()) {
+		view, cleanup := base.view(ctx)
+		return &pbinReviewDelayedRead{PatriciaContext: view, ctx: ctx, key: first}, cleanup
+	})
+	require.EqualError(t, parallel, sequential.Error(), "parallel verify must report the first corruption in sequential traversal order")
+}
+
+func TestPBinReviewUpperAndPartitionError(t *testing.T) {
+	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
+	records := maps.Clone(corpus.snapshot)
+	rootKey := GlobalRootKey()
+	root, err := DecodeRecord(rootKey, records[string(rootKey)])
+	require.NoError(t, err)
+	for i := range root.Cells {
+		if root.Cells[i].Kind == BranchCell {
+			root.Cells[i].Left[0] ^= 1
+			break
+		}
+	}
+	records[string(rootKey)], err = EncodeRecord(rootKey, &root)
+	require.NoError(t, err)
+	rows := verifyParallelRows(t, records)
+	delete(records, rows[len(rows)-1])
+	seq := NewTrie(&trieTestContext{records: records}).Verify()
+	base := newParallelRoundBase(records)
+	par := NewTrie(base.main).VerifyContext(t.Context(), 4, base.view)
+	require.Error(t, seq)
+	require.EqualError(t, par, seq.Error(), "upper and partition corruption must preserve sequential error priority")
+}

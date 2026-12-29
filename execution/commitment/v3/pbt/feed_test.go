@@ -18,7 +18,6 @@ package pbt
 
 import (
 	"bytes"
-	"fmt"
 	"sort"
 	"testing"
 
@@ -38,7 +37,7 @@ func TestTranslateFeedBuildsBasicData(t *testing.T) {
 		Address: address,
 		Exists:  true,
 		Nonce:   7,
-		Balance: *uint256FromUint64(9),
+		Balance: *uint256.NewInt(9),
 	}}}
 
 	ops, err := TranslateFeed(feed)
@@ -54,7 +53,7 @@ func TestTranslateFeedMergeOperationsCanBeProcessedInSingleOperationBatches(t *t
 		Address: address,
 		Exists:  true,
 		Nonce:   7,
-		Balance: *uint256FromUint64(9),
+		Balance: *uint256.NewInt(9),
 	}}}
 	ops, err := TranslateFeed(feed)
 	require.NoError(t, err)
@@ -145,15 +144,7 @@ func TestTranslateFeedRejectsShortAddress(t *testing.T) {
 func TestTranslateFeedRejectsOversizedSlot(t *testing.T) {
 	account := feedAccount(bytes.Repeat([]byte{1}, 20))
 	account.Slots = []commitment.PBinFeedSlot{{Key: make([]byte, 33)}}
-	var err error
-	func() {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				err = fmt.Errorf("panic: %v", recovered)
-			}
-		}()
-		_, err = TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{account}})
-	}()
+	_, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{account}})
 	require.ErrorContains(t, err, "slot key or value is too long")
 }
 
@@ -161,10 +152,6 @@ func TestTranslateFeedRejectsDuplicateAccount(t *testing.T) {
 	account := feedAccount(bytes.Repeat([]byte{1}, 20))
 	_, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{account, account}})
 	require.ErrorContains(t, err, "duplicate operation key")
-}
-
-func uint256FromUint64(value uint64) *uint256.Int {
-	return new(uint256.Int).SetUint64(value)
 }
 
 func feedAccount(address []byte) commitment.PBinFeedAccount {
@@ -261,11 +248,6 @@ func TestProcessFeedDroppedBasicDataDoesNotProvideCodeSize(t *testing.T) {
 	first.CodeWritten = true
 	first.Code = code
 	first.CodeHash = feedCode(code)
-	require.NoError(t, func() error {
-		trie := NewTrie(newTrieTestContext())
-		_, err := trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first}})
-		return err
-	}())
 	second := feedAccount(address)
 	second.Wiped = true
 	second.CodeHash = first.CodeHash

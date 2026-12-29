@@ -19,7 +19,6 @@ package jsonrpc
 import (
 	"encoding/binary"
 	"encoding/json"
-	"math/big"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,22 +27,15 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
-	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
-	"github.com/erigontech/erigon/execution/state/genesiswrite"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/rpc"
 )
@@ -58,69 +50,12 @@ func configurePBTWitnessGlobals(t *testing.T, commitmentV3, dual bool) {
 	dbg.AssertEnabled = true
 	statecfg.ExperimentalBinCommitment = dual
 	statecfg.ExperimentalHexBinCommitment = dual
-	statecfg.ExperimentalParallelCommitment = false
-	statecfg.ExperimentalCommitmentV3 = commitmentV3
-	if commitmentV3 {
-		statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	}
+	t.Cleanup(statecfg.SetCommitmentV3(commitmentV3))
 	statecfg.EnableHistoricalCommitment()
 	if dual {
 		statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 		require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	}
-}
-
-func newPBTWitnessModule(t *testing.T, dual bool) *execmoduletester.ExecModuleTester {
-	t.Helper()
-	key, err := crypto.HexToECDSA("b71c71a67e1177ad4e901695e1b4b9ee17ae16c6668d313eac2f96dbcda3f291")
-	require.NoError(t, err)
-	key1, err := crypto.HexToECDSA("49a7b37aa6f6645917e7b807e9d1c00d4fa71f18343b0d4122a4d2df64dd6fee")
-	require.NoError(t, err)
-	key2, err := crypto.HexToECDSA("8a1f9a8f95be41cd7ccb6168179afb4504aefe388d1e14474d32c45c72ce7b7a")
-	require.NoError(t, err)
-	genesis := &types.Genesis{
-		Config: chain.TestChainBerlinConfig,
-		Alloc: types.GenesisAlloc{
-			crypto.PubkeyToAddress(key.PublicKey):  {Balance: big.NewInt(9000000000000000000)},
-			crypto.PubkeyToAddress(key1.PublicKey): {Balance: big.NewInt(200000000000000000)},
-			crypto.PubkeyToAddress(key2.PublicKey): {Balance: big.NewInt(300000000000000000)},
-		},
-		GasLimit: 10000000,
-	}
-	options := []execmoduletester.Option{
-		execmoduletester.WithGenesisSpec(genesis),
-		execmoduletester.WithKey(key),
-	}
-	if dual {
-		options = append(options, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain))
-	}
-	m := execmoduletester.New(t, options...)
-	_, testChain := rpcdaemontest.CreateTestExecModuleNoInsert(t)
-	if dual {
-		seedPBTWitnessGenesis(t, m, genesis)
-	}
-	require.NoError(t, m.InsertChain(testChain))
-
-	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
-	}))
-	return m
-}
-
-func seedPBTWitnessGenesis(t *testing.T, m *execmoduletester.ExecModuleTester, genesis *types.Genesis) {
-	t.Helper()
-	tx, err := m.DB.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	_, state, err := genesiswrite.ComputeGenesisCommitment(t.Context(), genesis, tx, domains, m.Genesis.Header())
-	require.NoError(t, err)
-	state.Close()
-	require.NoError(t, domains.Commit(t.Context(), tx))
-	domains.Close()
-	require.NoError(t, tx.Commit())
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
 }
 
 func TestPBTPreForkProofParity(t *testing.T) {

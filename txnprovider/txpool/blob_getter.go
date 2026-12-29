@@ -19,5 +19,7 @@ package txpool
 import "github.com/erigontech/erigon/common"
 
 type BlobGetter interface {
+	// GetBlobs may share the pool's verified blob bytes, proofs, and cells
+	// with callers. Treat all three as read-only.
 	GetBlobs(blobHashes []common.Hash) []PoolBlobBundle
 }

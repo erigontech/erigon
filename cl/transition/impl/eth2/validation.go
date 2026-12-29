@@ -25,9 +25,31 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 )
+
+// ErrInvalidBlockSignature reports a bad proposer signature. The block root does not cover the
+// signature, so this error does not prove that the block itself is invalid.
+var ErrInvalidBlockSignature = errors.New("invalid block signature")
+
+// ErrInvalidEnvelopeSignature reports an envelope signature that is malformed or does not verify.
+// Peers are banned for it. A wrong signing root or domain for a new fork would ban honest peers;
+// spec tests pin both, unlike the payload hash derivation, whose mismatch is not banned.
+var ErrInvalidEnvelopeSignature = errors.New("invalid envelope signature")
+
+// EnvelopeSignatureFault returns ErrInvalidEnvelopeSignature when the result of bls.Verify
+// proves the signature bad. Public key and other local failures return nil.
+func EnvelopeSignatureFault(valid bool, err error) error {
+	switch {
+	case errors.Is(err, bls.ErrDeserializeSignature), errors.Is(err, bls.ErrNotGroupSignature):
+		return fmt.Errorf("%w: %w", ErrInvalidEnvelopeSignature, err)
+	case err == nil && !valid:
+		return ErrInvalidEnvelopeSignature
+	}
+	return nil
+}
 
 func (imp *impl) VerifyTransition(s abstract.BeaconState, currentBlock *cltypes.BeaconBlock) error {
 	if !imp.FullValidation {
@@ -48,11 +70,14 @@ func (imp *impl) VerifyBlockSignature(s abstract.BeaconState, block *cltypes.Sig
 		return nil
 	}
 	valid, err := VerifyBlockSignature(s, block)
+	if errors.Is(err, raw.ErrInvalidValidatorIndex) {
+		return fmt.Errorf("invalid proposer index: %w", err)
+	}
 	if err != nil {
-		return fmt.Errorf("error validating block signature: %w", err)
+		return fmt.Errorf("%w: %w", ErrInvalidBlockSignature, err)
 	}
 	if !valid {
-		return errors.New("block not valid")
+		return ErrInvalidBlockSignature
 	}
 	return nil
 }

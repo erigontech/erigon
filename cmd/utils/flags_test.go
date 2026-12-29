@@ -22,23 +22,60 @@ package utils
 
 import (
 	"context"
+	"flag"
+	"fmt"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/common/log/v3"
+
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/snapcfg"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash/ethashcfg"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/p2p"
 )
+
+func datadirWith(t *testing.T, files ...string) datadir.Dirs {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	for _, file := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, file), nil, 0o644))
+	}
+	return dirs
+}
+
+func datadirWithState(t *testing.T, key []byte) datadir.Dirs {
+	t.Helper()
+	dirs := datadir.New(t.TempDir())
+	db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).MustOpen()
+	defer db.Close()
+	require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
+		return tx.Put(kv.TblCommitmentVals, append([]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe}, key...), []byte{1})
+	}))
+	return dirs
+}
 
 func Test_SplitTagsFlag(t *testing.T) {
 	tests := []struct {
@@ -319,8 +356,14 @@ func TestExecPerfFlags_OverrideDbg(t *testing.T) {
 	t.Run("no-merge and no-prune set to true", func(t *testing.T) {
 		dbg.SetNoMerge(false)
 		dbg.SetNoPrune(false)
-		run("--exec.no-merge=true", "--exec.no-prune=true")
+		run("--exec.no-merge=true", "--debug.exec.no-prune=true")
 		require.True(t, dbg.NoMerge())
+		require.True(t, dbg.NoPrune())
+	})
+
+	t.Run("deprecated exec.no-prune alias still sets NoPrune", func(t *testing.T) {
+		dbg.SetNoPrune(false)
+		run("--exec.no-prune=true")
 		require.True(t, dbg.NoPrune())
 	})
 
@@ -351,6 +394,26 @@ func TestNewP2PConfig_DiscoveryDefaults(t *testing.T) {
 	})
 }
 
+func TestNewP2PConfig_NetRestrictList(t *testing.T) {
+	newCfg := func(netRestrict string) (*p2p.Config, error) {
+		return NewP2PConfig(false, datadir.New(t.TempDir()), netRestrict, "none", 100, 1000, "test", nil, nil, 30303, direct.ETH68, false)
+	}
+
+	t.Run("comma separated list", func(t *testing.T) {
+		cfg, err := newCfg("10.0.0.0/8, 192.168.0.0/16")
+		require.NoError(t, err)
+		require.NotNil(t, cfg.NetRestrict)
+		require.True(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("10.1.2.3")))
+		require.True(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("192.168.1.1")))
+		require.False(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("172.16.0.1")))
+	})
+
+	t.Run("invalid mask", func(t *testing.T) {
+		_, err := newCfg("10.0.0.1")
+		require.Error(t, err)
+	})
+}
+
 // The spec states column retention in epochs, so its slot count depends on SLOTS_PER_EPOCH.
 // Zero is the pruner's signal to derive the window from the active chain config, so an unset
 // flag must stay zero rather than pin one chain's slot count.
@@ -371,6 +434,26 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 
 	require.Zero(t, parse(), "unset must defer to the chain config, not pin mainnet's slot count")
 	require.Equal(t, uint64(12345), parse("--caplin.columns-keep-slots=12345"), "a user-set window must reach the config")
+}
+
+func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
+	parse := func(args ...string) ethconfig.Config {
+		blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
+		cfg := ethconfig.Config{}
+		app := &cli.Command{
+			Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
+			Action: func(_ context.Context, cmd *cli.Command) error {
+				setCaplin(cmd, &cfg)
+				return nil
+			},
+		}
+		require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
+		return cfg
+	}
+
+	cfg := parse("--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
+	require.True(t, cfg.CaplinConfig.SnapshotGenerationEnabled)
+	require.Equal(t, uint64(12345), cfg.CaplinConfig.Retention.Sidecars.Slot)
 }
 
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {
@@ -423,34 +506,349 @@ func TestCommitmentPlainValuesFromCtx(t *testing.T) {
 	require.False(t, *gotFalse)
 }
 
-func TestSetParallelCommitment(t *testing.T) {
-	orig := statecfg.ExperimentalParallelCommitment
-	t.Cleanup(func() { statecfg.ExperimentalParallelCommitment = orig })
-
-	require.True(t, statecfg.DefaultParallelCommitment, "parallel commitment must be on by default")
-	require.Equal(t, statecfg.DefaultParallelCommitment, ExperimentalParallelCommitmentFlag.Value,
-		"advertised flag default drifted from the effective default")
-
-	run := func(seed bool, args ...string) bool {
-		statecfg.ExperimentalParallelCommitment = seed
-		flag := ExperimentalParallelCommitmentFlag
+func TestSetEthConfigUsesTheChainSidecarWindow(t *testing.T) {
+	if args := flag.Args(); len(args) > 0 && args[0] == "erigon" {
+		log.Root().SetHandler(log.StreamHandler(os.Stderr, log.LogfmtFormat()))
 		app := &cli.Command{
-			Flags: []cli.Flag{&flag},
-			Action: func(_ context.Context, cmd *cli.Command) error {
-				setParallelCommitment(cmd)
+			Flags: []cli.Flag{
+				&ChainFlag, &OverrideGenesisFlag, &DevValidatorSeedFlag, &DevSlotTimeFlag,
+				&CaplinPruneSidecarsFlag, &CaplinImmediateBlobBackfillFlag, &DownloaderAddrFlag, &DataDirFlag,
+			},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				cfg := ethconfig.Defaults
+				node := nodecfg.Config{Dirs: datadir.New(cmd.String(DataDirFlag.Name))}
+				SetEthConfig(ctx, cmd, &node, &cfg, log.Root())
+				fmt.Println("distance", cfg.CaplinConfig.Retention.Sidecars.Distance)
 				return nil
 			},
 		}
-		require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
-		return statecfg.ExperimentalParallelCommitment
+		require.NoError(t, app.Run(t.Context(), args))
+		return
 	}
 
-	for _, seed := range []bool{true, false} {
-		require.Equal(t, seed, run(seed), "unset flag must leave COMMITMENT_PARALLEL in charge")
-		require.False(t, run(seed, "--"+ExperimentalParallelCommitmentFlag.Name+"=false"),
-			"explicit =false must select the sequential trie")
-		require.True(t, run(seed, "--"+ExperimentalParallelCommitmentFlag.Name+"=true"))
+	genesis := writeGenesis(t, `{"config":{"chainId":100},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`)
+	for _, tc := range []struct {
+		chain, option, want string
+	}{
+		{"--chain=dev", "--caplin.prune.sidecars=32768", "distance 32768"},
+		{"--chain=dev", "--caplin.prune.sidecars=32767", "Fatal: --caplin.prune.sidecars=32767 is below the sidecar window of this chain: the minimum is 32768"},
+		{"--chain=dev", "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=32768"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262144", "distance 262144"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262143", "Fatal: --caplin.prune.sidecars=262143 is below the sidecar window of this chain: the minimum is 262144"},
+		{"--override.genesis=" + genesis, "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=262144"},
+	} {
+		t.Run(tc.chain+" "+tc.option, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetEthConfigUsesTheChainSidecarWindow$",
+				"--", "erigon", "--datadir="+t.TempDir(), "--downloader.api.addr=localhost:9090", tc.chain, tc.option)
+			output, err := cmd.CombinedOutput()
+			if strings.HasPrefix(tc.want, "Fatal:") {
+				require.Error(t, err, string(output))
+			} else {
+				require.NoError(t, err, string(output))
+			}
+			require.Contains(t, string(output), tc.want)
+		})
 	}
+}
+
+func TestSetEthConfigWiresCommitmentV3Flag(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	prefetch, mmapPrefetch, asyncIO, asyncIOMultiPage := dbg.BALBatchPrefetch, mmap.BatchPrefetch, dbg.FilesBlockingAsyncIO, dbg.FilesBlockingAsyncIOMultiPage
+	t.Cleanup(func() {
+		dbg.BALBatchPrefetch, mmap.BatchPrefetch, dbg.FilesBlockingAsyncIO, dbg.FilesBlockingAsyncIOMultiPage = prefetch, mmapPrefetch, asyncIO, asyncIOMultiPage
+	})
+	commitmentV3Flag := ExperimentalCommitmentV3Flag
+	downloaderAddrFlag := DownloaderAddrFlag
+	chainFlag := ChainFlag
+	var cfg ethconfig.Config
+	nodeConfig := nodecfg.Config{}
+	app := &cli.Command{
+		Flags: []cli.Flag{&commitmentV3Flag, &downloaderAddrFlag, &chainFlag},
+		Action: func(ctx context.Context, cmd *cli.Command) error {
+			SetEthConfig(ctx, cmd, &nodeConfig, &cfg, log.Root())
+			return nil
+		},
+	}
+
+	require.NoError(t, app.Run(context.Background(), []string{"test", "--experimental.commitment-v3", "--downloader.api.addr=localhost:9090"}))
+	require.True(t, statecfg.ExperimentalCommitmentV3, "SetEthConfig must enable commitment v3")
+	require.True(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records, "SetEthConfig must enable v3 commitment records")
+}
+
+func TestSetEthConfigLegacyDatadirWarningsRespectSnapshotDownloads(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	for _, tc := range []struct {
+		name        string
+		args        []string
+		downloadsOn bool
+	}{
+		{name: "downloads enabled", downloadsOn: true},
+		{name: "no downloader", args: []string{"--no-downloader"}},
+		{name: "state snapshot download disabled", args: []string{"--snap.skip-state-snapshot-download"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(filepath.Join(t.TempDir(), "legacy datadir"))
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+
+			commitmentV3Flag := ExperimentalCommitmentV3Flag
+			chainFlag := ChainFlag
+			noDownloaderFlag := NoDownloaderFlag
+			skipStateSnapshotDownloadFlag := SnapSkipStateSnapshotDownloadFlag
+			var cfg ethconfig.Config
+			nodeConfig := nodecfg.Config{Dirs: dirs}
+			var logs strings.Builder
+			logger := log.New()
+			logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
+			app := &cli.Command{
+				Flags: []cli.Flag{&commitmentV3Flag, &chainFlag, &noDownloaderFlag, &skipStateSnapshotDownloadFlag},
+				Action: func(ctx context.Context, cmd *cli.Command) error {
+					SetEthConfig(ctx, cmd, &nodeConfig, &cfg, logger)
+					return nil
+				},
+			}
+
+			statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
+			require.NoError(t, app.Run(context.Background(), append([]string{"test", "--chain=sepolia"}, tc.args...)))
+			require.False(t, statecfg.ExperimentalCommitmentV3)
+			require.Contains(t, logs.String(), "--"+ExperimentalCommitmentV3Flag.Name+"=false")
+			if tc.downloadsOn {
+				require.Contains(t, logs.String(), "seg reset")
+			} else {
+				require.NotContains(t, logs.String(), "seg reset")
+			}
+		})
+	}
+}
+
+func runSetCommitmentV3(t *testing.T, dirs datadir.Dirs, chain string, logger log.Logger, args ...string) bool {
+	t.Helper()
+	flag, bin := ExperimentalCommitmentV3Flag, ExperimentalBinCommitmentFlag
+	chainTomlURL := SnapChainTomlURLFlag
+	p2pManifest := SnapP2PManifestFlag
+	app := &cli.Command{
+		Flags: []cli.Flag{&flag, &bin, &chainTomlURL, &p2pManifest},
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			snCfg := ethconfig.BlocksFreezing{ChainTomlURL: cmd.String(SnapChainTomlURLFlag.Name), P2PManifest: cmd.Bool(SnapP2PManifestFlag.Name)}
+			setCommitmentV3(cmd, dirs, chain, logger, snCfg)
+			return nil
+		},
+	}
+	require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
+	require.Equal(t, statecfg.ExperimentalCommitmentV3, statecfg.Schema.CommitmentDomain.CommitmentV3Records, "the variant must switch the commitment schema too")
+	return statecfg.ExperimentalCommitmentV3
+}
+
+func TestSetCommitmentV3Flag(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	run := func(args ...string) bool {
+		return runSetCommitmentV3(t, datadir.New(t.TempDir()), "mainnet", log.Root(), args...)
+	}
+
+	require.False(t, run(), "unset flag must leave COMMITMENT_V3 in charge")
+	require.False(t, run("--"+ExperimentalCommitmentV3Flag.Name+"=false"))
+	require.True(t, run("--"+ExperimentalCommitmentV3Flag.Name))
+}
+
+func TestSetCommitmentV3FollowsDatadir(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	legacyDirs, v3Dirs := datadirWith(t, "v2.0-commitment.0-1.kv"), datadirWith(t, "v3.0-commitment.0-1.kv")
+	run := func(dirs datadir.Dirs, args ...string) bool {
+		statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
+		return runSetCommitmentV3(t, dirs, "mainnet", log.Root(), args...)
+	}
+
+	require.Equal(t, statecfg.DefaultCommitmentV3, run(datadir.New(t.TempDir())), "a fresh datadir must take the default")
+	require.False(t, run(legacyDirs), "a datadir with legacy commitment files must use the legacy trie")
+	require.True(t, run(v3Dirs), "a datadir with v3 commitment files must use the v3 trie")
+	require.True(t, run(legacyDirs, "--"+ExperimentalCommitmentV3Flag.Name), "an explicit v3 choice must not be switched by the datadir")
+	require.False(t, run(v3Dirs, "--"+ExperimentalCommitmentV3Flag.Name+"=false"), "an explicit legacy choice must not be switched by the datadir")
+
+	t.Setenv("ERIGON_COMMITMENT_V3", "true")
+	statecfg.SetCommitmentV3(true)
+	require.True(t, runSetCommitmentV3(t, legacyDirs, "mainnet", log.Root()), "ERIGON_COMMITMENT_V3 must not be switched by the datadir")
+	t.Setenv("ERIGON_COMMITMENT_V3", "false")
+	statecfg.SetCommitmentV3(false)
+	require.False(t, runSetCommitmentV3(t, v3Dirs, "mainnet", log.Root()), "ERIGON_COMMITMENT_V3=false must not be switched by the datadir")
+}
+
+func TestSetCommitmentV3PBTWithoutFiles(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	for _, variant := range []string{dbstate.TrieVariantBin, dbstate.TrieVariantHexBin} {
+		t.Run(variant, func(t *testing.T) {
+			want := variant == dbstate.TrieVariantHexBin
+			t.Cleanup(statecfg.SetCommitmentV3(!want))
+			key := commitment.KeyCommitmentState
+			if want {
+				key = commitment.KeyCommitmentV3State
+			}
+			dirs := datadirWithState(t, key)
+			require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{TrieVariant: &variant}))
+			t.Run("default", func(t *testing.T) {
+				v3, found, _, err := SetCommitmentV3FromFiles(dirs)
+				require.NoError(t, err)
+				require.False(t, found)
+				require.Equal(t, want, v3)
+				require.Equal(t, want, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
+				db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).MustOpen()
+				defer db.Close()
+				require.NoError(t, dbstate.CheckChaindataTrie(t.Context(), db, dirs))
+			})
+			t.Setenv("COMMITMENT_V3", fmt.Sprint(!want))
+			_, _, _, err := SetCommitmentV3FromFiles(dirs)
+			require.ErrorContains(t, err, "trie_variant")
+			t.Setenv("COMMITMENT_V3", fmt.Sprint(want))
+			v3, _, name, err := SetCommitmentV3FromFiles(dirs)
+			require.NoError(t, err)
+			require.Equal(t, want, v3)
+			require.Equal(t, "COMMITMENT_V3", name)
+		})
+	}
+}
+
+func TestSetCommitmentV3PBTFlag(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	if variant := os.Getenv("ERIGON_TEST_PBT_VARIANT"); variant != "" {
+		dirs := datadirWith(t)
+		args := []string{"--" + ExperimentalBinCommitmentFlag.Name}
+		if variant != "fresh" {
+			require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{TrieVariant: &variant}))
+			args = nil
+		}
+		args = append(args, fmt.Sprintf("--%s=%t", ExperimentalCommitmentV3Flag.Name, variant != dbstate.TrieVariantHexBin))
+		runSetCommitmentV3(t, dirs, "mainnet", log.Root(), args...)
+		return
+	}
+	t.Run("default", func(t *testing.T) {
+		require.False(t, runSetCommitmentV3(t, datadirWith(t), "mainnet", log.Root(), "--"+ExperimentalBinCommitmentFlag.Name))
+	})
+	for _, variant := range []string{"fresh", dbstate.TrieVariantBin, dbstate.TrieVariantHexBin} {
+		t.Run(variant, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetCommitmentV3PBTFlag$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_PBT_VARIANT="+variant)
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), "trie_variant")
+		})
+	}
+}
+
+func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3))
+	legacyDirs := datadirWith(t, "v2.0-commitment.0-1.kv")
+	run := func(dirs datadir.Dirs, chain string, args ...string) (bool, string) {
+		statecfg.SetCommitmentV3(statecfg.DefaultCommitmentV3)
+		var logs strings.Builder
+		logger := log.New()
+		logger.SetHandler(log.StreamHandler(&logs, log.TerminalFormatNoColor()))
+		v3 := runSetCommitmentV3(t, dirs, chain, logger, args...)
+		return v3, logs.String()
+	}
+	const warning = "keeps the legacy commitment trie"
+
+	v3, logs := run(legacyDirs, "sepolia")
+	require.False(t, v3)
+	require.Contains(t, logs, warning)
+	quoteDatadir := func(path string) string {
+		if runtime.GOOS == "windows" {
+			return `"` + path + `"`
+		}
+		return "'" + strings.ReplaceAll(path, "'", "'\\''") + "'"
+	}
+	command := "erigon seg reset --datadir=" + quoteDatadir(legacyDirs.DataDir) + " --chain=sepolia"
+	require.Contains(t, logs, "[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: "+command)
+
+	oddPathDirs := datadir.New(filepath.Join(t.TempDir(), "legacy $ ' datadir"))
+	require.NoError(t, os.WriteFile(filepath.Join(oddPathDirs.SnapDomain, "v2.0-commitment.0-1.kv"), nil, 0o644))
+	_, logs = run(oddPathDirs, "sepolia")
+	command = "erigon seg reset --datadir=" + quoteDatadir(oddPathDirs.DataDir) + " --chain=sepolia"
+	require.Contains(t, logs, command)
+
+	v3, logs = run(legacyDirs, "dev")
+	require.False(t, v3)
+	require.Contains(t, logs, "--"+ExperimentalCommitmentV3Flag.Name+"=false")
+	require.NotContains(t, logs, "seg reset", "a chain without published snapshots has no seg reset path")
+
+	_, logs = run(legacyDirs, "sepolia", "--"+ExperimentalCommitmentV3Flag.Name+"=false")
+	require.NotContains(t, logs, warning, "an explicit legacy choice must not warn")
+
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+	}{
+		{name: "remote preverified", env: snapcfg.RemotePreverifiedEnvKey},
+		{name: "chain toml url", args: []string{"--" + SnapChainTomlURLFlag.Name + "=https://example.com/chain.toml"}},
+		{name: "p2p manifest", args: []string{"--" + SnapP2PManifestFlag.Name}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env != "" {
+				t.Setenv(tc.env, "override")
+			}
+			_, logs := run(legacyDirs, "sepolia", tc.args...)
+			require.NotContains(t, logs, "seg reset")
+			require.Contains(t, logs, "snapshot list override must be removed")
+		})
+	}
+
+	for _, dirs := range []datadir.Dirs{datadirWith(t), datadirWith(t, "v3.0-commitment.0-1.kv"), datadirWithState(t, commitment.KeyCommitmentState)} {
+		v3, logs = run(dirs, "sepolia")
+		require.True(t, v3, "a datadir without legacy commitment files must use commitment v3")
+		require.NotContains(t, logs, warning, dirs.DataDir)
+	}
+}
+
+func TestSetCommitmentV3RejectsInvalidEnv(t *testing.T) {
+	if os.Getenv("ERIGON_INVALID_COMMITMENT_TEST") == "1" {
+		dirs := datadirWith(t, "v2.0-commitment.0-1.kv")
+		if os.Getenv("ERIGON_INVALID_COMMITMENT_FLAG") == "1" {
+			runSetCommitmentV3(t, dirs, "mainnet", log.Root(), "--"+ExperimentalCommitmentV3Flag.Name+"=false")
+		} else {
+			runSetCommitmentV3(t, dirs, "mainnet", log.Root())
+		}
+		return
+	}
+
+	for _, withFlag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("with flag=%t", withFlag), func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetCommitmentV3RejectsInvalidEnv$")
+			cmd.Env = append(os.Environ(), "ERIGON_INVALID_COMMITMENT_TEST=1", "ERIGON_COMMITMENT_V3=0")
+			if withFlag {
+				cmd.Env = append(cmd.Env, "ERIGON_INVALID_COMMITMENT_FLAG=1")
+			}
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), "ERIGON_COMMITMENT_V3=\"0\" is invalid; accepted values are true or false")
+		})
+	}
+}
+
+func TestSetCommitmentV3RejectsFlagEnvConflict(t *testing.T) {
+	if flag := os.Getenv("ERIGON_COMMITMENT_CONFLICT_FLAG"); flag != "" {
+		runSetCommitmentV3(t, datadirWith(t), "mainnet", log.Root(), "--"+ExperimentalCommitmentV3Flag.Name+"="+flag)
+		return
+	}
+
+	for _, flag := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flag=%t", flag), func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetCommitmentV3RejectsFlagEnvConflict$")
+			cmd.Env = append(os.Environ(), fmt.Sprintf("ERIGON_COMMITMENT_CONFLICT_FLAG=%t", flag), fmt.Sprintf("ERIGON_COMMITMENT_V3=%t", !flag))
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), fmt.Sprintf("--%s=%t conflicts with ERIGON_COMMITMENT_V3=%t", ExperimentalCommitmentV3Flag.Name, flag, !flag))
+		})
+	}
+}
+
+func TestCheckCommitmentV3EnvNamesTheVariableRead(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "0")
+	require.ErrorContains(t, CheckCommitmentV3Env(), `COMMITMENT_V3="0" is invalid`)
+	require.NotContains(t, CheckCommitmentV3Env().Error(), "ERIGON_COMMITMENT_V3")
 }
 
 func TestDisableBoolFlags_ExplicitFalse(t *testing.T) {
@@ -487,22 +885,69 @@ func TestDisableBoolFlags_ExplicitFalse(t *testing.T) {
 	require.Equal(t, ethashcfg.ModeFake, ethCfg.Ethash.PowMode)
 }
 
-func TestNewP2PConfig_NetRestrictList(t *testing.T) {
-	newCfg := func(netRestrict string) (*p2p.Config, error) {
-		return NewP2PConfig(false, datadir.New(t.TempDir()), netRestrict, "none", 100, 1000, "test", nil, nil, 30303, direct.ETH68, false)
+func TestBALBatchPrefetchOffWithoutIOUring(t *testing.T) {
+	prevDbg, prevMmap := dbg.BALBatchPrefetch, mmap.BatchPrefetch
+	t.Cleanup(func() { dbg.BALBatchPrefetch, mmap.BatchPrefetch = prevDbg, prevMmap })
+
+	dbg.BALBatchPrefetch, mmap.BatchPrefetch = true, true
+	disableBALBatchPrefetchWithoutIOUring(true)
+	require.True(t, dbg.BALBatchPrefetch && mmap.BatchPrefetch, "io_uring present: the prefetch stays on")
+
+	disableBALBatchPrefetchWithoutIOUring(false)
+	require.False(t, dbg.BALBatchPrefetch || mmap.BatchPrefetch, "no io_uring, on any platform: both flags go off")
+}
+
+// COMMITMENT_PARALLEL=false was the documented way back to the sequential trie, so setting it now warns too.
+func TestWarnParallelCommitmentDeprecatedOnEnv(t *testing.T) {
+	t.Setenv("COMMITMENT_PARALLEL", "false")
+	var out strings.Builder
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&out, log.LogfmtFormat()))
+	warnParallelCommitmentDeprecated(&cli.Command{}, logger)
+	require.Contains(t, out.String(), "COMMITMENT_PARALLEL")
+}
+
+func TestSetDataDirDbPageSize(t *testing.T) {
+	run := func(t *testing.T, value string) (nodecfg.Config, error) {
+		t.Helper()
+		datadirFlag := DataDirFlag
+		pageSizeFlag := DbPageSizeFlag
+		sizeLimitFlag := DbSizeLimitFlag
+		var cfg nodecfg.Config
+		app := &cli.Command{
+			Flags: []cli.Flag{&datadirFlag, &pageSizeFlag, &sizeLimitFlag},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				return setDataDir(cmd, &cfg)
+			},
+		}
+		err := app.Run(context.Background(), []string{"test", "--datadir=" + t.TempDir(), "--db.pagesize=" + value})
+		return cfg, err
 	}
 
-	t.Run("comma separated list", func(t *testing.T) {
-		cfg, err := newCfg("10.0.0.0/8, 192.168.0.0/16")
-		require.NoError(t, err)
-		require.NotNil(t, cfg.NetRestrict)
-		require.True(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("10.1.2.3")))
-		require.True(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("192.168.1.1")))
-		require.False(t, cfg.NetRestrict.ContainsAddr(netip.MustParseAddr("172.16.0.1")))
-	})
-
-	t.Run("invalid mask", func(t *testing.T) {
-		_, err := newCfg("10.0.0.1")
-		require.Error(t, err)
-	})
+	for _, tc := range []struct{ value, want string }{
+		{"abc", "failed to parse --db.pagesize"},
+		{"3kb", "invalid --db.pagesize: 3072"},
+		{"128b", "invalid --db.pagesize: 128"},
+		{"128kb", "invalid --db.pagesize: 131072"},
+	} {
+		t.Run("rejects "+tc.value, func(t *testing.T) {
+			_, err := run(t, tc.value)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		want  uint64
+	}{
+		{"256b", 256},
+		{"4kb", 4096},
+		{"16kb", 16384},
+		{"64kb", 65536},
+	} {
+		t.Run("accepts "+tc.value, func(t *testing.T) {
+			cfg, err := run(t, tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.MdbxPageSize.Bytes())
+		})
+	}
 }

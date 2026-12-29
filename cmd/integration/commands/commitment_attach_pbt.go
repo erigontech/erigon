@@ -37,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/backup"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -444,14 +443,10 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 }
 
 func configurePBTNodeVariant(settings *dbstate.ErigonDBSettings, v3 bool) {
-	if v3 && settings.TrieVariantName() == dbstate.TrieVariantHex {
-		statecfg.ConfigureCommitmentV3Records(true)
-		statecfg.ExperimentalBinCommitment = false
-		statecfg.ExperimentalHexBinCommitment = false
-		statecfg.BinCommitmentHash = ""
-		return
-	}
 	configurePBTSourceVariant(settings)
+	if settings.TrieVariantName() == dbstate.TrieVariantHex {
+		statecfg.ConfigureCommitmentV3Records(v3)
+	}
 }
 
 func parsePBTManifestHash(name, value string) (common.Hash, error) {
@@ -528,7 +523,7 @@ func removePBTAdoptedManifestFiles(dirs datadir.Dirs) error {
 }
 
 func pbtAttachBlockEnd(ctx context.Context, dirs datadir.Dirs, blockNum, txNum uint64) (common.Hash, common.Hash, bool, bool, uint64, error) {
-	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	db, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return common.Hash{}, common.Hash{}, false, false, 0, err
 	}
@@ -571,7 +566,7 @@ func pbtAttachBlockEnd(ctx context.Context, dirs datadir.Dirs, blockNum, txNum u
 }
 
 func writePBTAttachShadowRoot(ctx context.Context, dirs datadir.Dirs, blockHash common.Hash, blockNum uint64, root common.Hash) error {
-	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), false)
+	db, err := openPBTChaindata(ctx, dirs.Chaindata, false)
 	if err != nil {
 		return err
 	}
@@ -605,7 +600,7 @@ func pbtAttachHexRoot(ctx context.Context, dirs datadir.Dirs, settings *dbstate.
 }
 
 func pbtAttachNodeHexState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, v3 bool, logger log.Logger) (uint64, uint64, common.Hash, error) {
-	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	db, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return 0, 0, common.Hash{}, err
 	}
@@ -694,7 +689,7 @@ func pbtAttachFilesAheadError(dataDir, chainName string, firstStep, stepSize, ex
 }
 
 func validatePBTAttachGenesis(ctx context.Context, nodeDirs, publishedDirs datadir.Dirs, logger log.Logger) error {
-	nodeDB, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, nodeDirs.Chaindata), true)
+	nodeDB, err := openPBTChaindata(ctx, nodeDirs.Chaindata, true)
 	if err != nil {
 		return err
 	}
@@ -844,11 +839,11 @@ func verifyPBTAttachPublishedBin(ctx context.Context, publishedDirs datadir.Dirs
 				return stateErr
 			}
 			if stateFound && stateStart <= point.TxNum && stateEnd >= point.TxNum {
-				empty, emptyErr := pbtStateRootIsEmpty(state)
+				rootRecord, emptyErr := commitment.PBinStateRootRecord(state)
 				if emptyErr != nil {
 					return fmt.Errorf("commitment attach-pbt: decode published binary state: %w", emptyErr)
 				}
-				if empty {
+				if len(rootRecord) == 0 {
 					progress.Add(1)
 					return nil
 				}
@@ -869,24 +864,6 @@ func verifyPBTAttachPublishedBin(ctx context.Context, publishedDirs datadir.Dirs
 	}
 	progress.Add(1)
 	return nil
-}
-
-func pbtStateRootIsEmpty(value []byte) (bool, error) {
-	state := value
-	if !commitment.IsPBinState(state) {
-		if len(state) < 18 {
-			return false, fmt.Errorf("state envelope is %d bytes, want at least 18", len(state))
-		}
-		stateLen := int(state[16])<<8 | int(state[17])
-		if len(state) != 18+stateLen {
-			return false, fmt.Errorf("state envelope claims %d bytes, %d present", stateLen, len(state)-18)
-		}
-		state = state[18:]
-	}
-	if err := commitment.PBinValidateRowStateFormat(state); err != nil {
-		return false, err
-	}
-	return len(state) == 5, nil
 }
 
 func configuredPBTNodeHash(settings *dbstate.ErigonDBSettings) string {
@@ -1131,7 +1108,7 @@ func pbtAttachVisibleFiles(files []pbtAttachFile) []pbtAttachFile {
 }
 
 func pbtAttachExecutionProgress(ctx context.Context, dirs datadir.Dirs) (uint64, error) {
-	db, err := backup.OpenExisting(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true)
+	db, err := openPBTChaindata(ctx, dirs.Chaindata, true)
 	if err != nil {
 		return 0, err
 	}

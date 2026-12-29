@@ -48,6 +48,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/stretchr/testify/require"
 )
@@ -156,11 +157,7 @@ func TestValidatePBTAttachHistoryFrontierChecksEachFileExtension(t *testing.T) {
 }
 
 func TestAttachPBTRejectsHistorySpanningPointWithoutMutation(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, commitment.PBinHashBlake3)
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -217,6 +214,25 @@ func TestAdoptPBTFilesReplacesStateAndCommitmentFiles(t *testing.T) {
 	}
 }
 
+func TestAttachPBTSelectsNodeHexSchema(t *testing.T) {
+	commitmentflags.Restore(t)
+	for _, v3 := range []bool{false, true} {
+		statecfg.SetCommitmentV3(!v3)
+		configurePBTNodeVariant(&state.ErigonDBSettings{}, v3)
+		require.Equal(t, v3, statecfg.ExperimentalCommitmentV3)
+		require.Equal(t, v3, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
+	}
+}
+
+func configurePBTAttachTest(t *testing.T, hash string) {
+	t.Helper()
+	commitmentflags.Restore(t)
+	statecfg.ExperimentalCommitmentV3 = true
+	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	statecfg.BinCommitmentHash = hash
+	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+}
+
 func TestConfiguredPBTNodeHashUsesPersistedSuite(t *testing.T) {
 	hash := commitment.PBinHashBlake3
 	variant := state.TrieVariantHexBin
@@ -225,11 +241,7 @@ func TestConfiguredPBTNodeHashUsesPersistedSuite(t *testing.T) {
 }
 
 func TestAttachPBTResetsAndReopensAtPublishedRoot(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, wantRoot := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -290,11 +302,7 @@ func (b *pbtLogBuffer) String() string {
 }
 
 func TestPBTProgressCoversConvertAndAttach(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	previousHandler := log.Root().GetHandler()
 	var logs pbtLogBuffer
 	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
@@ -349,11 +357,7 @@ func TestPBTProgressCoversConvertAndAttach(t *testing.T) {
 }
 
 func TestAttachPBTSkipVerifyAdoptsWithoutLeafPass(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, wantRoot := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -372,11 +376,7 @@ func TestAttachPBTSkipVerifyAdoptsWithoutLeafPass(t *testing.T) {
 func TestAttachPBTAcceptsSkipVerifyManifest(t *testing.T) {
 	for _, skipVerify := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip-verify=%t", skipVerify), func(t *testing.T) {
-			commitmentflags.Restore(t)
-			statecfg.ExperimentalCommitmentV3 = true
-			statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-			statecfg.BinCommitmentHash = ""
-			require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+			configurePBTAttachTest(t, "")
 			source, wantRoot := newPBTConversionSource(t)
 			published := filepath.Join(t.TempDir(), "published")
 			require.NoError(t, convertPBTWithOptions(t.Context(), source.DataDir, published, true, "", log.New(), pbtConvertHooks{skipVerify: true}))
@@ -391,11 +391,7 @@ func TestAttachPBTAcceptsSkipVerifyManifest(t *testing.T) {
 func TestAttachPBTAcceptsEmptyConversion(t *testing.T) {
 	for _, skipVerify := range []bool{false, true} {
 		t.Run(fmt.Sprintf("skip-verify=%t", skipVerify), func(t *testing.T) {
-			commitmentflags.Restore(t)
-			statecfg.ExperimentalCommitmentV3 = true
-			statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-			statecfg.BinCommitmentHash = ""
-			require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+			configurePBTAttachTest(t, "")
 			source := newPBTEmptyConversionSource(t)
 			published := filepath.Join(t.TempDir(), "published")
 			require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -406,11 +402,7 @@ func TestAttachPBTAcceptsEmptyConversion(t *testing.T) {
 }
 
 func TestAttachPBTRejectsMissingRootForNonEmptyConversion(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -452,11 +444,7 @@ func TestAttachPBTManifestRefusesTamperingBeforeAdoption(t *testing.T) {
 		}, want: "re-run convert-pbt with this binary"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			commitmentflags.Restore(t)
-			statecfg.ExperimentalCommitmentV3 = true
-			statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-			statecfg.BinCommitmentHash = ""
-			require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+			configurePBTAttachTest(t, "")
 			source, _ := newPBTConversionSource(t)
 			published := filepath.Join(t.TempDir(), "published")
 			require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -491,11 +479,7 @@ func TestAttachPBTSkipVerifyChecksRootsButSkipsDigests(t *testing.T) {
 		}, want: "published hex root"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			commitmentflags.Restore(t)
-			statecfg.ExperimentalCommitmentV3 = true
-			statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-			statecfg.BinCommitmentHash = ""
-			require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+			configurePBTAttachTest(t, "")
 			source, _ := newPBTConversionSource(t)
 			published := filepath.Join(t.TempDir(), "published")
 			require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -514,11 +498,7 @@ func TestAttachPBTSkipVerifyChecksRootsButSkipsDigests(t *testing.T) {
 }
 
 func TestAttachPBTRemovesCorruptedCopiedFile(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -854,7 +834,7 @@ func TestPBTAttachRemedyHelperProcess(t *testing.T) {
 		Name:        "pbt-remedy",
 		GenesisHash: genesisHash,
 		Config:      fixture.Genesis.Config,
-		Genesis:     fixture.Genesis,
+		Genesis:     func() *types.Genesis { return fixture.Genesis },
 	})
 	fixture.Tester.Close()
 	previousDatadir, previousChaindata, previousChain := datadirCli, chaindata, chain
@@ -868,7 +848,7 @@ func TestPBTAttachRemedyHelperProcess(t *testing.T) {
 	chaindata = filepath.Join(datadirCli, "chaindata")
 	chain = "pbt-remedy"
 	cmdStageExec.PreRun(cmdStageExec, nil)
-	db, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindata), true, chain, log.New())
+	db, err := openDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindata), true, log.New())
 	require.NoError(t, err)
 	defer db.Close()
 	require.NoError(t, stageExec(db, t.Context(), log.New()))
@@ -1047,11 +1027,7 @@ func TestAdoptPBTFilesKeepsTorrentSidecarsWithBytes(t *testing.T) {
 }
 
 func TestAttachPBTRetryAfterEachInterruptedStep(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	for _, step := range []string{"marker", "swap", "reset", "settings"} {
 		t.Run(step, func(t *testing.T) {
 			source, _ := newPBTConversionSource(t)
@@ -1078,11 +1054,7 @@ func TestAttachPBTRetryAfterEachInterruptedStep(t *testing.T) {
 }
 
 func TestAttachPBTRetryAfterPartialSwap(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -1106,11 +1078,7 @@ func TestAttachPBTRetryAfterPartialSwap(t *testing.T) {
 }
 
 func TestAttachPBTRetryAfterPartialSettingsWrite(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = ""
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, "")
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
@@ -1187,11 +1155,7 @@ func TestAttachPBTRejectsTruncatedPublishedAccountsFile(t *testing.T) {
 }
 
 func TestAttachPBTRejectsPublishedLeafAfterConversion(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	configurePBTAttachTest(t, commitment.PBinHashBlake3)
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))

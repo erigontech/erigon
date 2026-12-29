@@ -26,30 +26,91 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
-func TestStepAlignedEndRefusesListStartingOffBoundary(t *testing.T) {
+func TestStepAlignedEndRefusesUnindexedTail(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, path := range []string{
+		"domain/v1.0-accounts.6-8.bt",
+		"accessor/v2.0-accounts.6-8.vi",
+		"accessor/v1.0-accounts.6-8.efi",
+		"accessor/v1.0-logaddrs.6-8.efi",
+	} {
+		t.Run(path, func(t *testing.T) {
+			db, agg := testDbAndAggregatorv3(t, 10)
+			ranges := []testFileRange{{0, 2}, {2, 4}, {4, 6}, {6, 8}}
+			if !strings.Contains(path, "logaddrs") {
+				generateStateFiles(t, agg.Dirs(), ranges)
+				generateCommitmentFile(t, agg.Dirs(), ranges)
+			}
+			generateStandaloneIIFiles(t, agg.Dirs(), ranges)
+			require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().Snap, filepath.FromSlash(path))))
+			require.NoError(t, agg.OpenFolder(db))
+			_, _, err := agg.StepAlignedEnd(20)
+			require.ErrorContains(t, err, "accessor")
+		})
+	}
+}
+
+func TestStepAlignedEndAllowsCoveredUnindexedMerge(t *testing.T) {
 	t.Parallel()
+	db, agg := testDbAndAggregatorv3(t, 10)
+	generateStandaloneIIFile(t, kv.LogAddrIdx, agg.Dirs(), []testFileRange{{0, 2}, {2, 4}, {0, 4}})
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors, "v1.0-logaddrs.0-4.efi")))
+	require.NoError(t, agg.OpenFolder(db))
+	end, _, err := agg.StepAlignedEnd(20)
+	require.NoError(t, err)
+	require.EqualValues(t, 40, end)
+}
+
+func TestStepAlignedEndAllowsUnindexedFileUnderIndexedMerge(t *testing.T) {
+	t.Parallel()
+	db, agg := testDbAndAggregatorv3(t, 10)
+	generateStandaloneIIFile(t, kv.LogAddrIdx, agg.Dirs(), []testFileRange{{0, 2}, {2, 4}, {0, 4}})
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors, "v1.0-logaddrs.0-2.efi")))
+	require.NoError(t, agg.OpenFolder(db))
+	end, _, err := agg.StepAlignedEnd(20)
+	require.NoError(t, err)
+	require.EqualValues(t, 40, end)
+}
+
+// Indexed files cover an unindexed one only while they are visible: index 0-2 is hidden because history 0-2 has
+// no accessor, so index 0-4 without its accessor is not covered.
+func TestStepAlignedEndRefusesUnindexedFileUnderHiddenMerge(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, 10)
+	ranges := []testFileRange{{0, 2}, {2, 4}, {0, 4}}
+	generateStateFiles(t, agg.Dirs(), ranges)
+	generateCommitmentFile(t, agg.Dirs(), ranges)
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors, "v1.0-accounts.0-4.efi")))
+	require.NoError(t, dir.RemoveFile(filepath.Join(agg.Dirs().SnapAccessors, "v2.0-accounts.0-2.vi")))
+	require.NoError(t, agg.OpenFolder(db))
+	_, _, err := agg.StepAlignedEnd(20)
+	require.ErrorContains(t, err, "is not indexed")
+}
+
+func TestStepAlignedEndRefusesListStartingOffBoundary(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
 	dirs := agg.Dirs()
 	generateAccountsFile(t, dirs, []testFileRange{{0, 20}})
 	generateStorageFile(t, dirs, []testFileRange{{0, 20}})
+	generateCodeFile(t, dirs, []testFileRange{{0, 20}})
 	generateCommitmentFile(t, dirs, []testFileRange{{0, 20}})
-	generateCodeFile(t, dirs, []testFileRange{{4, 20}})
+	generateStandaloneIIFile(t, kv.LogAddrIdx, dirs, []testFileRange{{4, 20}}) // retired below step 4, so it stays visible
 	require.NoError(t, agg.OpenFolder(db))
-	at := agg.BeginFilesRo()
-	require.Equal(t, uint64(40), at.d[kv.CodeDomain].files.StartTxNum())
-	at.Close()
 	_, _, err := agg.StepAlignedEnd(100)
 	require.ErrorContains(t, err, "starts at txNum 40")
 }
 
 func TestStepAlignedEndRefusesHiddenFiles(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
 	dirs := agg.Dirs()
 	split := []testFileRange{{0, 4}, {4, 6}, {6, 8}, {8, 12}}
@@ -58,12 +119,85 @@ func TestStepAlignedEndRefusesHiddenFiles(t *testing.T) {
 	generatePlainCommitmentFile(t, dirs, []testFileRange{{0, 4}, {4, 8}, {8, 12}})
 	require.NoError(t, agg.OpenFolder(db))
 	_, _, err := agg.StepAlignedEnd(30)
-	require.ErrorContains(t, err, "no visible file for txNum 40-80")
+	require.ErrorContains(t, err, "not readable past txNum 40")
 }
 
-func TestStepAlignedEndAllowsPlainCommitmentRangeMismatch(t *testing.T) {
-	t.Parallel()
+func TestAlignFilesToStepSizeRefusesCommitmentRangeMismatch(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
+	dirs := agg.Dirs()
+	split := []testFileRange{{0, 4}, {4, 6}, {6, 8}, {8, 12}}
+	generateAccountsFile(t, dirs, split)
+	generateStorageFile(t, dirs, split)
+	generatePlainCommitmentFile(t, dirs, []testFileRange{{0, 4}, {4, 8}, {8, 12}})
+	agg.DisableInterDomainDependencies()
+	agg.ForTestReferencesInCommitmentBranches(kv.CommitmentDomain, false)
+	require.NoError(t, agg.OpenFolder(db))
+	_, _, err := agg.AlignFilesToStepSize(t.Context(), 30)
+	require.ErrorContains(t, err, "accounts and commitment files differ below txNum 120")
+}
+
+func TestStepAlignedEndRefusesInterruptedCommitmentMerge(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, 10)
+	dirs := agg.Dirs()
+	split := []testFileRange{{0, 4}, {4, 6}, {6, 7}, {7, 8}}
+	generateAccountsFile(t, dirs, split)
+	generateStorageFile(t, dirs, split)
+	generatePlainCommitmentFile(t, dirs, append(split, testFileRange{4, 8}))
+	require.NoError(t, agg.OpenFolder(db))
+	_, _, err := agg.StepAlignedEnd(20)
+	require.ErrorContains(t, err, "accounts and commitment files differ below txNum 80")
+}
+
+func TestStepAlignedMergesPlanEveryGroupOfEveryList(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, 10)
+	dirs := agg.Dirs()
+	split := []testFileRange{{0, 1}, {1, 2}, {2, 3}, {3, 4}}
+	generateAccountsFile(t, dirs, split)
+	generateStorageFile(t, dirs, split)
+	generatePlainCommitmentFile(t, dirs, split)
+	require.NoError(t, agg.OpenFolder(db))
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	end, _, err := at.stepAlignedEnd(20)
+	require.NoError(t, err)
+	require.Equal(t, uint64(40), end)
+	merges, err := at.stepAlignedMerges(20, end, end)
+	require.NoError(t, err)
+	got := make(map[kv.Domain][][2]uint64)
+	valueMerges := 0
+	for _, m := range merges {
+		if m.r.anyDomainValues() {
+			valueMerges++
+		}
+		for id, dr := range m.r.domain {
+			if dr.values.needMerge {
+				got[kv.Domain(id)] = append(got[kv.Domain(id)], [2]uint64{dr.values.from, dr.values.to})
+			}
+		}
+	}
+	want := [][2]uint64{{0, 20}, {20, 40}}
+	require.Equal(t, map[kv.Domain][][2]uint64{kv.AccountsDomain: want, kv.StorageDomain: want, kv.CommitmentDomain: want}, got)
+	require.Equal(t, len(want), valueMerges)
+}
+
+func generatePlainCommitmentFile(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
+	t.Helper()
+	generateCommitmentFile(t, dirs, ranges)
+	paths, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "v1.0-commitment.*"))
+	require.NoError(t, err)
+	require.NotEmpty(t, paths)
+	for _, path := range paths {
+		require.NoError(t, os.Rename(path, filepath.Join(dirs.SnapDomain, "v2.2-"+strings.TrimPrefix(filepath.Base(path), "v1.0-"))))
+	}
+}
+
+func TestStepAlignedEndAllowsPlainBinaryCommitmentRangeMismatch(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg := testDbAndAggregatorv3(t, 10)
+	agg.trieVariant = TrieVariantBin
 	dirs := agg.Dirs()
 	generateAccountsFile(t, dirs, []testFileRange{{0, 2}})
 	generateStorageFile(t, dirs, []testFileRange{{0, 2}})
@@ -75,7 +209,7 @@ func TestStepAlignedEndAllowsPlainCommitmentRangeMismatch(t *testing.T) {
 }
 
 func TestStepAlignedEndRefusesGapAtAlignedEnd(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 40)
 	dirs := agg.Dirs()
 	generateAccountsFile(t, dirs, []testFileRange{{0, 1}, {2, 3}})
@@ -83,17 +217,18 @@ func TestStepAlignedEndRefusesGapAtAlignedEnd(t *testing.T) {
 	generatePlainCommitmentFile(t, dirs, []testFileRange{{0, 1}, {1, 2}, {2, 3}})
 	require.NoError(t, agg.OpenFolder(db))
 	_, _, err := agg.StepAlignedEnd(80)
-	require.ErrorContains(t, err, "no visible file for txNum 40-80")
+	require.ErrorContains(t, err, "not readable past txNum 40")
 }
 
 func TestStepAlignedEndRefusesReferencedCommitmentRangeMismatch(t *testing.T) {
-	t.Parallel()
+	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db, agg := testDbAndAggregatorv3(t, 10)
 	dirs := agg.Dirs()
 	split := []testFileRange{{0, 4}, {4, 6}, {6, 7}, {7, 8}}
 	generateAccountsFile(t, dirs, split)
 	generateStorageFile(t, dirs, split)
 	generateCommitmentFile(t, dirs, []testFileRange{{0, 8}})
+	agg.DisableInterDomainDependencies()
 	require.NoError(t, agg.OpenFolder(db))
 	_, _, err := agg.StepAlignedEnd(20)
 	require.ErrorContains(t, err, "accounts and commitment files differ below txNum 80")
@@ -149,16 +284,5 @@ func writeStepAlignTestFiles(t *testing.T, agg *Aggregator, domain kv.Domain, ra
 		require.NoError(t, c.AddUncompressedWord(append(bytes.Clone(cell), cell...)))
 		require.NoError(t, c.Compress())
 		c.Close()
-	}
-}
-
-func generatePlainCommitmentFile(t *testing.T, dirs datadir.Dirs, ranges []testFileRange) {
-	t.Helper()
-	generateCommitmentFile(t, dirs, ranges)
-	paths, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "v1.0-commitment.*"))
-	require.NoError(t, err)
-	require.NotEmpty(t, paths)
-	for _, path := range paths {
-		require.NoError(t, os.Rename(path, filepath.Join(dirs.SnapDomain, "v2.2-"+strings.TrimPrefix(filepath.Base(path), "v1.0-"))))
 	}
 }

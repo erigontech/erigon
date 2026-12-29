@@ -19,16 +19,13 @@ package stagedsync
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"hash/maphash"
+	"math/bits"
 	"sync"
 	"sync/atomic"
 
-	keccak "github.com/erigontech/fastkeccak"
-
-	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
@@ -37,167 +34,89 @@ import (
 )
 
 const (
-	branchPrefetchWorkers  = 8
 	branchPrefetchQueue    = 1 << 16
 	branchPrefetchPerTx    = 256
 	branchPrefetchShards   = 64
 	branchPrefetchMaxBytes = 1 << 30
-	branchCarryBlocks      = 64
 )
 
 type prefetchItem struct {
-	account     [32]byte
-	slot        [32]byte
-	address     [20]byte
-	plainSlot   [32]byte
-	codeHash    [32]byte
-	codeChunks  int
-	codeWritten bool
-	storage     bool
+	key  [eip8297.StorageKeyLength]byte
+	size uint8
+}
+
+func prefetchKey(key, slot []byte) prefetchItem {
+	var it prefetchItem
+	n := copy(it.key[:], key)
+	it.size = uint8(n + copy(it.key[n:], slot))
+	return it
 }
 
 type prefetchedRecord struct {
-	data  []byte
-	step  kv.Step
-	refs  *commitment.LeafRefs
-	block uint64
+	data []byte
+	step kv.Step
+	refs *commitment.LeafRefs
 }
 
 func (r prefetchedRecord) size(key string) int64 {
-	return int64(len(key) + len(r.data) + leafRefsSize(r.refs))
+	size := len(key) + len(r.data)
+	if r.refs != nil {
+		size += 32 * len(r.refs.Refs)
+		for _, prefix := range r.refs.Prefixes {
+			size += len(prefix)
+		}
+		for i := range r.refs.PBinInternal {
+			ref := &r.refs.PBinInternal[i]
+			size += 3*2 + len(ref.Left) + len(ref.Right) + len(ref.Hash) + len(ref.Prefix)
+		}
+	}
+	return int64(size)
 }
 
 type prefetchedShard struct {
 	mu      sync.RWMutex
 	records map[string]prefetchedRecord
-	byBlock map[uint64][]string
 }
+
+// spareQueue hands a closed prefetcher's queue to the next one: allocating 4 MB per block is visible on the newPayload path.
+var spareQueue = make(chan chan prefetchItem, 1)
 
 type branchPrefetcher struct {
-	work   chan prefetchItem
-	wg     sync.WaitGroup
-	gate   sync.RWMutex
-	seed   maphash.Seed
-	shards [branchPrefetchShards]prefetchedShard
-	bytes  atomic.Int64
-	block  uint64
-	gen    atomic.Uint64
+	bin       *branchPrefetcher
+	binDomain kv.Domain
+	work      chan prefetchItem
+	stop      chan struct{}
+	wg        sync.WaitGroup
+	seed      maphash.Seed
+	shards    [branchPrefetchShards]prefetchedShard
+	bytes     *atomic.Int64
 
-	domains []kv.Domain
-	bin     map[kv.Domain]bool
-
-	overlay      atomic.Pointer[map[string]prefetchedRecord]
-	overlayBlock uint64
-
-	pausing                        atomic.Bool
-	hits, misses, dropped, drained atomic.Uint64
+	dropped atomic.Uint64
 }
 
-func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB, block uint64, domains []kv.Domain, binDomains map[kv.Domain]bool) *branchPrefetcher {
+func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB) *branchPrefetcher {
 	p := newPrefetchRecords()
-	if len(domains) != 0 {
-		p.domains, p.bin = domains, binDomains
+	select {
+	case p.work = <-spareQueue:
+	default:
+		p.work = make(chan prefetchItem, branchPrefetchQueue)
 	}
-	return p.start(ctx, db, block)
-}
-
-func hexOnlyPrefetch(domains []kv.Domain, binDomains map[kv.Domain]bool) bool {
-	return len(domains) == 1 && domains[0] == kv.CommitmentDomain && !binDomains[kv.CommitmentDomain]
+	ctx = kv.WithNonBlockingAcquire(ctx)
+	for range v3.BranchPrefetchWorkers() {
+		p.wg.Go(func() { p.run(ctx, db) })
+	}
+	return p
 }
 
 func newPrefetchRecords() *branchPrefetcher {
-	p := &branchPrefetcher{seed: maphash.MakeSeed(), domains: []kv.Domain{kv.CommitmentDomain}}
+	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{}), bytes: new(atomic.Int64)}
 	for i := range p.shards {
 		p.shards[i].records = make(map[string]prefetchedRecord)
-		p.shards[i].byBlock = make(map[uint64][]string)
 	}
 	return p
-}
-
-func (p *branchPrefetcher) start(ctx context.Context, db kv.TemporalRoDB, block uint64) *branchPrefetcher {
-	p.work, p.block = make(chan prefetchItem, branchPrefetchQueue), block
-	p.hits.Store(0)
-	p.misses.Store(0)
-	p.dropped.Store(0)
-	p.drained.Store(0)
-	ctx = kv.WithNonBlockingAcquire(ctx)
-	for range branchPrefetchWorkers {
-		p.wg.Go(func() { p.run(ctx, db) })
-	}
-	if p.overlay.Load() != nil {
-		p.wg.Go(p.mergeOverlay)
-	}
-	return p
-}
-
-func overlayOf(deltas [][]commitment.BranchDelta, block uint64, step kv.Step) map[string]prefetchedRecord {
-	n := 0
-	for _, part := range deltas {
-		n += len(part)
-	}
-	ov := make(map[string]prefetchedRecord, n)
-	for _, part := range deltas {
-		for i := range part {
-			data := bytes.Clone(part[i].Data)
-			refs := v3.ComputeLeafRefs(part[i].Key, data)
-			if refs != nil {
-				mxBranchCarryRefsFilled.Inc()
-			}
-			ov[prefetchRecordKey(kv.CommitmentDomain, part[i].Key)] = prefetchedRecord{data: data, step: step, refs: refs, block: block}
-		}
-	}
-	return ov
-}
-
-func (p *branchPrefetcher) mergeOverlay() {
-	ov := p.overlay.Load()
-	if ov == nil {
-		return
-	}
-	p.gen.Add(1)
-	for k, r := range *ov {
-		s := p.shard(k)
-		s.mu.Lock()
-		p.store(s, k, r)
-		s.mu.Unlock()
-	}
-	p.overlay.Store(nil)
-	p.evictBefore(p.overlayBlock + 1 - min(p.overlayBlock+1, branchCarryBlocks))
-}
-
-func (p *branchPrefetcher) store(s *prefetchedShard, key string, r prefetchedRecord) {
-	if old, ok := s.records[key]; ok {
-		p.bytes.Add(-old.size(key))
-	}
-	s.records[key] = r
-	s.byBlock[r.block] = append(s.byBlock[r.block], key)
-	p.bytes.Add(r.size(key))
-}
-
-func (p *branchPrefetcher) evictBefore(block uint64) {
-	for i := range p.shards {
-		s := &p.shards[i]
-		s.mu.Lock()
-		for b, keys := range s.byBlock {
-			if b >= block {
-				continue
-			}
-			for _, k := range keys {
-				if r, ok := s.records[k]; ok && r.block == b {
-					p.bytes.Add(-r.size(k))
-					delete(s.records, k)
-				}
-			}
-			delete(s.byBlock, b)
-		}
-		s.mu.Unlock()
-	}
 }
 
 func (p *branchPrefetcher) add(it prefetchItem) {
-	if p == nil {
-		return
-	}
 	select {
 	case p.work <- it:
 	default:
@@ -205,321 +124,206 @@ func (p *branchPrefetcher) add(it prefetchItem) {
 	}
 }
 
-func (p *branchPrefetcher) addBAL(bal types.BlockAccessList) {
-	if p == nil {
-		return
-	}
+func (p *branchPrefetcher) addBinaryKey(key []byte) {
+	p.add(prefetchKey(key, nil))
+}
+
+func (p *branchPrefetcher) addBinaryAccount(address []byte) {
+	key := eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey)
+	p.addBinaryKey(key)
+	key[len(key)-1] = eip8297.CodeHashLeafKey
+	p.addBinaryKey(key)
+	key[len(key)-1] = eip8297.DelegationLeafKey
+	p.addBinaryKey(key)
+}
+
+func (p *branchPrefetcher) addBinaryBAL(bal types.BlockAccessList) {
+	var keys eip8297.DigestCache
 	for i := range bal {
 		ac := &bal[i]
 		if len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges)+len(ac.StorageChanges) == 0 {
 			continue
 		}
-		account := keccak.Sum256(ac.Address[:])
-		item := prefetchItem{account: account, address: ac.Address}
-		var codeChange *types.CodeChange
+		p.addBinaryAccount(ac.Address[:])
+		var latest *types.CodeChange
 		for _, change := range ac.CodeChanges {
-			if change != nil && (codeChange == nil || change.Index > codeChange.Index) {
-				codeChange = change
+			if change != nil && (latest == nil || change.Index > latest.Index) {
+				latest = change
 			}
 		}
-		if codeChange != nil {
-			item.codeHash = keccak.Sum256(codeChange.Bytecode)
-			item.codeChunks = (len(codeChange.Bytecode) + eip8297.ChunkDataLen - 1) / eip8297.ChunkDataLen
-			item.codeWritten = true
+		if latest != nil {
+			hash := crypto.Keccak256Hash(latest.Bytecode)
+			for i := range (len(latest.Bytecode) + eip8297.ChunkDataLen - 1) / eip8297.ChunkDataLen {
+				p.addBinaryKey(eip8297.TreeKeyCodeChunk(hash, i))
+			}
 		}
-		p.add(item)
 		for _, sc := range ac.StorageChanges {
 			slot := sc.Slot.Value()
-			p.add(prefetchItem{account: account, slot: keccak.Sum256(slot[:]), address: ac.Address, plainSlot: slot, storage: true})
+			p.addBinaryKey(keys.StorageKey(ac.Address[:], slot[:]))
 		}
-	}
-}
-
-func (p *branchPrefetcher) pause() {
-	if p == nil {
-		return
-	}
-	p.pausing.Store(true)
-	p.gate.Lock()
-	p.drained.Add(uint64(p.drain()))
-}
-
-func (p *branchPrefetcher) drain() (n int) {
-	for {
-		select {
-		case <-p.work:
-			n++
-		default:
-			return n
-		}
-	}
-}
-
-func (p *branchPrefetcher) resume() {
-	if p != nil {
-		p.pausing.Store(false)
-		p.gate.Unlock()
 	}
 }
 
 func (p *branchPrefetcher) close() {
-	p.drain()
-	close(p.work)
-	p.wg.Wait()
-}
-
-func (p *branchPrefetcher) shard(rk string) *prefetchedShard {
-	return &p.shards[maphash.String(p.seed, rk)%branchPrefetchShards]
-}
-
-func prefetchRecordKey(domain kv.Domain, key []byte) string {
-	return string(append([]byte{byte(domain)}, key...))
-}
-
-func (p *branchPrefetcher) record(rk string) (prefetchedRecord, bool) {
-	if ov := p.overlay.Load(); ov != nil {
-		if r, ok := (*ov)[rk]; ok {
-			return r, true
+	for {
+		select {
+		case <-p.work:
+		default:
+			close(p.stop)
+			p.wg.Wait()
+			if cap(p.work) == branchPrefetchQueue {
+				select {
+				case spareQueue <- p.work:
+				default:
+				}
+			}
+			return
 		}
 	}
-	s := p.shard(rk)
+}
+
+func (p *branchPrefetcher) shard(key []byte) *prefetchedShard {
+	return &p.shards[maphash.Bytes(p.seed, key)%branchPrefetchShards]
+}
+
+func (p *branchPrefetcher) lookup(key []byte) (prefetchedRecord, bool) {
+	s := p.shard(key)
 	s.mu.RLock()
-	r, ok := s.records[rk]
+	r, ok := s.records[string(key)]
 	s.mu.RUnlock()
 	return r, ok
 }
 
 func (p *branchPrefetcher) get(key []byte) ([]byte, kv.Step, bool) {
-	return p.getDomain(kv.CommitmentDomain, key)
-}
-
-func (p *branchPrefetcher) getDomain(domain kv.Domain, key []byte) ([]byte, kv.Step, bool) {
-	r, ok := p.record(prefetchRecordKey(domain, key))
+	r, ok := p.lookup(key)
 	return r.data, r.step, ok
 }
 
 func (p *branchPrefetcher) leafRefs(key, data []byte) *commitment.LeafRefs {
-	return p.leafRefsDomain(kv.CommitmentDomain, key, data)
-}
-
-func (p *branchPrefetcher) leafRefsDomain(domain kv.Domain, key, data []byte) *commitment.LeafRefs {
-	r, ok := p.record(prefetchRecordKey(domain, key))
-	if !ok || !bytes.Equal(r.data, data) {
+	r, ok := p.lookup(key)
+	if !ok || len(r.data) != len(data) || &r.data[0] != &data[0] {
 		return nil
 	}
 	return r.refs
 }
 
-func (p *branchPrefetcher) put(key, data []byte, step kv.Step) []byte {
-	return p.putDomain(kv.CommitmentDomain, key, data, step)
-}
-
-func (p *branchPrefetcher) putDomain(domain kv.Domain, key, data []byte, step kv.Step) []byte {
+// put stores the record, then queues its leaf refs in refs; a record another worker stored first is not hashed again.
+func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRefs) []byte {
 	if p.bytes.Load() >= branchPrefetchMaxBytes {
 		return data
 	}
 	data = bytes.Clone(data)
-	var refs *commitment.LeafRefs
-	if p.bin[domain] {
-		refs = pbt.ComputeLeafRefs(key, data)
-	} else {
-		refs = v3.ComputeLeafRefs(key, data)
-	}
-	rk := prefetchRecordKey(domain, key)
-	s := p.shard(rk)
+	s := p.shard(key)
 	s.mu.Lock()
-	p.store(s, rk, prefetchedRecord{data: data, step: step, refs: refs, block: p.block})
+	if old, ok := s.records[string(key)]; ok {
+		s.mu.Unlock()
+		return old.data
+	}
+	r := prefetchedRecord{data: data, step: step}
+	if refs == nil {
+		r.refs = pbt.ComputeLeafRefs(key, data)
+	}
+	s.records[string(key)] = r
+	p.bytes.Add(r.size(string(key)))
 	s.mu.Unlock()
+	if refs != nil {
+		if n := refs.add(key, data); n > 0 {
+			p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
+		}
+	}
 	return data
 }
 
-func leafRefsSize(refs *commitment.LeafRefs) int {
+// pathLeafRefs hashes the leaf refs of the records one worker stored for one path in one v3.LeafRefBatch call, so
+// records with one or two long leaves fill its lanes too. A record is visible without refs until set.
+type pathLeafRefs struct {
+	batch   v3.LeafRefBatch
+	keys    []byte
+	keyEnds []int
+	refs    []*commitment.LeafRefs
+}
+
+// add queues the record's long leaves and returns how many hashes it queued.
+func (b *pathLeafRefs) add(key, data []byte) int {
+	refs, _ := b.batch.Add(key, data)
 	if refs == nil {
 		return 0
 	}
-	size := 32 * len(refs.Refs)
-	for _, prefix := range refs.Prefixes {
-		size += len(prefix)
-	}
-	for i := range refs.PBinInternal {
-		ref := &refs.PBinInternal[i]
-		size += 2 + 2 + 2 + 32 + 32 + 32 + len(ref.Prefix)
-	}
-	return size
+	b.keys = append(b.keys, key...)
+	b.keyEnds = append(b.keyEnds, len(b.keys))
+	b.refs = append(b.refs, refs)
+	return bits.OnesCount16(refs.Mask)
 }
 
-func (p *branchPrefetcher) verifyAgainst(tx kv.TemporalTx) error {
-	check := func(k string, data []byte) error {
-		v, _, err := tx.GetLatest(kv.Domain(k[0]), []byte(k[1:]), kv.GetLatestOptions{})
-		if err != nil {
-			return fmt.Errorf("carried branch record %x: %w", k, err)
+func (b *pathLeafRefs) set(p *branchPrefetcher) {
+	b.batch.Hash()
+	start := 0
+	for i, end := range b.keyEnds {
+		key := b.keys[start:end]
+		start = end
+		s := p.shard(key)
+		s.mu.Lock()
+		if r, ok := s.records[string(key)]; ok { // the first record of a key stays: this worker stored it
+			r.refs = b.refs[i]
+			s.records[string(key)] = r
 		}
-		if !bytes.Equal(v, data) {
-			return fmt.Errorf("carried branch record %x diverges from the committed state: %x vs %x", k, data, v)
-		}
-		return nil
+		s.mu.Unlock()
 	}
-	var ov map[string]prefetchedRecord
-	if o := p.overlay.Load(); o != nil {
-		ov = *o
-	}
-	for k, r := range ov {
-		if err := check(k, r.data); err != nil {
-			return err
-		}
-	}
-	for i := range p.shards {
-		s := &p.shards[i]
-		s.mu.RLock()
-		for k, r := range s.records {
-			if _, shadowed := ov[k]; shadowed {
-				continue
-			}
-			if err := check(k, r.data); err != nil {
-				s.mu.RUnlock()
-				return err
-			}
-		}
-		s.mu.RUnlock()
-	}
-	return nil
-}
-
-func (p *branchPrefetcher) getAt(key []byte, gen uint64) ([]byte, kv.Step, bool) {
-	rk := prefetchRecordKey(kv.CommitmentDomain, key)
-	s := p.shard(rk)
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	if p.gen.Load() != gen {
-		return nil, 0, false
-	}
-	r, ok := s.records[rk]
-	return r.data, r.step, ok
-}
-
-var (
-	mxBranchCarryAdopted    = metrics.GetOrCreateCounter("commitment_branch_carry_adopted_total")
-	mxBranchCarryDropped    = metrics.GetOrCreateCounter("commitment_branch_carry_dropped_total")
-	mxBranchCarryRefsFilled = metrics.GetOrCreateCounter("commitment_branch_carry_refs_filled_total")
-)
-
-type carriedRecords struct {
-	db   kv.TemporalRoDB
-	p    *branchPrefetcher
-	head commitTarget
-	ov   map[string]prefetchedRecord
-	done chan struct{}
-}
-
-var branchCarry struct {
-	sync.Mutex
-	c *carriedRecords
-}
-
-func storeBranchCarry(db kv.TemporalRoDB, p *branchPrefetcher, head commitTarget, deltas [][]commitment.BranchDelta, step kv.Step) {
-	c := &carriedRecords{db: db, p: p, head: head, done: make(chan struct{})}
-	go func() {
-		defer close(c.done)
-		c.ov = overlayOf(deltas, head.blockNum, step)
-	}()
-	branchCarry.Lock()
-	defer branchCarry.Unlock()
-	branchCarry.c = c
-}
-
-func takeBranchCarry(db kv.TemporalRoDB, headNum uint64, headHash common.Hash) *branchPrefetcher {
-	branchCarry.Lock()
-	c := branchCarry.c
-	branchCarry.c = nil
-	branchCarry.Unlock()
-	if c == nil {
-		return nil
-	}
-	if c.db != db || c.head.blockNum != headNum || c.head.blockHash != headHash {
-		mxBranchCarryDropped.Inc()
-		return nil
-	}
-	<-c.done
-	c.p.overlayBlock = headNum
-	c.p.overlay.Store(&c.ov)
-	mxBranchCarryAdopted.Inc()
-	return c.p
-}
-
-func dropBranchCarry() {
-	branchCarry.Lock()
-	defer branchCarry.Unlock()
-	if branchCarry.c != nil {
-		mxBranchCarryDropped.Inc()
-	}
-	branchCarry.c = nil
+	clear(b.refs)
+	b.keys, b.keyEnds, b.refs = b.keys[:0], b.keyEnds[:0], b.refs[:0]
 }
 
 func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
-	for it := range p.work {
-		p.gate.RLock()
+	var refs pathLeafRefs
+	for {
+		var it prefetchItem
+		select {
+		case it = <-p.work:
+		case <-p.stop:
+			return
+		}
 		tx, err := db.BeginTemporalRo(ctx) //nolint:gocritic
 		if err != nil {
-			p.gate.RUnlock()
 			continue
 		}
-		p.walkChunk(it, func(it prefetchItem) { p.touch(tx, it) })
-		tx.Rollback()
-		p.gate.RUnlock()
-	}
-}
-
-func (p *branchPrefetcher) walkChunk(it prefetchItem, touch func(prefetchItem)) (n int) {
-	touch(it)
-	for n = 1; n < branchPrefetchPerTx && !p.pausing.Load(); n++ {
-		select {
-		case next, ok := <-p.work:
-			if !ok {
-				return n
-			}
-			touch(next)
-		default:
-			return n
-		}
-	}
-	return n
-}
-
-func (p *branchPrefetcher) touch(tx kv.TemporalTx, it prefetchItem) {
-	for _, domain := range p.domains {
-		read := func(key []byte) []byte {
-			if data, _, ok := p.getDomain(domain, key); ok {
-				return data
-			}
-			data, step, err := tx.GetLatest(domain, key, kv.GetLatestOptions{})
-			if err != nil {
-				return nil
-			}
-			return p.putDomain(domain, key, data, step)
-		}
-		if p.bin[domain] {
-			address := it.address[:]
-			pbt.PrefetchPath(read, eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey))
-			pbt.PrefetchPath(read, eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey))
-			pbt.PrefetchPath(read, eip8297.TreeKeyAccount(address, eip8297.DelegationLeafKey))
-			if it.storage {
-				pbt.PrefetchPath(read, eip8297.TreeKeyStorage(address, it.plainSlot[:]))
-			}
-			if it.codeWritten {
-				for chunk := range it.codeChunks {
-					pbt.PrefetchPath(read, eip8297.TreeKeyCodeChunk(common.BytesToHash(it.codeHash[:]), chunk))
+		read := func(records *branchPrefetcher, domain kv.Domain, batch *pathLeafRefs) func([]byte) []byte {
+			return func(key []byte) []byte {
+				if data, _, ok := records.get(key); ok {
+					return data
 				}
+				data, step, err := tx.GetLatest(domain, key, kv.GetLatestOptions{})
+				if err != nil {
+					return nil
+				}
+				return records.put(key, data, step, batch)
 			}
-		} else {
-			it.touch(read)
+		}
+		p.walkChunk(it, read(p, kv.CommitmentDomain, &refs), read(p.bin, p.binDomain, nil), &refs)
+		tx.Rollback()
+	}
+}
+
+func (p *branchPrefetcher) walkChunk(it prefetchItem, read, readBin func(key []byte) []byte, refs *pathLeafRefs) {
+	it.touch(read, readBin)
+	refs.set(p)
+	for range branchPrefetchPerTx - 1 {
+		select {
+		case next := <-p.work:
+			next.touch(read, readBin)
+			refs.set(p)
+		default:
+			return
 		}
 	}
 }
 
-func (it *prefetchItem) touch(read func(key []byte) []byte) {
-	if it.storage {
-		v3.PrefetchPath(read, it.account[:], it.slot[:], 64)
-		return
+func (it *prefetchItem) touch(read, readBin func(key []byte) []byte) {
+	switch it.size {
+	case 32:
+		v3.PrefetchPath(read, it.key[:32], nil)
+	case 64:
+		v3.PrefetchPath(read, it.key[:32], it.key[32:64])
+	default:
+		pbt.PrefetchPath(readBin, it.key[:it.size])
 	}
-	v3.PrefetchPath(read, it.account[:], nil, 0)
 }
