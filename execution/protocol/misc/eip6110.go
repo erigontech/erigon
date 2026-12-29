@@ -99,7 +99,7 @@ func validateDepositLog(data []byte) error {
 }
 
 // unpackDepositLog unpacks a serialized DepositEvent.
-func unpackDepositLog(data []byte) ([]byte, error) {
+func unpackDepositLog(data []byte) (*depositUnpacking, error) {
 	var du depositUnpacking
 	if err := validateDepositLog(data); err != nil {
 		return nil, err
@@ -107,34 +107,42 @@ func unpackDepositLog(data []byte) ([]byte, error) {
 	if err := DepositABI.UnpackIntoInterface(&du, "DepositEvent", data); err != nil {
 		return nil, err
 	}
-	reqData := make([]byte, 0, depositRequestDataLen)
-	reqData = append(reqData, du.Pubkey...)
-	reqData = append(reqData, du.WithdrawalCredentials...)
-	reqData = append(reqData, du.Amount...)
-	reqData = append(reqData, du.Signature...)
-	reqData = append(reqData, du.Index...)
-
-	return reqData, nil
+	return &du, nil
 }
 
 // ParseDepositLogs extracts the EIP-6110 deposit values from logs emitted by
 // BeaconDepositContract and returns a FlatRequest object ptr
 func ParseDepositLogs(logs []*types.Log, depositContractAddress common.Address) (*types.FlatRequest, error) {
+	return ParseDepositReceipts(types.Receipts{{Logs: logs}}, depositContractAddress)
+}
+
+func ParseDepositReceipts(receipts types.Receipts, depositContractAddress common.Address) (*types.FlatRequest, error) {
 	if depositContractAddress == (common.Address{}) {
 		log.Warn("Error in ParseDepositLogs - depositContractAddress is 0x0")
 	}
-	reqData := make([]byte, 0, len(logs)*depositRequestDataLen)
-	for _, l := range logs {
-		if l.Address == depositContractAddress && len(l.Topics) > 0 && l.Topics[0] == depositTopic {
+	var deposits []*depositUnpacking
+	for _, receipt := range receipts {
+		for _, l := range receipt.Logs {
+			if l.Address != depositContractAddress || len(l.Topics) == 0 || l.Topics[0] != depositTopic {
+				continue
+			}
 			d, err := unpackDepositLog(l.Data)
 			if err != nil {
 				return nil, fmt.Errorf("unable to parse deposit data: %w", err)
 			}
-			reqData = append(reqData, d...)
+			deposits = append(deposits, d)
 		}
 	}
-	if len(reqData) > 0 {
-		return &types.FlatRequest{Type: types.DepositRequestType, RequestData: reqData}, nil
+	if len(deposits) == 0 {
+		return nil, nil
 	}
-	return nil, nil
+	reqData := make([]byte, 0, len(deposits)*depositRequestDataLen)
+	for _, d := range deposits {
+		reqData = append(reqData, d.Pubkey...)
+		reqData = append(reqData, d.WithdrawalCredentials...)
+		reqData = append(reqData, d.Amount...)
+		reqData = append(reqData, d.Signature...)
+		reqData = append(reqData, d.Index...)
+	}
+	return &types.FlatRequest{Type: types.DepositRequestType, RequestData: reqData}, nil
 }

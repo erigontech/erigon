@@ -18,6 +18,8 @@ package merge
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -30,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
@@ -266,6 +269,94 @@ func TestFinalizeWithdrawalStateErrorPropagates(t *testing.T) {
 
 	require.ErrorIs(t, err, boom)
 	require.Contains(t, err.Error(), "withdrawal 7")
+}
+
+func depositLog(t testing.TB, seed byte) (*types.Log, []byte) {
+	t.Helper()
+	event := misc.DepositABI.Events["DepositEvent"]
+	flat := make([]byte, 192)
+	for i := range flat {
+		flat[i] = seed + byte(i)
+	}
+	data, err := event.Inputs.Pack(flat[:48], flat[48:80], flat[80:88], flat[88:184], flat[184:])
+	require.NoError(t, err)
+	return &types.Log{Address: chainspec.Mainnet.Config.DepositContract, Topics: []common.Hash{event.ID}, Data: data}, flat
+}
+
+func pragueState(t testing.TB) *state.TransactionState {
+	t.Helper()
+	cfg := chainspec.Mainnet.Config
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	for _, addr := range []accounts.Address{cfg.GetWithdrawalRequestContract(), cfg.GetConsolidationRequestContract()} {
+		if err := ts.SetCode(addr, []byte{0}, tracing.CodeChangeGenesis); err != nil {
+			t.Error(err)
+		}
+	}
+	return ts
+}
+
+func TestFinalizeDepositRequests(t *testing.T) {
+	cfg := chainspec.Mainnet.Config
+	a, first := depositLog(t, 1)
+	b, second := depositLog(t, 2)
+	c, third := depositLog(t, 3)
+	other := types.Logs{{Topics: a.Topics}, {Address: a.Address}, {Address: a.Address, Topics: []common.Hash{{}}}}
+	receipts := types.Receipts{{Logs: types.Logs{a, other[0], b}}, {}, {Logs: types.Logs{other[1], c, other[2]}}}
+	want := types.FlatRequests{
+		{Type: types.DepositRequestType, RequestData: slices.Concat(first, second, third)},
+		{Type: types.WithdrawalRequestType, RequestData: []byte{1}},
+		{Type: types.ConsolidationRequestType, RequestData: []byte{2}},
+	}
+	var calls []accounts.Address
+	syscall := func(addr accounts.Address, _ []byte) ([]byte, error) {
+		calls = append(calls, addr)
+		return []byte{byte(len(calls))}, nil
+	}
+	engine := New(nil)
+	ts := pragueState(t)
+	header := &types.Header{Time: *cfg.PragueTime, RequestsHash: want.Hash()}
+	got, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, []accounts.Address{cfg.GetWithdrawalRequestContract(), cfg.GetConsolidationRequestContract()}, calls)
+
+	flat, err := misc.ParseDepositLogs(types.Logs{a, b, c}, cfg.DepositContract)
+	require.NoError(t, err)
+	require.Equal(t, &want[0], flat)
+
+	header.RequestsHash = types.FlatRequests{}.Hash()
+	empty := func(accounts.Address, []byte) ([]byte, error) { return nil, nil }
+	got, err = engine.Finalize(cfg, header, ts, nil, types.Receipts{{Logs: other}}, nil, nil, empty, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, types.FlatRequests{}, got)
+}
+
+func TestFinalizeDepositErrors(t *testing.T) {
+	cfg := chainspec.Mainnet.Config
+	header := &types.Header{Number: *uint256.NewInt(7), Time: *cfg.PragueTime}
+	valid, _ := depositLog(t, 1)
+	bad, _ := depositLog(t, 2)
+	bad.Data[0] = 1
+	receipts := types.Receipts{{Logs: types.Logs{valid, bad}}, nil, nil}
+	engine := New(nil)
+	ts := pragueState(t)
+	syscall := func(accounts.Address, []byte) ([]byte, error) {
+		t.Fatal("unexpected request syscall")
+		return nil, nil
+	}
+	got, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
+	require.Nil(t, got)
+	require.EqualError(t, err, fmt.Sprintf("nil receipt: block [7 0 0 0], txId 1, receipts %s", receipts))
+
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts[:1], nil, nil, syscall, false, log.New())
+	require.Nil(t, got)
+	require.ErrorIs(t, err, misc.ErrInvalidDepositLog)
+	require.EqualError(t, err, "error: could not parse requests logs: unable to parse deposit data: "+misc.ErrInvalidDepositLog.Error())
+
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, true, log.New())
+	require.NoError(t, err)
+	require.Nil(t, got)
 }
 
 type blockDerivedL2 struct{}
