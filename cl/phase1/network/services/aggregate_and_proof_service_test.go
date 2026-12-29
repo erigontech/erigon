@@ -1277,30 +1277,129 @@ func TestAggregateAndProofImmediateRetryReturnsAlreadySeenOnlyForSameAggregate(t
 	require.NotErrorIs(t, err, ErrAggregatorAlreadySeen, "an exact retry after the window must not be allowed to publish again")
 }
 
-func TestAggregateAndProofSeenDuringCommitteeLookupIsIgnoredBeforeBitsLength(t *testing.T) {
-	agg, s := getAggregateAndProofAndState()
-	service, syncedData, fc := setupAggregateAndProofTest(t)
+func setupLateSeenAggregate(t *testing.T, version clparams.StateVersion) (*SignedAggregateAndProofForGossip, *state.CachingBeaconState, *aggregateAndProofServiceImpl, *lateBlockForkChoice) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+	cfg.FuluForkEpoch, cfg.GloasForkEpoch = math.MaxUint64, math.MaxUint64
+	if version >= clparams.GloasVersion {
+		cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
+	}
+	agg, s := getAggregateAndProofAndStateForVersion(t, version)
+	service, syncedData, fc := setupAggregateAndProofTestWithConfig(t, &cfg)
 	require.NoError(t, syncedData.OnHeadState(s))
-	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
-	committee, err := s.GetBeaconCommitee(data.Slot, data.CommitteeIndex)
-	require.NoError(t, err)
-	agg.SignedAggregateAndProof.Message.Aggregate.AggregationBits = aggregationBitsWithLength(len(committee)+1, false, 2048)
-	fc.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-	fc.Ancestors[s.FinalizedCheckpoint().Epoch*32] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-	fc.Ancestors[data.Slot] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
-	fc.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+	prepareTargetShufflingAggregate(t, s, fc, agg, nil, true)
+	fc.HeadLacksTargetShuffling = false
+	forkChoice := &lateBlockForkChoice{ForkChoiceStorageMock: fc}
 	impl := service.(*aggregateAndProofServiceImpl)
-	impl.forkchoiceStore = &lateBlockForkChoice{ForkChoiceStorageMock: fc, onCommitteeLookup: func() {
-		seenData, bits := distinctAggregateBits()
-		require.NoError(t, impl.seenAggreatorIndexes.add(seenAggregateIndex{
-			epoch: data.Target.Epoch,
-			index: agg.SignedAggregateAndProof.Message.AggregatorIndex,
-		}, common.Hash{0x81}, seenData, bits, false))
-	}}
+	impl.forkchoiceStore = forkChoice
+	return agg, s, impl, forkChoice
+}
 
-	err = service.ProcessMessage(t.Context(), nil, agg)
-	require.ErrorIs(t, err, ErrIgnore)
-	require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+func TestAggregateAndProofSeenDuringCommitteeLookupIsIgnoredBeforeRejects(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		version    clparams.StateVersion
+		setup      func(t *testing.T, aggregate *solid.Attestation, s *state.CachingBeaconState, forkChoice *lateBlockForkChoice)
+		wantReject string
+	}{
+		{
+			name:    "invalid signature before the target state build",
+			version: clparams.ElectraVersion,
+			setup: func(_ *testing.T, _ *solid.Attestation, _ *state.CachingBeaconState, forkChoice *lateBlockForkChoice) {
+				forkChoice.HeadLacksTargetShuffling = true
+				blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
+			},
+			wantReject: ErrInvalidBlsSignature.Error(),
+		},
+		{
+			name:    "committee index out of range",
+			version: clparams.ElectraVersion,
+			setup: func(t *testing.T, aggregate *solid.Attestation, s *state.CachingBeaconState, _ *lateBlockForkChoice) {
+				aggregate.CommitteeBits = solid.NewBitVector(int(clparams.MainnetBeaconConfig.MaxCommitteesPerSlot))
+				require.NoError(t, aggregate.CommitteeBits.SetBitAt(int(s.CommitteeCount(aggregate.Data.Target.Epoch)), true))
+			},
+			wantReject: errCommitteeIndexOutOfRange.Error(),
+		},
+		{
+			name:    "payload index for a block from the same slot",
+			version: clparams.GloasVersion,
+			setup: func(_ *testing.T, aggregate *solid.Attestation, _ *state.CachingBeaconState, _ *lateBlockForkChoice) {
+				aggregate.Data.CommitteeIndex = 1
+			},
+			wantReject: "must be 0 when block.slot == aggregate.data.slot",
+		},
+		{
+			name:    "one aggregation bit more than the committee size",
+			version: clparams.ElectraVersion,
+			setup: func(_ *testing.T, aggregate *solid.Attestation, _ *state.CachingBeaconState, _ *lateBlockForkChoice) {
+				aggregate.AggregationBits = solid.BitlistFromBytes([]byte{1, 2}, 2048)
+			},
+			wantReject: "does not match committee size",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			agg, s, service, forkChoice := setupLateSeenAggregate(t, tt.version)
+			message := agg.SignedAggregateAndProof.Message
+			tt.setup(t, message.Aggregate, s, forkChoice)
+
+			err := service.ProcessMessage(t.Context(), nil, agg)
+			require.ErrorContains(t, err, tt.wantReject)
+			require.NotErrorIs(t, err, ErrIgnore)
+
+			forkChoice.onCommitteeLookup = func() {
+				seenData, bits := distinctAggregateBits()
+				require.NoError(t, service.seenAggreatorIndexes.add(seenAggregateIndex{
+					epoch: message.Aggregate.Data.Target.Epoch,
+					index: message.AggregatorIndex,
+				}, common.Hash{0x81}, seenData, bits, false))
+			}
+			err = service.ProcessMessage(t.Context(), nil, agg)
+			require.ErrorIs(t, err, ErrIgnore)
+			require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+		})
+	}
+}
+
+// The API publishes an aggregate again on ErrAggregatorAlreadySeen, so the payload must still be checked first.
+func TestAggregateAndProofImmediateRetryDuringCommitteeLookupChecksGloasPayload(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		verified bool
+	}{
+		{name: "verified payload", verified: true},
+		{name: "invalidated payload"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			agg, _, service, forkChoice := setupLateSeenAggregate(t, clparams.GloasVersion)
+			message := agg.SignedAggregateAndProof.Message
+			data := message.Aggregate.Data
+			data.CommitteeIndex = 1
+			agg.ImmediateProcess = true
+			forkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot - 1}
+			forkChoice.VerifiedPayloads = map[common.Hash]bool{data.BeaconBlockRoot: tt.verified}
+			if !tt.verified {
+				forkChoice.PayloadStatusByRootMap[data.BeaconBlockRoot] = execution_client.PayloadStatusInvalidated
+			}
+			forkChoice.onCommitteeLookup = func() {
+				root, err := agg.SignedAggregateAndProof.HashSSZ()
+				require.NoError(t, err)
+				seenData, bits := distinctAggregateBits()
+				require.NoError(t, service.seenAggreatorIndexes.add(seenAggregateIndex{
+					epoch: data.Target.Epoch,
+					index: message.AggregatorIndex,
+				}, root, seenData, bits, true))
+			}
+
+			err := service.ProcessMessage(t.Context(), nil, agg)
+			if tt.verified {
+				require.ErrorIs(t, err, ErrAggregatorAlreadySeen)
+				return
+			}
+			require.ErrorContains(t, err, "execution payload is invalid")
+			require.NotErrorIs(t, err, ErrAggregatorAlreadySeen)
+		})
+	}
 }
 
 // Mainnet can have MAX_COMMITTEES_PER_SLOT * TARGET_AGGREGATORS_PER_COMMITTEE aggregators per slot. An aggregator seen
@@ -2301,6 +2400,20 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			invalidSignature: true,
 			wantErr:          ErrInvalidBlsSignature,
 			wantBan:          true,
+		},
+		{
+			name:             "aggregator seen during the verification of an invalid signature",
+			cfg:              &electraCfg,
+			version:          clparams.ElectraVersion,
+			invalidSignature: true,
+			seen: func(_ *lateBlockForkChoice, ownAggregator, _ func()) {
+				record := sync.OnceFunc(ownAggregator)
+				blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+					record()
+					return false, nil
+				})
+			},
+			wantErr: ErrAggregatorAlreadyKnown,
 		},
 		{
 			name:            "payload index for a block from the same slot",

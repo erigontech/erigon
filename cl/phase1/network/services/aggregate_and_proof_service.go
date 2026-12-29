@@ -437,6 +437,16 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		a.beaconCfg.SlotsPerEpoch, func() error { return a.verifyAggregateBeforeBuild(aggregateAndProof) },
 		claimTargetStateBuild(a.targetStateBuildClaims, aggregateAndProof.SignedAggregateAndProof.Message.AggregatorIndex, target.Epoch),
 	)
+	// [IGNORE] Checked again before every later REJECT, including one from the lookup itself, since another aggregate can
+	// be claimed for the aggregator, or cover these bits, during the committee lookup.
+	if seenErr := a.seenAggreatorIndexes.lookup(seenIndex, seenData, bits, aggregateAndProof.ImmediateProcess, aggregateRoot); seenErr != nil {
+		if errors.Is(seenErr, ErrAggregatorAlreadySeen) {
+			if err := checkFinalizedAndPayload(); err != nil {
+				return err
+			}
+		}
+		return seenErr
+	}
 	if err != nil {
 		return err
 	}
@@ -446,11 +456,6 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 
 	if err := checkFinalizedAndPayload(); err != nil {
-		return err
-	}
-	// [IGNORE] Checked again, since another aggregate can be claimed for the aggregator, or cover these bits, during the
-	// committee lookup.
-	if err := a.seenAggreatorIndexes.lookup(seenIndex, seenData, bits, aggregateAndProof.ImmediateProcess, aggregateRoot); err != nil {
 		return err
 	}
 
