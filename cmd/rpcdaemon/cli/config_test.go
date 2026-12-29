@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -119,10 +120,15 @@ func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
 		name string
 		v3   bool
 		file string
+		late bool
 		stop bool
 	}{
 		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
 		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
+		{name: "legacy file after v3 check", v3: true, file: "v2.0-commitment.0-1.kv", late: true, stop: true},
+		{name: "v3 file after legacy check", v3: false, file: "v3.0-commitment.0-1.kv", late: true, stop: true},
+		{name: "legacy history after v3 check", v3: true, file: "v2.0-commitment.0-1.v", late: true, stop: true},
+		{name: "v3 history after legacy check", v3: false, file: "v3.0-commitment.0-1.v", late: true, stop: true},
 		{name: "v3 rpcdaemon, v3 files", v3: true, file: "v3.0-commitment.0-1.kv"},
 		{name: "legacy rpcdaemon, legacy files", v3: false, file: "v2.0-commitment.0-1.kv"},
 		{name: "v3 rpcdaemon, no commitment files", v3: true},
@@ -133,12 +139,24 @@ func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
 			db := temporaltest.NewTestDB(t, dirs).(*temporal.DB)
 			blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
 			t.Cleanup(blocks.Close)
-			if tc.file != "" {
-				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			dir := dirs.SnapDomain
+			if filepath.Ext(tc.file) == ".v" {
+				dir = dirs.SnapHistory
 			}
-
+			openState := db.OpenStateSnapshots
+			if tc.late {
+				openState = func(ctx context.Context) error {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, tc.file), nil, 0o644))
+					err := db.OpenStateSnapshots(ctx)
+					require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+					require.ErrorContains(t, err, tc.file)
+					return err
+				}
+			} else if tc.file != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, tc.file), nil, 0o644))
+			}
 			var stopped, reopened bool
-			reopenSnapshots(t.Context(), dirs, blocks, db, func() { reopened = true }, log.New(), func() { stopped = true })
+			reopenSnapshots(t.Context(), dirs, blocks, openState, func() { reopened = true }, log.New(), func() { stopped = true })
 			require.Equal(t, tc.stop, stopped)
 			require.Equal(t, !tc.stop, reopened)
 		})

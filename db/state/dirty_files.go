@@ -334,14 +334,32 @@ func (i *FilesItem) closeFilesAndRemove() {
 
 var filterDirtyFilesReCache sync.Map // pattern string → *regexp.Regexp
 
-func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+func dirtyFilePattern(filenameBase, ext string) *regexp.Regexp {
 	pattern := `^v(\d+(?:\.\d+)?)-` + filenameBase + `\.(\d+)-(\d+)\.` + ext + `$`
 	reVal, ok := filterDirtyFilesReCache.Load(pattern)
 	if !ok {
 		re := regexp.MustCompile(pattern)
 		reVal, _ = filterDirtyFilesReCache.LoadOrStore(pattern, re)
 	}
-	re := reVal.(*regexp.Regexp)
+	return reVal.(*regexp.Regexp)
+}
+
+func checkFileVersions(names []string, base, ext string, supported version.Versions) error {
+	pattern := dirtyFilePattern(base, ext)
+	for _, name := range names {
+		if !pattern.MatchString(name) {
+			continue
+		}
+		v, err := version.ParseVersion(name)
+		if err != nil || !supported.Supports(v) {
+			return fmt.Errorf("snapshot %s: %w (supported %s to v%d.x)", name, version.ErrVersionIsNotSupported, supported.MinSupported, supported.Current.Major)
+		}
+	}
+	return nil
+}
+
+func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+	re := dirtyFilePattern(filenameBase, ext)
 	var err error
 
 	for _, name := range fileNames {
