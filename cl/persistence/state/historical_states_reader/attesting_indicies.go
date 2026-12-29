@@ -101,7 +101,7 @@ func (r *HistoricalStatesReader) ComputeCommittee(mix common.Hash, indicies []ui
 	cfg := r.cfg
 	lenIndicies := uint64(len(indicies))
 	if lenIndicies == 0 {
-		return nil, fmt.Errorf("%w: no active validator indices for epoch %d", state_accessors.ErrHistoryRebuildRequired, slot/cfg.SlotsPerEpoch)
+		return nil, fmt.Errorf("%w at slot %d", ErrActiveIndiciesUnavailable, slot)
 	}
 
 	start := (lenIndicies * index) / count
