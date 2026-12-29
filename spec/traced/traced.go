@@ -2844,11 +2844,11 @@ var ManifestexchangeTransitionalOffer = Translation{
 //   - Lookup.independentOfResidency, in spec/lean/Archival/Lookup.lean
 //   - Lookup.naming_from_residency_unnames_an_absent_type, in spec/lean/Archival/Lookup.lean
 //
-// Code hash a570d5205574be25; a test runs it.
+// Code hash a4a1354207337af3; a test runs it.
 var ManifestexchangeV2ToPeerManifest = Translation{
 	File:     "node/components/manifest_exchange/convert.go",
 	Decl:     "v2ToPeerManifest",
-	Hash:     "a570d5205574be25",
+	Hash:     "a4a1354207337af3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_naming_read_off_the_name_ignores_residency,
@@ -3346,11 +3346,11 @@ var FlowOrchestratorWants = Translation{
 //   - Lookup.a_stale_holding_does_not_cover_itself, in spec/lean/Archival/Lookup.lean
 //   - Lookup.coveredNow, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 466ef793a669a8f7; a test runs it.
+// Code hash 289bdb7278ab962b; a test runs it.
 var FlowOrchestratorRequestGapsFor = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.requestGapsFor",
-	Hash:     "466ef793a669a8f7",
+	Hash:     "289bdb7278ab962b",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_settled_holding_still_covers,
@@ -3774,11 +3774,11 @@ var StorageProviderWithdrawNamespaces = Translation{
 //
 // The code is [github.com/erigontech/erigon/node/components/storage.Provider.FinalizeUnwind].
 //
-// Code hash 058bc7f5b605a1ab; a test runs it.
+// Code hash 7e6ecb80a0d97f06; a test runs it.
 var StorageProviderFinalizeUnwind = Translation{
 	File:     "node/components/storage/provider_unwind_finalize.go",
 	Decl:     "Provider.FinalizeUnwind",
-	Hash:     "058bc7f5b605a1ab",
+	Hash:     "7e6ecb80a0d97f06",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Teardown,

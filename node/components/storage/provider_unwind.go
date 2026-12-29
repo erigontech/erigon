@@ -24,6 +24,7 @@ import (
 	"strings"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -69,6 +70,13 @@ func (p *Provider) Unwind(ctx context.Context, toBlock uint64, opts UnwindOpts) 
 		return fmt.Errorf("storage.Provider.Unwind: opts.Tx is nil")
 	}
 	ctx = p.specCtx(ctx)
+
+	// The target goes down in the cut's own tx, before anything stages work
+	// against it. Files above it come off after the commit, so the record is
+	// what accounts for them until they do.
+	if err := kvcfg.SetUnwindTo(opts.Tx, toBlock); err != nil {
+		return fmt.Errorf("storage.Provider.Unwind: record target: %w", err)
+	}
 
 	// Pre-condition: every block-snapshot .seg file on disk past
 	// toBlock MUST be known to Inventory so the trim pass catches it.

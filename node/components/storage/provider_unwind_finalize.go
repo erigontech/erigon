@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/snapshotsync/fileset"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
@@ -69,7 +70,10 @@ func (p *Provider) FinalizeUnwind() error {
 	hadRemovals := regen != nil && len(regen.removals) > 0
 	hadDisables := regen != nil && len(regen.disables) > 0
 	if (staged == nil || len(staged.names) == 0) && rebuilt == nil && !hadRegen && !hadHistoryPairs && !hadRemovals && !hadDisables {
-		return nil
+		// A cut above the frozen tip takes no file, so there is nothing to do
+		// and nothing left outstanding. Leaving the record standing would bound
+		// every later start by a target already reached.
+		return p.clearUnwindRecord(context.Background())
 	}
 
 	// Before any file goes: the refusal is recorded, the offer withdrawn and the
@@ -605,7 +609,18 @@ func (p *Provider) FinalizeUnwind() error {
 			p.eventBus.Publish(req)
 		}
 	}
-	return nil
+	// Last, because the record stands for exactly this work.
+	return p.clearUnwindRecord(context.Background())
+}
+
+// clearUnwindRecord discharges the cut's record of its target. Only the work
+// the record stands for may do it: while it stands, a start treats the files
+// above the target as the node's to remove rather than as coverage.
+func (p *Provider) clearUnwindRecord(ctx context.Context) error {
+	if p.ChainDB == nil {
+		return nil
+	}
+	return p.ChainDB.Update(ctx, kvcfg.ClearUnwindTo)
 }
 
 // sweepBlockOrphansPastBlock walks p.snapDir and removes any file

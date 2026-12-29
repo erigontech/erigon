@@ -1393,7 +1393,7 @@
       "Lookup.independentOfResidency",
       "Lookup.naming_from_residency_unnames_an_absent_type"
     ],
-    "hash": "a570d5205574be25",
+    "hash": "a4a1354207337af3",
     "evidence": "exercised"
   },
   {
@@ -1636,7 +1636,7 @@
       "Lookup.a_stale_holding_does_not_cover_itself",
       "Lookup.coveredNow"
     ],
-    "hash": "466ef793a669a8f7",
+    "hash": "289bdb7278ab962b",
     "evidence": "exercised"
   },
   {
@@ -1853,7 +1853,7 @@
       "Lookup.writing_stops_before_the_files_go",
       "Ownership.a_stranded_claim_belongs_to_nobody"
     ],
-    "hash": "058bc7f5b605a1ab",
+    "hash": "7e6ecb80a0d97f06",
     "evidence": "exercised"
   },
   {

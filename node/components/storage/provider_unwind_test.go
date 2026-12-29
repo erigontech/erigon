@@ -28,10 +28,13 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-// stubRwTx satisfies kv.TemporalRwTx for the purpose of being non-nil;
-// no method on it is exercised because Provider.Unwind in commit 2b
-// returns the not-yet-implemented error before any tx work happens.
+// stubRwTx satisfies kv.TemporalRwTx for the purpose of being non-nil. Put is
+// the one method implemented, so the cut's record of its target lands
+// somewhere; every sub-op below it fails on this fixture's missing deps before
+// reaching the tx.
 type stubRwTx struct{ kv.TemporalRwTx }
+
+func (stubRwTx) Put(_ string, _, _ []byte) error { return nil }
 
 func TestProviderUnwind_RejectsNilTx(t *testing.T) {
 	t.Parallel()

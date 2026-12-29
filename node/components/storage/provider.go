@@ -1203,6 +1203,13 @@ func (p *Provider) Initialize(deps Deps) error {
 	// per-case recovery rule.
 	p.recoverOrphanRegenSidecars()
 
+	// After the sidecar rollback, because that leaves the datadir in the shape
+	// a committed-but-unfinalised cut has, and before the forward-only reset
+	// reads the frontier: the resume is what makes that frontier right.
+	if err := p.resumeRecordedUnwind(ctx); err != nil {
+		return err
+	}
+
 	p.started = true
 	return nil
 }
