@@ -2148,11 +2148,11 @@ var StateFilesItemIsRawTxN = Translation{
 //   - Coordinates.an_in_flight_range_does_not_lower_coverage, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.retrieved, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 1c5d331ab05ab36d; a test runs it.
+// Code hash c8aee2025f1a64d3; a test runs it.
 var StateCalcVisibleFiles = Translation{
 	File:     "db/state/dirty_files.go",
 	Decl:     "calcVisibleFiles",
-	Hash:     "1c5d331ab05ab36d",
+	Hash:     "c8aee2025f1a64d3",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_an_in_flight_range_does_not_lower_coverage,
@@ -3428,11 +3428,11 @@ var FlowOrchestratorWants = Translation{
 //   - Lookup.retention_does_not_lift_the_cut, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_cut_stops_bounding_once_the_replay_reaches_it, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 4e6e1bef8ae8f086; a test runs it.
+// Code hash 881338d2e50135d0; a test runs it.
 var FlowOrchestratorAboveTheCut = Translation{
 	File:     "node/components/storage/flow/orchestrator.go",
 	Decl:     "Orchestrator.aboveTheCut",
-	Hash:     "4e6e1bef8ae8f086",
+	Hash:     "881338d2e50135d0",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_a_range_past_a_standing_cut_is_not_fetched,

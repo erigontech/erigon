@@ -1038,7 +1038,7 @@
       "Coordinates.an_in_flight_range_does_not_lower_coverage",
       "Coordinates.retrieved"
     ],
-    "hash": "1c5d331ab05ab36d",
+    "hash": "c8aee2025f1a64d3",
     "evidence": "exercised"
   },
   {
@@ -1678,7 +1678,7 @@
       "Lookup.retention_does_not_lift_the_cut",
       "Lookup.the_cut_stops_bounding_once_the_replay_reaches_it"
     ],
-    "hash": "4e6e1bef8ae8f086",
+    "hash": "881338d2e50135d0",
     "evidence": "exercised"
   },
   {
