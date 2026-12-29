@@ -60,14 +60,22 @@ import (
 	"github.com/erigontech/erigon/rpc/transactions"
 )
 
-const defaultQueryScanBudget = 10 * time.Second
+const (
+	defaultQueryScanBudget   = 10 * time.Second
+	defaultQueryIndexWindow  = 50_000
+	minQueryIndexWindow      = 10_000
+	maxQueryIndexWindow      = 1_000_000
+	fastIndexWindowThreshold = 100 * time.Millisecond
+	slowIndexWindowThreshold = time.Second
+)
 
 // QueryAPIImpl serves the MIP-16 eth_query* methods: block-aligned, paginated history queries.
 type QueryAPIImpl struct {
 	*BaseAPI
-	db         kv.TemporalRoDB
-	maxObjects int
-	scanBudget time.Duration
+	db          kv.TemporalRoDB
+	maxObjects  int
+	scanBudget  time.Duration
+	indexWindow uint64
 }
 
 func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, maxObjects int) *QueryAPIImpl {
@@ -286,7 +294,7 @@ type queryRequest struct {
 // visitFunc ends a block of the scan; page is every object found so far, the block's objects last.
 type visitFunc func(block uint64, page []queryObject) (bool, error)
 
-type scanFunc func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, visit visitFunc) error
+type scanFunc func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc) error
 
 var queryFieldNames = map[string]map[string]bool{
 	"blocks": func() map[string]bool {
@@ -609,7 +617,7 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 	deadline := start.Add(budget)
 	var page []queryObject
 	cursor, done := to, false
-	err = scan(ctx, tx, r, from, to, func(block uint64, objs []queryObject) (bool, error) {
+	err = scan(ctx, tx, r, from, to, deadline, func(block uint64, objs []queryObject) (bool, error) {
 		if api.maxObjects > 0 && len(objs) > api.maxObjects {
 			if block == from {
 				return true, &rpc.CustomError{Code: -32005, Message: "query exceeds the server budget within its first block"}
@@ -776,9 +784,60 @@ func (r *queryRequest) by() order.By {
 	return order.Asc
 }
 
+// scanIndexWindows runs fn over [from, to] in adaptive block windows when windowed is true
+// (multi-clause IndexJoin, where stream.Intersect scans eagerly), doubling fast windows up to
+// maxQueryIndexWindow and shrinking slow ones so disjoint indexes stay within the scan budget.
+func (api *QueryAPIImpl) scanIndexWindows(ctx context.Context, from, to uint64, desc, windowed bool, fn func(winFrom, winTo uint64) (bool, error)) error {
+	if !windowed {
+		_, err := fn(from, to)
+		return err
+	}
+	win := api.indexWindow
+	if win == 0 {
+		win = defaultQueryIndexWindow
+	}
+	minWin := min(win, uint64(minQueryIndexWindow))
+	maxWin := max(win, uint64(maxQueryIndexWindow))
+	for cur := from; ; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var end uint64
+		if desc {
+			if cur-to < win {
+				end = to
+			} else {
+				end = cur - win + 1
+			}
+		} else {
+			if to-cur < win {
+				end = to
+			} else {
+				end = cur + win - 1
+			}
+		}
+		started := time.Now()
+		done, err := fn(cur, end)
+		if err != nil || done || end == to {
+			return err
+		}
+		elapsed := time.Since(started)
+		if elapsed < fastIndexWindowThreshold {
+			win = min(win*2, maxWin)
+		} else if elapsed >= slowIndexWindowThreshold {
+			win = max(win/2, minWin)
+		}
+		if desc {
+			cur = end - 1
+		} else {
+			cur = end + 1
+		}
+	}
+}
+
 // QueryBlocks implements eth_queryBlocks.
 func (api *QueryAPIImpl) QueryBlocks(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
-	return api.run(ctx, req, queryKind{primary: "blocks", filters: []string{"miner"}}, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, visit visitFunc) error {
+	return api.run(ctx, req, queryKind{primary: "blocks", filters: []string{"miner"}}, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
 		minerOK, err := r.addressFilter("miner")
 		if err != nil {
 			return err
@@ -829,7 +888,7 @@ func parseTopicsFilter(v json.RawMessage) ([][]common.Hash, error) {
 // logs of each candidate block are matched exactly as eth_getLogs matches them.
 func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
 	k := queryKind{primary: "logs", relations: []string{"transactions", "blocks"}, filters: []string{"address", "topics"}}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, visit visitFunc) error {
+	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
 		var crit filters.FilterCriteria
 		var err error
 		if v, ok := r.filter["address"]; ok {
@@ -848,66 +907,73 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 		if err := api.checkLogsAvailable(ctx, tx, min(from, to), max(from, to), crit); err != nil {
 			return err
 		}
-		txNums, err := applyFiltersV3(api._txNumReader, tx, min(from, to), max(from, to), crit, r.by())
-		if err != nil {
-			return err
-		}
-		it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), from)
-		defer it.Close()
 		cfg, err := api.chainConfig(ctx, tx)
 		if err != nil {
 			return err
 		}
 		match := types.NewLogFilter(crit.Addresses, crit.Topics)
-		var header *types.Header
-		var block *types.Block
-		var txnHashes []common.Hash
-		var cacheable bool
+		windowed := len(logIndexClauses(crit)) > 1
 		var page []queryObject
 		var logs types.Logs
-		for it.HasNext() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
+		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
+			txNums, err := applyFiltersV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), crit, r.by())
 			if err != nil {
-				return err
+				return true, err
 			}
-			if blockChanged && header != nil {
+			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
+			defer it.Close()
+			var header *types.Header
+			var block *types.Block
+			var txnHashes []common.Hash
+			var cacheable bool
+			for it.HasNext() {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
+				if err != nil {
+					return true, err
+				}
+				if blockChanged && header != nil {
+					if done, err := visit(header.Number.Uint64(), page); err != nil || done {
+						return true, err
+					}
+				}
+				if blockChanged {
+					if header, block, err = api.queryHeaderAndBlock(ctx, tx, blockNum); err != nil {
+						return true, err
+					}
+					txnHashes = nil
+					if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
+						txnHashes = b.txnHashes
+					}
+					cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
+				}
+				if isSystemTxn {
+					continue
+				}
+				receipt, err := api.queryLogReceipt(ctx, tx, cfg, header, block, txnHashes, cacheable, txIndex, txNum)
+				if err != nil {
+					return true, err
+				}
+				logs = receipt.Logs.AppendFilteredLogs(logs[:0], match, header.Time, 0)
+				if r.desc {
+					slices.Reverse(logs)
+				}
+				for _, l := range logs {
+					page = append(page, queryObject{block: blockNum, txIndex: txIndex, txNum: txNum, parts: [2]jsonstream.Marshaler{l}})
+				}
+			}
+			if header != nil {
 				if done, err := visit(header.Number.Uint64(), page); err != nil || done {
-					return err
+					return true, err
 				}
 			}
-			if blockChanged {
-				if header, block, err = api.queryHeaderAndBlock(ctx, tx, blockNum); err != nil {
-					return err
-				}
-				txnHashes = nil
-				if b, ok := api.blockTxnHashesLRU.Get(header.Hash()); ok {
-					txnHashes = b.txnHashes
-				}
-				cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
+			if windowed && (header == nil || header.Number.Uint64() != winTo) {
+				return visit(winTo, page)
 			}
-			if isSystemTxn {
-				continue
-			}
-			receipt, err := api.queryLogReceipt(ctx, tx, cfg, header, block, txnHashes, cacheable, txIndex, txNum)
-			if err != nil {
-				return err
-			}
-			logs = receipt.Logs.AppendFilteredLogs(logs[:0], match, header.Time, 0)
-			if r.desc {
-				slices.Reverse(logs)
-			}
-			for _, l := range logs {
-				page = append(page, queryObject{block: blockNum, txIndex: txIndex, txNum: txNum, parts: [2]jsonstream.Marshaler{l}})
-			}
-		}
-		if header == nil {
-			return nil
-		}
-		_, err = visit(header.Number.Uint64(), page)
-		return err
+			return false, nil
+		})
 	})
 }
 
@@ -1077,7 +1143,7 @@ func callTreeClauses(r *queryRequest) ([][]kv.IndexKey, error) {
 // QueryTransactions implements eth_queryTransactions.
 func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
 	k := queryKind{primary: "transactions", relations: []string{"blocks"}, filters: []string{"from", "to", "selector"}}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, visit visitFunc) error {
+	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
 		fromOK, toOK, selectorOK, err := callFilters(r)
 		if err != nil {
 			return err
@@ -1161,46 +1227,53 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				return visit(n, page)
 			})
 		}
-		txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(from, to), max(from, to), clauses, r.by())
-		if err != nil {
-			return err
-		}
-		it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), from)
-		defer it.Close()
-		var block *types.Block
-		var cacheable bool
-		var postState *receipts.PostStateInfo
-		for it.HasNext() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
+		windowed := len(clauses) > 1
+		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
+			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
 			if err != nil {
-				return err
+				return true, err
 			}
-			if blockChanged && block != nil {
+			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
+			defer it.Close()
+			var block *types.Block
+			var cacheable bool
+			var postState *receipts.PostStateInfo
+			for it.HasNext() {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
+				if err != nil {
+					return true, err
+				}
+				if blockChanged && block != nil {
+					if done, err := visit(block.NumberU64(), page); err != nil || done {
+						return true, err
+					}
+				}
+				if blockChanged {
+					if block, err = api.queryBlock(ctx, tx, blockNum); err != nil {
+						return true, err
+					}
+					cacheable, postState = receiptCtx(block)
+				}
+				if isSystemTxn {
+					continue
+				}
+				if err := add(block, txIndex, txNum, cacheable, postState); err != nil {
+					return true, err
+				}
+			}
+			if block != nil {
 				if done, err := visit(block.NumberU64(), page); err != nil || done {
-					return err
+					return true, err
 				}
 			}
-			if blockChanged {
-				if block, err = api.queryBlock(ctx, tx, blockNum); err != nil {
-					return err
-				}
-				cacheable, postState = receiptCtx(block)
+			if windowed && (block == nil || block.NumberU64() != winTo) {
+				return visit(winTo, page)
 			}
-			if isSystemTxn {
-				continue
-			}
-			if err := add(block, txIndex, txNum, cacheable, postState); err != nil {
-				return err
-			}
-		}
-		if block == nil {
-			return nil
-		}
-		_, err = visit(block.NumberU64(), page)
-		return err
+			return false, nil
+		})
 	})
 }
 
@@ -1642,7 +1715,7 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 	if primary == "transfers" {
 		k.filters = []string{"from", "to", "includeReverted"}
 	}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, visit visitFunc) error {
+	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc) error {
 		fromOK, toOK, selectorOK, err := callFilters(r)
 		if err != nil {
 			return err
@@ -1697,59 +1770,89 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				return visit(n, page)
 			})
 		}
-		txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(from, to), max(from, to), clauses, r.by())
-		if err != nil {
-			return err
-		}
-		it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), from)
-		defer it.Close()
 		txCap := 128
 		if r.target > 0 && r.target < 128 {
 			txCap = max(int(r.target), 16)
 		}
 		var jobs []traceJob
-		flush := func() (bool, error) {
-			if len(jobs) == 0 {
-				return false, nil
-			}
-			results, err := api.traceBatch(ctx, tx, cfg, jobs, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
+		windowed := len(clauses) > 1
+		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
+			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
 			if err != nil {
 				return true, err
 			}
-			for i, job := range jobs {
-				for j := range results[i] {
-					page = append(page, queryObject{block: job.blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&results[i][j]}})
+			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
+			defer it.Close()
+			var lastVisited uint64
+			var hasVisited bool
+			visitBlock := func(b uint64) (bool, error) {
+				lastVisited, hasVisited = b, true
+				return visit(b, page)
+			}
+			flush := func() (bool, error) {
+				if len(jobs) == 0 {
+					return false, nil
 				}
-				if i+1 < len(jobs) && jobs[i+1].blockNum == job.blockNum {
-					continue
+				results, err := api.traceBatch(ctx, tx, cfg, jobs, r.desc, includeReverted, fromOK, toOK, selectorOK, keep)
+				if err != nil {
+					return true, err
 				}
-				if done, err := visit(job.blockNum, page); err != nil || done {
+				for i, job := range jobs {
+					for j := range results[i] {
+						page = append(page, queryObject{block: job.blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&results[i][j]}})
+					}
+					if i+1 < len(jobs) && jobs[i+1].blockNum == job.blockNum {
+						continue
+					}
+					if done, err := visitBlock(job.blockNum); err != nil || done {
+						return true, err
+					}
+				}
+				jobs = jobs[:0]
+				txCap = min(txCap*2, 256)
+				return false, nil
+			}
+			var lastBlock uint64
+			var hasBlock bool
+			for it.HasNext() {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
+				if err != nil {
+					return true, err
+				}
+				if blockChanged && hasBlock {
+					if len(jobs) >= txCap || (len(jobs) > 0 && time.Now().After(deadline)) {
+						if done, err := flush(); err != nil || done {
+							return true, err
+						}
+					} else if len(jobs) == 0 {
+						if done, err := visitBlock(lastBlock); err != nil || done {
+							return true, err
+						}
+					}
+				}
+				lastBlock, hasBlock = blockNum, true
+				if !isSystemTxn {
+					jobs = append(jobs, traceJob{blockNum: blockNum, index: txIndex, txNum: txNum})
+				}
+			}
+			if len(jobs) > 0 {
+				if done, err := flush(); err != nil || done {
 					return true, err
 				}
 			}
-			jobs = jobs[:0]
-			txCap = min(txCap*2, 256)
-			return false, nil
-		}
-		for it.HasNext() {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			txNum, blockNum, txIndex, _, isSystemTxn, blockChanged, err := it.Next()
-			if err != nil {
-				return err
-			}
-			if blockChanged && len(jobs) >= txCap {
-				if done, err := flush(); err != nil || done {
-					return err
+			if hasBlock && (!hasVisited || lastVisited != lastBlock) {
+				if done, err := visitBlock(lastBlock); err != nil || done {
+					return true, err
 				}
 			}
-			if !isSystemTxn {
-				jobs = append(jobs, traceJob{blockNum: blockNum, index: txIndex, txNum: txNum})
+			if windowed && (!hasVisited || lastVisited != winTo) {
+				return visitBlock(winTo)
 			}
-		}
-		_, err = flush()
-		return err
+			return false, nil
+		})
 	})
 }
 

@@ -1264,3 +1264,114 @@ func TestQueryScanBudgetWithoutContextDeadline(t *testing.T) {
 	}, "blocks")
 	require.Len(t, got, 20)
 }
+
+func TestQueryMultiClauseIndexWindowsCheckpointEmpty(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	c.query.indexWindow = 3
+	c.query.scanBudget = time.Nanosecond
+	sender := common.Address(c.m.Address)
+	unusedAddr := common.Address{0xff}
+	unusedTopic := common.Hash{0xff}
+
+	cases := []struct {
+		name   string
+		method func(context.Context, json.RawMessage) (*QueryResponse, error)
+		filter map[string]any
+	}{
+		{"logs", c.query.QueryLogs, map[string]any{"address": c.emitters[0], "topics": []common.Hash{unusedTopic}}},
+		{"transactions", c.query.QueryTransactions, map[string]any{"from": sender, "to": unusedAddr}},
+		{"traces", c.query.QueryTraces, map[string]any{"from": sender, "to": unusedAddr}},
+	}
+	for _, tc := range cases {
+		for _, ord := range []string{"asc", "desc"} {
+			t.Run(tc.name+"/"+ord, func(t *testing.T) {
+				from, to := hexutil.Uint64(1), hexutil.Uint64(20)
+				wantCursor := uint64(3)
+				if ord == "desc" {
+					from, to = to, from
+					wantCursor = 18
+				}
+				raw, err := json.Marshal(map[string]any{
+					"fromBlock": from, "toBlock": to, "order": ord, "target": "0x1", "filter": tc.filter,
+				})
+				require.NoError(t, err)
+				res, err := tc.method(context.Background(), raw)
+				require.NoError(t, err)
+				w := wire(t, res)
+				require.Equal(t, wantCursor, uint64(w.CursorBlock.Number))
+			})
+		}
+	}
+
+	// With normal scan budget, multi-clause windowed scans must match unwindowed results across asc/desc.
+	c.query.scanBudget = defaultQueryScanBudget
+	for _, ord := range []string{"asc", "desc"} {
+		from, to := hexutil.Uint64(1), hexutil.Uint64(20)
+		if ord == "desc" {
+			from, to = to, from
+		}
+		for _, tc := range []struct {
+			primary string
+			method  func(context.Context, json.RawMessage) (*QueryResponse, error)
+			filter  map[string]any
+		}{
+			{"logs", c.query.QueryLogs, map[string]any{"address": c.emitters[0], "topics": []common.Hash{c.topics[0]}}},
+			{"transactions", c.query.QueryTransactions, map[string]any{"from": sender, "to": c.emitters[0]}},
+			{"traces", c.query.QueryTraces, map[string]any{"from": sender, "to": c.emitters[0]}},
+		} {
+			req := map[string]any{"fromBlock": from, "toBlock": to, "order": ord, "target": "0x1000", "filter": tc.filter}
+			c.query.indexWindow = 3
+			windowed := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return tc.method(c.m.Ctx, b) }, maps.Clone(req), tc.primary)
+			c.query.indexWindow = 1000
+			single := queryAll(t, func(b json.RawMessage) (*QueryResponse, error) { return tc.method(c.m.Ctx, b) }, maps.Clone(req), tc.primary)
+			require.NotEmpty(t, single)
+			require.Equal(t, single, windowed, "%s/%s", tc.primary, ord)
+		}
+	}
+}
+
+func TestQueryTracesSystemTxOnlyRespectsScanBudget(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	h1, err := c.m.BlockReader.HeaderByNumber(c.m.Ctx, tx, 1)
+	require.NoError(t, err)
+	require.NotNil(t, h1)
+	coinbase := h1.Coinbase
+
+	// Verify coinbase appears in TracesToIdx (system tx reward) with zero user traces.
+	c.query.scanBudget = defaultQueryScanBudget
+	fullReq, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x14", "filter": map[string]any{"to": coinbase},
+	})
+	require.NoError(t, err)
+	fullRes, err := c.query.QueryTraces(context.Background(), fullReq)
+	require.NoError(t, err)
+	require.Empty(t, wire(t, fullRes).Data["traces"])
+
+	// With an expired scan budget, scanning system-tx-only candidates must still checkpoint and return early.
+	c.query.scanBudget = time.Nanosecond
+	for _, ord := range []string{"asc", "desc"} {
+		t.Run(ord, func(t *testing.T) {
+			from, to := hexutil.Uint64(1), hexutil.Uint64(20)
+			if ord == "desc" {
+				from, to = to, from
+			}
+			raw, err := json.Marshal(map[string]any{
+				"fromBlock": from, "toBlock": to, "order": ord, "target": "0x1", "filter": map[string]any{"to": coinbase},
+			})
+			require.NoError(t, err)
+			res, err := c.query.QueryTraces(context.Background(), raw)
+			require.NoError(t, err)
+			w := wire(t, res)
+			if ord == "asc" {
+				require.Less(t, uint64(w.CursorBlock.Number), uint64(20))
+			} else {
+				require.Greater(t, uint64(w.CursorBlock.Number), uint64(1))
+			}
+		})
+	}
+}
