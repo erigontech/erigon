@@ -740,6 +740,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
 	gasBudget := requestGasBudget(api.GasCap)
+	const budgetUsedUp = "the transactions of the request used all of --rpc.gascap"
 	for i, bundle := range bundles {
 		// first change block context
 		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
@@ -759,7 +760,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		for txnIndex := range bundle.Transactions {
 			txn := &bundle.Transactions[txnIndex]
 			if gasBudget == 0 {
-				return clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
+				return clientLimitExceededError(budgetUsedUp)
 			}
 			msg, err := txn.ToMessage(gasBudget, &blockCtx.BaseFee)
 			if err != nil {
@@ -779,6 +780,9 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			execResult, err := transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
 			if err != nil {
 				state.ReleasePooled(cur)
+				if errors.Is(err, protocol.ErrIntrinsicGas) && msg.Gas() == gasBudget {
+					return clientLimitExceededError(budgetUsedUp)
+				}
 				return err
 			}
 			gasBudget -= execResult.ReceiptGasUsed

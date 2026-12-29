@@ -524,7 +524,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCall","params":[{"to":"0x1
 
 Traces bundles of calls executed one after the other, each on the state left by the previous ones.
 
-All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, and a call that finds the budget used up ends the request with `-38026`. With `--rpc.gascap=0` there is no budget.
+All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, and a call that finds the budget used up, or left with less than its intrinsic gas, ends the request with `-38026`. With `--rpc.gascap=0` there is no budget.
 
 #### Parameters
 

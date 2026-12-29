@@ -246,6 +246,11 @@ func TestDebugTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 		require.ErrorContains(t, err, "--rpc.gascap")
 		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
 	})
+	t.Run("budget below intrinsic gas", func(t *testing.T) {
+		debugApi.GasCap = 110_000 // 10,000 left for the second transaction
+		err := debugApi.TraceCallMany(t.Context(), []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}}, stateCtx, config, jsonstream.New(io.Discard))
+		requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+	})
 	t.Run("no gas cap", func(t *testing.T) {
 		debugApi.GasCap = 0
 		require.NoError(t, debugApi.TraceCallMany(t.Context(), bundles, stateCtx, config, jsonstream.New(io.Discard)))
