@@ -4031,10 +4031,12 @@ func TestTraceCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 		invalid := hexutil.Bytes{0xfe}
 		state := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &invalid}}
 		call := `[{"to":"0x00000000000000000000000000000000000000ac"},["trace"]]`
-		results, err := api.CallMany(t.Context(), json.RawMessage("["+call+","+call+"]"), block, &TraceCallConfig{StateOverrides: &state}, nil)
+		calls := json.RawMessage("[" + strings.Repeat(call+",", 3) + call + "]")
+		results, err := api.CallMany(t.Context(), calls, block, &TraceCallConfig{StateOverrides: &state}, nil)
 		require.NoError(t, err)
-		require.Len(t, results, 2)
-		require.NotEmpty(t, results[0].Trace[0].Error)
-		require.NotEmpty(t, results[1].Trace[0].Error)
+		require.Len(t, results, 4)
+		for _, result := range results {
+			require.NotEmpty(t, result.Trace[0].Error)
+		}
 	})
 }
