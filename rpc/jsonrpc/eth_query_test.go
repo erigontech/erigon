@@ -1448,3 +1448,82 @@ func TestQueryTracesDeadlinePreservesCompletedBlocksInBatch(t *testing.T) {
 	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
 	require.Len(t, w.Data["traces"], 3)
 }
+
+func TestQueryTracesUnfilteredDeadlineAndWorkerError(t *testing.T) {
+	prev := runtime.GOMAXPROCS(16)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
+	queryTraceWorkersInUse.Store(0)
+	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
+
+	c := newQueryChain(t)
+	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	cfg, err := c.query.chainConfig(c.m.Ctx, tx)
+	require.NoError(t, err)
+
+	// 1. Single-block traceBatch with hasCheckpoint=true must enforce deadline on block 0
+	// and checkpoint at prevCheckpoint instead of hanging until ctx timeout.
+	c.query._txnReader = &hookTxnReader{
+		TxnReader: c.query._txnReader,
+		onLookup: func(ctx context.Context, blockNum uint64, _ int) error {
+			if blockNum == 2 {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return nil
+		},
+	}
+	first2, err := c.query._txNumReader.Min(c.m.Ctx, tx, 2)
+	require.NoError(t, err)
+	jobs2 := []traceJob{
+		{blockNum: 2, index: 0, txNum: first2 + 1},
+		{blockNum: 2, index: 1, txNum: first2 + 2},
+	}
+	ctx, cancel := context.WithTimeout(c.m.Ctx, 2*time.Second)
+	defer cancel()
+	var checkpointBlock uint64
+	var checkpointJobs []traceJob
+	done, err := c.query.traceBatch(
+		ctx, tx, cfg, jobs2, time.Now().Add(30*time.Millisecond),
+		1, true,
+		false, false,
+		func(common.Address) bool { return true },
+		func(*common.Address) bool { return true },
+		func([]byte) bool { return true },
+		func(*queryFrame) bool { return true },
+		func(blockNum uint64, blockJobs []traceJob, _ [][]queryFrame) (bool, error) {
+			checkpointBlock = blockNum
+			checkpointJobs = blockJobs
+			return true, nil
+		},
+	)
+	require.NoError(t, err)
+	require.True(t, done)
+	require.Equal(t, uint64(1), checkpointBlock)
+	require.Nil(t, checkpointJobs)
+
+	// 2. When job 0 fails with ResourceNotFoundError and prevents later jobs from running,
+	// traceBatch must return that error rather than "trace worker stopped unexpectedly".
+	wantErr := &rpc.ResourceNotFoundError{Message: "pruned history at block 2"}
+	c.query._txnReader = &hookTxnReader{
+		TxnReader: c.query._txnReader,
+		onLookup: func(_ context.Context, _ uint64, txIdx int) error {
+			if txIdx == 0 {
+				return wantErr
+			}
+			return nil
+		},
+	}
+	_, err = c.query.traceBatch(
+		ctx, tx, cfg, jobs2, time.Now().Add(time.Second),
+		0, false,
+		false, false,
+		func(common.Address) bool { return true },
+		func(*common.Address) bool { return true },
+		func([]byte) bool { return true },
+		func(*queryFrame) bool { return true },
+		func(uint64, []traceJob, [][]queryFrame) (bool, error) { return false, nil },
+	)
+	require.ErrorIs(t, err, wantErr)
+}

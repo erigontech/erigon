@@ -696,9 +696,15 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 				blockHash = header.Hash()
 			}
 			var cacheable bool
-			var postState *receipts.PostStateInfo
+			var blockReceipts types.Receipts
 			if needPostState {
-				postState = &receipts.PostStateInfo{Txns: block.Transactions(), CommitmentHistory: commitmentHistory}
+				opts, err := api.receiptsOpts(tx)
+				if err != nil {
+					return nil, err
+				}
+				if blockReceipts, err = api.receiptsGenerator.GetReceipts(ctx, cfg, tx, block, opts); err != nil {
+					return nil, err
+				}
 			} else if needReceipt {
 				cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
 			}
@@ -711,7 +717,11 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 				if err != nil {
 					return nil, err
 				}
-				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, needGasPrice, cacheable, postState)
+				var preloaded *types.Receipt
+				if o.txIndex < len(blockReceipts) {
+					preloaded = blockReceipts[o.txIndex]
+				}
+				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, needGasPrice, cacheable, preloaded)
 				if err != nil {
 					return nil, err
 				}
@@ -1039,10 +1049,7 @@ func (api *QueryAPIImpl) queryLogReceipt(ctx context.Context, tx kv.TemporalTx, 
 	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
 }
 
-func (api *QueryAPIImpl) queryTxReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, txn types.Transaction, txIndex int, txNum uint64, cacheable bool, postState *receipts.PostStateInfo) (*types.Receipt, error) {
-	if postState != nil {
-		return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, postState)
-	}
+func (api *QueryAPIImpl) queryTxReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, txn types.Transaction, txIndex int, txNum uint64, cacheable bool) (*types.Receipt, error) {
 	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
 		return r, nil
 	}
@@ -1090,7 +1097,7 @@ func needsReceiptFields(sel map[string]bool) bool {
 
 // txObjectsFromHeader returns a transaction and its receipt as eth_getBlockByNumber and
 // eth_getBlockReceipts give them, without copying or marshaling receipt logs.
-func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt, needGasPrice, cacheable bool, postState *receipts.PostStateInfo) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
+func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, blockHash common.Hash, txn types.Transaction, i int, txNum uint64, needReceipt, needGasPrice, cacheable bool, preloaded *types.Receipt) (*ethapi.RPCTransaction, jsonstream.Marshaler, error) {
 	var blobFee *uint256.Int
 	var gasUsed uint64
 	var r *types.Receipt
@@ -1099,7 +1106,9 @@ func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.Temporal
 		if blobFee, err = api.frameBlobBaseFee(ctx, tx, header, txn); err != nil {
 			return nil, nil, err
 		}
-		if r, err = api.queryTxReceipt(ctx, tx, cfg, header, txn, i, txNum, cacheable, postState); err != nil {
+		if preloaded != nil {
+			r = preloaded
+		} else if r, err = api.queryTxReceipt(ctx, tx, cfg, header, txn, i, txNum, cacheable); err != nil {
 			return nil, nil, err
 		}
 		gasUsed = r.GasUsed
@@ -1174,17 +1183,22 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				return err
 			}
 		}
-		receiptCtx := func(block *types.Block) (bool, *receipts.PostStateInfo) {
+		type blockReceiptState struct {
+			cacheable     bool
+			needPostState bool
+			preloaded     types.Receipts
+		}
+		receiptCtx := func(block *types.Block) *blockReceiptState {
 			if !needReceipt {
-				return false, nil
+				return &blockReceiptState{}
 			}
 			if receipts.PostStateCalculated(cfg, block.NumberU64(), commitmentHistory, api._blockReader) {
-				return false, &receipts.PostStateInfo{Txns: block.Transactions(), CommitmentHistory: commitmentHistory}
+				return &blockReceiptState{needPostState: true}
 			}
-			return api.receiptsGenerator.ReceiptCacheable(ctx, tx, block.HeaderNoCopy()), nil
+			return &blockReceiptState{cacheable: api.receiptsGenerator.ReceiptCacheable(ctx, tx, block.HeaderNoCopy())}
 		}
 		var page []queryObject
-		add := func(block *types.Block, i int, txNum uint64, cacheable bool, postState *receipts.PostStateInfo) error {
+		add := func(block *types.Block, i int, txNum uint64, rs *blockReceiptState) error {
 			txn := block.Transactions()[i]
 			if !toOK(txn.GetTo()) || !selectorOK(txn.GetData()) {
 				return nil
@@ -1194,7 +1208,22 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 					return nil
 				}
 			}
-			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt, needGasPrice, cacheable, postState)
+			var preloaded *types.Receipt
+			if rs.needPostState {
+				if rs.preloaded == nil {
+					opts, err := api.receiptsOpts(tx)
+					if err != nil {
+						return err
+					}
+					if rs.preloaded, err = api.receiptsGenerator.GetReceipts(ctx, cfg, tx, block, opts); err != nil {
+						return err
+					}
+				}
+				if i < len(rs.preloaded) {
+					preloaded = rs.preloaded[i]
+				}
+			}
+			rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, block.HeaderNoCopy(), block.Hash(), txn, i, txNum, needReceipt, needGasPrice, rs.cacheable, preloaded)
 			if err != nil {
 				return err
 			}
@@ -1213,14 +1242,14 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				if err != nil {
 					return true, err
 				}
-				cacheable, postState := receiptCtx(block)
+				rs := receiptCtx(block)
 				txns := block.Transactions()
 				for k := range txns {
 					i := k
 					if r.desc {
 						i = len(txns) - 1 - k
 					}
-					if err := add(block, i, first+1+uint64(i), cacheable, postState); err != nil {
+					if err := add(block, i, first+1+uint64(i), rs); err != nil {
 						return true, err
 					}
 				}
@@ -1236,8 +1265,7 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
 			defer it.Close()
 			var block *types.Block
-			var cacheable bool
-			var postState *receipts.PostStateInfo
+			var rs *blockReceiptState
 			for it.HasNext() {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -1255,12 +1283,12 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 					if block, err = api.queryBlock(ctx, tx, blockNum); err != nil {
 						return true, err
 					}
-					cacheable, postState = receiptCtx(block)
+					rs = receiptCtx(block)
 				}
 				if isSystemTxn {
 					continue
 				}
-				if err := add(block, txIndex, txNum, cacheable, postState); err != nil {
+				if err := add(block, txIndex, txNum, rs); err != nil {
 					return true, err
 				}
 			}
@@ -1670,6 +1698,7 @@ func (w *traceWorkerState) traceOne(wctx context.Context, wtx kv.TemporalTx, j t
 
 func (api *QueryAPIImpl) traceBatch(
 	ctx context.Context, callerTx kv.TemporalTx, cfg *chain.Config, jobs []traceJob, deadline time.Time,
+	prevCheckpoint uint64, hasCheckpoint bool,
 	desc, includeReverted bool,
 	fromOK func(common.Address) bool, toOK func(*common.Address) bool, selectorOK func([]byte) bool, keep func(*queryFrame) bool,
 	onBlock func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error),
@@ -1810,7 +1839,7 @@ func (api *QueryAPIImpl) traceBatch(
 				}
 			}
 			if !ready {
-				if consumed > 0 && timer == nil {
+				if (consumed > 0 || hasCheckpoint) && timer == nil {
 					timer = time.NewTimer(time.Until(deadline))
 					timerC = timer.C
 				}
@@ -1820,8 +1849,16 @@ func (api *QueryAPIImpl) traceBatch(
 				case <-timerC:
 					stop.Store(true)
 					cancelBatch()
-					return onBlock(blocks[consumed-1].blockNum, nil, nil)
+					if consumed > 0 {
+						return onBlock(blocks[consumed-1].blockNum, nil, nil)
+					}
+					return onBlock(prevCheckpoint, nil, nil)
 				case <-workersDone:
+					for idx := blk.start; idx < blk.end; idx++ {
+						if jobErr[idx] != nil {
+							return true, jobErr[idx]
+						}
+					}
 					for idx := blk.start; idx < blk.end; idx++ {
 						if !completed[idx].Load() {
 							if err := ctx.Err(); err != nil {
@@ -1850,7 +1887,7 @@ func (api *QueryAPIImpl) traceBatch(
 	for bIdx, blk := range blocks {
 		blkCtx := ctx
 		var blkCancel context.CancelFunc
-		if bIdx > 0 {
+		if bIdx > 0 || hasCheckpoint {
 			blkCtx, blkCancel = context.WithDeadline(ctx, deadline)
 		}
 		var blkErr error
@@ -1870,8 +1907,11 @@ func (api *QueryAPIImpl) traceBatch(
 			blkCancel()
 		}
 		if blkErr != nil {
-			if bIdx > 0 && ctx.Err() == nil && errors.Is(blkErr, context.DeadlineExceeded) {
-				return onBlock(blocks[bIdx-1].blockNum, nil, nil)
+			if (bIdx > 0 || hasCheckpoint) && ctx.Err() == nil && errors.Is(blkErr, context.DeadlineExceeded) {
+				if bIdx > 0 {
+					return onBlock(blocks[bIdx-1].blockNum, nil, nil)
+				}
+				return onBlock(prevCheckpoint, nil, nil)
 			}
 			return true, blkErr
 		}
@@ -1907,6 +1947,12 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 		var page []queryObject
 		if len(clauses) == 0 {
 			var jobs []traceJob
+			var lastVisited uint64
+			var hasVisited bool
+			visitBlock := func(b uint64) (bool, error) {
+				lastVisited, hasVisited = b, true
+				return visit(b, page)
+			}
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
 				block, err := api.queryBlock(ctx, tx, n)
 				if err != nil {
@@ -1914,7 +1960,7 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				}
 				txns := block.Transactions()
 				if len(txns) == 0 {
-					return visit(n, page)
+					return visitBlock(n)
 				}
 				first, err := api._txNumReader.Min(ctx, tx, n)
 				if err != nil {
@@ -1930,13 +1976,17 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 					}
 					jobs = append(jobs, traceJob{blockNum: n, index: i, txNum: first + 1 + uint64(i), header: header, txn: txns[i]})
 				}
-				return api.traceBatch(ctx, tx, cfg, jobs, deadline, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+				return api.traceBatch(ctx, tx, cfg, jobs, deadline, lastVisited, hasVisited, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+					if blockJobs == nil {
+						_, err := visitBlock(blockNum)
+						return true, err
+					}
 					for idx, job := range blockJobs {
 						for j := range blockResults[idx] {
 							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
 						}
 					}
-					return visit(blockNum, page)
+					return visitBlock(blockNum)
 				})
 			})
 		}
@@ -1963,7 +2013,11 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				if len(jobs) == 0 {
 					return false, nil
 				}
-				done, err := api.traceBatch(ctx, tx, cfg, jobs, deadline, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+				done, err := api.traceBatch(ctx, tx, cfg, jobs, deadline, lastVisited, hasVisited, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
+					if blockJobs == nil {
+						_, err := visitBlock(blockNum)
+						return true, err
+					}
 					for idx, job := range blockJobs {
 						for j := range blockResults[idx] {
 							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
