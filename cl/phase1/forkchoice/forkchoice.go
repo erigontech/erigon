@@ -1152,47 +1152,52 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 			JustifiedEpoch: justifiedCheckpoint.Epoch,
 			FinalizedEpoch: finalizedCheckpoint.Epoch,
 			Slot:           header.Slot,
-			Validity:       f.nodeValidity(blockRoot),
 			ExecutionBlock: f.finalizedExecutionHashLocked(blockRoot),
 		})
 	}
 	slices.SortFunc(forkNodes, func(a, b ForkNode) int {
 		return cmp.Compare(a.Slot, b.Slot)
 	})
-	// A block that builds on an invalid block is invalid too. The justified root and its ancestors may
-	// not be exported, so check them first.
-	invalid := make(map[common.Hash]bool)
-	justifiedRoot := f.JustifiedCheckpoint().Root
-	for root := justifiedRoot; !invalid[justifiedRoot]; {
-		header, has := f.forkGraph.GetHeader(root)
-		if !has {
-			break
-		}
-		if f.nodeInvalid(root) {
-			invalid[root], invalid[justifiedRoot] = true, true
-		}
-		root = header.ParentRoot
-	}
-	for i := range forkNodes {
-		node := &forkNodes[i]
-		if invalid[node.BlockRoot] || invalid[node.ParentRoot] {
-			node.Validity = "invalid"
-		}
-		invalid[node.BlockRoot] = node.Validity == "invalid"
-	}
+	f.setValidity(forkNodes)
 	return forkNodes
 }
 
-// nodeValidity returns the validity of a PENDING node as the Beacon API names it. In Gloas that is the
-// validity of the parent payload: a block whose own payload is rejected still has its EMPTY variant.
-func (f *ForkChoiceStore) nodeValidity(root common.Hash) string {
-	switch {
-	case f.nodeInvalid(root):
-		return "invalid"
-	case f.IsRootOptimistic(root):
-		return "optimistic"
-	default:
-		return "valid"
+// setValidity sets the validity of PENDING nodes as the Beacon API names it. In Gloas that is the validity
+// of the parent payload: a block whose own payload is rejected still has its EMPTY variant.
+func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
+	// A block that builds on an invalid block is invalid too. Not every ancestor is exported, so this walks
+	// the whole chain of each node and checks each block once.
+	invalid := make(map[common.Hash]bool)
+	var unchecked []common.Hash
+	for i := range forkNodes {
+		node := &forkNodes[i]
+		root := node.BlockRoot
+		for {
+			if _, checked := invalid[root]; checked {
+				break
+			}
+			header, has := f.forkGraph.GetHeader(root)
+			if !has {
+				break
+			}
+			unchecked = append(unchecked, root)
+			root = header.ParentRoot
+		}
+		chainInvalid := invalid[root]
+		for _, root := range slices.Backward(unchecked) {
+			chainInvalid = chainInvalid || f.nodeInvalid(root)
+			invalid[root] = chainInvalid
+		}
+		unchecked = unchecked[:0]
+
+		switch {
+		case chainInvalid:
+			node.Validity = "invalid"
+		case f.IsRootOptimistic(node.BlockRoot):
+			node.Validity = "optimistic"
+		default:
+			node.Validity = "valid"
+		}
 	}
 }
 

@@ -204,6 +204,48 @@ func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
 	}
 }
 
+func TestForkNodesPreGloasInvalidAnchorIsNotExported(t *testing.T) {
+	anchorRoot, parentRoot, justifiedRoot, siblingRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}, common.Hash{4}
+	for _, test := range []struct {
+		name  string
+		setup func(f *ForkChoiceStore, graph *forkNodesTestGraph)
+	}{
+		{
+			name: "invalid parent of the justified block",
+			setup: func(f *ForkChoiceStore, _ *forkNodesTestGraph) {
+				f.invalidatedExecutionPayloads.Store(common.Hash{0xe2}, &optimisticPayload{})
+			},
+		},
+		{
+			name: "pruned parent of the justified block",
+			setup: func(_ *ForkChoiceStore, graph *forkNodesTestGraph) {
+				delete(graph.headers, parentRoot)
+				delete(graph.blocks, parentRoot)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, graph := newPreGloasForkNodesTestStore(t)
+			addPreGloasForkNodesTestBlock(f, graph, 11, anchorRoot, common.Hash{}, common.Hash{0xe1})
+			addPreGloasForkNodesTestBlock(f, graph, 12, parentRoot, anchorRoot, common.Hash{0xe2})
+			addPreGloasForkNodesTestBlock(f, graph, 13, justifiedRoot, parentRoot, common.Hash{0xe3})
+			addPreGloasForkNodesTestBlock(f, graph, 14, siblingRoot, anchorRoot, common.Hash{0xe4})
+			graph.anchorRoot = anchorRoot
+			delete(graph.blocks, anchorRoot)
+			graph.missingJustified = map[common.Hash]bool{anchorRoot: true}
+			graph.missingFinalized = map[common.Hash]bool{anchorRoot: true}
+			f.justifiedCheckpoint.Store(solid.Checkpoint{Root: justifiedRoot})
+			f.accountWeights(map[common.Hash]uint64{siblingRoot: 32}, f.weights, justifiedRoot, siblingRoot)
+			f.invalidatedExecutionPayloads.Store(common.Hash{0xe1}, &optimisticPayload{})
+			test.setup(f, graph)
+
+			require.Equal(t, []ForkNode{
+				{Slot: 14, BlockRoot: siblingRoot, ParentRoot: anchorRoot, Weight: 32, Validity: "invalid", ExecutionBlock: common.Hash{0xe4}},
+			}, f.ForkNodes())
+		})
+	}
+}
+
 func TestForkNodesGloasValidity(t *testing.T) {
 	for _, test := range []struct {
 		name            string
@@ -272,6 +314,23 @@ func TestForkNodesGloasInvalidJustifiedChain(t *testing.T) {
 		{Slot: 11, BlockRoot: justifiedRoot, ParentRoot: parentRoot, Weight: 32, Validity: "invalid", ExecutionBlock: rejectedHash},
 		{Slot: 12, BlockRoot: childRoot, ParentRoot: justifiedRoot, Validity: "invalid", ExecutionBlock: rejectedHash},
 	}, f.ForkNodes())
+}
+
+func TestForkNodesGloasInvalidAnchor(t *testing.T) {
+	f, graph, anchorRoot := newForkNodesTestStore(t)
+	childRoot := common.Hash{0xbb}
+	addForkNodesTestBlock(f, graph, childRoot, anchorRoot, 12)
+	f.updateChildren(11, anchorRoot, childRoot)
+	graph.anchorRoot = anchorRoot
+	delete(graph.blocks, anchorRoot)
+	f.anchorExecutionPayloadBid = &cltypes.ExecutionPayloadBid{Slot: 11, ParentBlockHash: common.Hash{1}, BlockHash: common.Hash{2}}
+	f.invalidatedExecutionPayloads.Store(common.Hash{1}, &optimisticPayload{})
+
+	validity := make(map[common.Hash]string)
+	for _, node := range f.ForkNodes() {
+		validity[node.BlockRoot] = node.Validity
+	}
+	require.Equal(t, map[common.Hash]string{anchorRoot: "invalid", childRoot: "invalid"}, validity)
 }
 
 func TestForkNodesUsesStoreCheckpointsForAnchor(t *testing.T) {
@@ -497,7 +556,7 @@ func TestForkNodesGloasIgnoresBoostOutsideSubtree(t *testing.T) {
 	graph.onGetBlock = func() { blockReads++ }
 
 	require.Equal(t, withoutBoost, f.ForkNodes())
-	require.LessOrEqual(t, blockReads, 11)
+	require.LessOrEqual(t, blockReads, 9)
 }
 
 func TestForkNodesGloasBoostRequiresBlockAncestry(t *testing.T) {
