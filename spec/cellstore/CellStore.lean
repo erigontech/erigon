@@ -1148,6 +1148,38 @@ theorem credit_swap_observations (base d1 d2 : Bal) (rest : List Op) :
     This is the formal statement of "the EVM balance read can't be relative." -/
 example : observations 0 [.read, .credit 5] ≠ observations 0 [.credit 5, .read] := by decide
 
+/-- The mode after running a whole op list (left fold of `stepMode`): the tx replaying its
+    balance ops in order. -/
+def runMode (m : Bool) : List Op → Bool
+  | [] => m
+  | op :: rest => runMode (stepMode m op) rest
+
+/-- Fold form of `absolute_is_terminal`: once absolute, the mode stays absolute through any suffix. -/
+theorem runMode_false : ∀ ops, runMode false ops = false
+  | [] => rfl
+  | op :: rest => by
+      show runMode (stepMode false op) rest = false
+      rw [absolute_is_terminal]; exact runMode_false rest
+
+theorem runMode_append (m : Bool) (xs ys : List Op) :
+    runMode m (xs ++ ys) = runMode (runMode m xs) ys := by
+  induction xs generalizing m with
+  | nil => rfl
+  | cons x xs ih => simp only [List.cons_append, runMode]; exact ih (stepMode m x)
+
+/-- **Revert preserves the latch.** The GetBalance flip is a `read` (observe, latch absolute) plus
+    the absolute WRITE it emits (`setAbs`). Journal revert undoes the write but keeps the read — the
+    observation happened, as with `kindTouch`. Dropping the trailing `setAbs` while keeping the
+    `read` leaves the mode absolute either way: the kept `read` already latched it, so revert cannot
+    re-open the relative window. This is the Go invariant — `tryRelativeCredit` gates on `ts.reads`,
+    which `restoreBalanceDelta` does not rewind — so the latch holds across revert with no spec
+    carve-out. -/
+theorem revert_flip_keeps_latch (m : Bool) (pre : List Op) (v : Bal) :
+    runMode m (pre ++ [Op.read, Op.setAbs v]) = false
+      ∧ runMode m (pre ++ [Op.read]) = false := by
+  rw [runMode_append, runMode_append]
+  refine ⟨?_, ?_⟩ <;> simp only [runMode, stepMode] <;> exact runMode_false _
+
 end RelativeMode
 
 /-!

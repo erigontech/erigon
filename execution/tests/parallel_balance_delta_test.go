@@ -402,7 +402,7 @@ func TestParallelCreditToClearedAuthorityMatchesSerial(t *testing.T) {
 		defer state.ReleaseExec(payerTs)
 		paid := execute(payerTs, payerIdx)
 		authorityAddr := accounts.InternAddress(authority)
-		require.Equal(t, map[accounts.Address]uint256.Int{authorityAddr: *uint256.NewInt(1)}, paid.DeferredCredits)
+		require.Equal(t, *uint256.NewInt(1), paid.TxOut.RelativeBalanceCredits()[authorityAddr])
 		_, wroteBalance := paid.TxOut.GetBalance(authorityAddr)
 		require.False(t, wroteBalance)
 		codeHash, ok := paid.TxIn.GetCodeHash(authorityAddr)

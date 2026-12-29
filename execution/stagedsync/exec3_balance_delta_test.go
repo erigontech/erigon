@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -118,7 +119,7 @@ func TestParallelBalanceDeltaCreditsWrap(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestParallelBalanceDeltaInvalidatesEarlyReaders(t *testing.T) {
+func TestParallelBalanceDeltaFlagsEarlyReaders(t *testing.T) {
 	coinbase := accounts.InternAddress(common.Address{0xcb})
 	burntAddress := accounts.InternAddress(common.Address{0xfe})
 	for name, recipient := range map[string]accounts.Address{
@@ -137,7 +138,7 @@ func TestParallelBalanceDeltaInvalidatesEarlyReaders(t *testing.T) {
 				txs:       []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
 			}).buildExecResult()
 			result.TxOut = &state.WriteSet{}
-			result.DeferredCredits = map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+			result.TxOut.AddRelativeBalanceCredit(recipient, *uint256.NewInt(1), result.TxTask.Version())
 			be.tasks[0] = result.TxTask
 			be.slots[0].finalized = result
 
@@ -163,7 +164,10 @@ func TestParallelBalanceDeltaInvalidatesEarlyReaders(t *testing.T) {
 			blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
 			require.NoError(t, err)
 			require.Nil(t, blockResult)
-			require.False(t, be.validateNow(reader.TxIndex))
+			// R12a: resolving the credit advances the recipient's version, so the early reader's
+			// recorded read no longer validates — the frontier re-validation catches it without an
+			// explicit reader flag (which the frontier migration removed).
+			require.False(t, be.validateNow(reader.TxIndex), "resolving the credit invalidates the early reader's read-set (R12a)")
 		})
 	}
 }
@@ -224,7 +228,7 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 		txs:      []types.Transaction{signSelfSendTx(t, 0, 0, 1, 21_000, config, 0)},
 	}).buildExecResult()
 	result.TxOut = &state.WriteSet{}
-	result.DeferredCredits = map[accounts.Address]uint256.Int{absent: *uint256.NewInt(1)}
+	result.TxOut.AddRelativeBalanceCredit(absent, *uint256.NewInt(1), result.TxTask.Version())
 	be.tasks[0] = result.TxTask
 	be.slots[0].finalized = result
 	markValidated(be, 0)
@@ -234,17 +238,17 @@ func TestParallelBalanceDeltaAbsentCreditReruns(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, blockResult)
 	require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-	require.True(t, be.noDeferredCredits[0].Load(), "the next run does not defer credits")
+	require.True(t, be.noRelativeCredits[0].Load(), "the next run does not defer credits")
 }
 
-func TestParallelBalanceDeltaRerunReadsNoDeferredCredits(t *testing.T) {
+func TestParallelBalanceDeltaRerunReadsNoRelativeCredits(t *testing.T) {
 	pe, be := newPoolUnit(t, 3)
 	pt := newPoolUnitTask(be, 1)
 	require.True(t, pt.bumpInc(pe.pool))
-	require.False(t, pt.tv.NoDeferredCredits)
-	be.noDeferredCredits[1].Store(true)
+	require.False(t, pt.tv.NoRelativeCredits)
+	be.noRelativeCredits[1].Store(true)
 	require.True(t, pt.bumpInc(pe.pool))
-	require.True(t, pt.tv.NoDeferredCredits, "a re-run after a rejected credit does not defer credits")
+	require.True(t, pt.tv.NoRelativeCredits, "a re-run after a rejected credit does not defer credits")
 }
 
 func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *testing.T) {
@@ -267,7 +271,7 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 	ts := state.NewWithVersionMap(base, be.blockState.VersionMap)
 	defer ts.Close()
 	ts.WithTxContext(1, 3)
-	ts.EnableDeferredCredits(sender, coinbase)
+	ts.EnableRelativeCredits(sender, coinbase, accounts.NilAddress)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	_, err := ts.ResolveCode(addr, true)
 	require.NoError(t, err)
@@ -278,7 +282,6 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 	be.blockState.FlushWrites(predecessor, false)
 	writes, err := ts.FinalizedWrites(&chain.Rules{IsSpuriousDragon: true, IsBerlin: true, IsLondon: true})
 	require.NoError(t, err)
-	credits := ts.DeferredCredits()
 	be.blockState.VersionMap.RaiseFrontier(state.Version{TxIndex: 1, Incarnation: 1})
 
 	tx := signSelfSendTx(t, 0, 0, 1, 21_000, chain.TestChainBerlinConfig, 0)
@@ -294,7 +297,6 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 	result.TxTask.TxIndex = 3
 	result.TxTask.TxNum = 4
 	result.TxOut = writes
-	result.DeferredCredits = credits
 	be.tasks[3] = result.TxTask
 	be.slots[2].finalized = &execResult{TxResult: &exec.TxResult{Receipt: &types.Receipt{}}}
 	be.slots[3].finalized = result
@@ -309,12 +311,13 @@ func TestParallelBalanceDeltaFinalizeKeepsStorageAfterSpeculativeDestruct(t *tes
 	require.NoError(t, err)
 	require.Nil(t, blockResult)
 
-	balance, ok := result.TxOut.GetBalance(addr)
+	final := be.slotWrites(3)
+	balance, ok := final.GetBalance(addr)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(107), balance.Val)
-	_, hasSelfDestruct := result.TxOut.GetSelfDestruct(addr)
+	_, hasSelfDestruct := final.GetSelfDestruct(addr)
 	require.False(t, hasSelfDestruct)
-	_, hasStorage := result.TxOut.GetStorage(addr, slot)
+	_, hasStorage := final.GetStorage(addr, slot)
 	require.True(t, hasStorage)
 }
 
@@ -338,9 +341,9 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	senderAcc := accounts.NewAccount()
 	senderAcc.Balance.SetUint64(1_000_000)
 
-	// The recorded read set already holds a balance read, so a shallow copy of it
-	// shares the balance map.
-	run := func(t *testing.T, acceptSender bool, credits map[accounts.Address]uint256.Int, readBalances ...accounts.Address) (*parallelExecutor, *blockExecutor, *execResult) {
+	// The recorded read set already holds the sender's balance read; resolving the relative
+	// credit must leave it untouched and add no recipient read of its own (dependency-free).
+	run := func(t *testing.T, acceptSender bool, credits map[accounts.Address]uint256.Int, readBalances ...accounts.Address) (*blockExecutor, *execResult) {
 		t.Helper()
 		be := newDetExecutor(t, 1)
 		be.gasPool = new(protocol.GasPool).AddGas(50_000)
@@ -351,7 +354,11 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 			txs:      []types.Transaction{signed},
 		}).buildExecResult()
 		result.TxOut = &state.WriteSet{}
-		result.DeferredCredits = credits
+		for addr, amount := range credits {
+			result.TxOut.AddRelativeBalanceCredit(addr, amount, result.TxTask.Version())
+		}
+		be.blockState.FlushWrites(result.TxOut, false)
+		be.recordWrites(result.Version(), result.TxOut)
 		be.tasks[0] = result.TxTask
 		be.slots[0].finalized = result
 
@@ -360,7 +367,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 		for _, addr := range readBalances {
 			existing.SetBalance(addr, state.VersionedRead[uint256.Int]{ReadHeader: state.ReadHeader{Source: state.StorageRead}, Val: *uint256.NewInt(200)})
 		}
-		be.recordReads(result.TxTask.Version(), &existing)
+		be.recordReads(result.Version(), &existing)
 		markValidated(be, 0)
 
 		base := newMapStateReader()
@@ -370,19 +377,19 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 			base.accounts[sender] = &senderAcc
 		}
 		var stateReader state.StateReader = base
-		pe := &parallelExecutor{}
-		blockResult, err := be.advanceCoinbaseAndFinalize(pe, nil, &stateReader)
+		blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
 		require.NoError(t, err)
 		require.Nil(t, blockResult)
-		return pe, be, result
+		return be, result
 	}
+
 	one := map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
 	two := map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1), second: *uint256.NewInt(2)}
 
 	t.Run("sender rejected", func(t *testing.T) {
-		_, be, _ := run(t, false, one)
+		be, _ := run(t, false, one)
 		require.NotContains(t, be.validateTasks.completeList(), 0, "the tx runs again")
-		require.False(t, be.noDeferredCredits[0].Load())
+		require.False(t, be.noRelativeCredits[0].Load())
 		reads := be.slotReads(0)
 		require.Equal(t, 1, reads.Len(), "the rejected attempt keeps exactly its recorded reads")
 		_, read := reads.GetBalance(recipient)
@@ -390,7 +397,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	})
 
 	t.Run("sender accepted", func(t *testing.T) {
-		_, be, result := run(t, true, two)
+		be, result := run(t, true, two)
 		write, ok := result.TxOut.GetBalance(recipient)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(101), write.Val)
@@ -405,7 +412,7 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	})
 
 	t.Run("recipient read by a reverted call", func(t *testing.T) {
-		_, be, result := run(t, true, two, second)
+		be, result := run(t, true, two, second)
 		write, ok := result.TxOut.GetBalance(second)
 		require.True(t, ok)
 		require.Equal(t, *uint256.NewInt(202), write.Val)
@@ -420,44 +427,64 @@ func TestApplyDeferredCreditsLeavesReadsUntouchedOnRetry(t *testing.T) {
 	})
 }
 
+// A top-level value transfer is a relative credit whether the recipient is a contract or a
+// code-less EOA: concurrent crediters of the same recipient resolve without serialising.
 func TestParallelBalanceDeltaTopLevelCredit(t *testing.T) {
-	const txs = 20
-	fx := balanceCreditFixture(t, txs)
-	block, err := fx.Block()
-	require.NoError(t, err)
-	code := program.New().Push(0).Op(vm.POP, vm.STOP).Bytes()
-	account := fx.Accounts[counterAddr]
-	account.CodeHash = crypto.Keccak256Hash(code)
-	fx.Accounts[counterAddr] = account
-	fx.Code[counterAddr] = code
-	transactions := make([]types.Transaction, txs)
-	for i, original := range block.Transactions() {
-		prev := original.(*types.LegacyTx)
-		tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &counterAddr, Value: *uint256.NewInt(1), GasLimit: prev.GasLimit, V: prev.V, R: prev.R, S: prev.S}, GasPrice: prev.GasPrice}
-		tx.SetSender(accounts.InternAddress(fx.Senders[i]))
-		transactions[i] = tx
+	for _, tc := range []struct {
+		name     string
+		contract bool
+		gasPerTx uint64
+	}{
+		{"contract", true, 21005},
+		{"eoa", false, 21000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const txs = 20
+			fx := balanceCreditFixture(t, txs)
+			block, err := fx.Block()
+			require.NoError(t, err)
+			account := fx.Accounts[counterAddr]
+			if tc.contract {
+				code := program.New().Push(0).Op(vm.POP, vm.STOP).Bytes()
+				account.CodeHash = crypto.Keccak256Hash(code)
+				fx.Code[counterAddr] = code
+			} else {
+				account.CodeHash = crypto.Keccak256Hash(nil)
+				delete(fx.Code, counterAddr)
+			}
+			fx.Accounts[counterAddr] = account
+			transactions := make([]types.Transaction, txs)
+			for i, original := range block.Transactions() {
+				prev := original.(*types.LegacyTx)
+				tx := &types.LegacyTx{CommonTx: types.CommonTx{To: &counterAddr, Value: *uint256.NewInt(1), GasLimit: prev.GasLimit, V: prev.V, R: prev.R, S: prev.S}, GasPrice: prev.GasPrice}
+				tx.SetSender(accounts.InternAddress(fx.Senders[i]))
+				transactions[i] = tx
+			}
+			gasPerTx := tc.gasPerTx
+			header := rewriteFixtureBlock(t, fx, block, transactions, nil, func(i int) uint64 { return uint64(i+1) * gasPerTx })
+
+			config := chainspec.Mainnet.Config
+			blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
+			ts := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
+			defer state.ReleaseExec(ts)
+			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
+			task := &exec.TxTask{BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext}}
+			require.NoError(t, task.Reset(evm, ts))
+			result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
+			require.NoError(t, result.Err)
+			require.False(t, result.ExecutionResult.Failed())
+			recipient := accounts.InternAddress(counterAddr)
+			credits := result.TxOut.RelativeBalanceCredits()
+			require.Equal(t, *uint256.NewInt(1), credits[recipient], "the transfer to the recipient is a relative credit")
+			_, wroteBalance := result.TxOut.GetBalance(recipient)
+			require.False(t, wroteBalance)
+
+			c := countPool(t)
+			err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
+			require.NoError(t, err)
+			require.Equal(t, 1, c.runs(), "maximum runs per transaction")
+		})
 	}
-	header := rewriteFixtureBlock(t, fx, block, transactions, nil, func(i int) uint64 { return uint64(i+1) * 21005 })
-
-	config := chainspec.Mainnet.Config
-	blockContext := protocol.NewEVMBlockContext(header, nil, nil, accounts.InternAddress(header.Coinbase), config)
-	ts := state.AcquireExec(blockreplay.NewInMemReader(fx), nil, header.Number.Uint64(), 0)
-	defer state.ReleaseExec(ts)
-	evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
-	task := &exec.TxTask{BlockContext: &exec.BlockContext{Header: header, Config: config, Txs: transactions, EvmBlockContext: blockContext, BlockState: ts.BlockState(), DeferFinalization: true}}
-	require.NoError(t, task.Reset(evm, ts))
-	result := task.Execute(evm, nil, nil, ts, config, nil, datadir.Dirs{})
-	require.NoError(t, result.Err)
-	require.False(t, result.ExecutionResult.Failed())
-	recipient := accounts.InternAddress(counterAddr)
-	require.Equal(t, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}, result.DeferredCredits)
-	_, wroteBalance := result.TxOut.GetBalance(recipient)
-	require.False(t, wroteBalance)
-
-	c := countPool(t)
-	err = runPoolReplay(t, context.Background(), fx, "16", counterBalanceIs(t, *uint256.NewInt(100 + txs)))
-	require.NoError(t, err)
-	require.Equal(t, 1, c.runs(), "maximum runs per transaction")
 }
 
 func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
@@ -468,9 +495,10 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	created.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))
 	vm.WriteAccountValues(addr, state.Version{TxIndex: 0}, &created, true)
 
-	credits := map[accounts.Address]uint256.Int{addr: *uint256.NewInt(1)}
-	writes, err := applyDeferredCredits(credits, state.Version{TxIndex: 1}, vm, newMapStateReader())
+	writes := &state.WriteSet{}
+	ok, err := resolveRelativeCredit(writes, vm, addr, *uint256.NewInt(1), state.Version{TxIndex: 1}, newMapStateReader(), nil, recordPolicy{})
 	require.NoError(t, err)
+	require.True(t, ok)
 	balance, ok := writes.GetBalance(addr)
 	require.True(t, ok)
 	require.Equal(t, *uint256.NewInt(6), balance.Val)
@@ -478,4 +506,33 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	before, err := state.NewVersionedStateReader(0, state.ReadSet{}, vm, newMapStateReader()).ReadAccountData(addr)
 	require.NoError(t, err)
 	require.Nil(t, before, "a view before the creating tx must not see the account")
+}
+
+// A credit on a near-2^256 base wraps: tryRelativeCredit keeps it absolute (see
+// TestTryRelativeCredit_OverflowStaysAbsolute), so the BAL records the wrapped absolute value.
+// This pins that the wrapped balance reaches the block access list intact.
+func TestParallelBalanceDeltaWrappedCreditKeepsBALChange(t *testing.T) {
+	const txs = 3
+	fx := balanceCreditFixture(t, txs)
+	account := fx.Accounts[counterAddr]
+	account.Balance = new(uint256.Int).SetAllOne().Bytes32()
+	fx.Accounts[counterAddr] = account
+	t.Setenv("EPHEMERAL_WORKERS", "4")
+	r, closeFn := setupEphemeralReplay(t, fx)
+	defer closeFn()
+	var captured types.BlockAccessList
+	r.cfg.vmConfig.Tracer = &tracing.Hooks{
+		OnBlockAccessList: func(_ uint64, bal types.BlockAccessList) { captured = bal },
+	}
+	tx, doms, _ := r.newDomains(t, fx)
+	defer tx.Rollback()
+	defer doms.Close()
+	require.NoError(t, r.exec(tx, doms))
+	idx := slices.IndexFunc(captured, func(ac types.AccountChanges) bool { return ac.Address == counterAddr })
+	require.NotEqual(t, -1, idx)
+	var got []types.BalanceChange
+	for _, change := range captured[idx].BalanceChanges {
+		got = append(got, *change)
+	}
+	require.Equal(t, []types.BalanceChange{{Index: 1, Value: *uint256.NewInt(0)}, {Index: 2, Value: *uint256.NewInt(1)}, {Index: 3, Value: *uint256.NewInt(2)}}, got)
 }

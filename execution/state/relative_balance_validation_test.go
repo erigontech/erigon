@@ -28,11 +28,10 @@ import (
 // They are the Go image of the Lean theorems relative_read_sound (reorder-invariance /
 // no false conflict), absolute_is_barrier, and foldl_step_allRelative (baseline + sum).
 //
-// The resolution is modelled here as the apply primitive will compute it: a relative write adds a
-// signed delta (magnitude + increase sign, the shape StripBalanceWrite already returns); an
-// absolute write sets the value and cuts off everything beneath it. Balance resolves from
-// (baseline, cells) alone — never an in-block materialized record. When the apply path gains
-// the real resolver, these assertions retarget onto it unchanged.
+// A relative cell folds its signed delta onto the running balance through the production primitive
+// ResolveRelativeBalance (the single fold the apply path records); an absolute cell sets the value
+// and cuts off everything beneath it. Balance resolves from (baseline, cells) alone — never an
+// in-block materialized record.
 
 type balKind int
 
@@ -62,11 +61,7 @@ func resolveBalanceCells(baseline uint256.Int, cells []balCell, t int) uint256.I
 		case balAbsolute:
 			acc = c.amt
 		case balRelative:
-			if c.increase {
-				acc.Add(&acc, &c.amt)
-			} else {
-				acc.Sub(&acc, &c.amt)
-			}
+			acc, _ = ResolveRelativeBalance(acc, c.amt, c.increase)
 		}
 	}
 	return acc

@@ -49,11 +49,10 @@ type TxResult struct {
 	ExecutionResult evmtypes.ExecutionResult
 	Err             error
 	// Operational reports that Err is an execution infrastructure failure, not a block-validity verdict.
-	Operational     bool
-	Coinbase        accounts.Address
-	TxIn            *state.ReadSet
-	TxOut           *state.WriteSet
-	DeferredCredits map[accounts.Address]uint256.Int
+	Operational bool
+	Coinbase    accounts.Address
+	TxIn        *state.ReadSet
+	TxOut       *state.WriteSet
 
 	Receipt *types.Receipt
 	Logs    []*types.Log
@@ -198,12 +197,12 @@ type TxTask struct {
 
 	Trace bool
 
-	NoDeferredCredits bool
-
 	// Index and Incarnation are the parallel executor's per-dispatch fields; zero on
 	// serial, historical and standalone runs.
 	Index       int
 	Incarnation state.Incarnation
+
+	NoRelativeCredits bool
 
 	message      *types.Message
 	signer       *types.Signer
@@ -550,9 +549,10 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			if err != nil {
 				return evmtypes.ExecutionResult{}, err
 			}
-			if t.DeferFinalization && !rules.IsAmsterdam && t.Hooks == nil && !t.NoDeferredCredits {
-				ts.EnableDeferredCredits(message.From(), result.Coinbase)
+			if t.Hooks == nil && !t.NoRelativeCredits {
+				ts.EnableRelativeCredits(message.From(), result.Coinbase, chainConfig.GetBurntContract(t.BlockNumber()))
 			}
+
 			// Apply the transaction to the current state (included in the env).
 			var applyRes *evmtypes.ExecutionResult
 			var applyErr error
@@ -560,8 +560,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			switch {
 			case t.DeferFinalization && t.ChargesSenderAtValidation(ts.Incarnation()):
 				applyRes, applyErr = protocol.ApplyMessageChargeSenderAtValidation(evm, message, t.GasPool(), engine)
-			case t.DeferFinalization:
-				applyRes, applyErr = protocol.ApplyMessageNoFeeBurnOrTip(evm, message, t.GasPool(), true, false, engine)
 			default:
 				applyRes, applyErr = protocol.ApplyMessage(evm, message, t.GasPool(), true, false, engine)
 			}
@@ -605,7 +603,6 @@ func (t *TxTask) Execute(evm *vm.EVM,
 			result.TxOut = nil
 		} else {
 			result.TxIn = ts.Reads()
-			result.DeferredCredits = ts.DeferredCredits()
 		}
 	}
 

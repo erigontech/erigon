@@ -39,7 +39,7 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 		readerByAddr:        map[accounts.Address][]addrReader{},
 		coinbaseFlushedUpTo: -1,
 		execFailed:          make([]int, n),
-		noDeferredCredits:   make([]atomic.Bool, n),
+		noRelativeCredits:   make([]atomic.Bool, n),
 		poolTasks:           poolTasks,
 		writeChangedPrev:    map[int]*state.WriteSet{},
 	}

@@ -102,6 +102,17 @@ type wsb struct{ ws *state.WriteSet }
 
 func newWS() *wsb { return &wsb{ws: &state.WriteSet{}} }
 
+// viewBalanceVal returns the balance a WriteSetView publishes for addr — the
+// versionMap-resolved value, not the write-set's (possibly stale) entry.
+func viewBalanceVal(v state.WriteSetView, addr accounts.Address) (uint256.Int, bool) {
+	for a, w := range v.Balances() {
+		if a == addr {
+			return w.Val, true
+		}
+	}
+	return uint256.Int{}, false
+}
+
 func (b *wsb) build() *state.WriteSet { return b.ws }
 
 func (b *wsb) stor(addr accounts.Address, key accounts.StorageKey, ver state.Version, val uint256.Int) *wsb {

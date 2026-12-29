@@ -470,7 +470,7 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 		{"hooks=true", chain.TestChainBerlinConfig, true, false, false},
 		{"noDeferredCredits", chain.TestChainBerlinConfig, false, true, false},
 		{"osaka", chain.TestChainOsakaConfig, false, false, true},
-		{"amsterdam", chain.AllProtocolChanges, false, false, false},
+		{"amsterdam", chain.AllProtocolChanges, false, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config := tc.config
@@ -485,8 +485,8 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			ts := state.New(state.NewNoopReader())
 			defer ts.Close()
 			evm := vm.NewEVM(blockContext, evmtypes.TxContext{}, ts, config, vm.Config{})
-			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext, BlockState: ts.BlockState(), DeferFinalization: true}}
-			task.NoDeferredCredits = tc.noDeferral
+			task := &TxTask{BlockContext: &BlockContext{Header: header, Config: config, Txs: types.Transactions{tx}, EvmBlockContext: blockContext}}
+			task.NoRelativeCredits = tc.noDeferral
 			var traced bool
 			if tc.withHooks {
 				task.Hooks = &tracing.Hooks{
@@ -512,29 +512,15 @@ func TestTxTaskDeferredCreditsWithTracingHooks(t *testing.T) {
 			require.False(t, result.ExecutionResult.Failed())
 			require.Equal(t, tc.withHooks, traced)
 			if tc.deferred {
-				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.DeferredCredits)
+				require.Equal(t, map[accounts.Address]uint256.Int{coinbase: value}, result.TxOut.RelativeBalanceCredits())
 			} else {
-				require.Empty(t, result.DeferredCredits)
+				require.Empty(t, result.TxOut.RelativeBalanceCredits())
 				write, ok := result.TxOut.GetBalance(coinbase)
 				require.True(t, ok)
 				require.Equal(t, value, write.Val)
 			}
 		})
 	}
-}
-
-func TestResetBlockStartHashReader(t *testing.T) {
-	cfg := chain.TestChainBerlinConfig
-	oldHash := common.HexToHash("0x1")
-	want := common.HexToHash("0x2")
-	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
-	ts := state.New(state.NewNoopReader())
-	defer ts.Close()
-	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}, TxIndex: -1}
-	require.NoError(t, task.Reset(evm, ts))
-	got, err := evm.Context.GetHash(1)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
 }
 
 type historicalHashEngine struct {
@@ -659,6 +645,20 @@ func TestHistoricalSystemCallUsesLocalReader(t *testing.T) {
 			require.NoError(t, result.Err)
 		})
 	}
+}
+
+func TestResetBlockStartHashReader(t *testing.T) {
+	cfg := chain.TestChainBerlinConfig
+	oldHash := common.HexToHash("0x1")
+	want := common.HexToHash("0x2")
+	evm := vm.NewEVM(evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return oldHash, nil }}, evmtypes.TxContext{}, nil, cfg, vm.Config{})
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{Number: *uint256.NewInt(3)}, Config: cfg, EvmBlockContext: evmtypes.BlockContext{GetHash: func(uint64) (common.Hash, error) { return want, nil }}}, TxIndex: -1}
+	require.NoError(t, task.Reset(evm, ts))
+	got, err := evm.Context.GetHash(1)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {

@@ -1468,7 +1468,6 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	ts.readSelfDestructMemo(addr)
 	_, err := ts.committedAccount(addr)
 	require.NoError(t, err)
-	ts.deferredCredits = map[accounts.Address]uint256.Int{addr: *uint256.NewInt(7)}
 	ts.Reset()
 	require.NotZero(t, ts.accessList.entries(), "Reset keeps the access list's peak")
 
@@ -1477,7 +1476,6 @@ func TestResetReaderReleasesWhatATransactionGrew(t *testing.T) {
 	require.Zero(t, ts.accessList.entries())
 	require.Nil(t, ts.sdProbe)
 	require.Nil(t, ts.committedBase)
-	require.Nil(t, ts.deferredCredits)
 	ts.AddSlotToAccessList(addr, accounts.InternKey(common.BigToHash(big2(1))))
 	require.True(t, ts.AddressInAccessList(addr))
 }
@@ -1935,7 +1933,7 @@ func TestFinalizedWritesKeepsStorageForDeferredCreditAfterSpeculativeDestruct(t 
 	ts := NewWithVersionMap(reader, vm)
 	defer ts.Close()
 	ts.WithTxContext(1, 3)
-	ts.EnableDeferredCredits(sender, coinbase)
+	ts.EnableRelativeCredits(sender, coinbase, accounts.NilAddress)
 	require.NoError(t, ts.AddBalance(addr, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
 	_, err := ts.ResolveCode(addr, true)
 	require.NoError(t, err)
@@ -1978,16 +1976,16 @@ func TestReleaseExecTurnsCreditDeferralOff(t *testing.T) {
 	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{hub: &account}}
 
 	run := AcquireExec(reader, nil, 1, 0)
-	run.EnableDeferredCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")))
+	run.EnableRelativeCredits(accounts.InternAddress(common.HexToAddress("0x5e")), accounts.InternAddress(common.HexToAddress("0xcb")), accounts.NilAddress)
 	require.NoError(t, run.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Equal(t, *uint256.NewInt(7), run.DeferredCredits()[hub])
+	require.Equal(t, *uint256.NewInt(7), run.writes.RelativeBalanceCredits()[hub])
 	ReleaseExec(run)
 
 	call := NewPooled(reader)
 	defer ReleasePooled(call)
 	require.Same(t, run, call, "the call reuses the executor's state")
 	require.NoError(t, call.AddBalance(hub, *uint256.NewInt(7), tracing.BalanceChangeTransfer))
-	require.Nil(t, call.DeferredCredits())
+	require.Nil(t, call.writes.RelativeBalanceCredits())
 	balance, err := call.GetBalance(hub)
 	require.NoError(t, err)
 	require.Equal(t, *uint256.NewInt(107), balance)
