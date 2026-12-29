@@ -300,6 +300,21 @@ func TestDumpCaplinStateReturnsToFileGrid(t *testing.T) {
 	}
 }
 
+func TestDumpCaplinStateKeepsSlotOffsets(t *testing.T) {
+	snapshots, dirs := newBlockRootDumpSnapshots(t, slotRootGetter)
+
+	dumpAndReopen(t, snapshots, dirs, 500, 500)
+	dumpAndReopen(t, snapshots, dirs, 2_000, 2_000)
+	dumpAndReopen(t, snapshots, dirs, 4_500, 4_500)
+
+	for _, slot := range []uint64{0, 499, 500, 999, 1_000, 1_999, 2_000, 3_999, 4_000, 4_499} {
+		root, err := snapshots.Get(kv.BlockRoot, slot)
+		require.NoError(t, err)
+		require.Len(t, root, length.Hash, "slot %d", slot)
+		require.Equal(t, slot, binary.BigEndian.Uint64(root))
+	}
+}
+
 func TestDumpCaplinStateRetriesSkippedFiles(t *testing.T) {
 	var missingSlot uint64 = 3_000
 	snapshots, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {

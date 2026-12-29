@@ -588,6 +588,14 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 		for _, gap := range missingRanges(coverage[name], toSlot) {
 			for from := gap.from; from < gap.to; {
 				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
+				const unit = snaptype.Erigon2MinSegmentSize
+				if end-from >= unit {
+					if from%unit != 0 {
+						end = from - from%unit + unit
+					} else {
+						end -= end % unit
+					}
+				}
 				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
 				from = end
 			}
