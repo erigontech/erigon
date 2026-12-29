@@ -2399,6 +2399,42 @@ func TestHistoryVOffsetV1Empty(t *testing.T) {
 	require.False(t, ok)
 }
 
+func TestHistoryRangeAsOfFilesOwnsResults(t *testing.T) {
+	ctx := t.Context()
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}, {txNum: 5, value: []byte("first")}, {txNum: 17, value: []byte("later")}},
+		"b": {{txNum: 6}},
+		"c": {{txNum: 7}},
+		"d": {{txNum: 2}, {txNum: 8, value: []byte("last")}},
+	})
+	h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(2)
+	h.HistoryValuesOnCompressedPage = 2
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	it := &HistoryRangeAsOfFiles{hc: hc, startTxNum: 5, orderAscend: order.Asc, limit: kv.Unlim, ctx: ctx}
+	require.NoError(t, it.init(hc.iit.files))
+	defer it.Close()
+
+	var keys, values [][]byte
+	for it.HasNext() {
+		key, value := it.nextKey, it.nextVal
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		require.NotSame(t, &key[0], &k[0])
+		if len(value) > 0 {
+			require.NotSame(t, &value[0], &v[0])
+		}
+		keys = append(keys, k)
+		values = append(values, v)
+	}
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}, keys)
+	require.Equal(t, [][]byte{[]byte("first"), nil, {}, []byte("last")}, values)
+}
+
 func TestRangeAsOf_FileUpperBound(t *testing.T) {
 	ctx := t.Context()
 	db, h := filledHistoryValues(t, true, map[string][]upd{

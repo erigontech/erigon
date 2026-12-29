@@ -47,8 +47,8 @@ type HistoryRangeAsOfFiles struct {
 	startTxNum uint64
 	startTxKey [8]byte
 
-	k, v, kBackup, vBackup []byte
-	orderAscend            order.By
+	orderAscend                        order.By
+	lastValNonNil, secondLastValNonNil bool
 
 	logger log.Logger
 	ctx    context.Context
@@ -172,16 +172,16 @@ func (hi *HistoryRangeAsOfFiles) Next() ([]byte, []byte, error) {
 	}
 
 	hi.limit--
-	hi.k, hi.v = append(hi.k[:0], hi.nextKey...), append(hi.v[:0], hi.nextVal...)
-
-	// Satisfy stream.Duo Invariant 2
-	hi.k, hi.kBackup, hi.v, hi.vBackup = hi.kBackup, hi.k, hi.vBackup, hi.v
+	k, v := bytes.Clone(hi.nextKey), bytes.Clone(hi.nextVal)
+	if len(v) == 0 && !hi.secondLastValNonNil {
+		v = nil
+	}
+	hi.secondLastValNonNil, hi.lastValNonNil = hi.lastValNonNil, v != nil
 	if err := hi.advanceInFiles(); err != nil {
 		return nil, nil, err
 	}
-	hi.orderAscend.Assert(hi.kBackup, hi.nextKey)
-	// TODO: remove `common.Copy`. it protecting from some existing bug. https://github.com/erigontech/erigon/issues/12672
-	return bytes.Clone(hi.kBackup), bytes.Clone(hi.vBackup), nil
+	hi.orderAscend.Assert(k, hi.nextKey)
+	return k, v, nil
 }
 
 // HistoryRangeAsOfDB - returns state range at given time in history
