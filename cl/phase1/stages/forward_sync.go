@@ -273,7 +273,6 @@ func chainTipGapPart(partCtx, ctx context.Context, logger log.Logger, cfg *Cfg) 
 	return false
 }
 
-// forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 // tickForkChoiceToWallClock carries the store's clock to the current slot. The downloader
 // samples the wall clock for what to request, while block admission compares a block's slot
 // against the store's clock, so a stage that runs for longer than a slot has to keep the two
@@ -294,6 +293,7 @@ func storeForwardSyncProgress(currentSlot *atomic.Uint64, initial, processed uin
 	return true
 }
 
+// forwardSync (MAIN ROUTINE FOR ForwardSync) performs the forward synchronization of beacon blocks.
 func forwardSync(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	// Epoch lag can also select ForwardSync while a gap is open.
 	pending := cfg.chainTipGapPartPending
