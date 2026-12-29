@@ -335,7 +335,7 @@ func TestInvalidSafeHashStopsCatchupBeforeBlockExecution(t *testing.T) {
 
 func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
 	var commits int
-	m := execmoduletester.New(t, execmoduletester.WithBatchSize(1),
+	m := execmoduletester.New(t, execmoduletester.WithStepSize(16), execmoduletester.WithLoopBlockLimit(8),
 		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
 			if point == execmodule.StateTransitionFCUCatchupCommitComplete {
 				commits++
