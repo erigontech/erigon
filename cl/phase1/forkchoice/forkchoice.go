@@ -146,6 +146,7 @@ type ForkChoiceStore struct {
 	// or in-flight block imports.
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
+	unverifiedInlineHashes       sync.Map
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
 	inFlightInvalidPayloads *sync.Map
@@ -1537,6 +1538,9 @@ func (f *ForkChoiceStore) markPayloadStatus(
 	if f.executionPayloadStatus != nil {
 		f.executionPayloadStatus.Add(executionBlockHash, effective)
 	}
+	if effective == execution_client.PayloadStatusValidated || effective == execution_client.PayloadStatusInvalidated {
+		f.unverifiedInlineHashes.Delete(executionBlockHash)
+	}
 	if location == payloadInBeaconBlock && effective == execution_client.PayloadStatusValidated && f.inlinePayloadHashes != nil {
 		f.inlinePayloadHashes.Add(blockRoot, executionBlockHash)
 	}
@@ -1812,7 +1816,11 @@ func (f *ForkChoiceStore) hasUnverifiedInlineAncestor(root, hash common.Hash) bo
 	for {
 		parentRoot := block.Block.ParentRoot
 		parent, ok := f.forkGraph.GetBlock(parentRoot)
-		if !ok || parent == nil || parent.Block == nil || parent.Block.Body == nil || parent.Block.Slot >= block.Block.Slot {
+		if !ok || parent == nil {
+			_, unverified := f.unverifiedInlineHashes.Load(hash)
+			return unverified && !f.executionHashMarkedInvalid(hash)
+		}
+		if parent.Block == nil || parent.Block.Body == nil || parent.Block.Slot >= block.Block.Slot {
 			return false
 		}
 		if parent.Version() < clparams.GloasVersion {

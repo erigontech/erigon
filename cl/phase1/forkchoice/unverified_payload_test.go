@@ -307,6 +307,22 @@ func TestGloasHeadValidationIgnoresInvalidHash(t *testing.T) {
 }
 
 func TestGloasNodeOptimismAfterFuluForwardSync(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		prune uint64
+	}{
+		{"retained", 0},
+		{"pruned Fulu", 1},
+		{"pruned EMPTY", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testGloasNodeOptimismAfterFuluForwardSync(t, tc.prune)
+		})
+	}
+}
+
+func newFuluForwardSyncBlock(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+	t.Helper()
 	store, parent := newFuluStoreWithBlock(t)
 	store.beaconCfg.GloasForkEpoch = 1
 	store.beaconCfg.InitializeForkSchedule()
@@ -322,6 +338,12 @@ func TestGloasNodeOptimismAfterFuluForwardSync(t *testing.T) {
 	hash, err := payload.ComputeBlockHash(&parent.Block.ParentRoot, requestsHash, nil)
 	require.NoError(t, err)
 	payload.BlockHash = hash
+	return store, parent
+}
+
+func testGloasNodeOptimismAfterFuluForwardSync(t *testing.T, prune uint64) {
+	store, parent := newFuluForwardSyncBlock(t)
+	hash := parent.Block.Body.ExecutionPayload.BlockHash
 	parentRoot := importUnverifiedBlocks(t, store, []*cltypes.SignedBeaconBlock{parent})[0]
 	require.True(t, store.IsRootOptimistic(parentRoot))
 	_, tracked := store.optimisticPayloads.Load(hash)
@@ -349,19 +371,83 @@ func TestGloasNodeOptimismAfterFuluForwardSync(t *testing.T) {
 	for _, r := range []common.Hash{root, grandchild} {
 		require.False(t, store.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusFull}))
 	}
+	roots := []common.Hash{root, grandchild}
+	if prune > 0 {
+		store.queuePrune(parent.Block.Slot + prune)
+		store.drainQueuedWork()
+		require.False(t, graph.IsBlockRetained(parentRoot))
+		require.Equal(t, prune == 1, graph.IsBlockRetained(root))
+		require.True(t, graph.IsBlockRetained(grandchild))
+		if !graph.IsBlockRetained(root) {
+			roots = roots[1:]
+		}
+		store.payloadStatusByRoot.Purge()
+		store.executionPayloadStatus.Purge()
+	}
+	requireOptimistic(t, store, false, fullParent)
+	store.OnHeadPayloadValidated(grandchild, common.Hash{0xff})
 	t.Run("PENDING", func(t *testing.T) {
-		require.True(t, store.IsRootOptimistic(root))
-		require.True(t, store.IsRootOptimistic(grandchild))
+		requireOptimistic(t, store, true, roots...)
 	})
 	t.Run("EMPTY", func(t *testing.T) {
-		require.True(t, store.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}))
-		require.True(t, store.IsNodeOptimistic(ForkChoiceNode{Root: grandchild, PayloadStatus: cltypes.PayloadStatusEmpty}))
+		for _, r := range roots {
+			got := store.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusEmpty})
+			require.True(t, got, "optimistic=%t", got)
+		}
 	})
 	store.OnHeadPayloadValidated(grandchild, hash)
-	for _, r := range []common.Hash{root, grandchild} {
+	for _, r := range roots {
 		require.False(t, store.IsRootOptimistic(r))
 		require.False(t, store.IsNodeOptimistic(ForkChoiceNode{Root: r, PayloadStatus: cltypes.PayloadStatusEmpty}))
 		require.False(t, store.IsPayloadVerified(r))
+	}
+}
+
+func TestGloasCarriedHashAfterFuluPrune(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		validated bool
+		mismatch  bool
+	}{
+		{"verified", true, false},
+		{"claims a verified hash", true, true},
+		{"no verdict", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, parent := newFuluForwardSyncBlock(t)
+			payload := parent.Block.Body.ExecutionPayload
+			hash := payload.BlockHash
+			if tc.validated {
+				store.MarkPayloadVerified(common.Hash{8}, hash)
+			}
+			if tc.mismatch {
+				payload.FeeRecipient[0] ^= 1
+			}
+			parentRoot := importUnverifiedBlocks(t, store, []*cltypes.SignedBeaconBlock{parent})[0]
+			graph := newOptimisticTestGraph(store)
+			graph.blocks[parentRoot] = parent
+			root := common.Hash{2}
+			slot := parent.Block.Slot + 1
+			child := graph.addBlock(root, &cltypes.Eth1Block{BlockHash: common.Hash{12}, ParentHash: hash, SlotNumber: slot})
+			child.Block.ParentRoot = parentRoot
+			optimistic := !tc.validated || tc.mismatch
+			requireOptimistic(t, store, optimistic, parentRoot, root)
+			store.queuePrune(slot)
+			store.drainQueuedWork()
+			require.False(t, graph.IsBlockRetained(parentRoot))
+			requireOptimistic(t, store, optimistic, root)
+			if !tc.validated {
+				store.MarkPayloadInvalid(parentRoot, hash)
+				store.OnHeadPayloadValidated(root, hash)
+				require.True(t, store.ExecutionPayloadInvalidated(parentRoot, hash))
+				requireOptimistic(t, store, false, root)
+			}
+			store.queuePrune(slot + 1)
+			store.drainQueuedWork()
+			require.False(t, graph.IsBlockRetained(root))
+			graph.blocks[root] = child
+			requireOptimistic(t, store, false, root)
+		})
 	}
 }
 

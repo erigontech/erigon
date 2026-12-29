@@ -797,6 +797,7 @@ func (f *ForkChoiceStore) validateOptimisticHashesLocked(hash common.Hash) {
 	for {
 		next, found := f.optimisticPayloads.Load(hash)
 		if !found {
+			f.unverifiedInlineHashes.Delete(hash)
 			return
 		}
 		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
@@ -858,6 +859,7 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 }
 
 func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) {
+	f.unverifiedInlineHashes.Delete(hash)
 	entry, ok := f.optimisticPayloads.Load(hash)
 	if !ok {
 		return
@@ -906,11 +908,17 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	}
 	f.optimisticPayloads.Range(collect)
 	f.invalidatedExecutionPayloads.Range(collect)
-	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
+	unverifiedToPrune := make(map[common.Hash]struct{})
+	f.unverifiedInlineHashes.Range(func(key, _ any) bool {
+		unverifiedToPrune[key.(common.Hash)] = struct{}{}
+		return true
+	})
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 && len(unverifiedToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
+			delete(unverifiedToPrune, hash)
 			link, ok := linksToPrune[hash]
 			if !ok {
 				return
@@ -946,6 +954,9 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	}
 	for hash := range hashOnlyVerdictsToPrune {
 		f.invalidatedExecutionPayloads.Delete(hash)
+	}
+	for hash := range unverifiedToPrune {
+		f.unverifiedInlineHashes.Delete(hash)
 	}
 	for hash, link := range linksToPrune {
 		switch {
