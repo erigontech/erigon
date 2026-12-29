@@ -346,7 +346,7 @@ func TestDomain_CollateClosesHistoryOnCompressorError(t *testing.T) {
 	t.Parallel()
 	db, d := testDbAndDomain(t)
 	tx := beginRo(t, db)
-	blocked := filepath.Join(d.dirs.Tmp, filepath.Base(d.kvNewFilePath(0, 1))+".idt")
+	blocked := filepath.Join(d.dirs.Tmp, filepath.Base(stagedPath(d.kvNewFilePath(0, 1)))+".idt")
 	require.NoError(t, os.MkdirAll(blocked, 0o755))
 	_, err := d.collate(t.Context(), 0, 0, 16, tx)
 	require.ErrorContains(t, err, "values compressor")

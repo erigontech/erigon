@@ -1138,7 +1138,9 @@ func (d *Domain) collate(ctx context.Context, step kv.Step, txFrom, txTo uint64,
 	coll.valuesPath, coll.valuesFromTxN, coll.valuesIsV4Tail = d.domainRetireDestPaths(step)
 	d.logger.Info("[kv-origin] writing a domain values file", "site", "collate", "file", filepath.Base(coll.valuesPath))
 	if coll.valuesComp, err = seg.NewCompressor(ctx, d.FilenameBase+".domain.collate", stagedPath(coll.valuesPath), d.dirs.Tmp, d.CompressCfg, log.LvlTrace, d.logger); err != nil {
-		return Collation{}, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
+		// coll, not an empty Collation: the deferred Close has to reach the
+		// history collation this step already opened.
+		return coll, fmt.Errorf("create %s values compressor: %w", d.FilenameBase, err)
 	}
 
 	// Don't use `d.compress` config in collate. Because collat+build must be very-very fast (to keep db small).
