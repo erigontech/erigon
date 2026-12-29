@@ -292,7 +292,8 @@ func (f *ForkChoiceStore) recordUnappliedSlashingLocked(slashing *cltypes.Attest
 	}
 	for _, s := range slashings {
 		if encoded, err := s.EncodeSSZ(nil); err == nil {
-			f.unappliedSlashings[sha256.Sum256(encoded)] = blockSlot
+			key := sha256.Sum256(encoded)
+			f.unappliedSlashings[key] = max(f.unappliedSlashings[key], blockSlot)
 		}
 	}
 }

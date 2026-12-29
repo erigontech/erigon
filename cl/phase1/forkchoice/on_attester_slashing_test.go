@@ -566,6 +566,24 @@ func TestUnappliedBlockAttesterSlashingRecordsSlashableOrders(t *testing.T) {
 	}
 }
 
+func TestFinalizationKeepsUnappliedAttesterSlashingFromLaterBlock(t *testing.T) {
+	store, head, slashing := unappliedBlockSlashingFixture(t)
+	require.NoError(t, head.SetValidatorSlashed(1, true))
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{1}))
+	swapped := swappedAttesterSlashing(slashing)
+	finalizedSlot := store.beaconCfg.SlotsPerEpoch
+	store.mu.Lock()
+	newer := store.onBlockAttesterSlashingLocked(slashing, clparams.Phase0Version, finalizedSlot+1)
+	older := store.onBlockAttesterSlashingLocked(swapped, clparams.Phase0Version, finalizedSlot-1)
+	store.onNewFinalized(solid.Checkpoint{Epoch: 1})
+	store.mu.Unlock()
+	require.EqualError(t, newer, "invalid aggregate signature")
+	require.EqualError(t, older, "invalid aggregate signature")
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrIgnore)
+	require.ErrorIs(t, store.OnAttesterSlashing(swapped, false), ErrIgnore)
+	requireEquivocating(t, store, []uint64{1}, false)
+}
+
 func TestFinalizationDropsUnappliedBlockAttesterSlashings(t *testing.T) {
 	store, _, finalized := attesterSlashingFixture(t, false)
 	_, _, pending := attesterSlashingFixture(t, false)
