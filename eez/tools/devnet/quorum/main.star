@@ -283,30 +283,36 @@ def add_sequencer(plan, eez, participants, chain_id, deployments):
             env_vars=node_env(
                 eez,
                 chain_id,
-                {
-                    "EEZ_L1_CHAIN": "devnet",
-                    "EEZ_L1_CHAIN_PATH": "/genesis/genesis.json",
-                    "EEZ_L1_RPC_URL": l1.rpc_http_url,
-                    "EEZ_L1_TARGET_RPC_URL": l1.rpc_http_url,
-                    "EEZ_L1_BUILDER_RPC_URL": "http://{}:{}".format(
-                        builder, BUILDER_RPC_PORT
-                    ),
-                    "EEZ_L1_POSTER_KEY": eez["poster_key"],
-                    "EEZ_PROVER_URL": "http://eez-proof-signer:{}".format(SIGNER_PORT),
-                    "EEZ_WITNESS_DB_PATH": "/data/witnesses",
-                    "EEZ_MAX_SPECULATIVE_DEPTH": str(
-                        eez.get("max_speculative_depth", 0)
-                    ),
-                    "EEZ_MAX_USER_TXS_PER_BUNDLE": str(
-                        eez.get("max_user_txs_per_bundle", 3)
-                    ),
-                    "EEZ_COMPOSE_TIME_MS": str(eez.get("compose_time_ms", 1000)),
-                    "EEZ_COMPOSE_LISTEN": "0.0.0.0:{}".format(COMPOSE_PORT),
-                    "EEZ_SEQUENCER_KEY": eez["sequencer_key"],
-                },
-                {"EEZ_P2P_LISTEN": "/ip4/0.0.0.0/tcp/{}".format(OVERLAY_PORT)}
-                if eez.get("peers", False)
-                else {},
+                dict(
+                    {
+                        "EEZ_L1_CHAIN": "devnet",
+                        "EEZ_L1_CHAIN_PATH": "/genesis/genesis.json",
+                        "EEZ_L1_RPC_URL": l1.rpc_http_url,
+                        "EEZ_L1_TARGET_RPC_URL": l1.rpc_http_url,
+                        "EEZ_L1_BUILDER_RPC_URL": "http://{}:{}".format(
+                            builder, BUILDER_RPC_PORT
+                        ),
+                        "EEZ_L1_POSTER_KEY": eez["poster_key"],
+                        "EEZ_PROVER_URL": "http://eez-proof-signer:{}".format(
+                            SIGNER_PORT
+                        ),
+                        "EEZ_WITNESS_DB_PATH": "/data/witnesses",
+                        "EEZ_MAX_SPECULATIVE_DEPTH": str(
+                            eez.get("max_speculative_depth", 0)
+                        ),
+                        "EEZ_MAX_USER_TXS_PER_BUNDLE": str(
+                            eez.get("max_user_txs_per_bundle", 3)
+                        ),
+                        "EEZ_COMPOSE_TIME_MS": str(eez.get("compose_time_ms", 1000)),
+                        "EEZ_COMPOSE_LISTEN": "0.0.0.0:{}".format(COMPOSE_PORT),
+                        "EEZ_SEQUENCER_KEY": eez["sequencer_key"],
+                    },
+                    **(
+                        {"EEZ_P2P_LISTEN": "/ip4/0.0.0.0/tcp/{}".format(OVERLAY_PORT)}
+                        if eez.get("peers", False)
+                        else {}
+                    )
+                ),
             ),
             entrypoint=["/bin/sh", "-c"],
             cmd=[node_cmd("eez-sequencer", L2_RPC_PORT, L2_ENGINE_PORT, L2_P2P_PORT)],
@@ -327,7 +333,7 @@ def peer_ports(eez, p2p_port, overlay_port=None):
     return ports
 
 
-def node_env(eez, chain_id, extra, more={}):
+def node_env(eez, chain_id, extra):
     """The environment of a reference L2 node, with that of its role."""
     env = {
         "EEZ_L1_CHAIN_ID": chain_id,
@@ -340,7 +346,6 @@ def node_env(eez, chain_id, extra, more={}):
         "RUST_LOG": "info",
     }
     env.update(extra)
-    env.update(more)
     return env
 
 
