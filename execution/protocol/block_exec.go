@@ -159,7 +159,7 @@ func ExecuteBlockEphemerally(
 		}
 
 		if err != nil {
-			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) {
+			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) || ibs.StateReadError() != nil {
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
 			ibs.ResetIO()

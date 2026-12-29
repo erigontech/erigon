@@ -85,8 +85,9 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		return err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 
-	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
+	blockNumber, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.viewReader())
 	if err != nil {
 		return err
 	}
@@ -124,7 +125,7 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, 0)
+	ibs, blockCtx, stateReader, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, 0)
 	if err != nil {
 		return err
 	}
@@ -152,6 +153,10 @@ func (api *DebugAPIImpl) traceBlock(ctx context.Context, blockNrOrHash rpc.Block
 		if err := config.StateOverrides.Override(ibs, precompiles, rules); err != nil {
 			return err
 		}
+	}
+
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNumber, block.Hash()); err != nil {
+		return err
 	}
 
 	stream.WriteArrayStart()
@@ -242,6 +247,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	defer tx.Rollback()
+	view := currentTxView(tx)
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return err
@@ -269,6 +275,9 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		return err
 	}
 	if block == nil {
+		if currentTxView(tx) != view {
+			return errTxViewChanged
+		}
 		stream.WriteNil()
 		return nil
 	}
@@ -277,7 +286,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	if err != nil {
 		return err
 	}
-	if txnIndex >= block.Transactions().Len() {
+	if txnIndex >= block.Transactions().Len() || block.Transactions()[txnIndex].Hash() != hash {
 		return fmt.Errorf("transaction %#x not found", hash)
 	}
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txnIndex)); err != nil {
@@ -285,7 +294,7 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 	}
 	engine := api.engine()
 
-	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api._blockReader, nil, api._txNumReader, tx, txnIndex)
+	ibs, blockCtx, _, rules, signer, err := transactions.ComputeBlockContext(ctx, engine, block.HeaderNoCopy(), chainConfig, api.viewReader(), nil, api._txNumReader, tx, txnIndex)
 	if err != nil {
 		return err
 	}
@@ -326,6 +335,10 @@ func (api *DebugAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash,
 		}
 	}
 
+	if err := api.requireCanonicalInView(ctx, tx, view, blockNum, block.Hash()); err != nil {
+		return err
+	}
+
 	// The overrides above are finalized; the message is not.
 	ibs.SetNoOrigins()
 	// Trace the transaction and return
@@ -343,7 +356,7 @@ type traceCallState struct {
 func prepareTraceCallState[I int | hexutil.Uint](ctx context.Context, api *DebugAPIImpl, tx kv.TemporalTx, block rpc.BlockNumberOrHash, txIndex *I) (traceCallState, error) {
 	return readWithStableTxView(ctx, tx, func() (traceCallState, error) {
 		var result traceCallState
-		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, canonicalViewReader{api._blockReader})
+		blockNumber, hash, isLatest, err := rpchelper.ResolveExecutedBlock(ctx, true, block, tx, api.viewReader())
 		if err != nil {
 			if _, ok := errors.AsType[*rpchelper.BlockNotExecutedError](err); ok {
 				return result, err
@@ -461,7 +474,7 @@ func (api *DebugAPIImpl) TraceCall(ctx context.Context, args ethapi.CallArgs, re
 
 	var precompiles vm.PrecompiledContracts
 
-	getHash := transactions.MakeBlockHashProvider(ctx, dbtx, canonicalViewReader{api._blockReader}, nil)
+	getHash := transactions.MakeBlockHashProvider(ctx, dbtx, api.viewReader(), nil)
 	blockCtx := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, chainConfig)
 	if config != nil {
 		if config.BlockOverrides != nil {
@@ -537,7 +550,7 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 	ibs := state.NewVersionedCall(prepared.reader)
 	defer ibs.Close()
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, canonicalViewReader{api._blockReader}, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress /* author */, chainConfig)
 	// Apply global block overrides as the baseline for all bundles.
