@@ -355,10 +355,7 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 					blockLogs, err := api.replayBlock(ctx, uint64(blockNumber), statedb, chainConfig, tx, stateOverride)
 					if err == nil {
 						// After the replay, because a remote tx can be renewed to a newer view during it.
-						var canonical bool
-						if canonical, err = stillCanonical(tx, end, endHash); err == nil && !canonical {
-							err = fmt.Errorf("%w: block %d", errBlockNotCanonical, end)
-						}
+						err = stillCanonical(tx, end, endHash)
 					}
 					if err != nil {
 						results[task.idx] = &blockReplayResult{BlockNumber: task.BlockNumber, Error: err.Error()}
