@@ -145,10 +145,7 @@ func (hi *DomainLatestIterFile) closeCursorItem(item *CursorItem) {
 // pushDBCursors adds one cursor per step of the values table that files don't cover.
 func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRange func(k []byte) bool) error {
 	minStep := dt.FirstStepNotInFiles()
-	c, err := roTx.Cursor(dt.d.ValuesTable) //nolint:gocritic
-	if err != nil {
-		return err
-	}
+	var c kv.Cursor
 	defer func() {
 		if c != nil {
 			c.Close()
@@ -156,6 +153,12 @@ func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRa
 	}()
 	buf := make([]byte, 0, 8+len(from))
 	for step := kv.NoStepBound; ; {
+		if c == nil {
+			var err error
+			if c, err = roTx.Cursor(dt.d.ValuesTable); err != nil { //nolint:gocritic
+				return err
+			}
+		}
 		k, v, err := c.Seek(valsKey(buf, from, step))
 		if err != nil || k == nil || valsKeyStep(k) < minStep {
 			return err
@@ -172,11 +175,6 @@ func (dt *DomainRoTx) pushDBCursors(h *CursorHeap, roTx kv.Tx, from []byte, inRa
 			return nil
 		}
 		step--
-		if c == nil {
-			if c, err = roTx.Cursor(dt.d.ValuesTable); err != nil { //nolint:gocritic
-				return err
-			}
-		}
 	}
 }
 
