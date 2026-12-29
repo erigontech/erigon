@@ -189,6 +189,27 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 	require.NoDirExists(t, dataDir)
 }
 
+func TestSegLSDoesNotCreateDirectories(t *testing.T) {
+	run := func(t *testing.T, dirs datadir.Dirs, flags ...string) error {
+		app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+		return app.Run(t.Context(), append([]string{"erigon", "seg", "ls", "--datadir", dirs.DataDir}, flags...))
+	}
+	t.Run("missing", func(t *testing.T) {
+		dirs := datadir.Open(filepath.Join(t.TempDir(), "missing"))
+		err := run(t, dirs, "--log.dir.disable")
+		require.NoDirExists(t, dirs.DataDir)
+		require.ErrorContains(t, err, "datadir does not exist")
+	})
+	t.Run("snapshots only", func(t *testing.T) {
+		dirs := datadir.Open(t.TempDir())
+		require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+		require.NoError(t, run(t, dirs))
+		require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
+		require.NoDirExists(t, dirs.Chaindata)
+		require.NoDirExists(t, dirs.SnapDomain)
+	})
+}
+
 func TestSegLS_NoChaindata(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
