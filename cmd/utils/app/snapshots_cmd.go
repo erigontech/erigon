@@ -117,7 +117,7 @@ func joinFlags(lists ...[]cli.Flag) (res []cli.Flag) {
 
 // This needs to run *after* subcommand arguments are parsed, in case they alter root flags like data dir.
 func commonBeforeSnapshotCommand(ctx context.Context, cliCtx *cli.Command) (context.Context, error) {
-	if cliCtx.Name == "ls" && !cliCtx.IsSet(logging.LogDirPathFlag.Name) && !cliCtx.IsSet(logging.LogDirDisableFlag.Name) {
+	if cliCtx.Name == "ls" && !slices.ContainsFunc(cliCtx.FlagNames(), func(name string) bool { return strings.HasPrefix(name, "log.dir.") }) {
 		if err := cliCtx.Set(logging.LogDirDisableFlag.Name, "true"); err != nil {
 			return ctx, err
 		}
