@@ -936,7 +936,7 @@ func (ht *HistoryRoTx) mergeFiles(ctx context.Context, indexFiles, historyFiles 
 		if err := pagedWr.Compress(); err != nil {
 			return nil, nil, err
 		}
-		comp.Close()
+		pagedWr.Close()
 		if historyIn.decompressor, err = seg.NewDecompressor(datPath); err != nil {
 			return nil, nil, err
 		}
