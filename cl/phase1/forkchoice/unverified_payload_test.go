@@ -581,6 +581,9 @@ func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 		{"side block verified", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.MarkPayloadStatus(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
 		}},
+		{"side block invalidated", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.MarkPayloadInvalid(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash)
+		}},
 		{"side block validated as head", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.OnHeadPayloadValidated(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash)
 		}},
@@ -613,6 +616,11 @@ func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 			requireOptimistic(t, store, tc.optimistic, sideRoot)
 			require.NoError(t, graph.Prune(max(3, tc.sideSlot+1)))
 			require.NotContains(t, graph.blocks, sideRoot)
+			requireOptimistic(t, store, tc.optimisticAfterPrune, sideRoot)
+
+			store.verifiedExecutionPayloadHashes.Remove(sideRoot)
+			store.eth2Roots.Remove(sideRoot)
+			store.payloadStatusByRoot.Remove(sideRoot)
 			requireOptimistic(t, store, tc.optimisticAfterPrune, sideRoot)
 		})
 	}

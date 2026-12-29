@@ -1785,7 +1785,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if err != nil {
 		return true
 	}
-	if f.hasValidatedExecutionHash(blockHash) {
+	if f.hasValidatedExecutionHash(blockHash) || f.executionHashMarkedInvalid(blockHash) {
 		return false
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
