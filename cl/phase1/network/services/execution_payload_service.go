@@ -91,6 +91,8 @@ const (
 	executionPayloadImportTimeout = execution_client.DefaultRPCHTTPTimeout
 )
 
+var errDuplicateRead = fmt.Errorf("%w: stored envelope temporarily unavailable", ErrIgnore)
+
 var errEnvelopeBlockUnavailable = errors.New("execution payload envelope block unavailable")
 
 type executionPayloadService struct {
@@ -368,10 +370,15 @@ func (s *executionPayloadService) processMessage(
 	}
 	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
-	if preclaimedAdmission == nil && s.pending.count.Load() > 0 {
-		receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
+	if preclaimedAdmission == nil && s.pending.count.Load() == 0 {
+		// This live copy just passed gossip validation.
+		s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
+	} else if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
+		if preclaimedAdmission == nil {
+			receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
+		}
+		s.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 	}
-	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
 	if preclaimedAdmission == nil {
@@ -441,17 +448,20 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 				return nil
 			}
 			persisted, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
-			matched = err == nil && persisted.Equal(incoming)
+			if err != nil {
+				return errDuplicateRead
+			}
+			matched = persisted.Equal(incoming)
 		}
 	}
 	if matched && !s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) {
-		s.forkchoiceStore.RecordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
+		s.forkchoiceStore.RecordKnownEnvelopeArrival(incoming, receivedAt)
 	}
 	return nil
 }
 
-// validateDuplicate validates a gossip copy of an envelope this node already holds and records its payload.
-// It only returns an error for an invalid copy; fork choice never imports a duplicate.
+// validateDuplicate warms the gossip gas-limit cache when possible. A concurrent
+// validation or failed replay can skip this work. A nil error alone proves no match.
 func (s *executionPayloadService) validateDuplicate(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	blockRoot, payload := signedEnvelope.Message.BeaconBlockRoot, signedEnvelope.Message.Payload
 	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
@@ -730,11 +740,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		return pendingJobRemoveThenProcess
 	}
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
-	if s.seenEnvelopesCache.Contains(seenKey) {
-		_ = s.handleDuplicate(block, job.envelope, nil, job.receivedAt)
-		s.pendingLookupRetryAt.Delete(seenKey)
-		return pendingJobRemoveThenProcess
-	}
 	if retryAt, ok := s.pendingLookupRetryAt.Load(seenKey); ok {
 		retry := retryAt.(pendingEnvelopeLookupRetry)
 		if retry.retryAt > time.Now().UnixNano() && (retry.stateReplay || s.forkchoiceStore.HasEnvelope(key.blockRoot)) {
@@ -742,6 +747,17 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 			return pendingJobKeep
 		}
 		s.pendingLookupRetryAt.Delete(seenKey)
+	}
+	duplicate := func() pendingJobDecision {
+		if errors.Is(s.handleDuplicate(block, job.envelope, nil, job.receivedAt), errDuplicateRead) {
+			s.pendingLookupRetryAt.Store(seenKey, pendingEnvelopeLookupRetry{retryAt: time.Now().Add(pendingEnvelopeLookupRetryInterval).UnixNano()})
+			job.processing.Store(false)
+			return pendingJobKeep
+		}
+		return pendingJobRemoveThenProcess
+	}
+	if s.seenEnvelopesCache.Contains(seenKey) {
+		return duplicate()
 	}
 	admissionToken, err := s.forkchoiceStore.TryClaimExecutionPayloadEnvelopeForGossip(
 		key.blockRoot,
@@ -767,8 +783,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 			job.processing.Store(false)
 			return pendingJobKeep
 		}
-		_ = s.handleDuplicate(block, job.envelope, nil, job.receivedAt)
-		return pendingJobRemoveThenProcess
+		return duplicate()
 	}
 	err = s.processMessage(ctx, job.envelope, job.receivedAt, &admissionToken)
 	if err != nil {

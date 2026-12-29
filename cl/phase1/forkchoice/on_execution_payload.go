@@ -1326,6 +1326,45 @@ func (f *ForkChoiceStore) maxPayloadGasLimit(block *cltypes.BeaconBlock) uint64 
 	}
 }
 
+func (f *ForkChoiceStore) validateGossipTransactions(block *cltypes.BeaconBlock, payload *cltypes.Eth1Block) error {
+	if payload.Transactions.Len() == 0 {
+		return nil
+	}
+	if block == nil || block.Body == nil || block.Body.SignedExecutionPayloadBid == nil || block.Body.SignedExecutionPayloadBid.Message == nil {
+		return errors.New("missing execution payload bid")
+	}
+	if f.beaconCfg.MinTransactionGas == 0 || uint64(payload.Transactions.Len()) > f.maxPayloadGasLimit(block)/f.beaconCfg.MinTransactionGas {
+		return errors.New("execution payload contains too many transactions")
+	}
+	for _, tx := range payload.Transactions.UnderlyngReference() {
+		if len(tx) == 0 {
+			return errors.New("execution payload contains an empty transaction")
+		}
+	}
+	return nil
+}
+
+// Storage proves identity but sync can store an envelope without running gossip validation.
+// A timing correction must not replay state or change the import result.
+func (f *ForkChoiceStore) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
+	if receivedAt.IsZero() || f.ExecutionPayloadReceivedBefore(root, receivedAt) {
+		return
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	if f.payloadInvalidatedLocked(root, payload.BlockHash) || f.IsEnvelopeRejected(root) {
+		return
+	}
+	if payload.Transactions.Len() > 0 {
+		block, ok := f.forkGraph.GetBlock(root)
+		if !ok || block == nil || f.validateGossipTransactions(block.Block, payload) != nil {
+			return
+		}
+	}
+	f.recordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
+}
+
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
 	if err := f.validateExecutionPayloadEnvelopeInput(signedEnvelope); err != nil {
 		return err
@@ -1359,15 +1398,8 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForGossip(signedEnvelo
 	if envelope.ParentBeaconBlockRoot != block.Block.ParentRoot || payload.PrevRandao != bid.PrevRandao || payload.GasLimit != bid.GasLimit {
 		return errors.New("execution payload envelope does not match block parent, randao or gas limit")
 	}
-	if payload.Transactions.Len() != 0 {
-		if f.beaconCfg.MinTransactionGas == 0 || uint64(payload.Transactions.Len()) > f.maxPayloadGasLimit(block.Block)/f.beaconCfg.MinTransactionGas {
-			return errors.New("execution payload contains too many transactions")
-		}
-		for _, tx := range payload.Transactions.UnderlyngReference() {
-			if len(tx) == 0 {
-				return errors.New("execution payload contains an empty transaction")
-			}
-		}
+	if err := f.validateGossipTransactions(block.Block, payload); err != nil {
+		return err
 	}
 	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(f.beaconCfg, envelope.ExecutionRequests))
 	if _, err := payload.RlpHeader(&envelope.ParentBeaconBlockRoot, requestsHash, nil); err != nil {
@@ -1489,8 +1521,8 @@ func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed *cltypes.SignedExec
 		return
 	}
 	stored, err := f.forkGraph.ReadEnvelopeFromDisk(root)
-	if err == nil && stored.Equal(signed) && !f.ExecutionPayloadInvalidated(root, signed.Message.Payload.BlockHash) {
-		f.recordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receivedAt)
+	if err == nil && stored.Equal(signed) {
+		f.RecordKnownEnvelopeArrival(signed, receivedAt)
 	}
 }
 
@@ -1810,7 +1842,16 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 				return false, fmt.Errorf("%w: OnExecutionPayload: envelope validation failed: %w", ErrInvalidExecutionPayloadEnvelope, err)
 			}
 		}
-		f.recordExecutionPayloadArrival(beaconBlockRoot, block.Block.Slot, receivedAt)
+		// Even a successful import may lack a gossip receipt. Reuse an earlier
+		// parked time only for the same signed envelope and within gossip limits.
+		if !f.payloadInvalidatedLocked(beaconBlockRoot, envelope.Payload.BlockHash) && f.validateGossipTransactions(block.Block, envelope.Payload) == nil {
+			if f.pendingEnvelopes != nil && f.pendingEnvelopes.Contains(beaconBlockRoot) {
+				if at := f.pendingEnvelopeReceivedAt(signedEnvelope, receivedAt); at.Before(receivedAt) {
+					receivedAt = at
+				}
+			}
+			f.recordExecutionPayloadArrival(beaconBlockRoot, block.Block.Slot, receivedAt)
+		}
 		f.beginEnvelopeApply(beaconBlockRoot)
 		defer f.endEnvelopeApply(beaconBlockRoot)
 	}

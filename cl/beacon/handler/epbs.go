@@ -1145,7 +1145,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		}
 		payload := signedEnvelope.Message.Payload
 		if !a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, payload.BlockHash) {
-			a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, payload.SlotNumber, receivedAt)
+			a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 		}
 		return true
 	}
@@ -1164,6 +1164,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			}
 			if lookupRequired && !matched {
 				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
+					recordMatchingArrival(signedEnvelope)
 					w.WriteHeader(http.StatusAccepted)
 					return
 				}
@@ -1184,7 +1185,10 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				if !matched {
 					// A validated gossip copy counts for timing, but cannot prove persistence.
 					held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
-					recordMatchingArrival(held)
+					if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) {
+						// A successful gossip POST can still be waiting for columns.
+						recordMatchingArrival(signedEnvelope)
+					}
 				}
 			}
 			if !retrying {

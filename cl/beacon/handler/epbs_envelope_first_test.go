@@ -772,10 +772,14 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 
 func TestPostEnvelopeHeldByGossip(t *testing.T) {
 	for _, tc := range []struct {
-		mode                  string
-		mismatch, invalidated bool
+		mode                                       string
+		mismatch, invalidated, broadcast, rejected bool
 	}{
 		{mode: "consensus"},
+		{mode: "consensus", broadcast: true},
+		{mode: "gossip", broadcast: true},
+		{mode: "gossip", broadcast: true, rejected: true},
+		{mode: "consensus", broadcast: true, mismatch: true},
 		{mode: "gossip"},
 		{mode: "gossip", mismatch: true},
 		{mode: "consensus", invalidated: true},
@@ -791,13 +795,24 @@ func TestPostEnvelopeHeldByGossip(t *testing.T) {
 					if tc.mismatch {
 						held.Signature[0] ^= 1
 					}
-					f.forkchoice.RecordGossipEnvelope(&held)
+					if tc.broadcast {
+						root, err := held.HashSSZ()
+						require.NoError(t, err)
+						f.handler.executionPayloadEnvelopeBroadcasts.Add(root, struct{}{})
+						f.forkchoice.IsEnvelopeRejectedFunc = func(common.Hash) bool { return tc.rejected }
+					} else {
+						f.forkchoice.RecordGossipEnvelope(&held)
+					}
 					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
 					f.payloadInvalidated = tc.invalidated
 				}
 				resp := f.postAllBlobs(false, "?broadcast_validation="+tc.mode)
-				require.Equal(t, http.StatusBadRequest, resp.Code, resp.Body.String())
-				require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+				want := http.StatusBadRequest
+				if tc.mode == "gossip" && tc.broadcast {
+					want = http.StatusAccepted
+				}
+				require.Equal(t, want, resp.Code, resp.Body.String())
+				require.Equal(t, !tc.mismatch && !tc.invalidated && !tc.rejected, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
 			})
 		})
 	}
@@ -843,7 +858,7 @@ func TestPostBareEnvelopePendingIndices(t *testing.T) {
 				})
 				if tc.legacy {
 					// Pending indices must never be reported as a completed import.
-					require.NotEqual(t, http.StatusOK, f.postLegacy(t.Context()).Code)
+					require.Equal(t, http.StatusInternalServerError, f.postLegacy(t.Context()).Code)
 				} else {
 					response := f.postAllBlobs(true, "?broadcast_validation=gossip")
 					require.Equal(t, http.StatusAccepted, response.Code, response.Body.String())
@@ -1393,9 +1408,7 @@ func TestPostEnvelopeConsensusModeRetryPublishesFailedEnvelope(t *testing.T) {
 				require.Equal(t, tc.failColumn, retry.ContentsRequired)
 
 				f.failEnvelope, f.failPublish = nil, nil
-				f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
-					return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen
-				}
+				f.markSeenThroughGossip()
 				f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
 					require.True(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Second)), "the stored retry must credit receipt before another validation")
 					return nil

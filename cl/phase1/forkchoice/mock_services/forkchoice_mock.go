@@ -654,6 +654,12 @@ func (f *ForkChoiceStorageMock) QueuePendingExecutionPayloadEnvelope(envelope *c
 	f.PendingEnvelopeRoots[envelope.Message.BeaconBlockRoot] = struct{}{}
 }
 
+func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if !f.IsEnvelopeRejected(signed.Message.BeaconBlockRoot) {
+		f.RecordExecutionPayloadArrival(signed.Message.BeaconBlockRoot, signed.Message.Payload.SlotNumber, receivedAt)
+	}
+}
+
 func (f *ForkChoiceStorageMock) RecordExecutionPayloadArrival(blockRoot common.Hash, _ uint64, receivedAt time.Time) {
 	f.executionPayloadMu.Lock()
 	defer f.executionPayloadMu.Unlock()
