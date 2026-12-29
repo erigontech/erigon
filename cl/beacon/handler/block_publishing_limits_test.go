@@ -240,6 +240,19 @@ func TestPublishedBlockAdmitsContents(t *testing.T) {
 	}
 }
 
+func TestPublishedBlockAdmitsLargePayloadBeforeDeneb(t *testing.T) {
+	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	block := cltypes.NewSignedBeaconBlock(h.beaconChainCfg, clparams.CapellaVersion)
+	block.Block.Body.ExecutionPayload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{make([]byte, 12<<20)})
+	body, err := json.Marshal(block)
+	require.NoError(t, err)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blocks", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	decoded, err := h.parseRequestBeaconBlock(clparams.CapellaVersion, req)
+	require.NoError(t, err)
+	require.Len(t, decoded.SignedBlock.Block.Body.ExecutionPayload.Transactions.UnderlyngReference()[0], 12<<20)
+}
+
 func TestPublishedBlockJSONLimitErrorIsServerFault(t *testing.T) {
 	for _, blinded := range []bool{false, true} {
 		cfg := clparams.MainnetBeaconConfig

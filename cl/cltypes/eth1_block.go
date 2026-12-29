@@ -313,6 +313,10 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 	b.BlockHash = aux.BlockHash
 	b.Transactions = aux.Transactions
 	b.Withdrawals = aux.Withdrawals
+	if b.version < clparams.CapellaVersion {
+		// The payload root does not cover withdrawals yet, so a value in the JSON is not authenticated.
+		b.Withdrawals = NewExecutionPayloadWithdrawals(b.version, b.beaconCfg)
+	}
 	b.BlobGasUsed = aux.BlobGasUsed
 	b.ExcessBlobGas = aux.ExcessBlobGas
 	if aux.BlockAccessList != nil {
@@ -320,6 +324,19 @@ func (b *Eth1Block) UnmarshalJSON(data []byte) error {
 	}
 	b.SlotNumber = aux.SlotNumber
 	return nil
+}
+
+// IsDefault reports whether the payload equals the empty one that Bellatrix blocks carry before the merge.
+func (b *Eth1Block) IsDefault() (bool, error) {
+	root, err := b.HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	defaultRoot, err := NewEth1Block(b.version, b.beaconCfg).HashSSZ()
+	if err != nil {
+		return false, err
+	}
+	return root == defaultRoot, nil
 }
 
 // PayloadHeader returns the equivalent ExecutionPayloadHeader object.

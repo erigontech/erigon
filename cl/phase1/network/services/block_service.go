@@ -1227,15 +1227,8 @@ func (b *blockService) isExecutionEnabled(s *state.CachingBeaconState, payload *
 	if state.IsMergeTransitionComplete(s) {
 		return true, nil
 	}
-	payloadRoot, err := payload.HashSSZ()
-	if err != nil {
-		return false, err
-	}
-	defaultRoot, err := cltypes.NewEth1Block(payload.Version(), b.beaconCfg).HashSSZ()
-	if err != nil {
-		return false, err
-	}
-	return payloadRoot != defaultRoot, nil
+	isDefault, err := payload.IsDefault()
+	return !isDefault, err
 }
 
 func (b *blockService) blockValidationContext(ctx context.Context, parentRoot common.Hash, slot uint64) (*blockValidationContext, error) {
