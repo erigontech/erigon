@@ -3751,10 +3751,10 @@ func TestBackwardBeaconDownloaderRestoresAPrunedBodyOnTheNextRequest(t *testing.
 
 func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 	const segmentEnd = snaptype.CaplinMergeLimit
-	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(segmentEnd - 1), makeDenebBlock(segmentEnd)}
+	blocks := []*cltypes.SignedBeaconBlock{makeDenebBlock(segmentEnd - 2), makeDenebBlock(segmentEnd - 1), makeDenebBlock(segmentEnd)}
 	linkBeaconBlocks(t, blocks...)
-	frozenRoot := blocks[1].Block.ParentRoot
-	topRoot, err := blocks[1].Block.HashSSZ()
+	frozenRoot := blocks[2].Block.ParentRoot
+	topRoot, err := blocks[2].Block.HashSSZ()
 	require.NoError(t, err)
 
 	for _, tt := range []struct {
@@ -3771,6 +3771,9 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
 						return err
 					}
+				}
+				if err := beacon_indicies.MarkRootCanonical(tx, segmentEnd-2, hash(0x01)); err != nil {
+					return err
 				}
 				return beacon_indicies.PruneBlocks(tx, tt.pruneTo)
 			}))
@@ -3794,6 +3797,10 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			downloader := &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: topRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, sn: sn}
 			downloader.slotToDownload.Store(segmentEnd)
 
+			match, err := downloader.canonicalRowsMatchChain(t.Context())
+			require.NoError(t, err)
+			require.True(t, match, "the walk cannot change a row below the top of the segments")
+
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.Equal(t, uint64(segmentEnd-1), downloader.Progress())
@@ -3802,6 +3809,26 @@ func TestBackwardBeaconDownloaderSkipStopsAtTheTopOfTheSegments(t *testing.T) {
 			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
 			require.Equal(t, frozenRoot, downloader.expectedRoot)
 			require.False(t, downloader.Finished())
+
+			fork := makeDenebBlock(segmentEnd)
+			fork.Block.ParentRoot = blocks[1].Block.ParentRoot
+			forkRoot, err := fork.Block.HashSSZ()
+			require.NoError(t, err)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, fork, true)
+			}))
+			downloader = &BackwardBeaconDownloader{ctx: t.Context(), expectedRoot: forkRoot, beaconCfg: &clparams.MainnetBeaconConfig, db: db, sn: sn}
+			downloader.slotToDownload.Store(segmentEnd)
+			match, err = downloader.canonicalRowsMatchChain(t.Context())
+			require.NoError(t, err)
+			require.False(t, match, "the walk deletes the stale row at the top of the segments")
+			require.NoError(t, downloader.trySkipToExistingBlock(t.Context()))
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, segmentEnd-1)
+				require.NoError(t, err)
+				require.Zero(t, root)
+				return nil
+			}))
 		})
 	}
 }

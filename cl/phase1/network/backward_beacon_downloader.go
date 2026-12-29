@@ -485,6 +485,10 @@ func (b *BackwardBeaconDownloader) canonicalRowsMatchChain(ctx context.Context) 
 	if err != nil {
 		return false, err
 	}
+	clFrozenBlocks := uint64(0)
+	if b.sn != nil {
+		clFrozenBlocks = b.sn.SegmentsMax()
+	}
 	from := base_encoding.Encode64ToBytes4(b.slotToDownload.Load())
 	rows, err := tx.Range(kv.CanonicalBlockRoots, from, nil, order.Desc, -1)
 	if err != nil {
@@ -509,8 +513,8 @@ func (b *BackwardBeaconDownloader) canonicalRowsMatchChain(ctx context.Context) 
 		if !bytes.Equal(key, base_encoding.Encode64ToBytes4(*slot)) || !bytes.Equal(value, root[:]) {
 			return false, nil
 		}
-		// Without a stored block floor, only blocks with a stored body get marked, so no row below this one can change.
-		if firstBody == nil || bytes.Compare(dbutils.BlockBodyKey(*slot, root), firstBody) < 0 {
+		// Without a stored block floor, only blocks above the snapshots with a stored body get marked, so no row below this one can change.
+		if *slot <= clFrozenBlocks || firstBody == nil || bytes.Compare(dbutils.BlockBodyKey(*slot, root), firstBody) < 0 {
 			return true, nil
 		}
 		if root, err = beacon_indicies.ReadParentBlockRoot(tx, root); err != nil {
