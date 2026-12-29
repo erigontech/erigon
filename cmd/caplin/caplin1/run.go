@@ -251,30 +251,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	caplinGroup := lifecycle.NewGroup(logger)
 	defer caplinGroup.Stop()
 
-	// Block until the execution layer can be driven: its frozen-block pass
-	// has finished and none is running.
-	//
-	// Two reasons, and this service is re-launched on restart so both have to
-	// hold every time, not once per process. Starting before the first pass,
-	// stage_history_download reads engine.FrozenBlocks() at stage-init and
-	// sees zero — Caplin falls back to the Bellatrix-fork epoch and walks
-	// ~25M blocks over DevP2P. Starting during a later pass, every
-	// InsertBlocks is starved of the module semaphore the pass holds, so
-	// ChainTipSync never completes and ForkChoice never runs.
-	if blockHeadersReady != nil && !blockHeadersReady() {
-		log.Info("[Caplin] waiting for the execution layer to finish processing frozen blocks")
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
-		for !blockHeadersReady() {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-ticker.C:
-			}
-		}
-		log.Info("[Caplin] execution layer ready; proceeding with clstages")
-	}
-
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
@@ -388,6 +364,35 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	genesisState, err = genesisdb.DecodeGenesisState(beaconConfig, genesisBytes)
 	if err != nil {
 		return err
+	}
+
+	// Block until the execution layer can be driven: its frozen-block pass
+	// has finished and none is running.
+	//
+	// Two reasons, and this service is re-launched on restart so both have to
+	// hold every time, not once per process. Starting before the first pass,
+	// stage_history_download reads engine.FrozenBlocks() at stage-init and
+	// sees zero — Caplin falls back to the Bellatrix-fork epoch and walks
+	// ~25M blocks over DevP2P. Starting during a later pass, every
+	// InsertBlocks is starved of the module semaphore the pass holds, so
+	// ChainTipSync never completes and ForkChoice never runs.
+	//
+	// It waits here rather than on entry so that a verdict on the
+	// configuration — an unknown network, a genesis that belongs to another
+	// chain — is returned instead of being deferred behind a wait that an
+	// idle execution layer may never end.
+	if blockHeadersReady != nil && !blockHeadersReady() {
+		log.Info("[Caplin] waiting for the execution layer to finish processing frozen blocks")
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for !blockHeadersReady() {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-ticker.C:
+			}
+		}
+		log.Info("[Caplin] execution layer ready; proceeding with clstages")
 	}
 
 	state, err := checkpoint_sync.ReadOrFetchLatestBeaconState(ctx, dirs, beaconConfig, config, genesisState)
