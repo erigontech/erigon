@@ -43,32 +43,39 @@ type verifyRendezvousContext struct {
 }
 
 func (c *verifyRendezvousContext) Branch(key []byte) ([]byte, kv.Step, error) {
-	if path, err := eip8297.DecodeBitPath(key); err == nil && path.BitLen >= 12 {
-		if c.arrived.Add(1) == 2 {
-			close(c.met)
-		}
+	switch c.arrived.Add(1) {
+	case 1:
 		select {
 		case <-c.met:
 		case <-time.After(c.wait):
 			return nil, 0, errVerifyChainReadsSerialized
 		}
+	case 2:
+		close(c.met)
 	}
 	return c.PatriciaContext.Branch(key)
 }
 
-func TestVerifyReadsChainRowsConcurrently(t *testing.T) {
-	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
-	base := newParallelRoundBase(corpus.snapshot)
+func verifyConcurrently(t *testing.T, records map[string][]byte, progress func([]byte)) error {
+	t.Helper()
+	base := newParallelRoundBase(records)
+	trie := NewTrie(base.main)
+	trie.SetVerifyProgress(progress)
 	var arrived atomic.Int32
 	met := make(chan struct{})
 	wait := parallelRoundGateWait(t)
-	main := &verifyRendezvousContext{PatriciaContext: base.main, arrived: &arrived, met: met, wait: wait}
-	err := NewTrie(main).VerifyContext(t.Context(), 4, func(ctx context.Context) (commitment.PatriciaContext, func()) {
+	err := trie.VerifyContext(t.Context(), 4, func(ctx context.Context) (commitment.PatriciaContext, func()) {
 		view, cleanup := base.view(ctx)
 		return &verifyRendezvousContext{PatriciaContext: view, arrived: &arrived, met: met, wait: wait}, cleanup
 	})
 	require.NotErrorIs(t, err, errVerifyChainReadsSerialized)
-	require.NoError(t, err)
+	require.Greater(t, base.servedViews(), 1, "expected concurrent reads on worker views")
+	return err
+}
+
+func TestVerifyReadsChainRowsConcurrently(t *testing.T) {
+	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
+	require.NoError(t, verifyConcurrently(t, corpus.snapshot, nil))
 }
 
 func verifyParallelRows(t *testing.T, records map[string][]byte) []string {
@@ -76,7 +83,7 @@ func verifyParallelRows(t *testing.T, records map[string][]byte) []string {
 	var keys []string
 	for key, data := range records {
 		path, err := eip8297.DecodeBitPath([]byte(key))
-		if err != nil || path.BitLen <= 12 || path.BitLen >= 264 || len(data) == 0 {
+		if err != nil || path.BitLen < verifyChainBits || path.BitLen >= 264 || len(data) == 0 {
 			continue
 		}
 		record, err := DecodeRecord([]byte(key), data)
@@ -96,11 +103,7 @@ func verifyBothWays(t *testing.T, records map[string][]byte) (sequential, parall
 	trie := NewTrie(&trieTestContext{records: maps.Clone(records)})
 	trie.SetVerifyProgress(func([]byte) { sequentialCalls.Add(1) })
 	sequential = trie.Verify()
-	base := newParallelRoundBase(maps.Clone(records))
-	trie = NewTrie(base.main)
-	trie.SetVerifyProgress(func([]byte) { parallelCalls.Add(1) })
-	parallel = trie.VerifyContext(t.Context(), 4, base.view)
-	require.Greater(t, base.servedViews(), 1, "the verify read no worker views")
+	parallel = verifyConcurrently(t, records, func([]byte) { parallelCalls.Add(1) })
 	if sequential == nil {
 		require.Equal(t, sequentialCalls.Load(), parallelCalls.Load(), "progress calls")
 	}
