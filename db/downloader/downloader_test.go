@@ -47,6 +47,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
 	"github.com/erigontech/erigon/db/state"
+	storagesnapshot "github.com/erigontech/erigon/node/components/storage/snapshot"
 	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -1918,4 +1919,47 @@ func TestMissingMetainfoDefersRatherThanDiscards(t *testing.T) {
 	require.False(download, "a file whose metainfo is merely absent must not be downloaded over")
 	require.FileExists(path)
 	require.NoFileExists(path + ".part")
+}
+
+// The orchestrator's record, not a process-wide marker, says whether this node
+// established a name. A file it advertises is not the manifest's to replace,
+// however the fleet's phase marker reads.
+func TestAdvertisedFileIsKeptWithoutThePhaseMarker(t *testing.T) {
+	require := require.New(t)
+	d, logs, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
+
+	inv := storagesnapshot.NewInventory()
+	require.NoError(inv.AddFile(&storagesnapshot.FileEntry{
+		Name:         filepath.Base(name),
+		Local:        true,
+		Advertisable: true,
+	}))
+	d.SetInventory(inv)
+
+	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
+
+	require.False(download, "an advertised file must not be downloaded over")
+	require.FileExists(path)
+	requireLoggedForName(t, logs, "keeping local snapshot", name)
+}
+
+// A name the record does not vouch for is still the manifest's to replace:
+// the inventory being wired must not protect everything under it.
+func TestInventoryDoesNotProtectAnUnvouchedName(t *testing.T) {
+	require := require.New(t)
+	d, _, name, path := newLocalSnapshotTest(t)
+	contradictManifestHash(t, d, name)
+
+	inv := storagesnapshot.NewInventory()
+	require.NoError(inv.AddFile(&storagesnapshot.FileEntry{
+		Name:  filepath.Base(name),
+		Local: true,
+	}))
+	d.SetInventory(inv)
+
+	_, download := prepareLocalDataForDownload(t, d, snaptype.Hex2InfoHash("aa"), name)
+
+	require.True(download)
+	require.NoFileExists(path)
 }

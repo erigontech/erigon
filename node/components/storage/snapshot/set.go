@@ -164,6 +164,11 @@ func (id ActorID) String() string {
 func (id ActorID) issued() bool   { return id.seq != 0 }
 func (id ActorID) produces() bool { return id.issued() && id.role.produces() }
 
+// Built reports whether this node's own build made the bytes. Role alone cannot
+// answer it: the zero Actor is Builder, so an unclaimed entry would read as
+// built.
+func (id ActorID) Built() bool { return id.issued() && id.role == Builder }
+
 // IssueActor issues the identity a subsystem acts under. A subsystem takes one
 // and holds it: the id is what the verbs check and what provenance records, so
 // one issued per call says no more than the role alone did.

@@ -1398,6 +1398,22 @@ func (d *Downloader) StartTorrentPeerManager(ctx context.Context) {
 // preverified.toml is written once the initial snapshot set completes, pinning the local hash set.
 // Read on every call: the snapshot stage writes the file mid-run, and from that moment local data
 // must be kept.
+// nodeEstablished reports whether this node's own record vouches for a name.
+// The storage orchestrator owns that record and the inventory is where it keeps
+// it, so a name this node advertises, or whose bytes it built, is not the
+// manifest's to replace. A name the record does not vouch for falls back to the
+// phase marker, which is the only record a node without the orchestrator has.
+func (d *Downloader) nodeEstablished(name string) (bool, error) {
+	if inv := d.inventory; inv != nil {
+		if entry, ok := inv.GetByName(filepath.Base(filepath.ToSlash(name))); ok {
+			if entry.Advertisable || entry.ProducedBy.Built() {
+				return true, nil
+			}
+		}
+	}
+	return d.initialDownloadComplete()
+}
+
 func (d *Downloader) initialDownloadComplete() (bool, error) {
 	complete, err := dir.FileExist(d.cfg.Dirs.PreverifiedPath())
 	if err != nil {
@@ -2040,12 +2056,12 @@ func (d *Downloader) testStartSingleDownloadNoWait(
 // incomplete: after that the local files are what this node built or restored, and nothing may
 // remove them.
 func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
-	complete, err := d.initialDownloadComplete()
+	established, err := d.nodeEstablished(string(name))
 	if err != nil {
 		return err
 	}
-	if complete {
-		return fmt.Errorf("refusing to invalidate %q: initial download is complete", name)
+	if established {
+		return fmt.Errorf("refusing to invalidate %q: this node established it", name)
 	}
 	_, ok := d.torrentClient.Torrent(preverifiedInfoHash)
 	// Torrent in use, bad idea to proceed. This shouldn't happen since we should have found
@@ -2226,11 +2242,11 @@ func (d *Downloader) prepareLocalDataForDownload(
 		d.log(log.LvlDebug, "snapshot metainfo missing", "name", name)
 	}
 
-	complete, err := d.initialDownloadComplete()
+	established, err := d.nodeEstablished(name)
 	if err != nil {
 		return localMetainfo, false, err
 	}
-	if complete {
+	if established {
 		// Local data outranks the manifest from here on: keep whatever we have, download the rest.
 		exists, err := d.snapshotDataExists(name)
 		if err != nil {

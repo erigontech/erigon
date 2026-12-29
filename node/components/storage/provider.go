@@ -190,6 +190,11 @@ type Provider struct {
 	// the full Config.
 	snapTmpDir string
 
+	// builder is the identity this node's own builds are recorded under. An
+	// unissued one claims nothing, which is what a Provider with no inventory
+	// must do.
+	builder snapshot.ActorID
+
 	// snapDir is the snapshot directory root (config.Dirs.Snap). Stored
 	// so Provider.Unwind's snapshot-trim sub-op can construct absolute
 	// file paths from Inventory entry names (which may include subdirs
@@ -475,6 +480,9 @@ func (p *Provider) Initialize(deps Deps) error {
 	notifications := deps.DBEventNotifier
 	downloaderClient := deps.DownloaderClient
 	inv := deps.Inventory // may be nil for tools/tests
+	if inv != nil {
+		p.builder = inv.IssueActor(snapshot.Builder, "storage-provider")
+	}
 	p.ChainDB.OnFilesChange(
 		func(frozenFileNames []string) {
 			p.logger.Debug("files changed...sending notification")
@@ -517,33 +525,7 @@ func (p *Provider) Initialize(deps Deps) error {
 							inv.AdvanceTo(name, snapshot.LifecycleAdvertisable)
 						}
 					} else {
-						// First time we hear about this file. For
-						// block snapshots, parse FromBlock/ToBlock from
-						// the name so range-based queries
-						// (Inventory.BlockFiles iterated by
-						// straddleBlockFileForType etc.) see a complete
-						// entry. State / domain files still land
-						// minimally — Domain/Kind/Size for those gets
-						// filled in by the disk scan path when the
-						// lifecycle driver populates Inventory more
-						// thoroughly. Without the block-side parse a
-						// freshly-published merged chunk lives in
-						// Inventory with FromBlock=0/ToBlock=0 and the
-						// straddle-finder's `FromBlock>toBlock ||
-						// ToBlock<=toBlock` filter silently drops it —
-						// stale sub-chunks from preverified then win
-						// the widest-range race and rebuild fails
-						// opening a name that's no longer on disk.
-						entry := &snapshot.FileEntry{
-							Name:         name,
-							Local:        true,
-							Advertisable: true,
-						}
-						if info, _, ok := snaptypelib.ParseFileName(p.snapDir, name); ok {
-							entry.FromBlock = info.From
-							entry.ToBlock = info.To
-						}
-						_ = inv.AddFile(entry)
+						_ = inv.AddFile(p.builtFileEntry(name))
 					}
 				}
 			}
@@ -1754,6 +1736,31 @@ func (p *Provider) SetUnwindInProgress(v bool) {
 // held across the body is a deadlock. A window opening against a reconciler
 // already running is harmless: the unwind declares itself before it opens its
 // write transaction, long before it touches either side.
+// builtFileEntry describes a file the inventory has never heard of. Nothing but
+// this node's own build writes bytes at a visible name without recording itself
+// on the way in, so the entry claims them for the builder — the download path
+// has to tell "we made this" from "a peer sent it" before it may discard
+// anything.
+//
+// Block snapshots get FromBlock/ToBlock parsed from the name so range queries
+// see a complete entry; without it a freshly published merged chunk sits at
+// 0-0 and the straddle-finder drops it, letting stale sub-chunks win the
+// widest-range race. State and domain files land minimally and are filled in by
+// the disk scan.
+func (p *Provider) builtFileEntry(name string) *snapshot.FileEntry {
+	entry := &snapshot.FileEntry{
+		Name:         name,
+		Local:        true,
+		Advertisable: true,
+		ProducedBy:   p.builder,
+	}
+	if info, _, ok := snaptypelib.ParseFileName(p.snapDir, name); ok {
+		entry.FromBlock = info.From
+		entry.ToBlock = info.To
+	}
+	return entry
+}
+
 func (p *Provider) reconcile(ctx context.Context, name string, fn func(context.Context) error) error {
 	if fn == nil {
 		return nil
