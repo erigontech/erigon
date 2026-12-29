@@ -984,34 +984,33 @@ func copyN(r io.Reader, w io.Writer, uncoveredCount int, buf []byte) error {
 var saisBufPool = sync.Pool{New: func() any { return new([]int32) }}
 
 func countRepeats(positions, scratch []int32, length int) int {
-	if len(positions) < (len(scratch)+31)/32 {
-		sorted := scratch[:len(positions)]
-		copy(sorted, positions)
-		slices.Sort(sorted)
-		repeats := 1
-		lastK := 0
-		for k := 1; k < len(sorted); k++ {
-			if sorted[k] >= sorted[lastK]+int32(length) {
-				repeats++
-				lastK = k
+	words := scratch[:(len(scratch)+31)/32]
+	if len(positions) < len(words)/16 {
+		positions = append(scratch[:0], positions...)
+		slices.Sort(positions)
+	} else if !slices.IsSorted(positions) {
+		clear(words)
+		for _, p := range positions {
+			words[p>>5] |= 1 << (p & 31)
+		}
+		repeats, next := 0, 0
+		for i, w := range words {
+			for mask := uint32(w); mask != 0; mask &= mask - 1 {
+				pos := i*32 + bits.TrailingZeros32(mask)
+				if pos >= next {
+					repeats++
+					next = pos + length
+				}
 			}
 		}
 		return repeats
 	}
 
-	words := scratch[:(len(scratch)+31)/32]
-	clear(words)
-	for _, p := range positions {
-		words[p>>5] |= 1 << (p & 31)
-	}
 	repeats, next := 0, 0
-	for i, w := range words {
-		for mask := uint32(w); mask != 0; mask &= mask - 1 {
-			pos := i*32 + bits.TrailingZeros32(mask)
-			if pos >= next {
-				repeats++
-				next = pos + length
-			}
+	for _, pos := range positions {
+		if int(pos) >= next {
+			repeats++
+			next = int(pos) + length
 		}
 	}
 	return repeats
