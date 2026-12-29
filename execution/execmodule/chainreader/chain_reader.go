@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/execmodule"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
@@ -224,6 +225,36 @@ func (c ChainReaderWriterEth1) IsValidated(hash common.Hash) bool {
 	return c.executionModule.IsValidated(hash)
 }
 
+func (c ChainReaderWriterEth1) IsKnownValid(ctx context.Context, hash common.Hash) (bool, error) {
+	canonical, err := c.IsCanonicalHash(ctx, hash)
+	if err != nil {
+		return false, err
+	}
+	return canonical || c.IsValidated(hash), nil
+}
+
+func (c ChainReaderWriterEth1) KnownValidHash(ctx context.Context, hash common.Hash) (*common.Hash, error) {
+	valid, err := c.IsKnownValid(ctx, hash)
+	if err != nil || !valid {
+		return nil, err
+	}
+	return c.LatestValidHash(ctx, hash)
+}
+
+func (c ChainReaderWriterEth1) LatestValidHash(ctx context.Context, ancestor common.Hash) (*common.Hash, error) {
+	if ancestor == (common.Hash{}) {
+		return nil, nil
+	}
+	header, err := c.HeaderByHash(ctx, ancestor)
+	if err != nil || header == nil {
+		return nil, err
+	}
+	if !misc.IsPoSHeader(header) {
+		return new(common.Hash), nil
+	}
+	return &ancestor, nil
+}
+
 func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) {
 	frozen, hasGap, err := c.executionModule.FrozenBlocks(ctx)
 	if err != nil {
@@ -236,7 +267,22 @@ func (c ChainReaderWriterEth1) FrozenBlocks(ctx context.Context) (uint64, bool) 
 }
 
 func (c ChainReaderWriterEth1) InsertBlocks(ctx context.Context, blocks []*types.Block) error {
-	status, err := c.executionModule.InsertBlocks(ctx, blocks)
+	return checkInsertionResult(c.executionModule.InsertBlocks(ctx, blocks))
+}
+
+func (c ChainReaderWriterEth1) InsertBlockWithCheck(ctx context.Context, block *types.Block, check func() error) error {
+	if module, ok := c.executionModule.(interface {
+		InsertBlockWithCheck(context.Context, *types.Block, func() error) (execmodule.ExecutionStatus, error)
+	}); ok {
+		return checkInsertionResult(module.InsertBlockWithCheck(ctx, block, check))
+	}
+	if err := check(); err != nil {
+		return err
+	}
+	return c.InsertBlock(ctx, block)
+}
+
+func checkInsertionResult(status execmodule.ExecutionStatus, err error) error {
 	if err != nil {
 		return err
 	}
@@ -255,6 +301,12 @@ func (c ChainReaderWriterEth1) StartSendersRecovery(ctx context.Context, blockHa
 
 func (c ChainReaderWriterEth1) InsertBlock(ctx context.Context, block *types.Block) error {
 	return c.InsertBlocks(ctx, []*types.Block{block})
+}
+
+func (c ChainReaderWriterEth1) ScheduleBadBlockPurge(hash common.Hash, number uint64) {
+	if module, ok := c.executionModule.(interface{ ScheduleBadBlockPurge(common.Hash, uint64) }); ok {
+		module.ScheduleBadBlockPurge(hash, number)
+	}
 }
 
 func (c ChainReaderWriterEth1) ValidateChain(ctx context.Context, block *types.Block) (execmodule.ExecutionStatus, *string, common.Hash, error) {
@@ -287,11 +339,24 @@ func (c ChainReaderWriterEth1) UpdateForkChoiceResult(ctx context.Context, headH
 	if len(timeoutOverride) > 0 {
 		timeout = time.Duration(timeoutOverride[0]) * time.Millisecond
 	}
+	return c.updateForkChoice(ctx, headHash, safeHash, finalizeHash, timeout, nil)
+}
+
+func (c ChainReaderWriterEth1) UpdateForkChoiceWithRejections(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, report func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
+	return c.updateForkChoice(ctx, headHash, safeHash, finalizeHash, c.fcuTimeout, report)
+}
+
+func (c ChainReaderWriterEth1) updateForkChoice(ctx context.Context, headHash, safeHash, finalizeHash common.Hash, timeout time.Duration, report func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error) {
 	callCtx := ctx
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		callCtx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
+	}
+	if module, ok := c.executionModule.(interface {
+		UpdateForkChoiceWithRejections(context.Context, common.Hash, common.Hash, common.Hash, func(execmodule.ForkChoiceResult)) (execmodule.ForkChoiceResult, error)
+	}); ok && report != nil {
+		return module.UpdateForkChoiceWithRejections(callCtx, headHash, safeHash, finalizeHash, report)
 	}
 	return c.executionModule.UpdateForkChoice(callCtx, headHash, safeHash, finalizeHash)
 }
