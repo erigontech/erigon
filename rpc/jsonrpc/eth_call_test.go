@@ -3061,15 +3061,18 @@ func TestCreateAccessListOptimizeGasKeepsColdFeeRecipient(t *testing.T) {
 	t.Parallel()
 	feeRecipient := common.HexToAddress("0xfee1")
 	reader := common.HexToAddress("0xc0de")
+	caller := common.HexToAddress("0xca11")
 	for _, tc := range []struct {
 		name   string
 		config *chain.Config
+		from   common.Address
 		to     common.Address
 		want   types.AccessList
 	}{
-		{"cold before Shanghai", chain.TestChainBerlinConfig, reader, types.AccessList{{Address: feeRecipient, StorageKeys: []common.Hash{}}}},
-		{"warm as the recipient before Shanghai", chain.TestChainBerlinConfig, feeRecipient, types.AccessList{}},
-		{"warm since Shanghai", chain.TestChainOsakaConfig, reader, types.AccessList{}},
+		{"cold before Shanghai", chain.TestChainBerlinConfig, testAddr, reader, types.AccessList{{Address: feeRecipient, StorageKeys: []common.Hash{}}}},
+		{"warm as the recipient before Shanghai", chain.TestChainBerlinConfig, testAddr, feeRecipient, types.AccessList{}},
+		{"warm as the sender before Shanghai", chain.TestChainBerlinConfig, feeRecipient, caller, types.AccessList{}},
+		{"warm since Shanghai", chain.TestChainOsakaConfig, testAddr, reader, types.AccessList{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := execmoduletester.New(t, execmoduletester.WithKey(testKey), execmoduletester.WithGenesisSpec(&types.Genesis{
@@ -3077,7 +3080,11 @@ func TestCreateAccessListOptimizeGasKeepsColdFeeRecipient(t *testing.T) {
 				Alloc: types.GenesisAlloc{
 					reader:       {Balance: big.NewInt(0), Code: []byte{byte(vm.COINBASE), byte(vm.BALANCE), byte(vm.POP), byte(vm.STOP)}, Nonce: 1},
 					feeRecipient: {Balance: big.NewInt(0), Code: []byte{byte(vm.PUSH1), 0, byte(vm.SLOAD), byte(vm.POP), byte(vm.STOP)}, Nonce: 1},
-					testAddr:     {Balance: big.NewInt(common.Ether)},
+					caller: {Balance: big.NewInt(0), Code: []byte{
+						byte(vm.PUSH1), 0, byte(vm.DUP1), byte(vm.DUP1), byte(vm.DUP1), byte(vm.DUP1),
+						byte(vm.COINBASE), byte(vm.GAS), byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
+					}, Nonce: 1},
+					testAddr: {Balance: big.NewInt(common.Ether)},
 				},
 			}))
 			ch, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.SetCoinbase(feeRecipient) })
@@ -3086,7 +3093,7 @@ func TestCreateAccessListOptimizeGasKeepsColdFeeRecipient(t *testing.T) {
 
 			api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 			optimizeGas := true
-			res, err := api.CreateAccessList(m.Ctx, ethapi.CallArgs{From: &testAddr, To: &tc.to}, nil, nil, &optimizeGas)
+			res, err := api.CreateAccessList(m.Ctx, ethapi.CallArgs{From: &tc.from, To: &tc.to}, nil, nil, &optimizeGas)
 			require.NoError(t, err)
 			require.Empty(t, res.Error)
 			require.Equal(t, tc.want, *res.Accesslist)
