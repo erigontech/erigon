@@ -376,14 +376,14 @@ func (r *ReaderSharded) ContainsHash(v uint64) bool {
 	return s.Fingerprints != nil && s.Contains(v)
 }
 
-const firstSeed uint64 = 0x910a2dec89025cc1
+const xorfilterFirstSeed uint64 = 0x910a2dec89025cc1
 
 type Lookup struct {
 	key, mixed uint64
 }
 
 func NewLookup(key uint64) Lookup {
-	return Lookup{key, mix(key + firstSeed)}
+	return Lookup{key, mix(key + xorfilterFirstSeed)}
 }
 
 func (l Lookup) Key() uint64 { return l.key }
@@ -394,7 +394,7 @@ func (r *ReaderSharded) ContainsLookup(l Lookup) bool {
 		return false
 	}
 	h := l.mixed
-	if s.Seed != firstSeed || h == 0 {
+	if s.Seed != xorfilterFirstSeed || h == 0 {
 		h = mix(l.key + s.Seed)
 	}
 	i, j, k := positions(s, h)

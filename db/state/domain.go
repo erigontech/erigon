@@ -1563,8 +1563,9 @@ func (dt *DomainRoTx) mayContainInFiles(k []byte) bool {
 		return true
 	}
 	hi, _ := dt.ht.iit.hashKey(k)
+	lookup := fusefilter.NewLookup(hi)
 	for _, f := range slices.Backward(dt.files) {
-		if f.src.existence == nil || !f.src.existence.InMem() || f.src.existence.ContainsHash(hi) {
+		if f.src.existence == nil || !f.src.existence.InMem() || f.src.existence.ContainsLookup(lookup) {
 			return true
 		}
 	}
@@ -1638,11 +1639,15 @@ func (dt *DomainRoTx) getLatestFromFilesValSize(k []byte, maxTxNum uint64) (size
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
 	hi, lo := dt.ht.iit.hashKey(k)
+	var lookup fusefilter.Lookup
+	if useExistenceFilter {
+		lookup = fusefilter.NewLookup(hi)
+	}
 	for i, f := range slices.Backward(dt.files) {
 		if maxTxNum != math.MaxUint64 && f.startTxNum > maxTxNum {
 			continue
 		}
-		if useExistenceFilter && f.src.existence != nil && !f.src.existence.ContainsHash(hi) {
+		if useExistenceFilter && f.src.existence != nil && !f.src.existence.ContainsLookup(lookup) {
 			continue
 		}
 		size, found, err = dt.getLatestFromFileValSize(i, k, hi, lo)
