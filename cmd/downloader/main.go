@@ -732,14 +732,15 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	}
 	oldCount := len(oldLines)
 	maps.DeleteFunc(oldLines, func(name, _ string) bool { return isPrivate(name) })
-	if len(oldLines) >= len(res) {
-		logger.Info("amount of lines in target file is equal or greater than amount of lines in snapshot dir", "old", len(oldLines), "new", len(res))
-		if len(oldLines) == oldCount {
-			return nil
-		}
-		if serialized, err = toml.Marshal(oldLines); err != nil {
+	if len(res) == 0 {
+		logger.Warn("no torrent files in snapshot dir, keep the entries of the target file", "entries", len(oldLines))
+		res = oldLines
+		if serialized, err = toml.Marshal(res); err != nil {
 			return err
 		}
+	}
+	if len(oldLines) == oldCount && maps.Equal(oldLines, res) {
+		return nil
 	}
 	if err := os.WriteFile(targetFile, serialized, 0o644); err != nil { // nolint
 		return err

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/anacrolix/torrent/bencode"
 	"github.com/anacrolix/torrent/metainfo"
@@ -103,6 +104,13 @@ func torrentHashesDir(t *testing.T) string {
 	return datadir.New(cobraFlagValues.datadir).Snap
 }
 
+func writeTargetFile(t *testing.T, hashes map[string]string) {
+	t.Helper()
+	content, err := toml.Marshal(hashes)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(targetFile, content, 0o600))
+}
+
 func writeTestTorrent(t *testing.T, dir, name string, info metainfo.Info) string {
 	t.Helper()
 	infoBytes, err := bencode.Marshal(&info)
@@ -136,6 +144,58 @@ func TestTorrentHashesHybridPaths(t *testing.T) {
 	got, err := runTorrentHashes(t)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+func TestTorrentHashesTargetFile(t *testing.T) {
+	const merged, tail = "v1.0-000000-000020-a.seg", "v1.0-000020-000030-a.seg"
+	oldHash := strings.Repeat("a", 40)
+	for _, tc := range []struct {
+		name string
+		old  func(current map[string]string) map[string]string
+	}{
+		{"merge made the list shorter", func(current map[string]string) map[string]string {
+			return map[string]string{"v1.0-000000-000010-a.seg": oldHash, "v1.0-000010-000020-a.seg": oldHash, tail: current[tail]}
+		}},
+		{"same length, changed hash", func(current map[string]string) map[string]string {
+			return map[string]string{merged: oldHash, tail: current[tail]}
+		}},
+		{"longer list", func(current map[string]string) map[string]string {
+			return map[string]string{tail: current[tail]}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			want := map[string]string{}
+			for _, name := range []string{merged, tail} {
+				want[name] = writeTestTorrent(t, dir, name, hybridInfo(t, name, []byte(name)))
+			}
+			writeTargetFile(t, tc.old(want))
+			got, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+func TestTorrentHashesKeepsTargetFile(t *testing.T) {
+	for _, name := range []string{"same list", "empty snapshot dir"} {
+		t.Run(name, func(t *testing.T) {
+			dir := torrentHashesDir(t)
+			hashes := map[string]string{"a.seg": strings.Repeat("a", 40)}
+			if name == "same list" {
+				hashes["a.seg"] = writeTestTorrent(t, dir, "a.seg", hybridInfo(t, "a.seg", []byte("snapshot")))
+			}
+			writeTargetFile(t, hashes)
+			past := time.Unix(1, 0)
+			require.NoError(t, os.Chtimes(targetFile, past, past))
+			got, err := runTorrentHashes(t)
+			require.NoError(t, err)
+			require.Equal(t, hashes, got)
+			stat, err := os.Stat(targetFile)
+			require.NoError(t, err)
+			require.True(t, stat.ModTime().Equal(past), "target file was written")
+		})
+	}
 }
 
 func TestTorrentHashesDuplicate(t *testing.T) {
