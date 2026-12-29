@@ -570,8 +570,8 @@ const ElidedFlag = 0x40
 // SigHash40Size is the length of the 40-byte (320-bit) SHAKE256 signature hash.
 const SigHash40Size = 40
 
-// Hash returns the transaction ID, the 32-byte canonical signature hash.
-// Transactions that differ only in proofs of the same length share it.
+// Hash returns the transaction hash, which is the signature hash. Transactions
+// that differ only in the bytes of proofs of the same length share it.
 func (tx *FrameTransaction) Hash() common.Hash {
 	if hash := tx.hash.Load(); hash != nil {
 		return *hash

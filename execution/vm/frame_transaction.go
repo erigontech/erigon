@@ -18,7 +18,6 @@ package vm
 
 import (
 	"errors"
-	"fmt"
 	"math"
 
 	"github.com/holiman/uint256"
@@ -102,7 +101,7 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 		}
 		balance, err := evm.intraBlockState.GetBalance(target)
 		if err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return stateFailed(err)
 		}
 		if balance.Lt(&ctx.MaxCost) {
 			return ErrExecutionReverted
@@ -113,7 +112,7 @@ func (evm *EVM) approveFrame(address accounts.Address, scope uint64) error {
 			return err
 		}
 		if err := evm.intraBlockState.SubBalance(target, ctx.MaxCost, tracing.BalanceDecreaseGasBuy); err != nil {
-			return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return stateFailed(err)
 		}
 		payer = target
 	}
@@ -128,20 +127,20 @@ func (evm *EVM) consumeFrameNonce() error {
 	// An earlier frame may already have incremented the sender nonce with CREATE.
 	nonce, err := ts.GetNonce(sender)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return stateFailed(err)
 	}
 	if nonce == math.MaxUint64 {
 		return ErrNonceUintOverflow
 	}
 	empty, err := ts.Empty(sender)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return stateFailed(err)
 	}
 	if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 		return ErrOutOfGas
 	}
 	if err := ts.SetNonce(sender, nonce+1, tracing.NonceChangeEoACall); err != nil {
-		return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return stateFailed(err)
 	}
 	return nil
 }
@@ -214,14 +213,14 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if !frame.Value.IsZero() {
 		canTransfer, err := evm.Context.CanTransfer(evm.intraBlockState, caller, frame.Value)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, gas.Execution, stateFailed(err)
 		}
 		if !canTransfer {
 			return nil, gas.Execution, ErrExecutionReverted
 		}
 		empty, err := evm.intraBlockState.Empty(target)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, gas.Execution, stateFailed(err)
 		}
 		if empty && !ctx.ChargeStateGas(params.StateGasNewAccount) {
 			return nil, 0, ErrOutOfGas
@@ -234,11 +233,11 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 	if !precompile {
 		codeHash, err := evm.intraBlockState.GetCodeHash(target)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, gas.Execution, stateFailed(err)
 		}
 		defaultCode, err := evm.runsDefaultCode(target, codeHash)
 		if err != nil {
-			return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return nil, gas.Execution, stateFailed(err)
 		}
 		if defaultCode && frame.Mode == types.FrameVerify {
 			scope := evm.defaultCodeScope(target, gas.Execution)
@@ -277,7 +276,7 @@ func (evm *EVM) ExecuteTransactionFrame() (ret []byte, executionLeft uint64, err
 			// account runs the protocol default code, not its delegate's code.
 			delegated, ok, err := evm.CallDelegation(target)
 			if err != nil {
-				return nil, gas.Execution, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+				return nil, gas.Execution, stateFailed(err)
 			}
 			if ok && !evm.chargeFrameAccess(delegated, &gas) {
 				return nil, 0, ErrOutOfGas
@@ -326,7 +325,7 @@ func (evm *EVM) prepareContractProof(target accounts.Address, gas *mdgas.MdGas) 
 	}
 	code, err := evm.intraBlockState.ResolveCode(target, false)
 	if err != nil {
-		return accounts.Code{}, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return accounts.Code{}, stateFailed(err)
 	}
 	if _, delegated := types.ParseDelegationForExecution(code.Bytes, true); code.IsEmpty() || delegated {
 		return accounts.Code{}, ErrExecutionReverted

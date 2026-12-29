@@ -35,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
@@ -63,7 +65,7 @@ func TestGetAccountStorage_InvalidSlot(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := api.GetAccountStorage(context.Background(), common.Address{}, tt.slot, rpc.BlockNumber(0))
+			_, err := api.GetAccountStorage(context.Background(), common.Address{}, tt.slot, rpc.BlockNumberOrHashWithNumber(0))
 			if _, ok := errors.AsType[*rpc.InvalidParamsError](err); !ok {
 				t.Errorf("expected *rpc.InvalidParamsError, got %T: %v", err, err)
 			}
@@ -220,12 +222,50 @@ func TestGraphQLCallStatus(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := api.Call(t.Context(), rpc.LatestBlockNumber, ethapi.CallArgs{Input: &tt.initCode})
+			got, err := api.Call(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), ethapi.CallArgs{Input: &tt.initCode})
 			require.NoError(t, err)
 			require.Equal(t, tt.status, got.Status)
 			require.Equal(t, tt.data, got.Data)
 			require.Equal(t, tt.gasUsed, got.GasUsed)
 		})
+	}
+}
+
+// Over JSON-RPC an ommer looks as in eth_getUncleByBlockNumberAndIndex, plus its total difficulty.
+func TestGraphQLBlockDetailsOmmers(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i == 1 {
+			ommer := b.PrevBlock(0).Header()
+			ommer.Extra = []byte("ommer")
+			b.AddUncle(ommer)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	base := newBaseApiForTest(m)
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	api := NewGraphQLAPI(base, m.DB, eth, nil, &rpccfg.GraphQLApiConfig{})
+
+	uncle, err := eth.GetUncleByBlockNumberAndIndex(t.Context(), 2, 0)
+	require.NoError(t, err)
+	ommerTd := new(uint256.Int).Add(&m.Genesis.HeaderNoCopy().Difficulty, &chain.Blocks[1].Uncles()[0].Difficulty)
+	uncle.TotalDifficulty = (*hexutil.U256)(ommerTd)
+
+	for i, want := range [][]*ethapi.RPCBlock{{}, {uncle}} {
+		wantJSON, err := json.Marshal(want)
+		require.NoError(t, err)
+		byNumber, err := api.GetBlockDetails(t.Context(), rpc.BlockNumber(i+1), nil)
+		require.NoError(t, err)
+		byHash, err := api.GetBlockDetailsByHash(t.Context(), chain.Blocks[i].Hash(), nil)
+		require.NoError(t, err)
+		for _, details := range []map[string]any{byNumber, byHash} {
+			got, err := json.Marshal(details["ommers"])
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantJSON), string(got))
+		}
 	}
 }
 

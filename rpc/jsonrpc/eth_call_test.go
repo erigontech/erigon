@@ -770,7 +770,7 @@ func TestStateCallMethodsRejectPendingTag(t *testing.T) {
 	})
 
 	t.Run("graphql_call", func(t *testing.T) {
-		_, err := graphqlAPI.Call(ctx, rpc.PendingBlockNumber, ethapi.CallArgs{})
+		_, err := graphqlAPI.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber), ethapi.CallArgs{})
 		require.ErrorIs(t, err, errPendingStateNotSupported)
 	})
 }
@@ -963,6 +963,57 @@ func TestCreateAccessListStateOverridePrecompile(t *testing.T) {
 	})
 }
 
+// The recipient is left out of the list, and gasUsed must be the gas of the transaction with that
+// list. When the EIP-7623 calldata floor binds, the floor does not depend on the access list, so
+// leaving the recipient out does not lower the gas.
+func TestCreateAccessListGasUsedAtCalldataFloor(t *testing.T) {
+	pragueOsaka := chain.AllProtocolChanges.Copy()
+	pragueOsaka.AmsterdamTime = nil
+	m, _, bank := fundedBankGenesis(t, pragueOsaka)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	// BALANCE(ADDRESS) puts the recipient in the traced list without a storage key.
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	code := hexutil.Bytes{byte(vm.ADDRESS), byte(vm.BALANCE), byte(vm.POP), byte(vm.STOP)}
+	overrides := &ethapi.StateOverrides{accounts.InternAddress(recipient): {Code: &code}}
+	const nonZeroBytes = 1000
+	data := hexutil.Bytes(bytes.Repeat([]byte{0xff}, nonZeroBytes))
+	// 21000 + 10*4*1000 = 61000 is above the standard cost 21000 + 16*1000 + 104 = 37104.
+	floor := params.TxGas + params.TxTotalCostFloorPerToken*4*nonZeroBytes
+
+	res, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{
+		From: &bank,
+		To:   &recipient,
+		Data: &data,
+	}, nil, overrides, nil)
+	require.NoError(t, err)
+	require.Empty(t, res.Error)
+	require.Empty(t, *res.Accesslist)
+	require.Equal(t, hexutil.Uint64(floor), res.GasUsed)
+}
+
+// A caller-supplied entry for the recipient keeps only the storage keys the transaction accesses.
+// A plain transfer accesses none, so the entry is dropped and the gas is that of an empty list.
+func TestCreateAccessListDropsUnusedRecipientKeys(t *testing.T) {
+	pragueOsaka := chain.AllProtocolChanges.Copy()
+	pragueOsaka.AmsterdamTime = nil
+	m, _, bank := fundedBankGenesis(t, pragueOsaka)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+
+	recipient := common.HexToAddress("0x00000000000000000000000000000000000000ee")
+	accessList := types.AccessList{{Address: recipient, StorageKeys: []common.Hash{common.HexToHash("0x01")}}}
+
+	res, err := api.CreateAccessList(context.Background(), ethapi.CallArgs{
+		From:       &bank,
+		To:         &recipient,
+		AccessList: &accessList,
+	}, nil, nil, nil)
+	require.NoError(t, err)
+	require.Empty(t, res.Error)
+	require.Empty(t, *res.Accesslist)
+	require.Equal(t, hexutil.Uint64(params.TxGas), res.GasUsed)
+}
+
 func TestCreateAccessListEcrecoverWarmGas(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
@@ -1122,6 +1173,14 @@ func TestCreateAccessListContractCreationNonce(t *testing.T) {
 				call["nonce"] = tc.nonce
 			}
 			createdAt(t, client, call, tc.overrides, types.CreateAddress(tc.from, tc.wantNonce))
+
+			// Init code BALANCE(ADDRESS) touches the created contract without a storage key,
+			// so the contract is pre-warmed and stays out of the list.
+			call["data"] = "0x30315000"
+			var res accessListResult
+			require.NoError(t, client.CallContext(t.Context(), &res, "eth_createAccessList", params(call, tc.overrides)...))
+			require.Empty(t, res.Error)
+			require.Empty(t, *res.Accesslist)
 		})
 	}
 
@@ -2541,45 +2600,6 @@ func chainWithDeployedContractAndConfig(t testing.TB, cfg *chain.Config) (*execm
 	return m, bankAddress, contractAddr, receiverAddress
 }
 
-func TestOptimizeWarmAddrAndAdjustGas(t *testing.T) {
-	addr := common.HexToAddress("0xbeefbabeea323f07c59926295205d3b7a17e8638")
-	other := common.HexToAddress("0x0000000000000000000000000000000000000001")
-	slot := common.HexToHash("0x01")
-	const baseGas = hexutil.Uint64(50000)
-
-	t.Run("zero_slots_removed_gas_adjusted", func(t *testing.T) {
-		al := types.AccessList{{Address: addr, StorageKeys: []common.Hash{}}}
-		res := &accessListResult{Accesslist: &al, GasUsed: baseGas}
-		optimizeWarmAddrAndAdjustGas(res, addr)
-		require.Empty(t, *res.Accesslist)
-		require.Equal(t, baseGas-hexutil.Uint64(params.TxAccessListAddressGas), res.GasUsed)
-	})
-
-	t.Run("with_slots_not_removed", func(t *testing.T) {
-		al := types.AccessList{{Address: addr, StorageKeys: []common.Hash{slot}}}
-		res := &accessListResult{Accesslist: &al, GasUsed: baseGas}
-		optimizeWarmAddrAndAdjustGas(res, addr)
-		require.Len(t, *res.Accesslist, 1)
-		require.Equal(t, baseGas, res.GasUsed)
-	})
-
-	t.Run("addr_not_in_list_noop", func(t *testing.T) {
-		al := types.AccessList{{Address: other, StorageKeys: []common.Hash{}}}
-		res := &accessListResult{Accesslist: &al, GasUsed: baseGas}
-		optimizeWarmAddrAndAdjustGas(res, addr)
-		require.Len(t, *res.Accesslist, 1)
-		require.Equal(t, baseGas, res.GasUsed)
-	})
-
-	t.Run("gas_no_underflow", func(t *testing.T) {
-		al := types.AccessList{{Address: addr, StorageKeys: []common.Hash{}}}
-		res := &accessListResult{Accesslist: &al, GasUsed: hexutil.Uint64(100)}
-		optimizeWarmAddrAndAdjustGas(res, addr)
-		require.Empty(t, *res.Accesslist)
-		require.Equal(t, hexutil.Uint64(100), res.GasUsed) // 100 < 2400, no underflow
-	})
-}
-
 func TestBlockOrLatest(t *testing.T) {
 	number := rpc.BlockNumberOrHashWithNumber(5)
 	hash := rpc.BlockNumberOrHashWithHash(common.Hash{0x01}, true)
@@ -3274,7 +3294,7 @@ func TestCallGasDefaultsOnlyWhenMissing(t *testing.T) {
 				return debugApi.TraceCallMany(m.Ctx, bundles(args), stateCtx, nil, jsonstream.New(&bytes.Buffer{}))
 			},
 			"graphql": func(args ethapi.CallArgs) error {
-				_, err := graphqlApi.Call(m.Ctx, rpc.LatestBlockNumber, args)
+				_, err := graphqlApi.Call(m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), args)
 				return err
 			},
 		}

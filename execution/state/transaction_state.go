@@ -2238,6 +2238,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		if err != nil {
 			return err
 		}
+		// Carry a credit above a pinned wipe without replacing the read that must invalidate.
+		if b.IsZero() && !preTxBalance.IsZero() && !ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+			if prior, ok := ts.reads.GetBalance(addr); ok && prior.wiped && balVersion.TxIndex > prior.Version.TxIndex {
+				b = preTxBalance
+			}
+		}
 		if carryBalanceValid || !b.IsZero() {
 			carryBalance = b
 			carryBalanceValid = true

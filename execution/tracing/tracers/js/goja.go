@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/dlclark/regexp2/v2"
@@ -132,6 +133,7 @@ type jsTracer struct {
 	traceFrame        bool                  // True if tracer object exposes the `enter()` and `exit()` methods
 	err               error                 // Any error that should stop tracing
 	obj               *goja.Object          // Trace object
+	stopped           atomic.Bool
 
 	// Methods exposed by tracer
 	result      goja.Callable
@@ -140,6 +142,7 @@ type jsTracer struct {
 	enter       goja.Callable
 	exit        goja.Callable
 	accountRead goja.Callable
+	txStart     goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -157,11 +160,14 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, `exit`, and `accountRead` are optional, but note that
-// `enter` and `exit` always go together.
+// The methods `step`, `enter`, `exit`, `accountRead` and `txStart` are optional,
+// but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
 // reads that account, after the account access gas is paid. ctx contains the
 // transaction context available so far; completion fields such as gasUsed are not set yet.
+// txStart(addrs, db) runs before a transaction changes any state. addrs holds byte-buffer
+// addresses of the accounts the transaction names: the sender, the recipient or the frame
+// targets, and the signers of its EIP-7702 authorizations.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -249,6 +255,9 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	if t.accountRead, _, err = method("accountRead"); err != nil {
 		return nil, err
 	}
+	if t.txStart, _, err = method("txStart"); err != nil {
+		return nil, err
+	}
 
 	// Pass in config
 	setup, hasSetup, err := method("setup")
@@ -300,6 +309,35 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 // transaction processing.
 func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
 	t.onExecutionStart(env, tx.GetGasLimit())
+	if t.txStart == nil || t.err != nil {
+		return
+	}
+	named := []common.Address{from.Value()}
+	if frameTx, ok := tx.Unwrap().(*types.FrameTransaction); ok {
+		for i := range frameTx.Frames {
+			named = append(named, frameTx.Frames[i].ResolvedTarget(frameTx.SenderAddress))
+		}
+	} else if to := tx.GetTo(); to != nil {
+		named = append(named, *to)
+	}
+	auths := tx.GetAuthorizations()
+	for i := 0; i < len(auths) && !t.stopped.Load(); i++ {
+		if signer, err := auths[i].RecoverSigner(); err == nil {
+			named = append(named, signer)
+		}
+	}
+	bufs := make([]any, len(named))
+	for i := range named {
+		buf, err := t.toBuf(t.vm, named[i][:])
+		if err != nil {
+			t.onError("txStart", err)
+			return
+		}
+		bufs[i] = buf
+	}
+	if _, err := t.txStart(t.obj, t.vm.NewArray(bufs...), t.dbValue); err != nil {
+		t.onError("txStart", err)
+	}
 }
 
 func (t *jsTracer) OnSystemCallStartV2(env *tracing.VMContext) {
@@ -536,6 +574,7 @@ func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error)
 
 // Stop terminates execution of the tracer at the first opportune moment.
 func (t *jsTracer) Stop(err error) {
+	t.stopped.Store(true)
 	t.vm.Interrupt(err)
 }
 

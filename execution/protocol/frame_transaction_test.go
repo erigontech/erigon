@@ -367,9 +367,8 @@ func TestContractProof(t *testing.T) {
 				Mstore(otherClaim, 0).Push(len(otherClaim)).Push(0).Push(verifier).Op(vm.HASCLAIM).AssertEq(0).
 				Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes()
 			require.NoError(t, state.SetCode(accounts.InternAddress(tx.SenderAddress), authorize, tracing.CodeChangeUnspecified))
-			validation, err := ValidateFrameTransaction(evm, tx)
-			require.NoError(t, err)
-			require.Contains(t, validation.Dependencies, verifier)
+			_, err := ValidateFrameTransaction(evm, tx)
+			require.ErrorIs(t, err, errFrameValidationPrefix)
 			result, err := applyFrameTest(t, evm, tx)
 			require.NoError(t, err)
 			require.NoError(t, result.Err)
@@ -479,9 +478,7 @@ func TestProofRejectsEcrecover(t *testing.T) {
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1000}},
 	}
 
-	_, err := ValidateFrameTransaction(evm, tx)
-	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
-	_, err = applyFrameTest(t, evm, tx)
+	_, err := applyFrameTest(t, evm, tx)
 	require.ErrorIs(t, err, vm.ErrProofStaticCallTarget)
 }
 

@@ -567,7 +567,8 @@ func TestFrameProofHashVectors(t *testing.T) {
 		SigningPreimage  string
 		SigHash          common.Hash
 		WideSigHash      string
-		TxHash           common.Hash
+		TxHash           *common.Hash
+		PayloadHash      *common.Hash
 	}
 	require.NoError(t, json.Unmarshal(data, &vectors))
 	require.NotEmpty(t, vectors)
@@ -579,6 +580,12 @@ func TestFrameProofHashVectors(t *testing.T) {
 			var buf bytes.Buffer
 			require.NoError(t, tx.MarshalBinary(&buf))
 			require.Equal(t, raw, buf.Bytes())
+			if v.PayloadHash != nil {
+				require.Equal(t, *v.PayloadHash, crypto.Keccak256Hash(raw))
+			}
+			if v.TxHash != nil {
+				require.Equal(t, *v.TxHash, tx.Hash())
+			}
 			ft := tx.(*FrameTransaction)
 			if v.ValidTransaction != nil && !*v.ValidTransaction {
 				require.Error(t, ft.Validate())
@@ -587,7 +594,6 @@ func TestFrameProofHashVectors(t *testing.T) {
 			wide := ft.SigHash40()
 			require.Equal(t, common.FromHex(v.WideSigHash), wide[:])
 			require.Equal(t, v.SigHash, tx.SigningHash(nil))
-			require.Equal(t, v.TxHash, tx.Hash())
 		})
 	}
 }

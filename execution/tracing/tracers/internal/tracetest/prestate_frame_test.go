@@ -41,25 +41,35 @@ import (
 
 func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
 	t.Helper()
+	var pre prestateTrace
+	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracer", "{}"), false), &pre))
+	return pre
+}
+
+func newTracer(t *testing.T, name, config string) *tracers.Tracer {
+	t.Helper()
+	tracer, err := tracers.New(name, new(tracers.Context), json.RawMessage(config))
+	require.NoError(t, err)
+	return tracer
+}
+
+func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracer *tracers.Tracer, frameFails bool) json.RawMessage {
+	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
-	require.NoError(t, err)
-	tracer, err := tracers.New("prestateTracer", new(tracers.Context), json.RawMessage("{}"))
 	require.NoError(t, err)
 	ts.SetHooks(tracer.Hooks)
 	evm := vm.NewEVM(block, protocol.NewEVMTxContext(msg), ts, config, vm.Config{NoBaseFee: true, Tracer: tracer.Hooks})
 	tracer.OnTxStart(evm.GetVMContext(), tx, sender)
 	result, err := protocol.ApplyMessage(evm, msg, protocol.NewGasPool(block.GasLimit, 10_000_000), true, false, nil)
 	require.NoError(t, err)
-	require.NoError(t, result.Err)
+	require.Equal(t, frameFails, result.Err != nil, result.Err)
 	tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
 	out, err := tracer.GetResult()
 	require.NoError(t, err)
-	var pre prestateTrace
-	require.NoError(t, json.Unmarshal(out, &pre))
-	return pre
+	return out
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {

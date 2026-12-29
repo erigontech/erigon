@@ -21,20 +21,20 @@
 // the transaction from a custom assembled genesis block.
 {
 	// prestate is the genesis that we're building.
-	prestate: null,
+	prestate: {},
 
-		// lookupAccount injects the specified account into the prestate object.
-		lookupAccount: function(addr, db) {
-			var acc = toHex(addr);
-			if (this.prestate[acc] === undefined) {
-				this.prestate[acc] = {
-					balance: '0x' + db.getBalance(addr).toString(16),
-					nonce: db.getNonce(addr),
-					code: toHex(db.getCode(addr)),
-					storage: {}
-				};
-			}
-		},
+	// lookupAccount injects the specified account into the prestate object.
+	lookupAccount: function(addr, db) {
+		var acc = toHex(addr);
+		if (this.prestate[acc] === undefined) {
+			this.prestate[acc] = {
+				balance: '0x' + db.getBalance(addr).toString(16),
+				nonce: db.getNonce(addr),
+				code: toHex(db.getCode(addr)),
+				storage: {}
+			};
+		}
+	},
 
 	// lookupStorage injects the specified storage entry of the given account into
 	// the prestate object.
@@ -47,28 +47,18 @@
 		}
 	},
 
+	// txStart is invoked before the transaction changes any state.
+	txStart: function(addrs, db) {
+		for (var i = 0; i < addrs.length; i++) {
+			this.lookupAccount(addrs[i], db);
+		}
+	},
+
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
-		this.lookupAccount(ctx.to, db);
-
-		// At this point, we need to deduct the 'value' from the
-		// outer transaction, and move it back to the origin
-		this.lookupAccount(ctx.from, db);
-
-		var fromBal = bigInt(this.prestate[toHex(ctx.from)].balance.slice(2), 16);
-		var toBal = bigInt(this.prestate[toHex(ctx.to)].balance.slice(2), 16);
-
-		this.prestate[toHex(ctx.to)].balance = '0x' + toBal.subtract(ctx.value).toString(16);
-		this.prestate[toHex(ctx.from)].balance = '0x' + fromBal.add(ctx.value).add(ctx.gasUsed * ctx.gasPrice).toString(16);
-
-		// Decrement the caller's nonce, and remove empty create targets
-		this.prestate[toHex(ctx.from)].nonce--;
 		if (ctx.type == 'CREATE') {
-			// We can blibdly delete the contract prestate, as any existing state would
+			// We can blindly delete the contract prestate, as any existing state would
 			// have caused the transaction to be rejected as invalid in the first place.
 			delete this.prestate[toHex(ctx.to)];
 		}
@@ -77,25 +67,12 @@
 	},
 
 	accountRead: function(addr, db, ctx) {
-		// result reads the sender after the gas refund and undoes its payments.
-		if (toHex(addr) === toHex(ctx.from)) {
-			return;
-		}
-		if (this.prestate === null) {
-			this.prestate = {};
-		}
 		this.lookupAccount(addr, db);
 	},
 
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
-		// Add the current account if we just started tracing
-		if (this.prestate === null) {
-			this.prestate = {};
-			// Balance will potentially be wrong here, since this will include the value
-			// sent along with the message. We fix that in 'result()'.
-			this.lookupAccount(log.contract.getAddress(), db);
-		}
+		this.lookupAccount(log.contract.getAddress(), db);
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":

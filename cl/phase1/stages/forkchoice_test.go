@@ -1717,7 +1717,7 @@ func TestCanonicalRootsLeaveSkippedSlotsEmpty(t *testing.T) {
 					roots[block.Block.Slot] = root
 					if i == 0 || !viaForkChoice {
 						require.NoError(t, cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-							return writeDownloadedBlock(tx, block, nil, false, false)
+							return writeDownloadedBlock(tx, block, nil, false, false, false)
 						}))
 						continue
 					}

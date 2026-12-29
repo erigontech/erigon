@@ -128,11 +128,10 @@ func assertHash(t *testing.T, name string, got, want common.Hash) {
 	}
 }
 
-// Without PROOF frames, the signature hash covers the full wire encoding,
-// including the type byte, and the transaction ID equals it. MarshalBinary and
-// SigningHash share the RLP encoder, so this test cannot catch encoding errors
-// common to both.
-func TestFrameHashWithoutWitnesses(t *testing.T) {
+// Without PROOF frames, the signing preimage is the full wire encoding,
+// including the type byte. MarshalBinary and SigningHash share the RLP
+// encoder, so this test cannot catch encoding errors common to both.
+func TestFrameHashWithoutProofs(t *testing.T) {
 	t.Parallel()
 	tr := NewTRand()
 	for range 100 {

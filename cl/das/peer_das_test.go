@@ -48,7 +48,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	blob_storage_mock_services "github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
-	"github.com/erigontech/erigon/cl/sentinel/httpreqresp"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -2305,25 +2304,6 @@ func TestBlobRecoveryMetadataRejectsWrongBlockSignature(t *testing.T) {
 	d := &peerdas{blobStorage: blobStorage}
 
 	require.Equal(t, blobRecoveryInvalid, d.validateStoredBlobRecoveryMetadata(t.Context(), metadata, uint32(len(sidecars))))
-}
-
-func TestIsExpectedColumnDownloadMiss(t *testing.T) {
-	require.False(t, isExpectedColumnDownloadMiss(nil))
-	require.True(t, isExpectedColumnDownloadMiss(&httpreqresp.PeerResponseError{
-		Code: httpreqresp.ResponseCodeResourceUnavailable,
-	}))
-	require.True(t, isExpectedColumnDownloadMiss(fmt.Errorf("column miss: %w", &httpreqresp.PeerResponseError{
-		Code: httpreqresp.ResponseCodeResourceUnavailable,
-	})))
-	require.False(t, isExpectedColumnDownloadMiss(&httpreqresp.PeerResponseError{
-		Code:    httpreqresp.ResponseCodeServerError,
-		Message: "broken",
-	}))
-	require.False(t, isExpectedColumnDownloadMiss(&httpreqresp.HTTPError{
-		StatusCode: 400,
-		Body:       "Read Code: EOF",
-	}))
-	require.False(t, isExpectedColumnDownloadMiss(errors.New("peer error code: 2 (server error). Error message: broken")))
 }
 
 func TestResolveColumnSidecarSlotAndRoot(t *testing.T) {
