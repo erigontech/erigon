@@ -310,6 +310,7 @@ func TestRemoteCheckpointSyncAcceptsSlowButSteadyTransfer(t *testing.T) {
 		net:          chainspec.MainnetChainID,
 		timeout:      200 * time.Millisecond,
 		retryBackoff: time.Millisecond,
+		expectedRoot: expectedState.GenesisValidatorsRoot(),
 	}
 	actualState, err := syncer.GetLatestBeaconState(context.Background())
 	require.NoError(t, err)

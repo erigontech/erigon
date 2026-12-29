@@ -162,6 +162,12 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			log.Warn("[Checkpoint Sync] Failed to fetch beacon state",
 				"uri", uri, "err", err, "attempt", attempt, "of", checkpointSyncAttempts)
 		}
+		// A wrong-network answer is the endpoint's verdict, not a transient
+		// failure: the pass finishes so a correct endpoint can still win, but
+		// nothing is retried after one.
+		if mismatch != nil {
+			return nil, mismatch
+		}
 		if attempt < checkpointSyncAttempts {
 			select {
 			case <-ctx.Done():
@@ -169,9 +175,6 @@ func (r *RemoteCheckpointSync) GetLatestBeaconState(ctx context.Context) (*state
 			case <-time.After(r.retryBackoff):
 			}
 		}
-	}
-	if mismatch != nil {
-		return nil, mismatch
 	}
 	return nil, err
 }
