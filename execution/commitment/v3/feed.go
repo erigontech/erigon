@@ -131,12 +131,23 @@ func partitionFeed(items []feedEntry, workers int) ([]storageTask, []accountEntr
 		slices.SortFunc(bucket, compareFeed)
 		storage[b], accounts[b], errs[b] = partitionSorted(bucket)
 	})
-	for _, err := range &errs {
+	offset := 0
+	for b, err := range &errs {
 		if err != nil {
 			return nil, nil, 0, err
 		}
+		offsetStorage(accounts[b], offset)
+		offset += len(storage[b])
 	}
 	return slices.Concat(storage[:]...), slices.Concat(accounts[:]...), len(items), nil
+}
+
+func offsetStorage(accounts []accountEntry, offset int) {
+	for i := range accounts {
+		if accounts[i].storageIndex >= 0 {
+			accounts[i].storageIndex += offset
+		}
+	}
 }
 
 func partitionUpdates(ctx context.Context, updates *commitment.Updates, workers int, sorted func([]feedEntry) error) ([]storageTask, []accountEntry, int, error) {
@@ -205,7 +216,7 @@ func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTas
 		}
 		for i := range bucket {
 			fa := &bucket[i]
-			p.accounts[i] = accountEntry{hashedKey: expand(&fa.Hash), update: fa.Update, storageDirty: len(fa.Slots) != 0}
+			p.accounts[i] = accountEntry{hashedKey: expand(&fa.Hash), update: fa.Update, storageIndex: -1}
 			if len(fa.Slots) == 0 {
 				continue
 			}
@@ -216,9 +227,17 @@ func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTas
 				v := fa.Slots[j].Value
 				task.entries[j] = storageEntry{path: expand(&fa.Slots[j].Hash), value: v, deleted: len(v) == 0}
 			}
+			p.accounts[i].storageIndex = len(p.storage)
 			p.storage = append(p.storage, task)
 		}
 		storage[b], _ = p.done()
 	})
+	offset := 0
+	for b := range storage {
+		if len(storage[b]) > 0 {
+			offsetStorage(accounts[bounds[b]:bounds[b+1]], offset)
+			offset += len(storage[b])
+		}
+	}
 	return slices.Concat(storage[:]...), accounts
 }
