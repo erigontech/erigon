@@ -116,25 +116,13 @@ func TestLighthouseValidatorInclusionOfEpochWithoutBlocks(t *testing.T) {
 			require.Contains(t, rec.Body.String(), "no block found for epoch 259", "%s: %s", source, path)
 		}
 	}
-}
-
-// The fork choice branch also reads the end of the previous epoch, so the error has to name the epoch that is empty.
-func TestLighthouseValidatorInclusionNamesEmptyPreviousEpoch(t *testing.T) {
-	db, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+	// The fork choice branch also reads the previous epoch. Epoch 258 has blocks and epoch 257 has none.
 	fcu.LowestAvailableSlotVal = new(uint64(0))
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		for slot := uint64(96); slot < 128; slot++ {
-			if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(slot)); err != nil {
-				return err
-			}
-		}
-		return nil
-	}))
 	for _, path := range []string{"global", "3"} {
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/258/"+path, nil))
 		require.Equal(t, http.StatusNotFound, rec.Code, path)
-		require.Contains(t, rec.Body.String(), "no block found for epoch 3", path)
+		require.Contains(t, rec.Body.String(), "no block found for epoch 257", path)
 	}
 }
 
@@ -199,12 +187,12 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 
 type votedForkChoice struct {
 	*mock_services.ForkChoiceStorageMock
-	validators *solid.ValidatorSet
-	votes      *solid.ParticipationBitList
+	validators        *solid.ValidatorSet
+	current, previous *solid.ParticipationBitList
 }
 
 func (f *votedForkChoice) TotalActiveBalance(common.Hash) (uint64, bool) {
-	return 96, true
+	return 224, true
 }
 
 func (f *votedForkChoice) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
@@ -212,23 +200,30 @@ func (f *votedForkChoice) GetValidatorSet(common.Hash) (*solid.ValidatorSet, err
 }
 
 func (f *votedForkChoice) GetCurrentParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return f.votes, nil
+	return f.current, nil
 }
 
 func (f *votedForkChoice) GetPreviousParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return f.votes, nil
+	return f.previous, nil
 }
 
 func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), false)
 	fcu.LowestAvailableSlotVal = new(uint64)
-	store := &votedForkChoice{fcu, solid.NewValidatorSet(2), solid.NewParticipationBitList(2, 2)}
-	for i, balance := range []uint64{32, 64} {
+	store := &votedForkChoice{fcu, solid.NewValidatorSet(3), solid.NewParticipationBitList(3, 3), solid.NewParticipationBitList(3, 3)}
+	votes := byte(1<<handler.beaconChainCfg.TimelyTargetFlagIndex | 1<<handler.beaconChainCfg.TimelyHeadFlagIndex)
+	for i, test := range []struct {
+		balance           uint64
+		slashed           bool
+		current, previous byte
+	}{{32, false, votes, votes}, {64, true, votes, votes}, {128, false, 0, votes}} {
 		validator := solid.NewValidator()
-		validator.SetEffectiveBalance(balance)
-		validator.SetSlashed(balance == 64)
+		validator.SetEffectiveBalance(test.balance)
+		validator.SetExitEpoch(math.MaxUint64)
+		validator.SetSlashed(test.slashed)
 		store.validators.Append(validator)
-		store.votes.Set(i, 1<<handler.beaconChainCfg.TimelyTargetFlagIndex|1<<handler.beaconChainCfg.TimelyHeadFlagIndex)
+		store.current.Set(i, test.current)
+		store.previous.Set(i, test.previous)
 	}
 	handler.forkchoiceStore = store
 
@@ -236,10 +231,10 @@ func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
 	handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/global", nil))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body)
 	require.JSONEq(t, `{"data":{
-		"current_epoch_active_gwei":96,
-		"previous_epoch_active_gwei":96,
+		"current_epoch_active_gwei":224,
+		"previous_epoch_active_gwei":224,
 		"current_epoch_target_attesting_gwei":32,
-		"previous_epoch_target_attesting_gwei":32,
-		"previous_epoch_head_attesting_gwei":32
+		"previous_epoch_target_attesting_gwei":160,
+		"previous_epoch_head_attesting_gwei":160
 	}}`, rec.Body.String())
 }

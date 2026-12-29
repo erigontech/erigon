@@ -24,11 +24,9 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/cl/utils"
-	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -95,41 +93,32 @@ func (a *ApiHandler) PostEthV1BeaconRewardsAttestations(w http.ResponseWriter, r
 
 	// finalized data
 	if epoch > a.forkchoiceStore.LowestAvailableSlot()/a.beaconChainCfg.SlotsPerEpoch {
-		minRange := epoch * a.beaconChainCfg.SlotsPerEpoch
-		maxRange := (epoch + 1) * a.beaconChainCfg.SlotsPerEpoch
-		var blockRoot common.Hash
-		for i := maxRange - 1; i >= minRange; i-- {
-			blockRoot, err = beacon_indicies.ReadCanonicalBlockRoot(tx, i)
-			if err != nil {
-				return nil, err
-			}
-			if blockRoot == (common.Hash{}) {
-				continue
-			}
-			if version == clparams.Phase0Version {
-				return nil, beaconhttp.NewEndpointError(http.StatusHTTPVersionNotSupported, errors.New("phase0 state is not supported when there is no antiquation"))
-			}
-			st, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(blockRoot, nil)
-			if err != nil {
-				return nil, err
-			}
-			if st == nil {
-				return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no state found for this epoch"))
-			}
-			if err := statechange.ProcessJustificationBitsAndFinality(st, nil); err != nil {
-				return nil, err
-			}
-
-			resp, err := a.computeAttestationsRewardsForAltair(st.ValidatorSet(), st.InactivityScores(), st.PreviousEpochParticipation(), a.isInactivityLeaking(epoch, st.FinalizedCheckpoint()), filterIndicies, epoch)
-			if err != nil {
-				return nil, err
-			}
-			finalized := a.forkchoiceStore.FinalizedCheckpoint()
-			isFinalized := endSlot <= finalized.Epoch*a.beaconChainCfg.SlotsPerEpoch &&
-				a.forkchoiceStore.Ancestor(finalized.Root, endSlot).Root == blockRoot
-			return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
+		blockRoot, _, err := a.findEpochRoot(tx, epoch)
+		if err != nil {
+			return nil, err
 		}
-		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no block found for this epoch"))
+		if version == clparams.Phase0Version {
+			return nil, beaconhttp.NewEndpointError(http.StatusHTTPVersionNotSupported, errors.New("phase0 state is not supported when there is no antiquation"))
+		}
+		st, err := a.forkchoiceStore.GetOwnedStateAtBlockRoot(blockRoot, nil)
+		if err != nil {
+			return nil, err
+		}
+		if st == nil {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("no state found for this epoch"))
+		}
+		if err := statechange.ProcessJustificationBitsAndFinality(st, nil); err != nil {
+			return nil, err
+		}
+
+		resp, err := a.computeAttestationsRewardsForAltair(st.ValidatorSet(), st.InactivityScores(), st.PreviousEpochParticipation(), a.isInactivityLeaking(epoch, st.FinalizedCheckpoint()), filterIndicies, epoch)
+		if err != nil {
+			return nil, err
+		}
+		finalized := a.forkchoiceStore.FinalizedCheckpoint()
+		isFinalized := endSlot <= finalized.Epoch*a.beaconChainCfg.SlotsPerEpoch &&
+			a.forkchoiceStore.Ancestor(finalized.Root, endSlot).Root == blockRoot
+		return resp.WithFinalized(isFinalized).WithOptimistic(a.forkchoiceStore.IsRootOptimistic(blockRoot)), nil
 	}
 
 	isFinalized := endSlot <= a.forkchoiceStore.FinalizedSlot() &&
