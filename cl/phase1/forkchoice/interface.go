@@ -94,6 +94,7 @@ type ForkChoiceStorageReader interface {
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
 	// waiting for its block or its data columns.
@@ -158,6 +159,7 @@ type ForkChoiceStorageReader interface {
 
 type ForkChoiceStorageWriter interface {
 	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
