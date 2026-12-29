@@ -344,7 +344,7 @@ func (s *Sentinel) Identity() (pid, enrStr string, p2pAddresses, discoveryAddres
 
 	nodeIP := s.listener.LocalNode().Node().IP()
 	if nodeIP == nil {
-		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check caplin.discovery.addr configuration and host IPv6 setup")
+		s.logger.Warn("[Sentinel] Discovery node has nil IP address, skipping discovery address advertisement. Check --caplin.discovery.addr (standalone: --discovery.addr) and host IPv6 setup")
 	} else {
 		protocol := "ip4"
 		if nodeIP.To4() == nil {
