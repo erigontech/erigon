@@ -82,6 +82,17 @@ func composite(k, k2 []byte) []byte {
 	return append(bytes.Clone(k), k2...)
 }
 
+func TestSharedDomain_UnwindAfterClose(t *testing.T) {
+	db := newTestDb(t, 100)
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	sd.Close()
+	sd.Unwind(0, nil)
+}
+
 func TestSharedDomain_Unwind(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
