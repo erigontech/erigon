@@ -296,12 +296,12 @@ type ChainHistory struct {
 // without an error.
 type replayChain struct {
 	rules.ChainHeaderReader
-	history ChainHistory
-	err     error
+	ctx context.Context
+	err error
 }
 
 func (r *replayChain) found(header *types.Header) *types.Header {
-	if r.err = cmp.Or(r.err, r.history.Ctx.Err()); r.err == nil && header == nil {
+	if r.err = cmp.Or(r.err, r.ctx.Err()); r.err == nil && header == nil {
 		r.err = rules.ErrUnknownAncestor
 	}
 	if r.err != nil {
@@ -816,7 +816,7 @@ func (c *AuRa) Initialize(config *chain.Config, chain rules.ChainHeaderReader, h
 // replayEpochs stores in memory the epochs and pending epochs the engine stores up to the block base, from the chain's
 // history only, and loads the validator set the engine uses after base.
 func (c *AuRa) replayEpochs(reader rules.ChainHeaderReader, baseHash common.Hash, base uint64) error {
-	chain := &replayChain{ChainHeaderReader: reader, history: c.history}
+	chain := &replayChain{ChainHeaderReader: reader, ctx: c.history.Ctx}
 	first := chain.GetHeaderByNumber(1)
 	if first == nil {
 		return chain.err
