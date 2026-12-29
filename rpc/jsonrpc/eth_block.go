@@ -518,7 +518,7 @@ func (api *BaseAPI) blockAccessListBytes(ctx context.Context, tx kv.TemporalTx, 
 	if numberOrHash.IsPending() {
 		return nil, errBlockAccessListNotFound
 	}
-	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader)
+	blockNum, blockHash, _, err := rpchelper.GetBlockNumber(ctx, numberOrHash, tx, api._blockReader)
 	if err != nil {
 		if errors.As(err, &rpc.BlockNotFoundErr{}) {
 			return nil, errBlockAccessListNotFound
@@ -544,6 +544,14 @@ func (api *BaseAPI) blockAccessListBytes(ctx context.Context, tx kv.TemporalTx, 
 		return nil, err
 	}
 	if len(data) == 0 {
+		// The regenerator replays the canonical history, so it can rebuild only a canonical block's list.
+		canonicalHash, ok, hashErr := api._blockReader.CanonicalHash(ctx, tx, blockNum)
+		if hashErr != nil {
+			return nil, hashErr
+		}
+		if !ok || canonicalHash != blockHash {
+			return nil, errBlockAccessListNotFound
+		}
 		data, err = api.balRegenerator.GetBlockAccessListBytes(ctx, chainConfig, tx, blockHash, blockNum, nil)
 		if errors.Is(err, state.ErrPruned) {
 			return nil, blockAccessListPrunedHistoryError()

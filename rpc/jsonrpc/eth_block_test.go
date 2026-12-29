@@ -140,6 +140,51 @@ func runBlockAccessListRPCCases(t *testing.T, client *rpc.Client, method string,
 	}
 }
 
+// A non-canonical block hash without requireCanonical selects that block, as in the other by-hash
+// getters: its stored access list is returned, and a list that is not stored is not regenerated
+// from the canonical history. With requireCanonical the hash is rejected.
+func TestBlockAccessListNonCanonicalHash(t *testing.T) {
+	m, chainPack := rpcdaemontest.CreateTestBlockAccessListExecModule(t)
+	base := newBaseApiForTest(m)
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+
+	bal := chainPack.Blocks[1].BlockAccessList()
+	data, err := types.EncodeBlockAccessListBytes(bal)
+	require.NoError(t, err)
+	stored := types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	stored.Extra = []byte("stored")
+	notStored := types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	notStored.Extra = []byte("not stored")
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeader(tx, stored); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeader(tx, notStored); err != nil {
+			return err
+		}
+		return rawdb.WriteBlockAccessListBytes(tx, stored.Hash(), stored.Number.Uint64(), data)
+	}))
+
+	got, err := eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), false))
+	require.NoError(t, err)
+	require.Equal(t, ethapi.MarshalBlockAccessList(bal), got)
+	raw, err := debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), false))
+	require.NoError(t, err)
+	require.Equal(t, hexutil.Bytes(data), raw)
+
+	got, err = eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(notStored.Hash(), false))
+	require.NoError(t, err)
+	require.Nil(t, got)
+	_, err = debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(notStored.Hash(), false))
+	requireErrorCode(t, err, -32001)
+
+	_, err = eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), true))
+	require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{})
+	_, err = debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), true))
+	require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{})
+}
+
 func TestGetBlockAccessListRegeneratesPrunedBAL(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
