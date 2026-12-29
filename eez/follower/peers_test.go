@@ -446,22 +446,33 @@ func TestBootFromPeersChildOfFinalized(t *testing.T) {
 	again.requireBlocks(t, next[0].Blocks...)
 }
 
-// TestBootFromPeersResumedFinalized: a local finalized block that L1 later
-// replaced by a sibling, a resume of a partly applied batch, does not stop
-// a sync from peers: only its parent must stay on the chain.
-func TestBootFromPeersResumedFinalized(t *testing.T) {
-	c := derivertest.NewComposer(t)
+// composeRival composes a batch of two inbound actions over two blocks, to
+// be posted with only its first two entries applied.
+func composeRival(c *derivertest.Composer) *derivertest.Batch {
 	inbound := func(to common.Address, value uint64) da.Action {
 		return da.Action{
 			SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.HexToAddress("0x11"), TargetAddress: to,
 			Value: *uint256.NewInt(value), Data: []byte{}, Success: true, ReturnData: []byte{},
 		}
 	}
-	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
+	return c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
 	)
-	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+}
+
+// resume composes the batch resuming rival at its third entry.
+func resume(c *derivertest.Composer, rival *derivertest.Batch) *derivertest.Batch {
+	return c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+}
+
+// TestBootFromPeersResumedFinalized: a local finalized block that L1 later
+// replaced by a sibling, a resume of a partly applied batch, does not stop
+// a sync from peers: only its parent must stay on the chain.
+func TestBootFromPeersResumedFinalized(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	rival := composeRival(c)
+	resumed := resume(c, rival)
 	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
 	finalizeHead(t, c)
 	n, _, fcs := newPeersNode(t, c, c.L1, true)
@@ -489,19 +500,10 @@ func TestBootFromPeersResumedAboveFinality(t *testing.T) {
 
 func testBootFromPeersResumedAboveFinality(t *testing.T, limit uint64) {
 	c := derivertest.NewComposer(t)
-	inbound := func(to common.Address, value uint64) da.Action {
-		return da.Action{
-			SourceRollupID: protocol.MainnetRollupID, TargetRollupID: 1, SourceAddress: common.HexToAddress("0x11"), TargetAddress: to,
-			Value: *uint256.NewInt(value), Data: []byte{}, Success: true, ReturnData: []byte{},
-		}
-	}
-	rival := c.Compose([]da.Action{inbound(alice, 7), inbound(bob, 8)},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 1)}},
-		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{c.Transfer(bob, 2)}},
-	)
+	rival := composeRival(c)
 	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
 	finalizeHead(t, c)
-	resumed := c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
+	resumed := resume(c, rival)
 	c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
 
 	m, chain := derivertest.NewL2(t)
