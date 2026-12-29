@@ -798,7 +798,7 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// The touch of an absent account that EIP-161 would remove again is a no-op,
 	// and an account with code is never empty.
 	touch := isPrecompile || code.Len() == 0
-	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
+	if touch && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
 		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}

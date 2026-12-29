@@ -1098,6 +1098,23 @@ func TestStaticCallTouch(t *testing.T) {
 		_, read := reads.GetBalance(contract)
 		require.False(t, read)
 	})
+	ecrecoverAddr := accounts.InternAddress(common.BytesToAddress([]byte{1}))
+	t.Run("absent precompile is not touched", func(t *testing.T) {
+		ts, _ := run(t, ecrecoverAddr, false)
+		require.True(t, ts.ReusesCallee(ecrecoverAddr))
+	})
+	t.Run("existing empty precompile is removed", func(t *testing.T) {
+		ts := state.New(&staticCallTouchReader{accounts: map[accounts.Address]accounts.Account{ecrecoverAddr: accounts.NewAccount()}})
+		t.Cleanup(ts.Close)
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		prepareTx(evm, ts, ecrecoverAddr)
+		_, _, _, err := evm.StaticCall(accounts.ZeroAddress, ecrecoverAddr, nil, mdgas.MdGas{Execution: 100_000})
+		require.NoError(t, err)
+		writes, err := ts.FinalizedWrites(evm.ChainRules())
+		require.NoError(t, err)
+		bal, ok := writes.GetBalance(ecrecoverAddr)
+		require.True(t, ok && bal.Deletes())
+	})
 	t.Run("absent AuRa system account is kept", func(t *testing.T) {
 		_, writes := run(t, params.SystemAddress, true)
 		_, ok := writes.GetAddress(params.SystemAddress)
