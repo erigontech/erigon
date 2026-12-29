@@ -1419,7 +1419,13 @@ func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash c
 	case execution_client.PayloadStatusNotValidated:
 		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
+		if f.executionHashMarkedInvalid(executionBlockHash) {
+			return
+		}
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
+		if executionBlockHash != (common.Hash{}) && f.executionPayloadStatus != nil {
+			f.executionPayloadStatus.Add(executionBlockHash, execution_client.PayloadStatusValidated)
+		}
 	}
 	f.resolveOptimisticPayloadLocked(executionBlockHash, execution_client.PayloadStatusValidated)
 }
@@ -1761,7 +1767,7 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	}
 	block, ok := f.forkGraph.GetBlock(root)
 	if ok && block != nil {
-		return hasInlinePayload(block)
+		return hasInlinePayload(block) && !f.hasValidatedExecutionHash(block.Block.Body.ExecutionPayload.BlockHash)
 	}
 	if f.db == nil || root == f.forkGraph.AnchorRoot() {
 		return false
@@ -1779,10 +1785,18 @@ func (f *ForkChoiceStore) hasUnverifiedInlinePayload(root common.Hash) bool {
 	if err != nil {
 		return true
 	}
-	if status, ok := f.executionPayloadStatus.Peek(blockHash); ok && status == execution_client.PayloadStatusValidated {
+	if f.hasValidatedExecutionHash(blockHash) {
 		return false
 	}
 	return slot != nil && *slot > verifiedSlot && f.computeEpochAtSlot(*slot) < f.beaconCfg.GloasForkEpoch && blockHash != (common.Hash{})
+}
+
+func (f *ForkChoiceStore) hasValidatedExecutionHash(hash common.Hash) bool {
+	if f.executionPayloadStatus == nil {
+		return false
+	}
+	status, ok := f.executionPayloadStatus.Peek(hash)
+	return ok && status == execution_client.PayloadStatusValidated
 }
 
 func (f *ForkChoiceStore) IsHeadOptimistic() bool {

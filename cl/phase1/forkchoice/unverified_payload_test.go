@@ -299,6 +299,20 @@ func TestValidHeadKeepsExecutionHashesCached(t *testing.T) {
 	require.Equal(t, headHash, store.GetEth1Hash(roots[3]))
 }
 
+func TestHeadValidationPreservesInvalidExecutionHash(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockTestStore(t, anchor)
+	root := importUnverifiedBlocks(t, store, blocks[:1])[0]
+	hash := blocks[0].Block.Body.ExecutionPayload.BlockHash
+	store.executionPayloadStatus.Add(hash, execution_client.PayloadStatusInvalidated)
+
+	store.OnHeadPayloadValidated(root, hash)
+
+	status, ok := store.GetRecentExecutionPayloadStatus(hash)
+	require.True(t, ok)
+	require.EqualValues(t, execution_client.PayloadStatusInvalidated, status)
+}
+
 func TestPrunedBlockStaysOptimisticUntilValidDescendant(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
@@ -566,6 +580,17 @@ func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 		}},
 		{"side block verified", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.MarkPayloadStatus(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
+		}},
+		{"side block validated as head", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.OnHeadPayloadValidated(sideRoot, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash)
+		}},
+		{"side block validated as head after no status", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			hash := graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash
+			store.MarkPayloadStatus(sideRoot, hash, execution_client.PayloadStatusNone)
+			store.OnHeadPayloadValidated(sideRoot, hash)
+		}},
+		{"side payload validated under another root", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			store.MarkPayloadVerified(common.Hash{8}, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
