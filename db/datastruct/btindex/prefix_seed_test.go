@@ -216,10 +216,12 @@ func TestBucketSeed(t *testing.T) {
 		{4099, 33, true},
 		{4099, 72, true},
 	} {
-		for _, m := range []uint64{1, 2, 64, 256} {
+		for _, m := range []uint64{1, 2, 31, 32, 64, 256} {
 			for _, legacy := range []bool{false, true} {
 				t.Run(fmt.Sprintf("n%d/skip%d/M%d/legacy%t", tc.n, tc.skip, m, legacy), func(t *testing.T) {
 					b := bucketTree(t, tc.n, tc.skip, tc.mixed, legacy, m)
+					wantSeeds := tc.n >= 1024 && tc.skip > 0 && m >= 32
+					require.Equal(t, wantSeeds, b.seeds != nil)
 					ref := *b
 					ref.seeds = nil
 					check := func(x []byte) {
@@ -238,7 +240,7 @@ func TestBucketSeed(t *testing.T) {
 						check(k[:tc.skip+1])
 						check(append(bytes.Clone(k), 0))
 					}
-					if tc.n > 1 && tc.skip > 0 && tc.skip <= 63 && m >= 64 {
+					if wantSeeds && tc.skip <= 63 {
 						at := tc.n / 4
 						x := b.nodeKey(at)
 						clear(b.nodeKey(tc.n / 2))

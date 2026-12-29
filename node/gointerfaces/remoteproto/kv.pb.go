@@ -299,9 +299,9 @@ type Pair struct {
 	K                      []byte                 `protobuf:"bytes,1,opt,name=k,proto3" json:"k,omitempty"`
 	V                      []byte                 `protobuf:"bytes,2,opt,name=v,proto3" json:"v,omitempty"`
 	CursorId               uint32                 `protobuf:"varint,3,opt,name=cursor_id,json=cursorId,proto3" json:"cursor_id,omitempty"`                                                   // send once after new cursor open
-	ViewId                 uint64                 `protobuf:"varint,4,opt,name=view_id,json=viewId,proto3" json:"view_id,omitempty"`                                                         // MDBX snapshot ID, refreshed when the server renews the transaction.
+	ViewId                 uint64                 `protobuf:"varint,4,opt,name=view_id,json=viewId,proto3" json:"view_id,omitempty"`                                                         // MDBX snapshot ID, set in the first reply of a Tx stream.
 	TxId                   uint64                 `protobuf:"varint,5,opt,name=tx_id,json=txId,proto3" json:"tx_id,omitempty"`                                                               // return once after tx open. internal identifier - use it in other methods - to achieve consistent DB view (to read data from same DB tx on server).
-	HistoryFilesGeneration *uint64                `protobuf:"varint,6,opt,name=history_files_generation,json=historyFilesGeneration,proto3,oneof" json:"history_files_generation,omitempty"` // Pinned history files for view_id, refreshed on renewal; absent when unsupported.
+	HistoryFilesGeneration *uint64                `protobuf:"varint,6,opt,name=history_files_generation,json=historyFilesGeneration,proto3,oneof" json:"history_files_generation,omitempty"` // Pinned history files for view_id, set with it; absent when unsupported.
 	unknownFields          protoimpl.UnknownFields
 	sizeCache              protoimpl.SizeCache
 }

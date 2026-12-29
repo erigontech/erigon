@@ -56,6 +56,7 @@ func TestBuildBlockReadsMarshalledBlock(t *testing.T) {
 	r := &queryResolver{}
 	got, err := r.buildBlock(map[string]any{
 		"block":    marshalled,
+		"ommers":   []*ethapi.RPCBlock{ethapi.RPCMarshalBlock(types.NewBlockWithHeader(uncle, nil), false, false)},
 		"receipts": []*jsonrpc.GraphQLReceipt{},
 		"withdrawals": []jsonrpc.GraphQLWithdrawal{{
 			Index:     7,
@@ -89,6 +90,7 @@ func TestBuildBlockReadsMarshalledBlock(t *testing.T) {
 	require.Equal(t, uint64(0), *got.TransactionCount)
 	require.Len(t, got.Ommers, 1)
 	require.Equal(t, uncle.Hash().Hex(), got.Ommers[0].Hash)
+	require.Equal(t, uint64(20_999_999), got.Ommers[0].Number)
 	require.NotNil(t, got.OmmerCount)
 	require.Equal(t, uint64(1), *got.OmmerCount)
 	require.Equal(t, uint64(21_000_000), got.Miner.BlockNum)
@@ -136,6 +138,20 @@ func TestBuildBlockRejectsUnexpectedWithdrawalsType(t *testing.T) {
 		"withdrawals": []map[string]any{{"index": hexutil.Uint64(7)}},
 	}, true)
 	require.Error(t, err)
+}
+
+func TestBuildBlockRejectsUnexpectedOmmersType(t *testing.T) {
+	t.Parallel()
+
+	header := &types.Header{Number: *uint256.NewInt(2)}
+	block := types.NewBlockFromStorage(header.Hash(), header, nil, []*types.Header{{Number: *uint256.NewInt(1)}}, nil, nil)
+
+	r := &queryResolver{}
+	_, err := r.buildBlock(map[string]any{
+		"block":  ethapi.RPCMarshalBlock(block, false, false),
+		"ommers": []common.Hash{{1}},
+	}, false)
+	require.ErrorContains(t, err, "unexpected ommers type")
 }
 
 // An unexpected type must be an error, not a panic.

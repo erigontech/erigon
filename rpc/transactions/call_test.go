@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
-	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 )
 
@@ -93,8 +92,8 @@ func (r slotReader) slotOriginPublished(ts *state.TransactionState) bool {
 func TestReusableCallerProbesCollectNoOrigins(t *testing.T) {
 	t.Parallel()
 	reader, engine := newSlotReader(), ethash.NewFaker()
-	caller, err := NewReusableCaller(engine, reader, nil, nil, &types.Header{GasLimit: 30_000_000}, reader.callArgs(), 50_000_000,
-		rpc.BlockNumberOrHashWithNumber(0), nil, nil, chain.AllProtocolChanges, 0)
+	caller, err := NewReusableCaller(t.Context(), engine, reader, nil, nil, &types.Header{GasLimit: 30_000_000}, reader.callArgs(), 50_000_000,
+		nil, nil, chain.AllProtocolChanges, 0)
 	require.NoError(t, err)
 	defer caller.Close()
 	for _, gas := range []uint64{60_000, 100_000} {
