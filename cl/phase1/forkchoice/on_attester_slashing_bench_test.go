@@ -70,8 +70,8 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 
 // BenchmarkAttesterSlashingFinishUnchangedHead measures finishAttesterSlashing when the
 // head was not republished after verification, so it reuses the verified signing inputs
-// instead of copying both key lists again. The state and the index set are at the Electra
-// limits, where the saved copy is about 12 MiB per call.
+// instead of copying both key lists again. Without -short, the state and the index set are
+// at the Electra limits, where the saved copy is about 12 MiB per call.
 func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	store, s, slashing := signedAttesterSlashingLargeFixture(b)
 	require.NoError(b, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
@@ -108,7 +108,7 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 
 // signedAttesterSlashingLargeFixture builds a state with the Electra maximum number of
 // attesting indices and matching signing keys, so the key copies in the finish path are
-// the full size.
+// the full size. With -short it uses one committee.
 func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
 	b.Helper()
 	cfg := clparams.MainnetBeaconConfig
