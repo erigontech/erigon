@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1364,9 +1365,6 @@ func failedHeaderRemoval(t *testing.T) (*BaseRoSnapshots, string, string) {
 	newSeg := survivor.FilePath()
 	require.NoError(t, s.RetireFilesAbove(499_999, nil))
 	later.Close()
-	if runtime.GOOS == "windows" {
-		survivor.Decompressor.Close()
-	}
 	require.NoError(t, os.Rename(newSeg, newSeg+".saved"))
 	require.NoError(t, os.Mkdir(newSeg, 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(newSeg, "entry"), nil, 0o644))
@@ -1479,6 +1477,50 @@ func TestRemoveOverlapsIgnoresPendingUnlink(t *testing.T) {
 	require.FileExists(t, idx+".torrent")
 	require.NoFileExists(t, seg)
 	require.Equal(t, []string{live}, s.Files())
+}
+
+func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
+	s, pin, path, _ := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	c, err := seg.NewCompressor(t.Context(), "replacement", path, s.Dir(), seg.DefaultCfg, log.LvlDebug, s.logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	require.NoError(t, c.AddUncompressedWord([]byte("replacement")))
+
+	trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
+	defer func() {
+		dbg.TraceDeletion = trace
+		log.Root().SetHandler(handler)
+	}()
+	dbg.TraceDeletion = true
+	done := make(chan struct{})
+	var started, locked bool
+	var publishErr error
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(path)) && !started {
+			started = true
+			locked = !seg.PublicationMu.TryLock()
+			if !locked {
+				seg.PublicationMu.Unlock()
+			}
+			go func() {
+				defer close(done)
+				publishErr = c.Compress()
+			}()
+			select {
+			case <-done:
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+		return true
+	}, handler))
+	pin.Close()
+	require.True(t, started)
+	<-done
+	require.NoError(t, publishErr)
+	require.FileExists(t, path)
+	require.True(t, locked)
 }
 
 func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {

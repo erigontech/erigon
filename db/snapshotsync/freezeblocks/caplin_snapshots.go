@@ -354,7 +354,7 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 	if err := removeBlobIndexAndTorrents(snapDir, fromSlot, toSlot); err != nil {
 		return err
 	}
-	if err := os.Rename(stagingPath, f.Path); err != nil {
+	if err := seg.Publish(stagingPath, f.Path); err != nil {
 		return err
 	}
 	// Generate .idx file, which is the slot => offset mapping.

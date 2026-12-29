@@ -305,6 +305,10 @@ func (s *DirtySegment) openFile(dir string) (*os.File, error) {
 }
 
 func (s *DirtySegment) decompress(f *os.File) (err error) {
+	f, err = allowSegmentDelete(f)
+	if err != nil {
+		return err
+	}
 	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
@@ -339,6 +343,7 @@ func (s *DirtySegment) close() {
 
 type failedUnlink struct {
 	file    os.FileInfo
+	pin     *os.File
 	indexes map[string]string
 }
 
@@ -353,18 +358,20 @@ func segmentReplaced(path string, original os.FileInfo) (bool, error) {
 	return !os.SameFile(original, current), nil
 }
 
-func unlinkSegment(path string, original os.FileInfo) bool {
+func unlinkSegment(path string, original os.FileInfo, pin *os.File) bool {
+	seg.PublicationMu.Lock()
+	defer seg.PublicationMu.Unlock()
 	replaced, err := segmentReplaced(path, original)
-	if replaced {
-		return true
+	if !replaced {
+		if err == nil {
+			err = dir.RemoveFile(path)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		_ = dir.RemoveFile(path + ".torrent")
 	}
-	if err == nil {
-		err = dir.RemoveFile(path)
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	_ = dir.RemoveFile(path + ".torrent")
+	_ = pin.Close()
 	return true
 }
 
@@ -484,6 +491,7 @@ type BaseRoSnapshots struct {
 	oldestVisible *snapshotVisible
 	failedUnlinks map[string]failedUnlink
 	retryIndexes  map[string]string
+	closed        bool
 
 	dir        string
 	idxMax     atomic.Uint64 // all types of .idx files are available - up to this number
@@ -1124,6 +1132,12 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 		s.removeUnusedIndexes(s.retryIndexes, s.heldIndexPaths())
 		s.retryIndexes = nil
 	}
+	if s.closed {
+		for _, failed := range s.failedUnlinks {
+			_ = failed.pin.Close()
+		}
+		s.failedUnlinks = nil
+	}
 }
 
 func (s *BaseRoSnapshots) reclaimRetired() {
@@ -1177,17 +1191,29 @@ func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]
 		indexes := pending
 		if sn.Decompressor != nil {
 			path := sn.FilePath()
-			sn.closeSeg()
-			if !unlinkSegment(path, sn.file) {
+			pin := sn.ReleaseFile()
+			sn.Decompressor = nil
+			if pin == nil {
+				indexes = nil
+			} else if !unlinkSegment(path, sn.file, pin) {
 				if s.failedUnlinks == nil {
 					s.failedUnlinks = make(map[string]failedUnlink)
 				}
-				indexes = make(map[string]string)
-				s.failedUnlinks[path] = failedUnlink{file: sn.file, indexes: indexes}
+				if prior, ok := s.failedUnlinks[path]; ok {
+					_ = prior.pin.Close()
+					indexes = prior.indexes
+				} else {
+					indexes = make(map[string]string)
+				}
+				s.failedUnlinks[path] = failedUnlink{file: sn.file, pin: pin, indexes: indexes}
 			}
 		}
 		for _, index := range sn.indexes {
 			if index == nil {
+				continue
+			}
+			if indexes == nil {
+				held[index.FilePath()] = true
 				continue
 			}
 			indexes[index.FilePath()] = snaptype.SegmentFileMask(sn.from, sn.to, sn.Type().Enum())
@@ -1208,7 +1234,7 @@ func (s *BaseRoSnapshots) holdFailedIndexes(held map[string]bool) {
 
 func (s *BaseRoSnapshots) retryUnlinks() {
 	for path, failed := range s.failedUnlinks {
-		if unlinkSegment(path, failed.file) {
+		if unlinkSegment(path, failed.file, failed.pin) {
 			delete(s.failedUnlinks, path)
 			if s.retryIndexes == nil {
 				s.retryIndexes = failed.indexes
@@ -1367,6 +1393,7 @@ func AllTypedSegments(dir string, types []snaptype.Type) (res []snaptype.FileInf
 }
 
 func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic bool) error {
+	s.closed = false
 	wg := &errgroup.Group{}
 	wg.SetLimit(estimate.HalfCPUs())
 	//fmt.Println("RS", s)
@@ -1610,6 +1637,7 @@ func (s *BaseRoSnapshots) Close() {
 	// share them, so a reader pinned to any older one would lose its Decompressor mid-read.
 	// The last reader to drain closes them; the files themselves stay on disk.
 	detached := s.retireSegmentsNotInList(mvcc.RetireReasonWasDeletedFromDisk, nil)
+	s.closed = true
 	s.recalcVisibleFiles(s.alignMin, detached)
 }
 
