@@ -212,6 +212,9 @@ Both methods need commitment history for any block above genesis, so sync the no
 --prune.include-commitment-history
 ```
 
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299,
+because Erigon rebuilds the validator sets from them.
+
 `eth_getWitness requires commitment history` means the node lacks commitment history.
 A node without commitment history that runs the head-capture witness cache
 (`--witness.cache.blocks` with `--witness.cache.head-capture`) reports
