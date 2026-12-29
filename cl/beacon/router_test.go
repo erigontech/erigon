@@ -33,6 +33,7 @@ func TestBeaconHTTP(t *testing.T) {
 		name, host, origin, site, media string
 		origins, methods                []string
 		status                          int
+		wantOrigin                      string
 	}{
 		{name: "native", status: 204},
 		{name: "IPv6 SSZ", host: "[::1]:5555", media: "application/octet-stream", status: 204},
@@ -45,7 +46,8 @@ func TestBeaconHTTP(t *testing.T) {
 		{name: "IP", host: "192.0.2.1:5555", status: 204},
 		{name: "malformed media type", media: "application/json; charset", status: 415},
 		{name: "unknown host", host: "other.example:5555", media: "application/json", status: 403},
-		{name: "trusted", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "application/json", status: 204},
+		{name: "trusted", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "application/json", status: 204, wantOrigin: dashboard},
+		{name: "trusted unsupported media", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "text/plain", status: 415, wantOrigin: dashboard},
 		{name: "read only", origin: dashboard, origins: []string{dashboard}, methods: []string{"GET"}, media: "application/json", status: 403},
 		{name: "wildcard", origin: dashboard, origins: []string{"*"}, methods: []string{"POST"}, media: "application/json", status: 403},
 		{name: "unsupported", media: "text/plain", status: 415},
@@ -75,9 +77,7 @@ func TestBeaconHTTP(t *testing.T) {
 			router.ServeHTTP(w, r)
 			require.Equal(t, tc.status, w.Code)
 			require.Equal(t, tc.status == http.StatusNoContent, called)
-			if tc.origin == dashboard && called {
-				require.Equal(t, dashboard, w.Header().Get("Access-Control-Allow-Origin"))
-			}
+			require.Equal(t, tc.wantOrigin, w.Header().Get("Access-Control-Allow-Origin"))
 		})
 	}
 }

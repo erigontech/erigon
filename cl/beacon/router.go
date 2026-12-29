@@ -54,6 +54,10 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	}
 
 	mux.HandleFunc("/*", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.ContentLength != 0 && !supportedBody(r) {
+			http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, chi.NewRouteContext()))
 		start := time.Now()
 		next.ServeHTTP(w, r)
@@ -75,10 +79,6 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 		}
 		if !allowOrigin(protection, routerCfg, r) {
 			http.Error(w, "origin not allowed", http.StatusForbidden)
-			return
-		}
-		if r.Method == http.MethodPost && r.ContentLength != 0 && !supportedBody(r) {
-			http.Error(w, "unsupported content type", http.StatusUnsupportedMediaType)
 			return
 		}
 		mux.ServeHTTP(w, r)
