@@ -395,31 +395,42 @@ func (b *sortableBuffer) sortFixedWidth() bool {
 	if keyLen < 8 {
 		return false
 	}
+	prefixLen := 8
 	for _, e := range b.entries {
-		if e.keyLen != keyLen || e.valLen != valLen {
+		if e.keyLen != keyLen {
 			return false
+		}
+		if e.valLen != valLen {
+			prefixLen = 4
 		}
 	}
 	for i := range b.entries {
 		e := &b.entries[i]
 		k := b.entryData(e)
 		e.keyLen = int32(binary.BigEndian.Uint32(k))
-		e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
+		if prefixLen == 8 {
+			e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
+		}
 	}
 	slices.SortFunc(b.entries, func(x, y entryLoc) int {
 		if c := cmp.Compare(uint32(x.keyLen), uint32(y.keyLen)); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(uint32(x.valLen), uint32(y.valLen)); c != 0 {
-			return c
+		if prefixLen == 8 {
+			if c := cmp.Compare(uint32(x.valLen), uint32(y.valLen)); c != 0 {
+				return c
+			}
 		}
-		if c := bytes.Compare(b.entryData(&x)[8:keyLen], b.entryData(&y)[8:keyLen]); c != 0 {
+		if c := bytes.Compare(b.entryData(&x)[prefixLen:keyLen], b.entryData(&y)[prefixLen:keyLen]); c != 0 {
 			return c
 		}
 		return int(x.offset - y.offset)
 	})
 	for i := range b.entries {
-		b.entries[i].keyLen, b.entries[i].valLen = keyLen, valLen
+		b.entries[i].keyLen = keyLen
+		if prefixLen == 8 {
+			b.entries[i].valLen = valLen
+		}
 	}
 	return true
 }
