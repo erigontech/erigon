@@ -60,7 +60,7 @@ func checkLookups(t *testing.T, dataPath string, compress seg.FileCompression) {
 		pos = next
 	}
 	require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
-	for _, m := range []uint64{1, 2, 32, 64, 256} {
+	for _, m := range []uint64{1, 2, 32, 64, 100, 256} {
 		fixed := true
 		for i := int(m); i < len(keys); i += int(m) {
 			if len(keys[i]) != len(keys[0]) {
