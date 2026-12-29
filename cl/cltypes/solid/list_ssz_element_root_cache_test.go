@@ -478,3 +478,18 @@ func TestCopyWithoutRootsKeepsSourceElementRootsPrivate(t *testing.T) {
 	require.Equal(t, uint64(1), cpy.Get(1).V)
 	require.Same(t, elements, src.ownedProgressiveRoot().elements)
 }
+
+func TestCutOfNothingKeepsCachedRoots(t *testing.T) {
+	for _, n := range []int{0, 40} {
+		list := newCachedList(sequence(n)...)
+		requireRoots(t, list)
+
+		list.Cut(0)
+		countedHashes.Store(0)
+		_, err := list.HashSSZ()
+		require.NoError(t, err)
+		require.Zero(t, countedHashes.Load())
+		require.Zero(t, hashesDuring(t, list))
+		requireRoots(t, list)
+	}
+}

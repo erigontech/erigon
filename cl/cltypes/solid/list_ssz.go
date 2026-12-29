@@ -435,6 +435,9 @@ func (l *ListSSZ[T]) Truncate(length int) {
 }
 
 func (l *ListSSZ[T]) Cut(length int) {
+	if length == 0 {
+		return
+	}
 	if length >= len(l.list) {
 		l.list = make([]T, 0)
 	} else {
