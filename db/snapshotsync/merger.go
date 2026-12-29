@@ -283,7 +283,6 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 	if len(claimed) == 0 {
 		return nil
 	}
-	mergeRanges = claimed
 
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
@@ -299,7 +298,8 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 	}()
 
 	merged := 0
-	for _, r := range mergeRanges {
+	var mergedFrom, mergedTo uint64
+	for _, r := range claimed {
 		mergedFileNames = mergedFileNames[:0]
 		in = make(map[snaptype.Enum][]*DirtySegment)
 		out := make(map[snaptype.Enum][]*DirtySegment)
@@ -435,11 +435,15 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 			}
 		}
 		m.integrateMergedDirtyFiles(v.s, in, out)
+		if merged == 0 || r.from < mergedFrom {
+			mergedFrom = r.from
+		}
+		mergedTo = max(mergedTo, r.to)
 		merged++
 		in = nil
 	}
 	if merged > 0 {
-		m.logger.Log(m.lvl, "[snapshots] Merge done", "ranges", merged, "from", mergeRanges[0].from, "to", mergeRanges[len(mergeRanges)-1].to)
+		m.logger.Log(m.lvl, "[snapshots] Merge done", "ranges", merged, "from", mergedFrom, "to", mergedTo)
 	}
 	return nil
 }

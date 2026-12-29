@@ -2803,7 +2803,11 @@ func TestMergeSkipsARangeThatATypeDoesNotTile(t *testing.T) {
 
 			require.FileExists(t, snaptype2.Transactions.FileInfo(d, 190_000, 200_000).Path, "a later range must still merge")
 			require.Len(t, done, 1)
-			require.Equal(t, []any{"ranges", len(ranges) - len(skips)}, (<-done).Ctx[:2])
+			first := ranges[0].From()
+			if tc.skipped {
+				first = ranges[1].From()
+			}
+			require.Equal(t, []any{"ranges", len(ranges) - len(skips), "from", first, "to", uint64(200_000)}, (<-done).Ctx)
 			for _, typ := range snaptype2.BlockSnapshotTypes {
 				output := typ.FileInfo(d, 160_000, 170_000).Path
 				if tc.skipped {
@@ -2874,7 +2878,12 @@ func TestMergeTriesSmallerRangesAfterAnEarlierRangeOfTheSameCall(t *testing.T) {
 			m.DisableFsync()
 
 			ranges := []Range{NewRange(100_000, 110_000), NewRange(120_000, 140_000)}
+			done := make(chan *log.Record, 10)
+			logger.SetHandler(log.MatchFilterHandler("msg", "[snapshots] Merge done", log.ChannelHandler(done)))
 			require.NoError(t, m.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, ranges, d, doIndex, nil, nil))
+			require.Len(t, done, 2)
+			require.Equal(t, []any{"ranges", 1, "from", uint64(130_000), "to", uint64(140_000)}, (<-done).Ctx)
+			require.Equal(t, []any{"ranges", 1, "from", uint64(100_000), "to", uint64(110_000)}, (<-done).Ctx)
 
 			for _, typ := range snaptype2.BlockSnapshotTypes {
 				require.FileExists(t, typ.FileInfo(d, 100_000, 110_000).Path, "the first range merges")
