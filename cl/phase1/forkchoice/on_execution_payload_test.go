@@ -943,16 +943,63 @@ func TestGossipEnvelopeIsHeldUntilItsSlotIsFinalized(t *testing.T) {
 	requireGossipEnvelope(t, f, common.Hash{2}, true)
 }
 
+type oneRootEnvelopeForkGraph struct {
+	*persistingEnvelopeForkGraph
+	root common.Hash
+}
+
+func (g oneRootEnvelopeForkGraph) HasEnvelope(root common.Hash) bool {
+	return root == g.root && g.persistingEnvelopeForkGraph.HasEnvelope(root)
+}
+
 func TestGossipEnvelopeIsDroppedOnceOnDisk(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	f, graph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
 	root := envelope.Message.BeaconBlockRoot
+	f.forkGraph = oneRootEnvelopeForkGraph{persistingEnvelopeForkGraph: graph, root: root}
 	f.RecordGossipEnvelope(envelope)
 	f.RecordGossipEnvelope(gossipEnvelopeAt(common.Hash{1}, envelope.Message.Payload.SlotNumber))
 	requireGossipEnvelope(t, f, root, true)
 
 	require.NoError(t, f.OnExecutionPayload(t.Context(), envelope, false, true))
 	f.RecordGossipEnvelope(gossipEnvelopeAt(common.Hash{2}, envelope.Message.Payload.SlotNumber))
+	requireGossipEnvelope(t, f, root, false)
+	requireGossipEnvelope(t, f, common.Hash{1}, true)
+}
+
+func TestInvalidImportDropsItsGossipEnvelope(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	badSignature := *envelope
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, &badSignature, otherSigningKey)
+	f.RecordGossipEnvelope(&badSignature)
+
+	require.ErrorIs(t, f.OnExecutionPayload(t.Context(), &badSignature, false, true), ErrInvalidExecutionPayloadEnvelope)
+	requireGossipEnvelope(t, f, envelope.Message.BeaconBlockRoot, false)
+}
+
+func TestInvalidRetryDropsItsGossipEnvelope(t *testing.T) {
+	f, block, available, _ := newColumnWaitingEnvelopeStore(t, func(g dataAvailabilityForkGraph) fork_graph.ForkGraph {
+		return &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: g}
+	})
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	f.finalizedCheckpoint.Store(solid.Checkpoint{})
+	f.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
+	require.NoError(t, err)
+	envelope, ok := f.pendingEnvelopes.Peek(root)
+	require.True(t, ok)
+	f.RecordGossipEnvelope(envelope)
+	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
+	requireGossipEnvelope(t, f, root, true)
+
+	badSignature := *envelope
+	badSignature.Signature[0] ^= 1
+	f.pendingEnvelopes.Add(root, &badSignature)
+	f.RecordGossipEnvelope(&badSignature)
+	*available = true
+	f.RetryPendingExecutionPayloadEnvelopes(t.Context(), 1)
+	require.False(t, f.pendingEnvelopes.Contains(root))
 	requireGossipEnvelope(t, f, root, false)
 }
 

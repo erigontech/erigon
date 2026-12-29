@@ -1020,6 +1020,7 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 		return
 	}
 	if !local {
+		f.dropInvalidGossipEnvelope(blockRoot, pending, err)
 		f.forgetPendingEnvelopeArrival(pending)
 	}
 	if local {
