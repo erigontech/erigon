@@ -292,6 +292,11 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 		// so system calls keep their pre-EIP-8037 execution margin.
 		mdGas.State = params.StateGasSystemMaxSstores
 	}
+	if constCall {
+		defer ibs.IsolateTransientStorage()()
+	} else {
+		ibs.ClearTransientStorage()
+	}
 	ret, _, _, err := evm.Call(
 		msg.From(),
 		msg.To(),
