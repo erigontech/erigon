@@ -32,7 +32,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/downloader"
@@ -398,22 +397,16 @@ func TestTorrentHashesOmitsPrivateBeaconTorrent(t *testing.T) {
 }
 
 func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
-	const public = "idx/v1.0-accounts.0-64.ef"
+	const public = "salt-blocks.txt"
 	for _, tc := range []struct {
-		name           string
-		target         []string
-		publicTorrents bool
-		remaining      string
+		name   string
+		target []string
 	}{
-		{"public entry replaced", []string{privateHashesSegment, public}, true, "salt-blocks.txt"},
-		{"only a private entry", []string{privateHashesSegment}, true, "salt-blocks.txt"},
-		{"public entry kept without public torrents", []string{privateHashesSegment, public}, false, public},
+		{"public entry kept", []string{privateHashesSegment, public}},
+		{"only a private entry", []string{privateHashesSegment}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			snapDir := privateHashesDir(t, "private\n", true)
-			if !tc.publicTorrents {
-				require.NoError(t, dir.RemoveFile(filepath.Join(snapDir, "salt-blocks.txt.torrent")))
-			}
+			privateHashesDir(t, "private\n", true)
 			old := map[string]string{}
 			for _, key := range tc.target {
 				old[key] = strings.Repeat("a", 40)
@@ -424,7 +417,7 @@ func TestTorrentHashesDropsPrivateEntryFromTarget(t *testing.T) {
 			hashes, err := runTorrentHashes(t)
 			require.NoError(t, err)
 			require.Len(t, hashes, 1)
-			require.Contains(t, hashes, tc.remaining)
+			require.Contains(t, hashes, public)
 		})
 	}
 }

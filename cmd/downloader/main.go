@@ -25,6 +25,7 @@ import (
 	"maps"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -732,12 +733,8 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	}
 	oldCount := len(oldLines)
 	maps.DeleteFunc(oldLines, func(name, _ string) bool { return isPrivate(name) })
-	if len(res) == 0 {
-		logger.Warn("no torrent files in snapshot dir, keep the entries of the target file", "entries", len(oldLines))
-		res = oldLines
-		if serialized, err = toml.Marshal(res); err != nil {
-			return err
-		}
+	if lost := uncoveredEntries(oldLines, res); len(lost) > 0 {
+		return fmt.Errorf("target file not updated: %d of its entries have no torrent for their range in snapshot dir, first: %s", len(lost), lost[0])
 	}
 	if len(oldLines) == oldCount && maps.Equal(oldLines, res) {
 		return nil
@@ -746,6 +743,44 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// uncoveredEntries returns the sorted names from oldHashes whose range is not covered by newHashes entries
+// of the same dir, type and extension. A state merge deletes the .torrent files of its inputs before
+// the merged file is hashed, so a list made in between has such a gap.
+func uncoveredEntries(oldHashes, newHashes map[string]string) (lost []string) {
+	type group struct{ dir, typeName, ext string }
+	parse := func(name string) (group, snaptype.FileInfo) {
+		// ok is false for types outside the registry (caplin states), their range is still parsed.
+		f, _, _ := snaptype.ParseFileName("", name)
+		return group{path.Dir(name), f.TypeString, f.Ext}, f
+	}
+	byGroup := map[group][]snaptype.FileInfo{}
+	for name := range newHashes {
+		k, f := parse(name)
+		byGroup[k] = append(byGroup[k], f)
+	}
+	for _, files := range byGroup {
+		slices.SortFunc(files, snaptype.FileInfo.CompareTo)
+	}
+	for name := range oldHashes {
+		if _, ok := newHashes[name]; ok {
+			continue
+		}
+		k, f := parse(name)
+		covered := f.From
+		files := byGroup[k]
+		for i := range files {
+			if files[i].From <= covered {
+				covered = max(covered, files[i].To)
+			}
+		}
+		if f.To == 0 || covered < f.To { // no range (salt files): only the same name replaces it
+			lost = append(lost, name)
+		}
+	}
+	slices.Sort(lost)
+	return lost
 }
 
 // snapshotTorrentKey returns the slash-separated path of the only file in the torrent, relative to
