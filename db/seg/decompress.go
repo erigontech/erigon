@@ -1158,7 +1158,8 @@ func (g *Getter) MatchPrefix(prefix []byte) bool {
 	var bufPos int
 	// In the first pass, we only check patterns
 	// Only run this loop as far as the prefix goes, there is no need to check further
-	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
+	firstPos := g.nextPos()
+	for pos := firstPos; pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1
 		pattern := g.nextPattern()
 		var comparisonLen int
@@ -1181,6 +1182,9 @@ func (g *Getter) MatchPrefix(prefix []byte) bool {
 	}
 	postLoopPos := g.dataP
 	g.dataP, g.dataBit = savePos, 0
+	if firstPos == 0 || firstPos > uint64(prefixLen) {
+		return bytes.Equal(prefix, g.data[postLoopPos:postLoopPos+uint64(prefixLen)])
+	}
 	g.nextPosClean() // Reset the state of huffman decoder
 	// Second pass - we check spaces not covered by the patterns
 	var lastUncovered int

@@ -125,6 +125,9 @@ func TestNextLiteralGaps(t *testing.T) {
 	buf := make([]byte, 1, 512)
 	buf[0] = 0xff
 	for _, w := range corpus {
+		require.True(t, g.MatchPrefix(w.data[:1]))
+		require.False(t, g.MatchPrefix([]byte{w.data[0] ^ 1}))
+		require.True(t, g.MatchPrefix(w.data[:min(2, len(w.data))]))
 		got, end := g.Next(buf)
 		require.Same(t, &buf[0], &got[0])
 		require.Equal(t, append([]byte{0xff}, w.data...), got)
