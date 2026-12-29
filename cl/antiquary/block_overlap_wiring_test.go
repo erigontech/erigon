@@ -570,6 +570,50 @@ func TestIndexBeaconSnapshotsRejectsStaleOffset(t *testing.T) {
 	}))
 }
 
+func TestRebuildBeaconSnapshotIndexResumesAfterParent(t *testing.T) {
+	for _, known := range []bool{false, true} {
+		t.Run(fmt.Sprintf("knownParent=%t", known), func(t *testing.T) {
+			a, _ := antiquaryWithBlockSegments(t, 0, 0)
+			seedPruneBlocks(t, a, 4, 5, 6, 7, 8, 9, 11)
+			parent := pruneBlockRoot(5)
+			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+				if known {
+					require.NoError(t, beacon_indicies.WriteHeaderSlot(tx, parent, 5))
+				}
+				return beacon_indicies.WriteLastBeaconSnapshot(tx, 9)
+			}))
+			child := &cltypes.BeaconBlockHeader{Slot: 10, ParentRoot: parent}
+			readHeader := func(slot uint64, _ kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
+				if slot == 9 {
+					return nil, 0, common.Hash{}, true, nil
+				}
+				require.Equal(t, child.Slot, slot)
+				return &cltypes.SignedBeaconBlockHeader{Header: child}, 0, common.Hash{}, true, nil
+			}
+			tip, err := rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, func() uint64 { return 10 }, readHeader, antiquaryIndexBatchSlots, nil, a.logger)
+			require.NoError(t, err)
+			require.Equal(t, child.Slot, tip)
+			childRoot, err := child.HashSSZ()
+			require.NoError(t, err)
+			require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+				for slot := uint64(4); slot <= 11; slot++ {
+					want := pruneBlockRoot(slot)
+					switch {
+					case slot == 10:
+						want = childRoot
+					case slot == 9 || known && slot > 5 && slot < 10:
+						want = common.Hash{}
+					}
+					got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+					require.NoError(t, err)
+					assert.Equal(t, want, got, "slot %d", slot)
+				}
+				return nil
+			}))
+		})
+	}
+}
+
 func TestRebuildClearsStaleRootsOnlyAtCoveredEmptySlots(t *testing.T) {
 	const step = snaptype.CaplinMergeLimit
 	for _, from := range []uint64{0, step} {
