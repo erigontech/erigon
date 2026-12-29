@@ -165,16 +165,28 @@ func electraRandomWithoutTransactions() ([]*cltypes.SignedBeaconBlock, *state.Ca
 	must(transition.TransitionState(s, block, nil, false))
 	block.Block.StateRoot, err = s.HashSSZ()
 	must(err)
-	domain, err := s.GetDomain(s.BeaconConfig().DomainBeaconProposer, state.Epoch(s))
-	must(err)
+	must(signSlashingBlock(s, block))
+	return blocks, anchor, post
+}
+
+func signSlashingBlock(s *state.CachingBeaconState, block *cltypes.SignedBeaconBlock) error {
+	cfg := s.BeaconConfig()
+	domain, err := s.GetDomain(cfg.DomainBeaconProposer, state.GetEpochAtSlot(cfg, block.Block.Slot))
+	if err != nil {
+		return err
+	}
 	root, err := fork.ComputeSigningRoot(block.Block, domain)
-	must(err)
+	if err != nil {
+		return err
+	}
 	key := make([]byte, 32)
 	binary.BigEndian.PutUint64(key[24:], block.Block.ProposerIndex+1)
 	proposer, err := bls.NewPrivateKeyFromBytes(key)
-	must(err)
+	if err != nil {
+		return err
+	}
 	copy(block.Signature[:], proposer.Sign(root[:]).Bytes())
-	return blocks, anchor, post
+	return nil
 }
 
 func (f blockSlashingFixture) serialModes() []bool {
@@ -313,14 +325,20 @@ func TestRejectedBlockLeavesAttesterSlashingIndicesUnmarked(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/serial=%t", fixture.name, serial), func(t *testing.T) {
 				test, block, intersection := newBlockSlashingStore(t, fixture, serial)
 				block.Block.StateRoot = common.Hash{0xff}
+				require.NoError(t, test.manager.ViewHeadState(func(s *state.CachingBeaconState) error {
+					return signSlashingBlock(s, block)
+				}))
 
 				tickOverlapStore(test, block)
 				overlapped := countOverlappedImports("commit_failed")
-				require.ErrorIs(t, test.store.OnBlock(t.Context(), block, true, true, false), ErrBlockInvalid)
+				err := test.store.OnBlock(t.Context(), block, true, true, false)
+				require.ErrorIs(t, err, ErrBlockInvalid)
+				require.ErrorContains(t, err, "expected state root differs from received state root")
 				require.Equal(t, !serial, overlapped() == 1)
 
 				requireEquivocating(t, test.store, intersection, false)
 				require.False(t, test.store.allAttesterSlashingIndicesSeen(intersection))
+				require.Empty(t, test.store.unappliedSlashings)
 				require.Zero(t, test.store.operationsPool.AttesterSlashingsPool.Len())
 			})
 		}
