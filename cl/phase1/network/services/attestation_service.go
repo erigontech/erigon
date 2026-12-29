@@ -328,6 +328,15 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
 			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 		}
+		if clVersion >= clparams.GloasVersion {
+			// [New in Gloas] [REJECT] attestation.data.index < 2
+			if data.CommitteeIndex >= 2 {
+				return errors.New("attestation data index must be less than 2")
+			}
+		} else if data.CommitteeIndex != 0 {
+			// [REJECT] attestation.data.index == 0
+			return errors.New("committee index must be 0")
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -342,8 +351,15 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	// [REJECT] The block being voted for passes validation.
-	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
+	_, stored := s.forkchoiceStore.GetHeader(root)
+	if !stored && s.forkchoiceStore.FailedStateTransition(root) {
 		return fmt.Errorf("block %v failed validation", root)
+	}
+	// [REJECT] The committee index is within the expected range. The spec checks it before the slot window, whose
+	// IGNORE would spare the sender the penalty. The exact count needs a state, so only the limit for every state is
+	// checked here.
+	if stored && committeeIndex >= s.beaconCfg.MaxCommitteesPerSlot {
+		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, s.beaconCfg.MaxCommitteesPerSlot)
 	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
@@ -365,20 +381,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			return err
 		}
 	}
-	if clVersion >= clparams.ElectraVersion {
-		if clVersion >= clparams.GloasVersion {
-			// [New in Gloas] [REJECT] attestation.data.index < 2
-			if att.SingleAttestation.Data.CommitteeIndex >= 2 {
-				return errors.New("attestation data index must be less than 2")
-			}
-		} else {
-			// [REJECT] attestation.data.index == 0
-			if att.SingleAttestation.Data.CommitteeIndex != 0 {
-				return errors.New("committee index must be 0")
-			}
-		}
-	}
-
 	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
 	// (a client MAY queue attestations for processing once block is retrieved).
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
@@ -402,6 +404,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			})
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
+	}
+	// The block can be imported while this waits for the head state.
+	if committeeIndex >= s.beaconCfg.MaxCommitteesPerSlot {
+		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, s.beaconCfg.MaxCommitteesPerSlot)
 	}
 
 	var (

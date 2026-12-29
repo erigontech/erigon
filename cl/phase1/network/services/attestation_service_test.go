@@ -2199,7 +2199,6 @@ func (t *attestationTestSuite) TestGloasAttestationIndexValidation() {
 					return 1
 				}
 				t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).Times(1)
-				t.ethClock.EXPECT().GetCurrentSlot().Return(mockSlot).MaxTimes(1)
 			},
 			args: args{
 				ctx:    context.Background(),
