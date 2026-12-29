@@ -566,8 +566,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			f.linkImportedDescendantsLocked(blockRoot)
 		case execution_client.PayloadStatusValidated:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
-			f.optimisticStore.ValidateChain(blockRoot)
-			f.validateAncestorsLocked(blockRoot)
+			f.validateAncestorsLocked(blockRoot, func() { f.optimisticStore.ValidateChain(blockRoot) })
 		case execution_client.PayloadStatusNone:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
 		}

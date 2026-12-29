@@ -157,6 +157,7 @@ func TestInlinePayloadReusesValidVerdictOnlyForMatchingHash(t *testing.T) {
 				return root
 			}
 			original := importBlock(0, 0)
+			uncached := importBlock(1, 1)
 			if !late {
 				store.MarkPayloadVerified(original, hash)
 			}
@@ -174,6 +175,26 @@ func TestInlinePayloadReusesValidVerdictOnlyForMatchingHash(t *testing.T) {
 			require.False(t, store.IsRootOptimistic(original))
 			require.False(t, store.IsRootOptimistic(twin))
 			require.True(t, store.IsRootOptimistic(changed))
+			for _, tc := range []struct {
+				name string
+				root common.Hash
+			}{
+				{"cached", changed},
+				{"uncached", uncached},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store.OnHeadPayloadValidated(tc.root, hash)
+					require.True(t, store.IsRootOptimistic(tc.root))
+					status, _ := store.GetRecentExecutionPayloadStatusByRoot(tc.root)
+					require.EqualValues(t, execution_client.PayloadStatusNone, status)
+				})
+			}
+			for _, root := range []common.Hash{original, twin} {
+				store.OnHeadPayloadValidated(root, hash)
+				require.False(t, store.IsRootOptimistic(root))
+				status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
+				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+			}
 		})
 	}
 }

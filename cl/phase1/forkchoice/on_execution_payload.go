@@ -745,8 +745,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusNotValidated:
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
-		f.validateOptimisticPayloadChainLocked(payload)
-		f.validateAncestorsLocked(root)
+		f.validateAncestorsLocked(root, func() { f.validateOptimisticPayloadChainLocked(payload) })
 	case execution_client.PayloadStatusInvalidated:
 		f.invalidateGloasPayloadLocked(payload, validationErr)
 	}
