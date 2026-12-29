@@ -841,7 +841,7 @@ func (api *TraceAPIImpl) callBlock(
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, ibs, txs, msgs, callParams,
-			header, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
+			header, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */, 0)
 	}
 
 	if cmErr != nil {

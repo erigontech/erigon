@@ -1660,7 +1660,7 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	defer ibs.Close()
 
 	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, ibs,
-		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides)
+		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides, api.gasCap)
 	if err != nil {
 		return nil, callError(err)
 	}
@@ -1674,8 +1674,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 	stateCache *shards.StateCache, cachedWriter state.StateWriter, ibs *state.IntraBlockState,
 	txns []types.Transaction, msgs []*types.Message, callParams []TraceCallParam,
 	header *types.Header, advanceTxNum, noBaseFee bool,
-	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides,
+	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides, gasCap uint64,
 ) ([]*TraceCallResult, *tracing.Hooks, error) {
+	gasBudget := gasCap
 	chainConfig, err := api.chainConfig(ctx, dbtx)
 	if err != nil {
 		return nil, nil, err
@@ -1730,6 +1731,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 		if err := common.Stopped(ctx.Done()); err != nil {
 			return nil, nil, err
+		}
+		if gasCap != 0 && gasBudget == 0 {
+			return nil, nil, clientLimitExceededError("the calls of the request used all of --rpc.gascap")
 		}
 
 		args := callParams[txIndex]
@@ -1797,6 +1801,8 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		if tracer != nil && tracer.Hooks.HasTxEndHook() {
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
+
+		gasBudget -= min(gasBudget, execResult.ReceiptGasUsed)
 
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
