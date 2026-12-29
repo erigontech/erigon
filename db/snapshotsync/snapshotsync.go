@@ -785,6 +785,16 @@ func SyncSnapshots(
 			v3Remedy = "run with `--snap.skip-state-snapshot-download`, or restore with `integration commitment convert --restore`, sync with `--experimental.commitment-v3` off and convert again"
 		}
 		legacyRemedy := "run with `--experimental.commitment-v3` or `--snap.skip-state-snapshot-download`"
+		missingV3 := func(name string) error {
+			return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", name, v3Remedy)
+		}
+		if headerchain && statecfg.ExperimentalCommitmentV3 && toBlock == 0 && !blockReader.FreezingCfg().DisableDownloadE3 {
+			for _, p := range snapCfg.Preverified.Items {
+				if incompatibleCommitment[p.Name] && strings.HasPrefix(p.Name, "domain/") {
+					return missingV3(p.Name)
+				}
+			}
+		}
 		items, err := SnapshotsToDownload(ctx, logPrefix, headerchain, caplinRetention, blobRetention, prune, tx, blockReader, cc, syncCfg, stepSize, snapCfg.Preverified, toBlock, toStep)
 		if err != nil {
 			return err
@@ -801,7 +811,7 @@ func SyncSnapshots(
 					return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for %s: %s", p.Name, legacyRemedy)
 				}
 				if missing {
-					return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", p.Name, v3Remedy)
+					return missingV3(p.Name)
 				}
 				if info, _, ok := snaptype.ParseFileName("", p.Name); ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
 					skippedTip = max(skippedTip, info.To)
