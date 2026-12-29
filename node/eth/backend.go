@@ -252,6 +252,10 @@ func checkAndSetCommitmentHistoryFlag(tx kv.RwTx, dirs datadir.Dirs, cfg *ethcon
 	return nil
 }
 
+type CaplinConfigError struct{ error }
+
+func (e CaplinConfigError) Unwrap() error { return e.error }
+
 type newOptions struct {
 	stateTransitionObserver execmodule.StateTransitionObserver
 	rpcStateCacheDecorator  func(kvcache.Cache) kvcache.Cache
@@ -292,7 +296,7 @@ func New(
 		var err error
 		devnetBeacon, _, err = caplinConfig.LoadDevnetConfig()
 		if err != nil {
-			return nil, err
+			return nil, CaplinConfigError{err}
 		}
 	}
 
@@ -302,7 +306,7 @@ func New(
 	}
 	dirs := stack.Config().Dirs
 	if err := antiquary.CheckPrivateMarker(dirs, config.CaplinConfig); err != nil {
-		return nil, err
+		return nil, CaplinConfigError{err}
 	}
 
 	var kzgWarmupDone chan struct{}

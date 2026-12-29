@@ -254,6 +254,15 @@ func TestMergeBlocksRollsBackAMergeItCouldNotSeed(t *testing.T) {
 	require.Contains(t, d.seededNames(), filepath.Base(merged))
 }
 
+func TestMalformedPrivateMarker(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	path := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+	require.NoError(t, os.WriteFile(path, []byte("public\n"), 0o600))
+	cfg := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+	assert.ErrorContains(t, CheckPrivateMarker(dirs, cfg), "unexpected content")
+	assert.FileExists(t, path)
+}
+
 func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a, _ := antiquaryWithBlockSegments(t, 0, tier)

@@ -29,7 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
-const privateMarkerName = "caplin-private.txt"
+const privateMarkerName = snaptype.PrivateMarkerName
 
 func caplinArchiveFlag(config clparams.CaplinConfig) string {
 	switch {
@@ -46,42 +46,33 @@ func caplinArchiveFlag(config clparams.CaplinConfig) string {
 
 func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 	path := filepath.Join(dirs.Snap, privateMarkerName)
-	info, err := os.Lstat(path)
-	if os.IsNotExist(err) {
-		return nil
-	}
+	present, err := snaptype.HasPrivateMarker(dirs.Snap)
+	archiveFlag := caplinArchiveFlag(config)
 	if err != nil {
+		if archiveFlag != "" {
+			return fmt.Errorf("%s: %w", archiveFlag, err)
+		}
 		return err
 	}
-	if archiveFlag := caplinArchiveFlag(config); archiveFlag != "" {
-		if segments, err := beaconBlockSegments(dirs); err == nil && len(segments) == 0 && info.Mode().IsRegular() {
-			if err := dir.RemoveFile(path); err != nil {
-				return err
-			}
-			return dir.FsyncDir(dirs.Snap)
+	if !present || archiveFlag == "" {
+		return nil
+	}
+	if segments, err := beaconBlockSegments(dirs); err == nil && len(segments) == 0 {
+		if err := dir.RemoveFile(path); err != nil {
+			return err
 		}
-		return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
+		return dir.FsyncDir(dirs.Snap)
 	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("private Caplin marker %s is not a regular file", path)
-	}
-	return nil
-}
-
-func hasPrivateMarker(dirs datadir.Dirs) bool {
-	_, err := os.Lstat(filepath.Join(dirs.Snap, privateMarkerName))
-	return err == nil
+	return fmt.Errorf("private Caplin marker %s rejects %s; remove the caplin folder, beacon block segments, and the marker, then resync", path, archiveFlag)
 }
 
 func writePrivateMarker(dirs datadir.Dirs) (created bool, err error) {
 	path := filepath.Join(dirs.Snap, privateMarkerName)
-	info, err := os.Lstat(path)
-	switch {
-	case err == nil:
-		if !info.Mode().IsRegular() {
-			return false, fmt.Errorf("private Caplin marker %s is not a regular file", path)
-		}
-	case os.IsNotExist(err):
+	present, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return false, err
+	}
+	if !present {
 		tmp := path + ".tmp"
 		if err := dir.WriteFileWithFsync(tmp, []byte("private\n"), 0o600); err != nil {
 			return false, fmt.Errorf("write private Caplin marker %s: %w", path, err)
@@ -90,8 +81,6 @@ func writePrivateMarker(dirs datadir.Dirs) (created bool, err error) {
 			return false, fmt.Errorf("write private Caplin marker %s: %w", path, err)
 		}
 		created = true
-	default:
-		return false, err
 	}
 	if err := dir.FsyncDir(dirs.Snap); err != nil {
 		return created, fmt.Errorf("sync private Caplin marker %s: %w", path, err)
@@ -115,8 +104,9 @@ func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
 }
 
 func removeUnusedPrivateMarker(dirs datadir.Dirs, created bool, entrySegments []string) error {
-	if !hasPrivateMarker(dirs) {
-		return nil
+	present, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil || !present {
+		return err
 	}
 	segments, err := beaconBlockSegments(dirs)
 	if err != nil || len(segments) != 0 && (!created || !slices.Equal(segments, entrySegments)) {

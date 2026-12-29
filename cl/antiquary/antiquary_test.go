@@ -172,6 +172,52 @@ func TestIndexBeaconSnapshotsDoesNotAdvanceProgressOnFailedBatch(t *testing.T) {
 	}))
 }
 
+func TestIndexBeaconSnapshotsClearsCanonicalRootsOfEmptySlots(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	const batchSize = 4
+	// The segments start at slot 5. Slots 7 and 11 to 13 are empty, and 12 starts a batch.
+	const firstSlot, to = 5, 16
+	headers := make(map[uint64]*cltypes.SignedBeaconBlockHeader)
+	parentRoot := common.Hash{0xaa}
+	for _, slot := range []uint64{5, 6, 8, 9, 10, 14, 15} {
+		header := &cltypes.BeaconBlockHeader{Slot: slot, ParentRoot: parentRoot}
+		headers[slot] = &cltypes.SignedBeaconBlockHeader{Header: header}
+		var err error
+		parentRoot, err = header.HashSSZ()
+		require.NoError(t, err)
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot := range uint64(to + 1) {
+			if err := beacon_indicies.MarkRootCanonical(tx, slot, common.Hash{0xff, byte(slot)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	readHeader := func(slot uint64, _ kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+		return headers[slot], slot, common.Hash{}, nil
+	}
+
+	require.NoError(t, indexBeaconSnapshots(t.Context(), db, 0, to, batchSize, readHeader, nil))
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		for slot := range uint64(to + 1) {
+			var want common.Hash
+			if header := headers[slot]; header != nil {
+				var err error
+				want, err = header.Header.HashSSZ()
+				require.NoError(t, err)
+			} else if slot < firstSlot || slot == to {
+				want = common.Hash{0xff, byte(slot)}
+			}
+			got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, want, got, "slot %d", slot)
+		}
+		return nil
+	}))
+}
+
 func TestAntiquateFullUint64List(t *testing.T) {
 	buf := &bytes.Buffer{}
 	compressor := newTestCompressor(buf)
@@ -1047,11 +1093,11 @@ func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
 			if withSegment {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 				require.ErrorContains(t, CheckPrivateMarker(dirs, archive), "--caplin.blocks-archive")
-				require.True(t, hasPrivateMarker(dirs))
+				require.FileExists(t, filepath.Join(dirs.Snap, privateMarkerName))
 				return
 			}
 			require.NoError(t, CheckPrivateMarker(dirs, archive))
-			require.False(t, hasPrivateMarker(dirs), "marker kept on a folder with no beacon segment")
+			require.NoFileExists(t, filepath.Join(dirs.Snap, privateMarkerName), "marker kept on a folder with no beacon segment")
 		})
 	}
 }

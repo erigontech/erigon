@@ -17,8 +17,10 @@
 package forkchoice
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -94,7 +96,6 @@ func (f *ForkChoiceStore) runQueuedWork(work queuedWork) {
 	for _, pruneSlot := range work.prunes {
 		if err := f.forkGraph.Prune(pruneSlot); err != nil {
 			log.Warn("Failed to prune fork graph", "pruneSlot", pruneSlot, "err", err)
-			continue
 		}
 		f.pruneOptimisticPayloads()
 		f.pruneExecutionPayloadFirstSeen(pruneSlot)
@@ -242,6 +243,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
+	maps.DeleteFunc(f.unappliedSlashings, func(_ [sha256.Size]byte, slot uint64) bool { return slot <= finalizedSlot })
 	// Clean up GLOAS-specific payload votes for finalized blocks.
 	// Note: envelope files are cleaned up in forkGraph.Prune().
 	if newFinalized.Epoch >= f.beaconCfg.GloasForkEpoch {
