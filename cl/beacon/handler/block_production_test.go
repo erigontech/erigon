@@ -4045,9 +4045,14 @@ func TestPublishBlindedBlocksRejectsNullAttestations(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 }
 
-func TestPublishBlocksRejectsFieldsOfAnotherFork(t *testing.T) {
+func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	h := &ApiHandler{beaconChainCfg: cfg}
+	encoded, err := json.Marshal(cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion))
+	require.NoError(t, err)
+	var unknownField map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &unknownField))
+	unknownField["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
 	for _, tc := range []struct {
 		name    string
 		block   any
@@ -4060,21 +4065,70 @@ func TestPublishBlocksRejectsFieldsOfAnotherFork(t *testing.T) {
 			block:   cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.ElectraVersion),
 			header:  clparams.DenebVersion,
 			publish: h.publishBlindedBlocks,
-			wantErr: "execution requests are not part of this fork",
+			wantErr: "deneb blinded beacon body contains execution_requests",
 		},
 		{
 			name:    "Gloas block as Fulu",
 			block:   map[string]any{"signed_block": cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)},
 			header:  clparams.FuluVersion,
 			publish: h.postBeaconBlocks,
-			wantErr: "list is not configured for decoding",
+			wantErr: "fulu beacon body contains signed_execution_payload_bid",
+		},
+		{
+			name:    "Gloas block as Fulu without signed_block",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion),
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
 		},
 		{
 			name:    "Fulu block as Gloas",
 			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion),
 			header:  clparams.GloasVersion,
 			publish: h.postBeaconBlocks,
-			wantErr: "execution payload is not part of this fork",
+			wantErr: "gloas beacon body contains execution_payload",
+		},
+		{
+			name:    "Heze block as Gloas",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion),
+			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "pq registration execution requests before heze",
+		},
+		{
+			name:    "blinded Fulu block as full",
+			block:   map[string]any{"signed_block": cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.FuluVersion)},
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "fulu beacon body contains execution_payload_header",
+		},
+		{
+			name:    "blinded Fulu block as full without signed_block",
+			block:   cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.FuluVersion),
+			header:  clparams.FuluVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
+		},
+		{
+			name:    "null signed_block",
+			block:   map[string]any{"signed_block": nil},
+			header:  clparams.DenebVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "signed_block is missing or null",
+		},
+		{
+			name:    "full Fulu block as blinded",
+			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.FuluVersion),
+			header:  clparams.FuluVersion,
+			publish: h.publishBlindedBlocks,
+			wantErr: "fulu blinded beacon body contains execution_payload",
+		},
+		{
+			name:    "unknown field in a Gloas body",
+			block:   unknownField,
+			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: `unknown field "no_such_field"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -239,8 +239,19 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	return p.stateGeneration, p.stateBlockHash
 }
 
+// frameVariantPooled requires the pool lock. A pooled transaction with the same
+// transaction hash and other proofs makes the arrival a duplicate, whatever its
+// own proofs are.
+func (p *TxPool) frameVariantPooled(txn *TxnSlot) bool {
+	pooled := p.framesByTxnHash[txn.Txn.Hash()]
+	return pooled != nil && pooled.TxnSlot.IDHash != txn.IDHash
+}
+
 // precheckFrame requires the pool lock.
 func (p *TxPool) precheckFrame(txn *TxnSlot, isLocal bool, senderID uint64) frameValidationResult {
+	if p.frameVariantPooled(txn) {
+		return frameValidationResult{reason: txpoolcfg.DuplicateHash}
+	}
 	result := frameValidationResult{reason: p.validateFrame(txn, isLocal)}
 	if result.reason == txpoolcfg.Success && senderID != 0 {
 		result.reason = p.checkFrameSender(txn, senderID)
@@ -364,6 +375,11 @@ func (p *TxPool) simulateFrame(ctx context.Context, txn *TxnSlot, generation uin
 		p.lock.Unlock()
 		return frameValidationResult{}, errFrameStateChanged
 	}
+	// A variant may have been pooled while this one waited.
+	if p.frameVariantPooled(txn) {
+		p.lock.Unlock()
+		return frameValidationResult{reason: txpoolcfg.DuplicateHash}, nil
+	}
 	rejection, rejected := p.frameRejections.Get(hash)
 	rejected = rejected && rejection.applies(p, generation)
 	p.lock.Unlock()
@@ -455,6 +471,10 @@ func (p *TxPool) checkFrameSender(txn *TxnSlot, senderID uint64) txpoolcfg.Disca
 // checkFrameAdmission checks sender exclusivity and payer and signer reservations under
 // the pool lock. Restored frames remain parked without a validation result.
 func (p *TxPool) checkFrameAdmission(txn *TxnSlot, found *metaTxn) txpoolcfg.DiscardReason {
+	// Simulation releases the pool lock, so a variant may be pooled by now.
+	if p.frameVariantPooled(txn) {
+		return txpoolcfg.DuplicateHash
+	}
 	// Simulation releases the pool lock, so sender conflicts must be checked again.
 	if reason := p.checkFrameSender(txn, txn.SenderID); reason != txpoolcfg.Success {
 		return reason
