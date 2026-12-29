@@ -904,16 +904,23 @@ func (f *readdirFailingFile) Readdir(n int) ([]os.FileInfo, error) {
 }
 
 func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *testing.T) {
-	mem := afero.NewMemMapFs()
-	s := newBatchHarness(t, mem).storage
-	writeLoose(t, s, common.Hash{1}, 35_123)
-	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_000, 0, 1)))
-	writeLoose(t, s, common.Hash{3}, 45_500)
+	for _, test := range []struct {
+		name                string
+		looseSlot, packSlot uint64
+	}{
+		{name: "the earliest column is loose", looseSlot: 35_000, packSlot: 35_123},
+		{name: "the earliest column is packed", looseSlot: 35_123, packSlot: 35_000},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mem := afero.NewMemMapFs()
+			s := newBatchHarness(t, mem).storage
+			writeLoose(t, s, common.Hash{1}, test.looseSlot)
+			require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(test.packSlot, 0, 1)))
+			writeLoose(t, s, common.Hash{3}, 45_500)
 
-	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot()
-	require.NoError(t, err)
-	require.True(t, found)
-	require.Equal(t, uint64(35_000), slot)
+			requireEarliest(t, newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage, 35_000)
+		})
+	}
 }
 
 func TestEarliestStoredSlotFollowsARemovalThroughAnotherSlotOfTheBucket(t *testing.T) {
@@ -937,4 +944,115 @@ func TestEarliestStoredSlotIgnoresPackedColumnsShadowedByUndecodableLooseFiles(t
 	}
 
 	requireEarliest(t, newBatchHarness(t, mem).storage, 38_000)
+}
+
+func TestEarliestStoredSlotDoesNotOpenThePackOfARootWithAReadableLooseColumn(t *testing.T) {
+	fs := newCountingFs(afero.NewMemMapFs())
+	s := newBatchHarness(t, fs).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 1, 2)))
+	writeLoose(t, s, root, 35_123)
+	fs.reset()
+
+	requireEarliest(t, s, 35_123)
+	require.Contains(t, fs.paths(opOpen), "3/"+root.String()+"_0")
+	require.NotContains(t, fs.paths(opOpen), testPackFile(35_123, root))
+}
+
+type statFailingFs struct {
+	afero.Fs
+	prefix string
+}
+
+func (f *statFailingFs) Stat(name string) (os.FileInfo, error) {
+	if f.prefix != "" && strings.HasPrefix(name, f.prefix) {
+		return nil, syscall.EIO
+	}
+	return f.Fs.Stat(name)
+}
+
+func TestEarliestStoredSlotRetriesAfterALooseColumnFailsToStat(t *testing.T) {
+	fs := &statFailingFs{Fs: afero.NewMemMapFs()}
+	s := newBatchHarness(t, fs).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	writeLoose(t, s, common.Hash{2}, 38_000)
+	fs.prefix = "3/" + root.String()
+
+	requireEarliest(t, s, 38_000)
+	fs.prefix = ""
+	for range earliestRescanCalls - 1 {
+		requireEarliest(t, s, 38_000)
+	}
+	requireEarliest(t, s, 35_123)
+}
+
+func TestEarliestStoredSlotRetriesAfterAFailedRemovalUncoversAPackedColumn(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	s := newBatchHarness(t, mem).storage
+	root := common.Hash{1}
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	for _, idx := range []string{"_0", "_1"} {
+		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
+	}
+	writeLoose(t, s, common.Hash{2}, 45_500)
+	s = newBatchHarness(t, newRenameFailingFs(mem, syscall.EIO)).storage
+	requireEarliest(t, s, 45_500)
+
+	require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
+	for range earliestRescanCalls - 1 {
+		requireEarliest(t, s, 45_500)
+	}
+	requireEarliest(t, s, 35_123)
+}
+
+func TestEarliestStoredSlotRetriesAnEmptyScanThatOverlapsAFailedRemoval(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	root := common.Hash{1}
+	require.NoError(t, newBatchHarness(t, mem).storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(35_123, 0, 1)))
+	for _, idx := range []string{"_0", "_1"} {
+		require.NoError(t, afero.WriteFile(mem, "3/"+root.String()+idx, []byte("x"), 0o644))
+	}
+	require.NoError(t, mem.MkdirAll("4", 0o755))
+	fs := &openHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
+	s := newBatchHarness(t, fs).storage
+	removals := 0
+	fs.setOnOpen(func(name string) {
+		if name == "4" && removals == 0 {
+			removals++
+			require.Error(t, s.RemoveColumnSidecars(t.Context(), 35_123, root, 0))
+		}
+	})
+
+	for range earliestRescanCalls {
+		_, found, err := s.EarliestStoredSlot()
+		require.NoError(t, err)
+		require.False(t, found)
+	}
+	require.Equal(t, 1, removals)
+	requireEarliest(t, s, 35_123)
+}
+
+func TestEarliestStoredSlotKeepsAScanThatOverlapsAFailedRemovalInAnotherBucket(t *testing.T) {
+	mem := afero.NewMemMapFs()
+	first, other := common.Hash{1}, common.Hash{2}
+	setup := newBatchHarness(t, mem).storage
+	writeLoose(t, setup, first, 35_123)
+	require.NoError(t, setup.WriteColumnSidecarsBatch(t.Context(), other, batchTestSidecars(45_500, 0, 1)))
+	fs := &openHookFs{Fs: newRenameFailingFs(mem, syscall.EIO)}
+	s := newBatchHarness(t, fs).storage
+	scans := 0
+	fs.setOnOpen(func(name string) {
+		if name == "3/"+first.String()+"_0" {
+			scans++
+			require.Error(t, s.RemoveColumnSidecars(t.Context(), 45_500, other, 0))
+		}
+	})
+
+	for range earliestRescanCalls {
+		requireEarliest(t, s, 35_123)
+	}
+	require.Equal(t, 1, scans)
+	requireEarliest(t, s, 35_123)
+	require.Equal(t, 2, scans)
 }

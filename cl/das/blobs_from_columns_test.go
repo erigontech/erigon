@@ -1541,6 +1541,16 @@ func TestBlobsFromColumnsAnswersAPrunedSlotWithColumnsNotKeptEvenWhenCached(t *t
 	require.ErrorIs(t, err, ErrColumnsNotKept)
 }
 
+func TestBlobsFromColumnsRefusesAPrunedSlotAfterTheCutoffMovesBack(t *testing.T) {
+	s := startSharedBuilds(t, 2, 2)
+	require.NoError(t, s.d.PruneBelow(recoveryTestSlot+1))
+	require.NoError(t, s.d.PruneBelow(recoveryTestSlot))
+
+	_, _, err := s.blobsFromColumns(nil, true)
+
+	require.ErrorIs(t, err, ErrColumnsNotKept)
+}
+
 func TestBlobsFromColumnsCachesTwoBlocksOfOneSlotSeparately(t *testing.T) {
 	s := startSharedBuilds(t, 2, 2)
 	other := s.storeBlock(t, common.Hash{1})

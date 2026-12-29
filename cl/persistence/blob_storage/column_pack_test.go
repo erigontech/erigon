@@ -817,6 +817,26 @@ func TestEarliestStoredSlotSkipsAPackItCannotServe(t *testing.T) {
 		require.Empty(t, saved)
 	})
 
+	t.Run("a corrupt pack the scan skips for a loose column drops the cached columns", func(t *testing.T) {
+		mem := afero.NewMemMapFs()
+		storage := newBatchHarness(t, mem).storage
+		require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), badRoot, batchTestSidecars(badSlot, 1, 2)))
+		writeLoose(t, storage, badRoot, badSlot)
+		saved, err := storage.GetSavedColumnIndex(t.Context(), badSlot, badRoot)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{0, 1, 2}, saved)
+		flipPackMagic(t, mem, badSlot, badRoot)
+
+		requireEarliest(t, storage, badSlot)
+
+		exists, err := storage.ColumnSidecarExists(t.Context(), badSlot, badRoot, 1)
+		require.NoError(t, err)
+		require.False(t, exists)
+		saved, err = storage.GetSavedColumnIndex(t.Context(), badSlot, badRoot)
+		require.NoError(t, err)
+		require.Equal(t, []uint64{0}, saved)
+	})
+
 	t.Run("a pack under a name that is not its root's is not counted", func(t *testing.T) {
 		mem := afero.NewMemMapFs()
 		writePack(t, mem, badSlot, badRoot)

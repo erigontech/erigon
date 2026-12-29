@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"slices"
 	"sync"
@@ -293,7 +294,7 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		}
 		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
-	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
+	// The SSZ schema has no BlockRoot, and Slot only from Gloas on, so set both from the parameters.
 	data.BlockRoot = blockRoot
 	data.Slot = slot
 	return data, nil
@@ -354,12 +355,13 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 	lock := s.forRoot(blockRoot)
 	lock.Lock()
 	defer lock.Unlock()
+	// Any slot of the bucket names the same files, so the stored slot may differ from slot.
+	bucketStart := slot / subdivisionSlot * subdivisionSlot
+	bucketEnd := bucketStart + subdivisionSlot - 1
 	deleted := false
 	defer func() {
 		if deleted {
-			// Any slot of the bucket names the same files, so the stored slot may differ from slot.
-			start := slot / subdivisionSlot * subdivisionSlot
-			s.earliest.removed(start, start+subdivisionSlot-1)
+			s.earliest.removed(bucketStart, bucketEnd)
 		}
 	}()
 	key := s.columnKey(slot, blockRoot)
@@ -375,6 +377,8 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 			// A file that failed to go may still be there; let the files answer for this
 			// root again.
 			s.bitmaps.forget(blockRoot)
+			// A loose file that went also uncovers its frame when the pack rewrite fails.
+			s.earliest.removalFailed(bucketStart, bucketEnd)
 		}
 	}()
 	for _, index := range columnIndices {
@@ -483,7 +487,7 @@ func (s *dataColumnStorageImpl) PruneBelow(slot uint64) error {
 	err := s.pruneBetween(0, slot)
 	floor := s.pruneFloor.Load() / subdivisionSlot
 	if err != nil {
-		s.earliest.removalFailed()
+		s.earliest.removalFailed(0, math.MaxUint64)
 	} else if floor > 0 {
 		s.earliest.removed(0, floor*subdivisionSlot-1)
 	}

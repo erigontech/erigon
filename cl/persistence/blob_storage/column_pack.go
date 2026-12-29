@@ -280,7 +280,8 @@ func (s *dataColumnStorageImpl) openPack(slot uint64, root common.Hash) (*pack, 
 }
 
 // EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
-// The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan.
+// The answer is cached: writes lower it in place, removals and prunes that may have touched it force a rescan,
+// and an answer kept after a failed removal or prune is served for a bounded number of calls.
 func (s *dataColumnStorageImpl) EarliestStoredSlot() (slot uint64, found bool, err error) {
 	c := &s.earliest
 	if slot, found, ok, err := c.cached(); ok {
@@ -312,9 +313,11 @@ type earliestCache struct {
 	scanMin uint64
 	// scanRemoved holds the slot ranges that removals touched while scanning: the scan may have read a column that is gone.
 	scanRemoved []slotRange
-	// scanIncomplete marks a scan that could not read some entry, so a later column it found may not be the earliest.
+	// scanIncomplete marks a scan that could not read some entry or overlapped a failed removal, so its answer may
+	// miss an earlier column.
 	scanIncomplete bool
-	// provisional marks a cached answer from an incomplete scan; it is served for rescansLeft more calls.
+	// provisional marks a cached answer from an incomplete scan or kept after a failed removal; it is served for
+	// rescansLeft more calls.
 	provisional bool
 	rescansLeft int
 
@@ -392,12 +395,14 @@ func (c *earliestCache) removed(lo, hi uint64) {
 }
 
 // removalFailed keeps the cached answer, but only for the rescan period, because a removal that failed may have
-// left the column it names on disk or removed part of what it scanned.
-func (c *earliestCache) removalFailed() {
+// left the column it names on disk or removed part of what it scanned. A running scan does not cache an answer in
+// [lo, hi], the slots the removal may have touched.
+func (c *earliestCache) removalFailed(lo, hi uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.scanning {
-		c.scanRemoved = append(c.scanRemoved, slotRange{0, math.MaxUint64})
+		c.scanRemoved = append(c.scanRemoved, slotRange{lo, hi})
+		c.scanIncomplete = true
 	}
 	if c.valid && !c.provisional {
 		c.provisional, c.rescansLeft = true, earliestRescanCalls-1
@@ -405,9 +410,9 @@ func (c *earliestCache) removalFailed() {
 }
 
 // lowestColumnSlot returns the lowest slot of a column the bucket can serve. A root's loose files and its
-// pack share one slot, so one file per root is peeked. A file that cannot be opened or read is skipped, which
-// marks the scan incomplete, and its error is returned only when no other column is found; one that cannot be
-// decoded holds nothing.
+// pack share one slot, so the scan of a root ends at its first readable column. A file that cannot be opened
+// or read is skipped, which marks the scan incomplete, and its error is returned only when no other column is
+// found; one that cannot be decoded holds nothing.
 func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, found bool, err error) {
 	lowest := uint64(math.MaxUint64)
 	var firstErr error
@@ -439,12 +444,10 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 	}
 	peeked := map[string]struct{}{}
-	loose := map[string]struct{}{}
 	err = s.eachEntry(bucket, func(f os.FileInfo) {
 		if !isStoredSidecar(f) {
 			return
 		}
-		loose[f.Name()] = struct{}{}
 		root, _, _ := strings.Cut(f.Name(), "_")
 		if _, done := peeked[root]; done {
 			return
@@ -468,6 +471,11 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		if !ok {
 			return
 		}
+		if _, done := peeked[root.String()]; done {
+			// The pack may be corrupt and is not opened here, so the next lookup must check it.
+			s.bitmaps.forget(root)
+			return
+		}
 		pk, err := s.openPackFile(packs + "/" + f.Name())
 		if errors.Is(err, errCorruptPack) {
 			s.bitmaps.forget(root)
@@ -482,8 +490,15 @@ func (s *dataColumnStorageImpl) lowestColumnSlot(bucket string) (slot uint64, fo
 		}
 		defer pk.Close()
 		for idx, fr := range pk.frames {
+			if fr.n == 0 {
+				continue
+			}
 			// A loose file of the same column is read instead of its frame.
-			if _, shadowed := loose[root.String()+"_"+strconv.Itoa(idx)]; shadowed || fr.n == 0 {
+			shadowed, err := s.exists(bucketNum*subdivisionSlot, root, uint64(idx))
+			if err != nil {
+				noteOpenErr(err)
+			}
+			if shadowed || err != nil {
 				continue
 			}
 			if peek(io.NewSectionReader(pk, int64(fr.off), int64(fr.n))) {
