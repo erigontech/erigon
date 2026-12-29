@@ -18,7 +18,6 @@ package snapshotauth
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
 	"fmt"
 	"strings"
@@ -26,6 +25,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/crypto"
 )
 
 // chainKeys is a small helper bundle for tests that build root → mid → leaf chains.
@@ -44,7 +45,7 @@ func newChainKeys(t *testing.T) chainKeys {
 
 func compressed(t *testing.T, k *ecdsa.PrivateKey) []byte {
 	t.Helper()
-	return elliptic.MarshalCompressed(k.PublicKey.Curve, k.PublicKey.X, k.PublicKey.Y)
+	return crypto.CompressPubkey(&k.PublicKey)
 }
 
 func TestVerify_RootDelegationSucceeds(t *testing.T) {

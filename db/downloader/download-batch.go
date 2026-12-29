@@ -110,8 +110,8 @@ func (me *downloadBatch) addAllItems(ctx context.Context, items []preverifiedSna
 			return err
 		}
 		if established && haveCompletePayload(me.d.snapDir(), it.Name, it.InfoHash) {
-			if err := me.d.dropIfPrivate(it.Name); err != nil {
-				return err
+			if dropErr := me.d.dropIfPrivate(it.Name); dropErr != nil {
+				return dropErr
 			}
 			continue
 		}

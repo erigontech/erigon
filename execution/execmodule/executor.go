@@ -182,18 +182,20 @@ func (pe *PipelineExecutor) UnwindForValidation(sd *execctx.SharedDomains, tx kv
 
 // RunPrune executes pruning on the main pipeline and returns the last txnum state files may now hold.
 func (pe *PipelineExecutor) RunPrune(ctx context.Context, tx kv.RwTx, initialCycle bool, timeout time.Duration) (uint64, error) {
-	retireToBlock, err := pe.pruneStages(ctx, tx, initialCycle, timeout)
+	retireToBlock, err := pe.pruneStages(ctx, pe.sync, tx, initialCycle, timeout)
 	if err != nil {
 		return 0, err
 	}
 	return execfinality.CollateToTxNum(ctx, tx, pe.blockReader.TxnumReader(), retireToBlock)
 }
 
-func (pe *PipelineExecutor) pruneStages(ctx context.Context, tx kv.RwTx, initialCycle bool, timeout time.Duration) (retireToBlock uint64, err error) {
-	if retireToBlock, err = execfinality.Resolve(tx, pe.sync.Cfg().MaxReorgDepth, initialCycle); err != nil {
+// pruneStages prunes through sync, which the startup path supplies as a
+// prune-only copy of pe.sync so that pruning runs alongside execution.
+func (pe *PipelineExecutor) pruneStages(ctx context.Context, sync *stagedsync.Sync, tx kv.RwTx, initialCycle bool, timeout time.Duration) (retireToBlock uint64, err error) {
+	if retireToBlock, err = execfinality.Resolve(tx, sync.Cfg().MaxReorgDepth, initialCycle); err != nil {
 		return 0, err
 	}
-	return retireToBlock, pe.sync.RunPrune(ctx, tx, initialCycle, retireToBlock, timeout)
+	return retireToBlock, sync.RunPrune(ctx, tx, initialCycle, retireToBlock, timeout)
 }
 
 // CommitCycleFn commits the cycle. If another cycle will run after ShouldBreak,
@@ -531,10 +533,9 @@ func (pe *PipelineExecutor) ProcessFrozenBlocks(ctx context.Context, hook *stage
 	}
 
 	const initialCycle = true
-	pruner := *pe
-	pruner.sync = pe.sync.PruneCopy()
+	pruneSync := pe.sync.PruneCopy()
 	prune := func(ctx context.Context, tx kv.RwTx) error {
-		_, err := pruner.pruneStages(ctx, tx, initialCycle, 0)
+		_, err := pe.pruneStages(ctx, pruneSync, tx, initialCycle, 0)
 		return err
 	}
 	// From the second batch on, a batch executes over roTx while writer prunes, then flushes the batch's writes into

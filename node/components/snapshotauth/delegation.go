@@ -41,7 +41,6 @@ package snapshotauth
 
 import (
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -284,10 +283,10 @@ func canonicalEncoder() (cbor.EncMode, error) {
 // compressedPubKey returns the 33-byte compressed encoding of an
 // ecdsa.PublicKey on the secp256k1 curve.
 func compressedPubKey(pub *ecdsa.PublicKey) ([]byte, error) {
-	if pub == nil || pub.X == nil || pub.Y == nil {
+	if pub == nil || crypto.FromECDSAPub(pub) == nil {
 		return nil, errors.New("nil public key")
 	}
-	return elliptic.MarshalCompressed(pub.Curve, pub.X, pub.Y), nil
+	return crypto.CompressPubkey(pub), nil
 }
 
 // canonicalCapabilities returns a sorted, de-duplicated copy of caps.

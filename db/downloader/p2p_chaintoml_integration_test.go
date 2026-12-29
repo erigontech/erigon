@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/p2p/enode"
 	"github.com/erigontech/erigon/p2p/enr"
 )
@@ -18,7 +19,7 @@ import (
 // bumps and DecodeRLP round-trip through this test.
 func newTestLocalNode(t *testing.T) *enode.LocalNode {
 	t.Helper()
-	db, err := enode.OpenDB("")
+	db, err := enode.OpenDBEx(t.Context(), "", t.TempDir(), log.New())
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
 	key, err := crypto.GenerateKey()

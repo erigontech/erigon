@@ -58,7 +58,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "genkey:", err)
 		os.Exit(1)
 	}
-	db, err := enode.OpenDB("")
+	db, err := enode.OpenDBEx(context.Background(), "", "", stdlog.Root())
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "opendb:", err)
 		os.Exit(1)

@@ -2126,7 +2126,7 @@ func (d *Downloader) testStartSingleDownloadNoWait(
 // incomplete: after that the local files are what this node built or restored, and nothing may
 // remove them.
 func (d *Downloader) invalidateData(name snapshotName, preverifiedInfoHash metainfo.Hash) (err error) {
-	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(string(name))); err != nil {
+	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(string(name))); err != nil {
 		return err
 	}
 	established, err := d.nodeEstablished(string(name))
@@ -2344,7 +2344,7 @@ func (d *Downloader) prepareLocalDataForDownload(
 	// A path that is not a regular file is refused before anything decides what
 	// to do with the bytes behind it: keeping, seeding and invalidating all act
 	// on the link's target.
-	if err = checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
+	if err := checkSnapshotFilePath(d.snapDir(), d.filePathForName(name)); err != nil {
 		return localMetainfo, false, err
 	}
 	// An unreadable metainfo is logged and then treated as missing: it says nothing about the data.

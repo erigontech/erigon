@@ -19,7 +19,6 @@ package eth
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/elliptic"
 	"encoding/base64"
 	"fmt"
 	"strings"
@@ -41,7 +40,7 @@ func mustKey(t *testing.T) *ecdsa.PrivateKey {
 }
 
 func compressedPub(k *ecdsa.PrivateKey) []byte {
-	return elliptic.MarshalCompressed(k.PublicKey.Curve, k.PublicKey.X, k.PublicKey.Y)
+	return crypto.CompressPubkey(&k.PublicKey)
 }
 
 // frozenLog is the log of the identity a bare key amounts to — what

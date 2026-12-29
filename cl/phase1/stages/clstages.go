@@ -117,8 +117,8 @@ type Cfg struct {
 
 // SetBlockSnapshotTipFn wires the canonical block-tip provider for the
 // history-download stage. Pass nil to fall back to the EL's FrozenBlocks.
-func (c *Cfg) SetBlockSnapshotTipFn(fn func() uint64) {
-	c.blockSnapshotTipFn = fn
+func (cfg *Cfg) SetBlockSnapshotTipFn(fn func() uint64) {
+	cfg.blockSnapshotTipFn = fn
 }
 
 type pendingBlockWrite struct {
@@ -208,11 +208,11 @@ func ClStagesCfg(
 // persistent block collector's MDBX env. It must complete synchronously, because
 // a restart opens the next env as soon as the previous goroutine returns.
 // Idempotent.
-func (c *Cfg) Close() error {
-	if c == nil || c.blockCollector == nil {
+func (cfg *Cfg) Close() error {
+	if cfg == nil || cfg.blockCollector == nil {
 		return nil
 	}
-	return c.blockCollector.Close()
+	return cfg.blockCollector.Close()
 }
 
 type StageName = string

@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/rawdb"
@@ -446,16 +447,15 @@ func TestDumpBlocks_RejectsABodyWhoseUnsafeTxNumDoesNotAdvance(t *testing.T) {
 		for _, bn := range []uint64{2, 3} {
 			h, err := rawdb.ReadCanonicalHash(tx, bn)
 			require.NoError(t, err)
-			rlpBody := rawdb.ReadStorageBodyRLP(tx, h, bn)
-			require.NotEmpty(t, rlpBody)
-			var body types.BodyForStorage
-			require.NoError(t, rlp.DecodeBytes(rlpBody, &body))
+			body, err := rawdb.ReadBodyForStorageByKey(tx, dbutils.BlockBodyKey(bn, h))
+			require.NoError(t, err)
+			require.NotNil(t, body)
 			if bn == 2 {
-				prev = body
+				prev = *body
 				continue
 			}
 			body.BaseUnsafeTxNum = prev.BaseUnsafeTxNum
-			require.NoError(t, rawdb.WriteBodyForStorage(tx, h, bn, &body))
+			require.NoError(t, rawdb.WriteBodyForStorage(tx, h, bn, body))
 		}
 		return nil
 	}))

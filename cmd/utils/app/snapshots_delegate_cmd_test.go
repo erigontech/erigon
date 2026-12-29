@@ -18,7 +18,6 @@ package app
 
 import (
 	"context"
-	"crypto/elliptic"
 	"encoding/hex"
 	"os"
 	"path/filepath"
@@ -92,11 +91,11 @@ func TestDoSnapshotDelegate_RootSignAndDecode(t *testing.T) {
 
 	// Audience pubkey in the delegation must match the compressed
 	// form of the target ENR's pubkey.
-	wantAudience := elliptic.MarshalCompressed(targetKey.PublicKey.Curve, targetKey.PublicKey.X, targetKey.PublicKey.Y)
+	wantAudience := crypto.CompressPubkey(&targetKey.PublicKey)
 	require.Equal(t, wantAudience, d.Audience)
 
 	// Issuer matches operator pubkey.
-	wantIssuer := elliptic.MarshalCompressed(signerKey.PublicKey.Curve, signerKey.PublicKey.X, signerKey.PublicKey.Y)
+	wantIssuer := crypto.CompressPubkey(&signerKey.PublicKey)
 	require.Equal(t, wantIssuer, d.Issuer)
 
 	require.Equal(t, []string{"snapshot:advertise", "snapshot:serve"}, d.Capabilities)
