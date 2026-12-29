@@ -45,7 +45,7 @@ func TestMergeInBackgroundMatchesSerial(t *testing.T) {
 }
 
 func TestMergeInBackgroundEmptyAndSingleProvider(t *testing.T) {
-	empty := NewCollector(t.Name()+"-empty", t.TempDir(), NewSortableBuffer(1), log.New()).MergeInBackground(true)
+	empty := NewCollector(t.Name()+"-empty", t.TempDir(), NewSortableBuffer(4*1024), log.New()).MergeInBackground(true)
 	defer empty.Close()
 	var emptyRows []mergeTestEntry
 	require.NoError(t, empty.Load(nil, "", func(k, v []byte, _ CurrentTableReader, _ LoadNextFunc) error {
@@ -54,7 +54,7 @@ func TestMergeInBackgroundEmptyAndSingleProvider(t *testing.T) {
 	}, TransformArgs{}))
 	require.Empty(t, emptyRows)
 
-	single := NewCollector(t.Name()+"-single", t.TempDir(), NewSortableBuffer(1), log.New()).MergeInBackground(true)
+	single := NewCollector(t.Name()+"-single", t.TempDir(), NewSortableBuffer(4*1024), log.New()).MergeInBackground(true)
 	defer single.Close()
 	require.NoError(t, single.Collect([]byte{2}, []byte{20}))
 	require.NoError(t, single.Collect([]byte{1}, []byte{10}))
@@ -67,7 +67,7 @@ func TestMergeInBackgroundEmptyAndSingleProvider(t *testing.T) {
 }
 
 func TestMergeInBackgroundLoadError(t *testing.T) {
-	collector := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1), log.New()).MergeInBackground(true)
+	collector := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(4*1024), log.New()).MergeInBackground(true)
 	defer collector.Close()
 	for i := range 5000 {
 		require.NoError(t, collector.Collect([]byte{byte(i >> 8), byte(i)}, []byte{byte(i)}))
@@ -82,7 +82,7 @@ func TestMergeInBackgroundLoadError(t *testing.T) {
 }
 
 func TestMergeInBackgroundCancellation(t *testing.T) {
-	collector := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1), log.New()).MergeInBackground(true)
+	collector := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(4*1024), log.New()).MergeInBackground(true)
 	defer collector.Close()
 	for i := range 12000 {
 		require.NoError(t, collector.Collect([]byte{byte(i >> 8), byte(i)}, []byte{byte(i)}))
@@ -115,7 +115,7 @@ func makeMergeTestEntries(count int) []mergeTestEntry {
 
 func runMergeLoad(t *testing.T, rows []mergeTestEntry, background bool) []mergeTestEntry {
 	t.Helper()
-	onDisk := NewCollector(t.Name()+"-disk", t.TempDir(), NewSortableBuffer(1), log.New())
+	onDisk := NewCollector(t.Name()+"-disk", t.TempDir(), NewSortableBuffer(4*1024), log.New())
 	inRAM := NewCollector(t.Name()+"-ram", t.TempDir(), NewSortableBuffer(BufferOptimalSize), log.New())
 	defer onDisk.Close()
 	defer inRAM.Close()

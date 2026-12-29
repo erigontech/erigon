@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"math/rand"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -168,7 +167,7 @@ func TestParallelStreamRootBoundsSkewedResidentBytes(t *testing.T) {
 	}
 	want, err := serial.RootHash()
 	require.NoError(t, err)
-	parallel, err := newParallelStreamRoot(streamRootHash(HashKeccak), 4, 2*parallelStreamRootBatchResidentBytes)
+	parallel, err := newParallelStreamRoot(streamRootHash(HashKeccak), 4, 2)
 	require.NoError(t, err)
 	for _, entry := range entries {
 		require.NoError(t, parallel.AddContext(t.Context(), entry.Key, entry.Value))
@@ -181,14 +180,14 @@ func TestParallelStreamRootBoundsSkewedResidentBytes(t *testing.T) {
 func TestParallelStreamRootProducerStopsAtQueueBudget(t *testing.T) {
 	const entryBytes = StorageKeyLength + ValueLength
 	sum, _, release := parallelStreamRootGatedHash(t, streamRootHash(HashKeccak))
-	parallel, err := newParallelStreamRoot(sum, 4, 2*parallelStreamRootBatchResidentBytes)
+	parallel, err := newParallelStreamRoot(sum, 4, 2)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	accepted := 0
 	var addErr error
 	for _, entry := range parallelStreamRootSkewedEntries(4 * parallelStreamRootBatchBytes / entryBytes) {
-		if len(parallel.queueTokens) == 0 {
+		if len(parallel.queued) == cap(parallel.queued) {
 			cancel()
 		}
 		if addErr = parallel.AddContext(ctx, entry.Key, entry.Value); addErr != nil {
@@ -307,6 +306,8 @@ func TestParallelRejectsCrossShardPrefix(t *testing.T) {
 	require.ErrorContains(t, serial.Add([]byte{0x12, 0x80}, value), "not prefix-free")
 	require.NoError(t, parallel.AddContext(t.Context(), []byte{0x12}, value))
 	require.ErrorContains(t, parallel.AddContext(t.Context(), []byte{0x12, 0x80}, value), "not prefix-free")
+	_, err = parallel.RootHash()
+	require.ErrorContains(t, err, "not prefix-free")
 }
 
 func TestParallelRejectsEqualKeys(t *testing.T) {
@@ -315,6 +316,8 @@ func TestParallelRejectsEqualKeys(t *testing.T) {
 	value := streamRootValue(1)
 	require.NoError(t, parallel.AddContext(t.Context(), []byte{0x12}, value))
 	require.ErrorContains(t, parallel.AddContext(t.Context(), []byte{0x12}, value), "not strictly ascending")
+	_, err = parallel.RootHash()
+	require.ErrorContains(t, err, "not strictly ascending")
 }
 
 func TestParallelBufferReuse(t *testing.T) {
@@ -338,29 +341,18 @@ func TestParallelBufferReuse(t *testing.T) {
 }
 
 func TestParallelStreamRootWorkerErrorReachesProducer(t *testing.T) {
-	builder, err := NewParallelStreamRoot(streamRootHash(HashKeccak), 1)
-	if err != nil {
-		t.Fatal(err)
-	}
+	builder, err := newParallelStreamRoot(streamRootHash(HashKeccak), 1, 1)
+	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	key := []byte{0, 0}
 	value := streamRootValue(1)
-	if err := builder.AddContext(ctx, key, value); err != nil {
-		t.Fatal(err)
-	}
-	builder.hasShard = false
-	if err := builder.AddContext(ctx, key, value); err != nil {
-		t.Fatal(err)
-	}
-	for shard := 1; shard < 10; shard++ {
-		err = builder.AddContext(ctx, []byte{0, byte(shard << 4)}, value)
-		if err != nil {
-			break
-		}
-	}
+	require.NoError(t, builder.AddContext(ctx, key, value))
+	builder.prevKey = nil
+	require.NoError(t, builder.AddContext(ctx, key, value))
+	require.NoError(t, builder.AddContext(ctx, []byte{0, 0x10}, value))
+	err = builder.AddContext(ctx, []byte{0, 0x20}, value)
 	_, rootErr := builder.RootHash()
-	if err == nil || !strings.Contains(err.Error(), "strictly ascending") {
-		t.Fatalf("worker ordering error must reach producer; AddContext=%v, RootHash=%v", err, rootErr)
-	}
+	require.ErrorContains(t, err, "strictly ascending")
+	require.ErrorIs(t, rootErr, err)
 }
