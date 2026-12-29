@@ -3,6 +3,7 @@ package state
 import (
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/elastic/go-freelru"
 
@@ -41,6 +42,7 @@ var (
 	iiGetFromFileCacheLimit   = uint32(dbg.EnvInt("II_LRU", 4096))
 	iiGetFromFileCacheTrace   = dbg.EnvBool("II_LRU_TRACE", false)
 	iiGetFromFileCacheEnabled = dbg.EnvBool("II_LRU_ENABLED", true)
+	iiPrefetchAfter           = dbg.EnvDuration("II_PREFETCH_AFTER", 20*time.Microsecond)
 )
 
 type IISeekInFilesCache struct {
