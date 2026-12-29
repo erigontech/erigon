@@ -17,6 +17,7 @@
 package forkchoice
 
 import (
+	"fmt"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -27,11 +28,14 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/beacon/beaconevents"
+	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	state2 "github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
+	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -183,9 +187,7 @@ func TestOnExecutionPayloadReleasesLocksAfterBuilderSignaturePanic(t *testing.T)
 			cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 			store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
 			store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, currentState: currentState}
-			original := blsVerify
-			blsVerify = func([]byte, []byte, []byte) (bool, error) { panic("builder signature verification") }
-			t.Cleanup(func() { blsVerify = original })
+			setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) { panic("builder signature verification") })
 
 			var recovered any
 			func() {
@@ -623,18 +625,25 @@ func newEnvelopeApplicationTestStore(
 	gasLimits, err := lru.New[common.Hash, uint64](1)
 	require.NoError(t, err)
 	store.executionPayloadGasLimit = gasLimits
+	store.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
 	return store, graph
+}
+
+func setBLSVerify(t testing.TB, verify func(signature, message, publicKey []byte) (bool, error)) {
+	t.Helper()
+	original := blsVerify
+	t.Cleanup(func() { blsVerify = original })
+	blsVerify = verify
 }
 
 func stubBLSVerify(t testing.TB) *int {
 	t.Helper()
 	calls := new(int)
-	original := blsVerify
-	blsVerify = func([]byte, []byte, []byte) (bool, error) {
+	setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
 		(*calls)++
 		return true, nil
-	}
-	t.Cleanup(func() { blsVerify = original })
+	})
 	return calls
 }
 
@@ -657,4 +666,353 @@ func configureSelfBuildEnvelope(
 	envelope.Message.BuilderIndex = clparams.BuilderIndexSelfBuild
 	rebindAdmissionBlockRoot(t, blockState, block, envelope)
 	signAdmissionEnvelopeWithKey(t, cfg, blockState, envelope, signingKey)
+}
+
+func TestParkedEnvelopeIsReplacedOnlyByASignedCopy(t *testing.T) {
+	for _, selfBuild := range []bool{false, true} {
+		for _, signedFirst := range []bool{false, true} {
+			t.Run(fmt.Sprintf("selfBuild=%t signedFirst=%t", selfBuild, signedFirst), func(t *testing.T) {
+				cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+				cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+				cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+				cfg.GloasForkEpoch = 1
+				if selfBuild {
+					configureSelfBuildEnvelope(t, cfg, blockState, block, signed, admissionSigningKey)
+				}
+				forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+				signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, "forged-envelope-key-0123456789abcdef")
+
+				store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+				pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+				require.NoError(t, err)
+				store.pendingEnvelopes = pending
+				store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, returnNilState: true}
+
+				head, err := blockState.Copy()
+				require.NoError(t, err)
+				other, err := bls.NewPrivateKeyFromIKM([]byte(otherSigningKey))
+				require.NoError(t, err)
+				require.NoError(t, head.AddValidator(solid.NewValidatorFromParameters(common.Bytes48(bls.CompressPublicKey(other.PublicKey())), common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch), cfg.MaxEffectiveBalance))
+				head.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{ProposerIndex: 1})
+				fuluVersion := utils.Uint32ToBytes4(uint32(cfg.FuluForkVersion))
+				head.SetFork(&cltypes.Fork{PreviousVersion: fuluVersion, CurrentVersion: fuluVersion})
+				store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{0xff}))
+
+				copies := []*cltypes.SignedExecutionPayloadEnvelope{forged, signed}
+				if signedFirst {
+					copies = []*cltypes.SignedExecutionPayloadEnvelope{signed, forged}
+				}
+				for _, envelope := range copies {
+					require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeStateUnavailable)
+				}
+
+				parked, ok := pending.Peek(signed.Message.BeaconBlockRoot)
+				require.True(t, ok)
+				require.Equal(t, signed.Signature, parked.Signature, "a forged copy replaced the signed one")
+			})
+		}
+	}
+}
+
+type vanishingBlockForkGraph struct {
+	*replayingEnvelopeForkGraph
+}
+
+func (g *vanishingBlockForkGraph) GetBlock(root common.Hash) (*cltypes.SignedBeaconBlock, bool) {
+	block, ok := g.replayingEnvelopeForkGraph.GetBlock(root)
+	g.block = nil
+	return block, ok
+}
+
+func TestSignedEnvelopeStaysParkedWhenBlockOrStateVanishes(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		blockVanishes bool
+		emptySlot     bool
+		wantErr       string
+	}{
+		{name: "state, forged copy", wantErr: "block state disappeared during commitment validation"},
+		{name: "state, empty slot", emptySlot: true, wantErr: "block state disappeared during commitment validation"},
+		{name: "block, forged copy", blockVanishes: true, wantErr: "failed to refresh block after commitment validation"},
+		{name: "block, empty slot", blockVanishes: true, emptySlot: true, wantErr: "failed to refresh block after commitment validation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+			forged := &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+			signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
+			store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+			graph := &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, currentStateOnce: true, returnNilState: true}
+			store.forkGraph = graph
+			if tc.blockVanishes {
+				store.forkGraph = &vanishingBlockForkGraph{graph}
+			}
+			store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, false)
+			pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+			require.NoError(t, err)
+			store.pendingEnvelopes = pending
+			root := signed.Message.BeaconBlockRoot
+			incoming := signed
+			if !tc.emptySlot {
+				pending.Add(root, signed)
+				incoming = forged
+			}
+
+			_, err = store.applyEnvelope(t.Context(), incoming, false, true, false, queueMissingEnvelope, time.Now())
+
+			require.ErrorContains(t, err, tc.wantErr)
+			parked, ok := pending.Peek(root)
+			require.True(t, ok)
+			require.Same(t, signed, parked)
+		})
+	}
+}
+
+func newParkingTestStore(t *testing.T) (store *ForkChoiceStore, signed, forged *cltypes.SignedExecutionPayloadEnvelope) {
+	t.Helper()
+	cfg, blockState, block, signed := validAdmissionCancellationFixture(t)
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
+	cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
+	forged = &cltypes.SignedExecutionPayloadEnvelope{Message: signed.Message}
+	signAdmissionEnvelopeWithKey(t, cfg, blockState, forged, otherSigningKey)
+	store, baseGraph := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
+	store.forkGraph = &replayingEnvelopeForkGraph{persistingEnvelopeForkGraph: baseGraph, returnNilState: true}
+	store.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(blockState, common.Hash{0xff}))
+	pending, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	require.NoError(t, err)
+	store.pendingEnvelopes = pending
+	return store, signed, forged
+}
+
+func TestConcurrentForgedEnvelopeDoesNotDisplaceSignedCopy(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	setBLSVerify(t, func(signature, _, _ []byte) (bool, error) { return common.Bytes96(signature) == signed.Signature, nil })
+	root := signed.Message.BeaconBlockRoot
+	for _, tc := range []struct {
+		name         string
+		forgedParked bool
+		compete      func()
+	}{
+		{name: "forged copy is parked", compete: func() { store.QueuePendingExecutionPayloadEnvelope(forged, time.Now()) }},
+		{name: "forged copy is rejected", forgedParked: true, compete: func() {
+			store.settlePendingEnvelopeError(root, forged, false, ErrInvalidExecutionPayloadEnvelope)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for range 20_000 {
+				store.pendingEnvelopes.Remove(root)
+				if tc.forgedParked {
+					store.pendingEnvelopes.Add(root, forged)
+				}
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() { <-start; tc.compete() })
+				wg.Go(func() { <-start; store.QueuePendingExecutionPayloadEnvelope(signed, time.Now()) })
+				close(start)
+				wg.Wait()
+				parked, _ := store.pendingEnvelopes.Peek(root)
+				require.Same(t, signed, parked)
+			}
+		})
+	}
+}
+
+func TestParkingEnvelopeUsesTheSlotAfterTheSignatureCheck(t *testing.T) {
+	for source, park := range map[string]func(*testing.T, *ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+		"gossip": func(_ *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			store.QueuePendingExecutionPayloadEnvelope(envelope, time.Now())
+		},
+		"import": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			require.ErrorIs(t, store.OnExecutionPayload(t.Context(), envelope, false, true), ErrExecutionPayloadEnvelopeStateUnavailable)
+		},
+	} {
+		for _, tc := range []struct {
+			name     string
+			settled  bool
+			verified bool
+			parked   bool
+		}{
+			{name: "verified copy replaces the parked one", verified: true, parked: true},
+			{name: "parked one is settled, verified copy", settled: true, verified: true, parked: true},
+			{name: "parked one is settled, copy that the head cannot verify", settled: true, parked: true},
+			{name: "copy that the head cannot verify"},
+		} {
+			t.Run(source+"/"+tc.name, func(t *testing.T) {
+				store, late, early := newParkingTestStore(t)
+				store.emitters = beaconevents.NewEventEmitter()
+				root := late.Message.BeaconBlockRoot
+				store.pendingEnvelopes.Add(root, early)
+				setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
+					if tc.settled {
+						store.settlePendingEnvelopeError(root, early, false, ErrInvalidExecutionPayloadEnvelope)
+					}
+					return tc.verified, nil
+				})
+
+				park(t, store, late)
+
+				want := early
+				if tc.parked {
+					want = late
+				}
+				parked, _ := store.pendingEnvelopes.Peek(root)
+				require.Same(t, want, parked)
+				woken := false
+				select {
+				case <-store.emitters.PendingEnvelopeRetryWake():
+					woken = true
+				default:
+				}
+				require.Equal(t, tc.parked, woken, "the retry must wake for a copy that takes the slot")
+			})
+		}
+	}
+}
+
+type secondParkForkGraph struct {
+	*replayingEnvelopeForkGraph
+	parks        int
+	onSecondPark func()
+}
+
+func (g *secondParkForkGraph) IsEnvelopeRejected(root common.Hash) bool {
+	g.parks++
+	if g.parks == 2 {
+		g.onSecondPark()
+	}
+	return g.replayingEnvelopeForkGraph.IsEnvelopeRejected(root)
+}
+
+func TestImportWakesRetryWhenParkedCopyIsGoneAfterUnlock(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	stubBLSVerify(t)
+	store.emitters = beaconevents.NewEventEmitter()
+	root := signed.Message.BeaconBlockRoot
+	store.pendingEnvelopes.Add(root, forged)
+	store.forkGraph = &secondParkForkGraph{
+		replayingEnvelopeForkGraph: store.forkGraph.(*replayingEnvelopeForkGraph),
+		onSecondPark:               func() { store.pendingEnvelopes.Remove(root) },
+	}
+
+	store.mu.Lock()
+	store.queuePendingEnvelopeWhileYieldingForkChoiceLock(signed, queueMissingEnvelope, time.Now())
+	store.mu.Unlock()
+
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, signed, parked)
+	require.Len(t, store.emitters.PendingEnvelopeRetryWake(), 1)
+}
+
+func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) {
+	receivedAt := time.Unix(1_700_000_000, 0)
+	for name, park := range map[string]func(*testing.T, *ForkChoiceStore, *cltypes.SignedExecutionPayloadEnvelope){
+		"gossip": func(_ *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			store.QueuePendingExecutionPayloadEnvelope(envelope, receivedAt)
+		},
+		"import": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, true, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
+		},
+		"import without payload validation": func(t *testing.T, store *ForkChoiceStore, envelope *cltypes.SignedExecutionPayloadEnvelope) {
+			require.ErrorIs(t, store.OnExecutionPayloadAt(t.Context(), envelope, false, false, receivedAt), ErrExecutionPayloadEnvelopeStateUnavailable)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, signed, forged := newParkingTestStore(t)
+			root := signed.Message.BeaconBlockRoot
+			store.pendingEnvelopes.Add(root, forged)
+			verified := 0
+			setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
+				verified++
+				free := store.mu.TryLock()
+				if free {
+					store.mu.Unlock()
+				}
+				require.True(t, free, "the signature is checked under the fork choice lock")
+				return true, nil
+			})
+
+			park(t, store, signed)
+
+			require.Equal(t, 1, verified)
+			parked, _ := store.pendingEnvelopes.Peek(root)
+			require.Same(t, signed, parked)
+			require.Equal(t, receivedAt, store.pendingEnvelopeReceivedAt(signed, time.Time{}))
+		})
+	}
+}
+
+func TestParkedEnvelopeIsNotReplacedByCopyOfAnotherBuilder(t *testing.T) {
+	store, signed, _ := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	message := *signed.Message
+	message.BuilderIndex = 1
+	other := &cltypes.SignedExecutionPayloadEnvelope{Message: &message}
+	var head *state2.CachingBeaconState
+	require.NoError(t, store.syncedDataManager.ViewHeadState(func(current *state2.CachingBeaconState) (err error) {
+		head, err = current.Copy()
+		return err
+	}))
+	otherKey, err := bls.NewPrivateKeyFromIKM([]byte(otherSigningKey))
+	require.NoError(t, err)
+	builders := head.GetBuilders()
+	builders.Append(&cltypes.Builder{Pubkey: common.Bytes48(bls.CompressPublicKey(otherKey.PublicKey())), WithdrawableEpoch: store.beaconCfg.FarFutureEpoch})
+	head.SetBuilders(builders)
+	require.Equal(t, 2, head.GetBuilders().Len())
+	signAdmissionEnvelopeWithKey(t, store.beaconCfg, head, other, otherSigningKey)
+	require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(head, common.Hash{0xfe}))
+
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+	store.QueuePendingExecutionPayloadEnvelope(other, time.Now())
+
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, signed, parked, "a copy of another builder replaced the signed one")
+}
+
+func TestEnvelopeIsVerifiedOnlyToReplaceParkedCopy(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	verified := stubBLSVerify(t)
+
+	store.QueuePendingExecutionPayloadEnvelope(forged, time.Now())
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, forged, parked)
+	require.Zero(t, *verified, "no copy was parked")
+
+	require.NoError(t, store.forkGraph.DumpEnvelopeOnDisk(root, signed))
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+	require.Zero(t, *verified, "the envelope is already persisted")
+}
+
+func TestEnvelopeStoredDuringSignatureCheckIsNotParked(t *testing.T) {
+	store, signed, forged := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	store.pendingEnvelopes.Add(root, forged)
+	setBLSVerify(t, func([]byte, []byte, []byte) (bool, error) {
+		return true, store.forkGraph.DumpEnvelopeOnDisk(root, signed)
+	})
+
+	store.QueuePendingExecutionPayloadEnvelope(signed, time.Now())
+
+	require.True(t, store.forkGraph.HasEnvelope(root))
+	parked, _ := store.pendingEnvelopes.Peek(root)
+	require.Same(t, forged, parked)
+}
+
+func TestImportParksEnvelopeBeforeForkChoiceLockIsReleased(t *testing.T) {
+	store, signed, _ := newParkingTestStore(t)
+	root := signed.Message.BeaconBlockRoot
+	released := false
+	store.forkGraph.(*replayingEnvelopeForkGraph).hasEnvelopeValue = func(int32) bool {
+		released = store.mu.TryRLock()
+		if released {
+			store.mu.RUnlock()
+		}
+		return false
+	}
+
+	require.ErrorIs(t, store.OnExecutionPayload(t.Context(), signed, false, false), ErrExecutionPayloadEnvelopeStateUnavailable)
+
+	require.True(t, store.pendingEnvelopes.Contains(root))
+	require.False(t, released, "a block import can take the lock before the envelope is parked")
 }

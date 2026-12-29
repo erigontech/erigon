@@ -283,6 +283,9 @@ func (b *BlindedBeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BlindedBeaconBody) UnmarshalJSON(buf []byte) error {
+	if err := rejectFieldsOfOtherBodies(buf, b.Version, true); err != nil {
+		return err
+	}
 	type bodyJSON BlindedBeaconBody
 	if err := json.Unmarshal(buf, (*bodyJSON)(b)); err != nil {
 		return err

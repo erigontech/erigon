@@ -201,7 +201,7 @@ func beginRemoteTxForRPC(t *testing.T, ctx context.Context, db kv.TemporalRoDB) 
 }
 
 func TestIndexedStateReadUsesPinnedCanonicalBlock(t *testing.T) {
-	for _, endpoint := range []string{"account", "storage", "traceCall", "traceCallMany"} {
+	for _, endpoint := range []string{"account", "accountInfo", "storage", "traceCall", "traceCallMany"} {
 		for _, requested := range []string{"original", "replacement", "missing_canonical_mapping"} {
 			t.Run(endpoint+"/"+requested, func(t *testing.T) {
 				m, blocks, _ := rpcdaemontest.CreateTestExecModule(t)
@@ -218,6 +218,8 @@ func TestIndexedStateReadUsesPinnedCanonicalBlock(t *testing.T) {
 					switch endpoint {
 					case "account":
 						return api.AccountAt(ctx, hash, 0, m.Address)
+					case "accountInfo":
+						return api.AccountInfoAt(ctx, rpc.BlockNumberOrHashWithHash(hash, true), 0, m.Address)
 					case "storage":
 						return api.StorageRangeAt(ctx, hash, 0, m.Address, nil, 10)
 					}
@@ -615,7 +617,7 @@ func TestIndexedTraceRevalidatesAfterRemoteRenewal(t *testing.T) {
 }
 
 func TestIndexedStateReadFollowsRemoteRenewal(t *testing.T) {
-	for _, endpoint := range []string{"account", "storage", "traceCall", "traceCallMany"} {
+	for _, endpoint := range []string{"account", "accountInfo", "storage", "traceCall", "traceCallMany"} {
 		for _, phase := range []string{"bounds", "close", "pruning", "bounds_error"} {
 			t.Run(endpoint+"/"+phase, func(t *testing.T) {
 				apis, chainInfo := setupPruneGating(t, pruneGatingConfig{mode: prune.ArchiveMode})
@@ -625,6 +627,8 @@ func TestIndexedStateReadFollowsRemoteRenewal(t *testing.T) {
 					switch endpoint {
 					case "account":
 						return apis.debug.AccountAt(ctx, ref.hash, 0, testAddr)
+					case "accountInfo":
+						return apis.debug.AccountInfoAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr)
 					case "storage":
 						return apis.debug.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 10)
 					}
