@@ -27,9 +27,10 @@ type TorrentPeerManager struct {
 
 	// probe, inject and now default to dialing over the client's sockets, adding the peer to every
 	// torrent and the wall clock; tests replace them.
-	probe  func(ctx context.Context, addr string) bool
-	inject func(torrent.PeerInfo)
-	now    func() time.Time
+	probe   func(ctx context.Context, addr string) bool
+	inject  func(torrent.PeerInfo)
+	reoffer func(torrent.PeerInfo)
+	now     func() time.Time
 
 	// knownPeers holds the DevP2P peers with a BT endpoint, reachable or not. Only sync touches it, from Run's one
 	// goroutine, so it needs no lock.
@@ -118,6 +119,7 @@ func NewTorrentPeerManager(client *torrent.Client, nodeSourceFn func() NodeSourc
 	}
 	m.probe = m.dialable
 	m.inject = m.addPeerToAllTorrents
+	m.reoffer = m.addPeerToUnservedTorrents
 	return m
 }
 
@@ -231,14 +233,27 @@ func (m *TorrentPeerManager) sync(ctx context.Context) {
 		m.knownPeers[id] = p
 	}
 	reachablePeers := make([]torrent.PeerInfo, 0, len(m.knownPeers))
+	var toReoffer []torrent.PeerInfo
+	justDue := make(map[enode.ID]struct{}, len(due))
+	for _, id := range due {
+		justDue[id] = struct{}{}
+	}
 	for id := range m.knownPeers {
-		if p := m.knownPeers[id]; p.reachable {
-			reachablePeers = append(reachablePeers, p.addr)
+		p := m.knownPeers[id]
+		if !p.reachable {
+			continue
+		}
+		reachablePeers = append(reachablePeers, p.addr)
+		if _, added := justDue[id]; !added {
+			toReoffer = append(toReoffer, p.addr)
 		}
 	}
 	m.reachablePeers.Store(&reachablePeers) // before inject, so a torrent added meanwhile misses no peer
 	for _, pi := range toInject {
 		m.inject(pi)
+	}
+	for _, pi := range toReoffer {
+		m.reoffer(pi)
 	}
 }
 
@@ -287,6 +302,21 @@ func (m *TorrentPeerManager) dialable(ctx context.Context, addr string) bool {
 // addPeerToAllTorrents adds the given peer to all currently active torrents.
 func (m *TorrentPeerManager) addPeerToAllTorrents(pi torrent.PeerInfo) {
 	for _, t := range m.client.Torrents() {
+		t.AddPeers([]torrent.PeerInfo{pi})
+	}
+}
+
+// addPeerToUnservedTorrents adds the peer to the incomplete torrents that no
+// peer is serving: the client drops a peer after one failed dial and never
+// dials it again, and a torrent already connected needs no second dial.
+func (m *TorrentPeerManager) addPeerToUnservedTorrents(pi torrent.PeerInfo) {
+	for _, t := range m.client.Torrents() {
+		if t.Info() != nil && t.Complete().Bool() {
+			continue
+		}
+		if len(t.PeerConns()) > 0 {
+			continue
+		}
 		t.AddPeers([]torrent.PeerInfo{pi})
 	}
 }

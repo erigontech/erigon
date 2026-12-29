@@ -143,6 +143,7 @@ type fakeReachability struct {
 	reachable map[string]bool
 	probes    map[string]int
 	injected  []string
+	reoffered []string
 	now       time.Time
 }
 
@@ -157,6 +158,7 @@ func newFakeReachabilityManager(t *testing.T, source *mockNodeSource) (*TorrentP
 		return f.reachable[addr]
 	}
 	m.inject = func(pi torrent.PeerInfo) { f.injected = append(f.injected, pi.Addr.String()) }
+	m.reoffer = func(pi torrent.PeerInfo) { f.reoffered = append(f.reoffered, pi.Addr.String()) }
 	m.now = func() time.Time { return f.now }
 	return m, f
 }
@@ -182,6 +184,23 @@ func TestTorrentPeerManagerAddsOnlyReachablePeers(t *testing.T) {
 	m.sync(t.Context())
 	require.Equal(t, []string{"127.0.0.1:1002"}, f.injected, "a reachable peer is added once")
 	require.Equal(t, 1, f.probes["127.0.0.1:1002"], "a reachable peer is not checked again")
+}
+
+// The torrent client forgets a peer after one failed dial, so a torrent whose
+// dial lost a race would never see a reachable peer again. Each later sync
+// offers it once more to the torrents that are still being served by nobody.
+func TestTorrentPeerManagerOffersAReachablePeerAgainOnEachSync(t *testing.T) {
+	source := &mockNodeSource{nodes: []*enode.Node{btNode(t, 1001), btNode(t, 1002)}}
+	m, f := newFakeReachabilityManager(t, source)
+	f.reachable["127.0.0.1:1002"] = true
+
+	m.sync(t.Context())
+	require.Empty(t, f.reoffered, "a peer just added needs no second offer")
+
+	m.sync(t.Context())
+	require.Equal(t, []string{"127.0.0.1:1002"}, f.reoffered, "only the reachable peer")
+	require.Equal(t, []string{"127.0.0.1:1002"}, f.injected)
+	require.Equal(t, 1, f.probes["127.0.0.1:1002"], "and without checking it again")
 }
 
 // An unreachable peer is checked again after a growing wait, and added once it answers.
@@ -315,6 +334,7 @@ func TestDownloadedTorrentGetsKnownReachablePeers(t *testing.T) {
 	m := NewTorrentPeerManager(d.torrentClient, func() NodeSource { return source }, log.New())
 	m.probe = func(_ context.Context, addr string) bool { return addr == "127.0.0.1:1002" }
 	m.inject = func(torrent.PeerInfo) {} // the torrents below show only the peers the download path adds
+	m.reoffer = func(torrent.PeerInfo) {}
 	d.peerManager.Store(m)
 	add := func(name string, hash byte) *torrent.Torrent {
 		tor, _, _, _, err := d.addPreverifiedSnapshotForDownload([20]byte{hash}, name)
