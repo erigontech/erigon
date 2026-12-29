@@ -71,15 +71,19 @@ func (f *ForkChoiceStore) rlockStore(try bool) bool {
 }
 
 // accountWeights updates the weights of the validators, given the vote and given an head leaf.
-func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, justifedRoot, leaf common.Hash) {
+func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, blocks map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
 	curr := leaf
 	accumulated := uint64(0)
-	for curr != justifedRoot {
+	for curr != justifiedRoot {
 		if vote := votes[curr]; vote != 0 {
 			accumulated += vote
 			votes[curr] = 0 // make sure we don't double count
 		}
 		weights[curr] += accumulated
+		if header := blocks[curr]; header != nil {
+			curr = header.ParentRoot
+			continue
+		}
 		if f.cutOffByInvalidation(curr) {
 			accumulated = 0
 		}
@@ -597,23 +601,24 @@ func (f *ForkChoiceStore) selectHeadLocked(justifiedCheckpoint solid.Checkpoint,
 	// Account for weights on each head fork
 	weights := make(map[common.Hash]uint64, len(blocks))
 	for leaf := range f.headSet {
-		f.accountWeights(votes, weights, justifiedCheckpoint.Root, leaf)
+		f.accountWeights(votes, weights, blocks, justifiedCheckpoint.Root, leaf)
 	}
 
 	for {
 		children := f.children(head)
 		best := -1
+		var bestWeight uint64
 		for i, child := range children {
 			if _, ok := blocks[child]; !ok {
 				continue
 			}
-			if best < 0 {
+			if len(children) == 1 {
 				best = i
-				continue
+				break
 			}
-			prev := children[best]
-			if w, v := weights[child], weights[prev]; w > v || (w == v && bytes.Compare(child[:], prev[:]) > 0) {
-				best = i
+			weight := weights[child]
+			if best < 0 || weight > bestWeight || (weight == bestWeight && bytes.Compare(child[:], children[best][:]) > 0) {
+				best, bestWeight = i, weight
 			}
 		}
 		if best < 0 {

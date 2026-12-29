@@ -1407,3 +1407,21 @@ func TestPreGloasHeadChildOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestPreGloasHeadSharedVotes(t *testing.T) {
+	f, graph, justified := newPreGloasHeadTestStore()
+	parent := common.Hash{1}
+	graph.headers[parent] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+	f.updateChildren(320, justified.Root, parent)
+	left, right, empty := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	for _, root := range []common.Hash{left, right, empty} {
+		graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 322, ParentRoot: parent}
+		f.updateChildren(321, parent, root)
+		f.headSet[root] = struct{}{}
+	}
+	votes := map[common.Hash]uint64{parent: 7, left: 3, right: 5}
+	head, _, weights, err := f.selectHeadLocked(justified, votes, 322)
+	require.NoError(t, err)
+	require.Equal(t, right, head)
+	require.Equal(t, map[common.Hash]uint64{parent: 15, left: 3, right: 5, empty: 0}, weights)
+}
