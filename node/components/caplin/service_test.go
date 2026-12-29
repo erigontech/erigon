@@ -88,7 +88,7 @@ func TestCaplinService_DoubleStartIsIdempotent(t *testing.T) {
 func TestCaplinService_StopExitsCleanly(t *testing.T) {
 	unexpected := atomic.Int32{}
 	fl := newFakeLaunch()
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func() { unexpected.Add(1) }, log.New())
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func(error) { unexpected.Add(1) }, log.New())
 	require.NoError(t, s.Start(context.Background()))
 	<-fl.released
 
@@ -104,7 +104,7 @@ func TestCaplinService_StopExitsCleanly(t *testing.T) {
 func TestCaplinService_RestartTearsDownAndRelaunches(t *testing.T) {
 	unexpected := atomic.Int32{}
 	fl := newFakeLaunch()
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func() { unexpected.Add(1) }, log.New())
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func(error) { unexpected.Add(1) }, log.New())
 	require.NoError(t, s.Start(context.Background()))
 	<-fl.released
 
@@ -138,7 +138,7 @@ func TestCaplinService_UnexpectedExitFiresCallback(t *testing.T) {
 	launch := func(ctx context.Context) error {
 		return nil
 	}
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func(error) {
 		select {
 		case unexpected <- struct{}{}:
 		default:
@@ -162,7 +162,7 @@ func TestCaplinService_UnexpectedExitFiresCallback(t *testing.T) {
 func TestCaplinService_StopStartRoundTrip(t *testing.T) {
 	unexpected := atomic.Int32{}
 	fl := newFakeLaunch()
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func() { unexpected.Add(1) }, log.New())
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func(error) { unexpected.Add(1) }, log.New())
 
 	require.NoError(t, s.Start(context.Background()))
 	<-fl.released
@@ -194,7 +194,7 @@ func TestCaplinService_SlowTeardownStillRelaunches(t *testing.T) {
 	unexpected := atomic.Int32{}
 	fl := newFakeLaunch()
 	fl.exitDelay = 300 * time.Millisecond
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func() { unexpected.Add(1) }, log.New())
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, fl.fn(), func(error) { unexpected.Add(1) }, log.New())
 	s.teardownTimeout = 50 * time.Millisecond
 	require.NoError(t, s.Start(context.Background()))
 	<-fl.released
@@ -226,7 +226,7 @@ func TestCaplinService_HungTeardownEscalatesAndDoesNotDoubleSpawn(t *testing.T) 
 		<-wedged
 		return nil
 	}
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func(error) {
 		select {
 		case unexpected <- struct{}{}:
 		default:
@@ -268,7 +268,7 @@ func TestCaplinService_RelaunchRetriesInsteadOfCascading(t *testing.T) {
 		return ctx.Err()
 	}
 	unexpected := make(chan struct{}, 1)
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func(error) {
 		select {
 		case unexpected <- struct{}{}:
 		default:
@@ -301,7 +301,7 @@ func TestCaplinService_FirstStartFailureStillCascades(t *testing.T) {
 		return errors.New("remote checkpoint sync failed: bad status code 500")
 	}
 	unexpected := make(chan struct{}, 1)
-	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func() {
+	s := NewCaplinService(context.Background(), datadir.Dirs{}, launch, func(error) {
 		select {
 		case unexpected <- struct{}{}:
 		default:

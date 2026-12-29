@@ -68,7 +68,7 @@ type CaplinService struct {
 	launch           LaunchFn
 	dirs             datadir.Dirs
 	logger           log.Logger
-	onUnexpectedExit func()
+	onUnexpectedExit func(error)
 
 	cancel   context.CancelFunc
 	done     chan struct{}
@@ -86,7 +86,7 @@ type CaplinService struct {
 // the new Caplin instance must NOT see those orphaned entries. If the
 // Caplin goroutine exits WITHOUT a Stop or Restart having been called,
 // onUnexpectedExit fires so the backend can propagate the shutdown.
-func NewCaplinService(parentCtx context.Context, dirs datadir.Dirs, launch LaunchFn, onUnexpectedExit func(), logger log.Logger) *CaplinService {
+func NewCaplinService(parentCtx context.Context, dirs datadir.Dirs, launch LaunchFn, onUnexpectedExit func(error), logger log.Logger) *CaplinService {
 	return &CaplinService{
 		parentCtx:        parentCtx,
 		launch:           launch,
@@ -177,7 +177,7 @@ func (s *CaplinService) relaunchWhenIdle(done chan struct{}) {
 		s.logger.Error("[caplin-service] prior Caplin goroutine never exited; cascading shutdown",
 			"waited", s.teardownTimeout*hardTeardownMultiple)
 		if s.onUnexpectedExit != nil {
-			s.onUnexpectedExit()
+			s.onUnexpectedExit(fmt.Errorf("prior Caplin goroutine never exited after %s", s.teardownTimeout*hardTeardownMultiple))
 		}
 		return
 	}
@@ -291,7 +291,7 @@ func (s *CaplinService) spawnLocked(relaunch bool) {
 		}
 		if !s.stopping.Load() && s.onUnexpectedExit != nil {
 			s.logger.Warn("[caplin-service] Caplin goroutine exited unexpectedly; cascading shutdown")
-			s.onUnexpectedExit()
+			s.onUnexpectedExit(err)
 		}
 	}()
 }

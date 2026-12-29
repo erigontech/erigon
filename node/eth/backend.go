@@ -322,8 +322,16 @@ func WithRPCStateCacheDecorator(decorator func(kvcache.Cache) kvcache.Cache) New
 // Cancelling the backend context stops the backend's goroutines, but the
 // process blocks in Node.Wait until the stack is closed, so a component that
 // gives up without this leaves a node that serves nothing and never exits.
-func shutdownOnFatal(cancel context.CancelFunc, stopNode func() error, logger log.Logger) func() {
-	return func() {
+// The cause is queued on fatal first, so the caller of Serve learns why the
+// node stopped rather than only that it did.
+func shutdownOnFatal(cancel context.CancelFunc, stopNode func() error, fatal chan<- error, logger log.Logger) func(error) {
+	return func(cause error) {
+		if cause != nil && fatal != nil {
+			select {
+			case fatal <- cause:
+			default:
+			}
+		}
 		cancel()
 		if stopNode == nil {
 			return
@@ -2030,7 +2038,8 @@ func New(
 			}
 		}
 		launchCaplin := backend.caplinLaunchBuilder(chainConfig)
-		backend.caplinService = caplincomp.NewCaplinService(ctx, dirs, launchCaplin, shutdownOnFatal(ctxCancel, backend.stopNode, logger), logger)
+		backend.caplinErr = make(chan error, 1)
+		backend.caplinService = caplincomp.NewCaplinService(ctx, dirs, launchCaplin, shutdownOnFatal(ctxCancel, backend.stopNode, backend.caplinErr, logger), logger)
 		caplinProvider.SetRestarter(backend.caplinService)
 		if err := backend.caplinService.Start(ctx); err != nil {
 			return nil, fmt.Errorf("caplin service start: %w", err)

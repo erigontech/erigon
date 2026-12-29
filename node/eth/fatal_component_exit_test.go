@@ -35,10 +35,24 @@ func TestShutdownOnFatalStopsTheNode(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	stopped := false
 
-	shutdownOnFatal(cancel, func() error { stopped = true; return nil }, log.New())()
+	shutdownOnFatal(cancel, func() error { stopped = true; return nil }, nil, log.New())(nil)
 
 	require.Error(t, ctx.Err(), "backend context must be cancelled")
 	require.True(t, stopped, "the node must be stopped, or the process never leaves Node.Wait")
+}
+
+// Stopping the node is not enough on its own: the caller of Serve is told the
+// node stopped, not why, unless the cause is queued where it can read it.
+func TestShutdownOnFatalQueuesTheCause(t *testing.T) {
+	t.Parallel()
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fatal := make(chan error, 1)
+	cause := errors.New("checkpoint sync failed")
+
+	shutdownOnFatal(cancel, func() error { return nil }, fatal, log.New())(cause)
+
+	require.ErrorIs(t, <-fatal, cause)
 }
 
 // A stack that fails to close still cancelled the context, and the failure is
@@ -47,6 +61,6 @@ func TestShutdownOnFatalSurvivesAFailedStop(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 
-	require.NotPanics(t, shutdownOnFatal(cancel, func() error { return errors.New("close failed") }, log.New()))
+	require.NotPanics(t, func() { shutdownOnFatal(cancel, func() error { return errors.New("close failed") }, nil, log.New())(nil) })
 	require.Error(t, ctx.Err())
 }
