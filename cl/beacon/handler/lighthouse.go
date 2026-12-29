@@ -22,10 +22,13 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -55,6 +58,22 @@ func (a *ApiHandler) findEpochRoot(tx kv.Tx, epoch uint64) (common.Hash, uint64,
 		}
 	}
 	return common.Hash{}, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("no block found for epoch %d", epoch))
+}
+
+// inclusionStateFromForkChoice returns the state after the block with this root. Fork choice stores
+// participation by epoch, so its lists can come from a block on another branch.
+func (a *ApiHandler) inclusionStateFromForkChoice(root common.Hash) (*state.CachingBeaconState, error) {
+	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	if st == nil {
+		return nil, fork_graph.ErrStateNotFound
+	}
+	if st.Version() == clparams.Phase0Version {
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
+	}
+	return st, nil
 }
 
 func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
@@ -103,28 +122,11 @@ func (a *ApiHandler) GetLighthouseValidatorInclusionGlobal(w http.ResponseWriter
 		if !ok {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("active balance not found for previous epoch"))
 		}
-		validatorSet, err := a.forkchoiceStore.GetValidatorSet(root)
+		st, err := a.inclusionStateFromForkChoice(root)
 		if err != nil {
 			return nil, err
 		}
-		if validatorSet == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for current epoch"))
-		}
-		currentEpochParticipation, err := a.forkchoiceStore.GetCurrentParticipationIndicies(root)
-		if err != nil {
-			return nil, err
-		}
-		if currentEpochParticipation == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
-		}
-		previousEpochParticipation, err := a.forkchoiceStore.GetPreviousParticipationIndicies(root)
-		if err != nil {
-			return nil, err
-		}
-		if previousEpochParticipation == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
-		}
-		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(activeBalance, prevActiveBalance, validatorSet, currentEpochParticipation, previousEpochParticipation)), nil
+		return newBeaconResponse(a.computeLighthouseValidatorInclusionGlobal(activeBalance, prevActiveBalance, st.ValidatorSet(), st.CurrentEpochParticipation(), st.PreviousEpochParticipation())), nil
 	}
 
 	// read the epoch datas first
@@ -270,28 +272,11 @@ func (a *ApiHandler) GetLighthouseValidatorInclusion(w http.ResponseWriter, r *h
 		if _, ok := a.forkchoiceStore.TotalActiveBalance(prevRoot); !ok {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("active balance not found for previous epoch"))
 		}
-		validatorSet, err := a.forkchoiceStore.GetValidatorSet(root)
+		st, err := a.inclusionStateFromForkChoice(root)
 		if err != nil {
 			return nil, err
 		}
-		if validatorSet == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("validator set not found for current epoch"))
-		}
-		currentEpochParticipation, err := a.forkchoiceStore.GetCurrentParticipationIndicies(root)
-		if err != nil {
-			return nil, err
-		}
-		if currentEpochParticipation == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
-		}
-		previousEpochParticipation, err := a.forkchoiceStore.GetPreviousParticipationIndicies(root)
-		if err != nil {
-			return nil, err
-		}
-		if previousEpochParticipation == nil {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for previous epoch"))
-		}
-		inclusion, err := a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, validatorSet, currentEpochParticipation, previousEpochParticipation)
+		inclusion, err := a.computeLighthouseValidatorInclusion(int(validatorIndex), prevEpoch, epoch, st.ValidatorSet(), st.CurrentEpochParticipation(), st.PreviousEpochParticipation())
 		if err != nil {
 			return nil, err
 		}
