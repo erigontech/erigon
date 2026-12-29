@@ -2173,7 +2173,7 @@ func TestInvertedIndex_IdxRange_Limit(t *testing.T) {
 				if limit == 0 {
 					assert.Nil(t, files.seqIt)
 				} else if limit > 0 {
-					assert.Len(t, files.stack, len(ic.files)-limit)
+					assert.Len(t, files.files, len(ic.files)-limit)
 				}
 
 				roTx := &prefetchIndexReadTx{Tx: tx, cursor: &prefetchIndexCursor{}}

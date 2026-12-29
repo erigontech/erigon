@@ -121,7 +121,7 @@ func BenchmarkIdxRangeLimitOne(b *testing.B) {
 				if err != nil || n != tc.want || it.HasNext() {
 					b.Fatalf("got %d, %v, want only %d", n, err, tc.want)
 				}
-				lookups += len(ic.files) - len(it.(*InvertedIdxStreamFiles).stack)
+				lookups += len(ic.files) - len(it.(*InvertedIdxStreamFiles).files)
 				it.Close()
 			}
 			b.ReportMetric(float64(lookups)/float64(b.N), "lookups/op")

@@ -22,43 +22,28 @@ import (
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/recsplit/multiencseq"
-	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
 // InvertedIdxStreamFiles allows iteration over range of txn numbers
 // Iteration is not implemented via callback function, because there is often
 // a requirement for interators to be composable (for example, to implement AND and OR for indices)
-// InvertedIdxStreamFiles must be closed after use to prevent leaking of resources like cursor
 type InvertedIdxStreamFiles struct {
 	key                  []byte
 	startTxNum, endTxNum int
 	limit                int
 	orderAscend          order.By
 
-	seqIt      stream.Uno[uint64]
-	indexTable string
-	stack      []visibleFile
+	seqIt stream.Uno[uint64]
+	files visibleFiles
 
 	nextN   uint64
 	hasNext bool
 	err     error
 
-	seq       multiencseq.SequenceReader
-	accessors statecfg.Accessors
-	ii        *InvertedIndexRoTx
+	seq multiencseq.SequenceReader
 }
 
-func (it *InvertedIdxStreamFiles) Close() {
-	for _, item := range it.stack {
-		item.reader.Close()
-	}
-}
-
-func (it *InvertedIdxStreamFiles) advance() {
-	if it.hasNext && it.limit != 0 {
-		it.advanceInFiles()
-	}
-}
+func (it *InvertedIdxStreamFiles) Close() {}
 
 func (it *InvertedIdxStreamFiles) HasNext() bool {
 	if it.err != nil { // always true, then .Next() call will return this error
@@ -75,7 +60,9 @@ func (it *InvertedIdxStreamFiles) Next() (uint64, error) { return it.next(), nil
 func (it *InvertedIdxStreamFiles) next() uint64 {
 	it.limit--
 	n := it.nextN
-	it.advance()
+	if it.limit != 0 {
+		it.advanceInFiles()
+	}
 	return n
 }
 
@@ -116,15 +103,7 @@ func (it *InvertedIdxStreamFiles) Seek(v uint64) error {
 		return it.err
 	}
 	it.startTxNum = int(v)
-	asc := bool(it.orderAscend)
-	for len(it.stack) > 0 {
-		top := it.stack[len(it.stack)-1]
-		if asc && top.endTxNum > v || !asc && top.startTxNum <= v {
-			break
-		}
-		top.reader.Close()
-		it.stack = it.stack[:len(it.stack)-1]
-	}
+	it.skipBefore(v)
 	if it.seqIt != nil {
 		it.seqIt.(interface{ Seek(uint64) }).Seek(v)
 	}
@@ -132,21 +111,55 @@ func (it *InvertedIdxStreamFiles) Seek(v uint64) error {
 	return it.err
 }
 
+func (it *InvertedIdxStreamFiles) skipBefore(v uint64) {
+	if it.orderAscend {
+		for len(it.files) > 0 && it.files[0].endTxNum <= v {
+			it.files = it.files[1:]
+		}
+	} else {
+		for len(it.files) > 0 && it.files[len(it.files)-1].startTxNum > v {
+			it.files = it.files[:len(it.files)-1]
+		}
+	}
+}
+
+func (it *InvertedIdxStreamFiles) nextFile() *visibleFile {
+	if len(it.files) == 0 {
+		return nil
+	}
+	if it.orderAscend {
+		f := &it.files[0]
+		if it.endTxNum >= 0 && f.startTxNum >= uint64(it.endTxNum) {
+			return nil
+		}
+		it.files = it.files[1:]
+		return f
+	}
+	f := &it.files[len(it.files)-1]
+	if it.endTxNum >= 0 && f.endTxNum <= uint64(it.endTxNum) {
+		return nil
+	}
+	it.files = it.files[:len(it.files)-1]
+	return f
+}
+
 func (it *InvertedIdxStreamFiles) advanceInFiles() {
 	for {
 		for it.seqIt == nil {
-			if len(it.stack) == 0 {
+			item := it.nextFile()
+			if item == nil {
 				it.hasNext = false
 				return
 			}
-			item := it.stack[len(it.stack)-1]
-			it.stack = it.stack[:len(it.stack)-1]
-			offset, ok := item.reader.TwoLayerLookup(it.key)
+			if item.src.index.Empty() {
+				continue
+			}
+			offset, ok := item.src.index.Reader().TwoLayerLookup(it.key)
 			if !ok {
 				continue
 			}
 
-			g := item.getter
+			g := item.src.decompressor.MakeGetter()
 			g.Reset(offset)
 			k, _ := g.NextUncompressed()
 			if !bytes.Equal(k, it.key) { // handle MPH false-positives
