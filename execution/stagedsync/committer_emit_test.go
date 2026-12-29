@@ -183,7 +183,9 @@ func TestEmitTouched_BatchKeepsEarlierBlockDestruct(t *testing.T) {
 	vmB := state.NewVersionMap(nil)
 	vmB.FlushWrites(wsB, true)
 
-	updates := emitTouchedUpdates(t, vmB, T, newMapStateReader(),
+	base := newMapStateReader()
+	base.storage[addr] = map[accounts.StorageKey]uint256.Int{slot: *uint256.NewInt(17)}
+	updates := emitTouchedUpdates(t, vmB, T, vmA.View(T, base),
 		state.NewVersionMapWriteView(wsA, vmA, txIdx), state.NewVersionMapWriteView(wsB, vmB, txIdx))
 	require.Equal(t, commitment.Update{Flags: commitment.DeleteUpdate}, updates[storPlainKey(addr, slot)])
 	got := updates[acctPlainKey(addr)]
