@@ -534,11 +534,38 @@ func TestPrunedBlockAfterVerifiedFinalizedBlockIsOptimistic(t *testing.T) {
 	requireOptimistic(t, store, true, roots[4])
 }
 
+func TestElectraInlinePayloadAfterCacheEviction(t *testing.T) {
+	blocks, anchor, _ := tests.GetElectraRandom()
+	store := newBlockTestStore(t, anchor)
+	graph := newOptimisticTestGraph(store)
+	block := blocks[0]
+	payload := block.Block.Body.ExecutionPayload
+	requests := cltypes.ComputeExecutionRequestHash(block.Block.Body.GetExecutionRequestsList())
+	hash, err := payload.ComputeBlockHash(&block.Block.ParentRoot, requests, nil)
+	require.NoError(t, err)
+	payload.BlockHash = hash
+	root := mustRoot(t, block)
+	graph.blocks[root] = block
+	writeBlockSlots(t, store, map[common.Hash]uint64{root: block.Block.Slot})
+	writeExecutionHash(t, store, root, hash)
+	store.MarkPayloadVerified(common.Hash{8}, hash)
+
+	requireOptimistic(t, store, false, root)
+	require.True(t, store.inlinePayloadHashes.Remove(root))
+	requireOptimistic(t, store, false, root)
+	require.NoError(t, graph.Prune(block.Block.Slot+1))
+	requireOptimistic(t, store, false, root)
+	require.True(t, store.inlinePayloadHashes.Remove(root))
+	requireOptimistic(t, store, true, root)
+}
+
 func TestStoredBlockOutsideForkGraphIsOptimistic(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	store := newBlockTestStore(t, anchor)
 	storedRoot := common.Hash{0xaf}
 	writeBlockSlots(t, store, map[common.Hash]uint64{storedRoot: anchor.Slot() + 1})
+	requireOptimistic(t, store, true, storedRoot)
+	store.MarkPayloadVerified(common.Hash{8}, common.Hash{0xe})
 	requireOptimistic(t, store, true, storedRoot)
 
 	roots := importUnverifiedBlocks(t, store, blocks[:40])
@@ -692,6 +719,11 @@ func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 		{"side payload validated under another root", 2, false, false, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
 			store.MarkPayloadVerified(common.Hash{8}, graph.blocks[sideRoot].Block.Body.ExecutionPayload.BlockHash)
 		}},
+		{"side payload claims another payload's validated hash", 2, true, true, func(store *ForkChoiceStore, graph *optimisticTestGraph) {
+			payload := graph.blocks[sideRoot].Block.Body.ExecutionPayload
+			payload.GasUsed++
+			store.MarkPayloadVerified(common.Hash{8}, payload.BlockHash)
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := newGloasPayloadTestStore(t)
@@ -702,6 +734,7 @@ func TestSideForkBlockFlagBeforeAndAfterPrune(t *testing.T) {
 			}
 			side := newInvalidAncestorsBlock(store.beaconCfg, 9)
 			side.Block.Slot, side.Block.ParentRoot = tc.sideSlot, common.Hash{1}
+			selfConsistentPayload(t, side)
 			graph.blocks[sideRoot] = side
 			writeBlockSlots(t, store, map[common.Hash]uint64{sideRoot: tc.sideSlot})
 			writeExecutionHash(t, store, sideRoot, side.Block.Body.ExecutionPayload.BlockHash)
