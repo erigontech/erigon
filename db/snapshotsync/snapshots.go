@@ -1250,6 +1250,8 @@ func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held ma
 	if len(pending) == 0 {
 		return
 	}
+	seg.PublicationMu.Lock()
+	defer seg.PublicationMu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return
@@ -1954,15 +1956,15 @@ func (s *BaseRoSnapshots) removeOrphanedIdx(superseded []snaptype.FileInfo) {
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
 
-	held := s.heldIndexPaths()
-	orphans := make([]string, 0, len(superseded))
+	pending := make(map[string]string, len(superseded))
 	for i := range superseded {
-		if held[superseded[i].Path] {
+		f := &superseded[i]
+		if f.To < f.From {
 			continue
 		}
-		orphans = append(orphans, superseded[i].Path)
+		pending[f.Path] = snaptype.SegmentFileMask(f.From, f.To, f.Type.Enum())
 	}
-	removeOldFiles(orphans) // pairs each file with its .torrent, as reclamation does
+	s.removeUnusedIndexes(pending, s.heldIndexPaths())
 }
 
 func toRelativePaths(basePath string, absolutePaths []string) (relativePaths []string, err error) {

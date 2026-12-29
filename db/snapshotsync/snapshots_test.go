@@ -1538,7 +1538,7 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 		log.Root().SetHandler(handler)
 	}()
 	dbg.TraceDeletion = true
-	var observed, unlocked, segmentsGone bool
+	var observed, unlocked, canPublish, segmentsGone bool
 	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
 		if !observed && r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
 			observed = true
@@ -1549,6 +1549,10 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 			if unlocked {
 				s.dirtyLock.Unlock()
 			}
+			canPublish = seg.PublicationMu.TryLock()
+			if canPublish {
+				seg.PublicationMu.Unlock()
+			}
 		}
 		return true
 	}, handler))
@@ -1557,7 +1561,36 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 	require.True(t, observed)
 	require.True(t, segmentsGone)
 	require.False(t, unlocked, "OpenFolder could take dirtyLock before index removal")
+	require.False(t, canPublish, "a publisher could replace the index after the scan and before removal")
 	require.NoFileExists(t, idx)
+}
+
+func TestRemoveOverlapsKeepsIndexWhenNewerIndexDisappears(t *testing.T) {
+	logger := log.New()
+	dir := t.TempDir()
+	headers := snaptype2.Enums.Headers
+	createTestSegmentFile(t, 0, 500_000, headers, dir, version.V1_0, logger)
+	older := snaptype.IdxFileName(version.V1_0, 0, 500_000, headers.String())
+	newer := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 500_000, headers.String()))
+	data, err := os.ReadFile(filepath.Join(dir, older))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(newer, data, 0o644))
+
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+	defer s.Close()
+	var reported []string
+	require.NoError(t, s.RemoveOverlaps(func(paths []string) error {
+		reported = paths
+		return dir2.RemoveFile(newer)
+	}))
+	require.Equal(t, []string{older}, reported)
+	require.FileExists(t, filepath.Join(dir, older))
+	require.NoError(t, s.OpenFolder())
+	view := s.View()
+	defer view.Close()
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, filepath.Join(dir, older), survivor.Src().Index().FilePath())
 }
 
 func TestRemoveOverlapsLeavesAnotherCollectionsIdxAlone(t *testing.T) {
