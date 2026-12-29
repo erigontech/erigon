@@ -357,6 +357,14 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
 }
 
+func (r canonicalViewReader) HeaderByNumber(ctx context.Context, tx kv.Getter, number uint64) (*types.Header, error) {
+	hash, ok, err := r.CanonicalHash(ctx, tx, number)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return r.Header(ctx, tx, hash, number)
+}
+
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
 	dbtx, ok := tx.(kv.Tx)
 	if !ok {

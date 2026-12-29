@@ -659,7 +659,8 @@ func (api *BaseAPI) buildAccessedState(
 	header := block.HeaderNoCopy()
 
 	// Create EVM block context
-	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api._blockReader, chainConfig)
+	reader := api.viewReader()
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, reader, chainConfig)
 	blockRules := blockCtx.Rules(chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, header.Time)
 
@@ -675,7 +676,7 @@ func (api *BaseAPI) buildAccessedState(
 	if !ok {
 		return nil, nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
-	chainReader := consensuschain.NewReader(chainConfig, tx, api._blockReader, log.Root())
+	chainReader := consensuschain.NewReader(chainConfig, tx, reader, log.Root())
 	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.IntraBlockState, hdr *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, fullEngine, constCall, vm.Config{}, blockCtx.GetHash)
 	}
@@ -1123,7 +1124,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	var expectedParentRoot common.Hash
 
 	// Get the parent header for state root verification
-	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
+	parentHeader, err := api.viewReader().HeaderByNumber(ctx, tx, parentNum)
 	if err != nil {
 		return nil, err
 	}
@@ -1577,7 +1578,7 @@ func (api *DebugAPIImpl) resolveWitnessBlock(
 	blockNrOrHash rpc.BlockNumberOrHash,
 ) (*witnessBlockInfo, error) {
 	// TxNums and commitment history must describe the same block view.
-	blockNum, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api._blockReader)
+	blockNum, hash, _, err := rpchelper.ResolveExecutedBlock(ctx, true, blockNrOrHash, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
@@ -1637,12 +1638,13 @@ func (api *BaseAPI) collectAccessedHeaders(
 	headers = []hexutil.Bytes{}
 	byNumber = make(map[uint64]*types.Header)
 
+	reader := api.viewReader()
 	addHeader := func(bn uint64) error {
 		if _, seen := byNumber[bn]; seen {
 			return nil
 		}
 
-		h, err := api._blockReader.HeaderByNumber(ctx, tx, bn)
+		h, err := reader.HeaderByNumber(ctx, tx, bn)
 		if err != nil {
 			return fmt.Errorf("failed to load header for block %d: %w", bn, err)
 		}
