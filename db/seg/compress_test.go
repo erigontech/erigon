@@ -369,6 +369,28 @@ func Test_CompressWithMetadata(t *testing.T) {
 	}
 }
 
+func TestCompressorSameBasename(t *testing.T) {
+	tmpDir := t.TempDir()
+	first := filepath.Join(t.TempDir(), "same.seg")
+	second := filepath.Join(t.TempDir(), "same.seg")
+	a, err := NewCompressor(t.Context(), t.Name(), first, tmpDir, DefaultCfg, log.LvlTrace, log.New())
+	require.NoError(t, err)
+	defer a.Close()
+	b, err := NewCompressor(t.Context(), t.Name(), second, tmpDir, DefaultCfg, log.LvlTrace, log.New())
+	require.NoError(t, err)
+	defer b.Close()
+
+	require.NoError(t, b.AddUncompressedWord([]byte("B")))
+	require.NoError(t, b.Compress())
+	require.NoError(t, a.Compress())
+
+	data, err := os.ReadFile(first)
+	require.NoError(t, err)
+	want := make([]byte, 34)
+	want[0] = FileCompressionFormatV1
+	require.Equal(t, want, data)
+}
+
 // TestCompressNoWordPatterns exercises the compressNoWordPatterns fast path, which is
 // triggered when all words are added via AddUncompressedWord (noWordPatterns == true).
 // Verifies that the output is a valid compressed file that round-trips correctly.

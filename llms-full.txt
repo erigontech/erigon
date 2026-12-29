@@ -5713,7 +5713,7 @@ It returns one array per bundle, with one object per call. The format differs fr
 `eth_callBundle` is not in the standard set. It runs transactions that are already in the chain again, one after the other, in a simulated block on top of the selected one. Its parameters are:
 
 1. an array of transaction hashes;
-2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block. For a block older than that, the state also includes the system calls that open the next block, such as the one that stores its beacon root;
+2. the block whose final state the bundle starts from: number, tag, hash or EIP-1898 object. `pending` means the latest executed block;
 3. timeout in milliseconds (optional, default `5000`). It cannot raise the server limit `--rpc.evmtimeout`.
 
 It returns an object with `bundleHash`, the Keccak-256 hash of the transaction hashes joined together, and `results`, with one object per transaction: `txHash`, `gasUsed` as a JSON number, and either `value`, the last 32 bytes of the return data, or `error`, a string. `value` always has 32 bytes: shorter data is padded with zeros on the left, so empty data looks like a zero word. The result is `null` when the array is empty or a transaction is not found. The nonces are not checked, but a transaction that cannot run for another reason, such as a sender without enough balance, fails the whole request.
@@ -7533,7 +7533,7 @@ Performs multiple call traces on top of the same block. i.e. transaction `n` wil
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
 
-All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, so a call left with less than its intrinsic gas returns `-38013`, and a call that finds the budget used up returns `-38026`. With `--rpc.gascap=0` there is no budget.
+All calls of a request share one `--rpc.gascap` budget: each call spends the gas it used. A call that starts keeps its whole gas limit, even above the gas left in the budget, so the last call can overrun it. If the budget is used up before a call starts, the request fails with `-38026`. With `--rpc.gascap=0` there is no budget.
 
 If a call fails validation, the whole request returns one error and no results. The error gives the zero-based index of the failing call in `error.data.index`, for example `"data": {"index": 1}`; errors found while decoding a call object do not include it.
 
