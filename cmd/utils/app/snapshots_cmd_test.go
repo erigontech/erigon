@@ -190,31 +190,53 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 }
 
 func TestSegLSDirectories(t *testing.T) {
-	run := func(t *testing.T, dirs datadir.Dirs, flags ...string) error {
+	if dir := os.Getenv("ERIGON_TEST_SEG_LS_DIR"); dir != "" {
 		app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
-		return app.Run(t.Context(), append([]string{"erigon", "seg", "ls", "--datadir", dirs.DataDir}, flags...))
+		args := []string{"erigon", "seg", "ls", "--datadir", dir}
+		if option := os.Getenv("ERIGON_TEST_SEG_LS_OPTION"); option != "" {
+			args = append(args, option)
+		}
+		_, statErr := os.Stat(dir)
+		err := app.Run(t.Context(), args)
+		if os.IsNotExist(statErr) {
+			require.ErrorContains(t, err, "datadir does not exist")
+		} else {
+			require.NoError(t, err)
+		}
+		return
 	}
-	t.Run("missing", func(t *testing.T) {
-		dirs := datadir.Open(filepath.Join(t.TempDir(), "missing"))
-		err := run(t, dirs, "--log.dir.disable")
-		require.NoDirExists(t, dirs.DataDir)
-		require.ErrorContains(t, err, "datadir does not exist")
-	})
-	t.Run("snapshots only", func(t *testing.T) {
-		dirs := datadir.Open(t.TempDir())
-		require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
-		require.NoError(t, run(t, dirs))
-		require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
-		require.NoDirExists(t, dirs.Chaindata)
-		require.NoDirExists(t, dirs.SnapDomain)
-	})
-	t.Run("explicit file logging", func(t *testing.T) {
-		dirs := datadir.Open(t.TempDir())
-		require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
-		require.NoError(t, run(t, dirs, "--log.dir.verbosity=error"))
-		require.FileExists(t, filepath.Join(dirs.DataDir, "logs", "erigon.log"))
-		require.NoDirExists(t, dirs.Chaindata)
-	})
+	for _, tc := range []struct {
+		name    string
+		option  string
+		missing bool
+	}{
+		{"missing", "--log.dir.disable", true},
+		{"missing with explicit file logging", "--log.dir.verbosity=error", true},
+		{"snapshots only", "", false},
+		{"explicit file logging", "--log.dir.verbosity=error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.Open(filepath.Join(t.TempDir(), "node"))
+			if !tc.missing {
+				require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSegLSDirectories$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_SEG_LS_DIR="+dirs.DataDir, "ERIGON_TEST_SEG_LS_OPTION="+tc.option)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			if tc.missing {
+				require.NoDirExists(t, dirs.DataDir)
+				return
+			}
+			if tc.option == "" {
+				require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
+			} else {
+				require.FileExists(t, filepath.Join(dirs.DataDir, "logs", "erigon.log"))
+			}
+			require.NoDirExists(t, dirs.Chaindata)
+			require.NoDirExists(t, dirs.SnapDomain)
+		})
+	}
 }
 
 func TestSegLS_NoChaindata(t *testing.T) {
