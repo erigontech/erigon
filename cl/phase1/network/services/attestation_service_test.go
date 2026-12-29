@@ -124,7 +124,6 @@ func (t *attestationTestSuite) setupWithConfig(cfg *clparams.BeaconChainConfig) 
 	t.emitters = emitters
 	computeSigningRoot = func(obj ssz.HashableSSZ, domain []byte) ([32]byte, error) { return [32]byte{}, nil }
 	batchSignatureVerifier := NewBatchSignatureVerifier(t.T().Context(), nil)
-	batchSignatureVerifier.Start()
 	ctx, cn := context.WithCancel(context.Background())
 	cn()
 	t.attService = NewAttestationService(ctx, t.mockForkChoice, t.aggregationPool, t.ethClock, t.syncedData, t.beaconConfig, netConfig, emitters, batchSignatureVerifier, false)
@@ -1839,6 +1838,7 @@ func (t *attestationTestSuite) TestAttestationGossipNotAcceptedBeforeSignatureVe
 	t.mockForkChoice.FinalizedCheckpointVal = finalizedCheckpoint
 	t.aggregationPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Times(0)
 
+	t.attService.(*attestationService).batchSignatureVerifier.Start()
 	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		Attestation:      att,
 		ImmediateProcess: false,
