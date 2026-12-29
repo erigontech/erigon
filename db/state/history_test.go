@@ -2585,3 +2585,24 @@ func TestHistoryValueAtRejectsAKeyMissingFromItsPage(t *testing.T) {
 	_, _, err := hc.historyValueAt([]byte("not in the file"), iiSeekResult{txNum: txNum}, txNum)
 	require.ErrorContains(t, err, "page of")
 }
+
+func TestHistoryRangeAsOfFileSlice(t *testing.T) {
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}},
+		"b": {{txNum: 17}},
+		"c": {{txNum: 18}},
+	})
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Len(t, hc.iit.files, 2)
+	it := &HistoryRangeAsOfFiles{hc: hc, from: []byte("c"), orderAscend: order.Asc, limit: kv.Unlim, ctx: t.Context()}
+	require.NoError(t, it.init(hc.iit.files[1:]))
+	defer it.Close()
+	keys, _, err := stream.ToArrayKV(it)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("c")}, keys)
+}

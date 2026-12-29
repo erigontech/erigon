@@ -154,7 +154,7 @@ func (it *InvertedIdxStreamFiles) advanceInFiles() {
 			if item.src.index.Empty() {
 				continue
 			}
-			offset, ok := item.src.index.Reader().TwoLayerLookup(it.key)
+			offset, ok := item.reader.TwoLayerLookup(it.key)
 			if !ok {
 				continue
 			}
