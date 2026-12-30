@@ -18,8 +18,15 @@ DISABLED_TEST_LIST=(
   erigon_
   # Otterscan-specific namespace - not supported by Geth
   ots_
+  # Overlay namespace - not supported by Geth
+  overlay_
   # OpenEthereum/Parity-specific namespace - not supported by Geth
   parity_
+  # Methods not implemented by Geth
+  debug_accountInfoAt
+  debug_getRawTransactions
+  eth_exist
+  eth_getAccount
   # OpenEthereum-style trace API - not supported by Geth
   trace_
   # Engine API runs on authenticated port 8551, not 8545

@@ -137,7 +137,7 @@ echo "Starting rpcdaemon..."
 mkdir -p "$RESULT_DIR"
 # The expected responses were recorded with a 50M gas cap.
 "$BUILD_BIN/rpcdaemon" --datadir "$DATADIR" --rpc.gascap=50000000 \
-  --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net \
+  --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net,overlay \
   --ws > "$RESULT_DIR/rpcdaemon.log" 2>&1 &
 RPC_DAEMON_PID=$!
 

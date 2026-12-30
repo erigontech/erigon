@@ -59,7 +59,7 @@ make rpcdaemon integration
 
 ```bash
 ./build/bin/rpcdaemon --datadir $ERIGON_REFERENCE_DATA_DIR \
-  --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net \
+  --http.api admin,debug,eth,parity,erigon,trace,web3,txpool,ots,net,overlay \
   --ws > /tmp/rpcdaemon.log 2>&1 &
 
 RPC_DAEMON_PID=$!
