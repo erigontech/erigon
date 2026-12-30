@@ -168,7 +168,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	if sc.SampleRatio != 1 {
 		cache = nil
 	}
-	cacheCheck := string(checkType) + ".offsets"
+	cacheCheck := string(checkType) + ".offsets.v2"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
 	step := aggTx.StepSize()
 	var eg *errgroup.Group
@@ -372,6 +372,9 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 				kvReader.Skip()
 			} else {
 				keyBuf, _ = kvReader.Next(keyBuf[:0])
+				if keyBuf == nil {
+					return fmt.Errorf("%w: unreadable key at offset %d in %s (index %s)", ErrIntegrity, keyOffset, kvFileName, kviFileName)
+				}
 			}
 			if !kvReader.HasNext() {
 				return fmt.Errorf("%w: missing value at key offset %d in %s", ErrIntegrity, keyOffset, kvFileName)

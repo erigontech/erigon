@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -187,6 +188,40 @@ func TestCheckKvisHiddenIndex(t *testing.T) {
 	}
 }
 
+func TestCheckKvisUnreadableKey(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+
+	logger := log.New()
+	comp, err := seg.NewCompressor(t.Context(), "test", files[0], t.TempDir(), seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	require.NoError(t, comp.AddWord(nil))
+	require.NoError(t, comp.AddUncompressedWord(nil))
+	require.NoError(t, comp.Compress())
+	comp.Close()
+
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, LeafSize: 8, Salt: &salt,
+		TmpDir: t.TempDir(), IndexFile: files[1],
+	}, logger)
+	require.NoError(t, err)
+	require.NoError(t, idx.AddKey(nil, 0))
+	require.NoError(t, idx.Build(t.Context()))
+	idx.Close()
+
+	_, err = integrity.CheckKvi(t.Context(), files[1], files[0], statecfg.Schema.CommitmentDomain.Compression, integrity.SamplerCfg{SampleRatio: 1}, true, logger)
+	require.NoError(t, err)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	data[len(data)-2] ^= 1
+	require.NoError(t, os.WriteFile(files[0], data, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
+}
+
 func TestCheckKvisDamagedIndex(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)
@@ -263,13 +298,16 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 
 	saved, err := os.ReadFile(cachePath)
 	require.NoError(t, err)
-	legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets\t"), []byte("CommitmentKvi\t"))
-	require.NoError(t, os.WriteFile(cachePath, legacy, 0o600))
-	legacyCache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
-	require.NoError(t, err)
-	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, legacyCache, true, logger))
-	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+	for _, check := range []string{"CommitmentKvi.offsets", "CommitmentKvi"} {
+		legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets.v2\t"), []byte(check+"\t"))
+		require.Contains(t, string(legacy), check+"\t")
+		require.NoError(t, os.WriteFile(cachePath, legacy, 0o600))
+		legacyCache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
+		require.NoError(t, err)
+		logBuffer.Reset()
+		require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, legacyCache, true, logger))
+		require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+	}
 }
 
 func TestCheckKvisCachesSuccessfulFiles(t *testing.T) {
