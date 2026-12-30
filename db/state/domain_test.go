@@ -3846,6 +3846,10 @@ func TestDomain_HistoryCoverageStart(t *testing.T) {
 		dc.ht.iit.files = dc.ht.iit.files[1:]
 		require.NotZero(t, dc.ht.iit.files[0].startTxNum)
 		require.Equal(t, dc.ht.iit.files[0].startTxNum, dc.HistoryCoverageStart())
+
+		start, err := dc.HistoryStartFrom(tx)
+		require.NoError(t, err)
+		require.Equal(t, dc.ht.iit.files[0].startTxNum, start)
 	})
 
 	t.Run("history values files without index files", func(t *testing.T) {

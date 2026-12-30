@@ -1673,12 +1673,17 @@ func (dt *DomainRoTx) GetLatestValSize(key []byte, roTx kv.Tx) (size int, found 
 	return dt.getLatestFromFilesValSize(key, 0)
 }
 
-// Returns the first txNum from available history
+// HistoryStartFrom returns the first txNum from available history. A read needs both the values and the index files,
+// so with files it is the later of their starts.
 func (dt *DomainRoTx) HistoryStartFrom(tx kv.Tx) (uint64, error) {
 	if len(dt.ht.files) == 0 { // if no history files, check in MDBX
 		return dt.ht.h.minTxNumInDB(tx)
 	}
-	return dt.ht.files[0].startTxNum, nil
+	start := dt.ht.files[0].startTxNum
+	if len(dt.ht.iit.files) > 0 {
+		start = max(start, dt.ht.iit.files[0].startTxNum)
+	}
+	return start, nil
 }
 
 // HistoryCoverageStart returns the first txNum the domain's history covers, as

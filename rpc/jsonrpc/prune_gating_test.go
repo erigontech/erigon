@@ -861,9 +861,10 @@ type prunedHistoryConfig struct {
 	receiptCache bool
 }
 
-// setupPhysicallyPrunedHistory retires state history on disk instead of only storing the
-// prune mode, which setupPruneGating deliberately does not do. Files are built as finality
-// advances, so the chain is PoS and the forkchoice is driven block by block.
+// setupPhysicallyPrunedHistory retires history files on disk instead of only storing the
+// prune mode, which setupPruneGating deliberately does not do. A mode that keeps all state
+// history must retire the receipt cache. Files are built as finality advances, so the
+// chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
 	ctx := t.Context()

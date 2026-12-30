@@ -25,6 +25,7 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -3672,9 +3673,6 @@ func TestReceiptsWithoutCacheStopAtRetiredHistory(t *testing.T) {
 	}
 }
 
-// TestReceiptsBelowTheCacheAreReexecuted covers a receipt cache retired on a shorter
-// window than state history: the older blocks are still served, by re-execution.
-//
 // Not parallel: it changes the process-wide schema so that the cache has history files.
 func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
 	enableHistoricalRCache(t)
@@ -3689,7 +3687,7 @@ func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
 		generateBlock: func(m *execmoduletester.ExecModuleTester, block *blockgen.BlockGen) {
 			for range 2 {
 				txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(m.Address), uint256.NewInt(0), 1_000_000,
-					uint256.NewInt(m.Genesis.BaseFee().Uint64()), logOnCreate), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+					m.Genesis.BaseFee(), logOnCreate), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
 				require.NoError(t, err)
 				block.AddTx(txn)
 			}
@@ -3703,14 +3701,24 @@ func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
 			res, err := ep.call(ctx, newPruneGatingAPIs(setup.tester), old)
 			require.NoError(t, err)
 			require.NotNil(t, res)
+			switch r := res.(type) {
+			case LogsResult:
+				res = r.Logs
+			case map[string]any:
+				if receipts, ok := r["receipts"]; ok {
+					res = receipts
+				}
+			}
+			if reflect.TypeOf(res).Kind() == reflect.Slice {
+				require.Len(t, res, 2, "one entry per transaction")
+			}
 		})
 	}
 
-	number := new(big.Int).SetUint64(old.num)
-	for name, crit := range map[string]filters.FilterCriteria{
-		"all logs": {FromBlock: number, ToBlock: number},
-		"by topic": {FromBlock: number, ToBlock: number, Topics: [][]common.Hash{{topic}}},
-	} {
+	m := setup.tester
+	byTopic := blockFilter(old.num)
+	byTopic.Topics = [][]common.Hash{{topic}}
+	for name, crit := range map[string]filters.FilterCriteria{"all logs": blockFilter(old.num), "by topic": byTopic} {
 		requireLogs := func(t *testing.T, logs types.Logs, err error) {
 			t.Helper()
 			require.NoError(t, err)
@@ -3723,11 +3731,11 @@ func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
 			require.Equal(t, old.txHash, logs[0].TxHash)
 		}
 		t.Run("eth_getLogs "+name, func(t *testing.T) {
-			logs, err := logsOf(newPruneGatingAPIs(setup.tester).eth.GetLogs(ctx, crit))
+			logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(ctx, crit))
 			requireLogs(t, logs, err)
 		})
 		t.Run("erigon_getLatestLogs "+name, func(t *testing.T) {
-			logs, err := newPruneGatingAPIs(setup.tester).erigon.GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 2})
+			logs, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 2})
 			slices.Reverse(logs)
 			requireLogs(t, logs, err)
 		})
