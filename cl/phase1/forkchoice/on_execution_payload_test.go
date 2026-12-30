@@ -6302,6 +6302,44 @@ func TestHeadV2PayloadArrivalDoesNotDuplicateStageEvent(t *testing.T) {
 	require.Equal(t, []string{"empty", "full"}, statuses, "payload integration followed by the forkchoice stage must emit full once")
 }
 
+func TestPayloadArrivalDuringCatchUpSelectsNoHead(t *testing.T) {
+	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
+	root := envelope.Message.BeaconBlockRoot
+	for _, test := range []struct {
+		name          string
+		age           uint64
+		headPublished bool
+		wantHeads     int
+	}{
+		{name: "old block", age: cfg.SlotsPerEpoch + 1},
+		{name: "recent block", age: cfg.SlotsPerEpoch, wantHeads: 1},
+		{name: "old block is the published head", age: cfg.SlotsPerEpoch + 1, headPublished: true, wantHeads: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPayloadVoteTestStore(t, root, true, false)
+			f.beaconCfg = cfg
+			f.forkGraph = &persistedEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: blockState, block: block}, hasEnvelope: true}
+			f.syncedDataManager = synced_data.NewSyncedDataManager(cfg, true)
+			if test.headPublished {
+				require.NoError(t, f.syncedDataManager.OnHeadStateWithBlockRoot(blockState, root))
+			}
+			f.emitters = beaconevents.NewEventEmitter()
+			f.headHash, f.headSlot, f.headPayloadStatus = root, block.Block.Slot, cltypes.PayloadStatusFull
+			f.setTimeWithSlotStartsRun((block.Block.Slot + test.age) * cfg.SecondsPerSlot * 1000)
+			operationEvents := make(chan *beaconevents.EventStream, 8)
+			defer f.emitters.Operation().Subscribe(operationEvents).Unsubscribe()
+			headEvents := make(chan *beaconevents.EventStream, 8)
+			defer f.emitters.State().SubscribeHeadV2(headEvents).Unsubscribe()
+
+			f.emitExecutionPayloadIntegrationEvents(root, envelope)
+
+			require.Len(t, operationEvents, 2)
+			require.Len(t, headEvents, test.wantHeads)
+			require.Equal(t, test.wantHeads == 1, f.selectedHead.Load() != nil)
+		})
+	}
+}
+
 func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
 	root := envelope.Message.BeaconBlockRoot
