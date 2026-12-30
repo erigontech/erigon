@@ -159,7 +159,7 @@ func ExecuteBlockEphemerally(
 		}
 
 		if err != nil {
-			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) {
+			if !vmConfig.StatelessExec || errors.Is(err, ErrExecPanic) || ibs.StateReadError() != nil {
 				return nil, fmt.Errorf("could not apply txn %d from block %d [%v]: %w", i, block.NumberU64(), txn.Hash().Hex(), err)
 			}
 			ibs.ResetIO()
@@ -291,6 +291,11 @@ func sysCallContract(evm *vm.EVM, contract accounts.Address, data []byte, chainC
 		// EIP-8037: extra state-gas reservoir on top of the 30M execution budget
 		// so system calls keep their pre-EIP-8037 execution margin.
 		mdGas.State = params.StateGasSystemMaxSstores
+	}
+	if constCall {
+		defer ibs.IsolateTransientStorage()()
+	} else {
+		ibs.ClearTransientStorage()
 	}
 	ret, _, _, err := evm.Call(
 		msg.From(),

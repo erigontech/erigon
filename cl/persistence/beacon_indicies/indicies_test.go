@@ -333,6 +333,34 @@ func TestReadParentBlockRoot(t *testing.T) {
 	require.Equal(t, mockParentRoot, retrieveParentRoot)
 }
 
+func TestDeleteCanonicalRootsBetweenKeepsTheRowsOutsideTheOpenRange(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	tx, err := db.BeginRw(context.Background())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	slots := []uint64{5, 6, 8, 10}
+	for _, slot := range slots {
+		require.NoError(t, MarkRootCanonical(tx, slot, common.Hash{byte(slot)}))
+	}
+	remaining := func() []uint64 {
+		var got []uint64
+		for _, slot := range slots {
+			root, err := ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			if root != (common.Hash{}) {
+				got = append(got, slot)
+			}
+		}
+		return got
+	}
+
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 6))
+	require.Equal(t, slots, remaining(), "adjacent slots leave no gap")
+	require.NoError(t, DeleteCanonicalRootsBetween(tx, 5, 10))
+	require.Equal(t, []uint64{5, 10}, remaining())
+}
+
 func TestTruncateCanonicalChain(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -473,7 +501,7 @@ func TestPruneBlocksRemovesAllBlocksBeforeSlot(t *testing.T) {
 	}
 
 	var blocks []storedBlock
-	for _, slot := range []uint64{1, 2, 3, 4} {
+	for _, slot := range []uint64{0, 1, 2, 3, 4} {
 		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 		block.Block.Slot = slot
 		block.EncodingSizeSSZ()
@@ -705,4 +733,83 @@ func TestReadCanonicalBlockRootIgnoresASlotBeyondTheKeyRange(t *testing.T) {
 	got, err = ReadCanonicalBlockRoot(tx, 1<<32+5)
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, got)
+}
+
+type pruneSeekTx struct {
+	kv.RwTx
+	starts [][]byte
+}
+
+func (tx *pruneSeekTx) RwCursor(table string) (cursor kv.RwCursor, err error) {
+	if cursor, err = tx.RwTx.RwCursor(table); err == nil && table == kv.BeaconBlocks {
+		cursor = pruneSeekCursor{cursor, tx}
+	}
+	return cursor, err
+}
+
+type pruneSeekCursor struct {
+	kv.RwCursor
+	tx *pruneSeekTx
+}
+
+func (c pruneSeekCursor) Seek(key []byte) ([]byte, []byte, error) {
+	c.tx.starts = append(c.tx.starts, bytes.Clone(key))
+	return c.RwCursor.Seek(key)
+}
+
+func TestPruneBlocksRangeSeeksToLowerBoundAndCountsOnlyCoveredRows(t *testing.T) {
+	for _, tc := range []struct {
+		from, first uint64
+		limit, tail int
+	}{
+		{257, 257, 2, 2},
+		{1<<32 + 19, 1<<32 + 24, 3, 1},
+	} {
+		t.Run(fmt.Sprint(tc.from), func(t *testing.T) {
+			_, tx := mdbxtest.NewTestTx(t)
+			to := tc.first + 11
+			rows := func(slot uint64, count int) [][]byte {
+				var keys [][]byte
+				for i := range count {
+					root := common.BytesToHash(dbutils.EncodeBlockNumber(uint64(i)))
+					key := dbutils.BlockBodyKey(slot, root)
+					require.NoError(t, tx.Put(kv.BeaconBlocks, key, []byte{1}))
+					keys = append(keys, key)
+				}
+				return keys
+			}
+			below := rows(tc.from-1, tc.limit+1)
+			first := rows(tc.first, tc.limit)
+			last := rows(to-1, tc.tail)
+			above := rows(to, tc.limit+1)
+			check := func(keys [][]byte, want bool) {
+				t.Helper()
+				for _, key := range keys {
+					present, err := tx.Has(kv.BeaconBlocks, key)
+					require.NoError(t, err)
+					require.Equal(t, want, present, "key %x present=%t", key, present)
+				}
+			}
+			for _, end := range []uint64{tc.from - 1, tc.from} {
+				deleted, more, err := PruneBlocksRange(tx, tc.from, end, tc.limit)
+				require.NoError(t, err)
+				require.Zero(t, deleted, "rows deleted from empty range [%d, %d)", tc.from, end)
+				require.False(t, more, "hasMore for empty range [%d, %d)", tc.from, end)
+			}
+			for batch, wantDeleted := range []int{tc.limit, tc.tail, 0} {
+				trace := &pruneSeekTx{RwTx: tx}
+				deleted, more, err := PruneBlocksRange(trace, tc.from, to, tc.limit)
+				require.NoError(t, err)
+				require.Equal(t, wantDeleted, deleted, "deleted in batch %d", batch)
+				require.Equal(t, batch == 0, more, "hasMore after batch %d", batch)
+				check(below, true)
+				check(first, false)
+				check(last, batch == 0)
+				check(above, true)
+				require.NotEmpty(t, trace.starts, "cursor did not seek")
+				suffix, found := bytes.CutPrefix(trace.starts[0], dbutils.EncodeBlockNumber(tc.from))
+				require.Truef(t, found && len(bytes.TrimRight(suffix, "\x00")) == 0, "first cursor position %x, want slot %d", trace.starts[0], tc.from)
+			}
+		})
+	}
 }

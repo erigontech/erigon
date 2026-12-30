@@ -648,6 +648,7 @@ func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconS
 		return false, err
 	}
 	if err := forkchoice.ValidatePayloadBlobHashes(env.Message.Payload, bid.VersionedHashes()); err != nil {
+		execution_client.ScheduleBlockPurgeIfBlobsInvalid(cfg.executionClient, env.Message.Payload)
 		cfg.forkChoice.RecordGloasPayloadResult(anchorRoot, env.Message.Payload, execution_client.PayloadStatusInvalidated, err)
 		return true, fmt.Errorf("%w: anchor payload validation failed: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
@@ -655,27 +656,9 @@ func validateAndRecordAnchorEnvelope(cfg *Cfg, anchorState *state.CachingBeaconS
 }
 
 func verifyAnchorEnvelopeSignature(beaconCfg *clparams.BeaconChainConfig, anchorState *state.CachingBeaconState, env *cltypes.SignedExecutionPayloadEnvelope, slot uint64) error {
-	var pk [48]byte
-	if env.Message.BuilderIndex == clparams.BuilderIndexSelfBuild {
-		proposerIndex := anchorState.LatestBlockHeader().ProposerIndex
-		validator, err := anchorState.ValidatorForValidatorIndex(int(proposerIndex))
-		if err != nil {
-			return fmt.Errorf("proposer validator: %w", err)
-		}
-		pk = validator.PublicKey()
-	} else {
-		builders := anchorState.GetBuilders()
-		if builders == nil {
-			return errors.New("builders not found")
-		}
-		if env.Message.BuilderIndex >= uint64(builders.Len()) {
-			return fmt.Errorf("builder index %d out of range", env.Message.BuilderIndex)
-		}
-		builder := builders.Get(int(env.Message.BuilderIndex))
-		if builder == nil {
-			return errors.New("builder not found")
-		}
-		pk = builder.Pubkey
+	pk, err := forkchoice.EnvelopeSignerPubkey(anchorState, env.Message.BuilderIndex, anchorState.LatestBlockHeader().ProposerIndex)
+	if err != nil {
+		return err
 	}
 	epoch := state.GetEpochAtSlot(beaconCfg, slot)
 	domain, err := anchorState.GetDomain(beaconCfg.DomainBeaconBuilder, epoch)
