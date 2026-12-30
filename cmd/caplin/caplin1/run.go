@@ -479,7 +479,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
-	das.InitEarliestAvailableSlot(peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
+	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
+	defer stopCleanup()
+	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
 	var envelopeRebuilder interface {
 		handlers.EnvelopeRebuilder
 		Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
@@ -750,6 +752,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		peerDas,
 	)
 	defer stageCfg.Close()
+	stopMaintenance := stageCfg.StartSidecarMaintenance(ctx, logger)
+	defer stopMaintenance()
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")

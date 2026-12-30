@@ -45,6 +45,10 @@ var (
 	// empty contract behind.
 	ErrNoCodeAfterDeploy = errors.New("no contract code after deployment")
 
+	// ErrEventSignatureMismatch is returned when the first topic of a log is missing
+	// or is not the ID of the event being unpacked.
+	ErrEventSignatureMismatch = errors.New("event signature mismatch")
+
 	// ErrNotFound is returned by API methods if the requested item does not exist.
 	ErrNotFound = errors.New("not found")
 )
