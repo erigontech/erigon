@@ -280,6 +280,17 @@ func TestPeerEventBackpressure(t *testing.T) {
 	}
 }
 
+func TestMessagesSingleSourceUsesUpstreamStream(t *testing.T) {
+	client := sentryproto.NewMockSentryClient(gomock.NewController(t))
+	_, upstream := libsentry.NewSentryStream[*sentryproto.InboundMessage](t.Context())
+	request := &sentryproto.MessagesRequest{}
+	client.EXPECT().Messages(gomock.Any(), request).Return(upstream, nil)
+	mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{client})
+	stream, err := mux.Messages(t.Context(), request)
+	require.NoError(t, err)
+	require.Same(t, upstream, stream)
+}
+
 func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctrl := gomock.NewController(t)

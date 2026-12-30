@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
+	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
 
 func TestPublisher(t *testing.T) {
@@ -231,7 +232,7 @@ func newPublisherTest(t *testing.T) publisherTest {
 		peerTracker:          peerTracker,
 		peerEventRegistrar:   peerEventRegistrar,
 		publisher:            publisher,
-		peerEventStream:      make(chan *sentryproto.PeerEvent),
+		peerEventStream:      mockTrackerStream(t, peerEventRegistrar),
 		newBlockHashesStream: make(chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]),
 		newBlockStream:       make(chan *DecodedInboundMessage[*eth.NewBlockPacket]),
 		sentryClient:         sentryClient,
@@ -239,7 +240,6 @@ func newPublisherTest(t *testing.T) publisherTest {
 		capturedSendsMu:      &sync.Mutex{},
 	}
 
-	test.mockPeerEvents(test.peerEventStream)
 	test.mockNewBlockHashesEvents(test.newBlockHashesStream)
 	test.mockNewBlockEvents(test.newBlockStream)
 	test.captureSends(test.capturedSendsPtr)
@@ -250,7 +250,7 @@ type publisherTest struct {
 	t                    *testing.T
 	peerTracker          *PeerTracker
 	peerEventRegistrar   *MockpeerEventRegistrar
-	peerEventStream      chan *sentryproto.PeerEvent
+	peerEventStream      *libsentry.SentryStreamS[*sentryproto.PeerEvent]
 	newBlockHashesStream chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]
 	newBlockStream       chan *DecodedInboundMessage[*eth.NewBlockPacket]
 	sentryClient         *direct.MockSentryClient
@@ -259,29 +259,8 @@ type publisherTest struct {
 	publisher            *Publisher
 }
 
-func (pt publisherTest) mockPeerEvents(events <-chan *sentryproto.PeerEvent) {
-	pt.peerEventRegistrar.EXPECT().
-		RegisterPeerEventObserver(gomock.Any(), gomock.Any()).
-		DoAndReturn(func(observer event.Observer[*sentryproto.PeerEvent], opts ...RegisterOpt) UnregisterFunc {
-			ctx, cancel := context.WithCancel(context.Background())
-			go func() {
-				for {
-					select {
-					case <-ctx.Done():
-						return
-					case event := <-events:
-						observer(event)
-					}
-				}
-			}()
-
-			return UnregisterFunc(cancel)
-		}).
-		Times(1)
-}
-
 func (pt publisherTest) peerEvent(e *sentryproto.PeerEvent) {
-	sendEvent(pt.t.Context(), pt.t, pt.peerEventStream, e)
+	require.NoError(pt.t, pt.peerEventStream.Send(e))
 }
 
 func (pt publisherTest) mockNewBlockHashesEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {

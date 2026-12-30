@@ -10,10 +10,10 @@
 package p2p
 
 import (
+	context "context"
 	reflect "reflect"
 
 	event "github.com/erigontech/erigon/common/event"
-	sentryproto "github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	eth "github.com/erigontech/erigon/p2p/protocols/eth"
 	gomock "go.uber.org/mock/gomock"
 )
@@ -118,45 +118,40 @@ func (c *MockpeerEventRegistrarRegisterNewBlockObserverCall) DoAndReturn(f func(
 	return c
 }
 
-// RegisterPeerEventObserver mocks base method.
-func (m *MockpeerEventRegistrar) RegisterPeerEventObserver(observer event.Observer[*sentryproto.PeerEvent], opts ...RegisterOpt) UnregisterFunc {
+// RegisterPeerTracker mocks base method.
+func (m *MockpeerEventRegistrar) RegisterPeerTracker(ctx context.Context, pt *PeerTracker) UnregisterFunc {
 	m.ctrl.T.Helper()
-	varargs := []any{observer}
-	for _, a := range opts {
-		varargs = append(varargs, a)
-	}
-	ret := m.ctrl.Call(m, "RegisterPeerEventObserver", varargs...)
+	ret := m.ctrl.Call(m, "RegisterPeerTracker", ctx, pt)
 	ret0, _ := ret[0].(UnregisterFunc)
 	return ret0
 }
 
-// RegisterPeerEventObserver indicates an expected call of RegisterPeerEventObserver.
-func (mr *MockpeerEventRegistrarMockRecorder) RegisterPeerEventObserver(observer any, opts ...any) *MockpeerEventRegistrarRegisterPeerEventObserverCall {
+// RegisterPeerTracker indicates an expected call of RegisterPeerTracker.
+func (mr *MockpeerEventRegistrarMockRecorder) RegisterPeerTracker(ctx, pt any) *MockpeerEventRegistrarRegisterPeerTrackerCall {
 	mr.mock.ctrl.T.Helper()
-	varargs := append([]any{observer}, opts...)
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RegisterPeerEventObserver", reflect.TypeOf((*MockpeerEventRegistrar)(nil).RegisterPeerEventObserver), varargs...)
-	return &MockpeerEventRegistrarRegisterPeerEventObserverCall{Call: call}
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "RegisterPeerTracker", reflect.TypeOf((*MockpeerEventRegistrar)(nil).RegisterPeerTracker), ctx, pt)
+	return &MockpeerEventRegistrarRegisterPeerTrackerCall{Call: call}
 }
 
-// MockpeerEventRegistrarRegisterPeerEventObserverCall wrap *gomock.Call
-type MockpeerEventRegistrarRegisterPeerEventObserverCall struct {
+// MockpeerEventRegistrarRegisterPeerTrackerCall wrap *gomock.Call
+type MockpeerEventRegistrarRegisterPeerTrackerCall struct {
 	*gomock.Call
 }
 
 // Return rewrite *gomock.Call.Return
-func (c *MockpeerEventRegistrarRegisterPeerEventObserverCall) Return(arg0 UnregisterFunc) *MockpeerEventRegistrarRegisterPeerEventObserverCall {
+func (c *MockpeerEventRegistrarRegisterPeerTrackerCall) Return(arg0 UnregisterFunc) *MockpeerEventRegistrarRegisterPeerTrackerCall {
 	c.Call = c.Call.Return(arg0)
 	return c
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockpeerEventRegistrarRegisterPeerEventObserverCall) Do(f func(event.Observer[*sentryproto.PeerEvent], ...RegisterOpt) UnregisterFunc) *MockpeerEventRegistrarRegisterPeerEventObserverCall {
+func (c *MockpeerEventRegistrarRegisterPeerTrackerCall) Do(f func(context.Context, *PeerTracker) UnregisterFunc) *MockpeerEventRegistrarRegisterPeerTrackerCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockpeerEventRegistrarRegisterPeerEventObserverCall) DoAndReturn(f func(event.Observer[*sentryproto.PeerEvent], ...RegisterOpt) UnregisterFunc) *MockpeerEventRegistrarRegisterPeerEventObserverCall {
+func (c *MockpeerEventRegistrarRegisterPeerTrackerCall) DoAndReturn(f func(context.Context, *PeerTracker) UnregisterFunc) *MockpeerEventRegistrarRegisterPeerTrackerCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

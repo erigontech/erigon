@@ -25,7 +25,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
@@ -71,12 +70,7 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
-		newPeerEventObserver(pt), func(opts *registerOptions) {
-			opts.replayConnectedCtx = ctx
-			opts.tracker = pt
-		},
-	)
+	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerTracker(ctx, pt)
 	defer peerEventUnreg()
 
 	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
@@ -201,8 +195,6 @@ func (pt *PeerTracker) progress(id PeerId) *peerSyncProgress {
 }
 
 func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
-	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
-
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
@@ -210,6 +202,8 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 }
 
 func (pt *PeerTracker) peerDisconnected(peerId *PeerId) {
+	pt.logger.Trace(peerTrackerLogPrefix("peer disconnected"), "peerId", peerId.String())
+
 	delete(pt.peerSyncProgresses, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
@@ -262,18 +256,6 @@ func (pt *PeerTracker) updatePeerSyncProgress(peerId *PeerId, update func(psp *p
 	}
 	update(p)
 	pt.saveWithdrawn(*peerId, p)
-}
-
-func newPeerEventObserver(pt *PeerTracker) event.Observer[*sentryproto.PeerEvent] {
-	return func(message *sentryproto.PeerEvent) {
-		peerId := PeerIdFromH512(message.PeerId)
-		switch message.EventId {
-		case sentryproto.PeerEvent_Connect:
-			pt.PeerConnected(peerId)
-		case sentryproto.PeerEvent_Disconnect:
-			pt.PeerDisconnected(peerId)
-		}
-	}
 }
 
 func newBlockHashAnnouncesObserver(pt *PeerTracker) event.Observer[*DecodedInboundMessage[*eth.NewBlockHashesPacket]] {

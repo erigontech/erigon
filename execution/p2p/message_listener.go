@@ -63,7 +63,6 @@ func WithReplayConnected(ctx context.Context) RegisterOpt {
 
 type registerOptions struct {
 	replayConnectedCtx context.Context
-	tracker            *PeerTracker
 }
 
 func applyRegisterOptions(opts []RegisterOpt) *registerOptions {
@@ -161,13 +160,6 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 		return ml.peerEventObservers.Register(observer)
 	}
 	ctx, cancel := context.WithCancel(options.replayConnectedCtx)
-	if options.tracker != nil {
-		wait := ml.trackPeerSources(ctx, options.tracker)
-		return func() {
-			cancel()
-			wait()
-		}
-	}
 	// Public observers may unregister themselves from inside the callback.
 	go ml.listenPeerEvents(ctx, ml.sentryClient, uuid.New().String(), func(_ context.Context, msg *sentryproto.PeerEvent) error {
 		observer(msg)
@@ -177,7 +169,8 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 }
 
 // The tracker lock covers both source membership and the peers visible to readers.
-func (ml *MessageListener) trackPeerSources(ctx context.Context, pt *PeerTracker) func() {
+func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTracker) UnregisterFunc {
+	ctx, cancel := context.WithCancel(ctx)
 	counts := make(map[PeerId]int)
 	var wg sync.WaitGroup
 	for _, source := range libsentry.PeerEventSources(ml.sentryClient) {
@@ -245,7 +238,10 @@ func (ml *MessageListener) trackPeerSources(ctx context.Context, pt *PeerTracker
 		}
 		wg.Go(func() { ml.listenPeerEvents(ctx, source, uuid.New().String(), handle) })
 	}
-	return wg.Wait
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
@@ -417,7 +413,10 @@ func handleInboundMessageDecodeError(
 	}
 
 	logger.Debug(messageListenerLogPrefix("penalizing peer - invalid rlp"), "peerId", peerId, "err", err)
-	if penalizeErr := peerPenalizer.Penalize(ctx, peerId); penalizeErr != nil {
+	// Penalization reaches all sentries. Bound the wait before reading the next reply.
+	penaltyCtx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	if penalizeErr := peerPenalizer.Penalize(penaltyCtx, peerId); penalizeErr != nil {
 		return fmt.Errorf("%w: %w", penalizeErr, err)
 	}
 	return err

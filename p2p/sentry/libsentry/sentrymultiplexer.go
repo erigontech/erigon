@@ -480,6 +480,9 @@ func (m *sentryMultiplexer) SendMessageToAll(ctx context.Context, in *sentryprot
 }
 
 func (m *sentryMultiplexer) Messages(ctx context.Context, in *sentryproto.MessagesRequest, opts ...grpc.CallOption) (sentryproto.Sentry_MessagesClient, error) {
+	if len(m.clients) == 1 {
+		return m.clients[0].Messages(ctx, in, opts...)
+	}
 	return streamFanIn(ctx, m.clients,
 		func(gctx context.Context, client *client) (sentryproto.Sentry_MessagesClient, error) {
 			return client.Messages(gctx, in, opts...)
