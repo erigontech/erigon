@@ -70,6 +70,7 @@ func testRemovalsShareUpdates[R interface{ GetAck() bool }](t *testing.T, server
 	close(server.resume)
 	synctest.Wait()
 	require.EqualValues(t, 2, server.sent.Load(), "updates for all removals")
+	require.True(t, (*server.last.Load()).GetAck(), "the update asks for an ack")
 }
 
 func TestLogsRemovalsShareRemoteUpdates(t *testing.T) {
