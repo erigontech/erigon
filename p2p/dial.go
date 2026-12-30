@@ -210,14 +210,25 @@ func (d *dialScheduler) stop() {
 	d.wg.Wait()
 }
 
-// addStatic adds a static dial candidate.
+// addStatic adds a static dial candidate. A known one is updated, unless n has no
+// endpoint that may be dialed.
 func (d *dialScheduler) addStatic(n *enode.Node) {
+	// Hold the lock during the send, so that concurrent calls update staticByID and the
+	// dial loop in the same order.
 	d.staticByIDMu.Lock()
+	defer d.staticByIDMu.Unlock()
+	known := d.staticByID[n.ID()]
+	if known != nil && !d.hasAllowedEndpoint(n) {
+		return
+	}
+	// String prints the hostname instead of the IP when a node has both.
+	if known != nil && n.String() == known.String() && n.IPAddr() == known.IPAddr() {
+		return
+	}
 	if d.staticByID == nil {
 		d.staticByID = make(map[enode.ID]*enode.Node)
 	}
 	d.staticByID[n.ID()] = n
-	d.staticByIDMu.Unlock()
 	select {
 	case d.addStaticCh <- n:
 	case <-d.ctx.Done():
@@ -227,8 +238,8 @@ func (d *dialScheduler) addStatic(n *enode.Node) {
 // removeStatic removes a static dial candidate.
 func (d *dialScheduler) removeStatic(n *enode.Node) {
 	d.staticByIDMu.Lock()
+	defer d.staticByIDMu.Unlock()
 	delete(d.staticByID, n.ID())
-	d.staticByIDMu.Unlock()
 	select {
 	case d.remStaticCh <- n:
 	case <-d.ctx.Done():
@@ -354,9 +365,6 @@ loop:
 			id := node.ID()
 			_, exists := d.static[id]
 			d.log.Trace("[p2p] Adding static node", "id", id, "ip", node.IP(), "added", !exists)
-			if exists {
-				continue loop
-			}
 			task := newDialTask(node, staticDialedConn)
 			d.static[id] = task
 			if d.checkDial(node) == nil {
@@ -483,6 +491,12 @@ func (d *dialScheduler) checkDial(n *enode.Node) error {
 		return errRecentlyDialed
 	}
 	return nil
+}
+
+// hasAllowedEndpoint reports whether n has a TCP endpoint that netRestrict allows.
+func (d *dialScheduler) hasAllowedEndpoint(n *enode.Node) bool {
+	_, ok := n.TCPEndpoint()
+	return ok && (d.netRestrict == nil || d.netRestrict.Contains(n.IP()))
 }
 
 // startStaticDials starts n static dial tasks.

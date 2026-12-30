@@ -61,4 +61,7 @@ func TestCompactToKeybytes(t *testing.T) {
 	compact = common.FromHex("005a7c")
 	keybytes = CompactToKeybytes(compact)
 	assert.Equal(t, Keybytes{common.FromHex("5a7c"), false, false}, keybytes)
+	assert.Equal(t, Keybytes{}, CompactToKeybytes(nil))
+	_, err := decodeCompactKey(nil)
+	assert.Error(t, err)
 }

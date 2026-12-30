@@ -101,6 +101,26 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+type RejectingHeaderEngine struct {
+	rules.Engine
+	RejectedHash common.Hash
+	Err          error
+	Resume       <-chan struct{}
+}
+
+func (e *RejectingHeaderEngine) VerifyHeader(chain rules.ChainHeaderReader, header *types.Header, seal bool) error {
+	if header.Hash() != e.RejectedHash {
+		return e.Engine.VerifyHeader(chain, header, seal)
+	}
+	if e.Resume != nil {
+		<-e.Resume
+	}
+	if e.Err != nil {
+		return e.Err
+	}
+	return rules.ErrInvalidBlock
+}
+
 type StateChangesClient interface {
 	StateChanges(ctx context.Context, in *remoteproto.StateChangeRequest, opts ...grpc.CallOption) (remoteproto.KV_StateChangesClient, error)
 }

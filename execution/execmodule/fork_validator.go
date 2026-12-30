@@ -306,9 +306,6 @@ func (fv *ForkValidator) ValidatePayload(ctx context.Context, sd *execctx.Shared
 	return
 }
 
-// clear wipes out current extending fork data, this method is called after fcu is called,
-// because fcu decides what the head is and after the call is done all the non-chosen forks are
-// to be considered obsolete.
 func (fv *ForkValidator) clear() {
 	fv.extendingForkHeadHash = common.Hash{}
 	fv.extendingForkNumber = 0
@@ -323,6 +320,24 @@ func (fv *ForkValidator) ClearWithUnwind() {
 	fv.lock.Lock()
 	defer fv.lock.Unlock()
 	fv.clear()
+}
+
+func (fv *ForkValidator) discardForkContainingBlock(hash common.Hash) error {
+	fv.lock.Lock()
+	defer fv.lock.Unlock()
+	if fv.sharedDom == nil {
+		return nil
+	}
+	overlay := fv.sharedDom.BlockOverlay()
+	if overlay == nil {
+		return nil
+	}
+	copied, err := overlay.NewReadView(nil).Has(kv.HeaderNumber, hash[:])
+	if err != nil || !copied {
+		return err
+	}
+	fv.clear()
+	return nil
 }
 
 // validateAndStorePayload validate and store a payload fork chain if such chain results valid.

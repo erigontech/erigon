@@ -619,8 +619,16 @@ func (d *Decompressor) checkFileLenChange() {
 }
 
 func (d *Decompressor) Close() {
+	if f := d.ReleaseFile(); f != nil {
+		if err := f.Close(); err != nil {
+			log.Log(dbg.FileCloseLogLevel, "close", "err", err, "file", d.FileName(), "stack", dbg.Stack())
+		}
+	}
+}
+
+func (d *Decompressor) ReleaseFile() *os.File {
 	if d == nil || d.f == nil {
-		return
+		return nil
 	}
 	d.checkFileLenChange()
 	if rb := d.residency.Load(); rb != nil {
@@ -630,16 +638,14 @@ func (d *Decompressor) Close() {
 	if err := d._mmapHandle.Unmap(); err != nil {
 		log.Log(dbg.FileCloseLogLevel, "unmap", "err", err, "file", d.FileName(), "stack", dbg.Stack())
 	}
-	if err := d.f.Close(); err != nil {
-		log.Log(dbg.FileCloseLogLevel, "close", "err", err, "file", d.FileName(), "stack", dbg.Stack())
-	}
-
+	f := d.f
 	d.f = nil
 	d.data = nil
 	d.posDict = nil
 	d.dict = nil
 	d.patArena = nil
 	d.posArena = nil
+	return f
 }
 
 func (d *Decompressor) FilePath() string { return d.filePath }

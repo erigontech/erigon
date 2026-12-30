@@ -167,9 +167,11 @@ func TestAuthorizationRecoveryRevalidatesBalance(t *testing.T) {
 type stateViewProbe struct {
 	kvcache.Cache
 	onView func()
+	views  int
 }
 
 func (c *stateViewProbe) View(ctx context.Context, tx kv.TemporalTx) (kvcache.CacheView, error) {
+	c.views++
 	view, err := c.Cache.View(ctx, tx)
 	if err == nil && c.onView != nil {
 		callback := c.onView
@@ -532,4 +534,30 @@ func TestAuthorizationRecoveryIsCached(t *testing.T) {
 			require.Equal(t, 1, probe.reads, "authorization recovery must not repeat for the same transaction")
 		})
 	}
+}
+
+func TestSetCodeChecksReservationBeforeLaterSenderPenalty(t *testing.T) {
+	ctx, pool, _, _ := newTestPool(t)
+	holderSender, candidateSender := common.Address{1}, common.Address{3}
+	change := newBlockChangeForAccounts(common.Hash{1}, 0, holderSender, candidateSender)
+	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.cfg.AccountSlots = 1
+
+	holder, auth := newTestSetCodeWithAuthorization(t, pool.chainID, 1)
+	reasons := submitRemoteTxns(t, pool, holderSender, newTestSenderTxnSlot(t, holderSender, 0), holder)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.Success}, reasons)
+	require.Contains(t, pool.auths, auth)
+
+	candidate := newTestSetCodeTxnSlot(0, 0, 1, 2, 100_000)
+	candidate.Txn.(*types.SetCodeTransaction).Authorizations = holder.Txn.GetAuthorizations()
+	var batch TxnSlots
+	batch.Append(encodeRemoteTxn(t, candidate), candidateSender[:], false)
+	batch.Append(newTestSenderTxnSlot(t, holderSender, 2), holderSender[:], false)
+	pool.AddRemoteTxns(ctx, batch, nil, nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.ErrAuthorityReserved, txpoolcfg.Spammer}, reasons)
+	require.NotContains(t, pool.byHash, string(candidate.IDHash[:]))
+	require.NotContains(t, pool.byHash, string(holder.IDHash[:]))
+	require.NotContains(t, pool.auths, auth)
 }
