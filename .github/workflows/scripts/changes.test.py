@@ -69,7 +69,17 @@ class Changes(unittest.TestCase):
                          dict(code="false", docs_site="false", pq="false"))
         self.assertEqual(self.run_check("Makefile", event="pull_request"),
                          dict(code="true", docs_site="false", pq="true"))
-        self.assertEqual(self.run_check(event="pull_request", modes={"main.go": None, "docs/a.md": "100644"})["code"], "true")
+
+    def test_deletions_and_renames(self):
+        for event in ["pull_request", "merge_group"]:
+            with self.subTest(event=event):
+                page = {"docs/site/docs/a.mdx": None}
+                self.assertEqual(self.run_check(event=event, modes=page), docs)
+                self.assertEqual(self.run_check(event=event, modes={**page, "docs/site/docs/new.md": "100644"}), docs)
+                moved_code = {"main.go": None, "docs/site/docs/new.md": "100644"}
+                self.assertEqual(self.run_check(event=event, modes=moved_code)["code"], "true")
+        self.assertEqual(self.run_check(modes={"ChangeLog.md": None}), docs)
+        self.assertEqual(self.run_check(modes={"ChangeLog.md": None, "docs/site/docs/new.md": "100644"}), docs)
 
     def test_mixed_group(self):
         self.assertEqual(self.run_check("main.go", "ChangeLog.md"), full)
@@ -93,15 +103,22 @@ class Changes(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path), full)
                 self.assertEqual(self.run_check(path, event="pull_request")["code"], "true")
-        for mode in ["100755", "120000", None]:
+        for mode in ["100755", "120000"]:
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_check(modes={"ChangeLog.md": mode}), full)
-        self.assertEqual(self.run_check(modes={"ChangeLog.md": None, "docs/site/docs/new.md": "100644"}), full)
+
+    def test_queue_branch(self):
+        queue = next(step for step in steps if step.get("id") == "queue")
+        output = self.root / "output"
+        for branch, expected in [("main", "strategy=ALLGREEN"), ("Main", ""), ("release/3.9", "")]:
+            with self.subTest(branch=branch):
+                output.write_text("")
+                env = dict(os.environ, BASE_REF=f"refs/heads/{branch}", GITHUB_OUTPUT=str(output))
+                subprocess.run(["bash", "-ec", "gh() { echo ALLGREEN; }\n" + queue["run"]], env=env, check=True)
+                self.assertEqual(output.read_text().strip(), expected)
+        self.assertEqual(queue["env"]["BASE_REF"], "${{ github.event.merge_group.base_ref }}")
 
     def test_gate(self):
-        queue = next(step for step in steps if step.get("id") == "queue")
-        self.assertEqual(queue["if"],
-                         "github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'")
         self.assertEqual(check["env"]["QUEUE_STRATEGY"], "${{ steps.queue.outputs.strategy }}")
         self.assertEqual(check["env"]["GROUP_HEAD"], "${{ github.event.merge_group.head_sha }}")
         self.assertEqual(check["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")

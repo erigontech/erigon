@@ -34,11 +34,12 @@ jobs:
           sparse-checkout: /.github/workflows/changes.yml
 
       - id: queue
-        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
+        if: github.event_name == 'merge_group'
         env:
+          BASE_REF: ${{ github.event.merge_group.base_ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
+          if [[ "$BASE_REF" == refs/heads/main ]] && strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
             -f query='query($owner:String!, $repo:String!) {
               repository(owner:$owner, name:$repo) { mergeQueue(branch:"main") { configuration { mergingStrategy } } }
             }' --jq .data.repository.mergeQueue.configuration.mergingStrategy); then
@@ -77,7 +78,7 @@ jobs:
               fields = raw[:-1].split(b"\0")
               code = site = pq = False
               for header, path in zip(fields[::2], fields[1::2], strict=True):
-                  regular = header.startswith((b":100644 100644 ", b":000000 100644 "))
+                  regular = header.startswith((b":100644 100644 ", b":000000 100644 ", b":100644 000000 "))
                   doc = re.fullmatch(rb"docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|"
                                      rb"[^/\n]+\.md|\.claude/rules/branch-naming\.md", path)
                   code |= not (regular and doc)
