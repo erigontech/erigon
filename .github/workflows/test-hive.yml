@@ -129,9 +129,6 @@ jobs:
       # Build erigon from the checked-out commit, then wrap it with Hive's
       # prebuilt-image client Dockerfile — avoids cloning the ephemeral
       # merge_group ref inside Hive's builder.
-      # Plain docker build (host daemon's persistent cache), not a shared
-      # type=gha scope: many matrix jobs writing one gha scope risks 504s
-      # (cf. the centralized build in test-kurtosis-assertoor.yml).
       - name: Build erigon image from local source
         env:
           DOCKER_BUILDKIT: "1"
@@ -204,7 +201,7 @@ jobs:
             # image-build/registry/clone failure); a completed run is judged on its first result.
             local attempt=1 max_attempts=3
             while true; do
-              if ! ./hive -docker.auth --sim "${1}" --sim.limit="${2}" --sim.limit.exact=false --sim.parallelism=8 --sim.timelimit 15m --docker.output --client erigon 2>&1 | tee output.log; then
+              if ! ./hive -docker.auth --sim "${1}" --sim.limit="${2}" --sim.limit.exact=false --sim.parallelism=${{ runner.environment == 'github-hosted' && 4 || 8 }} --sim.timelimit 15m --docker.output --client erigon 2>&1 | tee output.log; then
                 echo "hive exited non-zero; continuing to parse results from output.log"
               fi
               status_line=$(tail -2 output.log | head -1 | sed -r "s/\x1B\[[0-9;]*[a-zA-Z]//g")
