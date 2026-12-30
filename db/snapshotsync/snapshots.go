@@ -152,7 +152,8 @@ type DirtySegment struct {
 	segType snaptype.Type
 	version snaptype.Version
 
-	frozen bool
+	frozen     bool
+	superseded bool
 
 	canDelete atomic.Bool
 }
@@ -747,7 +748,7 @@ func buildVisibleSegments(dirtySegments *btree.BTreeG[*DirtySegment], hidden map
 	newVisibleSegments := make(VisibleSegments, 0, dirtySegments.Len())
 	dirtySegments.Walk(func(segments []*DirtySegment) bool {
 		for _, sn := range segments {
-			if !sn.IsIndexed() || hidden[sn] {
+			if sn.superseded || !sn.IsIndexed() || hidden[sn] {
 				continue
 			}
 
@@ -1311,35 +1312,49 @@ func snapshotFileNames(path string) ([]string, error) {
 	return names, nil
 }
 
-func checkPrivateBeaconVersions(dir string, names []string, files *snaptype.PrivateBeaconFiles) error {
+func CheckPrivateBeaconInstall(dir string, files *snaptype.PrivateBeaconFiles) error {
+	names, err := snapshotFileNames(dir)
+	if err != nil {
+		return err
+	}
+	_, err = privateBeaconVersions(dir, names, files)
+	return err
+}
+
+func privateBeaconVersions(dir string, names []string, files *snaptype.PrivateBeaconFiles) (map[Range]version.Version, error) {
 	blocks := snaptype.BeaconBlocks
-	local := make(map[Range]*snaptype.FileInfo, len(files.Segments)+1)
+	local := make(map[Range]version.Version, len(files.Segments)+1)
 	for i := range files.Segments {
 		f := &files.Segments[i]
-		local[NewRange(f.From, f.To)] = f
+		if _, found := slices.BinarySearch(names, f.Name()); found {
+			local[NewRange(f.From, f.To)] = f.Version
+		}
 	}
 	if f := files.Pending; f != nil {
-		local[NewRange(f.From, f.To)] = f
+		local[NewRange(f.From, f.To)] = f.Version
 	}
 	for _, name := range names {
 		f, _, ok := snaptype.ParseFileName(dir, name)
 		if !ok || f.Type == nil || f.Type.Enum() != blocks.Enum() || f.To <= f.From || f.Ext != ".seg" && f.Ext != ".idx" {
 			continue
 		}
-		v := blocks.Versions().Current
-		if owned := local[NewRange(f.From, f.To)]; owned != nil {
-			v = owned.Version
-		} else if !files.Legacy || f.To <= files.FirstSlot {
-			continue
+		r := NewRange(f.From, f.To)
+		v, owned := local[r]
+		if !owned {
+			if !files.Legacy || f.To <= files.FirstSlot {
+				continue
+			}
+			v = blocks.Versions().Current
+			if _, found := slices.BinarySearch(names, blocks.FileName(v, f.From, f.To)); !found {
+				continue
+			}
+			local[r] = v
 		}
 		if f.Version.Greater(v) {
-			installed := blocks.FileName(v, f.From, f.To)
-			if _, found := slices.BinarySearch(names, installed); found {
-				return fmt.Errorf("private beacon segment %s conflicts with %s", installed, name)
-			}
+			return nil, fmt.Errorf("private beacon segment %s conflicts with %s", blocks.FileName(v, f.From, f.To), name)
 		}
 	}
-	return nil
+	return local, nil
 }
 
 func (s *VisibleSegment) MatchesBeaconFile(f *snaptype.FileInfo) bool {
@@ -1358,16 +1373,17 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	if replace {
 		detached = s.detachNotInList(fileNames)
 	}
-	var previous []string
-	var unindexed []*DirtySegment
+	type previousSegment struct {
+		sn         *DirtySegment
+		indexed    bool
+		superseded bool
+	}
+	var previous []previousSegment
 	if private != nil && private.Pending != nil {
 		for _, t := range s.enums {
 			s.dirty[t].Walk(func(segments []*DirtySegment) bool {
 				for _, sn := range segments {
-					previous = append(previous, sn.FileName())
-					if !sn.IsIndexed() {
-						unindexed = append(unindexed, sn)
-					}
+					previous = append(previous, previousSegment{sn, sn.IsIndexed(), sn.superseded})
 				}
 				return true
 			})
@@ -1380,11 +1396,16 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 			s.recalcVisibleFiles(alignMin, detached)
 			return
 		}
-		for _, sn := range s.detachNotInList(previous) {
-			sn.close()
+		names := make([]string, 0, len(previous))
+		for _, old := range previous {
+			names = append(names, old.sn.FileName())
+			old.sn.superseded = old.superseded
+			if !old.indexed {
+				old.sn.closeIdx()
+			}
 		}
-		for _, sn := range unindexed {
-			sn.closeIdx()
+		for _, sn := range s.detachNotInList(names) {
+			sn.close()
 		}
 		for _, sn := range detached {
 			s.dirty[sn.Type().Enum()].Set(sn)
@@ -1480,8 +1501,10 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, optimistic bool, priv
 		}
 	}
 
+	var local map[Range]version.Version
 	if private != nil {
-		if err := checkPrivateBeaconVersions(s.dir, dirEntries, private); err != nil {
+		local, err = privateBeaconVersions(s.dir, dirEntries, private)
+		if err != nil {
 			return err
 		}
 	}
@@ -1539,8 +1562,19 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, optimistic bool, priv
 			continue
 		}
 		indexJobs[sn] = struct{}{}
+		indexNames := dirEntries
+		if f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks {
+			v, owned := local[sn.Range]
+			sn.superseded = owned && !segmentVersion.Eq(v)
+			if sn.superseded {
+				continue
+			}
+			if owned {
+				indexNames = []string{snaptype.BeaconBlocks.IdxFileName(v, f.From, f.To)}
+			}
+		}
 		wg.Go(func() error {
-			return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
+			return sn.OpenIdxIfNeed(s.dir, optimistic, indexNames)
 		})
 
 	}
@@ -1839,11 +1873,7 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
 	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
 	if private != nil {
-		names, err := snapshotFileNames(s.dir)
-		if err != nil {
-			return err
-		}
-		if err := checkPrivateBeaconVersions(s.dir, names, private); err != nil {
+		if err := CheckPrivateBeaconInstall(s.dir, private); err != nil {
 			return err
 		}
 	}
@@ -2186,7 +2216,7 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 	var jobs []indexJob
 	for _, t := range s.enums {
 		s.dirty[t].Reverse(func(segment *DirtySegment) bool {
-			if segment.IsIndexed() {
+			if segment.superseded || segment.IsIndexed() {
 				return true
 			}
 			if t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum && hasWrongWordCount(segment) {

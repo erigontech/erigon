@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -818,6 +819,86 @@ func TestOpenFolderServesTheNewerVersionOfARange(t *testing.T) {
 	require.Equal(t, newer, view.BeaconBlocks()[0].Src().FileName())
 }
 
+func markPendingBeacon(t *testing.T, dirs datadir.Dirs, f snaptype.FileInfo) *snaptype.PrivateBeaconFiles {
+	t.Helper()
+	require.NoError(t, os.Rename(f.Path, f.Path+".tmp"))
+	files, err := snaptype.PreparePrivateSegment(dirs.Snap, f)
+	require.NoError(t, err)
+	require.NoError(t, files.WritePending(dirs.Snap))
+	require.NoError(t, os.Rename(f.Path+".tmp", f.Path))
+	return files
+}
+
+func TestPrivateBeaconRollbackKeepsOlderVersion(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	blocks := snaptype.BeaconBlocks
+	writeCaplinSegmentVersion(t, dirs, blocks, 0, limit, version.V1_0, true, slotWord)
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	sn.SetPruned()
+	require.NoError(t, sn.OpenFolder())
+	require.EqualValues(t, limit-1, sn.BlocksAvailable())
+
+	f := blocks.FileInfo(dirs.Snap, 0, limit)
+	writeEmptyCaplinSegment(t, dirs, blocks, 0, limit, true)
+	markPendingBeacon(t, dirs, f)
+	blocked := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName+".tmp")
+	require.NoError(t, os.MkdirAll(filepath.Join(blocked, "occupied"), 0o700))
+	require.ErrorContains(t, sn.OpenFolderWithBeaconFile(&f), "private Caplin marker")
+	require.NoError(t, dir.RemoveAll(blocked))
+	require.NoError(t, sn.RemoveOverlaps(nil))
+	require.EqualValues(t, limit-1, sn.BlocksAvailable())
+	view := sn.View()
+	defer view.Close()
+	s, ok := view.BeaconBlocksSegment(42)
+	require.True(t, ok)
+	word, err := s.Get(42)
+	require.NoError(t, err)
+	require.Equal(t, slotWord(42), word)
+}
+
+func TestPrivateBeaconRebuildsExactIndex(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	blocks := snaptype.BeaconBlocks
+	for _, phase := range []string{"pending", "committed", "legacy", "pending with older segment"} {
+		t.Run(phase, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinSegmentVersion(t, dirs, blocks, 0, limit, version.V1_0, true, func(uint64) []byte { return nil })
+			if phase != "pending with older segment" {
+				require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, blocks.FileName(version.V1_0, 0, limit))))
+			}
+			f := blocks.FileInfo(dirs.Snap, 0, limit)
+			writeCaplinSegment(t, dirs, blocks, 0, limit, false, slotWord)
+			if phase == "legacy" {
+				require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+			} else {
+				files := markPendingBeacon(t, dirs, f)
+				if phase == "committed" {
+					require.NoError(t, files.FinishPending(dirs.Snap, true))
+				}
+			}
+			sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(sn.Close)
+			sn.SetPruned()
+			require.NoError(t, sn.OpenFolderOptimistically())
+			require.Zero(t, sn.BlocksAvailable())
+			require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+			view := sn.View()
+			s, ok := view.BeaconBlocksSegment(42)
+			require.True(t, ok)
+			require.True(t, s.MatchesBeaconFile(&f))
+			word, err := s.Get(42)
+			require.NoError(t, err)
+			require.Equal(t, slotWord(42), word)
+			view.Close()
+			require.NoError(t, sn.RemoveOverlaps(nil))
+			require.NoFileExists(t, filepath.Join(dirs.Snap, blocks.FileName(version.V1_0, 0, limit)))
+			require.NoFileExists(t, filepath.Join(dirs.Snap, blocks.IdxFileName(version.V1_0, 0, limit)))
+		})
+	}
+}
+
 func TestPrivateMarkerRecoversMissingIndexBeforePendingRange(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	blocks := snaptype.BeaconBlocks
@@ -826,8 +907,7 @@ func TestPrivateMarkerRecoversMissingIndexBeforePendingRange(t *testing.T) {
 	writeEmptyCaplinSegment(t, dirs, blocks, limit, 2*limit, false)
 	writeEmptyCaplinSegment(t, dirs, blocks, 2*limit, 3*limit, true)
 	pending := blocks.FileInfo(dirs.Snap, 2*limit, 3*limit)
-	marker := []byte("private\npending " + pending.Name() + "\n")
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), marker, 0o600))
+	markPendingBeacon(t, dirs, pending)
 	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(sn.Close)
 	sn.SetPruned()

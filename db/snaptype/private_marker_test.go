@@ -107,11 +107,13 @@ func TestPrivateMarkerAcceptsFirstSlot(t *testing.T) {
 func TestPrivateMarkerRejectsMalformedContent(t *testing.T) {
 	snapDir := t.TempDir()
 	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+	const sum = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	for _, content := range []string{
 		"private\nx\n",
-		"private\npending ../v1.1-000010-000020-beaconblocks.seg\n",
+		"private\npending v1.1-000010-000020-beaconblocks.seg\n",
+		"private\npending " + sum + " ../v1.1-000010-000020-beaconblocks.seg\n",
 		"private\nv1.1-000010-000020-beaconblocks.idx\n",
-		"private\npending v1.1-000010-000020-beaconblocks.seg\n30000\n",
+		"private\npending " + sum + " v1.1-000010-000020-beaconblocks.seg\n30000\n",
 		"private\n30000",
 		"private\n30000\n\n",
 		"private\n-1\n",

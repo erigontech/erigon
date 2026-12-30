@@ -366,6 +366,9 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		return false, fmt.Errorf("compress: %w", err)
 	}
 	if private {
+		if err := snapshotsync.CheckPrivateBeaconInstall(snapDir, marker); err != nil {
+			return false, errors.Join(err, dir.RemoveFile(output))
+		}
 		if err := dropDownloads(fromSlot, toSlot); err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
@@ -513,6 +516,12 @@ func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapTy
 			matched, _ := filepath.Match(mask, e.Name())
 			return matched
 		}) {
+			if typ.Enum() == snaptype.CaplinEnums.BeaconBlocks {
+				v, err := version.ParseVersion(e.Name())
+				if err != nil || v.Greater(typ.Versions().Current) {
+					continue
+				}
+			}
 			if err := dir.RemoveFile(filepath.Join(snapDir, e.Name())); err != nil {
 				return err
 			}
