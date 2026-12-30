@@ -149,6 +149,32 @@ func TestCheckKvisPinnedIndex(t *testing.T) {
 	}
 }
 
+func TestCheckKvisReplacedIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 40)
+	require.Len(t, files, 2)
+	buildTorrents(t, dirs.Snap, files)
+	logger := log.New()
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+	require.NoError(t, err)
+	sc := integrity.SamplerCfg{SampleRatio: 1}
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	data, err := os.ReadFile(files[1])
+	require.NoError(t, err)
+	const firstOffset = 8 + 8 + 1
+	data[firstOffset] ^= 1
+	require.NoError(t, os.Rename(files[1], files[1]+".old"))
+	require.NoError(t, os.WriteFile(files[1], data, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	for _, failFast := range []bool{false, true} {
+		err = integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, failFast, logger)
+		require.ErrorContains(t, err, "offset mismatch")
+	}
+}
+
 func TestCheckKvisUnreadableKey(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)

@@ -76,9 +76,10 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	}
 
 	type workItem struct {
-		kvPath, kviPath string
-		passed          bool
-		fps             []fileFingerprint // nil when cache is disabled
+		data   *seg.Decompressor
+		index  *recsplit.Index
+		passed bool
+		fps    []fileFingerprint // nil when cache is disabled
 	}
 	var works []workItem
 	var fileCount int
@@ -88,14 +89,17 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			continue
 		}
 		fileCount++
-		kviPath := state.VisibleIndexPath(file)
+		data, index := state.VisibleKviPair(file)
 		var err error
 		var fps []fileFingerprint
-		if kviPath == "" {
+		if index == nil {
 			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
 		} else if cache != nil {
-			fps, err = fingerprintsOf(kvPath, kviPath)
-			if err == nil && cache.has(cacheCheck, fps) {
+			fps, err = fingerprintsOf(kvPath, index.FilePath())
+			if err == nil && (!cache.matchesFile(fps[0], data.Stat) || !cache.matchesFile(fps[1], index.Stat)) {
+				fps = nil
+			}
+			if fps != nil && cache.has(cacheCheck, fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -106,18 +110,18 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			}
 			logger.Warn(err.Error())
 			setupErr = errors.Join(setupErr, err)
-			if kviPath == "" {
+			if index == nil {
 				continue
 			}
 		}
-		works = append(works, workItem{kvPath: kvPath, kviPath: kviPath, fps: fps})
+		works = append(works, workItem{data: data, index: index, fps: fps})
 	}
 
 	var keyCount atomic.Uint64
 	for i := range works {
 		w := &works[i]
 		eg.Go(func() error {
-			keys, err := CheckKvi(ctx, w.kviPath, w.kvPath, kvCompression, sc, failFast, logger)
+			keys, err := checkKvi(ctx, w.index, w.data, kvCompression, sc, failFast, logger)
 			if err == nil {
 				keyCount.Add(keys)
 				w.passed = true
@@ -149,10 +153,6 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	kviFileName := filepath.Base(kviPath)
-	kvFileName := filepath.Base(kvPath)
-	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
-	start := time.Now()
 	kvi, err := recsplit.OpenIndex(kviPath)
 	if err != nil {
 		return 0, err
@@ -163,7 +163,18 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		return 0, err
 	}
 	defer kvDecompressor.Close()
+	return checkKvi(ctx, kvi, kvDecompressor, kvCompression, sc, failFast, logger)
+}
+
+func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	kviFileName, kvFileName := kvi.FileName(), kvDecompressor.FileName()
+	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
+	start := time.Now()
 	kvReader := seg.NewReader(kvDecompressor.MakeGetter(), kvCompression)
+	kvReader.EnablePatternBoundsCheck()
 
 	if kvReader.Count()%2 != 0 {
 		return 0, fmt.Errorf("%w: odd word count %d in %s", ErrIntegrity, kvReader.Count(), kvFileName)
@@ -234,6 +245,7 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 
 	// Producer: scan kv file, emit sampled (key, offset) pairs to workers.
 	// Unsampled entries use Skip() for both key and value to avoid decompressing key bytes.
+	var readErr error
 	eg.Go(func() (scanErr error) {
 		defer close(workCh)
 		sampler := sc.NewSampler()
@@ -244,6 +256,9 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		defer func() {
 			if recovered := recover(); recovered != nil {
 				scanErr = fmt.Errorf("%w: reading %s at key offset %d: %v", ErrIntegrity, kvFileName, keyOffset, recovered)
+			}
+			if !failFast {
+				readErr, scanErr = scanErr, nil
 			}
 		}()
 		for kvReader.HasNext() {
@@ -307,7 +322,8 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		return nil
 	})
 
-	if err := eg.Wait(); err != nil {
+	lookupErr := eg.Wait()
+	if err := errors.Join(lookupErr, readErr); err != nil {
 		return keyCount, err
 	}
 	duration := time.Since(start)

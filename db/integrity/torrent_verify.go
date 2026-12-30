@@ -47,7 +47,7 @@ func VerifyTorrentFiles(ctx context.Context, dir string, failFast bool, logger l
 	return verifyTorrentFiles(ctx, dir, failFast, logger, nil)
 }
 
-func verifyTorrentFiles(ctx context.Context, dir string, failFast bool, logger log.Logger, verified func(string, [20]byte)) error {
+func verifyTorrentFiles(ctx context.Context, dir string, failFast bool, logger log.Logger, verified func(verifiedFile, os.FileInfo)) error {
 	torrentFiles, scanErr := collectTorrentFiles(ctx, dir, logger)
 	if scanErr != nil {
 		scanErr = fmt.Errorf("listing torrent files: %w", scanErr)
@@ -121,7 +121,7 @@ func verifyTorrentFiles(ctx context.Context, dir string, failFast bool, logger l
 	for _, torrentFile := range toVerify {
 		g.Go(func() error {
 			defer completedFiles.Add(1)
-			hash, dataPath, err := verifyFileFromTorrent(gctx, torrentFile, &completedBytes)
+			file, info, err := verifyFileFromTorrent(gctx, torrentFile, &completedBytes)
 			if err != nil {
 				if failFast {
 					return err
@@ -140,7 +140,7 @@ func verifyTorrentFiles(ctx context.Context, dir string, failFast bool, logger l
 				failedMu.Unlock()
 			} else if verified != nil {
 				failedMu.Lock()
-				verified(dataPath, hash)
+				verified(file, info)
 				failedMu.Unlock()
 			}
 			return nil
@@ -259,58 +259,58 @@ func collectTorrentFiles(ctx context.Context, dir string, logger log.Logger) (fi
 }
 
 // verifyFileFromTorrent verifies a single data file against its .torrent piece hashes.
-func verifyFileFromTorrent(ctx context.Context, torrentPath string, completedBytes *atomic.Uint64) ([20]byte, string, error) {
+func verifyFileFromTorrent(ctx context.Context, torrentPath string, completedBytes *atomic.Uint64) (verifiedFile, os.FileInfo, error) {
 	mi, err := metainfo.LoadFromFile(torrentPath)
 	if err != nil {
-		return [20]byte{}, "", fmt.Errorf("loading torrent %s: %w", torrentPath, err)
+		return verifiedFile{}, nil, fmt.Errorf("loading torrent %s: %w", torrentPath, err)
 	}
 	hash := mi.HashInfoBytes()
 
 	info, err := mi.UnmarshalInfo()
 	if err != nil {
-		return [20]byte{}, "", fmt.Errorf("unmarshaling torrent info %s: %w", torrentPath, err)
+		return verifiedFile{}, nil, fmt.Errorf("unmarshaling torrent info %s: %w", torrentPath, err)
 	}
 
 	dataPath := strings.TrimSuffix(torrentPath, ".torrent")
 	resolvedDataPath := cachePath(dataPath)
 	f, err := os.Open(resolvedDataPath)
 	if err != nil {
-		return [20]byte{}, "", fmt.Errorf("opening data file %s: %w", dataPath, err)
+		return verifiedFile{}, nil, fmt.Errorf("opening data file %s: %w", dataPath, err)
 	}
 	defer f.Close()
 	st, err := f.Stat()
 	if err != nil {
-		return [20]byte{}, "", fmt.Errorf("stat data file %s: %w", dataPath, err)
+		return verifiedFile{}, nil, fmt.Errorf("stat data file %s: %w", dataPath, err)
 	}
 	if st.Size() != info.TotalLength() {
-		return [20]byte{}, "", fmt.Errorf("size mismatch, file: %s, size %d, torrent length %d", filepath.Base(dataPath), st.Size(), info.TotalLength())
+		return verifiedFile{}, nil, fmt.Errorf("size mismatch, file: %s, size %d, torrent length %d", filepath.Base(dataPath), st.Size(), info.TotalLength())
 	}
 
 	hasher := sha1.New()
 	pieceLen := info.PieceLength
 	totalLength := info.TotalLength()
 	if pieceLen < 0 || (pieceLen == 0 && (!info.HasV1() || totalLength != 0 || len(info.Pieces) != 0)) {
-		return [20]byte{}, "", fmt.Errorf("invalid piece length %d in torrent %s", pieceLen, torrentPath)
+		return verifiedFile{}, nil, fmt.Errorf("invalid piece length %d in torrent %s", pieceLen, torrentPath)
 	}
 	if pieceLen == 0 {
-		return hash, resolvedDataPath, nil
+		return verifiedFile{resolvedDataPath, hash}, st, nil
 	}
 	expectedPieces := totalLength / pieceLen
 	if totalLength%pieceLen != 0 {
 		expectedPieces++
 	}
 	if len(info.Pieces)%sha1.Size != 0 || int64(len(info.Pieces)/sha1.Size) != expectedPieces {
-		return [20]byte{}, "", fmt.Errorf("invalid piece hashes in torrent %s, got %d, want %d", torrentPath, len(info.Pieces)/sha1.Size, expectedPieces)
+		return verifiedFile{}, nil, fmt.Errorf("invalid piece hashes in torrent %s, got %d, want %d", torrentPath, len(info.Pieces)/sha1.Size, expectedPieces)
 	}
 	numPieces := len(info.Pieces) / sha1.Size
 	if info.HasV2() && info.NumPieces() != numPieces {
-		return [20]byte{}, "", fmt.Errorf("hybrid torrent piece count mismatch in %s", torrentPath)
+		return verifiedFile{}, nil, fmt.Errorf("hybrid torrent piece count mismatch in %s", torrentPath)
 	}
 
 	for i := range numPieces {
 		select {
 		case <-ctx.Done():
-			return [20]byte{}, "", ctx.Err()
+			return verifiedFile{}, nil, ctx.Err()
 		default:
 		}
 
@@ -326,12 +326,12 @@ func verifyFileFromTorrent(ctx context.Context, torrentPath string, completedByt
 
 		_, err := io.Copy(hasher, io.NewSectionReader(f, offset, length))
 		if err != nil {
-			return [20]byte{}, "", fmt.Errorf("reading piece %d of %s: %w", i, dataPath, err)
+			return verifiedFile{}, nil, fmt.Errorf("reading piece %d of %s: %w", i, dataPath, err)
 		}
 
 		expectedHash := info.Pieces[i*20 : (i+1)*20]
 		if !bytes.Equal(hasher.Sum(nil), expectedHash) {
-			return [20]byte{}, "", fmt.Errorf("hash mismatch at piece %d, file: %s", i, filepath.Base(dataPath))
+			return verifiedFile{}, nil, fmt.Errorf("hash mismatch at piece %d, file: %s", i, filepath.Base(dataPath))
 		}
 
 		if completedBytes != nil {
@@ -339,5 +339,5 @@ func verifyFileFromTorrent(ctx context.Context, torrentPath string, completedByt
 		}
 	}
 
-	return hash, resolvedDataPath, nil
+	return verifiedFile{resolvedDataPath, hash}, st, nil
 }

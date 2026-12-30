@@ -154,6 +154,13 @@ func TestCheckKviContinuesAfterMismatch(t *testing.T) {
 	require.ErrorIs(t, err, ErrIntegrity)
 	require.Contains(t, logs.String(), "key 61 offset mismatch")
 	require.Contains(t, logs.String(), "key 62 offset mismatch")
+
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.NoError(t, os.Truncate(path, info.Size()-1))
+	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, false, logger)
+	require.ErrorContains(t, err, "truncated value")
+	require.ErrorContains(t, err, "key 61 offset mismatch")
 }
 
 func TestCheckKviTruncatedData(t *testing.T) {
@@ -191,6 +198,35 @@ func TestCheckKviTruncatedData(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCheckKviPatternLength(t *testing.T) {
+	for _, pattern := range []string{"a", "ab"} {
+		path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
+		data := binary.BigEndian.AppendUint64(nil, 2)
+		data = binary.BigEndian.AppendUint64(data, 1)
+		data = binary.BigEndian.AppendUint64(data, uint64(len(pattern)+2))
+		data = append(data, 0, byte(len(pattern)))
+		data = append(data, pattern...)
+		data = binary.BigEndian.AppendUint64(data, 6)
+		data = append(data, 1, 0, 2, 1, 2, 2, 7, 1)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
+		for _, ratio := range []float64{0, 1} {
+			for _, failFast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ratio=%g/failFast=%t", pattern, ratio, failFast), func(t *testing.T) {
+					count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+					if pattern == "a" {
+						require.NoError(t, err)
+						require.Equal(t, uint64(1), count)
+					} else {
+						require.ErrorIs(t, err, ErrIntegrity)
+						require.Zero(t, count)
+					}
+				})
+			}
+		}
 	}
 }
 

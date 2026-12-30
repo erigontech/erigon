@@ -591,12 +591,12 @@ func (i visibleFile) Fullpath() string {
 	return i.src.decompressor.FilePath()
 }
 
-func VisibleIndexPath(file kv.VisibleFile) string {
+func VisibleKviPair(file kv.VisibleFile) (*seg.Decompressor, *recsplit.Index) {
 	f, ok := file.(visibleFile)
-	if !ok || f.src == nil || f.src.index == nil {
-		return ""
+	if !ok || f.src == nil {
+		return nil, nil
 	}
-	return f.src.index.FilePath()
+	return f.src.decompressor, f.src.index
 }
 
 func (i visibleFile) Version() version.Version {

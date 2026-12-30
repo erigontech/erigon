@@ -590,6 +590,8 @@ func (d *Decompressor) Close() {
 	d.posArena = nil
 }
 
+func (d *Decompressor) Stat() (os.FileInfo, error) { return d.f.Stat() }
+
 func (d *Decompressor) FilePath() string { return d.filePath }
 func (d *Decompressor) FileName() string { return d.fileName }
 func (d *Decompressor) GetMetadata() []byte {
@@ -763,10 +765,13 @@ type Getter struct {
 	multiPageBlockingAsyncRead func(*Getter, uint64, uint64)
 	multiPageReadThreshold     uint64
 	trace                      bool
+	checkPatternBounds         bool
 	residencyGate              bool
 	slowReset                  bool // residencyGate or a probe set
 	probe                      *mmap.Probe
 }
+
+func (g *Getter) EnablePatternBoundsCheck() { g.checkPatternBounds = true }
 
 func (g *Getter) MadvNormal() MadvDisabler {
 	g.d.MadvNormal()
@@ -1020,7 +1025,9 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 			gapCount++
 		}
 		pt := g.nextPattern()
-		copy(buf[bufPos:], pt)
+		if copy(buf[bufPos:], pt) != len(pt) && g.checkPatternBounds {
+			panic(fmt.Sprintf("pattern exceeds word length: %s", g.fName))
+		}
 		lastUncovered = bufPos + len(pt)
 		if blockingAsyncRead != nil {
 			if patternLen := uint64(len(pt)); patternLen <= literalLen {
@@ -1127,6 +1134,9 @@ func (g *Getter) Skip() (uint64, int) {
 			add += uint64(bufPos - lastUncovered)
 		}
 		lastUncovered = bufPos + len(g.nextPattern())
+		if lastUncovered > wordLen && g.checkPatternBounds {
+			panic(fmt.Sprintf("pattern exceeds word length: %s", g.fName))
+		}
 	}
 	if g.dataBit > 0 {
 		g.dataP++

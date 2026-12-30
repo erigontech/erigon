@@ -427,6 +427,8 @@ func (idx *Index) FileName() string   { return idx.fileName }
 func (idx *Index) Salt() uint32       { return idx.salt }
 func (idx *Index) IsOpen() bool       { return idx != nil && idx.f != nil }
 
+func (idx *Index) Stat() (os.FileInfo, error) { return idx.f.Stat() }
+
 func (idx *Index) Close() {
 	if idx == nil || idx.f == nil {
 		return
