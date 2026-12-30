@@ -159,7 +159,6 @@ type TransactionState struct {
 	// (see TouchAccount). A repeat touch does not change ripemd's state, so the
 	// verdict is reused instead of re-reading the account. Invalidated by any
 	// balance write to ripemd; nonce/code writes to a precompile cannot occur.
-	// TODO(PR3): drop once the account read path is zero-alloc and the recompute is free.
 	ripemdEmptiness int8
 
 	txOutput     []byte
@@ -2468,8 +2467,11 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 func (ts *TransactionState) WithTxContext(blockNum uint64, txIndex int) *TransactionState {
 	ts.blockNum, ts.txIndex = blockNum, txIndex
 	// Bump the probe-cache generation so a state reused for another transaction
-	// does not read the previous transaction's cached self-destruct probes.
+	// does not read the previous transaction's cached self-destruct probes, and drop the
+	// ripemd emptiness memo for the same reason (BlockGen / SimulatedBackend reuse one state
+	// across transactions without a full Reset).
 	ts.sdProbeEpoch++
+	ts.ripemdEmptiness = ripemdEmptinessUnknown
 	return ts
 }
 

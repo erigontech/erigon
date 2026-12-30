@@ -98,3 +98,24 @@ func TestEIP161RipemdTouchSurvivesRevertOnVersionedPath(t *testing.T) {
 			"a reverted touch must not remove an ordinary empty account")
 	})
 }
+
+// TestWithTxContextResetsRipemdEmptiness pins that reusing one state across transactions
+// (BlockGen / SimulatedBackend drive many txs through a single TransactionState via
+// WithTxContext, without a full Reset) drops the per-tx ripemd emptiness memo, so a later
+// transaction re-evaluates ripemd instead of acting on the previous transaction's stale verdict.
+func TestWithTxContextResetsRipemdEmptiness(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(ripemd.Value())
+	empty := accounts.NewAccount()
+	reader := &emptyAccountReader{addr: addr, acc: &empty}
+	ts := NewWithVersionMap(reader, NewVersionMap(nil))
+	defer ts.Close()
+
+	ts.WithTxContext(1, 0)
+	ts.SetVersion(0)
+	require.NoError(t, ts.TouchAccount(addr))
+	require.NotEqual(t, int8(ripemdEmptinessUnknown), ts.ripemdEmptiness, "the touch memoizes ripemd's emptiness")
+
+	ts.WithTxContext(2, 0)
+	require.Equal(t, int8(ripemdEmptinessUnknown), ts.ripemdEmptiness, "a new tx context drops the stale ripemd memo")
+}
