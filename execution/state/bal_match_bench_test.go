@@ -68,11 +68,16 @@ func BenchmarkBlockAccessListValidate(b *testing.B) {
 	})
 }
 
-func BenchmarkBALFields(b *testing.B) {
+func balBenchAddresses() []accounts.Address {
 	addrs := make([]accounts.Address, 512)
 	for i := range addrs {
 		addrs[i] = accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
 	}
+	return addrs
+}
+
+func BenchmarkBALFields(b *testing.B) {
+	addrs := balBenchAddresses()
 	benchWrites := func(b *testing.B, n int) {
 		writes := make([]WriteSet, 512)
 		for i := range writes {
@@ -107,10 +112,7 @@ func BenchmarkBALFields(b *testing.B) {
 }
 
 func BenchmarkBALMixed(b *testing.B) {
-	addrs := make([]accounts.Address, 512)
-	for i := range addrs {
-		addrs[i] = accounts.InternAddress(common.Address{18: byte(i >> 8), 19: byte(i)})
-	}
+	addrs := balBenchAddresses()
 	writes := make([]WriteSet, 128)
 	for i := range writes {
 		ver := Version{TxIndex: i}

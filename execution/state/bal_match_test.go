@@ -265,37 +265,31 @@ func TestBlockAccessListFieldOrder(t *testing.T) {
 
 func TestBlockAccessListFieldOwnership(t *testing.T) {
 	addr := accounts.InternAddress(common.Address{1})
+	empty := accounts.InternAddress(common.Address{2})
 	b := NewBlockAccessListBuilder()
-	account := ensureAccountState(b.ac, addr)
-	account.updateReadBalance(uint256.Int{7})
-	account.applyWriteBalance(uint256.Int{9}, 1)
-	account.applyWriteBalance(uint256.Int{7}, 1)
+	for _, a := range []accounts.Address{addr, empty} {
+		account := ensureAccountState(b.ac, a)
+		account.updateReadBalance(uint256.Int{7})
+		account.applyWriteBalance(uint256.Int{9}, 1)
+		account.applyWriteBalance(uint256.Int{7}, 1)
+	}
+	b.ac[empty].initialCodeEmpty = true
+	b.ac[empty].applyWriteCode(accounts.Code{Bytes: []byte{1}}, 1)
+	b.ac[empty].applyWriteCode(accounts.Code{}, 1)
+
 	code := []byte{0x60, 1}
-	account.applyWriteCode(accounts.Code{Bytes: code}, 1)
-	want := types.BlockAccessList{{
-		Address:     addr.Value(),
-		CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60, 1}}},
-	}}
+	b.ac[addr].applyWriteCode(accounts.Code{Bytes: code}, 1)
+	want := types.BlockAccessList{
+		{Address: addr.Value(), CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60, 1}}}},
+		{Address: empty.Value()},
+	}
 	require.True(t, b.Matches(want))
-	account.applyWriteBalance(uint256.Int{8}, 1)
+	b.ac[addr].applyWriteBalance(uint256.Int{8}, 1)
 	want[0].BalanceChanges = []*types.BalanceChange{{Index: 1, Value: uint256.Int{8}}}
 	require.True(t, b.Matches(want))
 	got := b.Build()
 	clear(code)
 	require.Equal(t, want, got)
-}
-
-func TestBlockAccessListNetZeroFields(t *testing.T) {
-	b := NewBlockAccessListBuilder()
-	account := ensureAccountState(b.ac, accounts.InternAddress(common.Address{1}))
-	account.updateReadBalance(uint256.Int{7})
-	account.applyWriteBalance(uint256.Int{9}, 1)
-	account.applyWriteBalance(uint256.Int{7}, 1)
-	account.initialCodeEmpty = true
-	account.applyWriteCode(accounts.Code{Bytes: []byte{1}}, 1)
-	account.applyWriteCode(accounts.Code{}, 1)
-	got := b.Build()
-	require.Len(t, got, 1)
-	require.Nil(t, got[0].BalanceChanges)
-	require.Nil(t, got[0].CodeChanges)
+	require.Nil(t, got[1].BalanceChanges)
+	require.Nil(t, got[1].CodeChanges)
 }
