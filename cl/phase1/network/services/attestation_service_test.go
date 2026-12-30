@@ -1264,6 +1264,7 @@ func TestAttestationIndexRejectOrder(t *testing.T) {
 		},
 		clparams.FuluVersion: {
 			{name: "too old, data index 1", when: tooOld, dataIndex: 1, reject: nonZeroDataIndex},
+			{name: "too old, committee at the limit", when: tooOld, committee: limit, ignore: outsideSlotWindow},
 			{name: "in window, committee at the limit", committee: limit, reject: committeeTooHigh},
 		},
 		clparams.GloasVersion: {
@@ -1273,6 +1274,7 @@ func TestAttestationIndexRejectOrder(t *testing.T) {
 			{name: "too old, data index 2", when: tooOld, dataIndex: 2, reject: dataIndexTooHigh},
 			{name: "from the future, large data index, unknown block", when: fromFuture, dataIndex: large, unknownBlock: true, reject: dataIndexTooHigh},
 			{name: "API, too old, data index 2", when: tooOld, dataIndex: 2, api: true, reject: dataIndexTooHigh},
+			{name: "too old, committee at the limit, data index 1", when: tooOld, committee: limit, dataIndex: 1, ignore: outsideSlotWindow},
 			{name: "in window, committee at the limit, data index 1", committee: limit, dataIndex: 1, reject: committeeTooHigh},
 		},
 	} {
