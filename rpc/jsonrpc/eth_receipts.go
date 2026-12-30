@@ -447,19 +447,21 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, db kv.TemporalRoDB, tx kv.Tem
 	}
 	var matches []logMatch
 	for {
-		if matches, err = nextLogMatches(ctx, it, matches, batch); err != nil {
-			return nil, err
-		}
-		if len(matches) == 0 {
-			return logs, nil
-		}
+		var indexErr error
+		matches, indexErr = nextLogMatches(ctx, it, matches, batch)
 		if db != nil && len(matches) >= logScanMinParallel {
 			logs, err = scanner.scanParallel(ctx, db, logs, matches)
 		} else {
-			logs, err = scanner.scan(ctx, logs, matches)
+			logs, err = scanner.scan(ctx, logs, matches, 0)
 		}
 		if err != nil {
 			return nil, err
+		}
+		if indexErr != nil {
+			return nil, indexErr
+		}
+		if len(matches) == 0 {
+			return logs, nil
 		}
 	}
 }

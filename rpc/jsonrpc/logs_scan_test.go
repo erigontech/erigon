@@ -19,7 +19,9 @@ package jsonrpc
 import (
 	"context"
 	"errors"
+	"math"
 	"math/big"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -31,6 +33,8 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/membatchwithdb"
+	"github.com/erigontech/erigon/db/kv/stream"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
@@ -102,22 +106,33 @@ func (tx *helperReadTx) BlockFilesRoTx() *blocksnapshots.View {
 }
 
 func (tx *helperReadTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
-	if name != kv.RCacheDomain {
-		return tx.TemporalTx.HistorySeek(name, k, ts)
-	}
-	if !tx.helper {
-		select {
-		case <-tx.db.helperRead:
-		case <-tx.ctx.Done():
-			return nil, false, tx.ctx.Err()
+	if name == kv.RCacheDomain {
+		if err := tx.beforeReceipt(); err != nil {
+			return nil, false, err
 		}
-		return tx.TemporalTx.HistorySeek(name, k, ts)
-	}
-	defer tx.db.once.Do(func() { close(tx.db.helperRead) })
-	if tx.db.helperErr != nil {
-		return nil, false, tx.db.helperErr
 	}
 	return tx.TemporalTx.HistorySeek(name, k, ts)
+}
+
+// GetAsOf is how a receipt that is not read from the receipt cache starts its re-execution.
+func (tx *helperReadTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if err := tx.beforeReceipt(); err != nil {
+		return nil, false, err
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
+}
+
+func (tx *helperReadTx) beforeReceipt() error {
+	if tx.helper {
+		tx.db.once.Do(func() { close(tx.db.helperRead) })
+		return tx.db.helperErr
+	}
+	select {
+	case <-tx.db.helperRead:
+		return nil
+	case <-tx.ctx.Done():
+		return tx.ctx.Err()
+	}
 }
 
 func requireManyLogs(t *testing.T, logs types.Logs, txsPerBlock int) {
@@ -143,6 +158,11 @@ func TestGetLogsParallelScanKeepsOrder(t *testing.T) {
 			logs, err := logsOf(api.GetLogs(readTxLimitCtx(t, m.Ctx), crit))
 			require.NoError(t, err)
 			requireManyLogs(t, logs, manyLogsTxsPerBlock)
+			select {
+			case <-db.helperRead:
+			default:
+				require.Fail(t, "no helper read a receipt")
+			}
 		})
 	}
 }
@@ -211,6 +231,11 @@ func TestLogChunkQueueStopsOverMaxResults(t *testing.T) {
 	q = newLogChunkQueue(matches, 0, s.maxResults)
 	require.ErrorContains(t, q.drain(m.Ctx, s), errExceedLogResults)
 	require.Nil(t, q.claim(), "a chunk over the cap by itself does not stop the other readers")
+
+	s.maxResults = 1000
+	matches[20].txNum, matches[20].txIndex = math.MaxInt64, manyLogsTxsPerBlock // no such transaction, so its read fails
+	q = newLogChunkQueue(matches, s.maxResults-10, s.maxResults)
+	require.ErrorContains(t, q.drain(m.Ctx, s), errExceedLogResults, "the chunk goes over the cap before the failed read")
 }
 
 func TestLogScanHelperRejectsAnotherChain(t *testing.T) {
@@ -220,4 +245,88 @@ func TestLogScanHelperRejectsAnotherChain(t *testing.T) {
 	q := newLogChunkQueue([]logMatch{{blockNum: 1}}, 0, 0)
 	s.help(m.Ctx, m.DB, 1, common.Hash{0xff}, q)
 	require.Zero(t, q.next.Load(), "the helper claimed a chunk")
+}
+
+func TestGetLogsMissingHeaderOfEmptyBlock(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t)
+	pack, err := m.GenerateChain(4, func(int, *blockgen.BlockGen) {})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error { return rawdb.TruncateCanonicalHash(tx, 3, false) }))
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, nil, tx, 1, 4, filters.FilterCriteria{}, 0, 0)
+	require.EqualError(t, err, "header not found: 3")
+}
+
+// logIndexTx counts the matches read from the log index, and fails the one at failAt.
+type logIndexTx struct {
+	kv.TemporalTx
+	failAt    int
+	read      int
+	onReceipt func()
+}
+
+var errLogIndex = errors.New("index read failed")
+
+func (tx *logIndexTx) BlockFilesRoTx() *blocksnapshots.View {
+	return tx.TemporalTx.(membatchwithdb.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *logIndexTx) IndexJoin(q kv.IndexQuery) (stream.U64, error) {
+	it, err := tx.TemporalTx.IndexJoin(q)
+	return &logIndexStream{U64: it, tx: tx}, err
+}
+
+func (tx *logIndexTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if name == kv.RCacheDomain && tx.onReceipt != nil {
+		tx.onReceipt()
+	}
+	return tx.TemporalTx.HistorySeek(name, k, ts)
+}
+
+type logIndexStream struct {
+	stream.U64
+	tx *logIndexTx
+}
+
+func (s *logIndexStream) Next() (uint64, error) {
+	if s.tx.read++; s.tx.read == s.tx.failAt {
+		return 0, errLogIndex
+	}
+	return s.U64.Next()
+}
+
+func TestGetLogsReadsMatchesBeforeIndexError(t *testing.T) {
+	t.Parallel()
+	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, nil, &logIndexTx{TemporalTx: tx, failAt: 10}, 1, manyLogsBlocks, crit, 0, 5)
+	require.ErrorContains(t, err, errExceedLogResults)
+	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, nil, &logIndexTx{TemporalTx: tx, failAt: 10}, 1, manyLogsBlocks, crit, 0, 0)
+	require.ErrorIs(t, err, errLogIndex)
+}
+
+func TestGetLogsRemoteReadsEachMatchAtOnce(t *testing.T) {
+	t.Parallel()
+	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	api := newBaseApiForTest(m)
+	api.remoteBlocks = true
+	var readAtReceipt, want []int
+	hooked := &logIndexTx{TemporalTx: tx}
+	hooked.onReceipt = func() { readAtReceipt = append(readAtReceipt, hooked.read) }
+	logs, err := api.getLogsV3(m.Ctx, m.DB, hooked, 1, manyLogsBlocks, crit, 0, 0)
+	require.NoError(t, err)
+	requireManyLogs(t, logs, manyLogsTxsPerBlock)
+	for i := range logs {
+		want = append(want, i+1)
+	}
+	require.Equal(t, want, slices.Compact(readAtReceipt), "the index moved on before the receipt was read")
 }

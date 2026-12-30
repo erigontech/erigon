@@ -52,6 +52,7 @@ var logScanSlots = semaphore.NewWeighted(int64(max(1, runtime.GOMAXPROCS(0)/4)))
 type logMatch struct {
 	txNum, blockNum uint64
 	txIndex         int
+	headerOnly      bool // the block's system transaction: it has no logs, but the block must have a header
 }
 
 // logScanner reads the logs of matches through one tx, so it serves one goroutine.
@@ -68,27 +69,35 @@ type logScanner struct {
 	cacheable bool
 }
 
+// nextLogMatches returns up to limit matches, with an error also those before it.
 func nextLogMatches(ctx context.Context, it *rawdbv3.MapTxNum2BlockNumIter, matches []logMatch, limit int) ([]logMatch, error) {
 	matches = matches[:0]
 	for len(matches) < limit && it.HasNext() {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return matches, err
 		}
-		txNum, blockNum, txIndex, _, isSystemTxn, _, err := it.Next()
+		txNum, blockNum, txIndex, _, isSystemTxn, blockNumChanged, err := it.Next()
 		if err != nil {
-			return nil, err
+			return matches, err
 		}
-		if !isSystemTxn {
-			matches = append(matches, logMatch{txNum: txNum, blockNum: blockNum, txIndex: txIndex})
+		if !isSystemTxn || blockNumChanged {
+			matches = append(matches, logMatch{txNum: txNum, blockNum: blockNum, txIndex: txIndex, headerOnly: isSystemTxn})
 		}
 	}
 	return matches, nil
 }
 
-func (s *logScanner) scan(ctx context.Context, logs types.Logs, matches []logMatch) (types.Logs, error) {
+// scan appends the logs of matches to logs. The result also has found logs that are not in logs: they count for maxResults.
+func (s *logScanner) scan(ctx context.Context, logs types.Logs, matches []logMatch, found int) (types.Logs, error) {
 	for _, m := range matches {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if err := s.moveTo(ctx, m.blockNum); err != nil {
+			return nil, err
+		}
+		if m.headerOnly {
+			continue
 		}
 		r, err := s.receipt(ctx, m)
 		if err != nil {
@@ -97,24 +106,32 @@ func (s *logScanner) scan(ctx context.Context, logs types.Logs, matches []logMat
 		if logs, err = appendRPCLogs(logs, r.Logs, s.filter, s.header.Time, s.maxResults); err != nil {
 			return nil, err
 		}
+		if s.maxResults != 0 && found+len(logs) > s.maxResults {
+			return nil, errTooManyLogs(s.maxResults)
+		}
 	}
 	return logs, nil
 }
 
+// moveTo loads what the receipts of a block share.
+func (s *logScanner) moveTo(ctx context.Context, blockNum uint64) (err error) {
+	if s.header != nil && s.header.Number.Uint64() == blockNum {
+		return nil
+	}
+	if s.header, s.block, err = s.api.logHeader(ctx, s.tx, blockNum); err != nil {
+		return err
+	}
+	s.txnHashes = nil
+	if b, ok := s.api.blockTxnHashesLRU.Get(s.header.Hash()); ok {
+		s.txnHashes = b.txnHashes
+	}
+	s.cacheable = s.api.receiptsGenerator.ReceiptCacheable(ctx, s.tx, s.header)
+	return nil
+}
+
+// receipt reads the receipt of m, a transaction of the block the scanner moved to.
 func (s *logScanner) receipt(ctx context.Context, m logMatch) (*types.Receipt, error) {
 	api := s.api
-	if s.header == nil || s.header.Number.Uint64() != m.blockNum {
-		var err error
-		if s.header, s.block, err = api.logHeader(ctx, s.tx, m.blockNum); err != nil {
-			return nil, err
-		}
-		s.txnHashes = nil
-		if b, ok := api.blockTxnHashesLRU.Get(s.header.Hash()); ok {
-			s.txnHashes = b.txnHashes
-		}
-		s.cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, s.tx, s.header)
-	}
-
 	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(s.header.Hash(), m.txNum, m.txIndex); ok {
 		return r, nil
 	}
@@ -148,7 +165,7 @@ type logChunk struct {
 	done    bool
 }
 
-// logChunks cuts matches at block boundaries, so two readers of a batch never load the same block.
+// logChunks cuts matches at block boundaries, so readers of a batch do not share a block.
 func logChunks(matches []logMatch) []logChunk {
 	chunks := make([]logChunk, 0, len(matches)/logScanChunk+1)
 	for len(matches) > 0 {
@@ -192,7 +209,7 @@ func (q *logChunkQueue) claim() *logChunk {
 }
 
 func (q *logChunkQueue) read(ctx context.Context, s *logScanner, c *logChunk) error {
-	logs, err := s.scan(ctx, nil, c.matches)
+	logs, err := s.scan(ctx, nil, c.matches, int(q.found.Load()))
 	if err != nil {
 		if _, over := errors.AsType[*rpc.InvalidParamsError](err); over {
 			q.found.Add(int64(q.maxResults) + 1)
@@ -223,7 +240,7 @@ func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs 
 		return nil, err
 	}
 	if !ok {
-		return s.scan(ctx, logs, matches)
+		return s.scan(ctx, logs, matches, 0)
 	}
 
 	q := newLogChunkQueue(matches, len(logs), s.maxResults)
@@ -281,7 +298,7 @@ func (s *logScanner) help(ctx context.Context, db kv.TemporalRoDB, last uint64, 
 		return
 	}
 	h := &logScanner{api: s.api, tx: tx, chainConfig: s.chainConfig, filter: s.filter, maxResults: s.maxResults}
-	_ = q.drain(ctx, h) // the caller reads a failed chunk again and gets its error
+	_ = q.drain(ctx, h) // the caller reads a failed chunk again, unless the result is over maxResults
 }
 
 func errTooManyLogs(maxResults int) error {
