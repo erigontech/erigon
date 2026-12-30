@@ -40,10 +40,10 @@ import (
 type word []byte // plain text word associated with code from dictionary
 
 type codeword struct {
-	pattern word          // Pattern corresponding to entries
-	ptr     *patternTable // pointer to deeper level tables
-	code    uint16        // code associated with that word
-	len     byte          // Number of bits in the codes
+	pattern       word // Pattern corresponding to entries
+	childTableIdx uint32
+	code          uint16 // code associated with that word
+	len           byte   // Number of bits in the codes
 }
 
 // noCodeword marks a table slot no code reaches. Reading one indexes out of
@@ -93,11 +93,11 @@ type patternArena struct {
 	tableIdx  int
 }
 
-func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, ptr *patternTable) (uint32, *codeword) {
+func (a *patternArena) allocCW(code uint16, pattern word, codeLen byte, childTableIdx uint32) (uint32, *codeword) {
 	idx := a.cwIdx
 	cw := &a.codewords[idx]
 	a.cwIdx++
-	cw.code, cw.pattern, cw.len, cw.ptr = code, pattern, codeLen, ptr
+	cw.code, cw.pattern, cw.len, cw.childTableIdx = code, pattern, codeLen, childTableIdx
 	return uint32(idx), cw
 }
 
@@ -166,7 +166,6 @@ func (e ErrCompressedFileCorrupted) Is(err error) bool {
 // Decompressor provides access to the superstrings in a file produced by a compressor
 type Decompressor struct {
 	f                   *os.File
-	dict                *patternTable
 	posDict             *posTable
 	patArena            *patternArena // arena keeping all pattern table allocations alive
 	posArena            *posArena     // arena keeping all position table allocations alive
@@ -355,8 +354,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			d.patArena.tables[i] = patternTable{patterns: remaining[:n], bitLen: int(width)}
 			remaining = remaining[n:]
 		}
-		d.dict = &d.patArena.tables[0]
-		if n, err := buildCondensedPatternTable(d.dict, depths, patterns, 0, 0, 0, d.patArena); err != nil {
+		if n, err := buildCondensedPatternTable(&d.patArena.tables[0], depths, patterns, 0, 0, 0, d.patArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
 		} else if n != len(patterns) {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing pattern dictionary entries"}
@@ -445,14 +443,14 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
-		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), nil)
+		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), 0)
 		table.insertWord(idx, cw)
 		return 1, nil
 	}
 	if bits == 9 {
 		arena.tableIdx++
 		subTable := &arena.tables[arena.tableIdx]
-		idx, cw := arena.allocCW(code, nil, 0, subTable)
+		idx, cw := arena.allocCW(code, nil, 0, uint32(arena.tableIdx))
 		table.insertWord(idx, cw)
 		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, arena)
 	}
@@ -585,7 +583,6 @@ func (d *Decompressor) Close() {
 	d.f = nil
 	d.data = nil
 	d.posDict = nil
-	d.dict = nil
 	d.patArena = nil
 	d.posArena = nil
 }
@@ -705,15 +702,12 @@ func (d *Decompressor) OpenSequentialView() (*SequentialView, error) {
 
 func (v *SequentialView) MakeGetter() *Getter {
 	g := &Getter{
-		d:           v.d,
-		data:        v.data,
-		dataLen:     uint64(len(v.data)),
-		dataOffset:  v.d.wordsFileOffset,
-		patternDict: v.d.dict,
-		fName:       v.d.FileName(),
-	}
-	if v.d.patArena != nil {
-		g.patCodewords = v.d.patArena.codewords
+		d:          v.d,
+		data:       v.data,
+		dataLen:    uint64(len(v.data)),
+		dataOffset: v.d.wordsFileOffset,
+		patArena:   v.d.patArena,
+		fName:      v.d.FileName(),
 	}
 	if v.d.posArena != nil {
 		g.posTables = v.d.posArena.tables
@@ -755,8 +749,7 @@ type Getter struct {
 	data       []byte
 	// less hot fields
 	posTables                  []posTable // posArena.tables; only used for the subtable path
-	patCodewords               []codeword // patArena.codewords; table slots index into it
-	patternDict                *patternTable
+	patArena                   *patternArena
 	d                          *Decompressor
 	fName                      string
 	dataOffset                 uint64
@@ -852,9 +845,10 @@ func (g *Getter) nextPosSubtable(tableIdx uint32) uint64 {
 }
 
 func (g *Getter) nextPattern() []byte {
-	table := g.patternDict
+	tables := g.patArena.tables
+	table := &tables[0]
 	if table.bitLen == 0 {
-		return g.patCodewords[table.patterns[0]].pattern
+		return g.patArena.codewords[table.patterns[0]].pattern
 	}
 
 	data := g.data
@@ -862,7 +856,7 @@ func (g *Getter) nextPattern() []byte {
 	dataBit := uint(g.dataBit) & 7
 	// Local copy: the slice header would otherwise be reloaded from g on every
 	// iteration, since the compiler cannot prove the loop leaves g alone.
-	cws := g.patCodewords
+	cws := g.patArena.codewords
 
 	for {
 		var code uint16
@@ -875,7 +869,7 @@ func (g *Getter) nextPattern() []byte {
 
 		cw := &cws[table.patterns[code]]
 		if cw.len == 0 {
-			table = cw.ptr
+			table = &tables[cw.childTableIdx]
 			dataBit += 9
 		} else {
 			dataBit += uint(cw.len)
@@ -903,15 +897,12 @@ func (d *Decompressor) EmptyWordsCount() int { return int(d.emptyWordsCount) }
 func (d *Decompressor) MakeGetter() *Getter {
 	data := d.data[d.wordsStart:]
 	g := &Getter{
-		d:           d,
-		data:        data,
-		dataLen:     uint64(len(data)),
-		dataOffset:  d.wordsFileOffset,
-		patternDict: d.dict,
-		fName:       d.FileName(),
-	}
-	if d.patArena != nil {
-		g.patCodewords = d.patArena.codewords
+		d:          d,
+		data:       data,
+		dataLen:    uint64(len(data)),
+		dataOffset: d.wordsFileOffset,
+		patArena:   d.patArena,
+		fName:      d.FileName(),
 	}
 	if d.posArena != nil {
 		g.posTables = d.posArena.tables
