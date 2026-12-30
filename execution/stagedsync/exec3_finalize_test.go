@@ -1831,8 +1831,8 @@ func destroyedOut(addr accounts.Address, version state.Version, codeHash account
 
 func requireFeeCredit(t *testing.T, writes *state.WriteSet, addr accounts.Address, amount uint64) {
 	t.Helper()
-	balance, ok := writes.GetBalance(addr)
-	require.True(t, ok)
+	balance := findBalance(writes, addr)
+	require.NotNil(t, balance)
 	require.Equal(t, *uint256.NewInt(amount), balance.Val)
 }
 
