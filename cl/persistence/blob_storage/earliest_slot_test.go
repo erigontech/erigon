@@ -40,7 +40,7 @@ import (
 
 func requireEarliest(t *testing.T, s DataColumnStorage, want uint64) {
 	t.Helper()
-	slot, found, err := s.EarliestStoredSlot()
+	slot, found, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, want, slot)
@@ -95,7 +95,7 @@ func TestEarliestStoredSlotFollowsRemovalsAndPrunes(t *testing.T) {
 
 	writeLoose(t, s, common.Hash{3}, 45_500)
 	requireEarliest(t, s, 38_000)
-	require.NoError(t, s.PruneBelow(40_000))
+	require.NoError(t, s.PruneBelow(t.Context(), 40_000))
 	requireEarliest(t, s, 45_500)
 }
 
@@ -117,7 +117,7 @@ func TestEarliestStoredSlotDoesNotRescanWithoutChanges(t *testing.T) {
 	requireEarliest(t, s, 38_000)
 	writeLoose(t, s, common.Hash{2}, 49_000)
 	require.NoError(t, s.RemoveColumnSidecars(t.Context(), 49_000, common.Hash{2}, 0))
-	require.NoError(t, s.PruneBelow(5_000))
+	require.NoError(t, s.PruneBelow(t.Context(), 5_000))
 	fs.reset()
 	requireEarliest(t, s, 38_000)
 	require.Zero(t, fs.count(opOpen))
@@ -154,7 +154,8 @@ func TestEarliestStoredSlotIsNotLoweredByAWriteThatWasRemovedBeforeItIsRecorded(
 	removed := make(chan error, 1)
 	remove := func() error { return s.RemoveColumnSidecars(t.Context(), 35_123, root, 0) }
 	s.earliest.beforeWritten = func() {
-		lock := s.forRoot(root)
+		lock := s.roots.retain(root)
+		defer lock.release()
 		if lock.TryLock() {
 			lock.Unlock()
 			removed <- remove()
@@ -203,7 +204,7 @@ func TestEarliestStoredSlotRescansAfterARemovalDuringAScan(t *testing.T) {
 		require.NoError(t, s.RemoveColumnSidecars(t.Context(), 38_000, first, 0))
 	})
 
-	_, _, err := s.EarliestStoredSlot()
+	_, _, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	requireEarliest(t, s, 45_500)
 }
@@ -229,7 +230,7 @@ func TestEarliestStoredSlotCountsAPackThatVanishedBeforeItIsOpenedAsAbsent(t *te
 	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{1}, batchTestSidecars(35_123, 0, 1)))
 	fs.match = func(name string) bool { return strings.HasSuffix(name, packSuffix) }
 
-	_, found, err := s.EarliestStoredSlot()
+	_, found, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -240,7 +241,7 @@ func TestEarliestStoredSlotCountsALooseColumnThatVanishedBeforeItIsOpenedAsAbsen
 	writeLoose(t, s, common.Hash{1}, 35_123)
 	fs.match = func(name string) bool { return strings.HasSuffix(name, "_0") }
 
-	_, found, err := s.EarliestStoredSlot()
+	_, found, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -400,17 +401,17 @@ func TestEarliestStoredSlotCachesAScanThatEndsInAnError(t *testing.T) {
 	}
 	failing.armed = true
 
-	_, _, err := s.EarliestStoredSlot()
+	_, _, err := s.EarliestStoredSlot(t.Context())
 	require.ErrorIs(t, err, os.ErrPermission)
 	for range earliestRescanCalls - 1 {
 		fs.reset()
-		_, found, err := s.EarliestStoredSlot()
+		_, found, err := s.EarliestStoredSlot(t.Context())
 		require.ErrorIs(t, err, os.ErrPermission)
 		require.False(t, found)
 		require.Zero(t, fs.count(opOpen))
 	}
 	fs.reset()
-	_, _, err = s.EarliestStoredSlot()
+	_, _, err = s.EarliestStoredSlot(t.Context())
 	require.ErrorIs(t, err, os.ErrPermission)
 	require.NotZero(t, fs.count(opOpen))
 
@@ -436,7 +437,7 @@ func TestEarliestStoredSlotRetriesAfterAPackDirectoryFailsToOpen(t *testing.T) {
 		fs, s := newStore(t)
 		fs.armed, fs.always = true, true
 
-		_, found, err := s.EarliestStoredSlot()
+		_, found, err := s.EarliestStoredSlot(t.Context())
 		require.ErrorIs(t, err, os.ErrPermission)
 		require.False(t, found)
 	})
@@ -524,9 +525,9 @@ func requireScansAtMostOncePerPeriod(t *testing.T, s DataColumnStorage, fs *coun
 	t.Helper()
 	scans := 0
 	for range earliestRescanCalls {
-		_ = s.PruneBelow(floor)
+		_ = s.PruneBelow(t.Context(), floor)
 		fs.reset()
-		slot, _, err := s.EarliestStoredSlot()
+		slot, _, err := s.EarliestStoredSlot(t.Context())
 		if wantErr != nil {
 			require.ErrorIs(t, err, wantErr)
 		} else {
@@ -614,10 +615,10 @@ func TestEarliestStoredSlotRetriesAfterTheStoreRootFailsToOpen(t *testing.T) {
 	writeLoose(t, s, common.Hash{1}, 35_123)
 	fs.armed = true
 
-	_, _, err := s.EarliestStoredSlot()
+	_, _, err := s.EarliestStoredSlot(t.Context())
 	require.ErrorIs(t, err, os.ErrPermission)
 	for range earliestRescanCalls - 1 {
-		_, _, err := s.EarliestStoredSlot()
+		_, _, err := s.EarliestStoredSlot(t.Context())
 		require.ErrorIs(t, err, os.ErrPermission)
 	}
 	requireEarliest(t, s, 35_123)
@@ -669,10 +670,10 @@ func TestEarliestStoredSlotRescansAfterAFailedPruneRemovedTheCachedBucket(t *tes
 	writeThreeBuckets(t, s)
 	requireEarliest(t, s, 35_123)
 
-	require.Error(t, s.PruneBelow(60_000))
+	require.Error(t, s.PruneBelow(t.Context(), 60_000))
 	var last uint64
 	for range earliestRescanCalls + 1 {
-		last, _, _ = s.EarliestStoredSlot()
+		last, _, _ = s.EarliestStoredSlot(t.Context())
 	}
 	require.Equal(t, uint64(55_500), last)
 }
@@ -688,10 +689,10 @@ func TestEarliestStoredSlotRescansAfterAFailedPruneDuringAScan(t *testing.T) {
 			return
 		}
 		fs.setOnOpen(nil)
-		require.Error(t, s.PruneBelow(60_000))
+		require.Error(t, s.PruneBelow(t.Context(), 60_000))
 	})
 
-	_, _, err := s.EarliestStoredSlot()
+	_, _, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	requireEarliest(t, s, 55_500)
 }
@@ -702,7 +703,7 @@ func TestEarliestStoredSlotTreatsABucketThatVanishedBeforeItIsOpenedAsAbsent(t *
 	writeLoose(t, s, common.Hash{1}, 35_123)
 	fs.match = func(name string) bool { return name == "3" }
 
-	_, found, err := s.EarliestStoredSlot()
+	_, found, err := s.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.False(t, found)
 }
@@ -737,7 +738,7 @@ func TestEarliestStoredSlotRetriesAfterTheStoreRootFailsDuringAScanThatSawAWrite
 
 	requireEarliest(t, s, 45_500)
 	for range earliestRescanCalls {
-		_, _, err := s.EarliestStoredSlot()
+		_, _, err := s.EarliestStoredSlot(t.Context())
 		require.NoError(t, err)
 	}
 	requireEarliest(t, s, 35_123)
@@ -809,7 +810,7 @@ func TestEarliestStoredSlotRescansWithinThePeriodDespiteRepeatedFailedPrunes(t *
 
 	scans := 0
 	for range 2 * earliestRescanCalls {
-		require.Error(t, s.PruneBelow(40_000))
+		require.Error(t, s.PruneBelow(t.Context(), 40_000))
 		fs.reset()
 		requireEarliest(t, s, 35_123)
 		if fs.count(opOpen) > 0 {
@@ -825,11 +826,11 @@ func TestEarliestStoredSlotIsNotRescannedByEverySuccessfulPrune(t *testing.T) {
 	s := newBatchHarness(t, fs).storage
 	writeLoose(t, s, common.Hash{1}, 40_000)
 	writeLoose(t, s, common.Hash{2}, 45_000)
-	require.NoError(t, s.PruneBelow(40_000))
+	require.NoError(t, s.PruneBelow(t.Context(), 40_000))
 	requireEarliest(t, s, 40_000)
 
 	for range earliestRescanCalls {
-		require.NoError(t, s.PruneBelow(40_000))
+		require.NoError(t, s.PruneBelow(t.Context(), 40_000))
 		fs.reset()
 		requireEarliest(t, s, 40_000)
 		require.Zero(t, fs.count(opOpen))
@@ -857,7 +858,7 @@ func TestEarliestStoredSlotReturnsTheReadErrorOfTheOnlyStoredColumn(t *testing.T
 	writeLoose(t, s, common.Hash{1}, 35_123)
 	fs.armed = true
 
-	_, found, err := s.EarliestStoredSlot()
+	_, found, err := s.EarliestStoredSlot(t.Context())
 	require.ErrorIs(t, err, syscall.EIO)
 	require.False(t, found)
 }
@@ -910,7 +911,7 @@ func TestEarliestStoredSlotKeepsTheColumnsFoundBeforeABucketListingFails(t *test
 	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), common.Hash{2}, batchTestSidecars(35_000, 0, 1)))
 	writeLoose(t, s, common.Hash{3}, 45_500)
 
-	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot()
+	slot, found, err := newBatchHarness(t, &readdirFailingFs{Fs: mem, dir: "3"}).storage.EarliestStoredSlot(t.Context())
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(35_000), slot)

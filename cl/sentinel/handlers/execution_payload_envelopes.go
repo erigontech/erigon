@@ -75,7 +75,11 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, int(min(req.Count, maxPayloads))-1)
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
+	limit, waited, err := c.startDBRequest(s, int(min(req.Count, maxPayloads))-1)
 	if err != nil {
 		return err
 	}
@@ -318,7 +322,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		return nil
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, req.Length()-1)
+	limit, waited, err := c.startDBRequest(s, req.Length()-1)
 	if err != nil {
 		return err
 	}
@@ -387,8 +391,20 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
 			return true
 		}
+		// Get the held copy after the slot lookup, so that an invalid verdict in that time still hides it.
+		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
+		if !held && c.forkChoiceReader.HasEnvelope(blockRoot) {
+			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
+			if readErr != nil {
+				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
+				return true
+			}
+		}
 		if slot == nil {
-			return true
+			if envelope == nil {
+				return true
+			}
+			slot = &envelope.Message.Payload.SlotNumber
 		}
 
 		// Only serve envelopes within the serve range
@@ -400,14 +416,6 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		var envelope *cltypes.SignedExecutionPayloadEnvelope
-		if c.forkChoiceReader.HasEnvelope(blockRoot) {
-			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
-			if readErr != nil {
-				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
-				return true
-			}
-		}
 		if envelope == nil {
 			if c.envelopeRebuilder != nil {
 				rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
@@ -440,18 +448,22 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
 			break
 		}
-		if prepared == nil {
+		var envelope *cltypes.SignedExecutionPayloadEnvelope
+		if prepared != nil {
+			if c.responseBudgetSpent(start, count) {
+				break
+			}
+			envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
+			if err != nil {
+				log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
+				break
+			}
+		}
+		if envelope == nil {
+			log.Debug("[Sentinel] execution payload envelope not served", "blockRoot", candidate.blockRoot, "peer", peerID)
 			continue
 		}
-		if c.responseBudgetSpent(start, count) {
-			break
-		}
-		envelope, err := c.tryRebuildEnvelope(requestCtx, peerID, prepared)
-		if err != nil {
-			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
-			break
-		}
-		if envelope != nil && !writeEnvelope(envelope, candidate.epoch) {
+		if !writeEnvelope(envelope, candidate.epoch) {
 			break
 		}
 	}

@@ -181,6 +181,20 @@ func (a *ApiHandler) blockRootOrEmptySlot(tx kv.Tx, stateId *beaconhttp.SegmentI
 	return root, nil, nil
 }
 
+// requireCanonicalState returns a 404 unless root is canonical at slot. State
+// history is keyed by slot and holds only the canonical chain, so a read for any
+// other root would return the state of a different block.
+func requireCanonicalState(tx kv.Tx, slot uint64, root common.Hash) error {
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+	if err != nil {
+		return err
+	}
+	if canonicalRoot != root {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", root))
+	}
+	return nil
+}
+
 func (a *ApiHandler) emptySlotResponse(data any, empty *emptySlot) *beaconhttp.BeaconResponse {
 	return newBeaconResponse(data).
 		WithOptimistic(a.forkchoiceStore.IsRootOptimistic(empty.parentRoot)).
@@ -443,12 +457,20 @@ func (a *ApiHandler) getFinalityCheckpoints(w http.ResponseWriter, r *http.Reque
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read block slot: %x", blockRoot))
 	}
 
+	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+	if err != nil {
+		return nil, err
+	}
+
 	finalizedCheckpoint, currentJustifiedCheckpoint, previousJustifiedCheckpoint, ok := a.forkchoiceStore.GetFinalityCheckpoints(blockRoot)
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 	if !ok {
+		if canonicalRoot != blockRoot {
+			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("state not found: %x", blockRoot))
+		}
 		currentJustifiedCheckpoint, previousJustifiedCheckpoint, finalizedCheckpoint, ok, err = state_accessors.ReadCheckpoints(stateGetter, a.beaconChainCfg.RoundSlotToEpoch(*slot), a.beaconChainCfg)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
@@ -456,10 +478,6 @@ func (a *ApiHandler) getFinalityCheckpoints(w http.ResponseWriter, r *http.Reque
 		if !ok {
 			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read checkpoints: %x, %d", blockRoot, a.beaconChainCfg.RoundSlotToEpoch(*slot)))
 		}
-	}
-	canonicalRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, err
 	}
 
 	return newBeaconResponse(finalityCheckpointsResponse{
@@ -695,7 +713,7 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
 	mix, err := a.stateReader.ReadRandaoMixBySlotAndIndex(stateGetter, slot, epoch%a.beaconChainCfg.EpochsPerHistoricalVector)
 	if err != nil {
-		return nil, randaoReadError(err)
+		return nil, missingHistoryError(fmt.Errorf("could not read randao mix: %w", err))
 	}
 	return newBeaconResponse(randaoResponse{Randao: mix}).
 		WithFinalized(slot <= a.forkchoiceStore.FinalizedSlot()).
@@ -728,18 +746,14 @@ func randaoMixAvailable(stateEpoch, epoch, vectorLength uint64) bool {
 
 func (a *ApiHandler) readHistoricalState(ctx context.Context, tx kv.Tx, slot uint64) (*state.CachingBeaconState, error) {
 	st, err := a.stateReader.ReadHistoricalState(ctx, tx, slot)
-	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
-		return nil, randaoReadError(err)
-	}
-	return st, err
+	return st, missingHistoryError(err)
 }
 
-func randaoReadError(err error) *beaconhttp.EndpointError {
-	status := http.StatusInternalServerError
-	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) {
-		status = http.StatusNotFound
+func missingHistoryError(err error) error {
+	if errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) || errors.Is(err, historical_states_reader.ErrActiveIndiciesUnavailable) {
+		return beaconhttp.NewEndpointError(http.StatusNotFound, err)
 	}
-	return beaconhttp.NewEndpointError(status, fmt.Errorf("could not read randao mix: %w", err))
+	return err
 }
 
 // Implements /eth/v1/beacon/states/{state_id}/pending_consolidations

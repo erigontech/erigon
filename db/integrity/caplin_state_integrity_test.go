@@ -275,7 +275,8 @@ func TestCheckCaplinStateRootsChecksArchiveFilename(t *testing.T) {
 
 func TestCheckCaplinStateRejectsShortSegment(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(7, length.Hash))
+	info := writeRootSeg(t, dirs, kv.BlockRoot, 0, 8, stateWords(7, length.Hash))
+	writeCaplinIntegrityIndex(t, info, dirs.Tmp, 0, nil)
 	cfg := clparams.MainnetBeaconConfig
 	snapshots := openCaplinStateSnapshotsWithNames(t, dirs, &cfg, []string{kv.BlockRoot}, true)
 

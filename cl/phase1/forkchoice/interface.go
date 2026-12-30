@@ -102,17 +102,20 @@ type ForkChoiceStorageReader interface {
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	IsHeadLate(root common.Hash) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is cached for a retained root
+	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is stored for a retained root
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	// GetGossipEnvelope returns a recent envelope that passed the gossip checks, stored or not, unless its payload
+	// is known to be invalid.
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
 	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
 	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
-	// waiting for its block or its data columns.
+	// waiting for its block, its data columns, or a retry of its execution check or storage.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ExecutionPayloadApplyInFlight reports an envelope held for import or past its signature
 	// check with the apply still running.
@@ -176,11 +179,11 @@ type ForkChoiceStorageWriter interface {
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
 	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error
 	OnAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing, test, validateKnown bool) error
-	OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error
 	// OnBlock and OnBlockWithEquivocationCheck can return nil for old blocks they ignore.
 	// Confirm initial acceptance through GetHeader before writing indices: an unvalidated
 	// state root can overwrite another block's mapping. GetBlock can expose blocks before

@@ -89,7 +89,7 @@ func NewTxnParseContext(chainID uint256.Int) *TxnParseContext {
 func (ctx *TxnParseContext) ValidateRLP(f func(txnRlp []byte) error) { ctx.validateRlp = f }
 
 // RejectPrefix registers a callback for frame prefix policy rejections.
-// It receives the transaction hash and runs only when pool rules are enabled.
+// It receives the IDHash and runs only when pool rules are enabled.
 func (ctx *TxnParseContext) RejectPrefix(f func(common.Hash)) { ctx.rejectPrefix = f }
 
 // Set the with sender flag
@@ -99,6 +99,10 @@ func (ctx *TxnParseContext) recoverSender(txn types.Transaction, hash common.Has
 	signer := ctx.signer
 	if ctx.allowPreEip2s && txn.Type() == types.LegacyTxType {
 		signer = ctx.malleableSigner
+	}
+	if txn.Type() == FrameTxnType {
+		// The hash of the encoding is not the hash of a frame transaction.
+		hash = txn.Hash()
 	}
 	addr, err := ctx.senderCache.RecoverHashed(signer, txn, hash)
 	if err != nil {
@@ -187,14 +191,6 @@ func (ctx *TxnParseContext) decodeTxn(txBytes []byte, legacy bool) (types.Transa
 		}
 	}
 	return txn, nil
-}
-
-func parsedTransactionHash(tx types.Transaction, encoded []byte) common.Hash {
-	if tx.Type() == FrameTxnType {
-		// FrameTransaction.Hash needs the proof fields we already decoded.
-		return tx.Hash()
-	}
-	return crypto.Keccak256Hash(encoded)
 }
 
 func PeekTransactionType(serialized []byte) (byte, error) {
@@ -343,7 +339,7 @@ func (ctx *TxnParseContext) parseTransaction(
 			return 0, fmt.Errorf("%w: %s", ErrParseTxn, err) //nolint
 		}
 		// The hash covers only the inner tx, so a known txn is rejected before its blobs are copied.
-		slot.IDHash = parsedTransactionHash(txn, innerTxBytes)
+		slot.IDHash = crypto.Keccak256Hash(innerTxBytes)
 		if opts.validateHash != nil {
 			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
@@ -481,7 +477,7 @@ func (ctx *TxnParseContext) parseTransaction(
 	slot.Txn = txn
 	slot.AuthAndNonces = nil
 	if innerTxBytes == nil {
-		slot.IDHash = parsedTransactionHash(txn, txBytes)
+		slot.IDHash = crypto.Keccak256Hash(txBytes)
 		if opts.validateHash != nil {
 			err = opts.validateHash(slot.IDHash[:])
 			if err != nil {
@@ -550,7 +546,7 @@ type TxnSlot struct {
 	Rlp      []byte            // Encoded transaction. Pooled transactions with blobs include the sidecar. Block notifications carry only the body.
 	SenderID uint64            // SenderID - require external mapping to it's address
 	Nonce    uint64            // Nonce of the transaction (kept as field for btree search sentinel)
-	IDHash   [32]byte          // Transaction hash for the purposes of using it as a transaction Id
+	IDHash   [32]byte          // Keccak-256 of the encoding without sidecars: the ID in the pool and for peers. A frame transaction's Txn.Hash() differs from it and is shared by copies with other proof bytes
 	Traced   bool              // Whether transaction needs to be traced throughout transaction pool code and generate debug printing
 	Size     uint32            // Byte length of the original Rlp, including any sidecar it carried. Stays valid after Rlp is cleared.
 
@@ -564,6 +560,14 @@ type TxnSlot struct {
 	// A pooled frame without a validation result is restored and parked. It has
 	// no payer reservation until its first successful validation.
 	frameValidation *protocol.FrameValidation
+}
+
+// txnHash is Txn.Hash(), the hash that code outside the pool knows the transaction by.
+func (tx *TxnSlot) txnHash() [32]byte {
+	if tx.TxType() == FrameTxnType {
+		return tx.Txn.Hash()
+	}
+	return tx.IDHash
 }
 
 // Direct callers may supply Rlp without Size. Queue accounting and selection

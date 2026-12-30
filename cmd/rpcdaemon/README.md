@@ -376,6 +376,7 @@ The following table shows the current implementation status of Erigon's RPC daem
 |                                            |         |                                                       |
 | debug_accountRange                         | Yes     |                                                       |
 | debug_accountAt                            | Yes     |                                                       |
+| debug_accountInfoAt                        | Yes     | Account state after a transaction                     |
 | debug_getBadBlocks                         | Yes     |                                                       |
 | debug_getModifiedAccountsByNumber          | Yes     |                                                       |
 | debug_getModifiedAccountsByHash            | Yes     |                                                       |

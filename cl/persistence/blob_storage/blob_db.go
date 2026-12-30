@@ -44,7 +44,7 @@ type BlobStorage interface {
 	BlobSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, idx uint64) (bool, error)
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
 	KeepHistory(ctx context.Context, floor, window uint64) (end uint64, err error)
 	ForgetHistory(ctx context.Context) error
 }
@@ -159,8 +159,8 @@ func (bs *BlobStore) ReadBlobSidecars(ctx context.Context, slot uint64, blockRoo
 	return blobSidecars, true, nil
 }
 
-func (bs *BlobStore) PruneBelow(slot uint64) error {
-	return bs.pruneBetween(bs.keepBelow.Load(), slot)
+func (bs *BlobStore) PruneBelow(ctx context.Context, slot uint64) error {
+	return bs.pruneBetween(ctx, bs.keepBelow.Load(), slot)
 }
 
 func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uint64, error) {
@@ -281,7 +281,7 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 }
 
 // BlobsStored reports whether the store holds every sidecar of a block. The count row alone is
-// not enough: pruning deletes the sidecar files and keeps the row.
+// not enough: an operator can delete bucket folders by hand, which keeps the row.
 func BlobsStored(ctx context.Context, storage BlobStorage, slot uint64, root common.Hash, commitments int) (bool, error) {
 	count, err := storage.KzgCommitmentsCount(ctx, root)
 	if err != nil || count != uint32(commitments) {

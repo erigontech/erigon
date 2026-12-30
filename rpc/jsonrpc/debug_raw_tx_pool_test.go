@@ -47,6 +47,10 @@ func (p failingTxPool) Transactions(context.Context, *txpoolproto.TransactionsRe
 	return &txpoolproto.TransactionsReply{}, p.err
 }
 
+func (p failingTxPool) Nonce(context.Context, *txpoolproto.NonceRequest, ...grpc.CallOption) (*txpoolproto.NonceReply, error) {
+	return nil, p.err
+}
+
 func TestDebugGetRawTransactionFromPool(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	txn, err := types.SignTx(types.NewTransaction(1000, common.Address{1}, uint256.NewInt(1), params.TxGas, uint256.NewInt(common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)

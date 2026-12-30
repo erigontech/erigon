@@ -23,8 +23,10 @@ func TestNodeOfftPointsAtPivotKeys(t *testing.T) {
 		b := bt.bplus
 		require.NotEmpty(t, b.nodeOfft)
 		g := seg.NewReader(kv.MakeGetter(), compress)
+		reader := b.offt.Reader(g.Probe())
 		for i := range b.numNodes() {
-			require.Zerof(t, b.compareKey(g, b.nodeKey(i), b.nodeDi(i)), "pivot %d", i)
+			cmp, _ := b.compareKey(g, b.nodeKey(i), b.nodeDi(i), &reader)
+			require.Zerof(t, cmp, "pivot %d", i)
 		}
 		bt.Close()
 		kv.Close()
@@ -80,7 +82,7 @@ func TestDecodeListNodesV0SkipsStoredDi(t *testing.T) {
 	require.Len(t, nd.nodeOfft, len(keys))
 	require.Equal(t, len(blob), end)
 
-	b := &BpsTree{keysBlob: blob, nodeOfft: nd.nodeOfft, nodeStride: stride}
+	b := &BpsTree{keysBlob: blob, pivots: nd}
 	for i := range keys {
 		require.Equalf(t, keys[i], b.nodeKey(i), "nodeKey(%d)", i)
 		require.Equalf(t, uint64(i)*stride, b.nodeDi(i), "nodeDi(%d)", i)
@@ -91,22 +93,27 @@ func TestDecodedNodeOfftExactCapacity(t *testing.T) {
 	count := nodePreallocCap + 1
 
 	t.Run("footer", func(t *testing.T) {
-		nd, _, err := decodeNodes(make([]byte, 2*count), uint64(count))
+		blob := make([]byte, 2*count+1)
+		blob[1] = 1
+		nd, _, err := decodeNodes(blob, uint64(count))
 		require.NoError(t, err)
 		require.Len(t, nd.nodeOfft, count)
 		require.Equal(t, count, cap(nd.nodeOfft))
 	})
 
 	t.Run("legacy", func(t *testing.T) {
-		blob := binary.BigEndian.AppendUint64(make([]byte, 0, 8+10*count), uint64(count))
+		blob := binary.BigEndian.AppendUint64(make([]byte, 0, 8+10*count+1), uint64(count))
 		for i := range count {
 			blob = binary.BigEndian.AppendUint64(blob, uint64(i))
 			blob = append(blob, 0, 0)
 		}
+		blob[len(blob)-1] = 1
+		blob = append(blob, 'k')
 		nd, _, err := decodeListNodesV0(blob)
 		require.NoError(t, err)
 		require.Len(t, nd.nodeOfft, count)
 		require.Equal(t, count, cap(nd.nodeOfft))
+		require.Equal(t, uint32(16+10*(count-2)), nd.nodeOfft[count-2])
 	})
 }
 
