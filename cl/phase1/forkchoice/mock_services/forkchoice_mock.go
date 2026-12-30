@@ -141,6 +141,7 @@ type ForkChoiceStorageMock struct {
 	ReadEnvelopeFromDiskFunc                           func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
+	TargetCheckpointCachedFn                           func(target solid.Checkpoint) (bool, error)
 	TargetBeaconCommitteeFn                            func(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	ResolveTargetCommitteesFn                          func(target solid.Checkpoint, claimBuild func() bool) (forkchoice.TargetCommitteeView, error)
 
@@ -392,6 +393,13 @@ func (f *ForkChoiceStorageMock) GetHead(_ *state.CachingBeaconState) (common.Has
 
 func (f *ForkChoiceStorageMock) HeadStateHasTargetShuffling(*state.CachingBeaconState, common.Hash, solid.Checkpoint) bool {
 	return !f.HeadLacksTargetShuffling
+}
+
+func (f *ForkChoiceStorageMock) TargetCheckpointCached(target solid.Checkpoint) (bool, error) {
+	if f.TargetCheckpointCachedFn == nil {
+		return false, nil
+	}
+	return f.TargetCheckpointCachedFn(target)
 }
 
 func (f *ForkChoiceStorageMock) TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error) {

@@ -349,7 +349,10 @@ func (s *executionPayloadService) processMessage(
 		}
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
-	s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
+	// The gossip checks do not compare the blob hashes with the bid. The import does, but only later.
+	if forkchoice.ValidatePayloadBlobHashes(envelope.Payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
+		s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
+	}
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64

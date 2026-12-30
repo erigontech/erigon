@@ -57,6 +57,7 @@ type ForkChoiceStorageReader interface {
 	LastExecutionHead() common.Hash
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
+	TargetCheckpointCached(target solid.Checkpoint) (bool, error)
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error)
 	HighestSeen() uint64
@@ -102,10 +103,12 @@ type ForkChoiceStorageReader interface {
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	IsHeadLate(root common.Hash) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is cached for a retained root
+	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is stored for a retained root
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	// GetGossipEnvelope returns a recent envelope that passed the gossip checks, stored or not, unless its payload
+	// is known to be invalid.
 	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
@@ -113,7 +116,7 @@ type ForkChoiceStorageReader interface {
 	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
-	// waiting for its block or its data columns.
+	// waiting for its block, its data columns, or a retry of its execution check or storage.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ExecutionPayloadApplyInFlight reports an envelope held for import or past its signature
 	// check with the apply still running.

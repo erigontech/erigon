@@ -237,16 +237,15 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
-	targetEpoch := signedAggregate.Message.Aggregate.Data.Target.Epoch
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return ignoreIfHeadStateIsOlder(headState, targetEpoch, err)
+			return ignoreIfHeadStateIsTooOld(headState, signedAggregate.Message.Aggregate.Data.Target.Epoch, err)
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
-		return ignoreIfHeadStateIsOlder(headState, targetEpoch, err)
+		return err
 	}); err != nil {
 		return err
 	}
@@ -459,7 +458,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		var err error
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return ignoreIfHeadStateIsOlder(headState, target.Epoch, err)
+		return ignoreIfHeadStateIsTooOld(headState, target.Epoch, err)
 	}); err != nil {
 		return err
 	}

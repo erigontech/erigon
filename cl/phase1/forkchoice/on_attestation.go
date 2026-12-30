@@ -170,7 +170,14 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+// TargetCheckpointCached reports whether target can be served without a build. It fails for a target that this store
+// would not build either.
+func (f *ForkChoiceStore) TargetCheckpointCached(target solid.Checkpoint) (bool, error) {
+	cached, err := f.cachedTargetCheckpointState(target)
+	return cached != nil, err
+}
+
+func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
 	header, ok := f.forkGraph.GetHeader(target.Root)
 	if !ok {
 		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
@@ -180,6 +187,13 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
+	}
+	return nil, nil
+}
+
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	if cached, err := f.cachedTargetCheckpointState(target); cached != nil || err != nil {
+		return cached, err
 	}
 	f.targetStateBuildsMu.Lock()
 	if build, ok := f.targetStateBuilds[target]; ok {

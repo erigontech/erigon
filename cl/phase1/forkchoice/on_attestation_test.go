@@ -381,11 +381,17 @@ func TestTargetBeaconCommitteeClaimsOnlyUncachedBuilds(t *testing.T) {
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.Error(t, err)
 	require.Empty(t, graph.stateRoots())
+	cached, err := store.TargetCheckpointCached(target)
+	require.NoError(t, err)
+	require.False(t, cached)
 
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(true))
 	require.NoError(t, err)
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.NoError(t, err)
+	cached, err = store.TargetCheckpointCached(target)
+	require.NoError(t, err)
+	require.True(t, cached)
 	require.Equal(t, []common.Hash{fixture.targetRoot}, graph.stateRoots())
 	require.Equal(t, 2, claims)
 }
