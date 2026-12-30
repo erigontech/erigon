@@ -57,7 +57,7 @@ type fastOp struct {
 	copyLen    string // the stack item a copy charges wordGas per word of
 	wordGas    string // gas per word of copyLen
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
-	fork       bool   // the op is not in every fork, so the case checks that jt has it
+	fork       bool   // the op is absent from some fork or the proof table, so check jt
 	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
 	minStack   string // the stack height such a shared case needs, in terms of index
 }
@@ -127,19 +127,19 @@ func coldOps() []fastOp {
 		forked(alu("SHL", "opSHL", 2)),
 		forked(alu("SHR", "opSHR", 2)),
 		forked(alu("SAR", "opSAR", 2)),
-		op("ADDRESS", "opAddress"),
-		op("ORIGIN", "opOrigin"),
-		op("CALLER", "opCaller"),
+		forked(op("ADDRESS", "opAddress")),
+		forked(op("ORIGIN", "opOrigin")),
+		forked(op("CALLER", "opCaller")),
 		op("CALLDATASIZE", "opCallDataSize"),
 		alu("CALLDATALOAD", "opCallDataLoad", 1),
 		op("CODESIZE", "opCodeSize"),
-		op("GASPRICE", "opGasprice"),
+		forked(op("GASPRICE", "opGasprice")),
 		forked(op("RETURNDATASIZE", "opReturnDataSize")),
-		op("COINBASE", "opCoinbase"),
-		op("TIMESTAMP", "opTimestamp"),
-		op("NUMBER", "opNumber"),
-		op("DIFFICULTY", "opDifficulty"),
-		op("GASLIMIT", "opGasLimit"),
+		forked(op("COINBASE", "opCoinbase")),
+		forked(op("TIMESTAMP", "opTimestamp")),
+		forked(op("NUMBER", "opNumber")),
+		forked(op("DIFFICULTY", "opDifficulty")),
+		forked(op("GASLIMIT", "opGasLimit")),
 		forked(op("CHAINID", "opChainID")),
 		forked(op("BASEFEE", "opBaseFee")),
 		forked(op("BLOBBASEFEE", "opBlobBaseFee")),
