@@ -63,6 +63,7 @@ type CaplinSnapshots struct {
 
 	tmpdir string
 	logger log.Logger
+	pruned bool
 	// chain cfg
 	beaconCfg *clparams.BeaconChainConfig
 }
@@ -90,6 +91,11 @@ func NewCaplinSnapshots(cfg ethconfig.BlocksFreezing, beaconCfg *clparams.Beacon
 	c.SetIndexBuilder(snaptype.BlobSidecars, beaconIdx)
 	c.AnchorVisibleAtLowestDirty(snaptype.CaplinEnums.BeaconBlocks)
 	return c
+}
+
+func (s *CaplinSnapshots) SetPruned() {
+	s.pruned = true
+	s.RequireIndexedCover()
 }
 
 func (s *CaplinSnapshots) Close() {
@@ -287,6 +293,11 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
 			return false, err
 		}
+		logger.Info("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
+		if err := snaptype.WritePrivateMarker(snapDir, fromSlot); err != nil {
+			return false, err
+		}
+		logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
 		output += ".tmp"
 	}
 
@@ -363,7 +374,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := os.Rename(output, f.Path); err != nil {
-			return false, errors.Join(fmt.Errorf("compress: %w", err), dir.RemoveFile(output))
+			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
 		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
@@ -503,7 +514,6 @@ func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapTy
 }
 
 func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, dropDownloads func(from, to uint64) error) (installed bool, err error) {
-	logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
 	return dumpBeaconBlocksRange(ctx, db, fromSlot, toSlot, salt, dirs, workers, lvl, logger, true, dropDownloads)
 }
 

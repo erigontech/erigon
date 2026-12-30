@@ -417,17 +417,18 @@ func indexBeaconSnapshotBatch(tx kv.RwTx, from, to uint64, readHeader readBeacon
 	return nil
 }
 
-func pruneBeaconBlocksAndWriteProgress(ctx context.Context, db kv.RwDB, pruneFrom, pruneTo, progress, batchLimit uint64) error {
-	if batchLimit == 0 {
-		batchLimit = snaptype.CaplinMergeLimit
+func (s *Antiquary) pruneBeaconBlocksAndWriteProgress(pruneFrom, pruneTo, progress uint64) error {
+	prune := beacon_indicies.PruneBlocksLimit
+	if !s.blocks {
+		prune = beacon_indicies.PruneCanonicalBlocksLimit
 	}
 	for {
 		hasMore := false
 		pruned := 0
 		start := time.Now()
-		if err := db.Update(ctx, func(tx kv.RwTx) error {
+		if err := s.mainDB.Update(s.ctx, func(tx kv.RwTx) error {
 			if pruneTo != 0 {
-				deleted, more, err := beacon_indicies.PruneBlocksLimit(tx, pruneFrom, pruneTo, int(batchLimit))
+				deleted, more, err := prune(tx, pruneFrom, pruneTo, snaptype.CaplinMergeLimit)
 				if err != nil {
 					return err
 				}
@@ -571,10 +572,6 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 	}()
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
-		s.logger.Info("[Antiquary] Antiquating", "from", rangeFrom, "to", rangeTo)
-		if err := snaptype.WritePrivateMarker(s.dirs.Snap, rangeFrom); err != nil {
-			return err
-		}
 		installed, err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
 		if installed {
 			unpublished = nil
@@ -626,7 +623,7 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
 			return err
 		}
 	}
-	return pruneBeaconBlocksAndWriteProgress(s.ctx, s.mainDB, from, to, progress, snaptype.CaplinMergeLimit)
+	return s.pruneBeaconBlocksAndWriteProgress(from, to, progress)
 }
 
 func (s *Antiquary) dropBlockDownloads(from, to uint64) error {
@@ -643,10 +640,7 @@ func (s *Antiquary) dropBlockDownloads(from, to uint64) error {
 }
 
 func (s *Antiquary) mergeBlocks() error {
-	if !s.blocks {
-		return nil
-	}
-	if !s.snapgen {
+	if !s.blocks || !s.snapgen {
 		return nil
 	}
 	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)

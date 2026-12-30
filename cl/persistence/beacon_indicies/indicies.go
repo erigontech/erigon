@@ -525,6 +525,14 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 }
 
 func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
+	return pruneBlocksLimit(tx, from, to, limit, false)
+}
+
+func PruneCanonicalBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
+	return pruneBlocksLimit(tx, from, to, limit, true)
+}
+
+func pruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int, canonicalOnly bool) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
@@ -546,6 +554,15 @@ func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasM
 		}
 		if slot >= to {
 			break
+		}
+		if canonicalOnly {
+			root, err := ReadCanonicalBlockRoot(tx, slot)
+			if err != nil {
+				return deleted, false, err
+			}
+			if !bytes.Equal(k[8:], root[:]) {
+				continue
+			}
 		}
 		if err := cursor.DeleteCurrent(); err != nil {
 			return deleted, false, err

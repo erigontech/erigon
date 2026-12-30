@@ -1169,7 +1169,7 @@ var (
 
 	CaplinEnableSnapshotGeneration = cli.BoolFlag{
 		Name:  "caplin.snapgen",
-		Usage: "enables snapshot generation in caplin. On a node without --caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive or --caplin.blobs-archive-from-slot, it freezes finalized blocks into private local segments that are never seeded and are kept with no bound, and the datadir then refuses archive flags until <datadir>/caplin, the beacon block segments and their indexes (*-beaconblocks.seg, *-beaconblocks.idx) and caplin-private.txt are removed and the node resyncs. If freezing stops for longer than the block serve window, the next range has no bodies and the node asks for the same resync",
+		Usage: "Generate Caplin snapshots. A node that prunes beacon blocks freezes finalized blocks into private segments and keeps them indefinitely without seeding. This includes --caplin.use-engine-api, which ignores archive flags. A datadir with private segments needs a resync before keeping all blocks (--caplin.prune.distance=keep-all or --caplin.prune.mode=archive). Missing bodies or broken parent links can stop further freezes",
 		Value: false,
 	}
 	BeaconApiAllowCredentialsFlag = cli.BoolFlag{

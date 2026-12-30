@@ -740,6 +740,9 @@ func openLocalRangeNode(t *testing.T, dirs datadir.Dirs, db kv.RwDB, archive boo
 	t.Helper()
 	cfg, logger := &clparams.MainnetBeaconConfig, log.New()
 	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, cfg, dirs, logger)
+	if !archive {
+		sn.SetPruned()
+	}
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 	return NewAntiquary(t.Context(), nil, nil, nil, cfg, dirs, nil, db, nil, sn, nil, nil, logger, false, archive, false, true, 0, nil, nil)
@@ -855,6 +858,79 @@ func dumpLocalRange(t *testing.T, a *Antiquary, from, to uint64) {
 	}))
 }
 
+func TestPrivateFreezeKeepsForkBlocksByRoot(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.GloasVersion} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			a := localRangeNode(t, false, localRangeSlots(19_500, 51_000, 500), common.Hash{1}, 50_100)
+			reader := freezeblocks.NewBeaconSnapshotReader(a.sn, nil, a.cfg)
+			fork := cltypes.NewSignedBeaconBlock(a.cfg, version)
+			fork.Block.Slot = 25_001
+			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, fork, false)
+			}))
+			root, err := fork.Block.HashSSZ()
+			require.NoError(t, err)
+			check := func(tx kv.Tx) error {
+				block, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+				require.NoError(t, err)
+				if assert.NotNil(t, block) {
+					got, err := block.Block.HashSSZ()
+					require.NoError(t, err)
+					require.Equal(t, root, got)
+				}
+				header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+				require.NoError(t, err)
+				if assert.NotNil(t, header) {
+					got, err := header.Header.HashSSZ()
+					require.NoError(t, err)
+					require.Equal(t, root, got)
+				}
+				return nil
+			}
+			require.NoError(t, a.mainDB.View(t.Context(), check))
+			require.NoError(t, a.antiquate())
+			require.EqualValues(t, 29_999, a.sn.BlocksAvailable())
+			require.NoError(t, a.mainDB.View(t.Context(), check))
+			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.PruneBlocks(tx, fork.Block.Slot+1)
+			}))
+			require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+				block, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+				require.NoError(t, err)
+				require.Nil(t, block)
+				header, err := reader.ReadHeaderByRoot(t.Context(), tx, root)
+				require.NoError(t, err)
+				require.NotNil(t, header)
+				require.Equal(t, fork.Block.Slot, header.Header.Slot)
+				return nil
+			}))
+		})
+	}
+}
+
+func TestPrivateFreezeKeepsBlocksUnderUnindexedSegment(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_500, 61_000, 500), common.Hash{1}, 50_100)
+	require.NoError(t, a.antiquate())
+	require.EqualValues(t, 29_999, a.sn.BlocksAvailable())
+	cover := writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 100_000, a.logger)
+	require.NoError(t, dir.RemoveFile(strings.TrimSuffix(cover, ".seg")+".idx"))
+	setLocalFinalized(t, a, 60_100)
+	require.NoError(t, a.antiquate())
+	reader := freezeblocks.NewBeaconSnapshotReader(a.sn, nil, a.cfg)
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		for _, slot := range []uint64{20_000, 39_500} {
+			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			block, err := reader.ReadBlockByRoot(t.Context(), tx, root)
+			require.NoError(t, err)
+			if assert.NotNil(t, block, "frozen slot %d", slot) {
+				require.Equal(t, slot, block.Block.Slot)
+			}
+		}
+		return nil
+	}))
+}
+
 func TestAntiquateWritesAllRangesFromFirstLocalCoverage(t *testing.T) {
 	for _, tc := range []struct {
 		slots      []uint64
@@ -877,6 +953,28 @@ func TestAntiquateWritesAllRangesFromFirstLocalCoverage(t *testing.T) {
 			requireLocalRanges(t, a, tc.start, tc.end, rows)
 		})
 	}
+}
+
+func TestPrivateFreezeWaitsBeforeWritingMarker(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(21_000, 51_000, 500), common.Hash{1}, 50_100)
+	require.NoError(t, os.MkdirAll(filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName+".tmp", "occupied"), 0o700))
+	var logs bytes.Buffer
+	a.logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	require.NoError(t, a.antiquate())
+	require.NotContains(t, logs.String(), "[Antiquary] Antiquating")
+	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+}
+
+func TestPrivateFreezeKeepsOverlapsAfterFolderSyncError(t *testing.T) {
+	a, d := antiquaryWithBlockSegments(t, 0, 10_000)
+	a.blocks = false
+	writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 100_000, a.logger)
+	require.NoError(t, a.sn.OpenFolder())
+	covered := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, 10_000)
+	a.dirs.Snap = filepath.Join(a.dirs.Snap, "missing")
+	a.removeBlockOverlaps()
+	require.FileExists(t, covered.Path)
+	require.Empty(t, d.deletedNames())
 }
 
 func TestAntiquateSkipsRangeWithoutCanonicalPredecessor(t *testing.T) {
@@ -1634,7 +1732,7 @@ func TestAntiquatePrunesPublishedRangeBeforeRetry(t *testing.T) {
 }
 
 func TestAntiquateOperationalErrors(t *testing.T) {
-	for _, mode := range []string{"cancel", "compression", "index"} {
+	for _, mode := range []string{"cancel", "rename", "index"} {
 		t.Run(mode, func(t *testing.T) {
 			a := localRangeNode(t, false, localRangeSlots(19_999, 40_499, 500), common.Hash{1}, 60_000)
 			dumpLocalRange(t, a, 20_000, 30_000)
@@ -1649,7 +1747,7 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 					}
 					return false
 				}, log.StreamHandler(&bytes.Buffer{}, log.LogfmtFormat())))
-			case "compression", "index":
+			case "rename", "index":
 				path := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 30_000, 40_000).Path
 				if mode == "index" {
 					path = strings.TrimSuffix(path, ".seg") + ".idx"
@@ -1662,8 +1760,8 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 				require.ErrorIs(t, err, context.Canceled)
 			case "index":
 				require.ErrorContains(t, err, "idx:")
-			case "compression":
-				require.ErrorContains(t, err, "compress:")
+			case "rename":
+				require.ErrorContains(t, err, "rename:")
 			}
 			if strings.Contains(err.Error(), privateResyncAdvice(a)) {
 				t.Fatalf("operational error advises removal: %v", err)

@@ -58,6 +58,7 @@ func TestWritePrivateMarkerLeavesLinkedFileIntact(t *testing.T) {
 	}
 
 	require.NoError(t, snaptype.WritePrivateMarker(snapDir, 30_000))
+	require.NoFileExists(t, marker+".tmp")
 	content, err := os.ReadFile(target)
 	require.NoError(t, err)
 	require.Equal(t, "original", string(content))

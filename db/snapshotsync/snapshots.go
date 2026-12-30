@@ -1202,6 +1202,10 @@ func (s *BaseRoSnapshots) AnchorVisibleAtLowestDirty(segtype snaptype.Enum) {
 	s.anchoredAtLowestDirty = append(s.anchoredAtLowestDirty, segtype)
 }
 
+func (s *BaseRoSnapshots) RequireIndexedCover() {
+	s.keepUnindexedlyCovered = true
+}
+
 // VisibleSegmentsMaxTo is the exclusive upper bound of the last visible segment of segtype.
 // A generation's segment ranges never change after publish, so this needs no reader pin —
 // which matters for callers on a per-request path, where releasing a pin can take dirtyLock.
