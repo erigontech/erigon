@@ -400,9 +400,22 @@ func (b *sortableBuffer) sortFixedWidth() bool {
 			return false
 		}
 	}
+	shared := b.entryData(&b.entries[0])[:keyLen-8]
+	for i := 1; i < len(b.entries) && len(shared) > 0; i++ {
+		k := b.entryData(&b.entries[i])
+		if bytes.HasPrefix(k, shared) {
+			continue
+		}
+		for j, v := range shared {
+			if k[j] != v {
+				shared = shared[:j]
+				break
+			}
+		}
+	}
 	for i := range b.entries {
 		e := &b.entries[i]
-		k := b.entryData(e)
+		k := b.entryData(e)[len(shared):]
 		e.keyLen = int32(binary.BigEndian.Uint32(k))
 		e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
 	}
