@@ -50,6 +50,7 @@ type EventEmitter struct {
 	payloadAttributesSubscribers atomic.Int64
 	blockIndices                 broadcast
 	blockAccepted                broadcast
+	lastAcceptedBlock            atomic.Pointer[common.Hash]
 	dataColumnStored             chan common.Hash
 	envelopeRetryWake            chan struct{}
 	envelopeArrived              chan common.Hash
@@ -81,11 +82,21 @@ func (e *EventEmitter) BlockAccepted() <-chan struct{} {
 	return e.blockAccepted.wait()
 }
 
-func (e *EventEmitter) NotifyBlockAccepted() {
+// NotifyBlockAccepted is for a gossip block only, after fork choice accepted it.
+func (e *EventEmitter) NotifyBlockAccepted(root common.Hash) {
 	if e == nil {
 		return
 	}
+	e.lastAcceptedBlock.Store(&root)
 	e.blockAccepted.signal()
+}
+
+// LastAcceptedBlock returns the root of the last block that NotifyBlockAccepted got, or zero.
+func (e *EventEmitter) LastAcceptedBlock() common.Hash {
+	if root := e.lastAcceptedBlock.Load(); root != nil {
+		return *root
+	}
+	return common.Hash{}
 }
 
 func (e *EventEmitter) TrackPayloadAttributesSubscriber() func() {
@@ -126,6 +137,15 @@ func (e *EventEmitter) EmitHeadV2IfCurrent(headV2 *HeadV2Data, current func() bo
 	}
 	e.sendHeadV2IfChanged(headV2)
 	return true
+}
+
+// SendChainReorg also forgets the last head if it is not the new one, so that going back to it sends its events again.
+func (e *EventEmitter) SendChainReorg(data *ChainReorgData) {
+	e.stateFeed.SendChainReorg(data)
+	e.headEventMu.Lock()
+	defer e.headEventMu.Unlock()
+	e.hasHeadEvent = e.hasHeadEvent && e.lastHeadRoot == data.NewHeadBlock
+	e.hasHeadV2Event = e.hasHeadV2Event && e.lastHeadV2Root == data.NewHeadBlock
 }
 
 func (e *EventEmitter) sendHeadV2IfChanged(headV2 *HeadV2Data) {

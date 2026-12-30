@@ -189,3 +189,32 @@ func TestEventsReportAFullSubscriberOnlyOnTheirOwnFeed(t *testing.T) {
 		})
 	}
 }
+
+func TestChainReorgForgetsOnlyAnotherHead(t *testing.T) {
+	a, b := common.Hash{0xa}, common.Hash{0xb}
+	always := func() bool { return true }
+	emitter := NewEventEmitter()
+	events := make(chan *EventStream, 16)
+	subscription := emitter.State().Subscribe(events)
+	defer subscription.Unsubscribe()
+	seen := func() (topics []EventTopic) {
+		for len(events) > 0 {
+			topics = append(topics, (<-events).Event)
+		}
+		return topics
+	}
+	head := func(root common.Hash) {
+		emitter.EmitHeadEventsIfCurrent(&HeadData{Block: root}, &HeadV2Data{Data: HeadV2Content{Block: root}}, always)
+	}
+
+	head(a)
+	emitter.EmitHeadV2IfCurrent(&HeadV2Data{Data: HeadV2Content{Block: b}}, always)
+	emitter.SendChainReorg(&ChainReorgData{OldHeadBlock: a, NewHeadBlock: b})
+	head(b)
+	require.Equal(t, []EventTopic{StateHead, StateHeadV2, StateHeadV2, StateChainReorg, StateHead}, seen())
+
+	emitter.SendChainReorg(&ChainReorgData{OldHeadBlock: b, NewHeadBlock: a})
+	emitter.SendChainReorg(&ChainReorgData{OldHeadBlock: a, NewHeadBlock: b})
+	head(b)
+	require.Equal(t, []EventTopic{StateChainReorg, StateChainReorg, StateHead, StateHeadV2}, seen())
+}

@@ -449,12 +449,12 @@ func TestChainTipListenerWakesOnAcceptedBlockBeforeItIsIndexed(t *testing.T) {
 		done := listenInBackground(ctx, cfg, block.Block.Slot)
 		synctest.Wait()
 
-		cfg.emitter.NotifyBlockAccepted()
+		cfg.emitter.NotifyBlockAccepted(common.Hash{})
 		synctest.Wait()
 		require.Empty(t, done, "a block below the target must not end the wait")
 		start := time.Now()
 		require.NoError(t, cfg.forkChoice.OnBlock(ctx, block, false, true, false))
-		cfg.emitter.NotifyBlockAccepted()
+		cfg.emitter.NotifyBlockAccepted(common.Hash{})
 
 		require.NoError(t, <-done)
 		require.Zero(t, time.Since(start))

@@ -283,7 +283,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 	validatorIds,
 	queryFilters []string,
 ) {
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, validatorIds)
+	filterIndicies, err := a.parseStateValidatorIndicies(blockId, blockRoot, empty, validatorIds)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
@@ -432,6 +432,32 @@ func parseQueryValidatorIndicies(syncedData synced_data.SyncedData, ids []string
 	return filterIndicies, nil
 }
 
+// parseStateValidatorIndicies also resolves the public keys of validators that the requested state has and the synced
+// head state does not.
+func (a *ApiHandler) parseStateValidatorIndicies(blockId *beaconhttp.SegmentID, blockRoot common.Hash, empty *emptySlot, ids []string) ([]uint64, error) {
+	indicies, err := parseQueryValidatorIndicies(a.syncedData, ids)
+	if err != nil || blockId.Head() || !slices.Contains(indicies, math.MaxUint64) {
+		return indicies, err
+	}
+	if empty != nil {
+		blockRoot = empty.parentRoot
+	}
+	// A state that is not available leaves the keys unknown. The caller reports a missing state itself.
+	_ = a.forkchoiceStore.ViewStateAtBlockRoot(blockRoot, func(s *state.CachingBeaconState) error {
+		for i, id := range ids {
+			var pubkey common.Bytes48
+			if indicies[i] != math.MaxUint64 || pubkey.UnmarshalText([]byte(id)) != nil {
+				continue
+			}
+			if index, ok := s.ValidatorIndexByPubkey(pubkey[:]); ok {
+				indicies[i] = index
+			}
+		}
+		return nil
+	})
+	return indicies, nil
+}
+
 func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
 	ctx := r.Context()
 
@@ -456,10 +482,11 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
 
-	validatorIndex, err := parseQueryValidatorIndex(a.syncedData, validatorId)
+	indicies, err := a.parseStateValidatorIndicies(blockId, blockRoot, empty, []string{validatorId})
 	if err != nil {
 		return nil, err
 	}
+	validatorIndex := indicies[0]
 
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
@@ -574,7 +601,7 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 		return nil, err
 	}
 
-	filterIndicies, err := parseQueryValidatorIndicies(a.syncedData, validatorIds)
+	filterIndicies, err := a.parseStateValidatorIndicies(blockId, blockRoot, empty, validatorIds)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}

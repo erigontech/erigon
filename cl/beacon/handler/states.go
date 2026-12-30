@@ -75,11 +75,12 @@ func (a *ApiHandler) blockRootFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentI
 		if err != nil {
 			return common.Hash{}, http.StatusInternalServerError, err
 		}
-		// The head event can be out before the head block is written.
+		// A block can be served before it is written, and it stays served after the head moves away from it.
 		if root == (common.Hash{}) {
-			if head, _, err := a.forkchoiceStore.GetHeadNode(); err == nil {
-				if header, ok := a.forkchoiceStore.GetHeader(head.Root); ok && header.Root == *stateId.GetRoot() {
-					root = head.Root
+			nodes := a.forkchoiceStore.ForkNodes()
+			for i := range nodes {
+				if header, ok := a.forkchoiceStore.GetHeader(nodes[i].BlockRoot); ok && header.Root == *stateId.GetRoot() {
+					return nodes[i].BlockRoot, 0, nil
 				}
 			}
 		}

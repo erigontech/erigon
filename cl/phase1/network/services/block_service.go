@@ -1734,7 +1734,7 @@ func (b *blockService) processAndStoreBlock(ctx context.Context, block *cltypes.
 		if !accepted {
 			return false, nil
 		}
-		b.emitter.NotifyBlockAccepted()
+		b.emitter.NotifyBlockAccepted(blockRoot)
 	}
 	// Fork choice may already contain a block whose database write failed.
 	// Check persistence separately so a retry can complete the write without reimporting it.

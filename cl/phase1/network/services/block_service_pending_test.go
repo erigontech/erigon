@@ -205,6 +205,9 @@ func TestAcceptedBlockIsSignaledBeforeTheBlockDatabase(t *testing.T) {
 
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
 	require.Equal(t, 2, databaseCalls)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(root), service.emitter.LastAcceptedBlock())
 }
 
 func TestPendingGossipBlockLeavesHighestFinalizedToForkChoice(t *testing.T) {
