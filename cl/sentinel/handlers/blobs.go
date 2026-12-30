@@ -64,7 +64,7 @@ func (c *ConsensusHandlers) blobsSidecarsByRangeHandler(s network.Stream, versio
 	written := 0
 	maxIter := 32
 	currIter := 0
-	for slot := req.StartSlot; slot < req.StartSlot+req.Count; slot++ {
+	for slot := req.StartSlot; slot < req.StartSlot+req.Count && written < maxBlobsThroughputPerRequest; slot++ {
 		if c.beaconConfig.FuluForkEpoch != math.MaxUint64 &&
 			slot >= c.beaconConfig.FuluForkEpoch*c.beaconConfig.SlotsPerEpoch {
 			// deprecated after Fulu upgrade
