@@ -869,6 +869,178 @@ func TestNext(t *testing.T) {
 	assert.Nil(t, v)
 }
 
+func newHistoryDupCursor(t *testing.T, memKeys ...string) kv.CursorDupSort {
+	t.Helper()
+	_, tx := newTestTx(t)
+	const table = kv.TblAccountHistoryVals
+	require.NoError(t, tx.Put(table, []byte("a"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("b"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("c"), []byte{1}))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	t.Cleanup(batch.Close)
+	for _, key := range memKeys {
+		require.NoError(t, batch.Put(table, []byte(key), []byte{2}))
+	}
+	c, err := batch.CursorDupSort(table)
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	return c
+}
+
+func TestNextNoDupAfterDeletions(t *testing.T) {
+	_, tx := newTestTx(t)
+	const table = kv.TblAccountHistoryVals
+	require.NoError(t, tx.Put(table, []byte("a"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("b"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("c"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("c"), []byte{2}))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Delete(table, []byte("b")))
+	c, err := batch.RwCursorDupSort(table)
+	require.NoError(t, err)
+	defer c.Close()
+	require.NoError(t, c.DeleteExact([]byte("c"), []byte{1}))
+	_, err = c.SeekBothRange([]byte("a"), []byte{1})
+	require.NoError(t, err)
+	k, v, err := c.NextNoDup()
+	require.NoError(t, err)
+	require.Equal(t, []byte("c"), k)
+	require.Equal(t, []byte{2}, v)
+}
+
+func TestNextNoDupKeepsLaterDuplicates(t *testing.T) {
+	_, tx := newTestTx(t)
+	const table = kv.TblAccountHistoryVals
+	require.NoError(t, tx.Put(table, []byte("a"), []byte{2}))
+	require.NoError(t, tx.Put(table, []byte("b"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("c"), []byte{1}))
+	require.NoError(t, tx.Put(table, []byte("c"), []byte{2}))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	require.NoError(t, batch.Put(table, []byte("a"), []byte{1}))
+	require.NoError(t, batch.Put(table, []byte("c"), []byte{1}))
+	c, err := batch.CursorDupSort(table)
+	require.NoError(t, err)
+	defer c.Close()
+
+	v, err := c.SeekBothRange([]byte("a"), []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, v)
+	step := func(next func() ([]byte, []byte, error), key string, value byte) {
+		t.Helper()
+		k, got, err := next()
+		require.NoError(t, err)
+		if key == "" {
+			require.Nil(t, k)
+			require.Nil(t, got)
+			return
+		}
+		require.Equal(t, []byte(key), k)
+		require.Equal(t, []byte{value}, got)
+	}
+	step(c.NextDup, "a", 2)
+	step(c.NextDup, "", 0)
+	step(c.NextNoDup, "b", 1)
+	step(c.NextDup, "", 0)
+	step(c.NextNoDup, "c", 1)
+	step(c.NextDup, "c", 2)
+}
+
+func TestNextNoDupKeepsNextDupOnCurrentKey(t *testing.T) {
+	c := newHistoryDupCursor(t, "a\x00", "c")
+	v, err := c.SeekBothRange([]byte("a"), []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, v)
+	for _, want := range []string{"a\x00", "b"} {
+		k, _, err := c.NextNoDup()
+		require.NoError(t, err)
+		require.Equal(t, []byte(want), k)
+		k, dup, err := c.NextDup()
+		require.NoError(t, err)
+		require.Nil(t, k)
+		require.Nil(t, dup)
+	}
+	k, v, err := c.NextNoDup()
+	require.NoError(t, err)
+	require.Equal(t, []byte("c"), k)
+	require.Equal(t, []byte{1}, v)
+	k, v, err = c.NextDup()
+	require.NoError(t, err)
+	require.Equal(t, []byte("c"), k)
+	require.Equal(t, []byte{2}, v)
+}
+
+func TestNextNoDupAcrossSharedKey(t *testing.T) {
+	c := newHistoryDupCursor(t, "b")
+	t.Run("distinct", func(t *testing.T) {
+		v, err := c.SeekBothRange([]byte("a"), []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, v)
+		for _, want := range []string{"b", "c"} {
+			k, v, err := c.NextNoDup()
+			require.NoError(t, err)
+			require.Equal(t, []byte(want), k)
+			require.Equal(t, []byte{1}, v)
+		}
+	})
+
+	t.Run("retained", func(t *testing.T) {
+		v, err := c.SeekBothRange([]byte("b"), []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, []byte{1}, v)
+		k, v, err := c.NextDup()
+		require.NoError(t, err)
+		require.Equal(t, []byte("b"), k)
+		require.Equal(t, []byte{2}, v)
+		_, err = c.SeekBothRange([]byte("c"), []byte{1})
+		require.NoError(t, err)
+		require.Equal(t, []byte("b"), k)
+	})
+}
+
+func TestNextNoDupAfterSeekBothExact(t *testing.T) {
+	c := newHistoryDupCursor(t)
+	v, err := c.SeekBothRange([]byte("c"), []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, v)
+	key := []byte("a")
+	k, _, err := c.SeekBothExact(key, []byte{1})
+	require.NoError(t, err)
+	require.Equal(t, key, k)
+	key[0] = 'b'
+	k, _, err = c.NextNoDup()
+	require.NoError(t, err)
+	require.Equal(t, []byte("b"), k)
+}
+
+func TestNextNoDupAfterSeekBothRange(t *testing.T) {
+	c := newHistoryDupCursor(t, "a\x00", "b")
+	for _, tc := range []struct {
+		key, next string
+		value     byte
+	}{
+		{"a", "a\x00", 2},
+		{"a\x00", "b", 1},
+		{"b", "c", 1},
+	} {
+		t.Run(fmt.Sprintf("%x", tc.key), func(t *testing.T) {
+			key := []byte(tc.key)
+			v, err := c.SeekBothRange(key, []byte{1})
+			require.NoError(t, err)
+			require.NotNil(t, v)
+			clear(key)
+			k, v, err := c.NextNoDup()
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.next), k)
+			require.Equal(t, []byte{tc.value}, v)
+		})
+	}
+}
+
 func TestNextNoDup(t *testing.T) {
 	_, rwTx := newTestTx(t)
 

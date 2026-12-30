@@ -50,6 +50,7 @@ type memoryMutationCursor struct {
 	currentPair     cursorEntry
 	currentDbEntry  cursorEntry
 	currentMemEntry cursorEntry
+	afterDupSeek    []byte
 	isPrevFromDb    bool
 	pureDupSort     bool
 }
@@ -87,7 +88,7 @@ func (m *memoryMutationCursor) First() ([]byte, []byte, error) {
 	}
 
 	if dbKey != nil && m.isEntryDeleted(dbKey, dbValue) {
-		if dbKey, dbValue, err = m.getNextOnDb(Normal); err != nil {
+		if dbKey, dbValue, err = m.getNextOnDb(m.afterDeletion(dbKey)); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -95,51 +96,32 @@ func (m *memoryMutationCursor) First() ([]byte, []byte, error) {
 	return m.resolveCursorPriority(memKey, memValue, dbKey, dbValue, Normal)
 }
 
-func (m *memoryMutationCursor) getNextOnDb(t NextType) (key []byte, value []byte, err error) {
-	switch t {
-	case Normal:
-		key, value, err = m.cursor.Next()
-		if err != nil {
-			return
-		}
-	case Dup:
-		key, value, err = m.cursor.NextDup()
-		if err != nil {
-			return
-		}
-	case NoDup:
-		key, value, err = m.cursor.NextNoDup()
-		if err != nil {
-			return
-		}
-	default:
-		err = errors.New("invalid next type")
-		return
+func (m *memoryMutationCursor) afterDeletion(key []byte) NextType {
+	if m.pureDupSort && m.tableDeletions().isEntryDeleted(key) {
+		return NoDup
 	}
+	return Normal
+}
 
-	for key != nil && value != nil && m.isEntryDeleted(key, value) {
+func (m *memoryMutationCursor) getNextOnDb(t NextType) (key []byte, value []byte, err error) {
+	for {
 		switch t {
 		case Normal:
 			key, value, err = m.cursor.Next()
-			if err != nil {
-				return
-			}
 		case Dup:
 			key, value, err = m.cursor.NextDup()
-			if err != nil {
-				return
-			}
 		case NoDup:
 			key, value, err = m.cursor.NextNoDup()
-			if err != nil {
-				return
-			}
 		default:
-			err = errors.New("invalid next type")
+			return nil, nil, errors.New("invalid next type")
+		}
+		if err != nil || key == nil || value == nil || !m.isEntryDeleted(key, value) {
 			return
 		}
+		if t != Dup && m.pureDupSort {
+			t = m.afterDeletion(key)
+		}
 	}
-	return
 }
 
 // Current return the current key and values the cursor is on.
@@ -164,6 +146,9 @@ func (m *memoryMutationCursor) skipIntersection(memKey, memValue, dbKey, dbValue
 			skip = bytes.Equal(memValue, dbValue)
 		}
 		if skip {
+			if t == NoDup && m.pureDupSort {
+				t = Normal
+			}
 			if newDbKey, newDbValue, err = m.getNextOnDb(t); err != nil {
 				return
 			}
@@ -173,8 +158,15 @@ func (m *memoryMutationCursor) skipIntersection(memKey, memValue, dbKey, dbValue
 }
 
 func (m *memoryMutationCursor) resolveCursorPriority(memKey, memValue, dbKey, dbValue []byte, t NextType) ([]byte, []byte, error) {
+	if t != Dup {
+		m.afterDupSeek = m.afterDupSeek[:0]
+	}
 	if memValue == nil && dbValue == nil {
 		return nil, nil, nil
+	}
+	if m.pureDupSort && bytes.Equal(memKey, dbKey) {
+		m.afterDupSeek = append(m.afterDupSeek[:0], memKey...)
+		m.afterDupSeek = append(m.afterDupSeek, 0)
 	}
 
 	var err error
@@ -239,12 +231,18 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 		if err != nil {
 			return nil, nil, err
 		}
+		if k == nil && !bytes.Equal(m.currentMemEntry.key, m.currentDbEntry.key) {
+			return nil, nil, nil
+		}
 		return m.resolveCursorPriority(m.currentMemEntry.key, m.currentMemEntry.value, k, v, Dup)
 	}
 
 	memK, memV, err := m.memCursor.NextDup()
 	if err != nil {
 		return nil, nil, err
+	}
+	if memK == nil && !bytes.Equal(m.currentMemEntry.key, m.currentDbEntry.key) {
+		return nil, nil, nil
 	}
 
 	return m.resolveCursorPriority(memK, memV, m.currentDbEntry.key, m.currentDbEntry.value, Dup)
@@ -263,7 +261,7 @@ func (m *memoryMutationCursor) Seek(seek []byte) ([]byte, []byte, error) {
 
 	// If the entry is marked as deleted find one that is not
 	if dbKey != nil && m.isEntryDeleted(dbKey, dbValue) {
-		dbKey, dbValue, err = m.getNextOnDb(Normal)
+		dbKey, dbValue, err = m.getNextOnDb(m.afterDeletion(dbKey))
 		if err != nil {
 			return nil, nil, err
 		}
@@ -362,11 +360,15 @@ func (m *memoryMutationCursor) SeekBothRange(key, value []byte) ([]byte, error) 
 	if err != nil {
 		return nil, err
 	}
+	if memValue != nil && dbValue != nil {
+		key = bytes.Clone(key)
+	}
 	_, retValue, err := m.resolveCursorPriority(key, memValue, key, dbValue, Dup)
 	return retValue, err
 }
 
 func (m *memoryMutationCursor) Last() ([]byte, []byte, error) {
+	m.afterDupSeek = m.afterDupSeek[:0]
 	memKey, memValue, err := m.memCursor.Last()
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err
@@ -478,6 +480,10 @@ func (m *memoryMutationCursor) NextNoDup() ([]byte, []byte, error) {
 		return m.memCursor.NextNoDup()
 	}
 
+	if len(m.afterDupSeek) > 0 {
+		return m.Seek(m.afterDupSeek)
+	}
+
 	if m.isPrevFromDb {
 		k, v, err := m.getNextOnDb(NoDup)
 		if err != nil {
@@ -503,6 +509,7 @@ func (m *memoryMutationCursor) CountDuplicates() (uint64, error) {
 }
 
 func (m *memoryMutationCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error) {
+	m.afterDupSeek = m.afterDupSeek[:0]
 	memKey, memValue, err := m.memCursor.SeekBothExact(key, value)
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err
