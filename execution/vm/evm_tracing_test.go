@@ -1097,7 +1097,7 @@ func TestExitHookSnapshotSurvivesItsPanic(t *testing.T) {
 }
 
 // The panic must come from Go code: on Windows a nil dereference is a hardware exception that
-// the OS dispatches on the goroutine stack, and a fresh test goroutine's stack is too small for it.
+// the OS dispatches on the goroutine stack, and a fresh test goroutine's stack can be too small for it (golang/go#81238).
 func TestPanicInReadOnlyRunLeavesNoFrame(t *testing.T) {
 	hooks := &tracing.Hooks{OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) { panic("boom") }}
 	evm, _ := newHookTestEVM(t, hooks, nil)
