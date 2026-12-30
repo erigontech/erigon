@@ -41,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
-	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
@@ -179,13 +178,23 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		return err
 	}
 	configurePBTSourceVariant(sourceSettings)
-	if detectedV3 && (sourceSettings == nil || sourceSettings.TrieVariantName() == dbstate.TrieVariantHex) {
+	variant := pbtSourceVariant(sourceSettings)
+	if detectedV3 && variant == dbstate.TrieVariantHex {
 		statecfg.SetCommitmentV3(true)
 	}
 	if err := validatePBTFileAccessors(sourceDirs, "source", fmt.Sprintf("ERIGON_COMMITMENT_V3=true erigon snapshots index --datadir=%s", sourceDirs.DataDir)); err != nil {
 		return err
 	}
+	targetDomain := kv.CommitmentDomain
+	trieVariant := dbstate.TrieVariantBin
+	if keepHex {
+		targetDomain = kv.CommitmentBinDomain
+		trieVariant = dbstate.TrieVariantHexBin
+	}
 	var point pbinConversionPoint
+	var resumeBase pbtResumeBase
+	var resumeSourceRanges, resumeBaseMergeRanges [][2]uint64
+	var resumeSourceDomain kv.Domain
 	if !resume {
 		point, err = readPBinSourcePoint(ctx, sourceDirs, sourceSettings, keepHex, logger)
 		if err != nil {
@@ -196,24 +205,19 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 				return err
 			}
 		}
-	}
-	var resumeBase pbtResumeBase
-	var resumeBaseMergeRanges [][2]uint64
-	var resumeSourceRanges [][2]uint64
-	var resumeSourceSettings *dbstate.ErigonDBSettings
-	if resume {
+	} else {
 		resumeBase, err = readPBTResumeBase(ctx, sourceDirs, outputDirs, outputHasFiles, sourceSettings, hooks.workers, logger)
 		if err != nil {
 			return err
 		}
-		resumeSourceSettings = sourceSettings
+		resumeSourceSettings := sourceSettings
 		if resumeSourceSettings == nil {
 			resumeSourceSettings = resumeBase.settings
 		}
 		if err := pbtResumeValidateSourceLayout(sourceDirs, resumeSourceSettings, resumeBase.point.TxNum); err != nil {
 			return err
 		}
-		if sourceSettings != nil && sourceSettings.TrieVariantName() != dbstate.TrieVariantHex && resumeBase.settings.TrieHashName() != sourceSettings.TrieHashName() {
+		if variant != dbstate.TrieVariantHex && resumeBase.settings.TrieHashName() != sourceSettings.TrieHashName() {
 			return fmt.Errorf("commitment convert-pbt: resume base trie_hash %q differs from source settings %q", resumeBase.settings.TrieHashName(), sourceSettings.TrieHashName())
 		}
 		if outputHasFiles && (keepHex != (resumeBase.settings.TrieVariantName() == dbstate.TrieVariantHexBin)) {
@@ -224,21 +228,12 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 				return err
 			}
 		}
-		resumeSourceDomain, sourceDomainErr := pbtResumeLayoutSourceDomain(resumeSourceSettings)
-		if sourceDomainErr != nil {
-			return sourceDomainErr
-		}
-		resumeSourceRanges, err = pbtResumeSourceRanges(sourceDirs, resumeSourceDomain, resumeSourceSettings.StepSize)
+		resumeSourceDomain, err = pbtResumeLayoutSourceDomain(resumeSourceSettings)
 		if err != nil {
 			return err
 		}
-		resumeBaseMergeRanges, err = pbtResumeBaseMergeRanges(sourceDirs, outputDirs, resumeSourceSettings, resumeBase.settings, keepHex, outputHasFiles, resumeBase.point.TxNum, resumeSourceRanges)
+		resumeSourceRanges, resumeBaseMergeRanges, err = pbtResumeRanges(sourceDirs, outputDirs, resumeSourceDomain, targetDomain, resumeSourceSettings.StepSize, resumeBase, outputHasFiles)
 		if err != nil {
-			return err
-		}
-	}
-	if resume {
-		if err := pbtResumeValidateBaseLayout(sourceDirs, outputDirs, resumeSourceSettings, resumeBase.settings, keepHex, outputHasFiles, resumeBase.point.TxNum); err != nil {
 			return err
 		}
 	}
@@ -270,7 +265,7 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		return fmt.Errorf("commitment convert-pbt: reload source files: %w", err)
 	}
 	sourceWalkAgg := sourceAgg
-	if resume && sourceSettings != nil && sourceSettings.TrieVariantName() == dbstate.TrieVariantHexBin {
+	if resume && variant == dbstate.TrieVariantHexBin {
 		walkSettings := *sourceSettings
 		walkVariant := dbstate.TrieVariantHex
 		walkSettings.TrieVariant = &walkVariant
@@ -290,8 +285,6 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		return err
 	}
 	defer sourceTx.Rollback()
-	var resumeSourceEnd uint64
-	var resumePostCancun, resumeBytecodeRewrite bool
 	if resume {
 		sourceEnd, sourceEndErr := pbtResumeSourceFilesEnd(sourceDirs, sourceAgg.StepSize())
 		if sourceEndErr != nil {
@@ -300,7 +293,6 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		if sourceEnd <= resumeBase.point.TxNum {
 			return fmt.Errorf("commitment convert-pbt: resume base txNum %d is at or past source files end %d", resumeBase.point.TxNum, sourceEnd)
 		}
-		resumeSourceEnd = sourceEnd
 		if mdbxErr := pbtResumeRejectMDBXState(sourceTx, sourceAgg.StepSize(), sourceEnd); mdbxErr != nil {
 			return mdbxErr
 		}
@@ -327,19 +319,13 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		if chainConfig == nil || baseHeader == nil {
 			return errors.New("commitment convert-pbt: resume chain config or base header is missing")
 		}
-		resumePostCancun = chainConfig.IsCancun(baseHeader.Time)
-		if !resumePostCancun {
+		if !chainConfig.IsCancun(baseHeader.Time) {
 			return fmt.Errorf("commitment convert-pbt: resume base block %d is before Cancun", resumeBase.point.BlockNum)
 		}
-		resumeBytecodeRewrite = chainConfig.Aura != nil || chainConfig.ChainName == "gnosis" || chainConfig.ChainName == "chiado"
-		if resumeBytecodeRewrite {
+		if chainConfig.Aura != nil || chainConfig.ChainName == "gnosis" || chainConfig.ChainName == "chiado" {
 			return errors.New("commitment convert-pbt: resume source has a bytecode rewrite")
 		}
 		logger.Info("PBT resume source", "X", resumeBase.point.TxNum, "Y", sourceEnd, "base_block", resumeBase.point.BlockNum, "source_block", point.BlockNum)
-	}
-	variant := dbstate.TrieVariantHex
-	if sourceSettings != nil {
-		variant = sourceSettings.TrieVariantName()
 	}
 	if keepHex && variant == dbstate.TrieVariantBin {
 		return errors.New("commitment convert-pbt: --keep-hex needs a hex or hex+bin source")
@@ -363,16 +349,13 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 	if resume {
 		hashName = resumeBase.settings.TrieHashName()
 	}
-	if hashName == "" && sourceSettings != nil && (variant == dbstate.TrieVariantBin || variant == dbstate.TrieVariantHexBin) {
+	if hashName == "" && (variant == dbstate.TrieVariantBin || variant == dbstate.TrieVariantHexBin) {
 		hashName = sourceSettings.TrieHashName()
 	}
 	if hashName == "" {
 		hashName = commitment.PBinHashBlake3
 	}
 	if err := commitment.SetPBinHashSuite(hashName); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(outputDirs.DataDir, 0o755); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(outputDirs.Snap, 0o755); err != nil {
@@ -382,7 +365,7 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		return err
 	}
 	if resume {
-		if err := preparePBTResumeOutput(sourceDirs, outputDirs, outputHasFiles, resumeBase, keepHex); err != nil {
+		if err := preparePBTResumeOutput(sourceDirs, outputDirs, outputHasFiles, resumeBase, targetDomain); err != nil {
 			return err
 		}
 	}
@@ -399,12 +382,6 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = keepHex
 	statecfg.SetCommitmentV3(keepHex)
-	trieVariant := dbstate.TrieVariantBin
-	targetDomain := kv.CommitmentDomain
-	if keepHex || resume && outputHasFiles && resumeBase.settings.TrieVariantName() == dbstate.TrieVariantHexBin {
-		trieVariant = dbstate.TrieVariantHexBin
-		targetDomain = kv.CommitmentBinDomain
-	}
 	targetSettings := &dbstate.ErigonDBSettings{
 		StepSize:                       sourceAgg.StepSize(),
 		StepsInFrozenFile:              sourceAgg.StepsInFrozenFile(),
@@ -460,22 +437,20 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		parallelDB = nil
 	}
 	var resumeOptions *dbstate.PBinResumeOptions
-	var gapProgress *dbstate.PBTProgress
 	var gapKeyCount atomic.Uint64
 	if resume {
-		gapProgress = dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Logger: logger, Message: "PBT resume progress", Phase: "resume gap walk", TempDir: sourceDirs.Tmp})
+		gapProgress := dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Logger: logger, Message: "PBT resume progress", Phase: "resume gap walk", TempDir: sourceDirs.Tmp})
 		defer gapProgress.Done()
 		resumeOptions = &dbstate.PBinResumeOptions{
-			BaseTxNum:       resumeBase.point.TxNum,
-			BaseState:       resumeBase.state,
-			BaseStateEnd:    resumeBase.stateEnd,
-			SourceRanges:    resumeSourceRanges,
-			SourceTxNum:     resumeSourceEnd,
-			Workers:         hooks.workers,
-			PostCancun:      resumePostCancun,
-			BytecodeRewrite: resumeBytecodeRewrite,
-			Progress:        gapProgress.Add,
-			GapKeys:         &gapKeyCount,
+			BaseTxNum:    resumeBase.point.TxNum,
+			BaseState:    resumeBase.state,
+			BaseStateEnd: resumeBase.stateEnd,
+			SourceRanges: resumeSourceRanges,
+			SourceTxNum:  point.TxNum,
+			Workers:      hooks.workers,
+			PostCancun:   true,
+			Progress:     gapProgress.Add,
+			GapKeys:      &gapKeyCount,
 		}
 	}
 	root, err := dbstate.ConvertPBin(ctx, dbstate.PBinConvertOptions{
@@ -498,12 +473,12 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 	}
 	if resume {
 		targetAgg.WaitForFiles()
-		logger.Info("PBT resume merge", "X", resumeBase.point.TxNum, "Y", resumeSourceEnd)
+		logger.Info("PBT resume merge", "X", resumeBase.point.TxNum, "Y", point.TxNum)
 		if err := targetAgg.MergeLoop(ctx); err != nil {
 			return err
 		}
 		targetAgg.WaitForFiles()
-		logger.Info("PBT resume gap", "X", resumeBase.point.TxNum, "Y", resumeSourceEnd, "gap_keys", gapKeyCount.Load())
+		logger.Info("PBT resume gap", "X", resumeBase.point.TxNum, "Y", point.TxNum, "gap_keys", gapKeyCount.Load())
 	}
 	targetAgg.Close()
 	if resume && !hooks.skipVerify {
@@ -541,20 +516,12 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		return err
 	}
 	if resume {
-		if err := pbtResumeValidateFinalLayout(sourceDirs, outputDirs, resumeSourceSettings, resumeBase.settings, keepHex, outputHasFiles); err != nil {
+		if err := pbtResumeValidateFinalLayout(sourceDirs, outputDirs, resumeSourceDomain, targetDomain); err != nil {
 			return err
 		}
 	}
-	conversionBlock, conversionTx := point.BlockNum, point.TxNum
-	finalSettings := &dbstate.ErigonDBSettings{
-		StepSize:                       targetSettings.StepSize,
-		StepsInFrozenFile:              targetSettings.StepsInFrozenFile,
-		ReferencesInCommitmentBranches: targetSettings.ReferencesInCommitmentBranches,
-		TrieVariant:                    &trieVariant,
-		TrieHash:                       &hashName,
-		ConversionBlockNum:             &conversionBlock,
-		ConversionTxNum:                &conversionTx,
-	}
+	targetSettings.ConversionBlockNum = &point.BlockNum
+	targetSettings.ConversionTxNum = &point.TxNum
 	if hooks.standalone != nil {
 		if err := hooks.standalone(outputDirs); err != nil {
 			return err
@@ -564,18 +531,18 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		logger.Warn("PBT verification check skipped", "check", "C-d")
 		logger.Warn("PBT verification check skipped", "check", "C-e")
 	} else {
-		if err := verifyPBTOutputRows(ctx, outputDirs, finalSettings, targetDomain, point, logger); err != nil {
+		if err := verifyPBTOutputRows(ctx, outputDirs, targetSettings, targetDomain, logger); err != nil {
 			return err
 		}
-		if err := verifyPBTOutputIdentity(sourceDirs, outputDirs, visibleRanges, finalSettings, targetDomain, point, logger); err != nil {
+		if err := verifyPBTOutputIdentity(sourceDirs, outputDirs, visibleRanges, targetSettings, targetDomain, point, logger); err != nil {
 			return err
 		}
 	}
-	if err := dbstate.WriteErigonDBSettings(outputDirs, finalSettings); err != nil {
+	if err := dbstate.WriteErigonDBSettings(outputDirs, targetSettings); err != nil {
 		return err
 	}
 	hexRoot := ""
-	if hexRootValue, found, hexErr := pbtAttachHexRoot(ctx, outputDirs, finalSettings, point.BlockNum, point.TxNum, logger); hexErr != nil {
+	if hexRootValue, found, hexErr := pbtAttachHexRoot(ctx, outputDirs, targetSettings, point.BlockNum, point.TxNum, logger); hexErr != nil {
 		return hexErr
 	} else if found {
 		hexRoot = hexRootValue.Hex()
@@ -740,23 +707,15 @@ func pbtResumeRejectOutputMDBXState(ctx context.Context, dirs datadir.Dirs) erro
 	}
 	defer tx.Rollback()
 	for _, table := range []string{kv.TblCommitmentVals, kv.TblCommitmentBinVals} {
-		hasRows, tableErr := pbtResumeOutputMDBXTableHasRows(tx, table)
-		if tableErr != nil {
-			return tableErr
+		key, err := kv.FirstKey(tx, table)
+		if err != nil {
+			return fmt.Errorf("commitment convert-pbt: inspect output MDBX %s: %w", table, err)
 		}
-		if hasRows {
+		if len(key) != 0 {
 			return fmt.Errorf("commitment convert-pbt: output MDBX rows are present in %s", table)
 		}
 	}
 	return nil
-}
-
-func pbtResumeOutputMDBXTableHasRows(tx kv.Tx, table string) (bool, error) {
-	key, err := kv.FirstKey(tx, table)
-	if err != nil {
-		return false, fmt.Errorf("commitment convert-pbt: inspect output MDBX %s: %w", table, err)
-	}
-	return len(key) != 0, nil
 }
 
 func checkPBTChainName(ctx context.Context, dirs datadir.Dirs, expected, command, role string) error {
@@ -792,25 +751,61 @@ func checkPBTChainName(ctx context.Context, dirs datadir.Dirs, expected, command
 }
 
 func readPBinSourcePoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, keepHex bool, logger log.Logger) (pbinConversionPoint, error) {
-	if keepHex && (settings == nil || settings.TrieVariantName() == dbstate.TrieVariantHex) {
+	state, err := readPBinSourceState(ctx, dirs, settings, keepHex, logger)
+	return state.point, err
+}
+
+func readPBinSourceState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, keepHex bool, logger log.Logger) (pbtResumeBase, error) {
+	variant := pbtSourceVariant(settings)
+	if keepHex && variant == dbstate.TrieVariantHex {
 		statecfg.SetCommitmentV3(true)
 	}
-	agg, err := dbstate.NewPBTStateAggregator(dirs, settings, logger).Open(ctx)
+	agg, err := openPBTState(ctx, dirs, settings, nil, logger)
 	if err != nil {
-		return pbinConversionPoint{}, fmt.Errorf("commitment convert-pbt: open source point: %w", err)
-	}
-	if err := agg.OpenFolder(nil); err != nil {
-		agg.Close()
-		return pbinConversionPoint{}, err
+		return pbtResumeBase{}, fmt.Errorf("commitment convert-pbt: open source point: %w", err)
 	}
 	defer agg.Close()
 	at := agg.BeginFilesRo()
 	defer at.Close()
-	variant := dbstate.TrieVariantHex
-	if settings != nil {
-		variant = settings.TrieVariantName()
+	binaryState := variant == dbstate.TrieVariantBin || variant == dbstate.TrieVariantHexBin && !keepHex
+	if !binaryState {
+		value, found, _, _, err := at.DebugGetLatestFromFiles(kv.CommitmentDomain, commitment.KeyCommitmentV3State, ^uint64(0))
+		if err != nil {
+			return pbtResumeBase{}, err
+		}
+		if found && len(value) > 0 {
+			block, tx, _, err := commitment.DecodeCommitmentV3State(value)
+			if err != nil {
+				if keepHex {
+					return pbtResumeBase{}, errors.New("commitment convert-pbt: source hex commitment is legacy; run commitment convert --v3 or collate first")
+				}
+				return pbtResumeBase{}, err
+			}
+			return pbtResumeBase{settings: settings, point: pbinConversionPoint{BlockNum: block, TxNum: tx}}, nil
+		}
 	}
-	return readPBinConversionPointFromFiles(at, variant, keepHex)
+	domain := kv.CommitmentDomain
+	if binaryState && variant == dbstate.TrieVariantHexBin {
+		domain = kv.CommitmentBinDomain
+	}
+	value, found, _, end, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
+	if err != nil {
+		return pbtResumeBase{}, err
+	}
+	if !found || len(value) < 16 {
+		if binaryState {
+			return pbtResumeBase{}, errors.New("commitment convert-pbt: binary commitment state is missing from files; collate first")
+		}
+		if keepHex {
+			return pbtResumeBase{}, errors.New("commitment convert-pbt: source hex commitment is legacy or missing; run commitment convert --v3 or collate first")
+		}
+		return pbtResumeBase{}, errors.New("commitment convert-pbt: source commitment state is missing from files; collate first")
+	}
+	if !binaryState && keepHex {
+		return pbtResumeBase{}, errors.New("commitment convert-pbt: source hex commitment is legacy; run commitment convert --v3 or collate first")
+	}
+	tx, block := commitmentdb.DecodeTxBlockNums(value)
+	return pbtResumeBase{settings: settings, point: pbinConversionPoint{BlockNum: block, TxNum: tx}, state: bytes.Clone(value), stateEnd: end}, nil
 }
 
 func readPBTResumeBase(ctx context.Context, sourceDirs, outputDirs datadir.Dirs, outputHasFiles bool, sourceSettings *dbstate.ErigonDBSettings, workers int, logger log.Logger) (pbtResumeBase, error) {
@@ -840,31 +835,19 @@ func readPBTResumeBase(ctx context.Context, sourceDirs, outputDirs datadir.Dirs,
 		restoreSource := capturePBTCommitmentConfig()
 		configurePBTSourceVariant(settings)
 		defer restoreSource()
-		point, err := readPBinSourcePoint(ctx, outputDirs, settings, false, logger)
+		base, err := readPBinSourceState(ctx, outputDirs, settings, false, logger)
 		if err != nil {
 			return pbtResumeBase{}, err
 		}
-		state, stateEnd, stateErr := readPBTResumeState(ctx, outputDirs, settings, logger)
-		if stateErr != nil {
-			return pbtResumeBase{}, stateErr
+		if manifest.Point.Block != base.point.BlockNum || manifest.Point.TxNum != base.point.TxNum {
+			return pbtResumeBase{}, fmt.Errorf("commitment convert-pbt: resume manifest point is (%d, %d), want (%d, %d)", manifest.Point.Block, manifest.Point.TxNum, base.point.BlockNum, base.point.TxNum)
 		}
-		if manifest.Point.Block != point.BlockNum || manifest.Point.TxNum != point.TxNum {
-			return pbtResumeBase{}, fmt.Errorf("commitment convert-pbt: resume manifest point is (%d, %d), want (%d, %d)", manifest.Point.Block, manifest.Point.TxNum, point.BlockNum, point.TxNum)
-		}
-		return pbtResumeBase{settings: settings, point: point, state: state, stateEnd: stateEnd}, nil
+		return base, nil
 	}
-	if sourceSettings == nil || sourceSettings.TrieVariantName() == dbstate.TrieVariantHex {
+	if pbtSourceVariant(sourceSettings) == dbstate.TrieVariantHex {
 		return pbtResumeBase{}, errors.New("commitment convert-pbt: empty resume output requires a source binary commitment domain")
 	}
-	point, err := readPBinSourcePoint(ctx, sourceDirs, sourceSettings, false, logger)
-	if err != nil {
-		return pbtResumeBase{}, err
-	}
-	state, stateEnd, stateErr := readPBTResumeState(ctx, sourceDirs, sourceSettings, logger)
-	if stateErr != nil {
-		return pbtResumeBase{}, stateErr
-	}
-	return pbtResumeBase{settings: sourceSettings, point: point, state: state, stateEnd: stateEnd}, nil
+	return readPBinSourceState(ctx, sourceDirs, sourceSettings, false, logger)
 }
 
 func capturePBTCommitmentConfig() func() {
@@ -876,38 +859,12 @@ func capturePBTCommitmentConfig() func() {
 	}
 }
 
-func readPBTResumeState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, logger log.Logger) ([]byte, uint64, error) {
-	agg, err := dbstate.NewPBTStateAggregator(dirs, settings, logger).Open(ctx)
-	if err != nil {
-		return nil, 0, fmt.Errorf("commitment convert-pbt: open resume state: %w", err)
-	}
-	if err := agg.OpenFolder(nil); err != nil {
-		agg.Close()
-		return nil, 0, err
-	}
-	defer agg.Close()
-	at := agg.BeginFilesRo()
-	defer at.Close()
-	domain := kv.CommitmentDomain
-	if settings.TrieVariantName() == dbstate.TrieVariantHexBin {
-		domain = kv.CommitmentBinDomain
-	}
-	state, found, _, stateEnd, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
-	if err != nil {
-		return nil, 0, fmt.Errorf("commitment convert-pbt: read resume state: %w", err)
-	}
-	if !found || len(state) == 0 {
-		return nil, 0, fmt.Errorf("commitment convert-pbt: resume binary commitment state is missing from files")
-	}
-	return bytes.Clone(state), stateEnd, nil
-}
-
-func preparePBTResumeOutput(sourceDirs, outputDirs datadir.Dirs, outputHasFiles bool, base pbtResumeBase, keepHex bool) error {
+func preparePBTResumeOutput(sourceDirs, outputDirs datadir.Dirs, outputHasFiles bool, base pbtResumeBase, targetDomain kv.Domain) error {
 	if outputHasFiles {
 		if err := clearPBTResumeNonCommitmentFiles(outputDirs); err != nil {
 			return fmt.Errorf("commitment convert-pbt: clear resume state files: %w", err)
 		}
-		if keepHex {
+		if targetDomain == kv.CommitmentBinDomain {
 			if err := removePBTFiles(outputDirs, func(file pbtAttachFile) bool { return file.domain == kv.CommitmentDomain }); err != nil {
 				return fmt.Errorf("commitment convert-pbt: clear resume hex files: %w", err)
 			}
@@ -919,7 +876,7 @@ func preparePBTResumeOutput(sourceDirs, outputDirs datadir.Dirs, outputHasFiles 
 	if outputHasFiles {
 		return nil
 	}
-	return linkPBTResumeBaseFiles(sourceDirs, outputDirs, base, keepHex)
+	return linkPBTResumeBaseFiles(sourceDirs, outputDirs, base, targetDomain)
 }
 
 func clearPBTResumeNonCommitmentFiles(dirs datadir.Dirs) error {
@@ -945,7 +902,7 @@ func clearPBTResumeNonCommitmentFiles(dirs datadir.Dirs) error {
 		if _, commitmentFile := commitmentPaths[path]; commitmentFile || name == dbstate.ERIGONDB_SETTINGS_FILE || name == "pbt-manifest.toml" || name == "salt-state.txt" || name == "salt.txt" {
 			return nil
 		}
-		if err := dir.RemoveFile(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removePBTPath(path); err != nil {
 			return err
 		}
 		touched[filepath.Dir(path)] = struct{}{}
@@ -957,15 +914,15 @@ func clearPBTResumeNonCommitmentFiles(dirs datadir.Dirs) error {
 	return fsyncPBTDirs(touched)
 }
 
-func linkPBTResumeBaseFiles(sourceDirs, outputDirs datadir.Dirs, base pbtResumeBase, keepHex bool) error {
-	sourceDomain := kv.CommitmentDomain
+func (base pbtResumeBase) domain() kv.Domain {
 	if base.settings.TrieVariantName() == dbstate.TrieVariantHexBin {
-		sourceDomain = kv.CommitmentBinDomain
+		return kv.CommitmentBinDomain
 	}
-	targetDomain := kv.CommitmentDomain
-	if keepHex {
-		targetDomain = kv.CommitmentBinDomain
-	}
+	return kv.CommitmentDomain
+}
+
+func linkPBTResumeBaseFiles(sourceDirs, outputDirs datadir.Dirs, base pbtResumeBase, targetDomain kv.Domain) error {
+	sourceDomain := base.domain()
 	files, err := pbtAttachFiles(sourceDirs)
 	if err != nil {
 		return err
@@ -1022,13 +979,6 @@ func pbtResumeLayoutSourceDomain(settings *dbstate.ErigonDBSettings) (kv.Domain,
 	default:
 		return kv.Domain(0), fmt.Errorf("commitment convert-pbt: resume source has no binary commitment domain: %s", settings.TrieVariantName())
 	}
-}
-
-func pbtResumeTargetDomain(base *dbstate.ErigonDBSettings, keepHex, outputHasFiles bool) kv.Domain {
-	if keepHex || outputHasFiles && base != nil && base.TrieVariantName() == dbstate.TrieVariantHexBin {
-		return kv.CommitmentBinDomain
-	}
-	return kv.CommitmentDomain
 }
 
 func pbtResumeCommitmentFiles(dirs datadir.Dirs, domain kv.Domain) ([]pbtAttachFile, error) {
@@ -1108,37 +1058,6 @@ func pbtResumeClipRange(file pbtAttachFile, baseEnd, stepSize uint64) pbtAttachF
 	return file
 }
 
-func pbtResumeValidateBaseLayout(sourceDirs, outputDirs datadir.Dirs, sourceSettings, baseSettings *dbstate.ErigonDBSettings, keepHex, outputHasFiles bool, baseTxNum uint64) error {
-	sourceDomain, err := pbtResumeLayoutSourceDomain(sourceSettings)
-	if err != nil {
-		return err
-	}
-	targetDomain := pbtResumeTargetDomain(baseSettings, keepHex, outputHasFiles)
-	sourceFiles, err := pbtResumeCommitmentFiles(sourceDirs, sourceDomain)
-	if err != nil {
-		return fmt.Errorf("commitment convert-pbt: resume source commitment files: %w", err)
-	}
-	if !outputHasFiles {
-		outputDirs = sourceDirs
-	}
-	outputFiles, err := pbtResumeCommitmentFiles(outputDirs, targetDomain)
-	if err != nil {
-		return fmt.Errorf("commitment convert-pbt: resume base commitment files: %w", err)
-	}
-	stepSize := sourceSettings.StepSize
-	baseEnd := pbtResumeBaseEnd(baseTxNum)
-	for _, file := range sourceFiles {
-		if file.from*stepSize >= baseEnd {
-			continue
-		}
-		want := pbtResumeClipRange(file, baseEnd, stepSize)
-		if !pbtResumeRangeCovered(want, outputFiles, stepSize) {
-			return fmt.Errorf("commitment convert-pbt: resume base is missing commitment file range %d-%d", file.from, file.to)
-		}
-	}
-	return nil
-}
-
 func pbtResumeRangeCovered(want pbtAttachFile, files []pbtAttachFile, stepSize uint64) bool {
 	covered := want.from * stepSize
 	wantEnd := want.to * stepSize
@@ -1159,85 +1078,72 @@ func pbtResumeRangeCovered(want pbtAttachFile, files []pbtAttachFile, stepSize u
 	return covered >= wantEnd
 }
 
-func pbtResumeSourceRanges(dirs datadir.Dirs, domain kv.Domain, stepSize uint64) ([][2]uint64, error) {
-	if stepSize == 0 {
-		return nil, errors.New("commitment convert-pbt: resume source step size is zero")
-	}
-	files, err := pbtResumeCommitmentFiles(dirs, domain)
-	if err != nil {
-		return nil, fmt.Errorf("commitment convert-pbt: resume source commitment files: %w", err)
-	}
-	seen := make(map[string]struct{}, len(files))
-	ranges := make([][2]uint64, 0, len(files))
-	for _, file := range files {
-		if filepath.Ext(file.path) != ".kv" {
-			continue
-		}
-		key := pbtResumeLayoutKey(file)
-		if _, ok := seen[key]; ok {
-			continue
-		}
-		seen[key] = struct{}{}
-		if file.from >= file.to {
-			return nil, fmt.Errorf("commitment convert-pbt: invalid source commitment file range %d-%d", file.from, file.to)
-		}
-		ranges = append(ranges, [2]uint64{file.from * stepSize, file.to * stepSize})
-	}
-	return ranges, nil
-}
-
-func pbtResumeBaseMergeRanges(sourceDirs, outputDirs datadir.Dirs, sourceSettings, baseSettings *dbstate.ErigonDBSettings, keepHex, outputHasFiles bool, baseTxNum uint64, sourceRanges [][2]uint64) ([][2]uint64, error) {
-	sourceDomain, err := pbtResumeLayoutSourceDomain(sourceSettings)
-	if err != nil {
-		return nil, err
-	}
-	targetDomain := pbtResumeTargetDomain(baseSettings, keepHex, outputHasFiles)
+func pbtResumeRanges(sourceDirs, outputDirs datadir.Dirs, sourceDomain, targetDomain kv.Domain, stepSize uint64, base pbtResumeBase, outputHasFiles bool) (source, merges [][2]uint64, err error) {
 	sourceFiles, err := pbtResumeCommitmentFiles(sourceDirs, sourceDomain)
 	if err != nil {
-		return nil, fmt.Errorf("commitment convert-pbt: resume source commitment files: %w", err)
+		return nil, nil, fmt.Errorf("commitment convert-pbt: resume source commitment files: %w", err)
 	}
-	baseDirs, baseDomain := outputDirs, targetDomain
-	if !outputHasFiles {
-		baseDirs, baseDomain = sourceDirs, kv.CommitmentDomain
-		if baseSettings.TrieVariantName() == dbstate.TrieVariantHexBin {
-			baseDomain = kv.CommitmentBinDomain
-		}
-	}
-	outputFiles, err := pbtResumeCommitmentFiles(baseDirs, baseDomain)
-	if err != nil {
-		return nil, fmt.Errorf("commitment convert-pbt: resume base commitment files: %w", err)
-	}
-	if err := pbtResumeValidateBaseFileRanges(outputFiles, sourceRanges, sourceSettings.StepSize, baseTxNum); err != nil {
-		return nil, err
-	}
-	exact := make(map[string]struct{}, len(outputFiles))
-	for _, file := range outputFiles {
-		if filepath.Ext(file.path) == ".kv" {
-			exact[pbtResumeLayoutKey(file)] = struct{}{}
-		}
-	}
-	seen := make(map[string]struct{})
-	ranges := make([][2]uint64, 0)
-	baseEnd := pbtResumeBaseEnd(baseTxNum)
+	var previous [2]uint64
 	for _, file := range sourceFiles {
-		if filepath.Ext(file.path) != ".kv" || file.from*sourceSettings.StepSize > baseTxNum {
+		if !file.data {
 			continue
 		}
-		key := pbtResumeLayoutKey(file)
-		if _, ok := seen[key]; ok {
-			continue
+		if file.from >= file.to {
+			return nil, nil, fmt.Errorf("commitment convert-pbt: invalid source commitment file range %d-%d", file.from, file.to)
 		}
-		seen[key] = struct{}{}
-		want := pbtResumeClipRange(file, baseEnd, sourceSettings.StepSize)
-		if _, ok := exact[key]; ok || !pbtResumeRangeCovered(want, outputFiles, sourceSettings.StepSize) {
-			continue
+		key := [2]uint64{file.from, file.to}
+		if key != previous {
+			source = append(source, [2]uint64{file.from * stepSize, file.to * stepSize})
+			previous = key
 		}
-		ranges = append(ranges, [2]uint64{want.from * sourceSettings.StepSize, want.to * sourceSettings.StepSize})
 	}
-	if len(sourceRanges) == 0 {
-		return nil, errors.New("commitment convert-pbt: resume source commitment ranges are missing")
+
+	baseDomain := targetDomain
+	if !outputHasFiles {
+		outputDirs = sourceDirs
+		baseDomain = base.domain()
 	}
-	return ranges, nil
+	baseFiles, err := pbtResumeCommitmentFiles(outputDirs, baseDomain)
+	if err != nil {
+		return nil, nil, fmt.Errorf("commitment convert-pbt: resume base commitment files: %w", err)
+	}
+	if err := pbtResumeValidateBaseFileRanges(baseFiles, source, stepSize, base.point.TxNum); err != nil {
+		return nil, nil, err
+	}
+	if len(source) == 0 {
+		return nil, nil, errors.New("commitment convert-pbt: resume source commitment ranges are missing")
+	}
+	coverage := baseFiles
+	if targetDomain != baseDomain {
+		coverage, err = pbtResumeCommitmentFiles(outputDirs, targetDomain)
+		if err != nil {
+			return nil, nil, fmt.Errorf("commitment convert-pbt: resume base commitment files: %w", err)
+		}
+	}
+	exact := make(map[[2]uint64]bool, len(baseFiles))
+	for _, file := range baseFiles {
+		if file.data {
+			exact[[2]uint64{file.from, file.to}] = true
+		}
+	}
+	baseEnd := pbtResumeBaseEnd(base.point.TxNum)
+	for _, file := range sourceFiles {
+		start := file.from * stepSize
+		want := pbtResumeClipRange(file, baseEnd, stepSize)
+		if start < baseEnd && !pbtResumeRangeCovered(want, coverage, stepSize) {
+			return nil, nil, fmt.Errorf("commitment convert-pbt: resume base is missing commitment file range %d-%d", file.from, file.to)
+		}
+		key := [2]uint64{file.from, file.to}
+		if !file.data || start > base.point.TxNum || exact[key] {
+			continue
+		}
+		if (targetDomain != baseDomain || start >= baseEnd) && !pbtResumeRangeCovered(want, baseFiles, stepSize) {
+			continue
+		}
+		merges = append(merges, [2]uint64{start, want.to * stepSize})
+		exact[key] = true
+	}
+	return source, merges, nil
 }
 
 func pbtResumeValidateBaseFileRanges(files []pbtAttachFile, sourceRanges [][2]uint64, stepSize, baseTxNum uint64) error {
@@ -1267,12 +1173,7 @@ func pbtResumeValidateBaseFileRanges(files []pbtAttachFile, sourceRanges [][2]ui
 	return nil
 }
 
-func pbtResumeValidateFinalLayout(sourceDirs, outputDirs datadir.Dirs, sourceSettings, baseSettings *dbstate.ErigonDBSettings, keepHex, outputHasFiles bool) error {
-	sourceDomain, err := pbtResumeLayoutSourceDomain(sourceSettings)
-	if err != nil {
-		return err
-	}
-	targetDomain := pbtResumeTargetDomain(baseSettings, keepHex, outputHasFiles)
+func pbtResumeValidateFinalLayout(sourceDirs, outputDirs datadir.Dirs, sourceDomain, targetDomain kv.Domain) error {
 	sourceFiles, err := pbtResumeCommitmentFiles(sourceDirs, sourceDomain)
 	if err != nil {
 		return fmt.Errorf("commitment convert-pbt: resume source commitment files: %w", err)
@@ -1347,12 +1248,15 @@ func pbtResumeRejectMDBXState(tx kv.TemporalTx, stepSize, sourceEnd uint64) erro
 	return nil
 }
 
-func configurePBTSourceVariant(settings *dbstate.ErigonDBSettings) {
-	variant := dbstate.TrieVariantHex
-	if settings != nil {
-		variant = settings.TrieVariantName()
+func pbtSourceVariant(settings *dbstate.ErigonDBSettings) string {
+	if settings == nil {
+		return dbstate.TrieVariantHex
 	}
-	switch variant {
+	return settings.TrieVariantName()
+}
+
+func configurePBTSourceVariant(settings *dbstate.ErigonDBSettings) {
+	switch pbtSourceVariant(settings) {
 	case dbstate.TrieVariantHex:
 		statecfg.ExperimentalBinCommitment = false
 		statecfg.ExperimentalHexBinCommitment = false
@@ -1370,58 +1274,16 @@ func configurePBTSourceVariant(settings *dbstate.ErigonDBSettings) {
 	}
 }
 
-func readPBinConversionPointFromFiles(at *dbstate.AggregatorRoTx, variant string, keepHex bool) (pbinConversionPoint, error) {
-	domain := kv.CommitmentDomain
-	key := commitment.KeyCommitmentV3State
-	if variant == dbstate.TrieVariantBin || (variant == dbstate.TrieVariantHexBin && !keepHex) {
-		if variant == dbstate.TrieVariantHexBin {
-			domain = kv.CommitmentBinDomain
-		}
-		key = commitment.KeyCommitmentState
-		value, found, _, _, err := at.DebugGetLatestFromFiles(domain, key, ^uint64(0))
-		if err != nil {
-			return pbinConversionPoint{}, err
-		}
-		if !found || len(value) < 16 {
-			return pbinConversionPoint{}, errors.New("commitment convert-pbt: binary commitment state is missing from files; collate first")
-		}
-		txNum, blockNum := commitmentdb.DecodeTxBlockNums(value)
-		return pbinConversionPoint{BlockNum: blockNum, TxNum: txNum}, nil
-	}
-	value, found, _, _, err := at.DebugGetLatestFromFiles(domain, key, ^uint64(0))
+func verifyPBTOutputRows(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, logger log.Logger) error {
+	configurePBTSourceVariant(settings)
+	chaindataDir, err := os.MkdirTemp("", "pbt-verify-chaindata-")
 	if err != nil {
-		return pbinConversionPoint{}, err
+		return err
 	}
-	if !found || len(value) == 0 {
-		key = commitment.KeyCommitmentState
-		value, found, _, _, err = at.DebugGetLatestFromFiles(domain, key, ^uint64(0))
-		if err != nil {
-			return pbinConversionPoint{}, err
-		}
-		if !found || len(value) < 16 {
-			if keepHex {
-				return pbinConversionPoint{}, errors.New("commitment convert-pbt: source hex commitment is legacy or missing; run commitment convert --v3 or collate first")
-			}
-			return pbinConversionPoint{}, errors.New("commitment convert-pbt: source commitment state is missing from files; collate first")
-		}
-		if keepHex {
-			return pbinConversionPoint{}, errors.New("commitment convert-pbt: source hex commitment is legacy; run commitment convert --v3 or collate first")
-		}
-		txNum, blockNum := commitmentdb.DecodeTxBlockNums(value)
-		return pbinConversionPoint{BlockNum: blockNum, TxNum: txNum}, nil
-	}
-	blockNum, txNum, _, err := commitment.DecodeCommitmentV3State(value)
-	if err != nil {
-		if keepHex {
-			return pbinConversionPoint{}, errors.New("commitment convert-pbt: source hex commitment is legacy; run commitment convert --v3 or collate first")
-		}
-		return pbinConversionPoint{}, err
-	}
-	return pbinConversionPoint{BlockNum: blockNum, TxNum: txNum}, nil
-}
-
-func verifyPBTOutputRows(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, point pbinConversionPoint, logger log.Logger) error {
-	_, err := verifyPBTRowsInScratchDB(ctx, dirs, settings, domain, point, "commitment convert-pbt: verify written rows", logger)
+	defer func() { _ = dir.RemoveAll(chaindataDir) }()
+	rawDB := mdbx.New(dbcfg.ChainDB, logger).Path(chaindataDir).MustOpen()
+	defer rawDB.Close()
+	_, err = verifyPBTRows(ctx, rawDB, nil, dirs, settings, domain, "commitment convert-pbt: verify written rows", logger)
 	return err
 }
 
@@ -1567,32 +1429,6 @@ func verifyPBTOutputStateRecords(dirs datadir.Dirs, settings *dbstate.ErigonDBSe
 		}
 	}
 	return nil
-}
-
-func verifyPBTRowsInScratchDB(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, point pbinConversionPoint, what string, logger log.Logger) (common.Hash, error) {
-	configurePBTSourceVariant(settings)
-	chaindataDir, err := os.MkdirTemp("", "pbt-verify-chaindata-")
-	if err != nil {
-		return common.Hash{}, err
-	}
-	defer func() { _ = dir.RemoveAll(chaindataDir) }()
-	rawDB := mdbx.New(dbcfg.ChainDB, logger).Path(chaindataDir).MustOpen()
-	defer rawDB.Close()
-	if err := rawDB.Update(ctx, func(tx kv.RwTx) error {
-		for blockNum := uint64(0); blockNum <= point.BlockNum; blockNum++ {
-			maxTxNum := point.TxNum
-			if blockNum == 0 && point.BlockNum != 0 {
-				maxTxNum = 0
-			}
-			if err := rawdbv3.TxNums.Append(tx, blockNum, maxTxNum); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		return common.Hash{}, err
-	}
-	return verifyPBTRows(ctx, rawDB, nil, dirs, settings, domain, what, logger)
 }
 
 func requirePBinSourceEndWithWorkers(ctx context.Context, agg *dbstate.Aggregator, endTxNum uint64, workers int, logger log.Logger) error {

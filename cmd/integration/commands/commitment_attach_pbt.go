@@ -305,11 +305,11 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 			return fmt.Errorf("commitment attach-pbt: node is behind conversion txNum %d", txNum)
 		}
 	}
-	manifestPbtRoot, err := parsePBTManifestHash("pbt_root", manifest.PBTRoot)
+	manifestPbtRoot, err := parsePBTAttachHash("manifest pbt_root", manifest.PBTRoot)
 	if err != nil {
 		return err
 	}
-	manifestHexRoot, err := parsePBTManifestHash("hex_root", manifest.HexRoot)
+	manifestHexRoot, err := parsePBTAttachHash("manifest hex_root", manifest.HexRoot)
 	if err != nil {
 		return err
 	}
@@ -331,10 +331,7 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 	if err := validatePBTAttachManifestFiles(ctx, manifest, publishedDirs, hooks.workers, hooks.skipVerify, logger, "attach published manifest digest"); err != nil {
 		return err
 	}
-	if err := validatePBTAttachPublishedPoint(ctx, publishedDirs, publishedSettings, blockNum, txNum, logger); err != nil {
-		return err
-	}
-	if err := verifyPBTAttachPublishedBin(ctx, publishedDirs, publishedSettings, pbinConversionPoint{BlockNum: blockNum, TxNum: txNum}, manifestPbtRoot, logger); err != nil {
+	if err := validatePBTAttachPublishedPoint(ctx, publishedDirs, publishedSettings, blockNum, txNum, manifestPbtRoot, logger); err != nil {
 		return err
 	}
 	publishedHexRoot, publishedHexFound, err := hooks.hexRoot(ctx, publishedDirs, publishedSettings, blockNum, txNum, logger)
@@ -439,10 +436,6 @@ func configurePBTNodeVariant(settings *dbstate.ErigonDBSettings, v3 bool) {
 	if settings.TrieVariantName() == dbstate.TrieVariantHex {
 		statecfg.SetCommitmentV3(v3)
 	}
-}
-
-func parsePBTManifestHash(name, value string) (common.Hash, error) {
-	return parsePBTAttachHash("manifest "+name, value)
 }
 
 func parsePBTAttachHash(name, value string) (common.Hash, error) {
@@ -721,7 +714,7 @@ func validatePBTAttachGenesis(ctx context.Context, nodeDirs, publishedDirs datad
 	return nil
 }
 
-func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, blockNum, txNum uint64, logger log.Logger) error {
+func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, blockNum, txNum uint64, wantRoot common.Hash, logger log.Logger) error {
 	configurePBTSourceVariant(settings)
 	if err := eip8297.SetHashSuite(settings.TrieHashName()); err != nil {
 		return err
@@ -738,26 +731,23 @@ func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, set
 		return err
 	}
 	publishedFiles = pbtAttachVisibleFiles(publishedFiles)
-	opened := make(map[kv.Domain]map[string]struct{})
-	for _, domain := range pbtAttachDomains {
-		opened[domain] = make(map[string]struct{})
-		for _, file := range at.Files(domain) {
-			if filepath.Ext(file.Fullpath()) == ".kv" {
-				opened[domain][filepath.Clean(file.Fullpath())] = struct{}{}
-			}
-		}
-	}
 	for _, domain := range pbtAttachDomains {
 		files := at.Files(domain)
+		opened := make(map[string]struct{}, len(files))
+		for _, file := range files {
+			if filepath.Ext(file.Fullpath()) == ".kv" {
+				opened[filepath.Clean(file.Fullpath())] = struct{}{}
+			}
+		}
 		needsOpened := domain == kv.CommitmentDomain || domain == kv.CommitmentBinDomain
-		if (needsOpened && len(opened[domain]) == 0) || len(files) == 0 || files[len(files)-1].StartRootNum() > txNum || files[len(files)-1].EndRootNum() <= txNum {
+		if (needsOpened && len(opened) == 0) || len(files) == 0 || files[len(files)-1].StartRootNum() > txNum || files[len(files)-1].EndRootNum() <= txNum {
 			return fmt.Errorf("commitment attach-pbt: published %s files do not cover conversion txNum %d", domain, txNum)
 		}
 		for _, file := range publishedFiles {
 			if file.domain != domain || !file.data || file.from*settings.StepSize > txNum {
 				continue
 			}
-			if _, ok := opened[domain][filepath.Clean(file.path)]; !ok {
+			if _, ok := opened[filepath.Clean(file.path)]; !ok {
 				return fmt.Errorf("commitment attach-pbt: published %s file %s was not opened", domain, file.path)
 			}
 		}
@@ -782,34 +772,23 @@ func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, set
 			return fmt.Errorf("commitment attach-pbt: published %s state is (%d, %d), want (%d, %d)", check.domain, gotBlock, gotTx, blockNum, txNum)
 		}
 	}
-	return nil
+	return verifyPBTAttachPublishedBin(at, dirs, txNum, wantRoot, logger)
 }
 
-func verifyPBTAttachPublishedBin(ctx context.Context, publishedDirs datadir.Dirs, settings *dbstate.ErigonDBSettings, point pbinConversionPoint, wantRoot common.Hash, logger log.Logger) error {
+func verifyPBTAttachPublishedBin(at *dbstate.AggregatorRoTx, publishedDirs datadir.Dirs, txNum uint64, wantRoot common.Hash, logger log.Logger) error {
 	progress := dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Logger: logger, Phase: "attach published bin verify", Total: 1, TempDir: publishedDirs.Tmp})
 	defer progress.Done()
-	configurePBTSourceVariant(settings)
-	if err := eip8297.SetHashSuite(settings.TrieHashName()); err != nil {
-		return err
-	}
-	agg, err := openPBTState(ctx, publishedDirs, settings, nil, logger)
-	if err != nil {
-		return err
-	}
-	defer agg.Close()
-	at := agg.BeginFilesRo()
-	defer at.Close()
 	value, found, start, end, err := at.DebugGetLatestFromFiles(kv.CommitmentBinDomain, pbt.GlobalRootKey(), math.MaxUint64)
 	if err != nil {
 		return err
 	}
-	if !found || start > point.TxNum || end < point.TxNum {
+	if !found || start > txNum || end < txNum {
 		if !found && wantRoot == eip8297.EmptyTreeHash {
 			state, stateFound, stateStart, stateEnd, stateErr := at.DebugGetLatestFromFiles(kv.CommitmentBinDomain, commitment.KeyCommitmentState, math.MaxUint64)
 			if stateErr != nil {
 				return stateErr
 			}
-			if stateFound && stateStart <= point.TxNum && stateEnd >= point.TxNum {
+			if stateFound && stateStart <= txNum && stateEnd >= txNum {
 				rootRecord, emptyErr := commitment.PBinStateRootRecord(state)
 				if emptyErr != nil {
 					return fmt.Errorf("commitment attach-pbt: decode published binary state: %w", emptyErr)
@@ -820,7 +799,7 @@ func verifyPBTAttachPublishedBin(ctx context.Context, publishedDirs datadir.Dirs
 				}
 			}
 		}
-		return fmt.Errorf("commitment attach-pbt: published binary root record is not at conversion txNum %d", point.TxNum)
+		return fmt.Errorf("commitment attach-pbt: published binary root record is not at conversion txNum %d", txNum)
 	}
 	record, err := pbt.DecodeRecord(pbt.GlobalRootKey(), value)
 	if err != nil {

@@ -198,45 +198,16 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return errors.New("commitment import-pbt: target is not a v3 hex datadir")
 	}
 	statecfg.SetCommitmentV3(true)
-	requestedHash := statecfg.BinCommitmentHash
-	if requestedHash == "" {
-		requestedHash = meta.HashSuite
-	}
-	if requestedHash != "" && requestedHash != meta.HashSuite {
+	if requestedHash := statecfg.BinCommitmentHash; requestedHash != "" && requestedHash != meta.HashSuite {
 		return fmt.Errorf("commitment import-pbt: hash suite %q does not match snapshot suite %q", requestedHash, meta.HashSuite)
 	}
 	if err := commitment.SetPBinHashSuite(meta.HashSuite); err != nil {
 		return err
 	}
 
-	rawDB, err := openPBTChaindata(ctx, dirs.Chaindata, true)
-	if err != nil {
-		return fmt.Errorf("commitment import-pbt: open target read-only: %w", err)
-	}
-	defer rawDB.Close()
-	blockReader, blockView, closeBlockReader, err := openPBTBlockReader(ctx, dirs, rawDB, logger)
-	if err != nil {
+	if err := validatePBTImportTarget(ctx, dirs, settings, meta, chainName, dataDir, logger); err != nil {
 		return err
 	}
-	defer func() {
-		if closeBlockReader != nil {
-			closeBlockReader()
-		}
-	}()
-	targetChainName, err := validatePBTImportTarget(ctx, rawDB, blockReader, blockView, meta, chainName, dataDir)
-	if err != nil {
-		return err
-	}
-	hexBlock, hexTx, err := readPBTImportHexCheckpoint(ctx, dirs, rawDB, settings, logger)
-	if err != nil {
-		return err
-	}
-	if hexBlock != meta.Block || hexTx != meta.TxNum {
-		return fmt.Errorf("commitment import-pbt: hex commitment checkpoint is (%d, %d), want (%d, %d) at block %d; %s", hexBlock, hexTx, meta.Block, meta.TxNum, meta.Block, pbtImportExportRemedy(dataDir, meta.Block+1, targetChainName, meta.HashSuite))
-	}
-	closeBlockReader()
-	closeBlockReader = nil
-	rawDB.Close()
 
 	stageRoot, err := os.MkdirTemp(filepath.Dir(dirs.DataDir), ".import-pbt-")
 	if err != nil {
@@ -553,7 +524,32 @@ func pbtImportExportRemedy(dataDir string, block uint64, chainName, hashSuite st
 	return fmt.Sprintf("run integration stage_exec --datadir=%s --block=%d --chain=%s --experimental.commitment-v3, then erigon snapshots export-pbt --datadir=%s --chain=%s --out=<export-dir> --experimental.bin-commitment.hash=%s", dataDir, block, chainName, dataDir, chainName, hashSuite)
 }
 
-func validatePBTImportTarget(ctx context.Context, rawDB kv.RoDB, blockReader *freezeblocks.BlockReader, blockView *blocksnapshots.View, meta pbtImportMeta, chainName, dataDir string) (string, error) {
+func validatePBTImportTarget(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, meta pbtImportMeta, chainName, dataDir string, logger log.Logger) error {
+	rawDB, err := openPBTChaindata(ctx, dirs.Chaindata, true)
+	if err != nil {
+		return fmt.Errorf("commitment import-pbt: open target read-only: %w", err)
+	}
+	defer rawDB.Close()
+	blockReader, blockView, closeBlockReader, err := openPBTBlockReader(ctx, dirs, rawDB, logger)
+	if err != nil {
+		return err
+	}
+	defer closeBlockReader()
+	targetChainName, err := validatePBTImportBlock(ctx, rawDB, blockReader, blockView, meta, chainName, dataDir)
+	if err != nil {
+		return err
+	}
+	hexBlock, hexTx, err := readPBTImportHexCheckpoint(ctx, dirs, rawDB, settings, logger)
+	if err != nil {
+		return err
+	}
+	if hexBlock != meta.Block || hexTx != meta.TxNum {
+		return fmt.Errorf("commitment import-pbt: hex commitment checkpoint is (%d, %d), want (%d, %d) at block %d; %s", hexBlock, hexTx, meta.Block, meta.TxNum, meta.Block, pbtImportExportRemedy(dataDir, meta.Block+1, targetChainName, meta.HashSuite))
+	}
+	return nil
+}
+
+func validatePBTImportBlock(ctx context.Context, rawDB kv.RoDB, blockReader *freezeblocks.BlockReader, blockView *blocksnapshots.View, meta pbtImportMeta, chainName, dataDir string) (string, error) {
 	readTx, err := rawDB.BeginRo(ctx)
 	if err != nil {
 		return "", err
@@ -635,10 +631,7 @@ func movePBTImportBinFilesWithRename(names []string, stageDirs, targetDirs datad
 		moved = append(moved, destination)
 		destinationDirs[filepath.Dir(destination)] = struct{}{}
 	}
-	if err := fsyncPBTDirs(destinationDirs); err != nil {
-		return moved, err
-	}
-	return moved, nil
+	return moved, fsyncPBTDirs(destinationDirs)
 }
 
 func pbtImportBinFileNames(dirs datadir.Dirs) ([]string, error) {
@@ -706,10 +699,7 @@ func removePBTImportFiles(files []string) error {
 		}
 		directories[filepath.Dir(file)] = struct{}{}
 	}
-	if err := fsyncPBTDirs(directories); err != nil {
-		return err
-	}
-	return nil
+	return fsyncPBTDirs(directories)
 }
 
 func removePBTImportFilesForRecovery(dirs datadir.Dirs) error {
