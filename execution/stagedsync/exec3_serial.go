@@ -179,7 +179,7 @@ func (se *serialExecutor) exec(ctx context.Context, execStage *StageState, u Unw
 				Logger:           se.logger,
 			}
 
-			sysTx, sysErr := systemTxFlag(se.cfg.engine, txs, txIndex, header)
+			sysTx, sysErr := exec.SystemTxFlag(se.cfg.engine, txs, txIndex, header)
 			if sysErr != nil {
 				return nil, rwTx, sysErr
 			}
