@@ -1487,7 +1487,7 @@ func (vm *VersionMap) ReadCodeSize(addr accounts.Address, txIdx int) (int, ReadR
 	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[int] { return &e.CodeSize })
 }
 
-// ReadCreateContract reports whether addr was created at or below txIdx. createContract is
+// ReadCreateContract reports whether addr was created below txIdx. createContract is
 // sticky: a later destruct marker (createContract false) must not shadow an earlier create,
 // which the block access list and fee finalization still need — so this scans for the highest
 // createContract cell rather than reading the floor.

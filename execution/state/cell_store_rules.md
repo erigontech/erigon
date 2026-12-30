@@ -296,9 +296,11 @@ The missing rule keeps the base read-only and adds a write kind:
 - **R4 refined** — a balance resolves by folding the cells ≤ tx over `base(read @ origin)`: a
   *relative* cell accumulates, an *absolute* cell (SetBalance, create-reset, burning destruct)
   resets and becomes a barrier that cuts off everything beneath it.
-- **R7 refined** — relative deltas commute, so a reader that summed deltas is NOT invalidated by
-  another relative delta inserted below it (the sum is order-independent). An absolute write is a
-  barrier that does invalidate readers below it.
+- **R7 refined** — relative deltas commute, so *reordering* the deltas a reader already summed does
+  not change its result. But a relative delta the reader did not include — one that newly appears
+  below it — changes the sum, so the reader IS invalidated. Commutativity makes only the order of a
+  fixed set of credits a no-op, not the arrival of a new one. An absolute write is a barrier that
+  invalidates every reader below it.
 - **Existence stays a flag (R2)** — a fee credit that revives an EIP-161-removed account sets the
   liveness/lifecycle, it does not materialize an account record. Then the revived account's
   nonce/code/incarnation are unchanged from the base and a cell-less read resolves to the base at

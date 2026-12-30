@@ -1099,14 +1099,14 @@ func (ts *TransactionState) AddBalance(addr accounts.Address, amount uint256.Int
 	return ts.writeBalance(addr, &prev, update, wasCommited, reason)
 }
 
-// TouchAccount materializes an empty account and records the zero-balance touch
-// needed for state clearing and trie consistency.
 const (
 	ripemdEmptinessUnknown int8 = iota
 	ripemdEmptinessEmpty
 	ripemdEmptinessNotEmpty
 )
 
+// TouchAccount materializes an empty account and records the zero-balance touch
+// needed for state clearing and trie consistency.
 func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 	// An own balance write settles the touch: zero already is the touch, non-zero is a non-empty account.
 	if addr != ripemd {
@@ -1115,7 +1115,7 @@ func (ts *TransactionState) TouchAccount(addr accounts.Address) error {
 		}
 	}
 	// ripemd re-touches on every CALL (above exclusion), so a memoized verdict lets a
-	// repeat touch skip the account read; TODO(PR3) remove once that read is zero-alloc.
+	// repeat touch skip the account read.
 	if addr == ripemd && ts.ripemdEmptiness != ripemdEmptinessUnknown {
 		if ts.ripemdEmptiness == ripemdEmptinessNotEmpty {
 			return nil

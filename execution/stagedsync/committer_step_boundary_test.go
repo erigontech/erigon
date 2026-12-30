@@ -553,9 +553,7 @@ func TestHandleMessage_StepEdgeAtBlockEnd(t *testing.T) {
 }
 
 // TestHandleMessage_StepBoundaryDoesNotPolluteLiveChangeset pins that a
-// pre-window mid-block step checkpoint records into NO changeset: the lagging
-// calculator's live accumulator can be a later block's, and leaking there
-// corrupts that block's unwind.
+// pre-window mid-block step checkpoint records into NO changeset.
 func TestHandleMessage_StepBoundaryDoesNotPolluteLiveChangeset(t *testing.T) {
 	ctx := context.Background()
 	logger := log.New()

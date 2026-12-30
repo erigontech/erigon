@@ -131,9 +131,6 @@ func (ba *BlockAssembler) BALRejectedGas() uint64 { return ba.balRejectedGas }
 
 func NewBlockAssembler(cfg AssemblerCfg, block *AssembledBlock) *BlockAssembler {
 	ba := &BlockAssembler{AssembledBlock: block, cfg: cfg}
-	if ba.HasBAL() {
-		ba.balBuilder = state.NewBlockAccessListBuilder()
-	}
 	blockContext := protocol.NewEVMBlockContext(
 		block.Header, protocol.GetHashFn(block.Header, nil), cfg.Engine, accounts.NilAddress, cfg.ChainConfig,
 	)
@@ -454,12 +451,6 @@ func (ba *BlockAssembler) AssembleBlock(ts *state.TransactionState, tx kv.Tempor
 		return nil, err
 	}
 	ba.recordPhase(cur, writes)
-	// Publish finalize-phase writes to the versionMap, mirroring the init and
-	// per-tx phases: the versioned commit loop normalizes each phase against the
-	// map and prefers the map value, so a finalize update to an address already
-	// written earlier in the block (fee recipient, withdrawal target) must be
-	// visible there or the commit reuses the stale pre-finalize value.
-	cur.FlushWritesToVersionMap(writes)
 	if ba.balBuilder != nil {
 		ba.BlockAccessList = ba.balBuilder.Build()
 		if ba.cfg.ChainConfig.IsEIPEnabled(7928, header.Time) {

@@ -2633,8 +2633,8 @@ type blockExecutor struct {
 
 	// committedFrontier is the highest contiguous finalized task (== coinbaseFlushedUpTo).
 	// Fan-out: each worker waits for its actual dependency target, not the linear
-	// predecessor. wakeAt maps a frontier value to its waiters; finalizing task F
-	// re-queues exactly wakeAt[F] on the pool (directed, no broadcast).
+	// predecessor. wakeAt maps a frontier value to its waiters; committing task F
+	// re-queues both wakeAt[F] and wakeValidated[F] on the pool (directed, no broadcast).
 	committedFrontier atomic.Int64
 	wakeMu            sync.Mutex
 	wakeAt            map[int][]*poolTask
@@ -3188,17 +3188,8 @@ func (be *blockExecutor) validateWithBlocker(txIdx int) (bool, int) {
 }
 
 func (be *blockExecutor) validateNow(txIdx int) bool {
-	rs := be.slotReads(txIdx)
-	if rs == nil {
-		return true
-	}
-	return be.blockState.ValidateReadSet(txIdx, *rs,
-		func(rv, wv state.Version) state.VersionValidity {
-			if rv != wv {
-				return state.VersionInvalid
-			}
-			return state.VersionValid
-		}, false, "") == state.VersionValid
+	valid, _ := be.validateWithBlocker(txIdx)
+	return valid
 }
 
 // runDepOrderValidation is the dependency-ordered validation pass. It finalizes the
@@ -3653,8 +3644,6 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		for i := range be.runInc {
 			be.runInc[i].Store(-1)
 		}
-		be.wakeAt = map[int][]*poolTask{}
-		be.wakeValidated = map[int][]*poolTask{}
 	}
 
 	maxValidated := be.validateTasks.maxComplete()
