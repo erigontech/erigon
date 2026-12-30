@@ -23,9 +23,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -308,4 +310,60 @@ func TestChargedTxKeepsOneCopyOfItsWrites(t *testing.T) {
 	_, kept := recorded.GetNonce(created)
 	require.True(t, kept, "the worker's writes must be recorded")
 	require.Equal(t, 1, workerWrites.Count(), "the worker's write-set must stay as the worker left it")
+}
+
+// TestParallelFinalizeSystemCallReadsOverlayHeader pins that a finalize system call resolves
+// BLOCKHASH through the block overlay: the parent header lives only in the overlay (not the DB),
+// so a syscall computing BLOCKHASH(number-2) and storing it must read the overlay to see the
+// ancestor hash. The seeded contract does PUSH1 2; NUMBER; SUB; BLOCKHASH; PUSH1 0; SSTORE.
+func TestParallelFinalizeSystemCallReadsOverlayHeader(t *testing.T) {
+	code := []byte{byte(vm.PUSH1), 2, byte(vm.NUMBER), byte(vm.SUB), byte(vm.BLOCKHASH), byte(vm.PUSH1), 0, byte(vm.SSTORE), byte(vm.STOP)}
+	db := newResumeTestDB(t)
+	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
+		acc := accounts.NewAccount()
+		acc.Nonce = 1
+		acc.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+		if err := putter.DomainPut(kv.CodeDomain, logIndexContract[:], code, 0, nil); err != nil {
+			return err
+		}
+		return putter.DomainPut(kv.AccountsDomain, logIndexContract[:], accounts.SerialiseV3(&acc), 0, nil)
+	})
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, domains.InitBlockOverlay(rwTx))
+	ancestor := &types.Header{Number: *uint256.NewInt(1)}
+	parent := &types.Header{Number: *uint256.NewInt(2), ParentHash: ancestor.Hash()}
+	require.NoError(t, rawdb.WriteHeader(domains.BlockOverlay(), parent))
+
+	pe := newParallelLogIndexTestExec(db, domains, 1)
+	tasks := newLogIndexTestTasks(pe.cfg.chainConfig)
+	for _, txTask := range tasks {
+		txTask.Header.Number = *uint256.NewInt(3)
+		txTask.Header.ParentHash = parent.Hash()
+		txTask.EvmBlockContext.BlockNumber = 3
+	}
+	be, applyResults := newLogIndexTestBlock(tasks)
+	for i, task := range be.tasks {
+		be.execTasks.setInProgress(i)
+		resultTask := *task
+		resultTask.Incarnation = 1
+		res, err := be.nextResult(t.Context(), pe, &exec.TxResult{TxTask: &resultTask, TxIn: &state.ReadSet{}}, rwTx)
+		require.NoError(t, err)
+		if i == len(be.tasks)-1 {
+			require.NotNil(t, res)
+			require.NoError(t, res.Err)
+		}
+	}
+
+	finalize := foldLogIndexTestResults(t, pe, rwTx, applyResults)
+	require.NotNil(t, finalize)
+	var stored *uint256.Int
+	for addr, slots := range finalize.writes.Storages() {
+		if addr == accounts.InternAddress(logIndexContract) {
+			if w, ok := slots[accounts.ZeroKey]; ok {
+				stored = &w.Val
+			}
+		}
+	}
+	require.NotNil(t, stored, "the finalize syscall's SSTORE must be recorded")
+	require.Equal(t, ancestor.Hash().U256(), *stored)
 }

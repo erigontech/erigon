@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/notifications"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -248,6 +249,20 @@ func notifyAccumulatorFromAppliedWrites(t *testing.T, addr accounts.Address, see
 	accumulator.StartChange(&hdr, nil, false)
 	require.NoError(t, rs.NotifyAccumulator(accumulator, tx, writes))
 	return accumulator
+}
+
+// TestNotifyAccumulatorReportsAbsentAccount pins that a balance deletion alone (no self-destruct
+// write) still reports the account as removed: the removal verdict comes from the final account
+// lookup, not from a self-destruct entry in the write set.
+func TestNotifyAccumulatorReportsAbsentAccount(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xacc0"))
+	removal := newWS().emptyRemoval(addr, state.Version{}).build()
+	balanceDeletion := removal.Filter(func(w state.WriteHeader) bool { return w.Path == state.BalancePath })
+	seed := accounts.Account{Balance: *uint256.NewInt(1)}
+	accumulator := notifyAccumulatorFromAppliedWrites(t, addr, seed, balanceDeletion)
+	require.Equal(t, []notifications.AccountChange{
+		{Address: addr.Value(), Action: notifications.ActionRemove},
+	}, accumulator.Changes()[0].Changes)
 }
 
 func TestNotifyAccumulatorUsesFinalAccount(t *testing.T) {
