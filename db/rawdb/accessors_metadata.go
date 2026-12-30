@@ -23,8 +23,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
+	"github.com/erigontech/mdbx-go/mdbx"
 	jsoniter "github.com/json-iterator/go"
 
 	"github.com/erigontech/erigon/common"
@@ -34,6 +36,22 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 )
+
+var (
+	ErrUnsupportedPolygon = errors.New("unsupported chain: Polygon is not supported, see https://github.com/0xPolygon/erigon")
+	errMalformedJSON      = errors.New("malformed JSON")
+)
+
+func CorruptChaindata(err error) bool {
+	return errors.Is(err, mdbx.Invalid) || errors.Is(err, mdbx.Corrupted) || errors.Is(err, errMalformedJSON)
+}
+
+func jsonReadError(data []byte, err error) error {
+	if !json.Valid(data) {
+		return fmt.Errorf("%w: %w", errMalformedJSON, err)
+	}
+	return err
+}
 
 // ReadChainConfig retrieves the consensus settings based on the given genesis hash.
 func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
@@ -47,7 +65,7 @@ func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
 
 	var config chain.Config
 	if err := jsoniter.ConfigFastest.Unmarshal(data, &config); err != nil {
-		return nil, fmt.Errorf("invalid chain config JSON: %x, %w", hash, err)
+		return nil, fmt.Errorf("invalid chain config JSON: %x, %w", hash, jsonReadError(data, err))
 	}
 
 	// chain.Config no longer has a 'bor' field, so a stored Polygon config would
@@ -56,7 +74,7 @@ func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
 		Bor json.RawMessage `json:"bor"`
 	}
 	if err := jsoniter.ConfigFastest.Unmarshal(data, &probe); err == nil && len(probe.Bor) > 0 && !bytes.Equal(probe.Bor, []byte("null")) {
-		return nil, fmt.Errorf("chain config %x carries a 'bor' section: Polygon is not supported, see https://github.com/0xPolygon/erigon", hash)
+		return nil, fmt.Errorf("chain config %x carries a 'bor' section: %w", hash, ErrUnsupportedPolygon)
 	}
 	return &config, nil
 }
@@ -91,15 +109,7 @@ func WriteChainConfig(db kv.Putter, hash common.Hash, cfg *chain.Config) error {
 	return nil
 }
 
-func WriteGenesisIfNotExist(db kv.RwTx, g *types.Genesis) error {
-	has, err := db.Has(kv.ConfigTable, kv.GenesisKey)
-	if err != nil {
-		return err
-	}
-	if has {
-		return nil
-	}
-
+func WriteGenesis(db kv.Putter, g *types.Genesis) error {
 	// Difficulty is required on read, and genesiswrite defaults it into the
 	// header only, so a spec without one would write a record it cannot read.
 	if g != nil && g.Difficulty == nil {
@@ -125,7 +135,7 @@ func ReadGenesis(db kv.Getter) (*types.Genesis, error) {
 	}
 	var g types.Genesis
 	if err := jsoniter.ConfigFastest.Unmarshal(val, &g); err != nil {
-		return nil, err
+		return nil, jsonReadError(val, err)
 	}
 	return &g, nil
 }

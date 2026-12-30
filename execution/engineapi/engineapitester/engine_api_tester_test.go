@@ -32,6 +32,8 @@ import (
 	"github.com/erigontech/erigon/common/jwt"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -159,4 +161,28 @@ func TestEngineApiPortOpensBeforeRpcPort(t *testing.T) {
 			require.Equal(t, []string{"HTTP endpoint opened for Engine API", "[rpc] endpoint opened"}, msgs())
 		})
 	}
+}
+
+func TestNoGenesisCommitReportsNodeGenesis(t *testing.T) {
+	genesis, _, err := DefaultEngineApiTesterGenesis()
+	require.NoError(t, err)
+	tester, err := InitialiseEngineApiTester(t.Context(), EngineApiTesterInitArgs{
+		Logger: testlog.Logger(t, log.LvlError), DataDir: t.TempDir(), Genesis: genesis,
+		DisableSentry: true, DisableTxPool: true, NoEmptyBlock1: true, NoGenesisCommit: true,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, tester.Close()) })
+	require.NoError(t, tester.ChainDB.View(t.Context(), func(tx kv.Tx) error {
+		hash, err := rawdb.ReadCanonicalHash(tx, 0)
+		require.NoError(t, err)
+		cfg, err := rawdb.ReadChainConfig(tx, hash)
+		require.NoError(t, err)
+		if got := tester.GenesisBlock.Hash(); got != hash {
+			t.Errorf("harness genesis %s, node genesis %s", got, hash)
+		}
+		if got := tester.ChainConfig.ChainID; !got.Eq(cfg.ChainID) {
+			t.Errorf("harness chain ID %s, node chain ID %s", got, cfg.ChainID)
+		}
+		return nil
+	}))
 }

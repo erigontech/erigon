@@ -1396,8 +1396,9 @@ func newSync(ctx context.Context, db kv.TemporalRwDB, builderConfig *buildercfg.
 		cfg.Builder = *builderConfig
 	}
 	cfg.Dirs = dirs
+	cfg.Snapshot.ChainName = chainConfig.ChainName
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
-	blockReader, blockWriter, allSn, _, err := eth.SetUpBlockReader(ctx, db, dirs, &cfg, chainConfig, logger, blockSnapBuildSema)
+	blockReader, blockWriter, allSn, _, err := eth.SetUpBlockReader(ctx, db, dirs, &cfg, logger, blockSnapBuildSema)
 	if err != nil {
 		panic(err)
 	}

@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -403,7 +404,7 @@ func TestMergeCaplinStateKeepsSmallerRangesBeforeAGap(t *testing.T) {
 		s := openMergeTestSnapshots(t, dirs)
 		before := stateFiles(t, dirs, kv.BlockRoot)
 		target := NewRange(500_000, 1_500_000)
-		merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, log.New())
+		merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, snapcfg.KnownCfgOrDevnet(""), log.New())
 
 		require.NoError(t, merger.Merge(t.Context(), s.BaseRoSnapshots, []snaptype.Type{snaptype.BlockRoot}, []Range{target}, s.Dir(), true, nil, nil))
 		require.NoFileExists(t, snaptype.BlockRoot.FileInfo(s.Dir(), target.From(), target.To()).Path)
@@ -422,7 +423,7 @@ func TestMergeCaplinStateKeepsSmallerRangesBeforeAGap(t *testing.T) {
 			require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
 			require.Equal(t, kept, stateFiles(t, dirs, kv.BlockRoot))
 
-			merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, log.New())
+			merger := NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, snapcfg.KnownCfgOrDevnet(""), log.New())
 			require.NoError(t, merger.Merge(t.Context(), s.BaseRoSnapshots, []snaptype.Type{snaptype.BlockRoot}, []Range{{0, 10 * span}}, s.Dir(), true, nil, nil))
 			require.NoError(t, s.OpenFolder())
 			require.Equal(t, before, s.visibleRangesForType(kv.BlockRoot))

@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
@@ -825,7 +826,7 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 	if onDelete != nil {
 		deleteInputs = func(ctx context.Context, l []string) error { return onDelete(ctx, downloaderKeys(l)) }
 	}
-	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, snapcfg.KnownCfgOrDevnet(""), s.logger)
 	merger.keepCovered = true
 
 	types := s.Types()

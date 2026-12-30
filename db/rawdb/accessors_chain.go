@@ -55,6 +55,9 @@ func ReadCanonicalHash(db kv.Getter, number uint64) (common.Hash, error) {
 	if len(data) == 0 {
 		return common.Hash{}, nil
 	}
+	if len(data) != length.Hash {
+		return common.Hash{}, fmt.Errorf("invalid canonical hash length: got %d, want %d", len(data), length.Hash)
+	}
 	return common.BytesToHash(data), nil
 }
 

@@ -20,12 +20,13 @@ import (
 	"testing"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snaptype"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
 func BenchmarkFindMergeRange(t *testing.B) {
-	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, nil)
+	merger := NewMerger("x", 1, log.LvlInfo, nil, chainspec.Mainnet.Config, snapcfg.KnownCfgOrDevnet(chainspec.Mainnet.Name), nil)
 	merger.DisableFsync()
 	t.Run("big", func(t *testing.B) {
 		for j := 0; j < t.N; j++ {

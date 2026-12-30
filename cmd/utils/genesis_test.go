@@ -107,7 +107,7 @@ func TestSetOverrideGenesis(t *testing.T) {
 			require.True(t, cfg.GenesisFromFile)
 			require.Equal(t, uint64(1337), cfg.Genesis.Config.ChainID.Uint64())
 			require.Equal(t, tt.wantNetworkID, cfg.NetworkID)
-			require.Nil(t, cfg.EthDiscoveryURLs)
+			require.Equal(t, []string{"enrtree://mainnet"}, cfg.EthDiscoveryURLs)
 		})
 	}
 }

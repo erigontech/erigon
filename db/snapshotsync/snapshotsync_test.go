@@ -799,7 +799,7 @@ func TestSyncSnapshotsCommitmentRequestList(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(v3))
 			dirs := datadir.New(t.TempDir())
 			downloader := &requestListDownloader{}
-			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
 			require.NoError(t, err)
 			var want []string
 			for _, file := range files {
@@ -825,7 +825,7 @@ func TestSyncSnapshotsRefusesMixedCommitmentHistory(t *testing.T) {
 	for _, keep := range []bool{true, false} {
 		t.Run(fmt.Sprintf("commitment history=%t", keep), func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
-			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, datadir.New(t.TempDir()))
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, datadir.New(t.TempDir()))
 			if !keep {
 				require.NoError(t, err)
 				return
@@ -896,7 +896,7 @@ func TestSyncSnapshotsCommitmentV3StateTip(t *testing.T) {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
 			}
 			downloader := &requestListDownloader{}
-			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
+			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{freezing: ethconfig.BlocksFreezing{ChainName: networkname.Mainnet, DisableDownloadE3: tc.disableE3}}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: true}, 16, dirs)
 			if tc.disableE3 {
 				require.NoError(t, err)
 				for _, name := range downloader.names {
