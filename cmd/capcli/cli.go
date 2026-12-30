@@ -108,6 +108,9 @@ func tryLockDatadir(dirs datadir.Dirs) (func(), error) {
 	unlockCaplin, err := dirs.TryCaplinFlock()
 	if err != nil {
 		unlock()
+		if errors.Is(err, datadir.ErrDataDirLocked) {
+			return nil, fmt.Errorf("stop Caplin before using the datadir: %w", err)
+		}
 		return nil, fmt.Errorf("lock Caplin datadir: %w", err)
 	}
 	return func() {

@@ -118,6 +118,7 @@ func TestCaplinWriterBlocksDatadirLock(t *testing.T) {
 		defer unlock()
 	}
 	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+	require.ErrorContains(t, err, "stop Caplin")
 	for range 2 {
 		release, err := tryLockDatadir(dirs)
 		require.NoError(t, err)
