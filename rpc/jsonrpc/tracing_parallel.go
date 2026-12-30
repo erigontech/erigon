@@ -123,8 +123,8 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	return nil
 }
 
-// debugTraceBlockWorkers gives a quarter of the cores to one block: more workers per request
-// compete for the same cores and caches, so they cost CPU without lowering latency.
+// debugTraceBlockWorkers gives three eighths of the cores to one block: more workers per request
+// compete for the same cores and caches, so they cost CPU for little gain in latency.
 func debugTraceBlockWorkers(txnCount int) int {
-	return replayWorkerCount(runtime.GOMAXPROCS(0)/4, txnCount)
+	return replayWorkerCount(runtime.GOMAXPROCS(0)*3/8, txnCount)
 }

@@ -155,8 +155,8 @@ func TestTraceBlockParallelKeepsCarriedState(t *testing.T) {
 	}
 }
 
-// createManyTxnsTestModule builds a one-block chain of 12 transactions to the log emitting
-// contracts: more than the window of the 4 workers that 16 cores give, so they wait for
+// createManyTxnsTestModule builds a one-block chain of 16 transactions to the log emitting
+// contracts: more than the window of the 6 workers that 16 cores give, so they wait for
 // the writer.
 func createManyTxnsTestModule(t *testing.T) *execmoduletester.ExecModuleTester {
 	t.Helper()
@@ -167,7 +167,7 @@ func createManyTxnsTestModule(t *testing.T) *execmoduletester.ExecModuleTester {
 	contracts := []common.Address{emitTwoAddr, emitOneAddr, emitAroundAddr, emitAroundRevertAddr}
 	chainPack, err := m.GenerateChain(1, func(i int, b *blockgen.BlockGen) {
 		b.SetCoinbase(common.Address{1})
-		for nonce := range 12 {
+		for nonce := range 16 {
 			txn, err := types.SignTx(types.NewTransaction(uint64(nonce), contracts[nonce%len(contracts)], &u256.Num0, 200000, &u256.Num1, nil), signer, key)
 			require.NoError(t, err)
 			b.AddTx(txn)
@@ -183,6 +183,6 @@ func createManyTxnsTestModule(t *testing.T) *execmoduletester.ExecModuleTester {
 func TestTraceBlockParallelMatchesSequentialBeyondWindow(t *testing.T) {
 	m := createManyTxnsTestModule(t)
 	withReplayCPUs(t, 16)
-	require.Less(t, 2*debugTraceBlockWorkers(12), 12, "the window must be smaller than the block")
+	require.Less(t, 2*debugTraceBlockWorkers(16), 16, "the window must be smaller than the block")
 	requireSameTraceOnAnyCores(t, m, withLogCallTracer)
 }
