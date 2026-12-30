@@ -416,9 +416,14 @@ func firstFailure(errs ...error) error {
 	return cmp.Or(errs...)
 }
 
-// logBatchPrefetch logs a finished batch prefetch; a cancelled one is not logged.
+// warmupSkipped reports an error made only of cancels and read permit refusals: the warmup stopped, nothing failed.
+func warmupSkipped(err error) bool {
+	return commonerrors.IsOnly(err, context.Canceled, kv.ErrReadTxLimitExceeded)
+}
+
+// logBatchPrefetch logs a finished batch prefetch; a skipped one is not logged.
 func logBatchPrefetch(ctx context.Context, what string, keys int, started time.Time, err error) {
-	if commonerrors.IsOnlyCanceled(err) || err == nil && ctx.Err() != nil {
+	if warmupSkipped(err) || err == nil && ctx.Err() != nil {
 		return
 	}
 	if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) {
