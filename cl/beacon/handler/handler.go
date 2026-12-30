@@ -201,9 +201,11 @@ type executionPayloadEnvelopeGossipKey struct {
 	BuilderIndex    uint64
 }
 
+// executionPayloadEnvelopeRetry lets the same signed envelope finish its publication after another import stored it.
 type executionPayloadEnvelopeRetry struct {
-	EnvelopeRoot     [32]byte
-	GossipRequired   bool
+	EnvelopeRoot [32]byte
+	// GossipEventSent is set when subscribers got the gossip event but the publication failed.
+	GossipEventSent  bool
 	ContentsRequired bool
 }
 
@@ -462,26 +464,19 @@ func (a *ApiHandler) claimExecutionPayloadEnvelopeRetry(
 	return retry, true, true
 }
 
-func (a *ApiHandler) executionPayloadEnvelopeContentsRetry(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) (executionPayloadEnvelopeRetry, bool) {
+func (a *ApiHandler) matchingExecutionPayloadEnvelopeRetry(key executionPayloadEnvelopeGossipKey, envelopeRoot [32]byte) (executionPayloadEnvelopeRetry, bool) {
 	a.executionPayloadEnvelopeRetryMu.Lock()
+	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	retry, ok := a.executionPayloadEnvelopeRetries.Peek(key)
-	a.executionPayloadEnvelopeRetryMu.Unlock()
-	if !ok || !retry.ContentsRequired {
+	if !ok || retry.EnvelopeRoot != envelopeRoot {
 		return executionPayloadEnvelopeRetry{}, false
 	}
-	envelopeRoot, err := envelope.HashSSZ()
-	return retry, err == nil && envelopeRoot == retry.EnvelopeRoot
+	return retry, true
 }
 
-func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) bool {
-	envelopeRoot, err := envelope.HashSSZ()
-	if err != nil || !a.executionPayloadEnvelopeBroadcasts.Contains(envelopeRoot) {
-		return false
-	}
-	a.executionPayloadEnvelopeRetryMu.Lock()
-	retry, ok := a.executionPayloadEnvelopeRetries.Peek(key)
-	a.executionPayloadEnvelopeRetryMu.Unlock()
-	return !ok || retry.EnvelopeRoot != envelopeRoot
+func (a *ApiHandler) executionPayloadEnvelopeBroadcastOnly(key executionPayloadEnvelopeGossipKey, envelopeRoot [32]byte) bool {
+	_, retrying := a.matchingExecutionPayloadEnvelopeRetry(key, envelopeRoot)
+	return !retrying && a.executionPayloadEnvelopeBroadcasts.Contains(envelopeRoot)
 }
 
 func (a *ApiHandler) finishExecutionPayloadEnvelopeRetry(key executionPayloadEnvelopeGossipKey) {
@@ -496,14 +491,7 @@ func (a *ApiHandler) recordExecutionPayloadEnvelopeRetry(key executionPayloadEnv
 	a.executionPayloadEnvelopeRetries.Add(key, retry)
 }
 
-func (a *ApiHandler) finishExecutionPayloadEnvelopePublication(key executionPayloadEnvelopeGossipKey, envelope *cltypes.SignedExecutionPayloadEnvelope) {
-	if !a.executionPayloadEnvelopeRetries.Contains(key) {
-		return
-	}
-	root, err := envelope.HashSSZ()
-	if err != nil {
-		return
-	}
+func (a *ApiHandler) finishExecutionPayloadEnvelopePublication(key executionPayloadEnvelopeGossipKey, root [32]byte) {
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	// Keep the signed retry eligible for import without repeating successful work.

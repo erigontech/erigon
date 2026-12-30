@@ -471,9 +471,11 @@ func (s *executionPayloadService) importEnvelope(
 	ctx, cancel := context.WithTimeout(s.ctx, executionPayloadImportTimeout)
 	defer cancel()
 	err := s.forkchoiceStore.OnExecutionPayloadAt(ctx, signedEnvelope, true, true, receivedAt)
+	// Fork choice parks the verified copy when it is busy or waits for columns.
 	keepSeen = err == nil ||
 		errors.Is(err, forkchoice.ErrInvalidExecutionPayloadEnvelope) ||
 		errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) ||
+		errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) ||
 		s.forkchoiceStore.HasEnvelope(seenKey.beaconBlockRoot)
 	if err != nil {
 		log.Debug("Failed to import execution payload envelope", "beaconBlockRoot", seenKey.beaconBlockRoot, "builderIndex", seenKey.builderIndex, "err", err)

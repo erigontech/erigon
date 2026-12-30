@@ -650,7 +650,7 @@ func TestBackfillCustodyColumnsIsNotStalledByRootsAtTheMaximumBackoff(t *testing
 		stuck, root := fuluColumnBlock(t, &cfg, uint64(200+i))
 		f.d.blocksToCheckSync.add(root, stuck, time.Time{})
 		for range cfg.SlotsPerEpoch {
-			f.d.blocksToCheckSync.failed(root, stuck, time.Now(), time.Second, cfg.SlotsPerEpoch)
+			f.d.blocksToCheckSync.failed(root, time.Now(), time.Second, cfg.SlotsPerEpoch)
 		}
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)

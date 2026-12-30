@@ -127,7 +127,7 @@ func TestDeferredColumnSyncQueueCapsTheBackoffAtAnEpoch(t *testing.T) {
 	require.False(t, isDue(queue, root, now.Add(time.Hour)), "a root in a round is not picked again")
 
 	for attempt := 1; attempt <= slotsPerEpoch+2; attempt++ {
-		require.Equal(t, attempt >= slotsPerEpoch, queue.failed(root, queue.entries[root].block, now, slot, slotsPerEpoch), "attempt %d", attempt)
+		require.Equal(t, attempt >= slotsPerEpoch, queue.failed(root, now, slot, slotsPerEpoch), "attempt %d", attempt)
 		wait := slot * time.Duration(min(attempt, slotsPerEpoch))
 		require.False(t, isDue(queue, root, now.Add(wait-time.Millisecond)), "attempt %d", attempt)
 		require.True(t, isDue(queue, root, now.Add(wait)), "attempt %d", attempt)
@@ -146,7 +146,7 @@ func TestDeferredColumnSyncQueueRetriesAStorageErrorWithoutAnAttempt(t *testing.
 		require.False(t, isDue(queue, root, now.Add(slot-time.Millisecond)))
 		require.True(t, isDue(queue, root, now.Add(slot)))
 	}
-	require.False(t, queue.failed(root, queue.entries[root].block, now, slot, 2), "storage errors did not count as attempts")
+	require.False(t, queue.failed(root, now, slot, 2), "storage errors did not count as attempts")
 }
 
 // The canonical index covers the head chain only, so a slot above its head is undecided and the
@@ -192,7 +192,7 @@ func TestDeferredColumnSyncQueueFailedAfterForgetLeavesNoEntry(t *testing.T) {
 	block := queue.entries[root].block
 	require.True(t, queue.forgetIfCurrent(root, block))
 
-	queue.failed(root, block, now, 12*time.Second, 32)
+	queue.failed(root, now, 12*time.Second, 32)
 
 	require.False(t, isDue(queue, root, now))
 	require.Empty(t, queue.entries)
@@ -354,7 +354,7 @@ func TestDeferredColumnSyncQueueEnvelopeReplacesTheEntryQueuedBeforeIt(t *testin
 
 			queue.add(root, block, tc.envelope)
 
-			require.Equal(t, deferredColumnSync{block: block, nextAttempt: tc.first, inFlight: tc.inFlight}, *queue.entries[root])
+			require.Equal(t, deferredColumnSync{block: block, nextAttempt: tc.first, inFlight: tc.inFlight, superseded: tc.inFlight}, *queue.entries[root])
 			require.True(t, queue.holdable(root))
 			queue.release([]*deferredColumnSync{queue.entries[root]})
 			require.True(t, isDue(queue, root, expires), "the root left the queue with its slot")
@@ -757,7 +757,7 @@ func TestDeferredColumnSyncPrioritiseFirstAttemptLeavesABackoffAlone(t *testing.
 		}},
 		{"failed attempt", func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.startIfCurrent(root, queue.entries[root].block)
-			queue.failed(root, queue.entries[root].block, now, slot, 32)
+			queue.failed(root, now, slot, 32)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -821,7 +821,7 @@ func TestDeferredColumnSyncHoldableMatchesPrioritiseFirstAttemptAndChangesNothin
 		}, false},
 		{"failed attempt", 9, func(queue *deferredColumnSyncs, root common.Hash) {
 			queue.startIfCurrent(root, queue.entries[root].block)
-			queue.failed(root, queue.entries[root].block, now, slot, 32)
+			queue.failed(root, now, slot, 32)
 		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1085,8 +1085,8 @@ func TestBackfillKeepsLiveRound(t *testing.T) {
 	q := &d.blocksToCheckSync
 	now := time.Now()
 	block := q.entries[root].block
-	q.failed(root, block, now, time.Second, 1)
-	q.startIfCurrent(root, q.entries[root].block)
+	q.failed(root, now, time.Second, 1)
+	q.startIfCurrent(root, block)
 	q.add(root, &backfillColumnBlock{*block.(*columnSyncBlock)}, now)
 	entry := q.entries[root]
 	require.True(t, entry.inFlight)
@@ -1095,17 +1095,96 @@ func TestBackfillKeepsLiveRound(t *testing.T) {
 	require.True(t, entry.atMaxBackoff)
 	require.False(t, q.isBackfill(root))
 	require.False(t, q.forgetAtCap(root, entry.block, false))
-	d.columnSyncRoundFailed(t.Context(), root, entry.block, now)
+	now = now.Add(time.Second)
+	d.columnSyncRoundFailed(t.Context(), root, block, now)
 	require.True(t, queued(q, root))
+	require.False(t, entry.inFlight)
+	require.Equal(t, 2, entry.attempts)
+	require.Equal(t, now.Add(d.slotDuration()), entry.nextAttempt)
+}
+
+func TestRepeatedBackfillKeepsRetryLimit(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	block, root := fuluColumnBlock(t, &cfg, 1)
+	d := &peerdas{beaconConfig: &cfg}
+	q := &d.blocksToCheckSync
+	now := time.Now()
+	request := func() { q.add(root, &backfillColumnBlock{newColumnSyncBlock(block, root)}, now) }
+	request()
+	for round := range int(cfg.SlotsPerEpoch) {
+		_, due := q.due(now, 0)
+		require.Len(t, due, 1)
+		q.startIfCurrent(root, due[0])
+		request()
+		d.columnSyncRoundFailed(t.Context(), root, due[0], now)
+		require.True(t, queued(q, root), "a request during the round keeps the root")
+		require.Equal(t, round+1, attempts(q, root))
+		now = now.Add(time.Duration(round+1) * d.slotDuration())
+		require.False(t, isDue(q, root, now.Add(-time.Millisecond)))
+	}
+	_, due := q.due(now, 0)
+	q.startIfCurrent(root, due[0])
+	d.columnSyncRoundFailed(t.Context(), root, due[0], now)
+	require.False(t, queued(q, root))
+}
+
+func TestLiveRequestResetsOnlyRunningBackfillRound(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	block, root := fuluColumnBlock(t, &cfg, 1)
+	live := newColumnSyncBlock(block, root)
+	now := time.Now()
+	for name, finish := range map[string]func(*deferredColumnSyncs, *deferredColumnSync, cltypes.ColumnSyncableSignedBlock){
+		"failed": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
+			q.failed(root, now, time.Second, 32)
+		},
+		"storage error": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
+			q.retryLater(root, old, now, time.Second)
+		},
+		"available": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
+			require.False(t, q.forgetIfCurrent(root, old))
+		},
+		"before the envelope": func(q *deferredColumnSyncs, e *deferredColumnSync, _ cltypes.ColumnSyncableSignedBlock) {
+			q.release([]*deferredColumnSync{e})
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := new(deferredColumnSyncs)
+			if name == "before the envelope" {
+				early := live
+				q.addUntil(root, &early, now, now.Add(time.Minute))
+			} else {
+				q.add(root, &backfillColumnBlock{live}, now)
+			}
+			old := q.entries[root].block
+			entry, _ := q.startIfCurrent(root, old)
+			q.add(root, &live, now)
+			require.True(t, entry.inFlight)
+
+			finish(q, entry, old)
+
+			require.True(t, isDue(q, root, now))
+			require.Zero(t, attempts(q, root))
+			current := q.entries[root].block
+			q.startIfCurrent(root, current)
+			q.failed(root, now, time.Second, 32)
+			require.Equal(t, 1, attempts(q, root), "the first round of the live request counts")
+			require.False(t, isDue(q, root, now))
+		})
+	}
 }
 
 func TestColumnAvailabilitySnapshotKeepsNewCustody(t *testing.T) {
-	for _, afterDownload := range []bool{false, true} {
+	for _, tc := range []struct{ afterDownload, live bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+		afterDownload := tc.afterDownload
 		synctest.Test(t, func(t *testing.T) {
 			d, root := unservedRootWorker(t, func(root common.Hash) common.Hash { return root })
 			q := &d.blocksToCheckSync
 			block := q.entries[root].block.(*columnSyncBlock)
-			backfill := &backfillColumnBlock{*block}
+			var request cltypes.ColumnSyncableSignedBlock = &backfillColumnBlock{*block}
+			if tc.live {
+				repeated := *block
+				request = &repeated
+			}
 			columns := make([]uint64, d.beaconConfig.NumberOfColumns)
 			for i := range columns {
 				columns[i] = uint64(i)
@@ -1118,7 +1197,7 @@ func TestColumnAvailabilitySnapshotKeepsNewCustody(t *testing.T) {
 					afterDownload = false
 					return nil, nil
 				}
-				q.add(root, backfill, time.Now())
+				q.add(root, request, time.Now())
 				select {
 				case scanned <- struct{}{}:
 				default:
@@ -1135,7 +1214,7 @@ func TestColumnAvailabilitySnapshotKeepsNewCustody(t *testing.T) {
 			q.mu.Lock()
 			defer q.mu.Unlock()
 			require.Contains(t, q.entries, root)
-			require.IsType(t, backfill, q.entries[root].block)
+			require.IsType(t, request, q.entries[root].block)
 			require.False(t, q.entries[root].inFlight)
 		})
 	}
@@ -1176,6 +1255,9 @@ func TestColumnSyncNewRequestSurvivesOldScan(t *testing.T) {
 	now := time.Now()
 	q.retryLater(root, due[0], now, 12*time.Second)
 	require.True(t, isDue(q, root, now))
+	q.startIfCurrent(root, q.entries[root].block)
+	require.False(t, q.forgetIfCurrent(root, due[0]))
+	require.True(t, isDue(q, root, now))
 }
 
 func TestRepeatedLiveRequestKeepsBackoff(t *testing.T) {
@@ -1188,9 +1270,10 @@ func TestRepeatedLiveRequestKeepsBackoff(t *testing.T) {
 			q.add(root, &backfillColumnBlock{newColumnSyncBlock(block, root)}, now)
 		}
 		active := q.entries[root].block
-		q.startIfCurrent(root, q.entries[root].block)
+		q.startIfCurrent(root, active)
 		require.NoError(t, d.SyncColumnDataLater(block))
-		require.True(t, q.failed(root, active, now, time.Second, 1))
+		require.True(t, q.entries[root].inFlight, "a repeated request must not release the running download")
+		require.True(t, q.failed(root, now, time.Second, 1))
 		require.False(t, isDue(q, root, now))
 		now = now.Add(time.Second)
 		require.True(t, isDue(q, root, now))

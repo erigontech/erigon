@@ -2574,6 +2574,9 @@ type deferredColumnSync struct {
 	nextAttempt  time.Time
 	expires      time.Time
 	inFlight     bool
+	// superseded marks a running round that started before a live request took the root over.
+	// Its result does not count against the live request.
+	superseded bool
 	// atMaxBackoff marks a root retried once per maximum backoff, which may never complete.
 	atMaxBackoff bool
 	// storageRetry marks a root deferred by retryLater, which keeps it out of the recovery hold.
@@ -2614,13 +2617,10 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 		if e.nextAttempt.Before(firstAttempt) {
 			firstAttempt = e.nextAttempt
 		}
-		*e = deferredColumnSync{block: e.block, nextAttempt: firstAttempt, inFlight: e.inFlight}
-	} else if !backfill && e.block.BlockSignature() == block.BlockSignature() {
-		// Repeated live requests for the same signed root share the running round.
-		return
+		*e = deferredColumnSync{block: e.block, nextAttempt: firstAttempt, inFlight: e.inFlight, superseded: e.inFlight}
 	}
 	// Keep the verified live signature and the backfill's evidence of a stored
-	// payload. A new snapshot invalidates scans of an earlier custody set.
+	// payload. The new block pointer invalidates scans of an earlier custody set.
 	_, hadBackfill := e.block.(*backfillColumnBlock)
 	if !e.backfillOnly && (hadBackfill || backfill) {
 		if backfill {
@@ -2631,11 +2631,17 @@ func (q *deferredColumnSyncs) addUntil(root common.Hash, block cltypes.ColumnSyn
 	e.block = block
 }
 
+func (e *deferredColumnSync) endRound() (superseded bool) {
+	superseded = e.superseded
+	e.inFlight, e.superseded = false, false
+	return superseded
+}
+
 func (q *deferredColumnSyncs) startIfCurrent(root common.Hash, block cltypes.ColumnSyncableSignedBlock) (*deferredColumnSync, time.Time) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	if e == nil || e.block != block || e.inFlight {
+	if e == nil || e.block != block {
 		return nil, time.Time{}
 	}
 	e.inFlight = true
@@ -2646,7 +2652,7 @@ func (q *deferredColumnSyncs) release(round []*deferredColumnSync) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	for _, e := range round {
-		e.inFlight = false
+		e.endRound()
 	}
 }
 
@@ -2676,16 +2682,12 @@ func (q *deferredColumnSyncs) due(now time.Time, serveRangeStart uint64) ([]comm
 }
 
 // failed records a round that left columns missing and grows the backoff, capped at
-// maxBackoffSlots. A superseded round releases the download without delaying its replacement.
-func (q *deferredColumnSyncs) failed(root common.Hash, block cltypes.ColumnSyncableSignedBlock, now time.Time, slot time.Duration, maxBackoffSlots uint64) bool {
+// maxBackoffSlots. A superseded round releases the download without deferring the live request.
+func (q *deferredColumnSyncs) failed(root common.Hash, now time.Time, slot time.Duration, maxBackoffSlots uint64) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	e := q.entries[root]
-	if e == nil {
-		return false
-	}
-	e.inFlight = false
-	if e.block != block {
+	if e == nil || e.endRound() {
 		return false
 	}
 	e.attempts++
@@ -2700,7 +2702,7 @@ func (q *deferredColumnSyncs) retryLater(root common.Hash, block cltypes.ColumnS
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if e := q.entries[root]; e != nil {
-		e.inFlight = false
+		e.endRound()
 		if e.block != block {
 			return
 		}
@@ -2797,7 +2799,7 @@ func (q *deferredColumnSyncs) forgetIfCurrent(root common.Hash, block cltypes.Co
 		return false
 	}
 	if e.block != block {
-		e.inFlight = false
+		e.endRound()
 		return false
 	}
 	delete(q.entries, root)
@@ -2872,7 +2874,7 @@ func (d *peerdas) stillCanonical(ctx context.Context, slot uint64, root common.H
 // SyncColumnDataLater can, for example for a parked Gloas envelope. A root that is not canonical,
 // such as an orphaned block nobody serves, is given up. Backfill-only roots also stop at the cap.
 func (d *peerdas) columnSyncRoundFailed(ctx context.Context, root common.Hash, block cltypes.ColumnSyncableSignedBlock, now time.Time) {
-	if !d.blocksToCheckSync.failed(root, block, now, d.slotDuration(), d.beaconConfig.SlotsPerEpoch) {
+	if !d.blocksToCheckSync.failed(root, now, d.slotDuration(), d.beaconConfig.SlotsPerEpoch) {
 		return
 	}
 	slot := block.GetSlot()

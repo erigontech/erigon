@@ -405,30 +405,63 @@ func TestChainTipGapEndsWithoutPeerBackoffWhenEngineDoesNotAnswer(t *testing.T) 
 	require.Equal(t, 1, f.sentinel.calls)
 }
 
+// finalizeParent finalizes the parent as the checkpoint of an epoch whose first slot was skipped.
+func (f *envelopeGateFixture) finalizeParent(t *testing.T) {
+	t.Helper()
+	store := f.cfg.forkChoice
+	epochSlots := f.cfg.beaconCfg.SlotsPerEpoch
+	cp := solid.Checkpoint{Epoch: f.parent.Block.Slot/epochSlots + 1, Root: f.parentRoot}
+	f.full.Block.Slot = cp.Epoch*epochSlots + 1
+	f.sign(t, f.full)
+	original := f.graph.parentState
+	post, err := original.Copy()
+	require.NoError(t, err)
+	post.SetFinalizedCheckpoint(cp)
+	post.SetCurrentJustifiedCheckpoint(cp)
+	child := f.empty
+	child.Block.Slot = f.full.Block.Slot + 2*epochSlots
+	require.NoError(t, post.SetSlot(child.Block.Slot))
+	f.graph.parentState = post
+	f.graph.insertOnAdd = true
+	store.OnTick(child.Block.Slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
+	require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
+	f.graph.parentState = original
+	require.Equal(t, cp, store.FinalizedCheckpoint())
+}
+
+func TestChainTipGapFinalizedParentColumnsArrive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newEnvelopeGateFixtureWithBlob(t, true, true)
+		f.finalizeParent(t)
+		store := f.cfg.forkChoice
+		f.openGap(f.full)
+		das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
+		available := false
+		das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return available, nil }).AnyTimes()
+		das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).AnyTimes()
+		das.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
+		f.cfg.peerDas = das
+		store.InitPeerDas(das)
+		engine := f.cfg.executionClient.(*testExecutionEngine)
+		require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
+		require.True(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+		require.Zero(t, engine.newPayloadCalls)
+
+		available = true
+		f.cfg.rpc = nil
+		require.True(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg), "the retry must not need another fetch")
+
+		require.Equal(t, 1, engine.newPayloadCalls)
+		require.True(t, store.HasEnvelope(f.parentRoot))
+		require.False(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+	})
+}
+
 func TestChainTipGapFinalizedParentTimeout(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newEnvelopeGateFixture(t, true)
+		f.finalizeParent(t)
 		store := f.cfg.forkChoice
-		// The first slot of the finalized epoch was skipped. Its root is the previous block.
-		epochSlots := f.cfg.beaconCfg.SlotsPerEpoch
-		cp := solid.Checkpoint{Epoch: f.parent.Block.Slot/epochSlots + 1, Root: f.parentRoot}
-		f.full.Block.Slot = cp.Epoch*epochSlots + 1
-		f.sign(t, f.full)
-		original := f.graph.parentState
-		post, err := original.Copy()
-		require.NoError(t, err)
-		post.SetFinalizedCheckpoint(cp)
-		post.SetCurrentJustifiedCheckpoint(cp)
-		child := f.empty
-		child.Block.Slot = f.full.Block.Slot + 2*epochSlots
-		require.NoError(t, post.SetSlot(child.Block.Slot))
-		f.graph.parentState = post
-		f.graph.insertOnAdd = true
-		store.OnTick(child.Block.Slot * f.cfg.beaconCfg.SecondsPerSlot * 1000)
-		require.NoError(t, store.OnBlock(t.Context(), child, false, false, false))
-		f.graph.parentState = original
-		require.Equal(t, cp, store.FinalizedCheckpoint())
-
 		f.openGap(f.full)
 		engine := f.cfg.executionClient.(*testExecutionEngine)
 		engine.newPayloadFn = answerWith(execution_client.PayloadStatusNone, context.DeadlineExceeded)

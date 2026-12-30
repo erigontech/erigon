@@ -153,7 +153,7 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	finalizedSlot := d.FinalizedCheckpointVal.Epoch * d.f.handler.beaconChainCfg.SlotsPerEpoch
+	finalizedSlot := d.FinalizedSlot()
 	if envelope.Message.Payload.SlotNumber < finalizedSlot {
 		return fmt.Errorf("envelope slot %d is before finalized slot %d", envelope.Message.Payload.SlotNumber, finalizedSlot)
 	}
@@ -161,6 +161,10 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 		return forkchoice.ErrEIP7594ColumnDataNotAvailable
 	}
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
+}
+
+func (d *dataAvailabilityForkchoice) FinalizedSlot() uint64 {
+	return d.FinalizedCheckpointVal.Epoch * d.f.handler.beaconChainCfg.SlotsPerEpoch
 }
 
 func (d *dataAvailabilityForkchoice) ImportConsensusEnvelope(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {

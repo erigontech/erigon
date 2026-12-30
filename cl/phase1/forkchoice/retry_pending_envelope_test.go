@@ -933,9 +933,10 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 				done <- f.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false)
 			}()
 			synctest.Wait()
-			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+			// Only a queued retry may still store the envelope of the checkpoint block.
+			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1, Root: envelope.Message.BeaconBlockRoot})
 			f.envelopeApplyAdmissions.Finish(holder, false)
-			require.ErrorContains(t, <-done, "before finalized slot")
+			require.ErrorIs(t, <-done, errBeforeFinalizedSlot)
 			require.False(t, f.ExecutionPayloadReceivedBefore(envelope.Message.BeaconBlockRoot, time.Now().Add(time.Second)))
 			require.Zero(t, state.PeekPreviousStateRoot(), "finalized envelope must not enter the state transition")
 		})
@@ -943,23 +944,29 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 }
 
 func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
-	for _, mode := range []string{"validate", "import", "retry"} {
+	for _, mode := range []string{"validate", "import", "retry", "retry of the finalized root"} {
 		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+		root := envelope.Message.BeaconBlockRoot
 		synctest.Test(t, func(t *testing.T) {
-			f, _ := newRetryPendingStore(t, nil)
+			f, pending := newRetryPendingStore(t, nil)
 			f.beaconCfg, f.forkGraph = cfg, dataAvailabilityForkGraph{state: state, block: block}
 			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
 			f.engine = engine
 			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)
 			f.payloadValidationOnce.Do(func() { f.payloadValidationAdmission = make(chan struct{}, 1) })
 			f.payloadValidationAdmission <- struct{}{}
+			finalizedEpoch := block.Block.Slot/cfg.SlotsPerEpoch + 1
 			done := make(chan error, 1)
 			go func() {
 				defer close(done)
 				switch mode {
+				case "retry of the finalized root":
+					f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: finalizedEpoch, Root: root})
+					finalizedEpoch++
+					fallthrough
 				case "retry":
-					_, err := f.applyEnvelope(t.Context(), envelope, true, true, false, retryQueuedEnvelope, time.Now())
-					done <- err
+					f.addPendingEnvelope(root, envelope)
+					f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, true)
 				case "import":
 					done <- f.ImportConsensusEnvelope(t.Context(), envelope, time.Now())
 				default:
@@ -967,9 +974,42 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 				}
 			}()
 			synctest.Wait()
-			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1})
+			f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: finalizedEpoch})
 			<-f.payloadValidationAdmission
-			require.ErrorContains(t, <-done, "before finalized slot")
+			err := <-done
+			if mode == "validate" || mode == "import" {
+				require.ErrorIs(t, err, errBeforeFinalizedSlot)
+			}
+			require.False(t, pending.Contains(root), "a finalized envelope must leave the pending queue")
+		})
+	}
+}
+
+func TestPendingEnvelopeRetryAfterFinality(t *testing.T) {
+	for name, checkpointBlock := range map[string]bool{"older block": false, "checkpoint block": true} {
+		t.Run(name, func(t *testing.T) {
+			cfg, state, block, envelope := validAdmissionCancellationFixture(t)
+			root := envelope.Message.BeaconBlockRoot
+			f, pending := newRetryPendingStore(t, nil)
+			f.beaconCfg, f.forkGraph = cfg, verdictRecordingForkGraph{dataAvailabilityForkGraph{state: state, block: block}}
+			engine := execution_client.NewMockExecutionEngine(gomock.NewController(t))
+			f.engine = engine
+			checkpoint := solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1, Root: common.Hash{0xaa}}
+			calls := 0
+			if checkpointBlock {
+				checkpoint.Root, calls = root, 1
+			}
+			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+				Return(execution_client.PayloadStatusNone, errors.New("no answer")).Times(calls)
+			f.finalizedCheckpoint.Store(checkpoint)
+			f.addPendingEnvelope(root, envelope)
+
+			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, true)
+
+			if !checkpointBlock {
+				require.False(t, pending.Contains(root))
+			}
+			require.Equal(t, checkpointBlock, state.PeekPreviousStateRoot() != common.Hash{}, "only an undecided payload may enter the state transition")
 		})
 	}
 }

@@ -248,6 +248,7 @@ func TestExecutionPayloadServicePendingDropsTerminalResults(t *testing.T) {
 	}{
 		{name: "invalid", importErr: fmt.Errorf("%w: invalid signature", forkchoice.ErrInvalidExecutionPayloadEnvelope), wantSeen: true, wantPublished: true},
 		{name: "data unavailable", importErr: forkchoice.ErrEIP7594ColumnDataNotAvailable, wantSeen: true, wantPublished: true},
+		{name: "admission busy", importErr: forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, wantSeen: true, wantPublished: true},
 		{name: "persistence failure", importErr: forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed, wantPublished: true},
 		{name: "ignore", importErr: fmt.Errorf("%w: state unavailable", forkchoice.ErrIgnore)},
 	} {
@@ -255,6 +256,9 @@ func TestExecutionPayloadServicePendingDropsTerminalResults(t *testing.T) {
 			service, fcu := newPendingEnvelopeTestService(t)
 			gossipMock := gossipmock.NewMockGossip(gomock.NewController(t))
 			service.gossipManager = gossipMock
+			events := make(chan *beaconevents.EventStream, 4)
+			subscription := service.emitters.Operation().Subscribe(events)
+			t.Cleanup(subscription.Unsubscribe)
 			root := common.Hash{1}
 			envelope := newTestSignedEnvelope(100, root, 1)
 			encoded, err := envelope.EncodeSSZ(nil)
@@ -274,6 +278,12 @@ func TestExecutionPayloadServicePendingDropsTerminalResults(t *testing.T) {
 			require.Zero(t, service.pendingBytes.Load())
 			service.pending.processPending(t.Context())
 			require.Equal(t, int32(1), calls.Load())
+			if tc.wantPublished {
+				require.Len(t, events, 1)
+				require.Equal(t, beaconevents.OpExecutionPayloadGossip, (<-events).Event)
+			} else {
+				require.Empty(t, events)
+			}
 			if tc.wantSeen {
 				_, err := fcu.TryClaimExecutionPayloadEnvelopeForGossip(root, 1)
 				require.ErrorIs(t, err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen)

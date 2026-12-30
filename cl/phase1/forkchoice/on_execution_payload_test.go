@@ -3591,7 +3591,7 @@ func TestValidatePayloadWithEL_NoEngine(t *testing.T) {
 		},
 	}
 
-	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, false)
+	_, err := f.validatePayloadWithEL(context.TODO(), envelope, block, common.Hash{}, nil)
 	require.NoError(t, err)
 }
 
@@ -3662,7 +3662,7 @@ func TestValidatePayloadWithELDoesNotRelockForkChoiceMu(t *testing.T) {
 			go func() {
 				f.mu.Lock()
 				defer f.mu.Unlock()
-				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, false)
+				status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, blockRoot, nil)
 				done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 			}()
 
@@ -3730,7 +3730,7 @@ func TestValidatePayloadWithELReleasesForkChoiceMuDuringNewPayload(t *testing.T)
 	go func() {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, false)
+		status, validationErr := f.validatePayloadWithEL(context.Background(), envelope, block, envelope.BeaconBlockRoot, nil)
 		done <- f.applyPayloadValidationResultLocked(status, validationErr, envelope)
 	}()
 	<-engineStarted
@@ -4005,7 +4005,7 @@ func TestValidatePayloadWithELDoesNotWaitForUnrelatedForkChoiceWriter(t *testing
 		defer f.mu.Unlock()
 		close(validationLocked)
 		<-startValidation
-		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), false)
+		_, _ = f.validatePayloadWithEL(context.Background(), envelope, block, common.HexToHash("0x1234"), nil)
 		close(done)
 	}()
 	<-validationLocked
@@ -4047,7 +4047,7 @@ func TestValidatePayloadWithELReportsAdmissionCancellation(t *testing.T) {
 	cancel()
 
 	f.mu.Lock()
-	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, false)
+	status, err := f.newPayloadWhileYieldingForkChoiceLock(ctx, nil, nil, nil, nil, nil)
 	f.mu.Unlock()
 
 	require.EqualValues(t, execution_client.PayloadStatusNone, status)
