@@ -284,9 +284,11 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	require.NoError(err)
 
 	require.False(r.InMem())
+	require.Empty(r.Fingerprints(1 << 56))
 	want := 0
 	for _, key := range keys {
 		require.True(r.ContainsHashProbe(key, nil))
+		checkFingerprints(t, r.Fingerprints(key), key, r.ContainsHash)
 		want += len(r.shards[key>>56].Fingerprints)
 	}
 	sz := r.ForceInMem()
@@ -294,11 +296,51 @@ func TestWriterShardedForceInMem(t *testing.T) {
 	require.EqualValues(want, sz)
 	require.True(r.InMem())
 	for _, key := range keys {
+		require.Empty(r.Fingerprints(key))
 		require.True(r.ContainsHash(key))
 		require.True(r.ContainsHashProbe(key, nil))
 	}
 	require.False(r.ContainsHash(1 << 56))
 	require.False(r.ContainsHashProbe(1<<56, nil))
+}
+
+func TestShardedLookup(t *testing.T) {
+	var r ReaderSharded
+	rng := rand.New(rand.NewPCG(11, 17))
+	for _, shard := range []int{0, 127, 255} {
+		keys := make([]uint64, 8192)
+		for i := range keys {
+			keys[i] = uint64(shard)<<56 | rng.Uint64()>>8
+		}
+		keys[0] = uint64(shard) << 56
+		f, err := xorfilter.NewBinaryFuse[uint8](keys)
+		require.NoError(t, err)
+		require.Equal(t, xorfilterFirstSeed, f.Seed)
+		for _, seed := range []uint64{f.Seed, 0, f.Seed + 1} {
+			r.shards[shard] = *f
+			r.shards[shard].Seed = seed
+			require.Equal(t, r.ContainsHash(0), r.ContainsLookup(Lookup{}))
+			for _, key := range keys {
+				for _, v := range []uint64{key, key ^ 1, key ^ (1 << 56)} {
+					if got, want := r.ContainsLookup(NewLookup(v)), r.ContainsHash(v); got != want {
+						t.Fatalf("shard=%d seed=%d key=%x: got %t want %t", shard, seed, v, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func checkFingerprints(t *testing.T, positions [3]*byte, key uint64, contains func(uint64) bool) {
+	t.Helper()
+	for i, p := range positions {
+		require.NotNil(t, p)
+		require.NotSame(t, p, positions[(i+1)%3])
+		*p ^= 1
+		require.False(t, contains(key))
+		*p ^= 1
+		require.True(t, contains(key))
+	}
 }
 
 func TestWriterShardedSingleShard(t *testing.T) {
@@ -536,6 +578,9 @@ func TestHeaderRoundTrip(t *testing.T) {
 	require.NoError(err)
 
 	requireFilterEqual(t, original, r.inner)
+	checkFingerprints(t, r.Fingerprints(42), 42, r.ContainsHash)
+	r.ForceInMem()
+	require.Empty(r.Fingerprints(42))
 }
 
 func TestMultipleFilters(t *testing.T) {
