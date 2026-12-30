@@ -161,7 +161,7 @@ func TestCallBlockParallelMatchesSequential(t *testing.T) {
 
 	// Sequential path — uses the stateReader/ibs prepared above.
 	sequentialResults, _, err := api.doCallBlock(ctx, tx, stateReader, sc, cachedWriter, ibs, txs, msgs,
-		callParams, header, true /* advanceTxNum */, false /* noBaseFee */, nil, nil)
+		callParams, header, true /* advanceTxNum */, false /* noBaseFee */, nil, nil, 0)
 	require.NoError(t, err)
 	require.Len(t, sequentialResults, len(txs))
 
