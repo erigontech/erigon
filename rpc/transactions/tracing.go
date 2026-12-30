@@ -55,6 +55,7 @@ var ErrTraceTimeout = errors.New("execution timeout")
 // PausableTimeout is the timeout of one struct logger trace whose output may have to wait for other
 // traces: that wait must not use up the time of the trace. Only the goroutine that traces uses it.
 type PausableTimeout struct {
+	cancel  context.CancelCauseFunc
 	timer   *time.Timer
 	left    time.Duration
 	resumed time.Time
@@ -69,10 +70,10 @@ func WithPausableTimeout(ctx context.Context, t *PausableTimeout) context.Contex
 
 func (t *PausableTimeout) start(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancelCause(ctx)
-	t.left, t.resumed = timeout, time.Now()
-	t.timer = time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
+	t.cancel, t.left = cancel, timeout
+	t.Resume()
 	return ctx, func() {
-		t.timer.Stop()
+		t.Pause()
 		cancel(nil)
 	}
 }
@@ -86,9 +87,14 @@ func (t *PausableTimeout) Pause() bool {
 	return true
 }
 
+// Resume ends the trace at once when no time is left: a timer fires on another goroutine, maybe after the trace.
 func (t *PausableTimeout) Resume() {
+	if t.left <= 0 {
+		t.cancel(context.DeadlineExceeded)
+		return
+	}
 	t.resumed = time.Now()
-	t.timer.Reset(t.left)
+	t.timer = time.AfterFunc(t.left, func() { t.cancel(context.DeadlineExceeded) })
 }
 
 type BlockGetter interface {

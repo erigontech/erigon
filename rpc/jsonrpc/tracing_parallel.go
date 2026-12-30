@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"sync"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
@@ -35,7 +36,7 @@ import (
 )
 
 // traceBlockParallel traces every transaction of block on the history state before it, so
-// the transactions do not wait for each other. The objects are written in block order.
+// no transaction needs the result of another. The objects are written in block order.
 func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalTx, block *types.Block, baseTxNum uint64, config *tracersConfig.TraceConfig,
 	chainConfig *chain.Config, rules *chain.Rules, signer *types.Signer, stream *jsonstream.Stream, workers int,
 ) error {
@@ -72,9 +73,12 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 				}
 			}()
 			usages[txnIndex], err = api.writeTxnTrace(transactions.WithPausableTimeout(ctx, &txnOut.timeout), s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
-			// A timed-out transaction ends the block trace. Once the replay is cancelled, the object would only
-			// say so, so it is not written.
-			if errors.Is(err, transactions.ErrTraceTimeout) || ctx.Err() != nil {
+			// A timed-out transaction ends the block trace. Its object, like that of a cancelled one, would only
+			// say so: the part still in s is written only when the client already has the start of the object.
+			if errors.Is(err, transactions.ErrTraceTimeout) {
+				return err
+			}
+			if err := ctx.Err(); err != nil {
 				return err
 			}
 			if err := ts.StateReadError(); err != nil {
@@ -87,16 +91,18 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 		cancel()
 		return err
 	}
-	defer func() {
+	// A worker can wait for a free chunk until the writer is gone, so that comes before the wait for the workers.
+	stop := sync.OnceValue(func() error {
 		cancel()
 		close(out.writerGone)
-		_ = replay.Wait()
-	}()
+		return replay.Wait()
+	})
+	defer func() { _ = stop() }()
 
 	stream.WriteArrayStart()
 	for i := range txns {
 		if !out.writeTxn(replay.ctx, i, stream) {
-			if err := replay.Wait(); err != nil {
+			if err := stop(); err != nil {
 				return err
 			}
 			return ctx.Err()
@@ -107,6 +113,9 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 		}
 	}
 	if err := replay.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	var gasUsed protocol.GasUsed

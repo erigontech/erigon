@@ -73,6 +73,7 @@ import (
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/tracing/tracers"
 	tracersConfig "github.com/erigontech/erigon/execution/tracing/tracers/config"
+	"github.com/erigontech/erigon/execution/tracing/tracers/logger"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -3434,10 +3435,18 @@ var (
 	opcodeCounts          []*opcodeCount
 )
 
-type opcodeHookKey struct{}
+type (
+	opcodeHookKey struct{}
+	resultHookKey struct{}
+)
 
 func onHundredthOpcode(ctx context.Context, run func()) context.Context {
 	return context.WithValue(ctx, opcodeHookKey{}, run)
+}
+
+// withTraceResult makes the opcodeCounter tracer answer what result returns.
+func withTraceResult(ctx context.Context, result func() json.RawMessage) context.Context {
+	return context.WithValue(ctx, resultHookKey{}, result)
 }
 
 // useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
@@ -3453,6 +3462,7 @@ func useOpcodeCounter() {
 			opcodeCounts = append(opcodeCounts, c)
 			opcodeCountsMu.Unlock()
 			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
+			result, _ := ctx.Ctx.Value(resultHookKey{}).(func() json.RawMessage)
 			return &tracers.Tracer{
 				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
 					if c.ops.Add(1) == 100 && onOpcode != nil {
@@ -3462,6 +3472,9 @@ func useOpcodeCounter() {
 				GetResult: func() (json.RawMessage, error) {
 					if reason := c.stopReason.Load(); reason != nil {
 						return nil, *reason // as the built-in tracers answer once stopped
+					}
+					if result != nil {
+						return result(), nil
 					}
 					return json.RawMessage(`{}`), nil
 				},
@@ -3574,13 +3587,13 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 				}
 				require.EqualError(t, err, "execution timeout")
 			})
-			if tc.cpus == 16 { // the struct logger never takes the parallel path
-				return
-			}
 			t.Run("structLogger", func(t *testing.T) {
+				// The memory makes the trace too large for the free chunks, so the slow writer holds back the parallel path too.
+				withMaxWaitingTraceChunks(t, 1)
+				config := &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{EnableMemory: true}}
 				synctest.Test(t, func(t *testing.T) {
 					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
-					require.EqualError(t, tc.trace(t.Context(), nil, stream), "execution timeout")
+					require.EqualError(t, tc.trace(t.Context(), config, stream), "execution timeout")
 				})
 			})
 		})

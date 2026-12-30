@@ -85,13 +85,16 @@ func (s *Stream) Reset(out io.Writer) {
 // status either way, since flushIfFull drains the buffer the moment this returns.
 func (s *Stream) WriteRawBytes(content []byte) {
 	s.beforeValue()
+	s.appendRaw(content)
+	s.afterValue()
+}
+
+func (s *Stream) appendRaw(content []byte) {
 	if s.out != nil && len(content) >= FlushThreshold {
 		s.writeThrough(content)
-		s.afterValue()
 		return
 	}
 	s.stream.SetBuffer(append(s.stream.Buffer(), content...))
-	s.afterValue()
 }
 
 // WriteRawParts writes one already encoded value that comes in parts, and stops asking for parts
@@ -99,12 +102,8 @@ func (s *Stream) WriteRawBytes(content []byte) {
 func (s *Stream) WriteRawParts(parts iter.Seq[[]byte]) {
 	s.beforeValue()
 	for part := range parts {
-		if s.out != nil && len(part) >= FlushThreshold {
-			s.writeThrough(part)
-		} else {
-			s.stream.SetBuffer(append(s.stream.Buffer(), part...))
-			flushIfFull(s.stream)
-		}
+		s.appendRaw(part)
+		flushIfFull(s.stream)
 		if s.stream.Error != nil {
 			break
 		}
