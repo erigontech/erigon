@@ -289,13 +289,13 @@ func TestBlobSnapshotsRepairRefusesLockedDatadirWithoutChanges(t *testing.T) {
 
 func TestBlobSnapshotsRepairRefusesStandaloneCaplin(t *testing.T) {
 	f := newRepairFixture(t, fillTestSlot, fillTestSlot)
-	require.NoError(t, dir.RemoveFile(filepath.Join(f.dirs.DataDir, "LOCK")))
+	require.NoError(t, os.Rename(filepath.Join(f.dirs.DataDir, "LOCK"), filepath.Join(f.dirs.DataDir, "LOCK.caplin")))
 	url, _ := f.endpoint(false)
+	before := repairTree(t, f.dirs.DataDir)
 	unlock, err := f.dirs.TryCaplinFlock()
 	require.NoError(t, err)
-	defer unlock()
-	before := repairTree(t, f.dirs.DataDir)
 	err = f.run(t, f.from, f.to+2*repairSpan, url)
+	unlock()
 	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
 	require.ErrorContains(t, err, "stop Caplin")
 	require.NotContains(t, err.Error(), "stop the node")
