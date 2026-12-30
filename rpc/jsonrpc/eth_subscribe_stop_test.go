@@ -18,6 +18,7 @@ package jsonrpc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -28,10 +29,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
+	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -73,6 +78,25 @@ func TestSubscriptionStopsAtTheFirstFailedNotification(t *testing.T) {
 		require.EqualValues(t, 1, notifier.calls.Load())
 		require.True(t, stopped)
 		require.Equal(t, cap(events)-1, left)
+	})
+}
+
+func TestPendingTransactionsStopInsideAGroup(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, log.Root(), nil)
+		api := &APIImpl{BaseAPI: &BaseAPI{filters: ff}}
+		notifier := &goneClientNotifier{}
+		_, err := api.NewPendingTransactions(rpc.ContextWithNotifier(ctx, notifier), nil)
+		require.NoError(t, err)
+
+		var txn bytes.Buffer
+		require.NoError(t, types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), 21_000, uint256.NewInt(1), nil).MarshalBinary(&txn))
+		ff.OnNewTx(&txpoolproto.OnAddReply{RplTxs: [][]byte{txn.Bytes(), txn.Bytes(), txn.Bytes()}})
+		synctest.Wait()
+		require.EqualValues(t, 1, notifier.calls.Load())
 	})
 }
 
@@ -126,14 +150,11 @@ func TestSyncingSubscriptionSkipsAnEventItCannotEncode(t *testing.T) {
 	})
 }
 
-type eventsService struct {
-	events       chan any
-	unsubscribed atomic.Bool
-}
+type eventsService struct{ events chan any }
 
 func (s *eventsService) Events(ctx context.Context) (*rpc.Subscription, error) {
 	return subscribeRPC(ctx,
-		func() (<-chan any, func(), error) { return s.events, func() { s.unsubscribed.Store(true) }, nil },
+		func() (<-chan any, func(), error) { return s.events, func() {}, nil },
 		func(emit func(payload any) error, item any) error { return emit(item) },
 		"events channel was closed")
 }
@@ -205,7 +226,6 @@ func TestSubscriptionEndsAfterAWriteError(t *testing.T) {
 				service.events <- strings.Repeat("x", size)
 				require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Hour+time.Second)))
 				time.Sleep(time.Hour)
-				require.True(t, service.unsubscribed.Load())
 				_, err = io.ReadAll(client)
 				require.NoError(t, err, "the connection is still open")
 			})

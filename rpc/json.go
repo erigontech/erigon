@@ -306,9 +306,21 @@ func (b rawBatch) writeTo(s *jsonstream.Stream) {
 func NewCodec(conn Conn) ServerCodec {
 	dec := json.NewDecoder(conn)
 	dec.UseNumber()
-	c := newFuncCodec(conn, newJSONEncoder(conn), dec.Decode, nil)
+	c := newFuncCodec(conn, newJSONEncoder(closingConn{conn}), dec.Decode, nil)
 	c.held, _ = conn.(*heldConn)
 	return c
+}
+
+// closingConn closes the connection when a write fails: the client can have received a part of a
+// message, and would otherwise wait for messages that were never sent.
+type closingConn struct{ Conn }
+
+func (c closingConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		_ = c.Conn.Close()
+	}
+	return n, err
 }
 
 // newJSONEncoder returns the writer side every JSON transport shares.
@@ -419,6 +431,7 @@ func (c *jsonCodec) WriteJSON(ctx context.Context, v any) error {
 		deadline = time.Now().Add(c.writeTimeout)
 	}
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
+		_ = c.conn.Close()
 		return err
 	}
 	return c.encode(v)
@@ -436,7 +449,9 @@ func (c *jsonCodec) coalesce(send func()) (err error) {
 		// would re-arm the deadline mid-flush.
 		c.encMu.Lock()
 		defer c.encMu.Unlock()
-		err = c.held.release(time.Now().Add(c.writeTimeout))
+		if err = c.held.release(time.Now().Add(c.writeTimeout)); err != nil {
+			_ = c.held.Conn.Close()
+		}
 	}()
 	send()
 	return nil

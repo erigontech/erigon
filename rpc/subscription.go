@@ -96,12 +96,13 @@ func ContextWithNotifier(ctx context.Context, n Notifier) context.Context {
 type Notifier interface {
 	CreateSubscription() *Subscription
 	// Notify may block until the callback that creates the subscription has returned and its request
-	// has been answered, so that callback must not call it.
+	// is done, so that callback must not call it.
 	Notify(id ID, data any) error
 	Closed() <-chan any
 }
 
-// CoalesceNotifications runs send so the notifications it sends leave the socket together.
+// CoalesceNotifications runs send so the notifications it sends leave the socket together. When the
+// connection ends before the subscribe request is done, it returns an error without running send.
 func CoalesceNotifications(n Notifier, send func()) error {
 	if rn, ok := n.(*RemoteNotifier); ok {
 		// While the socket is held, a wait would hold back the other answers on it too.
@@ -187,8 +188,7 @@ func newRemoteNotifier(h *handler, namespace string) *RemoteNotifier {
 }
 
 // CreateSubscription returns a new subscription that is coupled to the
-// RPC connection. Notifications wait until the RPC server has sent the
-// subscription ID to the client.
+// RPC connection. Notifications wait until the subscribe request is done.
 func (n *RemoteNotifier) CreateSubscription() *Subscription {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -204,7 +204,7 @@ func (n *RemoteNotifier) CreateSubscription() *Subscription {
 }
 
 // Notify sends a notification to the client with the given data as payload.
-// It waits until the subscribe request has been answered, and fails when the connection ends first.
+// It waits until the subscribe request is done, and fails when the connection ends first.
 func (n *RemoteNotifier) Notify(id ID, data any) error {
 	n.mu.Lock()
 	sub := n.sub
@@ -282,6 +282,15 @@ func (n *RemoteNotifier) waitActivated() error {
 	case <-n.activated:
 		return nil
 	case <-n.h.rootCtx.Done():
+	}
+	if n.h.connCtx.Err() == nil {
+		return errDead
+	}
+	// The context of the connection ended, not the connection: the answer can still be sent.
+	select {
+	case <-n.activated:
+		return nil
+	case <-n.h.conn.closed():
 		return errDead
 	}
 }

@@ -163,10 +163,7 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 	return res.Logs, nil
 }
 
-// subscribeRPC runs the shared subscription skeleton: subscription creation and a
-// goroutine that pumps items from the source channel into notify until the channel
-// closes, a notification cannot be sent or the client goes away. Callers guard their own preconditions
-// before calling.
+// subscribeRPC creates a subscription and pumps the items of its source channel into notify.
 // subscribe runs synchronously, before the subscription exists, so an item produced
 // while the client is still receiving its subscription ID queues in the channel, and is
 // lost only when the channel is full; it returns the item channel plus an unsubscribe func.

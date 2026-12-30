@@ -66,6 +66,7 @@ type handler struct {
 	respWait       map[string]*requestOp          // active client requests
 	clientSubs     map[string]*ClientSubscription // active client subscriptions
 	callWG         sync.WaitGroup                 // pending call goroutines
+	connCtx        context.Context                // the caller's, can end before the connection
 	rootCtx        context.Context                // canceled by close()
 	cancelRoot     func()                         // cancel function for rootCtx
 	conn           jsonWriter                     // where responses will be sent
@@ -140,6 +141,7 @@ func newHandler(
 		reg:            reg,
 		idgen:          idgen,
 		conn:           conn,
+		connCtx:        connCtx,
 		rootCtx:        rootCtx,
 		cancelRoot:     cancelRoot,
 		allowSubscribe: true,
