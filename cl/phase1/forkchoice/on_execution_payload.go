@@ -2223,6 +2223,11 @@ func (f *ForkChoiceStore) emitExecutionPayloadIntegrationEvents(blockRoot common
 	if f.beaconCfg == nil {
 		return
 	}
+	// Selecting a head can take a state replay. Before the first head is published, an old block is catch-up, and the
+	// fork choice stage announces the head at its end.
+	if block.Block.Slot+f.beaconCfg.SlotsPerEpoch < f.Slot() && f.syncedDataManager.Syncing() {
+		return
+	}
 	f.mu.RLock()
 	headCached := f.headHash != (common.Hash{})
 	f.mu.RUnlock()

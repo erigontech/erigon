@@ -119,6 +119,9 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	// The anchor is the oldest block in the graph and all others descend from it, so they share every dependent block
+	// before it.
+	dependentSlot = max(dependentSlot, f.forkGraph.AnchorSlot())
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
