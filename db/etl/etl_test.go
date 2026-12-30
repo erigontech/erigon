@@ -1607,6 +1607,8 @@ func TestMergeLoadDuplicateKeys(t *testing.T) {
 	require.NoError(t, first.Collect([]byte{1}, []byte{'b'}))
 	require.NoError(t, first.Collect([]byte{3}, []byte{'c'}))
 	require.NoError(t, second.Collect([]byte{1}, []byte{'d'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'g'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'h'}))
 	require.NoError(t, second.Collect([]byte{2}, []byte{'e'}))
 	require.NoError(t, third.Collect([]byte{1}, []byte{'f'}))
 	var got []string
@@ -1614,5 +1616,5 @@ func TestMergeLoadDuplicateKeys(t *testing.T) {
 		got = append(got, fmt.Sprintf("%d:%s", k[0], v))
 		return nil
 	}, TransformArgs{}))
-	require.Equal(t, []string{"1:a", "1:b", "1:d", "1:f", "2:e", "3:c"}, got)
+	require.Equal(t, []string{"1:a", "1:b", "1:d", "1:g", "1:h", "1:f", "2:e", "3:c"}, got)
 }

@@ -366,6 +366,7 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 		}
 	}
 	heapInit(h)
+	var repeated bool
 
 	var prevK, prevV []byte
 
@@ -420,7 +421,11 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 			h.Pop()
 		}
 		if h.Len() > 1 {
+			if repeated && !h.Less(1, 0) && (h.Len() == 2 || !h.Less(2, 0)) {
+				continue
+			}
 			down(h, 0)
+			repeated = h.elems[0] == element
 		}
 	}
 
