@@ -2918,11 +2918,14 @@ func TestWebseedMetainfoKeepsPrivateIndexWrittenAfterRequest(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(src, privateIndexName), []byte("published index"), 0o600))
 			mi, _ := buildAndLoadTorrent(t, src, privateIndexName)
 			files := http.FileServer(http.Dir(src))
+			var writePrivate sync.Once
 			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/"+privateIndexName+".torrent" {
-					for _, p := range written {
-						assert.NoError(t, os.WriteFile(p, []byte("PRIVATE INDEX!!"), 0o600))
-					}
+					writePrivate.Do(func() {
+						for _, p := range written {
+							assert.NoError(t, os.WriteFile(p, []byte("PRIVATE INDEX!!"), 0o600))
+						}
+					})
 				}
 				files.ServeHTTP(w, r)
 			}))

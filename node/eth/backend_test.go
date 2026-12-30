@@ -153,6 +153,22 @@ func caplinPruneConfig(retention clparams.CaplinRetention) clparams.CaplinConfig
 	return clparams.CaplinConfig{PruneFlagsSet: true, Retention: retention}
 }
 
+func storeCaplinReduction(t *testing.T, stack *node.Node, next clparams.CaplinRetention) string {
+	t.Helper()
+	var logs strings.Builder
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	cfg := caplinPruneConfig(next)
+	store, err := caplin1.ResolveCaplinRetention(t.Context(), stack.Config().Dirs, "mainnet", &cfg, &clparams.MainnetBeaconConfig, false, logger)
+	require.NoError(t, err)
+	require.NotNil(t, store)
+	require.Empty(t, logs.String())
+	require.NoError(t, store())
+	require.True(t, cfg.RetentionStored)
+	requireCaplinRetention(t, stack.Config().Dirs.CaplinIndexing, &next, nil)
+	return logs.String()
+}
+
 func TestNewCaplinRetention(t *testing.T) {
 	minimal := clparams.CaplinRetention{}
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
@@ -252,6 +268,14 @@ func TestNewCaplinRetention(t *testing.T) {
 				require.Contains(t, output, "lvl=info")
 				require.Contains(t, output, tc.stored.Flags())
 			case tc.stored != nil && !tc.refused && *tc.stored != tc.want:
+				require.Empty(t, output)
+				requireCaplinRetention(t, dirs.CaplinIndexing, tc.stored, nil)
+				cfg.CaplinConfig = caplinPruneConfig(*tc.stored)
+				_, err = newWithCaplinLogs(t, stack, &cfg)
+				require.ErrorContains(t, err, "clean tmp dir")
+				require.Equal(t, *tc.stored, cfg.CaplinConfig.Retention)
+				requireCaplinRetention(t, dirs.CaplinIndexing, tc.stored, nil)
+				output = storeCaplinReduction(t, stack, tc.want)
 				require.Equal(t, 1, strings.Count(output, "\n"))
 				require.Contains(t, output, "lvl=warn")
 				require.Contains(t, output, `old="`+archiveFlag+`"`)
@@ -261,6 +285,49 @@ func TestNewCaplinRetention(t *testing.T) {
 			}
 
 			requireCaplinRetention(t, dirs.CaplinIndexing, &tc.want, nil)
+		})
+	}
+}
+
+func TestCaplinWarnsWhenBlobArchiveLacksOlderColumns(t *testing.T) {
+	archive := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	for _, slots := range []uint64{131_072, 200_000} {
+		stack := newStackWithTmpFile(t)
+		runCaplinWithRetention(t, stack, caplinPruneConfig(archive))
+		distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: slots}}
+		logs := storeCaplinReduction(t, stack, distance)
+		require.Equal(t, 1, strings.Count(logs, "\n"))
+		require.Contains(t, logs, "Reduced Caplin retention")
+		if slots == 131_072 {
+			require.NotContains(t, logs, "data columns")
+		} else {
+			require.Contains(t, logs, "data columns older than the 131072-slot serving window are not on disk")
+			require.Contains(t, logs, "this range fills as the head advances")
+		}
+	}
+}
+
+func TestCaplinStoredRetentionWarnsWhenBlobPruningResumes(t *testing.T) {
+	for _, tc := range []struct {
+		stored clparams.CaplinRetention
+		want   string
+	}{
+		{
+			stored: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}},
+			want:   "Caplin deletes blobs older than both the start slot and the serving window",
+		},
+		{
+			stored: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}},
+			want:   "Caplin deletes expired blob folders except those kept as history",
+		},
+	} {
+		t.Run(tc.stored.Flags(), func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			runCaplinWithRetention(t, stack, caplinPruneConfig(tc.stored))
+			cfg, _ := caplinConfigFromFlags(t, stack, "--caplin.blobs-no-pruning")
+			logs := runCaplinWithRetention(t, stack, cfg.CaplinConfig)
+			require.Contains(t, logs, "Remove the deprecated Caplin flags")
+			require.Contains(t, logs, tc.want)
 		})
 	}
 }
@@ -670,6 +737,9 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		require.NotContains(t, logs, "Reduced Caplin retention")
 		requireCaplinRetention(t, indexPath, nil, &first.Retention)
 		logs = runCaplinWithRetention(t, stack, caplinPruneConfig(next.Retention))
+		require.NotContains(t, logs, "Reduced Caplin retention")
+		requireCaplinRetention(t, indexPath, nil, &first.Retention)
+		logs = storeCaplinReduction(t, stack, next.Retention)
 		require.Contains(t, logs, "Reduced Caplin retention")
 		requireCaplinRetention(t, indexPath, &next.Retention, nil)
 	})
