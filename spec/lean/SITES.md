@@ -611,6 +611,18 @@ Sites:
 - `node/components/storage/snapshot/metadata.go` `PopulateFromName`
 - `node/components/storage/snapshot/metadata.go` `isStateTreeName`
 
+## 1 rules across 3 sites
+
+Rules:
+
+- [ ] `Ownership.builder_may_not_establish_published`
+
+Sites:
+
+- `db/snapshotsync/freezeblocks/block_snapshots.go` `dumpRange`
+- `db/state/aggregator.go` `Aggregator.mergeOwnedByDownloader`
+- `db/state/aggregator.go` `Aggregator.ownedByDownloader`
+
 ## 4 rules across 3 sites
 
 Rules:
@@ -937,17 +949,6 @@ Sites:
 
 - `db/snapshotsync/snapshots.go` `MoveSupersededToMerged`
 - `db/snapshotsync/snapshots.go` `moveToMerged`
-
-## 1 rules across 2 sites
-
-Rules:
-
-- [ ] `Ownership.builder_may_not_establish_published`
-
-Sites:
-
-- `db/snapshotsync/freezeblocks/block_snapshots.go` `dumpRange`
-- `db/state/aggregator.go` `Aggregator.ownedByDownloader`
 
 ## 11 rules across 2 sites
 

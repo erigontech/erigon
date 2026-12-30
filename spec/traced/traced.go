@@ -1934,6 +1934,23 @@ var StateAggregatorLoadReadFrontiers = Translation{
 	},
 }
 
+// StateAggregatorMergeOwnedByDownloader is the recorded translation of one
+// rule into db/state/aggregator.go, Aggregator.mergeOwnedByDownloader.
+//
+// Rules carried:
+//   - Ownership.builder_may_not_establish_published, in spec/lean/Archival/Ownership.lean
+//
+// Code hash 679dadb8c72a4277; a test runs it.
+var StateAggregatorMergeOwnedByDownloader = Translation{
+	File:     "db/state/aggregator.go",
+	Decl:     "Aggregator.mergeOwnedByDownloader",
+	Hash:     "679dadb8c72a4277",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_builder_may_not_establish_published,
+	},
+}
+
 // StateAggregatorOwnedByDownloader is the recorded translation of one rule
 // into db/state/aggregator.go, Aggregator.ownedByDownloader.
 //

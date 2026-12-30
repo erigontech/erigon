@@ -1494,6 +1494,39 @@ func (a *Aggregator) ownedByDownloader(step kv.Step) (string, bool) {
 	return "", false
 }
 
+// mergeOwnedByDownloader names the first merged output of these ranges the
+// downloader owns. A merge produces a range like any other production, so one
+// the swarm already serves merged is a range to obtain rather than to spend a
+// merge on; running it anyway puts this node's bytes under a name whose agreed
+// bytes are the served ones.
+func (a *Aggregator) mergeOwnedByDownloader(r *Ranges) (string, bool) {
+	fn := a.downloadable.Load()
+	if fn == nil || r == nil {
+		return "", false
+	}
+	stepSize := a.StepSize()
+	if stepSize == 0 {
+		return "", false
+	}
+	for i := range r.domain {
+		dr := &r.domain[i]
+		if !dr.values.needMerge {
+			continue
+		}
+		d := a.d[dr.name]
+		if d == nil || !d.Enabled {
+			continue
+		}
+		from, to := dr.values.FromTo()
+		merged := d.kvNewFilePath(kv.Step(from/stepSize), kv.Step(to/stepSize))
+		name := filepath.ToSlash(relPath(merged, a.dirs.Snap))
+		if (*fn)(name) {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, collateToTxNum uint64, filesDone <-chan struct{}) error {
 	// Pin worker counts while collation and building read compressor settings.
 	a.LockWorkersEditing()
@@ -1685,6 +1718,10 @@ func (a *Aggregator) mergeLoopStep(ctx context.Context, toTxNum uint64) (somethi
 	r := aggTx.findMergeRange(toTxNum, a.StepSize(), a.StepsInFrozenFile())
 	if !r.any() {
 		a.cleanAfterMerge(nil)
+		return false, nil
+	}
+	if name, owned := a.mergeOwnedByDownloader(r); owned {
+		a.logger.Debug("[snapshots] deferring a merge the downloader owns", "published", name)
 		return false, nil
 	}
 

@@ -929,6 +929,15 @@
   },
   {
     "file": "db/state/aggregator.go",
+    "decl": "Aggregator.mergeOwnedByDownloader",
+    "rules": [
+      "Ownership.builder_may_not_establish_published"
+    ],
+    "hash": "679dadb8c72a4277",
+    "evidence": "exercised"
+  },
+  {
+    "file": "db/state/aggregator.go",
     "decl": "Aggregator.ownedByDownloader",
     "rules": [
       "Ownership.builder_may_not_establish_published"

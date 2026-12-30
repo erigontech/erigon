@@ -136,6 +136,9 @@ var _ = (*Aggregator).dirtyFilesEndTxNumMinimax
 var _ = (*Aggregator).loadReadFrontiers
 
 // Ownership.builder_may_not_establish_published
+var _ = (*Aggregator).mergeOwnedByDownloader
+
+// Ownership.builder_may_not_establish_published
 var _ = (*Aggregator).ownedByDownloader
 
 // Availability.a_gap_above_the_frontier_still_holes, Availability.a_gap_below_the_frontier_does_not_stop_the_reader, Availability.a_gap_spanning_the_frontier_is_a_hole, Availability.a_level_answers_below_the_span_it_cannot_show, Availability.a_listing_entirely_below_the_frontier_reaches_it, Availability.a_listing_that_never_reached_the_frontier_is_behind, Availability.coverageFrom, Availability.remnants, Availability.the_cause_is_the_level_that_lowers_the_starting_cap, Coordinates.an_incomplete_span_lowers_the_frontier_to_its_start
