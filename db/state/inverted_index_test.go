@@ -2122,6 +2122,23 @@ func TestInvertedIndexOverlayMiddle(t *testing.T) {
 	appended, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{70001}))
 	require.NoError(t, err)
 	require.Equal(t, appendIIChunk(nil, []uint64{70001}), appended)
+
+	for _, batch := range [][]uint64{{3, 9}, {5}} {
+		for _, n := range batch {
+			require.NoError(t, writer.add([]byte{}, binary.BigEndian.AppendUint64(nil, n)))
+		}
+		require.NoError(t, writer.flush())
+	}
+	v, err := cursor.SeekBothRange([]byte{}, nil)
+	require.NoError(t, err)
+	var got []uint64
+	for v != nil {
+		got, err = decodeIIChunk(got, v)
+		require.NoError(t, err)
+		_, v, err = cursor.NextDup()
+		require.NoError(t, err)
+	}
+	require.Equal(t, []uint64{3, 5, 9}, got)
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {

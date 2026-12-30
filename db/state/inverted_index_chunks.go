@@ -146,33 +146,34 @@ func (w *iiChunkWriter) flush() error {
 func (w *iiChunkWriter) put(key []byte, txNums []uint64) error {
 	var seek [8]byte
 	binary.BigEndian.PutUint64(seek[:], txNums[0])
-	_, first, err := w.c.SeekExact(key)
-	if err != nil {
-		return err
-	}
-	if first == nil {
-		return w.putChunks(key, txNums)
-	}
-	if bytes.Compare(first, seek[:]) >= 0 {
-		return w.mergeFrom(key, seek[:], first, txNums)
-	}
 	var last []byte
 	if c, ok := w.c.(*mdbx.MdbxDupSortCursor); ok {
+		_, first, err := c.SeekExact(key)
+		if err != nil {
+			return err
+		}
+		if first == nil {
+			return w.putChunks(key, txNums)
+		}
+		if bytes.Compare(first, seek[:]) >= 0 {
+			return w.mergeFrom(key, seek[:], first, txNums)
+		}
 		last, err = c.LastDup()
 		if err != nil {
 			return err
 		}
 	}
 	if last == nil || bytes.Compare(last, seek[:]) >= 0 {
-		v, seekErr := w.c.SeekBothRange(key, seek[:])
-		if seekErr != nil {
-			return seekErr
+		v, err := w.c.SeekBothRange(key, seek[:])
+		if err != nil {
+			return err
 		}
 		if v == nil {
 			return w.putChunks(key, txNums)
 		}
 		return w.mergeFrom(key, seek[:], v, txNums)
 	}
+	var err error
 	if w.old, err = decodeIIChunk(w.old[:0], last); err != nil {
 		return err
 	}
