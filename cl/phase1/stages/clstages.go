@@ -98,6 +98,7 @@ type Cfg struct {
 	forkChoiceRetryAt            time.Time
 	forkChoiceRerunAt            time.Time
 	committedRoot                common.Hash
+	announcedHead                common.Hash // a head whose event went out early and that no pass has committed yet
 	committedExecutionHead       common.Hash
 	forkChoiceWaitingForIndices  bool
 	forkChoiceSuperseded         bool

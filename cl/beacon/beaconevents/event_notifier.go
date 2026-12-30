@@ -13,6 +13,31 @@ const dataColumnStoredBufferSize = 256
 // A full buffer drops the notification, which only skips that block's retry.
 const envelopeArrivedBufferSize = 64
 
+// broadcast wakes every current waiter at once. Capture the channel before reading the awaited condition, so a signal
+// between checking and waiting cannot be missed.
+type broadcast struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (b *broadcast) wait() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	return b.ch
+}
+
+func (b *broadcast) signal() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = nil
+	}
+}
+
 type EventEmitter struct {
 	stateFeed                    *stateFeed     // block state feed
 	operationFeed                *operationFeed // block operation feed
@@ -23,8 +48,8 @@ type EventEmitter struct {
 	hasHeadEvent                 bool
 	hasHeadV2Event               bool
 	payloadAttributesSubscribers atomic.Int64
-	blockIndicesMu               sync.Mutex
-	blockIndicesChanged          chan struct{}
+	blockIndices                 broadcast
+	blockAccepted                broadcast
 	dataColumnStored             chan common.Hash
 	envelopeRetryWake            chan struct{}
 	envelopeArrived              chan common.Hash
@@ -37,12 +62,7 @@ func (e *EventEmitter) BlockIndicesChanged() <-chan struct{} {
 	if e == nil {
 		return nil
 	}
-	e.blockIndicesMu.Lock()
-	defer e.blockIndicesMu.Unlock()
-	if e.blockIndicesChanged == nil {
-		e.blockIndicesChanged = make(chan struct{})
-	}
-	return e.blockIndicesChanged
+	return e.blockIndices.wait()
 }
 
 // NotifyBlockIndicesChanged must be called after the index transaction commits.
@@ -50,12 +70,22 @@ func (e *EventEmitter) NotifyBlockIndicesChanged() {
 	if e == nil {
 		return
 	}
-	e.blockIndicesMu.Lock()
-	defer e.blockIndicesMu.Unlock()
-	if e.blockIndicesChanged != nil {
-		close(e.blockIndicesChanged)
-		e.blockIndicesChanged = nil
+	e.blockIndices.signal()
+}
+
+// BlockAccepted returns a channel that closes when fork choice accepts a block, which may not be written yet.
+func (e *EventEmitter) BlockAccepted() <-chan struct{} {
+	if e == nil {
+		return nil
 	}
+	return e.blockAccepted.wait()
+}
+
+func (e *EventEmitter) NotifyBlockAccepted() {
+	if e == nil {
+		return
+	}
+	e.blockAccepted.signal()
 }
 
 func (e *EventEmitter) TrackPayloadAttributesSubscriber() func() {

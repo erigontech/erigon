@@ -244,6 +244,15 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 		reconnectionRoots = append(reconnectionRoots, canonicalEntry{currentSlot, currentRoot})
 	}
 
+	// A head announced early and never committed is the one subscribers hold, unless the new head descends from it.
+	// It may have no block indices, so it is read from fork choice.
+	if announced := cfg.announcedHead; announced != (common.Hash{}) &&
+		!slices.ContainsFunc(reconnectionRoots, func(e canonicalEntry) bool { return e.root == announced }) {
+		if header, ok := cfg.forkChoice.GetHeader(announced); ok {
+			oldHeadSlot, oldHeadRoot = max(oldHeadSlot, header.Slot), announced
+		}
+	}
+
 	// Truncate the canonical chain at the current slot
 	if err := beacon_indicies.TruncateCanonicalChain(tx, currentSlot); err != nil {
 		return 0, false, fmt.Errorf("failed to truncate canonical chain: %w", err)
@@ -266,12 +275,12 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 	reorged = oldHeadRoot != (common.Hash{}) && currentSlot < oldHeadSlot
 	if reorged {
 		log.Debug("cl reorg", "new_head_slot", headSlot, "fork_slot", currentSlot, "old_head", oldHeadRoot, "new_canonical", headRoot)
-		oldStateRoot, err := beacon_indicies.ReadStateRootByBlockRoot(tx, oldHeadRoot)
+		oldStateRoot, err := blockStateRoot(tx, cfg, oldHeadRoot)
 		if err != nil {
 			log.Warn("failed to read state root by block root", "err", err, "block_root", oldHeadRoot)
 			return currentSlot, true, nil
 		}
-		newStateRoot, err := beacon_indicies.ReadStateRootByBlockRoot(tx, headRoot)
+		newStateRoot, err := blockStateRoot(tx, cfg, headRoot)
 		if err != nil {
 			log.Warn("failed to read state root by block root", "err", err, "block_root", headRoot)
 			return currentSlot, true, nil
@@ -298,6 +307,17 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 	}
 
 	return currentSlot, reorged, nil
+}
+
+// blockStateRoot also serves a block that fork choice has without indices, such as the trusted anchor or a new head.
+func blockStateRoot(tx kv.Tx, cfg *Cfg, root common.Hash) (common.Hash, error) {
+	stateRoot, err := beacon_indicies.ReadStateRootByBlockRoot(tx, root)
+	if err == nil && stateRoot == (common.Hash{}) {
+		if header, ok := cfg.forkChoice.GetHeader(root); ok {
+			return header.Root, nil
+		}
+	}
+	return stateRoot, err
 }
 
 func currentHeadSnapshot(store forkchoice.ForkChoiceStorageReader, isGloas bool) func() (common.Hash, uint64, string, bool, error) {
@@ -716,6 +736,15 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		return fmt.Errorf("failed to compute and notify services of new fork choice: %w", err)
 	}
 
+	// A head that only extends the committed chain needs no chain_reorg first, so its event need not wait for the database.
+	// Its block event must be out, and it must not replace another head that was announced this way.
+	if header, ok := cfg.forkChoice.GetHeader(headRoot); ok && cfg.committedRoot != (common.Hash{}) && header.ParentRoot == cfg.committedRoot &&
+		headRoot == cfg.emitter.State().LastSentBlock() && (cfg.announcedHead == (common.Hash{}) || cfg.announcedHead == headRoot) {
+		if emitHeadEventBeforeStateCopy(cfg.beaconCfg, cfg.forkChoice, cfg.emitter, headSlot, headRoot) {
+			cfg.announcedHead = headRoot
+		}
+	}
+
 	cfg.forkChoiceIndicesChanged = cfg.emitter.BlockIndicesChanged()
 	tx, err := cfg.indiciesDB.BeginRw(ctx)
 	if err != nil {
@@ -727,6 +756,8 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		if errors.Is(err, errBlockIndicesPending) {
 			cfg.forkChoiceWaitingForIndices = true
 			logger.Debug("[Caplin] waiting to publish fork choice", "err", err)
+			// The block write this pass waits for needs the write transaction.
+			tx.Rollback()
 			if err := waitNotified(); err != nil {
 				return fmt.Errorf("failed to compute and notify services of new fork choice: %w", err)
 			}
@@ -734,6 +765,7 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		}
 		return fmt.Errorf("failed to update canonical chain in the database: %w", err)
 	}
+	cfg.announcedHead = headRoot // its events go out even if this pass does not commit
 
 	// Any reorg event, and possibly the head event, are already out, so a superseded pass still commits and the next pass moves past it.
 	if err := postForkchoiceOperations(tx, logger, cfg, headSlot, headRoot); err != nil {
@@ -754,6 +786,7 @@ func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args 
 		return err
 	}
 	cfg.committedRoot = headRoot
+	cfg.announcedHead = common.Hash{}
 	cfg.committedExecutionHead = cfg.sleepForSlotLastWake.executionHead
 	// The das worker walks the canonical chain, so it must be asked after the commit.
 	if reorged {

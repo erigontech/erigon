@@ -228,7 +228,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.blockSlotByRoot(tx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +324,7 @@ func (a *ApiHandler) GetEth1V1BuilderStatesExpectedWithdrawals(w http.ResponseWr
 		return response, nil
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.blockSlotByRoot(tx, root)
 	if err != nil {
 		return nil, err
 	}

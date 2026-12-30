@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -43,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -233,6 +236,64 @@ func TestImportedBlockNotInBlockStore(t *testing.T) {
 				require.Contains(t, got.Body.String(), `"finalized":false`)
 			})
 		}
+	}
+}
+
+func TestBlockEndpointsServeAnImportedBlockBeforeItIsWritten(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	handler.beaconChainCfg.FuluForkEpoch = 1
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	require.Equal(t, clparams.FuluVersion, handler.ethClock.StateVersionByEpoch(block.Block.Slot/handler.beaconChainCfg.SlotsPerEpoch))
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {Attestations: 7}}
+	require.NoError(t, handler.blobStoage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{{
+		Blob:                     cltypes.Blob{1},
+		SignedBlockHeader:        block.SignedBeaconBlockHeader(),
+		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+	}}))
+	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), handler.beaconChainCfg, beaconevents.NewEventEmitter())
+	require.NoError(t, columns.WriteColumnSidecars(t.Context(), root, 0, makeTestDataColumnSidecar(block.Block.Slot, 0)))
+	handler.columnStorage = columns
+
+	endpoints := []string{
+		"/eth/v1/beacon/rewards/blocks/",
+		"/eth/v1/beacon/blob_sidecars/",
+		"/eth/v1/debug/beacon/data_column_sidecars/",
+	}
+	ids := []string{common.Hash(root).Hex(), "head"}
+	read := func() map[string]string {
+		bodies := map[string]string{}
+		for _, endpoint := range endpoints {
+			for _, id := range ids {
+				got := get(t, handler, endpoint+id)
+				require.Equal(t, http.StatusOK, got.Code, "%s%s: %s", endpoint, id, got.Body.String())
+				bodies[endpoint+id] = got.Body.String()
+			}
+		}
+		return bodies
+	}
+
+	before := read()
+	for _, id := range ids {
+		_, indices := decodeDataColumnSidecars(t, get(t, handler, "/eth/v1/debug/beacon/data_column_sidecars/"+id), clparams.FuluVersion)
+		require.Equal(t, []uint64{0}, indices)
+	}
+	for _, endpoint := range endpoints {
+		got := get(t, handler, endpoint+common.Hash{0x42}.Hex())
+		require.Equal(t, http.StatusNotFound, got.Code, "%s: %s", endpoint, got.Body.String())
+	}
+
+	handler.blockReader.(*tests.MockBlockReader).U[block.Block.Slot] = block
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	for path, body := range read() {
+		require.JSONEq(t, body, before[path], path)
 	}
 }
 
@@ -521,4 +582,84 @@ func TestExpectedWithdrawalsNextBlockWithoutExecutionBody(t *testing.T) {
 	forkchoiceStore.Blocks[root] = blocks[1]
 	recorder = get()
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+type importOnHeaderReadBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	importBlock func()
+}
+
+func (r *importOnHeaderReadBlockReader) ReadHeaderByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlockHeader, error) {
+	r.importBlock()
+	return nil, nil
+}
+
+func TestBlockRewardsReadsTheOptimisticStatusAfterTheBlockLookup(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	header := block.SignedBeaconBlockHeader().Header
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {}}
+	// Fork choice reports a root it does not know as not optimistic.
+	fcu.IsRootOptimisticFn = func(r common.Hash) bool { return fcu.Headers[r] != nil }
+	handler.blockReader = &importOnHeaderReadBlockReader{
+		BeaconSnapshotReader: handler.blockReader,
+		importBlock:          func() { fcu.Blocks[root], fcu.Headers[root] = block, header },
+	}
+
+	got := get(t, handler, "/eth/v1/beacon/rewards/blocks/"+common.Hash(root).Hex())
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Contains(t, got.Body.String(), `"execution_optimistic":true`)
+}
+
+func TestBlockRewardsOfAFinalizedBlockThatWasNeverWrittenIsNotFound(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {}}
+	fcu.FinalizedSlotVal = block.Block.Slot
+
+	got := get(t, handler, "/eth/v1/beacon/rewards/blocks/"+common.Hash(root).Hex())
+	require.Equal(t, http.StatusNotFound, got.Code, got.Body.String())
+}
+
+func TestStateByRootOfAHeadThatIsNotWrittenYet(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.Block.StateRoot = common.Hash{0x5b}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.StateAtBlockRootVal[root] = postState
+
+	read := func(stateRoot common.Hash) (answers []string) {
+		for _, endpoint := range []string{"root", "fork", "validators", "validators/0", "validator_balances"} {
+			got := get(t, handler, "/eth/v1/beacon/states/"+stateRoot.Hex()+"/"+endpoint)
+			answers = append(answers, fmt.Sprintf("%d %s", got.Code, got.Body.String()))
+		}
+		return answers
+	}
+
+	before := read(block.Block.StateRoot)
+	unknown := read(common.Hash{0x42})
+	for _, answer := range unknown {
+		require.True(t, strings.HasPrefix(answer, "404 "), answer)
+	}
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	after := read(block.Block.StateRoot)
+	for _, answer := range after {
+		require.True(t, strings.HasPrefix(answer, "200 "), answer)
+	}
+	require.Equal(t, after, before)
+	require.Equal(t, unknown, read(common.Hash{0x42}))
 }

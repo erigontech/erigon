@@ -350,8 +350,9 @@ func listenToIncomingBlocksUntilANewBlockIsReceived(importCtx, fetchCtx context.
 	seenBlockRoots := make(map[common.Hash]struct{})
 	// Why a block was not imported, so its children report the cause instead of a missing parent.
 	rejected := make(map[common.Hash]error)
-	// An index commit wakes the loop, which returns once the highest seen block is indexed.
+	// An accepted block ends the wait once it reaches the target; an index commit does once that block is indexed.
 	indicesChanged := cfg.emitter.BlockIndicesChanged()
+	blockAccepted := cfg.emitter.BlockAccepted()
 	if highestSeenBlockIndexed(importCtx, cfg, args.targetSlot) {
 		return nil
 	}
@@ -368,6 +369,11 @@ MainLoop:
 			}
 		case <-presenceTicker.C:
 			// Check if the highest seen block is greater than or equal to the target slot
+			if cfg.forkChoice.HighestSeen() >= args.targetSlot {
+				break MainLoop
+			}
+		case <-blockAccepted:
+			blockAccepted = cfg.emitter.BlockAccepted()
 			if cfg.forkChoice.HighestSeen() >= args.targetSlot {
 				break MainLoop
 			}

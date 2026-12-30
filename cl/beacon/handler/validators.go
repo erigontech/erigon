@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
@@ -329,7 +328,7 @@ func (a *ApiHandler) writeValidatorsResponse(
 		return
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.blockSlotByRoot(tx, blockRoot)
 	if err != nil {
 		beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 		return
@@ -489,7 +488,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesValidator(w http.ResponseWriter, r *htt
 		return responseValidator(validatorIndex, state.Epoch(st), st.Balances(), st.Validators(), empty.slot <= a.forkchoiceStore.FinalizedSlot(), a.forkchoiceStore.IsRootOptimistic(empty.parentRoot))
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.blockSlotByRoot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -598,7 +597,7 @@ func (a *ApiHandler) getValidatorBalances(ctx context.Context, blockId *beaconht
 		return responseValidatorsBalances(filterIndicies, st.Balances(), empty.slot <= a.forkchoiceStore.FinalizedSlot(), a.forkchoiceStore.IsRootOptimistic(empty.parentRoot)), nil
 	}
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.blockSlotByRoot(tx, blockRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
@@ -912,7 +911,7 @@ func (a *ApiHandler) validatorIdentities(r *http.Request, ids []string) (*beacon
 		snRoTx := a.caplinStateSnapshots.View()
 		defer snRoTx.Close()
 		getter := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+		slot, err := a.blockSlotByRoot(tx, blockRoot)
 		if err != nil {
 			return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 		} else if slot == nil {

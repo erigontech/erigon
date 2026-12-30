@@ -441,6 +441,26 @@ func TestChainTipListenerReturnsWhenTargetWasIndexedBeforeListening(t *testing.T
 	})
 }
 
+func TestChainTipListenerWakesOnAcceptedBlockBeforeItIsIndexed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, block := newChainTipListenerFixture(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		done := listenInBackground(ctx, cfg, block.Block.Slot)
+		synctest.Wait()
+
+		cfg.emitter.NotifyBlockAccepted()
+		synctest.Wait()
+		require.Empty(t, done, "a block below the target must not end the wait")
+		start := time.Now()
+		require.NoError(t, cfg.forkChoice.OnBlock(ctx, block, false, true, false))
+		cfg.emitter.NotifyBlockAccepted()
+
+		require.NoError(t, <-done)
+		require.Zero(t, time.Since(start))
+	})
+}
+
 func TestChainTipListenerFallsBackToTicker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, block := newChainTipListenerFixture(t)
