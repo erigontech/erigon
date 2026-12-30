@@ -3902,21 +3902,26 @@ func TestPublishBlindedBlocksBroadcastsUnblindedBlock(t *testing.T) {
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
-	requests := cltypes.NewExecutionRequests(h.beaconChainCfg)
+	relayRequests := cltypes.NewExecutionRequests(h.beaconChainCfg)
+	block := cltypes.NewSignedBlindedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion)
+	block.Block.Slot = 1
+	block.Block.Body.ExecutionRequests.Withdrawals.Append(&solid.WithdrawalRequest{Amount: 1})
+	signedRequestsRoot, err := block.Block.Body.ExecutionRequests.HashSSZ()
+	require.NoError(t, err)
 	builderClient := builder_mock.NewMockBuilderClient(ctrl)
-	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, requests, nil)
+	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, relayRequests, nil)
 	h.builderClient = builderClient
 	blockService := network_services_mock.NewMockBlockService(ctrl)
-	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, block *cltypes.SignedBeaconBlock) error {
-		require.Same(t, payload.Transactions, block.Block.Body.ExecutionPayload.Transactions)
-		require.Same(t, requests, block.Block.Body.ExecutionRequests)
+	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
+		require.Same(t, payload.Transactions, got.Block.Body.ExecutionPayload.Transactions)
+		requestsRoot, err := got.Block.Body.ExecutionRequests.HashSSZ()
+		require.NoError(t, err)
+		require.Equal(t, signedRequestsRoot, requestsRoot)
 		return nil
 	})
 	blockService.EXPECT().CommitGossipReservation(gomock.Any())
 	blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
 	h.blockService = blockService
-	block := cltypes.NewSignedBlindedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion)
-	block.Block.Slot = 1
 	body, err := json.Marshal(block)
 	require.NoError(t, err)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
@@ -4160,7 +4165,7 @@ func TestValidateBuilderPayload(t *testing.T) {
 		return payload
 	}
 	validBellatrix := validPayload(clparams.BellatrixVersion)
-	require.NoError(t, validateBuilderPayload(validBellatrix, nil, clparams.BellatrixVersion))
+	require.NoError(t, validateBuilderPayload(validBellatrix, clparams.BellatrixVersion))
 
 	for _, tc := range []struct {
 		name    string
@@ -4201,7 +4206,7 @@ func TestValidateBuilderPayload(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.ErrorContains(t, validateBuilderPayload(tc.payload, nil, tc.version), tc.wantErr)
+			require.ErrorContains(t, validateBuilderPayload(tc.payload, tc.version), tc.wantErr)
 		})
 	}
 }
@@ -4211,17 +4216,16 @@ func TestValidateBuilderPayloadRejectsOlderResponseVersion(t *testing.T) {
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = &solid.TransactionsSSZ{}
 
-	require.ErrorContains(t, validateBuilderPayload(payload, nil, clparams.ElectraVersion), "version mismatch")
+	require.ErrorContains(t, validateBuilderPayload(payload, clparams.ElectraVersion), "version mismatch")
 }
 
-func TestValidateBuilderPayloadRejectsMissingElectraExecutionRequests(t *testing.T) {
+func TestValidateBuilderPayloadAcceptsElectra(t *testing.T) {
 	payload := cltypes.NewEth1Block(clparams.ElectraVersion, &clparams.MainnetBeaconConfig)
 	payload.Extra = solid.NewExtraData()
 	payload.Transactions = &solid.TransactionsSSZ{}
 	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
 
-	require.ErrorContains(t, validateBuilderPayload(payload, nil, clparams.ElectraVersion), "missing execution requests")
-	require.NoError(t, validateBuilderPayload(payload, cltypes.NewExecutionRequestsWithVersion(&clparams.MainnetBeaconConfig, clparams.ElectraVersion), clparams.ElectraVersion))
+	require.NoError(t, validateBuilderPayload(payload, clparams.ElectraVersion))
 }
 
 func TestValidateBuilderExecutionRequestsDoesNotApplyLegacyGloasDepositMaximum(t *testing.T) {
