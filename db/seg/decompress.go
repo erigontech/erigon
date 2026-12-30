@@ -118,10 +118,10 @@ type posArena struct {
 	tableIdx   int
 }
 
-func huffmanTableWidthsInPreorder(depths []uint64) (widths []uint8, slots int) {
+func huffmanTableWidthsInPreorder(depths []uint8) (widths []uint8, slots int) {
 	widths = make([]uint8, 0, len(depths))
-	var visit func(depth uint64) int
-	visit = func(depth uint64) int {
+	var visit func(depth uint8) int
+	visit = func(depth uint8) int {
 		if len(depths) == 0 || depth > depths[0] {
 			return 0
 		}
@@ -313,7 +313,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	// todo awskii: want to move dictionary reading to separate function?
 	data := d.data[pos : pos+dictSize]
 
-	var depths []uint64
+	var depths []uint8
 	var patterns [][]byte
 	var dictPos uint64
 
@@ -328,7 +328,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 				Reason:   fmt.Sprintf("depth=%d > patternMaxDepth=%d ", depth, maxAllowedDepth),
 			}
 		}
-		depths = append(depths, depth)
+		depths = append(depths, uint8(depth))
 		dictPos += uint64(ns)
 		l, n := binary.Uvarint(data[dictPos:])
 		if n <= 0 {
@@ -380,7 +380,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 
 	data = d.data[pos : pos+dictSize]
 
-	var posDepths []uint64
+	posDepths := depths[:0]
 	var poss []uint64
 
 	dictPos = 0
@@ -392,7 +392,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 		if depth > maxAllowedDepth {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("posMaxDepth=%d", depth)}
 		}
-		posDepths = append(posDepths, depth)
+		posDepths = append(posDepths, uint8(depth))
 		dictPos += uint64(ns)
 		dp, n := binary.Uvarint(data[dictPos:])
 		if n <= 0 {
@@ -435,7 +435,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	return d, nil
 }
 
-func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [][]byte, code uint16, bits int, depth uint64, arena *patternArena) (int, error) {
+func buildCondensedPatternTable(table *patternTable, depths []uint8, patterns [][]byte, code uint16, bits int, depth uint8, arena *patternArena) (int, error) {
 	if len(depths) == 0 {
 		return 0, errors.New("missing pattern leaf")
 	}
@@ -462,7 +462,7 @@ func buildCondensedPatternTable(table *patternTable, depths []uint64, patterns [
 	return b0 + b1, err
 }
 
-func buildPosTable(depths []uint64, poss []uint64, table *posTable, code uint16, bits int, depth uint64, arena *posArena) (int, error) {
+func buildPosTable(depths []uint8, poss []uint64, table *posTable, code uint16, bits int, depth uint8, arena *posArena) (int, error) {
 	if len(depths) == 0 {
 		return 0, errors.New("missing position leaf")
 	}
