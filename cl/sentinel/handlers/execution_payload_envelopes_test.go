@@ -757,12 +757,35 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *test
 	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
 	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
 	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
-	delete(rebuilder.envelopes, roots[1])
 
 	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
 	require.Empty(t, rebuilder.called)
 
 	fc.IsEnvelopeRejectedFunc = func(root common.Hash) bool { return root == roots[1] }
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
+}
+
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeWhenDiskReadFails(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+	fc.SetEnvelope(roots[1], rebuilder.envelopes[roots[1]])
+	fc.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return nil, errors.New("disk read failed")
+	}
+
+	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
+}
+
+func TestExecutionPayloadEnvelopesByRootHidesGossipEnvelopeInvalidatedDuringSlotLookup(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+	delete(rebuilder.envelopes, roots[1])
+	c.indiciesDB = &slotLookupDB{RwDB: c.indiciesDB.(kv.RwDB), lookups: map[common.Hash]int{}, onLookup: func(root common.Hash) {
+		delete(fc.GossipEnvelopes, root)
+	}}
+
 	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
 }
 
