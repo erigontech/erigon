@@ -70,6 +70,7 @@ func TestDiff64Runs(t *testing.T) {
 		runs   []repeatedPatternEntry
 	}{
 		{"sparse", 259, []repeatedPatternEntry{{0, 63}, {max, 1}, {0, 129}, {1, 1}, {0, 65}}},
+		{"block start", 128, []repeatedPatternEntry{{0, 64}, {1, 1}, {0, 63}}},
 		{"epoch", 257, []repeatedPatternEntry{{max, 128}, {1, 129}}},
 		{"growth", 129, []repeatedPatternEntry{{0, 130}, {32_000_000_000, 65}}},
 		{"initial", 0, []repeatedPatternEntry{{32_000_000_000, 1}}},
