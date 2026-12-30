@@ -442,6 +442,10 @@ func (m *mockGraphQLAPI) GetLogs(_ context.Context, crit filters.FilterCriteria)
 	return m.getLogsResult, m.getLogsErr
 }
 
+func (m *mockGraphQLAPI) Syncing(_ context.Context) (*jsonrpc.GraphQLSyncState, error) {
+	return nil, nil
+}
+
 func (m *mockGraphQLAPI) GetPendingTransactions(_ context.Context) ([]types.Transaction, error) {
 	return m.pendingTxns, m.pendingErr
 }
@@ -994,8 +998,8 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
 
-	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas from{address} accessList{address}`)
-	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2",
+	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas effectiveTip from{address} accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2","effectiveTip":null,
 		"from":{"address":"`+sender+`"},"accessList":[]}`), got)
 
 	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
