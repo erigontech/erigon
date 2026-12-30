@@ -132,7 +132,7 @@ legacy trie by default.
 
 One Linux mainnet run at `e9ed503d8fd` used `ERIGON_COMMITMENT_V3=true`
 and `--no-history` to rebuild 10,112 steps on 16 logical CPUs. The cgroup
-reached its 96 GiB limit. The ceiling was 24 top-level storage workers.
+reached its 96 GiB limit.
 The largest Go heap sample in `GODEBUG=gctrace=1` was 68,404 MiB.
 GNU `time -v` recorded a peak resident set size of 98.6 GiB. This includes
 mapped snapshot pages. Linux can [charge shared pages to a different cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership).
