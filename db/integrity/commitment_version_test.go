@@ -19,6 +19,7 @@ package integrity
 import (
 	"context"
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -40,8 +41,8 @@ type fakeVisibleFile struct {
 	version              version.Version
 }
 
-func TestCheckKviRejectsWrongOffsets(t *testing.T) {
-	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+func writeTwoKeyIndex(t *testing.T, path string, secondOffset uint64) {
+	t.Helper()
 	logger := log.New()
 	salt := uint32(1)
 	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
@@ -51,17 +52,59 @@ func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	require.NoError(t, err)
 	defer idx.Close()
 	require.NoError(t, idx.AddKey([]byte("a"), 0))
-	require.NoError(t, idx.AddKey([]byte("b"), 2))
+	require.NoError(t, idx.AddKey([]byte("b"), secondOffset))
 	require.NoError(t, idx.Build(t.Context()))
+}
 
+func TestCheckKviRejectsWrongOffsets(t *testing.T) {
+	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+	writeTwoKeyIndex(t, path, 2)
+	logger := log.New()
 	sc := SamplerCfg{SampleRatio: 1}
-	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
+	_, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
 	require.ErrorIs(t, err, ErrIntegrity)
 	require.ErrorContains(t, err, "offset mismatch")
 
 	sc.SampleRatio = 0
 	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
 	require.NoError(t, err)
+}
+
+func TestCheckKviTruncatedData(t *testing.T) {
+	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+	comp := statecfg.Schema.CommitmentDomain.Compression
+	d, err := seg.NewDecompressor(path)
+	require.NoError(t, err)
+	r := seg.NewReader(d.MakeGetter(), comp)
+	header := d.Size() - int64(r.Size())
+	r.Skip()
+	key, _ := r.Skip()
+	value, _ := r.Skip()
+	size := d.Size()
+	d.Close()
+
+	writeTwoKeyIndex(t, path, key)
+	_, err = CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: 1}, true, log.New())
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		end  int64
+	}{
+		{"short value", size - 1},
+		{"missing value", header + int64(value)},
+		{"missing pair", header + int64(key)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, os.Truncate(path, tc.end))
+			for _, ratio := range []float64{0, 1} {
+				for _, failFast := range []bool{true, false} {
+					_, err := CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+					require.ErrorIs(t, err, ErrIntegrity, "ratio %g failFast %t", ratio, failFast)
+				}
+			}
+		})
+	}
 }
 
 func TestCheckKviCancelled(t *testing.T) {
@@ -93,6 +136,17 @@ func TestCheckKviEmptyIndex(t *testing.T) {
 		if !failFast {
 			require.ErrorIs(t, err, ErrIntegrity)
 		}
+	}
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), binary.BigEndian.Uint64(data[2:10]))
+	clear(data[2:10])
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	for _, ratio := range []float64{0, 1} {
+		count, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: ratio}, true, logger)
+		require.ErrorIs(t, err, ErrIntegrity)
+		require.Zero(t, count)
 	}
 }
 

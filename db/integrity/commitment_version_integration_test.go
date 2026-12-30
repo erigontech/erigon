@@ -43,6 +43,29 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func TestCheckKvisMissingTorrent(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	buildTorrents(t, dirs.Snap, files[1:])
+	logger := log.New()
+	var logs bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+	require.NoError(t, err)
+	for _, failFast := range []bool{true, false, false} {
+		logs.Reset()
+		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, failFast, logger)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		if failFast {
+			require.NotContains(t, logs.String(), "kvi=")
+		} else {
+			require.Contains(t, logs.String(), "kvi="+filepath.Base(files[1]))
+		}
+	}
+	require.Equal(t, len(files)/2-1, strings.Count(logs.String(), "skipping (cache hit)"))
+}
+
 func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 80)
@@ -87,10 +110,12 @@ func TestCheckKvisCachesSuccessfulFiles(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)
 	require.GreaterOrEqual(t, len(files), 4)
-	require.NoError(t, os.Rename(files[1], files[1]+".original"))
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
 	index, err := os.ReadFile(files[len(files)-1])
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(files[1], index, 0o600))
+	require.NoError(t, agg.ReloadFiles())
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer

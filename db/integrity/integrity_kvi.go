@@ -74,6 +74,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		fps     []fileFingerprint // nil when cache is disabled
 	}
 	var works []workItem
+	var cacheErr error
 	for _, file := range files {
 		if !strings.HasSuffix(file.Fullpath(), ".kv") {
 			continue
@@ -97,9 +98,14 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		if cache != nil {
 			fps, err = fingerprintsOf(kvPath, kviPath)
 			if err != nil {
-				return err
-			}
-			if cache.has(cacheCheck, fps) {
+				if failFast {
+					return err
+				}
+				logger.Warn(err.Error())
+				if cacheErr == nil {
+					cacheErr = err
+				}
+			} else if cache.has(cacheCheck, fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -126,6 +132,9 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		if w.passed && w.fps != nil {
 			cache.add(cacheCheck, w.fps)
 		}
+	}
+	if cacheErr != nil {
+		return errors.Join(cacheErr, err)
 	}
 	if err != nil {
 		return err
@@ -163,7 +172,8 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		return 0, fmt.Errorf("%w: odd word count %d in %s", ErrIntegrity, kvReader.Count(), kvFileName)
 	}
 	var firstErr error
-	if kvKeyCount := uint64(kvReader.Count()) / 2; kvKeyCount != kvi.KeyCount() {
+	kvKeyCount := uint64(kvReader.Count()) / 2
+	if kvKeyCount != kvi.KeyCount() {
 		err = fmt.Errorf("kv key count %d != kvi key count %d in %s", kvKeyCount, kvi.KeyCount(), kviFileName)
 		if failFast {
 			return 0, err
@@ -228,27 +238,38 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		var keyBuf []byte
 		var keyOffset uint64 // byte offset of the current key in the bitstream
 		for kvReader.HasNext() {
+			if keyCount == kvKeyCount {
+				return fmt.Errorf("%w: extra data after %d pairs in %s", ErrIntegrity, keyCount, kvFileName)
+			}
 			// Skip path is hot (full-skip mode loops over every key); amortize the ctx check.
 			if keyCount%100000 == 0 {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
 			}
-			if sampler.CanSkip() {
-				kvReader.Skip()                // skip key (no decompression of bytes)
-				keyOffset, _ = kvReader.Skip() // skip value, advance to next key
-				keyCount++
+			skip := sampler.CanSkip()
+			if skip {
+				kvReader.Skip()
+			} else {
+				keyBuf, _ = kvReader.Next(keyBuf[:0])
+			}
+			if !kvReader.HasNext() {
+				return fmt.Errorf("%w: missing value at key offset %d in %s", ErrIntegrity, keyOffset, kvFileName)
+			}
+			offset := keyOffset
+			keyOffset, _ = kvReader.Skip()
+			if keyOffset > uint64(kvReader.Size()) {
+				return fmt.Errorf("%w: truncated value at key offset %d in %s", ErrIntegrity, offset, kvFileName)
+			}
+			keyCount++
+			if skip {
 				continue
 			}
-			keyBuf, _ = kvReader.Next(keyBuf[:0]) // decompress key
-			nextOffset, _ := kvReader.Skip()      // skip value
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case workCh <- kviWorkItem{key: bytes.Clone(keyBuf), offset: keyOffset}:
+			case workCh <- kviWorkItem{key: bytes.Clone(keyBuf), offset: offset}:
 			}
-			keyOffset = nextOffset
-			keyCount++
 
 			select {
 			case <-logTicker.C:
@@ -259,6 +280,9 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 				logger.Info("[integrity] CommitmentKvi", "at", at, "p", percent, "k/s", rate, "eta", eta, "kvi", kviFileName)
 			default:
 			}
+		}
+		if keyCount != kvKeyCount {
+			return fmt.Errorf("%w: read %d of %d pairs in %s", ErrIntegrity, keyCount, kvKeyCount, kvFileName)
 		}
 		return nil
 	})

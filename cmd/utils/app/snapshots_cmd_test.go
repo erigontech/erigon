@@ -2099,6 +2099,43 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIntegrityCommitmentKviChecksOffsetsByDefault(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "false")
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs := datadir.New(t.TempDir())
+	logger := log.New()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, t.Context(), chainDB, networkname.Mainnet, 1)
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+
+	path := filepath.Join(dirs.SnapDomain, "v2.1-commitment.0-1.kv")
+	comp, err := seg.NewCompressor(t.Context(), t.Name(), path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer comp.Close()
+	w := seg.NewWriter(comp, statecfg.Schema.CommitmentDomain.Compression)
+	for _, word := range [][]byte{{1}, {2}} {
+		_, err = w.Write(word)
+		require.NoError(t, err)
+	}
+	require.NoError(t, comp.Compress())
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, LeafSize: 8, Salt: &salt, TmpDir: dirs.Tmp, IndexFile: path + "i",
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.NoError(t, idx.AddKey([]byte{1}, 1))
+	require.NoError(t, idx.Build(t.Context()))
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CommitmentKvi"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "offset mismatch")
+}
+
 func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
 	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
 
