@@ -903,7 +903,10 @@ func decodeTrieShort(elems []byte) (*ShortNode, error) {
 	if err != nil {
 		return nil, err
 	}
-	kb := CompactToKeybytes(kbuf)
+	kb, err := decodeCompactKey(kbuf)
+	if err != nil {
+		return nil, err
+	}
 	if kb.Terminating {
 		// For leaf nodes, the value is double-RLP encoded
 		// First rlp.SplitString gets the outer RLP string

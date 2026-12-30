@@ -355,16 +355,12 @@ func MakeMaskedWithExtReplace(path string, newExt string) string {
 }
 
 func ReplaceVersionWithMask(path string) (string, error) {
-	_, fName := filepath.Split(path)
-
-	ver, err := ParseVersion(fName)
-	if err != nil {
+	dir, name := filepath.Split(path)
+	prefix, _, _ := strings.Cut(name, "-")
+	if _, err := ParseVersion(prefix); err != nil {
 		return "", err
 	}
-	fNameOld := fName
-	fName = strings.ReplaceAll(fName, ver.String(), "*")
-
-	return strings.ReplaceAll(path, fNameOld, fName), nil
+	return dir + "*" + name[len(prefix):], nil
 }
 
 func (v *Version) UnmarshalYAML(node *yaml.Node) error {

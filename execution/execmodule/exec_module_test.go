@@ -248,6 +248,132 @@ func TestValidateChainWithLastTxNumOfBlockAtStepBoundary(t *testing.T) {
 	require.Equal(t, chainPack.Headers[0].Root, common.BytesToHash(root))
 }
 
+func TestForkchoiceKeepsPurgedSiblingOffDisk(t *testing.T) {
+	ctx := t.Context()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	blocks, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	head := blocks.TopBlock
+	header := head.Header()
+	header.BlobGasUsed = common.NewUint64(params.GasPerBlob)
+	copied := head.WithSeal(header)
+	header.BlobGasUsed = common.NewUint64(2 * params.GasPerBlob)
+	diskOnly := head.WithSeal(header)
+
+	status, err := m.InsertBlocks(ctx, []*types.Block{head, copied})
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, copied); err != nil {
+			return err
+		}
+		return rawdb.WriteBlock(tx, diskOnly)
+	}))
+	requireValid(t, m, head)
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash())
+
+	m.ExecModule.ScheduleBadBlockPurge(diskOnly.Hash(), diskOnly.NumberU64())
+	m.ExecModule.Drain()
+	require.Equal(t, head.Hash(), m.ForkValidator.ExtendingForkHeadHash(), "a disk-only sibling cannot be restored by the overlay")
+
+	m.ExecModule.ScheduleBadBlockPurge(copied.Hash(), copied.NumberU64())
+	m.ExecModule.Drain()
+	bodies, err := m.ExecModule.GetBodiesByHashes(ctx, []common.Hash{copied.Hash(), diskOnly.Hash()})
+	require.NoError(t, err)
+	require.Equal(t, []*types.RawBody{nil, nil}, bodies)
+
+	fcu, err := m.UpdateForkChoice(ctx, head.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+	m.ExecModule.Drain()
+	require.NoError(t, m.DB.View(ctx, func(tx kv.Tx) error {
+		body, err := rawdb.ReadRawBody(tx, copied.Hash(), copied.NumberU64())
+		require.Nil(t, body, "adopting the validated head must keep its purged sibling off disk")
+		return err
+	}))
+}
+
+func TestUpdateForkChoiceHeaderValidationError(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	chain, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	parent, head := chain.Blocks[0], chain.Blocks[1]
+	_, err = m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	engine.RejectedHash = head.Hash()
+	engine.Err = rules.ErrUnknownAncestor
+	_, err = m.ExecModule.UpdateForkChoice(t.Context(), head.Hash(), common.Hash{}, common.Hash{})
+	m.ExecModule.WaitIdle(t.Context())
+	require.ErrorIs(t, err, rules.ErrUnknownAncestor)
+
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		rawdb.WriteForkchoiceHead(tx, head.Hash())
+		if err := rawdb.WriteCanonicalHash(tx, parent.Hash(), parent.NumberU64()); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64())
+	}))
+	engine.Err = rules.ErrInvalidBlock
+	result := updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, common.Hash{}, result.LatestValidHash, "the canonical parent has not been executed")
+	require.Contains(t, result.ValidationError, engine.Err.Error())
+	require.Equal(t, head.Hash(), canonicalHashAt(t, m, head.NumberU64()))
+	stored, err := m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.NotNil(t, stored, "the canonical index still references the rejected head")
+
+	parentResult := updateForkChoice(t, m, parent.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusSuccess, parentResult.Status)
+	_, err = m.InsertBlocks(t.Context(), []*types.Block{head})
+	require.NoError(t, err)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteBlock(tx, head); err != nil {
+			return err
+		}
+		if err := rawdb.WriteCanonicalHash(tx, head.Hash(), head.NumberU64()); err != nil {
+			return err
+		}
+		rawdb.WriteHeadBlockHash(tx, head.Hash())
+		return rawdb.WriteHeadHeaderHash(tx, head.Hash())
+	}))
+	result = updateForkChoice(t, m, head.Hash(), common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	require.Equal(t, parent.Hash(), result.LatestValidHash)
+	require.Equal(t, parent.Hash(), headBlockHash(t, m))
+	require.Equal(t, common.Hash{}, canonicalHashAt(t, m, head.NumberU64()))
+	stored, err = m.ExecModule.GetBody(t.Context(), new(head.Hash()), new(head.NumberU64()))
+	require.NoError(t, err)
+	require.Nil(t, stored)
+}
+
+func TestUpdateForkChoiceRetainsRejectedHeadBeyondCacheCapacity(t *testing.T) {
+	engine := &execmoduletester.RejectingHeaderEngine{Engine: ethash.NewFaker()}
+	m := execmoduletester.New(t, execmoduletester.WithEngine(engine))
+	blocks, err := m.GenerateChain(execmodule.BadHeaderCacheSize+2, nil)
+	require.NoError(t, err)
+	_, err = m.InsertBlocks(t.Context(), blocks.Blocks)
+	require.NoError(t, err)
+	failed, head := blocks.Blocks[1], blocks.TopBlock.Hash()
+	engine.RejectedHash = failed.Hash()
+
+	result := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, result.Status)
+	stored, err := m.ExecModule.GetHeader(t.Context(), &head, nil)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+
+	retry := updateForkChoice(t, m, head, common.Hash{}, common.Hash{})
+	require.Equal(t, execmodule.ExecutionStatusBadBlock, retry.Status)
+	require.NotNil(t, retry.RejectedHeaders)
+	require.Contains(t, retry.RejectedHeaders.Hashes, failed.Hash())
+	require.Equal(t, failed.ParentHash(), retry.RejectedHeaders.ParentHash)
+}
+
 func TestUpdateForkChoiceRecoversAfterRejectingSiblingHashes(t *testing.T) {
 	forEachFlushingMode(t, func(t *testing.T, parallel bool) {
 		for _, field := range []string{"safe", "finalized"} {
@@ -552,8 +678,35 @@ func TestValidateChainCanonicalNotExecutedAfterPrune(t *testing.T) {
 	insertStatus, err := m.InsertBlocks(ctx, []*types.Block{canonical})
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
-	_, err = m.ValidateChain(ctx, canonical)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonical)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
+}
+
+func TestValidateChainUnwindFailureIsError(t *testing.T) {
+	ctx := t.Context()
+	privKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithKey(privKey))
+	chainPack, err := m.GenerateChain(2, transferGen(t, privKey, common.Address{0x42}, 1_000))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[:1]))
+	side, err := m.GenerateChainFrom(chainPack.Blocks[0], 1, func(_ int, b *blockgen.BlockGen) {
+		transferGen(t, privKey, common.Address{0x43}, 2_000)(1, b)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[1:]))
+	m.ExecModule.WaitIdle(ctx)
+	insertStatus, err := m.InsertBlocks(ctx, side.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
+
+	tip := chainPack.Blocks[1]
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Delete(kv.ChangeSets3, dbutils.BlockBodyKey(tip.NumberU64(), tip.Hash()))
+	}))
+	_, err = m.ValidateChain(ctx, side.Blocks[0])
+	require.ErrorContains(t, err, fmt.Sprintf("missing diffset for executed block %d", tip.NumberU64()))
 }
 
 // A re-sent side block that already passed validation is answered from the
@@ -617,7 +770,7 @@ func TestValidateChainResentSideBlockSkipsUnwind(t *testing.T) {
 
 // newChainPrunedBelowFinalizedTip executes blocks 1-4, finalizes block 4 and
 // waits for the background prune, after which an unwind to block 2 fails with
-// "too far unwind".
+// stagedsync.ErrTooDeepUnwind.
 func newChainPrunedBelowFinalizedTip(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	ctx := t.Context()
@@ -704,8 +857,9 @@ func TestValidateChainDoesNotTrustCanonicalMarkerAboveFinalized(t *testing.T) {
 		return nil
 	}))
 
-	_, err = m.ValidateChain(ctx, canonicalButUnexecuted)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonicalButUnexecuted)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
 }
 
 // Regression for PR #21415: when state's commitBlock is ahead of TxNums.Last
@@ -2295,6 +2449,43 @@ func TestGetPayloadBodiesServeBinaryTransactions(t *testing.T) {
 	}
 }
 
+// Unavailable bodies below the latest known block are served as null, also at the end of the
+// range; only the part of the range past the latest known block is left out.
+func TestGetBodiesByRangeUnavailableBodies(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	chainPack, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack))
+	err = m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chainPack.Blocks[:2] {
+			rawdb.DeleteBody(tx, block.Hash(), block.NumberU64())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		start, count uint64
+		want         []bool // whether each served entry holds a body
+	}{
+		{start: 1, count: 2, want: []bool{false, false}},
+		{start: 1, count: 5, want: []bool{false, false, true}},
+		{start: 4, count: 2, want: []bool{}},
+	} {
+		raw, err := m.ExecModule.GetBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		payload, err := m.ExecModule.GetPayloadBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		require.Len(t, raw, len(tc.want), "raw bodies %d+%d", tc.start, tc.count)
+		require.Len(t, payload, len(tc.want), "payload bodies %d+%d", tc.start, tc.count)
+		for i, present := range tc.want {
+			require.Equal(t, present, raw[i] != nil, "raw body %d", tc.start+uint64(i))
+			require.Equal(t, present, payload[i] != nil, "payload body %d", tc.start+uint64(i))
+		}
+	}
+}
+
 func TestGetPayloadBodiesEmptyBlockAccessList(t *testing.T) {
 	t.Parallel()
 	m, chainPack := newPayloadBodiesBALTestChain(t, chain.AllProtocolChanges)
@@ -3829,7 +4020,12 @@ func runBALComputeAheadChangeset(t *testing.T, computeAhead, shadow bool) balCom
 // corrupted number) must be rejected, not treated as a genesis reset.
 func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	ctx := t.Context()
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges}))
+	m, blocks := execmoduletester.NewWithExecLag(t, 1, 0)
+	executed, pending := blocks.Blocks[0], blocks.TopBlock
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteHeadBlockHash(tx, pending.Hash())
+		return nil
+	}))
 	fakeHeader := m.Genesis.Header()
 	fakeHeader.Extra = []byte("not the genesis")
 	fakeBlock := types.NewBlockWithHeader(fakeHeader, nil)
@@ -3840,6 +4036,7 @@ func TestUpdateForkChoiceToNonGenesisBlockAtHeightZero(t *testing.T) {
 	fcu, err := m.UpdateForkChoice(ctx, fakeBlock.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status)
+	require.Equal(t, executed.Hash(), fcu.LatestValidHash)
 }
 
 // TestPreCancunMetamorphicSelfDestructSequence guards the pre-EIP-6780

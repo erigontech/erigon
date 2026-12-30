@@ -17,7 +17,9 @@
 package fork_graph
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -218,6 +220,74 @@ func TestForkGraphImportClearsAnOldFailedMark(t *testing.T) {
 			require.Equal(t, verdict != "none", graph.IsBlockInvalid(rootC))
 		})
 	}
+}
+
+func TestForkGraphBelowAnchorKeepsOldMarks(t *testing.T) {
+	for _, reason := range []string{"at the anchor slot", "below the pruned boundary", "pruned during a transition", "pruned during a failed transition"} {
+		for _, invalidated := range []bool{false, true} {
+			old := badBlock{slot: slotUnknown, payloadInvalidated: invalidated}
+			t.Run(fmt.Sprintf("%s, invalidated %v", reason, invalidated), func(t *testing.T) {
+				g, blocks := newLightClientGraph(t)
+				block := blocks[0]
+				slot := block.Block.Slot
+				if reason == "pruned during a failed transition" {
+					block.Block.ProposerIndex = unknownProposerIndex
+				}
+				root := common.Hash(mustBlockRoot(t, block))
+				g.badBlocks.Store(root, old)
+				want := badBlock{slot: slot, payloadInvalidated: old.payloadInvalidated}
+
+				var result ChainSegmentInsertionResult
+				var err error
+				switch reason {
+				case "at the anchor slot":
+					g.anchorSlot = slot
+					_, result, err = g.AddChainSegment(block, true)
+				case "below the pruned boundary":
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.AddChainSegment(block, true)
+				default:
+					seg := beginStartedSegment(t, g, block)
+					seg.Transition()
+					failed := reason == "pruned during a failed transition"
+					require.Equal(t, failed, seg.transitionErr != nil)
+					g.lowestAvailableBlock.Store(slot + 2)
+					_, result, err = g.CommitChainSegment(seg)
+				}
+				require.NoError(t, err)
+				require.Equal(t, BelowAnchor, result)
+				bad, _ := g.badBlocks.Load(root)
+				require.Equal(t, want, bad)
+			})
+		}
+	}
+}
+
+func TestForkGraphBelowBoundaryCommitKeepsBlockInvalid(t *testing.T) {
+	g, blocks := newLightClientGraph(t)
+	block := blocks[0]
+	root := common.Hash(mustBlockRoot(t, block))
+	seg := beginStartedSegment(t, g, block)
+	seg.Transition()
+	g.badBlocks.Store(root, badBlock{slot: slotUnknown})
+	g.lowestAvailableBlock.Store(block.Block.Slot + 2)
+
+	var stop, sawValid atomic.Bool
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for !stop.Load() && !sawValid.Load() {
+			sawValid.Store(!g.IsBlockInvalid(root))
+		}
+	})
+	defer stop.Store(true)
+	for range 200_000 {
+		_, result, err := g.CommitChainSegment(seg)
+		require.NoError(t, err)
+		require.Equal(t, BelowAnchor, result)
+	}
+	stop.Store(true)
+	wg.Wait()
+	require.False(t, sawValid.Load())
 }
 
 func TestForkGraphConcurrentBadBlockUpdatesAreNotLost(t *testing.T) {

@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/transition"
-	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
@@ -53,23 +52,10 @@ var (
 	ErrForkSchemaSlotMismatch        = errors.New("block schema fork disagrees with the fork implied by its slot")
 )
 
-func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock) error {
-	expectedBlobHashes := []common.Hash{}
+func verifyKzgCommitmentsAgainstTransactions(cfg *clparams.BeaconChainConfig, block *cltypes.BeaconBlock, expectedBlobHashes []common.Hash) error {
 	transactions, err := types.DecodeTransactions(block.Body.ExecutionPayload.Transactions.UnderlyngReference())
 	if err != nil {
 		return fmt.Errorf("unable to decode transactions: %w", err)
-	}
-	block.Body.BlobKzgCommitments.Range(func(index int, value *cltypes.KZGCommitment, length int) bool {
-		var kzg common.Hash
-		kzg, err = utils.KzgCommitmentToVersionedHash(common.Bytes48(*value))
-		if err != nil {
-			return false
-		}
-		expectedBlobHashes = append(expectedBlobHashes, kzg)
-		return true
-	})
-	if err != nil {
-		return err
 	}
 
 	maxBlobsPerBlock := cfg.MaxBlobsPerBlockByVersion(block.Version())
@@ -316,20 +302,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	overlapResult := ""
 	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
-		// Find the versioned hashes from blob commitments
 		var versionedHashes []common.Hash
 		if newPayload && f.engine != nil && block.Version() >= clparams.DenebVersion {
-			versionedHashes = []common.Hash{}
-			if err := solid.RangeErr[*cltypes.KZGCommitment](block.Block.Body.BlobKzgCommitments, func(i1 int, k *cltypes.KZGCommitment, i2 int) error {
-				versionedHash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*k))
-				if err != nil {
-					return err
-				}
-				versionedHashes = append(versionedHashes, versionedHash)
-				return nil
-			}); err != nil {
-				return err
-			}
+			versionedHashes = cltypes.VersionedHashesFromCommitments(block.Block.Body.BlobKzgCommitments)
 		}
 
 		if checkDataAvaiability {
@@ -354,7 +329,14 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return err
 			}
 			if block.Version() >= clparams.DenebVersion {
-				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block); err != nil {
+				if err := verifyKzgCommitmentsAgainstTransactions(f.beaconCfg, block.Block, versionedHashes); err != nil {
+					unlocked = true
+					f.mu.Unlock()
+					payload := block.Block.Body.ExecutionPayload
+					requestsHash := cltypes.ComputeExecutionRequestHash(executionRequestsList)
+					if _, hashErr := payload.RlpHeader(&block.Block.ParentRoot, requestsHash, nil); hashErr == nil {
+						execution_client.ScheduleBlockPurgeIfBlobsInvalid(f.engine, payload)
+					}
 					return invalidKzgCommitmentsError(err)
 				}
 			}
@@ -1025,14 +1007,16 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	if f.retryPendingEnvelopeError(err, pending) {
 		return
 	}
-	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
-	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
 			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
+		return
+	}
+	f.forgetPendingEnvelopeArrival(pending)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
 		f.pendingEnvelopes.Remove(blockRoot)
 	}
 }

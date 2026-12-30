@@ -346,7 +346,11 @@ LOOP:
 				return coalescedLogs, true, ioErr
 			}
 		} else {
+			readErr := ibs.StateReadError()
 			clearTxIO()
+			if readErr != nil {
+				return coalescedLogs, true, readErr
+			}
 			if ba.cfg.RequireAllTransactions {
 				return coalescedLogs, true, inclusionError(txn, err)
 			}
