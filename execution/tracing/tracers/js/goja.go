@@ -522,16 +522,13 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	if t.err != nil {
 		return
 	}
+	if depth == 0 {
+		t.onStart(from, to, vm.OpCode(typ) == vm.CREATE, input, gas, value)
+	}
 	if t.accountRead != nil && !precompile {
 		t.readDelegate(depth, vm.OpCode(typ), to)
 	}
-
-	if depth == 0 {
-		t.onStart(from, to, vm.OpCode(typ) == vm.CREATE, input, gas, value)
-		return
-	}
-
-	if !t.traceFrame {
+	if depth == 0 || !t.traceFrame {
 		return
 	}
 

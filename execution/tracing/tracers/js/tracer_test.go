@@ -278,28 +278,41 @@ func TestIsPrecompile(t *testing.T) {
 }
 
 func TestAccountRead(t *testing.T) {
-	tracer, err := newJsTracer(`{
-		read: null,
-		accountRead: function(addr, db, ctx) {
-			this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
-		},
-		fault: function() {},
-		result: function() { return this.read; }
-	}`, nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tracer.OnAccountRead)
-	ts := state.New(state.NewNoopReader())
-	t.Cleanup(ts.Close)
 	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
 	from := accounts.InternAddress(common.HexToAddress("0x2000"))
-	require.NoError(t, ts.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
-	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
-	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
-	tracer.OnAccountRead(addr)
-	result, err := tracer.GetResult()
-	require.NoError(t, err)
-	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+	delegator := accounts.InternAddress(common.HexToAddress("0x3000"))
+	for name, enter := range map[string]func(tracer *tracers.Tracer){
+		"read by a precompile": func(tracer *tracers.Tracer) {
+			tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+			tracer.OnAccountRead(addr)
+		},
+		"delegate of the top-level frame": func(tracer *tracers.Tracer) {
+			tracer.OnEnterV2(0, byte(vm.CALL), from, delegator, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tracer, err := newJsTracer(`{
+				read: null,
+				accountRead: function(addr, db, ctx) {
+					this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
+				},
+				fault: function() {},
+				result: function() { return this.read; }
+			}`, nil, nil)
+			require.NoError(t, err)
+			require.NotNil(t, tracer.OnAccountRead)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
+			require.NoError(t, ts.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(delegator, types.AddressToDelegation(addr), tracing.CodeChangeUnspecified))
+			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+			tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
+			enter(tracer)
+			result, err := tracer.GetResult()
+			require.NoError(t, err)
+			require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+		})
+	}
 }
 
 func TestStorageAccess(t *testing.T) {
