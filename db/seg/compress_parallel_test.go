@@ -18,7 +18,9 @@ package seg
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -136,4 +138,26 @@ func TestCompressParallelBatchingBackpressureNoDeadlock(t *testing.T) {
 	})
 	defer watchdog.Stop()
 	assertSameOutputEveryWorkerCount(t, corpus, 2163753720, 1, 4)
+}
+
+func TestCompressKeepsFewLargeWordsInMemory(t *testing.T) {
+	const words, wordSize = 2_048, 64 * 1024
+	tmpDir := t.TempDir()
+	raw, err := NewRawWordsFile(filepath.Join(tmpDir, "words"))
+	require.NoError(t, err)
+	defer raw.CloseAndRemove()
+	word := make([]byte, wordSize)
+	for range words {
+		require.NoError(t, raw.Append(word))
+	}
+	require.NoError(t, raw.Flush())
+	out, err := os.Create(filepath.Join(tmpDir, "compressed"))
+	require.NoError(t, err)
+	defer out.Close()
+
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.NoError(t, compressWithPatternCandidates(t.Context(), false, DefaultCfg, t.Name(), out.Name(), out, raw, &DictionaryBuilder{}, log.LvlDebug, log.New()))
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(words*wordSize/2))
 }
