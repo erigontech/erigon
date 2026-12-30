@@ -529,6 +529,24 @@ func (s *BaseRoSnapshots) tryAcquireRange(enum snaptype.Enum, from, to uint64) b
 	return !loaded
 }
 
+func (s *BaseRoSnapshots) AcquireForReplacement(f snaptype.FileInfo) error {
+	s.dirtyLock.Lock()
+	defer s.dirtyLock.Unlock()
+	tree := s.dirty[f.Type.Enum()]
+	sn, exists := tree.Get(NewDirtySegment(f.Type, f.Version, f.From, f.To, false))
+	if exists && sn.IsIndexed() {
+		return fmt.Errorf("cannot replace indexed segment %s", f.Name())
+	}
+	if !s.tryAcquireRange(f.Type.Enum(), f.From, f.To) {
+		return ErrRangeBuildInProgress
+	}
+	if exists {
+		tree.Delete(sn)
+		sn.close()
+	}
+	return nil
+}
+
 func (s *BaseRoSnapshots) ReleaseRange(enum snaptype.Enum, from, to uint64) {
 	s.rangesInProgress.Delete(rangeKey{enum, from, to})
 }
@@ -1267,6 +1285,29 @@ func AllTypedSegments(dir string, types []snaptype.Type) (res []snaptype.FileInf
 	return res, nil
 }
 
+func checkPrivateBeaconVersions(dir string, names []string) error {
+	firstSlot, present, err := snaptype.ReadPrivateMarker(dir)
+	if err != nil || !present {
+		return err
+	}
+	blocks := snaptype.BeaconBlocks
+	current := blocks.Versions().Current
+	for _, name := range names {
+		f, _, ok := snaptype.ParseFileName(dir, name)
+		if !ok || f.Type == nil || f.Type.Enum() != blocks.Enum() || !f.Version.Greater(current) {
+			continue
+		}
+		if f.To <= firstSlot || f.To <= f.From || f.Ext != ".seg" && f.Ext != ".idx" {
+			continue
+		}
+		local := blocks.FileName(current, f.From, f.To)
+		if _, found := slices.BinarySearch(names, local); found {
+			return fmt.Errorf("private beacon segment %s conflicts with %s", local, name)
+		}
+	}
+	return nil
+}
+
 func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic bool) error {
 	wg := &errgroup.Group{}
 	wg.SetLimit(estimate.HalfCPUs())
@@ -1325,6 +1366,12 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			if exists, err := dir.FileExist(filepath.Join(s.dir, segmentName)); err == nil && exists {
 				f.Type.Versions().MustSupport(f.Version, segmentName)
 			}
+		}
+	}
+
+	if open && s.keepUnindexedlyCovered && s.HasType(snaptype.BeaconBlocks) {
+		if err := checkPrivateBeaconVersions(s.dir, dirEntries); err != nil {
+			return err
 		}
 	}
 
@@ -1628,49 +1675,30 @@ func supersededEqualRangeVersions(list []snaptype.FileInfo) (kept, superseded []
 	return kept, superseded
 }
 
-// keepUnindexedlyCovered moves back any removal whose covering superset has no index on
-// disk. buildVisibleSegments requires IsIndexed, so unlinking an indexed subset for an
-// unindexed superset leaves the range unreadable until someone rebuilds indexes.
-func keepUnindexedlyCovered(dirPath string, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
+func keepWithoutVisibleCover(v *View, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
 	if len(remove) == 0 {
 		return keep, remove
 	}
-	indexed := make([]snaptype.FileInfo, 0, len(keep))
+	keepers := make(map[string]bool, len(keep))
 	for i := range keep {
-		if isIndexedOnDisk(dirPath, keep[i]) {
-			indexed = append(indexed, keep[i])
-		}
+		keepers[keep[i].Name()] = true
 	}
 	stillRemove := make([]snaptype.FileInfo, 0, len(remove))
 	for i := range remove {
-		if remove[i].From == remove[i].To || hasIndexedKeeper(indexed, &remove[i]) {
-			stillRemove = append(stillRemove, remove[i])
+		f := &remove[i]
+		cover, ok := v.Segment(f.Type, f.From)
+		if f.From == f.To || ok && cover.To() >= f.To && keepers[cover.src.FileName()] && cover.src.indexesOnDisk() {
+			stillRemove = append(stillRemove, *f)
 			continue
 		}
-		keep = append(keep, remove[i])
+		keep = append(keep, *f)
 	}
 	return keep, stillRemove
 }
 
-func hasIndexedKeeper(indexed []snaptype.FileInfo, rm *snaptype.FileInfo) bool {
-	for i := range indexed {
-		k := &indexed[i]
-		if k.GetGrouping() != rm.GetGrouping() || k.Path == rm.Path {
-			continue
-		}
-		if k.From <= rm.From && k.To >= rm.To {
-			return true
-		}
-	}
-	return false
-}
-
-func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
-	if f.Type == nil {
-		return false
-	}
-	for _, name := range f.Type.IdxFileNames(f.From, f.To) {
-		ok, err := dir.FileExist(filepath.Join(dirPath, name))
+func (s *DirtySegment) indexesOnDisk() bool {
+	for _, idx := range s.indexes {
+		ok, err := dir.FileExist(idx.FilePath())
 		if err != nil || !ok {
 			return false
 		}
@@ -1679,6 +1707,8 @@ func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
 }
 
 func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error {
+	v := s.View()
+	defer v.Close()
 	notOwned := func(f snaptype.FileInfo) bool { return !s.HasType(f.Type) }
 	list, err := snaptype.Segments(s.dir)
 	if err != nil {
@@ -1693,7 +1723,7 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	keepSegments = append(keepSegments, keepHidden...)
 	segmentsToRemove = append(segmentsToRemove, superseded...)
 	if s.keepUnindexedlyCovered {
-		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s.dir, keepSegments, segmentsToRemove)
+		keepSegments, segmentsToRemove = keepWithoutVisibleCover(v, keepSegments, segmentsToRemove)
 	}
 
 	keepNames := make([]string, 0, len(keepSegments))
@@ -1708,6 +1738,16 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	idxList = slices.DeleteFunc(idxList, notOwned)
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
 	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
+	if s.keepUnindexedlyCovered && len(coveredIdx)+len(supersededIdx) > 0 {
+		active := func(f snaptype.FileInfo) bool {
+			segment, ok := v.Segment(f.Type, f.From)
+			return ok && slices.ContainsFunc(segment.src.indexes, func(idx *recsplit.Index) bool {
+				return idx.FilePath() == f.Path
+			})
+		}
+		coveredIdx = slices.DeleteFunc(coveredIdx, active)
+		supersededIdx = slices.DeleteFunc(supersededIdx, active)
+	}
 	accessorsToRemove := slices.Concat(coveredIdx, supersededIdx)
 
 	// Notify the seeder before deletion. Includes idx overlaps whose .seg is already gone
@@ -1733,14 +1773,14 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 
 	// Retire the subsumed segments. The pin defers reclaim until v.Close or the last
 	// reader drains. Reclaim unlinks files under dirtyLock.
-	v := s.View()
-	defer v.Close()
-	func() {
-		s.dirtyLock.Lock()
-		defer s.dirtyLock.Unlock()
-		retired := s.retireSegmentsNotInList(mvcc.RetireReasonMerged, keepNames)
-		s.recalcVisibleFiles(s.alignMin, retired)
-	}()
+	s.dirtyLock.Lock()
+	if s.visible.Load() != v.snapshotVisible {
+		s.dirtyLock.Unlock()
+		return nil
+	}
+	retired := s.retireSegmentsNotInList(mvcc.RetireReasonMerged, keepNames)
+	s.recalcVisibleFiles(s.alignMin, retired)
+	s.dirtyLock.Unlock()
 
 	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
 	// be reported as a failed merge.

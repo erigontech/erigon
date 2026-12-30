@@ -237,7 +237,7 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if err := s.pruneVisibleBlocks(indexedTo, indexedTo); err != nil {
+	if err := s.pruneVisibleBlocks(indexedTo, indexedTo, nil); err != nil {
 		return err
 	}
 
@@ -572,7 +572,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 	}()
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
-		installed, err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
+		installed, err := s.dumpPrivateRange(rangeFrom, rangeTo)
 		if installed {
 			unpublished = nil
 		}
@@ -599,21 +599,40 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 	return nil
 }
 
+func (s *Antiquary) dumpPrivateRange(from, to uint64) (bool, error) {
+	f := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, from, to)
+	if err := s.sn.AcquireForReplacement(f); err != nil {
+		return false, err
+	}
+	defer s.sn.ReleaseRange(f.Type.Enum(), from, to)
+	return freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
+}
+
 func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
-	return s.pruneVisibleBlocks(to, to-1)
+	if s.blocks {
+		return s.pruneVisibleBlocks(to, to-1, nil)
+	}
+	installed := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, to-snaptype.CaplinMergeLimit, to)
+	return s.pruneVisibleBlocks(to, to-1, &installed)
 }
 
-func (s *Antiquary) pruneVisibleBlocks(to, progress uint64) error {
+func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.FileInfo) error {
 	view := s.sn.View()
+	defer view.Close()
+	if installed != nil {
+		segment, ok := view.BeaconBlocksSegment(installed.From)
+		if !ok || segment.Src().FileName() != installed.Name() || segment.Src().Index().FileName() != snaptype.BeaconBlocks.IdxFileName(installed.Version, installed.From, installed.To) {
+			return fmt.Errorf("private beacon segment %s and its index are not active", installed.Name())
+		}
+	}
 	segments := view.BeaconBlocks()
 	var from, reach uint64
 	if len(segments) != 0 {
 		from, reach = segments[0].From(), segments[len(segments)-1].To()
 	}
-	view.Close()
 	if reach < to {
 		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
 		return nil
