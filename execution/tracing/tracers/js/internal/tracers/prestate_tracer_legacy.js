@@ -36,15 +36,6 @@
 		}
 	},
 
-	// lookupDelegate injects the delegate of an EIP-7702 delegation: a call to it runs the
-	// delegate's code. The EVM follows one hop, so the delegate's own delegation is not read.
-	lookupDelegate: function(addr, db) {
-		var code = db.getCode(addr);
-		if (code.length == 23 && code[0] == 0xef && code[1] == 0x01 && code[2] <= 0x01) {
-			this.lookupAccount(code.slice(3), db);
-		}
-	},
-
 	// lookupStorage injects the specified storage entry of the given account into
 	// the prestate object.
 	lookupStorage: function(addr, key, db) {
@@ -90,11 +81,6 @@
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);
-		// No CALL step enters a top-level frame: read its delegate when it starts, after the
-		// authorizations and earlier frames of the transaction have run.
-		if (log.getPC() == 0 && log.getDepth() == 1) {
-			this.lookupDelegate(log.contract.getAddress(), db);
-		}
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
@@ -113,9 +99,7 @@
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
-				var callee = toAddress(log.stack.peek(1).toString(16));
-				this.lookupAccount(callee, db);
-				this.lookupDelegate(callee, db);
+				this.lookupAccount(toAddress(log.stack.peek(1).toString(16)), db);
 				break;
 			case 'SSTORE': case 'SLOAD':
 				this.lookupStorage(log.contract.getAddress(), toWord(log.stack.peek(0).toString(16)), db);

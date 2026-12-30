@@ -69,6 +69,11 @@ func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transac
 	t.Helper()
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = new(uint64)
+	return traceTransactionOn(t, config, ts, tx, sender, tracer, frameFails)
+}
+
+func traceTransactionOn(t *testing.T, config *chain.Config, ts *state.TransactionState, tx types.Transaction, sender accounts.Address, tracer *tracers.Tracer, frameFails bool) json.RawMessage {
+	t.Helper()
 	block := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 30_000_000}
 	msg, err := tx.AsMessage(*types.MakeSigner(config, block.BlockNumber, block.Time), &block.BaseFee, block.Rules(config))
 	require.NoError(t, err)
@@ -415,7 +420,7 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 	keyed := accounts.InternAddress(common.HexToAddress("0x2000"))
 	caller := accounts.InternAddress(common.HexToAddress("0x3000"))
 	defaultAccount := accounts.InternAddress(types.FrameDefaultAccount)
-	trace := func(t *testing.T, target accounts.Address) prestateTrace {
+	trace := func(t *testing.T, tracerName string, target accounts.Address) prestateTrace {
 		ts := state.New(state.NewNoopReader())
 		t.Cleanup(ts.Close)
 		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(10_000_000), tracing.BalanceChangeUnspecified))
@@ -435,22 +440,26 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &to, Limits: mdgas.MdGas{Execution: 50_000}},
 		}}
-		return traceDelegatedTransaction(t, ts, tx, sender)
+		var pre prestateTrace
+		require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
+		return pre
 	}
 
-	t.Run("target of a SENDER frame", func(t *testing.T) {
-		pre := trace(t, keyed)
-		require.Contains(t, pre, keyed)
-		require.Empty(t, pre[keyed].Storage)
-		require.NotContains(t, pre, defaultAccount)
-	})
+	for _, name := range []string{"prestateTracer", "prestateTracerLegacy"} {
+		t.Run(name+"/target of a SENDER frame", func(t *testing.T) {
+			pre := trace(t, name, keyed)
+			require.Contains(t, pre, keyed)
+			require.Empty(t, pre[keyed].Storage)
+			require.NotContains(t, pre, defaultAccount)
+		})
 
-	t.Run("called by a contract", func(t *testing.T) {
-		pre := trace(t, caller)
-		require.Contains(t, pre, keyed)
-		require.Empty(t, pre[keyed].Storage)
-		require.Contains(t, pre, defaultAccount)
-	})
+		t.Run(name+"/called by a contract", func(t *testing.T) {
+			pre := trace(t, name, caller)
+			require.Contains(t, pre, keyed)
+			require.Empty(t, pre[keyed].Storage)
+			require.Contains(t, pre, defaultAccount)
+		})
+	}
 }
 
 // Default code changes the sender's code without executing an opcode, so the
