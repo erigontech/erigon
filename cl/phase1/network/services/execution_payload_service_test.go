@@ -2863,14 +2863,14 @@ func TestExecutionPayloadServiceDuplicateSkipsRead(t *testing.T) {
 		return nil, nil
 	}
 	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{2}
-	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now(), false))
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now(), nil))
 	block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = envelope.Message.Payload.BlockHash
 	invalidatePayloads(fcu)
-	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now(), false))
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, time.Now(), nil))
 	fcu.ExecutionPayloadInvalidatedFunc = nil
 	fcu.RecordGossipEnvelope(envelope)
 	deadline := time.Now()
-	require.NoError(t, impl.handleDuplicate(block, envelope, nil, deadline.Add(-time.Millisecond), false))
+	require.NoError(t, impl.handleDuplicate(block, envelope, nil, deadline.Add(-time.Millisecond), nil))
 	require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
 }
 
@@ -2920,6 +2920,75 @@ func TestExecutionPayloadServiceQueuedDuringImport(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExecutionPayloadServiceReversedEnqueue(t *testing.T) {
+	for _, path := range []string{"signed", "pending"} {
+		t.Run(path, func(t *testing.T) {
+			service, fcu := newPendingEnvelopeTestService(t)
+			root := common.Hash{1}
+			e := newTestSignedEnvelope(100, root, 7)
+			deadline := time.Now()
+			early := deadline.Add(-time.Millisecond)
+			queued, err := service.queuePendingEnvelope(root, e, deadline)
+			require.NoError(t, err)
+			require.True(t, queued)
+			owned := service.pendingBytes.Load()
+
+			// The first delivery was delayed before it reached the queue.
+			duplicate := *e
+			if path == "signed" {
+				queued, err = service.queueSignedEnvelope(root, nil, &duplicate, early)
+			} else {
+				queued, err = service.queuePendingEnvelope(root, &duplicate, early)
+			}
+			require.NoError(t, err)
+			require.False(t, queued)
+			queued, err = service.queuePendingEnvelope(root, e, deadline.Add(time.Second))
+			require.NoError(t, err)
+			require.False(t, queued)
+			require.Equal(t, int32(1), service.pending.count.Load())
+			require.Equal(t, owned, service.pendingBytes.Load())
+			require.Equal(t, early, service.earliestQueuedArrival(root, e, deadline))
+			fcu.Blocks[root] = newTestGloasBlock(100, 7)
+			fcu.SetEnvelope(root, e)
+			service.pending.processPending(t.Context())
+			require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+			require.Zero(t, service.pending.count.Load())
+			require.Zero(t, service.pendingBytes.Load())
+		})
+	}
+}
+
+func TestExecutionPayloadServiceEarlierCopyDuringPendingValidation(t *testing.T) {
+	service, fcu := newPendingEnvelopeTestService(t)
+	root := common.Hash{1}
+	e := newTestSignedEnvelope(100, root, 7)
+	deadline := time.Now()
+	queued, err := service.queuePendingEnvelope(root, e, deadline)
+	require.NoError(t, err)
+	require.True(t, queued)
+	fcu.Blocks[root] = newTestGloasBlock(100, 7)
+	fcu.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
+		// The retry has already read its timestamp and acquired admission.
+		queued, err := service.queuePendingEnvelope(root, e, deadline.Add(-time.Millisecond))
+		require.NoError(t, err)
+		require.False(t, queued)
+		return nil
+	}
+	imports := 0
+	fcu.OnExecutionPayloadAtFn = func(_ context.Context, _ *cltypes.SignedExecutionPayloadEnvelope, _, _ bool, at time.Time) error {
+		require.Equal(t, deadline.Add(-time.Millisecond), at)
+		require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+		imports++
+		return nil
+	}
+	service.pending.processPending(t.Context())
+	service.pending.processPending(t.Context())
+	require.True(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+	require.Equal(t, 1, imports)
+	require.Zero(t, service.pending.count.Load())
+	require.Zero(t, service.pendingBytes.Load())
 }
 
 func TestExecutionPayloadServiceQueuedLaterThanLive(t *testing.T) {

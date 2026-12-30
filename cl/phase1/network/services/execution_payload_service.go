@@ -315,7 +315,7 @@ func (s *executionPayloadService) processMessage(
 		builderIndex:    builderIndex,
 	}
 	if s.seenEnvelopesCache.Contains(seenKey) {
-		if err := s.handleDuplicate(block, signedEnvelope, nil, receivedAt, false); err != nil {
+		if err := s.handleDuplicate(block, signedEnvelope, nil, receivedAt, nil); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: already seen envelope for block %v from builder %d", ErrIgnore, beaconBlockRoot, builderIndex)
@@ -327,7 +327,7 @@ func (s *executionPayloadService) processMessage(
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				if validationErr := s.handleDuplicate(block, signedEnvelope, persisted, receivedAt, false); validationErr != nil {
+				if validationErr := s.handleDuplicate(block, signedEnvelope, persisted, receivedAt, nil); validationErr != nil {
 					return validationErr
 				}
 				return fmt.Errorf("%w: %w", ErrIgnore, err)
@@ -350,7 +350,7 @@ func (s *executionPayloadService) processMessage(
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
 			} else if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
-				if validationErr := s.handleDuplicate(block, signedEnvelope, nil, receivedAt, false); validationErr != nil {
+				if validationErr := s.handleDuplicate(block, signedEnvelope, nil, receivedAt, nil); validationErr != nil {
 					return validationErr
 				}
 			}
@@ -373,7 +373,7 @@ func (s *executionPayloadService) processMessage(
 	if forkchoice.ValidatePayloadBlobHashes(envelope.Payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
 		s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
 	}
-	if preclaimedAdmission == nil && s.pending.count.Load() > 0 {
+	if s.pending.count.Load() > 0 {
 		receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
 	}
 	if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
@@ -427,13 +427,16 @@ func (s *executionPayloadService) processMessage(
 
 // Another import can store the envelope while gossip waits for admission.
 // The seen key includes only the block root and builder, so check the signed contents.
-func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlock, incoming, stored *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, queued bool) error {
+func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlock, incoming, stored *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, queued *pendingEnvelopeKey) error {
 	root, payload := incoming.Message.BeaconBlockRoot, incoming.Message.Payload
 	if payload.BlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash {
 		return nil
 	}
 	if err := s.validateDuplicate(incoming); err != nil {
 		return err
+	}
+	if queued != nil {
+		receivedAt = s.queuedArrival(*queued, receivedAt)
 	}
 	if s.forkchoiceStore.ExecutionPayloadReceivedBefore(root, receivedAt) {
 		return nil
@@ -446,7 +449,7 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 			// A suppressed or failed state replay must not turn every live duplicate into a disk read.
 			// The queue is bounded, and a queued receipt has no later chance.
 			_, validated := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
-			if !validated && !queued || !s.forkchoiceStore.HasEnvelope(root) {
+			if !validated && queued == nil || !s.forkchoiceStore.HasEnvelope(root) {
 				return nil
 			}
 			persisted, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
@@ -457,6 +460,9 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 		}
 	}
 	if matched {
+		if queued != nil {
+			receivedAt = s.queuedArrival(*queued, receivedAt)
+		}
 		s.forkchoiceStore.RecordKnownEnvelopeArrival(incoming, receivedAt)
 	}
 	return nil
@@ -567,7 +573,7 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
 	}
-	if _, loaded := s.pending.jobs.Load(key); loaded {
+	if s.updateQueuedArrival(key, receivedAt) {
 		return false, nil
 	}
 	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
@@ -575,6 +581,11 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
 	s.pendingMu.Lock()
+	// A later copy can fill the last signer slot while we resolve the key.
+	if s.updateQueuedArrival(key, receivedAt) {
+		s.pendingMu.Unlock()
+		return false, nil
+	}
 	err = s.signerPendingAdmit(signer, uint64(envelope.EncodingSizeSSZ()))
 	s.pendingMu.Unlock()
 	if err != nil {
@@ -650,6 +661,33 @@ func (s *executionPayloadService) queuePendingEnvelope(blockRoot common.Hash, en
 	return s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, nil)
 }
 
+// Replace the queue entry so an in-flight retry cannot remove an earlier
+// receipt with CompareAndDelete. The single retry loop will revisit the same
+// signed envelope with its original expiry, byte reservation and forkchoice hold.
+func (s *executionPayloadService) updateQueuedArrival(key pendingEnvelopeKey, receivedAt time.Time) bool {
+	for {
+		value, ok := s.pending.jobs.Load(key)
+		if !ok {
+			return false
+		}
+		current := value.(*pendingJob[*pendingEnvelopeJob])
+		job := current.msg
+		if !receivedAt.Before(job.receivedAt) {
+			return true
+		}
+		earlier := &pendingEnvelopeJob{
+			signer:                job.signer,
+			envelope:              job.envelope,
+			ownedBytes:            job.ownedBytes,
+			receivedAt:            receivedAt,
+			finishPendingEnvelope: job.finishPendingEnvelope,
+		}
+		if s.pending.jobs.CompareAndSwap(key, current, &pendingJob[*pendingEnvelopeJob]{msg: earlier, creationTime: current.creationTime}) {
+			return true
+		}
+	}
+}
+
 func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelopeKey, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, signer *envelopeSigner) (bool, error) {
 	ownedBytes := envelope.EncodingSizeSSZ()
 	if ownedBytes <= 0 {
@@ -659,7 +697,7 @@ func (s *executionPayloadService) queuePendingEnvelopeWithKey(key pendingEnvelop
 
 	s.pendingMu.Lock()
 	defer s.pendingMu.Unlock()
-	if _, loaded := s.pending.jobs.Load(key); loaded {
+	if s.updateQueuedArrival(key, receivedAt) {
 		return false, nil
 	}
 	if signer != nil {
@@ -718,6 +756,10 @@ func (s *executionPayloadService) earliestQueuedArrival(root common.Hash, envelo
 	if err != nil {
 		return receivedAt
 	}
+	return s.queuedArrival(key, receivedAt)
+}
+
+func (s *executionPayloadService) queuedArrival(key pendingEnvelopeKey, receivedAt time.Time) time.Time {
 	if queued, ok := s.pending.jobs.Load(key); ok {
 		if at := queued.(*pendingJob[*pendingEnvelopeJob]).msg.receivedAt; at.Before(receivedAt) {
 			return at
@@ -751,7 +793,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		s.pendingLookupRetryAt.Delete(seenKey)
 	}
 	duplicate := func() pendingJobDecision {
-		if errors.Is(s.handleDuplicate(block, job.envelope, nil, job.receivedAt, true), errDuplicateRead) {
+		if errors.Is(s.handleDuplicate(block, job.envelope, nil, job.receivedAt, &key), errDuplicateRead) {
 			s.pendingLookupRetryAt.Store(seenKey, pendingEnvelopeLookupRetry{retryAt: time.Now().Add(pendingEnvelopeLookupRetryInterval).UnixNano()})
 			job.processing.Store(false)
 			return pendingJobKeep
@@ -773,7 +815,7 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				_ = s.handleDuplicate(block, job.envelope, persisted, job.receivedAt, true)
+				_ = s.handleDuplicate(block, job.envelope, persisted, job.receivedAt, &key)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})
 				return pendingJobRemoveThenProcess
