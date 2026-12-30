@@ -53,7 +53,10 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 	}
 
 	if hash != nil {
-		blockHash := common.HexToHash(*hash)
+		var blockHash common.Hash
+		if err := blockHash.UnmarshalText([]byte(*hash)); err != nil {
+			return nil, fmt.Errorf("invalid block hash %q: %w", *hash, err)
+		}
 		res, err := r.GraphQLAPI.GetBlockDetailsByHash(ctx, blockHash, &withTxs)
 		if err != nil {
 			return nil, err
