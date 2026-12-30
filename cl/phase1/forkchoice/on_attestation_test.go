@@ -279,19 +279,19 @@ func TestTargetBeaconCommitteeRejectsTargetOutsideFinalizedChain(t *testing.T) {
 
 	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
 	_, err := store.CachedTargetCommittees(target)
-	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
 		t.Error("a refused target must not use the build claim")
 		return true
 	})
-	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Empty(t, store.targetStateBuilds)
 
 	_, err = store.getCheckpointState(target)
 	require.NoError(t, err)
 	_, err = store.CachedTargetCommittees(target)
-	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 
 	t.Run("target is finalized root", func(t *testing.T) {
 		graph := fixture.forkGraph(false)

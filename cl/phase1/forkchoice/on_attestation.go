@@ -127,8 +127,8 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 }
 
 // ErrTargetCheckpointUnavailable marks a target checkpoint this store refuses to serve right now:
-// past the stall horizon, absent from the fork graph, or over the build limit. Endpoints answer it
-// with 503; every other target-state error is a failed build and stays a 500.
+// past the stall horizon, absent from the fork graph, off the finalized chain, or over the build limit.
+// Endpoints answer it with 503; every other target-state error is a failed build and stays a 500.
 var ErrTargetCheckpointUnavailable = errors.New("target checkpoint is unavailable")
 
 func targetCheckpointUnavailable(reason string) error {
@@ -190,7 +190,7 @@ func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (
 	}
 	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
 		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
-		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
+		return nil, targetCheckpointUnavailable("target checkpoint does not descend from finalized checkpoint")
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
