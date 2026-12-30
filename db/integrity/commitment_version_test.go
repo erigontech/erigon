@@ -150,9 +150,7 @@ func TestCheckKviEmptyIndex(t *testing.T) {
 		require.ErrorContains(t, err, "odd word count")
 		_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
 		require.ErrorContains(t, err, "kv key count 1 != kvi key count 0")
-		if !failFast {
-			require.ErrorIs(t, err, ErrIntegrity)
-		}
+		require.ErrorIs(t, err, ErrIntegrity)
 	}
 
 	data, err := os.ReadFile(path)

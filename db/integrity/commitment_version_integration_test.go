@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -73,6 +74,62 @@ func TestCheckKvisFileGap(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCheckKvisOrphanIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	index := files[len(files)-1]
+	data, err := os.ReadFile(index)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.1-commitment.0-1.kvi"), data, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2-commitment.0-4.kvi"), []byte{0}, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v2.2-commitment.0-4.old.kvi"), []byte{0}, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	sc := integrity.SamplerCfg{SampleRatio: 1}
+	logger := log.New()
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, true, logger))
+
+	agg.CloseFilesNoReopen()
+	path := files[len(files)-2]
+	require.NoError(t, os.Rename(path, path+".old"))
+	legacy := filepath.Join(dirs.SnapDomain, "v2-commitment.6-7.kvi")
+	require.NoError(t, os.Rename(index, legacy))
+	require.NoError(t, agg.ReloadFiles())
+	var logs bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+	for _, failFast := range []bool{false, true} {
+		logs.Reset()
+		err = integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, logger)
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, filepath.Base(legacy))
+		require.Equal(t, !failFast, strings.Contains(logs.String(), "kvi="+filepath.Base(files[1])))
+	}
+}
+
+func TestCheckKvisDamagedIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	path := files[1]
+	idx, err := recsplit.OpenIndex(path)
+	require.NoError(t, err)
+	total, _, ef, rice, _, _ := idx.Sizes()
+	idx.Close()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	const doubleEFHeader = 5 * 8
+	end := total - ef - doubleEFHeader
+	require.Positive(t, rice)
+	clear(data[end-rice : end])
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
 }
 
 func TestCheckKvisMissingTorrent(t *testing.T) {
@@ -148,16 +205,22 @@ func TestCheckKvisCachesSuccessfulFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(files[1], index, 0o600))
 	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
+}
+
+func assertKviCacheAfterFailure(t *testing.T, dirs datadir.Dirs, db kv.TemporalRoDB, files []string) {
+	t.Helper()
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer
 	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logBuffer, log.LogfmtFormat())))
 	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
 	require.NoError(t, err)
-	for range 2 {
+	for _, failFast := range []bool{true, false, false} {
 		logBuffer.Reset()
-		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, false, logger)
+		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, failFast, logger)
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, filepath.Base(files[1]))
 	}
 	require.Equal(t, len(files)/2-1, strings.Count(logBuffer.String(), "skipping (cache hit)"))
 }
