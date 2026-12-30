@@ -35,6 +35,10 @@ import (
 	"github.com/erigontech/erigon/rpc/transactions"
 )
 
+// traceWindowPerWorker sets how many transactions per worker can start ahead of the writer. With a small
+// window the workers stop behind one long transaction; without a window a request could hold a whole block of results.
+const traceWindowPerWorker = 8
+
 // traceBlockParallel traces every transaction of block on the history state before it, so
 // the transactions do not wait for each other. The objects are written in block order as
 // they complete.
@@ -53,7 +57,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
-	replay, err := replayTxnsParallel(ctx, api.db, tx, header.Number.Uint64(), baseTxNum, len(txns), workers, 2*workers, func(ctx context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
+	replay, err := replayTxnsParallel(ctx, api.db, tx, header.Number.Uint64(), baseTxNum, len(txns), workers, traceWindowPerWorker*workers, func(ctx context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
 		blockCtx := protocol.NewEVMBlockContext(header, transactions.ReplayBlockHashProvider(ctx, workerTx, api.viewReader(), header), engine, accounts.NilAddress, chainConfig)
 		return func(txnIndex int) error {
 			txNum := baseTxNum + uint64(txnIndex)
