@@ -63,7 +63,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	if sc.SampleRatio != 1 {
 		cache = nil
 	}
-	cacheCheck := string(checkType) + ".offsets"
+	cacheCheck := string(checkType) + ".offsets-v2"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
 	var eg *errgroup.Group
 	if failFast {
@@ -189,10 +189,14 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if _, err := statKviFile(kvDecompressor); err != nil {
-		return 0, err
+	checkReaders := func() error {
+		if _, err := statKviFile(kvDecompressor); err != nil {
+			return err
+		}
+		_, err := statKviFile(kvi)
+		return err
 	}
-	if _, err := statKviFile(kvi); err != nil {
+	if err := checkReaders(); err != nil {
 		return 0, err
 	}
 	kviFileName, kvFileName := kvi.FileName(), kvDecompressor.FileName()
@@ -357,5 +361,8 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	duration := time.Since(start)
 	rate := float64(keyCount) / duration.Seconds()
 	logger.Info("[integrity] CommitmentKvi", "dur", duration, "keys", keyCount, "k/s", rate, "kvi", kviFileName, "kv", kvFileName)
-	return keyCount, firstErr
+	if firstErr != nil {
+		return keyCount, firstErr
+	}
+	return keyCount, checkReaders()
 }

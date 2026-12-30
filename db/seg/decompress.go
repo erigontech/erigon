@@ -979,6 +979,12 @@ func (g *Getter) HasNext() bool {
 	return g.dataP < g.dataLen
 }
 
+func (g *Getter) checkOverlap(previous, pattern []byte, overlap int) {
+	if overlap > 0 && !bytes.HasPrefix(pattern, previous[len(previous)-overlap:]) {
+		panic(fmt.Sprintf("%s: conflicting pattern overlap", g.fName))
+	}
+}
+
 // Next extracts a compressed word from current offset in the file
 // and appends it to the given buf, returning the result of appending
 // After extracting next word, it moves to the beginning of the next one
@@ -1025,6 +1031,9 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 			gapCount++
 		}
 		pt := g.nextPattern()
+		if g.checkWords {
+			g.checkOverlap(buf[:lastUncovered], pt, lastUncovered-bufPos)
+		}
 		if copy(buf[bufPos:], pt) != len(pt) && g.checkWords {
 			panic(fmt.Sprintf("pattern exceeds word length: %s", g.fName))
 		}
@@ -1125,12 +1134,18 @@ func (g *Getter) Skip() (uint64, int) {
 	var add uint64
 	var bufPos int
 	var lastUncovered int
+	var previous []byte
 	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1
 		if bufPos > lastUncovered {
 			add += uint64(bufPos - lastUncovered)
 		}
-		lastUncovered = bufPos + len(g.nextPattern())
+		pattern := g.nextPattern()
+		if g.checkWords {
+			g.checkOverlap(previous, pattern, lastUncovered-bufPos)
+			previous = pattern
+		}
+		lastUncovered = bufPos + len(pattern)
 		if lastUncovered > wordLen {
 			panic(fmt.Sprintf("%s: pattern ends at %d beyond word length %d", g.fName, lastUncovered, wordLen))
 		}

@@ -230,6 +230,47 @@ func TestCheckKviPatternLength(t *testing.T) {
 	}
 }
 
+func TestCheckKviPatternOverlap(t *testing.T) {
+	for _, tc := range []struct {
+		pattern string
+		key     string
+		valid   bool
+	}{
+		{"aa", "aaa", true},
+		{"ab", "aab", false},
+	} {
+		path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
+		data := binary.BigEndian.AppendUint64(nil, 2)
+		data = binary.BigEndian.AppendUint64(data, 1)
+		data = binary.BigEndian.AppendUint64(data, 4)
+		data = append(data, 0, 2)
+		data = append(data, tc.pattern...)
+		data = binary.BigEndian.AppendUint64(data, 8)
+		data = append(data, 2, 0, 2, 1, 2, 2, 2, 4, 27, 2)
+		require.NoError(t, os.WriteFile(path, data, 0o600))
+		key := []byte(tc.key)
+		writeKvi(t, path, false, kviWorkItem{key, 0})
+		d, err := seg.NewDecompressor(path)
+		require.NoError(t, err)
+		require.Equal(t, tc.valid, d.MakeGetter().MatchCmp(key) == 0)
+		d.Close()
+		for _, ratio := range []float64{0, 1} {
+			for _, failFast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/ratio=%g/fast=%t", tc.pattern, ratio, failFast), func(t *testing.T) {
+					count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+					if tc.valid {
+						require.NoError(t, err)
+						require.Equal(t, uint64(1), count)
+					} else {
+						require.ErrorIs(t, err, ErrIntegrity)
+						require.Zero(t, count)
+					}
+				})
+			}
+		}
+	}
+}
+
 func TestCheckKviValueTerminator(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("b"))
 	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
