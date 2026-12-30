@@ -321,14 +321,14 @@ func TestGloasNodeOptimismAfterFuluForwardSync(t *testing.T) {
 	}
 }
 
-func newFuluForwardSyncBlock(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+func newForwardSyncBlock(t *testing.T, version clparams.StateVersion) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
 	t.Helper()
-	store, parent := newFuluStoreWithBlock(t)
-	store.beaconCfg.GloasForkEpoch = 1
+	store, parent := newStoreWithBlobBlock(t, version)
+	store.beaconCfg.GloasForkEpoch = store.beaconCfg.FuluForkEpoch + 1
 	store.beaconCfg.InitializeForkSchedule()
 	parent.Block.Slot = store.beaconCfg.SlotsPerEpoch - 1
 	post := state.New(store.beaconCfg)
-	post.SetVersion(clparams.FuluVersion)
+	post.SetVersion(version)
 	require.NoError(t, post.SetSlot(parent.Block.Slot))
 	store.forkGraph = &embeddedPtcVoteForkGraph{getFinalizedExecutionHashForkGraph: store.forkGraph.(*getFinalizedExecutionHashForkGraph), postState: post}
 	payload := parent.Block.Body.ExecutionPayload
@@ -342,7 +342,7 @@ func newFuluForwardSyncBlock(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBea
 }
 
 func testGloasNodeOptimismAfterFuluForwardSync(t *testing.T, prune uint64) {
-	store, parent := newFuluForwardSyncBlock(t)
+	store, parent := newForwardSyncBlock(t, clparams.FuluVersion)
 	hash := parent.Block.Body.ExecutionPayload.BlockHash
 	parentRoot := importUnverifiedBlocks(t, store, []*cltypes.SignedBeaconBlock{parent})[0]
 	require.True(t, store.IsRootOptimistic(parentRoot))
@@ -414,7 +414,7 @@ func TestGloasCarriedHashAfterFuluPrune(t *testing.T) {
 		{"no verdict", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store, parent := newFuluForwardSyncBlock(t)
+			store, parent := newForwardSyncBlock(t, clparams.FuluVersion)
 			payload := parent.Block.Body.ExecutionPayload
 			hash := payload.BlockHash
 			if tc.validated {
@@ -451,11 +451,57 @@ func TestGloasCarriedHashAfterFuluPrune(t *testing.T) {
 	}
 }
 
+func importEmptyGloasBlock(t *testing.T, store *ForkChoiceStore, parent, hash common.Hash, slot uint64) common.Hash {
+	t.Helper()
+	block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
+	block.Block.ParentRoot, block.Block.Slot = parent, slot
+	bid := block.Block.Body.SignedExecutionPayloadBid.Message
+	bid.ParentBlockRoot, bid.Slot = parent, slot
+	bid.BlockHash, bid.ParentBlockHash = common.Hash{byte(slot)}, hash
+	require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+	return mustRoot(t, block)
+}
+
+func TestGloasNodeOptimismAfterSkippedFulu(t *testing.T) {
+	store, parent := newForwardSyncBlock(t, clparams.ElectraVersion)
+	hash := parent.Block.Body.ExecutionPayload.BlockHash
+	parentRoot := importUnverifiedBlocks(t, store, []*cltypes.SignedBeaconBlock{parent})[0]
+	slot := store.beaconCfg.GloasForkEpoch * store.beaconCfg.SlotsPerEpoch
+	store.OnTick(slotStartTimeMs(store, slot+2))
+	first := importEmptyGloasBlock(t, store, parentRoot, hash, slot)
+	second := importEmptyGloasBlock(t, store, first, hash, slot+1)
+	blocks := store.forkGraph.(*embeddedPtcVoteForkGraph).blocks
+	graph := newOptimisticTestGraph(store)
+	graph.blocks = blocks
+	requireOptimistic(t, store, true, parentRoot, first, second)
+
+	check := func(name string, root common.Hash, want bool) {
+		t.Run(name+"/PENDING", func(t *testing.T) {
+			requireOptimistic(t, store, want, root)
+		})
+		t.Run(name+"/EMPTY", func(t *testing.T) {
+			require.Equal(t, want, store.IsNodeOptimistic(ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusEmpty}))
+		})
+	}
+	store.queuePrune(slot)
+	store.drainQueuedWork()
+	require.False(t, graph.IsBlockRetained(parentRoot))
+	require.True(t, graph.IsBlockRetained(first))
+	check("pruned Electra", first, true)
+	store.queuePrune(slot + 1)
+	store.drainQueuedWork()
+	require.False(t, graph.IsBlockRetained(first))
+	require.True(t, graph.IsBlockRetained(second))
+	check("pruned EMPTY", second, true)
+	store.OnHeadPayloadValidated(second, hash)
+	check("VALID", second, false)
+}
+
 func TestGloasValidHashAfterMismatchedFuluImport(t *testing.T) {
 	for _, verdict := range []string{"before prune", "after Fulu prune", "after EMPTY prune"} {
 		t.Run(verdict, func(t *testing.T) {
-			store, good := newFuluForwardSyncBlock(t)
-			_, bad := newFuluForwardSyncBlock(t)
+			store, good := newForwardSyncBlock(t, clparams.FuluVersion)
+			_, bad := newForwardSyncBlock(t, clparams.FuluVersion)
 			hash := good.Block.Body.ExecutionPayload.BlockHash
 			require.Equal(t, hash, bad.Block.Body.ExecutionPayload.BlockHash)
 			bad.Block.Body.ExecutionPayload.FeeRecipient[0] ^= 1
@@ -463,19 +509,9 @@ func TestGloasValidHashAfterMismatchedFuluImport(t *testing.T) {
 			require.NotEqual(t, roots[0], roots[1])
 			slot := good.Block.Slot + 1
 			store.OnTick(slotStartTimeMs(store, slot+2))
-			addEmpty := func(parent common.Hash, slot uint64) common.Hash {
-				t.Helper()
-				block := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.GloasVersion)
-				block.Block.ParentRoot, block.Block.Slot = parent, slot
-				bid := block.Block.Body.SignedExecutionPayloadBid.Message
-				bid.ParentBlockRoot, bid.Slot = parent, slot
-				bid.BlockHash, bid.ParentBlockHash = common.Hash{byte(slot)}, hash
-				require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
-				return mustRoot(t, block)
-			}
-			first := addEmpty(roots[0], slot)
-			second := addEmpty(first, slot+1)
-			other := addEmpty(roots[1], slot+1)
+			first := importEmptyGloasBlock(t, store, roots[0], hash, slot)
+			second := importEmptyGloasBlock(t, store, first, hash, slot+1)
+			other := importEmptyGloasBlock(t, store, roots[1], hash, slot+1)
 			blocks := store.forkGraph.(*embeddedPtcVoteForkGraph).blocks
 			graph := newOptimisticTestGraph(store)
 			graph.blocks = blocks

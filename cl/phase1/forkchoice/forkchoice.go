@@ -1819,7 +1819,7 @@ func (f *ForkChoiceStore) trackInlineAncestryLocked(root common.Hash, block *clt
 			f.mismatchedInlineAncestors.Store(root, hash)
 			return
 		}
-		if status == execution_client.PayloadStatusNone && block.Version() == clparams.FuluVersion && f.hasUnverifiedInlinePayload(root) {
+		if status == execution_client.PayloadStatusNone && f.hasUnverifiedInlinePayload(root) {
 			f.unverifiedInlineHashes.Store(hash, struct{}{})
 		}
 	}
