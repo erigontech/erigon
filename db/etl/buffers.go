@@ -406,6 +406,7 @@ func (b *sortableBuffer) sortFixedWidth() bool {
 		e.keyLen = int32(binary.BigEndian.Uint32(k))
 		e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
 	}
+	chunks := b.chunks
 	slices.SortFunc(b.entries, func(x, y entryLoc) int {
 		if c := cmp.Compare(uint32(x.keyLen), uint32(y.keyLen)); c != 0 {
 			return c
@@ -413,7 +414,8 @@ func (b *sortableBuffer) sortFixedWidth() bool {
 		if c := cmp.Compare(uint32(x.valLen), uint32(y.valLen)); c != 0 {
 			return c
 		}
-		if c := bytes.Compare(b.entryData(&x)[8:keyLen], b.entryData(&y)[8:keyLen]); c != 0 {
+		xo, yo := x.offset&(dataChunkSize-1), y.offset&(dataChunkSize-1)
+		if c := bytes.Compare(chunks[x.offset>>dataChunkBits][xo:xo+keyLen], chunks[y.offset>>dataChunkBits][yo:yo+keyLen]); c != 0 {
 			return c
 		}
 		return int(x.offset - y.offset)
