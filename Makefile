@@ -405,6 +405,10 @@ test-check-large-files:
 test-protected-paths:
 	@bash .github/workflows/scripts/protected-paths.test.sh
 
+## test-rpc-runner:                 test the RPC integration test runner script
+test-rpc-runner:
+	@bash .github/workflows/scripts/run_rpc_tests.test.sh
+
 ## test-group TEST_GROUP=<name>			run a named CI test group
 test-group: override GOTEST_PACKAGES = $(shell go list ./... | ./tools/test-groups packages $(TEST_GROUP))
 test-group: test-filtered

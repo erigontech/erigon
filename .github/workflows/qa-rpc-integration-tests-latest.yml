@@ -320,7 +320,7 @@ jobs:
           fi
 
       - name: Upload test results
-        if: always() && steps.test_step.outputs.test_executed == 'true'
+        if: always() && env.TEST_RESULT_DIR != ''
         uses: actions/upload-artifact@v7
         with:
           name: test-results
@@ -329,7 +329,7 @@ jobs:
             ${{ env.ERIGON_TESTBED_DATA_DIR }}/logs/
 
       - name: Save test results
-        if: always() && steps.test_step.outputs.report_ready == 'true'
+        if: always() && steps.test_step.outputs.test_executed == 'true' && steps.test_step.outputs.TEST_RESULT != ''
         working-directory: ${{ github.workspace }}
         env:
           TEST_RESULT: ${{ steps.test_step.outputs.TEST_RESULT }}
@@ -368,7 +368,7 @@ jobs:
           TEST_EXECUTED: ${{ steps.test_step.outputs.test_executed }}
         run: |
           if [ "$TEST_EXECUTED" != "true" ]; then
-            echo "::error::Test not executed, workflow failed for infrastructure reasons"
+            echo "::error::No RPC test ran. Check the failed step and the uploaded logs, if any."
           fi
           exit 1
 

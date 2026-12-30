@@ -121,6 +121,11 @@ rsync failed, `pause_production.py` misbehaved, or the job hit
 ::error::Test not executed, workflow failed for infrastructure reasons
 ```
 
+The `qa-rpc-integration-tests*` workflows differ: `test_executed=true` means that
+the `rpc_int` build succeeded and the tests started. The `test-results*` artifact
+is uploaded even without it, so check `rpcdaemon.log` and `output.log` there when
+`rpcdaemon` did not start or the build failed.
+
 A job killed by `timeout-minutes` (not by the driver's own deadline) shows as
 `cancelled`/`timed_out` with no report block at all — distinguish it from
 `*** Deadline reached`, which the driver writes and which *is* an Erigon bug.

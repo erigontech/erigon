@@ -24,6 +24,9 @@ RPC_VERSION="$2"
 DISABLED_TESTS="$3"
 WORKSPACE="${4:-/tmp}"
 RESULT_DIR="$5"
+if [ -n "$RESULT_DIR" ] && [ "${RESULT_DIR#/}" = "$RESULT_DIR" ]; then
+  RESULT_DIR="$PWD/$RESULT_DIR"
+fi
 TEST_TYPE="$6"
 REFERENCE_HOST="$7"
 COMPARE_ERROR_MESSAGE="$8"
@@ -146,14 +149,9 @@ set -e # Re-enable exit on error after test run
 
 # Save any results to the requested result directory if provided
 if [ -n "$RESULT_DIR" ]; then
-  results="$WORKSPACE/rpc-tests/integration/$CHAIN/results"
-  cp -R "$results" "$RESULT_DIR/"
-  # A previous run may have left a report in the destination.
-  if [ -n "${GITHUB_OUTPUT:-}" ] && [ -s "$results/test_report.json" ]; then
-    echo "report_ready=true" >> "$GITHUB_OUTPUT"
-  fi
+  cp -R "$WORKSPACE/rpc-tests/integration/$CHAIN/results" "$RESULT_DIR/"
   # Clean up the local result directory
-  rm -rf "$results"
+  rm -rf "$WORKSPACE/rpc-tests/integration/$CHAIN/results"
 fi
 
 exit "$RUN_TESTS_EXIT_CODE"
