@@ -173,19 +173,13 @@ func enableSystemCallWarmup(t *testing.T) {
 	})
 }
 
-// mempoolWarmupBALReadDB also wraps BeginRo, which the BAL warmup uses.
-type mempoolWarmupBALReadDB struct{ *mempoolWarmupReadDB }
-
-func (db mempoolWarmupBALReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
-	return db.BeginTemporalRo(ctx)
-}
-
 type warmupReads struct{ branchReads, blockingBegins atomic.Int64 }
 
-// countWarmupReads wraps db to count trie branch reads and read transactions that wait for a read permit.
-func countWarmupReads(db kv.TemporalRoDB) (mempoolWarmupBALReadDB, *warmupReads) {
+// countWarmupReads wraps db to count trie branch reads and read transactions begun without kv.WithNonBlockingAcquire:
+// those wait for a permit when the read pool is full.
+func countWarmupReads(db kv.TemporalRoDB) (*mempoolWarmupReadDB, *warmupReads) {
 	reads := new(warmupReads)
-	return mempoolWarmupBALReadDB{&mempoolWarmupReadDB{
+	return &mempoolWarmupReadDB{
 		TemporalRoDB: db,
 		domain:       kv.CommitmentDomain,
 		onRead:       func([]byte, kv.GetLatestOptions) { reads.branchReads.Add(1) },
@@ -195,7 +189,7 @@ func countWarmupReads(db kv.TemporalRoDB) (mempoolWarmupBALReadDB, *warmupReads)
 			}
 			return nil
 		},
-	}}, reads
+	}, reads
 }
 
 func TestMempoolWarmupWarmsSystemCallSlotsAndBranches(t *testing.T) {
@@ -225,7 +219,7 @@ func TestMempoolWarmupWarmsSystemCallSlotsAndBranches(t *testing.T) {
 	}, log.New())
 
 	require.True(t, warmed(), "the pass must read the system call slots and walk their trie branches")
-	require.Zero(t, reads.blockingBegins.Load(), "the system call warmup must not wait for a read transaction")
+	require.Zero(t, reads.blockingBegins.Load(), "the system call warmup must not ask for a read transaction that waits for a permit")
 }
 
 func TestMempoolWarmupRunsRoundsBesideSystemCallSlots(t *testing.T) {
@@ -236,11 +230,11 @@ func TestMempoolWarmupRunsRoundsBesideSystemCallSlots(t *testing.T) {
 		defer cancel()
 		child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
 		release := make(chan struct{})
-		held := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), onBegin: func(ctx context.Context) error {
+		held := &mempoolWarmupReadDB{onBegin: func(ctx context.Context) error {
 			<-ctx.Done()
 			<-release
 			return ctx.Err()
-		}}}
+		}}
 		var provided, passEnded atomic.Bool
 
 		go func() {
@@ -281,7 +275,7 @@ func TestWarmSystemCallsSkipsSlots(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			db, stateCache, slots := newSystemCallSlotsDB(t, child, test.contracts)
 			var begins, accountReads atomic.Int64
-			tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{
+			tracked := &mempoolWarmupReadDB{
 				TemporalRoDB: db,
 				domain:       kv.AccountsDomain,
 				onRead:       func([]byte, kv.GetLatestOptions) { accountReads.Add(1) },
@@ -289,7 +283,7 @@ func TestWarmSystemCallsSkipsSlots(t *testing.T) {
 					begins.Add(1)
 					return nil
 				},
-			}}
+			}
 
 			bra := NewBlockReadAheader()
 			bra.SetStateCache(stateCache)
@@ -313,10 +307,10 @@ func TestMempoolWarmupSkipsSystemCallSlotsWithReadAheadOff(t *testing.T) {
 	defer cancel()
 	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
 	var begins atomic.Int64
-	tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), onBegin: func(context.Context) error {
+	tracked := &mempoolWarmupReadDB{onBegin: func(context.Context) error {
 		begins.Add(1)
-		return nil
-	}}}
+		return kv.ErrReadTxLimitExceeded
+	}}
 
 	NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainOsakaConfig, nil, child, offerOnce(cancel), log.New())
 
@@ -330,10 +324,10 @@ func TestWarmSystemCallsStopsBeforeNextAccount(t *testing.T) {
 	defer cancel()
 	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
 	var accountReads atomic.Int64
-	tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), domain: kv.AccountsDomain, onRead: func([]byte, kv.GetLatestOptions) {
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), domain: kv.AccountsDomain, onRead: func([]byte, kv.GetLatestOptions) {
 		accountReads.Add(1)
 		cancel()
-	}}}
+	}}
 
 	err := NewBlockReadAheader().warmSystemCalls(ctx, tracked, chain.TestChainOsakaConfig, child)
 
@@ -348,12 +342,12 @@ func TestMempoolWarmupKeepsSystemCallReadErrorAfterCancel(t *testing.T) {
 	defer cancel()
 	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
 	readFailed := make(chan struct{})
-	failing := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{
+	failing := &mempoolWarmupReadDB{
 		TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())),
 		domain:       kv.AccountsDomain,
 		readErr:      errors.New("system account read failed"),
 		onRead:       func([]byte, kv.GetLatestOptions) { close(readFailed) },
-	}}
+	}
 	var output bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
@@ -512,6 +506,10 @@ func (db *mempoolWarmupReadDB) BeginTemporalRo(ctx context.Context) (kv.Temporal
 		return nil, kv.ErrReadTxLimitExceeded
 	}
 	return db.wrap(db.TemporalRoDB.BeginTemporalRo(ctx))
+}
+
+func (db *mempoolWarmupReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	return db.BeginTemporalRo(ctx)
 }
 
 func (db *mempoolWarmupReadDB) ViewTemporal(ctx context.Context, f func(tx kv.TemporalTx) error) error {

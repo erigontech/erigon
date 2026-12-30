@@ -983,7 +983,8 @@ func TestV3TrieKeysMatchIndependentPaths(t *testing.T) {
 func TestBatchPrefetchKeepsWarningAfterFullReadPool(t *testing.T) {
 	logs := captureWarnings(t)
 	logBatchPrefetch(t.Context(), "trie", 1, time.Now(), kv.ErrReadTxLimitExceeded)
-
 	require.Empty(t, logs.String())
-	require.False(t, prefetchFailureWarned.Load(), "a full read pool must leave the first warning to a real failure")
+
+	logBatchPrefetch(t.Context(), "state", 2, time.Now(), firstFailure(kv.ErrReadTxLimitExceeded, errors.New("storage read failed")))
+	require.Regexp(t, `batch prefetch failed.*storage read failed`, logs.String())
 }

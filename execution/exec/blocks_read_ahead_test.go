@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1230,39 +1231,37 @@ func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
 		require.Equal(t, accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(uint64(i + 1))}), cached)
 	}
 	require.Positive(t, reads.branchReads.Load(), "the warmup must walk the trie branches of the credited accounts")
-	require.Zero(t, reads.blockingBegins.Load(), "the credits pass must not wait for a read transaction")
+	require.Zero(t, reads.blockingBegins.Load(), "the credits pass must not ask for a read transaction that waits for a permit")
 }
 
 func TestBlockReadAheaderCreditsBeginAfterTxnWarmup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		enableSystemCallWarmup(t)
-		db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 		creditsBegun := make(chan struct{})
 		markCreditsBegun := sync.OnceFunc(func() { close(creditsBegun) })
 		var txnBegins atomic.Int64
 		var creditsFirst bool
-		tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(ctx context.Context) error {
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
 			if kv.IsNonBlockingAcquire(ctx) {
 				markCreditsBegun()
-				return nil
+				return nil, kv.ErrReadTxLimitExceeded
 			}
-			if txnBegins.Add(1) == 1 {
-				return nil
+			if txnBegins.Add(1) == 2 {
+				select {
+				case <-creditsBegun:
+					creditsFirst = true
+				case <-time.After(time.Second):
+				}
 			}
-			select {
-			case <-creditsBegun:
-				creditsFirst = true
-			case <-time.After(time.Second):
-			}
-			return nil
-		}}}
+			return new(commitmentRecordingTx), nil
+		}}
 		header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}}
 		body := &types.Body{Transactions: types.Transactions{
 			types.NewTransaction(0, common.Address{19: 2}, nil, 0, nil, nil),
 			types.NewTransaction(1, common.Address{19: 3}, nil, 0, nil, nil),
 		}}
 
-		NewBlockReadAheader().warmBody(t.Context(), tracked, header, body, nil, 2)
+		NewBlockReadAheader().warmBody(t.Context(), db, header, body, nil, 2)
 
 		require.Equal(t, int64(2), txnBegins.Load(), "transaction warmup workers")
 		require.False(t, creditsFirst, "the credits pass must not take a read transaction before the last transaction worker holds its own")
@@ -1287,51 +1286,66 @@ func captureWarnings(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
-// warmCredits runs the credits pass of a block without transactions; beginCredits answers its read transactions.
-func warmCredits(t *testing.T, beginCredits func() error) {
+// warmCredits runs the credits pass of a block without transactions.
+func warmCredits(t *testing.T, db kv.RoDB) {
 	enableSystemCallWarmup(t)
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(ctx context.Context) error {
-		if kv.IsNonBlockingAcquire(ctx) {
-			return beginCredits()
-		}
-		return nil
-	}}}
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}, Difficulty: *uint256.NewInt(1)}
-	NewBlockReadAheader().warmBody(t.Context(), tracked, header, &types.Body{}, nil, 1)
+	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{}, nil, 1)
 }
 
 func TestBlockReadAheaderSkipsCreditsWithoutFreeReadTx(t *testing.T) {
 	logs := captureWarnings(t)
-	var refused atomic.Int64
-	warmCredits(t, func() error {
-		refused.Add(1)
-		return kv.ErrReadTxLimitExceeded
-	})
+	db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) { return nil, kv.ErrReadTxLimitExceeded }}
 
-	require.Positive(t, refused.Load(), "the credits pass must try to begin a read transaction")
+	warmCredits(t, db)
+
+	require.Positive(t, db.calls.Load(), "the credits pass must try to begin a read transaction")
 	require.Empty(t, logs.String())
 }
 
 func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
-	logs := captureWarnings(t)
-	warmCredits(t, func() error { return errors.Join(kv.ErrReadTxLimitExceeded, errors.New("database read failed")) })
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(false))
+		defer func(prev bool) { mmap.BatchPrefetch = prev }(mmap.BatchPrefetch)
+		mmap.BatchPrefetch = false
+		logs := captureWarnings(t)
+		var begins atomic.Int64
+		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+			if begins.Add(1) == 1 {
+				return nil, kv.ErrReadTxLimitExceeded
+			}
+			time.Sleep(time.Second)
+			return nil, errors.New("database read failed")
+		}}
 
-	require.Regexp(t, `block credits failed.*database read failed`, logs.String())
+		warmCredits(t, db)
+
+		require.Equal(t, int64(2), begins.Load(), "the trie and the state warmup each begin one read transaction")
+		require.Regexp(t, `block credits failed.*database read failed`, logs.String())
+	})
 }
 
 func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
 	enableSystemCallWarmup(t)
-	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx := new(commitmentRecordingTx)
+	var txnBegins atomic.Int64
+	db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
+		if kv.IsNonBlockingAcquire(ctx) {
+			return nil, kv.ErrReadTxLimitExceeded
+		}
+		txnBegins.Add(1)
+		return tx, nil
+	}}
 	txns := make(types.Transactions, 4)
 	for i := range txns {
 		txns[i] = types.NewTransaction(uint64(i), common.Address{19: byte(i + 1)}, nil, 0, nil, nil)
 	}
 	header := &types.Header{Number: *uint256.NewInt(1)}
 
-	require.NotPanics(t, func() {
-		NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
-	})
+	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
+
+	require.Equal(t, int64(len(txns)), txnBegins.Load(), "transaction warmup workers")
+	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains, "the warmup must read every transaction recipient")
 }
 
 func TestBlockCredits(t *testing.T) {

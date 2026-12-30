@@ -555,11 +555,12 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 		}
 		return balCommitmentWarmupKeys(bal)
 	})
-	var group errgroup.Group
+	var group sync.WaitGroup
+	var trieErr, stateErr error
 	hexWarmups := balHexTrieWarmups(execctx.PickTrieVariant())
 	if dbg.TrieBALWarmupers > 0 && hexWarmups {
-		group.Go(func() error {
-			return warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
+		group.Go(func() {
+			trieErr = warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
 		})
 	}
 	var cold coldState
@@ -568,13 +569,12 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 		if !hexWarmups {
 			prefetchTrie = prefetchBALCommitmentV3
 		}
-		group.Go(func() error {
+		group.Go(func() {
 			prefetchTrie(ctx, db, trieKeys())
-			return nil
 		})
 		cold = stateKeysCold(ctx, db, bal)
 	}
-	group.Go(func() error {
+	group.Go(func() {
 		warm, warmTasks, warmWorkers := bal, tasks, balWorkers
 		if cold.any() {
 			var stripped bool
@@ -582,9 +582,10 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 				warmTasks, warmWorkers = makeBALWarmupPlan(warm, workers)
 			}
 		}
-		return bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
+		stateErr = bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
 	})
-	return group.Wait()
+	group.Wait()
+	return firstFailure(stateErr, trieErr)
 }
 
 // balAccounts returns the BAL without its storage changes and reads.
