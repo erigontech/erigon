@@ -215,6 +215,31 @@ func (db snapshotOnSchemaCheck) AllTables() kv.TableCfg {
 	return db.RwDB.AllTables()
 }
 
+func TestNewReleasesDBOnUnsupportedCommitmentFile(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
+	require.NoError(t, err)
+	defer stack.Close()
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
+	}))
+	db.Close()
+	const name = "v4.0-commitment.0-1.kv"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	for range 2 {
+		cfg := ethconfig.Defaults
+		cfg.Dirs = dirs
+		cfg.Snapshot.NoDownloader = true
+		cfg.WarmupKzgCtxOnInit = false
+		_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+		require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+		require.ErrorContains(t, err, name)
+	}
+}
+
 func TestSetUpBlockReaderRefusesLateCommitmentFile(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	name := "v3.0-commitment.0-1.kv"

@@ -206,8 +206,15 @@ var mustSupportLogOnce sync.Once
 // MustSupport panics if ver is unsupported: older than MinSupported, or a newer
 // major than Current (a newer minor within a supported major is allowed).
 func (v Versions) MustSupport(ver Version, filename string) {
+	if err := v.CheckSupported(ver, filename); err != nil {
+		mustSupportLogOnce.Do(func() { log.Error(err.Error()) })
+		panic(err.Error())
+	}
+}
+
+func (v Versions) CheckSupported(ver Version, filename string) error {
 	if v.Supports(ver) {
-		return
+		return nil
 	}
 	var msg string
 	if ver.Less(v.MinSupported) {
@@ -221,8 +228,7 @@ func (v Versions) MustSupport(ver Version, filename string) {
 			filename, v.Current.Major,
 		)
 	}
-	mustSupportLogOnce.Do(func() { log.Error(msg) })
-	panic(msg)
+	return fmt.Errorf("%w: %s", ErrVersionIsNotSupported, msg)
 }
 
 // FindFilesWithVersionsByPattern returns the highest-version file matching pattern.

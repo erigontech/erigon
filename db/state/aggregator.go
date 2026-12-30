@@ -724,6 +724,7 @@ func (a *Aggregator) ReloadFiles() error {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.closeDirtyFiles()
+	a.recalcVisibleFiles(nil)
 	return a.openFolder()
 }
 

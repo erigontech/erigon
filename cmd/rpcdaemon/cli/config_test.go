@@ -136,9 +136,11 @@ func TestRemoteServicesRefusesUnsupportedCommitmentFile(t *testing.T) {
 	}))
 	db.Close()
 	cfg := &httpcfg.HttpCfg{WithDatadir: true, Dirs: dirs, DBReadConcurrency: 2, PrivateApiAddr: "127.0.0.1:0"}
-	_, _, _, _, _, _, _, _, err := RemoteServices(t.Context(), cfg, log.New(), func() {})
-	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
-	require.ErrorContains(t, err, name)
+	for range 2 {
+		_, _, _, _, _, _, _, _, err := RemoteServices(t.Context(), cfg, log.New(), func() {})
+		require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+		require.ErrorContains(t, err, name)
+	}
 }
 
 func TestReopenSnapshotsKeepsRunningOnReadError(t *testing.T) {
@@ -155,7 +157,7 @@ func TestReopenSnapshotsKeepsRunningOnReadError(t *testing.T) {
 	require.False(t, logged)
 }
 
-func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
+func TestReopenSnapshotsStopsOnIncompatibleCommitmentFiles(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
 	for _, tc := range []struct {
 		name string
@@ -164,6 +166,7 @@ func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
 		late bool
 		stop bool
 	}{
+		{name: "future version", v3: true, file: "v4.0-commitment.0-1.kv", stop: true},
 		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
 		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
 		{name: "legacy file after v3 check", v3: true, file: "v2.0-commitment.0-1.kv", late: true, stop: true},

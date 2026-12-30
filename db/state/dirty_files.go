@@ -351,8 +351,16 @@ func checkFileVersions(names []string, base, ext string, supported version.Versi
 			continue
 		}
 		v, err := version.ParseVersion(name)
-		if err != nil || !supported.Supports(v) {
-			return fmt.Errorf("snapshot %s: %w (supported %s to v%d.x)", name, version.ErrVersionIsNotSupported, supported.MinSupported, supported.Current.Major)
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w: %w", name, version.ErrVersionIsNotSupported, err)
+		}
+		if err := supported.CheckSupported(v, name); err != nil {
+			if v.Major <= 3 {
+				if mismatch := checkCommitmentFileTrie(name, v.Major); mismatch != nil {
+					return fmt.Errorf("%w: %w", version.ErrVersionIsNotSupported, mismatch)
+				}
+			}
+			return err
 		}
 	}
 	return nil
