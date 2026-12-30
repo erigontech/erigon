@@ -18,7 +18,6 @@ package chain_test
 
 import (
 	"maps"
-	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -486,15 +485,17 @@ func TestBSCIsPasteur(t *testing.T) {
 	assert.False(t, cfg.IsPasteur(*cfg.LondonBlock-1, *cfg.PasteurTime))
 }
 
-func TestBSCHasNoJenner(t *testing.T) {
+func TestBSCIsJenner(t *testing.T) {
 	t.Parallel()
 
 	spec, err := chainspec.ChainSpecByName(networkname.BSC)
 	require.NoError(t, err)
 	cfg := spec.Config
 
-	assert.Nil(t, cfg.JennerTime)
-	assert.False(t, cfg.IsJenner(math.MaxUint64, math.MaxUint64))
+	require.NotNil(t, cfg.JennerTime)
+	assert.Equal(t, uint64(1796697000), *cfg.JennerTime)
+	assert.False(t, cfg.IsJenner(*cfg.LondonBlock, 1796696999))
+	assert.True(t, cfg.IsJenner(*cfg.LondonBlock, 1796697000))
 }
 
 func TestBSCPasteurPrecompiles(t *testing.T) {
