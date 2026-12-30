@@ -197,7 +197,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	if !detected {
 		return errors.New("commitment import-pbt: target is not a v3 hex datadir")
 	}
-	statecfg.ConfigureCommitmentV3Records(true)
+	statecfg.SetCommitmentV3(true)
 	requestedHash := statecfg.BinCommitmentHash
 	if requestedHash == "" {
 		requestedHash = meta.HashSuite
@@ -270,7 +270,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	}
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ConfigureCommitmentV3Records(true)
+	statecfg.SetCommitmentV3(true)
 	statecfg.BinCommitmentHash = meta.HashSuite
 	if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
 		return err
@@ -284,74 +284,43 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	if err != nil {
 		return err
 	}
-	defer stageRaw.Close()
-	targetAgg, err := openPBTState(ctx, stageDirs, finalSettings, stageRaw, logger)
-	if err != nil {
-		return err
-	}
-	defer targetAgg.Close()
-	targetDB, err := dbtemporal.New(stageRaw, targetAgg, nil)
-	if err != nil {
-		return err
-	}
-	defer targetDB.Close()
-	targetTx, err := targetDB.BeginTemporalRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer targetTx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(ctx, targetTx, logger, execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(kv.CommitmentBinDomain), execctx.WithoutCommitmentSeek())
-	if err != nil {
-		return err
-	}
-	writer, err := dbstate.NewPBinRangeWriterWithinFiles(targetAgg, kv.CommitmentBinDomain, meta.TxNum)
-	if err != nil {
-		domains.Close()
-		return err
-	}
-	var artifactRoot common.Hash
-	root, err := writer.WriteAtBlock(ctx, targetTx, domains, func(emit func(dbstate.PBinLeaf) error) error {
-		var streamErr error
-		artifactRoot, streamErr = dbstate.ForEachPBinArtifactLeaf(snapshot, snapshotInfo.Size(), eip8297.HashBytes, func(leaf dbstate.PBinLeaf) error {
-			leaf.Stamp = writer.PBinLeafStamp()
-			return emit(leaf)
-		})
-		return streamErr
-	}, meta.Block)
-	if err != nil {
-		domains.Close()
-		return err
-	}
-	checkpointState := writer.PBinCommitmentState()
-	checkpointInFiles := writer.PBinCommitmentStateInFiles()
-	var checkpointKey []byte
-	if !checkpointInFiles {
-		checkpointKey = append(binary.BigEndian.AppendUint64(nil, ^(meta.TxNum/targetAgg.StepSize())), commitment.KeyCommitmentState...)
-		if err := domains.DomainPut(kv.CommitmentBinDomain, targetTx, commitment.KeyCommitmentState, checkpointState, meta.TxNum, nil); err != nil {
+	root := common.HexToHash(meta.PBTRoot)
+	var checkpoint pbtImportCheckpoint
+	err = withPBTImportTx(ctx, stageRaw, stageDirs, finalSettings, logger, func(tx kv.TemporalRwTx, agg *dbstate.Aggregator, domains *execctx.SharedDomains) error {
+		writer, err := dbstate.NewPBinRangeWriterWithinFiles(agg, kv.CommitmentBinDomain, meta.TxNum)
+		if err != nil {
 			domains.Close()
 			return err
 		}
-		if err := domains.Flush(ctx, targetTx); err != nil {
-			domains.Close()
+		var artifactRoot common.Hash
+		writtenRoot, err := writer.WriteAtBlock(ctx, tx, domains, func(emit func(dbstate.PBinLeaf) error) error {
+			var streamErr error
+			artifactRoot, streamErr = dbstate.ForEachPBinArtifactLeaf(snapshot, snapshotInfo.Size(), eip8297.HashBytes, func(leaf dbstate.PBinLeaf) error {
+				leaf.Stamp = writer.PBinLeafStamp()
+				return emit(leaf)
+			})
+			return streamErr
+		}, meta.Block)
+		if err == nil && !writer.PBinCommitmentStateInFiles() {
+			checkpoint.key = append(binary.BigEndian.AppendUint64(nil, ^(meta.TxNum/agg.StepSize())), commitment.KeyCommitmentState...)
+			checkpoint.state = writer.PBinCommitmentState()
+			err = checkpoint.put(ctx, tx, domains, meta.TxNum)
+		}
+		domains.Close()
+		if err != nil {
 			return err
 		}
-	}
-	domains.Close()
-	wantRoot := common.HexToHash(meta.PBTRoot)
-	if root != artifactRoot || root != wantRoot {
-		return fmt.Errorf("commitment import-pbt: written root %s differs from artifact root %s or metadata root %s", root, artifactRoot, wantRoot)
-	}
-	if checkpointInFiles {
-		targetTx.Rollback()
-	} else if err := targetTx.Commit(); err != nil {
+		if writtenRoot != artifactRoot || writtenRoot != root {
+			return fmt.Errorf("commitment import-pbt: written root %s differs from artifact root %s or metadata root %s", writtenRoot, artifactRoot, root)
+		}
+		if checkpoint.key == nil {
+			return nil
+		}
+		return tx.Commit()
+	})
+	if err != nil {
 		return err
 	}
-	targetDB.Close()
-	targetAgg.Close()
-	stageRaw.Close()
 	if err := verifyPBTImportRows(ctx, stageDirs, finalSettings, logger, dirs.Chaindata); err != nil {
 		return err
 	}
@@ -388,7 +357,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		if !settingsWritten {
 			cleanupErr := removePBTImportFiles(moved)
 			if checkpointWritten {
-				cleanupErr = errors.Join(cleanupErr, removePBTImportCheckpoint(ctx, dirs, meta, checkpointKey))
+				cleanupErr = errors.Join(cleanupErr, removePBTImportCheckpoint(ctx, dirs, meta, checkpoint.key))
 			}
 			if cleanupErr == nil {
 				_ = dbstate.RemovePBTImportMarker(dirs)
@@ -402,7 +371,7 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 			return err
 		}
 	}
-	if err := writePBTImportCheckpoint(ctx, dirs, finalSettings, checkpointState, !checkpointInFiles, meta.TxNum, common.HexToHash(meta.BlockHash), meta.Block, root, logger); err != nil {
+	if err := writePBTImportCheckpoint(ctx, dirs, finalSettings, meta, checkpoint, logger); err != nil {
 		return err
 	}
 	checkpointWritten = true
@@ -456,19 +425,31 @@ func removePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, meta pbtI
 	})
 }
 
-func writePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, state []byte, writeState bool, txNum uint64, blockHash common.Hash, blockNum uint64, root common.Hash, logger log.Logger) error {
-	rawDB, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Open(ctx)
-	if err != nil {
-		return fmt.Errorf("commitment import-pbt: open target for checkpoint: %w", err)
+type pbtImportCheckpoint struct {
+	key   []byte
+	state []byte
+}
+
+func (c pbtImportCheckpoint) put(ctx context.Context, tx kv.TemporalRwTx, domains *execctx.SharedDomains, txNum uint64) error {
+	if c.key == nil {
+		return nil
 	}
-	defer rawDB.Close()
-	agg, err := openPBTState(ctx, dirs, settings, rawDB, logger)
-	if err != nil {
+	if err := domains.DomainPut(kv.CommitmentBinDomain, tx, commitment.KeyCommitmentState, c.state, txNum, nil); err != nil {
 		return err
 	}
-	defer agg.Close()
+	return domains.Flush(ctx, tx)
+}
+
+func withPBTImportTx(ctx context.Context, rawDB kv.RwDB, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, logger log.Logger, f func(kv.TemporalRwTx, *dbstate.Aggregator, *execctx.SharedDomains) error) error {
+	agg, err := openPBTState(ctx, dirs, settings, rawDB, logger)
+	if err != nil {
+		rawDB.Close()
+		return err
+	}
 	db, err := dbtemporal.New(rawDB, agg, nil)
 	if err != nil {
+		agg.Close()
+		rawDB.Close()
 		return err
 	}
 	defer db.Close()
@@ -484,19 +465,25 @@ func writePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, settings *
 	if err != nil {
 		return err
 	}
-	defer domains.Close()
-	if writeState {
-		if err := domains.DomainPut(kv.CommitmentBinDomain, tx, commitment.KeyCommitmentState, state, txNum, nil); err != nil {
+	return f(tx, agg, domains)
+}
+
+func writePBTImportCheckpoint(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, meta pbtImportMeta, checkpoint pbtImportCheckpoint, logger log.Logger) error {
+	rawDB, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Open(ctx)
+	if err != nil {
+		return fmt.Errorf("commitment import-pbt: open target for checkpoint: %w", err)
+	}
+	return withPBTImportTx(ctx, rawDB, dirs, settings, logger, func(tx kv.TemporalRwTx, _ *dbstate.Aggregator, domains *execctx.SharedDomains) error {
+		defer domains.Close()
+		if err := checkpoint.put(ctx, tx, domains, meta.TxNum); err != nil {
 			return err
 		}
-		if err := domains.Flush(ctx, tx); err != nil {
+		root := common.HexToHash(meta.PBTRoot)
+		if err := rawdb.WriteShadowStateRoot(tx, common.HexToHash(meta.BlockHash), meta.Block, root[:]); err != nil {
 			return err
 		}
-	}
-	if err := rawdb.WriteShadowStateRoot(tx, blockHash, blockNum, root[:]); err != nil {
-		return err
-	}
-	return tx.Commit()
+		return tx.Commit()
+	})
 }
 
 func readPBTImportMeta(snapshotPath string) (pbtImportMeta, error) {

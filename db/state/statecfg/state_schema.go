@@ -464,10 +464,6 @@ func EnableCommitmentV3Records(c *DomainCfg) {
 	c.Hist.FileVersion.DataV = version.Versions{Current: version.V3_0, MinSupported: version.V3_0}
 }
 
-func ConfigureCommitmentV3Records(enabled bool) {
-	SetCommitmentV3(enabled)
-}
-
 func DisableCommitmentV3Records(c *DomainCfg) {
 	c.CommitmentV3Records = false
 	c.Accessors = legacyCommitmentDomain.Accessors

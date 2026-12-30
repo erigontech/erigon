@@ -119,25 +119,12 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	require.NoError(t, err)
 	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
 	selectPBTCommandSuite(t)
-	reopened := execmoduletester.New(
-		t,
-		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
-		execmoduletester.WithGenesisSpec(node.Genesis),
-		execmoduletester.WithKey(node.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	reopened := reopenPBTDual(t, node)
 	attachedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	shadowRoot := func(db kv.RoDB, hash common.Hash, block uint64) []byte {
 		t.Helper()
-		var root []byte
-		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-			value, err := rawdb.ReadShadowStateRoot(tx, hash, block)
-			root = bytes.Clone(value)
-			return err
-		}))
+		root := readPBTShadowRoot(t, db, hash, block)
 		require.NotEmpty(t, root)
 		return root
 	}
@@ -179,7 +166,14 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	require.True(t, wideRange, "the reopened aggregator must merge a range wider than one step")
 	reopened.Close()
 	selectPBTCommandSuite(t)
-	merged := execmoduletester.New(
+	merged := reopenPBTDual(t, node)
+	assertPBTAttachHistory(t, merged, dual.Tester, lastTxNum)
+	merged.Close()
+}
+
+func reopenPBTDual(t *testing.T, node *execmoduletester.PBTAcceptanceChain) *execmoduletester.ExecModuleTester {
+	t.Helper()
+	return execmoduletester.New(
 		t,
 		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
 		execmoduletester.WithGenesisSpec(node.Genesis),
@@ -188,29 +182,21 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 		execmoduletester.WithoutGenesisCommit(),
 		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
 	)
-	assertPBTAttachHistory(t, merged, dual.Tester, lastTxNum)
-	merged.Close()
+}
+
+func readPBTShadowRoot(t *testing.T, db kv.RoDB, hash common.Hash, block uint64) []byte {
+	t.Helper()
+	var root []byte
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		value, err := rawdb.ReadShadowStateRoot(tx, hash, block)
+		root = bytes.Clone(value)
+		return err
+	}))
+	return root
 }
 
 func TestPBTAttachPostForkBlockEndShadowRoot(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
 	require.NoError(t, err)
 	blockNum, txNum, ok, err := settings.ConversionPoint()
@@ -224,39 +210,15 @@ func TestPBTAttachPostForkBlockEndShadowRoot(t *testing.T) {
 	attached := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
 	defer attached.Close()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
-	var attachedRoot, dualRoot []byte
-	require.NoError(t, attached.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		attachedRoot, err = rawdb.ReadShadowStateRoot(tx, node.Chain.Blocks[blockNum-1].Hash(), blockNum)
-		return err
-	}))
-	require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		dualRoot, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[blockNum-1].Hash(), blockNum)
-		return err
-	}))
+	attachedRoot := readPBTShadowRoot(t, attached, node.Chain.Blocks[blockNum-1].Hash(), blockNum)
+	dualRoot := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[blockNum-1].Hash(), blockNum)
 	require.NotEmpty(t, attachedRoot)
 	require.Equal(t, dualRoot, attachedRoot)
 	require.Equal(t, uint64(7), txNum)
 }
 
 func TestPBTAttachSkipVerifyRefusesPostForkPoint(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	require.NoError(t, attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), pbtAttachHooks{skipVerify: true}))
 }
 
@@ -277,12 +239,8 @@ func TestPBTAttachRejectsCorruptedPublishedBinaryRowsWithoutMutation(t *testing.
 	require.Equal(t, before, snapshotTree(t, source.DataDir))
 }
 
-type pbtAttachRejectFixture struct {
-	node      *execmoduletester.PBTAcceptanceChain
-	published string
-}
-
-func newPBTAttachRejectFixture(t *testing.T, resetExecution bool) pbtAttachRejectFixture {
+func newPBTAttachFixture(t *testing.T, resetExecution bool) (*execmoduletester.PBTAcceptanceChain, string) {
+	t.Helper()
 	selectPBTCommandSuite(t)
 	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
 	require.NoError(t, err)
@@ -301,7 +259,7 @@ func newPBTAttachRejectFixture(t *testing.T, resetExecution bool) pbtAttachRejec
 	selectPBTCommandSuite(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
-	return pbtAttachRejectFixture{node: node, published: published}
+	return node, published
 }
 
 func TestPBTAttachRejectsWithoutMutation(t *testing.T) {
@@ -350,30 +308,14 @@ func TestPBTAttachRejectsWithoutMutation(t *testing.T) {
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			fixture := newPBTAttachRejectFixture(t, test.resetExecution)
-			test.check(t, fixture.node, fixture.published)
+			node, published := newPBTAttachFixture(t, test.resetExecution)
+			test.check(t, node, published)
 		})
 	}
 }
 
 func TestPBTAttachRejectsStateBeyondCheckpointWithoutMutation(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
 	require.NoError(t, err)
 	_, conversionTx, ok, err := settings.ConversionPoint()
@@ -408,59 +350,26 @@ func TestPBTAttachRejectsStateBeyondCheckpointWithoutMutation(t *testing.T) {
 	doms.Close()
 	require.NoError(t, tx.Commit())
 	m.Close()
-	err = attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
-	require.NoError(t, err)
+	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 	resetPBTAcceptanceExecution(t, node)
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 	dual, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
 	require.NoError(t, err)
 	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
-	reopened := execmoduletester.New(
-		t,
-		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
-		execmoduletester.WithGenesisSpec(node.Genesis),
-		execmoduletester.WithKey(node.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	reopened := reopenPBTDual(t, node)
 	defer reopened.Close()
 	require.NoError(t, reopened.ReExecuteTo(t.Context(), node.Chain.TopBlock.NumberU64()))
 	attachedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	for block := uint64(1); block <= node.Chain.TopBlock.NumberU64(); block++ {
-		var attachedRoot, dualRoot []byte
-		require.NoError(t, attachedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			attachedRoot, err = rawdb.ReadShadowStateRoot(tx, node.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
-		require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			dualRoot, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		attachedRoot := readPBTShadowRoot(t, attachedRaw, node.Chain.Blocks[block-1].Hash(), block)
+		dualRoot := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[block-1].Hash(), block)
 		require.Equal(t, dualRoot, attachedRoot, "shadow root at block %d", block)
 	}
 }
 
 func TestPBTAttachRejectsNodeHexStateMismatchWithoutMutation(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	hooks := pbtAttachHooks{hexRoot: func(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, blockNum, txNum uint64, logger log.Logger) (common.Hash, bool, error) {
 		if dirs.DataDir == published {
 			return common.Hash{0xaa}, true, nil
@@ -468,7 +377,7 @@ func TestPBTAttachRejectsNodeHexStateMismatchWithoutMutation(t *testing.T) {
 		return pbtAttachHexRoot(ctx, dirs, settings, blockNum, txNum, logger)
 	}}
 	before := snapshotTree(t, node.Tester.Dirs.DataDir)
-	err = attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), hooks)
+	err := attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), hooks)
 	require.ErrorContains(t, err, "published hex root")
 	require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
 }
@@ -514,22 +423,7 @@ func TestPBTAttachRejectsDifferentPublishedGenesis(t *testing.T) {
 }
 
 func TestPBTAttachRunsGenesisValidation(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	rawDB := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
 	genesisHash := common.Hash{0xff}
 	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -540,29 +434,13 @@ func TestPBTAttachRunsGenesisValidation(t *testing.T) {
 	}))
 	rawDB.Close()
 	before := snapshotTree(t, node.Tester.Dirs.DataDir)
-	err = attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
+	err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
 	require.ErrorContains(t, err, "genesis hash")
 	require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
 }
 
 func TestPBTAttachRejectsMissingPublishedGenesis(t *testing.T) {
-	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	buildPBTAcceptanceFilesAt(t, node, 7)
-	resetPBTAcceptanceExecution(t, node)
-	node.Tester.Close()
-
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	copyPBTStateSalt(t, node, source)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
-	buildPBTAcceptanceFiles(t, source)
-	source.Tester.Close()
-	selectPBTCommandSuite(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	node, published := newPBTAttachFixture(t, true)
 	require.NoError(t, filepath.WalkDir(datadir.Open(published).Snap, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil || entry.IsDir() || !strings.Contains(entry.Name(), "headers") {
 			return walkErr
@@ -570,7 +448,7 @@ func TestPBTAttachRejectsMissingPublishedGenesis(t *testing.T) {
 		return dir.RemoveFile(path)
 	}))
 	before := snapshotTree(t, node.Tester.Dirs.DataDir)
-	err = attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
+	err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
 	require.ErrorContains(t, err, "published genesis is missing")
 	require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
 }
@@ -622,32 +500,14 @@ func TestPBTAttachAcceptanceAtMidBlockConversionPoint(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
 	selectPBTCommandSuite(t)
-	reopened := execmoduletester.New(
-		t,
-		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
-		execmoduletester.WithGenesisSpec(node.Genesis),
-		execmoduletester.WithKey(node.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	reopened := reopenPBTDual(t, node)
 	assertPBTAttachHistory(t, reopened, dual.Tester, conversionTx)
 	for block := conversionBlock; block <= node.Chain.TopBlock.NumberU64(); block++ {
 		require.NoError(t, reopened.ReExecuteTo(t.Context(), block))
 		attachedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
-		var attachedRoot []byte
-		require.NoError(t, attachedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			attachedRoot, err = rawdb.ReadShadowStateRoot(tx, node.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		attachedRoot := readPBTShadowRoot(t, attachedRaw, node.Chain.Blocks[block-1].Hash(), block)
 		dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
-		var dualRoot []byte
-		require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			dualRoot, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		dualRoot := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[block-1].Hash(), block)
 		require.Equal(t, dualRoot, attachedRoot)
 	}
 	assertPBTAttachHistory(t, reopened, dual.Tester, pbtAcceptanceLastTxNum(t, reopened))
@@ -664,48 +524,15 @@ func TestPBTReplayMatchesConvertedState(t *testing.T) {
 	selectPBTCommandSuite(t)
 	require.NoError(t, convertPBT(t.Context(), converted.Tester.Dirs.DataDir, convertedOutput, true, "", log.New()))
 
-	convertedRaw := dbCfg(dbcfg.ChainDB, converted.Tester.Dirs.Chaindata).MustOpen()
-	convertedSettings, err := dbstate.ReadErigonDBSettings(datadir.Open(convertedOutput))
-	require.NoError(t, err)
-	convertedAgg := dbstate.New(datadir.Open(convertedOutput)).WithErigonDBSettings(convertedSettings).Logger(log.New()).MustOpen(t.Context())
-	require.NoError(t, convertedAgg.OpenFolder(convertedRaw))
-	convertedDB, err := dbtemporal.New(convertedRaw, convertedAgg, nil)
-	require.NoError(t, err)
-	convertedTx, err := convertedDB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer convertedTx.Rollback()
-	convertedExport := filepath.Join(t.TempDir(), "converted-export")
-	require.NoError(t, app.RunExportPBT(t.Context(), convertedTx, func(block uint64) (*types.Header, error) {
-		return converted.Chain.Headers[block-1], nil
-	}, convertedExport, log.New()))
-	convertedTx.Rollback()
-	convertedDB.Close()
-	convertedAgg.Close()
-	convertedRaw.Close()
+	convertedDigest := exportConvertedPBTDigest(t, convertedOutput, converted.Tester.Dirs.Chaindata, converted)
 
 	replayed, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
 	require.NoError(t, err)
 	require.NoError(t, replayed.Tester.InsertChain(replayed.Chain))
 	require.NoError(t, rawdbreset.ResetExec(t.Context(), replayed.Tester.DB))
 	require.NoError(t, replayed.Tester.ReExecuteTo(t.Context(), replayed.Chain.TopBlock.NumberU64()))
-	replayedTx, err := replayed.Tester.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer replayedTx.Rollback()
-	replayedExport := filepath.Join(t.TempDir(), "replayed-export")
-	require.NoError(t, app.RunExportPBT(t.Context(), replayedTx, func(block uint64) (*types.Header, error) {
-		return replayed.Chain.Headers[block-1], nil
-	}, replayedExport, log.New()))
-	replayedTx.Rollback()
-
-	convertedMeta := make(map[string]any)
-	replayedMeta := make(map[string]any)
-	convertedMetaBytes, err := os.ReadFile(filepath.Join(convertedExport, "pbt-snapshot.meta.json"))
-	require.NoError(t, err)
-	replayedMetaBytes, err := os.ReadFile(filepath.Join(replayedExport, "pbt-snapshot.meta.json"))
-	require.NoError(t, err)
-	require.NoError(t, json.Unmarshal(convertedMetaBytes, &convertedMeta))
-	require.NoError(t, json.Unmarshal(replayedMetaBytes, &replayedMeta))
-	require.Equal(t, convertedMeta["snapshotDigest"], replayedMeta["snapshotDigest"])
+	replayedExport := exportPBTAcceptance(t, replayed.Tester.DB, replayed)
+	require.Equal(t, convertedDigest, readPBTSnapshotDigest(t, replayedExport))
 }
 
 func TestPBTAttachedReplayMatchesConvertedState(t *testing.T) {
@@ -734,26 +561,11 @@ func TestPBTAttachedReplayMatchesConvertedState(t *testing.T) {
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 
 	selectPBTCommandSuite(t)
-	reopened := execmoduletester.New(
-		t,
-		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
-		execmoduletester.WithGenesisSpec(node.Genesis),
-		execmoduletester.WithKey(node.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	reopened := reopenPBTDual(t, node)
 	for block := conversionBlock + 1; block <= node.Chain.TopBlock.NumberU64(); block++ {
 		require.NoError(t, reopened.ReExecuteTo(t.Context(), block))
 	}
-	attachedExport := filepath.Join(t.TempDir(), "attached-export")
-	attachedTx, err := reopened.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(attachedTx.Rollback)
-	require.NoError(t, app.RunExportPBT(t.Context(), attachedTx, func(block uint64) (*types.Header, error) {
-		return node.Chain.Headers[block-1], nil
-	}, attachedExport, log.New()))
-	attachedTx.Rollback()
+	attachedExport := exportPBTAcceptance(t, reopened.DB, node)
 	reopened.Close()
 
 	selectPBTHexCommandSuite(t)
@@ -766,14 +578,10 @@ func TestPBTAttachedReplayMatchesConvertedState(t *testing.T) {
 	convertedOutput := filepath.Join(t.TempDir(), "converted")
 	require.NoError(t, convertPBT(t.Context(), converted.Tester.Dirs.DataDir, convertedOutput, true, "", log.New()))
 	convertedDigest := exportConvertedPBTDigest(t, convertedOutput, converted.Tester.Dirs.Chaindata, converted)
-	attachedMetaBytes, err := os.ReadFile(filepath.Join(attachedExport, "pbt-snapshot.meta.json"))
-	require.NoError(t, err)
-	var attachedMeta map[string]any
-	require.NoError(t, json.Unmarshal(attachedMetaBytes, &attachedMeta))
-	require.Equal(t, convertedDigest, attachedMeta["snapshotDigest"])
+	require.Equal(t, convertedDigest, readPBTSnapshotDigest(t, attachedExport))
 }
 
-func exportConvertedPBTDigest(t *testing.T, output, rawPath string, fixture *execmoduletester.PBTAcceptanceChain) any {
+func exportConvertedPBTDigest(t *testing.T, output, rawPath string, fixture *execmoduletester.PBTAcceptanceChain) string {
 	t.Helper()
 	convertedRaw := dbCfg(dbcfg.ChainDB, rawPath).MustOpen()
 	convertedSettings, err := dbstate.ReadErigonDBSettings(datadir.Open(output))
@@ -782,22 +590,33 @@ func exportConvertedPBTDigest(t *testing.T, output, rawPath string, fixture *exe
 	require.NoError(t, convertedAgg.OpenFolder(convertedRaw))
 	convertedDB, err := dbtemporal.New(convertedRaw, convertedAgg, nil)
 	require.NoError(t, err)
-	convertedTx, err := convertedDB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer convertedTx.Rollback()
-	convertedExport := filepath.Join(t.TempDir(), "converted-export")
-	require.NoError(t, app.RunExportPBT(t.Context(), convertedTx, func(block uint64) (*types.Header, error) {
-		return fixture.Chain.Headers[block-1], nil
-	}, convertedExport, log.New()))
-	convertedTx.Rollback()
+	convertedExport := exportPBTAcceptance(t, convertedDB, fixture)
 	convertedDB.Close()
 	convertedAgg.Close()
 	convertedRaw.Close()
-	metaBytes, err := os.ReadFile(filepath.Join(convertedExport, "pbt-snapshot.meta.json"))
+	return readPBTSnapshotDigest(t, convertedExport)
+}
+
+func exportPBTAcceptance(t *testing.T, db kv.TemporalRoDB, fixture *execmoduletester.PBTAcceptanceChain) string {
+	t.Helper()
+	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
-	var meta map[string]any
+	defer tx.Rollback()
+	output := filepath.Join(t.TempDir(), "export")
+	require.NoError(t, app.RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
+		return fixture.Chain.Headers[block-1], nil
+	}, output, log.New()))
+	return output
+}
+
+func readPBTSnapshotDigest(t *testing.T, output string) string {
+	t.Helper()
+	metaBytes, err := os.ReadFile(filepath.Join(output, "pbt-snapshot.meta.json"))
+	require.NoError(t, err)
+	var meta pbtImportMeta
 	require.NoError(t, json.Unmarshal(metaBytes, &meta))
-	return meta["snapshotDigest"]
+	require.NotEmpty(t, meta.SnapshotDigest)
+	return meta.SnapshotDigest
 }
 
 func copyPBTStateSalt(t *testing.T, node, source *execmoduletester.PBTAcceptanceChain) {

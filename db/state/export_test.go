@@ -51,14 +51,6 @@ func (a *Aggregator) DirtyFilesLockFreeForTest() bool {
 	return true
 }
 
-func (w *PBinRangeWriter) CheckRowStampsForTest() func() int {
-	lookups := 0
-	w.stampTracker = func() pbinStampTracker {
-		return &pbinCheckedStampTracker{got: newPBinRowStampTracker(), want: newPBinReferenceRowStampTracker(), lookups: &lookups}
-	}
-	return func() int { return lookups }
-}
-
 func (w *PBinRangeWriter) SetPipelineHookForTest(hook func(string, int) error) {
 	w.pipelineHook = hook
 }

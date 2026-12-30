@@ -26,6 +26,12 @@ import (
 	"github.com/erigontech/erigon/db/version"
 )
 
+func TestPBinRangeBuildWorkers(t *testing.T) {
+	require.Equal(t, []int{4, 4, 4}, pbinRangeBuildWorkers([]uint64{10, 10, 10}, 12))
+	require.Equal(t, []int{2, 4, 3}, pbinRangeBuildWorkers([]uint64{10, 30, 20}, 9))
+	require.Equal(t, []int{1, 1, 1}, pbinRangeBuildWorkers([]uint64{10, 30, 20}, 2))
+}
+
 func TestPBinAccountFilesExcludeHistoryAndIndex(t *testing.T) {
 	files := kv.VisibleFiles{
 		pbinRangeWriterVisibleFile{path: "v2.0-accounts.0-1.kv", start: 0, end: 8},

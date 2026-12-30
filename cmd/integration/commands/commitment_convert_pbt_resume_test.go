@@ -569,7 +569,7 @@ func TestPBTResumeReadBaseRestoresSource(t *testing.T) {
 			settings.TrieVariant = &variant
 			if variant == dbstate.TrieVariantHex {
 				settings.TrieHash = nil
-				statecfg.ConfigureCommitmentV3Records(false)
+				statecfg.SetCommitmentV3(false)
 			}
 			require.NoError(t, dbstate.WriteErigonDBSettings(source.Tester.Dirs, settings))
 			configurePBTSourceVariant(settings)

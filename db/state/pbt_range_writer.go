@@ -60,7 +60,7 @@ type PBinRangeWriter struct {
 	stateInFiles       bool
 	resume             bool
 	resumeSourceLayout bool
-	stampTracker       func() pbinStampTracker
+	checkStamp         func([]byte, uint64) error
 	pipelineHook       func(string, int) error
 	absentProbe        PBinAbsentProbeFunc
 }
@@ -91,13 +91,6 @@ type pbinStampSplit struct {
 	stamp  uint64
 }
 
-type pbinStampTracker interface {
-	observe(key []byte, stamp uint64) error
-	advance(lookahead [][]byte) error
-	clearClosed()
-	stamp(key []byte) (uint64, error)
-}
-
 const (
 	pbinPartitionBits = 12
 	pbinBucketBits    = 264
@@ -111,31 +104,8 @@ type pbinRowStampTracker struct {
 
 type pbinPartitionStamps struct {
 	open     []pbinStampSplit
-	closed   map[string]uint64
 	previous eip8297.Bitpath
 	last     uint64
-}
-
-func newPBinRowStampTracker() *pbinRowStampTracker {
-	return &pbinRowStampTracker{partitions: make(map[pbinPartition]*pbinPartitionStamps), upper: make(map[string]uint64)}
-}
-
-func (t *pbinRowStampTracker) clone() pbinStampTracker {
-	cloned := &pbinRowStampTracker{
-		partitions: make(map[pbinPartition]*pbinPartitionStamps, len(t.partitions)),
-		upper:      maps.Clone(t.upper),
-		maximum:    t.maximum,
-	}
-	for key, stamps := range t.partitions {
-		partition := &pbinPartitionStamps{
-			open:     append([]pbinStampSplit(nil), stamps.open...),
-			closed:   maps.Clone(stamps.closed),
-			previous: stamps.previous,
-			last:     stamps.last,
-		}
-		cloned.partitions[key] = partition
-	}
-	return cloned
 }
 
 type pbinRangeWriterWrite struct {
@@ -143,27 +113,15 @@ type pbinRangeWriterWrite struct {
 	prev []byte
 }
 
-type pbinRangeWriterDetached struct {
-	key  []byte
-	data []byte
-	prev []byte
-}
-
 type pbinRangeWriterOverlay struct {
 	commitment.PatriciaContext
-	writes   map[string]pbinRangeWriterWrite
-	base     bool
-	release  func([]byte)
-	write    func([]byte, []byte, []byte) error
-	finished func() error
+	writes  map[string]pbinRangeWriterWrite
+	base    bool
+	release func([]byte)
 }
 
 type pbinDirectBranchWriter interface {
 	PutBranchDirect([]byte, []byte, []byte) error
-}
-
-type pbinStampTrackerClone interface {
-	clone() pbinStampTracker
 }
 
 type pbinFoldBatch struct {
@@ -171,8 +129,8 @@ type pbinFoldBatch struct {
 	lookahead [][]byte
 	final     bool
 	index     int
-	tracker   pbinStampTracker
-	rows      []pbinRangeWriterDetached
+	stamps    map[string]uint64
+	rows      []pbinRowLaneRow
 }
 
 type pbinFoldPipeline struct {
@@ -181,7 +139,7 @@ type pbinFoldPipeline struct {
 	submit      chan *pbinFoldBatch
 	detached    chan *pbinFoldBatch
 	completed   chan int
-	tracker     pbinStampTracker
+	tracker     pbinRowStampTracker
 	compute     func(context.Context, *pbinFoldBatch) error
 	process     func(*pbinFoldBatch) error
 	hook        func(string, int) error
@@ -195,11 +153,7 @@ type pbinFoldFailure struct {
 	err   error
 }
 
-func newPBinFoldPipeline(ctx context.Context, tracker pbinStampTracker, compute func(context.Context, *pbinFoldBatch) error, process func(*pbinFoldBatch) error, hook func(string, int) error) (*pbinFoldPipeline, bool) {
-	clone, ok := tracker.(pbinStampTrackerClone)
-	if !ok {
-		return nil, false
-	}
+func newPBinFoldPipeline(ctx context.Context, compute func(context.Context, *pbinFoldBatch) error, process func(*pbinFoldBatch) error, hook func(string, int) error) *pbinFoldPipeline {
 	pipelineCtx, cancel := context.WithCancel(ctx)
 	p := &pbinFoldPipeline{
 		ctx:       pipelineCtx,
@@ -207,15 +161,18 @@ func newPBinFoldPipeline(ctx context.Context, tracker pbinStampTracker, compute 
 		submit:    make(chan *pbinFoldBatch, 1),
 		detached:  make(chan *pbinFoldBatch, 1),
 		completed: make(chan int, 2),
-		tracker:   clone.clone(),
-		compute:   compute,
-		process:   process,
-		hook:      hook,
+		tracker: pbinRowStampTracker{
+			partitions: make(map[pbinPartition]*pbinPartitionStamps),
+			upper:      make(map[string]uint64),
+		},
+		compute: compute,
+		process: process,
+		hook:    hook,
 	}
 	p.wg.Add(2)
 	go p.computeLoop()
 	go p.processLoop()
-	return p, true
+	return p
 }
 
 func (p *pbinFoldPipeline) fail(index int, err error) {
@@ -236,10 +193,7 @@ func (p *pbinFoldPipeline) err() error {
 	if p.failure.err != nil {
 		return p.failure.err
 	}
-	if err := p.ctx.Err(); err != nil {
-		return err
-	}
-	return nil
+	return p.ctx.Err()
 }
 
 func (p *pbinFoldPipeline) waitCompleted(index int) error {
@@ -259,38 +213,33 @@ func (p *pbinFoldPipeline) submitBatch(batch []pbt.Op, stamps []uint64, lookahea
 		if err := p.waitCompleted(index - 2); err != nil {
 			return err
 		}
-		p.tracker.clearClosed()
 	}
+	closed := make(map[string]uint64)
 	for i := range batch {
-		if err := p.tracker.observe(batch[i].Key, stamps[i]); err != nil {
+		if err := p.tracker.observe(batch[i].Key, stamps[i], closed); err != nil {
 			p.fail(index, err)
 			return err
 		}
 	}
-	if err := p.tracker.advance(lookahead); err != nil {
+	if err := p.tracker.advance(lookahead, closed); err != nil {
 		p.fail(index, err)
 		return err
 	}
+	maps.Copy(closed, p.tracker.upper)
+	closed[string(pbt.GlobalRootKey())] = p.tracker.maximum
 	if p.hook != nil {
 		if err := p.hook("stage1", index); err != nil {
 			p.fail(index, err)
 			return err
 		}
 	}
-	cloned, ok := p.tracker.(pbinStampTrackerClone)
-	if !ok {
-		err := fmt.Errorf("pbin fold pipeline: tracker cannot be cloned")
-		p.fail(index, err)
-		return err
-	}
 	queued := &pbinFoldBatch{
 		batch:     slices.Clone(batch),
 		lookahead: slices.Clone(lookahead),
 		final:     final,
 		index:     index,
-		tracker:   cloned.clone(),
+		stamps:    closed,
 	}
-	p.tracker.clearClosed()
 	select {
 	case p.submit <- queued:
 		return nil
@@ -347,7 +296,6 @@ func (p *pbinFoldPipeline) processLoop() {
 				p.fail(batch.index, processErr)
 				return
 			}
-			batch.tracker.clearClosed()
 			select {
 			case p.completed <- batch.index:
 			case <-p.ctx.Done():
@@ -360,6 +308,7 @@ func (p *pbinFoldPipeline) processLoop() {
 }
 
 func (p *pbinFoldPipeline) close() error {
+	defer p.cancel()
 	close(p.submit)
 	p.wg.Wait()
 	return p.err()
@@ -407,10 +356,6 @@ func (v *pbinRangeWriterView) Absent(key []byte) bool {
 	return err != nil || len(data) == 0
 }
 
-func (o *pbinRangeWriterOverlay) FlushFinished(lookahead [][]byte) error {
-	return o.flush(pbinRangeWriterSkip(lookahead))
-}
-
 func (o *pbinRangeWriterOverlay) Branch(prefix []byte) ([]byte, kv.Step, error) {
 	if write, ok := o.writes[string(prefix)]; ok {
 		return bytes.Clone(write.data), 0, nil
@@ -427,23 +372,6 @@ func (o *pbinRangeWriterOverlay) PutBranch(prefix, data, prevData []byte) error 
 	write.data = bytes.Clone(data)
 	o.writes[key] = write
 	return nil
-}
-
-func (o *pbinRangeWriterOverlay) Flush() error {
-	return o.flush(nil)
-}
-
-func (o *pbinRangeWriterOverlay) flush(skip func([]byte) (bool, error)) error {
-	rows, err := o.detach(skip)
-	if err != nil {
-		return err
-	}
-	for _, row := range rows {
-		if err := o.write(row.key, row.data, row.prev); err != nil {
-			return err
-		}
-	}
-	return o.finished()
 }
 
 func pbinRangeWriterSkip(lookahead [][]byte) func([]byte) (bool, error) {
@@ -468,9 +396,9 @@ func pbinRangeWriterSkip(lookahead [][]byte) func([]byte) (bool, error) {
 	}
 }
 
-func (o *pbinRangeWriterOverlay) detach(skip func([]byte) (bool, error)) ([]pbinRangeWriterDetached, error) {
+func (o *pbinRangeWriterOverlay) detach(skip func([]byte) (bool, error)) ([]pbinRowLaneRow, error) {
 	keys := slices.Sorted(maps.Keys(o.writes))
-	rows := make([]pbinRangeWriterDetached, 0, len(keys))
+	rows := make([]pbinRowLaneRow, 0, len(keys))
 	putter, direct := o.PatriciaContext.(pbinDirectBranchWriter)
 	for _, key := range keys {
 		if skip != nil {
@@ -492,7 +420,7 @@ func (o *pbinRangeWriterOverlay) detach(skip func([]byte) (bool, error)) ([]pbin
 		if err != nil {
 			return nil, err
 		}
-		rows = append(rows, pbinRangeWriterDetached{key: bytes.Clone([]byte(key)), data: bytes.Clone(write.data), prev: bytes.Clone(write.prev)})
+		rows = append(rows, pbinRowLaneRow{key: []byte(key), value: bytes.Clone(write.data)})
 		o.release([]byte(key))
 		delete(o.writes, key)
 	}
@@ -543,51 +471,25 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 		stateInFiles: true,
 		resume:       true,
 	}
-	if len(baseState) == 0 {
-		state, found, _, stateEnd, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
+	var files kv.VisibleFiles
+	useBaseFiles := len(baseState) == 0
+	if useBaseFiles {
+		state, found, _, end, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
 		if err != nil {
 			return nil, fmt.Errorf("pbin resume range writer: read base state: %w", err)
 		}
-		if !found || stateEnd < baseTxNum {
+		if !found || end < baseTxNum {
 			return nil, fmt.Errorf("pbin resume range writer: base domain %s has no state at txNum %d", domain, baseTxNum)
 		}
-		if len(state) < 16 {
-			return nil, fmt.Errorf("pbin resume range writer: target %s state is invalid", domain)
+		baseState, baseStateEnd = state, end
+	} else {
+		files = pbinAccountFiles(at.Files(kv.AccountsDomain))
+		if len(files) == 0 {
+			files = baseFiles
 		}
-		stateTx, _ := commitmentdb.DecodeTxBlockNums(state)
-		if stateTx > baseTxNum {
-			return nil, fmt.Errorf("pbin resume range writer: target %s state is past selected base txNum %d at %d", domain, baseTxNum, stateTx)
+		if baseStateEnd == 0 {
+			baseStateEnd = files.EndRootNum()
 		}
-		if len(sourceRanges) != 0 {
-			if rangeErr := pbinValidateResumeBaseRanges(baseFiles, sourceRanges, baseTxNum); rangeErr != nil {
-				return nil, rangeErr
-			}
-			ranges, rangeErr := pbinResumeOutputRanges(aggregator, sourceRanges, baseTxNum)
-			if rangeErr != nil {
-				return nil, rangeErr
-			}
-			writer.resumeSourceLayout = true
-			writer.ranges = ranges
-			return writer, nil
-		}
-		start := max(stateEnd, baseTxNum)
-		end := max(endTxNum+1, start+stepSize)
-		end = ((end + stepSize - 1) / stepSize) * stepSize
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", start, end))
-		if err != nil {
-			return nil, err
-		}
-		writer.ranges = []pbinRange{{start: start, end: end, rows: rows}}
-		return writer, nil
-	}
-	files := baseFiles
-	accountFiles := pbinAccountFiles(at.Files(kv.AccountsDomain))
-	if len(accountFiles) != 0 {
-		files = accountFiles
-	}
-	stateEnd := baseStateEnd
-	if stateEnd == 0 {
-		stateEnd = files.EndRootNum()
 	}
 	if len(baseState) < 16 {
 		return nil, fmt.Errorf("pbin resume range writer: target %s state is invalid", domain)
@@ -596,23 +498,29 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 	if stateTx > baseTxNum {
 		return nil, fmt.Errorf("pbin resume range writer: target %s state is past selected base txNum %d at %d", domain, baseTxNum, stateTx)
 	}
-	if stateEnd <= baseTxNum {
+	if !useBaseFiles && baseStateEnd <= baseTxNum {
 		return nil, fmt.Errorf("pbin resume range writer: base domain %s has no state at txNum %d", domain, baseTxNum)
 	}
 	if len(sourceRanges) != 0 {
 		if err := pbinValidateResumeBaseRanges(baseFiles, sourceRanges, baseTxNum); err != nil {
 			return nil, err
 		}
-		ranges, err := pbinResumeOutputRanges(aggregator, sourceRanges, baseTxNum)
-		if err != nil {
-			return nil, err
-		}
 		writer.resumeSourceLayout = true
-		writer.ranges = ranges
+		writer.ranges = make([]pbinRange, 0, len(sourceRanges))
+		for _, span := range sourceRanges {
+			if span[1] > baseTxNum {
+				if err := writer.addRange(span[0], span[1]); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if len(writer.ranges) == 0 {
+			return nil, fmt.Errorf("pbin resume range writer: source commitment ranges end at or before selected base txNum %d", baseTxNum)
+		}
 		return writer, nil
 	}
-	start := max(stateEnd, baseTxNum)
-	ranges := make([]pbinRange, 0, len(files))
+	start := baseStateEnd
+	writer.ranges = make([]pbinRange, 0, max(1, len(files)))
 	for _, file := range files {
 		fileStart, fileEnd := file.StartRootNum(), file.EndRootNum()
 		if fileEnd <= start {
@@ -626,38 +534,36 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 		if fileEnd <= fileStart {
 			continue
 		}
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", fileStart, fileEnd))
-		if err != nil {
-			for i := range ranges {
-				ranges[i].rows.close()
-			}
+		if err := writer.addRange(fileStart, fileEnd); err != nil {
 			return nil, err
 		}
-		ranges = append(ranges, pbinRange{start: fileStart, end: fileEnd, rows: rows})
 	}
-	if len(ranges) == 0 {
+	if len(writer.ranges) == 0 {
 		end := max(endTxNum+1, start+stepSize)
-		end = ((end + stepSize - 1) / stepSize) * stepSize
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", start, end))
-		if err != nil {
+		if err := writer.addRange(start, ((end+stepSize-1)/stepSize)*stepSize); err != nil {
 			return nil, err
 		}
-		ranges = append(ranges, pbinRange{start: start, end: end, rows: rows})
 	}
-	last := &ranges[len(ranges)-1]
-	if last.end < endTxNum+1 {
-		end := ((endTxNum + 1 + stepSize - 1) / stepSize) * stepSize
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", last.end, end))
-		if err != nil {
-			for i := range ranges {
-				ranges[i].rows.close()
+	if !useBaseFiles {
+		last := writer.ranges[len(writer.ranges)-1].end
+		if last < endTxNum+1 {
+			end := ((endTxNum + 1 + stepSize - 1) / stepSize) * stepSize
+			if err := writer.addRange(last, end); err != nil {
+				return nil, err
 			}
-			return nil, err
 		}
-		ranges = append(ranges, pbinRange{start: last.end, end: end, rows: rows})
 	}
-	writer.ranges = ranges
 	return writer, nil
+}
+
+func (w *PBinRangeWriter) addRange(start, end uint64) error {
+	rows, err := newPBinRowLanes(w.aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", start, end))
+	if err != nil {
+		w.closeRanges()
+		return err
+	}
+	w.ranges = append(w.ranges, pbinRange{start: start, end: end, rows: rows})
+	return nil
 }
 
 func pbinValidateResumeBaseRanges(baseFiles kv.VisibleFiles, sourceRanges [][2]uint64, baseTxNum uint64) error {
@@ -695,27 +601,6 @@ func pbinValidateResumeBaseRanges(baseFiles kv.VisibleFiles, sourceRanges [][2]u
 	return nil
 }
 
-func pbinResumeOutputRanges(aggregator *Aggregator, sourceRanges [][2]uint64, baseTxNum uint64) ([]pbinRange, error) {
-	ranges := make([]pbinRange, 0, len(sourceRanges))
-	for _, sourceRange := range sourceRanges {
-		if sourceRange[1] <= baseTxNum {
-			continue
-		}
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", sourceRange[0], sourceRange[1]))
-		if err != nil {
-			for i := range ranges {
-				ranges[i].rows.close()
-			}
-			return nil, err
-		}
-		ranges = append(ranges, pbinRange{start: sourceRange[0], end: sourceRange[1], rows: rows})
-	}
-	if len(ranges) == 0 {
-		return nil, fmt.Errorf("pbin resume range writer: source commitment ranges end at or before selected base txNum %d", baseTxNum)
-	}
-	return ranges, nil
-}
-
 func visibleFileHasRows(file kv.VisibleFile) bool {
 	visible, ok := file.(visibleFile)
 	return ok && visible.src != nil && visible.src.decompressor != nil && visible.src.decompressor.Count() != 0
@@ -731,98 +616,54 @@ func newPBinRangeWriter(aggregator *Aggregator, domain kv.Domain, endTxNum uint6
 	if aggregator.d[domain] == nil || !aggregator.d[domain].Enabled {
 		return nil, fmt.Errorf("pbin range writer: domain %s is unavailable", domain)
 	}
-	workers := limits.Workers
-	if workers <= 0 {
-		workers = dbg.PBTWorkers
-	}
-	workers = max(workers, 1)
 	at := aggregator.BeginFilesRo()
 	defer at.Close()
 	files := pbinAccountFiles(at.Files(kv.AccountsDomain))
-	if len(files) == 0 {
-		if endTxNum == ^uint64(0) {
-			return nil, fmt.Errorf("pbin range writer: end txNum is too large")
-		}
-		if endTxNum == 0 {
-			return &PBinRangeWriter{aggregator: aggregator, domain: domain, maxOps: limits.MaxOps, maxBytes: limits.MaxBytes, workers: workers}, nil
-		}
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("0-%d", endTxNum+1))
-		if err != nil {
-			return nil, err
-		}
-		return &PBinRangeWriter{
-			aggregator:   aggregator,
-			domain:       domain,
-			endTxNum:     endTxNum,
-			leafStamp:    endTxNum,
-			maxOps:       limits.MaxOps,
-			maxBytes:     limits.MaxBytes,
-			workers:      workers,
-			stateInFiles: !limits.NoRangePastFrontier,
-			ranges: []pbinRange{{
-				start: 0,
-				end:   endTxNum + 1,
-				rows:  rows,
-			}},
-		}, nil
-	}
-	if endTxNum == ^uint64(0) && !limits.NoRangePastFrontier {
-		return nil, fmt.Errorf("pbin range writer: end txNum is too large")
-	}
-	if endTxNum == 0 {
+	if endTxNum == 0 && len(files) != 0 {
 		endTxNum = files.EndRootNum() - 1
 	}
-	ranges := make([]pbinRange, 0, len(files))
-	success := false
-	defer func() {
-		if !success {
-			for i := range ranges {
-				ranges[i].rows.close()
+	if endTxNum == ^uint64(0) && (len(files) == 0 || !limits.NoRangePastFrontier) {
+		return nil, fmt.Errorf("pbin range writer: end txNum is too large")
+	}
+	writer := &PBinRangeWriter{
+		aggregator: aggregator,
+		domain:     domain,
+		endTxNum:   endTxNum,
+		leafStamp:  endTxNum,
+		maxOps:     limits.MaxOps,
+		maxBytes:   limits.MaxBytes,
+		workers:    PBinConvertWorkers(limits.Workers),
+	}
+	if len(files) == 0 {
+		if endTxNum != 0 {
+			if err := writer.addRange(0, endTxNum+1); err != nil {
+				return nil, err
 			}
+			writer.stateInFiles = !limits.NoRangePastFrontier
 		}
-	}()
+		return writer, nil
+	}
+	writer.ranges = make([]pbinRange, 0, len(files))
 	for _, file := range files {
-		start, end := file.StartRootNum(), file.EndRootNum()
-		if start > endTxNum {
+		if file.StartRootNum() > endTxNum {
 			break
 		}
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", start, end))
-		if err != nil {
-			for i := range ranges {
-				ranges[i].rows.close()
-			}
+		if err := writer.addRange(file.StartRootNum(), file.EndRootNum()); err != nil {
 			return nil, err
 		}
-		ranges = append(ranges, pbinRange{
-			start: start,
-			end:   end,
-			rows:  rows,
-		})
 	}
-	if len(ranges) == 0 {
+	if len(writer.ranges) == 0 {
 		return nil, fmt.Errorf("pbin range writer: no account range contains %d", endTxNum)
 	}
-	leafStamp := min(ranges[len(ranges)-1].end-1, endTxNum)
-	stateInFiles := !limits.NoRangePastFrontier || endTxNum < ranges[len(ranges)-1].end
-	if ranges[len(ranges)-1].end <= endTxNum && !limits.NoRangePastFrontier {
-		if endTxNum == ^uint64(0) {
-			return nil, fmt.Errorf("pbin range writer: end txNum is too large")
-		}
-		rows, err := newPBinRowLanes(aggregator.Dirs().Tmp, fmt.Sprintf("%d-%d", ranges[len(ranges)-1].end, endTxNum+1))
-		if err != nil {
-			for i := range ranges {
-				ranges[i].rows.close()
-			}
+	frontier := writer.ranges[len(writer.ranges)-1].end
+	writer.leafStamp = min(frontier-1, endTxNum)
+	writer.stateInFiles = !limits.NoRangePastFrontier || endTxNum < frontier
+	if frontier <= endTxNum && !limits.NoRangePastFrontier {
+		if err := writer.addRange(frontier, endTxNum+1); err != nil {
 			return nil, err
 		}
-		ranges = append(ranges, pbinRange{
-			start: ranges[len(ranges)-1].end,
-			end:   endTxNum + 1,
-			rows:  rows,
-		})
 	}
-	success = true
-	return &PBinRangeWriter{aggregator: aggregator, domain: domain, endTxNum: endTxNum, leafStamp: leafStamp, ranges: ranges, maxOps: limits.MaxOps, maxBytes: limits.MaxBytes, workers: workers, stateInFiles: stateInFiles}, nil
+	return writer, nil
 }
 
 func (w *PBinRangeWriter) PBinLeafStamp() uint64 {
@@ -858,55 +699,57 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		return common.Hash{}, fmt.Errorf("pbin range writer: shared domains use %s, want %s", domains.GetCommitmentCtx().CommitmentDomain(), w.domain)
 	}
 	defer w.closeRanges()
-	var err error
-	if w.resume {
-		err = w.resumeDomain(tx)
-		if err != nil {
-			return common.Hash{}, err
-		}
-	} else {
-		var fresh bool
-		fresh, err = w.freshDomain(tx)
-		if err != nil {
-			return common.Hash{}, err
-		}
-		if !fresh {
-			return common.Hash{}, fmt.Errorf("pbin range writer: target domain %s already holds rows; the range writer builds only into an empty domain", w.domain)
-		}
+	if err := w.checkDomain(tx); err != nil {
+		return common.Hash{}, err
 	}
-	var tracker pbinStampTracker
-	if !w.resume || w.resumeSourceLayout {
-		tracker = newPBinRowStampTracker()
-		if w.stampTracker != nil {
-			tracker = w.stampTracker()
-		}
+	var root, state []byte
+	overlay := &pbinRangeWriterOverlay{
+		writes: make(map[string]pbinRangeWriterWrite),
+		base:   w.resume,
+		release: func(key []byte) {
+			domains.GetMemBatch().(*TemporalMemBatch).forgetCommitmentBranch(w.domain, key)
+		},
 	}
-	var (
-		overlay  *pbinRangeWriterOverlay
-		pipeline *pbinFoldPipeline
-		root     []byte
-		seen     bool
-		state    []byte
-	)
-	probeDone := false
-	runProbe := func() {
-		if w.absentProbe != nil && !probeDone {
-			w.absentProbe(overlay.Absent)
-			probeDone = true
+	probe := w.absentProbe
+	compute := func(batchCtx context.Context, batch *pbinFoldBatch) error {
+		commitmentCtx := domains.GetCommitmentCtx()
+		commitmentCtx.SetPBinOps(batch.batch)
+		var computeErr error
+		root, computeErr = commitmentCtx.ComputeCommitmentWithDiff(batchCtx, tx, batch.final, blockNum, w.endTxNum, "pbin-range-writer", nil, nil, nil, func(inner commitment.PatriciaContext) commitment.PatriciaContext {
+			overlay.PatriciaContext = inner
+			if probe != nil {
+				probe(overlay.Absent)
+				probe = nil
+			}
+			return overlay
+		})
+		if computeErr != nil {
+			return computeErr
 		}
+		var skip func([]byte) (bool, error)
+		if !batch.final {
+			skip = pbinRangeWriterSkip(batch.lookahead)
+		}
+		batch.rows, computeErr = overlay.detach(skip)
+		return computeErr
 	}
 	foldProgress := NewPBTProgress(PBTProgressConfig{Message: "PBT fold progress", Phase: "fold batches", TempDir: w.aggregator.Dirs().Tmp})
 	defer foldProgress.Done()
-	onRow := func(rowTracker pbinStampTracker, key, data []byte) error {
+	onRow := func(stamps map[string]uint64, key, data []byte) error {
 		if commitment.IsCommitmentStateKey(key) {
 			state = bytes.Clone(data)
 			return nil
 		}
 		rangeIndex := len(w.ranges) - 1
-		if rowTracker != nil {
-			stamp, stampErr := rowTracker.stamp(key)
-			if stampErr != nil {
-				return stampErr
+		if stamps != nil {
+			stamp, ok := stamps[string(key)]
+			if !ok {
+				return fmt.Errorf("pbin range writer: row %x has no leaf stamp", key)
+			}
+			if w.checkStamp != nil {
+				if err := w.checkStamp(key, stamp); err != nil {
+					return err
+				}
 			}
 			var rangeErr error
 			rangeIndex, rangeErr = w.rangeForStamp(stamp)
@@ -923,88 +766,31 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		}
 		return nil
 	}
-	serialVisit := func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error {
-		if tracker != nil {
-			for i, op := range batch {
-				if observeErr := tracker.observe(op.Key, stamps[i]); observeErr != nil {
-					return observeErr
-				}
-			}
-			if advanceErr := tracker.advance(lookahead); advanceErr != nil {
-				return advanceErr
+	process := func(batch *pbinFoldBatch) error {
+		for _, row := range batch.rows {
+			if err := onRow(batch.stamps, row.key, row.value); err != nil {
+				return err
 			}
 		}
-		domains.GetCommitmentCtx().SetPBinOps(batch)
-		var computeErr error
-		root, computeErr = domains.GetCommitmentCtx().ComputeCommitmentWithDiff(ctx, tx, final, blockNum, w.endTxNum, "pbin-range-writer", nil, nil, nil, func(inner commitment.PatriciaContext) commitment.PatriciaContext {
-			overlay.PatriciaContext = inner
-			runProbe()
-			return overlay
-		})
-		if computeErr != nil {
-			return computeErr
-		}
-		if final {
-			if flushErr := overlay.Flush(); flushErr != nil {
-				return flushErr
-			}
-			return nil
-		}
-		return overlay.FlushFinished(lookahead)
+		return nil
 	}
-	overlay = &pbinRangeWriterOverlay{
-		writes: make(map[string]pbinRangeWriterWrite),
-		base:   w.resume,
-		write: func(key, data, _ []byte) error {
-			return onRow(tracker, key, data)
-		},
-		finished: func() error {
-			if tracker != nil {
-				tracker.clearClosed()
-			}
-			return nil
-		},
-		release: func(key []byte) {
-			domains.GetMemBatch().(*TemporalMemBatch).forgetCommitmentBranch(w.domain, key)
-		},
+	var pipeline *pbinFoldPipeline
+	if !w.resume || w.resumeSourceLayout {
+		pipeline = newPBinFoldPipeline(ctx, compute, process, w.pipelineHook)
 	}
-	pipeline, _ = newPBinFoldPipeline(ctx, tracker,
-		func(pipelineCtx context.Context, batch *pbinFoldBatch) error {
-			domains.GetCommitmentCtx().SetPBinOps(batch.batch)
-			var computeErr error
-			root, computeErr = domains.GetCommitmentCtx().ComputeCommitmentWithDiff(pipelineCtx, tx, batch.final, blockNum, w.endTxNum, "pbin-range-writer", nil, nil, nil, func(inner commitment.PatriciaContext) commitment.PatriciaContext {
-				overlay.PatriciaContext = inner
-				runProbe()
-				return overlay
-			})
-			if computeErr != nil {
-				return computeErr
-			}
-			if batch.final {
-				batch.rows, computeErr = overlay.detach(nil)
-			} else {
-				batch.rows, computeErr = overlay.detach(pbinRangeWriterSkip(batch.lookahead))
-			}
-			return computeErr
-		},
-		func(batch *pbinFoldBatch) error {
-			for _, row := range batch.rows {
-				if rowErr := onRow(batch.tracker, row.key, row.data); rowErr != nil {
-					return rowErr
-				}
-			}
-			return nil
-		}, w.pipelineHook)
 	batchIndex := 0
 	visit := func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error {
 		foldProgress.Add(1)
-		seen = true
-		if pipeline == nil {
-			return serialVisit(batch, stamps, lookahead, final)
-		}
 		index := batchIndex
 		batchIndex++
-		return pipeline.submitBatch(batch, stamps, lookahead, final, index)
+		if pipeline != nil {
+			return pipeline.submitBatch(batch, stamps, lookahead, final, index)
+		}
+		current := &pbinFoldBatch{batch: batch, lookahead: lookahead, final: final}
+		if err := compute(ctx, current); err != nil {
+			return err
+		}
+		return process(current)
 	}
 	streamErr := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, visit, leaves)
 	if streamErr != nil && pipeline != nil {
@@ -1020,7 +806,8 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 	if pipelineErr != nil {
 		return common.Hash{}, pipelineErr
 	}
-	if !seen {
+	var err error
+	if batchIndex == 0 {
 		if w.resume {
 			root, err = domains.GetCommitmentCtx().Trie().RootHash()
 			if err != nil {
@@ -1056,25 +843,7 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 	return common.BytesToHash(root), nil
 }
 
-func (w *PBinRangeWriter) freshDomain(tx kv.Tx) (bool, error) {
-	at := w.aggregator.BeginFilesRo()
-	defer at.Close()
-	inFiles, err := at.DebugRangeLatestFromFiles(w.domain, nil, nil, 1)
-	if err != nil {
-		return false, err
-	}
-	defer inFiles.Close()
-	if inFiles.HasNext() {
-		return false, nil
-	}
-	firstKey, err := kv.FirstKey(tx, w.aggregator.d[w.domain].ValuesTable)
-	if err != nil {
-		return false, err
-	}
-	return len(firstKey) == 0, nil
-}
-
-func (w *PBinRangeWriter) resumeDomain(tx kv.Tx) error {
+func (w *PBinRangeWriter) checkDomain(tx kv.Tx) error {
 	at := w.aggregator.BeginFilesRo()
 	defer at.Close()
 	inFiles, err := at.DebugRangeLatestFromFiles(w.domain, nil, nil, 1)
@@ -1082,15 +851,21 @@ func (w *PBinRangeWriter) resumeDomain(tx kv.Tx) error {
 		return err
 	}
 	defer inFiles.Close()
-	if !inFiles.HasNext() {
-		return fmt.Errorf("pbin resume range writer: base domain %s has no rows", w.domain)
+	if inFiles.HasNext() != w.resume {
+		if w.resume {
+			return fmt.Errorf("pbin resume range writer: base domain %s has no rows", w.domain)
+		}
+		return fmt.Errorf("pbin range writer: target domain %s already holds rows; the range writer builds only into an empty domain", w.domain)
 	}
 	firstKey, err := kv.FirstKey(tx, w.aggregator.d[w.domain].ValuesTable)
 	if err != nil {
 		return err
 	}
 	if len(firstKey) != 0 {
-		return fmt.Errorf("pbin resume range writer: base domain %s has MDBX rows", w.domain)
+		if w.resume {
+			return fmt.Errorf("pbin resume range writer: base domain %s has MDBX rows", w.domain)
+		}
+		return fmt.Errorf("pbin range writer: target domain %s already holds rows; the range writer builds only into an empty domain", w.domain)
 	}
 	return nil
 }
@@ -1132,14 +907,14 @@ func pbinRangeBuildWorkers(rows []uint64, workers int) []int {
 	if len(result) == 0 {
 		return result
 	}
-	workers = max(workers, 1)
 	for i := range result {
 		result[i] = 1
 	}
 	if workers <= len(result) {
 		return result
 	}
-	remaining := workers - len(result)
+	extra := workers - len(result)
+	remaining := extra
 	var total uint64
 	for _, rowCount := range rows {
 		total += rowCount
@@ -1156,7 +931,7 @@ func pbinRangeBuildWorkers(rows []uint64, workers int) []int {
 	}
 	fractions := make([]fraction, 0, len(rows))
 	for i, rowCount := range rows {
-		share := float64(remaining) * float64(rowCount) / float64(total)
+		share := float64(extra) * float64(rowCount) / float64(total)
 		whole := int(share)
 		result[i] += whole
 		remaining -= whole
@@ -1406,13 +1181,13 @@ func (t *pbinRowStampTracker) partition(path *eip8297.Bitpath) *pbinPartitionSta
 	key := pbinPartition{byte(path.Words[0] >> 56), byte(path.Words[0]>>52) & 0x0f}
 	stamps := t.partitions[key]
 	if stamps == nil {
-		stamps = &pbinPartitionStamps{closed: make(map[string]uint64)}
+		stamps = &pbinPartitionStamps{}
 		t.partitions[key] = stamps
 	}
 	return stamps
 }
 
-func (t *pbinRowStampTracker) observe(key []byte, stamp uint64) error {
+func (t *pbinRowStampTracker) observe(key []byte, stamp uint64, closed map[string]uint64) error {
 	if len(key) == 0 {
 		return fmt.Errorf("pbin range writer: empty leaf key")
 	}
@@ -1427,16 +1202,16 @@ func (t *pbinRowStampTracker) observe(key []byte, stamp uint64) error {
 		t.upper[name] = max(t.upper[name], stamp)
 	}
 	t.maximum = max(t.maximum, stamp)
-	t.partition(&path).observe(&path, stamp)
+	t.partition(&path).observe(&path, stamp, closed)
 	return nil
 }
 
-func (p *pbinPartitionStamps) observe(path *eip8297.Bitpath, stamp uint64) {
+func (p *pbinPartitionStamps) observe(path *eip8297.Bitpath, stamp uint64, closed map[string]uint64) {
 	if len(p.open) == 0 {
 		p.open = append(p.open, pbinStampSplit{bitLen: pbinPartitionBits})
 	} else {
 		window := eip8297.CommonPrefixBitsAt(&p.previous, 0, path) / 4 * 4
-		p.closeDeeper(window)
+		p.closeDeeper(window, closed)
 		if top := &p.open[len(p.open)-1]; top.bitLen == window {
 			top.stamp = max(top.stamp, p.last)
 		} else {
@@ -1450,7 +1225,7 @@ func (p *pbinPartitionStamps) observe(path *eip8297.Bitpath, stamp uint64) {
 	p.last = stamp
 }
 
-func (t *pbinRowStampTracker) advance(lookahead [][]byte) error {
+func (t *pbinRowStampTracker) advance(lookahead [][]byte, closed map[string]uint64) error {
 	live := make(map[*pbinPartitionStamps]struct{}, len(lookahead))
 	for _, nextKey := range lookahead {
 		if len(nextKey) == 0 {
@@ -1458,24 +1233,18 @@ func (t *pbinRowStampTracker) advance(lookahead [][]byte) error {
 		}
 		nextPath := eip8297.PathFromBits(nextKey, int16(len(nextKey)*8))
 		stamps := t.partition(&nextPath)
-		stamps.closeDeeper(eip8297.CommonPrefixBitsAt(&stamps.previous, 0, &nextPath))
+		stamps.closeDeeper(eip8297.CommonPrefixBitsAt(&stamps.previous, 0, &nextPath), closed)
 		live[stamps] = struct{}{}
 	}
 	for _, stamps := range t.partitions {
 		if _, ok := live[stamps]; !ok {
-			stamps.closeDeeper(-1)
+			stamps.closeDeeper(-1, closed)
 		}
 	}
 	return nil
 }
 
-func (t *pbinRowStampTracker) clearClosed() {
-	for _, stamps := range t.partitions {
-		clear(stamps.closed)
-	}
-}
-
-func (p *pbinPartitionStamps) closeDeeper(bitLen int16) {
+func (p *pbinPartitionStamps) closeDeeper(bitLen int16, closed map[string]uint64) {
 	carry := p.last
 	for len(p.open) > 0 && (bitLen < 0 || p.open[len(p.open)-1].bitLen > bitLen) {
 		split := p.open[len(p.open)-1]
@@ -1483,28 +1252,8 @@ func (p *pbinPartitionStamps) closeDeeper(bitLen int16) {
 		prefix := p.previous
 		prefix.Truncate(split.bitLen)
 		key := string(eip8297.EncodeBitPath(&prefix))
-		p.closed[key] = max(p.closed[key], carry)
+		closed[key] = max(closed[key], carry)
 		p.open = p.open[:len(p.open)-1]
 	}
 	p.last = carry
-}
-
-func (t *pbinRowStampTracker) stamp(key []byte) (uint64, error) {
-	if bytes.Equal(key, pbt.GlobalRootKey()) {
-		return t.maximum, nil
-	}
-	path, err := eip8297.DecodeBitPath(key)
-	if err != nil {
-		return 0, err
-	}
-	if path.BitLen < pbinPartitionBits {
-		if stamp, ok := t.upper[string(key)]; ok {
-			return stamp, nil
-		}
-		return 0, fmt.Errorf("pbin range writer: row %x has no leaf stamp", key)
-	}
-	if stamp, ok := t.partition(&path).closed[string(key)]; ok {
-		return stamp, nil
-	}
-	return 0, fmt.Errorf("pbin range writer: row %x has no leaf stamp", key)
 }

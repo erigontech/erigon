@@ -47,7 +47,6 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
@@ -110,10 +109,6 @@ type pbtAttachFile struct {
 	data   bool
 }
 
-func attachPBT(ctx context.Context, nodePath, publishedPath, chainName string, logger log.Logger) error {
-	return attachPBTWithHooks(ctx, nodePath, publishedPath, chainName, logger, pbtAttachHooks{})
-}
-
 func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName string, logger log.Logger, hooks pbtAttachHooks) error {
 	if hooks.step == nil {
 		hooks.step = func(string) error { return nil }
@@ -124,10 +119,7 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 	if hooks.hexRoot == nil {
 		hooks.hexRoot = pbtAttachHexRoot
 	}
-	if hooks.workers <= 0 {
-		hooks.workers = dbg.PBTWorkers
-	}
-	hooks.workers = max(hooks.workers, 1)
+	hooks.workers = dbstate.PBinConvertWorkers(hooks.workers)
 	if nodePath == "" || publishedPath == "" {
 		return errors.New("commitment attach-pbt: node and published datadirs are required")
 	}
@@ -222,22 +214,22 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 			return fileSetErr
 		}
 	}
+	var nodeFiles []pbtAttachFile
 	if marker == nil {
-		nodeFiles, fileErr := pbtAttachFiles(nodeDirs)
-		if fileErr != nil {
-			return fileErr
+		nodeFiles, err = pbtAttachFiles(nodeDirs)
+		if err != nil {
+			return err
 		}
-		if firstStep, ok := pbtAttachFirstStepPastPoint(pbtAttachVisibleFiles(nodeFiles), publishedSettings.StepSize, txNum); ok {
+		nodeFiles = pbtAttachVisibleFiles(nodeFiles)
+		if firstStep, ok := pbtAttachFirstStepPastPoint(nodeFiles, publishedSettings.StepSize, txNum); ok {
 			progress, progressErr := pbtAttachExecutionProgress(ctx, nodeDirs)
 			if progressErr != nil {
 				return progressErr
 			}
 			return pbtAttachFilesAheadError(nodeDirs.DataDir, chainName, firstStep, publishedSettings.StepSize, progress, blockNum, txNum)
 		}
-		if err := validatePBTAttachFiles(nodeDirs, publishedDirs, publishedSettings.StepSize, txNum); err != nil {
-			return err
-		}
-	} else if err := validatePBTAttachPublishedFiles(publishedDirs, publishedSettings.StepSize, txNum); err != nil {
+	}
+	if err := validatePBTAttachLayout(nodeFiles, publishedDirs, publishedSettings.StepSize, txNum, marker != nil); err != nil {
 		return err
 	}
 	var nodeBlock, nodeTx, nodeProgress uint64
@@ -445,7 +437,7 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 func configurePBTNodeVariant(settings *dbstate.ErigonDBSettings, v3 bool) {
 	configurePBTSourceVariant(settings)
 	if settings.TrieVariantName() == dbstate.TrieVariantHex {
-		statecfg.ConfigureCommitmentV3Records(v3)
+		statecfg.SetCommitmentV3(v3)
 	}
 }
 
@@ -644,30 +636,23 @@ func readPBTCommitmentState(ctx context.Context, dirs datadir.Dirs, rawDB kv.RwD
 }
 
 func pbtAttachNodePointError(dataDir, chainName string, nodeBlock, nodeTx, executionProgress, blockNum, txNum uint64, blockEnd bool) error {
+	behind := executionProgress < blockNum || nodeBlock < blockNum || (nodeBlock == blockNum && nodeTx < txNum)
+	reason := "conversion point is block"
+	switch {
+	case behind:
+		reason = "behind conversion point block"
+	case !blockEnd:
+		reason = "conversion point is mid-block"
+	}
+	message := fmt.Sprintf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, %s %d txNum %d", nodeBlock, nodeTx, executionProgress, reason, blockNum, txNum)
 	reset, canRun := pbtAttachStageExecReset(dataDir, chainName)
-	if executionProgress < blockNum || nodeBlock < blockNum || (nodeBlock == blockNum && nodeTx < txNum) {
-		if !canRun {
-			return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, behind conversion point block %d txNum %d; target chain %q cannot be loaded by integration", nodeBlock, nodeTx, executionProgress, blockNum, txNum, chainName)
-		}
-		return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, behind conversion point block %d txNum %d; run %s", nodeBlock, nodeTx, executionProgress, blockNum, txNum, reset)
-	}
-	if !blockEnd {
-		if !canRun {
-			return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is mid-block %d txNum %d; target chain %q cannot be loaded by integration", nodeBlock, nodeTx, executionProgress, blockNum, txNum, chainName)
-		}
-		return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is mid-block %d txNum %d; run %s", nodeBlock, nodeTx, executionProgress, blockNum, txNum, reset)
-	}
-	if executionProgress <= blockNum {
-		if !canRun {
-			return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is block %d txNum %d; target chain %q cannot be loaded by integration", nodeBlock, nodeTx, executionProgress, blockNum, txNum, chainName)
-		}
-		return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is block %d txNum %d; run %s", nodeBlock, nodeTx, executionProgress, blockNum, txNum, reset)
-	}
-	unwind := executionProgress - blockNum
 	if !canRun {
-		return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is block %d txNum %d; target chain %q cannot be loaded by integration", nodeBlock, nodeTx, executionProgress, blockNum, txNum, chainName)
+		return fmt.Errorf("%s; target chain %q cannot be loaded by integration", message, chainName)
 	}
-	return fmt.Errorf("commitment attach-pbt: node checkpoint is block %d txNum %d and execution progress is block %d, conversion point is block %d txNum %d; run %s when the node files end at the point, or run integration stage_exec --datadir=%s --unwind=%d --chain=%s --experimental.commitment-v3 followed by integration stage_exec --datadir=%s --block=%d --chain=%s --experimental.commitment-v3", nodeBlock, nodeTx, executionProgress, blockNum, txNum, reset, dataDir, unwind, chainName, dataDir, blockNum, chainName)
+	if behind || !blockEnd || executionProgress == blockNum {
+		return fmt.Errorf("%s; run %s", message, reset)
+	}
+	return fmt.Errorf("%s; run %s when the node files end at the point, or run integration stage_exec --datadir=%s --unwind=%d --chain=%s --experimental.commitment-v3 followed by integration stage_exec --datadir=%s --block=%d --chain=%s --experimental.commitment-v3", message, reset, dataDir, executionProgress-blockNum, chainName, dataDir, blockNum, chainName)
 }
 
 func pbtAttachStageExecReset(dataDir, chainName string) (string, bool) {
@@ -777,23 +762,9 @@ func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, set
 			}
 		}
 	}
-	checks := []struct {
-		domain kv.Domain
-		key    []byte
-		name   string
-		decode func([]byte) (uint64, uint64, error)
-	}{
-		{domain: kv.CommitmentDomain, key: commitment.KeyCommitmentV3State, name: "commitment", decode: func(value []byte) (uint64, uint64, error) {
-			block, tx, _, err := commitment.DecodeCommitmentV3State(value)
-			return block, tx, err
-		}},
-		{domain: kv.CommitmentBinDomain, key: commitment.KeyCommitmentState, name: "commitment-bin", decode: func(value []byte) (uint64, uint64, error) {
-			if len(value) < 16 {
-				return 0, 0, errors.New("state record is too short")
-			}
-			tx, block := commitmentdb.DecodeTxBlockNums(value)
-			return block, tx, nil
-		}},
+	checks := []pbtStateRecord{
+		{kv.CommitmentDomain, commitment.KeyCommitmentV3State},
+		{kv.CommitmentBinDomain, commitment.KeyCommitmentState},
 	}
 	for _, check := range checks {
 		value, found, start, end, err := at.DebugGetLatestFromFiles(check.domain, check.key, math.MaxUint64)
@@ -801,14 +772,14 @@ func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, set
 			return err
 		}
 		if !found || start > txNum || end <= txNum {
-			return fmt.Errorf("commitment attach-pbt: published %s state is not at conversion txNum %d", check.name, txNum)
+			return fmt.Errorf("commitment attach-pbt: published %s state is not at conversion txNum %d", check.domain, txNum)
 		}
 		gotBlock, gotTx, err := check.decode(value)
 		if err != nil {
-			return fmt.Errorf("commitment attach-pbt: decode published %s state: %w", check.name, err)
+			return fmt.Errorf("commitment attach-pbt: decode published %s state: %w", check.domain, err)
 		}
 		if gotBlock != blockNum || gotTx != txNum {
-			return fmt.Errorf("commitment attach-pbt: published %s state is (%d, %d), want (%d, %d)", check.name, gotBlock, gotTx, blockNum, txNum)
+			return fmt.Errorf("commitment attach-pbt: published %s state is (%d, %d), want (%d, %d)", check.domain, gotBlock, gotTx, blockNum, txNum)
 		}
 	}
 	return nil
@@ -876,46 +847,7 @@ func configuredPBTNodeHash(settings *dbstate.ErigonDBSettings) string {
 	return commitment.PBinHashSuiteName()
 }
 
-func validatePBTAttachFiles(nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint64) error {
-	if stepSize == 0 {
-		return errors.New("commitment attach-pbt: step size is zero")
-	}
-	nodeFiles, err := pbtAttachFiles(nodeDirs)
-	if err != nil {
-		return err
-	}
-	publishedFiles, err := pbtAttachFiles(publishedDirs)
-	if err != nil {
-		return err
-	}
-	nodeFiles = pbtAttachVisibleFiles(nodeFiles)
-	publishedFiles = pbtAttachVisibleFiles(publishedFiles)
-	if err := validatePBTAttachUncutFiles(nodeFiles, stepSize, endTxNum); err != nil {
-		return err
-	}
-	if err := validatePBTAttachHistoryFrontier(nodeFiles, stepSize, endTxNum); err != nil {
-		return err
-	}
-	if err := validatePBTAttachPublishedFiles(publishedDirs, stepSize, endTxNum); err != nil {
-		return err
-	}
-	nodeRanges := pbtAttachRanges(nodeFiles, stepSize, endTxNum)
-	publishedRanges := pbtAttachRanges(publishedFiles, stepSize, endTxNum)
-	if err := validatePBTAttachFileKinds(nodeFiles, publishedFiles, stepSize, endTxNum); err != nil {
-		return err
-	}
-	for _, domain := range pbtAttachDomains {
-		if domain == kv.CommitmentBinDomain {
-			continue
-		}
-		if !slices.Equal(nodeRanges[domain], publishedRanges[domain]) {
-			return fmt.Errorf("commitment attach-pbt: ranges for %s do not match through txNum %d", domain, endTxNum)
-		}
-	}
-	return nil
-}
-
-func validatePBTAttachPublishedFiles(publishedDirs datadir.Dirs, stepSize, endTxNum uint64) error {
+func validatePBTAttachLayout(nodeFiles []pbtAttachFile, publishedDirs datadir.Dirs, stepSize, endTxNum uint64, recovering bool) error {
 	if stepSize == 0 {
 		return errors.New("commitment attach-pbt: step size is zero")
 	}
@@ -924,33 +856,47 @@ func validatePBTAttachPublishedFiles(publishedDirs datadir.Dirs, stepSize, endTx
 		return err
 	}
 	publishedFiles = pbtAttachVisibleFiles(publishedFiles)
+	if !recovering {
+		if err := validatePBTAttachUncutFiles(nodeFiles, stepSize, endTxNum); err != nil {
+			return err
+		}
+		if err := validatePBTAttachHistoryFrontier(nodeFiles, stepSize, endTxNum); err != nil {
+			return err
+		}
+	}
+	frontiers := make(map[kv.Domain]uint64, len(pbtAttachDomains))
 	for _, file := range publishedFiles {
 		if file.from*stepSize > endTxNum {
 			return fmt.Errorf("commitment attach-pbt: published file %s extends past conversion txNum %d", file.path, endTxNum)
 		}
+		if file.data {
+			frontiers[file.domain] = max(frontiers[file.domain], file.to*stepSize)
+		}
 	}
-	ranges := pbtAttachRanges(publishedFiles, stepSize, endTxNum)
-	if !slices.Equal(ranges[kv.CommitmentDomain], ranges[kv.CommitmentBinDomain]) {
+	publishedRanges := pbtAttachRanges(publishedFiles, stepSize, endTxNum)
+	if !slices.Equal(publishedRanges[kv.CommitmentDomain], publishedRanges[kv.CommitmentBinDomain]) {
 		return fmt.Errorf("commitment attach-pbt: published commitment-bin ranges do not match commitment ranges")
 	}
 	for _, domain := range pbtAttachDomains {
-		if len(ranges[domain]) == 0 {
+		if len(publishedRanges[domain]) == 0 {
 			return fmt.Errorf("commitment attach-pbt: published files are missing domain %s through txNum %d", domain, endTxNum)
-		}
-	}
-	return validatePBTAttachFrontier(publishedFiles, stepSize, endTxNum)
-}
-
-func validatePBTAttachFrontier(files []pbtAttachFile, stepSize, endTxNum uint64) error {
-	frontiers := make(map[kv.Domain]uint64, len(pbtAttachDomains))
-	for _, file := range files {
-		if file.data && file.from*stepSize <= endTxNum && file.to*stepSize > frontiers[file.domain] {
-			frontiers[file.domain] = file.to * stepSize
 		}
 	}
 	for _, domain := range pbtAttachDomains {
 		if frontiers[domain] <= endTxNum {
 			return fmt.Errorf("commitment attach-pbt: published %s files do not cover conversion txNum %d", domain, endTxNum)
+		}
+	}
+	if recovering {
+		return nil
+	}
+	if err := validatePBTAttachFileKinds(nodeFiles, publishedFiles, stepSize, endTxNum); err != nil {
+		return err
+	}
+	nodeRanges := pbtAttachRanges(nodeFiles, stepSize, endTxNum)
+	for _, domain := range pbtAttachDomains {
+		if domain != kv.CommitmentBinDomain && !slices.Equal(nodeRanges[domain], publishedRanges[domain]) {
+			return fmt.Errorf("commitment attach-pbt: ranges for %s do not match through txNum %d", domain, endTxNum)
 		}
 	}
 	return nil
@@ -1159,9 +1105,12 @@ func adoptPBTFiles(nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint
 			adoptable++
 		}
 	}
-	_, manifestErr := os.Stat(filepath.Join(publishedDirs.Snap, "pbt-manifest.toml"))
-	manifestPresent := manifestErr == nil
-	progress := dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Phase: "attach adopt", Total: adoptable + btoi(manifestPresent), TempDir: nodeDirs.Tmp})
+	manifestSrc := filepath.Join(publishedDirs.Snap, "pbt-manifest.toml")
+	_, manifestErr := os.Stat(manifestSrc)
+	if manifestErr == nil {
+		adoptable++
+	}
+	progress := dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Phase: "attach adopt", Total: adoptable, TempDir: nodeDirs.Tmp})
 	defer progress.Done()
 	for _, file := range publishedFiles {
 		if file.from*stepSize > endTxNum || !pbtAttachAdoptsFile(file) {
@@ -1184,8 +1133,7 @@ func adoptPBTFiles(nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint
 		progress.Add(1)
 		touched[filepath.Dir(dst)] = struct{}{}
 	}
-	manifestSrc := filepath.Join(publishedDirs.Snap, "pbt-manifest.toml")
-	if manifestPresent {
+	if manifestErr == nil {
 		manifestDst := filepath.Join(nodeDirs.Snap, "pbt-manifest.toml")
 		if err := linkOrCopyPBTFile(manifestSrc, manifestDst); err != nil {
 			return err
@@ -1193,17 +1141,7 @@ func adoptPBTFiles(nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint
 		touched[filepath.Dir(manifestDst)] = struct{}{}
 		progress.Add(1)
 	}
-	if err := fsyncPBTDirs(touched); err != nil {
-		return err
-	}
-	return nil
-}
-
-func btoi(value bool) uint64 {
-	if value {
-		return 1
-	}
-	return 0
+	return fsyncPBTDirs(touched)
 }
 
 func validatePBTAttachSalts(nodeDirs, publishedDirs datadir.Dirs) error {
@@ -1259,10 +1197,7 @@ func removePBTFiles(dirs datadir.Dirs, match func(pbtAttachFile) bool) error {
 		}
 		touched[filepath.Dir(file.path)] = struct{}{}
 	}
-	if err := fsyncPBTDirs(touched); err != nil {
-		return err
-	}
-	return nil
+	return fsyncPBTDirs(touched)
 }
 
 func fsyncPBTDirs(dirs map[string]struct{}) error {

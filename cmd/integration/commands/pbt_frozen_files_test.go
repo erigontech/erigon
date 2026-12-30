@@ -41,7 +41,7 @@ func TestPBTCommandsUseFrozenBlockFiles(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.ConfigureCommitmentV3Records(false)
+	statecfg.SetCommitmentV3(false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	chain, err := execmoduletester.NewPBTAcceptanceChain(t, true, false)
@@ -133,7 +133,7 @@ func TestPBTConvertUsesFrozenBlockFilesMidBlock(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
 	statecfg.ExperimentalHexBinCommitment = false
-	statecfg.ConfigureCommitmentV3Records(false)
+	statecfg.SetCommitmentV3(false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	chain, err := execmoduletester.NewPBTAcceptanceChain(t, true, false)

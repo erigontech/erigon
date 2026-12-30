@@ -30,7 +30,6 @@ import (
 	keccak "github.com/erigontech/fastkeccak"
 	"github.com/stretchr/testify/require"
 
-	app "github.com/erigontech/erigon/cmd/utils/app"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -51,7 +50,6 @@ import (
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
-	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -120,17 +118,33 @@ func TestImportPBTUsesDatadirScratch(t *testing.T) {
 	require.NoError(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()))
 }
 
-func TestImportPBTRecoveryRejectsMissingMovedFile(t *testing.T) {
-	fixture := newPBTImportFixture(t)
+func interruptPBTImport(t *testing.T, fixture pbtImportFixture, at string) {
+	t.Helper()
 	hook := func(step string) error {
-		if step == "settings-written" {
-			panic("interrupt after settings")
+		if step == at {
+			panic(at)
 		}
 		return nil
 	}
-	require.Panics(t, func() {
+	require.PanicsWithValue(t, at, func() {
 		_ = importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook)
 	})
+}
+
+func runPBTImportCommand(t *testing.T, fixture pbtImportFixture) ([]byte, error) {
+	t.Helper()
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTCommandHelperProcess$", "-test.v")
+	command.Env = append(os.Environ(),
+		"GO_WANT_IMPORT_PBT_COMMAND_HELPER=1",
+		"IMPORT_PBT_DATADIR="+fixture.dataDir,
+		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
+	)
+	return command.CombinedOutput()
+}
+
+func TestImportPBTRecoveryRejectsMissingMovedFile(t *testing.T) {
+	fixture := newPBTImportFixture(t)
+	interruptPBTImport(t, fixture, "settings-written")
 	dirs := datadir.Open(fixture.dataDir)
 	files, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment-bin.*.kv"))
 	require.NoError(t, err)
@@ -150,51 +164,20 @@ func TestImportPBTRecoveryRejectsMissingMovedFile(t *testing.T) {
 func TestImportPBTRecoveryRejectsCorruptMarker(t *testing.T) {
 	fixture := newPBTImportFixture(t)
 	setPBTImportChainName(t, fixture.dataDir, "mainnet")
-	hook := func(step string) error {
-		if step == "settings-written" {
-			panic("interrupt after settings")
-		}
-		return nil
-	}
-	require.Panics(t, func() {
-		_ = importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook)
-	})
+	interruptPBTImport(t, fixture, "settings-written")
 	dirs := datadir.Open(fixture.dataDir)
 	require.NoError(t, os.WriteFile(dbstate.PBTImportMarkerPath(dirs), []byte("{"), 0o644))
-	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTCommandHelperProcess$", "-test.v")
-	command.Env = append(os.Environ(),
-		"GO_WANT_IMPORT_PBT_COMMAND_HELPER=1",
-		"IMPORT_PBT_DATADIR="+fixture.dataDir,
-		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
-	)
-	output, err := command.CombinedOutput()
+	output, err := runPBTImportCommand(t, fixture)
 	require.Error(t, err)
 	require.Contains(t, string(output), "--chain=mainnet")
 	_, err = os.Stat(dbstate.PBTImportMarkerPath(dirs))
 	require.ErrorIs(t, err, os.ErrNotExist)
-	command = exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTCommandHelperProcess$", "-test.v")
-	command.Env = append(os.Environ(),
-		"GO_WANT_IMPORT_PBT_COMMAND_HELPER=1",
-		"IMPORT_PBT_DATADIR="+fixture.dataDir,
-		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
-	)
-	output, err = command.CombinedOutput()
+	output, err = runPBTImportCommand(t, fixture)
 	require.NoError(t, err, "%s", output)
 }
 
-func TestImportPBTRecoveryRemovesMovedFilesFromCorruptMarker(t *testing.T) {
-	fixture := newPBTImportFixture(t)
-	setPBTImportChainName(t, fixture.dataDir, "mainnet")
-	hook := func(step string) error {
-		if step == "files-moved" {
-			panic("interrupt after files")
-		}
-		return nil
-	}
-	require.Panics(t, func() {
-		_ = importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook)
-	})
-	dirs := datadir.Open(fixture.dataDir)
+func pbtImportBinFiles(t *testing.T, dirs datadir.Dirs) []string {
+	t.Helper()
 	binFiles := make([]string, 0)
 	require.NoError(t, filepath.WalkDir(dirs.Snap, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -205,37 +188,22 @@ func TestImportPBTRecoveryRemovesMovedFilesFromCorruptMarker(t *testing.T) {
 		}
 		return nil
 	}))
-	require.NotEmpty(t, binFiles)
+	return binFiles
+}
+
+func TestImportPBTRecoveryRemovesMovedFilesFromCorruptMarker(t *testing.T) {
+	fixture := newPBTImportFixture(t)
+	setPBTImportChainName(t, fixture.dataDir, "mainnet")
+	interruptPBTImport(t, fixture, "files-moved")
+	dirs := datadir.Open(fixture.dataDir)
+	require.NotEmpty(t, pbtImportBinFiles(t, dirs))
 	require.NoError(t, os.WriteFile(dbstate.PBTImportMarkerPath(dirs), []byte("{"), 0o644))
-	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTCommandHelperProcess$", "-test.v")
-	command.Env = append(os.Environ(),
-		"GO_WANT_IMPORT_PBT_COMMAND_HELPER=1",
-		"IMPORT_PBT_DATADIR="+fixture.dataDir,
-		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
-	)
-	var output []byte
-	_, err := command.CombinedOutput()
+	_, err := runPBTImportCommand(t, fixture)
 	require.Error(t, err)
-	remaining := make([]string, 0)
-	require.NoError(t, filepath.WalkDir(dirs.Snap, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if !entry.IsDir() && strings.Contains(entry.Name(), "commitment-bin") {
-			remaining = append(remaining, path)
-		}
-		return nil
-	}))
-	require.Empty(t, remaining)
+	require.Empty(t, pbtImportBinFiles(t, dirs))
 	_, err = os.Stat(dbstate.PBTImportMarkerPath(dirs))
 	require.ErrorIs(t, err, os.ErrNotExist)
-	command = exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTCommandHelperProcess$", "-test.v")
-	command.Env = append(os.Environ(),
-		"GO_WANT_IMPORT_PBT_COMMAND_HELPER=1",
-		"IMPORT_PBT_DATADIR="+fixture.dataDir,
-		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
-	)
-	output, err = command.CombinedOutput()
+	output, err := runPBTImportCommand(t, fixture)
 	require.NoError(t, err, "%s", output)
 }
 
@@ -347,15 +315,7 @@ func setPBTImportChainName(t *testing.T, dataDir, chainName string) {
 
 func TestImportPBTRecoveryRemedyRunsInFreshProcess(t *testing.T) {
 	fixture := newPBTImportFixture(t)
-	hook := func(step string) error {
-		if step == "settings-written" {
-			panic("interrupt after settings")
-		}
-		return nil
-	}
-	require.Panics(t, func() {
-		_ = importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook)
-	})
+	interruptPBTImport(t, fixture, "settings-written")
 	dirs := datadir.Open(fixture.dataDir)
 	files, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-commitment-bin.*.kv"))
 	require.NoError(t, err)
@@ -425,14 +385,7 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	output := filepath.Join(t.TempDir(), "export")
-	tx, err := sourceDB.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, app.RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
-		return source.Chain.Headers[block-1], nil
-	}, output, log.New()))
-	tx.Rollback()
+	output := exportPBTAcceptance(t, sourceDB.DB, source)
 	sourceDB.Close()
 	converted := filepath.Join(t.TempDir(), "converted")
 	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, converted, true, "", log.New()))
@@ -548,38 +501,15 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	)
 	importedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
-	var importedAtExport, dualAtExport []byte
-	require.NoError(t, importedRaw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		importedAtExport, err = rawdb.ReadShadowStateRoot(tx, target.Chain.Blocks[1].Hash(), 2)
-		return err
-	}))
-	require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		dualAtExport, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[1].Hash(), 2)
-		return err
-	}))
+	importedAtExport := readPBTShadowRoot(t, importedRaw, target.Chain.Blocks[1].Hash(), 2)
+	dualAtExport := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[1].Hash(), 2)
 	require.Equal(t, dualAtExport, importedAtExport, "imported bin shadow at the export block")
 	for block := uint64(3); block <= target.Chain.TopBlock.NumberU64(); block++ {
 		require.NoError(t, reopened.ReExecuteTo(t.Context(), block))
-		var importedRoot, dualRoot []byte
-		require.NoError(t, importedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			importedRoot, err = rawdb.ReadShadowStateRoot(tx, target.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
-		require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			dualRoot, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		importedRoot := readPBTShadowRoot(t, importedRaw, target.Chain.Blocks[block-1].Hash(), block)
+		dualRoot := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[block-1].Hash(), block)
 		require.Equal(t, dualRoot, importedRoot, "imported bin shadow at block %d", block)
-		var convertedRoot []byte
-		require.NoError(t, convertedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			convertedRoot, err = rawdb.ReadShadowStateRoot(tx, convertedTarget.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		convertedRoot := readPBTShadowRoot(t, convertedRaw, convertedTarget.Chain.Blocks[block-1].Hash(), block)
 		require.Equal(t, dualRoot, convertedRoot, "converted and attached bin shadow at block %d", block)
 	}
 	reopened.Close()
@@ -604,14 +534,7 @@ func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 	require.NoError(t, sourceDB.ReExecuteTo(t.Context(), 9))
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	exportDir := filepath.Join(t.TempDir(), "export")
-	tx, err := sourceDB.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, app.RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
-		return source.Chain.Headers[block-1], nil
-	}, exportDir, log.New()))
-	tx.Rollback()
+	exportDir := exportPBTAcceptance(t, sourceDB.DB, source)
 	sourceDB.Close()
 	convertedDir := filepath.Join(t.TempDir(), "converted")
 	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, convertedDir, true, "", log.New()))
@@ -686,17 +609,8 @@ func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 		if block > 9 {
 			require.NoError(t, importedReopened.ReExecuteTo(t.Context(), block))
 		}
-		var convertedRoot, importedRoot []byte
-		require.NoError(t, convertedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			convertedRoot, err = rawdb.ReadShadowStateRoot(tx, convertedTarget.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
-		require.NoError(t, importedRaw.View(t.Context(), func(tx kv.Tx) error {
-			var err error
-			importedRoot, err = rawdb.ReadShadowStateRoot(tx, imported.Chain.Blocks[block-1].Hash(), block)
-			return err
-		}))
+		convertedRoot := readPBTShadowRoot(t, convertedRaw, convertedTarget.Chain.Blocks[block-1].Hash(), block)
+		importedRoot := readPBTShadowRoot(t, importedRaw, imported.Chain.Blocks[block-1].Hash(), block)
 		require.Equal(t, convertedRoot, importedRoot, "step-sized import shadow at block %d", block)
 	}
 }
@@ -813,14 +727,7 @@ func TestImportPBTUsesFrozenBlockFiles(t *testing.T) {
 	)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	output := filepath.Join(t.TempDir(), "export")
-	tx, err := sourceDB.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, app.RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
-		return chain.Chain.Headers[block-1], nil
-	}, output, log.New()))
-	tx.Rollback()
+	output := exportPBTAcceptance(t, sourceDB.DB, chain)
 
 	config := snapcfg.KnownCfgOrDevnet(chain.Tester.ChainConfig.ChainName)
 	sourceDB.Close()
@@ -895,14 +802,7 @@ func newPBTImportFixture(t *testing.T) pbtImportFixture {
 	)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	output := filepath.Join(t.TempDir(), "export")
-	tx, err := sourceDB.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, app.RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
-		return source.Chain.Headers[block-1], nil
-	}, output, log.New()))
-	tx.Rollback()
+	output := exportPBTAcceptance(t, sourceDB.DB, source)
 	sourceDB.Close()
 	statecfg.BinCommitmentHash = ""
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashKeccak))

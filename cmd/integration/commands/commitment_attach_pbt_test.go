@@ -52,6 +52,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func attachPBT(ctx context.Context, nodePath, publishedPath, chainName string, logger log.Logger) error {
+	return attachPBTWithHooks(ctx, nodePath, publishedPath, chainName, logger, pbtAttachHooks{})
+}
+
+func validatePBTAttachFiles(node, published datadir.Dirs, stepSize, endTxNum uint64) error {
+	files, err := pbtAttachFiles(node)
+	if err != nil {
+		return err
+	}
+	return validatePBTAttachLayout(pbtAttachVisibleFiles(files), published, stepSize, endTxNum, false)
+}
+
 func TestValidatePBTAttachFilesRequiresBothCommitmentDomains(t *testing.T) {
 	node, published := newPBTAttachFileTrees(t, true)
 	require.NoError(t, validatePBTAttachFiles(node, published, 8, 7))

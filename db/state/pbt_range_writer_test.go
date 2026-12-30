@@ -807,7 +807,7 @@ func runPBinRangeWriterCorpusWith(t *testing.T, leaves []state.PBinLeaf, maxOps,
 	run := openPBinRangeWriterRun(t, maxOps, workers, 23)
 	agg := run.agg
 	phaseActivity := run.activity
-	stampLookups := run.writer.CheckRowStampsForTest()
+	stampLookups := run.writer.CheckRowStampsForTest(leaves)
 	root, err := run.write(t.Context(), leaves)
 	require.NoError(t, err)
 	require.Positive(t, stampLookups(), "no row stamp was looked up")
