@@ -127,8 +127,11 @@ Technical details:
 
 The Downloader uses BitTorrent to download snapshot files and metadata from peers and web peers.
 
-However, this can result in slow or stalled downloads if the selected snapshot becomes unavailable. Use `erigon snapshot reset` or restart the downloader to sync to a different snapshot in this event. Pass `--local=false` to keep files that aren't in the latest snapshot. This means only incomplete files that don't match the latest snapshot will be removed.
+However, this can result in slow or stalled downloads if the selected snapshot becomes unavailable. Use `erigon snapshot reset` or restart the downloader to sync to a different snapshot in this event.
 
+:::warning
+`erigon snapshot reset` (alias `erigon seg reset`) is **destructive and not reversible**: it deletes `chaindata/`, any leftover `heimdall/` and `polygon-bridge/` directories, and, unless `--keep-local-snapshots` is set, any locally generated snapshot files. It also deletes any `.torrent` file whose infohash does not match the preverified list; the snapshot data file it described stays. `--local=false` (deprecated) no longer keeps `chaindata/` either — it only keeps files not described in the snapshot set. Pass `--keep-local-snapshots` to keep locally generated snapshot files. Run `--dry-run` first to print the files that would be removed without removing anything, and back up the datadir.
+:::
 ## Debugging
 
 1. Determine the pprof or debug port for your node. It can be exposed by passing `--pprof` to `erigon` or setting `GOPPROF=http` in `erigon`'s environment. This will give you a `host:port` combo of something like `localhost:6061`, where the host is the route to your `erigon` node.
@@ -151,7 +154,8 @@ However, this can result in slow or stalled downloads if the selected snapshot b
 The following control structures combine to manage the download process:
 
 - Definition of verified well-known hashes for segment files - identifies a known trusted universe of files (`$CHAIN.toml`).
-- Management of the completion state of the local download process (`BittorrentInfo`).
+- Torrent metadata for each snapshot, stored as `<snapshot-name>.torrent` files in the snapshots directory (fields of `metainfo.Info`).
+- The client's peer ID, stored in the downloader DB's `BittorrentInfo` table.
 - Definition of the accepted local hash set used to keep local snapshots consistent as other definitions in the environment change (for example, `chain.toml` gets re-versioned or `BittorrentInfo` gets reset) (`preverified.toml`).
 - Ability to override downloaded files with locally defined alternatives, for development or to fix errors and omissions (`preverified.toml`).
 
@@ -170,11 +174,11 @@ These are distributed in TOML files in the following format. They can be hosted 
 
 There is an embedded TOML file in the [erigon-snapshot](https://github.com/erigontech/erigon-snapshot) repository during the Erigon build process. It contains the `well known` hash for a particular segment file.
 
-### `BittorrentInfo`
+### Torrent metadata (`.torrent` files)
 
-This is the information that the torrent client uses to manage the download and seeding of individual segments. This includes the hash, the data file name and a list of tracker URLs. This is stored in `InfoHash` + `.torrent` in the snapshots directory. It is created by the torrent library when the download is started. BittorrentInfo is is also stored in the downloader DB. The torrent info can be created from a know info hash (magnet link) or from a segment file. In the latter case, the torrent library computes the `piece hashes` which are how the download is managed in `pieces` (or chunks).
+Metadata files are named `<snapshot-name>.torrent` and live in the snapshots directory. They describe a single snapshot file and are created by the torrent library when the download is started (or derived from a segment file, in which case the library computes the `piece hashes`). The fields below belong to `metainfo.Info` (from `github.com/anacrolix/torrent/metainfo`), not to `torrent.Info`:
 
-The structure is the `torrent.Info` from the torrent library, which contains the following fields:
+The structure is `metainfo.Info`, which contains the following fields:
 
 - `Name`        (the filename)
 - `PieceLength` (the size of download chunks)
@@ -189,6 +193,10 @@ The structure is the `torrent.Info` from the torrent library, which contains the
   "Files": null
 }
 ```
+
+### `BittorrentInfo` (downloader DB)
+
+The downloader DB has a `BittorrentInfo` table, but it does not store torrent metadata. It stores the client's peer ID (`db/downloader/util.go:334–345`), under the `peerID` key. Torrent metadata itself is stored in the `.torrent` files described above.
 
 ### Sync behavior
 
@@ -256,17 +264,19 @@ rsync -aP --delete -e "ssh -T -o Compression=no -x" <src> <dst>
 
 ## Release details
 
-Start automatic commit of new hashes to branch `master`:
+Start automatic commit of new hashes. The script checks out and pushes branch `auto`:
 
 ```
 crontab -e
 @hourly        cd <erigon_source_dir> && ./cmd/downloader/torrent_hashes_update.sh <your_datadir> <network_name> 1>&2 2>> ~/erigon_cron.log
 ```
 
+Before release, merge `auto` into `main` manually so the cron job publishes hashes to the release branch.
+
 To reduce traffic on GitHub, the following command allows you to read the `.torrent` files from a remote server. This only needs to be run once per Datadir.
 
 ```
-downloader --datadir=<your> --chain=mainnet
+downloader --datadir=<your> --chain=mainnet --seedbox
 ```
 
 To generate a manifest file, run the following command:
