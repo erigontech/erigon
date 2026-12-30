@@ -445,6 +445,7 @@ func TestVerifyCommitmentV3_LateHistoryRoot(t *testing.T) {
 	agg.CloseFilesNoReopen()
 	rewriteCommitmentHistoryV3(t, dirs, path, pairs, cfg)
 	require.NoError(t, agg.ReloadFiles())
+	require.NoError(t, state.VerifyCommitmentV3(t.Context(), agg, nil, true, log.New()), "the damaged record must lie outside the automatic samples")
 	err = state.VerifyCommitmentV3(t.Context(), agg, []uint64{asOf}, true, log.New())
 	require.ErrorContains(t, err, fmt.Sprintf("as of txNum %d: records fold to root", asOf))
 }
