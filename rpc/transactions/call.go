@@ -36,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
-	"github.com/erigontech/erigon/rpc"
 	ethapi2 "github.com/erigontech/erigon/rpc/ethapi"
 )
 
@@ -45,35 +44,27 @@ func DoCall(
 	engine rules.EngineReader,
 	args ethapi2.CallArgs,
 	tx kv.Tx,
-	blockNrOrHash rpc.BlockNumberOrHash,
 	header *types.Header,
 	stateOverrides *ethapi2.StateOverrides,
 	blockOverrides *ethapi2.BlockOverrides,
 	gasCap uint64,
 	chainConfig *chain.Config,
 	stateReader state.StateReader,
-	headerReader dbservices.HeaderReader,
+	canonicalReader dbservices.CanonicalReader,
 	callTimeout time.Duration,
 ) (*evmtypes.ExecutionResult, error) {
-	// todo: Pending state is only known by the miner
-	/*
-		if blockNrOrHash.BlockNumber != nil && *blockNrOrHash.BlockNumber == rpc.PendingBlockNumber {
-			block, state, _ := b.eth.miner.Pending()
-			return state, block.Header(), nil
-		}
-	*/
-
 	ibs := state.NewPooled(stateReader)
 	defer state.ReleasePooled(ibs)
 	VersionedCallState(ibs)
 
 	// Setup context so it may be cancelled the call has completed
 	// or, in case of unmetered gas, setup a context with a timeout.
+	var callCtx context.Context
 	var cancel context.CancelFunc
 	if callTimeout > 0 {
-		ctx, cancel = context.WithTimeout(ctx, callTimeout)
+		callCtx, cancel = context.WithTimeout(ctx, callTimeout)
 	} else {
-		ctx, cancel = context.WithCancel(ctx)
+		callCtx, cancel = context.WithCancel(ctx)
 	}
 
 	// Make sure the context is cancelled when the call has completed
@@ -88,7 +79,7 @@ func DoCall(
 		return nil, err
 	}
 	msg.SetSkipExecutionGasCap(true)
-	blockCtx := NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, headerReader, chainConfig)
+	blockCtx := NewEVMBlockContext(ctx, engine, effectiveHeader, tx, canonicalReader, chainConfig)
 	if blockOverrides != nil {
 		if err := blockOverrides.Override(&blockCtx); err != nil {
 			return nil, err
@@ -101,7 +92,7 @@ func DoCall(
 	// stop() runs before cancel() (LIFO), so the callback cannot fire for a later call, and
 	// this EVM is not reused, so a callback already running needs no join.
 	var timedOut atomic.Bool
-	stop := context.AfterFunc(ctx, func() {
+	stop := context.AfterFunc(callCtx, func() {
 		timedOut.Store(true)
 		evm.Cancel()
 	})
@@ -148,10 +139,10 @@ func NewEVMBlockContextWithOverrides(ctx context.Context, engine rules.EngineRea
 	return blockContext
 }
 
-func NewEVMBlockContext(engine rules.EngineReader, header *types.Header, requireCanonical bool, tx kv.Getter,
-	headerReader dbservices.HeaderReader, config *chain.Config,
+func NewEVMBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, tx kv.Getter,
+	reader dbservices.CanonicalReader, config *chain.Config,
 ) evmtypes.BlockContext {
-	blockHashFunc := MakeHeaderGetter(requireCanonical, tx, headerReader)
+	blockHashFunc := MakeBlockHashProvider(ctx, tx, reader, nil)
 	return protocol.NewEVMBlockContext(header, blockHashFunc, engine, accounts.NilAddress /* author */, config)
 }
 
@@ -167,21 +158,6 @@ func MakeBlockHashProvider(ctx context.Context, tx kv.Getter, reader dbservices.
 			log.Debug("[evm] canonical hash not found", "blockNum", blockNum, "ok", ok, "err", err)
 		}
 		return blockHash, err
-	}
-}
-
-func MakeHeaderGetter(requireCanonical bool, tx kv.Getter, headerReader dbservices.HeaderReader) BlockHashProvider {
-	return func(n uint64) (common.Hash, error) {
-		h, err := headerReader.HeaderByNumber(context.Background(), tx, n)
-		if err != nil {
-			log.Error("Can't get block hash by number", "number", n, "only-canonical", requireCanonical)
-			return common.Hash{}, err
-		}
-		if h == nil {
-			log.Warn("[evm] header is nil", "blockNum", n)
-			return common.Hash{}, nil
-		}
-		return h.Hash(), nil
 	}
 }
 
@@ -308,6 +284,7 @@ func (r *ReusableCaller) DoCallWithNewGas(
 }
 
 func NewReusableCaller(
+	ctx context.Context,
 	engine rules.EngineReader,
 	stateReader state.StateReader,
 	stateOverrides *ethapi2.StateOverrides,
@@ -315,9 +292,8 @@ func NewReusableCaller(
 	header *types.Header,
 	initialArgs ethapi2.CallArgs,
 	gasCap uint64,
-	blockNrOrHash rpc.BlockNumberOrHash,
 	tx kv.Tx,
-	headerReader dbservices.HeaderReader,
+	canonicalReader dbservices.CanonicalReader,
 	chainConfig *chain.Config,
 	callTimeout time.Duration,
 ) (*ReusableCaller, error) {
@@ -328,7 +304,7 @@ func NewReusableCaller(
 		return nil, err
 	}
 
-	blockCtx := NewEVMBlockContext(engine, header, blockNrOrHash.RequireCanonical, tx, headerReader, chainConfig)
+	blockCtx := NewEVMBlockContext(ctx, engine, header, tx, canonicalReader, chainConfig)
 
 	if blockOverrides != nil {
 		if err := blockOverrides.Override(&blockCtx); err != nil {
