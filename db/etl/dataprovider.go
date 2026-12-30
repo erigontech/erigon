@@ -171,9 +171,6 @@ func (p *fileDataProvider) initMmap() error {
 	if fi.Size() != written {
 		return fmt.Errorf("%s: %d of %d bytes: %w", p.file.Name(), fi.Size(), written, io.ErrUnexpectedEOF)
 	}
-	if fi.Size() == 0 {
-		return io.EOF
-	}
 	p.mmapData, err = mmap.OpenRo(p.file, int(fi.Size()))
 	if err != nil {
 		return fmt.Errorf("mmap failed: %w", err)
