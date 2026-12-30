@@ -412,7 +412,11 @@ func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []s
 	return nil
 }
 
-func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
+func isCaplinStateType(t snaptype.Enum) bool {
+	return t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum
+}
+
+func (s *DirtySegment) openIdx(snapDir string, dirEntries []string) (err error) {
 	if s.Decompressor == nil {
 		return nil
 	}
@@ -431,11 +435,12 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		}
 
 		var fPath string
+		var idxVersion version.Version
 		var ok bool
 		if dirEntries != nil {
-			fPath, _, ok, err = version.MatchVersionedFile(fPathMask, dirEntries, dir)
+			fPath, idxVersion, ok, err = version.MatchVersionedFile(fPathMask, dirEntries, snapDir)
 		} else {
-			fPath, _, ok, err = version.FindFilesWithVersionsByPattern(filepath.Join(dir, fPathMask))
+			fPath, idxVersion, ok, err = version.FindFilesWithVersionsByPattern(filepath.Join(snapDir, fPathMask))
 		}
 		if err != nil {
 			return fmt.Errorf("%w, fileName: %s", err, fileName)
@@ -443,6 +448,15 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		if !ok {
 			_, fName := filepath.Split(fPath)
 			return fmt.Errorf("[open index] find files by pattern err %w fname %s", os.ErrNotExist, fName)
+		}
+		if idxVersion != s.version && isCaplinStateType(s.Type().Enum()) {
+			other, err := dir.FileExist(filepath.Join(snapDir, s.Type().FileName(idxVersion, s.from, s.to)))
+			if err != nil {
+				return err
+			}
+			if other || hasWrongWordCount(s) {
+				fPath = filepath.Join(snapDir, s.Type().IdxFileName(s.version, s.from, s.to))
+			}
 		}
 		index, err := recsplit.OpenIndex(fPath)
 		if err != nil {
@@ -1786,13 +1800,13 @@ func supersededEqualRangeVersions(list []snaptype.FileInfo) (kept, superseded []
 // keepUnindexedlyCovered moves back any removal whose covering superset has no index on
 // disk. buildVisibleSegments requires IsIndexed, so unlinking an indexed subset for an
 // unindexed superset leaves the range unreadable until someone rebuilds indexes.
-func keepUnindexedlyCovered(dirPath string, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
+func keepUnindexedlyCovered(s *BaseRoSnapshots, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
 	if len(remove) == 0 {
 		return keep, remove
 	}
 	indexed := make([]snaptype.FileInfo, 0, len(keep))
 	for i := range keep {
-		if isIndexedOnDisk(dirPath, keep[i]) {
+		if s.isIndexedOnDisk(keep[i]) {
 			indexed = append(indexed, keep[i])
 		}
 	}
@@ -1820,12 +1834,15 @@ func hasIndexedKeeper(indexed []snaptype.FileInfo, rm *snaptype.FileInfo) bool {
 	return false
 }
 
-func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
-	if f.Type == nil {
+func (s *BaseRoSnapshots) isIndexedOnDisk(f snaptype.FileInfo) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	sn, ok := s.dirty[f.Type.Enum()].Get(NewDirtySegment(f.Type, f.Version, f.From, f.To, false))
+	if !ok || !sn.IsIndexed() {
 		return false
 	}
-	for _, name := range f.Type.IdxFileNames(f.From, f.To) {
-		ok, err := dir.FileExist(filepath.Join(dirPath, name))
+	for _, index := range sn.indexes {
+		ok, err := dir.FileExist(index.FilePath())
 		if err != nil || !ok {
 			return false
 		}
@@ -1854,7 +1871,7 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	keepSegments = append(keepSegments, keepHidden...)
 	segmentsToRemove = append(segmentsToRemove, superseded...)
 	if s.keepUnindexedlyCovered {
-		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s.dir, keepSegments, segmentsToRemove)
+		keepSegments, segmentsToRemove = keepUnindexedlyCovered(s, keepSegments, segmentsToRemove)
 	}
 
 	keepNames := make([]string, 0, len(keepSegments)+len(pending))
@@ -1898,8 +1915,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	// Retire the subsumed segments. The pin defers reclaim until v.Close or the last
 	// reader drains. Reclaim unlinks files under dirtyLock.
 	v := s.View()
-	defer v.Close()
 	func() {
+		defer v.Close()
 		s.dirtyLock.Lock()
 		defer s.dirtyLock.Unlock()
 		retired := s.retireSegmentsNotInList(mvcc.RetireReasonMerged, keepNames)
@@ -2190,8 +2207,19 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 
 	var jobs []indexJob
 	for _, t := range s.enums {
+		var stateVersions map[Range]int
+		if isCaplinStateType(t) {
+			stateVersions = make(map[Range]int, s.dirty[t].Len())
+			s.dirty[t].Scan(func(segment *DirtySegment) bool {
+				stateVersions[segment.Range]++
+				return true
+			})
+		}
 		s.dirty[t].Reverse(func(segment *DirtySegment) bool {
 			if segment.IsIndexed() {
+				return true
+			}
+			if stateVersions[segment.Range] > 1 && hasWrongWordCount(segment) {
 				return true
 			}
 			// Skip if a merge/dump/another recovery is already building this
