@@ -2095,8 +2095,7 @@ func (s dupCursorSource) CursorDupSort(table string) (kv.CursorDupSort, error) {
 }
 
 func TestInvertedIndexOverlayMiddle(t *testing.T) {
-	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
-	tx := mdbxtest.BeginRw(t, db)
+	_, tx := mdbxtest.NewTestTx(t)
 	table := kv.TblLogAddressIdx
 	chunks := iiChunkModel{}
 	iiChunkAdd(t, tx, table, chunks, "k", 3, 70000)
