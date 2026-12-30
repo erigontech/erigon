@@ -186,6 +186,7 @@ func TestBALFeedMatchesAccumulatedFeed(t *testing.T) {
 		{Address: addr(2), StorageChanges: []types.SlotChanges{
 			{Slot: key(1), Changes: []*types.StorageChange{stor(1, 7), stor(3, 0)}},
 			{Slot: key(2), Changes: []*types.StorageChange{stor(2, 9)}},
+			{Changes: []*types.StorageChange{stor(2, 6)}},
 		}},
 		{Address: addr(3), StorageReads: []common.Hash{{31: 1}}},
 		{
@@ -216,23 +217,28 @@ func TestBALFeedMatchesAccumulatedFeed(t *testing.T) {
 		require.Len(t, out, len(f.Accounts))
 		return out
 	}
-	for _, w := range []struct {
-		after int64
-		max   uint32
-	}{{-1, math.MaxUint32}, {-1, 1}, {1, 2}, {2, math.MaxUint32}, {3, math.MaxUint32}} {
-		vm := state.NewVersionMap(list)
-		vm.SetBaseTxNum(1)
-		view := func() *state.VersionMapView { return vm.View(1+uint64(min(w.max, 4)), nil) }
+	owner := addr(2)
+	ownerHash, zeroSlotHash := [32]byte(crypto.Keccak256Hash(owner[:])), [32]byte(crypto.Keccak256Hash(make([]byte, 32)))
+	for _, end := range []uint32{0, 1, 2, 3, math.MaxUint32} {
+		for after := int64(-1); after <= int64(min(end, 4)); after++ {
+			vm := state.NewVersionMap(list)
+			vm.SetBaseTxNum(1)
+			view := func() *state.VersionMapView { return vm.View(1+uint64(min(end, 4)), nil) }
 
-		old := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
-		old.accumulateBAL(list, w.after, w.max)
-		require.NoError(t, old.emitTouchedFeed(view()))
+			old := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+			old.accumulateBAL(list, after, end)
+			require.NoError(t, old.emitTouchedFeed(view()))
 
-		cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
-		require.NoError(t, cc.emitBALFeed(view(), list, hashBALKeys(list), w.after, w.max))
+			cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+			require.NoError(t, cc.emitBALFeed(view(), list, hashBALKeys(list), after, end))
 
-		require.Equal(t, old.feed.Keys, cc.feed.Keys, "after %d max %d", w.after, w.max)
-		require.Equal(t, collect(&old.feed.Feed), collect(&cc.feed.Feed), "after %d max %d", w.after, w.max)
+			require.Equal(t, old.feed.Keys, cc.feed.Keys, "after %d end %d", after, end)
+			got := collect(&cc.feed.Feed)
+			require.Equal(t, collect(&old.feed.Feed), got, "after %d end %d", after, end)
+			if after < 2 && end >= 2 {
+				require.Equal(t, "\x06", got[ownerHash].slots[zeroSlotHash], "after %d end %d", after, end)
+			}
+		}
 	}
 }
 
