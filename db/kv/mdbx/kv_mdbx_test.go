@@ -22,6 +22,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -83,11 +85,44 @@ func TestChaindataReadahead(t *testing.T) {
 	require.True(t, opts.HasFlag(mdbxgo.NoReadahead))
 }
 
-func TestChaindataReadaheadDefaultOpensSmallDatabaseWithReadahead(t *testing.T) {
+func envHasNoReadahead(t *testing.T, db kv.RwDB) bool {
+	t.Helper()
+	flags, err := db.(*mdbx.MdbxKV).Env().Flags()
+	require.NoError(t, err)
+	return flags&mdbxgo.NoReadahead != 0
+}
+
+func TestChaindataReadaheadDefaultFollowsDatabaseSize(t *testing.T) {
 	t.Setenv("CHAINDATA_READAHEAD", "")
-	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).MustOpen()
+	path := t.TempDir()
+	open := func() kv.RwDB {
+		return mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+	}
+	open().Close()
+	st, err := os.Stat(filepath.Join(path, "mdbx.dat"))
+	require.NoError(t, err)
+	dbSize := uint64(st.Size())
+	require.NotZero(t, dbSize)
+
+	for _, tc := range []struct {
+		memory          uint64
+		wantNoReadahead bool
+	}{
+		{memory: 2 * dbSize, wantNoReadahead: false},
+		{memory: 2*dbSize - 1, wantNoReadahead: true},
+	} {
+		mdbx.SetPageCacheMemory(t, tc.memory)
+		db := open()
+		require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db), "memory %d, database %d", tc.memory, dbSize)
+		db.Close()
+	}
+}
+
+func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).AddFlags(mdbxgo.NoReadahead).MustOpen()
 	t.Cleanup(db.Close)
-	require.False(t, mdbx.OpenFlags(db).HasFlag(mdbxgo.NoReadahead))
+	require.True(t, envHasNoReadahead(t, db))
 }
 
 func TestReadaheadFits(t *testing.T) {

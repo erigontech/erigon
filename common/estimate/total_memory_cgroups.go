@@ -30,7 +30,11 @@ package estimate
 import (
 	"errors"
 	"fmt"
+	"math"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/containerd/cgroups/v3"
 	"github.com/containerd/cgroups/v3/cgroup1"
@@ -98,24 +102,35 @@ func cgroupsV1MemoryLimit() (uint64, error) {
 }
 
 func cgroupsV2MemoryLimit() (uint64, error) {
-	// use self path unless our PID is 1, in which case we're running inside
-	// a container and our limits are in the root path.
 	pid := os.Getpid()
-	path, err := cgroup2.PidGroupPath(pid)
+	group, err := cgroup2.PidGroupPath(pid)
 	if err != nil {
 		return 0, fmt.Errorf("failed to load cgroup2 path for process pid %d: %w", pid, err)
 	}
+	return cgroupV2MemoryLimit("/sys/fs/cgroup", group)
+}
 
-	cgroup, err := cgroup2.Load(path)
-	if err != nil {
-		return 0, fmt.Errorf("failed to load cgroup2 for process: %w", err)
+// cgroupV2MemoryLimit takes the lowest memory.max from group up to the mountpoint: a parent limit also caps
+// every child.
+func cgroupV2MemoryLimit(mountpoint, group string) (uint64, error) {
+	limit, found := uint64(math.MaxUint64), false
+	for dir := filepath.Join(mountpoint, group); ; dir = filepath.Dir(dir) {
+		if raw, err := os.ReadFile(filepath.Join(dir, "memory.max")); err == nil {
+			found = true
+			if s := strings.TrimSpace(string(raw)); s != "max" {
+				v, err := strconv.ParseUint(s, 10, 64)
+				if err != nil {
+					return 0, fmt.Errorf("cgroup2 memory.max in %s: %w", dir, err)
+				}
+				limit = min(limit, v)
+			}
+		}
+		if len(dir) <= len(mountpoint) {
+			break
+		}
 	}
-
-	if stat, err := cgroup.Stat(); err != nil {
-		return 0, fmt.Errorf("failed to load cgroup2 memory stats: %w", err)
-	} else if stat.Memory == nil {
-		return 0, errors.New("cgroup2 memory stats are nil; aborting")
-	} else {
-		return stat.Memory.UsageLimit, nil
+	if !found {
+		return 0, fmt.Errorf("no cgroup2 memory.max from %s up to %s", group, mountpoint)
 	}
+	return limit, nil
 }

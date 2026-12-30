@@ -42,7 +42,9 @@ func TestMemoryBound(t *testing.T) {
 func TestPageCacheMemoryIgnoresStartupGoMemLimit(t *testing.T) {
 	const tiny = int64(1 << 20)
 	saved := startupGoMemLimit
-	t.Cleanup(func() { startupGoMemLimit, totalMemoryOnce = saved, sync.Once{} })
+	t.Cleanup(func() {
+		startupGoMemLimit, totalMemoryOnce, totalMemoryCached, pageCacheMemoryCached = saved, sync.Once{}, 0, 0
+	})
 	startupGoMemLimit, totalMemoryOnce = tiny, sync.Once{}
 
 	require.Equal(t, uint64(tiny), TotalMemory())

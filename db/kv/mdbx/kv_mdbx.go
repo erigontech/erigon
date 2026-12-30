@@ -99,7 +99,7 @@ type MdbxOpts struct {
 
 	metrics bool
 
-	readaheadIfFits bool // Open turns readahead on if readaheadFits
+	readaheadIfFits bool // Open clears NoReadahead if readaheadFits; libmdbx then applies its own RAM check
 }
 
 const (
@@ -157,6 +157,8 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 
 	return opts
 }
+
+var pageCacheMemory = estimate.PageCacheMemory
 
 // readaheadFits reports whether readahead pays off for a database of dbSize bytes. Readahead reads about 4 MB
 // around each page fault, so it helps only while the database stays in the page cache. Once the database takes
@@ -248,8 +250,19 @@ func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
 func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts { opts.flags = f(opts.flags); return opts }
-func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts     { opts.flags |= flags; return opts }
-func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts  { opts.flags &^= flags; return opts }
+
+func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {
+	opts.flags |= flags
+	opts.readaheadIfFits = opts.readaheadIfFits && flags&mdbx.NoReadahead == 0
+	return opts
+}
+
+func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts {
+	opts.flags &^= flags
+	opts.readaheadIfFits = opts.readaheadIfFits && flags&mdbx.NoReadahead == 0
+	return opts
+}
+
 func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
 	if enabled {
 		return opts.AddFlags(flag)
@@ -425,10 +438,14 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 
 	if opts.readaheadIfFits {
 		var dbSize uint64
-		if st, err := os.Stat(filepath.Join(opts.path, "mdbx.dat")); err == nil {
+		if exists {
+			st, err := os.Stat(filepath.Join(opts.path, "mdbx.dat"))
+			if err != nil {
+				return nil, err
+			}
 			dbSize = uint64(st.Size())
 		}
-		if readaheadFits(dbSize, estimate.PageCacheMemory()) {
+		if readaheadFits(dbSize, pageCacheMemory()) {
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
 		}
 	}

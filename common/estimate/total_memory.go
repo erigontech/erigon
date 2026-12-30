@@ -49,8 +49,8 @@ func TotalMemory() uint64 {
 	return totalMemoryCached
 }
 
-// PageCacheMemory is TotalMemory without GOMEMLIMIT, which bounds only the Go heap: the memory that can keep
-// mmapped files in the page cache.
+// PageCacheMemory is TotalMemory without GOMEMLIMIT: the memory that can keep mmapped files in the page cache.
+// GOMEMLIMIT limits only the memory of the Go runtime, not the page cache.
 func PageCacheMemory() uint64 {
 	probeMemory()
 	return pageCacheMemoryCached

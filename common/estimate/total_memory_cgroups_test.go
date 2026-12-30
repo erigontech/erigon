@@ -3,6 +3,9 @@
 package estimate
 
 import (
+	"math"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/containerd/cgroups/v3"
@@ -27,5 +30,30 @@ func TestCgroupsMemoryLimitForMode(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
+	}
+}
+
+func TestCgroupV2MemoryLimitTakesLowestAncestor(t *testing.T) {
+	mountpoint := t.TempDir()
+	setLimit := func(group, limit string) {
+		require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, group), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(mountpoint, group, "memory.max"), []byte(limit+"\n"), 0o644))
+	}
+	setLimit("a", "1000")
+	setLimit("a/b", "max")
+	setLimit("a/b/c", "5000")
+	setLimit("d", "max")
+
+	for _, tc := range []struct {
+		group string
+		want  uint64
+	}{
+		{"/a/b/c", 1000},
+		{"/a", 1000},
+		{"/d", math.MaxUint64},
+	} {
+		got, err := cgroupV2MemoryLimit(mountpoint, tc.group)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got, tc.group)
 	}
 }
