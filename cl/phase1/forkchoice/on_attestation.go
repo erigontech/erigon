@@ -188,12 +188,12 @@ func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (
 	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
 		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
 	}
-	if cached, ok := f.checkpointStates.Load(target); ok {
-		return cached.(*checkpointState), nil
-	}
 	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
 		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
 		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
+	}
+	if cached, ok := f.checkpointStates.Load(target); ok {
+		return cached.(*checkpointState), nil
 	}
 	return nil, nil
 }

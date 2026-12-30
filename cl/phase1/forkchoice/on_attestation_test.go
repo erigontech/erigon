@@ -288,6 +288,11 @@ func TestTargetBeaconCommitteeRejectsTargetOutsideFinalizedChain(t *testing.T) {
 	require.Empty(t, graph.stateRoots())
 	require.Empty(t, store.targetStateBuilds)
 
+	_, err = store.getCheckpointState(target)
+	require.NoError(t, err)
+	_, err = store.CachedTargetCommittees(target)
+	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
+
 	t.Run("target is finalized root", func(t *testing.T) {
 		graph := fixture.forkGraph(false)
 		graph.states[fixture.targetDependentRoot] = fixture.targetState
