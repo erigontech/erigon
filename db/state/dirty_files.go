@@ -491,7 +491,7 @@ func (d *Domain) openDirtyFiles(ctx context.Context, dirEntries []string) error 
 		}
 		if item.existence == nil && d.Accessors.Has(statecfg.AccessorExistence) {
 			openDirtyAccessor(d.kvExistenceIdxFileNameMask(fromStep, toStep), dirEntries, d.dirs.SnapDomain, d.FileVersion.AccessorKVEI, func(fPath string, _ version.Version) (err error) {
-				item.existence, err = d.openExistenceFilter(fPath)
+				item.existence, err = d.openExistenceFilter(fPath, fromStep)
 				return err
 			}, tag, d.logger)
 		}
@@ -633,12 +633,17 @@ func calcVisibleFiles(files *DirtyFiles, l statecfg.Accessors, checker func(star
 				log.Warn("[dbg] calcVisibleFiles: marked as garbage (is subset)", "item", item.decompressor.FileName(),
 					"of", newVisibleFiles[len(newVisibleFiles)-1].src.decompressor.FileName())
 			}
-			newVisibleFiles[len(newVisibleFiles)-1].src = nil
+			newVisibleFiles[len(newVisibleFiles)-1] = visibleFile{}
 			newVisibleFiles = newVisibleFiles[:len(newVisibleFiles)-1]
 		}
 
 		// log.Warn("willBeVisible", "newVisibleFile", item.decompressor.FileName())
+		var reader *recsplit.IndexReader
+		if item.index != nil {
+			reader = item.index.Reader()
+		}
 		newVisibleFiles = append(newVisibleFiles, visibleFile{
+			reader:     reader,
 			startTxNum: item.startTxNum,
 			endTxNum:   item.endTxNum,
 			i:          len(newVisibleFiles),

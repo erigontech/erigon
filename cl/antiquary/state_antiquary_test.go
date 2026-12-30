@@ -63,6 +63,8 @@ func TestShouldBackoffHistoricalStateRead(t *testing.T) {
 	}{
 		{name: "missing GLOAS data", err: historical_states_reader.ErrMissingGloasData, want: true},
 		{name: "missing history vector", err: historical_states_reader.ErrMissingHistoryVectorData, want: true},
+		{name: "missing randao mix", err: historical_states_reader.ErrRandaoMixUnavailable, want: true},
+		{name: "missing active set", err: historical_states_reader.ErrActiveIndiciesUnavailable, want: true},
 		{name: "corrupt queue diff", err: base_encoding.ErrCorruptQueueDiff, want: true},
 		{name: "history rebuild required", err: state_accessors.ErrHistoryRebuildRequired, want: true},
 		{name: "generic error", err: errors.New("read failed"), want: false},
@@ -82,7 +84,7 @@ func runTest(t *testing.T, blocks []*cltypes.SignedBeaconBlock, preState, postSt
 	require.NoError(t, sn.OnHeadState(postState))
 	ctx := context.Background()
 	vt := state_accessors.NewStaticValidatorTable()
-	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 }
 
@@ -147,7 +149,7 @@ func TestLoopStatesReconstructsFinalizedSlot(t *testing.T) {
 		return beacon_indicies.WriteHighestFinalized(tx, finalized-1)
 	}))
 
-	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
 	a.sn = &freezeblocks.CaplinSnapshots{}
 	a.backfilled.Store(true)
 	require.False(t, syncedData.Syncing())
@@ -197,7 +199,7 @@ func TestIncrementToFinalizedOverAMissedEpochStart(t *testing.T) {
 	require.NoError(t, sn.OnHeadState(postState))
 	genesis, err := preState.Copy()
 	require.NoError(t, err)
-	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	const missed = 8288
 	require.Equal(t, uint64(8258), blocks[len(blocks)-2].Block.Slot)
 	require.Equal(t, uint64(8290), blocks[len(blocks)-1].Block.Slot)
@@ -224,7 +226,7 @@ func TestIncrementToFinalizedOverAnEpochStartBlock(t *testing.T) {
 	require.NoError(t, sn.OnHeadState(postState))
 	genesis, err := preState.Copy()
 	require.NoError(t, err)
-	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.Equal(t, uint64(8320), blocks[0].Block.Slot)
 	last := blocks[len(blocks)-1].Block
 	require.Equal(t, uint64(8383), last.Slot)
@@ -292,7 +294,7 @@ func TestStateAntiquaryCommitIsBounded(t *testing.T) {
 		vt := state_accessors.NewStaticValidatorTable()
 		counter := &atomic.Int64{}
 		countingDB := &commitCountingDB{RwDB: db, commits: counter}
-		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, countingDB, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, countingDB, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 		a.maxSlotsPerCommit = maxSlotsPerCommit
 		require.NoError(t, a.IncrementBeaconState(ctx, to))
 		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
@@ -322,7 +324,7 @@ func TestRecoveryBacksOffShortEffectiveBalanceDump(t *testing.T) {
 	synced := synced_data.NewSyncedDataManager(&cfg, true)
 	require.NoError(t, synced.OnHeadState(postState))
 	table := state_accessors.NewStaticValidatorTable()
-	a := NewAntiquary(t.Context(), nil, preState, table, &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+	a := NewAntiquary(t.Context(), nil, preState, table, &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(t.Context(), blocks[len(blocks)-1].Block.Slot+33))
 	const candidate = uint64(clparams.SlotsPerDump)
 	source := blocks[len(blocks)-1].Block.Slot
@@ -382,7 +384,7 @@ func TestRecoveryBacksOffShortEffectiveBalanceDump(t *testing.T) {
 		require.ErrorContains(t, err, kv.EffectiveBalancesDump)
 		return nil
 	}))
-	recovery := NewAntiquary(t.Context(), nil, genesis, recoveryTable, &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+	recovery := NewAntiquary(t.Context(), nil, genesis, recoveryTable, &cfg, datadir.New(t.TempDir()), nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, 0, nil, nil)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error { return recovery.initializeStateAntiquaryIfNeeded(t.Context(), tx) }))
 	require.Equal(t, candidate-1, recovery.currentState.Slot())
 }
@@ -407,7 +409,7 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 
 			table := state_accessors.NewStaticValidatorTable()
-			a := NewAntiquary(t.Context(), nil, preState, table, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+			a := NewAntiquary(t.Context(), nil, preState, table, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, 0, nil, nil)
 			require.NoError(t, a.IncrementBeaconState(t.Context(), to))
 			require.Equal(t, postState.ValidatorLength(), table.Length())
 			wantRoot, err := postState.HashSSZ()
@@ -443,7 +445,7 @@ func TestRestartRepairsStaticValidatorTableGap(t *testing.T) {
 
 			// Restarting on the lost row backs off to genesis, replays, and refills
 			// the table instead of answering from the truncated rows.
-			recovery := NewAntiquary(t.Context(), nil, preState, restored, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, nil)
+			recovery := NewAntiquary(t.Context(), nil, preState, restored, &cfg, dirs, nil, db, nil, nil, reader, synced, log.New(), true, true, false, false, 0, nil, nil)
 			require.NoError(t, recovery.IncrementBeaconState(t.Context(), to))
 			require.Equal(t, postState.ValidatorLength(), restored.Length())
 			_, err = restored.CopyValidatorsAtSlot(restored.Slot(), uint64(restored.Length())+1, restored.Length()+1, false)

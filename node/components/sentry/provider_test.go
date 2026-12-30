@@ -27,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/p2p"
 	"github.com/erigontech/erigon/p2p/sentry"
 )
@@ -195,4 +196,45 @@ func TestProviderClose_StopsSharedP2PServer(t *testing.T) {
 	_, err = dialer.DialContext(dialCtx2, "tcp", addr)
 	dialCancel2()
 	require.Error(t, err, "Provider.Close must shut the shared p2p.Server's listener down")
+}
+
+func TestStartSharedP2PServer_DiscoveryDNS(t *testing.T) {
+	chainDNS := chainspec.Mainnet.DNSNetwork
+	for _, tc := range []struct {
+		name    string
+		urls    []string
+		wantDNS []string
+	}{
+		{name: "unset uses the chain tree", urls: nil, wantDNS: []string{chainDNS}},
+		{name: "empty disables DNS", urls: []string{}, wantDNS: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, err := crypto.GenerateKey()
+			require.NoError(t, err)
+
+			first := helperGrpcServerWithProtocols(
+				p2p.Protocol{Name: "eth", Version: 71, Length: 17},
+			)
+			p := &Provider{
+				logger: log.Root(),
+				cfg:    Config{SentryCtx: t.Context()},
+			}
+			p.Servers = []*sentry.GrpcServer{first}
+
+			cfg := p2p.Config{
+				PrivateKey:      key,
+				MaxPeers:        1,
+				MaxPendingPeers: 1,
+				NoDial:          true,
+				ListenAddr:      "127.0.0.1:0",
+				DiscoveryDNS:    tc.urls,
+			}
+			require.NoError(t, p.startSharedP2PServer(&cfg, nil, chainDNS))
+			t.Cleanup(func() { p.Close() })
+
+			require.Equal(t, tc.wantDNS, cfg.DiscoveryDNS)
+			require.Len(t, cfg.Protocols, 1)
+			require.Equal(t, len(tc.wantDNS) > 0, cfg.Protocols[0].DialCandidates != nil)
+		})
+	}
 }

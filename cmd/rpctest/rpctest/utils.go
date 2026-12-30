@@ -331,7 +331,7 @@ func requestAndCompare(request string, methodName string, errCtx string, reqGen 
 	if needCompare {
 		resg := reqGen.Geth2(methodName, request)
 		if resg.Err != nil {
-			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodName, res.Err)
+			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodName, resg.Err)
 		}
 		errValg := resg.Result.Get("error")
 		if errVal == nil && errValg == nil {
@@ -386,7 +386,7 @@ func requestAndCompareErigon(requestA, requestB string, methodNameA, methodNameB
 	if needCompare {
 		resg := reqGen.Erigon2(methodNameB, requestB)
 		if resg.Err != nil {
-			return fmt.Errorf("could not invoke %s (Geth/OE): %w", methodNameB, res.Err)
+			return fmt.Errorf("could not invoke %s (Erigon): %w", methodNameB, resg.Err)
 		}
 		errValg := resg.Result.Get("error")
 		if errVal == nil && errValg == nil {
@@ -410,7 +410,7 @@ func requestAndCompareErigon(requestA, requestB string, methodNameA, methodNameB
 					oeRespFile, _ := os.Create("oe-response.json")         //nolint:errcheck
 					oeRespFile.Write(resg.Response)                        //nolint:errcheck
 					oeRespFile.Close()                                     //nolint:errcheck
-					return fmt.Errorf("different results for methods %s, %s, errCtx %s: %w\nRequest in file request.json, Erigon response in file erigon-response.json, Geth/OE response in file oe-response.json", methodNameA, methodNameB, errCtx, err)
+					return fmt.Errorf("different results for methods %s, %s, errCtx %s: %w\nRequest in file request.json, %s response in file erigon-response.json, %s response in file oe-response.json", methodNameA, methodNameB, errCtx, err, methodNameA, methodNameB)
 				}
 			}
 		} else {
@@ -975,4 +975,18 @@ func compareBlockTransactions(b, bg *OtsBlockTransactions) bool {
 		}
 	}
 	return true
+}
+
+func latencyPercentiles(samplesMicros []int) (p50, p90, p99 float64) {
+	n := len(samplesMicros)
+	if n == 0 {
+		return 0, 0, 0
+	}
+
+	sorted := slices.Clone(samplesMicros)
+	slices.Sort(sorted)
+	p50 = float64(sorted[n/2]) / 1000
+	p90 = float64(sorted[n*90/100]) / 1000
+	p99 = float64(sorted[n*99/100]) / 1000
+	return p50, p90, p99
 }

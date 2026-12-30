@@ -511,7 +511,7 @@ func BenchmarkDecodeBlockAccessListSidecar(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(enc)))
 			for b.Loop() {
-				if _, err := DecodeBlockAccessListSidecarForBlock(enc, c.gasLimit, c.txCount); err != nil {
+				if _, err := DecodeBlockAccessListSidecarForBlock(enc, c.gasLimit, c.txCount, false); err != nil {
 					b.Fatal(err)
 				}
 			}

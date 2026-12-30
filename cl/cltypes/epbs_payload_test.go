@@ -47,7 +47,37 @@ func TestValidateExecutionPayloadEnvelopeVersion(t *testing.T) {
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.GloasVersion))
 	require.NoError(t, ValidateExecutionPayloadEnvelopeVersion(clparams.HezeVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.FuluVersion))
+	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.PQVersion))
 	require.Error(t, ValidateExecutionPayloadEnvelopeVersion(clparams.StateVersion(255)))
+}
+
+func TestExecutionPayloadEnvelopeDecodeRejectsUnimplementedVersions(t *testing.T) {
+	envelope := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+	encoded, err := envelope.EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, version := range []int{-1, int(clparams.PQVersion), int(clparams.PQVersion) + 1, 256 + int(clparams.GloasVersion)} {
+		decoded := &SignedExecutionPayloadEnvelope{Message: NewExecutionPayloadEnvelope(&clparams.MainnetBeaconConfig)}
+		want := fmt.Sprintf("unsupported execution payload envelope consensus version %d", version)
+		require.EqualError(t, decoded.DecodeSSZ(encoded, version), want)
+		require.EqualError(t, decoded.DecodeSSZStrict(encoded, version), want)
+	}
+}
+
+func TestUnsignedEnvelopeRejectsHezeBytesAsPQ(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	encoded, err := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for name, decode := range map[string]func(*ExecutionPayloadEnvelope, []byte, int) error{
+		"DecodeSSZ":       (*ExecutionPayloadEnvelope).DecodeSSZ,
+		"DecodeSSZStrict": (*ExecutionPayloadEnvelope).DecodeSSZStrict,
+	} {
+		t.Run(name, func(t *testing.T) {
+			decoded := NewExecutionPayloadEnvelopeWithVersion(cfg, clparams.HezeVersion)
+			require.NoError(t, decode(decoded, encoded, int(clparams.HezeVersion)))
+			require.EqualError(t, decode(decoded, encoded, int(clparams.PQVersion)), "unsupported execution payload envelope consensus version 9")
+			require.Equal(t, clparams.HezeVersion, decoded.Payload.Version())
+		})
+	}
 }
 
 func TestValidateExecutionPayloadEnvelopeBuilderIndex(t *testing.T) {
@@ -615,5 +645,77 @@ func TestGloasExecutionHeaderHashesBlockAccessListBytes(t *testing.T) {
 		header, err := payload.rlpHeader(&common.Hash{}, common.Hash{}, nil)
 		require.NoError(t, err)
 		require.Equal(t, crypto.Keccak256Hash(encoded), *header.BlockAccessListHash)
+	}
+}
+
+func TestValidateGloasEnvelopeAgainstBidMarksMismatches(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	cfg.ElectraForkEpoch, cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0, 0
+	blockRoot := common.HexToHash("0x31")
+	envelope := validTestExecutionPayloadEnvelope(&cfg)
+	envelope.Message.BeaconBlockRoot = blockRoot
+	envelope.Message.ParentBeaconBlockRoot = common.HexToHash("0x11")
+	envelope.Message.BuilderIndex = 7
+	payload := envelope.Message.Payload
+	payload.SlotNumber = 9
+	payload.ParentHash = common.HexToHash("0x21")
+	payload.PrevRandao = common.HexToHash("0x23")
+	payload.GasLimit = 30_000_000
+	requestsRoot, err := envelope.Message.ExecutionRequests.HashSSZ()
+	require.NoError(t, err)
+	requestsHash := ComputeExecutionRequestHash(GetExecutionRequestsList(&cfg, envelope.Message.ExecutionRequests))
+	payload.BlockHash, err = payload.ComputeBlockHash(&envelope.Message.ParentBeaconBlockRoot, requestsHash, nil)
+	require.NoError(t, err)
+	bid := &ExecutionPayloadBid{
+		ParentBlockHash:       payload.ParentHash,
+		ParentBlockRoot:       envelope.Message.ParentBeaconBlockRoot,
+		BlockHash:             payload.BlockHash,
+		PrevRandao:            payload.PrevRandao,
+		GasLimit:              payload.GasLimit,
+		BuilderIndex:          envelope.Message.BuilderIndex,
+		Slot:                  payload.SlotNumber,
+		ExecutionRequestsRoot: requestsRoot,
+	}
+	require.NoError(t, ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, envelope))
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(*SignedExecutionPayloadEnvelope)
+	}{
+		{"beacon block root", func(e *SignedExecutionPayloadEnvelope) { e.Message.BeaconBlockRoot[0]++ }},
+		{"parent beacon block root", func(e *SignedExecutionPayloadEnvelope) { e.Message.ParentBeaconBlockRoot[0]++ }},
+		{"builder index", func(e *SignedExecutionPayloadEnvelope) { e.Message.BuilderIndex++ }},
+		{"block hash", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.BlockHash[0]++ }},
+		{"parent hash", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.ParentHash[0]++ }},
+		{"prev randao", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.PrevRandao[0]++ }},
+		{"gas limit", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.GasLimit++ }},
+		{"slot", func(e *SignedExecutionPayloadEnvelope) { e.Message.Payload.SlotNumber++ }},
+		{"execution requests root", func(e *SignedExecutionPayloadEnvelope) {
+			e.Message.ExecutionRequests.BuilderDeposits.Append(&solid.BuilderDepositRequest{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated := envelope.Clone().(*SignedExecutionPayloadEnvelope)
+			tc.mutate(mutated)
+			require.ErrorIs(t, ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, mutated), ErrEnvelopeBidMismatch)
+		})
+	}
+
+	derivedHashMismatch := envelope.Clone().(*SignedExecutionPayloadEnvelope)
+	derivedHashMismatch.Message.Payload.GasUsed++
+	err = ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, derivedHashMismatch)
+	require.ErrorContains(t, err, "mismatching hash")
+	require.NotErrorIs(t, err, ErrEnvelopeBidMismatch)
+
+	for name, err := range map[string]error{
+		"nil config":   ValidateGloasEnvelopeAgainstBid(nil, blockRoot, bid, envelope),
+		"nil bid":      ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, nil, envelope),
+		"nil envelope": ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, nil),
+		"nil message":  ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, &SignedExecutionPayloadEnvelope{}),
+		"nil payload":  ValidateGloasEnvelopeAgainstBid(&cfg, blockRoot, bid, &SignedExecutionPayloadEnvelope{Message: &ExecutionPayloadEnvelope{}}),
+	} {
+		require.Error(t, err, name)
+		require.NotErrorIs(t, err, ErrEnvelopeBidMismatch, name)
 	}
 }

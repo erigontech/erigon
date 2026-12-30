@@ -39,7 +39,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/coder/websocket"
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/pool"
@@ -86,12 +86,12 @@ func (s *Server) WebsocketHandler(allowedOrigins []string, jwtSecret []byte, com
 			return
 		}
 		codec := newWebsocketCodec(conn, hw.conn, &s.ingress, s.bodyLimit, r.Host, r.Header, r.RemoteAddr)
-		// Tag the connection context so BeginRo fails fast (ErrReadTxLimitExceeded)
-		// instead of blocking indefinitely when the DB semaphore is full.
+		// Tag the connection context so BeginRo of a local database fails fast
+		// (ErrReadTxLimitExceeded) instead of blocking indefinitely when the DB semaphore is full.
 		// r.Context() remains valid for the lifetime of the WebSocket session because
 		// the HTTP handler goroutine blocks inside ServeCodecWithContext until the
 		// connection closes.
-		ctx := kv.WithNonBlockingAcquire(r.Context())
+		ctx := kv.WithRequestAcquire(r.Context())
 		s.ServeCodecWithContext(ctx, codec)
 	})
 }
@@ -456,7 +456,7 @@ func (a *wsConnAdapter) readFrame() ([]byte, func(), error) {
 		return nil, nil, err
 	}
 	body := a.budget.reader(r)
-	data, err := readAllBody(body, 0)
+	data, err := readAllBody(body, nil, 0, 0, 0)
 	if err != nil {
 		body.release()
 		if errors.Is(err, errServerOverloaded) {

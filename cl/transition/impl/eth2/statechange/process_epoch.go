@@ -48,11 +48,7 @@ func GetUnslashedIndiciesSet(cfg *clparams.BeaconChainConfig, previousEpoch uint
 // ProcessEpoch process epoch transition.
 func ProcessEpoch(s abstract.BeaconState) error {
 	defer monitor.ObserveElaspedTime(monitor.EpochProcessingTime).End()
-	eligibleValidators := state.EligibleValidatorsIndicies(s)
-	var unslashedIndiciesSet [][]bool
-	if s.Version() >= clparams.AltairVersion {
-		unslashedIndiciesSet = GetUnslashedIndiciesSet(s.BeaconConfig(), state.PreviousEpoch(s), s.ValidatorSet(), s.PreviousEpochParticipation())
-	}
+	eligibleValidators, unslashedIndiciesSet := state.EligibleValidatorsAndParticipation(s)
 	if err := ProcessJustificationBitsAndFinality(s, unslashedIndiciesSet); err != nil {
 		return err
 	}
@@ -67,11 +63,12 @@ func ProcessEpoch(s abstract.BeaconState) error {
 		return err
 	}
 
-	if err := ProcessRegistryUpdates(s); err != nil {
+	candidates, err := processEpochRegistryUpdates(s)
+	if err != nil {
 		return err
 	}
 
-	if err := ProcessSlashings(s); err != nil {
+	if err := processSlashings(s, candidates); err != nil {
 		return err
 	}
 

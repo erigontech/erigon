@@ -33,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -185,7 +186,10 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	if idxSlot == nil {
 		return nil, nil
 	}
-	blockOffset := idxSlot.OrdinalLookup(globalId - idxSlot.BaseDataID())
+	blockOffset, err := SlotOffset(idxSlot, globalId)
+	if err != nil {
+		return nil, err
+	}
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
@@ -198,6 +202,16 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	}
 
 	return buf, nil
+}
+
+func SlotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+	if slot < idx.BaseDataID() {
+		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
+	}
+	if end := idx.BaseDataID() + idx.KeyCount(); slot >= end {
+		return 0, fmt.Errorf("slot %d is at or after the index end %d", slot, end)
+	}
+	return idx.OrdinalLookup(slot - idx.BaseDataID()), nil
 }
 
 func DirtySegmentLess(i, j *DirtySegment) bool {
@@ -529,9 +543,9 @@ type snapshotVisible struct {
 	segmentsMax uint64            // max visible (indexed, non-subsumed, gap-free) segment height across all types
 	generation  uint64            // identity of this published immutable view
 
-	refcnt  atomic.Int32     // live readers pinning this generation
-	retired retiredSegments  // segments this generation is the last to reference; unlinked on head-drain
-	next    *snapshotVisible // oldest->newest chain link (set under dirtyLock)
+	refcnt  concurrent.ShardedCounter // live readers pinning this generation
+	retired retiredSegments           // segments this generation is the last to reference; unlinked on head-drain
+	next    *snapshotVisible          // oldest->newest chain link (set under dirtyLock)
 }
 
 // NewBaseRoSnapshots - opens all snapshots. But to simplify everything:
@@ -993,10 +1007,12 @@ func (s *BaseRoSnapshots) acquireVisible() *snapshotVisible {
 	}
 }
 
-// releaseVisible drops a pin taken by acquireVisible; the last reader of a superseded
-// generation triggers reclamation of drained generations' retired files.
+// releaseVisible drops a pin taken by acquireVisible. A release that leaves a superseded
+// generation unpinned triggers reclamation of drained generations' retired files; while v is
+// current, the publisher reclaims after it swaps in the next one.
 func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
-	if v.refcnt.Add(-1) == 0 {
+	v.refcnt.Add(-1)
+	if s.visible.Load() != v && v.refcnt.Load() == 0 {
 		s.reclaimRetired()
 	}
 }
@@ -1687,8 +1703,8 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	}
 	idxList = slices.DeleteFunc(idxList, notOwned)
 	idxList, supersededIdx := supersededEqualRangeVersions(idxList)
-	_, accessorsToRemove := findOverlaps(slices.DeleteFunc(idxList, hidden))
-	accessorsToRemove = append(accessorsToRemove, supersededIdx...)
+	_, coveredIdx := findOverlaps(slices.DeleteFunc(idxList, hidden))
+	accessorsToRemove := slices.Concat(coveredIdx, supersededIdx)
 
 	// Notify the seeder before deletion. Includes idx overlaps whose .seg is already gone
 	// (kill between deletes): those have no DirtySegment, so reclamation can't reach them.
@@ -1722,13 +1738,27 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.recalcVisibleFiles(s.alignMin, retired)
 	}()
 
-	s.removeOrphanedIdx(supersededIdx)
-
 	// The merge is already committed by this point, so a leftover that cannot be unlinked must not
 	// be reported as a failed merge.
 	if err := s.RemoveOwnTmpFiles(); err != nil {
 		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
 	}
+
+	entries, err := dir.ReadDir(s.dir)
+	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for covered indexes", "err", err)
+	}
+	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
+		if err != nil || idx.To < idx.From {
+			return true
+		}
+		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
+		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+			matched, _ := filepath.Match(mask, e.Name())
+			return matched && filepath.Ext(e.Name()) != ".torrent"
+		})
+	})
+	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
 	return nil
 }
 
@@ -2004,6 +2034,9 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 	for _, t := range s.enums {
 		s.dirty[t].Reverse(func(segment *DirtySegment) bool {
 			if segment.IsIndexed() {
+				return true
+			}
+			if t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum && hasWrongWordCount(segment) {
 				return true
 			}
 			// Skip if a merge/dump/another recovery is already building this

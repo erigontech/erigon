@@ -1,11 +1,8 @@
 package registry
 
 import (
-	"maps"
 	"sync"
 	"time"
-
-	"golang.org/x/time/rate"
 )
 
 type timeBasedRateLimiter struct {
@@ -84,49 +81,4 @@ func (r *peerTimeBasedRateLimiter) tryAcquire(key string) bool {
 	}
 	r.counters[key]++
 	return true
-}
-
-type tokenBucketLimiter struct {
-	limiter    *rate.Limiter
-	lastAccess time.Time
-}
-
-type tokenBucketRateLimiter struct {
-	limiter   map[string]*tokenBucketLimiter
-	mu        sync.Mutex
-	rate      rate.Limit
-	burst     int
-	lastSweep time.Time
-	now       func() time.Time
-}
-
-func newTokenBucketRateLimiter(ratePerSecond float64, burst int) *tokenBucketRateLimiter {
-	return &tokenBucketRateLimiter{
-		limiter: make(map[string]*tokenBucketLimiter),
-		rate:    rate.Limit(ratePerSecond),
-		burst:   burst,
-		now:     peerLimiterNow,
-	}
-}
-
-func (r *tokenBucketRateLimiter) acquire(key string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	now := r.now()
-	if now.Sub(r.lastSweep) > 10*time.Second {
-		r.lastSweep = now
-		maps.DeleteFunc(r.limiter, func(_ string, l *tokenBucketLimiter) bool {
-			return now.Sub(l.lastAccess) > 3*time.Minute
-		})
-	}
-
-	limiter, ok := r.limiter[key]
-	if !ok {
-		limiter = &tokenBucketLimiter{limiter: rate.NewLimiter(r.rate, r.burst)}
-		r.limiter[key] = limiter
-	}
-
-	limiter.lastAccess = now
-	return limiter.limiter.AllowN(now, 1)
 }

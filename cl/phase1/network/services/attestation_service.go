@@ -177,10 +177,11 @@ func attestationSignatureData(
 	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
 		// Committee members are active, so their indices were created before the finalized checkpoint and the head state has the same keys.
 		var err error
-		pubKey, err = headState.ValidatorPublicKey(int(validatorIndex))
+		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
 			return fmt.Errorf("unable to get public key: %w", err)
 		}
+		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())
 		if err != nil {
 			return fmt.Errorf("unable to get the domain: %w", err)
@@ -340,25 +341,29 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
+	// [REJECT] The block being voted for passes validation.
+	if _, stored := s.forkchoiceStore.GetHeader(root); !stored && s.forkchoiceStore.FailedStateTransition(root) {
+		return fmt.Errorf("block %v failed validation", root)
+	}
 	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
 		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
 	}
-	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
-	if targetEpoch != slot/s.beaconCfg.SlotsPerEpoch {
-		return errors.New("epoch mismatch")
-	}
 
-	if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		// If our head state is too far from the attestation epoch, committee
-		// computations will use a stale RANDAO mix and produce wrong results.
-		currentSlot := s.ethClock.GetCurrentSlot()
-		if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
-			return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
-				state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
+	// The head state is needed only for the committee, which a vote with a wrong target never reaches.
+	targetMatches := targetEpoch == attEpoch
+	if targetMatches {
+		if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+			// If our head state is too far from the attestation epoch, committee
+			// computations will use a stale RANDAO mix and produce wrong results.
+			currentSlot := s.ethClock.GetCurrentSlot()
+			if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
+				return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
+					state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		return nil
-	}); err != nil {
-		return err
 	}
 	if clVersion >= clparams.ElectraVersion {
 		if clVersion >= clparams.GloasVersion {
@@ -377,8 +382,19 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
 	// (a client MAY queue attestations for processing once block is retrieved).
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
+	// [REJECT] The block being voted for passes validation.
+	if !ok && s.forkchoiceStore.FailedStateTransition(root) {
+		return fmt.Errorf("block %v failed validation", root)
+	}
+	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
+	// A reject penalizes the peer, so gossip for an unseen block is left to the block-seen IGNORE.
+	// The pool API rejects at once: it would wait for the block, and no block can fix a wrong target.
+	if !targetMatches && (ok || att.ImmediateProcess || s.forkchoiceStore.IsBlockInvalid(root)) {
+		return errors.New("epoch mismatch")
+	}
 	if !ok {
-		if !att.ImmediateProcess {
+		// The queue is limited, so only a vote that may become valid when its block arrives takes an entry.
+		if targetMatches && !att.ImmediateProcess && !s.forkchoiceStore.IsBlockInvalid(root) {
 			s.awaitingBlock.add(root, func(ctx context.Context) {
 				if err := s.ProcessMessage(ctx, subnet, att); err != nil && !serviceinterface.IsIgnore(err) {
 					s.batchSignatureVerifier.banPeer(att.Receiver)
@@ -409,6 +425,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 				[][]byte{signature[:]},
 				[][]byte{signingRoot[:]},
 				[][]byte{pubKey[:]},
+				nil,
 			)
 			if err != nil {
 				return err

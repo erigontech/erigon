@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -982,6 +983,164 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
+func (t *attestationTestSuite) TestAttestationRejectsWrongTargetEpochBeforeFinalizedAncestor() {
+	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	data.Target.Epoch = epoch + 1
+	t.currentSlotCall.AnyTimes()
+	committee, err := headState.GetBeaconCommitee(slot, 0)
+	t.Require().NoError(err)
+	t.mockForkChoice.TargetBeaconCommitteeFn = func(solid.Checkpoint, uint64, uint64, func() bool) ([]uint32, uint64, error) {
+		return committee, headState.CommitteeCount(epoch), nil
+	}
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
+	t.mockForkChoice.Ancestors[data.Target.Epoch*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
+	finalized := solid.Checkpoint{Epoch: epoch - 1, Root: common.Hash{0x73}}
+	t.mockForkChoice.FinalizedCheckpointVal = finalized
+	t.mockForkChoice.Ancestors[finalized.Epoch*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: common.Hash{0x74}}
+
+	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{AttesterIndex: uint64(committee[0]), Data: data},
+	})
+	t.Require().EqualError(err, "epoch mismatch")
+}
+
+func TestAttestationTargetEpoch(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.ElectraVersion, clparams.GloasVersion} {
+		cfg := forkBoundaryConfig(version)
+		head := state.New(&cfg)
+		require.NoError(t, head.SetSlot(mockSlot))
+		sd := synced_data.NewSyncedDataManager(&cfg, true)
+		require.NoError(t, sd.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
+		clock := clockAtSlot(&cfg, mockSlot+cfg.SlotsPerEpoch, 0)
+		digest, err := clock.ComputeForkDigest(mockEpoch)
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name      string
+			target    uint64
+			known     bool
+			immediate bool
+			queued    int
+			reject    bool
+		}{
+			{name: "unknown block, matching previous epoch", target: mockEpoch, queued: 1},
+			{name: "unknown block, target too old", target: mockEpoch - 1},
+			{name: "unknown block, target matches clock but not slot", target: mockEpoch + 1},
+			{name: "known block, target too old", target: mockEpoch - 1, known: true, reject: true},
+			{name: "API unknown block, matching target", target: mockEpoch, immediate: true},
+			{name: "API unknown block, wrong target", target: mockEpoch + 1, immediate: true, reject: true},
+			{name: "API known block, wrong target", target: mockEpoch + 1, known: true, immediate: true, reject: true},
+		} {
+			t.Run(version.String()+"/"+tc.name, func(t *testing.T) {
+				fc := &mock_services.ForkChoiceStorageMock{HeadLacksTargetShuffling: true}
+				if tc.known {
+					fc.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{attData.BeaconBlockRoot: {Slot: mockSlot}}
+				}
+				svc := NewAttestationService(cancelledContext(t), fc, nil, clock, sd, &cfg,
+					aggregateTestNetworkConfig, nil, nil, false).(*attestationService)
+				vote := att.Copy()
+				vote.Data.CommitteeIndex = 0
+				vote.Data.Target.Epoch = tc.target
+				msg := &AttestationForGossip{ImmediateProcess: tc.immediate, TopicForkDigest: &digest}
+				if version >= clparams.ElectraVersion {
+					msg.SingleAttestation = &solid.SingleAttestation{AttesterIndex: 1, Data: vote.Data}
+				} else {
+					msg.Attestation = vote
+				}
+				subnet := common.NewUint64(1)
+				if tc.immediate {
+					subnet = nil
+				}
+
+				err := svc.ProcessMessage(t.Context(), subnet, msg)
+				require.Equal(t, tc.queued, svc.awaitingBlock.replays)
+				require.Len(t, svc.awaitingBlock.byRoot, tc.queued)
+				if tc.queued != 0 {
+					require.Contains(t, svc.awaitingBlock.byRoot, vote.Data.BeaconBlockRoot)
+				}
+				if tc.reject {
+					require.EqualError(t, err, "epoch mismatch")
+					return
+				}
+				require.ErrorIs(t, err, ErrIgnore)
+				require.ErrorIs(t, err, ErrBlockNotSeen)
+				require.ErrorContains(t, err, vote.Data.BeaconBlockRoot.String())
+			})
+		}
+	}
+}
+
+func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
+	cfg := forkBoundaryConfig(clparams.ElectraVersion)
+	head := state.New(&cfg)
+	require.NoError(t, head.SetSlot(mockSlot))
+	sd := synced_data.NewSyncedDataManager(&cfg, true)
+	require.NoError(t, sd.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
+	root := attData.BeaconBlockRoot
+	beyondHorizon := mockSlot + 2*cfg.SlotsPerEpoch
+	known := &mock_services.ForkChoiceStorageMock{
+		Headers:                  map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: mockSlot}},
+		HighestSeenVal:           beyondHorizon,
+		HeadLacksTargetShuffling: true,
+	}
+	processWith := func(t *testing.T, sd synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool, index uint64) error {
+		t.Helper()
+		svc := NewAttestationService(cancelledContext(t), fc, nil, clockAtSlot(&cfg, now, 0), sd, &cfg,
+			aggregateTestNetworkConfig, nil, nil, false).(*attestationService)
+		data := *attData
+		data.Slot = slot
+		data.CommitteeIndex = index
+		data.Target.Epoch = slot/cfg.SlotsPerEpoch + 1
+		if seen {
+			require.True(t, svc.validatorVotes.claim(1, data.Target.Epoch))
+		}
+		msg := &AttestationForGossip{SingleAttestation: &solid.SingleAttestation{AttesterIndex: 1, Data: &data}}
+		err := svc.ProcessMessage(t.Context(), common.NewUint64(1), msg)
+		require.Empty(t, svc.awaitingBlock.byRoot)
+		return err
+	}
+	process := func(t *testing.T, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool, index uint64) error {
+		t.Helper()
+		return processWith(t, sd, fc, slot, now, seen, index)
+	}
+	invalidPayload := &mock_services.ForkChoiceStorageMock{
+		HighestSeenVal:         beyondHorizon,
+		InvalidBlocks:          map[common.Hash]struct{}{root: {}},
+		PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusInvalidated},
+	}
+
+	t.Run("without a head state", func(t *testing.T) {
+		noHead := synced_data.NewSyncedDataManager(&cfg, true)
+		for name, fc := range map[string]forkchoice.ForkChoiceStorage{"known block": known, "invalid payload": invalidPayload} {
+			require.EqualError(t, processWith(t, noHead, fc, mockSlot, mockSlot, false, 0), "epoch mismatch", name)
+		}
+		unknown := &mock_services.ForkChoiceStorageMock{}
+		require.EqualError(t, processWith(t, noHead, unknown, mockSlot, mockSlot, false, 1), "committee index must be 0")
+		require.ErrorIs(t, processWith(t, noHead, unknown, mockSlot, mockSlot, false, 0), ErrBlockNotSeen)
+	})
+	t.Run("known block beyond head horizon", func(t *testing.T) {
+		require.EqualError(t, process(t, known, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
+	})
+	t.Run("invalid payload without header beyond head horizon", func(t *testing.T) {
+		require.EqualError(t, process(t, invalidPayload, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
+	})
+	t.Run("unknown block, invalid data index beyond head horizon", func(t *testing.T) {
+		fc := &mock_services.ForkChoiceStorageMock{HighestSeenVal: beyondHorizon}
+		require.EqualError(t, process(t, fc, beyondHorizon, beyondHorizon, false, 1), "committee index must be 0")
+	})
+	t.Run("known block outside slot window", func(t *testing.T) {
+		err := process(t, known, mockSlot, beyondHorizon+1, false, 0)
+		require.ErrorIs(t, err, ErrIgnore)
+		require.ErrorContains(t, err, "not in propagation range")
+	})
+	t.Run("known block, vote already seen", func(t *testing.T) {
+		err := process(t, known, mockSlot, mockSlot, true, 0)
+		require.ErrorIs(t, err, ErrIgnore)
+		require.ErrorIs(t, err, ErrAttestationAlreadySeen)
+	})
+}
+
 func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommitteeChecks() {
 	headState, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
@@ -996,6 +1155,76 @@ func (t *attestationTestSuite) TestAttestationForUnseenBlockIsIgnoredBeforeCommi
 	})
 	t.Require().ErrorIs(err, ErrIgnore)
 	t.Require().ErrorIs(err, ErrBlockNotSeen)
+}
+
+func (t *attestationTestSuite) TestAttestationForFailedBlockIsRejectedOutsideTheSlotWindow() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	t.currentSlotCall.Times(0)
+	t.latestSlot = slot - 1
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+
+	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+type forkChoiceWithFailedMark struct {
+	*mock_services.ForkChoiceStorageMock
+	failed bool
+}
+
+func (f *forkChoiceWithFailedMark) FailedStateTransition(common.Hash) bool { return f.failed }
+
+func (f *forkChoiceWithFailedMark) HighestSeen() uint64 {
+	f.failed = true
+	return f.ForkChoiceStorageMock.HighestSeen()
+}
+
+func (t *attestationTestSuite) TestAttestationForImportedBlockWithAnOldFailedMarkIsNotRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: slot}
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, true}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	t.Require().ErrorContains(err, "target block ancestor is unknown")
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockThatFailsDuringTheHeadReadIsRejected() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	service := t.attService.(*attestationService)
+	service.forkchoiceStore = &forkChoiceWithFailedMark{t.mockForkChoice, false}
+
+	err := service.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorContains(err, "failed validation")
+	t.Require().NotErrorIs(err, ErrIgnore)
+}
+
+func (t *attestationTestSuite) TestAttestationForBlockWithInvalidPayloadIsIgnored() {
+	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
+	data := t.targetShufflingAttestationData(slot, epoch)
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{data.BeaconBlockRoot: {}}
+	t.mockForkChoice.PayloadStatusByRootMap = map[common.Hash]execution_client.PayloadStatus{data.BeaconBlockRoot: execution_client.PayloadStatusInvalidated}
+
+	err := t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
+		SingleAttestation: &solid.SingleAttestation{Data: data},
+	})
+	t.Require().ErrorIs(err, ErrIgnore)
+	queue := t.attService.(*attestationService).awaitingBlock
+	queue.mu.Lock()
+	defer queue.mu.Unlock()
+	t.Require().Zero(queue.replays)
+	t.Require().Empty(queue.byRoot)
 }
 
 func (t *attestationTestSuite) TestAttestationForUnseenBlockWithNilSubnetIsIgnored() {
@@ -1153,7 +1382,7 @@ func (t *attestationTestSuite) TestPreElectraAttestationUsesTargetCommitteeMembe
 		ImmediateProcess: true,
 	})
 	t.Require().NoError(err)
-	t.Require().Equal(wantPubkey[:], gotPubkey)
+	t.Require().Equal(wantPubkey, gotPubkey)
 }
 
 // The pool endpoint publishes to the subnet the validation derived, so a locally submitted attestation
@@ -2250,7 +2479,7 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 	require.NoError(t, err)
 	decompressed, err := bls.NewSignatureFromBytes(key.Sign([]byte("decompressed by the verifier")).Bytes())
 	require.NoError(t, err)
-	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte) (bool, []bls.Signature, error) {
+	blsVerifyMultipleSignatures = func(sigs, _, _ [][]byte, _ []bls.PublicKey) (bool, []bls.Signature, error) {
 		verified := make([]bls.Signature, len(sigs))
 		for i := range verified {
 			verified[i] = *decompressed

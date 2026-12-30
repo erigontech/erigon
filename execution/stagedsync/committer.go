@@ -256,9 +256,7 @@ func newCommitmentCalculator(
 	}
 
 	// Persistent read-only tx for lazy-loading state, living for the calculator's
-	// lifetime. Rolled back in Stop() (not deferred here); it never spans a prune,
-	// since Stop() runs before the stageloop commit and prune only fires between
-	// batches.
+	// lifetime. Rolled back in Stop() (not deferred here).
 	roTx, err := db.BeginTemporalRo(workCtx) //nolint:gocritic
 	if err != nil {
 		// A cancellation here often carries a richer cause (why the batch aborted);
@@ -704,6 +702,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 			return
 		}
 	}
+	cc.doms.HandOffCommitment()
 	cc.computedAhead[req.blockNum] = true
 	cc.balRoots[req.blockNum] = rh
 	computedAheadCount.Add(1)
@@ -977,6 +976,10 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 			cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 			return
 		}
+	}
+
+	if !mismatch {
+		cc.doms.HandOffCommitment()
 	}
 
 	if !m.midBlock {

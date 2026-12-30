@@ -17,6 +17,7 @@
 package antiquary
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"runtime"
@@ -72,7 +73,11 @@ func TestBeaconStatesCollectorPQRegistrationsRoundTrip(t *testing.T) {
 		},
 		dump + 3: func() { st.GetValidatorPQRegistrations().Set(0, validatorReg(5, 2)) },
 		dump + 5: func() { st.GetValidatorPQRegistrations().Append(validatorReg(7, 3)) },
-		dump + 6: func() { st.RemoveValidatorPQRegistration(5) },
+		dump + 6: func() {
+			registrations := st.GetValidatorPQRegistrations()
+			registrations.Set(0, registrations.Get(1))
+			registrations.Truncate(1)
+		},
 	}
 	hasBlock := map[uint64]bool{}
 	for _, slot := range []uint64{dump, dump + 1, dump + 2, dump + 3, dump + 5, dump + 6, 2 * dump, 2*dump + 1} {
@@ -274,47 +279,6 @@ func TestBeaconStatesCollectorPQRegistrationsWritesSmallDiffs(t *testing.T) {
 	require.Less(t, len(diff)*100, len(full), "a one-entry diff must be far below 1% of the full row")
 	require.Empty(t, row(dump+2), "no row when the lists did not change")
 	require.Equal(t, base_encoding.PQRegistrationsRowFull, row(2 * dump)[0], "required slots always get a full row")
-}
-
-func TestBeaconStatesCollectorPQRegistrationsWritesDiffForSwapAndPopRemoval(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	collector := newBeaconStatesCollector(cfg, t.TempDir(), log.New())
-	defer collector.close()
-
-	dump := uint64(clparams.SlotsPerDump)
-	st := state.New(cfg)
-	st.SetVersion(clparams.HezeVersion)
-	for i := range uint64(1000) {
-		require.NoError(t, st.AddValidator(solid.NewValidator(), 0))
-		r := &solid.ValidatorPQRegistration{ValidatorIndex: i}
-		copy(r.PQData[:], crypto.Keccak256(binary.BigEndian.AppendUint64(nil, i)))
-		st.GetValidatorPQRegistrations().Append(r)
-	}
-	require.NoError(t, collector.collectPQRegistrations(dump, st, true))
-	st.RemoveValidatorPQRegistration(500)
-	require.NoError(t, collector.collectPQRegistrations(dump+1, st, false))
-	wantValidators, err := st.GetValidatorPQRegistrations().HashSSZ()
-	require.NoError(t, err)
-
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	tx, err := db.BeginRw(context.Background())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	require.NoError(t, collector.flush(context.Background(), tx))
-
-	full, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump))
-	require.NoError(t, err)
-	row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(dump+1))
-	require.NoError(t, err)
-	require.Equal(t, base_encoding.PQRegistrationsRowDiff, row[0])
-	require.Less(t, len(row)*100, len(full))
-
-	got := solid.NewPQRegistrations(cfg.ValidatorRegistryLimit, cfg.BuilderRegistryLimit)
-	require.NoError(t, historical_states_reader.ReadPQRegistrations(state_accessors.GetValFnTxAndSnapshot(tx, nil), dump+1, got))
-	require.Equal(t, 999, got.Validators.Len())
-	gotValidators, err := got.Validators.HashSSZ()
-	require.NoError(t, err)
-	require.Equal(t, wantValidators, gotValidators)
 }
 
 // unchangedPQRegistrationsFixture holds a Heze chain of two blocks, at slots 129 and 193, that leave one validator
@@ -538,9 +502,16 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 	fixture, live := builderChangeFixture(t, changeSlot)
 	env := newGloasAntiquaryEnv(t, fixture)
 	require.NoError(t, env.newAntiquary(nil).IncrementBeaconState(context.Background(), changeSlot))
-	const marker = uint64(1)
+	// A replay from genesis rewrites the slot data at the marker slot; the restart read does not use this field.
+	const markerSlot, markerDepositIndex = uint64(1), uint64(1 << 40)
 	require.NoError(t, env.db.Update(context.Background(), func(tx kv.RwTx) error {
-		require.NoError(t, tx.Delete(kv.SlotData, base_encoding.Encode64ToBytes4(marker)))
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.NotNil(t, sd)
+		sd.Eth1DepositIndex = markerDepositIndex
+		var buf bytes.Buffer
+		require.NoError(t, sd.Serialize(&buf))
+		require.NoError(t, tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(markerSlot), buf.Bytes()))
 		return state_accessors.SetStateProcessingProgress(tx, restartSlot+10*clparams.SlotsPerDump)
 	}))
 
@@ -549,9 +520,11 @@ func TestAntiquaryWritesPQRegistrationsDiffAfterFreshRestart(t *testing.T) {
 		return state_accessors.ReadValidatorsTable(tx, restarted.validatorsTable)
 	}))
 	require.NoError(t, restarted.IncrementBeaconState(context.Background(), changeSlot+1))
-	require.NotContains(t, tableSlots(t, env.db, kv.SlotData), marker, "the antiquary replayed from genesis instead of resuming")
-
 	require.NoError(t, env.db.View(context.Background(), func(tx kv.Tx) error {
+		sd, err := state_accessors.ReadSlotData(state_accessors.GetValFnTxAndSnapshot(tx, nil), markerSlot)
+		require.NoError(t, err)
+		require.Equal(t, markerDepositIndex, sd.Eth1DepositIndex, "the antiquary replayed from genesis instead of resuming")
+
 		row, err := tx.GetOne(kv.PQRegistrations, base_encoding.Encode64ToBytes4(changeSlot))
 		require.NoError(t, err)
 		require.NotEmpty(t, row)

@@ -111,3 +111,18 @@ func TestGetBlockReceiptsTxnHashes(t *testing.T) {
 	}
 	require.GreaterOrEqual(t, maxTxns, 4, "no block has four txns")
 }
+
+// Receipts are derived from the canonical chain only, so a non-canonical hash has none: it returns null,
+// like an unknown hash, unless requireCanonical asks for an error.
+func TestGetBlockReceiptsNonCanonicalHash(t *testing.T) {
+	m, _, orphanedChain := rpcdaemontest.CreateTestExecModule(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	orphaned := orphanedChain[0].Blocks[0].Hash()
+
+	receipts, err := api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(orphaned, false))
+	require.NoError(t, err)
+	require.Nil(t, receipts)
+
+	_, err = api.GetBlockReceipts(t.Context(), rpc.BlockNumberOrHashWithHash(orphaned, true))
+	require.EqualError(t, err, fmt.Sprintf("hash %x is not currently canonical", orphaned))
+}

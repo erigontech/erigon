@@ -17,11 +17,13 @@
 package engine_types
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -29,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
 
@@ -57,6 +60,66 @@ type ExecutionPayload struct {
 }
 
 func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
+	rest, hexFields := cutHexFields(input)
+	return p.unmarshalJSON(rest, hexFields)
+}
+
+// payloadHexFields are the payload fields that hold most of its bytes.
+type payloadHexFields struct {
+	txs []hexutil.Bytes
+	bal *hexutil.Bytes
+}
+
+// cutHexFields decodes transactions and blockAccessList of the payload object in input, which must be valid JSON, and
+// returns input without them. encoding/json/v2 would check each byte of their strings before hexutil checks it again;
+// hexutil accepts only hex digits, so it is check enough. When a field is not in its plain form or may be duplicated,
+// it returns input and no fields: encoding/json/v2 then decodes all of input and reports any error.
+func cutHexFields(input []byte) (rest []byte, f payloadHexFields) {
+	ok := true
+	var kept [][]byte
+	rpc.ForEachJSONField(input, func(key, value []byte) {
+		switch {
+		case !ok:
+		case string(key) == "transactions":
+			ok = f.txs == nil
+			f.txs = decodeHexList(value)
+			ok = ok && f.txs != nil
+		case string(key) == "blockAccessList":
+			ok = f.bal == nil
+			f.bal = new(hexutil.Bytes)
+			ok = ok && f.bal.UnmarshalJSON(value) == nil
+		default:
+			// An escaped name may spell a field cut here.
+			ok = bytes.IndexByte(key, '\\') < 0
+			// key and value are subslices of input: their capacities give their offsets.
+			kept = append(kept, input[cap(input)-cap(key)-1:cap(input)-cap(value)+len(value)])
+		}
+	})
+	if !ok || f.txs == nil && f.bal == nil {
+		return input, payloadHexFields{}
+	}
+	return slices.Concat([]byte{'{'}, bytes.Join(kept, []byte{','}), []byte{'}'}), f
+}
+
+// decodeHexList decodes a JSON array of hex strings, or returns nil when value is anything else.
+func decodeHexList(value []byte) []hexutil.Bytes {
+	if len(value) == 0 || value[0] != '[' {
+		return nil
+	}
+	list := []hexutil.Bytes{}
+	rpc.ForEachJSONElement(value, func(elem []byte) bool {
+		var b hexutil.Bytes
+		if b.UnmarshalJSON(elem) != nil {
+			list = nil
+			return false
+		}
+		list = append(list, b)
+		return true
+	})
+	return list
+}
+
+func (p *ExecutionPayload) unmarshalJSON(input []byte, hexFields payloadHexFields) error {
 	type plain ExecutionPayload
 	type withdrawal struct {
 		Index     *hexutil.Uint64 `json:"index"`
@@ -82,6 +145,12 @@ func (p *ExecutionPayload) UnmarshalJSON(input []byte) error {
 	}
 	if err := jsonv2.Unmarshal(input, &dec); err != nil {
 		return err
+	}
+	if hexFields.txs != nil {
+		dec.Transactions = hexFields.txs
+	}
+	if hexFields.bal != nil {
+		dec.BlockAccessList = hexFields.bal
 	}
 	switch {
 	case dec.ParentHash == nil:

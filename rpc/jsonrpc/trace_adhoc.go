@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"strings"
 
@@ -566,9 +567,6 @@ func (ot *OeTracer) captureStartOrEnter(deep bool, typ vm.OpCode, from accounts.
 		if !ot.config.IncludePrecompiles {
 			return
 		}
-	}
-	if gas.Execution > 500000000 {
-		gas.Execution = 500000001 - (0x8000000000000000 - gas.Execution)
 	}
 	trace := &ParityTrace{}
 	if create {
@@ -1424,7 +1422,7 @@ func (api *TraceAPIImpl) Call(ctx context.Context, args TraceCallParam, traceTyp
 
 	// Get a new instance of the EVM.
 	effectiveHeader := overrideHeader(traceConfig, header)
-	blockCtx := transactions.NewEVMBlockContext(engine, effectiveHeader, blockNrOrHash.RequireCanonical, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, effectiveHeader, tx, api.viewReader(), chainConfig)
 	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, err
 	}
@@ -1627,8 +1625,12 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 	noop := state.NewNoopWriter()
 	cachedWriter := state.NewCachedWriter(noop, stateCache)
 
+	gasBudget := api.gasCap // shared by the whole request, as in eth_callMany: return data costs memory gas
+	if gasBudget == 0 {
+		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
+	}
 	trace, _, err := api.doCallBlock(ctx, tx, stateReader, stateCache, cachedWriter, cachedReader, state.NewBlockState(nil),
-		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), parentNrOrHash.RequireCanonical, false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides)
+		txns, msgs, callParams, overrideHeader(traceConfig, parentHeader), false /* advanceTxNum */, true /* noBaseFee */, traceConfig, overrides, gasBudget)
 	if err != nil {
 		return nil, callError(err)
 	}
@@ -1642,8 +1644,8 @@ func (api *TraceAPIImpl) CallMany(ctx context.Context, calls json.RawMessage, pa
 func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
 	stateCache *shards.StateCache, cachedWriter state.StateWriter, cachedReader state.StateReader, bs *state.BlockState,
 	txns []types.Transaction, msgs []*types.Message, callParams []TraceCallParam,
-	header *types.Header, requireCanonical, advanceTxNum, noBaseFee bool,
-	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides,
+	header *types.Header, advanceTxNum, noBaseFee bool,
+	traceConfig *config.TraceConfig, overrides *ethapi.StateOverrides, gasBudget uint64,
 ) ([]*TraceCallResult, *tracing.Hooks, error) {
 	chainConfig, err := api.chainConfig(ctx, dbtx)
 	if err != nil {
@@ -1671,7 +1673,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		baseTxNum = historicalStateReader.GetTxNum()
 	}
 
-	blockCtx := transactions.NewEVMBlockContext(engine, header, requireCanonical, dbtx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, dbtx, api.viewReader(), chainConfig)
 	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, nil, err
 	}
@@ -1694,6 +1696,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 		}
 		if err := common.Stopped(ctx.Done()); err != nil {
 			return nil, nil, err
+		}
+		if gasBudget == 0 {
+			return nil, nil, clientLimitExceededError("the calls of the request used all of --rpc.gascap")
 		}
 
 		args := callParams[txIndex]
@@ -1766,6 +1771,9 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 			tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
 		}
 
+		// The last call may overrun the budget: lowering its gas limit would report a false out of gas.
+		gasBudget -= min(gasBudget, execResult.ReceiptGasUsed)
+
 		chainRules := blockCtx.Rules(chainConfig)
 		traceResult.Output = bytes.Clone(execResult.ReturnData)
 		if err := finalizeTraceTx(cur, chainRules, cloneReader, sd, cachedWriter); err != nil {
@@ -1785,7 +1793,7 @@ func (api *TraceAPIImpl) doCallBlock(ctx context.Context, dbtx kv.Tx, stateReade
 func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader state.StateReader,
 	stateCache *shards.StateCache, cachedWriter state.StateWriter,
 	txn types.Transaction, callParam TraceCallParam,
-	header *types.Header, requireCanonical bool, txIndex int,
+	header *types.Header, txIndex int,
 	traceConfig *config.TraceConfig,
 ) (*TraceCallResult, error) {
 	chainConfig, err := api.chainConfig(ctx, dbtx)
@@ -1813,7 +1821,7 @@ func (api *TraceAPIImpl) doCall(ctx context.Context, dbtx kv.Tx, stateReader sta
 		baseTxNum = historicalStateReader.GetTxNum()
 	}
 
-	blockCtx := transactions.NewEVMBlockContext(engine, header, requireCanonical, dbtx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, dbtx, api.viewReader(), chainConfig)
 	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, err
 	}
@@ -2034,7 +2042,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, err
 	}
 
-	err = api.BaseAPI.checkPruneStateAfterSystemTx(ctx, dbtx, blockNumber)
+	err = api.BaseAPI.checkPruneState(ctx, dbtx, blockNumber)
 	if err != nil {
 		return nil, err
 	}
@@ -2047,7 +2055,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 		return nil, fmt.Errorf("block %d(%x) not found", blockNumber, hash)
 	}
 
-	stateReader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, dbtx, blockNumber, latest, 0, api._txNumReader)
+	stateReader, err := rpchelper.CreateUncachedStateReaderFromBlockNumber(ctx, dbtx, blockNumber, latest, -1, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
@@ -2078,7 +2086,7 @@ func (api *TraceAPIImpl) RawTransaction(ctx context.Context, encodedTx hexutil.B
 	}
 
 	signer := types.MakeSigner(chainConfig, header.Number.Uint64(), header.Time)
-	blockCtx := transactions.NewEVMBlockContext(engine, header, blockNrOrHash.RequireCanonical, dbtx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, dbtx, api.viewReader(), chainConfig)
 	rules := blockCtx.Rules(chainConfig)
 
 	// Keep the nonce, EIP-3607 sender-code and EIP-7825 gas-limit checks that

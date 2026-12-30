@@ -207,12 +207,24 @@ func (sd *SharedDomains) cacheViewFor(tx kv.TemporalTx) cache.ReadView {
 	if sd.stateCache == nil {
 		return cache.ReadView{}
 	}
-	return sd.stateCache.View(sd.cacheFrontierFor(tx))
+	return sd.withFillsSwitch(sd.stateCache.View(sd.cacheFrontierFor(tx)))
 }
 
 // cacheReader is a frontier-less view: admission-gated fills are disabled,
-// content-addressed fills still work. Safe on a nil cache.
-func (sd *SharedDomains) cacheReader() cache.ReadView { return sd.stateCache.View(nil) }
+// content-addressed fills follow the sd fills switch. Safe on a nil cache.
+func (sd *SharedDomains) cacheReader() cache.ReadView {
+	return sd.withFillsSwitch(sd.stateCache.View(nil))
+}
+
+func (sd *SharedDomains) withFillsSwitch(v cache.ReadView) cache.ReadView {
+	if sd.noFills {
+		return v.WithoutFills()
+	}
+	return v
+}
+
+// WithoutFills turns off state cache fills from every read through sd.
+func (sd *SharedDomains) WithoutFills() { sd.noFills = true }
 
 func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.Logger) bool {
 	doms, err := NewSharedDomains(ctx, tx, logger)
@@ -255,6 +267,9 @@ type SharedDomains struct {
 	metrics           kvmetrics.DomainMetrics
 	nonExecMetrics    kvmetrics.DomainMetrics
 
+	bufferedOut, commitmentOut handOff
+	bufferedEvery              time.Duration
+
 	commitmentNanos atomic.Int64
 
 	// blockOverlay is an in-memory overlay for block-level metadata writes (headers, bodies,
@@ -278,6 +293,7 @@ type SharedDomains struct {
 	cacheUnwind      cacheUnwindState
 	localCacheUnwind bool
 	commitmentV3     bool
+	noFills          bool
 
 	// Backing frontiers stay fixed while writes and staged unwinds remain in
 	// mem; both reach the transaction during flush, which resets the memo.
@@ -1151,6 +1167,58 @@ func (sd *SharedDomains) Close() {
 // the StateCache directly through its own ReadView, under the same
 // admission.
 
+type withDetachBuffered interface {
+	DetachBuffered() kv.BufferedWrites
+	DetachCommitment() kv.BufferedWrites
+}
+
+// handOff sends detached writes to out. It is owned by the one goroutine that writes them, so a channel that is not
+// full has room for its send.
+type handOff struct {
+	out chan<- kv.BufferedWrites
+	at  time.Time
+}
+
+func (h *handOff) send(every time.Duration, detach func() kv.BufferedWrites) {
+	if h.out == nil || len(h.out) == cap(h.out) || time.Since(h.at) < every {
+		return
+	}
+	h.at = time.Now()
+	if b := detach(); b != nil {
+		h.out <- b
+	}
+}
+
+// SetBufferedOut makes HandOffBuffered and HandOffCommitment send the buffered writes to out and commitmentOut, each
+// at most once per every. They never block: they skip a hand-off while the channel is full, so it needs a buffer.
+func (sd *SharedDomains) SetBufferedOut(out, commitmentOut chan<- kv.BufferedWrites, every time.Duration) {
+	sd.bufferedOut, sd.commitmentOut, sd.bufferedEvery = handOff{out: out}, handOff{out: commitmentOut}, every
+}
+
+// HandOffBuffered detaches the domain and index writes buffered so far, except commitment, and sends them to the
+// SetBufferedOut channel. The exec loop calls it at a block end: it is the goroutine that writes them, so the
+// hand-off needs no lock.
+func (sd *SharedDomains) HandOffBuffered() {
+	if mem, ok := sd.mem.(withDetachBuffered); ok {
+		sd.bufferedOut.send(sd.bufferedEvery, mem.DetachBuffered)
+	}
+}
+
+// HandOffCommitment is HandOffBuffered for the commitment writes. Only the goroutine that writes them calls it, after
+// a compute whose root is accepted or not checked. The exec loop sets the commitment writer's diff, so the detach takes
+// changesetMu.
+func (sd *SharedDomains) HandOffCommitment() {
+	mem, ok := sd.mem.(withDetachBuffered)
+	if !ok {
+		return
+	}
+	sd.commitmentOut.send(sd.bufferedEvery, func() kv.BufferedWrites {
+		sd.changesetMu.Lock()
+		defer sd.changesetMu.Unlock()
+		return mem.DetachCommitment()
+	})
+}
+
 // Flush writes the in-memory batch into tx without committing. It deliberately
 // does NOT touch the caches: plain Flush leaves the commit to the caller (who
 // may still roll back), so it must not warm a cache with state that could be
@@ -1528,7 +1596,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if useBranchCache && !sd.hasLocalCacheUnwind() {
 		getOpts = getOpts.WithBranchCache()
 	}
-	willFill := !opts.noFill && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache != nil && sd.stateCache.Caches(domain)
+	willFill := !opts.noFill && view.Fills() && !sd.hasLocalCacheUnwind() && maxStep == kv.NoStepBound && sd.stateCache.Caches(domain)
 	fillsCode := willFill && len(opts.codeHash) == len(common.Hash{})
 	if fillsCode || opts.noFill {
 		getOpts = getOpts.WithBuf(opts.buf)
