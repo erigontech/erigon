@@ -191,6 +191,10 @@ func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
 	}
+	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
+		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
+		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
+	}
 	return nil, nil
 }
 
@@ -229,16 +233,8 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.buildTargetCheckpointState(target)
+	build.state, build.err = f.getCheckpointState(target)
 	return build.state, build.err
-}
-
-func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
-	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
-		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
-		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
-	}
-	return f.getCheckpointState(target)
 }
 
 func (f *ForkChoiceStore) ProcessAttestingIndicies(

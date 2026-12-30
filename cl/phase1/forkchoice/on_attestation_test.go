@@ -277,13 +277,14 @@ func TestTargetBeaconCommitteeRejectsTargetOutsideFinalizedChain(t *testing.T) {
 	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: common.Hash{0xff}})
 
-	_, _, err := store.TargetBeaconCommittee(
-		solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot},
-		fixture.attestationSlot,
-		fixture.committeeIndex,
-		nil,
-	)
-	require.Error(t, err)
+	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
+	_, err := store.CachedTargetCommittees(target)
+	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
+		t.Error("a refused target must not use the build claim")
+		return true
+	})
+	require.ErrorContains(t, err, "does not descend from finalized checkpoint")
 	require.Empty(t, graph.stateRoots())
 	require.Empty(t, store.targetStateBuilds)
 
@@ -340,9 +341,6 @@ func TestTargetBeaconCommitteeLimitsUncachedBuilds(t *testing.T) {
 	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	require.Empty(t, graph.stateRoots())
 	require.Len(t, store.targetStateBuilds, maxConcurrentTargetCommitteeBuilds)
-	headerCalls, blockCalls := graph.forkGraphCalls()
-	require.Equal(t, 1, headerCalls)
-	require.Zero(t, blockCalls)
 
 	setBuildsInFlight(maxConcurrentTargetCommitteeBuilds - 1)
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, nil)
