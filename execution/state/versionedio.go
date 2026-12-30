@@ -2419,9 +2419,8 @@ func (ws *WriteSet) hasHeader(h WriteHeader) bool {
 	return false
 }
 
-// Merge returns the union of ws and next, with next winning on (addr,path,key). The result shares
-// with the inputs every VersionedWrite and every per-path map that next does not write, so none of
-// the three sets may be modified afterwards.
+// Merge returns the union of ws and next, with next winning on (addr,path,key).
+// The result shares maps and writes with both inputs, so none of the three may be modified afterwards.
 func (ws *WriteSet) Merge(next *WriteSet) *WriteSet {
 	ws.assertNotArena("merge")
 	next.assertNotArena("merge")

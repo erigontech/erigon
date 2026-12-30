@@ -497,3 +497,46 @@ func TestApplyDeferredCreditKeepsPreCreationAbsence(t *testing.T) {
 	require.NoError(t, err)
 	require.Nil(t, before, "a view before the creating tx must not see the account")
 }
+
+func TestFeePathLeavesWorkerWritesUnchanged(t *testing.T) {
+	coinbase := accounts.InternAddress(common.Address{0xcb})
+	recipient := accounts.InternAddress(common.Address{0xc0})
+	to, config := recipient.Value(), chain.TestChainOsakaConfig
+	txn, err := types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21_000}, GasPrice: *uint256.NewInt(2)}, *types.MakeSigner(config, 1, 0), senderIsCoinbaseKey.key)
+	require.NoError(t, err)
+	result := (&testFinalizeScenario{
+		coinbase:  coinbase,
+		config:    config,
+		feeTipped: *uint256.NewInt(21_000),
+		header:    &types.Header{Number: *uint256.NewInt(1), Coinbase: coinbase.Value(), BaseFee: uint256.NewInt(1)},
+		txs:       []types.Transaction{txn},
+	}).buildExecResult()
+	require.True(t, result.TxTask.ChargesSenderAtValidation(0))
+	version := result.TxTask.Version()
+	reader := newMapStateReader()
+	reader.accounts[senderIsCoinbaseKey.address] = fMakeAccount(1_000_000, 0)
+	reader.accounts[recipient] = &accounts.Account{Balance: *uint256.NewInt(100), CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0x00}))}
+	slot := accounts.InternKey(common.Hash{1})
+	worker := &state.WriteSet{}
+	worker.SetAddress(recipient, &state.VersionedWrite[*accounts.Account]{WriteHeader: state.WriteHeader{Address: recipient, Path: state.AddressPath, Version: version}, Val: reader.accounts[recipient]})
+	worker.SetStorage(recipient, slot, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: recipient, Path: state.StoragePath, Key: slot, Version: version}, Val: *uint256.NewInt(7)})
+	result.TxOut, result.DeferredCredits = worker, map[accounts.Address]uint256.Int{recipient: *uint256.NewInt(1)}
+	be := newDetExecutor(t, 1)
+	be.gasPool = new(protocol.GasPool).AddGas(50_000)
+	be.tasks[0], be.finalizedResults[0] = result.TxTask, result
+	be.blockIO.RecordWrites(version, worker)
+	be.blockState.FlushWrites(worker, false)
+	markValidated(be, 0)
+	want := worker.Snapshot()
+
+	var stateReader state.StateReader = reader
+	blockResult, err := be.advanceCoinbaseAndFinalize(&parallelExecutor{}, nil, &stateReader)
+	require.NoError(t, err)
+	require.Nil(t, blockResult)
+	recorded := be.blockIO.WriteSet(0)
+	for _, addr := range []accounts.Address{coinbase, recipient, senderIsCoinbaseKey.address} {
+		_, ok := recorded.GetBalance(addr)
+		require.True(t, ok, "the recorded set holds the tip, the credit and the charge")
+	}
+	require.Equal(t, want, worker.Snapshot())
+}
