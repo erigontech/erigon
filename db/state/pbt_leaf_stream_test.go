@@ -60,14 +60,8 @@ func TestForEachPBinLeafFeatures(t *testing.T) {
 
 func TestForEachPBinLeafEmptyState(t *testing.T) {
 	selectPBinLeafStreamHash(t)
-	_, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	at := agg.BeginFilesRo()
-	t.Cleanup(at.Close)
-	var leaves []state.PBinLeaf
-	require.NoError(t, state.ForEachPBinLeaf(at, nil, true, func(leaf state.PBinLeaf) error {
-		leaves = append(leaves, leaf)
-		return nil
-	}))
+	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
+	leaves := pbinLeafStreamLeaves(t, db, agg, true)
 	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
 	require.NoError(t, err)
 	require.Empty(t, leaves)
@@ -107,20 +101,11 @@ func TestForEachPBinLeafEIP8297ZeroValuesAndDeletionDropsCodeWhenLastHolderIsDel
 	leaves := pbinLeafStreamLeaves(t, db, agg, true)
 	codeChunkKey := eip8297.TreeKeyCodeChunk(crypto.Keccak256Hash(code), 0)
 	storageKey := eip8297.TreeKeyStorage(address, slot)
-	entries := make([]eip8297.Entry, 0, len(leaves))
 	for _, leaf := range leaves {
 		require.NotEqual(t, codeChunkKey, leaf.Key)
 		require.NotEqual(t, storageKey, leaf.Key)
-		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
 	}
-	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
-	require.NoError(t, err)
-	for _, leaf := range leaves {
-		require.NoError(t, builder.Add(leaf.Key, leaf.Value))
-	}
-	root, err := builder.RootHash()
-	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
+	requirePBinLeafStreamRoot(t, leaves)
 }
 
 func TestForEachPBinLeafIgnoresClearedDelegationResidue(t *testing.T) {
@@ -147,19 +132,7 @@ func TestForEachPBinLeafIgnoresClearedDelegationResidue(t *testing.T) {
 	require.Equal(t, basic[:], values[string(eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey))])
 	require.Equal(t, empty.CodeHash[:], values[string(eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey))])
 	require.NotContains(t, values, string(eip8297.TreeKeyAccount(address, eip8297.DelegationLeafKey)))
-	entries := make([]eip8297.Entry, 0, len(leaves))
-	for _, leaf := range leaves {
-		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
-	}
-	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
-	require.NoError(t, err)
-	for _, leaf := range leaves {
-		require.NoError(t, builder.Add(leaf.Key, leaf.Value))
-	}
-	root, err := builder.RootHash()
-	require.NoError(t, err)
-	want := eip8297.StateRootWithHash(entries, eip8297.SelectedHash())
-	require.Equal(t, want, root)
+	requirePBinLeafStreamRoot(t, leaves)
 }
 
 func TestForEachPBinLeafCombinesStamps(t *testing.T) {
@@ -221,6 +194,20 @@ func pbinLeafStreamLeaves(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregato
 		return nil
 	}))
 	return leaves
+}
+
+func requirePBinLeafStreamRoot(t *testing.T, leaves []state.PBinLeaf) {
+	t.Helper()
+	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
+	require.NoError(t, err)
+	entries := make([]eip8297.Entry, 0, len(leaves))
+	for _, leaf := range leaves {
+		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
+		require.NoError(t, builder.Add(leaf.Key, leaf.Value))
+	}
+	root, err := builder.RootHash()
+	require.NoError(t, err)
+	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 }
 
 func pbinLeafStreamAssertLeaves(t *testing.T, leaves []state.PBinLeaf) {

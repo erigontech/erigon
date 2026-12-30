@@ -31,6 +31,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 )
@@ -39,6 +40,26 @@ func parallelTestTrie(ctx commitment.PatriciaContext) *Trie {
 	trie := NewTrie(ctx)
 	trie.SetTrieContextFactory(func(context.Context) (commitment.PatriciaContext, func()) { return ctx, func() {} })
 	return trie
+}
+
+func countConcurrentTasks(trie *Trie, kind phaseTaskKind) *atomic.Int32 {
+	started := make(chan struct{})
+	var count atomic.Int32
+	trie.phaseHook = func(task phaseTask, op *Op) error {
+		if task.kind != kind || op != nil {
+			return nil
+		}
+		if count.Add(1) == 2 {
+			close(started)
+		}
+		select {
+		case <-started:
+			return nil
+		case <-time.After(time.Second):
+			return fmt.Errorf("phase %d tasks did not start concurrently", kind)
+		}
+	}
+	return &count
 }
 
 func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
@@ -50,23 +71,8 @@ func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
 		{Key: eip8297.TreeKeyStorage(addressB, storageSlot(64)), Value: testTrieValue(2)},
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
-	started := make(chan struct{})
-	var count atomic.Int32
 	trie := parallelTestTrie(ctx)
-	trie.phaseHook = func(task phaseTask, op *Op) error {
-		if task.kind != phaseBucket || op != nil {
-			return nil
-		}
-		if count.Add(1) == 2 {
-			close(started)
-		}
-		select {
-		case <-started:
-			return nil
-		case <-time.After(time.Second):
-			return fmt.Errorf("bucket tasks did not start concurrently")
-		}
-	}
+	count := countConcurrentTasks(trie, phaseBucket)
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), count.Load())
@@ -81,15 +87,9 @@ func TestTrieParallelAccountChainRunsWithBucketTask(t *testing.T) {
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
-	bucketStarted := make(chan struct{})
 	accountStarted := make(chan struct{})
 	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op == nil {
-			select {
-			case <-bucketStarted:
-			default:
-				close(bucketStarted)
-			}
 			select {
 			case <-accountStarted:
 			case <-time.After(time.Second):
@@ -118,22 +118,13 @@ func TestTrieParallelStorageChainWaitsForBucketResult(t *testing.T) {
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
-	bucketFinished := make(chan struct{})
-	chainBeforeBucket := atomic.Bool{}
+	var bucketFinished, chainBeforeBucket atomic.Bool
 	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op != nil && op.Key[len(op.Key)-1] == 65 {
-			select {
-			case <-bucketFinished:
-			default:
-				close(bucketFinished)
-			}
+			bucketFinished.Store(true)
 		}
-		if task.kind == phaseChain && task.zone == eip8297.StorageZone && op == nil {
-			select {
-			case <-bucketFinished:
-			default:
-				chainBeforeBucket.Store(true)
-			}
+		if task.kind == phaseChain && task.zone == eip8297.StorageZone && op == nil && !bucketFinished.Load() {
+			chainBeforeBucket.Store(true)
 		}
 		return nil
 	}
@@ -470,35 +461,32 @@ func TestTrieParallelChurnParity(t *testing.T) {
 				{Key: trieCodeKey(1, 0, 2), Value: testTrieValue(2)},
 				{Key: trieCodeKey(0x80, 0, 3), Value: testTrieValue(3)},
 			}
-			_, err := NewTrie(serialContext).Process(initial)
-			require.NoError(t, err)
-			_, err = NewTrie(parallelContext).Process(initial)
-			require.NoError(t, err)
-			_, err = NewTrie(referenceContext).Process(initial)
-			require.NoError(t, err)
+			for _, ctx := range []commitment.PatriciaContext{serialContext, parallelContext, referenceContext} {
+				_, err := NewTrie(ctx).Process(initial)
+				require.NoError(t, err)
+			}
 			updateChurnState(state, initial)
+			checkBatch := func(ops []Op, label string) common.Hash {
+				t.Helper()
+				serialRoot, err := NewTrie(serialContext).Process(ops)
+				require.NoError(t, err, label)
+				parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), ops, workers)
+				require.NoError(t, err, label)
+				referenceRoot, err := NewTrie(referenceContext).Process(ops)
+				require.NoError(t, err, label)
+				require.Equal(t, serialRoot, parallelRoot, label)
+				require.Equal(t, referenceRoot, serialRoot, label)
+				require.Equal(t, referenceRoot, parallelRoot, label)
+				require.Equal(t, serialContext.records, parallelContext.records, label)
+				require.Equal(t, referenceContext.records, serialContext.records, label)
+				return parallelRoot
+			}
 			branchMove := []Op{{Key: trieCodeKey(0x40, 0, 4), Value: testTrieValue(4)}}
-			serialRoot, err := NewTrie(serialContext).Process(branchMove)
-			require.NoError(t, err)
-			parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), branchMove, workers)
-			require.NoError(t, err)
-			referenceRoot, err := NewTrie(referenceContext).Process(branchMove)
-			require.NoError(t, err)
-			require.Equal(t, referenceRoot, serialRoot)
-			require.Equal(t, referenceRoot, parallelRoot)
+			checkBatch(branchMove, "branch move")
 			updateChurnState(state, branchMove)
 			mergeBatches, mergeFinal := mergeChurnBatches()
 			for mergeIndex, mergeBatch := range mergeBatches {
-				serialRoot, err = NewTrie(serialContext).Process(mergeBatch)
-				require.NoError(t, err, "merge batch=%d", mergeIndex)
-				parallelRoot, err = NewTrie(parallelContext).ProcessParallelContext(t.Context(), mergeBatch, workers)
-				require.NoError(t, err, "merge batch=%d", mergeIndex)
-				referenceRoot, err = NewTrie(referenceContext).Process(mergeBatch)
-				require.NoError(t, err, "merge batch=%d", mergeIndex)
-				require.Equal(t, referenceRoot, serialRoot, "merge batch=%d", mergeIndex)
-				require.Equal(t, referenceRoot, parallelRoot, "merge batch=%d", mergeIndex)
-				require.Equal(t, serialContext.records, parallelContext.records, "merge batch=%d", mergeIndex)
-				require.Equal(t, referenceContext.records, serialContext.records, "merge batch=%d", mergeIndex)
+				checkBatch(mergeBatch, fmt.Sprintf("merge batch=%d", mergeIndex))
 				if mergeIndex == 0 {
 					updateChurnState(state, mergeBatch)
 				} else {
@@ -510,16 +498,7 @@ func TestTrieParallelChurnParity(t *testing.T) {
 			}
 			for batch := range 64 {
 				ops := churnBatch(rng, keys, prefixes, state)
-				serialRoot, err := NewTrie(serialContext).Process(ops)
-				require.NoError(t, err, "batch=%d", batch)
-				parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), ops, workers)
-				require.NoError(t, err, "batch=%d", batch)
-				referenceRoot, err := NewTrie(referenceContext).Process(ops)
-				require.NoError(t, err, "batch=%d", batch)
-				require.Equal(t, serialRoot, parallelRoot, "batch=%d", batch)
-				require.Equal(t, referenceRoot, serialRoot, "batch=%d", batch)
-				require.Equal(t, serialContext.records, parallelContext.records, "batch=%d", batch)
-				require.Equal(t, referenceContext.records, serialContext.records, "batch=%d", batch)
+				parallelRoot := checkBatch(ops, fmt.Sprintf("batch=%d", batch))
 				updateChurnState(state, ops)
 				entries := churnEntries(state)
 				require.Equal(t, eip8297.StateRootWithHash(entriesFromOps(entries), eip8297.SelectedHash()), parallelRoot, "batch=%d", batch)
@@ -735,22 +714,7 @@ func TestTrieParallelWhaleSubtasksRunConcurrently(t *testing.T) {
 	ops := whaleOps()
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
-	started := make(chan struct{})
-	var count atomic.Int32
-	trie.phaseHook = func(task phaseTask, op *Op) error {
-		if task.kind != phaseBucketSubtask || op != nil {
-			return nil
-		}
-		if count.Add(1) == 2 {
-			close(started)
-		}
-		select {
-		case <-started:
-			return nil
-		case <-time.After(time.Second):
-			return fmt.Errorf("whale subtasks did not start concurrently")
-		}
-	}
+	count := countConcurrentTasks(trie, phaseBucketSubtask)
 	parallelRoot, err := trie.processParallelContext(t.Context(), ops, 2, 7)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), count.Load())

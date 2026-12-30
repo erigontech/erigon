@@ -28,23 +28,18 @@ import (
 	"runtime"
 	"runtime/metrics"
 	"sort"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	keccak "github.com/erigontech/fastkeccak"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
-
-type PreimageIterator func(func(Preimage) error) error
 
 type Preimage struct {
 	Address common.Address
@@ -68,33 +63,45 @@ func WriteSnapshot(dst io.Writer, root common.Hash, leaves KVIterator) (common.H
 	return WriteSnapshotStream(dst, leaves, func() (common.Hash, error) { return root, nil })
 }
 
-func writePreimages(t *testing.T, dst io.Writer, iterate PreimageIterator) error {
-	if iterate == nil {
-		return ErrPreimages
-	}
+func writePreimages(t *testing.T, dst io.Writer, records []Preimage) error {
+	t.Helper()
 	return WritePreimagesStreamWithScratch(dst, func(yield func(common.Address, func(func([32]byte) error) error) error) error {
-		return iterate(func(record Preimage) error {
-			return yield(record.Address, func(slotYield func([32]byte) error) error {
+		for _, record := range records {
+			if err := yield(record.Address, func(emit func([32]byte) error) error {
 				for _, slot := range record.Slots {
-					if err := slotYield(slot); err != nil {
+					if err := emit(slot); err != nil {
 						return err
 					}
 				}
 				return nil
-			})
-		})
-	}, t.TempDir())
-}
-
-func preimageSliceIterator(records []Preimage) PreimageIterator {
-	return func(yield func(Preimage) error) error {
-		for _, record := range records {
-			if err := yield(record); err != nil {
+			}); err != nil {
 				return err
 			}
 		}
 		return nil
+	}, t.TempDir())
+}
+
+func hashLess(a, b []byte) bool {
+	left, right := keccak.Sum256(a), keccak.Sum256(b)
+	return bytes.Compare(left[:], right[:]) < 0
+}
+
+func sortPreimages(records []Preimage) {
+	sort.Slice(records, func(i, j int) bool { return hashLess(records[i].Address[:], records[j].Address[:]) })
+}
+
+func sortSlots(slots [][32]byte) {
+	sort.Slice(slots, func(i, j int) bool { return hashLess(slots[i][:], slots[j][:]) })
+}
+
+func spillSlots(count int) [][32]byte {
+	slots := make([][32]byte, count)
+	for i := range slots {
+		binary.BigEndian.PutUint64(slots[i][24:], uint64(i))
 	}
+	sortSlots(slots)
+	return slots
 }
 
 type goldenArtifact struct {
@@ -102,81 +109,10 @@ type goldenArtifact struct {
 	SnapshotDigest string `json:"snapshotDigest"`
 }
 
-type heapSampler struct {
-	peak atomic.Uint64
-	stop chan struct{}
-	done chan struct{}
-}
-
-func startHeapSampler() *heapSampler {
-	sampler := &heapSampler{stop: make(chan struct{}), done: make(chan struct{})}
-	go func() {
-		defer close(sampler.done)
-		samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-		read := func() {
-			metrics.Read(samples)
-			value := samples[0].Value.Uint64()
-			for {
-				previous := sampler.peak.Load()
-				if value <= previous || sampler.peak.CompareAndSwap(previous, value) {
-					return
-				}
-			}
-		}
-		read()
-		ticker := time.NewTicker(time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				read()
-			case <-sampler.stop:
-				read()
-				return
-			}
-		}
-	}()
-	return sampler
-}
-
-func heapObjects() uint64 {
-	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
-	metrics.Read(samples)
-	return samples[0].Value.Uint64()
-}
-
 func liveHeap() uint64 {
 	samples := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
 	metrics.Read(samples)
 	return samples[0].Value.Uint64()
-}
-
-func allocatedBytes(run func() error) (uint64, error) {
-	runtime.GC()
-	samples := []metrics.Sample{{Name: "/gc/heap/allocs:bytes"}}
-	metrics.Read(samples)
-	before := samples[0].Value.Uint64()
-	err := run()
-	metrics.Read(samples)
-	return samples[0].Value.Uint64() - before, err
-}
-
-func heapPeakDelta(run func() error) (uint64, error) {
-	runtime.GC()
-	base := heapObjects()
-	sampler := startHeapSampler()
-	err := run()
-	peak := sampler.stopAndRead()
-	if peak < base {
-		return 0, err
-	}
-	return peak - base, err
-}
-
-func (s *heapSampler) stopAndRead() uint64 {
-	close(s.stop)
-	<-s.done
-	return s.peak.Load()
 }
 
 func readSnapshot(t *testing.T, data []byte) (Snapshot, error) {
@@ -288,9 +224,7 @@ func TestStreamingReadersUseCallbacks(t *testing.T) {
 	require.NoError(t, JoinAt(bytes.NewReader(empty.Bytes()), int64(empty.Len()), bytes.NewReader(nil), 0, eip8297.HashBytes, nil, t.TempDir()))
 
 	var preimages bytes.Buffer
-	require.NoError(t, writePreimages(t, &preimages, PreimageIterator(func(yield func(Preimage) error) error {
-		return yield(Preimage{Address: common.Address{1}})
-	})))
+	require.NoError(t, writePreimages(t, &preimages, []Preimage{{Address: common.Address{1}}}))
 	var count int
 	require.NoError(t, ReadPreimagesStream(bytes.NewReader(preimages.Bytes()), int64(preimages.Len()), func(common.Address, func(func([32]byte) error) error) error {
 		count++
@@ -548,10 +482,7 @@ func TestStreamingArtifactMemoryStaysBounded(t *testing.T) {
 		}
 		return nil
 	})
-	if writerPeak < writerBase {
-		writerPeak = writerBase
-	}
-	writerLive := writerPeak - writerBase
+	writerLive := max(writerPeak, writerBase) - writerBase
 	require.NoError(t, err)
 	require.NotEqual(t, common.Hash{}, digest)
 	require.NoError(t, file.Sync())
@@ -569,10 +500,7 @@ func TestStreamingArtifactMemoryStaysBounded(t *testing.T) {
 	})
 	runtime.GC()
 	readerHeap := liveHeap()
-	readLive := uint64(0)
-	if readerHeap > readerBase {
-		readLive = readerHeap - readerBase
-	}
+	readLive := max(readerHeap, readerBase) - readerBase
 	require.NoError(t, err)
 	require.Less(t, writerLive, uint64(16<<20))
 	require.Less(t, readLive, uint64(16<<20))
@@ -608,20 +536,16 @@ func TestPreimageReaderRejectsUnsortedDuplicateAndTruncatedRecords(t *testing.T)
 	addressA := common.Address{1}
 	records := []Preimage{{Address: addressA}}
 	var encoded bytes.Buffer
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator(records)))
+	require.NoError(t, writePreimages(t, &encoded, records))
 	_, err := readPreimages(t, append(encoded.Bytes(), 1))
 	require.Error(t, err, "a trailing byte must not be accepted as a preimage record")
 	duplicate := append(bytes.Clone(encoded.Bytes()), encoded.Bytes()...)
 	_, err = readPreimages(t, duplicate)
 	require.Error(t, err, "duplicate addresses must be rejected")
 	addressRecords := []Preimage{{Address: common.Address{1}}, {Address: common.Address{2}}}
-	sort.Slice(addressRecords, func(i, j int) bool {
-		left := keccak.Sum256(addressRecords[i].Address[:])
-		right := keccak.Sum256(addressRecords[j].Address[:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortPreimages(addressRecords)
 	encoded.Reset()
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator(addressRecords)))
+	require.NoError(t, writePreimages(t, &encoded, addressRecords))
 	unsortedAddresses := bytes.Clone(encoded.Bytes())
 	firstAddress := bytes.Clone(unsortedAddresses[:20])
 	copy(unsortedAddresses[:20], unsortedAddresses[24:44])
@@ -629,14 +553,10 @@ func TestPreimageReaderRejectsUnsortedDuplicateAndTruncatedRecords(t *testing.T)
 	_, err = readPreimages(t, unsortedAddresses)
 	require.Error(t, err, "unsorted addresses must be rejected")
 	slots := [][32]byte{{1}, {2}}
-	sort.Slice(slots, func(i, j int) bool {
-		left := keccak.Sum256(slots[i][:])
-		right := keccak.Sum256(slots[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortSlots(slots)
 	records = []Preimage{{Address: addressA, Slots: slots}}
 	encoded.Reset()
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator(records)))
+	require.NoError(t, writePreimages(t, &encoded, records))
 	unsortedSlots := bytes.Clone(encoded.Bytes())
 	firstSlot := bytes.Clone(unsortedSlots[24:56])
 	copy(unsortedSlots[24:56], unsortedSlots[56:88])
@@ -671,17 +591,9 @@ func TestPreimageJoinMergesTreeKeysAcrossAddressOrders(t *testing.T) {
 		records[i] = Preimage{Address: addresses[i], Slots: [][32]byte{headerSlot, overflowSlot}}
 	}
 	sort.Slice(leaves, func(i, j int) bool { return bytes.Compare(leaves[i].Key, leaves[j].Key) < 0 })
-	sort.Slice(records, func(i, j int) bool {
-		left := keccak.Sum256(records[i].Address[:])
-		right := keccak.Sum256(records[j].Address[:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortPreimages(records)
 	for i := range records {
-		sort.Slice(records[i].Slots, func(left, right int) bool {
-			a := keccak.Sum256(records[i].Slots[left][:])
-			b := keccak.Sum256(records[i].Slots[right][:])
-			return bytes.Compare(a[:], b[:]) < 0
-		})
+		sortSlots(records[i].Slots)
 	}
 	var snapshot, preimages bytes.Buffer
 	_, err := WriteSnapshot(&snapshot, common.Hash{}, func(emit func([]byte, []byte) error) error {
@@ -693,14 +605,14 @@ func TestPreimageJoinMergesTreeKeysAcrossAddressOrders(t *testing.T) {
 		return nil
 	})
 	require.NoError(t, err)
-	require.NoError(t, writePreimages(t, &preimages, preimageSliceIterator(records)))
+	require.NoError(t, writePreimages(t, &preimages, records))
 	require.NoError(t, JoinAt(bytes.NewReader(snapshot.Bytes()), int64(snapshot.Len()), bytes.NewReader(preimages.Bytes()), int64(preimages.Len()), eip8297.HashBytes, nil, t.TempDir()))
 
 	testJoinError := func(name string, mutate func([]Preimage) []Preimage, want string) {
 		t.Run(name, func(t *testing.T) {
 			mutated := mutate(append([]Preimage(nil), records...))
 			var encoded bytes.Buffer
-			require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator(mutated)))
+			require.NoError(t, writePreimages(t, &encoded, mutated))
 			err := JoinAt(bytes.NewReader(snapshot.Bytes()), int64(snapshot.Len()), bytes.NewReader(encoded.Bytes()), int64(encoded.Len()), eip8297.HashBytes, nil, t.TempDir())
 			require.ErrorContains(t, err, want)
 		})
@@ -708,11 +620,7 @@ func TestPreimageJoinMergesTreeKeysAcrossAddressOrders(t *testing.T) {
 	testJoinError("missing address", func(input []Preimage) []Preimage { return input[:len(input)-1] }, "missing key")
 	testJoinError("surplus address", func(input []Preimage) []Preimage {
 		input = append(input, Preimage{Address: common.Address{0xff}})
-		sort.Slice(input, func(i, j int) bool {
-			a := keccak.Sum256(input[i].Address[:])
-			b := keccak.Sum256(input[j].Address[:])
-			return bytes.Compare(a[:], b[:]) < 0
-		})
+		sortPreimages(input)
 		return input
 	}, "surplus key")
 	testJoinError("missing header slot", func(input []Preimage) []Preimage {
@@ -721,11 +629,7 @@ func TestPreimageJoinMergesTreeKeysAcrossAddressOrders(t *testing.T) {
 	}, "missing key")
 	testJoinError("surplus header slot", func(input []Preimage) []Preimage {
 		input[0].Slots = append(input[0].Slots, [32]byte{2})
-		sort.Slice(input[0].Slots, func(i, j int) bool {
-			a := keccak.Sum256(input[0].Slots[i][:])
-			b := keccak.Sum256(input[0].Slots[j][:])
-			return bytes.Compare(a[:], b[:]) < 0
-		})
+		sortSlots(input[0].Slots)
 		return input
 	}, "surplus key")
 	testJoinError("missing overflow slot", func(input []Preimage) []Preimage {
@@ -734,11 +638,7 @@ func TestPreimageJoinMergesTreeKeysAcrossAddressOrders(t *testing.T) {
 	}, "missing key")
 	testJoinError("surplus overflow slot", func(input []Preimage) []Preimage {
 		input[0].Slots = append(input[0].Slots, [32]byte{0x81})
-		sort.Slice(input[0].Slots, func(i, j int) bool {
-			a := keccak.Sum256(input[0].Slots[i][:])
-			b := keccak.Sum256(input[0].Slots[j][:])
-			return bytes.Compare(a[:], b[:]) < 0
-		})
+		sortSlots(input[0].Slots)
 		return input
 	}, "surplus key")
 }
@@ -756,7 +656,7 @@ func TestCheckPreimageSetAtRejectsMissingAndSurplusKeys(t *testing.T) {
 	expected := [][]byte{headerKey, headerSlotKey, overflowKey}
 	record := Preimage{Address: address, Slots: [][32]byte{headerSlot, overflowSlot}}
 	var encoded bytes.Buffer
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator([]Preimage{record})))
+	require.NoError(t, writePreimages(t, &encoded, []Preimage{record}))
 	yieldExpected := func(yield func([]byte) error) error {
 		for _, key := range expected {
 			if err := yield(key); err != nil {
@@ -782,26 +682,18 @@ func TestCheckPreimageSetAtRejectsMissingAndSurplusKeys(t *testing.T) {
 	}, eip8297.HashBytes, t.TempDir()), "a missing overflow preimage must be rejected")
 	extraHeaderSlot := [32]byte{2}
 	extraSlots := [][32]byte{headerSlot, overflowSlot, extraHeaderSlot}
-	sort.Slice(extraSlots, func(i, j int) bool {
-		left := keccak.Sum256(extraSlots[i][:])
-		right := keccak.Sum256(extraSlots[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortSlots(extraSlots)
 	encoded.Reset()
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator([]Preimage{{Address: address, Slots: extraSlots}})))
+	require.NoError(t, writePreimages(t, &encoded, []Preimage{{Address: address, Slots: extraSlots}}))
 	require.ErrorContains(t, CheckPreimageSetAt(bytes.NewReader(encoded.Bytes()), int64(encoded.Len()), yieldExpected, eip8297.HashBytes, t.TempDir()), "surplus key")
 }
 
 func TestCheckPreimageSetAtAcceptsReusedExpectedKey(t *testing.T) {
 	address := common.Address{1}
 	record := Preimage{Address: address, Slots: [][32]byte{{1}, {2}}}
-	sort.Slice(record.Slots, func(i, j int) bool {
-		left := keccak.Sum256(record.Slots[i][:])
-		right := keccak.Sum256(record.Slots[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortSlots(record.Slots)
 	var encoded bytes.Buffer
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator([]Preimage{record})))
+	require.NoError(t, writePreimages(t, &encoded, []Preimage{record}))
 	address32 := eip8297.RightAlign32(address[:])
 	stem := eip8297.HashBytes(address32[:])
 	expected := [][]byte{
@@ -854,7 +746,6 @@ func TestJoinAtLargeStorageStaysBounded(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, snapshotFile.Close())
-	defer func() { _ = dir.RemoveFile(snapshotFile.Name()) }()
 	snapshot, err := os.Open(snapshotFile.Name())
 	require.NoError(t, err)
 	defer snapshot.Close()
@@ -873,7 +764,6 @@ func TestJoinAtLargeStorageStaysBounded(t *testing.T) {
 	}, t.TempDir())
 	require.NoError(t, err)
 	require.NoError(t, preimageFile.Close())
-	defer func() { _ = dir.RemoveFile(preimageFile.Name()) }()
 	preimages, err := os.Open(preimageFile.Name())
 	require.NoError(t, err)
 	defer preimages.Close()
@@ -881,78 +771,49 @@ func TestJoinAtLargeStorageStaysBounded(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, snapshotInfo.Size(), int64(128<<20))
 	require.GreaterOrEqual(t, preimageInfo.Size(), int64(128<<20))
-	readGroups := 0
-	runtime.GC()
-	readerBase := liveHeap()
-	var readerPeak uint64
-	_, err = allocatedBytes(func() error {
+	check := func(limit uint64, run func(func(int)) error) {
+		t.Helper()
+		runtime.GC()
+		base := liveHeap()
+		var peak uint64
+		seen := 0
+		err := run(func(n int) {
+			seen += n
+			if seen&((1<<16)-1) == 0 {
+				runtime.GC()
+				peak = max(peak, liveHeap())
+			}
+		})
+		require.NoError(t, err)
+		require.Equal(t, slotCount, seen)
+		require.NotZero(t, peak)
+		require.Less(t, max(peak, base)-base, limit)
+	}
+	check(1<<20, func(count func(int)) error {
 		_, err := ReadSnapshotStreamAt(snapshot, snapshotInfo.Size(), SnapshotStreamCallbacks{
 			Storage: func(_ common.Hash, groups func(func(Group) error) error) error {
 				return groups(func(group Group) error {
-					readGroups += len(group.Entries)
-					if readGroups&((1<<16)-1) == 0 {
-						runtime.GC()
-						if current := liveHeap(); current > readerPeak {
-							readerPeak = current
-						}
-					}
+					count(len(group.Entries))
 					return nil
 				})
 			},
 		})
 		return err
 	})
-	require.NoError(t, err)
-	require.Equal(t, slotCount, readGroups)
-	if readerPeak < readerBase {
-		readerPeak = readerBase
-	}
-	require.Less(t, readerPeak-readerBase, uint64(1<<20))
-	readSlots := 0
-	runtime.GC()
-	preimageBase := liveHeap()
-	var preimagePeak uint64
-	err = ReadPreimagesStream(preimages, preimageInfo.Size(), func(_ common.Address, slots func(func([32]byte) error) error) error {
-		return slots(func([32]byte) error {
-			readSlots++
-			if readSlots&((1<<16)-1) == 0 {
-				runtime.GC()
-				if current := liveHeap(); current > preimagePeak {
-					preimagePeak = current
-				}
-			}
-			return nil
+	check(1<<20, func(count func(int)) error {
+		return ReadPreimagesStream(preimages, preimageInfo.Size(), func(_ common.Address, slots func(func([32]byte) error) error) error {
+			return slots(func([32]byte) error {
+				count(1)
+				return nil
+			})
 		})
 	})
-	require.NoError(t, err)
-	require.Equal(t, slotCount, readSlots)
-	if preimagePeak < preimageBase {
-		preimagePeak = preimageBase
-	}
-	require.Less(t, preimagePeak-preimageBase, uint64(1<<20))
-	seen := 0
-	runtime.GC()
-	joinBase := liveHeap()
-	var joinPeak uint64
-	_, err = allocatedBytes(func() error {
+	check(32<<20, func(count func(int)) error {
 		return joinAtWithBuffer(snapshot, snapshotInfo.Size(), preimages, preimageInfo.Size(), eip8297.HashBytes, func(common.Address, [32]byte) error {
-			seen++
-			if seen&((1<<16)-1) == 0 {
-				runtime.GC()
-				if current := liveHeap(); current > joinPeak {
-					joinPeak = current
-				}
-			}
+			count(1)
 			return nil
 		}, 1<<20, t.TempDir())
 	})
-	require.NoError(t, err)
-	require.Equal(t, slotCount, seen)
-	require.NotZero(t, joinPeak)
-	if joinPeak < joinBase {
-		joinPeak = joinBase
-	}
-	require.Less(t, joinPeak-joinBase, uint64(32<<20))
 }
 
 func TestPreimageReaderAllocationsStayBounded(t *testing.T) {
@@ -962,13 +823,9 @@ func TestPreimageReaderAllocationsStayBounded(t *testing.T) {
 		records[i].Address[19] = byte(i)
 		records[i].Address[18] = byte(i >> 8)
 	}
-	sort.Slice(records, func(i, j int) bool {
-		left := keccak.Sum256(records[i].Address[:])
-		right := keccak.Sum256(records[j].Address[:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sortPreimages(records)
 	var encoded bytes.Buffer
-	require.NoError(t, writePreimages(t, &encoded, preimageSliceIterator(records)))
+	require.NoError(t, writePreimages(t, &encoded, records))
 	allocations := testing.AllocsPerRun(3, func() {
 		err := ReadPreimagesStream(bytes.NewReader(encoded.Bytes()), int64(encoded.Len()), func(common.Address, func(func([32]byte) error) error) error {
 			return nil
@@ -1008,20 +865,8 @@ func TestWritePreimagesStreamWithScratchReusesScratchAcrossAccounts(t *testing.T
 	for i := range records {
 		binary.BigEndian.PutUint64(records[i][12:], uint64(i))
 	}
-	sort.Slice(records, func(i, j int) bool {
-		left := keccak.Sum256(records[i][:])
-		right := keccak.Sum256(records[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
-	largeSlots := make([][32]byte, 32_769)
-	for i := range largeSlots {
-		binary.BigEndian.PutUint64(largeSlots[i][24:], uint64(i))
-	}
-	sort.Slice(largeSlots, func(i, j int) bool {
-		left := keccak.Sum256(largeSlots[i][:])
-		right := keccak.Sum256(largeSlots[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	sort.Slice(records, func(i, j int) bool { return hashLess(records[i][:], records[j][:]) })
+	largeSlots := spillSlots(32_769)
 	scratchDir := t.TempDir()
 	var output bytes.Buffer
 	largeYieldCount := 0
@@ -1058,15 +903,7 @@ func TestWritePreimagesStreamWithScratchReusesScratchAcrossAccounts(t *testing.T
 
 func TestWritePreimagesStreamWithScratchPreservesConsecutiveSpills(t *testing.T) {
 	const largeSlotCount = preimageSlotSpillThreshold/32 + 1
-	largeSlots := make([][32]byte, largeSlotCount)
-	for i := range largeSlots {
-		binary.BigEndian.PutUint64(largeSlots[i][24:], uint64(i))
-	}
-	sort.Slice(largeSlots, func(i, j int) bool {
-		left := keccak.Sum256(largeSlots[i][:])
-		right := keccak.Sum256(largeSlots[j][:])
-		return bytes.Compare(left[:], right[:]) < 0
-	})
+	largeSlots := spillSlots(largeSlotCount)
 
 	tests := []struct {
 		name   string
@@ -1083,40 +920,12 @@ func TestWritePreimagesStreamWithScratchPreservesConsecutiveSpills(t *testing.T)
 				records[i].Address[19] = byte(i + 1)
 				records[i].Slots = largeSlots[:count]
 			}
-			sort.Slice(records, func(i, j int) bool {
-				left := keccak.Sum256(records[i].Address[:])
-				right := keccak.Sum256(records[j].Address[:])
-				return bytes.Compare(left[:], right[:]) < 0
-			})
+			sortPreimages(records)
 			var encoded bytes.Buffer
-			require.NoError(t, WritePreimagesStreamWithScratch(&encoded, func(yield func(common.Address, func(func([32]byte) error) error) error) error {
-				return preimageSliceIterator(records)(func(record Preimage) error {
-					return yield(record.Address, func(slotYield func([32]byte) error) error {
-						for _, slot := range record.Slots {
-							if err := slotYield(slot); err != nil {
-								return err
-							}
-						}
-						return nil
-					})
-				})
-			}, t.TempDir()))
-
-			index := 0
-			require.NoError(t, ReadPreimagesStream(bytes.NewReader(encoded.Bytes()), int64(encoded.Len()), func(address common.Address, slots func(func([32]byte) error) error) error {
-				record := records[index]
-				index++
-				require.Equal(t, record.Address, address)
-				slotIndex := 0
-				require.NoError(t, slots(func(slot [32]byte) error {
-					require.Equal(t, record.Slots[slotIndex], slot)
-					slotIndex++
-					return nil
-				}))
-				require.Equal(t, len(record.Slots), slotIndex)
-				return nil
-			}))
-			require.Equal(t, len(records), index)
+			require.NoError(t, writePreimages(t, &encoded, records))
+			got, err := readPreimages(t, encoded.Bytes())
+			require.NoError(t, err)
+			require.Equal(t, records, got)
 		})
 	}
 }

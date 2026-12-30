@@ -23,6 +23,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -380,37 +381,26 @@ func TestRecordRejectsBucketExtensionsAtAndPastTheKeyLength(t *testing.T) {
 }
 
 func TestRecordDecodeRejectsEveryU16ExtensionLength(t *testing.T) {
-	bucket, err := BucketRootKey(bytes.Repeat([]byte{0x44}, 20))
-	require.NoError(t, err)
-	keys := [][]byte{GlobalRootKey(), bucket}
-	for _, key := range keys {
-		for length := range 1 << 16 {
-			t.Run(fmt.Sprintf("%x/%d", key, length), func(t *testing.T) {
-				data := rootExtensionLengthBody(length)
-				var decodeErr error
-				require.NotPanics(t, func() {
-					_, decodeErr = DecodeRecord(key, data)
-				})
-				require.Error(t, decodeErr)
-			})
-		}
-	}
+	requireInvalidExtensionLengths(t, 0x44, rootExtensionLengthBody)
 }
 
 func TestRecordDecodeRejectsEveryU16RowExtensionLength(t *testing.T) {
-	bucket, err := BucketRootKey(bytes.Repeat([]byte{0x55}, 20))
+	requireInvalidExtensionLengths(t, 0x55, rowExtensionLengthBody)
+}
+
+func requireInvalidExtensionLengths(t *testing.T, addressByte byte, body func(int) []byte) {
+	t.Helper()
+	bucket, err := BucketRootKey(bytes.Repeat([]byte{addressByte}, 20))
 	require.NoError(t, err)
-	keys := [][]byte{GlobalRootKey(), bucket}
-	for _, key := range keys {
+	for _, key := range [][]byte{GlobalRootKey(), bucket} {
 		for length := range 1 << 16 {
-			t.Run(fmt.Sprintf("%x/%d", key, length), func(t *testing.T) {
-				data := rowExtensionLengthBody(length)
-				var decodeErr error
-				require.NotPanics(t, func() {
-					_, decodeErr = DecodeRecord(key, data)
-				})
-				require.Error(t, decodeErr)
-			})
+			data := body(length)
+			var decodeErr error
+			if assert.NotPanicsf(t, func() {
+				_, decodeErr = DecodeRecord(key, data)
+			}, "key %x length %d", key, length) {
+				assert.Errorf(t, decodeErr, "key %x length %d", key, length)
+			}
 		}
 	}
 }

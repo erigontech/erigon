@@ -31,19 +31,25 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/stretchr/testify/require"
 )
 
+func pbinResumeDB(t *testing.T, initial []pbinLeafStreamAccount, updates ...[]pbinLeafStreamAccount) (kv.TemporalRwDB, *state.Aggregator) {
+	t.Helper()
+	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
+	writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, initial)
+	for i, update := range updates {
+		writePBinLeafStreamStates(t, db, uint64(i+1)*pbinLeafStreamStepSize, update)
+	}
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, kv.Step(1+len(updates)), collateAll, false))
+	return db, agg
+}
+
 func TestPBinResumeMatchesFreshConversion(t *testing.T) {
 	selectPBinBinOnlyHash(t)
-	baseDB, baseAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	resumeDB, resumeAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	targetDB, targetAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	freshDB, freshAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	initial := []pbinLeafStreamAccount{
 		{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1, slots: map[string][]byte{string([]byte{1}): {1}}},
 		{address: pbinLeafStreamAddress(0x22), nonce: 1, balance: 1},
@@ -51,29 +57,14 @@ func TestPBinResumeMatchesFreshConversion(t *testing.T) {
 	}
 	updated := []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 2, balance: 2, slots: map[string][]byte{string([]byte{1}): {2}}}, {address: pbinLeafStreamAddress(0x22), nonce: 2, balance: 2}}
 	future := []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 2, balance: 2, code: []byte{1}, codeWritten: true, slots: map[string][]byte{string([]byte{1}): {2}}}, {address: pbinLeafStreamAddress(0x22), nonce: 2, balance: 2}}
-	writePBinLeafStreamRange(t, baseDB, 0, pbinLeafStreamStepSize, initial)
-	require.NoError(t, baseAgg.BuildFiles2(t.Context(), baseDB, 0, 1, collateAll, false))
-	writePBinLeafStreamRange(t, targetDB, 0, pbinLeafStreamStepSize, initial)
-	writePBinLeafStreamStates(t, targetDB, pbinLeafStreamStepSize, updated)
-	writePBinLeafStreamStates(t, targetDB, 2*pbinLeafStreamStepSize, future)
-	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 3, collateAll, false))
-	for _, db := range []kv.TemporalRwDB{resumeDB, freshDB} {
-		writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, initial)
-		writePBinLeafStreamStates(t, db, pbinLeafStreamStepSize, updated)
-	}
-	require.NoError(t, resumeAgg.BuildFiles2(t.Context(), resumeDB, 0, 2, collateAll, false))
-	require.NoError(t, freshAgg.BuildFiles2(t.Context(), freshDB, 0, 2, collateAll, false))
+	baseDB, baseAgg := pbinResumeDB(t, initial)
+	targetDB, targetAgg := pbinResumeDB(t, initial, updated, future)
+	resumeDB, resumeAgg := pbinResumeDB(t, initial, updated)
+	freshDB, freshAgg := pbinResumeDB(t, initial, updated)
 	baseRoot := convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
 	require.NotEqual(t, common.Hash{}, baseRoot)
-	at := targetAgg.BeginFilesRo()
-	value, found, start, end, stateErr := at.DebugGetLatestFromFiles(kv.CommitmentDomain, commitment.KeyCommitmentState, ^uint64(0))
-	require.NoError(t, stateErr)
-	require.True(t, found)
-	require.Equal(t, uint64(8), start)
-	require.Equal(t, uint64(16), end)
-	require.NotEmpty(t, value)
-	at.Close()
-	resumeRoot := resumePBinAtWithRanges(t, resumeDB, resumeAgg, targetDB, targetAgg, 16, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
+	requireResumeStateFile(t, targetAgg, 8, 16)
+	resumeRoot := resumePBinAt(t, resumeDB, resumeAgg, targetDB, targetAgg, 8, 16, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
 	freshRoot := convertPBinAt(t, freshDB, freshAgg, 16)
 	resumeRows := pbinCommitmentRows(t, targetAgg)
 	freshRows := pbinCommitmentRows(t, freshAgg)
@@ -109,9 +100,7 @@ func TestMergePBinRangeRejectsFrozenAndStoppedDomains(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			selectPBinBinOnlyHash(t)
-			db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-			writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-			require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
+			db, agg := pbinResumeDB(t, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
 			convertPBinAt(t, db, agg, pbinLeafStreamStepSize)
 			before := agg.BeginFilesRo()
 			beforePaths := before.Files(kv.CommitmentDomain).Fullpaths()
@@ -132,9 +121,7 @@ func TestMergePBinRangeRejectsFrozenAndStoppedDomains(t *testing.T) {
 
 func TestMergePBinRangeKeepsSingleCoveringFile(t *testing.T) {
 	selectPBinBinOnlyHash(t)
-	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
+	db, agg := pbinResumeDB(t, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
 	convertPBinAt(t, db, agg, pbinLeafStreamStepSize)
 	before := agg.BeginFilesRo()
 	files := before.Files(kv.CommitmentDomain)
@@ -191,14 +178,6 @@ func convertPBinAt(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregator, endT
 	return convertPBin(t, db, agg, db, agg, endTxNum, nil)
 }
 
-func resumePBinAtWithRanges(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggregator, targetDB kv.TemporalRwDB, targetAgg *state.Aggregator, endTxNum uint64, sourceRanges [][2]uint64) common.Hash {
-	return convertPBin(t, sourceDB, sourceAgg, targetDB, targetAgg, endTxNum, func(options *state.PBinConvertOptions) {
-		options.TargetDB = targetDB
-		options.Workers = 4
-		options.Resume = &state.PBinResumeOptions{BaseTxNum: 8, SourceRanges: sourceRanges, SourceTxNum: endTxNum, Workers: 4, PostCancun: true}
-	})
-}
-
 func resumePBinAtWithAbsent(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggregator, targetDB kv.TemporalRwDB, targetAgg *state.Aggregator, endTxNum uint64, probe state.PBinAbsentProbeFunc) common.Hash {
 	return convertPBin(t, sourceDB, sourceAgg, targetDB, targetAgg, endTxNum, func(options *state.PBinConvertOptions) {
 		options.TargetDB = targetDB
@@ -208,7 +187,7 @@ func resumePBinAtWithAbsent(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *s
 	})
 }
 
-func resumePBinAtWithBase(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggregator, targetDB kv.TemporalRwDB, targetAgg *state.Aggregator, baseTxNum, endTxNum uint64, sourceRanges [][2]uint64) common.Hash {
+func resumePBinAt(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggregator, targetDB kv.TemporalRwDB, targetAgg *state.Aggregator, baseTxNum, endTxNum uint64, sourceRanges [][2]uint64) common.Hash {
 	return convertPBin(t, sourceDB, sourceAgg, targetDB, targetAgg, endTxNum, func(options *state.PBinConvertOptions) {
 		options.TargetDB = targetDB
 		options.Workers = 4
@@ -236,14 +215,8 @@ func TestPBinResumeUsesWorkerAbsentView(t *testing.T) {
 			updated[i].Value = make([]byte, eip8297.ValueLength)
 		}
 	}
-	root, err := resume.WriteAtBlock(t.Context(), run.tx, run.domains, func(emit func(state.PBinLeaf) error) error {
-		for _, leaf := range updated {
-			if emitErr := emit(leaf); emitErr != nil {
-				return emitErr
-			}
-		}
-		return nil
-	}, 0)
+	run.writer = resume
+	root, err := run.write(t.Context(), updated)
 	require.NoError(t, err)
 	require.NotEqual(t, common.Hash{}, root)
 	require.Greater(t, run.activity.Load(), activityBefore+1)
@@ -251,18 +224,12 @@ func TestPBinResumeUsesWorkerAbsentView(t *testing.T) {
 
 func TestPBinResumeEmptyGapKeepsBaseRoot(t *testing.T) {
 	selectPBinBinOnlyHash(t)
-	baseDB, baseAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	targetDB, targetAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	account := []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}}
 	targetFuture := []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 2, balance: 2}}
-	writePBinLeafStreamRange(t, baseDB, 0, pbinLeafStreamStepSize, account)
-	require.NoError(t, baseAgg.BuildFiles2(t.Context(), baseDB, 0, 1, collateAll, false))
-	writePBinLeafStreamRange(t, targetDB, 0, pbinLeafStreamStepSize, account)
-	writePBinLeafStreamStates(t, targetDB, pbinLeafStreamStepSize, targetFuture)
-	writePBinLeafStreamStates(t, targetDB, 2*pbinLeafStreamStepSize, targetFuture)
-	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 3, collateAll, false))
+	baseDB, baseAgg := pbinResumeDB(t, account)
+	targetDB, targetAgg := pbinResumeDB(t, account, targetFuture, targetFuture)
 	baseRoot := convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumeRoot := resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 16)
+	resumeRoot := resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 16, nil)
 	require.Equal(t, baseRoot, resumeRoot)
 	requireResumeStateFile(t, targetAgg, 16, 24)
 	emptyRows := pbinRangeRows(t, targetAgg, 16, 24)
@@ -280,22 +247,16 @@ func TestPBinResumeEmptyGapKeepsBaseRoot(t *testing.T) {
 
 func TestPBinResumeDeletedSubtreeKeepsTombstones(t *testing.T) {
 	selectPBinBinOnlyHash(t)
-	baseDB, baseAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	resumeDB, resumeAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	targetDB, targetAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	account := []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1, slots: map[string][]byte{string([]byte{1}): {1}}}}
-	writePBinLeafStreamRange(t, baseDB, 0, pbinLeafStreamStepSize, account)
-	require.NoError(t, baseAgg.BuildFiles2(t.Context(), baseDB, 0, 1, collateAll, false))
+	baseDB, baseAgg := pbinResumeDB(t, account)
 	writePBinLeafStreamRange(t, resumeDB, 0, pbinLeafStreamStepSize, account)
 	deletePBinResumeKey(t, resumeDB, kv.AccountsDomain, account[0].address, pbinLeafStreamStepSize)
 	deletePBinResumeKey(t, resumeDB, kv.StorageDomain, append(bytes.Clone(account[0].address), 1), pbinLeafStreamStepSize)
 	require.NoError(t, resumeAgg.BuildFiles2(t.Context(), resumeDB, 0, 2, collateAll, false))
-	writePBinLeafStreamRange(t, targetDB, 0, pbinLeafStreamStepSize, account)
-	writePBinLeafStreamStates(t, targetDB, pbinLeafStreamStepSize, account)
-	writePBinLeafStreamStates(t, targetDB, 2*pbinLeafStreamStepSize, account)
-	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 3, collateAll, false))
+	targetDB, targetAgg := pbinResumeDB(t, account, account, account)
 	baseRoot := convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumeRoot := resumePBinAt(t, resumeDB, resumeAgg, targetDB, targetAgg, 16)
+	resumeRoot := resumePBinAt(t, resumeDB, resumeAgg, targetDB, targetAgg, 8, 16, nil)
 	require.NotEqual(t, baseRoot, resumeRoot)
 	require.Equal(t, eip8297.EmptyTreeHash, resumeRoot)
 	requireResumeStateFile(t, targetAgg, 16, 24)
@@ -315,10 +276,6 @@ func TestPBinResumeDeletedSubtreeKeepsTombstones(t *testing.T) {
 	for key := range latestRows {
 		require.False(t, bytes.HasPrefix([]byte(key), headerPrefix) || bytes.HasPrefix([]byte(key), storagePrefix), "deleted subtree row %x remains visible", key)
 	}
-}
-
-func resumePBinAt(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggregator, targetDB kv.TemporalRwDB, targetAgg *state.Aggregator, endTxNum uint64) common.Hash {
-	return resumePBinAtWithRanges(t, sourceDB, sourceAgg, targetDB, targetAgg, endTxNum, nil)
 }
 
 func pbinCommitmentRows(t *testing.T, agg *state.Aggregator) map[string][]byte {
@@ -346,15 +303,9 @@ func pbinRangeRows(t *testing.T, agg *state.Aggregator, wantStart, wantEnd uint6
 		if file.StartRootNum() != wantStart || file.EndRootNum() != wantEnd {
 			continue
 		}
-		decompressor, err := seg.NewDecompressor(file.Fullpath())
-		require.NoError(t, err)
-		reader := seg.NewReader(decompressor.MakeGetter(), seg.CompressNone)
-		for reader.HasNext() {
-			key, _ := reader.Next(nil)
-			value, _ := reader.Next(nil)
-			rows[string(key)] = append([]byte(nil), value...)
+		for _, entry := range readPBinRangeEntries(t, file.Fullpath()) {
+			rows[string(entry.key)] = append([]byte(nil), entry.value...)
 		}
-		decompressor.Close()
 	}
 	return rows
 }
@@ -388,7 +339,7 @@ func TestPBinResumeRejectsBasePastY(t *testing.T) {
 	writePBinLeafStreamRange(t, targetDB, 0, 32, initial)
 	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 4, collateAll, false))
 	convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 24)
+	resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 24, nil)
 	sourceTx, err := baseDB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer sourceTx.Rollback()
@@ -412,9 +363,6 @@ func TestPBinResumeRejectsBasePastY(t *testing.T) {
 
 func TestPBinResumeConsultsBaseRowsForAbsent(t *testing.T) {
 	selectPBinBinOnlyHash(t)
-	baseDB, baseAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	sourceDB, sourceAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	targetDB, targetAgg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
 	base := []pbinLeafStreamAccount{
 		{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1},
 		{address: pbinLeafStreamAddress(0x22), nonce: 1, balance: 1},
@@ -425,15 +373,9 @@ func TestPBinResumeConsultsBaseRowsForAbsent(t *testing.T) {
 		{address: pbinLeafStreamAddress(0x22), nonce: 2, balance: 2},
 		{address: pbinLeafStreamAddress(0x44), nonce: 1, balance: 1},
 	}
-	writePBinLeafStreamRange(t, baseDB, 0, 8, base)
-	require.NoError(t, baseAgg.BuildFiles2(t.Context(), baseDB, 0, 1, collateAll, false))
-	writePBinLeafStreamRange(t, sourceDB, 0, 8, base)
-	writePBinLeafStreamStates(t, sourceDB, 8, updated)
-	require.NoError(t, sourceAgg.BuildFiles2(t.Context(), sourceDB, 0, 2, collateAll, false))
-	writePBinLeafStreamRange(t, targetDB, 0, 8, base)
-	writePBinLeafStreamStates(t, targetDB, 8, updated)
-	writePBinLeafStreamStates(t, targetDB, 16, updated)
-	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 3, collateAll, false))
+	baseDB, baseAgg := pbinResumeDB(t, base)
+	sourceDB, sourceAgg := pbinResumeDB(t, base, updated)
+	targetDB, targetAgg := pbinResumeDB(t, base, updated, updated)
 	convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
 	rows := pbinCommitmentRows(t, targetAgg)
 	var baseKey []byte
@@ -570,7 +512,7 @@ func pbinCheckResumeRows(t *testing.T, step, initialFrom, baseTx, endTx uint64, 
 	covered := pbinFilesInsideRanges(t, targetAgg, sourceRanges)
 	var aggregatorMerges atomic.Int32
 	targetAgg.OnFilesChange(func([]string) { aggregatorMerges.Add(1) }, func([]string) {})
-	resumeRoot := resumePBinAtWithBase(t, sourceDB, sourceAgg, targetDB, targetAgg, baseTx, endTx, sourceRanges)
+	resumeRoot := resumePBinAt(t, sourceDB, sourceAgg, targetDB, targetAgg, baseTx, endTx, sourceRanges)
 	require.Zero(t, aggregatorMerges.Load(), "each resume range must be merged once, inside the range writer")
 	for _, path := range covered {
 		_, err := os.Stat(path)
@@ -645,7 +587,7 @@ func TestPBinResumeZeroStartDropsDeletionTombstones(t *testing.T) {
 	require.NoError(t, freshAgg.BuildFiles2(t.Context(), freshDB, 0, 2, collateAll, false))
 	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 3, collateAll, false))
 	convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumeRoot := resumePBinAtWithRanges(t, sourceDB, sourceAgg, targetDB, targetAgg, 16, [][2]uint64{{0, 16}, {16, 24}})
+	resumeRoot := resumePBinAt(t, sourceDB, sourceAgg, targetDB, targetAgg, 8, 16, [][2]uint64{{0, 16}, {16, 24}})
 	freshRoot := convertPBinAt(t, freshDB, freshAgg, 16)
 	require.Equal(t, freshRoot, resumeRoot)
 	got, want := pbinCommitmentRows(t, targetAgg), pbinCommitmentRows(t, freshAgg)

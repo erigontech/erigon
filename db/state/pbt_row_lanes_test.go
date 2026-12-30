@@ -29,6 +29,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func checkPBinSkipSpill(tempDirs []string, skipSpill *atomic.Bool) error {
+	for _, tempDir := range tempDirs {
+		paths, err := filepath.Glob(filepath.Join(tempDir, "*"))
+		if err != nil {
+			return err
+		}
+		for _, path := range paths {
+			if !strings.Contains(filepath.Base(path), "-lane-") {
+				skipSpill.Store(true)
+			}
+		}
+	}
+	return nil
+}
+
 func TestPBinRangeWriterRowsUseLanesAndCleanTemp(t *testing.T) {
 	selectPBinRangeWriterPipeline(t)
 	run := openPBinRangeWriterRun(t, 7, 0, 23)
@@ -43,17 +58,7 @@ func TestPBinRangeWriterRowsUseLanesAndCleanTemp(t *testing.T) {
 			lanes.Add(1)
 		case "skip":
 			skips.Add(1)
-			for _, tempDir := range tempDirs {
-				paths, err := filepath.Glob(filepath.Join(tempDir, "*"))
-				if err != nil {
-					return err
-				}
-				for _, path := range paths {
-					if !strings.Contains(filepath.Base(path), "-lane-") {
-						skipSpill.Store(true)
-					}
-				}
-			}
+			return checkPBinSkipSpill(tempDirs, &skipSpill)
 		}
 		return nil
 	})
@@ -74,17 +79,7 @@ func TestPBinRangeWriterRowsCleanTempAfterFailure(t *testing.T) {
 	var skipSpill atomic.Bool
 	run.writer.SetPipelineHookForTest(func(stage string, _ int) error {
 		if stage == "skip" {
-			for _, tempDir := range tempDirs {
-				paths, err := filepath.Glob(filepath.Join(tempDir, "*"))
-				if err != nil {
-					return err
-				}
-				for _, path := range paths {
-					if !strings.Contains(filepath.Base(path), "-lane-") {
-						skipSpill.Store(true)
-					}
-				}
-			}
+			return checkPBinSkipSpill(tempDirs, &skipSpill)
 		}
 		if stage == "range-kvi" {
 			return want

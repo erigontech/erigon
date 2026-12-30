@@ -18,7 +18,10 @@ package pbt
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"testing"
 
@@ -26,7 +29,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/witness"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
@@ -41,27 +43,14 @@ type pbinOracleNode struct {
 func TestPBinWitnessResolverRowsMatchModel(t *testing.T) {
 	pbinUseBlake3(t)
 	entries := append(pbinResolverEntries(), randomEntries(0x8297, 96)...)
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ops := make([]Op, len(entries))
-	for i, entry := range entries {
-		copyValue := [eip8297.ValueLength]byte{}
-		copy(copyValue[:], entry.Value)
-		ops[i] = Op{Key: entry.Key, Value: copyValue}
-	}
-	ctx := newTrieTestContext()
-	engineRoot, err := NewTrie(ctx).Process(ops)
-	require.NoError(t, err)
+	ctx, engineRoot := pbinResolverRows(t, entries)
 	wantNodes, wantRoot := pbinOracleNodes(t, entries)
 	require.Equal(t, wantRoot, engineRoot)
 	resolver := NewPBinWitnessResolver(ctx, wantRoot)
 	resolvedRoot, err := resolver.RootHash()
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, resolvedRoot)
-	for _, want := range wantNodes {
-		got, err := resolver.Resolve(want.path)
-		require.NoErrorf(t, err, "path %x", want.path)
-		require.Equal(t, want.blob, got, "blob comparison at %x", want.path)
-	}
+	pbinAssertResolverNodes(t, resolver, "mixed", wantNodes)
 	for _, path := range pbinResolverAbsentPaths() {
 		got, err := resolver.Resolve(path)
 		require.NoError(t, err)
@@ -75,17 +64,7 @@ func TestPBinWitnessResolverAwkwardShapes(t *testing.T) {
 		{Key: eip8297.TreeKeyAccount([]byte{1}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKeyAccount([]byte{2}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(2)},
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	_, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
-	wantNodes, wantRoot := pbinOracleNodes(t, entries)
-	resolver := NewPBinWitnessResolver(ctx, wantRoot)
-	for _, want := range wantNodes {
-		got, err := resolver.Resolve(want.path)
-		require.NoErrorf(t, err, "path %x", want.path)
-		require.Equal(t, want.blob, got, "shape blob comparison at %x", want.path)
-	}
+	pbinAssertResolverShape(t, "awkward", entries)
 }
 
 func TestPBinWitnessResolverOverflowStorage(t *testing.T) {
@@ -95,10 +74,7 @@ func TestPBinWitnessResolverOverflowStorage(t *testing.T) {
 	for slot := uint64(256); slot <= 272; slot++ {
 		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, root := pbinResolverRows(t, entries)
 	wantNodes, _ := pbinOracleNodes(t, entries)
 	resolver := NewPBinWitnessResolver(ctx, root)
 	got, err := resolver.Resolve(nil)
@@ -116,10 +92,7 @@ func TestPBinWitnessResolverRejectsPathBelowGroup(t *testing.T) {
 		{Key: eip8297.TreeKey(eip8297.AccountZone, first[:], 128), Value: testTrieValueBytes(2)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, second[:], 0), Value: testTrieValueBytes(3)},
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, root := pbinResolverRows(t, entries)
 	wantNodes, _ := pbinOracleNodes(t, entries)
 	resolver := NewPBinWitnessResolver(ctx, root)
 	for _, node := range wantNodes {
@@ -149,12 +122,9 @@ func TestPBinWitnessResolverAnchorsGlobalRoot(t *testing.T) {
 	for _, slot := range []uint64{64, 65, 256, 272} {
 		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, root := pbinResolverRows(t, entries)
 	ctx.records[string(GlobalRootKey())][4] ^= 0xff
-	_, err = NewPBinWitnessResolver(ctx, root).Resolve(nil)
+	_, err := NewPBinWitnessResolver(ctx, root).Resolve(nil)
 	require.ErrorContains(t, err, "global root")
 }
 
@@ -165,10 +135,7 @@ func TestPBinWitnessResolverRejectsMissingBucketDescriptor(t *testing.T) {
 		{Key: eip8297.TreeKeyStorage(address[:], pbinResolverSlot(256)), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKeyStorage(address[:], pbinResolverSlot(272)), Value: pbinResolverValue(1, 2)},
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, root := pbinResolverRows(t, entries)
 	bucketKey, err := BucketRootKey(address[:])
 	require.NoError(t, err)
 	delete(ctx.records, string(bucketKey))
@@ -183,26 +150,11 @@ func TestPBinWitnessResolverGroupRootReadBound(t *testing.T) {
 	for sub := range 256 {
 		value := testTrieValueBytes(byte(sub))
 		if sub == eip8297.DelegationLeafKey {
-			delegation := append([]byte{}, eip8297.DelegationMarker[:]...)
-			delegation = append(delegation, make([]byte, eip8297.DelegationCodeLength-len(delegation))...)
-			encoded := eip8297.EncodeDelegation(delegation)
-			value = encoded[:]
+			value = pbinDelegationValue()
 		}
 		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem, byte(sub)), Value: value})
 	}
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
-	resolver := NewPBinWitnessResolver(ctx, root)
-	reads := 0
-	read := resolver.read
-	resolver.read = func(key []byte) ([]byte, error) {
-		reads++
-		return read(key)
-	}
-	_, err = resolver.Resolve(nil)
-	require.NoError(t, err)
-	require.LessOrEqual(t, reads, 18, "group root resolution reads too many rows")
+	requireResolverReadBound(t, entries, 18)
 }
 
 func TestPBinWitnessResolverBucketGroupRootReadBound(t *testing.T) {
@@ -212,56 +164,42 @@ func TestPBinWitnessResolverBucketGroupRootReadBound(t *testing.T) {
 	for slot := uint64(256); slot < 512; slot++ {
 		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
+	requireResolverReadBound(t, entries, 19)
+}
+
+func requireResolverReadBound(t *testing.T, entries []eip8297.Entry, limit int) {
+	t.Helper()
+	ctx, root := pbinResolverRows(t, entries)
+	ctx.reads = nil
+	_, err := NewPBinWitnessResolver(ctx, root).Resolve(nil)
 	require.NoError(t, err)
-	resolver := NewPBinWitnessResolver(ctx, root)
-	reads := 0
-	read := resolver.read
-	resolver.read = func(key []byte) ([]byte, error) {
-		reads++
-		return read(key)
-	}
-	_, err = resolver.Resolve(nil)
-	require.NoError(t, err)
-	require.LessOrEqual(t, reads, 19, "bucket group root resolution reads too many rows")
+	require.LessOrEqual(t, len(ctx.reads), limit, "group root resolution reads too many rows")
 }
 
 func TestPBinWitnessResolverSystematicShapes(t *testing.T) {
 	pbinUseBlake3(t)
 	for poolIndex, pool := range pbinResolverShapePools() {
-		pbinForEachSubset(pool, 4, func(entries []eip8297.Entry) {
+		pbinForEachSubset(pool, 1, 4, func(entries []eip8297.Entry) {
 			pbinAssertResolverShape(t, fmt.Sprintf("pool-%d", poolIndex), entries)
 		})
 	}
 	sample := pbinResolverShapeSample()
-	for size := 5; size <= len(sample); size++ {
-		size := size
-		pbinForEachSubset(sample, size, func(entries []eip8297.Entry) {
-			if len(entries) == size {
-				pbinAssertResolverShape(t, fmt.Sprintf("sample-%d", size), entries)
-			}
-		})
-	}
+	pbinForEachSubset(sample, 5, len(sample), func(entries []eip8297.Entry) {
+		pbinAssertResolverShape(t, fmt.Sprintf("sample-%d", len(entries)), entries)
+	})
 }
 
 func TestPBinWitnessResolverOverflowShapes(t *testing.T) {
 	pbinUseBlake3(t)
-	all := make([]eip8297.Entry, 0)
+	unique := make(map[string]eip8297.Entry)
 	for _, count := range []int{1, 2, 16, 17, 64, 256} {
 		entries := pbinOverflowShapeEntries(count)
 		pbinAssertResolverShape(t, fmt.Sprintf("overflow-%d", count), entries)
-		all = append(all, entries...)
+		for _, entry := range entries {
+			unique[string(entry.Key)] = entry
+		}
 	}
-	unique := make(map[string]eip8297.Entry, len(all))
-	for _, entry := range all {
-		unique[string(entry.Key)] = entry
-	}
-	mixed := make([]eip8297.Entry, 0, len(unique))
-	for _, entry := range unique {
-		mixed = append(mixed, entry)
-	}
-	pbinAssertResolverShape(t, "overflow-mixed", mixed)
+	pbinAssertResolverShape(t, "overflow-mixed", slices.Collect(maps.Values(unique)))
 }
 
 func TestPBinWitnessResolverCorruption(t *testing.T) {
@@ -273,15 +211,10 @@ func TestPBinWitnessResolverCorruption(t *testing.T) {
 	}
 	for treeIndex, entries := range trees {
 		entries := append([]eip8297.Entry(nil), entries...)
-		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-		ctx := newTrieTestContext()
-		_, err := NewTrie(ctx).Process(entriesToOps(entries))
-		require.NoError(t, err)
+		ctx, _ := pbinResolverRows(t, entries)
 		wantNodes, wantRoot := pbinOracleNodes(t, entries)
-		original := cloneRecords(ctx.records)
-		for recordKey, raw := range original {
+		for recordKey, raw := range ctx.records {
 			for offset := range raw {
-				ctx.records = cloneRecords(original)
 				corrupted := bytes.Clone(raw)
 				corrupted[offset] ^= 0xff
 				ctx.records[recordKey] = corrupted
@@ -298,6 +231,7 @@ func TestPBinWitnessResolverCorruption(t *testing.T) {
 					}
 				}
 			}
+			ctx.records[recordKey] = raw
 		}
 	}
 }
@@ -312,9 +246,7 @@ func TestPBinWitnessResolverRejectsCorruptAuthenticatedEmptyChild(t *testing.T) 
 			entries = append(entries, eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem[:], sub), Value: testTrieValueBytes(1)})
 		}
 	}
-	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, root := pbinResolverRows(t, entries)
 	wantNodes, _ := pbinOracleNodes(t, entries)
 	firstPath, err := keyPath(entries[0].Key)
 	require.NoError(t, err)
@@ -347,63 +279,40 @@ func TestPBinWitnessResolverBucketReadBound(t *testing.T) {
 		{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(256)), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(272)), Value: pbinResolverValue(1, 2)},
 	}
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	ctx := newTrieTestContext()
-	_, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoError(t, err)
+	ctx, _ := pbinResolverRows(t, entries)
 	wantNodes, _ := pbinOracleNodes(t, entries)
 	bucketPath := wantNodes[0].path
 	root, err := NewTrie(ctx).RootHash()
 	require.NoError(t, err)
 	resolver := NewPBinWitnessResolver(ctx, root)
-	reads := 0
-	readKeys := make([][]byte, 0)
-	read := resolver.read
-	resolver.read = func(key []byte) ([]byte, error) {
-		reads++
-		readKeys = append(readKeys, bytes.Clone(key))
-		return read(key)
-	}
+	ctx.reads = nil
 	got, err := resolver.Resolve(bucketPath)
 	require.NoError(t, err)
 	require.NotEmpty(t, got)
-	require.LessOrEqual(t, reads, 264/4+2, "bucket resolution reads unrelated rows")
+	require.LessOrEqual(t, len(ctx.reads), 264/4+2, "bucket resolution reads unrelated rows")
 	bucketKey, err := BucketRootKey(address)
 	require.NoError(t, err)
-	require.Contains(t, readKeys, bucketKey)
+	require.Contains(t, ctx.reads, bucketKey)
 }
 
 func TestPBinWitnessResolverUsesParentRows(t *testing.T) {
 	pbinUseBlake3(t)
-	entries := pbinResolverEntries()[:8]
-	parent := newTrieTestContext()
-	_, err := NewTrie(parent).Process(entriesToOps(entries))
-	require.NoError(t, err)
-	latest := newTrieTestContext()
-	latest.records = cloneRecords(parent.records)
-	rewrite := entries[0]
-	rewrite.Value = testTrieValueBytes(0x88)
-	_, err = NewTrie(latest).Process(entriesToOps([]eip8297.Entry{rewrite}))
-	require.NoError(t, err)
-	history := &pbinResolverHistoryContext{latest: latest, parent: parent.records}
-	wantNodes, wantRoot := pbinOracleNodes(t, entries)
+	history, wantRoot, rootBlob := pbinParentHistory(t)
 	resolver := NewPBinWitnessResolver(history, wantRoot)
 	gotRoot, err := resolver.RootHash()
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, gotRoot)
 	got, err := resolver.Resolve(nil)
 	require.NoError(t, err)
-	require.Equal(t, wantNodes[0].blob, got, "parent root blob")
-	require.NotEqual(t, latest.records[string(GlobalRootKey())], got)
+	require.Equal(t, rootBlob, got, "parent root blob")
+	require.NotEqual(t, history.records[string(GlobalRootKey())], got)
 }
 
 func TestPBinWitnessResolverRejectsBadRows(t *testing.T) {
 	pbinUseBlake3(t)
 	entries := pbinResolverEntries()[:8]
 	t.Run("missing row", func(t *testing.T) {
-		ctx := newTrieTestContext()
-		_, err := NewTrie(ctx).Process(entriesToOps(entries))
-		require.NoError(t, err)
+		ctx, _ := pbinResolverRows(t, entries)
 		wantNodes, wantRoot := pbinOracleNodes(t, entries)
 		var removed string
 		for key := range ctx.records {
@@ -415,16 +324,14 @@ func TestPBinWitnessResolverRejectsBadRows(t *testing.T) {
 		}
 		require.NotEmpty(t, removed)
 		resolver := NewPBinWitnessResolver(ctx, wantRoot)
-		_, err = resolver.Resolve(wantNodes[len(wantNodes)-1].path)
+		_, err := resolver.Resolve(wantNodes[len(wantNodes)-1].path)
 		require.ErrorContains(t, err, "row")
 	})
 	t.Run("corrupt row", func(t *testing.T) {
-		ctx := newTrieTestContext()
-		_, err := NewTrie(ctx).Process(entriesToOps(entries))
-		require.NoError(t, err)
+		ctx, _ := pbinResolverRows(t, entries)
 		_, wantRoot := pbinOracleNodes(t, entries)
 		ctx.records[string(GlobalRootKey())] = []byte{0xff}
-		_, err = NewPBinWitnessResolver(ctx, wantRoot).RootHash()
+		_, err := NewPBinWitnessResolver(ctx, wantRoot).RootHash()
 		require.Error(t, err)
 	})
 	t.Run("group depth", func(t *testing.T) {
@@ -444,44 +351,31 @@ func TestPBinWitnessResolverRejectsCorruptGroup(t *testing.T) {
 		{Key: eip8297.TreeKeyCodeChunk(codeHash, 1), Value: pbinResolverValue(1, 2)},
 	}
 	t.Run("root", func(t *testing.T) {
-		ctx := newTrieTestContext()
-		_, err := NewTrie(ctx).Process(entriesToOps(entries))
-		require.NoError(t, err)
+		ctx, _ := pbinResolverRows(t, entries)
 		pbinCorruptLeaf(t, ctx, entries[1].Key, 6)
 		root, rootErr := NewTrie(ctx).RootHash()
 		require.NoError(t, rootErr)
-		_, err = NewPBinWitnessResolver(ctx, root).Resolve(nil)
+		_, err := NewPBinWitnessResolver(ctx, root).Resolve(nil)
 		require.ErrorContains(t, err, "pointer")
 	})
 	t.Run("below branch", func(t *testing.T) {
 		all := append(pbinResolverEntries(), randomEntries(0x8297, 96)...)
-		sort.Slice(all, func(i, j int) bool { return bytes.Compare(all[i].Key, all[j].Key) < 0 })
-		ctx := newTrieTestContext()
-		_, err := NewTrie(ctx).Process(entriesToOps(all))
-		require.NoError(t, err)
+		ctx, _ := pbinResolverRows(t, all)
 		wantNodes, wantRoot := pbinOracleNodes(t, all)
-		var target []byte
+		var target, corruptKey []byte
 		for _, node := range wantNodes {
 			decoded, decodeErr := witness.PBinDecodeBlob(node.blob)
 			require.NoError(t, decodeErr)
-			if decoded.Group != nil {
+			if group := decoded.Group; group != nil {
 				target = node.path
+				corruptKey = append(bytes.Clone(group.Stem), group.Subs[0])
 				break
 			}
 		}
 		require.NotEmpty(t, target)
-		_, err = NewPBinWitnessResolver(ctx, wantRoot).Resolve(target)
-		require.NoError(t, err)
-		var corruptKey []byte
-		for _, node := range wantNodes {
-			decoded, decodeErr := witness.PBinDecodeBlob(node.blob)
-			require.NoError(t, decodeErr)
-			if decoded.Group != nil && bytes.Equal(node.path, target) {
-				corruptKey = append(append([]byte{}, decoded.Group.Stem...), decoded.Group.Subs[0])
-				break
-			}
-		}
 		require.NotEmpty(t, corruptKey)
+		_, err := NewPBinWitnessResolver(ctx, wantRoot).Resolve(target)
+		require.NoError(t, err)
 		pbinCorruptLeaf(t, ctx, corruptKey, 6)
 		_, err = NewPBinWitnessResolver(ctx, wantRoot).Resolve(target)
 		require.Error(t, err)
@@ -493,35 +387,21 @@ func TestPBinWitnessResolverRootReadBound(t *testing.T) {
 	for _, count := range []int{10000, 100000} {
 		t.Run(fmt.Sprintf("%d", count), func(t *testing.T) {
 			entries := pbinLargeEntries(int64(0x8297+count), count)
-			sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-			ctx := newTrieTestContext()
-			root, err := NewTrie(ctx).Process(entriesToOps(entries))
-			require.NoError(t, err)
+			ctx, root := pbinResolverRows(t, entries)
 			resolver := NewPBinWitnessResolver(ctx, root)
-			reads := 0
-			read := resolver.read
-			resolver.read = func(key []byte) ([]byte, error) {
-				reads++
-				return read(key)
-			}
-			_, err = resolver.RootHash()
+			ctx.reads = nil
+			_, err := resolver.RootHash()
 			require.NoError(t, err)
-			require.LessOrEqual(t, reads, 2, "root resolution reads the whole tree")
-			rootResolver := NewPBinWitnessResolver(ctx, root)
-			rootReads := 0
-			rootRead := rootResolver.read
-			rootResolver.read = func(key []byte) ([]byte, error) {
-				rootReads++
-				return rootRead(key)
-			}
-			_, err = rootResolver.Resolve(nil)
+			require.LessOrEqual(t, len(ctx.reads), 2, "root resolution reads the whole tree")
+			ctx.reads = nil
+			_, err = NewPBinWitnessResolver(ctx, root).Resolve(nil)
 			require.NoError(t, err)
-			require.LessOrEqual(t, rootReads, 2, "root resolution reads the whole tree")
+			require.LessOrEqual(t, len(ctx.reads), 2, "root resolution reads the whole tree")
 			path := pbinLargeNodePath(t, ctx)
-			reads = 0
+			ctx.reads = nil
 			_, err = resolver.Resolve(witness.PBinPath(&path))
 			require.NoError(t, err)
-			require.LessOrEqual(t, reads, int(path.BitLen/4)+17, "single-node resolution reads unrelated rows")
+			require.LessOrEqual(t, len(ctx.reads), int(path.BitLen/4)+17, "single-node resolution reads unrelated rows")
 		})
 	}
 }
@@ -554,10 +434,7 @@ func pbinLargeEntries(seed int64, count int) []eip8297.Entry {
 			case eip8297.BasicDataLeafKey:
 				entries[i].Value = testTrieValueBytes(seed)
 			case eip8297.DelegationLeafKey:
-				delegation := append([]byte{}, eip8297.DelegationMarker[:]...)
-				delegation = append(delegation, make([]byte, eip8297.DelegationCodeLength-len(delegation))...)
-				encoded := eip8297.EncodeDelegation(delegation)
-				entries[i].Value = encoded[:]
+				entries[i].Value = pbinDelegationValue()
 			default:
 				entries[i].Value = pbinResolverValue(seed, seed)
 			}
@@ -592,6 +469,13 @@ func pbinUseBlake3(t *testing.T) {
 	require.NoError(t, eip8297.SetHashSuite(eip8297.HashBlake3))
 }
 
+func pbinDelegationValue() []byte {
+	delegation := make([]byte, eip8297.DelegationCodeLength)
+	copy(delegation, eip8297.DelegationMarker[:])
+	encoded := eip8297.EncodeDelegation(delegation)
+	return encoded[:]
+}
+
 func pbinResolverEntries() []eip8297.Entry {
 	entries := make([]eip8297.Entry, 0, 500)
 	for group, count := range []int{1, 2, 17, 64, 128, 256} {
@@ -601,10 +485,7 @@ func pbinResolverEntries() []eip8297.Entry {
 			if sub == eip8297.BasicDataLeafKey {
 				value = testTrieValueBytes(byte(group + 1))
 			} else if sub == eip8297.DelegationLeafKey {
-				delegation := append([]byte{}, eip8297.DelegationMarker[:]...)
-				delegation = append(delegation, make([]byte, eip8297.DelegationCodeLength-len(delegation))...)
-				encoded := eip8297.EncodeDelegation(delegation)
-				value = encoded[:]
+				value = pbinDelegationValue()
 			}
 			entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyAccount(address, byte(sub)), Value: value})
 		}
@@ -691,7 +572,7 @@ func pbinOverflowShapeEntries(count int) []eip8297.Entry {
 	return entries
 }
 
-func pbinForEachSubset(entries []eip8297.Entry, maxSize int, visit func([]eip8297.Entry)) {
+func pbinForEachSubset(entries []eip8297.Entry, minSize, maxSize int, visit func([]eip8297.Entry)) {
 	var subset []eip8297.Entry
 	var walk func(int, int)
 	walk = func(start, size int) {
@@ -705,29 +586,40 @@ func pbinForEachSubset(entries []eip8297.Entry, maxSize int, visit func([]eip829
 			subset = subset[:len(subset)-1]
 		}
 	}
-	for size := 1; size <= maxSize && size <= len(entries); size++ {
+	for size := minSize; size <= maxSize && size <= len(entries); size++ {
 		walk(0, size)
 	}
 }
 
-func pbinAssertResolverShape(t *testing.T, name string, entries []eip8297.Entry) {
+func pbinResolverRows(t *testing.T, entries []eip8297.Entry) (*trieTestContext, common.Hash) {
 	t.Helper()
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	ctx := newTrieTestContext()
-	engineRoot, err := NewTrie(ctx).Process(entriesToOps(entries))
-	require.NoErrorf(t, err, "shape %s", name)
+	root, err := NewTrie(ctx).Process(entriesToOps(entries))
+	require.NoError(t, err)
+	return ctx, root
+}
+
+func pbinAssertResolverShape(t *testing.T, name string, entries []eip8297.Entry) {
+	t.Helper()
+	ctx, engineRoot := pbinResolverRows(t, entries)
 	wantNodes, wantRoot := pbinOracleNodes(t, entries)
 	require.Equalf(t, wantRoot, engineRoot, "shape %s root", name)
 	resolver := NewPBinWitnessResolver(ctx, wantRoot)
-	for _, want := range wantNodes {
-		got, err := resolver.Resolve(want.path)
-		require.NoErrorf(t, err, "shape %s path %x", name, want.path)
-		require.Equalf(t, want.blob, got, "shape %s blob comparison at %x", name, want.path)
-	}
+	pbinAssertResolverNodes(t, resolver, name, wantNodes)
 	for _, path := range pbinShapeAbsentPaths(wantNodes) {
 		got, err := resolver.Resolve(path)
 		require.NoErrorf(t, err, "shape %s absent path %x", name, path)
 		require.Nilf(t, got, "shape %s absent path %x returned a neighbour", name, path)
+	}
+}
+
+func pbinAssertResolverNodes(t *testing.T, resolver *PBinWitnessResolver, name string, wantNodes []pbinOracleNode) {
+	t.Helper()
+	for _, want := range wantNodes {
+		got, err := resolver.Resolve(want.path)
+		require.NoErrorf(t, err, "shape %s path %x", name, want.path)
+		require.Equalf(t, want.blob, got, "shape %s blob comparison at %x", name, want.path)
 	}
 }
 
@@ -775,36 +667,32 @@ func pbinShapeAbsentPaths(nodes []pbinOracleNode) [][]byte {
 func entriesToOps(entries []eip8297.Entry) []Op {
 	ops := make([]Op, len(entries))
 	for i, entry := range entries {
-		var value [eip8297.ValueLength]byte
-		copy(value[:], entry.Value)
-		ops[i] = Op{Key: entry.Key, Value: value}
+		ops[i] = Op{Key: entry.Key, Value: valueArray(entry.Value)}
 	}
 	return ops
 }
 
 type pbinResolverHistoryContext struct {
-	latest *trieTestContext
+	*trieTestContext
 	parent map[string][]byte
 }
 
-func (c *pbinResolverHistoryContext) Branch(key []byte) ([]byte, kv.Step, error) {
-	return c.latest.Branch(key)
-}
-
 func (c *pbinResolverHistoryContext) ParentBranch(key []byte) ([]byte, kv.Step, error) {
-	return append([]byte(nil), c.parent[string(key)]...), 0, nil
+	return bytes.Clone(c.parent[string(key)]), 0, nil
 }
 
-func (c *pbinResolverHistoryContext) PutBranch(key, data, prev []byte) error {
-	return c.latest.PutBranch(key, data, prev)
-}
-
-func (*pbinResolverHistoryContext) Account([]byte) (*commitment.Update, error) {
-	return nil, fmt.Errorf("unexpected account read")
-}
-
-func (*pbinResolverHistoryContext) Storage([]byte) (*commitment.Update, error) {
-	return nil, fmt.Errorf("unexpected storage read")
+func pbinParentHistory(t *testing.T) (*pbinResolverHistoryContext, common.Hash, []byte) {
+	t.Helper()
+	entries := pbinResolverEntries()[:8]
+	parent, _ := pbinResolverRows(t, entries)
+	parentRoot, err := NewTrie(parent).RootHash()
+	require.NoError(t, err)
+	latest := newTrieTestContext()
+	latest.records = cloneRecords(parent.records)
+	requireProcess(t, latest, []Op{{Key: entries[0].Key, Value: testTrieValue(0x88)}})
+	wantNodes, wantRoot := pbinOracleNodes(t, entries)
+	require.Equal(t, wantRoot, parentRoot)
+	return &pbinResolverHistoryContext{latest, parent.records}, parentRoot, wantNodes[0].blob
 }
 
 func pbinResolverValue(prefix, suffix byte) []byte {
@@ -816,9 +704,7 @@ func pbinResolverValue(prefix, suffix byte) []byte {
 
 func pbinResolverSlot(value uint64) []byte {
 	slot := make([]byte, 32)
-	for index := range 8 {
-		slot[len(slot)-1-index] = byte(value >> (8 * index))
-	}
+	binary.BigEndian.PutUint64(slot[24:], value)
 	return slot
 }
 
@@ -834,22 +720,13 @@ func pbinResolverAbsentPaths() [][]byte {
 
 func pbinOracleNodes(t *testing.T, entries []eip8297.Entry) ([]pbinOracleNode, common.Hash) {
 	t.Helper()
-	var walk eip8297.Bitpath
-	byPath := make(map[string]pbinOracleNode)
-	root := pbinOracleBuild(t, entries, walk, byPath)
-	paths := make([]string, 0, len(byPath))
-	for path := range byPath {
-		paths = append(paths, path)
-	}
-	sort.Strings(paths)
-	result := make([]pbinOracleNode, 0, len(paths))
-	for _, path := range paths {
-		result = append(result, byPath[path])
-	}
+	var result []pbinOracleNode
+	root := pbinOracleBuild(t, entries, eip8297.Bitpath{}, &result)
+	sort.Slice(result, func(i, j int) bool { return bytes.Compare(result[i].path, result[j].path) < 0 })
 	return result, root.hash
 }
 
-func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath, nodes map[string]pbinOracleNode) pbinOracleNode {
+func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath, nodes *[]pbinOracleNode) pbinOracleNode {
 	t.Helper()
 	if len(entries) == 0 {
 		t.Fatal("empty oracle subtree")
@@ -872,11 +749,6 @@ func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath
 		for i, entry := range entries {
 			group.Subs[i] = entry.Key[len(entry.Key)-1]
 			group.Values[i] = bytes.Clone(entry.Value)
-		}
-		if len(entries) == 1 {
-			blob, err := witness.PBinEncodeLeaf(entries[0].Key, entries[0].Value)
-			require.NoError(t, err)
-			return pbinOracleStore(walk, blob, nodes)
 		}
 		blob, err := witness.PBinEncodeGroup(group)
 		require.NoError(t, err)
@@ -912,12 +784,12 @@ func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath
 	return pbinOracleStore(walk, blob, nodes)
 }
 
-func pbinOracleStore(walk eip8297.Bitpath, blob []byte, nodes map[string]pbinOracleNode) pbinOracleNode {
+func pbinOracleStore(walk eip8297.Bitpath, blob []byte, nodes *[]pbinOracleNode) pbinOracleNode {
 	hash, err := witness.PBinHashBlob(blob)
 	if err != nil {
 		panic(err)
 	}
 	node := pbinOracleNode{path: witness.PBinPath(&walk), blob: blob, hash: hash}
-	nodes[string(node.path)] = node
+	*nodes = append(*nodes, node)
 	return node
 }

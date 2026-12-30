@@ -23,7 +23,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -376,13 +375,7 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	require.NoError(t, err)
 	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
 	buildPBTAcceptanceFilesAt(t, source, 6)
-	sourceDB := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(source.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(source.Genesis),
-		execmoduletester.WithKey(source.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-	)
+	sourceDB := reopenPBTChain(t, source, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	output := exportPBTAcceptance(t, sourceDB.DB, source)
@@ -397,17 +390,9 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	require.Less(t, convertedTx, uint64(7), "convert-pbt must use the file frontier below the export checkpoint")
 	statecfg.BinCommitmentHash = ""
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashKeccak))
-	target, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, target.Tester.InsertChain(target.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), target.Tester.DB))
-	require.NoError(t, target.Tester.ReExecuteTo(t.Context(), 2))
+	target := replayPBTHexChain(t, 2)
 	buildPBTAcceptanceFilesAt(t, target, 6)
-	convertedTarget, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, convertedTarget.Tester.InsertChain(convertedTarget.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), convertedTarget.Tester.DB))
-	require.NoError(t, convertedTarget.Tester.ReExecuteTo(t.Context(), 2))
+	convertedTarget := replayPBTHexChain(t, 2)
 	copyPBTStateSalt(t, source, convertedTarget)
 	buildPBTAcceptanceFilesAt(t, convertedTarget, 6)
 	resetPBTAcceptanceExecution(t, convertedTarget)
@@ -429,45 +414,31 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	before := snapshotTree(t, target.Tester.Dirs.DataDir)
 	target.Tester.Close()
-	swapHook := func(step string) error {
-		if step == "staging-built" {
-			return errors.New("test staging failure")
+	fixture := pbtImportFixture{dataDir: target.Tester.Dirs.DataDir, snapshot: filepath.Join(output, "pbt-snapshot.bin")}
+	failImport := func(at, message string) {
+		t.Helper()
+		hook := func(step string) error {
+			if step == at {
+				return errors.New(message)
+			}
+			return nil
 		}
-		return nil
+		require.ErrorContains(t, importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook), message)
 	}
-	require.ErrorContains(t, importPBTWithHook(t.Context(), target.Tester.Dirs.DataDir, filepath.Join(output, "pbt-snapshot.bin"), "", log.New(), swapHook), "test staging failure")
-	require.Equal(t, before, snapshotTree(t, target.Tester.Dirs.DataDir), "staging failure must not change the target")
-	swapHook = func(step string) error {
-		if step == "files-moved" {
-			return errors.New("test move failure")
-		}
-		return nil
-	}
-	settingsBeforeMoveFailure := snapshotTree(t, target.Tester.Dirs.DataDir)
-	require.ErrorContains(t, importPBTWithHook(t.Context(), target.Tester.Dirs.DataDir, filepath.Join(output, "pbt-snapshot.bin"), "", log.New(), swapHook), "test move failure")
-	require.Equal(t, settingsBeforeMoveFailure, snapshotTree(t, target.Tester.Dirs.DataDir), "move failure must not change the target")
-	swapHook = func(step string) error {
-		if step == "before-settings" {
-			return errors.New("test settings failure")
-		}
-		return nil
-	}
-	settingsBeforeWriteFailure := snapshotTree(t, target.Tester.Dirs.Snap)
-	rowsBeforeWriteFailure := countPBTImportRows(t, target.Tester.Dirs.Chaindata, kv.TblCommitmentBinVals)
-	require.ErrorContains(t, importPBTWithHook(t.Context(), target.Tester.Dirs.DataDir, filepath.Join(output, "pbt-snapshot.bin"), "", log.New(), swapHook), "test settings failure")
-	require.True(t, reflect.DeepEqual(settingsBeforeWriteFailure, snapshotTree(t, target.Tester.Dirs.Snap)), "settings failure must not change snapshot files")
-	require.Equal(t, rowsBeforeWriteFailure, countPBTImportRows(t, target.Tester.Dirs.Chaindata, kv.TblCommitmentBinVals), "settings failure must remove the checkpoint row")
-	swapHook = func(step string) error {
-		if step == "files-moved" {
-			panic("test interrupted after move")
-		}
-		return nil
-	}
-	require.Panics(t, func() {
-		_ = importPBTWithHook(t.Context(), target.Tester.Dirs.DataDir, filepath.Join(output, "pbt-snapshot.bin"), "", log.New(), swapHook)
-	})
+	failImport("staging-built", "test staging failure")
+	require.Equal(t, before, snapshotTree(t, fixture.dataDir), "staging failure must not change the target")
+	beforeMove := snapshotTree(t, fixture.dataDir)
+	failImport("files-moved", "test move failure")
+	require.Equal(t, beforeMove, snapshotTree(t, fixture.dataDir), "move failure must not change the target")
+	dirs := target.Tester.Dirs
+	beforeWrite := snapshotTree(t, dirs.Snap)
+	rows := countPBTImportRows(t, dirs.Chaindata, kv.TblCommitmentBinVals)
+	failImport("before-settings", "test settings failure")
+	require.Equal(t, beforeWrite, snapshotTree(t, dirs.Snap), "settings failure must not change snapshot files")
+	require.Equal(t, rows, countPBTImportRows(t, dirs.Chaindata, kv.TblCommitmentBinVals), "settings failure must remove the checkpoint row")
+	interruptPBTImport(t, fixture, "files-moved")
 	require.FileExists(t, dbstate.PBTImportMarkerPath(datadir.Open(target.Tester.Dirs.DataDir)))
-	require.NoError(t, importPBT(t.Context(), target.Tester.Dirs.DataDir, filepath.Join(output, "pbt-snapshot.bin"), "", log.New()))
+	require.NoError(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()))
 	after := snapshotTree(t, target.Tester.Dirs.DataDir)
 	require.NotEqual(t, before, after)
 	for path, value := range before {
@@ -488,17 +459,8 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	require.Equal(t, readPBTFilesRoot(t, converted), readPBTFilesRoot(t, target.Tester.Dirs.DataDir), "import rows must equal convert-pbt rows")
 
 	selectPBTCommandSuite(t)
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
-	reopened := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(target.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(target.Genesis),
-		execmoduletester.WithKey(target.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	dual := newPBTTestChain(t, false, true)
+	reopened := reopenPBTChain(t, target, 1, true)
 	importedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	importedAtExport := readPBTShadowRoot(t, importedRaw, target.Chain.Blocks[1].Hash(), 2)
@@ -518,19 +480,18 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 	selectPBTHexCommandSuite(t)
 	txCounts := []int{1, 1, 1, 1, 1, 1, 2, 0, 1, 1, 1, 1, 1, 1}
-	source, err := execmoduletester.NewPBTAcceptanceChainWithTxCounts(t, false, false, 8, 4, txCounts)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), source.Tester.DB))
-	require.NoError(t, source.Tester.ReExecuteTo(t.Context(), 7))
+	newChain := func() *execmoduletester.PBTAcceptanceChain {
+		t.Helper()
+		source, err := execmoduletester.NewPBTAcceptanceChainWithTxCounts(t, false, false, 8, 4, txCounts)
+		require.NoError(t, err)
+		require.NoError(t, source.Tester.InsertChain(source.Chain))
+		require.NoError(t, rawdbreset.ResetExec(t.Context(), source.Tester.DB))
+		require.NoError(t, source.Tester.ReExecuteTo(t.Context(), 7))
+		return source
+	}
+	source := newChain()
 	buildPBTAcceptanceFilesAt(t, source, 23)
-	sourceDB := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(source.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(source.Genesis),
-		execmoduletester.WithKey(source.Key),
-		execmoduletester.WithStepSize(8),
-		execmoduletester.WithoutGenesisCommit(),
-	)
+	sourceDB := reopenPBTChain(t, source, 8, false)
 	require.NoError(t, sourceDB.ReExecuteTo(t.Context(), 9))
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
@@ -548,11 +509,7 @@ func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 	require.Equal(t, uint64(23), conversionTx)
 
 	selectPBTHexCommandSuite(t)
-	convertedTarget, err := execmoduletester.NewPBTAcceptanceChainWithTxCounts(t, false, false, 8, 4, txCounts)
-	require.NoError(t, err)
-	require.NoError(t, convertedTarget.Tester.InsertChain(convertedTarget.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), convertedTarget.Tester.DB))
-	require.NoError(t, convertedTarget.Tester.ReExecuteTo(t.Context(), 7))
+	convertedTarget := newChain()
 	copyPBTStateSalt(t, source, convertedTarget)
 	buildPBTAcceptanceFilesAt(t, convertedTarget, 23)
 	resetPBTAcceptanceExecution(t, convertedTarget)
@@ -562,31 +519,14 @@ func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 	attachedSettings, attachedErr := dbstate.ReadErigonDBSettings(convertedTarget.Tester.Dirs)
 	require.NoError(t, attachedErr)
 	require.Equal(t, dbstate.TrieVariantHexBin, attachedSettings.TrieVariantName())
-	convertedReopened := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(convertedTarget.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(convertedTarget.Genesis),
-		execmoduletester.WithKey(convertedTarget.Key),
-		execmoduletester.WithStepSize(8),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	convertedReopened := reopenPBTChain(t, convertedTarget, 8, true)
 	require.NoError(t, convertedReopened.ReExecuteTo(t.Context(), 14))
 	defer convertedReopened.Close()
 
 	selectPBTHexCommandSuite(t)
-	imported, err := execmoduletester.NewPBTAcceptanceChainWithTxCounts(t, false, false, 8, 4, txCounts)
-	require.NoError(t, err)
-	require.NoError(t, imported.Tester.InsertChain(imported.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), imported.Tester.DB))
-	require.NoError(t, imported.Tester.ReExecuteTo(t.Context(), 7))
+	imported := newChain()
 	buildPBTAcceptanceFilesAt(t, imported, 23)
-	importedAtX := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(imported.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(imported.Genesis),
-		execmoduletester.WithKey(imported.Key),
-		execmoduletester.WithStepSize(8),
-		execmoduletester.WithoutGenesisCommit(),
-	)
+	importedAtX := reopenPBTChain(t, imported, 8, false)
 	require.NoError(t, importedAtX.ReExecuteTo(t.Context(), 9))
 	importedAtX.Close()
 	imported.Tester.Close()
@@ -594,14 +534,7 @@ func TestImportPBTMatchesConvertAndAttachWithStepSizedFiles(t *testing.T) {
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	require.NoError(t, importPBT(t.Context(), imported.Tester.Dirs.DataDir, filepath.Join(exportDir, "pbt-snapshot.bin"), "", log.New()))
 	selectPBTCommandSuite(t)
-	importedReopened := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(imported.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(imported.Genesis),
-		execmoduletester.WithKey(imported.Key),
-		execmoduletester.WithStepSize(8),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	importedReopened := reopenPBTChain(t, imported, 8, true)
 	defer importedReopened.Close()
 	convertedRaw := convertedReopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	importedRaw := importedReopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
@@ -718,13 +651,7 @@ func TestImportPBTUsesFrozenBlockFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, chain.Tester.InsertChain(chain.Chain.Slice(0, 2)))
 	buildPBTAcceptanceFiles(t, chain)
-	sourceDB := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(chain.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(chain.Genesis),
-		execmoduletester.WithKey(chain.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-	)
+	sourceDB := reopenPBTChain(t, chain, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	output := exportPBTAcceptance(t, sourceDB.DB, chain)
@@ -733,9 +660,7 @@ func TestImportPBTUsesFrozenBlockFiles(t *testing.T) {
 	sourceDB.Close()
 	statecfg.BinCommitmentHash = ""
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashKeccak))
-	archive, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, archive.Tester.InsertChain(archive.Chain))
+	archive := newPBTTestChain(t, false, false)
 	require.NoError(t, freezeblocks.DumpBlocks(t.Context(), 0, 3, archive.Tester.ChainConfig, archive.Tester.Dirs.Tmp, archive.Tester.Dirs.Snap, archive.Tester.DB, 1, log.LvlInfo, log.New(), archive.Tester.BlockReader, config, nil))
 	archive.Tester.Close()
 	copyPBTBlockSnapshotFiles(t, archive.Tester.Dirs, chain.Tester.Dirs)
@@ -793,13 +718,7 @@ func newPBTImportFixture(t *testing.T) pbtImportFixture {
 	require.NoError(t, err)
 	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
 	buildPBTAcceptanceFiles(t, source)
-	sourceDB := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(source.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(source.Genesis),
-		execmoduletester.WithKey(source.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-	)
+	sourceDB := reopenPBTChain(t, source, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	output := exportPBTAcceptance(t, sourceDB.DB, source)
@@ -807,11 +726,7 @@ func newPBTImportFixture(t *testing.T) pbtImportFixture {
 	statecfg.BinCommitmentHash = ""
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashKeccak))
 
-	target, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, target.Tester.InsertChain(target.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), target.Tester.DB))
-	require.NoError(t, target.Tester.ReExecuteTo(t.Context(), 2))
+	target := replayPBTHexChain(t, 2)
 	buildPBTAcceptanceFilesAt(t, target, 7)
 	target.Tester.Close()
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3

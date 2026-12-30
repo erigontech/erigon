@@ -87,11 +87,7 @@ func TestPBTAttachSkipVerifyAcceptanceAtConversionPoint(t *testing.T) {
 func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	t.Helper()
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), node.Tester.DB))
-	require.NoError(t, node.Tester.ReExecuteTo(t.Context(), 2))
+	node := replayPBTHexChain(t, 2)
 	buildPBTAcceptanceFilesAt(t, node, 7)
 	resetPBTAcceptanceExecution(t, node)
 	node.Tester.Close()
@@ -115,9 +111,7 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	require.NoError(t, attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), pbtAttachHooks{skipVerify: skipVerify}))
 	require.Zero(t, readExecutionStageProgress(t, node.Tester.Dirs.Chaindata))
 	require.Equal(t, readPBTFilesRoot(t, published), readPBTFilesRoot(t, node.Tester.Dirs.DataDir))
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
+	dual := newPBTTestChain(t, false, true)
 	selectPBTCommandSuite(t)
 	reopened := reopenPBTDual(t, node)
 	attachedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
@@ -171,6 +165,22 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	merged.Close()
 }
 
+func newPBTTestChain(t *testing.T, binary, dual bool) *execmoduletester.PBTAcceptanceChain {
+	t.Helper()
+	node, err := execmoduletester.NewPBTAcceptanceChain(t, binary, dual)
+	require.NoError(t, err)
+	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	return node
+}
+
+func replayPBTHexChain(t *testing.T, block uint64) *execmoduletester.PBTAcceptanceChain {
+	t.Helper()
+	node := newPBTTestChain(t, false, false)
+	require.NoError(t, rawdbreset.ResetExec(t.Context(), node.Tester.DB))
+	require.NoError(t, node.Tester.ReExecuteTo(t.Context(), block))
+	return node
+}
+
 func reopenPBTDual(t *testing.T, node *execmoduletester.PBTAcceptanceChain) *execmoduletester.ExecModuleTester {
 	t.Helper()
 	return execmoduletester.New(
@@ -204,9 +214,7 @@ func TestPBTAttachPostForkBlockEndShadowRoot(t *testing.T) {
 	require.True(t, ok)
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
+	dual := newPBTTestChain(t, true, true)
 	attached := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
 	defer attached.Close()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
@@ -223,14 +231,10 @@ func TestPBTAttachSkipVerifyRefusesPostForkPoint(t *testing.T) {
 }
 
 func TestPBTAttachRejectsCorruptedPublishedBinaryRowsWithoutMutation(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	source, _ := newPBTConversionSource(t)
-	published := filepath.Join(t.TempDir(), "published")
-	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
+	source, published, _ := publishPBTTestSource(t)
 	require.NoError(t, corruptPBTDomain(t.Context(), datadir.Open(published), kv.CommitmentBinDomain))
 	setExecutionProgress(t, source.Chaindata, 1)
 	before := snapshotTree(t, source.DataDir)
@@ -242,9 +246,7 @@ func TestPBTAttachRejectsCorruptedPublishedBinaryRowsWithoutMutation(t *testing.
 func newPBTAttachFixture(t *testing.T, resetExecution bool) (*execmoduletester.PBTAcceptanceChain, string) {
 	t.Helper()
 	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, true, true)
 	buildPBTAcceptanceFilesAt(t, node, 7)
 	if resetExecution {
 		resetPBTAcceptanceExecution(t, node)
@@ -353,9 +355,7 @@ func TestPBTAttachRejectsStateBeyondCheckpointWithoutMutation(t *testing.T) {
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 	resetPBTAcceptanceExecution(t, node)
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
+	dual := newPBTTestChain(t, true, true)
 	reopened := reopenPBTDual(t, node)
 	defer reopened.Close()
 	require.NoError(t, reopened.ReExecuteTo(t.Context(), node.Chain.TopBlock.NumberU64()))
@@ -384,9 +384,7 @@ func TestPBTAttachRejectsNodeHexStateMismatchWithoutMutation(t *testing.T) {
 
 func TestValidatePBTAttachGenesisRejectsMissingHeader(t *testing.T) {
 	selectPBTCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, true, true)
 	published := datadir.New(t.TempDir())
 	config := snapcfg.KnownCfgOrDevnet(node.Tester.ChainConfig.ChainName)
 	require.NoError(t, os.Link(filepath.Join(node.Tester.Dirs.Snap, "salt-blocks.txt"), filepath.Join(published.Snap, "salt-blocks.txt")))
@@ -403,9 +401,7 @@ func TestValidatePBTAttachGenesisRejectsMissingHeader(t *testing.T) {
 
 func TestPBTAttachRejectsDifferentPublishedGenesis(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, false, false)
 	published := datadir.New(t.TempDir())
 	require.NoError(t, os.Link(filepath.Join(node.Tester.Dirs.Snap, "salt-blocks.txt"), filepath.Join(published.Snap, "salt-blocks.txt")))
 	config := snapcfg.KnownCfgOrDevnet(node.Tester.ChainConfig.ChainName)
@@ -455,11 +451,7 @@ func TestPBTAttachRejectsMissingPublishedGenesis(t *testing.T) {
 
 func TestPBTAttachAcceptanceAtMidBlockConversionPoint(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
-	require.NoError(t, rawdbreset.ResetExec(t.Context(), node.Tester.DB))
-	require.NoError(t, node.Tester.ReExecuteTo(t.Context(), 3))
+	node := replayPBTHexChain(t, 3)
 	buildPBTAcceptanceFilesAt(t, node, 9)
 	node.Tester.Close()
 
@@ -496,9 +488,7 @@ func TestPBTAttachAcceptanceAtMidBlockConversionPoint(t *testing.T) {
 	}
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
+	dual := newPBTTestChain(t, false, true)
 	selectPBTCommandSuite(t)
 	reopened := reopenPBTDual(t, node)
 	assertPBTAttachHistory(t, reopened, dual.Tester, conversionTx)
@@ -516,9 +506,7 @@ func TestPBTAttachAcceptanceAtMidBlockConversionPoint(t *testing.T) {
 
 func TestPBTReplayMatchesConvertedState(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	converted, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, converted.Tester.InsertChain(converted.Chain))
+	converted := newPBTTestChain(t, false, false)
 	buildPBTAcceptanceFiles(t, converted)
 	convertedOutput := filepath.Join(t.TempDir(), "converted")
 	selectPBTCommandSuite(t)
@@ -526,9 +514,7 @@ func TestPBTReplayMatchesConvertedState(t *testing.T) {
 
 	convertedDigest := exportConvertedPBTDigest(t, convertedOutput, converted.Tester.Dirs.Chaindata, converted)
 
-	replayed, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, replayed.Tester.InsertChain(replayed.Chain))
+	replayed := newPBTTestChain(t, false, true)
 	require.NoError(t, rawdbreset.ResetExec(t.Context(), replayed.Tester.DB))
 	require.NoError(t, replayed.Tester.ReExecuteTo(t.Context(), replayed.Chain.TopBlock.NumberU64()))
 	replayedExport := exportPBTAcceptance(t, replayed.Tester.DB, replayed)
@@ -537,9 +523,7 @@ func TestPBTReplayMatchesConvertedState(t *testing.T) {
 
 func TestPBTAttachedReplayMatchesConvertedState(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, false, false)
 	buildPBTAcceptanceFilesAt(t, node, 10)
 	resetPBTAcceptanceExecution(t, node)
 	node.Tester.Close()
@@ -569,9 +553,7 @@ func TestPBTAttachedReplayMatchesConvertedState(t *testing.T) {
 	reopened.Close()
 
 	selectPBTHexCommandSuite(t)
-	converted, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, converted.Tester.InsertChain(converted.Chain))
+	converted := newPBTTestChain(t, false, false)
 	buildPBTAcceptanceFiles(t, converted)
 	converted.Tester.Close()
 	selectPBTCommandSuite(t)
@@ -629,32 +611,14 @@ func copyPBTStateSalt(t *testing.T, node, source *execmoduletester.PBTAcceptance
 func buildPBTAcceptanceFiles(t *testing.T, fixture *execmoduletester.PBTAcceptanceChain) {
 	t.Helper()
 	fixture.Tester.Close()
-	rawDB := dbCfg(dbcfg.ChainDB, fixture.Tester.Dirs.Chaindata).MustOpen()
-	tx, err := rawDB.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	_, lastTxNum, err := rawdbv3.TxNums.Last(tx)
-	require.NoError(t, err)
-	tx.Rollback()
-	rawDB.Close()
-	buildPBTAcceptanceFilesAt(t, fixture, lastTxNum)
+	buildPBTAcceptanceFilesAt(t, fixture, pbtAcceptanceLastTxNumRaw(t, fixture.Tester.Dirs.Chaindata))
 }
 
 func resetPBTAcceptanceExecution(t *testing.T, fixture *execmoduletester.PBTAcceptanceChain) {
 	t.Helper()
 	settings, err := dbstate.ReadErigonDBSettings(fixture.Tester.Dirs)
 	require.NoError(t, err)
-	options := []execmoduletester.Option{
-		execmoduletester.WithExistingDataDir(fixture.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(fixture.Genesis),
-		execmoduletester.WithKey(fixture.Key),
-		execmoduletester.WithStepSize(settings.StepSize),
-		execmoduletester.WithoutGenesisCommit(),
-	}
-	if settings.TrieVariantName() == dbstate.TrieVariantHexBin {
-		options = append(options, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain))
-	}
-	tester := execmoduletester.New(t, options...)
+	tester := reopenPBTChain(t, fixture, settings.StepSize, settings.TrieVariantName() == dbstate.TrieVariantHexBin)
 	require.NoError(t, rawdbreset.ResetExec(t.Context(), tester.DB))
 	tester.Close()
 }
@@ -782,6 +746,21 @@ func readPBTFilesRoot(t *testing.T, output string) common.Hash {
 	return root
 }
 
+func enablePBTTestV3(t *testing.T) {
+	t.Helper()
+	commitmentflags.Restore(t)
+	statecfg.ExperimentalCommitmentV3 = true
+	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+}
+
+func publishPBTTestSource(t *testing.T) (pbtConversionSource, string, common.Hash) {
+	t.Helper()
+	source, root := newPBTConversionSource(t)
+	published := filepath.Join(t.TempDir(), "published")
+	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
+	return source, published, root
+}
+
 func selectPBTCommandSuite(t *testing.T) {
 	commitmentflags.Restore(t)
 	statecfg.ExperimentalBinCommitment = true
@@ -811,4 +790,19 @@ func selectPBTHexCommandSuite(t *testing.T) {
 	statecfg.InitSchemas()
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashKeccak))
+}
+
+func reopenPBTChain(t *testing.T, fixture *execmoduletester.PBTAcceptanceChain, stepSize uint64, dual bool) *execmoduletester.ExecModuleTester {
+	t.Helper()
+	options := []execmoduletester.Option{
+		execmoduletester.WithExistingDataDir(fixture.Tester.Dirs),
+		execmoduletester.WithGenesisSpec(fixture.Genesis),
+		execmoduletester.WithKey(fixture.Key),
+		execmoduletester.WithStepSize(stepSize),
+		execmoduletester.WithoutGenesisCommit(),
+	}
+	if dual {
+		options = append(options, execmoduletester.WithEnableDomain(kv.CommitmentBinDomain))
+	}
+	return execmoduletester.New(t, options...)
 }

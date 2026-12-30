@@ -112,18 +112,14 @@ func TestPBinRangeWriterStreamsLeavesIntoBinFiles(t *testing.T) {
 	t.Cleanup(at.Close)
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
-	var leaves []state.PBinLeaf
+	var entries []eip8297.Entry
 	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
 		return state.ForEachPBinLeaf(at, nil, true, func(leaf state.PBinLeaf) error {
-			leaves = append(leaves, leaf)
+			entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
 			return emit(leaf)
 		})
 	}, 0)
 	require.NoError(t, err)
-	entries := make([]eip8297.Entry, 0, len(leaves))
-	for _, leaf := range leaves {
-		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
-	}
 	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 	out := agg.BeginFilesRo()
 	t.Cleanup(out.Close)
@@ -156,6 +152,20 @@ func TestPBinRangeWriterStreamsLeavesIntoBinFilesWithTinyBatches(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NotEmpty(t, stateValue)
+}
+
+func writePBinEntries(t *testing.T, writer *state.PBinRangeWriter, tx kv.TemporalRwTx, domains *execctx.SharedDomains, entries []eip8297.Entry) {
+	t.Helper()
+	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
+	_, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
+		for _, entry := range entries {
+			if emitErr := emit(state.PBinLeaf{Key: entry.Key, Value: entry.Value}); emitErr != nil {
+				return emitErr
+			}
+		}
+		return nil
+	}, 0)
+	require.NoError(t, err)
 }
 
 func TestPBinRangeWriterWritesEmptyTargetRange(t *testing.T) {
@@ -195,16 +205,7 @@ func TestPBinRangeWriterWritesEmptyTargetRange(t *testing.T) {
 	entries := eip8297.EmbedState([][]eip8297.State{{
 		{Address: bytes.Repeat([]byte{0x11}, length.Addr), Nonce: 1, Balance: *uint256.NewInt(1), Code: []byte{0x60, 0x01, 0x60, 0x00, 0x52}, Slots: map[string][]byte{string(bytes.Repeat([]byte{0x22}, 32)): {1}}},
 	}})
-	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	_, err = writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
-		for _, entry := range entries {
-			if emitErr := emit(state.PBinLeaf{Key: entry.Key, Value: entry.Value}); emitErr != nil {
-				return emitErr
-			}
-		}
-		return nil
-	}, 0)
-	require.NoError(t, err)
+	writePBinEntries(t, writer, tx, domains, entries)
 	out := targetAgg.BeginFilesRo()
 	defer out.Close()
 	files := out.Files(kv.CommitmentBinDomain)
@@ -283,16 +284,7 @@ func TestPBinRangeWriterReleasesFinishedRows(t *testing.T) {
 				Balance: *uint256.NewInt(uint64(i)),
 			}}})...)
 		}
-		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-		_, err = writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
-			for _, entry := range entries {
-				if emitErr := emit(state.PBinLeaf{Key: entry.Key, Value: entry.Value}); emitErr != nil {
-					return emitErr
-				}
-			}
-			return nil
-		}, 0)
-		require.NoError(t, err)
+		writePBinEntries(t, writer, tx, domains, entries)
 		return domains.GetMemBatch().(*state.TemporalMemBatch).CommitmentBranchCount(kv.CommitmentBinDomain)
 	}
 	require.Equal(t, count(8), count(80))
@@ -301,9 +293,10 @@ func TestPBinRangeWriterReleasesFinishedRows(t *testing.T) {
 func TestPBinRangeWriterStampsRowsByMaximumLeafAndKeepsEmptyRanges(t *testing.T) {
 	selectPBinRangeWriterHash(t)
 	run := openPBinRangeWriterState(t, 0)
-	agg, tx, domains := run.agg, run.tx, run.domains
+	agg := run.agg
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
+	run.writer = writer
 	entries := eip8297.EmbedState([][]eip8297.State{{
 		{Address: bytes.Repeat([]byte{0x11}, length.Addr), Nonce: 1, Balance: *uint256.NewInt(1), Code: []byte{0x60, 0x01, 0x60, 0x00, 0x52}, Slots: map[string][]byte{string(bytes.Repeat([]byte{0x22}, 32)): {1}, string(bytes.Repeat([]byte{0x23}, 32)): {2}}},
 	}})
@@ -316,14 +309,7 @@ func TestPBinRangeWriterStampsRowsByMaximumLeafAndKeepsEmptyRanges(t *testing.T)
 		}
 		leaves = append(leaves, state.PBinLeaf{Key: entry.Key, Value: entry.Value, Stamp: stamp})
 	}
-	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
-		for _, leaf := range leaves {
-			if emitErr := emit(leaf); emitErr != nil {
-				return emitErr
-			}
-		}
-		return nil
-	}, 0)
+	root, err := run.write(t.Context(), leaves)
 	require.NoError(t, err)
 	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 	out := agg.BeginFilesRo()
@@ -496,6 +482,22 @@ func TestPBinRangeWriterPastFrontierRange(t *testing.T) {
 	}
 }
 
+func readPBinRangeEntries(t testing.TB, name string) []pbinRangeWriterEntry {
+	t.Helper()
+	decompressor, err := seg.NewDecompressor(name)
+	require.NoError(t, err)
+	defer decompressor.Close()
+	reader := seg.NewReader(decompressor.MakeGetter(), seg.CompressNone)
+	entries := []pbinRangeWriterEntry{}
+	for reader.HasNext() {
+		key, _ := reader.Next(nil)
+		require.True(t, reader.HasNext(), "key %x has no value in %s", key, name)
+		value, _ := reader.Next(nil)
+		entries = append(entries, pbinRangeWriterEntry{key: bytes.Clone(key), value: bytes.Clone(value)})
+	}
+	return entries
+}
+
 func readPBinRangeWriterFilesOnDisk(t *testing.T, snapDomain string, stepSize uint64, writtenAfter time.Time) pbinRangeWriterSnapshot {
 	t.Helper()
 	names, err := filepath.Glob(filepath.Join(snapDomain, "*-"+kv.CommitmentBinDomain.String()+".*.kv"))
@@ -509,17 +511,7 @@ func readPBinRangeWriterFilesOnDisk(t *testing.T, snapDomain string, stepSize ui
 		info, err := os.Stat(name)
 		require.NoError(t, err)
 		require.False(t, info.ModTime().Before(writtenAfter), "%s was not written by this run", base)
-		file := pbinRangeWriterFile{start: from * stepSize, end: to * stepSize, entries: []pbinRangeWriterEntry{}}
-		decompressor, err := seg.NewDecompressor(name)
-		require.NoError(t, err)
-		reader := seg.NewReader(decompressor.MakeGetter(), seg.CompressNone)
-		for reader.HasNext() {
-			key, _ := reader.Next(nil)
-			require.True(t, reader.HasNext(), "key %x has no value in %s", key, name)
-			value, _ := reader.Next(nil)
-			file.entries = append(file.entries, pbinRangeWriterEntry{key: bytes.Clone(key), value: bytes.Clone(value)})
-		}
-		decompressor.Close()
+		file := pbinRangeWriterFile{start: from * stepSize, end: to * stepSize, entries: readPBinRangeEntries(t, name)}
 		snapshot.files = append(snapshot.files, file)
 	}
 	sort.Slice(snapshot.files, func(i, j int) bool { return snapshot.files[i].start < snapshot.files[j].start })
@@ -706,22 +698,14 @@ func readPBinRangeWriterSnapshot(t testing.TB, agg *state.Aggregator, root commo
 		if !strings.HasSuffix(visible.Fullpath(), ".kv") {
 			continue
 		}
-		file := pbinRangeWriterFile{start: visible.StartRootNum(), end: visible.EndRootNum(), entries: []pbinRangeWriterEntry{}}
-		decompressor, err := seg.NewDecompressor(visible.Fullpath())
-		require.NoError(t, err)
-		reader := seg.NewReader(decompressor.MakeGetter(), seg.CompressNone)
-		for reader.HasNext() {
-			key, _ := reader.Next(nil)
-			require.True(t, reader.HasNext(), "key %x has no value in %s", key, visible.Fullpath())
-			value, _ := reader.Next(nil)
-			if commitment.IsCommitmentStateKey(key) {
-				require.Equal(t, []byte("state"), key, "wrong state key in %s", visible.Fullpath())
+		file := pbinRangeWriterFile{start: visible.StartRootNum(), end: visible.EndRootNum(), entries: readPBinRangeEntries(t, visible.Fullpath())}
+		for _, entry := range file.entries {
+			if commitment.IsCommitmentStateKey(entry.key) {
+				require.Equal(t, []byte("state"), entry.key, "wrong state key in %s", visible.Fullpath())
 				require.Nil(t, snapshot.state, "second state record in %s", visible.Fullpath())
-				snapshot.state = bytes.Clone(value)
+				snapshot.state = bytes.Clone(entry.value)
 			}
-			file.entries = append(file.entries, pbinRangeWriterEntry{key: bytes.Clone(key), value: bytes.Clone(value)})
 		}
-		decompressor.Close()
 		snapshot.files = append(snapshot.files, file)
 	}
 	require.NotEmpty(t, snapshot.files)
@@ -1101,10 +1085,7 @@ func TestPBinResumeMergeRunsOutsideDirtyFilesLock(t *testing.T) {
 
 func TestPBinRejectedEndCleansRanges(t *testing.T) {
 	selectPBinRangeWriterPipeline(t)
-	db, agg := commitmenttemporal.Open(t, 8)
-	writePBinRangeWriterAccounts(t, db, 32)
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 3, collateAll, false))
-	agg.WaitForFiles()
+	_, agg := pbinRangeWriterDB(t)
 	pattern := filepath.Join(agg.Dirs().Tmp, "pbin-range-*")
 	before, err := filepath.Glob(pattern)
 	require.NoError(t, err)

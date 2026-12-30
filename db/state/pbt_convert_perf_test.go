@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/internal/commitmenttest/temporal"
 )
@@ -115,23 +114,10 @@ func TestConvertPBinDetachDoesNotReadMDBX(t *testing.T) {
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
 	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
-	agg.WaitForFiles()
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
 	var reads atomic.Uint64
-	_, err = state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         pbinCommitmentReadCounter{TemporalRwTx: targetTx, reads: &reads},
-		TargetDomain:     kv.CommitmentBinDomain,
-		EndTxNum:         7,
-		Hash:             eip8297.HashBytes,
+	convertPBin(t, db, agg, db, agg, 7, func(options *state.PBinConvertOptions) {
+		options.TargetTx = pbinCommitmentReadCounter{TemporalRwTx: options.TargetTx, reads: &reads}
+		options.TargetDomain = kv.CommitmentBinDomain
 	})
-	require.NoError(t, err)
 	require.Zero(t, reads.Load(), "detach must not read previous commitment values")
 }

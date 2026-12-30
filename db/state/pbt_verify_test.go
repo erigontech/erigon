@@ -33,14 +33,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPBinVerifyStreamsRowsWithoutPointLookups(t *testing.T) {
-	db, agg := convertedPBinDB(t, 1024)
+func pbinVerifyStats(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregator) *pbt.VerifyStats {
+	t.Helper()
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
 	stats := new(pbt.VerifyStats)
 	_, err = state.VerifyPBinDomainRootWithStats(t.Context(), verifyTx, agg, kv.CommitmentDomain, stats)
 	require.NoError(t, err)
+	return stats
+}
+
+func TestPBinVerifyStreamsRowsWithoutPointLookups(t *testing.T) {
+	db, agg := convertedPBinDB(t, 1024)
+	stats := pbinVerifyStats(t, db, agg)
 	require.Zero(t, stats.PointLookups.Load(), "C-d must not use point lookups")
 	require.Zero(t, stats.ExactRangeReads.Load(), "verification must not use exact range reads")
 	require.Positive(t, stats.RangeReads.Load())
@@ -103,15 +109,10 @@ func TestPBinVerifySerialManyStorageSlots(t *testing.T) {
 
 func TestPBinVerifySerialUsesPlannedRangeOffsets(t *testing.T) {
 	db, agg := convertedPBinDB(t, 1024)
-	verifyTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer verifyTx.Rollback()
 	previousWorkers := dbg.PBTWorkers
 	dbg.PBTWorkers = 1
 	t.Cleanup(func() { dbg.PBTWorkers = previousWorkers })
-	stats := new(pbt.VerifyStats)
-	_, err = state.VerifyPBinDomainRootWithStats(t.Context(), verifyTx, agg, kv.CommitmentDomain, stats)
-	require.NoError(t, err)
+	stats := pbinVerifyStats(t, db, agg)
 	require.Zero(t, stats.ExactRangeReads.Load(), "serial verification must not use exact range reads")
 	require.Positive(t, stats.RangeTaskReads.Load())
 	require.Equal(t, stats.RangeTaskReads.Load(), stats.RangeReadsAtOffset.Load(), "every serial verification task must start at a planned file offset")
@@ -325,12 +326,7 @@ func TestPBinVerifyStorageRowsStayBounded(t *testing.T) {
 		maxLiveBytes = 1 << 20
 	)
 	db, agg := convertedPBinDB(t, 4096)
-	verifyTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer verifyTx.Rollback()
-	stats := new(pbt.VerifyStats)
-	_, err = state.VerifyPBinDomainRootWithStats(t.Context(), verifyTx, agg, kv.CommitmentDomain, stats)
-	require.NoError(t, err)
+	stats := pbinVerifyStats(t, db, agg)
 	require.Greater(t, stats.RangeRows.Load(), uint64(1))
 	require.Less(t, stats.PeakRows.Load(), uint64(maxLiveRows),
 		"verification retained too many rows: peak=%d bound=%d", stats.PeakRows.Load(), maxLiveRows)

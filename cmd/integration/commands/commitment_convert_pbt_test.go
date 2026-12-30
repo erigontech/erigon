@@ -522,9 +522,7 @@ func TestConvertPBTKeepsCommitmentHistoryForAttach(t *testing.T) {
 }
 
 func TestConvertPBTSourceWithoutBinaryTables(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	previousTables := kv.ChaindataTablesCfg
 	tables := maps.Clone(previousTables)
@@ -543,18 +541,10 @@ func TestConvertPBTSourceWithoutBinaryTables(t *testing.T) {
 
 func TestConvertPBTPublishedRootMatchesDualShadowRoot(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain))
+	source := newPBTTestChain(t, false, true)
 	buildPBTAcceptanceFiles(t, source)
 	raw := dbCfg(dbcfg.ChainDB, source.Tester.Dirs.Chaindata).MustOpen()
-	var shadow []byte
-	require.NoError(t, raw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		shadow, err = rawdb.ReadShadowStateRoot(tx, source.Chain.Blocks[3].Hash(), 4)
-		shadow = bytes.Clone(shadow)
-		return err
-	}))
+	shadow := readPBTShadowRoot(t, raw, source.Chain.Blocks[3].Hash(), 4)
 	raw.Close()
 	output := filepath.Join(t.TempDir(), "output")
 	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New()))
@@ -568,7 +558,7 @@ func TestConvertPBTPublishedRootMatchesDualShadowRoot(t *testing.T) {
 	require.Equal(t, common.BytesToHash(shadow), readPBTBinRoot(t, output, source.Tester.Dirs.Chaindata))
 }
 
-func convertedPBTAcceptanceRows(t *testing.T, sharedCode []byte, maxOps int) (map[string][]byte, common.Hash, common.Hash, string, map[string][]byte, map[string][]byte, string) {
+func convertedPBTAcceptanceRows(t *testing.T, sharedCode []byte, maxOps int) (map[string][]byte, common.Hash, common.Hash, string, map[string][]byte, string) {
 	t.Helper()
 	selectPBTHexCommandSuite(t)
 	source, err := execmoduletester.NewPBTAcceptanceChainWithSharedCode(t, false, false, sharedCode)
@@ -578,13 +568,7 @@ func convertedPBTAcceptanceRows(t *testing.T, sharedCode []byte, maxOps int) (ma
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	entries := pbtAcceptanceReferenceEntries(source)
 	wantRoot := eip8297.StateRootWithHash(entries, eip8297.SelectedHash())
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	statecfg.InitSchemas()
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	selectPBTCommandSuite(t)
 	output := filepath.Join(t.TempDir(), "output")
 	require.NoError(t, convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New(), pbtConvertHooks{rangeWriterLimits: &dbstate.PBinRangeWriterLimits{MaxOps: maxOps, MaxBytes: 1 << 30}}))
 	statecfg.ExperimentalHexBinCommitment = true
@@ -597,7 +581,7 @@ func convertedPBTAcceptanceRows(t *testing.T, sharedCode []byte, maxOps int) (ma
 		referenceRows[string(entry.Key)] = bytes.Clone(entry.Value)
 	}
 	binLeaves := readPBTBinLeaves(t, output, source.Tester.Dirs.Chaindata)
-	return binLeaves, binRoot, wantRoot, string(entries[len(entries)-1].Key), binLeaves, referenceRows, output
+	return binLeaves, binRoot, wantRoot, string(entries[len(entries)-1].Key), referenceRows, output
 }
 
 func TestConvertPBTWorkersMatchSequentialFiles(t *testing.T) {
@@ -606,13 +590,7 @@ func TestConvertPBTWorkersMatchSequentialFiles(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, source.Tester.InsertChain(source.Chain))
 	buildPBTAcceptanceFiles(t, source)
-	statecfg.ExperimentalBinCommitment = true
-	statecfg.ExperimentalHexBinCommitment = true
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	statecfg.InitSchemas()
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
-	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	selectPBTCommandSuite(t)
 	for _, maxOps := range []int{100000, 7} {
 		converted := make(map[bool]map[string][]byte, 2)
 		for _, sequential := range []bool{true, false} {
@@ -706,8 +684,8 @@ func pbtAcceptanceReferenceEntries(source *execmoduletester.PBTAcceptanceChain) 
 
 func TestConvertPBTCases(t *testing.T) {
 	code := bytes.Repeat([]byte{1}, eip8297.StemSubtreeWidth*eip8297.ChunkDataLen+1)
+	rows, binRoot, wantRoot, rightEdge, referenceRows, tinyOutput := convertedPBTAcceptanceRows(t, code, 2)
 	t.Run("code spanning groups", func(t *testing.T) {
-		rows, binRoot, wantRoot, _, _, _, _ := convertedPBTAcceptanceRows(t, code, 2)
 		codeHash := crypto.Keccak256Hash(code)
 		for index, chunk := range eip8297.ChunkifyCode(code) {
 			require.Equal(t, chunk[:], rows[string(eip8297.TreeKeyCodeChunk(codeHash, index))], "code chunk %d must be present in its stem", index)
@@ -715,7 +693,6 @@ func TestConvertPBTCases(t *testing.T) {
 		require.Equal(t, wantRoot, binRoot, "code spanning groups root")
 	})
 	t.Run("shared code chunked once", func(t *testing.T) {
-		rows, binRoot, wantRoot, _, _, referenceRows, _ := convertedPBTAcceptanceRows(t, code, 2)
 		wantCode := make(map[string][]byte)
 		gotCode := make(map[string][]byte)
 		for key, value := range referenceRows {
@@ -731,33 +708,29 @@ func TestConvertPBTCases(t *testing.T) {
 		require.Equal(t, wantCode, gotCode, "shared code chunks must match a single-holder run")
 		require.Equal(t, wantRoot, binRoot, "shared code chunks root")
 	})
-	t.Run("zero chunks absent", func(t *testing.T) {
-		rows, binRoot, wantRoot, _, _, _, _ := convertedPBTAcceptanceRows(t, code, 2)
-		zeroCodeHash := crypto.Keccak256Hash(make([]byte, 31))
-		for index := range eip8297.ChunkifyCode(make([]byte, 31)) {
-			require.NotContains(t, rows, string(eip8297.TreeKeyCodeChunk(zeroCodeHash, index)), "zero code chunks must be absent")
-		}
-		require.Equal(t, wantRoot, binRoot, "zero chunks root")
-	})
-	t.Run("delegation without code leaves", func(t *testing.T) {
-		rows, binRoot, wantRoot, _, _, _, _ := convertedPBTAcceptanceRows(t, code, 2)
-		delegation := append(append([]byte(nil), eip8297.DelegationMarker[:]...), bytes.Repeat([]byte{7}, 20)...)
-		delegationHash := crypto.Keccak256Hash(delegation)
-		for index := range eip8297.ChunkifyCode(delegation) {
-			require.NotContains(t, rows, string(eip8297.TreeKeyCodeChunk(delegationHash, index)), "delegation must not add code chunks")
-		}
-		require.Equal(t, wantRoot, binRoot, "delegation root")
-	})
+	for _, tc := range []struct {
+		name string
+		code []byte
+	}{
+		{"zero chunks absent", make([]byte, 31)},
+		{"delegation without code leaves", append(append([]byte(nil), eip8297.DelegationMarker[:]...), bytes.Repeat([]byte{7}, 20)...)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hash := crypto.Keccak256Hash(tc.code)
+			for index := range eip8297.ChunkifyCode(tc.code) {
+				require.NotContains(t, rows, string(eip8297.TreeKeyCodeChunk(hash, index)), "chunk %d", index)
+			}
+			require.Equal(t, wantRoot, binRoot)
+		})
+	}
 	t.Run("root and record parity", func(t *testing.T) {
-		tinyRows, tinyRoot, tinyWantRoot, _, _, _, tinyOutput := convertedPBTAcceptanceRows(t, code, 2)
-		defaultRows, defaultRoot, defaultWantRoot, _, _, _, defaultOutput := convertedPBTAcceptanceRows(t, code, 100_000)
-		require.Equal(t, defaultRows, tinyRows, "multi-batch rows must match the default writer")
-		require.Equal(t, defaultRoot, tinyRoot, "multi-batch root must match the default writer")
-		require.Equal(t, defaultWantRoot, tinyWantRoot, "multi-batch reference root")
+		defaultRows, defaultRoot, defaultWantRoot, _, _, defaultOutput := convertedPBTAcceptanceRows(t, code, 100_000)
+		require.Equal(t, defaultRows, rows, "multi-batch rows must match the default writer")
+		require.Equal(t, defaultRoot, binRoot, "multi-batch root must match the default writer")
+		require.Equal(t, defaultWantRoot, wantRoot, "multi-batch reference root")
 		require.Equal(t, pbtCommitmentBinKVBytes(t, defaultOutput), pbtCommitmentBinKVBytes(t, tinyOutput), "multi-batch files must match the default writer")
 	})
 	t.Run("right-edge reads", func(t *testing.T) {
-		rows, binRoot, wantRoot, rightEdge, _, _, _ := convertedPBTAcceptanceRows(t, code, 2)
 		require.NotEmpty(t, rows[rightEdge], "the right-edge row must be present in the output")
 		require.Equal(t, wantRoot, binRoot, "right-edge root")
 	})
@@ -815,9 +788,7 @@ func TestConvertPBTEmptyStateHasZeroRoot(t *testing.T) {
 }
 
 func TestConvertPBTPrunedSourceOpens(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	source, _ := newPBTConversionSource(t)
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(source.Chaindata).MustOpen()
@@ -831,9 +802,7 @@ func TestConvertPBTPrunedSourceOpens(t *testing.T) {
 
 func TestConvertPBTHexBinSourceConfiguresVariantBeforeOpening(t *testing.T) {
 	selectPBTCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain))
+	source := newPBTTestChain(t, true, true)
 	buildPBTAcceptanceFiles(t, source)
 	wantRoot := readPBTFilesRoot(t, source.Tester.Dirs.DataDir)
 	source.Tester.Close()
@@ -920,9 +889,7 @@ func TestConvertPBTHexBinSourceWithOrdinaryHexFlags(t *testing.T) {
 
 func TestConvertPBTPostForkHeaderRootMismatch(t *testing.T) {
 	selectPBTBinaryCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, true, true)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain))
+	source := newPBTTestChain(t, true, true)
 	buildPBTAcceptanceFiles(t, source)
 	rawDB := dbCfg(dbcfg.ChainDB, source.Tester.Dirs.Chaindata).MustOpen()
 	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
@@ -941,7 +908,7 @@ func TestConvertPBTPostForkHeaderRootMismatch(t *testing.T) {
 	rawDB.Close()
 	for _, keepHex := range []bool{true, false} {
 		output := filepath.Join(t.TempDir(), "output")
-		err = convertPBT(t.Context(), source.Tester.Dirs.DataDir, output, keepHex, "", log.New())
+		err := convertPBT(t.Context(), source.Tester.Dirs.DataDir, output, keepHex, "", log.New())
 		require.ErrorContains(t, err, "differs from header root")
 		_, statErr := os.Stat(output)
 		require.ErrorIs(t, statErr, os.ErrNotExist)
@@ -949,9 +916,7 @@ func TestConvertPBTPostForkHeaderRootMismatch(t *testing.T) {
 }
 
 func TestConvertPBTFailureRemovesOutput(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
 	err := convertPBTWithOutputTestHook(t.Context(), source.DataDir, output, true, "", log.New(), func() error {
@@ -963,9 +928,7 @@ func TestConvertPBTFailureRemovesOutput(t *testing.T) {
 }
 
 func TestConvertPBTVerifiesCorruptedWrittenRows(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	hook := func(dirs datadir.Dirs) error {
 		return corruptPBTDomain(t.Context(), dirs, kv.CommitmentBinDomain)
@@ -976,9 +939,7 @@ func TestConvertPBTVerifiesCorruptedWrittenRows(t *testing.T) {
 }
 
 func TestConvertPBTSkipVerifySkipsWrittenRowsCheck(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	previousHandler := log.Root().GetHandler()
 	var logs pbtLogBuffer
@@ -1000,9 +961,7 @@ func TestConvertPBTSkipVerifySkipsWrittenRowsCheck(t *testing.T) {
 }
 
 func TestConvertPBTSkipVerifyRejectsStateFilesPastPoint(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	require.NoError(t, filepath.WalkDir(source.Snap, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || entry.IsDir() || !strings.Contains(entry.Name(), "-accounts.0-1.") {
@@ -1020,9 +979,7 @@ func TestConvertPBTSkipVerifyRejectsStateFilesPastPoint(t *testing.T) {
 }
 
 func TestConvertPBTStampWalkRejectsPastPoint(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	for _, addressByte := range []byte{0x66, 0xff} {
 		source, _ := newPBTConversionSourceAt(t, 15)
 		addPBTSourcePastPointFile(t, source, addressByte, 17)
@@ -1036,9 +993,7 @@ func TestConvertPBTStampWalkRejectsPastPoint(t *testing.T) {
 }
 
 func TestConvertPBTCRejectsCopiedStateFile(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
 	err := convertPBTWithStandaloneTestHook(t.Context(), source.DataDir, output, true, "", log.New(), func(dirs datadir.Dirs) error {
@@ -1066,9 +1021,7 @@ func TestConvertPBTCRejectsCopiedStateFile(t *testing.T) {
 }
 
 func TestConvertPBTCRejectsChangedStateRecord(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
 	err := convertPBTWithOptions(t.Context(), source.DataDir, output, true, "", log.New(), pbtConvertHooks{afterSourcePoint: func() error {
@@ -1078,9 +1031,7 @@ func TestConvertPBTCRejectsChangedStateRecord(t *testing.T) {
 }
 
 func TestConvertPBTManifestCoversSelectedFiles(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, output, true, "", log.New()))
@@ -1255,9 +1206,7 @@ func TestRequirePBinSourceFilesEnd(t *testing.T) {
 
 func TestConvertPBTRemovesFilesStartingAfterConversionPoint(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, false, false)
 	buildPBTAcceptanceFilesAt(t, node, 8)
 	resetPBTAcceptanceExecution(t, node)
 	node.Tester.Close()
@@ -1332,9 +1281,7 @@ func TestConvertPBTBinOnlyRefusesBeforeFork(t *testing.T) {
 }
 
 func TestConvertPBTRefusesSourceFileEndAfterPoint(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSourceAt(t, 6)
 	output := filepath.Join(t.TempDir(), "output")
 	err := convertPBT(t.Context(), source.DataDir, output, true, "", log.New())
@@ -1438,9 +1385,7 @@ func TestRemovePBTFilesPastPointKeepsOnlyPublishedRanges(t *testing.T) {
 }
 
 func TestConvertPBTIgnoresDatabaseRowsPastFiles(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSourceAtWithFutureLeaf(t, 7, 8)
 	addPBTCommitmentStateAfterFiles(t, source, 8)
 	output := filepath.Join(t.TempDir(), "output")
@@ -1477,9 +1422,7 @@ func addPBTCommitmentStateAfterFiles(t *testing.T, source pbtConversionSource, t
 }
 
 func TestConvertPBTLegacyHexSourceIsRefusedAndRemoved(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	statecfg.ExperimentalBinCommitment = false
 	statecfg.ExperimentalHexBinCommitment = false
@@ -1508,29 +1451,31 @@ func newPBTConversionSourceAtWithFutureLeaf(t *testing.T, stateTx, futureLeafSta
 	return newPBTConversionSourceAtWithRows(t, stateTx, futureLeafStamp, 0, nil)
 }
 
-func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, storageSlots uint64, sharedCode []byte) (pbtConversionSource, common.Hash) {
+func openPBTConversionSource(t *testing.T) (datadir.Dirs, kv.RwDB, *dbstate.Aggregator, *dbtemporal.DB) {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())
 	refs := false
 	variant := dbstate.TrieVariantHex
-	require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{
+	settings := &dbstate.ErigonDBSettings{
 		StepSize:                       8,
 		StepsInFrozenFile:              1,
 		ReferencesInCommitmentBranches: &refs,
 		TrieVariant:                    &variant,
-	}))
+	}
+	require.NoError(t, dbstate.WriteErigonDBSettings(dirs, settings))
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-state.txt"), []byte{1, 2, 3, 4}, 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte("blocks"), 0o644))
 	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	agg := dbstate.NewTest(dirs).StepSize(8).StepsInFrozenFile(1).WithErigonDBSettings(&dbstate.ErigonDBSettings{
-		StepSize:                       8,
-		StepsInFrozenFile:              1,
-		ReferencesInCommitmentBranches: &refs,
-		TrieVariant:                    &variant,
-	}).Logger(log.New()).MustOpen(t.Context())
+	agg := dbstate.NewTest(dirs).StepSize(8).StepsInFrozenFile(1).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
 	require.NoError(t, agg.OpenFolder(rawDB))
 	db, err := dbtemporal.New(rawDB, agg, nil)
 	require.NoError(t, err)
+	return dirs, rawDB, agg, db
+}
+
+func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, storageSlots uint64, sharedCode []byte) (pbtConversionSource, common.Hash) {
+	t.Helper()
+	dirs, rawDB, agg, db := openPBTConversionSource(t)
 	closed := false
 	t.Cleanup(func() {
 		if !closed {
@@ -1585,8 +1530,6 @@ func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, st
 	finalBlock := uint64(1)
 	if multiRange {
 		finalBlock = 2
-	}
-	if multiRange {
 		require.NoError(t, domains.DomainPut(kv.AccountsDomain, probeTx, secondAddress, accounts.SerialiseV3(&secondAccount), 9, nil))
 		if len(sharedCode) != 0 {
 			require.NoError(t, domains.DomainPut(kv.CodeDomain, probeTx, secondAddress, sharedCode, 9, nil))
@@ -1734,27 +1677,7 @@ func putPBTConversionStorageRows(domains *execctx.SharedDomains, tx kv.TemporalT
 
 func newPBTEmptyConversionSource(t *testing.T) pbtConversionSource {
 	t.Helper()
-	dirs := datadir.New(t.TempDir())
-	refs := false
-	variant := dbstate.TrieVariantHex
-	require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{
-		StepSize:                       8,
-		StepsInFrozenFile:              1,
-		ReferencesInCommitmentBranches: &refs,
-		TrieVariant:                    &variant,
-	}))
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-state.txt"), []byte{1, 2, 3, 4}, 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte("blocks"), 0o644))
-	rawDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-	agg := dbstate.NewTest(dirs).StepSize(8).StepsInFrozenFile(1).WithErigonDBSettings(&dbstate.ErigonDBSettings{
-		StepSize:                       8,
-		StepsInFrozenFile:              1,
-		ReferencesInCommitmentBranches: &refs,
-		TrieVariant:                    &variant,
-	}).Logger(log.New()).MustOpen(t.Context())
-	require.NoError(t, agg.OpenFolder(rawDB))
-	db, err := dbtemporal.New(rawDB, agg, nil)
-	require.NoError(t, err)
+	dirs, rawDB, agg, db := openPBTConversionSource(t)
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
@@ -2018,9 +1941,7 @@ func (r conversionIntegrityBlockReader) TxnumReader() rawdbv3.TxNumsReader {
 }
 
 func TestConvertPBTRejectsMissingAccountsFiles(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalCommitmentV3 = true
-	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+	enablePBTTestV3(t)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
 	err := convertPBTWithStandaloneTestHook(t.Context(), source.DataDir, output, true, "", log.New(), func(dirs datadir.Dirs) error {

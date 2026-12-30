@@ -26,6 +26,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -89,15 +90,20 @@ func TestForEachPBinLeafWithWorkersMatchesSerial(t *testing.T) {
 	selectPBinLeafStreamHash(t)
 	db, agg := pbinLeafStreamDatadir(t)
 	serial := pbinLeafStreamLeaves(t, db, agg, true)
-	serialRoot, err := state.PBinRootFromStream(eip8297.SelectedHash(), func(emit func(state.PBinLeaf) error) error {
-		for _, leaf := range serial {
-			if err := emit(leaf); err != nil {
-				return err
+	streamRoot := func(leaves []state.PBinLeaf) common.Hash {
+		t.Helper()
+		root, err := state.PBinRootFromStream(eip8297.SelectedHash(), func(emit func(state.PBinLeaf) error) error {
+			for _, leaf := range leaves {
+				if err := emit(leaf); err != nil {
+					return err
+				}
 			}
-		}
-		return nil
-	})
-	require.NoError(t, err)
+			return nil
+		})
+		require.NoError(t, err)
+		return root
+	}
+	serialRoot := streamRoot(serial)
 	for _, workers := range []int{1, 4, 16} {
 		at := agg.BeginFilesRo()
 		var parallel []state.PBinLeaf
@@ -108,15 +114,6 @@ func TestForEachPBinLeafWithWorkersMatchesSerial(t *testing.T) {
 		at.Close()
 		require.NoError(t, err)
 		require.Equal(t, serial, parallel, "workers=%d", workers)
-		parallelRoot, err := state.PBinRootFromStream(eip8297.SelectedHash(), func(emit func(state.PBinLeaf) error) error {
-			for _, leaf := range parallel {
-				if emitErr := emit(leaf); emitErr != nil {
-					return emitErr
-				}
-			}
-			return nil
-		})
-		require.NoError(t, err)
-		require.Equal(t, serialRoot, parallelRoot, "workers=%d", workers)
+		require.Equal(t, serialRoot, streamRoot(parallel), "workers=%d", workers)
 	}
 }

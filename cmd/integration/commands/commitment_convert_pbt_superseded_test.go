@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
-	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -207,9 +206,7 @@ func TestConvertPBTPublishesVisibleFilesWithUnindexedHistoryMerge(t *testing.T) 
 
 func runSupersededConvertAttach(t *testing.T, mergedSteps uint64) {
 	selectPBTHexCommandSuite(t)
-	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, node.Tester.InsertChain(node.Chain))
+	node := newPBTTestChain(t, false, false)
 	buildMixedSnapshotParts(t, node, 7, mergedSteps)
 	resetPBTAcceptanceExecution(t, node)
 	node.Tester.Close()
@@ -237,18 +234,9 @@ func runSupersededConvertAttach(t *testing.T, mergedSteps uint64) {
 	require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
 	require.Equal(t, readPBTFilesRoot(t, published), readPBTFilesRoot(t, node.Tester.Dirs.DataDir))
 
-	dual, err := execmoduletester.NewPBTAcceptanceChain(t, false, true)
-	require.NoError(t, err)
-	require.NoError(t, dual.Tester.InsertChain(dual.Chain))
+	dual := newPBTTestChain(t, false, true)
 	selectPBTCommandSuite(t)
-	reopened := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(datadir.Open(node.Tester.Dirs.DataDir)),
-		execmoduletester.WithGenesisSpec(node.Genesis),
-		execmoduletester.WithKey(node.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithoutGenesisCommit(),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	reopened := reopenPBTDual(t, node)
 	agg := reopened.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 	at := agg.BeginFilesRo()
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain, kv.CommitmentBinDomain} {
@@ -269,17 +257,8 @@ func runSupersededConvertAttach(t *testing.T, mergedSteps uint64) {
 	at.Close()
 	attachedRaw := reopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	dualRaw := dual.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
-	var attachedAtConversion, dualAtConversion []byte
-	require.NoError(t, attachedRaw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		attachedAtConversion, err = rawdb.ReadShadowStateRoot(tx, node.Chain.Blocks[conversionBlock-1].Hash(), conversionBlock)
-		return err
-	}))
-	require.NoError(t, dualRaw.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		dualAtConversion, err = rawdb.ReadShadowStateRoot(tx, dual.Chain.Blocks[conversionBlock-1].Hash(), conversionBlock)
-		return err
-	}))
+	attachedAtConversion := readPBTShadowRoot(t, attachedRaw, node.Chain.Blocks[conversionBlock-1].Hash(), conversionBlock)
+	dualAtConversion := readPBTShadowRoot(t, dualRaw, dual.Chain.Blocks[conversionBlock-1].Hash(), conversionBlock)
 	require.Equal(t, dualAtConversion, attachedAtConversion)
 	assertPBTAttachHistory(t, reopened, dual.Tester, conversionTx)
 	require.NoError(t, agg.RemoveOverlapsAfterMerge())

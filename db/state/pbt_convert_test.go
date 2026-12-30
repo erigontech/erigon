@@ -47,36 +47,16 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
 	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
-	agg.WaitForFiles()
-
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	var leaves []state.PBinLeaf
-	at := agg.BeginFilesRo()
-	t.Cleanup(at.Close)
-	require.NoError(t, state.ForEachPBinLeaf(at, sourceTx, false, func(leaf state.PBinLeaf) error {
-		leaves = append(leaves, state.PBinLeaf{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value), Stamp: leaf.Stamp})
-		return nil
-	}))
-
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
-	root, err := state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentBinDomain,
-		EndTxNum:         7,
-		Hash:             eip8297.HashBytes,
+	var entries []eip8297.Entry
+	root := convertPBin(t, db, agg, db, agg, 7, func(options *state.PBinConvertOptions) {
+		options.TargetDomain = kv.CommitmentBinDomain
+		at := agg.BeginFilesRo()
+		t.Cleanup(at.Close)
+		require.NoError(t, state.ForEachPBinLeaf(at, options.SourceTx, false, func(leaf state.PBinLeaf) error {
+			entries = append(entries, eip8297.Entry{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value)})
+			return nil
+		}))
 	})
-	require.NoError(t, err)
-	entries := make([]eip8297.Entry, 0, len(leaves))
-	for _, leaf := range leaves {
-		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
-	}
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.HashBytes), root)
 }
@@ -84,21 +64,9 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 func TestConvertPBinEmptyStreamHasZeroRoot(t *testing.T) {
 	selectPBinConvertHash(t)
 	db, agg := temporal.Open(t, 8)
-	sourceTx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer sourceTx.Rollback()
-	targetTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer targetTx.Rollback()
-	root, err := state.ConvertPBin(t.Context(), state.PBinConvertOptions{
-		SourceAggregator: agg,
-		SourceTx:         sourceTx,
-		TargetAggregator: agg,
-		TargetTx:         targetTx,
-		TargetDomain:     kv.CommitmentBinDomain,
-		Hash:             eip8297.HashBytes,
+	root := convertPBin(t, db, agg, db, agg, 0, func(options *state.PBinConvertOptions) {
+		options.TargetDomain = kv.CommitmentBinDomain
 	})
-	require.NoError(t, err)
 	require.Equal(t, eip8297.EmptyTreeHash, root)
 }
 
@@ -180,6 +148,26 @@ func convertedPBinDB(t *testing.T, accounts int) (kv.TemporalRwDB, *state.Aggreg
 	return db, agg
 }
 
+func corruptPBinRow(t *testing.T, db kv.TemporalRwDB, rowKey, rowValue []byte, index int) {
+	t.Helper()
+	badTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer badTx.Rollback()
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantBinPatriciaTrie
+	cfg.EnableTrieWarmup = false
+	domains, err := execctx.NewSharedDomains(t.Context(), badTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
+	require.NoError(t, err)
+	previous, _, err := domains.GetLatest(kv.CommitmentDomain, badTx, rowKey)
+	require.NoError(t, err)
+	corrupted := bytes.Clone(rowValue)
+	corrupted[index] ^= 1
+	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, badTx, rowKey, corrupted, 9, previous))
+	require.NoError(t, domains.Flush(t.Context(), badTx))
+	require.NoError(t, badTx.Commit())
+	domains.Close()
+}
+
 func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
 	db, agg := convertedPBinDB(t, 2)
 
@@ -198,22 +186,7 @@ func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
 	iter.Close()
 	at.Close()
 	require.NotEmpty(t, rowKey)
-	badTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer badTx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), badTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	previous, _, err := domains.GetLatest(kv.CommitmentDomain, badTx, rowKey)
-	require.NoError(t, err)
-	corrupted := bytes.Clone(rowValue)
-	corrupted[0] ^= 1
-	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, badTx, rowKey, corrupted, 9, previous))
-	require.NoError(t, domains.Flush(t.Context(), badTx))
-	require.NoError(t, badTx.Commit())
-	domains.Close()
+	corruptPBinRow(t, db, rowKey, rowValue, 0)
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
@@ -424,22 +397,7 @@ func TestVerifyPBinDomainVerifiesChainsOnPinnedWorkerViews(t *testing.T) {
 	iter.Close()
 	at.Close()
 	require.NotEmpty(t, rowKey)
-	badTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer badTx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), badTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
-	previousValue, _, err := domains.GetLatest(kv.CommitmentDomain, badTx, rowKey)
-	require.NoError(t, err)
-	corrupted := bytes.Clone(rowValue)
-	corrupted[len(corrupted)-1] ^= 1
-	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, badTx, rowKey, corrupted, 9, previousValue))
-	require.NoError(t, domains.Flush(t.Context(), badTx))
-	require.NoError(t, badTx.Commit())
-	domains.Close()
+	corruptPBinRow(t, db, rowKey, rowValue, len(rowValue)-1)
 
 	sequentialErr, _ := verifyPBinDomainWith(t, db, agg, 1, false)
 	require.Error(t, sequentialErr)
