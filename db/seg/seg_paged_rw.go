@@ -519,7 +519,6 @@ func (c *PagedWriter) Flush() error {
 		return nil
 	}
 	// Signal workers to stop; reducer drains resultCh and writes in order
-	defer c.resetPage()
 	return c.stopWorkers()
 }
 

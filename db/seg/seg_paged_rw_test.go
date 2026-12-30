@@ -124,7 +124,10 @@ type stuckWriter struct {
 	multyBytesWriter
 	release chan struct{}
 	err     error
+	closed  bool
 }
+
+func (w *stuckWriter) Close() { w.closed = true }
 
 func (w *stuckWriter) Write(p []byte) (int, error) {
 	<-w.release
@@ -172,6 +175,15 @@ func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 }
 
 func TestPagedWriterCancelledFlushReportsMissingPages(t *testing.T) {
+	testPagedWriterCancel(t, (*PagedWriter).Flush)
+}
+
+func TestPagedWriterCancelledCompressReportsMissingPages(t *testing.T) {
+	testPagedWriterCancel(t, (*PagedWriter).Compress)
+}
+
+func testPagedWriterCancel(t *testing.T, finish func(*PagedWriter) error) {
+	t.Helper()
 	for range 50 {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -182,8 +194,8 @@ func TestPagedWriterCancelledFlushReportsMissingPages(t *testing.T) {
 				synctest.Wait()
 				close(parent.release)
 			}()
-			if err := w.Flush(); err == nil {
-				require.Equal(t, 7, w.PagesCompressed(), "Flush hides missing pages")
+			if err := finish(w); err == nil {
+				require.Equal(t, 7, w.PagesCompressed(), "missing pages after cancellation")
 			}
 		})
 	}
@@ -826,34 +838,32 @@ func TestPagedReaderGetOnFirstPage(t *testing.T) {
 	require.Equal("lorem 0", string(v))
 }
 
-type gatedWriter struct {
-	multyBytesWriter
-	gate   chan struct{}
-	closed bool
-}
-
-func (w *gatedWriter) Write(p []byte) (int, error) {
-	<-w.gate
-	return w.multyBytesWriter.Write(p)
-}
-
-func (w *gatedWriter) Close() { w.closed = true }
-
 func TestPagedWriterCloseWaitsBeforeClosingParent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		parent := &gatedWriter{multyBytesWriter: multyBytesWriter{pageSize: 4}, gate: make(chan struct{})}
-		w := NewPagedWriter(context.WithoutCancel(t.Context()), parent, true, 4)
-		for i := range 40 {
-			require.NoError(t, w.Add(fmt.Appendf(nil, "k %d", i), fmt.Appendf(nil, "v %d", i)))
-		}
-		synctest.Wait()
+	for _, tc := range []struct {
+		name  string
+		pages int
+		err   error
+	}{
+		{"success", 10, nil},
+		{"write error", 3, errors.New("write failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				parent := &stuckWriter{multyBytesWriter: multyBytesWriter{pageSize: 4}, release: make(chan struct{}), err: tc.err}
+				w := NewPagedWriter(context.WithoutCancel(t.Context()), parent, true, 4)
+				for i := range tc.pages * parent.pageSize {
+					require.NoError(t, w.Add(fmt.Appendf(nil, "k %d", i), fmt.Appendf(nil, "v %d", i)))
+				}
+				synctest.Wait()
 
-		go w.Close()
-		synctest.Wait()
-		assert.False(t, parent.closed, "parent closed while a write to it is running")
+				go w.Close()
+				synctest.Wait()
+				assert.False(t, parent.closed, "parent closed while a write to it is running")
 
-		close(parent.gate)
-		synctest.Wait()
-		assert.True(t, parent.closed)
-	})
+				close(parent.release)
+				synctest.Wait()
+				assert.True(t, parent.closed)
+			})
+		})
+	}
 }
