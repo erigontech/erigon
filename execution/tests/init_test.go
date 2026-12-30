@@ -30,7 +30,7 @@ import (
 var cornersDir = filepath.Join(".", "test-corners")
 
 func TestMatcherWhitelist(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Clean(t.TempDir())
 	fixture := []byte(`{"case":{"in":"VALID","out":"0x80"}}`)
 	for _, name := range []string{"invalidRLPTest.json", "validRLPTest.json"} {
 		if err := os.WriteFile(filepath.Join(dir, name), fixture, 0o600); err != nil {
