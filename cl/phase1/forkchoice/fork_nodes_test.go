@@ -154,7 +154,7 @@ func TestForkNodesDoesNotUseStoreCheckpointsForAncestorAnchor(t *testing.T) {
 	orphanRoot := common.Hash{0xcc}
 	addForkNodesTestBlock(f, graph, orphanRoot, anchorRoot, 65)
 	f.weights = make(map[common.Hash]uint64)
-	f.accountWeights(map[common.Hash]uint64{orphanRoot: 32}, f.weights, justifiedRoot, orphanRoot)
+	f.accountWeights(map[common.Hash]uint64{orphanRoot: 32}, f.weights, nil, justifiedRoot, orphanRoot)
 
 	require.Equal(t, []ForkNode{{
 		Slot: 65, BlockRoot: orphanRoot, ParentRoot: anchorRoot,
