@@ -143,15 +143,6 @@ func BenchmarkEF(b *testing.B) {
 			require.Equal(b, uint64(1_230), n)
 		}
 	})
-	b.Run("naive reverse iterator", func(b *testing.B) {
-		for b.Loop() {
-			it := naiveReverseIterator(ef)
-			for it.HasNext() {
-				_, err := it.Next()
-				require.NoError(b, err)
-			}
-		}
-	})
 	b.Run("reverse iterator", func(b *testing.B) {
 		for b.Loop() {
 			it := ef.ReverseIterator()

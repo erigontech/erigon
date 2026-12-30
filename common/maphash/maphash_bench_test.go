@@ -40,27 +40,6 @@ func BenchmarkLRUGet(b *testing.B) {
 	}
 }
 
-func BenchmarkMaphashMapSet(b *testing.B) {
-	SetSeed(42)
-	m := NewMap[int]()
-	key := []byte("benchmark-key-that-is-48-bytes-long-like-pubkey!")
-
-	for b.Loop() {
-		m.Set(key, 123)
-	}
-}
-
-func BenchmarkMaphashMapGet(b *testing.B) {
-	SetSeed(42)
-	m := NewMap[int]()
-	key := []byte("benchmark-key-that-is-48-bytes-long-like-pubkey!")
-	m.Set(key, 123)
-
-	for b.Loop() {
-		m.Get(key)
-	}
-}
-
 func BenchmarkMaphashMapSetManyKeys(b *testing.B) {
 	SetSeed(42)
 

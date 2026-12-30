@@ -32,11 +32,8 @@ import (
 	"github.com/erigontech/erigon/db/kv/stream"
 )
 
-// BenchmarkMapTxNum2BlockNumIter measures the cursor open/close cost for Min+Max
-// on each block change inside the TxNums2BlockNums iterator.
-//
-// CurrentCursorPerCall: baseline — 2 new cursors per block change (Min + Max)
-// SharedCursorForMinMax: optimized — 1 cursor reused for the iterator's lifetime
+// BenchmarkMapTxNum2BlockNumIter measures the TxNums2BlockNums iterator when
+// every txNum starts a new block.
 //
 // Run with:
 //
@@ -82,8 +79,6 @@ func BenchmarkMapTxNum2BlockNumIter(b *testing.B) {
 	defer tx.Rollback()
 	b.Cleanup(tx.Rollback)
 
-	// Benchmark 1: baseline
-	// Min() and Max() each open their own kv.MaxTxNum cursor on every block change.
 	b.Run("CurrentCursorPerCall", func(b *testing.B) {
 		b.ReportAllocs()
 		for i := 0; i < b.N; i++ {
@@ -94,42 +89,6 @@ func BenchmarkMapTxNum2BlockNumIter(b *testing.B) {
 				}
 			}
 			it.Close()
-		}
-	})
-
-	// Benchmark 2: optimized path
-	// A single cursor is opened once and passed to each MaxTxNum call
-	// (equivalent to Min/Max with a shared cursor).
-	// FindBlockNum still opens its own cursor for binary search (not optimized here).
-	b.Run("SharedCursorForMinMax", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			c, err := tx.Cursor(kv.MaxTxNum) //nolint:gocritic // in bench loop; closed explicitly at end of each iteration
-			if err != nil {
-				b.Fatal(err)
-			}
-			var maxTxNumInBlock uint64
-			for _, txNum := range txNumsPerBlock {
-				if txNum > maxTxNumInBlock {
-					blockNum, _, err := TxNums.FindBlockNum(ctx, tx, txNum)
-					if err != nil {
-						b.Fatal(err)
-					}
-					// Min: MaxTxNum(blockNum-1)+1 — shared cursor
-					if blockNum > 0 {
-						if _, _, err := DefaultTxBlockIndexInstance.MaxTxNum(ctx, tx, c, blockNum-1); err != nil {
-							b.Fatal(err)
-						}
-					}
-					// Max: MaxTxNum(blockNum) — shared cursor
-					max, _, err := DefaultTxBlockIndexInstance.MaxTxNum(ctx, tx, c, blockNum)
-					if err != nil {
-						b.Fatal(err)
-					}
-					maxTxNumInBlock = max
-				}
-			}
-			c.Close()
 		}
 	})
 }

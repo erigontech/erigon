@@ -47,20 +47,6 @@ func BenchmarkCallerFuncHandler(b *testing.B) {
 	}
 }
 
-func BenchmarkLogfmtNoCtx(b *testing.B) {
-	r := Record{
-		Time: time.Now(),
-		Lvl:  LvlInfo,
-		Msg:  "test message",
-		Ctx:  []any{},
-	}
-
-	logfmt := LogfmtFormat()
-	for b.Loop() {
-		logfmt.Format(&r)
-	}
-}
-
 func BenchmarkJsonNoCtx(b *testing.B) {
 	r := Record{
 		Time: time.Now(),

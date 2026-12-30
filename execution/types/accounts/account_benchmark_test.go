@@ -28,54 +28,6 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 )
 
-func BenchmarkEncodingLengthForStorage(b *testing.B) {
-	accountCases := []struct {
-		name string
-		acc  *Account
-	}{
-		{
-			name: "EmptyAccount",
-			acc: &Account{
-				Nonce:    0,
-				Balance:  uint256.Int{},
-				Root:     empty.RootHash, // extAccount doesn't have Root value
-				CodeHash: EmptyCodeHash,  // extAccount doesn't have CodeHash value
-			},
-		},
-
-		{
-			name: "AccountEncodeWithCode",
-			acc: &Account{
-				Nonce:    2,
-				Balance:  *uint256.NewInt(1000),
-				Root:     common.HexToHash("0000000000000000000000000000000000000000000000000000000000000021"),
-				CodeHash: InternCodeHash(crypto.Keccak256Hash([]byte{1, 2, 3})),
-			},
-		},
-
-		{
-			name: "AccountEncodeWithCodeWithStorageSizeHack",
-			acc: &Account{
-				Nonce:    2,
-				Balance:  *uint256.NewInt(1000),
-				Root:     common.HexToHash("0000000000000000000000000000000000000000000000000000000000000021"),
-				CodeHash: InternCodeHash(crypto.Keccak256Hash([]byte{1, 2, 3})),
-			},
-		},
-	}
-
-	b.ResetTimer()
-	for _, test := range accountCases {
-		b.Run(fmt.Sprint(test.name), func(b *testing.B) {
-			var length uint
-			for b.Loop() {
-				length = test.acc.EncodingLengthForStorage()
-			}
-			fmt.Fprint(io.Discard, length)
-		})
-	}
-}
-
 func BenchmarkEncodingLengthForHashing(b *testing.B) {
 	accountCases := []struct {
 		name string
