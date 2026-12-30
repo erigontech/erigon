@@ -1,79 +1,157 @@
 # Erigon v3.9.1 — Xenial Xyloid — TBD
 
 **Upgrade mainnet nodes running Caplin before 7 January 2027 at 06:27:35 UTC.**
-At epoch `501248`, Caplin stops accepting attester slashings under EIP-8560. Erigon 3.9.0
-waits until the Gloas fork on 26 January, so it can accept blocks that upgraded nodes reject.
-If you use an external consensus client, check that it supports the earlier activation
-(#28424) — by @domiwei
+At epoch `501248`, [EIP-8560](https://eips.ethereum.org/EIPS/eip-8560) requires Caplin to reject
+blocks containing attester slashings. Erigon 3.9.0 waits until Gloas on 26 January. Versions
+3.8.3 and 3.7.1 do not enforce this rule. These versions can accept or propose blocks that
+upgraded nodes reject.
 
-### Changes for operators and validators
+**Upgrade Caplin on Hoodi and Sepolia as soon as possible.** Erigon 3.9.0 already rejects
+these blocks by default, so it can fall off the chain while they are still valid. The rule takes
+effect on 7 January 2027 at 06:30:48 UTC on Hoodi (epoch `148672`) and 06:32:00 UTC on Sepolia
+(epoch `373880`).
 
-- **Health checks.** Review any monitor or load balancer that requires HTTP 200 from
-  `GET /eth/v1/node/health`. An optimistic head or an external execution client unreachable
-  for at least one slot now gives HTTP 206 by default. You can override that code with
-  `syncing_status`. Check `is_optimistic` and `el_offline` on `GET /eth/v1/node/syncing`
-  to tell the two cases apart. From Gloas on, Caplin without an execution client always
-  reports an optimistic head (#28710) — by @domiwei
-- **Validator duties.** Caplin returns HTTP 503 for duties when most peers report heads
-  more than one epoch ahead of the local head. A network-wide pause alone does not trigger
-  this check (#28186, #28336) — by @domiwei
-- **Historical duties.** Missing active validator indices for an old epoch now give HTTP 500
-  instead of a successful response with an empty list of attester duties (#28505) — by @domiwei
-- **Custom networks.** Caplin reads `SLOT_DURATION_MS` and rejects a zero `SLOTS_PER_EPOCH`
-  (#28674) — by @awskii. If `ATTESTER_SLASHINGS_DISABLED_EPOCH` is absent, EIP-8560 still
-  starts at Gloas (#28424) — by @domiwei
+Remove `--caplin.accept-attester-slashings` if you set it. This flag keeps Caplin accepting
+attester slashings after activation. If you use an external consensus client, check that it
+follows the same schedule for your network (#28424) — by @domiwei
 
-### Execution and sync
+We recommend this release for all users. You can upgrade from 3.9.0 without a chain re-sync.
 
-- **Parallel execution.** If the executor stops before a batch is complete, the consensus
-  client can retry the request. Previously, the Engine API could report a valid block as
-  invalid (#28185) — by @domiwei
-- **State reads.** Parallel execution checks that account fields still come from the expected
-  version (#28727) — by @lystopad. Erigon tracks the reads used to remove empty accounts and
-  avoids a retry loop when reading code from a contract recreated before Cancun
+### Breaking changes and upgrade notes
+
+- **Health checks.** Check monitors and load balancers that require HTTP 200 from the Beacon
+  API. Both `GET /eth/v1/node/health` and `GET /` now return HTTP 206 by default when the head
+  is optimistic, failed dial attempts to an external execution client span at least one slot,
+  or most sampled outbound peers are more than one epoch ahead. A single failed dial followed
+  by idle time does not mark the client offline. Use `syncing_status` to override the response
+  code. Check `is_optimistic`, `el_offline` and `is_syncing` on `GET /eth/v1/node/syncing`.
+  Other causes of head lag can also set `is_syncing` (#28710, #28186) — by @domiwei
+- **Validator requests.** When most sampled outbound peers are more than one epoch ahead,
+  Caplin returns HTTP 503 for validator duties, attestation data, payload attestation data
+  and block production. A network-wide pause alone does not trigger this check
+  (#28186) — by @domiwei
+- **Optimistic blocks.** Without an execution client, Caplin now reports unverified post-Merge
+  heads as optimistic even before Gloas, except for the trusted checkpoint. Attestation data,
+  v2 aggregate attestations and sync committee contributions for an optimistic block return
+  HTTP 503 (#28808) — by @f0ster, @awskii
+- **Historical data.** If active validator indices are missing for an old epoch, attester
+  duties now return HTTP 500 and `GET /eth/v1/beacon/states/{state_id}/committees` returns
+  HTTP 404. Both previously returned empty results with HTTP 200 (#28505) — by @domiwei
+- **Blob requests.** On nodes that keep all columns, `GET /eth/v1/beacon/blobs/{block_id}`
+  can now return HTTP 404 instead of an empty list for a Fulu block with blob commitments
+  inside the retention window when its columns are missing (#28166) — by @domiwei
+- **Custom networks.** Check your Caplin configuration before upgrading. Erigon 3.9.0 ignored
+  `SLOT_DURATION_MS`. Setting it to `6000` alone now selects six-second slots. Caplin refuses
+  to start if the duration is not a whole number of seconds, conflicts with `SECONDS_PER_SLOT`,
+  falls outside 1–3,600 seconds or if `SLOTS_PER_EPOCH` is zero (#28674) — by @awskii.
+  If `ATTESTER_SLASHINGS_DISABLED_EPOCH` is absent, EIP-8560 starts at Gloas (#28424) — by @domiwei
+- **Peer discovery.** On first start, Erigon clears the old discovery database when upgrading
+  it from version 10 to 11. Erigon rejects non-canonical RLP in node records, keeps newer peer
+  records and protects a replacement connection when an old connection closes or a write fails
+  (#28781) — by @AskAlexSharov, @yashhhhapexxxx, @tcoratger, @awskii
+- **Returning to 3.8.** Restore the backup you made before upgrading to 3.9. Removing
+  `chaindata/` leaves snapshots that 3.8 cannot read. See the
+  [upgrade guide](https://docs.erigon.tech/get-started/installation/upgrading)
+  (#28299, #28698) — by @VBulikov
+
+### Execution and Engine API
+
+- **Historical blocks.** Erigon fixes a retry loop and an incorrect state root that could
+  prevent it from importing valid pre-Cancun blocks involving `SELFDESTRUCT`. This matters
+  when replaying old blocks and on custom chains without Cancun
   (#28642) — by @awskii, @tcoratger, @AskAlexSharov
-- **Commitment.** Trie workers can finish even when the database has reached its limit on
-  concurrent read transactions (#28179) — by @awskii
+- **Parallel execution.** If a batch stops before it finishes, the consensus client can retry.
+  Previously, the Engine API could report a valid block as invalid (#28185) — by @yperbasis,
+  @domiwei. Parallel execution also checks that account fields still come from the expected
+  version (#28727) — by @lystopad
+- **System calls.** Erigon clears transient storage before each system call so one call cannot
+  see another's temporary values (#28771) — by @chiranjeev13, @awskii
+- **Fork choice.** Erigon checks the safe and finalized hashes before committing catch-up
+  batches. A payload whose fork point is below the unwind limit now gets `ACCEPTED`
+  (#28773) — by @yashhhhapexxxx, @Ekin-Kahraman, @awskii
+- **Payload validation.** `newPayload` checks `blobGasUsed` before storing a payload. Erigon
+  checks cached header rejections on retries and no longer reports an unverified ancestor
+  as `latestValidHash` in an invalid response (#28807) — by @yperbasis, @awskii
+- **Engine API responses.** Erigon rejects incomplete fork choice and payload arguments,
+  preserves trailing `null` entries for unavailable bodies in a range and returns `null` from
+  `engine_getBlobsV2` through `V4` while syncing (#28777) — by @yashhhhapexxxx, @tcoratger, @awskii
+- **Commitment.** Trie workers can finish when the database reaches its read transaction
+  limit (#28179) — by @awskii. Erigon checks field lengths during warmup and rejects malformed
+  proof keys without panicking (#28778) — by @tcoratger, @awskii
 
 ### Caplin
 
 - **Finality.** Fork choice keeps the finalized block and its children, returns the anchor
-  block's finality checkpoints and clears a previous failure when a block imports successfully
-  (#28648, #28498, #28528, #28590) — by @awskii. A local failure to save finalized state
-  no longer rolls back fork choice or bans the peer that sent the block (#28655) — by @domiwei
-- **Data availability.** Caplin reports whether blob data is available independently of the
-  payload envelope (#28625) — by @awskii. It advertises the earliest stored column slot at
-  startup and recovers missing blobs after a partial import of Fulu columns from the execution
-  client (#28166, #28586) — by @domiwei
-- **Gloas recovery.** Caplin requests columns before the block's payload envelope arrives
-  and can recover missing envelopes outside the chain-tip stage (#28689, #28651) — by @domiwei
-- **Column sidecars.** Caplin validates sidecars before reading archive storage. It keeps
-  validated sidecars after a failed write and retries deferred broadcasts when the queue
-  fills (#28326, #28216, #28313) — by @domiwei
+  block's finality checkpoints and clears a previous failure after a successful import. It
+  preserves payload verdicts when rejecting blocks below the anchor or pruning boundary
+  (#28648, #28498, #28528, #28590, #28802) — by @awskii. A local failure to save finalized
+  state no longer rolls back fork choice or bans the peer (#28655) — by @RyoKusnadi, @domiwei
+- **Beacon API.** Responses include `Vary: Accept` where formats are negotiated. The v2 pool
+  endpoints report the fork version, `node/peers` includes `meta.count` and successful publishes
+  return HTTP 200 with an empty body. Caplin rejects JSON blocks from the wrong fork without
+  panicking (#28782) — by @yash251, @awskii
+- **Data availability.** Caplin reports blob availability independently of the payload
+  envelope (#28625) — by @awskii. At startup it advertises the later of the earliest stored
+  column slot and the retention floor. If storage is empty or the lookup fails, it advertises
+  no past columns. Caplin recovers missing blobs after a partial import of Fulu columns from
+  the execution client (#28166, #28586) — by @domiwei
+- **Gloas envelopes.** Caplin requests columns before the envelope arrives and downloads and
+  imports missing envelopes in the background so the chain-tip stage can continue
+  (#28689, #28651) — by @awskii, @domiwei. A forged copy no longer displaces a valid signed
+  envelope (#28538) — by @awskii
+- **Gloas column sidecars.** Caplin validates sidecars before reading archive storage. If a
+  write fails, it keeps validated sidecars that had to wait for their block. It retries
+  deferred broadcasts when the queue fills (#28326, #28216, #28313) — by @awskii, @domiwei
 - **Fork transitions.** Caplin keeps the previous gossip topics for two epochs after a fork
   and publishes blocks and sidecars using the fork digest for the block's slot
   (#28652, #28653) — by @domiwei
-- **Peer traffic.** Caplin bounds the number of blocks waiting for a parent, applies envelope
-  limits before marking messages as seen and avoids penalizing peers for rejected batch
-  charges (#28187, #28752, #28654) — by @domiwei
+- **Peer traffic.** Caplin limits and prioritizes gossip blocks waiting for a parent, applies
+  envelope limits before marking messages as seen and avoids penalizing peers for rejected
+  batch charges (#28187, #28336, #28752, #28654) — by @yashhhhapexxxx, @domiwei
 - **Sync committees.** Caplin accepts valid sync contributions even when it has no local
   proposer (#28656) — by @domiwei
 
+### Snapshots and database
+
+- **Archive backfill.** Caplin downloads missing block bodies again. Snapshot merges skip
+  ranges with gaps so uncovered blocks remain available (#28776) — by @yash251, @awskii
+- **State snapshots.** Erigon aligns state dumps with segment boundaries and recovers missing
+  indexes without overwriting existing state segments (#28801) — by @awskii
+- **Database reads and writes.** Erigon preserves indexes shared by snapshot files, reports
+  failed page writes and keeps cursor positions across transaction renewals
+  (#28772) — by @Ekin-Kahraman, @awskii. It closes files if a compressor or cursor fails to
+  open during collation (#28774) — by @awskii
+
+### Transaction pool
+
+- A stalled sentry no longer holds up transaction broadcasts to other sentries. The pool rejects
+  negative limits and stops waiting for chain configuration on shutdown
+  (#28779) — by @Ekin-Kahraman, @zpoken-dev, @awskii
+- The pool checks blob sidecars even on duplicate transactions and on requested replies whose
+  transaction became known while the request was in flight (#28810) — by @yperbasis,
+  @yashhhhapexxxx, @awskii
+
 ### RPC and tracing
 
-- **GraphQL.** Block queries reject numbers above `MaxInt64`. Range queries also reject
-  reversed ranges and requests that exceed the block limit (#28543, #28615) — by @lystopad
+- **GraphQL.** Block, block range and account queries reject block numbers above `MaxInt64`
+  (#28543, #28615) — by @lystopad
+- **Block hashes.** Debug traces use the parent hash directly and cache canonical hashes for
+  older blocks instead of walking back through intermediate headers. Calls and `trace_*`
+  read hashes from the state view. Nested calls propagate state read errors
+  (#28476, #28809) — by @awskii
+- **JSON-RPC.** `eth_getBlockReceipts` returns `null` for a non-canonical block hash. Erigon
+  validates block overrides and fee inputs, reports storage errors on block lookups by hash
+  and honors the client's trace timeout in the struct logger (#28780) — by @tcoratger,
+  @takinanton, @yash251, @Olexandr88, @lupin012, @awskii
 - **Tracing.** Replays for `stateDiff` preserve storage wipes between transactions
-  (#28467) — by @pjdurden. Debug traces read each requested block header once per
-  `BLOCKHASH` operation (#28476) — by @awskii
+  (#28467) — by @pjdurden
 - **RPC performance.** `eth_getLogs` checks once per block whether receipts can be cached.
   `eth_createAccessList` reuses its read-set maps across runs (#28305, #28306) — by @lupin012
 
 ### Documentation and tooling
 
-- The upgrade guide covers the move from 3.8 to 3.9 and corrects the downgrade instructions
-  (#28299, #28698) — by @VBulikov. The RPC reference clarifies edge cases for `eth`, `debug`
-  and `trace` methods (#28412, #28572) — by @lupin012
+- The RPC reference clarifies edge cases for `eth`, `debug` and `trace` methods
+  (#28412, #28572) — by @lupin012
 - The documentation site and trace tests include npm dependency security updates
   (#28290, #28169) — by @lystopad
 
@@ -145,7 +223,8 @@ and restart with the same data directory.
   deletes `chaindata/`, `heimdall/` and `polygon-bridge/`. Neither `--keep-local-snapshots` nor the
   deprecated `--local=false` protects the database (#25104) — by @awskii
 - **Downgrading.** Erigon 3.8 and its local `rpcdaemon` cannot open a database upgraded to schema
-  7.1.0. To go back, restore your backup or rebuild the database with the older version
+  7.1.0. To go back, restore the backup you made before upgrading. Removing only `chaindata/`
+  leaves snapshot files that 3.8 cannot read
   (#25304) — by @AskAlexSharov
 - **Custom storage layouts.** If you kept the old database without its commitment files, use
   `--experimental.commitment-v3=false` for Erigon and `ERIGON_COMMITMENT_V3=false` for standalone

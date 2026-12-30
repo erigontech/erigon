@@ -34,7 +34,6 @@ Non-personal prefixes that show up for cross-cutting work:
 ## Choosing a base branch
 
 - Bug for current stable release → base on `release/3.9`
-- Fix for the next feature release → base on `main`
-- New feature → base on `main`
+- New feature or fix for the next feature release → base on `main`
 - Backport / cherry-pick → branch off the target release branch, prefix the PR title with `[rX.Y]` (e.g. `[r3.9]`)
 - A bug present on several maintained release lines may need a backport per line — check each `release/X.Y` for the affected code before assuming one backport covers it
