@@ -93,6 +93,27 @@ func TestEliasFanoSeekBoundaries(t *testing.T) {
 	})
 }
 
+func TestFirstJump(t *testing.T) {
+	for _, first := range []uint64{0, 1, 63, 64, 127, 1000001} {
+		const count = 256
+		ef := NewEliasFano(count, first+count-1)
+		for i := range uint64(count) {
+			ef.AddOffset(first + i)
+		}
+		ef.Build()
+		data := ef.AppendBytes(nil)
+		ef, _ = ReadEliasFano(data)
+		require.Equal(t, first, Min(data))
+		require.Equal(t, first, ef.Min())
+		for _, target := range []uint64{first / 2, first, first + 1, first + count - 1} {
+			value, pos, ok := ef.Seek(target)
+			require.True(t, ok)
+			require.Equal(t, max(first, target), value)
+			require.Equal(t, value-first, pos)
+		}
+	}
+}
+
 func TestEliasFanoSeek(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
