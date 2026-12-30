@@ -327,10 +327,9 @@ func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend Ora
 	baseFee := block.BaseFee()
 	coinbase := block.Coinbase()
 
-	limit = min(max(limit, 0), len(block.Transactions()))
 	tips := make([]uint256.Int, 0, limit)
 	consider := func(tx types.Transaction, tip uint256.Int) {
-		if limit == 0 || (ignoreUnder != nil && tip.Lt(ignoreUnder)) {
+		if ignoreUnder != nil && tip.Lt(ignoreUnder) {
 			return
 		}
 		if len(tips) == limit && !tip.Lt(&tips[limit-1]) {

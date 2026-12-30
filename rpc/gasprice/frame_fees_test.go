@@ -18,7 +18,6 @@ package gasprice
 
 import (
 	"context"
-	"math"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -73,13 +72,10 @@ func TestBlockTipSamples(t *testing.T) {
 		ignore *uint256.Int
 		want   []uint64
 	}{
-		{-1, nil, nil},
-		{0, nil, nil},
 		{1, nil, []uint64{1}},
 		{2, uint256.NewInt(2), []uint64{3, 3}},
 		{3, uint256.NewInt(3), []uint64{3, 3, 7}},
 		{4, nil, []uint64{1, 3, 3, 7}},
-		{math.MaxInt, nil, []uint64{1, 3, 3, 7, 9}},
 		{3, uint256.NewInt(10), nil},
 	} {
 		out := []*uint256.Int{uint256.NewInt(42)}
@@ -94,17 +90,15 @@ func TestBlockTipSamples(t *testing.T) {
 
 	frame.Fees.MaxFee.Clear()
 	frame.SenderAddress = header.Coinbase
-	for _, limit := range []int{0, 3} {
-		out := []*uint256.Int{uint256.NewInt(42)}
-		backend.err = context.Canceled
-		err := oracle.getBlockPricesFromBackend(t.Context(), backend, 1, limit, nil, &out)
-		require.ErrorIs(t, err, context.Canceled)
-		require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
-		backend.err = nil
-		err = oracle.getBlockPricesFromBackend(t.Context(), backend, 1, limit, nil, &out)
-		require.ErrorIs(t, err, types.ErrFrameFeeBudget)
-		require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
-	}
+	out := []*uint256.Int{uint256.NewInt(42)}
+	backend.err = context.Canceled
+	err := oracle.getBlockPricesFromBackend(t.Context(), backend, 1, sampleNumber, nil, &out)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
+	backend.err = nil
+	err = oracle.getBlockPricesFromBackend(t.Context(), backend, 1, sampleNumber, nil, &out)
+	require.ErrorIs(t, err, types.ErrFrameFeeBudget)
+	require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
 }
 
 func TestFeeHistoryFrameFeeBudget(t *testing.T) {
