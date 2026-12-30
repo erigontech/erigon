@@ -20,6 +20,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"sync"
@@ -571,4 +572,77 @@ func TestTxCursorOps(t *testing.T) {
 		got[i] = string(reply.K) + string(reply.V)
 	}
 	require.Equal(t, want, got)
+}
+
+// lockCheckDB opens transactions whose cursors call check on every use.
+type lockCheckDB struct {
+	kv.TemporalRoDB
+	check func()
+}
+
+type lockCheckTx struct {
+	kv.TemporalTx
+	check func()
+}
+
+type lockCheckCursor struct {
+	kv.Cursor
+	check func()
+}
+
+func (db lockCheckDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the server rolls it back
+	return lockCheckTx{tx, db.check}, err
+}
+
+func (tx lockCheckTx) Cursor(table string) (kv.Cursor, error) {
+	c, err := tx.TemporalTx.Cursor(table) //nolint:gocritic // the stream closes it
+	return lockCheckCursor{c, tx.check}, err
+}
+
+func (c lockCheckCursor) First() ([]byte, []byte, error) {
+	c.check()
+	return c.Cursor.First()
+}
+
+func (c lockCheckCursor) Close() {
+	c.check()
+	c.Cursor.Close()
+}
+
+// TestTxCursorCallsHoldTxLock checks that the cursor calls of a stream run under the lock of their transaction, which
+// unary requests on the same transaction take.
+func TestTxCursorCallsHoldTxLock(t *testing.T) {
+	var s *KvServer
+	calls := 0
+	s = NewKvServer(t.Context(), lockCheckDB{temporaltest.NewTestDB(t, datadir.New(t.TempDir())), func() {
+		calls++
+		tx, ok := s.lookupTx(1)
+		if !ok || tx.TryLock() {
+			if ok {
+				tx.Unlock()
+			}
+			t.Error("cursor call without the transaction lock")
+		}
+	}}, nil, nil, log.New())
+	stream := &scriptedTxStream{ctx: t.Context()}
+	for _, op := range []remoteproto.Op{remoteproto.Op_OPEN, remoteproto.Op_FIRST, remoteproto.Op_CLOSE} {
+		stream.recv = append(stream.recv, func() *remoteproto.Cursor {
+			return &remoteproto.Cursor{Op: op, Cursor: 1, BucketName: kv.DatabaseInfo}
+		})
+	}
+	require.NoError(t, s.Tx(stream))
+	require.Equal(t, 2, calls)
+}
+
+// TestWithAfterRollback checks a request that found its transaction before a rollback, and gets the lock after it.
+func TestWithAfterRollback(t *testing.T) {
+	s := NewKvServer(t.Context(), temporaltest.NewTestDB(t, datadir.New(t.TempDir())), nil, nil, log.New())
+	id, err := s.begin(t.Context())
+	require.NoError(t, err)
+	tx, _ := s.lookupTx(id)
+	s.rollback(id)
+	s.txs[id] = tx // as the request sees it
+	_, err = s.Range(t.Context(), &remoteproto.RangeReq{TxId: id, Table: kv.DatabaseInfo, OrderAscend: true, Limit: -1})
+	require.ErrorContains(t, err, fmt.Sprintf("txn %d already rollback", id))
 }

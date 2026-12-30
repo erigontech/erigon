@@ -15,6 +15,7 @@ type P2PManager interface {
 	Pubsub() *pubsub.PubSub
 	Host() host.Host
 	SetDialPolicy(func(peer.ID) bool)
+	SetRefusePolicy(func(peer.ID) bool)
 	BandwidthCounter() *metrics.BandwidthCounter
 	UDPv5Listener() *discover.UDPv5
 	SetENRAttSubnets(subnets []uint64)

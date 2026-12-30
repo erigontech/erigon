@@ -55,8 +55,8 @@ func TestBuildBlockReadsMarshalledBlock(t *testing.T) {
 
 	r := &queryResolver{}
 	got, err := r.buildBlock(map[string]any{
-		"block":    marshalled,
-		"ommers":   []*ethapi.RPCBlock{ethapi.RPCMarshalBlock(types.NewBlockWithHeader(uncle, nil), false, false)},
+		"block":    &jsonrpc.GraphQLBlock{RPCBlock: marshalled},
+		"ommers":   []*jsonrpc.GraphQLBlock{jsonrpc.NewGraphQLOmmer(uncle)},
 		"receipts": []*jsonrpc.GraphQLReceipt{},
 		"withdrawals": []jsonrpc.GraphQLWithdrawal{{
 			Index:     7,
@@ -113,7 +113,7 @@ func TestBuildBlockHandlesPendingBlock(t *testing.T) {
 
 	r := &queryResolver{}
 	got, err := r.buildBlock(map[string]any{
-		"block":    marshalled,
+		"block":    &jsonrpc.GraphQLBlock{RPCBlock: marshalled},
 		"receipts": []*jsonrpc.GraphQLReceipt{},
 	}, true)
 	require.NoError(t, err)
@@ -133,7 +133,7 @@ func TestBuildBlockRejectsUnexpectedWithdrawalsType(t *testing.T) {
 
 	r := &queryResolver{}
 	_, err := r.buildBlock(map[string]any{
-		"block":       ethapi.RPCMarshalBlock(block, true, false),
+		"block":       &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, true, false)},
 		"receipts":    []*jsonrpc.GraphQLReceipt{},
 		"withdrawals": []map[string]any{{"index": hexutil.Uint64(7)}},
 	}, true)
@@ -148,7 +148,7 @@ func TestBuildBlockRejectsUnexpectedOmmersType(t *testing.T) {
 
 	r := &queryResolver{}
 	_, err := r.buildBlock(map[string]any{
-		"block":  ethapi.RPCMarshalBlock(block, false, false),
+		"block":  &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)},
 		"ommers": []common.Hash{{1}},
 	}, false)
 	require.ErrorContains(t, err, "unexpected ommers type")

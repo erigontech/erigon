@@ -2,6 +2,10 @@
 
 package model
 
+import (
+	"github.com/erigontech/erigon/execution/types"
+)
+
 type AccessTuple struct {
 	Address     string   `json:"address"`
 	StorageKeys []string `json:"storageKeys"`
@@ -43,6 +47,10 @@ type Block struct {
 	BlobGasUsed       *uint64        `json:"blobGasUsed,omitempty"`
 	ExcessBlobGas     *uint64        `json:"excessBlobGas,omitempty"`
 	Withdrawals       []*Withdrawal  `json:"withdrawals,omitempty"`
+	// SourceBlock is what raw encodes. It is nil for an ommer: only its header is in the block that has it.
+	SourceBlock *types.Block `json:"-"`
+	// SourceHeader is what rawHeader encodes.
+	SourceHeader *types.Header `json:"-"`
 }
 
 type BlockFilterCriteria struct {
@@ -132,6 +140,10 @@ type Transaction struct {
 	MaxFeePerBlobGas     *string        `json:"maxFeePerBlobGas,omitempty"`
 	BlobGasUsed          *uint64        `json:"blobGasUsed,omitempty"`
 	BlobGasPrice         *string        `json:"blobGasPrice,omitempty"`
+	// SourceReceipt is what rawReceipt encodes. It is nil for a pooled transaction.
+	SourceReceipt *types.Receipt `json:"-"`
+	// SourceTransaction is what raw encodes.
+	SourceTransaction types.Transaction `json:"-"`
 }
 
 type Withdrawal struct {

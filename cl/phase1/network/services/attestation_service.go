@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -48,32 +49,6 @@ var (
 	computeSubnetForAttestation  = subnets.ComputeSubnetForAttestation
 	computeCommitteeCountPerSlot = subnets.ComputeCommitteeCountPerSlot
 )
-
-// maxValidationEpoch is the newest epoch whose shuffling the head state's own RANDAO mix serves. The older edge is
-// the shared gossip slot window, which already ran, and a target checkpoint state serves the epochs it admits.
-func maxValidationEpoch(headState *state.CachingBeaconState, highestSeenSlot, currentSlot uint64, stallApplies bool) uint64 {
-	headEpoch := state.Epoch(headState)
-	currEpoch := headEpoch
-	clockEpoch := max(currentSlot, highestSeenSlot) / headState.BeaconConfig().SlotsPerEpoch
-	if clockEpoch > headEpoch {
-		currEpoch = headEpoch + 1
-	}
-	// Shuffling for headEpoch+2 uses the head epoch's final RANDAO mix, provided no later block has been selected; a
-	// block that lost fork choice can still hold HighestSeen above the head for the whole stall.
-	if clockEpoch > headEpoch+1 && (stallApplies || highestSeenSlot <= headState.Slot()) {
-		currEpoch = headEpoch + 2
-		if stallApplies {
-			currEpoch = forkchoice.StallHorizonEpoch(headEpoch)
-		}
-	}
-	return currEpoch
-}
-
-func validationEpochBound(headState *state.CachingBeaconState, headRoot common.Hash, syncedData synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, currentSlot, slot uint64) uint64 {
-	selectedRoot, _, ok := syncedData.SelectedHead()
-	stallApplies := ok && selectedRoot == headRoot && fc.StallObserved(currentSlot)
-	return maxValidationEpoch(headState, fc.HighestSeen(), max(currentSlot, slot), stallApplies)
-}
 
 // inGossipSlotWindow applies the [IGNORE] slot window that beacon_attestation_{subnet_id} and beacon_aggregate_and_proof
 // share, with both ends widened by MAXIMUM_GOSSIP_CLOCK_DISPARITY. eth_clock.AttestationGossipWindowEnded decides the
@@ -127,6 +102,14 @@ func beaconCommittee(
 	if target.Root == (common.Hash{}) {
 		return nil, 0, fmt.Errorf("%w: target block ancestor is unknown", ErrIgnore)
 	}
+	cached, err := fc.CachedTargetCommittees(target)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %w", ErrIgnore, err)
+	}
+	if cached != nil {
+		committee, committeesPerSlot = cached(slot, committeeIndex)
+		return committee, committeesPerSlot, nil
+	}
 	if verifyBeforeBuild != nil {
 		if err := verifyBeforeBuild(); err != nil {
 			return nil, 0, err
@@ -163,7 +146,23 @@ func claimTargetStateBuild(claims *lru.Cache[targetStateBuildClaim, struct{}], v
 	}
 }
 
+// ignoreIfHeadCanLackSigner ignores a vote whose signer has no key in a head state that does not build on the finalized
+// checkpoint. A validator is active only after its eligibility epoch is finalized, so any other head state has every
+// committee member.
+func ignoreIfHeadCanLackSigner(fc forkchoice.ForkChoiceStorageReader, headState *state.CachingBeaconState, headRoot common.Hash, err error) error {
+	if !errors.Is(err, raw.ErrInvalidValidatorIndex) {
+		return err
+	}
+	finalized := fc.FinalizedCheckpoint()
+	finalizedSlot := finalized.Epoch * headState.BeaconConfig().SlotsPerEpoch
+	if headState.Slot() < finalizedSlot || fc.Ancestor(headRoot, finalizedSlot).Root != finalized.Root {
+		return fmt.Errorf("%w: %w", ErrIgnore, err)
+	}
+	return err
+}
+
 func attestationSignatureData(
+	fc forkchoice.ForkChoiceStorageReader,
 	syncedData synced_data.SyncedData,
 	beaconCfg *clparams.BeaconChainConfig,
 	data *solid.AttestationData,
@@ -174,12 +173,12 @@ func attestationSignatureData(
 		domain []byte
 		pubKey common.Bytes48
 	)
-	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		// Committee members are active, so their indices were created before the finalized checkpoint and the head state has the same keys.
+	if err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
+		// Only finalized deposits create validators, so a head state that has this index has the same key.
 		var err error
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
-			return fmt.Errorf("unable to get public key: %w", err)
+			return ignoreIfHeadCanLackSigner(fc, headState, headRoot, fmt.Errorf("unable to get public key: %w", err))
 		}
 		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())
@@ -328,15 +327,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
 			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 		}
-		if clVersion >= clparams.GloasVersion {
-			// [New in Gloas] [REJECT] attestation.data.index < 2
-			if data.CommitteeIndex >= 2 {
-				return errors.New("attestation data index must be less than 2")
-			}
-		} else if data.CommitteeIndex != 0 {
-			// [REJECT] attestation.data.index == 0
-			return errors.New("committee index must be 0")
-		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -350,44 +340,32 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		data = att.Attestation.Data
 	}
 
-	// [REJECT] The block being voted for passes validation.
-	_, stored := s.forkchoiceStore.GetHeader(root)
-	if !stored && s.forkchoiceStore.FailedStateTransition(root) {
-		return fmt.Errorf("block %v failed validation", root)
-	}
-	// [REJECT] The committee index is within the expected range. The spec checks it before the slot window, whose
-	// IGNORE would spare the sender the penalty. The exact count needs a state, so only the limit for every state is
-	// checked here.
-	if stored && committeeIndex >= s.beaconCfg.MaxCommitteesPerSlot {
-		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, s.beaconCfg.MaxCommitteesPerSlot)
-	}
-	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
-		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
-	}
-
-	// The head state is needed only for the committee, which a vote with a wrong target never reaches.
-	targetMatches := targetEpoch == attEpoch
-	if targetMatches {
-		if err := s.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-			// If our head state is too far from the attestation epoch, committee
-			// computations will use a stale RANDAO mix and produce wrong results.
-			currentSlot := s.ethClock.GetCurrentSlot()
-			if maxEpoch := validationEpochBound(headState, headRoot, s.syncedDataManager, s.forkchoiceStore, currentSlot, slot); attEpoch > maxEpoch {
-				return fmt.Errorf("head epoch %d too far from attestation epoch %d (horizon=%d): %w",
-					state.Epoch(headState), attEpoch, maxEpoch, ErrIgnore)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
-	// (a client MAY queue attestations for processing once block is retrieved).
 	blockHeader, ok := s.forkchoiceStore.GetHeader(root)
 	// [REJECT] The block being voted for passes validation.
 	if !ok && s.forkchoiceStore.FailedStateTransition(root) {
 		return fmt.Errorf("block %v failed validation", root)
 	}
+	if !inGossipSlotWindow(s.beaconCfg, s.netCfg, s.ethClock, slot) {
+		return fmt.Errorf("not in propagation range: %w", ErrIgnore)
+	}
+
+	targetMatches := targetEpoch == attEpoch
+	if clVersion >= clparams.ElectraVersion {
+		if clVersion >= clparams.GloasVersion {
+			// [New in Gloas] [REJECT] attestation.data.index < 2
+			if att.SingleAttestation.Data.CommitteeIndex >= 2 {
+				return errors.New("attestation data index must be less than 2")
+			}
+		} else {
+			// [REJECT] attestation.data.index == 0
+			if att.SingleAttestation.Data.CommitteeIndex != 0 {
+				return errors.New("committee index must be 0")
+			}
+		}
+	}
+
+	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
+	// (a client MAY queue attestations for processing once block is retrieved).
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
 	// A reject penalizes the peer, so gossip for an unseen block is left to the block-seen IGNORE.
 	// The pool API rejects at once: it would wait for the block, and no block can fix a wrong target.
@@ -405,10 +383,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
 	}
-	// The block can be imported while this waits for the head state.
-	if committeeIndex >= s.beaconCfg.MaxCommitteesPerSlot {
-		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, s.beaconCfg.MaxCommitteesPerSlot)
-	}
 
 	var (
 		verifyBeforeBuild func() error
@@ -422,7 +396,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 			}
 			pubKey, signingRoot, err := attestationSignatureData(
-				s.syncedDataManager, s.beaconCfg, data, validatorIndex, targetEpoch,
+				s.forkchoiceStore, s.syncedDataManager, s.beaconCfg, data, validatorIndex, targetEpoch,
 			)
 			if err != nil {
 				return err
@@ -541,7 +515,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	// [REJECT] The signature of attestation is valid.
-	pubKey, signingRoot, err := attestationSignatureData(s.syncedDataManager, s.beaconCfg, data, vIndex, targetEpoch)
+	pubKey, signingRoot, err := attestationSignatureData(s.forkchoiceStore, s.syncedDataManager, s.beaconCfg, data, vIndex, targetEpoch)
 	if err != nil {
 		return err
 	}

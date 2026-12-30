@@ -615,9 +615,7 @@ func (evm *EVM) pickLoop() frameLoop {
 	tracer := evm.config.Tracer
 	debug := tracer != nil && (tracer.HasOpcodeHook() || tracer.HasGasChangeHook() || tracer.HasFaultHook())
 	trace := dbg.TraceInstructions && evm.intraBlockState.Trace()
-	// Contract proofs must consult their restricted jump table for every opcode.
-	// Both generated loops inline some instructions that proofs forbid.
-	if evm.pure || trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
+	if trace || dbg.TraceDynamicGas || (debug && !keepsFastPath(tracer)) {
 		loop := loopTraced
 		if debug {
 			loop |= loopDebug

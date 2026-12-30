@@ -46,7 +46,7 @@ func runOnParent(t *testing.T, r *ephemeralReplay, fx *blockreplay.Fixture) erro
 }
 
 func idleWorkers(r *ephemeralReplay) []*exec.WorkerContext {
-	if ws := r.cfg.workers.Load(); ws != nil {
+	if ws := r.cfg.cache.workers.Load(); ws != nil {
 		return slices.Clone(*ws)
 	}
 	return nil
@@ -152,10 +152,9 @@ func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
 func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	pe, _ := newResumeTestExec(t, newResumeTestDB(t), chain.AllProtocolChanges)
 	pe.workerCount = 1
-	pe.cfg.workers = new(atomic.Pointer[[]*exec.WorkerContext])
 	worker := exec.NewWorkerContext(t.Context(), true, nil, pe.cfg.db, pe.cfg.blockReader, pe.cfg.chainConfig, pe.cfg.genesis, pe.cfg.engine, pe.cfg.dirs, pe.logger)
-	putWorkers(pe.cfg.workers, []*exec.WorkerContext{worker})
-	t.Cleanup(func() { closeWorkers(takeWorkers(pe.cfg.workers, 1)) })
+	putWorkers(&pe.cfg.cache.workers, []*exec.WorkerContext{worker})
+	t.Cleanup(func() { closeWorkers(takeWorkers(&pe.cfg.cache.workers, 1)) })
 
 	pe.enableChaosMonkey = true
 	failure := errors.New("worker startup failed")
@@ -164,7 +163,7 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 	require.ErrorIs(t, err, failure)
 	finish(nil)
 
-	idle := pe.cfg.workers.Load()
+	idle := pe.cfg.cache.workers.Load()
 	require.NotNil(t, idle, "a startup failure took the worker out of the cache")
 	require.Len(t, *idle, 1)
 	require.Same(t, worker, (*idle)[0])
@@ -172,11 +171,13 @@ func TestWorkerStartupErrorKeepsIdleWorkers(t *testing.T) {
 
 func TestExecV3ConfigsSharingACacheReuseOneWorkerSet(t *testing.T) {
 	r, fx := newReuseReplay(t)
-	shared := new(atomic.Pointer[[]*exec.WorkerContext])
+	shared := NewExecWorkerCache()
 	other := r.cfg
-	other.workers = new(atomic.Pointer[[]*exec.WorkerContext])
 	r.cfg = r.cfg.ShareWorkers(shared)
 	other = other.ShareWorkers(shared)
+	require.NotNil(t, shared.spareQueue)
+	require.Same(t, shared, r.cfg.cache)
+	require.Same(t, shared, other.cache)
 
 	require.NoError(t, runOnParent(t, r, fx))
 	workers := idleWorkers(r)
