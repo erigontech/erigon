@@ -96,9 +96,6 @@ func countLatestMessages(store *ForkChoiceStore) int {
 	return count
 }
 
-// OnBlock alone must leave the store as the on_block step of the spec fork choice tests does: on_block followed by
-// on_attestation(is_from_block=True) for every attestation in the body. The reference store discards the
-// votes its OnBlock applied and applies them again through OnAttestation with the block as its head.
 func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 	imports := []struct {
 		name   string
@@ -125,8 +122,10 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 				for _, block := range blocks {
 					require.NoError(t, imp.run(got, t.Context(), block))
 					applied := slices.Clone(want.latestMessages.latestMessages)
+					equivocations := slices.Clone(want.equivocatingIndicies)
 					require.NoError(t, want.OnBlock(t.Context(), block, false, true, false))
 					want.latestMessages.latestMessages = applied
+					want.equivocatingIndicies, equivocations = equivocations, want.equivocatingIndicies
 					blockRoot, err := block.Block.HashSSZ()
 					require.NoError(t, err)
 					headState, err := want.GetStateAtBlockRoot(blockRoot)
@@ -136,6 +135,7 @@ func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 						_ = want.OnAttestation(attestation, true, false)
 						return true
 					})
+					want.equivocatingIndicies = equivocations
 				}
 				require.NotZero(t, countLatestMessages(want))
 				require.Equal(t, countLatestMessages(want), countLatestMessages(got))

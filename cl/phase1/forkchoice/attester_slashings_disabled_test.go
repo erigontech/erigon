@@ -140,9 +140,11 @@ func TestAttesterSlashingWhenStoreReachesDisabledEpoch(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		fromBlock bool
+		fromAPI   bool
 		want      error
 	}{
 		{name: "standalone slashing", want: ErrAttesterSlashingsDisabled},
+		{name: "API slashing", fromAPI: true, want: ErrAttesterSlashingsDisabled},
 		{name: "slashing of an imported block before the epoch", fromBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,9 +185,14 @@ func TestAttesterSlashingWhenStoreReachesDisabledEpoch(t *testing.T) {
 
 			result := make(chan error, 1)
 			go func() {
-				if tc.fromBlock {
-					result <- store.OnBlockAttesterSlashing(slashing)
-				} else {
+				switch {
+				case tc.fromBlock:
+					store.mu.Lock()
+					result <- store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)
+					store.mu.Unlock()
+				case tc.fromAPI:
+					result <- store.OnAttesterSlashingFromAPI(slashing)
+				default:
 					result <- store.OnAttesterSlashing(slashing, false)
 				}
 			}()
@@ -202,12 +209,16 @@ func TestAttesterSlashingWhenStoreReachesDisabledEpoch(t *testing.T) {
 	}
 }
 
-func TestKnownAttesterSlashingFromDisabledEpochIsDisabled(t *testing.T) {
+func TestKnownAttesterSlashingFromDisabledEpochIsIgnored(t *testing.T) {
 	store := newAttesterSlashingsDisabledTestStore(t, 1, 0)
 	store.operationsPool = pool.NewOperationsPool(store.beaconCfg)
 	slashing := newTestAttesterSlashing()
 	store.operationsPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
 
-	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrAttesterSlashingsDisabled)
-	require.ErrorIs(t, store.OnBlockAttesterSlashing(slashing), ErrIgnore)
+	require.ErrorIs(t, store.OnAttesterSlashing(slashing, false), ErrIgnore)
+	store.markAttesterSlashingIndicesSeen([]uint64{1})
+	store.mu.Lock()
+	err := store.onBlockAttesterSlashingLocked(slashing, clparams.FuluVersion, 0)
+	store.mu.Unlock()
+	require.NoError(t, err)
 }

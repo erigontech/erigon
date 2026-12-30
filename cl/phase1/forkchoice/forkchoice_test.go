@@ -1450,7 +1450,7 @@ func TestUpdateCheckpointsPrunesOperationsWithExactFinalizedState(t *testing.T) 
 
 func TestAllAttesterSlashingIndicesSeen(t *testing.T) {
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000110},
+		seenAttesterSlashingIndices: []byte{0b00000110},
 	}
 
 	require.True(t, store.allAttesterSlashingIndicesSeen([]uint64{1, 2}))
@@ -1479,7 +1479,7 @@ func TestAttesterSlashingRejectsDisjointIndices(t *testing.T) {
 func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
@@ -1495,14 +1495,12 @@ func TestAttesterSlashingSeenCheckPrecedesValidation(t *testing.T) {
 	require.ErrorIs(t, err, ErrIgnore)
 }
 
-// A slashing whose indices are all already equivocating is ignored without the fork-choice write lock, so such
-// messages cannot hold up block and attestation processing.
 func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		beaconCfg:            &cfg,
-		operationsPool:       pool.NewOperationsPool(&cfg),
-		equivocatingIndicies: []byte{0b00000010},
+		beaconCfg:                   &cfg,
+		operationsPool:              pool.NewOperationsPool(&cfg),
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
@@ -1527,7 +1525,7 @@ func TestOnAttesterSlashingIgnoresSeenIndicesWithoutWriteLock(t *testing.T) {
 func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
@@ -1546,7 +1544,7 @@ func TestAttesterSlashingSeenCheckHandlesUnsortedIndices(t *testing.T) {
 func TestAttesterSlashingRejectsIndicesOverLimitBeforeSeenCheck(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	store := &ForkChoiceStore{
-		equivocatingIndicies: []byte{0b00000010},
+		seenAttesterSlashingIndices: []byte{0b00000010},
 	}
 	slashing := &cltypes.AttesterSlashing{
 		Attestation_1: &cltypes.IndexedAttestation{
@@ -1588,7 +1586,7 @@ func TestAttesterSlashingRejectsWhenNoValidatorIsSlashable(t *testing.T) {
 
 	err := store.onProcessAttesterSlashing(slashing, s, true, false)
 
-	require.EqualError(t, err, "no slashable validators in intersection")
+	require.ErrorIs(t, err, errAttesterSlashingNotSlashable)
 	require.False(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 	require.True(t, store.isUnequivocating(0))
 	require.True(t, store.isUnequivocating(1))
@@ -1603,7 +1601,7 @@ func TestAttesterSlashingAcceptsWhenAnyValidatorIsSlashable(t *testing.T) {
 	require.True(t, store.operationsPool.AttesterSlashingsPool.Has(pool.ComputeKeyForAttesterSlashing(slashing)))
 }
 
-func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
+func attesterSlashingFixture(t testing.TB, secondValidatorSlashed bool) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
 	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	s := state.New(&cfg)
@@ -1636,7 +1634,7 @@ func attesterSlashingFixture(t *testing.T, secondValidatorSlashed bool) (*ForkCh
 			},
 		},
 	}
-	return &ForkChoiceStore{beaconCfg: &cfg, operationsPool: pool.NewOperationsPool(&cfg)}, s, slashing
+	return attesterSlashingTestStore(s), s, slashing
 }
 
 func TestOnAttesterSlashingRejectsIncompleteOperation(t *testing.T) {

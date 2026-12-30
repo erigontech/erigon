@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sync"
@@ -171,10 +172,12 @@ type ForkChoiceStore struct {
 	hasEquivocator bool
 
 	// Use go map because this is actually an unordered set
-	equivocatingIndicies []byte
-	forkGraph            fork_graph.ForkGraph
-	blobStorage          blob_storage.BlobStorage
-	peerDas              das.PeerDas
+	equivocatingIndicies        []byte
+	seenAttesterSlashingIndices []byte
+	unappliedSlashings          map[[sha256.Size]byte]uint64
+	forkGraph                   fork_graph.ForkGraph
+	blobStorage                 blob_storage.BlobStorage
+	peerDas                     das.PeerDas
 	// Per-block unrealized checkpoints (spec: store.unrealized_justifications)
 	unrealizedJustifications sync.Map // blockRoot -> solid.Checkpoint
 	unrealizedFinalizations  sync.Map // blockRoot -> solid.Checkpoint

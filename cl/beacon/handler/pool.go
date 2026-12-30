@@ -38,7 +38,6 @@ import (
 	networkgossip "github.com/erigontech/erigon/cl/phase1/network/gossip"
 	"github.com/erigontech/erigon/cl/phase1/network/services"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
-	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -439,15 +438,12 @@ func (a *ApiHandler) submitAttesterSlashing(w http.ResponseWriter, r *http.Reque
 		beaconhttp.NewEndpointError(http.StatusBadRequest, forkchoice.ErrAttesterSlashingsDisabled).WriteTo(w)
 		return
 	}
-	if err := a.forkchoiceStore.OnAttesterSlashing(req, false); errors.Is(err, forkchoice.ErrIgnore) {
-		pooled, ok := a.operationsPool.AttesterSlashingsPool.Get(pool.ComputeKeyForAttesterSlashing(req))
-		if !ok {
-			w.WriteHeader(http.StatusOK)
-			return
+	if err := a.forkchoiceStore.OnAttesterSlashingFromAPI(req); err != nil && !errors.Is(err, forkchoice.ErrIgnore) {
+		if errors.Is(err, synced_data.ErrNotSynced) {
+			beaconhttp.WrapEndpointError(err).WriteTo(w)
+		} else {
+			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		}
-		req = pooled
-	} else if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
 	// Broadcast to gossip
