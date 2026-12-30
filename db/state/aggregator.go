@@ -56,7 +56,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/seg"
-	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -800,7 +799,7 @@ func (a *Aggregator) checkPBinStateFormat(db kv.RoDB) error {
 		return nil
 	}
 	if _, err := commitment.PBinStateRootRecord(state); err != nil {
-		return fmt.Errorf("OpenFolder: run commitment convert-pbt for the bin commitment domain: %w", err)
+		return fmt.Errorf("OpenFolder: %w: run commitment convert-pbt for the bin commitment domain: %w", version.ErrVersionIsNotSupported, err)
 	}
 	return nil
 }
@@ -898,16 +897,17 @@ func (a *Aggregator) openFolder() error {
 	if err != nil {
 		return err
 	}
-
-	if domain, ok := a.BinaryCommitmentDomain(); ok && a.d[domain] != nil && a.d[domain].Enabled {
-		for _, name := range scanDirsRes.domainFiles {
-			if !strings.HasSuffix(name, ".kv") {
-				continue
-			}
-			file, _, parsed := snaptype.ParseFileName(a.dirs.SnapDomain, name)
-			if parsed && file.TypeString == domain.String() && !a.d[domain].FileVersion.DataKV.Supports(file.Version) {
-				return fmt.Errorf("unsupported binary commitment file %s: run commitment convert-pbt", name)
-			}
+	for _, id := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		d := a.d[id]
+		if d == nil || !d.Enabled {
+			continue
+		}
+		bin := id == kv.CommitmentBinDomain || a.trieVariant == TrieVariantBin
+		if err := checkFileVersions(scanDirsRes.domainFiles, d.FilenameBase, "kv", d.FileVersion.DataKV, bin); err != nil {
+			return err
+		}
+		if err := checkFileVersions(scanDirsRes.historyFiles, d.History.FilenameBase, "v", d.History.FileVersion.DataV, bin); err != nil {
+			return err
 		}
 	}
 
@@ -958,6 +958,7 @@ func (a *Aggregator) ReloadFiles() error {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.closeDirtyFiles()
+	a.recalcVisibleFiles(nil)
 	return a.openFolder()
 }
 

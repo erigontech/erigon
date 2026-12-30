@@ -1131,7 +1131,7 @@ func extractPatternsInSuperstrings(ctx context.Context, superstringCh chan []uin
 			}
 			prevSkipped := int(lcp[i]) > maxPatternLen
 			for l := min(int(lcp[i]), maxPatternLen); l > int(lcp[i+1]) && l >= minPatternLen; l-- {
-				if l > 20 && (l&(l-1)) != 0 { // is power of 2
+				if l > 20 && (l&(l-1)) != 0 {
 					prevSkipped = true
 					continue
 				}

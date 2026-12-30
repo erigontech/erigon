@@ -18,6 +18,7 @@ package state_test
 
 import (
 	"encoding/binary"
+	"os"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -31,10 +32,43 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
+
+func requirePBinRebuild(t *testing.T, err error) {
+	t.Helper()
+	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+	require.ErrorContains(t, err, "OpenFolder")
+	require.ErrorContains(t, err, "commitment convert-pbt")
+}
+
+func TestOpenFolderRejectsLatePBinFiles(t *testing.T) {
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		for _, ext := range []string{"kv", "v"} {
+			name := "v3.0-" + domain.String() + ".0-1." + ext
+			t.Run(name, func(t *testing.T) {
+				commitmentflags.Restore(t)
+				statecfg.ExperimentalBinCommitment = true
+				statecfg.ExperimentalHexBinCommitment = domain == kv.CommitmentBinDomain
+				t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalHexBinCommitment))
+				dirs := datadir.New(t.TempDir())
+				agg := state.NewTest(dirs).SanityOldNaming().MustOpen(t.Context())
+				defer agg.Close()
+				folder := dirs.SnapDomain
+				if ext == "v" {
+					folder = dirs.SnapHistory
+				}
+				require.NoError(t, os.WriteFile(filepath.Join(folder, name), nil, 0o644))
+				err := agg.OpenFolder(nil)
+				requirePBinRebuild(t, err)
+				require.ErrorContains(t, err, name)
+			})
+		}
+	}
+}
 
 func TestOpenFolderRejectsLegacyPBinStateFormats(t *testing.T) {
 	commitmentflags.Restore(t)
@@ -46,9 +80,7 @@ func TestOpenFolderRejectsLegacyPBinStateFormats(t *testing.T) {
 			temporalDB, agg := testDbAndAggregatorv3(t, 1)
 			db := temporalDB
 			putPBinOpenState(t, temporalDB, []byte{commitment.PBinStateMarker, format, 0, 0})
-			err := agg.OpenFolder(db)
-			require.ErrorContains(t, err, "OpenFolder")
-			require.ErrorContains(t, err, "commitment convert-pbt")
+			requirePBinRebuild(t, agg.OpenFolder(db))
 		})
 	}
 
@@ -57,9 +89,7 @@ func TestOpenFolderRejectsLegacyPBinStateFormats(t *testing.T) {
 		db := temporalDB
 		state := []byte{commitment.PBinStateMarker, 0x10, 0, 0}
 		putPBinOpenState(t, temporalDB, pbinOpenStateEnvelope(state))
-		err := agg.OpenFolder(db)
-		require.ErrorContains(t, err, "OpenFolder")
-		require.ErrorContains(t, err, "commitment convert-pbt")
+		requirePBinRebuild(t, agg.OpenFolder(db))
 	})
 }
 
@@ -84,9 +114,7 @@ func TestOpenFolderRejectsTruncatedCurrentPBinState(t *testing.T) {
 		t.Run(strconv.Itoa(length), func(t *testing.T) {
 			temporalDB, agg := testDbAndAggregatorv3(t, 1)
 			putPBinOpenState(t, temporalDB, []byte{commitment.PBinStateMarker, commitment.PBinRowStateFormat, 0, 0, 0}[:length])
-			err := agg.OpenFolder(temporalDB)
-			require.ErrorContains(t, err, "OpenFolder")
-			require.ErrorContains(t, err, "commitment convert-pbt")
+			requirePBinRebuild(t, agg.OpenFolder(temporalDB))
 		})
 	}
 }
@@ -127,9 +155,7 @@ func TestOpenFolderRejectsLegacyPBinStateInFiles(t *testing.T) {
 			require.NoError(t, state.WriteErigonDBSettings(dirs, settings))
 			output = state.NewTest(dirs).StepSize(1).WithErigonDBSettings(settings).Logger(log.New()).MustOpen(t.Context())
 			t.Cleanup(output.Close)
-			err = output.OpenFolder(nil)
-			require.ErrorContains(t, err, "OpenFolder")
-			require.ErrorContains(t, err, "commitment convert-pbt")
+			requirePBinRebuild(t, output.OpenFolder(nil))
 		})
 	}
 }
@@ -144,9 +170,7 @@ func TestOpenFolderRejectsLegacyPBinStateInDualDomain(t *testing.T) {
 
 	db, agg := testDbAndAggregatorv3(t, 1)
 	putPBinOpenStateForDomain(t, db, kv.CommitmentBinDomain, []byte{commitment.PBinStateMarker, 0x10, 0, 0})
-	err := agg.OpenFolder(db)
-	require.ErrorContains(t, err, "OpenFolder")
-	require.ErrorContains(t, err, "commitment convert-pbt")
+	requirePBinRebuild(t, agg.OpenFolder(db))
 }
 
 func putPBinOpenState(t *testing.T, db kv.TemporalRwDB, value []byte) {

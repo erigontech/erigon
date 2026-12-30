@@ -1866,7 +1866,20 @@ func TestHandleMessage_FirstTouchWorkOnlyInPerBlockMode(t *testing.T) {
 			slot := accounts.InternKey([32]byte{0x7})
 			ws := nonceBalanceWrites(addr, 1, *uint256.NewInt(5))
 			ws.SetStorage(addr, slot, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.StoragePath, Key: slot}, Val: *uint256.NewInt(9)})
-			cc.handleMessage(ctx, recordTx(newRawViewVM(11), 1, common.Hash{0x01}, 12, &chain.Rules{}, ws))
+			vm := newRawViewVM(10)
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 10, &chain.Rules{}, nil))
+			require.Same(t, vm, cc.blockBaseVM)
+			base := &countingAccountReader{mapStateReader: newMapStateReader()}
+			cc.blockBase = base
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 11, &chain.Rules{}, ws))
+			second := newWS().bal(addr, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 12, &chain.Rules{}, second))
+			require.Same(t, base, cc.blockBase)
+			if perBlock {
+				require.Equal(t, 1, base.reads)
+			} else {
+				require.Zero(t, base.reads)
+			}
 
 			require.Contains(t, cc.touchedAccounts, addr)
 			require.Contains(t, cc.touchedStorage[addr], slot)
