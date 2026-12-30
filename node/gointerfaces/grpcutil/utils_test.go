@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -23,8 +23,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
-	"math/big"
-	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -32,108 +30,111 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/credentials"
+
+	"github.com/erigontech/erigon/p2p/pipes"
 )
 
-type testCA struct {
+type testCert struct {
 	cert *x509.Certificate
 	key  *ecdsa.PrivateKey
-	file string
 }
 
-func writePEM(t *testing.T, name, blockType string, der []byte) string {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), name)
-	require.NoError(t, os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600))
-	return path
-}
-
-func newTestCA(t *testing.T) testCA {
+// issue makes a certificate without host name, like the ones from the rpcdaemon README. A nil issuer makes a self-signed root.
+func issue(t *testing.T, issuer *testCert, isCA bool, usages ...x509.ExtKeyUsage) testCert {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	template := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{Organization: []string{"CA"}},
+		Subject:               pkix.Name{Organization: []string{"erigon"}},
 		NotBefore:             time.Now().Add(-time.Hour),
 		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
+		IsCA:                  isCA,
+		BasicConstraintsValid: isCA,
+		ExtKeyUsage:           usages,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	parent, signer := template, key
+	if issuer != nil {
+		parent, signer = issuer.cert, issuer.key
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
 	require.NoError(t, err)
 	cert, err := x509.ParseCertificate(der)
 	require.NoError(t, err)
-	return testCA{cert, key, writePEM(t, "ca.pem", "CERTIFICATE", der)}
+	return testCert{cert, key}
 }
 
-// issueWithoutHostName without usages makes a certificate like the ones from the rpcdaemon README.
-func (ca testCA) issueWithoutHostName(t *testing.T, usages ...x509.ExtKeyUsage) (certFile, keyFile string) {
+func writeFile(t *testing.T, blockType string, ders ...[]byte) string {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(2),
-		Subject:      pkix.Name{Organization: []string{"node"}},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		ExtKeyUsage:  usages,
+	var data []byte
+	for _, der := range ders {
+		data = append(data, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der})...)
 	}
-	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
-	require.NoError(t, err)
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	require.NoError(t, err)
-	return writePEM(t, "cert.pem", "CERTIFICATE", der), writePEM(t, "key.pem", "EC PRIVATE KEY", keyDER)
+	path := filepath.Join(t.TempDir(), "file.pem")
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	return path
 }
 
 func TestTLSChecksPeerCertificate(t *testing.T) {
-	trusted, other := newTestCA(t), newTestCA(t)
-	creds := func(t *testing.T, issuer testCA, usages ...x509.ExtKeyUsage) credentials.TransportCredentials {
+	trusted, other := issue(t, nil, true), issue(t, nil, true)
+	intermediate := issue(t, &trusted, true)
+	caFile := writeFile(t, "CERTIFICATE", trusted.cert.Raw)
+
+	// creds sends chain[0] as its own certificate and chain[1:] as intermediates.
+	creds := func(t *testing.T, chain ...testCert) credentials.TransportCredentials {
 		t.Helper()
-		certFile, keyFile := issuer.issueWithoutHostName(t, usages...)
-		c, err := TLS(trusted.file, certFile, keyFile)
+		var certs [][]byte
+		for _, c := range chain {
+			certs = append(certs, c.cert.Raw)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(chain[0].key)
+		require.NoError(t, err)
+		c, err := TLS(caFile, writeFile(t, "CERTIFICATE", certs...), writeFile(t, "EC PRIVATE KEY", keyDER))
 		require.NoError(t, err)
 		return c
 	}
 	handshake := func(t *testing.T, server, client credentials.TransportCredentials) (clientErr, serverErr error) {
 		t.Helper()
-		listener, err := new(net.ListenConfig).Listen(t.Context(), "tcp", "127.0.0.1:0")
+		serverConn, clientConn, err := pipes.TCPPipe()
 		require.NoError(t, err)
-		defer listener.Close()
+		defer clientConn.Close()
 		serverDone := make(chan error, 1)
 		go func() {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
-				serverDone <- acceptErr
-				return
-			}
-			defer conn.Close()
-			_, _, handshakeErr := server.ServerHandshake(conn)
+			defer serverConn.Close()
+			_, _, handshakeErr := server.ServerHandshake(serverConn)
 			serverDone <- handshakeErr
 		}()
-		conn, err := new(net.Dialer).DialContext(t.Context(), "tcp", listener.Addr().String())
-		require.NoError(t, err)
-		defer conn.Close()
-		_, _, clientErr = client.ClientHandshake(t.Context(), "erigon:9090", conn)
+		_, _, clientErr = client.ClientHandshake(t.Context(), "erigon:9090", clientConn)
 		return clientErr, <-serverDone
 	}
+	client := creds(t, issue(t, &trusted, false))
 
 	t.Run("same CA without host name", func(t *testing.T) {
-		clientErr, serverErr := handshake(t, creds(t, trusted), creds(t, trusted))
+		clientErr, serverErr := handshake(t, creds(t, issue(t, &trusted, false)), client)
 		require.NoError(t, clientErr)
 		require.NoError(t, serverErr)
 	})
 	t.Run("server from other CA", func(t *testing.T) {
-		clientErr, _ := handshake(t, creds(t, other), creds(t, trusted))
+		clientErr, _ := handshake(t, creds(t, issue(t, &other, false)), client)
+		var unknownAuthority x509.UnknownAuthorityError
+		require.ErrorAs(t, clientErr, &unknownAuthority)
+	})
+	t.Run("server sends intermediate", func(t *testing.T) {
+		clientErr, serverErr := handshake(t, creds(t, issue(t, &intermediate, false), intermediate), client)
+		require.NoError(t, clientErr)
+		require.NoError(t, serverErr)
+	})
+	t.Run("server omits intermediate", func(t *testing.T) {
+		clientErr, _ := handshake(t, creds(t, issue(t, &intermediate, false)), client)
 		var unknownAuthority x509.UnknownAuthorityError
 		require.ErrorAs(t, clientErr, &unknownAuthority)
 	})
 	t.Run("client-only certificate", func(t *testing.T) {
-		clientOnly := creds(t, trusted, x509.ExtKeyUsageClientAuth)
-		clientErr, serverErr := handshake(t, creds(t, trusted), clientOnly)
+		clientOnly := creds(t, issue(t, &trusted, false, x509.ExtKeyUsageClientAuth))
+		clientErr, serverErr := handshake(t, creds(t, issue(t, &trusted, false)), clientOnly)
 		require.NoError(t, clientErr)
 		require.NoError(t, serverErr)
 
-		clientErr, _ = handshake(t, clientOnly, creds(t, trusted))
+		clientErr, _ = handshake(t, clientOnly, client)
 		var invalid x509.CertificateInvalidError
 		require.ErrorAs(t, clientErr, &invalid)
 		require.Equal(t, x509.IncompatibleUsage, invalid.Reason)

@@ -67,7 +67,7 @@ func TLS(tlsCACert, tlsCertFile, tlsKeyFile string) (credentials.TransportCreden
 		ClientCAs:    caCertPool,
 		ClientAuth:   tls.RequireAndVerifyClientCert,
 		MinVersion:   tls.VersionTLS12,
-		// Certificates made by the rpcdaemon README have no host name, so VerifyConnection checks only the CA.
+		// Certificates made by the rpcdaemon README have no host name, so VerifyConnection checks the chain to the CA and the server usage, but not the host name.
 		//nolint:gosec
 		InsecureSkipVerify: true,
 		VerifyConnection: func(cs tls.ConnectionState) error {
