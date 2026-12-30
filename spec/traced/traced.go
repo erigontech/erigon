@@ -3604,6 +3604,34 @@ var LifecycleDriverWithdrawUnretained = Translation{
 	},
 }
 
+// StorageProviderOwnedByDownloader is the recorded translation of 5 rules
+// into node/components/storage/provider_download_ownership.go,
+// Provider.OwnedByDownloader.
+//
+// Rules carried:
+//   - Ownership.a_coordinate_the_cut_reached_is_the_builders, in spec/lean/Archival/Ownership.lean
+//   - Ownership.cutInto, in spec/lean/Archival/Ownership.lean
+//   - Ownership.deferring_a_cut_coordinate_to_the_publisher_strands_it, in spec/lean/Archival/Ownership.lean
+//   - Ownership.ownerAfterCut, in spec/lean/Archival/Ownership.lean
+//   - Ownership.publication_still_owns_what_the_cut_did_not_reach, in spec/lean/Archival/Ownership.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage.Provider.OwnedByDownloader].
+//
+// Code hash 310de4ce03dedb31; a test runs it.
+var StorageProviderOwnedByDownloader = Translation{
+	File:     "node/components/storage/provider_download_ownership.go",
+	Decl:     "Provider.OwnedByDownloader",
+	Hash:     "310de4ce03dedb31",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_a_coordinate_the_cut_reached_is_the_builders,
+		Ownership_cutInto,
+		Ownership_deferring_a_cut_coordinate_to_the_publisher_strands_it,
+		Ownership_ownerAfterCut,
+		Ownership_publication_still_owns_what_the_cut_did_not_reach,
+	},
+}
+
 // StorageProviderReclaim is the recorded translation of 2 rules into
 // node/components/storage/provider_reclaim.go, Provider.reclaim.
 //

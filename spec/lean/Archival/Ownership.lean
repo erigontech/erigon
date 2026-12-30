@@ -290,6 +290,55 @@ theorem a_stranded_claim_belongs_to_nobody
   rw [hst] at hab
   simp at hab
 
+/-! ### A cut takes a coordinate back from the publisher
+
+    Publication says who serves a name. It does not say whose the name is at a
+    node that has rejected the content under it: a node that cut below a
+    published range holds bytes the publisher's copy would undo. Reading
+    ownership from publication alone there defers the builder to a supplier
+    whose copy is the content the cut removed, and — once the removal's own
+    claim stands — strands the coordinate between the two. -/
+
+/-- Whether a coordinate reaches past the cut, so the published bytes carry
+    content the cut removed. -/
+def cutInto (boundary : Nat) (c : Coord) : Bool := decide (boundary < c.hi)
+
+/-- Who owns a coordinate with the cut taken into account. -/
+def ownerAfterCut (pub : Manifest) (boundary : Nat) (c : Coord) : Actor :=
+  if cutInto boundary c then Actor.builder else owner pub c
+
+/-- **A coordinate the cut reached is the builder's, published or not.** The
+    content above the cut is the builder's to produce, so a supplier's copy of
+    the range is not an answer whatever the manifest says. -/
+theorem a_coordinate_the_cut_reached_is_the_builders
+    (pub : Manifest) (boundary : Nat) (c : Coord) (hcut : cutInto boundary c = true) :
+    ownerAfterCut pub boundary c = Actor.builder := by
+  simp [ownerAfterCut, hcut]
+
+/-- **Publication still owns what the cut did not reach.** The cut takes back
+    the ranges it reached and no others: a range wholly below it holds nothing
+    the replay produces, and is the publisher's as before. -/
+theorem publication_still_owns_what_the_cut_did_not_reach
+    (pub : Manifest) (boundary : Nat) (c : Coord)
+    (hpub : pub c = true) (hclear : cutInto boundary c = false) :
+    ownerAfterCut pub boundary c = Actor.downloader := by
+  simp [ownerAfterCut, hclear, published_is_the_downloaders pub c hpub]
+
+/-- **Reading ownership from publication alone strands a cut coordinate.** The
+    builder holds the removal's claim and publication names the downloader
+    owner, which is `strandedClaim` exactly; `a_stranded_claim_belongs_to_nobody`
+    then leaves the set owed by an actor holding no claim and claimed by one
+    that has been told to defer. The guard pair reads as a repair and is a
+    deferral ring. -/
+theorem deferring_a_cut_coordinate_to_the_publisher_strands_it
+    (pub : Manifest) (w : World) (boundary : Nat) (c : Coord) (g : Gen)
+    (hpub : pub c = true) (_hcut : cutInto boundary c = true)
+    (hclaim : w.state c = SetState.establishing Actor.builder g) :
+    strandedClaim pub w c := by
+  refine ⟨Actor.builder, g, hclaim, ?_⟩
+  rw [published_is_the_downloaders pub c hpub]
+  decide
+
 /-- **Retracting the claim is the whole of the cure.** `abandon` is available
     exactly once no member is left on disk, which is the state a removal leaves
     behind — so the actor that removed the files is the one that can release

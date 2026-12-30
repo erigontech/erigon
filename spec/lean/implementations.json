@@ -1763,6 +1763,19 @@
     "evidence": "exercised"
   },
   {
+    "file": "node/components/storage/provider_download_ownership.go",
+    "decl": "Provider.OwnedByDownloader",
+    "rules": [
+      "Ownership.a_coordinate_the_cut_reached_is_the_builders",
+      "Ownership.cutInto",
+      "Ownership.deferring_a_cut_coordinate_to_the_publisher_strands_it",
+      "Ownership.ownerAfterCut",
+      "Ownership.publication_still_owns_what_the_cut_did_not_reach"
+    ],
+    "hash": "310de4ce03dedb31",
+    "evidence": "exercised"
+  },
+  {
     "file": "node/components/storage/provider_reclaim.go",
     "decl": "Provider.reclaim",
     "rules": [

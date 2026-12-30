@@ -156,7 +156,12 @@ var _ = traced.Lookup_two_namespaces_do_not_share_a_document
 var _ = traced.Lookup_types_of_one_namespace_share_a_document
 var _ = traced.Lookup_unreachability_never_answers_absent
 var _ = traced.Lookup_writing_stops_before_the_files_go
+var _ = traced.Ownership_a_coordinate_the_cut_reached_is_the_builders
 var _ = traced.Ownership_a_stranded_claim_belongs_to_nobody
+var _ = traced.Ownership_cutInto
+var _ = traced.Ownership_deferring_a_cut_coordinate_to_the_publisher_strands_it
+var _ = traced.Ownership_ownerAfterCut
+var _ = traced.Ownership_publication_still_owns_what_the_cut_did_not_reach
 var _ = traced.Reclamation_Reclaim
 var _ = traced.Reclamation_a_sound_policy_leaves_the_read_listing_alone
 var _ = traced.Reclamation_release_before_withdraw_breaks_honesty
@@ -172,6 +177,9 @@ var _ = (*Provider).FinalizeUnwind
 
 // Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer
 var _ = (*Provider).OffersHistoryAt
+
+// Ownership.a_coordinate_the_cut_reached_is_the_builders, Ownership.cutInto, Ownership.deferring_a_cut_coordinate_to_the_publisher_strands_it, Ownership.ownerAfterCut, Ownership.publication_still_owns_what_the_cut_did_not_reach
+var _ = (*Provider).OwnedByDownloader
 
 // Lookup.a_coordinate_no_reachable_supplier_offers_is_unreadable, Lookup.absent_means_the_catalogue_does_not_name_it, Lookup.acquisition, Lookup.unreachability_never_answers_absent
 var _ = (*Provider).availableFiles

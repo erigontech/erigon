@@ -100,6 +100,27 @@ owes one of two things: the rebuild it promised, or the retraction that lets
 somebody else deliver. Leaving the claim standing is the third option, and it is
 the one that strands the range.
 
+## A cut takes a coordinate back from the publisher
+
+Retraction is the way out of the ring, and there is a range where it is the
+wrong way out. A node that unwinds cuts below a range the swarm still publishes,
+and the publisher's copy of that range carries the content the cut removed.
+Retracting the claim there lets a supplier deliver, and what it delivers undoes
+the unwind: the node re-executes over state it had just discarded and can never
+match the root.
+
+So ownership is not a function of publication alone. Publication says who serves
+a name; whose the name is at a node that has rejected the content under it is a
+separate question, and the cut answers it. A range the cut reached is the
+builder's, published or not. A range the cut did not reach is the publisher's as
+before — the cut takes back what it reached and nothing else.
+
+A removal therefore owes the rebuild it promised wherever the cut reached the
+range, and retraction is not available to it as a shortcut. What the rebuild
+cannot deliver is a gap, which is a thing a reader can be told about; what a
+supplier delivers in its place is wrong content under an agreed name, which is
+not.
+
 ## Where it is enforced
 
 Every producer that writes a set under a name asks the question before
