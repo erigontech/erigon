@@ -289,12 +289,14 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	}
 	defer tx.Rollback()
 	output := f.Path
+	var marker *snaptype.PrivateBeaconFiles
 	if private {
 		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
 			return false, err
 		}
 		logger.Info("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
-		if err := snaptype.WritePrivateMarker(snapDir, fromSlot); err != nil {
+		marker, err = snaptype.PreparePrivateSegment(snapDir, f)
+		if err != nil {
 			return false, err
 		}
 		logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
@@ -373,8 +375,11 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if err := dir.FsyncDir(snapDir); err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
+		if err := marker.WritePending(snapDir); err != nil {
+			return false, errors.Join(err, dir.RemoveFile(output))
+		}
 		if err := os.Rename(output, f.Path); err != nil {
-			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
+			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output), marker.FinishPending(snapDir, false))
 		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
@@ -385,7 +390,10 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			return true, err
 		}
 		removeErr := dir.RemoveFile(f.Path)
-		return removeErr != nil && !errors.Is(removeErr, os.ErrNotExist), errors.Join(err, removeErr)
+		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			return true, errors.Join(err, removeErr)
+		}
+		return false, errors.Join(err, removeErr, marker.FinishPending(snapDir, false))
 	}
 	return true, nil
 }

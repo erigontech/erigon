@@ -47,55 +47,161 @@ func HasPrivateMarker(snapDir string) (bool, error) {
 	return present, err
 }
 
+type PrivateBeaconFiles struct {
+	FirstSlot uint64
+	Segments  []FileInfo
+	Pending   *FileInfo
+	Legacy    bool
+}
+
 func ReadPrivateMarker(snapDir string) (firstSlot uint64, present bool, err error) {
+	files, err := ReadPrivateBeaconFiles(snapDir)
+	if files == nil {
+		return 0, false, err
+	}
+	return files.FirstSlot, true, nil
+}
+
+func ReadPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
 	info, err := os.Lstat(markerPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("private Caplin marker: %w", err)
+		return nil, fmt.Errorf("private Caplin marker: %w", err)
 	}
 	if !info.Mode().IsRegular() {
-		return 0, false, fmt.Errorf("private Caplin marker %s is not a regular file", markerPath)
+		return nil, fmt.Errorf("private Caplin marker %s is not a regular file", markerPath)
 	}
 	content, err := os.ReadFile(markerPath)
 	if errors.Is(err, fs.ErrNotExist) {
-		return 0, false, nil
+		return nil, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("private Caplin marker: %w", err)
+		return nil, fmt.Errorf("private Caplin marker: %w", err)
 	}
-	slot, ok := strings.CutPrefix(string(content), privateMarkerContent)
-	if ok && slot != "" {
-		slot, ok = strings.CutSuffix(slot, "\n")
-		firstSlot, err = strconv.ParseUint(slot, 10, 64)
-		ok = ok && err == nil
-	}
+	invalid := fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
+	data, ok := strings.CutPrefix(string(content), privateMarkerContent)
 	if !ok {
-		return 0, false, fmt.Errorf("private Caplin marker %s has unexpected content", markerPath)
+		return nil, invalid
 	}
-	return firstSlot, true, nil
+	if data == "" {
+		return &PrivateBeaconFiles{Legacy: true}, nil
+	}
+	files := &PrivateBeaconFiles{FirstSlot: ^uint64(0)}
+	for data != "" {
+		line, rest, ok := strings.Cut(data, "\n")
+		if !ok || files.Pending != nil {
+			return nil, invalid
+		}
+		data = rest
+		if strings.HasPrefix(line, "start ") && files.FirstSlot == ^uint64(0) && data == "" {
+			slot, err := strconv.ParseUint(strings.TrimPrefix(line, "start "), 10, 64)
+			if err != nil {
+				return nil, invalid
+			}
+			return &PrivateBeaconFiles{FirstSlot: slot}, nil
+		}
+		if !files.Legacy && len(files.Segments) == 0 {
+			if slot, err := strconv.ParseUint(line, 10, 64); err == nil {
+				files.FirstSlot, files.Legacy = slot, true
+				continue
+			}
+		}
+		name, pending := strings.CutPrefix(line, "pending ")
+		f, _, ok := ParseFileName(snapDir, name)
+		if !ok || f.Type == nil || f.Type.Enum() != BeaconBlocks.Enum() || f.To <= f.From || name != BeaconBlocks.FileName(f.Version, f.From, f.To) {
+			return nil, invalid
+		}
+		files.FirstSlot = min(files.FirstSlot, f.From)
+		if pending {
+			files.Pending = &f
+		} else {
+			files.Segments = append(files.Segments, f)
+		}
+	}
+	if files.Pending != nil {
+		exists, err := dir.FileExist(files.Pending.Path)
+		if err != nil {
+			return nil, err
+		}
+		if !exists {
+			files.Pending = nil
+		}
+	}
+	return files, nil
 }
 
 func WritePrivateMarker(snapDir string, firstSlot uint64) error {
-	stored, present, err := ReadPrivateMarker(snapDir)
+	files, err := ReadPrivateBeaconFiles(snapDir)
 	if err != nil {
 		return err
 	}
+	switch {
+	case files == nil:
+		files = &PrivateBeaconFiles{FirstSlot: firstSlot, Legacy: true}
+	case firstSlot >= files.FirstSlot:
+		return dir.FsyncDir(snapDir)
+	default:
+		files.FirstSlot, files.Legacy = firstSlot, true
+	}
+	return files.write(snapDir)
+}
+
+func PreparePrivateSegment(snapDir string, segment FileInfo) (*PrivateBeaconFiles, error) {
+	files, err := ReadPrivateBeaconFiles(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	if files == nil {
+		files = &PrivateBeaconFiles{FirstSlot: segment.From}
+		if err := files.write(snapDir); err != nil {
+			return nil, err
+		}
+	}
+	if prev := files.Pending; prev != nil && prev.Name() != segment.Name() {
+		return nil, fmt.Errorf("private beacon segment %s is still pending", prev.Name())
+	}
+	files.Pending = &segment
+	return files, nil
+}
+
+func (files *PrivateBeaconFiles) WritePending(snapDir string) error {
+	return files.write(snapDir)
+}
+
+func (files *PrivateBeaconFiles) FinishPending(snapDir string, installed bool) error {
+	if installed {
+		files.Segments = append(files.Segments, *files.Pending)
+	}
+	files.Pending = nil
+	return files.write(snapDir)
+}
+
+func (files *PrivateBeaconFiles) write(snapDir string) error {
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
-	if !present || firstSlot < stored {
-		tmp := markerPath + ".tmp"
-		if err := dir.RemoveFile(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
-		}
-		data := fmt.Appendf(nil, "%s%d\n", privateMarkerContent, firstSlot)
-		if err := dir.WriteExclusiveFileWithFsync(tmp, data, 0o600); err != nil {
-			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
-		}
-		if err := os.Rename(tmp, markerPath); err != nil {
-			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, errors.Join(err, dir.RemoveFile(tmp)))
-		}
+	tmp := markerPath + ".tmp"
+	if err := dir.RemoveFile(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+	}
+	data := []byte(privateMarkerContent)
+	if files.Legacy {
+		data = fmt.Appendf(data, "%d\n", files.FirstSlot)
+	} else if len(files.Segments) == 0 && files.Pending == nil {
+		data = fmt.Appendf(data, "start %d\n", files.FirstSlot)
+	}
+	for i := range files.Segments {
+		data = fmt.Appendf(data, "%s\n", files.Segments[i].Name())
+	}
+	if files.Pending != nil {
+		data = fmt.Appendf(data, "pending %s\n", files.Pending.Name())
+	}
+	if err := dir.WriteExclusiveFileWithFsync(tmp, data, 0o600); err != nil {
+		return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+	}
+	if err := os.Rename(tmp, markerPath); err != nil {
+		return fmt.Errorf("write private Caplin marker %s: %w", markerPath, errors.Join(err, dir.RemoveFile(tmp)))
 	}
 	if err := dir.FsyncDir(snapDir); err != nil {
 		return fmt.Errorf("sync private Caplin marker %s: %w", markerPath, err)

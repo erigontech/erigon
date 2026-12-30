@@ -190,6 +190,22 @@ func TestRetireRemovesCoveredCaplinFiles(t *testing.T) {
 	}
 }
 
+func TestRetireRejectsCompetingPrivateBeaconVersion(t *testing.T) {
+	dirs, _, closeDB := openRetireDatadir(t, networkname.Mainnet)
+	closeDB()
+	blocks := snaptype.BeaconBlocks
+	const limit = snaptype.CaplinMergeLimit
+	require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+	files := writeCaplinSegment(t, dirs, blocks, 0, limit)
+	newer := blocks.FileName(blocks.Versions().Current.BumpMinor(), 0, limit)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, newer), data, 0o600))
+	require.ErrorContains(t, doRetireCommand(t.Context(), &cli.Command{}, dirs), "conflicts with")
+	require.FileExists(t, files[0])
+	require.FileExists(t, files[1])
+}
+
 func TestRetireKeepsCaplinFiles(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	for _, tc := range []struct {

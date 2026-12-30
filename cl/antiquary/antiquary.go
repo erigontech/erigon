@@ -609,23 +609,39 @@ func (s *Antiquary) dumpPrivateRange(from, to uint64) (bool, error) {
 }
 
 func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
-	if err := s.sn.OpenFolder(); err != nil {
+	var installed *snaptype.FileInfo
+	if !s.blocks {
+		f := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, to-snaptype.CaplinMergeLimit, to)
+		installed = &f
+	}
+	if err := s.sn.OpenFolderWithBeaconFile(installed); err != nil {
 		return err
 	}
-	if s.blocks {
-		return s.pruneVisibleBlocks(to, to-1, nil)
-	}
-	installed := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, to-snaptype.CaplinMergeLimit, to)
-	return s.pruneVisibleBlocks(to, to-1, &installed)
+	return s.pruneVisibleBlocks(to, to-1, installed)
 }
 
 func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.FileInfo) error {
 	view := s.sn.View()
 	defer view.Close()
+	var recovery *snaptype.PrivateBeaconFiles
+	if !s.blocks && installed == nil && to > 0 {
+		files, err := snaptype.ReadPrivateBeaconFiles(s.dirs.Snap)
+		if err != nil {
+			return err
+		}
+		if files != nil && files.Pending != nil && files.Pending.To <= to+1 {
+			recovery, installed = files, files.Pending
+		}
+	}
 	if installed != nil {
 		segment, ok := view.BeaconBlocksSegment(installed.From)
-		if !ok || segment.Src().FileName() != installed.Name() || segment.Src().Index().FileName() != snaptype.BeaconBlocks.IdxFileName(installed.Version, installed.From, installed.To) {
+		if !ok || !segment.MatchesBeaconFile(installed) {
 			return fmt.Errorf("private beacon segment %s and its index are not active", installed.Name())
+		}
+		if recovery != nil {
+			if err := recovery.FinishPending(s.dirs.Snap, true); err != nil {
+				return err
+			}
 		}
 	}
 	segments := view.BeaconBlocks()

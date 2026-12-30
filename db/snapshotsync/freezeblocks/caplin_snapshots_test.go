@@ -818,6 +818,26 @@ func TestOpenFolderServesTheNewerVersionOfARange(t *testing.T) {
 	require.Equal(t, newer, view.BeaconBlocks()[0].Src().FileName())
 }
 
+func TestPrivateMarkerRecoversMissingIndexBeforePendingRange(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	blocks := snaptype.BeaconBlocks
+	const limit = snaptype.CaplinMergeLimit
+	writeEmptyCaplinSegment(t, dirs, blocks, 0, limit, true)
+	writeEmptyCaplinSegment(t, dirs, blocks, limit, 2*limit, false)
+	writeEmptyCaplinSegment(t, dirs, blocks, 2*limit, 3*limit, true)
+	pending := blocks.FileInfo(dirs.Snap, 2*limit, 3*limit)
+	marker := []byte("private\npending " + pending.Name() + "\n")
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), marker, 0o600))
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	sn.SetPruned()
+	require.NoError(t, sn.OpenFolderOptimistically())
+	require.EqualValues(t, limit-1, sn.BlocksAvailable())
+	require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+	require.EqualValues(t, 3*limit-1, sn.BlocksAvailable())
+	require.Contains(t, sn.Files(), pending.Name())
+}
+
 func TestPrivateMarkerPreservesVersionGate(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	blocks := snaptype.BeaconBlocks
