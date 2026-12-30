@@ -227,3 +227,27 @@ func BenchmarkDoubleGet3(b *testing.B) {
 	}
 	_ = sink
 }
+
+func BenchmarkFirstJump(b *testing.B) {
+	ef := NewEliasFano(8, 1000007)
+	for i := range uint64(8) {
+		ef.AddOffset(1000000 + i)
+	}
+	ef.Build()
+	data := ef.AppendBytes(nil)
+	b.Run("Min", func(b *testing.B) {
+		for b.Loop() {
+			_ = Min(data)
+		}
+	})
+	b.Run("SeekBefore", func(b *testing.B) {
+		for b.Loop() {
+			_, _, _ = ef.Seek(999999)
+		}
+	})
+	b.Run("SeekInside", func(b *testing.B) {
+		for b.Loop() {
+			_, _, _ = ef.Seek(1000004)
+		}
+	})
+}

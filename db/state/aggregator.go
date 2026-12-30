@@ -668,6 +668,14 @@ func (a *Aggregator) openFolder() error {
 	if err != nil {
 		return err
 	}
+	if d := a.d[kv.CommitmentDomain]; d != nil && d.Enabled {
+		if err := checkFileVersions(scanDirsRes.domainFiles, d.FilenameBase, "kv", d.FileVersion.DataKV); err != nil {
+			return err
+		}
+		if err := checkFileVersions(scanDirsRes.historyFiles, d.History.FilenameBase, "v", d.History.FileVersion.DataV); err != nil {
+			return err
+		}
+	}
 
 	standaloneIIs := a.standaloneIIs()
 	retiredByDomain := make([]retiredFiles, len(a.d))
@@ -716,6 +724,7 @@ func (a *Aggregator) ReloadFiles() error {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.closeDirtyFiles()
+	a.recalcVisibleFiles(nil)
 	return a.openFolder()
 }
 
