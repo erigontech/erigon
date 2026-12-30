@@ -211,6 +211,26 @@ theorem a_record_at_the_start_makes_the_checks_agree (n : Near) (c : Boundary)
     nearCoversByRecord n c = nearCovers n c := by
   simp [nearCoversByRecord, nearCovers, covers, hstart]
 
+/-- Coverage of a whole range, read off the span the level answers for. -/
+def nearCoversRange (n : Near) (s : Span) : Bool :=
+  decide (n.span.start ≤ s.start) && decide (s.stop ≤ n.span.stop)
+
+/-- Whether a level holds a record anywhere in a range, which is what a read of
+    a range falls back on where the span itself is not consulted. -/
+def recordedIn (records : List Boundary) (s : Span) : Bool :=
+  records.any (fun r => covers s r)
+
+/-- **A range a level covers need hold no record.** A level records where
+    something changed, so a range it covers throughout can hold no record at
+    all, and a presence test over that range reports it as outside the span.
+    The companion of `the_first_record_is_not_the_coverage_start` at the other
+    end: narrowing by records loses coordinates wherever the level is sparse,
+    not only at its opening. -/
+theorem a_covered_range_may_hold_no_record :
+    ∃ (n : Near) (records : List Boundary) (s : Span),
+      nearCoversRange n s = true ∧ recordedIn records s = false :=
+  ⟨{ span := ⟨4, 8⟩, firstRecord := 4 }, [4, 7], ⟨5, 6⟩, by decide, by decide⟩
+
 /-- A supplier's advertisement as it arrives. Both halves name the same span:
     a catalogue that doubles as the consumer's own index spells it in that
     consumer's layout, a peer has no layout to spell and offers it bare. -/

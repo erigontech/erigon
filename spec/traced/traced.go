@@ -807,61 +807,101 @@ var KvcfgSnapNamespaceOff = Translation{
 	},
 }
 
-// KvRequireStateHistory is the recorded translation of 6 rules into
+// KvRequireStateHistory is the recorded translation of 16 rules into
 // db/kv/state_history.go, RequireStateHistory.
 //
 // Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
 //   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/kv.RequireStateHistory].
 //
-// Code hash b7ba9f66013fff74; a test runs it.
+// Code hash fe93eb7a18c3d1c0; a test runs it.
 var KvRequireStateHistory = Translation{
 	File:     "db/kv/state_history.go",
 	Decl:     "RequireStateHistory",
-	Hash:     "b7ba9f66013fff74",
+	Hash:     "fe93eb7a18c3d1c0",
 	Evidence: "exercised",
 	Rules: []Rule{
+		Lookup_Near,
 		Lookup_StorageHalf,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_plan_that_is_not_offered_reads_either_half,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_an_offered_plan_may_not_rest_on_local_data,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
 		Lookup_nothing_satisfies_a_read_neither_half_holds,
+		Lookup_recordedIn,
 		Lookup_satisfies,
 		Lookup_the_archive_half_answers_whether_offered_or_not,
+		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
 
-// KvStateHistoryProbe is the recorded translation of 6 rules into
+// KvStateHistoryProbe is the recorded translation of 16 rules into
 // db/kv/state_history.go, StateHistoryProbe.
 //
 // Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
 //   - Lookup.StorageHalf, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_plan_that_is_not_offered_reads_either_half, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_offered_plan_may_not_rest_on_local_data, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nothing_satisfies_a_read_neither_half_holds, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.satisfies, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_archive_half_answers_whether_offered_or_not, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/kv.StateHistoryProbe].
 //
-// Code hash f8d9371ff490edaf; the profile that produced this record does not describe it.
+// Code hash c6497f9cd5a6defb; the profile that produced this record does not describe it.
 var KvStateHistoryProbe = Translation{
 	File:     "db/kv/state_history.go",
 	Decl:     "StateHistoryProbe",
-	Hash:     "f8d9371ff490edaf",
+	Hash:     "c6497f9cd5a6defb",
 	Evidence: "unmeasured",
 	Rules: []Rule{
+		Lookup_Near,
 		Lookup_StorageHalf,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_plan_that_is_not_offered_reads_either_half,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_an_offered_plan_may_not_rest_on_local_data,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
 		Lookup_nothing_satisfies_a_read_neither_half_holds,
+		Lookup_recordedIn,
 		Lookup_satisfies,
 		Lookup_the_archive_half_answers_whether_offered_or_not,
+		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
 
@@ -2384,16 +2424,56 @@ var StateDomainRoTxGetLatestValSize = Translation{
 	},
 }
 
-// StateDomainRoTxHistoryCoverageStart is the recorded translation of 7
-// rules into db/state/domain.go, DomainRoTx.HistoryCoverageStart.
+// StateDomainRoTxHistoryCoverageEnd is the recorded translation of 10 rules
+// into db/state/domain.go, DomainRoTx.HistoryCoverageEnd.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
+//
+// The code is [github.com/erigontech/erigon/db/state.DomainRoTx.HistoryCoverageEnd].
+//
+// Code hash 8d0fb93db2ff5693; no test runs it.
+var StateDomainRoTxHistoryCoverageEnd = Translation{
+	File:     "db/state/domain.go",
+	Decl:     "DomainRoTx.HistoryCoverageEnd",
+	Hash:     "8d0fb93db2ff5693",
+	Evidence: "untested",
+	Rules: []Rule{
+		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
+		Lookup_a_record_at_the_start_makes_the_checks_agree,
+		Lookup_descend,
+		Lookup_descending_past_a_covering_level_loses_its_answer,
+		Lookup_nearCovers,
+		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
+		Lookup_the_first_record_is_not_the_coverage_start,
+	},
+}
+
+// StateDomainRoTxHistoryCoverageStart is the recorded translation of 10
+// rules into db/state/domain.go, DomainRoTx.HistoryCoverageStart.
+//
+// Rules carried:
+//   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descend, in spec/lean/Archival/Lookup.lean
+//   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // The code is [github.com/erigontech/erigon/db/state.DomainRoTx.HistoryCoverageStart].
@@ -2406,11 +2486,14 @@ var StateDomainRoTxHistoryCoverageStart = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
@@ -3712,16 +3795,19 @@ var StorageFetchProbe = Translation{
 	},
 }
 
-// StorageHistoryProbe is the recorded translation of 7 rules into
+// StorageHistoryProbe is the recorded translation of 10 rules into
 // node/components/storage/provider_unwind_conditions.go, historyProbe.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 599adbb721520741; the profile that produced this record does not describe it.
@@ -3732,11 +3818,14 @@ var StorageHistoryProbe = Translation{
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
@@ -3821,7 +3910,7 @@ var StorageStateHistoryResidency = Translation{
 	},
 }
 
-// StorageUnwindConditions is the recorded translation of 14 rules into
+// StorageUnwindConditions is the recorded translation of 17 rules into
 // node/components/storage/provider_unwind_conditions.go, unwindConditions.
 //
 // Rules carried:
@@ -3829,14 +3918,17 @@ var StorageStateHistoryResidency = Translation{
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
 //   - Lookup.Obtainable, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_constant_refusal_denies_an_offered_coordinate, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.obtainability_is_what_acquisition_answers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.obtainableFromOffer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.obtainableNever, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.refusing_everything_requires_an_empty_offer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
@@ -3851,14 +3943,17 @@ var StorageUnwindConditions = Translation{
 		Lookup_Near,
 		Lookup_Obtainable,
 		Lookup_a_constant_refusal_denies_an_offered_coordinate,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
 		Lookup_obtainability_is_what_acquisition_answers,
 		Lookup_obtainableFromOffer,
 		Lookup_obtainableNever,
+		Lookup_recordedIn,
 		Lookup_refusing_everything_requires_an_empty_offer,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
@@ -4026,17 +4121,20 @@ var StorageFindContiguityHoles = Translation{
 	},
 }
 
-// StorageHistoryCoverage is the recorded translation of 7 rules into
+// StorageHistoryCoverage is the recorded translation of 10 rules into
 // node/components/storage/provider_unwind_history_ensure.go,
 // historyCoverage.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 3bf9d13edad23ced; the profile that produced this record does not describe it.
@@ -4047,11 +4145,14 @@ var StorageHistoryCoverage = Translation{
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
@@ -4159,17 +4260,20 @@ var StorageItemsForHoles = Translation{
 	},
 }
 
-// StorageWalkDomainHistoryStart is the recorded translation of 7 rules into
-// node/components/storage/provider_unwind_history_ensure.go,
+// StorageWalkDomainHistoryStart is the recorded translation of 10 rules
+// into node/components/storage/provider_unwind_history_ensure.go,
 // walkDomainHistoryStart.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 7c83197e12d9d613; a test runs it.
@@ -4180,26 +4284,32 @@ var StorageWalkDomainHistoryStart = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
 
-// StorageWalkNeedsHistoryFiles is the recorded translation of 7 rules into
+// StorageWalkNeedsHistoryFiles is the recorded translation of 10 rules into
 // node/components/storage/provider_unwind_history_ensure.go,
 // walkNeedsHistoryFiles.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 7e1cdd8f6c539840; a test runs it.
@@ -4210,26 +4320,32 @@ var StorageWalkNeedsHistoryFiles = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }
 
-// StorageWalkStateDomains is the recorded translation of 7 rules into
+// StorageWalkStateDomains is the recorded translation of 10 rules into
 // node/components/storage/provider_unwind_history_ensure.go,
 // walkStateDomains.
 //
 // Rules carried:
 //   - Lookup.Near, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_covered_range_may_hold_no_record, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_record_at_the_start_makes_the_checks_agree, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descend, in spec/lean/Archival/Lookup.lean
 //   - Lookup.descending_past_a_covering_level_loses_its_answer, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCovers, in spec/lean/Archival/Lookup.lean
 //   - Lookup.nearCoversByRecord, in spec/lean/Archival/Lookup.lean
+//   - Lookup.nearCoversRange, in spec/lean/Archival/Lookup.lean
+//   - Lookup.recordedIn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_first_record_is_not_the_coverage_start, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 2f150fe5f111f235; the profile that produced this record does not describe it.
@@ -4240,11 +4356,14 @@ var StorageWalkStateDomains = Translation{
 	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Near,
+		Lookup_a_covered_range_may_hold_no_record,
 		Lookup_a_record_at_the_start_makes_the_checks_agree,
 		Lookup_descend,
 		Lookup_descending_past_a_covering_level_loses_its_answer,
 		Lookup_nearCovers,
 		Lookup_nearCoversByRecord,
+		Lookup_nearCoversRange,
+		Lookup_recordedIn,
 		Lookup_the_first_record_is_not_the_coverage_start,
 	},
 }

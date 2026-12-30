@@ -613,6 +613,8 @@ type TemporalDebugTx interface {
 	HistoryStartFrom(domainName Domain) (uint64, error)
 	// HistoryCoverageStart returns the first txNum the history of a given domain covers: the later start of its values and index files, or the end of the domain's frozen files when history lives only in the DB
 	HistoryCoverageStart(domainName Domain) uint64
+	// HistoryCoverageEnd returns the first txNum the history of a given domain no longer covers: the earlier end of its values and index files, carried on by the DB above them
+	HistoryCoverageEnd(domainName Domain) uint64
 	// HistoryRecordedInDB reports whether the DB (not the files) holds history records of a given domain for any txNum in [fromTxNum, toTxNum)
 	HistoryRecordedInDB(domainName Domain, fromTxNum, toTxNum uint64) (bool, error)
 

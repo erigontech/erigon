@@ -392,6 +392,10 @@ func (tx *tx) HistoryCoverageStart(name kv.Domain) uint64 {
 	panic("not implemented")
 }
 
+func (tx *tx) HistoryCoverageEnd(name kv.Domain) uint64 {
+	panic("not implemented")
+}
+
 func (tx *tx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64) (bool, error) {
 	panic("not implemented")
 }

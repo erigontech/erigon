@@ -27,12 +27,14 @@ import (
 
 type stubHistory struct {
 	coverageStart map[kv.Domain]uint64
+	coverageEnd   map[kv.Domain]uint64
 	firstRecord   map[kv.Domain]uint64
 	filesEnd      uint64
 	recordedInDB  bool
 }
 
 func (s stubHistory) HistoryCoverageStart(d kv.Domain) uint64 { return s.coverageStart[d] }
+func (s stubHistory) HistoryCoverageEnd(d kv.Domain) uint64   { return s.coverageEnd[d] }
 func (s stubHistory) HistoryStartFrom(d kv.Domain) (uint64, error) {
 	return s.firstRecord[d], nil
 }
@@ -99,13 +101,14 @@ func TestAnUnwindIsNeverAtTheFrontier(t *testing.T) {
 	require.False(t, c.AtFrontier)
 }
 
-// Coverage alone does not answer the read. History held only in the local
-// database reports the end of the values files as its coverage start, so a
-// range above that end passes the coverage check with no history behind it,
-// and the read it cannot answer silently falls through to the latest state.
-// Nobody else can supply the local half, so an unwind that deleted its records
-// leaves the read unheld rather than merely uncovered.
-func TestHistoryHeldOnlyInTheDatabaseMustShowARecordInTheRange(t *testing.T) {
+// The coverage start alone does not answer the read. History held only in the
+// local database reports the end of the values files as its start, so a range
+// above that end passes the start check with no history behind it, and the read
+// it cannot answer silently falls through to the latest state. What settles it
+// is where the coverage ends: a domain records only where something changed, so
+// a range it covers can hold no record at all, and a read refused for want of
+// one is a read the node could have served.
+func TestHistoryHeldOnlyInTheDatabaseIsAnsweredByWhereItsCoverageEnds(t *testing.T) {
 	t.Parallel()
 	const target = 1_000
 	covered := map[kv.Domain]uint64{}
@@ -125,6 +128,14 @@ func TestHistoryHeldOnlyInTheDatabaseMustShowARecordInTheRange(t *testing.T) {
 	inFiles := stubHistory{coverageStart: covered, filesEnd: target + 1}
 	require.True(t, unwindConditions(inFiles, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
 		"and the files answer without the database being asked")
+
+	quiet := map[kv.Domain]uint64{}
+	for _, d := range kv.StateDomains {
+		quiet[d] = target + 1
+	}
+	coveredButQuiet := stubHistory{coverageStart: covered, coverageEnd: quiet}
+	require.True(t, unwindConditions(coveredButQuiet, target-1, nil).Resident(stateHistory) != snapshot.NotHeld,
+		"coverage running past the target answers the read even where nothing changed at it")
 }
 
 type stubOffer struct{ covers map[kv.Domain]bool }

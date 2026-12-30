@@ -37,20 +37,30 @@ var _ = traced.Coordinates_lastTxNum
 var _ = traced.Coordinates_lastTxNum_is_before_next_first
 var _ = traced.Coordinates_stepOf
 var _ = traced.Coordinates_step_contains_its_txNums
+var _ = traced.Lookup_Near
 var _ = traced.Lookup_StorageHalf
+var _ = traced.Lookup_a_covered_range_may_hold_no_record
 var _ = traced.Lookup_a_disposition_never_answers_absent
 var _ = traced.Lookup_a_plan_that_is_not_offered_reads_either_half
 var _ = traced.Lookup_a_private_holding_still_reads
+var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
 var _ = traced.Lookup_an_offered_plan_may_not_rest_on_local_data
+var _ = traced.Lookup_descend
+var _ = traced.Lookup_descending_past_a_covering_level_loses_its_answer
+var _ = traced.Lookup_nearCovers
+var _ = traced.Lookup_nearCoversByRecord
+var _ = traced.Lookup_nearCoversRange
 var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
 var _ = traced.Lookup_readAnswer
+var _ = traced.Lookup_recordedIn
 var _ = traced.Lookup_satisfies
 var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
+var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
 
 // Lookup.a_disposition_never_answers_absent, Lookup.a_private_holding_still_reads, Lookup.readAnswer
 var _ = ErrDomainUnreadable
 
-// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
+// Lookup.Near, Lookup.StorageHalf, Lookup.a_covered_range_may_hold_no_record, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.recordedIn, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not, Lookup.the_first_record_is_not_the_coverage_start
 var _ = RequireStateHistory
 
 // Coordinates.firstTxNum, Coordinates.lastTxNum, Coordinates.lastTxNum_is_before_next_first, Coordinates.stepOf, Coordinates.step_contains_its_txNums
@@ -59,5 +69,5 @@ var _ = Step.LastTxNum
 // Coordinates.firstTxNum, Coordinates.lastTxNum, Coordinates.lastTxNum_is_before_next_first, Coordinates.stepOf, Coordinates.step_contains_its_txNums
 var _ = Step.ToTxNum
 
-// Lookup.StorageHalf, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not
+// Lookup.Near, Lookup.StorageHalf, Lookup.a_covered_range_may_hold_no_record, Lookup.a_plan_that_is_not_offered_reads_either_half, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.an_offered_plan_may_not_rest_on_local_data, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.nothing_satisfies_a_read_neither_half_holds, Lookup.recordedIn, Lookup.satisfies, Lookup.the_archive_half_answers_whether_offered_or_not, Lookup.the_first_record_is_not_the_coverage_start
 var _ StateHistoryProbe

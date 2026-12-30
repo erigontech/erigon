@@ -3433,6 +3433,12 @@ func (at *AggregatorRoTx) HistoryCoverageStart(name kv.Domain) uint64 {
 	return at.d[name].HistoryCoverageStart()
 }
 
+// HistoryCoverageEnd returns the first txNum the history of a given domain no
+// longer covers.
+func (at *AggregatorRoTx) HistoryCoverageEnd(name kv.Domain, tx kv.Tx) uint64 {
+	return at.d[name].HistoryCoverageEnd(tx)
+}
+
 // HistoryRecordedInDB reports whether the DB holds history records of a given
 // domain for any txNum in [fromTxNum, toTxNum); history files are not consulted.
 func (at *AggregatorRoTx) HistoryRecordedInDB(name kv.Domain, fromTxNum, toTxNum uint64, tx kv.Tx) (bool, error) {

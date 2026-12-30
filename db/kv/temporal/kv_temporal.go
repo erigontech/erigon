@@ -887,6 +887,14 @@ func (tx *tx) HistoryCoverageStart(name kv.Domain) uint64 {
 	return tx.aggtx.HistoryCoverageStart(name)
 }
 
+func (tx *Tx) HistoryCoverageEnd(name kv.Domain) uint64 {
+	return tx.aggtx.HistoryCoverageEnd(name, tx.Tx)
+}
+
+func (tx *RwTx) HistoryCoverageEnd(name kv.Domain) uint64 {
+	return tx.aggtx.HistoryCoverageEnd(name, tx.RwTx)
+}
+
 func (tx *tx) historyRecordedInDB(name kv.Domain, roTx kv.Tx, fromTxNum, toTxNum uint64) (bool, error) {
 	return tx.aggtx.HistoryRecordedInDB(name, fromTxNum, toTxNum, roTx)
 }

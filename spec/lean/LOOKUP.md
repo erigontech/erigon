@@ -117,6 +117,13 @@ archive has no reason to offer — and when the coordinate is one no supplier ca
 ever have, because it is still being produced, the descent refuses a read the
 node could have served from the level it skipped.
 
+The same holds at the other end, where a read asks for a range rather than a
+single coordinate. Sparseness is not confined to the range's opening: a level
+records only where something changed, so a range it covers throughout can hold
+no record anywhere inside it. A probe that accepts the range on finding a record
+in it refuses every range the level covers quietly, and one transaction wide is
+the width at which that is almost always the answer.
+
 ## Coverage: the union of what you can reach
 
 The levels above are tiers of one node's own storage. The furthest one is not a

@@ -26,12 +26,15 @@ import (
 type historyGateDebugTx struct {
 	TemporalDebugTx
 	coverageStart uint64
+	coverageEnd   uint64
 	filesEnd      uint64
 	recorded      bool
 	lookupErr     error
 }
 
 func (d historyGateDebugTx) HistoryCoverageStart(Domain) uint64 { return d.coverageStart }
+
+func (d historyGateDebugTx) HistoryCoverageEnd(Domain) uint64 { return d.coverageEnd }
 
 func (d historyGateDebugTx) TxNumsInFiles(...Domain) uint64 { return d.filesEnd }
 
@@ -54,6 +57,7 @@ func TestRequireStateHistory(t *testing.T) {
 		{"history files cover the range", historyGateDebugTx{filesEnd: 20}, true},
 		{"DB history holds a record", historyGateDebugTx{recorded: true}, true},
 		{"DB history holds no record", historyGateDebugTx{}, false},
+		{"DB history covers the range but recorded nothing in it", historyGateDebugTx{coverageEnd: 10}, true},
 		{"DB history lookup fails", historyGateDebugTx{recorded: true, lookupErr: errors.New("history read failed")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

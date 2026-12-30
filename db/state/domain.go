@@ -1990,6 +1990,21 @@ func (dt *DomainRoTx) HistoryCoverageStart() uint64 {
 	return max(dt.ht.files[0].startTxNum, dt.ht.iit.files[0].startTxNum)
 }
 
+// HistoryCoverageEnd returns the first txNum the domain's history no longer
+// covers. A history read needs the values and the index, so the shorter of the
+// two bounds the files; above them the database carries coverage on, since
+// pruning never reaches past what the files absorbed.
+func (dt *DomainRoTx) HistoryCoverageEnd(tx kv.Tx) uint64 {
+	valuesEnd, _ := coverageEnd(dt.ht.files)
+	idxEnd, _ := coverageEnd(dt.ht.iit.files)
+	filesEnd := min(valuesEnd, idxEnd)
+	dbEnd, ok := dt.ht.iit.ii.lastTxNumInDB(tx)
+	if !ok || dbEnd == math.MaxUint64 {
+		return filesEnd
+	}
+	return max(filesEnd, dbEnd+1)
+}
+
 // GetAsOf does not always require usage of roTx. If it is possible to determine
 // historical value based only on static files, roTx will not be used.
 func (dt *DomainRoTx) GetAsOf(key []byte, txNum uint64, roTx kv.Tx) ([]byte, bool, error) {

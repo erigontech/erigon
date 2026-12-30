@@ -30,20 +30,23 @@ var ErrPruned = errors.New("old data not available due to pruning")
 var StateHistoryDomains = []Domain{AccountsDomain, StorageDomain, CodeDomain}
 
 // StateHistoryProbe is what answering whether state history can serve a past
-// read takes: where the history's coverage starts, where its files end, and
-// whether the local database holds a record in the range. Every one of the three
-// is a question about storage, which is why this does not live with the replay
-// that asks it.
+// read takes: where the history's coverage starts and ends, where its files end,
+// and whether the local database holds a record in the range. Every one of the
+// four is a question about storage, which is why this does not live with the
+// replay that asks it.
 type StateHistoryProbe interface {
 	HistoryCoverageStart(domain Domain) uint64
+	HistoryCoverageEnd(domain Domain) uint64
 	TxNumsInFiles(domains ...Domain) uint64
 	HistoryRecordedInDB(domain Domain, fromTxNum, toTxNum uint64) (bool, error)
 }
 
 // RequireStateHistory returns an ErrPruned error unless account, storage and
-// code history cover the txNums [fromTxNum, toTxNum). History held only in the
-// DB must show a record in that range: an empty history table reports no start,
-// and a history read then answers from the latest state.
+// code history cover the txNums [fromTxNum, toTxNum). Each clause below is
+// sufficient on its own and none is necessary: coverage reaching the range's
+// end settles it, and a record inside the range settles it where an empty
+// history table reports no coverage at all and a read would answer from the
+// latest state instead.
 func RequireStateHistory(dbg StateHistoryProbe, fromTxNum, toTxNum uint64) error {
 	for _, domain := range StateHistoryDomains {
 		if start := dbg.HistoryCoverageStart(domain); fromTxNum < start {
@@ -51,6 +54,18 @@ func RequireStateHistory(dbg StateHistoryProbe, fromTxNum, toTxNum uint64) error
 		}
 	}
 	if fromTxNum < dbg.TxNumsInFiles(StateHistoryDomains...) {
+		return nil
+	}
+	// A domain records where something changed, so a range it covers can hold
+	// no record at all; the shortest coverage binds the read.
+	covered := true
+	for _, domain := range StateHistoryDomains {
+		if dbg.HistoryCoverageEnd(domain) < toTxNum {
+			covered = false
+			break
+		}
+	}
+	if covered {
 		return nil
 	}
 	for _, domain := range StateHistoryDomains {

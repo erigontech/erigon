@@ -63,6 +63,7 @@ var _ = traced.Lookup_a_constant_refusal_denies_an_offered_coordinate
 var _ = traced.Lookup_a_coordinate_no_reachable_supplier_offers_is_unreadable
 var _ = traced.Lookup_a_core_document_reads_without_the_extension
 var _ = traced.Lookup_a_core_namespace_fails_rather_than_narrowing
+var _ = traced.Lookup_a_covered_range_may_hold_no_record
 var _ = traced.Lookup_a_cycle_in_one_branch_never_reaches_a_source
 var _ = traced.Lookup_a_cycle_of_two_never_reaches_a_source
 var _ = traced.Lookup_a_gate_wider_than_its_fill_refuses_what_it_alone_names
@@ -111,6 +112,7 @@ var _ = traced.Lookup_namespaceAnswer
 var _ = traced.Lookup_naming_from_residency_unnames_an_absent_type
 var _ = traced.Lookup_nearCovers
 var _ = traced.Lookup_nearCoversByRecord
+var _ = traced.Lookup_nearCoversRange
 var _ = traced.Lookup_nothing_brings_about_what_has_no_source
 var _ = traced.Lookup_nothing_satisfies_a_read_neither_half_holds
 var _ = traced.Lookup_nothing_to_bring_about_is_the_cheapest
@@ -132,6 +134,7 @@ var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
 var _ = traced.Lookup_reacquire
 var _ = traced.Lookup_reacquireRange
 var _ = traced.Lookup_readWith
+var _ = traced.Lookup_recordedIn
 var _ = traced.Lookup_recourse
 var _ = traced.Lookup_refusing_everything_requires_an_empty_offer
 var _ = traced.Lookup_releasing_a_source_strands_what_reads_it
@@ -245,28 +248,28 @@ var _ = stateHistoryResidency
 // Reclamation.Reclaim, Reclamation.a_sound_policy_leaves_the_read_listing_alone, Reclamation.soundFor
 var _ = sweepIncompleteBlockTriples
 
-// Coordinates.presence_does_not_bound_a_range, Lookup.Near, Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer, Lookup.the_first_record_is_not_the_coverage_start
+// Coordinates.presence_does_not_bound_a_range, Lookup.Near, Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.recordedIn, Lookup.refusing_everything_requires_an_empty_offer, Lookup.the_first_record_is_not_the_coverage_start
 var _ = unwindConditions
 
 // Coordinates.a_head_bound_falls_under_a_later_survivor, Coordinates.freeAbove, Coordinates.the_surviving_bound_clears_every_span
 var _ = verifyPostUnwindDBImage
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Lookup.Near, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.recordedIn, Lookup.the_first_record_is_not_the_coverage_start
 var _ = walkDomainHistoryStart
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Lookup.Near, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.recordedIn, Lookup.the_first_record_is_not_the_coverage_start
 var _ = walkNeedsHistoryFiles
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Lookup.Near, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.recordedIn, Lookup.the_first_record_is_not_the_coverage_start
 var _ = walkStateDomains
 
 // Lookup.Obtainable, Lookup.a_constant_refusal_denies_an_offered_coordinate, Lookup.obtainability_is_what_acquisition_answers, Lookup.obtainableFromOffer, Lookup.obtainableNever, Lookup.refusing_everything_requires_an_empty_offer
 var _ fetchProbe
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Lookup.Near, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.recordedIn, Lookup.the_first_record_is_not_the_coverage_start
 var _ historyCoverage
 
-// Lookup.Near, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.the_first_record_is_not_the_coverage_start
+// Lookup.Near, Lookup.a_covered_range_may_hold_no_record, Lookup.a_record_at_the_start_makes_the_checks_agree, Lookup.descend, Lookup.descending_past_a_covering_level_loses_its_answer, Lookup.nearCovers, Lookup.nearCoversByRecord, Lookup.nearCoversRange, Lookup.recordedIn, Lookup.the_first_record_is_not_the_coverage_start
 var _ historyProbe
 
 // Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
