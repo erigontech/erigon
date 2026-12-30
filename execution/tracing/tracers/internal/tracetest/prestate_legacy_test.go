@@ -98,6 +98,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	funded := accounts.InternAddress(common.HexToAddress("0x6000"))
 	absent := accounts.InternAddress(common.HexToAddress("0x5000"))
 	authority := accounts.InternAddress(common.HexToAddress("0x4000"))
+	empty := accounts.InternAddress(common.HexToAddress("0x3000"))
+	recipientCreates := accounts.InternAddress(types.CreateAddress(recipient.Value(), 1))
+	recipientCreates2 := accounts.InternAddress(types.CreateAddress2(recipient.Value(), common.Hash{}, accounts.InternCodeHash(crypto.Keccak256Hash(nil))))
 	cancun := chain.AllProtocolChanges.Copy()
 	cancun.PragueTime, cancun.OsakaTime, cancun.AmsterdamTime = nil, nil, nil
 	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
@@ -282,6 +285,36 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			absent: []accounts.Address{created},
 		},
 		{
+			name: "SELFDESTRUCT pays an existing empty beneficiary",
+			code: program.New().Selfdestruct(empty.Value()).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.CreateAccount(empty, false))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, empty},
+		},
+		{
+			name: "a nested CREATE runs out of state gas after it reads an empty destination",
+			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push0().Push0().Op(vm.CREATE).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetNonce(recipient, 1, tracing.NonceChangeUnspecified))
+				require.NoError(t, ts.CreateAccount(recipientCreates, false))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, recipientCreates},
+		},
+		{
+			name: "a nested CREATE2 runs out of state gas after it reads an empty destination",
+			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push0().Push0().Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.CreateAccount(recipientCreates2, false))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, recipientCreates2},
+		},
+		{
 			name:   "SELFDESTRUCT pays an absent beneficiary",
 			code:   program.New().Selfdestruct(absent.Value()).Bytes(),
 			tx:     func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
@@ -313,7 +346,6 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			name: "CALL runs out of gas on the price of a cold delegation",
 			code: program.New().Call(uint256.NewInt(4000), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: func(t *testing.T, ts *state.TransactionState) {
-				setDelegateCode(t, ts)
 				require.NoError(t, ts.SetCode(recipient, program.New().Call(uint256.NewInt(0), authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
 			},
@@ -387,6 +419,12 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 					tt.setup(t, ts)
 				}
 			})
+			slot0 := map[accounts.Address]common.Hash{}
+			for _, addr := range tt.sload {
+				value, err := ts.GetState(addr, accounts.InternKey(common.Hash{}))
+				require.NoError(t, err)
+				slot0[addr] = value.Bytes32()
+			}
 			before := map[accounts.Address]account{}
 			for _, addr := range tt.read {
 				balance, err := ts.GetBalance(addr)
@@ -412,8 +450,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			for _, addr := range tt.absent {
 				require.NotContains(t, pre, addr)
 			}
-			for _, addr := range tt.sload {
+			for addr, want := range slot0 {
 				require.Contains(t, pre[addr].Storage, common.Hash{}, "%x", addr)
+				require.Equal(t, want, pre[addr].Storage[common.Hash{}], "%x", addr)
 			}
 			for addr, want := range before {
 				got := pre[addr]
@@ -425,14 +464,15 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 }
 
 // committedState returns a state whose reads see the writes of seed as committed
-// before the transaction, as storage gas pricing needs.
+// before the transaction, as storage gas pricing needs. Seeding before EIP-161
+// keeps an empty account that seed creates.
 func committedState(t *testing.T, seed func(ts *state.TransactionState)) *state.TransactionState {
 	t.Helper()
 	versionMap := state.NewVersionMap(nil)
 	seeded := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
 	seeded.WithTxContext(0, 0)
 	seed(seeded)
-	writes, err := seeded.FinalizedWrites(new(evmtypes.BlockContext).Rules(chain.AllProtocolChanges))
+	writes, err := seeded.FinalizedWrites(new(evmtypes.BlockContext).Rules(&chain.Config{ChainID: chain.AllProtocolChanges.ChainID}))
 	require.NoError(t, err)
 	seeded.FlushWritesToVersionMap(writes)
 	seeded.Close()

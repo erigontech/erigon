@@ -24,7 +24,8 @@
 	prestate: {},
 
 	// absent holds the accounts that did not exist when first read. An empty allocation
-	// would create them in a replay, which changes the gas of a call or SELFDESTRUCT to them.
+	// would create them in a replay, which changes gas that prices account existence, as a
+	// call or SELFDESTRUCT to them does before EIP-161.
 	absent: {},
 
 	// lookupAccount injects the specified account into the prestate object.
@@ -64,11 +65,13 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		for (var acc in this.absent) {
-			delete this.prestate[acc];
+		var prestate = {};
+		for (var acc in this.prestate) {
+			if (!this.absent[acc]) {
+				prestate[acc] = this.prestate[acc];
+			}
 		}
-		// Return the assembled allocations (prestate)
-		return this.prestate;
+		return prestate;
 	},
 
 	accountRead: function(addr, db, ctx) {
@@ -93,19 +96,20 @@
 				if (operands < 1) break;
 				this.lookupAccount(toAddress(log.stack.peek(0).toString(16)), db);
 				break;
-			// The gas of a creation reads no state of the new address.
 			case "CREATE":
-				if (faulted) break;
+				if (operands < 3) break;
 				var from = log.contract.getAddress();
 				this.lookupAccount(toContract(from, db.getNonce(from)), db);
 				break;
 			case "CREATE2":
-				if (faulted) break;
+				if (operands < 4) break;
 				var from = log.contract.getAddress();
 				// stack: salt, size, offset, endowment
 				var offset = log.stack.peek(1).valueOf()
 				var size = log.stack.peek(2).valueOf()
 				var end = offset + size
+				// Memory grows after the gas is paid: a faulted CREATE2 can name memory too large to read.
+				if (faulted && end > log.memory.length()) break;
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
