@@ -654,6 +654,10 @@ func (s *rangeDupSortIter) Next() (k, v []byte, err error) {
 func (m *MemoryMutation) Delete(table string, k []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteLocked(table, k)
+}
+
+func (m *MemoryMutation) deleteLocked(table string, k []byte) error {
 	d := m.tableDeletionsLocked(table)
 	entries := d.entries.Load()
 	if entries == nil {
@@ -671,6 +675,10 @@ func (m *MemoryMutation) DeleteRange(table string, from, to []byte) (uint64, err
 func (m *MemoryMutation) deleteDup(table string, k, v []byte) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.deleteDupLocked(table, k, v)
+}
+
+func (m *MemoryMutation) deleteDupLocked(table string, k, v []byte) error {
 	d := m.tableDeletionsLocked(table)
 	dups := d.dups.Load()
 	if dups == nil {

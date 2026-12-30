@@ -18,6 +18,7 @@ package membatchwithdb
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -25,6 +26,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
 
@@ -560,6 +562,28 @@ func TestMemStore_NextDupPastLastDuplicate(t *testing.T) {
 	}
 }
 
+func TestMemStore_ClearInvalidatesPosition(t *testing.T) {
+	s := newMemStore()
+	const table = kv.TblAccountHistoryVals
+	c := s.newCursor(table)
+	defer c.Close()
+	require.NoError(t, s.Put(table, []byte("A"), []byte("1")))
+	k, _, err := c.First()
+	require.NoError(t, err)
+	require.Equal(t, "A", string(k))
+	require.NoError(t, s.ClearTable(table))
+	require.NoError(t, s.Put(table, []byte("A"), []byte("2")))
+	require.NoError(t, c.DeleteCurrentDuplicates())
+	k, v, err := c.SeekBothExact([]byte("A"), []byte("2"))
+	require.NoError(t, err)
+	require.Equal(t, "A", string(k))
+	require.Equal(t, "2", string(v))
+	require.NoError(t, c.DeleteCurrentDuplicates())
+	k, _, err = c.First()
+	require.NoError(t, err)
+	require.Nil(t, k)
+}
+
 func TestMemStore_CurrentAfterDelete(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -930,4 +954,94 @@ func TestMemStore_DeleteCurrentAfterDelete(t *testing.T) {
 			require.Equal(t, []byte("C"), k)
 		})
 	}
+}
+
+type failingSeekCursor struct {
+	kv.RwCursorDupSort
+	err error
+}
+
+func (c failingSeekCursor) Seek([]byte) ([]byte, []byte, error) {
+	return []byte{}, nil, c.err
+}
+
+func (c failingSeekCursor) SeekBothExact([]byte, []byte) ([]byte, []byte, error) {
+	return []byte{}, nil, c.err
+}
+
+func (c failingSeekCursor) SeekBothRange([]byte, []byte) ([]byte, error) {
+	return []byte{}, c.err
+}
+
+func TestDeleteCurrentAfterSeekError(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	key, value := []byte("B"), []byte("2")
+	wantErr := errors.New("seek failed")
+	for _, op := range []string{"Seek", "SeekExact", "SeekBothExact", "SeekBothRange", "backing"} {
+		t.Run(op, func(t *testing.T) {
+			batch, err := NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
+			require.NoError(t, err)
+			defer batch.Close()
+			if op != "backing" {
+				require.NoError(t, batch.ClearTable(table))
+			}
+			require.NoError(t, batch.Put(table, key, value))
+			cur, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer cur.Close()
+			c := cur.(*memoryMutationCursor)
+			if op == "backing" {
+				c.cursor = failingSeekCursor{newMemStore().newCursor(table), wantErr}
+			} else {
+				c.memCursor = failingSeekCursor{c.memCursor, wantErr}
+			}
+			k, _, err := c.First()
+			require.NoError(t, err)
+			require.Equal(t, key, k)
+			switch op {
+			case "Seek":
+				_, _, err = c.Seek(key)
+			case "SeekExact":
+				_, _, err = c.SeekExact(key)
+			case "SeekBothExact", "backing":
+				_, _, err = c.SeekBothExact(key, value)
+			case "SeekBothRange":
+				_, err = c.SeekBothRange(key, value)
+			}
+			require.ErrorIs(t, err, wantErr)
+			k, _, err = c.Current()
+			require.NoError(t, err)
+			assert.Nil(t, k)
+			require.NoError(t, c.DeleteCurrent())
+			got, err := batch.GetOne(table, key)
+			require.NoError(t, err)
+			require.Equal(t, value, got)
+		})
+	}
+}
+
+func TestMemStoreFailedSeek(t *testing.T) {
+	const table = kv.TblAccountHistoryVals
+	s := newMemStore()
+	require.NoError(t, s.Put(table, []byte("B"), []byte("2")))
+	c := s.newCursor(table)
+	defer c.Close()
+	k, _, err := c.SeekExact([]byte("A"))
+	require.NoError(t, err)
+	require.Nil(t, k)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
+	k, _, err = c.SeekBothExact([]byte("B"), []byte("1"))
+	require.NoError(t, err)
+	require.Nil(t, k)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
+	v, err := c.SeekBothRange([]byte("A"), []byte("1"))
+	require.NoError(t, err)
+	require.Nil(t, v)
+	k, _, err = c.Current()
+	require.NoError(t, err)
+	assert.Nil(t, k)
 }

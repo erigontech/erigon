@@ -355,12 +355,12 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return nil // channel closed
+				return context.Cause(ctx) // channel closed
 			}
 			processItem(item)
 
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 	}
 }
@@ -449,6 +449,10 @@ func (c *PagedWriter) writePage() error {
 	if len(c.kLengths) == 0 {
 		return nil
 	}
+	if c.egCtx.Err() != nil {
+		c.resetPage()
+		return context.Cause(c.egCtx)
+	}
 
 	item := getPageWorkItem()
 
@@ -465,11 +469,13 @@ func (c *PagedWriter) writePage() error {
 
 	select {
 	case c.workCh <- item:
-		return nil
+		if c.egCtx.Err() == nil {
+			return nil
+		}
 	case <-c.egCtx.Done():
 		putPageWorkItem(item)
-		return c.egCtx.Err()
 	}
+	return context.Cause(c.egCtx)
 }
 
 func (c *PagedWriter) Add(k, v []byte) (err error) {
@@ -485,7 +491,9 @@ func (c *PagedWriter) Add(k, v []byte) (err error) {
 	c.vals = append(c.vals, v...)
 	isFull := c.pairs%c.pageSize == 0
 	if isFull {
-		return c.writePage()
+		if err := c.writePage(); err != nil {
+			return c.finish(err)
+		}
 	}
 	return nil
 }
@@ -500,23 +508,23 @@ func (c *PagedWriter) Flush() error {
 		return nil
 	}
 	// Flush partial page
-	if err := c.writePage(); err != nil {
-		return err
-	}
+	return c.finish(c.writePage())
+}
+
+func (c *PagedWriter) finish(err error) error {
 	if c.workCh == nil {
-		c.resetPage()
-		return nil
+		return err
 	}
 	// Signal workers to stop; reducer drains resultCh and writes in order
 	if !c.workersShutdown {
 		close(c.workCh)
 		c.workersShutdown = true
 	}
-	defer func() {
-		c.eg.Wait() //nolint:errcheck
-		c.resetPage()
-	}()
-	return c.eg.Wait()
+	waitErr := c.eg.Wait()
+	if err != nil {
+		return err
+	}
+	return waitErr
 }
 
 func (c *PagedWriter) bytesUncompressed() (wholePage []byte, notEmpty bool) {
@@ -604,7 +612,10 @@ func putPageResult(r *pageResult) {
 func drainResultCh(ch chan *pageResult) {
 	for {
 		select {
-		case r := <-ch:
+		case r, ok := <-ch:
+			if !ok {
+				return
+			}
 			putPageResult(r)
 		default:
 			return
