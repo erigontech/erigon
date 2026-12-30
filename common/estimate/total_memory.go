@@ -49,8 +49,8 @@ func TotalMemory() uint64 {
 	return totalMemoryCached
 }
 
-// PageCacheMemory is TotalMemory without GOMEMLIMIT: the memory that can keep mmapped files in the page cache.
-// GOMEMLIMIT limits only the memory of the Go runtime, not the page cache.
+// PageCacheMemory is the memory that can keep mmapped files in the page cache. Unlike TotalMemory, it ignores
+// GOMEMLIMIT, which limits only the Go runtime, and takes parent cgroup v2 limits, which cap the page cache too.
 func PageCacheMemory() uint64 {
 	probeMemory()
 	return pageCacheMemoryCached
@@ -68,12 +68,17 @@ func probeMemory() {
 			cgroup = cgroupsMemLimit
 		}
 
+		var cgroupAncestors uint64
+		if limit, err := cgroupsAncestorMemoryLimit(); err == nil {
+			cgroupAncestors = limit
+		}
+
 		var goMemLimit uint64
 		if startupGoMemLimit > 0 {
 			goMemLimit = uint64(startupGoMemLimit)
 		}
 
 		totalMemoryCached = memoryBound(system, cgroup, goMemLimit)
-		pageCacheMemoryCached = memoryBound(system, cgroup)
+		pageCacheMemoryCached = memoryBound(system, cgroup, cgroupAncestors)
 	})
 }

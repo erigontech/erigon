@@ -111,18 +111,30 @@ func TestChaindataReadaheadDefaultFollowsDatabaseSize(t *testing.T) {
 		{memory: 2 * dbSize, wantNoReadahead: false},
 		{memory: 2*dbSize - 1, wantNoReadahead: true},
 	} {
-		mdbx.SetPageCacheMemory(t, tc.memory)
-		db := open()
-		require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db), "memory %d, database %d", tc.memory, dbSize)
-		db.Close()
+		t.Run(fmt.Sprintf("memory %d, database %d", tc.memory, dbSize), func(t *testing.T) {
+			mdbx.SetPageCacheMemory(t, tc.memory)
+			db := open()
+			t.Cleanup(db.Close)
+			require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db))
+		})
 	}
 }
 
 func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
 	t.Setenv("CHAINDATA_READAHEAD", "")
-	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).AddFlags(mdbxgo.NoReadahead).MustOpen()
-	t.Cleanup(db.Close)
-	require.True(t, envHasNoReadahead(t, db))
+	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
+	for name, setNoReadahead := range map[string]func(mdbx.MdbxOpts) mdbx.MdbxOpts{
+		"AddFlags": func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.AddFlags(mdbxgo.NoReadahead) },
+		"Flags": func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
+			return o.Flags(func(f uint) uint { return f | mdbxgo.NoReadahead })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := setNoReadahead(mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB)).MustOpen()
+			t.Cleanup(db.Close)
+			require.True(t, envHasNoReadahead(t, db))
+		})
+	}
 }
 
 func TestReadaheadFits(t *testing.T) {

@@ -30,9 +30,11 @@ package estimate
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -102,20 +104,72 @@ func cgroupsV1MemoryLimit() (uint64, error) {
 }
 
 func cgroupsV2MemoryLimit() (uint64, error) {
+	// use self path unless our PID is 1, in which case we're running inside
+	// a container and our limits are in the root path.
+	pid := os.Getpid()
+	path, err := cgroup2.PidGroupPath(pid)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load cgroup2 path for process pid %d: %w", pid, err)
+	}
+
+	cgroup, err := cgroup2.Load(path)
+	if err != nil {
+		return 0, fmt.Errorf("failed to load cgroup2 for process: %w", err)
+	}
+
+	if stat, err := cgroup.Stat(); err != nil {
+		return 0, fmt.Errorf("failed to load cgroup2 memory stats: %w", err)
+	} else if stat.Memory == nil {
+		return 0, errors.New("cgroup2 memory stats are nil; aborting")
+	} else {
+		return stat.Memory.UsageLimit, nil
+	}
+}
+
+// cgroupsAncestorMemoryLimit is the lowest cgroup v2 memory.max from the process cgroup up to the mount root:
+// a parent limit also caps every child.
+func cgroupsAncestorMemoryLimit() (uint64, error) {
+	if cgroups.Mode() != cgroups.Unified {
+		return 0, errors.New("cgroup v2 is not the only hierarchy")
+	}
 	pid := os.Getpid()
 	group, err := cgroup2.PidGroupPath(pid)
 	if err != nil {
 		return 0, fmt.Errorf("failed to load cgroup2 path for process pid %d: %w", pid, err)
 	}
-	return cgroupV2MemoryLimit("/sys/fs/cgroup", group)
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	if err != nil {
+		return 0, err
+	}
+	return cgroupV2MemoryLimit(string(mountinfo), "/sys/fs/cgroup", group)
 }
 
-// cgroupV2MemoryLimit takes the lowest memory.max from group up to the mountpoint: a parent limit also caps
-// every child.
-func cgroupV2MemoryLimit(mountpoint, group string) (uint64, error) {
+// cgroupV2MemoryLimit walks from group up to the root of the cgroup2 mount at mountpoint. The mount can be
+// rooted at a subtree of the hierarchy, so group is first made relative to that root.
+func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
+	root := ""
+	for line := range strings.Lines(mountinfo) {
+		fields := strings.Fields(line)
+		if sep := slices.Index(fields, "-"); sep > 4 && sep+1 < len(fields) && fields[4] == mountpoint && fields[sep+1] == "cgroup2" {
+			root = fields[3]
+		}
+	}
+	if root == "" {
+		return 0, fmt.Errorf("no cgroup2 mount at %s", mountpoint)
+	}
+	rel, err := filepath.Rel(root, group)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return 0, fmt.Errorf("cgroup %s is outside the cgroup2 mount root %s", group, root)
+	}
+
 	limit, found := uint64(math.MaxUint64), false
-	for dir := filepath.Join(mountpoint, group); ; dir = filepath.Dir(dir) {
-		if raw, err := os.ReadFile(filepath.Join(dir, "memory.max")); err == nil {
+	for dir := filepath.Join(mountpoint, rel); ; dir = filepath.Dir(dir) {
+		raw, err := os.ReadFile(filepath.Join(dir, "memory.max"))
+		switch {
+		case errors.Is(err, fs.ErrNotExist): // the memory controller is not enabled on this level
+		case err != nil:
+			return 0, err
+		default:
 			found = true
 			if s := strings.TrimSpace(string(raw)); s != "max" {
 				v, err := strconv.ParseUint(s, 10, 64)

@@ -3,6 +3,7 @@
 package estimate
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -33,16 +34,25 @@ func TestCgroupsMemoryLimitForMode(t *testing.T) {
 	}
 }
 
+func cgroup2Mountinfo(root, mountpoint string) string {
+	return fmt.Sprintf("24 1 0:22 / /proc rw - proc proc rw\n30 24 0:26 %s %s rw,nosuid shared:4 - cgroup2 cgroup2 rw\n", root, mountpoint)
+}
+
+func setMemoryMax(t *testing.T, mountpoint, group, limit string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, group), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, group, "memory.max"), []byte(limit+"\n"), 0o644))
+}
+
 func TestCgroupV2MemoryLimitTakesLowestAncestor(t *testing.T) {
 	mountpoint := t.TempDir()
-	setLimit := func(group, limit string) {
-		require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, group), 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(mountpoint, group, "memory.max"), []byte(limit+"\n"), 0o644))
-	}
-	setLimit("a", "1000")
-	setLimit("a/b", "max")
-	setLimit("a/b/c", "5000")
-	setLimit("d", "max")
+	setMemoryMax(t, mountpoint, "a", "1000")
+	setMemoryMax(t, mountpoint, "a/b", "max")
+	setMemoryMax(t, mountpoint, "a/b/c", "5000")
+	setMemoryMax(t, mountpoint, "d", "max")
+	setMemoryMax(t, mountpoint, "e", "5000")
+	setMemoryMax(t, mountpoint, "e/f", "1000")
+	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, "e", "f", "no-memory-controller"), 0o755))
 
 	for _, tc := range []struct {
 		group string
@@ -51,9 +61,33 @@ func TestCgroupV2MemoryLimitTakesLowestAncestor(t *testing.T) {
 		{"/a/b/c", 1000},
 		{"/a", 1000},
 		{"/d", math.MaxUint64},
+		{"/e/f", 1000},
+		{"/e/f/no-memory-controller", 1000},
 	} {
-		got, err := cgroupV2MemoryLimit(mountpoint, tc.group)
+		got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, tc.group)
 		require.NoError(t, err)
 		require.Equal(t, tc.want, got, tc.group)
 	}
+}
+
+func TestCgroupV2MemoryLimitMountRootedAtSubtree(t *testing.T) {
+	mountpoint := t.TempDir()
+	setMemoryMax(t, mountpoint, "", "5000")
+	setMemoryMax(t, mountpoint, "job", "1000")
+
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/tenant", mountpoint), mountpoint, "/tenant/job")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), got)
+
+	_, err = cgroupV2MemoryLimit(cgroup2Mountinfo("/tenant", mountpoint), mountpoint, "/other/job")
+	require.Error(t, err, "a cgroup outside the mount")
+}
+
+func TestCgroupV2MemoryLimitAncestorReadError(t *testing.T) {
+	mountpoint := t.TempDir()
+	setMemoryMax(t, mountpoint, "a/b", "5000")
+	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, "a", "memory.max"), 0o755)) // read fails with EISDIR
+
+	_, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
+	require.Error(t, err)
 }

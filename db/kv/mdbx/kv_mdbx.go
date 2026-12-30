@@ -249,18 +249,20 @@ func (opts MdbxOpts) HasFlag(flag uint) bool { return opts.flags&flag != 0 }
 func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
-func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts { opts.flags = f(opts.flags); return opts }
 
-func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {
-	opts.flags |= flags
-	opts.readaheadIfFits = opts.readaheadIfFits && flags&mdbx.NoReadahead == 0
+func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts {
+	opts.flags = f(opts.flags)
+	setsOrClearsNoReadahead := f(0)&mdbx.NoReadahead != 0 || f(mdbx.NoReadahead)&mdbx.NoReadahead == 0
+	opts.readaheadIfFits = opts.readaheadIfFits && !setsOrClearsNoReadahead
 	return opts
 }
 
+func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {
+	return opts.Flags(func(f uint) uint { return f | flags })
+}
+
 func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts {
-	opts.flags &^= flags
-	opts.readaheadIfFits = opts.readaheadIfFits && flags&mdbx.NoReadahead == 0
-	return opts
+	return opts.Flags(func(f uint) uint { return f &^ flags })
 }
 
 func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
