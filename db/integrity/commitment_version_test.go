@@ -230,6 +230,29 @@ func TestCheckKviPatternLength(t *testing.T) {
 	}
 }
 
+func TestCheckKviValueTerminator(t *testing.T) {
+	path := writeCommitmentRecords(t, []byte("a"), []byte("b"))
+	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
+	count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: 1}, true, log.New())
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), count)
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	data[len(data)-2] ^= 2
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	for _, ratio := range []float64{0, 1} {
+		for _, failFast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
+				got, scanErr := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+				require.ErrorIs(t, scanErr, ErrIntegrity)
+				require.ErrorContains(t, scanErr, "terminator")
+				require.Zero(t, got)
+			})
+		}
+	}
+}
+
 func TestCheckKviInvalidSkipLengths(t *testing.T) {
 	positions := []byte{5, 0, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1}
 	header := make([]byte, 32)

@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -149,29 +150,43 @@ func TestCheckKvisPinnedIndex(t *testing.T) {
 	}
 }
 
-func TestCheckKvisReplacedIndex(t *testing.T) {
+func TestCheckKvisChangedIndex(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	dirs, db, files := buildCacheCheckDB(t, false, 40)
-	require.Len(t, files, 2)
-	buildTorrents(t, dirs.Snap, files)
-	logger := log.New()
-	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
-	require.NoError(t, err)
-	sc := integrity.SamplerCfg{SampleRatio: 1}
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+	for _, replace := range []bool{true, false} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			dirs, db, files := buildCacheCheckDB(t, false, 40)
+			require.Len(t, files, 2)
+			buildTorrents(t, dirs.Snap, files)
+			logger := log.New()
+			cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+			require.NoError(t, err)
+			sc := integrity.SamplerCfg{SampleRatio: 1}
+			require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
 
-	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
-	agg.CloseFilesNoReopen()
-	data, err := os.ReadFile(files[1])
-	require.NoError(t, err)
-	const firstOffset = 8 + 8 + 1
-	data[firstOffset] ^= 1
-	require.NoError(t, os.Rename(files[1], files[1]+".old"))
-	require.NoError(t, os.WriteFile(files[1], data, 0o600))
-	require.NoError(t, agg.ReloadFiles())
-	for _, failFast := range []bool{false, true} {
-		err = integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, failFast, logger)
-		require.ErrorContains(t, err, "offset mismatch")
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			agg.CloseFilesNoReopen()
+			info, err := os.Stat(files[1])
+			require.NoError(t, err)
+			data, err := os.ReadFile(files[1])
+			require.NoError(t, err)
+			const firstOffset = 8 + 8 + 1
+			data[firstOffset] ^= 1
+			mtime := info.ModTime()
+			if replace {
+				require.NoError(t, os.Rename(files[1], files[1]+".old"))
+			} else {
+				mtime = mtime.Add(-time.Hour)
+			}
+			require.NoError(t, os.WriteFile(files[1], data, 0o600))
+			require.NoError(t, os.Chtimes(files[1], mtime, mtime))
+			require.NoError(t, agg.ReloadFiles())
+			for _, failFast := range []bool{false, true} {
+				t.Run(fmt.Sprintf("failFast=%t", failFast), func(t *testing.T) {
+					scanErr := integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, failFast, logger)
+					require.ErrorContains(t, scanErr, "offset mismatch")
+				})
+			}
+		})
 	}
 }
 

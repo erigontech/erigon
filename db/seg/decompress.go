@@ -765,13 +765,13 @@ type Getter struct {
 	multiPageBlockingAsyncRead func(*Getter, uint64, uint64)
 	multiPageReadThreshold     uint64
 	trace                      bool
-	checkPatternBounds         bool
+	checkWords                 bool
 	residencyGate              bool
 	slowReset                  bool // residencyGate or a probe set
 	probe                      *mmap.Probe
 }
 
-func (g *Getter) EnablePatternBoundsCheck() { g.checkPatternBounds = true }
+func (g *Getter) EnableWordChecks() { g.checkWords = true }
 
 func (g *Getter) MadvNormal() MadvDisabler {
 	g.d.MadvNormal()
@@ -1025,7 +1025,7 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 			gapCount++
 		}
 		pt := g.nextPattern()
-		if copy(buf[bufPos:], pt) != len(pt) && g.checkPatternBounds {
+		if copy(buf[bufPos:], pt) != len(pt) && g.checkWords {
 			panic(fmt.Sprintf("pattern exceeds word length: %s", g.fName))
 		}
 		lastUncovered = bufPos + len(pt)
@@ -1157,7 +1157,9 @@ func (g *Getter) SkipUncompressed() (uint64, int) {
 		}
 		return g.dataP, 0
 	}
-	g.nextPos()
+	if pos := g.nextPos(); pos != 0 && g.checkWords {
+		panic(fmt.Sprintf("%s: nonzero terminator %d for uncompressed word", g.fName, pos))
+	}
 	if g.dataBit > 0 {
 		g.dataP++
 		g.dataBit = 0

@@ -81,6 +81,9 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		passed bool
 		fps    []fileFingerprint // nil when cache is disabled
 	}
+	verified := func(w workItem) bool {
+		return len(w.fps) == 2 && cache.matchesFile(w.fps[0], w.data.Stat) && cache.matchesFile(w.fps[1], w.index.Stat)
+	}
 	var works []workItem
 	var fileCount int
 	for _, file := range files {
@@ -91,15 +94,14 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		fileCount++
 		data, index := state.VisibleKviPair(file)
 		var err error
-		var fps []fileFingerprint
+		w := workItem{data: data, index: index}
 		if index == nil {
 			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
 		} else if cache != nil {
-			fps, err = fingerprintsOf(kvPath, index.FilePath())
-			if err == nil && (!cache.matchesFile(fps[0], data.Stat) || !cache.matchesFile(fps[1], index.Stat)) {
-				fps = nil
-			}
-			if fps != nil && cache.has(cacheCheck, fps) {
+			w.fps, err = fingerprintsOf(kvPath, index.FilePath())
+			if !verified(w) {
+				w.fps = nil
+			} else if cache.has(cacheCheck, w.fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -114,7 +116,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 				continue
 			}
 		}
-		works = append(works, workItem{data: data, index: index, fps: fps})
+		works = append(works, w)
 	}
 
 	var keyCount atomic.Uint64
@@ -133,7 +135,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	}
 	scanErr := eg.Wait()
 	for _, w := range works {
-		if w.passed && w.fps != nil {
+		if w.passed && verified(w) {
 			cache.add(cacheCheck, w.fps)
 		}
 	}
@@ -174,7 +176,7 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
 	start := time.Now()
 	kvReader := seg.NewReader(kvDecompressor.MakeGetter(), kvCompression)
-	kvReader.EnablePatternBoundsCheck()
+	kvReader.EnableWordChecks()
 
 	if kvReader.Count()%2 != 0 {
 		return 0, fmt.Errorf("%w: odd word count %d in %s", ErrIntegrity, kvReader.Count(), kvFileName)
