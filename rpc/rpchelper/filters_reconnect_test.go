@@ -126,6 +126,10 @@ func TestReconnectedStreamsGetTheCurrentFilters(t *testing.T) {
 
 // The server may have applied the filter of a subscribe that failed, for example on a late ack.
 func TestFailedSubscribeWithdrawsItsFilter(t *testing.T) {
+	synctest.Test(t, testFailedSubscribeWithdrawsItsFilter)
+}
+
+func testFailedSubscribeWithdrawsItsFilter(t *testing.T) {
 	f := newLimitedFilters(t, 0)
 	failed := errors.New("no ack")
 	var lastLogs *remoteproto.LogsFilterRequest
@@ -147,8 +151,10 @@ func TestFailedSubscribeWithdrawsItsFilter(t *testing.T) {
 
 	_, _, err := f.SubscribeLogs(8, filters.FilterCriteria{}, ProtocolWS)
 	require.ErrorIs(t, err, failed)
+	synctest.Wait()
 	require.False(t, lastLogs.AllAddresses)
 	_, _, err = f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{})
 	require.ErrorIs(t, err, failed)
+	synctest.Wait()
 	require.False(t, lastReceipts.AllTransactions)
 }
