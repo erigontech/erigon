@@ -834,9 +834,10 @@ func TestIntermediateRootsAuRaWithoutEpochRows(t *testing.T) {
 	require.ErrorIs(t, err, state.ErrPruned)
 }
 
-// TestTraceBlockAuRaStoredWithoutEpochRows checks trace_block on an engine without epoch rows, in the first block of an
-// epoch, with a validator contract that counts its finalizeChange calls: the transaction sees the count the chain has.
-// The replay starts from the state after the block's first system call, so the engine must not run the call again.
+// TestTraceBlockAuRaStoredWithoutEpochRows checks trace_block and trace_transaction on an engine without epoch rows, in
+// the first block of an epoch, with a validator contract that counts its finalizeChange calls: the transaction sees the
+// count the chain has. The replay starts from the state after the block's first system call, so the engine must not
+// run the call again.
 func TestTraceBlockAuRaStoredWithoutEpochRows(t *testing.T) {
 	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
 	ab := []common.Address{a, b}
@@ -868,6 +869,9 @@ func TestTraceBlockAuRaStoredWithoutEpochRows(t *testing.T) {
 	traces, err := NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 4, nil)
 	require.NoError(t, err)
 	require.NotEmpty(t, traces)
+	require.Equal(t, counts("0x1", 4).Hex(), traces[0].Result.(*TraceResult).Output.String())
+	traces, err = NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Transaction(t.Context(), *traces[0].TransactionHash, nil)
+	require.NoError(t, err)
 	require.Equal(t, counts("0x1", 4).Hex(), traces[0].Result.(*TraceResult).Output.String())
 }
 
