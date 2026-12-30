@@ -14,12 +14,11 @@ type ParallelExecutor struct {
 	wg   sync.WaitGroup
 }
 
-// CreateWorkerPool initializes a pool of workers to process tasks.
 func NewParallelExecutor() *ParallelExecutor {
 	return &ParallelExecutor{}
 }
 
-// close work channel and finish
+// Execute runs each added job on its own goroutine, waits for all of them and returns one of their errors.
 func (wp *ParallelExecutor) Execute() error {
 	var errOut error
 	var once sync.Once
@@ -74,21 +73,29 @@ func ParallellForLoop(numWorkers int, from, to int, f func(int) error) error {
 }
 
 const (
-	minItemsPerChunk = 1024
+	// MinItemsPerChunk is the smallest range ParallelChunks gives to a goroutine of its own.
+	MinItemsPerChunk = 1024
 	maxChunkWorkers  = 8
 )
 
 // ParallelChunks splits [0, n) into ranges and runs f on them. A small n stays on the calling goroutine.
-func ParallelChunks(n int, f func(from, to int) error) error {
-	workers := min(maxChunkWorkers, n/minItemsPerChunk)
+func ParallelChunks(n int, f func(from, to int)) {
+	workers := min(maxChunkWorkers, n/MinItemsPerChunk)
 	if workers > 1 { // GOMAXPROCS takes a scheduler lock
 		workers = min(workers, runtime.GOMAXPROCS(0))
 	}
 	if workers <= 1 {
-		return f(0, n)
+		f(0, n)
+		return
 	}
-	size := (n + workers - 1) / workers
-	return ParallellForLoop(workers, 0, workers, func(w int) error {
-		return f(w*size, min((w+1)*size, n))
-	})
+	size := n / workers
+	var wg sync.WaitGroup
+	for w := range workers {
+		from, to := w*size, (w+1)*size
+		if w == workers-1 {
+			to = n
+		}
+		wg.Go(func() { f(from, to) })
+	}
+	wg.Wait()
 }

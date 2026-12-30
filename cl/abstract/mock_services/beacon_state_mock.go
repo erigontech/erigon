@@ -4559,42 +4559,6 @@ func (c *MockBeaconStateSetEffectiveBalanceForValidatorAtIndexCall) DoAndReturn(
 	return c
 }
 
-// SetEpochParticipationForValidatorIndex mocks base method.
-func (m *MockBeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetEpochParticipationForValidatorIndex", isCurrentEpoch, index, flags)
-}
-
-// SetEpochParticipationForValidatorIndex indicates an expected call of SetEpochParticipationForValidatorIndex.
-func (mr *MockBeaconStateMockRecorder) SetEpochParticipationForValidatorIndex(isCurrentEpoch, index, flags any) *MockBeaconStateSetEpochParticipationForValidatorIndexCall {
-	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetEpochParticipationForValidatorIndex", reflect.TypeOf((*MockBeaconState)(nil).SetEpochParticipationForValidatorIndex), isCurrentEpoch, index, flags)
-	return &MockBeaconStateSetEpochParticipationForValidatorIndexCall{Call: call}
-}
-
-// MockBeaconStateSetEpochParticipationForValidatorIndexCall wrap *gomock.Call
-type MockBeaconStateSetEpochParticipationForValidatorIndexCall struct {
-	*gomock.Call
-}
-
-// Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateSetEpochParticipationForValidatorIndexCall) Return() *MockBeaconStateSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Return()
-	return c
-}
-
-// Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateSetEpochParticipationForValidatorIndexCall) Do(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Do(f)
-	return c
-}
-
-// DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateSetEpochParticipationForValidatorIndexCall) DoAndReturn(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.DoAndReturn(f)
-	return c
-}
-
 // SetEth1Data mocks base method.
 func (m *MockBeaconState) SetEth1Data(eth1Data *cltypes.Eth1Data) {
 	m.ctrl.T.Helper()

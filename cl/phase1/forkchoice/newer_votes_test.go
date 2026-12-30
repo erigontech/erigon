@@ -34,7 +34,6 @@ func TestUpdateLatestMessagesMatchesSequentialApply(t *testing.T) {
 		cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch = 0, 0, 0
 		cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0
 		cfg.GloasForkEpoch = gloasForkEpoch
-		cfg.InitializeForkSchedule()
 
 		rng := rand.New(rand.NewSource(1))
 		// Older, equal and newer than the new vote, by slot and by epoch.
@@ -42,13 +41,13 @@ func TestUpdateLatestMessagesMatchesSequentialApply(t *testing.T) {
 		for i := range previous {
 			previous[i] = LatestMessage{Epoch: 9 + uint64(rng.Intn(3)), Slot: 319 + uint64(rng.Intn(3)), Root: common.Hash{1}}
 		}
-		var equivocating, silent []int
+		equivocating := make(map[uint64]bool)
 		for i := range validators {
 			switch rng.Intn(10) {
 			case 0:
-				equivocating = append(equivocating, i)
+				equivocating[uint64(i)] = true
 			case 1:
-				silent = append(silent, i)
+				previous[i] = LatestMessage{} // never voted
 			}
 		}
 		newStore := func() *ForkChoiceStore {
@@ -56,11 +55,8 @@ func TestUpdateLatestMessagesMatchesSequentialApply(t *testing.T) {
 			for i, m := range previous {
 				f.latestMessages.set(i, m)
 			}
-			for _, i := range silent {
-				f.latestMessages.set(i, LatestMessage{})
-			}
-			for _, i := range equivocating {
-				f.setUnequivocating(uint64(i))
+			for i := range equivocating {
+				f.setUnequivocating(i)
 			}
 			return f
 		}
@@ -73,15 +69,38 @@ func TestUpdateLatestMessagesMatchesSequentialApply(t *testing.T) {
 		data := &solid.AttestationData{Slot: 320, CommitteeIndex: 1, BeaconBlockRoot: common.Hash{2}, Target: solid.Checkpoint{Epoch: 10}}
 		got, want := newStore(), newStore()
 
-		got.updateLatestMessages(&solid.Attestation{Data: data}, indices)
-
 		message := LatestMessage{Epoch: 10, Slot: 320, Root: common.Hash{2}, PayloadPresent: true}
 		gloas := want.prepareVoteUpdate(want.slotStartsRunThrough)
 		require.Equal(t, gloasForkEpoch == 0, gloas)
+
+		newer := make([]bool, len(indices))
+		for i, index := range indices {
+			switch {
+			case equivocating[index]:
+			case index >= validators || previous[index] == (LatestMessage{}):
+				newer[i] = true
+			case gloas:
+				newer[i] = previous[index].Slot < message.Slot
+			default:
+				newer[i] = previous[index].Epoch < message.Epoch
+			}
+		}
+		require.Equal(t, newer, got.findNewerVotes(message, indices, gloas))
+
+		got.updateLatestMessages(&solid.Attestation{Data: data}, indices)
 		for _, index := range indices {
 			want.applyLatestMessage(index, message, gloas)
 		}
 		require.Equal(t, snapshotLatestMessages(want.latestMessages), snapshotLatestMessages(got.latestMessages))
-		require.NotEqual(t, snapshotLatestMessages(newStore().latestMessages), snapshotLatestMessages(got.latestMessages))
 	}
+}
+
+func TestUpdateLatestMessagesSmallVoteDoesNotAllocate(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	f := &ForkChoiceStore{beaconCfg: &cfg, latestMessages: newLatestMessagesStore(8), slotStartsRunThrough: 400}
+	att := &solid.Attestation{Data: &solid.AttestationData{Slot: 320, BeaconBlockRoot: common.Hash{2}, Target: solid.Checkpoint{Epoch: 10}}}
+	indices := []uint64{3}
+	f.updateLatestMessages(att, indices)
+
+	require.Zero(t, testing.AllocsPerRun(100, func() { f.updateLatestMessages(att, indices) }))
 }

@@ -1323,42 +1323,6 @@ func (c *MockBeaconStateMutatorSetEffectiveBalanceForValidatorAtIndexCall) DoAnd
 	return c
 }
 
-// SetEpochParticipationForValidatorIndex mocks base method.
-func (m *MockBeaconStateMutator) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetEpochParticipationForValidatorIndex", isCurrentEpoch, index, flags)
-}
-
-// SetEpochParticipationForValidatorIndex indicates an expected call of SetEpochParticipationForValidatorIndex.
-func (mr *MockBeaconStateMutatorMockRecorder) SetEpochParticipationForValidatorIndex(isCurrentEpoch, index, flags any) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetEpochParticipationForValidatorIndex", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetEpochParticipationForValidatorIndex), isCurrentEpoch, index, flags)
-	return &MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall{Call: call}
-}
-
-// MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall wrap *gomock.Call
-type MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall struct {
-	*gomock.Call
-}
-
-// Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) Return() *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Return()
-	return c
-}
-
-// Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) Do(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Do(f)
-	return c
-}
-
-// DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) DoAndReturn(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.DoAndReturn(f)
-	return c
-}
-
 // SetEth1Data mocks base method.
 func (m *MockBeaconStateMutator) SetEth1Data(eth1Data *cltypes.Eth1Data) {
 	m.ctrl.T.Helper()

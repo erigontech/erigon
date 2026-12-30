@@ -99,7 +99,7 @@ func aggregatePublicKeys(publicKeys []PublicKey) *blst.P1 {
 	return aggregate
 }
 
-// Verify verify signature against one public key.
+// Bytes returns the compressed signature.
 func (s Signature) Bytes() []byte {
 	return s.affine.Compress()
 }
@@ -144,11 +144,10 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
-	_ = threading.ParallelChunks(len(publicKeysBytes), func(from, to int) error {
+	threading.ParallelChunks(len(publicKeysBytes), func(from, to int) {
 		for i := from; i < to; i++ {
 			publicKeys[i], _ = cachedPublicKey(publicKeysBytes[i])
 		}
-		return nil
 	})
 	var uncached []int
 	for i, publicKey := range publicKeys {

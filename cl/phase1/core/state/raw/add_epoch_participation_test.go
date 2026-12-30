@@ -93,27 +93,46 @@ func TestAddEpochParticipationMatchesPerValidatorSetters(t *testing.T) {
 	}
 }
 
-func TestAddEpochParticipationRejectsOutOfRangeIndex(t *testing.T) {
-	b := newTargetCacheState(t, clparams.ElectraVersion, 5000, rand.New(rand.NewSource(1)))
-	before := append([]byte{}, b.CurrentEpochParticipation().Bytes()...)
-	indices := make([]uint64, 5000)
+// allValidatorsState returns a state with 5000 validators and the indices of all of them.
+func allValidatorsState(t *testing.T, seed int64) (*BeaconState, []uint64) {
+	t.Helper()
+	b := newTargetCacheState(t, clparams.ElectraVersion, 5000, rand.New(rand.NewSource(seed)))
+	indices := make([]uint64, b.ValidatorLength())
 	for i := range indices {
 		indices[i] = uint64(i)
 	}
+	return b, indices
+}
+
+func TestAddEpochParticipationRejectsOutOfRangeIndex(t *testing.T) {
+	b, indices := allValidatorsState(t, 1)
+	warmTargetCache(b)
+	before := append([]byte{}, b.CurrentEpochParticipation().Bytes()...)
 	for _, bad := range []uint64{5000, 1<<64 - 1} {
 		indices[4000] = bad
 		_, _, err := b.AddEpochParticipation(true, indices, 7)
 		require.ErrorIs(t, err, ErrInvalidValidatorIndex)
 		require.Equal(t, before, b.CurrentEpochParticipation().Bytes())
+		requireTargetCache(t, b, "rejected call")
 	}
 }
 
+func TestAddEpochParticipationRejectsZeroBalanceIncrement(t *testing.T) {
+	b, indices := allValidatorsState(t, 4)
+	cfg := *b.BeaconConfig()
+	cfg.EffectiveBalanceIncrement = 0
+	b.beaconConfig = &cfg
+	warmTargetCache(b)
+	before := append([]byte{}, b.CurrentEpochParticipation().Bytes()...)
+
+	_, _, err := b.AddEpochParticipation(true, indices, 7)
+	require.ErrorContains(t, err, "effective balance increment is zero")
+	require.Equal(t, before, b.CurrentEpochParticipation().Bytes())
+	requireTargetCache(t, b, "rejected call")
+}
+
 func TestAddEpochParticipationKeepsLeafCleanWhenNothingChanges(t *testing.T) {
-	b := newTargetCacheState(t, clparams.ElectraVersion, 5000, rand.New(rand.NewSource(2)))
-	indices := make([]uint64, 5000)
-	for i := range indices {
-		indices[i] = uint64(i)
-	}
+	b, indices := allValidatorsState(t, 2)
 	_, _, err := b.AddEpochParticipation(true, indices, 7)
 	require.NoError(t, err)
 	_, err = b.HashSSZ()
@@ -127,11 +146,7 @@ func TestAddEpochParticipationKeepsLeafCleanWhenNothingChanges(t *testing.T) {
 }
 
 func TestAddEpochParticipationMarksLeafWhenOneChunkChanges(t *testing.T) {
-	b := newTargetCacheState(t, clparams.ElectraVersion, 5000, rand.New(rand.NewSource(3)))
-	indices := make([]uint64, 5000)
-	for i := range indices {
-		indices[i] = uint64(i)
-	}
+	b, indices := allValidatorsState(t, 3)
 	_, _, err := b.AddEpochParticipation(true, indices, 7)
 	require.NoError(t, err)
 	for i := 0; i < len(indices); i += 50 { // which chunk finishes last is random

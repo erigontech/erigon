@@ -680,6 +680,11 @@ func TestVerifyAggregateManyCachedKeys(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, valid)
 
+	// Now every key comes from the cache.
+	valid, err = bls.VerifyAggregate(signature, aggregateMessage, keys)
+	require.NoError(t, err)
+	require.True(t, valid)
+
 	keys[count/2+1] = distinctKeys[4]
 	valid, err = bls.VerifyAggregate(signature, aggregateMessage, keys)
 	require.NoError(t, err)

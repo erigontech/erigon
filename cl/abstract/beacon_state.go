@@ -140,7 +140,6 @@ type BeaconStateMutator interface {
 	SetValidatorBalances(indices, balances []uint64) error
 	SetRandaoMixAt(index int, mix common.Hash) error
 	SetSlashingSegmentAt(index int, segment uint64) error
-	SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags)
 	AddEpochParticipation(isCurrentEpoch bool, indices []uint64, flags cltypes.ParticipationFlags) (increments [3]uint64, newBalance uint64, err error)
 	SetValidatorAtIndex(index int, validator solid.Validator)
 

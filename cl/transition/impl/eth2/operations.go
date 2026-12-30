@@ -1003,8 +1003,8 @@ func (imp *impl) ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.Sync
 }
 
 // processSyncAggregate applies all the logic in the spec function `process_sync_aggregate` except
-// verifying the BLS signatures. It returns the modified beacons state and the list of validators'
-// public keys that voted, for future signature verification.
+// verifying the BLS signatures. It returns the public keys of the validators that voted, for future
+// signature verification.
 func (imp *impl) processSyncAggregate(
 	s abstract.BeaconState,
 	sync *cltypes.SyncAggregate,
@@ -1242,16 +1242,19 @@ func (imp *impl) processAttestationPostAltair(
 		}
 	}
 
+	weights := beaconConfig.ParticipationWeights()
 	var flags cltypes.ParticipationFlags
 	for _, flagIndex := range participationFlagsIndicies {
-		flags = flags.Add(int(flagIndex))
+		if int(flagIndex) < len(weights) {
+			flags = flags.Add(int(flagIndex))
+		}
 	}
 	increments, newParticipantsBalance, err := s.AddEpochParticipation(isCurrentEpoch, attestingIndicies, flags)
 	if err != nil {
 		return nil, err
 	}
 	var proposerRewardNumerator uint64
-	for flagIndex, weight := range beaconConfig.ParticipationWeights() {
+	for flagIndex, weight := range weights {
 		proposerRewardNumerator += increments[flagIndex] * baseRewardPerIncrement * weight
 	}
 	// [New in Gloas:EIP7732]

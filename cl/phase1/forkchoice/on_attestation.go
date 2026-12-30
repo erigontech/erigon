@@ -351,9 +351,13 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 		return
 	}
 	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
-	newer := f.findNewerVotes(message, indices, gloas)
+	// The filter only pays off when ParallelChunks can split the work.
+	var newer []bool
+	if len(indices) >= 2*threading.MinItemsPerChunk {
+		newer = f.findNewerVotes(message, indices, gloas)
+	}
 	for i, index := range indices {
-		if newer[i] {
+		if len(newer) == 0 || newer[i] {
 			f.applyLatestMessage(index, message, gloas)
 		}
 	}
@@ -365,7 +369,7 @@ func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64
 	newer := make([]bool, len(indices))
 	f.latestMessages.mu.RLock()
 	defer f.latestMessages.mu.RUnlock()
-	_ = threading.ParallelChunks(len(indices), func(from, to int) error {
+	threading.ParallelChunks(len(indices), func(from, to int) {
 		for i := from; i < to; i++ {
 			if f.isUnequivocating(indices[i]) {
 				continue
@@ -373,7 +377,6 @@ func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64
 			previous, has := f.latestMessages.getRLocked(int(indices[i]))
 			newer[i] = isNewerVote(message, previous, has, gloas)
 		}
-		return nil
 	})
 	return newer
 }

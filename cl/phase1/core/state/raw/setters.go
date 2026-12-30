@@ -396,14 +396,7 @@ func (b *BeaconState) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool
 		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
 	}
 	b.markLeaf(leaf)
-	if b.targetBalances.valid {
-		flag := int(b.beaconConfig.TimelyTargetFlagIndex)
-		hasTarget := flags.HasFlag(flag)
-		if cltypes.ParticipationFlags(list.Get(index)).HasFlag(flag) != hasTarget && b.targetCacheLive() {
-			b.adjustTargetBalancesForParticipation(isCurrentEpoch, index, hasTarget)
-		}
-	}
-	list.Set(index, byte(flags))
+	b.updateTargetBalances(index, func() { list.Set(index, byte(flags)) })
 }
 
 // AddEpochParticipation adds flags to the participation of each validator in indices, which must be unique.
@@ -413,6 +406,10 @@ func (b *BeaconState) AddEpochParticipation(isCurrentEpoch bool, indices []uint6
 	list, leaf := b.previousEpochParticipation, PreviousEpochParticipationLeafIndex
 	if isCurrentEpoch {
 		list, leaf = b.currentEpochParticipation, CurrentEpochParticipationLeafIndex
+	}
+	// A division by zero on a worker goroutine cannot be recovered.
+	if b.beaconConfig.EffectiveBalanceIncrement == 0 {
+		return increments, 0, errors.New("effective balance increment is zero")
 	}
 	length := uint64(min(list.Length(), b.validators.Length()))
 	for _, index := range indices {
@@ -434,7 +431,7 @@ func (b *BeaconState) AddEpochParticipation(isCurrentEpoch bool, indices []uint6
 
 	var mu sync.Mutex
 	var changed bool
-	err = threading.ParallelChunks(len(indices), func(from, to int) error {
+	threading.ParallelChunks(len(indices), func(from, to int) {
 		var sums [3]uint64
 		var fresh, target uint64
 		var dirty bool
@@ -468,15 +465,12 @@ func (b *BeaconState) AddEpochParticipation(isCurrentEpoch bool, indices []uint6
 		}
 		newBalance += fresh
 		changed = changed || dirty
-		if trackTarget {
-			*targetTotal += target
-		}
-		return nil
+		*targetTotal += target
 	})
 	if changed {
 		b.markLeaf(leaf)
 	}
-	return increments, newBalance, err
+	return increments, newBalance, nil
 }
 
 func (b *BeaconState) SetValidatorAtIndex(index int, validator solid.Validator) {
@@ -721,7 +715,6 @@ func (b *BeaconState) SetStateRoots(roots solid.HashVectorSSZ) {
 	b.stateRoots = roots
 }
 
-// SetBlockRoots sets the block roots of the BeaconState.
 func (b *BeaconState) SetBalances(balances solid.Uint64VectorSSZ) {
 	b.markLeaf(BalancesLeafIndex)
 	setUint64ListProgressiveHashing(balances, b.version >= clparams.GloasVersion)
