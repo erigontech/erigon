@@ -641,7 +641,7 @@ func setupDataColumnSidecarHandlerTestWithStore(t *testing.T, fuluForkEpoch uint
 		nil,
 		&beaconCfg,
 		ethClock,
-		nil, &mock_services.ForkChoiceStorageMock{}, nil, columnStorage, nil, true, nil,
+		nil, &mock_services.ForkChoiceStorageMock{}, nil, nil, columnStorage, nil, true, nil,
 	)
 	c.Start()
 

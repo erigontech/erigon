@@ -35,14 +35,10 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
 var blobSidecarSSZLenght = (*cltypes.BlobSidecar)(nil).EncodingSizeSSZ()
-
-type caplinBlobSnapshotReader interface {
-	FrozenBlobs() uint64
-	ReadBlobSidecars(slot uint64) ([]*cltypes.BlobSidecar, error)
-}
 
 func parseSelector[K comparable](r *http.Request, name string, parse func(string) (K, error)) (map[K]struct{}, error) {
 	values, err := beaconhttp.StringListFromQueryParams(r, name)
@@ -143,12 +139,14 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 }
 
 func (a *ApiHandler) readBlobSidecars(ctx context.Context, slot uint64, blockRoot, canonicalRoot common.Hash) ([]*cltypes.BlobSidecar, bool, error) {
-	if blockRoot == canonicalRoot && a.caplinSnapshots != nil && slot < a.caplinSnapshots.FrozenBlobs() {
-		sidecars, err := a.caplinSnapshots.ReadBlobSidecars(slot)
+	if canonicalRoot == blockRoot || canonicalRoot == (common.Hash{}) {
+		frozen, _, err := freezeblocks.ReadFrozenBlobSidecars(a.caplinSnapshots, slot, blockRoot)
 		if err != nil {
 			return nil, false, err
 		}
-		return sidecars, len(sidecars) != 0, nil
+		if len(frozen) > 0 {
+			return frozen, true, nil
+		}
 	}
 	return a.blobStoage.ReadBlobSidecars(ctx, slot, blockRoot)
 }

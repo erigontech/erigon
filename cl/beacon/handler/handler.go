@@ -225,7 +225,7 @@ type ApiHandler struct {
 	sentinel             sentinelproto.SentinelClient
 	blobStoage           blob_storage.BlobStorage
 	columnStorage        blob_storage.DataColumnStorage
-	caplinSnapshots      caplinBlobSnapshotReader
+	caplinSnapshots      freezeblocks.BlobSegmentReader
 	caplinStateSnapshots *snapshotsync.CaplinStateSnapshots
 
 	peerDas das.PeerDas
@@ -353,7 +353,7 @@ func NewApiHandler(
 	if err != nil {
 		panic(err)
 	}
-	var blobSnapshots caplinBlobSnapshotReader
+	var blobSnapshots freezeblocks.BlobSegmentReader
 	if caplinSnapshots != nil {
 		blobSnapshots = caplinSnapshots
 	}

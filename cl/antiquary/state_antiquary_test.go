@@ -72,7 +72,7 @@ func runTest(t *testing.T, blocks []*cltypes.SignedBeaconBlock, preState, postSt
 	require.NoError(t, sn.OnHeadState(postState))
 	ctx := context.Background()
 	vt := state_accessors.NewStaticValidatorTable()
-	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
 }
 
@@ -137,7 +137,7 @@ func TestLoopStatesReconstructsFinalizedSlot(t *testing.T) {
 		return beacon_indicies.WriteHighestFinalized(tx, finalized-1)
 	}))
 
-	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(t.Context(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
 	a.sn = &freezeblocks.CaplinSnapshots{}
 	a.backfilled.Store(true)
 	require.False(t, syncedData.Syncing())
@@ -187,7 +187,7 @@ func TestIncrementToFinalizedOverAMissedEpochStart(t *testing.T) {
 	require.NoError(t, sn.OnHeadState(postState))
 	genesis, err := preState.Copy()
 	require.NoError(t, err)
-	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+	a := NewAntiquary(context.Background(), nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	const missed = 8288
 	require.Equal(t, uint64(8258), blocks[len(blocks)-2].Block.Slot)
 	require.Equal(t, uint64(8290), blocks[len(blocks)-1].Block.Slot)
@@ -246,7 +246,7 @@ func TestStateAntiquaryCommitIsBounded(t *testing.T) {
 		vt := state_accessors.NewStaticValidatorTable()
 		counter := &atomic.Int64{}
 		countingDB := &commitCountingDB{RwDB: db, commits: counter}
-		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, countingDB, nil, nil, reader, sn, log.New(), true, true, true, false, nil)
+		a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, countingDB, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 		a.maxSlotsPerCommit = maxSlotsPerCommit
 		require.NoError(t, a.IncrementBeaconState(ctx, to))
 		require.NoError(t, db.View(ctx, func(tx kv.Tx) error {
