@@ -84,6 +84,10 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		setDelegateCode(t, ts)
 		require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
 	}
+	recipientSignsAt3 := func(t *testing.T, ts *state.TransactionState) {
+		require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
+		setDelegateCode(t, ts)
+	}
 	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 5))
 
 	for _, tt := range []struct {
@@ -95,6 +99,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		sload  []accounts.Address // accounts whose slot 0 the tx reads
 		absent []accounts.Address
 		fails  bool
+		config *chain.Config // Bogota when nil
 	}{
 		{
 			name:  "a call with value reverts",
@@ -143,6 +148,28 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			sload: []accounts.Address{recipient},
 		},
 		{
+			name: "a call to an account delegated to a funded account without code",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetBalance(accounts.InternAddress(delegate), *uint256.NewInt(9), tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetNonce(accounts.InternAddress(delegate), 2, tracing.NonceChangeUnspecified))
+				require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
+			read: []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+		},
+		{
+			name: "an ECDSA-disabled delegation before Bogota is code, not a delegation",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				setDelegateCode(t, ts)
+				require.NoError(t, ts.SetCode(recipient, types.AddressToECDSADisabledDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+			},
+			tx:     func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
+			read:   []accounts.Address{sender, recipient},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+			fails:  true, // the EVM runs the marker as code
+			config: chain.AllProtocolChanges,
+		},
+		{
 			name:  "a contract calls a delegated account",
 			code:  program.New().Call(nil, recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: delegateRecipient,
@@ -160,21 +187,15 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender, created},
 		},
 		{
-			name: "the recipient signs an authorization and runs the new delegate",
-			setup: func(t *testing.T, ts *state.TransactionState) {
-				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
-				setDelegateCode(t, ts)
-			},
+			name:  "the recipient signs an authorization and runs the new delegate",
+			setup: recipientSignsAt3,
 			tx:    func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
 			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
 			sload: []accounts.Address{recipient},
 		},
 		{
-			name: "an authorization with a stale nonce installs no delegate",
-			setup: func(t *testing.T, ts *state.TransactionState) {
-				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
-				setDelegateCode(t, ts)
-			},
+			name:   "an authorization with a stale nonce installs no delegate",
+			setup:  recipientSignsAt3,
 			tx:     func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 2)) },
 			read:   []accounts.Address{sender, recipient},
 			absent: []accounts.Address{accounts.InternAddress(delegate)},
@@ -217,7 +238,14 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			tx.SetSender(sender)
 
 			var pre prestateTrace
-			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), tt.fails), &pre))
+			tracer := newTracer(t, "prestateTracerLegacy", "{}")
+			var out json.RawMessage
+			if tt.config != nil {
+				out = traceTransactionOn(t, tt.config, ts, tx, sender, tracer, tt.fails)
+			} else {
+				out = traceTransaction(t, ts, tx, sender, tracer, tt.fails)
+			}
+			require.NoError(t, json.Unmarshal(out, &pre))
 			for _, addr := range tt.absent {
 				require.NotContains(t, pre, addr)
 			}
