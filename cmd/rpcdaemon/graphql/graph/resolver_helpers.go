@@ -348,11 +348,11 @@ func topicsFromModel(topicSets [][]string) ([][]common.Hash, error) {
 	for i, set := range topicSets {
 		result[i] = make([]common.Hash, 0, len(set))
 		for _, t := range set {
-			b, err := hexutil.Decode(t)
-			if err != nil {
-				return nil, fmt.Errorf("invalid topic %s: %w", t, err)
+			var topic common.Hash
+			if err := topic.UnmarshalText([]byte(t)); err != nil {
+				return nil, fmt.Errorf("invalid topic %q: %w", t, err)
 			}
-			result[i] = append(result[i], common.BytesToHash(b))
+			result[i] = append(result[i], topic)
 		}
 	}
 	return result, nil

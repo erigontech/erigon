@@ -238,6 +238,41 @@ func TestGraphQLRejectsMalformedHash(t *testing.T) {
 	}
 }
 
+func TestGraphQLLogsRejectMalformedTopic(t *testing.T) {
+	t.Parallel()
+
+	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
+	query := queryGraphQL(m, nil)
+
+	// Block 10 emits one log.
+	block := chain.Blocks[9]
+	logs := func(topic string) map[string]string {
+		filter := `topics:[["` + topic + `"]]`
+		return map[string]string{
+			"top level": `{logs(filter:{fromBlock:10,toBlock:10,` + filter + `}){topics}}`,
+			"block":     byHash(block, `logs(filter:{`+filter+`}){topics}`),
+		}
+	}
+	var res struct {
+		Data struct {
+			Block struct{ Logs []struct{ Topics []string } }
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(query(t, byHash(block, `logs(filter:{}){topics}`))), &res))
+	require.Len(t, res.Data.Block.Logs, 1)
+	topic := res.Data.Block.Logs[0].Topics[0]
+
+	for name, q := range logs(topic) {
+		got := query(t, q)
+		require.Contains(t, got, `"topics":["`+topic+`"`, name)
+		require.NotContains(t, got, "errors", name)
+	}
+	malformed := "0xff" + topic[2:]
+	for name, q := range logs(malformed) {
+		require.Contains(t, query(t, q), `"message":"invalid topic \"`+malformed+`\": `, name)
+	}
+}
+
 func TestGraphQLOmmers(t *testing.T) {
 	t.Parallel()
 
