@@ -60,6 +60,7 @@ type blockAccessListRPCCase struct {
 
 func TestGetBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableJSON := marshalBlockAccessListJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyJSON := marshalBlockAccessListJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -78,13 +79,39 @@ func TestGetBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableJSON},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "eth_getBlockAccessList", cases)
+}
+
+// With requireCanonical a non-canonical hash is rejected, also when its list is stored.
+func TestBlockAccessListRequireCanonical(t *testing.T) {
+	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, _ := nonCanonicalBlockAccessListHeaders(chainPack)
+	selector := map[string]any{"blockHash": stored.Hash(), "requireCanonical": true}
+	for _, method := range []string{"eth_getBlockAccessList", "debug_getRawBlockAccessList"} {
+		var got json.RawMessage
+		err := client.CallContext(t.Context(), &got, method, selector)
+		require.ErrorContains(t, err, "is not currently canonical", method)
+	}
 }
 
 func newBlockAccessListRPCFixture(t *testing.T) (*blockgen.ChainPack, *rpc.Client) {
 	t.Helper()
 	m, chainPack := rpcdaemontest.CreateTestBlockAccessListExecModule(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
+	data, err := types.EncodeBlockAccessListBytes(chainPack.Blocks[1].BlockAccessList())
+	require.NoError(t, err)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeader(tx, stored); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeader(tx, pruned); err != nil {
+			return err
+		}
+		return rawdb.WriteBlockAccessListBytes(tx, stored.Hash(), stored.Number.Uint64(), data)
+	}))
 	base := newBaseApiForTest(m)
 	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
 	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
@@ -97,6 +124,16 @@ func newBlockAccessListRPCFixture(t *testing.T) (*blockgen.ChainPack, *rpc.Clien
 		server.Stop()
 	})
 	return chainPack, client
+}
+
+// nonCanonicalBlockAccessListHeaders are two side blocks at height 2 that newBlockAccessListRPCFixture
+// writes: the first with the access list of the canonical block stored, the second without a list.
+func nonCanonicalBlockAccessListHeaders(chainPack *blockgen.ChainPack) (stored, pruned *types.Header) {
+	stored = types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	stored.Extra = []byte("stored")
+	pruned = types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	pruned.Extra = []byte("pruned")
+	return stored, pruned
 }
 
 func marshalBlockAccessListJSON(t *testing.T, bal types.BlockAccessList) json.RawMessage {
@@ -138,51 +175,6 @@ func runBlockAccessListRPCCases(t *testing.T, client *rpc.Client, method string,
 			require.JSONEq(t, string(testCase.want), string(got))
 		})
 	}
-}
-
-// A non-canonical block hash without requireCanonical selects that block, as in the other by-hash
-// getters: its stored access list is returned, and a list that is not stored is not regenerated
-// from the canonical history. With requireCanonical the hash is rejected.
-func TestBlockAccessListNonCanonicalHash(t *testing.T) {
-	m, chainPack := rpcdaemontest.CreateTestBlockAccessListExecModule(t)
-	base := newBaseApiForTest(m)
-	eth := newEthApiForTest(base, m.DB, nil, nil)
-	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
-
-	bal := chainPack.Blocks[1].BlockAccessList()
-	data, err := types.EncodeBlockAccessListBytes(bal)
-	require.NoError(t, err)
-	stored := types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
-	stored.Extra = []byte("stored")
-	notStored := types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
-	notStored.Extra = []byte("not stored")
-	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := rawdb.WriteHeader(tx, stored); err != nil {
-			return err
-		}
-		if err := rawdb.WriteHeader(tx, notStored); err != nil {
-			return err
-		}
-		return rawdb.WriteBlockAccessListBytes(tx, stored.Hash(), stored.Number.Uint64(), data)
-	}))
-
-	got, err := eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), false))
-	require.NoError(t, err)
-	require.Equal(t, ethapi.MarshalBlockAccessList(bal), got)
-	raw, err := debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), false))
-	require.NoError(t, err)
-	require.Equal(t, hexutil.Bytes(data), raw)
-
-	got, err = eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(notStored.Hash(), false))
-	require.NoError(t, err)
-	require.Nil(t, got)
-	_, err = debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(notStored.Hash(), false))
-	requireErrorCode(t, err, -32001)
-
-	_, err = eth.GetBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), true))
-	require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{})
-	_, err = debugAPI.GetRawBlockAccessList(t.Context(), rpc.BlockNumberOrHashWithHash(stored.Hash(), true))
-	require.ErrorAs(t, err, &rpchelper.NonCanonicalHashError{})
 }
 
 func TestGetBlockAccessListRegeneratesPrunedBAL(t *testing.T) {

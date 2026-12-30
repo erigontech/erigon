@@ -6501,7 +6501,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 | Type | Description |
 | --- | --- |
-| DATA | RLP-encoded block access list. A list that is not stored is regenerated, except for a non-canonical block. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block, a block before Amsterdam or a non-canonical block whose list is not stored, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned or the list of a non-canonical block is not stored |
 
 ### debug_getRawTransaction
 
