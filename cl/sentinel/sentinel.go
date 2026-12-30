@@ -142,6 +142,7 @@ func New(
 
 	s.peers = peers.NewPool(s.p2p.Host())
 	s.p2p.SetDialPolicy(s.peers.Dialable)
+	s.p2p.SetRefusePolicy(s.peers.RefuseConnections)
 
 	mux := chi.NewRouter()
 	mux.Get("/", httpreqresp.NewRequestHandler(s.p2p.Host()))
