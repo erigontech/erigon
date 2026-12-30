@@ -255,43 +255,37 @@ func nextHistorySeek(key []byte, startTxKey [8]byte) []byte {
 }
 
 func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
-	key := hi.nextKey
-	var seek []byte
+	var k, v, seek []byte
+	var err error
 	if hi.valsC == nil {
-		var err error
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
-		key, _, err = hi.valsC.Seek(hi.from)
-		if err != nil {
-			return err
-		}
-		if key == nil {
-			hi.nextKey = nil
-			return nil
-		}
-		key = key[:len(key)-8]
+		k, v, err = hi.valsC.Seek(hi.from)
+	} else if seek = nextHistorySeek(hi.nextKey, hi.startTxKey); seek != nil {
+		k, v, err = hi.valsC.Seek(seek)
 	}
-	if hi.nextKey != nil || bytes.Compare(key, hi.from) < 0 {
-		seek = nextHistorySeek(key, hi.startTxKey)
-		if seek == nil {
-			hi.nextKey = nil
-			return nil
+	for err == nil && k != nil {
+		key := k[:len(k)-8]
+		if len(key) < len(hi.from) && bytes.Compare(key, hi.from) < 0 {
+			if hi.valsTable != kv.TblCodeHistoryVals && hi.valsTable != kv.TblRCacheHistoryVals {
+				k, v, err = hi.valsC.Next()
+				continue
+			}
+			seek = nextHistorySeek(key, hi.startTxKey)
+			if seek == nil {
+				break
+			}
+			k, v, err = hi.valsC.Seek(seek)
+			continue
 		}
-	} else {
-		seek = append(bytes.Clone(key), hi.startTxKey[:]...)
-	}
-	for k, v, err := hi.valsC.Seek(seek); k != nil; k, v, err = hi.valsC.Seek(seek) {
-		if err != nil {
-			return err
-		}
-		key = k[:len(k)-8]
 		if hi.toPrefix != nil && bytes.Compare(key, hi.toPrefix) >= 0 {
 			break
 		}
 		if binary.BigEndian.Uint64(k[len(key):]) < hi.startTxNum {
 			seek = append(seek[:0], key...)
 			seek = append(seek, hi.startTxKey[:]...)
+			k, v, err = hi.valsC.Seek(seek)
 			continue
 		}
 		hi.nextKey = key
@@ -299,7 +293,7 @@ func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
 		return nil
 	}
 	hi.nextKey = nil
-	return nil
+	return err
 }
 
 func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {

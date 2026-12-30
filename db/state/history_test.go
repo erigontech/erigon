@@ -2078,6 +2078,39 @@ func TestHistoryRange_DBCarry(t *testing.T) {
 	}
 }
 
+func TestRangeAsOf_DBLowerBoundInTxSuffix(t *testing.T) {
+	key := func(n uint64) string { return string(binary.BigEndian.AppendUint64([]byte{1}, n)) }
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			db, h := filledHistoryValues(t, large, map[string][]upd{
+				key(255): {{txNum: 1}},
+				"\x01":   {{txNum: 256}},
+				key(257): {{txNum: 3}},
+			})
+			hc := h.beginForTests()
+			defer hc.Close()
+			tx := beginRo(t, db)
+			for _, tc := range []struct {
+				start, from uint64
+				want        [][]byte
+			}{
+				{0, 255, [][]byte{[]byte(key(255)), []byte(key(257))}},
+				{0, 256, [][]byte{[]byte(key(257))}},
+				{2, 255, [][]byte{[]byte(key(257))}},
+			} {
+				t.Run(fmt.Sprintf("start=%d/from=%d", tc.start, tc.from), func(t *testing.T) {
+					it, err := hc.RangeAsOf(t.Context(), tc.start, []byte(key(tc.from)), nil, order.Asc, kv.Unlim, tx)
+					require.NoError(t, err)
+					defer it.Close()
+					keys, _, err := stream.ToArrayKV(it)
+					require.NoError(t, err)
+					require.Equal(t, tc.want, keys)
+				})
+			}
+		})
+	}
+}
+
 func TestRangeAsOf_DBLowerBound(t *testing.T) {
 	for _, large := range []bool{false, true} {
 		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
