@@ -1325,6 +1325,26 @@ func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
 	})
 }
 
+func TestWarmBALStateKeepsReadFailureOfASecondWorkerBesidePermitRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var begins atomic.Int64
+		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+			if begins.Add(1) == 1 {
+				return nil, kv.ErrReadTxLimitExceeded
+			}
+			time.Sleep(time.Second)
+			return nil, errors.New("database read failed")
+		}}
+		bal := threeAccountChanges()
+		tasks, workers := makeBALWarmupPlan(bal, 2)
+
+		err := NewBlockReadAheader().warmBALState(t.Context(), db, bal, tasks, balCodeWarmupNone, nil, workers)
+
+		require.Equal(t, int64(2), begins.Load(), "each state worker begins one read transaction")
+		require.ErrorContains(t, firstFailure(err), "database read failed")
+	})
+}
+
 func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
 	enableSystemCallWarmup(t)
 	tx := new(commitmentRecordingTx)
