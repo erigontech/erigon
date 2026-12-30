@@ -178,15 +178,9 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	f.participation.Add(prepared.participationEpoch, prepared.participation)
 	f.preverifiedSizes.Add(blockRoot, prepared.preverifiedSizes)
 	f.finalityCheckpoints.Add(blockRoot, prepared.finalityCheckpoints)
-	if err := f.addPendingConsolidations(blockRoot, postState.PendingConsolidations()); err != nil {
-		return false, err
-	}
-	if err := f.addPendingDeposits(blockRoot, postState.PendingDeposits()); err != nil {
-		return false, err
-	}
-	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
-		return false, err
-	}
+	f.addPendingConsolidations(blockRoot, postState.PendingConsolidations())
+	f.addPendingDeposits(blockRoot, postState.PendingDeposits())
+	f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals())
 	proposerLookahead := prepared.proposerLookahead
 	if parentLookahead, ok := f.proposerLookahead.Peek(block.ParentRoot); ok && bytes.Equal(parentLookahead.Bytes(), proposerLookahead.Bytes()) {
 		proposerLookahead = parentLookahead
