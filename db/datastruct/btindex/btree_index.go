@@ -435,6 +435,9 @@ func BuildBtreeIndexWithDecompressor(indexPath string, existenceFilterPath strin
 		return err
 	}
 	defer iw.Close()
+	if noFsync {
+		iw.DisableFsync()
+	}
 
 	kv.Reset(0)
 
