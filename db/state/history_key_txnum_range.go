@@ -314,7 +314,7 @@ func (hi *HistoryKeyTxNumIterDB) scanLargeVals(k []byte) error {
 	for k != nil {
 		txNum := binary.BigEndian.Uint64(k[len(k)-8:])
 		if hi.endTxNum >= 0 && int(txNum) >= hi.endTxNum {
-			seek := nextHistorySeek(k[:len(k)-8], hi.startTxKey)
+			seek := nextHistorySeek(nil, k[:len(k)-8], hi.startTxKey)
 			if seek == nil {
 				hi.nextKey = nil
 				return nil

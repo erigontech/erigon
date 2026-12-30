@@ -212,6 +212,7 @@ type HistoryRangeAsOfDB struct {
 
 	startTxNum uint64
 	startTxKey [8]byte
+	seek       []byte
 
 	k, v, kBackup, vBackup []byte
 	err                    error
@@ -248,8 +249,8 @@ func (hi *HistoryRangeAsOfDB) advance() (err error) {
 	return hi.advanceSmallVals()
 }
 
-func nextHistorySeek(key []byte, startTxKey [8]byte) []byte {
-	next, err := etl.NextKey(key)
+func nextHistorySeek(dst, key []byte, startTxKey [8]byte) []byte {
+	next, err := etl.NextKeyInto(dst, key)
 	if err != nil {
 		return nil
 	}
@@ -257,33 +258,33 @@ func nextHistorySeek(key []byte, startTxKey [8]byte) []byte {
 }
 
 func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
-	var k, v, seek []byte
+	var k, v []byte
 	var err error
 	if hi.valsC == nil {
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
 		k, v, err = hi.valsC.Seek(hi.from)
-	} else if seek = nextHistorySeek(hi.nextKey, hi.startTxKey); seek != nil {
-		k, v, err = hi.valsC.Seek(seek)
+	} else if hi.seek = nextHistorySeek(hi.seek, hi.nextKey, hi.startTxKey); hi.seek != nil {
+		k, v, err = hi.valsC.Seek(hi.seek)
 	}
 	for err == nil && k != nil {
 		key := k[:len(k)-8]
-		if len(key) < len(hi.from) && bytes.Compare(key, hi.from) < 0 {
-			seek = nextHistorySeek(key, hi.startTxKey)
-			if seek == nil {
+		if bytes.Compare(key, hi.from) < 0 {
+			hi.seek = nextHistorySeek(hi.seek, key, hi.startTxKey)
+			if hi.seek == nil {
 				break
 			}
-			k, v, err = hi.valsC.Seek(seek)
+			k, v, err = hi.valsC.Seek(hi.seek)
 			continue
 		}
 		if hi.toPrefix != nil && bytes.Compare(key, hi.toPrefix) >= 0 {
 			break
 		}
 		if binary.BigEndian.Uint64(k[len(key):]) < hi.startTxNum {
-			seek = append(seek[:0], key...)
-			seek = append(seek, hi.startTxKey[:]...)
-			k, v, err = hi.valsC.Seek(seek)
+			hi.seek = append(hi.seek[:0], key...)
+			hi.seek = append(hi.seek, hi.startTxKey[:]...)
+			k, v, err = hi.valsC.Seek(hi.seek)
 			continue
 		}
 		hi.nextKey = key
@@ -295,16 +296,16 @@ func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
 }
 
 func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
-	seek := hi.from
+	var k []byte
+	var err error
 	if hi.valsCDup == nil {
-		var err error
 		if hi.valsCDup, err = hi.roTx.CursorDupSort(hi.valsTable); err != nil {
 			return err
 		}
+		k, _, err = hi.valsCDup.Seek(hi.from)
 	} else {
-		seek = slices.Concat(hi.nextKey, []byte{0})
+		k, _, err = hi.valsCDup.NextNoDup()
 	}
-	k, _, err := hi.valsCDup.Seek(seek)
 	if err != nil {
 		return err
 	}
@@ -517,6 +518,7 @@ type HistoryChangesIterDB struct {
 	valsTable       string
 	limit, endTxNum int
 	startTxKey      [8]byte
+	seek            []byte
 
 	nextKey, nextVal []byte
 	k, v             []byte
@@ -546,53 +548,43 @@ func (hi *HistoryChangesIterDB) advance() (err error) {
 }
 
 func (hi *HistoryChangesIterDB) advanceLargeVals() error {
-	var seek []byte
 	if hi.valsC == nil {
 		var err error
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
-		firstKey, _, err := hi.valsC.First()
-		if err != nil {
-			return err
-		}
-		if firstKey == nil {
-			hi.nextKey = nil
-			return nil
-		}
-		seek = append(bytes.Clone(firstKey[:len(firstKey)-8]), hi.startTxKey[:]...)
 	} else {
-		seek = nextHistorySeek(hi.nextKey, hi.startTxKey)
-		if seek == nil {
+		hi.seek = nextHistorySeek(hi.seek, hi.nextKey, hi.startTxKey)
+		if hi.seek == nil {
 			hi.nextKey = nil
 			return nil
 		}
 	}
-	for k, v, err := hi.valsC.Seek(seek); k != nil; k, v, err = hi.valsC.Seek(seek) {
-		if err != nil {
+	for {
+		k, v, err := hi.valsC.Seek(hi.seek)
+		if err != nil || k == nil {
+			hi.nextKey = nil
 			return err
 		}
 		key := k[:len(k)-8]
 		txNum := binary.BigEndian.Uint64(k[len(key):])
 		if hi.endTxNum >= 0 && int(txNum) >= hi.endTxNum {
-			seek = nextHistorySeek(key, hi.startTxKey)
-			if seek == nil {
+			hi.seek = nextHistorySeek(hi.seek, key, hi.startTxKey)
+			if hi.seek == nil {
 				hi.nextKey = nil
 				return nil
 			}
 			continue
 		}
 		if txNum < binary.BigEndian.Uint64(hi.startTxKey[:]) {
-			seek = append(seek[:0], key...)
-			seek = append(seek, hi.startTxKey[:]...)
+			hi.seek = append(hi.seek[:0], key...)
+			hi.seek = append(hi.seek, hi.startTxKey[:]...)
 			continue
 		}
 		hi.nextKey = key
 		hi.nextVal = v
 		return nil
 	}
-	hi.nextKey = nil
-	return nil
 }
 
 func (hi *HistoryChangesIterDB) advanceSmallVals() (err error) {

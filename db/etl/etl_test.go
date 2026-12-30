@@ -170,6 +170,12 @@ func TestNextKey(t *testing.T) {
 		actualOutput, err := NextKey(input)
 		require.NoError(t, err)
 		assert.Equal(t, expectedOutput, actualOutput)
+
+		dst := make([]byte, len(input)+8)
+		actualOutput, err = NextKeyInto(dst, input)
+		require.NoError(t, err)
+		assert.Equal(t, expectedOutput, actualOutput)
+		assert.Equal(t, decodeHex(inputStr), input)
 	}
 }
 
