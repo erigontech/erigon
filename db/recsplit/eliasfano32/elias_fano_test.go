@@ -93,6 +93,27 @@ func TestEliasFanoSeekBoundaries(t *testing.T) {
 	})
 }
 
+func TestFirstJump(t *testing.T) {
+	for _, first := range []uint64{0, 1, 63, 64, 127, 1000001} {
+		const count = 256
+		ef := NewEliasFano(count, first+count-1)
+		for i := range uint64(count) {
+			ef.AddOffset(first + i)
+		}
+		ef.Build()
+		data := ef.AppendBytes(nil)
+		ef, _ = ReadEliasFano(data)
+		require.Equal(t, first, Min(data))
+		require.Equal(t, first, ef.Min())
+		for _, target := range []uint64{first / 2, first, first + 1, first + count - 1} {
+			value, pos, ok := ef.Seek(target)
+			require.True(t, ok)
+			require.Equal(t, max(first, target), value)
+			require.Equal(t, value-first, pos)
+		}
+	}
+}
+
 func TestEliasFanoSeek(t *testing.T) {
 	if testing.Short() {
 		t.Skip("slow test")
@@ -809,7 +830,34 @@ func naiveReverseIterator(ef *EliasFano) *stream.ArrStream[uint64] {
 	return stream.ReverseArray[uint64](values)
 }
 
-func TestGetProbeMatchesGet(t *testing.T) {
+func TestReaderGet(t *testing.T) {
+	for _, stride := range []uint64{1, 49} {
+		offsets := make([]uint64, jumpTestCount)
+		for i := range jumpTestCount {
+			offsets[i] = i * stride
+			if stride == 49 && i >= superQ+q/2 {
+				offsets[i] += 8192
+			}
+		}
+		ef := NewEliasFano(jumpTestCount, offsets[jumpTestCount-1])
+		for _, offset := range offsets {
+			ef.AddOffset(offset)
+		}
+		ef.Build()
+		for start := uint64(0); start < jumpTestCount; start += q {
+			reader := ef.Reader(nil)
+			for j := range q {
+				i := start + (j*151)%q
+				if i < jumpTestCount {
+					require.Equal(t, offsets[i], reader.Get(i), "start=%d i=%d", start, i)
+				}
+			}
+			require.Equal(t, uint64(0), reader.Get(0))
+		}
+	}
+}
+
+func TestFreshReaderMatchesGet(t *testing.T) {
 	const count = 1000
 	ef := NewEliasFano(count, 3*count)
 	for i := range uint64(count) {
@@ -817,8 +865,17 @@ func TestGetProbeMatchesGet(t *testing.T) {
 	}
 	ef.Build()
 	for i := range uint64(count) {
-		v, w, s, c, l := ef.get(i)
-		pv, pw, ps, pc, pl := ef.getProbe(i, nil)
-		require.Equal(t, []uint64{v, w, uint64(s), c, l}, []uint64{pv, pw, uint64(ps), pc, pl}, "i=%d", i)
+		reader := ef.Reader(nil)
+		require.Equal(t, ef.Get(i), reader.Get(i), "i=%d", i)
 	}
+}
+
+func TestReaderBadJump(t *testing.T) {
+	ef := NewEliasFano(2, 1)
+	ef.AddOffset(0)
+	ef.AddOffset(1)
+	ef.Build()
+	ef.jump[1] = 1
+	reader := ef.Reader(nil)
+	require.Zero(t, reader.Get(0))
 }
