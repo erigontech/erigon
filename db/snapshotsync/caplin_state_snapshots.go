@@ -835,6 +835,9 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
 		next := max(slices.IndexFunc(ranges, func(r Range) bool { return r.from >= s.mergeResume[typ.Enum()] }), 0)
 		for _, r := range slices.Concat(ranges[next:], ranges[:next]) {
+			if s.crossesUnindexedFile(typ.Enum(), r) {
+				continue
+			}
 			if err := s.checkMergeInputs(merger, typ, r); err != nil {
 				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
 				continue
@@ -856,6 +859,17 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 		}
 	}
 	return nil
+}
+
+func (s *CaplinStateSnapshots) crossesUnindexedFile(typ snaptype.Enum, r Range) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	_, found := findOpenSegment(s.dirty[typ], func(sn *DirtySegment) bool {
+		crosses := sn.from < r.from && r.from < sn.to && sn.to < r.to ||
+			r.from < sn.from && sn.from < r.to && r.to < sn.to
+		return crosses && !sn.IsIndexed() && !hasWrongWordCount(sn)
+	})
+	return found
 }
 
 func (s *CaplinStateSnapshots) checkMergeInputs(merger *Merger, typ snaptype.Type, r Range) error {
