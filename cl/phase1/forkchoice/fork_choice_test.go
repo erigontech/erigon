@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -114,6 +115,86 @@ func TestOnBlockHashMismatchPreservesVerifiedPayload(t *testing.T) {
 			err = store.OnBlock(t.Context(), invalid, true, true, false)
 			require.ErrorContains(t, err, "block is invalid")
 			require.ErrorIs(t, err, forkchoice.ErrBlockInvalid)
+		})
+	}
+}
+
+func TestInlinePayloadReusesValidVerdictOnlyForMatchingHash(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late=%t", late), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			block := blocks[0]
+			payload := block.Block.Body.ExecutionPayload
+			hash, err := payload.ComputeBlockHash(&block.Block.ParentRoot, common.Hash{}, nil)
+			require.NoError(t, err)
+			payload.BlockHash = hash
+			encoded, err := block.EncodeSSZ(nil)
+			require.NoError(t, err)
+			cfg := anchor.BeaconConfig()
+			store := newBellatrixForkChoiceStore(t, anchor, nil)
+			store.OnTick((anchor.GenesisTime() + block.Block.Slot*cfg.SecondsPerSlot) * 1000)
+			importBlock := func(graffiti, recipient byte) common.Hash {
+				t.Helper()
+				b := cltypes.NewSignedBeaconBlock(cfg, block.Version())
+				require.NoError(t, b.DecodeSSZ(encoded, int(block.Version())))
+				b.Block.Body.Graffiti[0] ^= graffiti
+				b.Block.Body.ExecutionPayload.FeeRecipient[0] ^= recipient
+				post, err := anchor.Copy()
+				require.NoError(t, err)
+				require.NoError(t, transition.TransitionState(post, b, nil, false))
+				b.Block.StateRoot, err = post.HashSSZ()
+				require.NoError(t, err)
+				domain, err := post.GetDomain(cfg.DomainBeaconProposer, state.Epoch(post))
+				require.NoError(t, err)
+				signingRoot, err := fork.ComputeSigningRoot(b.Block, domain)
+				require.NoError(t, err)
+				copy(b.Signature[:], sign(t, b.Block.ProposerIndex, signingRoot[:]))
+				root, err := b.Block.HashSSZ()
+				require.NoError(t, err)
+				require.NoError(t, store.OnBlock(t.Context(), b, false, true, false))
+				_, retained := store.GetBlock(root)
+				require.True(t, retained)
+				return root
+			}
+			original := importBlock(0, 0)
+			uncached := importBlock(1, 1)
+			if !late {
+				store.MarkPayloadVerified(original, hash)
+			}
+			twin := importBlock(1, 0)
+			changed := importBlock(0, 1)
+			require.NotEqual(t, original, twin)
+			require.NotEqual(t, original, changed)
+			if late {
+				require.True(t, store.IsRootOptimistic(twin))
+				require.True(t, store.IsRootOptimistic(changed))
+				store.MarkPayloadVerified(original, hash)
+			}
+			status, _ := store.GetRecentExecutionPayloadStatusByRoot(changed)
+			require.EqualValues(t, execution_client.PayloadStatusNone, status)
+			require.False(t, store.IsRootOptimistic(original))
+			require.False(t, store.IsRootOptimistic(twin))
+			require.True(t, store.IsRootOptimistic(changed))
+			for _, tc := range []struct {
+				name string
+				root common.Hash
+			}{
+				{"cached", changed},
+				{"uncached", uncached},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					store.OnHeadPayloadValidated(tc.root, hash)
+					require.True(t, store.IsRootOptimistic(tc.root))
+					status, _ := store.GetRecentExecutionPayloadStatusByRoot(tc.root)
+					require.EqualValues(t, execution_client.PayloadStatusNone, status)
+				})
+			}
+			for _, root := range []common.Hash{original, twin} {
+				store.OnHeadPayloadValidated(root, hash)
+				require.False(t, store.IsRootOptimistic(root))
+				status, _ := store.GetRecentExecutionPayloadStatusByRoot(root)
+				require.EqualValues(t, execution_client.PayloadStatusValidated, status)
+			}
 		})
 	}
 }
@@ -674,13 +755,12 @@ func TestHeadPayloadValidatedClearsOptimisticHeadAndAncestors(t *testing.T) {
 		store.OnHeadPayloadValidated(roots[2], headHash)
 		require.EqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[1]))
 	})
-	// A head imported without NewPayload is not optimistic, but the EL has not validated it either.
 	t.Run("head imported without NewPayload", func(t *testing.T) {
 		store, _ := newStore(t)
 		for i, block := range blocks[:len(roots)] {
 			require.NoError(t, store.OnBlock(t.Context(), block, false, true, false), i)
 		}
-		require.False(t, store.IsRootOptimistic(roots[2]))
+		require.True(t, store.IsRootOptimistic(roots[2]))
 		require.NotEqualValues(t, execution_client.PayloadStatusValidated, payloadStatus(store, roots[2]))
 	})
 	// A VALID answer for a head the store holds as INVALIDATED contradicts it, so nothing is promoted.

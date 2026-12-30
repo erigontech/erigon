@@ -754,7 +754,7 @@ func (f *ForkChoiceStore) applyGloasPayloadStatusLocked(root common.Hash, payloa
 	case execution_client.PayloadStatusNotValidated:
 		f.trackOptimisticPayloadLocked(root, payload, source)
 	case execution_client.PayloadStatusValidated:
-		f.validateOptimisticPayloadChainLocked(payload)
+		f.validateAncestorsLocked(root, func() { f.validateOptimisticPayloadChainLocked(payload) })
 	case execution_client.PayloadStatusInvalidated:
 		f.invalidateGloasPayloadLocked(payload, validationErr)
 	}
@@ -799,13 +799,18 @@ func (f *ForkChoiceStore) trackOptimisticPayloadLocked(root common.Hash, payload
 
 func (f *ForkChoiceStore) validateOptimisticPayloadChainLocked(payload *cltypes.Eth1Block) {
 	f.resolveOptimisticPayloadLocked(payload.BlockHash, execution_client.PayloadStatusValidated)
-	for parent := payload.ParentHash; ; {
-		next, found := f.optimisticPayloads.Load(parent)
+	f.validateOptimisticHashesLocked(payload.ParentHash)
+}
+
+func (f *ForkChoiceStore) validateOptimisticHashesLocked(hash common.Hash) {
+	for {
+		next, found := f.optimisticPayloads.Load(hash)
 		if !found {
+			f.unverifiedInlineHashes.Delete(hash)
 			return
 		}
-		f.resolveOptimisticPayloadLocked(parent, execution_client.PayloadStatusValidated)
-		parent = next.(*optimisticPayload).parentHash
+		f.resolveOptimisticPayloadLocked(hash, execution_client.PayloadStatusValidated)
+		hash = next.(*optimisticPayload).parentHash
 	}
 }
 
@@ -863,6 +868,7 @@ func (f *ForkChoiceStore) invalidateOptimisticPayloadsLocked(pending []common.Ha
 }
 
 func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, status execution_client.PayloadStatus) {
+	f.unverifiedInlineHashes.Delete(hash)
 	entry, ok := f.optimisticPayloads.Load(hash)
 	if !ok {
 		return
@@ -870,8 +876,6 @@ func (f *ForkChoiceStore) resolveOptimisticPayloadLocked(hash common.Hash, statu
 	payload := entry.(*optimisticPayload)
 	for root, source := range payload.roots {
 		f.markPayloadStatusIfRetainedLocked(root, hash, status, nil, source)
-		// Pre-Gloas blocks also track optimism by beacon root. The verdict still
-		// applies after the block or its cached status is pruned.
 		if source != payloadInBeaconBlock {
 			continue
 		}
@@ -895,6 +899,11 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	f.optimisticStore.PruneRoots(func(root common.Hash) bool {
+		_, retained := f.forkGraph.GetHeader(root)
+		return !retained
+	})
+
 	linksToPrune := make(map[common.Hash]*optimisticPayload)
 	hashOnlyVerdictsToPrune := make(map[common.Hash]struct{})
 	collect := func(key, entry any) bool {
@@ -908,11 +917,22 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	}
 	f.optimisticPayloads.Range(collect)
 	f.invalidatedExecutionPayloads.Range(collect)
-	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 {
+	unverifiedToPrune := make(map[common.Hash]struct{})
+	f.unverifiedInlineHashes.Range(func(key, _ any) bool {
+		unverifiedToPrune[key.(common.Hash)] = struct{}{}
+		return true
+	})
+	mismatchesToPrune := make(map[common.Hash]struct{})
+	f.mismatchedInlineAncestors.Range(func(key, _ any) bool {
+		mismatchesToPrune[key.(common.Hash)] = struct{}{}
+		return true
+	})
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 && len(unverifiedToPrune) == 0 && len(mismatchesToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
 		for {
+			delete(unverifiedToPrune, hash)
 			link, ok := linksToPrune[hash]
 			if !ok {
 				return
@@ -926,7 +946,9 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		keepChain(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
-	f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
+	f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
+		delete(mismatchesToPrune, root)
+		delete(mismatchesToPrune, block.ParentRoot)
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
@@ -949,11 +971,20 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	for hash := range hashOnlyVerdictsToPrune {
 		f.invalidatedExecutionPayloads.Delete(hash)
 	}
+	for hash := range unverifiedToPrune {
+		f.unverifiedInlineHashes.Delete(hash)
+	}
+	for root := range mismatchesToPrune {
+		f.mismatchedInlineAncestors.Delete(root)
+	}
 	for hash, link := range linksToPrune {
-		if link.roots == nil {
-			f.invalidatedExecutionPayloads.Delete(hash)
-		} else {
+		switch {
+		case link.roots != nil:
 			f.optimisticPayloads.Delete(hash)
+		case len(f.executionPayloadRoots[hash]) != 0:
+			f.invalidatedExecutionPayloads.Store(hash, nil)
+		default:
+			f.invalidatedExecutionPayloads.Delete(hash)
 		}
 	}
 }
@@ -1088,6 +1119,18 @@ func (f *ForkChoiceStore) justifiedChainDownTo(slot uint64) map[common.Hash]stru
 		chain[root] = struct{}{}
 		root = header.ParentRoot
 	}
+}
+
+func (f *ForkChoiceStore) rejectInvalidatedPayloadLocked(blockRoot common.Hash, block *cltypes.BeaconBlock) error {
+	executionBlockHash := block.Body.ExecutionPayload.BlockHash
+	if !f.payloadInvalidatedLocked(blockRoot, executionBlockHash) {
+		return nil
+	}
+	f.markPayloadStatusLocked(blockRoot, executionBlockHash, execution_client.PayloadStatusInvalidated)
+	if err := f.optimisticStore.InvalidateBlock(blockRoot, block); err != nil {
+		return fmt.Errorf("failed to remove block from optimistic store: %w", err)
+	}
+	return invalidBlockError(errors.New("block is invalid"))
 }
 
 func (f *ForkChoiceStore) payloadInvalidatedLocked(blockRoot, executionBlockHash common.Hash) bool {
