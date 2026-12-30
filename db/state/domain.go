@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/btindex"
 	"github.com/erigontech/erigon/db/datastruct/existence"
+	"github.com/erigontech/erigon/db/datastruct/fusefilter"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
@@ -749,8 +750,6 @@ type DomainRoTx struct {
 	d *Domain
 
 	dataReaders []*seg.Reader
-	btReaders   []*btindex.BtIndex
-	mapReaders  []*recsplit.IndexReader
 
 	lookupFullKey []byte // scratch buffer for lookupByShortenedKey
 
@@ -775,7 +774,7 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
 		g := dt.reusableReader(i)
 		g.SetProbe(dt.probe)
-		_, v, offset, ok, err = dt.statelessBtree(i).Get(filekey, buf, g)
+		_, v, offset, ok, err = dt.files[i].src.bindex.Get(filekey, buf, g)
 		if err != nil || !ok {
 			return nil, false, 0, err
 		}
@@ -783,7 +782,7 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 		return v, true, offset, nil
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		reader := dt.statelessIdxReader(i)
+		reader := dt.files[i].reader
 		if reader.Empty() {
 			return nil, false, 0, nil
 		}
@@ -809,10 +808,10 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 		defer domainReadMetric(dt.name, i).ObserveDuration(time.Now())
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorBTree) {
-		return dt.statelessBtree(i).GetValSize(filekey, dt.reusableReader(i))
+		return dt.files[i].src.bindex.GetValSize(filekey, dt.reusableReader(i))
 	}
 	if dt.d.Accessors.Has(statecfg.AccessorHashMap) {
-		reader := dt.statelessIdxReader(i)
+		reader := dt.files[i].reader
 		if reader.Empty() {
 			return 0, false, nil
 		}
@@ -1562,8 +1561,9 @@ func (dt *DomainRoTx) mayContainInFiles(k []byte) bool {
 		return true
 	}
 	hi, _ := dt.ht.iit.hashKey(k)
+	lookup := fusefilter.NewLookup(hi)
 	for _, f := range slices.Backward(dt.files) {
-		if f.src.existence == nil || !f.src.existence.InMem() || f.src.existence.ContainsHash(hi) {
+		if f.src.existence == nil || !f.src.existence.InMem() || f.src.existence.ContainsLookup(lookup) {
 			return true
 		}
 	}
@@ -1579,6 +1579,10 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
 	hi, lo := dt.ht.iit.hashKey(k)
+	var lookup fusefilter.Lookup
+	if useExistenceFilter && dt.probe == nil {
+		lookup = fusefilter.NewLookup(hi)
+	}
 
 	// Walk newest→oldest; skip files starting strictly after maxTxNum so a key's
 	// last write in an older .kv is still found (walkback bounded by maxTxNum).
@@ -1589,7 +1593,7 @@ func (dt *DomainRoTx) lookupLatestFromFiles(k, buf []byte, maxTxNum uint64, boun
 		// fmt.Printf("getLatestFromFiles: lim=%d %d %d %d %d\n", maxTxNum, dt.files[i].startTxNum, dt.files[i].endTxNum, dt.files[i].startTxNum/dt.stepSize, dt.files[i].endTxNum/dt.stepSize)
 		if useExistenceFilter {
 			if f.src.existence != nil {
-				maybe := dt.probe == nil && f.src.existence.ContainsHash(hi) || dt.probe != nil && f.src.existence.ContainsHashProbe(hi, dt.probe)
+				maybe := dt.probe == nil && f.src.existence.ContainsLookup(lookup) || dt.probe != nil && f.src.existence.ContainsHashProbe(hi, dt.probe)
 				if !maybe {
 					if traceGetLatest == dt.name {
 						fmt.Printf("GetLatest(%s, %x) -> existence index %s -> false\n", dt.d.FilenameBase, k, f.src.existence.FileName)
@@ -1633,11 +1637,15 @@ func (dt *DomainRoTx) getLatestFromFilesValSize(k []byte, maxTxNum uint64) (size
 	}
 	useExistenceFilter := dt.d.Accessors.Has(statecfg.AccessorExistence)
 	hi, lo := dt.ht.iit.hashKey(k)
+	var lookup fusefilter.Lookup
+	if useExistenceFilter {
+		lookup = fusefilter.NewLookup(hi)
+	}
 	for i, f := range slices.Backward(dt.files) {
 		if maxTxNum != math.MaxUint64 && f.startTxNum > maxTxNum {
 			continue
 		}
-		if useExistenceFilter && f.src.existence != nil && !f.src.existence.ContainsHash(hi) {
+		if useExistenceFilter && f.src.existence != nil && !f.src.existence.ContainsLookup(lookup) {
 			continue
 		}
 		size, found, err = dt.getLatestFromFileValSize(i, k, hi, lo)
@@ -1735,10 +1743,6 @@ func (dt *DomainRoTx) Close() {
 	}
 	dt.closeValsCursor()
 	dt.files = nil
-	for _, r := range dt.mapReaders {
-		r.Close()
-	}
-	dt.mapReaders = nil
 	dt.ht.Close()
 }
 
@@ -1780,26 +1784,6 @@ func (d *Domain) dataWriter(f *seg.Compressor, forceNoCompress bool) *seg.Writer
 func (dt *DomainRoTx) dataReader(f *seg.Decompressor) *seg.Reader { return dt.d.dataReader(f) }
 func (dt *DomainRoTx) dataWriter(f *seg.Compressor, forceNoCompress bool) *seg.Writer {
 	return dt.d.dataWriter(f, forceNoCompress)
-}
-
-func (dt *DomainRoTx) statelessIdxReader(i int) *recsplit.IndexReader {
-	if dt.mapReaders == nil {
-		dt.mapReaders = make([]*recsplit.IndexReader, len(dt.files))
-	}
-	if dt.mapReaders[i] == nil {
-		dt.mapReaders[i] = dt.files[i].src.index.Reader()
-	}
-	return dt.mapReaders[i]
-}
-
-func (dt *DomainRoTx) statelessBtree(i int) *btindex.BtIndex {
-	if dt.btReaders == nil {
-		dt.btReaders = make([]*btindex.BtIndex, len(dt.files))
-	}
-	if dt.btReaders[i] == nil {
-		dt.btReaders[i] = dt.files[i].src.bindex
-	}
-	return dt.btReaders[i]
 }
 
 var errSdTxImmutabilityInvariant = errors.New("tx passed into ShredDomains is immutable")
