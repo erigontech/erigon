@@ -3300,6 +3300,17 @@ func TestInsertBlocksBoundsBlockAccessIndexByTransactionCount(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestInsertBlocksReportsMissingParentTotalDifficulty(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t)
+	chainPack, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	orphan := chainPack.Blocks[1]
+
+	_, err = m.InsertBlocks(t.Context(), []*types.Block{orphan})
+	require.EqualError(t, err, fmt.Sprintf("ethereumExecutionModule.InsertBlocks: parent's total difficulty not found with hash %x and height %d", orphan.ParentHash(), orphan.NumberU64()-1))
+}
+
 func TestInsertBlocksRejectsBlockAccessListHashMismatch(t *testing.T) {
 	t.Parallel()
 	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))

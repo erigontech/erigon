@@ -283,6 +283,10 @@ func (p *p2pManager) SetDialPolicy(dialable func(peer.ID) bool) {
 	p.gater.SetDialPolicy(dialable)
 }
 
+func (p *p2pManager) SetRefusePolicy(refused func(peer.ID) bool) {
+	p.gater.SetRefusePolicy(refused)
+}
+
 func (p *p2pManager) MarkPeerUseful(pid peer.ID) {
 	p.useful.mark(pid)
 }
