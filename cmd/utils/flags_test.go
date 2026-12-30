@@ -434,31 +434,51 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 	require.Equal(t, uint64(12345), parse("--caplin.columns-keep-slots=12345"), "a user-set window must reach the config")
 }
 
-func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
-	parse := func(args ...string) ethconfig.Config {
-		blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
-		cfg := ethconfig.Config{}
-		app := &cli.Command{
-			Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
-			Action: func(_ context.Context, cmd *cli.Command) error {
-				setCaplin(cmd, &cfg)
-				return nil
-			},
-		}
-		require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
-		return cfg
+func parseCaplinBlobArchive(t *testing.T, args ...string) ethconfig.Config {
+	t.Helper()
+	blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
+	cfg := ethconfig.Config{}
+	app := &cli.Command{
+		Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
+		Action: func(_ context.Context, cmd *cli.Command) error {
+			setCaplin(cmd, &cfg)
+			return nil
+		},
+	}
+	require.NoError(t, app.Run(context.Background(), append([]string{"test"}, args...)))
+	return cfg
+}
+
+func TestCaplinBlobArchiveStartMustLeaveRoomForOneSegment(t *testing.T) {
+	const env = "ERIGON_TEST_BLOBS_ARCHIVE_FROM_SLOT"
+	if slot, ok := os.LookupEnv(env); ok {
+		parseCaplinBlobArchive(t, "--caplin.blobs-archive-from-slot="+slot)
+		return
 	}
 
-	cfg := parse("--caplin.blobs-archive-from-slot=0")
+	require.Equal(t, uint64(18446744073709540000), parseCaplinBlobArchive(t, "--caplin.blobs-archive-from-slot=18446744073709540000").CaplinConfig.BlobsArchiveFromSlot)
+	for _, slot := range []string{"18446744073709540001", "18446744073709551615"} {
+		t.Run(slot, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCaplinBlobArchiveStartMustLeaveRoomForOneSegment$")
+			cmd.Env = append(os.Environ(), env+"="+slot)
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), "--caplin.blobs-archive-from-slot must be at most 18446744073709540000")
+		})
+	}
+}
+
+func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
+	cfg := parseCaplinBlobArchive(t, "--caplin.blobs-archive-from-slot=0")
 	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
 	require.Zero(t, cfg.CaplinConfig.BlobsArchiveFromSlot)
 
-	cfg = parse("--caplin.blobs-archive-from-slot=12345")
+	cfg = parseCaplinBlobArchive(t, "--caplin.blobs-archive-from-slot=12345")
 	require.True(t, cfg.CaplinConfig.ArchiveBlocks)
 	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
 	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
 
-	cfg = parse("--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
+	cfg = parseCaplinBlobArchive(t, "--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
 	require.True(t, cfg.CaplinConfig.SnapshotGenerationEnabled)
 	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
 }
