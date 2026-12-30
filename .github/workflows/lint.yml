@@ -103,6 +103,9 @@ jobs:
       - name: Test the protected-paths script
         run: make test-protected-paths
 
+      - name: Test the RPC runner script
+        run: make test-rpc-runner
+
       - name: Test Kurtosis setup
         run: make test-kurtosis-setup
 
