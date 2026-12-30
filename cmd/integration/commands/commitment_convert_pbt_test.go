@@ -1473,83 +1473,77 @@ func openPBTConversionSource(t *testing.T) (datadir.Dirs, kv.RwDB, *dbstate.Aggr
 	return dirs, rawDB, agg, db
 }
 
-func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, storageSlots uint64, sharedCode []byte) (pbtConversionSource, common.Hash) {
+func newPBTConversionDomains(t *testing.T, tx kv.TemporalTx) *execctx.SharedDomains {
 	t.Helper()
-	dirs, rawDB, agg, db := openPBTConversionSource(t)
-	closed := false
-	t.Cleanup(func() {
-		if !closed {
-			db.Close()
-			agg.Close()
-			rawDB.Close()
-		}
-	})
-	probeTx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	defer probeTx.Rollback()
-	genesis := common.Hash{1}
 	cfg := commitment.DefaultTrieConfig()
 	cfg.Variant = commitment.VariantCommitmentV3
 	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), probeTx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
+	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
 	require.NoError(t, err)
-	address := bytes.Repeat([]byte{0x11}, length.Addr)
-	account := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}
-	if len(sharedCode) != 0 {
-		account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(sharedCode))
+	return domains
+}
+
+func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, storageSlots uint64, sharedCode []byte) (pbtConversionSource, common.Hash) {
+	t.Helper()
+	dirs, rawDB, agg, db := openPBTConversionSource(t)
+	defer rawDB.Close()
+	defer agg.Close()
+	defer db.Close()
+	firstCommitmentTx, finalBlock := stateTx, uint64(1)
+	if stateTx == 15 {
+		firstCommitmentTx, finalBlock = 7, 2
 	}
-	require.NoError(t, domains.DomainPut(kv.AccountsDomain, probeTx, address, accounts.SerialiseV3(&account), 1, nil))
-	if len(sharedCode) != 0 {
-		require.NoError(t, domains.DomainPut(kv.CodeDomain, probeTx, address, sharedCode, 1, nil))
-	}
-	slot := append(bytes.Clone(address), bytes.Repeat([]byte{0x22}, 32)...)
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, probeTx, slot, []byte{1}, 1, nil))
-	updates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	updates.TouchPlainKey(string(address), accounts.SerialiseV3(&account), updates.TouchAccount)
-	if len(sharedCode) != 0 {
-		updates.TouchPlainKey(string(address), sharedCode, updates.TouchCode)
-	}
-	updates.TouchPlainKey(string(slot), []byte{1}, updates.TouchStorage)
-	require.NoError(t, putPBTConversionStorageRows(domains, probeTx, address, 1, storageSlots, updates))
-	ctx := domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	ctx.SetUpdates(updates)
-	multiRange := stateTx == 15
-	firstCommitmentTx := stateTx
-	if multiRange {
-		firstCommitmentTx = 7
-	}
-	hexRoot, err := ctx.ComputeCommitment(t.Context(), probeTx, true, 1, firstCommitmentTx, "conversion-source", nil)
-	require.NoError(t, err)
-	secondAddress := bytes.Repeat([]byte{0x33}, length.Addr)
-	secondSlot := append(bytes.Clone(secondAddress), bytes.Repeat([]byte{0x44}, 32)...)
-	secondAccount := accounts.Account{Nonce: 2, Balance: *uint256.NewInt(2), CodeHash: accounts.EmptyCodeHash}
-	if len(sharedCode) != 0 {
-		secondAccount.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(sharedCode))
-	}
-	finalRoot := hexRoot
-	finalBlock := uint64(1)
-	if multiRange {
-		finalBlock = 2
-		require.NoError(t, domains.DomainPut(kv.AccountsDomain, probeTx, secondAddress, accounts.SerialiseV3(&secondAccount), 9, nil))
-		if len(sharedCode) != 0 {
-			require.NoError(t, domains.DomainPut(kv.CodeDomain, probeTx, secondAddress, sharedCode, 9, nil))
+	commitBlock := func(tx kv.TemporalTx, domains *execctx.SharedDomains, block uint64, checkpoint []byte) []byte {
+		t.Helper()
+		addrByte, slotByte := byte(0x11), byte(0x22)
+		txNum, endTx, extraSlots := uint64(1), firstCommitmentTx, storageSlots
+		if block == 2 {
+			addrByte, slotByte = 0x33, 0x44
+			txNum, endTx, extraSlots = 9, 15, 0
 		}
-		require.NoError(t, domains.DomainPut(kv.StorageDomain, probeTx, secondSlot, []byte{2}, 9, nil))
-		updates = commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-		updates.TouchPlainKey(string(secondAddress), accounts.SerialiseV3(&secondAccount), updates.TouchAccount)
+		address := bytes.Repeat([]byte{addrByte}, length.Addr)
+		slot := append(bytes.Clone(address), bytes.Repeat([]byte{slotByte}, 32)...)
+		account := accounts.Account{Nonce: block, Balance: *uint256.NewInt(block), CodeHash: accounts.EmptyCodeHash}
 		if len(sharedCode) != 0 {
-			updates.TouchPlainKey(string(secondAddress), sharedCode, updates.TouchCode)
+			account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(sharedCode))
 		}
-		updates.TouchPlainKey(string(secondSlot), []byte{2}, updates.TouchStorage)
+		require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, address, accounts.SerialiseV3(&account), txNum, nil))
+		if len(sharedCode) != 0 {
+			require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, address, sharedCode, txNum, nil))
+		}
+		require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, slot, []byte{byte(block)}, txNum, nil))
+		if checkpoint != nil {
+			require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, checkpoint, endTx, nil))
+		}
+		updates := commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
+		updates.TouchPlainKey(string(address), accounts.SerialiseV3(&account), updates.TouchAccount)
+		if len(sharedCode) != 0 {
+			updates.TouchPlainKey(string(address), sharedCode, updates.TouchCode)
+		}
+		updates.TouchPlainKey(string(slot), []byte{byte(block)}, updates.TouchStorage)
+		require.NoError(t, putPBTConversionStorageRows(domains, tx, address, txNum, extraSlots, updates))
+		ctx := domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
 		ctx.SetUpdates(updates)
-		finalRoot, err = ctx.ComputeCommitment(t.Context(), probeTx, false, finalBlock, 15, "conversion-source", nil)
+		root, err := ctx.ComputeCommitment(t.Context(), tx, block == 1, block, endTx, "conversion-source", nil)
 		require.NoError(t, err)
+		return root
+	}
+
+	probeTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer probeTx.Rollback()
+	domains := newPBTConversionDomains(t, probeTx)
+	hexRoot := commitBlock(probeTx, domains, 1, nil)
+	finalRoot := hexRoot
+	if finalBlock == 2 {
+		finalRoot = commitBlock(probeTx, domains, 2, nil)
 	}
 	domains.Close()
 	probeTx.Rollback()
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
+	genesis := common.Hash{1}
 	require.NoError(t, rawdb.WriteCanonicalHash(tx, genesis, 0))
 	chainConfig := &chainpkg.Config{}
 	if len(sharedCode) != 0 {
@@ -1559,57 +1553,17 @@ func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, st
 	require.NoError(t, rawdb.WriteChainConfig(tx, genesis, chainConfig))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 0))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 7))
-	if multiRange {
+	if finalBlock == 2 {
 		require.NoError(t, rawdbv3.TxNums.Append(tx, 2, 15))
 	}
-	domains, err = execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
+	domains = newPBTConversionDomains(t, tx)
+	firstState, err := commitment.EncodeCommitmentV3State(hexRoot, 1, firstCommitmentTx)
 	require.NoError(t, err)
-	account.CodeHash = accounts.EmptyCodeHash
-	if len(sharedCode) != 0 {
-		account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(sharedCode))
-	}
-	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, address, accounts.SerialiseV3(&account), 1, nil))
-	if len(sharedCode) != 0 {
-		require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, address, sharedCode, 1, nil))
-	}
-	require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, slot, []byte{1}, 1, nil))
-	hexState, err := commitment.EncodeCommitmentV3State(finalRoot, finalBlock, stateTx)
-	require.NoError(t, err)
-	if multiRange {
-		firstState, encodeErr := commitment.EncodeCommitmentV3State(hexRoot, 1, 7)
-		require.NoError(t, encodeErr)
-		require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, firstState, 7, nil))
-	} else {
-		require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, hexState, stateTx, nil))
-	}
-	updates = commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-	updates.TouchPlainKey(string(address), accounts.SerialiseV3(&account), updates.TouchAccount)
-	if len(sharedCode) != 0 {
-		updates.TouchPlainKey(string(address), sharedCode, updates.TouchCode)
-	}
-	updates.TouchPlainKey(string(slot), []byte{1}, updates.TouchStorage)
-	require.NoError(t, putPBTConversionStorageRows(domains, tx, address, 1, storageSlots, updates))
-	ctx = domains.GetCommitmentCtxForDomain(kv.CommitmentDomain)
-	ctx.SetUpdates(updates)
-	computedRoot, err := ctx.ComputeCommitment(t.Context(), tx, true, 1, firstCommitmentTx, "conversion-source", nil)
-	require.NoError(t, err)
-	require.Equal(t, hexRoot, computedRoot)
-	if multiRange {
-		require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, secondAddress, accounts.SerialiseV3(&secondAccount), 9, nil))
-		if len(sharedCode) != 0 {
-			require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, secondAddress, sharedCode, 9, nil))
-		}
-		require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, secondSlot, []byte{2}, 9, nil))
-		updates = commitment.NewUpdates(commitment.ModeCollect, "", commitment.KeyToHexNibbleHash)
-		updates.TouchPlainKey(string(secondAddress), accounts.SerialiseV3(&secondAccount), updates.TouchAccount)
-		if len(sharedCode) != 0 {
-			updates.TouchPlainKey(string(secondAddress), sharedCode, updates.TouchCode)
-		}
-		updates.TouchPlainKey(string(secondSlot), []byte{2}, updates.TouchStorage)
-		ctx.SetUpdates(updates)
-		computedRoot, err = ctx.ComputeCommitment(t.Context(), tx, false, finalBlock, 15, "conversion-source", nil)
+	require.Equal(t, hexRoot, commitBlock(tx, domains, 1, firstState))
+	if finalBlock == 2 {
+		require.Equal(t, finalRoot, commitBlock(tx, domains, 2, nil))
+		hexState, err := commitment.EncodeCommitmentV3State(finalRoot, finalBlock, stateTx)
 		require.NoError(t, err)
-		require.Equal(t, finalRoot, computedRoot)
 		previousState, _, getErr := domains.GetLatest(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State)
 		require.NoError(t, getErr)
 		require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, hexState, stateTx, previousState))
@@ -1622,11 +1576,7 @@ func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, st
 	require.NoError(t, domains.Flush(t.Context(), tx))
 	require.NoError(t, tx.Commit())
 	domains.Close()
-	toStep := kv.Step(1)
-	if multiRange {
-		toStep = 2
-	}
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, toStep, math.MaxUint64, false))
+	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, kv.Step(finalBlock), math.MaxUint64, false))
 	agg.WaitForFiles()
 	at := agg.BeginFilesRo()
 	require.NotEmpty(t, at.Files(kv.AccountsDomain))
@@ -1655,10 +1605,6 @@ func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, st
 		}))
 	}
 	at.Close()
-	db.Close()
-	agg.Close()
-	rawDB.Close()
-	closed = true
 	return pbtConversionSource{Dirs: dirs}, pbtRoot
 }
 
@@ -1686,11 +1632,7 @@ func newPBTEmptyConversionSource(t *testing.T) pbtConversionSource {
 	require.NoError(t, rawdb.WriteChainConfig(tx, genesis, &chainpkg.Config{}))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 0))
 	require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 7))
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
+	domains := newPBTConversionDomains(t, tx)
 	state, err := commitment.EncodeCommitmentV3State(make([]byte, 32), 1, 7)
 	require.NoError(t, err)
 	require.NoError(t, domains.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, state, 7, nil))
@@ -1717,11 +1659,7 @@ func removePBTConversionState(t *testing.T, source pbtConversionSource) {
 	tx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantCommitmentV3
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithoutCommitmentSeek())
-	require.NoError(t, err)
+	domains := newPBTConversionDomains(t, tx)
 	previous, _, err := domains.GetLatest(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State)
 	require.NoError(t, err)
 	require.NotEmpty(t, previous)

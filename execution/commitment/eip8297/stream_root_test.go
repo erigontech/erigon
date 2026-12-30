@@ -77,108 +77,43 @@ func TestStreamRootBuilderEmpty(t *testing.T) {
 }
 
 func TestStreamRootBuilderRejectsInvalidLeaves(t *testing.T) {
-	key := TreeKeyAccount(referenceAddress(1), BasicDataLeafKey)
-	value := streamRootValue(1)
-
 	_, err := NewStreamRootBuilder(nil)
 	require.ErrorIs(t, err, ErrStreamRootHash)
 
-	tests := []struct {
-		name string
-		call func(*StreamRootBuilder) error
+	value := streamRootValue(1)
+	key := []byte{4, 0}
+	anyCount, afterKey := []int{0, 1, 3}, []int{1, 3}
+	for _, test := range []struct {
+		count []int
+		name  string
+		key   []byte
+		value []byte
+		want  string
 	}{
-		{name: "unsorted", call: func(builder *StreamRootBuilder) error {
-			require.NoError(t, builder.Add(key, value))
-			return builder.Add(append([]byte(nil), key[:len(key)-1]...), value)
-		}},
-		{name: "duplicate", call: func(builder *StreamRootBuilder) error {
-			require.NoError(t, builder.Add(key, value))
-			return builder.Add(key, value)
-		}},
-		{name: "value length", call: func(builder *StreamRootBuilder) error {
-			return builder.Add(key, value[:ValueLength-1])
-		}},
-		{name: "zero value", call: func(builder *StreamRootBuilder) error {
-			return builder.Add(key, make([]byte, ValueLength))
-		}},
-		{name: "prefix", call: func(builder *StreamRootBuilder) error {
-			shortKey := key[:len(key)-1]
-			require.NoError(t, builder.Add(shortKey, value))
-			return builder.Add(key, value)
-		}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			builder, err := NewStreamRootBuilder(streamRootHash(HashKeccak))
-			require.NoError(t, err)
-			require.Error(t, test.call(builder))
-		})
-	}
-}
-
-func TestStreamRootBuilderErrorsAreSticky(t *testing.T) {
-	entries := streamRootEntries()
-	tests := []struct {
-		name       string
-		invalid    func(*StreamRootBuilder, []Entry) error
-		extraAfter bool
-	}{
-		{name: "unsorted", invalid: func(builder *StreamRootBuilder, accepted []Entry) error {
-			if len(accepted) == 0 {
-				require.NoError(t, builder.Add(entries[0].Key, entries[0].Value))
-			}
-			return builder.Add(acceptedKeyBefore(entries, len(accepted)), entries[0].Value)
-		}, extraAfter: true},
-		{name: "duplicate", invalid: func(builder *StreamRootBuilder, accepted []Entry) error {
-			if len(accepted) == 0 {
-				require.NoError(t, builder.Add(entries[0].Key, entries[0].Value))
-			}
-			return builder.Add(entries[0].Key, entries[0].Value)
-		}, extraAfter: true},
-		{name: "value length", invalid: func(builder *StreamRootBuilder, _ []Entry) error {
-			return builder.Add(entries[0].Key, entries[0].Value[:ValueLength-1])
-		}},
-		{name: "zero value", invalid: func(builder *StreamRootBuilder, _ []Entry) error {
-			return builder.Add(entries[0].Key, make([]byte, ValueLength))
-		}},
-		{name: "prefix", invalid: func(builder *StreamRootBuilder, accepted []Entry) error {
-			if len(accepted) == 0 {
-				require.NoError(t, builder.Add(entries[0].Key, entries[0].Value))
-			}
-			key := append([]byte(nil), entries[max(0, len(accepted)-1)].Key...)
-			return builder.Add(append(key, 0), entries[0].Value)
-		}, extraAfter: true},
-	}
-
-	for _, test := range tests {
-		for _, count := range []int{0, 1, 3} {
+		{anyCount, "empty key", nil, value, "key length"},
+		{anyCount, "long key", make([]byte, maxReferenceKeyLength+1), value, "key length"},
+		{anyCount, "value length", key, value[:ValueLength-1], "value of"},
+		{anyCount, "zero value", key, make([]byte, ValueLength), "zero values"},
+		{afterKey, "unsorted", []byte{0}, value, "strictly ascending"},
+		{afterKey, "shorter", key[:1], value, "strictly ascending"},
+		{afterKey, "duplicate", key, value, "strictly ascending"},
+		{afterKey, "prefix", []byte{4, 0, 0}, value, "prefix-free"},
+	} {
+		for _, count := range test.count {
 			t.Run(fmt.Sprintf("%s/%d", test.name, count), func(t *testing.T) {
 				builder, err := NewStreamRootBuilder(streamRootHash(HashKeccak))
 				require.NoError(t, err)
-				accepted := entries[:count]
-				for _, entry := range accepted {
-					require.NoError(t, builder.Add(entry.Key, entry.Value))
+				for i := range count {
+					require.NoError(t, builder.Add([]byte{byte(5 - count + i), 0}, value))
 				}
-				firstErr := test.invalid(builder, accepted)
-				require.Error(t, firstErr)
-				validIndex := count
-				if test.extraAfter && count == 0 {
-					validIndex = 1
-				}
-				require.ErrorIs(t, builder.Add(entries[validIndex].Key, entries[validIndex].Value), firstErr)
-				_, rootErr := builder.RootHash()
-				require.ErrorIs(t, rootErr, firstErr)
+				firstErr := builder.Add(test.key, test.value)
+				require.ErrorContains(t, firstErr, test.want)
+				require.ErrorIs(t, builder.Add([]byte{5}, value), firstErr)
+				_, err = builder.RootHash()
+				require.ErrorIs(t, err, firstErr)
 			})
 		}
 	}
-}
-
-func acceptedKeyBefore(entries []Entry, count int) []byte {
-	if count == 0 {
-		return entries[0].Key
-	}
-	return entries[count-1].Key
 }
 
 func streamRootEntries() []Entry {
@@ -212,16 +147,30 @@ func streamRootEntries() []Entry {
 	return sortStreamEntries(EmbedState([][]State{states}))
 }
 
+func streamRootLongKeys() []Entry {
+	key := bytes.Repeat([]byte{0xaa}, maxReferenceKeyLength)
+	next := slices.Clone(key)
+	next[len(next)-1] ^= 1
+	return []Entry{
+		{Key: []byte{0}, Value: streamRootValue(1)},
+		{Key: key, Value: streamRootValue(2)},
+		{Key: next, Value: streamRootValue(3)},
+	}
+}
+
 func streamRootCorpora(entries []Entry) []struct {
 	name    string
 	entries []Entry
 } {
+	long := streamRootLongKeys()
 	corpora := []struct {
 		name    string
 		entries []Entry
 	}{
 		{name: "all zones and code stems", entries: entries},
 		{name: "single leaf", entries: entries[:1]},
+		{name: "65535 bits", entries: long[1:]},
+		{name: "unaligned long prefix", entries: long},
 		{name: "three leaves", entries: entries[:3]},
 		{name: "one account", entries: sortStreamEntries(referenceOneAccountCorpus().entries)},
 		{name: "deep shared prefix", entries: sortStreamEntries(referenceDeepSharedPrefixCorpus().entries)},

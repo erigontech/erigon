@@ -18,6 +18,7 @@ package eip8297
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"sync"
 
@@ -27,25 +28,21 @@ import (
 var ErrParallelStreamRootWorkers = errors.New("eip8297: parallel stream root worker count is not positive")
 
 type parallelStreamRootBatch struct {
-	shard   int
-	arena   []byte
-	keyEnds []int
+	shard int
+	data  []byte
 }
 
 type ParallelStreamRoot struct {
-	sum       HashFn
-	inputs    []chan *parallelStreamRootBatch
-	queued    chan struct{}
-	stopped   chan struct{}
-	stopOnce  sync.Once
-	parts     []*StreamRootBuilder
-	workerErr error
-	wg        sync.WaitGroup
-	closed    bool
-	prevKey   []byte
-	err       error
-	root      common.Hash
-	current   *parallelStreamRootBatch
+	sum     HashFn
+	inputs  []chan *parallelStreamRootBatch
+	queued  chan struct{}
+	parts   []*StreamRootBuilder
+	wg      sync.WaitGroup
+	closed  bool
+	prevKey []byte
+	err     error
+	root    common.Hash
+	current *parallelStreamRootBatch
 }
 
 func NewParallelStreamRoot(sum HashFn, workers int) (*ParallelStreamRoot, error) {
@@ -63,11 +60,10 @@ func newParallelStreamRoot(sum HashFn, workers, maxBatches int) (*ParallelStream
 		return nil, errors.New("eip8297: parallel stream root queue budget is too small")
 	}
 	b := &ParallelStreamRoot{
-		sum:     sum,
-		inputs:  make([]chan *parallelStreamRootBatch, workers),
-		queued:  make(chan struct{}, maxBatches),
-		stopped: make(chan struct{}),
-		parts:   make([]*StreamRootBuilder, 1<<pbinStreamRootPartitionBits),
+		sum:    sum,
+		inputs: make([]chan *parallelStreamRootBatch, workers),
+		queued: make(chan struct{}, maxBatches),
+		parts:  make([]*StreamRootBuilder, 1<<pbinStreamRootPartitionBits),
 	}
 	for worker := range workers {
 		input := make(chan *parallelStreamRootBatch, maxBatches)
@@ -84,36 +80,29 @@ func (b *ParallelStreamRoot) AddContext(ctx context.Context, key, value []byte) 
 	if b.closed {
 		return errors.New("eip8297: parallel stream root is closed")
 	}
-	select {
-	case <-b.stopped:
-		b.err = b.workerErr
-		return b.err
-	default:
-	}
 	if err := validateStreamRootLeaf(b.prevKey, key, value); err != nil {
 		b.err = err
 		return err
 	}
 	shard := streamRootShard(key)
+	need := 2 + len(key) + ValueLength
 	first := b.current == nil || b.current.shard != shard
-	if first || !b.current.canAppend(key, value) {
-		size := maxReferenceKeyLength + ValueLength
+	if first || len(b.current.data)+need > cap(b.current.data) {
+		size := max(1024, need)
 		if !first {
-			size = min(32*cap(b.current.arena), parallelStreamRootBatchBytes)
+			size = max(size, min(2*cap(b.current.data), parallelStreamRootBatchBytes))
 		}
 		if err := b.flush(ctx); err != nil {
 			return err
 		}
-		b.current = &parallelStreamRootBatch{
-			shard:   shard,
-			arena:   make([]byte, 0, size),
-			keyEnds: make([]int, 0, size/(1+ValueLength)),
-		}
+		b.current = &parallelStreamRootBatch{shard: shard, data: make([]byte, 0, size)}
 	}
-	b.current.arena = append(b.current.arena, key...)
-	b.current.keyEnds = append(b.current.keyEnds, len(b.current.arena))
-	b.current.arena = append(b.current.arena, value...)
-	b.prevKey = append(b.prevKey[:0], key...)
+	data := binary.BigEndian.AppendUint16(b.current.data, uint16(len(key)))
+	start := len(data)
+	data = append(data, key...)
+	b.prevKey = data[start:]
+	data = append(data, value...)
+	b.current.data = data
 	return nil
 }
 
@@ -125,9 +114,6 @@ func (b *ParallelStreamRoot) flush(ctx context.Context) error {
 	b.current = nil
 	select {
 	case b.queued <- struct{}{}:
-	case <-b.stopped:
-		b.err = b.workerErr
-		return b.err
 	case <-ctx.Done():
 		b.err = ctx.Err()
 		return b.err
@@ -145,15 +131,13 @@ func (b *ParallelStreamRoot) RootHash() (common.Hash, error) {
 		_ = b.flush(context.Background())
 	}
 	b.current = nil
+	b.prevKey = nil
 	for _, input := range b.inputs {
 		close(input)
 	}
 	b.wg.Wait()
 	parts := b.parts
 	b.parts = nil
-	if b.err == nil {
-		b.err = b.workerErr
-	}
 	if b.err != nil {
 		return common.Hash{}, b.err
 	}
@@ -178,39 +162,20 @@ func (b *ParallelStreamRoot) RootHash() (common.Hash, error) {
 }
 
 func (b *ParallelStreamRoot) run(input <-chan *parallelStreamRootBatch) {
-	for {
-		var batch *parallelStreamRootBatch
-		var ok bool
-		select {
-		case <-b.stopped:
-			return
-		case batch, ok = <-input:
-			if !ok {
-				return
-			}
-		}
+	for batch := range input {
 		builder := b.parts[batch.shard]
 		if builder == nil {
 			builder = &StreamRootBuilder{sum: b.sum}
 			b.parts[batch.shard] = builder
 		}
-		start := 0
-		for _, end := range batch.keyEnds {
-			if err := builder.Add(batch.arena[start:end], batch.arena[end:end+ValueLength]); err != nil {
-				b.stopOnce.Do(func() {
-					b.workerErr = err
-					close(b.stopped)
-				})
-				return
-			}
-			start = end + ValueLength
+		for data := batch.data; len(data) > 0; {
+			n := int(binary.BigEndian.Uint16(data))
+			data = data[2:]
+			builder.add(data[:n], data[n:n+ValueLength])
+			data = data[n+ValueLength:]
 		}
 		<-b.queued
 	}
-}
-
-func (b *parallelStreamRootBatch) canAppend(key, value []byte) bool {
-	return len(b.arena)+len(key)+len(value) <= cap(b.arena)
 }
 
 func streamRootShard(key []byte) int {
@@ -222,7 +187,7 @@ func streamRootShard(key []byte) int {
 }
 
 const (
-	parallelStreamRootBatchBytes   = 4 * 1024 * 1024
+	parallelStreamRootBatchBytes   = 256 * 1024
 	parallelStreamRootQueueBatches = 512
 	pbinStreamRootPartitionBits    = 12
 )

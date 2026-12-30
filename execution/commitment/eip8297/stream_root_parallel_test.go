@@ -141,7 +141,8 @@ func TestParallelStreamRootProducerReachesNextShardBeforeFirstFinishes(t *testin
 	sum, concurrent, release := parallelStreamRootGatedHash(t, streamRootHash(HashKeccak))
 	parallel, err := NewParallelStreamRoot(sum, 2)
 	require.NoError(t, err)
-	entries := parallelStreamRootLongShardEntries(10)
+	entries := parallelStreamRootSkewedEntries((40<<20)/(StorageKeyLength+ValueLength) + 2)
+	entries[len(entries)-1].Key[1] = 0x10
 	done := make(chan error, 1)
 	go func() {
 		for _, entry := range entries {
@@ -215,33 +216,13 @@ func parallelStreamRootSkewedEntries(count int) []Entry {
 	return entries
 }
 
-func parallelStreamRootLongShardEntries(batches int) []Entry {
-	entryBytes := StorageKeyLength + ValueLength
-	count := batches*parallelStreamRootBatchBytes/entryBytes + 1
-	entries := make([]Entry, count+1)
-	for i := range count {
-		key := make([]byte, StorageKeyLength)
-		key[0] = StorageZone
-		binary.BigEndian.PutUint64(key[StorageKeyLength-8:], uint64(i))
-		value := streamRootValue(byte(i))
-		value[0] = 1
-		entries[i] = Entry{Key: key, Value: value}
-	}
-	key := make([]byte, StorageKeyLength)
-	key[0] = StorageZone
-	key[1] = 0x10
-	value := streamRootValue(1)
-	value[0] = 1
-	entries[count] = Entry{Key: key, Value: value}
-	return entries
-}
-
 func parallelStreamRootCorpora() [][]Entry {
 	return [][]Entry{
 		nil,
 		parallelStreamRootEntries(1, nil, 1),
 		parallelStreamRootEntries(2, nil, 1),
 		parallelStreamRootZoneEntries(),
+		streamRootLongKeys(),
 		parallelStreamRootEntries(8, []byte{0x12, 0x30}, 0),
 	}
 }
@@ -311,13 +292,19 @@ func TestParallelRejectsCrossShardPrefix(t *testing.T) {
 }
 
 func TestParallelRejectsEqualKeys(t *testing.T) {
-	parallel, err := NewParallelStreamRoot(streamRootHash(HashKeccak), 2)
+	parallel, err := newParallelStreamRoot(streamRootHash(HashKeccak), 1, 1)
 	require.NoError(t, err)
 	value := streamRootValue(1)
-	require.NoError(t, parallel.AddContext(t.Context(), []byte{0x12}, value))
-	require.ErrorContains(t, parallel.AddContext(t.Context(), []byte{0x12}, value), "not strictly ascending")
-	_, err = parallel.RootHash()
+	key := []byte{0, 0}
+	require.NoError(t, parallel.AddContext(t.Context(), key, value))
+	key[1] = 0x10
+	require.NoError(t, parallel.AddContext(t.Context(), key, value))
+	key[1] = 0
+	err = parallel.AddContext(t.Context(), []byte{0, 0x10}, value)
 	require.ErrorContains(t, err, "not strictly ascending")
+	require.ErrorIs(t, parallel.AddContext(t.Context(), []byte{0, 0x20}, value), err)
+	_, rootErr := parallel.RootHash()
+	require.ErrorIs(t, rootErr, err)
 }
 
 func TestParallelBufferReuse(t *testing.T) {
@@ -338,21 +325,4 @@ func TestParallelBufferReuse(t *testing.T) {
 	got, err := parallel.RootHash()
 	require.NoError(t, err)
 	require.Equal(t, want, got, "root changed after reuse of a buffer passed to Add")
-}
-
-func TestParallelStreamRootWorkerErrorReachesProducer(t *testing.T) {
-	builder, err := newParallelStreamRoot(streamRootHash(HashKeccak), 1, 1)
-	require.NoError(t, err)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
-	key := []byte{0, 0}
-	value := streamRootValue(1)
-	require.NoError(t, builder.AddContext(ctx, key, value))
-	builder.prevKey = nil
-	require.NoError(t, builder.AddContext(ctx, key, value))
-	require.NoError(t, builder.AddContext(ctx, []byte{0, 0x10}, value))
-	err = builder.AddContext(ctx, []byte{0, 0x20}, value)
-	_, rootErr := builder.RootHash()
-	require.ErrorContains(t, err, "strictly ascending")
-	require.ErrorIs(t, rootErr, err)
 }

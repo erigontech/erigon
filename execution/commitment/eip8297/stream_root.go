@@ -18,6 +18,7 @@ package eip8297
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math/bits"
@@ -36,7 +37,7 @@ type StreamRootBuilder struct {
 	sum      HashFn
 	branches []streamRootBranch
 	prevKey  []byte
-	prevBits []byte
+	buf      []byte
 	right    common.Hash
 	err      error
 }
@@ -56,13 +57,17 @@ func (b *StreamRootBuilder) Add(key, value []byte) error {
 		b.err = err
 		return err
 	}
+	b.add(key, value)
+	return nil
+}
+
+func (b *StreamRootBuilder) add(key, value []byte) {
 	if len(b.prevKey) > 0 {
 		b.push(streamRootCommonPrefix(b.prevKey, key))
 	}
 	b.prevKey = append(b.prevKey[:0], key...)
-	b.prevBits = appendBits(b.prevBits[:0], key)
-	b.right = b.sum(LeafPreimage(make([]byte, 0, 1+len(key)+len(value)), key, value))
-	return nil
+	b.buf = LeafPreimage(b.buf[:0], key, value)
+	b.right = b.sum(b.buf)
 }
 
 func (b *StreamRootBuilder) push(split int) {
@@ -80,8 +85,7 @@ func (b *StreamRootBuilder) fold(parent int) (common.Hash, []streamRootBranch) {
 		if len(open) > 0 {
 			start = max(start, open[len(open)-1].split+1)
 		}
-		prefix := b.prevBits[start:branch.split]
-		root = hashStreamRootBranch(b.sum, prefix, branch.left, root)
+		root = b.hashBranch(start, branch.split, branch.left, root)
 	}
 	return root, open
 }
@@ -126,11 +130,21 @@ func streamRootCommonPrefix(a, b []byte) int {
 	return n * 8
 }
 
-func hashStreamRootBranch(sum HashFn, prefix []byte, left, right common.Hash) common.Hash {
-	preimage := make([]byte, 0, 1+2+(len(prefix)+7)/8+2*len(left))
-	preimage = append(preimage, BranchTag)
-	preimage = append(preimage, EncodeBitPrefix(prefix)...)
-	preimage = append(preimage, left[:]...)
-	preimage = append(preimage, right[:]...)
-	return common.Hash(sum(preimage))
+func (b *StreamRootBuilder) hashBranch(start, end int, left, right common.Hash) common.Hash {
+	data := binary.BigEndian.AppendUint16(append(b.buf[:0], BranchTag), uint16(end-start))
+	shift := uint(start % 8)
+	for i := start; i < end; i += 8 {
+		v := b.prevKey[i/8] << shift
+		if i/8+1 < len(b.prevKey) {
+			v |= b.prevKey[i/8+1] >> (8 - shift)
+		}
+		data = append(data, v)
+	}
+	if used := (end - start) % 8; used != 0 {
+		data[len(data)-1] &= 0xff << (8 - used)
+	}
+	data = append(data, left[:]...)
+	data = append(data, right[:]...)
+	b.buf = data
+	return b.sum(data)
 }

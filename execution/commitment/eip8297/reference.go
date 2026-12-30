@@ -242,18 +242,14 @@ func EmbedState(batches [][]State) []Entry {
 	return entries
 }
 
-func appendBits(bits, data []byte) []byte {
-	bits = slices.Grow(bits, len(data)*8)
+func BitsFromBytes(data []byte) []byte {
+	bits := make([]byte, 0, len(data)*8)
 	for _, value := range data {
 		for i := range 8 {
 			bits = append(bits, (value>>(7-i))&1)
 		}
 	}
 	return bits
-}
-
-func BitsFromBytes(data []byte) []byte {
-	return appendBits([]byte{}, data)
 }
 
 func EncodeBitPrefix(prefix []byte) []byte {
