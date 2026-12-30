@@ -21,7 +21,7 @@ jobs:
       ${{ !github.event.pull_request.number
       || (!github.event.pull_request.draft
       && !contains(github.event.pull_request.labels.*.name, 'skip-uncaching')) }}
-    runs-on: ${{ !matrix.dedicated && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
+    runs-on: ${{ matrix.sim-limit != 'cancun' && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'ubuntu-latest' || fromJSON('{"group":"hive"}') }}
     timeout-minutes: 60
     strategy:
       # In merge_group: cancel sibling shards on first failure so ci-gate's
@@ -41,7 +41,6 @@ jobs:
             max-allowed-failures: 0
           - sim: ethereum/engine
             sim-limit: cancun
-            dedicated: true
             max-allowed-failures: 0
           - sim: ethereum/engine
             sim-limit: api
