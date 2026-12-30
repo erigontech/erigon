@@ -78,6 +78,42 @@ func TestCheckKvisFileGap(t *testing.T) {
 	}
 }
 
+func TestCheckKvisGapBeyondVisibleFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 40)
+	require.Len(t, files, 2)
+	addPair := func(steps string) {
+		t.Helper()
+		for _, path := range files {
+			buf, err := os.ReadFile(path)
+			require.NoError(t, err)
+			name := "v2.1-commitment." + steps + filepath.Ext(path)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), buf, 0o600))
+		}
+	}
+	addPair("6-7")
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	require.NoError(t, agg.ReloadFiles())
+
+	sc := integrity.SamplerCfg{SampleRatio: 1}
+	for _, failFast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failFast=%t", failFast), func(t *testing.T) {
+			var logs bytes.Buffer
+			logger := log.New()
+			logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+			err := integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, logger)
+			require.ErrorIs(t, err, integrity.ErrIntegrity)
+			require.ErrorContains(t, err, "[4,6)")
+			require.Equal(t, !failFast, strings.Contains(logs.String(), "kvi=v2.1-commitment.6-7.kvi"))
+		})
+	}
+
+	addPair("3-6")
+	addPair("3-5")
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, true, log.New()))
+}
+
 func TestCheckKvisOrphanIndex(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)

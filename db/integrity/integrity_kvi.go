@@ -18,12 +18,15 @@ package integrity
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -121,19 +124,30 @@ func kviFilePairs(folder string, domain kv.Domain, files kv.VisibleFiles, step u
 		r := kviRange{file.StartRootNum() / step, file.EndRootNum() / step}
 		scan = append(scan, kviPair{data: path, index: pairs[r].index, visible: true})
 	}
-nextPair:
-	for r, pair := range pairs {
-		if visible[pair.data] {
+	ranges := slices.SortedFunc(maps.Keys(pairs), func(a, b kviRange) int {
+		return cmp.Or(cmp.Compare(a.from, b.from), cmp.Compare(b.to, a.to))
+	})
+	var dataEnd, pairedEnd uint64
+	var gaps []error
+	for _, r := range ranges {
+		if r.to <= pairedEnd {
 			continue
 		}
-		for outer, merged := range pairs {
-			if outer != r && outer.from <= r.from && outer.to >= r.to && merged.data != "" && merged.index != "" {
-				continue nextPair
+		pair := pairs[r]
+		if pair.data != "" {
+			if r.from > dataEnd && (dataEnd != 0 || slices.Contains(kv.StateDomains, domain)) {
+				gaps = append(gaps, fmt.Errorf("a gap in %s files: missing steps [%d,%d)", domain, dataEnd, r.from))
+			}
+			dataEnd = max(dataEnd, r.to)
+			if pair.index != "" {
+				pairedEnd = r.to
 			}
 		}
-		scan = append(scan, pair)
+		if !visible[pair.data] {
+			scan = append(scan, pair)
+		}
 	}
-	return scan, nil
+	return scan, errors.Join(gaps...)
 }
 
 // CheckKvis checks all kvi index files for a domain sequentially (one file at a time),
