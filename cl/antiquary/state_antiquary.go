@@ -21,7 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -121,73 +123,6 @@ func (s *Antiquary) readHistoricalProcessingProgress(ctx context.Context) (progr
 	return
 }
 
-func FillStaticValidatorsTableIfNeeded(logger log.Logger, stateSn *snapshotsync.CaplinStateSnapshots, validatorsTable *state_accessors.StaticValidatorTable) (bool, error) {
-	if stateSn == nil || validatorsTable.Slot() != 0 {
-		return false, nil
-	}
-	if err := stateSn.OpenFolder(); err != nil {
-		return false, err
-	}
-	throughSlot := stateSn.BlocksAvailable()
-	if throughSlot == 0 {
-		return false, nil
-	}
-	stateSnRoTx := stateSn.View()
-	defer stateSnRoTx.Close()
-	log.Info("[Caplin-Archive] filling validators table", "from", 0, "to", throughSlot)
-	logTicker := time.NewTicker(10 * time.Second)
-	defer logTicker.Stop()
-	start := time.Now()
-	for slot := uint64(0); slot <= throughSlot; slot++ {
-		select {
-		case <-logTicker.C:
-			log.Info("[Caplin-Archive] Filled validators table", "progress", fmt.Sprintf("%d/%d", slot, throughSlot))
-		default:
-		}
-		seg, ok := stateSnRoTx.VisibleSegment(slot, kv.StateEvents)
-		if !ok {
-			return false, fmt.Errorf("segment not found for slot %d", slot)
-		}
-		buf, err := seg.Get(slot)
-		if err != nil {
-			return false, err
-		}
-		if len(buf) == 0 {
-			continue
-		}
-		event := state_accessors.NewStateEventsFromBytes(buf)
-		if err := state_accessors.ReplayEvents(
-			func(validatorIndex uint64, validator solid.ValidatorView) error {
-				return validatorsTable.AddValidator(validator, validatorIndex, slot)
-			},
-			func(validatorIndex uint64, exitEpoch uint64) error {
-				return validatorsTable.AddExitEpoch(validatorIndex, slot, exitEpoch)
-			},
-			func(validatorIndex uint64, withdrawableEpoch uint64) error {
-				return validatorsTable.AddWithdrawableEpoch(validatorIndex, slot, withdrawableEpoch)
-			},
-			func(validatorIndex uint64, withdrawalCredentials common.Hash) error {
-				return validatorsTable.AddWithdrawalCredentials(validatorIndex, slot, withdrawalCredentials)
-			},
-			func(validatorIndex uint64, activationEpoch uint64) error {
-				return validatorsTable.AddActivationEpoch(validatorIndex, slot, activationEpoch)
-			},
-			func(validatorIndex uint64, activationEligibilityEpoch uint64) error {
-				return validatorsTable.AddActivationEligibility(validatorIndex, slot, activationEligibilityEpoch)
-			},
-			func(validatorIndex uint64, slashed bool) error {
-				return validatorsTable.AddSlashed(validatorIndex, slot, slashed)
-			},
-			event,
-		); err != nil {
-			return false, fmt.Errorf("replay validator events at slot %d: %w", slot, err)
-		}
-	}
-	validatorsTable.SetSlot(throughSlot)
-	logger.Info("[Antiquary] Filled static validators table", "slots", throughSlot, "elapsed", time.Since(start))
-	return true, nil
-}
-
 const stateAntiquaryMaxSlotsPerCommit uint64 = 4 * clparams.SlotsPerDump
 
 // seedPQRegistrations makes the lists of the state the baseline of the collector, so the first row does not repeat
@@ -227,7 +162,7 @@ func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (u
 
 func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	// Check if you need to fill the static validators table
-	refilledStaticValidators, err := FillStaticValidatorsTableIfNeeded(s.logger, s.stateSn, s.validatorsTable)
+	refilledStaticValidators, err := state_accessors.FillStaticValidatorsTableIfNeeded(ctx, s.logger, s.stateSn, s.validatorsTable)
 	if err != nil {
 		return err
 	}
@@ -704,8 +639,19 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	s.removeStateOverlapsAndSeed(ctx, dumpedTo)
+	s.stateMerges.attempt(s.shuttingDown)
 
 	return nil
+}
+
+const maxStateMergeSkipPasses = 9
+
+func (s *Antiquary) mergeStates() error {
+	if !s.snapgen || s.stateSn == nil {
+		return nil
+	}
+	onMerge, onDelete := s.mergeHooks()
+	return s.stateSn.MergeCaplinState(s.ctx, onMerge, onDelete)
 }
 
 // removeStateOverlapsAndSeed removes before seeding, so a subset the dump supersedes is not
@@ -724,27 +670,29 @@ func (s *Antiquary) removeStateOverlapsAndSeed(ctx context.Context, dumpedTo uin
 			return s.downloader.Delete(ctx, l)
 		}
 	}
-	if err := s.stateSn.RemoveOverlaps(onDelete); err != nil {
+	err := s.stateSn.RemoveOverlaps(onDelete)
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove overlaps", "err", err)
 	}
-	if dumpedTo == 0 || s.downloader == nil {
+	if !s.stateFilesSeeded || (err == nil && dumpedTo == 0 && len(dropped) > 0) {
+		dumpedTo = math.MaxUint64
+	}
+	if !s.snapgen || dumpedTo == 0 || s.downloader == nil {
 		return
 	}
 	// A removal that failed part-way leaves superseded subsets in the dirty set, and
 	// announcing one re-adds what Delete was just asked to drop.
 	// From 0, not the dump's start: a per-type resume can dump a new type from genesis.
-	all := s.stateSn.SegFileNames(0, dumpedTo)
-	names := make([]string, 0, len(all))
-	for _, name := range all {
-		if _, ok := dropped[filepath.Base(name)]; ok {
-			continue
-		}
-		names = append(names, name)
-	}
+	names := slices.DeleteFunc(s.stateSn.SegFileNames(0, dumpedTo), func(name string) bool {
+		_, ok := dropped[filepath.Base(name)]
+		return ok
+	})
 	if len(names) == 0 {
 		return
 	}
-	if err := s.downloader.Seed(ctx, names); err != nil {
+	err = s.downloader.Seed(ctx, names)
+	s.stateFilesSeeded = err == nil
+	if err != nil {
 		s.logger.Warn("[Antiquary] Failed to add items to bittorrent", "err", err)
 	}
 }
@@ -770,7 +718,8 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 	if from >= to {
 		return 0, nil
 	}
-	if err := s.stateSn.DumpCaplinState(
+	_, onDelete := s.mergeHooks()
+	if err := s.stateSn.DumpCaplinStateWithDelete(
 		ctx,
 		to,
 		blocksPerStatefulFile,
@@ -779,6 +728,7 @@ func (s *Antiquary) dumpCaplinStateIfDue(ctx context.Context) (uint64, error) {
 		1,
 		log.LvlInfo,
 		s.logger,
+		onDelete,
 	); err != nil {
 		return 0, err
 	}

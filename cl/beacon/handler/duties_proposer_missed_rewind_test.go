@@ -39,9 +39,9 @@ type slotHookReader struct {
 	stateReadHook func(slot uint64)
 }
 
-func (h *slotHookReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+func (h *slotHookReader) ReadBlindedBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
 	h.stateReadHook(slot)
-	return h.MockBlockReader.ReadBlockBySlot(ctx, tx, slot)
+	return h.MockBlockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
 }
 
 func (h *slotHookReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
@@ -195,5 +195,17 @@ func TestHistoricalProposerDutiesMissedEpochTableGapRepairPending(t *testing.T) 
 				}
 			})
 		}
+	}
+}
+
+func TestHistoricalProposerDutiesMissedEpochWithoutActiveIndices(t *testing.T) {
+	h, db, _, _ := missedEpochSetupWithReplay(t, 160, false)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(2*h.beaconChainCfg.SlotsPerEpoch))
+	}))
+	for _, version := range []string{"v1", "v2"} {
+		status, body := dutiesSpecStatusRequest(t, h, http.MethodGet, "/eth/"+version+"/validator/duties/proposer/4", "")
+		require.Equal(t, http.StatusBadRequest, status, body)
+		require.Contains(t, body, "active validator indices unavailable")
 	}
 }

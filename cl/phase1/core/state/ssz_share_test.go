@@ -72,10 +72,10 @@ func mustCopy(t testing.TB, st *CachingBeaconState) *CachingBeaconState {
 
 func requireSameLookups(t testing.TB, want, got *CachingBeaconState, probes ...*CachingBeaconState) {
 	t.Helper()
-	keys := [][48]byte{activeValidatorWithIndex(1 << 40).PublicKey()}
+	keys := [][]byte{activeValidatorWithIndex(1 << 40).PublicKeyBytes()}
 	for _, st := range append([]*CachingBeaconState{want, got}, probes...) {
 		for _, validator := range st.ValidatorSet().All(0, st.ValidatorLength()) {
-			keys = append(keys, validator.PublicKey())
+			keys = append(keys, validator.PublicKeyBytes())
 		}
 	}
 	for _, key := range keys {

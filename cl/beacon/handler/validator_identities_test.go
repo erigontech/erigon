@@ -58,6 +58,15 @@ func (s overwriteAfterViewSyncedData) ViewHeadStateWithIdentity(fn synced_data.V
 }
 
 func TestValidatorIdentitiesAtHeadAreReadInsideTheView(t *testing.T) {
+	t.Run("all", func(t *testing.T) {
+		testValidatorIdentitiesAtHead(t, http.MethodGet, "")
+	})
+	t.Run("numeric", func(t *testing.T) {
+		testValidatorIdentitiesAtHead(t, http.MethodPost, `["0"]`)
+	})
+}
+
+func testValidatorIdentitiesAtHead(t *testing.T, method, ids string) {
 	_, _, _, _, postState, handler, _, syncedData, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 
 	next := state.New(postState.BeaconConfig())
@@ -68,8 +77,9 @@ func TestValidatorIdentitiesAtHeadAreReadInsideTheView(t *testing.T) {
 
 	server := httptest.NewServer(handler.mux)
 	defer server.Close()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/eth/v1/beacon/states/head/validator_identities", nil)
+	req, err := http.NewRequestWithContext(t.Context(), method, server.URL+"/eth/v1/beacon/states/head/validator_identities", strings.NewReader(ids))
 	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
 	resp, err := server.Client().Do(req)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -81,7 +91,11 @@ func TestValidatorIdentitiesAtHeadAreReadInsideTheView(t *testing.T) {
 		} `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
-	require.Len(t, body.Data, postState.ValidatorLength())
+	if method == http.MethodGet {
+		require.Len(t, body.Data, postState.ValidatorLength())
+	} else {
+		require.Len(t, body.Data, 1)
+	}
 	want := postState.ValidatorSet().Get(0).PublicKey()
 	require.Equal(t, want[:], []byte(body.Data[0].Pubkey))
 }
@@ -142,12 +156,20 @@ func TestPostStateValidatorIdentities(t *testing.T) {
 	for i := 0; i < postState.ValidatorLength(); i++ {
 		all = append(all, strconv.Itoa(i))
 	}
+	missing := `["` + strconv.Itoa(postState.ValidatorLength()) + `"]`
+	numeric := `["3","1","03","18446744073709551615"]`
+	mixed := `["1","` + common.Bytes48(pk).Hex() + `","99999999"]`
 	for _, stateID := range []string{"head", slotID} {
 		for _, tc := range []struct {
 			body    string
 			indices []string
 		}{
-			{`["1","` + pk.Hex() + `","99999999"]`, []string{"1", "3"}},
+			{numeric, []string{"1", "3"}},
+			{mixed, []string{"1", "3"}},
+			{`["` + common.Bytes48(pk).Hex() + `"]`, []string{"3"}},
+			{`["1","` + common.Bytes48(pk).Hex() + `"]`, []string{"1", "3"}},
+			{`["4","3","` + common.Bytes48(pk).Hex() + `","1","1"]`, []string{"1", "3", "4"}},
+			{missing, []string{}},
 			{``, all},
 			{`[]`, all},
 		} {
@@ -157,9 +179,27 @@ func TestPostStateValidatorIdentities(t *testing.T) {
 				require.Equal(t, tc.indices, got)
 			})
 		}
+		for _, accept := range []string{"application/json", "application/octet-stream"} {
+			t.Run(stateID+"/"+accept, func(t *testing.T) {
+				response := func(body string) []byte {
+					t.Helper()
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v1/beacon/states/"+stateID+"/validator_identities", strings.NewReader(body))
+					req.Header.Set("Content-Type", "application/json")
+					req.Header.Set("Accept", accept)
+					rec := httptest.NewRecorder()
+					h.mux.ServeHTTP(rec, req)
+					require.Equal(t, http.StatusOK, rec.Code)
+					require.Equal(t, accept, rec.Header().Get("Content-Type"))
+					return rec.Body.Bytes()
+				}
+				require.Equal(t, response(mixed), response(numeric))
+				require.Equal(t, response(""), response("[]"))
+				require.Equal(t, response(`["0x`+strings.Repeat("ff", 48)+`"]`), response(missing))
+			})
+		}
 	}
 	tooLarge := `[` + strings.Repeat(" ", maxValidatorListRequestSize) + `]`
-	for i, body := range []string{`["abc"]`, `[1]`, `{}`, `["0x01"]`, tooLarge} {
+	for i, body := range []string{`["abc"]`, `[1]`, `{}`, `["0x01"]`, "\f", tooLarge} {
 		t.Run("bad/"+strconv.Itoa(i), func(t *testing.T) {
 			code, _ := postValidatorIdentities(t, server, "head", body)
 			require.Equal(t, http.StatusBadRequest, code)
@@ -185,7 +225,7 @@ func TestPostStateValidatorIdentitiesMatchPubkeysInServedState(t *testing.T) {
 	oldKey, err := postState.ValidatorPublicKey(0)
 	require.NoError(t, err)
 	// A key that is only in the old head must not match whatever sits at its old index.
-	code, got := postValidatorIdentities(t, server, "head", `["`+oldKey.Hex()+`"]`)
+	code, got := postValidatorIdentities(t, server, "head", `["`+common.Bytes48(oldKey).Hex()+`"]`)
 	require.Equal(t, http.StatusOK, code)
 	require.Empty(t, got)
 }

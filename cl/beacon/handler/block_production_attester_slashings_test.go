@@ -48,17 +48,21 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 		blockVersion         clparams.StateVersion
 		epoch                uint64
 		maxCommitteesPerSlot uint64
+		disabledEpoch        uint64
 		want                 int
 	}{
-		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 1},
-		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 1},
-		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 1},
-		{"Electra into Fulu", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 1},
-		{"Electra into Gloas", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 0},
+		{"Deneb into Electra", clparams.DenebVersion, clparams.ElectraVersion, 1, 0, 3, 1},
+		{"Deneb into Fulu", clparams.DenebVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Deneb into Electra with configured limits", clparams.DenebVersion, clparams.ElectraVersion, 1, 4, 3, 1},
+		{"Deneb into Fulu with configured limits", clparams.DenebVersion, clparams.FuluVersion, 2, 4, 3, 1},
+		{"Electra into Fulu the epoch before disabling", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 3, 1},
+		{"Electra into Fulu from the disabled epoch", clparams.ElectraVersion, clparams.FuluVersion, 2, 0, 2, 0},
+		{"Electra into Gloas before the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 4, 0},
+		{"Electra into Gloas from the disabled epoch", clparams.ElectraVersion, clparams.GloasVersion, 3, 0, 3, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := orderedForkScheduleConfig()
+			cfg.AttesterSlashingsDisabledEpoch = tc.disabledEpoch
 			if tc.maxCommitteesPerSlot != 0 {
 				cfg.MaxCommitteesPerSlot = tc.maxCommitteesPerSlot
 			}
@@ -112,6 +116,39 @@ func TestGetBlockOperationsAttesterSlashingsFork(t *testing.T) {
 			require.Equal(t, originalRoot, pooledRoot)
 			slashings.Get(0).Attestation_1.AttestingIndices.Set(0, 1)
 			require.Zero(t, submitted.Attestation_1.AttestingIndices.Get(0))
+		})
+	}
+}
+
+func TestGetBlockOperationsSkipsAttesterSlashingsPastTheRegistry(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		indices1, indices2 []uint64
+	}{
+		{"first attestation", []uint64{0, 1}, []uint64{0}},
+		{"second attestation", []uint64{0}, []uint64{0, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			s := state.New(&cfg)
+			validator := solid.NewValidatorFromParameters(common.Bytes48{}, common.Hash{}, cfg.MaxEffectiveBalance, false, 0, 0, cfg.FarFutureEpoch, cfg.FarFutureEpoch)
+			require.NoError(t, s.AddValidator(validator, cfg.MaxEffectiveBalance))
+			opPool := pool.NewOperationsPool(&cfg)
+			slashing := cltypes.NewAttesterSlashing(clparams.Phase0Version)
+			for _, index := range tc.indices1 {
+				slashing.Attestation_1.AttestingIndices.Append(index)
+			}
+			for _, index := range tc.indices2 {
+				slashing.Attestation_2.AttestingIndices.Append(index)
+			}
+			slashing.Attestation_1.Data.BeaconBlockRoot = common.Hash{1}
+			slashing.Attestation_2.Data.BeaconBlockRoot = common.Hash{2}
+			opPool.AttesterSlashingsPool.Insert(pool.ComputeKeyForAttesterSlashing(slashing), slashing)
+			handler := &ApiHandler{beaconChainCfg: &cfg, operationsPool: opPool}
+
+			slashings, _, _, _ := handler.getBlockOperations(s, 0)
+
+			require.Zero(t, slashings.Len())
 		})
 	}
 }

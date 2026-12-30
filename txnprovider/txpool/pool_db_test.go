@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
 func writeCoreChainConfig(t *testing.T, db kv.RwDB) {
@@ -91,4 +92,15 @@ func TestSaveChainConfigIfNeedWaitsForConfig(t *testing.T) {
 		require.Equal(t, uint64(7), blockNum)
 		require.Equal(t, 3, db.reads)
 	})
+}
+
+func TestAssembleClosesPoolDBWithoutChainConfig(t *testing.T) {
+	poolDB := mdbxtest.NewTestPoolDB(t)
+	initPoolDB := func(context.Context, txpoolcfg.Config, log.Logger) (kv.RwDB, error) { return poolDB, nil }
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, _, err := Assemble(ctx, txpoolcfg.Config{}, nil, nil, nil, nil, nil, log.New(), nil, WithPoolDBInitializer(initPoolDB))
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, poolDB.View(t.Context(), func(kv.Tx) error { return nil }), "closed")
 }

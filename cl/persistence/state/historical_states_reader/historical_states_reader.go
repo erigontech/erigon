@@ -108,15 +108,14 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		return r.genesisState.Copy()
 	}
 	// Read the current block (we need the block header) + other stuff
-	block, err := r.blockReader.ReadBlockBySlot(ctx, tx, slot)
+	blockHeader, payloadHeader, err := r.readBlockHeaders(ctx, tx, slot)
 	if err != nil {
 		return nil, err
 	}
-	if block == nil {
+	if blockHeader == nil {
 		log.Warn("block not found", "slot", slot)
 		return nil, nil
 	}
-	blockHeader := block.SignedBeaconBlockHeader().Header
 	blockHeader.Root = common.Hash{}
 	// Read the epoch and per-slot data.
 	slotData, err := state_accessors.ReadSlotData(kvGetter, slot)
@@ -240,6 +239,12 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 		if err != nil {
 			return nil, fmt.Errorf("failed to read participations: %w", err)
 		}
+		if currentIdxs == nil {
+			return nil, fmt.Errorf("%w for the epoch at slot %d", ErrActiveIndiciesUnavailable, slot)
+		}
+		if previousIdxs == nil {
+			return nil, fmt.Errorf("%w for the epoch before slot %d", ErrActiveIndiciesUnavailable, slot)
+		}
 		ret.SetCurrentEpochParticipation(currentIdxs)
 		ret.SetPreviousEpochParticipation(previousIdxs)
 	}
@@ -286,10 +291,6 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	// [Modified in Gloas:EIP7732] In GLOAS, ExecutionPayload is nil in the beacon block body;
 	// execution state is tracked via LatestExecutionPayloadBid instead.
 	if ret.Version() < clparams.GloasVersion {
-		payloadHeader, err := block.Block.Body.ExecutionPayload.PayloadHeader()
-		if err != nil {
-			return nil, fmt.Errorf("failed to read payload header: %w", err)
-		}
 		ret.SetLatestExecutionPayloadHeader(payloadHeader)
 	}
 	if ret.Version() < clparams.CapellaVersion {
@@ -418,6 +419,25 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetBuilderPQRegistrations(pqRegistrations.Builders)
 
 	return ret, nil
+}
+
+func (r *HistoricalStatesReader) readBlockHeaders(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.BeaconBlockHeader, *cltypes.Eth1Header, error) {
+	if r.cfg.GetCurrentStateVersion(slot/r.cfg.SlotsPerEpoch) >= clparams.GloasVersion {
+		block, err := r.blockReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
+		if err != nil || block == nil {
+			return nil, nil, err
+		}
+		return block.SignedBeaconBlockHeader().Header, nil, nil
+	}
+	block, err := r.blockReader.ReadBlindedBlockBySlot(ctx, tx, slot)
+	if err != nil || block == nil {
+		return nil, nil, err
+	}
+	payloadHeader := block.Block.Body.ExecutionPayload.Copy()
+	if err := block.Block.Body.ExecutionPayload.SetPreMergeTransactionsRoot(); err != nil {
+		return nil, nil, err
+	}
+	return block.SignedBeaconBlockHeader().Header, payloadHeader, nil
 }
 
 // initFuluProposerLookahead recomputes the lookahead UpgradeToFulu set for a state of the first
@@ -1010,10 +1030,14 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 
 	matching := solid.NewParticipationBitList(validatorLength, int(r.cfg.ValidatorRegistryLimit))
 	minInclusionDelays := make([]uint64, validatorLength)
+	headRoots := make([]common.Hash, r.cfg.SlotsPerEpoch)
 	if err := solid.RangeErr[*solid.PendingAttestation](previousAttestations, func(_ int, pa *solid.PendingAttestation, _ int) error {
-		headRoot, err := r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot)
-		if err != nil {
-			return err
+		headRoot := &headRoots[pa.Data.Slot%r.cfg.SlotsPerEpoch]
+		if *headRoot == (common.Hash{}) {
+			var err error
+			if *headRoot, err = r.readHistoricalBlockRoot(kvGetter, slot, pa.Data.Slot%r.cfg.SlotsPerHistoricalRoot); err != nil {
+				return err
+			}
 		}
 		attesters, err := r.attestingIndicies(&solid.Attestation{AggregationBits: pa.AggregationBits, Data: pa.Data}, true, mix, activeIndicies)
 		if err != nil {
@@ -1022,7 +1046,7 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 		flags := cltypes.ParticipationFlags(0).Add(int(r.cfg.TimelySourceFlagIndex))
 		if pa.Data.Target.Root == targetRoot {
 			flags = flags.Add(int(r.cfg.TimelyTargetFlagIndex))
-			if pa.Data.BeaconBlockRoot == headRoot {
+			if pa.Data.BeaconBlockRoot == *headRoot {
 				flags = flags.Add(int(r.cfg.TimelyHeadFlagIndex))
 			}
 		}
@@ -1130,6 +1154,15 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 				activeIndicies = previousActiveIndicies
 			}
 
+			if len(activeIndicies) == 0 {
+				if data.Target.Epoch == epoch {
+					currentIdxs = nil
+				} else {
+					previousIdxs = nil
+				}
+				continue
+			}
+
 			attestationEpoch := data.Slot / r.cfg.SlotsPerEpoch
 
 			mixPosition := (attestationEpoch + r.cfg.EpochsPerHistoricalVector - r.cfg.MinSeedLookahead - 1) % r.cfg.EpochsPerHistoricalVector
@@ -1227,6 +1260,8 @@ func (r *HistoricalStatesReader) ReadRandaoMixBySlotAndIndex(kvGetter state_acce
 }
 
 var ErrRandaoMixUnavailable = errors.New("randao mix unavailable")
+
+var ErrActiveIndiciesUnavailable = fmt.Errorf("%w: active validator indices unavailable", state_accessors.ErrHistoryRebuildRequired)
 
 var ErrDumpNotFound = errors.New("dump not found")
 

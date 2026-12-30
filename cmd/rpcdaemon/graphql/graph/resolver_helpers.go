@@ -3,6 +3,7 @@ package graph
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -12,29 +13,41 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
 
-func (r *Resolver) resolveAccountAtBlock(ctx context.Context, address string, defaultBlock uint64, override *uint64) (*model.Account, error) {
-	blockNum := rpc.BlockNumber(defaultBlock)
+// resolveAccount reads the state of address at the given block, or at the canonical block number override.
+func (r *Resolver) resolveAccount(ctx context.Context, address string, blockNum uint64, blockHash string, override *uint64) (*model.Account, error) {
 	if override != nil {
-		blockNum = rpc.BlockNumber(*override)
+		if *override > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid block number: %d", *override)
+		}
+		blockNum, blockHash = *override, ""
 	}
-	addr := common.HexToAddress(address)
-	balance, nonce, code, err := r.GraphQLAPI.GetAccountInfo(ctx, addr, blockNum)
+	res := model.NewAccountAtBlock(blockNum, blockHash)
+	res.Address = strings.ToLower(address)
+	// The address is known without the state, which an orphaned block does not have.
+	if !graphql.AnyFieldRequested(ctx, "balance", "transactionCount", "code") {
+		return res, nil
+	}
+	var err error
+	res.Balance, res.TransactionCount, res.Code, err = r.GraphQLAPI.GetAccountInfo(ctx, common.HexToAddress(address), res.StateBlock())
 	if err != nil {
 		return nil, err
 	}
-	return &model.Account{
-		Address:          strings.ToLower(address),
-		Balance:          balance,
-		TransactionCount: nonce,
-		Code:             code,
-		BlockNum:         uint64(blockNum),
-	}, nil
+	return res, nil
+}
+
+func encodeRLP(v any) (string, error) {
+	encoded, err := rlp.EncodeToBytes(v)
+	if err != nil {
+		return "", err
+	}
+	return hexutil.Encode(encoded), nil
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -60,24 +73,17 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 		return r.buildBlock(res, withTxs)
 	}
 
-	var blockNumber rpc.BlockNumber
-
+	blockNumber := rpc.LatestBlockNumber
 	if number != nil {
 		bNum, err := strconv.ParseUint(*number, 10, 64)
-		if err == nil {
-			blockNumber = rpc.BlockNumber(bNum)
-		} else {
-			bNum, err := hexutil.DecodeUint64(*number)
-			if err == nil {
-				blockNumber = rpc.BlockNumber(bNum)
-			} else {
-				return nil, fmt.Errorf("invalid block number: %s", *number)
-			}
+		if err != nil {
+			bNum, err = hexutil.DecodeUint64(*number)
 		}
-	} else {
-		blockNumber = rpc.LatestBlockNumber
+		if err != nil || bNum > math.MaxInt64 {
+			return nil, fmt.Errorf("invalid block number: %s", *number)
+		}
+		blockNumber = rpc.BlockNumber(bNum)
 	}
-
 	res, err := r.GraphQLAPI.GetBlockDetails(ctx, blockNumber, &withTxs)
 	if err != nil {
 		return nil, err
@@ -88,18 +94,9 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 	return r.buildBlock(res, withTxs)
 }
 
-func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Block, error) {
-	block := &model.Block{}
-	absBlk := res["block"]
-	if absBlk == nil {
-		return block, nil
-	}
-
-	blk, ok := absBlk.(*ethapi.RPCBlock)
-	if !ok {
-		return nil, fmt.Errorf("unexpected block type %T", absBlk)
-	}
-
+// buildBlockHeader fills only the fields that a header has, which is all that is known of an ommer.
+func buildBlockHeader(blk *jsonrpc.GraphQLBlock) *model.Block {
+	block := &model.Block{SourceHeader: blk.Header, SourceBlock: blk.Block}
 	hexU256 := func(v *hexutil.U256) string {
 		if v == nil {
 			return ""
@@ -126,6 +123,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 	block.MixHash = blk.MixHash.Hex()
 	block.Number = (*uint256.Int)(blk.Number).Uint64()
 	block.Miner.BlockNum = block.Number
+	block.Miner.BlockHash = block.Hash
 	block.Parent = &model.Block{Hash: blk.ParentHash.Hex()}
 	block.ReceiptsRoot = blk.ReceiptsRoot.Hex()
 	block.StateRoot = blk.StateRoot.Hex()
@@ -147,14 +145,34 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 	if blk.ExcessBlobGas != nil {
 		block.ExcessBlobGas = ptr(uint64(*blk.ExcessBlobGas))
 	}
+	return block
+}
+
+func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Block, error) {
+	absBlk := res["block"]
+	if absBlk == nil {
+		return &model.Block{}, nil
+	}
+
+	blk, ok := absBlk.(*jsonrpc.GraphQLBlock)
+	if !ok {
+		return nil, fmt.Errorf("unexpected block type %T", absBlk)
+	}
+
+	block := buildBlockHeader(blk)
 	if blk.TransactionCount != nil {
 		block.TransactionCount = ptr(*blk.TransactionCount)
 	}
 
-	uncles := blk.Uncles
-	block.Ommers = make([]*model.Block, 0, len(uncles))
-	for _, ommerHash := range uncles {
-		block.Ommers = append(block.Ommers, &model.Block{Hash: ommerHash.String()})
+	block.Ommers = make([]*model.Block, 0, len(blk.Uncles))
+	if len(blk.Uncles) > 0 {
+		ommers, ok := res["ommers"].([]*jsonrpc.GraphQLBlock)
+		if !ok {
+			return nil, fmt.Errorf("unexpected ommers type %T", res["ommers"])
+		}
+		for _, ommer := range ommers {
+			block.Ommers = append(block.Ommers, buildBlockHeader(ommer))
+		}
 	}
 	ommerCount := uint64(len(block.Ommers))
 	block.OmmerCount = &ommerCount
@@ -201,6 +219,11 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		Nonce:             hexutil.EncodeUint64(receipt.Nonce),
 		Type:              ptr(uint64(receipt.Type)),
 		Value:             receipt.Value.Hex(),
+		V:                 receipt.V.String(),
+		R:                 receipt.R.String(),
+		S:                 receipt.S.String(),
+		SourceTransaction: receipt.Transaction,
+		SourceReceipt:     receipt.Receipt,
 	}
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
@@ -232,7 +255,7 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 			Data:  hexutil.Encode(rlog.Data),
 		}
 		tlog.Transaction = trans
-		tlog.Account = model.NewAccountAtBlock(block.Number)
+		tlog.Account = model.NewAccountAtBlock(block.Number, block.Hash)
 		tlog.Account.Address = hexutil.Encode(rlog.Address[:])
 		tlog.Topics = make([]string, 0, len(rlog.Topics))
 		for _, rtopic := range rlog.Topics {
@@ -241,34 +264,82 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		trans.Logs = append(trans.Logs, &tlog)
 	}
 
-	trans.From = model.NewAccountAtBlock(block.Number)
+	trans.From = model.NewAccountAtBlock(block.Number, block.Hash)
 	if receipt.From != nil {
 		trans.From.Address = hexutil.Encode(receipt.From[:])
 	}
 
 	if receipt.To != nil {
-		trans.To = model.NewAccountAtBlock(block.Number)
+		trans.To = model.NewAccountAtBlock(block.Number, block.Hash)
 		trans.To.Address = hexutil.Encode(receipt.To[:])
 	}
 
 	if receipt.ContractAddress != nil {
-		trans.CreatedContract = model.NewAccountAtBlock(block.Number)
+		trans.CreatedContract = model.NewAccountAtBlock(block.Number, block.Hash)
 		trans.CreatedContract.Address = hexutil.Encode(receipt.ContractAddress[:])
 	}
 
-	trans.AccessList = make([]*model.AccessTuple, len(receipt.AccessList))
-	for i, entry := range receipt.AccessList {
+	// By type, as in ethapi.NewRPCTransaction: an empty list of a typed transaction decodes to nil.
+	if receipt.Type != types.LegacyTxType && receipt.Type != types.FrameTxType {
+		trans.AccessList = accessListToModel(receipt.AccessList)
+	}
+
+	return trans
+}
+
+// buildPendingTransaction leaves the block and receipt fields nil: a pooled transaction has neither.
+func buildPendingTransaction(txn types.Transaction) *model.Transaction {
+	rpcTxn := ethapi.NewRPCTransaction(txn, common.Hash{}, 0, 0, 0, nil, nil, 0)
+	v, r, s := txn.RawSignatureValues()
+	latest := rpc.LatestBlockNumber
+	trans := &model.Transaction{
+		Hash:      rpcTxn.Hash.Hex(),
+		Nonce:     rpcTxn.Nonce.String(),
+		From:      model.NewAccountAtBlock(uint64(latest), ""),
+		Value:     rpcTxn.Value.String(),
+		GasPrice:  rpcTxn.GasPrice.String(),
+		Gas:       uint64(rpcTxn.Gas),
+		InputData: rpcTxn.Input.String(),
+		V:         v.Hex(),
+		R:         r.Hex(),
+		S:         s.Hex(),
+		Type:      ptr(uint64(rpcTxn.Type)),
+		// The blobs are not part of raw.
+		SourceTransaction: txn.Unwrap(),
+	}
+	if rpcTxn.Accesses != nil {
+		trans.AccessList = accessListToModel(rpcTxn.Accesses)
+	}
+	trans.From.Address = hexutil.Encode(rpcTxn.From[:])
+	if rpcTxn.To != nil {
+		trans.To = model.NewAccountAtBlock(uint64(latest), "")
+		trans.To.Address = hexutil.Encode(rpcTxn.To[:])
+	}
+	if rpcTxn.MaxFeePerGas != nil {
+		trans.MaxFeePerGas = ptr(rpcTxn.MaxFeePerGas.String())
+	}
+	if rpcTxn.MaxPriorityFeePerGas != nil {
+		trans.MaxPriorityFeePerGas = ptr(rpcTxn.MaxPriorityFeePerGas.String())
+	}
+	if rpcTxn.MaxFeePerBlobGas != nil {
+		trans.MaxFeePerBlobGas = ptr(rpcTxn.MaxFeePerBlobGas.String())
+	}
+	return trans
+}
+
+func accessListToModel(accessList types.AccessList) []*model.AccessTuple {
+	result := make([]*model.AccessTuple, len(accessList))
+	for i, entry := range accessList {
 		keys := make([]string, len(entry.StorageKeys))
 		for j, k := range entry.StorageKeys {
 			keys[j] = k.Hex()
 		}
-		trans.AccessList[i] = &model.AccessTuple{
+		result[i] = &model.AccessTuple{
 			Address:     hexutil.Encode(entry.Address[:]),
 			StorageKeys: keys,
 		}
 	}
-
-	return trans
+	return result
 }
 
 func addressesFromModel(addrs []string) ([]common.Address, error) {
@@ -365,10 +436,8 @@ func rpcLogsToModel(logs types.Logs) []*model.Log {
 			Index: uint64(l.Index),
 			Data:  hexutil.Encode(l.Data),
 		}
-		ml.Account = &model.Account{
-			Address:  hexutil.Encode(l.Address[:]),
-			BlockNum: uint64(l.BlockNumber),
-		}
+		ml.Account = model.NewAccountAtBlock(uint64(l.BlockNumber), l.BlockHash.Hex())
+		ml.Account.Address = hexutil.Encode(l.Address[:])
 		ml.Topics = make([]string, len(l.Topics))
 		for i, t := range l.Topics {
 			ml.Topics[i] = t.Hex()
@@ -400,9 +469,17 @@ func decodeOptionalU256(s *string, fieldName string) (*hexutil.U256, error) {
 	if s == nil {
 		return nil, nil
 	}
-	u, err := hexutil.DecodeU256(*s)
+	var (
+		u   uint256.Int
+		err error
+	)
+	if hexutil.Has0xPrefix(*s) {
+		u, err = hexutil.DecodeU256(*s)
+	} else {
+		err = u.SetFromDecimal(*s)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("invalid %s: %w", fieldName, err)
+		return nil, fmt.Errorf("invalid %s %q: %w", fieldName, *s, err)
 	}
 	return (*hexutil.U256)(&u), nil
 }

@@ -18,6 +18,7 @@ package node
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -69,6 +70,39 @@ func TestServeClosesTheNodeWhenTheContextEnds(t *testing.T) {
 	cancel()
 	requireServed(t, served)
 	require.True(t, lifecycle.stopped.Load())
+}
+
+type stopOnDone struct {
+	context.Context
+	stack *node.Node
+}
+
+func (c stopOnDone) Done() <-chan struct{} {
+	c.stack.Close()
+	return nil
+}
+
+func TestServeReturnsAQueuedCaplinErrorWhenTheNodeStoppedFirst(t *testing.T) {
+	const passes = 200
+	failure := errors.New("caplin failed")
+	for name, queued := range map[string]error{"error_queued": failure, "nothing_queued": nil} {
+		t.Run(name, func(t *testing.T) {
+			wrong := 0
+			for range passes {
+				stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: datadir.New(t.TempDir())}, log.New())
+				require.NoError(t, err)
+				caplinErr := make(chan error, 1)
+				if queued != nil {
+					caplinErr <- queued
+				}
+				eri := &ErigonNode{ctx: stopOnDone{Context: t.Context(), stack: stack}, stack: stack, caplinErr: caplinErr}
+				if err := eri.Serve(); !errors.Is(err, queued) {
+					wrong++
+				}
+			}
+			require.Zerof(t, wrong, "passes with the wrong Serve result, out of %d", passes)
+		})
+	}
 }
 
 // A shutdown signal can end the context while the node is still being created or started.

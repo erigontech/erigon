@@ -157,6 +157,13 @@ func TestProcessValidatorPQRegistrations(t *testing.T) {
 			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(8, 2), TargetIndex: 1, Slot: hezeTestSlot}},
 		},
 		{
+			name:       "consolidation target has initiated its exit",
+			validators: []solid.Validator{validator(1, compoundingCredentials(&cfg, 0xaa), far), validator(2, compoundingCredentials(&cfg, 0xaa), 100_000)},
+			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(7, 1), TargetIndex: 1}},
+			request:    consolidationPQRequest(1, 0xaa, 2),
+			want:       []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(7, 1), TargetIndex: 1}},
+		},
+		{
 			name:       "append",
 			validators: []solid.Validator{validator(0, compoundingCredentials(&cfg, 0xcc), far), validator(1, compoundingCredentials(&cfg, 0xaa), far)},
 			existing:   []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData80(3, 3), TargetIndex: 0}},
@@ -296,7 +303,7 @@ func TestPQRegistrationRequestsRejectNil(t *testing.T) {
 	require.Empty(t, builderRegistrations(builders))
 }
 
-func TestValidatorExitRemovesPQRegistration(t *testing.T) {
+func TestValidatorExitKeepsPQRegistration(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	far := cfg.FarFutureEpoch
 	newValidator := func(pubkey byte, exitEpoch uint64) solid.Validator {
@@ -317,19 +324,9 @@ func TestValidatorExitRemovesPQRegistration(t *testing.T) {
 		s := hezeStateWith(t, &cfg, newValidator(0, far), newValidator(1, far))
 		seed(s)
 		require.NoError(t, s.InitiateValidatorExit(0))
-		require.Equal(t, registrations[1:], validatorRegistrations(s))
-	})
-	t.Run("exit already initiated removes nothing", func(t *testing.T) {
-		s := hezeStateWith(t, &cfg, newValidator(0, 100), newValidator(1, far))
-		seed(s)
-		require.NoError(t, s.InitiateValidatorExit(0))
-		require.Equal(t, registrations, validatorRegistrations(s))
-	})
-	t.Run("before Heze nothing is touched", func(t *testing.T) {
-		s := hezeStateWith(t, &cfg, newValidator(0, far), newValidator(1, far))
-		seed(s)
-		s.SetVersion(clparams.GloasVersion)
-		require.NoError(t, s.InitiateValidatorExit(0))
+		validator, err := s.ValidatorForValidatorIndex(0)
+		require.NoError(t, err)
+		require.NotEqual(t, far, validator.ExitEpoch())
 		require.Equal(t, registrations, validatorRegistrations(s))
 	})
 	t.Run("consolidation", func(t *testing.T) {
@@ -343,11 +340,11 @@ func TestValidatorExitRemovesPQRegistration(t *testing.T) {
 		req.SourceAddress[0] = 0xaa
 		require.NoError(t, (&impl{}).ProcessConsolidationRequest(s, req))
 		require.Equal(t, 1, s.GetPendingConsolidations().Len())
-		require.Equal(t, registrations[1:], validatorRegistrations(s))
+		require.Equal(t, registrations, validatorRegistrations(s))
 	})
 }
 
-func TestBuilderExitRemovesPQRegistration(t *testing.T) {
+func TestBuilderExitKeepsPQRegistration(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	newBuilder := func(pubkey byte) *cltypes.Builder {
 		b := &cltypes.Builder{Pubkey: common.Bytes48{pubkey}, Balance: 100, WithdrawableEpoch: cfg.FarFutureEpoch}
@@ -368,7 +365,7 @@ func TestBuilderExitRemovesPQRegistration(t *testing.T) {
 	req.SourceAddress[0] = 0xaa
 	require.NoError(t, (&impl{}).ProcessBuilderExitRequest(s, req))
 	require.NotEqual(t, cfg.FarFutureEpoch, s.GetBuilders().Get(0).WithdrawableEpoch)
-	require.Equal(t, registrations[1:], builderRegistrations(s))
+	require.Equal(t, registrations, builderRegistrations(s))
 }
 
 func hezeParentFixture(t *testing.T, cfg *clparams.BeaconChainConfig) *state.CachingBeaconState {
@@ -507,7 +504,7 @@ func TestProcessParentExecutionPayloadEmptyParentRejectsPQRegistrations(t *testi
 	require.ErrorContains(t, (&impl{}).ProcessParentExecutionPayload(s, block), "parent was empty")
 }
 
-func TestApplyParentExecutionPayloadLeavesNoPQRegistrationAfterExitInTheSamePayload(t *testing.T) {
+func TestApplyParentExecutionPayloadIgnoresPQRegistrationAfterExitInTheSamePayload(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	parentSlot := 300 * cfg.SlotsPerEpoch
 	prepare := func(s *state.CachingBeaconState) {
@@ -556,7 +553,7 @@ func TestApplyParentExecutionPayloadLeavesNoPQRegistrationAfterExitInTheSamePayl
 	})
 }
 
-func TestApplyParentExecutionPayloadProcessesExitsBeforePQRegistrations(t *testing.T) {
+func TestApplyParentExecutionPayloadKeepsThePQDataOfExitsInTheSamePayloadTaken(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	parentSlot := 300 * cfg.SlotsPerEpoch
 	prepare := func(s *state.CachingBeaconState) {
@@ -587,7 +584,7 @@ func TestApplyParentExecutionPayloadProcessesExitsBeforePQRegistrations(t *testi
 
 		require.NoError(t, (&impl{}).ApplyParentExecutionPayload(s, requests))
 		require.NotEqual(t, cfg.FarFutureEpoch, s.GetBuilders().Get(0).WithdrawableEpoch)
-		require.Equal(t, []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{6}, PQData: pqData40(7), Slot: s.Slot()}}, builderRegistrations(s))
+		require.Equal(t, []solid.BuilderPQRegistration{{BuilderPubkey: common.Bytes48{5}, PQData: pqData40(7)}}, builderRegistrations(s))
 	})
 
 	t.Run("validator", func(t *testing.T) {
@@ -612,6 +609,6 @@ func TestApplyParentExecutionPayloadProcessesExitsBeforePQRegistrations(t *testi
 		v, err := s.ValidatorForValidatorIndex(0)
 		require.NoError(t, err)
 		require.NotEqual(t, cfg.FarFutureEpoch, v.ExitEpoch())
-		require.Equal(t, []solid.ValidatorPQRegistration{{ValidatorIndex: 1, PQData: pqData80(4, 2), TargetIndex: 1, Slot: s.Slot()}}, validatorRegistrations(s))
+		require.Equal(t, []solid.ValidatorPQRegistration{{ValidatorIndex: 0, PQData: pqData80(4, 1), TargetIndex: 0}}, validatorRegistrations(s))
 	})
 }

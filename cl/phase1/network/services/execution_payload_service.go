@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
@@ -78,7 +77,6 @@ type pendingEnvelopeLookupRetry struct {
 
 const (
 	seenEnvelopeCacheSize              = 1000
-	duplicateReplayFailedCacheSize     = 16
 	pendingEnvelopeExpiry              = 30 * time.Second
 	pendingEnvelopeCheckInterval       = 100 * time.Millisecond
 	pendingEnvelopeLookupRetryInterval = 5 * time.Second
@@ -106,12 +104,6 @@ type executionPayloadService struct {
 	// Cache to track seen envelopes: (beaconBlockRoot, builderIndex) -> struct{}
 	seenEnvelopesCache *lru.Cache[seenEnvelopeKey, struct{}]
 
-	// Payload block hashes whose duplicate is being validated. A copy for a hash in it is dropped, never waited on.
-	duplicateInFlight sync.Map
-	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
-	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
-
-	// Pending envelopes waiting for block to arrive
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
 	pendingMu             sync.Mutex
@@ -143,7 +135,6 @@ func NewExecutionPayloadService(
 		emitters:              emitters,
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
-		duplicateReplayFailed: lru.NewWithTTL[common.Hash, struct{}]("duplicate_envelope_replay_failed", duplicateReplayFailedCacheSize, time.Duration(beaconCfg.SecondsPerSlot)*time.Second),
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
 		now:                   time.Now,
 	}
@@ -289,7 +280,7 @@ func (s *executionPayloadService) processMessage(
 			!s.ethClock.IsSlotCurrentSlotWithMaximumClockDisparity(envelope.Payload.SlotNumber) {
 			return fmt.Errorf("%w: envelope is from a future slot: %d > %d", ErrIgnore, envelope.Payload.SlotNumber, currentSlot)
 		}
-		queued, err := s.queueUnknownBlockEnvelope(beaconBlockRoot, signedEnvelope, receivedAt)
+		queued, err := s.queueSignedEnvelope(beaconBlockRoot, nil, signedEnvelope, receivedAt)
 		if err != nil {
 			return err
 		}
@@ -315,9 +306,6 @@ func (s *executionPayloadService) processMessage(
 		builderIndex:    builderIndex,
 	}
 	if s.seenEnvelopesCache.Contains(seenKey) {
-		if err := s.validateDuplicate(block, signedEnvelope); err != nil {
-			return err
-		}
 		return fmt.Errorf("%w: already seen envelope for block %v from builder %d", ErrIgnore, beaconBlockRoot, builderIndex)
 	}
 
@@ -327,9 +315,6 @@ func (s *executionPayloadService) processMessage(
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(beaconBlockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
-					return validationErr
-				}
 				return fmt.Errorf("%w: %w", ErrIgnore, err)
 			}
 			s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
@@ -337,14 +322,18 @@ func (s *executionPayloadService) processMessage(
 		}
 		if err != nil {
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
+				bid := block.Block.Body.GetSignedExecutionPayloadBid().Message
+				if envelope.Payload.SlotNumber != block.Block.Slot || envelope.ParentBeaconBlockRoot != block.Block.ParentRoot || envelope.Payload.BlockHash != bid.BlockHash ||
+					envelope.Payload.PrevRandao != bid.PrevRandao || envelope.Payload.GasLimit != bid.GasLimit {
+					return fmt.Errorf("%w: slot, parent root, block hash, randao or gas limit differs from the beacon block", err)
+				}
+				if _, queueErr := s.queueSignedEnvelope(beaconBlockRoot, block, signedEnvelope, receivedAt); queueErr != nil {
+					return fmt.Errorf("%w: %w", err, queueErr)
+				}
 				return err
 			}
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 				s.forkchoiceStore.ForgetExecutionPayloadEnvelopeForGossip(beaconBlockRoot, builderIndex)
-			} else if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
-				if validationErr := s.validateDuplicate(block, signedEnvelope); validationErr != nil {
-					return validationErr
-				}
 			}
 			return fmt.Errorf("%w: %w", ErrIgnore, err)
 		}
@@ -360,7 +349,10 @@ func (s *executionPayloadService) processMessage(
 		}
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
-	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
+	// The gossip checks do not compare the blob hashes with the bid. The import does, but only later.
+	if forkchoice.ValidatePayloadBlobHashes(envelope.Payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
+		s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
+	}
 	s.forkchoiceStore.RecordExecutionPayloadArrival(beaconBlockRoot, envelope.Payload.SlotNumber, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
@@ -405,39 +397,6 @@ func (s *executionPayloadService) processMessage(
 		_ = s.importEnvelope(signedEnvelope, receivedAt, seenKey, admissionToken, finishPendingEnvelope)
 	}()
 
-	return nil
-}
-
-// validateDuplicate validates a gossip copy of an envelope this node already holds and records its payload.
-// It only returns an error for an invalid copy; fork choice never imports a duplicate.
-func (s *executionPayloadService) validateDuplicate(block *cltypes.SignedBeaconBlock, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
-	blockRoot, payload := signedEnvelope.Message.BeaconBlockRoot, signedEnvelope.Message.Payload
-	if payload.BlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash {
-		return nil
-	}
-	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
-		return nil
-	}
-	if _, busy := s.duplicateInFlight.LoadOrStore(payload.BlockHash, struct{}{}); busy {
-		return nil
-	}
-	defer s.duplicateInFlight.Delete(payload.BlockHash)
-	if _, failed := s.duplicateReplayFailed.Get(blockRoot); failed {
-		return nil
-	}
-	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
-		return nil
-	}
-	err := s.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope)
-	switch {
-	case err == nil:
-		s.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
-	case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed),
-		errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable):
-		s.duplicateReplayFailed.Add(blockRoot, struct{}{})
-	case !errors.Is(err, forkchoice.ErrIgnore):
-		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
-	}
 	return nil
 }
 
@@ -517,10 +476,8 @@ func newPendingEnvelopeKey(blockRoot common.Hash, envelope *cltypes.SignedExecut
 	return pendingEnvelopeKey{blockRoot: blockRoot, envelopeHash: envelopeHash}, nil
 }
 
-// queueUnknownBlockEnvelope queues an envelope whose block has not arrived, once it is
-// signed by the builder, or the slot proposer for self-build, according to the head state.
 // A signature that does not match is only ignored: the head may be on another fork.
-func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Hash, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
+func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, block *cltypes.SignedBeaconBlock, envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) (bool, error) {
 	key, err := newPendingEnvelopeKey(blockRoot, envelope)
 	if err != nil {
 		return false, fmt.Errorf("%w: %w", errEnvelopeBlockUnavailable, err)
@@ -528,7 +485,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	if _, loaded := s.pending.jobs.Load(key); loaded {
 		return false, nil
 	}
-	signer, pk, domain, err := s.resolveEnvelopeSigner(envelope.Message)
+	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
 	if err != nil {
 		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
 	}
@@ -539,7 +496,7 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 		return false, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	if err := forkchoice.VerifyEnvelopeSignature(envelope, domain, pk); err != nil {
-		return false, fmt.Errorf("%w: envelope for unknown block: %w", ErrIgnore, err)
+		return false, fmt.Errorf("%w: envelope signature does not match the head state: %w", ErrIgnore, err)
 	}
 	queued, err := s.queuePendingEnvelopeWithKey(key, envelope, receivedAt, &signer)
 	if err != nil {
@@ -548,26 +505,27 @@ func (s *executionPayloadService) queueUnknownBlockEnvelope(blockRoot common.Has
 	return queued, nil
 }
 
-func (s *executionPayloadService) resolveEnvelopeSigner(envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
+func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBeaconBlock, envelope *cltypes.ExecutionPayloadEnvelope) (signer envelopeSigner, pk [48]byte, domain []byte, err error) {
 	slot := envelope.Payload.SlotNumber
+	selfBuild := envelope.BuilderIndex == clparams.BuilderIndexSelfBuild
 	err = s.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
-		if envelope.BuilderIndex == clparams.BuilderIndexSelfBuild {
-			proposer, ok := head.ProposerIndexFromLookahead(slot)
-			if !ok {
+		var proposer uint64
+		switch {
+		case block != nil:
+			proposer, slot = block.Block.ProposerIndex, block.Block.Slot
+		case selfBuild:
+			var ok bool
+			if proposer, ok = head.ProposerIndexFromLookahead(slot); !ok {
 				return fmt.Errorf("slot %d is outside the proposer lookahead", slot)
 			}
-			validator, err := head.ValidatorForValidatorIndex(int(proposer))
-			if err != nil {
-				return err
-			}
-			signer, pk = envelopeSigner{selfBuild: true, index: proposer}, validator.PublicKey()
-		} else {
-			if !state.IsActiveBuilder(head, envelope.BuilderIndex) {
-				return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
-			}
-			signer, pk = envelopeSigner{index: envelope.BuilderIndex}, head.GetBuilders().Get(int(envelope.BuilderIndex)).Pubkey
+		case !state.IsActiveBuilder(head, envelope.BuilderIndex):
+			return fmt.Errorf("builder index %d is not an active builder", envelope.BuilderIndex)
 		}
-		domain, err = fork.ComputeDomainAtEpoch(s.beaconCfg, s.beaconCfg.DomainBeaconBuilder, state.GetEpochAtSlot(s.beaconCfg, slot), head.GenesisValidatorsRoot())
+		signer = envelopeSigner{index: envelope.BuilderIndex}
+		if selfBuild {
+			signer = envelopeSigner{selfBuild: true, index: proposer}
+		}
+		pk, domain, err = forkchoice.EnvelopeSignerAtHead(s.beaconCfg, head, envelope.BuilderIndex, proposer, slot)
 		return err
 	})
 	return signer, pk, domain, err
@@ -686,7 +644,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	}
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
 	if s.seenEnvelopesCache.Contains(seenKey) {
-		_ = s.validateDuplicate(block, job.envelope)
 		s.pendingLookupRetryAt.Delete(seenKey)
 		return pendingJobRemoveThenProcess
 	}
@@ -710,7 +667,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired) {
 			persisted, readErr := s.forkchoiceStore.ReadEnvelopeFromDisk(key.blockRoot)
 			if readErr == nil && persisted != nil && persisted.Message != nil {
-				_ = s.validateDuplicate(block, job.envelope)
 				s.pendingLookupRetryAt.Delete(seenKey)
 				s.seenEnvelopesCache.Add(seenKey, struct{}{})
 				return pendingJobRemoveThenProcess
@@ -722,7 +678,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 			job.processing.Store(false)
 			return pendingJobKeep
 		}
-		_ = s.validateDuplicate(block, job.envelope)
 		return pendingJobRemoveThenProcess
 	}
 	err = s.processMessage(ctx, job.envelope, job.receivedAt, &admissionToken)
@@ -748,7 +703,6 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	return pendingJobRemoveThenProcess
 }
 
-// publishPendingEnvelope relays an envelope that gossip ignored, and so did not forward, while its block was unknown.
 func (s *executionPayloadService) publishPendingEnvelope(envelope *cltypes.SignedExecutionPayloadEnvelope) {
 	if s.gossipManager == nil {
 		return

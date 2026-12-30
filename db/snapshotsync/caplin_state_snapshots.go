@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/bits"
 	"path"
@@ -30,14 +31,14 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
-
-	"github.com/tidwall/btree"
+	"time"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -230,6 +231,9 @@ type CaplinStateSnapshots struct {
 	snapshotTypes SnapshotTypes
 	tmpdir        string
 	typeEnums     map[string]snaptype.Enum
+	mergeCursor   int
+	mergeResume   [snaptype.MaxCaplinEnum]uint64
+	indexFailed   map[string]time.Time
 }
 
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
@@ -302,7 +306,7 @@ func (s *CaplinStateSnapshots) SegFileNames(from, to uint64) []string {
 
 	for _, typ := range s.Types() {
 		s.WalkDirtySegments(typ.Enum(), func(seg *DirtySegment) bool {
-			if seg.from >= to || seg.to <= from {
+			if seg.from >= to || seg.to <= from || !seg.IsIndexed() {
 				return true
 			}
 			if name := seg.FileName(); name != "" {
@@ -343,7 +347,10 @@ func (s *CaplinStateSnapshots) RemoveOverlaps(onDelete func(l []string) error) e
 func downloaderKeys(names []string) []string {
 	keys := make([]string, len(names))
 	for i, name := range names {
-		keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
+		keys[i] = name
+		if !filepath.IsAbs(name) {
+			keys[i] = path.Join(datadir.SnapCaplinDir, filepath.ToSlash(name))
+		}
 	}
 	return keys
 }
@@ -412,30 +419,20 @@ func (s *CaplinStateSnapshots) coveredRangesForType(name string) []Range {
 		return nil
 	}
 
-	dirty := btree.NewBTreeGOptions[*DirtySegment](DirtySegmentLess, btree.Options{Degree: 128, NoLocks: false})
+	var ranges []Range
 	// WalkDirtySegments holds dirtyLock.RLock during the callback; copy metadata
 	// only and do not open, close, or republish files here.
 	s.WalkDirtySegments(enum, func(segment *DirtySegment) bool {
-		if !segment.IsIndexed() {
-			return true
+		if segment.IsIndexed() || !hasWrongWordCount(segment) {
+			ranges = append(ranges, segment.Range)
 		}
-		dirty.Set(&DirtySegment{
-			Range:   segment.Range,
-			indexes: slices.Clone(segment.indexes),
-			segType: segment.segType,
-			version: segment.version,
-		})
 		return true
 	})
-
-	// The temporary segments are not part of a pinned visible generation. Copy only
-	// their ranges before returning so a later reclaim cannot invalidate the result.
-	visible := buildVisibleSegments(dirty, nil)
-	ranges := make([]Range, 0, len(visible))
-	for _, segment := range visible {
-		ranges = append(ranges, segment.Range)
-	}
 	return ranges
+}
+
+func hasWrongWordCount(segment *DirtySegment) bool {
+	return uint64(segment.Count()) != segment.to-segment.from
 }
 
 // ContiguousCoverageEnd returns the end of the unbroken visible-segment run that
@@ -529,10 +526,15 @@ func CaplinStateWordRule(table string, syncCommitteeSize uint64) (fixedLength in
 // not be frozen yet.
 var errIncompleteStateRange = errors.New("state range not fully reconstructed")
 
+var (
+	errDropStateFile     = errors.New("cannot drop state file")
+	errStateRangeRefused = errors.New("cannot write state range")
+)
+
 // errMissingPQRegistrationsRow marks an empty row at a slot that requires a full row.
 var errMissingPQRegistrationsRow = errors.New("missing full row")
 
-func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot uint64, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool) error {
+func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGetter, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, compress bool, beforeWrite func(snaptype.FileInfo) (bool, error)) error {
 	tmpDir, snapDir := dirs.Tmp, dirs.SnapCaplin
 
 	segName, err := caplinStateFileName(snapName, fromSlot, toSlot)
@@ -542,6 +544,9 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 	f, _, ok := snaptype.ParseFileName(snapDir, segName)
 	if !ok || f.Type == nil {
 		return fmt.Errorf("invalid caplin state snapshot filename %q", segName)
+	}
+	if f.From != fromSlot || f.To != toSlot {
+		return fmt.Errorf("%w: caplin state snapshot filename %q does not match the range %d-%d", errStateRangeRefused, segName, fromSlot, toSlot)
 	}
 
 	compressCfg := seg.DefaultCfg
@@ -582,8 +587,10 @@ func dumpCaplinState(ctx context.Context, snapName string, kvGetter KeyValueGett
 			}
 		}
 	}
-	if sn.Count() != int(blocksPerFile) {
-		return fmt.Errorf("expected %d blocks, got %d", blocksPerFile, sn.Count())
+	if beforeWrite != nil {
+		if write, err := beforeWrite(f); err != nil || !write {
+			return err
+		}
 	}
 	if err := sn.Compress(); err != nil {
 		return err
@@ -604,7 +611,7 @@ func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, _ *chain.
 		Salt:       &salt,
 		BaseDataID: sn.From,
 	}
-	if err := snaptype.BuildIndexWithSnapName(ctx, sn, cfg, log.LvlDebug, p, func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error {
+	if err := snaptype.BuildOffsetIndex(ctx, sn, cfg, log.LvlDebug, p, func(idx *recsplit.RecSplit, i, offset uint64) error {
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Generating idx for "+sn.Name(), "progress", i)
 		}
@@ -659,9 +666,6 @@ func missingRanges(covered []Range, toSlot uint64) []Range {
 	return missing
 }
 
-// planStateDump schedules only the ranges each type is missing within
-// [0, toSlot), starting every full file at a gap boundary so it fills holes and
-// the trailing tail without overlapping an existing segment.
 func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []caplinStateDumpJob {
 	toSlot = (toSlot / blocksPerFile) * blocksPerFile
 
@@ -674,26 +678,89 @@ func planStateDump(coverage map[string][]Range, toSlot, blocksPerFile uint64) []
 	jobs := make([]caplinStateDumpJob, 0)
 	for _, name := range names {
 		for _, gap := range missingRanges(coverage[name], toSlot) {
-			for i := gap.from; i+blocksPerFile <= gap.to; i += blocksPerFile {
-				jobs = append(jobs, caplinStateDumpJob{name: name, from: i, to: i + blocksPerFile})
+			for from := gap.from; from < gap.to; {
+				end := min(from-from%blocksPerFile+blocksPerFile, gap.to)
+				jobs = append(jobs, caplinStateDumpJob{name: name, from: from, to: end})
+				from = end
 			}
 		}
 	}
 	return jobs
 }
 
+const failedIndexRetryInterval = time.Hour
+
+func (s *CaplinStateSnapshots) indexSegmentsForDump(ctx context.Context, lvl log.Lvl, logger log.Logger) error {
+	var unindexed []*DirtySegment
+	failed := s.indexFailed
+	s.indexFailed = map[string]time.Time{}
+	for _, typ := range s.Types() {
+		s.WalkDirtySegments(typ.Enum(), func(segment *DirtySegment) bool {
+			switch {
+			case segment.IsIndexed():
+			case hasWrongWordCount(segment):
+				logger.Warn("[Caplin] state segment has a wrong word count, not indexing it", "file", segment.FileName(), "words", segment.Count(), "want", segment.to-segment.from)
+			case time.Since(failed[segment.FileName()]) < failedIndexRetryInterval:
+				s.indexFailed[segment.FileName()] = failed[segment.FileName()]
+			default:
+				unindexed = append(unindexed, segment)
+			}
+			return true
+		})
+	}
+
+	for _, segment := range unindexed {
+		info, _, ok := snaptype.ParseFileName(s.Dir(), segment.FileName())
+		if !ok {
+			continue
+		}
+		err := segment.Type().BuildIndexes(ctx, info, s.IndexBuilder(segment.Type()), nil, s.tmpdir, &background.Progress{}, lvl, logger)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			s.indexFailed[segment.FileName()] = time.Now()
+			logger.Warn("[Caplin] state index build failed, keeping the file and dumping the other ranges", "file", segment.FileName(), "err", err)
+		}
+	}
+	if len(unindexed) > 0 {
+		s.OptimisticalyOpenFolder()
+	}
+	return nil
+}
+
 // DumpCaplinState must not run concurrently with RemoveOverlaps, which sweeps its own .tmp files in
 // the output directory. Both run on loopStates; parallelising the dump breaks that.
 func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+	return s.DumpCaplinStateWithDelete(ctx, toSlot, blocksPerFile, salt, dirs, workers, lvl, logger, nil)
+}
+
+func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, toSlot, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, onDelete func(context.Context, []string) error) error {
+	if err := s.indexSegmentsForDump(ctx, lvl, logger); err != nil {
+		return err
+	}
 	coverage := make(map[string][]Range, len(s.snapshotTypes.KeyValueGetters))
 	for name := range s.snapshotTypes.KeyValueGetters {
 		coverage[name] = s.coveredRangesForType(name)
 	}
 
-	for _, job := range planStateDump(coverage, toSlot, blocksPerFile) {
+	jobs := planStateDump(coverage, toSlot, blocksPerFile)
+	for i := 0; i < len(jobs); i++ {
+		job := jobs[i]
 		logger.Log(lvl, "Dumping "+job.name, "from", job.from, "to", job.to)
-		err := s.dumpCaplinStateJob(ctx, job, blocksPerFile, salt, dirs, workers, lvl, logger)
+		err := s.dumpCaplinStateJob(ctx, job, salt, dirs, workers, lvl, logger, onDelete)
 		if err != nil {
+			if errors.Is(err, errStateRangeRefused) && ctx.Err() == nil {
+				logger.Warn("[Caplin] skipping remaining state dump ranges", "type", job.name, "from", job.from, "to", job.to, "err", err)
+				for i+1 < len(jobs) && jobs[i+1].name == job.name {
+					i++
+				}
+				continue
+			}
+			if errors.Is(err, errDropStateFile) && ctx.Err() == nil {
+				logger.Warn("[Caplin] skipping state dump range", "type", job.name, "from", job.from, "to", job.to, "err", err)
+				continue
+			}
 			if errors.Is(err, errIncompleteStateRange) {
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
@@ -704,7 +771,7 @@ func (s *CaplinStateSnapshots) DumpCaplinState(ctx context.Context, toSlot, bloc
 	return nil
 }
 
-func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, blocksPerFile uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
+func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, onDelete func(context.Context, []string) error) error {
 	getter := s.snapshotTypes.KeyValueGetters[job.name]
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		rows := s.segmentFirstPQRegistrationsRows(getter)
@@ -722,7 +789,85 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 		defer view.Close()
 		getter = s.requireEffectiveBalanceRows(view, getter)
 	}
-	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, blocksPerFile, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name])
+	beforeWrite := func(f snaptype.FileInfo) (bool, error) {
+		return s.prepareStateOutput(ctx, f, onDelete)
+	}
+	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], beforeWrite)
+}
+
+func (s *CaplinStateSnapshots) prepareStateOutput(ctx context.Context, f snaptype.FileInfo, onDelete func(context.Context, []string) error) (bool, error) {
+	s.dirtyLock.RLock()
+	sn, exists := FindOpenSegment(s.dirty[f.Type.Enum()], f.Name())
+	keep := exists && (sn.IsIndexed() || !hasWrongWordCount(sn))
+	s.dirtyLock.RUnlock()
+	if keep {
+		return false, nil
+	}
+	if onDelete != nil {
+		if err := onDelete(ctx, downloaderKeys([]string{f.Name()})); err != nil {
+			return false, fmt.Errorf("%w %s: %w", errDropStateFile, f.Name(), err)
+		}
+	}
+	if err := dir.RemoveFile(f.Path + ".torrent"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, fmt.Errorf("%w: %w", errStateRangeRefused, err)
+	}
+	if exists {
+		s.dirtyLock.Lock()
+		s.dirty[f.Type.Enum()].Delete(sn)
+		sn.close()
+		s.dirtyLock.Unlock()
+	}
+	return true, nil
+}
+
+func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
+	var deleteInputs func(context.Context, []string) error
+	if onDelete != nil {
+		deleteInputs = func(ctx context.Context, l []string) error { return onDelete(ctx, downloaderKeys(l)) }
+	}
+	merger := NewMerger(s.tmpdir, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
+	merger.keepCovered = true
+
+	types := s.Types()
+	for i := range types {
+		at := (s.mergeCursor + i) % len(types)
+		typ := types[at]
+		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
+		next := max(slices.IndexFunc(ranges, func(r Range) bool { return r.from >= s.mergeResume[typ.Enum()] }), 0)
+		for _, r := range slices.Concat(ranges[next:], ranges[:next]) {
+			if err := s.checkMergeInputs(merger, typ, r); err != nil {
+				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
+				continue
+			}
+			write, err := s.prepareStateOutput(ctx, typ.FileInfo(s.Dir(), r.from, r.to), onDelete)
+			if err == nil && !write {
+				continue
+			}
+			s.mergeCursor = at + 1
+			if err == nil {
+				merger.uncompressed = !s.snapshotTypes.Compression[typ.Name()]
+				err = merger.Merge(ctx, s.BaseRoSnapshots, []snaptype.Type{typ}, []Range{r}, s.Dir(), true, onMerge, deleteInputs)
+			}
+			if err != nil {
+				s.mergeResume[typ.Enum()] = r.to
+				return fmt.Errorf("%s %d-%d: %w", typ.Name(), r.from, r.to, err)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func (s *CaplinStateSnapshots) checkMergeInputs(merger *Merger, typ snaptype.Type, r Range) error {
+	view := s.BaseRoSnapshots.View()
+	defer view.Close()
+	files := merger.filesByRangeOfType(view, r.from, r.to, typ)
+	for _, sn := range files {
+		if hasWrongWordCount(sn) {
+			return fmt.Errorf("%s holds %d words, want %d", sn.FileName(), sn.Count(), sn.to-sn.from)
+		}
+	}
+	return nil
 }
 
 // segmentFirstPQRegistrationsRows reads a slot from the indexed snapshot file that covers it, and from the table

@@ -67,6 +67,18 @@ func NewEth1Header(version clparams.StateVersion) *Eth1Header {
 	}
 }
 
+func (h *Eth1Header) SetPreMergeTransactionsRoot() error {
+	if h.BlockHash != (common.Hash{}) || h.TransactionsRoot != (common.Hash{}) {
+		return nil
+	}
+	root, err := (&solid.TransactionsSSZ{}).HashSSZ()
+	if err != nil {
+		return err
+	}
+	h.TransactionsRoot = root
+	return nil
+}
+
 func (h *Eth1Header) SetVersion(v clparams.StateVersion) {
 	h.version = v
 	h.versionInferred = false

@@ -627,6 +627,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	// distinguishes parking from a pool round-trip.
 	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
+	require.Nil(t, evm.callStack, "the outermost frame returns the call stack to the pool")
 }
 
 func TestOutermostFrameDropsLentOutput(t *testing.T) {
@@ -646,6 +647,83 @@ func TestOutermostFrameDropsLentOutput(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, evm.outputs, "the nested output was lent")
 	require.Nil(t, evm.outputs.lent, "a long-lived EVM must not keep the lent memory after the transaction")
+}
+
+// TestNextFrameReadsZeroesInLentMemory pins that a frame given the memory a returned output was lent from reads
+// zeroes where the earlier frame wrote.
+func TestNextFrameReadsZeroesInLentMemory(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	returnsLarge := accounts.InternAddress(common.HexToAddress("0x2000"))
+	readsWord := accounts.InternAddress(common.HexToAddress("0x3000"))
+	code := []byte{
+		byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x20, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 32, byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH0), byte(PUSH2), 0x30, 0x00, byte(GAS), byte(CALL),
+		byte(PUSH1), 64, byte(MSTORE), byte(PUSH1), 32, byte(MSTORE),
+		byte(PUSH1), 96, byte(PUSH0), byte(RETURN),
+	}
+	require.NoError(t, ts.SetCode(caller, code, tracing.CodeChangeUnspecified))
+	writeThenReturnAboveKept := []byte{byte(PUSH1), 0xff, byte(PUSH0), byte(MSTORE), byte(PUSH3), 0x04, 0xB0, 0x00, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(returnsLarge, writeThenReturnAboveKept, tracing.CodeChangeUnspecified))
+	returnFirstWord := []byte{byte(PUSH0), byte(MLOAD), byte(PUSH0), byte(MSTORE), byte(PUSH1), 32, byte(PUSH0), byte(RETURN)}
+	require.NoError(t, ts.SetCode(readsWord, returnFirstWord, tracing.CodeChangeUnspecified))
+
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	ret, _, _, err := evm.Call(accounts.ZeroAddress, caller, nil, mdgas.MdGas{Execution: 1_000_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	want := make([]byte, 96)
+	want[63], want[95] = 1, 1 // both CALLs succeed
+	require.Equal(t, want, ret)
+}
+
+func TestTraceFrameRecordsEveryAddressOfEachSet(t *testing.T) {
+	t.Parallel()
+
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	a := accounts.InternAddress(common.HexToAddress("0xa"))
+	b := accounts.InternAddress(common.HexToAddress("0xb"))
+	c := accounts.InternAddress(common.HexToAddress("0xc"))
+	set := func(addrs ...accounts.Address) map[accounts.Address]struct{} {
+		m := map[accounts.Address]struct{}{}
+		for _, addr := range addrs {
+			m[addr] = struct{}{}
+		}
+		return m
+	}
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(b, a)
+	evm.TraceFrame(a, b)
+	evm.TraceFrame(c, a)
+	evm.TraceFrame(b, c)
+	froms, tos := evm.TakeTraceAddresses()
+	require.Equal(t, set(a, b, c), froms)
+	require.Equal(t, set(a, b, c), tos)
+
+	evm.RecordTraceAddresses()
+	evm.TraceFrame(c, a)
+	froms, tos = evm.TakeTraceAddresses()
+	require.Equal(t, set(c), froms)
+	require.Equal(t, set(a), tos)
+}
+
+func TestRecordTraceAddressesAllocatesOnlyTheSets(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.RecordTraceAddresses()
+	evm.TakeTraceAddresses()
+	allocs := testing.AllocsPerRun(100, func() {
+		evm.RecordTraceAddresses()
+		evm.TakeTraceAddresses()
+	})
+	require.Equal(t, 2.0, allocs, "a transaction allocates the two sets and nothing else")
 }
 
 func TestCreate2JumpdestCache(t *testing.T) {
@@ -827,6 +905,25 @@ func TestSetSelfDelegateCommitsAtFrameEnd(t *testing.T) {
 	require.Equal(t, common.Hash{31: 42}, common.BytesToHash(call()))
 }
 
+func TestFrameSstoreChargesItsOwnSlotInAFreshCallContext(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	account := accounts.InternAddress(common.Address{19: 0x20})
+	slot := types.FrameKeySlot(0)
+	require.NoError(t, ts.SetState(account, slot, *uint256.NewInt(1)))
+	ts.AddSlotToAccessList(account, slot)
+	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	evm.FrameContext = ts.NewFrameContext(&types.FrameTransaction{Frames: []types.Frame{{}}}, uint256.Int{})
+	// A context that the pool has just allocated was never reset by putCallContext.
+	evm.spareFrame = &CallContext{}
+	gas := uint64(10_000)
+	require.NoError(t, evm.frameSstore(account, slot, *uint256.NewInt(2), &gas))
+	require.Equal(t, 10_000-params.WarmStorageReadCostEIP2929, gas, "a write to a warm slot changed in this transaction pays the warm access only")
+	stored, err := ts.GetState(account, slot)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), stored.Uint64())
+}
+
 func TestSelfDelegationBeforeActivation(t *testing.T) {
 	config := chain.AllProtocolChanges.Copy()
 	config.BogotaTime = nil
@@ -933,4 +1030,77 @@ func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	reads := ts.Reads()
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
+type staticCallTouchReader struct {
+	state.NoopReader
+	accounts map[accounts.Address]accounts.Account
+	code     map[accounts.Address][]byte
+}
+
+func (r *staticCallTouchReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	account, ok := r.accounts[addr]
+	if !ok {
+		return nil, nil
+	}
+	return &account, nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	return r.code[addr], nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
+}
+
+func TestStaticCallTouch(t *testing.T) {
+	absent := accounts.InternAddress(common.HexToAddress("0xabcdef"))
+	empty := accounts.InternAddress(common.HexToAddress("0xe0"))
+	contract := accounts.InternAddress(common.HexToAddress("0xc0"))
+	code := []byte{byte(STOP)}
+	contractAccount := accounts.NewAccount()
+	contractAccount.Nonce = 1
+	contractAccount.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+
+	run := func(t *testing.T, addr accounts.Address, aura bool) (*state.TransactionState, *state.WriteSet) {
+		ts := state.New(&staticCallTouchReader{
+			accounts: map[accounts.Address]accounts.Account{empty: accounts.NewAccount(), contract: contractAccount},
+			code:     map[accounts.Address][]byte{contract: code},
+		})
+		t.Cleanup(ts.Close)
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		evm.ChainRules().IsAura = aura
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000})
+		require.NoError(t, err)
+		writes, err := ts.FinalizedWrites(evm.ChainRules())
+		require.NoError(t, err)
+		return ts, writes
+	}
+
+	for _, aura := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent account is not created, aura=%t", aura), func(t *testing.T) {
+			ts, _ := run(t, absent, aura)
+			exist, err := ts.Exist(absent)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
+	t.Run("existing empty account is removed", func(t *testing.T) {
+		_, writes := run(t, empty, false)
+		bal, ok := writes.GetBalance(empty)
+		require.True(t, ok && bal.Deletes())
+	})
+	t.Run("account with code is not touched", func(t *testing.T) {
+		ts, _ := run(t, contract, false)
+		reads := ts.Reads()
+		_, read := reads.GetBalance(contract)
+		require.False(t, read)
+	})
+	t.Run("absent AuRa system account is kept", func(t *testing.T) {
+		_, writes := run(t, params.SystemAddress, true)
+		_, ok := writes.GetAddress(params.SystemAddress)
+		require.True(t, ok)
+	})
 }

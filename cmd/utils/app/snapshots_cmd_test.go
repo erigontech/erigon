@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -188,9 +189,61 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 	require.NoDirExists(t, dataDir)
 }
 
+func TestSegLSDirectories(t *testing.T) {
+	if dir := os.Getenv("ERIGON_TEST_SEG_LS_DIR"); dir != "" {
+		app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+		args := []string{"erigon", "seg", "ls", "--datadir", dir}
+		if option := os.Getenv("ERIGON_TEST_SEG_LS_OPTION"); option != "" {
+			args = append(args, option)
+		}
+		_, statErr := os.Stat(dir)
+		err := app.Run(t.Context(), args)
+		if os.IsNotExist(statErr) {
+			require.ErrorContains(t, err, "datadir does not exist")
+		} else {
+			require.NoError(t, err)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name    string
+		option  string
+		missing bool
+	}{
+		{"missing", "--log.dir.disable", true},
+		{"missing with explicit file logging", "--log.dir.verbosity=error", true},
+		{"snapshots only", "", false},
+		{"explicit file logging", "--log.dir.verbosity=error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.Open(filepath.Join(t.TempDir(), "node"))
+			if !tc.missing {
+				require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSegLSDirectories$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_SEG_LS_DIR="+dirs.DataDir, "ERIGON_TEST_SEG_LS_OPTION="+tc.option)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			if tc.missing {
+				require.NoDirExists(t, dirs.DataDir)
+				return
+			}
+			if tc.option == "" {
+				require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
+			} else {
+				require.FileExists(t, filepath.Join(dirs.DataDir, "logs", "erigon.log"))
+			}
+			require.NoDirExists(t, dirs.Chaindata)
+			require.NoDirExists(t, dirs.SnapDomain)
+		})
+	}
+}
+
 func TestSegLS_NoChaindata(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, lsDatadir(context.Background(), dirs, log.New()))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, lsDatadir(context.Background(), dirs, log.New()))
+	})
 }
 
 func TestDeleteStateSnapshotsPrompt(t *testing.T) {
@@ -1217,14 +1270,16 @@ func TestDUOpenBlockSnapshots_IgnoresBrokenTransactions(t *testing.T) {
 }
 
 func TestDUCollect_WorksWithoutChaindata(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, state.ERIGONDB_SETTINGS_FILE), []byte("step_size = 1000\nsteps_in_frozen_file = 64\n"), 0o644))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Equal(t, "unknown", result.Chain)
-	require.Len(t, result.Estimates, 4)
-	require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Equal(t, "unknown", result.Chain)
+		require.Len(t, result.Estimates, 4)
+		require.NoFileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
+	})
 }
 
 func duTestDatadirWithBlocks(t *testing.T, ranges ...[2]uint64) datadir.Dirs {
@@ -1238,59 +1293,71 @@ func duTestDatadirWithBlocks(t *testing.T, ranges ...[2]uint64) datadir.Dirs {
 }
 
 func TestDUCollect_BrokenBlockSegmentOmitsEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
-	require.NoError(t, os.Truncate(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Headers)), 3))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
+		require.NoError(t, os.Truncate(filepath.Join(dirs.Snap, snaptype.SegmentFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Headers)), 3))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
-	require.Equal(t, uint64(500_000), result.BlockRange[1])
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+		require.Equal(t, uint64(500_000), result.BlockRange[1])
+	})
 }
 
 func TestDUCollect_BodiesIndexGapOmitsEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000}, [2]uint64{1_000_000, 1_500_000})
-	require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 500_000, 1_000_000, snaptype2.Enums.Bodies.String()))))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000}, [2]uint64{1_000_000, 1_500_000})
+		require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 500_000, 1_000_000, snaptype2.Enums.Bodies.String()))))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_UnindexedLeadingBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
-	require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Bodies.String()))))
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
+		require.NoError(t, dir2.RemoveFile(filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 0, 500_000, snaptype2.Enums.Bodies.String()))))
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_HeadersBeyondBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
-	duWriteSegment(t, dirs.Snap, 500_000, 1_000_000, snaptype2.Enums.Headers)
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000})
+		duWriteSegment(t, dirs.Snap, 500_000, 1_000_000, snaptype2.Enums.Headers)
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+	})
 }
 
 func TestDUCollect_UndecodableBodiesOmitEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t)
-	duWriteSegment(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Headers)
-	duWriteSegmentWord(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Bodies, []byte{1})
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t)
+		duWriteSegment(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Headers)
+		duWriteSegmentWord(t, dirs.Snap, 0, 500_000, snaptype2.Enums.Bodies, []byte{1})
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Empty(t, result.Estimates)
-	require.Equal(t, uint64(500_000), result.BlockRange[1])
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Empty(t, result.Estimates)
+		require.Equal(t, uint64(500_000), result.BlockRange[1])
+	})
 }
 
 func TestDUCollect_IndexedBlocksKeepEstimates(t *testing.T) {
-	dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
+	synctest.Test(t, func(t *testing.T) {
+		dirs := duTestDatadirWithBlocks(t, [2]uint64{0, 500_000}, [2]uint64{500_000, 1_000_000})
 
-	result, err := duCollect(context.Background(), dirs, log.New())
-	require.NoError(t, err)
-	require.Len(t, result.Estimates, 4)
+		result, err := duCollect(context.Background(), dirs, log.New())
+		require.NoError(t, err)
+		require.Len(t, result.Estimates, 4)
+	})
 }
 
 func TestDUStepSize_LegacyDatadirIsNotWritten(t *testing.T) {

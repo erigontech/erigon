@@ -70,7 +70,7 @@ func (t *voluntaryExitTestSuite) SetupTest() {
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.beaconCfg = &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	t.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, t.beaconCfg)
-	batchSignatureVerifier := NewBatchSignatureVerifier(context.TODO(), nil)
+	batchSignatureVerifier := NewBatchSignatureVerifier(t.T().Context(), nil)
 	batchSignatureVerifier.Start()
 	t.voluntaryExitService = NewVoluntaryExitService(*t.operationsPool, t.emitters, t.syncedData, t.beaconCfg, t.ethClock, batchSignatureVerifier)
 	t.voluntaryExitService.(*voluntaryExitService).now = func() time.Time { return t.ethClock.GetSlotTime(100 * t.beaconCfg.SlotsPerEpoch) }
@@ -761,11 +761,13 @@ func (t *voluntaryExitTestSuite) TestExitOfASeenValidatorIsIgnoredAfterManyOther
 		"a second exit of the validator must be ignored however many other validators exited")
 }
 
-func (t *voluntaryExitTestSuite) TestGossipExitOfAnUnknownValidatorLeavesTheSeenSetEmpty() {
+func (t *voluntaryExitTestSuite) TestGossipExitOfAnUnknownValidatorIsRejectedAndLeavesTheSeenSetEmpty() {
 	service, msg := t.exitAtEpochs(100, 100, 0, 0, math.MaxUint64)
 	msg.ImmediateVerification = false
 	msg.SignedVoluntaryExit.VoluntaryExit.ValidatorIndex = 1 << 20
 
-	t.Require().Error(service.ProcessMessage(context.Background(), nil, msg))
+	err := service.ProcessMessage(context.Background(), nil, msg)
+	t.Require().ErrorIs(err, raw.ErrInvalidValidatorIndex)
+	t.Require().NotErrorIs(err, ErrIgnore)
 	t.Require().Empty(service.seen.bits)
 }

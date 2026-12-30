@@ -29,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -136,15 +137,17 @@ func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {
 
 	createDBWithoutPtcTable(t, dbcfg.ChainDB, chaindataPath, kv.ChaindataTablesCfg)
 	leaveChaindataUnclean(t, chaindataPath)
-	probe, err := dbCfg(dbcfg.ChainDB, chaindataPath).
-		Readonly(true).
-		Exclusive(false).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
-		Open(ctx)
-	if probe != nil {
-		probe.Close()
-	}
-	require.ErrorIs(t, err, mdbxWannaRecovery)
+	require.EventuallyWithT(t, func(collect *assert.CollectT) {
+		probe, err := dbCfg(dbcfg.ChainDB, chaindataPath).
+			Readonly(true).
+			Exclusive(false).
+			WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{} }).
+			Open(ctx)
+		if probe != nil {
+			probe.Close()
+		}
+		assert.ErrorIs(collect, err, mdbxWannaRecovery)
+	}, time.Second, time.Millisecond)
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
 	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)
@@ -202,19 +205,21 @@ func TestOpenRawDBUpgradesDomainValsWithoutPendingMigrations(t *testing.T) {
 }
 
 func TestOpenRawDBRejectsMissingDatabaseForPendingMigration(t *testing.T) {
-	logger := log.New()
-	dataDir := useTestDatadir(t)
-	missingPath := filepath.Join(dataDir, "missing-chaindata")
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		dataDir := useTestDatadir(t)
+		missingPath := filepath.Join(dataDir, "missing-chaindata")
 
-	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, missingPath), true, logger)
-	if db != nil {
-		t.Cleanup(db.Close)
-	}
-	require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
-	require.Equal(t, 1, strings.Count(err.Error(), missingPath))
-	require.NoDirExists(t, missingPath)
+		db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, missingPath), true, logger)
+		if db != nil {
+			t.Cleanup(db.Close)
+		}
+		require.ErrorIs(t, err, kv2.ErrDBDoesNotExists)
+		require.Equal(t, 1, strings.Count(err.Error(), missingPath))
+		require.NoDirExists(t, missingPath)
 
-	requirePendingMigrations(t, dataDir, logger, true)
+		requirePendingMigrations(t, dataDir, logger, true)
+	})
 }
 
 func TestOpenRawDBRejectsEmptyDatabaseForPendingMigration(t *testing.T) {

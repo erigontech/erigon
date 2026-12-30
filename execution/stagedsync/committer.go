@@ -243,6 +243,7 @@ func newCommitmentCalculator(
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
 	logCommit func(commitment.CommitProgress),
+	spareQueue chan chan prefetchItem,
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
 	// trie reads leaf values from the as-of reader and v3 owns its own collected
@@ -301,7 +302,7 @@ func newCommitmentCalculator(
 				cc.readAtNum, cc.readAtHash = n, h
 			}
 		}
-		cc.branchPrefetch = newBranchPrefetcher(workCtx, db)
+		cc.branchPrefetch = newBranchPrefetcher(workCtx, db, spareQueue)
 		asOfReader.prefetched = cc.branchPrefetch
 	}
 	if dbg.BALCommitmentWarmupReaders() > 0 {

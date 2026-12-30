@@ -382,13 +382,7 @@ func (api *APIImpl) cachedTipAtHead(ctx context.Context) (*uint256.Int, *types.H
 	if err != nil || hash != cachedHash {
 		return nil, nil, err
 	}
-	var head *types.Header
-	if api.headersLRU != nil {
-		head, _ = api.headersLRU.Get(hash)
-	}
-	if head == nil {
-		head = rawdb.ReadHeader(tx, hash, *number)
-	}
+	head := api.headerFromDB(tx, hash, *number)
 	if head == nil {
 		return nil, nil, nil
 	}
@@ -418,7 +412,7 @@ func (api *APIImpl) MaxPriorityFeePerGas(ctx context.Context) (*hexutil.U256, er
 }
 
 type feeHistoryResult struct {
-	OldestBlock      *hexutil.Big     `json:"oldestBlock"`
+	OldestBlock      hexutil.Uint64   `json:"oldestBlock"`
 	Reward           [][]hexutil.U256 `json:"reward,omitempty"`
 	BaseFee          []hexutil.U256   `json:"baseFeePerGas"`
 	GasUsedRatio     []float64        `json:"gasUsedRatio"`
@@ -437,7 +431,7 @@ func (r *feeHistoryResult) MarshalFastJSONTo(s *jsonstream.Stream) error {
 		return err
 	}
 	s.WriteObjectStart()
-	jsonstream.Text(s, "oldestBlock", r.OldestBlock)
+	jsonstream.Text(s, "oldestBlock", &r.OldestBlock)
 	if len(r.Reward) > 0 {
 		s.Field("reward")
 		jsonstream.ArrayValue(s, r.Reward, writeU256s)
@@ -507,7 +501,7 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 		baseFee, gasUsed = []hexutil.U256{}, []float64{}
 	}
 	return &feeHistoryResult{
-		OldestBlock:      (*hexutil.Big)(oldest),
+		OldestBlock:      hexutil.Uint64(oldest),
 		Reward:           reward,
 		BaseFee:          baseFee,
 		GasUsedRatio:     gasUsed,
@@ -516,25 +510,50 @@ func (api *APIImpl) FeeHistory(ctx context.Context, blockCount rpc.DecimalOrHex,
 	}, nil
 }
 
-// BlobBaseFee returns the blob base fee of the block after the current head.
-func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
+// headHeaderAndConfig returns the current head header and the chain config. It
+// opens a temporal tx, which pins the state and block files, only when the config
+// is not loaded yet or the header is not in the db.
+func (api *APIImpl) headHeaderAndConfig(ctx context.Context) (*types.Header, *chain.Config, error) {
+	if config, ok := api.tryChainConfig(); ok {
+		header, err := api.currentHeaderFromDB(ctx)
+		if err != nil || header != nil {
+			return header, config, err
+		}
+	}
 	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback()
+	header, err := api.currentHeader(ctx, tx)
+	if err != nil || header == nil {
+		return nil, nil, err
+	}
+	config, err := api.BaseAPI.chainConfig(ctx, tx)
+	return header, config, err
+}
+
+func (api *APIImpl) currentHeaderFromDB(ctx context.Context) (*types.Header, error) {
+	tx, err := api.filters.BeginRoWithOverlay(ctx, api.db)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	header, err := api.currentHeader(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	if header == nil || header.ExcessBlobGas == nil {
+	hash := rawdb.ReadHeadHeaderHash(tx)
+	number := rawdb.ReadHeaderNumber(tx, hash)
+	if number == nil {
 		return nil, nil
 	}
-	config, err := api.BaseAPI.chainConfig(ctx, tx)
+	return api.headerFromDB(tx, hash, *number), nil
+}
+
+// BlobBaseFee returns the blob base fee of the block after the current head.
+func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
+	header, config, err := api.headHeaderAndConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if config == nil {
+	if header == nil || header.ExcessBlobGas == nil || config == nil {
 		return nil, nil
 	}
 	ret256, err := misc.NextBlobGasPrice(config, header)
@@ -546,23 +565,11 @@ func (api *APIImpl) BlobBaseFee(ctx context.Context) (*hexutil.U256, error) {
 
 // BaseFee returns the base fee at the current head.
 func (api *APIImpl) BaseFee(ctx context.Context) (*hexutil.U256, error) {
-	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	header, config, err := api.headHeaderAndConfig(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	header, err := api.currentHeader(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	if header == nil {
-		return nil, nil
-	}
-	config, err := api.BaseAPI.chainConfig(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-	if config == nil || !config.IsLondon(header.Number.Uint64()+1) {
+	if header == nil || config == nil || !config.IsLondon(header.Number.Uint64()+1) {
 		return nil, nil
 	}
 	baseFee := misc.CalcBaseFee(config, header)
@@ -774,7 +781,8 @@ func (b *GasPriceOracleBackend) Fork(ctx context.Context) (gasprice.OracleBacken
 	if b.parentTipErr != nil {
 		return nil, nil, nil
 	}
-	tx, err := b.db.BeginTemporalRo(ctx) //nolint:gocritic
+	// The caller already holds a read tx (see kv.WithRequestAcquire).
+	tx, err := b.db.BeginTemporalRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic
 	if err != nil {
 		log.Debug("gas price: fork tx unavailable, serving sequentially", "err", err)
 		return nil, nil, nil

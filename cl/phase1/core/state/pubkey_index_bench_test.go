@@ -61,7 +61,7 @@ func BenchmarkPubkeyIndex2420k(b *testing.B) {
 		position := 0
 		for range b.N {
 			for range lookups {
-				if _, found := beaconState.ValidatorIndexByPubkey(probes[position]); found != wantFound {
+				if _, found := beaconState.ValidatorIndexByPubkey(probes[position][:]); found != wantFound {
 					b.Fatalf("lookup %d: found = %v", position, found)
 				}
 				position = (position + 1) % len(probes)

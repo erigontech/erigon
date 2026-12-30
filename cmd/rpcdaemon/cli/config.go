@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/stats"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
@@ -476,7 +477,12 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			allSnapshots.OptimisticalyOpenFolder()
 
 			allSnapshots.LogStat("remote")
-			_ = temporalDB.OpenStateSnapshots(ctx)
+			if err := temporalDB.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
+				temporalDB.Close()
+				allSnapshots.Close()
+				_ = conn.Close()
+				return nil, nil, nil, nil, nil, nil, nil, nil, err
+			}
 
 			logSnapshotStats()
 		} else {
@@ -488,7 +494,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		onNewSnapshot = func() {
 			wg.Go(func() error {
 				// don't block events processing by network communication
-				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB, logSnapshotStats, logger, rootCancel)
+				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB.OpenStateSnapshots, logSnapshotStats, logger, rootCancel)
 				return nil
 			})
 		}
@@ -589,7 +595,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
 }
 
-func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
+func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, openState func(context.Context) error, logStats func(), logger log.Logger, stop context.CancelFunc) {
 	logger.Info("on new snapshots triggered...")
 	if err := blocks.OpenFolder(); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
@@ -602,8 +608,11 @@ func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapsh
 		stop()
 		return
 	}
-	if err := state.OpenStateSnapshots(ctx); err != nil {
+	if err := openState(ctx); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
+		if errors.Is(err, version.ErrVersionIsNotSupported) {
+			stop()
+		}
 	} else {
 		logStats()
 	}
@@ -1040,6 +1049,14 @@ func (e *remoteRulesEngine) ready() (rules.Engine, error) {
 	return *engine, nil
 }
 
+func (e *remoteRulesEngine) mustReady() rules.Engine {
+	engine, err := e.ready()
+	if err != nil {
+		panic(err)
+	}
+	return engine
+}
+
 // init - reasoning behind init is that we would like to initialise the remote rules engine either post rpcdaemon
 // service startup or in a background goroutine, so that we do not depend on the liveness of other services when
 // starting up rpcdaemon and do not block startup (avoiding "cascade outage" scenario). In this case the DB dependency
@@ -1086,21 +1103,11 @@ func (e *remoteRulesEngine) Author(header *types.Header) (accounts.Address, erro
 }
 
 func (e *remoteRulesEngine) IsServiceTransaction(sender accounts.Address, syscall rules.SystemCall) bool {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.IsServiceTransaction(sender, syscall)
+	return e.mustReady().IsServiceTransaction(sender, syscall)
 }
 
 func (e *remoteRulesEngine) Type() chain.RulesName {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.Type()
+	return e.mustReady().Type()
 }
 
 func (e *remoteRulesEngine) CalculateRewards(config *chain.Config, header *types.Header, uncles []*types.Header, syscall rules.SystemCall) ([]rules.Reward, error) {
@@ -1130,21 +1137,11 @@ func (e *remoteRulesEngine) Initialize(config *chain.Config, chain rules.ChainHe
 }
 
 func (e *remoteRulesEngine) GetTransferFunc() evmtypes.TransferFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetTransferFunc()
+	return e.mustReady().GetTransferFunc()
 }
 
 func (e *remoteRulesEngine) GetPostApplyMessageFunc() evmtypes.PostApplyMessageFunc {
-	engine, err := e.ready()
-	if err != nil {
-		panic(err)
-	}
-
-	return engine.GetPostApplyMessageFunc()
+	return e.mustReady().GetPostApplyMessageFunc()
 }
 
 func (e *remoteRulesEngine) ValidateBlockPostExecution(chainConfig *chain.Config, header *types.Header,

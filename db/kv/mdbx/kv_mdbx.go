@@ -795,7 +795,7 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		return nil, errors.New("db closed")
 	}
 
-	if kv.IsNonBlockingAcquire(ctx) {
+	if kv.IsNonBlockingAcquire(ctx) || kv.IsRequestAcquire(ctx) {
 		if !db.roTxsLimiter.TryAcquire() {
 			db.txs.Done()
 			dbRoTxOverloaded.Inc()
@@ -907,6 +907,7 @@ type MdbxTx struct {
 
 	toCloseMap map[uint64]kv.Closer
 	cursorID   uint64
+	spareDup   *MdbxDupSortCursor
 }
 
 type MdbxCursor struct {
@@ -1445,6 +1446,7 @@ func (tx *MdbxTx) closeCursors() {
 	}
 	tx.toCloseMap = nil
 	tx.statelessCursors = nil
+	tx.spareDup = nil
 }
 
 func (tx *MdbxTx) statelessCursor(bucket string) (kv.RwCursor, error) {
@@ -2218,23 +2220,15 @@ func (s *cursor2iter) Next() (k, v []byte, err error) {
 }
 
 func (tx *MdbxTx) RangeDupSort(table string, key []byte, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
+	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
-	}
-	if !s.done {
-		var err error
-		if _, s.v, err = s.c.Current(); err != nil {
-			s.Close()
-			return nil, err
-		}
-		s.done = s.v == nil
 	}
 	return s, nil
 }
@@ -2244,97 +2238,67 @@ type cursorDup2iter struct {
 	id uint64
 	tx *MdbxTx
 
-	key                  []byte
-	fromPrefix, toPrefix []byte
-	orderAscend          bool
-	limit                int64
-	ctx                  context.Context
-	done                 bool
-	v                    []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
+	key         []byte
+	toPrefix    []byte
+	orderAscend bool
+	limit       int64
+	ctx         context.Context
+	done        bool
+	v           []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
 }
 
-func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursorDup2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.CursorDupSort(table) //nolint:gocritic
-	if err != nil {
-		return err
-	}
-	s.c = c
-	k, _, err := c.SeekExact(s.key)
-	if err != nil {
-		return err
-	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-
-	var firstV []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstV, err = s.c.FirstDup()
-		} else {
-			firstV, err = s.c.LastDup()
-		}
+	if spare := s.tx.spareDup; spare != nil && spare.bucketName == table {
+		s.c, s.tx.spareDup = spare, nil
+	} else if c, ok := s.tx.statelessCursors[table].(*MdbxDupSortCursor); ok && s.tx.readOnly {
+		s.c = c
+		delete(s.tx.statelessCursors, table)
+	} else {
+		c, err := s.tx.CursorDupSort(table) //nolint:gocritic
 		if err != nil {
 			return err
 		}
-		s.done = firstV == nil
-		return nil
+		s.c = c
 	}
+	var err error
+	s.v, err = s.first(fromPrefix)
+	s.done = s.v == nil
+	return err
+}
 
+func (s *cursorDup2iter) first(fromPrefix []byte) ([]byte, error) {
+	if s.key == nil {
+		return nil, nil
+	}
 	if s.orderAscend {
-		firstV, err = s.c.SeekBothRange(s.key, s.fromPrefix)
-		if err != nil {
-			return err
+		if fromPrefix != nil {
+			return s.c.SeekBothRange(s.key, fromPrefix)
 		}
-		s.done = firstV == nil
-		return nil
+		_, v, err := s.c.SeekExact(s.key)
+		return v, err
 	}
 
-	// to find LAST dup with given prefix (descending):
-	nextSubtree, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok {
-		firstV, err = s.c.LastDup()
+	if nextSubtree, ok := kv.NextSubtree(fromPrefix); ok {
+		v, err := s.c.SeekBothRange(s.key, nextSubtree)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		s.done = firstV == nil
-		return nil
-	}
-
-	firstV, err = s.c.SeekBothRange(s.key, nextSubtree)
-	if err != nil {
-		return err
-	}
-	if firstV != nil {
-		_, firstV, err = s.c.PrevDup()
-		if err != nil {
-			return err
+		if v != nil {
+			_, v, err = s.c.PrevDup()
+			return v, err
 		}
-		s.done = firstV == nil
-		return nil
 	}
-
-	k, _, err = s.c.SeekExact(s.key)
-	if err != nil {
-		return err
+	k, _, err := s.c.SeekExact(s.key)
+	if err != nil || k == nil {
+		return nil, err
 	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-	firstV, err = s.c.LastDup()
-	if err != nil {
-		return err
-	}
-	s.done = firstV == nil
-	return nil
+	return s.c.LastDup()
 }
 
 func (s *cursorDup2iter) advance() (err error) {
@@ -2392,7 +2356,16 @@ func (s *cursorDup2iter) Close() {
 		return
 	}
 	if s.c != nil {
-		s.c.Close()
+		if c, ok := s.c.(*MdbxDupSortCursor); ok && s.tx.readOnly && s.tx.spareDup == nil {
+			s.tx.spareDup = c
+		} else if ok && s.tx.readOnly && s.tx.spareDup.bucketName != c.bucketName && s.tx.statelessCursors[c.bucketName] == nil {
+			if s.tx.statelessCursors == nil {
+				s.tx.statelessCursors = make(map[string]kv.RwCursor)
+			}
+			s.tx.statelessCursors[c.bucketName] = c
+		} else {
+			s.c.Close()
+		}
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
 	}
