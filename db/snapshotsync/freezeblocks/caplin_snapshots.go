@@ -271,7 +271,7 @@ func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
 	return nil
 }
 
-func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, private bool, dropDownloads func(from, to uint64) error) error {
+func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, private bool, dropDownloads func(from, to uint64) error) (bool, error) {
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, fromSlot, toSlot)
@@ -279,13 +279,13 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 
 	tx, err := db.BeginRo(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	output := f.Path
 	if private {
 		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
-			return err
+			return false, err
 		}
 		output += ".tmp"
 	}
@@ -294,7 +294,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	compressCfg.Workers = workers
 	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", output, tmpDir, compressCfg, lvl, logger)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer sn.Close()
 
@@ -306,25 +306,25 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		// read root.
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, i)
 		if err != nil {
-			return err
+			return false, err
 		}
 		parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, blockRoot)
 		if err != nil {
-			return err
+			return false, err
 		}
 		if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
-			return fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
+			return false, fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
 		}
 
 		dump, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(i, blockRoot))
 		if err != nil {
-			return err
+			return false, err
 		}
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
 		if len(dump) == 0 && blockRoot != (common.Hash{}) {
-			return fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
+			return false, fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
 		}
 		if len(dump) == 0 {
 			skippedInARow++
@@ -333,37 +333,41 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			skippedInARow = 0
 		}
 		if skippedInARow > 1000 {
-			return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
+			return false, fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
 		}
 		if err := sn.AddWord(dump); err != nil {
-			return err
+			return false, err
 		}
 	}
 	tx.Rollback()
 	if sn.Count() != snaptype.CaplinMergeLimit {
-		return fmt.Errorf("expected %d blocks, got %d", snaptype.CaplinMergeLimit, sn.Count())
+		return false, fmt.Errorf("expected %d blocks, got %d", snaptype.CaplinMergeLimit, sn.Count())
 	}
 	if err := sn.Compress(); err != nil {
-		return fmt.Errorf("compress: %w", err)
+		return false, fmt.Errorf("compress: %w", err)
 	}
 	if private {
 		if err := dropDownloads(fromSlot, toSlot); err != nil {
-			return errors.Join(err, dir.RemoveFile(output))
+			return false, errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BeaconBlocks); err != nil {
-			return errors.Join(err, dir.RemoveFile(output))
+			return false, errors.Join(err, dir.RemoveFile(output))
+		}
+		if err := dir.FsyncDir(snapDir); err != nil {
+			return false, errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := os.Rename(output, f.Path); err != nil {
-			return errors.Join(fmt.Errorf("compress: %w", err), dir.RemoveFile(output))
+			return false, errors.Join(fmt.Errorf("compress: %w", err), dir.RemoveFile(output))
 		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
 
 	if err := snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger); err != nil {
-		return errors.Join(err, dir.RemoveFile(f.Path))
+		removeErr := dir.RemoveFile(f.Path)
+		return removeErr != nil && !errors.Is(removeErr, os.ErrNotExist), errors.Join(err, removeErr)
 	}
-	return nil
+	return true, nil
 }
 
 func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage.BlobStorage, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, blobCountFn BlobCountBySlotFn, lvl log.Lvl, logger log.Logger) error {
@@ -489,7 +493,7 @@ func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapTy
 	return nil
 }
 
-func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, dropDownloads func(from, to uint64) error) error {
+func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, dropDownloads func(from, to uint64) error) (installed bool, err error) {
 	logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
 	return dumpBeaconBlocksRange(ctx, db, fromSlot, toSlot, salt, dirs, workers, lvl, logger, true, dropDownloads)
 }
@@ -498,7 +502,7 @@ func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, 
 	for i := fromSlot; i+snaptype.CaplinMergeLimit <= toSlot; i += snaptype.CaplinMergeLimit {
 		to := i + snaptype.CaplinMergeLimit
 		logger.Log(lvl, "Dumping beacon blocks", "from", i, "to", to)
-		if err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, false, nil); err != nil {
+		if _, err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, false, nil); err != nil {
 			return err
 		}
 	}

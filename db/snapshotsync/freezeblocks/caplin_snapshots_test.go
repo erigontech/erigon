@@ -121,7 +121,8 @@ func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeSparseCanonicalChain(t, db, math.MaxUint64)
 
-	require.NoError(t, dumpBeaconBlocksRange(ctx, db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New(), false, nil))
+	_, err := dumpBeaconBlocksRange(ctx, db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New(), false, nil)
+	require.NoError(t, err)
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, snaptype.CaplinMergeLimit)
 	f, _, ok := snaptype.ParseFileName(dirs.Snap, segName)
@@ -161,7 +162,7 @@ func TestDumpBeaconBlocksRangeFailsOnCanonicalRootWithoutBody(t *testing.T) {
 				}))
 			}
 
-			err := dumpBeaconBlocksRange(t.Context(), db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New(), false, nil)
+			_, err := dumpBeaconBlocksRange(t.Context(), db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New(), false, nil)
 			require.ErrorContains(t, err, "has no body", "slot %d", tc.slot)
 			files, globErr := filepath.Glob(filepath.Join(dirs.Snap, "*beaconblocks*"))
 			require.NoError(t, globErr)

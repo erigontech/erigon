@@ -60,6 +60,9 @@ func ReadPrivateMarker(snapDir string) (firstSlot uint64, present bool, err erro
 		return 0, false, fmt.Errorf("private Caplin marker %s is not a regular file", markerPath)
 	}
 	content, err := os.ReadFile(markerPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
 	if err != nil {
 		return 0, false, fmt.Errorf("private Caplin marker: %w", err)
 	}

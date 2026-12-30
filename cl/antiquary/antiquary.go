@@ -575,7 +575,10 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 		if err := snaptype.WritePrivateMarker(s.dirs.Snap, rangeFrom); err != nil {
 			return err
 		}
-		err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
+		installed, err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, rangeFrom, rangeTo, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
+		if installed {
+			unpublished = nil
+		}
 		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
@@ -589,7 +592,6 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (er
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
 		}
-		unpublished = nil
 		if err := s.reopenAndPruneBlocks(rangeTo); err != nil {
 			return err
 		}
@@ -644,13 +646,19 @@ func (s *Antiquary) mergeBlocks() error {
 	if !s.snapgen {
 		return nil
 	}
+	var firstSlot uint64
 	if !s.blocks {
-		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
+		slot, private, err := snaptype.ReadPrivateMarker(s.dirs.Snap)
+		if err != nil || !private {
 			return err
 		}
+		firstSlot = slot
 	}
 	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
 	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
+	for len(ranges) > 0 && ranges[0].To() <= firstSlot {
+		ranges = ranges[1:]
+	}
 	if len(ranges) == 0 {
 		return nil
 	}
@@ -661,6 +669,9 @@ func (s *Antiquary) mergeBlocks() error {
 		}
 		mask := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BeaconBlockSlot.Name)
 		if err := dir.RemoveFilesByMask(filepath.Join(s.sn.Dir(), mask)); err != nil {
+			return err
+		}
+		if err := dir.FsyncDir(s.sn.Dir()); err != nil {
 			return err
 		}
 	}
