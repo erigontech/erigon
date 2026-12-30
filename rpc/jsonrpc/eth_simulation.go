@@ -865,6 +865,11 @@ func (s *simulator) simulateBlock(
 	if err != nil {
 		return nil, nil, err
 	}
+	if bsc.BlockOverrides != nil {
+		if err := bsc.BlockOverrides.CheckNumber(); err != nil {
+			return nil, nil, err
+		}
+	}
 	// Create a custom block context and apply any custom block overrides
 	blockCtx := transactions.NewEVMBlockContextWithOverrides(ctx, s.engine, header, tx, s.newSimulatedCanonicalReader(ancestors), s.chainConfig,
 		bsc.BlockOverrides, blockHashOverrides)
