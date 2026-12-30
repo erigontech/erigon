@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -253,15 +252,6 @@ func (e *ExecModule) GetBodiesByRange(ctx context.Context, start, count uint64) 
 		}
 		bodies = append(bodies, body)
 	}
-	// Remove trailing nil values as per spec
-	// See point 4 in https://github.com/ethereum/execution-apis/blob/main/src/engine/shanghai.md#specification-4
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -355,14 +345,6 @@ func (e *ExecModule) GetPayloadBodiesByRange(ctx context.Context, start, count u
 			Withdrawals:     body.Withdrawals,
 			BlockAccessList: balBytes,
 		})
-	}
-	// Remove trailing nil values
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
 	}
 	return bodies, nil
 }

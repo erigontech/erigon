@@ -110,6 +110,41 @@ func TestEngineRejectsMissingRequiredObjects(t *testing.T) {
 	}
 }
 
+func TestForkchoiceUpdatedRejectsIncompleteForkchoiceState(t *testing.T) {
+	t.Parallel()
+
+	srv := NewEngineServer(log.New(), &chain.Config{}, nil, nil, false, false, false, true, nil, nil, 0, 0)
+	client := newEngineInProcClient(t, srv)
+
+	hash := common.Hash{1}.Hex()
+	call := func(t *testing.T, method string, state map[string]any) rpc.Error {
+		t.Helper()
+		err := client.CallContext(t.Context(), new(any), method, state, nil)
+		var rpcErr rpc.Error
+		require.ErrorAs(t, err, &rpcErr)
+		return rpcErr
+	}
+	for _, method := range []string{"engine_forkchoiceUpdatedV1", "engine_forkchoiceUpdatedV2", "engine_forkchoiceUpdatedV3", "engine_forkchoiceUpdatedV4"} {
+		t.Run(method, func(t *testing.T) {
+			for _, field := range []string{"headBlockHash", "safeBlockHash", "finalizedBlockHash"} {
+				state := map[string]any{"headBlockHash": hash, "safeBlockHash": hash, "finalizedBlockHash": hash}
+				state[field] = common.Hash{}
+				require.NotEqual(t, -32602, call(t, method, state).ErrorCode(), "zero %s", field)
+
+				delete(state, field)
+				rpcErr := call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "omitted %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+
+				state[field] = nil
+				rpcErr = call(t, method, state)
+				require.Equal(t, -32602, rpcErr.ErrorCode(), "null %s", field)
+				require.ErrorContains(t, rpcErr, "missing required field '"+field+"'")
+			}
+		})
+	}
+}
+
 func TestNewPayloadV5BoundsBALAllocations(t *testing.T) {
 	reads := make([]uint64, 100_000)
 	for i := range reads {
@@ -213,7 +248,9 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Parallel()
 
-			var decoded engine_types.ExecutionPayload
+			var decoded struct {
+				Withdrawals []*types.Withdrawal `json:"withdrawals"`
+			}
 			require.NoError(t, json.Unmarshal([]byte(`{"withdrawals":`+test.withdrawals+`}`), &decoded))
 			header := makeParentHeader(1001)
 			header.ParentHash = common.Hash{0x1}
@@ -244,6 +281,114 @@ func TestNewPayloadV2WithdrawalsValidation(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, engine_types.SyncingStatus, status.Status)
+		})
+	}
+}
+
+func TestNewPayloadRequiredFields(t *testing.T) {
+	t.Parallel()
+
+	withdrawals := types.Withdrawals{{Index: 0, Validator: 1, Address: common.Address{1}, Amount: 1}}
+	for _, tc := range []struct {
+		method      string
+		cfg         *chain.Config
+		withdrawals types.Withdrawals
+	}{
+		{"engine_newPayloadV1", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preShanghaiChainConfig(), nil},
+		{"engine_newPayloadV2", preCancunChainConfig(), types.Withdrawals{}},
+		{"engine_newPayloadV2", preCancunChainConfig(), withdrawals},
+		{"engine_newPayloadV3", prePragueChainConfig(), withdrawals},
+		{"engine_newPayloadV4", preAmsterdamChainConfig(), withdrawals},
+		{"engine_newPayloadV5", allForksChainConfig(), withdrawals},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			header := makeParentHeader(1)
+			var bal *types.BlockAccessListSidecar
+			args := []any{nil}
+			if tc.cfg.IsCancun(header.Time) {
+				header.BlobGasUsed = new(uint64)
+				header.ExcessBlobGas = new(uint64)
+				header.ParentBeaconBlockRoot = new(common.Hash)
+				args = append(args, []common.Hash{}, header.ParentBeaconBlockRoot)
+			}
+			if tc.cfg.IsPrague(header.Time) {
+				header.RequestsHash = types.FlatRequests{}.Hash()
+				args = append(args, []hexutil.Bytes{})
+			}
+			if tc.cfg.IsAmsterdam(header.Time) {
+				header.SlotNumber = new(uint64)
+				bal = types.NewBlockAccessListSidecar(types.BlockAccessList{})
+				header.BlockAccessListHash = new(empty.BlockAccessListHash)
+			}
+			block := types.NewBlock(header, nil, nil, nil, tc.withdrawals, bal)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			stub := &stubExecutionModule{
+				getHeaderFunc:   getHeaderReturning(block.Hash(), block.Header()),
+				isValidatedFunc: func(hash common.Hash) bool { return hash == block.Hash() },
+			}
+			downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, tc.cfg, ethconfig.Sync{}, nil)
+			srv := NewEngineServer(log.New(), tc.cfg, stub, downloader, false, false, false, true, nil, nil, 0, 0)
+			client := newEngineInProcClient(t, srv)
+			data, err := json.Marshal(payload)
+			require.NoError(t, err)
+			var fields map[string]any
+			require.NoError(t, json.Unmarshal(data, &fields))
+			args[0] = fields
+			var status engine_types.PayloadStatus
+			require.NoError(t, client.CallContext(t.Context(), &status, tc.method, args...))
+			require.Equal(t, engine_types.ValidStatus, status.Status)
+
+			checkFields := func(prefix string, object map[string]any) {
+				for key, value := range object {
+					if value == nil {
+						continue
+					}
+					name := prefix + key
+					requireInvalidParams := func(t *testing.T) {
+						var result engine_types.PayloadStatus
+						err := client.CallContext(t.Context(), &result, tc.method, args...)
+						var rpcErr rpc.Error
+						require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+						require.Equal(t, -32602, rpcErr.ErrorCode())
+						require.ErrorContains(t, err, name)
+					}
+					delete(object, key)
+					t.Run(name+"/missing", requireInvalidParams)
+					object[key] = nil
+					t.Run(name+"/null", requireInvalidParams)
+					wrongCase := strings.ToLower(key)
+					if wrongCase == key {
+						wrongCase = strings.ToUpper(key[:1]) + key[1:]
+					}
+					object[wrongCase] = value
+					t.Run(name+"/nullWithWrongCase", requireInvalidParams)
+					delete(object, key)
+					t.Run(name+"/wrongCase", requireInvalidParams)
+					delete(object, wrongCase)
+					object[key] = value
+				}
+			}
+			checkFields("", fields)
+			if len(tc.withdrawals) > 0 {
+				checkFields("withdrawals[0].", fields["withdrawals"].([]any)[0].(map[string]any))
+			}
+
+			duplicates := map[string][]byte{"blockHash": append(data[:len(data)-1:len(data)-1], `,"blockHash":"`+block.Hash().Hex()+`"}`...)}
+			if len(tc.withdrawals) > 0 {
+				duplicates["withdrawals[0].amount"] = bytes.Replace(data, []byte(`"amount":"0x1"`), []byte(`"amount":"0x1","amount":"0x1"`), 1)
+			}
+			for name, input := range duplicates {
+				t.Run(name+"/duplicate", func(t *testing.T) {
+					var result engine_types.PayloadStatus
+					err := client.CallContext(t.Context(), &result, tc.method, append([]any{json.RawMessage(input)}, args[1:]...)...)
+					var rpcErr rpc.Error
+					require.ErrorAs(t, err, &rpcErr, "payload status %s", result.Status)
+					require.Equal(t, -32602, rpcErr.ErrorCode())
+					require.ErrorContains(t, err, "duplicate")
+				})
+			}
 		})
 	}
 }
@@ -968,6 +1113,98 @@ func TestGetBlobsV4WithTxPool(t *testing.T) {
 	}
 }
 
+// engine_getBlobsV2, V3 and V4 return null while syncing or when the blob pool is disabled.
+func TestGetBlobsReturnNullWhileSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	// The download waits in the current header lookup until cleanup, so the
+	// downloader stays in the Syncing state during the test.
+	release := make(chan struct{})
+	stub := &stubExecutionModule{currentHeaderFunc: func(context.Context) (*types.Header, error) {
+		<-release
+		return &types.Header{}, nil
+	}}
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), stub, nil, nil, allForksChainConfig(), ethconfig.Sync{}, nil)
+	srv := &EngineServer{logger: log.New(), blockDownloader: downloader}
+
+	requireNull := func(t *testing.T, hashes []common.Hash) {
+		t.Helper()
+		v2, err := srv.GetBlobsV2(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v2)
+		v3, err := srv.GetBlobsV3(t.Context(), hashes)
+		require.NoError(t, err)
+		require.Nil(t, v3)
+		v4, err := srv.GetBlobsV4(t.Context(), hashes, make(hexutil.Bytes, 16))
+		require.NoError(t, err)
+		require.Nil(t, v4)
+	}
+
+	// Not syncing, with the blob pool disabled.
+	requireNull(t, []common.Hash{hash})
+
+	// The chain tip is far from the current head, so after the release the
+	// gap check ends the download and the downloader returns to Idle.
+	chainTip := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(10)}, nil)
+	require.True(t, downloader.StartDownloading(common.Hash{0x1}, chainTip, engine_block_downloader.NewPayloadTrigger))
+	t.Cleanup(func() {
+		close(release)
+		require.Eventually(t, func() bool { return downloader.Status() == engine_block_downloader.Idle }, 10*time.Second, time.Millisecond)
+	})
+	require.Equal(t, engine_block_downloader.Syncing, downloader.Status())
+	for _, blobGetter := range []txpool.BlobGetter{blobGetterMap{hash: bundle}, nil} {
+		srv.blobGetter = blobGetter
+		for _, hashes := range [][]common.Hash{{hash}, {}} {
+			requireNull(t, hashes)
+		}
+	}
+}
+
+// A forkchoice update answered SYNCING, quickly or by the execution module, while the block
+// downloader is idle, makes engine_getBlobsV2 return null until an update is answered VALID.
+func TestGetBlobsV2NullAfterForkchoiceSyncing(t *testing.T) {
+	hash, bundle, _ := getBlobsV4Fixture(t, 1)
+	head := makeParentHeader(1000)
+	headHash := head.Hash()
+	ready := false
+	fcuStatus := execmodule.ExecutionStatusSuccess
+	module := &stubExecutionModule{
+		getHeaderFunc:    getHeaderReturning(headHash, head),
+		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) { return common.NewUint64(1), nil },
+		readyFunc:        func(context.Context) (bool, error) { return ready, nil },
+		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+			return execmodule.ForkChoiceResult{Status: fcuStatus, LatestValidHash: headHash}, nil
+		},
+	}
+	cfg := allForksChainConfig()
+	downloader := engine_block_downloader.NewEngineBlockDownloader(t.Context(), log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, false, true, nil, blobGetterMap{hash: bundle}, 0, 0)
+
+	forkchoiceUpdated := func(t *testing.T, want engine_types.EngineStatus, blobs int) {
+		t.Helper()
+		resp, err := srv.ForkchoiceUpdatedV1(t.Context(), &engine_types.ForkChoiceState{HeadHash: headHash}, nil)
+		require.NoError(t, err)
+		require.Equal(t, want, resp.PayloadStatus.Status)
+		require.NotEqual(t, engine_block_downloader.Syncing, downloader.Status())
+		got, err := srv.GetBlobsV2(t.Context(), []common.Hash{hash})
+		require.NoError(t, err)
+		if blobs == 0 {
+			require.Nil(t, got)
+		} else {
+			require.Len(t, got, blobs)
+		}
+	}
+
+	// Quick SYNCING answer: the execution module is not ready.
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
+	ready = true
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
+	// SYNCING answer of the execution module.
+	fcuStatus = execmodule.ExecutionStatusTooFarAway
+	forkchoiceUpdated(t, engine_types.SyncingStatus, 0)
+	fcuStatus = execmodule.ExecutionStatusSuccess
+	forkchoiceUpdated(t, engine_types.ValidStatus, 1)
+}
+
 type blobGetterFunc func([]common.Hash) []txpool.PoolBlobBundle
 
 func (f blobGetterFunc) GetBlobs(hashes []common.Hash) []txpool.PoolBlobBundle {
@@ -1148,8 +1385,8 @@ func TestGetBlobsV4RequestLimit(t *testing.T) {
 func TestGetBlobsV4PoolDisabled(t *testing.T) {
 	client := newGetBlobsV4Client(t, nil)
 	var result json.RawMessage
-	err := client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16))
-	require.EqualError(t, err, txpool.ErrPoolDisabled.Error())
+	require.NoError(t, client.CallContext(t.Context(), &result, "engine_getBlobsV4", []common.Hash{{1}}, make(hexutil.Bytes, 16)))
+	require.JSONEq(t, "null", string(result))
 }
 
 func TestGetBlobsV4Unavailable(t *testing.T) {
