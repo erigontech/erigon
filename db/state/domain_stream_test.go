@@ -344,12 +344,19 @@ func TestDomainBTreeCursorError(t *testing.T) {
 	assert.ErrorContains(t, err, "pair 1/3 key not found")
 
 	dt.dataReaders[2] = dt.dataReader(dt.files[1].src.decompressor)
-	it, err = dt.DebugRangeLatest(tx, nil, nil, kv.Unlim)
-	require.NoError(t, err)
-	require.True(t, it.HasNext())
-	_, _, err = it.Next()
-	it.Close()
-	assert.ErrorContains(t, err, "pair 2/3 key not found")
+	for _, limit := range []int{kv.Unlim, 1} {
+		it, err = dt.DebugRangeLatest(tx, nil, nil, limit)
+		require.NoError(t, err)
+		require.True(t, it.HasNext())
+		_, _, err = it.Next()
+		require.ErrorContains(t, err, "pair 2/3 key not found")
+		assert.True(t, it.HasNext())
+		k, v, retryErr := it.Next()
+		it.Close()
+		assert.ErrorIs(t, retryErr, err)
+		assert.Nil(t, k)
+		assert.Nil(t, v)
+	}
 
 	dt.dataReaders[2] = full
 	it, err = dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
