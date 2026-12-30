@@ -95,7 +95,6 @@ func NewCaplinSnapshots(cfg ethconfig.BlocksFreezing, beaconCfg *clparams.Beacon
 
 func (s *CaplinSnapshots) SetPruned() {
 	s.pruned = true
-	s.RequireIndexedCover()
 }
 
 func (s *CaplinSnapshots) Close() {
@@ -366,7 +365,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		return false, fmt.Errorf("compress: %w", err)
 	}
 	if private {
-		if err := snapshotsync.CheckPrivateBeaconInstall(snapDir, marker); err != nil {
+		if err := snapshotsync.CheckPrivateBeaconInstall(snapDir, f); err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := dropDownloads(fromSlot, toSlot); err != nil {
@@ -382,7 +381,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := os.Rename(output, f.Path); err != nil {
-			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output), marker.FinishPending(snapDir, false))
+			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
 		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
@@ -396,7 +395,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 			return true, errors.Join(err, removeErr)
 		}
-		return false, errors.Join(err, removeErr, marker.FinishPending(snapDir, false))
+		return false, errors.Join(err, removeErr)
 	}
 	return true, nil
 }

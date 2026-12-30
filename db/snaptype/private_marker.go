@@ -28,6 +28,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 
 	"github.com/erigontech/erigon/common/dir"
 )
@@ -54,6 +56,7 @@ type PrivateBeaconFiles struct {
 	FirstSlot   uint64
 	Segments    []FileInfo
 	Pending     *FileInfo
+	Unverified  *FileInfo
 	Legacy      bool
 	pendingHash string
 }
@@ -66,31 +69,64 @@ func ReadPrivateMarker(snapDir string) (firstSlot uint64, present bool, err erro
 	return files.FirstSlot, true, nil
 }
 
+type PrivateBeaconCache struct {
+	mu   sync.Mutex
+	info os.FileInfo
+	hash string
+}
+
 func ReadPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
+	var cache PrivateBeaconCache
+	return cache.Read(snapDir)
+}
+
+func (c *PrivateBeaconCache) Read(snapDir string) (*PrivateBeaconFiles, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	files, err := readPrivateBeaconFiles(snapDir)
 	if err != nil || files == nil || files.Pending == nil {
+		c.info = nil
 		return files, err
 	}
-	sum, err := beaconSegmentHash(files.Pending.Path)
-	if errors.Is(err, fs.ErrNotExist) {
-		files.Pending = nil
-		return files, nil
-	}
-	if err != nil {
+	info, err := os.Lstat(files.Pending.Path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	if sum != files.pendingHash {
-		return nil, fmt.Errorf("private beacon segment %s does not match the staged file", files.Pending.Name())
+	if info != nil && info.Mode().IsRegular() {
+		if c.info != nil && c.hash == files.pendingHash && sameBeaconSegment(info, c.info) {
+			return files, nil
+		}
+		sum, err := beaconSegmentHash(files.Pending.Path, info)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		if sum == files.pendingHash {
+			c.info, c.hash = info, sum
+			return files, nil
+		}
 	}
+	c.info = nil
+	files.Unverified, files.Pending = files.Pending, nil
 	return files, nil
 }
 
-func beaconSegmentHash(name string) (string, error) {
-	f, err := os.Open(name)
+func sameBeaconSegment(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func beaconSegmentHash(name string, expected os.FileInfo) (string, error) {
+	f, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || expected != nil && !sameBeaconSegment(info, expected) {
+		return "", fmt.Errorf("invalid private beacon segment %s", name)
+	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err
@@ -169,24 +205,8 @@ func readPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
 	return files, nil
 }
 
-func WritePrivateMarker(snapDir string, firstSlot uint64) error {
-	files, err := ReadPrivateBeaconFiles(snapDir)
-	if err != nil {
-		return err
-	}
-	switch {
-	case files == nil:
-		files = &PrivateBeaconFiles{FirstSlot: firstSlot, Legacy: true}
-	case firstSlot >= files.FirstSlot:
-		return dir.FsyncDir(snapDir)
-	default:
-		files.FirstSlot, files.Legacy = firstSlot, true
-	}
-	return files.write(snapDir)
-}
-
 func PreparePrivateSegment(snapDir string, segment FileInfo) (*PrivateBeaconFiles, error) {
-	files, err := ReadPrivateBeaconFiles(snapDir)
+	files, err := readPrivateBeaconFiles(snapDir)
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +224,7 @@ func PreparePrivateSegment(snapDir string, segment FileInfo) (*PrivateBeaconFile
 }
 
 func (files *PrivateBeaconFiles) WritePending(snapDir string) error {
-	sum, err := beaconSegmentHash(files.Pending.Path + ".tmp")
+	sum, err := beaconSegmentHash(files.Pending.Path+".tmp", nil)
 	if err != nil {
 		return err
 	}
@@ -212,10 +232,8 @@ func (files *PrivateBeaconFiles) WritePending(snapDir string) error {
 	return files.write(snapDir)
 }
 
-func (files *PrivateBeaconFiles) FinishPending(snapDir string, installed bool) error {
-	if installed {
-		files.Segments = append(files.Segments, *files.Pending)
-	}
+func (files *PrivateBeaconFiles) FinishPending(snapDir string) error {
+	files.Segments = append(files.Segments, *files.Pending)
 	files.Pending = nil
 	return files.write(snapDir)
 }

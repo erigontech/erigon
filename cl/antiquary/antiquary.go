@@ -556,12 +556,16 @@ func (s *Antiquary) antiquate() error {
 }
 
 func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (err error) {
-	markedBefore, err := snaptype.HasPrivateMarker(s.dirs.Snap)
+	files, err := s.sn.ReadPrivateBeaconFiles()
 	if err != nil {
 		return err
 	}
+	if files != nil && files.Unverified != nil {
+		from = files.Unverified.From
+		searchFirstRange = false
+	}
 	var unpublished []string
-	if !markedBefore {
+	if files == nil {
 		if unpublished, err = beaconBlockSegments(s.dirs); err != nil {
 			return err
 		}
@@ -625,9 +629,14 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.
 	defer view.Close()
 	var recovery *snaptype.PrivateBeaconFiles
 	if !s.blocks && installed == nil && to > 0 {
-		files, err := snaptype.ReadPrivateBeaconFiles(s.dirs.Snap)
+		files, err := s.sn.ReadPrivateBeaconFiles()
 		if err != nil {
 			return err
+		}
+		if files != nil && files.Unverified != nil && files.Unverified.From < to {
+			if _, active := view.BeaconBlocksSegment(files.Unverified.From); active {
+				return fmt.Errorf("pending private beacon segment %s changed before pruning", files.Unverified.Name())
+			}
 		}
 		if files != nil && files.Pending != nil && files.Pending.To <= to+1 {
 			recovery, installed = files, files.Pending
@@ -639,7 +648,7 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.
 			return fmt.Errorf("private beacon segment %s and its index are not active", installed.Name())
 		}
 		if recovery != nil {
-			if err := recovery.FinishPending(s.dirs.Snap, true); err != nil {
+			if err := recovery.FinishPending(s.dirs.Snap); err != nil {
 				return err
 			}
 		}

@@ -869,7 +869,7 @@ func TestLoopWarnsOnUnsupportedSnapgen(t *testing.T) {
 				logger:  log.New(),
 				snapgen: snapgen,
 			}
-			require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
+			require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
 			var warnings []*log.Record
 			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 				if r.Lvl == log.LvlWarn {
@@ -1113,12 +1113,27 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
 }
 
+func TestCheckPrivateMarkerInterruptedFirstDump(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	blocks := snaptype.BeaconBlocks
+	for _, from := range []uint64{20_000, 40_000} {
+		writeStateFixture(t, dirs.Snap, blocks.Name(), from, from+10_000, log.New())
+	}
+	_, err := snaptype.PreparePrivateSegment(dirs.Snap, blocks.FileInfo(dirs.Snap, 30_000, 40_000))
+	require.NoError(t, err)
+	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+	err = CheckPrivateMarker(dirs, archive)
+	require.ErrorContains(t, err, "no private segment")
+	require.NotContains(t, err.Error(), "resync")
+	require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+}
+
 func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
 	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
 	for _, withSegment := range []bool{false, true} {
 		t.Run(fmt.Sprint(withSegment), func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
-			require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
 			if withSegment {
 				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 				err := CheckPrivateMarker(dirs, archive)

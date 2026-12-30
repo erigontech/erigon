@@ -195,7 +195,7 @@ func TestRetireRejectsCompetingPrivateBeaconVersion(t *testing.T) {
 	closeDB()
 	blocks := snaptype.BeaconBlocks
 	const limit = snaptype.CaplinMergeLimit
-	require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
 	files := writeCaplinSegment(t, dirs, blocks, 0, limit)
 	newer := blocks.FileName(blocks.Versions().Current.BumpMinor(), 0, limit)
 	data, err := os.ReadFile(files[0])

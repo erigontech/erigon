@@ -111,7 +111,7 @@ func newPrivateMarkerStack(t *testing.T) *node.Node {
 	require.NoError(t, os.MkdirAll(dirs.Snap, 0o700))
 	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
 	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
-	require.NoError(t, snaptype.WritePrivateMarker(dirs.Snap, 0))
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "v1.1-000000-000100-beaconblocks.seg"), nil, 0o600))
 	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
 	require.NoError(t, err)

@@ -1174,6 +1174,28 @@ func TestRemoveOverlaps(t *testing.T) {
 	require.Len(list, 20)
 }
 
+func TestRemoveOverlapsLogsViewChange(t *testing.T) {
+	dir := t.TempDir()
+	logger := log.New()
+	var warnings bytes.Buffer
+	logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.StreamHandler(&warnings, log.LogfmtFormat())))
+	typ := snaptype2.Headers
+	createTestSegmentFile(t, 0, 1_000, typ.Enum(), dir, version.V1_1, logger)
+	createTestSegmentFile(t, 0, 2_000, typ.Enum(), dir, version.V1_1, logger)
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{typ}, typ, true, logger)
+	defer s.Close()
+	require.NoError(t, s.OpenFolder())
+	sub := typ.FileName(version.V1_1, 0, 1_000)
+	require.NoError(t, s.RemoveOverlaps(func(names []string) error {
+		require.Contains(t, names, sub)
+		return s.OpenFolder()
+	}))
+	require.FileExists(t, filepath.Join(dir, sub))
+	require.Contains(t, warnings.String(), "Skipping overlap cleanup")
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.NoFileExists(t, filepath.Join(dir, sub))
+}
+
 func TestRemoveOverlaps_CrossingTypeString(t *testing.T) {
 	logger := log.New()
 	dir, require := t.TempDir(), require.New(t)

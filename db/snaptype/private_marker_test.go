@@ -26,20 +26,53 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
+func TestPrivateMarkerRejectsUninstalledSegment(t *testing.T) {
+	for _, state := range []string{"missing", "stale", "directory"} {
+		t.Run(state, func(t *testing.T) {
+			snapDir := t.TempDir()
+			f, _, ok := snaptype.ParseFileName(snapDir, "v1.1-000030-000040-beaconblocks.seg")
+			require.True(t, ok)
+			files, err := snaptype.PreparePrivateSegment(snapDir, f)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(f.Path+".tmp", []byte("staged"), 0o600))
+			require.NoError(t, files.WritePending(snapDir))
+			switch state {
+			case "stale":
+				require.NoError(t, os.WriteFile(f.Path, []byte("stale"), 0o600))
+			case "directory":
+				require.NoError(t, os.Mkdir(f.Path, 0o700))
+			}
+			files, err = snaptype.ReadPrivateBeaconFiles(snapDir)
+			require.NoError(t, err)
+			require.Nil(t, files.Pending)
+			next, _, ok := snaptype.ParseFileName(snapDir, "v1.1-000040-000050-beaconblocks.seg")
+			require.True(t, ok)
+			_, err = snaptype.PreparePrivateSegment(snapDir, next)
+			require.ErrorContains(t, err, "still pending")
+			_, err = snaptype.PreparePrivateSegment(snapDir, f)
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestPrivateMarkerRoundTrip(t *testing.T) {
 	snapDir := t.TempDir()
 	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
 
-	for _, tc := range []struct{ write, stored uint64 }{{30_000, 30_000}, {40_000, 30_000}, {20_000, 20_000}} {
-		require.NoError(t, snaptype.WritePrivateMarker(snapDir, tc.write))
-		firstSlot, present, err := snaptype.ReadPrivateMarker(snapDir)
-		require.NoError(t, err)
-		require.True(t, present)
-		require.Equal(t, tc.stored, firstSlot, "after writing %d", tc.write)
-	}
+	f, _, ok := snaptype.ParseFileName(snapDir, "v1.1-000020-000030-beaconblocks.seg")
+	require.True(t, ok)
+	files, err := snaptype.PreparePrivateSegment(snapDir, f)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(f.Path+".tmp", []byte("staged"), 0o600))
+	require.NoError(t, files.WritePending(snapDir))
+	require.NoError(t, os.Rename(f.Path+".tmp", f.Path))
+	files, err = snaptype.ReadPrivateBeaconFiles(snapDir)
+	require.NoError(t, err)
+	require.Equal(t, &f, files.Pending)
+	require.NoError(t, files.FinishPending(snapDir))
 	content, err := os.ReadFile(marker)
 	require.NoError(t, err)
-	require.Equal(t, "private\n20000\n", string(content))
+	require.Equal(t, "private\n"+f.Name()+"\n", string(content))
 	require.NoFileExists(t, marker+".tmp")
 
 	isPrivate, err := snaptype.PrivateNames(snapDir)
@@ -47,17 +80,22 @@ func TestPrivateMarkerRoundTrip(t *testing.T) {
 	require.True(t, isPrivate("v1.1-000020-000030-beaconblocks.seg"))
 }
 
-func TestWritePrivateMarkerLeavesLinkedFileIntact(t *testing.T) {
+func TestPrivateMarkerLeavesLinkedFileIntact(t *testing.T) {
 	snapDir := t.TempDir()
 	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+	f, _, ok := snaptype.ParseFileName(snapDir, "v1.1-000030-000040-beaconblocks.seg")
+	require.True(t, ok)
+	files, err := snaptype.PreparePrivateSegment(snapDir, f)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(f.Path+".tmp", []byte("staged"), 0o600))
 	target := filepath.Join(snapDir, "unrelated")
 	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
-	if err := os.Symlink(target, marker+".tmp"); err != nil {
-		t.Logf("using a hard link because symlink creation failed: %v", err)
+	if linkErr := os.Symlink(target, marker+".tmp"); linkErr != nil {
+		t.Logf("using a hard link because symlink creation failed: %v", linkErr)
 		require.NoError(t, os.Link(target, marker+".tmp"))
 	}
 
-	require.NoError(t, snaptype.WritePrivateMarker(snapDir, 30_000))
+	require.NoError(t, files.WritePending(snapDir))
 	require.NoFileExists(t, marker+".tmp")
 	content, err := os.ReadFile(target)
 	require.NoError(t, err)
@@ -145,7 +183,8 @@ func TestPrivateMarkerThatCannotBeReadIsAnError(t *testing.T) {
 			isPrivate, err := snaptype.PrivateNames(snapDir)
 			require.ErrorContains(t, err, marker)
 			require.Nil(t, isPrivate)
-			require.ErrorContains(t, snaptype.WritePrivateMarker(snapDir, 1), marker)
+			_, err = snaptype.PreparePrivateSegment(snapDir, snaptype.FileInfo{})
+			require.ErrorContains(t, err, marker)
 		})
 	}
 }

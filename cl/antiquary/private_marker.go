@@ -30,13 +30,16 @@ import (
 )
 
 func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
-	private, err := snaptype.HasPrivateMarker(dirs.Snap)
-	if err != nil || !private || !config.Retention.Blocks {
+	if !config.Retention.Blocks {
+		_, err := snaptype.HasPrivateMarker(dirs.Snap)
 		return err
 	}
-	kept, err := removeUnusedPrivateMarker(dirs, nil)
-	if err != nil || !kept {
+	files, err := removeUnusedPrivateMarker(dirs, nil)
+	if err != nil || files == nil {
 		return err
+	}
+	if !files.Legacy && len(files.Segments) == 0 && files.Pending == nil && files.Unverified == nil {
+		return fmt.Errorf("private Caplin marker %s records no private segment. Before enabling archive mode, verify that all beacon block segments are published. Remove only the marker if they are", filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 	}
 	return fmt.Errorf("private Caplin marker %s prevents keeping all beacon blocks (--caplin.prune.mode=archive or --caplin.prune.distance=keep-all). It also rejects --caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive and --caplin.blobs-archive-from-slot. To switch modes, %s",
 		filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), privateResyncSteps(dirs))
@@ -62,24 +65,24 @@ func beaconBlockSegments(dirs datadir.Dirs) ([]string, error) {
 	return names, nil
 }
 
-func removeUnusedPrivateMarker(dirs datadir.Dirs, unpublished []string) (kept bool, err error) {
-	firstSlot, private, err := snaptype.ReadPrivateMarker(dirs.Snap)
-	if err != nil || !private {
-		return false, err
+func removeUnusedPrivateMarker(dirs datadir.Dirs, unpublished []string) (*snaptype.PrivateBeaconFiles, error) {
+	files, err := snaptype.ReadPrivateBeaconFiles(dirs.Snap)
+	if err != nil || files == nil || files.Pending != nil || files.Unverified != nil {
+		return files, err
 	}
 	segments, err := beaconBlockSegments(dirs)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	past := slices.ContainsFunc(segments, func(name string) bool {
 		info, _, ok := snaptype.ParseFileName(dirs.Snap, name)
-		return !ok || info.To > firstSlot
+		return !ok || info.To > files.FirstSlot
 	})
 	if past && !slices.Equal(segments, unpublished) {
-		return true, nil
+		return files, nil
 	}
 	if err := dir.RemoveFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)); err != nil {
-		return false, err
+		return nil, err
 	}
-	return false, dir.FsyncDir(dirs.Snap)
+	return nil, dir.FsyncDir(dirs.Snap)
 }
