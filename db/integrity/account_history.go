@@ -19,6 +19,7 @@ package integrity
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -97,7 +98,7 @@ func firstStorageAsOf(tx kv.TemporalTx, addr []byte, txNum uint64) ([]byte, erro
 // the latest state, and after every code hash change in the accounts history.
 func CheckCodeHash(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failFast bool, fromStep uint64, logger log.Logger) error {
 	var probs problems
-	if err := walkAccountHistory(ctx, sc, db, fromStep, logger, CodeHash, func(tx kv.TemporalTx, addr []byte, txNum uint64, before, after []byte) error {
+	historyErr := walkAccountHistory(ctx, sc, db, fromStep, logger, CodeHash, func(tx kv.TemporalTx, addr []byte, txNum uint64, before, after []byte) error {
 		codeHash := accounts.DeserialiseV3CodeHash(after)
 		if bytes.Equal(accounts.DeserialiseV3CodeHash(before), codeHash) {
 			return nil
@@ -107,8 +108,9 @@ func CheckCodeHash(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failF
 			return err
 		}
 		return reportCodeMismatch(&probs, failFast, addr, codeHash, code, fmt.Sprintf("after txNum %d", txNum))
-	}); err != nil {
-		return err
+	})
+	if historyErr != nil && !errors.Is(historyErr, ErrSkipped) {
+		return historyErr
 	}
 	if err := walkLatest(ctx, sc, db, kv.CodeDomain, logger, CodeHash, func(tx kv.TemporalTx, addr, code []byte) error {
 		acc, _, err := tx.GetLatest(kv.AccountsDomain, addr, kv.GetLatestOptions{})
@@ -119,7 +121,10 @@ func CheckCodeHash(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failF
 	}); err != nil {
 		return err
 	}
-	return probs.verdict(string(CodeHash))
+	if err := probs.verdict(string(CodeHash)); err != nil {
+		return err
+	}
+	return historyErr
 }
 
 // walkLatest calls visit for the first key of each sampled account in the domain's latest
