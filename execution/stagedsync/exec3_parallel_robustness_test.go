@@ -1037,6 +1037,85 @@ func TestSendResultOnClosedChannelPanics(t *testing.T) {
 	})
 }
 
+// TestFinishApplyLoopPrecedence pins the order of the apply loop's exit-branch decisions on the
+// real finishApplyLoop: a block-validity failure outranks an operational abort, which outranks an
+// external cancel, which outranks a missing-result report. If the missing-block guard moved above
+// the fail check, a wrong trie root would become a retryable error and the bad block would be lost.
+func TestFinishApplyLoopPrecedence(t *testing.T) {
+	wrongRoot := failCandidate{err: fmt.Errorf("%w, block=19", ErrWrongTrieRoot), block: 19, blockHash: common.Hash{19}, set: true}
+	execVerdict := failCandidate{err: fmt.Errorf("%w: bad receipt", rules.ErrInvalidBlock), block: 19, blockHash: common.Hash{19}, exec: true, set: true}
+	opErr := errors.New("worker crashed")
+	infraErr := errors.New("commitment db read failed")
+	shutdown := errors.New("shutdown")
+	appliedThrough19 := blockNumberSet(19)
+	complete := blockNumberSet(19, 20)
+
+	tests := []struct {
+		name           string
+		fail           failCandidate
+		cause          error // the context is not cancelled if nil
+		applied        map[uint64]struct{}
+		wantErr        error
+		wantVerdict    bool
+		wantIncomplete bool
+		wantExhausted  *ErrLoopExhausted
+		maxBlockNum    uint64 // 20 if zero
+	}{
+		{name: "wrong root before missing result", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: appliedThrough19, wantVerdict: true},
+		{name: "wrong root without missing result", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: complete, wantVerdict: true},
+		{name: "wrong root after the executor reached the last block", fail: wrongRoot, cause: &stopCause{block: 20, kind: stopReachedMax}, applied: appliedThrough19, wantVerdict: true},
+		{name: "operational stop before commit wrong root", fail: wrongRoot, cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantErr: opErr},
+		{name: "exec verdict before operational stop", fail: execVerdict, cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantVerdict: true},
+		{name: "commit infrastructure failure before missing result", fail: failCandidate{err: infraErr, block: 19, set: true}, cause: &stopCause{block: 19, kind: stopBadBlock}, applied: appliedThrough19, wantErr: infraErr},
+		{name: "operational stop before missing result", cause: &stopCause{block: 19, kind: stopOperational, err: opErr}, applied: appliedThrough19, wantErr: opErr},
+		{name: "external cancel before missing result", cause: shutdown, applied: appliedThrough19, wantErr: shutdown},
+		{name: "missing result without failure", cause: &stopCause{block: 20, kind: stopReachedMax}, applied: appliedThrough19, wantIncomplete: true},
+		{name: "clean batch end", cause: &stopCause{block: 20, kind: stopReachedMax}, applied: complete},
+		{name: "partial batch end", cause: &stopCause{block: 20, kind: stopMoreWork}, applied: complete, wantExhausted: &ErrLoopExhausted{From: 19, To: 20, Reason: "block batch is full"}, maxBlockNum: 30},
+		{name: "complete range without a stop", applied: complete},
+		{name: "partial range without a stop", applied: complete, wantExhausted: &ErrLoopExhausted{From: 19, To: 20, Reason: "block batch is full"}, maxBlockNum: 30},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pe := &parallelExecutor{}
+			pe.maxBlockNum = tt.maxBlockNum
+			if pe.maxBlockNum == 0 {
+				pe.maxBlockNum = 20
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			if tt.cause != nil {
+				cancel(tt.cause)
+			}
+			lastBlock := uint64(19)
+			if _, ok := tt.applied[20]; ok {
+				lastBlock = 20
+			}
+
+			err := pe.finishApplyLoop(ctx, tt.fail, blockNumberSet(19, 20), tt.applied, 19, lastBlock)
+
+			switch {
+			case tt.wantErr != nil:
+				require.ErrorIs(t, err, tt.wantErr)
+			case tt.wantIncomplete:
+				require.ErrorContains(t, err, "without a blockResult")
+				require.NotErrorIs(t, err, rules.ErrInvalidBlock)
+			default:
+				require.NoError(t, err)
+			}
+			if tt.wantVerdict {
+				require.NotNil(t, pe.verdict)
+				require.Equal(t, uint64(19), pe.verdict.blockNum)
+				require.Equal(t, tt.fail.blockHash, pe.verdict.blockHash)
+				require.ErrorIs(t, pe.verdict.err, tt.fail.err)
+			} else {
+				require.Nil(t, pe.verdict)
+			}
+			require.Equal(t, tt.wantExhausted, pe.exhausted)
+		})
+	}
+}
+
 func TestApplyLoopPartialBatchReturnsErrLoopExhausted(t *testing.T) {
 	// Simulate the apply loop's exit-branch decision sequence.
 	// (We cannot run the full apply loop in a unit test — requires the

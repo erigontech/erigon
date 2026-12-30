@@ -593,67 +593,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						pe.txExecutor.lastCommittedBlockNum.Store(lastBlockResult.BlockNum)
 						pe.txExecutor.lastCommittedTxNum.Store(lastBlockResult.lastTxNum)
 					}
-					// Stopping after a failure can leave later blocks without a final
-					// result. Report the earliest recorded failure before checking for
-					// missing results. For a trie root mismatch, keep the block's hash
-					// so the stage can identify the rejected block if it schedules an unwind.
-					opStop, _ := stopCauseOf(executorContext)
-					if fail.set {
-						// A generic commit wrong-root can be a symptom of a concurrent
-						// operational abort (incomplete state manufactures a wrong root):
-						// surface the operational error instead so a valid block is not
-						// marked bad. An authoritative exec verdict is returned regardless.
-						if deferVerdictToOperational(fail.exec, opStop) {
-							return opStop.err
-						}
-						// A definitive invalid-block verdict travels as typed data; a
-						// commit-side infrastructure error (not an ErrInvalidBlock) is
-						// operational and surfaces as the error return, no bad block.
-						if errors.Is(fail.err, rules.ErrInvalidBlock) {
-							pe.verdict = &blockVerdict{blockNum: fail.block, blockHash: fail.blockHash, err: fail.err}
-							return nil
-						}
-						return fail.err
-					}
-					// An operational abort is an infrastructure failure, not a block
-					// verdict: return it raw (retryable, no unwind) before the missing-block
-					// guard, since it legitimately leaves later blocks unexecuted.
-					if opStop != nil && opStop.kind == stopOperational {
-						return opStop.err
-					}
-					// External cancellation can interrupt a block, so return its cause
-					// before checking completeness. A normal batch stop still requires
-					// a final result for every block that produced transaction results.
-					if _, isStop := stopCauseOf(executorContext); !isStop && executorContext.Err() != nil {
-						return context.Cause(executorContext)
-					}
-					if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
-						// Blocks produced tx-results but the loop exited before their final
-						// result: an incomplete run, not a block verdict. Return it raw
-						// (retryable, no unwind, not ErrInvalidBlock) so forkchoice re-executes;
-						// a genuinely invalid block surfaces its real verdict on the re-run.
-						return fmt.Errorf("apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
-							lastBlockResult.BlockNum, pe.maxBlockNum, len(missing), missing)
-					}
-					// The stop kind rides in the shared context's cause: stopReachedMax
-					// is a clean batch end (nil), stopMoreWork a partial batch to resume
-					// (ErrLoopExhausted). stopBadBlock is handled by the fail branch above.
-					if sc, ok := stopCauseOf(executorContext); ok {
-						switch sc.kind {
-						case stopReachedMax:
-							return nil
-						case stopMoreWork:
-							pe.exhausted = &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult.BlockNum, Reason: "block batch is full"}
-							return nil
-						}
-					}
-					// Without a stop cause, the range is complete if the loop applied
-					// the last block or the range was already applied before it started.
-					if applyLoopCloseIsClean(lastBlockResult.BlockNum, pe.maxBlockNum, len(txResultBlocks)) {
-						return nil
-					}
-					pe.exhausted = &ErrLoopExhausted{From: startBlockNum, To: lastBlockResult.BlockNum, Reason: "block batch is full"}
-					return nil
+					return pe.finishApplyLoop(executorContext, fail, txResultBlocks, appliedBlocks, startBlockNum, lastBlockResult.BlockNum)
 				}
 				switch applyResult := applyResult.(type) {
 				case *txResult:
@@ -1492,6 +1432,68 @@ func applyLoopMissingBlocks(txResultBlocks, appliedBlocks map[uint64]struct{}) [
 		}
 	}
 	return missing
+}
+
+// finishApplyLoop renders the apply loop's exit outcome once applyResults closed and the
+// calculator drain finished. The order of the checks fixes precedence: a recorded block-validity
+// failure outranks an operational abort, which outranks an external cancel, which outranks a
+// missing-result (incomplete-run) report. Moving the missing-block guard above the fail check
+// would turn a wrong trie root into a retryable error and lose the rejected block's hash.
+func (pe *parallelExecutor) finishApplyLoop(executorContext context.Context, fail failCandidate, txResultBlocks, appliedBlocks map[uint64]struct{}, startBlockNum, lastBlockNum uint64) error {
+	opStop, _ := stopCauseOf(executorContext)
+	if fail.set {
+		// A generic commit wrong-root can be a symptom of a concurrent operational abort
+		// (incomplete state manufactures a wrong root): surface the operational error instead so a
+		// valid block is not marked bad. An authoritative exec verdict is returned regardless.
+		if deferVerdictToOperational(fail.exec, opStop) {
+			return opStop.err
+		}
+		// A definitive invalid-block verdict travels as typed data; a commit-side infrastructure
+		// error (not an ErrInvalidBlock) is operational and surfaces as the error return, no bad block.
+		if errors.Is(fail.err, rules.ErrInvalidBlock) {
+			pe.verdict = &blockVerdict{blockNum: fail.block, blockHash: fail.blockHash, err: fail.err}
+			return nil
+		}
+		return fail.err
+	}
+	// An operational abort is an infrastructure failure, not a block verdict: return it raw
+	// (retryable, no unwind) before the missing-block guard, since it legitimately leaves later
+	// blocks unexecuted.
+	if opStop != nil && opStop.kind == stopOperational {
+		return opStop.err
+	}
+	// External cancellation can interrupt a block, so return its cause before checking
+	// completeness. A normal batch stop still requires a final result for every block that
+	// produced transaction results.
+	if _, isStop := stopCauseOf(executorContext); !isStop && executorContext.Err() != nil {
+		return context.Cause(executorContext)
+	}
+	if missing := applyLoopMissingBlocks(txResultBlocks, appliedBlocks); len(missing) > 0 {
+		// Blocks produced tx-results but the loop exited before their final result: an incomplete
+		// run, not a block verdict. Return it raw (retryable, no unwind, not ErrInvalidBlock) so
+		// forkchoice re-executes; a genuinely invalid block surfaces its real verdict on the re-run.
+		return fmt.Errorf("apply loop exited (lastBlockResult=%d maxBlockNum=%d) but %d block(s) had tx-results without a blockResult: %v",
+			lastBlockNum, pe.maxBlockNum, len(missing), missing)
+	}
+	// The stop kind rides in the shared context's cause: stopReachedMax is a clean batch end
+	// (nil), stopMoreWork a partial batch to resume (ErrLoopExhausted). stopBadBlock is handled
+	// by the fail branch above.
+	if sc, ok := stopCauseOf(executorContext); ok {
+		switch sc.kind {
+		case stopReachedMax:
+			return nil
+		case stopMoreWork:
+			pe.exhausted = &ErrLoopExhausted{From: startBlockNum, To: lastBlockNum, Reason: "block batch is full"}
+			return nil
+		}
+	}
+	// Without a stop cause, the range is complete if the loop applied the last block or the range
+	// was already applied before it started.
+	if applyLoopCloseIsClean(lastBlockNum, pe.maxBlockNum, len(txResultBlocks)) {
+		return nil
+	}
+	pe.exhausted = &ErrLoopExhausted{From: startBlockNum, To: lastBlockNum, Reason: "block batch is full"}
+	return nil
 }
 
 // blockVerdict is a definitive invalid-block verdict from the apply loop's
