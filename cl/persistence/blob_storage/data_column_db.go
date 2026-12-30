@@ -345,7 +345,9 @@ func (r *ColumnResponse) openColumn(s *dataColumnStorageImpl, slot uint64, root 
 }
 
 func (s *dataColumnStorageImpl) ColumnSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (bool, error) {
-	return s.columnSidecarExists(slot, blockRoot, uint64(columnIndex), nil)
+	response := NewColumnResponse(s)
+	defer response.Close()
+	return response.Exists(ctx, slot, blockRoot, uint64(columnIndex))
 }
 
 func (r *ColumnResponse) Exists(ctx context.Context, slot uint64, blockRoot common.Hash, column uint64) (bool, error) {
@@ -353,10 +355,6 @@ func (r *ColumnResponse) Exists(ctx context.Context, slot uint64, blockRoot comm
 	if !ok {
 		return r.store.ColumnSidecarExists(ctx, slot, blockRoot, int64(column))
 	}
-	return s.columnSidecarExists(slot, blockRoot, column, r)
-}
-
-func (s *dataColumnStorageImpl) columnSidecarExists(slot uint64, blockRoot common.Hash, column uint64, r *ColumnResponse) (bool, error) {
 	// Called per column from gossip and peer-DAS, so it must not queue behind a prune waiting
 	// on pruneMutex. A prune that raises the floor after this load removes the bucket after
 	// the answer, as it would after a stat.
@@ -368,16 +366,12 @@ func (s *dataColumnStorageImpl) columnSidecarExists(slot uint64, blockRoot commo
 	if stored, err := s.exists(slot, blockRoot, column); stored || err != nil {
 		return stored, err
 	}
-	if r == nil {
-		r = &ColumnResponse{}
-		defer r.Close()
-	}
 	pk, err := r.openPack(s, slot, blockRoot)
 	if err != nil {
 		return false, err
 	}
-	_, ok := pk.frame(column)
-	return ok, nil
+	_, exists := pk.frame(column)
+	return exists, nil
 }
 
 func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndices ...int64) error {

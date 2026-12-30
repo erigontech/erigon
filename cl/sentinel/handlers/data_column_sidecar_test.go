@@ -119,7 +119,7 @@ func TestPackedColumnResponse(t *testing.T) {
 }
 
 func TestPackedColumnResponseClosesOnEarlyReturn(t *testing.T) {
-	for _, mode := range []string{"refuse", "range write error", "root write error"} {
+	for _, mode := range []string{"refuse", "refuse all missing", "range write error", "root write error"} {
 		t.Run(mode, func(t *testing.T) {
 			f := newColumnHandlerFixture(t, 0, 3)
 			fs := &columnPackFS{Fs: afero.NewMemMapFs()}
@@ -132,10 +132,15 @@ func TestPackedColumnResponseClosesOnEarlyReturn(t *testing.T) {
 			}
 			columns := []*cltypes.DataColumnSidecar{cltypes.NewDataColumnSidecar(), cltypes.NewDataColumnSidecar()}
 			columns[1].Index = 1
+			wantOpens := 1
+			if mode == "refuse all missing" {
+				columns[0].Index, columns[1].Index = 3, 4
+				wantOpens = 2
+			}
 			require.NoError(t, store.WriteColumnSidecarsBatch(t.Context(), root, columns))
 			f.stream.failWriteDeadlineAt = 2
 			switch mode {
-			case "refuse":
+			case "refuse", "refuse all missing":
 				state := peerdasstate.NewPeerDasState(cfg, &clparams.NetworkConfig{})
 				state.RaiseAdvertisedCgc(cfg.NumberOfCustodyGroups)
 				state.SetEarliestAvailableSlot(1)
@@ -148,7 +153,8 @@ func TestPackedColumnResponseClosesOnEarlyReturn(t *testing.T) {
 			case "root write error":
 				require.ErrorIs(t, f.serveByRoot(t), errTestWriteDeadline)
 			}
-			require.Equal(t, 1, fs.opens)
+			require.Equal(t, wantOpens, fs.opens)
+			require.Equal(t, 1, fs.peak)
 			require.Zero(t, fs.live)
 		})
 	}
