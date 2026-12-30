@@ -13,6 +13,7 @@ import (
 	"github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/model"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/rpc"
 	ethapi "github.com/erigontech/erigon/rpc/ethapi"
@@ -39,6 +40,14 @@ func (r *Resolver) resolveAccount(ctx context.Context, address string, blockNum 
 		return nil, err
 	}
 	return res, nil
+}
+
+func encodeRLP(v any) (string, error) {
+	encoded, err := rlp.EncodeToBytes(v)
+	if err != nil {
+		return "", err
+	}
+	return hexutil.Encode(encoded), nil
 }
 
 func ptr[T any](v T) *T { return &v }
@@ -86,8 +95,8 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 }
 
 // buildBlockHeader fills only the fields that a header has, which is all that is known of an ommer.
-func buildBlockHeader(blk *ethapi.RPCBlock) *model.Block {
-	block := &model.Block{}
+func buildBlockHeader(blk *jsonrpc.GraphQLBlock) *model.Block {
+	block := &model.Block{SourceHeader: blk.Header, SourceBlock: blk.Block}
 	hexU256 := func(v *hexutil.U256) string {
 		if v == nil {
 			return ""
@@ -145,7 +154,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 		return &model.Block{}, nil
 	}
 
-	blk, ok := absBlk.(*ethapi.RPCBlock)
+	blk, ok := absBlk.(*jsonrpc.GraphQLBlock)
 	if !ok {
 		return nil, fmt.Errorf("unexpected block type %T", absBlk)
 	}
@@ -157,7 +166,7 @@ func (r *queryResolver) buildBlock(res map[string]any, withTxs bool) (*model.Blo
 
 	block.Ommers = make([]*model.Block, 0, len(blk.Uncles))
 	if len(blk.Uncles) > 0 {
-		ommers, ok := res["ommers"].([]*ethapi.RPCBlock)
+		ommers, ok := res["ommers"].([]*jsonrpc.GraphQLBlock)
 		if !ok {
 			return nil, fmt.Errorf("unexpected ommers type %T", res["ommers"])
 		}
@@ -213,6 +222,8 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 		V:                 receipt.V.String(),
 		R:                 receipt.R.String(),
 		S:                 receipt.S.String(),
+		SourceTransaction: receipt.Transaction,
+		SourceReceipt:     receipt.Receipt,
 	}
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
@@ -293,6 +304,8 @@ func buildPendingTransaction(txn types.Transaction) *model.Transaction {
 		R:         r.Hex(),
 		S:         s.Hex(),
 		Type:      ptr(uint64(rpcTxn.Type)),
+		// The blobs are not part of raw.
+		SourceTransaction: txn.Unwrap(),
 	}
 	if rpcTxn.Accesses != nil {
 		trans.AccessList = accessListToModel(rpcTxn.Accesses)

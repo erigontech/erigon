@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"sync/atomic"
@@ -936,6 +937,21 @@ func (g *Getter) SetProbe(pr *mmap.Probe) {
 
 func (g *Getter) Probe() *mmap.Probe { return g.probe }
 
+func (g *Getter) LoadNeighbours() {
+	off := g.dataP
+	pos := (g.dataOffset + off) & 4095
+	var s byte
+	for d := uint64(64); d <= 192; d += 64 {
+		if d <= pos && d <= off {
+			s |= g.data[off-d]
+		}
+		if pos+d < 4096 && off+d < uint64(len(g.data)) {
+			s |= g.data[off+d]
+		}
+	}
+	runtime.KeepAlive(s)
+}
+
 func (g *Getter) Reset(offset uint64) {
 	g.dataP = offset
 	g.dataBit = 0
@@ -991,10 +1007,21 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 		blockingAsyncRead = nil
 	}
 	literalLen := wordLen
+	type gap struct{ start, end int }
+	var gaps [16]gap
+	gapCount := 0
+	lastUncovered := bufOffset
 	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1 // Positions where to insert patterns are encoded relative to one another
+		if bufPos > lastUncovered {
+			if gapCount < len(gaps) {
+				gaps[gapCount] = gap{lastUncovered, bufPos}
+			}
+			gapCount++
+		}
 		pt := g.nextPattern()
 		copy(buf[bufPos:], pt)
+		lastUncovered = bufPos + len(pt)
 		if blockingAsyncRead != nil {
 			if patternLen := uint64(len(pt)); patternLen <= literalLen {
 				literalLen -= patternLen
@@ -1011,23 +1038,31 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 	if blockingAsyncRead != nil && literalLen > 0 {
 		blockingAsyncRead(g, g.dataOffset+postLoopPos, literalLen)
 	}
-	g.dataP = savePos
-	g.dataBit = 0
-	g.nextPosClean() // Reset the state of huffman reader
-
-	// Restore to the beginning of buf
-	bufPos = bufOffset
-	lastUncovered := bufOffset
-
-	// Loop below fills the data which is not in the patterns
-	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
-		bufPos += int(pos) - 1 // Positions where to insert patterns are encoded relative to one another
-		if bufPos > lastUncovered {
-			dif := uint64(bufPos - lastUncovered)
-			copy(buf[lastUncovered:bufPos], g.data[postLoopPos:postLoopPos+dif])
+	if gapCount <= len(gaps) {
+		for _, span := range gaps[:gapCount] {
+			dif := uint64(span.end - span.start)
+			copy(buf[span.start:span.end], g.data[postLoopPos:postLoopPos+dif])
 			postLoopPos += dif
 		}
-		lastUncovered = bufPos + len(g.nextPattern())
+	} else {
+		g.dataP = savePos
+		g.dataBit = 0
+		g.nextPosClean() // Reset the state of huffman reader
+
+		// Restore to the beginning of buf
+		bufPos = bufOffset
+		lastUncovered = bufOffset
+
+		// Loop below fills the data which is not in the patterns
+		for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
+			bufPos += int(pos) - 1 // Positions where to insert patterns are encoded relative to one another
+			if bufPos > lastUncovered {
+				dif := uint64(bufPos - lastUncovered)
+				copy(buf[lastUncovered:bufPos], g.data[postLoopPos:postLoopPos+dif])
+				postLoopPos += dif
+			}
+			lastUncovered = bufPos + len(g.nextPattern())
+		}
 	}
 	if bufOffset+int(wordLen) > lastUncovered {
 		dif := uint64(bufOffset + int(wordLen) - lastUncovered)
@@ -1085,13 +1120,13 @@ func (g *Getter) Skip() (uint64, int) {
 	var lastUncovered int
 	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1
-		if wordLen < bufPos {
-			panic(fmt.Sprintf("likely .idx is invalid: %s", g.fName))
-		}
 		if bufPos > lastUncovered {
 			add += uint64(bufPos - lastUncovered)
 		}
 		lastUncovered = bufPos + len(g.nextPattern())
+		if lastUncovered > wordLen {
+			panic(fmt.Sprintf("%s: pattern ends at %d beyond word length %d", g.fName, lastUncovered, wordLen))
+		}
 	}
 	if g.dataBit > 0 {
 		g.dataP++

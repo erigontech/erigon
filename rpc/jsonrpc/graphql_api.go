@@ -47,6 +47,21 @@ type GraphQLCallResult struct {
 	Status  uint64
 }
 
+// GraphQLBlock is a block with the source that the GraphQL resolver encodes on request.
+// It marshals as the RPCBlock.
+type GraphQLBlock struct {
+	*ethapi.RPCBlock
+	Header *types.Header `json:"-"`
+	Block  *types.Block  `json:"-"`
+}
+
+func NewGraphQLOmmer(header *types.Header) *GraphQLBlock {
+	return &GraphQLBlock{
+		RPCBlock: ethapi.RPCMarshalBlock(types.NewBlockWithHeader(header, nil), false, false),
+		Header:   header,
+	}
+}
+
 // GraphQLReceipt is a receipt with the transaction fields the GraphQL resolver reads.
 type GraphQLReceipt struct {
 	*ethutils.RPCReceipt
@@ -61,6 +76,9 @@ type GraphQLReceipt struct {
 	V                    *hexutil.U256    `json:"v"`
 	R                    *hexutil.U256    `json:"r"`
 	S                    *hexutil.U256    `json:"s"`
+
+	Transaction types.Transaction `json:"-"`
+	Receipt     *types.Receipt    `json:"-"`
 }
 
 // MarshalFastJSONTo shadows the promoted RPCReceipt method, which would drop the transaction fields.
@@ -80,6 +98,9 @@ func NewGraphQLReceipt(receipt *types.Receipt, txn types.Transaction, chainConfi
 		V:          (*hexutil.U256)(v),
 		R:          (*hexutil.U256)(r),
 		S:          (*hexutil.U256)(s),
+
+		Transaction: txn,
+		Receipt:     receipt,
 	}
 	if receipt.Logs == nil {
 		transaction.Logs = nil
@@ -262,11 +283,11 @@ func (api *GraphQLAPIImpl) buildBlockDetailsResponse(ctx context.Context, tx kv.
 		getBlockRes.TotalDifficulty = new(hexutil.U256)
 	}
 
-	response["block"] = getBlockRes
+	response["block"] = &GraphQLBlock{RPCBlock: getBlockRes, Header: block.HeaderNoCopy(), Block: block}
 
-	ommers := make([]*ethapi.RPCBlock, 0, len(block.Uncles()))
+	ommers := make([]*GraphQLBlock, 0, len(block.Uncles()))
 	for _, header := range block.Uncles() {
-		ommer := ethapi.RPCMarshalBlock(types.NewBlockWithHeader(header, nil), false, false)
+		ommer := NewGraphQLOmmer(header)
 		// The database may not have the ommer itself, but its parent is an ancestor of the block.
 		parentTd, err := rawdb.ReadTd(tx, header.ParentHash, header.Number.Uint64()-1)
 		if err != nil {
@@ -439,16 +460,16 @@ func (api *GraphQLAPIImpl) Call(ctx context.Context, blockNrOrHash rpc.BlockNumb
 		return nil, fmt.Errorf("header not found")
 	}
 
-	if err := api.checkPruneStateAfterSystemTx(ctx, tx, header.Number.Uint64()); err != nil {
+	if err := api.checkPruneState(ctx, tx, header.Number.Uint64()); err != nil {
 		return nil, err
 	}
 
-	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, 0, api.stateCache, api._txNumReader)
+	stateReader, err := rpchelper.CreateStateReaderFromBlockNumber(ctx, tx, header.Number.Uint64(), isLatest, -1, api.stateCache, api._txNumReader)
 	if err != nil {
 		return nil, err
 	}
 
-	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, blockNrOrHash, header, nil, nil, api.gasCap, chainConfig, stateReader, api._blockReader, api.evmCallTimeout)
+	result, release, err := transactions.DoCall(ctx, api.engine(), args, tx, header, nil, nil, api.gasCap, chainConfig, stateReader, api.viewReader(), api.evmCallTimeout)
 	if err != nil {
 		return nil, err
 	}

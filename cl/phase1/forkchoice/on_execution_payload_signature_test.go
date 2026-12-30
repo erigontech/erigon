@@ -625,7 +625,7 @@ func newEnvelopeApplicationTestStore(
 	gasLimits, err := lru.New[common.Hash, uint64](1)
 	require.NoError(t, err)
 	store.executionPayloadGasLimit = gasLimits
-	store.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](1)
+	store.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	require.NoError(t, err)
 	return store, graph
 }

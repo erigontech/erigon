@@ -70,7 +70,7 @@ jobs:
 
       - name: Build test binaries (cache warming)
         if: inputs.cache-warming-only
-        run: go test -run=^$ ./...
+        run: make test-bench-build
 
       - uses: ./.github/actions/cleanup-erigon
         if: always()
