@@ -56,24 +56,26 @@ func GetLatestBlockNumber(tx kv.Tx) (uint64, error) {
 }
 
 func forkchoiceHeadNumber(tx kv.Getter) (uint64, bool) {
-	forkchoiceHeadHash := rawdb.ReadForkchoiceHead(tx)
-	if forkchoiceHeadHash == (common.Hash{}) {
+	return forkchoiceNumber(tx, rawdb.ReadForkchoiceHead(tx))
+}
+
+// forkchoiceNumber returns the number of a saved forkchoice block and whether it is the canonical block at that number.
+// The canonical chain can move off a saved block before the next accepted update.
+func forkchoiceNumber(tx kv.Getter, hash common.Hash) (uint64, bool) {
+	if hash == (common.Hash{}) {
 		return 0, false
 	}
-	forkchoiceHeadNum := rawdb.ReadHeaderNumber(tx, forkchoiceHeadHash)
-	if forkchoiceHeadNum == nil {
+	number := rawdb.ReadHeaderNumber(tx, hash)
+	if number == nil {
 		return 0, false
 	}
-	return *forkchoiceHeadNum, true
+	canonical, _ := rawdb.ReadCanonicalHash(tx, *number)
+	return *number, canonical == hash
 }
 
 func GetFinalizedBlockNumber(tx kv.Tx) (uint64, error) {
-	forkchoiceFinalizedHash := rawdb.ReadForkchoiceFinalized(tx)
-	if forkchoiceFinalizedHash != (common.Hash{}) {
-		forkchoiceFinalizedNum := rawdb.ReadHeaderNumber(tx, forkchoiceFinalizedHash)
-		if forkchoiceFinalizedNum != nil {
-			return *forkchoiceFinalizedNum, nil
-		}
+	if number, ok := forkchoiceNumber(tx, rawdb.ReadForkchoiceFinalized(tx)); ok {
+		return number, nil
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)
@@ -81,12 +83,8 @@ func GetFinalizedBlockNumber(tx kv.Tx) (uint64, error) {
 }
 
 func GetSafeBlockNumber(tx kv.Tx) (uint64, error) {
-	forkchoiceSafeHash := rawdb.ReadForkchoiceSafe(tx)
-	if forkchoiceSafeHash != (common.Hash{}) {
-		forkchoiceSafeNum := rawdb.ReadHeaderNumber(tx, forkchoiceSafeHash)
-		if forkchoiceSafeNum != nil {
-			return *forkchoiceSafeNum, nil
-		}
+	if number, ok := forkchoiceNumber(tx, rawdb.ReadForkchoiceSafe(tx)); ok {
+		return number, nil
 	}
 
 	latest, _ := GetLatestBlockNumber(tx)

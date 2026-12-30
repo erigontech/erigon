@@ -552,6 +552,44 @@ func TestGasPriceBaseFeeFromTipHead(t *testing.T) {
 	require.Equal(t, want, (*uint256.Int)(price))
 }
 
+// TestGasPriceCachedTipFollowsLatest checks that the cached tip is served only for the block the latest tag resolves
+// to. When the consensus client's last accepted head is not on the canonical chain, that is the executed block, not
+// the block at that head's number.
+func TestGasPriceCachedTipFollowsLatest(t *testing.T) {
+	if testing.Short() {
+		t.Skip("slow test")
+	}
+	m := createGasPriceTestKV(t, chain.TestChainOsakaConfig, 30)
+	defer m.DB.Close()
+	eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := t.Context()
+
+	rwTx, err := m.DB.BeginRw(ctx)
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	latest, err := rpchelper.GetLatestBlockNumber(rwTx)
+	require.NoError(t, err)
+	below, err := m.BlockReader.HeaderByNumber(ctx, rwTx, latest-10)
+	require.NoError(t, err)
+	rawdb.WriteForkchoiceHead(rwTx, below.Hash())
+	require.NoError(t, rwTx.Commit())
+
+	eth.gasCache.SetLatest(below.Hash(), uint256.NewInt(7))
+	tip, head, err := eth.cachedTipAtHead(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint256.NewInt(7), tip)
+	require.Equal(t, below.Hash(), head.Hash())
+
+	accepted := common.Hash{0xfc}
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		rawdb.WriteForkchoiceHead(tx, accepted)
+		return rawdb.WriteHeaderNumber(tx, accepted, latest-10)
+	}))
+	tip, _, err = eth.cachedTipAtHead(ctx)
+	require.NoError(t, err)
+	require.Nil(t, tip)
+}
+
 func TestEthConfigPQRegistrationContracts(t *testing.T) {
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.BogotaTime = common.NewUint64(10)

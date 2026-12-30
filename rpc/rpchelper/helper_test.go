@@ -181,6 +181,40 @@ func TestResolveExecutedBlockLatestWithoutForkchoiceHead(t *testing.T) {
 	require.True(t, latest)
 }
 
+// TestForkchoiceTagsOffTheCanonicalChain checks the tags when the saved forkchoice blocks are not on the canonical
+// chain: latest follows execution, and safe and finalized are not available.
+func TestForkchoiceTagsOffTheCanonicalChain(t *testing.T) {
+	aboveExecution := common.Hash{0x03, 9}
+	for _, tc := range []struct {
+		name string
+		hash common.Hash
+	}{
+		{"another block is canonical at its number", sideHash},
+		{"no block is canonical at its number", aboveExecution},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := newExecutedChainTx(t)
+			require.NoError(t, rawdb.WriteHeaderNumber(tx, aboveExecution, 9))
+			rawdb.WriteForkchoiceHead(tx, tc.hash)
+			rawdb.WriteForkchoiceSafe(tx, tc.hash)
+			rawdb.WriteForkchoiceFinalized(tx, tc.hash)
+
+			number, hash, latest, err := ResolveExecutedBlock(t.Context(), true, byNumber(rpc.LatestBlockNumber), tx, rawdbBlockReader{})
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), number)
+			require.Equal(t, hashOf(3), hash)
+			require.True(t, latest)
+			number, err = GetLatestBlockNumber(tx)
+			require.NoError(t, err)
+			require.Equal(t, uint64(3), number)
+			for _, tag := range []rpc.BlockNumber{rpc.SafeBlockNumber, rpc.FinalizedBlockNumber} {
+				_, _, _, err = ResolveExecutedBlock(t.Context(), true, byNumber(tag), tx, rawdbBlockReader{})
+				require.ErrorAs(t, err, new(*unknownBlockError), tag)
+			}
+		})
+	}
+}
+
 func TestResolveExecutedBlockReadsOnlyGivenTx(t *testing.T) {
 	tx := newExecutedChainTx(t)
 	overlay, err := membatchwithdb.NewMemoryBatch(tx)

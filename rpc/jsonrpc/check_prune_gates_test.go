@@ -128,6 +128,9 @@ func TestStateReadsAtLatestExecutedIgnoreForkchoiceFloor(t *testing.T) {
 	headHash := common.Hash{0xfc}
 	require.NoError(t, apis.rwDB.Update(ctx, func(tx kv.RwTx) error {
 		rawdb.WriteForkchoiceHead(tx, headHash)
+		if err := rawdb.WriteCanonicalHash(tx, headHash, forkchoiceHead); err != nil {
+			return err
+		}
 		return rawdb.WriteHeaderNumber(tx, headHash, forkchoiceHead)
 	}))
 	require.Greater(t, pruneGatingDistance.PruneTo(forkchoiceHead), chainInfo.head, "the executed block must fall below the forkchoice prune floor")
