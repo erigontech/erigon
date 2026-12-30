@@ -117,7 +117,7 @@ For JSON POST requests, set `Content-Type: application/json` (for example, `curl
 
 Behind a reverse proxy, preserve the original `Host` header (in nginx, `proxy_set_header Host $http_host;`) and add the public hostname to `--beacon.api.vhosts`. Rewriting the host can cause browser POST requests to return HTTP 403.
 
-Enable the API with `--beacon.api=<namespaces>`. In dev mode, `--chain=dev` enables `beacon,node,validator,config,events` automatically. See [Caplin for staking](../staking/caplin) for the full namespace list.
+Enable the API with `--beacon.api=<namespaces>`. In embedded Caplin, `--chain=dev` enables `beacon,node,validator,config,events` automatically. See [Caplin for staking](../staking/caplin) for the full namespace list.
 
 By default, block-production requests that include a `graffiti` value have the [client-version graffiti standard](https://github.com/ethereum/execution-apis/blob/main/src/engine/identification.md)'s identification segment (execution and consensus client codes and commit prefixes, e.g. `EGab48CN5c2c`) prefixed to them, truncating the supplied graffiti to fit the 32-byte field if needed. Set `--beacon.api.preserve-graffiti` to use the supplied graffiti as decoded instead, with no prefix or truncation. A supplied `graffiti` value shorter than 32 bytes is right-padded (its bytes come first, zero bytes fill the rest) under both settings.
 

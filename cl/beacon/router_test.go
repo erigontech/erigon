@@ -17,16 +17,39 @@
 package beacon
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beacon_router_configuration"
+	"github.com/erigontech/erigon/common/log/v3"
 )
+
+func captureLogs(t *testing.T) <-chan *log.Record {
+	records := make(chan *log.Record, 16)
+	previous := log.Root().GetHandler()
+	t.Cleanup(func() { log.Root().SetHandler(previous) })
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool { return strings.HasPrefix(r.Msg, "[Beacon API]") }, log.ChannelHandler(records)))
+	return records
+}
+
+func requireIgnored(t *testing.T, records <-chan *log.Record, flag string, values ...string) {
+	t.Helper()
+	require.Len(t, records, len(values))
+	for _, value := range values {
+		r := <-records
+		require.Equal(t, log.LvlWarn, r.Lvl)
+		require.Equal(t, "[Beacon API] Ignoring invalid "+flag+" entry", r.Msg)
+		require.Equal(t, value, r.Ctx[1])
+	}
+}
 
 func TestBeaconHTTP(t *testing.T) {
 	const dashboard = "https://dashboard.example"
@@ -47,8 +70,8 @@ func TestBeaconHTTP(t *testing.T) {
 		{name: "proxy", host: "PROXY.local:443", status: 204},
 		{name: "IP", host: "192.0.2.1:5555", status: 204},
 		{name: "malformed media type", media: "application/json; charset", status: 415},
-		{name: "unknown host", host: "other.example:5555", media: "application/json", status: 403},
 		{name: "trusted", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "application/json", status: 204, wantOrigin: dashboard},
+		{name: "trusted mixed case", site: "cross-site", origin: dashboard, origins: []string{"https://Dashboard.example"}, media: "application/json", status: 204, wantOrigin: dashboard},
 		{name: "trusted unsupported media", site: "cross-site", origin: dashboard, origins: []string{dashboard}, methods: []string{"POST"}, media: "text/plain", status: 415, wantOrigin: dashboard},
 		{name: "read only", origin: dashboard, origins: []string{dashboard}, methods: []string{"GET"}, media: "application/json", status: 403},
 		{name: "wildcard", origin: dashboard, origins: []string{"*"}, methods: []string{"POST"}, media: "application/json", status: 403},
@@ -82,6 +105,10 @@ func TestBeaconHTTP(t *testing.T) {
 				require.Equal(t, "application/json", w.Header().Get("Content-Type"))
 				require.JSONEq(t, `{"code":415,"message":"unsupported content type"}`, w.Body.String())
 			}
+			if tc.status == http.StatusForbidden {
+				require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+				require.JSONEq(t, `{"code":403,"message":"origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods"}`, w.Body.String())
+			}
 			require.Equal(t, tc.status == http.StatusNoContent, called)
 			require.Equal(t, tc.wantOrigin, w.Header().Get("Access-Control-Allow-Origin"))
 		})
@@ -99,7 +126,6 @@ func TestBeaconHTTPPreflight(t *testing.T) {
 		{"explicit", "POST", []string{origin}, origin},
 		{"default methods", "PUT", []string{origin}, ""},
 		{"wildcard read", "GET", []string{"*"}, "*"},
-		{"wildcard write", "POST", []string{"*"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := beacon_router_configuration.RouterConfiguration{AllowedOrigins: tc.origins}
@@ -110,11 +136,7 @@ func TestBeaconHTTPPreflight(t *testing.T) {
 			r.Header.Set("Access-Control-Request-Headers", "Content-Type")
 			w := httptest.NewRecorder()
 			router.ServeHTTP(w, r)
-			if tc.want == "" {
-				require.Equal(t, http.StatusForbidden, w.Code)
-				require.Equal(t, "application/json", w.Header().Get("Content-Type"))
-				require.JSONEq(t, `{"code":403,"message":"origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods"}`, w.Body.String())
-			} else {
+			if tc.want != "" {
 				require.Equal(t, http.StatusOK, w.Code)
 				require.Equal(t, tc.method, w.Header().Get("Access-Control-Allow-Methods"))
 				require.Equal(t, "Content-Type", w.Header().Get("Access-Control-Allow-Headers"))
@@ -124,10 +146,25 @@ func TestBeaconHTTPPreflight(t *testing.T) {
 	}
 }
 
+func TestBeaconHTTPOriginEntries(t *testing.T) {
+	records := captureLogs(t)
+	beaconRouter(http.NotFoundHandler(), beacon_router_configuration.RouterConfiguration{
+		AllowedOrigins: []string{"*", "https://dashboard.example", "https://slash.example/", "null", "dashboard.example"},
+		AllowedMethods: []string{"GET"},
+	})
+	requireIgnored(t, records, "--beacon.api.cors.allow-origins", "https://slash.example/", "null", "dashboard.example")
+}
+
 func TestBeaconHTTPHostCheck(t *testing.T) {
+	const service = "cl-1-caplin-erigon"
+	records := captureLogs(t)
 	router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), beacon_router_configuration.RouterConfiguration{VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example"}})
+	}), beacon_router_configuration.RouterConfiguration{
+		Address:      "0.0.0.0:5555",
+		VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example", " " + service, "*", "any", "port.example:5555", "[bracket]"},
+	})
+	requireIgnored(t, records, "--beacon.api.vhosts", "bücher.example", "*", "port.example:5555", "[bracket]")
 	for _, tc := range []struct {
 		method, host, origin string
 		minor, status        int
@@ -138,8 +175,12 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 		{"GET", "", "", 1, 403},
 		{"GET", ":5555", "", 0, 403},
 		{"GET", "other.example", "", 0, 403},
+		{"POST", "other.example", "", 1, 403},
 		{"GET", "bücher.example", "", 1, 403},
 		{"GET", "xn--bcher-kva.example", "", 1, 204},
+		{"GET", service + ":5555", "", 1, 204},
+		{"GET", "port.example:5555", "", 1, 403},
+		{"GET", "[bracket]:5555", "", 1, 403},
 		{"GET", "localhost", "https://dashboard.example", 1, 204},
 	} {
 		r := httptest.NewRequestWithContext(t.Context(), tc.method, "/", nil)
@@ -150,6 +191,10 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
 		require.Equal(t, tc.status, w.Code, "%+v", tc)
+		if tc.status == http.StatusForbidden {
+			require.Equal(t, "application/json", w.Header().Get("Content-Type"))
+			require.JSONEq(t, `{"code":403,"message":"host not allowed, check --beacon.api.vhosts"}`, w.Body.String())
+		}
 		require.Empty(t, w.Header().Get("Access-Control-Allow-Origin"))
 	}
 }
@@ -167,10 +212,10 @@ func TestBeaconHTTPBody(t *testing.T) {
 		{"POST", "application/octet-stream", "\x00\x01", true, 204},
 		{"GET", "text/plain", "body", false, 204},
 	} {
-		var body []byte
-		var err error
 		router := beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, err = io.ReadAll(r.Body)
+			body, err := io.ReadAll(r.Body)
+			assert.NoError(t, err)
+			assert.Equal(t, tc.body, string(body))
 			w.WriteHeader(http.StatusNoContent)
 		}), beacon_router_configuration.RouterConfiguration{})
 		r := httptest.NewRequestWithContext(t.Context(), tc.method, "http://localhost/", strings.NewReader(tc.body))
@@ -182,31 +227,26 @@ func TestBeaconHTTPBody(t *testing.T) {
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, r)
 		require.Equal(t, tc.status, w.Code, "%+v", tc)
-		require.NoError(t, err)
-		if tc.status == http.StatusNoContent {
-			require.Equal(t, tc.body, string(body))
-		}
 	}
 }
 
-func TestBeaconHTTPServiceName(t *testing.T) {
-	const service = "cl-1-caplin-erigon"
-	for _, tc := range []struct {
-		hosts  []string
-		status int
-	}{
-		{[]string{"proxy", " " + service}, 204},
-		{nil, 403},
-		{[]string{"*", "any", service + ":5555"}, 403},
-	} {
-		cfg := beacon_router_configuration.RouterConfiguration{Address: "0.0.0.0:5555", VirtualHosts: tc.hosts}
-		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+service+":5555/eth/v1/config/spec", nil)
-		w := httptest.NewRecorder()
-		beaconRouter(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(204) }), cfg).ServeHTTP(w, r)
-		require.Equal(t, tc.status, w.Code)
-		if tc.status == 403 {
-			require.Equal(t, "application/json", w.Header().Get("Content-Type"))
-			require.JSONEq(t, `{"code":403,"message":"host not allowed, check --beacon.api.vhosts"}`, w.Body.String())
-		}
+func TestListenAndServeLogsAddressAtStart(t *testing.T) {
+	records := captureLogs(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- ListenAndServe(ctx, &LayeredBeaconHandler{}, beacon_router_configuration.RouterConfiguration{Protocol: "tcp", Address: "127.0.0.1:0"})
+	}()
+	select {
+	case r := <-records:
+		require.Equal(t, "[Beacon API] Listening", r.Msg)
+	case err := <-done:
+		t.Fatalf("server stopped: %v", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("no log while the server is running")
 	}
+	cancel()
+	require.NoError(t, <-done)
+	require.Empty(t, records)
 }

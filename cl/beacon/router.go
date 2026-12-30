@@ -75,19 +75,31 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 	hosts := []string{"localhost", bind}
 	for _, name := range routerCfg.VirtualHosts {
 		name = strings.TrimSpace(name)
-		if name == "" || strings.ContainsAny(name, "*:") || !httpguts.ValidHostHeader(name) {
+		if name == "" || strings.ContainsAny(name, "*:[]") || !httpguts.ValidHostHeader(name) {
 			log.Warn("[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "host", name)
 			continue
 		}
 		hosts = append(hosts, name)
 	}
 	protection := http.NewCrossOriginProtection()
+	for _, origin := range routerCfg.AllowedOrigins {
+		if origin == "*" {
+			continue
+		}
+		if err := protection.AddTrustedOrigin(strings.ToLower(origin)); err != nil {
+			log.Warn("[Beacon API] Ignoring invalid --beacon.api.cors.allow-origins entry", "origin", origin, "err", err)
+		}
+	}
+	if len(routerCfg.AllowedMethods) > 0 && !containsFold(routerCfg.AllowedMethods, http.MethodPost) {
+		// Without POST, the listed origins can only read.
+		protection = http.NewCrossOriginProtection()
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !allowedHost(r, hosts) {
 			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("host not allowed, check --beacon.api.vhosts")).WriteTo(w)
 			return
 		}
-		if !allowOrigin(protection, routerCfg, r) {
+		if protection.Check(r) != nil {
 			beaconhttp.NewEndpointError(http.StatusForbidden, errors.New("origin not allowed, check --beacon.api.cors.allow-origins and --beacon.api.cors.allow-methods")).WriteTo(w)
 			return
 		}
@@ -106,26 +118,6 @@ func allowedHost(r *http.Request, hosts []string) bool {
 
 func containsFold(values []string, value string) bool {
 	return slices.ContainsFunc(values, func(item string) bool { return strings.EqualFold(value, item) })
-}
-
-func allowOrigin(protection *http.CrossOriginProtection, cfg beacon_router_configuration.RouterConfiguration, r *http.Request) bool {
-	method := r.Method
-	if method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
-		method = r.Header.Get("Access-Control-Request-Method")
-		if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
-			return true
-		}
-	} else if protection.Check(r) == nil {
-		return true
-	}
-	origin := r.Header.Get("Origin")
-	if origin == "" || origin == "null" || !containsFold(cfg.AllowedOrigins, origin) {
-		return false
-	}
-	if len(cfg.AllowedMethods) == 0 {
-		return method == http.MethodPost
-	}
-	return containsFold(cfg.AllowedMethods, method)
 }
 
 // Only probe a body we would otherwise reject. A chunked request can be empty.
@@ -155,6 +147,7 @@ func ListenAndServe(ctx context.Context, beaconHandler *LayeredBeaconHandler, ro
 		return fmt.Errorf("failed to start listening on %s: %w", routerCfg.Address, err)
 	}
 	defer listener.Close()
+	log.Info("[Beacon API] Listening", "addr", listener.Addr())
 	server := &http.Server{
 		Handler:      beaconRouter(beaconHandler.ArchiveApi, routerCfg),
 		ReadTimeout:  routerCfg.ReadTimeTimeout,
@@ -180,6 +173,5 @@ func ListenAndServe(ctx context.Context, beaconHandler *LayeredBeaconHandler, ro
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("failed to serve on %s: %w", routerCfg.Address, err)
 	}
-	log.Info("[Beacon API] Listening", "addr", routerCfg.Address)
 	return nil
 }

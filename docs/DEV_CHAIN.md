@@ -14,7 +14,7 @@ make erigon
 
 This starts a node that:
 
-- Creates a PoS genesis with 64 validators (Deneb fork from genesis)
+- Creates a PoS genesis with 64 validators (Fulu fork from genesis)
 - Runs Caplin with the `beacon,node,validator,config,events` API namespaces enabled
 - Proposes a block every 6 seconds (one per slot)
 - Executes blocks through the standard EL pipeline
@@ -90,8 +90,8 @@ Using PoS dev mode  seed=devnet validators=64 signer=0x78eF752367584ee389aCB8824
 ## How it works
 
 1. **Genesis**: A PoS genesis is created with TTD=0 and all forks (Altair through
-   Deneb) activated at epoch 0. The EL genesis has Shanghai+Cancun enabled from
-   block 0. Validators are derived deterministically from the seed.
+   Fulu) activated at epoch 0. The EL genesis has Shanghai, Cancun, Prague and Osaka
+   enabled from block 0. Validators are derived deterministically from the seed.
 
 2. **Consensus**: Caplin runs the same fork choice and state transition as mainnet.
    The embedded validator checks proposer duties each slot and produces blocks via
