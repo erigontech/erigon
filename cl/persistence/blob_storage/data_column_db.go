@@ -306,7 +306,8 @@ func (r *ColumnResponse) Close() {
 
 func (r *ColumnResponse) openPack(s *dataColumnStorageImpl, slot uint64, root common.Hash) (*pack, error) {
 	revision := s.packRevision.Load()
-	if r.pk != nil && r.root == root && r.slot == slot && r.revision == revision && slot >= s.pruneFloor.Load() {
+	if r.pk != nil && r.root == root && r.slot == slot && r.revision == revision &&
+		slot/subdivisionSlot >= s.pruneFloor.Load()/subdivisionSlot {
 		return r.pk, nil
 	}
 	r.Close()

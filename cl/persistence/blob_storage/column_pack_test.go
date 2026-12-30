@@ -1377,6 +1377,28 @@ func TestAnOpenPackedColumnKeepsReadingAcrossARewrite(t *testing.T) {
 	require.Equal(t, []uint64{0, 2, 3}, packedColumns(t, fs, slot, root, 128))
 }
 
+func TestColumnResponseRetainedBucket(t *testing.T) {
+	const slot = 3*subdivisionSlot + 5123
+	root := common.Hash{1}
+	fs := newPackFaultFs(afero.NewMemMapFs(), testPackFile(slot, root))
+	s := newBatchHarness(t, fs).storage
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
+	require.NoError(t, s.PruneBelow(t.Context(), slot+1))
+
+	opens := 0
+	fs.afterOpen = func() { opens++ }
+	response := NewColumnResponse(s)
+	defer response.Close()
+	exists, err := response.Exists(t.Context(), slot, root, 0)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 1))
+	require.Equal(t, 1, opens)
+
+	require.NoError(t, s.PruneBelow(t.Context(), 4*subdivisionSlot))
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 1), os.ErrNotExist)
+}
+
 func TestColumnResponseRemovalDuringOpen(t *testing.T) {
 	const slot = batchTestSlot
 	root := common.Hash{1}
