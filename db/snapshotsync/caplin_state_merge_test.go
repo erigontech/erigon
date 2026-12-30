@@ -287,17 +287,17 @@ func TestMergeCaplinStateRetriesAfterRemovingAWideFile(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	wide := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000)
 	writeBlockRootWords(t, dirs, wide.Path, 0, 150_000)
-	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 200_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 300_000)
 	s := openMergeTestSnapshots(t, dirs)
 
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
-	require.Equal(t, []Range{{100_000, 150_000}, {150_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+	require.Equal(t, []Range{{100_000, 150_000}, {150_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
 
 	require.NoError(t, s.OpenList(nil, false))
 	require.NoError(t, dir2.RemoveFile(wide.Path))
 	require.NoError(t, s.OpenFolder())
 	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
-	require.Equal(t, []Range{{100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+	require.Equal(t, []Range{{100_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 
 func TestMergeCaplinStateIgnoresAShortOverlappingFile(t *testing.T) {
