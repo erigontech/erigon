@@ -2584,7 +2584,11 @@ func TestForwardPublishedBlockToBuilderStopsAtPayloadDeadline(t *testing.T) {
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("builder submission did not start")
+	}
 	require.Eventually(t, func() bool {
 		handler.builderRoutes.mu.Lock()
 		defer handler.builderRoutes.mu.Unlock()
@@ -2610,7 +2614,11 @@ func TestConfiguredBuilderReservationCancelsPreemptedUntrustedHandoff(t *testing
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder("https://untrusted.example", block)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("untrusted builder submission did not start")
+	}
 	require.True(t, handler.builderRoutes.Reserve())
 	select {
 	case <-canceled:
@@ -2694,7 +2702,7 @@ func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
 	handler.beaconChainCfg.SecondsPerSlot = 1
 	handler.beaconChainCfg.PayloadDueBps = 1000
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetSlotTime(block.Block.Slot).Return(time.Now()).AnyTimes()
+	clock.EXPECT().GetSlotTime(block.Block.Slot).DoAndReturn(func(uint64) time.Time { return time.Now() }).Times(2)
 	handler.ethClock = clock
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
