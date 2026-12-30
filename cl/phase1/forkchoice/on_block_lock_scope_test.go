@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -327,10 +329,7 @@ func TestOnBlockKeepsELVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
 	})
 }
 
-// A NOT_VALIDATED verdict is kept even when finality drops the block: the payload really
-// is unvalidated, so the root stays optimistic. Cleanup is not finality-driven — it waits
-// for a later validated payload with a higher execution block number.
-func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *testing.T) {
+func TestOnBlockSkipsOptimisticStoreWhenFinalityMovesDuringNewPayload(t *testing.T) {
 	store, block, run := startOnBlockInsideEL(t, execution_client.PayloadStatusNotValidated, nil)
 	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 1, Root: block.Block.ParentRoot})
 
@@ -339,11 +338,7 @@ func TestOnBlockKeepsNotValidatedVerdictWhenFinalityMovesDuringNewPayload(t *tes
 
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
-	require.True(t, store.IsRootOptimistic(blockRoot), "an unvalidated payload stays optimistic")
-
-	block.Block.Body.ExecutionPayload.BlockNumber++
-	require.NoError(t, store.optimisticStore.ValidateBlock(common.HexToHash("0xfeed"), block.Block))
-	require.False(t, store.IsRootOptimistic(blockRoot), "a later validated payload sweeps the entry")
+	require.False(t, store.IsRootOptimistic(blockRoot), "a block that is not imported is not in the optimistic store")
 }
 
 // The VALID result must be published before the admission token is released. Pinning f.mu
@@ -1047,4 +1042,202 @@ func TestOnBlockUpdatesValidatorsCustodyWithoutForkChoiceLock(t *testing.T) {
 	store.InitPeerDas(peerDas)
 
 	require.NoError(t, store.OnBlock(context.Background(), block, false, true, false))
+}
+
+func TestOnBlockUpdatesOptimisticStoreOnlyAfterImport(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		status           execution_client.PayloadStatus
+		corrupt          bool
+		parentOptimistic bool
+		blockOptimistic  bool
+	}{
+		{name: "VALID, imported", status: execution_client.PayloadStatusValidated},
+		{name: "VALID, fails the state transition", status: execution_client.PayloadStatusValidated, corrupt: true, parentOptimistic: true},
+		{name: "NOT_VALIDATED, imported", status: execution_client.PayloadStatusNotValidated, parentOptimistic: true, blockOptimistic: true},
+		{name: "NOT_VALIDATED, fails the state transition", status: execution_client.PayloadStatusNotValidated, corrupt: true, parentOptimistic: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, _, releaseEL := blockingEngine(t, 1, tc.status, nil)
+			close(releaseEL)
+			store, block := buildExAnteStorePendingLast(t, engine)
+			parentRoot := block.Block.ParentRoot
+			parent, ok := store.forkGraph.GetBlock(parentRoot)
+			require.True(t, ok)
+			require.NoError(t, store.optimisticStore.AddOptimisticCandidate(parentRoot, parent.Block))
+			require.True(t, store.IsRootOptimistic(parentRoot))
+			if tc.corrupt {
+				block.Block.StateRoot = common.HexToHash("0xfeed")
+			}
+			blockRoot := mustRoot(t, block)
+
+			err := store.OnBlock(context.Background(), block, true, true, false)
+			if tc.corrupt {
+				require.ErrorContains(t, err, "invalid block signature")
+				requireBlockNotAdded(t, store, block)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.parentOptimistic, store.IsRootOptimistic(parentRoot))
+			require.Equal(t, tc.blockOptimistic, store.IsRootOptimistic(blockRoot))
+		})
+	}
+}
+
+func TestOnBlockKeepsLowerNumberedOptimisticRootOfOtherFork(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	block := blocks[0]
+	store := newBlockTestStore(t, anchor)
+	store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
+	store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+	blockNumber := block.Block.Body.ExecutionPayload.BlockNumber
+	require.Positive(t, blockNumber)
+	sideRoot := common.HexToHash("0x51de")
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(sideRoot, &cltypes.BeaconBlock{
+		Body: &cltypes.BeaconBody{ExecutionPayload: &cltypes.Eth1Block{BlockHash: sideRoot, BlockNumber: blockNumber - 1}},
+	}))
+
+	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
+	require.True(t, store.IsRootOptimistic(sideRoot))
+}
+
+func TestOnBlockSkipsStaleOptimisticVerdictAfterSameRootWait(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		duringWait func(store *ForkChoiceStore, payload *cltypes.Eth1Block)
+		optimistic bool
+		invalid    bool
+	}{
+		{
+			name: "payload resolved VALID",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.validateOptimisticPayloadChainLocked(payload)
+			},
+		},
+		{
+			name: "payload resolved INVALID",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.invalidateOptimisticPayloadsLocked([]common.Hash{payload.BlockHash})
+			},
+			invalid: true,
+		},
+		{
+			name: "tracking entry dropped without a verdict",
+			duringWait: func(store *ForkChoiceStore, payload *cltypes.Eth1Block) {
+				store.optimisticPayloads.Delete(payload.BlockHash)
+			},
+			optimistic: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store, block := newBlockTestStore(t, anchor), blocks[0]
+			engine, elEntered, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, block.Block.Slot))
+			blockRoot := mustRoot(t, block)
+			payload := block.Block.Body.ExecutionPayload
+
+			settled := make(chan struct{})
+			store.mu.Lock()
+			if store.blockImportsInFlight == nil {
+				store.blockImportsInFlight = make(map[common.Hash]chan struct{})
+			}
+			store.blockImportsInFlight[blockRoot] = settled
+			store.mu.Unlock()
+
+			done := make(chan error, 1)
+			go func() { done <- store.OnBlock(context.Background(), block, true, true, false) }()
+			awaitSignal(t, elEntered, "NewPayload to start")
+			close(releaseEL)
+
+			require.Eventually(t, func() bool {
+				_, tracked := store.optimisticPayloads.Load(payload.BlockHash)
+				return tracked
+			}, lockScopeTimeout, time.Millisecond)
+			store.mu.Lock()
+			tc.duringWait(store, payload)
+			delete(store.blockImportsInFlight, blockRoot)
+			close(settled)
+			store.mu.Unlock()
+
+			err := awaitOnBlock(t, done)
+			if tc.invalid {
+				require.ErrorIs(t, err, ErrBlockInvalid)
+				requireBlockNotAdded(t, store, block)
+			} else {
+				require.NoError(t, err)
+				_, ok := store.forkGraph.GetHeader(blockRoot)
+				require.True(t, ok)
+			}
+			require.Equal(t, tc.optimistic, store.IsRootOptimistic(blockRoot))
+		})
+	}
+}
+
+type prunedHeaderGraph struct {
+	fork_graph.ForkGraph
+	pruned common.Hash
+}
+
+func (g prunedHeaderGraph) GetHeader(root common.Hash) (*cltypes.BeaconBlockHeader, bool) {
+	if root == g.pruned {
+		return nil, false
+	}
+	return g.ForkGraph.GetHeader(root)
+}
+
+func TestValidPayloadValidatesOptimisticAncestorsBehindPrunedForwardSyncBlock(t *testing.T) {
+	engine, _, releaseEL := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+	close(releaseEL)
+	store, b3a, _, bd4 := buildExAnteStoreBeforeBlocks(t, engine, nil)
+	store.OnTick(0)
+	store.OnTick(12 * 1000)
+	rootR := b3a.Block.ParentRoot
+	blockR := cltypes.NewSignedBeaconBlock(store.beaconCfg, clparams.BellatrixVersion)
+	blockR.Block.Body.ExecutionPayload.BlockHash = common.HexToHash("0xfeed")
+	require.NoError(t, store.optimisticStore.AddOptimisticCandidate(rootR, blockR.Block))
+	require.NoError(t, store.OnBlock(context.Background(), b3a, false, true, false))
+	store.OnTick(36 * 1000)
+	require.NoError(t, store.OnBlock(context.Background(), bd4, true, true, false))
+	bd4Root := mustRoot(t, bd4)
+	require.True(t, store.optimisticStore.IsOptimistic(bd4Root))
+
+	store.forkGraph = prunedHeaderGraph{ForkGraph: store.forkGraph, pruned: mustRoot(t, b3a)}
+	store.mu.Lock()
+	store.validateOptimisticPayloadChainLocked(bd4.Block.Body.ExecutionPayload)
+	store.mu.Unlock()
+
+	require.False(t, store.optimisticStore.IsOptimistic(bd4Root))
+	require.False(t, store.optimisticStore.IsOptimistic(rootR))
+}
+
+func TestValidVerdictReachesBlockThatEnteredOptimisticStoreAfterItsDescendants(t *testing.T) {
+	for _, validHeadBeforeReply := range []bool{false, true} {
+		t.Run(fmt.Sprintf("validHeadBeforeReply=%t", validHeadBeforeReply), func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			p, m, v := blocks[0], blocks[1], blocks[2]
+			store := newBlockTestStore(t, anchor)
+			engine, entered, release := blockingEngine(t, 1, execution_client.PayloadStatusNotValidated, nil)
+			store.engine = engine
+			store.OnTick(slotStartTimeMs(store, v.Block.Slot))
+			done := make(chan error, 1)
+			go func() { done <- store.OnBlock(t.Context(), p, true, true, false) }()
+			awaitSignal(t, entered, "NewPayload(P)")
+			require.NoError(t, store.OnBlock(t.Context(), p, false, true, false))
+			require.NoError(t, store.OnBlock(t.Context(), m, false, true, false))
+			if validHeadBeforeReply {
+				store.OnHeadPayloadValidated(mustRoot(t, m), m.Block.Body.ExecutionPayload.BlockHash)
+			}
+			close(release)
+			require.NoError(t, awaitOnBlock(t, done))
+			require.Equal(t, !validHeadBeforeReply, store.IsRootOptimistic(mustRoot(t, p)))
+			require.Equal(t, !validHeadBeforeReply, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+
+			store.engine = newReturningEngine(t, execution_client.PayloadStatusValidated, nil)
+			require.NoError(t, store.OnBlock(t.Context(), v, true, true, false))
+			require.False(t, store.optimisticStore.IsOptimistic(mustRoot(t, v)))
+			require.False(t, store.optimisticStore.IsOptimistic(mustRoot(t, p)))
+		})
+	}
 }

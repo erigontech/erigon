@@ -191,18 +191,30 @@ func (p *TxPool) validateFrame(txn *TxnSlot, isLocal bool) txpoolcfg.DiscardReas
 	return txpoolcfg.Success
 }
 
+func (a *txnAdmission) needsFrameValidation() bool {
+	return a.txn.TxType() == FrameTxnType && a.fixedReason == txpoolcfg.NotSet
+}
+
+func (p *TxPool) frameSidecarRulesStable() bool {
+	return p.isOsaka() && p.isAmsterdam()
+}
+
 // prepareFrames checks pool policy under the lock, then simulates against the
 // captured head without holding the lock. applyFrameValidation checks the state
 // generation under the lock before these results can be used for admission.
-func (p *TxPool) prepareFrames(ctx context.Context, txns []txnAdmission) uint64 {
-	generation, stateBlockHash := p.precheckFrames(txns)
-	for i := range txns {
-		a := &txns[i]
-		if a.txn.TxType() == FrameTxnType && a.frame.reason == txpoolcfg.Success {
-			a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
-			if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
-				break
-			}
+func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint64 {
+	generation, stateBlockHash := p.precheckFrames(batch.txns)
+	for i := range batch.txns {
+		a := &batch.txns[i]
+		if !a.needsFrameValidation() || a.frame.reason != txpoolcfg.Success {
+			continue
+		}
+		a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
+		if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
+			a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
+		}
+		if a.frame.headChanged && p.waitForStateChange(ctx, generation) {
+			break
 		}
 	}
 	return generation
@@ -213,7 +225,7 @@ func (p *TxPool) precheckFrames(txns []txnAdmission) (uint64, common.Hash) {
 	defer p.lock.Unlock()
 	for i := range txns {
 		a := &txns[i]
-		if a.txn.TxType() != FrameTxnType {
+		if !a.needsFrameValidation() {
 			continue
 		}
 		if rejection, ok := p.frameRejections.Get(string(a.txn.IDHash[:])); ok && rejection.applies(p, p.stateGeneration) {
@@ -252,17 +264,21 @@ func (p *TxPool) waitForStateChange(ctx context.Context, generation uint64) bool
 // Simulation results for the current state generation remain usable after the deadline.
 func (p *TxPool) applyFrameValidation(ctx context.Context, txns []txnAdmission, generation uint64, stateCache kvcache.CacheView) error {
 	stale := generation != p.stateGeneration
-	if stale && ctx.Err() == nil {
-		return errFrameStateChanged
-	}
 	for i := range txns {
 		a := &txns[i]
-		txn := a.txn
-		if txn.TxType() != FrameTxnType {
+		if !a.needsFrameValidation() {
 			continue
+		}
+		txn := a.txn
+		if !a.local && txn.HasBlobs() && !a.canReuseSidecarCheck && p.byHash[string(txn.IDHash[:])] != nil {
+			a.needsPreparation = true
+			return errPreparationRequired
 		}
 		result := a.frame
 		if stale {
+			if ctx.Err() == nil {
+				return errFrameStateChanged
+			}
 			result = p.precheckFrame(txn, a.local, txn.SenderID)
 			if result.reason == txpoolcfg.Success {
 				result.reason = txpoolcfg.FrameValidationUnavailable
@@ -477,9 +493,12 @@ func (p *TxPool) checkFrameReservation(txn *TxnSlot, v *protocol.FrameValidation
 // Blocked nonce chains may exceed the queued limit, and parked frames are
 // outside the sub-pools. Both still count toward total capacity.
 func (p *TxPool) enforceTotalCapacity(pendingBaseFee uint64) {
-	excess := len(p.byHash) - p.pending.limit - p.baseFee.limit - p.queued.limit
-	if excess <= 0 {
-		return
+	excess := len(p.byHash)
+	// The sum of large limits overflows int, so subtract them one at a time.
+	for _, limit := range []int{p.pending.limit, p.baseFee.limit, p.queued.limit} {
+		if excess -= limit; excess <= 0 {
+			return
+		}
 	}
 	var parked []*metaTxn
 	for _, mt := range p.all.senderIDFrameTxn {

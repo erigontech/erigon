@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -253,15 +252,6 @@ func (e *ExecModule) GetBodiesByRange(ctx context.Context, start, count uint64) 
 		}
 		bodies = append(bodies, body)
 	}
-	// Remove trailing nil values as per spec
-	// See point 4 in https://github.com/ethereum/execution-apis/blob/main/src/engine/shanghai.md#specification-4
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -356,14 +346,6 @@ func (e *ExecModule) GetPayloadBodiesByRange(ctx context.Context, start, count u
 			BlockAccessList: balBytes,
 		})
 	}
-	// Remove trailing nil values
-	for i, body := range slices.Backward(bodies) {
-		if body == nil {
-			bodies = bodies[:i]
-		} else {
-			break
-		}
-	}
 	return bodies, nil
 }
 
@@ -410,18 +392,21 @@ func (e *ExecModule) isCanonicalHash(ctx context.Context, tx kv.Tx, hash common.
 		return false, nil
 	}
 
-	expectedHash, err := e.canonicalHash(ctx, tx, *blockNumber)
+	// The TD of a frozen block can be pruned.
+	if *blockNumber > e.blockReader.FrozenBlocksInView(tx) {
+		td, err := rawdb.ReadTd(tx, hash, *blockNumber)
+		if err != nil {
+			return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
+		}
+		if td == nil {
+			return false, nil
+		}
+	}
+	canonical, err := e.blockReader.IsCanonical(ctx, tx, hash, *blockNumber)
 	if err != nil {
 		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: could not read canonical hash %w", err)
 	}
-	td, err := rawdb.ReadTd(tx, hash, *blockNumber)
-	if err != nil {
-		return false, fmt.Errorf("ethereumExecutionModule.isCanonicalHash: ReadTd error %w", err)
-	}
-	if td == nil {
-		return false, nil
-	}
-	return expectedHash == hash, nil
+	return canonical, nil
 }
 
 func (e *ExecModule) IsValidated(blockHash common.Hash) bool {

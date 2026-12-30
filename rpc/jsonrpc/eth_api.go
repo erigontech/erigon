@@ -357,6 +357,14 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
 }
 
+func (r canonicalViewReader) HeaderByNumber(ctx context.Context, tx kv.Getter, number uint64) (*types.Header, error) {
+	hash, ok, err := r.CanonicalHash(ctx, tx, number)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return r.Header(ctx, tx, hash, number)
+}
+
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
 	dbtx, ok := tx.(kv.Tx)
 	if !ok {
@@ -418,6 +426,30 @@ func (api *BaseAPI) resolveCommittedBlockNumber(ctx context.Context, tx kv.Tx, b
 	// Execution progress alone is insufficient after an overlay reorg because tx
 	// still exposes state for the previously committed canonical block.
 	return 0, fmt.Errorf("block %s is not available in the committed view", blockNrOrHash.String())
+}
+
+func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
+	if api.remoteBlocks {
+		return canonicalViewReader{api._blockReader}
+	}
+	return api._blockReader
+}
+
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.TemporalTx, view txView, number uint64, hash common.Hash) error {
+	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
+		return err
+	}
+	canonicalHash, ok, err := api.viewReader().CanonicalHash(ctx, tx, number)
+	if err != nil {
+		return err
+	}
+	if !ok || canonicalHash != hash {
+		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
+	}
+	if currentTxView(tx) != view {
+		return errTxViewChanged
+	}
+	return nil
 }
 
 func (api *BaseAPI) engine() rules.EngineReader {
@@ -693,11 +725,6 @@ func (api *BaseAPI) checkPruneState(ctx context.Context, tx kv.Tx, block uint64)
 	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.postState })
 }
 
-// checkPruneStateAfterSystemTx matches state readers opened at Min(block+1)+1.
-func (api *BaseAPI) checkPruneStateAfterSystemTx(ctx context.Context, tx kv.Tx, block uint64) error {
-	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.stateAfterSystemTx })
-}
-
 func (api *BaseAPI) checkHistoryFloor(ctx context.Context, tx kv.Tx, block uint64, pick func(historyPruneFloors) uint64) error {
 	return api.checkPruneField(tx, block, func(p *prune.Mode) prune.BlockAmount { return p.History }, "history is available", func(head uint64) (uint64, error) {
 		floors, err := api.historyStartBlocks(ctx, tx, head)
@@ -796,11 +823,10 @@ func (api *BaseAPI) blocksAvailableFrom(ctx context.Context, tx kv.Tx, head uint
 }
 
 type historyPruneFloors struct {
-	startTxNum         uint64
-	postState          uint64
-	stateAfterSystemTx uint64
-	wholeBlock         uint64
-	replay             uint64
+	startTxNum uint64
+	postState  uint64
+	wholeBlock uint64
+	replay     uint64
 }
 
 var errHistoryViewChanged = errors.New("history view changed during availability lookup")
@@ -867,6 +893,18 @@ func historyFloorCacheKey(tx kv.TemporalTx, head uint64) (pruneFloorCacheKey, bo
 	}, true
 }
 
+var errTxViewChanged = errors.New("database view changed during the request; retry it")
+
+type txView struct {
+	id, historyFilesGeneration uint64
+	hasGeneration              bool
+}
+
+func currentTxView(tx kv.TemporalTx) txView {
+	generation, ok := historyFilesGeneration(tx)
+	return txView{id: tx.ViewID(), historyFilesGeneration: generation, hasGeneration: ok}
+}
+
 func historyFilesGeneration(tx kv.TemporalTx) (uint64, bool) {
 	files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 })
 	if !ok {
@@ -902,11 +940,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	if !ok {
 		// No historical block can be proven available; the current state remains readable.
 		return historyPruneFloors{
-			startTxNum:         startTxNum,
-			postState:          head,
-			stateAfterSystemTx: head,
-			wholeBlock:         head,
-			replay:             head,
+			startTxNum: startTxNum,
+			postState:  head,
+			wholeBlock: head,
+			replay:     head,
 		}, nil
 	}
 	// Genesis writes its state at a system txNum inside block 0, and nothing precedes
@@ -921,11 +958,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	// State queries read at the next block's start, while whole-block history
 	// reads need this block's start. Transaction replay skips the initial system tx.
 	floors := historyPruneFloors{
-		startTxNum:         startTxNum,
-		postState:          containingBlock,
-		stateAfterSystemTx: containingBlock,
-		wholeBlock:         containingBlock,
-		replay:             containingBlock,
+		startTxNum: startTxNum,
+		postState:  containingBlock,
+		wholeBlock: containingBlock,
+		replay:     containingBlock,
 	}
 	if !hasStart || startTxNum > blockStartTxNum {
 		floors.wholeBlock = min(containingBlock+1, head)
@@ -934,8 +970,6 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	}
 	if !hasStart || startTxNum > blockStartTxNum+1 {
 		floors.replay = min(containingBlock+1, head)
-	} else {
-		floors.stateAfterSystemTx = containingBlock - 1
 	}
 	return floors, nil
 }

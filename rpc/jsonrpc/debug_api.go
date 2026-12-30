@@ -172,11 +172,9 @@ func readWithStableTxView[T any](ctx context.Context, tx kv.TemporalTx, read fun
 			var zero T
 			return zero, err
 		}
-		viewID := tx.ViewID()
-		generation, hasGeneration := historyFilesGeneration(tx)
+		view := currentTxView(tx)
 		result, err := read()
-		currentGeneration, hasCurrentGeneration := historyFilesGeneration(tx)
-		if tx.ViewID() == viewID && hasCurrentGeneration == hasGeneration && currentGeneration == generation {
+		if currentTxView(tx) == view {
 			return result, err
 		}
 	}
@@ -247,11 +245,15 @@ func (api *DebugAPIImpl) AccountRange(ctx context.Context, blockNrOrHash rpc.Blo
 
 	case []any:
 		for _, val := range v {
-			if b, ok := val.(float64); ok {
-				startBytes = append(startBytes, byte(b))
-			} else {
+			b, ok := val.(float64)
+			if !ok {
 				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %T", val)
 			}
+			// byte(b) would wrap 339 to 0x53 and truncate 83.5 to 0x53
+			if float64(byte(b)) != b {
+				return state.IteratorDump{}, fmt.Errorf("invalid byte value in array: %v", b)
+			}
+			startBytes = append(startBytes, byte(b))
 		}
 	default:
 		return state.IteratorDump{}, fmt.Errorf("invalid type for start parameter: %T", v)
@@ -617,7 +619,7 @@ func (api *DebugAPIImpl) AccountAt(ctx context.Context, blockHash common.Hash, t
 
 func (api *DebugAPIImpl) accountAt(ctx context.Context, tx kv.TemporalTx, blockHash common.Hash, txIndex uint64, address common.Address) (*AccountResult, error) {
 	// The requested hash and the indexed state must belong to the same canonical view.
-	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, canonicalViewReader{api._blockReader})
+	blockNumber, known, canonical, err := rpchelper.CanonicalBlockNumberByHash(ctx, blockHash, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}

@@ -23,7 +23,6 @@ import (
 	"mime"
 	"net/http"
 	"reflect"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -139,12 +138,8 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			return
 		}
 		// TODO: potentially add a context option to buffer these
-		contentType := r.Header.Get("Accept")
+		contentType := strings.Join(r.Header.Values("Accept"), ",")
 
-		// early return for event stream
-		if slices.Contains(w.Header().Values("Content-Type"), "text/event-stream") {
-			return
-		}
 		if beaconResponse, ok := any(ans).(*BeaconResponse); ok && beaconResponse != nil {
 			for key, value := range beaconResponse.Headers() {
 				w.Header().Set(key, value)
@@ -163,7 +158,9 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				return
 			}
 		}
-		switch responseEncodingForAccept(contentType, supportsSSZ(ans)) {
+		w.Header().Add("Vary", "Accept")
+		sszSupported := supportsSSZ(ans)
+		switch responseEncodingForAccept(contentType, sszSupported) {
 		case responseEncodingJSON:
 			if !isNil(ans) {
 				w.Header().Set("Content-Type", "application/json")
@@ -176,18 +173,9 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 				w.WriteHeader(200)
 			}
 		case responseEncodingSSZ:
-			if !supportsSSZ(ans) {
-				NewEndpointError(http.StatusBadRequest, ErrorSszNotSupported).WriteTo(w)
-				return
-			}
-			sizeMarshaller, ok := any(ans).(ssz.Marshaler)
-			if !ok {
-				NewEndpointError(http.StatusBadRequest, ErrorSszNotSupported).WriteTo(w)
-				return
-			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			// TODO: we should probably figure out some way to stream this in the future :)
-			encoded, err := sizeMarshaller.EncodeSSZ(nil)
+			encoded, err := any(ans).(ssz.Marshaler).EncodeSSZ(nil)
 			if err != nil {
 				WrapEndpointError(err).WriteTo(w)
 				return
@@ -195,10 +183,12 @@ func HandleEndpoint[T any](h EndpointHandler[T]) http.HandlerFunc {
 			if _, err := w.Write(encoded); err != nil {
 				log.Debug("beaconapi failed to write ssz response", "err", err)
 			}
-		case responseEncodingEventStream:
-			return
 		default:
-			http.Error(w, "content type must include application/json, application/octet-stream, or text/event-stream, got "+contentType, http.StatusNotAcceptable)
+			types := "application/json"
+			if sszSupported {
+				types += " or application/octet-stream"
+			}
+			NewEndpointError(http.StatusNotAcceptable, fmt.Errorf("content type must include %s, got %s", types, contentType)).WriteTo(w)
 		}
 	}
 }
@@ -215,44 +205,40 @@ const (
 	responseEncodingUnsupported responseEncoding = iota
 	responseEncodingJSON
 	responseEncodingSSZ
-	responseEncodingEventStream
 )
 
 func responseEncodingForAccept(accept string, sszSupported bool) responseEncoding {
-	if accept == "" {
+	if strings.Trim(accept, ", \t") == "" {
 		return responseEncodingJSON
 	}
 
-	jsonQ, jsonOK := acceptQuality(accept, "application/json")
-	htmlQ, htmlOK := acceptQuality(accept, "text/html")
-	anyQ, anyOK := acceptQuality(accept, "*/*")
-	sszQ, sszOK := acceptQuality(accept, "application/octet-stream")
-	eventQ, eventOK := acceptQuality(accept, "text/event-stream")
-
-	hasExplicitJSON := (jsonOK && jsonQ > 0) || (htmlOK && htmlQ > 0)
-	explicitJSONQ := max(jsonQ, htmlQ)
-
-	if sszSupported && sszOK && sszQ > 0 {
-		switch {
-		case !jsonOK && !htmlOK && !anyOK:
-			return responseEncodingSSZ
-		case hasExplicitJSON && sszQ > explicitJSONQ:
-			return responseEncodingSSZ
-		case !hasExplicitJSON && anyOK && sszQ >= anyQ:
-			// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
-			return responseEncodingSSZ
-		}
+	wildcardQ, wildcardOK := acceptQuality(accept, "application/*")
+	if !wildcardOK {
+		wildcardQ, _ = acceptQuality(accept, "*/*")
 	}
-	hasJSONAlternative := hasExplicitJSON || (anyOK && anyQ > 0)
-	hasEventStreamAlternative := eventOK && eventQ > 0
-	if !sszSupported && sszOK && sszQ > 0 && !hasJSONAlternative && !hasEventStreamAlternative {
+	jsonQ, jsonNamed := acceptQuality(accept, "application/json")
+	if htmlQ, _ := acceptQuality(accept, "text/html"); htmlQ > 0 {
+		jsonQ, jsonNamed = max(jsonQ, htmlQ), true
+	}
+	if !jsonNamed {
+		jsonQ = wildcardQ
+	}
+	sszQ, sszNamed := acceptQuality(accept, "application/octet-stream")
+	if !sszNamed {
+		sszQ = wildcardQ
+	}
+	if !sszSupported {
+		sszQ = 0
+	}
+
+	switch {
+	case sszQ > jsonQ:
 		return responseEncodingSSZ
-	}
-	if hasJSONAlternative {
+	// Exact type beats wildcard at equal quality (RFC 9110 §12.5.1).
+	case sszQ == jsonQ && sszQ > 0 && sszNamed && !jsonNamed:
+		return responseEncodingSSZ
+	case jsonQ > 0:
 		return responseEncodingJSON
-	}
-	if hasEventStreamAlternative {
-		return responseEncodingEventStream
 	}
 	return responseEncodingUnsupported
 }

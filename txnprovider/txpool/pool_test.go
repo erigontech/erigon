@@ -1899,7 +1899,7 @@ func TestShanghaiValidateTxn(t *testing.T) {
 			view, err := cache.View(ctx, tx)
 			asrt.NoError(err)
 			pool.blockGasLimit.Store(30_000_000)
-			reason, err := pool.validateOrdinaryTxn(txn, false, view, false)
+			reason, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
 			asrt.NoError(err)
 
 			if reason != test.expected {
@@ -2039,7 +2039,7 @@ func TestSetCodeTxnValidationWithLargeAuthorizationValues(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	result, err := pool.validateOrdinaryTxn(txn, false, view, false)
+	result, err := pool.validateOrdinaryTxn(txn, false, &admissionView{state: view}, false)
 	require.NoError(t, err)
 	assert.Equal(t, txpoolcfg.Success, result)
 }
@@ -2075,7 +2075,7 @@ func TestValidateTxReturnsSenderInfoError(t *testing.T) {
 	view, err := cache.View(ctx, tx)
 	require.NoError(t, err)
 
-	reason, err := pool.validateOrdinaryTxn(txn, true, view, false)
+	reason, err := pool.validateOrdinaryTxn(txn, true, &admissionView{state: view}, false)
 	require.Error(t, err)
 	require.Equal(t, txpoolcfg.ErrGetSenderInfo, reason)
 	require.ErrorContains(t, err, "validateTx: sender info")
@@ -4157,4 +4157,38 @@ func TestBlobNonceRetryNonceBounds(t *testing.T) {
 			require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, reasons)
 		})
 	}
+}
+
+func TestCancellationStopsPreparationBetweenInputs(t *testing.T) {
+	for _, phase := range []string{"initial preparation", "preparation retry"} {
+		t.Run(phase, func(t *testing.T) {
+			ctx, pool, _, _, sender := newTestPoolWithFundedSender(t, accounts.EmptyCodeHash)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			first, next := remoteSetCodeTxn(t, 0, 1), remoteSetCodeTxn(t, 1, 1)
+			if phase == "preparation retry" {
+				raiseGasLimitAtAdmission(pool, first.GetGas())
+			}
+			first.Txn = &authorizationReadProbe{Transaction: first.Txn, pool: pool, onUnlocked: cancel}
+
+			var txns TxnSlots
+			txns.Append(first, sender[:], true)
+			txns.Append(next, sender[:], true)
+			_, err := pool.AddLocalTxns(ctx, txns)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NotNil(t, first.AuthAndNonces, "cancellation must happen during the first recovery")
+			require.Nil(t, next.AuthAndNonces, "the next recovery must not start after cancellation")
+		})
+	}
+}
+
+func newTestSetCodeWithAuthorization(t *testing.T, chainID uint256.Int, nonce uint64) (*TxnSlot, AuthAndNonce) {
+	t.Helper()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	auth, err := types.SignAuthorization(key, chainID, common.Address{2}, 0)
+	require.NoError(t, err)
+	slot := newTestSetCodeTxnSlot(nonce, 0, 1, 2, 100_000)
+	slot.Txn.(*types.SetCodeTransaction).Authorizations = []types.Authorization{auth}
+	return encodeRemoteTxn(t, slot), AuthAndNonce{crypto.PubkeyToAddress(key.PublicKey), 0}
 }

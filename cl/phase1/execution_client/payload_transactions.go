@@ -21,6 +21,8 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/execution/execmodule/chainreader"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -32,4 +34,24 @@ func DecodePayloadTransactions(payload *cltypes.Eth1Block) ([]types.Transaction,
 		return nil, errors.New("typed txn marshalled as RLP string")
 	}
 	return types.DecodeTransactions(transactions)
+}
+
+func ScheduleBlockPurgeIfBlobsInvalid(engine ExecutionEngine, payload *cltypes.Eth1Block) {
+	var local *chainreader.ChainReaderWriterEth1
+	switch client := engine.(type) {
+	case *ExecutionClientDirect:
+		local = &client.chainRW
+	case *ExecutionClientEngine:
+		local = client.chainRW
+	}
+	if local == nil {
+		return
+	}
+	txs, err := DecodePayloadTransactions(payload)
+	if err != nil {
+		return
+	}
+	if _, blockErr := misc.ValidatePayloadBlobs(local.Config(), payload.Time, payload.BlobGasUsed, nil, txs); blockErr != nil {
+		local.ScheduleBadBlockPurge(payload.BlockHash, payload.BlockNumber)
+	}
 }

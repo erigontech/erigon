@@ -163,7 +163,7 @@ echo
 if [ $TEST_EXIT -eq 0 ]; then
   echo "All RPC integration tests passed."
 else
-  echo "Some tests failed. Results: $RESULT_DIR/output.log"
+  echo "RPC integration failed. Check the command output above and the logs in $RESULT_DIR."
   # Keep auto-created result dir on failure so user can inspect
   OWN_RESULT_DIR=false
 fi

@@ -23,10 +23,10 @@ import (
 
 type OptimisticStore interface {
 	AddOptimisticCandidate(blockRoot common.Hash, block *cltypes.BeaconBlock) error
-	ValidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
-	// ValidateChain removes the block and its optimistic ancestors, and keeps the blocks of other forks.
+	AddImportedBlock(blockRoot, parentRoot common.Hash) bool
 	ValidateChain(blockRoot common.Hash)
 	InvalidateBlock(blockRoot common.Hash, block *cltypes.BeaconBlock) error
 	InvalidateSubtree(blockRoot common.Hash)
 	IsOptimistic(root common.Hash) bool
+	PruneRoots(drop func(root common.Hash) bool)
 }

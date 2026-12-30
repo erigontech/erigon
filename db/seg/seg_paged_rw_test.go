@@ -18,17 +18,21 @@ package seg
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/compress"
 )
 
 func prepareLoremDictOnPagedWriter(t *testing.T, pageSize int, pageCompression bool) *Decompressor {
@@ -115,6 +119,174 @@ func (w *multyBytesWriter) Compress() error                { return nil }
 func (w *multyBytesWriter) Reset()                         { w.buffer = nil }
 func (w *multyBytesWriter) SetMetadata([]byte)             {}
 func (w *multyBytesWriter) GetValuesOnCompressedPage() int { return w.pageSize }
+
+type stuckWriter struct {
+	multyBytesWriter
+	release chan struct{}
+	err     error
+}
+
+func (w *stuckWriter) Write(p []byte) (int, error) {
+	<-w.release
+	if w.err != nil {
+		return 0, w.err
+	}
+	return w.multyBytesWriter.Write(p)
+}
+
+func newStuckPagedWriter(t *testing.T, ctx context.Context, writeErr error, pages int) (*PagedWriter, *stuckWriter) {
+	t.Helper()
+	parent := &stuckWriter{multyBytesWriter: multyBytesWriter{pageSize: 2}, release: make(chan struct{}), err: writeErr}
+	w := NewPagedWriter(ctx, parent, true, 2)
+	for i := range 2 * pages {
+		require.NoError(t, w.Add(fmt.Appendf(nil, "k %d", i), fmt.Appendf(nil, "v %d", i)))
+	}
+	return w, parent
+}
+
+func testPagedWriter(t *testing.T, f func(*testing.T)) {
+	t.Helper()
+	compress.EncodeZstdIfNeed(nil, nil, true)
+	synctest.Test(t, f)
+}
+
+func TestPagedWriterAddRejectsPageAfterWriteError(t *testing.T) {
+	for range 50 {
+		testPagedWriter(t, func(t *testing.T) {
+			errWrite := errors.New("no space left on device")
+			w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+			close(parent.release)
+			synctest.Wait()
+
+			require.NoError(t, w.Add([]byte("k"), []byte("v")))
+			require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), errWrite)
+		})
+	}
+}
+
+type sendWinsAfterWriteError struct {
+	context.Context
+	release chan struct{}
+}
+
+func (c sendWinsAfterWriteError) Done() <-chan struct{} {
+	close(c.release)
+	<-c.Context.Done()
+	return nil
+}
+
+func TestPagedWriterAddReportsWriteErrorDuringEnqueue(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		errWrite := errors.New("no space left on device")
+		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 1)
+		synctest.Wait()
+		require.NoError(t, w.Add([]byte("k"), []byte("v")))
+		w.egCtx = sendWinsAfterWriteError{w.egCtx, parent.release}
+		err := w.Add([]byte("k"), []byte("v"))
+		require.ErrorIs(t, context.Cause(w.egCtx), errWrite)
+		require.ErrorIs(t, err, errWrite)
+	})
+}
+
+func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		errWrite := errors.New("no space left on device")
+		w, parent := newStuckPagedWriter(t, t.Context(), errWrite, 4)
+		go func() {
+			synctest.Wait()
+			close(parent.release)
+		}()
+		require.ErrorIs(t, w.Flush(), errWrite)
+	})
+}
+
+func TestPagedWriterCancelledAddWaitsForWrite(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		t.Run(fmt.Sprintf("cancel_before_add=%t", before), func(t *testing.T) {
+			testPagedWriter(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+				synctest.Wait()
+				pages := cap(w.workCh) + w.numWorkers + cap(w.resultCh)
+				for range pages*w.pageSize + 1 {
+					require.NoError(t, w.Add([]byte("k"), []byte("v")))
+				}
+
+				cause := errors.New("stop compression")
+				if before {
+					cancel(cause)
+					synctest.Wait()
+				}
+				done := make(chan error, 1)
+				go func() { done <- w.Add([]byte("k"), []byte("v")) }()
+				synctest.Wait()
+				if !before {
+					cancel(cause)
+					synctest.Wait()
+				}
+				returned := len(done) != 0
+				close(parent.release)
+				require.False(t, returned, "Add returned while the parent write was blocked")
+				require.ErrorIs(t, <-done, cause)
+			})
+		})
+	}
+}
+
+func TestPagedWriterCancelledFlushWaitsForWrite(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+		synctest.Wait()
+		pages := cap(w.workCh) + w.numWorkers + cap(w.resultCh)
+		for range pages*w.pageSize + 1 {
+			require.NoError(t, w.Add([]byte("k"), []byte("v")))
+		}
+
+		done := make(chan error, 1)
+		go func() { done <- w.Flush() }()
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		returned := len(done) != 0
+		close(parent.release)
+		require.False(t, returned, "Flush returned while the parent write was blocked")
+		require.ErrorIs(t, <-done, context.Canceled)
+	})
+}
+
+func TestPagedWriterFlushPreservesCancellationCause(t *testing.T) {
+	testPagedWriter(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		w, parent := newStuckPagedWriter(t, ctx, nil, 1)
+		synctest.Wait()
+		cause := errors.New("stop compression")
+		cancel(cause)
+		synctest.Wait()
+		close(parent.release)
+		require.ErrorIs(t, w.Flush(), cause)
+	})
+}
+
+func TestPagedWriterCancelledFlushReportsMissingPages(t *testing.T) {
+	for range 50 {
+		testPagedWriter(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			w, parent := newStuckPagedWriter(t, ctx, nil, 7)
+			go func() {
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				close(parent.release)
+			}()
+			if err := w.Flush(); err == nil {
+				require.Equal(t, 7, w.PagesCompressed(), "Flush hides missing pages")
+			}
+		})
+	}
+}
 
 func TestPage(t *testing.T) {
 	sampling := 2

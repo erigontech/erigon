@@ -91,12 +91,22 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	if payload.Version() >= clparams.DenebVersion {
-		cfg := cc.chainRW.Config()
-		if err := misc.ValidateBlobs(payload.BlobGasUsed, cfg.GetMaxBlobGasPerBlock(payload.Time), cfg.GetMaxBlobsPerBlock(payload.Time), versionedHashes, &txs); err != nil {
-			if errors.Is(err, misc.ErrNilBlobHashes) {
-				return PayloadStatusNone, err
+		if versionedHashes == nil {
+			return PayloadStatusNone, misc.ErrNilBlobHashes
+		}
+		hashErr, blockErr := misc.ValidatePayloadBlobs(cc.chainRW.Config(), payload.Time, payload.BlobGasUsed, versionedHashes, txs)
+		if blockErr != nil {
+			cc.chainRW.ScheduleBadBlockPurge(payload.BlockHash, payload.BlockNumber)
+		}
+		if hashErr != nil {
+			return PayloadStatusInvalidated, hashErr
+		}
+		if blockErr != nil {
+			latestValidHash, lookupErr := cc.chainRW.KnownValidHash(ctx, payload.ParentHash)
+			if lookupErr != nil {
+				return PayloadStatusNone, lookupErr
 			}
-			return PayloadStatusInvalidated, err
+			return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, blockErr)
 		}
 	}
 
@@ -126,7 +136,7 @@ func (cc *ExecutionClientDirect) NewPayload(
 	}
 
 	startValidateChain := time.Now()
-	status, _, lvh, err := cc.chainRW.ValidateChain(ctx, block)
+	status, _, ancestorHash, err := cc.chainRW.ValidateChain(ctx, block)
 	if err != nil {
 		return PayloadStatusNone, err
 	}
@@ -134,14 +144,11 @@ func (cc *ExecutionClientDirect) NewPayload(
 	// check status
 	switch status {
 	case execmodule.ExecutionStatusBadBlock, execmodule.ExecutionStatusInvalidForkchoice:
-		err := errors.New("bad block")
-		if status == execmodule.ExecutionStatusBadBlock && lvh != (common.Hash{}) {
-			return PayloadStatusInvalidated, &InvalidPayloadError{LatestValidHash: lvh, Err: err}
+		var latestValidHash *common.Hash
+		if status == execmodule.ExecutionStatusBadBlock && ancestorHash != (common.Hash{}) {
+			latestValidHash = &ancestorHash
 		}
-		if payload.Version() >= clparams.GloasVersion {
-			err = errors.Join(ErrInvalidEnvelope, err)
-		}
-		return PayloadStatusInvalidated, err
+		return PayloadStatusInvalidated, invalidPayloadError(payload.Version(), latestValidHash, errors.New("bad block"))
 	case execmodule.ExecutionStatusBusy, execmodule.ExecutionStatusMissingSegment, execmodule.ExecutionStatusTooFarAway:
 		return PayloadStatusNotValidated, nil
 	case execmodule.ExecutionStatusSuccess:
@@ -155,7 +162,7 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 		_, err := cc.ForkChoiceUpdateHead(ctx, finalized, safe, head, version)
 		return nil, err
 	}
-	if _, err := cc.updateForkChoice(ctx, finalized, safe, head); err != nil {
+	if _, err := cc.updateForkChoice(ctx, finalized, safe, head, version); err != nil {
 		return nil, err
 	}
 	// The forkchoice update answers before its commit releases the execution semaphore, so the
@@ -169,10 +176,8 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdate(ctx context.Context, finalized
 	return encodeDirectPayloadID(id), nil
 }
 
-// ForkChoiceUpdateHead reports the head valid when the EL made it its head, which it does only after executing
-// the chain up to it.
-func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, _ clparams.StateVersion) (bool, error) {
-	result, err := cc.updateForkChoice(ctx, finalized, safe, head)
+func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (bool, error) {
+	result, err := cc.updateForkChoice(ctx, finalized, safe, head, version)
 	if err != nil {
 		return false, err
 	}
@@ -182,7 +187,7 @@ func (cc *ExecutionClientDirect) ForkChoiceUpdateHead(ctx context.Context, final
 	return result.Status == execmodule.ExecutionStatusSuccess, nil
 }
 
-func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash) (execmodule.ForkChoiceResult, error) {
+func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized, safe, head common.Hash, version clparams.StateVersion) (execmodule.ForkChoiceResult, error) {
 	result, err := cc.chainRW.UpdateForkChoiceResult(ctx, head, safe, finalized)
 	if err != nil {
 		return result, fmt.Errorf("execution Client RPC failed to retrieve ForkChoiceUpdate response, err: %w", err)
@@ -191,7 +196,21 @@ func (cc *ExecutionClientDirect) updateForkChoice(ctx context.Context, finalized
 	case execmodule.ExecutionStatusInvalidForkchoice:
 		return result, errors.New("forkchoice was invalid")
 	case execmodule.ExecutionStatusBadBlock:
-		return result, errors.New("bad block as forkchoice")
+		if version < clparams.GloasVersion || result.RejectedHeaders == nil {
+			return result, errors.New("bad block as forkchoice")
+		}
+
+		parent := result.RejectedHeaders.ParentHash
+		var latestValidHash *common.Hash
+		if result.LatestValidHash == parent {
+			latestValidHash, err = cc.chainRW.LatestValidHash(ctx, parent)
+		} else {
+			latestValidHash, err = cc.chainRW.KnownValidHash(ctx, parent)
+		}
+		if err != nil {
+			return result, err
+		}
+		return result, invalidPayloadError(version, latestValidHash, errors.New(result.ValidationError))
 	case execmodule.ExecutionStatusReorgTooDeep:
 		return result, errors.New("forkchoice reorg is too deep")
 	}

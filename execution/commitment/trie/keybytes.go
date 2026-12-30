@@ -20,6 +20,8 @@
 package trie
 
 import (
+	"errors"
+
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 )
 
@@ -65,7 +67,15 @@ func (x *Keybytes) ToCompact() []byte {
 
 // CompactToKeybytes translates from COMPACT to KEYBYTES encoding.
 func CompactToKeybytes(c []byte) Keybytes {
+	k, _ := decodeCompactKey(c)
+	return k
+}
+
+func decodeCompactKey(c []byte) (Keybytes, error) {
 	var k Keybytes
+	if len(c) == 0 {
+		return k, errors.New("compact key must not be empty")
+	}
 	k.Odd = (c[0] & 0x10) != 0
 	k.Terminating = (c[0] & 0x20) != 0
 
@@ -79,5 +89,5 @@ func CompactToKeybytes(c []byte) Keybytes {
 		k.Data = c[1:]
 	}
 
-	return k
+	return k, nil
 }
