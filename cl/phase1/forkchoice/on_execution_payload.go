@@ -913,7 +913,12 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		unverifiedToPrune[key.(common.Hash)] = struct{}{}
 		return true
 	})
-	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 && len(unverifiedToPrune) == 0 {
+	mismatchesToPrune := make(map[common.Hash]struct{})
+	f.mismatchedInlineAncestors.Range(func(key, _ any) bool {
+		mismatchesToPrune[key.(common.Hash)] = struct{}{}
+		return true
+	})
+	if len(linksToPrune) == 0 && len(hashOnlyVerdictsToPrune) == 0 && len(unverifiedToPrune) == 0 && len(mismatchesToPrune) == 0 {
 		return
 	}
 	keepChain := func(hash common.Hash) {
@@ -932,7 +937,9 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 		keepChain(bid.ParentBlockHash)
 	}
 	// An EMPTY node can still build on a payload whose beacon block was pruned.
-	f.forkGraph.RangeRetainedBlocks(func(_ common.Hash, block *cltypes.BeaconBlock) {
+	f.forkGraph.RangeRetainedBlocks(func(root common.Hash, block *cltypes.BeaconBlock) {
+		delete(mismatchesToPrune, root)
+		delete(mismatchesToPrune, block.ParentRoot)
 		if bid := block.Body.SignedExecutionPayloadBid; bid != nil && bid.Message != nil {
 			keepChain(bid.Message.BlockHash)
 			keepChain(bid.Message.ParentBlockHash)
@@ -957,6 +964,9 @@ func (f *ForkChoiceStore) pruneOptimisticPayloads() {
 	}
 	for hash := range unverifiedToPrune {
 		f.unverifiedInlineHashes.Delete(hash)
+	}
+	for root := range mismatchesToPrune {
+		f.mismatchedInlineAncestors.Delete(root)
 	}
 	for hash, link := range linksToPrune {
 		switch {

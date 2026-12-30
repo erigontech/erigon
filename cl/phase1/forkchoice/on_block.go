@@ -552,6 +552,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	} else {
+		f.trackInlineAncestryLocked(blockRoot, block, elPayloadStatus)
 	}
 	if blockVersion < clparams.GloasVersion && (status == fork_graph.Success || status == fork_graph.PreValidated) {
 		verdict := elPayloadStatus
@@ -569,9 +571,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			f.validateAncestorsLocked(blockRoot, func() { f.optimisticStore.ValidateChain(blockRoot) })
 		case execution_client.PayloadStatusNone:
 			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
-			if status == fork_graph.Success && blockVersion == clparams.FuluVersion && f.hasUnverifiedInlinePayload(blockRoot) {
-				f.unverifiedInlineHashes.Store(block.Block.Body.ExecutionPayload.BlockHash, struct{}{})
-			}
 		}
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.

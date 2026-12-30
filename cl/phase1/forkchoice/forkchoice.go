@@ -147,6 +147,7 @@ type ForkChoiceStore struct {
 	invalidatedExecutionPayloads sync.Map
 	optimisticPayloads           sync.Map // execution hash -> *optimisticPayload
 	unverifiedInlineHashes       sync.Map
+	mismatchedInlineAncestors    sync.Map
 	// Carries an invalid verdict until the caller makes it durable, since the bounded
 	// caches below can evict in between. Not refcounted, so the writer clears its own key.
 	inFlightInvalidPayloads *sync.Map
@@ -1392,6 +1393,9 @@ func (f *ForkChoiceStore) checkedAncestorsLocked(head common.Hash) ([]inlinePayl
 	for root := head; ; {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil {
+			if _, mismatch := f.mismatchedInlineAncestors.Load(root); mismatch {
+				return nil, 0, false
+			}
 			break
 		}
 		for hasValidated && validated.Block.Slot > block.Block.Slot {
@@ -1808,6 +1812,22 @@ func (f *ForkChoiceStore) IsNodeOptimistic(node ForkChoiceNode) bool {
 	return true
 }
 
+func (f *ForkChoiceStore) trackInlineAncestryLocked(root common.Hash, block *cltypes.SignedBeaconBlock, status execution_client.PayloadStatus) {
+	if status != execution_client.PayloadStatusValidated && hasInlinePayload(block) {
+		hash := block.Block.Body.ExecutionPayload.BlockHash
+		if !f.inlinePayloadMatches(root, hash, block) {
+			f.mismatchedInlineAncestors.Store(root, hash)
+			return
+		}
+		if status == execution_client.PayloadStatusNone && block.Version() == clparams.FuluVersion && f.hasUnverifiedInlinePayload(root) {
+			f.unverifiedInlineHashes.Store(hash, struct{}{})
+		}
+	}
+	if claimed, mismatch := f.mismatchedInlineAncestors.Load(block.Block.ParentRoot); mismatch {
+		f.mismatchedInlineAncestors.Store(root, claimed)
+	}
+}
+
 func (f *ForkChoiceStore) hasUnverifiedInlineAncestor(root, hash common.Hash) bool {
 	block, ok := f.forkGraph.GetBlock(root)
 	if !ok || block == nil || block.Block == nil {
@@ -1817,8 +1837,9 @@ func (f *ForkChoiceStore) hasUnverifiedInlineAncestor(root, hash common.Hash) bo
 		parentRoot := block.Block.ParentRoot
 		parent, ok := f.forkGraph.GetBlock(parentRoot)
 		if !ok || parent == nil {
+			claimed, _ := f.mismatchedInlineAncestors.Load(parentRoot)
 			_, unverified := f.unverifiedInlineHashes.Load(hash)
-			return unverified && !f.executionHashMarkedInvalid(hash)
+			return (claimed == hash || unverified) && !f.executionHashMarkedInvalid(hash)
 		}
 		if parent.Block == nil || parent.Block.Body == nil || parent.Block.Slot >= block.Block.Slot {
 			return false
