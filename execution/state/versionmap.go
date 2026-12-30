@@ -1992,6 +1992,10 @@ func flushCheck[T any](e *AccountEntry, cells *cellStore[T], vw *VersionedWrite[
 	} else if f := ci.loadFlag(); f != flag && !(f == FlagDone && flag == FlagEstimate) {
 		return false
 	}
+	// Record this run as the flushing incarnation, exactly as flushCell's keep-version path does:
+	// a sibling account the same re-run changed raises the tx's frontier, and without this the
+	// skipped cell would fall below it and a later reader would miss this equal, still-valid value.
+	ci.flushInc.Store(int32(vw.Version.Incarnation))
 	vw.bind(e, ci)
 	return true
 }

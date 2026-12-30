@@ -104,6 +104,50 @@ func TestFrontier_LatestTxIndexSkipsAbandonedWrite(t *testing.T) {
 	require.False(t, ok, "abandoned balance write is below the frontier; LatestTxIndex skips it")
 }
 
+// On a BAL block FlushWrites skips the write-lock flush of an account whose cells are all already
+// present (an equal-value re-run), but a sibling account the same re-run changed still raises the
+// tx's high-water frontier. The skip must stamp the skipped account's cells with the re-run's
+// incarnation too, or they fall below that frontier and a later reader loses the equal, still-valid
+// value — the flushCheck path must mirror flushCell's keep-version flushInc store.
+func TestFrontier_BALSkippedFlushStaysVisible(t *testing.T) {
+	t.Parallel()
+	accA := accounts.InternAddress([20]byte{0xaa})
+	accB := accounts.InternAddress([20]byte{0xbb})
+	slotA := accounts.InternKey(common.Hash{0x04})
+	slotB := accounts.InternKey(common.Hash{0x05})
+
+	twoAccountWrites := func(inc Incarnation, valA, valB uint64) *WriteSet {
+		ws := &WriteSet{}
+		ws.SetStorage(accA, slotA, &VersionedWrite[uint256.Int]{
+			WriteHeader: WriteHeader{Address: accA, Path: StoragePath, Key: slotA, Version: Version{TxIndex: 1, Incarnation: inc}, valStatus: ValueChanged},
+			Val:         *uint256.NewInt(valA),
+		})
+		ws.SetStorage(accB, slotB, &VersionedWrite[uint256.Int]{
+			WriteHeader: WriteHeader{Address: accB, Path: StoragePath, Key: slotB, Version: Version{TxIndex: 1, Incarnation: inc}, valStatus: ValueChanged},
+			Val:         *uint256.NewInt(valB),
+		})
+		return ws
+	}
+
+	vm := NewVersionMap(nil)
+	vm.HasBAL = true
+	vm.InitStamps(2)
+
+	vm.FlushWrites(twoAccountWrites(0, 7, 1), false)
+	val, _, ok := vm.ReadStorage(accA, slotA, 2)
+	require.True(t, ok)
+	require.Equal(t, *uint256.NewInt(7), val)
+
+	// Re-run at incarnation 1: account A is unchanged (its flush is skipped), account B changes
+	// (its flush raises the tx's frontier to incarnation 1).
+	vm.RaiseFrontier(Version{TxIndex: 1, Incarnation: 1})
+	vm.FlushWrites(twoAccountWrites(1, 7, 2), false)
+
+	val, _, ok = vm.ReadStorage(accA, slotA, 2)
+	require.True(t, ok, "account A's skipped equal re-run write must stay visible after a sibling raised the frontier")
+	require.Equal(t, *uint256.NewInt(7), val)
+}
+
 // Validation is subsumed by the read gate: a read bound to a cell that a later run of the writing
 // tx superseded clashes, because validation re-reads through the same gated floor read and the
 // recorded version no longer matches. No validation-specific frontier check is needed.
