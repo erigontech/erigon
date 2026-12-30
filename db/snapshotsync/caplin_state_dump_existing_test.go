@@ -59,6 +59,188 @@ func segmentNonEmptyWords(t *testing.T, path string) map[uint64]string {
 	return words
 }
 
+type stateDumpDB struct {
+	kv.RoDB
+	views       int
+	onFirstView func(context.Context)
+	afterView   func()
+	steps       *int
+}
+
+type stateDumpTx struct {
+	kv.Tx
+	steps *int
+}
+
+func (tx stateDumpTx) Cursor(table string) (kv.Cursor, error) {
+	c, err := tx.Tx.Cursor(table)
+	return stateDumpCursor{c, tx.steps}, err
+}
+
+type stateDumpCursor struct {
+	kv.Cursor
+	steps *int
+}
+
+func (c stateDumpCursor) Next() ([]byte, []byte, error) {
+	*c.steps++
+	return c.Cursor.Next()
+}
+
+func (db *stateDumpDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	if db.afterView != nil {
+		defer db.afterView()
+	}
+	return db.RoDB.View(ctx, func(tx kv.Tx) error {
+		db.views++
+		if db.steps != nil {
+			tx = stateDumpTx{tx, db.steps}
+		}
+		if db.views == 1 && db.onFirstView != nil {
+			db.onFirstView(ctx)
+		}
+		return f(tx)
+	})
+}
+
+func dumpTableTypes(db kv.RoDB, table string) SnapshotTypes {
+	types := MakeCaplinStateSnapshotsTypes(db, &clparams.MainnetBeaconConfig)
+	types.KeyValueGetters = map[string]KeyValueGetter{table: types.KeyValueGetters[table]}
+	return types
+}
+
+func TestDumpCaplinStateBatches(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	words := map[uint64]string{
+		0: strings.Repeat("a", 600<<10), 1: strings.Repeat("b", 600<<10),
+		2: strings.Repeat("c", 1<<20+1), 3: "next",
+		258: "end", 259: "start", 999: "last",
+	}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for slot, word := range words {
+			if err := tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(slot), []byte(word)); err != nil {
+				return err
+			}
+		}
+		require.NoError(t, tx.Put(kv.BalancesDump, append(base_encoding.Encode64ToBytes4(5), 1), []byte("wrong size")))
+		return tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(1000), []byte("outside"))
+	}))
+	dirs := datadir.New(t.TempDir())
+	reads := &stateDumpDB{RoDB: db}
+	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, dumpTableTypes(reads, kv.BalancesDump), log.New())
+	require.NoError(t, s.DumpCaplinState(t.Context(), 1000, 1000, 0, dirs, 1, log.LvlDebug, log.New()))
+	path := snaptype.BalancesDump.FileInfo(dirs.SnapCaplin, 0, 1000).Path
+	require.Equal(t, words, segmentNonEmptyWords(t, path))
+	require.Equal(t, 11, reads.views)
+}
+
+func TestDumpCaplinStateBatchStopsAtMalformedKey(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Put(kv.BalancesDump, []byte{0, 0, 1, 0, 1}, []byte("long")))
+		return tx.Put(kv.BalancesDump, []byte{0, 0, 2}, []byte("short"))
+	}))
+	var steps int
+	reads := &stateDumpDB{RoDB: db, steps: &steps}
+	get := dumpTableTypes(reads, kv.BalancesDump).dumpGetter(t.Context(), kv.BalancesDump, 0, 512)
+	for slot := range uint64(512) {
+		_, word, err := get(slot)
+		require.NoError(t, err)
+		require.Empty(t, word)
+	}
+	require.Equal(t, 1, steps)
+}
+
+func TestDumpCaplinStateCancelRead(t *testing.T) {
+	for _, table := range []string{kv.BalancesDump, kv.BlockRoot} {
+		t.Run(table, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var readErr error
+			db := &stateDumpDB{RoDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB), onFirstView: func(c context.Context) {
+				cancel()
+				readErr = c.Err()
+			}}
+			dirs := datadir.New(t.TempDir())
+			s := openTestCaplinStateSnapshotsWithTypes(t, dirs, dumpTableTypes(db, table), log.New())
+			err := s.DumpCaplinState(ctx, 2000, 2000, 0, dirs, 1, log.LvlDebug, log.New())
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, 1, db.views)
+			require.ErrorIs(t, readErr, context.Canceled)
+			require.Empty(t, stateFiles(t, dirs, table))
+		})
+	}
+}
+
+func TestDumpCaplinStateCancelIncompleteBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRoot, base_encoding.Encode64ToBytes4(0), make([]byte, 32))
+	}))
+	reads := &stateDumpDB{RoDB: db, afterView: cancel}
+	dirs := datadir.New(t.TempDir())
+	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, dumpTableTypes(reads, kv.BlockRoot), log.New())
+	err := s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, log.New())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, stateFiles(t, dirs, kv.BlockRoot))
+}
+
+func TestDumpCaplinStateCancelBeforeDelete(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	s, dirs := newBlockRootDumpSnapshots(t, func(slot uint64) ([]byte, []byte, error) {
+		if slot == 999 {
+			cancel()
+		}
+		return slotRootGetter(slot)
+	})
+	err := s.DumpCaplinStateWithDelete(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, log.New(), func(context.Context, []string) error {
+		t.Fatal("delete after cancellation")
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestDumpCaplinStateRequiredRowAtBatchBoundary(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 256
+	types := MakeCaplinStateSnapshotsTypes(db, &cfg)
+	types.KeyValueGetters = map[string]KeyValueGetter{kv.RandaoMixes: types.KeyValueGetters[kv.RandaoMixes]}
+	types.Compression[kv.RandaoMixes] = true
+	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, types, log.New())
+	put := func(slot uint64, word []byte) {
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return tx.Put(kv.RandaoMixes, base_encoding.Encode64ToBytes4(slot), word)
+		}))
+	}
+	dump := func() error {
+		return s.DumpCaplinState(t.Context(), 1000, 1000, 0, dirs, 1, log.LvlDebug, log.New())
+	}
+	put(0, make([]byte, 32))
+	put(512, make([]byte, 32))
+	put(768, make([]byte, 32))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Put(kv.RandaoMixes, append(base_encoding.Encode64ToBytes4(256), 0), []byte{1})
+	}))
+	require.NoError(t, dump())
+	require.Empty(t, stateFiles(t, dirs, kv.RandaoMixes))
+	put(256, []byte{1})
+	require.ErrorContains(t, dump(), "slot 256: expected 32 bytes, got 1")
+	require.Empty(t, stateFiles(t, dirs, kv.RandaoMixes))
+	want := bytes.Repeat([]byte{1}, 32)
+	put(256, want)
+	require.NoError(t, dump())
+	words := readSegmentWords(t, snaptype.RandaoMixes.FileInfo(dirs.SnapCaplin, 0, 1000).Path)
+	require.Len(t, words, 1000)
+	require.Empty(t, words[255])
+	require.Equal(t, want, words[256])
+	require.Empty(t, words[257])
+}
+
 func writeCaplinStateSegment(t *testing.T, path string, words int) {
 	t.Helper()
 	c, err := seg.NewCompressor(t.Context(), "test", path, filepath.Dir(path), seg.DefaultCfg, log.LvlDebug, log.New())

@@ -353,3 +353,11 @@ func TestEthereumNewRefusesPBTImportMarker(t *testing.T) {
 	_, err = New(t.Context(), stack, &ethconfig.Config{}, nil, log.New(), nil)
 	require.ErrorContains(t, err, "commitment import-pbt")
 }
+
+func TestDevBeaconURL(t *testing.T) {
+	require.Equal(t, "http://127.0.0.1:5555", devBeaconURL("", "tcp"))
+	require.Equal(t, "http://127.0.0.1:5052", devBeaconURL(":5052", "tcp4"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL(":5052", "tcp6"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL("[::1]:5052", "tcp"))
+	require.Equal(t, "http://beacon:5052", devBeaconURL("beacon:5052", "tcp"))
+}
