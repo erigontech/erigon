@@ -58,6 +58,7 @@ func (bc *BlockContext) Rules(c *chain.Config) *chain.Rules {
 		IsHaber:            c.IsHaber(bc.BlockNumber, bc.Time),
 		IsPasteur:          c.IsPasteur(bc.BlockNumber, bc.Time),
 		IsJenner:           c.IsJenner(bc.BlockNumber, bc.Time),
+		IsHooke:            c.IsHooke(bc.BlockNumber, bc.Time),
 	}
 
 	if c.L2 != nil {

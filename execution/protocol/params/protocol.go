@@ -164,6 +164,8 @@ const (
 	DoubleSignEvidenceVerifyGas          uint64 = 10000
 	DoubleSignEvidenceVerifyPerByteGas   uint64 = 16
 	MilliTimestampGas                    uint64 = 20
+	MLDSA65VerifyGas                     uint64 = 9000
+	SLHDSASHA2128sVerifyGas              uint64 = 30000
 
 	Sha256BaseGas       uint64 = 60  // Base price for a SHA256 operation
 	Sha256PerWordGas    uint64 = 12  // Per-word price for a SHA256 operation
