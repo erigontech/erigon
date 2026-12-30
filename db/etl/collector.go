@@ -365,9 +365,8 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 		if key, value, err := provider.Next(); err == nil {
 			heapPush(h, &HeapElem{key, value, i})
 		} else /* we must have at least one entry per file */ {
-			eee := fmt.Errorf("%s: error reading first readers: n=%d current=%d provider=%s err=%w",
+			return fmt.Errorf("%s: error reading first readers: n=%d current=%d provider=%s err=%w",
 				logPrefix, len(providers), i, provider, err)
-			panic(eee)
 		}
 	}
 

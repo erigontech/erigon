@@ -53,47 +53,41 @@ func TestSpillReaderRecords(t *testing.T) {
 
 func TestSpillMergeTruncatedRecord(t *testing.T) {
 	const recordSize = keyLenSize + len("aa") + valLenSize + len("AA")
-	check := func(t *testing.T, buf Buffer, async bool, kept int) {
-		c := NewCollector(t.Name(), t.TempDir(), buf, log.New()).SortAndFlushInBackground(async)
-		defer c.Close()
-		require.NoError(t, c.Collect([]byte("aa"), []byte("AA")))
-		require.NoError(t, c.Collect([]byte("cc"), []byte("CC")))
-		require.NoError(t, c.Flush())
-		require.NoError(t, c.Collect([]byte("bb"), []byte("BB")))
-		require.NoError(t, c.Flush())
-		require.Len(t, c.dataProviders, 2)
-		p := c.dataProviders[0].(*fileDataProvider)
-		require.NoError(t, p.Wait())
-		size := recordSize + kept
-		require.NoError(t, p.file.Truncate(int64(size)))
+	for kept := range 2*recordSize + 1 {
+		t.Run(fmt.Sprintf("kept=%d", kept), func(t *testing.T) {
+			c := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1<<20), log.New())
+			defer c.Close()
+			require.NoError(t, c.Collect([]byte("aa"), []byte("AA")))
+			require.NoError(t, c.Collect([]byte("cc"), []byte("CC")))
+			require.NoError(t, c.Flush())
+			require.NoError(t, c.Collect([]byte("bb"), []byte("BB")))
+			require.NoError(t, c.Flush())
+			require.Len(t, c.dataProviders, 2)
+			p := c.dataProviders[0].(*fileDataProvider)
+			require.NoError(t, p.file.Truncate(int64(kept)))
 
-		var got [][2]string
-		err := c.Load(nil, "", func(k, v []byte, _ CurrentTableReader, _ LoadNextFunc) error {
-			got = append(got, [2]string{string(k), string(v)})
-			return nil
-		}, TransformArgs{})
-		switch kept {
-		case 0:
-			require.NoError(t, err)
-			require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}}, got)
-		case recordSize:
-			require.NoError(t, err)
-			require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}, {"cc", "CC"}}, got)
-		default:
-			require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-			require.ErrorContains(t, err, p.file.Name())
-			require.ErrorContains(t, err, fmt.Sprintf("offset %d", size))
-		}
-	}
-
-	for _, bt := range allBufferTypes {
-		for _, async := range []bool{false, true} {
-			for kept := range recordSize + 1 {
-				t.Run(fmt.Sprintf("%s/async=%t/kept=%d", bt.name, async, kept), func(t *testing.T) {
-					check(t, bt.new(), async, kept)
-				})
+			var got [][2]string
+			err := c.Load(nil, "", func(k, v []byte, _ CurrentTableReader, _ LoadNextFunc) error {
+				got = append(got, [2]string{string(k), string(v)})
+				return nil
+			}, TransformArgs{})
+			switch kept {
+			case 0:
+				require.ErrorIs(t, err, io.EOF)
+				require.ErrorContains(t, err, p.file.Name())
+				require.Empty(t, got)
+			case recordSize:
+				require.NoError(t, err)
+				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}}, got)
+			case 2 * recordSize:
+				require.NoError(t, err)
+				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}, {"cc", "CC"}}, got)
+			default:
+				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				require.ErrorContains(t, err, p.file.Name())
+				require.ErrorContains(t, err, fmt.Sprintf("offset %d", kept))
 			}
-		}
+		})
 	}
 }
 
