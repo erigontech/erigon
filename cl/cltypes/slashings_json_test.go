@@ -82,7 +82,7 @@ func TestBeaconBodyJSONRejectsIncompleteAttesterSlashing(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
 
-			require.Error(t, json.Unmarshal([]byte(`{"attester_slashings":[`+tc.input+`]}`), body))
+			require.Error(t, json.Unmarshal(bodyJSONWith(t, body, `{"attester_slashings":[`+tc.input+`]}`), body))
 		})
 	}
 }
@@ -101,7 +101,7 @@ func TestBeaconBodyJSONKeepsValidAttesterSlashingForkLimits(t *testing.T) {
 			input := `{"attester_slashings":[{"attestation_1":` + indexedAttestationJSON +
 				`,"attestation_2":` + indexedAttestationJSON + `}]}`
 
-			require.NoError(t, json.Unmarshal([]byte(input), body))
+			require.NoError(t, json.Unmarshal(bodyJSONWith(t, body, input), body))
 			require.Equal(t, 1, body.AttesterSlashings.Len())
 
 			slashing := body.AttesterSlashings.Get(0)
