@@ -120,7 +120,7 @@ func (f *forkGraphDisk) decodeBeaconStateFile(blockRoot common.Hash) (bs *state.
 	return bs, prevRoot, nil
 }
 
-// decodePatchedState streams the base of blockRoot's patch through the patch into a state.
+// decodePatchedState reads blockRoot's state from its patch and the full state that the patch points to.
 func (f *forkGraphDisk) decodePatchedState(blockRoot common.Hash) (*state.CachingBeaconState, *common.Hash, error) {
 	patchFile, err := f.fs.Open(getBeaconStatePatchFilename(blockRoot))
 	if err != nil {
@@ -133,11 +133,9 @@ func (f *forkGraphDisk) decodePatchedState(blockRoot common.Hash) (*state.Cachin
 	if err != nil {
 		return nil, nil, fmt.Errorf("%w, root: %x", err, blockRoot)
 	}
-	var baseRoot, stateRoot common.Hash
-	for _, root := range []*common.Hash{&baseRoot, &stateRoot} {
-		if _, err := io.ReadFull(patch, root[:]); err != nil {
-			return nil, nil, fmt.Errorf("failed to read patch header: %w, root: %x", err, blockRoot)
-		}
+	var baseRoot common.Hash
+	if _, err := io.ReadFull(patch, baseRoot[:]); err != nil {
+		return nil, nil, fmt.Errorf("failed to read patch header: %w, root: %x", err, blockRoot)
 	}
 
 	baseFile, err := f.fs.Open(getBeaconStateFilename(baseRoot))
@@ -163,14 +161,17 @@ func (f *forkGraphDisk) decodePatchedState(blockRoot common.Hash) (*state.Cachin
 	if !atEOF(patched) {
 		return nil, nil, fmt.Errorf("corrupt beacon state patch: bad end, root: %x, base: %x", blockRoot, baseRoot)
 	}
-	trailer, err := readStateRootTrailer(base)
-	if err != nil {
-		return nil, nil, fmt.Errorf("%w, base: %x", err, baseRoot)
+	// Both files must end with a state root and nothing after it. The patch comes last: its root is the one of this state.
+	var stateRoot *common.Hash
+	for _, r := range []io.Reader{base, patch} {
+		if stateRoot, err = readStateRootTrailer(r); err != nil {
+			return nil, nil, fmt.Errorf("%w, root: %x, base: %x", err, blockRoot, baseRoot)
+		}
+		if stateRoot == nil {
+			return nil, nil, fmt.Errorf("corrupt beacon state file: no previous state root, root: %x, base: %x", blockRoot, baseRoot)
+		}
 	}
-	if trailer == nil {
-		return nil, nil, fmt.Errorf("corrupt base beacon state file: no previous state root, base: %x", baseRoot)
-	}
-	return bs, &stateRoot, nil
+	return bs, stateRoot, nil
 }
 
 func readStateHeader(r io.Reader) (version byte, length uint64, err error) {
@@ -194,35 +195,28 @@ func readStateRootTrailer(r io.Reader) (*common.Hash, error) {
 	case err != nil:
 		return nil, fmt.Errorf("failed to read previous state root: %w", err)
 	}
-	var extra [1]byte
-	switch _, err := io.ReadFull(r, extra[:]); {
-	case err == nil:
-		return nil, errors.New("corrupt beacon state file: bytes after the previous state root")
-	case !errors.Is(err, io.EOF):
-		return nil, fmt.Errorf("failed to read past the previous state root: %w", err)
+	if !atEOF(r) {
+		return nil, errors.New("corrupt beacon state file: no clean end after the previous state root")
 	}
 	return &root, nil
 }
 
-// DumpBeaconStateOnDisk streams a beacon state to disk in ssz snappy format.
-// A forced dump writes the full state. Another dump does nothing for a stored root, and writes a patch only when the
-// current base is on disk, has the same fork version and is not of an older epoch.
+// DumpBeaconStateOnDisk streams a beacon state to disk. A forced dump writes the full state, another one may write a
+// patch. A state of an older epoch than the base is a patch too, so a reorg over an epoch boundary writes no full state.
 func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.CachingBeaconState, forced bool) error {
 	f.stateDumpLock.Lock()
 	defer f.stateDumpLock.Unlock()
-	if forced {
-		_, err := f.writeFullState(blockRoot, bs)
-		return err
-	}
-	if f.HasBeaconStateOnDisk(blockRoot) {
-		return nil
-	}
 	epoch := state.Epoch(bs)
-	if base := f.stateBase; base != nil && epoch <= base.epoch && bs.Version() == base.version && f.HasBeaconStateOnDisk(base.root) {
-		return f.writeStatePatch(blockRoot, bs)
+	if !forced {
+		if f.HasBeaconStateOnDisk(blockRoot) {
+			return nil
+		}
+		if base := f.stateBase; base != nil && epoch <= base.epoch && bs.Version() == base.version && f.HasBeaconStateOnDisk(base.root) {
+			return f.writeStatePatch(blockRoot, bs)
+		}
 	}
-	published, err := f.writeFullState(blockRoot, bs)
-	if !published {
+	published, err := f.publishStateFile(getBeaconStateFilename(blockRoot), blockRoot, bs, bs.EncodeSSZTo)
+	if forced || !published {
 		return err
 	}
 	base := &stateBase{root: blockRoot, epoch: epoch, version: bs.Version()}
@@ -233,29 +227,11 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 	return nil
 }
 
-func (f *forkGraphDisk) writeFullState(blockRoot common.Hash, bs *state.CachingBeaconState) (bool, error) {
-	return f.publishStateFile(getBeaconStateFilename(blockRoot), blockRoot, bs, func(w io.Writer) error {
-		if err := bs.EncodeSSZTo(w); err != nil {
-			log.Error("failed to write ssz state", "err", err)
-			return err
-		}
-		stateRoot := f.stateRootToWrite(blockRoot, bs)
-		if _, err := w.Write(stateRoot[:]); err != nil {
-			log.Error("failed to write previousStateRoot", "err", err)
-			return err
-		}
-		return nil
-	})
-}
-
 func (f *forkGraphDisk) writeStatePatch(blockRoot common.Hash, bs *state.CachingBeaconState) error {
 	base := f.stateBase
 	published, err := f.publishStateFile(getBeaconStatePatchFilename(blockRoot), blockRoot, bs, func(w io.Writer) error {
-		stateRoot := f.stateRootToWrite(blockRoot, bs)
-		for _, root := range []common.Hash{base.root, stateRoot} {
-			if _, err := w.Write(root[:]); err != nil {
-				return err
-			}
+		if _, err := w.Write(base.root[:]); err != nil {
+			return err
 		}
 		patch := &patchWriter{w: w, base: &base.spans}
 		if err := bs.EncodeSSZTo(patch); err != nil {
@@ -264,16 +240,13 @@ func (f *forkGraphDisk) writeStatePatch(blockRoot common.Hash, bs *state.Caching
 		return patch.close()
 	})
 	if published {
-		if f.patchBases == nil {
-			f.patchBases = make(map[common.Hash]common.Hash)
-		}
 		f.patchBases[blockRoot] = base.root
 	}
 	return err
 }
 
-// publishStateFile writes a snappy state file under a temporary name and renames it, so a failed write keeps the
-// previous file. It returns false, without an error, when the root is pruned.
+// publishStateFile writes a snappy state file (header, content, previous state root) under a temporary name and
+// renames it, so a failed write keeps the previous file. It returns false, without an error, when the root is pruned.
 func (f *forkGraphDisk) publishStateFile(filename string, blockRoot common.Hash, bs *state.CachingBeaconState, write func(io.Writer) error) (published bool, err error) {
 	if f.isPrunedRoot(blockRoot, bs) {
 		return false, nil
@@ -301,8 +274,11 @@ func (f *forkGraphDisk) publishStateFile(filename string, blockRoot common.Hash,
 	if err := write(sw); err != nil {
 		return false, err
 	}
+	stateRoot := f.stateRootToWrite(blockRoot, bs)
+	if _, err := sw.Write(stateRoot[:]); err != nil {
+		return false, err
+	}
 	if err := sw.Flush(); err != nil {
-		log.Error("failed to flush snappy writer", "err", err)
 		return false, err
 	}
 	closed = true

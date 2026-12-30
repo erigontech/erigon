@@ -178,5 +178,5 @@ func TestStatePatchIsSmall(t *testing.T) {
 
 	patch := requirePatchRoundTrip(t, base, next)
 
-	require.Less(t, len(patch), 32*patchStep)
+	require.Less(t, len(patch), 16*1024)
 }

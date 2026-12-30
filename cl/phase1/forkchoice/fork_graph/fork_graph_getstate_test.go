@@ -165,6 +165,7 @@ func TestGetState_MidEpochAnchor(t *testing.T) {
 			bRoot, err := blockB.Block.HashSSZ()
 			require.NoError(t, err)
 			graph.currentState = nil
+			graph.replayedStates.clear()
 			desc, err := graph.ReplayState(bRoot)
 			require.NoError(t, err)
 			require.NotNil(t, desc)

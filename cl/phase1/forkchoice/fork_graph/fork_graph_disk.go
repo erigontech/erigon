@@ -241,6 +241,7 @@ func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_d
 		rcfg:        rcfg,
 		syncedData:  syncedData,
 		children:    make(map[common.Hash]*validatedChildren),
+		patchBases:  make(map[common.Hash]common.Hash),
 	}
 	f.lowestAvailableBlock.Store(anchorState.Slot())
 	f.headers.Store(common.Hash(anchorRoot), &anchorHeader)
@@ -558,28 +559,34 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 		block, isSegmentPresent := f.GetBlock(currentIteratorRoot)
 		if !isSegmentPresent {
 			// check if it is in the header
-			if _, ok := f.GetHeader(currentIteratorRoot); ok {
-				copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
-				if err != nil {
-					if currentIteratorRoot == f.anchorRoot {
-						// Once currentState has moved on, this file is the only copy of the anchor state.
-						log.Warn("Could not read the anchor state file", "root", currentIteratorRoot, "err", err)
-					} else {
-						log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)
-					}
-					return nil, nil
-				}
-				continue
+			if _, ok := f.GetHeader(currentIteratorRoot); !ok {
+				log.Trace("Could not retrieve state: Missing header", "missing", currentIteratorRoot)
+				return nil, nil
 			}
-			log.Trace("Could not retrieve state: Missing header", "missing", currentIteratorRoot)
-			return nil, nil
+		} else if !addChainSegment {
+			// Block import does not use this cache: its result must not depend on earlier API requests.
+			if parent, ok := f.replayedStates.get(block.Block.ParentRoot); ok {
+				if parentCopy, copyErr := parent.Copy(); copyErr == nil {
+					copyReferencedState = parentCopy
+					blocksInTheWay = append(blocksInTheWay, block)
+					break
+				}
+			}
 		}
 		copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
 		if err != nil {
-			log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)
+			if !isSegmentPresent && currentIteratorRoot == f.anchorRoot {
+				// Once currentState has moved on, this file is the only copy of the anchor state.
+				log.Warn("Could not read the anchor state file", "root", currentIteratorRoot, "err", err)
+			} else {
+				log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)
+			}
 		}
 		if copyReferencedState != nil {
 			break
+		}
+		if !isSegmentPresent {
+			return nil, nil
 		}
 
 		// [Modified in Gloas:EIP7732 defer-payload] No need to track parent envelopes
@@ -877,8 +884,7 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	return
 }
 
-// releaseStateFiles drops the bookkeeping of the pruned roots and returns the state files to remove. The full state of
-// a pruned root stays while a kept patch needs it.
+// releaseStateFiles drops the bookkeeping of the pruned roots and returns the state files to remove.
 func (f *forkGraphDisk) releaseStateFiles(prunedRoots []common.Hash) []string {
 	f.stateDumpLock.Lock()
 	defer f.stateDumpLock.Unlock()

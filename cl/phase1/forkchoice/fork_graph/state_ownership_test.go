@@ -166,6 +166,61 @@ func TestReplayStateCacheSurvivesUnrelatedImport(t *testing.T) {
 	require.Equal(t, block.Block.StateRoot, common.Hash(secondRoot))
 }
 
+func TestReplayStateStartsFromTheCachedParentState(t *testing.T) {
+	graph, child, parent, wantParent := storedPatch(t)
+	wantChild, err := graph.readBeaconStateFromDisk(child)
+	require.NoError(t, err)
+	fs := &countingStateOpenFs{Fs: graph.fs}
+	graph.fs = fs
+	_, err = graph.ReplayState(parent)
+	require.NoError(t, err)
+	cachedParent, ok := graph.replayedStates.get(parent)
+	require.True(t, ok)
+	opens := fs.count()
+
+	got, err := graph.ReplayState(child)
+
+	require.NoError(t, err)
+	require.Equal(t, opens, fs.count(), "a state file was opened")
+	requireSameState(t, wantChild, got)
+	require.Equal(t, wantChild.PeekPreviousStateRoot(), got.PeekPreviousStateRoot())
+
+	require.NoError(t, got.SetValidatorBalance(0, 7))
+	requireSameState(t, wantParent, cachedParent)
+	require.Equal(t, wantParent.PeekPreviousStateRoot(), cachedParent.PeekPreviousStateRoot())
+	cachedChild, ok := graph.replayedStates.get(child)
+	require.True(t, ok)
+	requireSameState(t, wantChild, cachedChild)
+}
+
+func TestReplayStateWithAnotherCachedState(t *testing.T) {
+	// The cache holds the anchor, which is not the parent of child. Without the files of child and of its parent, the
+	// walk reaches the anchor and replays from the cache.
+	for name, grandparent := range map[string]bool{"not the parent": false, "grandparent": true} {
+		t.Run(name, func(t *testing.T) {
+			graph, child, parent, _ := storedPatch(t)
+			want, err := graph.readBeaconStateFromDisk(child)
+			require.NoError(t, err)
+			_, err = graph.ReplayState(graph.anchorRoot)
+			require.NoError(t, err)
+			opens := 1
+			if grandparent {
+				require.NoError(t, graph.fs.Remove(getBeaconStateFilename(child)))
+				require.NoError(t, graph.fs.Remove(getBeaconStatePatchFilename(parent)))
+				opens = 0
+			}
+			fs := &countingStateOpenFs{Fs: graph.fs}
+			graph.fs = fs
+
+			got, err := graph.ReplayState(child)
+
+			require.NoError(t, err)
+			require.Equal(t, opens, fs.count(), "state files opened")
+			requireSameState(t, want, got)
+		})
+	}
+}
+
 func TestReplayStatePruneDropsCachedRoot(t *testing.T) {
 	anchorState := state.New(&clparams.MainnetBeaconConfig)
 	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))

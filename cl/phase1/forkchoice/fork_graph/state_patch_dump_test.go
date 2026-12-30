@@ -20,10 +20,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
+	"slices"
 	"testing"
 
-	"github.com/golang/snappy"
 	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
@@ -36,7 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// headState returns a state that differs from from, at slot and with its own previous state root.
+// headState returns a copy of from at the given slot. id selects the validator that changes and the previous state root.
 func headState(t testing.TB, from *state.CachingBeaconState, slot uint64, id byte) *state.CachingBeaconState {
 	t.Helper()
 	st, err := from.Copy()
@@ -78,6 +77,7 @@ func TestDumpOneFullStatePerEpoch(t *testing.T) {
 	gloas := copyState(t, anchor)
 	require.NoError(t, gloas.UpgradeToGloas())
 
+	want := map[common.Hash]*state.CachingBeaconState{}
 	for i, step := range []struct {
 		slot uint64
 		from *state.CachingBeaconState
@@ -93,18 +93,16 @@ func TestDumpOneFullStatePerEpoch(t *testing.T) {
 		{slot: 35, from: gloas, full: true},
 		{slot: 36, from: gloas},
 	} {
-		id := byte(i + 1)
-		st := headState(t, step.from, step.slot, id)
-		want := copyState(t, st)
-		want.SetPreviousStateRoot(st.PeekPreviousStateRoot())
-		root := dumpHead(t, graph, id, st)
-
-		require.NoError(t, st.SetValidatorBalance(int(id), 7))
-		require.NoError(t, st.SetEffectiveBalanceForValidatorAtIndex(int(id), 7))
+		st := headState(t, step.from, step.slot, byte(i+1))
+		root := dumpHead(t, graph, byte(i+1), st)
+		want[root] = st
 
 		requireStored(t, graph, root, step.full, !step.full)
 		require.True(t, graph.HasBeaconStateOnDisk(root))
-		requireReadsBack(t, graph, root, want)
+	}
+	// Old patches are read after the base has changed.
+	for root, st := range want {
+		requireReadsBack(t, graph, root, st)
 	}
 }
 
@@ -208,7 +206,9 @@ func TestPatchDumpFailureLeavesNothing(t *testing.T) {
 
 		require.ErrorContains(t, graph.DumpBeaconStateOnDisk(root, next, false), "more fields than its base")
 
-		require.Len(t, dirNames(t, graph.fs), 2, "only the two full files")
+		files, err := afero.Glob(graph.fs, "*")
+		require.NoError(t, err)
+		require.Len(t, files, 2, "only the two full files")
 		require.Empty(t, graph.patchBases)
 	})
 }
@@ -243,8 +243,8 @@ func TestUnwrittenFullStateDoesNotBecomeTheBase(t *testing.T) {
 	})
 }
 
-// storedPatch holds two real blocks. The state after the second one is the full state, and the state after the first
-// one, of the epoch before, is its patch.
+// storedPatch dumps the states after two real blocks. It returns the graph, the root of the second state, which is
+// stored in full, the root of the first state, which is stored as a patch of the second one, and the first state.
 func storedPatch(t *testing.T) (graph *forkGraphDisk, baseRoot, patchRoot common.Hash, want *state.CachingBeaconState) {
 	t.Helper()
 	genesis := state.New(&clparams.MainnetBeaconConfig)
@@ -283,60 +283,73 @@ func readFile(t testing.TB, fs afero.Fs, name string) []byte {
 // rewrite changes the content of a file and keeps its snappy frames valid.
 func rewrite(t testing.TB, fs afero.Fs, name string, change func([]byte) []byte) {
 	t.Helper()
-	content, err := io.ReadAll(snappy.NewReader(bytes.NewReader(readFile(t, fs, name))))
-	require.NoError(t, err)
-	var out bytes.Buffer
-	w := snappy.NewBufferedWriter(&out)
-	_, err = w.Write(change(content))
-	require.NoError(t, err)
-	require.NoError(t, w.Close())
-	require.NoError(t, afero.WriteFile(fs, name, out.Bytes(), 0o644))
+	writeStateFile(t, fs, name, change(readStateFile(t, fs, name)))
 }
 
 // The last operation ends at the end of the state, so the decoder does not read the end of the patch.
 func TestPatchWithoutOneOperationIsRejected(t *testing.T) {
 	anchor := shareTestState(t)
 	graph := newStreamGraph(t, anchor, afero.NewMemMapFs())
-	dumpHead(t, graph, 1, headState(t, anchor, 1, 1))
-	next := headState(t, anchor, 2, 2)
+	base := headState(t, anchor, 1, 1)
+	require.NoError(t, base.AddEth1DataVote(cltypes.NewEth1Data()))
+	dumpHead(t, graph, 1, base)
+	next := headState(t, base, 2, 2)
+	next.ResetEth1DataVotes() // an operation that only drops base bytes
 	next.AppendPendingConsolidation(&solid.PendingConsolidation{SourceIndex: 1, TargetIndex: 2})
 	root := dumpHead(t, graph, 2, next)
 	requireReadsBack(t, graph, root, next)
 
 	name := getBeaconStatePatchFilename(root)
-	written := readFile(t, graph.fs, name)
-	for cut, change := range map[string]func([]byte) []byte{
-		"one operation": func(b []byte) []byte {
-			const first = 9 + 32 + 32 // the first operation follows the header and the two roots
-			end := first + 12 + int(binary.LittleEndian.Uint32(b[first+8:]))
-			return append(b[:first], b[end:]...)
-		},
-		"the end operation and the count": func(b []byte) []byte { return b[:len(b)-16] },
-		"the count":                       func(b []byte) []byte { return b[:len(b)-4] },
-	} {
-		t.Run(cut, func(t *testing.T) {
-			require.NoError(t, afero.WriteFile(graph.fs, name, written, 0o644))
-			rewrite(t, graph.fs, name, change)
+	content := readStateFile(t, graph.fs, name)
+	var ops [][2]int
+	for at, end := 9+32, false; !end; { // the first operation follows the header and the base root
+		skip, insert := binary.LittleEndian.Uint32(content[at+4:]), binary.LittleEndian.Uint32(content[at+8:])
+		next := at + 12 + int(insert)
+		ops = append(ops, [2]int{at, next})
+		at, end = next, skip == 0 && insert == 0
+	}
+	require.Greater(t, len(ops), 3)
+	require.Len(t, content, ops[len(ops)-1][1]+32, "the previous state root follows the end operation")
+	for i, op := range ops {
+		writeStateFile(t, graph.fs, name, slices.Delete(bytes.Clone(content), op[0], op[1]))
 
-			_, err := graph.readBeaconStateFromDisk(root)
-			require.Error(t, err)
-		})
+		_, err := graph.readBeaconStateFromDisk(root)
+		require.Error(t, err, "without operation %d of %d", i+1, len(ops))
 	}
 }
 
+// Snappy skips a frame whose type byte says that it can be skipped, without a checksum error.
+func TestPatchWithoutOneFrameIsRejected(t *testing.T) {
+	anchor := streamCorruptionState(t, &clparams.MainnetBeaconConfig, 20_000)
+	graph := newStreamGraph(t, anchor, afero.NewMemMapFs())
+	dumpHead(t, graph, 1, headState(t, anchor, 1, 1))
+	next := headState(t, anchor, 2, 2)
+	for i := range 20_000 {
+		require.NoError(t, next.SetValidatorBalance(i, uint64(i)))
+	}
+	root := dumpHead(t, graph, 2, next)
+	requireReadsBack(t, graph, root, next)
+
+	name := getBeaconStatePatchFilename(root)
+	raw := readFile(t, graph.fs, name)
+	frames := 0
+	// Each frame is a type byte, a 3-byte length and the payload. The first one identifies the stream.
+	for at := 10; at < len(raw); frames++ {
+		end := at + 4 + int(raw[at+1]) + int(raw[at+2])<<8 + int(raw[at+3])<<16
+		require.NoError(t, afero.WriteFile(graph.fs, name, slices.Delete(bytes.Clone(raw), at, end), 0o644))
+
+		_, err := graph.readBeaconStateFromDisk(root)
+		require.Error(t, err, "without frame %d", frames+1)
+		at = end
+	}
+	require.Greater(t, frames, 2)
+}
+
 func TestDamagedPatchOrBaseIsRejected(t *testing.T) {
-	// flip changes one byte near the middle. Some bytes of repeated data do not change what a file decodes to.
 	flip := func(t *testing.T, fs afero.Fs, name string) {
 		raw := readFile(t, fs, name)
-		for at := len(raw) / 2; at < len(raw); at++ {
-			raw[at] ^= 1
-			if _, err := io.ReadAll(snappy.NewReader(bytes.NewReader(raw))); err != nil {
-				require.NoError(t, afero.WriteFile(fs, name, raw, 0o644))
-				return
-			}
-			raw[at] ^= 1
-		}
-		t.Fatal("no byte to flip")
+		raw[len(raw)-1] ^= 1
+		require.NoError(t, afero.WriteFile(fs, name, raw, 0o644))
 	}
 	cut := func(t *testing.T, fs afero.Fs, name string, n int) {
 		raw := readFile(t, fs, name)
@@ -347,8 +360,8 @@ func TestDamagedPatchOrBaseIsRejected(t *testing.T) {
 			flip(t, fs, patch)
 		},
 		"truncated patch": func(t *testing.T, fs afero.Fs, _, patch string) { cut(t, fs, patch, 5) },
-		"patch without its end": func(t *testing.T, fs afero.Fs, _, patch string) {
-			rewrite(t, fs, patch, func(b []byte) []byte { return b[:len(b)-16] })
+		"patch without its previous state root": func(t *testing.T, fs afero.Fs, _, patch string) {
+			rewrite(t, fs, patch, func(b []byte) []byte { return b[:len(b)-32] })
 		},
 		"patch length above max": func(t *testing.T, fs afero.Fs, _, patch string) {
 			rewrite(t, fs, patch, func(b []byte) []byte {
@@ -358,6 +371,9 @@ func TestDamagedPatchOrBaseIsRejected(t *testing.T) {
 		},
 		"bytes after the patch": func(t *testing.T, fs afero.Fs, _, patch string) {
 			rewrite(t, fs, patch, func(b []byte) []byte { return append(b, 0) })
+		},
+		"bytes after the base": func(t *testing.T, fs afero.Fs, base, _ string) {
+			rewrite(t, fs, base, func(b []byte) []byte { return append(b, 0) })
 		},
 		"missing base":   func(t *testing.T, fs afero.Fs, base, _ string) { require.NoError(t, fs.Remove(base)) },
 		"truncated base": func(t *testing.T, fs afero.Fs, base, _ string) { cut(t, fs, base, 100) },
@@ -405,16 +421,15 @@ func TestReplayStateReadsAStateOfAnySlot(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			graph, _, patchRoot, want := storedPatch(t)
-			block, ok := graph.GetBlock(patchRoot)
-			require.True(t, ok)
-			require.NotZero(t, block.Block.Slot%4)
 			keepOnlyTheStoredState(t, graph, patchRoot)
 
-			got, err := graph.ReplayState(patchRoot)
+			for _, forImport := range []bool{false, true} {
+				got, err := graph.replayState(patchRoot, forImport)
 
-			require.NoError(t, err)
-			require.NotNil(t, got)
-			requireSameState(t, want, got)
+				require.NoError(t, err)
+				require.NotNil(t, got)
+				requireSameState(t, want, got)
+			}
 		})
 	}
 }

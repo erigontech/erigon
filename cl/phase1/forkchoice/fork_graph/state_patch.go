@@ -39,7 +39,7 @@ func (s *stateSpans) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
-// WriteValidators borrows v's chunks: after SharingSnapshot, v copies a chunk before its next write to it.
+// WriteValidators borrows v's chunks, see solid.ValidatorSet.SharingSnapshot.
 func (s *stateSpans) WriteValidators(v *solid.ValidatorSet) error {
 	return v.SharingSnapshot().EncodeSSZTo(spanChunks{s})
 }
@@ -52,21 +52,21 @@ func (c spanChunks) Write(b []byte) (int, error) {
 }
 
 // patchWriter takes the writes of a new state and writes to w the operations that turn base into it. An operation is
-// the offset in the new state, the number of base bytes to skip, the number of new bytes and the new bytes.
+// the number of base bytes to keep, the number to skip, the number of new bytes and the new bytes. The last operation
+// skips and adds nothing.
 type patchWriter struct {
 	w            io.Writer
 	base         *stateSpans
 	field, chunk int
-	offset       int
-	ops          uint32
+	keep         int // base bytes to keep before the next operation
 }
 
-func (p *patchWriter) op(offset, skip int, b []byte) error {
-	p.ops++
+func (p *patchWriter) op(skip int, b []byte) error {
 	var header [12]byte
-	binary.LittleEndian.PutUint32(header[:], uint32(offset))
+	binary.LittleEndian.PutUint32(header[:], uint32(p.keep))
 	binary.LittleEndian.PutUint32(header[4:], uint32(skip))
 	binary.LittleEndian.PutUint32(header[8:], uint32(len(b)))
+	p.keep = 0
 	if _, err := p.w.Write(header[:]); err != nil {
 		return err
 	}
@@ -75,21 +75,15 @@ func (p *patchWriter) op(offset, skip int, b []byte) error {
 }
 
 func (p *patchWriter) diff(old, b []byte) error {
-	for off := 0; off < len(b); off += patchStep {
-		end := min(off+patchStep, len(b))
-		if end <= len(old) && bytes.Equal(b[off:end], old[off:end]) {
-			continue
-		}
-		if err := p.op(p.offset+off, max(0, min(len(old), end)-off), b[off:end]); err != nil {
+	for len(old) > 0 || len(b) > 0 {
+		o, n := old[:min(patchStep, len(old))], b[:min(patchStep, len(b))]
+		if bytes.Equal(o, n) {
+			p.keep += len(n)
+		} else if err := p.op(len(o), n); err != nil {
 			return err
 		}
+		old, b = old[len(o):], b[len(n):]
 	}
-	if len(old) > len(b) {
-		if err := p.op(p.offset+len(b), len(old)-len(b), nil); err != nil {
-			return err
-		}
-	}
-	p.offset += len(b)
 	return nil
 }
 
@@ -122,30 +116,20 @@ func (p *patchWriter) WriteValidators(v *solid.ValidatorSet) error {
 // finishChunks skips the base chunks that the new state does not have.
 func (p *patchWriter) finishChunks() error {
 	for ; p.chunk < len(p.base.chunks); p.chunk++ {
-		if err := p.op(p.offset, len(p.base.chunks[p.chunk]), nil); err != nil {
+		if err := p.op(len(p.base.chunks[p.chunk]), nil); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// close writes the empty operation that ends a patch, then the number of operations before it. The count finds a
-// snappy frame that was lost without a checksum error.
 func (p *patchWriter) close() error {
-	var count [4]byte
-	binary.LittleEndian.PutUint32(count[:], p.ops)
-	if err := p.op(p.offset, 0, nil); err != nil {
-		return err
-	}
-	_, err := p.w.Write(count[:])
-	return err
+	return p.op(0, nil)
 }
 
 // patchReader streams the new state from base and the operations of a patch.
 type patchReader struct {
 	base, patch io.Reader
-	pos         int // the offset in the new state where the loaded operation ends
-	ops         uint32
 	// bytes left to copy from base, to drop from base and to take from patch
 	keep, skip, insert int
 	end                bool
@@ -190,25 +174,10 @@ func (r *patchReader) load() error {
 	if _, err := io.ReadFull(r.patch, header[:]); err != nil {
 		return noEOF(err)
 	}
-	offset := int(binary.LittleEndian.Uint32(header[:]))
+	r.keep = int(binary.LittleEndian.Uint32(header[:]))
 	r.skip = int(binary.LittleEndian.Uint32(header[4:]))
 	r.insert = int(binary.LittleEndian.Uint32(header[8:]))
-	if offset < r.pos {
-		return errors.New("corrupt patch: operation out of order")
-	}
-	r.keep, r.pos = offset-r.pos, offset+r.insert
-	if r.skip > 0 || r.insert > 0 {
-		r.ops++
-		return nil
-	}
-	var count [4]byte
-	if _, err := io.ReadFull(r.patch, count[:]); err != nil {
-		return noEOF(err)
-	}
-	if binary.LittleEndian.Uint32(count[:]) != r.ops || !atEOF(r.patch) {
-		return errors.New("corrupt patch: bad end")
-	}
-	r.end = true
+	r.end = r.skip == 0 && r.insert == 0
 	return nil
 }
 

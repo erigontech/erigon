@@ -18,6 +18,7 @@ package fork_graph
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -31,72 +32,46 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-// shortEpochGraph returns a graph over a small state, with 8 slots per epoch.
-func shortEpochGraph(t *testing.T, fs afero.Fs) (*forkGraphDisk, *state.CachingBeaconState) {
-	t.Helper()
+func TestDumpOfManyEpochsWithoutPrune(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.SlotsPerEpoch = 8
 	anchor := streamCorruptionState(t, &cfg, 64)
-	return newStreamGraph(t, anchor, fs), anchor
-}
-
-// longChain returns one state for each slot from 1 and its root.
-func longChain(t *testing.T, from *state.CachingBeaconState, slots int) (roots []common.Hash, states []*state.CachingBeaconState) {
-	t.Helper()
-	for slot := 1; slot <= slots; slot++ {
-		st := headState(t, from, uint64(slot), byte(slot%64))
-		roots, states = append(roots, common.Hash{0x88, byte(slot)}), append(states, st)
+	graph := newStreamGraph(t, anchor, afero.NewMemMapFs())
+	want := map[common.Hash]*state.CachingBeaconState{}
+	for slot := uint64(1); slot <= 103; slot++ {
+		root, st := common.Hash{0x88, byte(slot)}, headState(t, anchor, slot, byte(slot%64))
+		addBlock(graph, root, st)
+		require.NoError(t, graph.DumpBeaconStateOnDisk(root, st, false))
+		want[root] = st
+		full := slot == 1 || slot%8 == 0
+		requireStored(t, graph, root, full, !full)
 	}
-	return roots, states
-}
-
-func sameSSZ(want, got *state.CachingBeaconState) (bool, error) {
-	wantSSZ, err := want.EncodeSSZ(nil)
-	if err != nil {
-		return false, err
-	}
-	gotSSZ, err := got.EncodeSSZ(nil)
-	return bytes.Equal(wantSSZ, gotSSZ), err
-}
-
-func TestDumpsOverManyEpochsWithoutPrune(t *testing.T) {
-	const slots = 8 * 12
-	fs := afero.NewMemMapFs()
-	graph, anchor := shortEpochGraph(t, fs)
-	roots, states := longChain(t, anchor, slots)
-	for i, st := range states {
-		addBlock(graph, roots[i], st)
-		require.NoError(t, graph.DumpBeaconStateOnDisk(roots[i], st, false))
+	for root, st := range want {
+		requireReadsBack(t, graph, root, st)
 	}
 
-	fullPerEpoch := map[int]int{}
-	for i, root := range roots {
-		exists, err := afero.Exists(fs, getBeaconStateFilename(root))
-		require.NoError(t, err)
-		if exists {
-			fullPerEpoch[(i+1)/8]++
-		}
-		got, err := graph.readBeaconStateFromDisk(root)
-		require.NoError(t, err)
-		same, err := sameSSZ(states[i], got)
-		require.NoError(t, err)
-		require.True(t, same, "slot %d", i+1)
-	}
-	require.Equal(t, map[int]int{0: 1, 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 9: 1, 10: 1, 11: 1, 12: 1}, fullPerEpoch)
+	require.NoError(t, graph.Prune(100))
 
-	require.NoError(t, graph.Prune(slots-1))
-	require.ElementsMatch(t, []string{
-		getBeaconStateFilename(graph.anchorRoot),
-		getBeaconStateFilename(roots[87]), // slot 88, the base of the kept patch
-		getBeaconStatePatchFilename(roots[94]),
-		getBeaconStateFilename(roots[95]),
-	}, dirNames(t, fs))
+	left := []string{getBeaconStateFilename(graph.anchorRoot), getBeaconStateFilename(common.Hash{0x88, 96})}
+	for slot := byte(100); slot <= 103; slot++ {
+		left = append(left, getBeaconStatePatchFilename(common.Hash{0x88, slot}))
+		requireReadsBack(t, graph, common.Hash{0x88, slot}, want[common.Hash{0x88, slot}])
+	}
+	files, err := afero.Glob(graph.fs, "*")
+	require.NoError(t, err)
+	require.ElementsMatch(t, left, files)
 }
 
 func TestConcurrentDumpReadAndPrune(t *testing.T) {
 	const slots = 8 * 8
-	graph, anchor := shortEpochGraph(t, afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
-	roots, states := longChain(t, anchor, slots)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 8
+	anchor := streamCorruptionState(t, &cfg, 64)
+	graph := newStreamGraph(t, anchor, afero.NewBasePathFs(afero.NewOsFs(), t.TempDir()))
+	roots, states := make([]common.Hash, slots), make([]*state.CachingBeaconState, slots)
+	for i := range states {
+		roots[i], states[i] = common.Hash{0x88, byte(i + 1)}, headState(t, anchor, uint64(i+1), byte((i+1)%64))
+	}
 
 	var dumped, reads, prunes atomic.Int64
 	var wg sync.WaitGroup
@@ -135,7 +110,9 @@ func TestConcurrentDumpReadAndPrune(t *testing.T) {
 						return
 					}
 				} else {
-					if same, err := sameSSZ(states[i], got); err != nil || !same {
+					want, errWant := states[i].EncodeSSZ(nil)
+					ssz, errGot := got.EncodeSSZ(nil)
+					if err := errors.Join(errWant, errGot); err != nil || !bytes.Equal(want, ssz) {
 						t.Errorf("slot %d: wrong state, err: %v", i+1, err)
 						return
 					}

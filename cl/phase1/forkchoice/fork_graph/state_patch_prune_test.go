@@ -46,17 +46,6 @@ func addBlock(graph *forkGraphDisk, root common.Hash, st *state.CachingBeaconSta
 	graph.headers.Store(root, &cltypes.BeaconBlockHeader{Slot: st.Slot(), Root: st.PeekPreviousStateRoot()})
 }
 
-func dirNames(t testing.TB, fs afero.Fs) []string {
-	t.Helper()
-	files, err := afero.ReadDir(fs, ".")
-	require.NoError(t, err)
-	var names []string
-	for _, file := range files {
-		names = append(names, file.Name())
-	}
-	return names
-}
-
 // lockProbeFs records a removal that happens while a lock of the graph is held.
 type lockProbeFs struct {
 	afero.Fs
@@ -106,7 +95,9 @@ func TestPruneKeepsTheBaseOfAKeptPatch(t *testing.T) {
 	nextRoot := dumpHead(t, graph, 5, next)
 	require.NoError(t, graph.Prune(69))
 
-	require.ElementsMatch(t, []string{getBeaconStateFilename(graph.anchorRoot), getBeaconStateFilename(nextRoot)}, dirNames(t, fs))
+	files, err := afero.Glob(fs, "*")
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{getBeaconStateFilename(graph.anchorRoot), getBeaconStateFilename(nextRoot)}, files)
 	require.Empty(t, graph.patchBases)
 	require.Empty(t, graph.retiredBases)
 	require.Empty(t, fs.held, "removed while a lock was held")
