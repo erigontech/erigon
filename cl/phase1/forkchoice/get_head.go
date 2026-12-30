@@ -71,7 +71,7 @@ func (f *ForkChoiceStore) rlockStore(try bool) bool {
 }
 
 // accountWeights updates the weights of the validators, given the vote and given an head leaf.
-func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, blocks map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
+func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, viableUncut map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
 	curr := leaf
 	accumulated := uint64(0)
 	for curr != justifiedRoot {
@@ -80,7 +80,7 @@ func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, 
 			votes[curr] = 0 // make sure we don't double count
 		}
 		weights[curr] += accumulated
-		if header := blocks[curr]; header != nil {
+		if header := viableUncut[curr]; header != nil {
 			curr = header.ParentRoot
 			continue
 		}

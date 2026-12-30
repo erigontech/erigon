@@ -541,6 +541,7 @@ func newSimExecutor(config *chain.Config, db kv.TemporalRwDB, domains *execctx.S
 	return &parallelExecutor{
 		txExecutor: txExecutor{
 			cfg: ExecuteBlockCfg{
+				cache:       NewExecWorkerCache(),
 				chainConfig: config,
 				db:          db,
 				engine:      ethash.NewFaker(),
@@ -694,7 +695,7 @@ func TestParallelExecutorWorkerPoolSize(t *testing.T) {
 			chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 			pe := &parallelExecutor{
 				txExecutor: txExecutor{
-					cfg:    ExecuteBlockCfg{chainConfig: chainSpec.Config, db: db},
+					cfg:    ExecuteBlockCfg{chainConfig: chainSpec.Config, db: db, cache: NewExecWorkerCache()},
 					doms:   domains,
 					rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, log.New())),
 					logger: log.New(),
@@ -1497,6 +1498,7 @@ func newResumeTestExec(t *testing.T, db kv.TemporalRwDB, config *chain.Config) (
 	pe := &parallelExecutor{
 		txExecutor: txExecutor{
 			cfg: ExecuteBlockCfg{
+				cache:       NewExecWorkerCache(),
 				chainConfig: config,
 				db:          db,
 				engine:      ethash.NewFaker(),
