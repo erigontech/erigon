@@ -170,10 +170,9 @@ func (w *iiChunkWriter) put(key []byte, txNums []uint64) error {
 		return err
 	}
 	if bytes.Compare(last, seek[:]) >= 0 {
-		var v []byte
-		v, err = w.c.SeekBothRange(key, seek[:])
-		if err != nil {
-			return err
+		v, seekErr := w.c.SeekBothRange(key, seek[:])
+		if seekErr != nil {
+			return seekErr
 		}
 		return w.mergeFrom(key, seek[:], v, txNums)
 	}

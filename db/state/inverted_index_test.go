@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/stream/streamtest"
@@ -2082,6 +2083,36 @@ func TestInvertedIndexChunks(t *testing.T) {
 			requireIIChunks(t, tx, ii.ValuesTable, m)
 		}
 	})
+}
+
+type dupCursorSource struct {
+	kv.TemporalTx
+	tx kv.Tx
+}
+
+func (s dupCursorSource) CursorDupSort(table string) (kv.CursorDupSort, error) {
+	return s.tx.CursorDupSort(table)
+}
+
+func TestInvertedIndexOverlayMiddle(t *testing.T) {
+	db := mdbxtest.New(t, t.TempDir(), dbcfg.ChainDB)
+	tx := mdbxtest.BeginRw(t, db)
+	table := kv.TblLogAddressIdx
+	chunks := iiChunkModel{}
+	iiChunkAdd(t, tx, table, chunks, "k", 3, 70000)
+
+	overlay, err := membatchwithdb.NewMemoryBatch(dupCursorSource{tx: tx})
+	require.NoError(t, err)
+	defer overlay.Close()
+	cursor, err := overlay.RwCursorDupSort(table)
+	require.NoError(t, err)
+	defer cursor.Close()
+	writer := &iiChunkWriter{c: cursor}
+	require.NoError(t, writer.put([]byte("k"), []uint64{69999}))
+
+	merged, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{69999}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{69999, 70000}), merged)
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {
