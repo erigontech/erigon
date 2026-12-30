@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/containerd/cgroups/v3"
@@ -107,7 +108,7 @@ func TestCgroupV2MemoryLimitUnreadable(t *testing.T) {
 	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, "a", "memory.max"), 0o755)) // read fails with EISDIR
 
 	_, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a")
-	require.Error(t, err)
+	require.ErrorIs(t, err, syscall.EISDIR)
 }
 
 func TestCgroupV2MemoryLimitZeroIsALimit(t *testing.T) {
