@@ -109,6 +109,7 @@ func TestCheckKviTruncatedData(t *testing.T) {
 	}{
 		{"short value", size - 1},
 		{"missing value", header + int64(value)},
+		{"short key", header + int64(value) - 1},
 		{"missing pair", header + int64(key)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

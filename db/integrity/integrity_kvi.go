@@ -239,13 +239,18 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 
 	// Producer: scan kv file, emit sampled (key, offset) pairs to workers.
 	// Unsampled entries use Skip() for both key and value to avoid decompressing key bytes.
-	eg.Go(func() error {
+	eg.Go(func() (scanErr error) {
 		defer close(workCh)
 		sampler := sc.NewSampler()
 		logTicker := time.NewTicker(30 * time.Second)
 		defer logTicker.Stop()
 		var keyBuf []byte
 		var keyOffset uint64 // byte offset of the current key in the bitstream
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				scanErr = fmt.Errorf("%w: reading %s at key offset %d: %v", ErrIntegrity, kvFileName, keyOffset, recovered)
+			}
+		}()
 		for kvReader.HasNext() {
 			if keyCount == kvKeyCount {
 				return fmt.Errorf("%w: extra data after %d pairs in %s", ErrIntegrity, keyCount, kvFileName)
