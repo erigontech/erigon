@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"slices"
 	"strconv"
@@ -67,7 +68,13 @@ type bucketStore struct {
 	pruneFloor  atomic.Uint64
 	bucketLocks keyedLocks[uint64]
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
-	dropRows func(roots []common.Hash) error
+	dropRows    func(roots []common.Hash) error
+	wakeCleanup chan<- struct{}
+	kind        string // metric and log label of the cleanup worker
+	// pendingMu makes the pending gauge follow the retired directories: a rename and its count do not
+	// fall between the listing and the reset of the gauge.
+	pendingMu sync.Mutex
+	onPrune   func(uint64)
 }
 
 func (b *bucketStore) init(fs afero.Fs) {
@@ -298,14 +305,17 @@ func (b *bucketStore) stream(w io.Writer, slot uint64, root common.Hash, idx uin
 // cannot be read is skipped, since its sidecars cannot be served either, but when no readable
 // bucket holds a sidecar the first read error is returned, so an unreadable store is not
 // mistaken for an empty one.
-func (b *bucketStore) earliestStoredSlot(lowest func(dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
+func (b *bucketStore) earliestStoredSlot(ctx context.Context, lowest func(ctx context.Context, dir string) (slot uint64, found bool, err error)) (slot uint64, found bool, err error) {
 	buckets, err := b.buckets()
 	if err != nil {
 		return 0, false, err
 	}
 	var firstErr error
 	for _, bucket := range buckets {
-		slot, stored, err := lowest(strconv.FormatUint(bucket, 10))
+		slot, stored, err := lowest(ctx, strconv.FormatUint(bucket, 10))
+		if stopErr := ctx.Err(); stopErr != nil {
+			return 0, false, stopErr
+		}
 		if err != nil {
 			log.Warn("[blob_storage] skipping unreadable column bucket", "bucket", bucket, "err", err)
 			if firstErr == nil {
@@ -341,45 +351,65 @@ func (b *bucketStore) buckets() ([]uint64, error) {
 	return buckets, nil
 }
 
-func isStoredSidecar(f os.FileInfo) bool {
+func isStoredSidecar(f fs.DirEntry) bool {
 	return !f.IsDir() && !strings.HasSuffix(f.Name(), tmpSuffix)
 }
 
-func (b *bucketStore) pruneBetween(keepBelow, slot uint64) error {
-	if slot == 0 {
-		return nil
-	}
+func (b *bucketStore) advancePruneFloor(ctx context.Context, slot uint64) ([]uint64, uint64, error) {
 	b.pruneMutex.Lock()
+	defer b.pruneMutex.Unlock()
 	buckets, err := b.buckets()
 	if err != nil {
-		b.pruneMutex.Unlock()
-		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+		return nil, 0, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
 	}
 	if slot > b.pruneFloor.Load() {
 		b.pruneFloor.Store(slot)
 	}
-	effectiveFloor := b.pruneFloor.Load()
-	b.pruneMutex.Unlock()
+	cutoff := b.pruneFloor.Load() / subdivisionSlot
+	// A retry can still remove whole buckets up to the old boundary after a
+	// clock rollback. Inside the retained bucket only the current cutoff applies.
+	if b.onPrune != nil {
+		b.onPrune(max(slot, cutoff*subdivisionSlot))
+	}
+	return buckets, cutoff, nil
+}
 
-	cutoff := effectiveFloor / subdivisionSlot
+func (b *bucketStore) pruneBetween(ctx context.Context, keepBelow, slot uint64) error {
+	if slot == 0 {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+	}
+	buckets, cutoff, err := b.advancePruneFloor(ctx, slot)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+	}
+
 	if cutoff == 0 {
 		return nil
 	}
 	var firstErr error
 	for _, bucket := range buckets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if bucket >= cutoff || bucket < keepBelow/subdivisionSlot {
 			continue
 		}
-		if err := b.removeBucket(bucket, strconv.FormatUint(bucket, 10)); err != nil && firstErr == nil {
+		if err := b.removeBucket(ctx, bucket, strconv.FormatUint(bucket, 10)); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
 	return firstErr
 }
 
-func (b *bucketStore) removeBucket(bucket uint64, name string) error {
+func (b *bucketStore) removeBucket(ctx context.Context, bucket uint64, name string) error {
 	if b.dropRows != nil {
-		roots, err := b.bucketRoots(name)
+		roots, err := b.bucketRoots(ctx, name)
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}
@@ -391,10 +421,13 @@ func (b *bucketStore) removeBucket(bucket uint64, name string) error {
 		}
 	}
 	defer b.bucketLocks.lock(bucket).unlock()
+	if b.wakeCleanup != nil {
+		return b.retireBucket(name)
+	}
 	return b.fs.RemoveAll(name)
 }
 
-func (b *bucketStore) bucketRoots(dir string) ([]common.Hash, error) {
+func (b *bucketStore) bucketRoots(ctx context.Context, dir string) ([]common.Hash, error) {
 	f, err := b.fs.Open(dir)
 	if err != nil {
 		return nil, err
@@ -403,6 +436,9 @@ func (b *bucketStore) bucketRoots(dir string) ([]common.Hash, error) {
 	seen := map[common.Hash]struct{}{}
 	var roots []common.Hash
 	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		names, err := f.Readdirnames(listBatch)
 		for _, name := range names {
 			hex, _, _ := strings.Cut(name, "_")

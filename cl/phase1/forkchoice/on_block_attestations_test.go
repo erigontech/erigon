@@ -19,6 +19,7 @@ package forkchoice
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -97,8 +98,8 @@ func countLatestMessages(store *ForkChoiceStore) int {
 }
 
 // OnBlock alone must leave the store as the on_block step of the spec fork choice tests does: on_block followed by
-// on_attestation(is_from_block=True) for every attestation in the body. The reference store discards the
-// votes its OnBlock applied and applies them again through OnAttestation with the block as its head.
+// on_attestation(is_from_block=True) for every attestation in the body, and only then on_attester_slashing for every
+// attester slashing. So the reference store applies the votes without the equivocations of the block.
 func TestOnBlockAppliesBodyAttestations(t *testing.T) {
 	imports := []struct {
 		name   string
@@ -138,8 +139,10 @@ func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeacon
 	want := newBlockAttestationStore(t, blocks, anchor, true)
 	for _, block := range blocks {
 		applied := snapshotLatestMessages(want.latestMessages)
+		equivocating := slices.Clone(want.equivocatingIndicies)
 		require.NoError(t, want.OnBlock(t.Context(), block, false, true, false))
 		want.latestMessages = restoreLatestMessages(applied)
+		want.equivocatingIndicies, equivocating = equivocating, want.equivocatingIndicies
 		blockRoot, err := block.Block.HashSSZ()
 		require.NoError(t, err)
 		headState, err := want.GetStateAtBlockRoot(blockRoot)
@@ -149,6 +152,7 @@ func gossipedBodyAttestations(t *testing.T, load func() ([]*cltypes.SignedBeacon
 			_ = want.OnAttestation(attestation, true, false)
 			return true
 		})
+		want.equivocatingIndicies = equivocating
 	}
 	require.NotZero(t, countLatestMessages(want))
 	return snapshotLatestMessages(want.latestMessages)

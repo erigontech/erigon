@@ -24,35 +24,26 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
-func BenchmarkAddPendingDepositsAndHash(b *testing.B) {
+func BenchmarkAddPendingDepositsUnchanged(b *testing.B) {
 	blockRoot := common.Hash{0x01}
 	parentRoot := common.Hash{0x02}
 	store := newPendingListsTestStore(b, map[common.Hash]*cltypes.BeaconBlockHeader{
 		blockRoot: {ParentRoot: parentRoot},
 	})
-	parent := solid.NewPendingDepositList(store.beaconCfg)
-	if _, err := parent.HashSSZ(); err != nil {
-		b.Fatal(err)
-	}
-	store.pendingDeposits.Add(parentRoot, parent)
-	source := solid.NewPendingDepositList(store.beaconCfg)
+	deposits := solid.NewPendingDepositList(store.beaconCfg)
 	for i := range 16_532 {
-		source.Append(&solid.PendingDeposit{Amount: uint64(i), Slot: uint64(i)})
+		deposits.Append(&solid.PendingDeposit{Amount: uint64(i), Slot: uint64(i)})
 	}
-	if _, err := source.HashSSZ(); err != nil {
-		b.Fatal(err)
-	}
+	store.pendingDeposits.Add(parentRoot, deposits.ShallowCopy())
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := store.addPendingDeposits(blockRoot, source); err != nil {
-			b.Fatal(err)
-		}
-		stored, ok := store.GetPendingDeposits(blockRoot)
-		if !ok {
+		// A Gloas post-state holds only the progressive root, so its copy has no cached HashSSZ root.
+		b.StopTimer()
+		source := deposits.ShallowCopy()
+		b.StartTimer()
+		store.addPendingDeposits(blockRoot, source)
+		if _, ok := store.GetPendingDeposits(blockRoot); !ok {
 			b.Fatal("pending deposits were not stored")
-		}
-		if _, err := stored.HashSSZ(); err != nil {
-			b.Fatal(err)
 		}
 	}
 }

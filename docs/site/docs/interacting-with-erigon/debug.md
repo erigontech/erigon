@@ -231,7 +231,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_accountRange","params":["0xaaaa
 
 | Type   | Description                                        |
 | ------ | -------------------------------------------------- |
-| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: where the next page starts, omitted on the last page |
+| Object | `root`: state root, hex without `0x`. `accounts`: map from address to `{balance, nonce, root, codeHash, code, storage, address, key}`, where `balance` is a decimal string, `nonce` a JSON number, `key` the keccak256 hash of the address, and `code` and `storage` are omitted when excluded or empty. `next`: the address where the next page starts, in hex, to pass as `start`; omitted on the last page |
 
 ### debug\_accountAt
 
@@ -583,7 +583,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 
 ### debug\_executionWitness
 
-Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx).
+Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx). On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 
