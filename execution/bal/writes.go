@@ -17,6 +17,7 @@
 package bal
 
 import (
+	"iter"
 	"slices"
 
 	"github.com/holiman/uint256"
@@ -87,4 +88,32 @@ func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, 
 		}
 	}
 	return writes
+}
+
+func ChangedKeysAfter(list types.BlockAccessList, after int64, end uint32) iter.Seq2[accounts.Address, accounts.StorageKey] {
+	return func(yield func(accounts.Address, accounts.StorageKey) bool) {
+		for i := range list {
+			ac := &list[i]
+			addr := accounts.InternAddress(ac.Address)
+			_, balance := changedIn(ac.BalanceChanges, after, end)
+			_, nonce := changedIn(ac.NonceChanges, after, end)
+			_, code := changedIn(ac.CodeChanges, after, end)
+			touched := balance || nonce || code
+			if touched && !yield(addr, accounts.NilKey) {
+				return
+			}
+			for _, slot := range ac.StorageChanges {
+				if _, ok := changedIn(slot.Changes, after, end); !ok {
+					continue
+				}
+				if !touched && !yield(addr, accounts.NilKey) {
+					return
+				}
+				if !yield(addr, slot.Slot) {
+					return
+				}
+				touched = true
+			}
+		}
+	}
 }

@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -586,7 +587,7 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 		return
 	}
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil {
-		cc.prefetchWrites(bal.ToWriteSet(req.bal, math.MaxUint32))
+		cc.prefetchBAL(req.bal)
 	}
 	mode := calcModeIncremental
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && dbg.BALDrivenCommitment {
@@ -748,6 +749,17 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 	return after, nil
 }
 
+func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after int64, end uint32) {
+	cc.initTouched()
+	for a, k := range bal.ChangedKeysAfter(list, after, end) {
+		if k.IsNil() {
+			cc.addTouchedAccount(a, nil)
+		} else {
+			cc.addTouchedSlot(a, k, cc.touchedSlots(a))
+		}
+	}
+}
+
 // computeRootFromBAL folds the BAL block's touched keys (up to maxTxIndex) straight
 // from its BAL-seeded version map via emitTouched, into a fresh updates buffer, and
 // computes the root at t. Shared by the block-end compute-ahead and the mid-block step
@@ -773,7 +785,7 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 		cc.clearFoldedKeys()
 	}
 	cc.balBlock = true
-	cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
+	cc.accumulateBAL(req.bal, afterTxIndex, maxTxIndex)
 	err := cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	cc.clearFoldedKeys()
 	if err != nil {

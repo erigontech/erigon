@@ -128,3 +128,30 @@ func TestBALFold_AbsentAccountHasNoLeaf(t *testing.T) {
 	_, emitted := got[acctPlainKey(transient)]
 	assert.False(t, emitted, "no leaf may be emitted for an account the BAL folded away")
 }
+
+func TestAccumulateBALMatchesWriteSet(t *testing.T) {
+	list := types.BlockAccessList{
+		{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 0}, {Index: 4}}},
+		{Address: common.Address{2}, NonceChanges: []*types.NonceChange{{Index: 2}}},
+		{Address: common.Address{3}, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{1}}, {Index: 3}}},
+		{Address: common.Address{4}, StorageChanges: []types.SlotChanges{
+			{Slot: accounts.ZeroKey, Changes: []*types.StorageChange{{Index: 2}, {Index: 5}}},
+			{Slot: accounts.InternKey(common.Hash{1}), Changes: []*types.StorageChange{{Index: 3}}},
+		}},
+		{Address: common.Address{5}, StorageReads: []common.Hash{{2}}},
+	}
+	got := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer got.updates.Close()
+	want := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer want.updates.Close()
+	for end := uint32(0); end <= 5; end++ {
+		for start := int64(-1); start <= int64(end); start++ {
+			got.clearTouched()
+			want.clearTouched()
+			got.accumulateBAL(list, start, end)
+			want.accumulateTouched(bal.ToWriteSetAfter(list, start, end), nil)
+			require.Equal(t, want.touchedAccounts, got.touchedAccounts, "accounts in (%d, %d]", start, end)
+			require.Equal(t, want.touchedStorage, got.touchedStorage, "slots in (%d, %d]", start, end)
+		}
+	}
+}

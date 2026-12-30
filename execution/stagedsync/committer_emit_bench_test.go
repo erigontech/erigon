@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -56,5 +57,23 @@ func BenchmarkEmitTouched(b *testing.B) {
 		if err := cc.emitTouched(vm.View(txs+1, nil), u); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func BenchmarkAccumulateBAL(b *testing.B) {
+	list := make(types.BlockAccessList, 2048)
+	for i := range list {
+		ac := &list[i]
+		binary.BigEndian.PutUint64(ac.Address[12:], uint64(i+1))
+		ac.BalanceChanges = []*types.BalanceChange{{Index: 1}, {Index: 3}}
+		ac.NonceChanges = []*types.NonceChange{{Index: 1}}
+		ac.StorageChanges = []types.SlotChanges{{Slot: accounts.ZeroKey, Changes: []*types.StorageChange{{Index: 2}}}}
+	}
+	cc := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer cc.updates.Close()
+	b.ReportAllocs()
+	for b.Loop() {
+		cc.clearTouched()
+		cc.accumulateBAL(list, 1, 3)
 	}
 }
