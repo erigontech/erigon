@@ -33,13 +33,17 @@ import (
 
 // The rules claimed here, as the spec declares them.
 var _ = traced.Lookup_Reacquisition
+var _ = traced.Lookup_a_range_containing_the_cut_is_rebuilt
 var _ = traced.Lookup_a_wanted_range_above_the_unwind_is_rebuilt
 var _ = traced.Lookup_a_wanted_range_below_the_unwind_is_refetched
 var _ = traced.Lookup_an_unwanted_range_is_withdrawn
 var _ = traced.Lookup_an_unwind_lowers_the_retention_floor
+var _ = traced.Lookup_only_a_range_wholly_below_the_cut_is_refetched
 var _ = traced.Lookup_reacquire
+var _ = traced.Lookup_reacquireRange
 var _ = traced.Lookup_retentionFloor
+var _ = traced.Lookup_the_first_coordinate_misreads_a_straddling_range
 var _ = traced.Lookup_the_replay_span_is_rebuilt_whatever_retention_wants
 
-// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
+// Lookup.Reacquisition, Lookup.a_range_containing_the_cut_is_rebuilt, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.only_a_range_wholly_below_the_cut_is_refetched, Lookup.reacquire, Lookup.reacquireRange, Lookup.retentionFloor, Lookup.the_first_coordinate_misreads_a_straddling_range, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
 var _ = (*Ethereum).produceRefillRange

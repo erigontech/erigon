@@ -1660,6 +1660,50 @@ theorem an_unwanted_range_is_withdrawn
     reacquire wanted boundary c = Reacquisition.withdrawn := by
   simp [reacquire, hwanted, Nat.not_le.mpr hbelow]
 
+/-! ### Reacquisition is asked of a range, not of where the range starts
+
+    A derived file covers a range, and a cut lands inside one of them. Reading
+    the disposition off the range's first coordinate calls such a file "below
+    the boundary" and sends the node to the network for it; what comes back
+    carries the content past the cut, which is the content the cut removed. -/
+
+/-- How a removed range is reacquired, asked of the whole range `[first, past)`.
+    A range reaching past the boundary is the node's: part of its content lies
+    inside the replayed span, and a supplier's copy carries that part. -/
+def reacquireRange (wanted : Nat -> Bool) (boundary first past : Nat) : Reacquisition :=
+  if boundary < past then Reacquisition.rebuild
+  else if wanted first then Reacquisition.refetch
+  else Reacquisition.withdrawn
+
+/-- **A range that contains the cut is rebuilt, not refetched.** Stated against
+    its mistake: such a range starts below the boundary, so asking where it
+    starts answers `refetch`, and the copy that comes back reintroduces the
+    content above the cut that the cut had just removed. -/
+theorem a_range_containing_the_cut_is_rebuilt
+    (wanted : Nat -> Bool) (boundary first past : Nat)
+    (_hbelow : first < boundary) (habove : boundary < past) :
+    reacquireRange wanted boundary first past = Reacquisition.rebuild := by
+  simp [reacquireRange, habove]
+
+/-- **Only a range wholly below the cut is refetched.** Re-execution starts at
+    the boundary and runs forward, so a range ending at or before it is one
+    nothing replays. -/
+theorem only_a_range_wholly_below_the_cut_is_refetched
+    (wanted : Nat -> Bool) (boundary first past : Nat)
+    (hwanted : wanted first = true) (hwholly : past ≤ boundary) :
+    reacquireRange wanted boundary first past = Reacquisition.refetch := by
+  simp [reacquireRange, hwanted, Nat.not_lt.mpr hwholly]
+
+/-- **The first coordinate misreads a range that contains the cut.** The two
+    readings disagree exactly where it matters, which is why the range is what
+    gets asked. -/
+theorem the_first_coordinate_misreads_a_straddling_range
+    (wanted : Nat -> Bool) (boundary first past : Nat)
+    (hwanted : wanted first = true)
+    (hbelow : first < boundary) (habove : boundary < past) :
+    reacquire wanted boundary first ≠ reacquireRange wanted boundary first past := by
+  simp [reacquire, reacquireRange, hwanted, habove, Nat.not_le.mpr hbelow]
+
 /-- Whether the cut still bounds what the node fetches: it does until the
     node's own replay has reached the target it cut to. -/
 def cutStands (boundary produced : Nat) : Bool := decide (produced < boundary)

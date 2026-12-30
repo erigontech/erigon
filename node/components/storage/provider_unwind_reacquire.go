@@ -23,7 +23,7 @@ const (
 	// ReacquireWithdrawn means the range is no longer wanted, so the node
 	// stops claiming it rather than leaving it missing.
 	ReacquireWithdrawn Reacquisition = iota
-	// ReacquireRefetch means from the network: the range starts below the
+	// ReacquireRefetch means from the network: the range ends at or below the
 	// unwind boundary, which re-execution never reaches.
 	ReacquireRefetch
 	// ReacquireRebuild means locally: the range lies inside the span the
@@ -44,17 +44,22 @@ func (r Reacquisition) String() string {
 	}
 }
 
-// reacquisitionFor says where a removed file's range comes back from. Which
-// side of the unwind boundary the range starts on decides it: re-execution
-// begins at the boundary and runs forward, so it never reaches a range below
-// it.
+// reacquisitionFor says where a removed file's range comes back from. Whether
+// the range reaches past the unwind boundary decides it: re-execution begins at
+// the boundary and runs forward, so it reaches every range ending above it and
+// none ending below.
+//
+// Asked of the whole range rather than of where it starts, and in txNums rather
+// than steps, because a target inside a step is a boundary no step coordinate
+// can express. A range holding content above the boundary is this node's: a
+// supplier's copy carries that content, which is what the cut removed.
 //
 // The boundary is asked first. Execution recovers a set and cannot replay a
 // span while skipping one range inside it, so retention has no say there;
 // asking what the node wants first would let the floor take a range out of the
 // set the replay is restoring.
-func reacquisitionFor(wanted bool, fromStep, boundaryStep uint64) Reacquisition {
-	if fromStep >= boundaryStep {
+func reacquisitionFor(wanted bool, pastTxNum, boundaryTxNum uint64) Reacquisition {
+	if pastTxNum > boundaryTxNum {
 		return ReacquireRebuild
 	}
 	if wanted {

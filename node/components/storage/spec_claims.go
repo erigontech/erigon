@@ -74,6 +74,7 @@ var _ = traced.Lookup_a_namespace_that_reads_itself_never_reaches_a_source
 var _ = traced.Lookup_a_naming_read_off_the_name_ignores_residency
 var _ = traced.Lookup_a_plan_that_is_not_offered_reads_either_half
 var _ = traced.Lookup_a_production_outweighs_any_number_of_fetches
+var _ = traced.Lookup_a_range_containing_the_cut_is_rebuilt
 var _ = traced.Lookup_a_range_past_a_standing_cut_is_not_fetched
 var _ = traced.Lookup_a_record_at_the_start_makes_the_checks_agree
 var _ = traced.Lookup_a_source_is_reached_in_one_step
@@ -120,6 +121,7 @@ var _ = traced.Lookup_offerOf
 var _ = traced.Lookup_offerStands
 var _ = traced.Lookup_offered
 var _ = traced.Lookup_one_set_lets_the_fill_satisfy_the_gate
+var _ = traced.Lookup_only_a_range_wholly_below_the_cut_is_refetched
 var _ = traced.Lookup_only_an_optional_namespace_may_be_disabled
 var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
@@ -128,6 +130,7 @@ var _ = traced.Lookup_producing_is_the_last_resort
 var _ = traced.Lookup_reachesSource
 var _ = traced.Lookup_reaching_a_supplier_that_offers_it_answers_value
 var _ = traced.Lookup_reacquire
+var _ = traced.Lookup_reacquireRange
 var _ = traced.Lookup_readWith
 var _ = traced.Lookup_recourse
 var _ = traced.Lookup_refusing_everything_requires_an_empty_offer
@@ -138,6 +141,7 @@ var _ = traced.Lookup_satisfies
 var _ = traced.Lookup_teardownAt
 var _ = traced.Lookup_the_archive_half_answers_whether_offered_or_not
 var _ = traced.Lookup_the_cut_stops_bounding_once_the_replay_reaches_it
+var _ = traced.Lookup_the_first_coordinate_misreads_a_straddling_range
 var _ = traced.Lookup_the_first_record_is_not_the_coverage_start
 var _ = traced.Lookup_the_first_that_can_run_need_not_be_the_cheapest
 var _ = traced.Lookup_the_gate_matches_acquisition_only_without_recourse
@@ -187,7 +191,7 @@ var _ = (*Provider).withdrawNamespaces
 // Availability.settle, Availability.waiting_does_not_resolve_a_hole, Availability.waiting_resolves_an_arriving_member
 var _ = asPause
 
-// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
+// Lookup.Reacquisition, Lookup.a_range_containing_the_cut_is_rebuilt, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.only_a_range_wholly_below_the_cut_is_refetched, Lookup.reacquire, Lookup.reacquireRange, Lookup.retentionFloor, Lookup.the_first_coordinate_misreads_a_straddling_range, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
 var _ = coalesceRefills
 
 // Retention.a_consumer_fetches_nothing_below_its_frontier, Retention.an_offer_does_not_widen_read_retention, Retention.fetchable, Retention.narrowing_the_fetch_keeps_every_readable_member
@@ -217,7 +221,7 @@ var _ = offerCoversHistory
 // Lookup.Acquire, Lookup.Cost, Lookup.HoldsTyped, Lookup.a_holding_requirement_refuses_what_an_offer_answers, Lookup.a_namespace_answer_can_overstate_a_type, Lookup.a_production_outweighs_any_number_of_fetches, Lookup.acquire, Lookup.acquired, Lookup.an_unheld_dependency_is_met_by_an_offer, Lookup.cheaper, Lookup.heldGate, Lookup.holding_is_the_no_op_case, Lookup.namespaceAnswer, Lookup.nothing_brings_about_what_has_no_source, Lookup.nothing_to_bring_about_is_the_cheapest, Lookup.producing_is_the_last_resort, Lookup.the_first_that_can_run_need_not_be_the_cheapest, Lookup.the_gate_matches_acquisition_only_without_recourse
 var _ = ownHistoryResidency
 
-// Lookup.Reacquisition, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.reacquire, Lookup.retentionFloor, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
+// Lookup.Reacquisition, Lookup.a_range_containing_the_cut_is_rebuilt, Lookup.a_wanted_range_above_the_unwind_is_rebuilt, Lookup.a_wanted_range_below_the_unwind_is_refetched, Lookup.an_unwanted_range_is_withdrawn, Lookup.an_unwind_lowers_the_retention_floor, Lookup.only_a_range_wholly_below_the_cut_is_refetched, Lookup.reacquire, Lookup.reacquireRange, Lookup.retentionFloor, Lookup.the_first_coordinate_misreads_a_straddling_range, Lookup.the_replay_span_is_rebuilt_whatever_retention_wants
 var _ = reacquisitionFor
 
 // Lookup.Core, Lookup.Document, Lookup.Qualified, Lookup.Readable, Lookup.Recourse, Lookup.Section, Lookup.Source, Lookup.Window, Lookup.a_core_document_reads_without_the_extension, Lookup.a_core_namespace_fails_rather_than_narrowing, Lookup.a_cycle_in_one_branch_never_reaches_a_source, Lookup.a_cycle_of_two_never_reaches_a_source, Lookup.a_lapse_that_reaches_the_catalogue_answers_absent, Lookup.a_lapsed_window_withdraws_the_supplier_not_the_catalogue, Lookup.a_namespace_that_reads_itself_never_reaches_a_source, Lookup.a_naming_read_off_the_name_ignores_residency, Lookup.a_source_is_reached_in_one_step, Lookup.a_source_reached_by_two_paths_still_reaches, Lookup.a_window_stands_exactly_until_its_deadline, Lookup.an_extension_in_the_core_document_breaks_the_core_reader, Lookup.an_offer_without_a_window_never_lapses, Lookup.an_unknown_section_rejects_the_whole_document, Lookup.documentFor, Lookup.independentOfResidency, Lookup.naming_from_residency_unnames_an_absent_type, Lookup.offerStands, Lookup.only_an_optional_namespace_may_be_disabled, Lookup.reachesSource, Lookup.readWith, Lookup.recourse, Lookup.releasing_a_source_strands_what_reads_it, Lookup.the_namespace_names_the_document, Lookup.two_namespaces_do_not_share_a_document, Lookup.types_of_one_namespace_share_a_document

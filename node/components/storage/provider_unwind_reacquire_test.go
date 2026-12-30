@@ -24,14 +24,23 @@ import (
 	"github.com/erigontech/erigon/node/components/storage/snapshot"
 )
 
-// The shape the soak hit: a deep unwind to step 379 removed the rcache file
-// covering 256-384, because the history it would be regenerated from had been
-// pruned past the target. Re-execution resumes at the boundary, so the removed
-// range below it comes back from the network or not at all.
-func TestARemovedStraddlerBelowTheBoundaryIsRefetched(t *testing.T) {
+// A derived file covers a range, and a cut lands inside one of them. The range
+// is what decides where the file comes back from: one reaching past the cut
+// holds content the replay produces, and a supplier's copy of it carries the
+// content the cut had just removed.
+func TestARangeContainingTheCutIsRebuilt(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, ReacquireRefetch, reacquisitionFor(true, 256, 379),
-		"re-execution starts at 379 and never reaches step 256")
+	const stepSize = uint64(1_000)
+	require.Equal(t, ReacquireRebuild, reacquisitionFor(true, 384*stepSize, 379*stepSize),
+		"the range reaches past the cut, so it is this node's to rebuild")
+}
+
+// A range ending at or before the cut holds nothing the replay produces, so
+// re-execution never reaches it and the network is the only source left.
+func TestOnlyARangeWhollyBelowTheCutIsRefetched(t *testing.T) {
+	t.Parallel()
+	const stepSize = uint64(1_000)
+	require.Equal(t, ReacquireRefetch, reacquisitionFor(true, 379*stepSize, 379*stepSize))
 }
 
 // A removed file that starts at or above the boundary is inside the replayed
@@ -39,9 +48,8 @@ func TestARemovedStraddlerBelowTheBoundaryIsRefetched(t *testing.T) {
 // produce.
 func TestARemovedFileAboveTheBoundaryIsRebuilt(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, ReacquireRebuild, reacquisitionFor(true, 384, 379))
-	require.Equal(t, ReacquireRebuild, reacquisitionFor(true, 379, 379),
-		"the boundary step itself is replayed")
+	const stepSize = uint64(1_000)
+	require.Equal(t, ReacquireRebuild, reacquisitionFor(true, 400*stepSize, 379*stepSize))
 }
 
 // A range the node no longer wants is withdrawn rather than left missing, so a
@@ -50,35 +58,35 @@ func TestARemovedFileAboveTheBoundaryIsRebuilt(t *testing.T) {
 // is restoring is not the read side's to shrink.
 func TestAnUnwantedRangeIsWithdrawn(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 256, 379))
+	const stepSize = uint64(1_000)
+	require.Equal(t, ReacquireWithdrawn, reacquisitionFor(false, 379*stepSize, 379*stepSize))
 }
 
 // Execution recovers a set and cannot replay a span while skipping one range
 // inside it, so retention has no say there. Asking what the node wants before
-// asking which side of the boundary the range falls lets the floor take a range
-// out of the set the replay is restoring, leaving the recovery unable to finish.
+// asking whether the range reaches past the cut lets the floor take a range out
+// of the set the replay is restoring, leaving the recovery unable to finish.
 func TestTheReplaySpanIsRebuiltWhateverRetentionWants(t *testing.T) {
 	t.Parallel()
-	require.Equal(t, ReacquireRebuild, reacquisitionFor(false, 384, 379))
-	require.Equal(t, ReacquireRebuild, reacquisitionFor(false, 379, 379),
-		"the boundary step itself is inside the span")
+	const stepSize = uint64(1_000)
+	require.Equal(t, ReacquireRebuild, reacquisitionFor(false, 400*stepSize, 379*stepSize))
 }
 
-// Routing a cut file to the wrong side of the boundary is how a range goes
-// missing: a rebuild starts at the boundary and runs forward, so a file whose
-// range starts below it is one nothing returns. The boundary read here is the
-// classifier's own, so the two sides cannot drift apart.
-func TestAFileCutFromBelowTheBoundaryComesBackFromAPeer(t *testing.T) {
+// A cut inside a step leaves the step's own file holding content above the
+// target. Reading the disposition off the step the file starts on calls it
+// below the boundary and sends the node to a supplier, whose copy is the whole
+// step — the state the cut had just removed.
+func TestAStepTheCutLandsInsideIsRebuilt(t *testing.T) {
 	t.Parallel()
 	const stepSize = uint64(1_000)
 
-	below := planStateFileUnwind(&snapshot.FileEntry{FromStep: 384, ToStep: 400}, stepSize, 396*stepSize, 0, false)
-	require.Equal(t, ReacquireRefetch, recoveryOfCutFile(below, 384),
-		"a range starting below the boundary is refetched")
+	inside := planStateFileUnwind(&snapshot.FileEntry{FromStep: 414, ToStep: 415}, stepSize, 414*stepSize+870, 0, false)
+	require.Equal(t, ReacquireRebuild, recoveryOfCutFile(inside),
+		"the cut sits inside the step, so the file holds state above it")
 
-	above := planStateFileUnwind(&snapshot.FileEntry{FromStep: 397, ToStep: 400}, stepSize, 396*stepSize, 0, false)
-	require.Equal(t, ReacquireRebuild, recoveryOfCutFile(above, 397),
-		"a range inside the replayed span is rebuilt")
+	wide := planStateFileUnwind(&snapshot.FileEntry{FromStep: 384, ToStep: 400}, stepSize, 396*stepSize, 0, false)
+	require.Equal(t, ReacquireRebuild, recoveryOfCutFile(wide),
+		"a multi-step range reaching past the cut is rebuilt too")
 }
 
 // Every name a cut retracts is one it will not rebuild, which is not the same

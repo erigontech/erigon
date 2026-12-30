@@ -2101,15 +2101,19 @@
     "decl": "reacquisitionFor",
     "rules": [
       "Lookup.Reacquisition",
+      "Lookup.a_range_containing_the_cut_is_rebuilt",
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
       "Lookup.a_wanted_range_below_the_unwind_is_refetched",
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.only_a_range_wholly_below_the_cut_is_refetched",
       "Lookup.reacquire",
+      "Lookup.reacquireRange",
       "Lookup.retentionFloor",
+      "Lookup.the_first_coordinate_misreads_a_straddling_range",
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
-    "hash": "cc4ffd9634f4e578",
+    "hash": "82eb0cb7c0487369",
     "evidence": "exercised"
   },
   {
@@ -2117,12 +2121,16 @@
     "decl": "coalesceRefills",
     "rules": [
       "Lookup.Reacquisition",
+      "Lookup.a_range_containing_the_cut_is_rebuilt",
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
       "Lookup.a_wanted_range_below_the_unwind_is_refetched",
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.only_a_range_wholly_below_the_cut_is_refetched",
       "Lookup.reacquire",
+      "Lookup.reacquireRange",
       "Lookup.retentionFloor",
+      "Lookup.the_first_coordinate_misreads_a_straddling_range",
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "c89cb32a957ff883",
@@ -3452,12 +3460,16 @@
     "decl": "Ethereum.produceRefillRange",
     "rules": [
       "Lookup.Reacquisition",
+      "Lookup.a_range_containing_the_cut_is_rebuilt",
       "Lookup.a_wanted_range_above_the_unwind_is_rebuilt",
       "Lookup.a_wanted_range_below_the_unwind_is_refetched",
       "Lookup.an_unwanted_range_is_withdrawn",
       "Lookup.an_unwind_lowers_the_retention_floor",
+      "Lookup.only_a_range_wholly_below_the_cut_is_refetched",
       "Lookup.reacquire",
+      "Lookup.reacquireRange",
       "Lookup.retentionFloor",
+      "Lookup.the_first_coordinate_misreads_a_straddling_range",
       "Lookup.the_replay_span_is_rebuilt_whatever_retention_wants"
     ],
     "hash": "9dd22f575b7027cc",

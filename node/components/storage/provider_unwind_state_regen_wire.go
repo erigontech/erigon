@@ -274,7 +274,7 @@ func (p *Provider) regenerateBoundaryStepFiles(
 				disables = append(disables, decision.disable)
 			}
 			if len(decision.refill) > 0 {
-				if recoveryOfCutFile(plan, fileEntry.FromStep) == ReacquireRefetch {
+				if recoveryOfCutFile(plan) == ReacquireRefetch {
 					refetches = append(refetches, fileEntry.Name)
 				} else {
 					refills = append(refills, rangeRefill{

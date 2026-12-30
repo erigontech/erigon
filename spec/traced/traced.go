@@ -4270,48 +4270,60 @@ var StorageNamesAPeerMaySupply = Translation{
 	},
 }
 
-// StorageReacquisitionFor is the recorded translation of 8 rules into
+// StorageReacquisitionFor is the recorded translation of 12 rules into
 // node/components/storage/provider_unwind_reacquire.go, reacquisitionFor.
 //
 // Rules carried:
 //   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_range_containing_the_cut_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_range_wholly_below_the_cut_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquireRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_coordinate_misreads_a_straddling_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
-// Code hash cc4ffd9634f4e578; a test runs it.
+// Code hash 82eb0cb7c0487369; a test runs it.
 var StorageReacquisitionFor = Translation{
 	File:     "node/components/storage/provider_unwind_reacquire.go",
 	Decl:     "reacquisitionFor",
-	Hash:     "cc4ffd9634f4e578",
+	Hash:     "82eb0cb7c0487369",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Reacquisition,
+		Lookup_a_range_containing_the_cut_is_rebuilt,
 		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
 		Lookup_a_wanted_range_below_the_unwind_is_refetched,
 		Lookup_an_unwanted_range_is_withdrawn,
 		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_only_a_range_wholly_below_the_cut_is_refetched,
 		Lookup_reacquire,
+		Lookup_reacquireRange,
 		Lookup_retentionFloor,
+		Lookup_the_first_coordinate_misreads_a_straddling_range,
 		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }
 
-// StorageCoalesceRefills is the recorded translation of 8 rules into
+// StorageCoalesceRefills is the recorded translation of 12 rules into
 // node/components/storage/provider_unwind_state_plan.go, coalesceRefills.
 //
 // Rules carried:
 //   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_range_containing_the_cut_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_range_wholly_below_the_cut_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquireRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_coordinate_misreads_a_straddling_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
 // Code hash c89cb32a957ff883; a test runs it.
@@ -4322,12 +4334,16 @@ var StorageCoalesceRefills = Translation{
 	Evidence: "exercised",
 	Rules: []Rule{
 		Lookup_Reacquisition,
+		Lookup_a_range_containing_the_cut_is_rebuilt,
 		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
 		Lookup_a_wanted_range_below_the_unwind_is_refetched,
 		Lookup_an_unwanted_range_is_withdrawn,
 		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_only_a_range_wholly_below_the_cut_is_refetched,
 		Lookup_reacquire,
+		Lookup_reacquireRange,
 		Lookup_retentionFloor,
+		Lookup_the_first_coordinate_misreads_a_straddling_range,
 		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }
@@ -6989,17 +7005,21 @@ var ValidationContentCheck = Translation{
 	},
 }
 
-// EthEthereumProduceRefillRange is the recorded translation of 8 rules into
-// node/eth/backend.go, Ethereum.produceRefillRange.
+// EthEthereumProduceRefillRange is the recorded translation of 12 rules
+// into node/eth/backend.go, Ethereum.produceRefillRange.
 //
 // Rules carried:
 //   - Lookup.Reacquisition, in spec/lean/Archival/Lookup.lean
+//   - Lookup.a_range_containing_the_cut_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_above_the_unwind_is_rebuilt, in spec/lean/Archival/Lookup.lean
 //   - Lookup.a_wanted_range_below_the_unwind_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwanted_range_is_withdrawn, in spec/lean/Archival/Lookup.lean
 //   - Lookup.an_unwind_lowers_the_retention_floor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.only_a_range_wholly_below_the_cut_is_refetched, in spec/lean/Archival/Lookup.lean
 //   - Lookup.reacquire, in spec/lean/Archival/Lookup.lean
+//   - Lookup.reacquireRange, in spec/lean/Archival/Lookup.lean
 //   - Lookup.retentionFloor, in spec/lean/Archival/Lookup.lean
+//   - Lookup.the_first_coordinate_misreads_a_straddling_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
 // Code hash 9dd22f575b7027cc; no test runs it.
@@ -7010,12 +7030,16 @@ var EthEthereumProduceRefillRange = Translation{
 	Evidence: "untested",
 	Rules: []Rule{
 		Lookup_Reacquisition,
+		Lookup_a_range_containing_the_cut_is_rebuilt,
 		Lookup_a_wanted_range_above_the_unwind_is_rebuilt,
 		Lookup_a_wanted_range_below_the_unwind_is_refetched,
 		Lookup_an_unwanted_range_is_withdrawn,
 		Lookup_an_unwind_lowers_the_retention_floor,
+		Lookup_only_a_range_wholly_below_the_cut_is_refetched,
 		Lookup_reacquire,
+		Lookup_reacquireRange,
 		Lookup_retentionFloor,
+		Lookup_the_first_coordinate_misreads_a_straddling_range,
 		Lookup_the_replay_span_is_rebuilt_whatever_retention_wants,
 	},
 }

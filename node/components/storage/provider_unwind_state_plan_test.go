@@ -344,21 +344,31 @@ func TestPlanStateFileUnwind_V4Files(t *testing.T) {
 	}{
 		{
 			"v4 straddler truncates from its own start", "domain/v4.0-accounts.124609375-125000000.kv",
-			stateFileUnwindPlan{action: actionRegenTruncate, fromTxNum: 124_609_375},
+			stateFileUnwindPlan{
+				action: actionRegenTruncate, fromTxNum: 124_609_375,
+				pastTxNum: 125_000_000, boundaryTxNum: lastTxNum + 1,
+			},
 		},
 		{
 			"v4 past target is removed", "domain/v4.0-accounts.126562500-126579863.kv",
-			stateFileUnwindPlan{action: actionRemove, fromTxNum: 126_562_500},
+			stateFileUnwindPlan{
+				action: actionRemove, fromTxNum: 126_562_500,
+				pastTxNum: 126_579_863, boundaryTxNum: lastTxNum + 1,
+			},
 		},
 		{
 			"v4 before target is kept", "domain/v4.0-accounts.124218750-124609375.kv",
-			stateFileUnwindPlan{action: actionKeep, fromTxNum: 124_218_750},
+			stateFileUnwindPlan{
+				action: actionKeep, fromTxNum: 124_218_750,
+				pastTxNum: 124_609_375, boundaryTxNum: lastTxNum + 1,
+			},
 		},
 		{
 			"wide step straddler still split-emits", "domain/v2.2-accounts.256-320.kv",
 			stateFileUnwindPlan{
 				action: actionRegenTruncate, fromTxNum: 256 * stepSize, splitEmit: true,
 				stepBoundary: lastTxNum/stepSize + 1,
+				pastTxNum:    320 * stepSize, boundaryTxNum: lastTxNum + 1,
 			},
 		},
 	}

@@ -116,10 +116,15 @@ type stateFileUnwindPlan struct {
 	// rewritten as an aligned wide file plus a v4 stub for the target step.
 	splitEmit bool
 	// stepBoundary is the step the unwind lands on, as the classifier read
-	// it. A rebuild starts here and runs forward, so it is also what decides
-	// whether a removed range can be rebuilt at all. Zero for a v4 file,
-	// which lies within one step.
+	// it. Zero for a v4 file, which lies within one step.
 	stepBoundary uint64
+	// pastTxNum is the first txNum past the file's range, and boundaryTxNum
+	// the first the replay produces. A rebuild starts at the boundary and runs
+	// forward, so the two together decide whether a removed range can be
+	// rebuilt at all — a question no step coordinate answers for a target
+	// inside a step.
+	pastTxNum     uint64
+	boundaryTxNum uint64
 }
 
 // planStateFileUnwind decides what an unwind to lastTxNum does with one local
@@ -129,8 +134,10 @@ func planStateFileUnwind(e *snapshot.FileEntry, stepSize, lastTxNum, alignedTxNu
 	if e.IsTxNumNamed() {
 		// A v4 file already lies within one step, so it never split-emits.
 		return stateFileUnwindPlan{
-			action:    classifyV4StateFileForUnwind(e.FromTxNum, e.ToTxNum, lastTxNum),
-			fromTxNum: e.FromTxNum,
+			action:        classifyV4StateFileForUnwind(e.FromTxNum, e.ToTxNum, lastTxNum),
+			fromTxNum:     e.FromTxNum,
+			pastTxNum:     e.ToTxNum,
+			boundaryTxNum: lastTxNum + 1,
 		}
 	}
 	stepBoundary := lastTxNum/stepSize + 1
@@ -144,10 +151,12 @@ func planStateFileUnwind(e *snapshot.FileEntry, stepSize, lastTxNum, alignedTxNu
 		targetStep = (alignedTxNum + 1) / stepSize
 	}
 	return stateFileUnwindPlan{
-		action:       action,
-		fromTxNum:    e.FromStep * stepSize,
-		stepBoundary: stepBoundary,
-		splitEmit:    action == actionRegenTruncate && haveAligned && e.FromStep < targetStep,
+		action:        action,
+		fromTxNum:     e.FromStep * stepSize,
+		stepBoundary:  stepBoundary,
+		pastTxNum:     e.ToStep * stepSize,
+		boundaryTxNum: lastTxNum + 1,
+		splitEmit:     action == actionRegenTruncate && haveAligned && e.FromStep < targetStep,
 	}
 }
 
@@ -243,11 +252,11 @@ func planStateFileActions(files []stateFileRange, stepBoundary uint64, boundaryA
 }
 
 // recoveryOfCutFile says where a removed file's range comes back from, reading
-// the boundary off the plan that classified the file so the routing and the
-// classification cannot come to read a different one. The caller has already
-// established that a producer can reach the type.
-func recoveryOfCutFile(plan stateFileUnwindPlan, fromStep uint64) Reacquisition {
-	return reacquisitionFor(true, fromStep, plan.stepBoundary)
+// both the range and the boundary off the plan that classified the file so the
+// routing and the classification cannot come to read a different one. The
+// caller has already established that a producer can reach the type.
+func recoveryOfCutFile(plan stateFileUnwindPlan) Reacquisition {
+	return reacquisitionFor(true, plan.pastTxNum, plan.boundaryTxNum)
 }
 
 // rangeRefill is one type's range owed after a cut.
