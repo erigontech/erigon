@@ -192,7 +192,7 @@ func (a *ApiHandler) memoizedSelectedHead() (common.Hash, uint64) {
 
 func (a *ApiHandler) canonicalRootAt(tx kv.Tx, selectedRoot common.Hash, selectedSlot, slot uint64) (common.Hash, error) {
 	finalizedSlot := a.forkchoiceStore.FinalizedSlot()
-	if selectedSlot < finalizedSlot {
+	if selectedSlot <= finalizedSlot {
 		selectedRoot = common.Hash{}
 	}
 	descendant := selectedRoot

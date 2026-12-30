@@ -362,26 +362,36 @@ func TestGetHeadersFinalizedBlockIsCanonical(t *testing.T) {
 	})
 }
 
-func TestGetHeadersSelectedHeadBeforeFinalizedSlot(t *testing.T) {
+func TestGetHeadersSelectedHeadAtOrBeforeFinalizedSlot(t *testing.T) {
 	_, blocks, _, _, _, handler, _, syncData, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	handler.enableMemoizedHeadState = true
 	selected, canonical := blocks[0], blocks[len(blocks)-1]
 	selectedRoot, err := selected.Block.HashSSZ()
 	require.NoError(t, err)
 	canonicalRoot, err := canonical.Block.HashSSZ()
 	require.NoError(t, err)
 	fcu.FinalizedCheckpointVal.Root = selectedRoot
-	fcu.FinalizedSlotVal = selected.Block.Slot + 1
-	require.Greater(t, canonical.Block.Slot, fcu.FinalizedSlotVal)
 	syncData.(*synced_data.SyncedDataManager).OnSelectedHead(selectedRoot, selected.Block.Slot)
 
 	slot := strconv.FormatUint(canonical.Block.Slot, 10)
-	for _, query := range []string{"/" + slot, "/0x" + common.Bytes2Hex(canonicalRoot[:]), "?slot=" + slot} {
-		recorder := get(t, handler, "/eth/v1/beacon/headers"+query)
-		require.Equal(t, http.StatusOK, recorder.Code, "query %q: %s", query, recorder.Body)
-		require.Contains(t, recorder.Body.String(), `"root":"0x`+common.Bytes2Hex(canonicalRoot[:]), "query %q", query)
-		require.Contains(t, recorder.Body.String(), `"canonical":true`, "query %q", query)
-		require.Contains(t, recorder.Body.String(), `"finalized":false`, "query %q", query)
+	check := func(t *testing.T, finalizedSlot uint64) {
+		fcu.FinalizedSlotVal = finalizedSlot
+		require.Greater(t, canonical.Block.Slot, finalizedSlot)
+		for _, query := range []string{"/" + slot, "/0x" + common.Bytes2Hex(canonicalRoot[:]), "?slot=" + slot} {
+			t.Run(query, func(t *testing.T) {
+				recorder := get(t, handler, "/eth/v1/beacon/headers"+query)
+				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+				require.Contains(t, recorder.Body.String(), `"root":"0x`+common.Bytes2Hex(canonicalRoot[:]))
+				require.Contains(t, recorder.Body.String(), `"canonical":true`)
+				require.Contains(t, recorder.Body.String(), `"finalized":false`)
+			})
+		}
+	}
+	for _, memoized := range []bool{true, false} {
+		handler.enableMemoizedHeadState = memoized
+		t.Run("memoized="+strconv.FormatBool(memoized), func(t *testing.T) {
+			t.Run("at", func(t *testing.T) { check(t, selected.Block.Slot) })
+			t.Run("before", func(t *testing.T) { check(t, selected.Block.Slot+1) })
+		})
 	}
 }
 
