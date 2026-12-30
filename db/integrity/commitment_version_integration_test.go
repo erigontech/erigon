@@ -180,6 +180,30 @@ func TestCheckKvisHiddenIndex(t *testing.T) {
 	}
 	sc := integrity.SamplerCfg{SampleRatio: 1}
 	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, true, log.New()))
+
+	buildTorrents(t, dirs.Snap, files)
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, log.New())
+	require.NoError(t, err)
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, log.New()))
+
+	buf, err := os.ReadFile(index)
+	require.NoError(t, err)
+	const firstOffset = 8 + 8 + 1
+	buf[firstOffset] ^= 1
+	require.NoError(t, os.WriteFile(index, buf, 0o600))
+	_, err = integrity.CheckKvi(t.Context(), index, data, statecfg.Schema.CommitmentDomain.Compression, sc, true, log.New())
+	require.ErrorContains(t, err, "offset mismatch")
+	for _, failFast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failFast=%t", failFast), func(t *testing.T) {
+			err := integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, log.New())
+			require.ErrorIs(t, err, integrity.ErrIntegrity)
+			require.ErrorContains(t, err, "offset mismatch")
+			require.ErrorContains(t, err, filepath.Base(index))
+			err = integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, failFast, log.New())
+			require.ErrorContains(t, err, "offset mismatch")
+			require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 0}, db, nil, failFast, log.New()))
+		})
+	}
 	require.NoError(t, os.Truncate(index, 1))
 	for _, failFast := range []bool{false, true} {
 		err := integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, log.New())

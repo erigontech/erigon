@@ -52,29 +52,10 @@ type kviRange struct{ from, to uint64 }
 
 type kviPair struct {
 	data, index string
+	visible     bool
 }
 
-func (p kviPair) checkOpen() error {
-	if p.index == "" {
-		return fmt.Errorf("kvi not found for %s", p.data)
-	}
-	if p.data == "" {
-		return fmt.Errorf("kv not found for %s", p.index)
-	}
-	data, err := seg.NewDecompressor(p.data)
-	if err != nil {
-		return err
-	}
-	data.Close()
-	index, err := recsplit.OpenIndex(p.index)
-	if err != nil {
-		return err
-	}
-	index.Close()
-	return nil
-}
-
-func kviFilePairs(folder string, domain kv.Domain, files kv.VisibleFiles) (map[kviRange]kviPair, error) {
+func kviFilePairs(folder string, domain kv.Domain, files kv.VisibleFiles, step uint64) ([]kviPair, error) {
 	entries, err := dir.ReadDir(folder)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -129,13 +110,20 @@ func kviFilePairs(folder string, domain kv.Domain, files kv.VisibleFiles) (map[k
 			pairs[r] = pair
 		}
 	}
+	scan := make([]kviPair, 0, len(pairs))
 	visible := make(map[string]bool, len(files))
 	for _, file := range files {
-		visible[file.Fullpath()] = true
+		path := file.Fullpath()
+		if !strings.HasSuffix(path, ".kv") {
+			continue
+		}
+		visible[path] = true
+		r := kviRange{file.StartRootNum() / step, file.EndRootNum() / step}
+		scan = append(scan, kviPair{data: path, index: pairs[r].index, visible: true})
 	}
 nextPair:
 	for r, pair := range pairs {
-		if visible[pair.data] && pair.index != "" {
+		if visible[pair.data] {
 			continue
 		}
 		for outer, merged := range pairs {
@@ -143,11 +131,9 @@ nextPair:
 				continue nextPair
 			}
 		}
-		if err := pair.checkOpen(); err != nil {
-			return pairs, err
-		}
+		scan = append(scan, pair)
 	}
-	return pairs, nil
+	return scan, nil
 }
 
 // CheckKvis checks all kvi index files for a domain sequentially (one file at a time),
@@ -156,7 +142,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	start := time.Now()
 	aggTx := state.AggTx(tx)
 	files := aggTx.Files(domain)
-	pairs, pairErr := kviFilePairs(aggTx.Dirs().SnapDomain, domain, files)
+	pairs, pairErr := kviFilePairs(aggTx.Dirs().SnapDomain, domain, files, aggTx.StepSize())
 	var setupErr error
 	if err := errors.Join(aggTx.AssertFilesGap(), pairErr); err != nil {
 		setupErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
@@ -170,7 +156,6 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	}
 	cacheCheck := string(checkType) + ".offsets.v2"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
-	step := aggTx.StepSize()
 	var eg *errgroup.Group
 	if failFast {
 		// if 1 goroutine fails, fail others
@@ -183,26 +168,23 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	}
 
 	type workItem struct {
-		kvPath  string
-		kviPath string
-		passed  bool
-		fps     []fileFingerprint // nil when cache is disabled
+		kviPair
+		passed bool
+		fps    []fileFingerprint // nil when cache is disabled
 	}
 	var works []workItem
-	for _, file := range files {
-		if !strings.HasSuffix(file.Fullpath(), ".kv") {
-			continue
-		}
-		kvPath := file.Fullpath()
-		kviPath := pairs[kviRange{file.StartRootNum() / step, file.EndRootNum() / step}].index
+	for _, pair := range pairs {
 		var err error
 		var fps []fileFingerprint
-		if kviPath == "" {
-			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
-		} else if cache != nil {
-			fps, err = fingerprintsOf(kvPath, kviPath)
+		switch {
+		case pair.index == "":
+			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, pair.data)
+		case pair.data == "":
+			err = fmt.Errorf("%w: kv not found for %s", ErrIntegrity, pair.index)
+		case cache != nil && pair.visible:
+			fps, err = fingerprintsOf(pair.data, pair.index)
 			if err == nil && cache.has(cacheCheck, fps) {
-				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
+				logger.Info("skipping (cache hit)", "kv", filepath.Base(pair.data))
 				continue
 			}
 		}
@@ -214,22 +196,25 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			if setupErr == nil {
 				setupErr = err
 			}
-			if kviPath == "" {
+			if pair.data == "" || pair.index == "" {
 				continue
 			}
 		}
-		works = append(works, workItem{kvPath: kvPath, kviPath: kviPath, fps: fps})
+		works = append(works, workItem{kviPair: pair, fps: fps})
 	}
 
 	var keyCount atomic.Uint64
 	for i := range works {
 		w := &works[i]
 		eg.Go(func() error {
-			keys, err := CheckKvi(ctx, w.kviPath, w.kvPath, kvCompression, sc, failFast, logger)
+			keys, err := CheckKvi(ctx, w.index, w.data, kvCompression, sc, failFast, logger)
 			if err == nil {
 				keyCount.Add(keys)
 				w.passed = true
 				return nil
+			}
+			if !w.visible && !errors.Is(err, ErrIntegrity) && ctx.Err() == nil {
+				err = fmt.Errorf("%w: %w", ErrIntegrity, err)
 			}
 			logger.Warn(err.Error())
 			return err
@@ -247,7 +232,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	if err != nil {
 		return err
 	}
-	logger.Info("[integrity] "+string(checkType), "dur", time.Since(start), "files", len(files), "keys", keyCount.Load())
+	logger.Info("[integrity] "+string(checkType), "dur", time.Since(start), "files", len(pairs), "keys", keyCount.Load())
 	return nil
 }
 
