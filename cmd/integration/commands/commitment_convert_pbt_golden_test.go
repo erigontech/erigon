@@ -39,12 +39,11 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 	"github.com/stretchr/testify/require"
 )
 
 var updatePBTConvertGolden = flag.Bool("update", false, "update PBT convert golden data")
-
-const pbtConvertGoldenPath = "testdata/pbt-convert-golden/golden.json"
 
 type pbtGoldenCorpus struct {
 	name      string
@@ -271,10 +270,7 @@ func goldenFileNames(files []pbtGoldenFile) []string {
 
 func readPBTGolden(t *testing.T) pbtGolden {
 	t.Helper()
-	data, err := os.ReadFile(pbtConvertGoldenPath)
-	require.NoError(t, err, "read %s with -update to create it", pbtConvertGoldenPath)
-	var golden pbtGolden
-	require.NoError(t, json.Unmarshal(data, &golden))
+	golden := pbtfixtures.Load[pbtGolden](t, "conversion.json")
 	require.Equal(t, 1, golden.Version)
 	return golden
 }
@@ -287,10 +283,7 @@ func writePBTGolden(t *testing.T, cases []pbtGoldenCase) error {
 		return err
 	}
 	data = append(data, '\n')
-	if err := os.MkdirAll(filepath.Dir(pbtConvertGoldenPath), 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(pbtConvertGoldenPath, data, 0o644)
+	return os.WriteFile("conversion.json", data, 0o644)
 }
 
 func TestPBTGoldenLargeStorageIsVisibleToConverter(t *testing.T) {

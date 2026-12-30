@@ -20,8 +20,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/hex"
-	"encoding/json"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -34,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type pbinBlobVector struct {
@@ -58,11 +57,7 @@ type pbinBlobLeaf struct {
 
 func pbinBlobVectors(t *testing.T) []pbinBlobVector {
 	t.Helper()
-	data, err := os.ReadFile("testdata/geth_blobs.json")
-	require.NoError(t, err)
-	var vectors []pbinBlobVector
-	require.NoError(t, json.Unmarshal(data, &vectors))
-	return vectors
+	return pbtfixtures.Load[[]pbinBlobVector](t, "geth_blobs.json")
 }
 
 func TestPBinBlobVectorsHash(t *testing.T) {

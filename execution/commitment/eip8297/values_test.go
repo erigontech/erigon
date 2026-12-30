@@ -26,7 +26,23 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
+
+type valueVectors struct {
+	Basic []struct {
+		Name     string `json:"name"`
+		CodeSize uint64 `json:"codeSize"`
+		Nonce    uint64 `json:"nonce"`
+		Balance  string `json:"balance"`
+		Want     string `json:"want"`
+	} `json:"basic"`
+	Storage []struct {
+		Name  string `json:"name"`
+		Value string `json:"value"`
+		Want  string `json:"want"`
+	} `json:"storage"`
+}
 
 // The expectations are hand-written hex, never the encoder's own output: the
 // oracle consumes this same encoder, so a differential root test would not see
@@ -34,57 +50,14 @@ import (
 func TestPBinEncodeBasicData(t *testing.T) {
 	t.Parallel()
 
-	maxU128 := new(uint256.Int).Sub(new(uint256.Int).Lsh(uint256.NewInt(1), 128), uint256.NewInt(1))
-
-	for _, tc := range []struct {
-		name     string
-		codeSize uint64
-		nonce    uint64
-		balance  *uint256.Int
-		want     string
-	}{
-		{
-			name:    "empty account",
-			balance: uint256.NewInt(0),
-			want:    "0000000000000000000000000000000000000000000000000000000000000000",
-		},
-		{
-			name:     "distinct bytes in every field",
-			codeSize: 0xDEADBEEF,
-			nonce:    0x0102030405060708,
-			balance:  new(uint256.Int).SetBytes(common.FromHex("0x0102030405060708090a0b0c0d0e0f10")),
-			want:     "00000000deadbeef01020304050607080102030405060708090a0b0c0d0e0f10",
-		},
-		{
-			name:     "every field at its maximum",
-			codeSize: 0xFFFFFFFF,
-			nonce:    0xFFFFFFFFFFFFFFFF,
-			balance:  maxU128,
-			want:     "00000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
-		},
-		{
-			name:     "code_size occupies offsets 4..7 only",
-			codeSize: 1,
-			balance:  uint256.NewInt(0),
-			want:     "0000000000000001000000000000000000000000000000000000000000000000",
-		},
-		{
-			name:    "nonce occupies offsets 8..15 only",
-			nonce:   1,
-			balance: uint256.NewInt(0),
-			want:    "0000000000000000000000000000000100000000000000000000000000000000",
-		},
-		{
-			name:    "balance occupies offsets 16..31 only",
-			balance: uint256.NewInt(1),
-			want:    "0000000000000000000000000000000000000000000000000000000000000001",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	cases := pbtfixtures.Load[valueVectors](t, "values.json").Basic
+	require.Len(t, cases, 6)
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
 			t.Parallel()
-			got, err := EncodeBasicData(tc.nonce, tc.balance, tc.codeSize)
+			got, err := EncodeBasicData(tc.Nonce, uint256.MustFromDecimal(tc.Balance), tc.CodeSize)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, hex.EncodeToString(got[:]))
+			require.Equal(t, tc.Want, hex.EncodeToString(got[:]))
 			require.Len(t, got, ValueLength)
 		})
 	}
@@ -153,43 +126,15 @@ func TestPBinCodeHashValue(t *testing.T) {
 func TestPBinEncodeStorageValue(t *testing.T) {
 	t.Parallel()
 
-	for _, tc := range []struct {
-		name  string
-		value string
-		want  string
-	}{
-		{
-			name:  "absent value is 32 zero bytes",
-			value: "",
-			want:  "0000000000000000000000000000000000000000000000000000000000000000",
-		},
-		{
-			name:  "one byte is left-padded",
-			value: "05",
-			want:  "0000000000000000000000000000000000000000000000000000000000000005",
-		},
-		{
-			name:  "short value keeps its byte order",
-			value: "0102",
-			want:  "0000000000000000000000000000000000000000000000000000000000000102",
-		},
-		{
-			name:  "full-width value passes through",
-			value: "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-			want:  "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-		},
-		{
-			name:  "leading zero byte is preserved",
-			value: "0002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-			want:  "0002030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	cases := pbtfixtures.Load[valueVectors](t, "values.json").Storage
+	require.Len(t, cases, 5)
+	for _, tc := range cases {
+		t.Run(tc.Name, func(t *testing.T) {
 			t.Parallel()
-			raw, err := hex.DecodeString(tc.value)
+			raw, err := hex.DecodeString(tc.Value)
 			require.NoError(t, err)
 			got := EncodeStorageValue(raw)
-			require.Equal(t, tc.want, hex.EncodeToString(got[:]))
+			require.Equal(t, tc.Want, hex.EncodeToString(got[:]))
 			require.Len(t, got, ValueLength)
 		})
 	}

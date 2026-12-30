@@ -42,5 +42,10 @@
     "sha256": "c87bdba75ef00e0de9d7206200d36552d0a88d74f4a7bd441d5ced854e3e02bf",
     "size": 105688266,
     "root": "tests-c67e485ff8b5be9abc8ad15345ec21aa22e290d9"
+  },
+  "pbt": {
+    "url": "https://github.com/awskii/pbt-fixtures/releases/download/v1.0.0/pbt-fixtures.tar.gz",
+    "sha256": "169341d620a7bedd804e8a4e23b70aa60d150a0685bd107fed5bf174594c8135",
+    "size": 67938
   }
 }

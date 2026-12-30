@@ -256,3 +256,11 @@ Commitment checkpoints use `SharedDomains.SeekCommitment` and
 `commitmentdb.SeekCommitments`. The dual execution roles are implemented by
 `canonicalCommitmentDomain`; the automatic stop uses
 `stopHexShadowAtWindow` and `recordStoppedCommitmentDomains`.
+
+## Conformance tests
+
+Run `make test-pbt` to verify the trie, witness, artifact and conversion packages.
+The normal and race CI jobs use the same [PBT fixture release](https://github.com/awskii/pbt-fixtures/releases/tag/v1.0.0).
+The fixture loader verifies the SHA-256 in `test-fixtures.json` before extraction.
+Run `make test-fixtures-pbt` before using `go test` directly in these packages.
+The conversion test's `-update` flag writes `conversion.json` in its package directory and leaves the cache intact.

@@ -162,6 +162,7 @@ runs:
         #   Extensions: .json .js .txt .ssz .ssz_snappy .yaml .csv
         time git restore-mtime --no-directories -- \
           '**/testdata/**' \
+          'test-fixtures.json' \
           'execution/tests/test-corners/**' \
           'cl/spectest/**/data_*/**' \
           'cl/transition/**/test_data/**' \

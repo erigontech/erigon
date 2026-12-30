@@ -18,11 +18,8 @@ package pbt
 
 import (
 	"bytes"
-	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"math/rand"
-	"os"
 	"slices"
 	"testing"
 	"time"
@@ -33,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestFoldLeafRoot(t *testing.T) {
@@ -150,29 +148,11 @@ func TestFoldBucketRootForms(t *testing.T) {
 func TestFoldVectorsThroughStaticBuilder(t *testing.T) {
 	commitmentflags.Restore(t)
 	require.NoError(t, eip8297.SetHashSuite(eip8297.HashBlake3))
-	raw, err := os.ReadFile("../../testdata/binary_trie_vectors.json")
-	require.NoError(t, err)
-	var vectors struct {
-		TrieRoots []struct {
-			Name    string `json:"name"`
-			Entries []struct {
-				Key   string `json:"key"`
-				Value string `json:"value"`
-			} `json:"entries"`
-			Root string `json:"root"`
-		} `json:"trie_roots"`
-	}
-	require.NoError(t, json.Unmarshal(raw, &vectors))
-	require.NotEmpty(t, vectors.TrieRoots)
-	for _, vector := range vectors.TrieRoots {
+	for _, vector := range pbtfixtures.Binary(t).TrieRoots {
 		t.Run(vector.Name, func(t *testing.T) {
 			entries := make([]eip8297.Entry, 0, len(vector.Entries))
 			for _, entry := range vector.Entries {
-				key, err := hex.DecodeString(entry.Key[2:])
-				require.NoError(t, err)
-				value, err := hex.DecodeString(entry.Value[2:])
-				require.NoError(t, err)
-				entries = append(entries, eip8297.Entry{Key: key, Value: value})
+				entries = append(entries, eip8297.Entry{Key: pbtfixtures.Hex(t, entry.Key), Value: pbtfixtures.Hex(t, entry.Value)})
 			}
 			built := buildReferenceRows(entries, blake3Hash, eip8297.Bitpath{})
 			got, err := Fold(built.rootKey, &built.root)
@@ -327,7 +307,7 @@ func buildReferenceRows(entries []eip8297.Entry, sum eip8297.HashFn, rootPath ei
 	node := referenceSubtree(tree.Root, 0, &rootPath)
 	if leaf, ok := node.(*eip8297.Leaf); ok {
 		result.root.Form = LeafRoot
-		result.root.Cells[0] = Cell{Kind: LeafCell, Key: slices.Clone(leaf.Key), Value: arrayValue(leaf.Value)}
+		result.root.Cells[0] = Cell{Kind: LeafCell, Key: slices.Clone(leaf.Key), Value: valueArray(leaf.Value)}
 		return result
 	}
 	branch := node.(*eip8297.Branch)
@@ -384,7 +364,7 @@ func collectWindow(node eip8297.Node, depth, windowStart, windowEnd int16, recor
 	case *eip8297.Leaf:
 		path := eip8297.PathFromBits(current.Key, int16(len(current.Key)*8))
 		slot := int(slotFromPath(&path, windowStart))
-		record.Cells[slot] = Cell{Kind: LeafCell, Key: slices.Clone(current.Key), Value: arrayValue(current.Value)}
+		record.Cells[slot] = Cell{Kind: LeafCell, Key: slices.Clone(current.Key), Value: valueArray(current.Value)}
 	case *eip8297.Branch:
 		split := depth + int16(len(current.Prefix))
 		if split < windowEnd {
@@ -465,12 +445,6 @@ func bucketKey(path eip8297.Bitpath, firstSuffix byte) []byte {
 	key[33] = firstSuffix
 	key[65] = 1
 	return key
-}
-
-func arrayValue(value []byte) [eip8297.ValueLength]byte {
-	var out [eip8297.ValueLength]byte
-	copy(out[:], value)
-	return out
 }
 
 func bitpathFromBits(bits []byte) eip8297.Bitpath {

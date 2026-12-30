@@ -20,7 +20,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -54,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestVerifyPBTAcceptsSoundArtifacts(t *testing.T) {
@@ -334,7 +334,7 @@ func verifyPBTRealExportWithSharedCode(t *testing.T, code []byte) {
 func TestVerifyPBTHiveFixtures(t *testing.T) {
 	manifest := readHivePBTManifest(t)
 	anchor := newHiveVerifyAnchor(t, common.HexToHash(manifest.Genesis.StateRoot))
-	root := filepath.Join("testdata", "hive-pbt-fixtures")
+	root := pbtfixtures.Path(t, "hive")
 	validSnapshot := filepath.Join(root, manifest.Valid.Snapshot)
 	validPreimages := filepath.Join(root, manifest.Valid.Preimages)
 	validErr, _ := runVerifyPBTTestCommand(t, anchor, validSnapshot, validPreimages)
@@ -361,9 +361,9 @@ func TestVerifyPBTHiveFixtures(t *testing.T) {
 			t.Fatalf("unknown hive fixture suite %q", testCase.Suite)
 		}
 	}
-	require.NotEmpty(t, preimageCount)
-	require.NotEmpty(t, snapshotCount)
-	require.NotEmpty(t, produceCount)
+	require.Equal(t, 13, preimageCount)
+	require.Equal(t, 53, snapshotCount)
+	require.Equal(t, 2, produceCount)
 }
 
 type hivePBTManifest struct {
@@ -384,11 +384,7 @@ type hivePBTManifest struct {
 
 func readHivePBTManifest(t *testing.T) hivePBTManifest {
 	t.Helper()
-	manifestBytes, err := os.ReadFile(filepath.Join("testdata", "hive-pbt-fixtures", "manifest.json"))
-	require.NoError(t, err)
-	var manifest hivePBTManifest
-	require.NoError(t, json.Unmarshal(manifestBytes, &manifest))
-	return manifest
+	return pbtfixtures.Load[hivePBTManifest](t, "hive/manifest.json")
 }
 
 func runVerifyPBTTestCommand(t *testing.T, anchor, snapshot, preimages string) (error, string) {
@@ -455,7 +451,7 @@ func TestVerifyPBTUsesFrozenBlockFiles(t *testing.T) {
 func TestVerifyPBTClassifiesSnapshotIO(t *testing.T) {
 	manifest := readHivePBTManifest(t)
 	anchor := newHiveVerifyAnchor(t, common.HexToHash(manifest.Genesis.StateRoot))
-	root := filepath.Join("testdata", "hive-pbt-fixtures", "valid")
+	root := pbtfixtures.Path(t, "hive/valid")
 	scratch := filepath.Join(t.TempDir(), "scratch-file")
 	require.NoError(t, os.WriteFile(scratch, nil, 0o644))
 	err := verifyPBTFilesWithMaxCodeSize(t.Context(), anchor, filepath.Join(root, "snapshot.bin"), filepath.Join(root, "preimages.bin"), 0, params.MaxCodeSizeAmsterdam, scratch)
@@ -609,7 +605,7 @@ func newMeasuredPBTAnchor(t *testing.T, root common.Hash) string {
 func TestVerifyPBTCommandPrintsRejection(t *testing.T) {
 	manifest := readHivePBTManifest(t)
 	anchor := newHiveVerifyAnchor(t, common.HexToHash(manifest.Genesis.StateRoot))
-	root := filepath.Join("testdata", "hive-pbt-fixtures")
+	root := pbtfixtures.Path(t, "hive")
 	snapshot := filepath.Join(t.TempDir(), "snapshot.bin")
 	valid, err := os.ReadFile(filepath.Join(root, "valid", "snapshot.bin"))
 	require.NoError(t, err)
@@ -645,7 +641,7 @@ func TestVerifyPBTCommandPrintsRejection(t *testing.T) {
 func TestVerifyPBTCommandPrintsRejectionInFreshProcess(t *testing.T) {
 	manifest := readHivePBTManifest(t)
 	anchor := newHiveVerifyAnchor(t, common.HexToHash(manifest.Genesis.StateRoot))
-	root := filepath.Join("testdata", "hive-pbt-fixtures")
+	root := pbtfixtures.Path(t, "hive")
 	snapshot := filepath.Join(t.TempDir(), "snapshot.bin")
 	valid, err := os.ReadFile(filepath.Join(root, "valid", "snapshot.bin"))
 	require.NoError(t, err)

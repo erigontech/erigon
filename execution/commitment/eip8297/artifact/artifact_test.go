@@ -21,7 +21,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"io"
 	"math/rand"
 	"os"
@@ -42,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type PreimageIterator func(func(Preimage) error) error
@@ -1206,11 +1206,7 @@ func newBalance(value uint64) *uint256.Int {
 
 func readGolden(t *testing.T) goldenArtifact {
 	t.Helper()
-	data, err := os.ReadFile("testdata/golden.json")
-	require.NoError(t, err)
-	var golden goldenArtifact
-	require.NoError(t, json.Unmarshal(data, &golden))
-	return golden
+	return pbtfixtures.Load[goldenArtifact](t, "artifact.json")
 }
 
 func minimalHeaderArtifact(kind byte, nonzero bool) []byte {
