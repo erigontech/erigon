@@ -306,34 +306,6 @@ func TestInvalidSignerKeyIsNotIgnoredForOlderHeadState(t *testing.T) {
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
-func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	agg, s := getAggregateAndProofAndState()
-	nextEpochSlot := s.Slot() + clparams.MainnetBeaconConfig.SlotsPerEpoch
-	nextEpoch := nextEpochSlot / clparams.MainnetBeaconConfig.SlotsPerEpoch
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot = nextEpochSlot
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Source.Epoch = nextEpoch - 1
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = nextEpoch
-
-	aggService, sd, fcu := setupAggregateAndProofTest(t)
-	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
-	require.NoError(t, sd.OnHeadState(s))
-	fcu.HighestSeenVal = nextEpochSlot
-	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
-	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
-	committee, err := s.GetBeaconCommitee(nextEpochSlot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
-	require.NoError(t, err)
-	require.NotEmpty(t, committee)
-	agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
-
-	err = aggService.ProcessMessage(context.Background(), nil, agg)
-	require.NoError(t, err)
-}
-
 func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -354,7 +326,6 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 
 			aggService, sd, fcu := setupAggregateAndProofTest(t)
 			require.NoError(t, sd.OnHeadState(s))
-			fcu.HighestSeenVal = s.Slot()
 			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 			fcu.Ancestors[slot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
@@ -371,9 +342,7 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 	}
 }
 
-// The shared gossip window admits an aggregate for the first slot of the next epoch within the clock disparity,
-// so the epoch range counts the admitted slot even before fork choice has seen the next-epoch block.
-func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
+func TestAggregateAndProofAcceptsNextEpochWithinClockDisparity(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -387,7 +356,6 @@ func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
 	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.HighestSeenVal = s.Slot()
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
@@ -2334,7 +2302,6 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 			aggService, sd, fcu := setupAggregateAndProofTestWithConfig(t, tc.cfg)
 			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(tc.cfg, tc.nowSlot, 0)
 			require.NoError(t, sd.OnHeadState(s))
-			fcu.HighestSeenVal = s.Slot()
 			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 			fcu.Ancestors[data.Target.Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
