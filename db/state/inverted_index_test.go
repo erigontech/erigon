@@ -1994,9 +1994,12 @@ func TestInvertedIndexChunks(t *testing.T) {
 	t.Run("append_empty_key", func(t *testing.T) {
 		tx, table, m := setup(t)
 		iiChunkAdd(t, tx, table, m, "", 6)
-		first, err := tx.GetOne(table, []byte{})
-		require.NoError(t, err)
-		require.Equal(t, binary.BigEndian.AppendUint64(nil, 5), first)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 3, 9)
+		iiChunkAdd(t, tx, table, m, "", 5)
 		requireIIChunks(t, tx, table, m)
 	})
 	t.Run("merge_into_middle_chunk", func(t *testing.T) {
@@ -2108,10 +2111,17 @@ func TestInvertedIndexOverlayMiddle(t *testing.T) {
 	defer cursor.Close()
 	writer := &iiChunkWriter{c: cursor}
 	require.NoError(t, writer.put([]byte("k"), []uint64{69999}))
+	require.NoError(t, writer.put([]byte("k"), []uint64{70001}))
 
+	first, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{3}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{3}), first)
 	merged, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{69999}))
 	require.NoError(t, err)
 	require.Equal(t, appendIIChunk(nil, []uint64{69999, 70000}), merged)
+	appended, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{70001}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{70001}), appended)
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {
