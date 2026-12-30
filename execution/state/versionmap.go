@@ -1212,17 +1212,14 @@ type lifecycleVerdict struct {
 // computed in the SAME lock-free pass. A storage/code read that needs the wipe verdict
 // (post-SELFDESTRUCT staleness) takes one lock instead of two. A never-written
 // account (no entry) reports LifecycleLive without locking.
-func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *cellStore[T]) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
-	res.depIdx = UnknownDep
-	res.incarnation = -1
+// accountLifeVerdict computes an account's lifecycle verdict (destruct/create state) at txIdx. It is
+// a property of the account, independent of which field or slot is read, so a caller that reads many
+// cells of one account (the validation storage loop) can compute it once and pass it as a hint.
+func accountLifeVerdict(vm *VersionMap, e *AccountEntry, txIdx int) (life lifecycleVerdict) {
 	life.state = LifecycleLive
 	life.createdAt = UnknownDep
-	if vm == nil {
-		return val, res, false, life
-	}
-	e := vm.load(addr)
 	if e == nil {
-		return val, res, false, life
+		return life
 	}
 	life.state, life.canonicalVer, life.destroyedAt, life.wipeInc = accountLifecycleLocked(vm, e, txIdx, false)
 	if e.AccountValues.Len() > 0 {
@@ -1239,6 +1236,40 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 			}
 			return false
 		})
+	}
+	return life
+}
+
+// accountLifeAt loads addr's entry and computes its lifecycle verdict at txIdx.
+func (vm *VersionMap) accountLifeAt(addr accounts.Address, txIdx int) lifecycleVerdict {
+	if vm == nil {
+		return lifecycleVerdict{state: LifecycleLive, createdAt: UnknownDep}
+	}
+	return accountLifeVerdict(vm, vm.load(addr), txIdx)
+}
+
+func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *cellStore[T]) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
+	return readFloorLifeHinted(vm, addr, txIdx, sel, nil)
+}
+
+// readFloorLifeHinted is readFloorLife with an optional precomputed lifecycle: when lifeHint is
+// non-nil the per-account lifecycle is not recomputed (the caller hoisted it out of a per-slot loop).
+func readFloorLifeHinted[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel func(*AccountEntry) *cellStore[T], lifeHint *lifecycleVerdict) (val T, res ReadResult, ok bool, life lifecycleVerdict) {
+	res.depIdx = UnknownDep
+	res.incarnation = -1
+	life.state = LifecycleLive
+	life.createdAt = UnknownDep
+	if vm == nil {
+		return val, res, false, life
+	}
+	e := vm.load(addr)
+	if e == nil {
+		return val, res, false, life
+	}
+	if lifeHint != nil {
+		life = *lifeHint
+	} else {
+		life = accountLifeVerdict(vm, e, txIdx)
 	}
 	cells := sel(e)
 	if cells == nil {
@@ -1277,10 +1308,16 @@ func readFloorLife[T any](vm *VersionMap, addr accounts.Address, txIdx int, sel 
 
 // ReadStorageLife is ReadStorage folded with the lifecycle verdict (one lock-free pass).
 func (vm *VersionMap) ReadStorageLife(addr accounts.Address, key accounts.StorageKey, txIdx int) (uint256.Int, ReadResult, bool, lifecycleVerdict) {
-	val, res, ok, life := readFloorLife(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
+	return vm.readStorageLifeHinted(addr, key, txIdx, nil)
+}
+
+// readStorageLifeHinted is ReadStorageLife with an optional precomputed lifecycle (the validation
+// storage loop hoists it per account).
+func (vm *VersionMap) readStorageLifeHinted(addr accounts.Address, key accounts.StorageKey, txIdx int, lifeHint *lifecycleVerdict) (uint256.Int, ReadResult, bool, lifecycleVerdict) {
+	val, res, ok, life := readFloorLifeHinted(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] {
 		cs, _ := e.Storage.Load(key)
 		return cs
-	})
+	}, lifeHint)
 	if ok {
 		return val, res, true, life
 	}
@@ -2301,7 +2338,14 @@ func recordOverride(path AccountPath) bool {
 // ReadStorage alone does not carry. wipe reports whether a destruct or a creation below the
 // read replaced the slot's value. Every other path validates on the plain ReadStatus result.
 func liveStorageValue(vm *VersionMap, a accounts.Address, k accounts.StorageKey, tx int) (val uint256.Int, res ReadResult, ok bool, wipe slotWipe) {
-	val, res, ok, life := vm.ReadStorageLife(a, k, tx)
+	return liveStorageValueHinted(vm, a, k, tx, nil)
+}
+
+// liveStorageValueHinted is liveStorageValue with the account lifecycle hoisted: the validation
+// storage loop computes the verdict once per account and passes it for every slot, avoiding a
+// per-slot recomputation.
+func liveStorageValueHinted(vm *VersionMap, a accounts.Address, k accounts.StorageKey, tx int, lifeHint *lifecycleVerdict) (val uint256.Int, res ReadResult, ok bool, wipe slotWipe) {
+	val, res, ok, life := vm.readStorageLifeHinted(a, k, tx, lifeHint)
 	// Wipe-aware: a slot of a destructed account reads zero unless a post-destruct write
 	// revived it, anchored on the destruct ({destroyedAt, wipeInc}) so it validates by
 	// version alone — a later store above the destruct resolves here and version-mismatches.
@@ -2683,11 +2727,12 @@ func (vm *VersionMap) ValidateReadSet(txIdx int, rs ReadSet, checkVersion func(r
 	}
 	for a, inner := range rs.storage {
 		quiet := vm.hasNoCells(a, StoragePath)
+		life := vm.accountLifeAt(a, txIdx)
 		for k, tr := range inner {
 			if quiet && tr.Version.TxIndex == originIndex {
 				continue
 			}
-			_, rr, _, wipe := liveStorageValue(vm, a, k, txIdx)
+			_, rr, _, wipe := liveStorageValueHinted(vm, a, k, txIdx, &life)
 			// A pre-block zero stays right once a creation clears the slot. Not so after a destruct:
 			// its anchor holds also while a write above it is in flight.
 			if wipe == wipeCreate && rr.resolved() && tr.Version.TxIndex == originIndex && tr.Val.IsZero() {
