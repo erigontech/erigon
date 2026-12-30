@@ -22,9 +22,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
@@ -231,66 +233,61 @@ func (hi *HistoryRangeAsOfDB) advance() (err error) {
 	return hi.advanceSmallVals()
 }
 
+func nextHistorySeek(key []byte, startTxKey [8]byte) []byte {
+	next, err := etl.NextKey(key)
+	if err != nil {
+		return nil
+	}
+	return append(next, startTxKey[:]...)
+}
+
 func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
-	var seek []byte
+	var k, v, seek []byte
 	var err error
 	if hi.valsC == nil {
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
-		firstKey, _, err := hi.valsC.Seek(hi.from)
-		if err != nil {
-			return err
-		}
-		if firstKey == nil {
-			hi.nextKey = nil
-			return nil
-		}
-		seek = append(bytes.Clone(firstKey[:len(firstKey)-8]), hi.startTxKey[:]...)
-	} else {
-		next, ok := kv.NextSubtree(hi.nextKey)
-		if !ok {
-			hi.nextKey = nil
-			return nil
-		}
-
-		seek = next
-		seek = append(seek, hi.startTxKey[:]...)
+		k, v, err = hi.valsC.Seek(hi.from)
+	} else if seek = nextHistorySeek(hi.nextKey, hi.startTxKey); seek != nil {
+		k, v, err = hi.valsC.Seek(seek)
 	}
-	for k, v, err := hi.valsC.Seek(seek); k != nil; k, v, err = hi.valsC.Seek(seek) {
-		if err != nil {
-			return err
-		}
-		if hi.toPrefix != nil && bytes.Compare(k[:len(k)-8], hi.toPrefix) >= 0 {
-			break
-		}
-		if !bytes.Equal(seek[:len(k)-8], k[:len(k)-8]) {
-			copy(seek[:len(k)-8], k[:len(k)-8])
+	for err == nil && k != nil {
+		key := k[:len(k)-8]
+		if len(key) < len(hi.from) && bytes.Compare(key, hi.from) < 0 {
+			seek = nextHistorySeek(key, hi.startTxKey)
+			if seek == nil {
+				break
+			}
+			k, v, err = hi.valsC.Seek(seek)
 			continue
 		}
-		hi.nextKey = k[:len(k)-8]
+		if hi.toPrefix != nil && bytes.Compare(key, hi.toPrefix) >= 0 {
+			break
+		}
+		if binary.BigEndian.Uint64(k[len(key):]) < hi.startTxNum {
+			seek = append(seek[:0], key...)
+			seek = append(seek, hi.startTxKey[:]...)
+			k, v, err = hi.valsC.Seek(seek)
+			continue
+		}
+		hi.nextKey = key
 		hi.nextVal = v
 		return nil
 	}
 	hi.nextKey = nil
-	return nil
+	return err
 }
 
 func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
-	var seek []byte
-	var err error
+	seek := hi.from
 	if hi.valsCDup == nil {
+		var err error
 		if hi.valsCDup, err = hi.roTx.CursorDupSort(hi.valsTable); err != nil {
 			return err
 		}
-		seek = hi.from
 	} else {
-		next, ok := kv.NextSubtree(hi.nextKey)
-		if !ok {
-			hi.nextKey = nil
-			return nil
-		}
-		seek = next
+		seek = slices.Concat(hi.nextKey, []byte{0})
 	}
 	k, _, err := hi.valsCDup.Seek(seek)
 	if err != nil {
@@ -305,11 +302,7 @@ func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
 			return err
 		}
 		if v == nil {
-			seek, ok := kv.NextSubtree(k)
-			if !ok {
-				break
-			}
-			if k, _, err = hi.valsCDup.Seek(seek); err != nil {
+			if k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0})); err != nil {
 				return err
 			}
 			continue
@@ -539,8 +532,8 @@ func (hi *HistoryChangesIterDB) advance() (err error) {
 
 func (hi *HistoryChangesIterDB) advanceLargeVals() error {
 	var seek []byte
-	var err error
 	if hi.valsC == nil {
+		var err error
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
@@ -554,55 +547,32 @@ func (hi *HistoryChangesIterDB) advanceLargeVals() error {
 		}
 		seek = append(bytes.Clone(firstKey[:len(firstKey)-8]), hi.startTxKey[:]...)
 	} else {
-		next, ok := kv.NextSubtree(hi.nextKey)
-		if !ok {
+		seek = nextHistorySeek(hi.nextKey, hi.startTxKey)
+		if seek == nil {
 			hi.nextKey = nil
 			return nil
 		}
-
-		seek = next
-		seek = append(seek, hi.startTxKey[:]...)
 	}
 	for k, v, err := hi.valsC.Seek(seek); k != nil; k, v, err = hi.valsC.Seek(seek) {
 		if err != nil {
 			return err
 		}
-		if hi.endTxNum >= 0 && int(binary.BigEndian.Uint64(k[len(k)-8:])) >= hi.endTxNum {
-			next, ok := kv.NextSubtree(k[:len(k)-8])
-			if !ok {
+		key := k[:len(k)-8]
+		txNum := binary.BigEndian.Uint64(k[len(key):])
+		if hi.endTxNum >= 0 && int(txNum) >= hi.endTxNum {
+			seek = nextHistorySeek(key, hi.startTxKey)
+			if seek == nil {
 				hi.nextKey = nil
 				return nil
 			}
-			seek = next
+			continue
+		}
+		if txNum < binary.BigEndian.Uint64(hi.startTxKey[:]) {
+			seek = append(seek[:0], key...)
 			seek = append(seek, hi.startTxKey[:]...)
 			continue
 		}
-		if hi.nextKey != nil && bytes.Equal(k[:len(k)-8], hi.nextKey) && bytes.Equal(v, hi.nextVal) {
-			// stuck on the same key, move to first key larger than seek
-			for {
-				k, v, err = hi.valsC.Next()
-				if err != nil {
-					return err
-				}
-				if k == nil {
-					hi.nextKey = nil
-					return nil
-				}
-				if bytes.Compare(seek[:len(seek)-8], k[:len(k)-8]) < 0 {
-					break
-				}
-			}
-		}
-		//fmt.Printf("[seek=%x][RET=%t] '%x' '%x'\n", seek, bytes.Equal(seek[:len(seek)-8], k[:len(k)-8]), k, v)
-		if !bytes.Equal(seek[:len(seek)-8], k[:len(k)-8]) /*|| int(binary.BigEndian.Uint64(k[len(k)-8:])) > hi.endTxNum */ {
-			if len(seek) != len(k) {
-				seek = append(append(seek[:0], k[:len(k)-8]...), hi.startTxKey[:]...)
-				continue
-			}
-			copy(seek[:len(k)-8], k[:len(k)-8])
-			continue
-		}
-		hi.nextKey = k[:len(k)-8]
+		hi.nextKey = key
 		hi.nextVal = v
 		return nil
 	}
@@ -631,12 +601,7 @@ func (hi *HistoryChangesIterDB) advanceSmallVals() (err error) {
 			return err
 		}
 		if v == nil {
-			next, ok := kv.NextSubtree(k)
-			if !ok {
-				hi.nextKey = nil
-				return nil
-			}
-			k, _, err = hi.valsCDup.Seek(next)
+			k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0}))
 			if err != nil {
 				return err
 			}
