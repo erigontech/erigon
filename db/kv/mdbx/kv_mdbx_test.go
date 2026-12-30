@@ -265,6 +265,87 @@ func TestRangeDupSortReadOnly(t *testing.T) {
 	}
 }
 
+func TestRangeDupSortInterleaved(t *testing.T) {
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).WithTableCfg(func(_ kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{
+			"Table": kv.TableCfgItem{Flags: kv.DupSort},
+			"Other": kv.TableCfgItem{Flags: kv.DupSort},
+		}
+	}).MapSize(128 * datasize.MB).MustOpen()
+	t.Cleanup(db.Close)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, p := range [][3]string{
+			{"Table", "key1", "value1.1"},
+			{"Table", "key1", "value1.3"},
+			{"Table", "key3", "value3.1"},
+			{"Table", "key3", "value3.3"},
+			{"Other", "key1", "other1.1"},
+			{"Other", "key1", "other1.3"},
+		} {
+			if err := tx.Put(p[0], []byte(p[1]), []byte(p[2])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	open := func(table, key string, asc order.By) stream.KV {
+		it, err := ro.RangeDupSort(table, []byte(key), nil, nil, asc, kv.Unlim)
+		require.NoError(t, err)
+		return it
+	}
+	next := func(it stream.KV, key, value string) {
+		require.True(t, it.HasNext())
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		require.Equal(t, key, string(k))
+		require.Equal(t, value, string(v))
+	}
+
+	first := open("Table", "key1", order.Asc)
+	second := open("Table", "key3", order.Asc)
+	next(first, "key1", "value1.1")
+	next(second, "key3", "value3.1")
+	first.Close()
+
+	third := open("Table", "key1", order.Desc)
+	first.Close()
+	fourth := open("Table", "key3", order.Desc)
+	next(third, "key1", "value1.3")
+	next(fourth, "key3", "value3.3")
+	next(second, "key3", "value3.3")
+	next(third, "key1", "value1.1")
+	next(fourth, "key3", "value3.1")
+	require.False(t, second.HasNext())
+	require.False(t, third.HasNext())
+	require.False(t, fourth.HasNext())
+	third.Close()
+
+	miss := open("Table", "key2", order.Asc)
+	require.False(t, miss.HasNext())
+	miss.Close()
+
+	other := open("Other", "key1", order.Asc)
+	next(other, "key1", "other1.1")
+	other.Close()
+
+	after := open("Table", "key3", order.Asc)
+	next(after, "key3", "value3.1")
+	next(after, "key3", "value3.3")
+	require.False(t, after.HasNext())
+	after.Close()
+
+	left := open("Table", "key1", order.Asc)
+	next(left, "key1", "value1.1")
+	ro.Rollback()
+	left.Close()
+	second.Close()
+	fourth.Close()
+}
+
 func TestRangeDupSort(t *testing.T) {
 	t.Run("Asc", func(t *testing.T) {
 		_, tx, _ := BaseCase(t)

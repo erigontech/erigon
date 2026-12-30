@@ -907,6 +907,7 @@ type MdbxTx struct {
 
 	toCloseMap map[uint64]kv.Closer
 	cursorID   uint64
+	spareDup   *MdbxDupSortCursor
 }
 
 type MdbxCursor struct {
@@ -1445,6 +1446,7 @@ func (tx *MdbxTx) closeCursors() {
 	}
 	tx.toCloseMap = nil
 	tx.statelessCursors = nil
+	tx.spareDup = nil
 }
 
 func (tx *MdbxTx) statelessCursor(bucket string) (kv.RwCursor, error) {
@@ -2252,11 +2254,16 @@ func (s *cursorDup2iter) init(table string, fromPrefix []byte) error {
 	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
 		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := s.tx.CursorDupSort(table) //nolint:gocritic
-	if err != nil {
-		return err
+	if spare := s.tx.spareDup; spare != nil && spare.bucketName == table {
+		s.c, s.tx.spareDup = spare, nil
+	} else {
+		c, err := s.tx.CursorDupSort(table) //nolint:gocritic
+		if err != nil {
+			return err
+		}
+		s.c = c
 	}
-	s.c = c
+	var err error
 	s.v, err = s.first(fromPrefix)
 	s.done = s.v == nil
 	return err
@@ -2346,7 +2353,11 @@ func (s *cursorDup2iter) Close() {
 		return
 	}
 	if s.c != nil {
-		s.c.Close()
+		if c, ok := s.c.(*MdbxDupSortCursor); ok && s.tx.readOnly && s.tx.spareDup == nil {
+			s.tx.spareDup = c
+		} else {
+			s.c.Close()
+		}
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
 	}
