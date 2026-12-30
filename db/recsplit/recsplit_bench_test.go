@@ -86,12 +86,8 @@ func BenchmarkAddKeyAndBuild(b *testing.B) {
 	logger := log.New()
 	tmpDir := b.TempDir()
 	salt := uint32(1)
-	KeysN := benchKeyCount()
-
-	keys := make([][]byte, KeysN)
-	for j := range KeysN {
-		keys[j] = fmt.Appendf(nil, "key %d", j)
-	}
+	keys := benchKeys()
+	KeysN := len(keys)
 
 	for _, enums := range []bool{false, true} {
 		name := "noEnums"
@@ -137,12 +133,8 @@ func BenchmarkBuildParallel(b *testing.B) {
 	logger := log.New()
 	tmpDir := b.TempDir()
 	salt := uint32(1)
-	KeysN := benchKeyCount()
-
-	keys := make([][]byte, KeysN)
-	for j := range KeysN {
-		keys[j] = fmt.Appendf(nil, "key %d", j)
-	}
+	keys := benchKeys()
+	KeysN := len(keys)
 
 	for _, workers := range []int{1, 2, 4, 8} {
 		b.Run(fmt.Sprintf("workers=%d", workers), func(b *testing.B) {
@@ -180,10 +172,15 @@ func BenchmarkBuildParallel(b *testing.B) {
 	}
 }
 
-// benchKeyCount keeps -short runs, where CI runs every benchmark once, small.
-func benchKeyCount() int {
+// benchKeys keeps -short runs, where CI runs every benchmark once, small.
+func benchKeys() [][]byte {
+	n := 1_000_000
 	if testing.Short() {
-		return 100_000
+		n = 100_000
 	}
-	return 1_000_000
+	keys := make([][]byte, n)
+	for j := range keys {
+		keys[j] = fmt.Appendf(nil, "key %d", j)
+	}
+	return keys
 }

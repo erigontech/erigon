@@ -108,7 +108,7 @@ func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 
 // signedAttesterSlashingLargeFixture builds a state with the Electra maximum number of
 // attesting indices and matching signing keys, so the key copies in the finish path are
-// the full size. With -short it uses one committee.
+// the full size. With -short it uses one index more than one committee.
 func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.CachingBeaconState, *cltypes.AttesterSlashing) {
 	b.Helper()
 	cfg := clparams.MainnetBeaconConfig
