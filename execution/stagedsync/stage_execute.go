@@ -98,7 +98,8 @@ type ExecuteBlockCfg struct {
 	balSink func(blockNum uint64, bal types.BlockAccessList)
 
 	// workers keeps the idle exec workers between calls; see ShareWorkers.
-	workers *atomic.Pointer[[]*exec.WorkerContext]
+	workers    *atomic.Pointer[[]*exec.WorkerContext]
+	spareQueue chan chan prefetchItem
 }
 
 // SetBALSink registers a callback receiving each executed block's derived BAL.
@@ -158,6 +159,7 @@ func StageExecuteBlocksCfg(
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
 		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
+		spareQueue:        make(chan chan prefetchItem, 1),
 	}
 }
 

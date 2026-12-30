@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	keccak "github.com/erigontech/fastkeccak"
@@ -31,7 +32,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -41,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 func TestPrefetchedBranchesYieldToMemBatch(t *testing.T) {
@@ -143,7 +147,7 @@ func TestParentRecordsOnlyForOneVerifiedChildOfTheReadHead(t *testing.T) {
 	ctx := t.Context()
 	db, _, doms := setupStepTest(t)
 	out := make(chan commitmentResult, 1)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	cc.readAtNum, cc.readAtHash = 9, head
@@ -226,7 +230,7 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	p := cc.branchPrefetch
@@ -266,11 +270,56 @@ func TestBranchPrefetcherKeepsTheFirstRecordOfAKey(t *testing.T) {
 	require.Equal(t, size, p.bytes.Load())
 }
 
+func newPrefetchTestCfg(dirs datadir.Dirs) ExecuteBlockCfg {
+	return StageExecuteBlocksCfg(nil, prune.DefaultMode, 0, nil, nil, nil, nil, false, false,
+		dirs, nil, nil, ethconfig.Sync{}, false, nil)
+}
+
+func TestBranchPrefetcherQueueIsLocalToSynctestBubble(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	var previous chan prefetchItem
+	for range 3 {
+		synctest.Test(t, func(t *testing.T) {
+			cfg := newPrefetchTestCfg(dirs)
+			var queue chan prefetchItem
+			for range 3 {
+				p := newBranchPrefetcher(t.Context(), nil, cfg.spareQueue)
+				p.close()
+				if queue != nil {
+					require.Equal(t, queue, p.work)
+				}
+				queue = p.work
+			}
+			require.NotEqual(t, previous, queue, "two synctest bubbles must not share a queue")
+			previous = queue
+		})
+	}
+}
+
+func TestBranchPrefetcherDoesNotCacheSmallQueue(t *testing.T) {
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 1)
+	p.spareQueue = make(chan chan prefetchItem, 1)
+	p.close()
+	require.Empty(t, p.spareQueue)
+}
+
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
-	first := newBranchPrefetcher(context.Background(), nil)
+	dirs := datadir.New(t.TempDir())
+	cfg := newPrefetchTestCfg(dirs)
+	otherCfg := newPrefetchTestCfg(dirs)
+	cfgCopy := cfg.ShareWorkers(otherCfg.workers)
+	require.Same(t, otherCfg.workers, cfgCopy.workers)
+
+	first := newBranchPrefetcher(t.Context(), nil, cfg.spareQueue)
 	queue := first.work
 	first.close()
-	second := newBranchPrefetcher(context.Background(), nil)
+
+	other := newBranchPrefetcher(t.Context(), nil, otherCfg.spareQueue)
+	defer other.close()
+	require.NotEqual(t, queue, other.work, "a different execution stage must not take the queue")
+
+	second := newBranchPrefetcher(t.Context(), nil, cfgCopy.spareQueue)
 	defer second.close()
 	require.True(t, queue == second.work, "a new prefetcher must take the queue of a closed one instead of allocating a new one")
 }
@@ -289,12 +338,9 @@ func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, e
 
 func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
-	select {
-	case <-spareQueue:
-	default:
-	}
+	spareQueue := make(chan chan prefetchItem, 1)
 	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
-	p := newBranchPrefetcher(context.Background(), db)
+	p := newBranchPrefetcher(context.Background(), db, spareQueue)
 	for i := range 2 * v3.BranchPrefetchWorkers() {
 		p.add(prefetchItem{account: common.Hash{byte(i)}})
 	}
