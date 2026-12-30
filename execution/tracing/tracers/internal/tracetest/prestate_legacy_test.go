@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/execution/vm/program"
 )
 
@@ -96,6 +97,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	}
 	funded := accounts.InternAddress(common.HexToAddress("0x6000"))
 	absent := accounts.InternAddress(common.HexToAddress("0x5000"))
+	authority := accounts.InternAddress(common.HexToAddress("0x4000"))
 
 	for _, tt := range []struct {
 		name   string
@@ -224,15 +226,36 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			absent: []accounts.Address{absent},
 		},
 		{
-			name: "SELFDESTRUCT runs out of gas before it reads the beneficiary",
+			name: "SELFDESTRUCT runs out of gas",
 			code: program.New().Call(uint256.NewInt(100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: func(t *testing.T, ts *state.TransactionState) {
 				require.NoError(t, ts.SetCode(recipient, program.New().Selfdestruct(funded.Value()).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ts.SetBalance(funded, *uint256.NewInt(3), tracing.BalanceChangeUnspecified))
 			},
-			tx:     func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
-			read:   []accounts.Address{sender, contract, recipient},
-			absent: []accounts.Address{funded},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, funded},
+		},
+		{
+			name: "SSTORE runs out of gas on the price of clearing a cold slot",
+			code: program.New().Call(uint256.NewInt(3004), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Sstore(0, 0).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetState(recipient, accounts.InternKey(common.Hash{}), *uint256.NewInt(5)))
+			},
+			tx:    func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read:  []accounts.Address{sender, contract, recipient},
+			sload: []accounts.Address{recipient},
+		},
+		{
+			name: "CALL runs out of gas on the price of a cold delegation",
+			code: program.New().Call(uint256.NewInt(4000), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				setDelegateCode(t, ts)
+				require.NoError(t, ts.SetCode(recipient, program.New().Call(uint256.NewInt(0), authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, authority},
 		},
 		{
 			name: "SELFDESTRUCT without a stack operand",
@@ -290,17 +313,17 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ts := state.New(state.NewNoopReader())
-			t.Cleanup(ts.Close)
-			require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified))
-			require.NoError(t, ts.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
-			require.NoError(t, ts.SetBalance(contract, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
-			if tt.code != nil {
-				require.NoError(t, ts.SetCode(contract, tt.code, tracing.CodeChangeUnspecified))
-			}
-			if tt.setup != nil {
-				tt.setup(t, ts)
-			}
+			ts := committedState(t, func(ts *state.TransactionState) {
+				require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetNonce(sender, 5, tracing.NonceChangeUnspecified))
+				require.NoError(t, ts.SetBalance(contract, *uint256.NewInt(7), tracing.BalanceChangeUnspecified))
+				if tt.code != nil {
+					require.NoError(t, ts.SetCode(contract, tt.code, tracing.CodeChangeUnspecified))
+				}
+				if tt.setup != nil {
+					tt.setup(t, ts)
+				}
+			})
 			before := map[accounts.Address]account{}
 			for _, addr := range tt.read {
 				balance, err := ts.GetBalance(addr)
@@ -336,4 +359,22 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			}
 		})
 	}
+}
+
+// committedState returns a state whose reads see the writes of seed as committed
+// before the transaction, as storage gas pricing needs.
+func committedState(t *testing.T, seed func(ts *state.TransactionState)) *state.TransactionState {
+	t.Helper()
+	versionMap := state.NewVersionMap(nil)
+	seeded := state.NewWithVersionMap(state.NewVersionedStateReader(0, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+	seeded.WithTxContext(0, 0)
+	seed(seeded)
+	writes, err := seeded.FinalizedWrites(new(evmtypes.BlockContext).Rules(chain.AllProtocolChanges))
+	require.NoError(t, err)
+	seeded.FlushWritesToVersionMap(writes)
+	seeded.Close()
+	ts := state.NewWithVersionMap(state.NewVersionedStateReader(1, state.ReadSet{}, versionMap, state.NewNoopReader()), versionMap)
+	ts.WithTxContext(0, 1)
+	t.Cleanup(ts.Close)
+	return ts
 }

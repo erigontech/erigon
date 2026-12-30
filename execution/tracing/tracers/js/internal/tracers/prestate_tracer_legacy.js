@@ -83,20 +83,24 @@
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);
-		// An opcode that fails its stack or gas check reads no account.
-		if (log.getError() !== undefined) {
-			return;
-		}
+		// The gas of an opcode can read the state it names before the opcode runs out of gas,
+		// so a faulted step still reads it, when the stack holds the operands.
+		var operands = log.stack.length();
+		var faulted = log.getError() !== undefined;
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
+				if (operands < 1) break;
 				this.lookupAccount(toAddress(log.stack.peek(0).toString(16)), db);
 				break;
+			// The gas of a creation reads no state of the new address.
 			case "CREATE":
+				if (faulted) break;
 				var from = log.contract.getAddress();
 				this.lookupAccount(toContract(from, db.getNonce(from)), db);
 				break;
 			case "CREATE2":
+				if (faulted) break;
 				var from = log.contract.getAddress();
 				// stack: salt, size, offset, endowment
 				var offset = log.stack.peek(1).valueOf()
@@ -105,9 +109,11 @@
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":
+				if (operands < 2) break;
 				this.lookupAccount(toAddress(log.stack.peek(1).toString(16)), db);
 				break;
 			case 'SSTORE': case 'SLOAD':
+				if (operands < 1) break;
 				this.lookupStorage(log.contract.getAddress(), toWord(log.stack.peek(0).toString(16)), db);
 				break;
 		}
