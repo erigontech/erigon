@@ -401,14 +401,13 @@ func TestClaimedSelectedHeadEnvelopeRetriesTransientApplyFailure(t *testing.T) {
 		return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{headRoot: envelope}, nil
 	}
 
-	waitForClaimedSelectedHeadEnvelope(context.Background(), cfg, store, request, headRoot, 10*time.Millisecond, false)
-	require.Eventually(t, func() bool {
-		cfg.gloasHeadEnvelopeRequestMu.Lock()
-		defer cfg.gloasHeadEnvelopeRequestMu.Unlock()
-		_, active := cfg.gloasHeadEnvelopeRequests[headRoot]
-		return !active
-	}, time.Second, time.Millisecond)
-	waitForClaimedSelectedHeadEnvelope(context.Background(), cfg, store, request, headRoot, 60*time.Millisecond, false)
+	synctest.Test(t, func(t *testing.T) {
+		for _, timeout := range []time.Duration{10 * time.Millisecond, 60 * time.Millisecond} {
+			waitForClaimedSelectedHeadEnvelope(t.Context(), cfg, store, request, headRoot, timeout, false)
+			synctest.Wait()
+			require.NotContains(t, cfg.gloasHeadEnvelopeRequests, headRoot)
+		}
+	})
 
 	require.Equal(t, 2, requestCalls)
 	require.Equal(t, 2, applyCalls)
@@ -429,15 +428,13 @@ func TestClaimedSelectedHeadEnvelopeRetriesUntilSuccessAfterTwoEmptyResponses(t 
 		return map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope{headRoot: envelope}, nil
 	}
 
-	for range 3 {
-		waitForClaimedSelectedHeadEnvelope(context.Background(), cfg, store, request, headRoot, 10*time.Millisecond, false)
-		require.Eventually(t, func() bool {
-			cfg.gloasHeadEnvelopeRequestMu.Lock()
-			defer cfg.gloasHeadEnvelopeRequestMu.Unlock()
-			_, active := cfg.gloasHeadEnvelopeRequests[headRoot]
-			return !active
-		}, time.Second, time.Millisecond)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		for range 3 {
+			waitForClaimedSelectedHeadEnvelope(t.Context(), cfg, store, request, headRoot, 10*time.Millisecond, false)
+			synctest.Wait()
+			require.NotContains(t, cfg.gloasHeadEnvelopeRequests, headRoot)
+		}
+	})
 
 	require.Equal(t, 3, requestCalls)
 	require.True(t, store.HasEnvelope(headRoot))
