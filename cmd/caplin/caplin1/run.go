@@ -152,36 +152,36 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		}).Open(ctx)
 }
 
-func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, standalone bool, logger log.Logger) (func() error, error) {
 	indexPath := dirs.CaplinIndexing
 	db, err := OpenCaplinIndexDb(ctx, indexPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer db.Close()
 	tx, err := db.BeginRw(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 
 	stored, err := beacon_indicies.ReadCaplinRetention(tx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	config.RetentionStored = stored != nil
 	ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	previous := stored
 	if stored == nil {
 		previous, err = beacon_indicies.ReadCaplinRetentionPending(tx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if previous == nil && ran && !config.PruneFlagsSet {
-			return nil
+			return nil, nil
 		}
 		config.RetentionPending = config.RetentionAdvice != ""
 	}
@@ -195,7 +195,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		if chain != "" {
 			reset += " --chain=" + chain
 		}
-		return fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
+		return nil, fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
 			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
 	}
 	source := "requested"
@@ -211,17 +211,39 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			logger.Info("Using "+source+" Caplin retention", "flags", config.Retention.Flags())
 		}
 	}
+	if standalone && config.Retention != (clparams.CaplinRetention{}) {
+		return nil, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Reset the Caplin data, or run it inside erigon", config.Retention.Flags())
+	}
 	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
-		return fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
+		return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
 			config.Retention.Flags())
 	}
 	if !config.RetentionPending {
 		if err := checkCaplinColumnKeepSlots(config, beaconCfg, source); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
-		return nil
+		return nil, nil
+	}
+	reduced := previous != nil && !config.Retention.MayChangeTo(*previous, sidecarWindow)
+	if ran && reduced && !standalone {
+		next := config.Retention
+		return func() error {
+			db, err := OpenCaplinIndexDb(ctx, indexPath)
+			if err != nil {
+				return err
+			}
+			defer db.Close()
+			if err := db.Update(ctx, func(tx kv.RwTx) error {
+				return beacon_indicies.WriteCaplinRetention(tx, next)
+			}); err != nil {
+				return err
+			}
+			config.RetentionStored = true
+			warnCaplinReduction(logger, *previous, next, beaconCfg)
+			return nil
+		}, nil
 	}
 	if config.RetentionPending {
 		err = beacon_indicies.WriteCaplinRetentionPending(tx, config.Retention)
@@ -229,16 +251,25 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		err = beacon_indicies.WriteCaplinRetention(tx, config.Retention)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return nil, err
 	}
 	config.RetentionStored = !config.RetentionPending
-	if previous != nil && !config.Retention.MayChangeTo(*previous, sidecarWindow) {
+	if reduced {
 		logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", config.Retention.Flags())
 	}
-	return nil
+	return nil, nil
+}
+
+func warnCaplinReduction(logger log.Logger, previous, next clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig) {
+	if previous.Sidecars == (clparams.CaplinFloor{Archive: true}) && beaconCfg != nil {
+		if window := beaconCfg.MinSlotsForDataColumnSidecarsRequests(); next.Sidecars.Distance > window {
+			logger = logger.New("columns", fmt.Sprintf("data columns older than the %d-slot serving window are not on disk, and this range fills as the head advances", window))
+		}
+	}
+	logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", next.Flags())
 }
 
 func checkCaplinColumnKeepSlots(config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, source string) error {

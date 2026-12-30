@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/common/murmur3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/datastruct/existence"
@@ -540,10 +541,6 @@ func (iit *InvertedIndexRoTx) Close() {
 	}
 	iit.files = nil
 
-	for _, r := range iit.readers {
-		r.Close()
-	}
-
 	iit.visible.returnSeekInFilesCache(iit.seekInFilesCache)
 }
 
@@ -574,12 +571,12 @@ func (mr *MergeRange) Equal(other *MergeRange) bool {
 }
 
 type InvertedIndexRoTx struct {
-	ii      *InvertedIndex
-	name    kv.InvertedIdx
-	files   visibleFiles
-	visible *iiVisible
-	getters []*seg.Reader
-	readers []*recsplit.IndexReader
+	ii        *InvertedIndex
+	name      kv.InvertedIdx
+	files     visibleFiles
+	visible   *iiVisible
+	getters   []*seg.Reader
+	warmSkips uint8
 
 	seekInFilesCache *IISeekInFilesCache
 
@@ -606,18 +603,6 @@ func (iit *InvertedIndexRoTx) statelessGetter(i int) *seg.Reader {
 	return r
 }
 
-func (iit *InvertedIndexRoTx) statelessIdxReader(i int) *recsplit.IndexReader {
-	if iit.readers == nil {
-		iit.readers = make([]*recsplit.IndexReader, len(iit.files))
-	}
-	r := iit.readers[i]
-	if r == nil {
-		r = iit.files[i].src.index.Reader()
-		iit.readers[i] = r
-	}
-	return r
-}
-
 // iiSeekResult locates a key's next txNum at or above the requested one, plus
 // where that value sits: the key's ordinal in the .ef file and the rank of the
 // txNum in that key's list. The .vi accessor is addressed by the pair,
@@ -627,6 +612,40 @@ type iiSeekResult struct {
 	keyOrdinal uint64
 	rank       uint64
 	fileIdx    int
+}
+
+func (iit *InvertedIndexRoTx) prefetchHistoryFilters(first int, hash uint64, start time.Time) int {
+	if !start.IsZero() {
+		if elapsed := time.Since(start); elapsed < iiPrefetchAfter {
+			if elapsed < time.Microsecond {
+				iit.warmSkips = 7
+			}
+			return len(iit.files)
+		}
+	}
+	end := min(first+8, len(iit.files))
+	for i := first; i < end; i++ {
+		for _, page := range iit.files[i].src.index.FingerprintPages(hash) {
+			if page == nil {
+				continue
+			}
+			if err := mmap.MadviseWillNeed(page); err != nil {
+				return len(iit.files)
+			}
+		}
+	}
+	return end
+}
+
+func (iit *InvertedIndexRoTx) lookupInFiles(first, end int, hi, lo uint64) (int, uint64, uint64) {
+	files := iit.files[:end]
+	for i := first; i < len(files); i++ {
+		offset, keyOrdinal, ok := files[i].reader.TwoLayerLookupByHashWithOrdinal(hi, lo)
+		if ok {
+			return i, offset, keyOrdinal
+		}
+	}
+	return end, 0, 0
 }
 
 func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool, res iiSeekResult, err error) {
@@ -640,8 +659,6 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 	if iit.files[len(iit.files)-1].endTxNum <= txNum {
 		return false, res, nil
 	}
-
-	var seq multiencseq.SequenceReader
 
 	hi, lo := iit.hashKey(key)
 	if iit.seekInFilesCache == nil {
@@ -666,14 +683,31 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 		}
 	}
 
-	for i := 0; i < len(iit.files); i++ {
-		if iit.files[i].endTxNum <= txNum {
+	first := 0
+	for iit.files[first].endTxNum <= txNum {
+		first++
+	}
+	next := len(iit.files)
+	var start time.Time
+	if first+1 < next {
+		if iit.warmSkips > 0 {
+			iit.warmSkips--
+		} else {
+			next = first + 1
+			start = time.Now()
+		}
+	}
+	for first < len(iit.files) {
+		if first == next {
+			next = iit.prefetchHistoryFilters(first, hi, start)
+			start = time.Time{}
+		}
+		i, offset, keyOrdinal := iit.lookupInFiles(first, next, hi, lo)
+		if i == next {
+			first = next
 			continue
 		}
-		offset, keyOrdinal, ok := iit.statelessIdxReader(i).TwoLayerLookupByHashWithOrdinal(hi, lo)
-		if !ok {
-			continue
-		}
+		first = i + 1
 
 		g := iit.statelessGetter(i)
 		g.Reset(offset)
@@ -682,6 +716,7 @@ func (iit *InvertedIndexRoTx) seekInFiles(key []byte, txNum uint64) (found bool,
 		}
 		encodedSeq, _ := g.Next(nil)
 
+		var seq multiencseq.SequenceReader
 		seq.Reset(iit.files[i].startTxNum, encodedSeq)
 		equalOrHigherTxNum, rank, found := seq.Seek(txNum)
 		if !found {
@@ -789,7 +824,6 @@ func (iit *InvertedIndexRoTx) iterateRangeOnFiles(key []byte, startTxNum, endTxN
 			}
 			it.stack = append(it.stack, f)
 			it.stack[len(it.stack)-1].getter = it.stack[len(it.stack)-1].src.decompressor.MakeGetter()
-			it.stack[len(it.stack)-1].reader = it.stack[len(it.stack)-1].src.index.Reader()
 			it.hasNext = true
 		}
 	} else {
@@ -810,7 +844,6 @@ func (iit *InvertedIndexRoTx) iterateRangeOnFiles(key []byte, startTxNum, endTxN
 			}
 			it.stack = append(it.stack, iit.files[i])
 			it.stack[len(it.stack)-1].getter = it.stack[len(it.stack)-1].src.decompressor.MakeGetter()
-			it.stack[len(it.stack)-1].reader = it.stack[len(it.stack)-1].src.index.Reader()
 			it.hasNext = true
 		}
 	}

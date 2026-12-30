@@ -20,7 +20,7 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin stores its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`.
+Embedded Caplin checks its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. Once Caplin has run, Erigon saves a reduction just before it starts Caplin. If startup fails before that step, the previous setting stays in effect.
 
 Without retention flags, Caplin uses the stored or pending setting. In a new data directory, a first start without flags stores `minimal`. If an older version ran Caplin here and there is no setting or pending marker, only `--caplin.prune.*` flags store a setting.
 
@@ -41,7 +41,7 @@ If the data directory kept the default sidecar windows, the retention check acce
 |------|--------|---------|
 | `--caplin.prune.mode` | `archive`, `pruned`, `minimal` | `minimal` keeps the serving windows of the chain. `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
-| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. If you switch from a full blob archive to a longer slot count, Caplin warns that older data columns are missing. The extra range fills as the head advances. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 * One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.

@@ -292,13 +292,16 @@ func New(
 	}
 
 	dirs := stack.Config().Dirs
+	var storeCaplinReduction func() error
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin {
 		beaconCfg := devnetBeacon
 		if beaconCfg == nil {
 			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
 		}
-		if err := caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, logger); err != nil {
+		var err error
+		storeCaplinReduction, err = caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, false, logger)
+		if err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
@@ -310,7 +313,8 @@ func New(
 				!caplinConfig.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
 				logger.Warn("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database")
 			case caplinConfig.RetentionStored && caplinConfig.RetentionAdvice != "" && advised == caplinConfig.Retention && !engineOverride:
-				logger.Warn("Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs", "stored", caplinConfig.Retention.Flags())
+				advice := "Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs"
+				logger.Warn(caplinConfig.WithBlobPruningWarning(advice), "stored", caplinConfig.Retention.Flags())
 			case !caplinConfig.EnableEngineAPI:
 				advice := caplinConfig.RetentionAdvice
 				if advice == "" || advised != caplinConfig.AdvisedRetention {
@@ -986,6 +990,11 @@ func New(
 			if err != nil {
 				logger.Error("failed to create execution client", "err", err)
 				return nil, err
+			}
+		}
+		if storeCaplinReduction != nil {
+			if err := storeCaplinReduction(); err != nil {
+				return nil, fmt.Errorf("store Caplin retention: %w", err)
 			}
 		}
 		go func() {
