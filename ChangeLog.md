@@ -64,17 +64,20 @@ We recommend this release for all users. You can upgrade from 3.9.0 without a ch
   Previously, the Engine API could report a valid block as invalid (#28185) — by @yperbasis,
   @domiwei. Parallel execution also checks that account fields still come from the expected
   version (#28727) — by @lystopad
-- **System calls.** Erigon clears transient storage before each system call so one call cannot
-  see another's temporary values (#28771) — by @chiranjeev13, @awskii
+- **System calls.** Each system call starts with empty transient storage. After read-only system calls,
+  Erigon restores the caller's transient storage (#28771) — by @chiranjeev13, @awskii
+- **AuRa.** Erigon returns errors from failed system contract calls instead of panicking
+  (#28803) — by @Sahil-4555, @awskii
 - **Fork choice.** Erigon checks the safe and finalized hashes before committing catch-up
   batches. A payload whose fork point is below the unwind limit now gets `ACCEPTED`
   (#28773) — by @yashhhhapexxxx, @Ekin-Kahraman, @awskii
 - **Payload validation.** `newPayload` checks `blobGasUsed` before storing a payload. Erigon
   checks cached header rejections on retries and no longer reports an unverified ancestor
   as `latestValidHash` in an invalid response (#28807) — by @yperbasis, @awskii
-- **Engine API responses.** Erigon rejects incomplete fork choice and payload arguments,
-  preserves trailing `null` entries for unavailable bodies in a range and returns `null` from
-  `engine_getBlobsV2` through `V4` while syncing (#28777) — by @yashhhhapexxxx, @tcoratger, @awskii
+- **Engine API responses.** Erigon rejects incomplete fork choice and payload arguments.
+  Range requests keep trailing `null` entries for missing bodies up to the last known canonical
+  header. While syncing, `engine_getBlobsV2` through `V4` return `null`
+  (#28777) — by @yashhhhapexxxx, @tcoratger, @awskii
 - **Commitment.** Trie workers can finish when the database reaches its read transaction
   limit (#28179) — by @awskii. Erigon checks field lengths during warmup and rejects malformed
   proof keys without panicking (#28778) — by @tcoratger, @awskii
@@ -87,9 +90,9 @@ We recommend this release for all users. You can upgrade from 3.9.0 without a ch
   (#28648, #28498, #28528, #28590, #28802) — by @awskii. A local failure to save finalized
   state no longer rolls back fork choice or bans the peer (#28655) — by @RyoKusnadi, @domiwei
 - **Beacon API.** Responses include `Vary: Accept` where formats are negotiated. The v2 pool
-  endpoints report the fork version, `node/peers` includes `meta.count` and successful publishes
-  return HTTP 200 with an empty body. Caplin rejects JSON blocks from the wrong fork without
-  panicking (#28782) — by @yash251, @awskii
+  endpoints for attestations and attester slashings report the fork version. `node/peers`
+  includes `meta.count`. Successful publishes return HTTP 200 with an empty body. Caplin rejects
+  JSON blocks from the wrong fork without panicking (#28782) — by @yash251, @awskii
 - **Data availability.** Caplin reports blob availability independently of the payload
   envelope (#28625) — by @awskii. At startup it advertises the later of the earliest stored
   column slot and the retention floor. If storage is empty or the lookup fails, it advertises
@@ -127,9 +130,9 @@ We recommend this release for all users. You can upgrade from 3.9.0 without a ch
 - A stalled sentry no longer holds up transaction broadcasts to other sentries. The pool rejects
   negative limits and stops waiting for chain configuration on shutdown
   (#28779) — by @Ekin-Kahraman, @zpoken-dev, @awskii
-- The pool checks blob sidecars even on duplicate transactions and on requested replies whose
-  transaction became known while the request was in flight (#28810) — by @yperbasis,
-  @yashhhhapexxxx, @awskii
+- The pool checks blob sidecars on duplicate transactions. If a requested blob transaction
+  becomes known while the request is in flight, the pool still checks the sidecar in the
+  reply from the requested peer (#28810) — by @yperbasis, @yashhhhapexxxx, @awskii
 
 ### RPC and tracing
 
@@ -139,10 +142,17 @@ We recommend this release for all users. You can upgrade from 3.9.0 without a ch
   older blocks instead of walking back through intermediate headers. Calls and `trace_*`
   read hashes from the state view. Nested calls propagate state read errors
   (#28476, #28809) — by @awskii
-- **JSON-RPC.** `eth_getBlockReceipts` returns `null` for a non-canonical block hash. Erigon
-  validates block overrides and fee inputs, reports storage errors on block lookups by hash
-  and honors the client's trace timeout in the struct logger (#28780) — by @tcoratger,
-  @takinanton, @yash251, @Olexandr88, @lupin012, @awskii
+- **Historical state.** `debug_accountRange` returns code as of the requested block. Calls use
+  the state at the end of that block, excluding system calls from the next block
+  (#28775) — by @AskAlexSharov, @lupin012, @awskii
+- **JSON-RPC.** For a non-canonical block hash, `eth_getBlockReceipts` returns `null` by default
+  and an error with `requireCanonical: true`. Erigon validates block overrides and fee inputs,
+  reports storage errors on block lookups by hash and honors the client's trace timeout in
+  the struct logger (#28780) — by @tcoratger, @takinanton, @yash251, @Olexandr88, @lupin012, @awskii
+- **Trace gas limits.** Calls in a `trace_callMany` request share the `--rpc.gascap` budget.
+  A call can spend more than the remaining budget. If the budget runs out before the next
+  call starts, the request fails with `-38026`. Setting `--rpc.gascap=0` disables the budget
+  (#28811) — by @Olexandr88, @lupin012, @awskii
 - **Tracing.** Replays for `stateDiff` preserve storage wipes between transactions
   (#28467) — by @pjdurden
 - **RPC performance.** `eth_getLogs` checks once per block whether receipts can be cached.
