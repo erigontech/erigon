@@ -299,8 +299,12 @@ func New(
 		if beaconCfg == nil {
 			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
 		}
+		chain := config.Snapshot.ChainName
+		if config.GenesisFromFile {
+			chain = ""
+		}
 		var err error
-		storeCaplinReduction, err = caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, false, logger)
+		storeCaplinReduction, err = caplin1.ResolveCaplinRetention(ctx, dirs, chain, &caplinConfig, beaconCfg, false, logger)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}

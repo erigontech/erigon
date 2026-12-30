@@ -1124,7 +1124,7 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Enable blob backfill. If Caplin has run with a stored or pending bounded archive, reset before switching to a full blob archive. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Backfill and keep all blobs and all beacon blocks. If Caplin has run with a stored or pending bounded archive, reset before switching to a full blob archive. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
@@ -1153,7 +1153,7 @@ var (
 	}
 	CaplinColumnKeepSlotsFlag = cli.Uint64Flag{
 		Name:  "caplin.columns-keep-slots",
-		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
+		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to keep PeerDAS data column sidecars. With 0, keep the longer of the chain's column serving window and the sidecar distance.",
 		Value: 0,
 	}
 	CaplinDisableCheckpointSyncFlag = cli.BoolFlag{

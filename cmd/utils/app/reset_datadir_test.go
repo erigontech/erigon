@@ -21,11 +21,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -386,6 +388,115 @@ func TestResetCaplinRetention(t *testing.T) {
 	}
 }
 
+func TestResetCaplinKeepsRunHistory(t *testing.T) {
+	limit := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 2_000_000}}
+	minimal := clparams.CaplinRetention{}
+	for _, tc := range []struct {
+		name   string
+		stored *clparams.CaplinRetention
+		ran    bool
+	}{
+		{"deprecated blocks archive", &limit, true},
+		{"minimal", &minimal, true},
+		{"older datadir", nil, true},
+		{"before first run", &minimal, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := newResetTestDirs(t)
+			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			err = db.Update(t.Context(), func(tx kv.RwTx) error {
+				if tc.ran {
+					if err := beacon_indicies.WriteHighestFinalized(tx, 0); err != nil {
+						return err
+					}
+				}
+				if tc.stored != nil {
+					return beacon_indicies.WriteCaplinRetention(tx, *tc.stored)
+				}
+				return nil
+			})
+			db.Close()
+			require.NoError(t, err)
+			runTestReset(t, dirs, "--caplin")
+			runTestReset(t, dirs, "--caplin")
+			cfg := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
+			beacon := &clparams.MainnetBeaconConfig
+			_, err = caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+			switch {
+			case tc.stored == nil:
+				require.NoError(t, err)
+				require.False(t, cfg.RetentionStored)
+			case !tc.ran:
+				require.NoError(t, err)
+				require.True(t, cfg.Retention.Blocks)
+			case *tc.stored == minimal:
+				require.ErrorContains(t, err, "cannot change Caplin retention")
+			default:
+				require.NoError(t, err)
+				require.EqualValues(t, 14_000_000, cfg.ColumnRetentionFloor(beacon, 16_000_000))
+				require.Equal(t, limit, cfg.Retention)
+			}
+		})
+	}
+}
+
+func TestResetCaplinAfterUncleanStop(t *testing.T) {
+	const env = "ERIGON_TEST_RESET_CAPLIN_INDEX"
+	want := clparams.CaplinRetention{Blocks: true}
+	if index := os.Getenv(env); index != "" {
+		db, err := mdbx.New(dbcfg.CaplinDB, log.New()).Path(index).SafeNoSync().PollerSyncPeriod(time.Hour).Open(t.Context())
+		require.NoError(t, err)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.WriteCaplinRetention(tx, want)
+		}))
+		self, err := os.FindProcess(os.Getpid())
+		require.NoError(t, err)
+		fmt.Println("retention committed")
+		require.NoError(t, self.Kill())
+		return
+	}
+	dirs := newResetTestDirs(t)
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), env+"="+dirs.CaplinIndexing)
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err)
+	require.Contains(t, string(out), "retention committed")
+	runTestReset(t, dirs, "--caplin")
+	var cfg clparams.CaplinConfig
+	_, err = caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, &clparams.MainnetBeaconConfig, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, want, cfg.Retention)
+}
+
+func TestResetCaplinRefusesSharedData(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	db.Close()
+	data := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+	require.NoError(t, os.Link(data, filepath.Join(dirs.DataDir, "other")))
+	_, err = runTestResetErr(t, dirs, "--caplin")
+	require.ErrorContains(t, err, "multiple hard links")
+	require.FileExists(t, data)
+}
+
+func TestResetCaplinRefusesDamagedData(t *testing.T) {
+	for _, contents := range []string{"", "broken"} {
+		dirs := newResetTestDirs(t)
+		data := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+		require.NoError(t, os.WriteFile(data, []byte(contents), 0o600))
+		_, err := runTestResetErr(t, dirs, "--caplin")
+		require.Error(t, err)
+		info, err := os.Stat(data)
+		require.NoError(t, err)
+		require.EqualValues(t, len(contents), info.Size())
+		got, err := os.ReadFile(data)
+		require.NoError(t, err)
+		require.Equal(t, contents, string(got))
+	}
+}
+
 func TestResetCaplinRefusesSharedLock(t *testing.T) {
 	dirs := newResetTestDirs(t)
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
@@ -414,6 +525,8 @@ func TestResetCaplinRefusesUnreadableRetention(t *testing.T) {
 	require.NoError(t, err)
 	_, err = runTestResetErr(t, dirs, "--caplin")
 	require.ErrorContains(t, err, "stored Caplin retention is null")
+	require.ErrorContains(t, err, "backup")
+	require.ErrorContains(t, err, "--caplin-blobs")
 	for _, file := range files {
 		require.FileExists(t, file)
 	}

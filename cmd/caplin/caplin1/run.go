@@ -171,7 +171,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return nil, err
 	}
 	config.RetentionStored = stored != nil
-	ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+	ran, err := beacon_indicies.CaplinHasRun(tx)
 	if err != nil {
 		return nil, err
 	}
@@ -193,13 +193,10 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			origin = "earlier starts of this datadir used deprecated flags, retention limit"
 		}
 		refusal := fmt.Sprintf("cannot change Caplin retention (%s %s, requested %s)", origin, previous.Flags(), config.Retention.Flags())
-		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
-		if chain != "" {
-			if _, known := snapcfg.KnownCfg(chain); !known {
-				return nil, fmt.Errorf("%s. Start with a new datadir", refusal)
-			}
-			reset += " --chain=" + chain
+		if _, known := snapcfg.KnownCfg(chain); chain == "" || !known {
+			return nil, fmt.Errorf("%s. Start with a new datadir", refusal)
 		}
+		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain
 		return nil, fmt.Errorf("%s. To reset, stop the node, run %s --caplin-blobs (this removes chaindata, blob sidecars and data columns), then start with the new flags",
 			refusal, reset)
 	}
@@ -217,7 +214,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		}
 	}
 	if standalone && config.Retention != (clparams.CaplinRetention{}) {
-		return nil, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Reset the Caplin data, or run it inside erigon", config.Retention.Flags())
+		return nil, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Run Caplin inside erigon or use a new datadir. On chains with published snapshots, resetting with --caplin-blobs clears the setting and removes chaindata, blob sidecars and data columns", config.Retention.Flags())
 	}
 	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
 		return nil, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
@@ -231,7 +228,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
 		return nil, nil
 	}
-	if ran && previous != nil && (!config.Retention.MayChangeTo(*previous, sidecarWindow) ||
+	if ran && (previous == nil || !config.Retention.MayChangeTo(*previous, sidecarWindow) ||
 		previous.Sidecars.Distance > 0 && config.Retention.Sidecars.Distance == 0) {
 		next := config.Retention
 		return func(indexDB, chainDB kv.RwDB) error {
@@ -240,14 +237,20 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			}); err != nil {
 				return err
 			}
+			if err := syncCaplinRetention(indexDB); err != nil {
+				return err
+			}
 			if next.Sidecars.Slot > 0 {
+				logger.Info("Waiting for chaindata to update the Caplin blob archive start slot", "slot", next.Sidecars.Slot)
 				if err := chainDB.Update(ctx, func(tx kv.RwTx) error {
 					return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, next.Sidecars.Slot)
 				}); err != nil {
 					return err
 				}
 			}
-			warnCaplinReduction(logger, *previous, next, beaconCfg)
+			if previous != nil {
+				warnCaplinReduction(logger, *previous, next, beaconCfg)
+			}
 			return nil
 		}, nil
 	}
@@ -262,8 +265,19 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
+	if err := syncCaplinRetention(db); err != nil {
+		return nil, err
+	}
 	config.RetentionStored = !config.RetentionPending
 	return nil, nil
+}
+
+func syncCaplinRetention(db kv.RwDB) error {
+	index, ok := db.(*mdbx.MdbxKV)
+	if !ok {
+		return fmt.Errorf("cannot sync Caplin retention in %T", db)
+	}
+	return index.Env().Sync(true, false)
 }
 
 func warnCaplinReduction(logger log.Logger, previous, next clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig) {

@@ -162,13 +162,17 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
 	bounded := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}}
 	for _, tc := range []struct {
-		name       string
-		next, want clparams.CaplinRetention
-		local      bool
+		name     string
+		previous *clparams.CaplinRetention
+		next     clparams.CaplinRetention
+		want     *clparams.CaplinRetention
+		local    bool
 	}{
-		{"cancel minimal", clparams.CaplinRetention{}, archive, false},
-		{"cancel bounded", bounded, archive, false},
-		{"commit bounded", bounded, bounded, true},
+		{"cancel minimal", &archive, clparams.CaplinRetention{}, &archive, false},
+		{"cancel bounded", &archive, bounded, &archive, false},
+		{"commit bounded", &archive, bounded, &bounded, true},
+		{"upgrade cancel minimal", nil, clparams.CaplinRetention{}, nil, false},
+		{"upgrade cancel bounded", nil, bounded, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const dirEnv = "ERIGON_TEST_CAPLIN_DATADIR"
@@ -190,7 +194,10 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 				if writeErr := beacon_indicies.WriteHighestFinalized(tx, 0); writeErr != nil {
 					return writeErr
 				}
-				return beacon_indicies.WriteCaplinRetention(tx, archive)
+				if tc.previous == nil {
+					return nil
+				}
+				return beacon_indicies.WriteCaplinRetention(tx, *tc.previous)
 			})
 			db.Close()
 			require.NoError(t, err)
@@ -226,32 +233,41 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 	}
 }
 
-func requireStoredCaplinRetention(t *testing.T, dirs datadir.Dirs, want clparams.CaplinRetention) {
+func requireStoredCaplinRetention(t *testing.T, dirs datadir.Dirs, want *clparams.CaplinRetention) {
 	t.Helper()
+	var from uint64
+	if want != nil {
+		from = want.Sidecars.Slot
+	}
 	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
 	defer chainDB.Close()
 	require.NoError(t, chainDB.View(t.Context(), func(tx kv.Tx) error {
 		slot, err := rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
 		require.NoError(t, err)
-		require.Equal(t, want.Sidecars.Slot, slot)
+		require.Equal(t, from, slot)
 		return nil
 	}))
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
 	err = db.View(t.Context(), func(tx kv.Tx) error {
 		stored, readErr := beacon_indicies.ReadCaplinRetention(tx)
-		require.Equal(t, &want, stored)
+		require.Equal(t, want, stored)
 		return readErr
 	})
 	db.Close()
 	require.NoError(t, err)
 
-	restart := clparams.CaplinConfig{PruneFlagsSet: true, Retention: want}
+	retry := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	if want != nil {
+		retry = *want
+	}
+	restart := clparams.CaplinConfig{PruneFlagsSet: want != nil, Retention: retry}
 	_, beacon := clparams.GetConfigsByNetwork(chainspec.SepoliaChainID)
 	store, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "sepolia", &restart, beacon, false, log.New())
 	require.NoError(t, err)
 	require.Nil(t, store)
-	require.True(t, restart.RetentionStored)
+	require.Equal(t, want != nil, restart.RetentionStored)
+	require.Equal(t, retry, restart.Retention)
 }
 
 func TestEmbeddedCaplinErrorDuringShutdownEndsServeCleanly(t *testing.T) {

@@ -51,11 +51,63 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/p2p/enode"
 )
+
+type retentionChainDB struct {
+	kv.RwDB
+	beforeWrite func()
+}
+
+func (db retentionChainDB) Update(ctx context.Context, f func(kv.RwTx) error) error {
+	db.beforeWrite()
+	return db.RwDB.Update(ctx, f)
+}
+
+func TestCaplinRetentionSyncedBeforeChainWrite(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	var logs strings.Builder
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	archive := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	err = index.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHighestFinalized(tx, 100); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteCaplinRetention(tx, archive)
+	})
+	index.Close()
+	require.NoError(t, err)
+	archive.Sidecars.Slot = 50
+	cfg := clparams.CaplinConfig{PruneFlagsSet: true, Retention: archive}
+	store, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, &clparams.MainnetBeaconConfig, false, logger)
+	require.NoError(t, err)
+	require.NotNil(t, store)
+
+	index = mdbx.New(dbcfg.CaplinDB, logger).Path(dirs.CaplinIndexing).SafeNoSync().
+		PollerSyncPeriod(time.Hour).SyncInCommitIfUnsyncedFor(time.Hour).MustOpen()
+	defer index.Close()
+	chain := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	defer chain.Close()
+	called := false
+	err = store(index, retentionChainDB{chain, func() {
+		called = true
+		info, err := index.(*mdbx.MdbxKV).Env().Info(nil)
+		require.NoError(t, err)
+		assert.Zero(t, info.UnsyncedBytes)
+		assert.Contains(t, logs.String(), "Waiting for chaindata")
+	}})
+	require.NoError(t, err)
+	require.True(t, called)
+}
 
 const caplinCaseDirKey = "ERIGON_TEST_CAPLIN_CASE_DIR"
 

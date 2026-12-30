@@ -180,6 +180,35 @@ func storeCaplinReduction(t *testing.T, stack *node.Node, next clparams.CaplinRe
 	return logs.String()
 }
 
+func TestCaplinCustomNetworkResetAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chain string
+	}{
+		{"override genesis", "mainnet"},
+		{"unknown network", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newStackWithTmpFile(t)
+			dirs := stack.Config().Dirs
+			minimal := clparams.CaplinRetention{}
+			runCaplinWithRetention(t, stack, caplinPruneConfig(minimal))
+			cfg := ethconfig.Config{InternalCL: true, NetworkID: 4242, GenesisFromFile: tc.chain != ""}
+			cfg.Snapshot.ChainName = tc.chain
+			cfg.CaplinConfig = caplinPruneConfig(clparams.CaplinRetention{Blocks: true})
+			cfg.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "config.yaml")
+			cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+			require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+			_, err := newWithCaplinLogs(t, stack, &cfg)
+			require.ErrorContains(t, err, "cannot change Caplin retention")
+			require.ErrorContains(t, err, "new datadir")
+			require.NotContains(t, err.Error(), "seg reset")
+			require.NoDirExists(t, dirs.Chaindata)
+			requireCaplinRetention(t, dirs.CaplinIndexing, &minimal, nil)
+		})
+	}
+}
+
 func TestNewCaplinRetention(t *testing.T) {
 	minimal := clparams.CaplinRetention{}
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
@@ -203,8 +232,9 @@ func TestNewCaplinRetention(t *testing.T) {
 		cfg.CaplinConfig = caplinPruneConfig(archive)
 		_, err = newWithCaplinLogs(t, stack, &cfg)
 		require.ErrorContains(t, err, "clean tmp dir")
-		requireCaplinRetention(t, indexPath, &archive, nil)
+		requireCaplinRetention(t, indexPath, nil, nil)
 		require.Equal(t, archive, cfg.CaplinConfig.Retention)
+		require.NotContains(t, storeCaplinReduction(t, stack, archive), "Reduced Caplin retention")
 	})
 
 	for _, tc := range []struct {
@@ -258,7 +288,7 @@ func TestNewCaplinRetention(t *testing.T) {
 			case tc.refused:
 				require.ErrorContains(t, err, "stored "+minimalFlag)
 				require.ErrorContains(t, err, "requested "+archiveFlag)
-				if tc.chain == "dev" {
+				if tc.chain != "mainnet" {
 					require.ErrorContains(t, err, "new datadir")
 					require.NotContains(t, err.Error(), "seg reset")
 					requireCaplinRetention(t, dirs.CaplinIndexing, tc.stored, nil)
@@ -266,10 +296,7 @@ func TestNewCaplinRetention(t *testing.T) {
 				}
 				require.ErrorContains(t, err, "stop the node")
 				command := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
-				if tc.chain != "" {
-					command += " --chain=" + tc.chain
-				}
-				require.ErrorContains(t, err, command+" --caplin-blobs")
+				require.ErrorContains(t, err, command+" --chain="+tc.chain+" --caplin-blobs")
 				require.ErrorContains(t, err, "removes chaindata")
 				require.NotContains(t, err.Error(), "delete ")
 				require.ErrorContains(t, err, "start with the new flags")
@@ -782,6 +809,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		stack := newStackWithTmpFile(t)
 		runCaplinWithRetention(t, stack, override)
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID, CaplinConfig: blobOverride}
+		cfg.Snapshot.ChainName = "mainnet"
 		_, err := newWithCaplinLogs(t, stack, &cfg)
 		requirePendingRefusal(t, stack, err, blobs)
 	})
@@ -841,6 +869,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 					runCaplinWithRetention(t, stack, start)
 				}
 				cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+				cfg.Snapshot.ChainName = "mainnet"
 				cfg.CaplinConfig = caplinPruneConfig(request)
 				_, err := newWithCaplinLogs(t, stack, &cfg)
 				if request == window {
@@ -904,6 +933,7 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 			RetentionAdvice: "use " + replacement.Flags() + "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; this also downloads and keeps all beacon blocks",
 		})
 		cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+		cfg.Snapshot.ChainName = "mainnet"
 		cfg.CaplinConfig = caplinPruneConfig(blocks)
 		_, err := newWithCaplinLogs(t, stack, &cfg)
 		requirePendingRefusal(t, stack, err, blocks)
@@ -967,7 +997,8 @@ func TestNewCaplinOverrideFlags(t *testing.T) {
 		}
 
 		runCaplinWithRetention(t, stack, caplinPruneConfig(blobs))
-		requireCaplinRetention(t, indexPath, &blobs, nil)
+		requireCaplinRetention(t, indexPath, nil, nil)
+		require.NotContains(t, storeCaplinReduction(t, stack, blobs), "Reduced Caplin retention")
 	})
 }
 

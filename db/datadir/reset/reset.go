@@ -33,6 +33,7 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	mdbxgo "github.com/erigontech/mdbx-go/mdbx"
 )
 
 type Stats struct {
@@ -453,46 +454,61 @@ func (reset *Reset) doCaplin(stores []string) error {
 	return nil
 }
 
+func caplinIndexFile(path string) (os.FileInfo, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	shared, err := dir.HasMultipleLinks(path, info)
+	if err != nil {
+		return nil, err
+	}
+	if shared {
+		return nil, fmt.Errorf("%s has multiple hard links", path)
+	}
+	return info, nil
+}
+
 func (reset *Reset) keepCaplinRetention() (_ os.FileInfo, err error) {
 	index := reset.Dirs.CaplinIndexing
 	data := filepath.Join(index, "mdbx.dat")
-	info, err := os.Lstat(data)
+	info, err := caplinIndexFile(data)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", data)
-	}
-	lock := filepath.Join(index, "mdbx.lck")
-	fi, err := os.Lstat(lock)
-	if err == nil {
-		if !fi.Mode().IsRegular() {
-			return nil, fmt.Errorf("%s is not a regular file", lock)
-		}
-		shared, linkErr := dir.HasMultipleLinks(lock, fi)
-		if linkErr != nil {
-			return nil, linkErr
-		}
-		if shared {
-			return nil, fmt.Errorf("%s has multiple hard links", lock)
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+	if _, lockErr := caplinIndexFile(filepath.Join(index, "mdbx.lck")); lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
+		return nil, lockErr
 	}
 
+	readError := func(err error) error {
+		return fmt.Errorf("%w. Try opening a backup of the datadir with the version that wrote the index. Only --caplin-blobs can reset an unreadable index. It deletes chaindata, blob sidecars and data columns", err)
+	}
 	ctx := context.Background()
-	src, err := mdbx.New(dbcfg.CaplinDB, reset.Logger).Path(index).Accede(true).Readonly(true).Exclusive(true).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{kv.DatabaseInfo: {}} }).Open(ctx)
+	opts := mdbx.New(dbcfg.CaplinDB, reset.Logger).Path(index).Accede(true).Exclusive(true).
+		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{kv.DatabaseInfo: {}, kv.HighestFinalized: {}} })
+	const mdbxWannaRecovery = mdbxgo.Errno(-30419)
+	src, err := opts.Readonly(true).Open(ctx)
+	if errors.Is(err, mdbxWannaRecovery) {
+		src, err = opts.Open(ctx)
+	}
 	if err != nil {
-		return nil, err
+		return nil, readError(err)
 	}
 	defer src.Close()
 	var stored, pending *clparams.CaplinRetention
+	var ran bool
 	err = src.View(ctx, func(tx kv.Tx) error {
 		var readErr error
+		ran, readErr = beacon_indicies.CaplinHasRun(tx)
+		if readErr != nil {
+			return readErr
+		}
 		stored, readErr = beacon_indicies.ReadCaplinRetention(tx)
 		if readErr != nil {
 			return readErr
@@ -500,8 +516,11 @@ func (reset *Reset) keepCaplinRetention() (_ os.FileInfo, err error) {
 		pending, readErr = beacon_indicies.ReadCaplinRetentionPending(tx)
 		return readErr
 	})
-	if err != nil || (stored == nil && pending == nil) {
-		return nil, err
+	if err != nil {
+		return nil, readError(err)
+	}
+	if !ran && stored == nil && pending == nil {
+		return nil, nil
 	}
 
 	tmp, err := os.MkdirTemp(index, "reset-")
@@ -514,6 +533,11 @@ func (reset *Reset) keepCaplinRetention() (_ os.FileInfo, err error) {
 		return nil, err
 	}
 	err = dst.Update(ctx, func(tx kv.RwTx) error {
+		if ran {
+			if writeErr := beacon_indicies.WriteCaplinHasRun(tx); writeErr != nil {
+				return writeErr
+			}
+		}
 		if stored != nil {
 			if writeErr := beacon_indicies.WriteCaplinRetention(tx, *stored); writeErr != nil {
 				return writeErr

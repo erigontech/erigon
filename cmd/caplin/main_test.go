@@ -101,6 +101,7 @@ func requireStandaloneArchiveRefusal(t *testing.T, dirs datadir.Dirs) {
 	}
 	err := cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
 	require.ErrorContains(t, err, "standalone Caplin keeps only the minimal Caplin retention, but the datadir stores --caplin.prune.mode=archive")
+	require.ErrorContains(t, err, "--caplin-blobs")
 }
 
 func TestCaplinEngineStartup(t *testing.T) {

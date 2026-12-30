@@ -88,9 +88,22 @@ func ReadHighestCustodyGroupCount(tx kv.Tx) (uint64, error) {
 }
 
 var (
+	caplinHasRunKey           = []byte("CaplinHasRun")
 	caplinRetentionKey        = []byte("CaplinRetention")
 	caplinRetentionPendingKey = []byte("CaplinRetentionPending")
 )
+
+func CaplinHasRun(tx kv.Tx) (bool, error) {
+	ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+	if err != nil || ran {
+		return ran, err
+	}
+	return tx.Has(kv.DatabaseInfo, caplinHasRunKey)
+}
+
+func WriteCaplinHasRun(tx kv.RwTx) error {
+	return tx.Put(kv.DatabaseInfo, caplinHasRunKey, []byte{1})
+}
 
 func WriteCaplinRetentionPending(tx kv.RwTx, retention clparams.CaplinRetention) error {
 	return writeCaplinRetention(tx, caplinRetentionPendingKey, retention)
