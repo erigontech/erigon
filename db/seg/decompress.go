@@ -311,40 +311,45 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	}
 
 	// todo awskii: want to move dictionary reading to separate function?
-	data := d.data[pos : pos+dictSize]
+	data := d.data[pos : pos+dictSize : pos+dictSize]
 
 	var depths []uint8
-	var patterns [][]byte
 	var dictPos uint64
 
-	for dictPos < dictSize {
+	readPattern := func() (uint64, word, error) {
 		depth, ns := binary.Uvarint(data[dictPos:])
 		if ns <= 0 {
-			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern depth varint at %d", dictPos)}
+			return 0, nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern depth varint at %d", dictPos)}
 		}
 		if depth > maxAllowedDepth {
-			return nil, &ErrCompressedFileCorrupted{
+			return 0, nil, &ErrCompressedFileCorrupted{
 				FileName: fName,
 				Reason:   fmt.Sprintf("depth=%d > patternMaxDepth=%d ", depth, maxAllowedDepth),
 			}
 		}
-		depths = append(depths, uint8(depth))
 		dictPos += uint64(ns)
 		l, n := binary.Uvarint(data[dictPos:])
 		if n <= 0 {
-			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern length varint at %d", dictPos)}
+			return 0, nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid pattern length varint at %d", dictPos)}
 		}
 		dictPos += uint64(n)
-		patterns = append(patterns, data[dictPos:dictPos+l])
-		//fmt.Printf("depth = %d, pattern = [%x]\n", depth, data[dictPos:dictPos+l])
+		pattern := data[dictPos : dictPos+l]
 		dictPos += l
+		return depth, pattern, nil
 	}
-	d.dictWords = len(patterns)
+	for dictPos < dictSize {
+		depth, _, err := readPattern()
+		if err != nil {
+			return nil, err
+		}
+		depths = append(depths, uint8(depth))
+	}
+	d.dictWords = len(depths)
 
 	if dictSize > 0 {
 		widths, slots := huffmanTableWidthsInPreorder(depths)
 		d.patArena = &patternArena{
-			codewords: make([]codeword, len(patterns)+len(widths)-1),
+			codewords: make([]codeword, len(depths)+len(widths)-1),
 			tables:    make([]patternTable, len(widths)),
 			slots:     newSlots(slots),
 		}
@@ -354,9 +359,10 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			d.patArena.tables[i] = patternTable{patterns: remaining[:n], bitLen: int(width)}
 			remaining = remaining[n:]
 		}
-		if n, err := buildCondensedPatternTable(&d.patArena.tables[0], depths, patterns, 0, 0, 0, d.patArena); err != nil {
+		dictPos = 0
+		if n, err := buildCondensedPatternTable(&d.patArena.tables[0], depths, readPattern, 0, 0, 0, d.patArena); err != nil {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: err.Error()}
-		} else if n != len(patterns) {
+		} else if n != len(depths) {
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: "trailing pattern dictionary entries"}
 		}
 	}
@@ -435,7 +441,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	return d, nil
 }
 
-func buildCondensedPatternTable(table *patternTable, depths []uint8, patterns [][]byte, code uint16, bits int, depth uint8, arena *patternArena) (int, error) {
+func buildCondensedPatternTable(table *patternTable, depths []uint8, readPattern func() (uint64, word, error), code uint16, bits int, depth uint8, arena *patternArena) (int, error) {
 	if len(depths) == 0 {
 		return 0, errors.New("missing pattern leaf")
 	}
@@ -443,7 +449,11 @@ func buildCondensedPatternTable(table *patternTable, depths []uint8, patterns []
 		return 0, fmt.Errorf("buildCondensedPatternTable: leaf depth=%d is shallower than node depth=%d", depths[0], depth)
 	}
 	if depth == depths[0] {
-		idx, cw := arena.allocCW(code, word(patterns[0]), byte(bits), 0)
+		_, pattern, err := readPattern()
+		if err != nil {
+			return 0, err
+		}
+		idx, cw := arena.allocCW(code, pattern, byte(bits), 0)
 		table.insertWord(idx, cw)
 		return 1, nil
 	}
@@ -452,13 +462,13 @@ func buildCondensedPatternTable(table *patternTable, depths []uint8, patterns []
 		subTable := &arena.tables[arena.tableIdx]
 		idx, cw := arena.allocCW(code, nil, 0, uint32(arena.tableIdx))
 		table.insertWord(idx, cw)
-		return buildCondensedPatternTable(subTable, depths, patterns, 0, 0, depth, arena)
+		return buildCondensedPatternTable(subTable, depths, readPattern, 0, 0, depth, arena)
 	}
-	b0, err := buildCondensedPatternTable(table, depths, patterns, code, bits+1, depth+1, arena)
+	b0, err := buildCondensedPatternTable(table, depths, readPattern, code, bits+1, depth+1, arena)
 	if err != nil {
 		return 0, err
 	}
-	b1, err := buildCondensedPatternTable(table, depths[b0:], patterns[b0:], (uint16(1)<<bits)|code, bits+1, depth+1, arena)
+	b1, err := buildCondensedPatternTable(table, depths[b0:], readPattern, (uint16(1)<<bits)|code, bits+1, depth+1, arena)
 	return b0 + b1, err
 }
 
