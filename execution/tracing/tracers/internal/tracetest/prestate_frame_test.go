@@ -85,6 +85,12 @@ func traceTransaction(t *testing.T, ts *state.TransactionState, tx types.Transac
 }
 
 func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
+	for _, tracerName := range []string{"prestateTracer", "prestateTracerLegacy"} {
+		t.Run(tracerName, func(t *testing.T) { testDelegateChosenByEarlierFrame(t, tracerName) })
+	}
+}
+
+func testDelegateChosenByEarlierFrame(t *testing.T, tracerName string) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
@@ -107,7 +113,8 @@ func TestPrestateTracerListsDelegateChosenByEarlierFrame(t *testing.T) {
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 	}}
-	pre := traceDelegatedTransaction(t, ts, tx, sender)
+	var pre prestateTrace
+	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
 	stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.Equal(t, uint64(42), stored.Uint64(), "the second frame ran the new delegate's code")

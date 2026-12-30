@@ -77,8 +77,11 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		require.NoError(t, ts.SetCode(sender, program.New().Push(3).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 	}
 
-	delegateRecipient := func(t *testing.T, ts *state.TransactionState) {
+	setDelegateCode := func(t *testing.T, ts *state.TransactionState) {
 		require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	}
+	delegateRecipient := func(t *testing.T, ts *state.TransactionState) {
+		setDelegateCode(t, ts)
 		require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
 	}
 	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 5))
@@ -89,6 +92,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		setup  func(t *testing.T, ts *state.TransactionState)
 		tx     func(t *testing.T) types.Transaction
 		read   []accounts.Address
+		sload  []accounts.Address // accounts whose slot 0 the tx reads
 		absent []accounts.Address
 		fails  bool
 	}{
@@ -136,6 +140,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			setup: delegateRecipient,
 			tx:    func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
 			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+			sload: []accounts.Address{recipient},
 		},
 		{
 			name:  "a contract calls a delegated account",
@@ -158,15 +163,26 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			name: "the recipient signs an authorization and runs the new delegate",
 			setup: func(t *testing.T, ts *state.TransactionState) {
 				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
-				require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), []byte{byte(vm.PUSH0), byte(vm.SLOAD), byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+				setDelegateCode(t, ts)
 			},
-			tx:   func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
-			read: []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+			tx:    func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
+			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
+			sload: []accounts.Address{recipient},
+		},
+		{
+			name: "an authorization with a stale nonce installs no delegate",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
+				setDelegateCode(t, ts)
+			},
+			tx:     func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 2)) },
+			read:   []accounts.Address{sender, recipient},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
 		},
 		{
 			name: "a delegation to a delegation is followed one hop",
 			setup: func(t *testing.T, ts *state.TransactionState) {
-				delegateRecipient(t, ts)
+				require.NoError(t, ts.SetCode(recipient, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
 				require.NoError(t, ts.SetCode(accounts.InternAddress(delegate), types.AddressToDelegation(contract), tracing.CodeChangeUnspecified))
 			},
 			tx:     func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
@@ -204,6 +220,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, "prestateTracerLegacy", "{}"), tt.fails), &pre))
 			for _, addr := range tt.absent {
 				require.NotContains(t, pre, addr)
+			}
+			for _, addr := range tt.sload {
+				require.Contains(t, pre[addr].Storage, common.Hash{}, "%x", addr)
 			}
 			for addr, want := range before {
 				got := pre[addr]

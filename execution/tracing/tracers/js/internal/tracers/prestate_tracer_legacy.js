@@ -60,7 +60,6 @@
 	txStart: function(addrs, db) {
 		for (var i = 0; i < addrs.length; i++) {
 			this.lookupAccount(addrs[i], db);
-			this.lookupDelegate(addrs[i], db);
 		}
 	},
 
@@ -68,9 +67,11 @@
 	// the final result of the tracing.
 	result: function(ctx, db) {
 		// A creation is valid at an address that holds only a balance, so keep that one.
-		var created = this.prestate[toHex(ctx.to)];
-		if (ctx.type == 'CREATE' && created !== undefined && created.balance == '0x0') {
-			delete this.prestate[toHex(ctx.to)];
+		if (ctx.type == 'CREATE') {
+			var to = toHex(ctx.to);
+			if (this.prestate[to] !== undefined && this.prestate[to].balance == '0x0') {
+				delete this.prestate[to];
+			}
 		}
 		// Return the assembled allocations (prestate)
 		return this.prestate;
@@ -88,6 +89,11 @@
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);
+		// No CALL step enters a top-level frame: read its delegate when it starts, after the
+		// authorizations and earlier frames of the transaction have run.
+		if (log.getPC() == 0 && log.getDepth() == 1) {
+			this.lookupDelegate(log.contract.getAddress(), db);
+		}
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":

@@ -855,7 +855,7 @@ func TestTxStartReceivesTheAccountsTheTxNames(t *testing.T) {
 	})
 	t.Run("authorizations skip an invalid signature", func(t *testing.T) {
 		tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}}, Authorizations: []types.Authorization{badAuth, auth}}
-		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey)), hex(common.HexToAddress("0x3000"))}, run(t, tx, from))
+		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey))}, run(t, tx, from), "a delegate is not named: execution can still reject the authorization")
 	})
 	t.Run("frames", func(t *testing.T) {
 		tx := &types.FrameTransaction{SenderAddress: sender, Frames: []types.Frame{{Mode: types.FrameVerify}, {Mode: types.FrameSender, Target: &target}}}
@@ -895,4 +895,12 @@ func TestStopEndsSignerRecovery(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second, "recovering every signer takes seconds")
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, timeout.Error())
+}
+
+func TestPrestateTracerLegacyResultWithoutEntryFrame(t *testing.T) {
+	tracer, err := newJsTracer("prestateTracerLegacy", nil, nil)
+	require.NoError(t, err)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(res))
 }
