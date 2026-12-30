@@ -409,8 +409,6 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
 }
 
-// The refund of a step is the transaction's counter before the step, so a change that the
-// gas of an SSTORE makes shows from the next step.
 func TestRefundBeforeStep(t *testing.T) {
 	tracer, err := newJsTracer(`{
 		refunds: [],
@@ -419,11 +417,7 @@ func TestRefundBeforeStep(t *testing.T) {
 		result: function() { return this.refunds; }
 	}`, nil, nil)
 	require.NoError(t, err)
-	code := []byte{
-		byte(vm.PUSH1), 1, byte(vm.PUSH0), byte(vm.SSTORE), // sets a slot that is zero at the start
-		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.SSTORE), // restores its zero
-		byte(vm.STOP),
-	}
+	code := program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes()
 	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
