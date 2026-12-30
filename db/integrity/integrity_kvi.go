@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -37,7 +38,6 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
-	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -51,53 +51,101 @@ var ErrSkipped = errors.New("integrity check skipped")
 type kviRange struct{ from, to uint64 }
 
 type kviPair struct {
-	data, index  string
-	indexVersion version.Version
+	data, index string
 }
 
-func kviFilePairs(folder string, domain kv.Domain) (map[kviRange]kviPair, error) {
+func (p kviPair) checkOpen() error {
+	if p.index == "" {
+		return fmt.Errorf("kvi not found for %s", p.data)
+	}
+	if p.data == "" {
+		return fmt.Errorf("kv not found for %s", p.index)
+	}
+	data, err := seg.NewDecompressor(p.data)
+	if err != nil {
+		return err
+	}
+	data.Close()
+	index, err := recsplit.OpenIndex(p.index)
+	if err != nil {
+		return err
+	}
+	index.Close()
+	return nil
+}
+
+func kviFilePairs(folder string, domain kv.Domain, files kv.VisibleFiles) (map[kviRange]kviPair, error) {
 	entries, err := dir.ReadDir(folder)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	pairs := make(map[kviRange]kviPair)
+	type candidates struct {
+		names        []string
+		hasDataRange bool
+	}
+	marker := "-" + domain.String() + "."
+	groups := make(map[kviRange]candidates)
 	for _, entry := range entries {
 		name := entry.Name()
 		ext := filepath.Ext(name)
-		if entry.IsDir() || (ext != ".kv" && ext != ".kvi") {
+		if (ext != ".kv" && ext != ".kvi") || strings.HasPrefix(name, ".") || (!entry.Type().IsRegular() && entry.Type()&os.ModeSymlink == 0) {
 			continue
 		}
-		_, base, _ := strings.Cut(name, "-")
-		if strings.Count(base, ".") != 2 {
+		prefix, steps, ok := strings.CutLast(strings.TrimSuffix(name, ext), marker)
+		if !ok {
 			continue
 		}
-		info, isState, ok := snaptype.ParseFileName(folder, name)
-		if !ok || !isState || info.TypeString != domain.String() || info.From >= info.To {
+		left, right, _ := strings.Cut(steps, "-")
+		from, fromErr := strconv.ParseUint(left, 10, 64)
+		to, toErr := strconv.ParseUint(right, 10, 64)
+		if fromErr != nil || toErr != nil || from >= to {
 			continue
 		}
-		r := kviRange{info.From, info.To}
-		pair := pairs[r]
-		if info.Ext == ".kv" {
-			pair.data = info.Path
-		} else if pair.index == "" || info.Version.Greater(pair.indexVersion) {
-			pair.index, pair.indexVersion = info.Path, info.Version
+		r := kviRange{from, to}
+		group := groups[r]
+		group.names = append(group.names, name)
+		if ext == ".kv" && !strings.Contains(prefix, "-") {
+			if _, parseErr := version.ParseVersion(prefix); parseErr == nil {
+				group.hasDataRange = true
+			}
 		}
-		pairs[r] = pair
+		groups[r] = group
+	}
+	pairs := make(map[kviRange]kviPair, len(groups))
+	for r, group := range groups {
+		mask := fmt.Sprintf("*-%s.%d-%d.kv", domain, r.from, r.to)
+		var pair kviPair
+		if group.hasDataRange {
+			pair.data, _, _, err = version.MatchVersionedFile(mask, group.names, folder)
+			if err != nil {
+				return nil, err
+			}
+		}
+		pair.index, _, _, err = version.MatchVersionedFile(mask+"i", group.names, folder)
+		if err != nil {
+			return nil, err
+		}
+		if pair.data != "" || pair.index != "" {
+			pairs[r] = pair
+		}
+	}
+	visible := make(map[string]bool, len(files))
+	for _, file := range files {
+		visible[file.Fullpath()] = true
 	}
 nextPair:
 	for r, pair := range pairs {
-		if pair.data != "" && pair.index != "" {
+		if visible[pair.data] && pair.index != "" {
 			continue
 		}
 		for outer, merged := range pairs {
-			if outer.from <= r.from && outer.to >= r.to && merged.data != "" && merged.index != "" {
+			if outer != r && outer.from <= r.from && outer.to >= r.to && merged.data != "" && merged.index != "" {
 				continue nextPair
 			}
 		}
-		if pair.index == "" {
-			return pairs, fmt.Errorf("kvi not found for %s", pair.data)
+		if err := pair.checkOpen(); err != nil {
+			return pairs, err
 		}
-		return pairs, fmt.Errorf("kv not found for %s", pair.index)
 	}
 	return pairs, nil
 }
@@ -107,7 +155,8 @@ nextPair:
 func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkType Check, sc SamplerCfg, cache *IntegrityCache, failFast bool, logger log.Logger) error {
 	start := time.Now()
 	aggTx := state.AggTx(tx)
-	pairs, pairErr := kviFilePairs(aggTx.Dirs().SnapDomain, domain)
+	files := aggTx.Files(domain)
+	pairs, pairErr := kviFilePairs(aggTx.Dirs().SnapDomain, domain, files)
 	var setupErr error
 	if err := errors.Join(aggTx.AssertFilesGap(), pairErr); err != nil {
 		setupErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
@@ -116,7 +165,6 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		}
 		logger.Warn(setupErr.Error())
 	}
-	files := aggTx.Files(domain)
 	if sc.SampleRatio != 1 {
 		cache = nil
 	}

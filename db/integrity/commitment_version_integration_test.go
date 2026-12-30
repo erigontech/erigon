@@ -19,6 +19,7 @@ package integrity_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -107,6 +108,82 @@ func TestCheckKvisOrphanIndex(t *testing.T) {
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
 		require.ErrorContains(t, err, filepath.Base(legacy))
 		require.Equal(t, !failFast, strings.Contains(logs.String(), "kvi="+filepath.Base(files[1])))
+	}
+
+	agg.CloseFilesNoReopen()
+	require.NoError(t, os.Rename(path+".old", filepath.Join(dirs.SnapDomain, "v2.2-old.1-commitment.6-7.kv")))
+	require.NoError(t, agg.ReloadFiles())
+	for _, failFast := range []bool{false, true} {
+		err = integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, logger)
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, filepath.Base(legacy))
+	}
+}
+
+func TestCheckKvisCanonicalIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, name := range []string{"v2.2-commitment.00-04.kvi", "v2.2-old.1-commitment.0-4.kvi"} {
+		t.Run(name, func(t *testing.T) {
+			dirs, db, files := buildCacheCheckDB(t, false, 70)
+			require.GreaterOrEqual(t, len(files), 4)
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			agg.CloseFilesNoReopen()
+			other := filepath.Join(dirs.SnapDomain, name)
+			path, _, found, err := version.MatchVersionedFile("*-commitment.0-4.kvi", []string{filepath.Base(files[1]), name}, dirs.SnapDomain)
+			require.NoError(t, err)
+			require.True(t, found)
+			if path == files[1] {
+				require.NoError(t, os.Rename(files[1], other))
+			}
+			wrong, err := os.ReadFile(files[len(files)-1])
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, wrong, 0o600))
+			require.NoError(t, agg.ReloadFiles())
+			for _, failFast := range []bool{false, true} {
+				err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, nil, failFast, log.New())
+				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.ErrorContains(t, err, filepath.Base(path))
+			}
+		})
+	}
+}
+
+func TestCheckKvisTruncatedTail(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	_, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	path := files[len(files)-2]
+	require.NoError(t, os.Truncate(path, 1))
+	require.NoError(t, agg.ReloadFiles())
+	for _, failFast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failFast=%t", failFast), func(t *testing.T) {
+			err := integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, nil, failFast, log.New())
+			require.ErrorIs(t, err, integrity.ErrIntegrity)
+			require.ErrorContains(t, err, filepath.Base(path))
+		})
+	}
+}
+
+func TestCheckKvisHiddenIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	data := filepath.Join(dirs.SnapDomain, "v2.1-commitment.7-8.kv")
+	index := data + "i"
+	for i, path := range []string{data, index} {
+		buf, err := os.ReadFile(files[len(files)-2+i])
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, buf, 0o600))
+	}
+	sc := integrity.SamplerCfg{SampleRatio: 1}
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, true, log.New()))
+	require.NoError(t, os.Truncate(index, 1))
+	for _, failFast := range []bool{false, true} {
+		err := integrity.CheckCommitmentKvi(t.Context(), sc, db, nil, failFast, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, filepath.Base(index))
 	}
 }
 
