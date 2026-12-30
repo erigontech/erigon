@@ -809,7 +809,34 @@ func naiveReverseIterator(ef *EliasFano) *stream.ArrStream[uint64] {
 	return stream.ReverseArray[uint64](values)
 }
 
-func TestGetProbeMatchesGet(t *testing.T) {
+func TestReaderGet(t *testing.T) {
+	for _, stride := range []uint64{1, 49} {
+		offsets := make([]uint64, jumpTestCount)
+		for i := range jumpTestCount {
+			offsets[i] = i * stride
+			if stride == 49 && i >= superQ+q/2 {
+				offsets[i] += 8192
+			}
+		}
+		ef := NewEliasFano(jumpTestCount, offsets[jumpTestCount-1])
+		for _, offset := range offsets {
+			ef.AddOffset(offset)
+		}
+		ef.Build()
+		for start := uint64(0); start < jumpTestCount; start += q {
+			reader := ef.Reader(nil)
+			for j := range q {
+				i := start + (j*151)%q
+				if i < jumpTestCount {
+					require.Equal(t, offsets[i], reader.Get(i), "start=%d i=%d", start, i)
+				}
+			}
+			require.Equal(t, uint64(0), reader.Get(0))
+		}
+	}
+}
+
+func TestFreshReaderMatchesGet(t *testing.T) {
 	const count = 1000
 	ef := NewEliasFano(count, 3*count)
 	for i := range uint64(count) {
@@ -817,8 +844,17 @@ func TestGetProbeMatchesGet(t *testing.T) {
 	}
 	ef.Build()
 	for i := range uint64(count) {
-		v, w, s, c, l := ef.get(i)
-		pv, pw, ps, pc, pl := ef.getProbe(i, nil)
-		require.Equal(t, []uint64{v, w, uint64(s), c, l}, []uint64{pv, pw, uint64(ps), pc, pl}, "i=%d", i)
+		reader := ef.Reader(nil)
+		require.Equal(t, ef.Get(i), reader.Get(i), "i=%d", i)
 	}
+}
+
+func TestReaderBadJump(t *testing.T) {
+	ef := NewEliasFano(2, 1)
+	ef.AddOffset(0)
+	ef.AddOffset(1)
+	ef.Build()
+	ef.jump[1] = 1
+	reader := ef.Reader(nil)
+	require.Zero(t, reader.Get(0))
 }

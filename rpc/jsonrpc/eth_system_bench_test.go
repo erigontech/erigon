@@ -37,3 +37,19 @@ func BenchmarkGasPriceCached(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkBaseFee(b *testing.B) {
+	m := createGasPriceTestKV(b, chain.TestChainOsakaConfig, 30)
+	defer m.DB.Close()
+	eth := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	ctx := b.Context()
+	if _, err := eth.BaseFee(ctx); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := eth.BaseFee(ctx); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
