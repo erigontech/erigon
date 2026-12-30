@@ -25,7 +25,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -41,7 +40,11 @@ func balFoldUpdates(t *testing.T, blockBAL types.BlockAccessList, eip161Enabled,
 	const foldTxNum = 1 << 20 // above every BAL change index → GetAccount reads the block-end floor
 	vm := state.NewVersionMap(blockBAL)
 	require.NoError(t, vm.SeedEmptyRemovals(eip161Enabled, isAura, base))
-	return emitTouchedUpdates(t, vm, foldTxNum, base, bal.ToWriteSetAfter(blockBAL, -1, math.MaxUint32))
+	cc := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer cc.updates.Close()
+	cc.accumulateBAL(blockBAL, -1, math.MaxUint32)
+	require.NoError(t, cc.emitTouched(vm.View(foldTxNum, base), cc.updates))
+	return collectUpdates(t, cc.updates)
 }
 
 func acctPlainKey(addr accounts.Address) string { v := addr.Value(); return string(v[:]) }
@@ -127,4 +130,66 @@ func TestBALFold_AbsentAccountHasNoLeaf(t *testing.T) {
 	got := balFoldUpdates(t, blockBAL, true, false, nil)
 	_, emitted := got[acctPlainKey(transient)]
 	assert.False(t, emitted, "no leaf may be emitted for an account the BAL folded away")
+}
+
+func TestBALNilSlot(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	list := types.BlockAccessList{
+		{Address: addr.Value(), StorageChanges: []types.SlotChanges{{Changes: []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}}}},
+	}
+	sidecar := types.NewBlockAccessListSidecar(list)
+	require.NoError(t, sidecar.ValidateForHeader(60_000_000, false))
+	require.NoError(t, sidecar.ValidateForHeader(60_000_000, true))
+	update := balFoldUpdates(t, sidecar.BlockAccessList(), false, false, nil)[storPlainKey(addr, accounts.ZeroKey)]
+	require.Equal(t, commitment.StorageUpdate, update.Flags)
+	require.Equal(t, []byte{7}, update.Storage[:update.StorageLen])
+}
+
+func TestAccumulateBALCheckpointKeys(t *testing.T) {
+	list := types.BlockAccessList{
+		{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 0}, {Index: 4}}},
+		{Address: common.Address{2}, NonceChanges: []*types.NonceChange{{Index: 2}}},
+		{Address: common.Address{3}, CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{1}}, {Index: 3}}},
+		{Address: common.Address{4}, StorageChanges: []types.SlotChanges{
+			{Slot: accounts.ZeroKey, Changes: []*types.StorageChange{{Index: 2}, {Index: 5}}},
+			{Slot: accounts.InternKey(common.Hash{1}), Changes: []*types.StorageChange{{Index: 3}}},
+		}},
+		{Address: common.Address{5}, StorageReads: []common.Hash{{2}}},
+	}
+	got := &commitmentCalculator{updates: newTestUpdates(), balBlock: true}
+	defer got.updates.Close()
+	account := func(i byte) string { return acctPlainKey(accounts.InternAddress(common.Address{i})) }
+	owner := accounts.InternAddress(common.Address{4})
+	zero := storPlainKey(owner, accounts.ZeroKey)
+	other := storPlainKey(owner, accounts.InternKey(common.Hash{1}))
+	byIndex := [][]string{
+		{account(1)},
+		{account(3)},
+		{account(2), account(4), zero},
+		{account(3), account(4), other},
+		{account(1)},
+		{account(4), zero},
+	}
+	for end := range byIndex {
+		for start := -1; start <= end; start++ {
+			got.clearTouched()
+			got.accumulateBAL(list, int64(start), uint32(end))
+			want := make(map[string][]byte)
+			for _, keys := range byIndex[start+1 : end+1] {
+				for _, key := range keys {
+					want[key] = got.updates.HashKey([]byte(key))
+				}
+			}
+			keys := make(map[string][]byte)
+			for a, hash := range got.touchedAccounts {
+				keys[acctPlainKey(a)] = hash
+			}
+			for a, slots := range got.touchedStorage {
+				for k, hash := range slots {
+					keys[storPlainKey(a, k)] = hash
+				}
+			}
+			require.Equal(t, want, keys, "keys in (%d, %d]", start, end)
+		}
+	}
 }

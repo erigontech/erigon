@@ -571,7 +571,7 @@ func TestWriteColumnSidecarsBatchVisibleAllOrNothing(t *testing.T) {
 func TestWriteColumnSidecarsBatchBelowPruneFloor(t *testing.T) {
 	fs := newCountingFs(afero.NewMemMapFs())
 	h := newBatchHarness(t, fs)
-	require.NoError(t, h.storage.PruneBelow(3*subdivisionSlot))
+	require.NoError(t, h.storage.PruneBelow(t.Context(), 3*subdivisionSlot))
 
 	err := h.storage.WriteColumnSidecarsBatch(t.Context(), common.Hash{1}, batchTestSidecars(batchTestSlot, 0, 1, 2))
 
@@ -627,9 +627,8 @@ func TestWriteColumnSidecarsBatchWaitsForTheBucketLock(t *testing.T) {
 	h := newBatchHarness(t, fs)
 	root := common.HexToHash("0x1234567890abcdef")
 	fs.createPath = testPackFile(batchTestSlot, root) + tmpSuffix
-	bucket := h.storage.(*dataColumnStorageImpl).forBucket(batchTestSlot / subdivisionSlot)
-	bucket.Lock()
-	unlock := sync.OnceFunc(bucket.Unlock)
+	bucket := h.storage.(*dataColumnStorageImpl).bucketLocks.lock(batchTestSlot / subdivisionSlot)
+	unlock := sync.OnceFunc(bucket.unlock)
 	t.Cleanup(unlock)
 
 	writeDone := make(chan error, 1)

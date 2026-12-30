@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -244,6 +245,7 @@ func newCommitmentCalculator(
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
 	logCommit func(commitment.CommitProgress),
+	spareQueue chan chan prefetchItem,
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
 	// trie reads leaf values from the as-of reader and v3 owns its own collected
@@ -302,7 +304,7 @@ func newCommitmentCalculator(
 				cc.readAtNum, cc.readAtHash = n, h
 			}
 		}
-		cc.branchPrefetch = newBranchPrefetcher(workCtx, db)
+		cc.branchPrefetch = newBranchPrefetcher(workCtx, db, spareQueue)
 		asOfReader.prefetched = cc.branchPrefetch
 	}
 	if dbg.BALCommitmentWarmupReaders() > 0 {
@@ -751,6 +753,17 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 	return after, nil
 }
 
+func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after int64, end uint32) {
+	cc.initTouched()
+	for a, k := range bal.ChangedKeysAfter(list, after, end) {
+		if k == nil {
+			cc.addTouchedAccount(a, nil)
+		} else {
+			cc.addTouchedSlot(a, *k, cc.touchedSlots(a))
+		}
+	}
+}
+
 // computeRootFromBAL folds the BAL block's touched keys (up to maxTxIndex) straight
 // from its BAL-seeded version map via emitTouched, into a fresh updates buffer, and
 // computes the root at t. Shared by the block-end compute-ahead and the mid-block step
@@ -780,7 +793,7 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 	if cc.branchPrefetch != nil {
 		err = cc.emitBALFeed(cc.foldView(vm, t.lastTxNum, base), req.bal, keys, afterTxIndex, maxTxIndex)
 	} else {
-		cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
+		cc.accumulateBAL(req.bal, afterTxIndex, maxTxIndex)
 		err = cc.emitTouched(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	}
 	cc.clearFoldedKeys()

@@ -114,7 +114,7 @@ func (f *feedBuffer) appendSlot(view *state.VersionMapView, addr accounts.Addres
 	f.slots = append(f.slots, commitment.FeedSlot{Hash: hash, Value: f.values[at:end:end]})
 }
 
-// emitBALFeed is accumulateTouched over bal.ToWriteSetAfter(list, afterTxIndex, maxTxIndex) followed by
+// emitBALFeed is accumulateBAL(list, afterTxIndex, maxTxIndex) followed by
 // emitTouchedFeed, walking the BAL once with its keys hashed beforehand.
 func (cc *commitmentCalculator) emitBALFeed(view *state.VersionMapView, list types.BlockAccessList, keys *balKeys, afterTxIndex int64, maxTxIndex uint32) error {
 	if cc.wipedAt == nil {

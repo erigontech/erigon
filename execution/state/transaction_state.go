@@ -2186,6 +2186,12 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 		if err != nil {
 			return err
 		}
+		// Carry a credit above a pinned wipe without replacing the read that must invalidate.
+		if b.IsZero() && !preTxBalance.IsZero() && !ts.hasWrite(addr, BalancePath, accounts.NilKey) {
+			if prior, ok := ts.reads.GetBalance(addr); ok && prior.wiped && balVersion.TxIndex > prior.Version.TxIndex {
+				b = preTxBalance
+			}
+		}
 		if carryBalanceValid || !b.IsZero() {
 			carryBalance = b
 			carryBalanceValid = true
@@ -2529,12 +2535,6 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 		account := after.Account()
 		if err := after.Err(); err != nil {
 			return err
-		}
-		// A ValueDeleted balance write is the removal verdict (an EIP-161 touched-empty or a
-		// burning self-destruct) encoded as data at finalization; compose() does not gate on
-		// it, so force the account absent to take the delete / EIP-8246-preserve path below.
-		if bal, ok := writes.GetBalance(addr); ok && bal.Deletes() {
-			account = nil
 		}
 		if account == nil {
 			if bal, ok := writes.GetBalance(addr); ok && !bal.Deletes() && !bal.Val.IsZero() {

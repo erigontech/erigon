@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"runtime"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	keccak "github.com/erigontech/fastkeccak"
@@ -144,7 +145,7 @@ func TestParentRecordsOnlyForOneVerifiedChildOfTheReadHead(t *testing.T) {
 	ctx := t.Context()
 	db, _, doms := setupStepTest(t)
 	out := make(chan commitmentResult, 1)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	cc.readAtNum, cc.readAtHash = 9, head
@@ -189,12 +190,12 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 		hasFirstBlock:  true,
 		firstBlockNum:  100,
 	}
-	balanceOnly, storageOnly, readOnly, storageToo := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}, common.Address{19: 4}
+	sender, storageOnly, readOnly, storageToo := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}, common.Address{19: 4}
 	slotA, slotB, slotC := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2}), accounts.InternKey(common.Hash{31: 3})
 	change := []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}
 	bal := types.BlockAccessList{
-		{Address: balanceOnly, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}},
-		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
+		{Address: sender, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, NonceChanges: []*types.NonceChange{{Index: 1, Value: 2}}},
+		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Changes: change}, {Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
 		{Address: readOnly, StorageReads: []common.Hash{slotA.Value()}},
 		{Address: storageToo, StorageChanges: []types.SlotChanges{{Slot: slotC, Changes: change}}},
 	}
@@ -202,10 +203,11 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: bal})
 
 	hash := keccak.Sum256
-	sa, sb, sc := slotA.Value(), slotB.Value(), slotC.Value()
+	zero, sa, sb, sc := accounts.NilKey.Value(), slotA.Value(), slotB.Value(), slotC.Value()
 	want := []prefetchItem{
-		{account: hash(balanceOnly[:])},
+		{account: hash(sender[:])},
 		{account: hash(storageOnly[:])},
+		{account: hash(storageOnly[:]), slot: hash(zero[:]), storage: true},
 		{account: hash(storageOnly[:]), slot: hash(sa[:]), storage: true},
 		{account: hash(storageOnly[:]), slot: hash(sb[:]), storage: true},
 		{account: hash(storageToo[:])},
@@ -230,7 +232,7 @@ func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	p := cc.branchPrefetch
@@ -355,11 +357,42 @@ func TestBranchPrefetcherSetsLeafRefsPerPath(t *testing.T) {
 	require.NotEqual(t, got[0].Refs, got[1].Refs)
 }
 
+func TestBranchPrefetcherQueueIsLocalToSynctestBubble(t *testing.T) {
+	for range 3 {
+		synctest.Test(t, func(t *testing.T) {
+			spare := NewExecWorkerCache().spareQueue
+			var queue chan prefetchItem
+			for range 3 {
+				p := newBranchPrefetcher(t.Context(), nil, spare)
+				p.close()
+				if queue != nil {
+					require.Equal(t, queue, p.work)
+				}
+				queue = p.work
+			}
+		})
+	}
+}
+
+func TestBranchPrefetcherDoesNotCacheSmallQueue(t *testing.T) {
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 1)
+	p.spareQueue = NewExecWorkerCache().spareQueue
+	p.close()
+	require.Empty(t, p.spareQueue)
+}
+
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
-	first := newBranchPrefetcher(context.Background(), nil)
+	spareQueue := make(chan chan prefetchItem, 1)
+	first := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	queue := first.work
 	first.close()
-	second := newBranchPrefetcher(context.Background(), nil)
+
+	other := newBranchPrefetcher(context.Background(), nil, make(chan chan prefetchItem, 1))
+	defer other.close()
+	require.NotEqual(t, queue, other.work, "a different execution stage must not take the queue")
+
+	second := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	defer second.close()
 	require.True(t, queue == second.work, "a new prefetcher must take the queue of a closed one instead of allocating a new one")
 }
@@ -378,12 +411,9 @@ func (db *blockingPrefetchDB) BeginTemporalRo(context.Context) (kv.TemporalTx, e
 
 func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
-	select {
-	case <-spareQueue:
-	default:
-	}
+	spareQueue := make(chan chan prefetchItem, 1)
 	db := &blockingPrefetchDB{started: make(chan struct{}), release: make(chan struct{})}
-	p := newBranchPrefetcher(context.Background(), db)
+	p := newBranchPrefetcher(context.Background(), db, spareQueue)
 	for i := range 2 * v3.BranchPrefetchWorkers() {
 		p.add(prefetchItem{account: common.Hash{byte(i)}})
 	}
@@ -403,7 +433,7 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 func TestBranchPrefetcherStartsNoWorkerWithOneP(t *testing.T) {
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	db := &blockingPrefetchDB{started: make(chan struct{}, 1), release: make(chan struct{})}
-	p := newBranchPrefetcher(context.Background(), db)
+	p := newBranchPrefetcher(context.Background(), db, make(chan chan prefetchItem, 1))
 	p.add(prefetchItem{account: common.Hash{1}})
 	require.Never(t, func() bool { return len(db.started) > 0 }, 50*time.Millisecond, time.Millisecond,
 		"with one P a prefetch cannot overlap the fold, so no worker may read")

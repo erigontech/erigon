@@ -96,7 +96,7 @@ func bigAccountWhale(bigSlots int) whaleOpts {
 
 // Within-account storage stress; single-level mount cannot parallelise it.
 func whale1M() whaleOpts {
-	return whaleOpts{seed: 919273, bigSlots: 750_000, extraWhales: []int{150_000, 5_000}, tailAccounts: 95_000}
+	return whaleOpts{seed: 919273, bigSlots: benchSize(750_000), extraWhales: []int{benchSize(150_000), benchSize(5_000)}, tailAccounts: benchSize(95_000)}
 }
 
 type runMode int
@@ -317,7 +317,7 @@ func build100KAccountsCorpus(b testing.TB) ([][]byte, []commitment.Update) {
 	b.Helper()
 	rnd := rand.New(rand.NewSource(133777))
 	ub := NewUpdateBuilder()
-	for range 100_000 {
+	for range benchSize(100_000) {
 		addr := make([]byte, length.Addr)
 		rnd.Read(addr)
 		ub.Balance(hex.EncodeToString(addr), rnd.Uint64())
@@ -338,7 +338,7 @@ func build500KStorageHeavyCorpus(b testing.TB) ([][]byte, []commitment.Update) {
 		ub.Balance(addrs[i], rnd.Uint64())
 	}
 
-	const slotsPerAccount = 499
+	slotsPerAccount := benchSize(499)
 	for _, addr := range addrs {
 		for range slotsPerAccount {
 			addRandomSlot(ub, rnd, addr)
