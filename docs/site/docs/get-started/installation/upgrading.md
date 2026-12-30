@@ -17,6 +17,8 @@ Updating to the latest version of Erigon gives you access to the latest features
 
 ## Beacon API settings in 3.9.1
 
+{/* llms-pinned-version: Beacon API settings in 3.9.1 */}
+
 * **Beacon API hostnames**. If your validator or proxy uses a service name such as `consensus:5052`, add `--beacon.api.vhosts=consensus` when you switch to the new binary. Older versions do not recognize this flag. By default, Caplin accepts localhost, IP addresses and the listen name. Other hostnames receive HTTP 403.
 * **Beacon API browser clients**. CORS is off by default. Set `--beacon.api.cors.allow-origins` for cross-origin access. Every cross-origin POST needs an exact origin and an allowed method. Neither `*` nor `https://*.example` permits a POST.
 * **Beacon API request bodies**. Send JSON with `Content-Type: application/json` or SSZ with `application/octet-stream` where supported. Other media types on non-empty POST requests return HTTP 415. With `curl -d`, add `-H 'Content-Type: application/json'`.
