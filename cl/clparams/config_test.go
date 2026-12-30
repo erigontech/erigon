@@ -948,7 +948,8 @@ func TestCaplinRetentionMayChangeTo(t *testing.T) {
 		{"fixed to all", from(1), from(0), false},
 		{"all to distance", from(0), distance(10), true},
 		{"distance to all", distance(10), from(0), false},
-		{"fixed to distance", from(10), distance(9), false},
+		{"fixed to one window", from(9_000_000), distance(window), true},
+		{"fixed beyond one window", from(9_000_000), distance(window + 1), false},
 		{"distance to fixed", distance(10), from(11), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1105,6 +1106,7 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 	}{
 		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
+		{name: "one window inside an epoch", keep: 4_096 * 16, head: 5_000*16 + 7, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
 		{name: "keep forever", keep: ^uint64(0), head: 11, want: 0},

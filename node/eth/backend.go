@@ -292,7 +292,7 @@ func New(
 	}
 
 	dirs := stack.Config().Dirs
-	var storeCaplinReduction func() error
+	var storeCaplinReduction caplin1.StoreReduction
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin {
 		beaconCfg := devnetBeacon
@@ -307,18 +307,19 @@ func New(
 		config.CaplinConfig.Retention = caplinConfig.Retention
 		if caplinConfig.RetentionAdvice != "" || caplinConfig.AdvisedRetention != (clparams.CaplinRetention{}) {
 			advised := caplinConfig.Retention.WithDeprecatedFlags(caplinConfig.AdvisedRetention)
+			columns := advised.ColumnOverrideWarning(caplinConfig.ColumnKeepSlots, beaconCfg.MinSlotsForDataColumnSidecarsRequests())
 			engineOverride := caplinConfig.EnableEngineAPI && (caplinConfig.ColumnKeepSlots > 0 || caplinConfig.ImmediateBlobsBackfilling)
 			switch {
 			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
 				!caplinConfig.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
-				logger.Warn("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database")
+				logger.Warn(caplinConfig.WithBlobPruningWarning("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database" + columns))
 			case caplinConfig.RetentionStored && caplinConfig.RetentionAdvice != "" && advised == caplinConfig.Retention && !engineOverride:
 				advice := "Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs"
-				logger.Warn(caplinConfig.WithBlobPruningWarning(advice), "stored", caplinConfig.Retention.Flags())
+				logger.Warn(caplinConfig.WithBlobPruningWarning(advice+columns), "stored", caplinConfig.Retention.Flags())
 			case !caplinConfig.EnableEngineAPI:
 				advice := caplinConfig.RetentionAdvice
 				if advice == "" || advised != caplinConfig.AdvisedRetention {
-					advice = caplinConfig.WithBlobPruningWarning("use " + advised.Flags())
+					advice = caplinConfig.WithBlobPruningWarning("use " + advised.Flags() + columns)
 				}
 				logger.Warn("Deprecated Caplin flags: " + advice)
 			}
@@ -373,8 +374,10 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
-			return err
+		if storeCaplinReduction == nil {
+			if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
+				return err
+			}
 		}
 
 		if config.KeepExecutionProofs {
@@ -992,14 +995,10 @@ func New(
 				return nil, err
 			}
 		}
-		if storeCaplinReduction != nil {
-			if err := storeCaplinReduction(); err != nil {
-				return nil, fmt.Errorf("store Caplin retention: %w", err)
-			}
-		}
 		go func() {
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
-			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
+			reduction := caplin1.WithRetentionReduction(storeCaplinReduction, rawChainDB)
+			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter, reduction); err != nil {
 				if !errors.Is(err, context.Canceled) {
 					backend.caplinMu.Lock()
 					logger.Error("could not start caplin", "err", err)

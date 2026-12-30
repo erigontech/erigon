@@ -80,6 +80,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/version"
@@ -152,7 +154,7 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		}).Open(ctx)
 }
 
-func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, standalone bool, logger log.Logger) (func() error, error) {
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, standalone bool, logger log.Logger) (StoreReduction, error) {
 	indexPath := dirs.CaplinIndexing
 	db, err := OpenCaplinIndexDb(ctx, indexPath)
 	if err != nil {
@@ -191,12 +193,16 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		if stored == nil {
 			origin = "earlier starts of this datadir used deprecated flags, retention limit"
 		}
+		refusal := fmt.Sprintf("cannot change Caplin retention (%s %s, requested %s)", origin, previous.Flags(), config.Retention.Flags())
 		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir)
 		if chain != "" {
+			if _, known := snapcfg.KnownCfg(chain); !known {
+				return nil, fmt.Errorf("%s. Start with a new datadir", refusal)
+			}
 			reset += " --chain=" + chain
 		}
-		return nil, fmt.Errorf("cannot change Caplin retention (%s %s, requested %s). To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
-			origin, previous.Flags(), config.Retention.Flags(), reset, dir.ShellArg(filepath.Dir(indexPath)))
+		return nil, fmt.Errorf("%s. To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
+			refusal, reset, dir.ShellArg(filepath.Dir(indexPath)))
 	}
 	source := "requested"
 	noRequest := config.Retention == (clparams.CaplinRetention{})
@@ -226,21 +232,22 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if previous != nil && *previous == config.Retention && (config.RetentionStored || config.RetentionPending) {
 		return nil, nil
 	}
-	reduced := previous != nil && !config.Retention.MayChangeTo(*previous, sidecarWindow)
-	if ran && reduced && !standalone {
+	if ran && previous != nil && (!config.Retention.MayChangeTo(*previous, sidecarWindow) ||
+		previous.Sidecars.Distance > 0 && config.Retention.Sidecars.Distance == 0) {
 		next := config.Retention
-		return func() error {
-			db, err := OpenCaplinIndexDb(ctx, indexPath)
-			if err != nil {
-				return err
-			}
-			defer db.Close()
-			if err := db.Update(ctx, func(tx kv.RwTx) error {
+		return func(indexDB, chainDB kv.RwDB) error {
+			if err := indexDB.Update(ctx, func(tx kv.RwTx) error {
 				return beacon_indicies.WriteCaplinRetention(tx, next)
 			}); err != nil {
 				return err
 			}
-			config.RetentionStored = true
+			if next.Sidecars.Slot > 0 {
+				if err := chainDB.Update(ctx, func(tx kv.RwTx) error {
+					return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, next.Sidecars.Slot)
+				}); err != nil {
+					return err
+				}
+			}
 			warnCaplinReduction(logger, *previous, next, beaconCfg)
 			return nil
 		}, nil
@@ -257,14 +264,11 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		return nil, err
 	}
 	config.RetentionStored = !config.RetentionPending
-	if reduced {
-		logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", config.Retention.Flags())
-	}
 	return nil, nil
 }
 
 func warnCaplinReduction(logger log.Logger, previous, next clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig) {
-	if previous.Sidecars == (clparams.CaplinFloor{Archive: true}) && beaconCfg != nil {
+	if previous.Sidecars == (clparams.CaplinFloor{Archive: true}) {
 		if window := beaconCfg.MinSlotsForDataColumnSidecarsRequests(); next.Sidecars.Distance > window {
 			logger = logger.New("columns", fmt.Sprintf("data columns older than the %d-slot serving window are not on disk, and this range fills as the head advances", window))
 		}
@@ -355,6 +359,7 @@ func openCaplinSnapshots(beaconConfig *clparams.BeaconChainConfig, dirs datadir.
 func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
+	opts ...CaplinOption,
 ) error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
@@ -480,6 +485,16 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	// Join maintenance before closing the databases it uses.
 	defer closeDBs()
+	option := &option{}
+	for _, opt := range opts {
+		opt(option)
+	}
+	if option.storeReduction != nil {
+		if err := option.storeReduction(indexDB); err != nil {
+			return fmt.Errorf("store Caplin retention: %w", err)
+		}
+		config.RetentionStored = true
+	}
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -495,13 +510,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
-	caplinOptions := []CaplinOption{}
-	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
-		caplinOptions = append(caplinOptions, builderOption)
-		if skippedLegacy {
-			log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
-		}
-	} else if skippedLegacy {
+	builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig)
+	if skippedLegacy {
 		log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
 	}
 	log.Info("Starting caplin")
@@ -516,9 +526,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	ctx, cn := context.WithCancel(ctx)
 	defer cn()
 
-	option := &option{}
-	for _, opt := range caplinOptions {
-		opt(option)
+	if builderOption != nil {
+		builderOption(option)
 	}
 
 	logger := log.New("app", "caplin")

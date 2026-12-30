@@ -20,7 +20,7 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin checks its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. Once Caplin has run, Erigon saves a reduction just before it starts Caplin. If startup fails before that step, the previous setting stays in effect.
+Embedded Caplin checks its retention setting in `<datadir>/caplin/indexing` before Erigon opens `chaindata`. After Caplin has run, it saves a reduction when it has the checkpoint state and has opened its databases, before it prunes any data. If startup fails before that step, the previous setting and blob archive start slot stay in effect.
 
 Without retention flags, Caplin uses the stored or pending setting. In a new data directory, a first start without flags stores `minimal`. If an older version ran Caplin here and there is no setting or pending marker, only `--caplin.prune.*` flags store a setting.
 
@@ -35,7 +35,7 @@ The same limits apply to pending and stored retention. Before Caplin first runs,
 
 Any `--caplin.prune.*` flag sets the whole retention setting. In `pruned` mode, each part you omit returns to its default, even if the stored setting keeps more. For example, on a mainnet archive node, passing only `--caplin.prune.sidecars=131072` turns off block and state archiving.
 
-If the data directory kept the default sidecar windows, the retention check accepts a distance up to the smaller of the blob and data column windows. After Caplin has run with a stored or pending setting, Erigon refuses to start if the new setting keeps more blocks, states or sidecars, even with deprecated flags. It also refuses a switch between a sidecar distance and a fixed slot above zero. To make either change, reset first. Stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain>`. This also removes `chaindata`. Delete `<datadir>/caplin`, then start with the new flags.
+If the data directory kept the default sidecar windows, the retention check accepts a distance up to the smaller of the blob and data column windows. After Caplin has run with a stored or pending setting, Erigon refuses to start if the new setting keeps more blocks, states or sidecars, even with deprecated flags. A fixed slot above zero already covers the serving window. You can switch from that slot to a distance up to the smaller window. Switching to a longer distance or from a distance to a fixed slot requires a reset. On a chain without a published snapshot list, start with a new data directory instead. To reset, stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain>`. This also removes `chaindata`. Delete `<datadir>/caplin`, then start with the new flags.
 
 | Flag | Values | Meaning |
 |------|--------|---------|

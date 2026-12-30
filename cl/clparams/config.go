@@ -218,6 +218,9 @@ func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, current
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0
 	}
+	if c.ColumnKeepSlots >= beaconCfg.MinSlotsForDataColumnSidecarsRequests() {
+		return min(currentSlot-c.ColumnKeepSlots, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
+	}
 	return currentSlot - c.ColumnKeepSlots
 }
 

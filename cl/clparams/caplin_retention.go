@@ -45,6 +45,17 @@ func (r CaplinRetention) WithDeprecatedFlags(next CaplinRetention) CaplinRetenti
 	return r
 }
 
+func (r CaplinRetention) ColumnOverrideWarning(columns, window uint64) string {
+	switch {
+	case r.Sidecars.Archive && columns > window:
+		return fmt.Sprintf("; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window of %d slots, older columns can be pruned", window)
+	case r.Sidecars == (CaplinFloor{}) && columns > 0:
+		return "; the default column window can turn lazy blob storage back on for supernodes"
+	default:
+		return ""
+	}
+}
+
 func (c *CaplinConfig) WithBlobPruningWarning(advice string) string {
 	if !c.BlobPruningDisabled || c.Retention.Sidecars == (CaplinFloor{Archive: true}) {
 		return advice
@@ -64,7 +75,7 @@ func (r CaplinRetention) MayChangeTo(next CaplinRetention, sidecarWindow uint64)
 	}
 	old, asked := r.Sidecars, next.Sidecars
 	switch {
-	case asked == (CaplinFloor{}), old == (CaplinFloor{Archive: true}):
+	case !asked.Archive && asked.Distance <= sidecarWindow, old == (CaplinFloor{Archive: true}):
 		return true
 	case old.Archive != asked.Archive:
 		return false

@@ -242,7 +242,7 @@ func TestCaplinOldRetentionFlagsWarnWithTheNewForm(t *testing.T) {
 		pruningEffect       = ": without it, Caplin deletes expired blob folders except those kept as history"
 		noPruningHasNoForm  = "; --caplin.blobs-no-pruning has no new form"
 		withPruneFlags      = "--caplin.blobs-no-pruning" + singular + "; it has no new form"
-		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
+		columnsBeyondWindow = "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window of 131072 slots, older columns can be pruned"
 		engineAPINoForm     = "the --caplin.prune.* flags are ignored when engine API is enabled"
 		engineColumns       = "; --caplin.columns-keep-slots still applies and has no replacement in this mode"
 		engineImmediate     = "; --caplin.blobs-immediate-backfill still applies and has no replacement in this mode"

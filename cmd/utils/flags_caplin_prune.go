@@ -226,13 +226,9 @@ func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, cl
 		message = "use " + retention.Flags()
 	}
 	slots := retention.Sidecars.Distance
-	switch {
-	case retention.Sidecars.Archive && columns > columnWindow:
-		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
-	case retention.Sidecars.Distance > 0 && !immediate:
+	message += retention.ColumnOverrideWarning(columns, columnWindow)
+	if retention.Sidecars.Distance > 0 && !immediate {
 		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; it backfills one blob serving window"
-	case !retention.Sidecars.Archive && slots == 0 && columns > 0:
-		message += "; the default column window can turn lazy blob storage back on for supernodes"
 	}
 	if columns > 0 && columns < columnWindow {
 		message += fmt.Sprintf("; this keeps data columns for %d slots instead of %d", max(columnWindow, slots), columns)

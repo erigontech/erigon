@@ -19,13 +19,25 @@ package caplin1
 import (
 	"github.com/erigontech/erigon/cl/beacon/builder"
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/db/kv"
 )
 
 type option struct {
-	builderClient builder.BuilderClient
+	builderClient  builder.BuilderClient
+	storeReduction func(kv.RwDB) error
 }
 
 type CaplinOption func(*option)
+
+type StoreReduction func(indexDB, chainDB kv.RwDB) error
+
+func WithRetentionReduction(store StoreReduction, chainDB kv.RwDB) CaplinOption {
+	return func(o *option) {
+		if store != nil {
+			o.storeReduction = func(indexDB kv.RwDB) error { return store(indexDB, chainDB) }
+		}
+	}
+}
 
 func WithBuilder(mevRelayURL string, beaconConfig *clparams.BeaconChainConfig, policy builder.BuilderTargetPolicy) CaplinOption {
 	return func(o *option) {
