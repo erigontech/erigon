@@ -160,6 +160,28 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender, created},
 		},
 		{
+			name: "a creation collides with an address that holds only a nonce",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetNonce(created, 1, tracing.NonceChangeUnspecified))
+			},
+			tx: func(t *testing.T) types.Transaction {
+				return types.NewContractCreation(5, uint256.NewInt(0), 1_000_000, uint256.NewInt(10), []byte{byte(vm.STOP)})
+			},
+			read:  []accounts.Address{sender, created},
+			fails: true,
+		},
+		{
+			name: "a contract reads the balance of a beneficiary its child paid by SELFDESTRUCT",
+			code: program.New().Call(nil, recipient.Value(), 0, 0, 0, 0, 0).Push(delegate).Op(vm.BALANCE).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetBalance(recipient, *uint256.NewInt(4), tracing.BalanceChangeUnspecified))
+				require.NoError(t, ts.SetCode(recipient, program.New().Selfdestruct(delegate).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetBalance(accounts.InternAddress(delegate), *uint256.NewInt(3), tracing.BalanceChangeUnspecified))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, accounts.InternAddress(delegate)},
+		},
+		{
 			name: "the recipient signs an authorization and runs the new delegate",
 			setup: func(t *testing.T, ts *state.TransactionState) {
 				require.NoError(t, ts.SetNonce(recipient, 3, tracing.NonceChangeUnspecified))
