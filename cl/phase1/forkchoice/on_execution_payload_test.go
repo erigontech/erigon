@@ -1026,14 +1026,16 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestRejectEnvelopeDropsGossipEnvelope(t *testing.T) {
-	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
-	f.RecordGossipEnvelope(envelope)
+func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
+	f := newGloasPayloadTestStore(t)
+	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
+	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
 
-	f.RejectEnvelope(envelope.Message.BeaconBlockRoot)
+	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
 
-	_, ok := f.GetGossipEnvelope(envelope.Message.BeaconBlockRoot)
+	_, ok = f.GetGossipEnvelope(common.Hash{})
 	require.False(t, ok)
 }
 

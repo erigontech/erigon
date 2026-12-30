@@ -266,6 +266,10 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 	v0Path := filepath.Join(tmp, "v0.bt")
 	writeV0Index(t, dataPath, v0Path, compressFlags, M)
 
+	onePair, err := seg.NewDecompressor(generateKV(t, t.TempDir(), 8, 1, 1, logger, compressFlags))
+	require.NoError(t, err)
+	defer onePair.Close()
+
 	for _, tc := range []struct{ name, path string }{{"v0", v0Path}, {"v2", v2Path}} {
 		t.Run(tc.name, func(t *testing.T) {
 			kv, bt, err := OpenBtreeIndexAndDataFile(tc.path, dataPath, compressFlags)
@@ -281,6 +285,19 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 				require.Equalf(t, keys[i], c.Key(), "%s forward scan i=%d", tc.name, i)
 				c.Next()
 			}
+			require.NoError(t, c.Err())
+
+			require.NoError(t, c.Reset(0, seg.NewReader(onePair.MakeGetter(), compressFlags)))
+			require.False(t, c.Next())
+			require.False(t, c.Next())
+			require.Equal(t, uint64(1), c.Di())
+			require.ErrorContains(t, c.Err(), "pair 1/500 key not found")
+			require.NoError(t, c.Reset(bt.KeyCount()-2, getter))
+			require.NoError(t, c.Err())
+			require.True(t, c.Next())
+			require.Equal(t, keys[len(keys)-1], c.Key())
+			require.False(t, c.Next())
+			require.NoError(t, c.Err())
 			c.Close()
 			for i := range keys {
 				cur, err := bt.Seek(getter, keys[i])

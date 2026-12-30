@@ -488,6 +488,20 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
+func TestExecutionPayloadServiceDoesNotHoldEnvelopeWithMismatchedBlobHashes(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	blockRoot := common.Hash{1}
+	block := newTestGloasBlock(100, 7)
+	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
+	fcu.Blocks[blockRoot] = block
+
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7)))
+
+	_, held := fcu.GetGossipEnvelope(blockRoot)
+	require.False(t, held)
+	requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 7)
+}
+
 func TestExecutionPayloadServiceNotifiesArrivalOfValidatedEnvelope(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	forkchoiceMock := mock_services.NewForkChoiceStorageMock(t)
