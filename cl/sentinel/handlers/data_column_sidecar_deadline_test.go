@@ -152,11 +152,12 @@ func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkE
 
 var errTestSlotLookup = errors.New("slot lookup failed")
 
-// slotLookupDB counts block root to slot lookups and fails them for failRoot.
+// slotLookupDB counts block root to slot lookups, reports them to onLookup and fails them for failRoot.
 type slotLookupDB struct {
 	kv.RwDB
 	failRoot common.Hash
 	lookups  map[common.Hash]int
+	onLookup func(common.Hash)
 }
 
 func (d *slotLookupDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -176,6 +177,9 @@ func (t *slotLookupTx) GetOne(table string, key []byte) ([]byte, error) {
 	if table == kv.BlockRootToSlot {
 		root := common.BytesToHash(key)
 		t.db.lookups[root]++
+		if t.db.onLookup != nil {
+			t.db.onLookup(root)
+		}
 		if root == t.db.failRoot {
 			return nil, errTestSlotLookup
 		}
