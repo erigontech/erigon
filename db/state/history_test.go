@@ -2526,6 +2526,33 @@ func TestHistoryCanPruneUntilMalformedProgress(t *testing.T) {
 	require.NotPanics(t, func() { hc.canPruneUntil(rwTx, 100) })
 }
 
+type unexpectedRangeTx struct{ kv.Tx }
+
+func (unexpectedRangeTx) Range(string, []byte, []byte, order.By, int) (stream.KV, error) {
+	return nil, context.Canceled
+}
+
+func (unexpectedRangeTx) RangeDupSort(string, []byte, []byte, []byte, order.By, int) (stream.KV, error) {
+	return nil, context.Canceled
+}
+
+func TestHistoryIdxRangeZeroLimit(t *testing.T) {
+	for _, largeValues := range []bool{false, true} {
+		t.Run(fmt.Sprintf("largeValues=%t", largeValues), func(t *testing.T) {
+			db, h, _ := filledHistory(t, largeValues)
+			tx := unexpectedRangeTx{beginRo(t, db)}
+			hc := h.beginForTests()
+			defer hc.Close()
+			for _, asc := range []order.By{order.Asc, order.Desc} {
+				it, err := hc.IdxRange([]byte("key"), -1, -1, asc, 0, tx)
+				require.NoError(t, err)
+				require.False(t, it.HasNext())
+				it.Close()
+			}
+		})
+	}
+}
+
 func TestHistoryIdxRange_DescDBBounds(t *testing.T) {
 	t.Parallel()
 	for _, largeValues := range []bool{false, true} {
