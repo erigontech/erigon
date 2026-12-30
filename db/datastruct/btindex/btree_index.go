@@ -163,11 +163,11 @@ func (c *Cursor) readKV() error {
 	offset := c.ef.Get(c.d)
 	c.getter.Reset(offset)
 	if !c.getter.HasNext() {
-		return fmt.Errorf("pair %d/%d key not found, file: %s/%s", c.d, c.ef.Count(), c.getter.FileName(), c.getter.FileName())
+		return fmt.Errorf("pair %d/%d key not found, file: %s", c.d, c.ef.Count(), c.getter.FileName())
 	}
 	c.key, _ = c.getter.Next(nil)
 	if !c.getter.HasNext() {
-		return fmt.Errorf("pair %d/%d val not found, file: %s/%s", c.d, c.ef.Count(), c.getter.FileName(), c.getter.FileName())
+		return fmt.Errorf("pair %d/%d val not found, file: %s", c.d, c.ef.Count(), c.getter.FileName())
 	}
 	c.value, _ = c.getter.Next(nil) // if value is not compressed, we getting ptr to slice from mmap, may need to copy
 	return nil
