@@ -241,11 +241,11 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return err
+			return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
 		return err
@@ -346,37 +346,8 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	if !blockHeaderOK && a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
 		return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
 	}
-	// [REJECT] The committee index is within the expected range. The spec checks it after the seen block and before the
-	// slot window. The sender chooses the target epoch, so only the limit for every state is checked here; the exact
-	// count is checked once the epoch is known to be in range.
-	if blockHeaderOK && committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
-		return errCommitteeIndexOutOfRange
-	}
 	if !inSlotWindow {
 		return errAggregateNotInPropagationRange
-	}
-	currentSlot := a.ethClock.GetCurrentSlot()
-	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		// If our head state is too far from the aggregate's epoch, committee
-		// computations will use a stale RANDAO mix and produce wrong results.
-		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
-		// with wrong target.Epoch still reach the reject check below.
-		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
-		// window when the head state lags.
-		if maxEpoch := validationEpochBound(headState, headRoot, a.syncedDataManager, a.forkchoiceStore, currentSlot, slot); epoch > maxEpoch {
-			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	// The block can be imported while this waits for the head state.
-	if !blockHeaderOK {
-		blockHeader, blockHeaderOK = a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
-		if blockHeaderOK && committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
-			return errCommitteeIndexOutOfRange
-		}
 	}
 	targetMatches := target.Epoch == epoch
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
@@ -387,15 +358,15 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
 	if !blockHeaderOK {
-		// [REJECT] The block being voted for passes validation.
-		if a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
-			return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
-		}
 		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
 		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
+	}
+	// [REJECT] The committee index is within the expected range. An index past the limit for every state needs no committee.
+	if committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
+		return errCommitteeIndexOutOfRange
 	}
 	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
 	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot
@@ -487,10 +458,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.SetBeaconConfig(a.beaconCfg)
 	// aggregate signatures for later verification
 	var aggregateVerificationData *AggregateVerificationData
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return err
+		return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 	}); err != nil {
 		return err
 	}

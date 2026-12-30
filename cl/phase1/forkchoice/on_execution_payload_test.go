@@ -1026,14 +1026,16 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestRejectEnvelopeDropsGossipEnvelope(t *testing.T) {
-	cfg, blockState, block, envelope := validAdmissionCancellationFixture(t)
-	f, _ := newEnvelopeApplicationTestStore(t, cfg, blockState, block)
-	f.RecordGossipEnvelope(envelope)
+func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
+	f := newGloasPayloadTestStore(t)
+	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
+	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
+	_, ok := f.GetGossipEnvelope(common.Hash{})
+	require.True(t, ok)
 
-	f.RejectEnvelope(envelope.Message.BeaconBlockRoot)
+	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
 
-	_, ok := f.GetGossipEnvelope(envelope.Message.BeaconBlockRoot)
+	_, ok = f.GetGossipEnvelope(common.Hash{})
 	require.False(t, ok)
 }
 
@@ -1360,8 +1362,6 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimits, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
 			f.executionPayloadGasLimit = gasLimits
-			f.gossipExecutionPayloadGasLimit, err = lru.New[common.Hash, uint64](1)
-			require.NoError(t, err)
 			f.beaconCfg = cfg
 			f.forkGraph = &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{
 				state: blockState,
@@ -1380,8 +1380,6 @@ func TestOnExecutionPayloadWithoutEngineMarksPayloadOptimistic(t *testing.T) {
 			gasLimit, ok := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
 			require.True(t, ok)
 			require.Equal(t, envelope.Message.Payload.GasLimit, gasLimit)
-			_, ok = f.GetGossipExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
-			require.False(t, ok)
 			exits, ok := f.GetCachedParentBuilderExitRequests(root)
 			require.True(t, ok)
 			require.Empty(t, exits)
@@ -5299,9 +5297,13 @@ func TestCachedValidatedStatusSurvivesPersistenceFailureRetry(t *testing.T) {
 				require.ErrorIs(t, err, injected)
 				require.False(t, f.IsPayloadVerified(envelope.Message.BeaconBlockRoot))
 				require.False(t, graph.HasEnvelope(envelope.Message.BeaconBlockRoot))
+				_, imported := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+				require.False(t, imported)
 
 				require.NoError(t, apply())
 				require.True(t, graph.HasEnvelope(envelope.Message.BeaconBlockRoot))
+				_, imported = f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+				require.True(t, imported)
 				require.True(t, f.IsPayloadVerified(envelope.Message.BeaconBlockRoot))
 				status, ok := executionPayloadStatus.Get(envelope.Message.Payload.BlockHash)
 				require.True(t, ok)

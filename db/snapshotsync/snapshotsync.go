@@ -858,6 +858,38 @@ func SyncSnapshots(
 		}
 
 		legacyRemedy := "run with `--experimental.commitment-v3` or `--snap.skip-state-snapshot-download`"
+		missingV3 := func(name string) error {
+			return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", name, v3Remedy)
+		}
+		var stateTip uint64
+		commitmentTip := localV3Tip
+		trackTip := func(name string) {
+			if !strings.HasPrefix(name, "domain/") {
+				return
+			}
+			info, _, ok := snaptype.ParseFileName("", name)
+			if !ok {
+				return
+			}
+			stateTip = max(stateTip, info.To)
+			if info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
+				commitmentTip = max(commitmentTip, info.To)
+			}
+		}
+		if headerchain && statecfg.ExperimentalCommitmentV3 && toBlock == 0 && !blockReader.FreezingCfg().DisableDownloadE3 {
+			for _, p := range snapCfg.Preverified.Items {
+				if missing, skip := incompatibleCommitment[p.Name]; skip {
+					if missing && !isStateHistory(p.Name) {
+						return missingV3(p.Name)
+					}
+					continue
+				}
+				if !syncCfg.PersistReceiptsCacheV2 && strings.Contains(p.Name, kv.RCacheDomain.String()) {
+					continue
+				}
+				trackTip(p.Name)
+			}
+		}
 		items, err := SnapshotsToDownload(ctx, logPrefix, headerchain, caplinRetention, blobRetention, prune, tx, blockReader, cc, syncCfg, stepSize, snapCfg.Preverified, toBlock, toStep)
 		if err != nil {
 			return err
@@ -874,34 +906,20 @@ func SyncSnapshots(
 					return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for %s: %s", p.Name, legacyRemedy)
 				}
 				if missing {
-					return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", p.Name, v3Remedy)
+					return missingV3(p.Name)
 				}
 				if info, _, ok := snaptype.ParseFileName("", p.Name); ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
 					skippedTip = max(skippedTip, info.To)
 				}
 				continue
 			}
+			trackTip(p.Name)
 			downloadRequest = append(downloadRequest, dbservices.DownloadRequest{
 				Path:        p.Name,
 				TorrentHash: p.Hash,
 			})
 		}
 
-		var stateTip uint64
-		commitmentTip := localV3Tip
-		for _, request := range downloadRequest {
-			if !strings.HasPrefix(request.Path, "domain/") {
-				continue
-			}
-			info, _, ok := snaptype.ParseFileName("", request.Path)
-			if !ok {
-				continue
-			}
-			stateTip = max(stateTip, info.To)
-			if info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
-				commitmentTip = max(commitmentTip, info.To)
-			}
-		}
 		if stateTip > commitmentTip && statecfg.ExperimentalCommitmentV3 {
 			return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for steps %d-%d of its state: %s", commitmentTip, stateTip, v3Remedy)
 		}

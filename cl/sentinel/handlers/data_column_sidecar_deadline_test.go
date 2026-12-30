@@ -152,11 +152,12 @@ func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkE
 
 var errTestSlotLookup = errors.New("slot lookup failed")
 
-// slotLookupDB counts block root to slot lookups and fails them for failRoot.
+// slotLookupDB counts block root to slot lookups, reports them to onLookup and fails them for failRoot.
 type slotLookupDB struct {
 	kv.RwDB
 	failRoot common.Hash
 	lookups  map[common.Hash]int
+	onLookup func(common.Hash)
 }
 
 func (d *slotLookupDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -176,6 +177,9 @@ func (t *slotLookupTx) GetOne(table string, key []byte) ([]byte, error) {
 	if table == kv.BlockRootToSlot {
 		root := common.BytesToHash(key)
 		t.db.lookups[root]++
+		if t.db.onLookup != nil {
+			t.db.onLookup(root)
+		}
 		if root == t.db.failRoot {
 			return nil, errTestSlotLookup
 		}
@@ -194,7 +198,7 @@ type columnHandlerFixture struct {
 
 // newColumnHandlerFixture requests columns 0..columns-1 for every block; the fake store reports all of them as stored.
 // The fake clock moves by step for each streamed sidecar and by whatever a test sets in the stream's beforeFirstRead hook.
-func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *columnHandlerFixture {
+func newColumnHandlerFixture(t testing.TB, step time.Duration, columns int) *columnHandlerFixture {
 	t.Helper()
 	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
 	initDataColumnSidecarTestConfig.Do(func() {

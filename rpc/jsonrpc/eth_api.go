@@ -656,16 +656,36 @@ func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, n
 	return block, nil
 }
 
-func (api *BaseAPI) headerByHashAndNumber(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+func (api *BaseAPI) cachedHeader(hash common.Hash) *types.Header {
 	if api.blocksLRU != nil {
 		if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
-			return block.HeaderNoCopy(), nil
+			return block.HeaderNoCopy()
 		}
 	}
 	if api.headersLRU != nil {
 		if header, ok := api.headersLRU.Get(hash); ok && header != nil {
-			return header, nil
+			return header
 		}
+	}
+	return nil
+}
+
+// headerFromDB is headerByHashAndNumber for a plain db tx: it returns nil for a
+// header that is only in the block files.
+func (api *BaseAPI) headerFromDB(tx kv.Getter, hash common.Hash, number uint64) *types.Header {
+	if header := api.cachedHeader(hash); header != nil {
+		return header
+	}
+	header := rawdb.ReadHeader(tx, hash, number)
+	if header != nil && api.headersLRU != nil {
+		api.headersLRU.Add(hash, header)
+	}
+	return header
+}
+
+func (api *BaseAPI) headerByHashAndNumber(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	if header := api.cachedHeader(hash); header != nil {
+		return header, nil
 	}
 	header, err := api._blockReader.Header(ctx, tx, hash, number)
 	if err != nil {

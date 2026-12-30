@@ -130,6 +130,7 @@ func newTestClientConfig(t *testing.T, dataDir string) *torrent.ClientConfig {
 	cfg.NoDHT = true
 	cfg.DisableTrackers = true
 	cfg.DisableUTP = true
+	cfg.NoDefaultPortForwarding = true
 	return cfg
 }
 

@@ -89,16 +89,25 @@ type ExecuteBlockCfg struct {
 	// read only at package init.
 	discardCommitment bool
 
-	// workers keeps the idle exec workers between calls; see ShareWorkers.
-	workers *atomic.Pointer[[]*exec.WorkerContext]
+	cache *ExecWorkerCache
 }
 
-// ShareWorkers makes cfg keep its idle exec workers in c; nil keeps cfg's own. A worker
+// ExecWorkerCache keeps one idle worker set and one 4 MB prefetch queue per node.
+type ExecWorkerCache struct {
+	workers    atomic.Pointer[[]*exec.WorkerContext]
+	spareQueue chan chan prefetchItem
+}
+
+func NewExecWorkerCache() *ExecWorkerCache {
+	return &ExecWorkerCache{spareQueue: make(chan chan prefetchItem, 1)}
+}
+
+// ShareWorkers shares idle workers and their prefetch queue; nil keeps cfg's own. A worker
 // keeps the db, block reader, engine, chain config, genesis, dirs and logger it was
 // built with, so configs that share c must have the same ones.
-func (cfg ExecuteBlockCfg) ShareWorkers(c *atomic.Pointer[[]*exec.WorkerContext]) ExecuteBlockCfg {
+func (cfg ExecuteBlockCfg) ShareWorkers(c *ExecWorkerCache) ExecuteBlockCfg {
 	if c != nil {
-		cfg.workers = c
+		cfg.cache = c
 	}
 	return cfg
 }
@@ -141,7 +150,7 @@ func StageExecuteBlocksCfg(
 		syncCfg:           syncCfg,
 		readAheader:       readAheader,
 		discardCommitment: dbg.DiscardCommitment(),
-		workers:           new(atomic.Pointer[[]*exec.WorkerContext]),
+		cache:             NewExecWorkerCache(),
 	}
 }
 

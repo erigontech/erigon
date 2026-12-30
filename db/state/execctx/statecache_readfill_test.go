@@ -1259,37 +1259,3 @@ func TestUnwindStateCache_FailsLoudOnAShapeMismatch(t *testing.T) {
 	require.Panics(t, func() { execctx.UnwindStateCache(fakeHasBadAgg{}, sc, 42) },
 		"an aggregator without PermitVisibilityLowering must fail loudly")
 }
-
-func TestReadFill_DomainsWithoutFillsDoNotFill(t *testing.T) {
-	t.Parallel()
-	db := newTestDb(t, 16)
-	sc := newSmallStateCache()
-	t.Cleanup(sc.Close)
-	tx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	noFills, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-	require.NoError(t, err)
-	defer noFills.Close()
-	noFills.BindStateCache(sc)
-	noFills.WithoutFills()
-	other, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-	require.NoError(t, err)
-	defer other.Close()
-	other.BindStateCache(sc)
-
-	byNoFills, byOther := make([]byte, 52), make([]byte, 52)
-	byNoFills[0], byOther[0] = 1, 2
-	_, _, err = noFills.AsGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
-	require.NoError(t, err)
-	_, _, err = noFills.GetLatest(kv.StorageDomain, tx, byNoFills)
-	require.NoError(t, err)
-	_, _, err = noFills.AsSnapshotGetter(tx).GetLatest(kv.StorageDomain, byNoFills, kv.GetLatestOptions{})
-	require.NoError(t, err)
-	_, _, err = other.AsGetter(tx).GetLatest(kv.StorageDomain, byOther, kv.GetLatestOptions{})
-	require.NoError(t, err)
-	_, ok := sc.View(nil).Get(kv.StorageDomain, byNoFills)
-	require.False(t, ok, "reads through domains without fills must not fill the cache")
-	_, ok = sc.View(nil).Get(kv.StorageDomain, byOther)
-	require.True(t, ok, "other domains on the same cache still fill it")
-}

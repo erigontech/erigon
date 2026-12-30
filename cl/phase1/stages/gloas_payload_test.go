@@ -2194,6 +2194,7 @@ func TestValidateAnchorPayloadWithAnyExecutionClient(t *testing.T) {
 	cfg, st, bid, env, _ := validAnchorEnvelopeFixture(t, 1)
 	anchorRoot, err := st.BlockRoot()
 	require.NoError(t, err)
+	env.Message.BeaconBlockRoot = anchorRoot
 
 	for _, test := range []struct {
 		name   string
@@ -2204,6 +2205,7 @@ func TestValidateAnchorPayloadWithAnyExecutionClient(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			store := newAnchorForkChoiceStore(t, cfg, st, nil)
+			require.NoError(t, store.StoreAnchorEnvelope(anchorRoot, env))
 			stageCfg := &Cfg{beaconCfg: cfg, forkChoice: store, executionClient: test.engine, gloasPayloadValidator: test.engine}
 			err := validateAnchorPayloadWithExecutionClient(context.Background(), stageCfg, anchorRoot, bid, env)
 			require.Equal(t, 1, test.engine.newPayloadCalls)

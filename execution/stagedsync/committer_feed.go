@@ -19,6 +19,7 @@ package stagedsync
 import (
 	"slices"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
@@ -49,10 +50,10 @@ func (cc *commitmentCalculator) prefetchWrites(writes state.WriteSetView) {
 	}
 	for a, slots := range writes.StorageChanges() {
 		hash := account(a)
-		address := a.Value()
 		for k := range slots {
 			slot := k.Value()
-			cc.queueBranch(hash, cc.touchHash(slices.Concat(address[:], slot[:])))
+			slotHash := crypto.Keccak256Hash(slot[:])
+			cc.queueBranch(hash, slotHash[:])
 		}
 	}
 }

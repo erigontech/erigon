@@ -562,7 +562,7 @@ func TestBlockConflictingWithPendingPromotedFinalityIsRejected(t *testing.T) {
 
 			require.ErrorIs(t, err, ErrNotFinalizedDescendant)
 			requireBlockNotAdded(t, f, block)
-			_, recorded := f.GetGossipExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
+			_, recorded := f.GetExecutionPayloadGasLimit(block.Block.Body.ExecutionPayload.BlockHash)
 			require.False(t, recorded)
 		})
 	}
@@ -657,7 +657,7 @@ func TestGloasBlockWithoutBidKeepsParentExecutionHash(t *testing.T) {
 	}
 }
 
-func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBlock(t *testing.T) {
+func TestOnBlockRecordsPayloadGasLimitOnlyForImportedBlock(t *testing.T) {
 	cases := map[string]struct {
 		status       execution_client.PayloadStatus
 		err          error
@@ -689,7 +689,7 @@ func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBloc
 			err := store.OnBlock(t.Context(), block, true, true, false)
 
 			payload := block.Block.Body.ExecutionPayload
-			gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+			gasLimit, ok := store.GetExecutionPayloadGasLimit(payload.BlockHash)
 			if c.err != nil || c.badSignature {
 				require.Error(t, err)
 				if c.badSignature {
@@ -705,7 +705,7 @@ func TestOnBlockRecordsPreGloasPayloadGasLimitForGossipOnlyWhenEngineAcceptsBloc
 	}
 }
 
-func TestOnBlockRecordsGossipPayloadGasLimitForPreValidatedBlock(t *testing.T) {
+func TestOnBlockRecordsPayloadGasLimitForPreValidatedBlock(t *testing.T) {
 	blocks, anchor, _ := tests.GetBellatrixRandom()
 	block := blocks[0]
 	store := newBlockTestStore(t, anchor)
@@ -718,11 +718,11 @@ func TestOnBlockRecordsGossipPayloadGasLimitForPreValidatedBlock(t *testing.T) {
 	payload := block.Block.Body.ExecutionPayload
 
 	require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
-	_, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	_, ok := store.GetExecutionPayloadGasLimit(payload.BlockHash)
 	require.False(t, ok)
 
 	require.NoError(t, store.OnBlock(t.Context(), block, true, true, false))
-	gasLimit, ok := store.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
+	gasLimit, ok := store.GetExecutionPayloadGasLimit(payload.BlockHash)
 	require.True(t, ok)
 	require.Equal(t, payload.GasLimit, gasLimit)
 }
