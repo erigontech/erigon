@@ -118,6 +118,21 @@ integration stage_exec
 # Option 2 is good 
 ```
 
+## Verify a v3 commitment history record
+
+`integration commitment verify --history` checks the latest state and one point
+just after the first commitment in each history file. Later changes can fall
+between these samples.
+
+To check the previous value stored at transaction 29, add its transaction number.
+
+```sh
+integration commitment verify --datadir /path/to/datadir --history --asof 29
+```
+
+This adds one fold of the state before transaction 29. The verifier compares
+the computed root with the stored commitment state. It does not check block headers.
+
 ## How to re-gen CommitmentDomain
 
 ```sh
