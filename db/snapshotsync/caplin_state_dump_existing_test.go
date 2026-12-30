@@ -64,11 +64,35 @@ type stateDumpDB struct {
 	views       int
 	longest     time.Duration
 	onFirstView func(context.Context)
+	steps       *int
+}
+
+type stateDumpTx struct {
+	kv.Tx
+	steps *int
+}
+
+func (tx stateDumpTx) Cursor(table string) (kv.Cursor, error) {
+	c, err := tx.Tx.Cursor(table)
+	return stateDumpCursor{c, tx.steps}, err
+}
+
+type stateDumpCursor struct {
+	kv.Cursor
+	steps *int
+}
+
+func (c stateDumpCursor) Next() ([]byte, []byte, error) {
+	*c.steps++
+	return c.Cursor.Next()
 }
 
 func (db *stateDumpDB) View(ctx context.Context, f func(kv.Tx) error) error {
 	return db.RoDB.View(ctx, func(tx kv.Tx) error {
 		db.views++
+		if db.steps != nil {
+			tx = stateDumpTx{tx, db.steps}
+		}
 		if db.views == 1 && db.onFirstView != nil {
 			db.onFirstView(ctx)
 		}
@@ -108,6 +132,23 @@ func TestDumpCaplinStateBatches(t *testing.T) {
 	path := snaptype.BalancesDump.FileInfo(dirs.SnapCaplin, 0, 1000).Path
 	require.Equal(t, words, segmentNonEmptyWords(t, path))
 	require.Equal(t, 11, reads.views)
+}
+
+func TestDumpCaplinStateBatchStopsAtMalformedKey(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Put(kv.BalancesDump, []byte{0, 0, 1, 0, 1}, []byte("long")))
+		return tx.Put(kv.BalancesDump, []byte{0, 0, 2}, []byte("short"))
+	}))
+	var steps int
+	reads := &stateDumpDB{RoDB: db, steps: &steps}
+	get := dumpTableTypes(reads, kv.BalancesDump).dumpGetter(t.Context(), kv.BalancesDump, 0, 512)
+	for slot := range uint64(512) {
+		_, word, err := get(slot)
+		require.NoError(t, err)
+		require.Empty(t, word)
+	}
+	require.Equal(t, 1, steps)
 }
 
 func TestDumpCaplinStateCancelRead(t *testing.T) {
@@ -150,16 +191,19 @@ func TestDumpCaplinStateCancelBeforeDelete(t *testing.T) {
 func TestDumpCaplinStateWrappedKey(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(math.MaxUint32), []byte("last")))
 		return tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(0), []byte("zero"))
 	}))
 	types := dumpTableTypes(db, kv.BalancesDump)
-	const slot = uint64(math.MaxUint32) + 1
-	get := types.dumpGetter(t.Context(), kv.BalancesDump, slot, slot+1)
-	_, want, err := types.KeyValueGetters[kv.BalancesDump](slot)
-	require.NoError(t, err)
-	_, got, err := get(slot)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
+	const from = uint64(math.MaxUint32)
+	get := types.dumpGetter(t.Context(), kv.BalancesDump, from, from+2)
+	for slot := from; slot < from+2; slot++ {
+		_, want, err := types.KeyValueGetters[kv.BalancesDump](slot)
+		require.NoError(t, err)
+		_, got, err := get(slot)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }
 
 func TestDumpCaplinStateGetterOverride(t *testing.T) {

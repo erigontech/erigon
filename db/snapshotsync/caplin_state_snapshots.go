@@ -691,6 +691,7 @@ func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, fro
 			return err
 		}
 		defer c.Close()
+		last := base_encoding.Encode64ToBytes4(min(b.to-1, math.MaxUint32))
 		for k, v, err := c.Seek(base_encoding.Encode64ToBytes4(from)); ; k, v, err = c.Next() {
 			if err != nil {
 				return err
@@ -698,16 +699,13 @@ func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, fro
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if k == nil {
+			if k == nil || bytes.Compare(k, last) > 0 {
 				return nil
 			}
 			if len(k) != 4 {
 				continue
 			}
 			slot := base_encoding.Decode64FromBytes4(k)
-			if slot >= b.to {
-				return nil
-			}
 			if slot > from && len(v) > maxBytes-len(b.buf) {
 				b.to = slot
 				return nil
