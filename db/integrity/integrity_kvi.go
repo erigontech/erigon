@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -82,7 +83,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		fps    []fileFingerprint // nil when cache is disabled
 	}
 	verified := func(w workItem) bool {
-		return len(w.fps) == 2 && cache.matchesFile(w.fps[0], w.data.Stat) && cache.matchesFile(w.fps[1], w.index.Stat)
+		return len(w.fps) == 2 && cache.matchesFile(w.fps[0], w.data) && cache.matchesFile(w.fps[1], w.index)
 	}
 	var works []workItem
 	var fileCount int
@@ -99,9 +100,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
 		} else if cache != nil {
 			w.fps, err = fingerprintsOf(kvPath, index.FilePath())
-			if !verified(w) {
-				w.fps = nil
-			} else if cache.has(cacheCheck, w.fps) {
+			if err == nil && cache.has(cacheCheck, w.fps) && verified(w) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -146,6 +145,24 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	return nil
 }
 
+type kviFile interface {
+	FileName() string
+	Size() int64
+	ModTime() time.Time
+	Stat() (os.FileInfo, error)
+}
+
+func statKviFile(file kviFile) (os.FileInfo, error) {
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() != file.Size() || !info.ModTime().Equal(file.ModTime()) {
+		return nil, fmt.Errorf("%w: %s changed since open", ErrIntegrity, file.FileName())
+	}
+	return info, nil
+}
+
 type kviWorkItem struct {
 	key    []byte
 	offset uint64
@@ -170,6 +187,12 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 
 func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
 	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if _, err := statKviFile(kvDecompressor); err != nil {
+		return 0, err
+	}
+	if _, err := statKviFile(kvi); err != nil {
 		return 0, err
 	}
 	kviFileName, kvFileName := kvi.FileName(), kvDecompressor.FileName()
@@ -294,6 +317,9 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 			keyOffset, valueSize = kvReader.Skip()
 			if valueSize < 0 {
 				return fmt.Errorf("%w: unreadable value of size %d at key offset %d in %s (index %s)", ErrIntegrity, valueSize, offset, kvFileName, kviFileName)
+			}
+			if keyOffset <= offset {
+				return fmt.Errorf("%w: pair at offset %d in %s did not advance the reader", ErrIntegrity, offset, kvFileName)
 			}
 			if keyOffset > uint64(kvReader.Size()) {
 				return fmt.Errorf("%w: truncated value at key offset %d in %s", ErrIntegrity, offset, kvFileName)

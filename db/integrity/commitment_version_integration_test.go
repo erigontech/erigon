@@ -190,6 +190,48 @@ func TestCheckKvisChangedIndex(t *testing.T) {
 	}
 }
 
+func TestCheckKvisStaleReaders(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for part, name := range []string{"data", "index"} {
+		t.Run(name, func(t *testing.T) {
+			dirs, db, files := buildCacheCheckDB(t, false, 40)
+			require.Len(t, files, 2)
+			buildTorrents(t, dirs.Snap, files)
+			logger := log.New()
+			path := filepath.Join(t.TempDir(), "integrity.cache")
+			sc := integrity.SamplerCfg{SampleRatio: 1}
+			cache, err := integrity.PrepareIntegrityCache(t.Context(), path, dirs.Snap, true, logger)
+			require.NoError(t, err)
+			require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+			require.NoError(t, cache.Save())
+
+			info, err := os.Stat(files[part])
+			require.NoError(t, err)
+			changed := info.ModTime().Add(-time.Hour)
+			require.NoError(t, os.Chtimes(files[part], changed, changed))
+			cache, err = integrity.PrepareIntegrityCache(t.Context(), path, dirs.Snap, true, logger)
+			require.NoError(t, err)
+			coldPath := path + ".cold"
+			cold, err := integrity.PrepareIntegrityCache(t.Context(), coldPath, dirs.Snap, true, logger)
+			require.NoError(t, err)
+			for i, c := range []*integrity.IntegrityCache{nil, cold, cache} {
+				for _, failFast := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/fast=%t", []string{"disabled", "cold", "warm"}[i], failFast), func(t *testing.T) {
+						scanErr := integrity.CheckCommitmentKvi(t.Context(), sc, db, c, failFast, logger)
+						require.ErrorIs(t, scanErr, integrity.ErrIntegrity)
+						require.ErrorContains(t, scanErr, filepath.Base(files[part]))
+					})
+				}
+			}
+			require.NoError(t, cold.Save())
+			require.NoFileExists(t, coldPath)
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			require.NoError(t, agg.ReloadFiles())
+			require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+		})
+	}
+}
+
 func TestCheckKvisUnreadableKey(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)

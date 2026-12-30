@@ -173,9 +173,9 @@ func (c *IntegrityCache) markVerified(file verifiedFile, info os.FileInfo) {
 	c.verifiedSet[file] = info
 }
 
-func (c *IntegrityCache) matchesFile(fp fileFingerprint, stat func() (os.FileInfo, error)) bool {
+func (c *IntegrityCache) matchesFile(fp fileFingerprint, file kviFile) bool {
 	verified := c.verifiedSet[verifiedFile{fp.path, fp.hash}]
-	info, err := stat()
+	info, err := statKviFile(file)
 	return err == nil && verified != nil && os.SameFile(verified, info) &&
 		verified.Size() == info.Size() && verified.ModTime().Equal(info.ModTime())
 }

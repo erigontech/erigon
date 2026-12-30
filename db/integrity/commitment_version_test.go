@@ -253,6 +253,27 @@ func TestCheckKviValueTerminator(t *testing.T) {
 	}
 }
 
+func TestCheckKviNonAdvancingPair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
+	data := binary.BigEndian.AppendUint64(nil, 2)
+	data = binary.BigEndian.AppendUint64(data, 2)
+	data = binary.BigEndian.AppendUint64(data, 0)
+	data = binary.BigEndian.AppendUint64(data, 2)
+	data = append(data, 0, 1, 0)
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	writeKvi(t, path, false, kviWorkItem{nil, 0})
+	for _, ratio := range []float64{0, 1} {
+		for _, failFast := range []bool{false, true} {
+			t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
+				count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+				require.ErrorIs(t, err, ErrIntegrity)
+				require.Zero(t, count)
+				require.ErrorContains(t, err, "did not advance")
+			})
+		}
+	}
+}
+
 func TestCheckKviInvalidSkipLengths(t *testing.T) {
 	positions := []byte{5, 0, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1}
 	header := make([]byte, 32)
