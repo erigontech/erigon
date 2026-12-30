@@ -971,10 +971,17 @@ func TestPrivateFreezeKeepsOverlapsAfterFolderSyncError(t *testing.T) {
 	writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 100_000, a.logger)
 	require.NoError(t, a.sn.OpenFolder())
 	covered := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, 10_000)
-	a.dirs.Snap = filepath.Join(a.dirs.Snap, "missing")
-	a.removeBlockOverlaps()
+	a.removeBlockOverlapsWithSync(func(path string) error {
+		require.Equal(t, a.dirs.Snap, path)
+		return errors.New("sync failed")
+	})
 	require.FileExists(t, covered.Path)
 	require.Empty(t, d.deletedNames())
+
+	a.removeBlockOverlaps()
+	_, err := os.Lstat(covered.Path)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.ElementsMatch(t, blockSegmentFiles(0, 10_000), d.deletedNames())
 }
 
 func TestAntiquateSkipsRangeWithoutCanonicalPredecessor(t *testing.T) {

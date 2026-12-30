@@ -665,8 +665,12 @@ func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(co
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
+	s.removeBlockOverlapsWithSync(dir.FsyncDir)
+}
+
+func (s *Antiquary) removeBlockOverlapsWithSync(syncDir func(string) error) {
 	if !s.blocks {
-		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+		if err := syncDir(s.dirs.Snap); err != nil {
 			s.logger.Warn("[Antiquary] Failed to sync snapshot folder before removing block overlaps", "err", err)
 			return
 		}
