@@ -66,7 +66,8 @@ func (evm *EVM) CallDelegation(addr accounts.Address) (accounts.Address, bool, e
 }
 
 func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
-	if !evm.chainRules.IsBogota {
+	tracer := evm.config.Tracer
+	if !evm.chainRules.IsBogota && (!evm.chainRules.IsPrague || tracer == nil || tracer.OnDelegateRead == nil) {
 		return evm.intraBlockState.ResolveCode(addr, evm.chainRules.IsPrague)
 	}
 	if evm.IsProtocolVerifier(addr) {
@@ -76,7 +77,7 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 	if err != nil {
 		return accounts.Code{}, err
 	}
-	target, delegated := types.ParseDelegationForExecution(code.Bytes, true)
+	target, delegated := types.ParseDelegationForExecution(code.Bytes, evm.chainRules.IsBogota)
 	if !delegated {
 		return code, nil
 	}
@@ -88,6 +89,9 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		// The delegation accesses the verifier even though it supplies no code.
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
+	}
+	if tracer != nil && tracer.OnDelegateRead != nil {
+		tracer.OnDelegateRead(target)
 	}
 	return evm.intraBlockState.ResolveCode(target, false)
 }
