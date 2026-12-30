@@ -31,6 +31,8 @@ var (
 
 var startupGoMemLimit = debug.SetMemoryLimit(-1)
 
+var cgroupsAncestorLimit = cgroupsAncestorMemoryLimit
+
 // memoryBound folds the probes into the tightest one. A zero means the probe
 // failed, not a bound of zero, so it is skipped — otherwise an unreadable
 // /proc/meminfo would discard a cgroup limit that was read fine.
@@ -69,7 +71,7 @@ func probeMemory() {
 		}
 
 		var cgroupAncestors uint64
-		if limit, err := cgroupsAncestorMemoryLimit(); err == nil {
+		if limit, err := cgroupsAncestorLimit(); err == nil {
 			cgroupAncestors = limit
 		}
 

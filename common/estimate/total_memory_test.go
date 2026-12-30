@@ -50,3 +50,16 @@ func TestPageCacheMemoryIgnoresStartupGoMemLimit(t *testing.T) {
 	require.Equal(t, uint64(tiny), TotalMemory())
 	require.Greater(t, PageCacheMemory(), uint64(tiny))
 }
+
+func TestPageCacheMemoryTakesParentCgroupLimit(t *testing.T) {
+	const tiny = uint64(1 << 20)
+	saved := cgroupsAncestorLimit
+	t.Cleanup(func() {
+		cgroupsAncestorLimit, totalMemoryOnce = saved, sync.Once{}
+		totalMemoryCached, pageCacheMemoryCached = 0, 0
+	})
+	cgroupsAncestorLimit, totalMemoryOnce = func() (uint64, error) { return tiny, nil }, sync.Once{}
+
+	require.Equal(t, tiny, PageCacheMemory())
+	require.Greater(t, TotalMemory(), tiny)
+}

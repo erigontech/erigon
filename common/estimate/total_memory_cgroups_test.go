@@ -75,11 +75,11 @@ func TestCgroupV2MemoryLimitMountRootedAtSubtree(t *testing.T) {
 	setMemoryMax(t, mountpoint, "", "5000")
 	setMemoryMax(t, mountpoint, "job", "1000")
 
-	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/tenant", mountpoint), mountpoint, "/tenant/job")
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/parent", mountpoint), mountpoint, "/parent/job")
 	require.NoError(t, err)
 	require.Equal(t, uint64(1000), got)
 
-	_, err = cgroupV2MemoryLimit(cgroup2Mountinfo("/tenant", mountpoint), mountpoint, "/other/job")
+	_, err = cgroupV2MemoryLimit(cgroup2Mountinfo("/parent", mountpoint), mountpoint, "/other/job")
 	require.Error(t, err, "a cgroup outside the mount")
 }
 
@@ -90,4 +90,16 @@ func TestCgroupV2MemoryLimitAncestorReadError(t *testing.T) {
 
 	_, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
 	require.Error(t, err)
+}
+
+func TestCgroupV2MemoryLimitTakesMemoryHigh(t *testing.T) {
+	mountpoint := t.TempDir()
+	setMemoryMax(t, mountpoint, "a", "max")
+	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "a", "memory.high"), []byte("1000\n"), 0o644))
+	setMemoryMax(t, mountpoint, "a/b", "5000")
+	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "a", "b", "memory.high"), []byte("max\n"), 0o644))
+
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), got)
 }

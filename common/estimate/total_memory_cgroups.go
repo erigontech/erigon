@@ -126,8 +126,8 @@ func cgroupsV2MemoryLimit() (uint64, error) {
 	}
 }
 
-// cgroupsAncestorMemoryLimit is the lowest cgroup v2 memory.max from the process cgroup up to the mount root:
-// a parent limit also caps every child.
+// cgroupsAncestorMemoryLimit is the lowest cgroup v2 memory.max or memory.high from the process cgroup up to
+// the mount root: a parent limit also caps every child, and the kernel reclaims page cache at memory.high too.
 func cgroupsAncestorMemoryLimit() (uint64, error) {
 	if cgroups.Mode() != cgroups.Unified {
 		return 0, errors.New("cgroup v2 is not the only hierarchy")
@@ -164,19 +164,21 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 
 	limit, found := uint64(math.MaxUint64), false
 	for dir := filepath.Join(mountpoint, rel); ; dir = filepath.Dir(dir) {
-		raw, err := os.ReadFile(filepath.Join(dir, "memory.max"))
-		switch {
-		case errors.Is(err, fs.ErrNotExist): // the memory controller is not enabled on this level
-		case err != nil:
-			return 0, err
-		default:
-			found = true
-			if s := strings.TrimSpace(string(raw)); s != "max" {
-				v, err := strconv.ParseUint(s, 10, 64)
-				if err != nil {
-					return 0, fmt.Errorf("cgroup2 memory.max in %s: %w", dir, err)
+		for _, file := range []string{"memory.max", "memory.high"} {
+			raw, err := os.ReadFile(filepath.Join(dir, file))
+			switch {
+			case errors.Is(err, fs.ErrNotExist): // the memory controller is not enabled on this level
+			case err != nil:
+				return 0, err
+			default:
+				found = true
+				if s := strings.TrimSpace(string(raw)); s != "max" {
+					v, err := strconv.ParseUint(s, 10, 64)
+					if err != nil {
+						return 0, fmt.Errorf("cgroup2 %s in %s: %w", file, dir, err)
+					}
+					limit = min(limit, v)
 				}
-				limit = min(limit, v)
 			}
 		}
 		if len(dir) <= len(mountpoint) {
@@ -184,7 +186,7 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 		}
 	}
 	if !found {
-		return 0, fmt.Errorf("no cgroup2 memory.max from %s up to %s", group, mountpoint)
+		return 0, fmt.Errorf("no cgroup2 memory limit from %s up to %s", group, mountpoint)
 	}
 	return limit, nil
 }
