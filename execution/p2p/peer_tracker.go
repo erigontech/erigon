@@ -72,7 +72,10 @@ func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
 	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerEventObserver(
-		newPeerEventObserver(pt), replayConnected(ctx, pt.resetPeers, true),
+		newPeerEventObserver(pt), func(opts *registerOptions) {
+			opts.replayConnectedCtx = ctx
+			opts.tracker = pt
+		},
 	)
 	defer peerEventUnreg()
 
@@ -167,11 +170,9 @@ func (pt *PeerTracker) BlockHashPresent(peerId *PeerId, blockHash common.Hash) {
 	announcesLru.Add(blockHash, struct{}{})
 }
 
-// Only withdraw peers absent from every other sentry. Late responses can
+// With pt.mu held, withdraw peers absent from every other sentry. Late responses can
 // update their saved ranges without making them eligible for new requests.
 func (pt *PeerTracker) resetPeers(remaining map[PeerId]int) {
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
 	for id, progress := range pt.peerSyncProgresses {
 		if remaining[id] == 0 {
 			pt.saveWithdrawn(id, progress)
@@ -205,6 +206,10 @@ func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
 
+	pt.peerDisconnected(peerId)
+}
+
+func (pt *PeerTracker) peerDisconnected(peerId *PeerId) {
 	delete(pt.peerSyncProgresses, *peerId)
 	delete(pt.peerKnownBlockAnnounces, *peerId)
 }
