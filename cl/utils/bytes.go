@@ -21,7 +21,6 @@ import (
 	"errors"
 	"math"
 	"math/bits"
-	"slices"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
@@ -76,15 +75,18 @@ func DecompressSnappy(data []byte, lengthCheck bool) ([]byte, error) {
 // DecompressSnappyWithLimit rejects a payload whose declared decoded length exceeds
 // maxDecodedLen before allocating anything for it.
 func DecompressSnappyWithLimit(data []byte, maxDecodedLen uint64) ([]byte, error) {
-	decoded, err := AppendSnappyDecodedWithLimit(nil, data, maxDecodedLen)
+	lenDecoded, err := snappy.DecodedLen(data)
 	if err != nil {
 		return nil, err
 	}
-	return decoded, nil
+	if uint64(lenDecoded) > maxDecodedLen {
+		return nil, errSnappyDecodedTooLarge
+	}
+	return snappy.Decode(make([]byte, lenDecoded), data)
 }
 
 // AppendSnappyDecodedWithLimit is DecompressSnappyWithLimit that appends the decoded data to dst.
-// On error dst is returned unchanged.
+// dst and data must not overlap. On error dst is returned unchanged.
 func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byte, error) {
 	lenDecoded, err := snappy.DecodedLen(data)
 	if err != nil {
@@ -94,11 +96,14 @@ func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byt
 		return dst, errSnappyDecodedTooLarge
 	}
 	at := len(dst)
-	dst = slices.Grow(dst, lenDecoded)
-	if _, err := snappy.Decode(dst[at:at+lenDecoded], data); err != nil {
-		return dst[:at], err
+	out := dst
+	if cap(out)-at < lenDecoded {
+		out = append(make([]byte, 0, at+lenDecoded), dst...)
 	}
-	return dst[:at+lenDecoded], nil
+	if _, err := snappy.Decode(out[at:at+lenDecoded], data); err != nil {
+		return dst, err
+	}
+	return out[:at+lenDecoded], nil
 }
 
 func CompressSnappy(data []byte) []byte {

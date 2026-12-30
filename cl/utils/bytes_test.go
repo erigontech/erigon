@@ -72,3 +72,13 @@ func TestIsNonStrictSupersetBitlist(t *testing.T) {
 	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0b1111}, []byte{0b0111}))
 	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0xff, 0x01}, []byte{0xff}))
 }
+
+func TestAppendSnappyDecodedReturnsDstUnchangedOnCorruptBody(t *testing.T) {
+	dst := make([]byte, 2, 4)
+	corrupt := []byte{16, 0xff, 0xff} // declares 16 decoded bytes, body is not snappy
+	got, err := utils.AppendSnappyDecodedWithLimit(dst, corrupt, 100)
+	require.Error(t, err)
+	require.Len(t, got, len(dst))
+	require.Equal(t, cap(dst), cap(got))
+	require.Same(t, &dst[0], &got[0])
+}
