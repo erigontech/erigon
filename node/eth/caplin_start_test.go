@@ -37,12 +37,15 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	erigond "github.com/erigontech/erigon/cmd/erigon/node"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/kv"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -145,21 +148,44 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
+func TestEmbeddedCaplinStoresReductionBeforeCheckpoint(t *testing.T) {
+	caplinNodeCase(t, "archive_to_minimal", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		dirs := datadir.New(t.TempDir())
+		db, err := caplin1.OpenCaplinIndexDb(ctx, dirs.CaplinIndexing)
+		require.NoError(t, err)
+		err = db.Update(ctx, func(tx kv.RwTx) error {
+			if writeErr := beacon_indicies.WriteHighestFinalized(tx, 0); writeErr != nil {
+				return writeErr
+			}
+			return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}})
+		})
+		db.Close()
+		require.NoError(t, err)
+
+		stopped := serveUntilCheckpoint(t, ctx, dirs, context.Canceled, func(cfg *ethconfig.Config) {
+			cfg.CaplinConfig.PruneFlagsSet = true
+		})
+		db, err = caplin1.OpenCaplinIndexDb(ctx, dirs.CaplinIndexing)
+		require.NoError(t, err)
+		defer db.Close()
+		tx, err := db.BeginRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		stored, err := beacon_indicies.ReadCaplinRetention(tx)
+		require.NoError(t, err)
+		require.Equal(t, &clparams.CaplinRetention{}, stored)
+		requireServeEndsCleanly(t, cancel, stopped)
+	})
+}
+
 func TestEmbeddedCaplinErrorDuringShutdownEndsServeCleanly(t *testing.T) {
 	caplinNodeCase(t, "checkpoint_fails_after_cancel", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		request := make(chan struct{}, 1)
-		http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path != checkpointStatePath {
-				t.Errorf("unexpected HTTP request %s", r.URL)
-			}
-			request <- struct{}{}
-			<-r.Context().Done()
-			return nil, errors.New("checkpoint failed during shutdown")
-		})
-		clparams.ConfigurableCheckpointsURLs = []string{"http://127.0.0.1:1"}
-		requireServeEndsCleanly(t, cancel, request, serveWithEmbeddedCaplin(t, ctx, datadir.New(t.TempDir()), log.New(), nil, nil))
+		stopped := serveUntilCheckpoint(t, ctx, datadir.New(t.TempDir()), errors.New("checkpoint failed during shutdown"), nil)
+		requireServeEndsCleanly(t, cancel, stopped)
 	})
 }
 
@@ -266,8 +292,19 @@ func TestEmbeddedCaplinForeignGenesisOnCustomChainReachesServe(t *testing.T) {
 	}
 }
 
-func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, request <-chan struct{}, stopped <-chan error) {
+func serveUntilCheckpoint(t *testing.T, ctx context.Context, dirs datadir.Dirs, failure error, configure func(*ethconfig.Config)) <-chan error {
 	t.Helper()
+	request := make(chan struct{}, 1)
+	http.DefaultTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path != checkpointStatePath {
+			t.Errorf("unexpected HTTP request %s", r.URL)
+		}
+		request <- struct{}{}
+		<-r.Context().Done()
+		return nil, failure
+	})
+	clparams.ConfigurableCheckpointsURLs = []string{"http://127.0.0.1:1"}
+	stopped := serveWithEmbeddedCaplin(t, ctx, dirs, log.New(), configure, nil)
 	select {
 	case <-request:
 	case err := <-stopped:
@@ -275,6 +312,11 @@ func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, request <-
 	case <-time.After(time.Minute):
 		t.Fatal("embedded Caplin did not request its checkpoint")
 	}
+	return stopped
+}
+
+func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, stopped <-chan error) {
+	t.Helper()
 	cancel()
 	select {
 	case err := <-stopped:

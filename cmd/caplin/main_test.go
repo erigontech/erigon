@@ -46,7 +46,8 @@ func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 	cfg := clparams.CaplinConfig{
 		Retention: clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}},
 	}
-	require.NoError(t, caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, nil, log.New()))
+	_, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, nil, false, log.New())
+	require.NoError(t, err)
 	require.True(t, cfg.RetentionStored)
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
@@ -56,6 +57,40 @@ func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 	db.Close()
 	require.NoError(t, err)
 
+	requireStandaloneArchiveRefusal(t, dirs)
+}
+
+func TestRunCaplinLeavesPendingArchiveOnRefusal(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := beacon_indicies.WriteHighestFinalized(tx, 0); err != nil {
+			return err
+		}
+		return beacon_indicies.WriteCaplinRetentionPending(tx, archive)
+	})
+	db.Close()
+	require.NoError(t, err)
+	requireStandaloneArchiveRefusal(t, dirs)
+
+	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	stored, err := beacon_indicies.ReadCaplinRetention(tx)
+	require.NoError(t, err)
+	require.Nil(t, stored)
+	pending, err := beacon_indicies.ReadCaplinRetentionPending(tx)
+	require.NoError(t, err)
+	require.Equal(t, &archive, pending)
+}
+
+func requireStandaloneArchiveRefusal(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
 	t.Setenv("GOMEMLIMIT", "off")
 	defer log.Root().SetHandler(log.Root().GetHandler())
 	data, chain := utils.DataDirFlag, utils.ChainFlag
@@ -64,7 +99,7 @@ func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 		Flags:  []cli.Flag{&data, &chain, &verbosity, &disable},
 		Action: runCaplinNode,
 	}
-	err = cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
+	err := cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
 	require.ErrorContains(t, err, "standalone Caplin keeps only the minimal Caplin retention, but the datadir stores --caplin.prune.mode=archive")
 }
 
