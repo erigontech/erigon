@@ -552,7 +552,7 @@ func (c *pbinPartitionCursor) advance() error {
 	return nil
 }
 
-func pbinForEachLeafBatch(tmpDir string, maxOps, maxBytes int, visit func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error, stream func(func(PBinLeaf) error) error) error {
+func pbinForEachLeafBatch(tmpDir string, maxOps, maxBytes int, cancel context.CancelFunc, visit func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error, stream func(func(PBinLeaf) error) error) (retErr error) {
 	sortedFile, createErr := os.CreateTemp(tmpDir, "pbin-ops-*.bin")
 	if createErr != nil {
 		return createErr
@@ -626,7 +626,12 @@ func pbinForEachLeafBatch(tmpDir string, maxOps, maxBytes int, visit func(batch 
 	}
 	defer readerFile.Close()
 	streamProgress := NewPBTProgress(PBTProgressConfig{Message: "PBT range writer progress", Phase: "range leaf stream", TempDir: tmpDir, Total: writeProgressBatch.done})
-	defer streamProgress.Done()
+	defer func() {
+		if retErr != nil && cancel != nil {
+			cancel()
+		}
+		streamProgress.Done()
+	}()
 	live := make([]*pbinPartitionCursor, 0, len(partitions))
 	for _, partition := range partitions {
 		cursor := &pbinPartitionCursor{pbinPartitionRange: partition, reader: bufio.NewReader(io.NewSectionReader(readerFile, partition.offset, partition.size))}

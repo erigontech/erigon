@@ -254,7 +254,7 @@ func (p *pbinFoldPipeline) computeLoop() {
 	for {
 		select {
 		case batch, ok := <-p.submit:
-			if !ok {
+			if !ok || p.ctx.Err() != nil {
 				return
 			}
 			if p.hook != nil {
@@ -283,7 +283,7 @@ func (p *pbinFoldPipeline) processLoop() {
 	for {
 		select {
 		case batch, ok := <-p.detached:
-			if !ok {
+			if !ok || p.ctx.Err() != nil {
 				return
 			}
 			if p.hook != nil {
@@ -775,8 +775,10 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		return nil
 	}
 	var pipeline *pbinFoldPipeline
+	var cancel context.CancelFunc
 	if !w.resume || w.resumeSourceLayout {
 		pipeline = newPBinFoldPipeline(ctx, compute, process, w.pipelineHook)
+		cancel = pipeline.cancel
 	}
 	batchIndex := 0
 	visit := func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error {
@@ -792,21 +794,15 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		}
 		return process(current)
 	}
-	streamErr := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, visit, leaves)
-	if streamErr != nil && pipeline != nil {
-		pipeline.cancel()
-	}
-	var pipelineErr error
+	err := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, cancel, visit, leaves)
 	if pipeline != nil {
-		pipelineErr = pipeline.close()
+		if pipelineErr := pipeline.close(); err == nil {
+			err = pipelineErr
+		}
 	}
-	if streamErr != nil {
-		return common.Hash{}, streamErr
+	if err != nil {
+		return common.Hash{}, err
 	}
-	if pipelineErr != nil {
-		return common.Hash{}, pipelineErr
-	}
-	var err error
 	if batchIndex == 0 {
 		if w.resume {
 			root, err = domains.GetCommitmentCtx().Trie().RootHash()

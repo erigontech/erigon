@@ -30,7 +30,7 @@ import (
 
 func pbinRebuildBatches(ops []pbt.Op, tmpDir string, maxOps, maxBytes int) ([][]pbt.Op, error) {
 	var batches [][]pbt.Op
-	err := pbinForEachLeafBatch(tmpDir, maxOps, maxBytes, func(batch []pbt.Op, _ []uint64, _ [][]byte, _ bool) error {
+	err := pbinForEachLeafBatch(tmpDir, maxOps, maxBytes, nil, func(batch []pbt.Op, _ []uint64, _ [][]byte, _ bool) error {
 		batches = append(batches, slices.Clone(batch))
 		return nil
 	}, func(emit func(PBinLeaf) error) error {
