@@ -332,6 +332,15 @@ func TestRangeDupSortInterleaved(t *testing.T) {
 	next(other, "key1", "other1.1")
 	other.Close()
 
+	other = open("Other", "key1", order.Desc)
+	has, err := ro.Has("Other", []byte("key1"))
+	require.NoError(t, err)
+	require.True(t, has)
+	next(other, "key1", "other1.3")
+	next(other, "key1", "other1.1")
+	require.False(t, other.HasNext())
+	other.Close()
+
 	after := open("Table", "key3", order.Asc)
 	next(after, "key3", "value3.1")
 	next(after, "key3", "value3.3")

@@ -2256,6 +2256,9 @@ func (s *cursorDup2iter) init(table string, fromPrefix []byte) error {
 	}
 	if spare := s.tx.spareDup; spare != nil && spare.bucketName == table {
 		s.c, s.tx.spareDup = spare, nil
+	} else if c, ok := s.tx.statelessCursors[table].(*MdbxDupSortCursor); ok && s.tx.readOnly {
+		s.c = c
+		delete(s.tx.statelessCursors, table)
 	} else {
 		c, err := s.tx.CursorDupSort(table) //nolint:gocritic
 		if err != nil {
@@ -2355,6 +2358,11 @@ func (s *cursorDup2iter) Close() {
 	if s.c != nil {
 		if c, ok := s.c.(*MdbxDupSortCursor); ok && s.tx.readOnly && s.tx.spareDup == nil {
 			s.tx.spareDup = c
+		} else if ok && s.tx.readOnly && s.tx.spareDup.bucketName != c.bucketName && s.tx.statelessCursors[c.bucketName] == nil {
+			if s.tx.statelessCursors == nil {
+				s.tx.statelessCursors = make(map[string]kv.RwCursor)
+			}
+			s.tx.statelessCursors[c.bucketName] = c
 		} else {
 			s.c.Close()
 		}
