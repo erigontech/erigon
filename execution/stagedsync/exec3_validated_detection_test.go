@@ -345,3 +345,139 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 		}
 	}
 }
+
+// The named-writer tests below pin WHICH writer validateWithBlocker / selfLoopEvaluate name a
+// stale reader to wait for. Naming the highest stale writer (not merely tx-1) is what lets a
+// re-run wait on its actual dependency and re-run as soon as that writer validates, out of order.
+
+// TestValidateNowNamesHighestWriterPastAnEstimate: a reader stale against two writers must wait
+// for the higher one, not the first the scan meets.
+func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	estAddr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	slotAddr := accounts.InternAddress(common.HexToAddress("0xbb"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(estAddr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	reads.SetHeader(slotAddr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	estimate := newWS().bal(estAddr, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build()
+	be.blockState.FlushWrites(estimate, false)
+	stale := newWS().stor(slotAddr, key, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
+	be.blockState.FlushWrites(stale, false)
+	be.blockState.MarkWritesValidated(stale, nil)
+
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 2, blocker, "the blocker must be the highest stale writer, not the first one the scan meets")
+}
+
+// TestValidateNowNamesTheReadsOwnEstimateWriter: a read whose own writer is re-running must wait
+// for that writer.
+func TestValidateNowNamesTheReadsOwnEstimateWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
+	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 1}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
+	be.blockState.FlushWrites(validated, false)
+	be.blockState.MarkWritesValidated(validated, nil)
+	rerun := newWS().stor(addrB, key, state.Version{TxIndex: 1, Incarnation: 1}, *uint256.NewInt(7)).build()
+	be.blockState.FlushWrites(rerun, false)
+
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 1, blocker, "a read whose own writer is re-running must wait for that writer")
+}
+
+// TestSelfLoopEvaluateNamesHighestEstimateWriter: a run that read two in-flight estimates must
+// wait for the higher writer.
+func TestSelfLoopEvaluateNamesHighestEstimateWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	low := newWS().bal(addrA, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build()
+	be.blockState.FlushWrites(low, false)
+	high := newWS().stor(addrB, key, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
+	be.blockState.FlushWrites(high, false)
+	tv := &exec.TxTask{BlockContext: &exec.BlockContext{Header: &types.Header{Number: *uint256.NewInt(1)}}, TxIndex: 3, Index: 3}
+
+	valid, _, blocker, _ := be.selfLoopEvaluate(tv, &exec.TxResult{TxIn: &reads})
+	require.False(t, valid)
+	require.Equal(t, 2, blocker, "a run that read two estimates must wait for the higher writer")
+}
+
+// TestValidateNowWaitsForPredecessorWhenAnUnnamedCheckFails: a scan stopped by a check that names
+// no writer must fall back to tx-1.
+func TestValidateNowWaitsForPredecessorWhenAnUnnamedCheckFails(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addrA := accounts.InternAddress(common.HexToAddress("0xaa"))
+	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addrA, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: -1}})
+	reads.SetHeader(addrB, state.NoncePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	validated := newWS().bal(addrA, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
+	be.blockState.FlushWrites(validated, false)
+	be.blockState.MarkWritesValidated(validated, nil)
+
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 2, blocker, "a scan stopped by a check that names no writer must fall back to tx-1")
+}
+
+// TestValidateNowWaitsForTheWriterThatDroppedTheRead: a read whose writer dropped the write on a
+// re-run must wait for that writer, not the whole lower prefix.
+func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	low := newWS().stor(addrB, key, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
+	be.blockState.FlushWrites(low, false)
+	be.blockState.MarkWritesValidated(low, nil)
+
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 2, blocker, "a read whose writer dropped the write must wait for that writer")
+}
+
+// TestWipedReadTracksRepublishedWriter: a wiped read republished by the same writer names no new
+// blocker, but a later unrelated writer of the same path is named.
+func TestWipedReadTracksRepublishedWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 0}
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	reader := state.NewWithVersionMap(state.NewNoopReader(), be.blockState.VersionMap)
+	defer reader.Close()
+	reader.WithTxContext(1, 3)
+	balance, err := reader.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	be.recordReads(state.Version{TxIndex: 3}, reader.Reads())
+	require.True(t, be.validateNow(3))
+
+	writer.Incarnation++
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	require.False(t, be.validateNow(3))
+	stale, blocker, scanned := be.staleReadSet(3, *be.slotReads(3))
+	require.True(t, stale)
+	require.True(t, scanned)
+	require.Equal(t, -1, blocker, "same writer already republished")
+
+	be.blockState.WriteSelfDestruct(addr, state.Version{TxIndex: 1}, true, true)
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 1, blocker, "wait for the new writer, not the unrelated predecessor")
+}
