@@ -21,15 +21,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
-	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -38,7 +37,7 @@ import (
 type workService struct {
 	started, running atomic.Int64
 	gate             chan struct{} // Wait ends when it is closed
-	holdEvent        chan struct{} // Events sends its event after the first value, and lets it go after the second
+	holdEvent        chan struct{} // Events sends its event after the first value, and lets it go after the third
 }
 
 func (s *workService) begin() func() {
@@ -225,10 +224,13 @@ func TestCallLimitCountsAnInOrderBatchAsOneCall(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		service, conn := serveWork(t, 2)
-		inOrder := `[{"jsonrpc":"2.0","id":1,"method":"eth_getFilterChanges"},` + workCall(2, "second") + "," + workCall(3, "second") + "]"
+		inOrder := `[{"jsonrpc":"2.0","id":1,"method":"eth_getFilterChanges"},` + workCall(2, "minute") + "," + workCall(3, "minute") + "]"
 		sendAll(conn, inOrder, workCall(4, "second"))
 		synctest.Wait()
 		require.EqualValues(t, 2, service.running.Load())
+		var first jsonrpcMessage
+		require.NoError(t, json.NewDecoder(conn).Decode(&first), "the call must not wait for the batch")
+		require.Equal(t, "4", string(first.ID))
 	})
 }
 
@@ -314,28 +316,14 @@ func TestServerStopDropsQueuedCalls(t *testing.T) {
 
 func TestCallLimitAnswersPing(t *testing.T) {
 	t.Parallel()
-	server := newTestServer(log.New())
-	server.callLimit = 1
-	service := new(workService)
-	require.NoError(t, server.RegisterName("work", service))
-	httpServer := httptest.NewServer(server.WebsocketHandler([]string{"*"}, nil, false, log.New()))
-	defer httpServer.Close()
-	defer server.Stop()
-	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil)
-	require.NoError(t, err)
-	if resp != nil && resp.Body != nil {
-		defer resp.Body.Close()
-	}
-	defer func() { _ = conn.CloseNow() }()
-	conn.CloseRead(t.Context())
-	for _, request := range []string{workCall(1, "block"), workBatch(2, "block"), workCall(2, "block")} {
-		require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(request)))
-	}
+	client := dialWork(t, 1, maxQueuedBytes)
+	client.CloseRead(t.Context())
+	client.send(t, workCall(1, "block"), workBatch(2, "block"), workCall(2, "block"))
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	require.NoError(t, conn.Ping(ctx))
-	require.Eventually(t, func() bool { return service.running.Load() == 1 }, 10*time.Second, time.Millisecond)
-	require.Never(t, func() bool { return service.started.Load() > 1 }, 100*time.Millisecond, 10*time.Millisecond)
+	require.NoError(t, client.Ping(ctx))
+	require.Eventually(t, func() bool { return client.service.running.Load() == 1 }, 10*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return client.service.started.Load() > 1 }, 100*time.Millisecond, 10*time.Millisecond)
 }
 
 // A finishing call and an arriving one must not both leave the arriving one in the queue.
@@ -343,11 +331,22 @@ func TestCallQueueStartsEveryCall(t *testing.T) {
 	t.Parallel()
 	const total = 20_000
 	service, conn := serveWork(t, 2)
-	requests := make([]string, total)
+	service.gate = make(chan struct{})
+	openGate := sync.OnceFunc(func() { close(service.gate) })
+	defer openGate()
+	for i, method := range []string{"wait", "wait", "quick"} {
+		_, err := conn.Write([]byte(workCall(i, method)))
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { return service.running.Load() == 2 }, 10*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return service.started.Load() > 2 }, 50*time.Millisecond, 5*time.Millisecond)
+
+	requests := make([]string, total-3)
 	for i := range requests {
-		requests[i] = workCall(i, "quick")
+		requests[i] = workCall(i+3, "quick")
 	}
 	sendAll(conn, requests...)
+	openGate()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Minute)))
 	in := json.NewDecoder(conn)
 	for range total {

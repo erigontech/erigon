@@ -19,6 +19,7 @@ package rpc
 import (
 	"container/list"
 	"errors"
+	"slices"
 	"sync"
 )
 
@@ -26,9 +27,10 @@ const (
 	// maxCallsInFlight bounds the calls of one connection that run or wait to write their answer.
 	// A batch counts as the calls it runs at once, but its answers wait in memory for the last one.
 	maxCallsInFlight = 1024
-	// maxQueuedBytes bounds the requests of one connection that wait for the calls in flight. It is
-	// the largest buffer that one message can take: the buffer doubles while the message is read.
-	maxQueuedBytes = 2 * MaxRequestContentLength
+	// queuedMessages bounds the requests of one connection that wait for the calls in flight, in
+	// messages of the largest size. The buffer of one message can take two: it doubles while read.
+	queuedMessages = 2
+	maxQueuedBytes = queuedMessages * MaxRequestContentLength
 	// queuedCallOverhead is about what a parsed call holds besides the buffer of its message.
 	queuedCallOverhead = 320
 )
@@ -61,12 +63,14 @@ type queuedRequest struct {
 // queuedRequest wraps the last message read from codec, which is refused when tooLarge is set.
 func (h *handler) queuedRequest(codec ServerCodec, msgs []*jsonrpcMessage, batch bool, tooLarge *batchTooLargeError) *queuedRequest {
 	// Refused and empty batches get an answer too, so they count as one call.
-	calls := max(len(msgs), 1)
-	atOnce := min(uint(calls), h.maxBatchConcurrency)
-	if batch && hasInOrderCall(msgs) {
-		atOnce = 1
+	atOnce := uint(1)
+	if batch {
+		calls := slices.DeleteFunc(slices.Clone(msgs), (*jsonrpcMessage).runsNoCall)
+		if len(calls) > 0 && !hasInOrderCall(calls) {
+			atOnce = min(uint(len(calls)), h.maxBatchConcurrency)
+		}
 	}
-	size := codec.messageSize() + calls*queuedCallOverhead
+	size := codec.messageSize() + max(len(msgs), 1)*queuedCallOverhead
 	for _, msg := range msgs {
 		size += msg.copiedSize()
 	}

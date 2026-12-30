@@ -75,6 +75,11 @@ func (msg *jsonrpcMessage) isResponse() bool {
 	return msg.hasValidID() && msg.Method == "" && msg.Params == nil && (msg.Result != nil || msg.Error != nil)
 }
 
+// runsNoCall reports whether the handler takes the message without running a call.
+func (msg *jsonrpcMessage) runsNoCall() bool {
+	return msg.isResponse() || msg.isNotification() && strings.HasSuffix(msg.Method, notificationMethodSuffix)
+}
+
 func (msg *jsonrpcMessage) hasValidID() bool {
 	return len(msg.ID) > 0 && msg.ID[0] != '{' && msg.ID[0] != '['
 }
@@ -84,8 +89,8 @@ func (msg *jsonrpcMessage) copiedSize() int {
 	size := len(msg.Version) + len(msg.Method)
 	if msg.Error != nil {
 		size += len(msg.Error.Message)
-		if data, ok := msg.Error.Data.(json.RawMessage); ok {
-			size += len(data)
+		if data, ok := msg.Error.Data.(encodedData); ok {
+			size += cap(data.RawMessage)
 		}
 	}
 	return size
@@ -201,6 +206,9 @@ type jsonError struct {
 	Data    any    `json:"data,omitempty"`
 }
 
+// encodedData is error data kept as it was received.
+type encodedData struct{ json.RawMessage }
+
 func (err *jsonError) Error() string {
 	if err.Message == "" {
 		return fmt.Sprintf("json-rpc error %d", err.Code)
@@ -213,12 +221,14 @@ func (err *jsonError) ErrorCode() int {
 }
 
 func (err *jsonError) ErrorData() any {
-	raw, ok := err.Data.(json.RawMessage)
+	encoded, ok := err.Data.(encodedData)
 	if !ok {
 		return err.Data
 	}
 	var data any
-	_ = json.Unmarshal(raw, &data) // checked when the error was decoded
+	if json.Unmarshal(encoded.RawMessage, &data) != nil { // valid JSON can hold a number out of range
+		return encoded.RawMessage
+	}
 	return data
 }
 
@@ -234,7 +244,7 @@ func (err *jsonError) UnmarshalJSON(input []byte) error {
 	}
 	*err = jsonError{Code: decoded.Code, Message: decoded.Message}
 	if len(decoded.Data) > 0 && !isJSONNull(decoded.Data) {
-		err.Data = decoded.Data
+		err.Data = encodedData{decoded.Data}
 	}
 	return nil
 }

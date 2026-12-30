@@ -19,11 +19,13 @@ package rpc
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -41,6 +43,8 @@ type workClient struct {
 	server  *Server
 	socket  net.Conn      // the client's side of the connection
 	served  chan struct{} // closed once the server has closed the connection
+
+	openGate func() // ends the Wait calls
 }
 
 // dialWork serves the work service over a real websocket.
@@ -56,6 +60,7 @@ func dialWork(t *testing.T, callLimit, queueLimit int64) *workClient {
 		server:  server,
 		served:  make(chan struct{}),
 	}
+	client.openGate = sync.OnceFunc(func() { close(client.service.gate) })
 	require.NoError(t, server.RegisterName("work", client.service))
 	handler := server.WebsocketHandler([]string{"*"}, nil, false, logger)
 	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -64,6 +69,7 @@ func dialWork(t *testing.T, callLimit, queueLimit int64) *workClient {
 	}))
 	t.Cleanup(httpServer.Close)
 	t.Cleanup(server.Stop)
+	t.Cleanup(client.openGate) // the server waits for its calls
 	client.dial(t, httpServer)
 	return client
 }
@@ -80,7 +86,6 @@ func (c *workClient) dial(t *testing.T, httpServer *httptest.Server) {
 	if resp != nil && resp.Body != nil {
 		defer resp.Body.Close()
 	}
-	conn.SetReadLimit(-1)
 	c.Conn = conn
 	t.Cleanup(func() { _ = conn.CloseNow() })
 }
@@ -90,6 +95,11 @@ func (c *workClient) send(t *testing.T, requests ...string) {
 	for _, request := range requests {
 		require.NoError(t, c.Write(t.Context(), websocket.MessageText, []byte(request)))
 	}
+}
+
+func (c *workClient) waitRunning(t *testing.T) {
+	t.Helper()
+	require.Eventually(t, func() bool { return c.service.running.Load() > 0 }, 5*time.Second, time.Millisecond)
 }
 
 func (c *workClient) waitClosed(t *testing.T) {
@@ -141,7 +151,7 @@ func TestAnsweredRequestsAreFreed(t *testing.T) {
 				require.Eventually(t, func() bool { return client.server.ingress.used.Load() >= answered*(size-smallBodyLimit) },
 					5*time.Second, time.Millisecond, "the requests do not wait behind the long call")
 			}
-			close(client.service.gate)
+			client.openGate()
 			for range answers {
 				_, _, err := client.Read(t.Context())
 				require.NoError(t, err)
@@ -238,7 +248,9 @@ func TestFullCallQueueTellsTheReason(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rejected := callQueueRejected.GetValueUint64()
 			client := dialWork(t, 1, 1)
-			client.send(t, request, request, request)
+			client.send(t, request)
+			client.waitRunning(t)
+			client.send(t, request, request)
 			_, _, err := client.Read(t.Context())
 			requireRefused(t, err)
 			require.Equal(t, rejected+1, callQueueRejected.GetValueUint64())
@@ -249,8 +261,12 @@ func TestFullCallQueueTellsTheReason(t *testing.T) {
 func TestFullCallQueueTellsTheReasonBehindHeldNotifications(t *testing.T) {
 	client := dialWork(t, 1, 1)
 	client.send(t, `{"jsonrpc":"2.0","id":1,"method":"work_subscribe","params":["events"]}`)
-	_, _, err := client.Read(t.Context())
-	require.NoError(t, err)
+	// The call starts once the subscription gives its slot back, which is after its activation.
+	client.send(t, workCall(2, "quick"))
+	for range 2 {
+		_, _, err := client.Read(t.Context())
+		require.NoError(t, err)
+	}
 	<-client.service.holdEvent
 	<-client.service.holdEvent
 	defer func() { <-client.service.holdEvent }()
@@ -277,7 +293,14 @@ func TestFullCallQueueClosesAtOnce(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			client := dialWork(t, 1, 1)
-			client.send(t, workCall(0, test.first), workCall(1, "block"))
+			client.send(t, workCall(0, test.first))
+			if test.first == "large" {
+				_, _, err := client.Reader(t.Context()) // the answer is being written
+				require.NoError(t, err)
+			} else {
+				client.waitRunning(t)
+			}
+			client.send(t, workCall(1, "block"))
 			third := workCall(2, "block")
 			frame := append([]byte{0x81, 0x80 | byte(len(third)), 0, 0, 0, 0}, third...) // a zero mask
 			_, err := client.socket.Write(append(frame, test.last...))
@@ -336,4 +359,74 @@ func TestEndWritesBoundsLaterDeadlines(t *testing.T) {
 			require.Equal(t, wsRefusalWriteTimeout, time.Since(start))
 		}
 	})
+}
+
+func TestQueuedRequestSlots(t *testing.T) {
+	t.Parallel()
+	const (
+		response = `{"jsonrpc":"2.0","id":1,"result":1}`
+		event    = `{"jsonrpc":"2.0","method":"engine_subscription","params":{}}`
+	)
+	call := workCall(1, "quick")
+	for name, test := range map[string]struct {
+		messages []string
+		slots    int64
+	}{
+		"calls":                          {messages: []string{call, call}, slots: 2},
+		"responses take no slot":         {messages: []string{response, response, call}, slots: 1},
+		"an event does not set an order": {messages: []string{event, call, call}, slots: 2},
+		"only responses":                 {messages: []string{response, response}, slots: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			client, conn := net.Pipe()
+			defer client.Close()
+			codec := NewCodec(conn)
+			defer codec.Close()
+			server := newTestServer(log.New())
+			server.batchConcurrency = 3
+			sendAll(client, "["+strings.Join(test.messages, ",")+"]")
+			msgs, batch, err := codec.ReadBatch(0)
+			require.NoError(t, err)
+			require.Equal(t, test.slots, server.newConnHandler(t.Context(), codec).queuedRequest(codec, msgs, batch, nil).calls)
+		})
+	}
+}
+
+func TestQueueLimitFollowsTheBodyLimit(t *testing.T) {
+	t.Parallel()
+	server := newTestServer(log.New())
+	require.EqualValues(t, maxQueuedBytes, server.queueLimit)
+	server.SetBodyLimit(4 * MaxRequestContentLength)
+	require.EqualValues(t, 4*maxQueuedBytes, server.queueLimit)
+}
+
+func TestCopiedSizeCountsTheAllocation(t *testing.T) {
+	t.Parallel()
+	msg := &jsonrpcMessage{Error: &jsonError{Data: encodedData{make([]byte, 1, 100)}}}
+	require.Equal(t, 100, msg.copiedSize())
+}
+
+func TestJSONErrorData(t *testing.T) {
+	t.Parallel()
+	decode := func(data string) *jsonError {
+		var err jsonError
+		require.NoError(t, json.Unmarshal([]byte(`{"code":1,"message":"","data":`+data+`}`), &err))
+		return &err
+	}
+	raw := json.RawMessage("12345678901234567890")
+	for name, test := range map[string]struct {
+		err  *jsonError
+		want any
+	}{
+		"received":              {err: decode(`["a"]`), want: []any{"a"}},
+		"received null":         {err: decode("null")},
+		"received out of range": {err: decode("1e999"), want: json.RawMessage("1e999")},
+		"raw from the caller":   {err: &jsonError{Data: raw}, want: raw},
+	} {
+		require.Equal(t, test.want, test.err.ErrorData(), name)
+	}
+	encoded, err := json.Marshal(decode(`{"a":1e999}`))
+	require.NoError(t, err)
+	require.Equal(t, `{"code":1,"message":"","data":{"a":1e999}}`, string(encoded))
 }

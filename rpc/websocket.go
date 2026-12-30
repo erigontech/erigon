@@ -561,7 +561,7 @@ func (wc *websocketCodec) Close() {
 	wc.pingTimer.Stop()
 }
 
-// refuse closes the connection and tells the client why.
+// refuse closes the connection. A codec with the hijacked socket also tells the client why.
 func (wc *websocketCodec) refuse(reason string) {
 	wc.adapter.mu.Lock()
 	wc.adapter.refusal = reason

@@ -95,9 +95,10 @@ func (s *Server) SetBatchLimit(limit int) {
 	s.batchLimit = limit
 }
 
-// SetBodyLimit sets the largest HTTP request body this server reads.
+// SetBodyLimit sets the largest HTTP request body or WebSocket message this server reads.
 func (s *Server) SetBodyLimit(limit int64) {
 	s.bodyLimit = limit
+	s.queueLimit = queuedMessages * limit
 }
 
 // SetTrustContentLength lets a declared HTTP body size allocate the whole read buffer before
