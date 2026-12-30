@@ -45,7 +45,7 @@ import (
 
 func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	dirs, db, files := buildCacheCheckDB(t, false)
+	dirs, db, files := buildCacheCheckDB(t, false, 80)
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer
@@ -54,20 +54,22 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "integrity.cache")
 	cache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
 	require.NoError(t, err)
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 0.5}, db, cache, true, logger))
-	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, cache, true, logger))
-	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+	for _, ratio := range []float64{0, 0.5, 1} {
+		logBuffer.Reset()
+		sc := integrity.SamplerCfg{SampleRatio: ratio}
+		require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+		require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+	}
 	require.NoError(t, cache.Save())
 
 	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, cache, true, logger))
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, true, logger))
 	require.Contains(t, logBuffer.String(), "skipping (cache hit)")
 
 	coldCache, err := integrity.LoadIntegrityCache(cachePath)
 	require.NoError(t, err)
 	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, coldCache, true, logger))
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, coldCache, true, logger))
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 
 	saved, err := os.ReadFile(cachePath)
@@ -81,9 +83,31 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 }
 
+func TestCheckKvisCachesSuccessfulFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	require.NoError(t, os.Rename(files[1], files[1]+".original"))
+	index, err := os.ReadFile(files[len(files)-1])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(files[1], index, 0o600))
+	buildTorrents(t, dirs.Snap, files)
+	logger := log.New()
+	var logBuffer bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logBuffer, log.LogfmtFormat())))
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+	require.NoError(t, err)
+	for range 2 {
+		logBuffer.Reset()
+		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, false, logger)
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+	}
+	require.Equal(t, len(files)/2-1, strings.Count(logBuffer.String(), "skipping (cache hit)"))
+}
+
 func TestCheckCommitmentKvDerefUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	dirs, db, files := buildCacheCheckDB(t, true)
+	dirs, db, files := buildCacheCheckDB(t, true, 80)
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer
@@ -106,10 +130,9 @@ func TestCheckCommitmentKvDerefUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 }
 
-func buildCacheCheckDB(t *testing.T, referencesInCommitmentBranches bool) (datadir.Dirs, kv.TemporalRoDB, []string) {
+func buildCacheCheckDB(t *testing.T, referencesInCommitmentBranches bool, txs uint64) (datadir.Dirs, kv.TemporalRoDB, []string) {
 	t.Helper()
 	const stepSize = uint64(10)
-	const txs = 80
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(stepSize))
 	agg := db.(state.HasAgg).Agg().(*state.Aggregator)

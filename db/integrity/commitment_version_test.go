@@ -17,6 +17,7 @@
 package integrity
 
 import (
+	"context"
 	"encoding/binary"
 	"path/filepath"
 	"testing"
@@ -53,10 +54,45 @@ func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	require.NoError(t, idx.AddKey([]byte("b"), 2))
 	require.NoError(t, idx.Build(t.Context()))
 
-	for _, ratio := range []float64{1, 0} {
-		_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: ratio}, true, logger)
-		require.ErrorIs(t, err, ErrIntegrity, "ratio %v", ratio)
-		require.ErrorContains(t, err, "offset mismatch")
+	sc := SamplerCfg{SampleRatio: 1}
+	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.ErrorContains(t, err, "offset mismatch")
+
+	sc.SampleRatio = 0
+	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
+	require.NoError(t, err)
+}
+
+func TestCheckKviCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err := CheckKvi(ctx, "", "", statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, true, log.New())
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestCheckKviEmptyIndex(t *testing.T) {
+	path := writeCommitmentRecords(t, []byte("a"), []byte("one"))
+	logger := log.New()
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		BucketSize: 10, LeafSize: 8, Salt: &salt,
+		TmpDir: t.TempDir(), IndexFile: path + "i",
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.NoError(t, idx.Build(t.Context()))
+
+	orphan := writeCommitmentRecords(t, []byte("a"))
+	for _, failFast := range []bool{true, false} {
+		_, err = CheckKvi(t.Context(), path+"i", orphan, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
+		require.ErrorIs(t, err, ErrIntegrity)
+		require.ErrorContains(t, err, "odd word count")
+		_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
+		require.ErrorContains(t, err, "kv key count 1 != kvi key count 0")
+		if !failFast {
+			require.ErrorIs(t, err, ErrIntegrity)
+		}
 	}
 }
 

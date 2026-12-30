@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -52,7 +51,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	start := time.Now()
 	aggTx := state.AggTx(tx)
 	files := aggTx.Files(domain)
-	if sc.SampleRatio != 0 && sc.SampleRatio != 1 {
+	if sc.SampleRatio != 1 {
 		cache = nil
 	}
 	cacheCheck := string(checkType) + ".offsets"
@@ -64,13 +63,14 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	} else {
 		eg = &errgroup.Group{}
 	}
-	if dbg.EnvBool("CHECK_KVIS_SEQUENTIAL", false) {
+	if dbg.EnvBool("CHECK_KVIS_SEQUENTIAL", true) {
 		eg.SetLimit(1)
 	}
 
 	type workItem struct {
 		kvPath  string
 		kviPath string
+		passed  bool
 		fps     []fileFingerprint // nil when cache is disabled
 	}
 	var works []workItem
@@ -104,22 +104,17 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 				continue
 			}
 		}
-		works = append(works, workItem{kvPath, kviPath, fps})
+		works = append(works, workItem{kvPath: kvPath, kviPath: kviPath, fps: fps})
 	}
 
-	var successMu sync.Mutex
-	var successFps [][]fileFingerprint
 	var keyCount atomic.Uint64
-	for _, w := range works {
+	for i := range works {
+		w := &works[i]
 		eg.Go(func() error {
 			keys, err := CheckKvi(ctx, w.kviPath, w.kvPath, kvCompression, sc, failFast, logger)
 			if err == nil {
 				keyCount.Add(keys)
-				if w.fps != nil {
-					successMu.Lock()
-					successFps = append(successFps, w.fps)
-					successMu.Unlock()
-				}
+				w.passed = true
 				return nil
 			}
 			logger.Warn(err.Error())
@@ -127,11 +122,13 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		})
 	}
 	err := eg.Wait()
+	for _, w := range works {
+		if w.passed && w.fps != nil {
+			cache.add(cacheCheck, w.fps)
+		}
+	}
 	if err != nil {
 		return err
-	}
-	for _, fps := range successFps {
-		cache.add(cacheCheck, fps)
 	}
 	logger.Info("[integrity] "+string(checkType), "dur", time.Since(start), "files", len(files), "keys", keyCount.Load())
 	return nil
@@ -143,6 +140,9 @@ type kviWorkItem struct {
 }
 
 func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	kviFileName := filepath.Base(kviPath)
 	kvFileName := filepath.Base(kvPath)
 	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
@@ -159,6 +159,9 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 	defer kvDecompressor.Close()
 	kvReader := seg.NewReader(kvDecompressor.MakeGetter(), kvCompression)
 
+	if kvReader.Count()%2 != 0 {
+		return 0, fmt.Errorf("%w: odd word count %d in %s", ErrIntegrity, kvReader.Count(), kvFileName)
+	}
 	var firstErr error
 	if kvKeyCount := uint64(kvReader.Count()) / 2; kvKeyCount != kvi.KeyCount() {
 		err = fmt.Errorf("kv key count %d != kvi key count %d in %s", kvKeyCount, kvi.KeyCount(), kviFileName)
@@ -167,6 +170,9 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		}
 		logger.Warn(err.Error())
 		firstErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
+		if kvi.Empty() {
+			return 0, firstErr
+		}
 	}
 
 	trace := logger.Enabled(ctx, log.LvlTrace)
@@ -228,7 +234,7 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 					return err
 				}
 			}
-			if sc.SampleRatio != 0 && sampler.CanSkip() {
+			if sampler.CanSkip() {
 				kvReader.Skip()                // skip key (no decompression of bytes)
 				keyOffset, _ = kvReader.Skip() // skip value, advance to next key
 				keyCount++
