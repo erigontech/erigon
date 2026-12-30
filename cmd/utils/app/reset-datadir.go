@@ -46,13 +46,13 @@ var (
 	}
 	resetCaplinFlag = cli.BoolFlag{
 		Name:     "caplin",
-		Usage:    "Also remove caplin/indexing, caplin/latest and caplin/history. Keep caplin/genesis-state. Blob sidecars and data columns stay unless you add --caplin-blobs.",
+		Usage:    "Reset the Caplin index and remove caplin/latest and caplin/history. Keep caplin/genesis-state, retention, blob sidecars and data columns.",
 		Value:    false,
 		Category: "Reset",
 	}
 	resetCaplinBlobsFlag = cli.BoolFlag{
 		Name:     "caplin-blobs",
-		Usage:    "Also remove caplin/blobs and caplin/column. Implies --caplin. Peers need not serve data older than the network's serving window.",
+		Usage:    "Also clear Caplin retention and remove caplin/blobs and caplin/column. Implies --caplin. Peers need not serve data older than the network's serving window.",
 		Value:    false,
 		Category: "Reset",
 	}
@@ -168,15 +168,12 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		Dirs:                  &dirs,
 		RemoveUnknown:         !keepLocal,
 		AllowMixedStateBuilds: allowMixedState,
+		DryRun:                dryRun,
 		RemoveCaplin:          removeCaplin,
 		RemoveCaplinBlobs:     removeCaplinBlobs,
 		Logger:                logger,
 		PreverifiedSnapshots:  cfg.Preverified.Items,
 		RemoveFunc: func(osName reset.OsFilePath) error {
-			if dryRun {
-				println(osName)
-				return nil
-			}
 			logger.Debug("Removing datadir file", "name", osName)
 			//return datadirOsRoot.Remove(string(osName))
 			return dir.RemoveFile(string(osName))

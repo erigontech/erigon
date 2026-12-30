@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"os"
 	"path"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"time"
@@ -201,8 +200,8 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 			}
 			reset += " --chain=" + chain
 		}
-		return nil, fmt.Errorf("%s. To reset: stop the node, run %s (it also removes chaindata), delete %s, then start with the new flags",
-			refusal, reset, dir.ShellArg(filepath.Dir(indexPath)))
+		return nil, fmt.Errorf("%s. To reset, stop the node, run %s --caplin-blobs (this removes chaindata, blob sidecars and data columns), then start with the new flags",
+			refusal, reset)
 	}
 	source := "requested"
 	noRequest := config.Retention == (clparams.CaplinRetention{})

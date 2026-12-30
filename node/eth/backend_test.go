@@ -269,8 +269,9 @@ func TestNewCaplinRetention(t *testing.T) {
 				if tc.chain != "" {
 					command += " --chain=" + tc.chain
 				}
-				require.ErrorContains(t, err, command+" (it also removes chaindata)")
-				require.ErrorContains(t, err, "delete "+dir.ShellArg(filepath.Join(dirs.DataDir, "caplin")))
+				require.ErrorContains(t, err, command+" --caplin-blobs")
+				require.ErrorContains(t, err, "removes chaindata")
+				require.NotContains(t, err.Error(), "delete ")
 				require.ErrorContains(t, err, "start with the new flags")
 			default:
 				require.ErrorContains(t, err, "clean tmp dir")

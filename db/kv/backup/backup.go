@@ -170,8 +170,7 @@ func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, pageSize 
 	if err != nil {
 		return err
 	}
-	closeBeforeRename(src)
-	err = moveOver(filepath.Join(tmpDir, dataFileName), dataFile, before)
+	err = ReplaceDataFile(src, filepath.Join(tmpDir, dataFileName), dataFile, before)
 	src.Close()
 	if err != nil {
 		return err
@@ -196,8 +195,8 @@ func CompactInPlace(ctx context.Context, dbDir string, label kv.Label, pageSize 
 	return nil
 }
 
-// moveOver gives the copy the mode and owner of the original, then renames it over the original.
-func moveOver(copied, original string, before os.FileInfo) error {
+func ReplaceDataFile(src kv.RoDB, copied, original string, before os.FileInfo) error {
+	closeBeforeRename(src)
 	if err := os.Chmod(copied, before.Mode().Perm()); err != nil {
 		return err
 	}
