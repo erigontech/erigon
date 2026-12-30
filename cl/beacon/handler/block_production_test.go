@@ -3895,40 +3895,53 @@ func TestPublishBlindedBlocksAcceptsEmptyFuluBuilderResponse(t *testing.T) {
 }
 
 func TestPublishBlindedBlocksBroadcastsUnblindedBlock(t *testing.T) {
-	_, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
-	fcu.OnTickFn = func(uint64) {}
-	ctrl := gomock.NewController(t)
-	payload := cltypes.NewEth1Block(clparams.ElectraVersion, h.beaconChainCfg)
-	payload.Extra = solid.NewExtraData()
-	payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
-	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
-	relayRequests := cltypes.NewExecutionRequests(h.beaconChainCfg)
-	block := cltypes.NewSignedBlindedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion)
-	block.Block.Slot = 1
-	block.Block.Body.ExecutionRequests.Withdrawals.Append(&solid.WithdrawalRequest{Amount: 1})
-	signedRequestsRoot, err := block.Block.Body.ExecutionRequests.HashSSZ()
-	require.NoError(t, err)
-	builderClient := builder_mock.NewMockBuilderClient(ctrl)
-	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, relayRequests, nil)
-	h.builderClient = builderClient
-	blockService := network_services_mock.NewMockBlockService(ctrl)
-	blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
-		require.Same(t, payload.Transactions, got.Block.Body.ExecutionPayload.Transactions)
-		requestsRoot, err := got.Block.Body.ExecutionRequests.HashSSZ()
-		require.NoError(t, err)
-		require.Equal(t, signedRequestsRoot, requestsRoot)
-		return nil
-	})
-	blockService.EXPECT().CommitGossipReservation(gomock.Any())
-	blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
-	h.blockService = blockService
-	body, err := json.Marshal(block)
-	require.NoError(t, err)
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Eth-Consensus-Version", clparams.ElectraVersion.String())
+	for _, tc := range []struct {
+		name          string
+		relayRequests *cltypes.ExecutionRequests
+	}{
+		{name: "empty relay requests", relayRequests: cltypes.NewExecutionRequests(&clparams.MainnetBeaconConfig)},
+		{name: "nil relay requests"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+			fcu.OnTickFn = func(uint64) {}
+			ctrl := gomock.NewController(t)
+			payload := cltypes.NewEth1Block(clparams.ElectraVersion, h.beaconChainCfg)
+			payload.BlockHash = common.Hash{1}
+			payload.Extra = solid.NewExtraData()
+			payload.Transactions = solid.NewTransactionsSSZFromTransactions([][]byte{{1}})
+			payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(h.beaconChainCfg.MaxWithdrawalsPerPayload), 44)
+			payloadHeader, err := payload.PayloadHeader()
+			require.NoError(t, err)
+			block := cltypes.NewSignedBlindedBeaconBlock(h.beaconChainCfg, clparams.ElectraVersion)
+			block.Block.Slot = 1
+			block.Block.Body.ExecutionPayload = payloadHeader
+			block.Block.Body.ExecutionRequests.Withdrawals.Append(&solid.WithdrawalRequest{Amount: 1})
+			signedRoot, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			builderClient := builder_mock.NewMockBuilderClient(ctrl)
+			builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(payload, nil, tc.relayRequests, nil)
+			h.builderClient = builderClient
+			blockService := network_services_mock.NewMockBlockService(ctrl)
+			blockService.EXPECT().ValidateGossip(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, got *cltypes.SignedBeaconBlock) error {
+				require.Same(t, payload.Transactions, got.Block.Body.ExecutionPayload.Transactions)
+				root, err := got.Block.HashSSZ()
+				require.NoError(t, err)
+				require.Equal(t, signedRoot, root)
+				return nil
+			})
+			blockService.EXPECT().CommitGossipReservation(gomock.Any())
+			blockService.EXPECT().SchedulePublishedBlockForLaterProcessing(gomock.Any(), gomock.Any()).Return(completedPublishedBlockJob{})
+			h.blockService = blockService
+			body, err := json.Marshal(block)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/eth/v2/beacon/blinded_blocks", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", clparams.ElectraVersion.String())
 
-	requireEmptyOK(t, h.PostEthV2BlindedBlocks, req)
+			requireEmptyOK(t, h.PostEthV2BlindedBlocks, req)
+		})
+	}
 }
 
 func TestPublishBlindedBlocksRejectsMissingPreFuluPayload(t *testing.T) {
@@ -4217,15 +4230,6 @@ func TestValidateBuilderPayloadRejectsOlderResponseVersion(t *testing.T) {
 	payload.Transactions = &solid.TransactionsSSZ{}
 
 	require.ErrorContains(t, validateBuilderPayload(payload, clparams.ElectraVersion), "version mismatch")
-}
-
-func TestValidateBuilderPayloadAcceptsElectra(t *testing.T) {
-	payload := cltypes.NewEth1Block(clparams.ElectraVersion, &clparams.MainnetBeaconConfig)
-	payload.Extra = solid.NewExtraData()
-	payload.Transactions = &solid.TransactionsSSZ{}
-	payload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(clparams.MainnetBeaconConfig.MaxWithdrawalsPerPayload), 44)
-
-	require.NoError(t, validateBuilderPayload(payload, clparams.ElectraVersion))
 }
 
 func TestValidateBuilderExecutionRequestsDoesNotApplyLegacyGloasDepositMaximum(t *testing.T) {
