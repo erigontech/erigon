@@ -872,6 +872,9 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
+	if sd.sdCtx == nil {
+		return
+	}
 	if sd.wipedStorage != nil {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
