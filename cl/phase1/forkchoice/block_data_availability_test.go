@@ -84,16 +84,24 @@ func TestPreGloasBlockDataAvailabilityRequiresFuluCustodyColumns(t *testing.T) {
 // one blob for slot 2.
 func newFuluStoreWithBlock(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
 	t.Helper()
+	return newStoreWithBlobBlock(t, clparams.FuluVersion)
+}
+
+func newStoreWithBlobBlock(t *testing.T, version clparams.StateVersion) (*ForkChoiceStore, *cltypes.SignedBeaconBlock) {
+	t.Helper()
 	cfg := clparams.MainnetBeaconConfig
 	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0, 0, 0, 0, 0
+	if version == clparams.ElectraVersion {
+		cfg.FuluForkEpoch = 1
+	}
 	cfg.InitializeForkSchedule()
 
 	anchor := state2.New(&cfg)
-	anchor.SetVersion(clparams.FuluVersion)
+	anchor.SetVersion(version)
 	require.NoError(t, anchor.SetSlot(1))
 	anchorRoot, err := anchor.BlockRoot()
 	require.NoError(t, err)
-	parent := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+	parent := cltypes.NewSignedBeaconBlock(&cfg, version)
 	parent.Block.Slot = 1
 	graph := &getFinalizedExecutionHashForkGraph{
 		blocks:     map[common.Hash]*cltypes.SignedBeaconBlock{anchorRoot: parent},
@@ -106,7 +114,7 @@ func newFuluStoreWithBlock(t *testing.T) (*ForkChoiceStore, *cltypes.SignedBeaco
 		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil)
 	require.NoError(t, err)
 
-	block := cltypes.NewSignedBeaconBlock(&cfg, clparams.FuluVersion)
+	block := cltypes.NewSignedBeaconBlock(&cfg, version)
 	block.Block.Slot = 2
 	block.Block.ParentRoot = anchorRoot
 	block.Block.Body.BlobKzgCommitments.Append(new(cltypes.KZGCommitment))
