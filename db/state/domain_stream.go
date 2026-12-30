@@ -50,7 +50,6 @@ type CursorItem struct {
 	dbCursor kv.Cursor // over dbStep of the domain values table
 	dbStep   kv.Step
 
-	iter       btree2.MapIter[string, []dataWithTxNum]
 	kvReader   *seg.Reader
 	hist       *seg.PagedReader
 	btCursor   *btindex.Cursor
@@ -124,21 +123,21 @@ func (hi *DomainLatestIterFile) Close() {
 		return
 	}
 	for hi.h.Len() > 0 {
-		hi.closeCursorItem(heap.Pop(hi.h).(*CursorItem))
+		heap.Pop(hi.h).(*CursorItem).close()
 	}
 }
 
-func (hi *DomainLatestIterFile) closeCursorItem(item *CursorItem) {
-	if item == nil {
+func (ci *CursorItem) close() {
+	if ci == nil {
 		return
 	}
-	if item.btCursor != nil {
-		item.btCursor.Close()
-		item.btCursor = nil
+	if ci.btCursor != nil {
+		ci.btCursor.Close()
+		ci.btCursor = nil
 	}
-	if item.dbCursor != nil {
-		item.dbCursor.Close()
-		item.dbCursor = nil
+	if ci.dbCursor != nil {
+		ci.dbCursor.Close()
+		ci.dbCursor = nil
 	}
 }
 
@@ -207,19 +206,11 @@ func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx
 	return nil
 }
 
-// setDBRow returns false when the row is outside of the cursor's step or of the key range.
-func (ci *CursorItem) setDBRow(k, v []byte, inRange func(k []byte) bool) bool {
-	if k == nil || valsKeyStep(k) != ci.dbStep || !inRange(k[8:]) {
-		return false
-	}
-	ci.key, ci.val = bytes.Clone(k[8:]), bytes.Clone(v)
-	return true
-}
-
 // advanceDB returns the cursor to the heap, or closes it after the last row.
 func (ci *CursorItem) advanceDB(h *CursorHeap, inRange func(k []byte) bool) error {
 	k, v, err := ci.dbCursor.Next()
-	if err == nil && ci.setDBRow(k, v, inRange) {
+	if err == nil && k != nil && valsKeyStep(k) == ci.dbStep && inRange(k[8:]) {
+		ci.key, ci.val = bytes.Clone(k[8:]), bytes.Clone(v)
 		heap.Push(h, ci)
 		return nil
 	}
@@ -324,10 +315,10 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 						if ci1.key != nil && (hi.to == nil || bytes.Compare(ci1.key, hi.to) < 0) {
 							heap.Push(hi.h, ci1)
 						} else {
-							hi.closeCursorItem(ci1)
+							ci1.close()
 						}
 					} else {
-						hi.closeCursorItem(ci1)
+						ci1.close()
 					}
 				} else { // Direct .kv file iteration
 					if ci1.kvReader.HasNext() {
@@ -394,28 +385,26 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 	// Implementation:
 	//     File endTxNum  = last txNum of file step
 	//     DB endTxNum    = first txNum of step in db
-	//     RAM endTxNum   = current txnum
-	//  Example: stepSize=8, file=0-2.kv, db has key of step 2, current tx num is 17
+	//     RAM endTxNum   = MaxUint64: RAM is newer than any file or DB row
+	//  Example: stepSize=8, file=0-2.kv, db has key of step 2
 	//     File endTxNum  = 15, because `0-2.kv` has steps 0 and 1, last txNum of step 1 is 15
 	//     DB endTxNum    = 16, because db has step 2, and first txNum of step 2 is 16.
-	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 
 	var cp CursorHeap
 	defer func() {
 		for _, ci := range cp {
-			if ci.btCursor != nil {
-				ci.btCursor.Close()
-			}
-			if ci.dbCursor != nil {
-				ci.dbCursor.Close()
-			}
+			ci.close()
 		}
 	}()
 	hasPrefix := func(k []byte) bool { return bytes.HasPrefix(k, prefix) }
 
+	setRAMRow := func(ci *CursorItem) {
+		vals := ramIter.Value()
+		ci.key, ci.val = common.ToBytesZeroCopy(ramIter.Key()), vals[len(vals)-1].data
+	}
 	if ramIter.Seek(string(prefix)) && strings.HasPrefix(ramIter.Key(), string(prefix)) {
-		ci := &CursorItem{t: RAM_CURSOR, iter: ramIter, endTxNum: math.MaxUint64, reverse: true}
-		ci.setRAMRow()
+		ci := &CursorItem{t: RAM_CURSOR, endTxNum: math.MaxUint64, reverse: true}
+		setRAMRow(ci)
 		heap.Push(&cp, ci)
 	}
 
@@ -428,10 +417,7 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 		if err != nil {
 			return err
 		}
-		if cursor == nil {
-			continue
-		}
-		if !hasPrefix(cursor.Key()) {
+		if cursor == nil || !hasPrefix(cursor.Key()) {
 			cursor.Close()
 			continue
 		}
@@ -447,8 +433,8 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 			ci := heap.Pop(&cp).(*CursorItem)
 			switch ci.t {
 			case RAM_CURSOR:
-				if ci.iter.Next() && strings.HasPrefix(ci.iter.Key(), string(prefix)) {
-					ci.setRAMRow()
+				if ramIter.Next() && strings.HasPrefix(ramIter.Key(), string(prefix)) {
+					setRAMRow(ci)
 					heap.Push(&cp, ci)
 				}
 			case FILE_CURSOR:
@@ -469,11 +455,6 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 		}
 	}
 	return nil
-}
-
-func (ci *CursorItem) setRAMRow() {
-	vals := ci.iter.Value()
-	ci.key, ci.val = common.ToBytesZeroCopy(ci.iter.Key()), vals[len(vals)-1].data
 }
 
 type SegStreamReader struct {

@@ -48,14 +48,14 @@ func BenchmarkDomainIteratePrefix(b *testing.B) {
 		}
 		return k
 	}
-	medium := make([][]byte, mediumPerStep)
-	for i := range medium {
-		medium[i] = newBytes(length.Addr)
+	newAddrs := func(n int) [][]byte {
+		addrs := make([][]byte, n)
+		for i := range addrs {
+			addrs[i] = newBytes(length.Addr)
+		}
+		return addrs
 	}
-	absent := make([][]byte, 10_000)
-	for i := range absent {
-		absent[i] = newBytes(length.Addr)
-	}
+	medium, absent := newAddrs(mediumPerStep), newAddrs(10_000)
 
 	tx, err := db.BeginRw(b.Context())
 	require.NoError(b, err)
@@ -83,14 +83,13 @@ func BenchmarkDomainIteratePrefix(b *testing.B) {
 	defer dt.Close()
 	require.Len(b, dt.files, fileSteps)
 	for _, tc := range []struct {
-		name     string
 		prefixes [][]byte
 		slots    int
 	}{
-		{"absent", absent, 0},
-		{fmt.Sprintf("slots=%d", 100*(fileSteps+dbSteps)), medium, 100 * (fileSteps + dbSteps)},
+		{absent, 0},
+		{medium, 100 * (fileSteps + dbSteps)},
 	} {
-		b.Run(tc.name, func(b *testing.B) {
+		b.Run(fmt.Sprintf("slots=%d", tc.slots), func(b *testing.B) {
 			b.ReportAllocs()
 			for i := range b.N {
 				var ramIter btree2.MapIter[string, []dataWithTxNum]

@@ -1,6 +1,7 @@
 package btindex
 
 import (
+	"bytes"
 	"encoding/binary"
 	"strings"
 	"testing"
@@ -121,4 +122,39 @@ func TestResetNoReadBoundsTargetDi(t *testing.T) {
 	require.ErrorIs(t, c.resetNoRead(99, nil), ErrBtIndexLookupBounds)
 	require.Zero(t, c.d)
 	require.Nil(t, c.getter)
+}
+
+func TestCursorKeepsReturnedSlicesWhileFileIsOpen(t *testing.T) {
+	for _, compress := range []seg.FileCompression{0, seg.CompressKeys | seg.CompressVals} {
+		kvPath := generateKV(t, t.TempDir(), 20, 10, 20000, log.New(), compress)
+		indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
+		buildBtreeIndex(t, kvPath, indexPath, compress, 1, log.New(), true)
+		kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvPath, compress)
+		require.NoError(t, err)
+		keys, err := pivotKeysFromKV(kvPath)
+		require.NoError(t, err)
+
+		g := seg.NewReader(kv.MakeGetter(), compress)
+		var raw, copies [][]byte
+		for round := range 2 { // the second round reuses pooled cursors
+			for _, k := range keys {
+				c, err := bt.Seek(g, k)
+				require.NoError(t, err)
+				for i := 0; c != nil && i < 3; i++ {
+					if round == 0 {
+						raw = append(raw, c.Key(), c.Value())
+						copies = append(copies, bytes.Clone(c.Key()), bytes.Clone(c.Value()))
+					}
+					if !c.Next() {
+						break
+					}
+				}
+				c.Close()
+			}
+		}
+		require.NotEmpty(t, raw)
+		require.Equal(t, copies, raw, "compress %d", compress)
+		bt.Close()
+		kv.Close()
+	}
 }

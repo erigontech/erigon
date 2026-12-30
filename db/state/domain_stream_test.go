@@ -6,7 +6,6 @@ import (
 	"context"
 	"math/rand/v2"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -391,25 +390,46 @@ func TestDomain_IteratePrefix_MatchesModel(t *testing.T) {
 	dt = d.beginForTests()
 	defer dt.Close()
 	require.Len(t, dt.files, 3)
+	want := map[string]map[string]string{}
+	for k, v := range model {
+		if want[k[:2]] == nil {
+			want[k[:2]] = map[string]string{}
+		}
+		want[k[:2]][k] = v
+	}
+	type row struct{ prefix, k, v []byte }
+	var rows []row
 	for addr := range byte(33) { // 0, 31 and 32 are outside of the written range
 		prefix := []byte{addr, 0}
-		want := map[string]string{}
-		for k, v := range model {
-			if strings.HasPrefix(k, string(prefix)) {
-				want[k] = v
-			}
-		}
-		var keys, vals [][]byte
+		tx := &cursorCountingTx{Tx: tx}
+		var keys [][]byte
 		require.NoError(t, dt.debugIteratePrefixLatest(prefix, ram.Iter(), func(k, v []byte) (bool, error) {
-			keys, vals = append(keys, k), append(vals, v)
+			keys = append(keys, k)
+			rows = append(rows, row{prefix, k, v})
 			return true, nil
 		}, tx))
 		require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
-		got := map[string]string{}
-		for i := range keys { // read after the walk: advancing must not overwrite earlier rows
-			got[string(keys[i])] = string(vals[i])
+		if len(want[string(prefix)]) == 0 {
+			require.Equal(t, 1, tx.cursors, "prefix %x: a step without rows must not open a cursor", prefix)
 		}
-		require.Len(t, keys, len(got))
-		require.Equal(t, want, got, "prefix %x", prefix)
 	}
+	got := map[string]map[string]string{}
+	for _, r := range rows { // read after all walks: later seeks must not overwrite earlier rows
+		if got[string(r.prefix)] == nil {
+			got[string(r.prefix)] = map[string]string{}
+		}
+		require.NotContains(t, got[string(r.prefix)], string(r.k))
+		got[string(r.prefix)][string(r.k)] = string(r.v)
+	}
+	require.Equal(t, want, got)
+}
+
+type cursorCountingTx struct {
+	kv.Tx
+	cursors int
+}
+
+func (tx *cursorCountingTx) Cursor(table string) (kv.Cursor, error) {
+	tx.cursors++
+	return tx.Tx.Cursor(table)
 }
