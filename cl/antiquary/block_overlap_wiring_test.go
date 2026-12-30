@@ -534,6 +534,41 @@ func runStartupPrune(t *testing.T, a *Antiquary, cursor uint64) {
 	})
 }
 
+func TestIndexBeaconSnapshotsStopsAtAMissingWord(t *testing.T) {
+	const last = snaptype.CaplinMergeLimit - 1
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, last+1)
+	writeCaplinSegment(t, a.dirs, snaptype.BeaconBlocks, 0, a.logger)
+	// Write the segment again with one word less, and keep the index.
+	c, err := seg.NewCompressor(t.Context(), "test", f.Path, a.dirs.Tmp, seg.DefaultCfg, log.LvlDebug, a.logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	for range last {
+		require.NoError(t, c.AddWord(nil))
+	}
+	require.NoError(t, c.Compress())
+	require.NoError(t, a.sn.OpenFolder())
+	seedPruneBlocks(t, a, last-1, last)
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteLastBeaconSnapshot(tx, last-1)
+	}))
+
+	_, err = rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, a.sn.ReadHeader, antiquaryIndexBatchSlots, nil, a.logger)
+	require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999")
+	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+		require.NoError(t, err)
+		require.EqualValues(t, last-1, progress)
+		for _, slot := range []uint64{last - 1, last} {
+			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+			require.NoError(t, err)
+			require.Equal(t, pruneBlockRoot(slot), root, "slot %d", slot)
+		}
+		return nil
+	}))
+}
+
 func TestLoopPrunesOnlyFromFirstVisibleBeaconSegment(t *testing.T) {
 	const L = snaptype.CaplinMergeLimit
 	for _, span := range [][2]uint64{{L, 2 * L}, {3 * L, 5 * L}} {

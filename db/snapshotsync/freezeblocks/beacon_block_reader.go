@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
-	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/execution/types"
 )
 
@@ -158,23 +157,10 @@ func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64
 			return nil, false, err
 		}
 	} else {
-		idxSlot := seg.Src().Index()
-
-		if idxSlot == nil {
-			return nil, false, nil
-		}
-		blockOffset, err := snapshotsync.SlotOffset(idxSlot, slot)
+		buf, err = seg.Get(slot)
 		if err != nil {
 			return nil, false, err
 		}
-
-		gg := seg.Src().MakeGetter()
-		gg.Reset(blockOffset)
-		if !gg.HasNext() {
-			return nil, false, nil
-		}
-
-		buf, _ = gg.Next(buf[:0])
 	}
 	if len(buf) == 0 {
 		return nil, frozen, nil
@@ -222,23 +208,10 @@ func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, ro
 			return nil, nil
 		}
 
-		idxSlot := seg.Src().Index()
-
-		if idxSlot == nil {
-			return nil, nil
-		}
-		blockOffset, err := snapshotsync.SlotOffset(idxSlot, *slot)
+		buf, err = seg.Get(*slot)
 		if err != nil {
 			return nil, err
 		}
-
-		gg := seg.Src().MakeGetter()
-		gg.Reset(blockOffset)
-		if !gg.HasNext() {
-			return nil, nil
-		}
-
-		buf, _ = gg.Next(buf[:0])
 	}
 
 	if len(buf) == 0 {

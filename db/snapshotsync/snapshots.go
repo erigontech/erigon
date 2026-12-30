@@ -186,17 +186,20 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	if idxSlot == nil {
 		return nil, nil
 	}
-	blockOffset, err := SlotOffset(idxSlot, globalId)
+	blockOffset, err := slotOffset(idxSlot, globalId)
 	if err != nil {
 		return nil, err
 	}
 
 	gg := s.src.MakeGetter()
 	gg.Reset(blockOffset)
-	if !gg.HasNext() {
-		return nil, nil
+	var buf []byte
+	if gg.HasNext() {
+		buf, _ = gg.Next(nil)
 	}
-	buf, _ := gg.Next(nil)
+	if buf == nil {
+		return nil, fmt.Errorf("%s: cannot read ID %d at offset %d", gg.FileName(), globalId, blockOffset)
+	}
 	if len(buf) == 0 {
 		return nil, nil
 	}
@@ -204,7 +207,7 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	return buf, nil
 }
 
-func SlotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
+func slotOffset(idx *recsplit.Index, slot uint64) (uint64, error) {
 	if slot < idx.BaseDataID() {
 		return 0, fmt.Errorf("slot %d is before the base data id %d", slot, idx.BaseDataID())
 	}
