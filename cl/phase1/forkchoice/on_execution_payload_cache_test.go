@@ -78,10 +78,13 @@ func TestRejectEnvelopePreservesHeadCacheOnRepeat(t *testing.T) {
 	store.headHash = root
 	store.headPayloadStatus = cltypes.PayloadStatusFull
 	store.selectedHead.Store(&publishedHead{ForkChoiceNode: ForkChoiceNode{Root: root, PayloadStatus: cltypes.PayloadStatusFull}})
+	store.RecordGossipEnvelope(envelope)
 
 	store.RejectEnvelope(root)
 
 	require.True(t, store.IsEnvelopeRejected(root))
+	_, held := store.GetGossipEnvelope(root)
+	require.False(t, held)
 	require.Zero(t, store.headHash)
 	require.Equal(t, cltypes.PayloadStatusPending, store.headPayloadStatus)
 	require.Nil(t, store.selectedHead.Load())

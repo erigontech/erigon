@@ -23,7 +23,9 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/spaolacci/murmur3"
 	"github.com/stretchr/testify/assert"
@@ -307,6 +309,32 @@ func TestFindSplitSecondaryAggr(t *testing.T) {
 	assert.Equal(t, remainder, partitionCounts[fanout-1])
 }
 
+func checkFingerprintPages(t *testing.T, idx *Index, hash uint64) {
+	t.Helper()
+	var positions [3]*byte
+	switch idx.dataStructureVersion {
+	case 1:
+		positions = idx.existenceV1.Fingerprints(hash)
+	case 2:
+		positions = idx.existenceV2.Fingerprints(hash)
+	default:
+		require.Empty(t, idx.FingerprintPages(hash))
+		return
+	}
+	pages := idx.FingerprintPages(hash)
+	address := func(p *byte) uintptr { return uintptr(unsafe.Pointer(p)) }
+	for _, p := range positions {
+		require.NotNil(t, p)
+		require.True(t, slices.ContainsFunc(pages[:], func(page []byte) bool {
+			start := address(unsafe.SliceData(page))
+			return address(p) >= start && address(p) < start+uintptr(len(page))
+		}))
+	}
+	for _, page := range pages {
+		require.Zero(t, address(unsafe.SliceData(page))%uintptr(os.Getpagesize()))
+	}
+}
+
 func TestTwoLayerIndex(t *testing.T) {
 	logger := log.New()
 	tmpDir := t.TempDir()
@@ -341,6 +369,8 @@ func TestTwoLayerIndex(t *testing.T) {
 			if offset != uint64(i*17) {
 				t.Errorf("expected offset: %d, looked up: %d", i*17, offset)
 			}
+			hi, _ := reader.Sum(fmt.Appendf(nil, "key %d", i))
+			checkFingerprintPages(t, idx, hi)
 		}
 	}
 	cfg := RecSplitArgs{
