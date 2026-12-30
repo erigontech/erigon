@@ -466,7 +466,6 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 	if req.After != nil {
 		after = *req.After
 	}
-	vmConfig := vm.Config{}
 	nSeen := uint64(0)
 	nExported := uint64(0)
 	// The result array opens on the first exported trace so that an error
@@ -502,68 +501,16 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 
 	var lastBlockHash common.Hash
 	var lastHeader *types.Header
+	var lastBlockCtx evmtypes.BlockContext
 	var lastSigner *types.Signer
 	var lastRules *chain.Rules
 	var lastBaseFee uint256.Int
 
 	isPos := false
-
-	traceFilterTxn := func(blockNum, txNum uint64, txIndex int, txn types.Transaction, msg *types.Message) (*TraceCallResult, error) {
-		traceResult := &TraceCallResult{Trace: []*ParityTrace{}}
-		var ot OeTracer
-		ot.config = oeConfig
-		ot.compat = api.compatibility
-		ot.r = traceResult
-		ot.traceAddr = []int{}
-		vmConfig.Tracer = ot.Tracer().Hooks
-
-		blockCtx := transactions.NewEVMBlockContext(ctx, engine, lastHeader, dbtx, api.viewReader(), chainConfig)
-		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
-			return nil, err
-		}
-		ts := state.NewVersionedCall(state.NewHistoryReaderV3(dbtx, txNum)).WithTxContext(blockNum, txIndex)
-		defer ts.Close()
-
-		evmTxCtx := protocol.NewEVMTxContext(msg)
-		evm := vm.NewEVM(blockCtx, evmTxCtx, ts, chainConfig, vmConfig)
-
-		gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-		ts.SetHooks(ot.Tracer().Hooks)
-
-		if ot.Tracer() != nil && ot.Tracer().Hooks.OnTxStart != nil {
-			ot.Tracer().OnTxStart(evm.GetVMContext(), txn, msg.From())
-		}
-
-		var timer *time.Timer
-		if api.evmCallTimeout > 0 {
-			timer = time.AfterFunc(api.evmCallTimeout, evm.Cancel)
-		}
-		execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-		if timer != nil {
-			timer.Stop()
-		}
-
-		if timer != nil && evm.Cancelled() {
-			timeoutErr := fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
-			if ot.Tracer() != nil {
-				ot.Tracer().EmitTxEnd(nil, mdgas.TxnGasUsage{}, timeoutErr)
-			}
-			return nil, timeoutErr
-		}
-		if execErr != nil {
-			if ot.Tracer() != nil {
-				ot.Tracer().EmitTxEnd(nil, mdgas.TxnGasUsage{}, execErr)
-			}
-			return nil, execErr
-		}
-		if ot.Tracer() != nil && ot.Tracer().Hooks.HasTxEndHook() {
-			ot.Tracer().EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
-		}
-		traceResult.Output = bytes.Clone(execResult.ReturnData)
-		if err := ethapi.FinalizeCallTx(ts, evm.ChainRules()); err != nil {
-			return nil, err
-		}
-		return traceResult, nil
+	traceOpts := oeTraceOpts{
+		config:  oeConfig,
+		compat:  api.compatibility,
+		timeout: api.evmCallTimeout,
 	}
 
 	for it.HasNext() {
@@ -589,13 +536,13 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			}
 
 			lastBlockHash = lastHeader.Hash()
-			blockCtx := transactions.NewEVMBlockContext(ctx, engine, lastHeader, dbtx, api.viewReader(), chainConfig)
-			if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
+			lastBlockCtx = transactions.NewEVMBlockContext(ctx, engine, lastHeader, dbtx, api.viewReader(), chainConfig)
+			if err := overrideBlockContext(traceConfig, &lastBlockCtx); err != nil {
 				return err
 			}
-			lastSigner = types.MakeSigner(chainConfig, blockCtx.BlockNumber, blockCtx.Time)
-			lastRules = blockCtx.Rules(chainConfig)
-			lastBaseFee = blockCtx.BaseFee
+			lastSigner = types.MakeSigner(chainConfig, lastBlockCtx.BlockNumber, lastBlockCtx.Time)
+			lastRules = lastBlockCtx.Rules(chainConfig)
+			lastBaseFee = lastBlockCtx.BaseFee
 		}
 		if isFnalTxn {
 			// TODO(yperbasis) proper rewards for Gnosis
@@ -663,7 +610,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			return err
 		}
 
-		traceResult, err := traceFilterTxn(blockNum, txNum, txIndex, txn, msg)
+		traceResult, err := api.traceHistoryTx(ctx, dbtx, engine, lastBlockCtx, chainConfig, txNum, txIndex, txn, msg, traceOpts)
 		if err != nil {
 			return err
 		}
@@ -690,6 +637,74 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		stream.WriteArrayEnd()
 	}
 	return nil
+}
+
+type oeTraceOpts struct {
+	config       OeTracerConfig
+	compat       bool
+	gasOnFailure bool
+	timeout      time.Duration // per-tx timeout; 0 uses ctx deadline only
+}
+
+// traceHistoryTx replays one transaction against the history state before txNum with OeTracer.
+func (api *BaseAPI) traceHistoryTx(
+	ctx context.Context,
+	tx kv.TemporalTx,
+	engine protocolrules.EngineReader,
+	blockCtx evmtypes.BlockContext,
+	cfg *chain.Config,
+	txNum uint64,
+	txIndex int,
+	txn types.Transaction,
+	msg *types.Message,
+	opts oeTraceOpts,
+) (*TraceCallResult, error) {
+	result := &TraceCallResult{Trace: []*ParityTrace{}}
+	ot := OeTracer{
+		r:            result,
+		traceAddr:    []int{},
+		compat:       opts.compat,
+		gasOnFailure: opts.gasOnFailure,
+		config:       opts.config,
+	}
+	hooks := ot.Tracer().Hooks
+
+	ibs := state.NewVersionedCall(state.NewHistoryReaderV3(tx, txNum)).WithTxContext(blockCtx.BlockNumber, txIndex)
+	defer ibs.Close()
+	ibs.SetHooks(hooks)
+
+	evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, cfg, vm.Config{Tracer: hooks})
+	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
+
+	ot.OnTxStart(evm.GetVMContext(), txn, msg.From())
+
+	stop := context.AfterFunc(ctx, evm.Cancel)
+	var timer *time.Timer
+	if opts.timeout > 0 {
+		timer = time.AfterFunc(opts.timeout, evm.Cancel)
+	}
+	execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+	stop()
+	if timer != nil {
+		timer.Stop()
+	}
+
+	if evm.Cancelled() {
+		execErr = ctx.Err()
+		if execErr == nil {
+			execErr = fmt.Errorf("execution aborted (timeout = %v)", opts.timeout)
+		}
+	}
+	if execErr != nil {
+		ot.OnTxEndV2(nil, mdgas.TxnGasUsage{}, execErr)
+		return nil, execErr
+	}
+	ot.OnTxEndV2(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
+	if err := ethapi.FinalizeCallTx(ibs, evm.ChainRules()); err != nil {
+		return nil, err
+	}
+	result.Output = bytes.Clone(execResult.ReturnData)
+	return result, nil
 }
 
 func filterTrace(pt *ParityTrace, fromAddresses map[common.Address]struct{}, toAddresses map[common.Address]struct{}, isIntersectionMode bool) bool {
@@ -950,54 +965,21 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
-		chainRules := blockCtx.Rules(chainConfig)
 		oeConfig, err := parseOeTracerConfig(traceConfig)
 		if err != nil {
 			return nil, err
 		}
+		traceOpts := oeTraceOpts{
+			config: oeConfig,
+			compat: api.compatibility,
+		}
 
 		return func(txIndex int) error {
-			msg := msgs[txIndex]
-			workerTs := state.NewVersionedCall(state.NewHistoryReaderV3(workerTx, baseTxNum+uint64(txIndex))).WithTxContext(blockCtx.BlockNumber, txIndex)
-			defer workerTs.Close()
-
-			traceResult := &TraceCallResult{Trace: []*ParityTrace{}, TransactionHash: callParams[txIndex].txHash}
-
-			var ot OeTracer
-			ot.config = oeConfig
-			ot.compat = api.compatibility
-			ot.r = traceResult
-			// TraceTypeTrace is always active here; initialise traceAddr unconditionally.
-			ot.traceAddr = []int{}
-
-			tracer := ot.Tracer()
-			vmConfig := vm.Config{Tracer: tracer.Hooks}
-
-			workerTs.SetHooks(tracer.Hooks)
-
-			txCtx := protocol.NewEVMTxContext(msg)
-			evm := vm.NewEVM(blockCtx, txCtx, workerTs, chainConfig, vmConfig)
-			gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-
-			if tracer.Hooks.OnTxStart != nil {
-				tracer.Hooks.OnTxStart(evm.GetVMContext(), txns[txIndex], msg.From())
+			traceResult, err := api.traceHistoryTx(ctx, workerTx, engine, blockCtx, chainConfig, baseTxNum+uint64(txIndex), txIndex, txns[txIndex], msgs[txIndex], traceOpts)
+			if err != nil {
+				return fmt.Errorf("txIndex %d: %w", txIndex, err)
 			}
-
-			execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-			if execErr != nil {
-				tracer.Hooks.EmitTxEnd(nil, mdgas.TxnGasUsage{}, execErr)
-				return fmt.Errorf("txIndex %d: %w", txIndex, execErr)
-			}
-
-			if tracer.Hooks.HasTxEndHook() {
-				tracer.Hooks.EmitTxEnd(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
-			}
-
-			if err := ethapi.FinalizeCallTx(workerTs, chainRules); err != nil {
-				return err
-			}
-
-			traceResult.Output = bytes.Clone(execResult.ReturnData)
+			traceResult.TransactionHash = callParams[txIndex].txHash
 			results[txIndex] = traceResult
 			return nil
 		}, nil

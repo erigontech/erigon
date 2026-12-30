@@ -32,10 +32,12 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/prune"
@@ -96,7 +98,7 @@ func newQueryChain(t *testing.T) *queryChain {
 	return &queryChain{
 		m:        m,
 		eth:      newEthApiForTest(base, m.DB, nil, nil),
-		query:    NewQueryAPI(base, m.DB, 0),
+		query:    NewQueryAPI(base, m.DB, true),
 		emitters: emitters,
 		topics:   topics,
 	}
@@ -684,7 +686,7 @@ func TestQueryExceptionalHalt(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(pack))
 	base := newBaseApiForTest(m)
-	query := NewQueryAPI(base, m.DB, 0)
+	query := NewQueryAPI(base, m.DB, true)
 	for _, filter := range []string{"", fmt.Sprintf(`,"from":%q`, sender.Hex())} {
 		req := fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x1","filter":{"includeReverted":true%s},"fields":{"traces":["gas","gasUsed","reverted","to","error"]}}`, filter)
 		page, err := query.QueryTraces(m.Ctx, json.RawMessage(req))
@@ -703,9 +705,9 @@ func TestQueryRevertedCreation(t *testing.T) {
 	t.Parallel()
 	result := &TraceResult{GasUsed: &hexutil.U256{7}, Output: hexutil.Bytes{0xab}}
 	trace := &ParityTrace{Action: &CreateTraceAction{}, Result: result, Error: "Reverted"}
-	from, to, selector, err := callFilters(&queryRequest{})
+	cf, err := parseCallFilters(&queryRequest{}, 0)
 	require.NoError(t, err)
-	got := filterTraceFrames(common.Hash{}, 1, common.Hash{}, 0, []*ParityTrace{trace}, nil, false, true, from, to, selector, func(*queryFrame) bool { return true })
+	got := filterTraceFrames(common.Hash{}, 1, common.Hash{}, 0, []*ParityTrace{trace}, nil, false, true, cf.fromOK, cf.toOK, cf.selectorOK, func(*queryFrame) bool { return true })
 	require.Equal(t, []queryFrame{{typ: "CREATE", blockNumber: 1, reverted: true, err: trace.Error, output: []byte{0xab}, gasUsed: *result.GasUsed}}, got)
 }
 
@@ -745,30 +747,39 @@ func TestQueryTracesParallelAscDesc(t *testing.T) {
 	}
 }
 
-func TestQueryTraceWorkerBudget(t *testing.T) {
-	// Reset global counter on exit.
-	queryTraceWorkersInUse.Store(0)
-	defer queryTraceWorkersInUse.Store(0)
+func TestQueryTracesReadTxLimitFallback(t *testing.T) {
+	prev := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
 
-	// Small machines (maxTotal <= 1) or want <= 1 stay sequential.
-	require.Equal(t, 0, acquireQueryTraceWorkers(1, 8))
-	require.Equal(t, 0, acquireQueryTraceWorkers(4, 1))
+	c := newQueryChain(t)
+	// Allow only 1 read tx (the callerTx), forcing replayTxnsParallel to return errNoReplayReadTx
+	// and fall back cleanly to sequential replay on callerTx.
+	db := newReadTxLimitDB(c.m.DB, 1)
+	base := newBaseApiForTest(c.m)
+	query := NewQueryAPI(base, db, true)
+	res, err := query.QueryTraces(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x2"}`))
+	require.NoError(t, err)
+	require.Len(t, wire(t, res).Data["traces"], 12)
+}
 
-	// Total budget of 6 serves first caller 4, second caller 2, third caller falls back to sequential (0).
-	c1 := acquireQueryTraceWorkers(4, 6)
-	c2 := acquireQueryTraceWorkers(4, 6)
-	c3 := acquireQueryTraceWorkers(4, 6)
-	require.Equal(t, 4, c1)
-	require.Equal(t, 2, c2)
-	require.Equal(t, 0, c3)
+func TestQueryTracesWorkerPanicRecovery(t *testing.T) {
+	prev := runtime.GOMAXPROCS(8)
+	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
 
-	// Releasing restores capacity cleanly.
-	releaseQueryTraceWorkers(c1)
-	c4 := acquireQueryTraceWorkers(4, 6)
-	require.Equal(t, 4, c4)
-	releaseQueryTraceWorkers(c2)
-	releaseQueryTraceWorkers(c4)
-	require.Equal(t, int64(0), queryTraceWorkersInUse.Load())
+	c := newQueryChain(t)
+	c.query._txnReader = &hookTxnReader{
+		TxnReader: c.query._txnReader,
+		onLookup: func(_ context.Context, _ uint64, _ int) error {
+			panic("simulated replay worker crash")
+		},
+	}
+	raw, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x1",
+		"filter": map[string]any{"from": common.Address(c.m.Address)},
+	})
+	require.NoError(t, err)
+	_, err = c.query.QueryTraces(c.m.Ctx, raw)
+	require.ErrorIs(t, err, errReplayWorkerPanic)
 }
 
 func TestQueryContextCancellation(t *testing.T) {
@@ -811,7 +822,7 @@ func TestQueryRemotePinnedToCanonicalView(t *testing.T) {
 	db, _ := remoteHistoryDB(t, m.DB)
 	newQuery := func(client remoteproto.ETHBACKENDClient) *QueryAPIImpl {
 		base := remoteLogBase(m, db, client)
-		return NewQueryAPI(base, db, 0)
+		return NewQueryAPI(base, db, true)
 	}
 
 	t.Run("pinnedAcrossReorg", func(t *testing.T) {
@@ -927,7 +938,7 @@ func TestQueryPreByzantiumPostState(t *testing.T) {
 
 	base := newBaseApiForTest(m)
 	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
-	query := NewQueryAPI(base, m.DB, 0)
+	query := NewQueryAPI(base, m.DB, true)
 
 	// Warm the lightweight log receipt cache first.
 	logRes, err := query.QueryLogs(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
@@ -986,77 +997,23 @@ func (db *workerPrunedDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, e
 func TestQueryTracesWorkerChecksPrunedHistory(t *testing.T) {
 	prev := runtime.GOMAXPROCS(16)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
-	queryTraceWorkersInUse.Store(0)
-	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
 
 	c := newQueryChain(t)
 	for name, req := range map[string]string{
-		"filtered":   fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x14","filter":{"to":%q}}`, c.emitters[0].Hex()),
+		// Use a filter matching >=2 txs in block 1 so replayTxnsParallel spawns worker txs.
+		"filtered":   fmt.Sprintf(`{"fromBlock":"0x1","toBlock":"0x14","filter":{"from":%q}}`, common.Address(c.m.Address).Hex()),
 		"unfiltered": `{"fromBlock":"0x1","toBlock":"0x14"}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			db := &workerPrunedDB{TemporalRoDB: c.m.DB, startTxNum: 10_000}
 			base := newBaseApiForTest(c.m)
-			query := NewQueryAPI(base, db, 0)
+			query := NewQueryAPI(base, db, true)
 			_, err := query.QueryTraces(c.m.Ctx, json.RawMessage(req))
 			var notFound *rpc.ResourceNotFoundError
 			require.ErrorAs(t, err, &notFound)
 			require.Greater(t, db.calls.Load(), int32(1))
 		})
 	}
-}
-
-func TestQueryUnfilteredTracesRespectWorkerBudget(t *testing.T) {
-	prev := runtime.GOMAXPROCS(16)
-	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
-	queryTraceWorkersInUse.Store(0)
-	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
-
-	key, err := crypto.GenerateKey()
-	require.NoError(t, err)
-	sender := crypto.PubkeyToAddress(key.PublicKey)
-	emitter := common.Address{0xe1}
-	emitterCode := common.FromHex("0x6000600060006000600060045af15000")
-	alloc := types.GenesisAlloc{
-		sender:  {Balance: new(big.Int).Exp(big.NewInt(10), big.NewInt(20), nil)},
-		emitter: {Code: emitterCode, Balance: new(big.Int)},
-	}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{Config: chain.AllProtocolChanges, Alloc: alloc}), execmoduletester.WithKey(key))
-	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
-		for nonce := range uint64(8) {
-			txn, err := types.SignTx(types.NewTransaction(nonce, emitter, uint256.NewInt(1), 100_000, uint256.NewInt(100*common.GWei), nil), *signer, key)
-			require.NoError(t, err)
-			b.AddTx(txn)
-		}
-	})
-	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(pack))
-
-	const limit = 100
-	t.Run("exhaustedBudgetStaysSequential", func(t *testing.T) {
-		queryTraceWorkersInUse.Store(8) // procs/2 == 8
-		defer queryTraceWorkersInUse.Store(0)
-		db := newReadTxLimitDB(m.DB, limit)
-		base := newBaseApiForTest(m)
-		query := NewQueryAPI(base, db, 0)
-		res, err := query.QueryTraces(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
-		require.NoError(t, err)
-		require.Len(t, wire(t, res).Data["traces"], 16)
-		require.EqualValues(t, 1, limit-db.left.Load(), "must not open worker read txs when shared budget is exhausted")
-	})
-
-	t.Run("cappedAtMaxQueryTraceWorkers", func(t *testing.T) {
-		queryTraceWorkersInUse.Store(0)
-		db := newReadTxLimitDB(m.DB, limit)
-		base := newBaseApiForTest(m)
-		query := NewQueryAPI(base, db, 0)
-		res, err := query.QueryTraces(m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
-		require.NoError(t, err)
-		require.Len(t, wire(t, res).Data["traces"], 16)
-		require.LessOrEqual(t, limit-db.left.Load(), int32(1+maxQueryTraceWorkers), "unfiltered query must cap worker read txs at maxQueryTraceWorkers")
-		require.Equal(t, int64(0), queryTraceWorkersInUse.Load())
-	})
 }
 
 func TestQueryRejectsLatestAboveExecuted(t *testing.T) {
@@ -1197,7 +1154,7 @@ func TestQueryFrameTransactionRevertBoundaries(t *testing.T) {
 
 	base := newBaseApiForTest(m)
 	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
-	query := NewQueryAPI(base, m.DB, 0)
+	query := NewQueryAPI(base, m.DB, true)
 
 	// Default eth_queryTransfers (includeReverted=false) must include committed transfers (recipient1, recipient2)
 	// and exclude the rolled-back batch transfer (rolledBack).
@@ -1418,8 +1375,6 @@ func TestQueryTracesStopsBatchEarlyOnTarget(t *testing.T) {
 func TestQueryTracesDeadlinePreservesCompletedBlocksInBatch(t *testing.T) {
 	prev := runtime.GOMAXPROCS(16)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
-	queryTraceWorkersInUse.Store(0)
-	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
 
 	c := newQueryChain(t)
 	hook := &hookTxnReader{
@@ -1449,81 +1404,302 @@ func TestQueryTracesDeadlinePreservesCompletedBlocksInBatch(t *testing.T) {
 	require.Len(t, w.Data["traces"], 3)
 }
 
-func TestQueryTracesUnfilteredDeadlineAndWorkerError(t *testing.T) {
+func TestQueryTracesWorkerErrorPropagates(t *testing.T) {
 	prev := runtime.GOMAXPROCS(16)
 	t.Cleanup(func() { runtime.GOMAXPROCS(prev) })
-	queryTraceWorkersInUse.Store(0)
-	t.Cleanup(func() { queryTraceWorkersInUse.Store(0) })
 
 	c := newQueryChain(t)
-	tx, err := c.m.DB.BeginTemporalRo(c.m.Ctx)
-	require.NoError(t, err)
-	defer tx.Rollback()
-	cfg, err := c.query.chainConfig(c.m.Ctx, tx)
-	require.NoError(t, err)
-
-	// 1. Single-block traceBatch with hasCheckpoint=true must enforce deadline on block 0
-	// and checkpoint at prevCheckpoint instead of hanging until ctx timeout.
-	c.query._txnReader = &hookTxnReader{
-		TxnReader: c.query._txnReader,
-		onLookup: func(ctx context.Context, blockNum uint64, _ int) error {
-			if blockNum == 2 {
-				<-ctx.Done()
-				return ctx.Err()
-			}
-			return nil
-		},
-	}
-	first2, err := c.query._txNumReader.Min(c.m.Ctx, tx, 2)
-	require.NoError(t, err)
-	jobs2 := []traceJob{
-		{blockNum: 2, index: 0, txNum: first2 + 1},
-		{blockNum: 2, index: 1, txNum: first2 + 2},
-	}
-	ctx, cancel := context.WithTimeout(c.m.Ctx, 2*time.Second)
-	defer cancel()
-	var checkpointBlock uint64
-	var checkpointJobs []traceJob
-	done, err := c.query.traceBatch(
-		ctx, tx, cfg, jobs2, time.Now().Add(30*time.Millisecond),
-		1, true,
-		false, false,
-		func(common.Address) bool { return true },
-		func(*common.Address) bool { return true },
-		func([]byte) bool { return true },
-		func(*queryFrame) bool { return true },
-		func(blockNum uint64, blockJobs []traceJob, _ [][]queryFrame) (bool, error) {
-			checkpointBlock = blockNum
-			checkpointJobs = blockJobs
-			return true, nil
-		},
-	)
-	require.NoError(t, err)
-	require.True(t, done)
-	require.Equal(t, uint64(1), checkpointBlock)
-	require.Nil(t, checkpointJobs)
-
-	// 2. When job 0 fails with ResourceNotFoundError and prevents later jobs from running,
-	// traceBatch must return that error rather than "trace worker stopped unexpectedly".
 	wantErr := &rpc.ResourceNotFoundError{Message: "pruned history at block 2"}
 	c.query._txnReader = &hookTxnReader{
 		TxnReader: c.query._txnReader,
-		onLookup: func(_ context.Context, _ uint64, txIdx int) error {
-			if txIdx == 0 {
+		onLookup: func(_ context.Context, blockNum uint64, txIdx int) error {
+			if blockNum == 2 && txIdx == 0 {
 				return wantErr
 			}
 			return nil
 		},
 	}
-	_, err = c.query.traceBatch(
-		ctx, tx, cfg, jobs2, time.Now().Add(time.Second),
-		0, false,
-		false, false,
-		func(common.Address) bool { return true },
-		func(*common.Address) bool { return true },
-		func([]byte) bool { return true },
-		func(*queryFrame) bool { return true },
-		func(uint64, []traceJob, [][]queryFrame) (bool, error) { return false, nil },
-	)
+	raw, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x3",
+		"filter": map[string]any{"from": common.Address(c.m.Address)},
+	})
+	require.NoError(t, err)
+	_, err = c.query.QueryTraces(c.m.Ctx, raw)
 	require.ErrorIs(t, err, wantErr)
+}
+
+func TestQueryTracesAndTransfersOptIn(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+
+	// When tracesEnabled is false, eth_queryTraces and eth_queryTransfers return -32004 while
+	// blocks, transactions, and logs remain available.
+	disabled := NewQueryAPI(c.query.BaseAPI, c.m.DB, false)
+	for _, fn := range []func(context.Context, json.RawMessage) (*QueryResponse, error){
+		disabled.QueryTraces,
+		disabled.QueryTransfers,
+	} {
+		_, err := fn(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		var customErr *rpc.CustomError
+		require.ErrorAs(t, err, &customErr)
+		require.Equal(t, rpc.ErrCodeMethodNotSupported, customErr.Code)
+	}
+	for _, fn := range []func(context.Context, json.RawMessage) (*QueryResponse, error){
+		disabled.QueryBlocks,
+		disabled.QueryTransactions,
+		disabled.QueryLogs,
+	} {
+		_, err := fn(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x1"}`))
+		require.NoError(t, err)
+	}
+
+	// APIList gates eth_queryTraces/eth_queryTransfers on whether "trace" is enabled in cfg.API.
+	findQueryAPI := func(apis []rpc.API) *QueryAPIImpl {
+		for _, a := range apis {
+			if q, ok := a.Service.(*QueryAPIImpl); ok {
+				return q
+			}
+		}
+		t.Fatal("QueryAPIImpl not registered under eth namespace")
+		return nil
+	}
+	ethOnly := APIList(c.m.DB, nil, nil, nil, nil, c.m.StateCache, c.m.BlockReader, &httpcfg.HttpCfg{API: []string{"eth"}}, c.m.Engine, log.New(), nil, nil)
+	require.False(t, findQueryAPI(ethOnly).tracesEnabled)
+
+	withTrace := APIList(c.m.DB, nil, nil, nil, nil, c.m.StateCache, c.m.BlockReader, &httpcfg.HttpCfg{API: []string{"eth", "trace"}}, c.m.Engine, log.New(), nil, nil)
+	require.True(t, findQueryAPI(withTrace).tracesEnabled)
+}
+
+func TestQueryFilterLimitsAllMethods(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	c.query.logQueryLimit = 2
+
+	threeAddrs := c.emitters
+	threeSelectors := []string{"0x01020304", "0x05060708", "0x090a0b0c"}
+	cases := []struct {
+		name   string
+		fn     func(context.Context, json.RawMessage) (*QueryResponse, error)
+		filter map[string]any
+	}{
+		{"blocks/miner", c.query.QueryBlocks, map[string]any{"miner": threeAddrs}},
+		{"txs/from", c.query.QueryTransactions, map[string]any{"from": threeAddrs}},
+		{"txs/to", c.query.QueryTransactions, map[string]any{"to": threeAddrs}},
+		{"txs/selector", c.query.QueryTransactions, map[string]any{"selector": threeSelectors}},
+		{"traces/from", c.query.QueryTraces, map[string]any{"from": threeAddrs}},
+		{"traces/to", c.query.QueryTraces, map[string]any{"to": threeAddrs}},
+		{"traces/selector", c.query.QueryTraces, map[string]any{"selector": threeSelectors}},
+		{"transfers/from", c.query.QueryTransfers, map[string]any{"from": threeAddrs}},
+		{"transfers/to", c.query.QueryTransfers, map[string]any{"to": threeAddrs}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(map[string]any{"fromBlock": "0x1", "toBlock": "0x2", "filter": tc.filter})
+			require.NoError(t, err)
+			_, err = tc.fn(c.m.Ctx, raw)
+			var customErr *rpc.CustomError
+			require.ErrorAs(t, err, &customErr)
+			require.Equal(t, rpc.ErrCodeInvalidParams, customErr.Code)
+		})
+	}
+}
+
+func TestQueryJoinedObjectsRespectScanBudget(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+
+	// Warm the receipt cache so log scanning itself is fast, then make joined transaction reads
+	// slow on block 2+ so the scan budget must cut the page at block 1.
+	_, err := c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x5"}`))
+	require.NoError(t, err)
+
+	var joinedReads atomic.Int64
+	c.query._txnReader = &hookTxnReader{
+		TxnReader: c.query._txnReader,
+		onLookup: func(_ context.Context, blockNum uint64, _ int) error {
+			joinedReads.Add(1)
+			if blockNum >= 2 {
+				time.Sleep(40 * time.Millisecond)
+			}
+			return nil
+		},
+	}
+	c.query.scanBudget = 30 * time.Millisecond
+
+	res, err := c.query.QueryLogs(context.Background(), json.RawMessage(`{
+		"fromBlock": "0x1",
+		"toBlock": "0x14",
+		"fields": {"logs": ["blockNumber", "transactionIndex"], "transactions": ["blockNumber", "transactionIndex", "from"]}
+	}`))
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
+	require.Len(t, w.Data["logs"], 5)
+	require.Len(t, w.Data["transactions"], 3)
+	// Must have stopped on block 2 instead of reading all 16 non-empty blocks.
+	require.LessOrEqual(t, joinedReads.Load(), int64(5))
+}
+
+func TestQueryOmittedAndEarliestLowerBoundOnPrunedHistory(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	// Blocks kept from 0; history pruned before block 18 (head=20, distance=2).
+	c.query._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
+
+	// Omitted bounds in desc mode ("latest N") must resolve toBlock to first available block (18)
+	// rather than failing at block 0.
+	for _, tc := range []struct {
+		name        string
+		fn          func(context.Context, json.RawMessage) (*QueryResponse, error)
+		req         string
+		wantToBlock uint64
+	}{
+		{"traces/desc", c.query.QueryTraces, `{"order":"desc","target":"0x5"}`, 18},
+		{"transfers/desc", c.query.QueryTransfers, `{"order":"desc","target":"0x5"}`, 18},
+		{"logs/desc/indexed", c.query.QueryLogs, fmt.Sprintf(`{"order":"desc","target":"0x5","filter":{"address":%q}}`, c.emitters[0].Hex()), 18},
+		{"txs/desc/default", c.query.QueryTransactions, `{"order":"desc","target":"0x5"}`, 18},
+		{"txs/desc/noReceipts", c.query.QueryTransactions, `{"order":"desc","target":"0x5","fields":{"transactions":["hash"]}}`, 0},
+		{"blocks/desc", c.query.QueryBlocks, `{"order":"desc","target":"0x5","fields":{"blocks":["number"]}}`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := tc.fn(c.m.Ctx, json.RawMessage(tc.req))
+			require.NoError(t, err)
+			w := wire(t, res)
+			require.Equal(t, uint64(20), uint64(w.FromBlock.Number))
+			require.Equal(t, tc.wantToBlock, uint64(w.ToBlock.Number))
+		})
+	}
+
+	// Omitted lower bound and explicit "earliest" in asc mode also resolve to block 18 for traces.
+	for _, req := range []string{`{"order":"asc","target":"0x5"}`, `{"fromBlock":"earliest","toBlock":"latest"}`} {
+		res, err := c.query.QueryTraces(c.m.Ctx, json.RawMessage(req))
+		require.NoError(t, err)
+		w := wire(t, res)
+		require.Equal(t, uint64(18), uint64(w.FromBlock.Number))
+		require.Equal(t, uint64(20), uint64(w.ToBlock.Number))
+	}
+
+	// Explicit "0x0" below pruned history must still return -32001 ResourceNotFoundError.
+	_, err := c.query.QueryTraces(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x0","toBlock":"latest"}`))
+	var notFound *rpc.ResourceNotFoundError
+	require.ErrorAs(t, err, &notFound)
+}
+
+func TestQueryMaxResultsSingleBlockAndPagination(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+
+	// Each non-empty block has 5 logs (3 emitter logs + 2 transfer logs). With getLogsMaxResults = 7,
+	// blocks 1..3 must return only block 1 (5 logs) and stop before block 2 (total 10 > 7).
+	c.query.getLogsMaxResults = 7
+	res, err := c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x3"}`))
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
+	require.Len(t, w.Data["logs"], 5)
+
+	// When fromBlock itself exceeds getLogsMaxResults (4 < 5), return -32005 with an actionable message.
+	c.query.getLogsMaxResults = 4
+	_, err = c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x3"}`))
+	var customErr *rpc.CustomError
+	require.ErrorAs(t, err, &customErr)
+	require.Equal(t, rpc.ErrCodeServerOverloaded, customErr.Code)
+	require.Contains(t, customErr.Message, "narrow your filter")
+}
+
+func TestQueryResponseByteBudget(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+
+	// Set a byte budget that fits block 1 (5 logs + 3 joined transactions) but not blocks 1+2.
+	c.query.maxResponseBytes = 8192
+	res, err := c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{
+		"fromBlock": "0x1",
+		"toBlock": "0x5",
+		"fields": {"logs": "all", "transactions": "all"}
+	}`))
+	require.NoError(t, err)
+	w := wire(t, res)
+	require.Equal(t, uint64(1), uint64(w.CursorBlock.Number))
+	require.Len(t, w.Data["logs"], 5)
+	require.Len(t, w.Data["transactions"], 3)
+
+	// Tightening the budget below block 1's size returns -32005 with an actionable message.
+	c.query.maxResponseBytes = 500
+	_, err = c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{
+		"fromBlock": "0x1",
+		"toBlock": "0x5",
+		"fields": {"logs": "all", "transactions": "all"}
+	}`))
+	var customErr *rpc.CustomError
+	require.ErrorAs(t, err, &customErr)
+	require.Equal(t, rpc.ErrCodeServerOverloaded, customErr.Code)
+	require.Contains(t, customErr.Message, "narrow your filter")
+
+	// Selecting minimal fields on the same range fits within the tighter budget.
+	res, err = c.query.QueryLogs(c.m.Ctx, json.RawMessage(`{
+		"fromBlock": "0x1",
+		"toBlock": "0x1",
+		"fields": {"logs": ["logIndex"]}
+	}`))
+	require.NoError(t, err)
+	require.Len(t, wire(t, res).Data["logs"], 5)
+}
+
+type spyBlockReader struct {
+	dbservices.FullBlockReader
+	blockWithSendersCalls atomic.Int64
+	blockTxnHashesCalls   atomic.Int64
+}
+
+func (s *spyBlockReader) BlockWithSenders(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Address, error) {
+	s.blockWithSendersCalls.Add(1)
+	return s.FullBlockReader.BlockWithSenders(ctx, tx, hash, blockHeight)
+}
+
+func (s *spyBlockReader) BlockTxnHashes(ctx context.Context, tx kv.Getter, hash common.Hash, blockHeight uint64) (*types.Block, []common.Hash, uint64, error) {
+	s.blockTxnHashesCalls.Add(1)
+	return s.FullBlockReader.BlockTxnHashes(ctx, tx, hash, blockHeight)
+}
+
+func TestQueryBlocksUsesReadBlockTxnHashesForSize(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+	spy := &spyBlockReader{FullBlockReader: c.query._blockReader}
+	c.query._blockReader = spy
+
+	res, err := c.query.QueryBlocks(c.m.Ctx, json.RawMessage(`{"fromBlock":"0x1","toBlock":"0x5"}`))
+	require.NoError(t, err)
+	blocks := decodeObjects(t, wire(t, res).Data["blocks"])
+	require.Len(t, blocks, 5)
+	for _, b := range blocks {
+		require.Contains(t, b, "size")
+	}
+	require.Equal(t, int64(0), spy.blockWithSendersCalls.Load(), "eth_queryBlocks should not decode full blocks with senders just for size")
+	require.Equal(t, int64(5), spy.blockTxnHashesCalls.Load())
+}
+
+func TestQueryMultiAddressAndSelectorMapFiltering(t *testing.T) {
+	t.Parallel()
+	c := newQueryChain(t)
+
+	// Multi-address and multi-selector filters exercise the O(1) map paths.
+	raw, err := json.Marshal(map[string]any{
+		"fromBlock": "0x1", "toBlock": "0x14",
+		"filter": map[string]any{
+			"to":       []common.Address{c.emitters[0], c.emitters[2]},
+			"selector": []string{"0x0a000000", "0x0c000000"},
+		},
+	})
+	require.NoError(t, err)
+
+	txRes, err := c.query.QueryTransactions(c.m.Ctx, raw)
+	require.NoError(t, err)
+	txs := decodeObjects(t, wire(t, txRes).Data["transactions"])
+	require.NotEmpty(t, txs)
+
+	trRes, err := c.query.QueryTraces(c.m.Ctx, raw)
+	require.NoError(t, err)
+	traces := decodeObjects(t, wire(t, trRes).Data["traces"])
+	require.Equal(t, objectKeys(txs, "blockNumber", "transactionIndex"), objectKeys(traces, "blockNumber", "transactionIndex"))
 }

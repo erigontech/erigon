@@ -67,8 +67,9 @@ const (
 	ErrCodeInvalidParams           = -32602
 	ErrCodeDefault                 = -32000
 	ErrCodeResourceNotFound        = -32001
+	ErrCodeMethodNotSupported      = -32004 // EIP-1474 "Method not supported"
 	ErrCodeVMError                 = -32015
-	ErrCodeServerOverloaded        = -32005 // JSON-RPC "Too many requests"
+	ErrCodeServerOverloaded        = -32005 // JSON-RPC "Too many requests" / EIP-1474 "Limit exceeded"
 
 	ErrCodeTxSyncTimeout = 4
 )

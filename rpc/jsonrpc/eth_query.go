@@ -17,7 +17,6 @@
 package jsonrpc
 
 import (
-	"bytes"
 	"context"
 	"encoding"
 	"encoding/json"
@@ -28,8 +27,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -38,17 +35,15 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/kvcfg"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
-	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/protocol"
-	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/ethutils"
-	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/evmtypes"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
@@ -61,25 +56,33 @@ import (
 )
 
 const (
-	defaultQueryScanBudget   = 10 * time.Second
-	defaultQueryIndexWindow  = 50_000
-	minQueryIndexWindow      = 10_000
-	maxQueryIndexWindow      = 1_000_000
-	fastIndexWindowThreshold = 100 * time.Millisecond
-	slowIndexWindowThreshold = time.Second
+	defaultQueryScanBudget       = 10 * time.Second
+	defaultQueryMaxResponseBytes = 32 << 20 // 32 MiB
+	defaultQueryIndexWindow      = 50_000
+	minQueryIndexWindow          = 10_000
+	maxQueryIndexWindow          = 1_000_000
+	fastIndexWindowThreshold     = 100 * time.Millisecond
+	slowIndexWindowThreshold     = time.Second
 )
 
 // QueryAPIImpl serves the MIP-16 eth_query* methods: block-aligned, paginated history queries.
 type QueryAPIImpl struct {
 	*BaseAPI
-	db          kv.TemporalRoDB
-	maxObjects  int
-	scanBudget  time.Duration
-	indexWindow uint64
+	db               kv.TemporalRoDB
+	tracesEnabled    bool
+	scanBudget       time.Duration
+	maxResponseBytes int
+	indexWindow      uint64
 }
 
-func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, maxObjects int) *QueryAPIImpl {
-	return &QueryAPIImpl{BaseAPI: base, db: db, maxObjects: maxObjects, scanBudget: defaultQueryScanBudget}
+func NewQueryAPI(base *BaseAPI, db kv.TemporalRoDB, tracesEnabled bool) *QueryAPIImpl {
+	return &QueryAPIImpl{
+		BaseAPI:          base,
+		db:               db,
+		tracesEnabled:    tracesEnabled,
+		scanBudget:       defaultQueryScanBudget,
+		maxResponseBytes: defaultQueryMaxResponseBytes,
+	}
 }
 
 type QueryBlockRef struct {
@@ -267,6 +270,95 @@ func (l queryList) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	return nil
 }
 
+// estimateQueryObjectBytes approximates the serialized JSON byte size of o with field selection
+// names (nil = all fields) so response size budgeting covers both primary and joined objects
+// without double-marshaling.
+func estimateQueryObjectBytes(o queryObject, names map[string]bool) int {
+	size := 0
+	for _, part := range o.parts {
+		if part == nil {
+			continue
+		}
+		switch v := part.(type) {
+		case queryBlockObj:
+			if names == nil {
+				size += 1024 + 2*len(v.head.ExtraData)
+			} else {
+				size += len(names) * 44
+				if names["logsBloom"] {
+					size += 516
+				}
+				if names["extraData"] {
+					size += 2 * len(v.head.ExtraData)
+				}
+			}
+		case *types.Log:
+			if names == nil {
+				size += 320 + len(v.Topics)*69 + 2*len(v.Data)
+			} else {
+				size += len(names) * 40
+				if names["topics"] {
+					size += len(v.Topics) * 69
+				}
+				if names["data"] {
+					size += 2 * len(v.Data)
+				}
+			}
+		case *ethapi.RPCTransaction:
+			if names == nil {
+				size += 560
+			} else {
+				size += len(names) * 40
+			}
+			if names == nil || names["input"] {
+				size += 2 * len(v.Input)
+			}
+			if names == nil || names["accessList"] {
+				for _, entry := range v.Accesses {
+					size += 50 + len(entry.StorageKeys)*69
+				}
+			}
+			if names == nil || names["authorizationList"] {
+				size += len(v.Authorizations) * 220
+			}
+			if names == nil || names["frames"] {
+				for _, frame := range v.Frames {
+					size += 120 + 2*len(frame.Data)
+				}
+			}
+			if names == nil || names["blobVersionedHashes"] {
+				size += len(v.BlobVersionedHashes) * 69
+			}
+		case *ethutils.RPCReceipt:
+			if names == nil {
+				size += 300
+			}
+			if names == nil || names["logsBloom"] {
+				size += 516
+			}
+		case *queryFrame:
+			if names == nil {
+				size += 360
+			} else {
+				size += len(names) * 36
+			}
+			if names == nil || names["input"] {
+				size += 2 * len(v.input)
+			}
+			if names == nil || names["output"] {
+				size += 2 * len(v.output)
+			}
+			if names == nil || names["error"] {
+				size += len(v.err)
+			}
+			if names == nil || names["traceAddress"] {
+				size += len(v.traceAddress) * 4
+			}
+		}
+	}
+	return size
+}
+
 type queryKind struct {
 	primary   string
 	relations []string
@@ -291,10 +383,15 @@ type queryRequest struct {
 	fields         map[string]map[string]bool
 }
 
-// visitFunc ends a block of the scan; page is every object found so far, the block's objects last.
-type visitFunc func(block uint64, page []queryObject) (bool, error)
+// visitFunc commits one completed block's matching primary objects (in traversal order) to the
+// page. Returning done=true stops the scan.
+type visitFunc func(block uint64, blockObjs []queryObject) (bool, error)
 
-type scanFunc func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc) error
+// stopAtFunc ends the page at block (discarding any in-progress later block) after the scan
+// budget expires mid-block.
+type stopAtFunc func(block uint64)
+
+type scanFunc func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc, stopAt stopAtFunc) error
 
 var queryFieldNames = map[string]map[string]bool{
 	"blocks": func() map[string]bool {
@@ -331,6 +428,16 @@ func queryJSONFieldNames(t reflect.Type, exclude ...string) map[string]bool {
 
 func invalidQuery(format string, args ...any) error {
 	return &rpc.InvalidParamsError{Message: fmt.Sprintf(format, args...)}
+}
+
+func checkQueryFilterLimit(count, limit int) error {
+	if limit > 0 && count > limit {
+		return &rpc.CustomError{
+			Message: fmt.Sprintf("query exceeds the maximum of %d filter values per field", limit),
+			Code:    rpc.ErrCodeInvalidParams,
+		}
+	}
+	return nil
 }
 
 func parseQueryRequest(raw json.RawMessage, k queryKind) (*queryRequest, error) {
@@ -470,14 +577,145 @@ func oneOrMany[T any, P interface {
 	return out, nil
 }
 
-func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx, r *queryRequest) (from, to uint64, err error) {
+func (api *QueryAPIImpl) transactionHistoryAvailableFrom(ctx context.Context, tx kv.TemporalTx, head uint64) (uint64, error) {
+	p, err := api.pruneMode(tx)
+	if err != nil || p == nil {
+		return 0, err
+	}
+	floor := p.History.PruneTo(head)
+	if floor < head {
+		floors, err := api.historyStartBlocks(ctx, tx, head)
+		if err != nil {
+			return 0, err
+		}
+		floor = max(floor, floors.replay)
+	}
+	return floor, nil
+}
+
+func (api *QueryAPIImpl) receiptSourceAvailableFrom(ctx context.Context, tx kv.TemporalTx, head uint64) (uint64, error) {
+	persisted, err := kvcfg.PersistReceipts.Enabled(tx)
+	if err != nil {
+		return 0, err
+	}
+	if persisted && receipts.PersistedReceiptsServed() {
+		p, err := api.pruneMode(tx)
+		if err != nil || p == nil {
+			return 0, err
+		}
+		amount := p.ReceiptsAmount()
+		if amount == prune.KeepAllReceiptsPruneMode {
+			return 0, nil
+		}
+		if amount.Enabled() {
+			historyFloor, err := api.transactionHistoryAvailableFrom(ctx, tx, head)
+			if err != nil {
+				return 0, err
+			}
+			return min(amount.PruneTo(head), historyFloor), nil
+		}
+	}
+	return api.transactionHistoryAvailableFrom(ctx, tx, head)
+}
+
+func (api *QueryAPIImpl) receiptsAvailableFrom(ctx context.Context, tx kv.TemporalTx, head, baseFloor uint64) (uint64, error) {
+	sourceFloor, err := api.receiptSourceAvailableFrom(ctx, tx, head)
+	if err != nil {
+		return 0, err
+	}
+	floor := max(baseFloor, sourceFloor)
+	cfg, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return 0, err
+	}
+	commitmentHistory, err := api.commitmentHistoryEnabled(tx)
+	if err != nil {
+		return 0, err
+	}
+	if !receipts.PostStateCalculated(cfg, floor, commitmentHistory, api._blockReader) {
+		return floor, nil
+	}
+	p, err := api.pruneMode(tx)
+	if err != nil || p == nil {
+		return floor, err
+	}
+	postFloor := p.History.PruneTo(head)
+	if postFloor < head {
+		floors, commitmentFloors, err := api.historyAndCommitmentStartBlocks(ctx, tx, head, commitmentHistory)
+		if err != nil {
+			return 0, err
+		}
+		postFloor = max(postFloor, floors.wholeBlock, commitmentFloors.wholeBlock)
+	}
+	if cfg.ByzantiumBlock != nil && postFloor > *cfg.ByzantiumBlock {
+		postFloor = *cfg.ByzantiumBlock
+	}
+	return max(floor, postFloor), nil
+}
+
+// queryAvailableFrom returns the lowest block in this query's availability window so that
+// "earliest" and omitted lower bounds work on pruned nodes while explicit block numbers below
+// the window still fail with -32001.
+func (api *QueryAPIImpl) queryAvailableFrom(ctx context.Context, tx kv.TemporalTx, k queryKind, r *queryRequest, logUsesIndex bool) (uint64, error) {
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	floor, err := api.blocksAvailableFrom(ctx, tx, head)
+	if err != nil {
+		return 0, err
+	}
+	switch k.primary {
+	case "traces", "transfers":
+		histFloor, err := api.transactionHistoryAvailableFrom(ctx, tx, head)
+		if err != nil {
+			return 0, err
+		}
+		floor = max(floor, histFloor)
+	case "logs":
+		var logFloor uint64
+		if logUsesIndex {
+			logFloor, err = api.transactionHistoryAvailableFrom(ctx, tx, head)
+		} else {
+			logFloor, err = api.receiptSourceAvailableFrom(ctx, tx, head)
+		}
+		if err != nil {
+			return 0, err
+		}
+		floor = max(floor, logFloor)
+	}
+	if sel, ok := r.fields["transactions"]; ok && needsReceiptFields(sel) {
+		floor, err = api.receiptsAvailableFrom(ctx, tx, head, floor)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return floor, nil
+}
+
+func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx, r *queryRequest, earliestFn func() (uint64, error)) (from, to uint64, err error) {
 	latest, err := rpchelper.GetLatestExecutedBlockNumber(tx)
 	if err != nil {
 		return 0, 0, err
 	}
+	var earliest uint64
+	var earliestResolved bool
 	resolve := func(bn rpc.BlockNumber, set bool, def rpc.BlockNumber) (uint64, error) {
 		if !set {
 			bn = def
+		}
+		if bn == rpc.EarliestBlockNumber {
+			if !earliestResolved {
+				earliest, err = earliestFn()
+				if err != nil {
+					return 0, err
+				}
+				earliestResolved = true
+			}
+			if earliest > latest {
+				return 0, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d is beyond the latest executed block %d", earliest, latest)}
+			}
+			return earliest, nil
 		}
 		if bn >= 0 && uint64(bn) > latest {
 			return 0, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d is beyond the latest executed block %d", bn, latest)}
@@ -507,52 +745,12 @@ func (api *QueryAPIImpl) resolveQueryRange(ctx context.Context, tx kv.TemporalTx
 	return from, to, nil
 }
 
-func (api *QueryAPIImpl) queryHeaderAndBlock(ctx context.Context, tx kv.Tx, n uint64) (*types.Header, *types.Block, error) {
-	if !api.remoteBlocks {
-		h, err := api._blockReader.HeaderByNumber(ctx, tx, n)
-		if err == nil && h == nil {
-			err = &rpc.ResourceNotFoundError{Message: fmt.Sprintf("header %d not found", n)}
-		}
-		return h, nil, err
-	}
-	block, err := api.queryBlock(ctx, tx, n)
-	if err != nil {
-		return nil, nil, err
-	}
-	header := block.HeaderNoCopy()
-	return header, block, nil
-}
-
-func (api *QueryAPIImpl) header(ctx context.Context, tx kv.Tx, n uint64) (*types.Header, error) {
-	h, _, err := api.queryHeaderAndBlock(ctx, tx, n)
+func (api *QueryAPIImpl) header(ctx context.Context, tx kv.TemporalTx, n uint64) (*types.Header, error) {
+	h, _, err := api.logHeader(ctx, tx, n)
 	return h, err
 }
 
-func (api *QueryAPIImpl) queryTxn(ctx context.Context, tx kv.Tx, n uint64, txIndex int, block *types.Block) (types.Transaction, error) {
-	if block == nil && api.remoteBlocks {
-		var err error
-		if block, err = api.queryBlock(ctx, tx, n); err != nil {
-			return nil, err
-		}
-	}
-	if block != nil {
-		txns := block.Transactions()
-		if txIndex < 0 || txIndex >= len(txns) {
-			return nil, fmt.Errorf("transaction not found at block %d, index %d", n, txIndex)
-		}
-		return txns[txIndex], nil
-	}
-	txn, found, err := api._txnReader.TxnByIdxInBlock(ctx, tx, n, txIndex)
-	if err != nil {
-		return nil, err
-	}
-	if !found {
-		return nil, fmt.Errorf("transaction not found at block %d, index %d", n, txIndex)
-	}
-	return txn, nil
-}
-
-func (api *QueryAPIImpl) blockRef(ctx context.Context, tx kv.Tx, n uint64) (QueryBlockRef, error) {
+func (api *QueryAPIImpl) blockRef(ctx context.Context, tx kv.TemporalTx, n uint64) (QueryBlockRef, error) {
 	h, err := api.header(ctx, tx, n)
 	if err != nil {
 		return QueryBlockRef{}, err
@@ -560,19 +758,30 @@ func (api *QueryAPIImpl) blockRef(ctx context.Context, tx kv.Tx, n uint64) (Quer
 	return QueryBlockRef{Number: hexutil.Uint64(n), Hash: h.Hash(), ParentHash: h.ParentHash}, nil
 }
 
-// run validates the request, resolves its range and pages over the blocks that scan visits: a page
-// always ends on a block boundary, at target, at the range end, or before the block that exceeds
-// the budget.
-func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKind, scan scanFunc) (_ *QueryResponse, err error) {
+func prevBlock(block uint64, desc bool) uint64 {
+	if desc {
+		return block + 1
+	}
+	return block - 1
+}
+
+// run validates the range and pages over the blocks that scan visits: a page always ends on a
+// block boundary, at target, at the range end, or before the block that exceeds the per-page
+// time, object-count, or response-byte budget. Joined relations are built per block inside the
+// scan so their I/O and byte size are accounted for by the same budget.
+//
+// Unlike eth_getLogs and trace_filter, eth_query* does not reject ranges wider than
+// --rpc.blockrange.limit: MIP-16 supports open-ended paginated scans (such as omitted bounds or
+// "earliest" to "latest"), bounded per page by scanBudget, getLogsMaxResults, and maxResponseBytes.
+func (api *QueryAPIImpl) run(ctx context.Context, r *queryRequest, k queryKind, logUsesIndex bool, scan scanFunc) (_ *QueryResponse, err error) {
+	// MIP-16 mandates -32001 (Resource not found) rather than EIP-4444's 4444 when any block
+	// in the resolved range falls outside the method's availability window (pruned, unindexed,
+	// or beyond the chain tip).
 	defer func() {
 		if errors.Is(err, state.ErrPruned) {
 			err = &rpc.ResourceNotFoundError{Message: err.Error()}
 		}
 	}()
-	r, err := parseQueryRequest(raw, k)
-	if err != nil {
-		return nil, err
-	}
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
@@ -580,7 +789,9 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 	defer tx.Rollback()
 	// Committed view only: receipt reads must not wrap this tx in a newer execution overlay.
 	tx = rpchelper.PinToOverlay(tx, nil)
-	from, to, err := api.resolveQueryRange(ctx, tx, r)
+	from, to, err := api.resolveQueryRange(ctx, tx, r, func() (uint64, error) {
+		return api.queryAvailableFrom(ctx, tx, k, r, logUsesIndex)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -589,18 +800,40 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 	case "traces", "transfers":
 		err = api.checkBlockHistoryRangeAvailable(ctx, tx, low, high)
 	case "logs":
-		// The receipt and index requirements depend on the parsed topics.
+		// The receipt and index requirements depend on the parsed filter criteria.
 	default:
 		err = api.checkPruneBlocksRange(ctx, tx, low, high)
 	}
 	if err != nil {
 		return nil, err
 	}
-	if fields, ok := r.fields["transactions"]; ok && needsReceiptFields(fields) {
+	txSel, joinTxs := r.fields["transactions"]
+	joinTxs = joinTxs && k.primary != "transactions"
+	blkSel, joinBlocks := r.fields["blocks"]
+	joinBlocks = joinBlocks && k.primary != "blocks"
+
+	if sel, ok := r.fields["transactions"]; ok && needsReceiptFields(sel) {
 		if err := api.checkReceiptsAvailable(ctx, tx, low); err != nil {
 			return nil, err
 		}
 	}
+
+	var cfg *chain.Config
+	var commitmentHistory bool
+	needJoinTxReceipt := joinTxs && needsReceiptFields(txSel)
+	needJoinTxGasPrice := joinTxs && (txSel == nil || txSel["gasPrice"])
+	needJoinBlockSize := joinBlocks && (blkSel == nil || blkSel["size"])
+	if joinTxs {
+		if cfg, err = api.chainConfig(ctx, tx); err != nil {
+			return nil, err
+		}
+		if needJoinTxReceipt {
+			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
+				return nil, err
+			}
+		}
+	}
+
 	start := time.Now()
 	budget := api.scanBudget
 	if budget <= 0 {
@@ -615,29 +848,186 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 		}
 	}
 	deadline := start.Add(budget)
+
+	primarySel := r.fields[k.primary]
 	var page []queryObject
+	var joinedTxs []queryObject
+	var joinedBlocks []queryObject
+	var pageBytes int
 	cursor, done := to, false
-	err = scan(ctx, tx, r, from, to, deadline, func(block uint64, objs []queryObject) (bool, error) {
-		if api.maxObjects > 0 && len(objs) > api.maxObjects {
+
+	stopAt := func(block uint64) {
+		cursor, done = block, true
+	}
+
+	err = scan(ctx, tx, r, from, to, deadline, func(block uint64, blockObjs []queryObject) (bool, error) {
+		// MIP-16 mandates -32005 (EIP-1474 Limit exceeded) when a single block exceeds the server's
+		// budget and cannot be returned whole; once at least one block has completed, return the
+		// page ending at the previous block instead.
+		if api.getLogsMaxResults > 0 && len(page)+len(blockObjs) > api.getLogsMaxResults {
 			if block == from {
-				return true, &rpc.CustomError{Code: -32005, Message: "query exceeds the server budget within its first block"}
+				return true, &rpc.CustomError{
+					Code:    rpc.ErrCodeServerOverloaded,
+					Message: fmt.Sprintf("block %d matched %d %s, exceeding server limit of %d; narrow your filter", block, len(blockObjs), k.primary, api.getLogsMaxResults),
+				}
 			}
-			cursor, done = block+1, true
-			if !r.desc {
-				cursor = block - 1
-			}
+			cursor, done = prevBlock(block, r.desc), true
 			return true, nil
 		}
-		page = objs
+
+		blockBytes := 0
+		if api.maxResponseBytes > 0 {
+			for _, o := range blockObjs {
+				blockBytes += estimateQueryObjectBytes(o, primarySel)
+			}
+			if pageBytes+blockBytes > api.maxResponseBytes {
+				if block == from {
+					return true, &rpc.CustomError{
+						Code:    rpc.ErrCodeServerOverloaded,
+						Message: fmt.Sprintf("block %d response size exceeds server limit of %d bytes; narrow your filter or select fewer fields", block, api.maxResponseBytes),
+					}
+				}
+				cursor, done = prevBlock(block, r.desc), true
+				return true, nil
+			}
+		}
+
+		var blkJoinedTxs []queryObject
+		var blkJoinedBlock *queryObject
+		if len(blockObjs) > 0 && (joinTxs || joinBlocks) {
+			var header *types.Header
+			var fullBlock *types.Block
+			if joinTxs {
+				unique := 0
+				for i := range blockObjs {
+					if i == 0 || blockObjs[i-1].txIndex != blockObjs[i].txIndex {
+						unique++
+					}
+				}
+				needPostState := needJoinTxReceipt && receipts.PostStateCalculated(cfg, block, commitmentHistory, api._blockReader)
+				var blockHash common.Hash
+				if unique > 4 || api.remoteBlocks || needPostState {
+					if fullBlock, err = api.queryBlock(ctx, tx, block); err != nil {
+						return true, err
+					}
+					header, blockHash = fullBlock.HeaderNoCopy(), fullBlock.Hash()
+				} else {
+					if header, fullBlock, err = api.logHeader(ctx, tx, block); err != nil {
+						return true, err
+					}
+					blockHash = header.Hash()
+				}
+				var cacheable bool
+				var blockReceipts types.Receipts
+				if needPostState {
+					opts, err := api.receiptsOpts(tx)
+					if err != nil {
+						return true, err
+					}
+					if blockReceipts, err = api.receiptsGenerator.GetReceipts(ctx, cfg, tx, fullBlock, opts); err != nil {
+						return true, err
+					}
+				} else if needJoinTxReceipt {
+					cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
+				}
+				blkJoinedTxs = make([]queryObject, 0, unique)
+				for i, o := range blockObjs {
+					if i > 0 && blockObjs[i-1].txIndex == o.txIndex {
+						continue
+					}
+					if err := ctx.Err(); err != nil {
+						return true, err
+					}
+					if block != from && !time.Now().Before(deadline) {
+						cursor, done = prevBlock(block, r.desc), true
+						return true, nil
+					}
+					txn, err := api.logTxn(ctx, tx, block, o.txIndex, fullBlock)
+					if err != nil {
+						return true, err
+					}
+					var preloaded *types.Receipt
+					if o.txIndex < len(blockReceipts) {
+						preloaded = blockReceipts[o.txIndex]
+					}
+					rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needJoinTxReceipt, needJoinTxGasPrice, cacheable, preloaded)
+					if err != nil {
+						return true, err
+					}
+					txObj := queryObject{parts: [2]jsonstream.Marshaler{rpcTx, receipt}}
+					if api.maxResponseBytes > 0 {
+						blockBytes += estimateQueryObjectBytes(txObj, txSel)
+						if pageBytes+blockBytes > api.maxResponseBytes {
+							if block == from {
+								return true, &rpc.CustomError{
+									Code:    rpc.ErrCodeServerOverloaded,
+									Message: fmt.Sprintf("block %d response size exceeds server limit of %d bytes; narrow your filter or select fewer fields", block, api.maxResponseBytes),
+								}
+							}
+							cursor, done = prevBlock(block, r.desc), true
+							return true, nil
+						}
+					}
+					blkJoinedTxs = append(blkJoinedTxs, txObj)
+				}
+			}
+			if joinBlocks {
+				if err := ctx.Err(); err != nil {
+					return true, err
+				}
+				if block != from && !time.Now().Before(deadline) {
+					cursor, done = prevBlock(block, r.desc), true
+					return true, nil
+				}
+				if header == nil {
+					if header, fullBlock, err = api.logHeader(ctx, tx, block); err != nil {
+						return true, err
+					}
+				}
+				bObj, err := api.blockObjectFromHeader(ctx, tx, header, fullBlock, needJoinBlockSize)
+				if err != nil {
+					return true, err
+				}
+				qo := queryObject{parts: [2]jsonstream.Marshaler{bObj}}
+				if api.maxResponseBytes > 0 {
+					blockBytes += estimateQueryObjectBytes(qo, blkSel)
+					if pageBytes+blockBytes > api.maxResponseBytes {
+						if block == from {
+							return true, &rpc.CustomError{
+								Code:    rpc.ErrCodeServerOverloaded,
+								Message: fmt.Sprintf("block %d response size exceeds server limit of %d bytes; narrow your filter or select fewer fields", block, api.maxResponseBytes),
+							}
+						}
+						cursor, done = prevBlock(block, r.desc), true
+						return true, nil
+					}
+				}
+				blkJoinedBlock = &qo
+			}
+		}
+
+		page = append(page, blockObjs...)
+		joinedTxs = append(joinedTxs, blkJoinedTxs...)
+		if blkJoinedBlock != nil {
+			joinedBlocks = append(joinedBlocks, *blkJoinedBlock)
+		}
+		pageBytes += blockBytes
+
 		if (r.target > 0 && uint64(len(page)) >= r.target) || !time.Now().Before(deadline) {
 			cursor, done = block, true
 		}
 		return done, nil
-	})
+	}, stopAt)
 	if err != nil {
 		return nil, err
 	}
-	res := &QueryResponse{Data: map[string]queryList{k.primary: newQueryList(k.primary, r.fields[k.primary], page)}}
+	res := &QueryResponse{Data: map[string]queryList{k.primary: newQueryList(k.primary, primarySel, page)}}
+	if joinTxs {
+		res.Data["transactions"] = newQueryList("transactions", txSel, joinedTxs)
+	}
+	if joinBlocks {
+		res.Data["blocks"] = newQueryList("blocks", blkSel, joinedBlocks)
+	}
 	if res.FromBlock, err = api.blockRef(ctx, tx, from); err != nil {
 		return nil, err
 	}
@@ -657,117 +1047,27 @@ func (api *QueryAPIImpl) run(ctx context.Context, raw json.RawMessage, k queryKi
 			return nil, err
 		}
 	}
-	if sel, ok := r.fields["transactions"]; ok && k.primary != "transactions" {
-		cfg, err := api.chainConfig(ctx, tx)
-		if err != nil {
-			return nil, err
-		}
-		needReceipt := needsReceiptFields(sel)
-		needGasPrice := sel == nil || sel["gasPrice"]
-		var commitmentHistory bool
-		if needReceipt {
-			if commitmentHistory, err = api.commitmentHistoryEnabled(tx); err != nil {
-				return nil, err
-			}
-		}
-		var txs []queryObject
-		for i := 0; i < len(page); {
-			blkNum := page[i].block
-			j := i
-			unique := 0
-			for ; j < len(page) && page[j].block == blkNum; j++ {
-				if j == i || page[j-1].txIndex != page[j].txIndex {
-					unique++
-				}
-			}
-			needPostState := needReceipt && receipts.PostStateCalculated(cfg, blkNum, commitmentHistory, api._blockReader)
-			var header *types.Header
-			var block *types.Block
-			var blockHash common.Hash
-			if unique > 4 || api.remoteBlocks || needPostState {
-				if block, err = api.queryBlock(ctx, tx, blkNum); err != nil {
-					return nil, err
-				}
-				header, blockHash = block.HeaderNoCopy(), block.Hash()
-			} else {
-				if header, err = api.header(ctx, tx, blkNum); err != nil {
-					return nil, err
-				}
-				blockHash = header.Hash()
-			}
-			var cacheable bool
-			var blockReceipts types.Receipts
-			if needPostState {
-				opts, err := api.receiptsOpts(tx)
-				if err != nil {
-					return nil, err
-				}
-				if blockReceipts, err = api.receiptsGenerator.GetReceipts(ctx, cfg, tx, block, opts); err != nil {
-					return nil, err
-				}
-			} else if needReceipt {
-				cacheable = api.receiptsGenerator.ReceiptCacheable(ctx, tx, header)
-			}
-			for m := i; m < j; m++ {
-				if m > i && page[m-1].txIndex == page[m].txIndex {
-					continue
-				}
-				o := page[m]
-				txn, err := api.queryTxn(ctx, tx, blkNum, o.txIndex, block)
-				if err != nil {
-					return nil, err
-				}
-				var preloaded *types.Receipt
-				if o.txIndex < len(blockReceipts) {
-					preloaded = blockReceipts[o.txIndex]
-				}
-				rpcTx, receipt, err := api.txObjectsFromHeader(ctx, tx, cfg, header, blockHash, txn, o.txIndex, o.txNum, needReceipt, needGasPrice, cacheable, preloaded)
-				if err != nil {
-					return nil, err
-				}
-				txs = append(txs, queryObject{parts: [2]jsonstream.Marshaler{rpcTx, receipt}})
-			}
-			i = j
-		}
-		res.Data["transactions"] = newQueryList("transactions", sel, txs)
-	}
-	if sel, ok := r.fields["blocks"]; ok && k.primary != "blocks" {
-		needSize := sel == nil || sel["size"]
-		var blocks []queryObject
-		for i, o := range page {
-			if i > 0 && page[i-1].block == o.block {
-				continue
-			}
-			obj, err := api.blockObject(ctx, tx, o.block, needSize)
-			if err != nil {
-				return nil, err
-			}
-			blocks = append(blocks, queryObject{parts: [2]jsonstream.Marshaler{obj}})
-		}
-		res.Data["blocks"] = newQueryList("blocks", sel, blocks)
-	}
 	return res, nil
 }
 
-func (api *QueryAPIImpl) blockObject(ctx context.Context, tx kv.TemporalTx, n uint64, needSize bool) (queryBlockObj, error) {
-	h, err := api.header(ctx, tx, n)
-	if err != nil {
-		return queryBlockObj{}, err
-	}
-	return api.blockObjectFromHeader(ctx, tx, h, needSize)
-}
-
-func (api *QueryAPIImpl) blockObjectFromHeader(ctx context.Context, tx kv.TemporalTx, h *types.Header, needSize bool) (queryBlockObj, error) {
+func (api *QueryAPIImpl) blockObjectFromHeader(ctx context.Context, tx kv.TemporalTx, h *types.Header, block *types.Block, needSize bool) (queryBlockObj, error) {
 	hash := h.Hash()
 	head := ethapi.RPCMarshalHeader(h, hash)
 	if !needSize {
 		return queryBlockObj{head: head}, nil
 	}
-	block, err := api.queryBlockByHash(ctx, tx, hash, h.Number.Uint64())
+	if block != nil {
+		sz := hexutil.Uint64(block.Size())
+		return queryBlockObj{head: head, size: &sz}, nil
+	}
+	b, err := api.readBlockTxnHashes(ctx, tx, hash, h.Number.Uint64())
 	if err != nil {
 		return queryBlockObj{}, err
 	}
-	sz := hexutil.Uint64(block.Size())
+	if b == nil {
+		return queryBlockObj{}, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", h.Number.Uint64())}
+	}
+	sz := hexutil.Uint64(b.size)
 	return queryBlockObj{head: head, size: &sz}, nil
 }
 
@@ -847,27 +1147,31 @@ func (api *QueryAPIImpl) scanIndexWindows(ctx context.Context, from, to uint64, 
 
 // QueryBlocks implements eth_queryBlocks.
 func (api *QueryAPIImpl) QueryBlocks(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
-	return api.run(ctx, req, queryKind{primary: "blocks", filters: []string{"miner"}}, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
-		minerOK, err := r.addressFilter("miner")
-		if err != nil {
-			return err
-		}
+	k := queryKind{primary: "blocks", filters: []string{"miner"}}
+	r, err := parseQueryRequest(req, k)
+	if err != nil {
+		return nil, err
+	}
+	minerOK, _, err := r.addressFilter("miner", api.logQueryLimit)
+	if err != nil {
+		return nil, err
+	}
+	return api.run(ctx, r, k, false, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc, _ stopAtFunc) error {
 		sel := r.fields["blocks"]
 		needSize := sel == nil || sel["size"]
-		var page []queryObject
 		return scanBlockRange(ctx, from, to, r.desc, func(b uint64) (bool, error) {
-			h, err := api.header(ctx, tx, b)
+			h, fullBlock, err := api.logHeader(ctx, tx, b)
 			if err != nil {
 				return true, err
 			}
 			if minerOK(h.Coinbase) {
-				obj, err := api.blockObjectFromHeader(ctx, tx, h, needSize)
+				obj, err := api.blockObjectFromHeader(ctx, tx, h, fullBlock, needSize)
 				if err != nil {
 					return true, err
 				}
-				page = append(page, queryObject{block: b, parts: [2]jsonstream.Marshaler{obj}})
+				return visit(b, []queryObject{{block: b, parts: [2]jsonstream.Marshaler{obj}}})
 			}
-			return visit(b, page)
+			return visit(b, nil)
 		})
 	})
 }
@@ -898,22 +1202,25 @@ func parseTopicsFilter(v json.RawMessage) ([][]common.Hash, error) {
 // logs of each candidate block are matched exactly as eth_getLogs matches them.
 func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
 	k := queryKind{primary: "logs", relations: []string{"transactions", "blocks"}, filters: []string{"address", "topics"}}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
-		var crit filters.FilterCriteria
-		var err error
-		if v, ok := r.filter["address"]; ok {
-			if crit.Addresses, err = oneOrMany[common.Address](v); err != nil {
-				return err
-			}
+	r, err := parseQueryRequest(req, k)
+	if err != nil {
+		return nil, err
+	}
+	var crit filters.FilterCriteria
+	if v, ok := r.filter["address"]; ok {
+		if crit.Addresses, err = oneOrMany[common.Address](v); err != nil {
+			return nil, err
 		}
-		if v, ok := r.filter["topics"]; ok {
-			if crit.Topics, err = parseTopicsFilter(v); err != nil {
-				return err
-			}
+	}
+	if v, ok := r.filter["topics"]; ok {
+		if crit.Topics, err = parseTopicsFilter(v); err != nil {
+			return nil, err
 		}
-		if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
-			return err
-		}
+	}
+	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
+	return api.run(ctx, r, k, usesLogIndex(crit), func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc, stopAt stopAtFunc) error {
 		if err := api.checkLogsAvailable(ctx, tx, min(from, to), max(from, to), crit); err != nil {
 			return err
 		}
@@ -923,7 +1230,7 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 		}
 		match := types.NewLogFilter(crit.Addresses, crit.Topics)
 		windowed := len(logIndexClauses(crit)) > 1
-		var page []queryObject
+		var blockObjs []queryObject
 		var logs types.Logs
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
 			txNums, err := applyFiltersV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), crit, r.by())
@@ -936,6 +1243,7 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 			var block *types.Block
 			var txnHashes []common.Hash
 			var cacheable bool
+			blockObjs = blockObjs[:0]
 			for it.HasNext() {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -945,12 +1253,17 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 					return true, err
 				}
 				if blockChanged && header != nil {
-					if done, err := visit(header.Number.Uint64(), page); err != nil || done {
+					if done, err := visit(header.Number.Uint64(), blockObjs); err != nil || done {
 						return true, err
 					}
+					blockObjs = blockObjs[:0]
 				}
 				if blockChanged {
-					if header, block, err = api.queryHeaderAndBlock(ctx, tx, blockNum); err != nil {
+					if blockNum != from && !time.Now().Before(deadline) {
+						stopAt(prevBlock(blockNum, r.desc))
+						return true, nil
+					}
+					if header, block, err = api.logHeader(ctx, tx, blockNum); err != nil {
 						return true, err
 					}
 					txnHashes = nil
@@ -962,7 +1275,11 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 				if isSystemTxn {
 					continue
 				}
-				receipt, err := api.queryLogReceipt(ctx, tx, cfg, header, block, txnHashes, cacheable, txIndex, txNum)
+				if blockNum != from && !time.Now().Before(deadline) {
+					stopAt(prevBlock(blockNum, r.desc))
+					return true, nil
+				}
+				receipt, err := api.logReceipt(ctx, tx, cfg, header, block, nil, txnHashes, cacheable, txIndex, txNum)
 				if err != nil {
 					return true, err
 				}
@@ -971,42 +1288,21 @@ func (api *QueryAPIImpl) QueryLogs(ctx context.Context, req json.RawMessage) (*Q
 					slices.Reverse(logs)
 				}
 				for _, l := range logs {
-					page = append(page, queryObject{block: blockNum, txIndex: txIndex, txNum: txNum, parts: [2]jsonstream.Marshaler{l}})
+					blockObjs = append(blockObjs, queryObject{block: blockNum, txIndex: txIndex, txNum: txNum, parts: [2]jsonstream.Marshaler{l}})
 				}
 			}
 			if header != nil {
-				if done, err := visit(header.Number.Uint64(), page); err != nil || done {
+				if done, err := visit(header.Number.Uint64(), blockObjs); err != nil || done {
 					return true, err
 				}
+				blockObjs = blockObjs[:0]
 			}
 			if windowed && (header == nil || header.Number.Uint64() != winTo) {
-				return visit(winTo, page)
+				return visit(winTo, nil)
 			}
 			return false, nil
 		})
 	})
-}
-
-func (api *QueryAPIImpl) queryBlockByHash(ctx context.Context, tx kv.Tx, hash common.Hash, n uint64) (*types.Block, error) {
-	if api.blocksLRU != nil {
-		if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
-			return block, nil
-		}
-	}
-	block, _, err := api._blockReader.BlockWithSenders(ctx, tx, hash, n)
-	if err != nil {
-		return nil, err
-	}
-	if block == nil {
-		return nil, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
-	}
-	if block.Hash() != hash {
-		return nil, fmt.Errorf("block hash mismatch at height %d", n)
-	}
-	if api.blocksLRU != nil && block.Transactions().Len() > 0 {
-		api.blocksLRU.Add(hash, block)
-	}
-	return block, nil
 }
 
 func (api *QueryAPIImpl) queryBlock(ctx context.Context, tx kv.Tx, n uint64) (*types.Block, error) {
@@ -1017,68 +1313,14 @@ func (api *QueryAPIImpl) queryBlock(ctx context.Context, tx kv.Tx, n uint64) (*t
 	if !ok {
 		return nil, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
 	}
-	return api.queryBlockByHash(ctx, tx, hash, n)
-}
-
-// queryLogReceipt returns the receipt of one transaction as eth_getLogs reads it: from the receipt
-// cache, the persisted receipts, or by re-executing only that transaction without post-state.
-func (api *QueryAPIImpl) queryLogReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, block *types.Block, txnHashes []common.Hash, cacheable bool, txIndex int, txNum uint64) (*types.Receipt, error) {
-	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
-		return r, nil
-	}
-	var txn types.Transaction
-	var txnHash common.Hash
-	var err error
-	if txIndex >= 0 && txIndex < len(txnHashes) {
-		txnHash = txnHashes[txIndex]
-	} else if block != nil {
-		if txn, err = api.queryTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
-			return nil, err
-		}
-		txnHash = txn.Hash()
-	}
-	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txnHash, cacheable)
-	if err != nil || ok {
-		return r, err
-	}
-	if txn == nil {
-		if txn, err = api.queryTxn(ctx, tx, header.Number.Uint64(), txIndex, block); err != nil {
-			return nil, err
-		}
-	}
-	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
-}
-
-func (api *QueryAPIImpl) queryTxReceipt(ctx context.Context, tx kv.TemporalTx, cfg *chain.Config, header *types.Header, txn types.Transaction, txIndex int, txNum uint64, cacheable bool) (*types.Receipt, error) {
-	if r, ok := api.receiptsGenerator.TryGetCachedReceipt(header.Hash(), txNum, txIndex); ok {
-		return r, nil
-	}
-	r, ok, err := api.receiptsGenerator.PersistedReceipt(ctx, tx, header, txIndex, txNum, txn.Hash(), cacheable)
-	if err != nil || ok {
-		return r, err
-	}
-	return api.receiptsGenerator.GetReceipt(ctx, cfg, tx, header, txn, txIndex, txNum, nil)
-}
-
-// callTreeTxNums returns the txNums of blocks [begin, end] that the call-tree index clauses select, in
-// the given order, the way applyFiltersV3 queries the log indexes.
-func callTreeTxNums(ctx context.Context, txNumsReader rawdbv3.TxNumsReader, tx kv.TemporalTx, begin, end uint64, clauses [][]kv.IndexKey, by order.By) (stream.U64, error) {
-	var from uint64
-	if begin > 0 {
-		var err error
-		if from, err = txNumsReader.Min(ctx, tx, begin); err != nil {
-			return nil, err
-		}
-	}
-	to, err := txNumsReader.Max(ctx, tx, end)
+	block, err := api.readBlock(ctx, tx, hash, n, false)
 	if err != nil {
 		return nil, err
 	}
-	q := kv.IndexQuery{Clauses: clauses, FromTs: int(from), ToTs: int(to + 1), Asc: by}
-	if by == order.Desc {
-		q.FromTs, q.ToTs = int(to), int(from)-1
+	if block == nil {
+		return nil, &rpc.ResourceNotFoundError{Message: fmt.Sprintf("block %d not found", n)}
 	}
-	return tx.IndexJoin(q)
+	return block, nil
 }
 
 var queryReceiptFields = queryJSONFieldNames(reflect.TypeFor[ethutils.RPCReceipt](), "logs", "transactionHash", "blockHash", "blockNumber", "transactionIndex", "from", "to", "type")
@@ -1108,7 +1350,7 @@ func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.Temporal
 		}
 		if preloaded != nil {
 			r = preloaded
-		} else if r, err = api.queryTxReceipt(ctx, tx, cfg, header, txn, i, txNum, cacheable); err != nil {
+		} else if r, err = api.logReceipt(ctx, tx, cfg, header, nil, txn, nil, cacheable, i, txNum); err != nil {
 			return nil, nil, err
 		}
 		gasUsed = r.GasUsed
@@ -1126,46 +1368,74 @@ func (api *QueryAPIImpl) txObjectsFromHeader(ctx context.Context, tx kv.Temporal
 	return rpcTx, rpcReceipt, nil
 }
 
-func callTreeClauses(r *queryRequest) ([][]kv.IndexKey, error) {
+type callFilterSet struct {
+	fromOK       func(common.Address) bool
+	toOK         func(*common.Address) bool
+	selectorOK   func([]byte) bool
+	fromFiltered bool
+	clauses      [][]kv.IndexKey
+}
+
+func parseCallFilters(r *queryRequest, limit int) (*callFilterSet, error) {
+	fromOK, fromAddrs, err := r.addressFilter("from", limit)
+	if err != nil {
+		return nil, err
+	}
+	toOK, toAddrs, err := r.addressFilter("to", limit)
+	if err != nil {
+		return nil, err
+	}
+	selectorOK, err := selectorFilter(r, limit)
+	if err != nil {
+		return nil, err
+	}
+	clauses := callTreeClauses(fromAddrs, toAddrs)
+	_, fromSet := r.filter["from"]
+	_, toSet := r.filter["to"]
+	return &callFilterSet{
+		fromOK:       fromOK,
+		toOK:         func(a *common.Address) bool { return (a == nil && !toSet) || (a != nil && toOK(*a)) },
+		selectorOK:   selectorOK,
+		fromFiltered: fromSet,
+		clauses:      clauses,
+	}, nil
+}
+
+func callTreeClauses(fromAddrs, toAddrs []common.Address) [][]kv.IndexKey {
 	var clauses [][]kv.IndexKey
 	for _, pair := range []struct {
-		name string
-		idx  kv.InvertedIdx
-	}{{"from", kv.TracesFromIdx}, {"to", kv.TracesToIdx}} {
-		v, ok := r.filter[pair.name]
-		if !ok {
+		addrs []common.Address
+		idx   kv.InvertedIdx
+	}{{fromAddrs, kv.TracesFromIdx}, {toAddrs, kv.TracesToIdx}} {
+		if len(pair.addrs) == 0 {
 			continue
 		}
-		addrs, err := oneOrMany[common.Address](v)
-		if err != nil {
-			return nil, err
-		}
-		clause := make([]kv.IndexKey, len(addrs))
-		for i, a := range addrs {
+		clause := make([]kv.IndexKey, len(pair.addrs))
+		for i, a := range pair.addrs {
 			clause[i] = kv.IndexKey{Idx: pair.idx, Key: a[:]}
 		}
 		clauses = append(clauses, clause)
 	}
-	return clauses, nil
+	return clauses
 }
 
 // QueryTransactions implements eth_queryTransactions.
 func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMessage) (*QueryResponse, error) {
 	k := queryKind{primary: "transactions", relations: []string{"blocks"}, filters: []string{"from", "to", "selector"}}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, _ time.Time, visit visitFunc) error {
-		fromOK, toOK, selectorOK, err := callFilters(r)
-		if err != nil {
-			return err
-		}
-		clauses, err := callTreeClauses(r)
-		if err != nil {
-			return err
-		}
+	r, err := parseQueryRequest(req, k)
+	if err != nil {
+		return nil, err
+	}
+	cf, err := parseCallFilters(r, api.logQueryLimit)
+	if err != nil {
+		return nil, err
+	}
+	return api.run(ctx, r, k, false, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc, stopAt stopAtFunc) error {
 		cfg, err := api.chainConfig(ctx, tx)
 		if err != nil {
 			return err
 		}
-		_, fromFiltered := r.filter["from"]
+		clauses := cf.clauses
 		if len(clauses) > 0 {
 			// A pruned trace index cannot exclude a transaction in a retained body.
 			if err := api.checkPruneTransactionHistory(ctx, tx, min(from, to)); errors.Is(err, state.ErrPruned) {
@@ -1197,14 +1467,14 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			}
 			return &blockReceiptState{cacheable: api.receiptsGenerator.ReceiptCacheable(ctx, tx, block.HeaderNoCopy())}
 		}
-		var page []queryObject
+		var blockObjs []queryObject
 		add := func(block *types.Block, i int, txNum uint64, rs *blockReceiptState) error {
 			txn := block.Transactions()[i]
-			if !toOK(txn.GetTo()) || !selectorOK(txn.GetData()) {
+			if !cf.toOK(txn.GetTo()) || !cf.selectorOK(txn.GetData()) {
 				return nil
 			}
-			if fromFiltered {
-				if sender, ok := txn.GetSender(); ok && !sender.IsZero() && !fromOK(sender.Value()) {
+			if cf.fromFiltered {
+				if sender, ok := txn.GetSender(); ok && !sender.IsZero() && !cf.fromOK(sender.Value()) {
 					return nil
 				}
 			}
@@ -1227,13 +1497,14 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			if err != nil {
 				return err
 			}
-			if fromOK(rpcTx.From) {
-				page = append(page, queryObject{block: block.NumberU64(), txIndex: i, txNum: txNum, parts: [2]jsonstream.Marshaler{rpcTx, receipt}})
+			if cf.fromOK(rpcTx.From) {
+				blockObjs = append(blockObjs, queryObject{block: block.NumberU64(), txIndex: i, txNum: txNum, parts: [2]jsonstream.Marshaler{rpcTx, receipt}})
 			}
 			return nil
 		}
 		if len(clauses) == 0 {
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
+				blockObjs = blockObjs[:0]
 				block, err := api.queryBlock(ctx, tx, n)
 				if err != nil {
 					return true, err
@@ -1245,6 +1516,10 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				rs := receiptCtx(block)
 				txns := block.Transactions()
 				for k := range txns {
+					if n != from && !time.Now().Before(deadline) {
+						stopAt(prevBlock(n, r.desc))
+						return true, nil
+					}
 					i := k
 					if r.desc {
 						i = len(txns) - 1 - k
@@ -1253,12 +1528,12 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 						return true, err
 					}
 				}
-				return visit(n, page)
+				return visit(n, blockObjs)
 			})
 		}
 		windowed := len(clauses) > 1
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
-			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
+			txNums, err := applyIndexClausesV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
 			if err != nil {
 				return true, err
 			}
@@ -1266,6 +1541,7 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 			defer it.Close()
 			var block *types.Block
 			var rs *blockReceiptState
+			blockObjs = blockObjs[:0]
 			for it.HasNext() {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -1275,11 +1551,16 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 					return true, err
 				}
 				if blockChanged && block != nil {
-					if done, err := visit(block.NumberU64(), page); err != nil || done {
+					if done, err := visit(block.NumberU64(), blockObjs); err != nil || done {
 						return true, err
 					}
+					blockObjs = blockObjs[:0]
 				}
 				if blockChanged {
+					if blockNum != from && !time.Now().Before(deadline) {
+						stopAt(prevBlock(blockNum, r.desc))
+						return true, nil
+					}
 					if block, err = api.queryBlock(ctx, tx, blockNum); err != nil {
 						return true, err
 					}
@@ -1288,24 +1569,29 @@ func (api *QueryAPIImpl) QueryTransactions(ctx context.Context, req json.RawMess
 				if isSystemTxn {
 					continue
 				}
+				if blockNum != from && !time.Now().Before(deadline) {
+					stopAt(prevBlock(blockNum, r.desc))
+					return true, nil
+				}
 				if err := add(block, txIndex, txNum, rs); err != nil {
 					return true, err
 				}
 			}
 			if block != nil {
-				if done, err := visit(block.NumberU64(), page); err != nil || done {
+				if done, err := visit(block.NumberU64(), blockObjs); err != nil || done {
 					return true, err
 				}
+				blockObjs = blockObjs[:0]
 			}
 			if windowed && (block == nil || block.NumberU64() != winTo) {
-				return visit(winTo, page)
+				return visit(winTo, nil)
 			}
 			return false, nil
 		})
 	})
 }
 
-func selectorFilter(r *queryRequest) (func([]byte) bool, error) {
+func selectorFilter(r *queryRequest, limit int) (func([]byte) bool, error) {
 	v, set := r.filter["selector"]
 	if !set {
 		return func([]byte) bool { return true }, nil
@@ -1314,13 +1600,30 @@ func selectorFilter(r *queryRequest) (func([]byte) bool, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkQueryFilterLimit(len(selectors), limit); err != nil {
+		return nil, err
+	}
 	for _, sel := range selectors {
 		if len(sel) != 4 {
 			return nil, invalidQuery("selector must be 4 bytes")
 		}
 	}
+	if len(selectors) == 1 {
+		target := [4]byte(selectors[0])
+		return func(input []byte) bool {
+			return len(input) >= 4 && [4]byte(input[:4]) == target
+		}, nil
+	}
+	allowed := make(map[[4]byte]struct{}, len(selectors))
+	for _, sel := range selectors {
+		allowed[[4]byte(sel)] = struct{}{}
+	}
 	return func(input []byte) bool {
-		return len(input) >= 4 && slices.ContainsFunc(selectors, func(s hexutil.Bytes) bool { return bytes.Equal(s, input[:4]) })
+		if len(input) < 4 {
+			return false
+		}
+		_, ok := allowed[[4]byte(input[:4])]
+		return ok
 	}, nil
 }
 
@@ -1338,27 +1641,30 @@ type queryFrame struct {
 	traceAddress         []int
 }
 
-func callFilters(r *queryRequest) (func(common.Address) bool, func(*common.Address) bool, func([]byte) bool, error) {
-	fromOK, err := r.addressFilter("from")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	toOK, err := r.addressFilter("to")
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	selectorOK, err := selectorFilter(r)
-	_, toSet := r.filter["to"]
-	return fromOK, func(a *common.Address) bool { return a == nil && !toSet || a != nil && toOK(*a) }, selectorOK, err
-}
-
-func (r *queryRequest) addressFilter(name string) (func(common.Address) bool, error) {
+func (r *queryRequest) addressFilter(name string, limit int) (func(common.Address) bool, []common.Address, error) {
 	v, ok := r.filter[name]
 	if !ok {
-		return func(common.Address) bool { return true }, nil
+		return func(common.Address) bool { return true }, nil, nil
 	}
-	set, err := oneOrMany[common.Address](v)
-	return func(x common.Address) bool { return slices.Contains(set, x) }, err
+	addrs, err := oneOrMany[common.Address](v)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := checkQueryFilterLimit(len(addrs), limit); err != nil {
+		return nil, nil, err
+	}
+	if len(addrs) == 1 {
+		target := addrs[0]
+		return func(x common.Address) bool { return x == target }, addrs, nil
+	}
+	allowed := make(map[common.Address]struct{}, len(addrs))
+	for _, a := range addrs {
+		allowed[a] = struct{}{}
+	}
+	return func(x common.Address) bool {
+		_, ok := allowed[x]
+		return ok
+	}, addrs, nil
 }
 
 func (f *queryFrame) MarshalFastJSONTo(s *jsonstream.Stream) error {
@@ -1533,426 +1839,183 @@ func filterTraceFrames(
 	return out
 }
 
-// maxQueryTraceWorkers caps per-request parallel replay workers; total workers across all
-// concurrent eth_queryTraces/eth_queryTransfers calls are bounded by GOMAXPROCS/2 so
-// multi-tenant throughput and other RPCs are not starved.
-const maxQueryTraceWorkers = 4
-
-var queryTraceWorkersInUse atomic.Int64
-
-func acquireQueryTraceWorkers(want, maxTotal int) int {
-	if want <= 1 || maxTotal <= 1 {
-		return 0
-	}
-	for {
-		cur := queryTraceWorkersInUse.Load()
-		free := int64(maxTotal) - cur
-		if free <= 1 {
-			return 0
-		}
-		claim := min(int64(want), free)
-		if queryTraceWorkersInUse.CompareAndSwap(cur, cur+claim) {
-			return int(claim)
-		}
-	}
-}
-
-func releaseQueryTraceWorkers(n int) {
-	if n > 0 {
-		queryTraceWorkersInUse.Add(-int64(n))
-	}
-}
-
-// traceTxAt traces one transaction against the history state just before txNum, the way trace_filter
-// traces each transaction it selects, without per-opcode hooks since VmTrace is not collected.
-func (api *QueryAPIImpl) traceTxAt(ctx context.Context, tx kv.TemporalTx, engine protocolrules.EngineReader, blockCtx evmtypes.BlockContext, cfg *chain.Config, txNum uint64, txIndex int, txn types.Transaction, msg *types.Message) (*TraceCallResult, error) {
-	result := &TraceCallResult{Trace: []*ParityTrace{}}
-	var ot OeTracer
-	ot.config.IncludePrecompiles = true
-	ot.gasOnFailure = true
-	ot.r = result
-	ot.traceAddr = []int{}
-	tracer := ot.Tracer()
-	hooks := *tracer.Hooks
-	hooks.OnOpcodeV2 = nil
-	hooks.OnFaultV2 = nil
-	ibs := state.NewVersionedCall(state.NewHistoryReaderV3(tx, txNum)).WithTxContext(blockCtx.BlockNumber, txIndex)
-	defer ibs.Close()
-	evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), ibs, cfg, vm.Config{Tracer: &hooks})
-	gp := new(protocol.GasPool).AddGas(msg.Gas()).AddBlobGas(msg.BlobGas())
-	ibs.SetHooks(&hooks)
-	if hooks.OnTxStart != nil {
-		ot.OnTxStart(evm.GetVMContext(), txn, msg.From())
-	}
-	stop := context.AfterFunc(ctx, evm.Cancel)
-	var timer *time.Timer
-	if api.evmCallTimeout > 0 {
-		timer = time.AfterFunc(api.evmCallTimeout, evm.Cancel)
-	}
-	execResult, execErr := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
-	stop()
-	if timer != nil {
-		timer.Stop()
-	}
-	if evm.Cancelled() {
-		execErr = ctx.Err()
-		if execErr == nil {
-			execErr = fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
-		}
-	}
-	if execErr != nil {
-		if hooks.OnTxEndV2 != nil {
-			hooks.OnTxEndV2(nil, mdgas.TxnGasUsage{}, execErr)
-		}
-		return nil, execErr
-	}
-	if hooks.OnTxEndV2 != nil {
-		hooks.OnTxEndV2(execResult.ReceiptForTracing(), execResult.TxnGasUsage, nil)
-	}
-	return result, ethapi.FinalizeCallTx(ibs, evm.ChainRules())
-}
-
 type traceJob struct {
-	blockNum uint64
-	index    int
-	txNum    uint64
-	header   *types.Header
-	txn      types.Transaction
+	index int
+	txNum uint64
+	txn   types.Transaction
 }
 
-type jobBlock struct {
-	blockNum   uint64
-	start, end int
-}
-
-func groupJobBlocks(jobs []traceJob) []jobBlock {
-	var blocks []jobBlock
-	for i := 0; i < len(jobs); {
-		j := i + 1
-		for j < len(jobs) && jobs[j].blockNum == jobs[i].blockNum {
-			j++
-		}
-		blocks = append(blocks, jobBlock{blockNum: jobs[i].blockNum, start: i, end: j})
-		i = j
+// traceBlockJobs replays the selected transactions of one block using replayTxnsParallel (which
+// enforces read-tx limits, canonical/prune checks, and worker panic recovery) and falls back to
+// sequential replay on callerTx when parallel workers are unavailable or only one tx is selected.
+func (api *QueryAPIImpl) traceBlockJobs(
+	ctx context.Context,
+	callerTx kv.TemporalTx,
+	cfg *chain.Config,
+	engine protocolrules.EngineReader,
+	blockNum uint64,
+	header *types.Header,
+	block *types.Block,
+	jobs []traceJob,
+	desc, includeReverted bool,
+	cf *callFilterSet,
+	keep func(*queryFrame) bool,
+) ([][]queryFrame, error) {
+	if len(jobs) == 0 {
+		return nil, nil
 	}
-	return blocks
-}
-
-type traceWorkerState struct {
-	api        *QueryAPIImpl
-	engine     protocolrules.EngineReader
-	cfg        *chain.Config
-	lastNum    uint64
-	lastHeader *types.Header
-	lastBlock  *types.Block
-	lastHash   common.Hash
-	blockCtx   evmtypes.BlockContext
-	signer     *types.Signer
-	rules      *chain.Rules
-	desc       bool
-	includeRev bool
-	fromOK     func(common.Address) bool
-	toOK       func(*common.Address) bool
-	selectorOK func([]byte) bool
-	keep       func(*queryFrame) bool
-}
-
-func (w *traceWorkerState) traceOne(wctx context.Context, wtx kv.TemporalTx, j traceJob) ([]queryFrame, error) {
-	if w.lastHeader == nil || w.lastNum != j.blockNum {
-		h := j.header
-		var b *types.Block
-		if h == nil {
-			var err error
-			h, b, err = w.api.queryHeaderAndBlock(wctx, wtx, j.blockNum)
-			if err != nil {
-				return nil, err
-			}
-		}
-		w.lastNum, w.lastHeader, w.lastBlock, w.lastHash = j.blockNum, h, b, h.Hash()
-		w.blockCtx = transactions.NewEVMBlockContext(wctx, w.engine, h, wtx, w.api.viewReader(), w.cfg)
-		w.signer = types.MakeSigner(w.cfg, w.blockCtx.BlockNumber, w.blockCtx.Time)
-		w.rules = w.blockCtx.Rules(w.cfg)
-	}
-	txn := j.txn
-	if txn == nil {
+	if header == nil {
 		var err error
-		txn, err = w.api.queryTxn(wctx, wtx, j.blockNum, j.index, w.lastBlock)
+		header, block, err = api.logHeader(ctx, callerTx, blockNum)
 		if err != nil {
 			return nil, err
 		}
 	}
-	msg, err := txn.AsMessage(*w.signer, &w.blockCtx.BaseFee, w.rules)
-	if err != nil {
-		return nil, err
-	}
-	tr, err := w.api.traceTxAt(wctx, wtx, w.engine, w.blockCtx, w.cfg, j.txNum, j.index, txn, msg)
-	if err != nil {
-		return nil, err
-	}
-	var frameTx *types.FrameTransaction
-	if txn.Type() == types.FrameTxType {
-		frameTx, _ = txn.Unwrap().(*types.FrameTransaction)
-	}
-	return filterTraceFrames(w.lastHash, j.blockNum, txn.Hash(), j.index, tr.Trace, frameTx, w.desc, w.includeRev, w.fromOK, w.toOK, w.selectorOK, w.keep), nil
-}
-
-func (api *QueryAPIImpl) traceBatch(
-	ctx context.Context, callerTx kv.TemporalTx, cfg *chain.Config, jobs []traceJob, deadline time.Time,
-	prevCheckpoint uint64, hasCheckpoint bool,
-	desc, includeReverted bool,
-	fromOK func(common.Address) bool, toOK func(*common.Address) bool, selectorOK func([]byte) bool, keep func(*queryFrame) bool,
-	onBlock func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error),
-) (bool, error) {
-	blocks := groupJobBlocks(jobs)
-	out := make([][]queryFrame, len(jobs))
-	engine := api.engine()
-	newWorker := func() *traceWorkerState {
-		return &traceWorkerState{
-			api: api, engine: engine, cfg: cfg, desc: desc, includeRev: includeReverted,
-			fromOK: fromOK, toOK: toOK, selectorOK: selectorOK, keep: keep,
-		}
+	blockHash := header.Hash()
+	opts := oeTraceOpts{
+		config:       OeTracerConfig{IncludePrecompiles: true},
+		gasOnFailure: true,
+		timeout:      api.evmCallTimeout,
 	}
 
-	procs := runtime.GOMAXPROCS(0)
-	var claimed int
-	if !api.remoteBlocks {
-		claimed = acquireQueryTraceWorkers(min(maxQueryTraceWorkers, procs/4, len(jobs)), procs/2)
-	}
-	defer func() { releaseQueryTraceWorkers(claimed) }()
-	var wtxs []kv.TemporalTx
-	if claimed > 1 {
-		minJob := jobs[0]
-		if last := jobs[len(jobs)-1]; last.txNum < minJob.txNum {
-			minJob = last
-		}
-		anchorNum := max(jobs[0].blockNum, jobs[len(jobs)-1].blockNum)
-		anchorHash, err := canonicalHashAt(callerTx, anchorNum)
-		if err != nil {
-			return false, err
-		}
-		opened, err := beginReplayReadTxs(ctx, api.db, claimed)
-		if err == nil {
-			canonical := true
-			for _, wtx := range opened {
-				if _, herr := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, wtx, minJob.blockNum, minJob.txNum, api._txNumReader); herr != nil {
-					for _, o := range opened {
-						o.Rollback()
-					}
-					return false, herr
-				}
-				ok, cerr := stillCanonical(wtx, anchorNum, anchorHash)
-				if cerr != nil {
-					for _, o := range opened {
-						o.Rollback()
-					}
-					return false, cerr
-				}
-				if !ok {
-					canonical = false
-					break
-				}
-			}
-			if canonical {
-				wtxs = opened
-			} else {
-				for _, o := range opened {
-					o.Rollback()
-				}
-			}
-		} else if !errors.Is(err, errNoReplayReadTx) {
-			return false, err
-		}
-		if len(wtxs) == 0 {
-			releaseQueryTraceWorkers(claimed)
-			claimed = 0
-		}
-	}
-
-	if len(wtxs) > 0 {
-		jobErr := make([]error, len(jobs))
-		completed := make([]atomic.Bool, len(jobs))
-		progress := make(chan struct{}, 1)
-		var next atomic.Int64
-		var stop atomic.Bool
-		var firstErrIdx atomic.Int64
-		firstErrIdx.Store(int64(len(jobs)))
-		batchCtx, cancelBatch := context.WithCancel(ctx)
-		var wg sync.WaitGroup
-		for _, wtx := range wtxs {
-			wg.Add(1)
-			go func(wtx kv.TemporalTx) {
-				defer wg.Done()
-				defer wtx.Rollback()
-				w := newWorker()
-				for {
-					if stop.Load() || batchCtx.Err() != nil {
-						return
-					}
-					idx := int(next.Add(1)) - 1
-					if idx >= len(jobs) || int64(idx) >= firstErrIdx.Load() {
-						return
-					}
-					frames, err := w.traceOne(batchCtx, wtx, jobs[idx])
-					if err != nil {
-						jobErr[idx] = err
-						for cur := firstErrIdx.Load(); int64(idx) < cur; cur = firstErrIdx.Load() {
-							if firstErrIdx.CompareAndSwap(cur, int64(idx)) {
-								break
-							}
-						}
-					} else {
-						out[idx] = frames
-					}
-					completed[idx].Store(true)
-					select {
-					case progress <- struct{}{}:
-					default:
-					}
-				}
-			}(wtx)
-		}
-		workersDone := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(workersDone)
-		}()
-		defer func() {
-			stop.Store(true)
-			cancelBatch()
-			<-workersDone
-		}()
-
-		var timer *time.Timer
-		var timerC <-chan time.Time
-		defer func() {
-			if timer != nil {
-				timer.Stop()
-			}
-		}()
-		for consumed := 0; consumed < len(blocks); {
-			blk := blocks[consumed]
-			ready := true
-			for idx := blk.start; idx < blk.end; idx++ {
-				if !completed[idx].Load() {
-					ready = false
-					break
-				}
-			}
-			if !ready {
-				if (consumed > 0 || hasCheckpoint) && timer == nil {
-					timer = time.NewTimer(time.Until(deadline))
-					timerC = timer.C
-				}
-				select {
-				case <-progress:
-					continue
-				case <-timerC:
-					stop.Store(true)
-					cancelBatch()
-					if consumed > 0 {
-						return onBlock(blocks[consumed-1].blockNum, nil, nil)
-					}
-					return onBlock(prevCheckpoint, nil, nil)
-				case <-workersDone:
-					for idx := blk.start; idx < blk.end; idx++ {
-						if jobErr[idx] != nil {
-							return true, jobErr[idx]
-						}
-					}
-					for idx := blk.start; idx < blk.end; idx++ {
-						if !completed[idx].Load() {
-							if err := ctx.Err(); err != nil {
-								return true, err
-							}
-							return true, errors.New("trace worker stopped unexpectedly")
-						}
-					}
-				}
-			}
-			for idx := blk.start; idx < blk.end; idx++ {
-				if jobErr[idx] != nil {
-					return true, jobErr[idx]
-				}
-			}
-			done, err := onBlock(blk.blockNum, jobs[blk.start:blk.end], out[blk.start:blk.end])
-			consumed++
-			if err != nil || done {
-				return done, err
-			}
-		}
-		return false, nil
-	}
-
-	w := newWorker()
-	for bIdx, blk := range blocks {
-		blkCtx := ctx
-		var blkCancel context.CancelFunc
-		if bIdx > 0 || hasCheckpoint {
-			blkCtx, blkCancel = context.WithDeadline(ctx, deadline)
-		}
-		var blkErr error
-		for idx := blk.start; idx < blk.end; idx++ {
-			if err := blkCtx.Err(); err != nil {
-				blkErr = err
-				break
-			}
-			frames, err := w.traceOne(blkCtx, callerTx, jobs[idx])
+	traceOne := func(wctx context.Context, wtx kv.TemporalTx, blockCtx evmtypes.BlockContext, signer *types.Signer, rules *chain.Rules, j traceJob) ([]queryFrame, error) {
+		txn := j.txn
+		if txn == nil {
+			var err error
+			txn, err = api.logTxn(wctx, wtx, blockNum, j.index, block)
 			if err != nil {
-				blkErr = err
-				break
+				return nil, err
 			}
-			out[idx] = frames
 		}
-		if blkCancel != nil {
-			blkCancel()
+		msg, err := txn.AsMessage(*signer, &blockCtx.BaseFee, rules)
+		if err != nil {
+			return nil, err
 		}
-		if blkErr != nil {
-			if (bIdx > 0 || hasCheckpoint) && ctx.Err() == nil && errors.Is(blkErr, context.DeadlineExceeded) {
-				if bIdx > 0 {
-					return onBlock(blocks[bIdx-1].blockNum, nil, nil)
+		tr, err := api.traceHistoryTx(wctx, wtx, engine, blockCtx, cfg, j.txNum, j.index, txn, msg, opts)
+		if err != nil {
+			return nil, err
+		}
+		var frameTx *types.FrameTransaction
+		if txn.Type() == types.FrameTxType {
+			frameTx, _ = txn.Unwrap().(*types.FrameTransaction)
+		}
+		return filterTraceFrames(blockHash, blockNum, txn.Hash(), j.index, tr.Trace, frameTx, desc, includeReverted, cf.fromOK, cf.toOK, cf.selectorOK, keep), nil
+	}
+
+	results := make([][]queryFrame, len(jobs))
+	if len(jobs) > 1 && !api.remoteBlocks {
+		baseTxNum := min(jobs[0].txNum, jobs[len(jobs)-1].txNum)
+		workers := replayWorkerCount(runtime.GOMAXPROCS(0), len(jobs))
+		replay, err := replayTxnsParallel(ctx, api.db, callerTx, blockNum, baseTxNum, len(jobs), workers, len(jobs), func(wctx context.Context, wtx kv.TemporalTx) (func(int) error, error) {
+			blockCtx := transactions.NewEVMBlockContext(wctx, engine, header, wtx, api.viewReader(), cfg)
+			signer := types.MakeSigner(cfg, blockCtx.BlockNumber, blockCtx.Time)
+			rules := blockCtx.Rules(cfg)
+			return func(idx int) error {
+				frames, err := traceOne(wctx, wtx, blockCtx, signer, rules, jobs[idx])
+				if err != nil {
+					return err
 				}
-				return onBlock(prevCheckpoint, nil, nil)
-			}
-			return true, blkErr
+				results[idx] = frames
+				return nil
+			}, nil
+		})
+		if err == nil {
+			err = replay.Wait()
 		}
-		if done, err := onBlock(blk.blockNum, jobs[blk.start:blk.end], out[blk.start:blk.end]); err != nil || done {
-			return done, err
+		if err == nil {
+			return results, nil
+		}
+		if !errors.Is(err, errNoReplayReadTx) && !errors.Is(err, errBlockNotCanonical) {
+			return nil, err
 		}
 	}
-	return false, nil
+
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, callerTx, api.viewReader(), cfg)
+	signer := types.MakeSigner(cfg, blockCtx.BlockNumber, blockCtx.Time)
+	rules := blockCtx.Rules(cfg)
+	for i, j := range jobs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		frames, err := traceOne(ctx, callerTx, blockCtx, signer, rules, j)
+		if err != nil {
+			return nil, err
+		}
+		results[i] = frames
+	}
+	return results, nil
 }
 
 func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, primary string, keep func(*queryFrame) bool) (*QueryResponse, error) {
+	if !api.tracesEnabled {
+		return nil, &rpc.CustomError{
+			Code:    rpc.ErrCodeMethodNotSupported,
+			Message: fmt.Sprintf("eth_query%s%s requires the trace API to be enabled", strings.ToUpper(primary[:1]), primary[1:]),
+		}
+	}
 	k := queryKind{primary: primary, relations: []string{"transactions", "blocks"}, filters: []string{"from", "to", "selector", "includeReverted"}}
 	if primary == "transfers" {
 		k.filters = []string{"from", "to", "includeReverted"}
 	}
-	return api.run(ctx, req, k, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc) error {
-		fromOK, toOK, selectorOK, err := callFilters(r)
-		if err != nil {
-			return err
-		}
-		var includeReverted bool
-		if v, ok := r.filter["includeReverted"]; ok && json.Unmarshal(v, &includeReverted) != nil {
-			return invalidQuery("includeReverted must be a boolean")
-		}
-		clauses, err := callTreeClauses(r)
-		if err != nil {
-			return err
-		}
+	r, err := parseQueryRequest(req, k)
+	if err != nil {
+		return nil, err
+	}
+	cf, err := parseCallFilters(r, api.logQueryLimit)
+	if err != nil {
+		return nil, err
+	}
+	var includeReverted bool
+	if v, ok := r.filter["includeReverted"]; ok && json.Unmarshal(v, &includeReverted) != nil {
+		return nil, invalidQuery("includeReverted must be a boolean")
+	}
+	return api.run(ctx, r, k, false, func(ctx context.Context, tx kv.TemporalTx, r *queryRequest, from, to uint64, deadline time.Time, visit visitFunc, stopAt stopAtFunc) error {
 		cfg, err := api.chainConfig(ctx, tx)
 		if err != nil {
 			return err
 		}
-		var page []queryObject
-		if len(clauses) == 0 {
-			var jobs []traceJob
-			var lastVisited uint64
-			var hasVisited bool
-			visitBlock := func(b uint64) (bool, error) {
-				lastVisited, hasVisited = b, true
-				return visit(b, page)
+		engine := api.engine()
+		var blockObjs []queryObject
+		flushBlock := func(blockNum uint64, header *types.Header, block *types.Block, jobs []traceJob) (bool, error) {
+			if len(jobs) == 0 {
+				return visit(blockNum, nil)
 			}
+			blkCtx := ctx
+			var blkCancel context.CancelFunc
+			if blockNum != from {
+				if !time.Now().Before(deadline) {
+					stopAt(prevBlock(blockNum, r.desc))
+					return true, nil
+				}
+				blkCtx, blkCancel = context.WithDeadline(ctx, deadline)
+			}
+			results, err := api.traceBlockJobs(blkCtx, tx, cfg, engine, blockNum, header, block, jobs, r.desc, includeReverted, cf, keep)
+			if blkCancel != nil {
+				blkCancel()
+			}
+			if err != nil {
+				if blockNum != from && ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
+					stopAt(prevBlock(blockNum, r.desc))
+					return true, nil
+				}
+				return true, err
+			}
+			blockObjs = blockObjs[:0]
+			for idx, job := range jobs {
+				for j := range results[idx] {
+					blockObjs = append(blockObjs, queryObject{
+						block:   blockNum,
+						txIndex: job.index,
+						txNum:   job.txNum,
+						parts:   [2]jsonstream.Marshaler{&results[idx][j]},
+					})
+				}
+			}
+			return visit(blockNum, blockObjs)
+		}
+
+		if len(cf.clauses) == 0 {
+			var jobs []traceJob
 			return scanBlockRange(ctx, from, to, r.desc, func(n uint64) (bool, error) {
 				block, err := api.queryBlock(ctx, tx, n)
 				if err != nil {
@@ -1960,7 +2023,7 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 				}
 				txns := block.Transactions()
 				if len(txns) == 0 {
-					return visitBlock(n)
+					return visit(n, nil)
 				}
 				first, err := api._txNumReader.Min(ctx, tx, n)
 				if err != nil {
@@ -1974,66 +2037,24 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 					if r.desc {
 						i = len(txns) - 1 - k
 					}
-					jobs = append(jobs, traceJob{blockNum: n, index: i, txNum: first + 1 + uint64(i), header: header, txn: txns[i]})
+					jobs = append(jobs, traceJob{index: i, txNum: first + 1 + uint64(i), txn: txns[i]})
 				}
-				return api.traceBatch(ctx, tx, cfg, jobs, deadline, lastVisited, hasVisited, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
-					if blockJobs == nil {
-						_, err := visitBlock(blockNum)
-						return true, err
-					}
-					for idx, job := range blockJobs {
-						for j := range blockResults[idx] {
-							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
-						}
-					}
-					return visitBlock(blockNum)
-				})
+				return flushBlock(n, header, block, jobs)
 			})
 		}
-		txCap := 128
-		if r.target > 0 && r.target < 128 {
-			txCap = max(int(r.target), 16)
-		}
+
 		var jobs []traceJob
-		windowed := len(clauses) > 1
+		windowed := len(cf.clauses) > 1
 		return api.scanIndexWindows(ctx, from, to, r.desc, windowed, func(winFrom, winTo uint64) (bool, error) {
-			txNums, err := callTreeTxNums(ctx, api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), clauses, r.by())
+			txNums, err := applyIndexClausesV3(api._txNumReader, tx, min(winFrom, winTo), max(winFrom, winTo), cf.clauses, r.by())
 			if err != nil {
 				return true, err
 			}
 			it := rawdbv3.TxNums2BlockNumsFrom(ctx, tx, api._txNumReader, txNums, r.by(), winFrom)
 			defer it.Close()
-			var lastVisited uint64
-			var hasVisited bool
-			visitBlock := func(b uint64) (bool, error) {
-				lastVisited, hasVisited = b, true
-				return visit(b, page)
-			}
-			flush := func() (bool, error) {
-				if len(jobs) == 0 {
-					return false, nil
-				}
-				done, err := api.traceBatch(ctx, tx, cfg, jobs, deadline, lastVisited, hasVisited, r.desc, includeReverted, fromOK, toOK, selectorOK, keep, func(blockNum uint64, blockJobs []traceJob, blockResults [][]queryFrame) (bool, error) {
-					if blockJobs == nil {
-						_, err := visitBlock(blockNum)
-						return true, err
-					}
-					for idx, job := range blockJobs {
-						for j := range blockResults[idx] {
-							page = append(page, queryObject{block: blockNum, txIndex: job.index, txNum: job.txNum, parts: [2]jsonstream.Marshaler{&blockResults[idx][j]}})
-						}
-					}
-					return visitBlock(blockNum)
-				})
-				jobs = jobs[:0]
-				if err != nil || done {
-					return true, err
-				}
-				txCap = min(txCap*2, 256)
-				return false, nil
-			}
 			var lastBlock uint64
 			var hasBlock bool
+			jobs = jobs[:0]
 			for it.HasNext() {
 				if err := ctx.Err(); err != nil {
 					return true, err
@@ -2043,33 +2064,24 @@ func (api *QueryAPIImpl) queryFrames(ctx context.Context, req json.RawMessage, p
 					return true, err
 				}
 				if blockChanged && hasBlock {
-					if len(jobs) >= txCap || (len(jobs) > 0 && !time.Now().Before(deadline)) {
-						if done, err := flush(); err != nil || done {
-							return true, err
-						}
-					} else if len(jobs) == 0 {
-						if done, err := visitBlock(lastBlock); err != nil || done {
-							return true, err
-						}
+					if done, err := flushBlock(lastBlock, nil, nil, jobs); err != nil || done {
+						return true, err
 					}
+					jobs = jobs[:0]
 				}
 				lastBlock, hasBlock = blockNum, true
 				if !isSystemTxn {
-					jobs = append(jobs, traceJob{blockNum: blockNum, index: txIndex, txNum: txNum})
+					jobs = append(jobs, traceJob{index: txIndex, txNum: txNum})
 				}
 			}
-			if len(jobs) > 0 {
-				if done, err := flush(); err != nil || done {
+			if hasBlock {
+				if done, err := flushBlock(lastBlock, nil, nil, jobs); err != nil || done {
 					return true, err
 				}
+				jobs = jobs[:0]
 			}
-			if hasBlock && (!hasVisited || lastVisited != lastBlock) {
-				if done, err := visitBlock(lastBlock); err != nil || done {
-					return true, err
-				}
-			}
-			if windowed && (!hasVisited || lastVisited != winTo) {
-				return visitBlock(winTo)
+			if windowed && (!hasBlock || lastBlock != winTo) {
+				return visit(winTo, nil)
 			}
 			return false, nil
 		})
