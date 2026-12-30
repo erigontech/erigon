@@ -194,17 +194,18 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 	change := []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}
 	bal := types.BlockAccessList{
 		{Address: sender, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, NonceChanges: []*types.NonceChange{{Index: 1, Value: 2}}},
-		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
+		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Changes: change}, {Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
 		{Address: readOnly, StorageReads: []common.Hash{slotA.Value()}},
 	}
 
 	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: bal})
 
 	hash := keccak.Sum256
-	sa, sb := slotA.Value(), slotB.Value()
+	zero, sa, sb := accounts.NilKey.Value(), slotA.Value(), slotB.Value()
 	want := []prefetchItem{
 		{account: hash(sender[:])},
 		{account: hash(storageOnly[:])},
+		{account: hash(storageOnly[:]), slot: hash(zero[:]), storage: true},
 		{account: hash(storageOnly[:]), slot: hash(sa[:]), storage: true},
 		{account: hash(storageOnly[:]), slot: hash(sb[:]), storage: true},
 	}

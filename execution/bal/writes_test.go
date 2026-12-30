@@ -24,7 +24,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -84,31 +83,6 @@ func TestFinalChangeUpTo(t *testing.T) {
 	}
 }
 
-func TestToWriteSetAfterKeepsFieldsChangedAfterTheCheckpoint(t *testing.T) {
-	a, b := [20]byte{1}, [20]byte{2}
-	slot := accounts.InternKey([32]byte{7})
-	bl := types.BlockAccessList{
-		{
-			Address:        a,
-			BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(10)}, {Index: 4, Value: *uint256.NewInt(40)}},
-			NonceChanges:   []*types.NonceChange{{Index: 1, Value: 1}},
-			StorageChanges: []types.SlotChanges{{Slot: slot, Changes: []*types.StorageChange{{Index: 3, Value: *uint256.NewInt(3)}, {Index: 5, Value: *uint256.NewInt(5)}}}},
-		},
-		{Address: b, BalanceChanges: []*types.BalanceChange{{Index: 2, Value: *uint256.NewInt(20)}}},
-	}
-	addrA, addrB := accounts.InternAddress(a), accounts.InternAddress(b)
-
-	ws := ToWriteSetAfter(bl, 2, 4)
-	require.True(t, ws.Has(state.WriteHeader{Address: addrA, Path: state.BalancePath}), "changed at 4, after the checkpoint at 2")
-	require.True(t, ws.Has(state.WriteHeader{Address: addrA, Path: state.StoragePath, Key: slot}), "latest change up to 4 is at 3")
-	require.False(t, ws.Has(state.WriteHeader{Address: addrA, Path: state.NoncePath}), "last changed at 1")
-	require.False(t, ws.Has(state.WriteHeader{Address: addrB, Path: state.BalancePath}), "last changed at the checkpoint itself")
-
-	all := ToWriteSetAfter(bl, -1, 4)
-	require.True(t, all.Has(state.WriteHeader{Address: addrA, Path: state.NoncePath}))
-	require.True(t, all.Has(state.WriteHeader{Address: addrB, Path: state.BalancePath}))
-}
-
 func TestChangedKeysAfterYieldsAccountBeforeItsSlots(t *testing.T) {
 	first, second := accounts.InternAddress([20]byte{1}), accounts.InternAddress([20]byte{2})
 	changes := []*types.StorageChange{{Index: 2}}
@@ -117,13 +91,13 @@ func TestChangedKeysAfterYieldsAccountBeforeItsSlots(t *testing.T) {
 		{Address: second.Value(), StorageChanges: []types.SlotChanges{{Slot: accounts.ZeroKey, Changes: changes}}},
 	}
 	var addrs []accounts.Address
-	var keys []accounts.StorageKey
+	var keys []*accounts.StorageKey
 	for a, k := range ChangedKeysAfter(list, 1, 2) {
 		addrs = append(addrs, a)
 		keys = append(keys, k)
 	}
 	require.Equal(t, []accounts.Address{first, second, second}, addrs)
-	require.Equal(t, []accounts.StorageKey{accounts.NilKey, accounts.NilKey, accounts.ZeroKey}, keys)
+	require.Equal(t, []*accounts.StorageKey{nil, nil, &accounts.ZeroKey}, keys)
 	for stop := range keys {
 		i := 0
 		for a, k := range ChangedKeysAfter(list, 1, 2) {

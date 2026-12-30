@@ -37,7 +37,7 @@ func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commit
 func (cc *commitmentCalculator) prefetchBAL(list types.BlockAccessList) {
 	var hash []byte
 	for a, k := range bal.ChangedKeysAfter(list, -1, math.MaxUint32) {
-		if k.IsNil() {
+		if k == nil {
 			address := a.Value()
 			hash = cc.touchHash(address[:])
 			cc.queueBranch(hash, nil)

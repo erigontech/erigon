@@ -752,10 +752,10 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after int64, end uint32) {
 	cc.initTouched()
 	for a, k := range bal.ChangedKeysAfter(list, after, end) {
-		if k.IsNil() {
+		if k == nil {
 			cc.addTouchedAccount(a, nil)
 		} else {
-			cc.addTouchedSlot(a, k, cc.touchedSlots(a))
+			cc.addTouchedSlot(a, *k, cc.touchedSlots(a))
 		}
 	}
 }
