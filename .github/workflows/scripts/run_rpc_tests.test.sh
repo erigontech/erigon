@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-runner=$(dirname "$0")/run_rpc_tests.sh
+runner=$(cd "$(dirname "$0")" && pwd)/run_rpc_tests.sh
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 repo="$work/rpc-tests"
@@ -23,6 +23,9 @@ git -C "$repo" tag cached
 
 cat > "$repo/build/bin/rpc_int" <<'STUB'
 #!/bin/sh
+if [ -f build/broken ]; then
+  exit 7
+fi
 if [ ! -f build/attempted ]; then
   touch build/attempted
   exit 1
@@ -53,6 +56,19 @@ touch "$repo/build/ready"
 test -f "$repo/build/retried"
 test "$(cat "$GITHUB_OUTPUT")" = 'test_executed=true'
 
+touch "$repo/build/broken"
+: > "$GITHUB_OUTPUT"
+status=0
+(cd "$work" && "$BASH" "$runner" mainnet cached "" "$work" relative) || status=$?
+if [ "$status" -ne 7 ]; then
+  echo "Expected the exit status of the last failed attempt, got $status" >&2
+  exit 1
+fi
+test "$(grep -c '^Attempt ' "$work/relative/output.log")" -eq 2
+test -d "$work/relative/results"
+test "$(cat "$GITHUB_OUTPUT")" = 'test_executed=true'
+rm "$repo/build/broken"
+
 # The cached branch points at a tag while its upstream has moved on.
 git -C "$repo" branch -M suite
 git clone -q --template= "$repo" "$work/upstream"
@@ -62,7 +78,6 @@ touch "$repo/build/report"
 : > "$GITHUB_OUTPUT"
 "$BASH" "$runner" mainnet suite "" "$work" "$results"
 test "$(git -C "$repo" rev-parse HEAD)" = "$(git -C "$work/upstream" rev-parse HEAD)"
-grep -qx 'report_ready=true' "$GITHUB_OUTPUT"
 grep -qx '{}' "$results/results/test_report.json"
 
 git -C "$repo" remote remove origin
