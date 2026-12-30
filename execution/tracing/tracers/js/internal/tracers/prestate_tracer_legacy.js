@@ -23,10 +23,17 @@
 	// prestate is the genesis that we're building.
 	prestate: {},
 
+	// absent holds the accounts that did not exist when first read. An empty allocation
+	// would create them in a replay, which changes the gas of a call or SELFDESTRUCT to them.
+	absent: {},
+
 	// lookupAccount injects the specified account into the prestate object.
 	lookupAccount: function(addr, db) {
 		var acc = toHex(addr);
 		if (this.prestate[acc] === undefined) {
+			if (!db.exists(addr)) {
+				this.absent[acc] = true;
+			}
 			this.prestate[acc] = {
 				balance: '0x' + db.getBalance(addr).toString(16),
 				nonce: db.getNonce(addr),
@@ -57,13 +64,8 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		// Keep a created address that existed: a balance changes the replay, a nonce or code makes the creation collide.
-		if (ctx.type == 'CREATE') {
-			var to = toHex(ctx.to);
-			var acc = this.prestate[to];
-			if (acc !== undefined && acc.balance == '0x0' && acc.nonce == 0 && acc.code == '0x') {
-				delete this.prestate[to];
-			}
+		for (var acc in this.absent) {
+			delete this.prestate[acc];
 		}
 		// Return the assembled allocations (prestate)
 		return this.prestate;
@@ -81,6 +83,10 @@
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);
+		// An opcode that fails its stack or gas check reads no account.
+		if (log.getError() !== undefined) {
+			return;
+		}
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
 			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
