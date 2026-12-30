@@ -253,9 +253,6 @@ func BuildGenesisState(
 			genesisBody.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 		}
 	}
-	if version.HasSyncCommittee() {
-		genesisBody.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
-	}
 	bodyRoot, err := genesisBody.HashSSZ()
 	if err != nil {
 		return nil, nil, fmt.Errorf("hash genesis body: %w", err)
