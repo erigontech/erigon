@@ -1,0 +1,6 @@
+{
+  "name": "erigon-docs-html-minifier-compat",
+  "private": true,
+  "version": "0.0.0",
+  "main": "./index.js"
+}
