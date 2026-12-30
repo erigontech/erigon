@@ -201,8 +201,10 @@ type unwindDecision struct {
 // A regen stands only where the plan runs on what the node already has open. A
 // plan that reads from elsewhere means the file is cut back to the boundary at
 // or below and the range produced again, which is the refill the caller is
-// handed. No plan at all is the end of the line: a core type fails, and an
-// optional one is cut back and its namespace turned off.
+// handed. Only an optional type has a producer that runs on a refill, so for a
+// core type that cut takes the range away with nothing to bring it back and the
+// unwind refuses instead. No plan at all is the same end of the line: a core
+// type fails, and an optional one is cut back and its namespace turned off.
 func resolveUnwindAction(action stateFileAction, typ string, c snapshot.Conditions) (unwindDecision, error) {
 	switch action {
 	case actionKeep, actionRemove:
@@ -217,6 +219,8 @@ func resolveUnwindAction(action stateFileAction, typ string, c snapshot.Conditio
 	switch {
 	case ok && snapshot.InPlace(plan):
 		return unwindDecision{action: action}, nil
+	case ok && snapshot.Core(ns):
+		return unwindDecision{}, fmt.Errorf("type %s can be produced over the unwind range only by a run that does not restore it: %w", typ, errNoProducerForRange)
 	case ok:
 		return unwindDecision{action: actionRemove, refill: plan}, nil
 	case snapshot.Core(ns):

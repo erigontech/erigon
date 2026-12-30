@@ -1564,6 +1564,35 @@ theorem only_an_optional_namespace_may_be_disabled
     recourse core ns = .disable := by
   simp [recourse, hopt]
 
+/-- Whether the range is still there once the decision has been acted on.
+    `resolved` says a producer could be pointed at the namespace at all, and
+    `restores` whether its run writes the range rather than reproducing the
+    namespace somewhere the range is not. With no plan the recourse decides, and
+    a core namespace's recourse is to refuse, which touches nothing. -/
+def rangeSurvives (core : Core) (ns : Section) (resolved restores : Bool) : Bool :=
+  if resolved then restores else core ns
+
+/-- **A resolution that does not restore the range drops what a refusal would
+    keep.** For a core namespace the two disagree: with no plan the node refuses
+    and the range stands, while a plan whose run reproduces the namespace
+    elsewhere takes the range away. Resolving is not a licence to drop what
+    `a_core_namespace_fails_rather_than_narrowing` keeps - the narrowing is
+    reached without the recourse ever being asked. -/
+theorem a_resolution_that_does_not_restore_drops_what_a_refusal_keeps
+    (core : Core) (ns : Section) (hcore : core ns = true) :
+    rangeSurvives core ns true false = false ∧
+    rangeSurvives core ns false false = true := by
+  simp [rangeSurvives, hcore]
+
+/-- **An optional namespace loses the range either way.** The converse, so the
+    rule above is about what execution needs and not about resolving: where the
+    recourse is to narrow, a plan that does not restore the range reaches the
+    same place the refusal does. -/
+theorem an_optional_namespace_loses_the_range_either_way
+    (core : Core) (ns : Section) (hopt : core ns = false) :
+    rangeSurvives core ns true false = rangeSurvives core ns false false := by
+  simp [rangeSurvives, hopt]
+
 /-! ### A window bounds an offer, not the chain
 
     An auxiliary holding is a bounded availability guarantee: the same coverage

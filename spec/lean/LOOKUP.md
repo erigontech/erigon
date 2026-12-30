@@ -422,6 +422,17 @@ range above that end passes a coverage check with nothing behind it, and a
 history read that finds no record answers from the latest state rather than
 failing. The read has to be refused before the run, not discovered during it.
 
+### A resolution that does not restore the range is no recourse
+
+The recourse — core fails, optional narrows — is asked only where a range cannot
+be reproduced at all. A plan that resolves is therefore taken as licence to cut
+the file back and leave the range to the run, but a run that reproduces the
+namespace somewhere the range is not restores nothing. For a core namespace that
+reaches the narrowing the recourse refuses, without the recourse ever being
+consulted: with no plan at all the node refuses and the range stands, while a
+plan whose run cannot write it takes the range away. Only where the recourse was
+going to narrow anyway do the two agree.
+
 ## Communicating the validation state
 
 This carries **state, not meaning**. What validated means for a file is specific

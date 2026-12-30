@@ -454,6 +454,19 @@ func TestTheRegenDecisionComesFromTheRegistry(t *testing.T) {
 	require.NotEmpty(t, got.refill, "the cut leaves a range to produce")
 	require.Empty(t, got.disable, "a range that can be produced is not a reason to turn anything off")
 
+	// A core type whose own history a peer offers but the node does not hold.
+	// The plan resolves, with the fetch ahead of the run, so the file is cut
+	// and the range left to a refill - and only optional types have a producer
+	// that runs on one, so a core range goes with nothing to bring it back. A
+	// refusal leaves the file where it is.
+	ownHistoryObtainable := snapshot.Conditions{
+		Resident:   func(snapshot.Read) snapshot.StorageHalf { return snapshot.NotHeld },
+		Obtainable: func(r snapshot.Read) bool { return r.Type == "accounts" && r.History },
+	}
+	_, err = resolveUnwindAction(actionRegenTruncate, "accounts", ownHistoryObtainable)
+	require.ErrorIs(t, err, errNoProducerForRange,
+		"a plan that does not restore the range is no recourse for a core type")
+
 	// Neither: an optional type is cut back with nothing to refill it, which is
 	// what wipe-and-disable is for.
 	got, err = resolveUnwindAction(actionRegenTruncate, "rcache", nothing)
