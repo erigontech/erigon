@@ -20,7 +20,6 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/state"
@@ -86,20 +85,28 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 			if _, seen := m[k]; seen {
 				continue
 			}
-			address, slot := a.Value(), k.Value()
-			plainKey := slices.Concat(address[:], slot[:])
-			m[k] = cc.touchHash(plainKey)
+			slot := k.Value()
 			if cc.branchPrefetch == nil {
+				address := a.Value()
+				plainKey := slices.Concat(address[:], slot[:])
+				m[k] = cc.touchHash(plainKey)
 				if cc.prefetchFn != nil {
 					cc.prefetchFn(plainKey)
 				}
-			} else if !cc.balBlock {
-				if !cc.binOnly {
-					cc.queueBranch(cc.touchedAccounts[a], m[k])
+				continue
+			}
+			if cc.binOnly {
+				m[k] = nil
+			} else {
+				hash := crypto.Keccak256Hash(slot[:])
+				m[k] = hash[:]
+				if !cc.balBlock {
+					cc.queueBranch(cc.touchedAccounts[a], hash[:])
 				}
-				if cc.binFeed != nil {
-					cc.branchPrefetch.addBinaryKey(eip8297.TreeKeyStorage(address[:], slot[:]))
-				}
+			}
+			if cc.binFeed != nil && !cc.balBlock {
+				address := a.Value()
+				cc.branchPrefetch.addBinaryKey(eip8297.TreeKeyStorage(address[:], slot[:]))
 			}
 		}
 	}
@@ -110,9 +117,6 @@ func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
 		return nil
 	}
 	if cc.branchPrefetch != nil {
-		if len(plainKey) > length.Addr {
-			plainKey = plainKey[length.Addr:]
-		}
 		hash := crypto.Keccak256Hash(plainKey)
 		return hash[:]
 	}

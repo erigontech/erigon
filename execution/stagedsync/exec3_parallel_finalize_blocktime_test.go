@@ -67,7 +67,7 @@ func TestParallelFinalizeResultCarriesBlockTimeToStepBoundary(t *testing.T) {
 	binDoms.SetInMemHistoryReads(true)
 	binDoms.SetDisableInlineTouchKey(true)
 	out := make(chan commitmentResult, 8)
-	cc, err := newCommitmentCalculator(t.Context(), t.Context(), binDoms, dualDB, &chain.Config{BinaryTrieTime: &binaryTrieTime}, "test", log.New(), false, math.MaxUint64, nil, nil, out, state.NewLayeredDomainReader(binDoms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(t.Context(), t.Context(), binDoms, dualDB, &chain.Config{BinaryTrieTime: &binaryTrieTime}, "test", log.New(), false, math.MaxUint64, nil, nil, out, state.NewLayeredDomainReader(binDoms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cc.Stop)
 	cc.stopShadowDomain(kv.CommitmentDomain)

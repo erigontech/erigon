@@ -40,7 +40,7 @@ import (
 func balFoldRoot(t *testing.T, checkpoint bool, after int64, destroy bool) []byte {
 	ctx := context.Background()
 	db, tx, doms := setupStepTest(t)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, make(chan commitmentResult, 64), state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, make(chan commitmentResult, 64), state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	x := common.Address{19: 0xaa}
