@@ -445,8 +445,12 @@ func (ef *EliasFano) searchForward(v uint64) (val uint64, pos uint64, ok bool) {
 	// Real-data (eth-mainnet):
 	//   - 80% of seeks are on tiny EFs: 35% upperBits=8bytes, 45% upperBits=8-24bytes ( 1–3 words = 8–24 bytes, fits in one cache line)
 	//   - 63% have upper(0) >= hi
-	found := ef.upper(0) >= hi // fast-lane
-	if !found {
+	if ef.jump[0] >= hi {
+		if first := ef.Min(); first >= v {
+			return first, 0, true
+		}
+		lo = 1
+	} else {
 		lo = ef.searchUpperForward(hi)
 	}
 	for pos = lo; pos <= ef.count; pos++ {
@@ -594,7 +598,7 @@ func (ef *EliasFano) Max() uint64 {
 }
 
 func (ef *EliasFano) Min() uint64 {
-	return ef.Get(0)
+	return ef.jump[0]<<ef.l | (ef.lowerBits[0] & ef.lowerBitsMask)
 }
 
 func (ef *EliasFano) Count() uint64 {
@@ -970,24 +974,8 @@ func Min(r []byte) uint64 {
 	}
 	wordsLowerBits := int(((count+1)*l+63)/64 + 1)
 	wordsUpperBits := int((count + 1 + (u >> l) + 63) / 64)
-	lowerBits := p[:wordsLowerBits]
-	upperBits := p[wordsLowerBits : wordsLowerBits+wordsUpperBits]
-	jump := p[wordsLowerBits+wordsUpperBits:]
-	lower := lowerBits[0]
-
-	mask := uint64(0xffffffff)
-	j := jump[0] + jump[1]&mask
-	currWord := j / 64
-	window := upperBits[currWord] & (uint64(0xffffffffffffffff) << (j % 64))
-
-	if bitCount := bits.OnesCount64(window); bitCount <= 0 {
-		currWord++
-		window = upperBits[currWord]
-	}
-	sel := bitutil.Select64(window, 0)
-	lowerBitsMask := (uint64(1) << l) - 1
-	val := (currWord*64+uint64(sel))<<l | (lower & lowerBitsMask)
-	return val
+	firstUpper := p[wordsLowerBits+wordsUpperBits]
+	return firstUpper<<l | (p[0] & ((uint64(1) << l) - 1))
 }
 
 // DoubleEliasFano can be used to encode two monotone sequences
