@@ -2959,6 +2959,49 @@ func TestFieldReadOfADroppedCellIsInvalid(t *testing.T) {
 	}
 }
 
+func TestValSkip_AccountOriginAfterIncarnationRead(t *testing.T) {
+	t.Parallel()
+	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	base := newAccountStateReader(addr)
+	vm := NewVersionMap(types.BlockAccessList{{
+		Address:        addr.Value(),
+		BalanceChanges: []*types.BalanceChange{{Index: 2}},
+		NonceChanges:   []*types.NonceChange{{Index: 3, Value: 3}},
+	}})
+	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
+	vm.InitStamps(5)
+
+	toucher := newAmsterdamIBS(base, vm, 2)
+	defer toucher.Close()
+	require.NoError(t, toucher.AddBalance(addr, uint256.Int{}, tracing.BalanceChangeUnspecified))
+	toucher.EndTransaction()
+	writes := finalizedWrites(t, toucher, amsterdamRules)
+	defer writes.ReleaseAndReset()
+	vm.FlushWrites(writes, false)
+	vm.MarkWritesValidated(writes, nil)
+
+	creator := newAmsterdamIBS(base, vm, 4)
+	defer creator.Close()
+	require.NoError(t, creator.CreateAccount(addr, true))
+	reads := creator.Reads()
+	inc, ok := reads.GetIncarnation(addr)
+	require.True(t, ok)
+	require.Equal(t, StorageRead, inc.Source)
+	require.Equal(t, UnknownVersion, inc.Version)
+	stamp := vm.WriteSeq()
+	require.Equal(t, VersionValid, validateReads(vm, creator, 4))
+
+	publisher := newAmsterdamIBS(base, vm, 1)
+	defer publisher.Close()
+	_, err := publisher.GetNonce(addr)
+	require.NoError(t, err)
+	publisher.PublishOrigins()
+	_, published := vm.LoadOriginAccount(addr)
+	require.True(t, published)
+	require.True(t, vm.QuietBelow(4, stamp))
+	require.Equal(t, VersionValid, validateReads(vm, creator, 4))
+}
+
 // A nonce written before the deletion belongs to the removed account and does not keep it alive.
 func TestNetAbsentDestructIgnoresFieldsWrittenBeforeDeletion(t *testing.T) {
 	addr := accounts.InternAddress([20]byte{0x27, 0x54, 0x9})

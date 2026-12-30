@@ -2191,7 +2191,7 @@ func (vm *VersionMap) validateReadImpl(txIndex int, addr accounts.Address, path 
 	}
 	// Origin publication writes no stamp, so a published origin must not change this read's
 	// verdict; otherwise the arrival skip would miss the change. Only a lower write may.
-	if path == StoragePath && source == StorageRead && version == UnknownVersion && rr.DepIdx() == originIndex {
+	if (path == StoragePath || recursive && path == AddressPath) && source == StorageRead && version == UnknownVersion && rr.DepIdx() == originIndex {
 		rr = ReadResult{depIdx: UnknownDep}
 	}
 	valid := VersionValid
