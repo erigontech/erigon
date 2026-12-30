@@ -327,7 +327,6 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
 		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
 		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
-		GossipEnvelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 	}
 }
 
