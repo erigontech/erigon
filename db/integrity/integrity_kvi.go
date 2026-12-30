@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/commitment"
 )
 
 // ErrIntegrity is useful to differentiate integrity errors from program errors.
@@ -168,7 +169,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	if sc.SampleRatio != 1 {
 		cache = nil
 	}
-	cacheCheck := string(checkType) + ".offsets.v2"
+	cacheCheck := string(checkType) + ".offsets.v3"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
 	var eg *errgroup.Group
 	if failFast {
@@ -296,7 +297,7 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		if trace {
 			logger.Trace("[integrity] CommitmentKvi", "key", hex.EncodeToString(work.key), "offset", work.offset, "kvi", kviFileName)
 		}
-		kviOffset, found := kviReader.Lookup(work.key)
+		kviOffset, found := kviReader.TwoLayerLookup(work.key)
 		if !found {
 			return fmt.Errorf("%w: key %x not found in %s", ErrIntegrity, work.key, kviFileName)
 		}
@@ -370,10 +371,10 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 			if skip {
 				kvReader.Skip()
 			} else {
-				keyBuf, _ = kvReader.Next(keyBuf[:0])
-				if keyBuf == nil {
-					return fmt.Errorf("%w: unreadable key at offset %d in %s (index %s)", ErrIntegrity, keyOffset, kvFileName, kviFileName)
+				if size := kvReader.PeekSize(); size < 0 || size > commitment.MaxCompactKeyLen {
+					return fmt.Errorf("%w: unreadable key of size %d at offset %d in %s (index %s)", ErrIntegrity, size, keyOffset, kvFileName, kviFileName)
 				}
+				keyBuf, _ = kvReader.Next(keyBuf[:0])
 			}
 			if !kvReader.HasNext() {
 				return fmt.Errorf("%w: missing value at key offset %d in %s", ErrIntegrity, keyOffset, kvFileName)

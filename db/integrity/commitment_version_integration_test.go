@@ -358,8 +358,8 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 
 	saved, err := os.ReadFile(cachePath)
 	require.NoError(t, err)
-	for _, check := range []string{"CommitmentKvi.offsets", "CommitmentKvi"} {
-		legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets.v2\t"), []byte(check+"\t"))
+	for _, check := range []string{"CommitmentKvi.offsets.v2", "CommitmentKvi.offsets", "CommitmentKvi"} {
+		legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets.v3\t"), []byte(check+"\t"))
 		require.Contains(t, string(legacy), check+"\t")
 		require.NoError(t, os.WriteFile(cachePath, legacy, 0o600))
 		legacyCache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)

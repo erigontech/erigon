@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 )
 
@@ -43,24 +44,88 @@ type fakeVisibleFile struct {
 	version              version.Version
 }
 
-func writeTwoKeyIndex(t *testing.T, path string, firstOffset, secondOffset uint64) {
+func writeKvi(t *testing.T, path string, enums bool, items ...kviWorkItem) {
 	t.Helper()
 	logger := log.New()
 	salt := uint32(1)
 	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-		KeyCount: 2, BucketSize: 10, LeafSize: 8, Salt: &salt,
+		KeyCount: len(items), Enums: enums, BucketSize: 10, LeafSize: 8, Salt: &salt,
 		TmpDir: t.TempDir(), IndexFile: path + "i",
 	}, logger)
 	require.NoError(t, err)
 	defer idx.Close()
-	require.NoError(t, idx.AddKey([]byte("a"), firstOffset))
-	require.NoError(t, idx.AddKey([]byte("b"), secondOffset))
+	for _, item := range items {
+		require.NoError(t, idx.AddKey(item.key, item.offset))
+	}
 	require.NoError(t, idx.Build(t.Context()))
+}
+
+func TestCheckKviEnumOffsets(t *testing.T) {
+	comp := statecfg.Schema.CommitmentDomain.Compression
+	sc := SamplerCfg{SampleRatio: 1}
+	t.Run("valid", func(t *testing.T) {
+		path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+		d, err := seg.NewDecompressor(path)
+		require.NoError(t, err)
+		r := seg.NewReader(d.MakeGetter(), comp)
+		r.Skip()
+		second, _ := r.Skip()
+		d.Close()
+		require.Greater(t, second, uint64(1))
+		writeKvi(t, path, true, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), second})
+		count, err := CheckKvi(t.Context(), path+"i", path, comp, sc, true, log.New())
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), count)
+	})
+	t.Run("wrong first offset", func(t *testing.T) {
+		path := writeCommitmentRecords(t, []byte("a"), []byte("one"))
+		writeKvi(t, path, true, kviWorkItem{[]byte("a"), 1})
+		_, err := CheckKvi(t.Context(), path+"i", path, comp, sc, false, log.New())
+		require.ErrorIs(t, err, ErrIntegrity)
+		require.ErrorContains(t, err, "offset mismatch")
+	})
+}
+
+func TestCheckKviKeySize(t *testing.T) {
+	comp := statecfg.Schema.CommitmentDomain.Compression
+	sc := SamplerCfg{SampleRatio: 1}
+	writePair := func(size int) string {
+		t.Helper()
+		key := make([]byte, size)
+		path := writeCommitmentRecords(t, key, []byte("one"))
+		writeKvi(t, path, false, kviWorkItem{key, 0})
+		return path
+	}
+	valid := writePair(commitment.MaxCompactKeyLen)
+	path := writePair(commitment.MaxCompactKeyLen + 1)
+	for _, failFast := range []bool{false, true} {
+		count, err := CheckKvi(t.Context(), valid+"i", valid, comp, sc, failFast, log.New())
+		require.NoError(t, err)
+		require.Equal(t, uint64(1), count)
+	}
+	checkOversized := func(t *testing.T) {
+		for _, failFast := range []bool{false, true} {
+			count, err := CheckKvi(t.Context(), path+"i", path, comp, sc, failFast, log.New())
+			require.ErrorIs(t, err, ErrIntegrity)
+			require.ErrorContains(t, err, "unreadable key of size 66")
+			require.Zero(t, count)
+		}
+	}
+	t.Run("oversized", checkOversized)
+
+	d, err := seg.NewDecompressor(path)
+	require.NoError(t, err)
+	r := seg.NewReader(d.MakeGetter(), comp)
+	end, _ := r.Skip()
+	cut := d.Size() - int64(r.Size()) + int64(end) - 1
+	d.Close()
+	require.NoError(t, os.Truncate(path, cut))
+	t.Run("truncated oversized", checkOversized)
 }
 
 func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-	writeTwoKeyIndex(t, path, 0, 2)
+	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), 2})
 	logger := log.New()
 	sc := SamplerCfg{SampleRatio: 1}
 	_, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
@@ -76,7 +141,7 @@ func TestCheckKviContinuesAfterMismatch(t *testing.T) {
 	previous := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(previous)
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-	writeTwoKeyIndex(t, path, 1, 2)
+	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 1}, kviWorkItem{[]byte("b"), 2})
 	logger := log.New()
 	var logs bytes.Buffer
 	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
@@ -99,7 +164,7 @@ func TestCheckKviTruncatedData(t *testing.T) {
 	size := d.Size()
 	d.Close()
 
-	writeTwoKeyIndex(t, path, 0, key)
+	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), key})
 	_, err = CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: 1}, true, log.New())
 	require.NoError(t, err)
 
@@ -134,18 +199,11 @@ func TestCheckKviCancelled(t *testing.T) {
 func TestCheckKviEmptyIndex(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"))
 	logger := log.New()
-	salt := uint32(1)
-	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-		BucketSize: 10, LeafSize: 8, Salt: &salt,
-		TmpDir: t.TempDir(), IndexFile: path + "i",
-	}, logger)
-	require.NoError(t, err)
-	defer idx.Close()
-	require.NoError(t, idx.Build(t.Context()))
+	writeKvi(t, path, false)
 
 	orphan := writeCommitmentRecords(t, []byte("a"))
 	for _, failFast := range []bool{true, false} {
-		_, err = CheckKvi(t.Context(), path+"i", orphan, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
+		_, err := CheckKvi(t.Context(), path+"i", orphan, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
 		require.ErrorIs(t, err, ErrIntegrity)
 		require.ErrorContains(t, err, "odd word count")
 		_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, failFast, logger)
