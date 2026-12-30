@@ -26,6 +26,7 @@ import (
 	"github.com/c2h5oh/datasize"
 	"github.com/golang/snappy"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/ssz"
 )
 
@@ -86,7 +87,7 @@ func DecompressSnappyWithLimit(data []byte, maxDecodedLen uint64) ([]byte, error
 }
 
 // AppendSnappyDecodedWithLimit is DecompressSnappyWithLimit that appends the decoded data to dst.
-// dst and data must not overlap. On error dst is returned unchanged.
+// dst and data must not overlap. On error the result holds the bytes of dst, maybe in a grown array.
 func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byte, error) {
 	lenDecoded, err := snappy.DecodedLen(data)
 	if err != nil {
@@ -95,15 +96,11 @@ func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byt
 	if uint64(lenDecoded) > maxDecodedLen {
 		return dst, errSnappyDecodedTooLarge
 	}
-	at := len(dst)
-	out := dst
-	if cap(out)-at < lenDecoded {
-		out = append(make([]byte, 0, at+lenDecoded), dst...)
+	out := common.EnsureEnoughSize(dst, len(dst)+lenDecoded)
+	if _, err := snappy.Decode(out[len(dst):], data); err != nil {
+		return out[:len(dst)], err
 	}
-	if _, err := snappy.Decode(out[at:at+lenDecoded], data); err != nil {
-		return dst, err
-	}
-	return out[:at+lenDecoded], nil
+	return out, nil
 }
 
 func CompressSnappy(data []byte) []byte {

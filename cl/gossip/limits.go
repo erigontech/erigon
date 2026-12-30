@@ -48,7 +48,8 @@ func DecompressMessage(topicName string, data []byte, beacon *clparams.BeaconCha
 	return utils.DecompressSnappyWithLimit(data, MaxUncompressedSize(topicName, beacon, network))
 }
 
-// AppendDecompressedMessage is DecompressMessage that appends the decoded data to dst. On error dst is returned unchanged.
+// AppendDecompressedMessage is DecompressMessage that appends the decoded data to dst as
+// utils.AppendSnappyDecodedWithLimit does, so dst and data must not overlap.
 func AppendDecompressedMessage(dst []byte, topicName string, data []byte, beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) ([]byte, error) {
 	if uint64(len(data)) > network.MaxCompressedPayloadSize() {
 		return dst, errCompressedTooLarge

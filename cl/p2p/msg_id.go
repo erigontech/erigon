@@ -24,8 +24,8 @@ import (
 // of the following data: MESSAGE_DOMAIN_INVALID_SNAPPY, the length of the topic byte string (encoded as little-endian uint64),
 // the topic byte string, and the raw message data: i.e. SHA256(MESSAGE_DOMAIN_INVALID_SNAPPY + uint_to_bytes(uint64(len(message.topic))) + message.topic + message.data)[:20].
 //
-// A payload above the topic's size limit also uses MESSAGE_DOMAIN_INVALID_SNAPPY: its decompression is rejected
-// before any allocation (see gossip.MaxUncompressedSize and NetworkConfig.MaxCompressedPayloadSize).
+// A payload above the topic's size limit also uses MESSAGE_DOMAIN_INVALID_SNAPPY: it is rejected before its decoded
+// data is allocated (see gossip.MaxUncompressedSize and NetworkConfig.MaxCompressedPayloadSize).
 func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
 	topic := pmsg.GetTopic()
 	buf := pool.GetBuffer()
