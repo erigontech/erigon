@@ -324,7 +324,7 @@ func (btw *BtIndexWriter) Build() error {
 	if err := btw.indexF.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, btw.args.IndexFile); err != nil {
+	if err := dir.RenameFile(tmpName, btw.args.IndexFile); err != nil {
 		return err
 	}
 	btw.indexF = nil
@@ -503,7 +503,7 @@ func openBtreeIndex(indexPath string, kvGetter *seg.Reader, inMem bool) (bt *BtI
 	idx.size = s.Size()
 	idx.modTime = s.ModTime()
 
-	idx.file, err = os.Open(indexPath)
+	idx.file, err = dir.OpenShared(indexPath)
 	if err != nil {
 		return nil, err
 	}

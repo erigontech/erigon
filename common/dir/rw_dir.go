@@ -169,7 +169,11 @@ func RenameFile(from, to string) error {
 		return err
 	}
 	defer root.Close()
-	return root.Rename(filepath.Base(from), filepath.Base(to))
+	err = root.Rename(filepath.Base(from), filepath.Base(to))
+	if linkErr, ok := errors.AsType[*os.LinkError](err); ok {
+		linkErr.Old, linkErr.New = from, to
+	}
+	return err
 }
 
 func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
