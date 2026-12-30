@@ -147,10 +147,9 @@ func (s *KvServer) rollback(id uint64) {
 	if ok {
 		tx.Lock()
 		defer tx.Unlock()
+		tx.Rollback() //nolint
 		// A `with` that found the tx before can still wait for its lock.
-		closed := tx.TemporalTx
 		tx.TemporalTx = nil
-		closed.Rollback() //nolint
 	}
 }
 
