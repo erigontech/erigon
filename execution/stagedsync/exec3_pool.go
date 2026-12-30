@@ -226,8 +226,11 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	for {
 		switch pt.next {
 		case psReexec:
-			if minFrontier := tv.Index - dispatchWindow(p.pe.workerCount); be.frontier() < minFrontier && be.requeueAt(tv.Index, minFrontier, pt, be.wakeAt) {
-				return
+			if minFrontier := tv.Index - dispatchWindow(p.pe.workerCount); be.frontier() < minFrontier {
+				pt.reruns = 0
+				if be.requeueAt(tv.Index, minFrontier, pt, be.wakeAt) {
+					return
+				}
 			}
 			if !pt.bumpInc(p) {
 				return

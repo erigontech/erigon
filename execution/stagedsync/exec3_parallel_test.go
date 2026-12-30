@@ -1467,7 +1467,7 @@ func newResumeTestDB(t *testing.T) kv.TemporalRwDB {
 	return db
 }
 
-func seedResumeTestDB(t *testing.T, db kv.TemporalRwDB, seed func(putter kv.TemporalPutDel) error) {
+func seedResumeTestDB(t testing.TB, db kv.TemporalRwDB, seed func(putter kv.TemporalPutDel) error) {
 	err := db.UpdateTemporal(context.Background(), func(rwTx kv.TemporalRwTx) error {
 		domains, err := execctx.NewSharedDomains(context.Background(), rwTx, log.New())
 		if err != nil {

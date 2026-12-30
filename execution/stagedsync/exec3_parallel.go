@@ -2624,55 +2624,38 @@ const (
 
 func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 	capTasks := min(heavyDispatchMaxTasks, workers/4)
-	if capTasks <= 0 || first >= len(be.tasks) {
+	if capTasks <= 0 {
 		return nil
 	}
-	blockGasLimit := be.tasks[0].BlockGasLimit()
-	if blockGasLimit < heavyDispatchMinGasLimit {
-		return nil
-	}
-	var top [heavyDispatchMaxTasks]int
-	var topGas [heavyDispatchMaxTasks]uint64
-	n := 0
+	left := be.tasks[0].BlockGasLimit()
+	gas := func(i int) uint64 { return be.tasks[i].Tx().GetGasLimit() }
+	var top [heavyDispatchMaxTasks + 1]int
+	heavy := top[:0]
 	for i := first; i < len(be.tasks); i++ {
 		txn := be.tasks[i].Tx()
 		if txn == nil || txn.Type() == types.FrameTxType {
 			continue
 		}
 		gl := txn.GetGasLimit()
-		if gl < heavyDispatchMinGasLimit || gl > blockGasLimit {
+		if gl < heavyDispatchMinGasLimit || gl > left {
 			continue
 		}
-		var pos int
-		switch {
-		case n < capTasks:
-			pos = n
-			n++
-		case gl > topGas[capTasks-1]:
-			pos = capTasks - 1
-		default:
-			continue
-		}
-		for pos > 0 && gl > topGas[pos-1] {
-			top[pos] = top[pos-1]
-			topGas[pos] = topGas[pos-1]
+		pos := len(heavy)
+		for pos > 0 && gl > gas(heavy[pos-1]) {
 			pos--
 		}
-		top[pos] = i
-		topGas[pos] = gl
+		heavy = slices.Insert(heavy, pos, i)
+		heavy = heavy[:min(len(heavy), capTasks)]
 	}
-	if n == 0 {
-		return nil
+	for i, tx := range heavy {
+		gl := gas(tx)
+		if gl > left {
+			heavy = heavy[:i]
+			break
+		}
+		left -= gl
 	}
-	var usedGas uint64
-	kept := 0
-	for kept < n && topGas[kept] <= blockGasLimit-usedGas {
-		usedGas += topGas[kept]
-		kept++
-	}
-	out := make([]int, kept)
-	copy(out, top[:kept])
-	return out
+	return append([]int(nil), heavy...)
 }
 
 // readersAbove returns the readers in the ascending list l that are > tx.
@@ -3677,20 +3660,13 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 		dispatchOne(nextTx)
 	}
 
-	kept := be.earlyHeavy[:0]
 	for _, tx := range be.earlyHeavy {
-		if tx <= lastTx {
-			continue
-		}
 		if be.execTasks.checkPending(tx) {
 			be.execTasks.clearPending(tx)
 			be.execTasks.setInProgress(tx)
 			dispatchOne(tx)
-			continue
 		}
-		kept = append(kept, tx)
 	}
-	be.earlyHeavy = kept
 }
 
 // traceAddr keeps NilAddress (no burn contract) apart from the zero address, which TRACE_ACCOUNTS may name.

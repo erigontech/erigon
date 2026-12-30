@@ -520,6 +520,33 @@ func TestNamedRerunWaitsForAFeeRecipientCellToSettle(t *testing.T) {
 	require.Same(t, pt, be.pool.pop())
 }
 
+func TestPoolEarlyRetryKeepsNamedReruns(t *testing.T) {
+	const workers = 4
+	idx := dispatchWindow(workers) + 1
+	pe, be := newPoolUnit(t, idx+1)
+	pe.workerCount = workers
+	pt := newPoolUnitTask(be, idx)
+
+	require.False(t, pt.rerunStale(0, true))
+	be.signalValidated(0)
+	require.Equal(t, 1, pe.pool.queue.Len())
+	pe.pool.pop().step(pe.pool, nil)
+	require.Equal(t, []*poolTask{pt}, be.wakeAt[1])
+	be.signalCommitted(1)
+	require.Equal(t, 1, pe.pool.queue.Len())
+	require.Same(t, pt, pe.pool.pop())
+
+	for i := range poolNamedReruns {
+		writer := i + 2
+		require.False(t, pt.rerunAfter(writer))
+		require.Len(t, be.wakeValidated[writer], 1, "named rerun %d", i+1)
+		be.signalValidated(writer)
+		require.Same(t, pt, pe.pool.pop())
+	}
+	require.False(t, pt.rerunAfter(2))
+	require.Equal(t, []*poolTask{pt}, be.wakeAt[idx-1])
+}
+
 func TestPoolLatchedSignalKeepsHighestNamedTarget(t *testing.T) {
 	for _, capped := range []bool{false, true} {
 		pe, be := newPoolUnit(t, 4)
