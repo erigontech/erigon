@@ -46,12 +46,26 @@ type fakeVisibleFile struct {
 	version              version.Version
 }
 
-func writeKvi(t *testing.T, path string, enums bool, items ...kviWorkItem) {
+func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
+	kvi, err := recsplit.OpenIndex(kviPath)
+	if err != nil {
+		return 0, err
+	}
+	defer kvi.Close()
+	kvDecompressor, err := seg.NewDecompressor(kvPath)
+	if err != nil {
+		return 0, err
+	}
+	defer kvDecompressor.Close()
+	return checkKvi(ctx, kvi, kvDecompressor, kvCompression, sc, failFast, logger)
+}
+
+func writeKvi(t *testing.T, path string, items ...kviWorkItem) {
 	t.Helper()
 	logger := log.New()
 	salt := uint32(1)
 	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
-		KeyCount: len(items), Enums: enums, BucketSize: 10, LeafSize: 8, Salt: &salt,
+		KeyCount: len(items), BucketSize: 10, LeafSize: 8, Salt: &salt,
 		TmpDir: t.TempDir(), IndexFile: path + "i",
 	}, logger)
 	require.NoError(t, err)
@@ -62,32 +76,6 @@ func writeKvi(t *testing.T, path string, enums bool, items ...kviWorkItem) {
 	require.NoError(t, idx.Build(t.Context()))
 }
 
-func TestCheckKviEnumOffsets(t *testing.T) {
-	comp := statecfg.Schema.CommitmentDomain.Compression
-	sc := SamplerCfg{SampleRatio: 1}
-	t.Run("valid", func(t *testing.T) {
-		path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-		d, err := seg.NewDecompressor(path)
-		require.NoError(t, err)
-		r := seg.NewReader(d.MakeGetter(), comp)
-		r.Skip()
-		second, _ := r.Skip()
-		d.Close()
-		require.Greater(t, second, uint64(1))
-		writeKvi(t, path, true, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), second})
-		count, err := CheckKvi(t.Context(), path+"i", path, comp, sc, true, log.New())
-		require.NoError(t, err)
-		require.Equal(t, uint64(2), count)
-	})
-	t.Run("wrong first offset", func(t *testing.T) {
-		path := writeCommitmentRecords(t, []byte("a"), []byte("one"))
-		writeKvi(t, path, true, kviWorkItem{[]byte("a"), 1})
-		_, err := CheckKvi(t.Context(), path+"i", path, comp, sc, false, log.New())
-		require.ErrorIs(t, err, ErrIntegrity)
-		require.ErrorContains(t, err, "offset mismatch")
-	})
-}
-
 func TestCheckKviKeySize(t *testing.T) {
 	comp := statecfg.Schema.CommitmentDomain.Compression
 	sc := SamplerCfg{SampleRatio: 1}
@@ -95,7 +83,7 @@ func TestCheckKviKeySize(t *testing.T) {
 		t.Helper()
 		key := make([]byte, size)
 		path := writeCommitmentRecords(t, key, []byte("one"))
-		writeKvi(t, path, false, kviWorkItem{key, 0})
+		writeKvi(t, path, kviWorkItem{key, 0})
 		return path
 	}
 	valid := writePair(commitment.MaxCompactKeyLen)
@@ -130,7 +118,7 @@ func TestCheckKviKeySize(t *testing.T) {
 
 func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), 2})
+	writeKvi(t, path, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), 2})
 	logger := log.New()
 	sc := SamplerCfg{SampleRatio: 1}
 	_, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
@@ -146,7 +134,7 @@ func TestCheckKviContinuesAfterMismatch(t *testing.T) {
 	previous := runtime.GOMAXPROCS(1)
 	defer runtime.GOMAXPROCS(previous)
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 1}, kviWorkItem{[]byte("b"), 2})
+	writeKvi(t, path, kviWorkItem{[]byte("a"), 1}, kviWorkItem{[]byte("b"), 2})
 	logger := log.New()
 	var logs bytes.Buffer
 	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
@@ -176,7 +164,7 @@ func TestCheckKviTruncatedData(t *testing.T) {
 	size := d.Size()
 	d.Close()
 
-	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), key})
+	writeKvi(t, path, kviWorkItem{[]byte("a"), 0}, kviWorkItem{[]byte("b"), key})
 	_, err = CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: 1}, true, log.New())
 	require.NoError(t, err)
 
@@ -201,163 +189,6 @@ func TestCheckKviTruncatedData(t *testing.T) {
 	}
 }
 
-func TestCheckKviPositionOverflow(t *testing.T) {
-	for _, tc := range []struct {
-		name       string
-		terminator uint64
-		length     uint64
-	}{
-		{"valid", 0, 2},
-		{"terminator", 1 << 32, 2},
-		{"length", 0, 1<<32 + 2},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
-			var positions []byte
-			for _, code := range []uint64{tc.terminator, 1, tc.length, 1<<32 - 1} {
-				positions = binary.AppendUvarint(append(positions, 2), code)
-			}
-			data := binary.BigEndian.AppendUint64(nil, 2)
-			data = binary.BigEndian.AppendUint64(data, 1)
-			data = binary.BigEndian.AppendUint64(data, 0)
-			data = binary.BigEndian.AppendUint64(data, uint64(len(positions)))
-			data = append(data, positions...)
-			data = append(data, 1, 'a', 2)
-			require.NoError(t, os.WriteFile(path, data, 0o600))
-			writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
-			for _, ratio := range []float64{0, 1} {
-				for _, fast := range []bool{false, true} {
-					t.Run(fmt.Sprintf("ratio=%g/fast=%t", ratio, fast), func(t *testing.T) {
-						count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, fast, log.New())
-						if tc.name == "valid" {
-							require.NoError(t, err)
-							require.Equal(t, uint64(1), count)
-						} else {
-							require.ErrorIs(t, err, ErrIntegrity)
-							require.ErrorContains(t, err, "position")
-							require.Zero(t, count)
-						}
-					})
-				}
-			}
-		})
-	}
-}
-
-func TestCheckKviPatternLength(t *testing.T) {
-	for _, pattern := range []string{"a", "ab"} {
-		path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
-		data := binary.BigEndian.AppendUint64(nil, 2)
-		data = binary.BigEndian.AppendUint64(data, 1)
-		data = binary.BigEndian.AppendUint64(data, uint64(len(pattern)+2))
-		data = append(data, 0, byte(len(pattern)))
-		data = append(data, pattern...)
-		data = binary.BigEndian.AppendUint64(data, 6)
-		data = append(data, 1, 0, 2, 1, 2, 2, 7, 1)
-		require.NoError(t, os.WriteFile(path, data, 0o600))
-		writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
-		for _, ratio := range []float64{0, 1} {
-			for _, failFast := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/ratio=%g/failFast=%t", pattern, ratio, failFast), func(t *testing.T) {
-					count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
-					if pattern == "a" {
-						require.NoError(t, err)
-						require.Equal(t, uint64(1), count)
-					} else {
-						require.ErrorIs(t, err, ErrIntegrity)
-						require.Zero(t, count)
-					}
-				})
-			}
-		}
-	}
-}
-
-func TestCheckKviPatternOverlap(t *testing.T) {
-	for _, tc := range []struct {
-		pattern string
-		key     string
-		valid   bool
-	}{
-		{"aa", "aaa", true},
-		{"ab", "aab", false},
-	} {
-		path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
-		data := binary.BigEndian.AppendUint64(nil, 2)
-		data = binary.BigEndian.AppendUint64(data, 1)
-		data = binary.BigEndian.AppendUint64(data, 4)
-		data = append(data, 0, 2)
-		data = append(data, tc.pattern...)
-		data = binary.BigEndian.AppendUint64(data, 8)
-		data = append(data, 2, 0, 2, 1, 2, 2, 2, 4, 27, 2)
-		require.NoError(t, os.WriteFile(path, data, 0o600))
-		key := []byte(tc.key)
-		writeKvi(t, path, false, kviWorkItem{key, 0})
-		d, err := seg.NewDecompressor(path)
-		require.NoError(t, err)
-		require.Equal(t, tc.valid, d.MakeGetter().MatchCmp(key) == 0)
-		d.Close()
-		for _, ratio := range []float64{0, 1} {
-			for _, failFast := range []bool{false, true} {
-				t.Run(fmt.Sprintf("%s/ratio=%g/fast=%t", tc.pattern, ratio, failFast), func(t *testing.T) {
-					count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
-					if tc.valid {
-						require.NoError(t, err)
-						require.Equal(t, uint64(1), count)
-					} else {
-						require.ErrorIs(t, err, ErrIntegrity)
-						require.Zero(t, count)
-					}
-				})
-			}
-		}
-	}
-}
-
-func TestCheckKviValueTerminator(t *testing.T) {
-	path := writeCommitmentRecords(t, []byte("a"), []byte("b"))
-	writeKvi(t, path, false, kviWorkItem{[]byte("a"), 0})
-	count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: 1}, true, log.New())
-	require.NoError(t, err)
-	require.Equal(t, uint64(1), count)
-
-	data, err := os.ReadFile(path)
-	require.NoError(t, err)
-	data[len(data)-2] ^= 2
-	require.NoError(t, os.WriteFile(path, data, 0o600))
-	for _, ratio := range []float64{0, 1} {
-		for _, failFast := range []bool{false, true} {
-			t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
-				got, scanErr := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
-				require.ErrorIs(t, scanErr, ErrIntegrity)
-				require.ErrorContains(t, scanErr, "terminator")
-				require.Zero(t, got)
-			})
-		}
-	}
-}
-
-func TestCheckKviNonAdvancingPair(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
-	data := binary.BigEndian.AppendUint64(nil, 2)
-	data = binary.BigEndian.AppendUint64(data, 2)
-	data = binary.BigEndian.AppendUint64(data, 0)
-	data = binary.BigEndian.AppendUint64(data, 2)
-	data = append(data, 0, 1, 0)
-	require.NoError(t, os.WriteFile(path, data, 0o600))
-	writeKvi(t, path, false, kviWorkItem{nil, 0})
-	for _, ratio := range []float64{0, 1} {
-		for _, failFast := range []bool{false, true} {
-			t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
-				count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
-				require.ErrorIs(t, err, ErrIntegrity)
-				require.Zero(t, count)
-				require.ErrorContains(t, err, "did not advance")
-			})
-		}
-	}
-}
-
 func TestCheckKviInvalidSkipLengths(t *testing.T) {
 	positions := []byte{5, 0, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1}
 	header := make([]byte, 32)
@@ -373,7 +204,7 @@ func TestCheckKviInvalidSkipLengths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
 			require.NoError(t, os.WriteFile(path, slices.Concat(header, positions, tc.words), 0o600))
-			writeKvi(t, path, false, kviWorkItem{nil, 0})
+			writeKvi(t, path, kviWorkItem{nil, 0})
 			for _, ratio := range []float64{0, 1} {
 				for _, failFast := range []bool{false, true} {
 					t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
@@ -391,14 +222,14 @@ func TestCheckKviInvalidSkipLengths(t *testing.T) {
 func TestCheckKviCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	_, err := CheckKvi(ctx, "", "", statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, true, log.New())
+	_, err := checkKvi(ctx, nil, nil, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, true, log.New())
 	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestCheckKviEmptyIndex(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"))
 	logger := log.New()
-	writeKvi(t, path, false)
+	writeKvi(t, path)
 
 	orphan := writeCommitmentRecords(t, []byte("a"))
 	for _, failFast := range []bool{true, false} {

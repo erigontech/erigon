@@ -49,7 +49,7 @@ type IntegrityCache struct {
 	path        string
 	entries     map[string]string // cacheKey (check+basenames) -> tab-separated hashes
 	dirty       bool              // true if entries were added or replaced
-	verifiedSet map[verifiedFile]os.FileInfo
+	verifiedSet map[verifiedFile]struct{}
 	readOnly    bool
 }
 
@@ -59,7 +59,7 @@ func LoadIntegrityCache(path string) (*IntegrityCache, error) {
 	c := &IntegrityCache{
 		path:        path,
 		entries:     make(map[string]string),
-		verifiedSet: make(map[verifiedFile]os.FileInfo),
+		verifiedSet: make(map[verifiedFile]struct{}),
 	}
 	f, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -169,15 +169,8 @@ func fingerprintsOf(paths ...string) ([]fileFingerprint, error) {
 	return fps, nil
 }
 
-func (c *IntegrityCache) markVerified(file verifiedFile, info os.FileInfo) {
-	c.verifiedSet[file] = info
-}
-
-func (c *IntegrityCache) matchesFile(fp fileFingerprint, file kviFile) bool {
-	verified := c.verifiedSet[verifiedFile{fp.path, fp.hash}]
-	info, err := statKviFile(file)
-	return err == nil && verified != nil && os.SameFile(verified, info) &&
-		verified.Size() == info.Size() && verified.ModTime().Equal(info.ModTime())
+func (c *IntegrityCache) markVerified(path string, hash [20]byte) {
+	c.verifiedSet[verifiedFile{path: path, hash: hash}] = struct{}{}
 }
 
 func (c *IntegrityCache) filesVerified(files []fileFingerprint) bool {

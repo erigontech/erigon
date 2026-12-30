@@ -161,7 +161,7 @@ func TestIntegrityCacheRejectsLegacyFormat(t *testing.T) {
 
 	cache, err := LoadIntegrityCache(cachePath)
 	require.NoError(t, err)
-	cache.markVerified(verifiedFile{fps[0].path, fps[0].hash}, nil)
+	cache.markVerified(fps[0].path, fps[0].hash)
 	require.False(t, cache.has("test", fps))
 
 	require.NoError(t, cache.Save())
@@ -220,7 +220,7 @@ func TestIntegrityCacheKeepsSuppliedVerifiedPath(t *testing.T) {
 	require.NoError(t, os.Symlink(replacement, target))
 	var hash [20]byte
 	hash[0] = 1
-	cache.markVerified(verifiedFile{resolved, hash}, nil)
+	cache.markVerified(resolved, hash)
 	require.True(t, cache.filesVerified([]fileFingerprint{{path: resolved, hash: hash}}))
 }
 

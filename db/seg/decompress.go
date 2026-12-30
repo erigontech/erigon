@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -184,7 +183,6 @@ type Decompressor struct {
 	version             uint8
 	featureFlagBitmask  FeatureFlagBitmask
 	compPageValuesCount uint8
-	positionOverflow    bool
 
 	serializedDictSize uint64
 	lenDictSize        uint64 // huffman encoded lengths
@@ -195,8 +193,7 @@ type Decompressor struct {
 
 	readAheadRefcnt atomic.Int32 // ref-counter: allow enable/disable read-ahead from goroutines. only when refcnt=0 - disable read-ahead once
 
-	sizeChangeReported atomic.Bool
-	residency          atomic.Pointer[residencyBitmap] // page-residency bitmap for the async-io gate; nil unless enabled
+	residency atomic.Pointer[residencyBitmap] // page-residency bitmap for the async-io gate; nil unless enabled
 }
 
 const (
@@ -404,9 +401,6 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid position varint at %d", dictPos)}
 		}
 		dictPos += uint64(n)
-		if dp > math.MaxUint32 {
-			d.positionOverflow = true
-		}
 		poss = append(poss, dp)
 	}
 	d.dictLens = len(poss)
@@ -568,9 +562,7 @@ func (d *Decompressor) checkFileLenChange() {
 	if d.size != st.Size() {
 		err := fmt.Errorf("file len changed: from %d to %d, %s", d.size, st.Size(), d.FileName())
 		log.Warn(err.Error())
-		if !d.sizeChangeReported.Load() {
-			panic(err)
-		}
+		panic(err)
 	}
 }
 
@@ -596,20 +588,6 @@ func (d *Decompressor) Close() {
 	d.dict = nil
 	d.patArena = nil
 	d.posArena = nil
-}
-
-func (d *Decompressor) StatForIntegrity() (os.FileInfo, error) {
-	info, err := d.f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() != d.size {
-		d.sizeChangeReported.Store(true)
-	}
-	if d.positionOverflow {
-		return nil, &ErrCompressedFileCorrupted{FileName: d.fileName, Reason: "position code exceeds uint32"}
-	}
-	return info, nil
 }
 
 func (d *Decompressor) FilePath() string { return d.filePath }
@@ -785,13 +763,10 @@ type Getter struct {
 	multiPageBlockingAsyncRead func(*Getter, uint64, uint64)
 	multiPageReadThreshold     uint64
 	trace                      bool
-	checkWords                 bool
 	residencyGate              bool
 	slowReset                  bool // residencyGate or a probe set
 	probe                      *mmap.Probe
 }
-
-func (g *Getter) EnableWordChecks() { g.checkWords = true }
 
 func (g *Getter) MadvNormal() MadvDisabler {
 	g.d.MadvNormal()
@@ -999,12 +974,6 @@ func (g *Getter) HasNext() bool {
 	return g.dataP < g.dataLen
 }
 
-func (g *Getter) checkOverlap(previous, pattern []byte, overlap int) {
-	if overlap > 0 && !bytes.HasPrefix(pattern, previous[len(previous)-overlap:]) {
-		panic(fmt.Sprintf("%s: conflicting pattern overlap", g.fName))
-	}
-}
-
 // Next extracts a compressed word from current offset in the file
 // and appends it to the given buf, returning the result of appending
 // After extracting next word, it moves to the beginning of the next one
@@ -1051,12 +1020,7 @@ func (g *Getter) Next(buf []byte) ([]byte, uint64) {
 			gapCount++
 		}
 		pt := g.nextPattern()
-		if g.checkWords {
-			g.checkOverlap(buf[:lastUncovered], pt, lastUncovered-bufPos)
-		}
-		if copy(buf[bufPos:], pt) != len(pt) && g.checkWords {
-			panic(fmt.Sprintf("pattern exceeds word length: %s", g.fName))
-		}
+		copy(buf[bufPos:], pt)
 		lastUncovered = bufPos + len(pt)
 		if blockingAsyncRead != nil {
 			if patternLen := uint64(len(pt)); patternLen <= literalLen {
@@ -1154,18 +1118,12 @@ func (g *Getter) Skip() (uint64, int) {
 	var add uint64
 	var bufPos int
 	var lastUncovered int
-	var previous []byte
 	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1
 		if bufPos > lastUncovered {
 			add += uint64(bufPos - lastUncovered)
 		}
-		pattern := g.nextPattern()
-		if g.checkWords {
-			g.checkOverlap(previous, pattern, lastUncovered-bufPos)
-			previous = pattern
-		}
-		lastUncovered = bufPos + len(pattern)
+		lastUncovered = bufPos + len(g.nextPattern())
 		if lastUncovered > wordLen {
 			panic(fmt.Sprintf("%s: pattern ends at %d beyond word length %d", g.fName, lastUncovered, wordLen))
 		}
@@ -1192,9 +1150,7 @@ func (g *Getter) SkipUncompressed() (uint64, int) {
 		}
 		return g.dataP, 0
 	}
-	if pos := g.nextPos(); pos != 0 && g.checkWords {
-		panic(fmt.Sprintf("%s: nonzero terminator %d for uncompressed word", g.fName, pos))
-	}
+	g.nextPos()
 	if g.dataBit > 0 {
 		g.dataP++
 		g.dataBit = 0

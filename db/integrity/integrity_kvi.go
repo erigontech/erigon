@@ -22,9 +22,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
-	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -53,18 +51,10 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	start := time.Now()
 	aggTx := state.AggTx(tx)
 	files := aggTx.Files(domain)
-	var setupErr error
-	if err := aggTx.AssertFilesGap(); err != nil {
-		setupErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
-		if failFast {
-			return setupErr
-		}
-		logger.Warn(setupErr.Error())
-	}
 	if sc.SampleRatio != 1 {
 		cache = nil
 	}
-	cacheCheck := string(checkType) + ".offsets-v2"
+	cacheCheck := string(checkType) + ".offsets"
 	kvCompression := statecfg.Schema.GetDomainCfg(domain).Compression
 	var eg *errgroup.Group
 	if failFast {
@@ -83,10 +73,8 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		passed bool
 		fps    []fileFingerprint // nil when cache is disabled
 	}
-	verified := func(w workItem) bool {
-		return len(w.fps) == 2 && cache.matchesFile(w.fps[0], w.data) && cache.matchesFile(w.fps[1], w.index)
-	}
 	var works []workItem
+	var setupErr error
 	var fileCount int
 	for _, file := range files {
 		kvPath := file.Fullpath()
@@ -101,7 +89,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
 		} else if cache != nil {
 			w.fps, err = fingerprintsOf(kvPath, index.FilePath())
-			if err == nil && cache.has(cacheCheck, w.fps) && verified(w) {
+			if err == nil && cache.has(cacheCheck, w.fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
 				continue
 			}
@@ -135,7 +123,7 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	}
 	scanErr := eg.Wait()
 	for _, w := range works {
-		if w.passed && verified(w) {
+		if w.passed && w.fps != nil {
 			cache.add(cacheCheck, w.fps)
 		}
 	}
@@ -146,70 +134,19 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 	return nil
 }
 
-type kviFile interface {
-	FileName() string
-	Size() int64
-	ModTime() time.Time
-	StatForIntegrity() (os.FileInfo, error)
-}
-
-func statKviFile(file kviFile) (os.FileInfo, error) {
-	info, err := file.StatForIntegrity()
-	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrIntegrity, err)
-	}
-	if info.Size() != file.Size() || !info.ModTime().Equal(file.ModTime()) {
-		return nil, fmt.Errorf("%w: %s changed since open", ErrIntegrity, file.FileName())
-	}
-	return info, nil
-}
-
 type kviWorkItem struct {
 	key    []byte
 	offset uint64
 }
 
-func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
+func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	kvi, err := recsplit.OpenIndex(kviPath)
-	if err != nil {
-		return 0, err
-	}
-	defer kvi.Close()
-	kvDecompressor, err := seg.NewDecompressor(kvPath)
-	if err != nil {
-		return 0, err
-	}
-	defer kvDecompressor.Close()
-	return checkKvi(ctx, kvi, kvDecompressor, kvCompression, sc, failFast, logger)
-}
-
-func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (_ uint64, retErr error) {
-	if err := ctx.Err(); err != nil {
-		return 0, err
-	}
-	checkReaders := func() error {
-		if _, err := statKviFile(kvDecompressor); err != nil {
-			return err
-		}
-		_, err := statKviFile(kvi)
-		return err
-	}
-	if err := checkReaders(); err != nil {
-		return 0, err
-	}
-	defer func() {
-		if err := checkReaders(); err != nil {
-			retErr = errors.Join(retErr, err)
-		}
-	}()
 	kviFileName, kvFileName := kvi.FileName(), kvDecompressor.FileName()
 	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
 	start := time.Now()
 	kvReader := seg.NewReader(kvDecompressor.MakeGetter(), kvCompression)
-	kvReader.EnableWordChecks()
 
 	if kvReader.Count()%2 != 0 {
 		return 0, fmt.Errorf("%w: odd word count %d in %s", ErrIntegrity, kvReader.Count(), kvFileName)
@@ -232,7 +169,7 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 		if trace {
 			logger.Trace("[integrity] CommitmentKvi", "key", hex.EncodeToString(work.key), "offset", work.offset, "kvi", kviFileName)
 		}
-		kviOffset, found := kviReader.TwoLayerLookup(work.key)
+		kviOffset, found := kviReader.Lookup(work.key)
 		if !found {
 			return fmt.Errorf("%w: key %x not found in %s", ErrIntegrity, work.key, kviFileName)
 		}
@@ -249,7 +186,6 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 
 	for range numWorkers {
 		eg.Go(func() (lookupErr error) {
-			defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 			kviReader := kvi.Reader()
 			defer kviReader.Close()
 			defer func() {
@@ -284,7 +220,6 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	var readErr error
 	eg.Go(func() (scanErr error) {
 		defer close(workCh)
-		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 		sampler := sc.NewSampler()
 		logTicker := time.NewTicker(30 * time.Second)
 		defer logTicker.Stop()
@@ -329,9 +264,6 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 			keyOffset, valueSize = kvReader.Skip()
 			if valueSize < 0 {
 				return fmt.Errorf("%w: unreadable value of size %d at key offset %d in %s (index %s)", ErrIntegrity, valueSize, offset, kvFileName, kviFileName)
-			}
-			if keyOffset <= offset {
-				return fmt.Errorf("%w: pair at offset %d in %s did not advance the reader", ErrIntegrity, offset, kvFileName)
 			}
 			if keyOffset > uint64(kvReader.Size()) {
 				return fmt.Errorf("%w: truncated value at key offset %d in %s", ErrIntegrity, offset, kvFileName)

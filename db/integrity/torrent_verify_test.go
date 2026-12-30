@@ -123,7 +123,7 @@ func TestVerifyTorrentFilesRejectsOverflowingPieceCount(t *testing.T) {
 	var verified bool
 	var verifyErr error
 	require.NotPanics(t, func() {
-		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(verifiedFile, os.FileInfo) { verified = true })
+		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(string, [20]byte) { verified = true })
 	})
 	require.Error(t, verifyErr)
 	require.False(t, verified)
@@ -136,7 +136,7 @@ func TestVerifyTorrentFilesAcceptsEmptyV1Torrent(t *testing.T) {
 	writeTorrentInfo(t, dataPath, metainfo.Info{Name: filepath.Base(dataPath)})
 
 	var verified bool
-	err := verifyTorrentFiles(t.Context(), dir, true, log.New(), func(verifiedFile, os.FileInfo) { verified = true })
+	err := verifyTorrentFiles(t.Context(), dir, true, log.New(), func(string, [20]byte) { verified = true })
 	require.NoError(t, err)
 	require.True(t, verified)
 }
@@ -153,7 +153,7 @@ func TestVerifyTorrentFilesRejectsHybridPieceLayout(t *testing.T) {
 	var verified bool
 	var verifyErr error
 	require.NotPanics(t, func() {
-		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(verifiedFile, os.FileInfo) { verified = true })
+		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(string, [20]byte) { verified = true })
 	})
 	require.Error(t, verifyErr)
 	require.False(t, verified)
@@ -175,7 +175,7 @@ func TestVerifyTorrentFilesRejectsV2TreeWithZeroPieceLength(t *testing.T) {
 	var verified bool
 	var verifyErr error
 	require.NotPanics(t, func() {
-		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(verifiedFile, os.FileInfo) { verified = true })
+		verifyErr = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(string, [20]byte) { verified = true })
 	})
 	require.Error(t, verifyErr)
 	require.False(t, verified)
@@ -194,7 +194,7 @@ func TestVerifyTorrentFilesRejectsMissingPieceHashes(t *testing.T) {
 	require.NoError(t, f.Close())
 
 	var verified bool
-	err = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(verifiedFile, os.FileInfo) { verified = true })
+	err = verifyTorrentFiles(t.Context(), dir, true, log.New(), func(string, [20]byte) { verified = true })
 	require.Error(t, err)
 	require.False(t, verified)
 }
@@ -211,8 +211,8 @@ func TestVerifyTorrentFilesRecordsResolvedReadPath(t *testing.T) {
 
 	var callbackPath string
 	var callbackErr error
-	err := verifyTorrentFiles(t.Context(), dir, true, log.New(), func(file verifiedFile, _ os.FileInfo) {
-		callbackPath = file.path
+	err := verifyTorrentFiles(t.Context(), dir, true, log.New(), func(path string, _ [20]byte) {
+		callbackPath = path
 		callbackErr = dir2.RemoveFile(alias)
 		if callbackErr == nil {
 			callbackErr = os.Symlink(targetTwo, alias)
