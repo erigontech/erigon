@@ -89,6 +89,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		setDelegateCode(t, ts)
 	}
 	created := accounts.InternAddress(types.CreateAddress(sender.Value(), 5))
+	cancun := chain.AllProtocolChanges.Copy()
+	cancun.PragueTime, cancun.OsakaTime, cancun.AmsterdamTime = nil, nil, nil
+	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
 
 	for _, tt := range []struct {
 		name   string
@@ -168,6 +171,66 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			absent: []accounts.Address{accounts.InternAddress(delegate)},
 			fails:  true, // the EVM runs the marker as code
 			config: chain.AllProtocolChanges,
+		},
+		{
+			name:   "a delegation before Prague is code, not a delegation",
+			setup:  delegateRecipient,
+			tx:     func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
+			read:   []accounts.Address{sender, recipient},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+			fails:  true, // the EVM runs the designator as code
+			config: cancun,
+		},
+		{
+			name:  "a failed charge for the delegate's access runs no delegate",
+			setup: delegateRecipient,
+			tx: func(t *testing.T) types.Transaction {
+				return types.NewTransaction(5, recipient.Value(), uint256.NewInt(0), 16_000, uint256.NewInt(10), nil)
+			},
+			read:   []accounts.Address{sender, recipient},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+			fails:  true, // the gas left after the intrinsic 15,000 cannot pay the delegate's access
+		},
+		{
+			name: "a call to a protocol verifier ignores its stored delegation",
+			code: program.New().Call(nil, verifier.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				setDelegateCode(t, ts)
+				require.NoError(t, ts.SetCode(verifier, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+			},
+			tx:     func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read:   []accounts.Address{sender, contract},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+		},
+		{
+			name: "the frame transaction root runs no delegate",
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				approveCode(t, ts)
+				setDelegateCode(t, ts)
+				require.NoError(t, ts.SetCode(vm.FrameEntryPoint, types.AddressToDelegation(accounts.InternAddress(delegate)), tracing.CodeChangeUnspecified))
+			},
+			tx:     frameTx(contract),
+			read:   []accounts.Address{sender},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+		},
+		{
+			name: "a skipped frame runs no delegate",
+			code: []byte{byte(vm.INVALID)},
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				approveCode(t, ts)
+				delegateRecipient(t, ts)
+			},
+			tx: func(t *testing.T) types.Transaction {
+				failing, skipped := contract.Value(), recipient.Value()
+				return &types.FrameTransaction{ChainID: chainID, SenderAddress: sender.Value(), Nonce: 5, Frames: []types.Frame{
+					{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
+					{Mode: types.FrameSender, Target: &failing, Flags: types.FrameAtomicBatch, Limits: mdgas.MdGas{Execution: 10_000}},
+					{Mode: types.FrameSender, Target: &skipped, Limits: mdgas.MdGas{Execution: 10_000}},
+				}}
+			},
+			read:   []accounts.Address{sender},
+			absent: []accounts.Address{accounts.InternAddress(delegate)},
+			fails:  true,
 		},
 		{
 			name:  "a contract calls a delegated account",

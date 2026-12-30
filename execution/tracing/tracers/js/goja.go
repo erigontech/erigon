@@ -134,7 +134,7 @@ type jsTracer struct {
 	err               error                 // Any error that should stop tracing
 	obj               *goja.Object          // Trace object
 	stopped           atomic.Bool
-	frameTx           bool // the current transaction is an EIP-8141 frame transaction
+	delegate          accounts.Address // the delegate a call frame loads its code from, until the frame enters
 
 	// Methods exposed by tracer
 	result        goja.Callable
@@ -165,9 +165,9 @@ type jsTracer struct {
 // The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess` and `txStart` are optional,
 // but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
-// reads that account, after the account access gas is paid, and the EIP-7702 delegate
-// of a call frame when the frame starts. ctx contains the transaction context available
-// so far; completion fields such as gasUsed are not set yet.
+// reads that account, after the account access gas is paid, and the EIP-7702 or
+// EIP-7851 delegate whose code a call frame runs, when the frame starts. ctx contains
+// the transaction context available so far; completion fields such as gasUsed are not set yet.
 // storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
 // SSTORE, after the access is paid and before a write changes the slot.
@@ -306,6 +306,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	if t.accountRead != nil {
 		hooks.OnAccountRead = t.OnAccountRead
+		hooks.OnDelegateRead = t.OnDelegateRead
 	}
 	if t.storageAccess != nil {
 		hooks.OnStorageAccess = t.OnStorageAccess
@@ -321,13 +322,11 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 // transaction processing.
 func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from accounts.Address) {
 	t.onExecutionStart(env, tx.GetGasLimit())
-	frameTx, isFrameTx := tx.Unwrap().(*types.FrameTransaction)
-	t.frameTx = isFrameTx
 	if t.txStart == nil || t.err != nil {
 		return
 	}
 	named := []common.Address{from.Value()}
-	if isFrameTx {
+	if frameTx, ok := tx.Unwrap().(*types.FrameTransaction); ok {
 		for i := range frameTx.Frames {
 			named = append(named, frameTx.Frames[i].ResolvedTarget(frameTx.SenderAddress))
 		}
@@ -363,7 +362,6 @@ func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from 
 
 func (t *jsTracer) OnSystemCallStartV2(env *tracing.VMContext) {
 	t.onExecutionStart(env, 0)
-	t.frameTx = false
 }
 
 func (t *jsTracer) onExecutionStart(env *tracing.VMContext, gasLimit uint64) {
@@ -525,10 +523,12 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	if depth == 0 {
 		t.onStart(from, to, vm.OpCode(typ) == vm.CREATE, input, gas, value)
 	}
-	if t.accountRead != nil && !precompile {
-		t.readDelegate(depth, vm.OpCode(typ), to)
+	if !t.delegate.IsNil() {
+		delegate := t.delegate
+		t.delegate = accounts.NilAddress
+		t.OnAccountRead(delegate)
 	}
-	if depth == 0 || !t.traceFrame {
+	if depth == 0 || !t.traceFrame || t.err != nil {
 		return
 	}
 
@@ -545,24 +545,9 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	}
 }
 
-// readDelegate passes to accountRead the delegate whose code a call frame runs. It reads the
-// delegation when the frame starts, after the authorizations and earlier frames have run.
-func (t *jsTracer) readDelegate(depth int, typ vm.OpCode, to accounts.Address) {
-	if typ != vm.CALL && typ != vm.CALLCODE && typ != vm.DELEGATECALL && typ != vm.STATICCALL || !t.env.Rules.IsPrague {
-		return
-	}
-	code, err := t.env.TransactionState.GetCode(to)
-	if err != nil {
-		t.onError("accountRead", err)
-		return
-	}
-	// A frame at a keyed account runs the default code: nothing is loaded from the delegate.
-	if t.frameTx && depth == 1 && bytes.Equal(code, types.FrameKeyedAccountCode) {
-		return
-	}
-	if delegate, ok := types.ParseDelegationForExecution(code, t.env.Rules.IsBogota); ok {
-		t.OnAccountRead(delegate)
-	}
+// OnDelegateRead keeps the delegate until the frame enters, so accountRead sees the frame's context.
+func (t *jsTracer) OnDelegateRead(delegate accounts.Address) {
+	t.delegate = delegate
 }
 
 // OnExitV2 is called when EVM exits a scope, even if the scope didn't
@@ -640,9 +625,7 @@ func (t *jsTracer) Stop(err error) {
 	t.vm.Interrupt(err)
 }
 
-// onError is called anytime the running JS code is interrupted
-// and returns an error. It in turn pings the EVM to cancel its
-// execution.
+// onError records the error of a JS callback. Later hooks see it and skip the JS code.
 func (t *jsTracer) onError(context string, err error) {
 	t.err = wrapError(t.vm, context, err)
 }

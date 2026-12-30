@@ -48,8 +48,13 @@ import (
 
 func traceDelegatedTransaction(t *testing.T, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
 	t.Helper()
+	return tracePrestateWith(t, "prestateTracer", ts, tx, sender)
+}
+
+func tracePrestateWith(t *testing.T, tracerName string, ts *state.TransactionState, tx types.Transaction, sender accounts.Address) prestateTrace {
+	t.Helper()
 	var pre prestateTrace
-	require.NoError(t, json.Unmarshal(tracePrestate(t, ts, tx, sender, "{}", false), &pre))
+	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
 	return pre
 }
 
@@ -118,8 +123,7 @@ func testDelegateChosenByEarlierFrame(t *testing.T, tracerName string) {
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 		{Mode: types.FrameSender, Target: &authority, Limits: budget},
 	}}
-	var pre prestateTrace
-	require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
+	pre := tracePrestateWith(t, tracerName, ts, tx, sender)
 	stored, err := ts.GetState(accounts.InternAddress(authority), accounts.InternKey(common.Hash{}))
 	require.NoError(t, err)
 	require.Equal(t, uint64(42), stored.Uint64(), "the second frame ran the new delegate's code")
@@ -440,9 +444,7 @@ func TestPrestateTracerKeyedAccountThatNoFrameAuthenticates(t *testing.T) {
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &to, Limits: mdgas.MdGas{Execution: 50_000}},
 		}}
-		var pre prestateTrace
-		require.NoError(t, json.Unmarshal(traceTransaction(t, ts, tx, sender, newTracer(t, tracerName, "{}"), false), &pre))
-		return pre
+		return tracePrestateWith(t, tracerName, ts, tx, sender)
 	}
 
 	for _, name := range []string{"prestateTracer", "prestateTracerLegacy"} {
