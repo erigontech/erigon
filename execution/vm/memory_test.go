@@ -106,10 +106,13 @@ func TestMemoryCopyLarge(t *testing.T) {
 
 			data := make([]byte, size)
 			for i := range data {
-				// The i/256 term breaks the 256-byte period; the copy offsets are all
-				// multiples of 256, so a pure byte(i*k+c) pattern would match the source
-				// at the destination and let a no-op Copy pass undetected.
-				data[i] = byte(i*7 + 3 + i/256)
+				// A no-op Copy is only caught if the source and destination regions differ
+				// before the copy. byte(i*7+3) alone repeats every 256 bytes and the i/256
+				// term only every 64 KiB — both divide the 3 MiB non-overlap offset, so that
+				// case would pass even if Copy did nothing. The i/65536 term shifts by 48 at
+				// a 3 MiB offset (and i/256 by 4 at the 1 KiB offsets), so every region pair
+				// here differs.
+				data[i] = byte(i*7 + 3 + i/256 + i/65536)
 			}
 
 			m := NewMemory()
