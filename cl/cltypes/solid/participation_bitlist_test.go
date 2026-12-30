@@ -30,6 +30,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/merkle_tree"
 )
 
 func TestParticipationBitListStatic(t *testing.T) {
@@ -333,5 +334,33 @@ func TestParticipationBitListUnmarshalJSONAcceptsLimit(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(input), list))
 			require.Equal(t, []byte{1, 2}, list.Bytes())
 		})
+	}
+}
+
+func TestParticipationBitListHashSSZProgressiveMatchesReference(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for _, size := range []int{0, 1, 31, 32, 33, 160, 161, 671, 672, 673, 43680, 174752, 174753, 700001, 1300001} {
+		// The limit is below the size on purpose: the progressive root is not bounded by it.
+		list := solid.NewParticipationBitList(size, size/2)
+		for i := range size {
+			list.Set(i, byte(rng.Intn(8)))
+		}
+		requireRoot := func() {
+			t.Helper()
+			want, err := merkle_tree.ProgressiveBasicListRoot(list.Bytes(), uint64(list.Length()))
+			require.NoError(t, err)
+			got, err := list.HashSSZProgressive()
+			require.NoError(t, err)
+			require.Equal(t, want, got, "size %d", size)
+		}
+		requireRoot()
+		requireRoot()
+		if size == 0 {
+			continue
+		}
+		list.Set(size/2, list.Get(size/2)^1)
+		requireRoot()
+		list.Set(size-1, list.Get(size-1)^1)
+		requireRoot()
 	}
 }

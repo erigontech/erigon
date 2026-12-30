@@ -71,13 +71,19 @@ func (f *ForkChoiceStore) rlockStore(try bool) bool {
 }
 
 // accountWeights updates the weights of the validators, given the vote and given an head leaf.
-func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, justifedRoot, leaf common.Hash) {
+func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, viableUncut map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
 	curr := leaf
 	accumulated := uint64(0)
-	for curr != justifedRoot {
-		accumulated += votes[curr]
-		votes[curr] = 0 // make sure we don't double count
+	for curr != justifiedRoot {
+		if vote := votes[curr]; vote != 0 {
+			accumulated += vote
+			votes[curr] = 0 // make sure we don't double count
+		}
 		weights[curr] += accumulated
+		if header := viableUncut[curr]; header != nil {
+			curr = header.ParentRoot
+			continue
+		}
 		if f.cutOffByInvalidation(curr) {
 			accumulated = 0
 		}
@@ -593,22 +599,29 @@ func (f *ForkChoiceStore) selectHeadLocked(justifiedCheckpoint solid.Checkpoint,
 	head := justifiedCheckpoint.Root
 	blocks := f.getFilteredBlockTree(head, justifiedCheckpoint, currentSlot)
 	// Account for weights on each head fork
-	weights := make(map[common.Hash]uint64)
+	weights := make(map[common.Hash]uint64, len(blocks))
 	for leaf := range f.headSet {
-		f.accountWeights(votes, weights, justifiedCheckpoint.Root, leaf)
+		f.accountWeights(votes, weights, blocks, justifiedCheckpoint.Root, leaf)
 	}
 
 	for {
-		// Filter out current head children.
-		unfilteredChildren := f.children(head)
-		children := []common.Hash{}
-		for _, child := range unfilteredChildren {
-			if _, ok := blocks[child]; ok {
-				children = append(children, child)
+		children := f.children(head)
+		best := -1
+		var bestWeight uint64
+		for i, child := range children {
+			if _, ok := blocks[child]; !ok {
+				continue
+			}
+			if len(children) == 1 {
+				best = i
+				break
+			}
+			weight := weights[child]
+			if best < 0 || weight > bestWeight || (weight == bestWeight && bytes.Compare(child[:], children[best][:]) > 0) {
+				best, bestWeight = i, weight
 			}
 		}
-		// Stop if we dont have any more children
-		if len(children) == 0 {
+		if best < 0 {
 			header, hasHeader := f.forkGraph.GetHeader(head)
 			if !hasHeader {
 				return common.Hash{}, 0, nil, errors.New("no slot for head is stored")
@@ -616,26 +629,7 @@ func (f *ForkChoiceStore) selectHeadLocked(justifiedCheckpoint solid.Checkpoint,
 			return head, header.Slot, weights, nil
 		}
 
-		// Average case scenario.
-		if len(children) == 1 {
-			head = children[0]
-			continue
-		}
-		// Sort children by lexigographical order
-		slices.SortFunc(children, func(a, b common.Hash) int {
-			return bytes.Compare(a[:], b[:])
-		})
-		// After sorting is done determine best fit.
-		head = children[0]
-		maxWeight := weights[children[0]]
-		for i := 1; i < len(children); i++ {
-			weight := weights[children[i]]
-			// Lexicographical order is king.
-			if weight >= maxWeight {
-				head = children[i]
-				maxWeight = weight
-			}
-		}
+		head = children[best]
 	}
 }
 

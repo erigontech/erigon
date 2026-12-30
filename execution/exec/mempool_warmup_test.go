@@ -37,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -45,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -59,7 +61,7 @@ func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 	previousCache := dbg.UseStateCache
 	dbg.SetUseStateCache(true)
 	t.Cleanup(func() { dbg.SetUseStateCache(previousCache) })
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
 	stateCache := newTestStateCache()
@@ -117,6 +119,266 @@ func TestMempoolWarmupReadsContractAndDropsWrites(t *testing.T) {
 			require.Equal(t, read.value, durable)
 			return nil
 		}))
+	}
+}
+
+type systemContracts int
+
+const (
+	systemContractsWithCode systemContracts = iota
+	systemContractsWithoutCode
+	systemContractsAbsent
+)
+
+func newSystemCallSlotsDB(t *testing.T, child *types.Header, contracts systemContracts) (kv.TemporalRwDB, *cache.StateCache, [][]byte) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	stateCache := newTestStateCache()
+	t.Cleanup(stateCache.Close)
+	slot := func(addr accounts.Address, index uint64) []byte {
+		return dbutils.GenerateStoragePlainKey(addr.Value(), uint256.NewInt(index).Bytes32())
+	}
+	slots := [][]byte{
+		slot(params.BeaconRootsAddress, child.Time%8191),
+		slot(params.BeaconRootsAddress, child.Time%8191+8191),
+		slot(params.HistoryStorageAddress, (child.Number.Uint64()-1)%8191),
+	}
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.BindStateCache(stateCache)
+	domains.SetTxNum(10)
+	if contracts != systemContractsAbsent {
+		contract := accounts.SerialiseV3(&accounts.Account{Nonce: 1})
+		if contracts == systemContractsWithCode {
+			contract = accounts.SerialiseV3(&accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0}))})
+		}
+		for _, addr := range []accounts.Address{params.BeaconRootsAddress, params.HistoryStorageAddress} {
+			address := addr.Value()
+			require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, address[:], contract, 10, nil))
+		}
+	}
+	for i, slot := range slots {
+		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, slot, []byte{byte(i + 1)}, 10, nil))
+	}
+	require.NoError(t, domains.Commit(t.Context(), rwTx))
+	stateCache.Applier().Clear()
+	return db, stateCache, slots
+}
+
+func enableSystemCallWarmup(t *testing.T) {
+	previous, previousWarmupers := dbg.ReadAhead, dbg.TrieBALWarmupers
+	dbg.SetReadAhead(true)
+	dbg.TrieBALWarmupers = 2
+	t.Cleanup(func() {
+		dbg.SetReadAhead(previous)
+		dbg.TrieBALWarmupers = previousWarmupers
+	})
+}
+
+type warmupReads struct{ branchReads, blockingBegins atomic.Int64 }
+
+// countWarmupReads wraps db to count trie branch reads and read transactions begun without kv.WithNonBlockingAcquire:
+// those wait for a permit when the read pool is full.
+func countWarmupReads(db kv.TemporalRoDB) (*mempoolWarmupReadDB, *warmupReads) {
+	reads := new(warmupReads)
+	return &mempoolWarmupReadDB{
+		TemporalRoDB: db,
+		domain:       kv.CommitmentDomain,
+		onRead:       func([]byte, kv.GetLatestOptions) { reads.branchReads.Add(1) },
+		onBegin: func(ctx context.Context) error {
+			if !kv.IsNonBlockingAcquire(ctx) {
+				reads.blockingBegins.Add(1)
+			}
+			return nil
+		},
+	}, reads
+}
+
+func TestMempoolWarmupWarmsSystemCallSlotsAndBranches(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+	db, stateCache, slots := newSystemCallSlotsDB(t, child, systemContractsWithCode)
+	tracked, reads := countWarmupReads(db)
+	warmed := func() bool {
+		for i, slot := range slots {
+			if cached, ok := stateCache.View(nil).Get(kv.StorageDomain, slot); !ok || !bytes.Equal(cached, []byte{byte(i + 1)}) {
+				return false
+			}
+		}
+		return reads.branchReads.Load() > 0
+	}
+
+	bra := NewBlockReadAheader()
+	bra.SetStateCache(stateCache)
+	bra.WarmMempool(ctx, tracked, nil, chain.TestChainOsakaConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		if warmed() {
+			cancel()
+		}
+		return nil, nil
+	}, log.New())
+
+	require.True(t, warmed(), "the pass must read the system call slots and walk their trie branches")
+	require.Zero(t, reads.blockingBegins.Load(), "the system call warmup must not ask for a read transaction that waits for a permit")
+}
+
+func TestMempoolWarmupRunsRoundsBesideSystemCallSlots(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(false))
+		enableSystemCallWarmup(t)
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+		release := make(chan struct{})
+		held := &mempoolWarmupReadDB{onBegin: func(ctx context.Context) error {
+			<-ctx.Done()
+			<-release
+			return ctx.Err()
+		}}
+		var provided, passEnded atomic.Bool
+
+		go func() {
+			NewBlockReadAheader().WarmMempool(ctx, held, nil, chain.TestChainOsakaConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+				provided.Store(true)
+				cancel()
+				return nil, nil
+			}, log.New())
+			passEnded.Store(true)
+		}()
+		synctest.Wait()
+		endedBeforeRelease := passEnded.Load()
+		close(release)
+		synctest.Wait()
+
+		require.True(t, provided.Load(), "the first mempool round must not wait for the system call warmup")
+		require.False(t, endedBeforeRelease, "the pass must not end while the system call warmup runs")
+		require.True(t, passEnded.Load(), "the pass must end after the system call warmup")
+	})
+}
+
+func TestWarmSystemCallsSkipsSlots(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+	preCancun := *chain.TestChainOsakaConfig
+	preCancun.CancunTime, preCancun.PragueTime, preCancun.OsakaTime = common.NewUint64(child.Time+1), common.NewUint64(child.Time+1), common.NewUint64(child.Time+1)
+	for _, test := range []struct {
+		name         string
+		contracts    systemContracts
+		config       *chain.Config
+		accountReads int64
+	}{
+		{name: "contracts without code", contracts: systemContractsWithoutCode, config: chain.TestChainOsakaConfig, accountReads: 2},
+		{name: "absent contracts", contracts: systemContractsAbsent, config: chain.TestChainOsakaConfig, accountReads: 2},
+		{name: "before Cancun", contracts: systemContractsWithCode, config: &preCancun},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			db, stateCache, slots := newSystemCallSlotsDB(t, child, test.contracts)
+			var begins, accountReads atomic.Int64
+			tracked := &mempoolWarmupReadDB{
+				TemporalRoDB: db,
+				domain:       kv.AccountsDomain,
+				onRead:       func([]byte, kv.GetLatestOptions) { accountReads.Add(1) },
+				onBegin: func(context.Context) error {
+					begins.Add(1)
+					return nil
+				},
+			}
+
+			bra := NewBlockReadAheader()
+			bra.SetStateCache(stateCache)
+			require.NoError(t, bra.warmSystemCalls(t.Context(), tracked, test.config, child))
+
+			for i, slot := range slots {
+				_, ok := stateCache.View(nil).Get(kv.StorageDomain, slot)
+				require.False(t, ok, "the pass must not read system call slot %d", i)
+			}
+			require.Equal(t, test.accountReads, accountReads.Load())
+			require.Equal(t, min(test.accountReads, 1), begins.Load(), "read transactions opened")
+		})
+	}
+}
+
+func TestMempoolWarmupSkipsSystemCallSlotsWithReadAheadOff(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	dbg.SetReadAhead(false)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+	var begins atomic.Int64
+	tracked := &mempoolWarmupReadDB{onBegin: func(context.Context) error {
+		begins.Add(1)
+		return kv.ErrReadTxLimitExceeded
+	}}
+
+	NewBlockReadAheader().WarmMempool(ctx, tracked, nil, chain.TestChainOsakaConfig, nil, child, offerOnce(cancel), log.New())
+
+	require.Zero(t, begins.Load(), "read transactions opened")
+}
+
+func TestWarmSystemCallsStopsBeforeNextAccount(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+	var accountReads atomic.Int64
+	tracked := &mempoolWarmupReadDB{TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())), domain: kv.AccountsDomain, onRead: func([]byte, kv.GetLatestOptions) {
+		accountReads.Add(1)
+		cancel()
+	}}
+
+	err := NewBlockReadAheader().warmSystemCalls(ctx, tracked, chain.TestChainOsakaConfig, child)
+
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, int64(1), accountReads.Load(), "a cancel must stop the pass before the next account read")
+}
+
+func TestMempoolWarmupKeepsSystemCallReadErrorAfterCancel(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000, GasLimit: 1_000_000})
+	readFailed := make(chan struct{})
+	failing := &mempoolWarmupReadDB{
+		TemporalRoDB: temporaltest.NewTestDB(t, datadir.New(t.TempDir())),
+		domain:       kv.AccountsDomain,
+		readErr:      errors.New("system account read failed"),
+		onRead:       func([]byte, kv.GetLatestOptions) { close(readFailed) },
+	}
+	var output bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&output, log.LogfmtFormat()))
+
+	NewBlockReadAheader().WarmMempool(ctx, failing, nil, chain.TestChainOsakaConfig, nil, child, func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
+		select {
+		case <-readFailed:
+		case <-ctx.Done():
+		}
+		cancel()
+		return nil, context.Canceled
+	}, logger)
+
+	require.Contains(t, output.String(), "system account read failed")
+}
+
+func TestSystemCallWritesFollowForkTimes(t *testing.T) {
+	child := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(9000), Time: 20_000})
+	for _, test := range []struct {
+		pragueTime uint64
+		want       []common.Address
+	}{
+		{pragueTime: child.Time + 1, want: []common.Address{params.BeaconRootsAddress.Value()}},
+		{pragueTime: child.Time, want: []common.Address{params.BeaconRootsAddress.Value(), params.HistoryStorageAddress.Value()}},
+	} {
+		config := &chain.Config{CancunTime: common.NewUint64(child.Time - 1), PragueTime: common.NewUint64(test.pragueTime)}
+		var got []common.Address
+		for _, account := range systemCallWrites(config, child) {
+			got = append(got, account.Address)
+		}
+		require.Equal(t, test.want, got, "Prague at %d", test.pragueTime)
 	}
 }
 
@@ -246,6 +508,19 @@ func (db *mempoolWarmupReadDB) BeginTemporalRo(ctx context.Context) (kv.Temporal
 	return db.wrap(db.TemporalRoDB.BeginTemporalRo(ctx))
 }
 
+func (db *mempoolWarmupReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	return db.BeginTemporalRo(ctx)
+}
+
+func (db *mempoolWarmupReadDB) ViewTemporal(ctx context.Context, f func(tx kv.TemporalTx) error) error {
+	tx, err := db.BeginTemporalRo(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return f(tx)
+}
+
 func (db *mempoolWarmupReadDB) wrap(tx kv.TemporalTx, err error) (kv.TemporalTx, error) {
 	if err != nil {
 		return nil, err
@@ -274,7 +549,9 @@ func (tx *mempoolWarmupReadTx) GetOne(table string, key []byte) ([]byte, error) 
 
 func (tx *mempoolWarmupReadTx) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	if domain == tx.db.domain {
-		tx.db.onRead(key, opts)
+		if tx.db.onRead != nil {
+			tx.db.onRead(key, opts)
+		}
 		if tx.db.readErr != nil && (tx.db.errKey == nil || bytes.Equal(key, tx.db.errKey)) {
 			return nil, 0, tx.db.readErr
 		}
@@ -563,7 +840,7 @@ func TestMempoolWarmupMarksUnsupportedTransactionSeen(t *testing.T) {
 	require.True(t, seenAfterRound, "a transaction that cannot become a message must not be offered again")
 }
 
-func offerOnce(cancel context.CancelFunc, txn types.Transaction) MempoolTransactions {
+func offerOnce(cancel context.CancelFunc, txns ...types.Transaction) MempoolTransactions {
 	offered := false
 	return func(context.Context, common.Hash, uint64, uint64, int, mapset.Set[[32]byte]) (types.Transactions, error) {
 		if offered {
@@ -571,7 +848,7 @@ func offerOnce(cancel context.CancelFunc, txn types.Transaction) MempoolTransact
 			return nil, nil
 		}
 		offered = true
-		return types.Transactions{txn}, nil
+		return txns, nil
 	}
 }
 

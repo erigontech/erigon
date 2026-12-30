@@ -92,7 +92,7 @@ func benchArms(b *testing.B, bt *BtIndex, g *seg.Reader, probes [][]byte) {
 				b.ReportAllocs()
 				i := 0
 				for b.Loop() {
-					t.bs(probes[i%len(probes)])
+					t.bs(probes[i%len(probes)], nil)
 					i++
 				}
 			})

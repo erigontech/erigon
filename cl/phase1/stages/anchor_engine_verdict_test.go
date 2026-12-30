@@ -404,14 +404,20 @@ func TestForwardSyncCollectsAnchorPayloadFromBatch(t *testing.T) {
 
 func TestForwardSyncEmbeddedEngineKeepsAnchorPayload(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		breakIt func(f *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope)
+		name       string
+		breakIt    func(f *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope)
+		blamesPeer bool
 	}{
 		{name: "store fails", breakIt: func(f *envelopeGateFixture, _ *cltypes.SignedExecutionPayloadEnvelope) {
 			f.graph.dumpErr = errors.New("disk full")
 		}},
 		{name: "forged envelope", breakIt: func(_ *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope) {
 			env.Signature[0] ^= 1
+		}, blamesPeer: true},
+		{name: "bid mismatch", breakIt: func(_ *envelopeGateFixture, env *cltypes.SignedExecutionPayloadEnvelope) {
+			message := *env.Message
+			message.BuilderIndex++
+			env.Message = &message
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -430,6 +436,11 @@ func TestForwardSyncEmbeddedEngineKeepsAnchorPayload(t *testing.T) {
 			progress, _, err := processDownloadedBlockBatches(t.Context(), t.Context(), log.Root(), f.cfg, f.parent.Block.Slot, true, batch, envelopes)
 
 			require.ErrorIs(t, err, network2.ErrUnattributableProcess)
+			invalid, blamed := errors.AsType[*network2.InvalidEnvelopeError](err)
+			require.Equal(t, tc.blamesPeer, blamed)
+			if blamed {
+				require.Equal(t, anchorRoot, invalid.Root)
+			}
 			require.Equal(t, f.parent.Block.Slot, progress)
 			require.Zero(t, f.sentinel.calls)
 			require.Zero(t, collector.calls)

@@ -308,14 +308,13 @@ message FrameValidationReply {
   types.H160 payer = 2;
   types.H256 max_cost = 3;
   types.H256 payer_balance = 4;
-  bool paymaster = 5;
   uint64 deadline = 6;
   repeated types.H160 dependencies = 7;
   repeated FrameCreationNonce creation_nonces = 8;
   // Only meaningful when valid is false; unspecified reasons are generic rejections.
   RejectionReason rejection_reason = 9;
-  reserved 10;
-  reserved "proxy_dependencies";
+  reserved 5, 10;
+  reserved "paymaster", "proxy_dependencies";
   repeated FrameSignerDependency signers = 11;
 }
 
@@ -359,5 +358,6 @@ message FrameSignerDependency {
   types.H160 address = 1;
   bool code_allowed = 2;
   bool canonical = 3;
-  bool paymaster = 4;
+  reserved 4;
+  reserved "paymaster";
 }

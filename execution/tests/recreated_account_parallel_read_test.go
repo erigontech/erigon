@@ -20,6 +20,7 @@ import (
 	"crypto/ecdsa"
 	"fmt"
 	"math/big"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -29,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
@@ -46,9 +48,6 @@ import (
 // while the re-creation is still running. Parallel import must accept the
 // block the serial generator built.
 func TestParallelReadOfRecreatedAccountBeforeRecreatorCommits(t *testing.T) {
-	prevWorkers := ethconfig.Defaults.Sync.ExecWorkerCount
-	t.Cleanup(func() { ethconfig.Defaults.Sync.ExecWorkerCount = prevWorkers })
-
 	// The constructor self-destructs while the account still holds its
 	// pre-block wei and deploys 32 bytes of code once that wei is gone.
 	initCode := program.New().Op(vm.SELFBALANCE, vm.ISZERO).Push(9).Op(vm.JUMPI).Push(0xdead).Op(vm.SELFDESTRUCT)
@@ -78,9 +77,17 @@ func TestParallelReadOfRecreatedAccountBeforeRecreatorCommits(t *testing.T) {
 		alloc[crypto.PubkeyToAddress(key.PublicKey)] = types.GenesisAccount{Balance: big.NewInt(1_000_000_000_000_000_000)}
 	}
 
-	ethconfig.Defaults.Sync.ExecWorkerCount = 4
 	gspec := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
-	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]))
+	var parallel atomic.Bool
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]),
+		execmoduletester.WithExecWorkerCount(4),
+		execmoduletester.WithEnableDomain(kv.RCacheDomain),
+		execmoduletester.WithExecutionPathReporter(func(p ethconfig.BlockExecutionPath) {
+			if p.Number == 1 {
+				parallel.Store(p.Path == "parallel")
+			}
+		}),
+	)
 	chainPack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
 		for i, call := range []struct {
 			to   common.Address
@@ -102,7 +109,16 @@ func TestParallelReadOfRecreatedAccountBeforeRecreatorCommits(t *testing.T) {
 		require.Equal(t, uint64(types.ReceiptStatusSuccessful), receipt.Status)
 	}
 	require.NoError(t, m.InsertChain(chainPack))
+	require.True(t, parallel.Load(), "expected parallel block import")
 	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		// Read the imported receipts directly so a serial replay cannot mask a difference.
+		imported, err := rawdb.ReadReceiptsCacheV2(tx, chainPack.Blocks[0], m.BlockReader.TxnumReader())
+		require.NoError(t, err)
+		require.Len(t, imported, len(chainPack.Receipts[0]))
+		for i, serial := range chainPack.Receipts[0] {
+			require.Equal(t, serial.CumulativeGasUsed, imported[i].CumulativeGasUsed, "tx %d", i)
+			require.Equal(t, serial.Status, imported[i].Status, "tx %d", i)
+		}
 		st := state.New(m.NewStateReader(tx))
 		defer st.Close()
 		code, err := st.GetCode(accounts.InternAddress(contract))

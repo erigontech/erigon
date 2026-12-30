@@ -366,7 +366,10 @@ func (api *DebugAPIImpl) writeTxnTrace(ctx context.Context, s *jsonstream.Stream
 			GasPrice:   *msg.GasPrice(),
 			BlobHashes: msg.BlobHashes(),
 		}
-		usage, err = transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles, gp)
+		execResult, err := transactions.TraceTx(ctx, api.engine(), txn, msg, blockCtx, txCtx, &block.HeaderNoCopy().Number, block.Hash(), txnIndex, ts, config, chainConfig, s, api.evmCallTimeout, precompiles, gp)
+		if execResult != nil {
+			usage = execResult.TxnGasUsage
+		}
 		return err
 	})
 	if err != nil {
@@ -736,6 +739,8 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 
 	// Every transaction of the request gets the next index, so each sees the ones before it.
 	txIndex := 0
+	gasBudget := requestGasBudget(api.GasCap)
+	const budgetUsedUp = "the transactions of the request used all of --rpc.gascap"
 	for i, bundle := range bundles {
 		// first change block context
 		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, overrideBlockHash); err != nil {
@@ -754,12 +759,15 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 		bs.ResetBlockLogs()
 		for txnIndex := range bundle.Transactions {
 			txn := &bundle.Transactions[txnIndex]
-			msg, err := txn.ToMessage(api.GasCap, &blockCtx.BaseFee)
+			if gasBudget == 0 {
+				return clientLimitExceededError(budgetUsedUp)
+			}
+			msg, err := txn.ToMessage(gasBudget, &blockCtx.BaseFee)
 			if err != nil {
 				return err
 			}
 			msg.SetSkipExecutionGasCap(true)
-			transaction, err := txn.ToTransaction(api.GasCap, &blockCtx.BaseFee)
+			transaction, err := txn.ToTransaction(gasBudget, &blockCtx.BaseFee)
 			if err != nil {
 				return err
 			}
@@ -769,11 +777,15 @@ func (api *DebugAPIImpl) TraceCallMany(ctx context.Context, bundles []Bundle, si
 			txIndex++
 			txBlockCtx := blockCtx
 			txn.ZeroUnpricedBlobBaseFee(&txBlockCtx)
-			_, err = transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
+			execResult, err := transactions.TraceTx(ctx, api.engine(), transaction, msg, txBlockCtx, txCtx, nil, common.Hash{}, txnIndex, cur, config, chainConfig, stream, api.evmCallTimeout, precompiles, nil)
 			if err != nil {
 				state.ReleasePooled(cur)
+				if errors.Is(err, protocol.ErrIntrinsicGas) && msg.Gas() == gasBudget {
+					return clientLimitExceededError(budgetUsedUp)
+				}
 				return err
 			}
+			gasBudget -= execResult.ReceiptGasUsed
 			if err := ethapi.FinalizeCallTx(cur, rules); err != nil {
 				state.ReleasePooled(cur)
 				return err

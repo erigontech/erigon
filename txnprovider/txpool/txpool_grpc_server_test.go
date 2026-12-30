@@ -67,7 +67,9 @@ type addMockTxPool struct {
 func (m *addMockTxPool) PeekBest(ctx context.Context, n int, txns *TxnsRlp, onTopOf uint64) (bool, error) {
 	return false, nil
 }
-func (m *addMockTxPool) GetRlp(tx kv.Tx, hash []byte) ([]byte, error) { return nil, nil }
+
+func (m *addMockTxPool) GetRlpByTxnHash(tx kv.Tx, hash common.Hash) ([]byte, error) { return nil, nil }
+
 func (m *addMockTxPool) AddLocalTxns(ctx context.Context, newTxns TxnSlots) ([]txpoolcfg.DiscardReason, error) {
 	m.addLocalCalls++
 	m.addLocalSlotsLen = len(newTxns.Txns)

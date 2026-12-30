@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -2136,6 +2137,9 @@ func TestPublishCycleDuringTxAcquisition(t *testing.T) {
 	detailsHash := func(v any) common.Hash {
 		return blockHash(v.(map[string]any)["block"])
 	}
+	graphQLDetailsHash := func(v any) common.Hash {
+		return blockHash(v.(map[string]any)["block"].(*GraphQLBlock).RPCBlock)
+	}
 	headerHash := func(v any) common.Hash {
 		return *v.(*ethapi.RPCHeader).Hash
 	}
@@ -2220,7 +2224,7 @@ func TestPublishCycleDuringTxAcquisition(t *testing.T) {
 				api := NewGraphQLAPI(h.base, db, newEthApiForTest(h.base, db, nil, nil), nil, &rpccfg.GraphQLApiConfig{})
 				return api.GetBlockDetails(h.m.Ctx, head(h), nil)
 			},
-			hashOf: detailsHash,
+			hashOf: graphQLDetailsHash,
 		},
 	}
 
@@ -2531,6 +2535,84 @@ func TestErigonBlockNumber_ExecutedReadsOverlay(t *testing.T) {
 	got, err = api.BlockNumber(h.m.Ctx, &pending)
 	require.NoError(t, err)
 	require.Equal(t, hexutil.Uint64(overlayNumber), got)
+}
+
+// TestNextBlockFees_OpenNoTemporalTx pins that eth_baseFee and eth_blobBaseFee
+// read the head header on a plain db tx once the chain config is loaded.
+func TestNextBlockFees_OpenNoTemporalTx(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.TestChainOsakaConfig))
+	var begins atomic.Int64
+	db := &countTemporalBeginsDB{TemporalRoDB: m.DB, begins: &begins}
+	api := newEthApiForTest(newBaseApiForTest(m), db, nil, nil)
+	_, err := api.BaseFee(m.Ctx)
+	require.NoError(t, err)
+	begins.Store(0)
+
+	baseFee, err := api.BaseFee(m.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, misc.CalcBaseFee(m.ChainConfig, m.Genesis.HeaderNoCopy()).ToBig(), baseFee.ToInt())
+	blobBaseFee, err := api.BlobBaseFee(m.Ctx)
+	require.NoError(t, err)
+	wantBlobBaseFee, err := misc.NextBlobGasPrice(m.ChainConfig, m.Genesis.HeaderNoCopy())
+	require.NoError(t, err)
+	require.Equal(t, wantBlobBaseFee.ToBig(), blobBaseFee.ToInt())
+	require.Zero(t, begins.Load(), "the next block's fees must not open a temporal tx")
+}
+
+// TestBaseFee_FollowsPublishedOverlayHead pins that the plain tx sees the published
+// overlay: the fee must not come from the committed head.
+func TestBaseFee_FollowsPublishedOverlayHead(t *testing.T) {
+	t.Parallel()
+	h := newOverlayAheadHarness(t, false)
+	api := newEthApiForTest(h.base, h.m.DB, nil, nil)
+	h.events.PublishOverlay(nil)
+	committed, err := api.BaseFee(h.m.Ctx)
+	require.NoError(t, err)
+
+	publishOverlayHead(t, h, h.overlayHeader)
+	got, err := api.BaseFee(h.m.Ctx)
+	require.NoError(t, err)
+	require.NotEqual(t, committed, got)
+	require.Equal(t, h.overlayHeader.BaseFee.ToBig(), got.ToInt())
+}
+
+// headerFromFilesReader serves one header as if only the block files had it.
+type headerFromFilesReader struct {
+	dbservices.FullBlockReader
+	header *types.Header
+}
+
+func (r headerFromFilesReader) Header(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	if hash == r.header.Hash() {
+		return r.header, nil
+	}
+	return r.FullBlockReader.Header(ctx, tx, hash, number)
+}
+
+// TestBaseFee_HeadOnlyInBlockFiles pins the fallback for a head header that the
+// db tables do not hold.
+func TestBaseFee_HeadOnlyInBlockFiles(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.TestChainOsakaConfig))
+	base := newBaseApiForTest(m)
+	api := newEthApiForTest(base, m.DB, nil, nil)
+	_, err := api.BaseFee(m.Ctx) // loads the chain config
+	require.NoError(t, err)
+
+	head := &types.Header{Number: *uint256.NewInt(1), ParentHash: m.Genesis.Hash(), GasLimit: 30_000_000, GasUsed: 15_000_000, BaseFee: uint256.NewInt(7_000_000_000)}
+	require.NoError(t, m.DB.Update(m.Ctx, func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeadHeaderHash(tx, head.Hash()); err != nil {
+			return err
+		}
+		return rawdb.WriteHeaderNumber(tx, head.Hash(), 1)
+	}))
+	base._blockReader = headerFromFilesReader{base._blockReader, head}
+
+	got, err := api.BaseFee(m.Ctx)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Equal(t, head.BaseFee.ToBig(), got.ToInt())
 }
 
 // TestBaseFee_PublishCycleDuringTxAcquisition pins the same atomic acquisition
@@ -2906,7 +2988,7 @@ func TestGraphQLCall_PublishCycleDuringTxAcquisition(t *testing.T) {
 		&rpccfg.GraphQLApiConfig{GasCap: 50_000_000})
 
 	to := common.HexToAddress("0x0d3ab14bbad3d99f4203bd7a11acb94882050e7e")
-	_, err := api.Call(h.m.Ctx, rpc.BlockNumber(h.overlayHeader.Number.Uint64()),
+	_, err := api.Call(h.m.Ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(h.overlayHeader.Number.Uint64())),
 		ethapi.CallArgs{From: &h.m.Address, To: &to})
 	require.NoError(t, err,
 		"a publish/commit/unpublish cycle during tx acquisition must not hide the head block")
