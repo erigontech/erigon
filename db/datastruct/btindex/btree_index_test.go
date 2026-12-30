@@ -118,7 +118,8 @@ func Test_BtreeIndex_Seek(t *testing.T) {
 	for i := range keys {
 		k := c.Key()
 		require.Equal(t, keys[i], k)
-		c.Next()
+		_, err = c.Next()
+		require.NoError(t, err)
 	}
 	c.Close()
 
@@ -180,7 +181,8 @@ func Test_BtreeIndex_Build(t *testing.T) {
 		if !bytes.Equal(keys[i], k) {
 			fmt.Printf("\tinvalid, want %x\n", keys[i])
 		}
-		c.Next()
+		_, err = c.Next()
+		require.NoError(t, err)
 	}
 	c.Close()
 
@@ -279,7 +281,8 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 			require.NoError(t, err)
 			for i := range keys {
 				require.Equalf(t, keys[i], c.Key(), "%s forward scan i=%d", tc.name, i)
-				c.Next()
+				_, err = c.Next()
+				require.NoError(t, err)
 			}
 			c.Close()
 			for i := range keys {
@@ -546,7 +549,8 @@ func Test_BtreeIndex_Seek2(t *testing.T) {
 			k, v, _, err = bt.dataLookup(uint64(i), getter)
 			require.NoError(t, err)
 
-			b := cur.Next()
+			b, err := cur.Next()
+			require.NoError(t, err)
 			require.True(t, b)
 
 			require.Equalf(t, k, cur.Key(), "i=%d", i)
@@ -907,7 +911,9 @@ func Test_BtreeIndex_OrdinalLookupAfterNext(t *testing.T) {
 	getter := seg.NewReader(kv.MakeGetter(), 0)
 	c, err := bt.Seek(getter, nil)
 	require.NoError(t, err)
-	require.True(t, c.Next())
+	ok, err := c.Next()
+	require.NoError(t, err)
+	require.True(t, ok)
 	c.Close()
 	require.Nil(t, c.Key())
 	require.Nil(t, c.Value())

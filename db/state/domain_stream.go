@@ -314,7 +314,12 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 			case FILE_CURSOR:
 				if ci1.btCursor != nil {
 					// BTree cursor iteration
-					if ci1.btCursor.Next() {
+					ok, err := ci1.btCursor.Next()
+					if err != nil {
+						hi.closeCursorItem(ci1)
+						return err
+					}
+					if ok {
 						ci1.key = ci1.btCursor.Key()
 						ci1.val = ci1.btCursor.Value()
 						if ci1.key != nil && (hi.to == nil || bytes.Compare(ci1.key, hi.to) < 0) {
@@ -462,7 +467,12 @@ func (dt *DomainRoTx) debugIteratePrefixLatest(prefix []byte, ramIter btree2.Map
 			case FILE_CURSOR:
 				indexList := dt.d.Accessors
 				if indexList.Has(statecfg.AccessorBTree) {
-					if ci1.btCursor.Next() {
+					ok, err := ci1.btCursor.Next()
+					if err != nil {
+						ci1.btCursor.Close()
+						return err
+					}
+					if ok {
 						ci1.key = ci1.btCursor.Key()
 						if ci1.key != nil && bytes.HasPrefix(ci1.key, prefix) {
 							ci1.val = ci1.btCursor.Value()

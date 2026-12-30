@@ -348,7 +348,7 @@ func TestWalkLatestInDB(t *testing.T) {
 	require.Equal(t, []string{"b=new"}, walk(1))
 }
 
-func TestDomain_IteratePrefix_ReturnsFileReadError(t *testing.T) {
+func TestDomain_FileWalksReturnReadError(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
 	}
@@ -408,5 +408,14 @@ func TestDomain_IteratePrefix_ReturnsFileReadError(t *testing.T) {
 		visited++
 		return true, nil
 	}, roTx)
-	require.Error(err, "walk ended silently after %d of %d keys", visited, len(keys))
+	require.Error(err, "prefix walk ended silently after %d of %d keys", visited, len(keys))
+
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	if err == nil {
+		defer it.Close()
+		for err == nil && it.HasNext() {
+			_, _, err = it.Next()
+		}
+	}
+	require.Error(err, "range walk ended silently")
 }

@@ -116,17 +116,14 @@ func (c *Cursor) nextNoRead() bool {
 	return true
 }
 
-func (c *Cursor) Next() bool { // could return error instead
+func (c *Cursor) Next() (bool, error) {
 	if !c.next() {
-		// c.Close()
-		return false
+		return false, nil
 	}
-
 	if err := c.readKV(); err != nil {
-		fmt.Printf("nextKV error %v\n", err)
-		return false
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 // next returns if another key/value pair is available int that index.
