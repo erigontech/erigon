@@ -43,25 +43,26 @@ class Changes(unittest.TestCase):
             "llms.txt", "llms-full.txt", "main.go", "Makefile", ".claude/rules/branch-naming.md",
         ], "100644"))
 
-    def run_check(self, *paths, event="merge_group", target=None, base=None, head=None,
+    def run_check(self, *paths, event="merge_group", strategy="ALLGREEN", base=None, head=None,
                   parent=None, modes=None):
         sha = self.commit(modes or dict.fromkeys(paths, "100644"), parent or self.base)
         output = self.root / "output"
         output.write_text("")
         env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_SHA=sha,
                    GROUP_HEAD=head or sha, GROUP_BASE=base or self.base,
-                   GITHUB_OUTPUT=str(output), TARGET_SHA=target or self.base)
+                   GITHUB_OUTPUT=str(output), QUEUE_STRATEGY=strategy)
         subprocess.run([sys.executable, "-c", check["run"]], cwd=self.root, env=env, check=True)
         return dict(line.split("=") for line in output.read_text().splitlines())
 
     def test_docs(self):
-        for path in ["ChangeLog.md", "docs/site/docs/a.mdx", "llms.txt", "llms-full.txt",
+        for path in ["ChangeLog.md", "README.md", "docs/site/docs/a.mdx", "docs/site/docs/new.md",
+                     "docs/site/static/llms-full.txt", "llms.txt", "llms-full.txt",
                      ".claude/rules/branch-naming.md"]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path), docs)
 
     def test_pr(self):
-        for path in ["llms.txt", "llms-full.txt", "docs/site/docs/new.md", "docs/site/package.json"]:
+        for path in ["llms.txt", "llms-full.txt", "docs/site/docs/new.md", "docs/site/static/llms-full.txt"]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path, event="pull_request"), docs)
         self.assertEqual(self.run_check("README.md", event="pull_request"),
@@ -73,7 +74,10 @@ class Changes(unittest.TestCase):
     def test_mixed_group(self):
         self.assertEqual(self.run_check("main.go", "ChangeLog.md"), full)
         previous = self.commit({"main.go": "100644"}, self.base)
-        self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous), full)
+        self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous), docs)
+        for strategy in ["HEADGREEN", ""]:
+            with self.subTest(strategy=strategy):
+                self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous, strategy=strategy), full)
         previous = self.commit({"llms.txt": "100644"}, self.base)
         self.assertEqual(self.run_check("ChangeLog.md", parent=previous), full)
 
@@ -84,16 +88,21 @@ class Changes(unittest.TestCase):
                 self.assertEqual(self.run_check("ChangeLog.md", **args), full)
 
     def test_unsafe_paths(self):
-        for path in ["README.md", "docs/site/package.json", "ChangeLog.md\nmain.go", "docs/site/docs/new.md"]:
+        for path in ["docs/site/package.json", "docs/site/package-lock.json", "docs/example/main_test.go",
+                     "docs/site/scripts/build.js", "ChangeLog.md\nmain.go"]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path), full)
+                self.assertEqual(self.run_check(path, event="pull_request")["code"], "true")
         for mode in ["100755", "120000", None]:
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_check(modes={"ChangeLog.md": mode}), full)
         self.assertEqual(self.run_check(modes={"ChangeLog.md": None, "docs/site/docs/new.md": "100644"}), full)
 
     def test_gate(self):
-        self.assertEqual(check["env"]["TARGET_SHA"], "${{ steps.target.outputs.sha }}")
+        queue = next(step for step in steps if step.get("id") == "queue")
+        self.assertEqual(queue["if"],
+                         "github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'")
+        self.assertEqual(check["env"]["QUEUE_STRATEGY"], "${{ steps.queue.outputs.strategy }}")
         self.assertEqual(check["env"]["GROUP_HEAD"], "${{ github.event.merge_group.head_sha }}")
         self.assertEqual(check["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")
         self.assertIn("changes", gate["hive-eest"]["needs"])

@@ -33,14 +33,16 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /.github/workflows/changes.yml
 
-      - id: target
-        if: github.event_name == 'merge_group'
+      - id: queue
+        if: github.event_name == 'merge_group' && github.event.merge_group.base_ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE_REF: ${{ github.event.merge_group.base_ref }}
         run: |
-          if [[ "$BASE_REF" == refs/heads/* ]] && sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/${BASE_REF#refs/}" --jq .object.sha); then
-            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          if strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
+            -f query='query($owner:String!, $repo:String!) {
+              repository(owner:$owner, name:$repo) { mergeQueue(branch:"main") { configuration { mergingStrategy } } }
+            }' --jq .data.repository.mergeQueue.configuration.mergingStrategy); then
+            echo "strategy=$strategy" >> "$GITHUB_OUTPUT"
           fi
 
       - id: check
@@ -48,7 +50,7 @@ jobs:
         env:
           GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          TARGET_SHA: ${{ steps.target.outputs.sha }}
+          QUEUE_STRATEGY: ${{ steps.queue.outputs.strategy }}
         run: |
           import os
           import re
@@ -56,48 +58,43 @@ jobs:
 
           full = True, True, True
 
-          def fallback(reason):
-              print(f"Full CI requested because {reason}")
-              return full
-
           def classify():
               event = os.environ["GITHUB_EVENT_NAME"]
               if event not in {"pull_request", "merge_group"}:
                   return full
               sha = os.environ["GITHUB_SHA"]
               base = subprocess.check_output(["git", "rev-parse", sha + "^1"], text=True).strip()
-              if event == "merge_group":
-                  if os.environ["GROUP_HEAD"] != sha or os.environ["GROUP_BASE"] != base:
-                      return fallback("the tested commits differ from the queue event")
-                  if base != os.environ["TARGET_SHA"]:
-                      return fallback("the queue base could not be confirmed as the target tip")
+              if event == "merge_group" and (
+                  os.environ["QUEUE_STRATEGY"] != "ALLGREEN" or
+                  os.environ["GROUP_HEAD"] != sha or os.environ["GROUP_BASE"] != base
+              ):
+                  print("Full CI requested because the queue policy or tested commits could not be confirmed")
+                  return full
 
               raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", base, sha, "--"])
-              fields = raw.split(b"\0")
-              if not raw or fields.pop() or len(fields) % 2:
-                  return fallback("the diff is empty or incomplete")
-
+              if not raw.endswith(b"\0"):
+                  return full
+              fields = raw[:-1].split(b"\0")
               code = site = pq = False
-              for header, path in zip(fields[::2], fields[1::2]):
-                  if not path or not re.fullmatch(rb":[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ [AMDT]", header):
-                      return fallback("the diff contains an unknown record")
-                  if event == "merge_group":
-                      if not (header.startswith(b":100644 100644 ") and header.endswith(b" M") and
-                              re.fullmatch(rb"docs/site/docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|ChangeLog\.md|\.claude/rules/branch-naming\.md", path)):
-                          return full
-                      continue
-                  code |= not re.fullmatch(rb"docs/.+|llms[^/\n]*\.txt|[^/\n]+\.md|\.claude/rules/branch-naming\.md", path)
+              for header, path in zip(fields[::2], fields[1::2], strict=True):
+                  regular = header.startswith((b":100644 100644 ", b":000000 100644 "))
+                  doc = re.fullmatch(rb"docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|"
+                                     rb"[^/\n]+\.md|\.claude/rules/branch-naming\.md", path)
+                  code |= not (regular and doc)
                   site |= path.startswith(b"docs/site/") or path in {b"llms.txt", b"llms-full.txt"}
                   pq |= path.startswith(b"cl/crypto/pq/") or path in {
                       b".github/workflows/test-cl-crypto-pq.yml", b"Makefile", b"go.mod",
                       b".golangci.yml", b"golangci-lint.mod", b"golangci-lint.sum",
                   }
-              return (False, True, False) if event == "merge_group" else (code, site, pq)
+              if event == "merge_group":
+                  return code, True, code
+              return code, site, pq
 
           try:
               result = classify()
           except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
-              result = fallback(type(error).__name__)
+              print(f"Full CI requested because of {error}")
+              result = full
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               for key, value in zip(("code", "docs_site", "pq"), result):
                   print(f"{key}={str(value).lower()}", file=output)
