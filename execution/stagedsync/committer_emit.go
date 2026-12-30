@@ -86,9 +86,10 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 			}
 			slot := k.Value()
 			if cc.branchPrefetch != nil {
-				m[k] = cc.touchHash(slot[:])
+				hash := crypto.Keccak256Hash(slot[:])
+				m[k] = hash[:]
 				if !cc.balBlock {
-					cc.queueBranch(cc.touchedAccounts[a], m[k])
+					cc.queueBranch(cc.touchedAccounts[a], hash[:])
 				}
 				continue
 			}
