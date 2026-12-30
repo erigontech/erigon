@@ -66,10 +66,11 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		// A creation is valid at an address that holds only a balance, so keep that one.
+		// Keep a created address that existed: a balance changes the replay, a nonce or code makes the creation collide.
 		if (ctx.type == 'CREATE') {
 			var to = toHex(ctx.to);
-			if (this.prestate[to] !== undefined && this.prestate[to].balance == '0x0') {
+			var acc = this.prestate[to];
+			if (acc !== undefined && acc.balance == '0x0' && acc.nonce == 0 && acc.code == '0x') {
 				delete this.prestate[to];
 			}
 		}
@@ -96,7 +97,7 @@
 		}
 		// Whenever new state is accessed, add it to the prestate
 		switch (log.op.toString()) {
-			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE":
+			case "EXTCODECOPY": case "EXTCODESIZE": case "EXTCODEHASH": case "BALANCE": case "SELFDESTRUCT":
 				this.lookupAccount(toAddress(log.stack.peek(0).toString(16)), db);
 				break;
 			case "CREATE":
