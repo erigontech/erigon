@@ -48,8 +48,8 @@ func TransitionStateFromPrecomputedEpochState(impl Interface, s abstract.BeaconS
 func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock, validateSignatures bool) error {
 	impl.BeginSignatureChecks(s, block.Block)
 	err := applyBlock(impl, s, block, validateSignatures)
-	// The caller reuses or frees the state, so every check must finish first. A failed check
-	// started before err was found, so it wins.
+	// The caller reuses or frees the state, so every check must finish first. An error from
+	// WaitSignatureChecks comes before err.
 	if err := cmp.Or(impl.WaitSignatureChecks(), err); err != nil {
 		return err
 	}

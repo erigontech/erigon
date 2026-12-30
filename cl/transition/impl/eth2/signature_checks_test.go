@@ -35,30 +35,17 @@ func TestSignatureChecksRunInTheBackgroundOnlyWhenSafe(t *testing.T) {
 		name       string
 		disabled   bool
 		version    clparams.StateVersion
-		change     func(*cltypes.BeaconBody)
 		background bool
 	}{
 		{name: "gloas", version: clparams.GloasVersion, background: true},
-		{name: "missing lists", version: clparams.GloasVersion, background: true, change: func(b *cltypes.BeaconBody) {
-			b.VoluntaryExits, b.ExecutionChanges = nil, nil
-		}},
 		{name: "not enabled", disabled: true, version: clparams.GloasVersion},
 		{name: "before gloas", version: clparams.FuluVersion},
-		{name: "voluntary exit", version: clparams.GloasVersion, change: func(b *cltypes.BeaconBody) {
-			b.VoluntaryExits.Append(&cltypes.SignedVoluntaryExit{})
-		}},
-		{name: "execution change", version: clparams.GloasVersion, change: func(b *cltypes.BeaconBody) {
-			b.ExecutionChanges.Append(&cltypes.SignedBLSToExecutionChange{})
-		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg := clparams.MainnetBeaconConfig
 			s := state.New(&cfg)
 			s.SetVersion(test.version)
 			block := cltypes.NewBeaconBlock(&cfg, test.version)
-			if test.change != nil {
-				test.change(block.Body)
-			}
 			imp := &impl{BackgroundSignatureChecks: !test.disabled}
 			imp.BeginSignatureChecks(s, block)
 

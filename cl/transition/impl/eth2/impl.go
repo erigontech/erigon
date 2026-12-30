@@ -47,12 +47,11 @@ type impl struct {
 	signatureChecks []<-chan error
 }
 
-// BeginSignatureChecks decides how the signatures of block are checked. Voluntary exits and
-// execution changes write validator records, which the checks read.
+// BeginSignatureChecks decides how the signatures of block are checked. The checks read only public keys
+// from the validator records, and block processing never changes those.
 func (imp *impl) BeginSignatureChecks(s abstract.BeaconState, block *cltypes.BeaconBlock) {
 	if imp.BackgroundSignatureChecks {
-		imp.inBackground = s.Version() >= clparams.GloasVersion && block.Version() == s.Version() &&
-			nilSafeLen(block.Body.VoluntaryExits) == 0 && nilSafeLen(block.Body.ExecutionChanges) == 0
+		imp.inBackground = s.Version() >= clparams.GloasVersion && block.Version() == s.Version()
 	}
 }
 

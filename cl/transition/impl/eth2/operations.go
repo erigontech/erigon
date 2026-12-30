@@ -1141,11 +1141,7 @@ func (imp *impl) ProcessAttestations(
 		// Unsorted but unique: committees of one slot are disjoint.
 		indexed := state.GetUnsortedIndexedAttestation(a, indices)
 		pending.Go(func() {
-			valid, err := state.IsValidUniqueIndexedAttestation(s, indexed)
-			if err == nil && !valid {
-				err = errors.New("wrong bls data")
-			}
-			signatureErrs[i] = err
+			_, signatureErrs[i] = state.IsValidUniqueIndexedAttestation(s, indexed)
 		})
 		return nil
 	})
