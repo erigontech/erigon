@@ -40,11 +40,34 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if err := api.checkPruneTransactionHistoryAtIndex(ctx, tx, blockNum, uint64(txIndex)); err != nil {
 		return err
 	}
-	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), api.viewReader(), tracer)
+	reader := api.viewReader()
+	executor := exec.NewTraceWorker(tx, chainConfig, api.engine(), reader, tracer)
 	defer executor.Close()
 
-	// if block number changed, calculate all related field
-	header, err := api._blockReader.HeaderByNumber(ctx, tx, blockNum)
+	if api.remoteBlocks {
+		hash, ok, err := reader.CanonicalHash(ctx, tx, blockNum)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("header not found for block %d", blockNum)
+		}
+		block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
+		if err != nil {
+			return err
+		}
+		if block == nil || block.Hash() != hash {
+			return fmt.Errorf("block %d (%x) not found", blockNum, hash)
+		}
+		txns := block.Transactions()
+		if txIndex < 0 || txIndex >= len(txns) {
+			return fmt.Errorf("txn not found at block %d, index %d", blockNum, txIndex)
+		}
+		executor.ChangeBlock(ctx, block.HeaderNoCopy())
+		return executor.ExecTxn(txnID, txIndex, txns[txIndex])
+	}
+
+	header, err := reader.HeaderByNumber(ctx, tx, blockNum)
 	if err != nil {
 		return err
 	}
@@ -60,9 +83,5 @@ func (api *OtterscanAPIImpl) genericTracer(tx kv.TemporalTx, ctx context.Context
 	if !ok {
 		return fmt.Errorf("txn not found at block %d, index %d", blockNum, txIndex)
 	}
-	err = executor.ExecTxn(txnID, txIndex, txn)
-	if err != nil {
-		return err
-	}
-	return nil
+	return executor.ExecTxn(txnID, txIndex, txn)
 }

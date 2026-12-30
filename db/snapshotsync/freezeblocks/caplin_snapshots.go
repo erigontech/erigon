@@ -534,17 +534,27 @@ func (s *CaplinSnapshots) ReadFrozenBeaconBlockBodyForIntegrity(slot uint64) (*c
 }
 
 func (s *CaplinSnapshots) ReadHeader(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+	header, number, hash, _, err := s.ReadHeaderWithCoverage(slot, tx)
+	return header, number, hash, err
+}
+
+func (s *CaplinSnapshots) ReadHeaderWithCoverage(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, bool, error) {
+	view := s.View()
+	defer view.Close()
+	sn, ok := view.BeaconBlocksSegment(slot)
+	if !ok {
+		return nil, 0, common.Hash{}, false, nil
+	}
+	header, number, hash, err := s.readHeader(sn, slot, tx)
+	return header, number, hash, true, err
+}
+
+func (s *CaplinSnapshots) readHeader(sn *snapshotsync.VisibleSegment, slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			panic(fmt.Sprintf("ReadHeader(%d), %s, %s\n", slot, rec, dbg.Stack()))
 		}
 	}()
-
-	sn, ok, closeSegment := s.ViewSingleFile(snaptype.BeaconBlocks, slot)
-	defer closeSegment()
-	if !ok {
-		return nil, 0, common.Hash{}, nil
-	}
 
 	buf, err := sn.Get(slot)
 	if err != nil {

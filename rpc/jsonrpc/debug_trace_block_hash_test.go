@@ -539,6 +539,32 @@ func TestTraceBlockHashUsesStateViewOnRemoteReorg(t *testing.T) {
 			require.EqualValues(t, call.want, got)
 		})
 	}
+	t.Run("ots_getContractCreator/creation block replaced", func(t *testing.T) {
+		ctx := t.Context()
+		tx, err := m.DB.BeginTemporalRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+
+		txns := slices.Clone(block.Transactions())
+		original := txns[1]
+		replacement := types.NewContractCreation(original.GetNonce(), original.GetValue(), original.GetGasLimit()+1, original.GetFeeCap(), original.GetData())
+		txns[1], err = types.SignTx(replacement, *types.LatestSigner(m.ChainConfig), testKey)
+		require.NoError(t, err)
+		fork := types.NewBlock(block.Header(), txns, nil, generated.Receipts[2], nil, nil)
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			if err := rawdb.WriteBlock(tx, fork); err != nil {
+				return err
+			}
+			return rawdb.WriteCanonicalHash(tx, fork.Hash(), fork.NumberU64())
+		}))
+		defer setCanonical(generated.Headers)
+
+		api := otsAPI(historyViewDB{TemporalRoDB: m.DB, tx: heldTx{tx}})
+		got, err := api.GetContractCreator(ctx, types.CreateAddress(created, 1))
+		require.NoError(t, err)
+		require.Equal(t, created, got.Creator)
+		require.Equal(t, creation.Hex(), got.Tx.Hex(), "replacement transaction %s", txns[1].Hash())
+	})
 	t.Run("debug_traceTransaction/canonical block not executed in the view", func(t *testing.T) {
 		setExecuted := func(number uint64) {
 			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {

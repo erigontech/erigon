@@ -1229,6 +1229,53 @@ func TestParentStateReaderServesTheValidationsParentState(t *testing.T) {
 	require.Error(t, err, "asserts reject a cached slot that differs from history")
 }
 
+func TestExecutionWitnessUsesStateViewOnRemoteReorg(t *testing.T) {
+	runCommitmentV3Tests(t, func(t *testing.T, v3 bool) {
+		statecfg.EnableHistoricalCommitment()
+		code := []byte{byte(vm.PUSH1), 1, byte(vm.BLOCKHASH), byte(vm.DUP1), byte(vm.SSTORE)}
+		m, generated, _ := blockHashChain(t, code, 1)
+		requireCommitmentVariant(t, m, v3)
+		witnessBenchEnableHistory(t, m)
+		ctx := t.Context()
+		tx, err := m.DB.BeginTemporalRo(ctx)
+		require.NoError(t, err)
+		defer tx.Rollback()
+		base := NewBaseApi(nil, m.StateCache, rpcdaemonBlockReader(t, m, true), m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+		api := NewPrivateDebugAPI(base, historyViewDB{TemporalRoDB: m.DB, tx: heldTx{tx}}, nil, &rpccfg.DebugApiConfig{})
+		require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+			parent := generated.Blocks[0].ParentHash()
+			for _, block := range generated.Blocks {
+				header := block.Header()
+				header.ParentHash = parent
+				header.Extra = []byte("replacement")
+				fork := block.WithSeal(header)
+				if err := rawdb.WriteBlock(tx, fork); err != nil {
+					return err
+				}
+				parent = fork.Hash()
+				if err := rawdb.WriteCanonicalHash(tx, parent, fork.NumberU64()); err != nil {
+					return err
+				}
+			}
+			return nil
+		}))
+		block := generated.Blocks[2]
+		slot := generated.Blocks[0].Hash()
+		for _, mode := range []string{"legacy", "canonical"} {
+			for _, at := range []rpc.BlockNumberOrHash{rpc.BlockNumberOrHashWithNumber(3), rpc.BlockNumberOrHashWithHash(block.Hash(), true)} {
+				t.Run(mode+"/"+at.String(), func(t *testing.T) {
+					witness, err := api.ExecutionWitness(ctx, at, &mode)
+					require.NoError(t, err)
+					require.Contains(t, witness.Keys, hexutil.Bytes(slot[:]))
+					root, err := ReplayExecutionWitness(witness, block, m.ChainConfig, m.Engine)
+					require.NoError(t, err)
+					require.Equal(t, block.Root(), root)
+				})
+			}
+		}
+	})
+}
+
 func TestBuildAccessedStateStopsOnCancelledContext(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
