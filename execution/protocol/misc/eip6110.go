@@ -19,6 +19,7 @@ package misc
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -52,15 +53,6 @@ var (
 		},
 	)
 )
-
-// field type overrides for abi upacking
-type depositUnpacking struct {
-	Pubkey                []byte
-	WithdrawalCredentials []byte
-	Amount                []byte
-	Signature             []byte
-	Index                 []byte
-}
 
 var ErrInvalidDepositLog = errors.New("invalid deposit log: unsupported data layout")
 
@@ -98,18 +90,6 @@ func validateDepositLog(data []byte) error {
 	return nil
 }
 
-// unpackDepositLog unpacks a serialized DepositEvent.
-func unpackDepositLog(data []byte) (*depositUnpacking, error) {
-	var du depositUnpacking
-	if err := validateDepositLog(data); err != nil {
-		return nil, err
-	}
-	if err := DepositABI.UnpackIntoInterface(&du, "DepositEvent", data); err != nil {
-		return nil, err
-	}
-	return &du, nil
-}
-
 // ParseDepositLogs extracts the EIP-6110 deposit values from logs emitted by
 // BeaconDepositContract and returns a FlatRequest object ptr
 func ParseDepositLogs(logs []*types.Log, depositContractAddress common.Address) (*types.FlatRequest, error) {
@@ -118,31 +98,28 @@ func ParseDepositLogs(logs []*types.Log, depositContractAddress common.Address) 
 
 func ParseDepositReceipts(receipts types.Receipts, depositContractAddress common.Address) (*types.FlatRequest, error) {
 	if depositContractAddress == (common.Address{}) {
-		log.Warn("Error in ParseDepositLogs - depositContractAddress is 0x0")
+		log.Warn("Error in ParseDepositReceipts - depositContractAddress is 0x0")
 	}
-	var deposits []*depositUnpacking
+	var reqData []byte
 	for _, receipt := range receipts {
 		for _, l := range receipt.Logs {
 			if l.Address != depositContractAddress || len(l.Topics) == 0 || l.Topics[0] != depositTopic {
 				continue
 			}
-			d, err := unpackDepositLog(l.Data)
-			if err != nil {
+			data := l.Data
+			if err := validateDepositLog(data); err != nil {
 				return nil, fmt.Errorf("unable to parse deposit data: %w", err)
 			}
-			deposits = append(deposits, d)
+			reqData = slices.Grow(reqData, depositRequestDataLen)
+			reqData = append(reqData, data[192:240]...)
+			reqData = append(reqData, data[288:320]...)
+			reqData = append(reqData, data[352:360]...)
+			reqData = append(reqData, data[416:512]...)
+			reqData = append(reqData, data[544:552]...)
 		}
 	}
-	if len(deposits) == 0 {
+	if len(reqData) == 0 {
 		return nil, nil
-	}
-	reqData := make([]byte, 0, len(deposits)*depositRequestDataLen)
-	for _, d := range deposits {
-		reqData = append(reqData, d.Pubkey...)
-		reqData = append(reqData, d.WithdrawalCredentials...)
-		reqData = append(reqData, d.Amount...)
-		reqData = append(reqData, d.Signature...)
-		reqData = append(reqData, d.Index...)
 	}
 	return &types.FlatRequest{Type: types.DepositRequestType, RequestData: reqData}, nil
 }

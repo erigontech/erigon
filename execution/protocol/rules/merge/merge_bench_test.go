@@ -5,7 +5,6 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -15,15 +14,12 @@ func BenchmarkFinalizeDeposits(b *testing.B) {
 	logger := log.New()
 	syscall := func(accounts.Address, []byte) ([]byte, error) { return nil, nil }
 	for _, tc := range []struct {
-		name     string
-		every    int
-		parallel bool
+		name  string
+		every int
 	}{
-		{"None", 0, false},
-		{"Sparse", 512, false},
-		{"Dense", 1, false},
-		{"ParallelSparse", 512, true},
-		{"ParallelDense", 1, true},
+		{"None", 0},
+		{"Sparse", 512},
+		{"Dense", 1},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			engine := New(nil)
@@ -48,24 +44,11 @@ func BenchmarkFinalizeDeposits(b *testing.B) {
 				want = append(want, types.FlatRequest{Type: types.DepositRequestType, RequestData: data})
 			}
 			header := &types.Header{Time: *cfg.PragueTime, RequestsHash: want.Hash()}
-			finalize := func(ts *state.TransactionState) {
-				if _, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, logger); err != nil {
-					b.Error(err)
-				}
-			}
+			ts := pragueState(b)
 			b.ReportAllocs()
-			b.ResetTimer()
-			if tc.parallel {
-				b.RunParallel(func(pb *testing.PB) {
-					ts := pragueState(b)
-					for pb.Next() {
-						finalize(ts)
-					}
-				})
-			} else {
-				ts := pragueState(b)
-				for b.Loop() {
-					finalize(ts)
+			for b.Loop() {
+				if _, err := engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, logger); err != nil {
+					b.Fatal(err)
 				}
 			}
 		})

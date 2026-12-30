@@ -296,13 +296,42 @@ func pragueState(t testing.TB) *state.TransactionState {
 	return ts
 }
 
+func TestDepositLogLayout(t *testing.T) {
+	deposit, want := depositLog(t, 1)
+	data := deposit.Data
+	require.Len(t, data, 576)
+	receipts := types.Receipts{{Logs: types.Logs{deposit}}}
+	for _, size := range []int{575, 577} {
+		deposit.Data = make([]byte, size)
+		copy(deposit.Data, data)
+		got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+		require.ErrorIs(t, err, misc.ErrInvalidDepositLog, "length %d", size)
+		require.Nil(t, got)
+	}
+	deposit.Data = data
+	for _, word := range []int{0, 32, 64, 96, 128, 160, 256, 320, 384, 512} {
+		for _, i := range []int{word, word + 31} {
+			data[i] ^= 1
+			got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+			require.ErrorIs(t, err, misc.ErrInvalidDepositLog, "byte %d", i)
+			require.Nil(t, got)
+			data[i] ^= 1
+		}
+	}
+	data[240], data[360], data[552] = 1, 2, 3
+	got, err := misc.ParseDepositReceipts(receipts, deposit.Address)
+	require.NoError(t, err)
+	clear(data)
+	require.Equal(t, &types.FlatRequest{Type: types.DepositRequestType, RequestData: want}, got)
+}
+
 func TestFinalizeDepositRequests(t *testing.T) {
 	cfg := chainspec.Mainnet.Config
 	a, first := depositLog(t, 1)
 	b, second := depositLog(t, 2)
 	c, third := depositLog(t, 3)
 	other := types.Logs{{Topics: a.Topics}, {Address: a.Address}, {Address: a.Address, Topics: []common.Hash{{}}}}
-	receipts := types.Receipts{{Logs: types.Logs{a, other[0], b}}, {}, {Logs: types.Logs{other[1], c, other[2]}}}
+	receipts := types.Receipts{{Logs: types.Logs{a, other[0], b}}, {}, {Status: types.ReceiptStatusSuccessful, Logs: types.Logs{other[1], c, other[2]}}}
 	want := types.FlatRequests{
 		{Type: types.DepositRequestType, RequestData: slices.Concat(first, second, third)},
 		{Type: types.WithdrawalRequestType, RequestData: []byte{1}},
@@ -355,6 +384,11 @@ func TestFinalizeDepositErrors(t *testing.T) {
 	require.EqualError(t, err, "error: could not parse requests logs: unable to parse deposit data: "+misc.ErrInvalidDepositLog.Error())
 
 	got, err = engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, true, log.New())
+	require.NoError(t, err)
+	require.Nil(t, got)
+
+	header.Time = *cfg.PragueTime - 1
+	got, err = engine.Finalize(cfg, header, ts, nil, receipts, nil, nil, syscall, false, log.New())
 	require.NoError(t, err)
 	require.Nil(t, got)
 }
