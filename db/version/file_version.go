@@ -351,7 +351,7 @@ func MakeMaskedWithExtReplace(path string, newExt string) string {
 		return ""
 	}
 
-	return strings.ReplaceAll(fName, filepath.Ext(path), newExt)
+	return strings.TrimSuffix(fName, filepath.Ext(path)) + newExt
 }
 
 func ReplaceVersionWithMask(path string) (string, error) {

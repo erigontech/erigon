@@ -267,6 +267,19 @@ func TestReplaceVersionWithMask(t *testing.T) {
 	}
 }
 
+func TestMakeMaskedWithExtReplace(t *testing.T) {
+	for _, tt := range []struct{ path, newExt, want string }{
+		{"v1.0-code.0-16.kv", ".bt", "*-code.0-16.bt"},
+		{"v1-code.0-16.kv", ".kvei.torrent", "*-code.0-16.kvei.torrent"},
+		{"my.kv/v1-code.0-16.kv", ".bt", "my.kv/*-code.0-16.bt"},
+	} {
+		got := MakeMaskedWithExtReplace(filepath.FromSlash(tt.path), tt.newExt)
+		if want := filepath.FromSlash(tt.want); got != want {
+			t.Errorf("%q: got %q, want %q", tt.path, got, want)
+		}
+	}
+}
+
 func TestGroupByMaskedName_MissingDir(t *testing.T) {
 	groups, err := GroupByMaskedName(filepath.Join(t.TempDir(), "does-not-exist", "*"))
 	if err != nil {
