@@ -18,7 +18,6 @@ package chain_test
 
 import (
 	"maps"
-	"math"
 	"math/big"
 	"slices"
 	"strconv"
@@ -266,6 +265,50 @@ func TestChapelJennerPrecompiles(t *testing.T) {
 	assert.Equal(t, uint64(20), set[milliTimestamp].RequiredGas(input))
 }
 
+func TestChapelIsHooke(t *testing.T) {
+	t.Parallel()
+
+	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
+	require.NoError(t, err)
+	cfg := spec.Config
+
+	require.NotNil(t, cfg.HookeTime)
+	assert.Equal(t, uint64(1797834600), *cfg.HookeTime)
+	assert.False(t, cfg.IsHooke(149720800, 1797834599))
+	assert.True(t, cfg.IsHooke(149720959, 1797834600))
+
+	assert.False(t, (&evmtypes.BlockContext{BlockNumber: 149720800, Time: 1797834599}).Rules(cfg).IsHooke)
+	assert.True(t, (&evmtypes.BlockContext{BlockNumber: 149720959, Time: 1797834600}).Rules(cfg).IsHooke)
+}
+
+// TestChapelHookePrecompiles pins the Hooke precompile set: the Jenner set with the
+// BEP-736 post-quantum signature verifiers at 0x71 and 0x72.
+func TestChapelHookePrecompiles(t *testing.T) {
+	t.Parallel()
+
+	spec, err := chainspec.ChainSpecByName(networkname.Chapel)
+	require.NoError(t, err)
+
+	addr := func(b ...byte) accounts.Address { return accounts.InternAddress(common.BytesToAddress(b)) }
+	mlDSA, slhDSA := addr(0x71), addr(0x72)
+
+	jenner := evmtypes.BlockContext{BlockNumber: 149720800, Time: 1797834599}
+	set := vm.Precompiles(jenner.Rules(spec.Config))
+	assert.NotContains(t, set, mlDSA)
+	assert.NotContains(t, set, slhDSA)
+
+	hooke := evmtypes.BlockContext{BlockNumber: 149720959, Time: 1797834600}
+	rules := hooke.Rules(spec.Config)
+	set = vm.Precompiles(rules)
+	assert.ElementsMatch(t, slices.Collect(maps.Keys(set)), vm.ActivePrecompiles(rules))
+	assert.ElementsMatch(t, append(slices.Collect(maps.Keys(vm.PrecompiledContractsJennerForBSC)), mlDSA, slhDSA), vm.ActivePrecompiles(rules))
+
+	assert.Equal(t, "MLDSA65Verify", set[mlDSA].Name())
+	assert.Equal(t, uint64(9000), set[mlDSA].RequiredGas(nil))
+	assert.Equal(t, "SLHDSASHA2128sVerify", set[slhDSA].Name())
+	assert.Equal(t, uint64(30000), set[slhDSA].RequiredGas(nil))
+}
+
 func TestChapelSpec(t *testing.T) {
 	t.Parallel()
 
@@ -442,15 +485,17 @@ func TestBSCIsPasteur(t *testing.T) {
 	assert.False(t, cfg.IsPasteur(*cfg.LondonBlock-1, *cfg.PasteurTime))
 }
 
-func TestBSCHasNoJenner(t *testing.T) {
+func TestBSCIsJenner(t *testing.T) {
 	t.Parallel()
 
 	spec, err := chainspec.ChainSpecByName(networkname.BSC)
 	require.NoError(t, err)
 	cfg := spec.Config
 
-	assert.Nil(t, cfg.JennerTime)
-	assert.False(t, cfg.IsJenner(math.MaxUint64, math.MaxUint64))
+	require.NotNil(t, cfg.JennerTime)
+	assert.Equal(t, uint64(1796697000), *cfg.JennerTime)
+	assert.False(t, cfg.IsJenner(*cfg.LondonBlock, 1796696999))
+	assert.True(t, cfg.IsJenner(*cfg.LondonBlock, 1796697000))
 }
 
 func TestBSCPasteurPrecompiles(t *testing.T) {

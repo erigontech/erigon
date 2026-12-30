@@ -98,6 +98,7 @@ const (
 	forkOsakaBSC
 	forkPasteurBSC
 	forkJennerBSC
+	forkHookeBSC
 	forkTierCount
 )
 
@@ -113,6 +114,8 @@ var forkSets [forkTierCount]mergedPrecompileSet
 // stays active forever.
 func forkTierFor(chainRules *chain.Rules) forkTier {
 	switch {
+	case chainRules.IsHooke:
+		return forkHookeBSC
 	case chainRules.IsJenner:
 		return forkJennerBSC
 	case chainRules.IsPasteur:
@@ -379,6 +382,13 @@ var PrecompiledContractsJennerForBSC = func() PrecompiledContracts {
 	return m
 }()
 
+var PrecompiledContractsHookeForBSC = func() PrecompiledContracts {
+	m := maps.Clone(PrecompiledContractsJennerForBSC)
+	m[accounts.InternAddress(common.BytesToAddress([]byte{0x71}))] = &mlDSA65Verify{}
+	m[accounts.InternAddress(common.BytesToAddress([]byte{0x72}))] = &slhDSASHA2128sVerify{}
+	return m
+}()
+
 var (
 	PrecompiledAddressesHomestead      []accounts.Address
 	PrecompiledAddressesByzantium      []accounts.Address
@@ -401,6 +411,7 @@ var (
 	PrecompiledAddressesOsakaForBSC    []accounts.Address
 	PrecompiledAddressesPasteurForBSC  []accounts.Address
 	PrecompiledAddressesJennerForBSC   []accounts.Address
+	PrecompiledAddressesHookeForBSC    []accounts.Address
 )
 
 func init() {
@@ -429,6 +440,7 @@ func init() {
 		forkOsakaBSC:    {PrecompiledContractsOsakaForBSC, &PrecompiledAddressesOsakaForBSC},
 		forkPasteurBSC:  {PrecompiledContractsPasteurForBSC, &PrecompiledAddressesPasteurForBSC},
 		forkJennerBSC:   {PrecompiledContractsJennerForBSC, &PrecompiledAddressesJennerForBSC},
+		forkHookeBSC:    {PrecompiledContractsHookeForBSC, &PrecompiledAddressesHookeForBSC},
 	} {
 		for address, p := range tierSet.contracts {
 			tierSet.contracts[address] = cachePrecompile(p, forkTier(tier), address.Value())

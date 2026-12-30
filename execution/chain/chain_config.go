@@ -124,6 +124,7 @@ type Config struct {
 	MendelTime     *uint64 `json:"mendelTime,omitempty"` // also activates BSC Osaka (same timestamp)
 	PasteurTime    *uint64 `json:"pasteurTime,omitempty"`
 	JennerTime     *uint64 `json:"jennerTime,omitempty"`
+	HookeTime      *uint64 `json:"hookeTime,omitempty"`
 
 	// (Optional) governance contract where EIP-1559 fees will be sent to, which otherwise would be burnt since the London fork.
 	// A key corresponds to the block number, starting from which the fees are sent to the address (map value).
@@ -498,6 +499,10 @@ func (c *Config) IsJenner(num, time uint64) bool {
 	return c.IsLondon(num) && isForked(c.JennerTime, time)
 }
 
+func (c *Config) IsHooke(num, time uint64) bool {
+	return c.IsLondon(num) && isForked(c.HookeTime, time)
+}
+
 func (c *Config) GetBurntContract(num uint64) accounts.Address {
 	if len(c.BurntContract) == 0 {
 		return accounts.NilAddress
@@ -728,6 +733,7 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 		{name: "mendelTime", what: "Mendel fork timestamp", timestamp: c.MendelTime},
 		{name: "pasteurTime", what: "Pasteur fork timestamp", timestamp: c.PasteurTime},
 		{name: "jennerTime", what: "Jenner fork timestamp", timestamp: c.JennerTime},
+		{name: "hookeTime", what: "Hooke fork timestamp", timestamp: c.HookeTime},
 		{name: "bpo1Time", what: "BPO1 fork timestamp", timestamp: c.Bpo1Time},
 		{name: "bpo2Time", what: "BPO2 fork timestamp", timestamp: c.Bpo2Time},
 		{name: "bpo3Time", what: "BPO3 fork timestamp", timestamp: c.Bpo3Time},
@@ -1046,7 +1052,7 @@ type Rules struct {
 	IsAura                                            bool
 	IsParlia, IsNano, IsMoran, IsPlanck               bool
 	IsLuban, IsPlato, IsHertz, IsFeynman, IsHaber     bool
-	IsPasteur, IsJenner                               bool
+	IsPasteur, IsJenner, IsHooke                      bool
 
 	// L2Version is the L2 stack's own upgrade version (e.g. an ArbOS-style
 	// version ladder), resolved per block by the chain's L2Config oracle.
