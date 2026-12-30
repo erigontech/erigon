@@ -219,6 +219,52 @@ func TestRange(t *testing.T) {
 	})
 }
 
+func TestRangeDupSortReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Put("Table", []byte("key4"), []byte{}))
+	require.NoError(t, tx.Put("Table", []byte{}, []byte("empty")))
+	require.NoError(t, tx.Commit())
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		key  []byte
+		from []byte
+		asc  order.By
+		want []string
+	}{
+		{nil, nil, order.Asc, nil},
+		{nil, []byte("e"), order.Desc, nil},
+		{[]byte{}, nil, order.Asc, []string{"empty"}},
+		{[]byte{}, []byte("e"), order.Desc, []string{"empty"}},
+		{[]byte("key1"), nil, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key1"), []byte("value1.2"), order.Asc, []string{"value1.3"}},
+		{[]byte("key1"), []byte("value1"), order.Desc, []string{"value1.3", "value1.1"}},
+		{[]byte("key1"), []byte("value1.2"), order.Desc, []string{"value1.1"}},
+		{[]byte("key1"), []byte("z"), order.Asc, nil},
+		{[]byte("key1"), []byte("a"), order.Desc, nil},
+		{[]byte("key2"), []byte("value"), order.Asc, nil},
+		{[]byte("key2"), []byte("value"), order.Desc, nil},
+		{[]byte("key1"), []byte{}, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key4"), nil, order.Asc, []string{""}},
+	} {
+		t.Run(fmt.Sprintf("%#v/%#v/%t", tc.key, tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.RangeDupSort("Table", tc.key, tc.from, nil, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, want := range tc.want {
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, tc.key, k)
+				require.Equal(t, want, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+}
+
 func TestRangeDupSort(t *testing.T) {
 	t.Run("Asc", func(t *testing.T) {
 		_, tx, _ := BaseCase(t)

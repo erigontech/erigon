@@ -783,7 +783,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if err != nil {
 		return nil, fmt.Errorf("error loading chain config: %w", err)
 	}
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 	fullEngine, ok := engine.(rules.Engine)
 	if !ok {
 		return nil, errors.New("engine is not rules.Engine")
@@ -1172,7 +1172,10 @@ func (api *APIImpl) CreateAccessList(ctx context.Context, args ethapi2.CallArgs,
 		}
 		result := &accessListResult{Accesslist: &accessList, Error: errString, GasUsed: hexutil.Uint64(res.ReceiptGasUsed)}
 		if optimizeGas != nil && *optimizeGas {
-			optimizeWarmAddrInAccessList(result, header.Coinbase)
+			// The coinbase is warm since Shanghai (EIP-3651), and always when excl has it.
+			if _, warm := excl[header.Coinbase]; warm || rules.IsShanghai {
+				optimizeWarmAddrInAccessList(result, header.Coinbase)
+			}
 			for addr := range tracer.CreatedContracts() {
 				if !tracer.UsedBeforeCreation(addr) {
 					optimizeWarmAddrInAccessList(result, addr)

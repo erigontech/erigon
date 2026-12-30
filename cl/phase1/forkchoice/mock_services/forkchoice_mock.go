@@ -115,6 +115,7 @@ type ForkChoiceStorageMock struct {
 	executionPayloadMu                                 sync.RWMutex
 	HasEnvelopeFunc                                    func(common.Hash) bool
 	IsEnvelopeRejectedFunc                             func(common.Hash) bool
+	ExecutionPayloadInvalidatedFunc                    func(common.Hash, common.Hash) bool
 	ProcessedPayloads                                  map[common.Hash]struct{}
 	InvalidBlocks                                      map[common.Hash]struct{}
 	ExecutionPayloadReceivedAt                         map[common.Hash]time.Time
@@ -266,7 +267,7 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		Return(true, nil).
 		AnyTimes()
 	mockPeerDas.EXPECT().
-		PruneBelow(gomock.Any()).
+		PruneBelow(gomock.Any(), gomock.Any()).
 		Return(nil).
 		AnyTimes()
 	mockPeerDas.EXPECT().
@@ -328,7 +329,6 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		PayloadStatusByRootMap:            make(map[common.Hash]execution_client.PayloadStatus),
 		ExecutionPayloadGasLimitMap:       make(map[common.Hash]uint64),
 		GossipExecutionPayloadGasLimitMap: make(map[common.Hash]uint64),
-		GossipEnvelopes:                   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 	}
 }
 
@@ -550,10 +550,6 @@ func (f *ForkChoiceStorageMock) OnAttesterSlashing(
 	return nil
 }
 
-func (f *ForkChoiceStorageMock) OnBlockAttesterSlashing(attesterSlashing *cltypes.AttesterSlashing) error {
-	return f.OnAttesterSlashing(attesterSlashing, false, false)
-}
-
 func (f *ForkChoiceStorageMock) OnBlock(
 	ctx context.Context,
 	block *cltypes.SignedBeaconBlock,
@@ -660,8 +656,9 @@ func (f *ForkChoiceStorageMock) RecordValidatedEnvelopeArrival(signed *cltypes.S
 }
 
 func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
-	if !f.IsEnvelopeRejected(signed.Message.BeaconBlockRoot) {
-		f.RecordExecutionPayloadArrival(signed.Message.BeaconBlockRoot, signed.Message.Payload.SlotNumber, receivedAt)
+	root := signed.Message.BeaconBlockRoot
+	if !f.IsEnvelopeRejected(root) && !f.ExecutionPayloadInvalidated(root, signed.Message.Payload.BlockHash) {
+		f.RecordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receivedAt)
 	}
 }
 
@@ -745,8 +742,8 @@ func (f *ForkChoiceStorageMock) ValidateExecutionPayloadEnvelopeForConsensus(_ c
 	return f.ValidateExecutionPayloadEnvelopeForConsensusErr
 }
 
-func (f *ForkChoiceStorageMock) ExecutionPayloadInvalidated(common.Hash, common.Hash) bool {
-	return false
+func (f *ForkChoiceStorageMock) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
+	return f.ExecutionPayloadInvalidatedFunc != nil && f.ExecutionPayloadInvalidatedFunc(blockRoot, executionBlockHash)
 }
 
 func (f *ForkChoiceStorageMock) ApplyLocalSelfBuildEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {

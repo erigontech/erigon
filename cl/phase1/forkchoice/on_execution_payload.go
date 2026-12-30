@@ -665,8 +665,9 @@ func ValidatePayloadBlobHashes(payload *cltypes.Eth1Block, versionedHashes []com
 	return nil
 }
 
-// validateEnvelopeHashesLocked runs after the state transition. Authenticate the
-// claimed block hash before recording a blob error or crediting an import receipt.
+// validateEnvelopeHashesLocked expects consensus checks to have passed and the signature
+// on a received envelope to have been verified. It checks the payload's claimed block hash
+// before recording a blob error as a terminal verdict or crediting receivedAt.
 func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
@@ -683,8 +684,7 @@ func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
 		if blobErr == nil {
-			// With an engine, import checked only the bid. Timing needs the gossip
-			// hash check before NewPayload, without changing the engine's verdict.
+			// The engine gives the verdict on the block hash, but only after an attestation may need the time.
 			if credit && f.engine != nil {
 				credit = f.validateGossipPayloadHash(envelope) == nil
 			}
@@ -1507,28 +1507,18 @@ func (f *ForkChoiceStore) verifyAndParkEnvelope(signedEnvelope *cltypes.SignedEx
 	}
 }
 
-type envelopeParkResult uint8
-
-const (
-	envelopeSettled envelopeParkResult = iota
-	envelopeAlreadyStored
-	envelopeNeedsVerification
-)
-
 func (f *ForkChoiceStore) parkEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) bool {
-	result := func() envelopeParkResult {
+	settled := func() bool {
 		f.mu.RLock()
 		defer f.mu.RUnlock()
 		return f.parkEnvelopeLocked(signedEnvelope, receivedAt, replace)
 	}()
-	if result == envelopeAlreadyStored {
-		f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
-	}
-	return result != envelopeNeedsVerification
+	f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
+	return settled
 }
 
 func (f *ForkChoiceStore) recordStoredEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
-	if !receivedAt.IsZero() {
+	if !receivedAt.IsZero() && f.forkGraph.HasEnvelope(signed.Message.BeaconBlockRoot) {
 		f.reconcileStoredEnvelopeArrival(signed, nil, f.rememberPendingEnvelopeArrival(signed, receivedAt, false))
 	}
 }
@@ -1575,46 +1565,41 @@ func (f *ForkChoiceStore) readEnvelopeForReceipt(root common.Hash) *cltypes.Sign
 	return stored
 }
 
-func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) envelopeParkResult {
+// parkEnvelopeLocked reports false if another copy is parked and this one must be verified before it can replace it.
+func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, replace bool) bool {
 	root := signedEnvelope.Message.BeaconBlockRoot
-	if f.IsEnvelopeRejected(root) {
-		return envelopeSettled
-	}
-	if f.forkGraph.HasEnvelope(root) {
-		return envelopeAlreadyStored
+	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
+		return true
 	}
 	if !replace {
 		if parked, ok := f.pendingEnvelopes.Peek(root); ok {
 			if !parked.Equal(signedEnvelope) {
-				return envelopeNeedsVerification
+				return false
 			}
 			// A second delivery of the parked copy can carry an earlier receipt.
 			f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
-			return envelopeSettled
+			return true
 		}
 	}
 	f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
 	if replace {
 		f.pendingEnvelopes.Add(root, signedEnvelope)
-		return envelopeSettled
+		return true
 	}
 	_, occupied, _ := f.pendingEnvelopes.PeekOrAdd(root, signedEnvelope)
-	if occupied {
-		return envelopeNeedsVerification
-	}
-	return envelopeSettled
+	return !occupied
 }
 
 func (f *ForkChoiceStore) queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, receivedAt time.Time) {
 	if missingMode != queueMissingEnvelope {
 		return
 	}
-	result := f.parkEnvelopeLocked(signedEnvelope, receivedAt, false)
-	if result == envelopeSettled {
+	settled := f.parkEnvelopeLocked(signedEnvelope, receivedAt, false)
+	if settled && !f.forkGraph.HasEnvelope(signedEnvelope.Message.BeaconBlockRoot) {
 		return
 	}
 	_ = f.withForkChoiceLockYielded(func() error {
-		if result == envelopeAlreadyStored {
+		if settled {
 			f.recordStoredEnvelopeArrival(signedEnvelope, receivedAt)
 		} else {
 			f.verifyAndParkEnvelope(signedEnvelope, receivedAt)
@@ -1907,11 +1892,8 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		return false, fmt.Errorf("%w: OnExecutionPayload: failed to verify execution payload: %w", ErrInvalidExecutionPayloadEnvelope, err)
 	}
 
-	// Only validated imports earn a receipt, after checking timestamp and expected withdrawals.
-	if !validatePayload {
-		receivedAt = time.Time{}
-	}
-	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, receivedAt)
+	// Reject authenticated mismatches before waiting for columns that may never arrive.
+	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, f.importReceiptTime(signedEnvelope, missingMode, validatePayload, receivedAt))
 	if err != nil {
 		return false, err
 	}
@@ -1975,6 +1957,22 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	f.invalidateCachedHead()
 
 	return true, nil
+}
+
+// importReceiptTime returns the earliest time that an import can credit, or zero.
+func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, validatePayload bool, receivedAt time.Time) time.Time {
+	if !validatePayload {
+		// Sync downloads the envelope, so its own time is not a receipt.
+		receivedAt = time.Time{}
+	}
+	// A retry already uses the time of its parked copy.
+	if missingMode == retryQueuedEnvelope || f.pendingEnvelopes == nil || !f.pendingEnvelopes.Contains(signed.Message.BeaconBlockRoot) {
+		return receivedAt
+	}
+	if at := f.pendingEnvelopeReceivedAt(signed, receivedAt); receivedAt.IsZero() || at.Before(receivedAt) {
+		return at
+	}
+	return receivedAt
 }
 
 func (f *ForkChoiceStore) ExecutionPayloadReceivedBefore(blockRoot common.Hash, deadline time.Time) bool {
@@ -2057,6 +2055,9 @@ func (f *ForkChoiceStore) RememberEnvelopeArrival(signed *cltypes.SignedExecutio
 	f.pendingEnvelopeArrivalMu.Unlock()
 	if known.validated {
 		f.RecordKnownEnvelopeArrival(signed, receivedAt)
+	} else if !f.ExecutionPayloadReceivedBefore(signed.Message.BeaconBlockRoot, receivedAt) {
+		// Sync may have stored this envelope without leaving an index repair.
+		f.retryEnvelopeReceipt(signed.Message.BeaconBlockRoot)
 	}
 }
 
@@ -2280,6 +2281,14 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 	if err != nil {
 		return err
 	}
+	if applied && !validatePayload {
+		// A POST can lose admission before sync stores the same signed envelope.
+		// Reconcile outside the store lock, without crediting sync's own time.
+		f.initPendingEnvelopeArrival()
+		if f.pendingPostArrival.Len() > 0 {
+			f.recordPendingEnvelopeArrival(signedEnvelope)
+		}
+	}
 	// A background repair can finish before the first disk read returns.
 	var receipt pendingEnvelopeReceipt
 	if validatePayload && !applied && !receivedAt.IsZero() {
@@ -2365,7 +2374,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, 
 // ApplyLocalSelfBuildEnvelope skips BLS verification for envelopes built by this node.
 // The validator client holds the signing key, so a locally built envelope can carry
 // InfiniteSignature when the validator client supplies no signature. A received envelope
-// must go through OnExecutionPayload even if its builder index says SELF_BUILD.
+// must go through OnExecutionPayloadAt even if its builder index says SELF_BUILD.
 //
 // Fork choice calls NewPayload when an EL is configured. Otherwise it verifies the
 // claimed block hash locally.

@@ -161,12 +161,6 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
 }
 
-func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, executionBlockHash common.Hash) bool {
-	d.f.invalidatedBlockRoot = blockRoot
-	d.f.invalidatedExecutionHash = executionBlockHash
-	return d.f.payloadInvalidated
-}
-
 func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForGossip(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 	if d.f.onClaim != nil {
 		d.f.onClaim()
@@ -324,6 +318,11 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		}
 		fcu.Envelopes[f.root] = envelope
 		return nil
+	}
+	fcu.ExecutionPayloadInvalidatedFunc = func(blockRoot, executionBlockHash common.Hash) bool {
+		f.invalidatedBlockRoot = blockRoot
+		f.invalidatedExecutionHash = executionBlockHash
+		return f.payloadInvalidated
 	}
 	handler.forkchoiceStore = &dataAvailabilityForkchoice{ForkChoiceStorageMock: fcu, f: f}
 	return f
