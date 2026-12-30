@@ -18,6 +18,7 @@ package beacon
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -40,13 +41,13 @@ func captureLogs(t *testing.T) <-chan *log.Record {
 	return records
 }
 
-func requireIgnored(t *testing.T, records <-chan *log.Record, flag string, values ...string) {
+func requireWarnings(t *testing.T, records <-chan *log.Record, message string, values ...string) {
 	t.Helper()
 	require.Len(t, records, len(values))
 	for _, value := range values {
 		r := <-records
 		require.Equal(t, log.LvlWarn, r.Lvl)
-		require.Equal(t, "[Beacon API] Ignoring invalid "+flag+" entry", r.Msg)
+		require.Equal(t, message, r.Msg)
 		require.Equal(t, value, r.Ctx[1])
 	}
 }
@@ -152,7 +153,7 @@ func TestBeaconHTTPOriginEntries(t *testing.T) {
 		AllowedOrigins: []string{"*", "https://dashboard.example", "https://slash.example/", "null", "dashboard.example"},
 		AllowedMethods: []string{"GET"},
 	})
-	requireIgnored(t, records, "--beacon.api.cors.allow-origins", "https://slash.example/", "null", "dashboard.example")
+	requireWarnings(t, records, "[Beacon API] --beacon.api.cors.allow-origins entry cannot allow a cross-origin POST", "https://slash.example/", "null", "dashboard.example")
 }
 
 func TestBeaconHTTPHostCheck(t *testing.T) {
@@ -164,7 +165,7 @@ func TestBeaconHTTPHostCheck(t *testing.T) {
 		Address:      "0.0.0.0:5555",
 		VirtualHosts: []string{"bücher.example", "xn--bcher-kva.example", " " + service, "*", "any", "port.example:5555", "[bracket]"},
 	})
-	requireIgnored(t, records, "--beacon.api.vhosts", "bücher.example", "*", "port.example:5555", "[bracket]")
+	requireWarnings(t, records, "[Beacon API] Ignoring invalid --beacon.api.vhosts entry", "bücher.example", "*", "port.example:5555", "[bracket]")
 	for _, tc := range []struct {
 		method, host, origin string
 		minor, status        int
@@ -230,7 +231,7 @@ func TestBeaconHTTPBody(t *testing.T) {
 	}
 }
 
-func TestListenAndServeLogsAddressAtStart(t *testing.T) {
+func TestListenAndServeLogsAddressAndChecksHost(t *testing.T) {
 	records := captureLogs(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -241,6 +242,14 @@ func TestListenAndServeLogsAddressAtStart(t *testing.T) {
 	select {
 	case r := <-records:
 		require.Equal(t, "[Beacon API] Listening", r.Msg)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("http://%v/", r.Ctx[1]), nil)
+		require.NoError(t, err)
+		req.Host = "other.example"
+		client := http.Client{Timeout: 5 * time.Second}
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+		require.Equal(t, http.StatusForbidden, resp.StatusCode)
 	case err := <-done:
 		t.Fatalf("server stopped: %v", err)
 	case <-time.After(10 * time.Second):

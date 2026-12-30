@@ -25,12 +25,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
-	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/common/log/v3"
 )
 
 func TestValidatorObjectListMediaType(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	handler := &ApiHandler{}
 	for name, serve := range map[string]http.HandlerFunc{
 		"beacon_committee_subscriptions": handler.PostEthV1ValidatorBeaconCommitteeSubscription,
 		"prepare_beacon_proposer":        handler.PostEthV1ValidatorPrepareBeaconProposal,
