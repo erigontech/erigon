@@ -838,6 +838,10 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	if err := a.refuseOptimisticBlock(attestationData.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
+
 	// Cached data is shared across committees and keeps CommitteeIndex at zero.
 	// The API returns the requested index before Electra, leaves it zero in Electra
 	// and Fulu, and uses it to signal payload presence from Gloas.
@@ -2387,11 +2391,16 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	slashedIndicies := []uint64{}
 	// AttesterSlashings
 	var candidates []*cltypes.AttesterSlashing
-	if !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
+	// A Gloas proposer must not include attester slashings, even before ATTESTER_SLASHINGS_DISABLED_EPOCH.
+	if targetVersion.Before(clparams.GloasVersion) && !a.beaconChainCfg.AttesterSlashingsDisabled(targetSlot) {
 		candidates = a.operationsPool.AttesterSlashingsPool.Raw()
 	}
 AttLoop:
 	for _, slashing := range candidates {
+		// A pooled slashing may be checked against a state other than s, so its indices can be past this registry.
+		if !forkchoice.HasAttesterSlashingSigners(s, slashing) {
+			continue
+		}
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
@@ -3015,7 +3024,9 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.Unmarshal(body, block)
+		if err = json.Unmarshal(body, block); err == nil {
+			err = requireSignedBlock(body)
+		}
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -3023,6 +3034,21 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	return block, nil
+}
+
+// requireSignedBlock returns an error when the JSON has no signed_block. The decoder ignores unknown keys,
+// so a block sent without this wrapper would decode to an empty block.
+func requireSignedBlock(body []byte) error {
+	var request struct {
+		SignedBlock *struct{} `json:"signed_block"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.SignedBlock == nil {
+		return errors.New("signed_block is missing or null")
+	}
+	return nil
 }
 
 // publishedBlockBodyLimit uses the larger JSON budget for JSON and SSZ bodies.
@@ -3550,9 +3576,6 @@ func (a *ApiHandler) storeBlockAndBlobs(
 	a.cacheExecutionBody(block.Block.Body.ExecutionPayload)
 
 	if err := a.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := beacon_indicies.WriteHighestFinalized(tx, a.forkchoiceStore.FinalizedSlot()); err != nil {
-			return err
-		}
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 	}); err != nil {
 		if knownBlock {

@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 )
@@ -128,6 +129,26 @@ func TestBlobHistoryDownloaderBoundedArchiveStopsAtFloor(t *testing.T) {
 			require.True(t, downloader.backfillCompleted.Load())
 		})
 	}
+}
+
+func TestBlobHistoryDownloaderBackfillsOneWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 1
+	const head = uint64(100)
+	serveFloor := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, uint64(64), serveFloor)
+
+	reader := &boundaryBlockReader{}
+	downloader := newBoundaryDownloader(t, head, 0, 0, reader)
+	downloader.beaconCfg = &cfg
+	downloader.archiveBlobs = false
+	downloader.immediateBlobsBackfilling = true
+
+	require.NoError(t, downloader.downloadOnce(false))
+	require.NotEmpty(t, reader.slots)
+	require.Equal(t, head, reader.slots[0])
+	require.Equal(t, serveFloor, slices.Min(reader.slots))
 }
 
 func TestBlobHistoryDownloaderRunsWithSinglePeer(t *testing.T) {
@@ -1105,6 +1126,10 @@ type boundarySnapshot uint64
 func (s boundarySnapshot) FrozenBlobs() uint64                       { return uint64(s) }
 func (s boundarySnapshot) VisibleSegmentsMaxTo(snaptype.Enum) uint64 { return uint64(s) }
 
+func (s boundarySnapshot) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
+	return nil, slot < uint64(s), func() {}
+}
+
 type boundaryMutableSnapshot struct {
 	frozen atomic.Uint64
 }
@@ -1112,6 +1137,10 @@ type boundaryMutableSnapshot struct {
 func (s *boundaryMutableSnapshot) FrozenBlobs() uint64 { return s.frozen.Load() }
 
 func (s *boundaryMutableSnapshot) VisibleSegmentsMaxTo(snaptype.Enum) uint64 { return s.frozen.Load() }
+
+func (s *boundaryMutableSnapshot) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
+	return nil, slot < s.frozen.Load(), func() {}
+}
 
 type boundarySyncedChecker bool
 
@@ -1215,4 +1244,54 @@ func TestRetryResolvesAGloasBlockWhosePayloadTheChildSkipped(t *testing.T) {
 
 	require.NoError(t, downloader.retryFailedRecoveries(0, 0))
 	require.Empty(t, downloader.retryRanges)
+}
+
+type boundaryWindowSnapshot struct {
+	first, frozen uint64
+	heldLookups   int
+}
+
+func (s *boundaryWindowSnapshot) FrozenBlobs() uint64 { return s.frozen }
+
+func (s *boundaryWindowSnapshot) VisibleSegmentsMaxTo(snaptype.Enum) uint64 { return s.frozen }
+
+func (s *boundaryWindowSnapshot) ViewSingleFile(_ snaptype.Type, slot uint64) (*snapshotsync.VisibleSegment, bool, func()) {
+	held := s.first <= slot && slot < s.frozen
+	if held {
+		s.heldLookups++
+	}
+	return nil, held, func() {}
+}
+
+func TestBlobHistoryDownloaderScansAndRetriesBelowTheFirstBlobSegment(t *testing.T) {
+	const first, frozen, head, retrySlot = uint64(10_000), uint64(20_000), uint64(20_010), uint64(1)
+	reader := &boundaryBlockReader{errors: map[uint64]error{retrySlot: errors.New("retry read failed")}}
+	downloader := newBoundaryDownloader(t, head, 0, first/2, reader)
+	window := &boundaryWindowSnapshot{first: first, frozen: frozen}
+	downloader.sn = window
+	downloader.addRetrySlot(retrySlot)
+	downloader.addRetrySlot(first + 5)
+
+	require.NoError(t, downloader.downloadOnce(false))
+
+	require.Equal(t, []blobRetryRange{{start: retrySlot, end: retrySlot, cursor: retrySlot}}, downloader.retryRanges)
+	require.Contains(t, reader.slots, first-1)
+	for _, slot := range reader.slots {
+		require.False(t, first <= slot && slot < frozen, "read slot %d of a blob segment", slot)
+	}
+	require.Less(t, window.heldLookups, 10, "the scan must jump over a segment, not walk its slots")
+}
+
+func TestFullBlobArchiveClearsFrozenRetriesInOnePass(t *testing.T) {
+	const deneb = uint64(12_000)
+	downloader := newBoundaryDownloader(t, 20_001, 0, deneb, &boundaryBlockReader{})
+	downloader.sn = &boundaryWindowSnapshot{first: 10_000, frozen: 20_000}
+	for i := range blobRetryBatchSize + 1 {
+		downloader.addRetrySlot(deneb + i)
+	}
+
+	require.NoError(t, downloader.downloadOnce(false))
+
+	require.Emptyf(t, downloader.retryRanges, "backfill complete = %t", downloader.backfillCompleted.Load())
+	require.True(t, downloader.backfillCompleted.Load())
 }

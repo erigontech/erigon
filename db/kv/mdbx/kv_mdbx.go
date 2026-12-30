@@ -795,7 +795,7 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		return nil, errors.New("db closed")
 	}
 
-	if kv.IsNonBlockingAcquire(ctx) {
+	if kv.IsNonBlockingAcquire(ctx) || kv.IsRequestAcquire(ctx) {
 		if !db.roTxsLimiter.TryAcquire() {
 			db.txs.Done()
 			dbRoTxOverloaded.Inc()
@@ -907,6 +907,7 @@ type MdbxTx struct {
 
 	toCloseMap map[uint64]kv.Closer
 	cursorID   uint64
+	spareDup   *MdbxDupSortCursor
 }
 
 type MdbxCursor struct {
@@ -1445,6 +1446,7 @@ func (tx *MdbxTx) closeCursors() {
 	}
 	tx.toCloseMap = nil
 	tx.statelessCursors = nil
+	tx.spareDup = nil
 }
 
 func (tx *MdbxTx) statelessCursor(bucket string) (kv.RwCursor, error) {
@@ -2043,13 +2045,13 @@ func (tx *MdbxTx) Prefix(table string, prefix []byte) (stream.KV, error) {
 }
 
 func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursor2iter{ctx: tx.ctx, tx: tx, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
+	s := &cursor2iter{tx: tx, ctxDone: tx.ctx.Done(), toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
 	}
@@ -2057,115 +2059,47 @@ func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By,
 }
 
 type cursor2iter struct {
-	c  kv.Cursor
+	c  *MdbxCursor
 	id uint64
 	tx *MdbxTx
 
-	fromPrefix, toPrefix []byte
-	orderAscend          order.By
-	limit                int64
-	ctx                  context.Context
-	done                 bool
+	ctxDone     <-chan struct{}
+	toPrefix    []byte
+	orderAscend order.By
+	limit       int64
+	k, v        []byte
 }
 
-func (s *cursor2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursor2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.Cursor(table) //nolint:gocritic
+	c, err := s.tx.stdCursor(table) //nolint:gocritic
 	if err != nil {
 		return err
 	}
-	s.c = c
-
-	var firstK []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstK, _, err = s.c.First()
-		} else {
-			firstK, _, err = s.c.Last()
-		}
-		if err != nil {
-			return err
-		}
-		s.done = firstK == nil
-		return nil
-	}
+	s.c = c.(*MdbxCursor)
 
 	if s.orderAscend {
-		firstK, _, err = s.c.Seek(s.fromPrefix)
+		s.k, s.v, err = c.Seek(fromPrefix)
+		return err
+	}
+
+	if nextPrefix, ok := kv.NextSubtree(fromPrefix); ok {
+		k, _, err := c.Seek(nextPrefix)
 		if err != nil {
 			return err
 		}
-		s.done = firstK == nil
-		return nil
-	}
-
-	// `Seek(s.fromPrefix)` find first key with prefix `s.fromPrefix`, but we need LAST one.
-	// `Seek(nextPrefix)+Prev()` will do the job.
-	nextPrefix, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok { // end of table
-		firstK, _, err = s.c.Last()
-		if err != nil {
-			return err
-		}
-		if firstK == nil {
-			s.done = true
-			return nil
-		}
-
-		// go to last value of this key
-		if casted, ok := s.c.(kv.CursorDupSort); ok {
-			_, err = casted.LastDup()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	firstK, _, err = s.c.Seek(nextPrefix)
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		firstK, _, err = s.c.Last()
-	} else {
-		firstK, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		s.done = true
-		return nil
-	}
-
-	// go to last value of this key
-	if casted, ok := s.c.(kv.CursorDupSort); ok {
-		_, err = casted.LastDup()
-		if err != nil {
+		if k != nil {
+			s.k, s.v, err = c.Prev()
 			return err
 		}
 	}
-	return nil
-}
-
-func (s *cursor2iter) advance() (err error) {
-	var k []byte
-	if s.orderAscend {
-		k, _, err = s.c.Next()
-	} else {
-		k, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	s.done = k == nil
-	return nil
+	s.k, s.v, err = c.Last()
+	return err
 }
 
 func (s *cursor2iter) Close() {
@@ -2176,6 +2110,7 @@ func (s *cursor2iter) Close() {
 		s.c.Close()
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
+		s.k, s.v = nil, nil
 	}
 }
 
@@ -2183,7 +2118,7 @@ func (s *cursor2iter) HasNext() bool {
 	if s.limit == 0 { // limit reached
 		return false
 	}
-	if s.done { // EndOfTable
+	if s.k == nil { // EndOfTable
 		return false
 	}
 	if s.toPrefix == nil {
@@ -2192,9 +2127,13 @@ func (s *cursor2iter) HasNext() bool {
 
 	// Asc:  [from, to) AND from < to
 	// Desc: [from, to) AND from > to
-	k, _, err := s.c.Current()
-	if err != nil || k == nil {
-		return false
+	k := s.k
+	if !s.tx.readOnly {
+		var err error
+		k, _, err = s.c.Current()
+		if err != nil || k == nil {
+			return false
+		}
 	}
 	cmp := bytes.Compare(k, s.toPrefix)
 	return (bool(s.orderAscend) && cmp < 0) || (!bool(s.orderAscend) && cmp > 0)
@@ -2202,39 +2141,41 @@ func (s *cursor2iter) HasNext() bool {
 
 func (s *cursor2iter) Next() (k, v []byte, err error) {
 	select {
-	case <-s.ctx.Done():
-		return nil, nil, s.ctx.Err()
+	case <-s.ctxDone:
+		return nil, nil, s.tx.ctx.Err()
 	default:
 	}
 	s.limit--
-	k, v, err = s.c.Current()
-	if err != nil {
-		return nil, nil, err
+	if s.tx.readOnly {
+		k, v = s.k, s.v
+	} else {
+		k, v, err = s.c.Current()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := s.advance(); err != nil {
+	if s.orderAscend {
+		s.k, s.v, err = s.c.Next()
+	} else {
+		s.k, s.v, err = s.c.Prev()
+	}
+	if err != nil {
+		s.k, s.v = nil, nil
 		return nil, nil, err
 	}
 	return k, v, nil
 }
 
 func (tx *MdbxTx) RangeDupSort(table string, key []byte, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
+	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
-	}
-	if !s.done {
-		var err error
-		if _, s.v, err = s.c.Current(); err != nil {
-			s.Close()
-			return nil, err
-		}
-		s.done = s.v == nil
 	}
 	return s, nil
 }
@@ -2244,97 +2185,67 @@ type cursorDup2iter struct {
 	id uint64
 	tx *MdbxTx
 
-	key                  []byte
-	fromPrefix, toPrefix []byte
-	orderAscend          bool
-	limit                int64
-	ctx                  context.Context
-	done                 bool
-	v                    []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
+	key         []byte
+	toPrefix    []byte
+	orderAscend bool
+	limit       int64
+	ctx         context.Context
+	done        bool
+	v           []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
 }
 
-func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursorDup2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.CursorDupSort(table) //nolint:gocritic
-	if err != nil {
-		return err
-	}
-	s.c = c
-	k, _, err := c.SeekExact(s.key)
-	if err != nil {
-		return err
-	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-
-	var firstV []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstV, err = s.c.FirstDup()
-		} else {
-			firstV, err = s.c.LastDup()
-		}
+	if spare := s.tx.spareDup; spare != nil && spare.bucketName == table {
+		s.c, s.tx.spareDup = spare, nil
+	} else if c, ok := s.tx.statelessCursors[table].(*MdbxDupSortCursor); ok && s.tx.readOnly {
+		s.c = c
+		delete(s.tx.statelessCursors, table)
+	} else {
+		c, err := s.tx.CursorDupSort(table) //nolint:gocritic
 		if err != nil {
 			return err
 		}
-		s.done = firstV == nil
-		return nil
+		s.c = c
 	}
+	var err error
+	s.v, err = s.first(fromPrefix)
+	s.done = s.v == nil
+	return err
+}
 
+func (s *cursorDup2iter) first(fromPrefix []byte) ([]byte, error) {
+	if s.key == nil {
+		return nil, nil
+	}
 	if s.orderAscend {
-		firstV, err = s.c.SeekBothRange(s.key, s.fromPrefix)
-		if err != nil {
-			return err
+		if fromPrefix != nil {
+			return s.c.SeekBothRange(s.key, fromPrefix)
 		}
-		s.done = firstV == nil
-		return nil
+		_, v, err := s.c.SeekExact(s.key)
+		return v, err
 	}
 
-	// to find LAST dup with given prefix (descending):
-	nextSubtree, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok {
-		firstV, err = s.c.LastDup()
+	if nextSubtree, ok := kv.NextSubtree(fromPrefix); ok {
+		v, err := s.c.SeekBothRange(s.key, nextSubtree)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		s.done = firstV == nil
-		return nil
-	}
-
-	firstV, err = s.c.SeekBothRange(s.key, nextSubtree)
-	if err != nil {
-		return err
-	}
-	if firstV != nil {
-		_, firstV, err = s.c.PrevDup()
-		if err != nil {
-			return err
+		if v != nil {
+			_, v, err = s.c.PrevDup()
+			return v, err
 		}
-		s.done = firstV == nil
-		return nil
 	}
-
-	k, _, err = s.c.SeekExact(s.key)
-	if err != nil {
-		return err
+	k, _, err := s.c.SeekExact(s.key)
+	if err != nil || k == nil {
+		return nil, err
 	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-	firstV, err = s.c.LastDup()
-	if err != nil {
-		return err
-	}
-	s.done = firstV == nil
-	return nil
+	return s.c.LastDup()
 }
 
 func (s *cursorDup2iter) advance() (err error) {
@@ -2392,7 +2303,16 @@ func (s *cursorDup2iter) Close() {
 		return
 	}
 	if s.c != nil {
-		s.c.Close()
+		if c, ok := s.c.(*MdbxDupSortCursor); ok && s.tx.readOnly && s.tx.spareDup == nil {
+			s.tx.spareDup = c
+		} else if ok && s.tx.readOnly && s.tx.spareDup.bucketName != c.bucketName && s.tx.statelessCursors[c.bucketName] == nil {
+			if s.tx.statelessCursors == nil {
+				s.tx.statelessCursors = make(map[string]kv.RwCursor)
+			}
+			s.tx.statelessCursors[c.bucketName] = c
+		} else {
+			s.c.Close()
+		}
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
 	}

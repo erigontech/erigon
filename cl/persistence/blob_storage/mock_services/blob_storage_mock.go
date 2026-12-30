@@ -82,6 +82,83 @@ func (c *MockBlobStorageBlobSidecarExistsCall) DoAndReturn(f func(context.Contex
 	return c
 }
 
+// ForgetHistory mocks base method.
+func (m *MockBlobStorage) ForgetHistory(ctx context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ForgetHistory", ctx)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ForgetHistory indicates an expected call of ForgetHistory.
+func (mr *MockBlobStorageMockRecorder) ForgetHistory(ctx any) *MockBlobStorageForgetHistoryCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ForgetHistory", reflect.TypeOf((*MockBlobStorage)(nil).ForgetHistory), ctx)
+	return &MockBlobStorageForgetHistoryCall{Call: call}
+}
+
+// MockBlobStorageForgetHistoryCall wrap *gomock.Call
+type MockBlobStorageForgetHistoryCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBlobStorageForgetHistoryCall) Return(arg0 error) *MockBlobStorageForgetHistoryCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBlobStorageForgetHistoryCall) Do(f func(context.Context) error) *MockBlobStorageForgetHistoryCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBlobStorageForgetHistoryCall) DoAndReturn(f func(context.Context) error) *MockBlobStorageForgetHistoryCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// KeepHistory mocks base method.
+func (m *MockBlobStorage) KeepHistory(ctx context.Context, floor, window uint64) (uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "KeepHistory", ctx, floor, window)
+	ret0, _ := ret[0].(uint64)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// KeepHistory indicates an expected call of KeepHistory.
+func (mr *MockBlobStorageMockRecorder) KeepHistory(ctx, floor, window any) *MockBlobStorageKeepHistoryCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "KeepHistory", reflect.TypeOf((*MockBlobStorage)(nil).KeepHistory), ctx, floor, window)
+	return &MockBlobStorageKeepHistoryCall{Call: call}
+}
+
+// MockBlobStorageKeepHistoryCall wrap *gomock.Call
+type MockBlobStorageKeepHistoryCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBlobStorageKeepHistoryCall) Return(end uint64, err error) *MockBlobStorageKeepHistoryCall {
+	c.Call = c.Call.Return(end, err)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBlobStorageKeepHistoryCall) Do(f func(context.Context, uint64, uint64) (uint64, error)) *MockBlobStorageKeepHistoryCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBlobStorageKeepHistoryCall) DoAndReturn(f func(context.Context, uint64, uint64) (uint64, error)) *MockBlobStorageKeepHistoryCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // KzgCommitmentsCount mocks base method.
 func (m *MockBlobStorage) KzgCommitmentsCount(ctx context.Context, blockRoot common.Hash) (uint32, error) {
 	m.ctrl.T.Helper()
@@ -122,17 +199,17 @@ func (c *MockBlobStorageKzgCommitmentsCountCall) DoAndReturn(f func(context.Cont
 }
 
 // PruneBelow mocks base method.
-func (m *MockBlobStorage) PruneBelow(slot uint64) error {
+func (m *MockBlobStorage) PruneBelow(ctx context.Context, slot uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PruneBelow", slot)
+	ret := m.ctrl.Call(m, "PruneBelow", ctx, slot)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // PruneBelow indicates an expected call of PruneBelow.
-func (mr *MockBlobStorageMockRecorder) PruneBelow(slot any) *MockBlobStoragePruneBelowCall {
+func (mr *MockBlobStorageMockRecorder) PruneBelow(ctx, slot any) *MockBlobStoragePruneBelowCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockBlobStorage)(nil).PruneBelow), slot)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockBlobStorage)(nil).PruneBelow), ctx, slot)
 	return &MockBlobStoragePruneBelowCall{Call: call}
 }
 
@@ -148,13 +225,13 @@ func (c *MockBlobStoragePruneBelowCall) Return(arg0 error) *MockBlobStoragePrune
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockBlobStoragePruneBelowCall) Do(f func(uint64) error) *MockBlobStoragePruneBelowCall {
+func (c *MockBlobStoragePruneBelowCall) Do(f func(context.Context, uint64) error) *MockBlobStoragePruneBelowCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBlobStoragePruneBelowCall) DoAndReturn(f func(uint64) error) *MockBlobStoragePruneBelowCall {
+func (c *MockBlobStoragePruneBelowCall) DoAndReturn(f func(context.Context, uint64) error) *MockBlobStoragePruneBelowCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

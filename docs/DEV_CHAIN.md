@@ -9,14 +9,13 @@ is needed.
 
 ```bash
 make erigon
-./build/bin/erigon --chain=dev --datadir=dev \
-  --beacon.api=beacon,validator,node,config
+./build/bin/erigon --chain=dev --datadir=dev
 ```
 
 This starts a node that:
 
-- Creates a PoS genesis with 64 validators (Deneb fork from genesis)
-- Runs the embedded Caplin consensus layer
+- Creates a PoS genesis with 64 validators (Fulu fork from genesis)
+- Runs Caplin with the `beacon,node,validator,config,events` API namespaces enabled
 - Proposes a block every 6 seconds (one per slot)
 - Executes blocks through the standard EL pipeline
 
@@ -25,10 +24,9 @@ This starts a node that:
 | Flag                                        | Default  | Description                                                                      |
 |---------------------------------------------|----------|----------------------------------------------------------------------------------|
 | `--chain=dev`                               | —        | **Required.** Enables dev mode with PoS genesis.                                 |
-| `--beacon.api=beacon,validator,node,config` | —        | **Required.** Enables the Beacon API endpoints used by the embedded validator.   |
 | `--dev-validator-seed`                      | `devnet` | Deterministic seed for BLS key derivation. Change to run independent dev chains. |
 | `--dev-validator-count`                     | `64`     | Number of genesis validators.                                                    |
-| `--dev.slot-time`                           | `6`      | Seconds per slot (minimum: 2). Lower values produce blocks faster.               |
+| `--dev.slot-time`                           | `6`      | Seconds per slot (2 to 3600). Lower values produce blocks faster.                |
 | `--datadir`                                 | `dev`    | Data directory. Each run creates fresh state (ephemeral mode).                   |
 
 ### Optional flags
@@ -45,7 +43,6 @@ For faster iteration during development, set a 2-second slot time:
 
 ```bash
 ./build/bin/erigon --chain=dev --datadir=dev \
-  --beacon.api=beacon,validator,node,config \
   --dev.slot-time=2 \
   --http.api=eth,erigon,web3,net,debug,trace,txpool
 ```
@@ -93,8 +90,8 @@ Using PoS dev mode  seed=devnet validators=64 signer=0x78eF752367584ee389aCB8824
 ## How it works
 
 1. **Genesis**: A PoS genesis is created with TTD=0 and all forks (Altair through
-   Deneb) activated at epoch 0. The EL genesis has Shanghai+Cancun enabled from
-   block 0. Validators are derived deterministically from the seed.
+   Fulu) activated at epoch 0. The EL genesis has Shanghai, Cancun, Prague and Osaka
+   enabled from block 0. Validators are derived deterministically from the seed.
 
 2. **Consensus**: Caplin runs the same fork choice and state transition as mainnet.
    The embedded validator checks proposer duties each slot and produces blocks via

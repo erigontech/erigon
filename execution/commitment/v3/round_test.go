@@ -55,10 +55,10 @@ func TestPartition(t *testing.T) {
 			{hashedKey: append(path(1), path(4)...), update: storageUpdate([]byte{2})},
 			{hashedKey: path(1), update: nonce},
 			{hashedKey: path(2)},
-		}, []accountEntry{{hashedKey: path(1), update: &commitment.Update{Flags: commitment.NonceUpdate, Nonce: 7}, storageDirty: true}, {hashedKey: path(2)}}, 2, false},
-		{"E34/PhaseAStorageOnlyUpdateKeepsAccountEntrySeparate", []phaseAInput{{hashedKey: append(path(9), path(2)...), update: storageUpdate([]byte{0xaa})}}, []accountEntry{{hashedKey: path(9), storageDirty: true}}, 1, false},
-		{"E35/PartitionAccountDeleteCreatesWipeJob", []phaseAInput{{hashedKey: path(3), update: deleted}}, []accountEntry{{hashedKey: path(3), update: &commitment.Update{Flags: commitment.DeleteUpdate}}}, 0, true},
-		{"E35/PartitionDeleteWithStorageWriteStillWipes", []phaseAInput{{hashedKey: path(4), update: deleted}, {hashedKey: append(path(4), path(5)...), update: storageUpdate([]byte{1})}}, []accountEntry{{hashedKey: path(4), update: &commitment.Update{Flags: commitment.DeleteUpdate}, storageDirty: true}}, 0, true},
+		}, []accountEntry{{hashedKey: path(1), update: &commitment.Update{Flags: commitment.NonceUpdate, Nonce: 7}, storageIndex: 0}, {hashedKey: path(2), storageIndex: -1}}, 2, false},
+		{"E34/PhaseAStorageOnlyUpdateKeepsAccountEntrySeparate", []phaseAInput{{hashedKey: append(path(9), path(2)...), update: storageUpdate([]byte{0xaa})}}, []accountEntry{{hashedKey: path(9), storageIndex: 0}}, 1, false},
+		{"E35/PartitionAccountDeleteCreatesWipeJob", []phaseAInput{{hashedKey: path(3), update: deleted}}, []accountEntry{{hashedKey: path(3), update: &commitment.Update{Flags: commitment.DeleteUpdate}, storageIndex: -1}}, 0, true},
+		{"E35/PartitionDeleteWithStorageWriteStillWipes", []phaseAInput{{hashedKey: path(4), update: deleted}, {hashedKey: append(path(4), path(5)...), update: storageUpdate([]byte{1})}}, []accountEntry{{hashedKey: path(4), update: &commitment.Update{Flags: commitment.DeleteUpdate}, storageIndex: 0}}, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			storage, accounts := partition(tc.stream)
@@ -112,7 +112,10 @@ func TestPartition(t *testing.T) {
 		require.Len(t, gotAccounts, len(wantAccounts))
 		for i, want := range wantAccounts {
 			require.Equal(t, want.hashedKey, gotAccounts[i].hashedKey)
-			require.Equal(t, want.storageDirty, gotAccounts[i].storageDirty)
+			require.Equal(t, want.storageIndex >= 0, gotAccounts[i].storageIndex >= 0)
+			if task := gotAccounts[i].storageIndex; task >= 0 {
+				require.Equal(t, hashAddressPath(want.hashedKey), gotStorage[task].addrHash)
+			}
 			require.Same(t, want.update, gotAccounts[i].update)
 		}
 		byAddr := func(tasks []storageTask) map[[32]byte]storageTask {
@@ -646,6 +649,22 @@ func TestScheduling(t *testing.T) {
 		groupNext = append(groupNext, parityAccount(key, i+4000))
 	}
 	groupNext = append(groupNext, parityAccount(craftKey(rng, 20, []byte{1, 0}), 6000))
+	buckets := [][]commitmenttest.Op{benchEntries("storage", 4096)}
+	var before, after []commitmenttest.Op
+	for i := range 5 {
+		addr := craftKey(rng, 20, []byte{byte(min(i, 1)), 2, byte(i)})
+		key := commitmenttest.SlotKey(addr, paritySlot(i))
+		before = append(before, parityAccount(addr, i+1), commitmenttest.StorageAt(key, i+1))
+		op := parityAccount(addr, i+10)
+		op.DeleteStorageSubtree = i == 1 || i == 3
+		if i == 4 {
+			op = commitmenttest.DeleteAt(addr)
+		}
+		after = append(after, op)
+		if i != 1 {
+			after = append(after, commitmenttest.StorageAt(key, i+10))
+		}
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -654,6 +673,9 @@ func TestScheduling(t *testing.T) {
 		a, b   v3Config
 	}{
 		{"deferred_matches_inline", nil, [][]commitmenttest.Op{storage}, v3Config{}, v3Config{deferred: true}},
+		{"feed_serial", nil, buckets, v3Config{workers: 1}, v3Config{workers: 1, feed: true}},
+		{"feed_parallel", nil, buckets, v3Config{workers: 1}, v3Config{workers: 4, feed: true}},
+		{"feed_wipes", before, [][]commitmenttest.Op{after}, v3Config{workers: 1, deferred: true}, v3Config{workers: 4, feed: true, deferred: true}},
 		{"account_fold_parallel_matches_serial", nil, [][]commitmenttest.Op{benchEntries("storage", 512)}, v3Config{workers: 1}, v3Config{workers: 8}},
 		{"storage_fan_out_matches_serial", nil, [][]commitmenttest.Op{whaleSeed, whaleNext}, v3Config{workers: 1}, v3Config{workers: 8}},
 		{"pipelined_account_groups_match_serial", groupSeed, [][]commitmenttest.Op{groupNext}, v3Config{workers: 1}, v3Config{workers: 4}},

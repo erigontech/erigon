@@ -51,6 +51,7 @@ import (
 )
 
 type Cfg struct {
+	sidecarWake                  chan struct{}
 	rpc                          *rpc.BeaconRpcP2P
 	ethClock                     eth_clock.EthereumClock
 	beaconCfg                    *clparams.BeaconChainConfig
@@ -164,7 +165,7 @@ func ClStagesCfg(
 		forkChoice,
 		caplinConfig.Retention.Sidecars.Archive,
 		caplinConfig.Retention.Sidecars.Slot,
-		caplinConfig.ImmediateBlobsBackfilling,
+		caplinConfig.ImmediateBlobsBackfilling || caplinConfig.Retention.Sidecars.Distance > 0,
 		log.Root(),
 	)
 	if len(caplinConfig.BlobsBackfillEndpoints) > 0 {
@@ -282,9 +283,6 @@ func processBlock(ctx context.Context, cfg *Cfg, block *cltypes.SignedBeaconBloc
 
 func persistAcceptedBlock(ctx context.Context, cfg *Cfg, block *cltypes.SignedBeaconBlock) error {
 	if err := cfg.indiciesDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := beacon_indicies.WriteHighestFinalized(tx, cfg.forkChoice.FinalizedSlot()); err != nil {
-			return err
-		}
 		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
 	}); err != nil {
 		return err
@@ -643,12 +641,8 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	blk.StateRoot = stateRoot
 
 	// The genesis block body is BeaconBlockBody() with all default/empty values per the spec.
-	// SyncAggregate needs preset-aware bitvector sizing; ExecutionPayload sub-fields
-	// must be initialized (non-nil) for SSZ encoding.
+	// ExecutionPayload sub-fields must be initialized (non-nil) for SSZ encoding.
 	body := blk.Body
-	if version >= clparams.AltairVersion {
-		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.beaconCfg.SyncCommitteeSize) / 8)
-	}
 	// [Modified in Gloas:EIP7732] GLOAS blocks do not have ExecutionPayload in the body.
 	if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
 		body.ExecutionPayload.Extra = solid.NewExtraData()

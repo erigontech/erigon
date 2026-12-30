@@ -99,8 +99,6 @@ func useCustomSetup(t *testing.T, change func(*goethkzg.JSONTrustedSetup)) {
 	var setup goethkzg.JSONTrustedSetup
 	require.NoError(t, json.Unmarshal(mainnetTrustedSetup, &setup))
 	change(&setup)
-	_, err := goethkzg.NewContext4096(&setup)
-	require.NoError(t, err)
 	data, err := json.Marshal(&setup)
 	require.NoError(t, err)
 	path := filepath.Join(t.TempDir(), "setup.json")

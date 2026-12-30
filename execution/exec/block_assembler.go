@@ -359,7 +359,11 @@ func (ba *BlockAssembler) AddTransactions(
 		receipt, err := protocol.ApplyTransaction(ba.cfg.ChainConfig, protocol.GetHashFn(header, getHeader),
 			ba.cfg.Engine, coinbase, gasPool, cur, header, txn, &gasAfterTxn, *vmConfig)
 		if err != nil {
+			readErr := cur.StateReadError()
 			state.ReleaseExec(cur)
+			if readErr != nil {
+				return coalescedLogs, true, readErr
+			}
 			if ba.cfg.RequireAllTransactions {
 				return coalescedLogs, true, inclusionError(txn, err)
 			}

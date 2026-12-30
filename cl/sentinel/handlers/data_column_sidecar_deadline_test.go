@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
@@ -80,9 +81,8 @@ func (s *columnResponseStream) Write(p []byte) (int, error) {
 	return s.envelopeHandlerStream.Write(p)
 }
 
-func (s *columnResponseStream) SetDeadline(time.Time) error { return nil }
-func (s *columnResponseStream) Reset() error                { s.reset = true; return nil }
-func (s *columnResponseStream) Close() error                { s.closed = true; return nil }
+func (s *columnResponseStream) Reset() error { s.reset = true; return nil }
+func (s *columnResponseStream) Close() error { s.closed = true; return nil }
 
 func (s *columnResponseStream) SetWriteDeadline(t time.Time) error {
 	s.writeDeadlines = append(s.writeDeadlines, t)
@@ -124,30 +124,40 @@ func (s *clockedColumnStore) WriteStream(w io.Writer, _ uint64, _ common.Hash, c
 	return ssz_snappy.EncodeAndWrite(w, sidecar)
 }
 
-func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkEnds []int) {
+func decodeColumnSidecars(t *testing.T, response []byte, version clparams.StateVersion) (sidecars []*cltypes.DataColumnSidecar, chunkEnds []int) {
 	t.Helper()
 	r := bytes.NewReader(response)
 	for r.Len() > 0 {
-		prefix, err := r.ReadByte()
+		var header [5]byte
+		_, err := io.ReadFull(r, header[:])
 		require.NoError(t, err)
-		require.Equal(t, byte(SuccessfulResponsePrefix), prefix)
-		_, err = io.ReadFull(r, make([]byte, 4))
-		require.NoError(t, err)
-		sidecar := cltypes.NewDataColumnSidecar()
-		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(r, sidecar, clparams.FuluVersion))
-		columns = append(columns, sidecar.Index)
+		require.Equal(t, byte(SuccessfulResponsePrefix), header[0])
+		sidecar := cltypes.NewDataColumnSidecarWithVersion(version)
+		require.NoError(t, ssz_snappy.DecodeAndReadNoForkDigest(r, sidecar, version))
+		sidecars = append(sidecars, sidecar)
 		chunkEnds = append(chunkEnds, len(response)-r.Len())
+	}
+	return sidecars, chunkEnds
+}
+
+func decodeColumnChunks(t *testing.T, response []byte) (columns []uint64, chunkEnds []int) {
+	t.Helper()
+	sidecars, chunkEnds := decodeColumnSidecars(t, response, clparams.FuluVersion)
+	columns = make([]uint64, len(sidecars))
+	for i, sidecar := range sidecars {
+		columns[i] = sidecar.Index
 	}
 	return columns, chunkEnds
 }
 
 var errTestSlotLookup = errors.New("slot lookup failed")
 
-// slotLookupDB counts block root to slot lookups and fails them for failRoot.
+// slotLookupDB counts block root to slot lookups, reports them to onLookup and fails them for failRoot.
 type slotLookupDB struct {
 	kv.RwDB
 	failRoot common.Hash
 	lookups  map[common.Hash]int
+	onLookup func(common.Hash)
 }
 
 func (d *slotLookupDB) BeginRo(ctx context.Context) (kv.Tx, error) {
@@ -167,6 +177,9 @@ func (t *slotLookupTx) GetOne(table string, key []byte) ([]byte, error) {
 	if table == kv.BlockRootToSlot {
 		root := common.BytesToHash(key)
 		t.db.lookups[root]++
+		if t.db.onLookup != nil {
+			t.db.onLookup(root)
+		}
 		if root == t.db.failRoot {
 			return nil, errTestSlotLookup
 		}
@@ -185,7 +198,7 @@ type columnHandlerFixture struct {
 
 // newColumnHandlerFixture requests columns 0..columns-1 for every block; the fake store reports all of them as stored.
 // The fake clock moves by step for each streamed sidecar and by whatever a test sets in the stream's beforeFirstRead hook.
-func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *columnHandlerFixture {
+func newColumnHandlerFixture(t testing.TB, step time.Duration, columns int) *columnHandlerFixture {
 	t.Helper()
 	_, mainnetCfg := clparams.GetConfigsByNetwork(1)
 	initDataColumnSidecarTestConfig.Do(func() {
@@ -206,13 +219,14 @@ func newColumnHandlerFixture(t *testing.T, step time.Duration, columns int) *col
 	}
 	return &columnHandlerFixture{
 		handlers: &ConsensusHandlers{
-			ctx:               t.Context(),
-			indiciesDB:        indiciesDB,
-			beaconConfig:      &cfg,
-			dataColumnStorage: store,
-			ethClock:          eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
-			rateLimiter:       newPeerRateLimiter(),
-			now:               clock.now,
+			ctx:                t.Context(),
+			indiciesDB:         indiciesDB,
+			beaconConfig:       &cfg,
+			dataColumnStorage:  store,
+			ethClock:           eth_clock.NewEthereumClock(uint64(time.Now().Add(-time.Hour).Unix()), common.Hash{}, &cfg),
+			rateLimiter:        newPeerRateLimiter(),
+			now:                clock.now,
+			peerdasStateReader: peerdasstate.NewPeerDasState(&cfg, &clparams.NetworkConfig{}),
 		},
 		db:      indiciesDB,
 		clock:   clock,
@@ -246,7 +260,7 @@ func (f *columnHandlerFixture) prepareByRoots(t *testing.T, roots ...common.Hash
 func (f *columnHandlerFixture) serveByRoot(t *testing.T) error {
 	t.Helper()
 	f.prepareByRoot(t)
-	return f.handlers.dataColumnSidecarsByRootHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRootHandler)
 }
 
 // serveByRange requests the fixture's columns of two stored blocks through the ByRange handler.
@@ -261,7 +275,7 @@ func (f *columnHandlerFixture) serveByRange(t *testing.T) error {
 	require.NoError(t, tx.Commit())
 
 	f.queueRequest(t, &cltypes.ColumnSidecarsByRangeRequest{Count: 2, Columns: f.columns}, communication.DataColumnSidecarsByRangeProtocolV1)
-	return f.handlers.dataColumnSidecarsByRangeHandler(f.stream)
+	return runHandler(t, f.handlers, f.stream, f.handlers.dataColumnSidecarsByRangeHandler)
 }
 
 func (f *columnHandlerFixture) queueRequest(t *testing.T, request ssz.EncodableSSZ, proto string) {
@@ -370,7 +384,7 @@ func TestDataColumnSidecarsByRootStopsWhenProbeSpendsBudget(t *testing.T) {
 	f := newColumnHandlerFixture(t, 0, 5)
 	f.store.onProbe = func(probe int) {
 		if probe == 2 {
-			f.clock.advance(columnByRootResponseBudget)
+			f.clock.advance(responseBudget)
 		}
 	}
 
@@ -408,7 +422,7 @@ func TestStreamHandlerClosesNormallyWithoutLookingUpRootsAfterColumnResponseBudg
 	lookups := &slotLookupDB{RwDB: f.db, failRoot: failingRoot, lookups: map[common.Hash]int{}}
 	f.handlers.indiciesDB = lookups
 	f.handlers.host = h
-	f.stream.beforeFirstRead = func() { f.clock.advance(columnByRootResponseBudget) }
+	f.stream.beforeFirstRead = func() { f.clock.advance(responseBudget) }
 	f.prepareByRoots(t, servedRoot, failingRoot)
 	var handlerErr error
 
@@ -434,11 +448,11 @@ func TestStreamHandlerResetsWhenColumnReaderStallsInsideASidecar(t *testing.T) {
 	f.handlers.host = h
 	f.prepareByRoot(t)
 	start := f.clock.now()
-	slotKey := f.stream.conn.RemotePeer().String()
+	slotKey := peerProtocolKey{peerID: f.stream.conn.RemotePeer().String(), protocol: communication.DataColumnSidecarsByRootProtocolV1}
 	f.store.onWrite = func(write int) {
 		if write == 2 {
-			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey], "the peer's slot is held while the handler runs")
-			f.clock.advance(columnChunkWriteDeadline)
+			require.Equal(t, 1, f.handlers.rateLimiter.concurrency[slotKey].count, "the peer's slot is held while the handler runs")
+			f.clock.advance(chunkWriteDeadline)
 		}
 	}
 	var handlerErr error

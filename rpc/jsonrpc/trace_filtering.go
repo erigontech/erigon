@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"runtime"
 	"slices"
 	"time"
@@ -516,7 +517,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 		ot.traceAddr = []int{}
 		vmConfig.Tracer = ot.Tracer().Hooks
 
-		blockCtx := transactions.NewEVMBlockContext(engine, lastHeader, true /* requireCanonical */, dbtx, api._blockReader, chainConfig)
+		blockCtx := transactions.NewEVMBlockContext(ctx, engine, lastHeader, dbtx, api.viewReader(), chainConfig)
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
@@ -588,7 +589,7 @@ func (api *TraceAPIImpl) filterV3(ctx context.Context, dbtx kv.TemporalTx, fromB
 			}
 
 			lastBlockHash = lastHeader.Hash()
-			blockCtx := transactions.NewEVMBlockContext(engine, lastHeader, true /* requireCanonical */, dbtx, api._blockReader, chainConfig)
+			blockCtx := transactions.NewEVMBlockContext(ctx, engine, lastHeader, dbtx, api.viewReader(), chainConfig)
 			if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 				return err
 			}
@@ -737,7 +738,7 @@ func (api *TraceAPIImpl) callBlock(
 
 	header := block.Header()
 	engine := api.engine()
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, dbtx, api._blockReader, cfg)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, dbtx, api.viewReader(), cfg)
 	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, nil, err
 	}
@@ -756,7 +757,7 @@ func (api *TraceAPIImpl) callBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateCache, err := api.blockStartStateCache(dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
+	stateCache, err := api.blockStartStateCache(api.engine(), dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -827,7 +828,7 @@ func (api *TraceAPIImpl) callBlock(
 	if errors.Is(cmErr, errNoReplayReadTx) {
 		advanceTxNum := !freezeHistoryForOverrides
 		traces, _, cmErr = api.doCallBlock(ctx, dbtx, stateReader, stateCache, cachedWriter, cachedReader, bs, txs, msgs, callParams,
-			header, true /* requireCanonical */, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */)
+			header, advanceTxNum, false /* noBaseFee */, traceConfig, nil /* overrides */, math.MaxUint64/2 /* gasBudget */)
 	}
 
 	if cmErr != nil {
@@ -942,10 +943,10 @@ func (api *TraceAPIImpl) doCallBlockParallel(
 
 	results := make([]*TraceCallResult, len(txns))
 
-	replay, err := replayTxnsParallel(ctx, api.kv, dbtx, header.Number.Uint64(), baseTxNum, len(txns), replayWorkerCount(runtime.GOMAXPROCS(0), len(txns)), len(txns), func(_ context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
+	replay, err := replayTxnsParallel(ctx, api.kv, dbtx, header.Number.Uint64(), baseTxNum, len(txns), replayWorkerCount(runtime.GOMAXPROCS(0), len(txns)), len(txns), func(ctx context.Context, workerTx kv.TemporalTx) (func(int) error, error) {
 		// blockCtx captures workerTx in its GetHash closure, so it cannot
 		// be shared across workers (each needs its own copy).
-		blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, workerTx, api._blockReader, chainConfig)
+		blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, workerTx, api.viewReader(), chainConfig)
 		if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 			return nil, err
 		}
@@ -1026,7 +1027,7 @@ func (api *TraceAPIImpl) callTransaction(
 	}
 
 	engine := api.engine()
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, dbtx, api._blockReader, cfg)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, dbtx, api.viewReader(), cfg)
 	if err := overrideBlockContext(traceConfig, &blockCtx); err != nil {
 		return nil, err
 	}
@@ -1047,7 +1048,7 @@ func (api *TraceAPIImpl) callTransaction(
 	if err != nil {
 		return nil, err
 	}
-	stateCache, err := api.blockStartStateCache(dbtx, header, cfg, rules, stateReader)
+	stateCache, err := api.blockStartStateCache(api.engine(), dbtx, header, cfg, rules, stateReader)
 	if err != nil {
 		return nil, err
 	}
@@ -1059,21 +1060,21 @@ func (api *TraceAPIImpl) callTransaction(
 	}
 
 	return api.doCall(ctx, dbtx, stateReader, stateCache, state.NewCachedWriter(state.NewNoopWriter(), stateCache), txn, callParam,
-		header, true /* requireCanonical */, txIndex, traceConfig)
+		header, txIndex, traceConfig)
 }
 
 // blockStartStateCache runs the block-start system calls of header on reader, before tx 0 as block execution
 // runs them, and returns the cache that holds their writes. The cache lives for one RPC call.
-func (api *BaseAPI) blockStartStateCache(dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
+func (api *BaseAPI) blockStartStateCache(engine protocolrules.EngineReader, dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
 	stateCache := shards.NewStateCache(32, 0 /* no limit */)
-	engine, ok := api.engine().(protocolrules.Engine)
+	fullEngine, ok := engine.(protocolrules.Engine)
 	if !ok {
 		return nil, errors.New("engine is not rules.Engine")
 	}
 	logger := log.New("component", "trace_filtering")
 	startState := state.AcquireExec(state.NewCachedReader(reader, stateCache), nil, header.Number.Uint64(), -1)
 	defer state.ReleasePooled(startState)
-	if err := protocol.InitializeBlockExecution(engine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
+	if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
 		return nil, err
 	}
 	if err := ethapi.FinalizeCallTxTo(startState, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache)); err != nil {

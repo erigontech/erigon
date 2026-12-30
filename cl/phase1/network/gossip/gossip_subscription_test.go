@@ -18,6 +18,7 @@ package gossip
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,6 +283,40 @@ func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_Success() {
 	s.NotNil(result)
 	s.NotNil(result.sub)
 	s.Equal(futureExpiry.Unix(), result.expiry.Unix())
+}
+
+func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_DoesNotBufferValidatedMessages() {
+	topic := "/eth2/abcd1234/beacon_block/ssz_snappy"
+	topicHandle, err := s.ps.Join(topic)
+	s.Require().NoError(err)
+
+	var validated atomic.Int32
+	validator := func(ctx context.Context, pid peer.ID, msg *pubsub.Message) pubsub.ValidationResult {
+		validated.Add(1)
+		return pubsub.ValidationAccept
+	}
+	s.Require().NoError(s.ps.RegisterTopicValidator(topic, validator))
+	s.Require().NoError(s.ts.Add(topic, topicHandle, validator))
+	s.Require().NoError(s.ts.SubscribeWithExpiry(topic, time.Now().Add(time.Hour)))
+
+	observer, err := topicHandle.Subscribe()
+	s.Require().NoError(err)
+	defer observer.Cancel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	s.Require().NoError(topicHandle.Publish(ctx, []byte{0}))
+	_, err = observer.Next(ctx)
+	s.Require().NoError(err)
+	// The event loop delivers a message to all subscriptions before serving this request.
+	s.ps.GetTopics()
+
+	s.Equal(int32(1), validated.Load())
+	emptyCtx, emptyCancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer emptyCancel()
+	msg, err := s.ts.Get(topic).sub.Next(emptyCtx)
+	s.Nil(msg)
+	s.ErrorIs(err, context.DeadlineExceeded)
 }
 
 func (s *TopicSubscriptionsTestSuite) TestSubscribeWithExpiry_TopicNotFound() {

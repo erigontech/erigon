@@ -438,7 +438,25 @@ func TestTransientStorage(t *testing.T) {
 	}
 }
 
-// Crosses transientScanLimit, so lookups switch from the slot scan to the index.
+func TestTransientHashSpreadsOneWordKeys(t *testing.T) {
+	t.Parallel()
+	const n, buckets = 512, 1024
+	for word := range 4 {
+		for _, shift := range []int{0, 32, 55} {
+			seen := map[uint64]struct{}{}
+			for i := range n {
+				var k TransientKey
+				k[word] = uint64(i) << shift
+				seen[transientHash(&k)%buckets] = struct{}{}
+			}
+			if len(seen) < n/2 {
+				t.Fatalf("keys differing in bits %d.. of word %d fill %d of %d buckets", shift, word, len(seen), buckets)
+			}
+		}
+	}
+}
+
+// Crosses transientScanLimit and grows the index several times.
 func TestTransientStorageManySlots(t *testing.T) {
 	t.Parallel()
 	state := New(nil)
@@ -446,10 +464,17 @@ func TestTransientStorageManySlots(t *testing.T) {
 
 	addr := accounts.Address{}
 	key := func(i int) TransientKey { return TransientKey(*uint256.NewInt(uint64(i))) }
-	const n = 2 * transientScanLimit
+	const n = 100 * transientScanLimit
+	var snap int
 	for i := range n {
+		if i == transientScanLimit/2 {
+			snap = state.PushSnapshot()
+		}
 		k := key(i)
 		state.SetTransientState(addr, &k, uint256.NewInt(uint64(i+1)))
+		if index := state.transientStorage[addr].index; index != nil {
+			require.LessOrEqual(t, 2*(i+1), len(index), "the index is at most half full after %d slots", i+1)
+		}
 	}
 	check := func(set int) {
 		t.Helper()
@@ -465,7 +490,15 @@ func TestTransientStorageManySlots(t *testing.T) {
 		}
 	}
 	check(n)
-	state.journal.revert(state, transientScanLimit/2)
+	index := state.transientStorage[addr].index
+	cells := 0
+	for _, v := range index {
+		if v != 0 {
+			cells++
+		}
+	}
+	require.Equal(t, n, cells, "the index has a cell for each slot")
+	state.RevertToSnapshot(snap, nil)
 	check(transientScanLimit / 2)
 }
 
@@ -528,6 +561,31 @@ func TestTransientStorageRevertAcrossClear(t *testing.T) {
 				require.Equal(t, uint256.Int{}, state.GetTransientState(addr, &key), "slot %d", i)
 			}
 		})
+	}
+}
+
+// A revert across Prepare meets entries whose slot index is past the end of the next tx's slots.
+func TestTransientStorageRevertAcrossClearToFewerSlots(t *testing.T) {
+	t.Parallel()
+	addr := accounts.Address{}
+	key := func(i uint64) *TransientKey { k := TransientKey(*uint256.NewInt(i)); return &k }
+	for _, changeOld := range []bool{false, true} {
+		state := New(nil)
+		outer := state.PushSnapshot()
+		for i := range uint64(5) {
+			state.SetTransientState(addr, key(i), uint256.NewInt(1))
+		}
+		state.PushSnapshot()
+		if changeOld {
+			state.SetTransientState(addr, key(4), uint256.NewInt(2))
+		} else {
+			state.SetTransientState(addr, key(5), uint256.NewInt(2))
+		}
+		state.Prepare(&chain.Rules{}, addr, addr, addr, nil, nil)
+		state.SetTransientState(addr, key(9), uint256.NewInt(1))
+		state.RevertToSnapshot(outer, nil)
+		require.Equal(t, uint256.Int{}, state.GetTransientState(addr, key(9)), "changeOld=%v", changeOld)
+		state.Close()
 	}
 }
 
@@ -1471,9 +1529,8 @@ func TestResetReaderReleasesAnOversizedJournal(t *testing.T) {
 	addr := accounts.InternAddress(common.HexToAddress("0xc0de"))
 	ts, vm := newNoMaterializeIBS(NewNoopReader())
 	startNoMaterializeTx(ts, vm, 0)
-	for i := range maxKeptJournalEntries + 1 {
-		k := TransientKey(*uint256.NewInt(uint64(i)))
-		ts.SetTransientState(addr, &k, uint256.NewInt(1))
+	for range maxKeptJournalEntries + 1 {
+		ts.AddRefund(1)
 	}
 	ts.Reset()
 	require.Greater(t, cap(ts.journal.entries), maxKeptJournalEntries, "Reset keeps the journal's peak")
@@ -1839,6 +1896,59 @@ func TestCloseReleasesOriginCells(t *testing.T) {
 	require.Empty(t, ts.origins.slots, "Close kept the origins")
 }
 
+func TestApplyWritesDeletedBalanceWithoutSelfDestruct(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	address := common.Address{1}
+	addr := accounts.InternAddress(address)
+	domains.SetTxNum(1)
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, address[:], accounts.SerialiseV3(acctBal(1)), 1, nil))
+	writes := &WriteSet{}
+	writes.SetEmptyRemoval(addr, Version{TxIndex: 1})
+	writes.DelSelfDestruct(addr)
+	domains.SetTxNum(2)
+	require.NoError(t, ApplyWrites(writes, domains, tx, 1, 2, false))
+	data, _, err := domains.GetLatest(kv.AccountsDomain, tx, address[:])
+	require.NoError(t, err)
+	require.Empty(t, data)
+}
+
+type priorIncarnationReader struct{ fakeBaseReader }
+
+func (*priorIncarnationReader) ReadAccountIncarnation(accounts.Address) (uint64, error) {
+	return 7, nil
+}
+
+func TestVersionedReaderSkipsBALExistenceMarker(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	vm := NewVersionMap(types.BlockAccessList{{
+		Address:      addr.Value(),
+		NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}},
+	}})
+	vm.SeedAddresses()
+	base := &priorIncarnationReader{}
+	ts := NewWithVersionMap(base, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	exists, err := ts.Exist(addr)
+	require.NoError(t, err)
+	require.True(t, exists)
+	reads := ts.Reads()
+	r, ok := reads.GetAddress(addr)
+	require.True(t, ok)
+	require.Equal(t, AccountFromBAL, r.accSource)
+	reader := NewVersionedStateReader(2, reads, vm, base)
+	incarnation, err := reader.ReadAccountIncarnation(addr)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), incarnation)
+	debug, err := reader.ReadAccountDataForDebug(addr)
+	require.NoError(t, err)
+	require.Nil(t, debug)
+	account, err := reader.ReadAccountData(addr)
+	require.NoError(t, err)
+	require.NotNil(t, account)
+	require.Equal(t, uint64(1), account.Nonce)
+}
+
 // A versioned state hands a finished tx to a StateWriter: the touched empty account is removed.
 func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 	t.Parallel()
@@ -1867,6 +1977,9 @@ func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 	writes, err := versioned.FinalizedWrites(rules)
 	require.NoError(t, err)
 	versioned.FlushWritesToVersionMap(writes)
+	after := NewVersionedAccountView(empty, 1, versioned.blockState.VersionMap, reader)
+	require.Nil(t, after.Account())
+	require.NoError(t, after.Err())
 	got := newFinalStateWriter()
 	require.NoError(t, versioned.WriteFlushedTo(writes, got))
 

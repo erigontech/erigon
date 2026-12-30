@@ -147,8 +147,6 @@ func opExp(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		} else {
 			exponent.SetAllOne()
 		}
-	case base[0]&1 != 0 && !exponent.IsUint64():
-		expOdd(exponent, base, exponent)
 	case base.IsUint64() && exponent.LtUint64(64) && uint64(base.BitLen())*exponent.Uint64() <= 64:
 		result, factor, power := uint64(1), base.Uint64(), exponent.Uint64()
 		for power != 0 {
@@ -187,32 +185,6 @@ func expEven(z, b, e *uint256.Int) bool {
 		return false
 	}
 	return true
-}
-
-// expOdd sets z = b**e mod 2**256 for odd b. Then p = b**(2**62) = 1 + u with u = 0 mod 2**64,
-// so p**h = 1 + h*u + C(h,2)*u**2 + C(h,3)*u**3 replaces the remaining squarings.
-func expOdd(z, b, e *uint256.Int) {
-	res, p := uint256.Int{1}, *b
-	for i := range 62 {
-		if e[0]>>i&1 != 0 {
-			res.Mul(&res, &p)
-		}
-		p.Mul(&p, &p)
-	}
-	var h, u, h1, h2, c2, poly uint256.Int
-	h.Rsh(e, 62)
-	u.SubUint64(&p, 1)
-	h1.SubUint64(&h, 1)
-	h2.SubUint64(&h, 2)
-	c2.Mul(&h, &h1)
-	poly.Mul(&c2, &h2)
-	c3 := poly.Rsh(&poly, 1)[0] * 0xaaaaaaaaaaaaaaab // C(h,3) mod 2**64; 0xaa..ab = 3**-1 mod 2**64
-	c2.Rsh(&c2, 1)
-	poly = uint256.Int{c3}
-	poly.Mul(&poly, &u).Add(&poly, &c2)
-	poly.Mul(&poly, &u).Add(&poly, &h)
-	poly.Mul(&poly, &u).AddUint64(&poly, 1)
-	z.Mul(&res, &poly)
 }
 
 func opSignExtend(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
@@ -516,7 +488,7 @@ func opBalance(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) 
 	evm.TransactionState().MarkAddressAccess(address, false)
 	balance, err := evm.TransactionState().GetBalance(address)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.Set(&balance)
 	return pc, nil, nil
@@ -671,7 +643,7 @@ func opExtCodeSize(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 	evm.TransactionState().MarkAddressAccess(addr, false)
 	codeSize, err := evm.TransactionState().GetCodeSize(addr)
 	if err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	slot.SetUint64(uint64(codeSize))
 	return pc, nil, nil
@@ -706,7 +678,7 @@ func opExtCodeCopy(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		codeOffset64 = math.MaxUint64
 	}
 	if err := evm.TransactionState().ReadCodeSegmentTo(addr, codeOffset64, scope.Memory.GetPtr(memOffset.Uint64(), len64)); err != nil {
-		return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+		return pc, nil, stateFailed(err)
 	}
 	return pc, nil, nil
 }
@@ -767,7 +739,7 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 		var codeHash accounts.CodeHash
 		codeHash, err = evm.TransactionState().GetCodeHash(address)
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		codeHashValue := codeHash.Value()
 		slot.SetBytes(codeHashValue[:])
@@ -1159,7 +1131,7 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	default:
 		nonce, err := evm.intraBlockState.GetNonce(scope.Contract.Address())
 		if err != nil {
-			return pc, nil, fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
+			return pc, nil, stateFailed(err)
 		}
 		address = accounts.InternAddress(types.CreateAddress(scope.Contract.Address().Value(), nonce))
 	}
@@ -1199,7 +1171,12 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 	var res []byte
 	var addr accounts.Address
 	if suberr == nil {
+		evm.loopCall = true
 		res, addr, returnGas, childGasUsed, suberr = evm.createPrepared(scope.Contract.Address(), codeAndHash, gas, value, address, typ, preparation)
+		if suberr == errEnterFrame { //nolint:errorlint // sentinel from createPrepared
+			evm.callStack.frames[len(evm.callStack.frames)-1].chargeNewAccount = preparation.chargeNewAccount
+			return pc, nil, errEnterFrame
+		}
 	} else if forwarded {
 		traced := evm.callTracingEnabled()
 		evm.enterFrame(traced, evm.depth, typ, scope.Contract.Address(), address, false, codeAndHash.code, gas, value, nil)
@@ -1207,13 +1184,19 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 			evm.captureEnd(evm.depth, typ, scope.Contract.Address(), address, returnGas, childGasUsed, nil, suberr)
 		}
 	}
-	scope.Contract.selfBalanceCached = false
+	scope.createReturned(evm, res, addr, returnGas, childGasUsed, suberr, forwarded, preparation.chargeNewAccount)
+	return pc, evm.returnData, nil
+}
+
+// createReturned ends a CREATE or CREATE2 opcode after its constructor's frame ended, or when no frame was pushed.
+func (ctx *CallContext) createReturned(evm *EVM, res []byte, addr accounts.Address, returnGas mdgas.MdGas, childGasUsed mdgas.MdGasUsage, suberr error, forwarded, chargeNewAccount bool) {
+	ctx.Contract.selfBalanceCached = false
 	if forwarded {
-		scope.restoreChildGas(returnGas, evm.config.Tracer)
-		if suberr != nil && preparation.chargeNewAccount {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+		ctx.restoreChildGas(returnGas, evm.config.Tracer)
+		if suberr != nil && chargeNewAccount {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		} else if suberr == nil {
-			scope.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
+			ctx.mergeChildStateGas(childGasUsed.StateSpill, evm.config.Tracer)
 		}
 	}
 	// Push item on the stack based on the returned error. If the ruleset is
@@ -1230,13 +1213,12 @@ func execCreate(pc uint64, evm *EVM, scope *CallContext, value uint256.Int, inpu
 		addrVal := addr.Value()
 		result.SetBytes(addrVal[:])
 	}
-	scope.Stack.push(result)
+	ctx.Stack.push(result)
 	if suberr == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
 		evm.returnData = res // set REVERT data to return data buffer
-		return pc, res, nil
+		return
 	}
 	evm.returnData = nil // clear dirty return data buffer
-	return pc, nil, nil
 }
 
 func stCreate2(_ uint64, scope *CallContext) string {
@@ -1278,28 +1260,46 @@ func opCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	}
 
 	scope.forwardStateGas(evm.config.Tracer)
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.call(scope.Contract.Address(), toAddr, args, gas, *value, false /* bailout */, &scope.callee)
-	res := stack.pushRef()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
+	}
+	scope.callReturned(evm, CALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
+	return pc, ret, nil
+}
+
+// setReturnArea records where the top frame, the callee, leaves its return data in its caller's memory.
+func (evm *EVM) setReturnArea(retOffset, retSize uint64) {
+	f := &evm.callStack.frames[len(evm.callStack.frames)-1]
+	f.retOffset, f.retSize = retOffset, retSize
+}
+
+// callReturned ends a CALL, CALLCODE, DELEGATECALL or STATICCALL opcode after the callee ended.
+func (ctx *CallContext) callReturned(evm *EVM, typ OpCode, retOffset, retSize uint64, ret []byte, returnGas mdgas.MdGas, stateSpill uint64, err error) {
+	res := ctx.Stack.pushRef()
 	if err != nil {
 		res.Clear()
 	} else {
 		res.SetOne()
 	}
 	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
+		ctx.Memory.Set(retOffset, retSize, ret)
 	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
+	ctx.restoreChildGas(returnGas, evm.config.Tracer)
 	if evm.chainRules.IsAmsterdam {
 		if err == nil {
-			scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-		} else if scope.newAccountCharged {
-			scope.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
+			ctx.mergeChildStateGas(stateSpill, evm.config.Tracer)
+		} else if typ == CALL && ctx.newAccountCharged {
+			ctx.refillStateGas(params.StateGasNewAccount, evm.config.Tracer, tracing.GasChangeRefundAccountCreation)
 		}
 	}
-	scope.Contract.selfBalanceCached = false
+	// APPROVE can debit the payer even inside a static call.
+	if typ != STATICCALL || evm.FrameContext != nil {
+		ctx.Contract.selfBalanceCached = false
+	}
 	evm.returnData = ret
-	return pc, ret, nil
 }
 
 func stCall(_ uint64, scope *CallContext) string {
@@ -1331,23 +1331,13 @@ func opCallCode(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error)
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.CallCode(scope.Contract.Address(), toAddr, args, gas, *value)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, CALLCODE, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 
@@ -1366,23 +1356,13 @@ func opDelegateCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, er
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.DelegateCall(scope.Contract.addr, scope.Contract.caller, toAddr, args, scope.Contract.value, gas)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	scope.Contract.selfBalanceCached = false
-	evm.returnData = ret
+	scope.callReturned(evm, DELEGATECALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 
@@ -1411,26 +1391,13 @@ func opStaticCall(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, erro
 
 	scope.forwardStateGas(evm.config.Tracer)
 
+	evm.loopCall = true
 	ret, returnGas, childGasUsage, err := evm.StaticCall(scope.Contract.Address(), toAddr, args, gas)
-	res := stack.pushRef()
-	if err != nil {
-		res.Clear()
-	} else {
-		res.SetOne()
+	if err == errEnterFrame { //nolint:errorlint // sentinel from the call functions
+		evm.setReturnArea(retOffset, retSize)
+		return pc, nil, errEnterFrame
 	}
-	if err == nil || err == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
-		scope.Memory.Set(retOffset, retSize, ret)
-	}
-
-	scope.restoreChildGas(returnGas, evm.config.Tracer)
-	if evm.chainRules.IsAmsterdam && err == nil {
-		scope.mergeChildStateGas(childGasUsage.StateSpill, evm.config.Tracer)
-	}
-	if evm.FrameContext != nil {
-		// APPROVE can debit the payer even inside a static call.
-		scope.Contract.selfBalanceCached = false
-	}
-	evm.returnData = ret
+	scope.callReturned(evm, STATICCALL, retOffset, retSize, ret, returnGas, childGasUsage.StateSpill, err)
 	return pc, ret, nil
 }
 

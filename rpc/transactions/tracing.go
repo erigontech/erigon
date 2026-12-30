@@ -62,7 +62,7 @@ type BlockGetter interface {
 
 // ComputeBlockContext returns the execution environment of a certain block.
 func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header *types.Header, cfg *chain.Config,
-	headerReader dbservices.HeaderReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
+	canonicalReader dbservices.CanonicalReader, stateCache kvcache.Cache, txNumsReader rawdbv3.TxNumsReader, dbtx kv.TemporalTx,
 	txIndex int,
 ) (*state.TransactionState, evmtypes.BlockContext, state.StateReader, *chain.Rules, *types.Signer, error) {
 	var reader state.StateReader
@@ -85,8 +85,17 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 
 	statedb := state.New(reader)
 
+	blockContext := protocol.NewEVMBlockContext(header, ReplayBlockHashProvider(ctx, dbtx, canonicalReader, header), engine, accounts.NilAddress, cfg)
+	rules := blockContext.Rules(cfg)
+
+	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
+
+	return statedb, blockContext, reader, rules, signer, nil
+}
+
+func ReplayBlockHashProvider(ctx context.Context, tx kv.Getter, reader dbservices.CanonicalReader, header *types.Header) BlockHashProvider {
 	hashes := make(map[uint64]common.Hash)
-	getHash := func(n uint64) (common.Hash, error) {
+	return func(n uint64) (common.Hash, error) {
 		blockNumber := header.Number.Uint64()
 		if n >= blockNumber {
 			return common.Hash{}, nil
@@ -97,24 +106,16 @@ func ComputeBlockContext(ctx context.Context, engine rules.EngineReader, header 
 		if hash, ok := hashes[n]; ok {
 			return hash, nil
 		}
-		child, err := headerReader.HeaderByNumber(ctx, dbtx, n+1)
+		hash, ok, err := reader.CanonicalHash(ctx, tx, n)
 		if err != nil {
 			return common.Hash{}, err
 		}
-		if child == nil {
-			return common.Hash{}, fmt.Errorf("header %d not found", n+1)
+		if !ok {
+			return common.Hash{}, fmt.Errorf("canonical hash of block %d not found", n)
 		}
-		hashes[n] = child.ParentHash
-		return child.ParentHash, nil
+		hashes[n] = hash
+		return hash, nil
 	}
-
-	blockContext := protocol.NewEVMBlockContext(header, getHash, engine, accounts.NilAddress, cfg)
-	rules := blockContext.Rules(cfg)
-
-	// Recompute transactions up to the target index.
-	signer := types.MakeSigner(cfg, header.Number.Uint64(), header.Time)
-
-	return statedb, blockContext, reader, rules, signer, nil
 }
 
 // ComputeTxContext returns the execution environment of a certain transaction.
@@ -129,8 +130,8 @@ func ComputeTxContext(statedb *state.TransactionState, rules *chain.Rules, signe
 	return msg, txContext, nil
 }
 
-// TraceTx writes the transaction trace to stream and returns its gas usage. gp is the gas pool the
-// transaction shares with its block; with nil it gets a pool of its own gas.
+// TraceTx writes the transaction trace to stream and returns its execution result. gp is the gas pool
+// the transaction shares with its block; with nil it gets a pool of its own gas.
 func TraceTx(
 	ctx context.Context,
 	engine rules.EngineReader,
@@ -148,10 +149,10 @@ func TraceTx(
 	callTimeout time.Duration,
 	precompiles vm.PrecompiledContracts,
 	gp *protocol.GasPool,
-) (txnGasUsage mdgas.TxnGasUsage, err error) {
+) (execResult *evmtypes.ExecutionResult, err error) {
 	tracer, streaming, traceCtx, cancel, err := AssembleTracer(ctx, config, txCtx.TxHash, blockNumber, blockHash, txnIndex, stream, callTimeout)
 	if err != nil {
-		return mdgas.TxnGasUsage{}, err
+		return nil, err
 	}
 	defer cancel()
 	execCb := func(evm *vm.EVM, refunds bool) (*evmtypes.ExecutionResult, error) {
@@ -171,11 +172,11 @@ func TraceTx(
 		if tracer != nil && tracer.HasTxEndHook() {
 			tracer.EmitTxEnd(result.ReceiptForTracing(), result.TxnGasUsage, nil)
 		}
-		txnGasUsage = result.TxnGasUsage
+		execResult = result
 		return result, err
 	}
 	err = ExecuteTraceTx(traceCtx, blockCtx, txCtx, ts, config, chainConfig, stream, tracer, streaming, precompiles, execCb)
-	return txnGasUsage, err
+	return execResult, err
 }
 
 // traceTimeout lets a client lower the server timeout, never raise it.
