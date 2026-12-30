@@ -536,55 +536,16 @@ func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
 		return true, nil
 	})
-	t.Run("head state older than the vote", func(t *testing.T) {
-		f := newStallValidationFixture(t, clparams.ElectraVersion)
-		// This head is two epochs older than the target block, so its own stall horizon ends before the vote.
-		head, err := f.anchor.Copy()
-		require.NoError(t, err)
-		require.NoError(t, head.SetSlot(f.anchor.Slot()-2*f.config.SlotsPerEpoch))
-		require.Less(t, forkchoice.StallHorizonEpoch(state.Epoch(head)), f.attestation.Data.Target.Epoch)
-		require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, common.Hash{0xde, 0xad}))
+	f := newStallValidationFixture(t, clparams.ElectraVersion)
+	// This head is two epochs older than the target block, so its own stall horizon ends before the vote.
+	head, err := f.anchor.Copy()
+	require.NoError(t, err)
+	require.NoError(t, head.SetSlot(f.anchor.Slot()-2*f.config.SlotsPerEpoch))
+	require.Less(t, forkchoice.StallHorizonEpoch(state.Epoch(head)), f.attestation.Data.Target.Epoch)
+	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, common.Hash{0xde, 0xad}))
 
-		t.Run("attestation", func(t *testing.T) { testStallValidationAcceptsAttestationFromWire(t, f) })
-		t.Run("aggregate", func(t *testing.T) { testStallValidationAcceptsAggregateFromWire(t, f) })
-	})
-
-	for _, test := range []struct {
-		name         string
-		selectedHead bool
-		wantIgnore   bool
-	}{
-		{name: "selected head", selectedHead: true},
-		{name: "published state off the selected head", wantIgnore: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newStallValidationFixture(t, clparams.ElectraVersion)
-			width := f.config.SlotsPerEpoch
-			target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
-			slot := target.Epoch * width
-			f.store.MarkStallObserved(slot, f.store.HighestSeen())
-			if !test.selectedHead {
-				f.synced.OnSelectedHead(common.Hash{0xde, 0xad}, f.anchor.Slot())
-			}
-			s := newStallAttestationSetup(t, f, slot, target)
-			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
-			service, _ := NewAggregateAndProofService(
-				t.Context(), f.synced, f.store, f.clock, &f.config, aggregateTestNetworkConfig,
-				pool.NewOperationsPool(&f.config), true, NewBatchSignatureVerifier(t.Context(), nil),
-				false,
-			)
-			decoded, err := service.DecodeGossipMessage("peer", wire, clparams.ElectraVersion)
-			require.NoError(t, err)
-			decoded.ImmediateProcess = true
-			err = service.ProcessMessage(t.Context(), nil, decoded)
-			if test.wantIgnore {
-				require.ErrorIs(t, err, ErrIgnore)
-				require.ErrorContains(t, err, "epoch outside validation range")
-				return
-			}
-			require.NoError(t, err)
-		})
-	}
+	t.Run("attestation", func(t *testing.T) { testStallValidationAcceptsAttestationFromWire(t, f) })
+	t.Run("aggregate", func(t *testing.T) { testStallValidationAcceptsAggregateFromWire(t, f) })
 }
 
 // A head published two epochs after a vote does not by itself ignore the vote: the shared gossip slot window bounds

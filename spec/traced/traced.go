@@ -2602,11 +2602,11 @@ var StateCursorItemSetDBRow = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash f899ca46f196c533; a test runs it.
+// Code hash ce154f99f5f33f3b; a test runs it.
 var StateDomainRoTxDebugIteratePrefixLatest = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "DomainRoTx.debugIteratePrefixLatest",
-	Hash:     "f899ca46f196c533",
+	Hash:     "ce154f99f5f33f3b",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
