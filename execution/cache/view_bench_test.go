@@ -70,13 +70,13 @@ func BenchmarkStateCacheReadView(b *testing.B) {
 		}
 	})
 
-	benchHits := func(name string, get func([]byte) ([]byte, uint64, bool)) {
+	benchHits := func(name string, get func(kv.Domain, []byte) ([]byte, uint64, bool)) {
 		b.Run(name, func(b *testing.B) {
 			b.ReportAllocs()
 			b.RunParallel(func(pb *testing.PB) {
 				for i := 0; pb.Next(); i++ {
 					u := &updates[i%len(updates)]
-					v, txNum, ok := get(u.Key)
+					v, txNum, ok := get(u.Domain, u.Key)
 					if !ok || txNum != u.TxNum || !bytes.Equal(v, u.Value) {
 						b.Errorf("key %x: got %x at %d, hit=%t, want %x at %d", u.Key, v, txNum, ok, u.Value, u.TxNum)
 						return
@@ -85,12 +85,8 @@ func BenchmarkStateCacheReadView(b *testing.B) {
 			})
 		})
 	}
-	benchHits("Current/GetWithTxNum", func(key []byte) ([]byte, uint64, bool) {
-		return view.GetWithTxNum(kv.StorageDomain, key)
-	})
-	benchHits("Current/GetVisible", func(key []byte) ([]byte, uint64, bool) {
-		return view.GetVisible(kv.StorageDomain, key)
-	})
+	benchHits("Current/GetWithTxNum", view.GetWithTxNum)
+	benchHits("Current/GetVisible", view.GetVisible)
 
 	memo := populate(b)
 	next := make([]StateUpdate, len(updates))
@@ -109,15 +105,15 @@ func BenchmarkStateCacheReadView(b *testing.B) {
 		}
 	}
 
-	memoHit := func(key []byte) ([]byte, uint64, bool) {
+	memoHit := func(_ kv.Domain, key []byte) ([]byte, uint64, bool) {
 		entry, ok := memo[string(key)]
 		return entry.value, entry.txNum, ok
 	}
 	benchHits("Pinned/Memo", memoHit)
-	benchHits("Pinned/GetVisibleThenMemo", func(key []byte) ([]byte, uint64, bool) {
-		if v, txNum, ok := view.GetVisible(kv.StorageDomain, key); ok {
+	benchHits("Pinned/GetVisibleThenMemo", func(domain kv.Domain, key []byte) ([]byte, uint64, bool) {
+		if v, txNum, ok := view.GetVisible(domain, key); ok {
 			return v, txNum, true
 		}
-		return memoHit(key)
+		return memoHit(domain, key)
 	})
 }
