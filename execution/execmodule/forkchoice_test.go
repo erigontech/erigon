@@ -358,6 +358,38 @@ func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
 	assertPersistedForkchoice(t, m.DB, head, safe, finalized)
 }
 
+func TestForkchoiceKeepsInsertedBodyVisibleUntilCommit(t *testing.T) {
+	var checkBody func()
+	m := execmoduletester.New(t, execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+		if point == execmodule.StateTransitionOverlayPublished && checkBody != nil {
+			checkBody()
+		}
+	}))
+	m.ExecModule.Drain()
+	chain, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	hash := chain.TopBlock.Hash()
+	before, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, before)
+	var checked bool
+	checkBody = func() {
+		body, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+		if err != nil || body == nil {
+			t.Errorf("inserted body missing at publication: body=%v err=%v", body, err)
+		}
+		checked = true
+	}
+	result, err := m.UpdateForkChoice(t.Context(), chain.TopBlock.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	m.ExecModule.Drain()
+	require.True(t, checked)
+}
+
 func TestCatchupCommitObservations(t *testing.T) {
 	var mu sync.Mutex
 	var observed []execmodule.StateTransitionPoint
