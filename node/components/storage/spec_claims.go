@@ -162,6 +162,7 @@ var _ = traced.Ownership_cutInto
 var _ = traced.Ownership_deferring_a_cut_coordinate_to_the_publisher_strands_it
 var _ = traced.Ownership_ownerAfterCut
 var _ = traced.Ownership_publication_still_owns_what_the_cut_did_not_reach
+var _ = traced.Quorum_bytes_the_ledger_bound_elsewhere_hold_no_quorum
 var _ = traced.Reclamation_Reclaim
 var _ = traced.Reclamation_a_sound_policy_leaves_the_read_listing_alone
 var _ = traced.Reclamation_release_before_withdraw_breaks_honesty
@@ -195,6 +196,9 @@ var _ = (*Provider).stopProducing
 
 // Lookup.Teardown, Lookup.teardownAt, Lookup.the_offer_is_withdrawn_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_files_go, Lookup.the_refusal_is_recorded_before_the_offer_comes_off, Lookup.writing_stops_before_the_files_go
 var _ = (*Provider).withdrawNamespaces
+
+// Quorum.bytes_the_ledger_bound_elsewhere_hold_no_quorum
+var _ = (*SwarmHashValidator).ValidateStep
 
 // Availability.settle, Availability.waiting_does_not_resolve_a_hole, Availability.waiting_resolves_an_arriving_member
 var _ = asPause

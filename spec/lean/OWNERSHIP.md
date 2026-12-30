@@ -115,6 +115,15 @@ separate question, and the cut answers it. A range the cut reached is the
 builder's, published or not. A range the cut did not reach is the publisher's as
 before — the cut takes back what it reached and nothing else.
 
+The rebuild ends at a name the swarm also publishes, and reproducing a name is
+not reproducing its bytes. Completeness does not settle it: being whole is a
+fact about the disk, and which bytes the name stands for is the ledger's, so
+where the ledger has bound the coordinate to another hash this node's own
+binding cannot be canonical. The file is held and read, not offered — the
+disposition the model already allows. A clean rebuild reproduces the agreed
+bytes, so a disagreement is a defect in producing them and is reported by name
+rather than absorbed.
+
 A removal therefore owes the rebuild it promised wherever the cut reached the
 range, and retraction is not available to it as a shortcut. What the rebuild
 cannot deliver is a gap, which is a thing a reader can be told about; what a

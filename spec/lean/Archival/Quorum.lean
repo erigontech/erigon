@@ -84,6 +84,21 @@ theorem at_most_one_quorum_per_coord
     unfold strictMajority at hmaj
     omega
 
+/-- **Bytes the ledger bound elsewhere hold no quorum, whoever produced them.**
+    A node that reproduced a name need not have reproduced its bytes, and
+    `at_most_one_quorum_per_coord` leaves no room for both: where the ledger has
+    bound the coordinate to another hash, this node's own binding cannot be
+    canonical, so advertising it would offer one node's generation under an
+    agreed name. Being complete is no answer — that is a fact about the disk,
+    and which bytes the name stands for is the ledger's. The node goes on
+    holding and reading what it produced, which `producing_need_not_advertise`
+    already allows; what it may not do is offer it. -/
+theorem bytes_the_ledger_bound_elsewhere_hold_no_quorum
+    (l : Ledger) (hmaj : strictMajority l) (agreed mine : Binding)
+    (hcoord : mine.coord = agreed.coord) (hdiff : mine ≠ agreed)
+    (hq : hasQuorum l agreed) : ¬ hasQuorum l mine := fun hmine =>
+  hdiff (at_most_one_quorum_per_coord l hmaj mine agreed hcoord hmine hq)
+
 /-- **A split vote promotes nothing.** If neither of two bindings clears the
     floor, neither is canonical, and the coordinate is simply not used. -/
 theorem split_vote_promotes_nothing

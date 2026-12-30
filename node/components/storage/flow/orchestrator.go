@@ -407,6 +407,28 @@ func (o *Orchestrator) IsPublished(name string) bool {
 	return false
 }
 
+// AgreedHash answers the hash the ledger has bound to a name, and whether it
+// has bound one at all. Only the catalogue is asked: what a peer offers is a
+// fact about that peer's disk, and which bytes a name stands for is the
+// quorum's, so an offer must not be able to settle it.
+func (o *Orchestrator) AgreedHash(name string) (string, bool) {
+	if o == nil {
+		return "", false
+	}
+	o.peerMu.RLock()
+	catalogue := o.catalogue
+	o.peerMu.RUnlock()
+	if catalogue == nil {
+		return "", false
+	}
+	for _, item := range catalogue() {
+		if item.Name == name {
+			return item.Hash, item.Hash != ""
+		}
+	}
+	return "", false
+}
+
 // scheduleOfferedRecomputeLocked (re)arms the debounce timer. On fire it
 // runs recomputeOffered. Timer is reset on each subsequent call so a
 // burst of peer manifests batches into one recompute. Must be called

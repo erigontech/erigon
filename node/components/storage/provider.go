@@ -930,7 +930,18 @@ func (p *Provider) Initialize(deps Deps) error {
 		// same instance is reused for the meta path below so its
 		// piece-hash memo is shared.
 		infoHashValidator := &InfoHashValidator{SnapDir: snapDir}
-		batchChain = append(batchChain, infoHashValidator)
+		// A file agreeing with its own .torrent says only that the node
+		// holds what it minted. Whether those are the bytes the name
+		// stands for is the ledger's answer, asked by SwarmHashValidator so
+		// a rebuild that reproduced the name but not the generation is held
+		// local and unadvertised rather than offered. It reads
+		// p.Orchestrator at call time, which Initialize assigns after this
+		// point.
+		batchChain = append(batchChain, infoHashValidator, &SwarmHashValidator{
+			SnapDir: snapDir,
+			Agreed:  func(name string) (string, bool) { return p.Orchestrator.AgreedHash(name) },
+			Logger:  logger,
+		})
 		// Stage-2 commitment-domain validator: opens commitment.kv on
 		// commitment-step batches, asserts state is at end of block,
 		// registers (step, block) binding. No-op for non-commitment

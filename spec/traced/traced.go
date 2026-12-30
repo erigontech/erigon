@@ -6928,6 +6928,26 @@ var SnapshotInventoryRewriteMember = Translation{
 	},
 }
 
+// StorageSwarmHashValidatorValidateStep is the recorded translation of one
+// rule into node/components/storage/swarm_hash_validator.go,
+// SwarmHashValidator.ValidateStep.
+//
+// Rules carried:
+//   - Quorum.bytes_the_ledger_bound_elsewhere_hold_no_quorum, in spec/lean/Archival/Quorum.lean
+//
+// The code is [github.com/erigontech/erigon/node/components/storage.SwarmHashValidator.ValidateStep].
+//
+// Code hash 0c9526a99095f988; a test runs it.
+var StorageSwarmHashValidatorValidateStep = Translation{
+	File:     "node/components/storage/swarm_hash_validator.go",
+	Decl:     "SwarmHashValidator.ValidateStep",
+	Hash:     "0c9526a99095f988",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Quorum_bytes_the_ledger_bound_elsewhere_hold_no_quorum,
+	},
+}
+
 // ValidationStepChainAttests is the recorded translation of 9 rules into
 // node/components/storage/validation/step.go, StepChain.Attests.
 //

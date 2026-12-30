@@ -573,6 +573,7 @@ const (
 	Quorum_an_entry_recording_no_root_is_never_refused                                       Rule = "Quorum.an_entry_recording_no_root_is_never_refused"
 	Quorum_at_most_one_quorum_per_coord                                                      Rule = "Quorum.at_most_one_quorum_per_coord"
 	Quorum_below_minimum_promotes_nothing                                                    Rule = "Quorum.below_minimum_promotes_nothing"
+	Quorum_bytes_the_ledger_bound_elsewhere_hold_no_quorum                                   Rule = "Quorum.bytes_the_ledger_bound_elsewhere_hold_no_quorum"
 	Quorum_claimOf                                                                           Rule = "Quorum.claimOf"
 	Quorum_contradicts                                                                       Rule = "Quorum.contradicts"
 	Quorum_contradictsAnyRoot                                                                Rule = "Quorum.contradictsAnyRoot"
