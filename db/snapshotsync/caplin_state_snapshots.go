@@ -24,12 +24,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"math"
 	"math/bits"
 	"path"
 	"path/filepath"
-	"reflect"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -244,7 +242,6 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 	for table, getter := range types.KeyValueGetters {
 		types.KeyValueGetters[table] = checkedStateGetter(cfg, table, getter)
 	}
-	types.dbGetters = maps.Clone(types.KeyValueGetters)
 	return types
 }
 
@@ -266,7 +263,6 @@ type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
 
 type SnapshotTypes struct {
 	db              kv.RoDB
-	dbGetters       map[string]KeyValueGetter
 	KeyValueGetters map[string]KeyValueGetter
 	Compression     map[string]bool
 	GloasForkSlot   uint64
@@ -691,7 +687,7 @@ func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, fro
 			return err
 		}
 		defer c.Close()
-		last := base_encoding.Encode64ToBytes4(min(b.to-1, math.MaxUint32))
+		last := base_encoding.Encode64ToBytes4(b.to - 1)
 		for k, v, err := c.Seek(base_encoding.Encode64ToBytes4(from)); ; k, v, err = c.Next() {
 			if err != nil {
 				return err
@@ -719,15 +715,13 @@ func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, fro
 
 func (types SnapshotTypes) dumpGetter(ctx context.Context, table string, from, to uint64) KeyValueGetter {
 	getter := types.KeyValueGetters[table]
-	if getter == nil || types.db == nil || reflect.ValueOf(getter) != reflect.ValueOf(types.dbGetters[table]) {
+	if getter == nil || types.db == nil {
 		return getter
 	}
+	to = min(to, math.MaxUint32+1)
 	batch := stateDumpBatch{from: from}
 	return checkedStateGetter(types.Config, table, func(slot uint64) ([]byte, []byte, error) {
-		if err := ctx.Err(); err != nil {
-			return nil, nil, err
-		}
-		if slot < batch.from || slot >= to || slot > math.MaxUint32 {
+		if slot < batch.from || slot >= to {
 			return stateTableRow(ctx, types.db, table, slot)
 		}
 		if slot >= batch.to {
@@ -856,6 +850,9 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 				continue
 			}
 			if errors.Is(err, errIncompleteStateRange) {
+				if cancelErr := ctx.Err(); cancelErr != nil {
+					return cancelErr
+				}
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}

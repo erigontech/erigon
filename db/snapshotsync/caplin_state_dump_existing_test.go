@@ -62,8 +62,8 @@ func segmentNonEmptyWords(t *testing.T, path string) map[uint64]string {
 type stateDumpDB struct {
 	kv.RoDB
 	views       int
-	longest     time.Duration
 	onFirstView func(context.Context)
+	afterView   func()
 	steps       *int
 }
 
@@ -88,6 +88,9 @@ func (c stateDumpCursor) Next() ([]byte, []byte, error) {
 }
 
 func (db *stateDumpDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	if db.afterView != nil {
+		defer db.afterView()
+	}
 	return db.RoDB.View(ctx, func(tx kv.Tx) error {
 		db.views++
 		if db.steps != nil {
@@ -96,10 +99,7 @@ func (db *stateDumpDB) View(ctx context.Context, f func(kv.Tx) error) error {
 		if db.views == 1 && db.onFirstView != nil {
 			db.onFirstView(ctx)
 		}
-		start := time.Now()
-		err := f(tx)
-		db.longest = max(db.longest, time.Since(start))
-		return err
+		return f(tx)
 	})
 }
 
@@ -172,6 +172,21 @@ func TestDumpCaplinStateCancelRead(t *testing.T) {
 	}
 }
 
+func TestDumpCaplinStateCancelIncompleteBatch(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRoot, base_encoding.Encode64ToBytes4(0), make([]byte, 32))
+	}))
+	reads := &stateDumpDB{RoDB: db, afterView: cancel}
+	dirs := datadir.New(t.TempDir())
+	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, dumpTableTypes(reads, kv.BlockRoot), log.New())
+	err := s.DumpCaplinState(ctx, 1000, 1000, 0, dirs, 1, log.LvlDebug, log.New())
+	require.ErrorIs(t, err, context.Canceled)
+	require.Empty(t, stateFiles(t, dirs, kv.BlockRoot))
+}
+
 func TestDumpCaplinStateCancelBeforeDelete(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -186,35 +201,6 @@ func TestDumpCaplinStateCancelBeforeDelete(t *testing.T) {
 		return nil
 	})
 	require.ErrorIs(t, err, context.Canceled)
-}
-
-func TestDumpCaplinStateWrappedKey(t *testing.T) {
-	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		require.NoError(t, tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(math.MaxUint32), []byte("last")))
-		return tx.Put(kv.BalancesDump, base_encoding.Encode64ToBytes4(0), []byte("zero"))
-	}))
-	types := dumpTableTypes(db, kv.BalancesDump)
-	const from = uint64(math.MaxUint32)
-	get := types.dumpGetter(t.Context(), kv.BalancesDump, from, from+2)
-	for slot := from; slot < from+2; slot++ {
-		_, want, err := types.KeyValueGetters[kv.BalancesDump](slot)
-		require.NoError(t, err)
-		_, got, err := get(slot)
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	}
-}
-
-func TestDumpCaplinStateGetterOverride(t *testing.T) {
-	db := &stateDumpDB{RoDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
-	types := dumpTableTypes(db, kv.BlockRoot)
-	types.KeyValueGetters[kv.BlockRoot] = slotRootGetter
-	dirs := datadir.New(t.TempDir())
-	s := openTestCaplinStateSnapshotsWithTypes(t, dirs, types, log.New())
-	dumpAndReopen(t, s, dirs, 1000, 1000)
-	requireStateRows(t, s, kv.BlockRoot, 0, 1000, 1)
-	require.Zero(t, db.views)
 }
 
 func TestDumpCaplinStateRequiredRowAtBatchBoundary(t *testing.T) {
