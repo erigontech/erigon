@@ -1078,7 +1078,7 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 }
 
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
-// and returns the signed copy it applied or found persisted, with its origin.
+// and returns that copy, with its origin, once it or another copy of the same message is stored.
 func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
 	if !f.enterPendingEnvelopeApply(ctx, blockRoot) {
 		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
@@ -1170,7 +1170,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 	if !local {
 		// An identical copy may have lowered the receipt time while NewPayload ran.
 		receivedAt := f.forgetPendingEnvelopeArrival(pending)
-		if sameSignature && !receivedAt.IsZero() {
+		if sameSignature {
 			f.RecordKnownEnvelopeArrival(pending, receivedAt)
 		}
 	}

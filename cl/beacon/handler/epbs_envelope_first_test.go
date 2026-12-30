@@ -770,52 +770,90 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 	}
 }
 
-func TestPostEnvelopeHeldByGossip(t *testing.T) {
-	for _, tc := range []struct {
-		mode                                       string
-		mismatch, invalidated, broadcast, rejected bool
-	}{
-		{mode: "consensus"},
-		{mode: "consensus", broadcast: true},
-		{mode: "gossip", broadcast: true},
-		{mode: "gossip", broadcast: true, rejected: true},
-		{mode: "consensus", broadcast: true, mismatch: true},
-		{mode: "gossip"},
-		{mode: "gossip", mismatch: true},
-		{mode: "consensus", invalidated: true},
-	} {
-		t.Run(tc.mode, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				f := newEnvelopeContentsFixture(t, 0, 2)
-				f.markSeenThroughGossip()
-				deadline := time.Now().Add(time.Millisecond)
-				f.onClaim = func() {
-					time.Sleep(2 * time.Millisecond)
-					held := *f.signedEnvelope
-					if tc.mismatch {
-						held.Signature[0] ^= 1
-					}
-					if tc.broadcast {
-						root, err := held.HashSSZ()
-						require.NoError(t, err)
-						f.handler.executionPayloadEnvelopeBroadcasts.Add(root, struct{}{})
-						f.forkchoice.IsEnvelopeRejectedFunc = func(common.Hash) bool { return tc.rejected }
-					} else {
-						f.forkchoice.RecordGossipEnvelope(&held)
-					}
-					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
-					f.payloadInvalidated = tc.invalidated
-				}
-				resp := f.postAllBlobs(false, "?broadcast_validation="+tc.mode)
-				want := http.StatusBadRequest
-				if tc.mode == "gossip" && tc.broadcast {
-					want = http.StatusAccepted
-				}
-				require.Equal(t, want, resp.Code, resp.Body.String())
-				require.Equal(t, !tc.mismatch && !tc.invalidated && !tc.rejected, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
-			})
+func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
+	for _, mode := range []string{"consensus", "gossip"} {
+		for name, broadcast := range map[string]bool{"held from gossip": false, "broadcast": true} {
+			for _, tc := range []struct {
+				name                             string
+				readFails, mismatch, invalidated bool
+			}{
+				{name: "already seen"},
+				{name: "stored copy unreadable", readFails: true},
+				{name: "different signature", mismatch: true},
+				{name: "different signature and stored copy unreadable", mismatch: true, readFails: true},
+				{name: "invalidated", invalidated: true},
+			} {
+				t.Run(mode+"/"+name+"/"+tc.name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						f := newEnvelopeContentsFixture(t, 0, 2)
+						if tc.readFails {
+							f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
+								return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
+							}
+							f.makePersistedReadFail()
+						} else {
+							f.markSeenThroughGossip()
+						}
+						deadline := time.Now().Add(time.Millisecond)
+						f.onClaim = func() {
+							time.Sleep(2 * time.Millisecond)
+							known := f.signedEnvelope
+							if tc.mismatch {
+								known = f.differentEnvelope()
+							}
+							if broadcast {
+								root, err := known.HashSSZ()
+								require.NoError(t, err)
+								f.handler.executionPayloadEnvelopeBroadcasts.Add(root, struct{}{})
+							} else {
+								f.forkchoice.RecordGossipEnvelope(known)
+							}
+							f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
+							f.payloadInvalidated = tc.invalidated
+						}
+						resp := f.postAllBlobs(false, "?broadcast_validation="+mode)
+						want := http.StatusBadRequest
+						if mode == "gossip" && broadcast && !tc.mismatch {
+							want = http.StatusAccepted
+						} else if tc.readFails {
+							want = http.StatusServiceUnavailable
+						}
+						require.Equal(t, want, resp.Code, resp.Body.String())
+						require.Equal(t, !tc.mismatch && !tc.invalidated, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
+					})
+				})
+			}
+		}
+	}
+}
+
+func TestPublishedEnvelopeIsHeldUntilStored(t *testing.T) {
+	for name, bare := range map[string]bool{"contents": false, "bare envelope": true} {
+		t.Run(name, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 0)
+			if bare {
+				f.expirePendingLocal()
+			}
+			f.failImport(forkchoice.ErrPayloadValidationInterrupted)
+			f.failEnvelope = errors.New("injected envelope publish failure")
+			require.Equal(t, http.StatusInternalServerError, f.postAllBlobs(bare, "").Code)
+			_, held := f.forkchoice.GetGossipEnvelope(f.root)
+			require.False(t, held, "an unpublished envelope is not a gossip copy")
+
+			f.failEnvelope = nil
+			resp := f.postAllBlobs(bare, "")
+			require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+			copy, _ := f.forkchoice.GetGossipEnvelope(f.root)
+			require.True(t, copy.Equal(f.signedEnvelope), "gossip must recognize a duplicate before storage")
 		})
 	}
+	t.Run("blob hashes differ from the bid", func(t *testing.T) {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		f.failImport(forkchoice.ErrPayloadValidationInterrupted)
+		require.Equal(t, http.StatusAccepted, f.postAllBlobs(false, "").Code)
+		_, held := f.forkchoice.GetGossipEnvelope(f.root)
+		require.False(t, held)
+	})
 }
 
 func TestPostEnvelopeAlreadySeenSkipsLaterRead(t *testing.T) {

@@ -1143,11 +1143,16 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		if !known.Equal(signedEnvelope) {
 			return false
 		}
-		payload := signedEnvelope.Message.Payload
-		if !a.forkchoiceStore.ExecutionPayloadInvalidated(gossipKey.BeaconBlockRoot, payload.BlockHash) {
-			a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
-		}
+		a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 		return true
+	}
+	recordPublished := func() {
+		payload := signedEnvelope.Message.Payload
+		a.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
+		block, ok := a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
+		if ok && block != nil && forkchoice.ValidatePayloadBlobHashes(payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
+			a.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
+		}
 	}
 	claimed := err == nil
 	retry := executionPayloadEnvelopeRetry{}
@@ -1158,22 +1163,29 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			lookupRequired := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired)
 			// The anchor envelope is stored at checkpoint sync without data availability, the state transition or a broadcast by this node.
 			answerFromState := gossipWithContents && signedEnvelope.Message.BeaconBlockRoot != a.forkchoiceStore.AnchorRoot()
+			requestRoot, hashErr := signedEnvelope.HashSSZ()
+			if hashErr != nil {
+				beaconhttp.NewEndpointError(http.StatusBadRequest, hashErr).WriteTo(w)
+				return
+			}
+			// A copy validated for gossip counts for timing, but cannot prove persistence.
+			recordGossipArrival := func() {
+				held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
+				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) {
+					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
+				}
+			}
 			matched := false
 			if lookupRequired {
 				matched = recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
 			}
 			if lookupRequired && !matched {
+				recordGossipArrival()
 				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
-					recordMatchingArrival(signedEnvelope)
 					w.WriteHeader(http.StatusAccepted)
 					return
 				}
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
-				return
-			}
-			requestRoot, hashErr := signedEnvelope.HashSSZ()
-			if hashErr != nil {
-				beaconhttp.NewEndpointError(http.StatusBadRequest, hashErr).WriteTo(w)
 				return
 			}
 			retry, retrying, retryClaimed = a.claimExecutionPayloadEnvelopeRetry(gossipKey, requestRoot)
@@ -1183,12 +1195,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
 				matched = recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 				if !matched {
-					// A validated gossip copy counts for timing, but cannot prove persistence.
-					held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
-					if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) {
-						// A successful gossip POST can still be waiting for columns.
-						recordMatchingArrival(signedEnvelope)
-					}
+					recordGossipArrival()
 				}
 			}
 			if !retrying {
@@ -1314,7 +1321,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
+		recordPublished()
 		a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
 		if envelopeRoot, err := signedEnvelope.HashSSZ(); err == nil {
 			a.executionPayloadEnvelopeBroadcasts.Add(envelopeRoot, struct{}{})
@@ -1494,7 +1501,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		a.forkchoiceStore.RecordGossipExecutionPayload(signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Message.Payload.GasLimit)
+		recordPublished()
 	}
 	switch {
 	case contentsIntegrationFailed:
