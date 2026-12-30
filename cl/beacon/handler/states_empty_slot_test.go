@@ -24,6 +24,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -40,8 +41,14 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 // emptySlotFixture serves a fixture chain and holds the state at one of its
@@ -612,6 +619,40 @@ func TestStateRootAtEmptySlotWithoutRecordedRoot(t *testing.T) {
 	for range 2 {
 		requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
 	}
+}
+
+func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
+	const slot, from, to = 8320, 8000, 9000
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	dirs, logger := datadir.New(t.TempDir()), log.New()
+	types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+		kv.StateRoot: func(uint64) ([]byte, []byte, error) { return nil, make([]byte, length.Hash), nil },
+	}}
+	dumpDutiesSnapshots(t, dirs, types, to, to-from, logger)
+	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*-000008-000009-*.seg"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.NoError(t, dir.RemoveFile(files[0]))
+	short, err := seg.NewCompressor(t.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer short.Close()
+	for range slot - from {
+		require.NoError(t, short.AddWord(make([]byte, length.Hash)))
+	}
+	require.NoError(t, short.Compress())
+	snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	_, err = snapshots.Get(kv.StateRoot, slot)
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+	f.handler.caplinStateSnapshots = snapshots
+	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.StateRoot, base_encoding.Encode64ToBytes4(slot))
+	}))
+
+	want, err := f.state.HashSSZ()
+	require.NoError(t, err)
+	requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
 }
 
 func TestStateAtSlotNotProvenEmpty(t *testing.T) {

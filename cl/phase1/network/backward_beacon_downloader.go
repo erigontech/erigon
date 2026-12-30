@@ -49,6 +49,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -1285,6 +1286,9 @@ func (b *BackwardBeaconDownloader) trySkipToExistingBlock(ctx context.Context) e
 				break
 			}
 			skippedBlock, err = b.blockReader.ReadBlockByRoot(b.ctx, tx, expectedRoot)
+			if errors.Is(err, snapshotsync.ErrMissingWord) {
+				break // download the block again
+			}
 			if err != nil {
 				return err
 			}

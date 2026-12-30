@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 func (a *ApiHandler) blockRootFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentID) (root common.Hash, httpStatusErr int, err error) {
@@ -321,7 +322,7 @@ func (a *ApiHandler) stateRootAtEmptySlot(ctx context.Context, tx kv.Tx, empty *
 	snRoTx := a.caplinStateSnapshots.View()
 	defer snRoTx.Close()
 	recorded, err := state_accessors.GetValFnTxAndSnapshot(tx, snRoTx)(kv.StateRoot, base_encoding.Encode64ToBytes4(empty.slot))
-	if err != nil {
+	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 		return common.Hash{}, err
 	}
 	if len(recorded) == length.Hash {

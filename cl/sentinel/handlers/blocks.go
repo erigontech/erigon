@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 const (
@@ -81,6 +82,9 @@ func (c *ConsensusHandlers) beaconBlocksByRangeHandler(s network.Stream) error {
 			if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
 				blockNotHeld = true
 				break
+			}
+			if errors.Is(err, snapshotsync.ErrMissingWord) {
+				continue // not proven empty, so nextSlot stays
 			}
 			return err
 		}
@@ -221,6 +225,9 @@ func (c *ConsensusHandlers) isLastRootBefore(tx kv.Tx, blockRoot common.Hash, sl
 	for range min(slot, c.beaconConfig.MaxRequestBlocksDeneb) {
 		slot--
 		header, err := c.beaconDB.ReadFrozenHeaderBySlot(slot)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}
@@ -277,7 +284,7 @@ func (c *ConsensusHandlers) beaconBlocksByRootHandler(s network.Stream) error {
 		}
 		seen[blockRoot] = struct{}{}
 		block, err := c.beaconDB.ReadBlockByRoot(c.ctx, tx, blockRoot)
-		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) {
+		if errors.Is(err, snapshot_format.ErrExecutionBodyNotFound) || errors.Is(err, snapshotsync.ErrMissingWord) {
 			block, err = nil, nil
 		}
 		if err != nil {

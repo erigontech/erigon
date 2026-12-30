@@ -1198,6 +1198,10 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 			break
 		}
 		block, err := b.blockReader.ReadBeaconBlockBodyBySlot(b.ctx, tx, currentSlot-visited)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			b.addRetrySlot(currentSlot - visited)
+			continue
+		}
 		if err != nil {
 			return nil, 0, err
 		}
@@ -1233,6 +1237,10 @@ func (b *BlobHistoryDownloader) collectIncompleteBlocks(currentSlot, targetSlot,
 			continue
 		}
 		expected, payloadUnresolved, err := blobfetch.ExpectedBlobs(b.ctx, tx, b.blockReader, blockRoot, block)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			b.addRetrySlot(slot) // the missing word is the child block
+			continue
+		}
 		if err != nil {
 			return nil, 0, err
 		}

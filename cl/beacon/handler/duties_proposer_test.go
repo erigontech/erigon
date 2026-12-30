@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -300,6 +301,7 @@ func TestGetHistoricalDependentRoot(t *testing.T) {
 	require.NoError(t, err)
 	defer roTx.Rollback()
 	stateGetter := state_accessors.GetValFnTxAndSnapshot(roTx, nil)
+	missingWord := func(string, []byte) ([]byte, error) { return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord) }
 	for _, tc := range []struct {
 		epoch                uint64
 		usePreviousEpochRule bool
@@ -312,9 +314,11 @@ func TestGetHistoricalDependentRoot(t *testing.T) {
 		{farEpoch, false, farProposerRoot},
 		{farEpoch, true, farAttesterRoot},
 	} {
-		dependentRoot, err := handler.getHistoricalDependentRoot(roTx, stateGetter, tc.epoch, tc.usePreviousEpochRule)
-		require.NoError(t, err)
-		require.Equal(t, tc.expected, dependentRoot, "epoch %d usePreviousEpochRule=%t", tc.epoch, tc.usePreviousEpochRule)
+		for _, getter := range []state_accessors.GetValFn{stateGetter, missingWord} {
+			dependentRoot, err := handler.getHistoricalDependentRoot(roTx, getter, tc.epoch, tc.usePreviousEpochRule)
+			require.NoError(t, err)
+			require.Equal(t, tc.expected, dependentRoot, "epoch %d usePreviousEpochRule=%t", tc.epoch, tc.usePreviousEpochRule)
+		}
 	}
 }
 

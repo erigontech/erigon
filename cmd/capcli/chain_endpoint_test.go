@@ -36,11 +36,16 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 )
 
@@ -393,4 +398,40 @@ func TestChainEndpointRunFetchesThePayloadBlobsTheWalkedChildBuiltOn(t *testing.
 			require.Positive(t, requestsFor(blobs, fullRoot))
 		})
 	}
+}
+
+func TestChainEndpointRunDownloadsABlockMissingInItsSegment(t *testing.T) {
+	_, beaconConfig, _, err := clparams.GetConfigsByNetworkName(networkname.Sepolia)
+	require.NoError(t, err)
+	const slot = snaptype.CaplinMergeLimit - 1
+	newBlock := func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		block := cltypes.NewSignedBeaconBlock(beaconConfig, beaconConfig.GetCurrentStateVersion(slot/beaconConfig.SlotsPerEpoch))
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		return block
+	}
+	local := newBlock(slot, common.HexToHash("0xbeef"))
+	parent := newBlock(slot+1, blockRootOf(t, local))
+	head := newBlock(slot+2, blockRootOf(t, parent))
+
+	datadirPath := t.TempDir()
+	dirs := datadir.New(datadirPath)
+	writeLocalBlocks(t, dirs, local)
+	segment := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, snaptype.CaplinMergeLimit)
+	writeEmptyWords := func(words int) {
+		c, err := seg.NewCompressor(t.Context(), "test", segment.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		defer c.Close()
+		for range words {
+			require.NoError(t, c.AddWord(nil))
+		}
+		require.NoError(t, c.Compress())
+	}
+	writeEmptyWords(snaptype.CaplinMergeLimit)
+	require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), segment, 1, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+	require.NoError(t, dir.RemoveFile(segment.Path))
+	writeEmptyWords(snaptype.CaplinMergeLimit - 1)
+
+	url, blocks, _ := blockEndpoint(t, head, parent, local)
+	require.ErrorContains(t, runSepoliaWalk(t, datadirPath, url), fmt.Sprintf("0x%x", local.Block.ParentRoot))
+	require.EqualValues(t, 1, requestsFor(blocks, blockRootOf(t, local)))
 }

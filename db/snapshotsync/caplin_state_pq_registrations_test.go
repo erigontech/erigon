@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -644,4 +645,41 @@ func TestDumpPQRegistrationsReadsSuccessorFromFrozenSegmentAfterGap(t *testing.T
 		delete(rows, 5_500)
 	})
 	require.Equal(t, 2, files, "the frozen successor names a row that the range lacks")
+}
+
+func TestDumpCaplinStateContinuesAfterAMissingSegmentWord(t *testing.T) {
+	cfg := hezeAtSlot4Config()
+	empty := pqListsOf()
+	rows := map[uint64][]byte{
+		4:          pqFullRowOf(t, base_encoding.PQRegistrationsNoPreviousRow, empty),
+		pqDump:     pqFullRowOf(t, 4, empty),
+		2 * pqDump: pqFullRowOf(t, pqDump, empty),
+		3 * pqDump: pqFullRowOf(t, 2*pqDump, empty),
+	}
+	snapshots, dirs := newPQRegistrationsTestSnapshots(t, cfg, rows)
+	require.NoError(t, snapshots.DumpCaplinState(t.Context(), pqRange, pqRange, 0, dirs, 1, log.LvlDebug, log.New()))
+	files := pqRegistrationsSegmentFiles(t, dirs)
+	require.Len(t, files, 1)
+	require.NoError(t, dir.RemoveFile(files[0]))
+	short, err := seg.NewCompressor(t.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer short.Close()
+	for slot := range uint64(pqRange - 1) {
+		require.NoError(t, short.AddUncompressedWord(rows[slot]))
+	}
+	require.NoError(t, short.Compress())
+
+	types := snapshots.snapshotTypes
+	types.KeyValueGetters = map[string]KeyValueGetter{kv.PQRegistrations: types.KeyValueGetters[kv.PQRegistrations]}
+	for _, table := range []string{kv.BalancesDump, kv.StateEvents} {
+		types.KeyValueGetters[table] = func(uint64) ([]byte, []byte, error) { return nil, []byte{1}, nil }
+	}
+	reopened := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: "test"}, dirs, types, log.New())
+	t.Cleanup(reopened.Close)
+	require.NoError(t, reopened.OpenFolder())
+	_, err = reopened.Get(kv.PQRegistrations, pqRange-1)
+	require.ErrorIs(t, err, ErrMissingWord)
+
+	require.NoError(t, reopened.DumpCaplinState(t.Context(), 2*pqRange, pqRange, 0, dirs, 1, log.LvlDebug, log.New()))
+	require.Len(t, pqRegistrationsSegmentFiles(t, dirs), 5, "two files for each other table, none after the missing word")
 }

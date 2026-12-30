@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -26,9 +27,15 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 type validatorCursorTx struct {
@@ -267,4 +274,76 @@ func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 		require.ErrorIs(t, err, ErrValidatorTableTruncated)
 		return nil
 	}))
+}
+
+// openShortStateSegment opens a segment of 1000 slots that lost its last word after it was indexed.
+func openShortStateSegment(t *testing.T, table string, word func(slot uint64) []byte) *snapshotsync.CaplinStateSnapshots {
+	t.Helper()
+	const slots = 1000
+	dirs, logger := datadir.New(t.TempDir()), log.New()
+	types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
+		table: func(slot uint64) ([]byte, []byte, error) { return nil, word(slot), nil },
+	}}
+	open := func() *snapshotsync.CaplinStateSnapshots {
+		s := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
+		t.Cleanup(s.Close)
+		return s
+	}
+	require.NoError(t, open().DumpCaplinState(t.Context(), slots, slots, 0, dirs, 1, log.LvlDebug, logger))
+	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*.seg"))
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.NoError(t, dir.RemoveFile(files[0]))
+	short, err := seg.NewCompressor(t.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer short.Close()
+	for slot := range uint64(slots - 1) {
+		require.NoError(t, short.AddUncompressedWord(word(slot)))
+	}
+	require.NoError(t, short.Compress())
+	snapshots := open()
+	require.NoError(t, snapshots.OpenFolder())
+	_, err = snapshots.Get(table, slots-1)
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+	return snapshots
+}
+
+func TestFillStaticValidatorsTableContinuesAfterAMissingSegmentWord(t *testing.T) {
+	events := NewStateEvents()
+	events.AddValidator(0, solid.NewValidator().View())
+	snapshots := openShortStateSegment(t, kv.StateEvents, func(slot uint64) []byte {
+		if slot == 1 {
+			return events.CopyBytes()
+		}
+		return nil
+	})
+	table := NewStaticValidatorTable()
+	refilled, err := FillStaticValidatorsTableIfNeeded(t.Context(), log.New(), snapshots, table)
+	require.NoError(t, err)
+	require.True(t, refilled)
+	require.Equal(t, 1, table.Length())
+}
+
+func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {
+	frozen, stored := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
+	view := openShortStateSegment(t, kv.BlockRoot, func(uint64) []byte { return frozen }).View()
+	defer view.Close()
+	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	get := GetValFnTxAndSnapshot(tx, view)
+	missing := base_encoding.Encode64ToBytes4(999)
+
+	_, err = get(kv.BlockRoot, missing)
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+
+	for _, slot := range []uint64{998, 999} {
+		require.NoError(t, tx.Put(kv.BlockRoot, base_encoding.Encode64ToBytes4(slot), stored))
+	}
+	row, err := get(kv.BlockRoot, missing)
+	require.NoError(t, err)
+	require.Equal(t, stored, row)
+	row, err = get(kv.BlockRoot, base_encoding.Encode64ToBytes4(998))
+	require.NoError(t, err)
+	require.Equal(t, frozen, row)
 }

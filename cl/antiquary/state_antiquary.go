@@ -144,11 +144,11 @@ func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollect
 }
 
 // lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
-// slot has a row, so the search stops at the dump slot.
+// slot has a row, so the search stops at the dump slot. Most slots have no row, so it goes past a missing segment word.
 func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
 	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
 		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
-		if err != nil {
+		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 			return 0, err
 		}
 		if len(row) != 0 {
@@ -848,7 +848,7 @@ func ptcWindowEpochReconstructionStart(tx kv.Tx, cfg *clparams.BeaconChainConfig
 	forkSlot := cfg.GloasForkEpoch * cfg.SlotsPerEpoch
 	firstRowSlot := cfg.RoundSlotToEpoch(max(forkSlot, genesisSlot))
 	row, err := getter(kv.PtcWindowEpochTable, base_encoding.Encode64ToBytes4(firstRowSlot))
-	if err != nil {
+	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 		return 0, false, err
 	}
 	if len(row) != 0 {
@@ -870,6 +870,7 @@ func shouldBackoffHistoricalStateRead(err error) bool {
 		errors.Is(err, historical_states_reader.ErrMissingHistoryVectorData) ||
 		errors.Is(err, historical_states_reader.ErrRandaoMixUnavailable) ||
 		errors.Is(err, base_encoding.ErrCorruptQueueDiff) ||
+		errors.Is(err, snapshotsync.ErrMissingWord) ||
 		errors.Is(err, state_accessors.ErrHistoryRebuildRequired)
 }
 

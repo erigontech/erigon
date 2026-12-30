@@ -19,6 +19,7 @@ package state_accessors
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -30,13 +31,22 @@ import (
 
 type GetValFn func(table string, key []byte) ([]byte, error)
 
+// GetValFnTxAndSnapshot reads the state segments first. If a segment does not have the word, it returns the row of the
+// table, or ErrMissingWord when the table does not have the row either.
 func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView) GetValFn {
 	return func(table string, key []byte) ([]byte, error) {
 		if snapshotRoTx != nil {
 			slot := uint64(binary.BigEndian.Uint32(key))
 			segment, ok := snapshotRoTx.VisibleSegment(slot, table)
 			if ok {
-				return segment.Get(slot)
+				row, err := segment.Get(slot)
+				if !errors.Is(err, snapshotsync.ErrMissingWord) {
+					return row, err
+				}
+				if row, txErr := tx.GetOne(table, key); txErr != nil || len(row) != 0 {
+					return row, txErr
+				}
+				return nil, err
 			}
 		}
 		return tx.GetOne(table, key)

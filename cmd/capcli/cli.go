@@ -376,6 +376,10 @@ func (c *ChainEndpoint) Run(ctx context.Context) error {
 			}
 			if c.Blobs {
 				block, err := snr.ReadBeaconBlockBodyBySlot(ctx, tx, *slot)
+				if errors.Is(err, snapshotsync.ErrMissingWord) {
+					log.Warn("Block missing in its segment, downloading it", "slot", *slot, "err", err)
+					break
+				}
 				if err != nil {
 					return false, err
 				}
@@ -1604,7 +1608,9 @@ func (c *CheckBlobsSnapshotsCount) Run(ctx context.Context) error {
 	slotsToRegen := map[uint64]struct{}{}
 	for i := start; i < to; i++ {
 		sds, err := csn.ReadBlobSidecars(i)
-		if err != nil {
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			log.Warn("Blob sidecars missing in their segment", "slot", i, "err", err)
+		} else if err != nil {
 			return err
 		}
 

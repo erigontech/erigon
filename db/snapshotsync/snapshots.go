@@ -180,6 +180,11 @@ func (s *VisibleSegment) IsIndexed() bool {
 	return s.src.IsIndexed()
 }
 
+// ErrMissingWord reports an index entry that points past the end of its segment, for example because one of the two
+// files is stale. The entry is unreadable, not empty.
+var ErrMissingWord = errors.New("missing segment word")
+
+// Get returns the word of globalId, or nil if the word is empty. It returns ErrMissingWord if the segment does not have it.
 func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 	idxSlot := s.src.Index()
 
@@ -198,7 +203,7 @@ func (s *VisibleSegment) Get(globalId uint64) ([]byte, error) {
 		buf, _ = gg.Next(nil)
 	}
 	if buf == nil {
-		return nil, fmt.Errorf("%s: cannot read ID %d at offset %d", gg.FileName(), globalId, blockOffset)
+		return nil, fmt.Errorf("%w: cannot read ID %d at offset %d of %s with index %s", ErrMissingWord, globalId, blockOffset, gg.FileName(), idxSlot.FileName())
 	}
 	if len(buf) == 0 {
 		return nil, nil

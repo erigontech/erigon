@@ -1660,7 +1660,9 @@ func TestSnapshotReadsOfAMissingWord(t *testing.T) {
 			require.NoError(t, err, "the last stored word is a valid empty slot")
 			require.False(t, found)
 			_, err = read(last)
-			require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999")
+			require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+			require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999 of v")
+			require.ErrorContains(t, err, ".idx")
 		})
 	}
 }

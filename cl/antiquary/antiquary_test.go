@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -45,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/gointerfaces/downloaderproto"
 )
@@ -403,6 +405,27 @@ func TestFindNearestSlotBackwards_NoRoots(t *testing.T) {
 	require.Equal(t, uint64(0), result)
 }
 
+func TestLastPQRegistrationsRowSlotGoesPastAMissingSegmentWord(t *testing.T) {
+	const row, missing = clparams.SlotsPerDump + 100, clparams.SlotsPerDump + 200
+	readErr := fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
+	getter := func(_ string, key []byte) ([]byte, error) {
+		switch base_encoding.Decode64FromBytes4(key) {
+		case row:
+			return []byte{1}, nil
+		case missing:
+			return nil, readErr
+		}
+		return nil, nil
+	}
+	slot, err := lastPQRegistrationsRowSlot(getter, missing+1)
+	require.NoError(t, err)
+	require.EqualValues(t, row, slot)
+
+	readErr = errors.New("read failed")
+	_, err = lastPQRegistrationsRowSlot(getter, missing+1)
+	require.ErrorIs(t, err, readErr)
+}
+
 func TestPtcWindowEpochReconstructionStart(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	tx, err := db.BeginRw(context.Background())
@@ -416,18 +439,20 @@ func TestPtcWindowEpochReconstructionStart(t *testing.T) {
 	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, lastPreForkEpochStart, common.Hash{1}))
 	const targetSlot = uint64(1_000_000)
 
-	missing := func(string, []byte) ([]byte, error) { return nil, nil }
-	attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, missing)
-	require.NoError(t, err)
-	require.True(t, forced)
-	require.Equal(t, lastPreForkEpochStart, attempt)
+	for _, readErr := range []error{nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)} {
+		missing := func(string, []byte) ([]byte, error) { return nil, readErr }
+		attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, missing)
+		require.NoError(t, err)
+		require.True(t, forced)
+		require.Equal(t, lastPreForkEpochStart, attempt)
+	}
 
 	present := func(table string, key []byte) ([]byte, error) {
 		require.Equal(t, kv.PtcWindowEpochTable, table)
 		require.Equal(t, base_encoding.Encode64ToBytes4(forkSlot), key)
 		return []byte{1}, nil
 	}
-	attempt, forced, err = ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, present)
+	attempt, forced, err := ptcWindowEpochReconstructionStart(tx, &cfg, 0, targetSlot, present)
 	require.NoError(t, err)
 	require.False(t, forced)
 	require.Equal(t, targetSlot, attempt)

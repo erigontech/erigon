@@ -508,6 +508,11 @@ func FillStaticValidatorsTableIfNeeded(ctx context.Context, logger log.Logger, s
 			return false, fmt.Errorf("segment not found for slot %d", slot)
 		}
 		buf, err := seg.Get(slot)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			// A state read from an incomplete table does not match its block root, so the antiquary rebuilds from an older state.
+			log.Warn("[Caplin-Archive] state events missing, validators table is incomplete", "slot", slot, "err", err)
+			continue
+		}
 		if err != nil {
 			return false, err
 		}

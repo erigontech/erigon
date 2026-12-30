@@ -19,6 +19,8 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,6 +29,7 @@ import (
 	"github.com/libp2p/go-libp2p/core/protocol"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
@@ -37,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
@@ -54,6 +58,44 @@ func (r *unavailableBlocksReader) ReadBlockBySlotWithCoverage(_ context.Context,
 
 func (r *unavailableBlocksReader) ReadBlockByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	return nil, snapshot_format.ErrExecutionBodyNotFound
+}
+
+// missingWordReader fails the reads of slots like a segment that does not have their words.
+type missingWordReader struct {
+	*tests.MockBlockReader
+	slots []uint64
+}
+
+func (r *missingWordReader) check(slot uint64) error {
+	if slices.Contains(r.slots, slot) {
+		return fmt.Errorf("%w: slot %d", snapshotsync.ErrMissingWord, slot)
+	}
+	return nil
+}
+
+func (r *missingWordReader) ReadBlockBySlotWithCoverage(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, bool, error) {
+	if err := r.check(slot); err != nil {
+		return nil, false, err
+	}
+	return r.MockBlockReader.ReadBlockBySlotWithCoverage(ctx, tx, slot)
+}
+
+func (r *missingWordReader) ReadFrozenHeaderBySlot(slot uint64) (*cltypes.SignedBeaconBlockHeader, error) {
+	if err := r.check(slot); err != nil {
+		return nil, err
+	}
+	return r.MockBlockReader.ReadFrozenHeaderBySlot(slot)
+}
+
+func (r *missingWordReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
+	block, err := r.MockBlockReader.ReadBlockByRoot(ctx, tx, root)
+	if err != nil || block == nil {
+		return nil, err
+	}
+	if err := r.check(block.Block.Slot); err != nil {
+		return nil, err
+	}
+	return block, nil
 }
 
 type memoryStream struct {
@@ -157,4 +199,50 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByHeadHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
+}
+
+func TestBlockHandlersContinueAfterAMissingSegmentWord(t *testing.T) {
+	_, db := setupStore(t)
+	store := tests.NewMockBlockReader()
+	roots := writeLinkedBlocks(t, store, db, 41, 42, 43)
+
+	for _, tc := range []struct {
+		name             string
+		heldByForkChoice bool
+		wantByRoot       []uint64
+		wantByHead       []uint64
+	}{
+		{name: "block not held", wantByRoot: []uint64{41}, wantByHead: []uint64{43}},
+		{name: "block held by fork choice", heldByForkChoice: true, wantByRoot: []uint64{42, 41}, wantByHead: []uint64{43, 42, 41}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			forkChoice := mock_services.NewForkChoiceStorageMock(t)
+			if tc.heldByForkChoice {
+				forkChoice.Blocks[roots[42]] = store.U[42]
+			}
+			handlers := &ConsensusHandlers{
+				ctx:              t.Context(),
+				beaconDB:         &missingWordReader{MockBlockReader: store, slots: []uint64{42}},
+				indiciesDB:       db,
+				beaconConfig:     &clparams.MainnetBeaconConfig,
+				forkChoiceReader: forkChoice,
+				ethClock:         getEthClock(t),
+				rateLimiter:      newPeerRateLimiter(),
+				now:              time.Now,
+			}
+
+			stream := &memoryStream{}
+			request := solid.NewHashList(2)
+			request.Append(roots[42])
+			request.Append(roots[41])
+			require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, request))
+			require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRootHandler))
+			require.Equal(t, tc.wantByRoot, readBlocksByRangeSlots(t, stream, handlers.ethClock))
+
+			stream = &memoryStream{}
+			require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: roots[43], Count: 3}))
+			require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByHeadHandler))
+			require.Equal(t, tc.wantByHead, readBlocksByRangeSlots(t, stream, handlers.ethClock))
+		})
+	}
 }

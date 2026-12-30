@@ -100,7 +100,7 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
 	if dependentRootSlot == 0 {
 		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
-		if err != nil {
+		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 			return common.Hash{}, err
 		}
 		if len(rootBytes) == 32 {
@@ -117,7 +117,7 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 	}
 
 	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
-	if err != nil {
+	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 		return common.Hash{}, err
 	}
 	if len(dependentRootBytes) == 32 {
