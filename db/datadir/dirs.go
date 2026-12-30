@@ -209,8 +209,15 @@ func (d Dirs) MustFlock() (Dirs, *flock.Flock, error) {
 
 // TryFlock a non-blocking lock on the data directory. Converts failure to lock into ErrDataDirLocked.
 // If err is nil, the unlock function must be called to release and close the flock.
-func (d Dirs) TryFlock() (unlock func(), err error) {
-	f := d.newFlock()
+func (d Dirs) TryFlock() (func(), error) {
+	return d.tryFlock(d.newFlock())
+}
+
+func (d Dirs) TryCaplinFlock() (func(), error) {
+	return d.tryFlock(flock.New(filepath.Join(d.DataDir, "LOCK.caplin")))
+}
+
+func (d *Dirs) tryFlock(f *flock.Flock) (unlock func(), err error) {
 	defer func() {
 		if err != nil {
 			_ = f.Close()

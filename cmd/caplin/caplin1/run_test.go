@@ -419,6 +419,34 @@ func TestRunCaplinServiceRefusesPQ(t *testing.T) {
 	require.Empty(t, files)
 }
 
+func TestRunCaplinServiceWriterLock(t *testing.T) {
+	caplinStartCase(t, "shared_datadir", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		unlock, err := dirs.TryFlock()
+		require.NoError(t, err)
+		defer unlock()
+
+		genesis := filepath.Join(dirs.CaplinGenesis, "genesis_state.ssz_snappy")
+		require.NoError(t, os.Mkdir(genesis, 0o700))
+		start := func() error {
+			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
+			return RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+		}
+		release, err := dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		err = start()
+		release()
+		require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+
+		var pathErr *os.PathError
+		require.ErrorAs(t, start(), &pathErr)
+		require.Equal(t, genesis, pathErr.Path)
+		release, err = dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		release()
+	})
+}
+
 func TestRunCaplinServiceRejectsUnknownNetwork(t *testing.T) {
 	cfg := clparams.CaplinConfig{NetworkId: clparams.CustomNetwork}
 	err := RunCaplinService(t.Context(), nil, cfg, datadir.Open(t.TempDir()), nil, nil, nil, nil)

@@ -244,6 +244,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
+	unlock, err := dirs.TryCaplinFlock()
+	if err != nil {
+		return fmt.Errorf("lock Caplin datadir: %w", err)
+	}
+	defer unlock()
+
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
 	var expectedGenesisValidatorsRoot common.Hash

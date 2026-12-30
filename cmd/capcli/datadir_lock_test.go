@@ -107,6 +107,24 @@ func TestCommandsRefuseALockedDatadir(t *testing.T) {
 	require.Empty(t, requested)
 }
 
+func TestCaplinWriterBlocksDatadirLock(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	releaseWriter, err := dirs.TryCaplinFlock()
+	require.NoError(t, err)
+
+	unlock, err := tryLockDatadir(dirs)
+	releaseWriter()
+	if unlock != nil {
+		defer unlock()
+	}
+	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+	for range 2 {
+		release, err := tryLockDatadir(dirs)
+		require.NoError(t, err)
+		release()
+	}
+}
+
 func TestDatadirLockFailureIsNotReportedAsARunningNode(t *testing.T) {
 	commands := map[string]func(outputFolder) runner{
 		"dump-snapshots": func(o outputFolder) runner {

@@ -72,7 +72,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 
 	dirs := datadir.Open(r.Datadir)
 	backups := []string{filepath.Join(dirs.DataDir, "blob-repair"), filepath.Join(dirs.Snap, "blob-repair")}
-	_, lockErr := os.Stat(filepath.Join(dirs.DataDir, "LOCK"))
 	pending := false
 	for _, backup := range backups {
 		for _, path := range []string{backup, backup + ".done"} {
@@ -81,17 +80,16 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 			}
 		}
 	}
-	if errors.Is(lockErr, os.ErrNotExist) && !pending {
+	if !pending {
 		if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
 			return err
 		}
 	}
-	unlock, err := dirs.TryFlock()
+	unlock, err := tryLockDatadir(dirs)
 	if err != nil {
-		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
+		return err
 	}
 	defer unlock()
-	// A standalone caplin takes no datadir flock, but it keeps the beacon index open.
 	db, err := caplinDB(dirs.CaplinIndexing).Readonly(true).Exclusive(true).Open(ctx)
 	if err != nil {
 		return fmt.Errorf("stop the node that uses the datadir first: open the beacon index: %w", err)
