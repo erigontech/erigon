@@ -102,11 +102,15 @@ func beaconCommittee(
 	if target.Root == (common.Hash{}) {
 		return nil, 0, fmt.Errorf("%w: target block ancestor is unknown", ErrIgnore)
 	}
-	cached, err := fc.TargetCheckpointCached(target)
+	cached, err := fc.CachedTargetCommittees(target)
 	if err != nil {
 		return nil, 0, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
-	if !cached && verifyBeforeBuild != nil {
+	if cached != nil {
+		committee, committeesPerSlot = cached(slot, committeeIndex)
+		return committee, committeesPerSlot, nil
+	}
+	if verifyBeforeBuild != nil {
 		if err := verifyBeforeBuild(); err != nil {
 			return nil, 0, err
 		}
@@ -142,16 +146,23 @@ func claimTargetStateBuild(claims *lru.Cache[targetStateBuildClaim, struct{}], v
 	}
 }
 
-// ignoreIfHeadStateIsTooOld ignores a vote whose signer has no key in a head state that can be older than the signer.
-// A validator is in the registry for more than MaxSeedLookahead epochs before it can be in a committee.
-func ignoreIfHeadStateIsTooOld(headState *state.CachingBeaconState, targetEpoch uint64, err error) error {
-	if errors.Is(err, raw.ErrInvalidValidatorIndex) && state.Epoch(headState)+1+headState.BeaconConfig().MaxSeedLookahead < targetEpoch {
+// ignoreIfHeadCanLackSigner ignores a vote whose signer has no key in a head state that does not build on the finalized
+// checkpoint. A validator is active only after its eligibility epoch is finalized, so any other head state has every
+// committee member.
+func ignoreIfHeadCanLackSigner(fc forkchoice.ForkChoiceStorageReader, headState *state.CachingBeaconState, headRoot common.Hash, err error) error {
+	if !errors.Is(err, raw.ErrInvalidValidatorIndex) {
+		return err
+	}
+	finalized := fc.FinalizedCheckpoint()
+	finalizedSlot := finalized.Epoch * headState.BeaconConfig().SlotsPerEpoch
+	if headState.Slot() < finalizedSlot || fc.Ancestor(headRoot, finalizedSlot).Root != finalized.Root {
 		return fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	return err
 }
 
 func attestationSignatureData(
+	fc forkchoice.ForkChoiceStorageReader,
 	syncedData synced_data.SyncedData,
 	beaconCfg *clparams.BeaconChainConfig,
 	data *solid.AttestationData,
@@ -162,12 +173,12 @@ func attestationSignatureData(
 		domain []byte
 		pubKey common.Bytes48
 	)
-	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		// Only finalized deposits create validators, so a head state that has this index has the same key.
 		var err error
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
-			return ignoreIfHeadStateIsTooOld(headState, targetEpoch, fmt.Errorf("unable to get public key: %w", err))
+			return ignoreIfHeadCanLackSigner(fc, headState, headRoot, fmt.Errorf("unable to get public key: %w", err))
 		}
 		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())
@@ -385,7 +396,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 				return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 			}
 			pubKey, signingRoot, err := attestationSignatureData(
-				s.syncedDataManager, s.beaconCfg, data, validatorIndex, targetEpoch,
+				s.forkchoiceStore, s.syncedDataManager, s.beaconCfg, data, validatorIndex, targetEpoch,
 			)
 			if err != nil {
 				return err
@@ -504,7 +515,7 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	// [REJECT] The signature of attestation is valid.
-	pubKey, signingRoot, err := attestationSignatureData(s.syncedDataManager, s.beaconCfg, data, vIndex, targetEpoch)
+	pubKey, signingRoot, err := attestationSignatureData(s.forkchoiceStore, s.syncedDataManager, s.beaconCfg, data, vIndex, targetEpoch)
 	if err != nil {
 		return err
 	}

@@ -238,11 +238,11 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return ignoreIfHeadStateIsTooOld(headState, signedAggregate.Message.Aggregate.Data.Target.Epoch, err)
+			return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
 		return err
@@ -455,10 +455,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.SetBeaconConfig(a.beaconCfg)
 	// aggregate signatures for later verification
 	var aggregateVerificationData *AggregateVerificationData
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return ignoreIfHeadStateIsTooOld(headState, target.Epoch, err)
+		return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 	}); err != nil {
 		return err
 	}

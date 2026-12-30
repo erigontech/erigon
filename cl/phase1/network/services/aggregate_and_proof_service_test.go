@@ -260,19 +260,14 @@ func TestAggregateAndProofChecksTargetEpochBeforeImpossibleCommitteeIndex(t *tes
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
-func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsTooOld(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	newestRejected := cfg.MaxSeedLookahead + 1
+func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) {
 	for _, missingAggregator := range []bool{true, false} {
-		for _, epochDelta := range []uint64{0, newestRejected, newestRejected + 1} {
-			t.Run(fmt.Sprintf("missingAggregator=%v epochDelta=%d", missingAggregator, epochDelta), func(t *testing.T) {
+		for _, headOnFinalized := range []bool{true, false} {
+			t.Run(fmt.Sprintf("missingAggregator=%v headOnFinalized=%v", missingAggregator, headOnFinalized), func(t *testing.T) {
 				agg, s := getAggregateAndProofAndState()
-				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, cfg)
+				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
 				message := agg.SignedAggregateAndProof.Message
-				data := message.Aggregate.Data
-				data.Slot += epochDelta * cfg.SlotsPerEpoch
-				data.Target.Epoch += epochDelta
-				service.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(cfg, data.Slot, 0)
+				message.Aggregate.Data.BeaconBlockRoot = common.Hash{0x81}
 				require.NoError(t, sd.OnHeadState(s))
 				missing := uint32(s.ValidatorLength())
 				message.AggregatorIndex = 0
@@ -282,10 +277,17 @@ func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsTooOld(t *
 					message.AggregatorIndex = uint64(missing)
 					fcu.TargetBeaconCommitteeFn = nil // the aggregator is checked before the committee is built
 				}
+				headRoot := sd.HeadRoot()
+				fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+					if root == headRoot && !headOnFinalized {
+						return forkchoice.ForkChoiceNode{Root: common.Hash{0xff}}
+					}
+					return fcu.Ancestors[slot]
+				}
 
 				err := service.ProcessMessage(t.Context(), nil, agg)
 				require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
-				require.Equal(t, epochDelta > newestRejected, errors.Is(err, ErrIgnore), "%v", err)
+				require.Equal(t, !headOnFinalized, errors.Is(err, ErrIgnore), "%v", err)
 			})
 		}
 	}
@@ -2556,5 +2558,6 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 
 	_, err = GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
 	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
-	require.NotErrorIs(t, ignoreIfHeadStateIsTooOld(s, s.BeaconConfig().FarFutureEpoch, err), ErrIgnore)
+	otherBranch := &mock_services.ForkChoiceStorageMock{FinalizedCheckpointVal: solid.Checkpoint{Root: common.Hash{1}}}
+	require.NotErrorIs(t, ignoreIfHeadCanLackSigner(otherBranch, s, common.Hash{2}, err), ErrIgnore)
 }
