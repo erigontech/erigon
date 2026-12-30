@@ -2,6 +2,8 @@ package gossip_test
 
 import (
 	"encoding/binary"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -15,12 +17,26 @@ import (
 )
 
 func TestExtractTopicName(t *testing.T) {
-	require.Equal(t, "beacon_block", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block/ssz_snappy"))
-	require.Equal(t, "", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block"))
-	require.Equal(t, "", gossip.ExtractTopicName(""))
-	require.Equal(t, "", gossip.ExtractTopicName("/eth2/6c7a2141/beacon_block/ssz_snappy/extra"))
-	require.Equal(t, "", gossip.ExtractTopicName("////"))
-	require.Equal(t, "c", gossip.ExtractTopicName("a/b//c/"))
+	for topic, want := range map[string]string{
+		"/eth2/6c7a2141/beacon_block/ssz_snappy": "beacon_block",
+		"/eth2/6c7a2141//ssz_snappy":             "",
+		"":                                       "",
+		"beacon_block":                           "",
+		"/eth2/6c7a2141/beacon_block":            "",
+		"/eth2/6c7a2141/beacon_block/ssz_snappy/more": "",
+		"a/b//c/": "c",
+	} {
+		require.Equal(t, want, gossip.ExtractTopicName(topic), topic)
+	}
+}
+
+func TestExtractTopicNameOfALongTopicStaysCheap(t *testing.T) {
+	topic := strings.Repeat("/", 1<<20)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	require.Empty(t, gossip.ExtractTopicName(topic))
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 }
 
 func TestExtractTopicNameDoesNotAllocate(t *testing.T) {

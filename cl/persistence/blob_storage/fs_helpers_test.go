@@ -41,6 +41,7 @@ var errInducedFailure = errors.New("induced filesystem failure")
 
 type removeFailingFs struct {
 	afero.Fs
+	mu     sync.Mutex
 	failOn map[string]error
 }
 
@@ -48,8 +49,17 @@ func newRemoveFailingFs(fs afero.Fs) *removeFailingFs {
 	return &removeFailingFs{Fs: fs, failOn: map[string]error{}}
 }
 
+func (r *removeFailingFs) stopFailing(path string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.failOn, path)
+}
+
 func (r *removeFailingFs) Remove(path string) error {
-	if err, ok := r.failOn[path]; ok {
+	r.mu.Lock()
+	err, ok := r.failOn[path]
+	r.mu.Unlock()
+	if ok {
 		return err
 	}
 	return r.Fs.Remove(path)

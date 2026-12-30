@@ -103,6 +103,13 @@ func (b *Filter) ContainsHash(hashedKey uint64) bool {
 	return b.filter.ContainsHash(hashedKey)
 }
 
+func (b *Filter) ContainsLookup(l fusefilter.Lookup) bool {
+	if b.fuseReaderSharded != nil {
+		return b.fuseReaderSharded.ContainsLookup(l)
+	}
+	return b.ContainsHash(l.Key())
+}
+
 func (b *Filter) Contains(v hash.Hash64) bool {
 	if b.empty || b.filter == nil {
 		return true

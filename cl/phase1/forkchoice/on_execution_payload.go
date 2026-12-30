@@ -2059,10 +2059,11 @@ func (*ForkChoiceStore) EmitsExecutionPayloadIntegrationEvents() bool {
 	return true
 }
 
-func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) error {
+func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData, validatePayload bool, receivedAt time.Time) (importErr error) {
 	if signedEnvelope == nil || signedEnvelope.Message == nil {
 		return errors.New("nil execution payload envelope")
 	}
+	defer func() { f.dropInvalidGossipEnvelope(signedEnvelope.Message.BeaconBlockRoot, signedEnvelope, importErr) }()
 	if f.IsEnvelopeRejected(signedEnvelope.Message.BeaconBlockRoot) {
 		return fmt.Errorf("%w: envelope previously rejected for root %x", ErrInvalidExecutionPayloadEnvelope, signedEnvelope.Message.BeaconBlockRoot)
 	}
@@ -2111,6 +2112,15 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 	}
 
 	return nil
+}
+
+func (f *ForkChoiceStore) dropInvalidGossipEnvelope(blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, importErr error) {
+	if f.gossipEnvelopes == nil || !errors.Is(importErr, ErrInvalidExecutionPayloadEnvelope) {
+		return
+	}
+	if held, ok := f.gossipEnvelopes.Peek(blockRoot); ok && held == signedEnvelope {
+		f.gossipEnvelopes.Remove(blockRoot)
+	}
 }
 
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelope(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {

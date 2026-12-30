@@ -22,16 +22,14 @@ const (
 
 var errCompressedTooLarge = errors.New("gossip: compressed data exceeds max_compressed_len")
 
-// ExtractTopicName returns the name segment of a "/eth2/<fork_digest>/<name>/<codec>" topic, or "" for any other shape.
+// ExtractTopicName returns the fourth "/"-separated part of a topic that has exactly five parts, or "" otherwise.
+// A valid topic has the shape "/eth2/<fork_digest>/<name>/<codec>".
 func ExtractTopicName(topic string) string {
 	if strings.Count(topic, "/") != 4 {
 		return ""
 	}
-	_, rest, _ := strings.Cut(topic, "/")
-	_, rest, _ = strings.Cut(rest, "/")
-	_, rest, _ = strings.Cut(rest, "/")
-	name, _, _ := strings.Cut(rest, "/")
-	return name
+	topic = topic[:strings.LastIndexByte(topic, '/')]
+	return topic[strings.LastIndexByte(topic, '/')+1:]
 }
 
 // MaxUncompressedSize returns the lower of the network payload limit and the largest SSZ
@@ -44,7 +42,10 @@ func MaxUncompressedSize(topicName string, beacon *clparams.BeaconChainConfig, n
 // DecompressMessage decodes the snappy data of a gossip message on topicName, rejecting
 // it before any allocation when it exceeds the spec's compressed or uncompressed limit.
 func DecompressMessage(topicName string, data []byte, beacon *clparams.BeaconChainConfig, network *clparams.NetworkConfig) ([]byte, error) {
-	return AppendDecompressedMessage(nil, topicName, data, beacon, network)
+	if uint64(len(data)) > network.MaxCompressedPayloadSize() {
+		return nil, errCompressedTooLarge
+	}
+	return utils.DecompressSnappyWithLimit(data, MaxUncompressedSize(topicName, beacon, network))
 }
 
 // AppendDecompressedMessage is DecompressMessage that appends the decoded data to dst. On error dst is returned unchanged.

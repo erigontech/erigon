@@ -428,17 +428,17 @@ func (c *MockPeerDasIsDataAvailableCall) DoAndReturn(f func(uint64, common.Hash)
 }
 
 // PruneBelow mocks base method.
-func (m *MockPeerDas) PruneBelow(slot uint64) error {
+func (m *MockPeerDas) PruneBelow(ctx context.Context, slot uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PruneBelow", slot)
+	ret := m.ctrl.Call(m, "PruneBelow", ctx, slot)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // PruneBelow indicates an expected call of PruneBelow.
-func (mr *MockPeerDasMockRecorder) PruneBelow(slot any) *MockPeerDasPruneBelowCall {
+func (mr *MockPeerDasMockRecorder) PruneBelow(ctx, slot any) *MockPeerDasPruneBelowCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockPeerDas)(nil).PruneBelow), slot)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockPeerDas)(nil).PruneBelow), ctx, slot)
 	return &MockPeerDasPruneBelowCall{Call: call}
 }
 
@@ -454,13 +454,13 @@ func (c *MockPeerDasPruneBelowCall) Return(arg0 error) *MockPeerDasPruneBelowCal
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockPeerDasPruneBelowCall) Do(f func(uint64) error) *MockPeerDasPruneBelowCall {
+func (c *MockPeerDasPruneBelowCall) Do(f func(context.Context, uint64) error) *MockPeerDasPruneBelowCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockPeerDasPruneBelowCall) DoAndReturn(f func(uint64) error) *MockPeerDasPruneBelowCall {
+func (c *MockPeerDasPruneBelowCall) DoAndReturn(f func(context.Context, uint64) error) *MockPeerDasPruneBelowCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

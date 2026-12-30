@@ -41,9 +41,9 @@ type DataColumnStorage interface {
 	ColumnSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (bool, error)
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
 	// EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
-	EarliestStoredSlot() (slot uint64, found bool, err error)
+	EarliestStoredSlot(ctx context.Context) (slot uint64, found bool, err error)
 }
 
 type dataColumnStorageImpl struct {
@@ -274,8 +274,8 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
 	if err != nil {
-		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 		if errors.Is(err, ssz_snappy.ErrDecode) {
+			log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
 			return nil, os.ErrNotExist
 		}
 		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
@@ -460,9 +460,9 @@ func (s *dataColumnStorageImpl) scanSavedColumns(slot uint64, key columnKey) ([]
 	return savedColumns, nil
 }
 
-func (s *dataColumnStorageImpl) PruneBelow(slot uint64) error {
+func (s *dataColumnStorageImpl) PruneBelow(ctx context.Context, slot uint64) error {
 	log.Debug("pruning data column sidecars", "cutoff_slot", slot)
-	err := s.pruneBetween(0, slot)
+	err := s.pruneBetween(ctx, 0, slot)
 	floor := s.pruneFloor.Load() / subdivisionSlot
 	if err != nil {
 		s.earliest.removalFailed()
