@@ -33,6 +33,7 @@ import (
 	"github.com/erigontech/erigon/common/pool"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -173,6 +174,22 @@ func ReadCanonicalBlockRoot(tx kv.Tx, slot uint64) (common.Hash, error) {
 
 	copy(blockRoot[:], bRoot)
 	return blockRoot, nil
+}
+
+func ReadLastCanonicalBlockRootBefore(tx kv.Tx, slot uint64) (common.Hash, error) {
+	if slot == 0 {
+		return common.Hash{}, nil
+	}
+	roots, err := tx.Range(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(min(slot-1, math.MaxUint32)), nil, order.Desc, 1)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer roots.Close()
+	if !roots.HasNext() {
+		return common.Hash{}, nil
+	}
+	_, blockRoot, err := roots.Next()
+	return common.BytesToHash(blockRoot), err
 }
 
 func ReadCanonicalHead(tx kv.Tx) (uint64, common.Hash, error) {
@@ -347,6 +364,27 @@ func TruncateCanonicalChain(tx kv.RwTx, slot uint64) error {
 	})
 }
 
+func DeleteCanonicalRootsBetween(tx kv.RwTx, parentSlot, childSlot uint64) error {
+	if childSlot <= parentSlot+1 {
+		return nil
+	}
+	_, err := tx.DeleteRange(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(parentSlot+1), base_encoding.Encode64ToBytes4(childSlot), 0)
+	return err
+}
+
+func DeleteCanonicalRootsAboveParent(tx kv.RwTx, parentRoot common.Hash, slot uint64) error {
+	parentSlot, err := ReadBlockSlotByBlockRoot(tx, parentRoot)
+	if err != nil || parentSlot == nil {
+		return err
+	}
+	for i := *parentSlot + 1; i < slot; i++ {
+		if err := tx.Delete(kv.CanonicalBlockRoots, base_encoding.Encode64ToBytes4(i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func RangeBlockRoots(tx kv.Tx, fromSlot, toSlot uint64, fn func(slot uint64, beaconBlockRoot common.Hash) bool) error {
 	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
 	if err != nil {
@@ -446,7 +484,7 @@ func WriteBeaconBlockAndIndicies(tx kv.RwTx, block *cltypes.SignedBeaconBlock, c
 // and envelope signature tables, so one call never holds a long write transaction; periodic
 // callers delete the rest later.
 func PruneBlocks(tx kv.RwTx, to uint64) error {
-	if _, _, err := PruneBlocksLimit(tx, to, snaptype.CaplinMergeLimit); err != nil {
+	if _, _, err := PruneBlocksLimit(tx, 0, to, snaptype.CaplinMergeLimit); err != nil {
 		return err
 	}
 	return PruneExecutionPayloadEnvelopeSignatures(tx, to)
@@ -486,13 +524,13 @@ func PruneExecutionPayloadEnvelopeSignatures(tx kv.RwTx, to uint64) error {
 	}
 }
 
-func PruneBlocksLimit(tx kv.RwTx, to uint64, limit int) (deleted int, hasMore bool, err error) {
+func PruneBlocksLimit(tx kv.RwTx, from, to uint64, limit int) (deleted int, hasMore bool, err error) {
 	cursor, err := tx.RwCursor(kv.BeaconBlocks)
 	if err != nil {
 		return 0, false, err
 	}
 	defer cursor.Close()
-	for k, _, err := cursor.First(); ; k, _, err = cursor.Next() {
+	for k, _, err := cursor.Seek(dbutils.EncodeBlockNumber(from)); ; k, _, err = cursor.Next() {
 		if err != nil {
 			return deleted, false, err
 		}

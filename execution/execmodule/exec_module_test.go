@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
@@ -61,8 +62,10 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/contracts"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -135,6 +138,31 @@ type delayedSealEngine struct {
 	rules.Engine
 	started chan struct{}
 	release chan struct{}
+}
+
+// waitStopTxnProvider is behind the parent block until the wait for that block is stopped.
+type waitStopTxnProvider struct{ fetches int }
+
+func (p *waitStopTxnProvider) ProvideTxns(ctx context.Context, opts ...txnprovider.ProvideOption) ([]types.Transaction, error) {
+	p.fetches++
+	select {
+	case <-txnprovider.ApplyProvideOptions(opts...).ParentBlockWaitStop:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type delayedInitializeEngine struct {
+	rules.Engine
+	delay time.Duration
+}
+
+func (e *delayedInitializeEngine) Initialize(config *chain.Config, chain rules.ChainHeaderReader, header *types.Header,
+	state *state.TransactionState, syscall rules.SysCallCustom, logger log.Logger, tracer *tracing.Hooks,
+) error {
+	time.Sleep(e.delay)
+	return e.Engine.Initialize(config, chain, header, state, syscall, logger, tracer)
 }
 
 type doneObservedContext struct {
@@ -684,8 +712,35 @@ func TestValidateChainCanonicalNotExecutedAfterPrune(t *testing.T) {
 	insertStatus, err := m.InsertBlocks(ctx, []*types.Block{canonical})
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
-	_, err = m.ValidateChain(ctx, canonical)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonical)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
+}
+
+func TestValidateChainUnwindFailureIsError(t *testing.T) {
+	ctx := t.Context()
+	privKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	m := execmoduletester.New(t, execmoduletester.WithKey(privKey))
+	chainPack, err := m.GenerateChain(2, transferGen(t, privKey, common.Address{0x42}, 1_000))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[:1]))
+	side, err := m.GenerateChainFrom(chainPack.Blocks[0], 1, func(_ int, b *blockgen.BlockGen) {
+		transferGen(t, privKey, common.Address{0x43}, 2_000)(1, b)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertValidateAndUfc1By1(ctx, chainPack.Blocks[1:]))
+	m.ExecModule.WaitIdle(ctx)
+	insertStatus, err := m.InsertBlocks(ctx, side.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, insertStatus)
+
+	tip := chainPack.Blocks[1]
+	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Delete(kv.ChangeSets3, dbutils.BlockBodyKey(tip.NumberU64(), tip.Hash()))
+	}))
+	_, err = m.ValidateChain(ctx, side.Blocks[0])
+	require.ErrorContains(t, err, fmt.Sprintf("missing diffset for executed block %d", tip.NumberU64()))
 }
 
 // A re-sent side block that already passed validation is answered from the
@@ -749,7 +804,7 @@ func TestValidateChainResentSideBlockSkipsUnwind(t *testing.T) {
 
 // newChainPrunedBelowFinalizedTip executes blocks 1-4, finalizes block 4 and
 // waits for the background prune, after which an unwind to block 2 fails with
-// "too far unwind".
+// stagedsync.ErrTooDeepUnwind.
 func newChainPrunedBelowFinalizedTip(t *testing.T) (*execmoduletester.ExecModuleTester, *blockgen.ChainPack) {
 	t.Helper()
 	ctx := t.Context()
@@ -836,8 +891,9 @@ func TestValidateChainDoesNotTrustCanonicalMarkerAboveFinalized(t *testing.T) {
 		return nil
 	}))
 
-	_, err = m.ValidateChain(ctx, canonicalButUnexecuted)
-	require.ErrorContains(t, err, "too far unwind")
+	validation, err := m.ValidateChain(ctx, canonicalButUnexecuted)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusMissingSegment, validation.ValidationStatus)
 }
 
 // Regression for PR #21415: when state's commitBlock is ahead of TxNums.Last
@@ -1400,15 +1456,15 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 
 	// The pool deducts only intrinsic gas and cannot predict storage reads.
 	// The first call leaves too little gas for the second call's declared
-	// limit, or too little block access list space when the queues are full.
+	// limit, or the second call's declared cost leaves too little predicted
+	// balance for the successor although its actual cost is low.
 	for _, tc := range []struct {
 		name               string
 		genesis            *types.Genesis
 		replaceFirstInPool bool
 	}{
 		{"gas limit", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 10_000_000, Alloc: alloc(common.Ether)}, false},
-		{"block access list limit", pqRegistrationGenesis(0, 1024, alloc(common.Ether)), false},
-		{"predicted balance", pqRegistrationGenesis(0, 1024, alloc(0.032*common.Ether)), true},
+		{"predicted balance", &types.Genesis{Config: chain.TestChainOsakaConfig, GasLimit: 20_000_000, Alloc: alloc(0.033 * common.Ether)}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -1445,14 +1501,21 @@ func TestAssembleBlockRetriesAfterReplacement(t *testing.T) {
 				firstInPool = sign(0, common.Address{5}, params.TxGas, 4*common.GWei)
 			}
 			submitBatch(firstInPool, rejectedCall, successor)
-			submitBatch(replacement)
+			wantSecond := replacement
+			if tc.replaceFirstInPool {
+				// The second call executes cheaply, so the deferred successor
+				// is affordable once the pool offers it again.
+				wantSecond = rejectedCall
+			} else {
+				submitBatch(replacement)
+			}
 
 			block, err := m.GetAssembledBlock(ctx, id)
 			require.NoError(t, err)
 			txns := block.Transactions()
 			require.Len(t, txns, 3)
 			require.Equal(t, firstCall.Hash(), txns[0].Hash())
-			require.Equal(t, replacement.Hash(), txns[1].Hash())
+			require.Equal(t, wantSecond.Hash(), txns[1].Hash())
 			require.Equal(t, successor.Hash(), txns[2].Hash())
 			require.NoError(t, m.InsertValidateAndUfc1By1(ctx, []*types.Block{block}))
 		})
@@ -1878,6 +1941,39 @@ func TestGetAssembledBlockIncludesTxnsOnceTxPoolCatchesUpSoonAfterStop(t *testin
 		require.NoError(t, got.err)
 		require.NotNil(t, got.result.Block)
 		require.Len(t, got.result.Block.Block.Transactions(), 2)
+	})
+}
+
+func TestBuildStartsLate(t *testing.T) {
+	engine := &delayedInitializeEngine{Engine: merge.NewFaker(ethash.NewFaker())}
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges), execmoduletester.WithEngine(engine))
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(10_000), params.TxGas, m.Genesis.BaseFee(), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	txn.SetSender(accounts.InternAddress(m.Address))
+
+	// Every delay is longer than a stopped build waits for its provider to see the parent block.
+	build := func(t *testing.T, delay time.Duration, provider txnprovider.TxnProvider) (txns int) {
+		synctest.Test(t, func(t *testing.T) {
+			engine.delay = delay
+			payload := builder.NewBlockBuilder(t.Context(), m.BlockBuilder.Build, genesisBuildRequest(m, provider), time.Minute, time.Minute)
+			started := time.Now()
+			built, err := payload.Stop(t.Context())
+			require.NoError(t, err)
+			require.Equal(t, delay, time.Since(started))
+			txns = len(built.Block.Transactions())
+		})
+		return txns
+	}
+	t.Run("includes ready transactions", func(t *testing.T) {
+		require.Equal(t, 1, build(t, 700*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("executes nothing past the limit of a build that started on time", func(t *testing.T) {
+		require.Zero(t, build(t, 1100*time.Millisecond, &orderedTxnProvider{ordered: []types.Transaction{txn}}))
+	})
+	t.Run("does not wait for the parent block", func(t *testing.T) {
+		provider := &waitStopTxnProvider{}
+		require.Zero(t, build(t, 700*time.Millisecond, provider))
+		require.Equal(t, 1, provider.fetches)
 	})
 }
 
@@ -2646,6 +2742,43 @@ func TestGetPayloadBodiesServeBinaryTransactions(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, byRange, 1)
 		require.Equal(t, want.Transactions, byRange[0].Transactions, "byRange block %d", block.NumberU64())
+	}
+}
+
+// Unavailable bodies below the latest known block are served as null, also at the end of the
+// range; only the part of the range past the latest known block is left out.
+func TestGetBodiesByRangeUnavailableBodies(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(chain.AllProtocolChanges))
+	chainPack, err := m.GenerateChain(3, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chainPack))
+	err = m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chainPack.Blocks[:2] {
+			rawdb.DeleteBody(tx, block.Hash(), block.NumberU64())
+		}
+		return nil
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		start, count uint64
+		want         []bool // whether each served entry holds a body
+	}{
+		{start: 1, count: 2, want: []bool{false, false}},
+		{start: 1, count: 5, want: []bool{false, false, true}},
+		{start: 4, count: 2, want: []bool{}},
+	} {
+		raw, err := m.ExecModule.GetBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		payload, err := m.ExecModule.GetPayloadBodiesByRange(t.Context(), tc.start, tc.count)
+		require.NoError(t, err)
+		require.Len(t, raw, len(tc.want), "raw bodies %d+%d", tc.start, tc.count)
+		require.Len(t, payload, len(tc.want), "payload bodies %d+%d", tc.start, tc.count)
+		for i, present := range tc.want {
+			require.Equal(t, present, raw[i] != nil, "raw body %d", tc.start+uint64(i))
+			require.Equal(t, present, payload[i] != nil, "payload body %d", tc.start+uint64(i))
+		}
 	}
 }
 
@@ -3450,6 +3583,17 @@ func TestInsertBlocksBoundsBlockAccessIndexByTransactionCount(t *testing.T) {
 
 	_, err = m.InsertBlocks(t.Context(), []*types.Block{withNonceChangeAt(postExecutionIndex)})
 	require.NoError(t, err)
+}
+
+func TestInsertBlocksReportsMissingParentTotalDifficulty(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t)
+	chainPack, err := m.GenerateChain(2, nil)
+	require.NoError(t, err)
+	orphan := chainPack.Blocks[1]
+
+	_, err = m.InsertBlocks(t.Context(), []*types.Block{orphan})
+	require.EqualError(t, err, fmt.Sprintf("ethereumExecutionModule.InsertBlocks: parent's total difficulty not found with hash %x and height %d", orphan.ParentHash(), orphan.NumberU64()-1))
 }
 
 func TestInsertBlocksRejectsBlockAccessListHashMismatch(t *testing.T) {

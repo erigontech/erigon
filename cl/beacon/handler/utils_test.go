@@ -77,9 +77,10 @@ type handlerFixtureRow struct {
 }
 
 var handlerChainFixtures [clparams.ElectraVersion + 1]struct {
-	once   sync.Once
-	tables map[string][]handlerFixtureRow
-	err    error
+	once           sync.Once
+	tables         map[string][]handlerFixtureRow
+	firstBlockRoot common.Hash
+	err            error
 }
 
 func testNetworkConfig() *clparams.NetworkConfig {
@@ -132,7 +133,6 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 	for _, block := range blocks {
 		reader.U[block.Block.Slot] = block
 	}
-	firstBlockRoot, _ := blocks[0].Block.HashSSZ()
 	firstBlockHeader := blocks[0].SignedBeaconBlockHeader()
 
 	bcfg.InitializeForkSchedule()
@@ -151,6 +151,9 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 	antiquaryDir := t.TempDir()
 	// Nothing inside once.Do may stop the test: a done Once would hand later callers an empty fixture.
 	fixture.once.Do(func() {
+		if fixture.firstBlockRoot, fixture.err = blocks[0].Block.HashSSZ(); fixture.err != nil {
+			return
+		}
 		fixture.err = db.Update(ctx, func(tx kv.RwTx) error {
 			for _, block := range blocks {
 				if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
@@ -165,7 +168,7 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 		if fixture.err != nil {
 			return
 		}
-		a := antiquary.NewAntiquary(ctx, nil, preState, vt, &bcfg, datadir.New(antiquaryDir), nil, db, nil, nil, reader, syncedData, logger, true, true, false, false, nil)
+		a := antiquary.NewAntiquary(ctx, nil, preState, vt, &bcfg, datadir.New(antiquaryDir), nil, db, nil, nil, reader, syncedData, logger, true, true, false, false, 0, nil, nil)
 		if fixture.err = a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33); fixture.err != nil {
 			return
 		}
@@ -209,7 +212,7 @@ func setupTestingHandlerWithPeerHeads(t *testing.T, v clparams.StateVersion, log
 	ethClock := eth_clock.NewEthereumClock(genesisTime, genesisRoot, &bcfg)
 	blobStorage := blob_storage.NewBlobStore(blobDb, afero.NewMemMapFs())
 	columnStorage := blob_storage_mock.NewMockDataColumnStorage(ctrl)
-	require.NoError(t, blobStorage.WriteBlobSidecars(ctx, firstBlockRoot, []*cltypes.BlobSidecar{
+	require.NoError(t, blobStorage.WriteBlobSidecars(ctx, fixture.firstBlockRoot, []*cltypes.BlobSidecar{
 		{
 			Index:                    0,
 			Blob:                     cltypes.Blob{byte(1)},

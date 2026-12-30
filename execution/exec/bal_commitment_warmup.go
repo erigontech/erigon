@@ -405,20 +405,25 @@ func prefetchKeys(ctx context.Context, db kv.RoDB, ttx kv.TemporalTx, domain kv.
 	return first
 }
 
-// firstFailure returns the first error that is a real read failure (not an incomplete batch or a cancellation),
-// else the first non-nil one.
+// firstFailure returns the first error that is a real read failure (not an incomplete batch, a cancellation or a
+// read permit refusal), else the first non-nil one.
 func firstFailure(errs ...error) error {
 	for _, err := range errs {
-		if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) && !commonerrors.IsOnlyCanceled(err) {
+		if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) && !warmupSkipped(err) {
 			return err
 		}
 	}
 	return cmp.Or(errs...)
 }
 
-// logBatchPrefetch logs a finished batch prefetch; a cancelled one is not logged.
+// warmupSkipped reports an error made only of cancels and read permit refusals: the warmup stopped, nothing failed.
+func warmupSkipped(err error) bool {
+	return commonerrors.IsOnly(err, context.Canceled, kv.ErrReadTxLimitExceeded)
+}
+
+// logBatchPrefetch logs a finished batch prefetch; a skipped one is not logged.
 func logBatchPrefetch(ctx context.Context, what string, keys int, started time.Time, err error) {
-	if commonerrors.IsOnlyCanceled(err) || err == nil && ctx.Err() != nil {
+	if warmupSkipped(err) || err == nil && ctx.Err() != nil {
 		return
 	}
 	if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) {
@@ -507,10 +512,7 @@ func prefetchBALCommitmentV3(ctx context.Context, db kv.RoDB, hashedKeys [][]byt
 
 // v3TrieKeys returns the distinct v3 node keys of the flat levels of the paths of hashedKeys.
 func v3TrieKeys(hashedKeys [][]byte) [][]byte {
-	var keys [][]byte
-	for _, hk := range hashedKeys {
-		keys = commitmentv3.PathNodeKeys(keys, hk, prefetchFlatDepth)
-	}
+	keys := commitmentv3.BatchPathNodeKeys(hashedKeys, prefetchFlatDepth)
 	slices.SortFunc(keys, bytes.Compare)
 	return slices.CompactFunc(keys, bytes.Equal)
 }

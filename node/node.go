@@ -33,10 +33,10 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/gofrs/flock"
-	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -189,7 +189,6 @@ func (n *Node) doClose(errs []error) error {
 	// Release instance directory lock.
 	n.closeDataDir()
 
-	// Unblock n.Wait.
 	close(n.stop)
 
 	// Report any errors that might have occurred.
@@ -272,9 +271,8 @@ func (n *Node) closeDataDir() {
 	}
 }
 
-// Wait blocks until the node is closed.
-func (n *Node) Wait() {
-	<-n.stop
+func (n *Node) Done() <-chan struct{} {
+	return n.stop
 }
 
 // RegisterLifecycle registers the given Lifecycle on the node.
@@ -333,7 +331,7 @@ func OpenDatabase(ctx context.Context, config *nodecfg.Config, label kv.Label, n
 
 	logger.Info("Opening Database", "label", name, "path", dbPath)
 	openFunc := func(exclusive bool) (kv.RwDB, error) {
-		roTxsLimiter := semaphore.NewWeighted(httpcfg.RoTxsLimit(
+		roTxsLimiter := concurrent.NewSemaphore(httpcfg.RoTxsLimit(
 			config.Http.DBReadConcurrency,
 			execWorkerCount(config),
 			v2.ParallelCommitmentReadTxs()+v3.BranchPrefetchWorkers(),

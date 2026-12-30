@@ -226,7 +226,8 @@ func (dks *PubSubDecryptionKeysSource) initGossipSub(ctx context.Context, host h
 		}
 		// In order to be able to participate in the gossipsub,
 		// a peer has to be PX'ed by a bootstrap node - this is only
-		// possible if the AcceptPXThreshold peer-score is reached.
+		// possible if the AcceptPXThreshold peer-score is reached and
+		// the PRUNE with the PX answers a GRAFT that we sent.
 
 		// NOTE: we have yet to determine a value that is
 		// sufficient to reach the AcceptPXThreshold most of the time,

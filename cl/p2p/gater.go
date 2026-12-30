@@ -23,8 +23,9 @@ var privateCIDRList = []string{
 }
 
 type Gater struct {
-	filter     *multiaddr.Filters
-	dialPolicy atomic.Pointer[func(peer.ID) bool]
+	filter       *multiaddr.Filters
+	dialPolicy   atomic.Pointer[func(peer.ID) bool]
+	refusePolicy atomic.Pointer[func(peer.ID) bool]
 }
 
 func NewGater(cfg *P2PConfig) (g *Gater, err error) {
@@ -38,6 +39,10 @@ func NewGater(cfg *P2PConfig) (g *Gater, err error) {
 
 func (g *Gater) SetDialPolicy(dialable func(peer.ID) bool) {
 	g.dialPolicy.Store(&dialable)
+}
+
+func (g *Gater) SetRefusePolicy(refused func(peer.ID) bool) {
+	g.refusePolicy.Store(&refused)
 }
 
 // InterceptPeerDial tests whether we're permitted to Dial the specified peer.
@@ -70,8 +75,12 @@ func (g *Gater) InterceptAccept(n network.ConnMultiaddrs) (allow bool) {
 // This is called by the upgrader, after it has performed the security
 // handshake, and before it negotiates the muxer, or by the directly by the
 // transport, at the exact same checkpoint.
-func (g *Gater) InterceptSecured(_ network.Direction, _ peer.ID, _ network.ConnMultiaddrs) (allow bool) {
-	return true
+func (g *Gater) InterceptSecured(dir network.Direction, p peer.ID, _ network.ConnMultiaddrs) (allow bool) {
+	if dir != network.DirInbound {
+		return true
+	}
+	refused := g.refusePolicy.Load()
+	return refused == nil || !(*refused)(p)
 }
 
 // InterceptUpgraded tests whether a fully capable connection is allowed.

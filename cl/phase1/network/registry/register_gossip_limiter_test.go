@@ -129,6 +129,10 @@ func TestMessageAfterIgnoredMessagesFromThePeerIsProcessed(t *testing.T) {
 			m.dataColumnSidecar.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.DataColumnSidecar]).AnyTimes()
 			m.dataColumnSidecar.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.DataColumnSidecar](processed)).AnyTimes()
 		}},
+		{clgossip.TopicNameExecutionPayload, func(m *registryServiceMocks, processed *int) {
+			m.executionPayload.EXPECT().DecodeGossipMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(decodeNew[cltypes.SignedExecutionPayloadEnvelope]).AnyTimes()
+			m.executionPayload.EXPECT().ProcessMessage(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(ignoreUntilReal[cltypes.SignedExecutionPayloadEnvelope](processed)).AnyTimes()
+		}},
 	} {
 		t.Run(tc.topic, func(t *testing.T) {
 			gm, m := newGossipManagerWithOneService(t, tc.topic, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)
@@ -193,7 +197,7 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 	m.attestation.EXPECT().Names().Return(names(clgossip.TopicNameBeaconAttestation(0)))
 	m.blob.EXPECT().Names().Return(nil)
 	m.dataColumnSidecar.EXPECT().Names().Return(names(clgossip.TopicNameDataColumnSidecar(0)))
-	m.executionPayload.EXPECT().Names().Return(nil)
+	m.executionPayload.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayload))
 	m.payloadAttestation.EXPECT().Names().Return(nil)
 	m.proposerPreferences.EXPECT().Names().Return(nil)
 	m.executionPayloadBid.EXPECT().Names().Return(names(clgossip.TopicNameExecutionPayloadBid))
@@ -208,8 +212,6 @@ func newGossipManagerWithOneService(t *testing.T, topic string, forkChoice forkc
 	return gm, m
 }
 
-// Attester slashing signatures are verified under the fork-choice write lock, so one peer must not get an unbounded
-// number of slashings into that path.
 func TestAttesterSlashingsFromOnePeerAreLimited(t *testing.T) {
 	freezePeerLimiterClock(t)
 	gm, m := newGossipManagerWithOneService(t, clgossip.TopicNameAttesterSlashing, forkchoice_mock.NewForkChoiceStorageMock(t), anyPublishedHead, 0)

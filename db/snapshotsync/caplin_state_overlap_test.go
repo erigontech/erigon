@@ -120,9 +120,6 @@ func openTestCaplinStateSnapshots(t *testing.T, dirs datadir.Dirs, table string,
 	return s
 }
 
-// A genesis-rooted superset that fully covers an interior/trailing subset must not
-// appear as two separate covered ranges: DirtySegmentLess sorts the superset first,
-// so the interior subset is the case the visible-list subset check must still hide.
 func TestCaplinStateRecalcHidesInteriorSubset(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
@@ -133,7 +130,7 @@ func TestCaplinStateRecalcHidesInteriorSubset(t *testing.T) {
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 
-	ranges := s.coveredRangesForType(table)
+	ranges := s.visibleRangesForType(table)
 	require.Len(t, ranges, 1, "interior subset must be hidden by the covering superset")
 	require.Equal(t, Range{from: 0, to: 150_000}, ranges[0])
 }
@@ -196,6 +193,7 @@ func TestCaplinStateRemoveOverlapsUnindexedSuperset(t *testing.T) {
 	subSeg, _ := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	supSeg, supIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 100_000, logger)
 	require.NoError(t, dir2.RemoveFile(supIdx))
+	writeCaplinStateSegment(t, supSeg, 100_000)
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 	require.NoError(t, s.BuildMissingIndices(t.Context(), logger))
@@ -212,7 +210,8 @@ func TestCaplinStateBuildMissingIndicesRebuildsCorruptIndex(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	table := kv.PendingDepositsDump
 
-	_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+	segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+	writeCaplinStateSegment(t, segPath, 50_000)
 	require.NoError(t, os.WriteFile(idxPath, []byte("not an index"), 0o600))
 
 	s := NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dirs, SnapshotTypes{
@@ -240,7 +239,8 @@ func TestCaplinStateBuildMissingIndicesWithGlobPath(t *testing.T) {
 			dirs := datadir.New(filepath.Join(t.TempDir(), "dd[1]"))
 			table := kv.PendingDepositsDump
 
-			_, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+			segPath, idxPath := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
+			writeCaplinStateSegment(t, segPath, 50_000)
 			if tc.idxData == nil {
 				require.NoError(t, dir2.RemoveFile(idxPath))
 			} else {
@@ -362,6 +362,7 @@ func TestCaplinStateRemoveOverlapsKeepsSubsetWithoutIndexedSuperset(t *testing.T
 	subSeg, subIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
 	supSeg, supIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 100_000, logger)
 	require.NoError(t, dir2.RemoveFile(supIdx))
+	writeCaplinStateSegment(t, supSeg, 100_000)
 
 	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
 	require.NoError(t, s.RemoveOverlaps(nil))
@@ -369,7 +370,7 @@ func TestCaplinStateRemoveOverlapsKeepsSubsetWithoutIndexedSuperset(t *testing.T
 	require.FileExists(t, subSeg, "the indexed subset is the only readable copy of [0,50k)")
 	require.FileExists(t, subIdx)
 	require.FileExists(t, supSeg)
-	require.Equal(t, []Range{{from: 0, to: 50_000}}, s.coveredRangesForType(table))
+	require.Empty(t, missingRanges(s.coveredRangesForType(table), 100_000))
 }
 
 // The visible set serves the newest of two equal-range versions, so overlap removal must

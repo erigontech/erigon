@@ -1273,6 +1273,7 @@ func (t *PoolTestSuite) TestElectraAggregateIsNotServedWhileItsSignatureIsInfini
 	aggregates := pool.Aggregates()
 	t.Require().Len(aggregates, 1)
 	t.Equal(common.Bytes96(other), aggregates[0].Signature)
+	t.Equal(byte(0b00001111), aggregates[0].AggregationBits.Bytes()[0])
 	t.Equal(common.Bytes96(other), pool.GetAggregatationByRootAndCommittee(root, 5, 10).Signature)
 }
 

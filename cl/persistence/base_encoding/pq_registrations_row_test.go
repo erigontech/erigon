@@ -100,12 +100,41 @@ func TestCheckFullPQRegistrationsRowRejectsFlippedBits(t *testing.T) {
 	require.NoError(t, err)
 	encoder, err := zstd.NewWriter(nil)
 	require.NoError(t, err)
-	row := append([]byte{PQRegistrationsRowFull}, encoder.EncodeAll(ssz, nil)...)
+	row := append(AppendPQRegistrationsRowHeader(nil, PQRegistrationsRowFull, PQRegistrationsNoPreviousRow), encoder.EncodeAll(ssz, nil)...)
 	require.NoError(t, CheckFullPQRegistrationsRow(row, 1000, 10))
 
 	for _, pos := range []int{len(row) / 4, len(row) / 2, 3 * len(row) / 4, len(row) - 5, len(row) - 1} {
 		flipped := slices.Clone(row)
 		flipped[pos] ^= 1
 		require.Error(t, CheckFullPQRegistrationsRow(flipped, 1000, 10), "bit flipped at %d of %d", pos, len(row))
+	}
+}
+
+func TestParsePQRegistrationsRow(t *testing.T) {
+	for _, kind := range []byte{PQRegistrationsRowFull, PQRegistrationsRowDiff} {
+		for _, previous := range []uint64{0, 1537, PQRegistrationsNoPreviousRow} {
+			row := append(AppendPQRegistrationsRowHeader(nil, kind, previous), 7, 8, 9)
+			gotKind, gotPrevious, compressed, err := ParsePQRegistrationsRow(row)
+			require.NoError(t, err)
+			require.Equal(t, kind, gotKind)
+			require.Equal(t, previous, gotPrevious)
+			require.Equal(t, []byte{7, 8, 9}, compressed)
+		}
+	}
+}
+
+func TestParsePQRegistrationsRowRejectsBadRows(t *testing.T) {
+	valid := AppendPQRegistrationsRowHeader(nil, PQRegistrationsRowFull, 5)
+	for n := range len(valid) {
+		_, _, _, err := ParsePQRegistrationsRow(valid[:n])
+		require.Error(t, err, "%d bytes", n)
+		_, err = DecompressPQRegistrationsRow(valid[:n])
+		require.Error(t, err, "%d bytes", n)
+	}
+	for _, kind := range []byte{0, 1, 2, 5, 255} {
+		row := AppendPQRegistrationsRowHeader(nil, kind, 5)
+		_, _, _, err := ParsePQRegistrationsRow(row)
+		require.ErrorContains(t, err, "unknown PQ registrations row kind", "kind %d", kind)
+		require.Error(t, CheckPQRegistrationsRow(row, 10, 10), "kind %d", kind)
 	}
 }

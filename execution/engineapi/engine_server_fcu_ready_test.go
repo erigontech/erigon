@@ -23,7 +23,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -141,74 +141,74 @@ func TestForkchoiceUpdatedSwitchBackDuringCommit(t *testing.T) {
 // payload id just because the execution module is briefly busy with the previous head's
 // background flush/commit/prune.
 func TestForkchoiceUpdatedWithAttributesWaitsOutPostForkchoiceWork(t *testing.T) {
-	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		header := makeParentHeader(1000)
+		headHash := header.Hash()
+		headNumber := header.Number.Uint64()
 
-	header := makeParentHeader(1000)
-	headHash := header.Hash()
-	headNumber := header.Number.Uint64()
+		var assembleCalls int
+		stub := &stubExecutionModule{
+			getHeaderFunc: getHeaderReturning(headHash, header),
+			headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
+				return &headNumber, nil
+			},
+			updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
+				return execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess, LatestValidHash: headHash}, nil
+			},
+			assembleBlockFunc: func(context.Context, *builder.Parameters) (execmodule.AssembleBlockResult, error) {
+				assembleCalls++
+				return execmodule.AssembleBlockResult{PayloadID: 7}, nil
+			},
+		}
+		// Exceeds the readiness budget without payload attributes, but fits the budget with them.
+		module := &busyUntilModule{stubExecutionModule: stub, busyFor: 600 * time.Millisecond}
 
-	var assembleCalls int
-	stub := &stubExecutionModule{
-		getHeaderFunc: getHeaderReturning(headHash, header),
-		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
-			return &headNumber, nil
-		},
-		updateForkChoiceFunc: func(context.Context, common.Hash, common.Hash, common.Hash) (execmodule.ForkChoiceResult, error) {
-			return execmodule.ForkChoiceResult{Status: execmodule.ExecutionStatusSuccess, LatestValidHash: headHash}, nil
-		},
-		assembleBlockFunc: func(context.Context, *builder.Parameters) (execmodule.AssembleBlockResult, error) {
-			assembleCalls++
-			return execmodule.AssembleBlockResult{PayloadID: 7}, nil
-		},
-	}
-	// Exceeds the readiness budget without payload attributes, but fits the budget with them.
-	module := &busyUntilModule{stubExecutionModule: stub, busyFor: 600 * time.Millisecond}
+		cfg := preCancunChainConfig()
+		ctx := context.Background()
+		downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, true, true, nil, nil, 0, 0)
 
-	cfg := preCancunChainConfig()
-	ctx := context.Background()
-	downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
-	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, true, true, nil, nil, 0, 0)
-
-	resp, err := srv.forkchoiceUpdated(ctx, &engine_types.ForkChoiceState{HeadHash: headHash}, &engine_types.PayloadAttributes{
-		Timestamp:             hexutil.Uint64(header.Time + 12),
-		PrevRandao:            common.Hash{0xaa},
-		SuggestedFeeRecipient: common.HexToAddress("0x1111111111111111111111111111111111111111"),
-		Withdrawals:           []*types.Withdrawal{},
-	}, clparams.CapellaVersion)
-	require.NoError(t, err)
-	require.Equal(t, engine_types.ValidStatus, resp.PayloadStatus.Status, "a known, valid head must not be reported as SYNCING while the module finishes background work")
-	require.NotNil(t, resp.PayloadId, "the payload build request must not be dropped")
-	require.Equal(t, 1, assembleCalls)
+		resp, err := srv.forkchoiceUpdated(ctx, &engine_types.ForkChoiceState{HeadHash: headHash}, &engine_types.PayloadAttributes{
+			Timestamp:             hexutil.Uint64(header.Time + 12),
+			PrevRandao:            common.Hash{0xaa},
+			SuggestedFeeRecipient: common.HexToAddress("0x1111111111111111111111111111111111111111"),
+			Withdrawals:           []*types.Withdrawal{},
+		}, clparams.CapellaVersion)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.ValidStatus, resp.PayloadStatus.Status, "a known, valid head must not be reported as SYNCING while the module finishes background work")
+		require.NotNil(t, resp.PayloadId, "the payload build request must not be dropped")
+		require.Equal(t, 1, assembleCalls)
+	})
 }
 
 // TestForkchoiceUpdatedWithoutAttributesStillAnswersSyncingQuickly pins the other side of the
 // longer wait: a plain head update loses nothing by answering SYNCING, so it keeps the short
 // readiness budget instead of holding the consensus client for a slot.
 func TestForkchoiceUpdatedWithoutAttributesStillAnswersSyncingQuickly(t *testing.T) {
-	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		header := makeParentHeader(1000)
+		headHash := header.Hash()
+		headNumber := header.Number.Uint64()
 
-	header := makeParentHeader(1000)
-	headHash := header.Hash()
-	headNumber := header.Number.Uint64()
+		stub := &stubExecutionModule{
+			getHeaderFunc: getHeaderReturning(headHash, header),
+			headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
+				return &headNumber, nil
+			},
+		}
+		module := &busyUntilModule{stubExecutionModule: stub, busyFor: 5 * time.Second}
 
-	stub := &stubExecutionModule{
-		getHeaderFunc: getHeaderReturning(headHash, header),
-		headerNumberFunc: func(context.Context, common.Hash) (*uint64, error) {
-			return &headNumber, nil
-		},
-	}
-	module := &busyUntilModule{stubExecutionModule: stub, busyFor: 5 * time.Second}
+		cfg := preCancunChainConfig()
+		ctx := context.Background()
+		downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
+		srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, true, true, nil, nil, 0, 0)
 
-	cfg := preCancunChainConfig()
-	ctx := context.Background()
-	downloader := engine_block_downloader.NewEngineBlockDownloader(ctx, log.New(), module, nil, nil, cfg, ethconfig.Sync{}, nil)
-	srv := NewEngineServer(log.New(), cfg, module, downloader, false, false, true, true, nil, nil, 0, 0)
-
-	start := time.Now()
-	resp, err := srv.forkchoiceUpdated(ctx, &engine_types.ForkChoiceState{HeadHash: headHash}, nil, clparams.CapellaVersion)
-	require.NoError(t, err)
-	require.Equal(t, engine_types.SyncingStatus, resp.PayloadStatus.Status)
-	require.Less(t, time.Since(start), 2*time.Second)
+		start := time.Now()
+		resp, err := srv.forkchoiceUpdated(ctx, &engine_types.ForkChoiceState{HeadHash: headHash}, nil, clparams.CapellaVersion)
+		require.NoError(t, err)
+		require.Equal(t, engine_types.SyncingStatus, resp.PayloadStatus.Status)
+		require.Less(t, time.Since(start), 2*time.Second)
+	})
 }
 
 // TestAttributesReadinessWaitCapsLongSlotChains pins the chain-agnostic formula: a chain's own
@@ -329,24 +329,24 @@ func TestWaitForResponseDoesNotCallBackAfterDeadline(t *testing.T) {
 // is done, even when a poll tick is ready at the same moment. select picks randomly among ready
 // cases, so the scenario is repeated to make a missing check fail reliably.
 func TestWaitForResponseDoesNotCallBackAfterCancellation(t *testing.T) {
-	t.Parallel()
-
-	for range 20 {
-		ctx, cancel := context.WithCancel(context.Background())
-		calls := 0
-		busy, err := waitForResponse(ctx, time.Minute, func() (bool, error) {
-			calls++
-			if calls == 2 {
-				cancel()
-				time.Sleep(20 * time.Millisecond) // lets the next tick become ready too
-			}
-			return true, nil
-		})
-		cancel()
-		require.NoError(t, err)
-		require.True(t, busy)
-		require.Equal(t, 2, calls, "a callback must not start after cancellation")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		for range 20 {
+			ctx, cancel := context.WithCancel(context.Background())
+			calls := 0
+			busy, err := waitForResponse(ctx, time.Minute, func() (bool, error) {
+				calls++
+				if calls == 2 {
+					cancel()
+					time.Sleep(20 * time.Millisecond) // lets the next tick become ready too
+				}
+				return true, nil
+			})
+			cancel()
+			require.NoError(t, err)
+			require.True(t, busy)
+			require.Equal(t, 2, calls, "a callback must not start after cancellation")
+		}
+	})
 }
 
 func TestMempoolWarmupFlagOff(t *testing.T) {

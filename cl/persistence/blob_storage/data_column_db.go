@@ -3,13 +3,13 @@ package blob_storage
 import (
 	"cmp"
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -29,6 +29,8 @@ const (
 	legacyDataColumnSidecarFixedSize = 772
 )
 
+var ErrColumnUnreadable = fmt.Errorf("%w: stored column cannot be read", os.ErrNotExist)
+
 //go:generate mockgen -typed=true -destination=./mock_services/data_column_storage_mock.go -package=mock_services . DataColumnStorage
 type DataColumnStorage interface {
 	WriteColumnSidecars(ctx context.Context, blockRoot common.Hash, columnIndex int64, columnData *cltypes.DataColumnSidecar) error
@@ -40,18 +42,19 @@ type DataColumnStorage interface {
 	ColumnSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (bool, error)
 	WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error // Used for P2P networking
 	GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
 	// EarliestStoredSlot returns the slot of the earliest stored column; found is false when none is stored.
-	EarliestStoredSlot() (slot uint64, found bool, err error)
+	EarliestStoredSlot(ctx context.Context) (slot uint64, found bool, err error)
 }
 
 type dataColumnStorageImpl struct {
 	bucketStore
-	slotLocks
+	roots              keyedLocks[common.Hash]
 	beaconChainConfig  *clparams.BeaconChainConfig
 	emitters           *beaconevents.EventEmitter
 	bitmaps            *columnBitmaps
 	warnedCorruptPacks sync.Map
+	packRevision       atomic.Uint64
 	earliest           earliestCache
 }
 
@@ -62,15 +65,7 @@ func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConf
 		bitmaps:           newColumnBitmaps(maxColumnBitmaps),
 	}
 	impl.bucketStore.init(fs)
-	impl.slotLocks.initLocks()
 	return impl
-}
-
-// forRoot stripes by block root, not slot: a root's files are named by its bucket and root
-// alone, so callers passing different slots of one bucket must still serialize, or a scan
-// could seed a bitmap around a write or remove of the same root.
-func (s *dataColumnStorageImpl) forRoot(root common.Hash) *sync.RWMutex {
-	return &s.locks[binary.LittleEndian.Uint64(root[:8])%rwLocksCount]
 }
 
 func (s *dataColumnStorageImpl) columnKey(slot uint64, root common.Hash) columnKey {
@@ -133,9 +128,7 @@ func (s *dataColumnStorageImpl) WriteColumnSidecarsBatch(ctx context.Context, bl
 
 func (s *dataColumnStorageImpl) writeColumns(blockRoot common.Hash, slot uint64, entries []batchEntry, sidecars []*cltypes.DataColumnSidecar, sendEvent bool) error {
 	created, err := func() ([]int, error) {
-		lock := s.forRoot(blockRoot)
-		lock.Lock()
-		defer lock.Unlock()
+		defer s.roots.lock(blockRoot).unlock()
 		if !s.startWrite(slot) {
 			return nil, nil
 		}
@@ -170,11 +163,9 @@ type batchEntry struct {
 // writeMissingAdmitted stores the entries that are not stored yet, skipping the rest: all in one new pack file
 // when the root has no pack and the batch qualifies, else as loose files renamed into place only after all are
 // fsynced. existing and created hold positions into entries, also when err is set; entries left out of both
-// were not stored. The caller holds startWrite and the stripe lock that serializes writes of these files.
+// were not stored. The caller holds startWrite and the root lock.
 func (s *dataColumnStorageImpl) writeMissingAdmitted(slot uint64, root common.Hash, entries []batchEntry) (existing, created []int, err error) {
-	l := s.forBucket(slot / subdivisionSlot)
-	l.RLock()
-	defer l.RUnlock()
+	defer s.bucketLocks.rlock(slot / subdivisionSlot).runlock()
 	pk, packErr := s.openPack(slot, root)
 	if packErr != nil {
 		pk = &pack{}
@@ -282,20 +273,58 @@ func (s *dataColumnStorageImpl) ReadColumnSidecarByColumnIndex(ctx context.Conte
 	version := s.beaconChainConfig.GetCurrentStateVersion(slot / s.beaconChainConfig.SlotsPerEpoch)
 	err = ssz_snappy.DecodeAndReadNoForkDigest(r, data, version)
 	if err == nil && data.Index != column {
-		err = fmt.Errorf("stored sidecar holds column %d", data.Index)
+		err = fmt.Errorf("%w: stored sidecar holds column %d", ssz_snappy.ErrDecode, data.Index)
 	}
 	if err != nil {
-		log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
-		return nil, os.ErrNotExist
+		if errors.Is(err, ssz_snappy.ErrDecode) {
+			log.Warn("[blob_storage] discarding undecodable column sidecar", "slot", slot, "block_root", blockRoot.String(), "column", column, "err", err)
+			return nil, os.ErrNotExist
+		}
+		return nil, fmt.Errorf("%w: %w", ErrColumnUnreadable, err)
 	}
-	// BlockRoot and Slot are not part of SSZ schema, set them from parameters
 	data.BlockRoot = blockRoot
 	data.Slot = slot
 	return data, nil
 }
 
-// A loose file takes precedence over the pack.
+type ColumnResponse struct {
+	store    DataColumnStorage
+	slot     uint64
+	root     common.Hash
+	revision uint64
+	pk       *pack
+}
+
+func NewColumnResponse(store DataColumnStorage) *ColumnResponse {
+	return &ColumnResponse{store: store}
+}
+
+func (r *ColumnResponse) Close() {
+	r.pk.Close()
+	r.pk = nil
+}
+
+func (r *ColumnResponse) openPack(s *dataColumnStorageImpl, slot uint64, root common.Hash) (*pack, error) {
+	revision := s.packRevision.Load()
+	if r.pk != nil && r.root == root && r.slot == slot && r.revision == revision &&
+		slot/subdivisionSlot >= s.pruneFloor.Load()/subdivisionSlot {
+		return r.pk, nil
+	}
+	r.Close()
+	pk, err := s.openPack(slot, root)
+	if pk != nil && pk.File != nil {
+		r.pk, r.slot, r.root, r.revision = pk, slot, root, revision
+	}
+	return pk, err
+}
+
 func (s *dataColumnStorageImpl) openColumn(slot uint64, root common.Hash, idx uint64) (io.ReadSeeker, io.Closer, error) {
+	var response ColumnResponse
+	return response.openColumn(s, slot, root, idx)
+}
+
+// A loose file takes precedence over the pack.
+func (r *ColumnResponse) openColumn(s *dataColumnStorageImpl, slot uint64, root common.Hash, idx uint64) (io.ReadSeeker, io.Closer, error) {
 	_, file := s.path(slot, root, idx)
 	fh, err := s.fs.Open(file)
 	if err == nil {
@@ -304,33 +333,29 @@ func (s *dataColumnStorageImpl) openColumn(slot uint64, root common.Hash, idx ui
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, nil, err
 	}
-	pk, packErr := s.openPack(slot, root)
+	pk, packErr := r.openPack(s, slot, root)
 	if packErr != nil {
 		return nil, nil, packErr
 	}
 	frame, ok := pk.frame(idx)
 	if !ok {
-		pk.Close()
+		r.Close()
 		return nil, nil, err
 	}
 	return io.NewSectionReader(pk, int64(frame.off), int64(frame.n)), pk, nil
 }
 
-func (s *dataColumnStorageImpl) hasColumn(slot uint64, root common.Hash, idx uint64) (bool, error) {
-	if stored, err := s.exists(slot, root, idx); stored || err != nil {
-		return stored, err
-	}
-	pk, err := s.openPack(slot, root)
-	if err != nil {
-		return false, err
-	}
-	defer pk.Close()
-	_, ok := pk.frame(idx)
-	return ok, nil
+func (s *dataColumnStorageImpl) ColumnSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (bool, error) {
+	response := NewColumnResponse(s)
+	defer response.Close()
+	return response.Exists(ctx, slot, blockRoot, uint64(columnIndex))
 }
 
-func (s *dataColumnStorageImpl) ColumnSidecarExists(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndex int64) (bool, error) {
-	column := uint64(columnIndex)
+func (r *ColumnResponse) Exists(ctx context.Context, slot uint64, blockRoot common.Hash, column uint64) (bool, error) {
+	s, ok := r.store.(*dataColumnStorageImpl)
+	if !ok {
+		return r.store.ColumnSidecarExists(ctx, slot, blockRoot, int64(column))
+	}
 	// Called per column from gossip and peer-DAS, so it must not queue behind a prune waiting
 	// on pruneMutex. A prune that raises the floor after this load removes the bucket after
 	// the answer, as it would after a stat.
@@ -339,16 +364,22 @@ func (s *dataColumnStorageImpl) ColumnSidecarExists(ctx context.Context, slot ui
 			return stored, nil
 		}
 	}
-	return s.hasColumn(slot, blockRoot, column)
+	if stored, err := s.exists(slot, blockRoot, column); stored || err != nil {
+		return stored, err
+	}
+	pk, err := r.openPack(s, slot, blockRoot)
+	if err != nil {
+		return false, err
+	}
+	_, exists := pk.frame(column)
+	return exists, nil
 }
 
 func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot uint64, blockRoot common.Hash, columnIndices ...int64) error {
 	if len(columnIndices) == 0 {
 		return nil
 	}
-	lock := s.forRoot(blockRoot)
-	lock.Lock()
-	defer lock.Unlock()
+	defer s.roots.lock(blockRoot).unlock()
 	deleted := false
 	defer func() {
 		if deleted {
@@ -383,6 +414,9 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 		s.bitmaps.forget(blockRoot)
 	}
 	dropped, err := s.dropFromPack(slot, blockRoot, drop)
+	if dropped {
+		s.packRevision.Add(1)
+	}
 	deleted = deleted || dropped
 	if err != nil && firstErr == nil {
 		firstErr = fmt.Errorf("failed to remove column sidecars from the pack: %w", err)
@@ -403,11 +437,23 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 // WriteStream re-encodes a pre-Gloas sidecar stored with the 17-hash inclusion proof, so peers get the canonical layout,
 // and copies every other file as stored.
 func (s *dataColumnStorageImpl) WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error {
-	fh, closer, err := s.openColumn(slot, blockRoot, idx)
+	response := NewColumnResponse(s)
+	defer response.Close()
+	return response.WriteStream(w, slot, blockRoot, idx)
+}
+
+func (r *ColumnResponse) WriteStream(w io.Writer, slot uint64, blockRoot common.Hash, idx uint64) error {
+	s, ok := r.store.(*dataColumnStorageImpl)
+	if !ok {
+		return r.store.WriteStream(w, slot, blockRoot, idx)
+	}
+	fh, closer, err := r.openColumn(s, slot, blockRoot, idx)
 	if err != nil {
 		return err
 	}
-	defer closer.Close()
+	if closer != r.pk {
+		defer closer.Close()
+	}
 	version := s.beaconChainConfig.GetCurrentStateVersion(slot / s.beaconChainConfig.SlotsPerEpoch)
 	if version < clparams.GloasVersion {
 		length, err := ssz_snappy.ReadUvarint(fh)
@@ -431,9 +477,7 @@ func (s *dataColumnStorageImpl) WriteStream(w io.Writer, slot uint64, blockRoot 
 
 // GetSavedColumnIndex returns the list of saved column indices for the given slot and block root.
 func (s *dataColumnStorageImpl) GetSavedColumnIndex(ctx context.Context, slot uint64, blockRoot common.Hash) ([]uint64, error) {
-	lock := s.forRoot(blockRoot)
-	lock.RLock()
-	defer lock.RUnlock()
+	defer s.roots.rlock(blockRoot).runlock()
 	key := s.columnKey(slot, blockRoot)
 	if !s.startWrite(slot) {
 		return s.scanSavedColumns(slot, key)
@@ -473,9 +517,9 @@ func (s *dataColumnStorageImpl) scanSavedColumns(slot uint64, key columnKey) ([]
 	return savedColumns, nil
 }
 
-func (s *dataColumnStorageImpl) PruneBelow(slot uint64) error {
+func (s *dataColumnStorageImpl) PruneBelow(ctx context.Context, slot uint64) error {
 	log.Debug("pruning data column sidecars", "cutoff_slot", slot)
-	err := s.pruneBelow(slot)
+	err := s.pruneBetween(ctx, 0, slot)
 	floor := s.pruneFloor.Load() / subdivisionSlot
 	if err != nil {
 		s.earliest.removalFailed()

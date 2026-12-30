@@ -267,3 +267,41 @@ func (c *MockDataColumnSidecarServiceSetELColumnsImportCall) DoAndReturn(f func(
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
+
+// ValidatePartial mocks base method.
+func (m *MockDataColumnSidecarService) ValidatePartial(ctx context.Context, columnIndex uint64, groupID *cltypes.PartialDataColumnGroupID, sidecar *cltypes.PartialDataColumnSidecar) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ValidatePartial", ctx, columnIndex, groupID, sidecar)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// ValidatePartial indicates an expected call of ValidatePartial.
+func (mr *MockDataColumnSidecarServiceMockRecorder) ValidatePartial(ctx, columnIndex, groupID, sidecar any) *MockDataColumnSidecarServiceValidatePartialCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ValidatePartial", reflect.TypeOf((*MockDataColumnSidecarService)(nil).ValidatePartial), ctx, columnIndex, groupID, sidecar)
+	return &MockDataColumnSidecarServiceValidatePartialCall{Call: call}
+}
+
+// MockDataColumnSidecarServiceValidatePartialCall wrap *gomock.Call
+type MockDataColumnSidecarServiceValidatePartialCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockDataColumnSidecarServiceValidatePartialCall) Return(arg0 error) *MockDataColumnSidecarServiceValidatePartialCall {
+	c.Call = c.Call.Return(arg0)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockDataColumnSidecarServiceValidatePartialCall) Do(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) error) *MockDataColumnSidecarServiceValidatePartialCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockDataColumnSidecarServiceValidatePartialCall) DoAndReturn(f func(context.Context, uint64, *cltypes.PartialDataColumnGroupID, *cltypes.PartialDataColumnSidecar) error) *MockDataColumnSidecarServiceValidatePartialCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}

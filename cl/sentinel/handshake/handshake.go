@@ -107,11 +107,11 @@ func (h *HandShaker) statusAt(epoch uint64) (*cltypes.Status, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// copy the status and add the fork digest and, from Fulu on, the earliest available slot
+	// The fork digest and the Fulu decision use the same epoch, so at a fork boundary the digest matches the
+	// preferred status format.
 	status := *h.status
 	status.ForkDigest = forkDigest
 	if epoch >= h.beaconConfig.FuluForkEpoch {
-		// get earliest available slot after fulu fork
 		earliestAvailableSlot := h.peerDasStateReader.GetEarliestAvailableSlot()
 		status.EarliestAvailableSlot = &earliestAvailableSlot
 	}

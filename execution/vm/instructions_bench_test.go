@@ -257,7 +257,7 @@ func BenchmarkOpIsZero(b *testing.B) {
 func BenchmarkOpMstore(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 
 	callContext.Memory.Resize(64)
@@ -275,7 +275,7 @@ func BenchmarkOpMstore(bench *testing.B) {
 func BenchmarkOpMstore8(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 
 	callContext.Memory.Resize(64)
@@ -293,7 +293,7 @@ func BenchmarkOpMstore8(bench *testing.B) {
 func BenchmarkOpReturn(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 
 	callContext.Memory.Resize(64)
@@ -323,7 +323,7 @@ func BenchmarkOpPush32(bench *testing.B) {
 func BenchmarkOpKeccak256(bench *testing.B) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 	callContext.Memory.Resize(32)
 	pc := uint64(0)
@@ -340,7 +340,7 @@ func BenchmarkOpKeccak256(bench *testing.B) {
 func opBenchmark(b *testing.B, op executionFunc, args ...string) {
 	var (
 		evm         = NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-		callContext = &CallContext{}
+		callContext = withTestStack(&CallContext{})
 	)
 
 	// convert args
@@ -364,7 +364,7 @@ func opBenchmark(b *testing.B, op executionFunc, args ...string) {
 // a bare top-- to isolate the push cost.
 func benchPush(bench *testing.B, op OpCode, code []byte) {
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
-	callContext := &CallContext{}
+	callContext := withTestStack(&CallContext{})
 	callContext.Contract.Code = code
 	execute := newAmsterdamInstructionSet()[op].execute
 	pc := uint64(0)
@@ -380,7 +380,7 @@ func BenchmarkLog3(b *testing.B) {
 			ts := state.New(state.NewNoopReader())
 			defer ts.Close()
 			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-			scope := &CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})}
+			scope := withTestStack(&CallContext{Contract: *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})})
 			scope.Memory.Resize(uint64(size + 6))
 			op := makeLog(3)
 			var offset uint64
@@ -500,7 +500,7 @@ func BenchmarkExpNegativeOne(b *testing.B) {
 		{"other_large_base", uint256.Int{3, 4, 5, 6}, uint256.Int{13}},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			scope := &CallContext{}
+			scope := withTestStack(&CallContext{})
 			b.ReportAllocs()
 			for b.Loop() {
 				scope.Stack.Reset()
@@ -536,7 +536,7 @@ func BenchmarkOpTransientStorage(b *testing.B) {
 			defer ts.Close()
 			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
 			addr := accounts.InternAddress(common.Address{1})
-			scope := &CallContext{Contract: *NewContract(addr, addr, uint256.Int{})}
+			scope := withTestStack(&CallContext{Contract: *NewContract(addr, addr, uint256.Int{})})
 			tstore := func(key, val uint256.Int) {
 				scope.Stack.push(val)
 				scope.Stack.push(key)
@@ -590,6 +590,39 @@ func BenchmarkContextAddress(b *testing.B) {
 					b.Fatal(err)
 				}
 				scope.Stack.Reset()
+			}
+		})
+	}
+}
+
+func BenchmarkContractProof(b *testing.B) {
+	arith := bytes.Repeat([]byte{byte(PUSH0), byte(CALLDATALOAD), byte(DUP1), byte(MUL), byte(PUSH1), 1, byte(ADD), byte(POP)}, 128)
+	context := bytes.Repeat([]byte{byte(CALLER), byte(ORIGIN), byte(EQ), byte(NUMBER), byte(TIMESTAMP), byte(ADD), byte(ADD), byte(POP)}, 128)
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		proof bool
+	}{
+		{"proof", arith, true},
+		{"ordinary", arith, false},
+		{"context", context, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			gas := mdgas.MdGas{Execution: 100_000}
+			input := []byte{1, 2, 3, 4}
+			for b.Loop() {
+				var err error
+				if tc.proof {
+					err = evm.runContractProof(accounts.ZeroAddress, accounts.Code{Bytes: tc.code}, gas, input)
+				} else {
+					_, _, _, err = evm.Run(Contract{Code: tc.code}, gas, input, false)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

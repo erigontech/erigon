@@ -182,6 +182,9 @@ func (f *ForkChoiceStore) validateBlockAdmissionLocked(block *cltypes.SignedBeac
 	if ancestorNode := f.getAncestor(ForkChoiceNode{Root: block.Block.ParentRoot, PayloadStatus: cltypes.PayloadStatusPending}, finalizedSlot); ancestorNode.Root != finalizedCheckpoint.Root {
 		return common.Hash{}, 0, invalidBlockError(ErrNotFinalizedDescendant)
 	}
+	if HasAttesterSlashings(block.Block) && f.RejectsAttesterSlashings(block.Block.Slot) {
+		return common.Hash{}, 0, invalidBlockError(ErrAttesterSlashingsDisabled)
+	}
 	if !f.beaconCfg.ForkSchemaMatchesSlot(block.Block.Slot, block.Version()) {
 		return common.Hash{}, 0, invalidBlockError(ErrForkSchemaSlotMismatch)
 	}
@@ -293,8 +296,10 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// In GLOAS, ExecutionPayload and BlobKzgCommitments are nil in BeaconBlock.
 	// These fields are handled separately in OnExecutionPayload when the envelope arrives.
 	startEngine := time.Now()
+	recordPayloadGasLimit := false
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
+	var elPayloadStatus execution_client.PayloadStatus
 	overlapResult := ""
 	overlapSettled := false
 	if blockVersion < clparams.GloasVersion {
@@ -400,7 +405,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 			}
 
-			// Track payload status and gas limit by execution block hash for GLOAS parent payload validation
+			// Track payload status by execution block hash for GLOAS parent payload validation
 			if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, blockRoot, executionBlockHash, payloadInBeaconBlock); err != nil {
 				if cleanupErr := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); cleanupErr != nil {
 					return fmt.Errorf("failed to remove block from optimistic store: %w", cleanupErr)
@@ -408,7 +413,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				return invalidBlockError(err)
 			}
 			payloadStatus = f.markPayloadStatusLocked(blockRoot, executionBlockHash, payloadStatus)
-			f.executionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
+			elPayloadStatus = payloadStatus
 
 			switch payloadStatus {
 			case execution_client.PayloadStatusNone:
@@ -417,10 +422,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusNotValidated:
 				f.trackOptimisticPayloadLocked(blockRoot, block.Block.Body.ExecutionPayload, payloadInBeaconBlock)
 				log.Trace("OnBlock: block is not validated yet", "block", common.Hash(blockRoot))
-				// optimistic block candidate
-				if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to add block to optimistic store: %w", err)
-				}
 			case execution_client.PayloadStatusInvalidated:
 				log.Warn("OnBlock: block is invalid", "block", common.Hash(blockRoot), "err", err)
 				if ancestorsErr := f.invalidatePreGloasPayloadLocked(err, block.Block); ancestorsErr != nil {
@@ -434,10 +435,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			case execution_client.PayloadStatusValidated:
 				f.validateOptimisticPayloadChainLocked(block.Block.Body.ExecutionPayload)
 				log.Trace("OnBlock: block is validated", "block", common.Hash(blockRoot))
-				// remove from optimistic candidate
-				if err := f.optimisticStore.ValidateBlock(blockRoot, block.Block); err != nil {
-					return fmt.Errorf("failed to validate block in optimistic store: %w", err)
-				}
 			}
 			if err != nil {
 				return fmt.Errorf("newPayload failed: %w", err)
@@ -451,7 +448,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
-			f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
+			recordPayloadGasLimit = true
 		}
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
@@ -530,12 +527,37 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		}
 		return err
 	}
+	if recordPayloadGasLimit && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		f.executionPayloadGasLimit.Add(block.Block.Body.ExecutionPayload.BlockHash, block.Block.Body.ExecutionPayload.GasLimit)
+	}
 	if overlap != nil {
 		startStateProcess = time.Now().Add(-overlap.transitionDuration)
 	}
 	monitor.ObserveFullBlockProcessingTime(startStateProcess)
 	if status != fork_graph.Success {
 		log.Debug("[OnBlock] AddChainSegment non-success", "status", status.String(), "slot", block.Block.Slot)
+	}
+	// Update the optimistic store only for an imported block.
+	if blockVersion < clparams.GloasVersion && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		verdict := elPayloadStatus
+		// A same-root wait above releases f.mu, so the payload can have been validated by now.
+		// A payload invalidated before the wait ended was rejected above.
+		if verdict == execution_client.PayloadStatusNotValidated && f.payloadValidatedLocked(blockRoot, block.Block.Body.ExecutionPayload.BlockHash) {
+			verdict = execution_client.PayloadStatusValidated
+		}
+		switch verdict {
+		case execution_client.PayloadStatusNotValidated:
+			if err := f.optimisticStore.AddOptimisticCandidate(blockRoot, block.Block); err != nil {
+				return fmt.Errorf("failed to add block to optimistic store: %w", err)
+			}
+			f.linkImportedDescendantsLocked(blockRoot)
+		case execution_client.PayloadStatusValidated:
+			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
+			f.optimisticStore.ValidateChain(blockRoot)
+			f.validateAncestorsLocked(blockRoot)
+		case execution_client.PayloadStatusNone:
+			f.optimisticStore.AddImportedBlock(blockRoot, block.Block.ParentRoot)
+		}
 	}
 	// Both newly accepted blocks and blocks the graph validated earlier can advance highestSeen.
 	// A waiter can release f.mu after the arrival-latency check, so compare the slots again
@@ -596,6 +618,9 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	if updateValidatorsCustody {
 		f.peerDas.UpdateValidatorsCustody(custodyRequirement)
 	}
+	if isGloas && f.peerDas != nil && !f.syncedDataManager.Syncing() {
+		f.peerDas.SyncColumnDataBeforeEnvelope(block, blockRoot)
+	}
 
 	var appliedEnvelope *cltypes.SignedExecutionPayloadEnvelope
 	var appliedEnvelopeLocal, envelopeApplied bool
@@ -624,6 +649,17 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	}
 
 	return nil
+}
+
+// linkImportedDescendantsLocked links the imported pre-Gloas descendants of a block that entered the
+// optimistic store after them. Descendants of a child that is in the store already are there too.
+func (f *ForkChoiceStore) linkImportedDescendantsLocked(root common.Hash) {
+	for _, child := range f.children(root) {
+		header, ok := f.forkGraph.GetHeader(child)
+		if ok && f.computeEpochAtSlot(header.Slot) < f.beaconCfg.GloasForkEpoch && f.optimisticStore.AddImportedBlock(child, root) {
+			f.linkImportedDescendantsLocked(child)
+		}
+	}
 }
 
 // custodyColumnRead is a Fulu custody column availability read taken before f.mu, with the advertised custody group
@@ -982,14 +1018,17 @@ func (f *ForkChoiceStore) settlePendingEnvelopeError(blockRoot common.Hash, pend
 	if f.retryPendingEnvelopeError(err, pending) {
 		return
 	}
-	if !local {
-		f.forgetPendingEnvelopeArrival(pending)
-	}
 	if local {
 		if current, ok := f.pendingLocalSelfBuildEnvelopes.Peek(blockRoot); ok && current == pending {
 			f.pendingLocalSelfBuildEnvelopes.Remove(blockRoot)
 		}
-	} else if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
+		return
+	}
+	f.dropInvalidGossipEnvelope(blockRoot, pending, err)
+	f.forgetPendingEnvelopeArrival(pending)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if current, ok := f.pendingEnvelopes.Peek(blockRoot); ok && current == pending {
 		f.pendingEnvelopes.Remove(blockRoot)
 	}
 }

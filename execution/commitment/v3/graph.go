@@ -34,6 +34,7 @@ import (
 var (
 	errNodeKey    = errors.New("commitment v3: invalid node key")
 	errNodeRecord = errors.New("commitment v3: invalid node record")
+	errNoWorker   = errors.New("commitment v3: no worker context available")
 )
 
 type graph struct {
@@ -255,11 +256,10 @@ func (g graph) childExt(n, child, root *node) []byte {
 }
 
 type foldPlan struct {
-	ctx        context.Context
-	factory    commitment.TrieContextFactory
-	workers    int
-	fanOutMin  int
-	tryAcquire bool
+	ctx       context.Context
+	factory   commitment.TrieContextFactory
+	workers   int
+	fanOutMin int
 }
 
 func (p foldPlan) parallel() bool {
@@ -275,7 +275,10 @@ type foldWorker struct {
 
 func (w *foldWorker) acquire() commitment.PatriciaContext {
 	if w.reader == nil {
-		w.reader, w.cleanup = w.factory(w.ctx)
+		w.reader, w.cleanup = w.factory(kv.WithNonBlockingAcquire(w.ctx))
+		if w.reader == nil {
+			w.close()
+		}
 	}
 	return w.reader
 }
@@ -294,22 +297,18 @@ func (w *foldWorker) Branch(key []byte) ([]byte, kv.Step, error) {
 func (w *foldWorker) BranchOwned(key []byte) ([]byte, kv.Step, error) {
 	reader := w.acquire()
 	if reader == nil {
-		return nil, 0, errNodeRecord
+		return nil, 0, errNoWorker
 	}
 	return branchOwned(reader, key)
 }
 
 func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(commitment.PatriciaContext, int, int) error) error {
 	eg, egCtx := errgroup.WithContext(p.ctx)
-	acquireCtx := egCtx
-	if p.tryAcquire {
-		acquireCtx = kv.WithNonBlockingAcquire(egCtx)
-	}
 	var next atomic.Int32
 	var left [16]bool
 	for range min(p.workers, len(nibs)) {
 		eg.Go(func() error {
-			worker := foldWorker{ctx: acquireCtx, factory: p.factory}
+			worker := foldWorker{ctx: egCtx, factory: p.factory}
 			defer worker.close()
 			for {
 				k := int(next.Add(1)) - 1
@@ -321,10 +320,6 @@ func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(com
 				}
 				workerCtx := worker.acquire()
 				if workerCtx == nil {
-					if !p.tryAcquire {
-						return errNodeRecord
-					}
-					worker.close()
 					left[k] = true
 					continue
 				}
@@ -340,6 +335,9 @@ func (p foldPlan) run(caller commitment.PatriciaContext, nibs []int, fn func(com
 	for k, nib := range nibs {
 		if !left[k] {
 			continue
+		}
+		if err := p.ctx.Err(); err != nil {
+			return err
 		}
 		if err := fn(caller, k, nib); err != nil {
 			return err

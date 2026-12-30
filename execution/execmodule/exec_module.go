@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/stageloop"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -749,6 +750,10 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 
 	if err := e.unwindToCommonCanonical(doms, tx, header, ensureReadAheadSuspended); err != nil {
 		doms.Close()
+		if errors.Is(err, stagedsync.ErrTooDeepUnwind) {
+			e.logger.Warn("ethereumExecutionModule.ValidateChain: cannot unwind to the fork point, block not validated", "hash", blockHash, "number", blockNumber, "err", err)
+			return ValidationResult{ValidationStatus: ExecutionStatusMissingSegment}, nil
+		}
 		return ValidationResult{}, err
 	}
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
@@ -1212,6 +1217,8 @@ func (e *ExecModule) Ready(ctx context.Context) (bool, error) {
 func (e *ExecModule) AddSendersRecovery(blockHash common.Hash, recovery *exec.SendersRecovery) {
 	e.readAheader.AddSendersRecovery(blockHash, recovery)
 }
+
+func (e *ExecModule) SenderCache() *types.SenderCache { return e.readAheader.SenderCache() }
 
 func (e *ExecModule) HasBlock(ctx context.Context, blockHash *common.Hash, _ *uint64) (bool, error) {
 	if blockHash == nil {

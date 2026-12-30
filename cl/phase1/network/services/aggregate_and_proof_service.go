@@ -238,11 +238,11 @@ func seenAggregatorError(immediate bool, seenRoot, root common.Hash) error {
 func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndProof *SignedAggregateAndProofForGossip) error {
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return err
+			return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
 		return err
@@ -253,6 +253,7 @@ func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndPr
 		[][]byte{signature1, signature2},
 		[][]byte{signingRoot1, signingRoot2},
 		[][]byte{pubKey1, pubKey2},
+		nil,
 	)
 	if err != nil {
 		return err
@@ -320,10 +321,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		}
 		committeeIndex = uint64(indices[0])
 	}
-	// Checked after the stateless REJECTs above, which come first in the spec's order, and before the epoch range and
-	// the committee.
-	if !inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot) {
-		return fmt.Errorf("%w: aggregate not in propagation range", ErrIgnore)
+	inSlotWindow := inGossipSlotWindow(a.beaconCfg, a.netCfg, a.ethClock, slot)
+	// The API reports an already known aggregate as a success, so one that cannot be published must fail first.
+	if aggregateAndProof.ImmediateProcess && !inSlotWindow {
+		return errAggregateNotInPropagationRange
 	}
 	dataRoot, err := aggregate.Data.HashSSZ()
 	if err != nil {
@@ -337,34 +338,32 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 		return seenErr
 	}
 
-	currentSlot := a.ethClock.GetCurrentSlot()
-	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		// If our head state is too far from the aggregate's epoch, committee
-		// computations will use a stale RANDAO mix and produce wrong results.
-		// Note: uses epoch (from slot), not target.Epoch, so malformed messages
-		// with wrong target.Epoch still reach the reject check below.
-		// Use the wall-clock slot and highest seen slot to widen the accepted epoch
-		// window when the head state lags.
-		if maxEpoch := validationEpochBound(headState, headRoot, a.syncedDataManager, a.forkchoiceStore, currentSlot, slot); epoch > maxEpoch {
-			return fmt.Errorf("%w: epoch outside validation range: %d (horizon=%d)", ErrIgnore, epoch, maxEpoch)
-		}
-		return nil
-	}); err != nil {
-		return err
+	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
+	// [REJECT] The block being voted for passes validation.
+	if !blockHeaderOK && a.forkchoiceStore.FailedStateTransition(aggregateData.BeaconBlockRoot) {
+		return fmt.Errorf("block %v failed validation", aggregateData.BeaconBlockRoot)
 	}
-
+	if !inSlotWindow {
+		return errAggregateNotInPropagationRange
+	}
+	targetMatches := target.Epoch == epoch
 	// [REJECT] The aggregate attestation's epoch matches its target -- i.e. aggregate.data.target.epoch == compute_epoch_at_slot(aggregate.data.slot)
-	if aggregateData.Target.Epoch != epoch {
+	// The spec ignores an unseen block first: a REJECT here would ask for a ban of the peer for a block that this node has not seen.
+	if !targetMatches && (blockHeaderOK || a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot)) {
 		return errors.New("invalid target epoch in aggregate and proof")
 	}
 	// [IGNORE] The block being voted for (aggregate.data.beacon_block_root) has been seen (via both gossip and non-gossip sources) (a client MAY queue aggregates for processing once block is retrieved).
 	// Checked before the finalized ancestor, which an unknown block always fails.
-	blockHeader, blockHeaderOK := a.forkchoiceStore.GetHeader(aggregateData.BeaconBlockRoot)
 	if !blockHeaderOK {
-		if !aggregateAndProof.ImmediateProcess {
+		// The queue is limited, so only an aggregate that may become valid when its block arrives takes an entry.
+		if !aggregateAndProof.ImmediateProcess && targetMatches && !a.forkchoiceStore.IsBlockInvalid(aggregateData.BeaconBlockRoot) {
 			a.awaitingBlock.add(aggregateData.BeaconBlockRoot, func(ctx context.Context) { _ = a.ProcessMessage(ctx, nil, aggregateAndProof) })
 		}
-		return fmt.Errorf("%w: block not seen: %v", ErrIgnore, aggregateData.BeaconBlockRoot)
+		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, aggregateData.BeaconBlockRoot)
+	}
+	// [REJECT] The committee index is within the expected range. An index past the limit for every state needs no committee.
+	if committeeIndex >= a.beaconCfg.MaxCommitteesPerSlot {
+		return errCommitteeIndexOutOfRange
 	}
 	// [IGNORE] The current finalized_checkpoint is an ancestor of the block defined by aggregate.data.beacon_block_root -- i.e. get_checkpoint_block(store, aggregate.data.beacon_block_root, finalized_checkpoint.epoch) == store.finalized_checkpoint.root
 	// [New in GLOAS] [REJECT] aggregate.data.index == 0 if block.slot == aggregate.data.slot
@@ -406,7 +405,7 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	}
 	// [REJECT] The committee index is within the expected range -- i.e. index < get_committee_count_per_slot(state, aggregate.data.target.epoch).
 	if committeeIndex >= committeesPerSlot {
-		return errors.New("invalid committee index in aggregate and proof")
+		return errCommitteeIndexOutOfRange
 	}
 
 	if err := checkFinalizedAndPayload(); err != nil {
@@ -456,10 +455,10 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	aggregateAndProof.SignedAggregateAndProof.Message.Aggregate.SetBeaconConfig(a.beaconCfg)
 	// aggregate signatures for later verification
 	var aggregateVerificationData *AggregateVerificationData
-	if err := a.syncedDataManager.ViewHeadState(func(headState *state.CachingBeaconState) error {
+	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
 		var err error
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return err
+		return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
 	}); err != nil {
 		return err
 	}
@@ -506,7 +505,7 @@ func GetSignaturesOnAggregate(
 	}
 
 	// [REJECT] Verifying here the validator signatures for the aggregate
-	signature3, signatureRoot3, pubKey3, err := AggregateMessageSignature(s, aggregateAndProof, attestingIndicies)
+	signature3, signatureRoot3, aggregateKey, err := AggregateMessageSignature(s, aggregateAndProof, attestingIndicies)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +513,8 @@ func GetSignaturesOnAggregate(
 	return &AggregateVerificationData{
 		Signatures: [][]byte{signature1, signature2, signature3},
 		SignRoots:  [][]byte{signatureRoot1, signatureRoot2, signatureRoot3},
-		Pks:        [][]byte{pubKey1, pubKey2, pubKey3},
+		Pks:        [][]byte{pubKey1, pubKey2, nil},
+		decodedPks: []bls.PublicKey{nil, nil, aggregateKey},
 	}, nil
 }
 
@@ -534,7 +534,7 @@ func AggregateAndProofSignature(
 	}
 	slotRoot := merkle_tree.Uint64Root(slot)
 	signingRoot := crypto.Sha256(slotRoot[:], domain)
-	return aggregate.SelectionProof[:], signingRoot[:], publicKey[:], nil
+	return aggregate.SelectionProof[:], signingRoot[:], publicKey, nil
 }
 
 func AggregatorSignature(
@@ -554,14 +554,14 @@ func AggregatorSignature(
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return aggregate.Signature[:], signingRoot[:], publicKey[:], nil
+	return aggregate.Signature[:], signingRoot[:], publicKey, nil
 }
 
 func AggregateMessageSignature(
 	s *state.CachingBeaconState,
 	aggregateAndProof *cltypes.SignedAggregateAndProof,
 	attestingIndicies []uint64,
-) ([]byte, []byte, []byte, error) {
+) ([]byte, []byte, bls.PublicKey, error) {
 	indexedAttestation := state.GetIndexedAttestation(
 		aggregateAndProof.Message.Aggregate,
 		attestingIndicies,
@@ -572,14 +572,17 @@ func AggregateMessageSignature(
 		return nil, nil, nil, errors.New("isValidIndexedAttestation: attesting indices are not sorted or are null")
 	}
 
-	pks := make([][]byte, 0, inds.Length())
+	pks := make([]bls.PublicKey, 0, inds.Length())
 	if err := solid.RangeErr[uint64](inds, func(_ int, v uint64, _ int) error {
 		val, err := s.ValidatorForValidatorIndex(int(v))
 		if err != nil {
 			return err
 		}
-		pk := val.PublicKeyBytes()
-		pks = append(pks, bytes.Clone(pk))
+		pk, err := bls.NewPublicKeyFromBytes(val.PublicKeyBytes())
+		if err != nil {
+			return err
+		}
+		pks = append(pks, pk)
 		return nil
 	}); err != nil {
 		return nil, nil, nil, err
@@ -595,10 +598,9 @@ func AggregateMessageSignature(
 		return nil, nil, nil, fmt.Errorf("unable to get signing root: %w", err)
 	}
 
-	pubKeys, err := bls.AggregatePublickKeys(pks)
+	aggregateKey, err := bls.AggregateValidatedPublicKeys(pks)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-
-	return indexedAttestation.Signature[:], signingRoot[:], pubKeys, nil
+	return indexedAttestation.Signature[:], signingRoot[:], aggregateKey, nil
 }

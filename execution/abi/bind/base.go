@@ -356,6 +356,9 @@ func (c *BoundContract) WatchLogs(opts *WatchOpts, name string, query ...[]any) 
 
 // UnpackLog unpacks a retrieved log into the provided output structure.
 func (c *BoundContract) UnpackLog(out any, event string, log types.Log) error {
+	if len(log.Topics) == 0 || log.Topics[0] != c.abi.Events[event].ID {
+		return ErrEventSignatureMismatch
+	}
 	if len(log.Data) > 0 {
 		if err := c.abi.UnpackIntoInterface(out, event, log.Data); err != nil {
 			return err
@@ -374,6 +377,9 @@ func (c *BoundContract) UnpackLog(out any, event string, log types.Log) error {
 
 // UnpackLogIntoMap unpacks a retrieved log into the provided map.
 func (c *BoundContract) UnpackLogIntoMap(out map[string]any, event string, log types.Log) error {
+	if len(log.Topics) == 0 || log.Topics[0] != c.abi.Events[event].ID {
+		return ErrEventSignatureMismatch
+	}
 	if len(log.Data) > 0 {
 		if err := c.abi.UnpackIntoMap(out, event, log.Data); err != nil {
 			return err

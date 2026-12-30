@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/disk"
@@ -116,6 +117,20 @@ func joinFlags(lists ...[]cli.Flag) (res []cli.Flag) {
 
 // This needs to run *after* subcommand arguments are parsed, in case they alter root flags like data dir.
 func commonBeforeSnapshotCommand(ctx context.Context, cliCtx *cli.Command) (context.Context, error) {
+	if cliCtx.Name == "ls" {
+		dir := cliCtx.String(utils.DataDirFlag.Name)
+		if _, err := os.Stat(dir); err != nil {
+			if os.IsNotExist(err) {
+				return ctx, fmt.Errorf("datadir does not exist: %s", dir)
+			}
+			return ctx, err
+		}
+		if !slices.ContainsFunc(cliCtx.FlagNames(), func(name string) bool { return strings.HasPrefix(name, "log.dir.") }) {
+			if err := cliCtx.Set(logging.LogDirDisableFlag.Name, "true"); err != nil {
+				return ctx, err
+			}
+		}
+	}
 	go mem.LogMemStats(ctx, log.New())
 	go disk.UpdateDiskStats(ctx, log.New())
 	_, err := debug.SetupSimple(ctx, cliCtx, true /* rootLogger */)
@@ -150,8 +165,7 @@ var snapshotCommand = cli.Command{
 		{
 			Name: "ls",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				dirs := datadir.New(c.String(utils.DataDirFlag.Name))
-				return doLS(ctx, dirs)
+				return doLS(ctx, datadir.Open(c.String(utils.DataDirFlag.Name)))
 			},
 			Usage: "List all files with their words count",
 			Flags: joinFlags([]cli.Flag{
@@ -331,6 +345,8 @@ var snapshotCommand = cli.Command{
 				&keepLocalSnapshotsFlag,
 				&removeLocalFlag,
 				&allowMixedStateFlag,
+				&resetCaplinFlag,
+				&resetCaplinBlobsFlag,
 				&PreverifiedFlag,
 			},
 		},
@@ -1725,6 +1741,9 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 				return err
 			}
 			return integrity.CheckCaplinStateWithBlocks(ctx, res.CaplinStateSnaps, res.CaplinSnaps, res.BeaconConfig, roots.block, roots.state, failFast, logger)
+		case integrity.CaplinStateReplay:
+			beaconBlocks := freezeblocks.NewBeaconSnapshotReader(res.CaplinSnaps, nil, res.BeaconConfig)
+			return integrity.CheckCaplinStateReplay(ctx, integrity.SamplerCfg{Seed: sc.Seed, SampleRatio: sc.SampleRatio / integrity.CaplinStateReplaySampleDivisor}, dirs, res.CaplinIndexDB, res.CaplinStateSnaps, beaconBlocks, res.BeaconConfig, failFast, logger)
 		case integrity.ReceiptsNoDups:
 			return integrity.CheckReceiptsNoDups(ctx, sc, db, blockReader, failFast)
 		case integrity.RCacheNoDups:
@@ -1734,9 +1753,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CommitmentRoot:
 			return integrity.CheckCommitmentRoot(ctx, db, blockReader, failFast, logger)
 		case integrity.CommitmentKvi:
-			scCopy := sc
-			scCopy.SampleRatio = 0 // Sudeep will try to speedup it different way: by use `cache`
-			return integrity.CheckCommitmentKvi(ctx, scCopy, db, cache, failFast, logger)
+			return integrity.CheckCommitmentKvi(ctx, sc, db, cache, failFast, logger)
 		case integrity.CommitmentKvDeref:
 			return integrity.CheckCommitmentKvDeref(ctx, db, cache, failFast, logger)
 		case integrity.CommitmentHistVal:
@@ -1968,7 +1985,7 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 
 	// Open MDBX without Accede so it creates the DB if needed (memState-only setups have no chaindata).
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
@@ -1991,7 +2008,7 @@ func doVerifyState(ctx context.Context, cliCtx *cli.Command, logger log.Logger) 
 func doVerifyHistory(ctx context.Context, cliCtx *cli.Command, logger log.Logger) error {
 	dirs := datadir.New(cliCtx.String(utils.DataDirFlag.Name))
 
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).RoTxsLimiter(limiterB).MustOpen()
 	defer chainDB.Close()
 
@@ -2856,7 +2873,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	if strings.HasSuffix(fname, ".seg") || strings.HasSuffix(fname, ".kv") || strings.HasSuffix(fname, ".v") || strings.HasSuffix(fname, ".ef") {
 		src, err := seg.NewDecompressor(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		var keysSize, valsSize datasize.ByteSize
@@ -2874,7 +2891,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 		kvFPath := before + ".kv"
 		src, err := seg.NewDecompressor(kvFPath)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer src.Close()
 		bt, err := btindex.OpenBtreeIndexWithDecompressor(fname, seg.NewReader(src.MakeGetter(), seg.CompressNone))
@@ -2907,7 +2924,7 @@ func doMeta(ctx context.Context, cliCtx *cli.Command) error {
 	} else if strings.HasSuffix(fname, ".kvi") || strings.HasSuffix(fname, ".idx") || strings.HasSuffix(fname, ".efi") || strings.HasSuffix(fname, ".vi") {
 		idx, err := recsplit.OpenIndex(fname)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		defer idx.Close()
 		total, offsets, ef, golombRice, existence, layer1 := idx.Sizes()
@@ -3610,6 +3627,10 @@ func doRetireCommand(ctx context.Context, cliCtx *cli.Command, dirs datadir.Dirs
 		return err
 	}
 
+	if err := caplinSnaps.RemoveOverlaps(nil); err != nil {
+		return err
+	}
+
 	if err := caplinStateSnaps.BuildMissingIndices(ctx, logger); err != nil {
 		return err
 	}
@@ -3774,7 +3795,7 @@ func doCompareIdx(ctx context.Context, cliCtx *cli.Command) error {
 }
 
 func dbCfg(label kv.Label, path string) mdbx.MdbxOpts {
-	limiterB := semaphore.NewWeighted(threadsLimit)
+	limiterB := concurrent.NewSemaphore(threadsLimit)
 	return mdbx.New(label, log.New()).Path(path).
 		RoTxsLimiter(limiterB).
 		Accede(true) // integration tool: open db without creation and without blocking erigon
@@ -4090,7 +4111,7 @@ func duComputeEstimates(ctx context.Context, tx kv.Tx, br snapshotsync.BlockRead
 	}
 	estimates := make([]duEstimate, 0, len(modes))
 	for _, m := range modes {
-		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, false, false, snapshotsync.BlobRetention{}, m.mode, snapshotsync.NoCaplin,
+		kept, err := snapshotsync.SnapshotsToDownload(ctx, "seg du", false, clparams.CaplinRetention{}, snapshotsync.BlobRetention{}, m.mode,
 			tx, br, cc, ethconfig.Defaults.Sync, stepSize, snapcfg.Preverified{Items: items}, 0, kv.Step(math.MaxUint64))
 		if err != nil {
 			return nil, fmt.Errorf("%s estimate: %w", m.name, err)

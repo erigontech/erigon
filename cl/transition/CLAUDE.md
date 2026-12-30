@@ -63,7 +63,7 @@ Use this map when reviewing `cl/transition/impl/eth2/operations.go`.
 | `operations.go`: `ProcessAttestations`, `processAttestation`, `IsAttestationApplicable` | Phase0 `process_attestation`; Altair participation flags; Deneb/Electra modified inclusion and committee-index checks |
 | `operations.go`: `processAttestationPhase0` | Phase0 `process_attestation`, pending attestation queues, matching source/target/head helpers |
 | `operations.go`: `processAttestationPostAltair` | Altair modified `process_attestation`; Electra committee bits; Gloas same-slot builder pending-payment weight accumulation |
-| `operations.go`: `verifyAttestations`, `batchVerifyAttestations` | Phase0 `is_valid_indexed_attestation`; local batched aggregate signature verification |
+| `operations.go`: `verifyAttestations`, `batchVerifyAttestations` | Phase0 `is_valid_indexed_attestation` without the sorted-set check (`IsValidUniqueIndexedAttestation`), as one slot's committees are disjoint so block attesting indices are unique; local batched aggregate signature verification |
 | `operations.go`: `ProcessBlockHeader` | Phase0 `process_block_header` |
 | `operations.go`: `ProcessRandao` | Phase0 `process_randao` |
 | `operations.go`: `ProcessEth1Data` | Phase0 `process_eth1_data` |
@@ -90,7 +90,7 @@ Use this map when reviewing `cl/transition/impl/eth2/statechange/`.
 | `process_inactivity_scores.go`: `ProcessInactivityScores` | Altair `process_inactivity_updates` / `process_inactivity_scores` |
 | `process_sync_committee_update.go`: `ProcessSyncCommitteeUpdate` | Altair `process_sync_committee_updates` |
 | `resets.go`: `ProcessEth1DataReset`, `ProcessSlashingsReset`, `ProcessRandaoMixesReset`, `ProcessParticipationFlagUpdates` | Phase0/Altair epoch resets: eth1 data votes, slashings, randao mixes, participation flags |
-| `process_pending_deposits.go`: `ProcessPendingDeposits`, `applyPendingDeposit` | Electra `process_pending_deposits`; finalized deposit gating; churn consumption; postponed deposits; deposit signature/registry application; Heze (EIP-8365) modified `apply_pending_deposit` skipping new validators with BLS withdrawal credentials after churn accounting |
+| `process_pending_deposits.go`: `ProcessPendingDeposits`, `applyPendingDeposit` | Electra `process_pending_deposits`; finalized deposit gating; churn consumption; postponed deposits; deposit signature/registry application; Heze (EIP-8365) modified `apply_pending_deposit` skipping new validators with BLS withdrawal credentials after churn accounting, only for deposits whose slot is in or after `HEZE_FORK_EPOCH` |
 | `process_pending_consolidations.go`: `ProcessPendingConsolidations` | Electra `process_pending_consolidations` |
 | `process_builder_pending_payments.go`: `ProcessBuilderPendingPayments` | Gloas builder pending-payment epoch rotation and payment finalization |
 | `process_proposer_lookahead.go`: `ProcessProposerLookahead` | Gloas proposer lookahead update |

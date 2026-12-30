@@ -85,6 +85,7 @@ type beaconStatesCollector struct {
 	pqRegistrationsCollector *etl.Collector
 	lastPQRegistrations      *solid.PQRegistrations
 	lastPQRoots              [2]common.Hash
+	lastPQRowSlot            uint64
 	// gloas -- diffs data structures
 	buildersWriter                   *state_accessors.BuildersDiffWriter
 	builderPendingWithdrawalsWriter  *base_encoding.SSZQueueEncoder[*cltypes.BuilderPendingWithdrawal]
@@ -147,6 +148,7 @@ func newBeaconStatesCollector(beaconCfg *clparams.BeaconChainConfig, tmpdir stri
 		ptcWindowEpochCollector:                 etl.NewCollectorWithAllocator(kv.PtcWindowEpochTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
 		latestExecutionPayloadBidCollector:      etl.NewCollectorWithAllocator(kv.LatestExecutionPayloadBidTable, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
 		pqRegistrationsCollector:                etl.NewCollectorWithAllocator(kv.PQRegistrations, tmpdir, etl.SmallSortableBuffers, logger).LogLvl(log.LvlInfo),
+		lastPQRowSlot:                           base_encoding.PQRegistrationsNoPreviousRow,
 
 		buildersWriter:                   new(state_accessors.BuildersDiffWriter),
 		builderPendingWithdrawalsWriter:  base_encoding.NewSSZQueueEncoder[*cltypes.BuilderPendingWithdrawal](func(a, b *cltypes.BuilderPendingWithdrawal) bool { return *a == *b }),
@@ -511,13 +513,13 @@ func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.Ca
 		payload, err = post.EncodeSSZ(nil)
 	} else {
 		kind = base_encoding.PQRegistrationsRowDiff
-		payload, err = state_accessors.EncodePQRegistrationsDiff(last, post)
+		payload, err = base_encoding.EncodePQRegistrationsDiff(last, post)
 	}
 	if err != nil {
 		return err
 	}
 	i.buf.Reset()
-	i.buf.WriteByte(kind)
+	i.buf.Write(base_encoding.AppendPQRegistrationsRowHeader(nil, kind, i.lastPQRowSlot))
 	i.compressor.Reset(i.buf)
 	if _, err := i.compressor.Write(payload); err != nil {
 		return err
@@ -525,7 +527,7 @@ func (i *beaconStatesCollector) collectPQRegistrations(slot uint64, st *state.Ca
 	if err := i.compressor.Close(); err != nil {
 		return err
 	}
-	i.lastPQRegistrations, i.lastPQRoots = post, roots
+	i.lastPQRegistrations, i.lastPQRoots, i.lastPQRowSlot = post, roots, slot
 	return i.pqRegistrationsCollector.Collect(base_encoding.Encode64ToBytes4(slot), i.buf.Bytes())
 }
 
@@ -544,12 +546,12 @@ func copyPQRegistrations(st *state.CachingBeaconState) *solid.PQRegistrations {
 	}
 }
 
-func (i *beaconStatesCollector) seedPQRegistrationsFromState(st *state.CachingBeaconState) error {
+func (i *beaconStatesCollector) seedPQRegistrationsFromState(st *state.CachingBeaconState, lastRowSlot uint64) error {
 	roots, err := pqRegistrationsRoots(st)
 	if err != nil {
 		return err
 	}
-	i.lastPQRegistrations, i.lastPQRoots = copyPQRegistrations(st), roots
+	i.lastPQRegistrations, i.lastPQRoots, i.lastPQRowSlot = copyPQRegistrations(st), roots, lastRowSlot
 	return nil
 }
 

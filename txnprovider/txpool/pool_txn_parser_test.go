@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -1052,7 +1053,7 @@ func TestKnownWrappedBlobTxnRejectedBeforeBlobs(t *testing.T) {
 	require.Empty(t, slot.BlobBundles)
 }
 
-func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
+func TestFrameSlotHashes(t *testing.T) {
 	for _, wrapped := range []bool{false, true} {
 		t.Run(strconv.FormatBool(wrapped), func(t *testing.T) {
 			frame := framePoolTransaction(common.Address{1}, 0, 1, 2)
@@ -1072,7 +1073,10 @@ func TestFrameIDHashMatchesWarmupCopyHash(t *testing.T) {
 			require.NoError(t, err)
 			private, err := warmupCopy(slot.Txn, encoded.Bytes(), new(bytes.Buffer))
 			require.NoError(t, err)
-			require.Equal(t, common.Hash(slot.IDHash), private.Hash())
+			require.Equal(t, common.Hash(slot.txnHash()), private.Hash())
+			var payload bytes.Buffer
+			require.NoError(t, frame.MarshalBinary(&payload))
+			require.Equal(t, crypto.Keccak256Hash(payload.Bytes()), common.Hash(slot.IDHash), "the payload hash does not cover a sidecar")
 		})
 	}
 }

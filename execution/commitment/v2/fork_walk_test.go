@@ -219,10 +219,9 @@ func TestForkWalk_GrainExtremesMatchSequential(t *testing.T) {
 		{"serialControl", ForkGrainNever},
 	}
 	for _, c := range forkExtremeCorpora() {
+		seqRoot, seqMs := incrementalRoot(t, modeSeq, 0, c.k1, c.u1, c.k2, c.u2)
 		for _, kn := range knobs {
 			t.Run(c.name+"/"+kn.name, func(t *testing.T) {
-				seqRoot, seqMs := incrementalRoot(t, modeSeq, 0, c.k1, c.u1, c.k2, c.u2)
-
 				parMs := NewMockState(t)
 				parMs.SetConcurrentCommitment(true)
 				_, blob, _ := parallelBatchForks(t, parMs, 4, kn.grain, c.k1, c.u1, nil)

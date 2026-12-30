@@ -118,7 +118,7 @@ func TestFlatCallTracerTxnGasUsage(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &frames))
 	require.Len(t, frames, 2)
 	require.JSONEq(t, `{"gasUsed":"0x9088","regularGasUsed":"0x7530","stateGasUsed":"0x2ee0","gasRefund":"0x1388","output":"0x"}`, string(frames[0]["result"]))
-	require.JSONEq(t, `{"gasUsed":"0x3c","output":"0x"}`, string(frames[1]["result"]))
+	require.JSONEq(t, `{"gasUsed":"0x3c","regularGasUsed":"0x14","stateGasUsed":"0xf0","output":"0x"}`, string(frames[1]["result"]))
 	for _, field := range []string{"regularGasUsed", "stateGasUsed", "gasRefund"} {
 		require.NotContains(t, frames[0], field)
 		require.NotContains(t, frames[1], field)

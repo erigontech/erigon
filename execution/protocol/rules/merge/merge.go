@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sync"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -67,10 +67,6 @@ var (
 // Note: After the Merge the work is mostly done on the Consensus Layer, so nothing much is to be added on this side.
 type Merge struct {
 	eth1Engine rules.Engine // Original rules engine used in eth1, e.g. ethash
-
-	// Reusable buffer for collecting logs in Finalize - protected by logsBufMu
-	logsBufMu sync.Mutex
-	logsBuf   types.Logs
 }
 
 // New creates a new instance of the Merge Engine with the given embedded eth1 engine.
@@ -84,6 +80,15 @@ func New(eth1Engine rules.Engine) *Merge {
 // InnerEngine returns the embedded eth1 rules engine.
 func (s *Merge) InnerEngine() rules.Engine {
 	return s.eth1Engine
+}
+
+// ForReplay returns the engine for one request that replays or simulates blocks. Only an AuRa inner engine needs its
+// own copy, which rebuilds its epochs from history.
+func (s *Merge) ForReplay(history aura.ChainHistory) rules.Engine {
+	if auraEngine, ok := s.eth1Engine.(*aura.AuRa); ok {
+		return New(auraEngine.ForReplay(history))
+	}
+	return s
 }
 
 // Type returns the type of the underlying rules engine.
@@ -209,30 +214,10 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 		}
 		rs = make(types.FlatRequests, 0, reqCap)
 
-		// Try to reuse buffer, fall back to allocation if concurrent access
-		var allLogs types.Logs
-		reuseBuffer := s.logsBufMu.TryLock()
-		if reuseBuffer {
-			allLogs = s.logsBuf[:0]
-		} else {
-			allLogs = make(types.Logs, 0, len(receipts)*4)
+		if i := slices.Index(receipts, nil); i >= 0 {
+			return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
 		}
-
-		for i, rec := range receipts {
-			if rec == nil {
-				if reuseBuffer {
-					s.logsBuf = allLogs
-					s.logsBufMu.Unlock()
-				}
-				return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
-			}
-			allLogs = append(allLogs, rec.Logs...)
-		}
-		depositReqs, err := misc.ParseDepositLogs(allLogs, config.DepositContract)
-		if reuseBuffer {
-			s.logsBuf = allLogs // save back (might have grown)
-			s.logsBufMu.Unlock()
-		}
+		depositReqs, err := misc.ParseDepositReceipts(receipts, config.DepositContract)
 		if err != nil {
 			return nil, fmt.Errorf("error: could not parse requests logs: %w", err)
 		}

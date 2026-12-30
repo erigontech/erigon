@@ -59,8 +59,17 @@ func registryState(t *testing.T) *state.CachingBeaconState {
 	far := cfg.FarFutureEpoch
 	// 0: eligible for the activation queue; 1: active, at the ejection balance; 2: plain active.
 	require.NoError(t, s.AddValidator(solid.NewValidatorFromParameters([48]byte{1}, [32]byte{}, cfg.MinActivationBalance, false, far, far, far, far), cfg.MinActivationBalance))
+	s.AddPreviousEpochParticipationFlags(0)
+	s.AddCurrentEpochParticipationFlags(0)
+	s.AddInactivityScore(0)
 	require.NoError(t, s.AddValidator(solid.NewValidatorFromParameters([48]byte{2}, [32]byte{}, cfg.EjectionBalance, false, 0, 0, far, far), cfg.EjectionBalance))
+	s.AddPreviousEpochParticipationFlags(0)
+	s.AddCurrentEpochParticipationFlags(0)
+	s.AddInactivityScore(0)
 	require.NoError(t, s.AddValidator(solid.NewValidatorFromParameters([48]byte{3}, [32]byte{}, cfg.MinActivationBalance, false, 0, 0, far, far), cfg.MinActivationBalance))
+	s.AddPreviousEpochParticipationFlags(0)
+	s.AddCurrentEpochParticipationFlags(0)
+	s.AddInactivityScore(0)
 	require.NoError(t, s.SetSlot(cfg.SlotsPerEpoch*20))
 	require.NoError(t, s.InitBeaconState())
 	return s

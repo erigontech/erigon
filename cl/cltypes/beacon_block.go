@@ -295,6 +295,9 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		ExecutionChanges:  solid.NewStaticListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172),
 		Version:           version,
 	}
+	if version.HasSyncCommittee() {
+		body.SyncAggregate = newSyncAggregateForConfig(beaconCfg)
+	}
 
 	// [Modified in Gloas:EIP7732] Version-specific fields
 	if version < clparams.GloasVersion {
@@ -409,20 +412,6 @@ func (b *BeaconBody) resetGloasProgressiveLists() {
 		ptcSize = b.beaconCfg.PtcSize
 	}
 	b.PayloadAttestations = solid.NewStaticProgressiveListSSZ[*PayloadAttestation](maxPayloadAttestationsForConfig(b.beaconCfg), PayloadAttestationSSZSizeWithPtcSize(ptcSize))
-}
-
-// resetPreGloasLists drops the fields whose type changes at Gloas so ensureNilFields recreates them for b.Version.
-func (b *BeaconBody) resetPreGloasLists() {
-	b.ProposerSlashings = nil
-	b.AttesterSlashings = nil
-	b.Attestations = nil
-	b.Deposits = nil
-	b.VoluntaryExits = nil
-	b.ExecutionChanges = nil
-	b.PayloadAttestations = nil
-	b.SignedExecutionPayloadBid = nil
-	b.ParentExecutionRequests = nil
-	b.ensureNilFields()
 }
 
 // ensureNilFields initializes any nil fields that must be present for SSZ encoding,
@@ -551,27 +540,26 @@ func (b *BeaconBody) DecodeSSZStrict(buf []byte, version int) error {
 }
 
 func (b *BeaconBody) decodeSSZ(buf []byte, version int, strict bool) error {
-	previousVersion := b.Version
-	b.Version = clparams.StateVersion(version)
-	if len(buf) < b.sszSize(false) {
-		b.Version = previousVersion
+	if version < 0 || version > int(clparams.HighestStateVersion) {
+		return fmt.Errorf("unsupported beacon body consensus version %d", version)
+	}
+	body := b
+	if v := clparams.StateVersion(version); v != b.Version {
+		body = &BeaconBody{Version: v, beaconCfg: b.beaconCfg, rootCache: new(atomic.Pointer[beaconBodyRootCacheEntry])}
+	}
+	if len(buf) < body.sszSize(false) {
 		return fmt.Errorf("[BeaconBody] err: %w", ssz.ErrLowBufferSize)
 	}
-	if b.Version >= clparams.GloasVersion {
-		b.resetGloasProgressiveLists()
-	} else if previousVersion >= clparams.GloasVersion {
-		b.resetPreGloasLists()
-	}
-	if b.Version.IsHezeLineage() {
-		b.Eth1Data = &Eth1Data{}
-	}
-
-	// [Modified in Gloas:EIP7732] ExecutionPayload removed in GLOAS
-	if b.Version < clparams.GloasVersion {
+	switch {
+	case body != b:
+		*b = *body
+	case b.Version < clparams.GloasVersion:
 		b.ExecutionPayload = NewEth1Block(b.Version, b.beaconCfg)
-	}
-	// [New in Gloas:EIP7732] Initialize GLOAS fields for decoding
-	if b.Version >= clparams.GloasVersion {
+	default:
+		b.resetGloasProgressiveLists()
+		if b.Version.IsHezeLineage() {
+			b.Eth1Data = &Eth1Data{}
+		}
 		b.SignedExecutionPayloadBid = &SignedExecutionPayloadBid{
 			Message: &ExecutionPayloadBid{
 				BlobKzgCommitments: *solid.NewStaticProgressiveListSSZ[*KZGCommitment](MaxBlobCommitmentsForConfig(b.beaconCfg), 48),
@@ -841,13 +829,88 @@ type requiredBodyField struct {
 }
 
 // rejectNullBodyFields expects decoding targets to preallocate every required
-// field, so a nil field after decoding means an explicit JSON null, while an
-// omitted key keeps its preallocated value.
+// field, so a nil field after decoding means an explicit JSON null.
 func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	for _, field := range fields {
 		if field.isNull {
 			return fmt.Errorf("%s contains null %s", body, field.name)
 		}
+	}
+	return nil
+}
+
+// jsonPresence is true when the field is in the JSON, even as null. It does not copy the value.
+type jsonPresence bool
+
+func (p *jsonPresence) UnmarshalJSON([]byte) error {
+	*p = true
+	return nil
+}
+
+// checkBodyFields rejects the fields of another fork, the payload field of the other body kind, and a body without
+// one of its own fields. It checks presence, because a missing or null value would leave a typed field unchanged.
+func checkBodyFields(buf []byte, version clparams.StateVersion, blinded bool) error {
+	var body struct {
+		RandaoReveal              jsonPresence `json:"randao_reveal"`
+		Eth1Data                  jsonPresence `json:"eth1_data"`
+		Graffiti                  jsonPresence `json:"graffiti"`
+		ProposerSlashings         jsonPresence `json:"proposer_slashings"`
+		AttesterSlashings         jsonPresence `json:"attester_slashings"`
+		Attestations              jsonPresence `json:"attestations"`
+		Deposits                  jsonPresence `json:"deposits"`
+		VoluntaryExits            jsonPresence `json:"voluntary_exits"`
+		SyncAggregate             jsonPresence `json:"sync_aggregate"`
+		ExecutionPayload          jsonPresence `json:"execution_payload"`
+		ExecutionPayloadHeader    jsonPresence `json:"execution_payload_header"`
+		ExecutionChanges          jsonPresence `json:"bls_to_execution_changes"`
+		BlobKzgCommitments        jsonPresence `json:"blob_kzg_commitments"`
+		ExecutionRequests         jsonPresence `json:"execution_requests"`
+		SignedExecutionPayloadBid jsonPresence `json:"signed_execution_payload_bid"`
+		PayloadAttestations       jsonPresence `json:"payload_attestations"`
+		ParentExecutionRequests   jsonPresence `json:"parent_execution_requests"`
+	}
+	if err := json.Unmarshal(buf, &body); err != nil {
+		return err
+	}
+	kind := "beacon body"
+	if blinded {
+		kind = "blinded beacon body"
+	}
+	missing := ""
+	isHeze, isGloas := version.IsHezeLineage(), version >= clparams.GloasVersion
+	hasPayload := version >= clparams.BellatrixVersion && !isGloas
+	for _, field := range []struct {
+		name    string
+		present jsonPresence
+		inBody  bool
+	}{
+		{"randao_reveal", body.RandaoReveal, true},
+		{"eth1_data", body.Eth1Data, !isHeze},
+		{"graffiti", body.Graffiti, true},
+		{"proposer_slashings", body.ProposerSlashings, true},
+		{"attester_slashings", body.AttesterSlashings, true},
+		{"attestations", body.Attestations, true},
+		{"deposits", body.Deposits, !isHeze},
+		{"voluntary_exits", body.VoluntaryExits, true},
+		{"sync_aggregate", body.SyncAggregate, version.HasSyncCommittee()},
+		{"execution_payload", body.ExecutionPayload, hasPayload && !blinded},
+		{"execution_payload_header", body.ExecutionPayloadHeader, hasPayload && blinded},
+		{"bls_to_execution_changes", body.ExecutionChanges, version >= clparams.CapellaVersion},
+		{"blob_kzg_commitments", body.BlobKzgCommitments, version >= clparams.DenebVersion && !isGloas},
+		{"execution_requests", body.ExecutionRequests, version >= clparams.ElectraVersion && !isGloas},
+		{"signed_execution_payload_bid", body.SignedExecutionPayloadBid, isGloas},
+		{"payload_attestations", body.PayloadAttestations, isGloas},
+		{"parent_execution_requests", body.ParentExecutionRequests, isGloas},
+	} {
+		if bool(field.present) && !field.inBody {
+			return fmt.Errorf("%s %s contains %s, which is not part of it", version, kind, field.name)
+		}
+		if !bool(field.present) && field.inBody && missing == "" {
+			missing = field.name
+		}
+	}
+	if missing != "" {
+		return fmt.Errorf("%s %s is missing %s", version, kind, missing)
 	}
 	return nil
 }
@@ -867,6 +930,9 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 	if body.Version < clparams.DenebVersion {
 		body.BlobKzgCommitments = nil
 	}
+	if body.Version < clparams.ElectraVersion {
+		body.ExecutionRequests = nil
+	}
 	b = &body
 	type plain BeaconBody
 	if !b.Version.IsHezeLineage() {
@@ -880,6 +946,9 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
+	if err := checkBodyFields(buf, b.Version, false); err != nil {
+		return err
+	}
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
 	if b.beaconCfg != nil && b.beaconCfg.PtcSize > 0 {
@@ -939,21 +1008,16 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}
 
 	isHeze := b.Version.IsHezeLineage()
-	if isHeze {
-		// A presence check, because a null value would leave a typed field unchanged.
-		var removed struct {
-			Eth1Data json.RawMessage `json:"eth1_data"`
-			Deposits json.RawMessage `json:"deposits"`
-		}
-		if err := json.Unmarshal(buf, &removed); err != nil {
-			return err
-		}
-		if removed.Eth1Data != nil || removed.Deposits != nil {
-			return errors.New("heze beacon body contains removed field eth1_data or deposits")
-		}
+	var err error
+	if b.Version < clparams.GloasVersion {
+		err = json.Unmarshal(buf, &tmp)
+	} else {
+		// DisallowUnknownFields on the calling decoder has no effect in this method.
+		decoder := json.NewDecoder(bytes.NewReader(buf))
+		decoder.DisallowUnknownFields()
+		err = decoder.Decode(&tmp)
 	}
-
-	if err := json.Unmarshal(buf, &tmp); err != nil {
+	if err != nil {
 		return err
 	}
 	if err := rejectNullBodyFields("beacon body",
@@ -1009,12 +1073,10 @@ func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
 	}); err != nil {
 		return err
 	}
-	if b.beaconCfg != nil && b.Version.AfterOrEqual(clparams.ElectraVersion) {
-		if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
-			return att.ValidateForConfig(b.beaconCfg, b.Version)
-		}); err != nil {
-			return err
-		}
+	if err := solid.RangeErr(tmp.Attestations, func(_ int, att *solid.Attestation, _ int) error {
+		return att.ValidateForConfig(b.beaconCfg, b.Version)
+	}); err != nil {
+		return err
 	}
 
 	b.RandaoReveal = tmp.RandaoReveal

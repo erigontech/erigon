@@ -347,3 +347,69 @@ func BenchmarkWitness(b *testing.B) {
 		}
 	})
 }
+
+func BenchmarkHashFeed(b *testing.B) {
+	b.Run("warm", func(b *testing.B) {
+		items := feedKeys(4096, 1)
+		b.ReportAllocs()
+		for b.Loop() {
+			hashFeed(items, 1)
+		}
+	})
+	// 64 feeds of distinct keys: more inputs than the keccak cache holds, so most hashes miss it.
+	b.Run("cold", func(b *testing.B) {
+		feeds := make([][]feedEntry, 64)
+		for i := range feeds {
+			feeds[i] = feedKeys(4096, int64(i+2))
+		}
+		b.ReportAllocs()
+		i := 0
+		for b.Loop() {
+			hashFeed(feeds[i%len(feeds)], 1)
+			i++
+		}
+	})
+}
+
+func BenchmarkStructuredFeed(b *testing.B) {
+	for _, shape := range []string{"accounts", "storage", "wipes"} {
+		var feed *commitment.Feed
+		if shape == "wipes" {
+			feed = feedOf(benchEntries("accounts", 4096))
+			for i := range feed.Accounts {
+				feed.Accounts[i].Update.DeleteStorageSubtree = true
+			}
+		} else {
+			feed = feedOf(benchEntries(shape, 4096))
+		}
+		b.Run(shape, func(b *testing.B) {
+			input := slices.Clone(feed.Accounts)
+			b.ReportAllocs()
+			for b.Loop() {
+				copy(input, feed.Accounts)
+				storage, accounts := partitionAccounts(input, 4)
+				if len(accounts) != len(input) {
+					b.Fatal("missing accounts")
+				}
+				if shape != "accounts" && len(storage) != len(input) {
+					b.Fatal("missing storage tasks")
+				}
+			}
+		})
+	}
+	feed := feedOf(benchEntries("storage", 4096))
+	b.Run("round", func(b *testing.B) {
+		input := slices.Clone(feed.Accounts)
+		b.ReportAllocs()
+		for b.Loop() {
+			copy(input, feed.Accounts)
+			c := newShardedContext()
+			tr := newFactoryTrie(4, c, c.factory)
+			_, err := tr.ProcessFeed(b.Context(), &commitment.Feed{Accounts: input, Keys: feed.Keys}, nil)
+			tr.Release()
+			if err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

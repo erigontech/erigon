@@ -26,6 +26,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
 )
 
 type overrideTestBase struct {
@@ -133,4 +134,6 @@ func TestOverrideReader(t *testing.T) {
 
 	_, err := NewOverrideReader(&overrideTestBase{}, &StateOverrides{addr: {State: &overrideSlots, StateDiff: &overrideSlots}})
 	require.ErrorContains(t, err, "has both 'state' and 'stateDiff'")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
