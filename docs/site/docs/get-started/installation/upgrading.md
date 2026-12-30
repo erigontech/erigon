@@ -25,13 +25,30 @@ Updating to the latest version of Erigon gives you access to the latest features
 * **Terminate your Erigon**: End your current Erigon session by pressing `CTRL+C`.
 * **Backup**: Always back up your `datadir` before performing major upgrades.
 
+## Caplin upgrade for 7 January 2027
+
+{/* llms-pinned-version: Upgrade Caplin to Erigon 3.9.1 or later */}
+{/* llms-pinned-version: Erigon 3.9.0 already rejects */}
+{/* llms-pinned-version: Upgrading from Erigon 3.9.0 requires */}
+
+**Upgrade Caplin to Erigon 3.9.1 or later before 7 January 2027 at 06:27:35 UTC on mainnet.**
+This deadline comes before the Glamsterdam fork. At epoch `501248`, [EIP-8560](https://eips.ethereum.org/EIPS/eip-8560) disables attester slashings.
+
+On Hoodi and Sepolia, upgrade as soon as possible. Erigon 3.9.0 already rejects those blocks by default, but they remain valid until 7 January 2027 at 06:30:48 UTC on Hoodi (epoch `148672`) and 06:32:00 UTC on Sepolia (epoch `373880`).
+
+If you use `--caplin.custom-config` on any of these networks, set `ATTESTER_SLASHINGS_DISABLED_EPOCH` in that file to the epoch listed above for your network. Without it, Caplin waits until Gloas, which is too late on mainnet.
+
+If you set `--caplin.accept-attester-slashings`, remove it when you switch to the upgraded binary. Leaving it set allows blocks with attester slashings after activation.
+
+If you use an external consensus client, check that it follows the schedule for your network. Upgrading from Erigon 3.9.0 requires no chain re-sync.
+
 ## Upgrading from 3.8 to 3.9
 
 {/* llms-pinned-version: [v3.9.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.9.0) */}
 
 A 3.8.x node upgrades to 3.9 in place: there is no re-sync. On its first start, 3.9 applies a small database migration and marks `chaindata/` as schema 7.1. Before restarting on the new version, check the following:
 
-* **Glamsterdam on mainnet**: 3.9 schedules the Glamsterdam fork on Ethereum mainnet for 26 January 2027 at 14:40:23 UTC (epoch `505600`). 3.8 has no mainnet date for it, so upgrade mainnet nodes before then. If you use an external consensus client, upgrade it to a release with the same schedule. If you use Caplin, from that fork on a validator client must request blocks with `POST /eth/v4/validator/blocks/{slot}`. A `GET` block request is refused.
+* **Glamsterdam on mainnet**: 3.9 schedules the Glamsterdam fork on Ethereum mainnet for 26 January 2027 at 14:40:23 UTC (epoch `505600`). 3.8 has no mainnet date for this fork, so upgrade Erigon on mainnet before then. If you use Caplin, follow the earlier 7 January deadline above. If you use an external consensus client, also upgrade it to a release with the same schedule. From the fork onward, validator clients using Caplin must request blocks with `POST /eth/v4/validator/blocks/{slot}`. A `GET` block request is refused.
 * **No downgrade**: do not go back to 3.8 after 3.9 has run on the datadir, and do not remove `chaindata/` by hand. 3.9 marks `chaindata/` as schema 7.1, and its history files in `snapshots/` use a newer format: 3.8, and a 3.8 `rpcdaemon` reading the datadir directly, stop at startup with `Snapshot file is newer than this Erigon build supports` even after `chaindata/` is removed. The only way back to 3.8 is the backup you made before the upgrade. On a chain with published snapshots and with downloads on, you can rebuild the datadir: run `erigon seg reset --datadir=<datadir>` and start the node again on 3.9. The reset reads the chain name from `chaindata/`, so after a manual removal it fails unless you also pass `--chain`. On a custom chain the reset stops with `config for chain ... is not known`, and with downloads off the snapshot files it deletes do not come back: there, keep the backup.
 * **Standalone RPC daemon and txpool**: the private APIs are now ETHBACKEND 5.0 and KV 7.4. Upgrade a standalone `rpcdaemon` together with Erigon: a 3.8 `rpcdaemon` connected to a 3.9 Erigon, or the reverse, logs `incompatible interface versions` and shuts down. Upgrade a standalone `txpool` at the same time: a 3.9 `txpool` refuses to start against a 3.8 Erigon.
 * **Commitment format**: new datadirs use the new commitment format (v3). An existing datadir with commitment files in `snapshots/` keeps its current format, and at each start Erigon logs warnings that explain how to switch. Switching is optional, and works only on a chain with published snapshots and with downloads on: remove any snapshot list override (`--snap.chaintoml-url`, `--snap.p2p-manifest`, `SNAPS_GIT_BRANCH` or `ERIGON_REMOTE_PREVERIFIED`), because with one the next start can download the old files again. Then stop Erigon and run `erigon seg reset --datadir=<datadir>`, which deletes `chaindata/` and the snapshot files that are not in the published list, including the old commitment files. The next start downloads the new snapshot files and executes from them. To keep the current format without the warnings, start Erigon with `--experimental.commitment-v3=false`. A datadir that has commitment state only in `chaindata/` and no commitment files yet, such as a young custom chain, needs this flag: without it, 3.9 selects v3 and stops at startup.
