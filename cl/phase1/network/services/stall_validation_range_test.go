@@ -107,7 +107,6 @@ func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *sta
 	committee, err := advanced.GetBeaconCommitee(targetSlot, 0)
 	require.NoError(t, err)
 	require.NotEmpty(t, committee)
-	store.MarkStallObserved(targetSlot, store.HighestSeen())
 
 	return &stallValidationFixture{
 		config:     config,
@@ -140,17 +139,17 @@ func TestStallValidationAcceptsWire(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
 		t.Run(version.String(), func(t *testing.T) {
 			t.Run("attestation", func(t *testing.T) {
-				testStallValidationAcceptsAttestationFromWire(t, version)
+				testStallValidationAcceptsAttestationFromWire(t, newStallValidationFixture(t, version))
 			})
 			t.Run("aggregate", func(t *testing.T) {
-				testStallValidationAcceptsAggregateFromWire(t, version)
+				testStallValidationAcceptsAggregateFromWire(t, newStallValidationFixture(t, version))
 			})
 		})
 	}
 }
 
-func testStallValidationAcceptsAttestationFromWire(t *testing.T, version clparams.StateVersion) {
-	fixture := newStallValidationFixture(t, version)
+func testStallValidationAcceptsAttestationFromWire(t *testing.T, fixture *stallValidationFixture) {
+	version := fixture.anchor.Version()
 	networkConfig, _ := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
 	ctrl := gomock.NewController(t)
 	aggregationPool := mock_services.NewMockAggregationPool(ctrl)
@@ -182,8 +181,8 @@ func testStallValidationAcceptsAttestationFromWire(t *testing.T, version clparam
 	require.True(t, accepted.AggregationBits.GetBitAt(0))
 }
 
-func testStallValidationAcceptsAggregateFromWire(t *testing.T, version clparams.StateVersion) {
-	fixture := newStallValidationFixture(t, version)
+func testStallValidationAcceptsAggregateFromWire(t *testing.T, fixture *stallValidationFixture) {
+	version := fixture.anchor.Version()
 	att := fixture.attestation
 	aggregate, err := att.ToAttestation(0, len(fixture.committee), int(fixture.config.MaxCommitteesPerSlot), &fixture.config)
 	require.NoError(t, err)
@@ -206,7 +205,7 @@ func testStallValidationAcceptsAggregateFromWire(t *testing.T, version clparams.
 		&fixture.config,
 		aggregateTestNetworkConfig,
 		pool.NewOperationsPool(&fixture.config),
-		true,
+		false,
 		NewBatchSignatureVerifier(t.Context(), nil),
 		false,
 	)
@@ -237,7 +236,6 @@ func TestStallHorizonColdCommittee(t *testing.T) {
 				validator_params.NewValidatorParams(), false, nil)
 			require.NoError(t, err)
 			slot := target.Epoch*width + width - 1
-			store.MarkStallObserved(slot, store.HighestSeen())
 			_, _, err = store.TargetBeaconCommittee(target, slot, 0, nil)
 			require.NoError(t, err)
 		})
@@ -298,7 +296,6 @@ func TestStallHorizonCacheAgreement(t *testing.T) {
 	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 4, Root: f.anchorRoot}
 	slot := f.anchor.Slot() + 4*width + 1
 	require.Equal(t, target.Epoch, slot/width)
-	f.store.MarkStallObserved(slot, f.store.HighestSeen())
 	f.clock = clockAtSlot(&f.config, slot, 0)
 	s := newStallAttestationSetup(t, f, slot, target)
 	signStallAttestation(t, &f.config, s)
@@ -329,9 +326,6 @@ func TestStallValidationPreservesAttestationSlotWindow(t *testing.T) {
 	headEpoch := state.Epoch(f.anchor)
 	target := solid.Checkpoint{Epoch: headEpoch + 1, Root: f.anchorRoot}
 	slot := (headEpoch+2)*width - 1
-	currentSlot := (headEpoch + 3) * width
-	f.store.MarkStallObserved(currentSlot, f.store.HighestSeen())
-	require.True(t, f.store.StallObserved(currentSlot))
 	s := newStallAttestationSetup(t, f, slot, target)
 	s.netCfg.AttestationPropagationSlotRange = width + 1
 	attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
@@ -351,7 +345,6 @@ func TestStallAttestationAllowsClockDisparityAcrossEpochs(t *testing.T) {
 	f := newStallValidationFixture(t, clparams.ElectraVersion)
 	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
 	slot := target.Epoch * f.config.SlotsPerEpoch
-	f.store.MarkStallObserved(slot-1, f.store.HighestSeen())
 	s := newStallAttestationSetup(t, f, slot, target)
 	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
 	s.att.Signature = common.Bytes96{1}
@@ -407,8 +400,6 @@ func TestStallValidationRejectsStaleAggregate(t *testing.T) {
 			clockSlot := (headEpoch + test.clock) * width
 			target := solid.Checkpoint{Epoch: headEpoch + test.target, Root: f.anchorRoot}
 			slot := target.Epoch * width
-			f.store.MarkStallObserved(clockSlot, f.store.HighestSeen())
-			require.True(t, f.store.StallObserved(clockSlot))
 			s := newStallAttestationSetup(t, f, slot, target)
 			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
 			clock := clockAtSlot(&f.config, clockSlot, test.clockOffset)
@@ -488,8 +479,6 @@ func TestStallGossipWindowAggregateSlots(t *testing.T) {
 				slot += width - 1
 			}
 			nowSlot := (headEpoch + test.nowSlotDelta) * width
-			f.store.MarkStallObserved(nowSlot, f.store.HighestSeen())
-			require.True(t, f.store.StallObserved(nowSlot))
 			s := newStallAttestationSetup(t, f, slot, target)
 			wire := encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion)
 			service := NewAggregateAndProofService(
@@ -524,8 +513,6 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	horizon := forkchoice.StallHorizonEpoch(state.Epoch(f.anchor))
 	target := solid.Checkpoint{Epoch: horizon + 1, Root: f.anchorRoot}
 	slot := target.Epoch * width
-	f.store.MarkStallObserved(slot, f.store.HighestSeen())
-	require.True(t, f.store.StallObserved(slot))
 	s := newStallAttestationSetup(t, f, slot, target)
 	s.att.Signature = common.Bytes96{1}
 	wire, err := s.att.EncodeSSZ(nil)
@@ -543,48 +530,23 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 	require.Zero(t, verifyCalls, "past-horizon stall attestation must not verify its signature")
 }
 
-// The committees come from the state of the attested block, so neither the stall signal nor the selected head decides
+// The committees come from the state of the attested block, so neither the stall signal nor the published head decides
 // how far a vote may be past the head state. The gossip topics check both before a vote reaches the service.
 func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
 		return true, nil
 	})
-	for _, test := range []struct {
-		name  string
-		setup func(f *stallValidationFixture)
-	}{
-		{name: "no stall signal", setup: func(f *stallValidationFixture) { f.store.ClearStallObserved() }},
-		{name: "published state off the selected head", setup: func(f *stallValidationFixture) {
-			f.synced.OnSelectedHead(common.Hash{0xde, 0xad}, f.anchor.Slot())
-		}},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			f := newStallValidationFixture(t, clparams.ElectraVersion)
-			test.setup(f)
-			target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 3, Root: f.anchorRoot}
-			slot := target.Epoch * f.config.SlotsPerEpoch
-			s := newStallAttestationSetup(t, f, slot, target)
-			verifier := NewBatchSignatureVerifier(t.Context(), nil)
+	f := newStallValidationFixture(t, clparams.ElectraVersion)
+	// This head is two epochs older than the target block, so its own stall horizon ends before the vote.
+	head, err := f.anchor.Copy()
+	require.NoError(t, err)
+	require.NoError(t, head.SetSlot(f.anchor.Slot()-2*f.config.SlotsPerEpoch))
+	require.Less(t, forkchoice.StallHorizonEpoch(state.Epoch(head)), f.attestation.Data.Target.Epoch)
+	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, common.Hash{0xde, 0xad}))
 
-			t.Run("attestation", func(t *testing.T) {
-				attPool := mock_services.NewMockAggregationPool(gomock.NewController(t))
-				attPool.EXPECT().AddVerifiedAttestation(gomock.Any(), gomock.Any()).Return(nil).Times(1)
-				service := NewAttestationService(t.Context(), f.store, attPool, f.clock, f.synced, &f.config,
-					s.netCfg, beaconevents.NewEventEmitter(), verifier, false)
-				s.att.Signature = common.Bytes96{1}
-				require.NoError(t, service.ProcessMessage(t.Context(), &s.subnet, &AttestationForGossip{SingleAttestation: s.att, ImmediateProcess: true}))
-			})
-			t.Run("aggregate", func(t *testing.T) {
-				service := NewAggregateAndProofService(t.Context(), f.synced, f.store, f.clock, &f.config,
-					aggregateTestNetworkConfig, pool.NewOperationsPool(&f.config), true, verifier, false)
-				decoded, err := service.DecodeGossipMessage("peer", encodeStallAggregate(t, f, s, slot, clparams.ElectraVersion), clparams.ElectraVersion)
-				require.NoError(t, err)
-				decoded.ImmediateProcess = true
-				require.NoError(t, service.ProcessMessage(t.Context(), nil, decoded))
-			})
-		})
-	}
+	t.Run("attestation", func(t *testing.T) { testStallValidationAcceptsAttestationFromWire(t, f) })
+	t.Run("aggregate", func(t *testing.T) { testStallValidationAcceptsAggregateFromWire(t, f) })
 }
 
 // A head published two epochs after a vote does not by itself ignore the vote: the shared gossip slot window bounds
@@ -603,7 +565,6 @@ func TestValidationFollowsTheGossipWindowLowerEdge(t *testing.T) {
 func newGossipWindowLowerEdgeFixture(t *testing.T, version clparams.StateVersion) (*stallValidationFixture, *stallAttestationSetup, uint64) {
 	t.Helper()
 	f := newStallValidationFixture(t, version)
-	f.store.ClearStallObserved()
 	width := f.config.SlotsPerEpoch
 	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 2, Root: f.anchorRoot}
 	slot := target.Epoch*width + width - 1
@@ -684,8 +645,8 @@ func signStallAttestation(t *testing.T, cfg *clparams.BeaconChainConfig, s *stal
 }
 
 // The gossip window admits a vote for the first slot of the next epoch up to MaximumGossipClockDisparity before that
-// slot, so the epoch range must count the admitted slot even without a stall signal: with the head on the last slot
-// of its epoch (slot 351) and the clock 11.6 s into it (400 ms before slot 352), a vote for slot 352 is accepted.
+// slot: with the head on the last slot of its epoch (slot 351) and the clock 11.6 s into it (400 ms before slot 352), a
+// vote for slot 352 is accepted.
 func TestValidationRangeCountsTheAdmittedSlotAtTheEpochBoundary(t *testing.T) {
 	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion} {
 		t.Run(version.String(), func(t *testing.T) {
@@ -700,7 +661,6 @@ func TestValidationRangeCountsTheAdmittedSlotAtTheEpochBoundary(t *testing.T) {
 func newAdmittedSlotBoundaryFixture(t *testing.T, version clparams.StateVersion) (*stallValidationFixture, *stallAttestationSetup, uint64) {
 	t.Helper()
 	f := newStallValidationFixture(t, version)
-	f.store.ClearStallObserved()
 	width := f.config.SlotsPerEpoch
 	headSlot := (state.Epoch(f.anchor)+2)*width - 1
 	target := solid.Checkpoint{Epoch: state.Epoch(f.anchor) + 2, Root: f.anchorRoot}
