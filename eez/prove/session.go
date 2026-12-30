@@ -744,8 +744,13 @@ func (c *Client) Prevalidate(ctx context.Context, rollupID uint64, anchor *types
 		return yielded(ended(ctx))
 	}
 	defer c.release()
-	if ctx.Err() != nil {
+	// The goroutine may not have cancelled ctx for a proof already waiting.
+	select {
+	case <-proofs:
+		return yielded(errYielded)
+	case <-ctx.Done():
 		return yielded(ended(ctx))
+	default:
 	}
 	a, _, err := c.attach(ctx, rollupID, anchor)
 	if err != nil {
