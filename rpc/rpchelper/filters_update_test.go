@@ -17,13 +17,18 @@
 package rpchelper
 
 import (
+	"errors"
+	"math/rand/v2"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/node/gointerfaces"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc/filters"
 )
@@ -96,5 +101,96 @@ func TestReceiptsRemovalsShareRemoteUpdates(t *testing.T) {
 		}
 		testRemovalsShareUpdates(t, server, removals)
 		require.Empty(t, (*server.last.Load()).TransactionHashes)
+	})
+}
+
+// testLostAckKeepsLaterRemovals removes the first two of three filters. The ack of the first removal's update
+// never comes, and the second removal arrives while that update waits.
+func testLostAckKeepsLaterRemovals[R interface{ GetAck() bool }](t *testing.T, requestor *atomic.Value, removals []func() bool, left func(R) int) {
+	lost, last, sent := make(chan struct{}), atomic.Pointer[R]{}, atomic.Int32{}
+	requestor.Store(func(req R) error {
+		last.Store(&req)
+		if sent.Add(1) == 1 && req.GetAck() {
+			<-lost
+			return errors.New("no ack")
+		}
+		return nil
+	})
+	require.True(t, removals[0]())
+	synctest.Wait()
+	require.True(t, removals[1]())
+	close(lost)
+	synctest.Wait()
+	require.EqualValues(t, 2, sent.Load())
+	require.Equal(t, 1, left(*last.Load()))
+}
+
+func TestLogsRemovalAfterLostAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTestFilters(t)
+		var removals []func() bool
+		for i := range 3 {
+			_, id, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{{byte(i)}}}, ProtocolHTTP)
+			require.NoError(t, err)
+			removals = append(removals, func() bool { return f.UnsubscribeLogs(id) })
+		}
+		testLostAckKeepsLaterRemovals(t, &f.logsRequestor, removals, func(r *remoteproto.LogsFilterRequest) int { return len(r.Addresses) })
+	})
+}
+
+func TestReceiptsRemovalAfterLostAck(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newTestFilters(t)
+		var removals []func() bool
+		for i := range 3 {
+			_, id, err := f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{{byte(i)}}})
+			require.NoError(t, err)
+			removals = append(removals, func() bool { return f.UnsubscribeReceipts(id) })
+		}
+		testLostAckKeepsLaterRemovals(t, &f.receiptsRequestor, removals, func(r *remoteproto.ReceiptsFilterRequest) int { return len(r.TransactionHashes) })
+	})
+}
+
+// The last request must hold exactly the filters that are left, however subscribes and removals interleave.
+func TestConcurrentSubscribesAndRemovalsLeaveTheCurrentFilters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A sleep would stop the fake clock: the goroutines that wait for the mutex are not durably blocked.
+		yield := func(most int) {
+			for range rand.N(most) {
+				runtime.Gosched()
+			}
+		}
+		f := newTestFilters(t)
+		var last atomic.Pointer[remoteproto.LogsFilterRequest]
+		f.logsRequestor.Store(func(r *remoteproto.LogsFilterRequest) error {
+			last.Store(r)
+			yield(200)
+			return nil
+		})
+		var ids [8]LogsSubID
+		for round := range 50 {
+			var want []common.Address
+			for client, previous := range ids {
+				address := common.Address{byte(client), byte(round)}
+				want = append(want, address)
+				go func() {
+					_, id, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{address}}, ProtocolHTTP)
+					assert.NoError(t, err)
+					ids[client] = id
+				}()
+				if round > 0 {
+					go func() {
+						yield(3000)
+						assert.True(t, f.UnsubscribeLogs(previous))
+					}()
+				}
+			}
+			synctest.Wait()
+			var got []common.Address
+			for _, address := range last.Load().Addresses {
+				got = append(got, gointerfaces.ConvertH160toAddress(address))
+			}
+			require.ElementsMatch(t, want, got)
+		}
 	})
 }
