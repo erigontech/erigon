@@ -593,44 +593,22 @@ func TestOverlayGetLogsReturnsWorkerBeginError(t *testing.T) {
 	require.ErrorContains(t, err, "worker begin failed")
 }
 
-// reorgDB runs beforeWorker before the second read tx opens, which is the first worker's, and afterWorker
-// once it is open.
-type reorgDB struct {
-	kv.TemporalRoDB
-	begins                    int
-	beforeWorker, afterWorker func()
-}
-
-func (db *reorgDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
-	db.begins++
-	if db.begins == 2 && db.beforeWorker != nil {
-		db.beforeWorker()
-	}
-	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic // the caller rolls it back
-	if db.begins == 2 && db.afterWorker != nil {
-		db.afterWorker()
-	}
-	return tx, err
-}
-
 // TestOverlayGetLogsReorgDuringRequest checks that a reorg between the request's view and a worker's view, or behind a
 // worker's view, never gives the logs of a block the request did not resolve: the answer is the requested fork or an error.
 func TestOverlayGetLogsReorgDuringRequest(t *testing.T) {
-	const notCanonical = "block is no longer canonical"
 	for _, tc := range []struct {
-		name        string
-		afterWorker bool
-		byHash      bool
-		reorgFrom   int // the first replaced block
-		wantErr     string
-		mayPass     bool // one worker can replay the whole range before the other one gets a block
+		name      string
+		reorgAt   int // the read tx after whose opening the reorg comes: 1 is the request's, 2 the first worker's
+		byHash    bool
+		reorgFrom int // the first replaced block
+		wantErr   bool
 	}{
-		{"before the worker, by hash", false, true, 1, notCanonical, false},
-		{"before the worker, range", false, false, 1, notCanonical, false},
-		{"before the worker, last block of the range", false, false, 2, notCanonical, false},
-		{"before the worker, above the range", false, false, 3, "", false},
-		{"after the worker, by hash", true, true, 1, "", false},
-		{"between two workers", true, false, 1, notCanonical, true},
+		{"before the workers, by hash", 1, true, 1, true},
+		{"before the workers, range", 1, false, 1, true},
+		{"before the workers, last block of the range", 1, false, 2, true},
+		{"before the workers, above the range", 1, false, 3, false},
+		{"after the only worker, by hash", 2, true, 1, false},
+		{"between two workers", 2, false, 1, true},
 	} {
 		for _, remote := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/remote=%t", tc.name, remote), func(t *testing.T) {
@@ -654,11 +632,20 @@ func TestOverlayGetLogsReorgDuringRequest(t *testing.T) {
 					db, _ = remoteHistoryDB(t, m.DB)
 					base = remoteLogBase(m, db, remoteproto.NewETHBACKENDClient(conn))
 				}
-				reorg := func() { require.NoError(t, m.InsertChain(replacement)) }
-				reorging := &reorgDB{TemporalRoDB: db, beforeWorker: reorg}
-				if tc.afterWorker {
-					reorging = &reorgDB{TemporalRoDB: db, afterWorker: reorg}
+				opened := 0
+				var counted *openTxCountingDB
+				if !remote {
+					counted = &openTxCountingDB{TemporalRoDB: db}
+					counted.left.Store(100)
+					t.Cleanup(counted.rollbackLeaked)
+					db = counted
 				}
+				reorging := &beginHookDB{TemporalRoDB: db, t: t, hook: func() error {
+					if opened++; opened == tc.reorgAt {
+						return m.InsertChain(replacement)
+					}
+					return nil
+				}}
 				crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)}
 				want := requested.Blocks[:2]
 				if tc.byHash {
@@ -667,8 +654,12 @@ func TestOverlayGetLogsReorgDuringRequest(t *testing.T) {
 				}
 
 				logs, err := NewOverlayAPI(base, reorging, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil).GetLogs(m.Ctx, crit, nil, nil)
-				if tc.wantErr != "" && !(tc.mayPass && err == nil) {
-					require.ErrorContains(t, err, tc.wantErr)
+				if counted != nil {
+					require.Zero(t, counted.open.Load(), "read txs left open")
+				}
+				// A second worker needs a second CPU, and a remote reader a third read tx.
+				if tc.wantErr && (tc.reorgAt == 1 || opened > 2) {
+					require.ErrorIs(t, err, errBlockNotCanonical)
 					return
 				}
 				require.NoError(t, err)
@@ -709,7 +700,7 @@ func TestOverlayGetLogsReorgAfterHashLookup(t *testing.T) {
 	client := onBodyClient{remoteproto.NewETHBACKENDClient(conn), reorg}
 	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
 	_, err := api.GetLogs(m.Ctx, filters.FilterCriteria{BlockHash: new(requested.Blocks[0].Hash())}, nil, nil)
-	require.ErrorContains(t, err, "block is no longer canonical")
+	require.ErrorIs(t, err, errBlockNotCanonical)
 }
 
 // TestOverlayGetLogsRangePastHead checks that a range past the head names the missing block, not a reorg.

@@ -311,8 +311,6 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 		return nil, fmt.Errorf("%s: %d", errExceedBlockRange, api.blockRangeLimit)
 	}
 
-	// A block keeps its hash only while the blocks below it keep theirs, so the hash of the last block
-	// tells a worker whether its own view has the whole range.
 	_, endHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(end)), tx, api.viewReader())
 	if err != nil {
 		return nil, err
@@ -331,14 +329,23 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	if err != nil {
 		return nil, err
 	}
+	// Each worker replays in a view of its own. A block keeps its hash only while the blocks below it keep
+	// theirs, so the hash of the last block tells whether a view has the whole range.
+	for _, workerTx := range workerTxs {
+		if err := stillCanonical(workerTx, end, endHash); err != nil {
+			for _, tx := range workerTxs {
+				tx.Rollback()
+			}
+			return nil, err
+		}
+	}
 	jobs := make(chan *blockReplayTask, len(workerTxs))
 	for _, tx := range workerTxs {
 		pend.Go(func() {
 			defer tx.Rollback()
-			viewErr := stillCanonical(tx, end, endHash)
 			for task := range jobs {
 				blockNumber := task.BlockNumber
-				if err := cmp.Or(ctx.Err(), viewErr); err != nil {
+				if err := ctx.Err(); err != nil {
 					results[task.idx] = &blockReplayResult{BlockNumber: task.BlockNumber, Error: err.Error()}
 					continue
 				}
