@@ -260,12 +260,13 @@ func TestAggregateAndProofChecksTargetEpochBeforeImpossibleCommitteeIndex(t *tes
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
-func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsOlder(t *testing.T) {
+func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsTooOld(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	newestRejected := cfg.MaxSeedLookahead + 1
 	for _, missingAggregator := range []bool{true, false} {
-		for _, epochDelta := range []uint64{0, 1} {
+		for _, epochDelta := range []uint64{0, newestRejected, newestRejected + 1} {
 			t.Run(fmt.Sprintf("missingAggregator=%v epochDelta=%d", missingAggregator, epochDelta), func(t *testing.T) {
 				agg, s := getAggregateAndProofAndState()
-				cfg := &clparams.MainnetBeaconConfig
 				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, cfg)
 				message := agg.SignedAggregateAndProof.Message
 				data := message.Aggregate.Data
@@ -284,7 +285,7 @@ func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsOlder(t *t
 
 				err := service.ProcessMessage(t.Context(), nil, agg)
 				require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
-				require.Equal(t, epochDelta > 0, errors.Is(err, ErrIgnore), "%v", err)
+				require.Equal(t, epochDelta > newestRejected, errors.Is(err, ErrIgnore), "%v", err)
 			})
 		}
 	}
@@ -763,7 +764,6 @@ func prepareTargetShufflingAggregate(
 	fc.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fc.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fc.Ancestors[epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
-	fc.Headers[data.Target.Root] = &cltypes.BeaconBlockHeader{Slot: epoch * clparams.MainnetBeaconConfig.SlotsPerEpoch}
 	if includeHeader {
 		fc.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
 	}
@@ -988,7 +988,6 @@ func TestAggregateAndProofBuildsUncachedTargetOncePerAggregatorAndEpoch(t *testi
 	secondBlockRoot, secondTargetRoot := common.Hash{0x83}, common.Hash{0x84}
 	fc.Headers[secondBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
 	targetSlot := data.Target.Epoch * clparams.MainnetBeaconConfig.SlotsPerEpoch
-	fc.Headers[secondTargetRoot] = &cltypes.BeaconBlockHeader{Slot: targetSlot}
 	fc.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 		if root == secondBlockRoot && slot == targetSlot {
 			return forkchoice.ForkChoiceNode{Root: secondTargetRoot}
@@ -1098,7 +1097,6 @@ func TestAggregateAndProofBuildsVotedBlockTargetBeforeRejectingMessageTarget(t *
 	targetCommittee := targetCommitteeOutsideHead(t, s, headCommittee, 2)
 	prepareTargetShufflingAggregate(t, s, fc, aggregate, targetCommittee, true)
 	derivedRoot := common.Hash{0x82}
-	fc.Headers[derivedRoot] = &cltypes.BeaconBlockHeader{Slot: data.Target.Epoch * cfg.SlotsPerEpoch}
 	fc.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
 		if root == data.BeaconBlockRoot && slot == data.Target.Epoch*cfg.SlotsPerEpoch {
 			return forkchoice.ForkChoiceNode{Root: derivedRoot}
@@ -2558,5 +2556,5 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 
 	_, err = GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
 	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
-	require.NotErrorIs(t, ignoreIfHeadStateIsOlder(s, state.Epoch(s)+1, err), ErrIgnore)
+	require.NotErrorIs(t, ignoreIfHeadStateIsTooOld(s, s.BeaconConfig().FarFutureEpoch, err), ErrIgnore)
 }

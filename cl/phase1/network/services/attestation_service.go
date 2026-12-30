@@ -102,15 +102,11 @@ func beaconCommittee(
 	if target.Root == (common.Hash{}) {
 		return nil, 0, fmt.Errorf("%w: target block ancestor is unknown", ErrIgnore)
 	}
-	// Checked before the signature, because fork choice builds no target state for a pruned block or past the stall horizon.
-	header, ok := fc.GetHeader(target.Root)
-	if !ok {
-		return nil, 0, fmt.Errorf("%w: target block %v is no longer stored", ErrIgnore, target.Root)
+	cached, err := fc.TargetCheckpointCached(target)
+	if err != nil {
+		return nil, 0, fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
-	if target.Epoch > forkchoice.StallHorizonEpoch(header.Slot/slotsPerEpoch) {
-		return nil, 0, fmt.Errorf("%w: target epoch %d is too far from its block at slot %d", ErrIgnore, target.Epoch, header.Slot)
-	}
-	if verifyBeforeBuild != nil {
+	if !cached && verifyBeforeBuild != nil {
 		if err := verifyBeforeBuild(); err != nil {
 			return nil, 0, err
 		}
@@ -146,10 +142,10 @@ func claimTargetStateBuild(claims *lru.Cache[targetStateBuildClaim, struct{}], v
 	}
 }
 
-// ignoreIfHeadStateIsOlder ignores a vote whose signer has no key in a head state older than the vote: the state of
-// the attested block can already have the signer.
-func ignoreIfHeadStateIsOlder(headState *state.CachingBeaconState, targetEpoch uint64, err error) error {
-	if errors.Is(err, raw.ErrInvalidValidatorIndex) && state.Epoch(headState) < targetEpoch {
+// ignoreIfHeadStateIsTooOld ignores a vote whose signer has no key in a head state that can be older than the signer.
+// A validator is in the registry for more than MaxSeedLookahead epochs before it can be in a committee.
+func ignoreIfHeadStateIsTooOld(headState *state.CachingBeaconState, targetEpoch uint64, err error) error {
+	if errors.Is(err, raw.ErrInvalidValidatorIndex) && state.Epoch(headState)+1+headState.BeaconConfig().MaxSeedLookahead < targetEpoch {
 		return fmt.Errorf("%w: %w", ErrIgnore, err)
 	}
 	return err
@@ -171,7 +167,7 @@ func attestationSignatureData(
 		var err error
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
-			return ignoreIfHeadStateIsOlder(headState, targetEpoch, fmt.Errorf("unable to get public key: %w", err))
+			return ignoreIfHeadStateIsTooOld(headState, targetEpoch, fmt.Errorf("unable to get public key: %w", err))
 		}
 		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())

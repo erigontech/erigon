@@ -98,7 +98,6 @@ func newStallValidationFixture(t *testing.T, version clparams.StateVersion) *sta
 	)
 	require.NoError(t, err)
 	require.NoError(t, synced.OnHeadStateWithBlockRoot(anchor, root))
-	synced.OnSelectedHead(root, anchor.Slot())
 
 	targetSlot := (state.Epoch(anchor) + 3) * config.SlotsPerEpoch
 	advanced, err := anchor.Copy()
@@ -576,7 +575,6 @@ func newGossipWindowLowerEdgeFixture(t *testing.T, version clparams.StateVersion
 	header.Slot = headSlot
 	head.SetLatestBlockHeader(&header)
 	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, f.anchorRoot))
-	f.synced.OnSelectedHead(f.anchorRoot, headSlot)
 	f.clock = clockAtSlot(&f.config, headSlot, 0)
 	s := newStallAttestationSetup(t, f, slot, target)
 	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
@@ -672,7 +670,6 @@ func newAdmittedSlotBoundaryFixture(t *testing.T, version clparams.StateVersion)
 	header.Slot = headSlot
 	head.SetLatestBlockHeader(&header)
 	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, f.anchorRoot))
-	f.synced.OnSelectedHead(f.anchorRoot, headSlot)
 	f.clock = clockAtSlot(&f.config, slot, -400*time.Millisecond)
 	s := newStallAttestationSetup(t, f, slot, target)
 	s.netCfg.MaximumGossipClockDisparity = clparams.ConfigDurationMSec(500 * time.Millisecond)
