@@ -163,7 +163,7 @@ func attestationSignatureData(
 		pubKey common.Bytes48
 	)
 	if err := syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		// Committee members are active, so their indices were created before the finalized checkpoint and the head state has the same keys.
+		// Only finalized deposits create validators, so a head state that has this index has the same key.
 		var err error
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {

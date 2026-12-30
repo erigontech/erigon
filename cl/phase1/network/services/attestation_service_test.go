@@ -1091,7 +1091,6 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 	beyondHorizon := mockSlot + 2*cfg.SlotsPerEpoch
 	known := &mock_services.ForkChoiceStorageMock{
 		Headers:                  map[common.Hash]*cltypes.BeaconBlockHeader{root: {Slot: mockSlot}},
-		HighestSeenVal:           beyondHorizon,
 		HeadLacksTargetShuffling: true,
 	}
 	processWith := func(t *testing.T, sd synced_data.SyncedData, fc forkchoice.ForkChoiceStorage, slot, now uint64, seen bool, index uint64) error {
@@ -1115,7 +1114,6 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 		return processWith(t, sd, fc, slot, now, seen, index)
 	}
 	invalidPayload := &mock_services.ForkChoiceStorageMock{
-		HighestSeenVal:         beyondHorizon,
 		InvalidBlocks:          map[common.Hash]struct{}{root: {}},
 		PayloadStatusByRootMap: map[common.Hash]execution_client.PayloadStatus{root: execution_client.PayloadStatusInvalidated},
 	}
@@ -1136,7 +1134,7 @@ func TestAttestationWrongTargetEpochPrecedence(t *testing.T) {
 		require.EqualError(t, process(t, invalidPayload, beyondHorizon, beyondHorizon, false, 0), "epoch mismatch")
 	})
 	t.Run("unknown block, invalid data index beyond head horizon", func(t *testing.T) {
-		fc := &mock_services.ForkChoiceStorageMock{HighestSeenVal: beyondHorizon}
+		fc := &mock_services.ForkChoiceStorageMock{}
 		require.EqualError(t, process(t, fc, beyondHorizon, beyondHorizon, false, 1), "committee index must be 0")
 	})
 	t.Run("known block outside slot window", func(t *testing.T) {
@@ -1459,7 +1457,6 @@ func (t *attestationTestSuite) TestAttestationProcessMessageAllowsNextEpochWhenC
 		return 1
 	}
 	t.ethClock.EXPECT().GetEpochAtSlot(nextEpochSlot).Return(nextEpoch).Times(1)
-	t.mockForkChoice.HighestSeenVal = mockSlot
 	computeSigningRoot = func(obj ssz.HashableSSZ, domain []byte) ([32]byte, error) {
 		return [32]byte{}, nil
 	}
@@ -1550,7 +1547,6 @@ func (t *attestationTestSuite) TestAttestationSeenOnlyAfterSignatureVerification
 		return signatureValid, nil
 	})
 	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
-	t.mockForkChoice.HighestSeenVal = mockSlot
 
 	// The block is known, so validation reaches signature verification.
 	finalizedCheckpoint := solid.Checkpoint{Root: [32]byte{1, 0}, Epoch: 1}
@@ -1673,7 +1669,6 @@ func (t *attestationTestSuite) TestAttestationEventEmittedWhenPoolAlreadyHasVote
 		return true, nil
 	})
 	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
-	t.mockForkChoice.HighestSeenVal = mockSlot
 	finalizedCheckpoint := solid.Checkpoint{Root: [32]byte{1, 0}, Epoch: 1}
 	t.mockForkChoice.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{
 		attData.BeaconBlockRoot: {},
@@ -1716,7 +1711,6 @@ func (t *attestationTestSuite) TestAttestationGossipNotAcceptedBeforeSignatureVe
 		return false, nil
 	})
 	t.ethClock.EXPECT().GetEpochAtSlot(mockSlot).Return(mockEpoch).AnyTimes()
-	t.mockForkChoice.HighestSeenVal = mockSlot
 
 	finalizedCheckpoint := solid.Checkpoint{Root: [32]byte{1, 0}, Epoch: 1}
 	t.mockForkChoice.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{
@@ -1808,7 +1802,6 @@ func (t *attestationTestSuite) TestAttestationGossipPreForkAttestationOnPostFork
 	postForkDigest, err := topicClock.ComputeForkDigest(epoch + 1)
 	t.Require().NoError(err)
 	t.ethClock.EXPECT().ComputeForkDigest(epoch).Return(messageDigest, nil).Times(2)
-	t.mockForkChoice.HighestSeenVal = slot
 	t.mockForkChoice.Headers = map[common.Hash]*cltypes.BeaconBlockHeader{
 		blockRoot: {},
 	}
@@ -2054,7 +2047,6 @@ func newLateBlockAttestationServiceWithConfig(t *testing.T, ctx context.Context,
 				finalizedCheckpoint.Epoch * mockSlotsPerEpoch: {Root: finalizedCheckpoint.Root},
 			},
 			FinalizedCheckpointVal: finalizedCheckpoint,
-			HighestSeenVal:         mockSlot,
 		},
 		root: attData.BeaconBlockRoot,
 	}
@@ -2333,7 +2325,6 @@ func TestAttestationHandsThePoolTheSignatureTheBatchVerifierDecompressed(t *test
 				finalizedCheckpoint.Epoch * mockSlotsPerEpoch: {Root: finalizedCheckpoint.Root},
 			},
 			FinalizedCheckpointVal: finalizedCheckpoint,
-			HighestSeenVal:         mockSlot,
 		},
 		root: attData.BeaconBlockRoot,
 	}
