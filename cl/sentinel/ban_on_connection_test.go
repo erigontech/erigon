@@ -119,8 +119,6 @@ func TestBannedPeerIsClosedInsteadOfHandshaked(t *testing.T) {
 	waitDisconnected(t, local, remote.ID())
 }
 
-// The connection callback must route through that check: onConnection is what libp2p calls,
-// and it is the only path an inbound connection takes.
 func TestOnConnectionClosesABannedPeer(t *testing.T) {
 	local, remote := connectedPair(t)
 	s := testSentinel(t, local)
