@@ -265,7 +265,7 @@ func NewForkChoiceStorageMock(t *testing.T) *ForkChoiceStorageMock {
 		Return(true, nil).
 		AnyTimes()
 	mockPeerDas.EXPECT().
-		PruneBelow(gomock.Any()).
+		PruneBelow(gomock.Any(), gomock.Any()).
 		Return(nil).
 		AnyTimes()
 	mockPeerDas.EXPECT().

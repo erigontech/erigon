@@ -24,6 +24,28 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func BenchmarkLeafSelect(b *testing.B) {
+	const count = 1 << 18
+	ef := NewEliasFano(count, 49*count)
+	for i := range uint64(count) {
+		ef.AddOffset(49*i + i%13)
+	}
+	ef.Build()
+	for _, m := range []uint64{64, 256} {
+		b.Run(fmt.Sprintf("M%d", m), func(b *testing.B) {
+			base := uint64(0)
+			b.ReportAllocs()
+			for b.Loop() {
+				base = (base + 7919*m) % count
+				reader := ef.Reader(nil)
+				for _, delta := range [...]uint64{m / 2, m / 4, m * 3 / 8, m * 5 / 16, m * 9 / 32} {
+					reader.Get(base + delta)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkRead(b *testing.B) {
 	offsets := []uint64{1, 4, 6, 8, 10, 14, 16, 19, 22, 34, 37, 39, 41, 43, 48, 51, 54, 58, 62}
 	count := uint64(len(offsets))
