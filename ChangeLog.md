@@ -26,6 +26,13 @@ We recommend this release for all users. You can upgrade from 3.9.0 without a ch
   by idle time does not mark the client offline. Use `syncing_status` to override the response
   code. Check `is_optimistic`, `el_offline` and `is_syncing` on `GET /eth/v1/node/syncing`.
   Other causes of head lag can also set `is_syncing` (#28710, #28186) — by @domiwei
+- **Beacon API clients.** Caplin returns HTTP 403 for unlisted hostnames. Localhost, IP
+  addresses and the listen name work by default. If a validator uses `consensus:5052`, add
+  `--beacon.api.vhosts=consensus` when upgrading. Remove the flag before rolling back to 3.9.0.
+  CORS is now off by default. Set `--beacon.api.cors.allow-origins` for browser clients.
+  Cross-origin POSTs need an exact origin and an allowed method. For non-empty POSTs, use
+  `application/json` or `application/octet-stream` where SSZ is supported. Other media types
+  return HTTP 415 (#28948) — by @lystopad
 - **Validator requests.** When most sampled outbound peers are more than one epoch ahead,
   Caplin returns HTTP 503 for validator duties, attestation data, payload attestation data
   and block production. A network-wide pause alone does not trigger this check
