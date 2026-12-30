@@ -834,6 +834,80 @@ func TestIntermediateRootsAuRaWithoutEpochRows(t *testing.T) {
 	require.ErrorIs(t, err, state.ErrPruned)
 }
 
+// TestTraceBlockAuRaStoredWithoutEpochRows checks trace_block on an engine without epoch rows, in the first block of an
+// epoch, with a validator contract that counts its finalizeChange calls: the transaction sees the count the chain has.
+// The replay starts from the state after the block's first system call, so the engine must not run the call again.
+func TestTraceBlockAuRaStoredWithoutEpochRows(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	genesis := newAuRaChain(t, ab, contractSet{2, ab}).genesis
+	// A system call jumps to offset 0x33: finalizeChange adds one to slot 0, any other call returns the validators.
+	// A transaction stores the count in slot 1 and returns it.
+	head := "6000356000" + "1a" + "607514" + "33" + "73" + "fffffffffffffffffffffffffffffffffffffffe" + "14" + "610033" + "57"
+	txPath := "600054" + "80" + "600155" + "600052" + "60206000f3"
+	validators := "6020600052" + fmt.Sprintf("60%02x602052", len(ab))
+	for i, v := range ab {
+		validators += "73" + v.Hex()[2:] + fmt.Sprintf("60%02x52", 0x40+0x20*i)
+	}
+	validators += fmt.Sprintf("60%02x6000f3", 0x40+0x20*len(ab))
+	system := "5b" + fmt.Sprintf("61%04x57", 0x33+1+4+len(validators)/2) + validators + "5b" + "6001600054016000" + "55" + "00"
+	genesis.Alloc[contract] = types.GenesisAccount{Code: hexutil.MustDecode("0x" + head + txPath + system), Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, a, b)
+	c.signal(t, a, contract)
+	c.signal(t, b, contract) // block 4, the first of the epoch of the contract set
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(c.newEngine(t))
+	counts := func(slot string, block rpc.BlockNumber) common.Hash {
+		count, err := newEthApiForTest(base, c.m.DB, nil, nil).GetStorageAt(t.Context(), contract, slot, new(rpc.BlockNumberOrHashWithNumber(block)))
+		require.NoError(t, err)
+		return count
+	}
+	require.Equal(t, common.Hash{31: 1}, counts("0x0", 3))
+	require.Equal(t, common.Hash{31: 2}, counts("0x0", 4), "finalizeChange runs in block 4")
+	traces, err := NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 4, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, traces)
+	require.Equal(t, counts("0x1", 4).Hex(), traces[0].Result.(*TraceResult).Output.String())
+}
+
+// waitsInRebuild holds the first log query of an engine copy, which the copy makes while it rebuilds the epochs, until
+// the copy's request ends.
+type waitsInRebuild struct{ *merge.Merge }
+
+func (e waitsInRebuild) ForReplay(history aura.ChainHistory) protocolrules.Engine {
+	history.Logs = func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
+		<-history.Ctx.Done()
+		return nil, history.Ctx.Err()
+	}
+	return e.Merge.ForReplay(history)
+}
+
+// TestIntermediateRootsAuRaRebuildEndsAtTimeout checks that the rebuild of the epochs for debug_intermediateRoots stops
+// at the EVM timeout, as the replay of the block does.
+func TestIntermediateRootsAuRaRebuildEndsAtTimeout(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	for i := range 4 {
+		c.signal(t, ab[i%2], contract)
+	}
+	base := newBaseApiForTest(c.m)
+	base._engine = waitsInRebuild{merge.New(c.newEngine(t))}
+	base.evmCallTimeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).IntermediateRoots(t.Context(), c.head.Hash(), nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "execution aborted (timeout")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rebuild did not stop at the timeout")
+	}
+}
+
 // TestTraceBlockAuRaNotStoredWithoutEpochRows checks debug_traceBlock of a block that is not stored, the first of an
 // epoch, on an engine without epoch rows: its transaction runs after finalizeChange, as when the block is imported.
 func TestTraceBlockAuRaNotStoredWithoutEpochRows(t *testing.T) {
