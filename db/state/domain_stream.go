@@ -330,15 +330,13 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 					} else {
 						hi.closeCursorItem(ci1)
 					}
-				} else { // Direct .kv file iteration
-					if ci1.kvReader.HasNext() {
-						k, _ := ci1.kvReader.Next(nil)
-						v, _ := ci1.kvReader.Next(nil)
-						ci1.key = bytes.Clone(k)
-						ci1.val = bytes.Clone(v)
-						if ci1.key != nil && (hi.to == nil || bytes.Compare(ci1.key, hi.to) < 0) {
-							heap.Push(hi.h, ci1)
-						}
+				} else if ci1.kvReader.HasNext() { // Direct .kv file iteration
+					k, _ := ci1.kvReader.Next(nil)
+					v, _ := ci1.kvReader.Next(nil)
+					ci1.key = bytes.Clone(k)
+					ci1.val = bytes.Clone(v)
+					if ci1.key != nil && (hi.to == nil || bytes.Compare(ci1.key, hi.to) < 0) {
+						heap.Push(hi.h, ci1)
 					}
 				}
 			case DB_CURSOR:
