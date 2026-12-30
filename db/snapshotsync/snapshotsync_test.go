@@ -836,6 +836,55 @@ func TestSyncSnapshotsRefusesMixedCommitmentHistory(t *testing.T) {
 	}
 }
 
+func TestSyncSnapshotsChecksCommitmentBeforeHeaders(t *testing.T) {
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	previous := *cfg
+	t.Cleanup(func() { *cfg = previous })
+	cfg.Local = false
+	for _, tc := range []struct {
+		name      string
+		v3        bool
+		disableE3 bool
+		toBlock   uint64
+		converted bool
+		extra     string
+		refuse    bool
+	}{
+		{name: "legacy manifest", v3: true, refuse: true},
+		{name: "code above converted tip", v3: true, converted: true, extra: "domain/v2.0-code.16-32.kv", refuse: true},
+		{name: "unused receipt cache", v3: true, converted: true, extra: "domain/v2.0-rcache.16-32.kv"},
+		{name: "state disabled", v3: true, disableE3: true},
+		{name: "need headers for the step limit", v3: true, toBlock: 42},
+		{name: "local conversion", v3: true, converted: true},
+		{name: "legacy trie"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			cfg.Preverified.Items = nil
+			for _, name := range []string{"erigondb.toml", "domain/v2.2-commitment.0-16.kv", "domain/v2.0-accounts.0-16.kv", tc.extra} {
+				if name != "" {
+					cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
+				}
+			}
+			dirs := datadir.New(t.TempDir())
+			if tc.converted {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v3.0-commitment.0-16.kv"), nil, 0o644))
+			}
+			downloader := &requestListDownloader{}
+			reader := &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}
+			err := SyncSnapshots(t.Context(), "test", "header-chain", true, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, reader, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{SnapshotDownloadToBlock: tc.toBlock}, 16, dirs)
+			if tc.refuse {
+				require.ErrorContains(t, err, "no v3 commitment")
+				require.Empty(t, downloader.names)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"erigondb.toml"}, downloader.names)
+		})
+	}
+}
+
 func TestSyncSnapshotsCommitmentV3StateTip(t *testing.T) {
 	legacyFiles := []string{
 		"domain/v2.2-commitment.0-16.kv",

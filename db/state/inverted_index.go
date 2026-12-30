@@ -27,7 +27,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -749,6 +748,9 @@ func (iit *InvertedIndexRoTx) IdxRange(key []byte, startTxNum, endTxNum int, asc
 	if err != nil {
 		return nil, err
 	}
+	if limit == 0 {
+		return frozenIt, nil
+	}
 	recentIt, err := iit.recentIterateRange(key, startTxNum, endTxNum, asc, limit, roTx)
 	if err != nil {
 		return nil, err
@@ -799,55 +801,22 @@ func (iit *InvertedIndexRoTx) iterateRangeOnFiles(key []byte, startTxNum, endTxN
 	if !asc && (startTxNum >= 0 && endTxNum >= 0) && startTxNum < endTxNum {
 		return nil, fmt.Errorf("startTxNum=%d expected to be bigger than endTxNum=%d", startTxNum, endTxNum)
 	}
+	if limit == 0 {
+		return &InvertedIdxStreamFiles{}, nil
+	}
 
 	it := &InvertedIdxStreamFiles{
 		key:         key,
 		startTxNum:  startTxNum,
 		endTxNum:    endTxNum,
-		indexTable:  iit.ii.ValuesTable,
 		orderAscend: asc,
 		limit:       limit,
-		accessors:   iit.ii.Accessors,
-		ii:          iit,
+		files:       iit.files,
 	}
-	if asc {
-		for _, f := range slices.Backward(iit.files) {
-			// [from,to) && from < to
-			if endTxNum >= 0 && int(f.startTxNum) >= endTxNum {
-				continue
-			}
-			if startTxNum >= 0 && f.endTxNum <= uint64(startTxNum) {
-				break
-			}
-			if f.src.index.KeyCount() == 0 {
-				continue
-			}
-			it.stack = append(it.stack, f)
-			it.stack[len(it.stack)-1].getter = it.stack[len(it.stack)-1].src.decompressor.MakeGetter()
-			it.hasNext = true
-		}
-	} else {
-		for i := 0; i < len(iit.files); i++ {
-			// [from,to) && from > to
-			if endTxNum >= 0 && int(iit.files[i].endTxNum) <= endTxNum {
-				continue
-			}
-			if startTxNum >= 0 && iit.files[i].startTxNum > uint64(startTxNum) {
-				break
-			}
-			if iit.files[i].src.index == nil { // assert
-				err := fmt.Errorf("why file has not index: %s", iit.files[i].src.decompressor.FileName())
-				panic(err)
-			}
-			if iit.files[i].src.index.KeyCount() == 0 {
-				continue
-			}
-			it.stack = append(it.stack, iit.files[i])
-			it.stack[len(it.stack)-1].getter = it.stack[len(it.stack)-1].src.decompressor.MakeGetter()
-			it.hasNext = true
-		}
+	if startTxNum >= 0 {
+		it.skipBefore(uint64(startTxNum))
 	}
-	it.advance()
+	it.advanceInFiles()
 	return it, nil
 }
 

@@ -156,7 +156,7 @@ func (u *ParticipationBitList) HashSSZ() ([32]byte, error) {
 	if u.l == 0 {
 		copy(baseRoot[:], merkle_tree.ZeroHashes[depth][:])
 	} else {
-		err := u.getBaseHash(baseRoot[:], depth)
+		err := u.getBaseHash(baseRoot[:], u.Bytes(), depth)
 		if err != nil {
 			return baseRoot, err
 		}
@@ -165,16 +165,34 @@ func (u *ParticipationBitList) HashSSZ() ([32]byte, error) {
 	return crypto.Sha256(baseRoot[:], lengthRoot[:]), nil
 }
 
+// HashSSZProgressive merkleizes each subtree of 1, 4, 16, ... chunks and chains their roots from the last one.
 func (u *ParticipationBitList) HashSSZProgressive() ([32]byte, error) {
-	return merkle_tree.ProgressiveBasicListRoot(u.Bytes(), uint64(u.l))
+	var subtreeRoots [][32]byte
+	data := u.Bytes()
+	for depth := uint8(0); len(data) > 0; depth += 2 {
+		size := min(len(data), length.Hash<<depth)
+		var root [32]byte
+		if err := u.getBaseHash(root[:], data[:size], depth); err != nil {
+			return [32]byte{}, err
+		}
+		subtreeRoots = append(subtreeRoots, root)
+		data = data[size:]
+	}
+	var root [32]byte
+	for _, left := range slices.Backward(subtreeRoots) {
+		root = crypto.Sha256(left[:], root[:])
+	}
+	lengthRoot := merkle_tree.Uint64Root(uint64(u.l))
+	return crypto.Sha256(root[:], lengthRoot[:]), nil
 }
 
 // participationSubtreeChunks is the number of chunks one goroutine hashes. Larger subtrees lower the
 // parallelism; down to 1024 chunks, smaller ones only add goroutines.
 const participationSubtreeChunks = 4096
 
-func (u *ParticipationBitList) getBaseHash(out []byte, depth uint8) error {
-	u.makeBuf((u.l + length.Hash - 1) / length.Hash * length.Hash)
+// getBaseHash writes to out the root of the tree of the given depth over data.
+func (u *ParticipationBitList) getBaseHash(out, data []byte, depth uint8) error {
+	u.makeBuf((len(data) + length.Hash - 1) / length.Hash * length.Hash)
 	subtreeDepth := min(depth, merkle_tree.GetDepth(participationSubtreeChunks))
 	subtreeSize := (1 << subtreeDepth) * length.Hash
 	subtrees := (len(u.buf) + subtreeSize - 1) / subtreeSize
@@ -186,7 +204,7 @@ func (u *ParticipationBitList) getBaseHash(out []byte, depth uint8) error {
 			start := i * subtreeSize
 			// Full regions hold a power-of-two chunk count and never pad, so only the last region can append past its end.
 			region := u.buf[start:min(start+subtreeSize, len(u.buf))]
-			clear(region[copy(region, u.u[start:u.l]):])
+			clear(region[copy(region, data[start:]):])
 			return merkleizeLayers(region, roots[i*length.Hash:], 0, subtreeDepth)
 		})
 	}

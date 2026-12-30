@@ -72,6 +72,7 @@ type Cursor struct {
 	ef         *eliasfano32.EliasFano
 	returnInto *sync.Pool
 	getter     *seg.Reader
+	err        error
 	key        []byte
 	value      []byte
 	d          uint64
@@ -84,6 +85,7 @@ func (c *Cursor) Close() {
 	c.key, c.value = nil, nil
 	c.d = 0
 	c.getter = nil
+	c.err = nil
 	if c.returnInto != nil {
 		c.returnInto.Put(c)
 	}
@@ -116,27 +118,17 @@ func (c *Cursor) nextNoRead() bool {
 	return true
 }
 
-func (c *Cursor) Next() bool { // could return error instead
-	if !c.next() {
-		// c.Close()
-		return false
-	}
-
-	if err := c.readKV(); err != nil {
-		fmt.Printf("nextKV error %v\n", err)
-		return false
-	}
-	return true
-}
-
-// next returns if another key/value pair is available int that index.
-// moves pointer d to next element if successful
-func (c *Cursor) next() bool {
-	if c.d+1 == c.ef.Count() {
+func (c *Cursor) Next() bool {
+	if c.err != nil || c.d+1 == c.ef.Count() {
 		return false
 	}
 	c.d++
-	return true
+	c.err = c.readKV()
+	return c.err == nil
+}
+
+func (c *Cursor) Err() error {
+	return c.err
 }
 
 func (c *Cursor) resetNoRead(di uint64, g *seg.Reader) error {
@@ -156,7 +148,8 @@ func (c *Cursor) resetNoRead(di uint64, g *seg.Reader) error {
 func (c *Cursor) Reset(di uint64, g *seg.Reader) error {
 	c.d = di
 	c.getter = g
-	return c.readKV()
+	c.err = c.readKV()
+	return c.err
 }
 
 func (c *Cursor) readKV() error {
