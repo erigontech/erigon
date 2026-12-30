@@ -22,9 +22,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
@@ -247,9 +249,9 @@ func (hi *HistoryRangeAsOfDB) advance() (err error) {
 }
 
 func nextHistorySeek(key []byte, startTxKey [8]byte) []byte {
-	next, ok := kv.NextSubtree(key)
-	if !ok || len(next) < len(key) {
-		return next
+	next, err := etl.NextKey(key)
+	if err != nil {
+		return nil
 	}
 	return append(next, startTxKey[:]...)
 }
@@ -268,10 +270,6 @@ func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
 	for err == nil && k != nil {
 		key := k[:len(k)-8]
 		if len(key) < len(hi.from) && bytes.Compare(key, hi.from) < 0 {
-			if hi.valsTable != kv.TblCodeHistoryVals && hi.valsTable != kv.TblRCacheHistoryVals {
-				k, v, err = hi.valsC.Next()
-				continue
-			}
 			seek = nextHistorySeek(key, hi.startTxKey)
 			if seek == nil {
 				break
@@ -297,20 +295,14 @@ func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
 }
 
 func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
-	var seek []byte
-	var err error
+	seek := hi.from
 	if hi.valsCDup == nil {
+		var err error
 		if hi.valsCDup, err = hi.roTx.CursorDupSort(hi.valsTable); err != nil {
 			return err
 		}
-		seek = hi.from
 	} else {
-		next, ok := kv.NextSubtree(hi.nextKey)
-		if !ok {
-			hi.nextKey = nil
-			return nil
-		}
-		seek = next
+		seek = slices.Concat(hi.nextKey, []byte{0})
 	}
 	k, _, err := hi.valsCDup.Seek(seek)
 	if err != nil {
@@ -325,11 +317,7 @@ func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
 			return err
 		}
 		if v == nil {
-			seek, ok := kv.NextSubtree(k)
-			if !ok {
-				break
-			}
-			if k, _, err = hi.valsCDup.Seek(seek); err != nil {
+			if k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0})); err != nil {
 				return err
 			}
 			continue
@@ -628,12 +616,7 @@ func (hi *HistoryChangesIterDB) advanceSmallVals() (err error) {
 			return err
 		}
 		if v == nil {
-			next, ok := kv.NextSubtree(k)
-			if !ok {
-				hi.nextKey = nil
-				return nil
-			}
-			k, _, err = hi.valsCDup.Seek(next)
+			k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0}))
 			if err != nil {
 				return err
 			}
