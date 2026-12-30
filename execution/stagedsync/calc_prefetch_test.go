@@ -81,7 +81,7 @@ func TestComputeAhead_FirstBlockSkipsBranchPrefetch(t *testing.T) {
 	ctx := context.Background()
 	db, _, doms := setupStepTest(t)
 	out := make(chan commitmentResult, 4)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, make(chan applyResult, 4), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, make(chan applyResult, 4), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	cc.hasFirstBlock = true
@@ -160,7 +160,7 @@ func TestCalculatorRootUnchangedByBranchPrefetch(t *testing.T) {
 		}}
 		in := make(chan applyResult, 128)
 		out := make(chan commitmentResult, 128)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, countingDB, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, countingDB, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 		require.NoError(t, err)
 
 		vm := newRawViewVM(2)
@@ -263,7 +263,7 @@ func TestCalculatorRootSameWithFirstTouchBaseCache(t *testing.T) {
 		doms.SetDisableInlineTouchKey(true)
 
 		out := make(chan commitmentResult, 64)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, perBlock, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, perBlock, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 		require.NoError(t, err)
 
 		txNum := uint64(1)
@@ -450,7 +450,7 @@ func (b *hphPrefetchBed) blockingCalculator(t *testing.T, ctx context.Context) (
 
 	blockingDB := newBlockingBranchPrefetchDB(b.db)
 	out := make(chan commitmentResult, 8)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, blockingDB, &chain.Config{}, "test", b.logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	return cc, blockingDB, doms, tx, out
 }
@@ -510,7 +510,7 @@ func TestHPHBranchPrefetchDoesNotBlockFold(t *testing.T) {
 		defer doms.Close()
 		doms.SetDisableInlineTouchKey(true)
 		out := make(chan commitmentResult, 8)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, make(chan applyResult, 8), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 		require.NoError(t, err)
 		defer cc.Stop()
 		for i, root := range roots {

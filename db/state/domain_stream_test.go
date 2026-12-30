@@ -13,6 +13,7 @@ import (
 	btree2 "github.com/tidwall/btree"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
@@ -307,6 +308,70 @@ func TestDomainLatestIterFile_PrefersFilesOverDB(t *testing.T) {
 
 	require.Equal(v1[:], gotVal,
 		"file value (V1) must win over stale DB value (V0) when DB step is within file range")
+}
+
+func TestDomainBTreeCursorError(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	require.NoError(t, db.UpdateNosync(t.Context(), func(tx kv.RwTx) error {
+		for step, keys := range []string{"a", "ab", "abc"} {
+			for _, k := range []byte(keys) {
+				require.NoError(t, tx.Put(d.ValuesTable, valsKey(nil, []byte{k}, kv.Step(step)), []byte{k}))
+			}
+		}
+		return nil
+	}))
+	buildBtIndexSteps(t, db, d, 4*d.stepSize)
+	tx := beginRo(t, db)
+	dt := d.beginForTests()
+	defer dt.Close()
+	require.Len(t, dt.files, 3)
+
+	full := dt.reusableReader(2)
+	dt.dataReaders[2] = dt.dataReader(dt.files[0].src.decompressor)
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	if it != nil {
+		it.Close()
+	}
+	assert.ErrorContains(t, err, "pair 1/3 key not found")
+
+	history := &testCursorDupSort{}
+	roTx := &testTx{cursor: &testCursor{}, dupCursor: history}
+	_, err = dt.RangeAsOf(t.Context(), roTx, nil, nil, dt.files.EndTxNum(), order.Asc, kv.Unlim)
+	require.ErrorContains(t, err, "pair 1/3 key not found")
+	require.Equal(t, 1, history.closed)
+
+	var ram btree2.MapIter[string, []dataWithTxNum]
+	err = dt.debugIteratePrefixLatest(nil, ram, func(k, v []byte) (bool, error) {
+		return true, nil
+	}, tx)
+	assert.ErrorContains(t, err, "pair 1/3 key not found")
+
+	dt.dataReaders[2] = dt.dataReader(dt.files[1].src.decompressor)
+	for _, limit := range []int{kv.Unlim, 1} {
+		it, err = dt.DebugRangeLatest(tx, nil, nil, limit)
+		require.NoError(t, err)
+		require.True(t, it.HasNext())
+		_, _, err = it.Next()
+		require.ErrorContains(t, err, "pair 2/3 key not found")
+		assert.True(t, it.HasNext())
+		k, v, retryErr := it.Next()
+		it.Close()
+		assert.ErrorIs(t, retryErr, err)
+		assert.Nil(t, k)
+		assert.Nil(t, v)
+	}
+
+	dt.dataReaders[2] = full
+	it, err = dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	var keys []byte
+	for it.HasNext() {
+		k, _, err := it.Next()
+		require.NoError(t, err)
+		keys = append(keys, k...)
+	}
+	require.Equal(t, "abc", string(keys))
 }
 
 func TestWalkLatestInDB(t *testing.T) {

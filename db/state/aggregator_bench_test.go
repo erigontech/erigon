@@ -386,11 +386,7 @@ func Benchmark_BTree_SeekThenNext(b *testing.B) {
 			for range nextKeys {
 				ntime := time.Now()
 
-				ok, err := cur.Next()
-				if err != nil {
-					panic(err)
-				}
-				if !ok {
+				if !cur.Next() {
 					break
 				}
 				ntimer += time.Since(ntime)

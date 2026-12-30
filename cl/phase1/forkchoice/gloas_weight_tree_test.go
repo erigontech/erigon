@@ -1393,17 +1393,20 @@ func TestPreGloasHeadChildOrder(t *testing.T) {
 		}
 		f.updateChildren(320, justified.Root, common.Hash{3})
 		for _, tc := range []struct {
+			name  string
 			votes map[common.Hash]uint64
 			want  common.Hash
 		}{
-			{map[common.Hash]uint64{}, high},
-			{map[common.Hash]uint64{low: 7, mid: 7, high: 6}, mid},
-			{map[common.Hash]uint64{low: 8, mid: 7}, low},
+			{"no_votes", map[common.Hash]uint64{}, high},
+			{"tie", map[common.Hash]uint64{low: 7, mid: 7, high: 6}, mid},
+			{"heaviest", map[common.Hash]uint64{low: 8, mid: 7}, low},
 		} {
-			head, slot, _, err := f.selectHeadLocked(justified, tc.votes, 321)
-			require.NoError(t, err)
-			require.Equal(t, tc.want, head)
-			require.Equal(t, uint64(321), slot)
+			t.Run(fmt.Sprintf("order_%d%d%d/%s", order[0][0], order[1][0], order[2][0], tc.name), func(t *testing.T) {
+				head, slot, _, err := f.selectHeadLocked(justified, tc.votes, 321)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, head)
+				require.Equal(t, uint64(321), slot)
+			})
 		}
 	}
 }

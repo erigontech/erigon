@@ -1887,7 +1887,7 @@ func (t *attestationTestSuite) TestAttestationGossipPreForkAttestationOnPostFork
 	batchSignatureVerifier := NewBatchSignatureVerifier(t.T().Context(), nil)
 	batchSignatureVerifier.Start()
 	t.attService = NewAttestationService(
-		context.Background(),
+		t.T().Context(),
 		t.mockForkChoice,
 		t.aggregationPool,
 		t.ethClock,

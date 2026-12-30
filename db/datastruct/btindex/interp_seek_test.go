@@ -43,12 +43,7 @@ func seekWith(t *testing.T, bt *BtIndex, g *seg.Reader, interp bool, budget uint
 		value: append([]byte(nil), cur.Value()...),
 		di:    cur.Di(),
 	}
-	for range 4 {
-		ok, err := cur.Next()
-		require.NoError(t, err)
-		if !ok {
-			break
-		}
+	for i := 0; i < 4 && cur.Next(); i++ {
 		res.tail = append(res.tail, append([]byte(nil), cur.Key()...))
 	}
 	return res
