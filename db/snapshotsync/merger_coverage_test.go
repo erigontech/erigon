@@ -19,6 +19,7 @@ package snapshotsync
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -234,4 +235,42 @@ func TestFindMergeRanges_WindowOffMergesAtFrontier(t *testing.T) {
 		ranges = append(ranges, NewRange(from, from+1_000))
 	}
 	require.NotEmpty(t, m.FindMergeRanges(ranges, snaptype.Unknown, 3_610_000))
+}
+
+// A merge produces a range like any other production, so a range the swarm
+// already serves merged is one to obtain: consolidating it locally spends the
+// work and lands this node's bytes under a name whose agreed bytes are the
+// served ones.
+func TestMerge_DefersARangeTheDownloaderOwns(t *testing.T) {
+	t.Parallel()
+	logger := log.New()
+	dir, require := t.TempDir(), require.New(t)
+	for i := range uint64(2) {
+		for _, snT := range snaptype2.BlockSnapshotTypes {
+			createTestSegmentFile(t, i*10_000, (i+1)*10_000, snT.Enum(), dir, version.V1_0, logger)
+		}
+	}
+	s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, snaptype2.BlockSnapshotTypes, snaptype2.Transactions, true, logger)
+	defer s.Close()
+	require.NoError(s.OpenFolder())
+
+	merged := NewRange(0, 20_000)
+	var asked []string
+	s.SetDownloadable(func(name string) bool {
+		asked = append(asked, name)
+		return strings.Contains(name, "000000-000020")
+	})
+
+	merger := NewMerger(dir, 1, seg.Encoding{Compressed: true, Cfg: seg.DefaultCfg}, log.LvlInfo, nil, chainspec.Mainnet.Config, logger)
+	merger.DisableFsync()
+
+	require.NoError(merger.Merge(t.Context(), s, snaptype2.BlockSnapshotTypes, []Range{merged}, s.Dir(), false, nil, nil))
+
+	require.NotEmpty(asked, "the merge must ask whose the merged range is")
+	for _, snT := range snaptype2.BlockSnapshotTypes {
+		p := filepath.Join(dir, snaptype.SegmentFileName(snT.Versions().Current, merged.From(), merged.To(), snT.Enum()))
+		exists, statErr := dir2.FileExist(p)
+		require.NoError(statErr)
+		require.False(exists, "%s was merged locally although the swarm serves it", snT.Name())
+	}
 }

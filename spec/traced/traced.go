@@ -1484,6 +1484,23 @@ var FreezeblocksDumpRange = Translation{
 	},
 }
 
+// SnapshotsyncMergerMergeInView is the recorded translation of one rule
+// into db/snapshotsync/merger.go, Merger.mergeInView.
+//
+// Rules carried:
+//   - Ownership.builder_may_not_establish_published, in spec/lean/Archival/Ownership.lean
+//
+// Code hash 259d57cce3b40849; a test runs it.
+var SnapshotsyncMergerMergeInView = Translation{
+	File:     "db/snapshotsync/merger.go",
+	Decl:     "Merger.mergeInView",
+	Hash:     "259d57cce3b40849",
+	Evidence: "exercised",
+	Rules: []Rule{
+		Ownership_builder_may_not_establish_published,
+	},
+}
+
 // SnapshotsyncNewPruneKeeper is the recorded translation of 4 rules into
 // db/snapshotsync/preverified_filter.go, NewPruneKeeper.
 //

@@ -703,6 +703,15 @@
     "evidence": "exercised"
   },
   {
+    "file": "db/snapshotsync/merger.go",
+    "decl": "Merger.mergeInView",
+    "rules": [
+      "Ownership.builder_may_not_establish_published"
+    ],
+    "hash": "259d57cce3b40849",
+    "evidence": "exercised"
+  },
+  {
     "file": "db/snapshotsync/preverified_filter.go",
     "decl": "NewPruneKeeper",
     "rules": [

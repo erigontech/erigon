@@ -320,6 +320,15 @@ func (m *Merger) Merge(
 	return m.mergeInView(ctx, v, snapTypes, mergeRanges, snapDir, doIndex, onMerge, onDelete)
 }
 
+// mergedNames is what a merge of this range would write, one name per type.
+func mergedNames(snapTypes []snaptype.Type, snapDir string, r Range) []string {
+	names := make([]string, 0, len(snapTypes))
+	for _, t := range snapTypes {
+		names = append(names, t.FileInfo(snapDir, r.From(), r.To()).Name())
+	}
+	return names
+}
+
 func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.Type, mergeRanges []Range, snapDir string, doIndex bool, onMerge func([]string) error, onDelete func(context.Context, []string) error) error {
 	if len(mergeRanges) == 0 {
 		return nil
@@ -340,6 +349,14 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 	state := base.Enum() >= snaptype.MinCaplinStateEnum && base.Enum() < snaptype.MaxCaplinEnum
 	for _, r := range mergeRanges {
 		if state && (r.From()%snaptype.CaplinStateMergeLimit != 0 || r.To()-r.From() != snaptype.CaplinStateMergeLimit) {
+			continue
+		}
+		// TryAcquireRange serialises local producers; it says nothing about a
+		// name the swarm has already published, which is the downloader's. A
+		// merge produces a range, so one already served merged is a range to
+		// obtain rather than to consolidate again.
+		if name, owned := v.s.anyDownloadable(mergedNames(snapTypes, snapDir, r)); owned {
+			m.logger.Debug("[snapshots] deferring a merge the downloader owns", "published", name)
 			continue
 		}
 		ok := true

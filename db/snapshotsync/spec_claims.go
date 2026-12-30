@@ -41,6 +41,7 @@ var _ = traced.Lookup_placed
 var _ = traced.Lookup_placing_is_idempotent
 var _ = traced.Lookup_the_offer_does_not_depend_on_the_spelling
 var _ = traced.Ownership_an_unadvertisable_set_is_neither_readable_nor_gone
+var _ = traced.Ownership_builder_may_not_establish_published
 var _ = traced.Ownership_the_metainfo_arrives_only_while_establishing
 var _ = traced.Ownership_unadvertisable
 var _ = traced.Quorum_demote
@@ -67,6 +68,9 @@ var _ = (*CanonicalView).Observe
 
 // Quorum.floorFor
 var _ = (*CanonicalView).quorum
+
+// Ownership.builder_may_not_establish_published
+var _ = (*Merger).mergeInView
 
 // Lookup.placed, Lookup.placing_is_idempotent, Lookup.the_offer_does_not_depend_on_the_spelling
 var _ = CanonicalSlot

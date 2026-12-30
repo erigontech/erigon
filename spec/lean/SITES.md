@@ -369,6 +369,19 @@ Sites:
 - `node/components/storage/flow/orchestrator.go` `Orchestrator.aboveTheCut`
 - `node/components/storage/provider_unwind_reacquire.go` `namesAPeerMaySupply`
 
+## 1 rules across 4 sites
+
+Rules:
+
+- [ ] `Ownership.builder_may_not_establish_published`
+
+Sites:
+
+- `db/snapshotsync/freezeblocks/block_snapshots.go` `dumpRange`
+- `db/snapshotsync/merger.go` `Merger.mergeInView`
+- `db/state/aggregator.go` `Aggregator.mergeOwnedByDownloader`
+- `db/state/aggregator.go` `Aggregator.ownedByDownloader`
+
 ## 2 rules across 3 sites
 
 Rules:
@@ -610,18 +623,6 @@ Sites:
 - `node/components/storage/lifecycle/validation.go` `BuildOnBatchValidationWithHook`
 - `node/components/storage/snapshot/metadata.go` `PopulateFromName`
 - `node/components/storage/snapshot/metadata.go` `isStateTreeName`
-
-## 1 rules across 3 sites
-
-Rules:
-
-- [ ] `Ownership.builder_may_not_establish_published`
-
-Sites:
-
-- `db/snapshotsync/freezeblocks/block_snapshots.go` `dumpRange`
-- `db/state/aggregator.go` `Aggregator.mergeOwnedByDownloader`
-- `db/state/aggregator.go` `Aggregator.ownedByDownloader`
 
 ## 4 rules across 3 sites
 
