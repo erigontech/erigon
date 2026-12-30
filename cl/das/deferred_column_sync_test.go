@@ -1133,20 +1133,7 @@ func TestLiveRequestResetsOnlyRunningBackfillRound(t *testing.T) {
 	block, root := fuluColumnBlock(t, &cfg, 1)
 	live := newColumnSyncBlock(block, root)
 	now := time.Now()
-	for name, finish := range map[string]func(*deferredColumnSyncs, *deferredColumnSync, cltypes.ColumnSyncableSignedBlock){
-		"failed": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
-			q.failed(root, now, time.Second, 32)
-		},
-		"storage error": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
-			q.retryLater(root, old, now, time.Second)
-		},
-		"available": func(q *deferredColumnSyncs, _ *deferredColumnSync, old cltypes.ColumnSyncableSignedBlock) {
-			require.False(t, q.forgetIfCurrent(root, old))
-		},
-		"before the envelope": func(q *deferredColumnSyncs, e *deferredColumnSync, _ cltypes.ColumnSyncableSignedBlock) {
-			q.release([]*deferredColumnSync{e})
-		},
-	} {
+	for _, name := range []string{"failed", "storage error", "available", "before the envelope"} {
 		t.Run(name, func(t *testing.T) {
 			q := new(deferredColumnSyncs)
 			if name == "before the envelope" {
@@ -1160,7 +1147,16 @@ func TestLiveRequestResetsOnlyRunningBackfillRound(t *testing.T) {
 			q.add(root, &live, now)
 			require.True(t, entry.inFlight)
 
-			finish(q, entry, old)
+			switch name {
+			case "failed":
+				q.failed(root, now, time.Second, 32)
+			case "storage error":
+				q.retryLater(root, old, now, time.Second)
+			case "available":
+				require.False(t, q.forgetIfCurrent(root, old))
+			case "before the envelope":
+				q.release([]*deferredColumnSync{entry})
+			}
 
 			require.True(t, isDue(q, root, now))
 			require.Zero(t, attempts(q, root))
@@ -1247,17 +1243,25 @@ func TestColumnSyncNewRequestSurvivesOldScan(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	block, root := fuluColumnBlock(t, &cfg, 1)
 	live := newColumnSyncBlock(block, root)
-	q := new(deferredColumnSyncs)
-	q.add(root, &live, time.Time{})
-	_, due := q.due(time.Now(), 0)
-	q.startIfCurrent(root, q.entries[root].block)
-	q.add(root, &backfillColumnBlock{live}, time.Time{})
 	now := time.Now()
-	q.retryLater(root, due[0], now, 12*time.Second)
-	require.True(t, isDue(q, root, now))
-	q.startIfCurrent(root, q.entries[root].block)
-	require.False(t, q.forgetIfCurrent(root, due[0]))
-	require.True(t, isDue(q, root, now))
+	for _, action := range []string{"retry", "forget"} {
+		t.Run(action, func(t *testing.T) {
+			q := new(deferredColumnSyncs)
+			q.add(root, &live, now)
+			_, due := q.due(now, 0)
+			require.Len(t, due, 1)
+			entry, _ := q.startIfCurrent(root, due[0])
+			require.NotNil(t, entry)
+			q.add(root, &backfillColumnBlock{live}, now)
+			require.False(t, isDue(q, root, now), "only one download may run for a root")
+			if action == "retry" {
+				q.retryLater(root, due[0], now, 12*time.Second)
+			} else {
+				require.False(t, q.forgetIfCurrent(root, due[0]))
+			}
+			require.True(t, isDue(q, root, now))
+		})
+	}
 }
 
 func TestRepeatedLiveRequestKeepsBackoff(t *testing.T) {

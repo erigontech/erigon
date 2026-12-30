@@ -496,7 +496,8 @@ func (a *ApiHandler) finishExecutionPayloadEnvelopePublication(key executionPayl
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	// Keep the signed retry eligible for import without repeating successful work.
 	if retry, ok := a.executionPayloadEnvelopeRetries.Peek(key); ok && retry.EnvelopeRoot == root {
-		a.executionPayloadEnvelopeRetries.Add(key, executionPayloadEnvelopeRetry{EnvelopeRoot: root})
+		retry.ContentsRequired = false
+		a.executionPayloadEnvelopeRetries.Add(key, retry)
 	}
 }
 

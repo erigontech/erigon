@@ -1176,8 +1176,8 @@ func (f *ForkChoiceStore) retryPendingEnvelopeError(err error, pending *cltypes.
 	if pending.Message == nil || pending.Message.Payload == nil {
 		return false
 	}
-	ageBounded := errors.Is(err, errPendingEnvelopeAgeBounded) || errors.Is(err, ErrPayloadValidationInterrupted) || errors.Is(err, ErrIgnore) || errors.Is(err, ErrEIP7594ColumnDataNotAvailable)
-	if !ageBounded {
+	waiting := errors.Is(err, ErrPayloadValidationInterrupted) || errors.Is(err, ErrEIP7594ColumnDataNotAvailable)
+	if !waiting && !errors.Is(err, errPendingEnvelopeAgeBounded) && !errors.Is(err, ErrIgnore) {
 		return true
 	}
 	checkpoint := f.finalizedCheckpoint.Load()
@@ -1193,8 +1193,13 @@ func (f *ForkChoiceStore) retryPendingEnvelopeError(err error, pending *cltypes.
 			}
 		}
 	}
-	finalizedSlot := f.computeStartSlotAtEpoch(checkpoint.(solid.Checkpoint).Epoch)
-	return payloadSlot >= finalizedSlot
+	finalized := checkpoint.(solid.Checkpoint)
+	if payloadSlot >= f.computeStartSlotAtEpoch(finalized.Epoch) {
+		return true
+	}
+	// The checkpoint block can predate its epoch. Keep its copy while waiting for
+	// columns or validation, but let sync retry a missing EL verdict as before.
+	return waiting && finalized.Root != (common.Hash{}) && pending.Message.BeaconBlockRoot == finalized.Root
 }
 
 func (f *ForkChoiceStore) addChainSegmentAndQueueLightClientEvents(block *cltypes.SignedBeaconBlock, fullValidation bool) (*state.CachingBeaconState, fork_graph.ChainSegmentInsertionResult, error) {

@@ -1681,6 +1681,10 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	}
 	if checkBlobData {
 		if err := f.checkDataAvailability(block, root); err != nil {
+			// A failed custody lookup also leaves the POST waiting for data.
+			if !errors.Is(err, ErrEIP7594ColumnDataNotAvailable) {
+				return fmt.Errorf("%w: %w", ErrEIP7594ColumnDataNotAvailable, err)
+			}
 			return err
 		}
 	}

@@ -815,6 +815,14 @@ func TestPendingEnvelopeErrorClassification(t *testing.T) {
 	require.False(t, f.retryPendingEnvelopeError(fmt.Errorf("%w: %w", ErrPayloadValidationInterrupted, context.Canceled), stale))
 	require.True(t, f.retryPendingEnvelopeError(ErrEIP7594ColumnDataNotAvailable, recent))
 	require.False(t, f.retryPendingEnvelopeError(ErrEIP7594ColumnDataNotAvailable, stale))
+
+	stale.Message.BeaconBlockRoot = common.Hash{1}
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 2, Root: stale.Message.BeaconBlockRoot})
+	require.True(t, f.retryPendingEnvelopeError(ErrPayloadValidationInterrupted, stale))
+	require.False(t, f.retryPendingEnvelopeError(ErrIgnore, stale))
+	require.False(t, f.retryPendingEnvelopeError(ErrInvalidExecutionPayloadEnvelope, stale))
+	f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: 3, Root: common.Hash{2}})
+	require.False(t, f.retryPendingEnvelopeError(ErrPayloadValidationInterrupted, stale))
 	require.False(t, f.retryPendingEnvelopeError(fmt.Errorf("%w: bad signature", ErrInvalidExecutionPayloadEnvelope), nil))
 }
 
@@ -5878,6 +5886,15 @@ func TestValidateExecutionPayloadEnvelopeForConsensusTakesBlobDataInHand(t *test
 	store.finalizedCheckpoint.Store(solid.Checkpoint{})
 
 	require.ErrorIs(t, store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true), ErrEIP7594ColumnDataNotAvailable)
+
+	readErr := errors.New("custody read failed")
+	peer := das_mock.NewMockPeerDas(gomock.NewController(t))
+	peer.EXPECT().IsDataAvailable(block.Block.Slot, envelope.Message.BeaconBlockRoot).Return(false, readErr)
+	store.peerDas = peer
+	err := store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, ErrEIP7594ColumnDataNotAvailable)
+
 	require.NoError(t, store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, false))
 }
 

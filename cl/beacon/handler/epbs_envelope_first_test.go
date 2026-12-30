@@ -680,7 +680,12 @@ func TestPostEnvelopeContentsGossipModeEnvelopePublishFailureStopsBeforeColumns(
 	require.Equal(t, []contentsEventKind{eventEnvelopePublish}, f.phases(), "nothing may follow a failed envelope publish")
 	require.False(t, f.forkchoice.OnExecutionPayloadCalled)
 	f.requireNoArrival()
-	f.requireContentsRequiredRecord(false)
+	root, err := f.signedEnvelope.HashSSZ()
+	require.NoError(t, err)
+	key := executionPayloadEnvelopeGossipKey{BeaconBlockRoot: f.root, BuilderIndex: f.signedEnvelope.Message.BuilderIndex}
+	retry, ok := f.handler.matchingExecutionPayloadEnvelopeRetry(key, root)
+	require.True(t, ok)
+	require.False(t, retry.ContentsRequired)
 	require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
 
 	f.failEnvelope = nil
@@ -955,11 +960,15 @@ func TestBusyImportAfterContentsOnlyRepair(t *testing.T) {
 func TestRepeatedPostWithPendingImportPublishesOnce(t *testing.T) {
 	for _, query := range []string{"", "?broadcast_validation=consensus"} {
 		for name, bare := range map[string]bool{"contents": false, "bare envelope": true} {
-			for next, importErr := range map[string]error{
-				"busy":                forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy,
-				"persistence failure": forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed,
+			for _, tc := range []struct {
+				name   string
+				err    error
+				status int
+			}{
+				{"busy", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, http.StatusAccepted},
+				{"persistence failure", forkchoice.ErrExecutionPayloadEnvelopePersistenceFailed, http.StatusInternalServerError},
 			} {
-				t.Run(name+"/"+next+query, func(t *testing.T) {
+				t.Run(name+"/"+tc.name+query, func(t *testing.T) {
 					f := newEnvelopeContentsFixture(t, 0, 2)
 					events := f.subscribeOperations()
 					if bare {
@@ -970,8 +979,11 @@ func TestRepeatedPostWithPendingImportPublishesOnce(t *testing.T) {
 					f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
 					first := f.postAllBlobs(bare, query)
 					require.Equal(t, http.StatusAccepted, first.Code, first.Body.String())
-					f.failImport(importErr)
-					f.postAllBlobs(bare, query)
+					f.failImport(tc.err)
+					f.forkchoice.OnExecutionPayloadCalled = false
+					second := f.postAllBlobs(bare, query)
+					require.Equal(t, tc.status, second.Code, second.Body.String())
+					require.True(t, f.forkchoice.OnExecutionPayloadCalled)
 					f.requireClaimReleased()
 					f.forkchoice.OnExecutionPayloadFn = importFn
 
@@ -1006,6 +1018,34 @@ func TestFailedPublicationRetrySendsGossipEventOnce(t *testing.T) {
 	require.Equal(t, 1, drainEventCounts(events)[beaconevents.OpExecutionPayloadGossip])
 }
 
+func TestLegacyPublicationRetryAfterReadFailureEmitsGossipOnce(t *testing.T) {
+	for _, failWrite := range []bool{false, true} {
+		f := newEnvelopeContentsFixture(t, 0, 2)
+		events := f.subscribeOperations()
+		f.failEnvelope = errors.New("publish failed")
+		require.Equal(t, http.StatusInternalServerError, f.postLegacy(t.Context()).Code)
+		f.failEnvelope = nil
+
+		importFn := f.forkchoice.OnExecutionPayloadFn
+		f.wrapImport(func(context.Context, func() error) error {
+			f.makePersistedReadFail()
+			return forkchoice.ErrIgnore
+		})
+		if failWrite {
+			f.failFirstCustodyWrite()
+		}
+		require.Equal(t, http.StatusAccepted, f.postLegacy(t.Context()).Code)
+
+		f.failWrite = nil
+		f.forkchoice.ReadEnvelopeFromDiskFunc = nil
+		f.forkchoice.OnExecutionPayloadFn = importFn
+		last := f.postLegacy(t.Context())
+		require.Equal(t, http.StatusOK, last.Code, last.Body.String())
+		require.Len(t, f.succeededIndices(eventEnvelopePublish), 1)
+		require.Equal(t, 1, drainEventCounts(events)[beaconevents.OpExecutionPayloadGossip])
+	}
+}
+
 func TestRepeatedCustodyWriteFailureStaysAccepted(t *testing.T) {
 	for name, cached := range map[string]bool{"supplied blobs": false, "cached blobs": true} {
 		t.Run(name, func(t *testing.T) {
@@ -1021,6 +1061,55 @@ func TestRepeatedCustodyWriteFailureStaysAccepted(t *testing.T) {
 	}
 }
 
+func TestPostResumesPublicationAfterSync(t *testing.T) {
+	readFailure := func(f *envelopeContentsFixture) {
+		f.expirePendingLocal()
+		f.storeCustodyColumns()
+		f.failImport(forkchoice.ErrIgnore)
+		f.makePersistedReadFail()
+	}
+	for _, tc := range []struct {
+		name, query string
+		status      int
+		prepare     func(*envelopeContentsFixture)
+	}{
+		{"early broadcast", "", http.StatusInternalServerError, func(f *envelopeContentsFixture) {
+			f.failEnvelope = errors.New("publish failed")
+		}},
+		{"missing columns", "?broadcast_validation=consensus", http.StatusBadRequest, (*envelopeContentsFixture).expirePendingLocal},
+		{"consensus read error", "?broadcast_validation=consensus", http.StatusBadRequest, readFailure},
+		{"gossip read error", "?broadcast_validation=gossip", http.StatusServiceUnavailable, readFailure},
+		{"legacy read error", "legacy", http.StatusAccepted, readFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEnvelopeContentsFixture(t, 0, 2)
+			events := f.subscribeOperations()
+			tc.prepare(f)
+			post := func() *httptest.ResponseRecorder {
+				if tc.query == "legacy" {
+					return f.postLegacy(t.Context())
+				}
+				return f.postAllBlobs(true, tc.query)
+			}
+			first := post()
+			require.Equal(t, tc.status, first.Code, first.Body.String())
+			require.Empty(t, drainEventCounts(events))
+			f.requireClaimReleased()
+
+			f.failEnvelope = nil
+			f.forkchoice.ReadEnvelopeFromDiskFunc = nil
+			f.storeCustodyColumns()
+			f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+			f.markSeenThroughGossip()
+			f.failImport(forkchoice.ErrIgnore)
+			second := post()
+			require.Equal(t, http.StatusOK, second.Code, second.Body.String())
+			require.Equal(t, 1, drainEventCounts(events)[beaconevents.OpExecutionPayloadGossip])
+			require.Len(t, f.succeededIndices(eventEnvelopePublish), 1)
+		})
+	}
+}
+
 func TestConsensusPostResumesPublicationAfterAnotherImport(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -1031,6 +1120,7 @@ func TestConsensusPostResumesPublicationAfterAnotherImport(t *testing.T) {
 	}{
 		{"busy validation", forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, true, http.StatusServiceUnavailable, 1},
 		{"interrupted validation", forkchoice.ErrPayloadValidationInterrupted, true, http.StatusServiceUnavailable, 1},
+		{"validation custody read error", fmt.Errorf("%w: custody read", forkchoice.ErrEIP7594ColumnDataNotAvailable), true, http.StatusBadRequest, 1},
 		{"custody read error", errors.New("custody read"), false, http.StatusBadRequest, 1},
 		{"index error", forkchoice.ErrExecutionPayloadEnvelopeIndicesPending, false, http.StatusBadRequest, 1},
 		{"missing columns", forkchoice.ErrEIP7594ColumnDataNotAvailable, false, http.StatusBadRequest, 1},
@@ -1753,7 +1843,7 @@ func TestPostEnvelopeContentsConsensusModesRecheckFinalityAfterTheWrites(t *test
 		t.Run(mode, func(t *testing.T) {
 			f := newEnvelopeContentsFixture(t, 0, 2)
 			f.failWrite = func(uint64) error {
-				f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
+				f.forkchoice.FinalizedSlotVal = f.slot + 1
 				return nil
 			}
 
@@ -2120,7 +2210,7 @@ func TestPostEnvelopeContentsRepostNotAnsweredFromStateKeepsItsStatus(t *testing
 		first := f.postAllBlobs(false, "")
 		require.Equal(t, http.StatusInternalServerError, first.Code, first.Body.String())
 		f.markSeenThroughGossip()
-		requireRepost(t, f, http.StatusBadRequest, func() *httptest.ResponseRecorder { return f.postAllBlobs(false, "") })
+		requireRepost(t, f, http.StatusServiceUnavailable, func() *httptest.ResponseRecorder { return f.postAllBlobs(false, "") })
 	})
 
 	t.Run("lookup required with an unreadable persisted envelope and no POST before", func(t *testing.T) {
@@ -2278,12 +2368,37 @@ func TestBusyPostCompletesGossipRetry(t *testing.T) {
 	require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 }
 
+func TestConsensusRetryInvalidatedDuringStoredEnvelopeRead(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 0)
+	events := f.subscribeOperations()
+	const query = "?broadcast_validation=consensus"
+	f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy
+	require.Equal(t, http.StatusServiceUnavailable, f.postAllBlobs(true, query).Code)
+
+	f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = nil
+	f.forkchoice.SetEnvelope(f.root, f.signedEnvelope)
+	f.markSeenThroughGossip()
+	f.wrapImport(func(context.Context, func() error) error {
+		f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+			f.payloadInvalidated = true
+			return f.signedEnvelope, nil
+		}
+		return forkchoice.ErrIgnore
+	})
+	response := f.postAllBlobs(true, query)
+	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
+	require.Contains(t, response.Body.String(), errExecutionPayloadInvalidated.Error())
+	f.requireNoArrival()
+	require.Empty(t, f.eventsOf(eventEnvelopePublish))
+	require.Empty(t, drainEventCounts(events))
+}
+
 func TestConsensusPostFinalizedDuringInvalidationCheck(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 0)
 	f.failImport(forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy)
 	events := f.subscribeOperations()
 	f.duringInvalidationCheck = func() {
-		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
+		f.forkchoice.FinalizedSlotVal = f.slot + 1
 	}
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")
 	require.Equal(t, http.StatusBadRequest, response.Code, response.Body.String())
@@ -2335,7 +2450,7 @@ func TestConsensusPostFinalizedAfterImport(t *testing.T) {
 	events := f.subscribeOperations()
 	f.wrapImport(func(_ context.Context, next func() error) error {
 		err := next()
-		f.forkchoice.FinalizedCheckpointVal.Epoch = f.slot/f.handler.beaconChainCfg.SlotsPerEpoch + 1
+		f.forkchoice.FinalizedSlotVal = f.slot + 1
 		return err
 	})
 	response := f.postAllBlobs(true, "?broadcast_validation=consensus")

@@ -163,10 +163,6 @@ func (d *dataAvailabilityForkchoice) ValidateExecutionPayloadEnvelopeForConsensu
 	return d.ForkChoiceStorageMock.ValidateExecutionPayloadEnvelopeForConsensus(ctx, envelope, checkBlobData)
 }
 
-func (d *dataAvailabilityForkchoice) FinalizedSlot() uint64 {
-	return d.FinalizedCheckpointVal.Epoch * d.f.handler.beaconChainCfg.SlotsPerEpoch
-}
-
 func (d *dataAvailabilityForkchoice) ImportConsensusEnvelope(ctx context.Context, env *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) error {
 	d.f.consensusArrival = receivedAt
 	return d.ForkChoiceStorageMock.ImportConsensusEnvelope(ctx, env, receivedAt)

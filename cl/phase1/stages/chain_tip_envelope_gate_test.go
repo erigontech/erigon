@@ -435,16 +435,20 @@ func TestChainTipGapFinalizedParentColumnsArrive(t *testing.T) {
 		f.finalizeParent(t)
 		store := f.cfg.forkChoice
 		f.openGap(f.full)
-		das := das_mock_services.NewMockPeerDas(gomock.NewController(t))
 		available := false
-		das.EXPECT().IsDataAvailable(f.parent.Block.Slot, f.parentRoot).DoAndReturn(func(uint64, common.Hash) (bool, error) { return available, nil }).AnyTimes()
-		das.EXPECT().SyncColumnDataLater(f.parent).Return(nil).AnyTimes()
-		das.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-		f.cfg.peerDas = das
-		store.InitPeerDas(das)
+		f.mockParentColumns(t, &available)
 		engine := f.cfg.executionClient.(*testExecutionEngine)
 		require.False(t, chainTipGapPart(t.Context(), t.Context(), log.Root(), f.cfg))
 		require.True(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot))
+		require.Zero(t, engine.newPayloadCalls)
+
+		canceled, cancel := context.WithCancel(t.Context())
+		cancel()
+		store.ProcessPendingExecutionPayloadEnvelope(canceled, f.parentRoot, true)
+		require.True(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot), "canceled admission must keep the checkpoint envelope")
+
+		store.ProcessPendingExecutionPayloadEnvelope(t.Context(), f.parentRoot, true)
+		require.True(t, store.HasPendingExecutionPayloadEnvelope(f.parentRoot), "the checkpoint envelope still needs columns")
 		require.Zero(t, engine.newPayloadCalls)
 
 		available = true
