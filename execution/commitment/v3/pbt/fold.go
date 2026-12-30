@@ -96,7 +96,7 @@ func Fold(key []byte, record *Record) (common.Hash, error) {
 }
 
 func (t *Trie) foldDirtyRows() error {
-	if t.root != nil && t.root.form == ExtRoot && t.root.topRow == nil && !t.stopsUpperPath(&t.root.self) && !(t.upperOnly && t.root.self.BitLen >= t.rootRecordPath().BitLen+264 && isStoragePath(&t.root.self)) {
+	if t.root != nil && t.root.form == ExtRoot && t.root.topRow == nil && !t.stopsAtSubtree(&t.root.self) {
 		row, err := t.extTopRow(t.root)
 		if err != nil {
 			return err

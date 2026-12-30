@@ -99,6 +99,10 @@ func (t *Trie) stopsUpperPath(path *eip8297.Bitpath) bool {
 	return false
 }
 
+func (t *Trie) stopsAtSubtree(path *eip8297.Bitpath) bool {
+	return t.stopsUpperPath(path) || t.upperOnly && path.BitLen >= t.rootRecordPath().BitLen+264 && isStoragePath(path)
+}
+
 func (t *Trie) replaceSubtreeAt(prefix eip8297.Bitpath, result phaseBucketResult) error {
 	root, err := t.loadRoot()
 	if err != nil {

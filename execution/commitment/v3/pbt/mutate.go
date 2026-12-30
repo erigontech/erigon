@@ -176,76 +176,47 @@ func (t *Trie) lookupLeafRaw(key []byte) (Cell, bool, error) {
 	if err != nil {
 		return Cell{}, false, err
 	}
-	rootKey := t.rootRecordKey()
-	raw, _, err := t.ctx.Branch(rootKey)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	if len(raw) == 0 {
-		return Cell{}, false, nil
-	}
-	record, err := DecodeRecord(rootKey, raw)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	switch record.Form {
-	case LeafRoot:
-		return record.Cells[0], bytes.Equal(record.Cells[0].Key, key), nil
-	case ExtRoot:
-		prefix := t.rootRecordPath()
-		prefix.Append(&record.SelfExt)
-		if !pathHasPrefix(&path, &prefix) {
-			return Cell{}, false, nil
+	rowKey, rowPath := t.rootRecordKey(), t.rootRecordPath()
+	rootDepth := rowPath.BitLen
+	for {
+		raw, _, err := t.ctx.Branch(rowKey)
+		if err != nil || len(raw) == 0 {
+			return Cell{}, false, err
 		}
-		rowPath := prefix.Slice(0, (prefix.BitLen/4)*4)
-		rowKey, err := EncodeRowKey(&rowPath)
+		record, err := DecodeRecord(rowKey, raw)
 		if err != nil {
 			return Cell{}, false, err
 		}
-		return t.lookupRawRow(rowKey, &rowPath, &path, key)
-	case RowRoot:
-		rowPath := t.rootRecordPath()
-		return t.lookupRawRow(rootKey, &rowPath, &path, key)
-	default:
-		return Cell{}, false, fmt.Errorf("unknown root form %d", record.Form)
-	}
-}
-
-func (t *Trie) lookupRawRow(rowKey []byte, rowPath, path *eip8297.Bitpath, key []byte) (Cell, bool, error) {
-	raw, _, err := t.ctx.Branch(rowKey)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	if len(raw) == 0 {
-		return Cell{}, false, nil
-	}
-	record, err := DecodeRecord(rowKey, raw)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	if !pathHasPrefix(path, rowPath) || path.BitLen < rowPath.BitLen+4 {
-		return Cell{}, false, nil
-	}
-	slot := slotAt(path, rowPath.BitLen)
-	cell := record.Cells[slot]
-	switch cell.Kind {
-	case EmptyCell:
-		return Cell{}, false, nil
-	case LeafCell:
-		return cell, bytes.Equal(cell.Key, key), nil
-	case BranchCell:
-		full := branchPathFrom(*rowPath, slot, &cell.Prefix)
-		if !pathHasPrefix(path, &full) {
+		switch {
+		case rowPath.BitLen == rootDepth && record.Form == LeafRoot:
+			return record.Cells[0], bytes.Equal(record.Cells[0].Key, key), nil
+		case rowPath.BitLen == rootDepth && record.Form == ExtRoot:
+			rowPath.Append(&record.SelfExt)
+		default:
+			if !path.HasPrefix(&rowPath) || path.BitLen < rowPath.BitLen+4 {
+				return Cell{}, false, nil
+			}
+			slot := slotAt(&path, rowPath.BitLen)
+			cell := &record.Cells[slot]
+			switch cell.Kind {
+			case EmptyCell:
+				return Cell{}, false, nil
+			case LeafCell:
+				return *cell, bytes.Equal(cell.Key, key), nil
+			case BranchCell:
+				rowPath = branchPathFrom(rowPath, slot, &cell.Prefix)
+			default:
+				return Cell{}, false, errInsertKey
+			}
+		}
+		if !path.HasPrefix(&rowPath) {
 			return Cell{}, false, nil
 		}
-		childPath := full.Slice(0, (full.BitLen/4)*4)
-		childKey, err := EncodeRowKey(&childPath)
+		rowPath.Truncate(rowPath.BitLen / 4 * 4)
+		rowKey, err = EncodeRowKey(&rowPath)
 		if err != nil {
 			return Cell{}, false, err
 		}
-		return t.lookupRawRow(childKey, &childPath, path, key)
-	default:
-		return Cell{}, false, errInsertKey
 	}
 }
 
@@ -253,18 +224,19 @@ func (t *Trie) lookupRowLeaf(row *rowNode, path *eip8297.Bitpath, key []byte) (C
 	if !pathHasPrefix(path, &row.path) || path.BitLen < row.path.BitLen+4 {
 		return Cell{}, false, nil
 	}
-	cell := row.cell(slotAt(path, row.path.BitLen))
+	slot := slotAt(path, row.path.BitLen)
+	cell := row.cell(slot)
 	switch cell.Kind {
 	case EmptyCell:
 		return Cell{}, false, nil
 	case LeafCell:
 		return *cell.Cell, bytes.Equal(cell.Key, key), nil
 	case BranchCell:
-		full := branchPath(row, slotAt(path, row.path.BitLen), cell)
+		full := branchPath(row, slot, cell)
 		if !pathHasPrefix(path, &full) {
 			return Cell{}, false, nil
 		}
-		child, err := t.loadBranchChild(row, slotAt(path, row.path.BitLen))
+		child, err := t.loadBranchChild(row, slot)
 		if err != nil {
 			return Cell{}, false, err
 		}
@@ -603,7 +575,7 @@ func (t *Trie) refreshRouting() error {
 	case RowRoot:
 		return nil
 	case ExtRoot:
-		if t.stopsUpperPath(&t.root.self) || t.upperOnly && t.root.self.BitLen >= t.rootRecordPath().BitLen+264 && isStoragePath(&t.root.self) {
+		if t.stopsAtSubtree(&t.root.self) {
 			return nil
 		}
 		row, err := t.extTopRow(t.root)
@@ -699,7 +671,7 @@ func (t *Trie) normalize() error {
 		}
 		return t.normalizeRootRow(root, root.row)
 	case ExtRoot:
-		if t.stopsUpperPath(&root.self) || t.upperOnly && root.self.BitLen >= t.rootRecordPath().BitLen+264 && isStoragePath(&root.self) {
+		if t.stopsAtSubtree(&root.self) {
 			return nil
 		}
 		row, err := t.extTopRow(root)
@@ -760,7 +732,7 @@ func (t *Trie) normalizeChildren(row *rowNode) error {
 		if cell.Kind != BranchCell || cell.child == nil {
 			continue
 		}
-		if t.stopsUpperPath(&cell.child.path) || t.upperOnly && cell.child.path.BitLen >= t.rootRecordPath().BitLen+264 && isStoragePath(&cell.child.path) {
+		if t.stopsAtSubtree(&cell.child.path) {
 			continue
 		}
 		if err := t.normalizeRow(cell.child); err != nil {

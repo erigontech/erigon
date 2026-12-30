@@ -686,7 +686,7 @@ func TestTrieParallelPhaseBDoesNotReadBucketRows(t *testing.T) {
 
 func TestTrieParallelUpperReadsDoNotGrowWithTree(t *testing.T) {
 	target := eip8297.TreeKeyAccount(bytes.Repeat([]byte{0x01}, 20), eip8297.BasicDataLeafKey)
-	build := func(extra int) *trieTestContext {
+	for _, extra := range []int{1, 5000} {
 		ctx := newTrieTestContext()
 		entries := []Op{{Key: target, Value: testTrieValue(1)}}
 		for i := range extra {
@@ -697,76 +697,12 @@ func TestTrieParallelUpperReadsDoNotGrowWithTree(t *testing.T) {
 		}
 		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 		requireProcess(t, ctx, entries)
+		want := ctx.rowsOnPath(t, target)
 		ctx.reads = nil
 		_, err := NewTrie(ctx).ProcessParallelContext(t.Context(), []Op{{Key: target, Value: testTrieValue(9)}}, 1)
 		require.NoError(t, err)
-		return ctx
+		require.ElementsMatch(t, want, ctx.reads, "extra accounts: %d", extra)
 	}
-	small := build(1)
-	large := build(5000)
-	require.Equal(t, storedPathDepth(small, target), len(small.reads))
-	require.Equal(t, storedPathDepth(large, target), len(large.reads))
-}
-
-func storedPathDepth(ctx *trieTestContext, target []byte) int {
-	targetPath, err := keyPath(target)
-	if err != nil {
-		return 0
-	}
-	data := ctx.records[string(GlobalRootKey())]
-	if len(data) == 0 {
-		return 1
-	}
-	record, err := DecodeRecord(GlobalRootKey(), data)
-	if err != nil {
-		return 0
-	}
-	switch record.Form {
-	case LeafRoot:
-		return 1
-	case ExtRoot:
-		path := record.SelfExt
-		if firstDifference(&path, &targetPath) < path.BitLen {
-			return 1
-		}
-		rowPath := path.Slice(0, (path.BitLen/4)*4)
-		return 1 + storedRowPathDepth(ctx, rowPath, &targetPath)
-	case RowRoot:
-		return 1 + storedRowPathDepth(ctx, eip8297.Bitpath{}, &targetPath)
-	default:
-		return 0
-	}
-}
-
-func storedRowPathDepth(ctx *trieTestContext, rowPath eip8297.Bitpath, target *eip8297.Bitpath) int {
-	key, err := rowKeyForPath(&rowPath)
-	if err != nil {
-		return 0
-	}
-	data := ctx.records[string(key)]
-	if len(data) == 0 {
-		return 0
-	}
-	record, err := DecodeRecord(key, data)
-	if err != nil || record.Form != RowRoot {
-		return 0
-	}
-	row := rowFromRecord(rowPath, key, data, &record)
-	slot := slotAt(target, rowPath.BitLen)
-	cell := row.cell(slot)
-	if cell.Kind != BranchCell {
-		return 1
-	}
-	full := branchPath(row, slot, cell)
-	if firstDifference(&full, target) < full.BitLen {
-		return 1
-	}
-	split := branchSplit(row, cell)
-	childPath, err := rowChildPath(row, slot, cell.Prefix, split)
-	if err != nil {
-		return 1
-	}
-	return 1 + storedRowPathDepth(ctx, childPath, target)
 }
 
 func TestTrieParallelParityWithWhaleBuckets(t *testing.T) {

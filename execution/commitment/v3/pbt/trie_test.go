@@ -236,34 +236,29 @@ func TestTrieBatchReadsOnlyPreviousRightEdge(t *testing.T) {
 	ctx := newTrieTestContext()
 	requireProcess(t, ctx, first)
 
-	ctx.mu.Lock()
-	previous := make(map[string][]byte, len(ctx.records))
-	for key, value := range ctx.records {
-		previous[key] = bytes.Clone(value)
-	}
+	want := ctx.rowsOnPath(t, keyC)
 	ctx.reads = nil
-	ctx.mu.Unlock()
 	requireProcess(t, ctx, []Op{{Key: keyC, Value: testTrieValue(3)}})
+	require.ElementsMatch(t, want, ctx.reads)
+}
 
-	keyPath, err := keyPath(keyC)
+func (c *trieTestContext) rowsOnPath(t *testing.T, key []byte) [][]byte {
+	t.Helper()
+	target, err := keyPath(key)
 	require.NoError(t, err)
-	rightEdge := make(map[string]struct{})
-	for key := range previous {
-		path, err := eip8297.DecodeBitPath([]byte(key))
-		if bytes.Equal([]byte(key), GlobalRootKey()) || err == nil && keyPath.HasPrefix(&path) {
-			rightEdge[key] = struct{}{}
+	var rows [][]byte
+	for k := range c.records {
+		row := []byte(k)
+		if !bytes.Equal(row, GlobalRootKey()) {
+			path, err := eip8297.DecodeBitPath(row)
+			require.NoError(t, err)
+			if !target.HasPrefix(&path) {
+				continue
+			}
 		}
+		rows = append(rows, row)
 	}
-	ctx.mu.Lock()
-	reads := append([][]byte(nil), ctx.reads...)
-	ctx.mu.Unlock()
-	for _, read := range reads {
-		if _, existed := previous[string(read)]; existed {
-			_, allowed := rightEdge[string(read)]
-			require.True(t, allowed, "read completed row %x outside right edge", read)
-		}
-	}
-	require.Len(t, reads, len(rightEdge))
+	return rows
 }
 
 func TestTriePersistsPrefixSplitRows(t *testing.T) {

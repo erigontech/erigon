@@ -482,52 +482,41 @@ func TestProcessFeedEmptyAccountStorageMatchesReferenceWithoutCodeWritten(t *tes
 func TestProcessFeedZeroMergeDeletesExistingBasicDataForCodeWrittenVariants(t *testing.T) {
 	pbinUseBlake3(t)
 	address := common.Hex2Bytes("000000000000000000000000000000000000000f")
-	codeHashValue := eip8297.CodeHashValue(empty.CodeHash)
 	for _, codeWritten := range []bool{false, true} {
 		first := feedAccount(address)
 		first.Balance = *uint256.NewInt(9)
-		first.CodeHash = empty.CodeHash
 		first.CodeWritten = codeWritten
-		if codeWritten {
-			first.Code = []byte{}
-		}
-		second := feedAccount(address)
-		second.CodeHash = empty.CodeHash
-		ctx := newTrieTestContext()
-		trie := NewTrie(ctx)
-		_, err := trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first}})
-		require.NoError(t, err)
-		_, err = trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{second}})
-		require.NoError(t, err)
-		want, err := NewTrie(newTrieTestContext()).Process([]Op{{Key: eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey), Value: codeHashValue}})
-		require.NoError(t, err)
-		got, err := NewTrie(ctx).Process(nil)
-		require.NoError(t, err)
-		require.Equal(t, want, got, "zero BASIC_DATA merge must delete the leaf for CodeWritten=%t", codeWritten)
+		requireZeroMergeDeletesBasicData(t, first)
 	}
 }
 
 func TestProcessFeedZeroMergeDeletesExistingBasicData(t *testing.T) {
-	address := common.Hex2Bytes("000000000000000000000000000000000000000f")
-	first := feedAccount(address)
+	first := feedAccount(common.Hex2Bytes("000000000000000000000000000000000000000f"))
 	first.CodeWritten = true
-	first.Code = []byte{}
-	first.CodeHash = empty.CodeHash
 	first.Nonce = 1
-	second := feedAccount(address)
+	requireZeroMergeDeletesBasicData(t, first)
+}
+
+func requireZeroMergeDeletesBasicData(t *testing.T, first commitment.PBinFeedAccount) {
+	t.Helper()
+	if first.CodeWritten {
+		first.Code = []byte{}
+	}
+	first.CodeHash = empty.CodeHash
+	second := feedAccount(first.Address)
 	second.CodeHash = empty.CodeHash
 	ctx := newTrieTestContext()
 	trie := NewTrie(ctx)
-	_, err := trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first}})
-	require.NoError(t, err)
-	_, err = trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{second}})
-	require.NoError(t, err)
+	for _, batch := range [][]commitment.PBinFeedAccount{{first}, {second}} {
+		_, err := trie.ProcessFeed(&commitment.PBinFeed{Accounts: batch})
+		require.NoError(t, err)
+	}
 	got, err := NewTrie(ctx).Process(nil)
 	require.NoError(t, err)
 	codeHashValue := eip8297.CodeHashValue(empty.CodeHash)
-	want, err := NewTrie(newTrieTestContext()).Process([]Op{{Key: eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey), Value: codeHashValue}})
+	want, err := NewTrie(newTrieTestContext()).Process([]Op{{Key: eip8297.TreeKeyAccount(first.Address, eip8297.CodeHashLeafKey), Value: codeHashValue}})
 	require.NoError(t, err)
-	require.Equal(t, want, got, "zero BASIC_DATA merge must delete the leaf")
+	require.Equal(t, want, got, "zero BASIC_DATA merge must delete the leaf for CodeWritten=%t", first.CodeWritten)
 }
 
 func TestTranslateFeedIgnoresClearedDelegationResidue(t *testing.T) {
