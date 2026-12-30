@@ -85,7 +85,7 @@ func TestExecutionPayloadBidPeerLimitOnLocalProposer(t *testing.T) {
 	fc.StateAtBlockRootVal[parentRoot] = parent
 	fc.ShouldBuildOnFullVal = new(false)
 	fc.Ancestors[2*cfg.SlotsPerEpoch-1] = forkchoice.ForkChoiceNode{Root: dependentRoot}
-	fc.RecordGossipExecutionPayload(parentHash, gasLimit)
+	fc.ExecutionPayloadGasLimitMap[parentHash] = gasLimit
 	bids := pool.NewEpbsPool()
 	bids.ProposerPreferences.Add(pool.ProposerPreferencesKey{Slot: slot, DependentRoot: dependentRoot},
 		&cltypes.SignedProposerPreferences{Message: &cltypes.ProposerPreferences{

@@ -17,6 +17,7 @@
 package gasprice
 
 import (
+	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -27,7 +28,78 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc"
 )
+
+type tipBackend struct {
+	OracleBackend
+	block    *types.Block
+	receipts types.Receipts
+	err      error
+}
+
+func (b *tipBackend) BlockByNumber(context.Context, rpc.BlockNumber) (*types.Block, error) {
+	return b.block, nil
+}
+
+func (b *tipBackend) GetReceiptsGasUsed(context.Context, *types.Block) (types.Receipts, error) {
+	return b.receipts, b.err
+}
+
+func TestBlockTipSamples(t *testing.T) {
+	header := &types.Header{BaseFee: uint256.NewInt(10), Coinbase: common.Address{1}}
+	transfer := func(tip uint64) types.Transaction {
+		return types.NewTransaction(0, common.Address{}, nil, 21_000, uint256.NewInt(10+tip), nil)
+	}
+	fromMiner := transfer(2)
+	fromMiner.SetSender(accounts.InternAddress(header.Coinbase))
+	frame := &types.FrameTransaction{
+		SenderAddress: common.Address{2},
+		Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
+		Fees:          types.FrameFees{TipCap: *uint256.NewInt(5)},
+	}
+	gas := frame.GetGasLimit()
+	frame.Fees.MaxFee.SetUint64(13 * gas)
+	txs := types.Transactions{transfer(9), transfer(1), fromMiner, transfer(3), transfer(7), frame, frame, frame}
+	backend := &tipBackend{
+		block:    types.NewBlockFromStorage(common.Hash{}, header, txs, nil, nil, nil),
+		receipts: types.Receipts{5: {GasUsed: gas}, 6: nil},
+	}
+	oracle := &Oracle{}
+	for _, tc := range []struct {
+		limit  int
+		ignore *uint256.Int
+		want   []uint64
+	}{
+		{1, nil, []uint64{1}},
+		{2, uint256.NewInt(2), []uint64{3, 3}},
+		{3, uint256.NewInt(3), []uint64{3, 3, 7}},
+		{4, nil, []uint64{1, 3, 3, 7}},
+		{3, uint256.NewInt(10), nil},
+	} {
+		out := []*uint256.Int{uint256.NewInt(42)}
+		err := oracle.getBlockPricesFromBackend(t.Context(), backend, 1, tc.limit, tc.ignore, &out)
+		require.NoError(t, err)
+		want := []*uint256.Int{uint256.NewInt(42)}
+		for _, tip := range tc.want {
+			want = append(want, uint256.NewInt(tip))
+		}
+		require.Equal(t, want, out, "limit %d, ignore %v", tc.limit, tc.ignore)
+	}
+
+	frame.Fees.MaxFee.Clear()
+	frame.SenderAddress = header.Coinbase
+	out := []*uint256.Int{uint256.NewInt(42)}
+	backend.err = context.Canceled
+	err := oracle.getBlockPricesFromBackend(t.Context(), backend, 1, sampleNumber, nil, &out)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
+	backend.err = nil
+	err = oracle.getBlockPricesFromBackend(t.Context(), backend, 1, sampleNumber, nil, &out)
+	require.ErrorIs(t, err, types.ErrFrameFeeBudget)
+	require.Equal(t, []*uint256.Int{uint256.NewInt(42)}, out)
+}
 
 func TestFeeHistoryFrameFeeBudget(t *testing.T) {
 	frame := &types.FrameTransaction{

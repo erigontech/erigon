@@ -12,6 +12,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	peerdasutils "github.com/erigontech/erigon/cl/das/utils"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
@@ -136,6 +137,8 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 		return nil
 	}
 	nextSlot := max(startSlot, windowStart, 1)
+	response := blob_storage.NewColumnResponse(c.dataColumnStorage)
+	defer response.Close()
 	for slot := startSlot; slot < endSlot && served < limit && ctx.Err() == nil; slot++ {
 		if slot > curSlot {
 			// slot is in the future
@@ -180,7 +183,7 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 				break
 			}
 			var exists bool
-			if exists, err = c.dataColumnStorage.ColumnSidecarExists(ctx, slot, blockRoot, int64(columnIndex)); err != nil {
+			if exists, err = response.Exists(ctx, slot, blockRoot, columnIndex); err != nil {
 				break
 			}
 			if exists {
@@ -199,11 +202,15 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 			}
 			return err
 		}
-		if missingCustodyColumn && (len(columns) > 0 || !c.blockHasNoBlobs(ctx, tx, slot, blockRoot)) {
-			return refuse()
-		}
 		if len(columns) == 0 {
+			response.Close()
+			if missingCustodyColumn && !c.blockHasNoBlobs(ctx, tx, slot, blockRoot) {
+				return refuse()
+			}
 			continue
+		}
+		if missingCustodyColumn {
+			return refuse()
 		}
 		if served > 0 && served+uint64(len(columns)) > limit {
 			break
@@ -219,11 +226,12 @@ func (c *ConsensusHandlers) writeColumnsByRange(ctx context.Context, s network.S
 				log.Debug("failed to write chunk header", "error", err)
 				return err
 			}
-			if err := c.dataColumnStorage.WriteStream(s, slot, blockRoot, columnIndex); err != nil {
+			if err := response.WriteStream(s, slot, blockRoot, columnIndex); err != nil {
 				log.Debug("failed to write stream data column sidecar", "error", err)
 				return err
 			}
 		}
+		response.Close()
 		served += uint64(len(columns))
 	}
 	if served == 0 {
@@ -320,6 +328,8 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 		return budgetSpent
 	}
 	var responseErr error
+	response := blob_storage.NewColumnResponse(c.dataColumnStorage)
+	defer response.Close()
 	for i := 0; i < req.Len(); i++ {
 		if count >= limit || outOfBudget() {
 			break
@@ -358,7 +368,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				return false
 			}
 
-			exists, err := c.dataColumnStorage.ColumnSidecarExists(c.ctx, *slot, blockRoot, int64(columnIndex))
+			exists, err := response.Exists(c.ctx, *slot, blockRoot, columnIndex)
 			if err != nil {
 				log.Debug("failed to check if data column sidecar exists", "error", err)
 				responseErr = err
@@ -384,7 +394,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 				return false
 			}
 
-			if err := c.dataColumnStorage.WriteStream(s, *slot, blockRoot, columnIndex); err != nil {
+			if err := response.WriteStream(s, *slot, blockRoot, columnIndex); err != nil {
 				log.Debug("failed to write stream data column sidecar", "error", err)
 				responseErr = err
 				return false
@@ -392,6 +402,7 @@ func (c *ConsensusHandlers) dataColumnSidecarsByRootHandler(s network.Stream) er
 			count++
 			return true
 		})
+		response.Close()
 		if responseErr != nil {
 			break
 		}

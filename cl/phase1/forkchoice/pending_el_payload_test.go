@@ -47,7 +47,7 @@ func TestRecordGloasPayloadResultCachesGasLimitForRetainedBlock(t *testing.T) {
 			cache, err := lru.New[common.Hash, uint64](1)
 			require.NoError(t, err)
 			f := &ForkChoiceStore{
-				forkGraph:                payloadVoteForkGraph{retained: &test.retained},
+				forkGraph:                payloadVoteForkGraph{retained: &test.retained, hasEnvelope: true},
 				executionPayloadGasLimit: cache,
 			}
 
@@ -65,6 +65,22 @@ func TestRecordGloasPayloadResultCachesGasLimitForRetainedBlock(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestExecutionPayloadGasLimitIsHiddenForInvalidPayload(t *testing.T) {
+	root := common.HexToHash("0x1234")
+	payload := &cltypes.Eth1Block{BlockHash: common.HexToHash("0xabcd"), GasLimit: 36_000_000}
+	cache, err := lru.New[common.Hash, uint64](1)
+	require.NoError(t, err)
+	f := &ForkChoiceStore{executionPayloadGasLimit: cache, forkGraph: payloadVoteForkGraph{retained: new(true), hasEnvelope: true}}
+
+	f.RecordGloasPayloadResult(root, payload, execution_client.PayloadStatusNotValidated, nil)
+	_, ok := f.GetExecutionPayloadGasLimit(payload.BlockHash)
+	require.True(t, ok)
+
+	f.invalidatedExecutionPayloads.Store(payload.BlockHash, &optimisticPayload{})
+	_, ok = f.GetExecutionPayloadGasLimit(payload.BlockHash)
+	require.False(t, ok)
 }
 
 func TestInvalidPayloadStatusDoesNotNestRetainedBlockGuard(t *testing.T) {
