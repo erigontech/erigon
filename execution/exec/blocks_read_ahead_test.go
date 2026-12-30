@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1267,26 +1268,64 @@ func TestBlockReadAheaderCreditsBeginAfterTxnWarmup(t *testing.T) {
 	})
 }
 
-func TestBlockReadAheaderSkipsCreditsWithoutFreeReadTx(t *testing.T) {
-	enableSystemCallWarmup(t)
+// captureWarnings collects the warnings of the root logger, the first prefetch failure warning included.
+func captureWarnings(t *testing.T) *bytes.Buffer {
 	var logs bytes.Buffer
 	oldHandler := log.Root().GetHandler()
 	log.Root().SetHandler(log.LvlFilterHandler(log.LvlWarn, log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat()))))
-	t.Cleanup(func() { log.Root().SetHandler(oldHandler) })
+	warned := prefetchFailureWarned.Swap(false)
+	t.Cleanup(func() {
+		log.Root().SetHandler(oldHandler)
+		prefetchFailureWarned.Store(warned)
+	})
+	return &logs
+}
+
+// warmCredits runs the credits pass of a block without transactions; beginCredits answers its read transactions.
+func warmCredits(t *testing.T, beginCredits func() error) {
+	enableSystemCallWarmup(t)
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
-	full := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(ctx context.Context) error {
+	tracked := mempoolWarmupBALReadDB{&mempoolWarmupReadDB{TemporalRoDB: db, onBegin: func(ctx context.Context) error {
 		if kv.IsNonBlockingAcquire(ctx) {
-			return kv.ErrReadTxLimitExceeded
+			return beginCredits()
 		}
 		return nil
 	}}}
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}, Difficulty: *uint256.NewInt(1)}
+	NewBlockReadAheader().warmBody(t.Context(), tracked, header, &types.Body{}, nil, 1)
+}
 
-	bra := NewBlockReadAheader()
-	bra.AddHeaderAndBody(t.Context(), full, struct{ kv.Getter }{}, header, &types.Body{})
-	bra.WaitForRunningWarmup(t.Context())
+func TestBlockReadAheaderSkipsCreditsWithoutFreeReadTx(t *testing.T) {
+	logs := captureWarnings(t)
+	var refused atomic.Int64
+	warmCredits(t, func() error {
+		refused.Add(1)
+		return kv.ErrReadTxLimitExceeded
+	})
 
-	require.NotContains(t, logs.String(), "block credits failed")
+	require.Positive(t, refused.Load(), "the credits pass must try to begin a read transaction")
+	require.Empty(t, logs.String())
+}
+
+func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
+	logs := captureWarnings(t)
+	warmCredits(t, func() error { return errors.Join(kv.ErrReadTxLimitExceeded, errors.New("database read failed")) })
+
+	require.Regexp(t, `block credits failed.*database read failed`, logs.String())
+}
+
+func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
+	enableSystemCallWarmup(t)
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	txns := make(types.Transactions, 4)
+	for i := range txns {
+		txns[i] = types.NewTransaction(uint64(i), common.Address{19: byte(i + 1)}, nil, 0, nil, nil)
+	}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+
+	require.NotPanics(t, func() {
+		NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
+	})
 }
 
 func TestBlockCredits(t *testing.T) {
