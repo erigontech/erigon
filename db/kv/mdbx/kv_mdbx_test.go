@@ -408,14 +408,14 @@ func TestRangeRwTxInterleavedWrite(t *testing.T) {
 	// Write to {3} - the key cursor is now sitting on.
 	// This triggers MDBX copy-on-write page operations that would invalidate a
 	// stored raw nextK pointer (the bug before using cursor.Current()).
-	require.NoError(t, tx.Put(table, []byte{3}, []byte{31}))
+	require.NoError(t, tx.Put(table, []byte{3}, []byte("a longer value")))
 
 	// Iterator must survive the write and reflect the updated value.
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
 	require.NoError(t, err)
 	require.Equal(t, []byte{3}, k)
-	require.Equal(t, []byte{31}, v)
+	require.Equal(t, []byte("a longer value"), v)
 
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()

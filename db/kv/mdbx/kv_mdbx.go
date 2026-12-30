@@ -2043,7 +2043,7 @@ func (tx *MdbxTx) Prefix(table string, prefix []byte) (stream.KV, error) {
 }
 
 func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursor2iter{tx: tx, done: tx.ctx.Done(), toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
+	s := &cursor2iter{tx: tx, ctxDone: tx.ctx.Done(), toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
@@ -2061,7 +2061,7 @@ type cursor2iter struct {
 	id uint64
 	tx *MdbxTx
 
-	done        <-chan struct{}
+	ctxDone     <-chan struct{}
 	toPrefix    []byte
 	orderAscend order.By
 	limit       int64
@@ -2139,7 +2139,7 @@ func (s *cursor2iter) HasNext() bool {
 
 func (s *cursor2iter) Next() (k, v []byte, err error) {
 	select {
-	case <-s.done:
+	case <-s.ctxDone:
 		return nil, nil, s.tx.ctx.Err()
 	default:
 	}
