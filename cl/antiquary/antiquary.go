@@ -22,7 +22,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"path/filepath"
 	"sync/atomic"
 	"time"
 
@@ -203,7 +202,7 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 	s.removeBlockOverlaps()
-	if s.stateSn != nil {
+	if s.blocks && s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
 		}
@@ -228,13 +227,11 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 
-	if s.stateSn != nil {
+	var stateBlocksAvailable uint64
+	if s.blocks && s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
 		}
-	}
-	stateBlocksAvailable := uint64(0)
-	if s.stateSn != nil {
 		stateBlocksAvailable = s.stateSn.BlocksAvailable()
 	}
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
@@ -246,7 +243,7 @@ func (s *Antiquary) Loop() error {
 
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
-	if s.states {
+	if s.blocks && s.states {
 		go s.loopStates(s.ctx)
 	}
 	return s.retirementLoop()
@@ -466,9 +463,12 @@ func (s *Antiquary) antiquate() error {
 		return nil
 	}
 
-	view := s.sn.View()
-	searchFirstRange := !s.blocks && len(view.BeaconBlocks()) == 0
-	view.Close()
+	var searchFirstRange bool
+	if !s.blocks {
+		view := s.sn.View()
+		searchFirstRange = len(view.BeaconBlocks()) == 0
+		view.Close()
+	}
 
 	var from, to, canonicalHead uint64
 
@@ -643,42 +643,18 @@ func (s *Antiquary) dropBlockDownloads(from, to uint64) error {
 }
 
 func (s *Antiquary) mergeBlocks() error {
+	if !s.blocks {
+		return nil
+	}
 	if !s.snapgen {
 		return nil
 	}
-	var firstSlot uint64
-	if !s.blocks {
-		slot, private, err := snaptype.ReadPrivateMarker(s.dirs.Snap)
-		if err != nil || !private {
-			return err
-		}
-		firstSlot = slot
-	}
 	merger := snapshotsync.NewMerger(s.dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, s.logger)
 	ranges := merger.FindMergeRanges(s.sn.Ranges(false), snaptype.CaplinEnums.BeaconBlocks)
-	for len(ranges) > 0 && ranges[0].To() <= firstSlot {
-		ranges = ranges[1:]
-	}
 	if len(ranges) == 0 {
 		return nil
 	}
-	if !s.blocks {
-		from, to := ranges[0].From(), ranges[0].To()
-		if err := s.dropBlockDownloads(from, to); err != nil {
-			return err
-		}
-		mask := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BeaconBlockSlot.Name)
-		if err := dir.RemoveFilesByMask(filepath.Join(s.sn.Dir(), mask)); err != nil {
-			return err
-		}
-		if err := dir.FsyncDir(s.sn.Dir()); err != nil {
-			return err
-		}
-	}
 	onMerge, onDelete := s.mergeHooks()
-	if !s.blocks || onMerge == nil {
-		onMerge = func([]string) error { return dir.FsyncDir(s.dirs.Snap) }
-	}
 	if err := merger.Merge(s.ctx, &s.sn.BaseRoSnapshots, []snaptype.Type{snaptype.BeaconBlocks}, ranges[:1], s.sn.Dir(), true, onMerge, onDelete); err != nil {
 		return err
 	}
@@ -695,9 +671,11 @@ func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(co
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
-	if err := dir.FsyncDir(s.dirs.Snap); err != nil {
-		s.logger.Warn("[Antiquary] Failed to sync snapshot folder before removing block overlaps", "err", err)
-		return
+	if !s.blocks {
+		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+			s.logger.Warn("[Antiquary] Failed to sync snapshot folder before removing block overlaps", "err", err)
+			return
+		}
 	}
 	var onDelete func(l []string) error
 	if s.downloader != nil {

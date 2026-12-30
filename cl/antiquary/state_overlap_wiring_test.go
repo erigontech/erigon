@@ -49,7 +49,7 @@ import (
 
 type recordingDownloader struct {
 	mu        sync.Mutex
-	calls     []string // "delete" / "seed", in the order they happened
+	calls     []string
 	deleted   [][]string
 	seeded    [][]string
 	seedErr   error
@@ -105,6 +105,9 @@ func (d *recordingDownloader) deletedNames() []string {
 }
 
 func (d *recordingDownloader) Download(context.Context, *downloaderproto.DownloadRequest) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.calls = append(d.calls, "download")
 	return nil
 }
 

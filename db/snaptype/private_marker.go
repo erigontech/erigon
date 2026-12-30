@@ -85,12 +85,18 @@ func WritePrivateMarker(snapDir string, firstSlot uint64) error {
 	}
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
 	if !present || firstSlot < stored {
-		tmp := markerPath + ".tmp"
-		if err := dir.WriteFileWithFsync(tmp, fmt.Appendf(nil, "%s%d\n", privateMarkerContent, firstSlot), 0o600); err != nil {
+		tmp, err := dir.CreateTemp(markerPath)
+		if err != nil {
 			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
 		}
-		if err := os.Rename(tmp, markerPath); err != nil {
-			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)
+		if _, err = fmt.Fprintf(tmp, "%s%d\n", privateMarkerContent, firstSlot); err == nil {
+			err = tmp.Sync()
+		}
+		if err = errors.Join(err, tmp.Close()); err == nil {
+			err = os.Rename(tmp.Name(), markerPath)
+		}
+		if err != nil {
+			return fmt.Errorf("write private Caplin marker %s: %w", markerPath, errors.Join(err, dir.RemoveFile(tmp.Name())))
 		}
 	}
 	if err := dir.FsyncDir(snapDir); err != nil {

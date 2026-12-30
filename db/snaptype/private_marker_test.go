@@ -47,6 +47,29 @@ func TestPrivateMarkerRoundTrip(t *testing.T) {
 	require.True(t, isPrivate("v1.1-000020-000030-beaconblocks.seg"))
 }
 
+func TestWritePrivateMarkerLeavesLinkedFileIntact(t *testing.T) {
+	snapDir := t.TempDir()
+	marker := filepath.Join(snapDir, snaptype.PrivateMarkerName)
+	target := filepath.Join(snapDir, "unrelated")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+	if err := os.Symlink(target, marker+".tmp"); err != nil {
+		t.Logf("using a hard link because symlink creation failed: %v", err)
+		require.NoError(t, os.Link(target, marker+".tmp"))
+	}
+
+	require.NoError(t, snaptype.WritePrivateMarker(snapDir, 30_000))
+	content, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(content))
+	info, err := os.Lstat(marker)
+	require.NoError(t, err)
+	require.True(t, info.Mode().IsRegular())
+	slot, present, err := snaptype.ReadPrivateMarker(snapDir)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.EqualValues(t, 30_000, slot)
+}
+
 func privateNamesOfMarkedDir(t *testing.T, snapDir string) func(string) bool {
 	t.Helper()
 	require.NoError(t, os.WriteFile(filepath.Join(snapDir, snaptype.PrivateMarkerName), []byte("private\n"), 0o600))

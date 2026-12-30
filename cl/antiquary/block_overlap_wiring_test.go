@@ -290,135 +290,20 @@ func blockDownloadNames(from, to uint64) []string {
 	}
 }
 
-func TestMergeBlocksOnPrunedNodeNeedsPrivateMarker(t *testing.T) {
+func TestPrunedNodeLeavesBlockSegmentsUnmerged(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
-	a, d := antiquaryWithBlockSegments(t, 0, tier)
-	a.blocks = false
-
-	require.NoError(t, a.mergeBlocks())
-	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path, "merge on a pruned node without the marker")
-
-	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
-	require.NoError(t, a.mergeBlocks())
-	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
-	require.NotEmpty(t, d.deleted)
-	require.ElementsMatch(t, blockDownloadNames(0, tier), d.deleted[0])
-	require.ElementsMatch(t, append(blockDownloadNames(0, tier), blockSegmentFiles(0, tier)...), d.deletedNames())
-	require.Empty(t, d.seededNames())
-}
-
-func TestPrivateMergeSkipsRangesEndingAtTheFirstPrivateSlot(t *testing.T) {
-	const tier = snaptype.Erigon2MergeLimit
-	a, _ := antiquaryWithBlockSegments(t, 0, 2*tier)
-	a.blocks = false
-	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, tier))
-	require.NoError(t, a.mergeBlocks())
-	assert.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, tier, 2*tier).Path)
-
-	require.NoError(t, a.sn.RetireFilesAbove(tier, nil))
-	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
-	require.NoError(t, CheckPrivateMarker(a.dirs, archive))
-	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
-	require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path, "locally merged segment left without a marker")
-	for _, name := range blockSegmentFiles(0, tier) {
-		require.FileExists(t, filepath.Join(a.dirs.Snap, name))
-	}
-}
-
-func TestInterruptedPrivateMergeReadsTheLocalBlockAfterRestart(t *testing.T) {
-	const tier = snaptype.Erigon2MergeLimit
-	published := localRangeNode(t, true, localRangeSlots(0, tier, 250), common.Hash{}, tier+safetyMargin)
-	require.NoError(t, published.antiquate())
-	require.NoError(t, published.mergeBlocks())
-	idx := snaptype.BeaconBlocks.IdxFileNames(0, tier)[0]
-	old, err := os.ReadFile(filepath.Join(published.dirs.Snap, idx))
-	require.NoError(t, err)
-
-	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
-	require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, idx), old, 0o600))
-	require.NoError(t, a.antiquate())
-	require.FileExists(t, filepath.Join(a.dirs.Snap, idx))
-
-	stops := []struct {
-		name, message  string
-		segment, index bool
-	}{
-		{"before index removal", "", false, true},
-		{"after index removal", "[snapshots] merge", false, false},
-		{"after segment rename", "Generating idx for beaconblocks", true, false},
-		{"after index rename", "[snapshots:merge] Stat", true, true},
-		{"after integration", "[snapshots] Merge done", true, true},
-		{"after input removal", "", true, true},
-	}
-	var copies []datadir.Dirs
-	capture := func() {
-		dirs := datadir.New(t.TempDir())
-		require.NoError(t, os.CopyFS(dirs.Snap, os.DirFS(a.dirs.Snap)))
-		copies = append(copies, dirs)
-	}
-	capture()
-	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
-		if len(copies) < len(stops)-1 && r.Msg == stops[len(copies)].message {
-			capture()
-		}
-		return false
-	}, log.DiscardHandler()))
-	require.NoError(t, a.mergeBlocks())
-	capture()
-	require.Len(t, copies, len(stops))
-
-	for i, stop := range stops {
-		t.Run(stop.name, func(t *testing.T) {
-			dirs := copies[i]
-			segmentPath := snaptype.BeaconBlocks.FileInfo(dirs.Snap, 0, tier).Path
-			indexPath := filepath.Join(dirs.Snap, idx)
-			hasSegment, err := dir.FileExist(segmentPath)
-			require.NoError(t, err)
-			require.Equal(t, stop.segment, hasSegment)
-			hasIndex, err := dir.FileExist(indexPath)
-			require.NoError(t, err)
-			assert.Equal(t, stop.index, hasIndex)
-
-			restart := newFreezeLoop(t, dirs, a.mainDB, &recordingDownloader{}, false, true)
-			require.NoError(t, restart.sn.BuildMissingIndices(t.Context(), restart.logger))
-			require.NoError(t, restart.sn.OpenFolder())
-			restart.removeBlockOverlaps()
-			require.NoError(t, restart.mergeBlocks())
-			require.FileExists(t, segmentPath)
-			require.FileExists(t, indexPath)
-			const slot = tier - 500
-			block, err := restart.snReader.ReadBlockBySlot(t.Context(), nil, slot)
-			require.NoError(t, err)
-			require.NotNil(t, block, "missing private block at slot %d", slot)
-			require.EqualValues(t, slot, block.Block.Slot)
+	for _, marked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("marked_%t", marked), func(t *testing.T) {
+			a, d := antiquaryWithBlockSegments(t, 0, tier)
+			a.blocks = false
+			if marked {
+				require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
+			}
+			require.NoError(t, a.mergeBlocks())
+			require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
+			require.ElementsMatch(t, blockSegmentFiles(0, tier), slices.Sorted(maps.Keys(localRangeFiles(t, a))))
+			require.Empty(t, d.calls)
 		})
-	}
-}
-
-func TestPrivateMergeKeepsInputsWhenFolderSyncFails(t *testing.T) {
-	const tier = snaptype.Erigon2MergeLimit
-	a, _ := antiquaryWithBlockSegments(t, 0, tier)
-	a.blocks = false
-	require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
-	missing := filepath.Join(a.dirs.Snap, "missing")
-	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
-		if r.Msg == "[snapshots:merge] Stat" {
-			a.dirs.Snap = missing
-		}
-		return false
-	}, log.DiscardHandler()))
-
-	err := a.mergeBlocks()
-	require.Equal(t, missing, a.dirs.Snap)
-	require.Equal(t, dir.FsyncDir(missing), err)
-	merged := snaptype.BeaconBlocks.FileInfo(a.sn.Dir(), 0, tier).Path
-	if err == nil {
-		require.FileExists(t, merged)
-		return
-	}
-	require.NoFileExists(t, merged)
-	for _, name := range blockSegmentFiles(0, tier) {
-		require.FileExists(t, filepath.Join(a.sn.Dir(), name))
 	}
 }
 
@@ -1165,7 +1050,8 @@ func TestAntiquateArchiveKeepsSlotZeroStart(t *testing.T) {
 	a := localRangeNode(t, true, localRangeSlots(12_345, 51_900, 487), common.Hash{13}, 70_000)
 	rows := localRangeBodies(t, a)
 	err := a.antiquate()
-	require.EqualError(t, err, "bad beacon block data: skipped too many blocks in a row during snapshot generation, range 0-10000 at slot 1000")
+	require.EqualError(t, err, "skipped too many blocks in a row during snapshot generation, range 0-10000 at slot 1000")
+	require.NotErrorIs(t, err, freezeblocks.ErrBeaconBlocksData)
 	requireLocalRanges(t, a, 0, 0, rows)
 }
 
@@ -1466,26 +1352,14 @@ func TestPrivateFreezeClearsPublishedIndexesBeforeIndexing(t *testing.T) {
 
 func TestPrivateFreezeStopsWhenDroppingDownloadsFails(t *testing.T) {
 	injected := errors.New("drop failed")
-	t.Run("dump", func(t *testing.T) {
-		a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
-		a.downloader = &recordingDownloader{deleteErr: injected}
-		require.ErrorIs(t, a.antiquate(), injected)
-		require.Empty(t, localRangeFiles(t, a))
-		require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
-	})
-	t.Run("merge", func(t *testing.T) {
-		const tier = snaptype.Erigon2MergeLimit
-		a, d := antiquaryWithBlockSegments(t, 0, tier)
-		a.blocks = false
-		d.deleteErr = injected
-		require.NoError(t, snaptype.WritePrivateMarker(a.dirs.Snap, 0))
-		require.ErrorIs(t, a.mergeBlocks(), injected)
-		require.NoFileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
-		require.ElementsMatch(t, blockSegmentFiles(0, tier), slices.Sorted(maps.Keys(localRangeFiles(t, a))))
-	})
+	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	a.downloader = &recordingDownloader{deleteErr: injected}
+	require.ErrorIs(t, a.antiquate(), injected)
+	require.Empty(t, localRangeFiles(t, a))
+	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
 
-func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
+func TestPrivateSegmentKeepsMarkerAfterFreeze(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
 	dumpLocalRange(t, a, 0, 30_000)
@@ -1493,12 +1367,6 @@ func TestPrivateSegmentKeepsMarkerBeforeAndAfterMerge(t *testing.T) {
 	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 30_000, 40_000).Path
 	require.FileExists(t, segment)
 	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
-	require.ErrorContains(t, CheckPrivateMarker(a.dirs, archive), "--caplin.blocks-archive")
-	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
-
-	require.NoError(t, a.mergeBlocks())
-	require.NoFileExists(t, segment)
-	require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, tier).Path)
 	require.ErrorContains(t, CheckPrivateMarker(a.dirs, archive), "--caplin.blocks-archive")
 	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
@@ -1916,6 +1784,20 @@ func testFreezeRange(t *testing.T, check func(*testing.T, *Antiquary, *recording
 	}
 }
 
+func TestPrunedLoopFreezesBlocksWithACorruptStateSegment(t *testing.T) {
+	testFreezeRange(t, func(t *testing.T, a *Antiquary, _ *recordingDownloader, from, to uint64) {
+		a.stateSn = openStateSnapshots(t, a.dirs, mergeStateGetters())
+		state := snaptype.BalancesDump.FileInfo(a.dirs.SnapCaplin, 0, 1_000)
+		require.NoError(t, os.WriteFile(state.Path, []byte("corrupt"), 0o600))
+		a.NotifyBackfilled()
+		require.NoError(t, withFreezeLoop(t, a, func(t *testing.T) {
+			advanceRetirementTick()
+		}))
+		require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to).Path)
+		require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+	})
+}
+
 func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 	testFreezeRange(t, func(t *testing.T, a *Antiquary, d *recordingDownloader, from, to uint64) {
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")
@@ -2102,6 +1984,19 @@ func TestPrunedLoopReturnsAtOnceWithoutSnapgenOrMarker(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestArchiveDumpKeepsSegmentAfterFailedIndexBuild(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	a := localRangeNode(t, true, localRangeSlots(0, limit, 500), common.Hash{}, limit+safetyMargin)
+	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, limit).Path
+	idx := strings.TrimSuffix(segment, ".seg") + ".idx"
+	require.NoError(t, os.Mkdir(idx, 0o700))
+	require.ErrorContains(t, a.antiquate(), "idx:")
+	require.FileExists(t, segment)
+	require.NoError(t, dir.RemoveFile(idx))
+	require.NoError(t, a.sn.BuildMissingIndices(t.Context(), a.logger))
+	require.FileExists(t, idx)
 }
 
 func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {

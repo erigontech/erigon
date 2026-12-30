@@ -298,6 +298,12 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	}
 	defer sn.Close()
 
+	dataError := func(format string, args ...any) error {
+		if private {
+			return fmt.Errorf("%w: %s", ErrBeaconBlocksData, fmt.Sprintf(format, args...))
+		}
+		return fmt.Errorf(format, args...)
+	}
 	skippedInARow := 0
 	var prevBlockRoot common.Hash
 
@@ -313,7 +319,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			return false, err
 		}
 		if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
-			return false, fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
+			return false, dataError("parent block root mismatch at slot %d", i)
 		}
 
 		dump, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(i, blockRoot))
@@ -324,7 +330,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
 		if len(dump) == 0 && blockRoot != (common.Hash{}) {
-			return false, fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
+			return false, dataError("canonical block %x at slot %d has no body", blockRoot, i)
 		}
 		if len(dump) == 0 {
 			skippedInARow++
@@ -333,7 +339,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			skippedInARow = 0
 		}
 		if skippedInARow > 1000 {
-			return false, fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
+			return false, dataError("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, i)
 		}
 		if err := sn.AddWord(dump); err != nil {
 			return false, err
@@ -364,6 +370,9 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	p := &background.Progress{}
 
 	if err := snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger); err != nil {
+		if !private {
+			return true, err
+		}
 		removeErr := dir.RemoveFile(f.Path)
 		return removeErr != nil && !errors.Is(removeErr, os.ErrNotExist), errors.Join(err, removeErr)
 	}
