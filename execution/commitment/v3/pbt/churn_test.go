@@ -286,21 +286,14 @@ func churnBatch(rng *rand.Rand, keys, prefixes [][]byte, state map[string]Op) []
 			ops = append(ops, Op{Key: key, Value: testTrieValue(byte(rng.Intn(255) + 1))})
 		}
 	}
-	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(churnOpKey(ops[i]), churnOpKey(ops[j])) < 0 })
+	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(opKey(ops[i]), opKey(ops[j])) < 0 })
 	return ops
-}
-
-func churnOpKey(op Op) []byte {
-	if len(op.Drop) != 0 {
-		return op.Drop
-	}
-	return op.Key
 }
 
 func churnOpKeys(ops []Op) [][]byte {
 	keys := make([][]byte, len(ops))
 	for i := range ops {
-		keys[i] = churnOpKey(ops[i])
+		keys[i] = opKey(ops[i])
 	}
 	return keys
 }

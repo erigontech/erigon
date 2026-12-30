@@ -227,9 +227,8 @@ func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.L
 }
 
 type SharedDomains struct {
-	sdCtx            *commitmentdb.SharedDomainsCommitmentContext
-	commitmentCtxs   map[kv.Domain]*commitmentdb.SharedDomainsCommitmentContext
-	commitmentDomain kv.Domain
+	sdCtx          *commitmentdb.SharedDomainsCommitmentContext
+	commitmentCtxs [2]*commitmentdb.SharedDomainsCommitmentContext
 
 	stepSize uint64
 
@@ -321,10 +320,10 @@ type SharedDomains struct {
 }
 
 func (sd *SharedDomains) commitmentDomainValue() kv.Domain {
-	if sd.commitmentDomain == kv.CommitmentBinDomain {
-		return kv.CommitmentBinDomain
+	if sd.sdCtx == nil {
+		return kv.CommitmentDomain
 	}
-	return kv.CommitmentDomain
+	return sd.sdCtx.CommitmentDomain()
 }
 
 func (sd *SharedDomains) HasSharedBranchCacheFor(domain kv.Domain) bool {
@@ -385,18 +384,11 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 			return nil, ErrBinCommitmentUnsupported
 		}
 		commitmentDomains = []kv.Domain{kv.CommitmentDomain}
+	}
+	if o.hexCommitmentOnly || len(commitmentDomains) > 1 && o.trieCfg.Variant == commitment.VariantBinPatriciaTrie {
+		o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
 		if statecfg.ExperimentalCommitmentV3 {
 			o.trieCfg.Variant = commitment.VariantCommitmentV3
-		} else {
-			o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
-		}
-	}
-	if len(commitmentDomains) > 1 && o.trieCfg.Variant == commitment.VariantBinPatriciaTrie {
-		switch {
-		case statecfg.ExperimentalCommitmentV3:
-			o.trieCfg.Variant = commitment.VariantCommitmentV3
-		default:
-			o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
 		}
 	}
 	if len(commitmentDomains) > 1 && o.trieCfg.Variant != commitment.VariantCommitmentV3 {
@@ -440,8 +432,6 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		baseTxWritable:   kv.UnderlyingTxIsWritable(generationTx),
 		baseStateVersion: stateVersion,
 		localCacheUnwind: o.localCacheUnwind,
-		commitmentDomain: commitmentDomain,
-		commitmentCtxs:   make(map[kv.Domain]*commitmentdb.SharedDomainsCommitmentContext, len(commitmentDomains)),
 		commitmentV3:     o.trieCfg.Variant == commitment.VariantCommitmentV3,
 	}
 
@@ -466,7 +456,7 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 	if p, ok := tx.AggTx().(kvmetrics.MetricsCollectorProvider); ok {
 		sd.collector = p.MetricsCollector()
 	}
-	for _, domain := range commitmentDomains {
+	for i, domain := range commitmentDomains {
 		cfg := o.trieCfg
 		if domain == kv.CommitmentBinDomain {
 			cfg.Variant = commitment.VariantBinPatriciaTrie
@@ -475,7 +465,7 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		if err != nil {
 			return nil, err
 		}
-		sd.commitmentCtxs[domain] = ctx
+		sd.commitmentCtxs[i] = ctx
 		if domain == commitmentDomain {
 			sd.sdCtx = ctx
 		}
@@ -1124,7 +1114,12 @@ func (sd *SharedDomains) GetCommitmentCtx() *commitmentdb.SharedDomainsCommitmen
 }
 
 func (sd *SharedDomains) GetCommitmentCtxForDomain(domain kv.Domain) *commitmentdb.SharedDomainsCommitmentContext {
-	return sd.commitmentCtxs[domain]
+	for _, ctx := range sd.commitmentCtxs {
+		if ctx != nil && ctx.CommitmentDomain() == domain {
+			return ctx
+		}
+	}
+	return nil
 }
 
 func (sd *SharedDomains) Logger() log.Logger { return sd.logger }
@@ -1216,9 +1211,9 @@ func (sd *SharedDomains) HasSharedBranchCache() bool { return sd.branchCache != 
 
 func (sd *SharedDomains) CommitmentDomains() []kv.Domain {
 	domains := make([]kv.Domain, 0, len(sd.commitmentCtxs))
-	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		if sd.commitmentCtxs[domain] != nil {
-			domains = append(domains, domain)
+	for _, ctx := range sd.commitmentCtxs {
+		if ctx != nil {
+			domains = append(domains, ctx.CommitmentDomain())
 		}
 	}
 	return domains
@@ -1286,9 +1281,11 @@ func (sd *SharedDomains) Close() {
 
 	sd.CloseBlockOverlay()
 
-	for domain, ctx := range sd.commitmentCtxs {
-		ctx.Close()
-		delete(sd.commitmentCtxs, domain)
+	for i, ctx := range sd.commitmentCtxs {
+		if ctx != nil {
+			ctx.Close()
+			sd.commitmentCtxs[i] = nil
+		}
 	}
 	sd.sdCtx = nil
 }
@@ -1473,8 +1470,11 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 			stopCommitted = scheduler.CommitmentStopper()
 		}
 	}
-	stopped := make([]kv.Domain, 0, 2)
+	var stopped []kv.Domain
 	readStopped := func() error {
+		if stopCommitted == nil {
+			return nil
+		}
 		for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
 			isStopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
 			if err != nil {
@@ -1487,9 +1487,6 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		return nil
 	}
 	applyStopped := func() {
-		if stopCommitted == nil {
-			return
-		}
 		for _, domain := range stopped {
 			stopCommitted(domain)
 		}
@@ -2396,18 +2393,21 @@ func (sd *SharedDomains) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (
 		overlay = blockOverlay.NewReadView(tx)
 	}
 	contexts := make([]*commitmentdb.SharedDomainsCommitmentContext, 0, len(sd.commitmentCtxs))
-	for _, domain := range sd.CommitmentDomains() {
+	for _, c := range sd.commitmentCtxs {
+		if c == nil {
+			continue
+		}
 		if overlay != nil {
-			stopped, err := rawdb.ReadCommitmentDomainStopped(overlay, domain)
+			stopped, err := rawdb.ReadCommitmentDomainStopped(overlay, c.CommitmentDomain())
 			if err != nil {
 				return 0, 0, err
 			}
 			if stopped {
-				sd.commitmentCtxs[domain].ResetPendingUpdates()
+				c.ResetPendingUpdates()
 				continue
 			}
 		}
-		contexts = append(contexts, sd.commitmentCtxs[domain])
+		contexts = append(contexts, c)
 	}
 	txNum, blockNum, err = commitmentdb.SeekCommitments(ctx, tx, contexts...)
 	if err != nil {
@@ -2431,7 +2431,9 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 
 func (sd *SharedDomains) EnableParaTrieDB(db kv.TemporalRoDB) {
 	for _, ctx := range sd.commitmentCtxs {
-		ctx.EnableParaTrieDB(db)
+		if ctx != nil {
+			ctx.EnableParaTrieDB(db)
+		}
 	}
 	if sd.adaptivePinController != nil {
 		sd.adaptivePinController.Bind()
@@ -2465,8 +2467,8 @@ func (sd *SharedDomains) TouchChangedKeysFromHistory(tx kv.TemporalTx, fromTxNum
 	if err != nil {
 		return accountChanges, storageChanges, err
 	}
-	if _, err = sd.touchChangedKeys(tx, kv.CodeDomain, fromTxNum, toTxNum); err != nil {
-		return accountChanges, storageChanges, err
+	if sd.sdCtx.Trie().Variant() == commitment.VariantBinPatriciaTrie {
+		_, err = sd.touchChangedKeys(tx, kv.CodeDomain, fromTxNum, toTxNum)
 	}
 	return accountChanges, storageChanges, err
 }

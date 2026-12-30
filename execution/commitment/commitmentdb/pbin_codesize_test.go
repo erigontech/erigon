@@ -17,14 +17,12 @@
 package commitmentdb_test
 
 import (
-	"context"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -59,40 +57,8 @@ func pbinCodeSizeSharedDomains(t *testing.T, opts []execctx.SharedDomainOption, 
 	return sd, tx
 }
 
-func pbinCodeSizeTrieContext(t *testing.T, readCodeSize bool, addr []byte, acc *accounts.Account, code []byte) *commitmentdb.TrieContext {
-	t.Helper()
-	sd, tx := pbinCodeSizeSharedDomains(t, nil, addr, acc, code)
-	ttx := commitmentdb.NewTrieContextRo(commitmentdb.NewLatestStateReader(tx, sd, commitmentdb.LatestStateReaderOptions{}), sd.StepSize())
-	ttx.SetReadCodeSize(readCodeSize)
-	return ttx
-}
-
 func pbinCodeSizeAccount(codeHash common.Hash) *accounts.Account {
 	return &accounts.Account{Nonce: 3, Balance: *uint256.NewInt(77), CodeHash: accounts.InternCodeHash(codeHash)}
-}
-
-// BASIC_DATA's code_size is the length of the account's code in the CodeDomain.
-func TestPBinTrieContextAccountReadsCodeSize(t *testing.T) {
-	code := []byte{0x60, 0x00, 0x60, 0x00, 0xfd}
-	addr := pbinCodeSizeAddr(1)
-	ttx := pbinCodeSizeTrieContext(t, true, addr, pbinCodeSizeAccount(crypto.Keccak256Hash(code)), code)
-
-	u, err := ttx.Account(addr)
-	require.NoError(t, err)
-	require.Equal(t, uint64(len(code)), u.CodeSize)
-	require.NotZero(t, u.Flags&commitment.CodeUpdate)
-}
-
-// The hex trie does not hash code_size, so it must not pay for the extra
-// CodeDomain read.
-func TestPBinTrieContextLeavesCodeSizeZeroForHex(t *testing.T) {
-	code := []byte{0x60, 0x00, 0x60, 0x00, 0xfd}
-	addr := pbinCodeSizeAddr(2)
-	ttx := pbinCodeSizeTrieContext(t, false, addr, pbinCodeSizeAccount(crypto.Keccak256Hash(code)), code)
-
-	u, err := ttx.Account(addr)
-	require.NoError(t, err)
-	require.Zero(t, u.CodeSize)
 }
 
 // A cleared EIP-7702 delegation leaves code in the CodeDomain that no longer
@@ -115,16 +81,6 @@ func TestPBinTrieContextIgnoresClearedDelegationResidue(t *testing.T) {
 	require.Empty(t, feed.Accounts[0].Code)
 }
 
-// A code hash with no code behind it (an eth_simulateV1 overlay, a truncated
-// datadir) would hash as code_size 0 and silently produce a wrong root.
-func TestPBinTrieContextRefusesCodeBearingAccountWithoutCode(t *testing.T) {
-	addr := pbinCodeSizeAddr(4)
-	ttx := pbinCodeSizeTrieContext(t, true, addr, pbinCodeSizeAccount(common.Hash{0xAB}), nil)
-
-	_, err := ttx.Account(addr)
-	require.ErrorContains(t, err, "code missing")
-}
-
 // Only a bin SharedDomains must insist the code is there.
 func TestPBinSharedDomainsReadsCodeSizeUnderBin(t *testing.T) {
 	cfg := commitment.DefaultTrieConfig()
@@ -133,10 +89,6 @@ func TestPBinSharedDomainsReadsCodeSizeUnderBin(t *testing.T) {
 	addr := pbinCodeSizeAddr(5)
 	acc := pbinCodeSizeAccount(common.Hash{0xAB})
 	sd, tx := pbinCodeSizeSharedDomains(t, []execctx.SharedDomainOption{execctx.WithTrieConfig(cfg)}, addr, acc, nil)
-	require.Implements(t, (*interface {
-		ProcessPBinFeed(context.Context, *commitment.PBinFeed, func(*commitment.CommitProgress)) ([]byte, error)
-	})(nil), sd.GetCommitmentCtx().Trie())
-
 	_, err := sd.ComputeCommitment(t.Context(), tx, false, 0, 0, "pbin-codesize", nil)
 	require.ErrorContains(t, err, "code size unavailable")
 

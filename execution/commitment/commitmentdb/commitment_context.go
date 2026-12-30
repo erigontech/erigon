@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -278,7 +279,6 @@ func (sdc *SharedDomainsCommitmentContext) SetPBinWitnessStateReader(reader Stat
 		commitmentDomain: sdc.CommitmentDomain(),
 		stepSize:         stepSize,
 		stateReader:      reader,
-		readCodeSize:     sdc.variant == commitment.VariantBinPatriciaTrie,
 	})
 }
 
@@ -299,16 +299,11 @@ func (sdc *SharedDomainsCommitmentContext) GetUpdates() *commitment.Updates {
 // to install its accumulated touches before calling ComputeCommitment.
 func (sdc *SharedDomainsCommitmentContext) SetUpdates(updates *commitment.Updates) {
 	sdc.updates = updates
-	sdc.codeKeys = make(map[string]struct{})
-	clear(sdc.pbinWipes)
+	sdc.ResetCodeKeys()
 }
 
 func (sdc *SharedDomainsCommitmentContext) CodeKeys() map[string]struct{} {
-	keys := make(map[string]struct{}, len(sdc.codeKeys))
-	for key := range sdc.codeKeys {
-		keys[key] = struct{}{}
-	}
-	return keys
+	return maps.Clone(sdc.codeKeys)
 }
 
 func (sdc *SharedDomainsCommitmentContext) AcceptsFeed() bool {
@@ -363,7 +358,6 @@ func NewSharedDomainsCommitmentContext(sd sd, commitmentDomain kv.Domain, mode c
 		commitmentDomain: commitmentDomain,
 		tmpDir:           tmpDir,
 		variant:          variant,
-		codeKeys:         make(map[string]struct{}),
 		warmupBase: commitment.WarmupConfig{
 			Enabled:    cfg.EnableTrieWarmup,
 			NumWorkers: cfg.WarmupNumWorkersOrDefault(),
@@ -406,7 +400,6 @@ func (sdc *SharedDomainsCommitmentContext) trieContext(tx kv.TemporalTx, blockNu
 		txNum:              txNum,
 		blockNum:           blockNum,
 		traceW:             sdc.traceW,
-		readCodeSize:       sdc.variant == commitment.VariantBinPatriciaTrie,
 		verifyPointLookups: sdc.verifyPointLookups,
 	}
 	if directPutter, ok := putter.(interface {
@@ -523,10 +516,12 @@ func (sdc *SharedDomainsCommitmentContext) TouchKey(d kv.Domain, key string, val
 	case kv.AccountsDomain:
 		sdc.updates.TouchPlainKey(key, val, sdc.updates.TouchAccount)
 	case kv.CodeDomain:
-		if sdc.codeKeys == nil {
-			sdc.codeKeys = make(map[string]struct{})
+		if sdc.variant == commitment.VariantBinPatriciaTrie {
+			if sdc.codeKeys == nil {
+				sdc.codeKeys = make(map[string]struct{})
+			}
+			sdc.codeKeys[key] = struct{}{}
 		}
-		sdc.codeKeys[key] = struct{}{}
 		sdc.updates.TouchPlainKey(key, val, sdc.updates.TouchCode)
 	case kv.StorageDomain:
 		sdc.updates.TouchPlainKey(key, val, sdc.updates.TouchStorage)
@@ -801,7 +796,7 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 	}
 	binFromUpdates := sdc.variant == commitment.VariantBinPatriciaTrie && pbinFeed == nil && pbinOps == nil
 	if binFromUpdates {
-		pbinFeed, err = BinFeedFromState(sdc.updates.PlainKeys(), sdc.CodeKeys(), sdc.pbinWipes, trieContext.stateReader)
+		pbinFeed, err = BinFeedFromState(sdc.updates.PlainKeys(), sdc.codeKeys, sdc.pbinWipes, trieContext.stateReader)
 		if err != nil {
 			return nil, err
 		}
@@ -1101,7 +1096,6 @@ func (sdc *SharedDomainsCommitmentContext) warmupTrieContextFactory(db kv.Tempor
 			stepSize:         stepSize,
 			txNum:            txNum,
 			traceW:           sdc.traceW,
-			readCodeSize:     sdc.variant == commitment.VariantBinPatriciaTrie,
 		}
 		if sdc.stateReader != nil {
 			warmupCtx.stateReader = sdc.stateReader.CloneForWorker(workerCtx, roTx)
@@ -1183,7 +1177,6 @@ func (sdc *SharedDomainsCommitmentContext) concurrentTrieContextFactory(foldCtx 
 			txNum:            txNum,
 			newCollector:     newCollector,
 			traceW:           sdc.traceW,
-			readCodeSize:     sdc.variant == commitment.VariantBinPatriciaTrie,
 		}
 		switch {
 		case pinned != nil && caller.mayDrift(roTx):
@@ -1558,9 +1551,6 @@ type TrieContext struct {
 	newCollector       func() *etl.Collector
 	localCollector     *etl.Collector // per-goroutine collector for concurrent PutBranch
 	verifyPointLookups *atomic.Uint64
-	// readCodeSize makes Account resolve the account's code length. Only the
-	// binary trie hashes code_size, and the extra CodeDomain read is not free.
-	readCodeSize bool
 
 	branchBuf       []byte // reused across Branch calls; see the ownership note on Branch
 	verifyRange     func([]byte, []byte, func([]byte, []byte) error) (uint64, error)
@@ -1723,8 +1713,6 @@ func (sdc *TrieContext) ReadVerifyRange(from, to []byte, emit func([]byte, []byt
 	return sdc.verifyRange(from, to, emit)
 }
 
-func (sdc *TrieContext) SetReadCodeSize(v bool) { sdc.readCodeSize = v }
-
 // NewTrieContextRo creates a read-only TrieContext for Branch-only lookups.
 // Only Branch() is functional; PutBranch/Account/Storage will return errors or nil.
 func NewTrieContextRo(reader StateReader, stepSize uint64) *TrieContext {
@@ -1861,13 +1849,11 @@ func (sdc *TrieContext) Account(plainKey []byte) (u *commitment.Update, err erro
 		u.CodeHash = acc.CodeHash.Value()
 	}
 
-	// The read is keyed on the account's own code hash, never on what the
-	// CodeDomain happens to hold: a cleared EIP-7702 delegation leaves a residue
-	// there that no longer belongs to the account, so a code-less account keeps
-	// code_size 0. A code-bearing account with no code behind it would hash as
-	// code_size 0 instead — an eth_simulateV1 overlay the domain read doesn't
-	// see, or a truncated datadir — so it is an error rather than a wrong root.
-	if (sdc.readCodeSize || dbg.AssertEnabled) && !acc.IsEmptyCodeHash() {
+	// Verify only code-bearing accounts whose code is actually in the domain,
+	// and never fold the read into u. A cleared EIP-7702 delegation leaves a
+	// benign CodeDomain residue on a code-less account, and eth_simulateV1
+	// overrides put code in an overlay the domain read doesn't see.
+	if dbg.AssertEnabled && !acc.IsEmptyCodeHash() {
 		code, _, err := sdc.readDomain(kv.CodeDomain, plainKey)
 		if err != nil {
 			return nil, err
@@ -1876,24 +1862,9 @@ func (sdc *TrieContext) Account(plainKey []byte) (u *commitment.Update, err erro
 			if codeHash := crypto.Keccak256Hash(code); acc.CodeHash.Value() != codeHash {
 				return nil, fmt.Errorf("code hash mismatch: account '%x' != codeHash '%x'", acc.CodeHash, codeHash[:])
 			}
-		} else if sdc.readCodeSize {
-			return nil, fmt.Errorf("code missing for account '%x' with codeHash '%x'", plainKey, acc.CodeHash.Value())
-		}
-		if sdc.readCodeSize {
-			u.CodeSize = uint64(len(code))
 		}
 	}
 	return u, nil
-}
-
-// Code serves the bytecode the binary trie chunks into leaves. Only that trie
-// asks for it; the hex trie hashes an account's code hash and never its bytes.
-func (sdc *TrieContext) Code(plainKey []byte) ([]byte, error) {
-	code, _, err := sdc.readDomain(kv.CodeDomain, plainKey)
-	if err != nil {
-		return nil, err
-	}
-	return code, nil
 }
 
 func (sdc *TrieContext) Storage(plainKey []byte) (u *commitment.Update, err error) {

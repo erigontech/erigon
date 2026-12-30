@@ -26,11 +26,6 @@ type PBinFeed struct {
 	Accounts []PBinFeedAccount
 }
 
-type PBinCodeStats struct {
-	CodeBearingAccounts uint64
-	UniqueCodeHashes    uint64
-}
-
 type PBinFeedAccount struct {
 	Address     []byte
 	Exists      bool

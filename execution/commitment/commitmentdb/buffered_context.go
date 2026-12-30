@@ -18,7 +18,6 @@ package commitmentdb
 
 import (
 	"bytes"
-	"fmt"
 
 	"github.com/erigontech/erigon/execution/commitment"
 )
@@ -36,14 +35,6 @@ type BufferedPatriciaContext struct {
 
 func NewBufferedPatriciaContext(inner commitment.PatriciaContext) *BufferedPatriciaContext {
 	return &BufferedPatriciaContext{PatriciaContext: inner}
-}
-
-func (c *BufferedPatriciaContext) Code(plainKey []byte) ([]byte, error) {
-	provider, ok := c.PatriciaContext.(interface{ Code([]byte) ([]byte, error) })
-	if !ok {
-		return nil, fmt.Errorf("%T serves no code", c.PatriciaContext)
-	}
-	return provider.Code(plainKey)
 }
 
 func (c *BufferedPatriciaContext) LeafRefs(key, data []byte) *commitment.LeafRefs {

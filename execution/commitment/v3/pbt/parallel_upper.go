@@ -134,9 +134,9 @@ type absentSource interface {
 }
 
 func (t *Trie) inheritHooks(dst *Trie) {
-	dst.coreApplyHook = t.coreApplyHook
-	dst.coreEncodeHook = t.coreEncodeHook
 	dst.coreActivityHook = t.coreActivityHook
+	dst.phaseHook = t.phaseHook
+	dst.coreEncodeHook = t.coreEncodeHook
 }
 
 func descriptorWithFallback(descriptor bucketDescriptor, present bool, err error, deltas []commitment.BranchDelta, initial *phaseBucketResult) (bucketDescriptor, bool, error) {
@@ -202,9 +202,6 @@ func (t *Trie) runSubtreeTask(workerCtx context.Context, workerContext commitmen
 	}
 	subtreeTrie.coreTask = &task
 	t.inheritHooks(subtreeTrie)
-	if err := t.phaseHookOps(&task); err != nil {
-		return phaseBucketResult{}, err
-	}
 	if _, err := subtreeTrie.Process(task.ops); err != nil {
 		return phaseBucketResult{}, fmt.Errorf("process subtree %x: %w", []byte(task.key), err)
 	}
@@ -280,9 +277,11 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 		phaseWorkers = 1
 	}
 	var finalRoot common.Hash
-	if err := runPhasePlanWithFactory(ctx, phaseWorkers, plan, factory, func(workerCtx context.Context, workerContext commitment.PatriciaContext, task phaseTask) error {
-		if err := t.phaseHookCall(task, nil); err != nil {
-			return err
+	if err := runPhasePlan(ctx, phaseWorkers, plan, factory, func(workerCtx context.Context, workerContext commitment.PatriciaContext, task phaseTask) error {
+		if t.phaseHook != nil {
+			if err := t.phaseHook(task, nil); err != nil {
+				return err
+			}
 		}
 		if len(task.batch) != 0 {
 			for i := range task.batch {
@@ -435,9 +434,6 @@ func (t *Trie) runChainTask(workerCtx context.Context, workerContext commitment.
 			return phaseBucketResult{}, err
 		}
 	} else {
-		if err := t.phaseHookOps(&task); err != nil {
-			return phaseBucketResult{}, err
-		}
 		if _, err := chainTrie.Process(task.ops); err != nil {
 			return phaseBucketResult{}, err
 		}
@@ -474,46 +470,23 @@ func (t *Trie) preparePhaseTasks(plan *phasePlan) error {
 	return nil
 }
 
-func (t *Trie) phaseHookOps(task *phaseTask) error {
-	if t.phaseHook == nil {
-		return nil
-	}
-	task.ops = slices.Clone(task.ops)
-	for i := range task.ops {
-		task.ops[i].Key = bytes.Clone(task.ops[i].Key)
-		task.ops[i].Drop = bytes.Clone(task.ops[i].Drop)
-		if merge := task.ops[i].merge; merge != nil {
-			copied := *merge
-			task.ops[i].merge = &copied
-		}
-		if err := t.phaseHook(*task, &task.ops[i]); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-//nolint:gocritic
-func (t *Trie) phaseHookCall(task phaseTask, op *Op) error {
-	if t.phaseHook == nil {
-		return nil
-	}
-	return t.phaseHook(task, op)
-}
-
 func (t *Trie) coreApply(op *Op) error {
-	if t.coreApplyHook == nil || t.coreTask == nil {
-		if t.coreActivityHook != nil && t.coreTask != nil {
-			t.coreActivityHook(true)
-			defer t.coreActivityHook(false)
-		}
+	if t.coreTask == nil {
 		return nil
 	}
 	if t.coreActivityHook != nil {
 		t.coreActivityHook(true)
 		defer t.coreActivityHook(false)
 	}
-	return t.coreApplyHook(*t.coreTask, op)
+	if t.phaseHook == nil {
+		return nil
+	}
+	op.Drop = bytes.Clone(op.Drop)
+	if op.merge != nil {
+		copied := *op.merge
+		op.merge = &copied
+	}
+	return t.phaseHook(*t.coreTask, op)
 }
 
 func (t *Trie) coreEncode(key []byte) error {

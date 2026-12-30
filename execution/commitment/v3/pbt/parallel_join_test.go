@@ -41,15 +41,15 @@ func TestParallelGlobalJoinDoesNotEncodeChainRowsTwice(t *testing.T) {
 	requireProcess(t, ctx, initial)
 	counts := make(map[string]int)
 	trie := NewTrie(ctx)
-	trie.SetCoreHooks(nil, func(_ phaseTask, key []byte) error {
+	trie.coreEncodeHook = func(_ phaseTask, key []byte) error {
 		counts[string(key)]++
 		return nil
-	})
+	}
 	updates := make([]Op, len(initial))
 	for i, op := range initial {
 		updates[i] = Op{Key: op.Key, Value: testTrieValue(byte(i + 11))}
 	}
-	_, err := trie.ProcessParallel(updates, 2)
+	_, err := trie.ProcessParallelContext(t.Context(), updates, 2)
 	require.NoError(t, err)
 	chain := chainPrefix(eip8297.StorageZone, 1)
 	for _, key := range []string{
@@ -71,7 +71,7 @@ func TestParallelWhaleJoinUsesChildDescriptor(t *testing.T) {
 	ctx := newTrieTestContext()
 	requireProcess(t, ctx, initial)
 	batch := []Op{{Key: absent}, {Key: keyA}}
-	root, err := NewTrie(ctx).ProcessParallelWithThreshold(batch, 2, 2)
+	root, err := NewTrie(ctx).processParallelContext(t.Context(), batch, 2, 1)
 	require.NoError(t, err)
 	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: keyB, Value: testTrieValueBytes(2)}}), root)
 	require.NoError(t, NewTrie(ctx).Verify())

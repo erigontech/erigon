@@ -239,7 +239,7 @@ func TestSharedDomainUnwindClearsCodeKeys(t *testing.T) {
 	rwTx, err := db.BeginTemporalRw(t.Context())
 	require.NoError(t, err)
 	defer rwTx.Rollback()
-	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New(), execctx.WithTrieConfig(commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie}))
 	require.NoError(t, err)
 	t.Cleanup(domains.Close)
 

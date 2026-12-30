@@ -53,7 +53,7 @@ func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
 	started := make(chan struct{})
 	var count atomic.Int32
 	trie := parallelTestTrie(ctx)
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind != phaseBucket || op != nil {
 			return nil
 		}
@@ -66,7 +66,7 @@ func TestTrieParallelPhaseAStartsBucketTasksConcurrently(t *testing.T) {
 		case <-time.After(time.Second):
 			return fmt.Errorf("bucket tasks did not start concurrently")
 		}
-	})
+	}
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), count.Load())
@@ -83,7 +83,7 @@ func TestTrieParallelAccountChainRunsWithBucketTask(t *testing.T) {
 	trie := parallelTestTrie(ctx)
 	bucketStarted := make(chan struct{})
 	accountStarted := make(chan struct{})
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op == nil {
 			select {
 			case <-bucketStarted:
@@ -104,7 +104,7 @@ func TestTrieParallelAccountChainRunsWithBucketTask(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 }
@@ -120,7 +120,7 @@ func TestTrieParallelStorageChainWaitsForBucketResult(t *testing.T) {
 	trie := parallelTestTrie(ctx)
 	bucketFinished := make(chan struct{})
 	chainBeforeBucket := atomic.Bool{}
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op != nil && op.Key[len(op.Key)-1] == 65 {
 			select {
 			case <-bucketFinished:
@@ -136,7 +136,7 @@ func TestTrieParallelStorageChainWaitsForBucketResult(t *testing.T) {
 			}
 		}
 		return nil
-	})
+	}
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	require.False(t, chainBeforeBucket.Load())
@@ -160,7 +160,7 @@ func TestTrieParallelPhaseAAttributesEveryOpOnce(t *testing.T) {
 	counts := make(map[string]int)
 	var mu sync.Mutex
 	trie := parallelTestTrie(ctx)
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
 		}
@@ -174,7 +174,7 @@ func TestTrieParallelPhaseAAttributesEveryOpOnce(t *testing.T) {
 		counts[string(op.Key)]++
 		mu.Unlock()
 		return nil
-	})
+	}
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	for _, op := range ops {
@@ -200,7 +200,7 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 	encoded := make(map[string]phaseTaskKind)
 	var mu sync.Mutex
 	trie := parallelTestTrie(ctx)
-	trie.SetCoreHooks(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
 		}
@@ -213,7 +213,8 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 			require.Equal(t, phaseChain, task.kind)
 		}
 		return nil
-	}, func(task phaseTask, key []byte) error {
+	}
+	trie.coreEncodeHook = func(task phaseTask, key []byte) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if _, exists := encoded[string(key)]; exists {
@@ -221,8 +222,8 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 		}
 		encoded[string(key)] = task.kind
 		return nil
-	})
-	_, err := trie.ProcessParallel(ops, 4)
+	}
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 4)
 	require.NoError(t, err)
 	for _, op := range ops {
 		require.Equal(t, 1, applied[string(op.Key)])
@@ -268,7 +269,7 @@ func requireConcurrentMutations(t *testing.T, ops []Op, kind phaseTaskKind) {
 	var mu sync.Mutex
 	bothStarted := make(chan struct{})
 	trie := parallelTestTrie(ctx)
-	trie.SetCoreHooks(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind != kind || op == nil {
 			return nil
 		}
@@ -287,12 +288,12 @@ func requireConcurrentMutations(t *testing.T, ops []Op, kind phaseTaskKind) {
 		case <-time.After(time.Second):
 			return fmt.Errorf("mutations did not run concurrently")
 		}
-	}, nil)
+	}
 	var err error
 	if kind == phaseChain {
-		_, err = trie.ProcessParallel(ops, 2)
+		_, err = trie.ProcessParallelContext(t.Context(), ops, 2)
 	} else {
-		_, err = trie.ProcessParallelWithThreshold(ops, 2, 2)
+		_, err = trie.processParallelContext(t.Context(), ops, 2, 1)
 	}
 	require.NoError(t, err)
 	require.Len(t, seen, 2)
@@ -330,13 +331,13 @@ func TestTrieParallelRoundFailureLeavesContextUnchanged(t *testing.T) {
 	ops := []Op{{Key: account, Value: testTrieValue(2)}, {Key: storage, Value: testTrieValue(3)}}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	trie := NewTrie(ctx)
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind == phaseJoin && op == nil {
 			return fmt.Errorf("phase B failure")
 		}
 		return nil
-	})
-	_, err := trie.ProcessParallel(ops, 2)
+	}
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.EqualError(t, err, "phase B failure")
 	require.Equal(t, start, ctx.records)
 }
@@ -376,7 +377,7 @@ func assertParallelReopenUpdate(t *testing.T, initial, batch []Op) {
 	serialRoot, err := NewTrie(serialContext).Process(batch)
 	require.NoError(t, err)
 	parallelTrie := NewTrie(parallelContext)
-	parallelRoot, err := parallelTrie.ProcessParallel(batch, 2)
+	parallelRoot, err := parallelTrie.ProcessParallelContext(t.Context(), batch, 2)
 	require.NoError(t, err)
 	require.Equal(t, serialRoot, parallelRoot)
 	require.Equal(t, serialContext.records, parallelContext.records)
@@ -421,7 +422,7 @@ func TestTrieParallelParityWorkerCounts(t *testing.T) {
 			serialRoot, err := NewTrie(serialContext).Process(batch)
 			require.NoError(t, err)
 			require.NoError(t, NewTrie(serialContext).Verify())
-			parallelRoot, err := trie.ProcessParallel(batch, workers)
+			parallelRoot, err := trie.ProcessParallelContext(t.Context(), batch, workers)
 			require.NoError(t, err)
 			require.Equal(t, serialRoot, parallelRoot)
 			require.Equal(t, serialContext.records, parallelContext.records)
@@ -443,7 +444,7 @@ func TestTrieParallelIncrementalBatchesMatchFreshBuild(t *testing.T) {
 	incremental := NewTrie(incrementalContext)
 	for i := 0; i < len(keys); i += 2 {
 		end := min(i+2, len(keys))
-		_, err := incremental.ProcessParallel(keys[i:end], 1)
+		_, err := incremental.ProcessParallelContext(t.Context(), keys[i:end], 1)
 		require.NoError(t, err)
 	}
 	freshContext := newTrieTestContext()
@@ -479,7 +480,7 @@ func TestTrieParallelChurnParity(t *testing.T) {
 			branchMove := []Op{{Key: trieCodeKey(0x40, 0, 4), Value: testTrieValue(4)}}
 			serialRoot, err := NewTrie(serialContext).Process(branchMove)
 			require.NoError(t, err)
-			parallelRoot, err := NewTrie(parallelContext).ProcessParallel(branchMove, workers)
+			parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), branchMove, workers)
 			require.NoError(t, err)
 			referenceRoot, err := NewTrie(referenceContext).Process(branchMove)
 			require.NoError(t, err)
@@ -490,7 +491,7 @@ func TestTrieParallelChurnParity(t *testing.T) {
 			for mergeIndex, mergeBatch := range mergeBatches {
 				serialRoot, err = NewTrie(serialContext).Process(mergeBatch)
 				require.NoError(t, err, "merge batch=%d", mergeIndex)
-				parallelRoot, err = NewTrie(parallelContext).ProcessParallel(mergeBatch, workers)
+				parallelRoot, err = NewTrie(parallelContext).ProcessParallelContext(t.Context(), mergeBatch, workers)
 				require.NoError(t, err, "merge batch=%d", mergeIndex)
 				referenceRoot, err = NewTrie(referenceContext).Process(mergeBatch)
 				require.NoError(t, err, "merge batch=%d", mergeIndex)
@@ -511,7 +512,7 @@ func TestTrieParallelChurnParity(t *testing.T) {
 				ops := churnBatch(rng, keys, prefixes, state)
 				serialRoot, err := NewTrie(serialContext).Process(ops)
 				require.NoError(t, err, "batch=%d", batch)
-				parallelRoot, err := NewTrie(parallelContext).ProcessParallel(ops, workers)
+				parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), ops, workers)
 				require.NoError(t, err, "batch=%d", batch)
 				referenceRoot, err := NewTrie(referenceContext).Process(ops)
 				require.NoError(t, err, "batch=%d", batch)
@@ -532,11 +533,11 @@ func TestTrieParallelSkipsPlanForSmallBatch(t *testing.T) {
 	ctx := newTrieTestContext()
 	trie := NewTrie(ctx)
 	var planned atomic.Int32
-	trie.SetPhaseHook(func(phaseTask, *Op) error {
+	trie.phaseHook = func(phaseTask, *Op) error {
 		planned.Add(1)
 		return nil
-	})
-	_, err := trie.ProcessParallel([]Op{{Key: trieCodeKey(0, 0, 1), Value: testTrieValue(1)}}, 8)
+	}
+	_, err := trie.ProcessParallelContext(t.Context(), []Op{{Key: trieCodeKey(0, 0, 1), Value: testTrieValue(1)}}, 8)
 	require.NoError(t, err)
 	require.Zero(t, planned.Load())
 }
@@ -559,7 +560,7 @@ func TestBuildPhasePlanOwnsChainsAndBucketDependencies(t *testing.T) {
 	}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 
-	plan, err := buildPhasePlan(ops)
+	plan, err := buildPhasePlanGrain(ops, 1)
 	require.NoError(t, err)
 	buckets := make(map[string]int)
 	chains := make(map[[2]byte]int)
@@ -604,7 +605,7 @@ func TestRunPhasePlanWaitsForStorageBuckets(t *testing.T) {
 func TestBuiltPlanStorageChainWaitsForItsBucket(t *testing.T) {
 	address := bytes.Repeat([]byte{0x41}, 20)
 	key := eip8297.TreeKeyStorage(address, storageSlot(64))
-	plan, err := buildPhasePlan([]Op{{Key: key, Value: testTrieValue(1)}})
+	plan, err := buildPhasePlanGrain([]Op{{Key: key, Value: testTrieValue(1)}}, 1)
 	require.NoError(t, err)
 	requireStorageChainWaits(t, plan)
 }
@@ -617,7 +618,7 @@ func requireStorageChainWaits(t *testing.T, plan phasePlan) {
 	var chainBeforeBucket atomic.Bool
 	done := make(chan error, 1)
 	go func() {
-		done <- runPhasePlan(t.Context(), 2, plan, func(task phaseTask) error {
+		done <- runPhasePlan(t.Context(), 2, plan, nil, func(_ context.Context, _ commitment.PatriciaContext, task phaseTask) error {
 			switch task.kind {
 			case phaseBucket:
 				close(started)
@@ -648,7 +649,7 @@ func TestTrieParallelBucketTaskReadsRootOnce(t *testing.T) {
 	bucketKey, err := bucketKeyForStorage(key)
 	require.NoError(t, err)
 	ctx := newTrieTestContext()
-	_, err = NewTrie(ctx).ProcessParallel([]Op{{Key: key, Value: testTrieValue(1)}}, 2)
+	_, err = NewTrie(ctx).ProcessParallelContext(t.Context(), []Op{{Key: key, Value: testTrieValue(1)}}, 2)
 	require.NoError(t, err)
 	reads := 0
 	for _, read := range ctx.reads {
@@ -673,7 +674,7 @@ func TestTrieParallelPhaseBDoesNotReadBucketRows(t *testing.T) {
 	ctx := newTrieTestContext()
 	requireProcess(t, ctx, initial)
 	ctx.reads = nil
-	_, err := NewTrie(ctx).ProcessParallel([]Op{{Key: account, Value: testTrieValue(4)}}, 1)
+	_, err := NewTrie(ctx).ProcessParallelContext(t.Context(), []Op{{Key: account, Value: testTrieValue(4)}}, 1)
 	require.NoError(t, err)
 	for _, key := range ctx.reads {
 		path, err := eip8297.DecodeBitPath(key)
@@ -697,7 +698,7 @@ func TestTrieParallelUpperReadsDoNotGrowWithTree(t *testing.T) {
 		sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 		requireProcess(t, ctx, entries)
 		ctx.reads = nil
-		_, err := NewTrie(ctx).ProcessParallel([]Op{{Key: target, Value: testTrieValue(9)}}, 1)
+		_, err := NewTrie(ctx).ProcessParallelContext(t.Context(), []Op{{Key: target, Value: testTrieValue(9)}}, 1)
 		require.NoError(t, err)
 		return ctx
 	}
@@ -787,7 +788,7 @@ func TestTrieParallelParityWithWhaleBuckets(t *testing.T) {
 	sort.Slice(batch, func(i, j int) bool { return bytes.Compare(batch[i].Key, batch[j].Key) < 0 })
 	serialRoot, err := NewTrie(serialContext).Process(batch)
 	require.NoError(t, err)
-	parallelRoot, err := NewTrie(parallelContext).ProcessParallel(batch, 4)
+	parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), batch, 4)
 	require.NoError(t, err)
 	require.Equal(t, serialRoot, parallelRoot)
 	require.Equal(t, serialContext.records, parallelContext.records)
@@ -800,7 +801,7 @@ func TestTrieParallelWhaleSubtasksRunConcurrently(t *testing.T) {
 	trie := parallelTestTrie(ctx)
 	started := make(chan struct{})
 	var count atomic.Int32
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if task.kind != phaseBucketSubtask || op != nil {
 			return nil
 		}
@@ -813,8 +814,8 @@ func TestTrieParallelWhaleSubtasksRunConcurrently(t *testing.T) {
 		case <-time.After(time.Second):
 			return fmt.Errorf("whale subtasks did not start concurrently")
 		}
-	})
-	parallelRoot, err := trie.ProcessParallelWithThreshold(ops, 2, 8)
+	}
+	parallelRoot, err := trie.processParallelContext(t.Context(), ops, 2, 7)
 	require.NoError(t, err)
 	require.Equal(t, int32(2), count.Load())
 	serialContext := newTrieTestContext()
@@ -823,7 +824,7 @@ func TestTrieParallelWhaleSubtasksRunConcurrently(t *testing.T) {
 	require.Equal(t, serialRoot, parallelRoot)
 	require.Equal(t, serialContext.records, ctx.records)
 	offContext := newTrieTestContext()
-	offRoot, err := NewTrie(offContext).ProcessParallelWithThreshold(ops, 2, 0)
+	offRoot, err := NewTrie(offContext).processParallelContext(t.Context(), ops, 2, len(ops))
 	require.NoError(t, err)
 	require.Equal(t, parallelRoot, offRoot)
 	require.Equal(t, ctx.records, offContext.records)
@@ -842,7 +843,7 @@ func TestTrieParallelWhaleDeltasAllKeysHaveRoundStartPrev(t *testing.T) {
 	requireProcess(t, ctx, initial)
 	start := cloneRecords(ctx.records)
 	trie := NewTrie(ctx)
-	_, err := trie.ProcessParallelWithThreshold(batch, 2, 8)
+	_, err := trie.processParallelContext(t.Context(), batch, 2, 7)
 	require.NoError(t, err)
 	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 }
@@ -862,7 +863,7 @@ func TestTrieParallelWhaleDeltasHaveRoundStartPrev(t *testing.T) {
 		{Key: eip8297.TreeKeyStorage(address, storageSlot256()), Value: testTrieValue(4)},
 	}
 	sort.Slice(batch, func(i, j int) bool { return bytes.Compare(batch[i].Key, batch[j].Key) < 0 })
-	_, err := trie.ProcessParallel(batch, 4)
+	_, err := trie.ProcessParallelContext(t.Context(), batch, 4)
 	require.NoError(t, err)
 	requireDeltaRollback(t, ctx, start, trie.TakeDeltas())
 }
@@ -877,7 +878,7 @@ func TestTrieParallelWipeAndRewriteAcrossPhases(t *testing.T) {
 	ctx := newTrieTestContext()
 	requireProcess(t, ctx, initial)
 	batch := []Op{{Key: account, Value: testTrieValue(4)}, Drop(prefix), {Key: keyA, Value: testTrieValue(5)}, {Key: keyB, Value: testTrieValue(6)}}
-	root, err := NewTrie(ctx).ProcessParallel(batch, 4)
+	root, err := NewTrie(ctx).ProcessParallelContext(t.Context(), batch, 4)
 	require.NoError(t, err)
 	want := []Op{{Key: account, Value: testTrieValue(4)}, {Key: keyA, Value: testTrieValue(5)}, {Key: keyB, Value: testTrieValue(6)}}
 	require.Equal(t, eip8297.StateRoot(entriesFromOps(want)), root)
@@ -893,7 +894,7 @@ func TestTrieParallelHeaderAndOverflowShareOneBatch(t *testing.T) {
 	}
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	ctx := newTrieTestContext()
-	root, err := NewTrie(ctx).ProcessParallel(entries, 4)
+	root, err := NewTrie(ctx).ProcessParallelContext(t.Context(), entries, 4)
 	require.NoError(t, err)
 	require.Equal(t, eip8297.StateRoot(entriesFromOps(entries)), root)
 	require.NoError(t, NewTrie(ctx).Verify())
@@ -927,7 +928,7 @@ func TestTrieParallelRandomParity(t *testing.T) {
 			serialContext := newTrieTestContext()
 			parallelContext := newTrieTestContext()
 			requireProcess(t, serialContext, initial)
-			_, err := NewTrie(parallelContext).ProcessParallel(initial, 4)
+			_, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), initial, 4)
 			require.NoError(t, err)
 			for batch := range 80 {
 				var ops []Op
@@ -969,7 +970,7 @@ func TestTrieParallelRandomParity(t *testing.T) {
 				}
 				serialRoot, err := NewTrie(serialContext).Process(ops)
 				require.NoError(t, err, "seed=%d batch=%d", seed, batch)
-				parallelRoot, err := NewTrie(parallelContext).ProcessParallel(ops, 4)
+				parallelRoot, err := NewTrie(parallelContext).ProcessParallelContext(t.Context(), ops, 4)
 				require.NoError(t, err, "seed=%d batch=%d", seed, batch)
 				require.Equal(t, serialRoot, parallelRoot, "seed=%d batch=%d", seed, batch)
 				require.Equal(t, serialContext.records, parallelContext.records, "seed=%d batch=%d", seed, batch)
@@ -979,85 +980,81 @@ func TestTrieParallelRandomParity(t *testing.T) {
 	}
 }
 
-type phasePlanShape struct {
-	kind         phaseTaskKind
-	key          string
-	prefix       eip8297.Bitpath
-	zone         byte
-	nibble       byte
-	ops          [][]byte
-	dependencies []int
-	resultStart  int
-	resultEnd    int
-}
-
-func phasePlanShapes(plan phasePlan) []phasePlanShape {
-	shapes := make([]phasePlanShape, len(plan.tasks))
-	for i := range plan.tasks {
-		task := &plan.tasks[i]
-		shapes[i] = phasePlanShape{kind: task.kind, key: task.key, prefix: task.prefix, zone: task.zone, nibble: task.nibble, ops: churnOpKeys(task.ops), dependencies: task.dependencies, resultStart: task.resultStart, resultEnd: task.resultEnd}
-		if len(shapes[i].ops) == 0 {
-			shapes[i].ops = nil
-		}
-		if len(shapes[i].dependencies) == 0 {
-			shapes[i].dependencies = nil
-		}
-	}
-	return shapes
-}
-
-func expectedPhasePlanShapes(t *testing.T, ops []Op, threshold int) []phasePlanShape {
+func expectedPhasePlan(t *testing.T, ops []Op, grain int) phasePlan {
 	t.Helper()
-	chainOps := make(map[[2]byte][]Op)
-	bucketOps := make(map[string][]Op)
+	chains := make(map[[2]byte][]Op)
+	buckets := make(map[string][]Op)
 	for _, op := range ops {
 		key := opKey(op)
 		if key[0] == eip8297.StorageZone {
-			bucketOps[string(key[:33])] = append(bucketOps[string(key[:33])], op)
+			buckets[string(key[:33])] = append(buckets[string(key[:33])], op)
 			continue
 		}
-		chainOps[[2]byte{key[0], key[1] >> 4}] = append(chainOps[[2]byte{key[0], key[1] >> 4}], op)
+		chain := [2]byte{key[0], key[1] >> 4}
+		chains[chain] = append(chains[chain], op)
 	}
-	var shapes []phasePlanShape
-	var joinDependencies []int
-	chainKeys := slices.SortedFunc(maps.Keys(chainOps), func(a, b [2]byte) int { return bytes.Compare(a[:], b[:]) })
+	var plan phasePlan
+	var join []int
+	chainKeys := slices.SortedFunc(maps.Keys(chains), func(a, b [2]byte) int { return bytes.Compare(a[:], b[:]) })
 	for _, key := range chainKeys {
-		joinDependencies = append(joinDependencies, len(shapes))
-		shapes = append(shapes, phasePlanShape{kind: phaseChain, prefix: chainPrefix(key[0], key[1]), zone: key[0], nibble: key[1], ops: churnOpKeys(chainOps[key]), resultStart: len(shapes), resultEnd: len(shapes) + 1})
+		join = append(join, len(plan.tasks))
+		plan.tasks = append(plan.tasks, phaseTask{kind: phaseChain, prefix: chainPrefix(key[0], key[1]), zone: key[0], nibble: key[1], ops: chains[key]})
 	}
-	stems := slices.Sorted(maps.Keys(bucketOps))
-	slices.SortStableFunc(stems, func(a, b string) int { return len(bucketOps[b]) - len(bucketOps[a]) })
-	storageDependencies := make(map[byte][]int)
-	for _, stem := range stems {
-		bucket := bucketOps[stem]
-		path := eip8297.PathFromBits([]byte(stem), 264)
-		rowKey, err := EncodeRowKey(&path)
-		require.NoError(t, err)
-		if threshold > 0 && len(bucket) >= threshold && !slices.ContainsFunc(bucket, func(op Op) bool { return len(op.Drop) != 0 }) {
-			groups := make(map[byte][]Op)
-			for _, op := range bucket {
-				groups[op.Key[33]>>4] = append(groups[op.Key[33]>>4], op)
-			}
-			var subtasks []int
-			for _, nibble := range slices.Sorted(maps.Keys(groups)) {
-				subtaskPath, err := keyPath(groups[nibble][0].Key)
-				require.NoError(t, err)
-				subtasks = append(subtasks, len(shapes))
-				shapes = append(shapes, phasePlanShape{kind: phaseBucketSubtask, key: string(rowKey), prefix: subtaskPath.Slice(0, 268), ops: churnOpKeys(groups[nibble]), resultStart: len(shapes), resultEnd: len(shapes) + 1})
-			}
-			storageDependencies[stem[1]>>4] = append(storageDependencies[stem[1]>>4], len(shapes))
-			shapes = append(shapes, phasePlanShape{kind: phaseBucket, key: string(rowKey), prefix: path, dependencies: subtasks, resultStart: len(shapes), resultEnd: len(shapes) + 1})
-			continue
+	type group struct {
+		nibble  byte
+		size    int
+		buckets []phaseTask
+	}
+	var groups []group
+	for _, stem := range slices.Sorted(maps.Keys(buckets)) {
+		bucket := buckets[stem]
+		nibble := stem[1] >> 4
+		last := len(groups) - 1
+		if last < 0 || groups[last].nibble != nibble || groups[last].size+len(bucket) > grain {
+			groups = append(groups, group{nibble: nibble})
+			last++
 		}
-		storageDependencies[stem[1]>>4] = append(storageDependencies[stem[1]>>4], len(shapes))
-		shapes = append(shapes, phasePlanShape{kind: phaseBucket, key: string(rowKey), prefix: path, ops: churnOpKeys(bucket), resultStart: len(shapes), resultEnd: len(shapes) + 1})
+		path := eip8297.PathFromBits([]byte(stem), 264)
+		key := parallelRoundRowKey(t, path)
+		groups[last].size += len(bucket)
+		groups[last].buckets = append(groups[last].buckets, phaseTask{kind: phaseBucket, key: string(key), prefix: path, ops: bucket})
 	}
-	for _, nibble := range slices.Sorted(maps.Keys(storageDependencies)) {
-		dependencies := slices.Sorted(slices.Values(storageDependencies[nibble]))
-		joinDependencies = append(joinDependencies, len(shapes))
-		shapes = append(shapes, phasePlanShape{kind: phaseChain, prefix: chainPrefix(eip8297.StorageZone, nibble), zone: eip8297.StorageZone, nibble: nibble, dependencies: dependencies, resultStart: len(shapes), resultEnd: len(shapes) + 1})
+	slices.SortStableFunc(groups, func(a, b group) int { return b.size - a.size })
+	deps := make(map[byte][]int)
+	for _, group := range groups {
+		task := phaseTask{kind: phaseBucket, batch: group.buckets}
+		if len(group.buckets) == 1 {
+			task = group.buckets[0]
+			if len(task.ops) > grain && !slices.ContainsFunc(task.ops, func(op Op) bool { return len(op.Drop) != 0 }) {
+				slots := make(map[byte][]Op)
+				for _, op := range task.ops {
+					nibble := op.Key[33] >> 4
+					slots[nibble] = append(slots[nibble], op)
+				}
+				for _, nibble := range slices.Sorted(maps.Keys(slots)) {
+					path, err := keyPath(slots[nibble][0].Key)
+					require.NoError(t, err)
+					task.dependencies = append(task.dependencies, len(plan.tasks))
+					plan.tasks = append(plan.tasks, phaseTask{kind: phaseBucketSubtask, key: task.key, prefix: path.Slice(0, 268), ops: slots[nibble]})
+				}
+				task.ops = nil
+			}
+		}
+		deps[group.nibble] = append(deps[group.nibble], len(plan.tasks))
+		plan.tasks = append(plan.tasks, task)
 	}
-	return append(shapes, phasePlanShape{kind: phaseJoin, dependencies: joinDependencies, resultStart: len(shapes), resultEnd: len(shapes) + 1})
+	for _, nibble := range slices.Sorted(maps.Keys(deps)) {
+		join = append(join, len(plan.tasks))
+		plan.tasks = append(plan.tasks, phaseTask{kind: phaseChain, prefix: chainPrefix(eip8297.StorageZone, nibble), zone: eip8297.StorageZone, nibble: nibble, dependencies: deps[nibble]})
+	}
+	plan.tasks = append(plan.tasks, phaseTask{kind: phaseJoin, dependencies: join})
+	for i := range plan.tasks {
+		task := &plan.tasks[i]
+		task.resultStart = plan.results
+		plan.results += max(1, len(task.batch))
+		task.resultEnd = plan.results
+	}
+	return plan
 }
 
 func randomPhasePlanOps(r *rand.Rand) []Op {
@@ -1099,33 +1096,26 @@ func randomPhasePlanOps(r *rand.Rand) []Op {
 
 func TestBuildPhasePlanMatchesIndependentGrouping(t *testing.T) {
 	r := rand.New(rand.NewSource(0x9a7e))
-	var splits, accountDrops, storageDrops int
+	var splits, batches, accountDrops, storageDrops int
 	for corpus := range 500 {
 		ops := randomPhasePlanOps(r)
-		for _, threshold := range []int{0, 2, fanOutMin} {
-			label := fmt.Sprintf("corpus=%d threshold=%d", corpus, threshold)
-			plan, err := buildPhasePlanWithThreshold(ops, threshold)
+		for _, grain := range []int{len(ops), 1, 7} {
+			label := fmt.Sprintf("corpus=%d grain=%d", corpus, grain)
+			plan, err := buildPhasePlanGrain(ops, grain)
 			require.NoError(t, err, label)
+			require.Equal(t, expectedPhasePlan(t, ops, grain), plan, label)
 			covered := 0
 			for index, task := range plan.tasks {
 				for _, dependency := range task.dependencies {
 					require.Less(t, dependency, index, label)
 				}
-				if len(task.ops) == 0 {
-					continue
+				if len(task.batch) != 0 {
+					batches++
+					for _, part := range task.batch {
+						covered += len(part.ops)
+					}
 				}
-				start := slices.IndexFunc(ops, func(op Op) bool { return bytes.Equal(opKey(op), opKey(task.ops[0])) })
-				require.NotEqual(t, -1, start, label)
-				require.LessOrEqual(t, start+len(task.ops), len(ops), label)
-				require.Equal(t, churnOpKeys(ops[start:start+len(task.ops)]), churnOpKeys(task.ops), "%s task=%d", label, index)
 				covered += len(task.ops)
-			}
-			require.Equal(t, len(ops), covered, label)
-			require.Equal(t, expectedPhasePlanShapes(t, ops, threshold), phasePlanShapes(plan), label)
-			if threshold != fanOutMin {
-				continue
-			}
-			for _, task := range plan.tasks {
 				switch {
 				case task.kind == phaseBucketSubtask:
 					splits++
@@ -1135,9 +1125,11 @@ func TestBuildPhasePlanMatchesIndependentGrouping(t *testing.T) {
 					storageDrops++
 				}
 			}
+			require.Equal(t, len(ops), covered, label)
 		}
 	}
 	require.Positive(t, splits)
+	require.Positive(t, batches)
 	require.Positive(t, accountDrops)
 	require.Positive(t, storageDrops)
 }
@@ -1158,7 +1150,7 @@ func TestBuildPhasePlanRejectsShortKeys(t *testing.T) {
 		{name: "code drop", op: Drop(append([]byte{eip8297.CodeZone}, make([]byte, 32)...)), want: errInsertKey.Error()},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := buildPhasePlan([]Op{tc.op})
+			_, err := buildPhasePlanGrain([]Op{tc.op}, 1)
 			require.EqualError(t, err, tc.want)
 		})
 	}
@@ -1285,25 +1277,4 @@ func TestBuildPhasePlanGrainOrdersLargestFirst(t *testing.T) {
 			last = size
 		}
 	}
-}
-
-func TestPBinReviewExplicitNegativeThresholdKeepsOldPlanner(t *testing.T) {
-	ops := grainSortedOps(grainStorageOps(0x30, 129, false))
-	sequential := newTrieTestContext()
-	wantRoot, err := NewTrie(sequential).Process(ops)
-	require.NoError(t, err)
-	base := newParallelRoundBase(map[string][]byte{})
-	trie := base.trie()
-	var subtasks atomic.Int32
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
-		if op == nil && task.kind == phaseBucketSubtask {
-			subtasks.Add(1)
-		}
-		return nil
-	})
-	gotRoot, err := trie.ProcessParallelWithThreshold(ops, 2, -1)
-	require.NoError(t, err)
-	require.Equal(t, wantRoot, gotRoot)
-	require.Equal(t, sequential.records, base.main.records)
-	require.Zero(t, subtasks.Load(), "explicit threshold -1 must keep the old unsplit planner")
 }

@@ -44,13 +44,10 @@ type Trie struct {
 	phaseBase             commitment.PatriciaContext
 	phaseHook             func(phaseTask, *Op) error
 	joinHook              func(phaseTask, commitment.PatriciaContext) error
-	bucketBatch           int
-	phaseSchedule         phaseSchedule
 	deferUpdates          bool
 	deferred              [][]commitment.BranchDelta
 	deferredRoot          []byte
 	deferredRootSet       bool
-	coreApplyHook         func(phaseTask, *Op) error
 	coreEncodeHook        func(phaseTask, []byte) error
 	coreActivityHook      func(bool)
 	foldHook              func([]byte)
@@ -175,13 +172,6 @@ func newSubtreeTrie(ctx commitment.PatriciaContext, prefix eip8297.Bitpath, desc
 
 func (t *Trie) SetTrieContextFactory(factory commitment.TrieContextFactory) { t.ctxFactory = factory }
 
-func (t *Trie) SetPhaseHook(hook func(phaseTask, *Op) error) { t.phaseHook = hook }
-
-func (t *Trie) SetCoreHooks(apply func(phaseTask, *Op) error, encode func(phaseTask, []byte) error) {
-	t.coreApplyHook = apply
-	t.coreEncodeHook = encode
-}
-
 func (t *Trie) SetCoreActivityHook(hook func(bool)) { t.coreActivityHook = hook }
 
 func (t *Trie) SetDeferCommitmentUpdates(deferUpdates bool) { t.deferUpdates = deferUpdates }
@@ -216,8 +206,6 @@ func (t *Trie) keepDeferred(parts [][]commitment.BranchDelta) {
 func (t *Trie) deferBaseWrites() bool {
 	return t.deferUpdates && t.phaseBase == nil
 }
-
-func (t *Trie) SetFoldHook(hook func([]byte)) { t.foldHook = hook }
 
 func (t *Trie) foldRowResult(row *rowNode) (FoldResult, error) {
 	if t.foldHook != nil {

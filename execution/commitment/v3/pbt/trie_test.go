@@ -191,7 +191,7 @@ func TestTrieResetsPendingRoundAtProcessEntry(t *testing.T) {
 		first = append(first, Op{Key: trieCodeKey(index<<4, index, index+1), Value: testTrieValue(index + 1)})
 	}
 	sort.Slice(first, func(i, j int) bool { return bytes.Compare(first[i].Key, first[j].Key) < 0 })
-	_, err := trie.ProcessParallel(first, 4)
+	_, err := trie.ProcessParallelContext(t.Context(), first, 4)
 	require.NoError(t, err)
 	externalValue := testTrieValue(90)
 	_, err = NewTrie(ctx).Process([]Op{{Key: first[8].Key, Value: externalValue}})
@@ -217,7 +217,7 @@ func TestTrieResetsPendingRoundAtProcessEntry(t *testing.T) {
 	sort.Slice(final, func(i, j int) bool { return bytes.Compare(final[i].Key, final[j].Key) < 0 })
 	var got common.Hash
 	require.NotPanics(t, func() {
-		got, err = trie.ProcessParallel(second, 4)
+		got, err = trie.ProcessParallelContext(t.Context(), second, 4)
 	})
 	require.NoError(t, err)
 	wantContext := newTrieTestContext()

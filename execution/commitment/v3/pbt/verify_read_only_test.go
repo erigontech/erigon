@@ -67,7 +67,7 @@ func testVerifyReadOnlyChurn(t *testing.T, seed int64) {
 		var root [32]byte
 		var err error
 		if batch%9 == 2 || batch%9 == 5 {
-			root, err = trie.ProcessParallelWithThreshold(ops, 8, 2)
+			root, err = trie.processParallelContext(t.Context(), ops, 8, 1)
 		} else {
 			root, err = trie.Process(ops)
 		}

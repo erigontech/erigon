@@ -34,26 +34,6 @@ func pbinTestCode(n int) []byte {
 	return code
 }
 
-// Code chunk leaves hold raw bytecode, which no account read returns and no
-// other trie needs.
-func TestPBinTrieContextCodeReadsCodeDomain(t *testing.T) {
-	code := pbinTestCode(100)
-	addr := pbinCodeSizeAddr(6)
-	ttx := pbinCodeSizeTrieContext(t, true, addr, pbinCodeSizeAccount(crypto.Keccak256Hash(code)), code)
-
-	got, err := ttx.Code(addr)
-	require.NoError(t, err)
-	require.Equal(t, code, got)
-
-	absent, err := ttx.Code(pbinCodeSizeAddr(7))
-	require.NoError(t, err)
-	require.Empty(t, absent)
-}
-
-// The engine cross-checks the chunk count against the code_size it hashes, so a
-// context that cannot serve code fails the commit instead of committing a
-// code-less tree. Chunk values are pinned against the reference tree in the
-// commitment package.
 func TestPBinSharedDomainsCommitsCodeBearingAccount(t *testing.T) {
 	cfg := commitment.DefaultTrieConfig()
 	cfg.Variant = commitment.VariantBinPatriciaTrie
@@ -63,10 +43,6 @@ func TestPBinSharedDomainsCommitsCodeBearingAccount(t *testing.T) {
 	acc := pbinCodeSizeAccount(crypto.Keccak256Hash(code))
 
 	sd, tx := pbinCodeSizeSharedDomains(t, []execctx.SharedDomainOption{execctx.WithTrieConfig(cfg)}, addr, acc, code)
-	require.Implements(t, (*interface {
-		CodeStats() commitment.PBinCodeStats
-	})(nil), sd.GetCommitmentCtx().Trie())
-
 	withCode, err := sd.ComputeCommitment(t.Context(), tx, false, 0, 0, "pbin-code", nil)
 	require.NoError(t, err)
 

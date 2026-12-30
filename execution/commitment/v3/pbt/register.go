@@ -27,7 +27,6 @@ import (
 type CommitmentTrie struct {
 	*Trie
 	workers int
-	stats   commitment.PBinCodeStats
 }
 
 func NewCommitmentTrie(tmpdir string, cfg commitment.TrieConfig) (commitment.Trie, *commitment.Updates) {
@@ -55,7 +54,6 @@ func (t *CommitmentTrie) ProcessPBinFeed(ctx context.Context, feed *commitment.P
 	if err != nil {
 		return nil, err
 	}
-	t.stats = feedCodeStats(feed)
 	return t.ProcessPBinOps(ctx, ops, onProgress)
 }
 
@@ -69,5 +67,3 @@ func (t *CommitmentTrie) ProcessPBinOps(ctx context.Context, ops []Op, onProgres
 	}
 	return hash[:], nil
 }
-
-func (t *CommitmentTrie) CodeStats() commitment.PBinCodeStats { return t.stats }

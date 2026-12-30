@@ -398,7 +398,7 @@ func TestProcessParallelFeedWipeAndRewriteMatchesReference(t *testing.T) {
 		ctx := newTrieTestContext()
 		_, err = NewTrie(ctx).Process(firstOps)
 		require.NoError(t, err)
-		root, err := NewTrie(ctx).ProcessParallel(secondOps, workers)
+		root, err := NewTrie(ctx).ProcessParallelContext(t.Context(), secondOps, workers)
 		require.NoError(t, err)
 		require.Equal(t, wantRoot, root)
 		require.NoError(t, NewTrie(ctx).Verify())

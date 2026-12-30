@@ -407,37 +407,34 @@ func TestCommitmentContextUsesBoundBinDomain(t *testing.T) {
 	require.Equal(t, kv.CommitmentBinDomain, putter.puts[0].domain)
 }
 
-func TestSharedDomainsCodeKeysFollowTouchedUpdates(t *testing.T) {
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentBinDomain, commitment.ModeDirect, t.TempDir(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(sdc.Close)
-	address := make([]byte, 20)
-	sdc.TouchKey(kv.CodeDomain, string(address), []byte{1})
-	require.Equal(t, map[string]struct{}{string(address): {}}, sdc.CodeKeys())
-	sdc.SetUpdates(commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash))
-	require.Empty(t, sdc.CodeKeys())
-}
-
 func TestSharedDomainsCodeKeysClearOnResetPaths(t *testing.T) {
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentBinDomain, commitment.ModeDirect, t.TempDir(), cfg)
-	require.NoError(t, err)
-	t.Cleanup(sdc.Close)
-	address := make([]byte, 20)
-	sdc.TouchKey(kv.CodeDomain, string(address), []byte{1})
-	sdc.Reset()
-	require.Empty(t, sdc.CodeKeys())
-	sdc.TouchKey(kv.CodeDomain, string(address), []byte{1})
-	sdc.ResetPendingUpdates()
-	require.Empty(t, sdc.CodeKeys())
+	key := string(make([]byte, 20))
+	for _, variant := range []commitment.TrieVariant{commitment.VariantHexPatriciaTrie, commitment.VariantCommitmentV3, commitment.VariantBinPatriciaTrie} {
+		t.Run(string(variant), func(t *testing.T) {
+			cfg := commitment.DefaultTrieConfig()
+			cfg.Variant = variant
+			sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(sdc.Close)
+			for _, reset := range []func(){sdc.Reset, sdc.ResetPendingUpdates, func() {
+				sdc.SetUpdates(commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash))
+			}} {
+				sdc.TouchKey(kv.CodeDomain, key, []byte{1})
+				if variant == commitment.VariantBinPatriciaTrie {
+					require.Equal(t, map[string]struct{}{key: {}}, sdc.CodeKeys())
+				} else {
+					require.Empty(t, sdc.CodeKeys())
+				}
+				reset()
+				require.Empty(t, sdc.CodeKeys())
+			}
+		})
+	}
 }
 
 func TestSharedDomainsCodeKeysClearAfterCompute(t *testing.T) {
 	rec := &commitmentTimeRecorder{}
-	sdc, err := NewSharedDomainsCommitmentContext(rec, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{})
+	sdc, err := NewSharedDomainsCommitmentContext(rec, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie})
 	require.NoError(t, err)
 	t.Cleanup(sdc.Close)
 	sdc.SetStateReader(&testStateReader{})

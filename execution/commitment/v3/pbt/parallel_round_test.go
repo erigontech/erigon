@@ -34,6 +34,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
@@ -285,7 +286,7 @@ func holdFirstTaskForSecond(t *testing.T, trie *Trie) {
 func holdFirstTaskForSecondWithin(trie *Trie, wait time.Duration) {
 	var started atomic.Int32
 	both := make(chan struct{})
-	trie.SetPhaseHook(func(_ phaseTask, op *Op) error {
+	trie.phaseHook = func(_ phaseTask, op *Op) error {
 		if op != nil {
 			return nil
 		}
@@ -298,7 +299,7 @@ func holdFirstTaskForSecondWithin(trie *Trie, wait time.Duration) {
 		case <-time.After(wait):
 			return errParallelRoundSerial
 		}
-	})
+	}
 }
 
 type parallelRoundCase struct {
@@ -317,11 +318,7 @@ func parallelRoundCases(corpus *parallelRoundCorpus) []parallelRoundCase {
 	}
 }
 
-func runParallelRoundCases(t *testing.T, check func(t *testing.T, base *parallelRoundBase, trie *Trie, label string)) {
-	runParallelRoundCasesWith(t, phaseScheduleGrain, 1, check)
-}
-
-func runParallelRoundCasesWith(t *testing.T, schedule phaseSchedule, bucketBatch int, check func(t *testing.T, base *parallelRoundBase, trie *Trie, label string)) {
+func TestParallelRoundMatchesSequential(t *testing.T) {
 	corpus := newParallelRoundCorpus(t, parallelRoundTestShape)
 	for _, tc := range parallelRoundCases(corpus) {
 		for _, workers := range []int{2, 4, 8} {
@@ -330,17 +327,14 @@ func runParallelRoundCasesWith(t *testing.T, schedule phaseSchedule, bucketBatch
 				snapshot := tc.base
 				for round := range 3 {
 					label := fmt.Sprintf("round=%d", round)
-					base, trie := requireParallelRoundMatches(t, snapshot, tc.ops(r), workers, tc.concurrent, schedule, bucketBatch, label)
-					check(t, base, trie, label)
+					ops := tc.ops(r)
+					base, trie := requireParallelRoundMatches(t, snapshot, ops, workers, tc.concurrent, 0, label)
+					requireParallelRoundParts(t, base, trie, label)
 					snapshot = base.main.records
 				}
 			})
 		}
 	}
-}
-
-func TestParallelRoundMatchesSequential(t *testing.T) {
-	runParallelRoundCases(t, func(*testing.T, *parallelRoundBase, *Trie, string) {})
 }
 
 func TestParallelRoundWithoutFactoryMatchesSequential(t *testing.T) {
@@ -365,46 +359,41 @@ func TestParallelRoundWithoutFactoryMatchesSequential(t *testing.T) {
 	}
 }
 
-func TestParallelRoundOldScheduleMatchesSequential(t *testing.T) {
-	runParallelRoundCasesWith(t, phaseScheduleOld, 1, func(*testing.T, *parallelRoundBase, *Trie, string) {})
+func requireParallelRoundParts(t *testing.T, base *parallelRoundBase, trie *Trie, label string) {
+	t.Helper()
+	deltas := trie.TakeDeltas()
+	require.NotEmpty(t, deltas, label)
+	byKey := make(map[string]commitment.BranchDelta, len(deltas))
+	for _, delta := range deltas {
+		require.NotContains(t, byKey, string(delta.Key), "%s: key %x appears twice", label, delta.Key)
+		require.NotEqual(t, delta.Prev, delta.Data, "%s: key %x has Data == Prev", label, delta.Key)
+		byKey[string(delta.Key)] = delta
+	}
+	require.Len(t, base.main.writes, len(deltas), label)
+	for _, write := range base.main.writes {
+		delta, ok := byKey[string(write.key)]
+		require.True(t, ok, "%s: base write %x is not in the parts", label, write.key)
+		require.Equal(t, delta.Data, write.data, label)
+		require.Equal(t, delta.Prev, write.prev, label)
+	}
 }
 
-func TestParallelRoundPartsHoldEachKeyOnce(t *testing.T) {
-	runParallelRoundCases(t, func(t *testing.T, base *parallelRoundBase, trie *Trie, label string) {
-		deltas := trie.TakeDeltas()
-		require.NotEmpty(t, deltas, label)
-		byKey := make(map[string]commitment.BranchDelta, len(deltas))
-		for _, delta := range deltas {
-			require.NotContains(t, byKey, string(delta.Key), "%s: key %x appears twice", label, delta.Key)
-			require.NotEqual(t, delta.Prev, delta.Data, "%s: key %x has Data == Prev", label, delta.Key)
-			byKey[string(delta.Key)] = delta
-		}
-		require.Len(t, base.main.writes, len(deltas), label)
-		for _, write := range base.main.writes {
-			delta, ok := byKey[string(write.key)]
-			require.True(t, ok, "%s: base write %x is not in the parts", label, write.key)
-			require.Equal(t, delta.Data, write.data, label)
-			require.Equal(t, delta.Prev, write.prev, label)
-		}
-	})
-}
-
-func requireParallelRoundMatches(t *testing.T, snapshot map[string][]byte, ops []Op, workers int, concurrent bool, schedule phaseSchedule, bucketBatch int, label string) (*parallelRoundBase, *Trie) {
+func requireParallelRoundMatches(t *testing.T, snapshot map[string][]byte, ops []Op, workers int, concurrent bool, grain int, label string) (*parallelRoundBase, *Trie) {
 	t.Helper()
 	sequential := &trieTestContext{records: maps.Clone(snapshot)}
 	wantRoot, err := NewTrie(sequential).Process(ops)
 	require.NoError(t, err, label)
 	base := newParallelRoundBase(snapshot)
 	trie := base.trie()
-	trie.phaseSchedule = schedule
-	trie.bucketBatch = bucketBatch
-	if bucketBatch > 1 {
-		requireParallelRoundPlanBatches(t, ops, bucketBatch, label)
-	}
 	if concurrent {
 		holdFirstTaskForSecond(t, trie)
 	}
-	gotRoot, err := trie.ProcessParallelContext(t.Context(), ops, workers)
+	var gotRoot common.Hash
+	if grain == 0 {
+		gotRoot, err = trie.ProcessParallelContext(t.Context(), ops, workers)
+	} else {
+		gotRoot, err = trie.processParallelContext(t.Context(), ops, workers, grain)
+	}
 	require.NotErrorIs(t, err, errParallelRoundSerial, label)
 	require.NoError(t, err, label)
 	require.Equal(t, wantRoot, gotRoot, label)
@@ -446,7 +435,7 @@ func parallelRoundCells(record *Record) int {
 	return cells
 }
 
-func runParallelRoundCollapse(t *testing.T, initial, ops []Op, before, after func(*testing.T, map[string][]byte)) {
+func runParallelRoundCollapse(t *testing.T, initial, ops []Op, grain int, before, after func(*testing.T, map[string][]byte)) {
 	t.Helper()
 	seed := newTrieTestContext()
 	requireProcess(t, seed, sortParallelRoundOps(initial))
@@ -454,7 +443,7 @@ func runParallelRoundCollapse(t *testing.T, initial, ops []Op, before, after fun
 	ops = sortParallelRoundOps(ops)
 	for _, workers := range []int{2, 4, 8} {
 		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
-			base, _ := requireParallelRoundMatches(t, seed.records, ops, workers, true, phaseScheduleOld, 1, "collapse")
+			base, _ := requireParallelRoundMatches(t, seed.records, ops, workers, true, grain, "collapse")
 			after(t, base.main.records)
 		})
 	}
@@ -472,7 +461,7 @@ func TestParallelRoundDropsCollapseUpperRowOntoChangedChain(t *testing.T) {
 	initial, ops := parallelRoundChainCollapseCorpus()
 	zoneRow := parallelRoundRowKey(t, eip8297.PathFromBits([]byte{eip8297.AccountZone}, 8))
 	changed := chainPrefix(eip8297.AccountZone, 2)
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 7, func(t *testing.T, records map[string][]byte) {
 		record := parallelRoundRecord(t, records, zoneRow)
 		require.Equal(t, RowRoot, record.Form)
 		require.Equal(t, 2, parallelRoundCells(&record))
@@ -495,7 +484,7 @@ func TestParallelRoundEmptiedBucketCollapsesStorageChain(t *testing.T) {
 	chainRow := parallelRoundRowKey(t, chainPrefix(eip8297.StorageZone, 3))
 	bucketX := parallelRoundRowKey(t, eip8297.PathFromBits(stemX, 264))
 	bucketY := parallelRoundRowKey(t, eip8297.PathFromBits(stemY, 264))
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 2, func(t *testing.T, records map[string][]byte) {
 		record := parallelRoundRecord(t, records, chainRow)
 		require.Equal(t, 2, parallelRoundCells(&record))
 		require.Contains(t, records, string(bucketX))
@@ -525,7 +514,7 @@ func parallelRoundSplitBucketCorpus() (stem []byte, initial, ops []Op) {
 
 func TestParallelRoundSplitBucketKeepsOneSubtask(t *testing.T) {
 	stem, initial, ops := parallelRoundSplitBucketCorpus()
-	plan, err := buildPhasePlan(sortParallelRoundOps(slices.Clone(ops)))
+	plan, err := buildPhasePlanGrain(sortParallelRoundOps(slices.Clone(ops)), 7)
 	require.NoError(t, err)
 	subtasks := 0
 	for _, task := range plan.tasks {
@@ -535,7 +524,7 @@ func TestParallelRoundSplitBucketKeepsOneSubtask(t *testing.T) {
 	}
 	require.Equal(t, 3, subtasks)
 	bucket := parallelRoundRowKey(t, eip8297.PathFromBits(stem, 264))
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 7, func(t *testing.T, records map[string][]byte) {
 		record := parallelRoundRecord(t, records, bucket)
 		require.Equal(t, RowRoot, record.Form)
 		require.Equal(t, 3, parallelRoundCells(&record))
@@ -583,12 +572,11 @@ func TestParallelRoundJoinRefusesTaskOwnedRecords(t *testing.T) {
 				requireProcess(t, seed, sortParallelRoundOps(tc.initial))
 				require.Contains(t, seed.records, string(tc.key))
 				ops := sortParallelRoundOps(slices.Clone(tc.ops))
-				plan, err := buildPhasePlan(ops)
+				plan, err := buildPhasePlanGrain(ops, 7)
 				require.NoError(t, err)
 				owner := slices.IndexFunc(plan.tasks, tc.owner)
 				require.NotEqual(t, -1, owner)
 				trie := newParallelRoundBase(seed.records).trie()
-				trie.phaseSchedule = phaseScheduleOld
 				joined := false
 				trie.joinHook = func(task phaseTask, ctx commitment.PatriciaContext) error {
 					if !tc.join(task) {
@@ -601,7 +589,7 @@ func TestParallelRoundJoinRefusesTaskOwnedRecords(t *testing.T) {
 					_, _, err := ctx.Branch(tc.key)
 					return err
 				}
-				_, err = trie.ProcessParallelContext(t.Context(), ops, 2)
+				_, err = trie.processParallelContext(t.Context(), ops, 2, 7)
 				require.True(t, joined)
 				require.ErrorContains(t, err, fmt.Sprintf("record %x is owned by task %d", tc.key, owner))
 			})
@@ -630,7 +618,7 @@ func TestParallelRoundRemovesAbsentSlotsFromExistingBucket(t *testing.T) {
 	}
 	bucketX := parallelRoundRowKey(t, eip8297.PathFromBits(stemX, 264))
 	var before []byte
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 7, func(t *testing.T, records map[string][]byte) {
 		before = records[string(bucketX)]
 		require.NotEmpty(t, before)
 	}, func(t *testing.T, records map[string][]byte) {
@@ -646,7 +634,7 @@ func TestParallelRoundBucketEmptiedByDeletesAloneInChain(t *testing.T) {
 	ops := []Op{{Key: x1}, {Key: x2}, {Key: y1, Value: testTrieValue(9)}}
 	chainRow := parallelRoundRowKey(t, chainPrefix(eip8297.StorageZone, 3))
 	bucketX := parallelRoundRowKey(t, eip8297.PathFromBits(stemX, 264))
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 7, func(t *testing.T, records map[string][]byte) {
 		require.Contains(t, records, string(bucketX))
 		require.NotContains(t, records, string(chainRow))
 	}, func(t *testing.T, records map[string][]byte) {
@@ -672,14 +660,14 @@ func TestParallelRoundSplitBucketSubtaskRemovesOnlyAbsentSlots(t *testing.T) {
 	}
 	initial = append(initial, Op{Key: storageKeyWithSuffix(stem, 0x30, 1), Value: testTrieValue(7)})
 	ops = append(ops, Op{Key: storageKeyWithSuffix(stem, 0x31, 1)}, Op{Key: storageKeyWithSuffix(stem, 0x32, 1)})
-	plan, err := buildPhasePlan(sortParallelRoundOps(slices.Clone(ops)))
+	plan, err := buildPhasePlanGrain(sortParallelRoundOps(slices.Clone(ops)), 7)
 	require.NoError(t, err)
 	absentOnly := eip8297.PathFromBits(append(slices.Clone(stem), 0x30), 268)
 	require.True(t, slices.ContainsFunc(plan.tasks, func(task phaseTask) bool {
 		return task.kind == phaseBucketSubtask && task.prefix == absentOnly
 	}))
 	bucket := parallelRoundRowKey(t, eip8297.PathFromBits(stem, 264))
-	runParallelRoundCollapse(t, initial, ops, func(t *testing.T, records map[string][]byte) {
+	runParallelRoundCollapse(t, initial, ops, 7, func(t *testing.T, records map[string][]byte) {
 		record := parallelRoundRecord(t, records, bucket)
 		require.Equal(t, 3, parallelRoundCells(&record))
 	}, func(t *testing.T, records map[string][]byte) {
@@ -872,45 +860,15 @@ func TestParallelRoundNewRowOverStoredRecordFails(t *testing.T) {
 	}
 }
 
-func requireParallelRoundPlanBatches(t *testing.T, ops []Op, bucketBatch int, label string) {
-	t.Helper()
-	single, err := buildPhasePlan(ops)
-	require.NoError(t, err, label)
-	wholeBuckets := 0
-	for i := range single.tasks {
-		if single.tasks[i].kind == phaseBucket && len(single.tasks[i].dependencies) == 0 {
-			wholeBuckets++
-		}
-	}
-	plan, err := buildPhasePlanBatched(ops, fanOutMin, bucketBatch)
-	require.NoError(t, err, label)
-	batched := slices.ContainsFunc(plan.tasks, func(task phaseTask) bool { return len(task.batch) >= 2 })
-	require.Equal(t, wholeBuckets >= 2, batched, "%s: whole buckets=%d", label, wholeBuckets)
-}
-
-func TestParallelRoundBatchedBucketsMatchSequential(t *testing.T) {
-	runParallelRoundCasesWith(t, phaseScheduleOld, 2, func(*testing.T, *parallelRoundBase, *Trie, string) {})
-}
-
 func parallelRoundBatchCorpus() []Op {
-	var ops []Op
-	for i, first := range []byte{0x32, 0x51, 0x31, 0x50, 0x30} {
-		stem := parallelRoundStorageStem(first)
-		for slot := range byte(i + 1) {
-			ops = append(ops, Op{Key: storageKeyWithSuffix(stem, 0x10+slot, slot+1), Value: testTrieValue(first + slot)})
-		}
-	}
-	split := parallelRoundStorageStem(0x70)
-	for slot := range byte(fanOutMin) {
-		ops = append(ops, Op{Key: storageKeyWithSuffix(split, slot<<4, slot+1), Value: testTrieValue(slot + 1)})
-	}
-	ops = append(ops, Op{Key: parallelRoundKey(eip8297.AccountZone, 0x10, 1, 0), Value: testTrieValue(9)})
-	return sortParallelRoundOps(ops)
+	return grainSortedOps(grainStorageOps(0x30, 5, false), grainStorageOps(0x31, 3, false),
+		grainStorageOps(0x32, 1, false), grainStorageOps(0x50, 4, false),
+		grainStorageOps(0x51, 2, false), grainStorageOps(0x70, 16, false))
 }
 
 func TestBuildPhasePlanBatchesWholeBuckets(t *testing.T) {
 	ops := parallelRoundBatchCorpus()
-	plan, err := buildPhasePlanBatched(ops, fanOutMin, 2)
+	plan, err := buildPhasePlanGrain(ops, 10)
 	require.NoError(t, err)
 	owner := make(map[string]int)
 	results := 0
@@ -927,20 +885,18 @@ func TestBuildPhasePlanBatchesWholeBuckets(t *testing.T) {
 		}
 		require.Equal(t, phaseBucket, task.kind)
 		require.Empty(t, task.dependencies)
-		require.LessOrEqual(t, len(task.batch), 2)
+		require.LessOrEqual(t, grainUnitOps(task, plan.tasks), 10)
 		for _, part := range task.batch {
 			require.Equal(t, phaseBucket, part.kind)
 			require.Empty(t, part.dependencies)
 			require.NotEmpty(t, part.ops)
+			require.Equal(t, task.batch[0].key[1]>>4, part.key[1]>>4)
 			require.NotContains(t, owner, part.key)
 			owner[part.key] = index
 		}
 	}
 	require.Equal(t, results, plan.results)
 	require.Len(t, owner, 5)
-	require.True(t, slices.ContainsFunc(plan.tasks, func(task phaseTask) bool {
-		return len(task.batch) == 2 && task.batch[0].key[1]>>4 != task.batch[1].key[1]>>4
-	}), "no batch spans two storage chains")
 	for index := range plan.tasks {
 		task := &plan.tasks[index]
 		if task.kind != phaseChain || task.zone != eip8297.StorageZone {
@@ -963,18 +919,17 @@ func TestParallelRoundBatchedDependentsClaimedEarly(t *testing.T) {
 	require.NoError(t, err)
 	base := newParallelRoundBase(map[string][]byte{})
 	trie := base.trie()
-	trie.bucketBatch = 2
 	var batches atomic.Int32
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if op == nil && len(task.batch) != 0 {
 			batches.Add(1)
 			time.Sleep(100 * time.Millisecond)
 		}
 		return nil
-	})
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	gotRoot, err := trie.ProcessParallelContext(ctx, ops, 2)
+	gotRoot, err := trie.processParallelContext(ctx, ops, 2, 10)
 	require.NoError(t, err)
 	require.Positive(t, batches.Load())
 	require.Equal(t, wantRoot, gotRoot)
@@ -1004,7 +959,7 @@ func TestParallelRoundGrainSplitsLargeBucket(t *testing.T) {
 		plan, err := buildPhasePlanGrain(ops, phaseGrainFor(len(ops), workers))
 		require.NoError(t, err)
 		require.True(t, slices.ContainsFunc(plan.tasks, func(task phaseTask) bool { return task.kind == phaseBucketSubtask }), "workers=%d", workers)
-		requireParallelRoundMatches(t, seed.records, ops, workers, true, phaseScheduleGrain, 1, fmt.Sprintf("workers=%d", workers))
+		requireParallelRoundMatches(t, seed.records, ops, workers, true, 0, fmt.Sprintf("workers=%d", workers))
 	}
 }
 
@@ -1018,12 +973,12 @@ func TestReviewGateDelayedFactory(t *testing.T) {
 	hook := trie.phaseHook
 	started := make(chan struct{})
 	var calls atomic.Int32
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if op == nil && calls.Add(1) == 1 {
 			close(started)
 		}
 		return hook(task, op)
-	})
+	}
 	var factories atomic.Int32
 	trie.SetTrieContextFactory(func(ctx context.Context) (commitment.PatriciaContext, func()) {
 		if factories.Add(1) == 2 {
@@ -1060,12 +1015,12 @@ func TestParallelRoundServedViewsRejectsIdleReader(t *testing.T) {
 		}
 		return view, cleanup
 	})
-	trie.SetPhaseHook(func(task phaseTask, op *Op) error {
+	trie.phaseHook = func(task phaseTask, op *Op) error {
 		if op == nil && task.kind == phaseJoin {
 			close(joined)
 		}
 		return hook(task, op)
-	})
+	}
 	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.ErrorIs(t, err, errParallelRoundSerial)
 }
@@ -1119,12 +1074,12 @@ func TestReviewCachedStorageChainCollapse(t *testing.T) {
 
 func TestReviewPhaseHookPreservesCallerOps(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		zone      byte
-		threshold int
+		name  string
+		zone  byte
+		grain int
 	}{
-		{"chain", eip8297.AccountZone, 0},
-		{"bucket", eip8297.StorageZone, 0},
+		{"chain", eip8297.AccountZone, 2},
+		{"bucket", eip8297.StorageZone, 2},
 		{"subtask", eip8297.StorageZone, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1135,13 +1090,13 @@ func TestReviewPhaseHookPreservesCallerOps(t *testing.T) {
 			second[33] = 0x21
 			ops := []Op{{Key: first, Value: testTrieValue(1)}, {Key: second, Value: testTrieValue(2)}}
 			trie := newParallelRoundBase(map[string][]byte{}).trie()
-			trie.SetPhaseHook(func(_ phaseTask, op *Op) error {
+			trie.phaseHook = func(_ phaseTask, op *Op) error {
 				if op != nil {
 					op.Value = testTrieValue(9)
 				}
 				return nil
-			})
-			_, err := trie.ProcessParallelWithThreshold(ops, 2, tc.threshold)
+			}
+			_, err := trie.processParallelContext(t.Context(), ops, 2, tc.grain)
 			require.NoError(t, err)
 			require.Equal(t, testTrieValue(1), ops[0].Value)
 		})
@@ -1155,13 +1110,13 @@ func TestPBinReviewPhaseHookPreservesCallerKeyBytes(t *testing.T) {
 	original := bytes.Clone(first)
 	base := newParallelRoundBase(map[string][]byte{})
 	trie := base.trie()
-	trie.SetPhaseHook(func(_ phaseTask, op *Op) error {
+	trie.phaseHook = func(_ phaseTask, op *Op) error {
 		if op != nil {
 			op.Key[len(op.Key)-1] = 2
 		}
 		return nil
-	})
-	_, err := trie.ProcessParallel(ops, 2)
+	}
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	require.Equal(t, original, ops[0].Key)
 }
@@ -1181,10 +1136,19 @@ func TestPBinReviewEmptyDeclarationAcrossRounds(t *testing.T) {
 }
 
 func TestPBinReviewPhaseHookPreservesCallerMerge(t *testing.T) {
-	ops := []Op{{Key: parallelRoundKey(eip8297.AccountZone, 0x10, 1, 0), merge: &feedMerge{kind: mergeBasicData, nonce: 7}}}
+	ops, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{{Address: make([]byte, 20), Exists: true, Nonce: 7}}})
+	require.NoError(t, err)
 	trie := NewTrie(newTrieTestContext())
-	trie.SetPhaseHook(func(_ phaseTask, op *Op) error { op.merge.nonce = 99; return nil })
-	task := phaseTask{ops: ops}
-	require.NoError(t, trie.phaseHookOps(&task))
+	var mutated bool
+	trie.phaseHook = func(_ phaseTask, op *Op) error {
+		if op != nil && op.merge != nil && op.merge.kind == mergeBasicData {
+			op.merge.nonce = 99
+			mutated = true
+		}
+		return nil
+	}
+	_, err = trie.ProcessParallelContext(t.Context(), ops, 2)
+	require.NoError(t, err)
+	require.True(t, mutated)
 	require.Equal(t, uint64(7), ops[0].merge.nonce)
 }

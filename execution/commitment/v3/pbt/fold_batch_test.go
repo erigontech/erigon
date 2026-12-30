@@ -49,7 +49,7 @@ func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 	folded := make(map[string]int)
 	hashCalls := countHashes(t)
 	trie := NewTrie(ctx)
-	trie.SetFoldHook(func(key []byte) { folded[string(bytes.Clone(key))]++ })
+	trie.foldHook = func(key []byte) { folded[string(key)]++ }
 	_, err = trie.Process([]Op{{Key: keyA, Value: testTrieValue(4)}, {Key: keyB, Value: testTrieValue(5)}})
 	require.NoError(t, err)
 	require.NotEmpty(t, folded)
@@ -63,7 +63,7 @@ func TestTrieHashHookSeesParallelRows(t *testing.T) {
 	ctx := newTrieTestContext()
 	hashCalls := countHashes(t)
 	trie := parallelTestTrie(ctx)
-	_, err := trie.ProcessParallel([]Op{
+	_, err := trie.ProcessParallelContext(t.Context(), []Op{
 		{Key: trieCodeKey(0, 0, 1), Value: testTrieValue(1)},
 		{Key: trieCodeKey(0x80, 0, 2), Value: testTrieValue(2)},
 	}, 2)
@@ -137,11 +137,11 @@ func TestTrieParallelSteadyStateAllocations(t *testing.T) {
 	}
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
-	_, err := trie.ProcessParallel(ops, 2)
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
 	require.NoError(t, err)
 	allocs := testing.AllocsPerRun(10, func() {
 		trie.ResetContext(ctx)
-		_, err = trie.ProcessParallel(ops, 2)
+		_, err = trie.ProcessParallelContext(t.Context(), ops, 2)
 		if err != nil {
 			t.Fatalf("process: %v", err)
 		}
@@ -157,7 +157,7 @@ func TestTrieHashHookCountsBucketAndJoinRows(t *testing.T) {
 	ops := whaleOps()
 	hashCalls := countHashes(t)
 	trie := NewTrie(newTrieTestContext())
-	_, err := trie.ProcessParallelWithThreshold(ops, 2, 8)
+	_, err := trie.processParallelContext(t.Context(), ops, 2, 7)
 	require.NoError(t, err)
 	require.Equal(t, int64(33), hashCalls.Load())
 }

@@ -1178,9 +1178,8 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 	if canonicalDomain == kv.CommitmentDomain && cc.ShadowDomainStopped(kv.CommitmentBinDomain) && cc.logger != nil {
 		cc.logger.Error("["+cc.logPrefix+"] binary commitment domain is stopped; blocks from binaryTrieTime on will fail", "block", t.blockNum, "remedy", binaryShadowStoppedRemedy)
 	}
-	hexCtx.SetDeferCommitmentUpdates(false)
-
 	shadowDefers := shadowArm.ctx.DeferCommitmentUpdates()
+	hexCtx.SetDeferCommitmentUpdates(false)
 	shadowArm.ctx.SetDeferCommitmentUpdates(false)
 	defer shadowArm.ctx.SetDeferCommitmentUpdates(shadowDefers)
 	if trie, ok := shadowArm.ctx.Trie().(deferredDeltaTrie); ok && !cc.bufferShadowParts {

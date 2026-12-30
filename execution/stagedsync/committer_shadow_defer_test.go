@@ -192,9 +192,9 @@ func runShadowWithSelectedContext(t *testing.T, buffered bool, selected kv.Domai
 		rootRecord, _, err := doms.GetLatest(shadow, tx, pbt.GlobalRootKey())
 		require.NoError(t, err)
 		require.NotEmpty(t, rootRecord)
-		require.True(t, shadowDefers)
-		require.True(t, doms.GetCommitmentCtxForDomain(shadow).DeferCommitmentUpdates(), "the shadow context's deferral was not restored")
 	}
+	require.True(t, shadowDefers)
+	require.True(t, doms.GetCommitmentCtxForDomain(shadow).DeferCommitmentUpdates(), "the shadow context's deferral was not restored")
 	require.False(t, doms.GetCommitmentCtxForDomain(shadow).HasPendingUpdate(), "the shadow fold left a pending update")
 	require.NoError(t, doms.Flush(t.Context(), tx))
 	records = make(map[string][]byte)

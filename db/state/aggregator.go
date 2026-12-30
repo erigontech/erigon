@@ -17,7 +17,6 @@
 package state
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -2051,6 +2050,9 @@ func (at *AggregatorRoTx) StopCommitmentDomain(domain kv.Domain) {
 
 func (at *AggregatorRoTx) CommitmentStopper() func(kv.Domain) {
 	a := at.a
+	if a.trieVariant != TrieVariantHexBin {
+		return nil
+	}
 	return func(domain kv.Domain) {
 		a.StopCommitmentDomain(domain)
 		if err := a.WriteCommitmentStopFile(domain); err != nil {
@@ -3342,9 +3344,6 @@ func (at *AggregatorRoTx) GetLatest(domain kv.Domain, k []byte, tx kv.Tx, opts k
 		if metrics != nil && dbg.KVReadLevelledMetrics {
 			metrics.UpdateDbReads(domain, start)
 		}
-		if opts.Owned() {
-			v = bytes.Clone(v)
-		}
 		at.cacheLatestBranch(cacheBranch, k, v, step, tx)
 		return v, step, true, nil
 	}
@@ -3357,11 +3356,7 @@ func (at *AggregatorRoTx) GetLatest(domain kv.Domain, k []byte, tx kv.Tx, opts k
 	if metrics != nil && dbg.KVReadLevelledMetrics {
 		metrics.UpdateFileReadsUnique(domain, k, start)
 	}
-	stored := v
 	v, err = at.replaceShortenedKeysInBranch(k, branch.BranchData(v), fileStartTxNum, fileEndTxNum)
-	if opts.Owned() && len(v) != 0 && len(stored) != 0 && &v[0] == &stored[0] {
-		v = bytes.Clone(v)
-	}
 	step = kv.Step(fileEndTxNum / at.StepSize())
 	if err == nil {
 		at.cacheLatestBranch(cacheBranch, k, v, step, tx)

@@ -60,12 +60,6 @@ type phasePlan struct {
 	results int
 }
 
-const fanOutMin = 8
-
-func buildPhasePlan(ops []Op) (phasePlan, error) {
-	return buildPhasePlanWithThreshold(ops, fanOutMin)
-}
-
 type phaseGroup struct {
 	zone   byte
 	nibble byte
@@ -73,25 +67,19 @@ type phaseGroup struct {
 }
 
 func phaseOpGroup(op *Op) (phaseGroup, error) {
+	key := opKey(*op)
 	if len(op.Drop) != 0 {
-		if len(op.Drop) != 33 || (op.Drop[0] != eip8297.AccountZone && op.Drop[0] != eip8297.StorageZone) {
+		if len(key) != 33 || (key[0] != eip8297.AccountZone && key[0] != eip8297.StorageZone) {
 			return phaseGroup{}, errInsertKey
 		}
-		group := phaseGroup{zone: op.Drop[0], nibble: op.Drop[1] >> 4}
-		if group.zone == eip8297.StorageZone {
-			group.stem = op.Drop[:33]
-		}
-		return group, nil
-	}
-	if len(op.Key) == 0 {
+	} else if len(key) == 0 {
 		return phaseGroup{}, errInsertKey
-	}
-	if keyLen, ok := eip8297.ZoneKeyLength(op.Key[0]); !ok || len(op.Key) != keyLen {
+	} else if keyLen, ok := eip8297.ZoneKeyLength(key[0]); !ok || len(key) != keyLen {
 		return phaseGroup{}, fmt.Errorf("invalid tree key")
 	}
-	group := phaseGroup{zone: op.Key[0], nibble: op.Key[1] >> 4}
+	group := phaseGroup{zone: key[0], nibble: key[1] >> 4}
 	if group.zone == eip8297.StorageZone {
-		group.stem = op.Key[:33]
+		group.stem = key[:33]
 	}
 	return group, nil
 }
@@ -99,17 +87,6 @@ func phaseOpGroup(op *Op) (phaseGroup, error) {
 func (g *phaseGroup) same(other *phaseGroup) bool {
 	return g.zone == other.zone && g.nibble == other.nibble && bytes.Equal(g.stem, other.stem)
 }
-
-func buildPhasePlanWithThreshold(ops []Op, threshold int) (phasePlan, error) {
-	return buildPhasePlanBatched(ops, threshold, 1)
-}
-
-type phaseSchedule uint8
-
-const (
-	phaseScheduleGrain phaseSchedule = iota
-	phaseScheduleOld
-)
 
 const (
 	phaseGrainMin       = 128
@@ -170,31 +147,27 @@ func (s *phaseScan) bucketTask(b int) (phaseTask, error) {
 	return phaseTask{kind: phaseBucket, key: string(key), prefix: path, ops: s.bucketOps[b]}, nil
 }
 
-func (s *phaseScan) appendSplitBucket(bucket phaseTask) int {
-	dependencies := make([]int, 0, 16)
+func (s *phaseScan) splitBucket(bucket *phaseTask) {
 	ops := bucket.ops
+	bucket.ops = nil
+	bucket.dependencies = make([]int, 0, 16)
 	start := 0
 	for i := 1; i <= len(ops); i++ {
 		if i < len(ops) && ops[i].Key[33]>>4 == ops[start].Key[33]>>4 {
 			continue
 		}
-		dependencies = append(dependencies, len(s.tasks))
+		bucket.dependencies = append(bucket.dependencies, len(s.tasks))
 		s.tasks = append(s.tasks, phaseTask{kind: phaseBucketSubtask, key: bucket.key, prefix: eip8297.PathFromBits(ops[start].Key, bucket.prefix.BitLen+4), ops: ops[start:i:i]})
 		start = i
 	}
-	s.tasks = append(s.tasks, phaseTask{kind: phaseBucket, key: bucket.key, prefix: bucket.prefix, dependencies: dependencies})
-	return len(s.tasks) - 1
 }
 
-func (s *phaseScan) finish(bucketIndex []int) phasePlan {
-	for first := 0; first < len(s.buckets); {
-		nibble := s.buckets[first].nibble
-		task := phaseTask{kind: phaseChain, zone: eip8297.StorageZone, nibble: nibble, prefix: chainPrefix(eip8297.StorageZone, nibble)}
-		for ; first < len(s.buckets) && s.buckets[first].nibble == nibble; first++ {
-			task.dependencies = append(task.dependencies, bucketIndex[first])
+func (s *phaseScan) finish(deps *[16][]int) phasePlan {
+	for nibble, indexes := range deps {
+		if len(indexes) == 0 {
+			continue
 		}
-		slices.Sort(task.dependencies)
-		task.dependencies = slices.Compact(task.dependencies)
+		task := phaseTask{kind: phaseChain, zone: eip8297.StorageZone, nibble: byte(nibble), prefix: chainPrefix(eip8297.StorageZone, byte(nibble)), dependencies: indexes}
 		s.chainIndexes = append(s.chainIndexes, len(s.tasks))
 		s.tasks = append(s.tasks, task)
 	}
@@ -208,42 +181,6 @@ func (s *phaseScan) finish(bucketIndex []int) phasePlan {
 	return phasePlan{tasks: s.tasks, results: results}
 }
 
-func buildPhasePlanBatched(ops []Op, threshold, bucketBatch int) (phasePlan, error) {
-	scan, err := scanPhaseOps(ops)
-	if err != nil {
-		return phasePlan{}, err
-	}
-	order := make([]int, len(scan.buckets))
-	for i := range order {
-		order[i] = i
-	}
-	slices.SortStableFunc(order, func(a, b int) int { return len(scan.bucketOps[b]) - len(scan.bucketOps[a]) })
-	bucketIndex := make([]int, len(scan.buckets))
-	open := -1
-	for _, b := range order {
-		single, err := scan.bucketTask(b)
-		if err != nil {
-			return phasePlan{}, err
-		}
-		if threshold > 0 && len(single.ops) >= threshold && !hasDrop(single.ops) {
-			bucketIndex[b] = scan.appendSplitBucket(single)
-			continue
-		}
-		if bucketBatch > 1 {
-			if open < 0 || len(scan.tasks[open].batch) == bucketBatch {
-				open = len(scan.tasks)
-				scan.tasks = append(scan.tasks, phaseTask{kind: phaseBucket})
-			}
-			scan.tasks[open].batch = append(scan.tasks[open].batch, single)
-			bucketIndex[b] = open
-			continue
-		}
-		bucketIndex[b] = len(scan.tasks)
-		scan.tasks = append(scan.tasks, single)
-	}
-	return scan.finish(bucketIndex), nil
-}
-
 func buildPhasePlanGrain(ops []Op, grain int) (phasePlan, error) {
 	scan, err := scanPhaseOps(ops)
 	if err != nil {
@@ -253,7 +190,7 @@ func buildPhasePlanGrain(ops []Op, grain int) (phasePlan, error) {
 	units := make([]unit, 0, len(scan.buckets))
 	for b := 0; b < len(scan.buckets); {
 		u := unit{first: b, last: b + 1, ops: len(scan.bucketOps[b])}
-		for u.ops <= grain && u.last < len(scan.buckets) && scan.buckets[u.last].nibble == scan.buckets[b].nibble && u.ops+len(scan.bucketOps[u.last]) <= grain {
+		for u.last < len(scan.buckets) && scan.buckets[u.last].nibble == scan.buckets[b].nibble && u.ops+len(scan.bucketOps[u.last]) <= grain {
 			u.ops += len(scan.bucketOps[u.last])
 			u.last++
 		}
@@ -261,33 +198,32 @@ func buildPhasePlanGrain(ops []Op, grain int) (phasePlan, error) {
 		b = u.last
 	}
 	slices.SortStableFunc(units, func(a, b unit) int { return b.ops - a.ops })
-	bucketIndex := make([]int, len(scan.buckets))
+	var deps [16][]int
 	for _, u := range units {
+		task := phaseTask{kind: phaseBucket}
 		if u.last-u.first == 1 {
-			single, err := scan.bucketTask(u.first)
+			task, err = scan.bucketTask(u.first)
 			if err != nil {
 				return phasePlan{}, err
 			}
-			if len(single.ops) > grain && !hasDrop(single.ops) {
-				bucketIndex[u.first] = scan.appendSplitBucket(single)
-				continue
+			if len(task.ops) > grain && !hasDrop(task.ops) {
+				scan.splitBucket(&task)
 			}
-			bucketIndex[u.first] = len(scan.tasks)
-			scan.tasks = append(scan.tasks, single)
-			continue
-		}
-		batch := phaseTask{kind: phaseBucket, batch: make([]phaseTask, 0, u.last-u.first)}
-		for b := u.first; b < u.last; b++ {
-			single, err := scan.bucketTask(b)
-			if err != nil {
-				return phasePlan{}, err
+		} else {
+			task.batch = make([]phaseTask, 0, u.last-u.first)
+			for b := u.first; b < u.last; b++ {
+				single, err := scan.bucketTask(b)
+				if err != nil {
+					return phasePlan{}, err
+				}
+				task.batch = append(task.batch, single)
 			}
-			batch.batch = append(batch.batch, single)
-			bucketIndex[b] = len(scan.tasks)
 		}
-		scan.tasks = append(scan.tasks, batch)
+		nibble := scan.buckets[u.first].nibble
+		deps[nibble] = append(deps[nibble], len(scan.tasks))
+		scan.tasks = append(scan.tasks, task)
 	}
-	return scan.finish(bucketIndex), nil
+	return scan.finish(&deps), nil
 }
 
 func chainPrefix(zone, nibble byte) eip8297.Bitpath {
@@ -303,13 +239,7 @@ func hasDrop(ops []Op) bool {
 	return false
 }
 
-func runPhasePlan(ctx context.Context, workers int, plan phasePlan, run func(phaseTask) error) error {
-	return runPhasePlanWithFactory(ctx, workers, plan, nil, func(_ context.Context, _ commitment.PatriciaContext, task phaseTask) error {
-		return run(task)
-	})
-}
-
-func runPhasePlanWithFactory(ctx context.Context, workers int, plan phasePlan, factory commitment.TrieContextFactory, run func(context.Context, commitment.PatriciaContext, phaseTask) error) error {
+func runPhasePlan(ctx context.Context, workers int, plan phasePlan, factory commitment.TrieContextFactory, run func(context.Context, commitment.PatriciaContext, phaseTask) error) error {
 	if len(plan.tasks) == 0 {
 		return nil
 	}
@@ -361,28 +291,11 @@ func runPhasePlanWithFactory(ctx context.Context, workers int, plan phasePlan, f
 	return g.Wait()
 }
 
-func (t *Trie) ProcessParallel(ops []Op, workers int) (common.Hash, error) {
-	return t.processParallelContext(context.Background(), ops, workers, t.defaultPhasePlan)
-}
-
-func (t *Trie) ProcessParallelWithThreshold(ops []Op, workers, threshold int) (common.Hash, error) {
-	return t.processParallelContext(context.Background(), ops, workers, func(ops []Op, _ int) (phasePlan, error) {
-		return buildPhasePlanBatched(ops, threshold, t.bucketBatch)
-	})
-}
-
 func (t *Trie) ProcessParallelContext(ctx context.Context, ops []Op, workers int) (common.Hash, error) {
-	return t.processParallelContext(ctx, ops, workers, t.defaultPhasePlan)
+	return t.processParallelContext(ctx, ops, workers, phaseGrainFor(len(ops), workers))
 }
 
-func (t *Trie) defaultPhasePlan(ops []Op, workers int) (phasePlan, error) {
-	if t.phaseSchedule == phaseScheduleOld || t.bucketBatch > 1 {
-		return buildPhasePlanBatched(ops, fanOutMin, t.bucketBatch)
-	}
-	return buildPhasePlanGrain(ops, phaseGrainFor(len(ops), workers))
-}
-
-func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers int, buildPlan func([]Op, int) (phasePlan, error)) (common.Hash, error) {
+func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers, grain int) (common.Hash, error) {
 	if err := ctx.Err(); err != nil {
 		return common.Hash{}, err
 	}
@@ -395,7 +308,7 @@ func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers int
 	if t.ctx == nil || workers == 1 || len(ops) < 2 {
 		return t.Process(ops)
 	}
-	plan, err := buildPlan(ops, workers)
+	plan, err := buildPhasePlanGrain(ops, grain)
 	if err != nil {
 		return common.Hash{}, err
 	}

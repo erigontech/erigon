@@ -595,16 +595,6 @@ func (t *Updates) PlainKeys() map[string]struct{} {
 	}
 }
 
-func (t *Updates) ForEach(fn func(string, *Update)) {
-	if t.mode != ModeCollect {
-		return
-	}
-	for key, item := range t.treeIdx {
-		update := *item.Update
-		fn(key, &update)
-	}
-}
-
 func (t *Updates) Size() (updates uint64) {
 	switch t.mode {
 	case ModeDirect, ModeParallel:
@@ -724,7 +714,6 @@ func mergeUpdateInto(existing, update *Update) {
 	if update.Flags&DeleteUpdate != 0 {
 		existing.Flags = DeleteUpdate
 		existing.CodeHash = empty.CodeHash
-		existing.CodeSize = 0
 		return
 	}
 	existing.Flags &^= DeleteUpdate
@@ -738,7 +727,6 @@ func mergeUpdateInto(existing, update *Update) {
 	}
 	if update.Flags&CodeUpdate != 0 {
 		existing.CodeHash = update.CodeHash
-		existing.CodeSize = update.CodeSize
 		existing.Flags |= CodeUpdate
 	}
 	if update.Flags&StorageUpdate != 0 {
@@ -1199,7 +1187,6 @@ func (uf UpdateFlags) String() string {
 
 type Update struct {
 	CodeHash   common.Hash
-	CodeSize   uint64
 	Storage    common.Hash
 	StorageLen int8
 	Flags      UpdateFlags
@@ -1220,7 +1207,6 @@ func (u *Update) Reset() {
 	u.Nonce = 0
 	u.StorageLen = 0
 	u.CodeHash = empty.CodeHash
-	u.CodeSize = 0
 	u.DeleteStorageSubtree = false
 }
 
@@ -1230,7 +1216,6 @@ func (u *Update) Copy() *Update {
 	}
 	c := &Update{
 		CodeHash:             u.CodeHash,
-		CodeSize:             u.CodeSize,
 		Storage:              u.Storage,
 		StorageLen:           u.StorageLen,
 		Flags:                u.Flags,
@@ -1263,7 +1248,6 @@ func (u *Update) Merge(b *Update) {
 	if b.Flags&CodeUpdate != 0 {
 		u.Flags |= CodeUpdate
 		copy(u.CodeHash[:], b.CodeHash[:])
-		u.CodeSize = b.CodeSize
 	}
 	if b.Flags&StorageUpdate != 0 {
 		u.Flags |= StorageUpdate
@@ -1284,7 +1268,6 @@ func (u *Update) Encode(buf []byte, numBuf []byte) []byte {
 	}
 	if u.Flags&CodeUpdate != 0 {
 		buf = append(buf, u.CodeHash[:]...)
-		buf = binary.AppendUvarint(buf, u.CodeSize)
 	}
 	if u.Flags&StorageUpdate != 0 {
 		n := binary.PutUvarint(numBuf, uint64(u.StorageLen))
@@ -1337,15 +1320,6 @@ func (u *Update) Decode(buf []byte, pos int) (int, error) {
 		}
 		copy(u.CodeHash[:], buf[pos:pos+32])
 		pos += length.Hash
-		var n int
-		u.CodeSize, n = binary.Uvarint(buf[pos:])
-		if n == 0 {
-			return 0, errors.New("decode Update: buffer too small for codeSize")
-		}
-		if n < 0 {
-			return 0, errors.New("decode Update: codeSize overflow")
-		}
-		pos += n
 	}
 	if u.Flags&StorageUpdate != 0 {
 		l, n := binary.Uvarint(buf[pos:])
