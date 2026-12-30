@@ -52,8 +52,8 @@ func TestSpillReaderRecords(t *testing.T) {
 }
 
 func TestSpillMergeTruncatedRecord(t *testing.T) {
-	const recordSize = keyLenSize + len("aa") + valLenSize + len("AA")
-	for kept := range 2*recordSize + 1 {
+	const spillSize = 2 * (keyLenSize + len("aa") + valLenSize + len("AA"))
+	for kept := range spillSize + 1 {
 		t.Run(fmt.Sprintf("kept=%d", kept), func(t *testing.T) {
 			c := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1<<20), log.New())
 			defer c.Close()
@@ -71,22 +71,14 @@ func TestSpillMergeTruncatedRecord(t *testing.T) {
 				got = append(got, [2]string{string(k), string(v)})
 				return nil
 			}, TransformArgs{})
-			switch kept {
-			case 0:
-				require.ErrorIs(t, err, io.EOF)
-				require.ErrorContains(t, err, p.file.Name())
-				require.Empty(t, got)
-			case recordSize:
-				require.NoError(t, err)
-				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}}, got)
-			case 2 * recordSize:
+			if kept == spillSize {
 				require.NoError(t, err)
 				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}, {"cc", "CC"}}, got)
-			default:
-				require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-				require.ErrorContains(t, err, p.file.Name())
-				require.ErrorContains(t, err, fmt.Sprintf("offset %d", kept))
+				return
 			}
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "loaded %v", got)
+			require.ErrorContains(t, err, fmt.Sprintf("%s: %d of %d bytes", p.file.Name(), kept, spillSize))
+			require.Empty(t, got)
 		})
 	}
 }
