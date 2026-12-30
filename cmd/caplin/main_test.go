@@ -24,8 +24,10 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
+	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
+	"github.com/erigontech/erigon/node/logging"
 )
 
 func TestCaplinSentinelBindFlags(t *testing.T) {
@@ -48,7 +50,8 @@ func TestCaplinSentinelBindFlags(t *testing.T) {
 					cliConfig := &caplincli.CaplinCliCfg{
 						SentinelCliCfg: &sentinelcli.SentinelCliCfg{},
 					}
-					config := newCaplinConfig(cmd, cliConfig)
+					config, err := newCaplinConfig(cmd, cliConfig)
+					require.NoError(t, err)
 					require.Equal(t, test.host, config.SentinelAddr)
 					require.Equal(t, test.port, config.SentinelPort)
 					return nil
@@ -57,4 +60,26 @@ func TestCaplinSentinelBindFlags(t *testing.T) {
 			require.NoError(t, cmd.Run(t.Context(), append([]string{"caplin"}, test.args...)))
 		})
 	}
+}
+
+func TestBeaconVirtualHosts(t *testing.T) {
+	verbosity := logging.LogVerbosityFlag
+	cmd := &cli.Command{Flags: append([]cli.Flag{&verbosity}, caplinflags.CliFlags...), Action: func(_ context.Context, cmd *cli.Command) error {
+		cfg, err := caplincli.SetupCaplinCli(cmd)
+		require.NoError(t, err)
+		config, err := newCaplinConfig(cmd, cfg)
+		require.NoError(t, err)
+		router := config.BeaconAPIRouter
+		require.Equal(t, []string{"proxy.local", "beacon"}, router.VirtualHosts)
+		require.True(t, router.Active)
+		require.True(t, router.Node)
+		require.True(t, router.Validator)
+		require.False(t, router.Debug)
+
+		cfg.AllowedEndpoints = []string{"unknown"}
+		_, err = newCaplinConfig(cmd, cfg)
+		require.ErrorContains(t, err, "unknown endpoint")
+		return nil
+	}}
+	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + t.TempDir(), "--beacon.api=node,validator", "--beacon.api.vhosts=proxy.local,beacon"}))
 }

@@ -18,10 +18,13 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"slices"
+
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 )
 
 // maxValidatorListRequestSize is the body limit of the endpoints that take a list of validators. It fits about
@@ -35,6 +38,17 @@ func readJSONBody(w http.ResponseWriter, r *http.Request, limit int64, v any) er
 		return err
 	}
 	return json.Unmarshal(body, v)
+}
+
+func decodeValidatorObjectList[T any](r *http.Request) ([]*T, *beaconhttp.EndpointError) {
+	if media, err := requestContentType(r); err != nil || media != "application/json" {
+		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, errors.New("expected application/json"))
+	}
+	list, err := decodeJSONList[T](r.Body)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return list, nil
 }
 
 // decodeJSONList decodes a JSON array of objects and rejects null elements.

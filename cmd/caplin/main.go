@@ -62,19 +62,8 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 	if _, err := debug.SetupSimple(ctx, cliCtx, true /* root logger */); err != nil {
 		return err
 	}
-	rcfg := beacon_router_configuration.RouterConfiguration{
-		Protocol:                  cfg.BeaconProtocol,
-		Address:                   cfg.BeaconAddr,
-		ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
-		WriteTimeout:              cfg.BeaconApiWriteTimeout,
-		IdleTimeout:               cfg.BeaconApiWriteTimeout,
-		AllowedOrigins:            cfg.AllowedOrigins,
-		AllowedMethods:            cfg.AllowedMethods,
-		AllowCredentials:          cfg.AllowCredentials,
-		PreserveGraffiti:          cfg.PreserveGraffiti,
-		DisablePayloadPreparation: cfg.DisablePayloadPreparation,
-	}
-	if err := rcfg.UnwrapEndpointsList(cfg.AllowedEndpoints); err != nil {
+	config, err := newCaplinConfig(cliCtx, cfg)
+	if err != nil {
 		return err
 	}
 	log.Root().SetHandler(log.LvlFilterHandler(log.Lvl(cfg.LogLvl), log.StderrHandler))
@@ -109,14 +98,25 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 
 	blockSnapBuildSema := semaphore.NewWeighted(int64(dbg.BuildSnapshotAllowance))
 
-	config := newCaplinConfig(cliCtx, cfg)
-	config.BeaconAPIRouter = rcfg
 	config.NetworkId = networkId
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 
-func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.CaplinConfig {
-	return clparams.CaplinConfig{
+func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) (clparams.CaplinConfig, error) {
+	config := clparams.CaplinConfig{
+		BeaconAPIRouter: beacon_router_configuration.RouterConfiguration{
+			Protocol:                  cfg.BeaconProtocol,
+			Address:                   cfg.BeaconAddr,
+			ReadTimeTimeout:           cfg.BeaconApiReadTimeout,
+			WriteTimeout:              cfg.BeaconApiWriteTimeout,
+			IdleTimeout:               cfg.BeaconApiWriteTimeout,
+			VirtualHosts:              cfg.BeaconVirtualHosts,
+			AllowedOrigins:            cfg.AllowedOrigins,
+			AllowedMethods:            cfg.AllowedMethods,
+			AllowCredentials:          cfg.AllowCredentials,
+			PreserveGraffiti:          cfg.PreserveGraffiti,
+			DisablePayloadPreparation: cfg.DisablePayloadPreparation,
+		},
 		AcceptAttesterSlashings:   cfg.AcceptAttesterSlashings,
 		SentinelAddr:              cliCtx.String(sentinelflags.SentinelServerAddr.Name),
 		SentinelPort:              uint64(cliCtx.Int(sentinelflags.SentinelServerPort.Name)),
@@ -139,4 +139,6 @@ func newCaplinConfig(cliCtx *cli.Command, cfg *caplincli.CaplinCliCfg) clparams.
 		BootstrapNodes:            cfg.Bootnodes,
 		StaticPeers:               cfg.StaticPeers,
 	}
+	err := config.BeaconAPIRouter.UnwrapEndpointsList(cfg.AllowedEndpoints)
+	return config, err
 }

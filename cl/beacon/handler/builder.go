@@ -344,9 +344,9 @@ func (a *ApiHandler) memoizedExpectedWithdrawals(requestedRoot *common.Hash) (*b
 }
 
 func (a *ApiHandler) PostEthV1BuilderRegisterValidator(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
-	registerReq, err := decodeJSONList[cltypes.ValidatorRegistration](r.Body)
+	registerReq, err := decodeValidatorObjectList[cltypes.ValidatorRegistration](r)
 	if err != nil {
-		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+		return nil, err
 	}
 	if len(registerReq) == 0 {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, errors.New("empty request"))

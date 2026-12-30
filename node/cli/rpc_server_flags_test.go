@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common/log/v3"
 
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
 )
 
@@ -82,4 +83,14 @@ func TestJWTSecretPath_EphemeralDatadir(t *testing.T) {
 	}}
 	require.NoError(t, app.Run(context.Background(), []string{"erigon"}))
 	require.Equal(t, "jwt.hex", got)
+}
+
+func TestBeaconVirtualHosts(t *testing.T) {
+	app := &cli.Command{Flags: DefaultFlags, Action: func(ctx context.Context, cmd *cli.Command) error {
+		var cfg ethconfig.Config
+		BuildEthConfig(ctx, cmd, &nodecfg.Config{}, &cfg, log.New())
+		require.Equal(t, []string{"proxy.local", "beacon"}, cfg.CaplinConfig.BeaconAPIRouter.VirtualHosts)
+		return nil
+	}}
+	require.NoError(t, app.Run(t.Context(), []string{"erigon", "--datadir=" + t.TempDir(), "--downloader.api.addr=localhost:9090", "--beacon.api.vhosts=proxy.local,beacon"}))
 }
