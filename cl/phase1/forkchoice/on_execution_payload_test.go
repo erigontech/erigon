@@ -1026,17 +1026,46 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
-	f := newGloasPayloadTestStore(t)
-	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
-	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
-	_, ok := f.GetGossipEnvelope(common.Hash{})
-	require.True(t, ok)
+func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cutOff func(f *ForkChoiceStore, parentRoot, parentHash common.Hash)
+	}{
+		{name: "parent payload is invalid", cutOff: func(f *ForkChoiceStore, parentRoot, parentHash common.Hash) {
+			f.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+		}},
+		{name: "parent envelope is rejected", cutOff: func(f *ForkChoiceStore, parentRoot, _ common.Hash) {
+			f.RejectEnvelope(parentRoot)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newViabilityTree(t)
+			parentRoot, childRoot, emptyChildRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			v.add(parentRoot, v.justified.Root, 64, true, true)
+			v.add(childRoot, parentRoot, 65, true, true)
+			v.add(emptyChildRoot, parentRoot, 65, false, true)
+			v.graph.noEnvelope = map[common.Hash]bool{childRoot: true, emptyChildRoot: true}
+			var err error
+			v.store.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](2)
+			require.NoError(t, err)
+			for _, root := range []common.Hash{childRoot, emptyChildRoot} {
+				v.store.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
+					BeaconBlockRoot: root,
+					Payload:         &cltypes.Eth1Block{BlockHash: root, ParentHash: v.graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash},
+				}})
+			}
+			_, childHeld := v.store.GetGossipEnvelope(childRoot)
+			_, emptyChildHeld := v.store.GetGossipEnvelope(emptyChildRoot)
+			require.True(t, childHeld && emptyChildHeld)
 
-	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
+			tc.cutOff(v.store, parentRoot, v.graph.blocks[parentRoot].Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash)
 
-	_, ok = f.GetGossipEnvelope(common.Hash{})
-	require.False(t, ok)
+			_, childHeld = v.store.GetGossipEnvelope(childRoot)
+			_, emptyChildHeld = v.store.GetGossipEnvelope(emptyChildRoot)
+			require.False(t, childHeld)
+			require.True(t, emptyChildHeld, "the block does not build on the parent payload")
+		})
+	}
 }
 
 func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {

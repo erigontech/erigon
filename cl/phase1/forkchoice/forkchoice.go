@@ -685,11 +685,7 @@ func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExe
 
 func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
 	signedEnvelope, ok := f.gossipEnvelopes.Peek(blockRoot)
-	if !ok {
-		return nil, false
-	}
-	payload := signedEnvelope.Message.Payload
-	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) {
+	if !ok || f.executionHashMarkedInvalid(signedEnvelope.Message.Payload.BlockHash) || f.cutOffByInvalidation(blockRoot) {
 		return nil, false
 	}
 	return signedEnvelope, true
