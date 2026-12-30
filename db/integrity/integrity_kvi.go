@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -149,13 +150,13 @@ type kviFile interface {
 	FileName() string
 	Size() int64
 	ModTime() time.Time
-	Stat() (os.FileInfo, error)
+	StatForIntegrity() (os.FileInfo, error)
 }
 
 func statKviFile(file kviFile) (os.FileInfo, error) {
-	info, err := file.Stat()
+	info, err := file.StatForIntegrity()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrIntegrity, err)
 	}
 	if info.Size() != file.Size() || !info.ModTime().Equal(file.ModTime()) {
 		return nil, fmt.Errorf("%w: %s changed since open", ErrIntegrity, file.FileName())
@@ -185,7 +186,7 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 	return checkKvi(ctx, kvi, kvDecompressor, kvCompression, sc, failFast, logger)
 }
 
-func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (uint64, error) {
+func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Decompressor, kvCompression seg.FileCompression, sc SamplerCfg, failFast bool, logger log.Logger) (_ uint64, retErr error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -199,6 +200,11 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	if err := checkReaders(); err != nil {
 		return 0, err
 	}
+	defer func() {
+		if err := checkReaders(); err != nil {
+			retErr = errors.Join(retErr, err)
+		}
+	}()
 	kviFileName, kvFileName := kvi.FileName(), kvDecompressor.FileName()
 	logger.Info("[integrity] CommitmentKvi", "kvi", kviFileName, "kv", kvFileName)
 	start := time.Now()
@@ -243,6 +249,7 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 
 	for range numWorkers {
 		eg.Go(func() (lookupErr error) {
+			defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 			kviReader := kvi.Reader()
 			defer kviReader.Close()
 			defer func() {
@@ -277,6 +284,7 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	var readErr error
 	eg.Go(func() (scanErr error) {
 		defer close(workCh)
+		defer debug.SetPanicOnFault(debug.SetPanicOnFault(true))
 		sampler := sc.NewSampler()
 		logTicker := time.NewTicker(30 * time.Second)
 		defer logTicker.Stop()
@@ -361,8 +369,5 @@ func checkKvi(ctx context.Context, kvi *recsplit.Index, kvDecompressor *seg.Deco
 	duration := time.Since(start)
 	rate := float64(keyCount) / duration.Seconds()
 	logger.Info("[integrity] CommitmentKvi", "dur", duration, "keys", keyCount, "k/s", rate, "kvi", kviFileName, "kv", kvFileName)
-	if firstErr != nil {
-		return keyCount, firstErr
-	}
-	return keyCount, checkReaders()
+	return keyCount, firstErr
 }

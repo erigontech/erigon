@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -183,6 +184,7 @@ type Decompressor struct {
 	version             uint8
 	featureFlagBitmask  FeatureFlagBitmask
 	compPageValuesCount uint8
+	positionOverflow    bool
 
 	serializedDictSize uint64
 	lenDictSize        uint64 // huffman encoded lengths
@@ -193,7 +195,8 @@ type Decompressor struct {
 
 	readAheadRefcnt atomic.Int32 // ref-counter: allow enable/disable read-ahead from goroutines. only when refcnt=0 - disable read-ahead once
 
-	residency atomic.Pointer[residencyBitmap] // page-residency bitmap for the async-io gate; nil unless enabled
+	sizeChangeReported atomic.Bool
+	residency          atomic.Pointer[residencyBitmap] // page-residency bitmap for the async-io gate; nil unless enabled
 }
 
 const (
@@ -401,6 +404,9 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 			return nil, &ErrCompressedFileCorrupted{FileName: fName, Reason: fmt.Sprintf("invalid position varint at %d", dictPos)}
 		}
 		dictPos += uint64(n)
+		if dp > math.MaxUint32 {
+			d.positionOverflow = true
+		}
 		poss = append(poss, dp)
 	}
 	d.dictLens = len(poss)
@@ -562,7 +568,9 @@ func (d *Decompressor) checkFileLenChange() {
 	if d.size != st.Size() {
 		err := fmt.Errorf("file len changed: from %d to %d, %s", d.size, st.Size(), d.FileName())
 		log.Warn(err.Error())
-		panic(err)
+		if !d.sizeChangeReported.Load() {
+			panic(err)
+		}
 	}
 }
 
@@ -590,7 +598,19 @@ func (d *Decompressor) Close() {
 	d.posArena = nil
 }
 
-func (d *Decompressor) Stat() (os.FileInfo, error) { return d.f.Stat() }
+func (d *Decompressor) StatForIntegrity() (os.FileInfo, error) {
+	info, err := d.f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() != d.size {
+		d.sizeChangeReported.Store(true)
+	}
+	if d.positionOverflow {
+		return nil, &ErrCompressedFileCorrupted{FileName: d.fileName, Reason: "position code exceeds uint32"}
+	}
+	return info, nil
+}
 
 func (d *Decompressor) FilePath() string { return d.filePath }
 func (d *Decompressor) FileName() string { return d.fileName }
