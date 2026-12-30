@@ -27,6 +27,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"os"
 	"path"
 	"path/filepath"
@@ -1567,6 +1568,27 @@ func GetMetainfoFromWebseed(
 			err = fmt.Errorf("fetching from %q: %w", url, err)
 		}
 	}()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	// The timeout starts once a connection is obtained, so time queued for a connection doesn't
+	// count. Not every transport reports GotConn, so it also starts once headers arrive.
+	timer := time.AfterFunc(metainfoFetchTimeout, func() { cancel(errMetainfoFetchTimeout) })
+	timer.Stop()
+	defer timer.Stop()
+	var timerStarted atomic.Bool
+	startFetchTimeout := func() {
+		if timerStarted.CompareAndSwap(false, true) {
+			timer.Reset(metainfoFetchTimeout)
+		}
+	}
+	defer func() {
+		if err != nil && errors.Is(context.Cause(ctx), errMetainfoFetchTimeout) {
+			err = errMetainfoFetchTimeout
+		}
+	}()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { startFetchTimeout() },
+	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return
@@ -1575,21 +1597,56 @@ func GetMetainfoFromWebseed(
 	if err != nil {
 		return
 	}
+	startFetchTimeout()
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("unexpected http response status code: %v", resp.StatusCode)
 		return
 	}
-	tr := io.TeeReader(resp.Body, w)
-	dec := bencode.NewDecoder(tr)
-	err = dec.Decode(&mi)
-	if err != nil {
-		err = fmt.Errorf("decoding metainfo response body: %w", err)
+	if resp.ContentLength > maxWebseedMetainfoSize {
+		err = fmt.Errorf("content length %v: %w", resp.ContentLength, errWebseedMetainfoTooLarge)
 		return
 	}
-	// Do we want dec.ReadEOF here? Answer: Yes. If we get a response that replies incorrectly with
-	// valid bencoding and then more stuff we're doing the wrong thing.
-	err = dec.ReadEOF()
+	// One byte over the cap tells an oversized body from one that ends exactly at it.
+	body := &countingReader{r: io.LimitReader(resp.Body, maxWebseedMetainfoSize+1)}
+	tr := io.TeeReader(body, w)
+	dec := bencode.NewDecoder(tr)
+	err = dec.Decode(&mi)
+	if err == nil {
+		// Do we want dec.ReadEOF here? Answer: Yes. If we get a response that replies incorrectly with
+		// valid bencoding and then more stuff we're doing the wrong thing.
+		err = dec.ReadEOF()
+	} else {
+		err = fmt.Errorf("decoding metainfo response body: %w", err)
+	}
+	if body.n > maxWebseedMetainfoSize {
+		err = errors.Join(errWebseedMetainfoTooLarge, err)
+	}
+	return
+}
+
+var (
+	// Bounds the whole request, body included: the transport only bounds the wait for headers.
+	// Matches the anacrolix/torrent default for metainfo sources.
+	metainfoFetchTimeout = time.Minute
+	// Matches the cap anacrolix/torrent applies to metainfo sources.
+	maxWebseedMetainfoSize int64 = 64 << 20
+)
+
+var (
+	errWebseedMetainfoTooLarge = errors.New("webseed metainfo response too large")
+	// Wraps DeadlineExceeded rather than surfacing the cancellation, which callers treat as shutdown.
+	errMetainfoFetchTimeout = fmt.Errorf("webseed metainfo fetch timed out: %w", context.DeadlineExceeded)
+)
+
+type countingReader struct {
+	r io.Reader
+	n int64
+}
+
+func (me *countingReader) Read(b []byte) (n int, err error) {
+	n, err = me.r.Read(b)
+	me.n += int64(n)
 	return
 }
 
