@@ -55,41 +55,42 @@ jobs:
 
           full = True, True, True
 
+          def fallback(reason):
+              print(f"Full CI requested because {reason}")
+              return full
+
           def classify():
               event = os.environ["GITHUB_EVENT_NAME"]
+              if event not in {"pull_request", "merge_group"}:
+                  return full
               sha = os.environ["GITHUB_SHA"]
-              with open(os.environ["GITHUB_EVENT_PATH"]) as payload:
-                  data = json.load(payload)
+              base = subprocess.check_output(["git", "rev-parse", sha + "^1"], text=True).strip()
               if event == "merge_group":
-                  group = data["merge_group"]
-                  base = group["base_sha"]
-                  if group["head_sha"] != sha or base != os.environ["TARGET_SHA"]:
-                      return full
-              elif event == "pull_request":
-                  base = data["pull_request"]["base"]["sha"]
-              else:
-                  return full
+                  with open(os.environ["GITHUB_EVENT_PATH"]) as payload:
+                      group = json.load(payload)["merge_group"]
+                  if group["head_sha"] != sha or group["base_sha"] != base:
+                      return fallback("the tested commits differ from the queue event")
+                  if base != os.environ["TARGET_SHA"]:
+                      return fallback("the queue base could not be confirmed as the target tip")
 
-              parent = subprocess.check_output(["git", "rev-parse", sha + "^1"], text=True).strip()
-              if parent != base:
-                  return full
               raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", base, sha, "--"])
               fields = raw.split(b"\0")
               if not raw or fields.pop() or len(fields) % 2:
-                  return full
+                  return fallback("the diff is empty or incomplete")
 
               code = False
               site = event == "merge_group"
               pq = False
               for header, path in zip(fields[::2], fields[1::2]):
                   if not path or not re.fullmatch(rb":[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ [AMDT]", header):
-                      return full
-                  page = re.fullmatch(rb"(?:docs/site/docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|ChangeLog\.md|\.claude/rules/branch-naming\.md)", path)
+                      return fallback("the diff contains an unknown record")
                   if event == "pull_request":
-                      page = page or re.fullmatch(rb"(?:[^/\n]+\.md|docs/.+\.mdx?)", path)
-                  if not page or not header.startswith(b":100644 100644 ") or not header.endswith(b" M"):
+                      if not re.fullmatch(rb"docs/.+|llms[^/\n]*\.txt|[^/\n]+\.md|\.claude/rules/branch-naming\.md", path):
+                          code = True
+                  elif not (header.startswith(b":100644 100644 ") and header.endswith(b" M") and
+                            re.fullmatch(rb"docs/site/docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|ChangeLog\.md|\.claude/rules/branch-naming\.md", path)):
                       code = True
-                  if path.startswith((b"docs/site/", b"llms.txt", b"llms-full.txt")):
+                  if path.startswith(b"docs/site/") or path in {b"llms.txt", b"llms-full.txt"}:
                       site = True
                   if path.startswith(b"cl/crypto/pq/") or path in {
                       b".github/workflows/test-cl-crypto-pq.yml", b"Makefile", b"go.mod",
@@ -100,8 +101,8 @@ jobs:
 
           try:
               result = classify()
-          except (KeyError, OSError, ValueError, subprocess.CalledProcessError):
-              result = full
+          except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+              result = fallback(type(error).__name__)
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               for key, value in zip(("code", "docs_site", "pq"), result):
                   print(f"{key}={str(value).lower()}", file=output)

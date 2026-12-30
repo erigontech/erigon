@@ -44,7 +44,6 @@ jobs:
     uses: ./.github/workflows/changes.yml
     permissions:
       contents: read
-      pull-requests: read
 
   lint:
     if: needs.changes.outputs.code != 'false'
