@@ -274,7 +274,7 @@ func (ptt *peerTrackerTest) mockPeerEvents(events <-chan *sentryproto.PeerEvent,
 		DoAndReturn(func(observer event.Observer[*sentryproto.PeerEvent], opts ...RegisterOpt) UnregisterFunc {
 			options := applyRegisterOptions(opts)
 			var ctx context.Context
-			if options.onReplay != nil {
+			if options.replayConnectedCtx != nil {
 				ctx = options.replayConnectedCtx
 				for _, peerId := range alreadyConnected {
 					observer(&sentryproto.PeerEvent{
@@ -453,7 +453,6 @@ func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
 	pt.BlockHashPresent(id, hash)
 	require.Empty(t, pt.ListPeersMayMissBlockHash(hash))
 	pt.resetPeers(nil)
-	pt.resetPeers(nil) // the replay stream ended before its first event
 	pt.BlockNumMissing(id, 50)
 	pt.BALNumMissing(id, 100)
 	require.Empty(t, pt.ListPeers())
@@ -474,9 +473,11 @@ func TestPeerTrackerReplayHistoryBound(t *testing.T) {
 		pt.resetPeers(nil)
 	}
 	report(1, true)
-	for i := uint64(2); i <= 1025; i++ {
+	for i := uint64(2); i <= 1026; i++ {
 		report(i, false)
 	}
+	require.False(t, pt.withdrawnIdle.Contains(*PeerIdFromUint64(2)))
+	require.True(t, pt.withdrawnIdle.Contains(*PeerIdFromUint64(1026)))
 	require.Equal(t, 1, pt.previousProgress.Len())
 	require.Equal(t, 1024, pt.withdrawnIdle.Len())
 	require.NotNil(t, pt.progress(*PeerIdFromUint64(1)))

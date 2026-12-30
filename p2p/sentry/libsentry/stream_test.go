@@ -315,6 +315,9 @@ func TestPeerEventsMultiplexerLargeReplay(t *testing.T) {
 		got, err := stream.Recv()
 		require.NoError(t, err)
 		require.Equal(t, sentryproto.PeerEvent_Disconnect, got.EventId)
+		second.Close()
+		_, err = stream.Recv()
+		require.ErrorIs(t, err, io.EOF)
 	})
 }
 

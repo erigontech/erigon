@@ -60,7 +60,7 @@ func NewSentryMultiplexer(clients []sentryproto.SentryClient) *sentryMultiplexer
 	return mux
 }
 
-// PeerEventSources lets a membership tracker reconnect each sentry independently.
+// PeerEventSources lets peer tracking and inbound messages reconnect per sentry.
 // Keep the shared protocol cache used by the multiplexer's message routing.
 func PeerEventSources(s sentryproto.SentryClient) []sentryproto.SentryClient {
 	m, ok := s.(*sentryMultiplexer)
@@ -562,7 +562,7 @@ func (m *sentryMultiplexer) PeerById(ctx context.Context, in *sentryproto.PeerBy
 }
 
 func (m *sentryMultiplexer) PeerEvents(ctx context.Context, in *sentryproto.PeerEventsRequest, opts ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
-	// Replay starts on a successful open. Fan-in reports open errors only on Recv.
+	// Report open errors directly. The tracker starts replay on the first usable event.
 	if len(m.clients) == 1 {
 		return m.clients[0].PeerEvents(ctx, in, opts...)
 	}
