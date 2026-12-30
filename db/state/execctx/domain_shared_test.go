@@ -2872,7 +2872,7 @@ func TestSharedDomain_MergeUnwindKeepsDeeperTarget(t *testing.T) {
 	mergeAndCheck(shallowTarget, deepTarget)
 }
 
-func t3ReviewBatch(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
+func newSharedDomainsBatch(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
 	t.Helper()
 	db := newTestDb(t, 4)
 	tx, err := db.BeginTemporalRw(t.Context())
@@ -2884,19 +2884,11 @@ func t3ReviewBatch(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
 	return tx, sd
 }
 
-func rcacheReviewBatch(t *testing.T) (kv.TemporalRwTx, *execctx.SharedDomains) {
-	t.Helper()
-	saved := statecfg.Schema.RCacheDomain
-	statecfg.EnableHistoricalRCache()
-	t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
-	return t3ReviewBatch(t)
-}
-
-func TestT3HistoryOwnsEqualPrev(t *testing.T) {
+func TestSharedDomain_HistoryOwnsEqualPrev(t *testing.T) {
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain} {
 		for _, source := range []string{"caller", "transaction"} {
 			t.Run(domain.String()+"/"+source, func(t *testing.T) {
-				tx, sd := t3ReviewBatch(t)
+				tx, sd := newSharedDomainsBatch(t)
 				key := flushGoldenAddress(0x91)
 				if domain == kv.StorageDomain {
 					key = flushGoldenStorageKey(key, 1)
@@ -2913,7 +2905,7 @@ func TestT3HistoryOwnsEqualPrev(t *testing.T) {
 				owned, _, ok := mem.GetLatest(domain, key)
 				require.True(t, ok)
 				require.Equal(t, owned, prev)
-				require.NotEqual(t, fmt.Sprintf("%p", &owned[0]), fmt.Sprintf("%p", &prev[0]))
+				require.NotSame(t, &owned[0], &prev[0])
 				require.NoError(t, mem.DomainPut(domain, string(key), []byte("second"), 2, prev))
 				copy(prev, "xxxxx")
 				require.Equal(t, "first", string(owned))
@@ -2921,27 +2913,30 @@ func TestT3HistoryOwnsEqualPrev(t *testing.T) {
 				got, ok, err := tx.HistorySeek(domain, key, 2)
 				require.NoError(t, err)
 				require.True(t, ok)
-				if !bytes.Equal(got, []byte("first")) {
-					t.Fatalf("history prev at txNum 2: want %q, got %q", "first", got)
-				}
+				require.Equal(t, []byte("first"), got)
+
+				cursor, err := tx.CursorDupSort(statecfg.Schema.GetDomainCfg(domain).Hist.ValuesTable)
+				require.NoError(t, err)
+				defer cursor.Close()
+				txNum := binary.BigEndian.AppendUint64(nil, 2)
+				row, err := cursor.SeekBothRange(key, txNum)
+				require.NoError(t, err)
+				require.Equal(t, append(txNum, "first"...), row)
 			})
 		}
 	}
 }
 
-func TestT3MergePreservesParentHistory(t *testing.T) {
+func TestSharedDomain_MergePreservesParentHistory(t *testing.T) {
 	for _, last := range []uint64{2, 3} {
 		t.Run(fmt.Sprintf("receiverThrough%d", last), func(t *testing.T) {
-			tx, sd := t3ReviewBatch(t)
+			tx, sd := newSharedDomainsBatch(t)
 			key := flushGoldenAddress(0x91)
 			mem := sd.GetMemBatch()
 			for i := uint64(1); i <= last; i++ {
 				require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(key), []byte{byte(i)}, i, []byte{byte(i - 1)}))
 			}
-			child, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-			require.NoError(t, err)
-			defer child.Close()
-			child.SetParent(sd)
+			child := newChildDomains(t, tx, sd)
 			flushGoldenPut(t, child, tx, kv.AccountsDomain, key, flushGoldenAccount(9), 2)
 			require.NoError(t, mem.Merge(child.GetMemBatch()))
 			require.NoError(t, mem.Flush(t.Context(), tx))
@@ -2991,66 +2986,8 @@ func TestT3MergePreservesParentHistory(t *testing.T) {
 	}
 }
 
-func TestT3MergeKeepsChildDiscarded(t *testing.T) {
-	tx, sd := t3ReviewBatch(t)
-	key := flushGoldenAddress(0x91)
-	storageKey := flushGoldenStorageKey(key, 1)
-	mem := sd.GetMemBatch()
-	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(key), []byte{1}, 1, nil))
-	require.NoError(t, mem.DomainPut(kv.StorageDomain, string(storageKey), []byte{1}, 1, nil))
-	child, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-	require.NoError(t, err)
-	defer child.Close()
-	child.SetParent(sd)
-	flushGoldenPut(t, child, tx, kv.AccountsDomain, key, flushGoldenAccount(2), 2)
-	flushGoldenPut(t, child, tx, kv.StorageDomain, storageKey, []byte{2}, 2)
-	child.DiscardWrites(kv.AccountsDomain)
-	child.DiscardWrites(kv.StorageDomain)
-	require.EqualError(t, mem.Merge(child.GetMemBatch()), "can't merge batches with discarded writes in accounts")
-	value, _, ok := mem.GetLatest(kv.AccountsDomain, key)
-	require.True(t, ok)
-	require.Equal(t, []byte{1}, value)
-	value, _, ok = mem.GetLatest(kv.StorageDomain, storageKey)
-	require.True(t, ok)
-	require.Equal(t, []byte{1}, value)
-	require.NoError(t, mem.Flush(t.Context(), tx))
-	for _, table := range []string{kv.TblAccountHistoryVals, kv.TblAccountHistoryKeys} {
-		n, err := tx.Count(table)
-		require.NoError(t, err)
-		if n != 1 {
-			t.Errorf("%s rows after merging discarded child: want 1, got %d", table, n)
-		}
-	}
-	storageHistoryRows, err := tx.Count(kv.TblStorageHistoryVals)
-	require.NoError(t, err)
-	if storageHistoryRows != 1 {
-		t.Errorf("storage history rows after merging discarded child: want 1, got %d", storageHistoryRows)
-	}
-	storageValueRows, err := tx.Count(kv.TblStorageVals)
-	require.NoError(t, err)
-	if storageValueRows != 1 {
-		t.Errorf("storage value rows after merging discarded child: want 1, got %d", storageValueRows)
-	}
-}
-
-func TestT3MergeRejectsReceiverDiscarded(t *testing.T) {
-	tx, sd := t3ReviewBatch(t)
-	child := reviewChild(t, tx, sd)
-	key := flushGoldenAddress(0x91)
-	require.NoError(t, child.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{2}, 2, nil))
-	sd.DiscardWrites(kv.AccountsDomain)
-	require.EqualError(t, sd.GetMemBatch().Merge(child.GetMemBatch()), "can't merge batches with discarded writes in accounts")
-}
-
-func TestMergeRejectsExplicitRCacheDiscard(t *testing.T) {
-	tx, sd := rcacheReviewBatch(t)
-	child := reviewChild(t, tx, sd)
-	child.DiscardWrites(kv.RCacheDomain)
-	require.EqualError(t, sd.GetMemBatch().Merge(child.GetMemBatch()), "can't merge batches with discarded writes in rcache")
-}
-
 func TestMergeOverlapAdoptsChildValues(t *testing.T) {
-	tx, receiver := t3ReviewBatch(t)
+	tx, receiver := newSharedDomainsBatch(t)
 	keyA := flushGoldenAddress(0x91)
 	keyB := flushGoldenAddress(0x92)
 	mem := receiver.GetMemBatch()
@@ -3058,7 +2995,7 @@ func TestMergeOverlapAdoptsChildValues(t *testing.T) {
 	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(keyA), []byte{0x14}, 5, []byte{0x11}))
 	require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(keyB), []byte{0x21}, 1, nil))
 	require.NoError(t, mem.DomainDel(kv.AccountsDomain, string(keyB), 5, []byte{0x21}))
-	child := reviewChild(t, tx, receiver)
+	child := newChildDomains(t, tx, receiver)
 	flushGoldenPut(t, child, tx, kv.AccountsDomain, keyA, flushGoldenAccount(0x15), 5)
 	flushGoldenPut(t, child, tx, kv.AccountsDomain, keyB, flushGoldenAccount(0x25), 5)
 	require.NoError(t, mem.Merge(child.GetMemBatch()))
@@ -3098,7 +3035,7 @@ func TestMergeOverlapAdoptsChildValues(t *testing.T) {
 	}, rows(kv.TblAccountHistoryVals))
 }
 
-func TestT4UnwindEarlierCommittedBatch(t *testing.T) {
+func TestSharedDomain_UnwindEarlierCommittedBatch(t *testing.T) {
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
 		t.Run(domain.String(), func(t *testing.T) {
 			db := newTestDb(t, 4)
@@ -3115,7 +3052,7 @@ func TestT4UnwindEarlierCommittedBatch(t *testing.T) {
 			}
 			want := flushGoldenAccount(0x10)
 			flushGoldenPut(t, domains, tx, domain, key, want, 1)
-			older := executeGoldenBlock(t, domains, tx, "t4", 2, func() {
+			older := executeGoldenBlock(t, domains, tx, "unwind-committed", 2, func() {
 				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x20), 2)
 			})
 			require.NoError(t, domains.Flush(t.Context(), tx))
@@ -3128,7 +3065,7 @@ func TestT4UnwindEarlierCommittedBatch(t *testing.T) {
 			domains, err = execctx.NewSharedDomains(t.Context(), tx, log.New())
 			require.NoError(t, err)
 			defer domains.Close()
-			newer := executeGoldenBlock(t, domains, tx, "t4", 3, func() {
+			newer := executeGoldenBlock(t, domains, tx, "unwind-committed", 3, func() {
 				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x30), 3)
 			})
 			var diffs [kv.DomainLen][]kv.DomainEntryDiff
@@ -3221,7 +3158,7 @@ func TestSharedDomain_DeleteAccountNoCascadeKeepsStorageAndCode(t *testing.T) {
 	}
 }
 
-func TestT4UnwindSameTxAfterFlush(t *testing.T) {
+func TestSharedDomain_UnwindSameTxAfterFlush(t *testing.T) {
 	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
 		t.Run(domain.String(), func(t *testing.T) {
 			db := newTestDb(t, 1)
@@ -3239,7 +3176,7 @@ func TestT4UnwindSameTxAfterFlush(t *testing.T) {
 			}
 			want := flushGoldenAccount(0x10)
 			flushGoldenPut(t, domains, tx, domain, key, want, 1)
-			change := executeGoldenBlock(t, domains, tx, "t4", 2, func() {
+			change := executeGoldenBlock(t, domains, tx, "unwind-same-tx", 2, func() {
 				flushGoldenPut(t, domains, tx, domain, key, flushGoldenAccount(0x20), 2)
 			})
 			require.NoError(t, domains.Flush(t.Context(), tx))
@@ -3261,7 +3198,7 @@ func TestT4UnwindSameTxAfterFlush(t *testing.T) {
 	}
 }
 
-func reviewChild(t *testing.T, tx kv.TemporalRwTx, parent *execctx.SharedDomains) *execctx.SharedDomains {
+func newChildDomains(t *testing.T, tx kv.TemporalRwTx, parent *execctx.SharedDomains) *execctx.SharedDomains {
 	t.Helper()
 	child, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
 	require.NoError(t, err)
@@ -3270,9 +3207,9 @@ func reviewChild(t *testing.T, tx kv.TemporalRwTx, parent *execctx.SharedDomains
 	return child
 }
 
-func TestReviewMergeFlushedChild(t *testing.T) {
-	tx, sd := t3ReviewBatch(t)
-	child := reviewChild(t, tx, sd)
+func TestSharedDomain_MergeFlushedChild(t *testing.T) {
+	tx, sd := newSharedDomainsBatch(t)
+	child := newChildDomains(t, tx, sd)
 	key := flushGoldenAddress(0x91)
 	require.NoError(t, child.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{2}, 2, nil))
 	require.NoError(t, child.GetMemBatch().Flush(t.Context(), tx))
@@ -3282,49 +3219,94 @@ func TestReviewMergeFlushedChild(t *testing.T) {
 	require.NoError(t, sd.GetMemBatch().Flush(t.Context(), tx))
 }
 
-func TestReviewDiscardedChildDomains(t *testing.T) {
-	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain, kv.CommitmentDomain} {
-		t.Run(domain.String(), func(t *testing.T) {
-			tx, sd := t3ReviewBatch(t)
-			child := reviewChild(t, tx, sd)
-			key := flushGoldenAddress(0x91)
-			if domain == kv.StorageDomain {
-				key = flushGoldenStorageKey(key, 1)
+func TestSharedDomain_MergeRejectsDiscardedWrites(t *testing.T) {
+	address := flushGoldenAddress(0x91)
+	storageKey := flushGoldenStorageKey(address, 1)
+	for _, tc := range []struct {
+		name     string
+		domain   kv.Domain
+		receiver bool
+	}{
+		{"child/accounts", kv.AccountsDomain, false},
+		{"child/storage", kv.StorageDomain, false},
+		{"child/code", kv.CodeDomain, false},
+		{"child/commitment", kv.CommitmentDomain, false},
+		{"child/rcache", kv.RCacheDomain, false},
+		{"receiver/accounts", kv.AccountsDomain, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.domain == kv.RCacheDomain {
+				saved := statecfg.Schema.RCacheDomain
+				statecfg.EnableHistoricalRCache()
+				t.Cleanup(func() { statecfg.Schema.RCacheDomain = saved })
 			}
-			require.NoError(t, sd.GetMemBatch().DomainPut(domain, string(key), []byte{1}, 1, nil))
-			require.NoError(t, child.GetMemBatch().DomainPut(domain, string(key), []byte{2}, 2, []byte{1}))
-			child.DiscardWrites(domain)
-			err := sd.GetMemBatch().Merge(child.GetMemBatch())
-			require.EqualError(t, err, fmt.Sprintf("can't merge batches with discarded writes in %s", domain))
-			value, _, ok := sd.GetMemBatch().GetLatest(domain, key)
+			tx, sd := newSharedDomainsBatch(t)
+			child := newChildDomains(t, tx, sd)
+			mem := sd.GetMemBatch()
+			key := address
+			if tc.domain == kv.StorageDomain {
+				key = storageKey
+			}
+			switch {
+			case tc.receiver:
+				require.NoError(t, child.GetMemBatch().DomainPut(tc.domain, string(key), []byte{2}, 2, nil))
+				sd.DiscardWrites(tc.domain)
+			case tc.domain == kv.RCacheDomain:
+				child.DiscardWrites(tc.domain)
+			default:
+				require.NoError(t, mem.DomainPut(tc.domain, string(key), []byte{1}, 1, nil))
+				require.NoError(t, child.GetMemBatch().DomainPut(tc.domain, string(key), []byte{2}, 2, []byte{1}))
+				child.DiscardWrites(tc.domain)
+			}
+			err := mem.Merge(child.GetMemBatch())
+			require.EqualError(t, err, fmt.Sprintf("can't merge batches with discarded writes in %s", tc.domain))
+			if tc.receiver || tc.domain == kv.RCacheDomain {
+				return
+			}
+			value, _, ok := mem.GetLatest(tc.domain, key)
 			require.True(t, ok)
 			require.Equal(t, []byte{1}, value)
-			require.NoError(t, sd.GetMemBatch().Flush(t.Context(), tx))
-			tables := map[kv.Domain]string{
-				kv.AccountsDomain:   kv.TblAccountVals,
-				kv.StorageDomain:    kv.TblStorageVals,
-				kv.CodeDomain:       kv.TblCodeVals,
-				kv.CommitmentDomain: kv.TblCommitmentVals,
-			}
-			n, err := tx.Count(tables[domain])
+			require.NoError(t, mem.Flush(t.Context(), tx))
+			n, err := tx.Count(statecfg.Schema.GetDomainCfg(tc.domain).ValuesTable)
 			require.NoError(t, err)
-			if n != 1 {
-				t.Fatalf("%s value rows after discarded child: want 1, got %d", domain, n)
-			}
-			value, _, err = tx.GetLatest(domain, key, kv.GetLatestOptions{})
+			require.Equal(t, uint64(1), n)
+			value, _, err = tx.GetLatest(tc.domain, key, kv.GetLatestOptions{})
 			require.NoError(t, err)
-			if !bytes.Equal(value, []byte{1}) {
-				t.Errorf("%s parent value after discarded child: want 01, got %x", domain, value)
-			}
+			require.Equal(t, []byte{1}, value)
 		})
 	}
+
+	t.Run("child/accounts_and_storage", func(t *testing.T) {
+		tx, sd := newSharedDomainsBatch(t)
+		mem := sd.GetMemBatch()
+		require.NoError(t, mem.DomainPut(kv.AccountsDomain, string(address), []byte{1}, 1, nil))
+		require.NoError(t, mem.DomainPut(kv.StorageDomain, string(storageKey), []byte{1}, 1, nil))
+		child := newChildDomains(t, tx, sd)
+		flushGoldenPut(t, child, tx, kv.AccountsDomain, address, flushGoldenAccount(2), 2)
+		flushGoldenPut(t, child, tx, kv.StorageDomain, storageKey, []byte{2}, 2)
+		child.DiscardWrites(kv.AccountsDomain)
+		child.DiscardWrites(kv.StorageDomain)
+		require.EqualError(t, mem.Merge(child.GetMemBatch()), "can't merge batches with discarded writes in accounts")
+		value, _, ok := mem.GetLatest(kv.AccountsDomain, address)
+		require.True(t, ok)
+		require.Equal(t, []byte{1}, value)
+		value, _, ok = mem.GetLatest(kv.StorageDomain, storageKey)
+		require.True(t, ok)
+		require.Equal(t, []byte{1}, value)
+		require.NoError(t, mem.Flush(t.Context(), tx))
+		for _, table := range []string{kv.TblAccountHistoryVals, kv.TblAccountHistoryKeys, kv.TblStorageHistoryVals, kv.TblStorageVals} {
+			n, err := tx.Count(table)
+			require.NoError(t, err)
+			require.Equal(t, uint64(1), n, table)
+		}
+	})
 }
 
-func TestReviewMergeNestedChild(t *testing.T) {
-	tx, sd := t3ReviewBatch(t)
-	child := reviewChild(t, tx, sd)
-	grandchild := reviewChild(t, tx, child)
-	greatgrandchild := reviewChild(t, tx, grandchild)
+func TestSharedDomain_MergeNestedChild(t *testing.T) {
+	tx, sd := newSharedDomainsBatch(t)
+	child := newChildDomains(t, tx, sd)
+	grandchild := newChildDomains(t, tx, child)
+	greatgrandchild := newChildDomains(t, tx, grandchild)
 	key := flushGoldenAddress(0x91)
 	require.NoError(t, child.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{1}, 1, nil))
 	require.NoError(t, grandchild.GetMemBatch().DomainPut(kv.AccountsDomain, string(key), []byte{2}, 2, []byte{1}))
@@ -3355,12 +3337,12 @@ func TestReviewMergeNestedChild(t *testing.T) {
 }
 
 func TestMergeLargeValueOverlapKeepsReceiverPrev(t *testing.T) {
-	tx, sd := t3ReviewBatch(t)
+	tx, sd := newSharedDomainsBatch(t)
 	key := flushGoldenAddress(0x92)
 	mem := sd.GetMemBatch()
 	require.NoError(t, mem.DomainPut(kv.CodeDomain, string(key), []byte{'A'}, 1, nil))
 	require.NoError(t, mem.DomainPut(kv.CodeDomain, string(key), []byte{'B'}, 2, []byte{'A'}))
-	child := reviewChild(t, tx, sd)
+	child := newChildDomains(t, tx, sd)
 	require.NoError(t, child.GetMemBatch().DomainPut(kv.CodeDomain, string(key), []byte{'C'}, 2, []byte{'B'}))
 	require.NoError(t, mem.Merge(child.GetMemBatch()))
 	require.NoError(t, mem.Flush(t.Context(), tx))
@@ -3384,7 +3366,7 @@ func TestMergeLargeValueOverlapKeepsReceiverPrev(t *testing.T) {
 }
 
 func TestFlushReadersRaceWithMarkFlushed(t *testing.T) {
-	tx, domains := t3ReviewBatch(t)
+	tx, domains := newSharedDomainsBatch(t)
 	mem := domains.GetMemBatch()
 	accounts := make([][]byte, 400)
 	storage := make([][]byte, 400)

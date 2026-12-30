@@ -49,7 +49,7 @@ type flushGoldenRow struct {
 }
 
 func TestFlushGolden(t *testing.T) {
-	for _, name := range []string{"forward", "discard", "unwind", "merge", "reflush"} {
+	for _, name := range []string{"forward", "discard", "unwind", "merge", "flush_twice"} {
 		t.Run(name, func(t *testing.T) {
 			rows := buildFlushGoldenBatch(t, name)
 
@@ -93,8 +93,8 @@ func buildFlushGoldenBatch(t *testing.T, name string) []flushGoldenRow {
 		buildUnwind(t, domains, tx)
 	case "merge":
 		buildMerge(t, domains, tx)
-	case "reflush":
-		buildReflush(t, domains, tx)
+	case "flush_twice":
+		buildFlushTwice(t, domains, tx)
 	default:
 		t.Fatalf("unknown golden case %q", name)
 	}
@@ -266,7 +266,7 @@ func buildUnwind(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwT
 	})
 }
 
-func buildReflush(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwTx) {
+func buildFlushTwice(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRwTx) {
 	t.Helper()
 	account := flushGoldenAddress(0x91)
 	storage := flushGoldenStorageKey(account, 0x05)
@@ -283,7 +283,8 @@ func buildReflush(t *testing.T, domains *execctx.SharedDomains, tx kv.TemporalRw
 	domains.SetTxNum(5)
 	flushGoldenPut(t, domains, tx, kv.AccountsDomain, account, flushGoldenAccount(0x91, 0x05), 5)
 	flushGoldenPut(t, domains, tx, kv.StorageDomain, storage, []byte{0xa1, 0x05}, 5)
-	domains.SavePastChangesetAccumulator(flushGoldenHash("reflush", 5), 5, changes)
+	const flushTwiceBlockLabel = "reflush"
+	domains.SavePastChangesetAccumulator(flushGoldenHash(flushTwiceBlockLabel, 5), 5, changes)
 	domains.SetChangesetAccumulator(nil)
 	require.NoError(t, domains.Flush(t.Context(), tx))
 
