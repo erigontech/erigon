@@ -57,22 +57,29 @@ import (
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
-const checkpointStatePath = "/eth/v2/debug/beacon/states/finalized"
+const (
+	checkpointStatePath = "/eth/v2/debug/beacon/states/finalized"
+	caplinCaseEnv       = "ERIGON_TEST_EMBEDDED_CAPLIN_CASE"
+)
 
 func caplinNodeCase(t *testing.T, name string, test func(*testing.T)) {
 	t.Helper()
 	t.Run(name, func(t *testing.T) {
-		const key = "ERIGON_TEST_EMBEDDED_CAPLIN_CASE"
-		if os.Getenv(key) == t.Name() {
+		if os.Getenv(caplinCaseEnv) == t.Name() {
 			test(t)
 			return
 		}
-		pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
-		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
-		cmd.Env = append(os.Environ(), key+"="+t.Name())
-		out, err := cmd.CombinedOutput()
-		require.NoError(t, err, "%s", out)
+		runCaplinChild(t)
 	})
+}
+
+func runCaplinChild(t *testing.T) {
+	t.Helper()
+	pattern := "^" + strings.ReplaceAll(regexp.QuoteMeta(t.Name()), "/", "$/^") + "$"
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.timeout=180s", "-test.run="+pattern)
+	cmd.Env = append(os.Environ(), caplinCaseEnv+"="+t.Name())
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", out)
 }
 
 func serveWithEmbeddedCaplin(t *testing.T, ctx context.Context, dirs datadir.Dirs, logger log.Logger, configure func(*ethconfig.Config), beforeServe func()) <-chan error {
@@ -163,10 +170,20 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 		{"cancel bounded", bounded, archive, false},
 		{"commit bounded", bounded, bounded, true},
 	} {
-		caplinNodeCase(t, tc.name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			const dirEnv = "ERIGON_TEST_CAPLIN_DATADIR"
+			if os.Getenv(caplinCaseEnv) != t.Name() {
+				dir := t.TempDir()
+				t.Setenv(dirEnv, dir)
+				runCaplinChild(t)
+				requireStoredCaplinRetention(t, datadir.Open(dir), tc.want)
+				return
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			dirs := datadir.New(t.TempDir())
+			dir := os.Getenv(dirEnv)
+			require.NotEmpty(t, dir)
+			dirs := datadir.New(dir)
 			db, err := caplin1.OpenCaplinIndexDb(ctx, dirs.CaplinIndexing)
 			require.NoError(t, err)
 			err = db.Update(ctx, func(tx kv.RwTx) error {
@@ -205,32 +222,36 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 				stopped = serveUntilCheckpoint(t, ctx, dirs, context.Canceled, configure)
 			}
 			requireServeEndsCleanly(t, cancel, stopped)
-			chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
-			defer chainDB.Close()
-			require.NoError(t, chainDB.View(t.Context(), func(tx kv.Tx) error {
-				slot, readErr := rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
-				require.NoError(t, readErr)
-				require.Equal(t, tc.want.Sidecars.Slot, slot)
-				return nil
-			}))
-			db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-			require.NoError(t, err)
-			err = db.View(t.Context(), func(tx kv.Tx) error {
-				stored, readErr := beacon_indicies.ReadCaplinRetention(tx)
-				require.Equal(t, &tc.want, stored)
-				return readErr
-			})
-			db.Close()
-			require.NoError(t, err)
-
-			restart := clparams.CaplinConfig{PruneFlagsSet: true, Retention: tc.want}
-			_, beacon := clparams.GetConfigsByNetwork(chainspec.SepoliaChainID)
-			store, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "sepolia", &restart, beacon, false, log.New())
-			require.NoError(t, err)
-			require.Nil(t, store)
-			require.True(t, restart.RetentionStored)
 		})
 	}
+}
+
+func requireStoredCaplinRetention(t *testing.T, dirs datadir.Dirs, want clparams.CaplinRetention) {
+	t.Helper()
+	chainDB := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	defer chainDB.Close()
+	require.NoError(t, chainDB.View(t.Context(), func(tx kv.Tx) error {
+		slot, err := rawdb.ReadCaplinBlobsArchiveFromSlot(tx)
+		require.NoError(t, err)
+		require.Equal(t, want.Sidecars.Slot, slot)
+		return nil
+	}))
+	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = db.View(t.Context(), func(tx kv.Tx) error {
+		stored, readErr := beacon_indicies.ReadCaplinRetention(tx)
+		require.Equal(t, &want, stored)
+		return readErr
+	})
+	db.Close()
+	require.NoError(t, err)
+
+	restart := clparams.CaplinConfig{PruneFlagsSet: true, Retention: want}
+	_, beacon := clparams.GetConfigsByNetwork(chainspec.SepoliaChainID)
+	store, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "sepolia", &restart, beacon, false, log.New())
+	require.NoError(t, err)
+	require.Nil(t, store)
+	require.True(t, restart.RetentionStored)
 }
 
 func TestEmbeddedCaplinErrorDuringShutdownEndsServeCleanly(t *testing.T) {
