@@ -879,6 +879,15 @@ func TestAlternatingTxWithMetadata(t *testing.T) {
 
 // --- Benchmarks (full parameter sweeps, only run with -bench) ---
 
+func firstCaseUnderShort(sweeps ...*[]int) {
+	if !testing.Short() {
+		return
+	}
+	for _, sweep := range sweeps {
+		*sweep = (*sweep)[:1]
+	}
+}
+
 // BenchmarkLessConflicts runs the full low-contention parameter sweep.
 // Run with: go test -run='^$' -bench=BenchmarkLessConflicts -benchtime=1x
 func BenchmarkLessConflicts(b *testing.B) {
@@ -890,12 +899,7 @@ func BenchmarkLessConflicts(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -929,12 +933,7 @@ func BenchmarkMoreConflicts(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -968,12 +967,7 @@ func BenchmarkRandomTx(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1007,12 +1001,7 @@ func BenchmarkTxWithLongTailRead(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1108,12 +1097,7 @@ func BenchmarkDexScenario(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	checks := composeValidations([]propertyCheck{checkNoStatusOverlap, dexPostValidation, checkNoDroppedTx})
 
