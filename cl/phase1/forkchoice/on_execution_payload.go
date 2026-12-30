@@ -665,12 +665,12 @@ func ValidatePayloadBlobHashes(payload *cltypes.Eth1Block, versionedHashes []com
 	return nil
 }
 
-// validateEnvelopeBlobHashesLocked expects consensus checks to have passed and the signature
-// on a received envelope to have been verified. It checks the payload's claimed block hash
-// before recording a blob error as a terminal verdict.
-func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
+// validateEnvelopeHashesLocked runs after the state transition. Authenticate the
+// claimed block hash before recording a blob error or crediting an import receipt.
+func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 	signedEnvelope *cltypes.SignedExecutionPayloadEnvelope,
 	block *cltypes.SignedBeaconBlock,
+	receivedAt time.Time,
 ) (*cltypes.SignedBeaconBlock, error) {
 	envelope := signedEnvelope.Message
 	root := envelope.BeaconBlockRoot
@@ -678,10 +678,16 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	if err != nil {
 		return nil, err
 	}
+	credit := !receivedAt.IsZero() && f.validateGossipTransactions(block.Block, envelope.Payload) == nil
 	var blobErr error
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
 		if blobErr == nil {
+			// With an engine, import checked only the bid. Timing needs the gossip
+			// hash check before NewPayload, without changing the engine's verdict.
+			if credit && f.engine != nil {
+				credit = f.validateGossipPayloadHash(envelope) == nil
+			}
 			return nil
 		}
 		if err := cltypes.ValidateExecutionPayloadEnvelopeCommitments(f.beaconCfg, block, signedEnvelope); err != nil {
@@ -703,6 +709,9 @@ func (f *ForkChoiceStore) validateEnvelopeBlobHashesLocked(
 	}
 	if err := f.rejectKnownInvalidPayloadStatusLocked(execution_client.PayloadStatusNotValidated, root, envelope.Payload.BlockHash, payloadInEnvelope); err != nil {
 		return nil, err
+	}
+	if credit {
+		f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, receivedAt)
 	}
 	return block, nil
 }
@@ -1354,21 +1363,21 @@ func (f *ForkChoiceStore) validateGossipTransactions(block *cltypes.BeaconBlock,
 // A timing correction must not replay state or change the import result.
 func (f *ForkChoiceStore) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
-	if receivedAt.IsZero() {
-		return
-	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.payloadInvalidatedLocked(root, payload.BlockHash) || f.IsEnvelopeRejected(root) {
-		return
-	}
 	if payload.Transactions.Len() > 0 {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil || f.validateGossipTransactions(block.Block, payload) != nil {
 			return
 		}
 	}
-	f.RecordValidatedEnvelopeArrival(signed, receivedAt)
+	f.recordValidatedEnvelopeArrivalLocked(signed, receivedAt)
+}
+
+func (f *ForkChoiceStore) validateGossipPayloadHash(envelope *cltypes.ExecutionPayloadEnvelope) error {
+	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(f.beaconCfg, envelope.ExecutionRequests))
+	_, err := envelope.Payload.RlpHeader(&envelope.ParentBeaconBlockRoot, requestsHash, nil)
+	return err
 }
 
 func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
@@ -1407,8 +1416,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForGossip(signedEnvelo
 	if err := f.validateGossipTransactions(block.Block, payload); err != nil {
 		return err
 	}
-	requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(f.beaconCfg, envelope.ExecutionRequests))
-	if _, err := payload.RlpHeader(&envelope.ParentBeaconBlockRoot, requestsHash, nil); err != nil {
+	if err := f.validateGossipPayloadHash(envelope); err != nil {
 		return err
 	}
 	_, _ = payload.HashSSZ()
@@ -1547,6 +1555,14 @@ func (f *ForkChoiceStore) reconcileStoredEnvelopeArrival(signed, stored *cltypes
 func (f *ForkChoiceStore) retryEnvelopeReceipt(root common.Hash) {
 	if f.forkGraph.HasEnvelope(root) {
 		f.pendingEnvelopeReads.Add(root, struct{}{})
+	}
+}
+
+// Only a disk copy can settle a pending receipt when the index tracker is full.
+func (f *ForkChoiceStore) reconcilePendingEnvelopeRead(root common.Hash, stored *cltypes.SignedExecutionPayloadEnvelope) {
+	f.initPendingEnvelopeArrival()
+	if f.pendingEnvelopeReads.Remove(root) {
+		f.recordPendingEnvelopeArrival(stored)
 	}
 }
 
@@ -1711,7 +1727,7 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	block, err = f.validateEnvelopeBlobHashesLocked(signedEnvelope, block)
+	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, time.Time{})
 	if err != nil {
 		return err
 	}
@@ -1875,9 +1891,6 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 				return false, fmt.Errorf("%w: OnExecutionPayload: envelope validation failed: %w", ErrInvalidExecutionPayloadEnvelope, err)
 			}
 		}
-		if !f.payloadInvalidatedLocked(beaconBlockRoot, envelope.Payload.BlockHash) && f.validateGossipTransactions(block.Block, envelope.Payload) == nil {
-			f.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
-		}
 		f.beginEnvelopeApply(beaconBlockRoot)
 		defer f.endEnvelopeApply(beaconBlockRoot)
 	}
@@ -1894,8 +1907,11 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		return false, fmt.Errorf("%w: OnExecutionPayload: failed to verify execution payload: %w", ErrInvalidExecutionPayloadEnvelope, err)
 	}
 
-	// Reject authenticated mismatches before waiting for columns that may never arrive.
-	block, err = f.validateEnvelopeBlobHashesLocked(signedEnvelope, block)
+	// Only validated imports earn a receipt, after checking timestamp and expected withdrawals.
+	if !validatePayload {
+		receivedAt = time.Time{}
+	}
+	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, receivedAt)
 	if err != nil {
 		return false, err
 	}
@@ -2009,10 +2025,6 @@ func (f *ForkChoiceStore) recordExecutionPayloadArrival(blockRoot common.Hash, s
 	}
 }
 
-func (f *ForkChoiceStore) RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time) {
-	f.recordExecutionPayloadArrival(blockRoot, slot, receivedAt)
-}
-
 func (f *ForkChoiceStore) pruneExecutionPayloadFirstSeen(pruneSlot uint64) {
 	f.executionPayloadFirstSeenMu.Lock()
 	defer f.executionPayloadFirstSeenMu.Unlock()
@@ -2027,17 +2039,40 @@ func (f *ForkChoiceStore) RememberEnvelopeArrival(signed *cltypes.SignedExecutio
 	if receivedAt.IsZero() {
 		return
 	}
-	if receipt := f.rememberPendingEnvelopeArrival(signed, receivedAt, false); receipt.validated {
-		f.RecordKnownEnvelopeArrival(signed, receipt.receivedAt)
+	key, ok := pendingEnvelopeArrivalIdentity(signed)
+	if !ok {
+		return
+	}
+	f.initPendingEnvelopeArrival()
+	f.pendingEnvelopeArrivalMu.Lock()
+	// Unverified signatures must not evict parked receipts or validation markers.
+	known, parked := f.pendingEnvelopeArrival.Peek(key)
+	if !parked {
+		if old, ok := f.pendingPostArrival.Peek(key); !ok || receivedAt.Before(old) {
+			f.pendingPostArrival.Add(key, receivedAt)
+		}
+	} else if !known.validated && (known.receivedAt.IsZero() || receivedAt.Before(known.receivedAt)) {
+		f.pendingEnvelopeArrival.Add(key, pendingEnvelopeReceipt{receivedAt: receivedAt})
+	}
+	f.pendingEnvelopeArrivalMu.Unlock()
+	if known.validated {
+		f.RecordKnownEnvelopeArrival(signed, receivedAt)
 	}
 }
 
 func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
-	if receivedAt.IsZero() {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	f.recordValidatedEnvelopeArrivalLocked(signed, receivedAt)
+}
+
+func (f *ForkChoiceStore) recordValidatedEnvelopeArrivalLocked(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	root := signed.Message.BeaconBlockRoot
+	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, signed.Message.Payload.BlockHash) || f.IsEnvelopeRejected(root) {
 		return
 	}
 	receipt := f.rememberPendingEnvelopeArrival(signed, receivedAt, true)
-	f.RecordExecutionPayloadArrival(signed.Message.BeaconBlockRoot, signed.Message.Payload.SlotNumber, receipt.receivedAt)
+	f.recordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receipt.receivedAt)
 }
 
 // Merge by signed identity under one lock so validation and a delayed receipt can arrive in either order.
@@ -2050,8 +2085,14 @@ func (f *ForkChoiceStore) rememberPendingEnvelopeArrival(envelope *cltypes.Signe
 	f.initPendingEnvelopeArrival()
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
+	if early, ok := f.pendingPostArrival.Peek(key); ok {
+		if receivedAt.IsZero() || early.Before(receivedAt) {
+			receipt.receivedAt = early
+		}
+		f.pendingPostArrival.Remove(key)
+	}
 	if known, ok := f.pendingEnvelopeArrival.Peek(key); ok {
-		if !known.receivedAt.IsZero() && known.receivedAt.Before(receivedAt) {
+		if !known.receivedAt.IsZero() && (receipt.receivedAt.IsZero() || known.receivedAt.Before(receipt.receivedAt)) {
 			receipt.receivedAt = known.receivedAt
 		}
 		receipt.validated = validated || known.validated
@@ -2073,11 +2114,13 @@ func (f *ForkChoiceStore) pendingEnvelopeReceivedAt(envelope *cltypes.SignedExec
 	f.initPendingEnvelopeArrival()
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
-	receipt, ok := f.pendingEnvelopeArrival.Peek(key)
-	if !ok || receipt.receivedAt.IsZero() {
-		return fallback
+	if receipt, ok := f.pendingEnvelopeArrival.Peek(key); ok && !receipt.receivedAt.IsZero() {
+		return receipt.receivedAt
 	}
-	return receipt.receivedAt
+	if early, ok := f.pendingPostArrival.Peek(key); ok {
+		return early
+	}
+	return fallback
 }
 
 func (f *ForkChoiceStore) forgetPendingEnvelopeArrival(envelope *cltypes.SignedExecutionPayloadEnvelope) {
@@ -2089,11 +2132,16 @@ func (f *ForkChoiceStore) forgetPendingEnvelopeArrival(envelope *cltypes.SignedE
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
 	f.pendingEnvelopeArrival.Remove(key)
+	f.pendingPostArrival.Remove(key)
 }
 
 func (f *ForkChoiceStore) initPendingEnvelopeArrival() {
 	f.pendingEnvelopeArrivalOnce.Do(func() {
 		var err error
+		f.pendingPostArrival, err = lru.New[pendingEnvelopeArrivalKey, time.Time]("pending_execution_payload_post", queueCacheSize)
+		if err != nil {
+			panic(err)
+		}
 		f.pendingEnvelopeArrival, err = lru.New[pendingEnvelopeArrivalKey, pendingEnvelopeReceipt]("pending_execution_payload_arrival", queueCacheSize)
 		if err != nil {
 			panic(err)
@@ -2247,10 +2295,7 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 	}
 	// A sync delivery can finish the repair before the background retry runs.
 	if token.persisted != nil {
-		f.initPendingEnvelopeArrival()
-		if f.pendingEnvelopeReads.Remove(beaconBlockRoot) {
-			f.recordPendingEnvelopeArrival(token.persisted)
-		}
+		f.reconcilePendingEnvelopeRead(beaconBlockRoot, token.persisted)
 	}
 	if err != nil {
 		if tracked {
@@ -2536,6 +2581,9 @@ func (f *ForkChoiceStore) writeExecutionPayloadEnvelopeIndices(ctx context.Conte
 	if signedEnvelope == nil || signedEnvelope.Message == nil || signedEnvelope.Message.Payload == nil {
 		return signedEnvelope, false, errors.New("persisted execution payload envelope is incomplete")
 	}
+	if !applied && !knownPersisted {
+		f.reconcilePendingEnvelopeRead(blockRoot, signedEnvelope)
+	}
 	beaconSlot := signedEnvelope.Message.Payload.SlotNumber
 	indexState, err := f.readExecutionPayloadEnvelopeIndexState(ctx, blockRoot, beaconSlot)
 	if err != nil || indexState.exactValues(signedEnvelope.Message.Payload.BlockNumber, signedEnvelope.Message.Payload.BlockHash, signedEnvelope.Signature) {
@@ -2609,7 +2657,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 
 	// Validate payload with EL (NewPayload).
 	if f.engine != nil {
-		block, err = f.validateEnvelopeBlobHashesLocked(signedEnvelope, block)
+		block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, time.Time{})
 		if err != nil {
 			return false, err
 		}

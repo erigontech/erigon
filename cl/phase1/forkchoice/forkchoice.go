@@ -311,6 +311,7 @@ type ForkChoiceStore struct {
 	executionPayloadFirstSeen   map[common.Hash]executionPayloadArrival
 	pendingEnvelopeArrivalOnce  sync.Once
 	pendingEnvelopeArrivalMu    sync.Mutex
+	pendingPostArrival          *statelru.Cache[pendingEnvelopeArrivalKey, time.Time]
 	pendingEnvelopeArrival      *statelru.Cache[pendingEnvelopeArrivalKey, pendingEnvelopeReceipt]
 	pendingEnvelopeReads        *statelru.Cache[common.Hash, struct{}]
 

@@ -36,14 +36,8 @@ type envelopeIndexRepairEntry struct {
 const envelopeIndexRepairCapacity = queueCacheSize * 2
 
 type envelopeIndexRepairToken struct {
-	root        common.Hash
-	generation  uint64
-	notify      bool
-	valuesKnown bool
-	slot        uint64
-	blockNumber uint64
-	blockHash   common.Hash
-	signature   common.Bytes96
+	root common.Hash
+	envelopeIndexRepairEntry
 	// Only the caller holds the disk copy. The repair queue stores index values alone.
 	persisted *cltypes.SignedExecutionPayloadEnvelope
 }
@@ -136,16 +130,7 @@ func (t *envelopeIndexRepairTracker) repairs() []envelopeIndexRepairToken {
 }
 
 func tokenForEnvelopeIndexRepair(root common.Hash, entry envelopeIndexRepairEntry) envelopeIndexRepairToken {
-	return envelopeIndexRepairToken{
-		root:        root,
-		generation:  entry.generation,
-		notify:      entry.notify,
-		valuesKnown: entry.valuesKnown,
-		slot:        entry.slot,
-		blockNumber: entry.blockNumber,
-		blockHash:   entry.blockHash,
-		signature:   entry.signature,
-	}
+	return envelopeIndexRepairToken{root: root, envelopeIndexRepairEntry: entry}
 }
 
 func (t *envelopeIndexRepairTracker) retryFailed(token envelopeIndexRepairToken) {

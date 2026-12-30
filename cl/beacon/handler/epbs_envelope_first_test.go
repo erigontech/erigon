@@ -824,6 +824,8 @@ func TestPostEnvelopeWithoutClaimKeepsReceipt(t *testing.T) {
 		claimErr error
 		status   int
 	}{
+		{name: "already seen", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen, status: http.StatusBadRequest},
+		{name: "lookup required", claimErr: forkchoice.ErrExecutionPayloadEnvelopeLookupRequired, status: http.StatusServiceUnavailable},
 		{name: "busy", claimErr: forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy, status: http.StatusServiceUnavailable},
 		{name: "client left while waiting", claimErr: context.Canceled, status: http.StatusBadRequest},
 	} {
@@ -831,6 +833,7 @@ func TestPostEnvelopeWithoutClaimKeepsReceipt(t *testing.T) {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					f := newEnvelopeContentsFixture(t, 0, 2)
+					f.makePersistedReadFail()
 					early := time.Now()
 					var remembered time.Time
 					f.forkchoice.RememberEnvelopeArrivalFunc = func(signed *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {

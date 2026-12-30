@@ -1154,6 +1154,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	retrying := false
 	var retryClaimed bool
 	if err != nil {
+		a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
 			lookupRequired := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired)
 			// The anchor envelope is stored at checkpoint sync without data availability, the state transition or a broadcast by this node.
@@ -1218,7 +1219,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 		} else {
-			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 			status := http.StatusBadRequest
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
 				status = http.StatusServiceUnavailable

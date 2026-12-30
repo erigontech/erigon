@@ -2780,6 +2780,20 @@ func TestExecutionPayloadServiceStoredArrival(t *testing.T) {
 	}
 }
 
+func TestExecutionPayloadServiceInvalidatedLiveArrival(t *testing.T) {
+	service, fcu := setupExecutionPayloadService(t)
+	impl := service.(*executionPayloadService)
+	root := common.HexToHash("0xffff")
+	envelope := newTestSignedEnvelope(100, root, 7)
+	fcu.Blocks[root] = newTestGloasBlock(100, 7)
+	impl.forkchoiceStore = invalidatedEnvelopeStore{fcu}
+	deadline := time.Unix(1_700_000_000, 0)
+	impl.now = func() time.Time { return deadline.Add(-time.Millisecond) }
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
+	requireEnvelopeImportKeptSeen(t, fcu, root, 7)
+	require.False(t, fcu.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
 func TestExecutionPayloadServiceQueuedArrival(t *testing.T) {
 	for _, tc := range []struct {
 		name                     string

@@ -217,11 +217,13 @@ type ForkChoiceStorageWriter interface {
 	ForgetExecutionPayloadEnvelopeForGossip(common.Hash, uint64)
 	ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	// RecordValidatedEnvelopeArrival is for a copy that just passed gossip validation.
+	// RecordValidatedEnvelopeArrival credits a gossip-validated copy and keeps its
+	// signed identity so a delayed admission result can correct the time.
 	RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// RecordKnownEnvelopeArrival credits an exact signed match after checking gossip transaction bounds.
 	RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	// RememberEnvelopeArrival keeps the receive time of an unverified envelope. It counts only once an import validates the same signed copy.
+	// RememberEnvelopeArrival saves an unverified POST time. It counts only for an
+	// exact signed match with a gossip-validated, import-validated or stored copy.
 	RememberEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error

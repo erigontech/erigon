@@ -370,14 +370,11 @@ func (s *executionPayloadService) processMessage(
 	}
 	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
-	if preclaimedAdmission == nil && s.pending.count.Load() == 0 {
-		// This live copy just passed gossip validation.
-		s.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
-	} else if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
-		if preclaimedAdmission == nil {
+	if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
+		if preclaimedAdmission == nil && s.pending.count.Load() != 0 {
 			receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
 		}
-		s.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
+		s.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
 	}
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64

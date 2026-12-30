@@ -810,6 +810,9 @@ const (
 // waits for the next chain tip sync, and the next proposer builds on the empty parent. Column storage probes and
 // application attempts are rate-limited per envelope, so this is cheap to poll.
 func (f *ForkChoiceStore) RetryDataAvailablePendingExecutionPayloadEnvelopes(ctx context.Context, minSlot uint64) {
+	// The next chain-tip sync can be after the vote. Use the existing in-slot poll.
+	f.initPendingEnvelopeArrival()
+	f.retryPendingEnvelopeReads(ctx, f.pendingEnvelopeReads.Keys(), 4)
 	f.retryPendingEnvelopesFrom(ctx, minSlot, false)
 }
 
@@ -969,11 +972,16 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 		return f.forkGraph.ReadEnvelopeFromDisk(root)
 	}
 
+	// Reserve room for an independent receipt even if every index repair fails.
+	reserve := 0
+	if len(reads) > 0 && limit > 1 {
+		reserve = 1
+	}
 	repairs := f.envelopeIndexRepairs.repairs()
 	for i := range repairs {
 		repair := repairs[i]
-		if limit <= 0 || ctx.Err() != nil {
-			return
+		if limit <= reserve || ctx.Err() != nil {
+			break
 		}
 		var persisted *cltypes.SignedExecutionPayloadEnvelope
 		var readErr error
@@ -1030,6 +1038,10 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 		limit--
 	}
 
+	f.retryPendingEnvelopeReads(ctx, reads, limit)
+}
+
+func (f *ForkChoiceStore) retryPendingEnvelopeReads(ctx context.Context, reads []common.Hash, limit int) {
 	for _, root := range reads {
 		if limit <= 0 || ctx.Err() != nil {
 			return
