@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -268,6 +269,58 @@ func TestNewInstallsDialPolicy(t *testing.T) {
 	err = sentinel.Host().Connect(t.Context(), peer.AddrInfo{ID: remote.ID(), Addrs: remote.Addrs()})
 	require.ErrorIs(t, err, swarm.ErrGaterDisallowedConnection)
 	require.Equal(t, network.NotConnected, sentinel.Host().Network().Connectedness(remote.ID()))
+}
+
+func TestNewRejectsRefusedPeerBeforeItsConnectionOpens(t *testing.T) {
+	ethClock := getEthClock(t)
+	networkConfig, beaconConfig := clparams.GetConfigsByNetwork(chainspec.MainnetChainID)
+	manager := newTestP2PManager(t, ethClock)
+	sentinel, err := New(t.Context(), &SentinelConfig{
+		P2PConfig: p2p.P2PConfig{
+			NetworkConfig: networkConfig,
+			BeaconConfig:  beaconConfig,
+			MaxPeerCount:  100,
+		},
+	}, ethClock, nil, nil, nil, log.New(), nil, nil, nil, manager)
+	require.NoError(t, err)
+	t.Cleanup(sentinel.cancel)
+	local := sentinel.Host()
+
+	opened := make(chan peer.ID, 4)
+	local.Network().Notify(&network.NotifyBundle{
+		ConnectedF: func(_ network.Network, conn network.Conn) { opened <- conn.RemotePeer() },
+	})
+
+	for _, transport := range []string{"/tcp/", "/quic-v1"} {
+		t.Run(transport, func(t *testing.T) {
+			info := peer.AddrInfo{ID: local.ID()}
+			for _, addr := range local.Network().ListenAddresses() {
+				if strings.Contains(addr.String(), transport) {
+					info.Addrs = append(info.Addrs, addr)
+				}
+			}
+			require.NotEmpty(t, info.Addrs)
+			newRemote := func() host.Host {
+				remote, err := libp2p.New(libp2p.NoListenAddrs)
+				require.NoError(t, err)
+				t.Cleanup(func() { require.NoError(t, remote.Close()) })
+				return remote
+			}
+
+			refused, accepted := newRemote(), newRemote()
+			sentinel.peers.SetBanStatus(refused.ID(), true)
+			_ = refused.Connect(t.Context(), info)
+			require.NoError(t, accepted.Connect(t.Context(), info))
+
+			select {
+			case pid := <-opened:
+				require.Equal(t, accepted.ID(), pid, "the refused peer opened a connection")
+			case <-time.After(5 * time.Second):
+				t.Fatal("the accepted peer did not open a connection")
+			}
+			require.Empty(t, opened)
+		})
+	}
 }
 
 func TestHandshakeFailuresDoNotRefuseThePeersLaterConnection(t *testing.T) {
