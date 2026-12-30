@@ -17,8 +17,10 @@
 package forkchoice
 
 import (
+	"fmt"
 	"testing"
 
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/antiquary/tests"
@@ -84,4 +86,50 @@ func TestFinalityOverLongGapKeepsFinalizedBlockAndState(t *testing.T) {
 	require.NotNil(t, finalizedState)
 	_, _, err = store.GetHead(nil)
 	require.NoError(t, err)
+}
+
+func TestFinalityOverLongGapKeepsFinalizedStateStoredAsPatch(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	fs := afero.NewMemMapFs()
+	store := newBlockTestStoreOnFs(t, anchor, fs)
+	roots := importUnverifiedBlocks(t, store, blocks[:6])
+	baseRoot, finalizedRoot := roots[4], roots[5]
+	finalized := solid.Checkpoint{Epoch: state.Epoch(anchor) + 4, Root: finalizedRoot}
+	finalizedSlot := store.computeStartSlotAtEpoch(finalized.Epoch)
+	headRoot := importEmptyBlock(t, store, finalizedRoot, finalizedSlot+4)
+	var want common.Hash
+	for _, root := range []common.Hash{baseRoot, finalizedRoot, headRoot} {
+		blockState, err := store.GetStateAtBlockRoot(root)
+		require.NoError(t, err)
+		require.NoError(t, store.DumpBeaconStateOnDisk(blockState))
+		if root == finalizedRoot {
+			want, err = blockState.HashSSZ()
+			require.NoError(t, err)
+		}
+	}
+	requireFile := func(name string) {
+		t.Helper()
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		require.True(t, exists, name)
+	}
+	requireFile(fmt.Sprintf("%x.patch.snappy", finalizedRoot))
+	header, ok := store.forkGraph.GetHeader(finalizedRoot)
+	require.True(t, ok)
+	require.NotZero(t, header.Slot%store.beaconCfg.SlotsPerEpoch)
+
+	store.mu.Lock()
+	store.updateCheckpoints(finalized, finalized)
+	store.mu.Unlock()
+	store.drainQueuedWork()
+
+	_, retained := store.forkGraph.GetHeader(baseRoot)
+	require.False(t, retained)
+	requireFile(fmt.Sprintf("%x.snappy_ssz", baseRoot))
+	finalizedState, err := store.GetStateAtBlockRoot(finalizedRoot)
+	require.NoError(t, err)
+	require.NotNil(t, finalizedState)
+	got, err := finalizedState.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, common.Hash(got))
 }

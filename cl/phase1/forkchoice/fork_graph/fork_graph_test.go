@@ -443,19 +443,6 @@ func TestDumpBeaconStateReturnsCloseError(t *testing.T) {
 	require.Equal(t, wantHash, gotHash)
 }
 
-func TestDumpBeaconStateSkipsRepeatedRootAndSlot(t *testing.T) {
-	anchorState := state.New(&clparams.MainnetBeaconConfig)
-	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
-	var closes atomic.Int32
-	fs := envelopeWriteFailureFs{Fs: afero.NewMemMapFs(), closes: &closes}
-	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
-	root := common.HexToHash("0x1234")
-
-	require.NoError(t, f.DumpBeaconStateOnDisk(root, anchorState, true))
-	require.NoError(t, f.DumpBeaconStateOnDisk(root, anchorState, true))
-	require.Equal(t, int32(1), closes.Load())
-}
-
 func TestDumpBeaconStateWritesDifferentRoot(t *testing.T) {
 	anchorState := state.New(&clparams.MainnetBeaconConfig)
 	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))

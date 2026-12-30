@@ -219,10 +219,10 @@ func TestReplayStateSharingConcurrentWithHeadUse(t *testing.T) {
 		}
 	})
 	wg.Go(func() {
-		for range rounds {
+		for round := range rounds {
 			// The forkchoice stage dumps states from inside ViewHeadState.
 			err := manager.ViewHeadState(func(head *state.CachingBeaconState) error {
-				return graph.DumpBeaconStateOnDisk(common.Hash{0x33}, head, true)
+				return graph.DumpBeaconStateOnDisk(common.Hash{0x33, byte(round)}, head, false)
 			})
 			if err != nil {
 				fail(err)
