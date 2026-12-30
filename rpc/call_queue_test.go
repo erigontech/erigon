@@ -63,10 +63,17 @@ func dialWork(t *testing.T, callLimit, queueLimit int64) *workClient {
 	client.openGate = sync.OnceFunc(func() { close(client.service.gate) })
 	require.NoError(t, server.RegisterName("work", client.service))
 	handler := server.WebsocketHandler([]string{"*"}, nil, false, logger)
-	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpServer := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(client.served)
 		handler.ServeHTTP(w, r)
 	}))
+	// Windows can take a write of any size into its send buffer, so without this a large answer may
+	// not wait for the client to read.
+	httpServer.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+		_ = conn.(*net.TCPConn).SetWriteBuffer(0)
+		return ctx
+	}
+	httpServer.Start()
 	t.Cleanup(httpServer.Close)
 	t.Cleanup(server.Stop)
 	t.Cleanup(client.openGate) // the server waits for its calls
