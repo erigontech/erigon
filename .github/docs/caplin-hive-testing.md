@@ -162,7 +162,7 @@ The default `Dockerfile` only builds `erigon`. Without `caplin`, kurtosis fails:
 ### Kurtosis Config
 
 For local runs, use [`caplin-assertoor.io`](../workflows/kurtosis/caplin-assertoor.io).
-CI uses the two configs listed in [CI Integration](#ci-integration-test-kurtosis-assertoormyml).
+CI uses the two configs listed in [CI Integration](#ci-integration-test-kurtosis-assertooryml).
 
 ### ethereum-package Branch Requirement
 

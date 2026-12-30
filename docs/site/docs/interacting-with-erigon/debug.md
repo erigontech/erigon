@@ -561,6 +561,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCall","params":[{"to":"0x1
 
 Traces bundles of calls executed one after the other, each on the state left by the previous ones.
 
+All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, and a call that finds the budget used up, or left with less than its intrinsic gas, ends the request with `-38026`. With `--rpc.gascap=0` there is no budget.
+
 #### Parameters
 
 | Parameter       | Type              | Description                                        |
@@ -583,7 +585,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCallMany","params":[[{"tra
 
 ### debug\_executionWitness
 
-Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx).
+Returns the execution witness of a block: the state, code and headers needed to execute it without the full state. The node needs the commitment history (`--prune.include-commitment-history`), or the witness cache flags described in [Configuring Erigon](../fundamentals/configuring-erigon.mdx). On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 

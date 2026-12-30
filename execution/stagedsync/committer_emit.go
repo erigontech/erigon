@@ -20,7 +20,6 @@ import (
 	"slices"
 
 	"github.com/erigontech/erigon/common/crypto"
-	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -85,15 +84,20 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 			if _, seen := m[k]; seen {
 				continue
 			}
-			address, slot := a.Value(), k.Value()
+			slot := k.Value()
+			if cc.branchPrefetch != nil {
+				hash := crypto.Keccak256Hash(slot[:])
+				m[k] = hash[:]
+				if !cc.balBlock {
+					cc.queueBranch(cc.touchedAccounts[a], hash[:])
+				}
+				continue
+			}
+			address := a.Value()
 			plainKey := slices.Concat(address[:], slot[:])
 			m[k] = cc.touchHash(plainKey)
-			if cc.branchPrefetch == nil {
-				if cc.prefetchFn != nil {
-					cc.prefetchFn(plainKey)
-				}
-			} else if !cc.balBlock {
-				cc.queueBranch(cc.touchedAccounts[a], m[k])
+			if cc.prefetchFn != nil {
+				cc.prefetchFn(plainKey)
 			}
 		}
 	}
@@ -101,9 +105,6 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 
 func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
 	if cc.branchPrefetch != nil {
-		if len(plainKey) > length.Addr {
-			plainKey = plainKey[length.Addr:]
-		}
 		hash := crypto.Keccak256Hash(plainKey)
 		return hash[:]
 	}

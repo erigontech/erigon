@@ -152,7 +152,7 @@ func TestCaplinNATFlag(t *testing.T) {
 	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--caplin.nat=extip:203.0.113.114"}))
 }
 
-func TestBeaconVirtualHosts(t *testing.T) {
+func TestBeaconRouterFlags(t *testing.T) {
 	verbosity := logging.LogVerbosityFlag
 	cmd := &cli.Command{Flags: append([]cli.Flag{&verbosity}, caplinflags.CliFlags...), Action: func(_ context.Context, cmd *cli.Command) error {
 		cfg, err := caplincli.SetupCaplinCli(cmd)
@@ -161,6 +161,8 @@ func TestBeaconVirtualHosts(t *testing.T) {
 		require.NoError(t, err)
 		router := config.BeaconAPIRouter
 		require.Equal(t, []string{"proxy.local", "beacon"}, router.VirtualHosts)
+		require.Equal(t, []string{"GET"}, router.AllowedMethods)
+		require.Equal(t, []string{"https://dashboard.example"}, router.AllowedOrigins)
 		require.True(t, router.Active)
 		require.True(t, router.Node)
 		require.True(t, router.Validator)
@@ -171,5 +173,8 @@ func TestBeaconVirtualHosts(t *testing.T) {
 		require.ErrorContains(t, err, "unknown endpoint")
 		return nil
 	}}
-	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--datadir=" + t.TempDir(), "--beacon.api=node,validator", "--beacon.api.vhosts=proxy.local,beacon"}))
+	require.NoError(t, cmd.Run(t.Context(), []string{
+		"caplin", "--datadir=" + t.TempDir(), "--beacon.api=node,validator", "--beacon.api.vhosts=proxy.local,beacon",
+		"--beacon.api.cors.allow-methods=GET", "--beacon.api.cors.allow-origins=https://dashboard.example",
+	}))
 }

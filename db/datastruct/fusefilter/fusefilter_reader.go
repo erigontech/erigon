@@ -213,24 +213,47 @@ func (r *Reader) ContainsHashProbe(v uint64, pr *mmap.Probe) bool {
 	return r.inner.Contains(v)
 }
 
+func (r *Reader) Fingerprints(v uint64) [3]*byte {
+	if r.keepInMem {
+		return [3]*byte{}
+	}
+	return fingerprints(r.inner, v)
+}
+
 func probe(f *xorfilter.BinaryFuse[uint8], v uint64, pr *mmap.Probe) {
-	h := v + f.Seed
+	for _, p := range fingerprints(f, v) {
+		if p != nil {
+			pr.Touch(unsafe.Pointer(p))
+		}
+	}
+}
+
+func mix(h uint64) uint64 {
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33
 	h *= 0xc4ceb9fe1a85ec53
-	h ^= h >> 33
+	return h ^ (h >> 33)
+}
+
+func positions(f *xorfilter.BinaryFuse[uint8], h uint64) (uint32, uint32, uint32) {
 	hi, _ := bits.Mul64(h, uint64(f.SegmentCountLength))
 	h0 := uint32(hi)
 	h1 := h0 + f.SegmentLength
 	h2 := h1 + f.SegmentLength
 	h1 ^= uint32(h>>18) & f.SegmentLengthMask
 	h2 ^= uint32(h) & f.SegmentLengthMask
-	for _, i := range [3]uint32{h0, h1, h2} {
-		if int(i) < len(f.Fingerprints) {
-			pr.Touch(unsafe.Pointer(&f.Fingerprints[i]))
+	return h0, h1, h2
+}
+
+func fingerprints(f *xorfilter.BinaryFuse[uint8], v uint64) (out [3]*byte) {
+	h0, h1, h2 := positions(f, mix(v+f.Seed))
+	for j, i := range [3]uint32{h0, h1, h2} {
+		if uint64(i) < uint64(len(f.Fingerprints)) {
+			out[j] = &f.Fingerprints[i]
 		}
 	}
+	return out
 }
 
 func (r *Reader) Close() {
@@ -353,6 +376,14 @@ func NewReaderShardedOnBytes(m []byte, fName string) (*ReaderSharded, int, error
 // InMem reports whether the filter is a heap copy, so a lookup reads no file page.
 func (r *ReaderSharded) InMem() bool { return !r.mapped }
 
+func (r *ReaderSharded) Fingerprints(v uint64) [3]*byte {
+	s := &r.shards[v>>56]
+	if !r.mapped || s.Fingerprints == nil {
+		return [3]*byte{}
+	}
+	return fingerprints(s, v)
+}
+
 func (r *ReaderSharded) ContainsHashProbe(v uint64, pr *mmap.Probe) bool {
 	s := &r.shards[v>>56]
 	if s.Fingerprints == nil {
@@ -367,6 +398,31 @@ func (r *ReaderSharded) ContainsHashProbe(v uint64, pr *mmap.Probe) bool {
 func (r *ReaderSharded) ContainsHash(v uint64) bool {
 	s := &r.shards[v>>56]
 	return s.Fingerprints != nil && s.Contains(v)
+}
+
+const xorfilterFirstSeed uint64 = 0x910a2dec89025cc1
+
+type Lookup struct {
+	key, mixed, seed uint64
+}
+
+func NewLookup(key uint64) Lookup {
+	return Lookup{key, mix(key + xorfilterFirstSeed), xorfilterFirstSeed}
+}
+
+func (l Lookup) Key() uint64 { return l.key }
+
+func (r *ReaderSharded) ContainsLookup(l Lookup) bool {
+	s := &r.shards[l.key>>56]
+	if s.Fingerprints == nil {
+		return false
+	}
+	h := l.mixed
+	if s.Seed != l.seed {
+		h = mix(l.key + s.Seed)
+	}
+	i, j, k := positions(s, h)
+	return s.Fingerprints[i]^s.Fingerprints[j]^s.Fingerprints[k] == byte(h^(h>>32))
 }
 
 // ForceInMem clones each shard's fingerprints into anonymous heap memory.

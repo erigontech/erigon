@@ -19,3 +19,4 @@
 package blob_storage
 
 func isSharingViolation(error) bool { return false }
+func isWindowsDiskFull(error) bool  { return false }

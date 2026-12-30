@@ -87,7 +87,7 @@ func beaconRouter(next http.Handler, routerCfg beacon_router_configuration.Route
 			continue
 		}
 		if err := protection.AddTrustedOrigin(strings.ToLower(origin)); err != nil {
-			log.Warn("[Beacon API] Ignoring invalid --beacon.api.cors.allow-origins entry", "origin", origin, "err", err)
+			log.Warn("[Beacon API] --beacon.api.cors.allow-origins entry cannot allow a cross-origin POST", "origin", origin, "err", err)
 		}
 	}
 	if len(routerCfg.AllowedMethods) > 0 && !containsFold(routerCfg.AllowedMethods, http.MethodPost) {
