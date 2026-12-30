@@ -125,7 +125,7 @@ func (c *cachedPrecompile) RunAppend(dst, input []byte) ([]byte, error) {
 // returns its own output, as it does without the cache.
 func (c *cachedPrecompile) runCached(dst, input []byte, appendOutput bool) ([]byte, error) {
 	in, ok := c.normalize(input)
-	if !ok || len(in) > maxCachedPrecompileInput || c.rejectsCheaply(in) {
+	if !ok || len(in) > maxCachedPrecompileInput {
 		return c.run(dst, input, appendOutput)
 	}
 	gas := c.RequiredGas(input)
@@ -158,15 +158,6 @@ func (c *cachedPrecompile) run(dst, input []byte, appendOutput bool) ([]byte, er
 	return append(dst, out...), nil
 }
 
-func (c *cachedPrecompile) rejectsCheaply(input []byte) bool {
-	switch c.PrecompiledContract.(type) {
-	case *ecrecover, *ecrecoverAccountCode:
-		return !validEcrecoverInput(common.RightPadBytes(input, ecRecoverInputLength))
-	default:
-		return false
-	}
-}
-
 func admit(key, gas uint64) bool {
 	if gas >= admitOnFirstMissGas {
 		return true
@@ -180,12 +171,12 @@ func admit(key, gas uint64) bool {
 }
 
 // precompileCacheKey returns how a cached precompile narrows its input to the bytes that decide the
-// result (inputs that narrow alike must run to the same output, and false rejects a length Run fails
-// on), or nil for a precompile that is not cached.
+// result (inputs that narrow alike must run to the same output, and false runs the input without the
+// cache), or nil for a precompile that is not cached.
 func precompileCacheKey(p PrecompiledContract) func([]byte) ([]byte, bool) {
 	switch p.(type) {
 	case *ecrecover, *ecrecoverAccountCode:
-		return zeroPaddedKey(ecRecoverInputLength)
+		return ecrecoverKey
 	case *bigModExp:
 		return modExpKey
 	case *bn254AddIstanbul, *bn254AddByzantium:
@@ -248,6 +239,14 @@ func zeroPaddedKey(prefix int) func([]byte) ([]byte, bool) {
 func bn254AddKey(input []byte) ([]byte, bool) {
 	in, _ := zeroPaddedKey(128)(input)
 	return in, len(in) > 64 && [64]byte(in[:64]) != [64]byte{}
+}
+
+// ecrecoverKey keeps a rejected input out of the cache: it answers faster than a lookup.
+func ecrecoverKey(input []byte) ([]byte, bool) {
+	if !validEcrecoverInput(common.RightPadBytes(input, ecRecoverInputLength)) {
+		return nil, false
+	}
+	return zeroPaddedKey(ecRecoverInputLength)(input)
 }
 
 const modExpHeaderLength = 96

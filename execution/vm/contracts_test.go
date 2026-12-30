@@ -877,6 +877,8 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 			{"empty", nil, false, false},
 		} {
 			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
+				_, keyed := precompileCacheKey(p)(tc.input)
+				require.Equal(t, tc.cached, keyed, "a rejected input must skip the cache lookup")
 				requireCached(t, p, tc.input, tc.output, tc.cached)
 			})
 		}
