@@ -170,11 +170,14 @@ type targetStateBuild struct {
 	err   error
 }
 
-// TargetCheckpointCached reports whether target can be served without a build. It fails for a target that this store
-// would not build either.
-func (f *ForkChoiceStore) TargetCheckpointCached(target solid.Checkpoint) (bool, error) {
+// CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
+// this store would not build either.
+func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
 	cached, err := f.cachedTargetCheckpointState(target)
-	return cached != nil, err
+	if cached == nil {
+		return nil, err
+	}
+	return cached.beaconCommittee, nil
 }
 
 func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {

@@ -20,7 +20,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"math"
 	"slices"
@@ -525,9 +524,14 @@ func (t *attestationTestSuite) TestElectraAttestationUsesTargetShuffling() {
 				t.Require().Equal(singleAttestation.CommitteeIndex, committeeIndex)
 				return []uint32{uint32(attester)}, headState.CommitteeCount(epoch), nil
 			}
-			t.mockForkChoice.TargetCheckpointCachedFn = func(target solid.Checkpoint) (bool, error) {
-				t.Require().Equal(data.Target, target)
-				return tc.cached, nil
+			if tc.cached {
+				t.mockForkChoice.CachedTargetCommitteesFn = func(target solid.Checkpoint) (forkchoice.TargetCommitteeView, error) {
+					return func(slot, committeeIndex uint64) ([]uint32, uint64) {
+						committee, committeesPerSlot, err := t.mockForkChoice.TargetBeaconCommitteeFn(target, slot, committeeIndex, nil)
+						t.Require().NoError(err)
+						return committee, committeesPerSlot
+					}, nil
+				}
 			}
 			t.addTargetShufflingAncestors(data)
 			t.mockForkChoice.Headers[data.BeaconBlockRoot].Slot += tc.blockOffset
@@ -837,8 +841,8 @@ func (t *attestationTestSuite) TestElectraAttestationWithUnavailableTargetIsIgno
 	_, slot, epoch := t.setupTargetShufflingAttestation(clparams.ElectraVersion)
 	data := t.targetShufflingAttestationData(slot, epoch)
 	t.addTargetShufflingAncestors(data)
-	t.mockForkChoice.TargetCheckpointCachedFn = func(solid.Checkpoint) (bool, error) {
-		return false, forkchoice.ErrTargetCheckpointUnavailable
+	t.mockForkChoice.CachedTargetCommitteesFn = func(solid.Checkpoint) (forkchoice.TargetCommitteeView, error) {
+		return nil, forkchoice.ErrTargetCheckpointUnavailable
 	}
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
 
@@ -999,23 +1003,38 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
-func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsTooOld(t *testing.T) {
+func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) {
 	cfg := forkBoundaryConfig(clparams.ElectraVersion)
 	head := state.New(&cfg)
 	require.NoError(t, head.SetSlot(mockSlot))
+	headRoot, finalizedRoot := common.Hash{1}, common.Hash{2}
 	sd := synced_data.NewSyncedDataManager(&cfg, true)
-	require.NoError(t, sd.OnOwnedHeadStateWithBlockRoot(head, common.Hash{1}))
-	newestRejected := cfg.MaxSeedLookahead + 1
-	for _, epochDelta := range []uint64{0, newestRejected, newestRejected + 1} {
-		t.Run(fmt.Sprintf("epochDelta=%d", epochDelta), func(t *testing.T) {
+	require.NoError(t, sd.OnOwnedHeadStateWithBlockRoot(head, headRoot))
+	for _, tc := range []struct {
+		name           string
+		headAncestor   common.Hash
+		finalizedEpoch uint64
+		ignored        bool
+	}{
+		{name: "head builds on the finalized checkpoint", headAncestor: finalizedRoot, finalizedEpoch: mockEpoch},
+		{name: "head on another branch", headAncestor: common.Hash{3}, finalizedEpoch: mockEpoch, ignored: true},
+		{name: "head state before the finalized checkpoint", headAncestor: finalizedRoot, finalizedEpoch: mockEpoch + 1, ignored: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			data := *attData
-			data.Slot += epochDelta * cfg.SlotsPerEpoch
+			data.Slot += 3 * cfg.SlotsPerEpoch
 			data.CommitteeIndex = 0
 			data.Target.Epoch = data.Slot / cfg.SlotsPerEpoch
 			fc := &mock_services.ForkChoiceStorageMock{
 				Headers:                  map[common.Hash]*cltypes.BeaconBlockHeader{data.BeaconBlockRoot: {Slot: data.Slot}},
-				Ancestors:                map[uint64]forkchoice.ForkChoiceNode{data.Slot: {Root: data.Target.Root}},
+				FinalizedCheckpointVal:   solid.Checkpoint{Epoch: tc.finalizedEpoch, Root: finalizedRoot},
 				HeadLacksTargetShuffling: true,
+				AncestorFn: func(root common.Hash, _ uint64) forkchoice.ForkChoiceNode {
+					if root == headRoot {
+						return forkchoice.ForkChoiceNode{Root: tc.headAncestor}
+					}
+					return forkchoice.ForkChoiceNode{Root: data.Target.Root}
+				},
 			}
 			svc := NewAttestationService(cancelledContext(t), fc, nil, clockAtSlot(&cfg, data.Slot, 0), sd, &cfg,
 				aggregateTestNetworkConfig, nil, nil, false)
@@ -1024,7 +1043,7 @@ func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadStateIsTooOld(t *testing
 				SingleAttestation: &solid.SingleAttestation{Data: &data},
 			})
 			require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
-			require.Equal(t, epochDelta > newestRejected, errors.Is(err, ErrIgnore), "%v", err)
+			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore), "%v", err)
 		})
 	}
 }
