@@ -114,6 +114,15 @@ func setupEVMTimeout(ctx context.Context, timeout time.Duration) (context.Contex
 	}
 }
 
+// requestGasBudget is the gas all calls of a request share, as in eth_simulateV1: return data costs
+// memory gas. --rpc.gascap=0 means no cap.
+func requestGasBudget(gasCap uint64) uint64 {
+	if gasCap == 0 {
+		return math.MaxUint64 / 2
+	}
+	return gasCap
+}
+
 func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateContext StateContext, stateOverride *ethapi.StateOverrides, timeoutMilliSecondsPtr *int64) (_ [][]map[string]any, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
 	if err := requireBlockSelector(simulateContext.BlockNumber); err != nil {
@@ -208,7 +217,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 	ctx, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress /* author */, chainConfig)
 
@@ -259,10 +268,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		}
 		txIndex++
 	}
-	gasBudget := api.GasCap // shared by the whole request, as in eth_simulateV1: return data costs memory gas
-	if gasBudget == 0 {
-		gasBudget = math.MaxUint64 / 2 // --rpc.gascap=0 means no cap
-	}
+	gasBudget := requestGasBudget(api.GasCap)
 	for bundleIdx, bundle := range bundles {
 		// first change blockContext
 		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash)); err != nil {

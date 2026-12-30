@@ -53,7 +53,7 @@ var (
 
 	// errStopToken is an internal token indicating interpreter loop termination,
 	// never returned to outside callers.
-	errStopToken = errors.New("stop token")
+	errStopToken = &loopSignal{"stop token"}
 	//
 	// ErrTransactionStateFailed indicates a fatal error when processing IBS
 	// requests
@@ -241,4 +241,13 @@ func vmErrorCodeFromErr(err error) int {
 
 		return VMErrorCodeUnknown
 	}
+}
+
+// loopSignal is a concrete pointer type, so err == errStopToken compiles to two word compares, not a runtime.ifaceeq call.
+type loopSignal struct{ msg string }
+
+func (s *loopSignal) Error() string { return s.msg }
+
+func stateFailed(err error) error {
+	return fmt.Errorf("%w: %w", ErrTransactionStateFailed, err)
 }

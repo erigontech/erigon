@@ -66,7 +66,7 @@ type Dump struct {
 type IteratorDump struct {
 	Root     string                         `json:"root"`
 	Accounts map[common.Address]DumpAccount `json:"accounts"`
-	Next     []byte                         `json:"next,omitempty"` // nil if no more accounts
+	Next     hexutil.Bytes                  `json:"next,omitempty"` // nil if no more accounts
 }
 
 // DumpCollector interface which the state trie calls during iteration
@@ -166,7 +166,7 @@ func (d *Dumper) DumpToCollector(ctx context.Context, c DumpCollector, excludeCo
 					return nil, err
 				}
 				if r != nil {
-					account.Code = r
+					account.Code = bytes.Clone(r)
 				}
 			}
 		}

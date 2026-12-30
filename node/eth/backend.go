@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -74,6 +73,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
@@ -176,6 +176,8 @@ type Ethereum struct {
 	syncPruneOrder     stagedsync.PruneOrder
 
 	downloaderClient dbservices.DownloaderClient
+	caplinMu         sync.Mutex
+	caplinErr        chan error
 
 	notifications *shards.Notifications
 
@@ -413,6 +415,7 @@ func New(
 	// that if so. Otherwise we need to generate a new genesis spec.
 	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, chainConfig, logger, segmentsBuildLimiter)
 	if err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
 	backend.blockSnapshots, backend.blockReader, backend.blockWriter = allSnapshots, blockReader, blockWriter
@@ -861,7 +864,7 @@ func New(
 	}
 
 	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
-	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	execWorkers := stagedsync.NewExecWorkerCache()
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
 		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
@@ -943,6 +946,7 @@ func New(
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
 	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+		backend.caplinErr = make(chan error, 1)
 		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		if caplinConfig.EnableEngineAPI {
@@ -961,7 +965,12 @@ func New(
 			eth1Getter := getters.NewExecutionSnapshotReader(ctx, blockReader, backend.chainDB)
 			if err := caplin1.RunCaplinService(ctx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter); err != nil {
 				if !errors.Is(err, context.Canceled) {
+					backend.caplinMu.Lock()
 					logger.Error("could not start caplin", "err", err)
+					if ctx.Err() == nil {
+						backend.caplinErr <- err
+					}
+					backend.caplinMu.Unlock()
 				}
 			}
 			ctxCancel()
@@ -1080,10 +1089,10 @@ func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 		if err != nil {
 			return err
 		}
-		// NonBlockingAcquire on the in-process connection so BeginRo fails
+		// RequestAcquire on the in-process connection so BeginRo fails
 		// fast (ErrServerOverloaded) instead of blocking MCP handlers when
 		// all DB read slots are held; node/rpcstack.go does the same for HTTP.
-		mcpClient := rpc.DialInProcWithContext(kv.WithNonBlockingAcquire(ctx), mcpSrv, s.logger)
+		mcpClient := rpc.DialInProcWithContext(kv.WithRequestAcquire(ctx), mcpSrv, s.logger)
 		s.mcpRPC = mcp.NewErigonMCPServer(mcpClient, config.Dirs.Log, true)
 		modules, err := mcpClient.SupportedModules()
 		if err != nil {
@@ -1345,7 +1354,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 			return nil, nil, nil, nil, err
 		}
 		if allSegmentsDownloadComplete {
-			_ = temporalDb.OpenStateSnapshots(ctx)
+			if err := temporalDb.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
+				agg.Close()
+				allSnapshots.Close()
+				return nil, nil, nil, nil, err
+			}
 			if err := temporalDb.BuildMissedAccessors(ctx, estimate.IndexSnapshot.Workers(), kv.SkipCoveredAccessors); err != nil { // before RPC serves state
 				return nil, nil, nil, nil, err
 			}
@@ -1439,7 +1452,7 @@ func (s *Ethereum) Start() error {
 	hook := stageloop.NewHook(s.sentryCtx, s.notifications, s.stagedSync, s.chainConfig, s.logger, stageLoopDispatcher, s.sentryProvider.Client.SetStatus, s.sentryProvider.StatusDataProvider, s.sentryProvider.ExecutionP2PPublisher, s.blockReader)
 
 	currentTDProvider := func() *uint256.Int {
-		currentTD, err := readCurrentTotalDifficulty(s.sentryCtx, s.chainDB, s.blockReader)
+		currentTD, err := readCurrentTotalDifficulty(context.Background(), s.chainDB, s.blockReader)
 		if err != nil {
 			panic(err)
 		}
@@ -1482,8 +1495,10 @@ func (s *Ethereum) Start() error {
 // Stop implements node.Service, terminating all internal goroutines used by the
 // Ethereum protocol.
 func (s *Ethereum) Stop() error {
+	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.
 	s.sentryCancel()
+	s.caplinMu.Unlock()
 	if s.unsubscribeEthstat != nil {
 		s.unsubscribeEthstat()
 	}
@@ -1565,6 +1580,10 @@ func (s *Ethereum) ChainDB() kv.RwDB {
 
 func (s *Ethereum) ChainConfig() *chain.Config {
 	return s.chainConfig
+}
+
+func (s *Ethereum) CaplinError() <-chan error {
+	return s.caplinErr
 }
 
 func (s *Ethereum) StagedSync() *stagedsync.Sync {

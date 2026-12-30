@@ -528,8 +528,8 @@ func (b *CachingBeaconState) GetAttestingIndicies(
 		committeeBits   = attestation.CommitteeBits
 		aggregationBits = attestation.AggregationBits
 		aggrBitsLen     = aggregationBits.Bits()
-		attesters       = []uint64{}
 	)
+	attesters := make([]uint64, 0, utils.BitsOnCount(aggregationBits.Bytes()))
 	committeeOffset := 0
 	for _, committeeIndex := range committeeBits.GetOnIndices() {
 		committee, err := b.GetBeaconCommitee(slot, uint64(committeeIndex))

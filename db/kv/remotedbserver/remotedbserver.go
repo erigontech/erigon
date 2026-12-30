@@ -26,7 +26,6 @@ import (
 	"reflect"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -40,18 +39,6 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/typesproto"
 )
-
-// MaxTxTTL - kv interface provide high-consistancy guaranties: Serializable Isolations Level https://en.wikipedia.org/wiki/Isolation_(database_systems)
-// But it comes with cost: DB will start grow if run too long read transactions (hours)
-// We decided limit TTL of transaction to `MaxTxTTL`
-//
-// It means you sill have `Serializable` if tx living < `MaxTxTTL`
-// You start have Read Committed Level if tx living > `MaxTxTTL`
-//
-// It's done by `renew` method: after `renew` call reader will see all changes committed after last `renew` call.
-//
-// Erigon has much Historical data - which is immutable: reading of historical data for hours still gives you consistent data.
-const MaxTxTTL = 60 * time.Second
 
 // KvServiceAPIVersion - use it to track changes in API
 // 1.1.0 - added pending transactions, add methods eth_getRawTransactionByHash, eth_retRawTransactionByBlockHashAndIndex, eth_retRawTransactionByBlockNumberAndIndex| Yes     |                                            |
@@ -71,7 +58,8 @@ const MaxTxTTL = 60 * time.Second
 // 7.3.2 - Add IndexJoin
 // 7.4.0 - Include block slots and completeness in state-change notifications
 // 7.5.0 - kv.TxLookup is keyed by ^(blockNum/1000) + txnHash
-var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 5, Patch: 0}
+// 7.5.1 - Tx keeps one view until rollback, view_id and history_files_generation are only in the first reply
+var KvServiceAPIVersion = &typesproto.VersionReply{Major: 7, Minor: 5, Patch: 1}
 
 type KvServer struct {
 	remoteproto.UnimplementedKVServer // must be embedded to have forward compatible implementations.
@@ -151,31 +139,6 @@ func (s *KvServer) begin(ctx context.Context) (id uint64, err error) {
 	return id, nil
 }
 
-// renew - rollback and begin tx without changing it's `id`
-func (s *KvServer) renew(ctx context.Context, id uint64) (err error) {
-	if s.trace {
-		s.logger.Info(fmt.Sprintf("[kv_server] renew %d %s\n", id, dbg.Stack()[:2]))
-	}
-	tx, ok := s.lookupTx(id)
-	if ok {
-		tx.Lock()
-		defer tx.Unlock()
-		tx.Rollback()
-	}
-	newTx, errBegin := s.kv.BeginTemporalRo(ctx) //nolint:gocritic // tx is stored in s.txs and rolled back by rollback(); defer would close it prematurely
-	if errBegin != nil {
-		return fmt.Errorf("kvserver: %w", errBegin)
-	}
-	if ok {
-		tx.TemporalTx = newTx
-		return nil
-	}
-	s.txsMapLock.Lock()
-	defer s.txsMapLock.Unlock()
-	s.txs[id] = &threadSafeTx{TemporalTx: newTx}
-	return nil
-}
-
 func (s *KvServer) rollback(id uint64) {
 	if s.trace {
 		s.logger.Info(fmt.Sprintf("[kv_server] rollback %d %s\n", id, dbg.Stack()[:2]))
@@ -185,6 +148,8 @@ func (s *KvServer) rollback(id uint64) {
 		tx.Lock()
 		defer tx.Unlock()
 		tx.Rollback() //nolint
+		// A `with` that found the tx before can still wait for its lock.
+		tx.TemporalTx = nil
 	}
 }
 
@@ -230,54 +195,37 @@ func (s *KvServer) with(id uint64, f func(kv.TemporalTx) error) error {
 			s.logger.Info(fmt.Sprintf("[kv_server] with %d unlock %s\n", id, dbg.Stack()[:2]))
 		}
 	}()
+	if tx.TemporalTx == nil {
+		return fmt.Errorf("txn %d already rollback", id)
+	}
 	return f(tx.TemporalTx)
 }
 
-type txViewStream struct {
-	remoteproto.KV_TxServer
-	viewID                 uint64
-	historyFilesGeneration *uint64
-}
-
-func (s *txViewStream) setView(tx kv.TemporalTx) {
-	s.viewID = tx.ViewID()
-	s.historyFilesGeneration = nil
-	if files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 }); ok {
-		s.historyFilesGeneration = new(files.HistoryFilesGeneration())
-	}
-}
-
-func (s *txViewStream) Send(pair *remoteproto.Pair) error {
-	pair.ViewId = s.viewID
-	pair.HistoryFilesGeneration = s.historyFilesGeneration
-	return s.KV_TxServer.Send(pair)
-}
-
 func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
-	viewStream := &txViewStream{KV_TxServer: stream}
-	stream = viewStream
 	id, errBegin := s.begin(stream.Context())
 	if errBegin != nil {
 		return fmt.Errorf("server-side error: %w", errBegin)
 	}
 	defer s.rollback(id)
 
+	opened := &remoteproto.Pair{TxId: id}
 	if err := s.with(id, func(tx kv.TemporalTx) error {
-		viewStream.setView(tx)
+		opened.ViewId = tx.ViewID()
+		if files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 }); ok {
+			opened.HistoryFilesGeneration = new(files.HistoryFilesGeneration())
+		}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("kvserver: %w", err)
 	}
-	if err := stream.Send(&remoteproto.Pair{TxId: id}); err != nil {
+	if err := stream.Send(opened); err != nil {
 		return fmt.Errorf("server-side error: %w", err)
 	}
 
 	var CursorID uint32
-	cursors := map[uint32]*cursorInfo{}
+	cursors := map[uint32]kv.Cursor{}
 
-	txTicker := time.NewTicker(MaxTxTTL)
-	defer txTicker.Stop()
-
+	// TODO: protect against client - which doesn't send any requests
 	// send all items to client, if k==nil - still send it to client and break loop
 	for {
 		in, recvErr := stream.Recv()
@@ -288,51 +236,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			return fmt.Errorf("server-side error: %w", recvErr)
 		}
 
-		// TODO: protect against client - which doesn't send any requests
-		select {
-		default:
-		case <-txTicker.C:
-			for _, c := range cursors { // save positions of cursor, will restore after Tx reopening
-				k, v, err := c.c.Current()
-				if err != nil {
-					return fmt.Errorf("kvserver: %w", err)
-				}
-				c.k = bytes.Clone(k)
-				c.v = bytes.Clone(v)
-			}
-
-			if err := s.renew(stream.Context(), id); err != nil {
-				return err
-			}
-			if err := s.with(id, func(tx kv.TemporalTx) error {
-				viewStream.setView(tx)
-				for _, c := range cursors { // restore all cursors position
-					var err error
-					c.c, err = tx.Cursor(c.bucket) //nolint:gocritic
-					if err != nil {
-						return err
-					}
-					var k []byte
-					if c.onRow {
-						if casted, ok := c.c.(kv.CursorDupSort); ok {
-							k, _, err = casted.SeekBothExact(c.k, c.v)
-						} else {
-							k, _, err = c.c.SeekExact(c.k)
-						}
-					}
-					if err != nil {
-						return fmt.Errorf("server-side error: %w", err)
-					}
-					c.onRow, c.lost = k != nil, k == nil
-				}
-				return nil
-			}); err != nil {
-				return err
-			}
-		}
-
-		var c kv.Cursor
-		cInfo, ok := cursors[in.Cursor]
+		c, ok := cursors[in.Cursor]
 		if !ok && in.Op != remoteproto.Op_OPEN && in.Op != remoteproto.Op_OPEN_DUP_SORT {
 			return fmt.Errorf("server-side error: unknown Cursor=%d, Op=%s", in.Cursor, in.Op)
 		}
@@ -349,10 +253,7 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &cursorInfo{
-				bucket: in.BucketName,
-				c:      c,
-			}
+			cursors[CursorID] = c
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
@@ -369,51 +270,36 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 			}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
 			}
-			cursors[CursorID] = &cursorInfo{
-				bucket: in.BucketName,
-				c:      c,
-			}
+			cursors[CursorID] = c
 			if err := stream.Send(&remoteproto.Pair{CursorId: CursorID}); err != nil {
 				return fmt.Errorf("kvserver: %w", err)
-			}
-			continue
-		case remoteproto.Op_CLOSE:
-			cInfo.c.Close()
-			delete(cursors, in.Cursor)
-			if err := stream.Send(&remoteproto.Pair{}); err != nil {
-				return fmt.Errorf("server-side error: %w", err)
 			}
 			continue
 		default:
 		}
 
-		if err := handleOp(cInfo, stream, in); err != nil {
+		var reply *remoteproto.Pair
+		if err := s.with(id, func(kv.TemporalTx) (err error) {
+			reply, err = handleOp(c, in)
+			return err
+		}); err != nil {
+			return fmt.Errorf("server-side error: %w", err)
+		}
+		if in.Op == remoteproto.Op_CLOSE {
+			delete(cursors, in.Cursor)
+		}
+		if err := stream.Send(reply); err != nil {
 			return fmt.Errorf("server-side error: %w", err)
 		}
 	}
 }
 
-type cursorInfo struct {
-	bucket string
-	c      kv.Cursor
-	k, v   []byte // fields to save current position of cursor - used when Tx reopen
-	onRow  bool
-	lost   bool
-}
-
-func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
-	switch in.Op {
-	case remoteproto.Op_FIRST, remoteproto.Op_LAST, remoteproto.Op_SEEK, remoteproto.Op_SEEK_BOTH, remoteproto.Op_SEEK_EXACT, remoteproto.Op_SEEK_BOTH_EXACT:
-		ci.onRow, ci.lost = false, false
-	default:
-		if ci.lost {
-			return fmt.Errorf("%s: cursor lost its position when the read transaction was renewed, open a new transaction", in.Op)
-		}
-	}
-	c := ci.c
+func handleOp(c kv.Cursor, in *remoteproto.Cursor) (*remoteproto.Pair, error) {
 	var k, v []byte
 	var err error
 	switch in.Op {
+	case remoteproto.Op_CLOSE:
+		c.Close()
 	case remoteproto.Op_FIRST:
 		k, v, err = c.First()
 	case remoteproto.Op_FIRST_DUP:
@@ -445,25 +331,12 @@ func handleOp(ci *cursorInfo, stream remoteproto.KV_TxServer, in *remoteproto.Cu
 	case remoteproto.Op_SEEK_BOTH_EXACT:
 		k, v, err = c.(kv.CursorDupSort).SeekBothExact(in.K, in.V)
 	default:
-		return fmt.Errorf("unknown operation: %s", in.Op)
+		return nil, fmt.Errorf("unknown operation: %s", in.Op)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	switch in.Op {
-	case remoteproto.Op_CURRENT, remoteproto.Op_FIRST_DUP, remoteproto.Op_LAST_DUP:
-	case remoteproto.Op_NEXT, remoteproto.Op_NEXT_NO_DUP:
-		_, dupSort := c.(kv.CursorDupSort)
-		ci.onRow = k != nil || (ci.onRow && !dupSort)
-	default:
-		ci.onRow = ci.onRow || k != nil || v != nil
-	}
-
-	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
-		return err
-	}
-
-	return nil
+	return &remoteproto.Pair{K: k, V: v}, nil
 }
 
 // SubscriptionReadyNotifier is an optional interface that KV_StateChangesServer

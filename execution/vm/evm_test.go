@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
@@ -626,7 +627,7 @@ func TestNestedCallsReuseOneFrameContext(t *testing.T) {
 	// distinguishes parking from a pool round-trip.
 	require.Contains(t, parked, nested[0], "the returned nested context parks on the EVM")
 	require.Nil(t, evm.spareFrame, "the outermost frame returns the spare context to the pool")
-	require.Nil(t, evm.frameStacks, "the outermost frame returns the operand stacks to the pool")
+	require.Nil(t, evm.callStack, "the outermost frame returns the call stack to the pool")
 }
 
 func TestOutermostFrameDropsLentOutput(t *testing.T) {
@@ -799,6 +800,53 @@ func TestZeroUnpricedBaseFee(t *testing.T) {
 			require.Equal(t, want, &got.BaseFee)
 		})
 	}
+}
+
+// A run that reads an unfinished write is cancelled at its next jump: the loop after the read does not finish and
+// the marker store after it does not run. A re-run once the write is done runs to the end.
+func TestSpeculativeRunStopsAtTheJumpAfterADependency(t *testing.T) {
+	t.Parallel()
+
+	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	other := common.HexToAddress("0x0b")
+	code := append([]byte{byte(PUSH20)}, other[:]...)
+	code = append(code,
+		byte(BALANCE), byte(POP), // reads the unfinished write
+		byte(PUSH1), 100, // loop counter
+		byte(JUMPDEST), byte(PUSH1), 1, byte(SWAP1), byte(SUB), byte(DUP1), byte(PUSH1), 25, byte(JUMPI),
+		byte(POP), byte(PUSH1), 1, byte(PUSH1), 1, byte(SSTORE), byte(STOP)) // marker: slot 1 = 1
+	marker := accounts.InternKey(common.BigToHash(common.Big1))
+
+	vmap := state.NewVersionMap(nil)
+	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), false)
+
+	run := func(inc state.Incarnation) (*state.TransactionState, mdgas.MdGas) {
+		ts := state.NewWithVersionMap(state.NewNoopReader(), vmap)
+		t.Cleanup(ts.Close)
+		ts.WithTxContext(1, 2)
+		ts.SetVersion(inc)
+		require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeUnspecified))
+		evm := NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		ts.SetCancel(evm.Cancel)
+		defer ts.SetCancel(nil)
+		_, left, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 1_000_000, State: 1_000_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+		return ts, left
+	}
+
+	ts, leftCancelled := run(0)
+	require.True(t, ts.HadInvalidRead())
+	v, err := ts.GetState(contract, marker)
+	require.NoError(t, err)
+	require.True(t, v.IsZero(), "the cancelled run stopped before the marker store")
+
+	vmap.WriteBalance(accounts.InternAddress(other), state.Version{TxIndex: 1}, *uint256.NewInt(7), true)
+	ts, leftFull := run(1)
+	require.False(t, ts.HadInvalidRead())
+	v, err = ts.GetState(contract, marker)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), v.Uint64(), "the re-run reaches the marker store")
+	require.Greater(t, leftCancelled.Execution, leftFull.Execution, "the cancelled run used less gas")
 }
 
 func TestZeroValueCallToCodeReadsNoCalleeBalance(t *testing.T) {
@@ -982,4 +1030,77 @@ func TestCreateDoesNotReadRuntimeCode(t *testing.T) {
 	reads := ts.Reads()
 	_, recorded := reads.GetCode(created)
 	require.False(t, recorded, "depositing runtime code must not depend on a prior bytecode read")
+}
+
+type staticCallTouchReader struct {
+	state.NoopReader
+	accounts map[accounts.Address]accounts.Account
+	code     map[accounts.Address][]byte
+}
+
+func (r *staticCallTouchReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	account, ok := r.accounts[addr]
+	if !ok {
+		return nil, nil
+	}
+	return &account, nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	return r.code[addr], nil
+}
+
+func (r *staticCallTouchReader) ReadAccountCodeSize(addr accounts.Address) (int, error) {
+	return len(r.code[addr]), nil
+}
+
+func TestStaticCallTouch(t *testing.T) {
+	absent := accounts.InternAddress(common.HexToAddress("0xabcdef"))
+	empty := accounts.InternAddress(common.HexToAddress("0xe0"))
+	contract := accounts.InternAddress(common.HexToAddress("0xc0"))
+	code := []byte{byte(STOP)}
+	contractAccount := accounts.NewAccount()
+	contractAccount.Nonce = 1
+	contractAccount.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+
+	run := func(t *testing.T, addr accounts.Address, aura bool) (*state.TransactionState, *state.WriteSet) {
+		ts := state.New(&staticCallTouchReader{
+			accounts: map[accounts.Address]accounts.Account{empty: accounts.NewAccount(), contract: contractAccount},
+			code:     map[accounts.Address][]byte{contract: code},
+		})
+		t.Cleanup(ts.Close)
+		evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+		evm.ChainRules().IsAura = aura
+		prepareTx(evm, ts, addr)
+		_, _, _, err := evm.StaticCall(accounts.ZeroAddress, addr, nil, mdgas.MdGas{Execution: 100_000})
+		require.NoError(t, err)
+		writes, err := ts.FinalizedWrites(evm.ChainRules())
+		require.NoError(t, err)
+		return ts, writes
+	}
+
+	for _, aura := range []bool{false, true} {
+		t.Run(fmt.Sprintf("absent account is not created, aura=%t", aura), func(t *testing.T) {
+			ts, _ := run(t, absent, aura)
+			exist, err := ts.Exist(absent)
+			require.NoError(t, err)
+			require.False(t, exist)
+		})
+	}
+	t.Run("existing empty account is removed", func(t *testing.T) {
+		_, writes := run(t, empty, false)
+		bal, ok := writes.GetBalance(empty)
+		require.True(t, ok && bal.Deletes())
+	})
+	t.Run("account with code is not touched", func(t *testing.T) {
+		ts, _ := run(t, contract, false)
+		reads := ts.Reads()
+		_, read := reads.GetBalance(contract)
+		require.False(t, read)
+	})
+	t.Run("absent AuRa system account is kept", func(t *testing.T) {
+		_, writes := run(t, params.SystemAddress, true)
+		_, ok := writes.GetAccountValues(params.SystemAddress)
+		require.True(t, ok)
+	})
 }

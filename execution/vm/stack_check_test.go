@@ -27,7 +27,9 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -108,7 +110,7 @@ func TestFastPathMatchesJumpTables(t *testing.T) {
 	t.Parallel()
 	// DUPs and PUSH3+ are closures, whose code pointers differ by inlining site,
 	// so they are checked by behaviour instead of by function identity.
-	tables := slices.Clone(forkInstructionSets)
+	tables := append(slices.Clone(forkInstructionSets), &proofInstructionSet)
 	for _, jt := range forkInstructionSets {
 		for eip := range activators {
 			cp := copyJumpTable(jt)
@@ -201,19 +203,36 @@ func TestRunIsGenerated(t *testing.T) {
 	require.NoError(t, err, string(out))
 }
 
-// TestRunHasNoJumpTable fails when Go compiles run's opcode switch to a jump
-// table, which it does once the cases are dense enough. The indirect jump made
-// the fast path slower than the compare tree.
-func TestRunHasNoJumpTable(t *testing.T) {
+// TestRunHasOnlyColdJumpTable fails when Go compiles run's hot opcode switch to a
+// jump table, which it does once the cases are dense enough: the indirect jump made
+// the fast path slower than the compare tree. The cold switch is a jump table by design
+// on the targets where Go makes them.
+func TestRunHasOnlyColdJumpTable(t *testing.T) {
+	src, err := os.ReadFile("vm_run_gen.go")
+	require.NoError(t, err)
+	coldLine := slices.IndexFunc(strings.Split(string(src), "\n"), func(l string) bool {
+		return strings.TrimSpace(l) == "switch coldCase[op] {"
+	}) + 1
+	require.Positive(t, coldLine)
 	// The test binary has no symbol table; the package archive keeps it.
 	pkg := filepath.Join(t.TempDir(), "vm.a")
-	out, err := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".").CombinedOutput()
+	// Flags such as -gcflags=-N or -spectre=ret turn jump tables off, from GOFLAGS or the go env file.
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", pkg, ".")
+	build.Env = append(os.Environ(), "GOFLAGS=", "GOENV=off")
+	out, err := build.CombinedOutput()
 	require.NoError(t, err, string(out))
 	out, err = exec.CommandContext(t.Context(), "go", "tool", "objdump", "-s", `vm\.\(\*EVM\)\.run$`, pkg).Output()
 	require.NoError(t, err)
 	require.Contains(t, string(out), "vm_run_gen.go")
-	tableJump := regexp.MustCompile(`(?m)\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
-	require.Empty(t, tableJump.FindString(string(out)), "run dispatches through a jump table")
+	tableJump := regexp.MustCompile(`(?m)^\s*vm_run_gen\.go:(\d+)\s.*\tJMP (0\(\w+\)\(\w+\*8\)|\(R\d+\))\s`)
+	jumps := tableJump.FindAllStringSubmatch(string(out), -1)
+	for _, j := range jumps {
+		require.Equal(t, strconv.Itoa(coldLine), j[1], "a jump table other than the cold switch")
+	}
+	// The targets where Go makes jump tables; the pattern above matches them.
+	if slices.Contains([]string{"amd64", "arm64", "loong64"}, runtime.GOARCH) {
+		require.Len(t, jumps, 1, "the cold switch is not a jump table")
+	}
 }
 
 // TestRunLoopHeadStoresNothing fails when Go spills run's loop-carried registers at
@@ -276,7 +295,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 	}
 	slowMask := tracing.NewOpcodeMask(slowOps...)
-	runOnce := func(code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
+	runOnce := func(jt *JumpTable, code, input []byte, gas uint64, traced, hooked bool) (string, []byte, uint64) {
 		var events []string
 		var cfg Config
 		if hooked {
@@ -302,6 +321,9 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			BlobHashes: []common.Hash{common.HexToHash("0x28"), common.HexToHash("0x29")},
 		}
 		evm := NewEVM(block, txCtx, ts, chain.AllProtocolChanges, cfg)
+		if jt != nil {
+			evm.jt = jt
+		}
 		c := NewContract(accounts.InternAddress(common.HexToAddress("0x0d")), accounts.InternAddress(common.HexToAddress("0x0e")), *uint256.NewInt(7))
 		c.Code = code
 		f := evm.run
@@ -311,7 +333,8 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		case hooked:
 			f = evm.runHooked
 		}
-		ret, left, used, err := f(c, mdgas.MdGas{Execution: gas}, input, false, hooked, false)
+		evm.pushFrame(STOP, c.caller, c.addr, mdgas.MdGas{Execution: gas}, 0, false, c, input, jt == &proofInstructionSet)
+		ret, left, used, err := f(hooked, false)
 		return fmt.Sprintf("ret=%x left=%d used=%+v err=%v events=%v", ret, left.Execution, used, err, events), ret, gas - left.Execution
 	}
 	t.Run("calldataload", func(t *testing.T) {
@@ -349,7 +372,7 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		for _, tc := range callDataLoadOffsets {
 			for _, traced := range []bool{false, true} {
-				_, got, _ := runOnce(callDataLoad(tc.offset), calldata, 100, traced, false)
+				_, got, _ := runOnce(nil, callDataLoad(tc.offset), calldata, 100, traced, false)
 				require.Equal(t, wantCallDataLoad(tc.offset), got, "%s traced=%v", tc.name, traced)
 			}
 		}
@@ -494,10 +517,10 @@ func TestRunMatchesRunTraced(t *testing.T) {
 		}
 		programs[fmt.Sprintf("random%d", i)] = prog(b)
 	}
-	t.Run("existing", func(t *testing.T) {
+	checkPrograms := func(t *testing.T, jt *JumpTable, programs map[string][]byte) {
 		for name, code := range programs {
 			const plenty = 1_000_000
-			_, _, cost := runOnce(code, nil, plenty, true, false)
+			_, _, cost := runOnce(jt, code, nil, plenty, true, false)
 			budgets := []uint64{plenty, cost / 2, cost - 1, cost, cost + 1}
 			if cost < 2000 {
 				for gas := range cost + 2 {
@@ -506,12 +529,31 @@ func TestRunMatchesRunTraced(t *testing.T) {
 			}
 			for _, gas := range budgets {
 				for _, hooked := range []bool{false, true} {
-					want, _, _ := runOnce(code, nil, gas, true, hooked)
-					got, _, _ := runOnce(code, nil, gas, false, hooked)
+					want, _, _ := runOnce(jt, code, nil, gas, true, hooked)
+					got, _, _ := runOnce(jt, code, nil, gas, false, hooked)
 					require.Equal(t, want, got, "%s at gas %d hooked %v", name, gas, hooked)
 				}
 			}
 		}
+	}
+	t.Run("existing", func(t *testing.T) { checkPrograms(t, nil, programs) })
+	t.Run("proof", func(t *testing.T) {
+		staticCall := func(target int) []byte {
+			return prog(pushes(3), PUSH0, PUSH0, PUSH0, PUSH0, PUSH1, target, GAS, STATICCALL)
+		}
+		proofs := map[string][]byte{
+			"arith":    programs["arith"],
+			"memory":   programs["memory"],
+			"loop":     programs["loop"],
+			"identity": staticCall(4),
+			"contract": staticCall(0x42),
+		}
+		for op := range fastPathOps {
+			if undefined(&proofInstructionSet[op]) {
+				proofs[op.String()] = prog(pushes(17), op)
+			}
+		}
+		checkPrograms(t, &proofInstructionSet, proofs)
 	})
 }
 
@@ -547,7 +589,7 @@ func TestRunTakesCopyFastPath(t *testing.T) {
 				if traced {
 					f = evm.runTraced
 				}
-				_, _, _, err := f(contract, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+				_, _, _, err := runFrom(evm, f, contract, mdgas.MdGas{Execution: 100_000}, nil, false)
 				if traced {
 					require.ErrorIs(t, err, errJumpTable)
 				} else {
@@ -585,7 +627,7 @@ func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
 						}
 						evm.jt, f = &jt, evm.run
 					}
-					ret, _, _, err := f(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+					ret, _, _, err := runFrom(evm, f, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 					if op == RETURNDATACOPY {
 						require.ErrorIs(t, err, ErrReturnDataOutOfBounds)
 						return
@@ -611,9 +653,9 @@ func TestRunTakesMstore8FastPath(t *testing.T) {
 	evm.jt = &jt
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0xab, byte(PUSH1), 31, byte(MSTORE8)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	require.NoError(t, err)
-	_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err = runFrom(evm, evm.runTraced, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	require.ErrorIs(t, err, errJumpTable)
 }
 
@@ -633,9 +675,9 @@ func TestRunTakesMemoryGrowFastPath(t *testing.T) {
 		evm.jt = &jt
 		c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 		c.Code = code
-		_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 		require.NoError(t, err, "%s", op)
-		_, _, _, err = evm.runTraced(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+		_, _, _, err = runFrom(evm, evm.runTraced, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 		require.ErrorIs(t, err, errJumpTable, "%s", op)
 		ts.Close()
 	}
@@ -649,7 +691,7 @@ func TestRunRejectsMcopyBeforeCancun(t *testing.T) {
 	evm.jt = &shanghaiInstructionSet
 	c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	c.Code = []byte{byte(PUSH1), 32, byte(PUSH1), 0, byte(MSTORE), byte(PUSH1), 0, byte(PUSH1), 0, byte(PUSH1), 0, byte(MCOPY)}
-	_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+	_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 	var invalid *ErrInvalidOpCode
 	require.ErrorAs(t, err, &invalid)
 }
@@ -666,10 +708,16 @@ func TestRunRejectsFastOpsBeforeTheirFork(t *testing.T) {
 			evm.jt = jt
 			c := NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 			c.Code = append(bytes.Repeat([]byte{byte(PUSH1), 1}, 16), byte(op))
-			_, _, _, err := evm.run(c, mdgas.MdGas{Execution: 100_000}, nil, false, false, false)
+			_, _, _, err := runFrom(evm, evm.run, c, mdgas.MdGas{Execution: 100_000}, nil, false)
 			ts.Close()
 			var invalid *ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalid, "%s", op)
 		}
 	}
+}
+
+// runFrom pushes c as Run does and runs it with loop, one of run, runHooked and runTraced.
+func runFrom(evm *EVM, loop func(debug, trace bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error), c *Contract, gas mdgas.MdGas, input []byte, debug bool) ([]byte, mdgas.MdGas, mdgas.MdGasUsage, error) {
+	evm.pushFrame(STOP, c.caller, c.addr, gas, 0, false, c, input, false)
+	return loop(debug, false)
 }

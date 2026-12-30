@@ -371,7 +371,7 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 			require.Equal(t, PendingSubPool, mt.currentSubPool)
 			require.Equal(t, PendingSubPool, pool.byHash[string(successor.IDHash[:])].currentSubPool)
 			generation := pool.stateGeneration
-			reservation := pool.frameReservations[sender]
+			reservation := frameReservations(pool)[sender]
 			readErr := errors.New("state read failed")
 			coreDB := pool._chainDB
 			pool._chainDB = stateReadHookDB{coreDB, func() error {
@@ -397,12 +397,12 @@ func TestFramePoolParksAroundFailedStateRead(t *testing.T) {
 			require.NoError(t, err)
 			require.Zero(t, count, "failed recovery must leave frames unselectable")
 			require.Same(t, mt, pool.byHash[string(frame.IDHash[:])])
-			require.Equal(t, reservation, pool.frameReservations[sender])
+			require.Equal(t, reservation, frameReservations(pool)[sender])
 
 			pool.ethBackend.(*frameValidationBackend).valid = false
 			require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 			require.NotContains(t, pool.byHash, string(frame.IDHash[:]))
-			require.Empty(t, pool.frameReservations)
+			require.Empty(t, frameReservations(pool))
 		})
 	}
 }
@@ -419,7 +419,7 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
 	mt := pool.byHash[string(frame.IDHash[:])]
 	require.Equal(t, PendingSubPool, mt.currentSubPool)
-	reservation := pool.frameReservations[sender]
+	reservation := frameReservations(pool)[sender]
 
 	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
 	require.Equal(t, initial.ChangeBatch[0].BlockHeight, change.ChangeBatch[0].BlockHeight)
@@ -437,7 +437,7 @@ func TestFramePoolFailedBlockUpdateBlocksSelection(t *testing.T) {
 	require.True(t, pool.stateViewStale)
 	require.Zero(t, mt.currentSubPool)
 	require.Same(t, mt, pool.byHash[string(frame.IDHash[:])])
-	require.Equal(t, reservation, pool.frameReservations[sender])
+	require.Equal(t, reservation, frameReservations(pool)[sender])
 }
 
 func TestFramePoolAdmissionRejectsDuringStateRecovery(t *testing.T) {
@@ -508,7 +508,7 @@ func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	reservation := pool.frameReservations[sender]
+	reservation := frameReservations(pool)[sender]
 
 	backend.onValidate = pool.MarkStateStale
 	backend.err = context.DeadlineExceeded
@@ -521,14 +521,14 @@ func TestFramePoolRevalidationDefersDuringStateRecovery(t *testing.T) {
 	})
 	require.True(t, pool.stateViewStale)
 	require.Zero(t, pool.byHash[string(frame.IDHash[:])].currentSubPool)
-	require.Equal(t, reservation, pool.frameReservations[sender])
+	require.Equal(t, reservation, frameReservations(pool)[sender])
 
 	backend.onValidate, backend.err = nil, nil
 	change := newBlockChangeForAccounts(common.Hash{2}, 0, sender)
 	require.NoError(t, pool.OnNewBlock(ctx, change, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	require.False(t, pool.stateViewStale)
 	require.Equal(t, PendingSubPool, pool.byHash[string(frame.IDHash[:])].currentSubPool)
-	require.Equal(t, reservation, pool.frameReservations[sender])
+	require.Equal(t, reservation, frameReservations(pool)[sender])
 	require.Len(t, backend.calls, 3)
 }
 

@@ -337,6 +337,10 @@ func TestSeedEmptyRemovals_BaseReadErrorFails(t *testing.T) {
 	vm := NewVersionMap(bal)
 	boom := errors.New("boom")
 	require.ErrorIs(t, vm.SeedEmptyRemovals(true, false, &failingBaseReader{err: boom}), boom)
+
+	bal[0].BalanceChanges = append(bal[0].BalanceChanges, &types.BalanceChange{Index: 2, Value: *uint256.NewInt(7)})
+	vm = NewVersionMap(bal)
+	require.ErrorIs(t, vm.SeedEmptyRemovals(true, false, &failingBaseReader{err: boom}), boom)
 }
 
 // A drained account reads as absent until a refund or re-creation makes it

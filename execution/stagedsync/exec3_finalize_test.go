@@ -1713,8 +1713,6 @@ func coinbaseTipResult(coinbase accounts.Address, tip uint64) (*execResult, *exe
 	return result, task
 }
 
-// A tip reviving a coinbase destroyed earlier in the block must shadow the
-// pre-destruct nonce left in the version map, or the commitment resurrects it.
 func TestCalcFees_RevivedCoinbaseShadowsStaleNonce(t *testing.T) {
 	t.Parallel()
 	coinbase := fAddr("coinbase")
@@ -1732,6 +1730,12 @@ func TestCalcFees_RevivedCoinbaseShadowsStaleNonce(t *testing.T) {
 	nonce, ok := writes.GetNonce(coinbase)
 	require.True(t, ok, "the revival shadows the stale nonce")
 	require.Equal(t, uint64(0), nonce.Val)
+
+	writes, err = result.calcFees(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsAmsterdam: true})
+	require.NoError(t, err)
+	_, ok = writes.GetNonce(coinbase)
+	require.False(t, ok)
+	requireFeeCredit(t, writes, coinbase, 1_000)
 }
 
 // The burnt-fee twin of TestCalcFees_RevivedCoinbaseShadowsStaleNonce.
@@ -1754,6 +1758,12 @@ func TestCalcFees_RevivedBurntRecipientShadowsStaleNonce(t *testing.T) {
 	nonce, ok := writes.GetNonce(burnt)
 	require.True(t, ok, "the revival shadows the stale nonce")
 	require.Equal(t, uint64(0), nonce.Val)
+
+	writes, err = result.calcFees(task, vm, newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true, IsAmsterdam: true})
+	require.NoError(t, err)
+	_, ok = writes.GetNonce(burnt)
+	require.False(t, ok)
+	requireFeeCredit(t, writes, burnt, 1_000)
 }
 
 // A burnt-fee recipient destroyed earlier in the block and redeployed by this tx keeps
@@ -1809,7 +1819,6 @@ func TestCalcFees_RevivedCoinbaseKeepsStorageForLaterTxs(t *testing.T) {
 	require.Equal(t, *uint256.NewInt(7), got)
 }
 
-// destroyedOut is a worker write-set that removed addr and stamped a non-empty code hash.
 func destroyedOut(addr accounts.Address, version state.Version, codeHash accounts.CodeHash) *state.WriteSet {
 	out := &state.WriteSet{}
 	out.SetEmptyRemoval(addr, version)
@@ -1818,6 +1827,27 @@ func destroyedOut(addr accounts.Address, version state.Version, codeHash account
 		Val:         codeHash,
 	})
 	return out
+}
+
+func requireFeeCredit(t *testing.T, writes *state.WriteSet, addr accounts.Address, amount uint64) {
+	t.Helper()
+	balance := findBalance(writes, addr)
+	require.NotNil(t, balance)
+	require.Equal(t, *uint256.NewInt(amount), balance.Val)
+}
+
+func TestCalcFees_EmptyCodeHashDoesNotBurnCredit(t *testing.T) {
+	t.Parallel()
+	coinbase, burnt := fAddr("coinbase"), fAddr("burnt")
+	result, task := coinbaseTipResult(coinbase, 11)
+	result.ExecutionResult.BurntContractAddress = burnt
+	result.ExecutionResult.FeeBurnt = *uint256.NewInt(17)
+	result.TxOut = destroyedOut(coinbase, task.Version(), accounts.EmptyCodeHash)
+	result.TxOut.MergeFrom(destroyedOut(burnt, task.Version(), accounts.EmptyCodeHash))
+	writes, err := result.calcFees(task, state.NewVersionMap(nil), newMapStateReader(), &chain.Rules{IsSpuriousDragon: true, IsLondon: true})
+	require.NoError(t, err)
+	requireFeeCredit(t, writes, coinbase, 11)
+	requireFeeCredit(t, writes, burnt, 17)
 }
 
 func requireContractRemoval(t *testing.T, writes *state.WriteSet, addr accounts.Address) {

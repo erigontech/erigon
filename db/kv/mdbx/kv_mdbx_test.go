@@ -35,6 +35,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
@@ -124,6 +125,21 @@ func iteration(t *testing.T, c kv.RwCursorDupSort, start []byte, val []byte) ([]
 	return keys, values
 }
 
+// A served request and a caller that must not wait are both refused at the read-tx limit of a local database.
+func TestBeginRoRefusesAtReadTxLimit(t *testing.T) {
+	db := mdbx.New(dbcfg.ChainDB, log.New()).InMem(t.TempDir()).RoTxsLimiter(concurrent.NewSemaphore(1)).MustOpen()
+	defer db.Close()
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = db.BeginRo(kv.WithRequestAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+	_, err = db.BeginRo(kv.WithNonBlockingAcquire(ctx)) //nolint:gocritic // the limiter refuses the tx.
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+}
+
 func TestSeekBothRange(t *testing.T) {
 	_, _, c := BaseCase(t)
 
@@ -201,6 +217,52 @@ func TestRange(t *testing.T) {
 		}
 		require.Equal(t, 2, cnt)
 	})
+}
+
+func TestRangeDupSortReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Put("Table", []byte("key4"), []byte{}))
+	require.NoError(t, tx.Put("Table", []byte{}, []byte("empty")))
+	require.NoError(t, tx.Commit())
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		key  []byte
+		from []byte
+		asc  order.By
+		want []string
+	}{
+		{nil, nil, order.Asc, nil},
+		{nil, []byte("e"), order.Desc, nil},
+		{[]byte{}, nil, order.Asc, []string{"empty"}},
+		{[]byte{}, []byte("e"), order.Desc, []string{"empty"}},
+		{[]byte("key1"), nil, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key1"), []byte("value1.2"), order.Asc, []string{"value1.3"}},
+		{[]byte("key1"), []byte("value1"), order.Desc, []string{"value1.3", "value1.1"}},
+		{[]byte("key1"), []byte("value1.2"), order.Desc, []string{"value1.1"}},
+		{[]byte("key1"), []byte("z"), order.Asc, nil},
+		{[]byte("key1"), []byte("a"), order.Desc, nil},
+		{[]byte("key2"), []byte("value"), order.Asc, nil},
+		{[]byte("key2"), []byte("value"), order.Desc, nil},
+		{[]byte("key1"), []byte{}, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key4"), nil, order.Asc, []string{""}},
+	} {
+		t.Run(fmt.Sprintf("%#v/%#v/%t", tc.key, tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.RangeDupSort("Table", tc.key, tc.from, nil, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, want := range tc.want {
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, tc.key, k)
+				require.Equal(t, want, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
 }
 
 func TestRangeDupSort(t *testing.T) {

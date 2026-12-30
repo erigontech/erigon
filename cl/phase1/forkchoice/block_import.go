@@ -178,18 +178,14 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 	f.participation.Add(prepared.participationEpoch, prepared.participation)
 	f.preverifiedSizes.Add(blockRoot, prepared.preverifiedSizes)
 	f.finalityCheckpoints.Add(blockRoot, prepared.finalityCheckpoints)
-	if err := f.addPendingConsolidations(blockRoot, postState.PendingConsolidations()); err != nil {
-		return false, err
+	f.addPendingConsolidations(blockRoot, postState.PendingConsolidations())
+	f.addPendingDeposits(blockRoot, postState.PendingDeposits())
+	f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals())
+	proposerLookahead := prepared.proposerLookahead
+	if parentLookahead, ok := f.proposerLookahead.Peek(block.ParentRoot); ok && bytes.Equal(parentLookahead.Bytes(), proposerLookahead.Bytes()) {
+		proposerLookahead = parentLookahead
 	}
-	if err := f.addPendingDeposits(blockRoot, postState.PendingDeposits()); err != nil {
-		return false, err
-	}
-	if err := f.addPendingPartialWithdrawals(blockRoot, postState.PendingPartialWithdrawals()); err != nil {
-		return false, err
-	}
-	if _, ok := f.proposerLookahead.Get(blockEpoch); !ok {
-		f.proposerLookahead.Add(blockEpoch, prepared.proposerLookahead)
-	}
+	f.proposerLookahead.Add(blockRoot, proposerLookahead)
 	f.totalActiveBalances.Add(blockRoot, prepared.totalActiveBalance)
 	// Update checkpoints
 	f.updateCheckpoints(prepared.finalityCheckpoints.currentJustifiedCheckpoint, prepared.finalityCheckpoints.finalizedCheckpoint)
@@ -211,6 +207,12 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		source := &blockAttestationSource{state: postState, root: blockRoot, attestingIndices: prepared.attestingIndices[i]}
 		if err := f.onAttestationLocked(attestation, true, source); err != nil {
 			log.Debug("[OnBlock] block attestation not applied", "slot", block.Slot, "err", err)
+		}
+		return true
+	})
+	block.Body.AttesterSlashings.Range(func(_ int, slashing *cltypes.AttesterSlashing, _ int) bool {
+		if err := f.onBlockAttesterSlashingLocked(slashing, blockVersion, block.Slot); err != nil {
+			log.Debug("[OnBlock] block attester slashing not applied", "slot", block.Slot, "err", err)
 		}
 		return true
 	})
