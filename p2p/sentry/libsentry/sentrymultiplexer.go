@@ -60,6 +60,20 @@ func NewSentryMultiplexer(clients []sentryproto.SentryClient) *sentryMultiplexer
 	return mux
 }
 
+// PeerEventSources lets peer tracking and inbound messages reconnect per sentry.
+// Keep the shared protocol cache used by the multiplexer's message routing.
+func PeerEventSources(s sentryproto.SentryClient) []sentryproto.SentryClient {
+	m, ok := s.(*sentryMultiplexer)
+	if !ok || len(m.clients) <= 1 {
+		return []sentryproto.SentryClient{s}
+	}
+	sources := make([]sentryproto.SentryClient, len(m.clients))
+	for i := range m.clients {
+		sources[i] = &sentryMultiplexer{clients: m.clients[i : i+1]}
+	}
+	return sources
+}
+
 // fanOut calls call concurrently on every client whose negotiated protocol is
 // at least minProtocol (noProtocol admits clients that have not handshaken
 // yet) and feeds each reply to collect (may be nil) under a shared mutex. A
@@ -548,6 +562,10 @@ func (m *sentryMultiplexer) PeerById(ctx context.Context, in *sentryproto.PeerBy
 }
 
 func (m *sentryMultiplexer) PeerEvents(ctx context.Context, in *sentryproto.PeerEventsRequest, opts ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+	// Report open errors directly. The tracker starts replay on the first usable event.
+	if len(m.clients) == 1 {
+		return m.clients[0].PeerEvents(ctx, in, opts...)
+	}
 	return streamFanIn(ctx, m.clients,
 		func(gctx context.Context, client *client) (sentryproto.Sentry_PeerEventsClient, error) {
 			return client.PeerEvents(gctx, in, opts...)
