@@ -20,9 +20,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -112,6 +114,9 @@ func TestCheckKviKeySize(t *testing.T) {
 		}
 	}
 	t.Run("oversized", checkOversized)
+	sc.SampleRatio = 0
+	t.Run("skipped oversized", checkOversized)
+	sc.SampleRatio = 1
 
 	d, err := seg.NewDecompressor(path)
 	require.NoError(t, err)
@@ -183,6 +188,36 @@ func TestCheckKviTruncatedData(t *testing.T) {
 				for _, failFast := range []bool{true, false} {
 					_, err := CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
 					require.ErrorIs(t, err, ErrIntegrity, "ratio %g failFast %t", ratio, failFast)
+				}
+			}
+		})
+	}
+}
+
+func TestCheckKviInvalidSkipLengths(t *testing.T) {
+	positions := []byte{5, 0, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1}
+	header := make([]byte, 32)
+	binary.BigEndian.PutUint64(header, 2)
+	binary.BigEndian.PutUint64(header[24:], uint64(len(positions)))
+	for _, tc := range []struct {
+		name  string
+		words []byte
+	}{
+		{"key", []byte{0, 0, 1}},
+		{"value", []byte{1, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "v2.1-commitment.0-1.kv")
+			require.NoError(t, os.WriteFile(path, slices.Concat(header, positions, tc.words), 0o600))
+			writeKvi(t, path, false, kviWorkItem{nil, 0})
+			for _, ratio := range []float64{0, 1} {
+				for _, failFast := range []bool{false, true} {
+					t.Run(fmt.Sprintf("ratio=%g/failFast=%t", ratio, failFast), func(t *testing.T) {
+						count, err := CheckKvi(t.Context(), path+"i", path, seg.CompressKeys, SamplerCfg{SampleRatio: ratio}, failFast, log.New())
+						require.ErrorIs(t, err, ErrIntegrity)
+						require.ErrorContains(t, err, "unreadable "+tc.name)
+						require.Zero(t, count)
+					})
 				}
 			}
 		})
