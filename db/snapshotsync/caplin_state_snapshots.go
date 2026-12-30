@@ -692,9 +692,6 @@ func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, fro
 			if err != nil {
 				return err
 			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
 			if k == nil || bytes.Compare(k, last) > 0 {
 				return nil
 			}
