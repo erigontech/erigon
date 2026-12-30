@@ -2718,10 +2718,9 @@ type addrReader struct {
 	paths uint16
 }
 
-// A path of 16 or more would make pathBit 0 and hide its readers from every writer.
+// A path of 16 or more would shift a dependency-mask bit out of uint16 and hide its readers
+// from every writer.
 const _ uint16 = 1 << state.CreateContractPath
-
-func pathBit(p state.AccountPath) uint16 { return 1 << p }
 
 func cmpReaderTx(r addrReader, tx int) int { return cmp.Compare(r.tx, tx) }
 
