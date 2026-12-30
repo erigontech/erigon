@@ -578,7 +578,6 @@ func (ii *InvertedIndex) openDirtyFiles(ctx context.Context, dataEntries, access
 // visibleFile is like filesItem but only for good/visible files (indexed, not overlaped, not marked for deletion, etc...)
 // it's ok to store visibleFile in array
 type visibleFile struct {
-	getter     *seg.Getter
 	reader     *recsplit.IndexReader
 	startTxNum uint64
 	endTxNum   uint64

@@ -117,6 +117,20 @@ func joinFlags(lists ...[]cli.Flag) (res []cli.Flag) {
 
 // This needs to run *after* subcommand arguments are parsed, in case they alter root flags like data dir.
 func commonBeforeSnapshotCommand(ctx context.Context, cliCtx *cli.Command) (context.Context, error) {
+	if cliCtx.Name == "ls" {
+		dir := cliCtx.String(utils.DataDirFlag.Name)
+		if _, err := os.Stat(dir); err != nil {
+			if os.IsNotExist(err) {
+				return ctx, fmt.Errorf("datadir does not exist: %s", dir)
+			}
+			return ctx, err
+		}
+		if !slices.ContainsFunc(cliCtx.FlagNames(), func(name string) bool { return strings.HasPrefix(name, "log.dir.") }) {
+			if err := cliCtx.Set(logging.LogDirDisableFlag.Name, "true"); err != nil {
+				return ctx, err
+			}
+		}
+	}
 	go mem.LogMemStats(ctx, log.New())
 	go disk.UpdateDiskStats(ctx, log.New())
 	_, err := debug.SetupSimple(ctx, cliCtx, true /* rootLogger */)
@@ -151,8 +165,7 @@ var snapshotCommand = cli.Command{
 		{
 			Name: "ls",
 			Action: func(ctx context.Context, c *cli.Command) error {
-				dirs := datadir.New(c.String(utils.DataDirFlag.Name))
-				return doLS(ctx, dirs)
+				return doLS(ctx, datadir.Open(c.String(utils.DataDirFlag.Name)))
 			},
 			Usage: "List all files with their words count",
 			Flags: joinFlags([]cli.Flag{
