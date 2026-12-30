@@ -406,7 +406,7 @@ func (c *Compressor) Compress() error {
 	if err := cf.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpFileName, c.outputFile); err != nil {
+	if err := dir.RenameFile(tmpFileName, c.outputFile); err != nil {
 		return fmt.Errorf("renaming: %w", err)
 	}
 

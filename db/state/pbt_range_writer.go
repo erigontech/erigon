@@ -1226,8 +1226,8 @@ func (w *PBinRangeWriter) buildFiles(ctx context.Context, state []byte) error {
 	cleanup := func() {
 		for i := range plans {
 			plans[i].static.CleanupOnError()
-			_ = dir.RemoveFile(plans[i].valuesPath)
-			_ = dir.RemoveFile(plans[i].kviPath)
+			_ = dir.RemoveShared(plans[i].valuesPath)
+			_ = dir.RemoveShared(plans[i].kviPath)
 			_ = dir.RemoveFile(plans[i].idtPath)
 		}
 		w.closeRanges()
@@ -1310,10 +1310,11 @@ func (w *PBinRangeWriter) buildFiles(ctx context.Context, state []byte) error {
 	}
 	w.aggregator.dirtyFilesLock.Lock()
 	defer w.aggregator.dirtyFilesLock.Unlock()
+	var retired retiredFiles
 	for i := range plans {
-		domain.integrateDirtyFiles(plans[i].static, w.ranges[i].start, w.ranges[i].end)
+		retired = append(retired, domain.integrateDirtyFiles(plans[i].static, w.ranges[i].start, w.ranges[i].end)...)
 	}
-	w.aggregator.recalcVisibleFiles(nil)
+	w.aggregator.recalcVisibleFiles(retired)
 	return nil
 }
 

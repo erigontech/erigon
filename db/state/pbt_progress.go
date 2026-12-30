@@ -17,8 +17,8 @@
 package state
 
 import (
+	"io/fs"
 	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -137,9 +137,6 @@ func NewPBTProgress(config PBTProgressConfig) *PBTProgress {
 	if config.Interval <= 0 {
 		config.Interval = PBTProgressInterval
 	}
-	if config.Interval <= 0 {
-		config.Interval = 30 * time.Second
-	}
 	now := time.Now()
 	progress := &PBTProgress{
 		logger:   config.Logger,
@@ -213,9 +210,14 @@ func pbtHeapBytes() uint64 {
 	return alloc
 }
 
-func pbtDirSize(root string) uint64 {
+func pbtDirSize(path string) uint64 {
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return 0
+	}
+	defer root.Close()
 	var total uint64
-	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+	_ = fs.WalkDir(root.FS(), ".", func(_ string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}

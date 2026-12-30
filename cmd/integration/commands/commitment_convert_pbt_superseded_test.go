@@ -48,7 +48,7 @@ func supersededSnapshotFiles(t *testing.T, dirs datadir.Dirs) []string {
 		_ = filepath.WalkDir(root, func(p string, e fs.DirEntry, err error) error {
 			if err == nil && !e.IsDir() {
 				rel, _ := filepath.Rel(dirs.Snap, p)
-				out = append(out, rel)
+				out = append(out, filepath.ToSlash(rel))
 			}
 			return nil
 		})

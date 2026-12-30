@@ -1126,7 +1126,7 @@ func (rs *RecSplit) Build(ctx context.Context) error {
 		return err
 	}
 
-	if err := os.Rename(rs.indexF.Name(), rs.filePath); err != nil {
+	if err := dir.RenameFile(rs.indexF.Name(), rs.filePath); err != nil {
 		rs.logger.Warn("[index] rename", "file", rs.indexF.Name(), "err", err)
 		return err
 	}

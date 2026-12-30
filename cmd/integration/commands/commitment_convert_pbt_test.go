@@ -34,7 +34,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -52,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -1067,10 +1067,10 @@ func TestConvertPBTCRejectsChangedStateRecord(t *testing.T) {
 	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
 	source, _ := newPBTConversionSource(t)
 	output := filepath.Join(t.TempDir(), "output")
-	err := convertPBTWithOptions(t.Context(), source.DataDir, output, true, "", log.New(), pbtConvertHooks{afterOutput: func() error {
+	err := convertPBTWithOptions(t.Context(), source.DataDir, output, true, "", log.New(), pbtConvertHooks{afterSourcePoint: func() error {
 		return corruptPBTDomain(t.Context(), source.Dirs, kv.CommitmentDomain)
 	}})
-	require.ErrorContains(t, err, "C-e commitment state")
+	require.ErrorContains(t, err, "C-e commitment state is (1, 6), want (1, 7)")
 }
 
 func TestConvertPBTManifestCoversSelectedFiles(t *testing.T) {
@@ -1122,7 +1122,6 @@ func addPBTSourcePastPointFile(t *testing.T, source pbtConversionSource, address
 
 type pbtDomainRow struct {
 	key, value []byte
-	stamp      uint64
 }
 
 func corruptPBTDomain(ctx context.Context, dirs datadir.Dirs, domain kv.Domain) error {
@@ -1184,119 +1183,60 @@ func rewritePBTDomain(ctx context.Context, dirs datadir.Dirs, domain kv.Domain, 
 		return err
 	}
 	configurePBTSourceVariant(settings)
-	prefix := "convert-pbt-corrupt-chaindata-"
-	if domain == kv.CommitmentDomain {
-		prefix = "convert-pbt-corrupt-state-chaindata-"
-	}
-	rawPath, err := os.MkdirTemp("", prefix)
+	paths, err := filepath.Glob(filepath.Join(dirs.SnapDomain, "*-"+domain.String()+".0-1.kv"))
 	if err != nil {
 		return err
 	}
-	defer func() { _ = dir.RemoveAll(rawPath) }()
-	rawDB, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(rawPath).Open(ctx)
+	if len(paths) != 1 {
+		return fmt.Errorf("expected one %s segment, got %v", domain, paths)
+	}
+	cfg := statecfg.Schema.GetDomainCfg(domain)
+	input, err := seg.NewDecompressor(paths[0])
 	if err != nil {
 		return err
 	}
-	if err := rawDB.Update(ctx, func(tx kv.RwTx) error {
-		if err := rawdbv3.TxNums.Append(tx, 0, 0); err != nil {
-			return err
-		}
-		return rawdbv3.TxNums.Append(tx, 1, 7)
-	}); err != nil {
-		rawDB.Close()
-		return err
+	reader := seg.NewReader(input.MakeGetter(), cfg.Compression)
+	var rows []pbtDomainRow
+	for reader.HasNext() {
+		key, _ := reader.Next(nil)
+		value, _ := reader.Next(nil)
+		rows = append(rows, pbtDomainRow{bytes.Clone(key), bytes.Clone(value)})
 	}
-	agg, err := dbstate.New(dirs).WithErigonDBSettings(settings).Logger(log.New()).Open(ctx)
-	if err != nil {
-		rawDB.Close()
-		return err
-	}
-	if err := agg.OpenFolder(rawDB); err != nil {
-		agg.Close()
-		rawDB.Close()
-		return err
-	}
-	at := agg.BeginFilesRo()
-	it, err := at.DebugRangeLatestFromFiles(domain, nil, nil, kv.Unlim)
-	if err != nil {
-		at.Close()
-		agg.Close()
-		rawDB.Close()
-		return err
-	}
-	iter := it.(*dbstate.DomainLatestIterFile)
-	rows := make([]pbtDomainRow, 0)
-	for iter.HasNext() {
-		key, value, nextErr := iter.Next()
-		if nextErr != nil {
-			iter.Close()
-			at.Close()
-			agg.Close()
-			rawDB.Close()
-			return nextErr
-		}
-		stamp := uint64(7)
-		if domain == kv.CommitmentDomain {
-			stamp = iter.Stamp()
-		}
-		rows = append(rows, pbtDomainRow{key: bytes.Clone(key), value: bytes.Clone(value), stamp: stamp})
-	}
-	iter.Close()
-	at.Close()
-	agg.Close()
-	rawDB.Close()
+	input.Close()
 	if err := mutate(&rows); err != nil {
 		return err
 	}
-	if err := removePBTOutputDomainFilesForHook(dirs, domain.String()); err != nil {
-		return err
-	}
-	rawDB, err = mdbx.New(dbcfg.ChainDB, log.New()).Path(rawPath).Open(ctx)
+	output, err := seg.NewCompressor(ctx, domain.String(), paths[0], dirs.Tmp, cfg.CompressCfg, log.LvlDebug, log.New())
 	if err != nil {
 		return err
 	}
-	defer rawDB.Close()
-	agg, err = dbstate.New(dirs).WithErigonDBSettings(settings).Logger(log.New()).Open(ctx)
+	defer output.Close()
+	writer := seg.NewWriter(output, cfg.Compression)
+	for _, row := range rows {
+		if _, err := writer.Write(row.key); err != nil {
+			return err
+		}
+		if _, err := writer.Write(row.value); err != nil {
+			return err
+		}
+	}
+	if err := output.Compress(); err != nil {
+		return err
+	}
+	for _, ext := range []string{"kvi", "bt", "kvei"} {
+		if err := dir.RemoveFilesByMask(filepath.Join(dirs.SnapDomain, "*-"+domain.String()+".0-1."+ext)); err != nil {
+			return err
+		}
+	}
+	agg, err := dbstate.NewPBTStateAggregator(dirs, settings, log.New()).Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer agg.Close()
-	if err := agg.OpenFolder(rawDB); err != nil {
+	if err := agg.OpenFolder(nil); err != nil {
 		return err
 	}
-	db, err := dbtemporal.New(rawDB, agg, nil)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	tx, err := db.BeginTemporalRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	cfg := commitment.DefaultTrieConfig()
-	cfg.Variant = commitment.VariantBinPatriciaTrie
-	if domain == kv.CommitmentDomain {
-		cfg.Variant = commitment.VariantCommitmentV3
-	}
-	cfg.EnableTrieWarmup = false
-	domains, err := execctx.NewSharedDomains(ctx, tx, log.New(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(domain), execctx.WithoutCommitmentSeek())
-	if err != nil {
-		return err
-	}
-	defer domains.Close()
-	for _, row := range rows {
-		if err := domains.DomainPut(domain, tx, row.key, row.value, row.stamp, nil); err != nil {
-			return err
-		}
-	}
-	if err := domains.Flush(ctx, tx); err != nil {
-		return err
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	return agg.BuildFiles2(ctx, db, 0, 1, math.MaxUint64, false)
+	return agg.BuildMissedAccessors(ctx, nil, 1)
 }
 
 func TestRequirePBinSourceFilesEnd(t *testing.T) {
@@ -1307,30 +1247,6 @@ func TestRequirePBinSourceFilesEnd(t *testing.T) {
 	require.NoError(t, requirePBinSourceFilesEnd(dirs, 8, 7))
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v1.0-storage.1-2.kv"), nil, 0o644))
 	require.ErrorContains(t, requirePBinSourceFilesEnd(dirs, 8, 7), "state files from step 1 hold writes past conversion txNum 7")
-}
-
-func removePBTOutputDomainFilesForHook(dirs datadir.Dirs, domain string) error {
-	for _, root := range []string{dirs.SnapDomain, dirs.SnapHistory, dirs.SnapIdx, dirs.SnapAccessors} {
-		if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if errors.Is(walkErr, os.ErrNotExist) {
-					return nil
-				}
-				return walkErr
-			}
-			if entry.IsDir() {
-				return nil
-			}
-			parsed, _, ok := snaptype.ParseFileName(root, entry.Name())
-			if ok && parsed.TypeString == domain {
-				return dir.RemoveFile(path)
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func TestConvertPBTRemovesFilesStartingAfterConversionPoint(t *testing.T) {
@@ -2131,7 +2047,7 @@ func TestPBTFileStagesReportIntermediateProgress(t *testing.T) {
 	previousInterval := dbstate.PBTProgressInterval
 	var logs pbtLogBuffer
 	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	dbstate.PBTProgressInterval = time.Nanosecond
+	dbstate.PBTProgressInterval = 0
 	t.Cleanup(func() {
 		log.Root().SetHandler(previousHandler)
 		dbstate.PBTProgressInterval = previousInterval

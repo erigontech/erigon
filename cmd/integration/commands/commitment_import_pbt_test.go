@@ -280,9 +280,10 @@ func TestImportPBTRecoveryKeepsMarkerWhenFileCleanupFails(t *testing.T) {
 		PreviousSettings: &dbstate.ErigonDBSettings{TrieVariant: &previousVariant},
 	}
 	require.NoError(t, dbstate.WritePBTImportMarker(dirs, marker))
-	require.NoError(t, os.Chmod(dirs.SnapDomain, 0o500))
-	t.Cleanup(func() { _ = os.Chmod(dirs.SnapDomain, 0o755) })
-	require.Error(t, recoverPBTImportSettings(dirs, marker.Settings, marker))
+	sidecar := file + ".torrent"
+	require.NoError(t, os.Mkdir(sidecar, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(sidecar, "keep"), nil, 0o644))
+	require.ErrorContains(t, recoverPBTImportSettings(dirs, marker.Settings, marker), sidecar)
 	got, err := dbstate.ReadPBTImportMarker(dirs)
 	require.NoError(t, err)
 	require.Equal(t, marker, got)

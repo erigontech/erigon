@@ -23,7 +23,6 @@ import (
 	"sort"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -240,7 +239,7 @@ func TestVerifyPBinDomainReportsProgress(t *testing.T) {
 	previousInterval := state.PBTProgressInterval
 	var logs bytes.Buffer
 	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	state.PBTProgressInterval = time.Nanosecond
+	state.PBTProgressInterval = 0
 	t.Cleanup(func() {
 		log.Root().SetHandler(previousHandler)
 		state.PBTProgressInterval = previousInterval

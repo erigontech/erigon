@@ -67,8 +67,22 @@ func TestPBTImportMarkerAtomicReplacementIgnoresTargetMode(t *testing.T) {
 	old := &PBTImportMarker{SnapshotPath: "/tmp/old", SnapshotHash: "old", Files: []string{"old"}, Settings: &ErigonDBSettings{TrieVariant: &variant, TrieHash: &hash}}
 	newMarker := &PBTImportMarker{SnapshotPath: "/tmp/new", SnapshotHash: "new", Files: []string{"new"}, Settings: &ErigonDBSettings{TrieVariant: &variant, TrieHash: &hash}}
 	require.NoError(t, WritePBTImportMarker(dirs, old))
-	require.NoError(t, os.Chmod(PBTImportMarkerPath(dirs), 0o444))
+	path := PBTImportMarkerPath(dirs)
+	require.NoError(t, os.Chmod(path, 0o444))
+	previous := path + ".previous"
+	require.NoError(t, os.Link(path, previous))
 	require.NoError(t, WritePBTImportMarker(dirs, newMarker))
+	f, err := os.Open(previous)
+	require.NoError(t, err)
+	defer f.Close()
+	info, err := f.Stat()
+	require.NoError(t, err)
+	require.Zero(t, info.Mode().Perm()&0o200)
+	var original PBTImportMarker
+	found, err := readPBTMarker(previous, &original)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Equal(t, old, &original)
 	got, err := ReadPBTImportMarker(dirs)
 	require.NoError(t, err)
 	require.Equal(t, newMarker, got)

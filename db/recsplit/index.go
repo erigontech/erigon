@@ -31,6 +31,7 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mmap"
 	"github.com/erigontech/erigon/db/datastruct/fusefilter"
@@ -124,7 +125,7 @@ func OpenIndex(indexFilePath string) (_ *Index, err error) {
 		fileName: fName,
 	}
 
-	idx.f, err = os.Open(indexFilePath)
+	idx.f, err = dir.OpenShared(indexFilePath)
 	if err != nil {
 		return nil, err
 	}

@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 )
 
@@ -48,3 +49,26 @@ func (f pbinRangeWriterVisibleFile) Fullpath() string         { return f.path }
 func (f pbinRangeWriterVisibleFile) StartRootNum() uint64     { return f.start }
 func (f pbinRangeWriterVisibleFile) EndRootNum() uint64       { return f.end }
 func (f pbinRangeWriterVisibleFile) Version() version.Version { return version.V2_0 }
+
+func TestPBinRangeWriterRetiresReplacedFiles(t *testing.T) {
+	previous := statecfg.ExperimentalHexBinCommitment
+	statecfg.ExperimentalHexBinCommitment = true
+	t.Cleanup(func() { statecfg.ExperimentalHexBinCommitment = previous })
+	_, agg := testDbAndAggregatorv3(t, 8)
+	build := func() {
+		writer, err := NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 7)
+		require.NoError(t, err)
+		require.NoError(t, writer.buildFiles(t.Context(), nil))
+	}
+	build()
+	reader := agg.BeginFilesRo()
+	defer reader.Close()
+	files := agg.d[kv.CommitmentBinDomain].dirtyFiles.Items()
+	require.Len(t, files, 1)
+	old := files[0]
+	defer old.closeFiles()
+	build()
+	require.True(t, old.decompressor.IsOpen())
+	reader.Close()
+	require.Empty(t, old.FilePaths(agg.dirs.Snap))
+}

@@ -64,6 +64,7 @@ var (
 )
 
 type pbtConvertHooks struct {
+	afterSourcePoint     func() error
 	afterOutput          func() error
 	standalone           func(datadir.Dirs) error
 	rangeWriterLimits    *dbstate.PBinRangeWriterLimits
@@ -193,6 +194,11 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		point, err = readPBinSourcePoint(ctx, sourceDirs, sourceSettings, keepHex, logger)
 		if err != nil {
 			return err
+		}
+		if hooks.afterSourcePoint != nil {
+			if err := hooks.afterSourcePoint(); err != nil {
+				return err
+			}
 		}
 	}
 	var resumeBase pbtResumeBase

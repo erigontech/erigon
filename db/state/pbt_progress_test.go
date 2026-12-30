@@ -56,7 +56,7 @@ func TestPBTPartitionWriteProgressCountsEachOpOnce(t *testing.T) {
 	previousInterval := PBTProgressInterval
 	var logs bytes.Buffer
 	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	PBTProgressInterval = time.Nanosecond
+	PBTProgressInterval = 0
 	t.Cleanup(func() {
 		log.Root().SetHandler(previous)
 		PBTProgressInterval = previousInterval

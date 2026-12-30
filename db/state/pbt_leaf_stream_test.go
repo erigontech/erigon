@@ -21,7 +21,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -311,7 +310,7 @@ func TestPBinLeafProgressAllocatedBytes(t *testing.T) {
 	})
 	require.NoError(t, agg.BuildFiles(db, 2*pbinLeafStreamStepSize, collateAll))
 	previousInterval := state.PBTProgressInterval
-	state.PBTProgressInterval = time.Nanosecond
+	state.PBTProgressInterval = 0
 	t.Cleanup(func() { state.PBTProgressInterval = previousInterval })
 	previousHandler := log.Root().GetHandler()
 	var logs bytes.Buffer

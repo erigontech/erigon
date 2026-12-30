@@ -31,7 +31,6 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -308,7 +307,7 @@ func TestPBTProgressCoversConvertAndAttach(t *testing.T) {
 	log.Root().SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
 	t.Cleanup(func() { log.Root().SetHandler(previousHandler) })
 	previousInterval := state.PBTProgressInterval
-	state.PBTProgressInterval = time.Nanosecond
+	state.PBTProgressInterval = 0
 	t.Cleanup(func() { state.PBTProgressInterval = previousInterval })
 	source, _ := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
@@ -983,12 +982,12 @@ func buildPBTTestErigon(t *testing.T) string {
 	workingDir, err := os.Getwd()
 	require.NoError(t, err)
 	root := filepath.Join(workingDir, "..", "..", "..")
-	binary := filepath.Join(t.TempDir(), "erigon")
-	command := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "./cmd/erigon")
+	binDir := t.TempDir()
+	command := exec.CommandContext(t.Context(), "go", "build", "-o", binDir, "./cmd/erigon")
 	command.Dir = root
 	output, err := command.CombinedOutput()
 	require.NoError(t, err, "go build ./cmd/erigon: %s", output)
-	return binary
+	return filepath.Join(binDir, "erigon")
 }
 
 func TestAdoptPBTFilesKeepsTorrentSidecarsWithBytes(t *testing.T) {

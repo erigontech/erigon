@@ -21,6 +21,8 @@ package dir
 import (
 	"errors"
 	"os"
+	"path/filepath"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -37,4 +39,36 @@ func ReadDir(name string) ([]os.DirEntry, error) {
 		}
 	}
 	return files, err
+}
+
+func renameAtomic(tmpPath, path string) error {
+	err := os.Rename(tmpPath, path)
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return err
+	}
+	src, srcErr := windows.UTF16PtrFromString(tmpPath)
+	name, nameErr := windows.UTF16FromString(filepath.Base(path))
+	if srcErr != nil || nameErr != nil || len(name) > windows.MAX_PATH {
+		return err
+	}
+	h, openErr := windows.CreateFile(src, windows.DELETE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if openErr != nil {
+		return err
+	}
+	defer func() { _ = windows.CloseHandle(h) }()
+	info := struct {
+		Flags          uint32
+		RootDirectory  windows.Handle
+		FileNameLength uint32
+		FileName       [windows.MAX_PATH]uint16
+	}{
+		Flags:          windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS | windows.FILE_RENAME_IGNORE_READONLY_ATTRIBUTE,
+		FileNameLength: uint32(len(name)-1) * 2,
+	}
+	copy(info.FileName[:], name)
+	const fileRenameInformationEx = 65
+	if renameErr := windows.NtSetInformationFile(h, &windows.IO_STATUS_BLOCK{}, (*byte)(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)), fileRenameInformationEx); renameErr != nil {
+		return err
+	}
+	return nil
 }
