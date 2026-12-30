@@ -1987,6 +1987,39 @@ func TestRangeAsOf_ValuesMatchHistorySeek(t *testing.T) {
 	})
 }
 
+func TestRangeAsOf_DBLowerBound(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			db, h := filledHistoryValues(t, large, map[string][]upd{
+				"\x01\xff": {{txNum: 1}, {txNum: 3, value: []byte("before")}},
+				"\x02\x00": {{txNum: 1}, {txNum: 3, value: []byte("after")}},
+			})
+			hc := h.beginForTests()
+			defer hc.Close()
+
+			tx := beginRo(t, db)
+			for _, tc := range []struct {
+				from         string
+				keys, values [][]byte
+			}{
+				{"\x01\xff", [][]byte{{1, 0xff}, {2, 0}}, [][]byte{[]byte("before"), []byte("after")}},
+				{"\x01\xff\x00", [][]byte{{2, 0}}, [][]byte{[]byte("after")}},
+				{"\x02\x00\x00", nil, nil},
+			} {
+				t.Run(fmt.Sprintf("from=%x", tc.from), func(t *testing.T) {
+					it, err := hc.RangeAsOf(t.Context(), 2, []byte(tc.from), nil, order.Asc, kv.Unlim, tx)
+					require.NoError(t, err)
+					defer it.Close()
+					keys, values, err := stream.ToArrayKV(it)
+					require.NoError(t, err)
+					require.Equal(t, tc.keys, keys)
+					require.Equal(t, tc.values, values)
+				})
+			}
+		})
+	}
+}
+
 // TestRangeAsOf_DBIteratorSkipsFileRange verifies that the DB iterator in
 // RangeAsOf does not read entries within the file range. After collating files,
 // we insert a fake DB-only key with a txNum inside the file range. Without the

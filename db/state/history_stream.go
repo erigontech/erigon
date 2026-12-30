@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
@@ -247,31 +248,33 @@ func (hi *HistoryRangeAsOfDB) advance() (err error) {
 }
 
 func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
+	key := hi.nextKey
 	var seek []byte
 	var err error
 	if hi.valsC == nil {
 		if hi.valsC, err = hi.roTx.Cursor(hi.valsTable); err != nil {
 			return err
 		}
-		firstKey, _, err := hi.valsC.Seek(hi.from)
+		key, _, err = hi.valsC.Seek(hi.from)
 		if err != nil {
 			return err
 		}
-		if firstKey == nil {
+		if key == nil {
 			hi.nextKey = nil
 			return nil
 		}
-		seek = append(bytes.Clone(firstKey[:len(firstKey)-8]), hi.startTxKey[:]...)
-	} else {
-		next, ok := kv.NextSubtree(hi.nextKey)
-		if !ok {
-			hi.nextKey = nil
-			return nil
-		}
-
-		seek = next
-		seek = append(seek, hi.startTxKey[:]...)
+		key = key[:len(key)-8]
 	}
+	if hi.nextKey != nil || bytes.Compare(key, hi.from) < 0 {
+		seek, err = etl.NextKey(key)
+		if err != nil {
+			hi.nextKey = nil
+			return nil
+		}
+	} else {
+		seek = bytes.Clone(key)
+	}
+	seek = append(seek, hi.startTxKey[:]...)
 	for k, v, err := hi.valsC.Seek(seek); k != nil; k, v, err = hi.valsC.Seek(seek) {
 		if err != nil {
 			return err
