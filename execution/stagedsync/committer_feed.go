@@ -20,6 +20,7 @@ import (
 	"math"
 	"slices"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -42,8 +43,9 @@ func (cc *commitmentCalculator) prefetchBAL(list types.BlockAccessList) {
 			hash = cc.touchHash(address[:])
 			cc.queueBranch(hash, nil)
 		} else {
-			address, slot := a.Value(), k.Value()
-			cc.queueBranch(hash, cc.touchHash(slices.Concat(address[:], slot[:])))
+			slot := k.Value()
+			slotHash := crypto.Keccak256Hash(slot[:])
+			cc.queueBranch(hash, slotHash[:])
 		}
 	}
 }
