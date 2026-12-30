@@ -329,7 +329,7 @@ func (ibs *IntraBlockState) Reset() {
 	ibs.txIndex = 0
 	ibs.sdProbeEpoch++
 	ibs.accessList.Reset()
-	clear(ibs.transientStorage)
+	ibs.ClearTransientStorage()
 	ibs.SetVersionMap(NewVersionMap(nil))
 	ibs.noConflictDetection = false
 	ibs.noOrigins = false
@@ -1779,6 +1779,16 @@ func (ibs *IntraBlockState) GetTransientState(addr accounts.Address, key Transie
 	return ibs.transientStorage.Get(addr, key)
 }
 
+func (ibs *IntraBlockState) ClearTransientStorage() {
+	clear(ibs.transientStorage)
+}
+
+func (ibs *IntraBlockState) IsolateTransientStorage() func() {
+	prev := ibs.transientStorage
+	ibs.transientStorage = newTransientStorage()
+	return func() { ibs.transientStorage = prev }
+}
+
 // create records the creation of addr into the version map and journal.
 // hadPrevious means the account resolved to a live record (a cross-tx-destructed
 // account resolves to nil), so the create is a reset whose fields the journal
@@ -2422,7 +2432,7 @@ func (ibs *IntraBlockState) Prepare(rules *chain.Rules, sender, coinbase account
 		}
 	}
 	// Reset transient storage at the beginning of transaction execution
-	clear(ibs.transientStorage)
+	ibs.ClearTransientStorage()
 	ibs.reads.access = nil
 	ibs.recordAccess = true
 
