@@ -4,34 +4,283 @@ description: "The downloader module: fetching and verifying Erigon snapshots fro
 sidebar_position: 4
 ---
 
-
 # Downloader
 
-The Downloader is a service responsible for seeding and downloading historical data using the BitTorrent protocol. Data is stored in the form of immutable `.seg` files, known as **snapshots**. The Ethereum core instructs the Downloader to download specific files, identified by their unique info hashes, which include both block headers and block bodies. The Downloader then communicates with the BitTorrent network to retrieve the necessary files, as specified by the Ethereum core.
+The Downloader is a service responsible for seeding and downloading historical data using the BitTorrent protocol. Data is stored as immutable `.seg` files, known as **snapshots**. Erigon instructs the Downloader to download specific files, identified by their info hashes (block headers and bodies). The Downloader then communicates with the BitTorrent network to retrieve the requested files.
 
 :::warning
 **Info**: While all Erigon components are separable and can be run on different machines, the Downloader must run on the same machine as Erigon to be able to share downloaded and seeded files.
 :::
 
-For a comprehensive understanding of the Downloader's functionality, configuration, and usage, please refer to [./cmd/downloader/readme.md](https://github.com/erigontech/erigon/blob/main/cmd/downloader/readme.md) with the following key topics:
+## Snapshots overview
 
-1. **Snapshots overview**: An introduction to snapshots, their benefits, and how they are created and used in Erigon.
-2. **Starting Erigon with snapshots support**: Instructions on how to start Erigon with snapshots support, either by default or as a separate process.
-3. **Creating new networks or bootnodes**: A guide on how to create new networks or bootnodes, including creating new snapshots and starting the Downloader.
-4. **Architecture**: An overview of the Downloader's architecture, including how it works with Erigon and the different ways .torrent files can be created.
-5. **Utilities**: A list of available utilities, including `torrent_cat`, `torrent_magnet`, and `torrent_clean`.
-6. **Remote manifest verify**: Instructions on how to verify that remote webseeds have available manifests and all manifested files are available.
-7. **Faster rsync**: Tips on how to use `rsync` for faster file transfer.
-8. **Release details**: Information on how to start automatic commits of new hashes to the `master` branch.
-9. **Creating a seedbox**: A guide on how to create a seedbox to support a new network or type of snapshots.
+- **What are snapshots?** Snapshots are a way to store "cold" data outside the main database. They are not temporary files: they are a frozen database that stores old blocks/history. They are a building block for syncing an archive node without executing all blocks from genesis.
+- **When are snapshots created?** Blocks older than 90K (`FullImmutabilityThreshold`) are moved from the DB to files in the background.
+- **Where are snapshots stored?** In `datadir/snapshots` (you can symlink or mount it to a cheaper disk).
+- **When are snapshots pulled?** Erigon downloads snapshots only once when creating a node. All other files are self-generated.
+- **How does it benefit new nodes?** P2P and Beacon networks may not have enough good peers for old data (no incentives). StageSenders results are included in block snapshots, so a new node can skip them.
+- **How does it benefit the network?** Serving immutable snapshots can use cheaper infrastructure (BitTorrent/S3/R2, etc.) because there is no incentive. Also, the Beacon network is poor at serving old data.
+- **How does it benefit current nodes?** Erigon's DB is one large file (up to multiple TB on NVMe), which is not friendly for maintenance. Snapshots allow separating hot and cold data. Erigon2 moved only blocks to snapshots, but Erigon3 also moves cold latest state and state history, so a new node does not need to re-exec all blocks from genesis.
 
-Some of the key sections in the documentation include:
+### Snapshots directory structure
 
-* **How to create new snapshots**: Instructions on how to create new snapshots, including using the `seg` command and creating .torrent files.
-* **How to start the Downloader**: Instructions on how to start the Downloader, either as a separate process or as part of Erigon.
-* **How to verify .seg files**: Instructions on how to verify that .seg files have the same checksum as the current .torrent files.
+The downloader maintains data files in the `datadir/snapshots` directory. Files in subdirectories are also data files.
 
-By referring to the embedded documentation file, you can gain a deeper understanding of the Downloader's capabilities and how to effectively utilize it in your Erigon setup.
+- `preverified.toml` is created when all snapshots described by snapshot hash files are downloaded and verified. It contains the hashes of snapshot files that were fully synced. It is used as a marker for whether initial sync is/has completed. Removing this file causes the downloader to sync to the latest published snapshot hashes.
+- `.torrent` files are created for each snapshot file. During initial sync this is only created after the file is completely downloaded, to avoid locking to a version of a file that can't be completed.
+- `.part` files are created for snapshot files that haven't finished downloading. This prevents other components from accessing data that the downloader hasn't finished downloading.
+
+## Start Erigon with snapshots support
+
+As with many other Erigon components (txpool, sentry, RPC daemon), the downloader may be built into Erigon or run as a separate process.
+
+```shell
+# 1. Downloader by default runs inside Erigon, by the `--snapshots` flag:
+erigon --snapshots --datadir=<your_datadir>
+```
+
+```shell
+# 2. It's possible to start Downloader as an independent process, by `--snapshots --downloader.api.addr=127.0.0.1:9093` flags:
+make erigon downloader
+
+# Start downloader (can limit network usage by 512mb/sec: --torrent.download.rate=512mb --torrent.upload.rate=512mb)
+downloader --downloader.api.addr=127.0.0.1:9093 --torrent.port=42068 --datadir=<your_datadir> --chain=<chain>
+# --downloader.api.addr - is for internal communication with Erigon
+# --torrent.port=42068  - is for public BitTorrent protocol listen
+
+# Erigon on startup sends the list of .torrent files to Downloader and waits for 100% download completion
+erigon --snapshots --downloader.api.addr=127.0.0.1:9093 --datadir=<your_datadir>
+```
+
+Use `--snap.keepblocks=true` to keep retired blocks in the DB.
+
+Any network/chain can start with snapshot sync:
+
+- The node will download only snapshots registered in https://github.com/erigontech/erigon-snapshot.
+- The node will move old blocks from DB to snapshots of 1K blocks size, then merge snapshots to bigger ranges, up to 500K blocks, then automatically start seeding new snapshots.
+
+The `--snapshots` flag is compatible with the `--prune` flag.
+
+## How to create new network or bootnode
+
+```shell
+# Need to create new snapshots and start seeding them
+
+# Create new snapshots (can change snapshot size by: --from=0 --to=1_000_000 --segment.size=500_000)
+# It will dump blocks from Database to .seg files:
+erigon snapshots retire --datadir=<your_datadir>
+
+# Create .torrent files (you can think about them as "checksum")
+downloader torrent_create --datadir=<your_datadir>
+
+# output format is compatible with https://github.com/erigontech/erigon-snapshot
+downloader torrent_hashes --datadir=<your_datadir> --chain=<chain>
+
+# show diff vs currently released .toml (one line per entry: CHANGED/ADDED/REMOVED <file> <hash>)
+downloader torrent_hashes --datadir=<your_datadir> --chain=<chain> --diff
+
+# Start downloader (read all .torrent files, and download/seed data)
+downloader --downloader.api.addr=127.0.0.1:9093 --datadir=<your_datadir>
+```
+
+Additional info:
+
+```shell
+# Snapshots creation does not require a fully-synced Erigon - a few first stages are enough. For example:
+STOP_AFTER_STAGE=Senders ./build/bin/erigon --snapshots=false --datadir=<your_datadir>
+# But for security - better have a fully-synced Erigon
+
+# Erigon can use snapshots only after indexing them. Erigon will automatically index them, but you can also run (this step is not required for seeding):
+erigon seg index --datadir=<your_datadir>
+```
+
+## Architecture
+
+The Downloader works based on `<your_datadir>/snapshots/*.torrent` files. Such files can be created 4 ways:
+
+- Erigon can do a gRPC call `downloader.Download(list_of_hashes)`, it will trigger creation of `.torrent` files.
+- Erigon can create a new `.seg` file, Downloader will scan the `.seg` file and create a `.torrent`.
+- An operator can manually copy `.torrent` files (rsync from other server or restore from backup).
+- An operator can manually copy a `.seg` file, Downloader will scan the `.seg` file and create a `.torrent`.
+
+Erigon does:
+
+- connect to Downloader
+- share the list of hashes (see https://github.com/erigontech/erigon-snapshot)
+- wait for download of all snapshots
+- when `.seg` is available - automatically create `.idx` files - secondary indices, for example to find block by hash
+- then switch to normal staged sync (which doesn't require connection to Downloader)
+- ensure that snapshot downloading happens only once: even if a new Erigon version includes new pre-verified snapshot hashes, Erigon will not download them (to avoid unpredictable downtime) - but Erigon may produce them by itself.
+
+Downloader does:
+
+- Read `.torrent` files, download everything described by `.torrent` files
+- Use https://github.com/ngosang/trackerslist (see `db/downloader/util.go`)
+- Automatically seed
+
+Technical details:
+
+- To prevent attack - `.idx` creation uses a random seed, so all nodes will have different `.idx` files (and the same `.seg` files).
+- If you add/remove any `.seg` file manually, also remove the `<your_datadir>/downloader` folder.
+
+## Operations
+
+The Downloader uses BitTorrent to download snapshot files and metadata from peers and web peers.
+
+However, this can result in slow or stalled downloads if the selected snapshot becomes unavailable. Use `erigon snapshot reset` or restart the downloader to sync to a different snapshot in this event. Pass `--local=false` to keep files that aren't in the latest snapshot. This means only incomplete files that don't match the latest snapshot will be removed.
+
+## Debugging
+
+1. Determine the pprof or debug port for your node. It can be exposed by passing `--pprof` to `erigon` or setting `GOPPROF=http` in `erigon`'s environment. This will give you a `host:port` combo of something like `localhost:6061`, where the host is the route to your `erigon` node.
+   ```
+   set hostport=localhost:6061
+   ```
+2. Check `http://$hostport/downloader/torrentClientStatus`. It shows current torrent client activity, including the number of torrents (`# Torrents:`) and, on the same line, how many remain to be completed. Incomplete torrents are listed first.
+3. Check the goroutine listing at `http://$hostport/debug/pprof/goroutine?debug=1`. See `http://$hostport/debug/pprof/` for a directory listing of useful profiles.
+4. Examine the CPU profile: `go tool pprof http://$hostport/debug/pprof/profile`.
+5. If you fail to determine the cause, provide the above information to the developers. This snippet describes one way to obtain all the required information:
+   ```
+   set hostport=localhost:6061
+   curl http://$hostport/downloader/torrentClientStatus -o downloader-tcs.txt
+   curl http://$hostport/debug/pprof/goroutine?debug=1 -o goroutine.txt
+   curl http://$hostport/debug/pprof/profile?seconds=10 -o profile.pb.gz
+   ```
+
+## Configuration and control files
+
+The following control structures combine to manage the download process:
+
+- Definition of verified well-known hashes for segment files - identifies a known trusted universe of files (`$CHAIN.toml`).
+- Management of the completion state of the local download process (`BittorrentInfo`).
+- Definition of the accepted local hash set used to keep local snapshots consistent as other definitions in the environment change (for example, `chain.toml` gets re-versioned or `BittorrentInfo` gets reset) (`preverified.toml`).
+- Ability to override downloaded files with locally defined alternatives, for development or to fix errors and omissions (`preverified.toml`).
+
+### Preverified snapshot hashes
+
+These are distributed in TOML files in the following format. They can be hosted on a central server, embedded in the Erigon binary, or stored locally by a client (`preverified.toml`).
+
+```toml
+'v1.0-000000-000100-beaconblocks.seg' = 'eaee23c3db187c8be69e332b4ff50aa73380d0ef'
+'v1.0-000000-000500-bodies.seg' = 'e9b5c5d1885ee3c6ab6005919e511e1e04c7e34e'
+'v1.0-000000-000500-headers.seg' = 'df09957d8a28af3bc5137478885a8003677ca878'
+'v1.0-000000-000500-transactions.seg' = '92bb09068baa8eab9d5ad5e69c1eecd404a82258'
+```
+
+### `$CHAIN.toml`
+
+There is an embedded TOML file in the [erigon-snapshot](https://github.com/erigontech/erigon-snapshot) repository during the Erigon build process. It contains the `well known` hash for a particular segment file.
+
+### `BittorrentInfo`
+
+This is the information that the torrent client uses to manage the download and seeding of individual segments. This includes the hash, the data file name and a list of tracker URLs. This is stored in `InfoHash` + `.torrent` in the snapshots directory. It is created by the torrent library when the download is started. BittorrentInfo is is also stored in the downloader DB. The torrent info can be created from a know info hash (magnet link) or from a segment file. In the latter case, the torrent library computes the `piece hashes` which are how the download is managed in `pieces` (or chunks).
+
+The structure is the `torrent.Info` from the torrent library, which contains the following fields:
+
+- `Name`        (the filename)
+- `PieceLength` (the size of download chunks)
+- `Pieces`      (the piece hashes)
+- `Files`       (name and length of the file in the torrent)
+
+```json
+{
+  "Name": "v1.0-000000-000100-beaconblocks.seg",
+  "PieceLength": 2097152,
+  "Pieces": "c7ea221db70903ce94... rest of binary",
+  "Files": null
+}
+```
+
+### Sync behavior
+
+Main properties:
+
+- Initial download complete (`preverified.toml` on disk): the local `data-file` outranks the remote manifest. A missing `data-file` is still downloaded. A local `.torrent` whose infohash differs from the preverified one is ignored for the download decision but is left on disk, and only its sizes are used to check the file. On a mismatch the data backs neither manifest, so the download goes ahead under the preverified hash and the client completes the file by length, re-fetching only if the length disagrees. Otherwise the preverified download is skipped and the kept snapshot is seeded, under whatever infohash its local `.torrent` carries.
+- Initial download not complete: the remote manifest wins. Fetch the chain manifest (`chain.toml`) and align the datadir to it (remote `.torrent` and `data-file`s); data whose local `.torrent` infohash does not match the preverified one — including data with no readable `.torrent` at all — is renamed to `.part` and re-fetched. `preverified.toml` is written locally once the set is complete, never downloaded.
+- With `caplin-private.txt` in the snapshots folder, the downloader never seeds private Caplin files. If a private beacon block segment exists in any version, the downloader fetches neither the segment nor its index for that range. If a private index has no segment for its range, the downloader hashes the index and replaces it with the published one.
+
+Deriving a `.torrent` from a bare `data-file` happens on the seeding path (`AddNewSeedableFile`), which the complete path reaches: a kept snapshot is seeded, so metainfo that is missing, or present but malformed, is rebuilt from the data. The incomplete path never derives one — it fetches the remote `.torrent` instead.
+
+## How to verify that .seg files have the same checksum as current .torrent files
+
+```
+# Use it if you see weird behavior, bugs, bans, hardware issues, etc...
+downloader --verify --datadir=<your_datadir>
+downloader --verify --verify.files=v1.0-1-2-transaction.seg --datadir=<your_datadir>
+```
+
+## Create a cheap seedbox
+
+Usually Erigon's network is self-sufficient - peers automatically produce and seed snapshots. But a new network or a new type of snapshots needs a bootstrapping step - no peers yet have these files.
+
+**Seedbox** - a machine which only seeds archive files:
+
+- Doesn't need synced Erigon
+- Can work on very cheap disks, CPU, RAM
+- It works exactly like an Erigon node - downloading archive files and seeding them
+
+```
+downloader --seedbox --datadir=<your> --chain=mainnet
+```
+
+A seedbox can fall back to **Webseed** - an HTTP URL to centralized infrastructure. For example: a private S3 bucket with signed URLs, or any HTTP server with files. Main idea: Erigon decentralized infrastructure has higher priority than centralized (which is used as support/fallback).
+
+```
+# Erigon has default webseed URLs - and you can create your own
+downloader --datadir=<your> --chain=mainnet --webseed=<webseed_url>
+# See also: `downloader --help` of `--webseed` flag. There is an option to pass it by `datadir/webseed.toml` file
+```
+
+## Utilities
+
+```
+downloader torrent_cat /path/to.torrent
+
+downloader torrent_magnet /path/to.torrent
+
+downloader torrent_clean --datadir <datadir> # remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped
+```
+
+## Remote manifest verify
+
+To check that remote webseeds have an available manifest and all manifested files are available, have the correct format of ETag, do not have dangling torrents etc.
+
+```
+downloader manifest-verify --chain <chain> [--webseed 'a','b','c']
+```
+
+## Faster rsync
+
+```
+rsync -aP --delete -e "ssh -T -o Compression=no -x" <src> <dst>
+```
+
+## Release details
+
+Start automatic commit of new hashes to branch `master`:
+
+```
+crontab -e
+@hourly        cd <erigon_source_dir> && ./cmd/downloader/torrent_hashes_update.sh <your_datadir> <network_name> 1>&2 2>> ~/erigon_cron.log
+```
+
+To reduce traffic on GitHub, the following command allows you to read the `.torrent` files from a remote server. This only needs to be run once per Datadir.
+
+```
+downloader --datadir=<your> --chain=mainnet
+```
+
+To generate a manifest file, run the following command:
+
+```
+go run ./cmd/downloader manifest --datadir=/erigon/ --chain="$CHAIN" > /erigon/snapshots/manifest.txt
+```
+
+## Download snapshots from chain.toml / webseed
+
+```
+# Erigon needs to be stopped before running this command
+downloader --datadir=<your> --chain=mainnet --webseed=<webseed_url> --seedbox
+```
 
 ## Command line options
 
@@ -56,13 +305,13 @@ go run ./cmd/downloader --datadir <your_datadir> --chain <chain> --downloader.ap
 Available Commands:
   completion      Generate the autocompletion script for the specified shell
   help            Help about any command
-  manifest        
-  manifest-verify 
-  torrent_cat     
+  manifest
+  manifest-verify
+  torrent_cat
   torrent_clean   Remove .torrent files under snapshots except names starting with a dot; directory symlinks inside snapshots are skipped
-  torrent_create  
-  torrent_hashes  
-  torrent_magnet  
+  torrent_create
+  torrent_hashes
+  torrent_magnet
 
 Flags:
       --chain string                       name of the network to join (default "mainnet")
@@ -93,7 +342,7 @@ Flags:
                                            			 "pmp:192.168.0.1"    Uses NAT-PMP with the given gateway address
                                            			 "stun"               Uses STUN to detect an external IP using a default server
                                            			 "stun:<server>"      Uses STUN to detect an external IP using the given server (host:port)
-                                           
+
       --pprof                              Enable the pprof HTTP server
       --pprof.addr string                  pprof HTTP server listening interface (default "127.0.0.1")
       --pprof.cpuprofile string            Write CPU profile to the given file
