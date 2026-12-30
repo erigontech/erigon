@@ -48,7 +48,9 @@ Usage:
 
 Flags:
       --datadir string                              path to Erigon working directory
-      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead
+      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon the read-tx limit is the larger of this value and a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, GOMAXPROCS commitment branch-prefetch readers, the warmup and read-ahead readers, and a fixed reserve; a lower --exec.workers lowers the floor, except with --exec.serial (always 1 worker). 0 means the default read-tx limit in Erigon. rpcdaemon with --datadir uses the value as given, so 0 blocks all its read transactions; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. With --rpc.max.concurrency=0 a positive value is also the HTTP request limit, which the floor does not raise, and 0 removes that limit
+      --gpo.blocks int                              Number of recent blocks to check for gas prices (default 20)
+      --gpo.percentile int                          Suggested gas price is the given percentile of a set of recent transaction gas prices (default 60)
       --graphql                                     enables graphql endpoint (disabled by default)
       --grpc                                        Enable GRPC server
       --grpc.addr string                            GRPC server listening interface (default "localhost")
@@ -57,7 +59,7 @@ Flags:
   -h, --help                                        help for rpcdaemon
       --http.addr string                            HTTP server listening interface (default "localhost")
       --http.api strings                            API's offered over the RPC interface: eth,erigon,web3,net,debug,trace,txpool,db. Supported methods: https://github.com/erigontech/erigon/tree/main/cmd/rpcdaemon (default [eth,erigon])
-      --http.compression                            Disable http compression (default true)
+      --http.compression                            Enable http compression enabled by default. Use --http.compression=false to disable it (default true)
       --http.compression.loopback                   Also compress HTTP-RPC responses to loopback clients (default false)
       --http.corsdomain strings                     Comma separated list of domains from which to accept cross origin requests (browser enforced)
       --http.dbg.single                             Allow pass HTTP header 'dbg: true' to printt more detailed logs - how this request was executed

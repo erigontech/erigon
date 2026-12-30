@@ -20,7 +20,7 @@ TxPool is run as an internal Erigon component by default.
 
 Running an external TxPool can provide a more secure, scalable, and flexible transaction management solution, which can be particularly beneficial in high-performance or high-availability Ethereum node deployments.
 
-1. Before TxPool can be used as a separate process, the executable must be built:
+1. Before the TxPool can be used as a separate process, the executable must be built:
 
 ```bash
 cd erigon

@@ -172,7 +172,7 @@ The receipts cache is on by default from 3.7. Figures marked † count it; other
 | --- | --- | --- | --- | --- |
 | Archive | 2.25 TB | 4 TB | 32 GB | 64 GB |
 | Full (Default) | 534.94 GB | 2 TB | 16 GB | 32 GB |
-| Minimal | 524.45 GB | 1 TB | 16 GB | 64 GB |
+| Minimal | 477.70 GB† | 1 TB | 16 GB | 64 GB |
 
 *Current Disk Usage measured as of 2026-09-17, the oldest of the measurements in this table; usage grows over time as the chain grows.*
 
@@ -467,10 +467,10 @@ docker run -it erigontech/erigon:<version_tag> <flags>
 For example:
 
 ```sh
-docker run -it erigontech/erigon:v3.9.0 --chain=hoodi --prune.mode=minimal --datadir /erigon-data
+docker run -it -v erigon-data:/home/erigon/.local/share/erigon erigontech/erigon:v3.9.0 --chain=hoodi --prune.mode=minimal --datadir /home/erigon/.local/share/erigon
 ```
 
-- `-v` connects a folder on your computer to the container (must have authorization)
+- `-v` keeps the data in a Docker volume named `erigon-data`, so it stays when the container is removed. A new volume gets the owner of the image's data directory, so Erigon can write to it on Linux, macOS and Windows. To keep the data in a folder on the host instead, see [Docker Compose](https://docs.erigon.tech/fundamentals/docker-compose) for file ownership
 - `-it` lets you see what's happening and interact with Erigon
 - `--chain=hoodi` specifies which [network](https://docs.erigon.tech/fundamentals/supported-networks) to sync
 - `--prune.mode=minimal` tells Erigon to use minimal [Pruning Mode](https://docs.erigon.tech/fundamentals/pruning-modes)
@@ -878,7 +878,6 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Other tools**: the first `erigon` start converts `chaindata/`, and so does a 3.10 `integration` command such as `dump_state` or `reset_state`. Some tools, such as `erigon seg ls`, still start on an unconverted datadir, so a tool that starts does not show that the conversion ran. The standalone `downloader` refuses an unconverted `chaindata/` until the first `erigon` start. Do not run an older `integration` or `erigon seg` on a converted datadir: most of their commands do not check its version.
 - **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
 - **Downgrade and expired Caplin sidecars**: Caplin now renames an expired folder in `<datadir>/caplin/blobs` or `<datadir>/caplin/column` to `.pruning-<number>` or `.pruning-<number>-<n>` and deletes it in the background, also after a restart. Older versions ignore these folders and never delete them. Before a downgrade, wait until none are left, or stop the node and delete them by hand.
-- **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
 - **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches. JSON blocks sent to the publish endpoints are also checked more strictly. Body fields of another fork or block type, and a Deneb to Fulu request to `/eth/v*/beacon/blocks` without `signed_block`, now get a `400` response. From Gloas on, an unknown field directly in the block body or in `signed_execution_payload_bid` gets a `400` response. In Gloas, this also applies to `eth1_data`. Before Heze, execution requests with `validator_pq_registrations` or `builder_pq_registrations`, even if empty or null, also get a `400` response.
 - **Light client API**: in Caplin light client responses and events from Capella until Gloas, the execution payload header is now `execution`, not `execution_payload_header`. Clients that read the old key must read `execution`.
 - **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
@@ -896,16 +895,40 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Caplin blob history**: a node with blob pruning on and no blob archive no longer deletes every expired blob folder. At its first start, Caplin keeps the folders in `<datadir>/caplin/blobs` that end more than one blob retention window (about 18 days on mainnet) before the oldest slot it must keep, and the folders that follow them without a gap. These folders can remain after a run with pruning off, a blob archive or a stop of more than one window. Caplin stores where this history ends. Later starts keep the same history. Caplin does not free their disk space. To free it, stop the node and delete the folders with a number of at most `toSlot / 10000` (integer division), where `toSlot` is from the `Keeping blob history` log line; keep the higher folders and `chaindata`. A start with `--caplin.blobs-no-pruning` or any blob archive clears the stored end. This includes `--caplin.blobs-archive`, `--caplin.blobs-archive-from-slot`, `--caplin.prune.sidecars=keep-all`, `--caplin.prune.sidecars=from:<slot>` and `--caplin.prune.mode=archive`. With `--caplin.use-engine-api`, Caplin ignores these flags. With blob pruning on and a non-zero start slot (`--caplin.blobs-archive-from-slot` or `--caplin.prune.sidecars=from:<slot>`), Caplin deletes whole folders older than both the start slot and the serving window.
 - **Caplin network check at start**: Caplin compares the genesis validators root of its stored genesis state, its local finalized state and each checkpoint state with the network it runs. A `<datadir>/caplin` folder of another beacon network stops the start. First check `--chain`, `--datadir` or the custom genesis. Remove `<datadir>/caplin` (not `<datadir>/snapshots/caplin`) and resync only if they are correct. A checkpoint endpoint that serves a state of another network counts as a failed endpoint; if no endpoint serves a valid state, Caplin starts from a usable local finalized state of this network. With checkpoint sync off, a local finalized state file that exists but cannot be read now stops the start; before, Caplin started from genesis. `erigon` now exits when the embedded Caplin stops with an error; before, it logged the error and kept running.
 
-## Upgrading from 3.6 to 3.7
+## Upgrading from 3.8 to 3.9
 
-A 3.6.x node upgrades to 3.7 in place: there is no database migration and no re-sync, except for the Caplin case below. Before restarting on the new version, check the following:
+A 3.8.x node upgrades to 3.9 in place: there is no re-sync. On its first start, 3.9 applies a small database migration and marks `chaindata/` as schema 7.1. Before restarting on the new version, check the following:
 
-- **CPU baseline**: amd64 binaries and Docker images now require the `x86-64-v2` baseline (SSE4.2, POPCNT). The separate `amd64v2` tarball and `linux/amd64/v2` Docker platform are gone; use the standard amd64 artifacts. Building from source requires Go 1.26 or newer. See [Hardware Requirements](https://docs.erigon.tech/get-started/hardware-requirements).
-- **Removed flags**: `--fcu.background.commit` and `--experimental.streaming-commitment` now prevent startup. Remove them from your startup arguments.
-- **Caplin with checkpoint sync disabled**: nodes running `--caplin.checkpoint-sync.disable` re-sync Caplin from genesis on upgrade unless a finalized state is saved locally. Allow checkpoint sync during the upgrade to avoid the replay.
-- **Receipts**: fresh datadirs now keep receipts by default (`--prune.include-receipts`). An existing datadir keeps the setting it was created with; changing it requires a fresh datadir. See [Pruning Modes](https://docs.erigon.tech/fundamentals/pruning-modes).
-- **Polygon**: Polygon chain names, datadirs and `--bor.*` / `--polygon.*` flags are no longer accepted. Use [0xPolygon/erigon](https://github.com/0xPolygon/erigon).
-- **JSON-RPC**: several endpoints are stricter or return renamed fields. Review the [v3.7.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.7.0) if you run applications against the RPC.
+- **Glamsterdam on mainnet**: 3.9 schedules the Glamsterdam fork on Ethereum mainnet for 26 January 2027 at 14:40:23 UTC (epoch `505600`). 3.8 has no mainnet date for it, so upgrade mainnet nodes before then. If you use an external consensus client, upgrade it to a release with the same schedule. If you use Caplin, from that fork on a validator client must request blocks with `POST /eth/v4/validator/blocks/{slot}`. A `GET` block request is refused.
+
+- **No downgrade**: do not go back to 3.8 after 3.9 has run on the datadir, and do not remove `chaindata/` by hand. 3.9 marks `chaindata/` as schema 7.1, and its history files in `snapshots/` use a newer format: 3.8, and a 3.8 `rpcdaemon` reading the datadir directly, stop at startup with `Snapshot file is newer than this Erigon build supports` even after `chaindata/` is removed. The only way back to 3.8 is the backup you made before the upgrade. On a chain with published snapshots and with downloads on, you can rebuild the datadir: run `erigon seg reset --datadir=<datadir>` and start the node again on 3.9. The reset reads the chain name from `chaindata/`, so after a manual removal it fails unless you also pass `--chain`. Do not run the reset on a chain with no published snapshot list, such as a custom chain. It normally stops with `loading remote preverified snapshots for chain ...`, but if `ERIGON_REMOTE_PREVERIFIED` names a list file, it goes ahead and deletes `chaindata/` and the block snapshot files, even the ones that the list names. On every chain, unset `ERIGON_REMOTE_PREVERIFIED` before the reset: a list file with no snapshot names is also accepted, and the reset then deletes all snapshot files and `chaindata/`. With downloads off, the snapshot files that the reset deletes do not come back. In all these cases, keep the backup.
+
+- **Standalone RPC daemon and txpool**: the private APIs are now ETHBACKEND 5.0 and KV 7.4. Upgrade a standalone `rpcdaemon` together with Erigon: a 3.8 `rpcdaemon` connected to a 3.9 Erigon, or the reverse, logs `incompatible interface versions` and shuts down. Upgrade a standalone `txpool` at the same time: a 3.9 `txpool` refuses to start against a 3.8 Erigon.
+
+- **Commitment format**: new datadirs use the new commitment format (v3). An existing datadir with commitment files in `snapshots/` keeps its current format, and at each start Erigon logs warnings that explain how to switch. Switching is optional. Before you switch, unset `COMMITMENT_V3` and `ERIGON_COMMITMENT_V3` if either is `false`, and remove `--experimental.commitment-v3=false`: they select the old format. Then stop Erigon and use one of these ways:
+
+  - **Download the new files**: works only on a chain with published snapshots and with downloads on. First remove any snapshot list override (`--snap.chaintoml-url`, `--snap.p2p-manifest`, `ERIGON_REMOTE_PREVERIFIED`, `SNAPS_GIT_BRANCH` or `ERIGON_SNAPS_GIT_BRANCH`), because with one the reset or the next start can use the old files again. Run `erigon seg reset --datadir=<datadir>`, which deletes `chaindata/` and the snapshot files that are not in the published list, including the old commitment files. The next start downloads the new snapshot files and executes from them. If `COMMITMENT_V3` or `ERIGON_COMMITMENT_V3` is still `false`, the reset uses the published list of the old format: it keeps only the commitment files in that list and deletes the ones that your node made itself.
+  - **Convert the local files**: needs no published snapshots and no downloads. Run `integration commitment convert --v3 --datadir=<datadir> --chain=<chain>`, then `integration stage_exec --reset --datadir=<datadir> --chain=<chain>`, and start Erigon. See `--experimental.commitment-v3` in [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for what to do if the conversion refuses the datadir and how to undo it.
+
+  To keep the current format without the warnings, start Erigon with `--experimental.commitment-v3=false`. A datadir that has commitment state only in `chaindata/` and no commitment files yet, such as a young custom chain, needs this flag: without it, 3.9 selects v3 and stops at startup.
+
+- **Removed flags**: `--vmdebug`, `--trace.maxtraces` (also on the standalone `rpcdaemon`) and `--aa` now prevent startup, on the command line and as keys in a `--config` file. Remove them. `--tls` without both `--tls.cert` and `--tls.key` is now a startup error instead of a warning.
+
+- **Boolean flags set to false**: `--ws`, `--txpool.disable`, `--proposer.disable`, `--fakepow`, `--nodiscover` and `--sentry.log-peer-info` now follow their value. Before, setting any of them, even to `false` (for example `ws: false` in a config file), turned the feature on. Check that your settings still give the behaviour you expect.
+
+- **Transaction pool**: the default `--txpool.globalqueue` drops from 30,000 to 10,000 queued transactions. Set `--txpool.globalqueue=30000` to keep the old limit. A new peer is now sent at most 4,096 transaction hashes (`--txpool.newpeer.announcements`, `0` for no limit).
+
+- **Custom chains**: `shanghaiTime` now needs the block forks up to London, and each timestamp fork after Shanghai needs its predecessor scheduled at the same time or earlier. For example, a genesis file with `shanghaiTime` but no `londonBlock`, or with `pragueTime` but no `cancunTime`, worked on 3.8 and now fails at startup. Fix the genesis file and any fork overrides before upgrading.
+
+- **JSON-RPC over GET**: a call sent as `GET /?method=...` now needs `Content-Type: application/json` (or `application/json-rpc` or `application/jsonrequest`); without it the server answers HTTP `415`. An empty `GET` health check is unchanged. Responses to clients on `127.0.0.1` or `::1` are no longer gzip-compressed, unless the request carries `X-Forwarded-For` or `Forwarded`. Set `--http.compression.loopback` if a proxy on the same host needs compressed responses.
+
+- **Trace methods**: the `gasBailOut` parameter is removed from `trace_replayTransaction`, `trace_replayBlockTransactions`, `trace_transaction`, `trace_get`, `trace_block` and `trace_filter`. A trace config now follows the required arguments directly, so callers that still pass `gasBailOut` must drop it.
+
+- **Deprecated settings**: `--exec.no-prune` is now `--debug.exec.no-prune` (the old name still works, with a warning). `--experimental.parallel-commitment` and `COMMITMENT_PARALLEL` no longer have any effect. `EXEC3_PARALLEL=false` is ignored: use `--exec.serial` for a single execution worker.
+
+- **Building from source**: requires Go 1.27.4 or newer.
+
+- **Engine API, beacon API and JSON-RPC**: several methods changed results, limits or error codes. Review the [v3.9.0 release notes](https://github.com/erigontech/erigon/releases/tag/v3.9.0) if you run applications or integrations against the RPC.
 
 ## Managing your Data
 
@@ -951,30 +974,30 @@ If upgrading snapshots(`3.0`to `3.1`) now happens automatically, you should foll
 
 1. Make sure that you're running Erigon on a 3.1.x version; check with `erigon --version`.
 2. Run `erigon snapshots reset-to-old-ver-format --datadir /your/datadir` to reset your snapshots to the old format.
-3. `git checkout v3.0.x` to check out the preferred `3.0` version. For example, the current latest is: `git checkout v3.0.15`
+3. `git checkout v3.0.x` to check out the preferred `3.0` version. For example, the latest 3.0 release is: `git checkout v3.0.17`
 4. Run your old version of Erigon.
 
 ## Upgrading your Erigon Installation
 
 Follow the below instructions depending on your installation method:
 
-- [Pre-built binaries](https://docs.erigon.tech/get-started/installation/upgrading#pre-built-binaries-only-linux-and-macos)
+- [Pre-built binaries](https://docs.erigon.tech/get-started/installation/upgrading#pre-built-binaries-linux-only)
 - [Docker](https://docs.erigon.tech/get-started/installation/upgrading#docker)
 - [Compiled source code](https://docs.erigon.tech/get-started/installation/upgrading#compiled-from-source)
 
-### Pre-built Binaries (only Linux and macOS)
+### Pre-built Binaries (Linux only)
 
-Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), verify the [checksum](https://docs.erigon.tech/get-started/installation/#install-prebuilt), and reinstall it; no other operation is needed.
+Download the latest binary file from [https://github.com/erigontech/erigon/releases](https://github.com/erigontech/erigon/releases), verify the [checksum](https://docs.erigon.tech/get-started/installation#install-prebuilt), and reinstall it; no other operation is needed. Releases ship Linux binaries only (amd64 and arm64); on macOS, use [Docker](https://docs.erigon.tech/get-started/installation#install-docker) or [build from source](https://docs.erigon.tech/get-started/installation#install-source).
 
 ### Docker
 
 If you're using Docker to run Erigon, the process to upgrade to a newer version of the software is straightforward and revolves around pulling the latest Docker image and then running it.
 
-Simply follow the [Docker](https://docs.erigon.tech/get-started/installation/upgrading#docker) instructions and install and launch the new version.
+Pull the new image, then start it with the same `-v` volume and `--datadir` as the old container, and the same `--user` if you set one, so that the new version uses your existing data directory. The [Docker installation](https://docs.erigon.tech/get-started/installation#install-docker) instructions show the full command.
 
 ### Compiled from source
 
-To upgrade Erigon to a newer version when you've originally installed it via Git and manual compilation, follow the installation instructions from step 2 "Check Out the Desired Stable Version (Tag)".
+To upgrade Erigon to a newer version when you've originally installed it via Git and manual compilation, follow the [build from source](https://docs.erigon.tech/get-started/installation#install-source) instructions from step 2.2, "Check Out the Desired Stable Version (Tag)".
 
 ---
 
@@ -1308,7 +1331,7 @@ and follow the logs when you need them with `docker compose logs -f`.
 - `--nat=extip:<your public IP>` and `--caplin.nat=extip:<your public IP>` advertise a reachable address so other nodes can dial you — the first for the execution layer, the second for Caplin. Without them, and without the forwarded ports, the node still syncs but only through connections it opens itself
 - `--torrent.download.rate` is deliberately not set above, because its default of `512mb` (megabytes per second) is already the maximum this recipe would ask for. During initial sync Erigon uses the full allowance, which is what you want on a dedicated machine. Add the flag only to **lower** the cap if you share the machine with other work (e.g. `--torrent.download.rate=128mb`), or set `--torrent.download.rate=Inf` to remove the limit entirely.
 
-When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or run a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
+When you get familiar with running Erigon from the CLI you may also consider [staking](https://docs.erigon.tech/staking/caplin) and/or running a Gnosis node with an [external Consensus Layer](https://docs.erigon.tech/get-started/easy-nodes/how-to-run-a-gnosis-chain-node/gnosis-with-an-external-cl).
 
 :::tip
 Press `Ctrl+C` in your terminal to stop Erigon.
@@ -1855,7 +1878,9 @@ In Erigon 3, `chaindata/` only holds:
 
 - The very latest state values (post-snapshot tip)
 - Recent blocks not yet folded into snapshots
-- Live txpool, peer state, sync stage progress
+- Sync stage progress
+
+The transaction pool and the peer cache are not in `chaindata/`: they live in `txpool/` and `nodes/`.
 
 Most of the bulk that other clients keep in the active database — historical state, ancient blocks, receipt logs — is in immutable snapshot files instead. This is why `chaindata/` rarely exceeds ~25 GB even on archive nodes.
 
@@ -1866,7 +1891,7 @@ Deleting `chaindata/` is **recoverable but not free**: it discards the latest mu
 - **Storage filter memory.** To copy only recent storage filters to the Go heap, set `ERIGON_DOMAIN_EXISTENCE_MEM=storage` and `ERIGON_DOMAIN_EXISTENCE_MEM_FROM_STEP=8192`. The second variable sets a fixed start step for the domains in the first variable. It defaults to zero. Erigon keeps standalone `.kvei` fuse filters mapped if the file starts before that step, even if a merge extends the file past it. Filters inside `.kvi` indexes and commitment hashes keep their existing memory policy. Heap use can grow as new files arrive.
 - **`--batchSize`** — size of the Execution stage's in-memory buffer before it is flushed to MDBX. Default: `512M`. Raising it (for example `--batchSize 1G` or higher) can speed up execution-heavy sync at the cost of more RAM. It is the Execution stage's commit threshold, so a larger value means larger single MDBX write transactions, which raise the file's high-water mark in bigger steps. Keeping it at or below `1G` is a useful heuristic if you want MDBX to grow more gradually.
 - **`--db.size.limit`** — caps the MDBX file size. Useful when running multiple Erigon instances on one disk to prevent one from starving the others.
-- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Lowering it does not reduce read concurrency: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a lower value, with a warning, to a floor that also counts the warmup and read-ahead readers and a fixed reserve; rpcdaemon with `--datadir` uses it as given. Lower `--exec.workers` instead.
+- **`--db.read.concurrency`** — maximum number of concurrent open MDBX read transactions (the read-tx semaphore). Raise it for nodes serving heavy parallel RPC (for example a high-throughput RPC Daemon against the same datadir). Erigon uses the larger of this value and a floor: a value below the parallel-execution worker count would deadlock, since each worker holds a long-lived read transaction, and parallel commitment also needs GOMAXPROCS + 1 readers, one per worker and one for the base trie. Erigon raises a value below the floor, with a warning; the floor also counts GOMAXPROCS commitment v3 branch-prefetch readers, the warmup and read-ahead readers and a fixed reserve. Use a positive value: `0` is not the lowest limit. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for what `0` does, how to lower the floor, the HTTP request limit and how `rpcdaemon` uses the value.
 - **Symlinks for tiered storage.** Place `chaindata/` and `snapshots/domain/` on fast NVMe, leave `snapshots/idx/` and `snapshots/history/` on cheaper SATA. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for the recipe.
 
 ## Safe-to-delete subdirectories
@@ -1938,7 +1963,7 @@ They are enabled by default in every pruning mode on **fresh datadirs**; turn th
 
 Ethereum's state refers to account balances, contracts, and consensus data. Archive nodes retain all historical state and require more **disk space.** However, Erigon 3 has consistently reduced the [disk space](https://docs.erigon.tech/get-started/hardware-requirements#disk-size-and-ram-requirements) requirements for running an archive node, rendering it more affordable and accessible to a broader range of users.
 
-Archive nodes are ideal for extensive research on the blockchain, developers, researchers, and RPC providers requiring a complete history of the state.
+Archive nodes are ideal for extensive blockchain research and for developers, researchers, and RPC providers requiring a complete history of the state.
 
 ## Full node
 
@@ -2286,7 +2311,7 @@ The older flags:
 - `--caplin.states-archive`: Enables the storage and retrieval of historical state data, allowing access to past states of the blockchain for debugging, analytics, or other use cases.
 - `--caplin.blocks-archive`: Enables the storage of historical block data, making it possible to query or analyze full block history.
 - `--caplin.blobs-archive`: Enables the storage of historical blobs, ensuring access to additional off-chain data that might be required for specific applications.
-- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from an L1 block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint.
+- `--caplin.blobs-archive-from-slot <slot>`: Bounds the blob archive to this beacon slot and later, for rollup nodes (Arbitrum Nitro, OP) that started from a snapshot and need blobs only from that point. It also enables block archival: every beacon block since genesis is downloaded and kept; only blob sidecars are bounded. The spec serving window (about 18 days) is always kept, even when the slot is newer. On first sync only blob snapshots that reach the slot or that window are downloaded; with `--caplin.custom-config` or `--caplin.custom-genesis` every blob snapshot is downloaded and the older ones are pruned afterwards. The newest blob snapshot is always kept. A rollup derives the slot from a Layer 1 (L1) block timestamp as `(timestamp - genesis_time) / 12`. Raising it later drops the older blob snapshots; lowering it does not fetch them again. Changing an existing datadir from this bounded mode to plain `--caplin.blobs-archive`, or removing the bound, does not download the dropped blob snapshots again: `SyncSnapshots` is skipped once snapshots are local. Instead, the blob backfill tries to fetch the blobs from Deneb to the first local blob snapshot from `--caplin.blobs-backfill-endpoint`, if set, and from peers. It fails for slots that no source still holds. Peers do not have to serve blobs older than the retention window, so older slots need an archive-capable endpoint.
 
 If the `CaplinBlobSidecars` integrity check reports a broken range on a snapshotter, stop the node and run `capcli blob-snapshots-repair --datadir=<datadir> --chain=<chain> --endpoint=<url> --from-slot=<slot> --to-slot=<slot>`. Use whole frozen blob segments. The end slot is exclusive. If the command is killed or reports a failed restore, keep the node stopped and run it again so it first restores any originals in `<datadir>/blob-repair/`, or in `snapshots/blob-repair/` when `snapshots/` is on another filesystem than the datadir. The command updates existing pins in `snapshots/preverified.toml` and exits with code 0 only after all rebuilt segments pass the same check. Then release the repaired files.
 
@@ -2467,7 +2492,7 @@ These flags control database performance and memory usage. See [Database](https:
   - Default: `true`
   - When the flag is not passed, the `MDBX_DURABLE=true` environment variable also turns the background flush off.
 
-- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Lowering it does not reduce read concurrency: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a lower value, with a warning, to a floor that sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the BAL warmup readers, the block read-ahead workers and a fixed reserve; rpcdaemon with `--datadir` uses the value as given; without `--datadir` its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To genuinely reduce read concurrency, lower `--exec.workers` instead.
+- `--db.read.concurrency value`: Maximum number of concurrent open database read transactions (the MDBX read-transaction semaphore); when it is full, extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response instead. Raise it for nodes serving heavy parallel RPC. Erigon uses the larger of this value and a floor: each parallel-execution worker holds a long-lived read transaction, so a value below the worker count would deadlock. Erigon raises a value below the floor, with a warning. The floor sums the exec workers, the parallel-commitment readers (GOMAXPROCS + 1), the commitment v3 branch-prefetch readers (GOMAXPROCS), the block access list (BAL) warmup readers, the block read-ahead workers and a fixed reserve. Lowering a positive value reduces read concurrency only down to the floor. Lowering `--exec.workers` lowers the floor, except with `--exec.serial`, which always uses one worker; this matters only when the value is below the floor. `rpcdaemon` with `--datadir` uses a positive value as given; without `--datadir` its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. While `--rpc.max.concurrency` is at its default `0`, a positive value is also the limit on concurrent HTTP RPC requests, which the floor does not raise. Do not use `0` or a negative value: Erigon then uses the default read-transaction limit and logs no warning, so a change from `1` to `0` can raise the limit; the HTTP limit that comes from this flag is removed; and `rpcdaemon` with `--datadir` does not start (with `0` it waits forever).
   - Default: scales with the host as `min(max(10, GOMAXPROCS * 64), 9000)` — kept well above the CPU count because reads are I/O-bound, and capped below Go's roughly 10,000 OS-thread limit.
 
 - `--database.verbosity value`: Enables internal database logs.
@@ -2479,7 +2504,7 @@ These flags control database performance and memory usage. See [Database](https:
 - `--etl.bufferSize value`: Buffer size for extract, transform, load (ETL) operations. Also settable through the `ETL_OPTIMAL` environment variable.
   - Default: `256MB`
 
-- `--bodies.cache value`: Sets the size limit for the block bodies cache.
+- `--bodies.cache value`: Soft limit, in bytes, on the encoded size of blocks and their block access lists that the backward block downloader prefetches while it executes the previous batch, when catching up after a fork-choice update.
   - Default: `268435456`
 
 - `--state.cache value`: Sets the amount of data to store in the StateCache.
@@ -2613,7 +2638,7 @@ These flags manage network connectivity, peer discovery, and traffic control. Se
 - `--netrestrict value`: Restricts network communication to specific IP networks.
 - `--nodekey value`: The P2P node key file.
 - `--nodekeyhex value`: The P2P node key as a hexadecimal string.
-- `--discovery.dns value`: Sets DNS discovery entry points.
+- `--discovery.dns value`: Sets DNS discovery entry points (`enrtree://` URLs). Without it, the chain's built-in DNS tree is used, if it has one. Set `--discovery.dns ""` to turn DNS discovery off.
 - `--bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap.
 - `--staticpeers value`: Comma-separated enode URLs to connect to.
 - `--trustedpeers value`: Comma-separated enode URLs for trusted peers.
@@ -2635,7 +2660,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
 - `--tls`: Secures the internal gRPC API (`--private.api.addr`) with TLS. This does not affect the JSON-RPC HTTP server.
   - Default: `false`
-  - `--tls.cert` and `--tls.key` are both required when this is set. If either is missing Erigon logs a warning and continues without TLS — and because it abandons the rest of that setup step, `--healthcheck` is silently dropped too.
+  - `--tls.cert` and `--tls.key` are both required when this is set. If either is missing, Erigon stops at startup with `--tls requires --tls.cert` (or `--tls.key`).
 
 - `--tls.cert value`: Path to the certificate presented on the internal gRPC API.
 - `--tls.key value`: Path to the private key for `--tls.cert`.
@@ -2755,7 +2780,7 @@ Flags for configuring various RPC servers and their behavior. See [Interacting w
 
   - Default: `200000000`
 
-- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch.
+- `--rpc.batch.limit value`: Sets the maximum number of requests in a batch. It applies to the authenticated Engine API port too.
 
   - Default: `100`
 
@@ -2983,10 +3008,10 @@ Flags related to consensus mechanisms and network forks.
 - `--fakepow`: Disables proof-of-work verification.
   - Default: `false`
 
-- `--gpo.blocks value`: The number of recent blocks to check for gas prices.
+- `--gpo.blocks value`: The number of recent blocks to check for gas prices. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   - Default: `20`
 
-- `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price.
+- `--gpo.percentile value`: The percentile of recent transaction gas prices to use for a suggested gas price. Used for the fees that `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_fillTransaction` suggest; the standalone `rpcdaemon` accepts it too.
   - Default: `60`
 
 - `--proposer.disable`: Disables the PoS proposer.
@@ -3009,7 +3034,7 @@ Flags for configuring the [Sentry](https://docs.erigon.tech/fundamentals/modules
 - `--sentinel.port value`: The port for the sentinel component.
   - Default: `7777`
 
-- `--sentinel.bootnodes value`: Comma-separated enode URLs for P2P discovery bootstrap for the sentinel.
+- `--sentinel.bootnodes value`: Comma-separated consensus layer bootstrap nodes for the sentinel, given as ENRs or enode URLs (used for discovery) or as direct TCP or QUIC libp2p multiaddrs (dialled as static peers).
 - `--sentinel.staticpeers value`: Connects to comma-separated consensus static peers.
 
 ### Downloader and Synchronization
@@ -3215,6 +3240,9 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.accept-attester-slashings`: Accepts attester slashings from `ATTESTER_SLASHINGS_DISABLED_EPOCH` on, which turns off EIP-8560. Peers that enforce EIP-8560 reject such blocks. The node still leaves attester slashings out of its own blocks.
   - Default: `false`
 
+- `--caplin.fast-confirmation` *(New in v3.10; alias `--enable-fast-confirmation`)*: Runs the consensus-spec [fast confirmation rule](https://ethereum.github.io/consensus-specs/specs/phase0/fast-confirmation/) and sends the fast-confirmed block to the execution layer as the `safe` block, so the JSON-RPC `safe` tag can follow the head more closely than the justified checkpoint it follows by default. While no recent block is fast-confirmed, `safe` is the finalized block. With this flag, fork choice ignores aggregate votes for blocks newer than the attestation slot. The standalone `caplin` binary accepts it too.
+  - Default: `false`
+
 - `--caplin.custom-config value`: Sets a custom config for Caplin. It has no default bootnodes: set them with `--sentinel.bootnodes`. In a custom config without `ATTESTER_SLASHINGS_DISABLED_EPOCH`, EIP-8560 starts at the Gloas epoch. To turn it off, set the key to `18446744073709551615`. `SLOT_DURATION_MS` must be a multiple of `1000` from `1000` to `3600000`, and it must agree with `SECONDS_PER_SLOT` if both are set. `SLOTS_PER_HISTORICAL_ROOT` must be 2 or more whole epochs.
 - `--caplin.custom-genesis value`: Sets a custom genesis for Caplin.
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
@@ -3231,7 +3259,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 
 ### Shutter Network Encrypted Transactions
 
-Flags for configuring the [Shutter Network](https://docs.erigon.tech/staking/shutter-network) encrypted transactions mempool.
+Flags for configuring the [Shutter Network](https://docs.erigon.tech/staking/shutter-network) encrypted transactions mempool. The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, so on Gnosis Chain these flags have no network to join. Erigon also keeps a Shutter configuration for the Chiado testnet.
 
 - `--shutter`: Enables the Shutter encrypted transactions mempool.
   - Default: `false`
@@ -3482,7 +3510,7 @@ Erigon uses the following default ports for each service:
 | mcp | `8553` | TCP | MCP server (AI assistants) | Private |
 | shutter | `23102` | TCP | Peering | Public |
 
-Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections, (e.g. RPC Daemon -> erigon). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
+Typically, `30303` is exposed to the internet to allow incoming peering connections: a single listener serves every supported `eth` protocol version. `9090` is exposed only internally for RPC Daemon or other connections (e.g. RPC Daemon -> `erigon`). Port `8551` (JWT authenticated) is exposed only internally for Engine API JSON-RPC queries from the Consensus Layer node.
 
 To ensure proper P2P functionality for both the Execution and Consensus layers use a minimal configuration without exposing unnecessary services:
 
@@ -4040,7 +4068,7 @@ Erigon provides extensive logging configuration through command-line flags. Key 
 
 - `--log.json`: Enable JSON formatting for console logs
 - `--verbosity`: Set console log level (default: `info`)
-- `--log.dir.path`: Specify directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
+- `--log.dir.path`: Specify the directory for log files. By default, Erigon writes logs to the `datadir/logs` directory.
 - `--log.dir.verbosity`: Set file log level (default: `dbug`)
 - `--log.delays`: Enable block delay logging
 
@@ -4357,6 +4385,8 @@ To disable the embedded MCP server entirely, pass `--mcp.disable`:
 ```
 
 This mode serves two HTTP transports on the same port — **streamable HTTP** (the current MCP standard) at `/mcp` and **SSE (Server-Sent Events)** at `/sse` for older clients — and is the simplest option when you are already running a full Erigon node.
+
+The embedded server offers JSON-RPC tools only for the namespaces that `--http.api` enables (default `eth,erigon,engine`) and does not list the others. To use the Otterscan, tracing, transaction pool or P2P tools, enable their namespaces, for example `--http.api=eth,erigon,ots,trace`. This also exposes them on the HTTP JSON-RPC server. The log and metrics tools do not depend on `--http.api`.
 
 ### Standalone (`mcp` binary)
 
@@ -4965,7 +4995,9 @@ Usage:
 
 Flags:
       --datadir string                              path to Erigon working directory
-      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon a lower value is raised to a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, the warmup and read-ahead readers, and a fixed reserve; rpcdaemon with --datadir uses the value as given; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. To actually reduce read concurrency, lower --exec.workers instead
+      --db.read.concurrency int                     Ceiling on concurrent open DB read transactions (MDBX read-tx semaphore); extra readers wait for a slot by default, though some RPC paths (HTTP/WebSocket) fail fast with an overload response. Default scales as min(max(10, GOMAXPROCS*64), 9000) — kept well above CPU count because reads are I/O-bound, and capped below Go's ~10K OS-thread limit. In Erigon the read-tx limit is the larger of this value and a floor of the parallel-exec workers (each holds a long-lived read tx, so a lower ceiling would deadlock), GOMAXPROCS + 1 parallel-commitment readers, GOMAXPROCS commitment branch-prefetch readers, the warmup and read-ahead readers, and a fixed reserve; a lower --exec.workers lowers the floor, except with --exec.serial (always 1 worker). 0 means the default read-tx limit in Erigon. rpcdaemon with --datadir uses the value as given, so 0 blocks all its read transactions; without --datadir its read transactions have a separate limit of GOMAXPROCS-1 (at least 2), where HTTP/WebSocket requests wait. With --rpc.max.concurrency=0 a positive value is also the HTTP request limit, which the floor does not raise, and 0 removes that limit
+      --gpo.blocks int                              Number of recent blocks to check for gas prices (default 20)
+      --gpo.percentile int                          Suggested gas price is the given percentile of a set of recent transaction gas prices (default 60)
       --graphql                                     enables graphql endpoint (disabled by default)
       --grpc                                        Enable GRPC server
       --grpc.addr string                            GRPC server listening interface (default "localhost")
@@ -4974,7 +5006,7 @@ Flags:
   -h, --help                                        help for rpcdaemon
       --http.addr string                            HTTP server listening interface (default "localhost")
       --http.api strings                            API's offered over the RPC interface: eth,erigon,web3,net,debug,trace,txpool,db. Supported methods: https://github.com/erigontech/erigon/tree/main/cmd/rpcdaemon (default [eth,erigon])
-      --http.compression                            Disable http compression (default true)
+      --http.compression                            Enable http compression enabled by default. Use --http.compression=false to disable it (default true)
       --http.compression.loopback                   Also compress HTTP-RPC responses to loopback clients (default false)
       --http.corsdomain strings                     Comma separated list of domains from which to accept cross origin requests (browser enforced)
       --http.dbg.single                             Allow pass HTTP header 'dbg: true' to printt more detailed logs - how this request was executed
@@ -5064,7 +5096,7 @@ TxPool is run as an internal Erigon component by default.
 
 Running an external TxPool can provide a more secure, scalable, and flexible transaction management solution, which can be particularly beneficial in high-performance or high-availability Ethereum node deployments.
 
-1. Before TxPool can be used as a separate process, the executable must be built:
+1. Before the TxPool can be used as a separate process, the executable must be built:
 
 ```bash
 cd erigon
@@ -5417,7 +5449,7 @@ Flags:
       --torrent.port int                   Port to listen and serve BitTorrent protocol (default 42069)
       --torrent.staticpeers string         Comma separated host:port to connect to
       --torrent.upload.rate string         Bytes per second, example: 32mb (default "16mb")
-      --torrent.verbosity int              0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=detail (must set --verbosity to equal or higher level and has default: 2) (default 2)
+      --torrent.verbosity int              0=silent, 1=error, 2=warn, 3=info, 4=debug, 5=detail (must set --verbosity to equal or higher level) (default 1)
       --trace string                       Write execution trace to the given file
       --verbosity string                   Set the log level for console logs (default "info")
       --verify                             Verify snapshots on startup. It will not report problems found, but re-download broken pieces.
@@ -5800,9 +5832,9 @@ An object mapping each requested address to an array of 32-byte values, in the s
 
 Neither method is in the standard set. Both return an account in one call. Each takes an address and an optional block number, block hash or tag, which defaults to `"latest"`.
 
-`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the txpool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
+`eth_getAccountInfo` returns the `balance`, `nonce` and `code` of the account, the same values as `eth_getBalance`, `eth_getTransactionCount` and `eth_getCode`. For `pending` it returns the latest state, as `eth_getBalance` does, so its nonce does not count transactions in the transaction pool, unlike `eth_getTransactionCount`. An account that does not exist returns `{"balance":"0x0","nonce":"0x0","code":"0x"}`. It serves every block whose state history the node keeps, like those methods.
 
-`eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
+`eth_getAccount` returns the `balance`, `nonce`, `codeHash` and `storageRoot` of the account, or `null` if the account does not exist. The storage root is kept only in the commitment trie, so `eth_getAccount` reads the account as `eth_getProof` does and has the same limits: without commitment history it serves only the latest executed block and returns `4444` for older blocks, it does not support `pending`, and a remote RPC Daemon needs `--datadir`. On the node's own RPC, `eth_getAccount` reads the state written to the database, as `eth_getProof` does, while `eth_getAccountInfo` also sees blocks executed but not yet written, as `eth_getBalance` does, so right after a new block the two can answer `latest` for different blocks, and `eth_getAccount` can report that block as not executed yet.
 
 ```bash
 curl --data '{"jsonrpc":"2.0","method":"eth_getAccount","params":["0xdAC17F958D2ee523a2206206994597C13D831ec7","latest"],"id":1}' -H "Content-Type: application/json" -X POST http://localhost:8545
@@ -6285,11 +6317,12 @@ You can optionally force Caplin to use the Engine API interface by setting the `
 
 When in use (with external CL clients), the Engine API provides essential methods for Proof-of-Stake operations:
 
-- Payload Execution: `engine_newPayloadV1/V2/V3/V4` validates and executes blocks sent by the CL.
-- Fork Choice Updates: `engine_forkchoiceUpdatedV1/V2/V3` updates the chain head and triggers block building.
-- Payload Retrieval: `engine_getPayloadV1/V2/V3/V4` retrieves built blocks for the CL to propose.
-- Payload Bodies: `engine_getPayloadBodiesByHashV1` and `engine_getPayloadBodiesByRangeV1` fetch historical data.
-- Blob Retrieval: `engine_getBlobsV1/V2/V3` retrieves blobs by versioned hash, with V3 adding support for PeerDAS data columns.
+- Payload Execution: `engine_newPayloadV1` to `engine_newPayloadV5` validate and execute blocks sent by the CL. V5, for Amsterdam, also carries the block access list.
+- Fork Choice Updates: `engine_forkchoiceUpdatedV1` to `engine_forkchoiceUpdatedV4` update the chain head and trigger block building.
+- Payload Retrieval: `engine_getPayloadV1` to `engine_getPayloadV6` retrieve built blocks for the CL to propose.
+- Payload Bodies: `engine_getPayloadBodiesByHashV1/V2` and `engine_getPayloadBodiesByRangeV1/V2` fetch historical data. V2 also returns block access lists.
+- Blob Retrieval: `engine_getBlobsV1` to `engine_getBlobsV3` retrieve blobs by versioned hash. `engine_getBlobsV4` takes a cell mask as its second argument and returns only the selected cells and their proofs, not the blobs.
+- Client Information: `engine_getClientVersionV1` and `engine_exchangeCapabilities`.
 
 #### Configuration and Security
 
@@ -6298,6 +6331,11 @@ For security, the Engine API listens on port 8551 by default and requires JWT au
 - A JWT secret is automatically generated and saved in the file `jwt.hex` within your data directory.
 - This secret must be shared with your external consensus layer client to establish secure communication.
 - If your CL client runs on a different machine, you must expose the API using `--authrpc.addr 0.0.0.0` and configure virtual hosts appropriately with `--authrpc.vhosts`.
+- Every request on this port needs a valid JWT, including `/health`.
+- The port also serves the Engine REST API with Simple Serialize (SSZ) bodies under `/engine/v1/`, following [execution-apis#793](https://github.com/ethereum/execution-apis/pull/793). Fork-specific requests name the fork in the `Eth-Execution-Version` header.
+- Clients can use HTTP/2 without TLS (h2c with prior knowledge).
+- `--rpc.batch.limit` caps JSON-RPC batches on this port too.
+- GraphQL is not served on this port. HTTP responses on it are never compressed. With `--ws`, WebSocket responses on it follow `--ws.compression`, which is on by default.
 
 ---
 
@@ -6376,7 +6414,7 @@ URL: https://docs.erigon.tech/interacting-with-erigon/debug
 
 The `debug` namespace provides debugging and diagnostic methods for Erigon node operators and developers. These methods offer deep introspection into blockchain state, transaction execution, and node performance.
 
-The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC daemon, for example `--http.api=eth,erigon,debug`.
+The debug namespace must be enabled explicitly: add `debug` to the `--http.api` list of `erigon` or of the RPC Daemon, for example `--http.api=eth,erigon,debug`.
 
 :::warning
 The `debug` namespace is intended for debugging and development purposes, not for production use.
@@ -6505,7 +6543,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 ### debug_getRawTransaction
 
-Returns the EIP-2718 binary encoding of a transaction included in a block. Transactions that are only in the transaction pool are not returned.
+Returns the EIP-2718 binary encoding of a transaction. A transaction that no block includes yet is looked up in the transaction pool; when the pool is disabled or unreachable, such a transaction is not found.
 
 #### Parameters
 
@@ -6794,7 +6832,7 @@ In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only 
 
 ### debug_traceBlock
 
-Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
+Returns Geth-style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
 
 #### Parameters
 
@@ -6817,7 +6855,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlock","params":["0xf9..."
 
 ### debug_traceBlockByHash
 
-Returns Geth style transaction traces for a block by hash.
+Returns Geth-style transaction traces for a block by hash.
 
 #### Parameters
 
@@ -6840,7 +6878,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceBlockByHash","params":["0x
 
 ### debug_traceBlockByNumber
 
-Returns Geth style transaction traces for a block by number.
+Returns Geth-style transaction traces for a block by number.
 
 #### Parameters
 
@@ -7532,7 +7570,7 @@ curl --data '{"method":"trace_call","params":[{"from":"0x28c6c06298d514db0899340
 
 ### trace_callMany
 
-Performs multiple call traces on top of the same block. i.e. transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. Allows to trace dependent transactions.
+Performs multiple call traces on top of the same block, that is, transaction `n` will be executed on top of the selected block's state with all `n-1` transactions applied (traced) first. This allows tracing dependent transactions.
 
 All calls share the block environment of the selected block, so `NUMBER` and `TIMESTAMP` do not advance between them. Each call follows the rules of [trace_call](https://docs.erigon.tech/interacting-with-erigon/trace#trace_call). The state overrides of the trace settings are applied once, before the first call. A call that reverts or halts does not stop the next ones: its writes are rolled back, while its nonce and fee changes and the delegations of accepted EIP-7702 authorizations remain. An empty array returns `[]`.
 
@@ -8960,7 +8998,7 @@ A block production request (`GET /eth/v3/validator/blocks/{slot}` before the Glo
 
 A prepared payload is usually ready at the first poll, so the response comes soon after it. A production that starts late, or whose forkchoice update to the execution layer is slow, gets up to 500 ms of build time counted from the end of that update, but polling still stops at the prepared limit, so a very late start gets less. A request that arrives after polling has stopped is polled once, right away. These are targets, not hard limits: polling does not interrupt a call already sent to the execution layer, so a slow execution layer can delay the response past them. The deadlines are shares of the slot (one third before Gloas, one quarter from Gloas), so on networks with shorter slots, such as Gnosis Chain and Chiado, all these times are shorter.
 
-Before Gloas, with an MEV relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a valid bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the targets above, but not before the execution layer has had 500 ms to build it or the first poll in the table above is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected at the targets above can win, and a local payload that still wins has a lower value.
+Before Gloas, with a Maximal Extractable Value (MEV) relay configured (`--caplin.mev-relay-url`), Caplin asks the relay for a bid at the same time and waits at most 1 s for it. When a valid bid arrives that can be selected (a positive value and a non-zero builder boost factor), Caplin collects the local payload right away instead of waiting for the targets above, but not before the execution layer has had 500 ms to build it or the first poll in the table above is due, whichever comes first. The bid is then compared with this earlier, usually lower, local value, so a bid that would lose against a payload collected at the targets above can win, and a local payload that still wins has a lower value.
 
 Set the validator client's block production timeout well above these times, with headroom for a slow execution layer. A client that gives up earlier cancels the request and misses the proposal. Each production logs `BlockProduction: ForkChoiceUpdate&GetPayload took` with the time spent on the payload, and `BlockProduction: Block produced` when the block is ready. The metrics endpoint exposes `caplin_block_production_payload_collected_seconds{window=~"prepared|unprepared"}`, the time from the slot start until the payload was collected, and `caplin_block_production_payload_poll_failures_total{reason=~"busy|unknown_payload|canceled|other"}` for payload polls that failed.
 
@@ -9028,13 +9066,17 @@ Note that many pre-merge flags, such as `--miner.etherbase`, are no longer usefu
 # Shutter Network
 URL: https://docs.erigon.tech/staking/shutter-network
 
+:::warning Decommissioned on Gnosis Chain
+The Shutter encrypted mempool on Gnosis Chain was decommissioned on 25 November 2026, because Gnosis Chain's move to a rollup is incompatible with it ([announcement](https://blog.shutter.network/decommissioning-the-encrypted-mempool-on-gnosis-chain/)). Erigon still accepts the `--shutter` flags described below, but there is no live Shutter network on Gnosis Chain for them to join. This page describes how the integration worked.
+:::
+
 [Shutter Network](https://www.shutter.network) is a privacy-focused protocol that provides encrypted transaction pools using threshold encryption. The main objective is to protect users from malicious Maximal Extractable Value (MEV) attacks such as front-running and sandwich attacks by encrypting transactions until they are included in a block.
 
 The key advantages of Shutter Network are:
 
 - **Protection against MEV attacks:** By encrypting transactions, the network prevents malicious actors from exploiting transaction ordering.
 - **Threshold encryption:** Transactions are only decrypted when enough key holders (keypers) participate, ensuring security and decentralization.
-- **Support on Gnosis Chain:** Shutter encrypted transaction pools are currently available on [Gnosis Chain](https://docs.gnosischain.com/shutterized-gc/), with plans for Ethereum support.
+- **Gnosis Chain:** the [Shutterized Gnosis Chain](https://docs.shutter.network/docs/shutter/integrations) ran an encrypted transaction pool in production until 25 November 2026.
 
 ### Why Use Shutter?
 
@@ -9091,7 +9133,6 @@ Bootstrap nodes are used to help new nodes discover other nodes in the network. 
 
 - [Shutter Validator Registration](https://github.com/shutter-network/shutter-validator-registration)
 - [Shutter Specs](https://github.com/gnosischain/specs/tree/master/shutter)
-- [System Overview Dashboard](https://explorer.shutter.network/system-overview)
 - [Gnosis Chain Validator Setup](https://docs.gnosischain.com/node/manual/validator/deposit)
 
 ---
@@ -9323,7 +9364,7 @@ When an issue arises, follow these steps to methodically diagnose and resolve th
 4. **Monitor System Resources:** Use `htop`, `top`, or `iostat` to monitor CPU, RAM, and disk I/O. This can help you identify a performance bottleneck. For a full monitoring dashboard, see [Creating a Dashboard](https://docs.erigon.tech/fundamentals/creating-a-dashboard).
 5. **Look for OOM-kill events:** After an unexpected crash, always check your system logs for an "Out of Memory" killer event. This confirms if a memory issue caused the crash.
 6. **Perform a Simple Restart**: If the node is stalled, simply restart the service using `systemctl restart erigon`. Erigon's transactional database is designed to handle interruption gracefully.
-7. **Disable RPC/CL during Initial Sync**: If you are stalling during snapshot sync, try restarting without the [RPC Daemon](https://docs.erigon.tech/fundamentals/modules/rpc-daemon) or consensus client to reduce concurrent disk access, which is a bottleneck during the slowest stage (Blocks Execution).
+7. **Disable RPC/Consensus Layer (CL) during Initial Sync**: If you are stalling during snapshot sync, try restarting without the [RPC Daemon](https://docs.erigon.tech/fundamentals/modules/rpc-daemon) or consensus client to reduce concurrent disk access, which is a bottleneck during the slowest stage (Blocks Execution).
 8. **Check for Disk Space:** Regularly check your disk usage. A full disk will cause performance degradation and can lead to a node crash. See [Optimizing Storage](https://docs.erigon.tech/fundamentals/optimizing-storage) for tips on reducing disk usage.
 9. **Verify Network Time:** Ensure your system's clock is synchronized. Incorrect time can cause issues with block propagation.
 10. **Check P2P Peer Connections:** Use `net_peerCount` or similar RPC methods to check if you have a healthy number of peers. A low count may indicate a network problem. See [Default Ports](https://docs.erigon.tech/fundamentals/default-ports) to verify firewall rules allow P2P traffic.
@@ -9332,7 +9373,7 @@ When an issue arises, follow these steps to methodically diagnose and resolve th
 13. **Check for Snapshot File Issues:** For version upgrades, a known issue with snapshot filenames can cause problems. Use snapshot [upgrade](https://docs.erigon.tech/get-started/installation/upgrading) and repair options.
 14. **Correct File Ownership:** If using a dedicated user or Docker, confirm that the user has full read/write access to the datadir. See the [Docker Compose](https://docs.erigon.tech/fundamentals/docker-compose) guide for container-specific permission tips.
 15. **Adjust RPC Timeouts:** If specific RPC requests are timing out, try increasing the timeout values to allow more time for heavy requests to complete. See the [RPC & API flags](https://docs.erigon.tech/fundamentals/configuring-erigon#rpc--api) in the CLI Reference.
-16. **Check for `DB.read.concurrency` issues:** If you have high RPC traffic and low transactions per second (TPS), try reducing the `--DB.read.concurrency` flag. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all database-related flags.
+16. **Check for `db.read.concurrency` issues:** If you have high RPC traffic and low transactions per second (TPS), try reducing the `--db.read.concurrency` flag, but keep it above `0`. While `--rpc.max.concurrency` is at its default `0`, this also lowers the limit on concurrent HTTP RPC requests. If you set `--rpc.max.concurrency`, that flag is the HTTP limit instead, and `--db.read.concurrency` does not change it. On a standalone `rpcdaemon` without `--datadir`, `--db.read.concurrency` does not change the read-transaction limit. On `erigon`, the read-transaction limit does not go below a floor. With `0`, `erigon` uses the default read-transaction limit, a standalone `rpcdaemon` with `--datadir` waits forever at startup, and, while `--rpc.max.concurrency` is at its default, there is no HTTP limit. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for the floor and all database-related flags.
 17. **Report a Bug:** If all else fails, open a detailed bug report on GitHub with logs, version info, and a clear description of the problem.
 18. **Engage with the Community:** The Erigon Discord server is an invaluable resource for seeking help from core developers and experienced users.
 
@@ -9423,7 +9464,7 @@ URL: https://docs.erigon.tech/help-center/known-issues
 
 ### Incorrect Memory Usage in `htop`
 
-If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
+If you're using `htop`, you might notice it showing very high memory usage for Erigon. This is because Erigon's internal database, MDBX, uses MemoryMap, allowing the operating system to manage all read, write, and cache operations ([Linux](https://linux-kernel-labs.github.io/refs/heads/master/labs/memory_mapping.html), [Windows](https://docs.microsoft.com/en-us/windows/win32/memory/file-mapping)).
 
 The **`RES`** (Resident) column in `htop` combines the memory used by the application and the OS's page cache for that application. This can be misleading because the OS automatically frees the page cache whenever it needs memory for other processes. So, even if `htop` shows 90% memory usage, a large portion of that is just the OS page cache, and you might still be able to run other applications without issue.
 
@@ -9647,7 +9688,7 @@ This section details common error messages and provides clear, actionable steps 
 
 ### Connect: connection refused or dial tcp... failures
 
-- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run sentry or downloader, or the core instance an external RPC Daemon talks to.
+- **Error Description:** The node cannot connect to a component it dials out to, such as a separately run Sentry or Downloader, or the core instance an external RPC Daemon talks to.
 - **Cause:** This is a configuration error. The dependent service is either not running, or the command-line flag naming its address points to the wrong one.
 - **Solution:** Confirm that the required services are running and that the address flags for the components you run separately are correct — for example `--sentry.api.addr`, `--downloader.api.addr`, or `--private.api.addr` for an external RPC Daemon. Note that `--externalcl` is a switch, not an address: it only disables the embedded Caplin, after which the external consensus client connects inbound to Erigon's Engine API (`--authrpc.addr` / `--authrpc.port`) rather than Erigon dialling out to it. See [Configuring Erigon](https://docs.erigon.tech/fundamentals/configuring-erigon) for all available flags.
 
