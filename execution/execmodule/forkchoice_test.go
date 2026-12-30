@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -359,10 +360,10 @@ func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
 }
 
 func TestForkchoiceKeepsInsertedBodyVisibleUntilCommit(t *testing.T) {
-	var checkBody func()
+	var checkBody func(execmodule.StateTransitionPoint)
 	m := execmoduletester.New(t, execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
-		if point == execmodule.StateTransitionOverlayPublished && checkBody != nil {
-			checkBody()
+		if checkBody != nil && (point == execmodule.StateTransitionOverlayPublished || point == execmodule.StateTransitionCommitReady) {
+			checkBody(point)
 		}
 	}))
 	m.ExecModule.Drain()
@@ -375,19 +376,28 @@ func TestForkchoiceKeepsInsertedBodyVisibleUntilCommit(t *testing.T) {
 	before, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
 	require.NoError(t, err)
 	require.NotNil(t, before)
-	var checked bool
-	checkBody = func() {
+	var checked []execmodule.StateTransitionPoint
+	checkBody = func(point execmodule.StateTransitionPoint) {
 		body, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
 		if err != nil || body == nil {
-			t.Errorf("inserted body missing at publication: body=%v err=%v", body, err)
+			t.Errorf("inserted body missing at %v: body=%v err=%v", point, body, err)
 		}
-		checked = true
+		checked = append(checked, point)
 	}
 	result, err := m.UpdateForkChoice(t.Context(), chain.TopBlock.Header())
 	require.NoError(t, err)
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	m.ExecModule.Drain()
-	require.True(t, checked)
+	require.Equal(t, []execmodule.StateTransitionPoint{execmodule.StateTransitionOverlayPublished, execmodule.StateTransitionCommitReady}, checked)
+	var fallback bool
+	m.ExecModule.SetPublishedSD(func() *execctx.SharedDomains {
+		fallback = true
+		return nil
+	})
+	after, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	require.True(t, fallback)
 }
 
 func TestCatchupCommitObservations(t *testing.T) {
