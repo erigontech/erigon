@@ -362,6 +362,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	if n := int(uncompressedFile.count); n < coverBatchSize*cfg.Workers {
 		coverBatchSize = max(1, n/cfg.Workers)
 	}
+	const coverBatchBytes = 1024 * 1024
 	ch := make(chan []*CompressionWord, cfg.Workers*4)
 	inputSize, outputSize := &atomic.Uint64{}, &atomic.Uint64{}
 
@@ -410,7 +411,8 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 		}
 	}()
 	curBatch := make([]*CompressionWord, 0, coverBatchSize) // consecutive words accumulating for the next batch
-	var freeList []*CompressionWord                         // written words available for reuse
+	curBatchBytes := 0
+	var freeList []*CompressionWord // written words available for reuse
 	t := time.Now()
 
 	intermediateFile, createErr := dir.CreateTemp(segmentFilePath)
@@ -463,6 +465,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 				select {
 				case ch <- curBatch:
 					curBatch = make([]*CompressionWord, 0, coverBatchSize)
+					curBatchBytes = 0
 				case batch := <-out:
 					for _, w := range batch {
 						heap.Push(&compressionQueue, w)
@@ -502,9 +505,11 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 		case compression:
 			compW.word = append(compW.word[:0], v...)
 			curBatch = append(curBatch, compW)
-			if len(curBatch) >= coverBatchSize {
+			curBatchBytes += len(v)
+			if len(curBatch) >= coverBatchSize || curBatchBytes >= coverBatchBytes {
 				ch <- curBatch // Send for compression
 				curBatch = make([]*CompressionWord, 0, coverBatchSize)
+				curBatchBytes = 0
 			}
 		default:
 			// Prepend word with encoding of length + zero byte, which indicates no patterns to be found in this word
