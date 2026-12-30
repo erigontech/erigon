@@ -17,6 +17,8 @@
 package machine
 
 import (
+	"cmp"
+
 	"github.com/erigontech/erigon/cl/abstract"
 	"github.com/erigontech/erigon/cl/cltypes"
 )
@@ -44,7 +46,20 @@ func TransitionStateFromPrecomputedEpochState(impl Interface, s abstract.BeaconS
 }
 
 func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock, validateSignatures bool) error {
-	currentBlock := block.Block
+	impl.BeginSignatureChecks(s, block.Block)
+	err := applyBlock(impl, s, block, validateSignatures)
+	// The caller reuses or frees the state, so every check must finish first. A failed check
+	// started before err was found, so it wins.
+	if err := cmp.Or(impl.WaitSignatureChecks(), err); err != nil {
+		return err
+	}
+
+	// if validation is successful, transition
+	s.SetPreviousStateRoot(block.Block.StateRoot)
+	return nil
+}
+
+func applyBlock(impl Interface, s abstract.BeaconState, block *cltypes.SignedBeaconBlock, validateSignatures bool) error {
 	if err := impl.VerifyBlockSignature(s, block); err != nil {
 		return err
 	}
@@ -55,11 +70,5 @@ func transitionBlock(impl Interface, s abstract.BeaconState, block *cltypes.Sign
 	}
 
 	// perform validation
-	if err := impl.VerifyTransition(s, currentBlock); err != nil {
-		return err
-	}
-
-	// if validation is successful, transition
-	s.SetPreviousStateRoot(currentBlock.StateRoot)
-	return nil
+	return impl.VerifyTransition(s, block.Block)
 }

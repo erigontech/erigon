@@ -36,6 +36,7 @@ Use this map when reviewing `cl/transition/machine/`.
 | `impl/eth2/validation.go`: `VerifyTransition`, `VerifyBlockSignature` | Phase0 state-root assertion after `process_block`; `verify_block_signature` |
 | `impl/eth2/utils.go`: `transitionSlot`, `computeSigningRootEpoch` | Phase0 `process_slot` (state/block root caching, Gloas payload availability reset); signing-root helper |
 | `compat.go`: `TransitionState`, `TransitionStateFromPrecomputedEpochState` | Top-level entry points wiring `DefaultMachine` and `ValidatingMachine` |
+| `impl/eth2/impl.go`: `BeginSignatureChecks`, `CheckSignatures`, `WaitSignatureChecks` | Local: from Gloas, signature checks of a block without voluntary exits or execution changes run beside `process_block` and the state root, and are joined before `state_transition` returns |
 | `machine/machine.go`: `Interface`, `BlockProcessor`, `BlockValidator`, `SlotProcessor`, `BlockHeaderProcessor`, `BlockOperationProcessor` | Local interface hierarchy for the spec functions implemented in `impl/eth2/` |
 
 ## Block Operation Spec Map
@@ -60,10 +61,9 @@ Use this map when reviewing `cl/transition/impl/eth2/operations.go`.
 | `operations.go`: `ProcessExecutionPayload` | Bellatrix `process_execution_payload`; Deneb/Fulu blob commitment limits; latest execution payload header update |
 | `operations.go`: `ProcessSyncAggregate`, `processSyncAggregate` | Altair `process_sync_aggregate`; sync committee participant/proposer rewards and signature check |
 | `operations.go`: `ProcessBlsToExecutionChange` | Capella `process_bls_to_execution_change` |
-| `operations.go`: `ProcessAttestations`, `processAttestation`, `IsAttestationApplicable` | Phase0 `process_attestation`; Altair participation flags; Deneb/Electra modified inclusion and committee-index checks |
+| `operations.go`: `ProcessAttestations`, `processAttestation`, `IsAttestationApplicable` | Phase0 `process_attestation`; Altair participation flags; Deneb/Electra modified inclusion and committee-index checks; `ProcessAttestations` starts the signature check of each attestation right after it is processed and joins them in one signature check: Phase0 `is_valid_indexed_attestation` without the sorted-set check (`IsValidUniqueIndexedAttestation`), as one slot's committees are disjoint so block attesting indices are unique |
 | `operations.go`: `processAttestationPhase0` | Phase0 `process_attestation`, pending attestation queues, matching source/target/head helpers |
 | `operations.go`: `processAttestationPostAltair` | Altair modified `process_attestation`; Electra committee bits; Gloas same-slot builder pending-payment weight accumulation |
-| `operations.go`: `verifyAttestations`, `batchVerifyAttestations` | Phase0 `is_valid_indexed_attestation` without the sorted-set check (`IsValidUniqueIndexedAttestation`), as one slot's committees are disjoint so block attesting indices are unique; local batched aggregate signature verification |
 | `operations.go`: `ProcessBlockHeader` | Phase0 `process_block_header` |
 | `operations.go`: `ProcessRandao` | Phase0 `process_randao` |
 | `operations.go`: `ProcessEth1Data` | Phase0 `process_eth1_data` |

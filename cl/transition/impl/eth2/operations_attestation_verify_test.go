@@ -95,42 +95,57 @@ func attestationTestKeys(t testing.TB, n int) []*bls.PrivateKey {
 	return keys
 }
 
-func TestVerifyAttestationsMatchesSortedVerification(t *testing.T) {
-	cfg := clparams.MainnetBeaconConfig
-	cfg.MaxValidatorsPerCommittee, cfg.MaxCommitteesPerSlot = 3, 2
-	keys := attestationTestKeys(t, 8)
-	s := attestationTestState(t, &cfg, keys)
-	indices := []uint64{5, 1, 7, 0, 3}
-	oversized := []uint64{5, 1, 7, 0, 3, 2, 6}
-	require.Len(t, oversized, int(state.MaxIndexedAttestationIndices(&cfg, s.Version()))+1)
-
+func TestProcessAttestationsRejectsIndicesCount(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		indices []uint64
-		signers []uint64
-		valid   bool
-		errText string
+		name         string
+		electra      bool
+		participants int
+		errText      string
 	}{
-		{name: "valid unsorted", indices: indices, signers: indices, valid: true},
-		{name: "missing signer", indices: indices, signers: indices[1:]},
-		{name: "extra signer", indices: indices, signers: []uint64{5, 1, 7, 0, 3, 2}},
-		{name: "empty", indices: []uint64{}, signers: indices, errText: "attesting indices are empty"},
-		{name: "too many indices", indices: oversized, signers: oversized, errText: "too many attesting indices"},
+		{name: "empty", errText: "attesting indices are empty"},
+		{name: "too many", electra: true, participants: 8, errText: "too many attesting indices"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			att := &solid.Attestation{Data: &solid.AttestationData{}}
-			att.Signature = signAttestation(t, s, att.Data, keys, tc.signers)
-			wantValid, wantErr := sortedVerification(s, att, tc.indices)
-			require.Equal(t, tc.valid, wantValid)
-
-			got := slices.Clone(tc.indices)
-			valid, err := verifyAttestations(s, attestationList(att), [][]uint64{got})
-			require.Equal(t, wantValid, valid)
-			require.Equal(t, wantErr, err)
-			require.Equal(t, tc.indices, got)
-			if tc.errText != "" {
-				require.ErrorContains(t, err, tc.errText)
+			cfg := clparams.MainnetBeaconConfig
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+			cfg.TargetCommitteeSize, cfg.MaxValidatorsPerCommittee, cfg.MaxCommitteesPerSlot = 2, 3, 2
+			if tc.electra {
+				cfg.ElectraForkEpoch = 0
 			}
+			keys := attestationTestKeys(t, 256)
+			s := attestationTestState(t, &cfg, keys)
+			if !tc.electra {
+				s.SetVersion(clparams.DenebVersion)
+			}
+			slot := s.Slot()
+			require.NoError(t, s.SetSlot(slot+2))
+			att := &solid.Attestation{Data: &solid.AttestationData{
+				Slot:   slot + 1,
+				Source: s.CurrentJustifiedCheckpoint(),
+				Target: solid.Checkpoint{Epoch: state.Epoch(s)},
+			}}
+			committee, err := s.GetBeaconCommitee(att.Data.Slot, 0)
+			require.NoError(t, err)
+			size := len(committee)
+			if tc.electra {
+				size *= 2
+				att.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
+				require.NoError(t, att.CommitteeBits.SetBitAt(0, true))
+				require.NoError(t, att.CommitteeBits.SetBitAt(1, true))
+			}
+			bits := make([]byte, size/8+1)
+			for i := range tc.participants {
+				bits[i/8] |= 1 << (i % 8)
+			}
+			bits[size/8] |= 1 << (size % 8) // the bitlist length marker
+			att.AggregationBits = solid.BitlistFromBytes(bits, 64)
+			indices, err := s.GetAttestingIndicies(att, true)
+			require.NoError(t, err)
+			require.Len(t, indices, tc.participants)
+			att.Signature = signAttestation(t, s, att.Data, keys, []uint64{0})
+
+			err = (&impl{FullValidation: true}).ProcessAttestations(s, attestationList(att), att.Data.Slot)
+			require.ErrorContains(t, err, tc.errText)
 		})
 	}
 }
@@ -179,7 +194,8 @@ func TestProcessAttestationsElectraMultiCommitteeSignature(t *testing.T) {
 		valid   bool
 	}{
 		{name: "valid aggregate", signers: indices, valid: true},
-		{name: "bad signature", signers: indices[1:]},
+		{name: "missing signer", signers: indices[1:]},
+		{name: "extra signer", signers: append(slices.Clone(indices), indices[0])},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			att.Signature = signAttestation(t, s, data, keys, tc.signers)
@@ -189,7 +205,11 @@ func TestProcessAttestationsElectraMultiCommitteeSignature(t *testing.T) {
 			post, err := s.Copy()
 			require.NoError(t, err)
 			err = (&impl{FullValidation: true}).ProcessAttestations(post, attestationList(att), data.Slot)
-			require.Equal(t, wantErr, err)
+			if wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, "attestation signature: "+wantErr.Error())
+			}
 		})
 	}
 }
