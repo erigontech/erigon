@@ -228,7 +228,7 @@ func TestNewReleasesDBOnUnsupportedCommitmentFile(t *testing.T) {
 		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
 	}))
 	db.Close()
-	const name = "v4.0-commitment.0-1.kv"
+	const name = "v5.0-commitment.0-1.kv"
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
 	for range 2 {
 		cfg := ethconfig.Defaults

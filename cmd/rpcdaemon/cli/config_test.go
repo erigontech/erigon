@@ -124,7 +124,7 @@ func TestRemoteServicesRefusesUnsupportedCommitmentFile(t *testing.T) {
 	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
 	}
-	const name = "v4.0-commitment.0-1.kv"
+	const name = "v5.0-commitment.0-1.kv"
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
 	require.NoError(t, checkDatadirCompatibility(dirs))
 	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
@@ -166,7 +166,7 @@ func TestReopenSnapshotsStopsOnIncompatibleCommitmentFiles(t *testing.T) {
 		late bool
 		stop bool
 	}{
-		{name: "future version", v3: true, file: "v4.0-commitment.0-1.kv", stop: true},
+		{name: "future version", v3: true, file: "v5.0-commitment.0-1.kv", stop: true},
 		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
 		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
 		{name: "legacy file after v3 check", v3: true, file: "v2.0-commitment.0-1.kv", late: true, stop: true},

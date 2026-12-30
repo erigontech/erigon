@@ -190,7 +190,7 @@ func TestOpenFolderReportsLateCommitmentFiles(t *testing.T) {
 		{"v2.0-commitment.0-1.v", true, "--experimental.commitment-v3=false"},
 		{"v3.0-commitment.0-1.kv", false, "requires commitment v3"},
 		{"v3.0-commitment.0-1.v", false, "requires commitment v3"},
-		{"v4.0-commitment.0-1.kv", true, "upgrade Erigon"},
+		{"v5.0-commitment.0-1.kv", true, "upgrade Erigon"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
