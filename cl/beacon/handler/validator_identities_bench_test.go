@@ -65,7 +65,7 @@ func BenchmarkValidatorIdentitiesHTTP(b *testing.B) {
 	}
 	view := &timedIdentityView{SyncedData: manager}
 	h := &ApiHandler{
-		indiciesDB:              mdbxtest.New(b, b.TempDir(), dbcfg.CaplinDB),
+		indiciesDB:              mdbxtest.NewTestDB(b, dbcfg.CaplinDB),
 		syncedData:              view,
 		forkchoiceStore:         &mock_services.ForkChoiceStorageMock{},
 		enableMemoizedHeadState: true,
