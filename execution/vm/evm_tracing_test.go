@@ -27,7 +27,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
@@ -1097,14 +1096,14 @@ func TestExitHookSnapshotSurvivesItsPanic(t *testing.T) {
 	require.NotPanics(t, func() { ts.RevertToSnapshot(hookSnapshot, nil) })
 }
 
-func TestPanicPickingTheLoopLeavesNoFrame(t *testing.T) {
-	traceInstructions := dbg.TraceInstructions
-	dbg.TraceInstructions = true
-	t.Cleanup(func() { dbg.TraceInstructions = traceInstructions })
-	evm := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, nil, chain.AllProtocolChanges, Config{})
+// The panic must come from Go code: on Windows a nil dereference is a hardware exception that
+// the OS dispatches on the goroutine stack, and a fresh test goroutine's stack can be too small for it (golang/go#81238).
+func TestPanicInReadOnlyRunLeavesNoFrame(t *testing.T) {
+	hooks := &tracing.Hooks{OnOpcode: func(uint64, byte, uint64, uint64, tracing.OpContext, []byte, int, error) { panic("boom") }}
+	evm, _ := newHookTestEVM(t, hooks, nil)
 	contract := *NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{})
 	contract.Code = []byte{byte(PUSH0), byte(POP)}
-	require.Panics(t, func() { _, _, _, _ = evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, true) })
+	require.PanicsWithValue(t, "boom", func() { _, _, _, _ = evm.Run(contract, mdgas.MdGas{Execution: 1000}, nil, true) })
 	require.Zero(t, evm.depth)
 	require.False(t, evm.readOnly)
 }

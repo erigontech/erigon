@@ -124,6 +124,17 @@ func TestSharedDomainsCommitmentDiffUnwindUsesBothDomains(t *testing.T) {
 	}
 }
 
+func TestSharedDomain_UnwindAfterClose(t *testing.T) {
+	db := newTestDb(t, 100)
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	sd.Close()
+	sd.Unwind(0, nil)
+}
+
 func TestSharedDomain_Unwind(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -3115,6 +3126,8 @@ func TestSharedDomain_InMemStorageWipes(t *testing.T) {
 	require.Error(t, domains.Merge(t.Context(), 4, target, 4))
 
 	require.Panics(t, func() { domains.Unwind(4, nil) })
+	domains.Close()
+	domains.Unwind(4, nil)
 
 	unwound, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
 	require.NoError(t, err)
