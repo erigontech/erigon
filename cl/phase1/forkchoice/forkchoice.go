@@ -1433,7 +1433,6 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
-	gasLimit *uint64,
 	location payloadSource,
 ) (execution_client.PayloadStatus, bool) {
 	if f.IsEnvelopeRejected(blockRoot) {
@@ -1441,25 +1440,19 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	}
 	guard, ok := f.forkGraph.(retainedBlockGuard)
 	if !ok {
-		effective := f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
-		return effective, true
+		return f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location), true
 	}
 	effective := status
 	retained := guard.WithRetainedBlock(blockRoot, func(isRetained func(common.Hash) bool) {
 		effective = f.markPayloadStatus(blockRoot, executionBlockHash, status, isRetained, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
 	})
 	return effective, retained
 }
 
-func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(executionBlockHash common.Hash, gasLimit uint64) {
-	if f.executionPayloadGasLimit != nil {
-		f.executionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+// cacheExecutionPayloadGasLimit skips a payload whose envelope is not stored yet: a bid can only build on a stored payload.
+func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(blockRoot common.Hash, payload *cltypes.Eth1Block) {
+	if f.executionPayloadGasLimit != nil && f.forkGraph.HasEnvelope(blockRoot) {
+		f.executionPayloadGasLimit.Add(payload.BlockHash, payload.GasLimit)
 	}
 }
 
@@ -1546,7 +1539,7 @@ func hasInlinePayload(block *cltypes.SignedBeaconBlock) bool {
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
 	switch status, _ := f.payloadStatusAuthority(root); status {
 	case execution_client.PayloadStatusNotValidated:
-		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
 	}

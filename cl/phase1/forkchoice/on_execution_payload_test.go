@@ -5295,9 +5295,13 @@ func TestCachedValidatedStatusSurvivesPersistenceFailureRetry(t *testing.T) {
 				require.ErrorIs(t, err, injected)
 				require.False(t, f.IsPayloadVerified(envelope.Message.BeaconBlockRoot))
 				require.False(t, graph.HasEnvelope(envelope.Message.BeaconBlockRoot))
+				_, imported := f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+				require.False(t, imported)
 
 				require.NoError(t, apply())
 				require.True(t, graph.HasEnvelope(envelope.Message.BeaconBlockRoot))
+				_, imported = f.GetExecutionPayloadGasLimit(envelope.Message.Payload.BlockHash)
+				require.True(t, imported)
 				require.True(t, f.IsPayloadVerified(envelope.Message.BeaconBlockRoot))
 				status, ok := executionPayloadStatus.Get(envelope.Message.Payload.BlockHash)
 				require.True(t, ok)
