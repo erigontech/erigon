@@ -18,6 +18,7 @@ package integrity
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -121,10 +122,7 @@ func CheckCodeHash(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failF
 	}); err != nil {
 		return err
 	}
-	if err := probs.verdict(string(CodeHash)); err != nil {
-		return err
-	}
-	return historyErr
+	return cmp.Or(probs.verdict(string(CodeHash)), historyErr)
 }
 
 // walkLatest calls visit for the first key of each sampled account in the domain's latest
