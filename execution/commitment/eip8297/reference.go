@@ -67,7 +67,7 @@ func (t *Tree) Insert(key, value []byte) {
 		t.Root = &Leaf{Key: slices.Clone(key), Value: slices.Clone(value)}
 		return
 	}
-	t.Root = insert(t.Root, bytesToBits(key), key, value, 0)
+	t.Root = insert(t.Root, BitsFromBytes(key), key, value, 0)
 }
 
 func insert(node Node, bits, key, value []byte, depth int) Node {
@@ -76,7 +76,7 @@ func insert(node Node, bits, key, value []byte, depth int) Node {
 			leaf.Value = slices.Clone(value)
 			return leaf
 		}
-		otherBits := bytesToBits(leaf.Key)
+		otherBits := BitsFromBytes(leaf.Key)
 		limit := min(len(bits), len(otherBits))
 		run := 0
 		for depth+run < limit && bits[depth+run] == otherBits[depth+run] {
@@ -242,8 +242,8 @@ func EmbedState(batches [][]State) []Entry {
 	return entries
 }
 
-func bytesToBits(data []byte) []byte {
-	bits := make([]byte, 0, len(data)*8)
+func appendBits(bits, data []byte) []byte {
+	bits = slices.Grow(bits, len(data)*8)
 	for _, value := range data {
 		for i := range 8 {
 			bits = append(bits, (value>>(7-i))&1)
@@ -253,7 +253,7 @@ func bytesToBits(data []byte) []byte {
 }
 
 func BitsFromBytes(data []byte) []byte {
-	return bytesToBits(data)
+	return appendBits([]byte{}, data)
 }
 
 func EncodeBitPrefix(prefix []byte) []byte {

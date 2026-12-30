@@ -44,7 +44,12 @@ func TestStreamRootBuilderMatchesReference(t *testing.T) {
 				t.Run(corpus.name, func(t *testing.T) {
 					builder, err := NewStreamRootBuilder(sum)
 					require.NoError(t, err)
-					for _, entry := range corpus.entries {
+					for i, entry := range corpus.entries {
+						if i == len(corpus.entries)/2 {
+							root, err := builder.RootHash()
+							require.NoError(t, err)
+							require.Equal(t, StateRootWithHash(corpus.entries[:i], sum), root)
+						}
 						require.NoError(t, builder.Add(entry.Key, entry.Value))
 					}
 					root, err := builder.RootHash()

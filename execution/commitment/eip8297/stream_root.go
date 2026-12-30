@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"slices"
+	"math/bits"
 
 	"github.com/erigontech/erigon/common"
 )
@@ -28,21 +28,17 @@ import (
 var ErrStreamRootHash = errors.New("eip8297: stream root hash function is nil")
 
 type streamRootBranch struct {
-	split  int
-	prefix []byte
-	left   common.Hash
-	right  common.Hash
+	split int
+	left  common.Hash
 }
 
 type StreamRootBuilder struct {
-	sum       HashFn
-	branches  []streamRootBranch
-	prevKey   []byte
-	prevBits  []byte
-	firstBits []byte
-	lastLeaf  common.Hash
-	hasLeaf   bool
-	err       error
+	sum      HashFn
+	branches []streamRootBranch
+	prevKey  []byte
+	prevBits []byte
+	right    common.Hash
+	err      error
 }
 
 func NewStreamRootBuilder(sum HashFn) (*StreamRootBuilder, error) {
@@ -56,103 +52,52 @@ func (b *StreamRootBuilder) Add(key, value []byte) error {
 	if b.err != nil {
 		return b.err
 	}
-	if err := validateStreamRootLeaf(key, value); err != nil {
-		return b.fail(err)
+	if err := validateStreamRootLeaf(b.prevKey, key, value); err != nil {
+		b.err = err
+		return err
 	}
-	if b.hasLeaf && bytes.Compare(key, b.prevKey) <= 0 {
-		return b.fail(errors.New("eip8297: stream keys are not strictly ascending"))
+	if len(b.prevKey) > 0 {
+		b.push(streamRootCommonPrefix(b.prevKey, key))
 	}
-
-	bits := bytesToBits(key)
-	leaf := b.hashLeaf(key, value)
-	if !b.hasLeaf {
-		b.firstBits = append(b.firstBits[:0], bits...)
-	}
-	if b.hasLeaf {
-		commonBits := streamRootCommonPrefix(b.prevBits, bits)
-		if commonBits == len(b.prevBits) || commonBits == len(bits) {
-			return b.fail(errors.New("eip8297: stream keys are not prefix-free"))
-		}
-
-		subtree := b.lastLeaf
-		for len(b.branches) > 0 && b.branches[len(b.branches)-1].split > commonBits {
-			branchIndex := len(b.branches) - 1
-			branch := b.branches[branchIndex]
-			entryDepth := 0
-			if branchIndex > 0 {
-				entryDepth = b.branches[branchIndex-1].split + 1
-			}
-			if commonBits >= entryDepth {
-				prefixOffset := commonBits - entryDepth
-				branch.prefix = append([]byte(nil), branch.prefix[prefixOffset+1:]...)
-			}
-			b.branches = b.branches[:len(b.branches)-1]
-			subtree = b.hashBranch(branch.prefix, branch.left, branch.right)
-			if len(b.branches) > 0 {
-				b.branches[len(b.branches)-1].right = subtree
-			}
-		}
-		entryDepth := 0
-		if len(b.branches) > 0 {
-			entryDepth = b.branches[len(b.branches)-1].split + 1
-		}
-		prefix := append([]byte(nil), bits[entryDepth:commonBits]...)
-		branchHash := b.hashBranch(prefix, subtree, leaf)
-		if len(b.branches) > 0 {
-			b.branches[len(b.branches)-1].right = branchHash
-		}
-		b.branches = append(b.branches, streamRootBranch{
-			split:  commonBits,
-			prefix: prefix,
-			left:   subtree,
-			right:  leaf,
-		})
-	}
-
 	b.prevKey = append(b.prevKey[:0], key...)
-	b.prevBits = append(b.prevBits[:0], bits...)
-	b.lastLeaf = leaf
-	b.hasLeaf = true
+	b.prevBits = appendBits(b.prevBits[:0], key)
+	b.right = b.sum(LeafPreimage(make([]byte, 0, 1+len(key)+len(value)), key, value))
 	return nil
+}
+
+func (b *StreamRootBuilder) push(split int) {
+	var left common.Hash
+	left, b.branches = b.fold(split)
+	b.branches = append(b.branches, streamRootBranch{split: split, left: left})
+}
+
+func (b *StreamRootBuilder) fold(parent int) (common.Hash, []streamRootBranch) {
+	root, open := b.right, b.branches
+	for len(open) > 0 && open[len(open)-1].split > parent {
+		branch := open[len(open)-1]
+		open = open[:len(open)-1]
+		start := parent + 1
+		if len(open) > 0 {
+			start = max(start, open[len(open)-1].split+1)
+		}
+		prefix := b.prevBits[start:branch.split]
+		root = hashStreamRootBranch(b.sum, prefix, branch.left, root)
+	}
+	return root, open
 }
 
 func (b *StreamRootBuilder) RootHash() (common.Hash, error) {
 	if b.err != nil {
 		return common.Hash{}, b.err
 	}
-	if !b.hasLeaf {
+	if len(b.prevKey) == 0 {
 		return EmptyTreeHash, nil
 	}
-	root := b.lastLeaf
-	for _, branch := range slices.Backward(b.branches) {
-		root = b.hashBranch(branch.prefix, branch.left, root)
-	}
+	root, _ := b.fold(-1)
 	return root, nil
 }
 
-func (b *StreamRootBuilder) fail(err error) error {
-	b.err = err
-	return err
-}
-
-func (b *StreamRootBuilder) hashLeaf(key, value []byte) common.Hash {
-	return common.Hash(b.sum(LeafPreimage(nil, key, value)))
-}
-
-func (b *StreamRootBuilder) hashBranch(prefix []byte, left, right common.Hash) common.Hash {
-	return hashStreamRootBranch(b.sum, prefix, left, right)
-}
-
-func (b *StreamRootBuilder) subtree() streamRootSubtree {
-	return streamRootSubtree{
-		firstBits: b.firstBits,
-		branches:  b.branches,
-		lastLeaf:  b.lastLeaf,
-		hasLeaf:   b.hasLeaf,
-	}
-}
-
-func validateStreamRootLeaf(key, value []byte) error {
+func validateStreamRootLeaf(prev, key, value []byte) error {
 	if len(key) == 0 || len(key) > maxReferenceKeyLength {
 		return fmt.Errorf("eip8297: key length %d out of range", len(key))
 	}
@@ -162,13 +107,30 @@ func validateStreamRootLeaf(key, value []byte) error {
 	if [ValueLength]byte(value) == [ValueLength]byte{} {
 		return errors.New("eip8297: zero values are not stored")
 	}
+	if bytes.Compare(key, prev) <= 0 {
+		return errors.New("eip8297: stream keys are not strictly ascending")
+	}
+	if len(prev) > 0 && bytes.HasPrefix(key, prev) {
+		return errors.New("eip8297: stream keys are not prefix-free")
+	}
 	return nil
 }
 
 func streamRootCommonPrefix(a, b []byte) int {
-	commonBits := 0
-	for commonBits < len(a) && commonBits < len(b) && a[commonBits] == b[commonBits] {
-		commonBits++
+	n := min(len(a), len(b))
+	for i := range n {
+		if diff := a[i] ^ b[i]; diff != 0 {
+			return i*8 + bits.LeadingZeros8(diff)
+		}
 	}
-	return commonBits
+	return n * 8
+}
+
+func hashStreamRootBranch(sum HashFn, prefix []byte, left, right common.Hash) common.Hash {
+	preimage := make([]byte, 0, 1+2+(len(prefix)+7)/8+2*len(left))
+	preimage = append(preimage, BranchTag)
+	preimage = append(preimage, EncodeBitPrefix(prefix)...)
+	preimage = append(preimage, left[:]...)
+	preimage = append(preimage, right[:]...)
+	return common.Hash(sum(preimage))
 }
