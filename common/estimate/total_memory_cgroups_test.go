@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/containerd/cgroups/v3"
@@ -34,8 +35,15 @@ func TestCgroupsMemoryLimitForMode(t *testing.T) {
 	}
 }
 
+// cgroup2Mountinfo escapes spaces in paths as \040, as the kernel does in /proc/self/mountinfo.
 func cgroup2Mountinfo(root, mountpoint string) string {
-	return fmt.Sprintf("24 1 0:22 / /proc rw - proc proc rw\n30 24 0:26 %s %s rw,nosuid shared:4 - cgroup2 cgroup2 rw\n", root, mountpoint)
+	escape := strings.NewReplacer(" ", `\040`).Replace
+	return fmt.Sprintf("24 1 0:22 / /proc rw - proc proc rw\n30 24 0:26 %s %s rw,nosuid shared:4 - cgroup2 cgroup2 rw\n", escape(root), escape(mountpoint))
+}
+
+func writeMemoryHigh(t *testing.T, mountpoint, group, limit string) {
+	t.Helper()
+	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, group, "memory.high"), []byte(limit+"\n"), 0o644))
 }
 
 func setMemoryMax(t *testing.T, mountpoint, group, limit string) {
@@ -83,21 +91,52 @@ func TestCgroupV2MemoryLimitMountRootedAtSubtree(t *testing.T) {
 	require.Error(t, err, "a cgroup outside the mount")
 }
 
-func TestCgroupV2MemoryLimitAncestorReadError(t *testing.T) {
+func TestCgroupV2MemoryLimitReadErrorKeepsOtherLimits(t *testing.T) {
 	mountpoint := t.TempDir()
 	setMemoryMax(t, mountpoint, "a/b", "5000")
 	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, "a", "memory.max"), 0o755)) // read fails with EISDIR
+	writeMemoryHigh(t, mountpoint, "a", "1000")
 
-	_, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), got)
+}
+
+func TestCgroupV2MemoryLimitUnreadable(t *testing.T) {
+	mountpoint := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(mountpoint, "a", "memory.max"), 0o755)) // read fails with EISDIR
+
+	_, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a")
 	require.Error(t, err)
+}
+
+func TestCgroupV2MemoryLimitZeroIsALimit(t *testing.T) {
+	mountpoint := t.TempDir()
+	setMemoryMax(t, mountpoint, "a", "5000")
+	writeMemoryHigh(t, mountpoint, "a", "0")
+
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a")
+	require.NoError(t, err)
+	require.NotZero(t, got, "zero reads as a failed probe in memoryBound")
+	require.Less(t, got, uint64(5000))
+}
+
+func TestCgroupV2MemoryLimitPathsWithSpaces(t *testing.T) {
+	mountpoint := filepath.Join(t.TempDir(), "cgroup mount")
+	setMemoryMax(t, mountpoint, "", "5000")
+	setMemoryMax(t, mountpoint, "my job", "1000")
+
+	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/my parent", mountpoint), mountpoint, "/my parent/my job")
+	require.NoError(t, err)
+	require.Equal(t, uint64(1000), got)
 }
 
 func TestCgroupV2MemoryLimitTakesMemoryHigh(t *testing.T) {
 	mountpoint := t.TempDir()
 	setMemoryMax(t, mountpoint, "a", "max")
-	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "a", "memory.high"), []byte("1000\n"), 0o644))
+	writeMemoryHigh(t, mountpoint, "a", "1000")
 	setMemoryMax(t, mountpoint, "a/b", "5000")
-	require.NoError(t, os.WriteFile(filepath.Join(mountpoint, "a", "b", "memory.high"), []byte("max\n"), 0o644))
+	writeMemoryHigh(t, mountpoint, "a/b", "max")
 
 	got, err := cgroupV2MemoryLimit(cgroup2Mountinfo("/", mountpoint), mountpoint, "/a/b")
 	require.NoError(t, err)

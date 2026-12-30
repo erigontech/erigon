@@ -62,21 +62,20 @@ func BaseCaseDB(t *testing.T) kv.RwDB {
 }
 
 func TestChaindataReadahead(t *testing.T) {
-	tests := []struct {
-		name            string
+	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
+	for _, test := range []struct {
 		value           string
 		wantNoReadahead bool
 	}{
-		{name: "default", wantNoReadahead: true},
-		{name: "disabled", value: "false", wantNoReadahead: true},
-		{name: "enabled", value: "true", wantNoReadahead: false},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+		{value: "", wantNoReadahead: false},
+		{value: "false", wantNoReadahead: true},
+		{value: "true", wantNoReadahead: false},
+	} {
+		t.Run("CHAINDATA_READAHEAD="+test.value, func(t *testing.T) {
 			t.Setenv("CHAINDATA_READAHEAD", test.value)
-			opts := mdbx.New(dbcfg.ChainDB, log.New())
-			require.Equal(t, test.wantNoReadahead, opts.HasFlag(mdbxgo.NoReadahead))
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).MustOpen()
+			t.Cleanup(db.Close)
+			require.Equal(t, test.wantNoReadahead, envHasNoReadahead(t, db))
 		})
 	}
 
@@ -128,11 +127,31 @@ func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
 		"Flags": func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
 			return o.Flags(func(f uint) uint { return f | mdbxgo.NoReadahead })
 		},
+		"Flags depending on WriteMap": func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
+			return o.WriteMap(true).Flags(func(f uint) uint {
+				if f&mdbxgo.WriteMap != 0 {
+					f |= mdbxgo.NoReadahead
+				}
+				return f
+			})
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			db := setNoReadahead(mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB)).MustOpen()
 			t.Cleanup(db.Close)
 			require.True(t, envHasNoReadahead(t, db))
+		})
+	}
+}
+
+func TestFlagsCallbackSeesTheFlags(t *testing.T) {
+	for _, value := range []string{"", "false"} {
+		t.Run("CHAINDATA_READAHEAD="+value, func(t *testing.T) {
+			t.Setenv("CHAINDATA_READAHEAD", value)
+			opts := mdbx.New(dbcfg.ChainDB, log.New())
+			var seen uint
+			opts.Flags(func(f uint) uint { seen = f; return f })
+			require.Equal(t, mdbx.OptsFlags(opts), seen)
 		})
 	}
 }

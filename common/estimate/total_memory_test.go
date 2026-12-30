@@ -1,6 +1,8 @@
 package estimate
 
 import (
+	"errors"
+	"math"
 	"runtime/debug"
 	"sync"
 	"testing"
@@ -39,27 +41,31 @@ func TestMemoryBound(t *testing.T) {
 	}
 }
 
+// probeMemoryWith reruns the memory probes with the startup GOMEMLIMIT and the parent cgroup probe replaced.
+func probeMemoryWith(t *testing.T, goMemLimit int64, ancestors func() (uint64, error)) (total, pageCache uint64) {
+	t.Helper()
+	savedLimit, savedAncestors := startupGoMemLimit, cgroupsAncestorLimit
+	t.Cleanup(func() {
+		startupGoMemLimit, cgroupsAncestorLimit, totalMemoryOnce = savedLimit, savedAncestors, sync.Once{}
+		totalMemoryCached, pageCacheMemoryCached = 0, 0
+	})
+	startupGoMemLimit, cgroupsAncestorLimit, totalMemoryOnce = goMemLimit, ancestors, sync.Once{}
+	return TotalMemory(), PageCacheMemory()
+}
+
 func TestPageCacheMemoryIgnoresStartupGoMemLimit(t *testing.T) {
 	const tiny = int64(1 << 20)
-	saved := startupGoMemLimit
-	t.Cleanup(func() {
-		startupGoMemLimit, totalMemoryOnce, totalMemoryCached, pageCacheMemoryCached = saved, sync.Once{}, 0, 0
-	})
-	startupGoMemLimit, totalMemoryOnce = tiny, sync.Once{}
-
-	require.Equal(t, uint64(tiny), TotalMemory())
-	require.Greater(t, PageCacheMemory(), uint64(tiny))
+	_, want := probeMemoryWith(t, math.MaxInt64, cgroupsAncestorMemoryLimit)
+	total, pageCache := probeMemoryWith(t, tiny, cgroupsAncestorMemoryLimit)
+	require.Equal(t, uint64(tiny), total)
+	require.Equal(t, want, pageCache)
 }
 
 func TestPageCacheMemoryTakesParentCgroupLimit(t *testing.T) {
 	const tiny = uint64(1 << 20)
-	saved := cgroupsAncestorLimit
-	t.Cleanup(func() {
-		cgroupsAncestorLimit, totalMemoryOnce = saved, sync.Once{}
-		totalMemoryCached, pageCacheMemoryCached = 0, 0
-	})
-	cgroupsAncestorLimit, totalMemoryOnce = func() (uint64, error) { return tiny, nil }, sync.Once{}
-
-	require.Equal(t, tiny, PageCacheMemory())
-	require.Greater(t, TotalMemory(), tiny)
+	noParentLimit := func() (uint64, error) { return 0, errors.New("no cgroup") }
+	wantTotal, _ := probeMemoryWith(t, math.MaxInt64, noParentLimit)
+	total, pageCache := probeMemoryWith(t, math.MaxInt64, func() (uint64, error) { return tiny, nil })
+	require.Equal(t, wantTotal, total)
+	require.Equal(t, tiny, pageCache)
 }

@@ -250,10 +250,14 @@ func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
 
+// Flags may call f more than once while readahead is chosen automatically, so f must depend only on its
+// argument. The last call gets the current flags.
 func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts {
+	if opts.readaheadIfFits {
+		keepsNoReadahead := f(opts.flags|mdbx.NoReadahead)&mdbx.NoReadahead != 0 && f(opts.flags&^mdbx.NoReadahead)&mdbx.NoReadahead == 0
+		opts.readaheadIfFits = keepsNoReadahead
+	}
 	opts.flags = f(opts.flags)
-	setsOrClearsNoReadahead := f(0)&mdbx.NoReadahead != 0 || f(mdbx.NoReadahead)&mdbx.NoReadahead == 0
-	opts.readaheadIfFits = opts.readaheadIfFits && !setsOrClearsNoReadahead
 	return opts
 }
 
@@ -475,7 +479,11 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		}
 	}
 	if opts.label == dbcfg.ChainDB {
-		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize, "readahead", !opts.HasFlag(mdbx.NoReadahead))
+		envFlags, err := env.Flags()
+		if err != nil {
+			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
+		}
+		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize, "readahead", envFlags&mdbx.NoReadahead == 0)
 	} else {
 		opts.log.Debug("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize)
 	}

@@ -81,6 +81,12 @@ func probeMemory() {
 		}
 
 		totalMemoryCached = memoryBound(system, cgroup, goMemLimit)
-		pageCacheMemoryCached = memoryBound(system, cgroup, cgroupAncestors)
+		// The cgroup v2 walk reads the process cgroup too, from the cgroup mount root; the cgroup probe does not
+		// take that root into account.
+		pageCacheCgroup := cgroupAncestors
+		if pageCacheCgroup == 0 {
+			pageCacheCgroup = cgroup
+		}
+		pageCacheMemoryCached = memoryBound(system, pageCacheCgroup)
 	})
 }

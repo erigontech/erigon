@@ -22,6 +22,8 @@ func RoTxPoolLen(db *MdbxKV) int { return db.roTxPool.Len() }
 
 var ReadaheadFits = readaheadFits
 
+func OptsFlags(opts MdbxOpts) uint { return opts.flags }
+
 func SetPageCacheMemory(t *testing.T, memory uint64) {
 	saved := pageCacheMemory
 	t.Cleanup(func() { pageCacheMemory = saved })

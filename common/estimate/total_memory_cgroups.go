@@ -44,9 +44,9 @@ import (
 )
 
 // cgroupsMemoryLimit will try to discover
-// the memory limit from the cgroup of the process (derived from /proc/self/cgroup),
-// or from the root cgroup path if the PID == 1 (which indicates that the process
-// is running in a container).
+// the memory limit from the cgroup of the process (derived from /proc/self/cgroup).
+// With cgroup v1 it uses the root cgroup path if the PID == 1 (which indicates that
+// the process is running in a container).
 //
 // Memory usage is calculated by querying the cgroup stats.
 //
@@ -104,8 +104,6 @@ func cgroupsV1MemoryLimit() (uint64, error) {
 }
 
 func cgroupsV2MemoryLimit() (uint64, error) {
-	// use self path unless our PID is 1, in which case we're running inside
-	// a container and our limits are in the root path.
 	pid := os.Getpid()
 	path, err := cgroup2.PidGroupPath(pid)
 	if err != nil {
@@ -145,13 +143,14 @@ func cgroupsAncestorMemoryLimit() (uint64, error) {
 }
 
 // cgroupV2MemoryLimit walks from group up to the root of the cgroup2 mount at mountpoint. The mount can be
-// rooted at a subtree of the hierarchy, so group is first made relative to that root.
+// rooted at a subtree of the hierarchy, so group is first made relative to that root. A file that cannot be
+// read does not drop the limits read from the other files.
 func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 	root := ""
 	for line := range strings.Lines(mountinfo) {
 		fields := strings.Fields(line)
-		if sep := slices.Index(fields, "-"); sep > 4 && sep+1 < len(fields) && fields[4] == mountpoint && fields[sep+1] == "cgroup2" {
-			root = fields[3]
+		if sep := slices.Index(fields, "-"); sep > 4 && sep+1 < len(fields) && unescapeMountinfo(fields[4]) == mountpoint && fields[sep+1] == "cgroup2" {
+			root = unescapeMountinfo(fields[3])
 		}
 	}
 	if root == "" {
@@ -163,22 +162,24 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 	}
 
 	limit, found := uint64(math.MaxUint64), false
+	var readErr error
 	for dir := filepath.Join(mountpoint, rel); ; dir = filepath.Dir(dir) {
 		for _, file := range []string{"memory.max", "memory.high"} {
 			raw, err := os.ReadFile(filepath.Join(dir, file))
 			switch {
 			case errors.Is(err, fs.ErrNotExist): // the memory controller is not enabled on this level
 			case err != nil:
-				return 0, err
-			default:
+				readErr = err
+			case strings.TrimSpace(string(raw)) == "max":
 				found = true
-				if s := strings.TrimSpace(string(raw)); s != "max" {
-					v, err := strconv.ParseUint(s, 10, 64)
-					if err != nil {
-						return 0, fmt.Errorf("cgroup2 %s in %s: %w", file, dir, err)
-					}
-					limit = min(limit, v)
+			default:
+				v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+				if err != nil {
+					readErr = fmt.Errorf("cgroup2 %s in %s: %w", file, dir, err)
+					continue
 				}
+				found = true
+				limit = min(limit, max(v, 1)) // memoryBound skips 0 as a failed probe
 			}
 		}
 		if len(dir) <= len(mountpoint) {
@@ -186,7 +187,26 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 		}
 	}
 	if !found {
-		return 0, fmt.Errorf("no cgroup2 memory limit from %s up to %s", group, mountpoint)
+		return 0, errors.Join(fmt.Errorf("no cgroup2 memory limit from %s up to %s", group, mountpoint), readErr)
 	}
 	return limit, nil
+}
+
+// unescapeMountinfo decodes the octal escapes (\040 for a space) the kernel writes in /proc/self/mountinfo paths.
+func unescapeMountinfo(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+3 < len(s) {
+			if c, err := strconv.ParseUint(s[i+1:i+4], 8, 8); err == nil {
+				b.WriteByte(byte(c))
+				i += 3
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
