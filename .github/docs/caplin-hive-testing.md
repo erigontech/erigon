@@ -159,45 +159,17 @@ docker build --build-arg BINARIES="erigon caplin" -t test/erigon:current -f Dock
 The default `Dockerfile` only builds `erigon`. Without `caplin`, kurtosis fails:
 `sh: 1: exec: caplin: not found`
 
-### Kurtosis Config (caplin-assertoor.io)
+### Kurtosis Config
 
-```yaml
-participants:
-  - el_type: erigon
-    el_image: test/erigon:current
-    el_log_level: "debug"
-    cl_type: caplin
-    cl_image: test/erigon:current
-    cl_log_level: "debug"
-    use_separate_vc: true
-    vc_type: lighthouse
-    vc_image: sigp/lighthouse:v8.1.3
-network_params:
-  seconds_per_slot: 12
-  deneb_fork_epoch: 0
-additional_services:
-  - assertoor
-assertoor_params:
-  run_stability_check: true
-  run_block_proposal_check: true
-  image: ethpandaops/assertoor:v0.1.2
-  tests:
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/synchronized-check.yaml
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/block-proposal-check.yaml
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/all-opcodes-test.yaml
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/blob-transactions-test.yaml
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/eoa-transactions-test.yaml
-    - https://raw.githubusercontent.com/ethpandaops/assertoor-test/master/assertoor-tests/stability-check.yaml
-```
+For local runs, use [`caplin-assertoor.io`](../workflows/kurtosis/caplin-assertoor.io).
+CI uses the two configs listed in [CI Integration](#ci-integration-test-kurtosis-assertooryml).
 
 ### ethereum-package Branch Requirement
 
-The caplin launcher (`src/cl/caplin/caplin_launcher.star`) only exists on the
-`main` branch of `ethpandaops/ethereum-package`. The tagged branch `5.0.1`
-(used by existing CI suites) does NOT have caplin support.
-
-For CI, the caplin suite must use `ethereum_package_branch: "main"`.
-Consider pinning to a specific commit once caplin support is stable upstream.
+The tagged branch `5.0.1`, used by the `regular` and `pectra` CI suites, does not have
+the caplin launcher (`src/cl/caplin/caplin_launcher.star`). Use the
+`erigontech/fix-caplin-launcher` branch of `erigontech/ethereum-package` for
+`caplin-assertoor.io`.
 
 ### Running Locally
 
@@ -205,14 +177,14 @@ Consider pinning to a specific commit once caplin support is stable upstream.
 # Build Docker image with both binaries
 docker build --build-arg BINARIES="erigon caplin" -t test/erigon:current -f Dockerfile .
 
-# Run kurtosis
-kurtosis run github.com/ethpandaops/ethereum-package \
-  --args-file caplin-assertoor.io \
+# Run kurtosis from the repository root
+kurtosis run github.com/erigontech/ethereum-package@erigontech/fix-caplin-launcher \
+  --args-file .github/workflows/kurtosis/caplin-assertoor.io \
   --enclave caplin-test
 
-# Or with local ethereum-package clone
+# Or with a local clone of that branch
 kurtosis run /path/to/ethereum-package \
-  --args-file caplin-assertoor.io \
+  --args-file .github/workflows/kurtosis/caplin-assertoor.io \
   --enclave caplin-test
 
 # Check assertoor results
@@ -224,29 +196,14 @@ kurtosis service logs caplin-test cl-1-caplin-erigon 2>&1 | grep "finalizedEpoch
 
 ### CI Integration (test-kurtosis-assertoor.yml)
 
-Added `caplin` to the matrix in `.github/workflows/test-kurtosis-assertoor.yml`:
+The matrix in `.github/workflows/test-kurtosis-assertoor.yml` has two Caplin suites:
 
-```yaml
-matrix:
-  include:
-    - suite: regular
-      package_args: .github/workflows/kurtosis/regular-assertoor.io
-      docker_binaries: "erigon"
-      ethereum_package_branch: "5.0.1"
-    - suite: pectra
-      package_args: .github/workflows/kurtosis/pectra.io
-      docker_binaries: "erigon"
-      ethereum_package_branch: "5.0.1"
-    - suite: caplin
-      package_args: .github/workflows/kurtosis/caplin-assertoor.io
-      docker_binaries: "erigon caplin"
-      ethereum_package_branch: "main"
-```
+| Suite | Config | ethereum-package |
+|-------|--------|------------------|
+| `caplin-minimal` | [`caplin-minimal-assertoor.io`](../workflows/kurtosis/caplin-minimal-assertoor.io) | `erigontech/ethereum-package`, branch `erigontech/fix-caplin-launcher` |
+| `glamsterdam-caplin` | [`glamsterdam-caplin.io`](../workflows/kurtosis/glamsterdam-caplin.io) | `ethpandaops/ethereum-package`, tag `6.1.0` |
 
-Key changes to the workflow:
-- `docker_binaries` matrix variable → passed as `BINARIES` build-arg to Dockerfile
-- `ethereum_package_branch` matrix variable → per-suite branch selection
-- Per-suite cache scopes to avoid cache conflicts between different BINARIES
+All suites share one image that contains both `erigon` and `caplin`.
 
 ### Verified Test Results (2026-03-12)
 

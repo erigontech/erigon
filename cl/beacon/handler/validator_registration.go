@@ -21,7 +21,6 @@ import (
 	"errors"
 	"net/http"
 
-	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -49,9 +48,9 @@ func (p *ValidatorPreparationPayload) UnmarshalJSON(data []byte) error {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorPrepareBeaconProposal(w http.ResponseWriter, r *http.Request) {
-	req, err := decodeJSONList[ValidatorPreparationPayload](r.Body)
+	req, err := decodeValidatorObjectList[ValidatorPreparationPayload](r)
 	if err != nil {
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		err.WriteTo(w)
 		return
 	}
 	for _, v := range req {
