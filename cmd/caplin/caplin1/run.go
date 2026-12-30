@@ -23,6 +23,7 @@ import (
 	"path"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/spf13/afero"
@@ -386,6 +387,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		engineWithCfg.SetBeaconChainConfig(beaconConfig)
 	}
 
+	var snapshotWriter sync.WaitGroup
+	defer snapshotWriter.Wait()
 	ctx, cn := context.WithCancel(ctx)
 	defer cn()
 
@@ -651,9 +654,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
-	go func() {
-		keepGoing := true
-		for keepGoing {
+	snapshotWriter.Go(func() {
+		for {
 			select {
 			case <-ctx.Done():
 				return
@@ -661,11 +663,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				if err := antiq.Loop(); err != nil {
 					logger.Warn("Antiquary failed", "err", err)
 				} else {
-					keepGoing = false
+					return
 				}
 			}
 		}
-	}()
+	})
 
 	if err := tx.Commit(); err != nil {
 		return err

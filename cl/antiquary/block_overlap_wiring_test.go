@@ -53,6 +53,42 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
+type pausedStateReadDB struct {
+	kv.RwDB
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (db *pausedStateReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	close(db.started)
+	<-db.resume
+	return db.RwDB.BeginRo(ctx)
+}
+
+func TestLoopWaitsForStateReader(t *testing.T) {
+	a := newStateLoop(t, t.Context(), datadir.New(t.TempDir()), log.New())
+	a.states = true
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.ctx = ctx
+		db := &pausedStateReadDB{RwDB: a.mainDB, started: make(chan struct{}), resume: make(chan struct{})}
+		a.mainDB = db
+		done := make(chan error, 1)
+		go func() { done <- a.Loop() }()
+		select {
+		case <-db.started:
+		case err := <-done:
+			t.Fatalf("loop exited before state read: %v", err)
+		}
+		cancel()
+		synctest.Wait()
+		assert.Empty(t, done, "loop returned with a state read in progress")
+		close(db.resume)
+		require.NoError(t, <-done)
+	})
+}
+
 func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())

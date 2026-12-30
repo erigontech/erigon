@@ -317,12 +317,20 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 				gotTime = body.Data.GenesisTime
 			}, 90*time.Second, 100*time.Millisecond)
 			require.False(t, serviceExited, "Caplin exited before the API answered: %v", exited)
+			release, lockErr := dirs.TryCaplinFlock()
+			if release != nil {
+				release()
+			}
+			require.ErrorIs(t, lockErr, datadir.ErrDataDirLocked)
 			require.Eventually(t, func() bool {
 				_, err := os.Stat(retired)
 				return os.IsNotExist(err)
 			}, 5*time.Second, 10*time.Millisecond, "Caplin must resume pending bucket cleanup at startup")
 			cancel()
 			require.ErrorIs(t, <-runErr, context.Canceled)
+			release, lockErr = dirs.TryCaplinFlock()
+			require.NoError(t, lockErr)
+			release()
 			require.Equal(t, storedTime, gotTime)
 		})
 	}
