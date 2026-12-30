@@ -336,6 +336,14 @@ func estimateQueryObjectBytes(o queryObject, names map[string]bool) int {
 			if names == nil || names["logsBloom"] {
 				size += 516
 			}
+			if names == nil || names["frameReceipts"] {
+				for _, fr := range v.FrameReceipts {
+					size += 120
+					for _, lg := range fr.Logs {
+						size += 320 + len(lg.Topics)*69 + 2*len(lg.Data)
+					}
+				}
+			}
 		case *queryFrame:
 			if names == nil {
 				size += 360
@@ -1783,6 +1791,11 @@ func filterTraceFrames(
 			revertedDepth = -1
 		}
 		reverted := revertedDepth >= 0 || t.Error != ""
+		if frameTx != nil && len(t.TraceAddress) == 0 && slices.Contains(frameReverted, false) {
+			// A frame transaction's synthetic root carries lastErr even when the transaction was
+			// accepted and other independent frames committed.
+			reverted = false
+		}
 		if frameTx != nil && len(t.TraceAddress) == 1 {
 			if i := t.TraceAddress[0]; i >= 0 && i < len(frameReverted) && frameReverted[i] {
 				reverted = true

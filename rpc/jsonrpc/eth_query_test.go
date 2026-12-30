@@ -48,10 +48,12 @@ import (
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/ethutils"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
+	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 )
@@ -1178,11 +1180,13 @@ func TestQueryFrameTransactionRevertBoundaries(t *testing.T) {
 		require.NoError(t, json.Unmarshal(tr["reverted"], &reverted))
 		revertedByKey[string(tr["transactionIndex"])+":"+string(tr["traceAddress"])] = reverted
 	}
-	// Tx 0: frame 0 ok, frame 1 reverted, frame 2 ok.
+	// Tx 0: synthetic root accepted; frame 0 ok, frame 1 reverted, frame 2 ok.
+	require.False(t, revertedByKey[`"0x0":[]`])
 	require.False(t, revertedByKey[`"0x0":[0]`])
 	require.True(t, revertedByKey[`"0x0":[1]`])
 	require.False(t, revertedByKey[`"0x0":[2]`])
-	// Tx 1: frame 0 ok, frame 1 rolled back with atomic batch, frame 2 reverted, frame 3 ok.
+	// Tx 1: synthetic root accepted; frame 0 ok, frame 1 rolled back with atomic batch, frame 2 reverted, frame 3 ok.
+	require.False(t, revertedByKey[`"0x1":[]`])
 	require.False(t, revertedByKey[`"0x1":[0]`])
 	require.True(t, revertedByKey[`"0x1":[1]`])
 	require.True(t, revertedByKey[`"0x1":[2]`])
@@ -1644,6 +1648,26 @@ func TestQueryResponseByteBudget(t *testing.T) {
 	}`))
 	require.NoError(t, err)
 	require.Len(t, wire(t, res).Data["logs"], 5)
+
+	// Selecting frameReceipts must charge for nested frame logs in the page byte budget.
+	bigLog := &types.Log{
+		Topics: []common.Hash{common.HexToHash("0x1"), common.HexToHash("0x2")},
+		Data:   make([]byte, 4096),
+	}
+	frameObj := queryObject{
+		parts: [2]jsonstream.Marshaler{
+			&ethapi.RPCTransaction{},
+			&ethutils.RPCReceipt{
+				FrameReceipts: types.FrameReceipts{
+					{Status: types.ReceiptStatusSuccessful, Logs: types.Logs{bigLog}},
+				},
+			},
+		},
+	}
+	onlyFrameReceipts := estimateQueryObjectBytes(frameObj, map[string]bool{"frameReceipts": true})
+	withoutFrameReceipts := estimateQueryObjectBytes(frameObj, map[string]bool{"hash": true})
+	require.Greater(t, onlyFrameReceipts, 2*len(bigLog.Data))
+	require.Less(t, withoutFrameReceipts, 200)
 }
 
 type spyBlockReader struct {
