@@ -3908,6 +3908,31 @@ func TestPublishPlainBlocksRequiresMessage(t *testing.T) {
 	}
 }
 
+func TestPublishBlocksPreDenebRejectsUnknownBodyField(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	h := &ApiHandler{beaconChainCfg: cfg}
+	for version := clparams.Phase0Version; version < clparams.DenebVersion; version++ {
+		t.Run(version.String(), func(t *testing.T) {
+			encoded, err := json.Marshal(cltypes.NewSignedBeaconBlock(cfg, version))
+			require.NoError(t, err)
+			var block map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &block))
+			block["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
+			body, err := json.Marshal(block)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", version.String())
+
+			_, err = h.postBeaconBlocks(req, 2)
+			require.ErrorContains(t, err, `unknown field "no_such_field"`)
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+		})
+	}
+}
+
 func TestPublishBlocksPreDenebRejectsSSZOfOtherFork(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	h := &ApiHandler{beaconChainCfg: cfg}
