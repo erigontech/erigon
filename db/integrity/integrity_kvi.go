@@ -50,6 +50,14 @@ var ErrSkipped = errors.New("integrity check skipped")
 func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkType Check, sc SamplerCfg, cache *IntegrityCache, failFast bool, logger log.Logger) error {
 	start := time.Now()
 	aggTx := state.AggTx(tx)
+	var setupErr error
+	if err := aggTx.AssertFilesGap(); err != nil {
+		setupErr = fmt.Errorf("%w: %w", ErrIntegrity, err)
+		if failFast {
+			return setupErr
+		}
+		logger.Warn(setupErr.Error())
+	}
 	files := aggTx.Files(domain)
 	if sc.SampleRatio != 1 {
 		cache = nil
@@ -74,39 +82,36 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 		fps     []fileFingerprint // nil when cache is disabled
 	}
 	var works []workItem
-	var cacheErr error
 	for _, file := range files {
 		if !strings.HasSuffix(file.Fullpath(), ".kv") {
 			continue
 		}
 		kvPath := file.Fullpath()
-		kviPath := kvPath + "i"
-		var err error
-		kviPath, err = version.ReplaceVersionWithMask(kviPath)
+		pattern, err := version.ReplaceVersionWithMask(kvPath + "i")
 		if err != nil {
 			return err
 		}
-		var ok bool
-		kviPath, _, ok, err = version.FindFilesWithVersionsByPattern(kviPath)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			return fmt.Errorf("kvi not found for %s", kvPath)
+		kviPath, _, ok, err := version.FindFilesWithVersionsByPattern(pattern)
+		if err == nil && !ok {
+			err = fmt.Errorf("%w: kvi not found for %s", ErrIntegrity, kvPath)
 		}
 		var fps []fileFingerprint
-		if cache != nil {
+		if err == nil && cache != nil {
 			fps, err = fingerprintsOf(kvPath, kviPath)
-			if err != nil {
-				if failFast {
-					return err
-				}
-				logger.Warn(err.Error())
-				if cacheErr == nil {
-					cacheErr = err
-				}
-			} else if cache.has(cacheCheck, fps) {
+			if err == nil && cache.has(cacheCheck, fps) {
 				logger.Info("skipping (cache hit)", "kv", filepath.Base(kvPath))
+				continue
+			}
+		}
+		if err != nil {
+			if failFast {
+				return err
+			}
+			logger.Warn(err.Error())
+			if setupErr == nil {
+				setupErr = err
+			}
+			if !ok {
 				continue
 			}
 		}
@@ -133,8 +138,8 @@ func CheckKvis(ctx context.Context, tx kv.TemporalTx, domain kv.Domain, checkTyp
 			cache.add(cacheCheck, w.fps)
 		}
 	}
-	if cacheErr != nil {
-		return errors.Join(cacheErr, err)
+	if setupErr != nil {
+		return errors.Join(setupErr, err)
 	}
 	if err != nil {
 		return err
@@ -209,19 +214,23 @@ func CheckKvi(ctx context.Context, kviPath string, kvPath string, kvCompression 
 		eg.Go(func() error {
 			kviReader := kvi.Reader()
 			defer kviReader.Close()
+			var lookupErr error
 			for {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
 				case work, ok := <-workCh:
 					if !ok {
-						return nil
+						return lookupErr
 					}
 					if err := checkOne(kviReader, work); err != nil {
-						if !failFast {
-							logger.Warn(err.Error())
+						if failFast {
+							return err
 						}
-						return err
+						logger.Warn(err.Error())
+						if lookupErr == nil {
+							lookupErr = err
+						}
 					}
 				}
 			}

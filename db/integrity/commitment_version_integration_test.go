@@ -43,6 +43,38 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func TestCheckKvisFileGap(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, tc := range []struct {
+		name    string
+		missing int
+	}{
+		{"first", 1},
+		{"second", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, db, files := buildCacheCheckDB(t, false, 70)
+			require.GreaterOrEqual(t, len(files), 4)
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			agg.CloseFilesNoReopen()
+			path := files[tc.missing]
+			require.NoError(t, os.Rename(path, path+".old"))
+			require.NoError(t, agg.ReloadFiles())
+
+			logger := log.New()
+			var logs bytes.Buffer
+			logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+			for _, failFast := range []bool{false, true} {
+				logs.Reset()
+				err := integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, nil, failFast, logger)
+				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.ErrorContains(t, err, "a gap in files")
+				require.Equal(t, !failFast && tc.missing == 3, strings.Contains(logs.String(), "kvi="+filepath.Base(files[1])))
+			}
+		})
+	}
+}
+
 func TestCheckKvisMissingTorrent(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
 	dirs, db, files := buildCacheCheckDB(t, false, 70)

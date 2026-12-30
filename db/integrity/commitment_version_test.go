@@ -17,10 +17,12 @@
 package integrity
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,7 +43,7 @@ type fakeVisibleFile struct {
 	version              version.Version
 }
 
-func writeTwoKeyIndex(t *testing.T, path string, secondOffset uint64) {
+func writeTwoKeyIndex(t *testing.T, path string, firstOffset, secondOffset uint64) {
 	t.Helper()
 	logger := log.New()
 	salt := uint32(1)
@@ -51,14 +53,14 @@ func writeTwoKeyIndex(t *testing.T, path string, secondOffset uint64) {
 	}, logger)
 	require.NoError(t, err)
 	defer idx.Close()
-	require.NoError(t, idx.AddKey([]byte("a"), 0))
+	require.NoError(t, idx.AddKey([]byte("a"), firstOffset))
 	require.NoError(t, idx.AddKey([]byte("b"), secondOffset))
 	require.NoError(t, idx.Build(t.Context()))
 }
 
 func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
-	writeTwoKeyIndex(t, path, 2)
+	writeTwoKeyIndex(t, path, 0, 2)
 	logger := log.New()
 	sc := SamplerCfg{SampleRatio: 1}
 	_, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
@@ -68,6 +70,20 @@ func TestCheckKviRejectsWrongOffsets(t *testing.T) {
 	sc.SampleRatio = 0
 	_, err = CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, sc, true, logger)
 	require.NoError(t, err)
+}
+
+func TestCheckKviContinuesAfterMismatch(t *testing.T) {
+	previous := runtime.GOMAXPROCS(1)
+	defer runtime.GOMAXPROCS(previous)
+	path := writeCommitmentRecords(t, []byte("a"), []byte("one"), []byte("b"), []byte("two"))
+	writeTwoKeyIndex(t, path, 1, 2)
+	logger := log.New()
+	var logs bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+	_, err := CheckKvi(t.Context(), path+"i", path, statecfg.Schema.CommitmentDomain.Compression, SamplerCfg{SampleRatio: 1}, false, logger)
+	require.ErrorIs(t, err, ErrIntegrity)
+	require.Contains(t, logs.String(), "key 61 offset mismatch")
+	require.Contains(t, logs.String(), "key 62 offset mismatch")
 }
 
 func TestCheckKviTruncatedData(t *testing.T) {
@@ -83,7 +99,7 @@ func TestCheckKviTruncatedData(t *testing.T) {
 	size := d.Size()
 	d.Close()
 
-	writeTwoKeyIndex(t, path, key)
+	writeTwoKeyIndex(t, path, 0, key)
 	_, err = CheckKvi(t.Context(), path+"i", path, comp, SamplerCfg{SampleRatio: 1}, true, log.New())
 	require.NoError(t, err)
 
