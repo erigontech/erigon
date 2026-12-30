@@ -749,7 +749,7 @@ func TestGraphQLBlockDetailsSkipReceiptsWithoutTxs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, withTxs["receipts"])
 
-	hash := withTxs["block"].(*ethapi.RPCBlock).Hash
+	hash := withTxs["block"].(*GraphQLBlock).Hash
 	for _, details := range []func() (map[string]any, error){
 		func() (map[string]any, error) { return api.GetBlockDetails(m.Ctx, 1, &no) },
 		func() (map[string]any, error) { return api.GetBlockDetailsByHash(m.Ctx, *hash, &no) },
