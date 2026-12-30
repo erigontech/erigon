@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -471,7 +472,7 @@ func warmBALStateTask(ctx context.Context, stateReader *state.ReaderV3, account 
 
 // warmBody warms state for all transactions in a body using multiple workers.
 // It reads: To accounts, To account code, To account storage from access lists,
-// and block-level access lists. Each worker creates its own transaction.
+// the accounts the block credits, and block-level access lists. Each worker creates its own transaction.
 // AddHeaderAndBody permits only one warmBody at a time; concurrent requests
 // skip warming.
 func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *types.Header, body *types.Body, bal types.BlockAccessList, workers int) {
@@ -488,9 +489,44 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 		}
 		return
 	}
-	if err := bra.warmTxns(ctx, db, body.Transactions, workers); err != nil && !errors.Is(err, context.Canceled) {
+	txnWorkers := min(workers, len(body.Transactions))
+	var txnBegins sync.WaitGroup
+	txnBegins.Add(txnWorkers)
+	var credits errgroup.Group
+	if accounts := blockCredits(header, body); len(accounts) > 0 {
+		// Started after the warmTxns begins, this pass takes only read transactions that warmTxns does not need.
+		credits.Go(func() error {
+			txnBegins.Wait()
+			return bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, accounts, nil, balCodeWarmupNone, workers)
+		})
+	}
+	if err := bra.warmTxns(ctx, db, body.Transactions, txnWorkers, &txnBegins); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
+	if err := credits.Wait(); err != nil && !warmupSkipped(err) {
+		log.Warn("[warmBody] block credits failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+	}
+}
+
+// blockCredits returns the accounts that a block can credit outside its transactions: the coinbase of a block that
+// pays fees or a block reward, and the withdrawal recipients. A transaction can name the same account. On Gnosis the
+// block does not credit the withdrawal recipients, so their reads are wasted.
+func blockCredits(header *types.Header, body *types.Body) types.BlockAccessList {
+	addresses := make([]common.Address, 0, 1+len(body.Withdrawals))
+	if len(body.Transactions) > 0 || !header.Difficulty.IsZero() {
+		addresses = append(addresses, header.Coinbase)
+	}
+	for _, w := range body.Withdrawals {
+		addresses = append(addresses, w.Address)
+	}
+	slices.SortFunc(addresses, common.Address.Cmp)
+	addresses = slices.Compact(addresses)
+	credits := make(types.BlockAccessList, len(addresses))
+	for i, address := range addresses {
+		// The trie warmup takes only changed accounts. It does not use the value.
+		credits[i] = types.AccountChanges{Address: address, BalanceChanges: []*types.BalanceChange{{}}}
+	}
+	return credits
 }
 
 var hexWarmupsOffLog sync.Once
@@ -519,12 +555,13 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 		}
 		return balCommitmentWarmupKeys(bal)
 	})
-	var group errgroup.Group
+	var group sync.WaitGroup
+	var trieErr, stateErr error
 	variant := execctx.PickTrieVariant()
 	hexWarmups := variant != commitment.VariantBinPatriciaTrie && balHexTrieWarmups(variant)
 	if dbg.TrieBALWarmupers > 0 && hexWarmups {
-		group.Go(func() error {
-			return warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
+		group.Go(func() {
+			trieErr = warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
 		})
 	}
 	var cold coldState
@@ -534,14 +571,13 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 			if !hexWarmups {
 				prefetchTrie = prefetchBALCommitmentV3
 			}
-			group.Go(func() error {
+			group.Go(func() {
 				prefetchTrie(ctx, db, trieKeys())
-				return nil
 			})
 		}
 		cold = stateKeysCold(ctx, db, bal)
 	}
-	group.Go(func() error {
+	group.Go(func() {
 		warm, warmTasks, warmWorkers := bal, tasks, balWorkers
 		if cold.any() {
 			var stripped bool
@@ -549,9 +585,10 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 				warmTasks, warmWorkers = makeBALWarmupPlan(warm, workers)
 			}
 		}
-		return bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
+		stateErr = bra.warmBALState(ctx, db, warm, warmTasks, codeMode, txCodeDestinations, warmWorkers)
 	})
-	return group.Wait()
+	group.Wait()
+	return firstFailure(stateErr, trieErr)
 }
 
 // balAccounts returns the BAL without its storage changes and reads.
@@ -618,30 +655,20 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 	return wg.Wait()
 }
 
-func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, workers int) error {
-	if len(txns) == 0 {
-		return nil
-	}
-	txnLen := len(txns)
-	if workers > txnLen {
-		workers = txnLen
-	}
-	// Pre-divide work: each worker gets a dedicated range of transactions
-	txnsPerWorker := (txnLen + workers - 1) / workers
+// warmTxns splits txns into workers ranges, at most len(txns). Each worker calls begins.Done once its BeginRo returns.
+func (bra *BlockReadAheader) warmTxns(ctx context.Context, db kv.RoDB, txns types.Transactions, workers int, begins *sync.WaitGroup) error {
 	wg, workerCtx := errgroup.WithContext(ctx)
-	for w := 0; w < workers; w++ {
-		start := w * txnsPerWorker
-		end := min(start+txnsPerWorker, txnLen)
-		if start >= txnLen {
-			break
-		}
+	for w := range workers {
+		start, end := w*len(txns)/workers, (w+1)*len(txns)/workers
 		wg.Go(func() error {
 			startTime := time.Now()
 			tx, err := db.BeginRo(workerCtx)
 			if err != nil {
+				begins.Done()
 				return err
 			}
 			defer tx.Rollback()
+			begins.Done()
 			ttx, ok := tx.(kv.TemporalTx)
 			if !ok {
 				return errors.New("transaction warmup requires a temporal read transaction")

@@ -117,7 +117,12 @@ func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.
 	s := state.New(&cfg)
 	// Electra raises the attesting-index limit to MaxValidatorsPerCommittee * MaxCommitteesPerSlot.
 	s.SetVersion(clparams.ElectraVersion)
-	indices := make([]uint64, cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlot)
+	attesters := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlot
+	if testing.Short() {
+		// One index above the pre-Electra limit, so the fixture still needs the Electra limit.
+		attesters = cfg.MaxValidatorsPerCommittee + 1
+	}
+	indices := make([]uint64, attesters)
 	keys := make([]*bls.PrivateKey, len(indices))
 	for i := range indices {
 		key, err := bls.GenerateKey()

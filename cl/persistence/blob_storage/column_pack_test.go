@@ -322,11 +322,12 @@ func packedColumns(t testing.TB, fs afero.Fs, slot uint64, root common.Hash, wid
 // eofAfter when that is not negative.
 type packFaultFs struct {
 	afero.Fs
-	path     string
-	openErr  error
-	statErr  error
-	readErr  error
-	eofAfter int64
+	path      string
+	afterOpen func()
+	openErr   error
+	statErr   error
+	readErr   error
+	eofAfter  int64
 }
 
 func newPackFaultFs(fs afero.Fs, path string) *packFaultFs {
@@ -340,6 +341,9 @@ func (f *packFaultFs) Open(name string) (afero.File, error) {
 	fh, err := f.Fs.Open(name)
 	if err != nil || name != f.path {
 		return fh, err
+	}
+	if f.afterOpen != nil {
+		f.afterOpen()
 	}
 	return &packFaultFile{File: fh, fs: f}, nil
 }
@@ -1371,6 +1375,106 @@ func TestAnOpenPackedColumnKeepsReadingAcrossARewrite(t *testing.T) {
 	require.NoError(t, closer.Close())
 	require.NoError(t, h.storage.RemoveColumnSidecars(t.Context(), slot, root, 1))
 	require.Equal(t, []uint64{0, 2, 3}, packedColumns(t, fs, slot, root, 128))
+}
+
+func TestColumnResponseRetainedBucket(t *testing.T) {
+	const slot = 3*subdivisionSlot + 5123
+	root := common.Hash{1}
+	fs := newPackFaultFs(afero.NewMemMapFs(), testPackFile(slot, root))
+	s := newBatchHarness(t, fs).storage
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
+	require.NoError(t, s.PruneBelow(t.Context(), slot+1))
+
+	opens := 0
+	fs.afterOpen = func() { opens++ }
+	response := NewColumnResponse(s)
+	defer response.Close()
+	exists, err := response.Exists(t.Context(), slot, root, 0)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 1))
+	require.Equal(t, 1, opens)
+
+	require.NoError(t, s.PruneBelow(t.Context(), 4*subdivisionSlot))
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 1), os.ErrNotExist)
+}
+
+func TestColumnResponseRemovalDuringOpen(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.Hash{1}
+	fs := newPackFaultFs(compactionFS(t), testPackFile(slot, root))
+	s := newBatchHarness(t, fs).storage
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
+	fs.afterOpen = func() {
+		fs.afterOpen = nil
+		require.NoError(t, s.RemoveColumnSidecars(t.Context(), slot, root, 1))
+	}
+
+	response := NewColumnResponse(s)
+	defer response.Close()
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 0))
+	require.Nil(t, fs.afterOpen)
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 1), os.ErrNotExist)
+}
+
+func TestColumnResponseClosesLooseFiles(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.Hash{1}
+	fs := newOpenHandleFs(afero.NewMemMapFs())
+	s := newBatchHarness(t, fs).storage
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1)))
+	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 2, createTestDataColumnSidecar(slot, 2)))
+
+	response := NewColumnResponse(s)
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 0))
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 2))
+	require.Equal(t, map[string]int{testPackFile(slot, root): 1}, fs.openHandles())
+	require.NoError(t, response.WriteStream(io.Discard, slot, root, 1))
+	response.Close()
+	require.Empty(t, fs.openHandles())
+}
+
+func TestColumnResponseDuringPackReplacement(t *testing.T) {
+	const slot = batchTestSlot
+	root := common.Hash{1}
+	s := implOf(newBatchHarness(t, compactionFS(t)))
+	require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1, 2)))
+	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 3, createTestDataColumnSidecar(slot, 3)))
+	var want bytes.Buffer
+	for _, i := range []uint64{0, 3, 2} {
+		require.NoError(t, s.WriteStream(&want, slot, root, i))
+	}
+	response := NewColumnResponse(s)
+	defer response.Close()
+	var got bytes.Buffer
+	whileStreaming := func(column uint64, change func() error) {
+		t.Helper()
+		reader, writer := io.Pipe()
+		defer reader.Close()
+		done := make(chan error, 1)
+		go func() {
+			err := response.WriteStream(writer, slot, root, column)
+			done <- writer.CloseWithError(err)
+		}()
+		_, err := io.CopyN(&got, reader, 1)
+		require.NoError(t, err)
+		changed := make(chan error, 1)
+		go func() { changed <- change() }()
+		require.NoError(t, waitForResult(t, changed))
+		_, err = io.Copy(&got, reader)
+		require.NoError(t, err)
+		require.NoError(t, waitForResult(t, done))
+	}
+	whileStreaming(0, func() error { return s.compactColumns(t.Context(), slot, root) })
+	whileStreaming(3, func() error { return s.RemoveColumnSidecars(t.Context(), slot, root, 1) })
+	exists, err := response.Exists(t.Context(), slot, root, 1)
+	require.NoError(t, err)
+	require.False(t, exists)
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 1), os.ErrNotExist)
+	require.NoError(t, response.WriteStream(&got, slot, root, 2))
+	require.Equal(t, want.Bytes(), got.Bytes())
+	require.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
+	require.ErrorIs(t, response.WriteStream(io.Discard, slot, root, 2), os.ErrNotExist)
 }
 
 func TestReadersSeeACompletePackDuringARewrite(t *testing.T) {
