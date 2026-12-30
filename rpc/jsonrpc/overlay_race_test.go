@@ -2137,6 +2137,9 @@ func TestPublishCycleDuringTxAcquisition(t *testing.T) {
 	detailsHash := func(v any) common.Hash {
 		return blockHash(v.(map[string]any)["block"])
 	}
+	graphQLDetailsHash := func(v any) common.Hash {
+		return blockHash(v.(map[string]any)["block"].(*GraphQLBlock).RPCBlock)
+	}
 	headerHash := func(v any) common.Hash {
 		return *v.(*ethapi.RPCHeader).Hash
 	}
@@ -2221,7 +2224,7 @@ func TestPublishCycleDuringTxAcquisition(t *testing.T) {
 				api := NewGraphQLAPI(h.base, db, newEthApiForTest(h.base, db, nil, nil), nil, &rpccfg.GraphQLApiConfig{})
 				return api.GetBlockDetails(h.m.Ctx, head(h), nil)
 			},
-			hashOf: detailsHash,
+			hashOf: graphQLDetailsHash,
 		},
 	}
 

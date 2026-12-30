@@ -386,6 +386,28 @@ func TestEventUnpackIndexed(t *testing.T) {
 	require.Equal(t, uint8(8), rst.Value2)
 }
 
+func TestEventUnpackAllIndexed(t *testing.T) {
+	const definition = `[
+	{ "type": "event", "name": "Transfer", "inputs": [{ "name": "from", "type": "address", "indexed": true }, { "name": "to", "type": "address", "indexed": true }, { "name": "tokenId", "type": "uint256", "indexed": true }] },
+	{ "type": "event", "name": "Mixed", "inputs": [{ "name": "from", "type": "address", "indexed": true }, { "name": "value", "type": "uint256" }] }
+	]`
+	abi, err := JSON(strings.NewReader(definition))
+	require.NoError(t, err)
+
+	values, err := abi.Unpack("Transfer", nil)
+	require.NoError(t, err)
+	require.Empty(t, values)
+	require.NoError(t, abi.UnpackIntoInterface(&struct{}{}, "Transfer", nil))
+	out := map[string]any{}
+	require.NoError(t, abi.UnpackIntoMap(out, "Transfer", nil))
+	require.Empty(t, out)
+
+	_, err = abi.Unpack("Mixed", nil)
+	require.Error(t, err)
+	require.Error(t, abi.UnpackIntoInterface(&struct{ Value *big.Int }{}, "Mixed", nil))
+	require.Error(t, abi.UnpackIntoMap(out, "Mixed", nil))
+}
+
 // TestEventIndexedWithArrayUnpack verifies that decoder will not overflow when static array is indexed input.
 func TestEventIndexedWithArrayUnpack(t *testing.T) {
 	definition := `[{"name": "test", "type": "event", "inputs": [{"indexed": true, "name":"value1", "type":"uint8[2]"},{"indexed": false, "name":"value2", "type":"string"}]}]`

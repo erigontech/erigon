@@ -1120,13 +1120,13 @@ func (g *Getter) Skip() (uint64, int) {
 	var lastUncovered int
 	for pos := g.nextPos(); pos != 0; pos = g.nextPos() {
 		bufPos += int(pos) - 1
-		if wordLen < bufPos {
-			panic(fmt.Sprintf("likely .idx is invalid: %s", g.fName))
-		}
 		if bufPos > lastUncovered {
 			add += uint64(bufPos - lastUncovered)
 		}
 		lastUncovered = bufPos + len(g.nextPattern())
+		if lastUncovered > wordLen {
+			panic(fmt.Sprintf("%s: pattern ends at %d beyond word length %d", g.fName, lastUncovered, wordLen))
+		}
 	}
 	if g.dataBit > 0 {
 		g.dataP++

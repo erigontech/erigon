@@ -83,16 +83,10 @@ func (arguments Arguments) isTuple() bool {
 // Unpack performs the operation hexdata -> Go format.
 func (arguments Arguments) Unpack(data []byte) ([]any, error) {
 	if len(data) == 0 {
-		if len(arguments) != 0 {
+		if len(arguments.NonIndexed()) != 0 {
 			return nil, errors.New("abi: attempting to unmarshall an empty string while arguments are expected")
 		}
-		// Nothing to unmarshal, return default variables
-		nonIndexedArgs := arguments.NonIndexed()
-		defaultVars := make([]any, len(nonIndexedArgs))
-		for index := range nonIndexedArgs {
-			defaultVars[index] = reflect.New(nonIndexedArgs[index].Type.GetType())
-		}
-		return defaultVars, nil
+		return []any{}, nil
 	}
 	return arguments.UnpackValues(data)
 }
@@ -104,7 +98,7 @@ func (arguments Arguments) UnpackIntoMap(v map[string]any, data []byte) error {
 		return errors.New("abi: cannot unpack into a nil map")
 	}
 	if len(data) == 0 {
-		if len(arguments) != 0 {
+		if len(arguments.NonIndexed()) != 0 {
 			return errors.New("abi: attempting to unmarshall an empty string while arguments are expected")
 		}
 		return nil // Nothing to unmarshal, return
@@ -127,8 +121,8 @@ func (arguments Arguments) Copy(v any, values []any) error {
 		return fmt.Errorf("abi: Unpack(non-pointer %T)", v)
 	}
 	if len(values) == 0 {
-		if len(arguments) != 0 {
-			return fmt.Errorf("abi: attempting to copy no values while %d arguments are expected", len(arguments))
+		if nonIndexed := len(arguments.NonIndexed()); nonIndexed != 0 {
+			return fmt.Errorf("abi: attempting to copy no values while %d arguments are expected", nonIndexed)
 		}
 		return nil // Nothing to copy, return
 	}
