@@ -756,16 +756,22 @@ func TestSortableBufferFixedWidth(t *testing.T) {
 	keys := []string{"\xff12345678", "abcd\xff0000", "abcdefgh2", "abcdefgh1", "abcdefgh1", "abcd\x000000", "\x0012345678"}
 	buf := NewSortableBuffer(BufferOptimalSize)
 	defer buf.Reset()
-	for i, key := range keys {
-		buf.Put([]byte(key), []byte{byte(i)})
-	}
-	for range 2 {
-		buf.Sort()
-		got := drainBuffer(buf)
-		require.Len(t, got, len(keys))
-		for i, j := range []int{6, 5, 3, 4, 2, 1, 0} {
-			require.Equal(t, []byte(keys[j]), got[i].key)
-			require.Equal(t, []byte{byte(j)}, got[i].value)
+	for _, values := range [][][]byte{
+		{{0}, {1}, {2}, {3}, {4}, {5}, {6}},
+		{{0, 1}, {1}, {2}, nil, {}, {5, 6, 7}, {6}},
+	} {
+		buf.Reset()
+		for i, key := range keys {
+			buf.Put([]byte(key), values[i])
+		}
+		for range 2 {
+			buf.Sort()
+			got := drainBuffer(buf)
+			require.Len(t, got, len(keys))
+			for i, j := range []int{6, 5, 3, 4, 2, 1, 0} {
+				require.Equal(t, []byte(keys[j]), got[i].key)
+				require.Equal(t, values[j], got[i].value)
+			}
 		}
 	}
 }
@@ -774,6 +780,7 @@ func TestSortableBufferSharedPrefix(t *testing.T) {
 	buf := NewSortableBuffer(BufferOptimalSize)
 	defer buf.Reset()
 	for _, keys := range [][]string{
+		{"\xff000", "a000", "a000", "\x00000"},
 		{"abcdefgh0002", "abcdefgh0001", "abcdefgh0001", "abcdefgh0000"},
 		{"abcdefgh0002", "abcdefgh0001", "aazzzzzz9999", "abcdefgh0000"},
 	} {

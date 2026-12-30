@@ -391,40 +391,31 @@ func (b *sortableBuffer) Sort() {
 }
 
 func (b *sortableBuffer) sortFixedWidth() bool {
-	keyLen, valLen := b.entries[0].keyLen, b.entries[0].valLen
-	if keyLen < 8 {
+	keyLen := b.entries[0].keyLen
+	if keyLen < 4 {
 		return false
 	}
 	for _, e := range b.entries {
-		if e.keyLen != keyLen || e.valLen != valLen {
+		if e.keyLen != keyLen {
 			return false
 		}
 	}
-	shared := b.entryData(&b.entries[0])[:keyLen-8]
+	shared := b.entryData(&b.entries[0])[:keyLen-4]
 	for i := 1; i < len(b.entries) && len(shared) > 0; i++ {
 		k := b.entryData(&b.entries[i])
-		if bytes.HasPrefix(k, shared) {
-			continue
+		n := 0
+		for n < len(shared) && k[n] == shared[n] {
+			n++
 		}
-		for j, v := range shared {
-			if k[j] != v {
-				shared = shared[:j]
-				break
-			}
-		}
+		shared = shared[:n]
 	}
 	for i := range b.entries {
 		e := &b.entries[i]
-		k := b.entryData(e)[len(shared):]
-		e.keyLen = int32(binary.BigEndian.Uint32(k))
-		e.valLen = int32(binary.BigEndian.Uint32(k[4:]))
+		e.keyLen = int32(binary.BigEndian.Uint32(b.entryData(e)[len(shared):]))
 	}
 	chunks := b.chunks
 	slices.SortFunc(b.entries, func(x, y entryLoc) int {
 		if c := cmp.Compare(uint32(x.keyLen), uint32(y.keyLen)); c != 0 {
-			return c
-		}
-		if c := cmp.Compare(uint32(x.valLen), uint32(y.valLen)); c != 0 {
 			return c
 		}
 		xo, yo := x.offset&(dataChunkSize-1), y.offset&(dataChunkSize-1)
@@ -434,7 +425,7 @@ func (b *sortableBuffer) sortFixedWidth() bool {
 		return int(x.offset - y.offset)
 	})
 	for i := range b.entries {
-		b.entries[i].keyLen, b.entries[i].valLen = keyLen, valLen
+		b.entries[i].keyLen = keyLen
 	}
 	return true
 }
