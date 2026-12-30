@@ -3593,7 +3593,7 @@ func TestInsertBlocksReportsMissingParentTotalDifficulty(t *testing.T) {
 	orphan := chainPack.Blocks[1]
 
 	_, err = m.InsertBlocks(t.Context(), []*types.Block{orphan})
-	require.EqualError(t, err, fmt.Sprintf("parent's total difficulty not found with hash %x and height %d", orphan.ParentHash(), orphan.NumberU64()-1))
+	require.EqualError(t, err, fmt.Sprintf("ethereumExecutionModule.InsertBlocks: parent's total difficulty not found with hash %x and height %d", orphan.ParentHash(), orphan.NumberU64()-1))
 }
 
 func TestInsertBlocksRejectsBlockAccessListHashMismatch(t *testing.T) {
