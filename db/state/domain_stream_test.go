@@ -349,9 +349,6 @@ func TestWalkLatestInDB(t *testing.T) {
 }
 
 func TestDomain_FileWalksReturnReadError(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
 	t.Parallel()
 
 	ctx := t.Context()
@@ -388,8 +385,7 @@ func TestDomain_FileWalksReturnReadError(t *testing.T) {
 		_, lastKeyEnd = r.Next(nil)
 		wordsLen, _ = r.Skip()
 	}
-	raw, err := os.ReadFile(src.FilePath())
-	require.NoError(err)
+	raw := readFileBytesForTest(t, src.FilePath())
 	wordsStart := uint64(src.Size()) - wordsLen
 	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
 	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
@@ -408,14 +404,14 @@ func TestDomain_FileWalksReturnReadError(t *testing.T) {
 		visited++
 		return true, nil
 	}, roTx)
-	require.Error(err, "prefix walk ended silently after %d of %d keys", visited, len(keys))
+	require.ErrorContains(err, "val not found")
+	require.Positive(visited, "the seek must succeed so the walk reaches the missing value")
 
 	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
-	if err == nil {
-		defer it.Close()
-		for err == nil && it.HasNext() {
-			_, _, err = it.Next()
-		}
+	require.NoError(err)
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
 	}
-	require.Error(err, "range walk ended silently")
+	require.ErrorContains(err, "val not found")
 }

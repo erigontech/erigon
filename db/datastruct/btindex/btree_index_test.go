@@ -177,12 +177,10 @@ func Test_BtreeIndex_Build(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c)
 	for i := range keys {
-		k := c.Key()
-		if !bytes.Equal(keys[i], k) {
-			fmt.Printf("\tinvalid, want %x\n", keys[i])
-		}
-		_, err = c.Next()
+		require.Equal(t, keys[i], c.Key())
+		ok, err := c.Next()
 		require.NoError(t, err)
+		require.Equal(t, i < len(keys)-1, ok)
 	}
 	c.Close()
 
