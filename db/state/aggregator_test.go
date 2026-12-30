@@ -101,6 +101,27 @@ func TestSqeezeRemovesAccessorsOfAnyVersion(t *testing.T) {
 	}
 }
 
+// The names of the domain and of the extension may also be part of the datadir.
+func TestSqeezeIgnoresNamesInDatadir(t *testing.T) {
+	dirs := datadir.New(filepath.Join(t.TempDir(), "my.kv", "code"))
+	agg := NewTest(dirs).MustOpen(t.Context())
+	defer agg.Close()
+
+	accounts := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-16.kv")
+	accountsAccessor := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-16.bt")
+	codeAccessor := filepath.Join(dirs.SnapDomain, "v1.0-code.0-16.bt")
+	// Not a valid .kv file, so Sqeeze fails if it opens it.
+	require.NoError(t, os.WriteFile(accounts, []byte("accounts"), 0o644))
+	writeTestKVFile(t, filepath.Join(dirs.SnapDomain, "v1.0-code.0-16.kv"), dirs.Tmp, log.New())
+	require.NoError(t, os.WriteFile(accountsAccessor, nil, 0o644))
+	require.NoError(t, os.WriteFile(codeAccessor, nil, 0o644))
+
+	require.NoError(t, agg.Sqeeze(t.Context(), kv.CodeDomain))
+
+	require.FileExists(t, accountsAccessor)
+	require.NoFileExists(t, codeAccessor)
+}
+
 func generateKV(tb testing.TB, tmp string, keySize, valueSize, keyCount int, logger log.Logger, compressFlags seg.FileCompression) string {
 	tb.Helper()
 
