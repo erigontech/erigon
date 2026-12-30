@@ -739,6 +739,7 @@ func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *dow
 		downloadercfg.NewCfgOpts{DisableTrackers: g.Some(true)},
 	)
 	require.NoError(err)
+	cfg.ClientConfig.NoDefaultPortForwarding = true
 
 	if runtime.GOOS == "windows" {
 		// Disable UTP (UDP-based transport) to avoid Windows Server 2025 Hyper-V/WinNAT port
