@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -1482,6 +1483,39 @@ func TestAccountRange(t *testing.T) {
 	})
 }
 
+func TestAccountRangeNextIsTheStartOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newDebugApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	type accountPage struct {
+		Accounts map[common.Address]any
+		Next     string
+	}
+	readPage := func(start string, maxResults int) accountPage {
+		result, err := api.AccountRange(m.Ctx, latest, start, maxResults, true, true, nil)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var page accountPage
+		require.NoError(t, json.Unmarshal(encoded, &page))
+		return page
+	}
+
+	all := readPage("0x00", 0)
+	require.Empty(t, all.Next)
+	require.Greater(t, len(all.Accounts), 2)
+
+	paged := map[common.Address]any{}
+	for start := "0x00"; start != ""; {
+		page := readPage(start, 2)
+		require.NotEmpty(t, page.Accounts)
+		maps.Copy(paged, page.Accounts)
+		start = page.Next
+	}
+	require.Equal(t, all.Accounts, paged)
+}
+
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newDebugApiForTest(m)
@@ -1811,6 +1845,60 @@ func TestAccountAt(t *testing.T) {
 		require.NoError(err)
 		require.Equal(0, int(results.Nonce))
 	})
+}
+
+func TestAccountInfoAt(t *testing.T) {
+	m, key, sender := fundedBankGenesis(t, chain.TestChainBerlinConfig)
+	miner := common.Address{0xaa}
+	contract := types.CreateAddress(sender, 1)
+	initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
+	blocks, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		if i != 0 {
+			return
+		}
+		block.SetCoinbase(miner)
+		for _, txn := range []types.Transaction{
+			types.NewTransaction(0, miner, uint256.NewInt(1), 21_000, nil, nil),
+			types.NewContractCreation(1, uint256.NewInt(7), 100_000, nil, initCode),
+		} {
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), key)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(block, index any, address common.Address) json.RawMessage {
+		t.Helper()
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_accountInfoAt", block, index, address))
+		return raw
+	}
+
+	hash := blocks.Blocks[0].Hash()
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(call(hash, 0, contract)))
+	require.JSONEq(t, `{"balance":"0x7","nonce":"0x1","code":"0x00"}`, string(call("0x1", "0x1", contract)))
+	var senderInfo AccountInfo
+	require.NoError(t, json.Unmarshal(call(hash, 0, sender), &senderInfo))
+	require.EqualValues(t, 1, senderInfo.Nonce)
+	require.JSONEq(t, `{"balance":"0x1","nonce":"0x0","code":"0x"}`, string(call(hash, 1, miner)), "the block reward comes after the last user transaction")
+
+	for _, tc := range []struct {
+		block any
+		index any
+	}{
+		{hash, 2}, {hash, "0xffffffffffffffff"}, {hash, -1}, {"latest", 0},
+	} {
+		var rpcErr rpc.Error
+		err := client.Call(new(AccountInfo), "debug_accountInfoAt", tc.block, tc.index, sender)
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, -32602, rpcErr.ErrorCode())
+	}
 }
 
 func TestAccountAtKeepsCodeAfterLaterWrites(t *testing.T) {

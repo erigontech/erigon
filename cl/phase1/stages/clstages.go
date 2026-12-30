@@ -51,6 +51,7 @@ import (
 )
 
 type Cfg struct {
+	sidecarWake                  chan struct{}
 	rpc                          *rpc.BeaconRpcP2P
 	ethClock                     eth_clock.EthereumClock
 	beaconCfg                    *clparams.BeaconChainConfig
@@ -164,7 +165,7 @@ func ClStagesCfg(
 		forkChoice,
 		caplinConfig.Retention.Sidecars.Archive,
 		caplinConfig.Retention.Sidecars.Slot,
-		caplinConfig.ImmediateBlobsBackfilling,
+		caplinConfig.ImmediateBlobsBackfilling || caplinConfig.Retention.Sidecars.Distance > 0,
 		log.Root(),
 	)
 	if len(caplinConfig.BlobsBackfillEndpoints) > 0 {

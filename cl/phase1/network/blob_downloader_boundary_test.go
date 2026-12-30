@@ -131,6 +131,26 @@ func TestBlobHistoryDownloaderBoundedArchiveStopsAtFloor(t *testing.T) {
 	}
 }
 
+func TestBlobHistoryDownloaderBackfillsOneWindow(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.DenebForkEpoch = 0
+	cfg.MinEpochsForBlobSidecarsRequests = 1
+	const head = uint64(100)
+	serveFloor := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, uint64(64), serveFloor)
+
+	reader := &boundaryBlockReader{}
+	downloader := newBoundaryDownloader(t, head, 0, 0, reader)
+	downloader.beaconCfg = &cfg
+	downloader.archiveBlobs = false
+	downloader.immediateBlobsBackfilling = true
+
+	require.NoError(t, downloader.downloadOnce(false))
+	require.NotEmpty(t, reader.slots)
+	require.Equal(t, head, reader.slots[0])
+	require.Equal(t, serveFloor, slices.Min(reader.slots))
+}
+
 func TestBlobHistoryDownloaderRunsWithSinglePeer(t *testing.T) {
 	const slot = uint64(100)
 	wantErr := errors.New("single peer admitted")

@@ -192,6 +192,14 @@ func (m *MockBlockReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, blockR
 	return block.SignedBeaconBlockHeader(), nil
 }
 
+func (m *MockBlockReader) ReadFrozenHeaderBySlot(slot uint64) (*cltypes.SignedBeaconBlockHeader, error) {
+	block := m.U[slot]
+	if block == nil || slot < m.FrozenFrom || slot >= m.FrozenTo {
+		return nil, nil
+	}
+	return block.SignedBeaconBlockHeader(), nil
+}
+
 func (m *MockBlockReader) FrozenSlots() uint64 {
 	panic("implement me")
 }

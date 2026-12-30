@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -34,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
@@ -196,6 +198,57 @@ func TestGraphQLTransactionAccountsOfOrphanedBlock(t *testing.T) {
 	for _, account := range []string{"from", "to"} {
 		require.Contains(t, query(t, byHash(orphan, `transactions{`+account+`{balance}}`)), orphan.Hash().Hex()[2:]+" is not currently canonical")
 	}
+}
+
+func TestGraphQLOmmers(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	var ommers []*types.Header
+	chain, err := m.GenerateChain(3, func(i int, b *blockgen.BlockGen) {
+		if i != 2 {
+			return
+		}
+		for num := range 2 {
+			ommer := b.PrevBlock(num).Header()
+			ommer.Extra = []byte("ommer")
+			ommer.Coinbase = common.Address{byte(num + 1)}
+			ommers = append(ommers, ommer)
+			b.AddUncle(ommer)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	query := queryGraphQL(m, nil)
+
+	const fields = `number hash parent{number hash} nonce transactionsRoot stateRoot receiptsRoot miner{address} extraData gasLimit gasUsed baseFeePerGas
+		timestamp logsBloom mixHash difficulty totalDifficulty ommerHash transactionCount transactions{hash} ommerCount ommers{hash} ommerAt(index:0){hash}`
+	td := new(uint256.Int).Set(&m.Genesis.HeaderNoCopy().Difficulty)
+	want := make([]string, len(ommers))
+	for i, h := range ommers {
+		// The parent of an ommer is canonical, so only the difficulty of the ommer itself is added.
+		ommerTd := new(uint256.Int).Add(td, &h.Difficulty)
+		td.Add(td, &chain.Blocks[i].HeaderNoCopy().Difficulty)
+		want[i] = fmt.Sprintf(`{"number":"0x%x","hash":"%s","parent":{"number":"0x%x","hash":"%s"},"nonce":"%s","transactionsRoot":"%s","stateRoot":"%s","receiptsRoot":"%s",
+			"miner":{"address":"%s"},"extraData":"0x6f6d6d6572","gasLimit":"0x%x","gasUsed":"0x%x","baseFeePerGas":null,"timestamp":"0x%x","logsBloom":"%s","mixHash":"%s",
+			"difficulty":"%s","totalDifficulty":"%s","ommerHash":"%s","transactionCount":null,"transactions":null,"ommerCount":null,"ommers":null,"ommerAt":null}`,
+			i+1, h.Hash().Hex(), i, h.ParentHash.Hex(), hexutil.Encode(h.Nonce[:]), h.TxHash.Hex(), h.Root.Hex(), h.ReceiptHash.Hex(),
+			hexutil.Encode(h.Coinbase[:]), h.GasLimit, h.GasUsed, h.Time, hexutil.Encode(h.Bloom[:]), h.MixDigest.Hex(),
+			h.Difficulty.Hex(), ommerTd.Hex(), h.UncleHash.Hex())
+	}
+
+	require.JSONEq(t, `{"data":{"block":{"ommerCount":"0x2","ommers":[`+want[0]+`,`+want[1]+`]}}}`, query(t, `{block(number:3){ommerCount ommers{`+fields+`}}}`))
+	require.JSONEq(t, `{"data":{"block":{"first":`+want[0]+`,"last":`+want[1]+`,"negative":null,"outOfBounds":null}}}`,
+		query(t, byHash(chain.Blocks[2], `first:ommerAt(index:0){`+fields+`} last:ommerAt(index:1){`+fields+`} negative:ommerAt(index:-1){hash} outOfBounds:ommerAt(index:2){hash}`)))
+	require.JSONEq(t, `{"data":{"block":{"ommerCount":"0x0","ommers":[],"ommerAt":null}}}`, query(t, `{block(number:2){ommerCount ommers{hash} ommerAt(index:0){hash}}}`))
+
+	require.Contains(t, query(t, `{block(number:3){ommers{miner{balance}}}}`), "block not found")
+
+	// Old total difficulties are pruned. The parent of the second ommer is block 1.
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return tx.Delete(kv.HeaderTD, dbutils.HeaderKey(1, chain.Blocks[0].Hash()))
+	}))
+	require.JSONEq(t, `{"data":{"block":{"ommerAt":{"number":"0x2","totalDifficulty":"0x0"}}}}`, query(t, `{block(number:3){ommerAt(index:1){number totalDifficulty}}}`))
 }
 
 func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {

@@ -753,6 +753,64 @@ func TestExecutionPayloadEnvelopesByRootRebuildsMissingCanonicalEnvelope(t *test
 	require.Len(t, rebuilder.called, 1)
 }
 
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeBeforeImport(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+
+	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
+	require.Empty(t, rebuilder.called)
+
+	fc.IsEnvelopeRejectedFunc = func(root common.Hash) bool { return root == roots[1] }
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
+}
+
+func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeWhenDiskReadFails(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+	fc.SetEnvelope(roots[1], rebuilder.envelopes[roots[1]])
+	fc.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return nil, errors.New("disk read failed")
+	}
+
+	require.Equal(t, []uint64{1}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots[1:2]), cfg))
+}
+
+func TestExecutionPayloadEnvelopesByRootHidesGossipEnvelopeInvalidatedDuringSlotLookup(t *testing.T) {
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.RecordGossipEnvelope(rebuilder.envelopes[roots[1]])
+	delete(rebuilder.envelopes, roots[1])
+	c.indiciesDB = &slotLookupDB{RwDB: c.indiciesDB.(kv.RwDB), lookups: map[common.Hash]int{}, onLookup: func(root common.Hash) {
+		delete(fc.GossipEnvelopes, root)
+	}}
+
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[1:2]))
+}
+
+func TestExecutionPayloadEnvelopesByRootServesEnvelopeBeforeSlotIndex(t *testing.T) {
+	c, cfg, _, rebuilder := newRootHistoryHandler(t)
+	envelope := &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelope(cfg)}
+	envelope.Message.BeaconBlockRoot = common.Hash{0xff}
+	envelope.Message.BuilderIndex = 7
+	envelope.Message.Payload.SlotNumber = c.ethClock.GetCurrentSlot()
+	roots := []common.Hash{envelope.Message.BeaconBlockRoot}
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots))
+
+	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
+	fc.Envelopes[roots[0]] = envelope
+	require.Equal(t, []uint64{7}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots), cfg))
+	delete(fc.Envelopes, roots[0])
+
+	fc.RecordGossipEnvelope(envelope)
+	require.Equal(t, []uint64{7}, readEnvelopeBuilderIndices(t, runRootHistoryRequest(t, c, cfg, roots), cfg))
+	require.Empty(t, rebuilder.called)
+
+	envelope.Message.Payload.SlotNumber = 0
+	require.Empty(t, runRootHistoryRequest(t, c, cfg, roots), "the slot is outside the serve window")
+}
+
 func TestExecutionPayloadEnvelopesByRootDoesNotRebuildRejectedRoot(t *testing.T) {
 	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
 	fc := c.forkChoiceReader.(*mock_services.ForkChoiceStorageMock)
@@ -1041,7 +1099,7 @@ func TestExecutionPayloadEnvelopesByRangeRebuildsHistoryBelowForkGraph(t *testin
 		conn:     &remotePeerConn{peerID: peer.ID("history-peer")},
 		protocol: protocol.ID(communication.ExecutionPayloadEnvelopesByRangeProtocolV1),
 	}
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(stream))
+	require.NoError(t, runHandler(t, c, stream, c.executionPayloadEnvelopesByRangeHandler))
 	require.Equal(t, []uint64{0, 1}, readEnvelopeBuilderIndices(t, stream.response.Bytes(), beaconCfg))
 	require.Len(t, rebuilder.called, 2)
 }
@@ -1365,7 +1423,7 @@ func (s *rootHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte {
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, s.roots))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRootHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRootHandler))
 	return s.response.Bytes()
 }
 
@@ -1374,7 +1432,7 @@ func (s *rangeHandlerTestStream) run(t *testing.T, c *ConsensusHandlers) []byte 
 	var request bytes.Buffer
 	require.NoError(t, ssz_snappy.EncodeAndWrite(&request, &cltypes.ExecutionPayloadEnvelopesByRangeRequest{StartSlot: s.startSlot, Count: s.count}))
 	s.request = bytes.NewReader(request.Bytes())
-	require.NoError(t, c.executionPayloadEnvelopesByRangeHandler(s))
+	require.NoError(t, runHandler(t, c, s, c.executionPayloadEnvelopesByRangeHandler))
 	return s.response.Bytes()
 }
 

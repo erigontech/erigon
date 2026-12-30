@@ -31,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/sentinel/communication"
 	"github.com/erigontech/erigon/cl/sentinel/communication/ssz_snappy"
 	"github.com/erigontech/erigon/common"
@@ -91,21 +93,40 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 	_, db := setupStore(t)
 	blocks, _ := makeBlocksByHeadChain(t, 43, 1)
 	handlers := &ConsensusHandlers{
-		ctx:          t.Context(),
-		beaconDB:     &unavailableBlocksReader{blocksBySlot: map[uint64]*cltypes.SignedBeaconBlock{43: blocks[0]}},
-		indiciesDB:   db,
-		beaconConfig: &clparams.MainnetBeaconConfig,
-		ethClock:     getEthClock(t),
-		rateLimiter:  newPeerRateLimiter(),
-		now:          time.Now,
+		ctx:              t.Context(),
+		beaconDB:         &unavailableBlocksReader{blocksBySlot: map[uint64]*cltypes.SignedBeaconBlock{43: blocks[0]}},
+		indiciesDB:       db,
+		beaconConfig:     &clparams.MainnetBeaconConfig,
+		forkChoiceReader: mock_services.NewForkChoiceStorageMock(t),
+		ethClock:         getEthClock(t),
+		rateLimiter:      newPeerRateLimiter(),
+		now:              time.Now,
 	}
 
 	t.Run("range", func(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByRangeHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRangeHandler))
 		requireResponseCode(t, stream, byte(ResourceUnavailablePrefix))
+	})
+
+	t.Run("range that fork choice holds", func(t *testing.T) {
+		held, roots := makeBlocksByHeadChain(t, 41, 3)
+		forkChoice := mock_services.NewForkChoiceStorageMock(t)
+		for i, block := range held {
+			forkChoice.Headers[roots[i]] = block.SignedBeaconBlockHeader().Header
+			forkChoice.Blocks[roots[i]] = block
+		}
+		forkChoice.HeadVal, forkChoice.HeadSlotVal = roots[2], 43
+		forkChoice.Ancestors = map[uint64]forkchoice.ForkChoiceNode{43: {Root: roots[2]}}
+		recent := *handlers
+		recent.forkChoiceReader = forkChoice
+		stream := &memoryStream{}
+		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 42, Count: 2, Step: 1}))
+
+		require.NoError(t, runHandler(t, &recent, stream, recent.beaconBlocksByRangeHandler))
+		require.Equal(t, []uint64{42, 43}, readBlocksByRangeSlots(t, stream, recent.ethClock))
 	})
 
 	t.Run("range after a served block", func(t *testing.T) {
@@ -115,7 +136,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByRangeRequest{StartSlot: 41, Count: 3, Step: 1}))
 
-		require.NoError(t, partial.beaconBlocksByRangeHandler(stream))
+		require.NoError(t, runHandler(t, &partial, stream, partial.beaconBlocksByRangeHandler))
 		require.Equal(t, []uint64{41}, readBlocksByRangeSlots(t, stream, partial.ethClock))
 	})
 
@@ -125,7 +146,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		request.Append(common.Hash{0x42})
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, request))
 
-		require.NoError(t, handlers.beaconBlocksByRootHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByRootHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 
@@ -133,7 +154,7 @@ func TestBlockHandlersOmitUnavailableExecutionBody(t *testing.T) {
 		stream := &memoryStream{}
 		require.NoError(t, ssz_snappy.EncodeAndWrite(&stream.buffer, &cltypes.BeaconBlocksByHeadRequest{BeaconRoot: common.Hash{0x42}, Count: 1}))
 
-		require.NoError(t, handlers.beaconBlocksByHeadHandler(stream))
+		require.NoError(t, runHandler(t, handlers, stream, handlers.beaconBlocksByHeadHandler))
 		require.Zero(t, stream.buffer.Len())
 	})
 }

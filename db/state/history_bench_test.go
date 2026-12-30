@@ -245,3 +245,32 @@ func collateHistory(b *testing.B, db kv.RwDB, h *History, txs uint64) {
 	}
 	require.NoError(b, tx.Commit())
 }
+
+func BenchmarkHistoryDump(b *testing.B) {
+	db, h, txs := filledHistory(b, true)
+	collateAndMergeHistory(b, db, h, txs, true)
+	ht := h.beginForTests()
+	defer ht.Close()
+	requirePagedHistoryFiles(b, ht)
+	key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
+	last := []byte{1, 0, 0, 0, 0, 0, 0, 31}
+	absent := []byte{1, 0, 0, 0, 0, 0, 0, 32}
+	for _, tc := range []struct {
+		name string
+		key  *[]byte
+	}{{"all", nil}, {"key", &key}, {"last", &last}, {"absent", &absent}} {
+		b.Run(tc.name, func(b *testing.B) {
+			count := 0
+			visit := func([]byte, uint64, []byte) error {
+				count++
+				return nil
+			}
+			for b.Loop() {
+				if err := ht.HistoryDump(-1, -1, tc.key, visit); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(count)/float64(b.N), "values/op")
+		})
+	}
+}

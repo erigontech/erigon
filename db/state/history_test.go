@@ -387,6 +387,58 @@ func TestHistoryAfterPrune(t *testing.T) {
 	})
 }
 
+func TestHistoryDump(t *testing.T) {
+	for _, pageSize := range []int{1, 16, 64} {
+		t.Run(fmt.Sprint(pageSize), func(t *testing.T) {
+			db, h, txs := filledHistory(t, true)
+			h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(pageSize)
+			h.HistoryValuesOnCompressedPage = pageSize
+			collateAndMergeHistory(t, db, h, txs, true)
+			ht := h.beginForTests()
+			defer ht.Close()
+			require.NotEmpty(t, ht.files)
+			var largest uint64
+			for _, file := range ht.files {
+				largest = max(largest, h.valuesPerPage(file.src.decompressor))
+			}
+			require.Equal(t, uint64(pageSize), largest)
+			key := []byte{1, 0, 0, 0, 0, 0, 0, 1}
+			last := []byte{1, 0, 0, 0, 0, 0, 0, 31}
+			absent := []byte{1, 0, 0, 0, 0, 0, 0, 32}
+			for _, filter := range []*[]byte{nil, &key, &last, &absent} {
+				var seen [32]uint64
+				err := ht.HistoryDump(-1, -1, filter, func(k []byte, txNum uint64, v []byte) error {
+					if filter != nil {
+						require.Equal(t, *filter, k)
+					}
+					n := binary.BigEndian.Uint64(k) & 0xff
+					require.Equal(t, (seen[n]+1)*n, txNum)
+					if seen[n] == 0 {
+						require.Empty(t, v)
+					} else {
+						require.Equal(t, uint64(255)<<56|seen[n], binary.BigEndian.Uint64(v))
+					}
+					seen[n]++
+					if pageSize > 1 {
+						require.Equal(t, byte(0x42), append(v, 0x42)[len(v)])
+					}
+					return nil
+				})
+				require.NoError(t, err)
+				for n := uint64(1); n <= 31; n++ {
+					if filter == nil || n == uint64((*filter)[7]) {
+						require.Equal(t, (ht.files.EndTxNum()-1)/n, seen[n])
+					} else {
+						require.Zero(t, seen[n])
+					}
+				}
+			}
+			err := ht.HistoryDump(-1, -1, nil, func([]byte, uint64, []byte) error { return context.Canceled })
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
+
 func TestHistoryRangeWithPrune(t *testing.T) {
 	logEvery := time.NewTicker(30 * time.Second)
 	defer logEvery.Stop()
@@ -2474,6 +2526,33 @@ func TestHistoryCanPruneUntilMalformedProgress(t *testing.T) {
 	require.NotPanics(t, func() { hc.canPruneUntil(rwTx, 100) })
 }
 
+type unexpectedRangeTx struct{ kv.Tx }
+
+func (unexpectedRangeTx) Range(string, []byte, []byte, order.By, int) (stream.KV, error) {
+	return nil, context.Canceled
+}
+
+func (unexpectedRangeTx) RangeDupSort(string, []byte, []byte, []byte, order.By, int) (stream.KV, error) {
+	return nil, context.Canceled
+}
+
+func TestHistoryIdxRangeZeroLimit(t *testing.T) {
+	for _, largeValues := range []bool{false, true} {
+		t.Run(fmt.Sprintf("largeValues=%t", largeValues), func(t *testing.T) {
+			db, h, _ := filledHistory(t, largeValues)
+			tx := unexpectedRangeTx{beginRo(t, db)}
+			hc := h.beginForTests()
+			defer hc.Close()
+			for _, asc := range []order.By{order.Asc, order.Desc} {
+				it, err := hc.IdxRange([]byte("key"), -1, -1, asc, 0, tx)
+				require.NoError(t, err)
+				require.False(t, it.HasNext())
+				it.Close()
+			}
+		})
+	}
+}
+
 func TestHistoryIdxRange_DescDBBounds(t *testing.T) {
 	t.Parallel()
 	for _, largeValues := range []bool{false, true} {
@@ -2557,4 +2636,25 @@ func TestHistoryValueAtRejectsAKeyMissingFromItsPage(t *testing.T) {
 	txNum := hc.iit.files[0].startTxNum
 	_, _, err := hc.historyValueAt([]byte("not in the file"), iiSeekResult{txNum: txNum}, txNum)
 	require.ErrorContains(t, err, "page of")
+}
+
+func TestHistoryRangeAsOfFileSlice(t *testing.T) {
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}},
+		"b": {{txNum: 17}},
+		"c": {{txNum: 18}},
+	})
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Len(t, hc.iit.files, 2)
+	it := &HistoryRangeAsOfFiles{hc: hc, from: []byte("c"), orderAscend: order.Asc, limit: kv.Unlim, ctx: t.Context()}
+	require.NoError(t, it.init(hc.iit.files[1:]))
+	defer it.Close()
+	keys, _, err := stream.ToArrayKV(it)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{[]byte("c")}, keys)
 }

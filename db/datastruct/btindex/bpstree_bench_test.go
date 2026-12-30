@@ -17,6 +17,80 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 )
 
+func BenchmarkBucketSeed(b *testing.B) {
+	for _, tc := range []struct {
+		name    string
+		n, skip int
+		m       uint64
+	}{
+		{"storage", 492240, 20, 256},
+		{"commitment", 17129, 2, 64},
+		{"uniform", 1323705, 0, 256},
+		{"small", 249445, 0, 256},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			blob := bucketBlob(tc.n, tc.skip, tc.skip == 2, false, tc.m)
+			count := uint64(tc.n) * tc.m
+			ef := eliasfano32.NewEliasFano(count, count)
+			open := func() *BpsTree {
+				nd, _, err := decodeNodes(blob, uint64(tc.n))
+				if err != nil {
+					b.Fatal(err)
+				}
+				nd.stride = tc.m
+				tree := &BpsTree{M: tc.m, offt: ef, keysBlob: blob}
+				tree.setPivots(nd)
+				return tree
+			}
+			tree := open()
+			rng := newRnd(7)
+			probes := make([][]byte, 16384)
+			for i := range probes {
+				probes[i] = append(bytes.Clone(tree.nodeKey(rng.IntN(tc.n))), 0)
+			}
+			b.Run("bs", func(b *testing.B) {
+				i := 0
+				for b.Loop() {
+					tree.bs(probes[i%len(probes)], nil)
+					i++
+				}
+			})
+			b.Run("open", func(b *testing.B) {
+				for b.Loop() {
+					open()
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkLeafGet(b *testing.B) {
+	const compression = seg.CompressKeys
+	logger := log.New()
+	path := generateSkewedKV(b, b.TempDir(), 32771, logger, compression)
+	for _, m := range []uint64{64, 256} {
+		b.Run(fmt.Sprintf("M%d", m), func(b *testing.B) {
+			index := filepath.Join(b.TempDir(), "leaf.bt")
+			buildBtreeIndexWithM(b, path, index, compression, m, logger)
+			d, bt, err := OpenBtreeIndexAndDataFile(index, path, compression)
+			require.NoError(b, err)
+			defer d.Close()
+			defer bt.Close()
+			keys := sampleKeysAcrossRange(b, bt, d, compression, 4096)
+			g := seg.NewReader(d.MakeGetter(), compression)
+			i := 0
+			b.ReportAllocs()
+			for b.Loop() {
+				key := keys[i%len(keys)]
+				if _, _, _, ok, err := bt.Get(key, nil, g); !ok || err != nil {
+					b.Fatalf("Get(%x) = %v, %v", key, ok, err)
+				}
+				i++
+			}
+		})
+	}
+}
+
 func BenchmarkBpsTreeSeek(t *testing.B) {
 	tmp := t.TempDir()
 	logger := log.New()
@@ -239,8 +313,9 @@ func BenchmarkBpsTree_bs(b *testing.B) {
 			}
 			ef.Build()
 
-			bt := &BpsTree{M: uint64(cfg.M), offt: ef, keysBlob: blob, nodeOfft: nd.nodeOfft, nodeStride: uint64(cfg.M)}
-			bt.setPrefixIndex(nd)
+			nd.stride = uint64(cfg.M)
+			bt := &BpsTree{M: uint64(cfg.M), offt: ef, keysBlob: blob}
+			bt.setPivots(nd)
 
 			lookupKeys := make([][]byte, 10000)
 			for i := range lookupKeys {
@@ -257,7 +332,7 @@ func BenchmarkBpsTree_bs(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				p := b.N % len(lookupKeys)
-				bt.bs(lookupKeys[p])
+				bt.bs(lookupKeys[p], nil)
 			}
 		})
 	}
