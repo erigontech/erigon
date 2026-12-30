@@ -312,8 +312,6 @@ func (oracle *Oracle) fetchBlockPricesParallel(ctx context.Context, head uint64,
 // getBlockPricesFromBackend samples the lowest effective proposer tips per gas,
 // excluding transactions from the coinbase. A frame's tip depends on gas used,
 // so the sample skips frames whose receipt gas usage is unavailable.
-//
-// Compute each tip before sorting so comparisons do not repeat fee calculations.
 func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend OracleBackend, blockNum uint64, limit int,
 	ignoreUnder *uint256.Int, out *[]*uint256.Int,
 ) error {
@@ -329,17 +327,35 @@ func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend Ora
 	baseFee := block.BaseFee()
 	coinbase := block.Coinbase()
 
-	type txWithTip struct {
-		tx  types.Transaction
-		tip uint256.Int
+	tips := make([]uint256.Int, 0, limit)
+	consider := func(tx types.Transaction, tip uint256.Int) {
+		if ignoreUnder != nil && tip.Lt(ignoreUnder) {
+			return
+		}
+		if len(tips) == limit && !tip.Lt(&tips[limit-1]) {
+			return
+		}
+		sender, _ := tx.GetSender()
+		if sender.Value() == coinbase {
+			return
+		}
+		if len(tips) < limit {
+			tips = tips[:len(tips)+1]
+		}
+		i := len(tips) - 1
+		for i > 0 && tip.Lt(&tips[i-1]) {
+			tips[i] = tips[i-1]
+			i--
+		}
+		tips[i] = tip
 	}
-	items := make([]txWithTip, 0, len(block.Transactions()))
+
 	var receipts types.Receipts
 	var blobBaseFee *uint256.Int
 	receiptsLoaded := false
 	for i, tx := range block.Transactions() {
 		if tx.Type() != types.FrameTxType {
-			items = append(items, txWithTip{tx: tx, tip: tx.GetEffectiveGasTip(baseFee)})
+			consider(tx, tx.GetEffectiveGasTip(baseFee))
 			continue
 		}
 		if !receiptsLoaded {
@@ -367,32 +383,11 @@ func (oracle *Oracle) getBlockPricesFromBackend(ctx context.Context, backend Ora
 		if err != nil {
 			return err
 		}
-		items = append(items, txWithTip{tx: tx, tip: tip})
+		consider(tx, tip)
 	}
 
-	// Sort ascending by effective tip; slices.SortFunc uses pdqsort (no reflection).
-	slices.SortFunc(items, func(a, b txWithTip) int { return a.tip.Cmp(&b.tip) })
-
-	// Since items are sorted ascending, all tips below ignoreUnder form a
-	// contiguous prefix that we can skip with a single pass.
-	start := 0
-	if ignoreUnder != nil {
-		for start < len(items) && items[start].tip.Lt(ignoreUnder) {
-			start++
-		}
-	}
-
-	count := 0
-	for _, item := range items[start:] {
-		if count >= limit {
-			break
-		}
-		sender, _ := item.tx.GetSender()
-		if sender.Value() != coinbase {
-			tipCopy := new(uint256.Int).Set(&item.tip)
-			*out = append(*out, tipCopy)
-			count++
-		}
+	for i := range tips {
+		*out = append(*out, &tips[i])
 	}
 	return nil
 }

@@ -295,6 +295,9 @@ func NewBeaconBody(beaconCfg *clparams.BeaconChainConfig, version clparams.State
 		ExecutionChanges:  solid.NewStaticListSSZ[*SignedBLSToExecutionChange](limits.executionChanges, 172),
 		Version:           version,
 	}
+	if version.HasSyncCommittee() {
+		body.SyncAggregate = newSyncAggregateForConfig(beaconCfg)
+	}
 
 	// [Modified in Gloas:EIP7732] Version-specific fields
 	if version < clparams.GloasVersion {
@@ -826,8 +829,7 @@ type requiredBodyField struct {
 }
 
 // rejectNullBodyFields expects decoding targets to preallocate every required
-// field, so a nil field after decoding means an explicit JSON null, while an
-// omitted key keeps its preallocated value.
+// field, so a nil field after decoding means an explicit JSON null.
 func rejectNullBodyFields(body string, fields ...requiredBodyField) error {
 	for _, field := range fields {
 		if field.isNull {
@@ -845,12 +847,18 @@ func (p *jsonPresence) UnmarshalJSON([]byte) error {
 	return nil
 }
 
-// rejectFieldsOfOtherBodies rejects the fields of another fork, and the payload field of the other body kind.
-// It checks presence, because a null value would leave a typed field unchanged.
-func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinded bool) error {
+// checkBodyFields rejects the fields of another fork, the payload field of the other body kind, and a body without
+// one of its own fields. It checks presence, because a missing or null value would leave a typed field unchanged.
+func checkBodyFields(buf []byte, version clparams.StateVersion, blinded bool) error {
 	var body struct {
+		RandaoReveal              jsonPresence `json:"randao_reveal"`
 		Eth1Data                  jsonPresence `json:"eth1_data"`
+		Graffiti                  jsonPresence `json:"graffiti"`
+		ProposerSlashings         jsonPresence `json:"proposer_slashings"`
+		AttesterSlashings         jsonPresence `json:"attester_slashings"`
+		Attestations              jsonPresence `json:"attestations"`
 		Deposits                  jsonPresence `json:"deposits"`
+		VoluntaryExits            jsonPresence `json:"voluntary_exits"`
 		SyncAggregate             jsonPresence `json:"sync_aggregate"`
 		ExecutionPayload          jsonPresence `json:"execution_payload"`
 		ExecutionPayloadHeader    jsonPresence `json:"execution_payload_header"`
@@ -864,6 +872,11 @@ func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinde
 	if err := json.Unmarshal(buf, &body); err != nil {
 		return err
 	}
+	kind := "beacon body"
+	if blinded {
+		kind = "blinded beacon body"
+	}
+	missing := ""
 	isHeze, isGloas := version.IsHezeLineage(), version >= clparams.GloasVersion
 	hasPayload := version >= clparams.BellatrixVersion && !isGloas
 	for _, field := range []struct {
@@ -871,8 +884,14 @@ func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinde
 		present jsonPresence
 		inBody  bool
 	}{
+		{"randao_reveal", body.RandaoReveal, true},
 		{"eth1_data", body.Eth1Data, !isHeze},
+		{"graffiti", body.Graffiti, true},
+		{"proposer_slashings", body.ProposerSlashings, true},
+		{"attester_slashings", body.AttesterSlashings, true},
+		{"attestations", body.Attestations, true},
 		{"deposits", body.Deposits, !isHeze},
+		{"voluntary_exits", body.VoluntaryExits, true},
 		{"sync_aggregate", body.SyncAggregate, version.HasSyncCommittee()},
 		{"execution_payload", body.ExecutionPayload, hasPayload && !blinded},
 		{"execution_payload_header", body.ExecutionPayloadHeader, hasPayload && blinded},
@@ -884,12 +903,14 @@ func rejectFieldsOfOtherBodies(buf []byte, version clparams.StateVersion, blinde
 		{"parent_execution_requests", body.ParentExecutionRequests, isGloas},
 	} {
 		if bool(field.present) && !field.inBody {
-			kind := "beacon body"
-			if blinded {
-				kind = "blinded beacon body"
-			}
 			return fmt.Errorf("%s %s contains %s, which is not part of it", version, kind, field.name)
 		}
+		if !bool(field.present) && field.inBody && missing == "" {
+			missing = field.name
+		}
+	}
+	if missing != "" {
+		return fmt.Errorf("%s %s is missing %s", version, kind, missing)
 	}
 	return nil
 }
@@ -925,7 +946,7 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
-	if err := rejectFieldsOfOtherBodies(buf, b.Version, false); err != nil {
+	if err := checkBodyFields(buf, b.Version, false); err != nil {
 		return err
 	}
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
