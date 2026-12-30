@@ -776,6 +776,32 @@ func TestSortableBufferFixedWidth(t *testing.T) {
 	}
 }
 
+func TestSortableBufferSharedPrefix(t *testing.T) {
+	buf := NewSortableBuffer(BufferOptimalSize)
+	defer buf.Reset()
+	for _, keys := range [][]string{
+		{"abcdefgh0002", "abcdefgh0001", "abcdefgh0001", "abcdefgh0000"},
+		{"abcdefgh0002", "abcdefgh0001", "aazzzzzz9999", "abcdefgh0000"},
+	} {
+		for _, values := range [][][]byte{
+			{{0}, {1}, {2}, {3}},
+			{{0}, nil, {2, 2}, {}},
+		} {
+			buf.Reset()
+			var want []sortableBufferEntry
+			for i, key := range keys {
+				buf.Put([]byte(key), values[i])
+				want = append(want, sortableBufferEntry{key: []byte(key), value: values[i]})
+			}
+			slices.SortStableFunc(want, func(a, b sortableBufferEntry) int {
+				return bytes.Compare(a.key, b.key)
+			})
+			buf.Sort()
+			require.Equal(t, want, drainBuffer(buf))
+		}
+	}
+}
+
 func TestSortableBufferStableSort(t *testing.T) {
 	buf := NewSortableBuffer(256 * 1024 * 1024)
 
