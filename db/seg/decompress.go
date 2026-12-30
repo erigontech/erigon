@@ -310,7 +310,7 @@ func newDecompressor(f *os.File, hasMetadata bool) (_ *Decompressor, err error) 
 	}
 
 	// todo awskii: want to move dictionary reading to separate function?
-	data := d.data[pos : pos+dictSize]
+	data := d.data[pos : pos+dictSize : pos+dictSize]
 
 	var depths []uint8
 	var dictPos uint64

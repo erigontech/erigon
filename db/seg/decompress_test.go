@@ -1489,6 +1489,7 @@ func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
 		"missingPosition":     {withWord(positionDict(1, 1)), "missing position leaf"},
 		"missingDeepPosition": {withWord(positionDict(10, 1)), "missing position leaf"},
 		"trailingPositions":   {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
+		"patternPastDict":     {withWord(patternDict(0, 1)), "incomplete file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fpath := filepath.Join(t.TempDir(), name)
