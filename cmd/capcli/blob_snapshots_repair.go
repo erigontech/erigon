@@ -173,13 +173,13 @@ func (r *BlobSnapshotsRepair) checkBeforeCreatingLocks(dirs datadir.Dirs, cfg *c
 		return err
 	}
 	if node || caplin {
-		lock := dirs.TryFlock
+		lock, holder := dirs.TryFlock, "the node"
 		if caplin {
-			lock = dirs.TryCaplinFlock
+			lock, holder = dirs.TryCaplinFlock, "Caplin"
 		}
 		unlock, err := lock()
 		if errors.Is(err, datadir.ErrDataDirLocked) {
-			return fmt.Errorf("stop the node or stop Caplin before repair: %w", err)
+			return fmt.Errorf("stop %s before repair: %w", holder, err)
 		}
 		if err != nil {
 			return err
