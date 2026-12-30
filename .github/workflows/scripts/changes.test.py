@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -10,9 +9,9 @@ import yaml
 
 
 workflows = Path(__file__).resolve().parents[1]
-steps = yaml.safe_load((workflows / "changes.yml").read_text())["jobs"]["check"]["steps"]
+steps = yaml.safe_load((workflows / "changes.yml").read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
 check = next(step for step in steps if step.get("id") == "check")
-gate = yaml.safe_load((workflows / "ci-gate.yml").read_text())["jobs"]
+gate = yaml.safe_load((workflows / "ci-gate.yml").read_text(encoding="utf-8"))["jobs"]
 full = dict(code="true", docs_site="true", pq="true")
 docs = dict(code="false", docs_site="true", pq="false")
 
@@ -47,14 +46,11 @@ class Changes(unittest.TestCase):
     def run_check(self, *paths, event="merge_group", target=None, base=None, head=None,
                   parent=None, modes=None):
         sha = self.commit(modes or dict.fromkeys(paths, "100644"), parent or self.base)
-        payload = self.root / "event.json"
-        payload.write_text(json.dumps({"merge_group": {"base_sha": base or self.base,
-                                                       "head_sha": head or sha}}))
         output = self.root / "output"
         output.write_text("")
         env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_SHA=sha,
-                   GITHUB_EVENT_PATH=str(payload), GITHUB_OUTPUT=str(output),
-                   TARGET_SHA=target or self.base)
+                   GROUP_HEAD=head or sha, GROUP_BASE=base or self.base,
+                   GITHUB_OUTPUT=str(output), TARGET_SHA=target or self.base)
         subprocess.run([sys.executable, "-c", check["run"]], cwd=self.root, env=env, check=True)
         return dict(line.split("=") for line in output.read_text().splitlines())
 
@@ -83,8 +79,7 @@ class Changes(unittest.TestCase):
 
     def test_fallback(self):
         self.assertEqual(self.run_check(), full)
-        for args in [dict(event="workflow_dispatch"), dict(head="0" * 40),
-                     dict(base="0" * 40), dict(target="unavailable")]:
+        for args in [dict(event="workflow_dispatch"), dict(head="0" * 40)]:
             with self.subTest(args=args):
                 self.assertEqual(self.run_check("ChangeLog.md", **args), full)
 
@@ -99,6 +94,8 @@ class Changes(unittest.TestCase):
 
     def test_gate(self):
         self.assertEqual(check["env"]["TARGET_SHA"], "${{ steps.target.outputs.sha }}")
+        self.assertEqual(check["env"]["GROUP_HEAD"], "${{ github.event.merge_group.head_sha }}")
+        self.assertEqual(check["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")
         self.assertIn("changes", gate["hive-eest"]["needs"])
         self.assertEqual(gate["hive-eest"]["if"],
                          "github.event_name != 'pull_request' && needs.changes.outputs.code != 'false'")

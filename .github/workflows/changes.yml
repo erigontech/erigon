@@ -46,9 +46,10 @@ jobs:
       - id: check
         shell: python
         env:
+          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           TARGET_SHA: ${{ steps.target.outputs.sha }}
         run: |
-          import json
           import os
           import re
           import subprocess
@@ -66,9 +67,7 @@ jobs:
               sha = os.environ["GITHUB_SHA"]
               base = subprocess.check_output(["git", "rev-parse", sha + "^1"], text=True).strip()
               if event == "merge_group":
-                  with open(os.environ["GITHUB_EVENT_PATH"]) as payload:
-                      group = json.load(payload)["merge_group"]
-                  if group["head_sha"] != sha or group["base_sha"] != base:
+                  if os.environ["GROUP_HEAD"] != sha or os.environ["GROUP_BASE"] != base:
                       return fallback("the tested commits differ from the queue event")
                   if base != os.environ["TARGET_SHA"]:
                       return fallback("the queue base could not be confirmed as the target tip")
@@ -78,26 +77,22 @@ jobs:
               if not raw or fields.pop() or len(fields) % 2:
                   return fallback("the diff is empty or incomplete")
 
-              code = False
-              site = event == "merge_group"
-              pq = False
+              code = site = pq = False
               for header, path in zip(fields[::2], fields[1::2]):
                   if not path or not re.fullmatch(rb":[0-7]{6} [0-7]{6} [0-9a-f]+ [0-9a-f]+ [AMDT]", header):
                       return fallback("the diff contains an unknown record")
-                  if event == "pull_request":
-                      if not re.fullmatch(rb"docs/.+|llms[^/\n]*\.txt|[^/\n]+\.md|\.claude/rules/branch-naming\.md", path):
-                          code = True
-                  elif not (header.startswith(b":100644 100644 ") and header.endswith(b" M") and
-                            re.fullmatch(rb"docs/site/docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|ChangeLog\.md|\.claude/rules/branch-naming\.md", path)):
-                      code = True
-                  if path.startswith(b"docs/site/") or path in {b"llms.txt", b"llms-full.txt"}:
-                      site = True
-                  if path.startswith(b"cl/crypto/pq/") or path in {
+                  if event == "merge_group":
+                      if not (header.startswith(b":100644 100644 ") and header.endswith(b" M") and
+                              re.fullmatch(rb"docs/site/docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|ChangeLog\.md|\.claude/rules/branch-naming\.md", path)):
+                          return full
+                      continue
+                  code |= not re.fullmatch(rb"docs/.+|llms[^/\n]*\.txt|[^/\n]+\.md|\.claude/rules/branch-naming\.md", path)
+                  site |= path.startswith(b"docs/site/") or path in {b"llms.txt", b"llms-full.txt"}
+                  pq |= path.startswith(b"cl/crypto/pq/") or path in {
                       b".github/workflows/test-cl-crypto-pq.yml", b"Makefile", b"go.mod",
                       b".golangci.yml", b"golangci-lint.mod", b"golangci-lint.sum",
-                  }:
-                      pq = True
-              return code, site, code if event == "merge_group" else pq
+                  }
+              return (False, True, False) if event == "merge_group" else (code, site, pq)
 
           try:
               result = classify()
