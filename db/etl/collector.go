@@ -420,7 +420,7 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 			h.Pop()
 		}
 		if h.Len() > 1 {
-			down(h, 0, h.Len())
+			down(h, 0)
 		}
 	}
 

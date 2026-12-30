@@ -71,11 +71,12 @@ func heapInit(h *Heap) {
 	// heapify
 	n := h.Len()
 	for i := n/2 - 1; i >= 0; i-- {
-		down(h, i, n)
+		down(h, i)
 	}
 }
 
-func down(h *Heap, root, n int) {
+func down(h *Heap, root int) {
+	n := h.Len()
 	i := root
 	top := h.elems[i]
 	for i < n/2 {
