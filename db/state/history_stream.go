@@ -47,8 +47,7 @@ type HistoryRangeAsOfFiles struct {
 	startTxNum uint64
 	startTxKey [8]byte
 
-	orderAscend                        order.By
-	lastValNonNil, secondLastValNonNil bool
+	orderAscend order.By
 
 	logger log.Logger
 	ctx    context.Context
@@ -173,10 +172,6 @@ func (hi *HistoryRangeAsOfFiles) Next() ([]byte, []byte, error) {
 
 	hi.limit--
 	k, v := bytes.Clone(hi.nextKey), bytes.Clone(hi.nextVal)
-	if len(v) == 0 && !hi.secondLastValNonNil {
-		v = nil
-	}
-	hi.secondLastValNonNil, hi.lastValNonNil = hi.lastValNonNil, v != nil
 	if err := hi.advanceInFiles(); err != nil {
 		return nil, nil, err
 	}

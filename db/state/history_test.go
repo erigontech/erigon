@@ -2432,7 +2432,7 @@ func TestHistoryRangeAsOfFilesOwnsResults(t *testing.T) {
 		values = append(values, v)
 	}
 	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}, keys)
-	require.Equal(t, [][]byte{[]byte("first"), nil, {}, []byte("last")}, values)
+	require.Equal(t, [][]byte{[]byte("first"), {}, {}, []byte("last")}, values)
 }
 
 func TestRangeAsOf_FileUpperBound(t *testing.T) {
