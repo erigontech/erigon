@@ -1205,10 +1205,6 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 		return nil, err
 	}
 	engine := api.engine()
-	fullEngine, ok := engine.(rules.Engine)
-	if !ok {
-		return nil, errors.New("engine does not support full rules.Engine interface")
-	}
 	header := block.HeaderNoCopy()
 	ts, blockCtx, reader, chainRules, signer, err := transactions.ComputeBlockContext(ctx, engine, header, chainConfig, api.viewReader(), nil, api._txNumReader, tx, -1)
 	if err != nil {
@@ -1246,6 +1242,11 @@ func (api *DebugAPIImpl) IntermediateRoots(ctx context.Context, hash common.Hash
 			err = fmt.Errorf("execution aborted (timeout = %v)", api.evmCallTimeout)
 		}
 	}()
+	// The copy rebuilds its epochs within the timeout.
+	fullEngine, ok := api.engineForReplay(ctx, tx, chainConfig).(rules.Engine)
+	if !ok {
+		return nil, errors.New("engine does not support full rules.Engine interface")
+	}
 	// The block is replayed only to learn which keys each transaction wrote; their values are
 	// read from history. The first root also folds the block's initial system call.
 	written := writtenKeys{keys: map[string]struct{}{}}

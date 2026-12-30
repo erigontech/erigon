@@ -26,7 +26,6 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
@@ -58,25 +57,27 @@ func (*calcPBinTrieContext) Storage([]byte) (*commitment.Update, error) {
 	return nil, fmt.Errorf("unexpected storage read")
 }
 
+func newPBinTestCalculator() *commitmentCalculator {
+	return &commitmentCalculator{binOnly: true, binFeed: new(commitment.PBinFeed), balBlock: true, branchPrefetch: newPrefetchRecords()}
+}
+
 func pbinFeedFromWrites(t *testing.T, writes *state.WriteSet) *commitment.PBinFeed {
 	t.Helper()
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(writes, true)
-	return pbinTestFeed(t, writes, vm.ViewAtTxIndex(1, nil))
+	cc := newPBinTestCalculator()
+	cc.accumulateTouched(writes, nil)
+	require.NoError(t, cc.emit(vm.ViewAtTxIndex(1, nil), nil))
+	return cc.binFeed
 }
 
 func pbinFeedFromBAL(t *testing.T, changes types.BlockAccessList, base state.StateReader) *commitment.PBinFeed {
 	t.Helper()
 	vm := state.NewVersionMap(changes)
 	require.NoError(t, vm.SeedEmptyRemovals(true, false, base))
-	return pbinTestFeed(t, bal.ToWriteSetAfter(changes, -1, math.MaxUint32), vm.ViewAtTxIndex(1, base))
-}
-
-func pbinTestFeed(t *testing.T, writes state.WriteSetView, view *state.VersionMapView) *commitment.PBinFeed {
-	t.Helper()
-	cc := &commitmentCalculator{binOnly: true, binFeed: new(commitment.PBinFeed), balBlock: true, branchPrefetch: newPrefetchRecords()}
-	cc.accumulateTouched(writes, nil)
-	require.NoError(t, cc.emit(view, nil))
+	cc := newPBinTestCalculator()
+	cc.accumulateBAL(changes, -1, math.MaxUint32)
+	require.NoError(t, cc.emit(vm.ViewAtTxIndex(1, base), nil))
 	return cc.binFeed
 }
 

@@ -280,24 +280,25 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 		hasFirstBlock:  true,
 		firstBlockNum:  100,
 	}
-	balanceOnly, storageOnly, readOnly := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}
+	sender, storageOnly, readOnly := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}
 	slotA, slotB := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2})
 	change := []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}
 	bal := types.BlockAccessList{
-		{Address: balanceOnly, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}},
-		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
+		{Address: sender, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, NonceChanges: []*types.NonceChange{{Index: 1, Value: 2}}},
+		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Changes: change}, {Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
 		{Address: readOnly, StorageReads: []common.Hash{slotA.Value()}},
 	}
 
 	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: bal})
 
 	hash := keccak.Sum256
-	sa, sb := slotA.Value(), slotB.Value()
-	balance, storage := hash(balanceOnly[:]), hash(storageOnly[:])
-	a, b := hash(sa[:]), hash(sb[:])
+	zero, sa, sb := accounts.NilKey.Value(), slotA.Value(), slotB.Value()
+	account, storage := hash(sender[:]), hash(storageOnly[:])
+	z, a, b := hash(zero[:]), hash(sa[:]), hash(sb[:])
 	want := []prefetchItem{
-		prefetchKey(balance[:], nil),
+		prefetchKey(account[:], nil),
 		prefetchKey(storage[:], nil),
+		prefetchKey(storage[:], z[:]),
 		prefetchKey(storage[:], a[:]),
 		prefetchKey(storage[:], b[:]),
 	}

@@ -55,12 +55,7 @@ func (cc *commitmentCalculator) clearFoldedKeys() {
 // bare touch that changes nothing — a net-zero balance write to an absent account — folds
 // nothing, exactly as the lifecycle/domain read and the canonical trie treat it.
 func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, base state.StateReader) {
-	if cc.touchedAccounts == nil {
-		cc.touchedAccounts = map[accounts.Address][]byte{}
-		cc.touchedStorage = map[accounts.Address]map[accounts.StorageKey][]byte{}
-		cc.storageReset = map[accounts.Address]struct{}{}
-		cc.wipedAt = map[accounts.Address]int{}
-	}
+	cc.initTouched()
 	for a := range writes.AccountChanges() {
 		cc.addTouchedAccount(a, base)
 	}
@@ -76,39 +71,57 @@ func (cc *commitmentCalculator) accumulateTouched(writes state.WriteSetView, bas
 	}
 	for a, slots := range writes.StorageChanges() {
 		cc.addTouchedAccount(a, base)
-		m := cc.touchedStorage[a]
-		if m == nil {
-			m = map[accounts.StorageKey][]byte{}
-			cc.touchedStorage[a] = m
-		}
+		m := cc.touchedSlots(a)
 		for k := range slots {
-			if _, seen := m[k]; seen {
-				continue
-			}
-			slot := k.Value()
-			if cc.branchPrefetch == nil {
-				address := a.Value()
-				plainKey := slices.Concat(address[:], slot[:])
-				m[k] = cc.touchHash(plainKey)
-				if cc.prefetchFn != nil {
-					cc.prefetchFn(plainKey)
-				}
-				continue
-			}
-			if cc.binOnly {
-				m[k] = nil
-			} else {
-				hash := crypto.Keccak256Hash(slot[:])
-				m[k] = hash[:]
-				if !cc.balBlock {
-					cc.queueBranch(cc.touchedAccounts[a], hash[:])
-				}
-			}
-			if cc.binFeed != nil && !cc.balBlock {
-				address := a.Value()
-				cc.branchPrefetch.addBinaryKey(eip8297.TreeKeyStorage(address[:], slot[:]))
-			}
+			cc.addTouchedSlot(a, k, m)
 		}
+	}
+}
+
+func (cc *commitmentCalculator) initTouched() {
+	if cc.touchedAccounts == nil {
+		cc.touchedAccounts = map[accounts.Address][]byte{}
+		cc.touchedStorage = map[accounts.Address]map[accounts.StorageKey][]byte{}
+		cc.storageReset = map[accounts.Address]struct{}{}
+		cc.wipedAt = map[accounts.Address]int{}
+	}
+}
+
+func (cc *commitmentCalculator) touchedSlots(a accounts.Address) map[accounts.StorageKey][]byte {
+	m := cc.touchedStorage[a]
+	if m == nil {
+		m = map[accounts.StorageKey][]byte{}
+		cc.touchedStorage[a] = m
+	}
+	return m
+}
+
+func (cc *commitmentCalculator) addTouchedSlot(a accounts.Address, k accounts.StorageKey, m map[accounts.StorageKey][]byte) {
+	if _, seen := m[k]; seen {
+		return
+	}
+	slot := k.Value()
+	if cc.branchPrefetch == nil {
+		address := a.Value()
+		plainKey := slices.Concat(address[:], slot[:])
+		m[k] = cc.touchHash(plainKey)
+		if cc.prefetchFn != nil {
+			cc.prefetchFn(plainKey)
+		}
+		return
+	}
+	if cc.binOnly {
+		m[k] = nil
+	} else {
+		hash := crypto.Keccak256Hash(slot[:])
+		m[k] = hash[:]
+		if !cc.balBlock {
+			cc.queueBranch(cc.touchedAccounts[a], hash[:])
+		}
+	}
+	if cc.binFeed != nil && !cc.balBlock {
+		address := a.Value()
+		cc.branchPrefetch.addBinaryKey(eip8297.TreeKeyStorage(address[:], slot[:]))
 	}
 }
 
