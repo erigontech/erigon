@@ -1751,9 +1751,7 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CommitmentRoot:
 			return integrity.CheckCommitmentRoot(ctx, db, blockReader, failFast, logger)
 		case integrity.CommitmentKvi:
-			scCopy := sc
-			scCopy.SampleRatio = 0 // Sudeep will try to speedup it different way: by use `cache`
-			return integrity.CheckCommitmentKvi(ctx, scCopy, db, cache, failFast, logger)
+			return integrity.CheckCommitmentKvi(ctx, sc, db, cache, failFast, logger)
 		case integrity.CommitmentKvDeref:
 			return integrity.CheckCommitmentKvDeref(ctx, db, cache, failFast, logger)
 		case integrity.CommitmentHistVal:

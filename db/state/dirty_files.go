@@ -616,6 +616,14 @@ func (i visibleFile) Fullpath() string {
 	return i.src.decompressor.FilePath()
 }
 
+func VisibleKviPair(file kv.VisibleFile) (*seg.Decompressor, *recsplit.Index) {
+	f, ok := file.(visibleFile)
+	if !ok || f.src == nil {
+		return nil, nil
+	}
+	return f.src.decompressor, f.src.index
+}
+
 func (i visibleFile) Version() version.Version {
 	return i.src.version
 }
