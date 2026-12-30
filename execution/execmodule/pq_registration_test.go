@@ -35,7 +35,7 @@ import (
 func pqBlockParams(m *execmoduletester.ExecModuleTester, txns []types.Transaction) *builder.Parameters {
 	return &builder.Parameters{
 		ParentHash:            m.Genesis.Hash(),
-		Timestamp:             *m.ChainConfig.BogotaTime,
+		Timestamp:             *m.ChainConfig.HezeELTime,
 		Withdrawals:           []*types.Withdrawal{},
 		ParentBeaconBlockRoot: &common.Hash{},
 		SlotNumber:            syntheticSlotNumber(m.Genesis),
@@ -58,7 +58,7 @@ func TestPQRegistrationProofs(t *testing.T) {
 
 	cfg := chain.AllProtocolChanges.Copy()
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
-	cfg.BogotaTime = common.NewUint64(1)
+	cfg.HezeELTime = common.NewUint64(1)
 	// Keep the expected addresses and request types independent of the production constants.
 	for _, tc := range []struct {
 		name           string

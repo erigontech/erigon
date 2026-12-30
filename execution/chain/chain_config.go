@@ -80,6 +80,9 @@ type Config struct {
 	OsakaTime     *uint64 `json:"osakaTime,omitempty"`
 	AmsterdamTime *uint64 `json:"amsterdamTime,omitempty"`
 	BogotaTime    *uint64 `json:"bogotaTime,omitempty"`
+	// HezeELTime is the activation timestamp of the Heze EL companion fork (EIP-8483 PQ
+	// registration). Placeholder name until the companion fork is officially named.
+	HezeELTime *uint64 `json:"hezeElTime,omitempty"`
 
 	// ZeroNonceStorageAccounts lists this chain's accounts with zero nonce, empty code
 	// and non-empty storage immediately before the Bogota hardfork (EIP-8253).
@@ -417,6 +420,11 @@ func (c *Config) IsBogota(time uint64) bool {
 	return isForked(c.BogotaTime, time)
 }
 
+// IsHezeEL returns whether time is at or after the Heze EL companion fork (EIP-8483).
+func (c *Config) IsHezeEL(time uint64) bool {
+	return isForked(c.HezeELTime, time)
+}
+
 // IsPrague returns whether time is either equal to the Prague fork time or greater.
 func (c *Config) IsPrague(time uint64) bool {
 	return isForked(c.PragueTime, time)
@@ -662,6 +670,7 @@ func (c *Config) forkTimestamps() []forkTimestamp {
 		{name: "bpo5Time", what: "BPO5 fork timestamp", timestamp: c.Bpo5Time, predecessor: "bpo4Time"},
 		{name: "amsterdamTime", what: "Amsterdam fork timestamp", timestamp: c.AmsterdamTime, predecessor: "osakaTime"},
 		{name: "bogotaTime", what: "Bogota fork timestamp", timestamp: c.BogotaTime, predecessor: "amsterdamTime"},
+		{name: "hezeElTime", what: "Heze EL companion fork timestamp", timestamp: c.HezeELTime, predecessor: "amsterdamTime"},
 		{name: "balancerTime", what: "Balancer fork timestamp", timestamp: c.BalancerTime, predecessor: "pragueTime"},
 	}
 }

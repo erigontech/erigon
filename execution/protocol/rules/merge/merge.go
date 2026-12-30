@@ -199,12 +199,12 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 	var rs types.FlatRequests
 	if config.IsPrague(header.Time) && !skipReceiptsEval {
 		amsterdam := config.IsAmsterdam(header.Time)
-		bogota := config.IsBogota(header.Time)
+		hezeEL := config.IsHezeEL(header.Time)
 		reqCap := 3 // Deposits, withdrawals, and consolidations.
 		if amsterdam {
 			reqCap += 2 // Builder deposits and exits.
 		}
-		if bogota {
+		if hezeEL {
 			reqCap += 2 // Validator and builder PQ registrations.
 		}
 		rs = make(types.FlatRequests, 0, reqCap)
@@ -263,7 +263,7 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 				return nil, err
 			}
 		}
-		if bogota {
+		if hezeEL {
 			// EIP-8483 requires the validator call (request type 0x05) before the builder call (0x06).
 			if err := appendRequest(misc.DequeuePQRegistrationRequests(
 				syscall, state,

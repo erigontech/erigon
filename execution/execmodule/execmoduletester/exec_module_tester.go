@@ -527,7 +527,7 @@ func applyOptions(opts []Option) options {
 	}
 	if !opt.skipSystemContracts {
 		addAmsterdamBuilderContracts(opt.genesis)
-		if opt.genesis.Config.BogotaTime != nil {
+		if opt.genesis.Config.HezeELTime != nil {
 			AddPQRegistrationContracts(opt.genesis)
 		}
 	}
