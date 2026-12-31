@@ -22,7 +22,6 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
-	"slices"
 
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -234,8 +233,12 @@ func (hi *HistoryRangeAsOfDB) advance() (err error) {
 	return hi.advanceSmallVals()
 }
 
+func historySeekKey(dst, key []byte, startTxKey [8]byte) []byte {
+	return append(append(dst[:0], key...), startTxKey[:]...)
+}
+
 func nextHistorySeek(dst, key []byte, startTxKey [8]byte) []byte {
-	next, err := etl.NextKeyInto(dst, key)
+	next, err := etl.NextKey(dst, key)
 	if err != nil {
 		return nil
 	}
@@ -267,8 +270,7 @@ func (hi *HistoryRangeAsOfDB) advanceLargeVals() error {
 			break
 		}
 		if binary.BigEndian.Uint64(k[len(key):]) < hi.startTxNum {
-			hi.seek = append(hi.seek[:0], key...)
-			hi.seek = append(hi.seek, hi.startTxKey[:]...)
+			hi.seek = historySeekKey(hi.seek, key, hi.startTxKey)
 			k, v, err = hi.valsC.Seek(hi.seek)
 			continue
 		}
@@ -303,7 +305,8 @@ func (hi *HistoryRangeAsOfDB) advanceSmallVals() error {
 			return err
 		}
 		if v == nil {
-			if k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0})); err != nil {
+			hi.seek = append(append(hi.seek[:0], k...), 0)
+			if k, _, err = hi.valsCDup.Seek(hi.seek); err != nil {
 				return err
 			}
 			continue
@@ -562,8 +565,7 @@ func (hi *HistoryChangesIterDB) advanceLargeVals() error {
 			continue
 		}
 		if txNum < binary.BigEndian.Uint64(hi.startTxKey[:]) {
-			hi.seek = append(hi.seek[:0], key...)
-			hi.seek = append(hi.seek, hi.startTxKey[:]...)
+			hi.seek = historySeekKey(hi.seek, key, hi.startTxKey)
 			continue
 		}
 		hi.nextKey = key
@@ -593,7 +595,8 @@ func (hi *HistoryChangesIterDB) advanceSmallVals() (err error) {
 			return err
 		}
 		if v == nil {
-			k, _, err = hi.valsCDup.Seek(slices.Concat(k, []byte{0}))
+			hi.seek = append(append(hi.seek[:0], k...), 0)
+			k, _, err = hi.valsCDup.Seek(hi.seek)
 			if err != nil {
 				return err
 			}
