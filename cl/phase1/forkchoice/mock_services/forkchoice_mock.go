@@ -656,6 +656,10 @@ func (f *ForkChoiceStorageMock) QueuePendingExecutionPayloadEnvelope(envelope *c
 	f.PendingEnvelopeRoots[envelope.Message.BeaconBlockRoot] = struct{}{}
 }
 
+func (f *ForkChoiceStorageMock) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	f.RecordKnownEnvelopeArrival(signed, receivedAt)
+}
+
 func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	root := signed.Message.BeaconBlockRoot
 	if !f.IsEnvelopeRejected(root) && !f.ExecutionPayloadInvalidated(root, signed.Message.Payload.BlockHash) {

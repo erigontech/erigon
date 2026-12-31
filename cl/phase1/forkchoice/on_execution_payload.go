@@ -645,6 +645,16 @@ func (f *ForkChoiceStore) NewPayloadWithAdmission(
 	})
 }
 
+// HoldGossipEnvelope keeps a validated copy for duplicates only if its blob hashes match the bid.
+func HoldGossipEnvelope(store ForkChoiceStorageWriter, block *cltypes.SignedBeaconBlock, signed *cltypes.SignedExecutionPayloadEnvelope) bool {
+	hashes, err := executionPayloadVersionedHashes(block)
+	if err != nil || ValidatePayloadBlobHashes(signed.Message.Payload, hashes) != nil {
+		return false
+	}
+	store.RecordGossipEnvelope(signed)
+	return true
+}
+
 // ValidatePayloadBlobHashes compares the transaction blob hashes with versionedHashes in order.
 // It returns misc.ErrMismatchBlobHashes for a mismatch, or a transaction decoding error.
 // Callers must authenticate the payload's block hash before recording either error as a terminal failure.
@@ -705,7 +715,7 @@ func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 		return nil, err
 	}
 	if credit {
-		f.recordExecutionPayloadArrival(root, envelope.Payload.SlotNumber, receivedAt)
+		f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, receivedAt)
 	}
 	return block, nil
 }
@@ -1363,14 +1373,25 @@ func (f *ForkChoiceStore) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecu
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	if f.payloadInvalidatedLocked(root, payload.BlockHash) || f.IsEnvelopeRejected(root) {
-		return
-	}
 	if payload.Transactions.Len() > 0 {
 		block, ok := f.forkGraph.GetBlock(root)
 		if !ok || block == nil || f.validateGossipTransactions(block.Block, payload) != nil {
 			return
 		}
+	}
+	f.recordValidatedEnvelopeArrivalLocked(signed, receivedAt)
+}
+
+func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	f.recordValidatedEnvelopeArrivalLocked(signed, receivedAt)
+}
+
+func (f *ForkChoiceStore) recordValidatedEnvelopeArrivalLocked(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
+	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) {
+		return
 	}
 	f.recordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)
 }
@@ -1859,7 +1880,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	}
 
 	// Reject authenticated mismatches before waiting for columns that may never arrive.
-	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, f.importReceiptTime(signedEnvelope, missingMode, validatePayload, receivedAt))
+	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, f.importReceiptTime(signedEnvelope, receivedAt))
 	if err != nil {
 		return false, err
 	}
@@ -1926,16 +1947,8 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	return true, nil
 }
 
-// importReceiptTime returns the earliest time that an import can credit, or zero.
-func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, validatePayload bool, receivedAt time.Time) time.Time {
-	if !validatePayload {
-		// Sync downloads the envelope, so its own time is not a receipt.
-		receivedAt = time.Time{}
-	}
-	// A retry already uses the time of its parked copy.
-	if missingMode == retryQueuedEnvelope || f.pendingEnvelopes == nil || !f.pendingEnvelopes.Contains(signed.Message.BeaconBlockRoot) {
-		return receivedAt
-	}
+// A matching delivery can move the parked time earlier during state replay.
+func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) time.Time {
 	if at := f.pendingEnvelopeReceivedAt(signed, receivedAt); receivedAt.IsZero() || at.Before(receivedAt) {
 		return at
 	}
@@ -1990,10 +2003,6 @@ func (f *ForkChoiceStore) recordExecutionPayloadArrival(blockRoot common.Hash, s
 	}
 }
 
-func (f *ForkChoiceStore) RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time) {
-	f.recordExecutionPayloadArrival(blockRoot, slot, receivedAt)
-}
-
 func (f *ForkChoiceStore) pruneExecutionPayloadFirstSeen(pruneSlot uint64) {
 	f.executionPayloadFirstSeenMu.Lock()
 	defer f.executionPayloadFirstSeenMu.Unlock()
@@ -2005,6 +2014,9 @@ func (f *ForkChoiceStore) pruneExecutionPayloadFirstSeen(pruneSlot uint64) {
 }
 
 func (f *ForkChoiceStore) rememberPendingEnvelopeArrival(envelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
+	if receivedAt.IsZero() {
+		return
+	}
 	key, ok := pendingEnvelopeArrivalIdentity(envelope)
 	if !ok {
 		return
@@ -2177,6 +2189,10 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 		return fmt.Errorf("%w: OnExecutionPayload: invalid execution payload envelope commitments: %w", ErrInvalidExecutionPayloadEnvelope, err)
 	}
 
+	// A deferred sync download can be parked before the state is available.
+	if !validatePayload {
+		receivedAt = time.Time{}
+	}
 	// Process envelope under f.mu; DB index write happens after unlock to avoid
 	// deadlock with postForkchoiceOperations (which holds MDBX tx then needs f.mu.RLock).
 	applied, err := f.applyEnvelope(ctx, signedEnvelope, checkBlobData, validatePayload, commitmentsValidated, queueMissingEnvelope, receivedAt)

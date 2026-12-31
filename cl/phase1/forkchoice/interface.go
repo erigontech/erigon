@@ -215,9 +215,10 @@ type ForkChoiceStorageWriter interface {
 	ForgetExecutionPayloadEnvelopeForGossip(common.Hash, uint64)
 	ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	RecordExecutionPayloadArrival(blockRoot common.Hash, slot uint64, receivedAt time.Time)
-	// RecordKnownEnvelopeArrival credits an exact signed match unless the payload is invalidated or rejected, or breaks
-	// the gossip transaction limits.
+	// RecordValidatedEnvelopeArrival credits a validated copy unless already rejected or invalid.
+	RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
+	// RecordKnownEnvelopeArrival rechecks gossip transaction limits for a matching signed copy.
+	// Nonempty transactions require a locally available beacon block.
 	RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// checkBlobData: run the data availability check; pass false only while holding every bid blob with KZG proofs verified here or received from this node's EL.
 	ValidateExecutionPayloadEnvelopeForConsensus(ctx context.Context, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, checkBlobData bool) error

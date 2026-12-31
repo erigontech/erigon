@@ -1146,12 +1146,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 		return true
 	}
-	recordPublished := func() {
-		payload := signedEnvelope.Message.Payload
+	recordPublished := func() bool {
 		block, ok := a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
-		if ok && block != nil && forkchoice.ValidatePayloadBlobHashes(payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
-			a.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
-		}
+		return ok && block != nil && forkchoice.HoldGossipEnvelope(a.forkchoiceStore, block, signedEnvelope)
 	}
 	claimed := err == nil
 	retry := executionPayloadEnvelopeRetry{}
@@ -1180,7 +1177,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			}
 			if lookupRequired && !matched {
 				recordGossipArrival()
-				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, signedEnvelope) {
+				if answerFromState && a.executionPayloadEnvelopeBroadcastOnly(gossipKey, requestRoot) {
 					w.WriteHeader(http.StatusAccepted)
 					return
 				}
@@ -1220,6 +1217,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			}
 			defer a.finishExecutionPayloadEnvelopeRetry(gossipKey)
 			if !lookupRequired && !recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
+				recordGossipArrival()
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
@@ -1320,8 +1318,9 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			beaconhttp.NewEndpointError(http.StatusInternalServerError, err).WriteTo(w)
 			return
 		}
-		recordPublished()
-		a.forkchoiceStore.RecordExecutionPayloadArrival(gossipKey.BeaconBlockRoot, signedEnvelope.Message.Payload.SlotNumber, receivedAt)
+		if recordPublished() {
+			a.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
+		}
 		if envelopeRoot, err := signedEnvelope.HashSSZ(); err == nil {
 			a.executionPayloadEnvelopeBroadcasts.Add(envelopeRoot, struct{}{})
 		}
