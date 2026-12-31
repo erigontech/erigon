@@ -920,3 +920,14 @@ func TestStopEndsSignerRecovery(t *testing.T) {
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, timeout.Error())
 }
+
+func TestLegacyPrestateUndefinedCreate2BeforeConstantinople(t *testing.T) {
+	tracer, err := newJsTracer("prestateTracerLegacy", nil, nil)
+	require.NoError(t, err)
+	frontier := &chain.Config{ChainID: uint256.NewInt(1)}
+	_, err = runTrace(tracer, testCtx(), frontier, []byte{byte(vm.CREATE2)})
+	var invalid *vm.ErrInvalidOpCode
+	require.ErrorAs(t, err, &invalid)
+	_, err = tracer.GetResult()
+	require.NoError(t, err)
+}
