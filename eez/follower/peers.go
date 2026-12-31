@@ -53,8 +53,10 @@ func (e *every) due() bool {
 
 // bootFromPeers syncs the local chain to the root that L1's finalized block
 // F holds, from the chain's L2 peers, seeds derivation at F and returns the
-// L1 block to scan from. It waits while L1 cannot name the root or no peer
-// serves it, and never derives that history from L1.
+// L1 block to scan from. A local chain that lacks the root because a later
+// batch rebuilt its block is seeded after the newest settlement it holds
+// instead. It waits while L1 cannot name the root or no peer serves it, and
+// never derives that history from L1.
 func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 	defer f.moving(HeadHistorySync)()
 	waiting, syncing := every{d: statusInterval}, every{d: statusInterval}
@@ -90,6 +92,13 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 		}
 		if local {
 			return max(c.Finalized.Number, 1), f.seedAt(ctx, c.Finalized, number)
+		}
+		if bound == nil {
+			// A batch resuming the root's settlement may have rebuilt the
+			// root's block in an earlier run.
+			if from, err := f.seedAbove(ctx, c.Finalized); err != nil || from > 0 {
+				return from, err
+			}
 		}
 
 		f.setPhase(PhaseSyncing)
@@ -253,6 +262,27 @@ func (f *Follower) seedAt(ctx context.Context, finalized l1.Header, number uint6
 	f.floor, f.l1Finalized = finalized.Number, max(f.l1Finalized, finalized.Number)
 	f.logger.Info("[eez] deriving from L1 finality", "event", "eez.node.sync.seeded", "l1Block", finalized.Number, "l2Block", number)
 	return nil
+}
+
+// seedAbove starts derivation after the newest settlement after L1 block
+// finalized whose block the local chain holds, and returns the L1 block to
+// scan from, zero when there is none. An L1 reorg may still drop that
+// settlement: derivation then resumes as in L1-only mode.
+func (f *Follower) seedAbove(ctx context.Context, finalized l1.Header) (uint64, error) {
+	head, err := f.reader.Head(ctx)
+	if err != nil {
+		return 0, err
+	}
+	r, err := deriver.FindResumePoint(ctx, f.reader, f.l2.Registry, f.l2.RollupID, finalized.Number+1, head.Number, f.chain.CanonicalNumber)
+	if err != nil || r == nil {
+		return 0, err
+	}
+	if err := f.seed(ctx, r); err != nil {
+		return 0, err
+	}
+	f.floor, f.l1Finalized = finalized.Number, max(f.l1Finalized, finalized.Number)
+	f.logger.Info("[eez] deriving after a settlement above L1 finality", "event", "eez.node.sync.seeded", "l1Block", r.L1Block, "l2Block", r.LastL2Block, "l1Finalized", finalized.Number)
+	return r.L1Block, nil
 }
 
 // pause waits d or until ctx ends.

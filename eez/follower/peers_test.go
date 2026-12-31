@@ -532,6 +532,77 @@ func TestBootFromPeersResumedFinalized(t *testing.T) {
 	require.ErrorIs(t, again.follower.Boot(t.Context()), follower.ErrNotOnL1Chain)
 }
 
+// TestBootFromPeersRestartAfterResume: a follower restarted after a later
+// batch rebuilt the block of the root L1 finalized, with more blocks above
+// it than the execution module can unwind, derives on after the newest
+// settlement its chain holds and keeps its head.
+func TestBootFromPeersRestartAfterResume(t *testing.T) {
+	c := derivertest.NewComposer(t)
+	rival := composeRival(c)
+	c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+	f := finalizeHead(t, c)
+	c.Post(derivertest.Posting{Batch: resume(c, rival), Applied: []int{2}})
+	n, _, fcs := newPeersNode(t, c, c.L1, true)
+	require.NoError(t, n.follower.Boot(t.Context()))
+
+	// A signed head moves the head in one fork choice, as here.
+	above := composeBatch(c, 120).Blocks
+	require.NoError(t, fcs.Chain.Insert(t.Context(), above))
+	require.NoError(t, n.follower.Deriver().ForkChoiceTo(t.Context(), above[119].Hash()))
+
+	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+	require.NoError(t, again.follower.Boot(t.Context()))
+	head, err := fcs.Chain.Head(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, above[119].Hash(), head.Hash())
+	r, ok := again.follower.Deriver().Last()
+	require.True(t, ok)
+	require.Greater(t, r.L1Block, f.Number)
+}
+
+// TestBootFromPeersResumedSeedReorged: an L1 reorg dropping the settlement
+// above L1 finality a restart seeded at resumes derivation as an L1-only
+// restart would, at the batch posted again or else below it.
+func TestBootFromPeersResumedSeedReorged(t *testing.T) {
+	for _, reposted := range []bool{true, false} {
+		t.Run(fmt.Sprint("reposted=", reposted), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			rival := composeRival(c)
+			c.Post(derivertest.Posting{Batch: rival, Applied: []int{0, 1}})
+			f := finalizeHead(t, c)
+			resumed := resume(c, rival)
+			c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+			n, _, fcs := newPeersNode(t, c, c.L1, true)
+			require.NoError(t, n.follower.Boot(t.Context()))
+			again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+			require.NoError(t, again.follower.Boot(t.Context()))
+
+			c.ReorgL1(f.Number)
+			want := rival.Syncs[1]
+			if reposted {
+				c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
+				want = resumed.Syncs[2]
+			}
+			head, err := c.L1.Head(t.Context())
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() { done <- again.follower.Run(ctx) }()
+			require.Eventually(t, func() bool {
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				default:
+				}
+				return again.logged("L1 reorg dropped the resume point") && again.follower.Status().L1Scanned >= head.Number
+			}, 30*time.Second, 5*time.Millisecond)
+			again.requireBlocks(t, want)
+			cancel()
+			<-done
+		})
+	}
+}
+
 // TestBootFromPeersResumedAboveFinality: a batch resuming the settlement
 // that L1's finalized block holds, posted in a later L1 block, rewrites the
 // root a sync from peers reached, whether or not the sync executed its
