@@ -123,9 +123,10 @@ func TestBlindedBeaconBodyJSONRejectsIncompleteAttesterSlashings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
+			encoded := bodyJSONWith(t, body, tc.body)
 			var err error
 			require.NotPanics(t, func() {
-				err = json.Unmarshal([]byte(tc.body), body)
+				err = json.Unmarshal(encoded, body)
 			})
 			require.Error(t, err)
 		})
@@ -174,21 +175,10 @@ func TestBlindedBeaconBodyJSONRejectsNullRequiredFields(t *testing.T) {
 		for _, field := range fields {
 			t.Run(version.String()+"/"+field, func(t *testing.T) {
 				body := NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, version)
-				err := json.Unmarshal([]byte(`{"`+field+`":null}`), body)
+				err := json.Unmarshal(bodyJSONWith(t, body, `{"`+field+`":null}`), body)
 				require.ErrorContains(t, err, "beacon body contains null")
 			})
 		}
-	}
-}
-
-func TestBlindedBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion, clparams.ElectraVersion, clparams.FuluVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			body := NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, version)
-			require.NoError(t, json.Unmarshal([]byte(`{}`), body))
-			_, err := body.HashSSZ()
-			require.NoError(t, err)
-		})
 	}
 }
 
@@ -197,7 +187,7 @@ func TestBlindedBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
 		for _, tc := range incompleteOperationsJSON(version) {
 			t.Run(version.String()+"/"+tc.input, func(t *testing.T) {
 				body := NewBlindedBeaconBody(&clparams.MainnetBeaconConfig, version)
-				require.ErrorContains(t, json.Unmarshal([]byte(tc.input), body), tc.wantErr)
+				require.ErrorContains(t, json.Unmarshal(bodyJSONWith(t, body, tc.input), body), tc.wantErr)
 			})
 		}
 	}
