@@ -17,6 +17,7 @@
 package txpool
 
 import (
+	"slices"
 	"sync"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
@@ -34,8 +35,8 @@ type blobStore struct {
 const blobCellsCacheSize = 256
 
 type blobStoreEntry struct {
-	bundle  PoolBlobBundle
-	txnHash common.Hash
+	bundle    PoolBlobBundle
+	txnHashes []common.Hash
 }
 
 func newBlobStore() *blobStore {
@@ -50,7 +51,7 @@ func (s *blobStore) put(blobHash, txnHash common.Hash, bundle PoolBlobBundle) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.bundles[blobHash] = blobStoreEntry{bundle: bundle, txnHash: txnHash}
+	s.bundles[blobHash] = blobStoreEntry{bundle: bundle, txnHashes: append(s.bundles[blobHash].txnHashes, txnHash)}
 }
 
 func (s *blobStore) remove(txnHash common.Hash, blobHashes []common.Hash) {
@@ -60,10 +61,18 @@ func (s *blobStore) remove(txnHash common.Hash, blobHashes []common.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, h := range blobHashes {
-		if e, ok := s.bundles[h]; ok && e.txnHash == txnHash {
-			delete(s.bundles, h)
-			s.cells.Remove(h)
+		e := s.bundles[h]
+		i := slices.Index(e.txnHashes, txnHash)
+		if i < 0 {
+			continue
 		}
+		e.txnHashes = slices.Delete(e.txnHashes, i, i+1)
+		if len(e.txnHashes) > 0 {
+			s.bundles[h] = e
+			continue
+		}
+		delete(s.bundles, h)
+		s.cells.Remove(h)
 	}
 }
 
