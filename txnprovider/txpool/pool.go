@@ -2274,13 +2274,12 @@ func (p *TxPool) validateCandidate(a *txnAdmission, view *admissionView, cells b
 			if reason := p.validateBlobTxn(a.txn, a.local, view); reason != txpoolcfg.Success {
 				a.reason = reason
 			} else if !a.canReuseSidecarCheck {
-				canReuse := p.frameSidecarRulesStable()
 				if reason := p.validateBlobSidecar(a.txn, cells); reason != txpoolcfg.Success {
 					a.reason = reason
 					a.fixedReason = reason
 					return nil
 				}
-				a.canReuseSidecarCheck = canReuse
+				a.canReuseSidecarCheck = true
 			}
 		}
 		return nil

@@ -88,13 +88,7 @@ func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *T
 }
 
 func TestValidationCellsServedByGetBlobs(t *testing.T) {
-	for _, fork := range []string{"Osaka", "Amsterdam"} {
-		t.Run(fork, func(t *testing.T) { testValidationCellsServedByGetBlobs(t, fork) })
-	}
-}
-
-func testValidationCellsServedByGetBlobs(t *testing.T, fork string) {
-	ctx, pool, slot, txns := newPoolWithBlobTxn(t, fork)
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Osaka")
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
@@ -123,13 +117,7 @@ func TestValidationCachesNoCellsOnBlobHashMismatch(t *testing.T) {
 }
 
 func TestPooledBlobSidecarReuse(t *testing.T) {
-	for _, fork := range []string{"Osaka", "Amsterdam"} {
-		t.Run(fork, func(t *testing.T) { testPooledBlobSidecarReuse(t, fork) })
-	}
-}
-
-func testPooledBlobSidecarReuse(t *testing.T, fork string) {
-	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks[fork])
+	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks["Osaka"])
 	key, keyErr := crypto.GenerateKey()
 	require.NoError(t, keyErr)
 	sender := crypto.PubkeyToAddress(key.PublicKey)

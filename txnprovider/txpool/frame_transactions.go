@@ -192,10 +192,6 @@ func (a *txnAdmission) needsFrameValidation() bool {
 	return a.txn.TxType() == FrameTxnType && a.fixedReason == txpoolcfg.NotSet
 }
 
-func (p *TxPool) frameSidecarRulesStable() bool {
-	return p.isOsaka()
-}
-
 // prepareFrames checks pool policy under the pool lock. It releases the lock
 // for the backend simulation against the captured head and for sidecar matching.
 // applyFrameValidation rechecks the state generation under the lock before
@@ -208,7 +204,7 @@ func (p *TxPool) prepareFrames(ctx context.Context, batch *admissionBatch) uint6
 			continue
 		}
 		a.frame = p.simulateFrameResult(ctx, a.txn, generation, stateBlockHash)
-		if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() && p.frameSidecarRulesStable() {
+		if a.frame.validation != nil && !a.canReuseSidecarCheck && a.txn.HasBlobs() {
 			a.canReuseSidecarCheck = p.reusePooledSidecar(a.txn, batch.cellsByHash)
 		}
 		if a.frame.headChanged && p.waitForStateChange(ctx, generation) {

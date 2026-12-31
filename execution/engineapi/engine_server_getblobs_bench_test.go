@@ -56,7 +56,7 @@ func BenchmarkEngineGetBlobsV3(b *testing.B) {
 	// getBlobs rejects more than 128 hashes per call (-38004), so 128 is the largest payload it serves.
 	const maxBlobs = 128
 
-	ctx, eat, hashes := setupGetBlobsBenchmark(b, maxBlobs, true)
+	ctx, eat, hashes := setupGetBlobsBenchmark(b, maxBlobs)
 
 	require.Eventually(b, func() bool {
 		resp, err := eat.EngineApiClient.GetBlobsV3(ctx, hashes)
@@ -86,13 +86,8 @@ func BenchmarkEngineGetBlobsV3(b *testing.B) {
 }
 
 func BenchmarkEngineGetBlobsV4(b *testing.B) {
-	b.Run("fork=osaka", func(b *testing.B) { benchmarkEngineGetBlobsV4(b, false) })
-	b.Run("fork=amsterdam", func(b *testing.B) { benchmarkEngineGetBlobsV4(b, true) })
-}
-
-func benchmarkEngineGetBlobsV4(b *testing.B, amsterdam bool) {
 	const maxBlobs = 128
-	ctx, eat, hashes := setupGetBlobsBenchmark(b, maxBlobs, amsterdam)
+	ctx, eat, hashes := setupGetBlobsBenchmark(b, maxBlobs)
 	emptySelection := make(hexutil.Bytes, params.CellsPerExtBlob/8)
 	require.Eventually(b, func() bool {
 		resp, err := eat.EngineApiClient.GetBlobsV4(ctx, hashes, emptySelection)
@@ -129,21 +124,11 @@ func benchmarkEngineGetBlobsV4(b *testing.B, amsterdam bool) {
 	}
 }
 
-func setupGetBlobsBenchmark(b *testing.B, blobs int, amsterdam bool) (context.Context, engineapitester.EngineApiTester, []common.Hash) {
+func setupGetBlobsBenchmark(b *testing.B, blobs int) (context.Context, engineapitester.EngineApiTester, []common.Hash) {
 	b.Helper()
 	logger := testlog.Logger(b, log.LvlError)
 	ctx := context.Background()
-	genesis, coinbaseKey, err := engineapitester.DefaultEngineApiTesterGenesis()
-	require.NoError(b, err)
-	if !amsterdam {
-		genesis.Config.AmsterdamTime = nil
-	}
-	eat, err := engineapitester.InitialiseEngineApiTester(ctx, engineapitester.EngineApiTesterInitArgs{
-		Logger:      logger,
-		DataDir:     b.TempDir(),
-		Genesis:     genesis,
-		CoinbaseKey: coinbaseKey,
-	})
+	eat, err := engineapitester.DefaultEngineApiTester(ctx, logger, b.TempDir())
 	require.NoError(b, err)
 	b.Cleanup(func() { require.NoError(b, eat.Close()) })
 
