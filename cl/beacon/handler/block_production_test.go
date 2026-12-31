@@ -2478,11 +2478,7 @@ func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	select {
-	case <-forwardedCh:
-	case <-time.After(time.Second):
-		t.Fatal("signed block was not forwarded")
-	}
+	requireClosedWithin(t, forwardedCh, time.Second, "signed block was not forwarded")
 	for range 32 {
 		handler.forwardPublishedBlockToBuilder(builderURL, block)
 	}
@@ -2513,11 +2509,7 @@ func TestForwardPublishedBlockTrustedReservationSupersedesUnboundClaim(t *testin
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	select {
-	case <-forwarded:
-	case <-time.After(time.Second):
-		t.Fatal("trusted route was not forwarded")
-	}
+	requireClosedWithin(t, forwarded, time.Second, "trusted route was not forwarded")
 	handler.builderRoutes.Complete(blockRoot, builderURL, unboundClaimID, true)
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
 	close(release)
@@ -2612,11 +2604,7 @@ func TestConfiguredBuilderReservationCancelsPreemptedUntrustedHandoff(t *testing
 	handler.forwardPublishedBlockToBuilder("https://untrusted.example", block)
 	requireClosed(t, started, "untrusted builder submission did not start")
 	require.True(t, handler.builderRoutes.Reserve())
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("preempted untrusted handoff retained its builder request")
-	}
+	requireClosedWithin(t, canceled, time.Second, "preempted untrusted handoff retained its builder request")
 	handler.builderRoutes.ReleaseReservation()
 }
 
@@ -2715,11 +2703,7 @@ func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
 	}}
 
 	handler.forwardPublishedBlockToBuilder(firstURL, block)
-	select {
-	case <-firstDone:
-	case <-time.After(time.Second):
-		t.Fatal("unbound route attempts did not finish")
-	}
+	requireClosedWithin(t, firstDone, time.Second, "unbound route attempts did not finish")
 	require.Eventually(t, func() bool {
 		handler.builderRoutes.mu.Lock()
 		defer handler.builderRoutes.mu.Unlock()
@@ -3384,9 +3368,14 @@ func (f *publishedColumnsFixture) custodyColumns(t *testing.T) []uint64 {
 
 func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	t.Helper()
+	requireClosedWithin(t, ch, 5*time.Second, msg)
+}
+
+func requireClosedWithin(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
+	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(timeout):
 		t.Fatal(msg)
 	}
 }
