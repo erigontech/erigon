@@ -171,7 +171,7 @@ type targetStateBuild struct {
 }
 
 // CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
-// this store would not build either.
+// this store never builds, but does not check the build limit.
 func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
 	cached, err := f.cachedTargetCheckpointState(target)
 	if cached == nil {
@@ -189,7 +189,7 @@ func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (
 		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
 	}
 	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
-		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
+		f.Ancestor(target.Root, f.computeStartSlotAtEpoch(finalized.Epoch)).Root != finalized.Root {
 		return nil, targetCheckpointUnavailable("target checkpoint does not descend from finalized checkpoint")
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
@@ -233,7 +233,10 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.getCheckpointState(target)
+	// Finality can advance during the claim.
+	if _, build.err = f.cachedTargetCheckpointState(target); build.err == nil {
+		build.state, build.err = f.getCheckpointState(target)
+	}
 	return build.state, build.err
 }
 

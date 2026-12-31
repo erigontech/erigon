@@ -32,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/cl/monitor"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/lru"
-	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/phase1/network/subnets"
@@ -146,19 +145,15 @@ func claimTargetStateBuild(claims *lru.Cache[targetStateBuildClaim, struct{}], v
 	}
 }
 
-// ignoreIfHeadCanLackSigner ignores a vote whose signer has no key in a head state that does not build on the finalized
-// checkpoint. A validator is active only after its eligibility epoch is finalized, so any other head state has every
-// committee member.
-func ignoreIfHeadCanLackSigner(fc forkchoice.ForkChoiceStorageReader, headState *state.CachingBeaconState, headRoot common.Hash, err error) error {
-	if !errors.Is(err, raw.ErrInvalidValidatorIndex) {
-		return err
-	}
+// requireHeadOnFinalizedChain ignores votes while the published head does not build on the finalized checkpoint, because
+// its registry can give another key for a signer. A validator is active only after its eligibility epoch is finalized, so
+// every other head has the same key for each committee member.
+func requireHeadOnFinalizedChain(fc forkchoice.ForkChoiceStorageReader, headRoot common.Hash, slotsPerEpoch uint64) error {
 	finalized := fc.FinalizedCheckpoint()
-	finalizedSlot := finalized.Epoch * headState.BeaconConfig().SlotsPerEpoch
-	if headState.Slot() < finalizedSlot || fc.Ancestor(headRoot, finalizedSlot).Root != finalized.Root {
-		return fmt.Errorf("%w: %w", ErrIgnore, err)
+	if fc.Ancestor(headRoot, finalized.Epoch*slotsPerEpoch).Root != finalized.Root {
+		return fmt.Errorf("%w: head does not build on the finalized checkpoint", ErrIgnore)
 	}
-	return err
+	return nil
 }
 
 func attestationSignatureData(
@@ -174,11 +169,12 @@ func attestationSignatureData(
 		pubKey common.Bytes48
 	)
 	if err := syncedData.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		// Only finalized deposits create validators, so a head state that has this index has the same key.
-		var err error
+		if err := requireHeadOnFinalizedChain(fc, headRoot, beaconCfg.SlotsPerEpoch); err != nil {
+			return err
+		}
 		pubKeyBytes, err := headState.ValidatorPublicKey(int(validatorIndex))
 		if err != nil {
-			return ignoreIfHeadCanLackSigner(fc, headState, headRoot, fmt.Errorf("unable to get public key: %w", err))
+			return fmt.Errorf("unable to get public key: %w", err)
 		}
 		pubKey = common.Bytes48(pubKeyBytes)
 		domain, err = fork.ComputeDomainAtEpoch(beaconCfg, beaconCfg.DomainBeaconAttester, targetEpoch, headState.GenesisValidatorsRoot())

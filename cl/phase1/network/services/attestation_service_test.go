@@ -993,7 +993,12 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 		return committee, headState.CommitteeCount(epoch), nil
 	}
 	t.addTargetShufflingAncestors(data)
-	t.mockForkChoice.Ancestors[(epoch-1)*t.beaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: common.Hash{0x74}}
+	t.mockForkChoice.AncestorFn = func(root common.Hash, ancestorSlot uint64) forkchoice.ForkChoiceNode {
+		if root == data.BeaconBlockRoot && ancestorSlot == (epoch-1)*t.beaconConfig.SlotsPerEpoch {
+			return forkchoice.ForkChoiceNode{Root: common.Hash{0x74}}
+		}
+		return t.mockForkChoice.Ancestors[ancestorSlot]
+	}
 
 	err = t.attService.ProcessMessage(context.Background(), common.NewUint64(1), &AttestationForGossip{
 		SingleAttestation: singleAttestation,
@@ -1003,22 +1008,26 @@ func (t *attestationTestSuite) TestElectraAttestationRejectsNonMemberBeforeFinal
 	t.Require().NotErrorIs(err, ErrIgnore)
 }
 
-func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) {
+func TestAttestationIsIgnoredIfHeadIsNotOnFinalizedChain(t *testing.T) {
+	saveSignatureGlobals(t)
+	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
 	cfg := forkBoundaryConfig(clparams.ElectraVersion)
 	head := state.New(&cfg)
 	require.NoError(t, head.SetSlot(mockSlot))
+	require.NoError(t, head.AddValidator(solid.NewValidator(), 0))
 	headRoot, finalizedRoot := common.Hash{1}, common.Hash{2}
 	sd := synced_data.NewSyncedDataManager(&cfg, true)
 	require.NoError(t, sd.OnOwnedHeadStateWithBlockRoot(head, headRoot))
 	for _, tc := range []struct {
-		name           string
-		headAncestor   common.Hash
-		finalizedEpoch uint64
-		ignored        bool
+		name         string
+		headAncestor common.Hash
+		attester     uint64
+		want         error
 	}{
-		{name: "head builds on the finalized checkpoint", headAncestor: finalizedRoot, finalizedEpoch: mockEpoch},
-		{name: "head on another branch", headAncestor: common.Hash{3}, finalizedEpoch: mockEpoch, ignored: true},
-		{name: "head state before the finalized checkpoint", headAncestor: finalizedRoot, finalizedEpoch: mockEpoch + 1, ignored: true},
+		{name: "invalid signature", headAncestor: finalizedRoot, want: ErrInvalidBlsSignature},
+		{name: "unknown attester", headAncestor: finalizedRoot, attester: 1, want: raw.ErrInvalidValidatorIndex},
+		{name: "invalid signature on another branch", headAncestor: common.Hash{3}, want: ErrIgnore},
+		{name: "unknown attester on another branch", headAncestor: common.Hash{3}, attester: 1, want: ErrIgnore},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := *attData
@@ -1027,7 +1036,7 @@ func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) 
 			data.Target.Epoch = data.Slot / cfg.SlotsPerEpoch
 			fc := &mock_services.ForkChoiceStorageMock{
 				Headers:                  map[common.Hash]*cltypes.BeaconBlockHeader{data.BeaconBlockRoot: {Slot: data.Slot}},
-				FinalizedCheckpointVal:   solid.Checkpoint{Epoch: tc.finalizedEpoch, Root: finalizedRoot},
+				FinalizedCheckpointVal:   solid.Checkpoint{Epoch: mockEpoch, Root: finalizedRoot},
 				HeadLacksTargetShuffling: true,
 				AncestorFn: func(root common.Hash, _ uint64) forkchoice.ForkChoiceNode {
 					if root == headRoot {
@@ -1040,10 +1049,10 @@ func TestAttesterMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) 
 				aggregateTestNetworkConfig, nil, nil, false)
 
 			err := svc.ProcessMessage(t.Context(), common.NewUint64(1), &AttestationForGossip{
-				SingleAttestation: &solid.SingleAttestation{Data: &data},
+				SingleAttestation: &solid.SingleAttestation{AttesterIndex: tc.attester, Data: &data},
 			})
-			require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
-			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore), "%v", err)
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, errors.Is(tc.want, ErrIgnore), errors.Is(err, ErrIgnore), "%v", err)
 		})
 	}
 }
@@ -1367,7 +1376,7 @@ func (t *attestationTestSuite) TestAttestationKeepsHeadShufflingFastPath() {
 	})
 	t.Require().NoError(err)
 	t.Require().Equal(1, blsCalls)
-	t.Require().Equal(int64(2), t.mockForkChoice.AncestorCalls.Load())
+	t.Require().Equal(int64(3), t.mockForkChoice.AncestorCalls.Load())
 }
 
 func (t *attestationTestSuite) TestElectraAttestationAlreadySeenBeforeTargetAncestor() {

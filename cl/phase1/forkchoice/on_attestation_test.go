@@ -275,10 +275,17 @@ func TestTargetBeaconCommitteeRejectsTargetOutsideFinalizedChain(t *testing.T) {
 	graph := fixture.forkGraph(false)
 	graph.states[fixture.targetRoot] = fixture.targetState
 	store := newAttestationTestStore(t, fixture.cfg, fixture.headState, fixture.headRoot, fixture.attestationSlot, graph)
-	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: common.Hash{0xff}})
+	store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: fixture.targetDependentRoot})
 
 	target := solid.Checkpoint{Epoch: fixture.targetEpoch, Root: fixture.targetRoot}
 	_, err := store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
+		store.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: fixture.targetEpoch - 1, Root: common.Hash{0xff}})
+		return true
+	})
+	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
+	_, err = store.CachedTargetCommittees(target)
 	require.ErrorIs(t, err, ErrTargetCheckpointUnavailable)
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, func() bool {
 		t.Error("a refused target must not use the build claim")
