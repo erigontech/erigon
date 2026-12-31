@@ -353,21 +353,23 @@ func TestSelfLoopFlushKeepsTheSeedOfADroppedWrite(t *testing.T) {
 // TestValidateNowNamesHighestWriterPastAnEstimate: a reader stale against two writers must wait
 // for the higher one, not the first the scan meets.
 func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {
-	be := newDetExecutor(t, 4)
+	// Reader at tx5 so the tx-1 fallback (4) differs from the highest stale
+	// writer (2): a blocker of 2 can only come from naming the writer.
+	be := newDetExecutor(t, 6)
 	estAddr := accounts.InternAddress(common.HexToAddress("0xaa"))
 	slotAddr := accounts.InternAddress(common.HexToAddress("0xbb"))
 	key := accounts.InternKey(common.HexToHash("0x01"))
 	reads := state.ReadSet{}
 	reads.SetHeader(estAddr, state.BalancePath, accounts.NilKey, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
 	reads.SetHeader(slotAddr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
-	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	be.recordReads(state.Version{TxIndex: 5}, &reads)
 	estimate := newWS().bal(estAddr, state.Version{TxIndex: 1}, *uint256.NewInt(5)).build()
 	be.blockState.FlushWrites(estimate, false)
 	stale := newWS().stor(slotAddr, key, state.Version{TxIndex: 2}, *uint256.NewInt(7)).build()
 	be.blockState.FlushWrites(stale, false)
 	be.blockState.MarkWritesValidated(stale, nil)
 
-	valid, blocker := be.validateWithBlocker(3)
+	valid, blocker := be.validateWithBlocker(5)
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "the blocker must be the highest stale writer, not the first one the scan meets")
 }
@@ -437,17 +439,19 @@ func TestValidateNowWaitsForPredecessorWhenAnUnnamedCheckFails(t *testing.T) {
 // TestValidateNowWaitsForTheWriterThatDroppedTheRead: a read whose writer dropped the write on a
 // re-run must wait for that writer, not the whole lower prefix.
 func TestValidateNowWaitsForTheWriterThatDroppedTheRead(t *testing.T) {
-	be := newDetExecutor(t, 4)
+	// Reader at tx5 so the tx-1 fallback (4) differs from the read's own writer
+	// (2): a blocker of 2 can only come from naming the writer that dropped it.
+	be := newDetExecutor(t, 6)
 	addrB := accounts.InternAddress(common.HexToAddress("0xbb"))
 	key := accounts.InternKey(common.HexToHash("0x01"))
 	reads := state.ReadSet{}
 	reads.SetHeader(addrB, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 2}})
-	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	be.recordReads(state.Version{TxIndex: 5}, &reads)
 	low := newWS().stor(addrB, key, state.Version{TxIndex: 0}, *uint256.NewInt(5)).build()
 	be.blockState.FlushWrites(low, false)
 	be.blockState.MarkWritesValidated(low, nil)
 
-	valid, blocker := be.validateWithBlocker(3)
+	valid, blocker := be.validateWithBlocker(5)
 	require.False(t, valid)
 	require.Equal(t, 2, blocker, "a read whose writer dropped the write must wait for that writer")
 }
