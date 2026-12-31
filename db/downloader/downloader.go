@@ -1608,7 +1608,7 @@ func GetMetainfoFromWebseed(
 		return
 	}
 	// One byte over the cap tells an oversized body from one that ends exactly at it.
-	body := &countingReader{r: io.LimitReader(resp.Body, maxWebseedMetainfoSize+1)}
+	body := &io.LimitedReader{R: resp.Body, N: maxWebseedMetainfoSize + 1}
 	tr := io.TeeReader(body, w)
 	dec := bencode.NewDecoder(tr)
 	err = dec.Decode(&mi)
@@ -1619,7 +1619,7 @@ func GetMetainfoFromWebseed(
 	} else {
 		err = fmt.Errorf("decoding metainfo response body: %w", err)
 	}
-	if body.n > maxWebseedMetainfoSize {
+	if body.N == 0 {
 		err = errors.Join(errWebseedMetainfoTooLarge, err)
 	}
 	return
@@ -1638,17 +1638,6 @@ var (
 	// Wraps DeadlineExceeded rather than surfacing the cancellation, which callers treat as shutdown.
 	errMetainfoFetchTimeout = fmt.Errorf("webseed metainfo fetch timed out: %w", context.DeadlineExceeded)
 )
-
-type countingReader struct {
-	r io.Reader
-	n int64
-}
-
-func (me *countingReader) Read(b []byte) (n int, err error) {
-	n, err = me.r.Read(b)
-	me.n += int64(n)
-	return
-}
 
 // Add a torrent with a known info hash. Either someone else made it, or it was on disk. This might
 // be two functions now, the infoHashHint is getting a bit heavy.
