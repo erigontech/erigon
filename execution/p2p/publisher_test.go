@@ -23,7 +23,6 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -32,7 +31,6 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/event"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -48,39 +46,9 @@ func TestPublisher(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pt := newPublisherTest(t)
 		pt.start()
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(1).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(2).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(3).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(4).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(5).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(6).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(7).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-		pt.peerEvent(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(8).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		})
-
+		for i := uint64(1); i <= 8; i++ {
+			sendConnections(t, pt.peerEventStream, PeerIdFromUint64(i))
+		}
 		// we hear about block1 from peers 1,2,3,4
 		header1 := &types.Header{Number: *uint256.NewInt(1)}
 		block1 := types.NewBlockWithHeader(header1, nil)
@@ -91,7 +59,7 @@ func TestPublisher(t *testing.T) {
 			require.Len(t, pt.peerTracker.ListPeersMayMissBlockHash(header1.Hash()), peersCount)
 		}
 		requirePeersMayMissHash(8)
-		pt.newBlockEvent(&DecodedInboundMessage[*eth.NewBlockPacket]{
+		pt.listener.newBlockObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(1),
 			Decoded: &eth.NewBlockPacket{
 				Block: block1,
@@ -99,7 +67,7 @@ func TestPublisher(t *testing.T) {
 			},
 		})
 		requirePeersMayMissHash(7)
-		pt.newBlockEvent(&DecodedInboundMessage[*eth.NewBlockPacket]{
+		pt.listener.newBlockObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockPacket{
 				Block: block1,
@@ -107,7 +75,7 @@ func TestPublisher(t *testing.T) {
 			},
 		})
 		requirePeersMayMissHash(6)
-		pt.newBlockHashesEvent(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
+		pt.listener.newBlockHashesObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(3),
 			Decoded: &eth.NewBlockHashesPacket{
 				{
@@ -117,7 +85,7 @@ func TestPublisher(t *testing.T) {
 			},
 		})
 		requirePeersMayMissHash(5)
-		pt.newBlockHashesEvent(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
+		pt.listener.newBlockHashesObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(4),
 			Decoded: &eth.NewBlockHashesPacket{
 				{
@@ -184,10 +152,7 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 		pt := newPublisherTest(t)
 		pt.start()
 		for i := uint64(1); i <= 3; i++ {
-			pt.peerEvent(&sentryproto.PeerEvent{
-				PeerId:  PeerIdFromUint64(i).H512(),
-				EventId: sentryproto.PeerEvent_Connect,
-			})
+			sendConnections(t, pt.peerEventStream, PeerIdFromUint64(i))
 		}
 
 		pt.sentryClient.EXPECT().
@@ -221,100 +186,37 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 func newPublisherTest(t *testing.T) publisherTest {
 	logger := testlog.Logger(t, log.LvlCrit)
 	ctrl := gomock.NewController(t)
-	peerEventRegistrar := NewMockpeerEventRegistrar(ctrl)
-	peerTracker := NewPeerTracker(logger, peerEventRegistrar, WithPreservingPeerShuffle)
+	listener, peerTracker, stream := newTrackerFixture(t)
 	sentryClient := direct.NewMockSentryClient(ctrl)
 	messageSender := NewMessageSender(sentryClient)
 	publisher := NewPublisher(logger, messageSender, peerTracker)
 	capturedSends := make([]*sentryproto.SendMessageByIdRequest, 0, 1024)
 	test := publisherTest{
-		t:                    t,
-		peerTracker:          peerTracker,
-		peerEventRegistrar:   peerEventRegistrar,
-		publisher:            publisher,
-		peerEventStream:      mockTrackerStream(t, peerEventRegistrar),
-		newBlockHashesStream: make(chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]),
-		newBlockStream:       make(chan *DecodedInboundMessage[*eth.NewBlockPacket]),
-		sentryClient:         sentryClient,
-		capturedSendsPtr:     &capturedSends,
-		capturedSendsMu:      &sync.Mutex{},
+		t:               t,
+		peerTracker:     peerTracker,
+		listener:        listener,
+		publisher:       publisher,
+		peerEventStream: stream,
+
+		sentryClient:     sentryClient,
+		capturedSendsPtr: &capturedSends,
+		capturedSendsMu:  &sync.Mutex{},
 	}
 
-	test.mockNewBlockHashesEvents(test.newBlockHashesStream)
-	test.mockNewBlockEvents(test.newBlockStream)
 	test.captureSends(test.capturedSendsPtr)
 	return test
 }
 
 type publisherTest struct {
-	t                    *testing.T
-	peerTracker          *PeerTracker
-	peerEventRegistrar   *MockpeerEventRegistrar
-	peerEventStream      *libsentry.SentryStreamS[*sentryproto.PeerEvent]
-	newBlockHashesStream chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]
-	newBlockStream       chan *DecodedInboundMessage[*eth.NewBlockPacket]
-	sentryClient         *direct.MockSentryClient
-	capturedSendsPtr     *[]*sentryproto.SendMessageByIdRequest
-	capturedSendsMu      *sync.Mutex
-	publisher            *Publisher
-}
+	t               *testing.T
+	peerTracker     *PeerTracker
+	listener        *MessageListener
+	peerEventStream *libsentry.SentryStreamS[*sentryproto.PeerEvent]
 
-func (pt publisherTest) peerEvent(e *sentryproto.PeerEvent) {
-	require.NoError(pt.t, pt.peerEventStream.Send(e))
-}
-
-func (pt publisherTest) mockNewBlockHashesEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
-	pt.peerEventRegistrar.EXPECT().
-		RegisterNewBlockHashesObserver(gomock.Any()).
-		DoAndReturn(
-			func(observer event.Observer[*DecodedInboundMessage[*eth.NewBlockHashesPacket]]) UnregisterFunc {
-				ctx, cancel := context.WithCancel(context.Background())
-				go func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case event := <-events:
-							observer(event)
-						}
-					}
-				}()
-
-				return UnregisterFunc(cancel)
-			},
-		).
-		Times(1)
-}
-
-func (pt publisherTest) newBlockHashesEvent(e *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
-	sendEvent(pt.t.Context(), pt.t, pt.newBlockHashesStream, e)
-}
-
-func (pt publisherTest) mockNewBlockEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockPacket]) {
-	pt.peerEventRegistrar.EXPECT().
-		RegisterNewBlockObserver(gomock.Any()).
-		DoAndReturn(
-			func(observer event.Observer[*DecodedInboundMessage[*eth.NewBlockPacket]]) UnregisterFunc {
-				ctx, cancel := context.WithCancel(context.Background())
-				go func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case event := <-events:
-							observer(event)
-						}
-					}
-				}()
-
-				return UnregisterFunc(cancel)
-			},
-		).
-		Times(1)
-}
-
-func (pt publisherTest) newBlockEvent(e *DecodedInboundMessage[*eth.NewBlockPacket]) {
-	sendEvent(pt.t.Context(), pt.t, pt.newBlockStream, e)
+	sentryClient     *direct.MockSentryClient
+	capturedSendsPtr *[]*sentryproto.SendMessageByIdRequest
+	capturedSendsMu  *sync.Mutex
+	publisher        *Publisher
 }
 
 func (pt publisherTest) captureSends(sends *[]*sentryproto.SendMessageByIdRequest) {
@@ -345,17 +247,6 @@ func (pt publisherTest) start() {
 	eg.Go(func() error { return pt.peerTracker.Run(ctx) })
 	eg.Go(func() error { return pt.publisher.Run(ctx) })
 	pt.t.Cleanup(func() { require.ErrorIs(pt.t, eg.Wait(), context.Canceled) })
-}
-
-func sendEvent[T any](ctx context.Context, t *testing.T, ch chan T, e T) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-
-	select {
-	case <-ctx.Done():
-		require.FailNow(t, "send timed out")
-	case ch <- e: // no-op
-	}
 }
 
 func TestPublisherDropsTasksOnFullQueueWithoutPanic(t *testing.T) {

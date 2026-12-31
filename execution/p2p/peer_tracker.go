@@ -28,7 +28,7 @@ import (
 	"github.com/erigontech/erigon/p2p/protocols/eth"
 )
 
-func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, opts ...PeerTrackerOption) *PeerTracker {
+func NewPeerTracker(logger log.Logger, listener *MessageListener, opts ...PeerTrackerOption) *PeerTracker {
 	previous, err := simplelru.NewLRU[PeerId, *peerSyncProgress](1024, nil)
 	if err != nil {
 		panic(err)
@@ -43,7 +43,7 @@ func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, op
 		withdrawnIdle:           idle,
 		previousProgress:        previous,
 		logger:                  logger,
-		peerEventRegistrar:      peerEventRegistrar,
+		listener:                listener,
 		peerSyncProgresses:      map[PeerId]*peerSyncProgress{},
 		peerKnownBlockAnnounces: map[PeerId]simplelru.LRUCache[common.Hash, struct{}]{},
 		peerShuffle:             RandPeerShuffle,
@@ -58,7 +58,7 @@ func NewPeerTracker(logger log.Logger, peerEventRegistrar peerEventRegistrar, op
 
 type PeerTracker struct {
 	logger                  log.Logger
-	peerEventRegistrar      peerEventRegistrar
+	listener                *MessageListener
 	mu                      sync.Mutex
 	peerSyncProgresses      map[PeerId]*peerSyncProgress
 	withdrawnIdle           *simplelru.LRU[PeerId, struct{}]
@@ -70,13 +70,13 @@ type PeerTracker struct {
 func (pt *PeerTracker) Run(ctx context.Context) error {
 	pt.logger.Info(peerTrackerLogPrefix("running peer tracker component"))
 
-	peerEventUnreg := pt.peerEventRegistrar.RegisterPeerTracker(ctx, pt)
+	peerEventUnreg := pt.listener.RegisterPeerTracker(ctx, pt)
 	defer peerEventUnreg()
 
-	hashAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
+	hashAnnouncesUnreg := pt.listener.RegisterNewBlockHashesObserver(newBlockHashAnnouncesObserver(pt))
 	defer hashAnnouncesUnreg()
 
-	blockAnnouncesUnreg := pt.peerEventRegistrar.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
+	blockAnnouncesUnreg := pt.listener.RegisterNewBlockObserver(newBlockAnnouncesObserver(pt))
 	defer blockAnnouncesUnreg()
 
 	<-ctx.Done()
@@ -192,13 +192,6 @@ func (pt *PeerTracker) progress(id PeerId) *peerSyncProgress {
 	}
 	p, _ := pt.previousProgress.Get(id)
 	return p
-}
-
-func (pt *PeerTracker) PeerDisconnected(peerId *PeerId) {
-	pt.mu.Lock()
-	defer pt.mu.Unlock()
-
-	pt.peerDisconnected(peerId)
 }
 
 func (pt *PeerTracker) peerDisconnected(peerId *PeerId) {

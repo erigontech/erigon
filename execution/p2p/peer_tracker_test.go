@@ -23,14 +23,12 @@ import (
 	"slices"
 	"testing"
 	"testing/synctest"
-	"time"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
-	"go.uber.org/mock/gomock"
 
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/event"
+
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/testlog"
 	"github.com/erigontech/erigon/execution/types"
@@ -42,8 +40,7 @@ import (
 func TestPeerTracker(t *testing.T) {
 	t.Parallel()
 
-	test := newPeerTrackerTest(t)
-	peerTracker := test.peerTracker
+	peerTracker := newPeerTrackerTest(t)
 	peerIds := peerTracker.ListPeersMayHaveBlockNum(100)
 	require.Empty(t, peerIds)
 
@@ -73,7 +70,7 @@ func TestPeerTracker(t *testing.T) {
 	require.Equal(t, PeerIdFromUint64(1), peerIds[0])
 	require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 
-	peerTracker.PeerDisconnected(PeerIdFromUint64(2))
+	peerTracker.peerDisconnected(PeerIdFromUint64(2))
 	peerIds = peerTracker.ListPeersMayHaveBlockNum(100)
 	require.Len(t, peerIds, 1)
 	require.Equal(t, PeerIdFromUint64(1), peerIds[0])
@@ -102,13 +99,13 @@ func TestPeerTracker(t *testing.T) {
 
 func TestPeerTrackerBALStateRemovedOnDisconnect(t *testing.T) {
 	t.Parallel()
-	test := newPeerTrackerTest(t)
+	peerTracker := newPeerTrackerTest(t)
 	peerID := PeerIdFromUint64(1)
-	test.peerTracker.PeerConnected(peerID)
-	test.peerTracker.BALNumMissing(peerID, 100)
-	require.False(t, test.peerTracker.PeerMayHaveBALNum(peerID, 100))
-	test.peerTracker.PeerDisconnected(peerID)
-	require.True(t, test.peerTracker.PeerMayHaveBALNum(peerID, 100))
+	peerTracker.PeerConnected(peerID)
+	peerTracker.BALNumMissing(peerID, 100)
+	require.False(t, peerTracker.PeerMayHaveBALNum(peerID, 100))
+	peerTracker.peerDisconnected(peerID)
+	require.True(t, peerTracker.PeerMayHaveBALNum(peerID, 100))
 }
 
 func TestPeerTrackerPeerEventObserver(t *testing.T) {
@@ -118,25 +115,10 @@ func TestPeerTrackerPeerEventObserver(t *testing.T) {
 		alreadyConnectedPeerEnode := "enode://c87922d094c326ca660248b48cf1aa6d0ec6eb3a572c5cb64152008c1e3c8d67f5d9b66df427883aae6b01383c8cc56027eaf7e6062c9b191663076ad397b1e5@194.233.65.96:30303"
 		alreadyConnectedPeerId, err := PeerIdFromEnode(alreadyConnectedPeerEnode)
 		require.NoError(t, err)
-		newBlockHashesStream := make(chan *DecodedInboundMessage[*eth.NewBlockHashesPacket])
-		newBlocksStream := make(chan *DecodedInboundMessage[*eth.NewBlockPacket])
-		test := newPeerTrackerTest(t)
-		peerEventsStream := mockTrackerStream(t, test.peerEventRegistrar)
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{PeerId: alreadyConnectedPeerId.H512(), EventId: sentryproto.PeerEvent_Connect}))
-		test.mockNewBlockHashesEvents(newBlockHashesStream)
-		test.mockNewBlockEvents(newBlocksStream)
-		peerTracker := test.peerTracker
-		test.start()
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(1).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(2).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
+		_, peerTracker, peerEventsStream := newTrackerFixture(t)
+		sendConnections(t, peerEventsStream, alreadyConnectedPeerId)
+		startTracker(t, peerTracker)
+		sendConnections(t, peerEventsStream, PeerIdFromUint64(1), PeerIdFromUint64(2))
 		synctest.Wait()
 		peerIds := peerTracker.ListPeersMayHaveBlockNum(100)
 		require.Len(t, peerIds, 3)
@@ -163,24 +145,9 @@ func TestPeerTrackerNewBlockHashesObserver(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		newBlockHashesStream := make(chan *DecodedInboundMessage[*eth.NewBlockHashesPacket])
-		newBlocksStream := make(chan *DecodedInboundMessage[*eth.NewBlockPacket])
-		test := newPeerTrackerTest(t)
-		peerEventsStream := mockTrackerStream(t, test.peerEventRegistrar)
-		test.mockNewBlockHashesEvents(newBlockHashesStream)
-		test.mockNewBlockEvents(newBlocksStream)
-		peerTracker := test.peerTracker
-		test.start()
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(1).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(2).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
+		listener, peerTracker, peerEventsStream := newTrackerFixture(t)
+		startTracker(t, peerTracker)
+		sendConnections(t, peerEventsStream, PeerIdFromUint64(1), PeerIdFromUint64(2))
 		synctest.Wait()
 		peerIds := peerTracker.ListPeersMayMissBlockHash(common.HexToHash("0x0"))
 		require.Len(t, peerIds, 2)
@@ -188,7 +155,7 @@ func TestPeerTrackerNewBlockHashesObserver(t *testing.T) {
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])
 		require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 
-		send(t.Context(), t, newBlockHashesStream, &DecodedInboundMessage[*eth.NewBlockHashesPacket]{
+		listener.newBlockHashesObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockHashesPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockHashesPacket{
 				{
@@ -209,24 +176,9 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 	t.Parallel()
 
 	synctest.Test(t, func(t *testing.T) {
-		newBlockHashesStream := make(chan *DecodedInboundMessage[*eth.NewBlockHashesPacket])
-		newBlocksStream := make(chan *DecodedInboundMessage[*eth.NewBlockPacket])
-		test := newPeerTrackerTest(t)
-		peerEventsStream := mockTrackerStream(t, test.peerEventRegistrar)
-		test.mockNewBlockHashesEvents(newBlockHashesStream)
-		test.mockNewBlockEvents(newBlocksStream)
-		peerTracker := test.peerTracker
-		test.start()
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(1).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
-		require.NoError(t, peerEventsStream.Send(&sentryproto.PeerEvent{
-			PeerId:  PeerIdFromUint64(2).H512(),
-			EventId: sentryproto.PeerEvent_Connect,
-		}))
-
+		listener, peerTracker, peerEventsStream := newTrackerFixture(t)
+		startTracker(t, peerTracker)
+		sendConnections(t, peerEventsStream, PeerIdFromUint64(1), PeerIdFromUint64(2))
 		header := &types.Header{Number: *uint256.NewInt(123)}
 		synctest.Wait()
 		peerIds := peerTracker.ListPeersMayMissBlockHash(header.Hash())
@@ -235,7 +187,7 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])
 		require.Equal(t, PeerIdFromUint64(2), peerIds[1])
 
-		send(t.Context(), t, newBlocksStream, &DecodedInboundMessage[*eth.NewBlockPacket]{
+		listener.newBlockObservers.NotifySync(&DecodedInboundMessage[*eth.NewBlockPacket]{
 			PeerId: PeerIdFromUint64(2),
 			Decoded: &eth.NewBlockPacket{
 				Block: types.NewBlockWithHeader(header, nil),
@@ -249,84 +201,25 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 	})
 }
 
-func newPeerTrackerTest(t *testing.T) *peerTrackerTest {
-	logger := testlog.Logger(t, log.LvlCrit)
-	ctrl := gomock.NewController(t)
-	peerEventRegistrar := NewMockpeerEventRegistrar(ctrl)
-	peerTracker := NewPeerTracker(logger, peerEventRegistrar, WithPreservingPeerShuffle)
-	return &peerTrackerTest{
-		t:                  t,
-		peerTracker:        peerTracker,
-		peerEventRegistrar: peerEventRegistrar,
-	}
+func newPeerTrackerTest(t *testing.T) *PeerTracker {
+	return NewPeerTracker(testlog.Logger(t, log.LvlCrit), nil, WithPreservingPeerShuffle)
 }
 
-type peerTrackerTest struct {
-	t                  *testing.T
-	peerTracker        *PeerTracker
-	peerEventRegistrar *MockpeerEventRegistrar
+func startTracker(t *testing.T, tracker *PeerTracker) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- tracker.Run(t.Context()) }()
+	t.Cleanup(func() { require.ErrorIs(t, <-done, context.Canceled) })
 }
 
-func mockTrackerStream(t *testing.T, registrar *MockpeerEventRegistrar) *libsentry.SentryStreamS[*sentryproto.PeerEvent] {
+func newTrackerFixture(t *testing.T) (*MessageListener, *PeerTracker, *libsentry.SentryStreamS[*sentryproto.PeerEvent]) {
 	t.Helper()
 	listener := newMessageListenerTest(t)
 	t.Cleanup(listener.ctxCancel)
 	stream := expectPeerStream(t, listener.sentryClient)
 	listener.mockSentryStreams()
-	registrar.EXPECT().RegisterPeerTracker(gomock.Any(), gomock.Any()).DoAndReturn(listener.messageListener.RegisterPeerTracker)
-	return stream
-}
-
-func (ptt *peerTrackerTest) mockNewBlockHashesEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockHashesPacket]) {
-	ptt.peerEventRegistrar.EXPECT().
-		RegisterNewBlockHashesObserver(gomock.Any()).
-		DoAndReturn(
-			func(observer event.Observer[*DecodedInboundMessage[*eth.NewBlockHashesPacket]]) UnregisterFunc {
-				ctx, cancel := context.WithCancel(context.Background())
-				go func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case event := <-events:
-							observer(event)
-						}
-					}
-				}()
-
-				return UnregisterFunc(cancel)
-			},
-		).
-		Times(1)
-}
-
-func (ptt *peerTrackerTest) mockNewBlockEvents(events <-chan *DecodedInboundMessage[*eth.NewBlockPacket]) {
-	ptt.peerEventRegistrar.EXPECT().
-		RegisterNewBlockObserver(gomock.Any()).
-		DoAndReturn(
-			func(observer event.Observer[*DecodedInboundMessage[*eth.NewBlockPacket]]) UnregisterFunc {
-				ctx, cancel := context.WithCancel(context.Background())
-				go func() {
-					for {
-						select {
-						case <-ctx.Done():
-							return
-						case event := <-events:
-							observer(event)
-						}
-					}
-				}()
-
-				return UnregisterFunc(cancel)
-			},
-		).
-		Times(1)
-}
-
-func (ptt *peerTrackerTest) start() {
-	done := make(chan error, 1)
-	go func() { done <- ptt.peerTracker.Run(ptt.t.Context()) }()
-	ptt.t.Cleanup(func() { require.ErrorIs(ptt.t, <-done, context.Canceled) })
+	tracker := NewPeerTracker(listener.logger, listener.messageListener, WithPreservingPeerShuffle)
+	return listener.messageListener, tracker, stream
 }
 
 // sortPeerIdsAssumingUints is a hacky way for us to sort peer ids in tests - assuming they are all created
@@ -340,19 +233,8 @@ func sortPeerIdsAssumingUints(peerIds []*PeerId) {
 	})
 }
 
-func send[T any](ctx context.Context, t *testing.T, ch chan T, e T) {
-	ctx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-
-	select {
-	case <-ctx.Done():
-		require.FailNow(t, "send timed out")
-	case ch <- e: // no-op
-	}
-}
-
 func TestPeerTrackerInterruptedReplay(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	first, second := PeerIdFromUint64(1), PeerIdFromUint64(2)
 	pt.PeerConnected(first)
 	pt.PeerConnected(second)
@@ -364,13 +246,13 @@ func TestPeerTrackerInterruptedReplay(t *testing.T) {
 	pt.PeerConnected(second)
 	require.Empty(t, pt.ListPeersMayHaveBlockNum(100))
 	require.Equal(t, []*PeerId{second}, pt.ListPeersMayHaveBlockNum(49))
-	pt.PeerDisconnected(second)
+	pt.peerDisconnected(second)
 	pt.PeerConnected(second)
 	require.Equal(t, []*PeerId{second}, pt.ListPeersMayHaveBlockNum(100))
 }
 
 func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
 	pt.PeerConnected(old)
 	pt.PeerConnected(fresh)
@@ -391,7 +273,7 @@ func TestPeerTrackerInterruptedReplayRanges(t *testing.T) {
 }
 
 func TestPeerTrackerCarriesBALOnlyAcrossDisjointReplays(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	old, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2)
 	pt.PeerConnected(old)
 	pt.BALNumMissing(old, 100)
@@ -404,7 +286,7 @@ func TestPeerTrackerCarriesBALOnlyAcrossDisjointReplays(t *testing.T) {
 }
 
 func TestPeerTrackerInterruptedReplayLateReport(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	first, late, bal := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
 	pt.PeerConnected(first)
 	pt.PeerConnected(late)
@@ -422,7 +304,7 @@ func TestPeerTrackerInterruptedReplayLateReport(t *testing.T) {
 }
 
 func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	id, hash := PeerIdFromUint64(1), common.Hash{1}
 	pt.PeerConnected(id)
 	pt.BlockHashPresent(id, hash)
@@ -438,7 +320,7 @@ func TestPeerTrackerFirstMissingReportDuringReplay(t *testing.T) {
 }
 
 func TestPeerTrackerReplayHistoryBound(t *testing.T) {
-	pt := newPeerTrackerTest(t).peerTracker
+	pt := newPeerTrackerTest(t)
 	report := func(i uint64, missing bool) {
 		id := PeerIdFromUint64(i)
 		pt.PeerConnected(id)

@@ -296,12 +296,8 @@ func (tft *trackingFetcherTest) run(f func(ctx context.Context, t *testing.T)) {
 		require.Eventually(tft.t, done.Load, time.Second, 5*time.Millisecond)
 	}()
 	waitCond := func() bool {
-		// wait for the tracker to be initialised before simulating peer events,
-		// otherwise the tests may be flake-y because simulated test events in each test
-		// may be consumed by the listener background loop before the tracker has
-		// registered its peer event observer which makes the test unreliable
-		// == 2 since there is one for the background loop and one for the new observer with replay=true
-		return tft.peerEventsSubsCount() == 2
+		// Only the tracker needs peer events. The inbound listener has no observer.
+		return tft.peerEventsSubsCount() == 1
 	}
 	require.Eventually(tft.t, waitCond, time.Second, 100*time.Millisecond, "expected peer tracker to be initialised")
 

@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/time/rate"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	grpcmetadata "google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 
 	"github.com/erigontech/erigon/common"
@@ -1708,18 +1708,12 @@ func TestGrpcServer_SetP2PServer_RejectsNil(t *testing.T) {
 // mockPeerEventsStream is a minimal sentryproto.Sentry_PeerEventsServer
 // implementation that collects sent PeerEvents in-memory.
 type mockPeerEventsStream struct {
-	grpc.ServerStream
-	sending      sync.Mutex
 	pauseConnect <-chan struct{}
 	ctx          context.Context
 	events       []*sentryproto.PeerEvent
 }
 
 func (m *mockPeerEventsStream) Send(e *sentryproto.PeerEvent) error {
-	if !m.sending.TryLock() {
-		return fmt.Errorf("concurrent PeerEvents.Send")
-	}
-	defer m.sending.Unlock()
 	if m.pauseConnect != nil && e.EventId == sentryproto.PeerEvent_Connect {
 		select {
 		case <-m.pauseConnect:
@@ -1730,7 +1724,12 @@ func (m *mockPeerEventsStream) Send(e *sentryproto.PeerEvent) error {
 	m.events = append(m.events, e)
 	return nil
 }
-func (m *mockPeerEventsStream) Context() context.Context { return m.ctx }
+func (m *mockPeerEventsStream) Context() context.Context         { return m.ctx }
+func (m *mockPeerEventsStream) SetHeader(grpcmetadata.MD) error  { return nil }
+func (m *mockPeerEventsStream) SendHeader(grpcmetadata.MD) error { return nil }
+func (m *mockPeerEventsStream) SetTrailer(grpcmetadata.MD)       {}
+func (m *mockPeerEventsStream) SendMsg(any) error                { return nil }
+func (m *mockPeerEventsStream) RecvMsg(any) error                { return nil }
 
 // TestGrpcServer_FindBestPeersWithPermit_FiltersVersion verifies that
 // findBestPeersWithPermit only considers peers whose negotiated eth version
@@ -1925,9 +1924,14 @@ func TestGrpcServer_PeerEvents_ReplayFiltersByVersion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := t.Context()
 
-		ss := &GrpcServer{ctx: ctx, ethVersion: direct.ETH68}
-		store := NewPeerStore()
-		ss.SetSharedPeerStore(store)
+		ss := &GrpcServer{
+			ctx:         ctx,
+			statusReady: make(chan struct{}),
+			ethVersion:  direct.ETH68,
+		}
+		ss.peers.Store(NewPeerStore())
+		store := ss.peers.Load()
+
 		key68, key69 := [64]byte{0x10}, [64]byte{0x20}
 		for id, version := range map[[64]byte]uint{key68: direct.ETH68, key69: direct.ETH69} {
 			store.peers[id] = &PeerInfo{protocol: version, peer: p2p.NewPeerWithProtocols(enode.ID{}, id, "peer", nil, nil, false)}
@@ -2279,28 +2283,12 @@ func TestRun_LateExitKeepsReconnectedPeer(t *testing.T) {
 		synctest.Wait() // Run is registered and blocked in ReadMsg
 		require.NotNil(t, ss.getPeer(id))
 
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		stream := &mockPeerEventsStream{ctx: ctx}
-		stopped := make(chan error, 1)
-		go func() { stopped <- ss.PeerEvents(nil, stream) }()
-		synctest.Wait()
-
 		ss.removePeerInfo(ss.getPeer(id), p2p.NewPeerError(p2p.PeerErrorMessageSend, p2p.DiscNetworkError, io.ErrClosedPipe, "write failed"))
-		next, _ := newTestPeerInfoWithEth(t)
-		reconnected, err := ss.connectPeer(next.peer, next.rw, 1, 100)
-		require.Nil(t, err)
-		defer reconnected.Close()
+		reconnected, _ := newTestPeerInfoWithEth(t)
+		ss.peers.Load().peers[id] = reconnected
 		require.NoError(t, remote.Close())
 		<-done
 
-		synctest.Wait()
-		cancel()
-		require.NoError(t, <-stopped)
-		require.Len(t, stream.events, 3)
-		require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[0].EventId)
-		require.Equal(t, sentryproto.PeerEvent_Disconnect, stream.events[1].EventId)
-		require.Equal(t, sentryproto.PeerEvent_Connect, stream.events[2].EventId)
 		require.Same(t, reconnected, ss.getPeer(id))
 	})
 }

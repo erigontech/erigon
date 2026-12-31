@@ -55,22 +55,17 @@ type UnregisterFunc = event.UnregisterFunc
 
 type RegisterOpt func(*registerOptions)
 
-func WithReplayConnected(ctx context.Context) RegisterOpt {
+// WithReplayConnected reports the peers still connected through other sentries
+// before delivering the first valid event of a replacement stream.
+func WithReplayConnected(ctx context.Context, reset func(map[PeerId]int)) RegisterOpt {
 	return func(opts *registerOptions) {
-		opts.replayConnectedCtx = ctx
+		opts.ctx, opts.reset = ctx, reset
 	}
 }
 
 type registerOptions struct {
-	replayConnectedCtx context.Context
-}
-
-func applyRegisterOptions(opts []RegisterOpt) *registerOptions {
-	defaultOptions := &registerOptions{}
-	for _, opt := range opts {
-		opt(defaultOptions)
-	}
-	return defaultOptions
+	ctx   context.Context
+	reset func(map[PeerId]int)
 }
 
 func NewMessageListener(
@@ -89,6 +84,7 @@ func NewMessageListener(
 		blockHeadersObservers:     event.NewObservers[*DecodedInboundMessage[*eth.BlockHeadersPacket66]](),
 		blockBodiesObservers:      event.NewObservers[*DecodedInboundMessage[BlockBodiesEnvelope]](),
 		blockAccessListsObservers: event.NewObservers[*DecodedInboundMessage[BlockAccessListsEnvelope]](),
+		peerEventsRequested:       make(chan struct{}),
 		peerEventObservers:        event.NewObservers[*sentryproto.PeerEvent](),
 	}
 }
@@ -104,26 +100,22 @@ type MessageListener struct {
 	blockBodiesObservers      *event.Observers[*DecodedInboundMessage[BlockBodiesEnvelope]]
 	blockAccessListsObservers *event.Observers[*DecodedInboundMessage[BlockAccessListsEnvelope]]
 	peerEventObservers        *event.Observers[*sentryproto.PeerEvent]
-	stopWg                    sync.WaitGroup
+	peerEventsRequested       chan struct{}
+	requestPeerEvents         sync.Once
 }
 
 func (ml *MessageListener) Run(ctx context.Context) error {
 	ml.logger.Info(messageListenerLogPrefix("running p2p message listener component"))
 
-	backgroundLoops := []func(ctx context.Context){
-		ml.listenInboundMessages,
-		ml.listenPeerEventsBackground,
+	var wg sync.WaitGroup
+	wg.Go(func() { ml.listenInboundMessages(ctx) })
+	select {
+	case <-ml.peerEventsRequested:
+		ml.listenPeerEventsBackground(ctx)
+	case <-ctx.Done():
 	}
-
-	for _, loop := range backgroundLoops {
-		ml.stopWg.Go(func() {
-			loop(ctx)
-		})
-	}
-
-	<-ctx.Done()
-	// once context has been cancelled wait for the background loops to stop
-	ml.stopWg.Wait()
+	wg.Wait()
+	ml.peerEventObservers.Close()
 
 	// Unregister the inbound message observers.
 	ml.newBlockObservers.Close()
@@ -155,25 +147,43 @@ func (ml *MessageListener) RegisterBlockAccessListsObserver(observer event.Obser
 }
 
 func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*sentryproto.PeerEvent], opts ...RegisterOpt) UnregisterFunc {
-	options := applyRegisterOptions(opts)
-	if options.replayConnectedCtx == nil {
-		return ml.peerEventObservers.Register(observer)
+	var options registerOptions
+	for _, opt := range opts {
+		opt(&options)
 	}
-	ctx, cancel := context.WithCancel(options.replayConnectedCtx)
-	// Public observers may unregister themselves from inside the callback.
-	go ml.listenPeerEvents(ctx, ml.sentryClient, uuid.New().String(), func(_ context.Context, msg *sentryproto.PeerEvent) error {
-		observer(msg)
-		return nil
-	})
+	if options.reset == nil {
+		unregister := ml.peerEventObservers.Register(observer)
+		ml.requestPeerEvents.Do(func() { close(ml.peerEventsRequested) })
+		return unregister
+	}
+	ctx, cancel := context.WithCancel(options.ctx)
+	// A public callback can unregister itself, so it cannot wait for its own loop.
+	ml.trackPeerSources(ctx, new(sync.Mutex), options.reset, observer)
 	return UnregisterFunc(cancel)
 }
 
-// The tracker lock covers both source membership and the peers visible to readers.
 func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTracker) UnregisterFunc {
 	ctx, cancel := context.WithCancel(ctx)
+	wait := ml.trackPeerSources(ctx, &pt.mu, pt.resetPeers, func(msg *sentryproto.PeerEvent) {
+		id := PeerIdFromH512(msg.PeerId)
+		if msg.EventId == sentryproto.PeerEvent_Connect {
+			pt.peerConnected(id)
+		} else {
+			pt.peerDisconnected(id)
+		}
+	})
+	return func() {
+		cancel()
+		wait()
+	}
+}
+
+// The tracker shares its lock with replay so readers see the first event and
+// source withdrawal together. Public observers have their own lock.
+func (ml *MessageListener) trackPeerSources(ctx context.Context, mu *sync.Mutex, reset func(map[PeerId]int), observer event.Observer[*sentryproto.PeerEvent]) func() {
 	counts := make(map[PeerId]int)
 	var wg sync.WaitGroup
-	for _, source := range libsentry.PeerEventSources(ml.sentryClient) {
+	for _, source := range libsentry.Sources(ml.sentryClient) {
 		live := make(map[PeerId]bool)
 		drop := func(id PeerId) {
 			delete(live, id)
@@ -186,51 +196,59 @@ func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTrac
 			for id := range live {
 				drop(id)
 			}
-			pt.resetPeers(counts)
+			reset(counts)
 		}
 
 		var current <-chan struct{}
 		var replaced chan struct{}
 		handle := func(streamCtx context.Context, msg *sentryproto.PeerEvent) error {
 			id := *PeerIdFromH512(msg.PeerId)
-			pt.mu.Lock()
-			defer pt.mu.Unlock()
-			if current != streamCtx.Done() {
+			mu.Lock()
+			defer mu.Unlock()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			ended := streamCtx.Done()
+			if current != ended {
 				// Replace this source and apply its first usable event atomically.
+				// Stop the previous waiter promptly during rapid reconnects.
 				if replaced != nil {
 					close(replaced)
 				}
-				ended := streamCtx.Done()
 				current = ended
 				stop := make(chan struct{})
 				replaced = stop
-				withdraw()
 				wg.Go(func() {
 					<-ended
 					select {
 					case <-ctx.Done():
 					case <-stop:
 					case <-time.After(10 * time.Second):
-						pt.mu.Lock()
-						defer pt.mu.Unlock()
-						if replaced == stop {
+						mu.Lock()
+						defer mu.Unlock()
+						// Replacement and expiry can race after the timer fires.
+						if current == ended && ctx.Err() == nil {
 							withdraw()
 						}
 					}
 				})
+				withdraw()
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 			}
 			switch msg.EventId {
 			case sentryproto.PeerEvent_Connect:
 				if !live[id] {
 					live[id] = true
 					counts[id]++
-					pt.peerConnected(&id)
+					observer(msg)
 				}
 			case sentryproto.PeerEvent_Disconnect:
 				if live[id] {
 					drop(id)
 					if counts[id] == 0 {
-						pt.peerDisconnected(&id)
+						observer(msg)
 					}
 				}
 			}
@@ -238,10 +256,7 @@ func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTrac
 		}
 		wg.Go(func() { ml.listenPeerEvents(ctx, source, uuid.New().String(), handle) })
 	}
-	return func() {
-		cancel()
-		wg.Wait()
-	}
+	return wg.Wait
 }
 
 func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
@@ -275,7 +290,7 @@ func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
 	}
 	// A slow handshake must not block replies from another sentry.
 	var wg sync.WaitGroup
-	for _, source := range libsentry.PeerEventSources(ml.sentryClient) {
+	for _, source := range libsentry.Sources(ml.sentryClient) {
 		wg.Go(func() { streamMessages(ctx, ml, source, "InboundMessages", streamFactory, handle) })
 	}
 	wg.Wait()
@@ -413,12 +428,7 @@ func handleInboundMessageDecodeError(
 	}
 
 	logger.Debug(messageListenerLogPrefix("penalizing peer - invalid rlp"), "peerId", peerId, "err", err)
-	// Penalization reaches all sentries. Bound the wait before reading the next reply.
-	penaltyCtx, cancel := context.WithTimeout(ctx, time.Second)
-	defer cancel()
-	if penalizeErr := peerPenalizer.Penalize(penaltyCtx, peerId); penalizeErr != nil {
-		return fmt.Errorf("%w: %w", penalizeErr, err)
-	}
+	peerPenalizer.penalizeAsync(ctx, peerId, logger)
 	return err
 }
 
