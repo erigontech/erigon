@@ -220,7 +220,7 @@ func TestResolverKeepsCallerView(t *testing.T) {
 // is being resolved: the request must keep answering from the generation it
 // pinned, so the block it resolves stays one its state view can serve.
 func TestStateEndpointsPinTheOverlayOnce(t *testing.T) {
-	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	overlayHead := rpc.BlockNumberOrHashWithNumber(overlayRaceChainSize + 1)
 	addr := common.Address{1}
 
 	for _, tc := range []struct {
@@ -228,15 +228,15 @@ func TestStateEndpointsPinTheOverlayOnce(t *testing.T) {
 		call func(*APIImpl, *execmoduletester.ExecModuleTester) error
 	}{
 		{"eth_getBalance", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
-			_, err := api.GetBalance(m.Ctx, addr, &latest)
+			_, err := api.GetBalance(m.Ctx, addr, &overlayHead)
 			return err
 		}},
 		{"eth_getAccountInfo", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
-			_, err := api.GetAccountInfo(m.Ctx, addr, &latest)
+			_, err := api.GetAccountInfo(m.Ctx, addr, &overlayHead)
 			return err
 		}},
 		{"eth_estimateGas", func(api *APIImpl, m *execmoduletester.ExecModuleTester) error {
-			_, err := api.EstimateGas(m.Ctx, &ethapi2.CallArgs{From: &addr, To: &addr}, &latest, nil, nil)
+			_, err := api.EstimateGas(m.Ctx, &ethapi2.CallArgs{From: &addr, To: &addr}, &overlayHead, nil, nil)
 			return err
 		}},
 	} {

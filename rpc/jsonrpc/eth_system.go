@@ -375,13 +375,16 @@ func (api *APIImpl) cachedTipAtHead(ctx context.Context) (*uint256.Int, *types.H
 		return nil, nil, nil
 	}
 	forkchoiceHead := rawdb.ReadForkchoiceHead(tx)
+	if forkchoiceHead != cachedHash {
+		return nil, nil, nil
+	}
 	number := rawdb.ReadHeaderNumber(tx, forkchoiceHead)
 	if number == nil {
 		return nil, nil, nil
 	}
 	// The tip is cached for the block the latest tag resolves to, which is the forkchoice head only while it is canonical.
 	hash, err := rawdb.ReadCanonicalHash(tx, *number)
-	if err != nil || hash != cachedHash || hash != forkchoiceHead {
+	if err != nil || hash != forkchoiceHead {
 		return nil, nil, err
 	}
 	head := api.headerFromDB(tx, hash, *number)

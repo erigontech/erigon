@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/rawdbv3"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -115,27 +116,37 @@ func TestSetHeadClearsSafeAndFinalizedAboveTarget(t *testing.T) {
 		name                    string
 		head, safe, finalized   uint64
 		wantSafe, wantFinalized uint64 // 0: the marker is cleared
+		savedHeadOffChain       bool   // the saved forkchoice head is another block at the target's number
 	}{
-		{"both above", 4, 4, 3, 0, 0},
-		{"only safe above", 4, 3, 2, 0, 2},
-		{"both at or below", 4, 2, 1, 2, 1},
-		{"retry at the current head", target, 4, 3, 0, 0},
+		{"both above", 4, 4, 3, 0, 0, false},
+		{"only safe above", 4, 3, 2, 0, 2, false},
+		{"both at or below", 4, 2, 1, 2, 1, false},
+		{"retry at the current head", target, 4, 3, 0, 0, false},
+		{"saved head not canonical at the target", 4, 4, 3, 0, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
 			logger := log.New()
 			var hashes [5]common.Hash // hashes[0] stays zero: a cleared marker
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 0))
 				for n := uint64(1); n <= 4; n++ {
 					header := &types.Header{Number: *uint256.NewInt(n), ParentHash: hashes[n-1]}
 					hashes[n] = header.Hash()
 					require.NoError(t, rawdb.WriteHeader(tx, header))
 					require.NoError(t, rawdb.WriteCanonicalHash(tx, hashes[n], n))
+					require.NoError(t, rawdbv3.TxNums.Append(tx, n, n))
 				}
 				rawdb.WriteHeadBlockHash(tx, hashes[tc.head])
-				rawdb.WriteForkchoiceHead(tx, hashes[tc.head])
+				savedHead := hashes[tc.head]
+				if tc.savedHeadOffChain {
+					savedHead = common.Hash{0xff}
+					require.NoError(t, rawdb.WriteHeaderNumber(tx, savedHead, target))
+				}
+				rawdb.WriteForkchoiceHead(tx, savedHead)
 				rawdb.WriteForkchoiceSafe(tx, hashes[tc.safe])
 				rawdb.WriteForkchoiceFinalized(tx, hashes[tc.finalized])
+				require.NoError(t, stages.SaveStageProgress(tx, stages.Execution, tc.head))
 				return stages.SaveStageProgress(tx, stages.Headers, tc.head)
 			}))
 			sync := stagedsync.New(ethconfig.Sync{}, []*stagedsync.Stage{{
@@ -154,6 +165,7 @@ func TestSetHeadClearsSafeAndFinalizedAboveTarget(t *testing.T) {
 
 			require.NoError(t, module.SetHead(t.Context(), target))
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				require.Equal(t, hashes[target], rawdb.ReadForkchoiceHead(tx))
 				require.Equal(t, hashes[tc.wantSafe], rawdb.ReadForkchoiceSafe(tx))
 				require.Equal(t, hashes[tc.wantFinalized], rawdb.ReadForkchoiceFinalized(tx))
 				return nil

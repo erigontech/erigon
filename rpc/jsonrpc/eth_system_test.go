@@ -581,13 +581,18 @@ func TestGasPriceCachedTipFollowsLatest(t *testing.T) {
 	require.Equal(t, below.Hash(), head.Hash())
 
 	accepted := common.Hash{0xfc}
+	eth.gasCache.SetLatest(accepted, uint256.NewInt(7))
+	tip, _, err = eth.cachedTipAtHead(ctx)
+	require.NoError(t, err)
+	require.Nil(t, tip, "cached for another block than the head")
+
 	require.NoError(t, m.DB.Update(ctx, func(tx kv.RwTx) error {
 		rawdb.WriteForkchoiceHead(tx, accepted)
 		return rawdb.WriteHeaderNumber(tx, accepted, latest-10)
 	}))
 	tip, _, err = eth.cachedTipAtHead(ctx)
 	require.NoError(t, err)
-	require.Nil(t, tip)
+	require.Nil(t, tip, "cached for a head that is not canonical")
 }
 
 func TestEthConfigPQRegistrationContracts(t *testing.T) {
