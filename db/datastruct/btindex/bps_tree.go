@@ -537,9 +537,6 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 				cur.nextNoRead()
 			}
 
-			if !g.HasNext() {
-				return nil, fmt.Errorf("pair %d/%d key not found in %s", cur.d, b.offt.Count(), g.FileName())
-			}
 			cur.key, _ = g.Next(cur.key[:0])
 
 			if cmp = bytes.Compare(cur.key, seekKey); cmp < 0 {
@@ -594,6 +591,9 @@ func (b *BpsTree) Get(g *seg.Reader, key, buf []byte) ([]byte, bool, uint64, err
 	if err != nil || !ok {
 		return nil, false, 0, err
 	}
+	if !g.HasNext() {
+		return nil, false, 0, fmt.Errorf("val not found for key %x in %s", key, g.FileName())
+	}
 	v, _ := g.Next(buf[:0])
 	return v, true, offset, nil
 }
@@ -609,6 +609,9 @@ func (b *BpsTree) GetValSize(g *seg.Reader, key []byte) (int, bool, error) {
 	ok, _, err := b.seekExact(g, key)
 	if err != nil || !ok {
 		return 0, false, err
+	}
+	if !g.HasNext() {
+		return 0, false, fmt.Errorf("val not found for key %x in %s", key, g.FileName())
 	}
 	return g.PeekSize(), true, nil
 }
@@ -634,9 +637,6 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 		cmp, off := b.compareKey(g, key, m, &reader)
 		switch {
 		case cmp == 0:
-			if !g.HasNext() {
-				return false, 0, fmt.Errorf("pair %d/%d key not found in %s", m, b.offt.Count(), g.FileName())
-			}
 			return true, off, nil
 		case cmp < 0:
 			r = m
@@ -669,9 +669,6 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 	cmp, offset := b.compareKey(g, key, l, &reader)
 	if cmp != 0 {
 		return false, 0, nil
-	}
-	if !g.HasNext() {
-		return false, 0, fmt.Errorf("pair %d/%d key not found in %s", l, b.offt.Count(), g.FileName())
 	}
 	return true, offset, nil
 }

@@ -406,7 +406,12 @@ func TestBtIndex_SeekReturnsErrorOnMissingValue(t *testing.T) {
 	defer kv.Close()
 
 	lastKey := keys[len(keys)-1]
-	_, err = bt.Seek(seg.NewReader(kv.MakeGetter(), compress), lastKey[:len(lastKey)-1])
+	g := seg.NewReader(kv.MakeGetter(), compress)
+	_, err = bt.Seek(g, lastKey[:len(lastKey)-1])
+	require.ErrorContains(t, err, "val not found")
+	_, _, _, _, err = bt.Get(lastKey, nil, g)
+	require.ErrorContains(t, err, "val not found")
+	_, _, err = bt.GetValSize(lastKey, g)
 	require.ErrorContains(t, err, "val not found")
 }
 
