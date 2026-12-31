@@ -121,10 +121,17 @@ rsync failed, `pause_production.py` misbehaved, or the job hit
 ::error::Test not executed, workflow failed for infrastructure reasons
 ```
 
-The `qa-rpc-integration-tests*` workflows differ: `test_executed=true` means that
-the `rpc_int` build succeeded and the tests started. The `test-results*` artifact
-is uploaded even without it, so check `rpcdaemon.log` and `output.log` there when
-`rpcdaemon` did not start or the build failed.
+In `qa-rpc-integration-tests*`, the runner sets `test_executed=true` after
+building `rpc_int`, before trying to launch it. Launch can still fail. The
+database step requires that flag, a nonempty `TEST_RESULT` and a run that
+hasn’t been cancelled. A zero exit without a nonempty `test_report.json`
+counts as a failure.
+
+Check the `test-results*` artifact even when the flag is missing. The remote
+workflow uploads logs once Erigon has launched, so check `erigon.log` and
+`rpcdaemon.log` if startup fails. The other workflows upload once the test
+step sets `TEST_RESULT_DIR`. Mainnet and Gnosis also capture `rpcdaemon.log`.
+Latest and clients don’t start rpcdaemon. Check `output.log` for build errors.
 
 A job killed by `timeout-minutes` (not by the driver's own deadline) shows as
 `cancelled`/`timed_out` with no report block at all — distinguish it from

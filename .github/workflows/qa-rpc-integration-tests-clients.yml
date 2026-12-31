@@ -120,7 +120,7 @@ jobs:
           path: ${{ env.TEST_RESULT_DIR }}
 
       - name: Save test results
-        if: always() && steps.test_step.outputs.test_executed == 'true' && steps.test_step.outputs.TEST_RESULT != ''
+        if: ${{ !cancelled() && steps.test_step.outputs.test_executed == 'true' && steps.test_step.outputs.TEST_RESULT != '' }}
         env:
           TEST_RESULT: ${{ steps.test_step.outputs.TEST_RESULT }}
           INSTALL_DIR: ${{ matrix.install_dir }}

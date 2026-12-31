@@ -241,7 +241,7 @@ jobs:
           python3 $ERIGON_QA_PATH/test_system/db-producer/resume_production.py || true
 
       - name: Upload test results
-        if: always() && env.TEST_RESULT_DIR != ''
+        if: always() && env.ERIGON_PID != ''
         uses: actions/upload-artifact@v7
         with:
           name: test-results-remote-mainnet
@@ -251,7 +251,7 @@ jobs:
             ${{ github.workspace }}/build/bin/erigon.log 
 
       - name: Save test results
-        if: always() && steps.test_step.outputs.test_executed == 'true' && steps.test_step.outputs.TEST_RESULT != ''
+        if: ${{ !cancelled() && steps.test_step.outputs.test_executed == 'true' && steps.test_step.outputs.TEST_RESULT != '' }}
         working-directory: ${{ github.workspace }}
         env:
           TEST_RESULT: ${{ steps.test_step.outputs.TEST_RESULT }}
