@@ -100,7 +100,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	authority := accounts.InternAddress(common.HexToAddress("0x4000"))
 	empty := accounts.InternAddress(common.HexToAddress("0x3000"))
 	recipientCreates := accounts.InternAddress(types.CreateAddress(recipient.Value(), 1))
-	recipientCreates2 := accounts.InternAddress(types.CreateAddress2(recipient.Value(), common.Hash{}, accounts.InternCodeHash(crypto.Keccak256Hash(nil))))
+	recipientCreates2 := accounts.InternAddress(types.CreateAddress2(recipient.Value(), common.Hash{}, accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0}))))
 	cancun := chain.AllProtocolChanges.Copy()
 	cancun.PragueTime, cancun.OsakaTime, cancun.AmsterdamTime = nil, nil, nil
 	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
@@ -305,14 +305,23 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender, contract, recipient, recipientCreates},
 		},
 		{
-			name: "a nested CREATE2 runs out of state gas after it reads an empty destination",
+			name: "a nested CREATE2 of one byte past memory runs out of state gas after it reads an empty destination",
 			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: func(t *testing.T, ts *state.TransactionState) {
-				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push0().Push0().Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push(1).Push0().Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
 				require.NoError(t, ts.CreateAccount(recipientCreates2, false))
 			},
 			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
 			read: []accounts.Address{sender, contract, recipient, recipientCreates2},
+		},
+		{
+			name: "a nested CREATE2 names more memory than its gas pays for",
+			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push(1<<32).Push0().Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient},
 		},
 		{
 			name:   "SELFDESTRUCT pays an absent beneficiary",
