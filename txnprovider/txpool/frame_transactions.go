@@ -192,11 +192,8 @@ func (a *txnAdmission) needsFrameValidation() bool {
 	return a.txn.TxType() == FrameTxnType && a.fixedReason == txpoolcfg.NotSet
 }
 
-// Osaka changes the proof format, and Amsterdam starts caching derived cells.
-// If both are active when verification starts, the batch can reuse a successful
-// sidecar check even when a new head requires another frame simulation.
 func (p *TxPool) frameSidecarRulesStable() bool {
-	return p.isOsaka() && p.isAmsterdam()
+	return p.isOsaka()
 }
 
 // prepareFrames checks pool policy under the pool lock. It releases the lock
