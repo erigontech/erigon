@@ -575,18 +575,8 @@ func (d *Decompressor) checkFileLenChange() {
 }
 
 func (d *Decompressor) Close() {
-	if f := d.ReleaseFile(); f != nil {
-		if err := f.Close(); err != nil {
-			log.Log(dbg.FileCloseLogLevel, "close", "err", err, "file", d.FileName(), "stack", dbg.Stack())
-		}
-	}
-}
-
-// ReleaseFile unmaps the segment and transfers the open file to the caller.
-// Keeping it open prevents the file identity from being reused during an unlink retry.
-func (d *Decompressor) ReleaseFile() *os.File {
 	if d == nil || d.f == nil {
-		return nil
+		return
 	}
 	d.checkFileLenChange()
 	if rb := d.residency.Load(); rb != nil {
@@ -596,13 +586,15 @@ func (d *Decompressor) ReleaseFile() *os.File {
 	if err := d._mmapHandle.Unmap(); err != nil {
 		log.Log(dbg.FileCloseLogLevel, "unmap", "err", err, "file", d.FileName(), "stack", dbg.Stack())
 	}
-	f := d.f
+	if err := d.f.Close(); err != nil {
+		log.Log(dbg.FileCloseLogLevel, "close", "err", err, "file", d.FileName(), "stack", dbg.Stack())
+	}
+
 	d.f = nil
 	d.data = nil
 	d.posDict = nil
 	d.patArena = nil
 	d.posArena = nil
-	return f
 }
 
 func (d *Decompressor) FilePath() string { return d.filePath }

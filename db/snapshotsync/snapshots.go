@@ -150,9 +150,10 @@ func (r Ranges) String() string {
 type DirtySegment struct {
 	Range
 	*seg.Decompressor
-	indexes []*recsplit.Index
-	segType snaptype.Type
-	version snaptype.Version
+	fileInfo os.FileInfo
+	indexes  []*recsplit.Index
+	segType  snaptype.Type
+	version  snaptype.Version
 
 	frozen bool
 
@@ -310,7 +311,7 @@ func (s *DirtySegment) Open(dir string) error {
 }
 
 func (s *DirtySegment) openFile(dir string) (*os.File, error) {
-	f, err := openSegmentFile(filepath.Join(dir, s.FileName()))
+	f, err := s.openSegmentFile(filepath.Join(dir, s.FileName()))
 	if err != nil {
 		return nil, fmt.Errorf("%w, fileName: %s", err, s.FileName())
 	}
@@ -318,10 +319,6 @@ func (s *DirtySegment) openFile(dir string) (*os.File, error) {
 }
 
 func (s *DirtySegment) decompress(f *os.File) (err error) {
-	f, err = allowSegmentDelete(f)
-	if err != nil {
-		return err
-	}
 	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
@@ -354,41 +351,37 @@ func (s *DirtySegment) close() {
 	}
 }
 
-type failedUnlink struct {
-	pin     *os.File
-	indexes map[string]string
-}
-
-func segmentReplaced(path string, pin *os.File) (bool, error) {
-	original, err := pin.Stat()
+func (s *DirtySegment) replaced(path string) (bool, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return false, err
 	}
-	current, err := os.Stat(path)
-	if err != nil {
-		return false, err
-	}
-	if !current.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return false, errNotRegularFile
 	}
-	return !os.SameFile(original, current), nil
+	old := s.fileInfo
+	return !os.SameFile(old, info) || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()), nil
 }
 
-func (s *BaseRoSnapshots) unlinkSegment(path string, pin *os.File) bool {
+func (s *BaseRoSnapshots) unlinkSegment(sn *DirtySegment) (bool, error) {
+	if sn.fileInfo == nil {
+		return false, nil
+	}
+	path := filepath.Join(s.dir, sn.fileInfo.Name())
 	seg.PublicationMu.Lock()
 	defer seg.PublicationMu.Unlock()
-	replaced, err := segmentReplaced(path, pin)
-	if !replaced {
-		if err == nil {
-			err = s.removeFile(path)
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return false
-		}
-		_ = dir.RemoveFile(path + ".torrent")
+	replaced, err := sn.replaced(path)
+	if replaced {
+		return true, nil
 	}
-	_ = pin.Close()
-	return true
+	if err == nil {
+		err = s.removeFile(path)
+	}
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	_ = dir.RemoveFile(path + ".torrent")
+	return false, nil
 }
 
 func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []string) (err error) {
@@ -505,9 +498,6 @@ type BaseRoSnapshots struct {
 	// oldestVisible is the chain head: reclamation walks oldest->newest from here,
 	// deleting a generation's retired files once its refcnt hits 0. Mutated under dirtyLock.
 	oldestVisible *snapshotVisible
-	failedUnlinks map[string]failedUnlink
-	retryIndexes  map[string]string
-	closed        bool
 
 	dir        string
 	idxMax     atomic.Uint64 // all types of .idx files are available - up to this number
@@ -1009,10 +999,9 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 
 	old := s.visible.Load()
 	next := &snapshotVisible{segments: visible, segmentsMax: segmentsMax, generation: old.generation + 1}
-	old.retired = retired
+	old.retired = append(old.retired, retired...)
 	old.next = next
 	s.visible.Store(next)
-	s.retryUnlinks()
 
 	// `recalcVisibleFiles` is rare background operation under `dirtyFilesLock`
 	// it's good idea to delete files here, then hot reader-Close path will more likely be lock-free
@@ -1043,26 +1032,30 @@ func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
 	}
 }
 
-// Exclude retired files still on disk, but allow a replacement at the same path.
-// Requires dirtyLock.
+func unchangedIndex(idx *recsplit.Index) bool {
+	if idx == nil {
+		return false
+	}
+	info, err := os.Stat(idx.FilePath())
+	return err == nil && info.ModTime().Equal(idx.ModTime())
+}
+
+// Hide a retired file until unlink succeeds. A replacement can be opened as
+// soon as it no longer has the old file's index. Requires dirtyLock.
 func (s *BaseRoSnapshots) pendingUnlinkNames() map[string]struct{} {
 	var names map[string]struct{}
-	if len(s.failedUnlinks) != 0 {
-		names = make(map[string]struct{}, len(s.failedUnlinks))
-		for path, failed := range s.failedUnlinks {
-			if replaced, _ := segmentReplaced(path, failed.pin); !replaced {
-				names[filepath.Base(path)] = struct{}{}
-			}
-		}
-	}
 	s.forEachRetired(func(sn *DirtySegment) {
-		if !sn.canDelete.Load() {
-			return // already gone from disk; nothing to reopen
+		if !sn.canDelete.Load() || sn.fileInfo == nil {
+			return
+		}
+		name := sn.fileInfo.Name()
+		if replaced, _ := sn.replaced(filepath.Join(s.dir, name)); replaced && !slices.ContainsFunc(sn.indexes, unchangedIndex) {
+			return
 		}
 		if names == nil {
 			names = make(map[string]struct{})
 		}
-		names[sn.FileName()] = struct{}{}
+		names[name] = struct{}{}
 	})
 	return names
 }
@@ -1147,16 +1140,6 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 		})
 	}
 	s.reclaimSegments(toDelete, held)
-	if len(s.retryIndexes) != 0 && s.oldestVisible == cur {
-		s.removeUnusedIndexes(s.retryIndexes, s.heldIndexPaths())
-		s.retryIndexes = nil
-	}
-	if s.closed {
-		for _, failed := range s.failedUnlinks {
-			_ = failed.pin.Close()
-		}
-		s.failedUnlinks = nil
-	}
 }
 
 func (s *BaseRoSnapshots) reclaimRetired() {
@@ -1189,12 +1172,18 @@ func retire(reason mvcc.RetireReason, segs retiredSegments) {
 	}
 }
 
+type indexCandidate struct {
+	segmentMask string
+	stale       *recsplit.Index
+}
+
 // reclaimSegments removes deletable segments after drained close-only handles have closed.
 func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]bool) {
 	if len(segs) == 0 {
 		return
 	}
-	pending := make(map[string]string)
+	cur := s.visible.Load()
+	pending := make(map[string]indexCandidate)
 	for _, sn := range segs {
 		s.dirty[sn.Type().Enum()].Ascend(&DirtySegment{Range: sn.Range}, func(survivor *DirtySegment) bool {
 			if survivor.Range != sn.Range {
@@ -1207,40 +1196,45 @@ func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]
 			}
 			return true
 		})
-		indexes := pending
-		if sn.Decompressor != nil {
-			path := sn.FilePath()
-			pin := sn.ReleaseFile()
-			sn.Decompressor = nil
-			if pin == nil {
-				indexes = nil
-			} else if !s.unlinkSegment(path, pin) {
-				if s.failedUnlinks == nil {
-					s.failedUnlinks = make(map[string]failedUnlink)
-				}
-				if prior, ok := s.failedUnlinks[path]; ok {
-					_ = prior.pin.Close()
-					indexes = prior.indexes
-				} else {
-					indexes = make(map[string]string)
-				}
-				s.failedUnlinks[path] = failedUnlink{pin: pin, indexes: indexes}
-			}
+		sn.closeSeg()
+		replaced, err := s.unlinkSegment(sn)
+		if err != nil {
+			s.logger.Warn("[snapshots] could not remove retired segment", "file", sn.FileName(), "err", err)
+			cur.retired = append(cur.retired, sn)
 		}
-		for _, index := range sn.indexes {
-			if index == nil {
+		for _, idx := range sn.indexes {
+			if idx == nil {
 				continue
 			}
-			if indexes == nil {
-				held[index.FilePath()] = true
+			idx.Close()
+			path := idx.FilePath()
+			if err != nil {
+				held[path] = true
 				continue
 			}
-			indexes[index.FilePath()] = snaptype.SegmentFileMask(sn.from, sn.to, sn.Type().Enum())
+			if replaced {
+				// A replacement at the same path cannot use the old offsets.
+				pending[path] = indexCandidate{stale: idx}
+			} else if _, ok := pending[path]; !ok {
+				pending[path] = indexCandidate{segmentMask: snaptype.SegmentFileMask(sn.from, sn.to, sn.Type().Enum())}
+			}
 		}
-		sn.closeIdx()
 	}
-	s.holdFailedIndexes(held)
 	s.removeUnusedIndexes(pending, held)
+	if len(pending) == 0 {
+		return
+	}
+	for _, sn := range segs {
+		for _, idx := range sn.indexes {
+			if idx == nil {
+				continue
+			}
+			if _, failed := pending[idx.FilePath()]; failed {
+				cur.retired = append(cur.retired, sn)
+				break
+			}
+		}
+	}
 }
 
 func (s *BaseRoSnapshots) heldIndexPaths() map[string]bool {
@@ -1261,35 +1255,19 @@ func (s *BaseRoSnapshots) heldIndexPaths() map[string]bool {
 		})
 	}
 	s.forEachRetired(hold)
-	s.holdFailedIndexes(held)
 	return held
 }
 
-func (s *BaseRoSnapshots) holdFailedIndexes(held map[string]bool) {
-	for _, failed := range s.failedUnlinks {
-		for path := range failed.indexes {
-			held[path] = true
-		}
-	}
+// Both v1 and v1.0 are valid prefixes for the same range.
+func snapshotMask(name string) string {
+	_, suffix, _ := strings.Cut(name, "-")
+	return "*-" + suffix
 }
 
-func (s *BaseRoSnapshots) retryUnlinks() {
-	for path, failed := range s.failedUnlinks {
-		if s.unlinkSegment(path, failed.pin) {
-			delete(s.failedUnlinks, path)
-			if s.retryIndexes == nil {
-				s.retryIndexes = failed.indexes
-			} else {
-				maps.Copy(s.retryIndexes, failed.indexes)
-			}
-		}
-	}
-}
-
-// Even an unopened segment can use a retired segment's index. Keep publication
-// blocked from the directory scan until the last index unlink.
-func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held map[string]bool) {
-	maps.DeleteFunc(pending, func(path, _ string) bool { return held[path] })
+// Keep publication blocked from the directory scan through the last unlink.
+// Only candidates that need another attempt remain in pending.
+func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]indexCandidate, held map[string]bool) {
+	maps.DeleteFunc(pending, func(path string, _ indexCandidate) bool { return held[path] })
 	if len(pending) == 0 {
 		return
 	}
@@ -1297,46 +1275,55 @@ func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held ma
 	defer seg.PublicationMu.Unlock()
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for retired indexes", "dir", s.dir, "err", err)
 		return
 	}
 	files := make(map[string][]string)
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
-		if entry.IsDir() || (ext != ".seg" && ext != ".idx") {
-			continue
-		}
-		// Both v1 and v1.0 are valid prefixes for the same range.
-		_, suffix, ok := strings.Cut(entry.Name(), "-")
-		if ok {
-			mask := "*-" + suffix
+		if !entry.IsDir() && (ext == ".seg" || ext == ".idx") {
+			mask := snapshotMask(entry.Name())
 			files[mask] = append(files[mask], entry.Name())
 		}
 	}
-	for path, segmentMask := range pending {
-		if len(files[segmentMask]) != 0 {
-			name := filepath.Base(path)
-			current, err := version.ParseVersion(name)
-			if err != nil {
-				continue
+	maps.DeleteFunc(pending, func(path string, candidate indexCandidate) bool {
+		if candidate.stale != nil {
+			if !unchangedIndex(candidate.stale) {
+				return true
 			}
-			_, suffix, _ := strings.Cut(name, "-")
-			mask := "*-" + suffix
-			best, ver, ok, err := version.MatchVersionedFile(mask, files[mask], s.dir)
-			if err != nil || !ok || !ver.Greater(current) {
-				continue
-			}
-			info, err := os.Lstat(best)
-			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-				continue
-			}
-			idx, err := recsplit.OpenIndex(best)
-			if err != nil {
-				continue
-			}
-			idx.Close()
+		} else if len(files[candidate.segmentMask]) != 0 && !hasUsableIndexReplacement(path, files, s.dir) {
+			return true
 		}
-		removeOldFiles([]string{path})
+		if err := s.removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logger.Warn("[snapshots] could not remove retired index", "file", path, "err", err)
+			return false
+		}
+		_ = dir.RemoveFile(path + ".torrent")
+		return true
+	})
+}
+
+func hasUsableIndexReplacement(path string, files map[string][]string, dir string) bool {
+	name := filepath.Base(path)
+	current, err := version.ParseVersion(name)
+	if err != nil {
+		return false
 	}
+	mask := snapshotMask(name)
+	best, ver, ok, err := version.MatchVersionedFile(mask, files[mask], dir)
+	if err != nil || !ok || !ver.Greater(current) {
+		return false
+	}
+	info, err := os.Lstat(best)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return false
+	}
+	idx, err := recsplit.OpenIndex(best)
+	if err != nil {
+		return false
+	}
+	idx.Close()
+	return true
 }
 
 // minimax of existing indices
@@ -1452,7 +1439,6 @@ func AllTypedSegments(dir string, types []snaptype.Type) (res []snaptype.FileInf
 }
 
 func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic bool) error {
-	s.closed = false
 	wg := &errgroup.Group{}
 	wg.SetLimit(estimate.HalfCPUs())
 	//fmt.Println("RS", s)
@@ -1700,7 +1686,6 @@ func (s *BaseRoSnapshots) Close() {
 	// share them, so a reader pinned to any older one would lose its Decompressor mid-read.
 	// The last reader to drain closes them; the files themselves stay on disk.
 	detached := s.retireSegmentsNotInList(mvcc.RetireReasonWasDeletedFromDisk, nil)
-	s.closed = true
 	s.recalcVisibleFiles(s.alignMin, detached)
 }
 
@@ -2001,25 +1986,22 @@ func (s *BaseRoSnapshots) ownsTmpFile(path string) bool {
 	return s.HasType(fileInfo.Type)
 }
 
-// removeOrphanedIdx unlinks the superseded index files neither a dirty segment nor a pinned
-// retired one has open. The read lock spans the unlink, or openSegments could reopen one.
-func (s *BaseRoSnapshots) removeOrphanedIdx(superseded []snaptype.FileInfo) {
-	if len(superseded) == 0 {
+// Recheck covered and superseded indexes after the seeder callback. Hold
+// dirtyLock until removal so openSegments cannot adopt an index in between.
+func (s *BaseRoSnapshots) removeOrphanedIdx(candidates []snaptype.FileInfo) {
+	if len(candidates) == 0 {
 		return
+	}
+	pending := make(map[string]indexCandidate, len(candidates))
+	for i := range candidates {
+		f := &candidates[i]
+		if f.To >= f.From {
+			pending[f.Path] = indexCandidate{segmentMask: snaptype.SegmentFileMask(f.From, f.To, f.Type.Enum())}
+		}
 	}
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
-
-	held := s.heldIndexPaths()
-
-	orphans := make([]string, 0, len(superseded))
-	for i := range superseded {
-		if _, ok := held[superseded[i].Path]; ok {
-			continue
-		}
-		orphans = append(orphans, superseded[i].Path)
-	}
-	removeOldFiles(orphans) // pairs each file with its .torrent, as reclamation does
+	s.removeUnusedIndexes(pending, s.heldIndexPaths())
 }
 
 func toRelativePaths(basePath string, absolutePaths []string) (relativePaths []string, err error) {
@@ -2442,11 +2424,4 @@ func (v *View) Ranges(align bool) (ranges []Range) {
 	}
 
 	return ranges
-}
-
-func removeOldFiles(toDel []string) {
-	for _, f := range toDel {
-		_ = dir.RemoveFile(f)
-		_ = dir.RemoveFile(f + ".torrent")
-	}
 }

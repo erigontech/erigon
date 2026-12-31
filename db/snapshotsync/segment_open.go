@@ -26,7 +26,7 @@ var errNotRegularFile = errors.New("not a regular file")
 
 // O_NONBLOCK keeps a FIFO from blocking the open until a writer appears; the
 // nonregular descriptor is closed and rejected below.
-func openSegmentFile(path string) (*os.File, error) {
+func (s *DirtySegment) openSegmentFile(path string) (*os.File, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
@@ -39,5 +39,6 @@ func openSegmentFile(path string) (*os.File, error) {
 		f.Close()
 		return nil, err
 	}
+	s.fileInfo = info
 	return f, nil
 }

@@ -314,8 +314,8 @@ func (c *Compressor) AddUncompressedWord(word []byte) error {
 	return c.uncompressedFile.AppendUncompressed(word)
 }
 
-// PublicationMu serializes segment publication with snapshot cleanup. A rename
-// between an identity check and unlink would otherwise lose the new file.
+// PublicationMu protects Publish callers from snapshot cleanup between the
+// identity check and unlink. The torrent downloader renames its files separately.
 var PublicationMu sync.Mutex
 
 func Publish(tmp, path string) error {
