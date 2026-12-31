@@ -143,6 +143,8 @@ func (blockSignatureProcessor) ProcessPayloadAttestation(abstract.BeaconState, *
 
 func (blockSignatureProcessor) FullValidate() bool { return false }
 
+func (blockSignatureProcessor) CheckSignatures(check func() error) error { return check() }
+
 func (validatingBlockSignatureProcessor) FullValidate() bool { return true }
 
 func (payloadAttestationSlotProcessor) ProcessPayloadAttestation(s abstract.BeaconState, attestation *cltypes.PayloadAttestation) error {
