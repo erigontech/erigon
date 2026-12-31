@@ -43,15 +43,23 @@ class Changes(unittest.TestCase):
             "ChangeLog.md", "README.md", "docs/site/docs/a.mdx", "docs/site/package.json",
             "llms.txt", "llms-full.txt", "main.go", "Makefile", ".claude/rules/branch-naming.md",
         ], "100644"))
+        self.git("init", "-q", "--bare", "origin.git")
+        self.git("remote", "add", "origin", "origin.git")
+        self.git("update-ref", "refs/heads/main", self.base)
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/main")
 
-    def run_check(self, *paths, event="merge_group", strategy="ALLGREEN", base=None, head=None,
-                  parent=None, modes=None):
+    def run_check(self, *paths, event="merge_group", base=None, head=None,
+                  parent=None, modes=None, group_ref="refs/heads/main"):
         sha = self.commit(modes or dict.fromkeys(paths, "100644"), parent or self.base)
         output = self.root / "output"
         output.write_text("")
         env = dict(os.environ, GITHUB_EVENT_NAME=event, GITHUB_SHA=sha,
                    GROUP_HEAD=head or sha, GROUP_BASE=base or self.base,
-                   GITHUB_OUTPUT=str(output), QUEUE_STRATEGY=strategy)
+                   GITHUB_OUTPUT=str(output))
+        if group_ref is not None:
+            env["GROUP_REF"] = group_ref
+        else:
+            env.pop("GROUP_REF", None)
         subprocess.run([sys.executable, "-c", check["run"]], cwd=self.root, env=env, check=True)
         return dict(line.split("=") for line in output.read_text().splitlines())
 
@@ -110,16 +118,34 @@ class Changes(unittest.TestCase):
     def test_mixed_group(self):
         self.assertEqual(self.run_check("main.go", "ChangeLog.md"), full)
         previous = self.commit({"main.go": "100644"}, self.base)
-        self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous), docs)
-        for strategy in ["HEADGREEN", ""]:
-            with self.subTest(strategy=strategy):
-                self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous, strategy=strategy), full)
+        self.assertEqual(self.run_check("ChangeLog.md", parent=previous, base=previous), full)
         previous = self.commit({"llms.txt": "100644"}, self.base)
         self.assertEqual(self.run_check("ChangeLog.md", parent=previous), full)
 
+    def test_merge_group_base_ref(self):
+        self.assertEqual(self.run_check("ChangeLog.md"), docs)
+
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref=""), full)
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref=None), full)
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref="refs/heads/missing"), full)
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref="refs/heads/ma*"), full)
+        self.git("push", "-q", "origin", f"{self.base}:refs/tags/main")
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref="refs/tags/main"), full)
+
+        self.git("remote", "set-url", "origin", str(self.root / "missing"))
+        self.assertEqual(self.run_check("ChangeLog.md"), full)
+        self.assertEqual(self.run_check("llms.txt", event="pull_request", group_ref=""), docs)
+        self.git("remote", "set-url", "origin", "origin.git")
+
+        moved = self.commit({"README.md": "100644"}, self.base)
+        self.git("push", "-q", "origin", f"{moved}:refs/heads/main")
+        self.assertEqual(self.run_check("ChangeLog.md"), full)
+        self.git("push", "-q", "origin", f"{self.base}:refs/heads/release/3.9")
+        self.assertEqual(self.run_check("ChangeLog.md", group_ref="refs/heads/release/3.9"), docs)
+
     def test_fallback(self):
         self.assertEqual(self.run_check(), full)
-        for args in [dict(event="workflow_dispatch"), dict(head="0" * 40)]:
+        for args in [dict(event="workflow_dispatch"), dict(head="0" * 40), dict(base="0" * 40)]:
             with self.subTest(args=args):
                 self.assertEqual(self.run_check("ChangeLog.md", **args), full)
 
@@ -132,26 +158,6 @@ class Changes(unittest.TestCase):
         for mode in ["100755", "120000"]:
             with self.subTest(mode=mode):
                 self.assertEqual(self.run_check(modes={"ChangeLog.md": mode}), full)
-
-    def test_queue_branch(self):
-        queue = next(step for step in steps if step.get("id") == "queue")
-        output = self.root / "output"
-        stub = """
-gh() {
-    case " $* " in
-        *" branch=main "*) echo ALLGREEN ;;
-        *" branch=release/3.9 "*) echo HEADGREEN ;;
-        *) return 1 ;;
-    esac
-}
-"""
-        for branch, expected in [("main", "strategy=ALLGREEN"), ("release/3.9", "strategy=HEADGREEN"),
-                                 ("no-queue", ""), ("", "")]:
-            with self.subTest(branch=branch):
-                output.write_text("")
-                env = dict(os.environ, BASE_REF=f"refs/heads/{branch}", GITHUB_OUTPUT=str(output))
-                subprocess.run(["bash", "-ec", stub + queue["run"]], env=env, check=True)
-                self.assertEqual(output.read_text().strip(), expected)
 
 
 if __name__ == "__main__":

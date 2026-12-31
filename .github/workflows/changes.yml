@@ -37,25 +37,12 @@ jobs:
           sparse-checkout-cone-mode: false
           sparse-checkout: /.github/workflows/changes.yml
 
-      - id: queue
-        if: github.event_name == 'merge_group'
-        env:
-          BASE_REF: ${{ github.event.merge_group.base_ref }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if [[ "$BASE_REF" == refs/heads/?* ]] && strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
-            -f branch="${BASE_REF#refs/heads/}" -f query='query($owner:String!, $repo:String!, $branch:String!) {
-              repository(owner:$owner, name:$repo) { mergeQueue(branch:$branch) { configuration { mergingStrategy } } }
-            }' --jq .data.repository.mergeQueue.configuration.mergingStrategy); then
-            echo "strategy=$strategy" >> "$GITHUB_OUTPUT"
-          fi
-
       - id: check
         shell: python
         env:
           GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
-          QUEUE_STRATEGY: ${{ steps.queue.outputs.strategy }}
+          GROUP_REF: ${{ github.event.merge_group.base_ref }}
         run: |
           import os
           import re
@@ -70,10 +57,9 @@ jobs:
               sha = os.environ["GITHUB_SHA"]
               base = subprocess.check_output(["git", "rev-parse", sha + "^1"], text=True).strip()
               if event == "merge_group" and (
-                  os.environ["QUEUE_STRATEGY"] != "ALLGREEN" or
                   os.environ["GROUP_HEAD"] != sha or os.environ["GROUP_BASE"] != base
               ):
-                  print("Full CI requested because the queue policy or tested commits could not be confirmed")
+                  print("Full CI requested because the tested commits could not be confirmed")
                   return full
 
               raw = subprocess.check_output(["git", "diff", "--raw", "-z", "--no-renames", base, sha, "--"])
@@ -92,6 +78,17 @@ jobs:
                       b".github/workflows/test-cl-crypto-pq.yml", b"Makefile", b"go.mod",
                       b".golangci.yml", b"golangci-lint.mod", b"golangci-lint.sum",
                   }
+              if event == "merge_group" and not code:
+                  ref = os.environ.get("GROUP_REF", "")
+                  if not re.fullmatch(r"refs/heads/.+", ref):
+                      print(f"Queue base={base} ref={ref!r} remote=invalid")
+                      return full
+                  remote = subprocess.check_output(
+                      ["git", "ls-remote", "--refs", "--exit-code", "origin", ref],
+                      text=True, timeout=5)
+                  print(f"Queue base={base} ref={ref!r} remote={remote!r}")
+                  if remote != f"{base}\t{ref}\n":
+                      return full
               if event == "merge_group":
                   site = True
                   pq = code
@@ -99,7 +96,7 @@ jobs:
 
           try:
               result = classify()
-          except (KeyError, OSError, ValueError, subprocess.CalledProcessError) as error:
+          except (KeyError, OSError, ValueError, subprocess.SubprocessError) as error:
               print(f"Full CI requested because of {error}")
               result = full
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
