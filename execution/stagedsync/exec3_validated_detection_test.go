@@ -90,6 +90,65 @@ func TestValidated_ReaderReExecutedWhenWriterChangesAfterReaderCommits(t *testin
 	require.True(t, be.poolTasks[1].pending, "R must be signalled for re-execution")
 }
 
+// A committed reader re-validated stale against an estimate writer parks on that
+// writer, so only the writer's own commit (not an earlier one) queues it for re-exec.
+func TestEstimateReexecWaitsForWriterCommit(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	be.slots = make([]taskSlot, 4)
+	be.execFailed = make([]int, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	be.indexReads(3, reads)
+	be.slots[3].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[3]}}
+	markValidated(be, 3)
+	pt := newPoolUnitTask(be, 3)
+	pt.parked = true
+	writes := newWS().stor(addr, key, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
+	be.recordWrites(state.Version{TxIndex: 1}, writes)
+	be.blockState.FlushWrites(writes, false)
+
+	be.revalidateCommittedDependents(1, nil)
+	require.False(t, be.validateTasks.checkComplete(3))
+	be.signalCommitted(0)
+	require.Zero(t, pe.pool.queue.Len())
+	be.signalCommitted(1)
+	require.Equal(t, 1, pe.pool.queue.Len(), "the commit of the estimate writer must queue the stale reader")
+	require.Same(t, pt, pe.pool.pop())
+}
+
+// Same as above with the writer already validated: the stale reader still waits for
+// the writer's commit, not an earlier task's.
+func TestValidatedReexecWaitsForStaleWriterCommit(t *testing.T) {
+	pe, be := newPoolUnit(t, 4)
+	be.slots = make([]taskSlot, 4)
+	be.execFailed = make([]int, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	key := accounts.InternKey(common.HexToHash("0x01"))
+	reads := state.ReadSet{}
+	reads.SetHeader(addr, state.StoragePath, key, state.ReadHeader{Source: state.MapRead, Version: state.Version{TxIndex: 0}})
+	be.recordReads(state.Version{TxIndex: 3}, &reads)
+	be.indexReads(3, reads)
+	be.slots[3].finalized = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[3]}}
+	markValidated(be, 3)
+	pt := newPoolUnitTask(be, 3)
+	pt.parked = true
+	writes := newWS().stor(addr, key, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
+	be.recordWrites(state.Version{TxIndex: 1}, writes)
+	be.blockState.FlushWrites(writes, false)
+	be.blockState.MarkWritesValidated(writes, nil)
+
+	be.revalidateCommittedDependents(1, nil)
+	require.False(t, be.validateTasks.checkComplete(3))
+	be.signalCommitted(0)
+	require.Zero(t, pe.pool.queue.Len())
+	be.signalCommitted(1)
+	require.Equal(t, 1, pe.pool.queue.Len(), "the writer's commit must queue the stale reader")
+	require.Same(t, pt, pe.pool.pop())
+}
+
 // TestValidated_CrossPathLifecycleWriteReExecutesReader pins item 2 at the executor
 // level: a reader committed against a live account must be un-committed when a lower-
 // index tx self-destructs that account, even though the reader read a DIFFERENT field
