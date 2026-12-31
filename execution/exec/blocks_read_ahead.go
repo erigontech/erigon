@@ -610,9 +610,11 @@ func perKeyWarmupBAL(bal types.BlockAccessList, cold coldState, storageRead bool
 
 func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList, tasks []balWarmupTask, codeMode balCodeWarmupMode, txCodeDestinations map[accounts.Address]struct{}, workers int) error {
 	var nextTask atomic.Uint64
+	errs := make([]error, workers)
 	wg, workerCtx := errgroup.WithContext(ctx)
 	for w := range workers {
-		wg.Go(func() error {
+		wg.Go(func() (err error) {
+			defer func() { errs[w] = err }()
 			startTime := time.Now()
 			tx, err := db.BeginRo(workerCtx)
 			if err != nil {
@@ -649,7 +651,8 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 			return nil
 		})
 	}
-	return wg.Wait()
+	_ = wg.Wait()
+	return firstFailure(errs...)
 }
 
 // warmTxns splits txns into workers ranges, at most len(txns). Each worker calls begins.Done once its BeginRo returns.
