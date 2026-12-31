@@ -2038,9 +2038,16 @@ func (vr *versionedStateReader) TracePrefix() string {
 	return vr.stateReader.TracePrefix()
 }
 
+func (vr *versionedStateReader) recordedAccount(address accounts.Address) *accounts.Account {
+	r, ok := vr.reads.GetAddress(address)
+	if !ok || r.accSource == AccountFromBAL || r.Val == nil || r.Val.IsNil() {
+		return nil
+	}
+	return r.Val.Account()
+}
+
 func (vr *versionedStateReader) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
-		account := r.Val.Account()
+	if account := vr.recordedAccount(address); account != nil {
 		updated := vr.applyVersionedUpdates(address, *account)
 		return &updated, nil
 	}
@@ -2129,8 +2136,7 @@ func (vr versionedStateReader) applyVersionedUpdates(address accounts.Address, a
 }
 
 func (vr versionedStateReader) ReadAccountDataForDebug(address accounts.Address) (*accounts.Account, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
-		account := r.Val.Account()
+	if account := vr.recordedAccount(address); account != nil {
 		updated := vr.applyVersionedUpdates(address, *account)
 		return &updated, nil
 	}
@@ -2226,8 +2232,8 @@ func (vr versionedStateReader) ReadAccountCodeSize(address accounts.Address) (in
 }
 
 func (vr versionedStateReader) ReadAccountIncarnation(address accounts.Address) (uint64, error) {
-	if r, ok := vr.reads.GetAddress(address); ok && r.Val != nil && !r.Val.IsNil() && r.accSource != AccountFromBAL {
-		return r.Val.Account().Incarnation, nil
+	if account := vr.recordedAccount(address); account != nil {
+		return account.Incarnation, nil
 	}
 
 	if vr.stateReader != nil {

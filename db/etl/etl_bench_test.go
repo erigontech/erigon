@@ -67,49 +67,6 @@ func BenchmarkFileDataProviderNext(b *testing.B) {
 	}
 }
 
-func BenchmarkCollect(b *testing.B) {
-	logger := log.New()
-	const keyLen = 32
-	const valLen = 128
-
-	for _, tc := range []struct {
-		name    string
-		count   int
-		bufSize datasize.ByteSize
-	}{
-		{"10k_smallbuf", 10_000, 64 * datasize.KB},
-		{"10k_largebuf", 10_000, 256 * datasize.MB},
-		{"100k_smallbuf", 100_000, 256 * datasize.KB},
-		{"100k_largebuf", 100_000, 256 * datasize.MB},
-	} {
-		// Pre-generate deterministic keys/values
-		keys := make([][]byte, tc.count)
-		vals := make([][]byte, tc.count)
-		for i := range tc.count {
-			k := make([]byte, keyLen)
-			binary.BigEndian.PutUint64(k, uint64(i)*6364136223846793005)
-			keys[i] = k
-			v := make([]byte, valLen)
-			binary.BigEndian.PutUint64(v, uint64(i))
-			vals[i] = v
-		}
-
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			tmpdir := b.TempDir()
-			for b.Loop() {
-				c := NewCollector("bench", tmpdir, NewSortableBuffer(tc.bufSize), logger)
-				for i := range tc.count {
-					if err := c.Collect(keys[i], vals[i]); err != nil {
-						b.Fatal(err)
-					}
-				}
-				c.Close()
-			}
-		})
-	}
-}
-
 func BenchmarkMergeSortFiles(b *testing.B) {
 	logger := log.New()
 	const keyLen = 32
@@ -199,87 +156,6 @@ func BenchmarkSortableBufferSort(b *testing.B) {
 				ref := makeBuffer(tc.count, tc.sorted)
 				b.StartTimer()
 				ref.Sort()
-			}
-		})
-	}
-}
-
-func BenchmarkSortableBufferPutSort(b *testing.B) {
-	const keyLen = 32
-	const valLen = 64
-
-	for _, tc := range []struct {
-		name   string
-		count  int
-		sorted bool
-	}{
-		{"random_100k", 100_000, false},
-		{"random_500k", 500_000, false},
-		{"sorted_100k", 100_000, true},
-		{"sorted_500k", 500_000, true},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			key := make([]byte, keyLen)
-			val := make([]byte, valLen)
-			buf := NewSortableBuffer(256 * 1024 * 1024)
-			buf.Prealloc(tc.count, tc.count*(keyLen+valLen))
-			for b.Loop() {
-				buf.Reset()
-				for i := range tc.count {
-					if tc.sorted {
-						binary.BigEndian.PutUint64(key, uint64(i))
-					} else {
-						x := uint64(i) * 6364136223846793005
-						binary.BigEndian.PutUint64(key, x)
-						binary.BigEndian.PutUint64(key[8:], x^0xdeadbeef)
-					}
-					binary.BigEndian.PutUint64(val, uint64(i))
-					buf.Put(key, val)
-				}
-				buf.Sort()
-			}
-		})
-	}
-}
-
-func BenchmarkSortableBufferPutSortLoad(b *testing.B) {
-	const keyLen = 32
-	const valLen = 64
-
-	for _, tc := range []struct {
-		name   string
-		count  int
-		sorted bool
-	}{
-		{"random_100k", 100_000, false},
-		{"random_500k", 500_000, false},
-		{"sorted_100k", 100_000, true},
-		{"sorted_500k", 500_000, true},
-	} {
-		b.Run(tc.name, func(b *testing.B) {
-			b.ReportAllocs()
-			key := make([]byte, keyLen)
-			val := make([]byte, valLen)
-			buf := NewSortableBuffer(256 * 1024 * 1024)
-			buf.Prealloc(tc.count, tc.count*(keyLen+valLen))
-			for b.Loop() {
-				buf.Reset()
-				for i := range tc.count {
-					if tc.sorted {
-						binary.BigEndian.PutUint64(key, uint64(i))
-					} else {
-						x := uint64(i) * 6364136223846793005
-						binary.BigEndian.PutUint64(key, x)
-						binary.BigEndian.PutUint64(key[8:], x^0xdeadbeef)
-					}
-					binary.BigEndian.PutUint64(val, uint64(i))
-					buf.Put(key, val)
-				}
-				buf.Sort()
-				// Load phase: iterate sorted buffer like ETL load does
-				for _, _, ok := buf.Next(); ok; _, _, ok = buf.Next() {
-				}
 			}
 		})
 	}
@@ -456,34 +332,6 @@ func BenchmarkMemoryDataProviderNext(b *testing.B) {
 				}
 			})
 		}
-	}
-}
-
-// BenchmarkSortableBufferPutOnlyCold fills a fresh buffer without Prealloc.
-// Only the first iteration misses the chunk pool - Reset hands the chunks
-// straight back - so this measures a new buffer against a warm pool, not a
-// cold-start cost.
-func BenchmarkSortableBufferPutOnlyCold(b *testing.B) {
-	const keyLen = 32
-	const valLen = 64
-
-	for _, count := range []int{100_000, 500_000, 1_000_000} {
-		b.Run(fmt.Sprintf("random_%dk", count/1000), func(b *testing.B) {
-			b.ReportAllocs()
-			key := make([]byte, keyLen)
-			val := make([]byte, valLen)
-			for b.Loop() {
-				buf := NewSortableBuffer(256 * 1024 * 1024)
-				for i := range count {
-					x := uint64(i) * 6364136223846793005
-					binary.BigEndian.PutUint64(key, x)
-					binary.BigEndian.PutUint64(key[8:], x^0xdeadbeef)
-					binary.BigEndian.PutUint64(val, uint64(i)) //nolint:gosec
-					buf.Put(key, val)
-				}
-				buf.Reset() // give the chunks back, as the collector does
-			}
-		})
 	}
 }
 

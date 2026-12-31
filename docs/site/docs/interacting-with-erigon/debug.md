@@ -126,7 +126,7 @@ Returns the RLP-encoded block access list ([EIP-7928](https://eips.ethereum.org/
 
 | Parameter     | Type                    | Description                                                                  |
 | ------------- | ----------------------- | ---------------------------------------------------------------------------- |
-| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, hash of a canonical block or EIP-1898 object |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, block hash or EIP-1898 object. A hash may select a non-canonical block unless `requireCanonical` is set |
 
 #### Example
 
@@ -138,7 +138,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 | Type | Description                                                                                                                                                                                                                                                                                                        |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned or the list of a non-canonical block is not stored |
 
 ### debug\_getRawTransaction
 
@@ -443,6 +443,8 @@ In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only 
 
 Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
 
+On Gnosis, a block from 1,300 up to the merge that is traced on its parent also needs the logs and the state history from block 1,299.
+
 #### Parameters
 
 | Parameter | Type              | Description                 |
@@ -619,6 +621,8 @@ Returns the state root after each transaction of a canonical block. Every root i
 ```
 
 The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 

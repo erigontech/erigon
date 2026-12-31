@@ -327,6 +327,15 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 		if s.validatorVotes.seen(att.SingleAttestation.AttesterIndex, targetEpoch) {
 			return fmt.Errorf("%w: %w", ErrIgnore, ErrAttestationAlreadySeen)
 		}
+		if clVersion >= clparams.GloasVersion {
+			// [New in Gloas] [REJECT] attestation.data.index < 2
+			if data.CommitteeIndex >= 2 {
+				return errors.New("attestation data index must be less than 2")
+			}
+		} else if data.CommitteeIndex != 0 {
+			// [REJECT] attestation.data.index == 0
+			return errors.New("committee index must be 0")
+		}
 	} else {
 		// deneb and before case
 		if att.Attestation == nil {
@@ -350,20 +359,6 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 	}
 
 	targetMatches := targetEpoch == attEpoch
-	if clVersion >= clparams.ElectraVersion {
-		if clVersion >= clparams.GloasVersion {
-			// [New in Gloas] [REJECT] attestation.data.index < 2
-			if att.SingleAttestation.Data.CommitteeIndex >= 2 {
-				return errors.New("attestation data index must be less than 2")
-			}
-		} else {
-			// [REJECT] attestation.data.index == 0
-			if att.SingleAttestation.Data.CommitteeIndex != 0 {
-				return errors.New("committee index must be 0")
-			}
-		}
-	}
-
 	// [IGNORE] The block being voted for (attestation.data.beacon_block_root) has been seen (via both gossip and non-gossip sources)
 	// (a client MAY queue attestations for processing once block is retrieved).
 	// [REJECT] The attestation's epoch matches its target -- i.e. attestation.data.target.epoch == compute_epoch_at_slot(attestation.data.slot)
@@ -382,6 +377,10 @@ func (s *attestationService) ProcessMessage(ctx context.Context, subnet *uint64,
 			})
 		}
 		return fmt.Errorf("%w: %w: %v", ErrIgnore, ErrBlockNotSeen, root)
+	}
+	// [REJECT] The committee index is within the expected range. An index past the limit for every state needs no committee.
+	if committeeIndex >= s.beaconCfg.MaxCommitteesPerSlot {
+		return fmt.Errorf("committee index out of range, %d >= %d", committeeIndex, s.beaconCfg.MaxCommitteesPerSlot)
 	}
 
 	var (
