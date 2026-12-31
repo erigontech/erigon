@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -813,6 +814,10 @@ func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, protocol SubProtocol) (<-chan *types.Log, LogsSubID, error) {
 	if err := criteria.ValidateTopicPositions(); err != nil {
 		return nil, "", err
+	}
+	// Such a filter would match no block, so it is an error, as in geth.
+	if blockBound(criteria.FromBlock, 0) > blockBound(criteria.ToBlock, math.MaxUint64) {
+		return nil, "", &rpc.InvalidParamsError{Message: "invalid block range params"}
 	}
 	limits := ff.config.logFilterLimits()
 	if err := limits.Validate(criteria); err != nil {
