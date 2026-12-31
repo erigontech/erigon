@@ -372,6 +372,44 @@ func TestBtIndex_SeekBeyondLast(t *testing.T) {
 	require.Nil(t, cur, "seek beyond last key must return (nil, nil)")
 }
 
+func TestBtIndex_SeekReturnsErrorOnMissingValue(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := log.New()
+	compress := seg.CompressNone
+
+	kvPath := generateKV(t, tmp, 20, 10, 64, logger, compress)
+	keys, err := pivotKeysFromKV(kvPath)
+	require.NoError(t, err)
+	indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
+	buildBtreeIndexWithM(t, kvPath, indexPath, compress, 16, logger)
+
+	// Copy the .kv file without the value of its last key.
+	src, err := seg.NewDecompressor(kvPath)
+	require.NoError(t, err)
+	r := seg.NewReader(src.MakeGetter(), compress)
+	var lastKeyEnd, wordsLen uint64
+	for r.HasNext() {
+		_, lastKeyEnd = r.Next(nil)
+		wordsLen, _ = r.Skip()
+	}
+	wordsStart := uint64(src.Size()) - wordsLen
+	src.Close()
+	raw, err := os.ReadFile(kvPath)
+	require.NoError(t, err)
+	truncatedPath := filepath.Join(t.TempDir(), filepath.Base(kvPath))
+	require.NoError(t, os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
+
+	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, truncatedPath, compress)
+	require.NoError(t, err)
+	defer bt.Close()
+	defer kv.Close()
+
+	lastKey := keys[len(keys)-1]
+	_, err = bt.Seek(seg.NewReader(kv.MakeGetter(), compress), lastKey[:len(lastKey)-1])
+	require.ErrorContains(t, err, "val not found")
+}
+
 func TestFooter_EncodeDecodeRoundTrip(t *testing.T) {
 	f := Footer{
 		Meta:          Metadata{KeysCount: 12345, M: 256, EfOffset: 1 << 33}, // EfOffset > 4GiB: must be uint64

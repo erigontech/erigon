@@ -537,6 +537,9 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 				cur.nextNoRead()
 			}
 
+			if !g.HasNext() {
+				return nil, fmt.Errorf("pair %d/%d key not found in %s", cur.d, b.offt.Count(), g.FileName())
+			}
 			cur.key, _ = g.Next(cur.key[:0])
 
 			if cmp = bytes.Compare(cur.key, seekKey); cmp < 0 {
@@ -544,6 +547,9 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 				continue
 			}
 
+			if !g.HasNext() {
+				return nil, fmt.Errorf("pair %d/%d val not found in %s", cur.d, b.offt.Count(), g.FileName())
+			}
 			cur.value, _ = g.Next(cur.value[:0])
 			return cur, nil
 		}

@@ -4397,3 +4397,64 @@ func beginRo(t testing.TB, db kv.RoDB) kv.Tx {
 	t.Cleanup(tx.Rollback)
 	return tx
 }
+
+func TestDomain_HashIndexedFileScanReturnsErrorOnMissingValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	require := require.New(t)
+
+	cfg := statecfg.Schema.RCacheDomain // as statecfg.EnableHistoricalRCache sets it
+	cfg.Hist.IiCfg.Enabled, cfg.Hist.HistoryDisabled, cfg.Hist.SnapshotsDisabled = true, false, false
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
+	require.False(d.Accessors.Has(statecfg.AccessorBTree))
+	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	for _, k := range keys {
+		require.NoError(writer.PutWithPrev(k, []byte{0xAA}, 1, nil))
+	}
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), true)
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(dt.files, 1)
+
+	// Copy the .kv file without the value of its last key.
+	src := dt.files[0].src.decompressor
+	r := d.dataReader(src)
+	r.Reset(0)
+	var lastKeyEnd, wordsLen uint64
+	for r.HasNext() {
+		_, lastKeyEnd = r.Next(nil)
+		wordsLen, _ = r.Skip()
+	}
+	raw, err := os.ReadFile(src.FilePath())
+	require.NoError(err)
+	wordsStart := uint64(src.Size()) - wordsLen
+	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
+	truncated, err := seg.NewDecompressor(truncatedPath)
+	require.NoError(err)
+	defer truncated.Close()
+	dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
+
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
+	}
+	require.ErrorContains(err, "val not found")
+
+	_, err = dt.DebugRangeLatestFromFiles(keys[len(keys)-1], nil, kv.Unlim)
+	require.ErrorContains(err, "val not found")
+}

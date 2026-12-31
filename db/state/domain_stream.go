@@ -286,6 +286,9 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 			// Linear scan to find first key >= hi.from
 			for reader.HasNext() {
 				key, _ = reader.Next(nil)
+				if !reader.HasNext() {
+					return fmt.Errorf("val not found for key %x in %s", key, reader.FileName())
+				}
 				if hi.from == nil || bytes.Compare(key, hi.from) >= 0 {
 					value, _ = reader.Next(nil)
 					break
@@ -329,6 +332,9 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 				} else { // Direct .kv file iteration
 					if ci1.kvReader.HasNext() {
 						k, _ := ci1.kvReader.Next(nil)
+						if !ci1.kvReader.HasNext() {
+							return fmt.Errorf("val not found for key %x in %s", k, ci1.kvReader.FileName())
+						}
 						v, _ := ci1.kvReader.Next(nil)
 						ci1.key = bytes.Clone(k)
 						ci1.val = bytes.Clone(v)
