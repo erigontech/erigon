@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/utils/threading"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -370,9 +371,44 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 		return
 	}
 	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
-	for _, index := range indices {
-		f.applyLatestMessage(index, message, gloas)
+	// The filter only pays off when ParallelChunks can split the work.
+	var newer []bool
+	if len(indices) >= 2*threading.MinItemsPerChunk {
+		newer = f.findNewerVotes(message, indices, gloas)
 	}
+	for i, index := range indices {
+		if len(newer) == 0 || newer[i] {
+			f.applyLatestMessage(index, message, gloas)
+		}
+	}
+}
+
+// findNewerVotes reports, for each index, whether message would replace its latest vote. Most votes of a block
+// are already known from gossip, so this read-only filter runs in parallel. The caller must hold f.mu.
+func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64, gloas bool) []bool {
+	newer := make([]bool, len(indices))
+	f.latestMessages.mu.RLock()
+	defer f.latestMessages.mu.RUnlock()
+	threading.ParallelChunks(len(indices), func(from, to int) {
+		for i := from; i < to; i++ {
+			if f.isUnequivocating(indices[i]) {
+				continue
+			}
+			previous, has := f.latestMessages.getRLocked(int(indices[i]))
+			newer[i] = isNewerVote(message, previous, has, gloas)
+		}
+	})
+	return newer
+}
+
+func isNewerVote(message, previous LatestMessage, has, gloas bool) bool {
+	if !has {
+		return true
+	}
+	if gloas {
+		return message.Slot > previous.Slot
+	}
+	return message.Epoch > previous.Epoch
 }
 
 func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
@@ -422,15 +458,12 @@ func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage
 		return
 	}
 	previous, has := f.getLatestMessage(index)
+	if !isNewerVote(message, previous, has, gloas) {
+		return
+	}
 	if gloas {
-		if has && message.Slot <= previous.Slot {
-			return
-		}
 		message.Epoch = 0
 	} else {
-		if has && message.Epoch <= previous.Epoch {
-			return
-		}
 		message.PayloadPresent = false
 	}
 	f.setLatestMessage(index, message)

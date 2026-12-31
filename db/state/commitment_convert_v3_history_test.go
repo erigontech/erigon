@@ -52,7 +52,9 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
+	commitmentconvert "github.com/erigontech/erigon/execution/commitment/convert"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	"github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -1198,4 +1200,118 @@ func TestConvertCommitmentFiles_V3RejectsStagedDomainFileTheVerifyViewCannotRead
 	err := convertErr(t, db, state.ConvertOpts{TargetV3: true})
 	require.ErrorContains(t, err, "is not readable by the verify view")
 	requireDomainsNotSwapped(t, dirs)
+}
+
+func duplicateCommitmentHistoryVersion(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregator) {
+	t.Helper()
+	dirs := agg.Dirs()
+	historyPaths, err := filepath.Glob(filepath.Join(dirs.SnapHistory, "*-commitment.*.v"))
+	require.NoError(t, err)
+	require.NotEmpty(t, historyPaths)
+	historyPath := historyPaths[len(historyPaths)-1]
+	rangeBase := strings.TrimSuffix(historyPath[strings.LastIndex(historyPath, "-commitment."):], ".v")
+	idxPaths, err := filepath.Glob(filepath.Join(dirs.SnapIdx, "*"+rangeBase+".ef"))
+	require.NoError(t, err)
+	require.Len(t, idxPaths, 1)
+	idxPath := idxPaths[0]
+	cfg := agg.Cfg(kv.CommitmentDomain).Hist
+	values := readCommitmentHistoryValues(t, historyPath, cfg)
+	idxPairs := readCommitmentHistoryIndex(t, idxPath, cfg)
+	from, _ := commitmentFileRange(t, historyPath)
+	baseTxNum := from * agg.StepSize()
+
+	var historyPairs []commitmentHistoryPair
+	var sequence multiencseq.SequenceBuilder
+	duplicated, read := false, 0
+	for i, pair := range idxPairs {
+		var txNums []uint64
+		for it := multiencseq.ReadMultiEncSeq(baseTxNum, pair.value).Iterator(0); it.HasNext(); {
+			txNum, iterErr := it.Next()
+			require.NoError(t, iterErr)
+			value := values[read].value
+			read++
+			key := append(binary.BigEndian.AppendUint64(nil, txNum), pair.key...)
+			txNums = append(txNums, txNum)
+			historyPairs = append(historyPairs, commitmentHistoryPair{key: key, value: value})
+			if duplicated || pair.key[0] > 0x1f || len(value) == 0 {
+				continue
+			}
+			var hash []byte
+			require.NoError(t, branch.BranchData(value).ForEachCell(func(_ int, c branch.BranchCell) error {
+				if len(c.Hash) == length.Hash && len(c.StorageAddr) == 0 {
+					hash = slices.Clone(c.Hash)
+				}
+				return nil
+			}))
+			if hash == nil {
+				continue
+			}
+			duplicated = true
+			other := slices.Clone(value)
+			other[bytes.Index(other, hash)] ^= 0xff
+			txNums = append(txNums, txNum)
+			historyPairs = append(historyPairs, commitmentHistoryPair{key: key, value: other})
+		}
+		sequence.Reset(baseTxNum, uint64(len(txNums)), txNums[len(txNums)-1])
+		for _, txNum := range txNums {
+			sequence.AddOffset(txNum)
+		}
+		sequence.Build()
+		idxPairs[i].value = sequence.AppendBytes(nil)
+	}
+	require.True(t, duplicated)
+	require.Len(t, values, read)
+	d, err := seg.NewDecompressor(historyPath)
+	require.NoError(t, err)
+	cfg.CompressorCfg = cfg.CompressorCfg.WithValuesOnCompressedPage(d.CompressedPageValuesCount())
+	d.Close()
+
+	agg.CloseFilesNoReopen()
+	for _, ext := range []string{".efi", ".vi"} {
+		accessors, err := filepath.Glob(filepath.Join(dirs.SnapAccessors, "*"+rangeBase+ext))
+		require.NoError(t, err)
+		require.NotEmpty(t, accessors)
+		for _, accessor := range accessors {
+			require.NoError(t, dir.RemoveFile(accessor))
+		}
+	}
+	rewriteCommitmentHistoryV3(t, dirs, historyPath, historyPairs, cfg)
+	rewriteCommitmentHistoryIndex(t, dirs, idxPath, idxPairs, cfg)
+	require.NoError(t, agg.ReloadFiles())
+	require.NoError(t, agg.BuildMissedAccessors(t.Context(), db, 1))
+}
+
+func TestConvertCommitmentFiles_V3HistoryResolveErrorStopsWriter(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg, _ := testDbAggregatorWithCommitmentHistory(t, 10, 4)
+	duplicateCommitmentHistoryVersion(t, db, agg)
+	agg.SetCompressWorkersForTest(4)
+	before := goleak.IgnoreCurrent()
+
+	require.ErrorIs(t, convertErr(t, db, state.ConvertOpts{TargetV3: true}), commitmentconvert.ErrLegacyConflict)
+
+	goleak.VerifyNone(t, before)
+}
+
+func TestConvertCommitmentFiles_V3HistoryEfCompressorErrorStopsWriter(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg, _ := testDbAggregatorWithCommitmentHistory(t, 10, 4)
+	dirs := agg.Dirs()
+	efPaths, err := filepath.Glob(filepath.Join(dirs.SnapIdx, "*-commitment.*.ef"))
+	require.NoError(t, err)
+	require.NotEmpty(t, efPaths)
+	for _, p := range efPaths {
+		_, rangeAndExt, ok := strings.Cut(filepath.Base(p), "-")
+		require.True(t, ok)
+		require.NoError(t, os.MkdirAll(filepath.Join(dirs.Tmp, "v3.0-"+rangeAndExt+".idt", "block"), 0o755))
+	}
+	agg.SetCompressWorkersForTest(4)
+	before := goleak.IgnoreCurrent()
+
+	require.ErrorContains(t, convertErr(t, db, state.ConvertOpts{TargetV3: true}), ".ef.idt")
+
+	goleak.VerifyNone(t, before)
+	leftover, err := filepath.Glob(filepath.Join(dirs.Tmp, "*commitment*.v.idt"))
+	require.NoError(t, err)
+	require.Empty(t, leftover)
 }
