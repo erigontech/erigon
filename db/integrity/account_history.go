@@ -109,21 +109,29 @@ func CheckCodeHash(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failF
 		if err != nil {
 			return err
 		}
-		return reportCodeMismatch(&probs, failFast, addr, codeHash, code, fmt.Sprintf("after txNum %d", txNum))
+		return reportCodeMismatch(&probs, CodeHash, failFast, addr, codeHash, code, fmt.Sprintf("after txNum %d", txNum))
 	})
 	if historyErr != nil && !errors.Is(historyErr, ErrSkipped) {
 		return historyErr
 	}
-	if err := walkLatest(ctx, sc, db, kv.CodeDomain, logger, CodeHash, func(tx kv.TemporalTx, addr, code []byte) error {
+	return cmp.Or(checkLatestCode(ctx, sc, db, failFast, logger, CodeHash, &probs), historyErr)
+}
+
+func CheckCodeHashLatest(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failFast bool, logger log.Logger) error {
+	return checkLatestCode(ctx, sc, db, failFast, logger, CodeHashLatest, &problems{})
+}
+
+func checkLatestCode(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failFast bool, logger log.Logger, check Check, probs *problems) error {
+	if err := walkLatest(ctx, sc, db, kv.CodeDomain, logger, check, func(tx kv.TemporalTx, addr, code []byte) error {
 		acc, _, err := tx.GetLatest(kv.AccountsDomain, addr, kv.GetLatestOptions{})
 		if err != nil {
 			return err
 		}
-		return reportCodeMismatch(&probs, failFast, addr, accounts.DeserialiseV3CodeHash(acc), code, "in the latest state")
+		return reportCodeMismatch(probs, check, failFast, addr, accounts.DeserialiseV3CodeHash(acc), code, "in the latest state")
 	}); err != nil {
 		return err
 	}
-	return cmp.Or(probs.verdict(string(CodeHash)), historyErr)
+	return probs.verdict(string(check))
 }
 
 // walkLatest calls visit for the first key of each sampled account in the domain's latest
@@ -183,7 +191,7 @@ func walkLatest(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, d kv.Dom
 	return err
 }
 
-func reportCodeMismatch(probs *problems, failFast bool, addr, codeHash, code []byte, when string) error {
+func reportCodeMismatch(probs *problems, check Check, failFast bool, addr, codeHash, code []byte, when string) error {
 	want := empty.CodeHash
 	if codeHash != nil {
 		want = common.Hash(codeHash)
@@ -192,7 +200,7 @@ func reportCodeMismatch(probs *problems, failFast bool, addr, codeHash, code []b
 		return nil
 	}
 	return probs.report(failFast, fmt.Errorf("%w: %s: account %x %s has code hash %x, but code %x",
-		ErrIntegrity, CodeHash, addr, when, want, common.Shorten(code, 32)))
+		ErrIntegrity, check, addr, when, want, common.Shorten(code, 32)))
 }
 
 type accountChangeVisitor func(tx kv.TemporalTx, addr []byte, txNum uint64, before, after []byte) error
