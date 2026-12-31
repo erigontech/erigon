@@ -36,6 +36,10 @@ REFRESH_BEFORE_LEG_M="${REFRESH_BEFORE_LEG_M:-1}"
 PUB_HTTP_PORT="${PUB_HTTP_PORT:-19845}"
 ITER="${ITER:-5}"
 RANDOMIZE_DEPTHS="${RANDOMIZE_DEPTHS:-true}"
+# Slots per unwind regime per leg (see lib/regime-plan.sh). 2 is a full
+# second sweep of modes b-e; ITER follows from it.
+REGIME_REPEATS="${REGIME_REPEATS:-2}"
+REGIME_REMEASURE="${REGIME_REMEASURE:-1}"
 # UNSTABLE_PROCESS=1 lets each leg interrupt its own node — see
 # scripts/lib/unstable-process.sh. Off by default so a campaign hunting a
 # baseline defect can rule the harness out. Each leg draws from
@@ -414,6 +418,7 @@ run_leg_p() {
   local rc=0
   env -u PUBLISHER_ENR \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
+    REGIME_REPEATS="$REGIME_REPEATS" REGIME_REMEASURE="$REGIME_REMEASURE" \
     UNSTABLE_PROCESS="$UNSTABLE_PROCESS" UNSTABLE_BUDGET="$UNSTABLE_BUDGET" \
     UNSTABLE_SEED="$((UNSTABLE_SEED_BASE + cycle))" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \
@@ -484,6 +489,7 @@ run_leg_m() {
   env PUBLISHER_ENR="$ENR" \
     ${ARCHIVE_ENV:+ARCHIVE_ENR="$ARCHIVE_ENR"} \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
+    REGIME_REPEATS="$REGIME_REPEATS" REGIME_REMEASURE="$REGIME_REMEASURE" \
     UNSTABLE_PROCESS="$UNSTABLE_PROCESS" UNSTABLE_BUDGET="$UNSTABLE_BUDGET" \
     UNSTABLE_SEED="$((UNSTABLE_SEED_BASE + cycle))" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \

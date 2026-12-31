@@ -33,6 +33,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/unstable-process.sh"
 # shellcheck source=scripts/lib/consumer-restart.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/consumer-restart.sh"
+# shellcheck source=lib/regime-plan.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/regime-plan.sh"
 
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-soak.bkzAnZ}"
 REBUILD_STAGNATION_POLL_LIMIT="${REBUILD_STAGNATION_POLL_LIMIT:-24}"
@@ -53,6 +55,13 @@ ITER="${ITER:-4}"
 # The subcommand fails loudly if regime 4 or 5 is unreachable — never
 # silently downgrades coverage. Regime 3 may be absent; the rest keep
 # their numbers. Set DEPTHS to override (CSV).
+# Slots each unwind regime gets per leg. 2 lets a regime meet the files its
+# own previous unwind rebuilt; 1 restores the single sweep.
+REGIME_REPEATS="${REGIME_REPEATS:-2}"
+# Re-read the regime bands before each iteration instead of trusting the
+# plan drawn at leg start: merges and retires move them while the leg runs,
+# and a stale band mislabels the mode in the CSV.
+REGIME_REMEASURE="${REGIME_REMEASURE:-1}"
 DEPTHS="${DEPTHS:-}"
 # integration binary path — used by Phase 3.5 to compute regime targets.
 INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
@@ -695,16 +704,10 @@ if [[ -z "$DEPTHS" ]]; then
         echo "  regimes available: ${AVAIL_REGIMES[*]}"
         head_hex=$(eth_block_number)
         HEAD_NOW=$(hex_to_dec "$head_hex")
-        # Build a cyclic list over the regimes that are actually available,
-        # then shuffle with the seed. Distinct regimes-per-iter across ITER
-        # preserved.
-        REGIME_SEQ=""
-        _navail=${#AVAIL_REGIMES[@]}
-        for ((_i=0; _i<ITER; _i++)); do
-            REGIME_SEQ="${REGIME_SEQ}${AVAIL_REGIMES[$((_i % _navail))]}\n"
-        done
-        SHUFFLED=$(printf '%b' "$REGIME_SEQ" \
-            | shuf --random-source=<(openssl enc -aes-256-ctr -pass "pass:$RANDOM_SEED-order" -nosalt < /dev/zero 2>/dev/null))
+        SHUFFLED=$(regime_multiset "$REGIME_REPEATS" "${AVAIL_REGIMES[@]}" \
+            | regime_shuffle "$RANDOM_SEED-order")
+        ITER=$(grep -c . <<< "$SHUFFLED")
+        echo "  regime repeats=$REGIME_REPEATS iters=$ITER order=$(tr '\n' ',' <<< "$SHUFFLED" | sed 's/,$//')"
         DEPTHS=""
         _iter=0
         while read -r regime; do
@@ -832,6 +835,8 @@ set -o pipefail
 # process-name match also sees the publisher, which outlives any crash.
 ERIGON_PID="$ELPID" UNSTABLE_PLAN="$UNSTABLE_PLAN" \
     DATADIR="$DATADIR" LAUNCH_CMD="$LAUNCH_CMD" CONSUMER_PID_FILE="$CONSUMER_PID_FILE" \
+    REGIME_REMEASURE="$REGIME_REMEASURE" INTEGRATION_BIN="$INTEGRATION_BIN" \
+    REGIME_SEED="${RANDOM_SEED:-}" \
     "$SOAK_CMD" --rpc "$RPC" --log "$LOG" --iter "$ITER" \
     --depths "$DEPTHS" --regimes "${REGIMES:-}" \
     --snap-dir "$SNAP_DIR" --out "$SOAK_OUT" \

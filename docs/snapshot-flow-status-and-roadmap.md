@@ -287,6 +287,37 @@ runs share `scripts/lib/consumer-restart.sh`, and the live pid lives in a file s
 the driver's exit trap keeps protecting the datadir across a restart its child
 performed.
 
+### 6.2b Regime repeats — `REGIME_REPEATS`
+
+A leg runs one scenario-3 unwind per slot, and `scripts/lib/regime-plan.sh`
+decides which regime each slot gets. `REGIME_REPEATS` (default 2) is how many
+slots each unwind regime receives; regime 1 keeps a single slot because it
+performs no unwind and every iteration already runs two `mode_a` scenarios.
+`ITER` follows from the plan rather than bounding it, so the default leg is 9
+iterations: regimes 1-5 once plus 2-5 a second time, shuffled.
+
+The second slot is the point. With one slot per regime, a regime's files are
+only ever unwound in the shape forward sync left them. A regime that appears
+twice meets, on its second slot, the files its own earlier unwind rebuilt.
+
+| `REGIME_REPEATS` | slots | leg |
+|---|---|---|
+| 1 | 5 | single sweep |
+| 2 | 9 | default |
+| 3 | 13 | |
+
+Order is seeded and recorded (`RANDOM_SEED`), so a failing leg replays.
+
+`REGIME_REMEASURE` (default 1) re-reads the regime bands before each
+iteration instead of trusting the plan drawn at leg start. Bands for regimes
+3-5 are anchored to `.kv` file ranges, which merges and retires move while the
+leg runs, so a depth drawn once drifts out of the regime it was drawn for and
+mislabels the mode in the CSV. Re-reading also means a repeat draws its target
+from the layout the earlier unwind produced rather than replaying the same
+block. When a regime has no band at its turn — regime 3 legitimately has none
+at times — the iteration runs under the ambiguous `mode_bcd` label rather than
+claim coverage it cannot prove.
+
 ### 6.3 Erigon launcher
 
 `scripts/erigon-launch-hoodi-soak.sh`. Standard flag set, used by the manual restart path AND the soak harness — single source of truth for V2-mode launches.

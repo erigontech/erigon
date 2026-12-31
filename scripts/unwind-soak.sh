@@ -40,6 +40,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/unstable-process.sh"
 # shellcheck source=scripts/lib/consumer-restart.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/consumer-restart.sh"
+# shellcheck source=lib/regime-plan.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/regime-plan.sh"
 
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
@@ -54,6 +56,14 @@ SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
 # Interruptions this leg performs, as the "slot:kind" lines unstable_plan emits.
 # Empty is the default: the soak then runs exactly as it does without the flag,
 # so a campaign hunting a baseline defect can rule the disturbances out.
+# Re-read the regime bands before each unwind. The plan fixes which regime
+# an iteration runs; where inside it the target lands is drawn from the
+# layout as it stands, so a repeat aims at the files the earlier unwind
+# rebuilt rather than replaying the same block.
+REGIME_REMEASURE="${REGIME_REMEASURE:-0}"
+INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
+REGIME_SEED="${REGIME_SEED:-soak}"
+REGIME_CHAIN="${REGIME_CHAIN:-hoodi}"
 UNSTABLE_PLAN="${UNSTABLE_PLAN:-}"
 UNSTABLE_KILL_AFTER_SEC="${UNSTABLE_KILL_AFTER_SEC:-20}"
 UNSTABLE_RPC_READY_SEC="${UNSTABLE_RPC_READY_SEC:-900}"
@@ -985,6 +995,28 @@ if [[ -n "${SNAPSHOT_BETWEEN_ITERS_DIR:-}" && -d "$SNAP_DIR" ]]; then
     cp -al "$SNAP_DIR"/. "$baseline_dst"/ 2>/dev/null || true
     echo "snapshot-between-iters: baseline captured to $baseline_dst"
 fi
+# regime_fresh_depth <regime> <iter> — a depth whose target is drawn from the
+# regime's band as it stands now. Fails when the regime has no band at this
+# moment, which regime 3 (the volatile range) legitimately does.
+regime_fresh_depth() {
+    local regime="$1" iter="$2" out band lo hi target head_hex head
+    out=$(mktemp)
+    if ! "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain="$REGIME_CHAIN" >"$out" 2>&1; then
+        rm -f "$out"
+        return 1
+    fi
+    band=$(regime_bands "$out" | awk -v r="$regime" '$1 == r { print $2, $3; exit }')
+    rm -f "$out"
+    [[ -z "$band" ]] && return 1
+    read -r lo hi <<< "$band"
+    target=$(regime_draw "$REGIME_SEED-iter-$iter" "$lo" "$hi") || return 1
+    head_hex=$(eth_block_number)
+    [[ "$head_hex" == "null" || -z "$head_hex" ]] && return 1
+    head=$(hex_to_dec "$head_hex")
+    [[ "$head" -le "$target" ]] && return 1
+    echo $((head - target))
+}
+
 for ((i=1; i<=ITER; i++)); do
     DEPTH=${DEPTHS[$((i-1))]}
     # Regime for scenario 3 comes from Phase 3.5 (regime-depths). Absent
@@ -994,6 +1026,18 @@ for ((i=1; i<=ITER; i++)); do
         S3_REGIME=${REGIMES[$((i-1))]}
     fi
     S3_MODE=$(regime2mode "$S3_REGIME")
+    if [[ "$REGIME_REMEASURE" == "1" && -n "$S3_REGIME" ]]; then
+        if S3_FRESH=$(regime_fresh_depth "$S3_REGIME" "$i"); then
+            echo "iter $i: regime=$S3_REGIME bands re-read, depth $DEPTH -> $S3_FRESH"
+            DEPTH=$S3_FRESH
+        else
+            # The planned depth was drawn against a layout that has since moved,
+            # so the mode it claims is no longer provable. Run it under the
+            # ambiguous label rather than record coverage we cannot stand behind.
+            echo "iter $i: regime=$S3_REGIME has no band now - keeping depth $DEPTH, label ambiguous"
+            S3_MODE=mode_bcd
+        fi
+    fi
 
     # SKIP_SCENARIOS_1_2=1 short-circuits past both mode-A scenarios
     # straight to scenario 3. Used when hunting a scenario-3 failure
