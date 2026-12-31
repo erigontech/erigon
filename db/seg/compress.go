@@ -314,6 +314,18 @@ func (c *Compressor) AddUncompressedWord(word []byte) error {
 	return c.uncompressedFile.AppendUncompressed(word)
 }
 
+// PublicationMu serializes segment publication with snapshot cleanup. A rename
+// between an identity check and unlink would otherwise lose the new file.
+var PublicationMu sync.Mutex
+
+func Publish(tmp, path string) error {
+	if filepath.Ext(path) == ".seg" {
+		PublicationMu.Lock()
+		defer PublicationMu.Unlock()
+	}
+	return os.Rename(tmp, path)
+}
+
 func (c *Compressor) Compress() error {
 	if err := c.uncompressedFile.Flush(); err != nil {
 		return err
@@ -404,7 +416,7 @@ func (c *Compressor) Compress() error {
 	if err := cf.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpFileName, c.outputFile); err != nil {
+	if err := Publish(tmpFileName, c.outputFile); err != nil {
 		return fmt.Errorf("renaming: %w", err)
 	}
 

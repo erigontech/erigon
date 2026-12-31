@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -316,6 +318,10 @@ func (s *DirtySegment) openFile(dir string) (*os.File, error) {
 }
 
 func (s *DirtySegment) decompress(f *os.File) (err error) {
+	f, err = allowSegmentDelete(f)
+	if err != nil {
+		return err
+	}
 	s.Decompressor, err = seg.NewDecompressorFromFile(f)
 	if err != nil {
 		return fmt.Errorf("%w, fileName: %s", err, s.FileName())
@@ -348,25 +354,41 @@ func (s *DirtySegment) close() {
 	}
 }
 
-func (s *DirtySegment) closeAndRemoveFiles(heldIdxFiles map[string]bool) {
-	if s != nil {
-		toRemove := make([]string, 0, 1+len(s.indexes))
-		if s.Decompressor != nil {
-			toRemove = append(toRemove, s.FilePath())
-		}
-		for _, index := range s.indexes {
-			if index == nil {
-				continue
-			}
-			if heldIdxFiles[index.FilePath()] {
-				continue
-			}
-			toRemove = append(toRemove, index.FilePath())
-		}
-		s.closeIdx()
-		s.closeSeg()
-		removeOldFiles(toRemove)
+type failedUnlink struct {
+	pin     *os.File
+	indexes map[string]string
+}
+
+func segmentReplaced(path string, pin *os.File) (bool, error) {
+	original, err := pin.Stat()
+	if err != nil {
+		return false, err
 	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return false, err
+	}
+	if !current.Mode().IsRegular() {
+		return false, errNotRegularFile
+	}
+	return !os.SameFile(original, current), nil
+}
+
+func (s *BaseRoSnapshots) unlinkSegment(path string, pin *os.File) bool {
+	seg.PublicationMu.Lock()
+	defer seg.PublicationMu.Unlock()
+	replaced, err := segmentReplaced(path, pin)
+	if !replaced {
+		if err == nil {
+			err = s.removeFile(path)
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		_ = dir.RemoveFile(path + ".torrent")
+	}
+	_ = pin.Close()
+	return true
 }
 
 func (s *DirtySegment) OpenIdxIfNeed(dir string, optimistic bool, dirEntries []string) (err error) {
@@ -483,6 +505,9 @@ type BaseRoSnapshots struct {
 	// oldestVisible is the chain head: reclamation walks oldest->newest from here,
 	// deleting a generation's retired files once its refcnt hits 0. Mutated under dirtyLock.
 	oldestVisible *snapshotVisible
+	failedUnlinks map[string]failedUnlink
+	retryIndexes  map[string]string
+	closed        bool
 
 	dir        string
 	idxMax     atomic.Uint64 // all types of .idx files are available - up to this number
@@ -987,6 +1012,7 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 	old.retired = retired
 	old.next = next
 	s.visible.Store(next)
+	s.retryUnlinks()
 
 	// `recalcVisibleFiles` is rare background operation under `dirtyFilesLock`
 	// it's good idea to delete files here, then hot reader-Close path will more likely be lock-free
@@ -1017,10 +1043,18 @@ func (s *BaseRoSnapshots) releaseVisible(v *snapshotVisible) {
 	}
 }
 
-// pendingUnlinkNames is every retired segment a reader's pin still holds on disk. Reopening
-// one costs an fd and a mapping per rescan for as long as the pin lasts. Needs dirtyLock.
+// Exclude retired files still on disk, but allow a replacement at the same path.
+// Requires dirtyLock.
 func (s *BaseRoSnapshots) pendingUnlinkNames() map[string]struct{} {
 	var names map[string]struct{}
+	if len(s.failedUnlinks) != 0 {
+		names = make(map[string]struct{}, len(s.failedUnlinks))
+		for path, failed := range s.failedUnlinks {
+			if replaced, _ := segmentReplaced(path, failed.pin); !replaced {
+				names[filepath.Base(path)] = struct{}{}
+			}
+		}
+	}
 	s.forEachRetired(func(sn *DirtySegment) {
 		if !sn.canDelete.Load() {
 			return // already gone from disk; nothing to reopen
@@ -1100,7 +1134,29 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 		h.retired = nil
 		s.oldestVisible = h.next
 	}
+	if len(toDelete) > 0 {
+		s.forEachRetired(func(sn *DirtySegment) {
+			if !sn.canDelete.Load() {
+				return
+			}
+			for _, index := range sn.indexes {
+				if index != nil {
+					held[index.FilePath()] = true
+				}
+			}
+		})
+	}
 	s.reclaimSegments(toDelete, held)
+	if len(s.retryIndexes) != 0 && s.oldestVisible == cur {
+		s.removeUnusedIndexes(s.retryIndexes, s.heldIndexPaths())
+		s.retryIndexes = nil
+	}
+	if s.closed {
+		for _, failed := range s.failedUnlinks {
+			_ = failed.pin.Close()
+		}
+		s.failedUnlinks = nil
+	}
 }
 
 func (s *BaseRoSnapshots) reclaimRetired() {
@@ -1135,6 +1191,10 @@ func retire(reason mvcc.RetireReason, segs retiredSegments) {
 
 // reclaimSegments removes deletable segments after drained close-only handles have closed.
 func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]bool) {
+	if len(segs) == 0 {
+		return
+	}
+	pending := make(map[string]string)
 	for _, sn := range segs {
 		s.dirty[sn.Type().Enum()].Ascend(&DirtySegment{Range: sn.Range}, func(survivor *DirtySegment) bool {
 			if survivor.Range != sn.Range {
@@ -1147,7 +1207,135 @@ func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]
 			}
 			return true
 		})
-		sn.closeAndRemoveFiles(held)
+		indexes := pending
+		if sn.Decompressor != nil {
+			path := sn.FilePath()
+			pin := sn.ReleaseFile()
+			sn.Decompressor = nil
+			if pin == nil {
+				indexes = nil
+			} else if !s.unlinkSegment(path, pin) {
+				if s.failedUnlinks == nil {
+					s.failedUnlinks = make(map[string]failedUnlink)
+				}
+				if prior, ok := s.failedUnlinks[path]; ok {
+					_ = prior.pin.Close()
+					indexes = prior.indexes
+				} else {
+					indexes = make(map[string]string)
+				}
+				s.failedUnlinks[path] = failedUnlink{pin: pin, indexes: indexes}
+			}
+		}
+		for _, index := range sn.indexes {
+			if index == nil {
+				continue
+			}
+			if indexes == nil {
+				held[index.FilePath()] = true
+				continue
+			}
+			indexes[index.FilePath()] = snaptype.SegmentFileMask(sn.from, sn.to, sn.Type().Enum())
+		}
+		sn.closeIdx()
+	}
+	s.holdFailedIndexes(held)
+	s.removeUnusedIndexes(pending, held)
+}
+
+func (s *BaseRoSnapshots) heldIndexPaths() map[string]bool {
+	held := make(map[string]bool)
+	hold := func(seg *DirtySegment) {
+		for _, index := range seg.indexes {
+			if index != nil {
+				held[index.FilePath()] = true
+			}
+		}
+	}
+	for _, t := range s.enums {
+		s.dirty[t].Walk(func(segs []*DirtySegment) bool {
+			for _, seg := range segs {
+				hold(seg)
+			}
+			return true
+		})
+	}
+	s.forEachRetired(hold)
+	s.holdFailedIndexes(held)
+	return held
+}
+
+func (s *BaseRoSnapshots) holdFailedIndexes(held map[string]bool) {
+	for _, failed := range s.failedUnlinks {
+		for path := range failed.indexes {
+			held[path] = true
+		}
+	}
+}
+
+func (s *BaseRoSnapshots) retryUnlinks() {
+	for path, failed := range s.failedUnlinks {
+		if s.unlinkSegment(path, failed.pin) {
+			delete(s.failedUnlinks, path)
+			if s.retryIndexes == nil {
+				s.retryIndexes = failed.indexes
+			} else {
+				maps.Copy(s.retryIndexes, failed.indexes)
+			}
+		}
+	}
+}
+
+// Even an unopened segment can use a retired segment's index. Keep publication
+// blocked from the directory scan until the last index unlink.
+func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]string, held map[string]bool) {
+	maps.DeleteFunc(pending, func(path, _ string) bool { return held[path] })
+	if len(pending) == 0 {
+		return
+	}
+	seg.PublicationMu.Lock()
+	defer seg.PublicationMu.Unlock()
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	files := make(map[string][]string)
+	for _, entry := range entries {
+		ext := filepath.Ext(entry.Name())
+		if entry.IsDir() || (ext != ".seg" && ext != ".idx") {
+			continue
+		}
+		// Both v1 and v1.0 are valid prefixes for the same range.
+		_, suffix, ok := strings.Cut(entry.Name(), "-")
+		if ok {
+			mask := "*-" + suffix
+			files[mask] = append(files[mask], entry.Name())
+		}
+	}
+	for path, segmentMask := range pending {
+		if len(files[segmentMask]) != 0 {
+			name := filepath.Base(path)
+			current, err := version.ParseVersion(name)
+			if err != nil {
+				continue
+			}
+			_, suffix, _ := strings.Cut(name, "-")
+			mask := "*-" + suffix
+			best, ver, ok, err := version.MatchVersionedFile(mask, files[mask], s.dir)
+			if err != nil || !ok || !ver.Greater(current) {
+				continue
+			}
+			info, err := os.Lstat(best)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			idx, err := recsplit.OpenIndex(best)
+			if err != nil {
+				continue
+			}
+			idx.Close()
+		}
+		removeOldFiles([]string{path})
 	}
 }
 
@@ -1264,6 +1452,7 @@ func AllTypedSegments(dir string, types []snaptype.Type) (res []snaptype.FileInf
 }
 
 func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic bool) error {
+	s.closed = false
 	wg := &errgroup.Group{}
 	wg.SetLimit(estimate.HalfCPUs())
 	//fmt.Println("RS", s)
@@ -1339,6 +1528,11 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			segmentVersion = f.Type.Versions().Current
 		}
 		sn := &DirtySegment{segType: f.Type, version: segmentVersion, Range: Range{f.From, f.To}, frozen: s.snCfg.IsFrozen(*f)}
+		if len(pendingUnlink) != 0 {
+			if _, dead := pendingUnlink[sn.FileName()]; dead {
+				continue
+			}
+		}
 		existing, exists := segtype.Get(sn)
 		if exists {
 			sn = existing
@@ -1506,6 +1700,7 @@ func (s *BaseRoSnapshots) Close() {
 	// share them, so a reader pinned to any older one would lose its Decompressor mid-read.
 	// The last reader to drain closes them; the files themselves stay on disk.
 	detached := s.retireSegmentsNotInList(mvcc.RetireReasonWasDeletedFromDisk, nil)
+	s.closed = true
 	s.recalcVisibleFiles(s.alignMin, detached)
 }
 
@@ -1676,11 +1871,17 @@ func isIndexedOnDisk(dirPath string, f snaptype.FileInfo) bool {
 
 func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error {
 	notOwned := func(f snaptype.FileInfo) bool { return !s.HasType(f.Type) }
+	s.dirtyLock.RLock()
 	list, err := snaptype.Segments(s.dir)
+	pending := s.pendingUnlinkNames()
+	s.dirtyLock.RUnlock()
 	if err != nil {
 		return err
 	}
-	list = slices.DeleteFunc(list, notOwned)
+	list = slices.DeleteFunc(list, func(f snaptype.FileInfo) bool {
+		_, dead := pending[f.Name()]
+		return dead || notOwned(f)
+	})
 	list, superseded := supersededEqualRangeVersions(list)
 	// A hidden file covers nothing yet: its smaller files stay until every type has its range.
 	hidden := s.hiddenFiles()
@@ -1695,6 +1896,10 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	keepNames := make([]string, 0, len(keepSegments))
 	for i := range keepSegments {
 		keepNames = append(keepNames, keepSegments[i].Name())
+	}
+
+	for name := range pending {
+		keepNames = append(keepNames, name)
 	}
 
 	idxList, err := snaptype.IdxFiles(s.dir)
@@ -1805,23 +2010,7 @@ func (s *BaseRoSnapshots) removeOrphanedIdx(superseded []snaptype.FileInfo) {
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
 
-	held := make(map[string]struct{})
-	hold := func(seg *DirtySegment) {
-		for _, index := range seg.indexes {
-			if index != nil {
-				held[index.FilePath()] = struct{}{}
-			}
-		}
-	}
-	for _, t := range s.enums {
-		s.dirty[t].Walk(func(segs []*DirtySegment) bool {
-			for _, seg := range segs {
-				hold(seg)
-			}
-			return true
-		})
-	}
-	s.forEachRetired(hold)
+	held := s.heldIndexPaths()
 
 	orphans := make([]string, 0, len(superseded))
 	for i := range superseded {

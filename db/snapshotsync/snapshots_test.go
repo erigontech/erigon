@@ -1412,9 +1412,226 @@ func TestReclaimDeletesIndexSharedByPinnedCloseOnlyHandle(t *testing.T) {
 	require.NoFileExists(t, idx+".torrent")
 }
 
-func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
-	s, pin, _, idx := openPinnedHeaders(t)
+func TestReclaimKeepsIndexOfUnopenedLegacySegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
 	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	headers := snaptype2.Enums.Headers
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, s.Dir(), version.V1_0, s.logger)
+	canonical := filepath.Join(s.Dir(), snaptype.SegmentFileName(version.V1_0, 0, 500_000, headers))
+	require.NoError(t, os.Rename(canonical, filepath.Join(s.Dir(), "v1-000000-000500-headers.seg")))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
+func TestReclaimKeepsIndexOfPinnedNewerRetiredSegment(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, newSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	later.Close()
+
+	require.NoFileExists(t, newSeg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimKeepsIndexBeforeReplacementOpens(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	require.NoError(t, s.RemoveOverlaps(nil))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	openHeaderSurvivor(t, s, idx)
+}
+
+func failedHeaderRemoval(t *testing.T) (*BaseRoSnapshots, string, string) {
+	t.Helper()
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	later.Close()
+	require.NoError(t, os.Rename(newSeg, newSeg+".saved"))
+	require.NoError(t, os.Mkdir(newSeg, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(newSeg, "entry"), nil, 0o644))
+	pin.Close()
+
+	require.NoFileExists(t, oldSeg)
+	require.DirExists(t, newSeg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.NoError(t, os.Rename(newSeg, newSeg+".blocked"))
+	require.NoError(t, os.Rename(newSeg+".saved", newSeg))
+	return s, newSeg, idx
+}
+
+func TestOpenFolderDoesNotRepublishFailedUnlink(t *testing.T) {
+	s, pin, path, idx := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	s.removeFile = func(string) error { return os.ErrPermission }
+	pin.Close()
+	require.FileExists(t, path)
+	require.FileExists(t, idx)
+	require.NoError(t, s.OpenFolder())
+	require.Empty(t, s.Files())
+	s.removeFile = dir2.RemoveFile
+	require.NoError(t, s.OpenFolder())
+	require.Empty(t, s.Files())
+	require.NoFileExists(t, path)
+	require.NoFileExists(t, idx)
+}
+
+func TestReclaimKeepsIndexOnSegmentRemovalFailure(t *testing.T) {
+	s, seg, idx := failedHeaderRemoval(t)
+	require.NoError(t, s.OpenFolder())
+	require.Empty(t, s.Files())
+	require.NoFileExists(t, seg)
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestReclaimRetryKeepsSharedIndex(t *testing.T) {
+	s, seg, idx := failedHeaderRemoval(t)
+	headers := snaptype2.Enums.Headers
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, s.Dir(), version.V1_1, s.logger)
+	require.NoError(t, s.OpenFolder())
+	require.Equal(t, []string{snaptype.SegmentFileName(version.V1_1, 0, 500_000, headers)}, s.Files())
+	require.NoFileExists(t, seg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+}
+
+func TestReclaimRetryKeepsReplacementAtSamePath(t *testing.T) {
+	s, seg, idx := failedHeaderRemoval(t)
+	require.NoError(t, os.Rename(seg, seg+".old"))
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	require.NoError(t, s.OpenFolder())
+	require.FileExists(t, seg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.Equal(t, []string{filepath.Base(seg)}, s.Files())
+}
+
+func TestRemoveOverlapsKeepsReplacementOpenedDuringCallback(t *testing.T) {
+	s, seg, idx := failedHeaderRemoval(t)
+	headers := snaptype2.Enums.Headers
+	oldIdx := filepath.Join(s.Dir(), snaptype.IdxFileName(version.V1_0, 0, 500_000, headers.String()))
+	data, err := os.ReadFile(idx)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(oldIdx, data, 0o644))
+	require.NoError(t, s.RemoveOverlaps(func(files []string) error {
+		require.Contains(t, files, filepath.Base(oldIdx))
+		require.NoError(t, os.Rename(seg, seg+".old"))
+		createTestSegmentOnlyFile(t, 0, 500_000, headers, s.Dir(), version.V1_2, s.logger)
+		require.NoError(t, s.OpenFolder())
+		require.Equal(t, []string{filepath.Base(seg)}, s.Files())
+		return nil
+	}))
+	require.NoFileExists(t, oldIdx)
+	require.FileExists(t, seg)
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.Equal(t, []string{filepath.Base(seg)}, s.Files())
+}
+
+func restorePendingHeader(t *testing.T) (*BaseRoSnapshots, string, string, string) {
+	t.Helper()
+	s, seg, idx := failedHeaderRemoval(t)
+	require.NoError(t, os.Rename(seg, seg+".old"))
+	require.NoError(t, os.Rename(seg+".blocked", seg))
+	headers := snaptype2.Enums.Headers
+	createTestSegmentOnlyFile(t, 0, 500_000, headers, s.Dir(), version.V1_1, s.logger)
+	live := snaptype.SegmentFileName(version.V1_1, 0, 500_000, headers)
+	require.NoError(t, s.OpenFolder())
+	require.DirExists(t, seg)
+	require.Equal(t, []string{live}, s.Files())
+	require.NoError(t, os.Rename(seg, seg+".blocked"))
+	require.NoError(t, os.Rename(seg+".old", seg))
+	return s, seg, idx, live
+}
+
+func TestReclaimRetryDeletesIndexAfterReaderCloses(t *testing.T) {
+	s, seg, idx, live := restorePendingHeader(t)
+	view := s.View()
+	t.Cleanup(view.Close)
+	survivor, ok := view.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, idx, survivor.Src().Index().FilePath())
+	if runtime.GOOS == "windows" {
+		survivor.Src().Decompressor.Close()
+		survivor.Src().Index().Close()
+	}
+	require.NoError(t, dir2.RemoveFile(filepath.Join(s.Dir(), live)))
+	require.NoError(t, s.OpenFolder())
+	require.NoFileExists(t, seg)
+	require.FileExists(t, idx)
+	view.Close()
+
+	require.NoFileExists(t, idx)
+	require.NoFileExists(t, idx+".torrent")
+}
+
+func TestRemoveOverlapsIgnoresPendingUnlink(t *testing.T) {
+	s, seg, idx, live := restorePendingHeader(t)
+	require.NoError(t, s.RemoveOverlaps(nil))
+	require.FileExists(t, filepath.Join(s.Dir(), live))
+	require.FileExists(t, idx)
+	require.FileExists(t, idx+".torrent")
+	require.NoFileExists(t, seg)
+	require.Equal(t, []string{live}, s.Files())
+}
+
+func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
+	s, pin, path, _ := openPinnedHeaders(t)
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	c, err := seg.NewCompressor(t.Context(), "replacement", path, s.Dir(), seg.DefaultCfg, log.LvlDebug, s.logger)
+	require.NoError(t, err)
+	defer c.Close()
+	c.DisableFsync()
+	require.NoError(t, c.AddUncompressedWord([]byte("replacement")))
+
+	done := make(chan error, 1)
+	var canPublish, started bool
+	s.removeFile = func(name string) error {
+		if name == path {
+			canPublish = seg.PublicationMu.TryLock()
+			if canPublish {
+				seg.PublicationMu.Unlock()
+			}
+			started = true
+			go func() { done <- c.Compress() }()
+		}
+		return dir2.RemoveFile(name)
+	}
+	pin.Close()
+	require.True(t, started)
+	require.NoError(t, <-done)
+	require.False(t, canPublish, "segment publication must wait for unlink")
+	require.FileExists(t, path)
+}
+
+func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
+	s, pin, oldSeg, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	newSeg := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+
+	later.Close()
 
 	trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
 	defer func() {
@@ -1422,10 +1639,17 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 		log.Root().SetHandler(handler)
 	}()
 	dbg.TraceDeletion = true
-	var observed, unlocked bool
+	var observed, unlocked, canPublish, segmentsGone bool
 	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
-		if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
+		if !observed && r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(idx)) {
 			observed = true
+			_, oldErr := os.Stat(oldSeg)
+			_, newErr := os.Stat(newSeg)
+			segmentsGone = os.IsNotExist(oldErr) && os.IsNotExist(newErr)
+			canPublish = seg.PublicationMu.TryLock()
+			if canPublish {
+				seg.PublicationMu.Unlock()
+			}
 			unlocked = s.dirtyLock.TryLock()
 			if unlocked {
 				s.dirtyLock.Unlock()
@@ -1436,6 +1660,8 @@ func TestReclaimHoldsDirtyLockThroughIndexRemoval(t *testing.T) {
 	pin.Close()
 
 	require.True(t, observed)
+	require.True(t, segmentsGone)
+	require.False(t, canPublish, "publication must wait until the index is removed")
 	require.False(t, unlocked, "OpenFolder could take dirtyLock before index removal")
 	require.NoFileExists(t, idx)
 }

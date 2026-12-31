@@ -25,9 +25,56 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	commonDir "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/mvcc"
 	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/node/ethconfig"
 )
+
+func TestReclaimPinsFailedUnlinkUntilRetryOrClose(t *testing.T) {
+	for _, action := range []string{"retry", "close", "close before reader"} {
+		t.Run(action, func(t *testing.T) {
+			dir := t.TempDir()
+			typ := snaptype.BeaconBlocks
+			ver := typ.Versions().Current
+			logger := log.New()
+			createTestSegmentOnlyFile(t, 0, 2, typ.Enum(), dir, ver, logger)
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{}, dir, []snaptype.Type{typ}, typ, true, logger)
+			t.Cleanup(s.Close)
+			sn := NewDirtySegment(typ, ver, 0, 2, false)
+			f, err := sn.openFile(dir)
+			require.NoError(t, err)
+			require.NoError(t, sn.decompress(f))
+			s.dirty[typ.Enum()].Set(sn)
+			view := s.View()
+			t.Cleanup(view.Close)
+			require.NoError(t, s.retireFiles(mvcc.RetireReasonAged, sn.FileName()))
+			path := f.Name()
+			require.NoError(t, os.Rename(path, path+".saved"))
+			require.NoError(t, os.Mkdir(path, 0o755))
+			if action == "close before reader" {
+				s.Close()
+			}
+			view.Close()
+			if action != "close before reader" {
+				require.NoError(t, commonDir.RemoveFile(path+".saved"))
+				_, err = f.Stat()
+				require.NoError(t, err, "pending unlink must pin the original inode")
+				if action == "retry" {
+					require.NoError(t, commonDir.RemoveFile(path))
+					createTestSegmentOnlyFile(t, 0, 2, typ.Enum(), dir, ver, logger)
+					require.NoError(t, s.OpenFolder())
+					require.FileExists(t, path)
+				} else {
+					s.Close()
+				}
+			}
+			_, err = f.Stat()
+			require.ErrorIs(t, err, os.ErrClosed)
+		})
+	}
+}
 
 func TestDirtySegmentUsesOpenedDescriptorAfterPathReplacement(t *testing.T) {
 	dir := t.TempDir()
