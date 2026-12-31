@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,6 +112,22 @@ func TestAwaitDrainExitsOnContextCancel(t *testing.T) {
 // TestCreateReceiptTxIndex verifies the invariant that CreateReceipt assigns the local
 // block transaction index parameter directly to the receipt's TransactionIndex, preventing
 // regressions where the global TxNum is leaked into the receipt during partial block recovery.
+// Two tasks of one block compute their Rules concurrently: Rules() must not mutate
+// shared BlockContext state.
+func TestTasksOfOneBlockReadRulesConcurrently(t *testing.T) {
+	bc := &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig}
+	tasks := []*TxTask{bc.NewTask(1, 0), bc.NewTask(2, 1)}
+	rules := make([]*chain.Rules, len(tasks))
+	var wg sync.WaitGroup
+	for i, task := range tasks {
+		wg.Go(func() { rules[i] = task.Rules() })
+	}
+	wg.Wait()
+	for _, r := range rules {
+		require.True(t, r.IsBerlin)
+	}
+}
+
 func TestCreateReceiptTxIndex(t *testing.T) {
 	t.Parallel()
 
