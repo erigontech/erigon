@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/kv/stream"
 )
 
 // BenchmarkHistoryRange benchmarks the hot path: iterating all changed keys
@@ -229,6 +230,45 @@ func BenchmarkHistoryRangePaged(b *testing.B) {
 			require.NoError(b, err)
 		}
 		it.Close()
+	}
+}
+
+func BenchmarkRangeAsOf_FileUpperBound(b *testing.B) {
+	ctx := b.Context()
+	db, h, txs := filledHistory(b, true)
+	collateHistory(b, db, h, txs)
+	tx := beginRo(b, db)
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Greater(b, len(hc.files), 1)
+
+	key := func(n byte) []byte { return []byte{1, 0, 0, 0, 0, 0, 0, n} }
+	for _, tc := range []struct {
+		name     string
+		from, to []byte
+		want     int
+	}{
+		{"empty", key(0), key(1), 0},
+		{"sparse", key(30), key(31), 1},
+		{"dense", key(1), key(31), 30},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				it, err := hc.RangeAsOf(ctx, txs/2, tc.from, tc.to, order.Asc, kv.Unlim, tx)
+				if err != nil {
+					b.Fatal(err)
+				}
+				n, err := stream.CountKV(it)
+				it.Close()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if n != tc.want {
+					b.Fatalf("got %d keys, want %d", n, tc.want)
+				}
+			}
+		})
 	}
 }
 

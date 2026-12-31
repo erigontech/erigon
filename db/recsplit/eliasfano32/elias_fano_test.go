@@ -817,19 +817,6 @@ func checkSeekReverse(t *testing.T, j int, ef *EliasFano, vals []uint64) {
 	require.Equal(t, bits.TrailingZeros64(prevUpperMask), bits.TrailingZeros64(efi.upperMask))
 }
 
-func naiveReverseIterator(ef *EliasFano) *stream.ArrStream[uint64] {
-	it := ef.Iterator()
-	var values []uint64
-	for it.HasNext() {
-		v, err := it.Next()
-		if err != nil {
-			panic(err)
-		}
-		values = append(values, v)
-	}
-	return stream.ReverseArray[uint64](values)
-}
-
 func TestReaderGet(t *testing.T) {
 	for _, stride := range []uint64{1, 49} {
 		offsets := make([]uint64, jumpTestCount)

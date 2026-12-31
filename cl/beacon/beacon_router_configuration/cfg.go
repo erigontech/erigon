@@ -23,9 +23,10 @@ import (
 )
 
 type RouterConfiguration struct {
-	Active   bool
-	Protocol string
-	Address  string
+	Active       bool
+	Protocol     string
+	Address      string
+	VirtualHosts []string
 	// Cors data
 	AllowedOrigins   []string
 	AllowedMethods   []string

@@ -197,6 +197,8 @@ type BlockResolver interface {
 	Account(ctx context.Context, obj *model.Block, address string) (*model.Account, error)
 	Call(ctx context.Context, obj *model.Block, data model.CallData) (*model.CallResult, error)
 	EstimateGas(ctx context.Context, obj *model.Block, data model.CallData) (uint64, error)
+	RawHeader(ctx context.Context, obj *model.Block) (string, error)
+	Raw(ctx context.Context, obj *model.Block) (string, error)
 }
 type LogResolver interface {
 	Account(ctx context.Context, obj *model.Log, block *uint64) (*model.Account, error)
@@ -225,6 +227,9 @@ type TransactionResolver interface {
 	To(ctx context.Context, obj *model.Transaction, block *uint64) (*model.Account, error)
 
 	CreatedContract(ctx context.Context, obj *model.Transaction, block *uint64) (*model.Account, error)
+
+	Raw(ctx context.Context, obj *model.Transaction) (string, error)
+	RawReceipt(ctx context.Context, obj *model.Transaction) (string, error)
 }
 
 // endregion ************************** generated!.gotpl **************************
@@ -2838,7 +2843,7 @@ func (ec *executionContext) _Block_rawHeader(ctx context.Context, field graphql.
 			return ec.fieldContext_Block_rawHeader(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.RawHeader, nil
+			return ec.Resolvers.Block().RawHeader(ctx, obj)
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
@@ -2849,7 +2854,7 @@ func (ec *executionContext) _Block_rawHeader(ctx context.Context, field graphql.
 	)
 }
 func (ec *executionContext) fieldContext_Block_rawHeader(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	return graphql.NewScalarFieldContext("Block", field, false, false, "Bytes")
+	return graphql.NewScalarFieldContext("Block", field, true, true, "Bytes")
 }
 
 func (ec *executionContext) _Block_raw(ctx context.Context, field graphql.CollectedField, obj *model.Block) (ret graphql.Marshaler) {
@@ -2861,7 +2866,7 @@ func (ec *executionContext) _Block_raw(ctx context.Context, field graphql.Collec
 			return ec.fieldContext_Block_raw(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.Raw, nil
+			return ec.Resolvers.Block().Raw(ctx, obj)
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
@@ -2872,7 +2877,7 @@ func (ec *executionContext) _Block_raw(ctx context.Context, field graphql.Collec
 	)
 }
 func (ec *executionContext) fieldContext_Block_raw(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	return graphql.NewScalarFieldContext("Block", field, false, false, "Bytes")
+	return graphql.NewScalarFieldContext("Block", field, true, true, "Bytes")
 }
 
 func (ec *executionContext) _Block_withdrawalsRoot(ctx context.Context, field graphql.CollectedField, obj *model.Block) (ret graphql.Marshaler) {
@@ -4526,7 +4531,7 @@ func (ec *executionContext) _Transaction_raw(ctx context.Context, field graphql.
 			return ec.fieldContext_Transaction_raw(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.Raw, nil
+			return ec.Resolvers.Transaction().Raw(ctx, obj)
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
@@ -4537,7 +4542,7 @@ func (ec *executionContext) _Transaction_raw(ctx context.Context, field graphql.
 	)
 }
 func (ec *executionContext) fieldContext_Transaction_raw(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	return graphql.NewScalarFieldContext("Transaction", field, false, false, "Bytes")
+	return graphql.NewScalarFieldContext("Transaction", field, true, true, "Bytes")
 }
 
 func (ec *executionContext) _Transaction_rawReceipt(ctx context.Context, field graphql.CollectedField, obj *model.Transaction) (ret graphql.Marshaler) {
@@ -4549,7 +4554,7 @@ func (ec *executionContext) _Transaction_rawReceipt(ctx context.Context, field g
 			return ec.fieldContext_Transaction_rawReceipt(ctx, field)
 		},
 		func(ctx context.Context) (any, error) {
-			return obj.RawReceipt, nil
+			return ec.Resolvers.Transaction().RawReceipt(ctx, obj)
 		},
 		nil,
 		func(ctx context.Context, selections ast.SelectionSet, v string) graphql.Marshaler {
@@ -4560,7 +4565,7 @@ func (ec *executionContext) _Transaction_rawReceipt(ctx context.Context, field g
 	)
 }
 func (ec *executionContext) fieldContext_Transaction_rawReceipt(_ context.Context, field graphql.CollectedField) (fc *graphql.FieldContext, err error) {
-	return graphql.NewScalarFieldContext("Transaction", field, false, false, "Bytes")
+	return graphql.NewScalarFieldContext("Transaction", field, true, true, "Bytes")
 }
 
 func (ec *executionContext) _Transaction_maxFeePerBlobGas(ctx context.Context, field graphql.CollectedField, obj *model.Transaction) (ret graphql.Marshaler) {
@@ -6265,15 +6270,17 @@ func (ec *executionContext) _Block(ctx context.Context, sel ast.SelectionSet, ob
 					return ec._Block_estimateGas(ctx, field, obj)
 				})
 		case "rawHeader":
-			out.Values[i] = ec._Block_rawHeader(ctx, field, obj)
-			if out.Values[i] == graphql.Null {
-				atomic.AddUint32(&out.Invalids, 1)
-			}
+			out.ResolveConcurrently(ec.OperationContext, &deferred, i,
+				true, true,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Block_rawHeader(ctx, field, obj)
+				})
 		case "raw":
-			out.Values[i] = ec._Block_raw(ctx, field, obj)
-			if out.Values[i] == graphql.Null {
-				atomic.AddUint32(&out.Invalids, 1)
-			}
+			out.ResolveConcurrently(ec.OperationContext, &deferred, i,
+				true, true,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Block_raw(ctx, field, obj)
+				})
 		case "withdrawalsRoot":
 			out.Values[i] = ec._Block_withdrawalsRoot(ctx, field, obj)
 			if out.Values[i] == graphql.RequiredNull {
@@ -6789,15 +6796,17 @@ func (ec *executionContext) _Transaction(ctx context.Context, sel ast.SelectionS
 				atomic.AddUint32(&out.Invalids, 1)
 			}
 		case "raw":
-			out.Values[i] = ec._Transaction_raw(ctx, field, obj)
-			if out.Values[i] == graphql.Null {
-				atomic.AddUint32(&out.Invalids, 1)
-			}
+			out.ResolveConcurrently(ec.OperationContext, &deferred, i,
+				true, true,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Transaction_raw(ctx, field, obj)
+				})
 		case "rawReceipt":
-			out.Values[i] = ec._Transaction_rawReceipt(ctx, field, obj)
-			if out.Values[i] == graphql.Null {
-				atomic.AddUint32(&out.Invalids, 1)
-			}
+			out.ResolveConcurrently(ec.OperationContext, &deferred, i,
+				true, true,
+				func(ctx context.Context) graphql.Marshaler {
+					return ec._Transaction_rawReceipt(ctx, field, obj)
+				})
 		case "maxFeePerBlobGas":
 			out.Values[i] = ec._Transaction_maxFeePerBlobGas(ctx, field, obj)
 			if out.Values[i] == graphql.RequiredNull {

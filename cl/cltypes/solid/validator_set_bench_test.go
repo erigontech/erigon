@@ -5,10 +5,6 @@ import (
 	"testing"
 )
 
-func BenchmarkValidatorSetColdHashSSZ(b *testing.B) {
-	benchmarkValidatorSetCold(b, 1_000_000, false)
-}
-
 func BenchmarkValidatorSetColdHashSSZProgressive(b *testing.B) {
 	benchmarkValidatorSetCold(b, 1_000_000, true)
 }
