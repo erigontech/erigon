@@ -26,6 +26,8 @@ import (
 )
 
 func TestAggregator_CommitmentHistoryWiderThanValues(t *testing.T) {
+	previousSchema := statecfg.Schema
+	t.Cleanup(func() { statecfg.Schema = previousSchema })
 	statecfg.EnableHistoricalCommitment()
 	const domain = kv.CommitmentDomain
 	const stepSize = uint64(10)
