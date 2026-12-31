@@ -25,6 +25,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -228,6 +229,7 @@ func TestGetHeadersListsEveryBlockOfTheSlot(t *testing.T) {
 		{name: "canonical block without a block row", query: slotQuery(blocks[0].Block.Slot), expected: []expectedHeader{{Root: missingBlockRowRoot, Canonical: true}}},
 		{name: "slot and parent root", query: headQuery + "&" + parentQuery, expected: headAndFork},
 		{name: "parent root at another slot", query: slotQuery(orphanSlot) + "&" + parentQuery, expected: []expectedHeader{{Root: orphanRoot}}},
+		{name: "unknown parent root", query: "?parent_root=0x" + strings.Repeat("be", 32), expected: []expectedHeader{}},
 		{name: "head slot", expected: headAndFork},
 	} {
 		t.Run(tc.name, func(t *testing.T) { check(t, tc.query, tc.expected) })
