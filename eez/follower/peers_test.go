@@ -244,8 +244,7 @@ func TestBootFromPeersWaits(t *testing.T) {
 }
 
 // TestBootFromPeersRestart: a follower restarted more than 1,024 blocks below
-// the root L1 has finalized since keeps its head and finalizes the parent of
-// its finalized block, so that a settled sibling may replace that block,
+// the root L1 has finalized since keeps its head and its finalized block,
 // syncs from its L2 peer again, executing what it fetched every
 // LoopBlockLimit blocks and finalizing the parent of the latest, and seeds
 // at the new finalized L1 block.
@@ -257,7 +256,6 @@ func TestBootFromPeersRestart(t *testing.T) {
 	n, _, fcs := newPeersNode(t, c, c.L1, true)
 	require.NoError(t, n.follower.Boot(t.Context()))
 	n.requireBlocks(t, above[0].Blocks...)
-	finalized := first[0].Blocks[len(first[0].Blocks)-2]
 
 	more := composeBatches(t, c, 6, 200)
 	f2 := finalizeHead(t, c)
@@ -268,16 +266,14 @@ func TestBootFromPeersRestart(t *testing.T) {
 	require.NoError(t, again.follower.Boot(t.Context()))
 
 	calls := fcs.made()[before:]
-	head, p := above[0].Blocks[1].Hash(), finalized.ParentHash()
-	require.Equal(t, [3]common.Hash{head, p, p}, calls[0], "the head kept, the finalized block's parent finalized")
 	at := slices.Index(calls, [3]common.Hash{root.Hash(), root.Hash(), root.ParentHash()})
 	require.Positive(t, at, "fork choice to the root, its parent finalized")
-	for _, call := range calls[1:at] {
+	for _, call := range calls[:at] {
 		h, err := fcs.Chain.HeaderByHash(t.Context(), call[0])
 		require.NoError(t, err)
 		require.Equal(t, [3]common.Hash{call[0], call[0], h.ParentHash}, call, "fetched blocks execute with their parents finalized")
 	}
-	require.Len(t, calls[1:at], 2, "a fork choice every 500 of 1,200 blocks")
+	require.Len(t, calls[:at], 2, "a fork choice every 500 of 1,200 blocks")
 	again.requireBlocks(t, blocksOf(append(append(first, above...), more...)...)...)
 	require.Equal(t, root.NumberU64()-1, again.follower.Status().Finalized)
 	r, ok := again.follower.Deriver().Last()
@@ -353,36 +349,51 @@ func TestBootFromPeersRestartForkAboveFinalized(t *testing.T) {
 }
 
 // TestBootFromPeersRestartsWithoutPeers: restarts that find no peer to sync
-// from leave the local finalized block where it was.
+// from, or that are killed at the first fork choice of a sync, never lower
+// the local finalized block.
 func TestBootFromPeersRestartsWithoutPeers(t *testing.T) {
-	c := derivertest.NewComposer(t)
-	first := composeBatches(t, c, 1, 11)
-	finalizeHead(t, c)
-	n, _, fcs := newPeersNode(t, c, c.L1, true)
-	require.NoError(t, n.follower.Boot(t.Context()))
-	composeBatches(t, c, 1, 3)
-	finalizeHead(t, c)
-	finalized := func() uint64 {
-		t.Helper()
-		h, err := fcs.Chain.Finalized(t.Context())
-		require.NoError(t, err)
-		number, ok, err := fcs.Chain.CanonicalNumber(t.Context(), h)
-		require.NoError(t, err)
-		require.True(t, ok)
-		return number
-	}
-	want := first[0].Blocks[len(first[0].Blocks)-1].NumberU64() - 1
-	require.Equal(t, uint64(10), want)
-	require.Equal(t, want, finalized())
-	for i := range 4 {
-		again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, false), fcs.Chain)))
-		ctx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- again.follower.Boot(ctx) }()
-		require.Eventually(t, func() bool { return again.logged("syncing L2 history from peers", "peers=0") }, 10*time.Second, 5*time.Millisecond)
-		cancel()
-		require.ErrorIs(t, <-done, context.Canceled)
-		require.Equal(t, want, finalized(), "restart %d", i)
+	for _, killed := range []bool{false, true} {
+		t.Run(fmt.Sprint("killed=", killed), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			first := composeBatches(t, c, 1, 11)
+			finalizeHead(t, c)
+			n, _, fcs := newPeersNode(t, c, c.L1, true)
+			require.NoError(t, n.follower.Boot(t.Context()))
+			composeBatches(t, c, 2, 300)
+			finalizeHead(t, c)
+			finalized := func() uint64 {
+				t.Helper()
+				h, err := fcs.Chain.Finalized(t.Context())
+				require.NoError(t, err)
+				number, ok, err := fcs.Chain.CanonicalNumber(t.Context(), h)
+				require.NoError(t, err)
+				require.True(t, ok)
+				return number
+			}
+			want := first[0].Blocks[len(first[0].Blocks)-1].NumberU64() - 1
+			require.Equal(t, uint64(10), want)
+			require.Equal(t, want, finalized())
+			for i := range 4 {
+				ctx, cancel := context.WithCancel(t.Context())
+				if killed {
+					again := n.restart(t, c.L1, &cancelAfterMove{Chain: fcs.Chain, cancel: cancel}, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
+					if err := again.follower.Boot(ctx); err != nil {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				} else {
+					again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, false), fcs.Chain)))
+					done := make(chan error, 1)
+					go func() { done <- again.follower.Boot(ctx) }()
+					require.Eventually(t, func() bool { return again.logged("syncing L2 history from peers", "peers=0") }, 10*time.Second, 5*time.Millisecond)
+					cancel()
+					require.ErrorIs(t, <-done, context.Canceled)
+				}
+				cancel()
+				got := finalized()
+				require.GreaterOrEqual(t, got, want, "restart %d", i)
+				want = got
+			}
+		})
 	}
 }
 
@@ -500,9 +511,9 @@ func resume(c *derivertest.Composer, rival *derivertest.Batch) *derivertest.Batc
 	return c.Resume(rival, 2, derivertest.Block{Coinbase: bob, Extra: []byte("resumed"), Txs: [][]byte{c.Transfer(alice, 9)}})
 }
 
-// TestBootFromPeersResumedFinalized: a local finalized block that L1 later
-// replaced by a sibling, a resume of a partly applied batch, does not stop
-// a sync from peers: only its parent must stay on the chain.
+// TestBootFromPeersResumedFinalized: a datadir that finalized a block L1
+// later replaced by a sibling, a resume of a partly applied batch, stops a
+// sync from peers: the root's chain leaves its finalized block.
 func TestBootFromPeersResumedFinalized(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	rival := composeRival(c)
@@ -518,8 +529,7 @@ func TestBootFromPeersResumedFinalized(t *testing.T) {
 	c.Post(derivertest.Posting{Batch: resumed, Applied: []int{2}})
 	finalizeHead(t, c)
 	again := n.restart(t, c.L1, fcs, peersMode(newFetcher(t, newPeerSentry(c.L2, true), fcs.Chain)))
-	require.NoError(t, again.follower.Boot(t.Context()))
-	again.requireBlocks(t, resumed.Blocks...)
+	require.ErrorIs(t, again.follower.Boot(t.Context()), follower.ErrNotOnL1Chain)
 }
 
 // TestBootFromPeersResumedAboveFinality: a batch resuming the settlement

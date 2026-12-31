@@ -58,8 +58,8 @@ func (e *every) due() bool {
 func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 	defer f.moving(HeadHistorySync)()
 	waiting, syncing := every{d: statusInterval}, every{d: statusInterval}
-	// The block the root's chain must keep: the local finalized block's
-	// parent for the first sync, the last root's parent for later ones.
+	// The block the root's chain must keep: the local finalized block for
+	// the first sync, the last root's parent for later ones.
 	var bound *types.Header
 	for {
 		c, err := l1.FinalizedCommitment(ctx, f.reader, f.l2.Registry, f.l2.RollupID)
@@ -94,7 +94,7 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 
 		f.setPhase(PhaseSyncing)
 		if bound == nil {
-			if bound, err = f.finalizedParent(ctx); err != nil {
+			if bound, err = f.finalizedHeader(ctx); err != nil {
 				return 0, err
 			}
 		}
@@ -117,13 +117,10 @@ func (f *Follower) bootFromPeers(ctx context.Context) (uint64, error) {
 			}
 			continue
 		}
-		// A stored root needs no download, so the check and the lowering on
-		// the first downloaded block may not have run.
+		// A stored root needs no download, so the check on the first
+		// downloaded block may not have run.
 		if err := f.checkExtends(ctx, c.Root, bound); err != nil {
 			return 0, err
-		}
-		if err := f.lowerFinalized(ctx, bound); err != nil {
-			return 0, refused(err)
 		}
 		// A later batch resuming the root's settlement may rewrite the root's
 		// block, which the execution module can no longer do once it
@@ -209,34 +206,15 @@ func (f *Follower) finalizedNumber(ctx context.Context) (uint64, error) {
 	return number, nil
 }
 
-// finalizedParent returns the block a sync from peers must keep: the parent
-// of the local finalized block, or genesis before any finalized block.
-func (f *Follower) finalizedParent(ctx context.Context) (*types.Header, error) {
+// finalizedHeader returns the block a sync from peers must keep: the local
+// finalized block, which no later batch can replace, or genesis before any.
+func (f *Follower) finalizedHeader(ctx context.Context) (*types.Header, error) {
 	number, err := f.finalizedNumber(ctx)
 	if err != nil {
 		return nil, err
 	}
 	f.logger.Info("[eez] syncing L2 history from peers", "event", "eez.node.sync.from_peers", "finalized", number)
-	return f.chain.HeaderByNumber(ctx, max(number, 1)-1)
-}
-
-// lowerFinalized makes bound finalized while the local finalized block is
-// its child, so that a block L1 settled in that block's place may replace
-// it. A sync calls it once a peer served a chain that keeps bound, so that
-// restarts finding no peer leave the finalized block where it is. The head
-// stays: the execution module cannot unwind far below it. For the same
-// reason a replacement forking more than MAX_REORG_DEPTH blocks below a
-// head executed in one batch is refused.
-func (f *Follower) lowerFinalized(ctx context.Context, bound *types.Header) error {
-	number, err := f.finalizedNumber(ctx)
-	if err != nil || number != bound.Number.Uint64()+1 {
-		return err
-	}
-	head, err := f.chain.Head(ctx)
-	if err != nil {
-		return err
-	}
-	return f.chain.ForkChoice(ctx, head.Hash(), bound.Hash(), bound.Hash())
+	return f.chain.HeaderByNumber(ctx, number)
 }
 
 // extend returns the callback of a sync from peers that must keep bound: it
@@ -251,9 +229,6 @@ func (f *Follower) extend(bound *types.Header) func(context.Context, []*types.Bl
 		// a block it stores.
 		if !started {
 			if err := f.checkExtends(ctx, blocks[0].Hash(), bound); err != nil {
-				return err
-			}
-			if err := f.lowerFinalized(ctx, bound); err != nil {
 				return err
 			}
 			started = true
