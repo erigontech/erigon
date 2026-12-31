@@ -65,12 +65,9 @@ func TestGetBlobsSharedByPooledTxns(t *testing.T) {
 
 	mine := func(blockHash common.Hash, sender common.Address) {
 		t.Helper()
-		txn := makeBlobTxn()
-		txn.IDHash[0] = sender[0]
+		txn := makeBlobSlot(sender[0], false)
 		txn.IDHash[1] = 0
 		require.Contains(t, pool.byHash, string(txn.IDHash[:]))
-		txn.Nonce = 0
-		txn.Txn.(*types.BlobTx).Nonce = 0
 		var mined TxnSlots
 		mined.Append(&txn, sender[:], false)
 		require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(blockHash, 1, sender), TxnSlots{}, TxnSlots{}, mined))
