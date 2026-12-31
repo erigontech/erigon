@@ -127,7 +127,8 @@ func TestCaplinSentinelBindFlags(t *testing.T) {
 					cliConfig := &caplincli.CaplinCliCfg{
 						SentinelCliCfg: &sentinelcli.SentinelCliCfg{},
 					}
-					config := newCaplinConfig(cmd, cliConfig)
+					config, err := newCaplinConfig(cmd, cliConfig)
+					require.NoError(t, err)
 					require.Equal(t, test.host, config.SentinelAddr)
 					require.Equal(t, test.port, config.SentinelPort)
 					return nil
@@ -142,10 +143,38 @@ func TestCaplinNATFlag(t *testing.T) {
 	cmd := &cli.Command{
 		Flags: caplinflags.CliFlags,
 		Action: func(_ context.Context, cmd *cli.Command) error {
-			config := newCaplinConfig(cmd, &caplincli.CaplinCliCfg{SentinelCliCfg: &sentinelcli.SentinelCliCfg{}})
+			config, err := newCaplinConfig(cmd, &caplincli.CaplinCliCfg{SentinelCliCfg: &sentinelcli.SentinelCliCfg{}})
+			require.NoError(t, err)
 			require.Equal(t, "extip:203.0.113.114", config.CaplinNAT)
 			return nil
 		},
 	}
 	require.NoError(t, cmd.Run(t.Context(), []string{"caplin", "--caplin.nat=extip:203.0.113.114"}))
+}
+
+func TestBeaconRouterFlags(t *testing.T) {
+	verbosity := logging.LogVerbosityFlag
+	cmd := &cli.Command{Flags: append([]cli.Flag{&verbosity}, caplinflags.CliFlags...), Action: func(_ context.Context, cmd *cli.Command) error {
+		cfg, err := caplincli.SetupCaplinCli(cmd)
+		require.NoError(t, err)
+		config, err := newCaplinConfig(cmd, cfg)
+		require.NoError(t, err)
+		router := config.BeaconAPIRouter
+		require.Equal(t, []string{"proxy.local", "beacon"}, router.VirtualHosts)
+		require.Equal(t, []string{"GET"}, router.AllowedMethods)
+		require.Equal(t, []string{"https://dashboard.example"}, router.AllowedOrigins)
+		require.True(t, router.Active)
+		require.True(t, router.Node)
+		require.True(t, router.Validator)
+		require.False(t, router.Debug)
+
+		cfg.AllowedEndpoints = []string{"unknown"}
+		_, err = newCaplinConfig(cmd, cfg)
+		require.ErrorContains(t, err, "unknown endpoint")
+		return nil
+	}}
+	require.NoError(t, cmd.Run(t.Context(), []string{
+		"caplin", "--datadir=" + t.TempDir(), "--beacon.api=node,validator", "--beacon.api.vhosts=proxy.local,beacon",
+		"--beacon.api.cors.allow-methods=GET", "--beacon.api.cors.allow-origins=https://dashboard.example",
+	}))
 }

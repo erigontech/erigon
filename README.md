@@ -109,8 +109,8 @@ per-platform install steps are on the
 check out its tag.
 
 On Windows, build natively (Chocolatey, MinGW, and the MinGW anti-virus false-positive workaround) or under WSL2:
-[Native compilation](https://docs.erigon.tech/get-started/installation/#install-native) and
-[WSL](https://docs.erigon.tech/get-started/installation/#install-wsl).
+[Native compilation](https://docs.erigon.tech/get-started/installation#install-native) and
+[WSL](https://docs.erigon.tech/get-started/installation#install-wsl).
 
 ### Executables
 

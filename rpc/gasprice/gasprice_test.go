@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"math/rand"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/gasprice"
 	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
@@ -177,6 +179,62 @@ func TestSuggestTipCapAcrossLondonFork(t *testing.T) {
 			got, err := oracle.SuggestTipCap(t.Context())
 			require.NoError(t, err)
 			require.Equal(t, uint256.NewInt(c.gwei*common.GWei), got)
+		})
+	}
+}
+
+var tipOrders = []string{"shuffled", "ascending", "descending", "equal", "frames"}
+
+func tipSampleChain(order string) *feeChain {
+	const n = 256
+	header := &types.Header{Number: *uint256.NewInt(1), BaseFee: uint256.NewInt(10)}
+	txs := make(types.Transactions, n)
+	receipts := make(types.Receipts, n)
+	perm := rand.New(rand.NewSource(1)).Perm(n)
+	sender := accounts.InternAddress(common.Address{1})
+	for i := range txs {
+		tip := uint64(perm[i] + 2)
+		switch order {
+		case "ascending":
+			tip = uint64(i + 2)
+		case "descending":
+			tip = uint64(n + 1 - i)
+		case "equal":
+			tip = 3
+		case "frames":
+			frame := &types.FrameTransaction{
+				SenderAddress: sender.Value(),
+				Frames:        []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth}},
+				Fees:          types.FrameFees{TipCap: *uint256.NewInt(tip)},
+			}
+			gas := frame.GetGasLimit()
+			frame.Fees.MaxFee.SetUint64((10 + tip) * gas)
+			receipts[i] = &types.Receipt{GasUsed: gas}
+			txs[i] = frame
+			continue
+		}
+		txs[i] = types.NewTransaction(uint64(i), common.Address{}, nil, 21_000, uint256.NewInt(10+tip), nil)
+		txs[i].SetSender(sender)
+	}
+	block := types.NewBlockFromStorage(common.Hash{1}, header, txs, nil, nil, nil)
+	return &feeChain{blocks: []*types.Block{nil, block}, receipts: map[uint64]types.Receipts{1: receipts}}
+}
+
+func TestSuggestTipCapSamples(t *testing.T) {
+	for _, order := range tipOrders {
+		t.Run(order, func(t *testing.T) {
+			backend := tipSampleChain(order)
+			for i, percentile := range []int{0, 50, 100} {
+				cfg := gaspricecfg.Config{Blocks: 1, Percentile: percentile}
+				oracle := gasprice.NewOracle(backend, cfg, jsonrpc.NewGasPriceCache(), nil, log.New())
+				tip, err := oracle.SuggestTipCap(t.Context())
+				require.NoError(t, err)
+				want := uint64(i + 2)
+				if order == "equal" {
+					want = 3
+				}
+				require.Equal(t, uint256.NewInt(want), tip, "percentile %d", percentile)
+			}
 		})
 	}
 }
