@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,8 @@ import yaml
 
 
 workflows = Path(__file__).resolve().parents[1]
-steps = yaml.safe_load((workflows / "changes.yml").read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
+changes = yaml.load((workflows / "changes.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+steps = changes["jobs"]["check"]["steps"]
 check = next(step for step in steps if step.get("id") == "check")
 full = dict(code="true", docs_site="true", pq="true", lint="true")
 docs = dict(code="false", docs_site="true", pq="false", lint="false")
@@ -81,6 +83,18 @@ class Changes(unittest.TestCase):
                 self.assertEqual(self.run_check("docs/assets/image.png", event=event),
                                  docs if event == "merge_group" else dict(docs, docs_site="false"))
                 self.assertEqual(self.run_check(lock, "main.go", event=event)["code"], "true")
+
+    def test_lint_input(self):
+        def output_name(expression):
+            return re.search(r"\.outputs\.(\w+)", expression)[1]
+
+        gate = yaml.safe_load((workflows / "ci-gate.yml").read_text(encoding="utf-8"))
+        workflow_key = output_name(gate["jobs"]["lint"]["if"])
+        job_key = output_name(changes["on"]["workflow_call"]["outputs"][workflow_key]["value"])
+        step_key = output_name(changes["jobs"]["check"]["outputs"][job_key])
+        for path, expected in [("docs/site/package-lock.json", "true"), ("ChangeLog.md", "false"), ("main.go", "true")]:
+            with self.subTest(path=path):
+                self.assertEqual(self.run_check(path)[step_key], expected)
 
     def test_deletions_and_renames(self):
         for event in ["pull_request", "merge_group"]:
