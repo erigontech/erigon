@@ -62,15 +62,3 @@ func BenchmarkValidatorSetAll(b *testing.B) {
 	b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/benchRegistrySize, "ns/validator")
 	benchSink = sum
 }
-
-func BenchmarkValidatorViewPublicKey(b *testing.B) {
-	validators := newBenchValidatorSet(b, false, false)
-	b.ReportAllocs()
-	b.ResetTimer()
-	var sum uint64
-	for i := range b.N {
-		publicKey := validators.Get(i % benchRegistrySize).PublicKey()
-		sum += uint64(publicKey[0])
-	}
-	benchSink = sum
-}

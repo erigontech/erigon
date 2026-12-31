@@ -334,14 +334,40 @@ func (i *FilesItem) closeFilesAndRemove() {
 
 var filterDirtyFilesReCache sync.Map // pattern string → *regexp.Regexp
 
-func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+func dirtyFilePattern(filenameBase, ext string) *regexp.Regexp {
 	pattern := `^v(\d+(?:\.\d+)?)-` + filenameBase + `\.(\d+)-(\d+)\.` + ext + `$`
 	reVal, ok := filterDirtyFilesReCache.Load(pattern)
 	if !ok {
 		re := regexp.MustCompile(pattern)
 		reVal, _ = filterDirtyFilesReCache.LoadOrStore(pattern, re)
 	}
-	re := reVal.(*regexp.Regexp)
+	return reVal.(*regexp.Regexp)
+}
+
+func checkFileVersions(names []string, base, ext string, supported version.Versions) error {
+	pattern := dirtyFilePattern(base, ext)
+	for _, name := range names {
+		if !pattern.MatchString(name) {
+			continue
+		}
+		v, err := version.ParseVersion(name)
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w: %w", name, version.ErrVersionIsNotSupported, err)
+		}
+		if err := supported.CheckSupported(v, name); err != nil {
+			if v.Major <= 3 {
+				if mismatch := checkCommitmentFileTrie(name, v.Major); mismatch != nil {
+					return fmt.Errorf("%w: %w", version.ErrVersionIsNotSupported, mismatch)
+				}
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+func filterDirtyFiles(fileNames []string, stepSize uint64, filenameBase, ext string, logger log.Logger) (res []*FilesItem) {
+	re := dirtyFilePattern(filenameBase, ext)
 	var err error
 
 	for _, name := range fileNames {
@@ -578,7 +604,6 @@ func (ii *InvertedIndex) openDirtyFiles(ctx context.Context, dataEntries, access
 // visibleFile is like filesItem but only for good/visible files (indexed, not overlaped, not marked for deletion, etc...)
 // it's ok to store visibleFile in array
 type visibleFile struct {
-	getter     *seg.Getter
 	reader     *recsplit.IndexReader
 	startTxNum uint64
 	endTxNum   uint64
@@ -589,6 +614,14 @@ type visibleFile struct {
 
 func (i visibleFile) Fullpath() string {
 	return i.src.decompressor.FilePath()
+}
+
+func VisibleKviPair(file kv.VisibleFile) (*seg.Decompressor, *recsplit.Index) {
+	f, ok := file.(visibleFile)
+	if !ok || f.src == nil {
+		return nil, nil
+	}
+	return f.src.decompressor, f.src.index
 }
 
 func (i visibleFile) Version() version.Version {

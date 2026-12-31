@@ -71,7 +71,7 @@ func (f *ForkChoiceStore) rlockStore(try bool) bool {
 }
 
 // accountWeights updates the weights of the validators, given the vote and given an head leaf.
-func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, blocks map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
+func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, viableUncut map[common.Hash]*cltypes.BeaconBlockHeader, justifiedRoot, leaf common.Hash) {
 	curr := leaf
 	accumulated := uint64(0)
 	for curr != justifiedRoot {
@@ -80,7 +80,7 @@ func (f *ForkChoiceStore) accountWeights(votes, weights map[common.Hash]uint64, 
 			votes[curr] = 0 // make sure we don't double count
 		}
 		weights[curr] += accumulated
-		if header := blocks[curr]; header != nil {
+		if header := viableUncut[curr]; header != nil {
 			curr = header.ParentRoot
 			continue
 		}
@@ -597,11 +597,11 @@ func (f *ForkChoiceStore) getHeadOnce(viewAuxiliaryState auxiliaryStateView, jus
 // and returns the head, its slot and the branch weights. It leaves the cached head unchanged.
 func (f *ForkChoiceStore) selectHeadLocked(justifiedCheckpoint solid.Checkpoint, votes map[common.Hash]uint64, currentSlot uint64) (common.Hash, uint64, map[common.Hash]uint64, error) {
 	head := justifiedCheckpoint.Root
-	blocks := f.getFilteredBlockTree(head, justifiedCheckpoint, currentSlot)
+	viableUncut := f.getFilteredBlockTree(head, justifiedCheckpoint, currentSlot)
 	// Account for weights on each head fork
-	weights := make(map[common.Hash]uint64, len(blocks))
+	weights := make(map[common.Hash]uint64, len(viableUncut))
 	for leaf := range f.headSet {
-		f.accountWeights(votes, weights, blocks, justifiedCheckpoint.Root, leaf)
+		f.accountWeights(votes, weights, viableUncut, justifiedCheckpoint.Root, leaf)
 	}
 
 	for {
@@ -609,7 +609,7 @@ func (f *ForkChoiceStore) selectHeadLocked(justifiedCheckpoint solid.Checkpoint,
 		best := -1
 		var bestWeight uint64
 		for i, child := range children {
-			if _, ok := blocks[child]; !ok {
+			if _, ok := viableUncut[child]; !ok {
 				continue
 			}
 			if len(children) == 1 {
