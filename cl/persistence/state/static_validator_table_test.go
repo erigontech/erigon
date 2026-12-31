@@ -276,8 +276,8 @@ func TestZeroValueValidatorTableRejectsGap(t *testing.T) {
 	}))
 }
 
-// openShortStateSegment opens a segment of 1000 slots that lost its last word after it was indexed.
-func openShortStateSegment(t *testing.T, table string, word func(slot uint64) []byte) *snapshotsync.CaplinStateSnapshots {
+// openShortStateSegment opens a segment of 1000 slots that lost its last words after it was indexed.
+func openShortStateSegment(t *testing.T, table string, lost uint64, word func(slot uint64) []byte) *snapshotsync.CaplinStateSnapshots {
 	t.Helper()
 	const slots = 1000
 	dirs, logger := datadir.New(t.TempDir()), log.New()
@@ -297,7 +297,7 @@ func openShortStateSegment(t *testing.T, table string, word func(slot uint64) []
 	short, err := seg.NewCompressor(t.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
 	require.NoError(t, err)
 	defer short.Close()
-	for slot := range uint64(slots - 1) {
+	for slot := range slots - lost {
 		require.NoError(t, short.AddUncompressedWord(word(slot)))
 	}
 	require.NoError(t, short.Compress())
@@ -311,22 +311,27 @@ func openShortStateSegment(t *testing.T, table string, word func(slot uint64) []
 func TestFillStaticValidatorsTableContinuesAfterAMissingSegmentWord(t *testing.T) {
 	events := NewStateEvents()
 	events.AddValidator(0, solid.NewValidator().View())
-	snapshots := openShortStateSegment(t, kv.StateEvents, func(slot uint64) []byte {
+	snapshots := openShortStateSegment(t, kv.StateEvents, 3, func(slot uint64) []byte {
 		if slot == 1 {
 			return events.CopyBytes()
 		}
 		return nil
 	})
 	table := NewStaticValidatorTable()
-	refilled, err := FillStaticValidatorsTableIfNeeded(t.Context(), log.New(), snapshots, table)
+	records := make(chan *log.Record, 10)
+	logger := log.New()
+	logger.SetHandler(log.LvlFilterHandler(log.LvlWarn, log.ChannelHandler(records)))
+	refilled, err := FillStaticValidatorsTableIfNeeded(t.Context(), logger, snapshots, table)
 	require.NoError(t, err)
 	require.True(t, refilled)
 	require.Equal(t, 1, table.Length())
+	require.Len(t, records, 1, "one warning for all missing slots")
+	require.Subset(t, (<-records).Ctx, []any{"slots", uint64(3), "first", uint64(997)})
 }
 
 func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {
 	frozen, stored := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
-	view := openShortStateSegment(t, kv.BlockRoot, func(uint64) []byte { return frozen }).View()
+	view := openShortStateSegment(t, kv.BlockRoot, 1, func(uint64) []byte { return frozen }).View()
 	defer view.Close()
 	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRw(t.Context())
 	require.NoError(t, err)

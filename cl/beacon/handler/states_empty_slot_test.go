@@ -621,15 +621,17 @@ func TestStateRootAtEmptySlotWithoutRecordedRoot(t *testing.T) {
 	}
 }
 
-func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
-	const slot, from, to = 8320, 8000, 9000
-	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+// openShortStateSegment opens a segment of the table that lost its words from the slot after it was indexed.
+func openShortStateSegment(t *testing.T, table string, slot uint64, word []byte) *snapshotsync.CaplinStateSnapshots {
+	t.Helper()
+	const width = 1000
+	from := slot - slot%width
 	dirs, logger := datadir.New(t.TempDir()), log.New()
 	types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
-		kv.StateRoot: func(uint64) ([]byte, []byte, error) { return nil, make([]byte, length.Hash), nil },
+		table: func(uint64) ([]byte, []byte, error) { return nil, word, nil },
 	}}
-	dumpDutiesSnapshots(t, dirs, types, to, to-from, logger)
-	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, "*-000008-000009-*.seg"))
+	dumpDutiesSnapshots(t, dirs, types, from+width, width, logger).Close() // Windows cannot remove an open file
+	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, fmt.Sprintf("*-%06d-%06d-*.seg", from/width, from/width+1)))
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 	require.NoError(t, dir.RemoveFile(files[0]))
@@ -637,15 +639,21 @@ func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
 	require.NoError(t, err)
 	defer short.Close()
 	for range slot - from {
-		require.NoError(t, short.AddWord(make([]byte, length.Hash)))
+		require.NoError(t, short.AddWord(word))
 	}
 	require.NoError(t, short.Compress())
 	snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
 	t.Cleanup(snapshots.Close)
 	require.NoError(t, snapshots.OpenFolder())
-	_, err = snapshots.Get(kv.StateRoot, slot)
+	_, err = snapshots.Get(table, slot)
 	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-	f.handler.caplinStateSnapshots = snapshots
+	return snapshots
+}
+
+func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
+	const slot = 8320
+	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
+	f.handler.caplinStateSnapshots = openShortStateSegment(t, kv.StateRoot, slot, make([]byte, length.Hash))
 	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Delete(kv.StateRoot, base_encoding.Encode64ToBytes4(slot))
 	}))
@@ -653,6 +661,38 @@ func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
 	want, err := f.state.HashSSZ()
 	require.NoError(t, err)
 	requireJSONData(t, rootResponse{Root: want}, f.get(t, "/root").Data)
+}
+
+func TestStateReadsReportAMissingSegmentWordAsAServerError(t *testing.T) {
+	db, _, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	h.beaconChainCfg.AltairForkEpoch = 0
+	fcu.HeadSlotVal = postState.Slot()
+	epochSlot := h.beaconChainCfg.RoundSlotToEpoch(postState.Slot())
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := tx.Delete(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(0)); err != nil {
+			return err
+		}
+		return tx.Delete(kv.EpochData, base_encoding.Encode64ToBytes4(epochSlot))
+	}))
+	for _, tc := range []struct {
+		table              string
+		slot               uint64
+		method, path, body string
+	}{
+		{kv.EpochData, epochSlot, http.MethodGet, fmt.Sprintf("/eth/v1/beacon/states/%d/finality_checkpoints", postState.Slot()), ""},
+		{kv.CurrentSyncCommittee, 0, http.MethodPost, "/eth/v1/validator/duties/sync/0", `["1"]`},
+	} {
+		t.Run(tc.table, func(t *testing.T) {
+			h.caplinStateSnapshots = nil
+			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
+			require.Equal(t, http.StatusNotFound, status, body)
+
+			h.caplinStateSnapshots = openShortStateSegment(t, tc.table, tc.slot, []byte{1})
+			status, body = dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
+			require.Equal(t, http.StatusInternalServerError, status, body)
+			require.Contains(t, body, snapshotsync.ErrMissingWord.Error())
+		})
+	}
 }
 
 func TestStateAtSlotNotProvenEmpty(t *testing.T) {

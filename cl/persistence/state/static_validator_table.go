@@ -495,6 +495,13 @@ func FillStaticValidatorsTableIfNeeded(ctx context.Context, logger log.Logger, s
 	logTicker := time.NewTicker(10 * time.Second)
 	defer logTicker.Stop()
 	start := time.Now()
+	var missing, firstMissing uint64
+	var missingErr error
+	defer func() { // also when the replay fails, because the missing changes can be the reason
+		if missing != 0 {
+			logger.Warn("[Caplin-Archive] state events missing in their segment, validators table is incomplete", "slots", missing, "first", firstMissing, "err", missingErr)
+		}
+	}()
 	for slot := uint64(0); slot <= throughSlot; slot++ {
 		select {
 		case <-ctx.Done():
@@ -509,8 +516,11 @@ func FillStaticValidatorsTableIfNeeded(ctx context.Context, logger log.Logger, s
 		}
 		buf, err := seg.Get(slot)
 		if errors.Is(err, snapshotsync.ErrMissingWord) {
-			// A state read from an incomplete table does not match its block root, so the antiquary rebuilds from an older state.
-			log.Warn("[Caplin-Archive] state events missing, validators table is incomplete", "slot", slot, "err", err)
+			// Counts as a slot without changes. If it had changes, a later slot can fail the replay, or the history is wrong.
+			if missing == 0 {
+				firstMissing, missingErr = slot, err
+			}
+			missing++
 			continue
 		}
 		if err != nil {

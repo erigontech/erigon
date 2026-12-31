@@ -144,11 +144,11 @@ func (s *Antiquary) seedPQRegistrations(tx kv.Tx, collector *beaconStatesCollect
 }
 
 // lastPQRegistrationsRowSlot returns the slot of the last row at or before the slot. Every dump slot from the fork
-// slot has a row, so the search stops at the dump slot. Most slots have no row, so it goes past a missing segment word.
+// slot has a row, so the search stops at the dump slot. A missing segment word can hide the last row, so it is an error.
 func lastPQRegistrationsRowSlot(getter state_accessors.GetValFn, slot uint64) (uint64, error) {
 	for dumpSlot := slot - slot%clparams.SlotsPerDump; ; slot-- {
 		row, err := getter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot))
-		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
+		if err != nil {
 			return 0, err
 		}
 		if len(row) != 0 {

@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage/mock_services"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -405,25 +406,26 @@ func TestFindNearestSlotBackwards_NoRoots(t *testing.T) {
 	require.Equal(t, uint64(0), result)
 }
 
-func TestLastPQRegistrationsRowSlotGoesPastAMissingSegmentWord(t *testing.T) {
-	const row, missing = clparams.SlotsPerDump + 100, clparams.SlotsPerDump + 200
-	readErr := fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
-	getter := func(_ string, key []byte) ([]byte, error) {
-		switch base_encoding.Decode64FromBytes4(key) {
-		case row:
-			return []byte{1}, nil
-		case missing:
-			return nil, readErr
+func TestLastPQRegistrationsRowSlotStopsAtAMissingSegmentWord(t *testing.T) {
+	const dump, row, missing = clparams.SlotsPerDump, clparams.SlotsPerDump + 100, clparams.SlotsPerDump + 200
+	getter := func(missingSlot uint64) state_accessors.GetValFn {
+		return func(_ string, key []byte) ([]byte, error) {
+			switch base_encoding.Decode64FromBytes4(key) {
+			case missingSlot:
+				return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
+			case row:
+				return []byte{1}, nil
+			}
+			return nil, nil
 		}
-		return nil, nil
 	}
-	slot, err := lastPQRegistrationsRowSlot(getter, missing+1)
+	for _, tc := range []struct{ missing, from uint64 }{{missing, missing + 1}, {dump, row - 1}} {
+		_, err := lastPQRegistrationsRowSlot(getter(tc.missing), tc.from)
+		require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+	}
+	slot, err := lastPQRegistrationsRowSlot(getter(missing), missing-1)
 	require.NoError(t, err)
-	require.EqualValues(t, row, slot)
-
-	readErr = errors.New("read failed")
-	_, err = lastPQRegistrationsRowSlot(getter, missing+1)
-	require.ErrorIs(t, err, readErr)
+	require.EqualValues(t, row, slot, "a missing word above the slot does not matter")
 }
 
 func TestPtcWindowEpochReconstructionStart(t *testing.T) {

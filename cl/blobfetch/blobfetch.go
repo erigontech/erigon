@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 // MaxSidecarJSONSize bounds one sidecar in a JSON response: the hex blob is 256 KiB.
@@ -100,7 +101,7 @@ type blockBodyReader interface {
 
 // ExpectedBlobs returns how many blobs the canonical block root at its slot has on the network. A Gloas block's
 // blobs come with its payload, so it has none when the canonical child skipped that payload. unresolved reports a
-// Gloas block whose canonical child is not indexed yet; its commitment count is returned then.
+// Gloas block whose canonical child is not indexed yet or not readable; its commitment count is returned then.
 func ExpectedBlobs(ctx context.Context, tx kv.Tx, blocks blockBodyReader, root common.Hash, block *cltypes.SignedBeaconBlock) (n int, unresolved bool, err error) {
 	n = BlobCount(block)
 	if n == 0 || block.Version() < clparams.GloasVersion {
@@ -118,6 +119,9 @@ func ExpectedBlobs(ctx context.Context, tx kv.Tx, blocks blockBodyReader, root c
 		return n, true, nil
 	}
 	child, err := blocks.ReadBeaconBlockBodyBySlot(ctx, tx, childSlot)
+	if errors.Is(err, snapshotsync.ErrMissingWord) {
+		return n, true, nil
+	}
 	if err != nil {
 		return 0, false, err
 	}

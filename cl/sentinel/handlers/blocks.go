@@ -225,10 +225,7 @@ func (c *ConsensusHandlers) isLastRootBefore(tx kv.Tx, blockRoot common.Hash, sl
 	for range min(slot, c.beaconConfig.MaxRequestBlocksDeneb) {
 		slot--
 		header, err := c.beaconDB.ReadFrozenHeaderBySlot(slot)
-		if errors.Is(err, snapshotsync.ErrMissingWord) {
-			return false, nil
-		}
-		if err != nil {
+		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 			return false, err
 		}
 		if header != nil {

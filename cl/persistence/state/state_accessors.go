@@ -32,7 +32,8 @@ import (
 type GetValFn func(table string, key []byte) ([]byte, error)
 
 // GetValFnTxAndSnapshot reads the state segments first. If a segment does not have the word, it returns the row of the
-// table, or ErrMissingWord when the table does not have the row either.
+// table, or ErrMissingWord when the table does not have the row either. The state prune deletes the rows of a range that
+// segments cover without reading each word, so the row is there only until the prune reaches it.
 func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView) GetValFn {
 	return func(table string, key []byte) ([]byte, error) {
 		if snapshotRoTx != nil {
