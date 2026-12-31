@@ -187,6 +187,42 @@ func blockSegmentFiles(from, to uint64) []string {
 	return files
 }
 
+type reopeningDownloader struct {
+	*recordingDownloader
+	reopen func() error
+}
+
+func (d *reopeningDownloader) Delete(ctx context.Context, names []string) error {
+	if err := d.recordingDownloader.Delete(ctx, names); err != nil {
+		return err
+	}
+	return d.reopen()
+}
+
+func TestRemoveBlockOverlapsRestoresSeeding(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, archive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("archive_%t", archive), func(t *testing.T) {
+			a, d := antiquaryWithBlockSegments(t, 0, limit)
+			a.blocks = archive
+			writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 2*limit, a.logger)
+			require.NoError(t, a.sn.OpenFolder())
+			files := blockSegmentFiles(0, limit)
+			a.downloader = &reopeningDownloader{d, func() error {
+				return a.sn.OpenList(files[:1], false)
+			}}
+			a.removeBlockOverlaps()
+			require.Contains(t, d.deletedNames(), files[0])
+			require.Equal(t, files[:1], a.sn.Files())
+			if archive {
+				require.Equal(t, files[:1], d.seededNames())
+			} else {
+				require.Empty(t, d.seededNames())
+			}
+		})
+	}
+}
+
 func TestMergeBlocksMergesSegmentsOnDisk(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a, d := antiquaryWithBlockSegments(t, 0, tier)

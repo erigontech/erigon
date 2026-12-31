@@ -231,20 +231,22 @@ func TestOpenListUsesOpenedBeaconSegmentVersion(t *testing.T) {
 
 	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(s.Close)
-	panicValue := recoverPanic(func() { require.NoError(t, s.OpenList([]string{index}, false)) })
-	require.Nil(t, panicValue)
+	for _, names := range [][]string{{index}, {index, name}} {
+		require.NoError(t, s.OpenList(names, false))
+		require.Empty(t, s.Files())
+		var openVersions []version.Version
+		s.WalkDirtySegments(typ.Enum(), func(segment *snapshotsync.DirtySegment) bool {
+			openVersions = append(openVersions, segment.Version())
+			return true
+		})
+		require.Equal(t, []version.Version{typ.Versions().Current}, openVersions)
+	}
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
 	require.Equal(t, []string{name}, s.Files())
-
-	require.NoError(t, s.OpenList([]string{index, name}, false))
-	var openVersions []version.Version
-	s.WalkDirtySegments(typ.Enum(), func(segment *snapshotsync.DirtySegment) bool {
-		openVersions = append(openVersions, segment.Version())
-		return true
-	})
-	require.Equal(t, []version.Version{typ.Versions().Current}, openVersions)
+	require.FileExists(t, filepath.Join(dirs.Snap, typ.IdxFileName(typ.Versions().Current, 0, 2)))
 }
 
-func TestOpenListKeepsBeaconIndexVersionBehavior(t *testing.T) {
+func TestOpenListRebuildsMismatchedBeaconIndex(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	typ := snaptype.BeaconBlocks
 	name := typ.FileName(version.V1_0, 0, 2)
@@ -255,8 +257,16 @@ func TestOpenListKeepsBeaconIndexVersionBehavior(t *testing.T) {
 	s := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
 	t.Cleanup(s.Close)
 	panicValue := recoverPanic(func() { require.NoError(t, s.OpenList([]string{index, name}, true)) })
-	require.Nil(t, panicValue, "listing the same index and segment must keep the folder open result")
+	require.Nil(t, panicValue)
+	require.Empty(t, s.Files())
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
 	require.Equal(t, []string{name}, s.Files())
+	require.FileExists(t, filepath.Join(dirs.Snap, index))
+	view := s.View()
+	defer view.Close()
+	segment, ok := view.BeaconBlocksSegment(0)
+	require.True(t, ok)
+	require.Equal(t, typ.IdxFileName(version.V1_0, 0, 2), segment.Src().Index().FileName())
 }
 
 func TestOpenListRejectsUnsupportedVersionWhenOptimistic(t *testing.T) {
