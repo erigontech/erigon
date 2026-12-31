@@ -121,7 +121,7 @@ func TestCaplinRetention(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, previous, before)
 				require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
-				require.True(t, cfg.RetentionStored)
+				require.Equal(t, &cfg.Retention, cfg.StoredRetention)
 				require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
 					return beacon_indicies.WriteHighestFinalized(tx, 0)
 				}))
@@ -149,6 +149,10 @@ func TestCaplinRetentionChangedDuringCheckpoint(t *testing.T) {
 	stored, err := ReadCaplinRetention(dirs)
 	require.NoError(t, err)
 	require.Equal(t, &other.Retention, stored)
+	stale := other
+	other.Retention.Blocks = false
+	require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &other, beacon, log.New()))
+	require.ErrorContains(t, storeCaplinRetention(t.Context(), dirs, index, &stale, beacon, log.New()), "changed during startup")
 }
 
 func TestCaplinLegacyArchiveSlot(t *testing.T) {
@@ -191,7 +195,7 @@ func TestCaplinRetentionUpgrade(t *testing.T) {
 		_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
 		require.NoError(t, err)
 		require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
-		require.False(t, cfg.RetentionStored)
+		require.Nil(t, cfg.StoredRetention)
 		require.NoFileExists(t, dirs.CaplinRetentionPath())
 	}
 	cfg := clparams.CaplinConfig{PruneFlagsSet: true, Retention: clparams.CaplinRetention{Blocks: true}}
@@ -227,6 +231,35 @@ func TestCaplinRetentionWithoutChainWriter(t *testing.T) {
 		require.NoError(t, <-done)
 		t.Fatal("retention store waited 5 seconds for the chaindata writer")
 	}
+	stored, err := ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &cfg.Retention, stored)
+}
+
+func TestCaplinRetentionFile(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	const data = `{"Blocks":true,"States":false,"Sidecars":{"Archive":true,"Slot":7,"Distance":0}}`
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte(data), 0o600))
+	stored, err := ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 7}}, stored)
+}
+
+func TestCaplinRetentionStaleTempFile(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer index.Close()
+	original := filepath.Join(dirs.DataDir, "original")
+	require.NoError(t, os.WriteFile(original, []byte("keep"), 0o600))
+	tmp := dirs.CaplinRetentionPath() + ".tmp"
+	require.NoError(t, os.Link(original, tmp))
+	cfg := clparams.CaplinConfig{PruneFlagsSet: true}
+	require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, &clparams.MainnetBeaconConfig, log.New()))
+	data, err := os.ReadFile(original)
+	require.NoError(t, err)
+	require.Equal(t, "keep", string(data))
+	require.NoFileExists(t, tmp)
 	stored, err := ReadCaplinRetention(dirs)
 	require.NoError(t, err)
 	require.Equal(t, &cfg.Retention, stored)

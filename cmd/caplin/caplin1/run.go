@@ -188,7 +188,7 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	if err != nil {
 		return 0, err
 	}
-	config.RetentionStored = stored != nil
+	config.StoredRetention = stored
 	if stored == nil {
 		if config.PruneFlagsSet || config.Retention.Sidecars.Slot == 0 {
 			return 0, nil
@@ -204,7 +204,6 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		}
 		return config.Retention.Sidecars.Slot, nil
 	}
-	config.PreviousRetention = *stored
 	if !stored.MayChangeTo(config.Retention, beaconCfg.DefaultSidecarWindowSlots()) {
 		refusal := fmt.Sprintf("cannot change Caplin retention (stored %s, requested %s)", stored.Flags(), config.Retention.Flags())
 		if _, known := snapcfg.KnownCfg(chain); chain == "" || !known {
@@ -232,16 +231,21 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 	return stored.Sidecars.Slot, nil
 }
 
-func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RoDB, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
+func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RwDB, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
+	tx, err := index.BeginRw(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	previous, err := ReadCaplinRetention(dirs)
 	if err != nil {
 		return err
 	}
-	if config.RetentionStored != (previous != nil) || previous != nil && *previous != config.PreviousRetention {
+	if stored := config.StoredRetention; (stored == nil) != (previous == nil) || stored != nil && *stored != *previous {
 		return errors.New("retention changed during startup, restart Caplin")
 	}
 	if previous == nil && !config.PruneFlagsSet {
-		ran, err := caplinHasRun(ctx, index)
+		ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
 		if err != nil || ran {
 			return err
 		}
@@ -257,7 +261,11 @@ func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RoDB,
 		return err
 	}
 	file := dirs.CaplinRetentionPath()
-	tmp, err := dir.CreateTemp(file)
+	tmpPath := file + ".tmp"
+	if err := dir.RemoveFile(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -265,16 +273,15 @@ func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RoDB,
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err == nil {
-		err = os.Rename(tmp.Name(), file)
+		err = os.Rename(tmpPath, file)
 	}
 	if err != nil {
-		return errors.Join(err, dir.RemoveFile(tmp.Name()))
+		return errors.Join(err, dir.RemoveFile(tmpPath))
 	}
 	if err := dir.FsyncDir(filepath.Dir(file)); err != nil {
 		return err
 	}
-	config.RetentionStored = true
-	config.PreviousRetention = config.Retention
+	config.StoredRetention = new(config.Retention)
 	if previous != nil && !config.Retention.MayChangeTo(*previous, beaconCfg.DefaultSidecarWindowSlots()) {
 		warnCaplinReduction(logger, *previous, config.Retention, beaconCfg)
 	}
@@ -507,8 +514,13 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
-	builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig)
-	if skippedLegacy {
+	caplinOptions := []CaplinOption{}
+	if builderOption, skippedLegacy := builderOptionForConfig(&config, beaconConfig); builderOption != nil {
+		caplinOptions = append(caplinOptions, builderOption)
+		if skippedLegacy {
+			log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
+		}
+	} else if skippedLegacy {
 		log.Warn("MEV relay URL not set; relay-dependent builder endpoints disabled")
 	}
 	log.Info("Starting caplin")
@@ -524,8 +536,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	defer cn()
 
 	option := &option{}
-	if builderOption != nil {
-		builderOption(option)
+	for _, opt := range caplinOptions {
+		opt(option)
 	}
 
 	logger := log.New("app", "caplin")

@@ -250,7 +250,7 @@ func requireStoredCaplinRetention(t *testing.T, dirs datadir.Dirs, want *clparam
 	_, beacon := clparams.GetConfigsByNetwork(chainspec.SepoliaChainID)
 	from, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "sepolia", &restart, beacon, false, log.New())
 	require.NoError(t, err)
-	require.Equal(t, want != nil, restart.RetentionStored)
+	require.Equal(t, want, restart.StoredRetention)
 	if want != nil {
 		require.Equal(t, *want, restart.Retention)
 		require.Equal(t, want.Sidecars.Slot, from)

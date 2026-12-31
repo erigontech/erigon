@@ -373,7 +373,7 @@ func TestCaplinReplacementKeepsStoredRetention(t *testing.T) {
 		cfg, logs := parseCaplin(t, chainspec.MainnetChainID, tc.flag)
 		require.Empty(t, deprecationLines(logs))
 		cfg.Retention = tc.stored
-		cfg.RetentionStored = true
+		cfg.StoredRetention = &tc.stored
 		require.Contains(t, cfg.CaplinRetentionWarning(&clparams.MainnetBeaconConfig), tc.want)
 	}
 }
