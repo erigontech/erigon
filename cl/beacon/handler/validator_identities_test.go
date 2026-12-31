@@ -166,6 +166,8 @@ func TestPostStateValidatorIdentities(t *testing.T) {
 		}{
 			{numeric, []string{"1", "3"}},
 			{mixed, []string{"1", "3"}},
+			{`["` + common.Bytes48(pk).Hex() + `"]`, []string{"3"}},
+			{`["1","` + common.Bytes48(pk).Hex() + `"]`, []string{"1", "3"}},
 			{`["4","3","` + common.Bytes48(pk).Hex() + `","1","1"]`, []string{"1", "3", "4"}},
 			{missing, []string{}},
 			{``, all},

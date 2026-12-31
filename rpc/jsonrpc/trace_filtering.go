@@ -757,7 +757,7 @@ func (api *TraceAPIImpl) callBlock(
 	if err != nil {
 		return nil, nil, err
 	}
-	stateCache, err := api.blockStartStateCache(dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
+	stateCache, err := api.blockStartStateCache(api.engine(), dbtx, block.HeaderNoCopy(), cfg, rules, stateReader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1048,7 +1048,7 @@ func (api *TraceAPIImpl) callTransaction(
 	if err != nil {
 		return nil, err
 	}
-	stateCache, err := api.blockStartStateCache(dbtx, header, cfg, rules, stateReader)
+	stateCache, err := api.blockStartStateCache(api.engine(), dbtx, header, cfg, rules, stateReader)
 	if err != nil {
 		return nil, err
 	}
@@ -1065,16 +1065,16 @@ func (api *TraceAPIImpl) callTransaction(
 
 // blockStartStateCache runs the block-start system calls of header on reader, before tx 0 as block execution
 // runs them, and returns the cache that holds their writes. The cache lives for one RPC call.
-func (api *BaseAPI) blockStartStateCache(dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
+func (api *BaseAPI) blockStartStateCache(engine protocolrules.EngineReader, dbtx kv.TemporalTx, header *types.Header, cfg *chain.Config, rules *chain.Rules, reader state.StateReader) (*shards.StateCache, error) {
 	stateCache := shards.NewStateCache(32, 0 /* no limit */)
-	engine, ok := api.engine().(protocolrules.Engine)
+	fullEngine, ok := engine.(protocolrules.Engine)
 	if !ok {
 		return nil, errors.New("engine is not rules.Engine")
 	}
 	logger := log.New("component", "trace_filtering")
 	startState := state.AcquireExec(state.NewCachedReader(reader, stateCache), nil, header.Number.Uint64(), -1)
 	defer state.ReleasePooled(startState)
-	if err := protocol.InitializeBlockExecution(engine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
+	if err := protocol.InitializeBlockExecution(fullEngine, consensuschain.NewReader(cfg, dbtx, api._blockReader, logger), header, cfg, startState, logger, nil); err != nil {
 		return nil, err
 	}
 	if err := ethapi.FinalizeCallTxTo(startState, rules, state.NewCachedWriter(state.NewNoopWriter(), stateCache)); err != nil {

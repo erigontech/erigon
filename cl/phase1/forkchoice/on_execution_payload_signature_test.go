@@ -937,7 +937,12 @@ func TestParkedEnvelopeReplacementIsVerifiedOutsideForkChoiceLock(t *testing.T) 
 			require.Equal(t, 1, verified)
 			parked, _ := store.pendingEnvelopes.Peek(root)
 			require.Same(t, signed, parked)
-			require.Equal(t, receivedAt, store.pendingEnvelopeReceivedAt(signed, time.Time{}))
+			at := store.pendingEnvelopeReceivedAt(signed, time.Time{})
+			if name == "import without payload validation" {
+				require.Zero(t, at, "the sync download supplies no gossip time")
+			} else {
+				require.Equal(t, receivedAt, at)
+			}
 		})
 	}
 }

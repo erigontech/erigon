@@ -296,7 +296,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 	// In GLOAS, ExecutionPayload and BlobKzgCommitments are nil in BeaconBlock.
 	// These fields are handled separately in OnExecutionPayload when the envelope arrives.
 	startEngine := time.Now()
-	recordGossipPayload := false
+	recordPayloadGasLimit := false
 	isVerifiedExecutionPayload := f.IsPayloadVerified(blockRoot)
 	var overlap *blockImportOverlap
 	var elPayloadStatus execution_client.PayloadStatus
@@ -405,7 +405,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 			}
 
-			// Track payload status and gas limit by execution block hash for GLOAS parent payload validation
+			// Track payload status by execution block hash for GLOAS parent payload validation
 			if err := f.rejectKnownInvalidPayloadStatusLocked(payloadStatus, blockRoot, executionBlockHash, payloadInBeaconBlock); err != nil {
 				if cleanupErr := f.optimisticStore.InvalidateBlock(blockRoot, block.Block); cleanupErr != nil {
 					return fmt.Errorf("failed to remove block from optimistic store: %w", cleanupErr)
@@ -414,7 +414,6 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 			}
 			payloadStatus = f.markPayloadStatusLocked(blockRoot, executionBlockHash, payloadStatus)
 			elPayloadStatus = payloadStatus
-			f.executionPayloadGasLimit.Add(executionBlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 
 			switch payloadStatus {
 			case execution_client.PayloadStatusNone:
@@ -449,7 +448,7 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 				}
 				return recheckErr
 			}
-			recordGossipPayload = true
+			recordPayloadGasLimit = true
 		}
 	}
 	log.Trace("OnBlock: engine", "elapsed", time.Since(startEngine))
@@ -528,8 +527,8 @@ func (f *ForkChoiceStore) onBlock(ctx context.Context, block *cltypes.SignedBeac
 		}
 		return err
 	}
-	if recordGossipPayload && (status == fork_graph.Success || status == fork_graph.PreValidated) {
-		f.gossipExecutionPayloadGasLimit.Add(block.Block.Body.ExecutionPayload.BlockHash, block.Block.Body.ExecutionPayload.GasLimit)
+	if recordPayloadGasLimit && (status == fork_graph.Success || status == fork_graph.PreValidated) {
+		f.executionPayloadGasLimit.Add(block.Block.Body.ExecutionPayload.BlockHash, block.Block.Body.ExecutionPayload.GasLimit)
 	}
 	if overlap != nil {
 		startStateProcess = time.Now().Add(-overlap.transitionDuration)
@@ -1105,7 +1104,8 @@ func (f *ForkChoiceStore) parkedEnvelope(blockRoot common.Hash) (pending *cltype
 }
 
 // applyPendingEnvelope applies the copy parked for blockRoot once admitted by the per-root gate,
-// and returns that copy, with its origin, once it or another copy of the same message is stored.
+// and returns that copy and its origin once the message is stored. An index-only retry
+// with no parked copy returns the persisted envelope instead.
 func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot common.Hash, checkDataAvailability bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, bool) {
 	if !f.enterPendingEnvelopeApply(ctx, blockRoot) {
 		if pending, local, ok := f.parkedEnvelope(blockRoot); ctx.Err() != nil && ok && pending != nil {
@@ -1157,7 +1157,7 @@ func (f *ForkChoiceStore) applyPendingEnvelope(ctx context.Context, blockRoot co
 			}
 		}
 		if err == nil {
-			receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Now())
+			receivedAt := f.pendingEnvelopeReceivedAt(pending, time.Time{})
 			applied, err = f.applyEnvelope(ctx, pending, checkDataAvailability, true, commitmentsValidated, retryQueuedEnvelope, receivedAt)
 		}
 	}

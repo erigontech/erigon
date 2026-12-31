@@ -495,8 +495,8 @@ func (evm *EVM) runContractProof(target accounts.Address, code accounts.Code, ga
 		}()
 	}
 	previous := evm.jt
-	evm.jt, evm.pure = &proofInstructionSet, true
-	defer func() { evm.jt, evm.pure = previous, false }()
+	evm.jt = &proofInstructionSet
+	defer func() { evm.jt = previous }()
 	output, left, _, err = evm.Run(Contract{caller: FrameEntryPoint, addr: target, Code: code.Bytes, CodeHash: code.Hash}, gas, input, true)
 	return err
 }

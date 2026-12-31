@@ -59,6 +59,7 @@ type CaplinCliCfg struct {
 	JwtSecret               []byte
 
 	AllowedMethods            []string `json:"allowed_methods"`
+	BeaconVirtualHosts        []string `json:"beacon_virtual_hosts"`
 	AllowedOrigins            []string `json:"allowed_origins"`
 	AllowCredentials          bool     `json:"allow_credentials"`
 	PreserveGraffiti          bool     `json:"preserve_graffiti"`
@@ -96,6 +97,7 @@ func SetupCaplinCli(ctx *cli.Command) (cfg *CaplinCliCfg, err error) {
 	cfg.DisablePayloadPreparation = ctx.Bool(utils.CaplinPayloadPreparationDisableFlag.Name)
 	cfg.AcceptAttesterSlashings = ctx.Bool(utils.CaplinAcceptAttesterSlashingsFlag.Name)
 	cfg.AllowedMethods = ctx.StringSlice(utils.BeaconApiAllowMethodsFlag.Name)
+	cfg.BeaconVirtualHosts = ctx.StringSlice(utils.BeaconApiVirtualHostsFlag.Name)
 	cfg.AllowedOrigins = ctx.StringSlice(utils.BeaconApiAllowOriginsFlag.Name)
 	cfg.BeaconProtocol = "tcp"
 

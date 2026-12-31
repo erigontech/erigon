@@ -57,6 +57,7 @@ type ForkChoiceStorageReader interface {
 	LastExecutionHead() common.Hash
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
+	CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error)
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error)
 	HighestSeen() uint64
@@ -166,19 +167,15 @@ type ForkChoiceStorageReader interface {
 	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
 	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Used by
-	// block production; bid gossip uses GetGossipExecutionPayloadGasLimit.
+	// GetExecutionPayloadGasLimit returns the gas limit of a recently imported execution payload.
+	// The payload can be optimistic, but not invalid.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
-	// GetGossipExecutionPayloadGasLimit returns the gas limit of a pre-Gloas payload imported with its
-	// block, or of a Gloas payload recorded by RecordGossipExecutionPayload after envelope gossip validation.
-	GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
 type ForkChoiceStorageWriter interface {
 	LockExecutionHead(ctx context.Context) (unlock func(), err error)
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
-	RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64)
 	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
@@ -218,11 +215,10 @@ type ForkChoiceStorageWriter interface {
 	ForgetExecutionPayloadEnvelopeForGossip(common.Hash, uint64)
 	ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error
 	QueuePendingExecutionPayloadEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	// RecordValidatedEnvelopeArrival credits a gossip-validated copy and keeps its
-	// signed identity so a delayed admission result can correct the time.
+	// RecordValidatedEnvelopeArrival credits a validated copy unless already rejected or invalid.
 	RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
-	// RecordKnownEnvelopeArrival credits an exact signed match unless the payload is invalidated or rejected, or breaks
-	// the gossip transaction limits.
+	// RecordKnownEnvelopeArrival rechecks gossip transaction limits for a matching signed copy.
+	// Nonempty transactions require a locally available beacon block.
 	RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time)
 	// RememberEnvelopeArrival saves an unverified POST time. It counts only for an
 	// exact signed match with a gossip-validated, import-validated or stored copy.

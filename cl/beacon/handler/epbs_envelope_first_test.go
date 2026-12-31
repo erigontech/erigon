@@ -37,9 +37,11 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func (f *envelopeContentsFixture) phases() []contentsEventKind {
@@ -681,7 +683,6 @@ func TestPostEnvelopeContentsGossipModeEnvelopePublishFailureStopsBeforeColumns(
 	require.False(t, f.forkchoice.OnExecutionPayloadCalled)
 	f.requireNoArrival()
 	f.requireContentsRequiredRecord(false)
-	require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
 
 	f.failEnvelope = nil
 	second := f.postContents(t.Context(), body, "")
@@ -785,10 +786,11 @@ func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 	for _, mode := range []string{"consensus", "gossip"} {
 		for name, broadcast := range map[string]bool{"held from gossip": false, "broadcast": true} {
 			for _, tc := range []struct {
-				name                             string
-				readFails, mismatch, invalidated bool
+				name                                      string
+				readFails, mismatch, invalidated, claimed bool
 			}{
 				{name: "already seen"},
+				{name: "claimed retry read fails", claimed: true},
 				{name: "stored copy unreadable", readFails: true},
 				{name: "different signature", mismatch: true},
 				{name: "different signature and stored copy unreadable", mismatch: true, readFails: true},
@@ -804,6 +806,13 @@ func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 							f.makePersistedReadFail()
 						} else {
 							f.markSeenThroughGossip()
+							if tc.claimed {
+								hash, err := f.signedEnvelope.HashSSZ()
+								require.NoError(t, err)
+								key := executionPayloadEnvelopeGossipKey{BeaconBlockRoot: f.root, BuilderIndex: f.signedEnvelope.Message.BuilderIndex}
+								f.handler.recordExecutionPayloadEnvelopeRetry(key, executionPayloadEnvelopeRetry{EnvelopeRoot: hash, GossipRequired: true})
+								f.makePersistedReadFail()
+							}
 						}
 						deadline := time.Now().Add(time.Millisecond)
 						f.onClaim = func() {
@@ -824,9 +833,12 @@ func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 						}
 						resp := f.postAllBlobs(false, "?broadcast_validation="+mode)
 						want := http.StatusBadRequest
-						if mode == "gossip" && broadcast && !tc.mismatch {
+						switch {
+						case tc.claimed:
+							want = http.StatusServiceUnavailable
+						case mode == "gossip" && broadcast && !tc.mismatch:
 							want = http.StatusAccepted
-						} else if tc.readFails {
+						case tc.readFails:
 							want = http.StatusServiceUnavailable
 						}
 						require.Equal(t, want, resp.Code, resp.Body.String())
@@ -864,6 +876,7 @@ func TestPublishedEnvelopeIsHeldUntilStored(t *testing.T) {
 		require.Equal(t, http.StatusAccepted, f.postAllBlobs(false, "").Code)
 		_, held := f.forkchoice.GetGossipEnvelope(f.root)
 		require.False(t, held)
+		f.requireNoArrival()
 	})
 }
 
@@ -957,6 +970,11 @@ func TestPostBareEnvelopePendingIndices(t *testing.T) {
 
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 1)
+	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
+	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
+	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
+	require.NoError(t, err)
+	f.signedEnvelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
 	var bodyDone, gossipEntry, arrival time.Time
 	var arrivalRecorded, sampled bool
 	f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
