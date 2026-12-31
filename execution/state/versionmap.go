@@ -1208,10 +1208,6 @@ type lifecycleVerdict struct {
 	createInc Incarnation
 }
 
-// readFloorLife is readFloor that also returns the account lifecycle verdict,
-// computed in the SAME lock-free pass. A storage/code read that needs the wipe verdict
-// (post-SELFDESTRUCT staleness) takes one lock instead of two. A never-written
-// account (no entry) reports LifecycleLive without locking.
 // accountLifeVerdict computes an account's lifecycle verdict (destruct/create state) at txIdx. It is
 // a property of the account, independent of which field or slot is read, so a caller that reads many
 // cells of one account (the validation storage loop) can compute it once and pass it as a hint.
@@ -1242,9 +1238,6 @@ func accountLifeVerdict(vm *VersionMap, e *AccountEntry, txIdx int) (life lifecy
 
 // accountLifeAt loads addr's entry and computes its lifecycle verdict at txIdx.
 func (vm *VersionMap) accountLifeAt(addr accounts.Address, txIdx int) lifecycleVerdict {
-	if vm == nil {
-		return lifecycleVerdict{state: LifecycleLive, createdAt: UnknownDep}
-	}
 	return accountLifeVerdict(vm, vm.load(addr), txIdx)
 }
 
