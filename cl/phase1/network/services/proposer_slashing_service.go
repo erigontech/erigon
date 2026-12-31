@@ -31,6 +31,7 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -40,7 +41,10 @@ type proposerSlashingService struct {
 	beaconCfg         *clparams.BeaconChainConfig
 	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
-	seenProposers     sync.Map
+
+	seenMu          sync.Mutex
+	seenForkVersion common.Bytes4
+	seenProposers   map[uint64]struct{}
 }
 
 func NewProposerSlashingService(
@@ -83,10 +87,8 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 	}
 	h1 := msg.Header1.Header
 	pIndex := h1.ProposerIndex
-	if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip {
-		if _, seen := s.seenProposers.Load(pIndex); seen {
-			return ErrIgnore
-		}
+	if _, fromGossip := serviceinterface.GossipPeer(ctx); fromGossip && s.seenOnHead(pIndex) {
+		return ErrIgnore
 	}
 	if msg.Header2 == nil || msg.Header2.Header == nil {
 		return errors.New("proposer slashing is missing signed_header_2 or its message")
@@ -144,11 +146,39 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			}
 		}
 
-		if _, loaded := s.seenProposers.LoadOrStore(pIndex, struct{}{}); loaded {
+		if s.seen(state.Fork().CurrentVersion, pIndex, true) {
 			return ErrIgnore
 		}
 		s.operationsPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(msg), msg)
 		s.emitters.Operation().SendProposerSlashing(msg)
 		return nil
 	})
+}
+
+func (s *proposerSlashingService) seenOnHead(pIndex uint64) bool {
+	var seen bool
+	if err := s.syncedDataManager.ViewHeadState(func(state *st.CachingBeaconState) error {
+		seen = s.seen(state.Fork().CurrentVersion, pIndex, false)
+		return nil
+	}); err != nil {
+		s.seenMu.Lock()
+		defer s.seenMu.Unlock()
+		_, seen = s.seenProposers[pIndex]
+	}
+	return seen
+}
+
+func (s *proposerSlashingService) seen(forkVersion common.Bytes4, pIndex uint64, mark bool) bool {
+	s.seenMu.Lock()
+	defer s.seenMu.Unlock()
+	// Signature validity depends on the fork version, so the first valid slashing is tracked per fork.
+	if s.seenProposers == nil || forkVersion != s.seenForkVersion {
+		s.seenProposers = map[uint64]struct{}{}
+		s.seenForkVersion = forkVersion
+	}
+	_, seen := s.seenProposers[pIndex]
+	if mark {
+		s.seenProposers[pIndex] = struct{}{}
+	}
+	return seen
 }
