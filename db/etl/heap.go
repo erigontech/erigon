@@ -35,10 +35,14 @@ func (h *Heap) Len() int {
 }
 
 func (h *Heap) Less(i, j int) bool {
-	if c := bytes.Compare(h.elems[i].Key, h.elems[j].Key); c != 0 {
+	return h.elems[i].less(h.elems[j])
+}
+
+func (e *HeapElem) less(other *HeapElem) bool {
+	if c := bytes.Compare(e.Key, other.Key); c != 0 {
 		return c < 0
 	}
-	return h.elems[i].TimeIdx < h.elems[j].TimeIdx
+	return e.TimeIdx < other.TimeIdx
 }
 
 func (h *Heap) Swap(i, j int) {
@@ -59,8 +63,6 @@ func (h *Heap) Pop() *HeapElem {
 	return x
 }
 
-// ------ Copy-Paste of `container/heap/heap.go` without interface conversion
-
 // Init establishes the heap invariants required by the other routines in this package.
 // Init is idempotent with respect to the heap invariants
 // and may be called whenever the heap invariants may have been invalidated.
@@ -69,54 +71,29 @@ func heapInit(h *Heap) {
 	// heapify
 	n := h.Len()
 	for i := n/2 - 1; i >= 0; i-- {
-		down(h, i, n)
+		down(h, i)
 	}
 }
 
-// Push pushes the element x onto the heap.
-// The complexity is O(log n) where n = h.Len().
-func heapPush(h *Heap, x *HeapElem) {
-	h.Push(x)
-	up(h, h.Len()-1)
-}
-
-// Pop removes and returns the minimum element (according to Less) from the heap.
-// The complexity is O(log n) where n = h.Len().
-// Pop is equivalent to Remove(h, 0).
-func heapPop(h *Heap) *HeapElem {
-	n := h.Len() - 1
-	h.Swap(0, n)
-	down(h, 0, n)
-	return h.Pop()
-}
-
-func up(h *Heap, j int) {
-	for {
-		i := (j - 1) / 2 // parent
-		if i == j || !h.Less(j, i) {
-			break
+func down(h *Heap, root int) {
+	n := h.Len()
+	i := root
+	top := h.elems[i]
+	for i < n/2 {
+		child := 2*i + 1
+		if child+1 < n && h.Less(child+1, child) {
+			child++
 		}
-		h.Swap(i, j)
-		j = i
+		h.elems[i] = h.elems[child]
+		i = child
 	}
-}
-
-func down(h *Heap, i0, n int) bool {
-	i := i0
-	for {
-		j1 := 2*i + 1
-		if j1 >= n || j1 < 0 { // j1 < 0 after int overflow
+	for i > root {
+		parent := (i - 1) / 2
+		if !top.less(h.elems[parent]) {
 			break
 		}
-		j := j1 // left child
-		if j2 := j1 + 1; j2 < n && h.Less(j2, j1) {
-			j = j2 // = 2*i + 2  // right child
-		}
-		if !h.Less(j, i) {
-			break
-		}
-		h.Swap(i, j)
-		i = j
+		h.elems[i] = h.elems[parent]
+		i = parent
 	}
-	return i > i0
+	h.elems[i] = top
 }

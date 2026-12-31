@@ -170,15 +170,14 @@ func (ac *AhoCorasick) Build() {
 			}
 			continue
 		}
-		m := edges.many
 		bs = bs[:0]
-		for b := range m {
+		for b := range edges.many {
 			bs = append(bs, b)
 		}
 		slices.Sort(bs)
 		for _, b := range bs {
 			edgeByte[off] = b
-			edgeChild[off] = m[b]
+			edgeChild[off] = edges.many[b]
 			off++
 		}
 	}

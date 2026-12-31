@@ -185,6 +185,10 @@ type HasAgg interface {
 // if db is Read-Only (for example remote RPCDaemon or utilities) - we will not create new indices -
 // and existing indices have salt in metadata.
 func GetStateIndicesSalt(dirs datadir.Dirs, genNew bool, logger log.Logger) (salt *uint32, _ error) {
+	return getStateIndicesSalt(dirs, genNew, false, logger)
+}
+
+func getStateIndicesSalt(dirs datadir.Dirs, genNew, noFsync bool, logger log.Logger) (salt *uint32, _ error) {
 	baseDir := dirs.Snap
 	saltExists, err := dir.FileExist(filepath.Join(baseDir, "salt.txt"))
 	if err != nil {
@@ -230,7 +234,11 @@ func GetStateIndicesSalt(dirs datadir.Dirs, genNew bool, logger log.Logger) (sal
 		salt = &saltV
 		newSalt := make([]byte, 4)
 		binary.BigEndian.PutUint32(newSalt, *salt)
-		if err := dir.WriteFileWithFsync(fpath, newSalt, os.ModePerm); err != nil {
+		writeFile := dir.WriteFileWithFsync
+		if noFsync {
+			writeFile = os.WriteFile
+		}
+		if err := writeFile(fpath, newSalt, os.ModePerm); err != nil {
 			return nil, err
 		}
 		return salt, nil // Return the newly created salt directly
@@ -668,6 +676,14 @@ func (a *Aggregator) openFolder() error {
 	if err != nil {
 		return err
 	}
+	if d := a.d[kv.CommitmentDomain]; d != nil && d.Enabled {
+		if err := checkFileVersions(scanDirsRes.domainFiles, d.FilenameBase, "kv", d.FileVersion.DataKV); err != nil {
+			return err
+		}
+		if err := checkFileVersions(scanDirsRes.historyFiles, d.History.FilenameBase, "v", d.History.FileVersion.DataV); err != nil {
+			return err
+		}
+	}
 
 	standaloneIIs := a.standaloneIIs()
 	retiredByDomain := make([]retiredFiles, len(a.d))
@@ -716,6 +732,7 @@ func (a *Aggregator) ReloadFiles() error {
 	a.dirtyFilesLock.Lock()
 	defer a.dirtyFilesLock.Unlock()
 	a.closeDirtyFiles()
+	a.recalcVisibleFiles(nil)
 	return a.openFolder()
 }
 

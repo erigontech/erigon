@@ -22,7 +22,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 )
 
 func BenchmarkBuildersRowSize(b *testing.B) {
@@ -36,20 +35,6 @@ func BenchmarkBuildersRowSize(b *testing.B) {
 
 	b.Run("per-index", func(b *testing.B) {
 		writer := new(BuildersDiffWriter)
-		var row bytes.Buffer
-		b.ReportAllocs()
-		for b.Loop() {
-			row.Reset()
-			writer.Initialize(pre)
-			if err := writer.WriteDiff(&row, post); err != nil {
-				b.Fatal(err)
-			}
-		}
-		b.ReportMetric(float64(row.Len()), "bytes/row")
-	})
-
-	b.Run("queue", func(b *testing.B) {
-		writer := base_encoding.NewSSZQueueEncoder[*cltypes.Builder](func(a, b *cltypes.Builder) bool { return *a == *b })
 		var row bytes.Buffer
 		b.ReportAllocs()
 		for b.Loop() {

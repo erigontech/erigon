@@ -266,7 +266,7 @@ func TestMergeLimitCaplinTypesSkipPreverifiedScan(t *testing.T) {
 		case snaptype.CaplinEnums.BlobSidecars:
 			want = snaptype.CaplinMergeLimit
 		default:
-			want = 1_000_000
+			want = 100_000
 		}
 		require.Equal(t, want, cfg.MergeLimit(e, 0), typ.Name())
 		require.Equal(t, want, cfg.MergeLimit(e, 1_000_000), typ.Name())
@@ -274,6 +274,16 @@ func TestMergeLimitCaplinTypesSkipPreverifiedScan(t *testing.T) {
 
 	require.Equal(t, uint64(snaptype.Erigon2MergeLimit), cfg.MergeLimit(snaptype.MinCoreEnum, 0),
 		"core types must still resolve through the preverified scan")
+}
+
+func TestMergeStepsByFileType(t *testing.T) {
+	cfg := newCfg("mainnet", Preverified{Items: PreverifiedItems{
+		{Name: "v1.0-000000-000500-transactions.seg"},
+	}})
+	require.Equal(t, []uint64{500_000, 100_000, 10_000}, MergeStepsFromCfg(cfg, testTransactions.Enum(), 0))
+	require.Equal(t, []uint64{100_000, 10_000}, MergeStepsFromCfg(cfg, testTransactions.Enum(), 500_000))
+	require.Equal(t, []uint64{100_000, 10_000}, MergeStepsFromCfg(cfg, snaptype.BeaconBlocks.Enum(), 0))
+	require.Equal(t, []uint64{100_000}, MergeStepsFromCfg(cfg, snaptype.BlockRoot.Enum(), 0))
 }
 
 func TestTypedDropsNameWithoutExtensionAfterLastSeparator(t *testing.T) {

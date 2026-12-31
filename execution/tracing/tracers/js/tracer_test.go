@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -406,6 +407,29 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	result, err := tracer.GetResult()
 	require.NoError(t, err)
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
+}
+
+func TestRefundBeforeStep(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		refunds: [],
+		step: function(log) { this.refunds.push(log.getRefund()); },
+		fault: function() {},
+		result: function() { return this.refunds; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	code := program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes()
+	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeContractCreation))
+	ctx := testCtx()
+	env := vm.NewEVM(ctx.blockCtx, ctx.txCtx, ts, chain.TestChainOsakaConfig, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, contract.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	_, _, _, err = env.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	out, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`[0,0,0,0,0,0,%d]`, params.SstoreWriteCreateEIP2929), string(out))
 }
 
 func TestSetSelfDelegateEvmdisTracer(t *testing.T) {

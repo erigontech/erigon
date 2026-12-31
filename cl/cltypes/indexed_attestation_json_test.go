@@ -75,7 +75,9 @@ func TestBeaconBodyJSONUsesElectraIndexedAttestationLimit(t *testing.T) {
 	for i := range attestingIndicesLimit + 1 {
 		slashing.Attestation_1.AttestingIndices.Append(uint64(i))
 	}
-	data, err := json.Marshal(map[string]any{"attester_slashings": []*AttesterSlashing{slashing}})
+	source := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.ElectraVersion)
+	source.AttesterSlashings.Append(slashing)
+	data, err := json.Marshal(source)
 	require.NoError(t, err)
 
 	body := BeaconBody{Version: clparams.ElectraVersion, beaconCfg: &clparams.MainnetBeaconConfig}
