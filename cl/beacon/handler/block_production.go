@@ -838,6 +838,10 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	if err := a.refuseOptimisticBlock(attestationData.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
+
 	// Cached data is shared across committees and keeps CommitteeIndex at zero.
 	// The API returns the requested index before Electra, leaves it zero in Electra
 	// and Fulu, and uses it to signal payload presence from Gloas.
@@ -2393,6 +2397,10 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	}
 AttLoop:
 	for _, slashing := range candidates {
+		// A pooled slashing may be checked against a state other than s, so its indices can be past this registry.
+		if !forkchoice.HasAttesterSlashingSigners(s, slashing) {
+			continue
+		}
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
@@ -2405,6 +2413,11 @@ AttLoop:
 				continue AttLoop
 			}
 			rawIdxs = append(rawIdxs, currentValidatorIndex)
+		}
+		for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			if valid, err := state.IsValidIndexedAttestation(s, att); err != nil || !valid {
+				continue AttLoop
+			}
 		}
 		encoded, err := slashing.EncodeSSZ(nil)
 		if err != nil {
@@ -2434,6 +2447,13 @@ AttLoop:
 		}
 		v := s.ValidatorSet().Get(int(proposerIndex))
 		if !v.IsSlashable(targetSlot / a.beaconChainCfg.SlotsPerEpoch) {
+			continue
+		}
+		sigs, msgs, pubKeys, err := machine.ProposerSlashingSignatures(s, slashing)
+		if err != nil {
+			continue
+		}
+		if valid, err := bls.VerifyMultipleSignatures(sigs, msgs, pubKeys); err != nil || !valid {
 			continue
 		}
 		proposerSlashings.Append(slashing)

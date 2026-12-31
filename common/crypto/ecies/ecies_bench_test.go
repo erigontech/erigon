@@ -30,36 +30,11 @@
 package ecies
 
 import (
-	"crypto/elliptic"
 	"crypto/rand"
 	"testing"
 
 	"github.com/erigontech/erigon/common/crypto"
 )
-
-// Benchmark the generation of P256 keys.
-func BenchmarkGenerateKeyP256(b *testing.B) {
-	for b.Loop() {
-		if _, err := GenerateKey(rand.Reader, elliptic.P256(), nil); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
-// Benchmark the generation of P256 shared keys.
-func BenchmarkGenSharedKeyP256(b *testing.B) {
-	prv, err := GenerateKey(rand.Reader, elliptic.P256(), nil)
-	if err != nil {
-		b.Fatal(err)
-	}
-
-	for b.Loop() {
-		_, err := prv.GenerateShared(&prv.PublicKey, 16, 16)
-		if err != nil {
-			b.Fatal(err)
-		}
-	}
-}
 
 // Benchmark the generation of S256 shared keys.
 func BenchmarkGenSharedKeyS256(b *testing.B) {

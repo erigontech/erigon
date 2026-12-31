@@ -39,25 +39,37 @@ func signedPendingDeposit(t *testing.T, cfg *clparams.BeaconChainConfig, private
 	return d
 }
 
+func mainnetConfigWithHezeAt(epoch uint64) *clparams.BeaconChainConfig {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.HezeForkEpoch = epoch
+	return &cfg
+}
+
 func TestProcessPendingDepositsBlsCredentialsForNewValidatorsFromHeze(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := mainnetConfigWithHezeAt(1)
+	forkSlot := cfg.HezeForkEpoch * cfg.SlotsPerEpoch
 	for _, test := range []struct {
 		name           string
 		version        clparams.StateVersion
 		prefix         byte
+		slot           uint64
 		wantValidators int
 	}{
-		{"heze 0x00", clparams.HezeVersion, byte(cfg.BLSWithdrawalPrefixByte), 0},
-		{"heze 0x01", clparams.HezeVersion, byte(cfg.ETH1AddressWithdrawalPrefixByte), 1},
-		{"heze 0x02", clparams.HezeVersion, byte(cfg.CompoundingWithdrawalPrefix), 1},
-		{"gloas 0x00", clparams.GloasVersion, byte(cfg.BLSWithdrawalPrefixByte), 1},
+		{"heze 0x00 from the fork slot", clparams.HezeVersion, byte(cfg.BLSWithdrawalPrefixByte), forkSlot, 0},
+		{"heze 0x00 from the last slot before the fork", clparams.HezeVersion, byte(cfg.BLSWithdrawalPrefixByte), forkSlot - 1, 1},
+		{"heze 0x01", clparams.HezeVersion, byte(cfg.ETH1AddressWithdrawalPrefixByte), forkSlot, 1},
+		{"heze 0x02", clparams.HezeVersion, byte(cfg.CompoundingWithdrawalPrefix), forkSlot, 1},
+		{"gloas 0x00", clparams.GloasVersion, byte(cfg.BLSWithdrawalPrefixByte), forkSlot - 1, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s := newRewardsTestState(t, 64)
+			s := newRewardsTestStateWithConfig(t, cfg, 64)
 			upgradeTo(t, s, test.version)
+			s.SetFinalizedCheckpoint(solid.Checkpoint{Epoch: cfg.HezeForkEpoch})
 			before := s.ValidatorLength()
 			deposits := solid.NewPendingDepositList(cfg)
-			deposits.Append(signedPendingDeposit(t, cfg, nil, test.prefix, cfg.MinActivationBalance))
+			deposit := signedPendingDeposit(t, cfg, nil, test.prefix, cfg.MinActivationBalance)
+			deposit.Slot = test.slot
+			deposits.Append(deposit)
 			s.SetPendingDeposits(deposits)
 
 			require.NoError(t, ProcessPendingDeposits(s))
@@ -93,9 +105,9 @@ func TestProcessPendingDepositsTopsUpExistingValidatorWithBlsCredentialsInHeze(t
 }
 
 func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
-	s := newRewardsTestState(t, 64)
-	upgradeTo(t, s, clparams.GloasVersion)
+	cfg := mainnetConfigWithHezeAt(0)
+	s := newRewardsTestStateWithConfig(t, cfg, 64)
+	upgradeTo(t, s, clparams.HezeVersion)
 	churn := state.GetActivationChurnLimit(s)
 	amount := churn * 2 / 5
 	deposits := solid.NewPendingDepositList(cfg)
@@ -105,7 +117,6 @@ func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T
 		deposits.Append(last)
 	}
 	s.SetPendingDeposits(deposits)
-	require.NoError(t, s.UpgradeToHeze())
 	before := s.ValidatorLength()
 
 	require.NoError(t, ProcessPendingDeposits(s))
@@ -116,7 +127,7 @@ func TestProcessPendingDepositsSkippedBlsDepositsConsumeChurnInHeze(t *testing.T
 }
 
 func TestProcessPendingDepositsSamePubkeyTwiceInHeze(t *testing.T) {
-	cfg := &clparams.MainnetBeaconConfig
+	cfg := mainnetConfigWithHezeAt(0)
 	bls0 := byte(cfg.BLSWithdrawalPrefixByte)
 	eth1 := byte(cfg.ETH1AddressWithdrawalPrefixByte)
 	for _, test := range []struct {
@@ -128,7 +139,7 @@ func TestProcessPendingDepositsSamePubkeyTwiceInHeze(t *testing.T) {
 		{"0x01 then 0x00", eth1, bls0, 2 * cfg.MinActivationBalance},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			s := newRewardsTestState(t, 64)
+			s := newRewardsTestStateWithConfig(t, cfg, 64)
 			upgradeTo(t, s, clparams.HezeVersion)
 			before := s.ValidatorLength()
 			privateKey, err := bls.GenerateKey()

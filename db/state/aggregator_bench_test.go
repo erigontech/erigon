@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"flag"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,7 +39,6 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
@@ -110,41 +108,6 @@ func queueKeys(ctx context.Context, seed, ofSize uint64) <-chan []byte {
 	return keys
 }
 
-func Benchmark_BtreeIndex_Search(b *testing.B) {
-	dataPath := "../../data/storage.256-288.kv"
-	f, err := os.Stat(dataPath)
-	if err != nil || f.IsDir() {
-		b.Skip("requires existing KV file at ../../data/storage.256-288.kv")
-	}
-
-	logger := log.New()
-	rnd := newRnd(uint64(time.Now().UnixNano()))
-	tmp := b.TempDir()
-	defer dir.RemoveAll(tmp) //nolint:errcheck
-
-	indexPath := filepath.Join(tmp, filepath.Base(dataPath)+".bti")
-	comp := seg.CompressKeys | seg.CompressVals
-	buildBtreeIndex(b, dataPath, indexPath, comp, 1, logger, true)
-
-	kv, bt, err := btindex.OpenBtreeIndexAndDataFile(indexPath, dataPath, comp)
-	require.NoError(b, err)
-	defer bt.Close()
-	defer kv.Close()
-
-	keys, err := pivotKeysFromKV(dataPath)
-	require.NoError(b, err)
-	getter := seg.NewReader(kv.MakeGetter(), comp)
-
-	for i := 0; b.Loop(); i++ {
-		p := rnd.IntN(len(keys))
-		cur, err := bt.Seek(getter, keys[p])
-		require.NoErrorf(b, err, "i=%d", i)
-		require.Equal(b, keys[p], cur.Key())
-		require.NotEmptyf(b, cur.Value(), "i=%d", i)
-		cur.Close()
-	}
-}
-
 type bTreeParameters struct {
 	KeySize   int // bytes
 	ValueSize int // bytes
@@ -171,51 +134,6 @@ func benchInitBtreeIndex(b *testing.B, params bTreeParameters, compression seg.F
 	keys, err := pivotKeysFromKV(dataPath)
 	require.NoError(b, err)
 	return kv, bt, keys, dataPath
-}
-
-func Benchmark_BTree_SeekVsGetCompressedV(b *testing.B) {
-	compress := seg.CompressVals
-	keyCount := 1_000_000
-	if testing.Short() {
-		keyCount = 10_000
-	}
-	kv, bt, keys, _ := benchInitBtreeIndex(b, bTreeParameters{
-		KeySize:   64,
-		ValueSize: 1024,
-		KeyCount:  keyCount,
-	}, compress)
-	rnd := newRnd(uint64(time.Now().UnixNano()))
-	getter := seg.NewReader(kv.MakeGetter(), compress)
-
-	b.Run("seek_only_v", func(b *testing.B) {
-		for b.Loop() {
-			p := rnd.IntN(len(keys))
-
-			cur, err := bt.Seek(getter, keys[p])
-			if err != nil {
-				panic(err)
-			}
-
-			if !bytes.Equal(keys[p], cur.Key()) {
-				panic("mistmatch")
-			}
-		}
-	})
-
-	b.Run("get_only_v", func(b *testing.B) {
-		for b.Loop() {
-			p := rnd.IntN(len(keys))
-
-			k, _, _, _, err := bt.Get(keys[p], nil, getter)
-			if err != nil {
-				panic(err)
-			}
-
-			if !bytes.Equal(keys[p], k) {
-				panic("mistmatch")
-			}
-		}
-	})
 }
 
 func Benchmark_BTree_SeekVsGetCompressedK(b *testing.B) {
@@ -248,51 +166,6 @@ func Benchmark_BTree_SeekVsGetCompressedK(b *testing.B) {
 	})
 
 	b.Run("get_only_k", func(b *testing.B) {
-		for b.Loop() {
-			p := rnd.IntN(len(keys))
-
-			k, _, _, _, err := bt.Get(keys[p], nil, getter)
-			if err != nil {
-				panic(err)
-			}
-
-			if !bytes.Equal(keys[p], k) {
-				panic("mistmatch")
-			}
-		}
-	})
-}
-
-func Benchmark_BTree_SeekVsGetCompressedKV(b *testing.B) {
-	compress := seg.CompressKeys | seg.CompressVals
-	keyCount := 1_000_000
-	if testing.Short() {
-		keyCount = 10_000
-	}
-	kv, bt, keys, _ := benchInitBtreeIndex(b, bTreeParameters{
-		KeySize:   64,
-		ValueSize: 1024,
-		KeyCount:  keyCount,
-	}, compress)
-	rnd := newRnd(uint64(time.Now().UnixNano()))
-	getter := seg.NewReader(kv.MakeGetter(), compress)
-
-	b.Run("seek_only_kv", func(b *testing.B) {
-		for b.Loop() {
-			p := rnd.IntN(len(keys))
-
-			cur, err := bt.Seek(getter, keys[p])
-			if err != nil {
-				panic(err)
-			}
-
-			if !bytes.Equal(keys[p], cur.Key()) {
-				panic("mistmatch")
-			}
-		}
-	})
-
-	b.Run("get_only_kv", func(b *testing.B) {
 		for b.Loop() {
 			p := rnd.IntN(len(keys))
 
@@ -405,70 +278,9 @@ func Benchmark_BTree_SeekThenNext(b *testing.B) {
 	})
 }
 
-// requires existing KV index file at ../../data/storage.kv
-func Benchmark_Recsplit_Find_ExternalFile(b *testing.B) {
-	dataPath := "../../data/storage.kv"
-	f, err := os.Stat(dataPath)
-	if err != nil || f.IsDir() {
-		b.Skip("requires existing KV index file at ../../data/storage.kv")
-	}
-
-	rnd := newRnd(uint64(time.Now().UnixNano()))
-	tmp := b.TempDir()
-
-	defer dir.RemoveAll(tmp) //nolint:errcheck
-
-	indexPath := dataPath + "i"
-	idx, err := recsplit.OpenIndex(indexPath)
-	require.NoError(b, err)
-	idxr := recsplit.NewIndexReader(idx)
-
-	decomp, err := seg.NewDecompressor(dataPath)
-	require.NoError(b, err)
-	defer decomp.Close()
-
-	getter := decomp.MakeGetter()
-
-	keys, err := pivotKeysFromKV(dataPath)
-	require.NoError(b, err)
-
-	for i := 0; b.Loop(); i++ {
-		p := rnd.IntN(len(keys))
-
-		offset, _ := idxr.Lookup(keys[p])
-		getter.Reset(offset)
-
-		require.True(b, getter.HasNext())
-
-		key, pa := getter.Next(nil)
-		require.NotEmpty(b, key)
-
-		value, pb := getter.Next(nil)
-		if pb-pa != 1 {
-			require.NotEmpty(b, value)
-		}
-
-		require.NoErrorf(b, err, "i=%d", i)
-		require.Equal(b, keys[p], key)
-	}
-}
-
-func BenchmarkAggregator_BeginFilesRo_Latency(b *testing.B) {
-	// BenchmarkAggregator_BeginFilesRo/begin_files_ro-16  1737404  737.3 ns/op  3216 B/op  21 allocs/op
-	aggStep := uint64(100_00)
-	_, agg := testDbAndAggregatorBench(b, aggStep)
-
-	b.Run("begin_files_ro", func(b *testing.B) {
-		for b.Loop() {
-			agg.BeginFilesRo()
-		}
-	})
-}
-
 var (
 	parallel = flag.Int("bench.parallel", 1, "parallelism value") // runs 1 *maxprocs
 	cpuIters = flag.Int("bench.cpu-iters", 1000, "CPU work iterations between BeginFilesRo and Close")
-	sleepMs  = flag.Int("bench.sleep-ms", 5, "sleep duration in milliseconds between BeginRo and Rollback")
 )
 
 func BenchmarkAggregator_BeginFilesRo_Throughput(b *testing.B) {
@@ -502,89 +314,6 @@ func BenchmarkAggregator_BeginFilesRo_Throughput(b *testing.B) {
 				foo /= 2
 			}
 			tx.Close()
-		}
-	})
-}
-
-func BenchmarkDb_BeginFiles_Throughput(b *testing.B) {
-	// Skipped under -short rather than reduced: the work per iteration is a
-	// time.Sleep whose duration is the point of the benchmark. There is no
-	// meaningful smaller version — a shorter sleep measures something different.
-	// This benchmark is designed to be run manually with explicit -bench.parallel
-	// and -bench.loopv flags; it has no useful default invocation for CI.
-	if testing.Short() {
-		b.Skip("manual throughput experiment; no meaningful short form")
-	}
-	// RESULT: deteriorates after 2^21 goroutines.
-
-	/**
-	for cpu in $(seq 0 20); do
-	    cpus=$((1 << $cpu))  # Same as 2^cpu
-	    echo -n "($cpus, "
-	    echo -n $(go test -benchmem -run=^$ -bench ^BenchmarkDb_BeginFiles_Throughput$ github.com/erigontech/erigon/db/state  \
-		-bench.parallel=$cpus -bench.sleep-ms=1000 | grep 'BenchmarkDb_BeginFiles_Throughput' | cut -f3 | xargs|cut -d' ' -f1)
-	    echo -n "), "
-	done
-	**/
-
-	// trying to find BeginFilesRo and Rollback throughput
-	if !flag.Parsed() {
-		flag.Parse()
-	}
-	//b.Logf("Running with parallel=%d work=%d, #goroutines:%d", *parallel, *sleepMs, *parallel*runtime.GOMAXPROCS(0))
-
-	aggStep := uint64(100_00)
-	db, _ := testDbAndAggregatorBench(b, aggStep)
-	ctx := b.Context()
-
-	b.SetParallelism(*parallel) // p * maxprocs
-	b.RunParallel(func(pb *testing.PB) {
-		//foo := 0
-		for pb.Next() {
-			tx, err := db.BeginRo(ctx) //nolint:gocritic
-			if err != nil {
-				b.Fatalf("%v", err)
-			}
-			time.Sleep(time.Duration(*sleepMs) * time.Millisecond)
-			tx.Rollback()
-		}
-	})
-}
-
-func BenchmarkDb_BeginFiles_Throughput_IO(b *testing.B) {
-	// RESULT: deteriorates after 2^17 goroutines i.e. 130k goroutines.
-	// time.Sleep to emulate page faults
-
-	/**
-	for cpu in $(seq 0 20); do
-	    cpus=$((1 << $cpu))  # Same as 2^cpu
-	    echo -n "($cpus, "
-	    echo -n $(go test -benchmem -run=^$ -bench ^BenchmarkDb_BeginFiles_Throughput_IO$ github.com/erigontech/erigon/db/state  \
-		-bench.parallel=$cpus | grep 'BenchmarkDb_BeginFiles_Throughput_IO' | cut -f3 | xargs|cut -d' ' -f1)
-	    echo -n "), "
-	done
-	**/
-
-	// trying to find BeginFilesRo and Rollback throughput
-	if !flag.Parsed() {
-		flag.Parse()
-	}
-	//b.Logf("Running with parallel=%d work=%d, #goroutines:%d", *parallel, *loopv, *parallel*runtime.GOMAXPROCS(0))
-
-	aggStep := uint64(100_00)
-	db, _ := testDbAndAggregatorBench(b, aggStep)
-	ctx := b.Context()
-
-	b.SetParallelism(*parallel) // p * maxprocs
-	b.RunParallel(func(pb *testing.PB) {
-		for pb.Next() {
-			tx, err := db.BeginRo(ctx) //nolint:gocritic
-			if err != nil {
-				b.Fatalf("%v", err)
-			}
-			millis := 5 * time.Millisecond
-			time.Sleep(time.Duration(int64(millis)))
-			tx.Rollback()
 		}
 	})
 }

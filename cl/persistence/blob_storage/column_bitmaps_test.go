@@ -229,7 +229,7 @@ func TestColumnBitmapsAreNotUsedBelowThePruneFloor(t *testing.T) {
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 100, pruned))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, subdivisionSlot, kept))
 
-	require.NoError(t, s.PruneBelow(subdivisionSlot))
+	require.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
 
 	require.NotContains(t, s.bitmaps.entries, pruned, "a pruned root must not keep its entry")
 	require.Contains(t, s.bitmaps.entries, kept)
@@ -246,7 +246,7 @@ func TestColumnBitmapsBelowTheFloorAreIgnoredBeforeTheyAreDropped(t *testing.T) 
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(100, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 100, root))
 
-	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
+	require.NoError(t, s.pruneBetween(t.Context(), 0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, 100, root, 0))
@@ -321,7 +321,7 @@ func TestColumnBitmapOfAPrunedBucketDoesNotAnswerAboveTheFloor(t *testing.T) {
 	require.NoError(t, s.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(1000, 0)))
 	require.Equal(t, []uint64{0}, savedColumns(t, s, 1000, root))
 
-	require.NoError(t, s.pruneBetween(0, subdivisionSlot))
+	require.NoError(t, s.pruneBetween(t.Context(), 0, subdivisionSlot))
 	require.Contains(t, s.bitmaps.entries, root)
 
 	require.False(t, columnExists(t, s, subdivisionSlot, root, 0))
@@ -353,7 +353,7 @@ func TestColumnBitmapsStayInStepWithTheFilesUnderConcurrency(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range 50 {
-			assert.NoError(t, s.PruneBelow(subdivisionSlot))
+			assert.NoError(t, s.PruneBelow(t.Context(), subdivisionSlot))
 		}
 	})
 	for w := range 4 {

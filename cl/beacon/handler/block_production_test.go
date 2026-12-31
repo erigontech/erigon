@@ -3988,7 +3988,7 @@ func TestPublishBlindedBlocksRejectsMalformedRequest(t *testing.T) {
 			mutate: func(block *cltypes.SignedBlindedBeaconBlock) {
 				block.Block.Body.ExecutionPayload = nil
 			},
-			wantErr: "blinded beacon body contains null execution payload header",
+			wantErr: "fulu blinded beacon body is missing execution_payload_header",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -4053,6 +4053,9 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 	var unknownField map[string]any
 	require.NoError(t, json.Unmarshal(encoded, &unknownField))
 	unknownField["message"].(map[string]any)["body"].(map[string]any)["no_such_field"] = 1
+	var hezeList map[string]any
+	require.NoError(t, json.Unmarshal(encoded, &hezeList))
+	hezeList["message"].(map[string]any)["body"].(map[string]any)["parent_execution_requests"].(map[string]any)["validator_pq_registrations"] = []any{}
 	for _, tc := range []struct {
 		name    string
 		block   any
@@ -4093,7 +4096,14 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 			block:   cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion),
 			header:  clparams.GloasVersion,
 			publish: h.postBeaconBlocks,
-			wantErr: "pq registration execution requests before heze",
+			wantErr: "gloas beacon body is missing eth1_data",
+		},
+		{
+			name:    "Heze list in the execution requests of a Gloas block",
+			block:   hezeList,
+			header:  clparams.GloasVersion,
+			publish: h.postBeaconBlocks,
+			wantErr: "before heze",
 		},
 		{
 			name:    "blinded Fulu block as full",
@@ -4150,7 +4160,11 @@ func TestPublishBlocksRejectsFieldsOfOtherBodies(t *testing.T) {
 }
 
 func TestPublishBlocksRejectsObjectAfterNull(t *testing.T) {
-	h := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
+	cfg := &clparams.MainnetBeaconConfig
+	h := &ApiHandler{beaconChainCfg: cfg}
+	// The body made after the null has version Phase0, so only a complete Phase0 body passes the check of its fields.
+	phase0Body, err := json.Marshal(cltypes.NewBeaconBody(cfg, clparams.Phase0Version))
+	require.NoError(t, err)
 	wrapped := []string{
 		`{"signed_block":{"message":{"body":null,"body":{}}}}`,
 		`{"signed_block":{"message":null,"message":{"body":{}}}}`,
@@ -4160,15 +4174,16 @@ func TestPublishBlocksRejectsObjectAfterNull(t *testing.T) {
 		`{"message":{"body":null,"body":{}}}`,
 		`{"message":null,"message":{"body":{}}}`,
 	}
-	for version, bodies := range map[clparams.StateVersion][]string{
+	for version, inputs := range map[clparams.StateVersion][]string{
 		clparams.DenebVersion:   wrapped,
 		clparams.ElectraVersion: wrapped,
 		clparams.FuluVersion:    wrapped,
 		clparams.GloasVersion:   plain,
 		clparams.HezeVersion:    plain,
 	} {
-		for _, body := range bodies {
-			t.Run(version.String()+"/"+body, func(t *testing.T) {
+		for _, input := range inputs {
+			t.Run(version.String()+"/"+input, func(t *testing.T) {
+				body := strings.Replace(input, `{}`, string(phase0Body), 1)
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader(body))
 				req.Header.Set("Content-Type", "application/json")
 				req.Header.Set("Eth-Consensus-Version", version.String())
@@ -4181,6 +4196,64 @@ func TestPublishBlocksRejectsObjectAfterNull(t *testing.T) {
 				require.Equal(t, http.StatusBadRequest, endpointErr.Code)
 			})
 		}
+	}
+}
+
+func TestPublishRejectsMissingFields(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	builderClient := builder_mock.NewMockBuilderClient(gomock.NewController(t))
+	builderClient.EXPECT().SubmitBlindedBlocks(gomock.Any(), gomock.Any()).Return(nil, nil, nil, errors.New("block sent to the relay")).AnyTimes()
+	h := &ApiHandler{beaconChainCfg: cfg, ethClock: eth_clock.NewEthereumClock(0, common.Hash{}, cfg), builderClient: builderClient}
+	publishEnvelope := func(r *http.Request, _ int) (*beaconhttp.BeaconResponse, error) {
+		recorder := httptest.NewRecorder()
+		h.PostEthV1BeaconExecutionPayloadEnvelope(recorder, r)
+		return nil, beaconhttp.NewEndpointError(recorder.Code, errors.New(recorder.Body.String()))
+	}
+	envelope := func(version clparams.StateVersion) any {
+		return &cltypes.SignedExecutionPayloadEnvelope{Message: cltypes.NewExecutionPayloadEnvelopeWithVersion(cfg, version)}
+	}
+	for _, tc := range []struct {
+		version clparams.StateVersion
+		request any
+		publish func(*http.Request, int) (*beaconhttp.BeaconResponse, error)
+		field   string
+		wantErr string
+	}{
+		{clparams.FuluVersion, cltypes.NewDenebSignedBeaconBlock(cfg, clparams.FuluVersion), h.postBeaconBlocks, "signed_block.message.body.execution_payload", "fulu beacon body is missing execution_payload"},
+		{clparams.FuluVersion, cltypes.NewDenebSignedBeaconBlock(cfg, clparams.FuluVersion), h.postBeaconBlocks, "signed_block.message.body.execution_requests.deposits", "fulu execution requests: deposits is missing"},
+		{clparams.GloasVersion, cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion), h.postBeaconBlocks, "message.body.payload_attestations", "gloas beacon body is missing payload_attestations"},
+		{clparams.HezeVersion, cltypes.NewSignedBeaconBlock(cfg, clparams.HezeVersion), h.postBeaconBlocks, "message.body.parent_execution_requests.builder_pq_registrations", "heze execution requests: builder_pq_registrations is missing"},
+		{clparams.FuluVersion, cltypes.NewSignedBlindedBeaconBlock(cfg, clparams.FuluVersion), h.publishBlindedBlocks, "message.body.attestations", "fulu blinded beacon body is missing attestations"},
+		{clparams.GloasVersion, envelope(clparams.GloasVersion), publishEnvelope, "message.execution_requests.builder_exits", "gloas execution requests: builder_exits is missing"},
+		{clparams.GloasVersion, map[string]any{"signed_execution_payload_envelope": envelope(clparams.GloasVersion), "kzg_proofs": []any{}, "blobs": []any{}}, publishEnvelope, "signed_execution_payload_envelope.message.execution_requests.builder_deposits", "gloas execution requests: builder_deposits is missing"},
+		{clparams.HezeVersion, envelope(clparams.HezeVersion), publishEnvelope, "message.execution_requests.validator_pq_registrations", "heze execution requests: validator_pq_registrations is missing"},
+	} {
+		t.Run(tc.wantErr, func(t *testing.T) {
+			encoded, err := json.Marshal(tc.request)
+			require.NoError(t, err)
+			var request map[string]any
+			require.NoError(t, json.Unmarshal(encoded, &request))
+			parents := strings.Split(tc.field, ".")
+			field := parents[len(parents)-1]
+			object := request
+			for _, name := range parents[:len(parents)-1] {
+				object = object[name].(map[string]any)
+			}
+			require.Contains(t, object, field)
+			delete(object, field)
+			body, err := json.Marshal(request)
+			require.NoError(t, err)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Eth-Consensus-Version", tc.version.String())
+			req.Header.Set("Eth-Blob-Data-Included", strconv.FormatBool(request["blobs"] != nil))
+
+			_, err = tc.publish(req, 2)
+			require.ErrorContains(t, err, tc.wantErr)
+			var endpointErr *beaconhttp.EndpointError
+			require.ErrorAs(t, err, &endpointErr)
+			require.Equal(t, http.StatusBadRequest, endpointErr.Code)
+		})
 	}
 }
 
@@ -7870,6 +7943,54 @@ func TestGetEthV1ValidatorAttestationDataPinsOnlyFromElectra(t *testing.T) {
 				fmt.Sprintf("/eth/v1/validator/attestation_data?slot=%d&committee_index=3", attestationSlot), http.NoBody))
 
 			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+		})
+	}
+}
+
+// Attestation data for an optimistic block is a 503 at every fork, and is not pinned for aggregation.
+func TestGetEthV1ValidatorAttestationDataRefusesOptimisticBlock(t *testing.T) {
+	const attestationSlot = uint64(10)
+	optimisticRoot, validRoot := common.Hash{1}, common.Hash{2}
+	for _, tc := range []struct {
+		name  string
+		gloas bool
+		root  common.Hash
+		code  int
+	}{
+		{name: "optimistic", root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic", root: validRoot, code: http.StatusOK},
+		{name: "optimistic at a Gloas slot", gloas: true, root: optimisticRoot, code: http.StatusServiceUnavailable},
+		{name: "not optimistic at a Gloas slot", gloas: true, root: validRoot, code: http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+			cfg := handler.beaconChainCfg
+			cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
+			cfg.FuluForkEpoch, cfg.GloasForkEpoch = cfg.FarFutureEpoch, cfg.FarFutureEpoch
+			if tc.gloas {
+				cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
+			}
+			cfg.InitializeForkSchedule()
+			clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
+			clock.EXPECT().GetCurrentSlot().Return(attestationSlot).AnyTimes()
+			handler.ethClock = clock
+			data := solid.AttestationData{Slot: attestationSlot, BeaconBlockRoot: tc.root}
+			handler.attestationProducer = cachedAttestationDataProducer{data: data, cached: true}
+			aggregatePool := aggregation_mock.NewMockAggregationPool(gomock.NewController(t))
+			if tc.code == http.StatusOK {
+				aggregatePool.EXPECT().PinAttestationData(&data).Return(nil).Times(1)
+			}
+			handler.aggregatePool = aggregatePool
+			fcu.IsRootOptimisticFn = func(root common.Hash) bool { return root == optimisticRoot }
+
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+				fmt.Sprintf("/eth/v1/validator/attestation_data?slot=%d", attestationSlot), http.NoBody))
+
+			require.Equal(t, tc.code, recorder.Code, recorder.Body.String())
+			if tc.code != http.StatusOK {
+				require.Contains(t, recorder.Body.String(), "optimistic")
+			}
 		})
 	}
 }
