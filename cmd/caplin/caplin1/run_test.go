@@ -133,6 +133,75 @@ func TestCaplinRetention(t *testing.T) {
 	}
 }
 
+func TestCaplinRetentionResetAdvice(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	data, err := json.Marshal(clparams.CaplinRetention{Blocks: true})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+
+	for _, standalone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("standalone=%t", standalone), func(t *testing.T) {
+			var cfg clparams.CaplinConfig
+			if !standalone {
+				cfg.PruneFlagsSet = true
+				cfg.Retention = clparams.CaplinRetention{Blocks: true, States: true}
+			}
+			_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, &clparams.MainnetBeaconConfig, standalone, log.New())
+			assert.ErrorContains(t, err, "--caplin-blobs --dry-run")
+			assert.ErrorContains(t, err, "verify that --chain matches the datadir")
+			assert.ErrorContains(t, err, "chaindata, blob sidecars and data columns")
+			assert.ErrorContains(t, err, "By default it also removes local snapshot files outside the published list")
+		})
+	}
+}
+
+func TestCaplinRetentionWarnings(t *testing.T) {
+	archive := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 200_000}}
+	window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
+	minimal := clparams.CaplinRetention{}
+	for _, tc := range []struct {
+		name             string
+		previous, next   clparams.CaplinRetention
+		reduced, columns bool
+	}{
+		{"archive to distance", archive, distance, true, true},
+		{"archive to window", archive, window, true, false},
+		{"window to minimal", window, minimal, true, false},
+		{"minimal to window", minimal, window, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			defer index.Close()
+			beacon := &clparams.MainnetBeaconConfig
+			cfg := clparams.CaplinConfig{PruneFlagsSet: true, Retention: tc.previous}
+			require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
+
+			var logs bytes.Buffer
+			logger := log.New()
+			logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+			cfg.Retention = tc.next
+			_, err = ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, logger)
+			require.NoError(t, err)
+			require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, logger))
+			if tc.reduced {
+				require.Contains(t, logs.String(), `lvl=warn msg="Reduced Caplin retention"`)
+				require.Contains(t, logs.String(), tc.previous.Flags())
+				require.Contains(t, logs.String(), tc.next.Flags())
+			} else {
+				require.NotContains(t, logs.String(), "Reduced Caplin retention")
+			}
+			if tc.columns {
+				require.Contains(t, logs.String(), `columns="data columns older than the 131072-slot serving window are not on disk, and this range fills as the head advances"`)
+			} else {
+				require.NotContains(t, logs.String(), "columns=")
+			}
+		})
+	}
+}
+
 func TestCaplinRetentionChangedDuringCheckpoint(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	var standalone clparams.CaplinConfig
@@ -267,10 +336,28 @@ func TestCaplinRetentionStaleTempFile(t *testing.T) {
 
 func TestCaplinRetentionRejectsInvalidFile(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
-	for _, invalid := range []string{`{"Future":true}`, `{"Sidecars":{"Future":true}}`, `null`, `{}{}`, ""} {
-		require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte(invalid), 0o600))
-		_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &clparams.CaplinConfig{}, &clparams.MainnetBeaconConfig, false, log.New())
-		require.ErrorContains(t, err, dirs.CaplinRetentionPath())
+	for _, invalid := range []string{
+		`null`, `{}{}`, "", `{}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":0},"Future":true}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":0,"Future":true}}`,
+		`{"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"States":false}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Distance":0}}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0}}`,
+		`{"Blocks":null,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"States":null,"Sidecars":{"Archive":false,"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"States":false,"Sidecars":null}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":null,"Slot":0,"Distance":0}}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":null,"Distance":0}}`,
+		`{"Blocks":false,"States":false,"Sidecars":{"Archive":false,"Slot":0,"Distance":null}}`,
+	} {
+		t.Run(invalid, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte(invalid), 0o600))
+			_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &clparams.CaplinConfig{}, &clparams.MainnetBeaconConfig, false, log.New())
+			require.ErrorContains(t, err, dirs.CaplinRetentionPath())
+		})
 	}
 }
 

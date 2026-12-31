@@ -1728,7 +1728,15 @@ func doIntegrity(ctx context.Context, cliCtx *cli.Command) (retErr error) {
 		case integrity.CaplinStateRoots:
 			return integrity.CheckCaplinStateRoots(ctx, dirs, failFast, logger)
 		case integrity.CaplinBlobSidecars:
-			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, blobsFromSlot, failFast, cache, logger)
+			stored, err := caplin1.ReadCaplinRetention(dirs)
+			if err != nil {
+				return err
+			}
+			from := blobsFromSlot
+			if stored != nil {
+				from = max(from, stored.Sidecars.Slot)
+			}
+			return integrity.CheckCaplinBlobSidecars(ctx, res.CaplinIndexDB, res.CaplinSnaps, res.BeaconConfig, from, failFast, cache, logger)
 		case integrity.CaplinBlocks:
 			roots, err := loadGenesisRoots()
 			if err != nil {

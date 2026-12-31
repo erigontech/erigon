@@ -2200,6 +2200,55 @@ func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T
 	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
 }
 
+func TestIntegrityCaplinBlobRetention(t *testing.T) {
+	const from = 9_000_000
+	for _, tc := range []struct {
+		name                string
+		chainSlot, fileSlot uint64
+	}{
+		{"first start", 0, from},
+		{"raised slot", from - snaptype.CaplinMergeLimit, from},
+		{"higher chaindata slot", from, from - snaptype.CaplinMergeLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, db, closeDB := openRetireDatadir(t, networkname.Mainnet)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, tc.chainSlot)
+			}))
+			closeDB()
+
+			for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+				info := typ.FileInfo(dirs.Snap, from, from+snaptype.CaplinMergeLimit)
+				c, err := seg.NewCompressor(t.Context(), t.Name(), info.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+				require.NoError(t, err)
+				t.Cleanup(c.Close)
+				for range snaptype.CaplinMergeLimit {
+					require.NoError(t, c.AddWord(nil))
+				}
+				require.NoError(t, c.Compress())
+				require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+			}
+
+			check := func(name string) error {
+				command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+				return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", name})
+			}
+			if tc.chainSlot == 0 {
+				require.ErrorContains(t, check("CaplinBlobSidecars"), "missing blob snapshot coverage 8620000-9000000")
+			}
+			data, err := json.Marshal(clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: tc.fileSlot}})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+			require.NoError(t, check("CaplinBlobSidecars"))
+			if tc.chainSlot == from {
+				require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte("{"), 0o600))
+				require.NoError(t, check("AccessorSalt"))
+				require.ErrorContains(t, check("CaplinBlobSidecars"), "retention.json")
+			}
+		})
+	}
+}
+
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())

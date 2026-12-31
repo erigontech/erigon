@@ -166,14 +166,28 @@ func ReadCaplinRetention(dirs datadir.Dirs) (*clparams.CaplinRetention, error) {
 	if err != nil {
 		return nil, err
 	}
-	var stored *clparams.CaplinRetention
+	var stored *struct {
+		Blocks, States *bool
+		Sidecars       struct {
+			Archive        *bool
+			Slot, Distance *uint64
+		}
+	}
 	if err := json.Unmarshal(data, &stored, json.RejectUnknownMembers(true)); err != nil {
 		return nil, fmt.Errorf("read %s: %w", file, err)
 	}
 	if stored == nil {
 		return nil, fmt.Errorf("stored Caplin retention in %s is null", file)
 	}
-	return stored, nil
+	sidecars := stored.Sidecars
+	if stored.Blocks == nil || stored.States == nil || sidecars.Archive == nil || sidecars.Slot == nil || sidecars.Distance == nil {
+		return nil, fmt.Errorf("stored Caplin retention in %s has a missing or null field", file)
+	}
+	return &clparams.CaplinRetention{
+		Blocks:   *stored.Blocks,
+		States:   *stored.States,
+		Sidecars: clparams.CaplinFloor{Archive: *sidecars.Archive, Slot: *sidecars.Slot, Distance: *sidecars.Distance},
+	}, nil
 }
 
 func caplinHasRun(ctx context.Context, index kv.RoDB) (bool, error) {
@@ -206,21 +220,25 @@ func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string
 		}
 		return config.Retention.Sidecars.Slot, nil
 	}
+	const resetWarning = "Before running without --dry-run, verify that --chain matches the datadir and check the file list. " +
+		"The reset clears Caplin retention and removes chaindata, blob sidecars and data columns. " +
+		"By default it also removes local snapshot files outside the published list"
 	if !stored.MayChangeTo(config.Retention, beaconCfg.DefaultSidecarWindowSlots()) {
 		refusal := fmt.Sprintf("cannot change Caplin retention (stored %s, requested %s)", stored.Flags(), config.Retention.Flags())
 		if _, known := snapcfg.KnownCfg(chain); chain == "" || !known {
 			return 0, fmt.Errorf("%s. Start with a new datadir", refusal)
 		}
 		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain
-		return 0, fmt.Errorf("%s. To reset, stop the node, run %s --caplin-blobs (this removes chaindata, blob sidecars and data columns), then start with the new flags",
-			refusal, reset)
+		return 0, fmt.Errorf("%s. To reset, stop the node and first run %s --caplin-blobs --dry-run. %s. After the reset, start with the new flags",
+			refusal, reset, resetWarning)
 	}
 	if !config.PruneFlagsSet {
 		config.Retention = stored.WithDeprecatedFlags(config.Retention)
 		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
 	}
 	if standalone && config.Retention != (clparams.CaplinRetention{}) {
-		return 0, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Run Caplin inside erigon or use a new datadir. On chains with published snapshots, resetting with --caplin-blobs clears the setting and removes chaindata, blob sidecars and data columns", config.Retention.Flags())
+		return 0, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Run Caplin inside erigon or use a new datadir. To reset on a chain with published snapshots, stop the node and first run erigon seg reset with --datadir, --chain and --caplin-blobs --dry-run. %s",
+			config.Retention.Flags(), resetWarning)
 	}
 	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
 		return 0, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
@@ -284,7 +302,8 @@ func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RwDB,
 		return err
 	}
 	config.StoredRetention = new(config.Retention)
-	if previous != nil && !config.Retention.MayChangeTo(*previous, beaconCfg.DefaultSidecarWindowSlots()) {
+	if previous != nil && (!config.Retention.MayChangeTo(*previous, beaconCfg.DefaultSidecarWindowSlots()) ||
+		previous.Sidecars.Distance > 0 && config.Retention.Sidecars.Distance == 0) {
 		warnCaplinReduction(logger, *previous, config.Retention, beaconCfg)
 	}
 	return nil
@@ -496,15 +515,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	// Join maintenance before closing the databases it uses.
 	defer closeDBs()
-	if err := storeCaplinRetention(ctx, dirs, indexDB, &config, beaconConfig, log.Root()); err != nil {
-		return fmt.Errorf("store Caplin retention: %w", err)
-	}
-	if config.DeprecatedFlags != "" {
-		log.Warn(config.CaplinRetentionWarning(beaconConfig))
-	}
-	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
-		return fmt.Errorf("forget blob history: %w", err)
-	}
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
@@ -544,9 +554,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 
 	logger := log.New("app", "caplin")
-
-	csn := openCaplinSnapshots(beaconConfig, snapshotNetwork, dirs, snDownloader != nil, logger)
-	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
 	pool := pool.NewOperationsPool(beaconConfig)
@@ -632,6 +639,28 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
+	closeP2P := func() {
+		cn()
+		listener := p2p.UDPv5Listener()
+		listener.Close()
+		listener.LocalNode().Database().Close()
+		p2p.Host().Close()
+	}
+	if err := storeCaplinRetention(ctx, dirs, indexDB, &config, beaconConfig, log.Root()); err != nil {
+		closeP2P()
+		return fmt.Errorf("store Caplin retention: %w", err)
+	}
+	if config.DeprecatedFlags != "" {
+		log.Warn(config.CaplinRetentionWarning(beaconConfig))
+	}
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		closeP2P()
+		return fmt.Errorf("forget blob history: %w", err)
+	}
+
+	csn := openCaplinSnapshots(beaconConfig, snapshotNetwork, dirs, snDownloader != nil, logger)
+	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
+
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
 	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
