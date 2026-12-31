@@ -17,15 +17,14 @@
 package app
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snaptype"
 )
 
@@ -50,19 +49,10 @@ func caplinFloorsAt(retention clparams.CaplinRetention, beaconCfg *clparams.Beac
 	}
 }
 
-func readCaplinIntegrityFloors(ctx context.Context, indexDB kv.RoDB, beaconCfg *clparams.BeaconChainConfig, loadGenesisTime func() (*uint64, error), blobsFromSlot uint64, logger log.Logger) (caplinIntegrityFloors, error) {
-	var retention *clparams.CaplinRetention
-	if indexDB != nil {
-		if err := indexDB.View(ctx, func(tx kv.Tx) error {
-			var err error
-			retention, err = beacon_indicies.ReadCaplinRetention(tx)
-			if err == nil && retention == nil {
-				retention, err = beacon_indicies.ReadCaplinRetentionPending(tx)
-			}
-			return err
-		}); err != nil {
-			return caplinIntegrityFloors{}, fmt.Errorf("read Caplin retention: %w", err)
-		}
+func readCaplinIntegrityFloors(dirs datadir.Dirs, beaconCfg *clparams.BeaconChainConfig, loadGenesisTime func() (*uint64, error), blobsFromSlot uint64, logger log.Logger) (caplinIntegrityFloors, error) {
+	retention, err := caplin1.ReadCaplinRetention(dirs)
+	if err != nil {
+		return caplinIntegrityFloors{}, fmt.Errorf("read Caplin retention: %w", err)
 	}
 	if retention == nil {
 		keepAll := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}

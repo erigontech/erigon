@@ -236,6 +236,7 @@ func (s *dataColumnStorageImpl) compactColumns(ctx context.Context, slot uint64,
 		s.removeTemp(tmp)
 		return err
 	}
+	s.packRevision.Add(1)
 	// The packs directory may itself have just been created.
 	for _, name := range []string{dir, path.Dir(dir)} {
 		d, err := s.fs.Open(name)

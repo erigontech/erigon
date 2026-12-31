@@ -518,7 +518,11 @@ func TestSetEthConfigUsesTheChainSidecarWindow(t *testing.T) {
 				node := nodecfg.Config{Dirs: datadir.New(cmd.String(DataDirFlag.Name))}
 				SetEthConfig(ctx, cmd, &node, &cfg, log.Root())
 				fmt.Println("distance", cfg.CaplinConfig.Retention.Sidecars.Distance)
-				fmt.Println(cfg.CaplinConfig.RetentionAdvice)
+				if cfg.CaplinConfig.DeprecatedFlags != "" {
+					beacon, err := caplinRetentionBeaconConfig(&cfg)
+					require.NoError(t, err)
+					fmt.Println(cfg.CaplinConfig.CaplinRetentionWarning(beacon))
+				}
 				return nil
 			},
 		}

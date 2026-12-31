@@ -51,11 +51,195 @@ import (
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/p2p/enode"
 )
+
+func TestCaplinRetention(t *testing.T) {
+	minimal := clparams.CaplinRetention{}
+	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	bounded := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 50}}
+	blocks := clparams.CaplinRetention{Blocks: true}
+	distance := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 300_000}}
+	window := clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: 131_072}}
+	prune := func(r clparams.CaplinRetention) clparams.CaplinConfig {
+		return clparams.CaplinConfig{PruneFlagsSet: true, Retention: r}
+	}
+	override := clparams.CaplinConfig{ImmediateBlobsBackfilling: true, AdvisedRetention: window}
+	engine := clparams.CaplinConfig{EnableEngineAPI: true}
+	columns := clparams.CaplinConfig{ColumnKeepSlots: 1}
+	const increase = "cannot change Caplin retention"
+	for _, tc := range []struct {
+		name    string
+		starts  []clparams.CaplinConfig
+		want    *clparams.CaplinRetention
+		refusal string
+	}{
+		{"first start", []clparams.CaplinConfig{{}}, &minimal, ""},
+		{"plain restart", []clparams.CaplinConfig{prune(archive), {}}, &archive, ""},
+		{"refuse increase", []clparams.CaplinConfig{{}, prune(archive)}, &minimal, increase},
+		{"override first", []clparams.CaplinConfig{override, prune(distance)}, &minimal, increase},
+		{"override then plain", []clparams.CaplinConfig{override, {}, prune(window)}, &window, ""},
+		{"override cannot add archive", []clparams.CaplinConfig{override, {Retention: archive}}, &minimal, increase},
+		{"override keeps archive", []clparams.CaplinConfig{{Retention: archive, ImmediateBlobsBackfilling: true}, {}, override}, &archive, ""},
+		{"legacy flags keep states", []clparams.CaplinConfig{prune(archive), {Retention: blocks}}, &archive, ""},
+		{"reduce", []clparams.CaplinConfig{prune(archive), prune(minimal), {}}, &minimal, ""},
+		{"raise slot", []clparams.CaplinConfig{prune(archive), prune(bounded), {}}, &bounded, ""},
+		{"refuse lower slot", []clparams.CaplinConfig{prune(bounded), prune(archive)}, &bounded, increase},
+		{"preserve slot", []clparams.CaplinConfig{prune(bounded), override}, &bounded, ""},
+		{"legacy columns", []clparams.CaplinConfig{{}, columns}, &minimal, ""},
+		{"repeat columns", []clparams.CaplinConfig{columns, columns}, &minimal, ""},
+		{"columns at distance", []clparams.CaplinConfig{prune(distance), {ColumnKeepSlots: 300_000}}, &distance, ""},
+		{"columns below distance", []clparams.CaplinConfig{prune(distance), columns}, &distance, "keeps fewer data columns"},
+		{"engine", []clparams.CaplinConfig{engine, columns}, &minimal, ""},
+		{"engine refuses archive", []clparams.CaplinConfig{prune(archive), engine}, &archive, "--caplin.use-engine-api"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+			require.NoError(t, err)
+			defer index.Close()
+			beacon := &clparams.MainnetBeaconConfig
+			for i, cfg := range tc.starts {
+				previous, err := ReadCaplinRetention(dirs)
+				require.NoError(t, err)
+				slot, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+				if tc.refusal != "" && i == len(tc.starts)-1 {
+					require.ErrorContains(t, err, tc.refusal)
+					break
+				}
+				require.NoError(t, err)
+				if previous != nil {
+					require.Equal(t, previous.Sidecars.Slot, slot)
+				}
+				before, err := ReadCaplinRetention(dirs)
+				require.NoError(t, err)
+				require.Equal(t, previous, before)
+				require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
+				require.True(t, cfg.RetentionStored)
+				require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.WriteHighestFinalized(tx, 0)
+				}))
+			}
+			stored, err := ReadCaplinRetention(dirs)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, stored)
+		})
+	}
+}
+
+func TestCaplinRetentionChangedDuringCheckpoint(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	var standalone clparams.CaplinConfig
+	_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &standalone, nil, true, log.New())
+	require.NoError(t, err)
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer index.Close()
+	beacon := &clparams.MainnetBeaconConfig
+	other := clparams.CaplinConfig{PruneFlagsSet: true, Retention: clparams.CaplinRetention{Blocks: true}}
+	require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &other, beacon, log.New()))
+	err = storeCaplinRetention(t.Context(), dirs, index, &standalone, beacon, log.New())
+	require.ErrorContains(t, err, "changed during startup")
+	stored, err := ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &other.Retention, stored)
+}
+
+func TestCaplinLegacyArchiveSlot(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	beacon := &clparams.MainnetBeaconConfig
+	bounded := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}}
+	cfg := clparams.CaplinConfig{Retention: bounded}
+	slot, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+	require.NoError(t, err)
+	require.Zero(t, slot)
+
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	err = index.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	})
+	index.Close()
+	require.NoError(t, err)
+
+	slot, err = ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+	require.NoError(t, err)
+	require.Equal(t, bounded.Sidecars.Slot, slot)
+	cfg.PruneFlagsSet = true
+	slot, err = ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+	require.NoError(t, err)
+	require.Zero(t, slot)
+	require.NoFileExists(t, dirs.CaplinRetentionPath())
+}
+
+func TestCaplinRetentionUpgrade(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer index.Close()
+	require.NoError(t, index.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteHighestFinalized(tx, 0)
+	}))
+	beacon := &clparams.MainnetBeaconConfig
+	for _, cfg := range []clparams.CaplinConfig{{}, {ImmediateBlobsBackfilling: true}, {Retention: clparams.CaplinRetention{Blocks: true}}} {
+		_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+		require.NoError(t, err)
+		require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
+		require.False(t, cfg.RetentionStored)
+		require.NoFileExists(t, dirs.CaplinRetentionPath())
+	}
+	cfg := clparams.CaplinConfig{PruneFlagsSet: true, Retention: clparams.CaplinRetention{Blocks: true}}
+	require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
+	got, err := ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &cfg.Retention, got)
+}
+
+func TestCaplinRetentionWithoutChainWriter(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	beacon := &clparams.MainnetBeaconConfig
+	chain := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	defer chain.Close()
+	index, err := OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	require.NoError(t, err)
+	defer index.Close()
+	cfg := clparams.CaplinConfig{PruneFlagsSet: true, Retention: clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}}
+	require.NoError(t, storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()))
+	cfg.Retention.Sidecars.Slot = 50
+	_, err = ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, beacon, false, log.New())
+	require.NoError(t, err)
+	writer, err := chain.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer writer.Rollback()
+	done := make(chan error, 1)
+	go func() { done <- storeCaplinRetention(t.Context(), dirs, index, &cfg, beacon, log.New()) }()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		writer.Rollback()
+		require.NoError(t, <-done)
+		t.Fatal("retention store waited 5 seconds for the chaindata writer")
+	}
+	stored, err := ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &cfg.Retention, stored)
+}
+
+func TestCaplinRetentionRejectsInvalidFile(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	for _, invalid := range []string{`{"Future":true}`, `{"Sidecars":{"Future":true}}`, `null`, `{}{}`, ""} {
+		require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte(invalid), 0o600))
+		_, err := ResolveCaplinRetention(t.Context(), dirs, "mainnet", &clparams.CaplinConfig{}, &clparams.MainnetBeaconConfig, false, log.New())
+		require.ErrorContains(t, err, dirs.CaplinRetentionPath())
+	}
+}
 
 const caplinCaseDirKey = "ERIGON_TEST_CAPLIN_CASE_DIR"
 

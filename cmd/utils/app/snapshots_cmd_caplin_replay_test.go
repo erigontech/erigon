@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
@@ -112,13 +111,7 @@ func TestCaplinStateRequiresSlotZeroWithOrWithoutStateArchive(t *testing.T) {
 	const firstSlot = snaptype.CaplinMergeLimit / 2
 	dirs := caplinStateDatadir(t, firstSlot, false)
 	check := func(states bool) error {
-		db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-		require.NoError(t, err)
-		err = db.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Blocks: true, States: states})
-		})
-		db.Close()
-		require.NoError(t, err)
+		writeIntegrityRetention(t, dirs, clparams.CaplinRetention{Blocks: true, States: states})
 		command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
 		return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", "CaplinState"})
 	}

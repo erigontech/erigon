@@ -45,6 +45,50 @@ func (r CaplinRetention) WithDeprecatedFlags(next CaplinRetention) CaplinRetenti
 	return r
 }
 
+func (c *CaplinConfig) CaplinRetentionWarning(beaconCfg *BeaconChainConfig) string {
+	advised := c.Retention.WithDeprecatedFlags(c.AdvisedRetention)
+	message := c.DeprecatedFlags
+	switch {
+	case advised == (CaplinRetention{}):
+		message += "; use no new flag"
+	case c.RetentionStored && !c.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
+		message += "; the replacement flags " + advised.Flags() + " need a new Caplin database"
+	default:
+		message += "; use " + advised.Flags()
+	}
+
+	columns, window := c.ColumnKeepSlots, beaconCfg.MinSlotsForDataColumnSidecarsRequests()
+	slots := advised.Sidecars.Distance
+	switch {
+	case advised.Sidecars.Archive && columns > window:
+		message += fmt.Sprintf("; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window of %d slots, older columns can be pruned", window)
+	case advised.Sidecars == (CaplinFloor{}) && columns > 0:
+		message += "; the default column window can turn lazy blob storage back on for supernodes"
+	case slots > 0 && !c.IsArchivedMode():
+		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; it backfills one blob serving window"
+	}
+	if columns > 0 && columns < window {
+		message += fmt.Sprintf("; this keeps data columns for %d slots instead of %d", max(window, slots), columns)
+	}
+	if slots > 0 && !c.Retention.Blocks && c.Retention.Sidecars.Distance == 0 {
+		if advised.Blocks && SupportBackfilling(beaconCfg.DepositNetworkID) {
+			message += "; this also downloads and keeps all beacon blocks; forward sync waits for missing beacon blocks back to Bellatrix or existing snapshots"
+		} else {
+			if advised.Blocks {
+				message += "; this network does not backfill all beacon blocks"
+			}
+			message += "; forward sync waits for missing beacon blocks back to the start of the blob serving window"
+		}
+	}
+	if slots > beaconCfg.MinSlotsForBlobsSidecarsRequest() && c.Retention.Sidecars.Distance == 0 && !c.BlobPruningDisabled {
+		message += fmt.Sprintf("; this keeps blobs for %d slots instead of one serving window", slots)
+	}
+	if c.ImmediateBlobsBackfilling && slots > 0 && c.Retention.Blocks && c.SnapshotGenerationEnabled {
+		message += "; a slot count builds no new blob snapshots"
+	}
+	return c.WithBlobPruningWarning(message)
+}
+
 func (c *CaplinConfig) WithBlobPruningWarning(advice string) string {
 	if !c.BlobPruningDisabled || c.Retention.Sidecars == (CaplinFloor{Archive: true}) {
 		return advice
@@ -64,7 +108,7 @@ func (r CaplinRetention) MayChangeTo(next CaplinRetention, sidecarWindow uint64)
 	}
 	old, asked := r.Sidecars, next.Sidecars
 	switch {
-	case asked == (CaplinFloor{}), old == (CaplinFloor{Archive: true}):
+	case !asked.Archive && asked.Distance <= sidecarWindow, old == (CaplinFloor{Archive: true}):
 		return true
 	case old.Archive != asked.Archive:
 		return false

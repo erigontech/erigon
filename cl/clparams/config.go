@@ -51,8 +51,8 @@ type CaplinConfig struct {
 	Retention                 CaplinRetention
 	PruneFlagsSet             bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
-	RetentionPending          bool            `json:"-" toml:"-" yaml:"-"`
-	RetentionAdvice           string          `json:"-" toml:"-" yaml:"-"`
+	PreviousRetention         CaplinRetention `json:"-" toml:"-" yaml:"-"`
+	DeprecatedFlags           string          `json:"-" toml:"-" yaml:"-"`
 	AdvisedRetention          CaplinRetention `json:"-" toml:"-" yaml:"-"`
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
@@ -213,6 +213,9 @@ func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, current
 	}
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0
+	}
+	if c.ColumnKeepSlots >= beaconCfg.MinSlotsForDataColumnSidecarsRequests() {
+		return min(currentSlot-c.ColumnKeepSlots, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	return currentSlot - c.ColumnKeepSlots
 }
@@ -497,7 +500,7 @@ var CheckpointSyncEndpoints = map[NetworkType][]string{
 	},
 	chainspec.HoodiChainID: {
 		"https://checkpoint-sync.hoodi.ethpandaops.io/eth/v2/debug/beacon/states/finalized",
-		"https://hoodi-checkpoint-sync.attestant.io/eth/v2/debug/beacon/states/finalized",
+		"https://beaconstate-hoodi.chainsafe.io/eth/v2/debug/beacon/states/finalized",
 	},
 	chainspec.BloatnetNetworkID: {
 		"https://checkpoint-sync.perf-devnet-3.ethpandaops.io/eth/v2/debug/beacon/states/finalized",

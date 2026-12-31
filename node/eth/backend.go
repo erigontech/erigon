@@ -29,7 +29,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -74,6 +73,7 @@ import (
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/diagnostics/mem"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
@@ -291,38 +291,23 @@ func New(
 		}
 	}
 
-	dirs := stack.Config().Dirs
-	var storeCaplinReduction func() error
+	blobsFromSlot := caplinConfig.Retention.Sidecars.Slot
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin {
 		beaconCfg := devnetBeacon
 		if beaconCfg == nil {
 			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
 		}
+		chain := config.Snapshot.ChainName
+		if config.GenesisFromFile {
+			chain = ""
+		}
 		var err error
-		storeCaplinReduction, err = caplin1.ResolveCaplinRetention(ctx, dirs, config.Snapshot.ChainName, &caplinConfig, beaconCfg, false, logger)
+		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, stack.Config().Dirs, chain, &caplinConfig, beaconCfg, false, logger)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
 		config.CaplinConfig.Retention = caplinConfig.Retention
-		if caplinConfig.RetentionAdvice != "" || caplinConfig.AdvisedRetention != (clparams.CaplinRetention{}) {
-			advised := caplinConfig.Retention.WithDeprecatedFlags(caplinConfig.AdvisedRetention)
-			engineOverride := caplinConfig.EnableEngineAPI && (caplinConfig.ColumnKeepSlots > 0 || caplinConfig.ImmediateBlobsBackfilling)
-			switch {
-			case (caplinConfig.RetentionStored || caplinConfig.RetentionPending) &&
-				!caplinConfig.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
-				logger.Warn("Deprecated Caplin flags: the replacement flags " + advised.Flags() + " need a new Caplin database")
-			case caplinConfig.RetentionStored && caplinConfig.RetentionAdvice != "" && advised == caplinConfig.Retention && !engineOverride:
-				advice := "Remove the deprecated Caplin flags. Without them, Caplin keeps what the stored retention keeps. To keep more, follow the reset steps in the Caplin docs"
-				logger.Warn(caplinConfig.WithBlobPruningWarning(advice), "stored", caplinConfig.Retention.Flags())
-			case !caplinConfig.EnableEngineAPI:
-				advice := caplinConfig.RetentionAdvice
-				if advice == "" || advised != caplinConfig.AdvisedRetention {
-					advice = caplinConfig.WithBlobPruningWarning("use " + advised.Flags())
-				}
-				logger.Warn("Deprecated Caplin flags: " + advice)
-			}
-		}
 	}
 
 	options := newOptions{}
@@ -340,6 +325,8 @@ func New(
 			logger.Info("KZG crypto context ready", "took", time.Since(t))
 		}()
 	}
+
+	dirs := stack.Config().Dirs
 
 	tmpdir := dirs.Tmp
 	if err := RemoveContents(tmpdir); err != nil { // clean it on startup
@@ -373,7 +360,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, blobsFromSlot); err != nil {
 			return err
 		}
 
@@ -447,6 +434,7 @@ func New(
 	// that if so. Otherwise we need to generate a new genesis spec.
 	blockReader, blockWriter, allSnapshots, temporalDb, err := SetUpBlockReader(ctx, rawChainDB, config.Dirs, config, chainConfig, logger, segmentsBuildLimiter)
 	if err != nil {
+		rawChainDB.Close()
 		return nil, err
 	}
 	backend.blockSnapshots, backend.blockReader, backend.blockWriter = allSnapshots, blockReader, blockWriter
@@ -895,7 +883,7 @@ func New(
 	}
 
 	// One worker set for every config that runs ExecV3 over chainDB, blockReader and engine.
-	execWorkers := new(atomic.Pointer[[]*exec.WorkerContext])
+	execWorkers := stagedsync.NewExecWorkerCache()
 	backend.syncStages = stageloop.NewDefaultStages(backend.sentryCtx, backend.chainDB, config, backend.sentryProvider.Client, backend.notifications, backend.downloaderClient,
 		blockReader, blockRetire, tracer, afterSnapshotDownload, backend.readAheader, execWorkers)
 	backend.syncUnwindOrder = stagedsync.DefaultUnwindOrder
@@ -990,11 +978,6 @@ func New(
 			if err != nil {
 				logger.Error("failed to create execution client", "err", err)
 				return nil, err
-			}
-		}
-		if storeCaplinReduction != nil {
-			if err := storeCaplinReduction(); err != nil {
-				return nil, fmt.Errorf("store Caplin retention: %w", err)
 			}
 		}
 		go func() {
@@ -1390,7 +1373,11 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 			return nil, nil, nil, nil, err
 		}
 		if allSegmentsDownloadComplete {
-			_ = temporalDb.OpenStateSnapshots(ctx)
+			if err := temporalDb.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
+				agg.Close()
+				allSnapshots.Close()
+				return nil, nil, nil, nil, err
+			}
 			if err := temporalDb.BuildMissedAccessors(ctx, estimate.IndexSnapshot.Workers(), kv.SkipCoveredAccessors); err != nil { // before RPC serves state
 				return nil, nil, nil, nil, err
 			}

@@ -1,14 +1,15 @@
 package app
 
 import (
+	"encoding/json/v2"
 	"errors"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/common"
@@ -70,9 +71,16 @@ func TestCaplinFloorsAt(t *testing.T) {
 		})
 	}
 
-	floors, err := readCaplinIntegrityFloors(t.Context(), nil, nil, nil, archiveFrom, log.New())
+	floors, err := readCaplinIntegrityFloors(datadir.New(t.TempDir()), nil, nil, archiveFrom, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
+}
+
+func writeIntegrityRetention(t *testing.T, dirs datadir.Dirs, retention clparams.CaplinRetention) {
+	t.Helper()
+	data, err := json.Marshal(retention)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
 }
 
 func writeCaplinCheckSegment(t *testing.T, dirs datadir.Dirs, typ snaptype.Type, from uint64) {
@@ -113,16 +121,11 @@ func TestCaplinBlockCheckUsesStoredRetention(t *testing.T) {
 			defer snaps.Close()
 			require.NoError(t, snaps.OpenFolder())
 
-			db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-			require.NoError(t, err)
-			defer db.Close()
 			if tc.retention != nil {
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.WriteCaplinRetention(tx, *tc.retention)
-				}))
+				writeIntegrityRetention(t, dirs, *tc.retention)
 			}
 			genesisTime := uint64(time.Now().Unix()) - 2_000_000*cfg.SecondsPerSlot
-			floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
+			floors, err := readCaplinIntegrityFloors(dirs, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
 			require.NoError(t, err)
 			err = integrity.CheckCaplinBlocks(t.Context(), snaps, &cfg, nil, floors.blocksFromZero, true, log.New())
 			if tc.wantErr != "" {
@@ -135,7 +138,7 @@ func TestCaplinBlockCheckUsesStoredRetention(t *testing.T) {
 	}
 }
 
-func openCaplinBlobCheck(t *testing.T, cfg *clparams.BeaconChainConfig, blobFrom uint64) (kv.RwDB, *freezeblocks.CaplinSnapshots) {
+func openCaplinBlobCheck(t *testing.T, cfg *clparams.BeaconChainConfig, blobFrom uint64) (datadir.Dirs, kv.RwDB, *freezeblocks.CaplinSnapshots) {
 	t.Helper()
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
@@ -150,14 +153,14 @@ func openCaplinBlobCheck(t *testing.T, cfg *clparams.BeaconChainConfig, blobFrom
 	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
-	return db, snaps
+	return dirs, db, snaps
 }
 
 func TestCaplinBlobCheckWithArchiveStartInsideServingWindow(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
 	cfg.MinEpochsForBlobSidecarsRequests = 1_250
-	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	_, db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
 	retention := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 15_000}}
 	floors := caplinFloorsAt(retention, &cfg, 44_000, 0)
 	err := integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
@@ -168,17 +171,15 @@ func TestCaplinBlobCheckAfterReducingArchiveToWindow(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
 	cfg.MinEpochsForBlobSidecarsRequests = 1_250
-	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	dirs, db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
 	genesisTime := uint64(time.Now().Unix()) - 44_000*cfg.SecondsPerSlot
 	const start = 15_000
 	for _, retention := range []clparams.CaplinRetention{
 		{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: start}},
 		{Blocks: true},
 	} {
-		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-			return beacon_indicies.WriteCaplinRetention(tx, retention)
-		}))
-		floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, start, log.New())
+		writeIntegrityRetention(t, dirs, retention)
+		floors, err := readCaplinIntegrityFloors(dirs, &cfg, func() (*uint64, error) { return &genesisTime, nil }, start, log.New())
 		require.NoError(t, err)
 		err = integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
 		require.NoError(t, err, retention.Flags())
@@ -189,10 +190,8 @@ func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 0
 	cfg.MinEpochsForBlobSidecarsRequests = 625
-	db, snaps := openCaplinBlobCheck(t, &cfg, snaptype.CaplinMergeLimit)
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 35_000}})
-	}))
+	dirs, db, snaps := openCaplinBlobCheck(t, &cfg, snaptype.CaplinMergeLimit)
+	writeIntegrityRetention(t, dirs, clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Distance: 35_000}})
 
 	for _, tc := range []struct {
 		name        string
@@ -204,7 +203,7 @@ func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			genesisTime := uint64(time.Now().Unix()) - tc.currentSlot*cfg.SecondsPerSlot
-			floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
+			floors, err := readCaplinIntegrityFloors(dirs, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
 			require.NoError(t, err)
 			err = integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
 			if tc.wantErr != "" {
@@ -217,15 +216,11 @@ func TestCaplinBlobCheckWithSidecarDistance(t *testing.T) {
 }
 
 func TestCaplinArchiveDoesNotNeedGenesisTime(t *testing.T) {
-	db, err := caplin1.OpenCaplinIndexDb(t.Context(), t.TempDir())
-	require.NoError(t, err)
-	defer db.Close()
+	dirs := datadir.New(t.TempDir())
 	retention := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteCaplinRetention(tx, retention)
-	}))
+	writeIntegrityRetention(t, dirs, retention)
 
-	floors, err := readCaplinIntegrityFloors(t.Context(), db, &clparams.MainnetBeaconConfig, func() (*uint64, error) {
+	floors, err := readCaplinIntegrityFloors(dirs, &clparams.MainnetBeaconConfig, func() (*uint64, error) {
 		return nil, errors.New("unreadable genesis")
 	}, 0, log.New())
 	require.NoError(t, err)
@@ -233,12 +228,8 @@ func TestCaplinArchiveDoesNotNeedGenesisTime(t *testing.T) {
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
-	db, err := caplin1.OpenCaplinIndexDb(t.Context(), t.TempDir())
-	require.NoError(t, err)
-	defer db.Close()
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteCaplinRetention(tx, clparams.CaplinRetention{})
-	}))
+	dirs := datadir.New(t.TempDir())
+	writeIntegrityRetention(t, dirs, clparams.CaplinRetention{})
 
 	cfg := clparams.MainnetBeaconConfig
 	genesisTime := cfg.MinGenesisTime + 86_400
@@ -254,7 +245,7 @@ func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
 			loadGenesisTime := func() (*uint64, error) { return tc.genesisTime, nil }
 			clock := eth_clock.NewEthereumClock(tc.clockStart, common.Hash{}, &cfg)
 			before := cfg.BlobSidecarServeRangeStartSlot(clock.GetCurrentSlot())
-			floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, loadGenesisTime, 0, log.New())
+			floors, err := readCaplinIntegrityFloors(dirs, &cfg, loadGenesisTime, 0, log.New())
 			after := cfg.BlobSidecarServeRangeStartSlot(clock.GetCurrentSlot())
 			require.NoError(t, err)
 			require.Contains(t, []uint64{before, after}, floors.blobs)
@@ -262,18 +253,12 @@ func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
 	}
 }
 
-func TestCaplinIntegrityUsesPendingRetention(t *testing.T) {
-	db, err := caplin1.OpenCaplinIndexDb(t.Context(), t.TempDir())
-	require.NoError(t, err)
-	defer db.Close()
-	cfg := clparams.MainnetBeaconConfig
+func TestCaplinIntegrityReadsArchiveStartWithoutIndex(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
 	retention := clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: 9_000_000}}
-	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteCaplinRetentionPending(tx, retention)
-	}))
+	writeIntegrityRetention(t, dirs, retention)
 
-	genesisTime := uint64(time.Now().Unix()) - 14_000_000*cfg.SecondsPerSlot
-	floors, err := readCaplinIntegrityFloors(t.Context(), db, &cfg, func() (*uint64, error) { return &genesisTime, nil }, 0, log.New())
+	floors, err := readCaplinIntegrityFloors(dirs, &clparams.MainnetBeaconConfig, nil, 0, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobs: 9_000_000, blobArchive: true}, floors)
 }
@@ -282,7 +267,7 @@ func TestCaplinBlobCheckRequiresTheDenebSegmentAfterReducingArchive(t *testing.T
 	cfg := clparams.MainnetBeaconConfig
 	cfg.DenebForkEpoch = 412
 	cfg.MinEpochsForBlobSidecarsRequests = 1_250
-	db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
+	_, db, snaps := openCaplinBlobCheck(t, &cfg, 20_000)
 	floors := caplinFloorsAt(clparams.CaplinRetention{Blocks: true}, &cfg, 44_000, 10_005)
 	err := integrity.CheckCaplinBlobSidecars(t.Context(), db, snaps, &cfg, floors.blobs, floors.blobArchive, true, nil, log.New())
 	require.ErrorContains(t, err, "missing blob snapshot coverage 13184-20000")

@@ -17,9 +17,15 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"math"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/c2h5oh/datasize"
@@ -408,6 +414,12 @@ func TestWarmBALContinuesAfterReadError(t *testing.T) {
 	require.Equal(t, 2, tx.accountReads)
 }
 
+func oneWorkerBegins() *sync.WaitGroup {
+	var begins sync.WaitGroup
+	begins.Add(1)
+	return &begins
+}
+
 func TestWarmTxnsContinuesAfterReadError(t *testing.T) {
 	ctx := t.Context()
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
@@ -420,7 +432,7 @@ func TestWarmTxnsContinuesAfterReadError(t *testing.T) {
 		types.NewTransaction(0, common.Address{19: 1}, nil, 0, nil, nil),
 		types.NewTransaction(1, common.Address{19: 2}, nil, 0, nil, nil),
 	}
-	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, readDB, txns, 1))
+	require.NoError(t, NewBlockReadAheader().warmTxns(ctx, readDB, txns, 1, oneWorkerBegins()))
 	require.Equal(t, 2, tx.accountReads)
 }
 
@@ -438,7 +450,7 @@ func TestWarmTxnsStopsWithinAccessListStorage(t *testing.T) {
 	}
 	txns := types.Transactions{&types.AccessListTx{AccessList: accessList}}
 
-	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1)
+	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1, oneWorkerBegins())
 	require.Equal(t, 1, counted.reads, "cancellation must stop before the next storage read")
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -454,7 +466,7 @@ func TestWarmTxnsStopsWithinAccessListAccounts(t *testing.T) {
 	accessList := types.AccessList{{Address: common.Address{19: 1}}, {Address: common.Address{19: 2}}}
 	txns := types.Transactions{&types.AccessListTx{AccessList: accessList}}
 
-	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1)
+	err = NewBlockReadAheader().warmTxns(ctx, &singleTxRoDB{tx: counted}, txns, 1, oneWorkerBegins())
 	require.Equal(t, 1, counted.reads, "cancellation must stop before the next account read")
 	require.ErrorIs(t, err, context.Canceled)
 }
@@ -1186,6 +1198,181 @@ func TestBlockReadAheaderWaitForRunningWarmupWaitsForBodyWarmup(t *testing.T) {
 	}
 	bra.CancelWarmup()
 	<-waited
+}
+
+func TestBlockReadAheaderWarmsCoinbaseAndWithdrawals(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	enableSystemCallWarmup(t)
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
+	stateCache := newTestStateCache()
+	t.Cleanup(stateCache.Close)
+	credited := []common.Address{{19: 1}, {19: 2}, {19: 3}}
+	rwTx, domains := temporaltest.NewTestTxSD(t, db)
+	domains.BindStateCache(stateCache)
+	domains.SetTxNum(10)
+	for i, address := range credited {
+		account := accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(uint64(i + 1))})
+		require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, address[:], account, 10, nil))
+	}
+	require.NoError(t, domains.Commit(t.Context(), rwTx))
+	stateCache.Applier().Clear()
+	tracked, reads := countWarmupReads(db)
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: credited[0], Difficulty: *uint256.NewInt(1)}
+	body := &types.Body{Withdrawals: types.Withdrawals{{Address: credited[1]}, {Address: credited[2]}, {Address: credited[1]}}}
+
+	bra := NewBlockReadAheader()
+	bra.SetStateCache(stateCache)
+	bra.AddHeaderAndBody(t.Context(), tracked, struct{ kv.Getter }{}, header, body)
+	bra.WaitForRunningWarmup(t.Context())
+
+	for i, address := range credited {
+		cached, ok := stateCache.View(nil).Get(kv.AccountsDomain, address[:])
+		require.True(t, ok, "the warmup must read credited account %d", i)
+		require.Equal(t, accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(uint64(i + 1))}), cached)
+	}
+	require.Positive(t, reads.branchReads.Load(), "the warmup must walk the trie branches of the credited accounts")
+	require.Zero(t, reads.blockingBegins.Load(), "the credits pass must not ask for a read transaction that waits for a permit")
+}
+
+func TestBlockReadAheaderCreditsBeginAfterTxnWarmup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		enableSystemCallWarmup(t)
+		creditsBegun := make(chan struct{})
+		markCreditsBegun := sync.OnceFunc(func() { close(creditsBegun) })
+		var txnBegins atomic.Int64
+		var creditsFirst bool
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
+			if kv.IsNonBlockingAcquire(ctx) {
+				markCreditsBegun()
+				return nil, kv.ErrReadTxLimitExceeded
+			}
+			if txnBegins.Add(1) == 2 {
+				select {
+				case <-creditsBegun:
+					creditsFirst = true
+				case <-time.After(time.Second):
+				}
+			}
+			return new(commitmentRecordingTx), nil
+		}}
+		header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}}
+		body := &types.Body{Transactions: types.Transactions{
+			types.NewTransaction(0, common.Address{19: 2}, nil, 0, nil, nil),
+			types.NewTransaction(1, common.Address{19: 3}, nil, 0, nil, nil),
+		}}
+
+		NewBlockReadAheader().warmBody(t.Context(), db, header, body, nil, 2)
+
+		require.Equal(t, int64(2), txnBegins.Load(), "transaction warmup workers")
+		require.False(t, creditsFirst, "the credits pass must not take a read transaction before the last transaction worker holds its own")
+		select {
+		case <-creditsBegun:
+		default:
+			t.Fatal("the credits pass must begin a read transaction")
+		}
+	})
+}
+
+// captureWarnings collects the warnings of the root logger, the first prefetch failure warning included.
+func captureWarnings(t *testing.T) *bytes.Buffer {
+	var logs bytes.Buffer
+	oldHandler := log.Root().GetHandler()
+	log.Root().SetHandler(log.LvlFilterHandler(log.LvlWarn, log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat()))))
+	warned := prefetchFailureWarned.Swap(false)
+	t.Cleanup(func() {
+		log.Root().SetHandler(oldHandler)
+		prefetchFailureWarned.Store(warned)
+	})
+	return &logs
+}
+
+// warmCredits runs the credits pass of a block without transactions.
+func warmCredits(t *testing.T, db kv.RoDB) {
+	enableSystemCallWarmup(t)
+	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}, Difficulty: *uint256.NewInt(1)}
+	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{}, nil, 1)
+}
+
+func TestBlockReadAheaderSkipsCreditsWithoutFreeReadTx(t *testing.T) {
+	logs := captureWarnings(t)
+	db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) { return nil, kv.ErrReadTxLimitExceeded }}
+
+	warmCredits(t, db)
+
+	require.Positive(t, db.calls.Load(), "the credits pass must try to begin a read transaction")
+	require.Empty(t, logs.String())
+}
+
+func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Cleanup(statecfg.SetCommitmentV3(false))
+		defer func(prev bool) { mmap.BatchPrefetch = prev }(mmap.BatchPrefetch)
+		mmap.BatchPrefetch = false
+		logs := captureWarnings(t)
+		var begins atomic.Int64
+		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+			if begins.Add(1) == 1 {
+				return nil, kv.ErrReadTxLimitExceeded
+			}
+			time.Sleep(time.Second)
+			return nil, errors.New("database read failed")
+		}}
+
+		warmCredits(t, db)
+
+		require.Equal(t, int64(2), begins.Load(), "the trie and the state warmup each begin one read transaction")
+		require.Regexp(t, `block credits failed.*database read failed`, logs.String())
+	})
+}
+
+func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
+	enableSystemCallWarmup(t)
+	tx := new(commitmentRecordingTx)
+	var txnBegins atomic.Int64
+	db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
+		if kv.IsNonBlockingAcquire(ctx) {
+			return nil, kv.ErrReadTxLimitExceeded
+		}
+		txnBegins.Add(1)
+		return tx, nil
+	}}
+	txns := make(types.Transactions, 4)
+	for i := range txns {
+		txns[i] = types.NewTransaction(uint64(i), common.Address{19: byte(i + 1)}, nil, 0, nil, nil)
+	}
+	header := &types.Header{Number: *uint256.NewInt(1)}
+
+	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
+
+	require.Equal(t, int64(len(txns)), txnBegins.Load(), "transaction warmup workers")
+	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains, "the warmup must read every transaction recipient")
+}
+
+func TestBlockCredits(t *testing.T) {
+	coinbase, recipient := common.Address{19: 1}, common.Address{19: 2}
+	txns := types.Transactions{&types.LegacyTx{}}
+	for _, test := range []struct {
+		name        string
+		difficulty  uint64
+		txns        types.Transactions
+		withdrawals types.Withdrawals
+		want        []common.Address
+	}{
+		{name: "each account once", txns: txns, withdrawals: types.Withdrawals{{Address: recipient}, {Address: coinbase}, {Address: recipient}}, want: []common.Address{coinbase, recipient}},
+		{name: "fees of a block after the merge", txns: txns, want: []common.Address{coinbase}},
+		{name: "empty block after the merge", withdrawals: types.Withdrawals{{Address: recipient}}, want: []common.Address{recipient}},
+		{name: "empty block before the merge", difficulty: 1, want: []common.Address{coinbase}},
+		{name: "nothing to credit"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			header := &types.Header{Coinbase: coinbase, Difficulty: *uint256.NewInt(test.difficulty)}
+			var got []common.Address
+			for _, account := range blockCredits(header, &types.Body{Transactions: test.txns, Withdrawals: test.withdrawals}) {
+				got = append(got, account.Address)
+			}
+			require.Equal(t, test.want, got)
+		})
+	}
 }
 
 func TestPerKeyWarmupKeepsSlotsTheBatchDidNotRead(t *testing.T) {

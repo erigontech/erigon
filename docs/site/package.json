@@ -25,6 +25,7 @@
     "@mdx-js/react": "^3.0.0",
     "clsx": "^2.0.0",
     "domutils": "file:./scripts/domutils-compat",
+    "html-minifier-terser": "file:./scripts/html-minifier-compat",
     "prism-react-renderer": "^2.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
@@ -81,9 +82,10 @@
     "katex": ">=0.18.2 <0.18.5",
     "postcss-selector-parser": "^7.2.1",
     "serve-handler": {
-      "minimatch": "^11.0.4"
+      "minimatch": "^11.0.25"
     },
     "css-what": "^8.1.0",
-    "parse5": "8.1.1"
+    "parse5": "8.1.1",
+    "html-minifier-terser": "$html-minifier-terser"
   }
 }
