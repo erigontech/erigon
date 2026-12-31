@@ -80,7 +80,7 @@ func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:go
 		}
 	}
 
-	salt, err := GetStateIndicesSalt(opts.dirs, opts.genSaltIfNeed, opts.logger)
+	salt, err := getStateIndicesSalt(opts.dirs, opts.genSaltIfNeed, opts.disableFsync, opts.logger)
 	if err != nil {
 		return nil, err
 	}

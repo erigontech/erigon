@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
 )
@@ -175,7 +176,7 @@ func BenchmarkBuilderPQRegistrationBatchIneligible(b *testing.B) {
 	}
 }
 
-func BenchmarkVerifyAttestations(b *testing.B) {
+func BenchmarkVerifyAttestation(b *testing.B) {
 	const count = 51_200
 	bls.SetEnabledCaching(true)
 	b.Cleanup(func() { bls.SetEnabledCaching(false) })
@@ -188,13 +189,10 @@ func BenchmarkVerifyAttestations(b *testing.B) {
 	}
 	att := &solid.Attestation{Data: &solid.AttestationData{}}
 	att.Signature = signAttestation(b, s, att.Data, keys, indices)
-	list := attestationList(att)
+	indexed := state.GetUnsortedIndexedAttestation(att, indices)
 
 	for b.Loop() {
-		b.StopTimer()
-		attestingIndices := [][]uint64{slices.Clone(indices)}
-		b.StartTimer()
-		valid, err := verifyAttestations(s, list, attestingIndices)
+		valid, err := state.IsValidUniqueIndexedAttestation(s, indexed)
 		require.NoError(b, err)
 		require.True(b, valid)
 	}

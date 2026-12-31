@@ -1342,9 +1342,24 @@ func ReceiptCacheV2Stream(tx kv.TemporalTx, fromTxNum, toTxNum uint64) (stream.D
 	}), nil
 }
 
+// belowReceiptCache reports whether the retained receipt cache starts after txNum. Such a receipt is a miss, not an
+// error: state history can reach further back than the cache, and the caller can re-execute the transaction.
+func belowReceiptCache(tx kv.TemporalTx, txNum uint64) bool {
+	debug := tx.Debug()
+	if debug == nil {
+		return false
+	}
+	start, err := debug.HistoryStartFrom(kv.RCacheDomain)
+	return err == nil && txNum < start
+}
+
 func ReadReceiptCacheV2(tx kv.TemporalTx, query RCacheV2Query, txIndex int) (*types.Receipt, bool, error) {
-	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, query.TxNum+1 /*history storing value BEFORE-change*/)
+	afterTx := query.TxNum + 1 // history stores the value before the change
+	v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, afterTx)
 	if err != nil {
+		if belowReceiptCache(tx, afterTx) {
+			return nil, false, nil
+		}
 		return nil, false, err
 	}
 	if !ok {
@@ -1443,6 +1458,9 @@ func ReadBlockReceiptsCacheV2(ctx context.Context, tx kv.TemporalTx, blockNum ui
 		}
 		v, ok, err := tx.HistorySeek(kv.RCacheDomain, rawtemporaldb.ReceiptCacheKey, txNum+1)
 		if err != nil {
+			if belowReceiptCache(tx, txNum+1) {
+				return nil, nil
+			}
 			return nil, err
 		}
 		if !ok || len(v) == 0 {

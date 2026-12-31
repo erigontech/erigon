@@ -167,9 +167,16 @@ func TestNextKey(t *testing.T) {
 		require.True(t, ok)
 		input := decodeHex(inputStr)
 		expectedOutput := decodeHex(expectedStr)
-		actualOutput, err := NextKey(input)
+		actualOutput, err := NextKey(nil, input)
 		require.NoError(t, err)
 		assert.Equal(t, expectedOutput, actualOutput)
+
+		dst := make([]byte, len(input)+8)
+		actualOutput, err = NextKey(dst, input)
+		require.NoError(t, err)
+		require.Equal(t, expectedOutput, actualOutput)
+		assert.Same(t, &dst[0], &actualOutput[0])
+		assert.Equal(t, decodeHex(inputStr), input)
 	}
 }
 
@@ -179,7 +186,7 @@ func TestNextKeyErr(t *testing.T) {
 		"FFFFFF",
 	} {
 		input := decodeHex(tc)
-		_, err := NextKey(input)
+		_, err := NextKey(nil, input)
 		assert.Error(t, err)
 	}
 }

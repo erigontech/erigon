@@ -752,7 +752,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		}
 	}
 
-	if _, err := snaptype.LoadSalt(dirs.Snap, true, logger); err != nil {
+	if _, err := snaptype.LoadSaltNoFsync(dirs.Snap, logger); err != nil {
 		panic(err)
 	}
 

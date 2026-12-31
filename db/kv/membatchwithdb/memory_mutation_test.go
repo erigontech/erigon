@@ -1192,6 +1192,61 @@ func TestOverlayCursorPosition(t *testing.T) {
 	})
 }
 
+func TestOverlayOnlyEmptyKey(t *testing.T) {
+	_, tx := newTestTx(t)
+	require.NoError(t, tx.Put(kv.HeaderNumber, []byte{}, []byte("1")))
+	batch, err := membatchwithdb.NewMemoryBatch(tx)
+	require.NoError(t, err)
+	defer batch.Close()
+	c, err := batch.Cursor(kv.HeaderNumber)
+	require.NoError(t, err)
+	defer c.Close()
+	checkCursorPair(t, c.Last, "", "1")
+	checkCursorPair(t, c.First, "", "1")
+}
+
+func TestOverlayEmptyKey(t *testing.T) {
+	const table = kv.TblLogAddressIdx
+	for _, tc := range []struct {
+		name   string
+		db     bool
+		memory bool
+	}{
+		{"database", true, false},
+		{"memory", false, true},
+		{"both", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, tx := newTestTx(t)
+			if tc.db {
+				require.NoError(t, tx.Put(table, []byte{}, []byte("1")))
+			}
+			require.NoError(t, tx.Put(table, []byte{0}, []byte("2")))
+			batch, err := membatchwithdb.NewMemoryBatch(tx)
+			require.NoError(t, err)
+			defer batch.Close()
+			c, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer c.Close()
+			if tc.memory {
+				require.NoError(t, c.Put(nil, []byte("1")))
+			}
+
+			checkCursorPair(t, c.First, "", "1")
+			for _, key := range [][]byte{nil, {}} {
+				v, err := c.SeekBothRange(key, nil)
+				require.NoError(t, err)
+				require.Equal(t, []byte("1"), v)
+				k, v, err := c.SeekBothExact(key, []byte("1"))
+				require.NoError(t, err)
+				require.Equal(t, []byte{}, k)
+				require.Equal(t, []byte("1"), v)
+				checkCursorPair(t, c.NextNoDup, "\x00", "2")
+			}
+		})
+	}
+}
+
 func TestOverlayDuplicateSeekOwnsKey(t *testing.T) {
 	for _, exact := range []bool{false, true} {
 		t.Run(fmt.Sprintf("exact=%t", exact), func(t *testing.T) {
