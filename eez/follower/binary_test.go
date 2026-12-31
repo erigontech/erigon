@@ -316,9 +316,9 @@ func TestFollowerBinary(t *testing.T) {
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		h, err := blockHash(t.Context(), peerURL, "finalized")
 		require.NoError(c, err)
-		assert.Equal(c, second.Blocks[0].Hash(), h)
-	}, 2*time.Minute, 250*time.Millisecond, "the root at L1 finality")
-	// The sync moves finalized to the root before boot seeds derivation.
+		assert.Equal(c, second.Blocks[0].ParentHash(), h)
+	}, 2*time.Minute, 250*time.Millisecond, "the root's parent at L1 finality")
+	// The sync moves finalized to the root's parent before boot seeds derivation.
 	require.Eventually(t, func() bool {
 		return bytes.Contains([]byte(peerOutput.String()), []byte("event=eez.node.sync.seeded l1Block="+strconv.FormatUint(f.Number, 10)))
 	}, 2*time.Minute, 250*time.Millisecond, "seeded at F")

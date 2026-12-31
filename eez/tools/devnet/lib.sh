@@ -156,12 +156,12 @@ init_chain() {
 
 # start_node starts node $1, which serves JSON-RPC at $2, with erigon's
 # arguments after them, adding to $1.log, waits for its RPC and leaves its PID
-# in NODE_PID.
+# in NODE_PID. L1ONLY=false starts it in peers mode.
 start_node() {
 	local name=$1 url=$2
 	shift 2
 	! rpc "$url" eth_blockNumber '[]' > /dev/null 2>&1 || fail "another node answers on $url"
-	"$ERIGON" "$@" --eez.enabled --eez.l1.poll=1s --eez.sync.l1only=true --nodiscover \
+	"$ERIGON" "$@" --eez.enabled --eez.l1.poll=1s --eez.sync.l1only="${L1ONLY:-true}" --nodiscover \
 		--log.console.verbosity=info >> "$OUT/$name.log" 2>&1 &
 	NODE_PID=$!
 	for _ in $(seq 120); do

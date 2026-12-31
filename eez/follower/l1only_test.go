@@ -182,9 +182,46 @@ func TestL1OnlyRootCheck(t *testing.T) {
 	require.NoError(t, newNode(t, struct{ l1.ChainReader }{c.L1}).follower.Boot(t.Context()))
 }
 
+// logsUpTo is an L1 that serves no logs above block last.
+type logsUpTo struct {
+	*recording.MemoryChain
+	last uint64
+}
+
+func (r logsUpTo) Logs(ctx context.Context, from, to uint64, address common.Address, topics [][]common.Hash) ([]*types.Log, error) {
+	if from > r.last {
+		return nil, nil
+	}
+	return r.MemoryChain.Logs(ctx, from, min(to, r.last), address, topics)
+}
+
+// TestL1OnlyRootNotDerived: an L1-only boot whose L1 leaves out the logs of
+// the finalized settlement stops, though the overlay stored the root or made
+// it canonical.
+func TestL1OnlyRootNotDerived(t *testing.T) {
+	for _, canonical := range []bool{false, true} {
+		t.Run(fmt.Sprint("canonical=", canonical), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			first := composeBatches(t, c, 1, 1)[0]
+			last, err := c.L1.Head(t.Context())
+			require.NoError(t, err)
+			second := composeBatches(t, c, 1, 1)[0]
+			finalizeHead(t, c)
+			n := newNode(t, logsUpTo{c.L1, last.Number})
+			blocks := blocksOf(first, second)
+			require.NoError(t, n.chain.Insert(t.Context(), blocks))
+			if canonical {
+				head := blocks[len(blocks)-1].Hash()
+				require.NoError(t, n.chain.ForkChoice(t.Context(), head, common.Hash{}, common.Hash{}))
+			}
+			require.ErrorIs(t, n.follower.Boot(t.Context()), follower.ErrL1HistoryIncomplete)
+		})
+	}
+}
+
 // TestL1OnlyBootRaisesFinalized: an L1-only restart from a checkpoint above
-// L1's finalized block finalizes the root that block holds, which L1
-// finalized while the node was down.
+// L1's finalized block finalizes the parent of the root that block holds,
+// which L1 finalized while the node was down.
 func TestL1OnlyBootRaisesFinalized(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	composeBatches(t, c, 1, 2)
@@ -195,16 +232,16 @@ func TestL1OnlyBootRaisesFinalized(t *testing.T) {
 	composeBatches(t, c, 1, 2)
 	n := newNode(t, c.L1)
 	require.NoError(t, n.follower.Boot(t.Context()))
-	require.Equal(t, uint64(2), n.follower.Status().Finalized)
+	require.Equal(t, uint64(1), n.follower.Status().Finalized)
 
 	require.NoError(t, c.L1.Finalize(second.Number))
 	again := n.restart(t, c.L1, n.chain.Chain)
 	require.NoError(t, again.follower.Boot(t.Context()))
 	require.Zero(t, again.chain.Built(), "resumed from the checkpoint")
-	require.Equal(t, uint64(4), again.follower.Status().Finalized)
+	require.Equal(t, uint64(3), again.follower.Status().Finalized)
 	finalized, err := n.chain.Finalized(t.Context())
 	require.NoError(t, err)
-	h, err := n.chain.HeaderByNumber(t.Context(), 4)
+	h, err := n.chain.HeaderByNumber(t.Context(), 3)
 	require.NoError(t, err)
 	require.Equal(t, h.Hash(), finalized, "the execution module's finalized block")
 }
@@ -236,7 +273,7 @@ func TestL1OnlyBootRefusesUnknownRollup(t *testing.T) {
 
 // TestRestartRaisesFinalized: past a restart from a checkpoint above L1's
 // finalized block, L1 finalizing a block below the checkpoint finalizes the
-// root that block holds, which the rebuilt index cannot name.
+// parent of the root that block holds, which the rebuilt index cannot name.
 func TestRestartRaisesFinalized(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	composeBatches(t, c, 1, 2)
@@ -247,17 +284,17 @@ func TestRestartRaisesFinalized(t *testing.T) {
 	composeBatches(t, c, 1, 2)
 	n := newNode(t, c.L1)
 	require.NoError(t, n.follower.Boot(t.Context()))
-	require.Equal(t, uint64(2), n.follower.Status().Finalized)
+	require.Equal(t, uint64(1), n.follower.Status().Finalized)
 
 	again := n.restart(t, c.L1, n.chain.Chain)
 	require.NoError(t, again.follower.Boot(t.Context()))
-	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	require.Equal(t, uint64(1), again.follower.Status().Finalized)
 	require.NoError(t, c.L1.Finalize(second.Number))
 	require.NoError(t, again.follower.Handle(t.Context(), l1.Finalized{Head: *second}))
-	require.Equal(t, uint64(4), again.follower.Status().Finalized)
+	require.Equal(t, uint64(3), again.follower.Status().Finalized)
 	finalized, err := n.chain.Finalized(t.Context())
 	require.NoError(t, err)
-	h, err := n.chain.HeaderByNumber(t.Context(), 4)
+	h, err := n.chain.HeaderByNumber(t.Context(), 3)
 	require.NoError(t, err)
 	require.Equal(t, h.Hash(), finalized, "the execution module's finalized block")
 }
@@ -292,14 +329,14 @@ func TestRestartRetriesTheFinalizedRoot(t *testing.T) {
 
 	again := n.restart(t, src, n.chain.Chain)
 	require.NoError(t, again.follower.Boot(t.Context()))
-	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	require.Equal(t, uint64(1), again.follower.Status().Finalized)
 	src.failing.Store(true)
 	require.NoError(t, c.L1.Finalize(second.Number))
 	require.NoError(t, again.follower.Handle(t.Context(), l1.Finalized{Head: *second}))
-	require.Equal(t, uint64(2), again.follower.Status().Finalized)
+	require.Equal(t, uint64(1), again.follower.Status().Finalized)
 	src.failing.Store(false)
 	head, err := c.L1.Head(t.Context())
 	require.NoError(t, err)
 	require.NoError(t, again.follower.Handle(t.Context(), l1.NewHead{Head: *head}))
-	require.Equal(t, uint64(4), again.follower.Status().Finalized)
+	require.Equal(t, uint64(3), again.follower.Status().Finalized)
 }

@@ -7,6 +7,9 @@
 #   composer_sequencer_port     the host with that address and port
 #   sequencer_key               a reference eez-sequencer signing its heads
 #                               with that key, which posts with poster_key
+#   peers                       true publishes the devp2p ports of the
+#                               reference sequencer and follower, and the
+#                               sequencer's signed-head overlay
 
 ethereum_package = import_module(
     "github.com/ethpandaops/ethereum-package/main.star@199620b24ac979c676010c5a68b2893c2bce4f1f"
@@ -25,6 +28,7 @@ L1_XCHAIN_PORT = 18999
 L2_XCHAIN_PORT = 18998
 BUILDER_RPC_PORT = 8645
 COMPOSE_PORT = 50051
+OVERLAY_PORT = 9222
 
 # Docker Desktop and OrbStack name the host; elsewhere it is the network's
 # gateway, which the kernel prints as little-endian hex.
@@ -113,13 +117,16 @@ def run(plan, args):
         name="eez-follower",
         config=ServiceConfig(
             image=eez.get("eez_node_image", "eez-node:ci"),
-            ports={
-                "l2-rpc": PortSpec(
-                    number=FOLLOWER_RPC_PORT,
-                    transport_protocol="TCP",
-                    application_protocol="http",
-                ),
-            },
+            ports=dict(
+                {
+                    "l2-rpc": PortSpec(
+                        number=FOLLOWER_RPC_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                    ),
+                },
+                **peer_ports(eez, FOLLOWER_P2P_PORT)
+            ),
             files={"/out": deploy.files_artifacts[0]},
             env_vars=node_env(
                 eez,
@@ -258,47 +265,72 @@ def add_sequencer(plan, eez, participants, chain_id, deployments):
         name="eez-sequencer",
         config=ServiceConfig(
             image=eez.get("eez_node_image", "eez-node:ci"),
-            ports={
-                "l2-rpc": PortSpec(
-                    number=L2_RPC_PORT,
-                    transport_protocol="TCP",
-                    application_protocol="http",
-                    wait="5m",
-                ),
-                "compose": PortSpec(
-                    number=COMPOSE_PORT, transport_protocol="TCP", wait="5m"
-                ),
-            },
+            ports=dict(
+                {
+                    "l2-rpc": PortSpec(
+                        number=L2_RPC_PORT,
+                        transport_protocol="TCP",
+                        application_protocol="http",
+                        wait="5m",
+                    ),
+                    "compose": PortSpec(
+                        number=COMPOSE_PORT, transport_protocol="TCP", wait="5m"
+                    ),
+                },
+                **peer_ports(eez, L2_P2P_PORT, OVERLAY_PORT)
+            ),
             files={"/out": deployments, "/genesis": "el_cl_genesis_data"},
             env_vars=node_env(
                 eez,
                 chain_id,
-                {
-                    "EEZ_L1_CHAIN": "devnet",
-                    "EEZ_L1_CHAIN_PATH": "/genesis/genesis.json",
-                    "EEZ_L1_RPC_URL": l1.rpc_http_url,
-                    "EEZ_L1_TARGET_RPC_URL": l1.rpc_http_url,
-                    "EEZ_L1_BUILDER_RPC_URL": "http://{}:{}".format(
-                        builder, BUILDER_RPC_PORT
-                    ),
-                    "EEZ_L1_POSTER_KEY": eez["poster_key"],
-                    "EEZ_PROVER_URL": "http://eez-proof-signer:{}".format(SIGNER_PORT),
-                    "EEZ_WITNESS_DB_PATH": "/data/witnesses",
-                    "EEZ_MAX_SPECULATIVE_DEPTH": str(
-                        eez.get("max_speculative_depth", 0)
-                    ),
-                    "EEZ_MAX_USER_TXS_PER_BUNDLE": str(
-                        eez.get("max_user_txs_per_bundle", 3)
-                    ),
-                    "EEZ_COMPOSE_TIME_MS": str(eez.get("compose_time_ms", 1000)),
-                    "EEZ_COMPOSE_LISTEN": "0.0.0.0:{}".format(COMPOSE_PORT),
-                    "EEZ_SEQUENCER_KEY": eez["sequencer_key"],
-                },
+                dict(
+                    {
+                        "EEZ_L1_CHAIN": "devnet",
+                        "EEZ_L1_CHAIN_PATH": "/genesis/genesis.json",
+                        "EEZ_L1_RPC_URL": l1.rpc_http_url,
+                        "EEZ_L1_TARGET_RPC_URL": l1.rpc_http_url,
+                        "EEZ_L1_BUILDER_RPC_URL": "http://{}:{}".format(
+                            builder, BUILDER_RPC_PORT
+                        ),
+                        "EEZ_L1_POSTER_KEY": eez["poster_key"],
+                        "EEZ_PROVER_URL": "http://eez-proof-signer:{}".format(
+                            SIGNER_PORT
+                        ),
+                        "EEZ_WITNESS_DB_PATH": "/data/witnesses",
+                        "EEZ_MAX_SPECULATIVE_DEPTH": str(
+                            eez.get("max_speculative_depth", 0)
+                        ),
+                        "EEZ_MAX_USER_TXS_PER_BUNDLE": str(
+                            eez.get("max_user_txs_per_bundle", 3)
+                        ),
+                        "EEZ_COMPOSE_TIME_MS": str(eez.get("compose_time_ms", 1000)),
+                        "EEZ_COMPOSE_LISTEN": "0.0.0.0:{}".format(COMPOSE_PORT),
+                        "EEZ_SEQUENCER_KEY": eez["sequencer_key"],
+                    },
+                    **(
+                        {"EEZ_P2P_LISTEN": "/ip4/0.0.0.0/tcp/{}".format(OVERLAY_PORT)}
+                        if eez.get("peers", False)
+                        else {}
+                    )
+                ),
             ),
             entrypoint=["/bin/sh", "-c"],
             cmd=[node_cmd("eez-sequencer", L2_RPC_PORT, L2_ENGINE_PORT, L2_P2P_PORT)],
         ),
     )
+
+
+def peer_ports(eez, p2p_port, overlay_port=None):
+    """With eez.peers, a node's devp2p port and its overlay port, if any; a
+    node opens them only once it has launched."""
+    if not eez.get("peers", False):
+        return {}
+    ports = {"p2p": PortSpec(number=p2p_port, transport_protocol="TCP", wait=None)}
+    if overlay_port != None:
+        ports["overlay"] = PortSpec(
+            number=overlay_port, transport_protocol="TCP", wait=None
+        )
+    return ports
 
 
 def node_env(eez, chain_id, extra):

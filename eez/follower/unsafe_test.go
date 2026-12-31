@@ -368,8 +368,10 @@ func TestUnsafeHeadAnnouncementUnread(t *testing.T) {
 // keeps once L1 finality passes their blocks.
 func TestUnsafeHeadAnnouncementsPruned(t *testing.T) {
 	c := derivertest.NewComposer(t)
+	// Three blocks: finalized is the parent of the last.
 	settled := c.Compose(nil,
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
 	)
 	require.NoError(t, c.L1.Finalize(c.Post(derivertest.Posting{Batch: settled}).Header.Number))
@@ -383,13 +385,13 @@ func TestUnsafeHeadAnnouncementsPruned(t *testing.T) {
 	_, chain := derivertest.NewL2(t)
 	cfg := testConfig
 	cfg.Dir, cfg.Announcements = t.TempDir(), st
-	cfg.Sequencer = &announcing{Sequencer: sequencer(t, c.L2), envs: map[uint64][]byte{3: env}}
+	cfg.Sequencer = &announcing{Sequencer: sequencer(t, c.L2), envs: map[uint64][]byte{4: env}}
 	f, err := follower.New(c.L1, chain, derivertest.Config(), cfg, log.New())
 	require.NoError(t, err)
 	require.NoError(t, f.Boot(t.Context()))
 	require.Equal(t, uint64(2), f.Status().Finalized)
 	require.NoError(t, f.StepOverlay(t.Context()))
-	kept, err := st.Get(t.Context(), 3, hash)
+	kept, err := st.Get(t.Context(), 4, hash)
 	require.NoError(t, err)
 	require.Equal(t, env, kept)
 	kept, err = st.Get(t.Context(), 1, settled.Blocks[0].Hash())
@@ -404,6 +406,7 @@ func TestUnsafeHeadAnnouncementsPrunedHeadUnchanged(t *testing.T) {
 	c := derivertest.NewComposer(t)
 	settled := c.Compose(nil,
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
 	)
 	posted := c.Post(derivertest.Posting{Batch: settled}).Header.Number
@@ -446,6 +449,7 @@ func TestUnsafeHeadAnnouncementsPrunedKeepFailed(t *testing.T) {
 	settled := c.Compose(nil,
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: transfers(c, 1)},
 		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
+		derivertest.Block{Coinbase: alice, Extra: []byte{}, Txs: [][]byte{}},
 	)
 	require.NoError(t, c.L1.Finalize(c.Post(derivertest.Posting{Batch: settled}).Header.Number))
 	head := c.Compose(nil, derivertest.Block{Coinbase: bob, Extra: []byte{}, Txs: [][]byte{}}).Blocks[0].Hash()
@@ -455,7 +459,7 @@ func TestUnsafeHeadAnnouncementsPrunedKeepFailed(t *testing.T) {
 	chain := &forkChoiceCancels{ExecChain: exec}
 	cfg := testConfig
 	cfg.Dir, cfg.Announcements = t.TempDir(), st
-	cfg.Sequencer = &announcing{Sequencer: sequencer(t, c.L2), envs: map[uint64][]byte{3: signer(t)(derivertest.Config().ChainID, head)}}
+	cfg.Sequencer = &announcing{Sequencer: sequencer(t, c.L2), envs: map[uint64][]byte{4: signer(t)(derivertest.Config().ChainID, head)}}
 	f, err := follower.New(c.L1, chain, derivertest.Config(), cfg, log.New())
 	require.NoError(t, err)
 	require.NoError(t, f.Boot(t.Context()))
@@ -464,7 +468,7 @@ func TestUnsafeHeadAnnouncementsPrunedKeepFailed(t *testing.T) {
 	local, err := chain.Head(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, head, local.Hash())
-	kept, err := st.Get(t.Context(), 3, head)
+	kept, err := st.Get(t.Context(), 4, head)
 	require.NoError(t, err)
 	require.Nil(t, kept, "not kept")
 	kept, err = st.Get(t.Context(), 1, settled.Blocks[0].Hash())

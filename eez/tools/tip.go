@@ -356,6 +356,16 @@ func (c *refChain) BlockByNumber(ctx context.Context, number uint64) (*types.Blo
 }
 
 func (c *refChain) CanonicalHash(ctx context.Context, number uint64) (common.Hash, bool, error) {
+	// The finalized block is the parent of the settled start, which a
+	// replay need not fetch.
+	c.mu.Lock()
+	child, ok := c.blocks[number+1]
+	_, own := c.blocks[number]
+	ok = ok && !own && number < c.head.Number.Uint64()
+	c.mu.Unlock()
+	if ok {
+		return child.ParentHash(), true, nil
+	}
 	b, err := c.block(ctx, number)
 	if err != nil || b == nil {
 		return common.Hash{}, false, err

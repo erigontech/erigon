@@ -3491,7 +3491,7 @@ Bootstrap nodes are used to help new nodes discover other nodes in the network. 
 # EEZ Follower
 URL: https://docs.erigon.tech/fundamentals/eez-follower
 
-An EEZ chain settles its blocks on an L1 through the EEZ registry. With `--eez.enabled` Erigon runs an EEZ chain as its follower, rebuilding it from that L1 evidence alone: it reads the batches the registry settled, re-executes the blocks they carry, and checks every result against the state root L1 committed to. The safe block is the latest settled block; the finalized block is the latest one settled in a finalized L1 block. The follower reads the finalized L1 block at startup and after each L1 range it scans, so the finalized block also advances during a catch-up. A block that contradicts canonical L1 stops the node.
+An EEZ chain settles its blocks on an L1 through the EEZ registry. With `--eez.enabled` Erigon runs an EEZ chain as its follower, rebuilding it from that L1 evidence alone: it reads the batches the registry settled, re-executes the blocks they carry, and checks every result against the state root L1 committed to. The safe block is the latest settled block; the finalized block is the parent of the latest one settled in a finalized L1 block, since a later batch may resume that settlement and rebuild its last block. The follower reads the finalized L1 block at startup and after each L1 range it scans, so the finalized block also advances during a catch-up. A block that contradicts canonical L1 stops the node.
 
 EEZ support is off unless `--eez.enabled` is set; without it Erigon behaves as it always does.
 
@@ -3582,7 +3582,7 @@ Erigon's P2P flags belong to the L1 of a node [running beside its L1](https://do
 
 ### History at L1 finality
 
-In peers mode the follower takes the history below the root that L1's finalized block F records from its L2 peers, and derives from L1 only the settlements after F. At boot it reads F and the registry's root at F. When the local chain lacks that root, it rewinds to its own finalized block, fetches the missing blocks by hash from its peers, executing them `--sync.loop.block.limit` blocks at a time, and starts derivation at F. It waits, saying why every 30 seconds, while L1 has no finalized root or no peer serves the blocks, and never derives that history from L1. This mode keeps no reconcile checkpoint.
+In peers mode the follower takes the history below the root that L1's finalized block F records from its L2 peers, and derives from L1 only the settlements after F. At boot it reads F and the registry's root at F. When the local chain lacks that root, it keeps its head and its finalized block, fetches the missing blocks by hash from its peers, executing them `--sync.loop.block.limit` blocks at a time, and starts derivation at F with the root's parent finalized: a later batch resuming the root's settlement may still rewrite the root's block. A local chain that lacks the root because such a batch rebuilt its block in an earlier run starts derivation after the newest settlement after F whose block it holds; an L1 reorg that drops that settlement resumes derivation as an L1-only restart does. A local chain that leaves the root's chain more than `MAX_REORG_DEPTH` blocks below a head it executed in one batch cannot unwind to the fork: the follower stops, and only a new datadir syncs. It waits, saying why every 30 seconds, while L1 has no finalized root or no peer serves the blocks, and never derives that history from L1. This mode keeps no reconcile checkpoint.
 
 ```bash
 ./build/bin/erigon --eez.enabled --chain=eez-devnet --datadir=/data/eez-b \
@@ -3590,7 +3590,7 @@ In peers mode the follower takes the history below the root that L1's finalized 
   --nodiscover --trustedpeers=enode://<node-a>@<host>:30303
 ```
 
-An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without the root L1 had finalized before it, and otherwise finalizes the block of that root. A boot over local history stops with "L1 does not know the rollup of the local chain" when L1 knows the rollup neither at its finalized block nor at its head; while L1's head is below the L1 block of the reconcile checkpoint it waits instead, as an L1 restarting with the node would be.
+An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without deriving the root L1 had finalized before it or a block a later batch resuming its settlement rebuilt in its place, and otherwise finalizes the root's parent. A boot over local history stops with "L1 does not know the rollup of the local chain" when L1 knows the rollup neither at its finalized block nor at its head; while L1's head is below the L1 block of the reconcile checkpoint it waits instead, as an L1 restarting with the node would be.
 
 ### Signed heads
 
@@ -3747,7 +3747,7 @@ Of a sequencer: `eez_sequencer_blocks_total{kind}`, `eez_sequencer_head`, `eez_s
 
 Every 30 seconds the follower logs `[eez] following` with the last L1 block it scanned (`l1Scanned`), the L1 head it scans to (`l1Head`), the finalized L1 block, the safe and finalized EEZ blocks, the batches derived since the previous line and the blocks they carry. Each derived batch also logs `[eez] batch derived` with its L1 block, transaction and block range. A sequencer logs `[eez] Sync slot` with the blocks each trigger produces, and `[eez] produced block` with each block's kind, number and transaction count. A Sync block that would land off the grid is skipped with a warning (`eez.sequencer.sync_slot.off_grid_skipped`), and three in a row log `eez.sequencer.sync_slot.off_grid_stalled` at error level.
 
-Log lines that mark derivation events carry an `event` field named like the reference client's, for example `eez.deriver.l1.reorg.retreated`, `eez.deriver.state.diverged_post` or `eez.l1_watcher.reorg.detected`. Boot logs `eez.node.sync.mode`, `eez.node.sync.waiting`, `eez.node.sync.waiting_for_peers`, `eez.node.sync.rewound` and `eez.node.sync.seeded`; the signed-head fork choice `eez.node.follower.head.advanced`, `.rejected`, `.held` and `.ahead`; the overlay `eez.p2p.listening`, and every 5 seconds at most one `eez.p2p.message.rejects` and one `eez.p2p.inbound.full` warning with the count since the previous one.
+Log lines that mark derivation events carry an `event` field named like the reference client's, for example `eez.deriver.l1.reorg.retreated`, `eez.deriver.state.diverged_post` or `eez.l1_watcher.reorg.detected`. Boot logs `eez.node.sync.mode`, `eez.node.sync.waiting`, `eez.node.sync.waiting_for_peers`, `eez.node.sync.from_peers` and `eez.node.sync.seeded`; the signed-head fork choice `eez.node.follower.head.advanced`, `.rejected`, `.held` and `.ahead`; the overlay `eez.p2p.listening`, and every 5 seconds at most one `eez.p2p.message.rejects` and one `eez.p2p.inbound.full` warning with the count since the previous one.
 
 ## The `eez` tool
 

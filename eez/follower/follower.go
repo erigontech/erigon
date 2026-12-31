@@ -43,8 +43,8 @@ var (
 	// ErrL1Reference reports an L1 whose canonical block differs from the
 	// rollupX genesis's L1 reference.
 	ErrL1Reference = errors.New("L1 does not hold the genesis's L1 reference")
-	// ErrSeedReorged reports an L1 reorg below the finalized L1 block a sync
-	// from L2 peers seeded derivation at.
+	// ErrSeedReorged reports an L1 reorg below L1's finalized block at a boot
+	// in peers mode.
 	ErrSeedReorged = errors.New("L1 reorg below the seed at L1 finality")
 	// ErrNotOnL1Chain reports a local chain whose finalized block is not on
 	// the chain of the root L1 finalized.
@@ -169,7 +169,8 @@ type Follower struct {
 	// the L1 head to scan to and l1Finalized the latest finalized L1 block.
 	scanned, target, l1Finalized uint64
 	resumed                      bool
-	// floor is the L1 block a sync from peers seeded derivation at.
+	// floor is L1's finalized block at a boot in peers mode: a reorg below
+	// it drops the evidence of the history from peers.
 	floor uint64
 	// rootRead is the last L1 finalized block whose root finalize read.
 	rootRead uint64
@@ -714,7 +715,9 @@ func (f *Follower) seed(ctx context.Context, r *deriver.Record) error {
 // checkpointSeed returns the checkpoint's settlement when L1 and the local
 // chain still hold it. A checkpoint that cannot be read is not used.
 func (f *Follower) checkpointSeed(ctx context.Context) (*deriver.Record, error) {
-	if f.cfg.Dir == "" {
+	// Peers mode keeps none: one an L1-only run left may lie below the
+	// history L1 still serves.
+	if f.cfg.Dir == "" || f.cfg.Peers != nil {
 		return nil, nil
 	}
 	cp, err := deriver.LoadCheckpoint(f.cfg.Dir)
@@ -816,11 +819,11 @@ func (f *Follower) sync(ctx context.Context) error {
 
 // finalize applies L1's finalized block. Past a restart, the rebuilt index
 // holds no settlement at or below it until L1 finalizes the resume point;
-// meanwhile the root L1's finalized block holds names the finalized block,
-// read once per L1 finalized block, again at the next step after a failed
-// read.
+// meanwhile the finalized block is the parent of the root L1's finalized
+// block holds, read once per L1 finalized block, again at the next step
+// after a failed read.
 func (f *Follower) finalize(ctx context.Context) error {
-	if err := f.deriver.OnFinalized(ctx, f.l1Finalized, f.scanned); err != nil {
+	if err := f.deriver.OnFinalized(ctx, f.l1Finalized); err != nil {
 		return err
 	}
 	if f.l2.RollupX != nil || f.l1Finalized == f.rootRead || f.deriver.Settles(f.l1Finalized) {
@@ -888,8 +891,8 @@ func (f *Follower) rewind(ctx context.Context, ancestor uint64) error {
 	if !errors.Is(err, deriver.ErrResumeReorged) {
 		return err
 	}
-	if f.cfg.Peers != nil {
-		return fmt.Errorf("%w: L1 reorg to block %d, the seed is at L1 block %d", ErrSeedReorged, ancestor, f.floor)
+	if f.cfg.Peers != nil && ancestor < f.floor {
+		return fmt.Errorf("%w: L1 reorg to block %d, below L1 block %d, finalized at boot", ErrSeedReorged, ancestor, f.floor)
 	}
 	f.logger.Info("[eez] L1 reorg dropped the resume point, resuming again", "ancestor", ancestor)
 	f.resumed = false
