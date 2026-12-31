@@ -696,8 +696,7 @@ func TestMergedCaplinIndexUsesOutputVersion(t *testing.T) {
 			dir := t.TempDir()
 			v := typ.Versions().Current
 			createTestSegmentFile(t, 0, 10_000, typ.Enum(), dir, v, log.New())
-			createTestSegmentFile(t, 0, 10_000, typ.Enum(), dir, v.BumpMinor(), log.New())
-			require.NoError(t, dir2.RemoveFile(filepath.Join(dir, typ.FileName(v.BumpMinor(), 0, 10_000))))
+			require.NoError(t, buildOneKeyIdx(t.Context(), filepath.Join(dir, typ.IdxFileName(v.BumpMinor(), 0, 10_000)), dir, log.New()))
 			s := NewDirtySegment(typ, v, 0, 10_000, false)
 			require.NoError(t, s.Open(dir))
 			defer s.close()

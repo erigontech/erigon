@@ -1317,21 +1317,6 @@ func snapshotFileNames(path string) ([]string, error) {
 	return names, nil
 }
 
-func CheckPrivateBeaconInstall(dir string, pending snaptype.FileInfo) error {
-	names, err := snapshotFileNames(dir)
-	if err != nil {
-		return err
-	}
-	for _, name := range names {
-		f, _, ok := snaptype.ParseFileName(dir, name)
-		if ok && f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks && f.Ext == ".seg" &&
-			f.From == pending.From && f.To == pending.To && f.Version.Greater(pending.Version) {
-			return fmt.Errorf("private beacon segment %s conflicts with %s", pending.Name(), name)
-		}
-	}
-	return nil
-}
-
 func privateBeaconVersions(dir string, names []string, files *snaptype.PrivateBeaconFiles) (map[Range]version.Version, error) {
 	blocks := snaptype.BeaconBlocks
 	local := make(map[Range]version.Version, len(files.Segments)+1)
@@ -1380,7 +1365,7 @@ func (s *VisibleSegment) CoversBeaconFile(f *snaptype.FileInfo) bool {
 	if s.From() > f.From || s.To() < f.To || s.From() == f.From && s.To() == f.To {
 		return false
 	}
-	return s.src.hasSlotIndex() && uint64(s.src.Count()) == s.To()-s.From()
+	return s.src.hasSlotIndex() && !hasWrongWordCount(s.src)
 }
 
 func (s *DirtySegment) hasSlotIndex() bool {
@@ -1470,10 +1455,8 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	var previous []previousSegment
 	if private != nil && private.Pending != nil {
 		for _, t := range s.enums {
-			s.dirty[t].Walk(func(segments []*DirtySegment) bool {
-				for _, sn := range segments {
-					previous = append(previous, previousSegment{sn, sn.IsIndexed(), sn.superseded})
-				}
+			s.dirty[t].Scan(func(sn *DirtySegment) bool {
+				previous = append(previous, previousSegment{sn, sn.IsIndexed(), sn.superseded})
 				return true
 			})
 		}
@@ -1539,7 +1522,7 @@ func (s *BaseRoSnapshots) checkPrivateCovers(files []snaptype.FileInfo) {
 				continue
 			}
 			part, ok := tree.Get(NewDirtySegment(f.Type, f.Version, f.From, f.To, false))
-			if ok && (!sn.hasSlotIndex() || uint64(sn.Count()) != sn.To()-sn.From() || !sn.validSlotOffsets(part)) {
+			if ok && (!sn.hasSlotIndex() || hasWrongWordCount(sn) || !sn.validSlotOffsets(part)) {
 				sn.superseded = true
 				break
 			}
@@ -1935,22 +1918,16 @@ func supersededEqualRangeVersions(list []snaptype.FileInfo) (kept, superseded []
 }
 
 func keepWithoutVisibleCover(v *View, keep, remove []snaptype.FileInfo, pending *snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
-	if len(remove) == 0 {
-		return keep, remove
-	}
 	keepNames := make(map[string]bool, len(keep))
 	for i := range keep {
 		keepNames[keep[i].Name()] = true
 	}
-	stillRemove := make([]snaptype.FileInfo, 0, len(remove))
+	stillRemove := remove[:0]
 	for i := range remove {
 		f := &remove[i]
 		cover, ok := v.Segment(f.Type, f.From)
-		if pending != nil && ok && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks && cover.CoversBeaconFile(pending) {
-			keep = append(keep, *f)
-			continue
-		}
-		if f.From == f.To || ok && cover.To() >= f.To && keepNames[cover.src.FileName()] && cover.src.indexesOnDisk() {
+		protected := pending != nil && ok && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks && cover.CoversBeaconFile(pending)
+		if !protected && (f.From == f.To || ok && cover.To() >= f.To && keepNames[cover.src.FileName()] && cover.src.indexesOnDisk()) {
 			stillRemove = append(stillRemove, *f)
 			continue
 		}

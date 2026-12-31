@@ -62,14 +62,11 @@ type PrivateBeaconFiles struct {
 	pendingHash string
 }
 
-func (files *PrivateBeaconFiles) MissingFirst() bool {
+func (files *PrivateBeaconFiles) missingFirst() bool {
 	if files.Legacy || len(files.Segments) != 0 {
 		return false
 	}
-	f := cmp.Or(files.Unverified, files.Pending)
-	if f == nil {
-		return false
-	}
+	f := files.Pending
 	entries, err := os.ReadDir(f.Dir())
 	if err != nil {
 		return false
@@ -87,11 +84,6 @@ type PrivateBeaconCache struct {
 	mu   sync.Mutex
 	info os.FileInfo
 	hash string
-}
-
-func ReadPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
-	var cache PrivateBeaconCache
-	return cache.Read(snapDir)
 }
 
 func (c *PrivateBeaconCache) Read(snapDir string) (*PrivateBeaconFiles, error) {
@@ -226,18 +218,11 @@ func PreparePrivateSegment(snapDir string, segment FileInfo) (*PrivateBeaconFile
 		}
 		return files, nil
 	}
-	if prev := files.Pending; prev != nil && prev.Name() != segment.Name() && !files.MissingFirst() {
+	if prev := files.Pending; prev != nil && prev.Name() != segment.Name() && !files.missingFirst() {
 		return nil, fmt.Errorf("private beacon segment %s is still pending", prev.Name())
 	}
 	files.Pending = &segment
 	return files, nil
-}
-
-func (files *PrivateBeaconFiles) CancelPrepare(snapDir string) error {
-	if files.pendingHash != "" || files.Legacy || len(files.Segments) != 0 {
-		return nil
-	}
-	return RemovePrivateMarker(snapDir)
 }
 
 func (files *PrivateBeaconFiles) WritePending(snapDir string) error {
@@ -253,13 +238,6 @@ func (files *PrivateBeaconFiles) FinishPending(snapDir string) error {
 	files.Segments = append(files.Segments, *files.Pending)
 	files.Pending = nil
 	return files.write(snapDir)
-}
-
-func RemovePrivateMarker(snapDir string) error {
-	if err := dir.RemoveFile(filepath.Join(snapDir, PrivateMarkerName)); err != nil {
-		return err
-	}
-	return dir.FsyncDir(snapDir)
 }
 
 func (files *PrivateBeaconFiles) write(snapDir string) error {
