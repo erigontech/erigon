@@ -348,10 +348,6 @@ func (c *Collector) Close() {
 // mergeSortFiles uses merge-sort to order the elements stored within the slice of providers,
 // regardless of ordering within the files the elements will be processed in order.
 // The first pass reads the first element from each of the providers and populates a heap with the key/value/provider index.
-// Later, the heap is popped to get the first element, the record is processed using the LoadFunc, and the provider is asked
-// for the next item, which is then added back to the heap.
-// The subsequent iterations pop the heap again and load up the provider associated with it to get the next element after processing LoadFunc.
-// this continues until all providers have reached their EOF.
 func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleLoadFunc, args TransformArgs) error {
 	for _, provider := range providers {
 		if err := provider.Wait(); err != nil {
@@ -359,17 +355,18 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 		}
 	}
 
-	h := &Heap{}
-	heapInit(h)
+	h := &Heap{elems: make([]*HeapElem, 0, len(providers))}
 	for i, provider := range providers {
 		if key, value, err := provider.Next(); err == nil {
-			heapPush(h, &HeapElem{key, value, i})
+			h.Push(&HeapElem{key, value, i})
 		} else /* we must have at least one entry per file */ {
 			eee := fmt.Errorf("%s: error reading first readers: n=%d current=%d provider=%s err=%w",
 				logPrefix, len(providers), i, provider, err)
 			panic(eee)
 		}
 	}
+	heapInit(h)
+	var repeated bool
 
 	var prevK, prevV []byte
 
@@ -383,7 +380,7 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 			}
 		}
 
-		element := heapPop(h)
+		element := h.elems[0]
 		provider := providers[element.TimeIdx]
 
 		// SortableOldestAppearedBuffer must guarantee that only 1 oldest value of key will appear
@@ -416,10 +413,19 @@ func mergeSortFiles(logPrefix string, providers []dataProvider, loadFunc simpleL
 		}
 
 		var err error
-		if element.Key, element.Value, err = provider.Next(); err == nil {
-			heapPush(h, element)
-		} else if !errors.Is(err, io.EOF) {
-			return fmt.Errorf("%s: error while reading next element from disk: %w", logPrefix, err)
+		if element.Key, element.Value, err = provider.Next(); err != nil {
+			if !errors.Is(err, io.EOF) {
+				return fmt.Errorf("%s: error while reading next element from disk: %w", logPrefix, err)
+			}
+			h.Swap(0, h.Len()-1)
+			h.Pop()
+		}
+		if h.Len() > 1 {
+			if repeated && !h.Less(1, 0) && (h.Len() == 2 || !h.Less(2, 0)) {
+				continue
+			}
+			down(h, 0)
+			repeated = h.elems[0] == element
 		}
 	}
 

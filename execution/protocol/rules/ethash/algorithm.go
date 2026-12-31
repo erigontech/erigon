@@ -32,8 +32,6 @@ import (
 
 	"golang.org/x/crypto/sha3"
 
-	keccak "github.com/erigontech/fastkeccak"
-
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
@@ -143,18 +141,6 @@ func seedHash(block uint64) []byte {
 		copy(seed, h[:])
 	}
 
-	return seed
-}
-
-func seedHashOld(block uint64) []byte {
-	seed := make([]byte, 32)
-	if block < epochLength {
-		return seed
-	}
-	keccak256 := makeHasher(keccak.NewFastKeccak())
-	for i := 0; i < int(block/epochLength); i++ {
-		keccak256(seed, seed)
-	}
 	return seed
 }
 

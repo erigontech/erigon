@@ -79,18 +79,26 @@ func (overloadedGraphQLAPI) GasPrice(context.Context) (string, error) {
 	return "", kv.ErrReadTxLimitExceeded
 }
 
+func (overloadedGraphQLAPI) GetChainID(context.Context) (*uint256.Int, error) {
+	return nil, kv.ErrReadTxLimitExceeded
+}
+
 func TestGraphQLReadTxLimitIsServiceUnavailable(t *testing.T) {
 	t.Parallel()
 
 	h := CreateHandler([]rpc.API{{Service: overloadedGraphQLAPI{}}})
-	query := `{"query":"{gasPrice}"}`
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(query))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	for _, field := range []string{"gasPrice", "chainID"} {
+		t.Run(field, func(t *testing.T) {
+			query := `{"query":"{` + field + `}"}`
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(query))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			require.Equal(t, "1", rec.Header().Get("Retry-After"))
+		})
+	}
 }
 
 func queryGraphQL(m *execmoduletester.ExecModuleTester, txPool txpoolproto.TxpoolClient) func(t *testing.T, q string) string {
@@ -198,6 +206,71 @@ func TestGraphQLTransactionAccountsOfOrphanedBlock(t *testing.T) {
 		query(t, byHash(orphan, `transactions{from{address} to{address}}`)))
 	for _, account := range []string{"from", "to"} {
 		require.Contains(t, query(t, byHash(orphan, `transactions{`+account+`{balance}}`)), orphan.Hash().Hex()[2:]+" is not currently canonical")
+	}
+}
+
+func TestGraphQLRejectsMalformedHash(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(txn) })
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	query := queryGraphQL(m, nil)
+
+	for field, hash := range map[string]string{"transaction": txn.Hash().Hex(), "block": chain.Blocks[0].Hash().Hex()} {
+		require.JSONEq(t, `{"data":{"`+field+`":{"hash":"`+hash+`"}}}`, query(t, `{`+field+`(hash:"`+hash+`"){hash}}`))
+		for name, malformed := range map[string]string{
+			"too long":  "0xff" + hash[2:],
+			"too short": "0x" + hash[4:],
+			"no prefix": hash[2:],
+			"no digits": "0x",
+			"empty":     "",
+			"not hex":   "0xzz" + hash[4:],
+		} {
+			t.Run(field+"/"+name, func(t *testing.T) {
+				got := query(t, `{`+field+`(hash:"`+malformed+`"){hash}}`)
+				require.Contains(t, got, `"message":"invalid `+field+` hash \"`+malformed+`\": `)
+				require.Contains(t, got, `"data":{"`+field+`":null}`)
+			})
+		}
+	}
+}
+
+func TestGraphQLLogsRejectMalformedTopic(t *testing.T) {
+	t.Parallel()
+
+	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
+	query := queryGraphQL(m, nil)
+
+	// Block 10 emits one log.
+	block := chain.Blocks[9]
+	logs := func(topic string) map[string]string {
+		filter := `topics:[["` + topic + `"]]`
+		return map[string]string{
+			"top level": `{logs(filter:{fromBlock:10,toBlock:10,` + filter + `}){topics}}`,
+			"block":     byHash(block, `logs(filter:{`+filter+`}){topics}`),
+		}
+	}
+	var res struct {
+		Data struct {
+			Block struct{ Logs []struct{ Topics []string } }
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(query(t, byHash(block, `logs(filter:{}){topics}`))), &res))
+	require.Len(t, res.Data.Block.Logs, 1)
+	topic := res.Data.Block.Logs[0].Topics[0]
+
+	for name, q := range logs(topic) {
+		got := query(t, q)
+		require.Contains(t, got, `"topics":["`+topic+`"`, name)
+		require.NotContains(t, got, "errors", name)
+	}
+	malformed := "0xff" + topic[2:]
+	for name, q := range logs(malformed) {
+		require.Contains(t, query(t, q), `"message":"invalid topic \"`+malformed+`\": `, name)
 	}
 }
 
