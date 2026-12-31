@@ -35,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/misc"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -151,7 +153,7 @@ func (g *runAheadGetter) GetCodeSize(addr []byte, txNum uint64) (int, bool, erro
 func heavyTxns(txns types.Transactions) types.Transactions {
 	var heavy types.Transactions
 	for _, txn := range txns {
-		if txn.GetTo() != nil && txn.GetGasLimit() >= runAheadMinGas {
+		if gas := txn.GetGasLimit(); txn.GetTo() != nil && gas >= runAheadMinGas && gas <= params.MaxTxnGasLimit {
 			heavy = append(heavy, txn)
 		}
 	}
@@ -167,6 +169,11 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 	if len(heavy) == 0 {
 		return nil
 	}
+	if header.ExcessBlobGas != nil {
+		if _, err := misc.GetBlobGasPrice(bra.runAhead.config, *header.ExcessBlobGas, header.Time); err != nil {
+			return nil
+		}
+	}
 	start := time.Now()
 	queue := make(chan runAheadKey, runAheadQueue)
 	var next, rounds, loaded atomic.Int64
@@ -174,7 +181,7 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 	runners, runCtx := errgroup.WithContext(ctx)
 	for range min(runAheadWorkers, workers, len(heavy)) {
 		runners.Go(func() error {
-			return db.ViewTemporal(runCtx, func(tx kv.TemporalTx) error {
+			err := db.ViewTemporal(runCtx, func(tx kv.TemporalTx) error {
 				for i := int(next.Add(1) - 1); i < len(heavy); i = int(next.Add(1) - 1) {
 					n, err := bra.runHeavyTxn(runCtx, tx, header, heavy[i], queue)
 					rounds.Add(int64(n))
@@ -184,39 +191,59 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 				}
 				return nil
 			})
+			if errors.Is(err, kv.ErrReadTxLimitExceeded) {
+				return nil
+			}
+			return err
 		})
 	}
-	var loaders errgroup.Group
+	errs := make([]error, min(runAheadLoaders, workers))
+	var loaders sync.WaitGroup
 	var alive atomic.Int64
-	alive.Store(int64(min(runAheadLoaders, workers)))
-	for range alive.Load() {
-		loaders.Go(func() error {
-			defer func() {
-				if alive.Add(-1) == 0 {
-					for k := range queue {
-						k.loads.Done()
-					}
-				}
-			}()
-			return db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
-				getter := readAheadGetter(tx, bra.stateCache, true)
+	alive.Store(int64(len(errs)))
+	for i := range errs {
+		loaders.Go(func() {
+			errs[i] = bra.loadRunAheadKeys(ctx, db, queue, &loaded)
+			if alive.Add(-1) == 0 {
 				for k := range queue {
-					err := loadRunAheadKey(ctx, getter, k)
 					k.loads.Done()
-					if err != nil {
-						return err
-					}
-					loaded.Add(1)
 				}
-				return nil
-			})
+			}
 		})
 	}
 	err := runners.Wait()
 	close(queue)
-	err = firstFailure(err, loaders.Wait())
+	loaders.Wait()
+	err = firstFailure(err, firstFailure(errs...))
 	log.Debug("[run ahead] payload", "blockNum", header.Number.Uint64(), "txs", len(heavy), "rounds", rounds.Load(), "loaded", loaded.Load(), "elapsed", time.Since(start), "err", err)
 	return err
+}
+
+func (bra *BlockReadAheader) loadRunAheadKeys(ctx context.Context, db kv.TemporalRoDB, queue chan runAheadKey, loaded *atomic.Int64) error {
+	k, ok := <-queue
+	if !ok {
+		return nil
+	}
+	tx, err := db.BeginTemporalRo(ctx)
+	if err != nil {
+		select {
+		case queue <- k:
+		default:
+			k.loads.Done()
+		}
+		return err
+	}
+	defer tx.Rollback()
+	getter := readAheadGetter(tx, bra.stateCache, true)
+	for ; ok; k, ok = <-queue {
+		err := loadRunAheadKey(ctx, getter, k)
+		k.loads.Done()
+		if err != nil {
+			return err
+		}
+		loaded.Add(1)
+	}
+	return nil
 }
 
 func loadRunAheadKey(ctx context.Context, getter execctxapi.StateGetter, k runAheadKey) error {
@@ -230,7 +257,19 @@ func loadRunAheadKey(ctx context.Context, getter execctxapi.StateGetter, k runAh
 	return err
 }
 
+func copyTxn(txn types.Transaction) (types.Transaction, error) {
+	var encoded bytes.Buffer
+	if err := txn.MarshalBinary(&encoded); err != nil {
+		return nil, err
+	}
+	return types.DecodeTransaction(encoded.Bytes())
+}
+
 func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, header *types.Header, txn types.Transaction, queue chan<- runAheadKey) (rounds int, err error) {
+	txn, err = copyTxn(txn)
+	if err != nil {
+		return 0, nil
+	}
 	populating, ok := readAheadGetter(tx, bra.stateCache, true).(*cachePopulatingGetter)
 	if !ok {
 		return 0, nil

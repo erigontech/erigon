@@ -473,8 +473,7 @@ func warmBALStateTask(ctx context.Context, stateReader *state.ReaderV3, account 
 }
 
 // warmBody warms state for all transactions in a body using multiple workers.
-// It reads: To accounts, To account code, To account storage from access lists,
-// the accounts the block credits, and block-level access lists. Each worker creates its own transaction.
+// Each worker creates its own transaction.
 // AddHeaderAndBody permits only one warmBody at a time; concurrent requests
 // skip warming.
 func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *types.Header, body *types.Body, bal types.BlockAccessList, workers int) {

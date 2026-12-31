@@ -18,6 +18,10 @@ package exec
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"errors"
+	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -44,6 +49,18 @@ type runAheadContract struct {
 	addr  common.Address
 	code  []byte
 	slots [][]byte
+}
+
+var runAheadKeyPair = func() *ecdsa.PrivateKey {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		panic(err)
+	}
+	return key
+}()
+
+func (c runAheadContract) account() []byte {
+	return accounts.SerialiseV3(&accounts.Account{Nonce: uint64(c.addr[19]), CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(c.code))})
 }
 
 func runAheadClone(i int) common.Address { return common.Address{17: 1, 19: byte(i)} }
@@ -93,15 +110,14 @@ func cloneLoopContracts() []runAheadContract {
 	return contracts
 }
 
-func runAheadStored(contracts []runAheadContract) (accountKeys []string, slots map[string][]byte) {
-	slots = map[string][]byte{}
+func runAheadSlots(contracts []runAheadContract) map[string][]byte {
+	slots := map[string][]byte{}
 	for i, contract := range contracts {
-		accountKeys = append(accountKeys, string(contract.addr[:]))
 		for j, slot := range contract.slots {
 			slots[string(append(contract.addr[:], slot...))] = []byte{byte(i + 1), byte(j + 1)}
 		}
 	}
-	return accountKeys, slots
+	return slots
 }
 
 func newRunAheadDB(t *testing.T, contracts []runAheadContract) (kv.TemporalRoDB, *BlockReadAheader, *cache.StateCache) {
@@ -114,14 +130,13 @@ func newRunAheadDB(t *testing.T, contracts []runAheadContract) (kv.TemporalRoDB,
 	domains.BindStateCache(stateCache)
 	domains.SetTxNum(10)
 	sender := accounts.SerialiseV3(&accounts.Account{Balance: *uint256.NewInt(1_000_000_000_000_000)})
-	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, mempoolWarmupFrom[:], sender, 10, nil))
+	from := crypto.PubkeyToAddress(runAheadKeyPair.PublicKey)
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, from[:], sender, 10, nil))
 	for _, contract := range contracts {
-		account := accounts.SerialiseV3(&accounts.Account{CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(contract.code))})
-		require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, contract.addr[:], account, 10, nil))
+		require.NoError(t, domains.DomainPut(kv.AccountsDomain, rwTx, contract.addr[:], contract.account(), 10, nil))
 		require.NoError(t, domains.DomainPut(kv.CodeDomain, rwTx, contract.addr[:], contract.code, 10, nil))
 	}
-	_, slots := runAheadStored(contracts)
-	for key, value := range slots {
+	for key, value := range runAheadSlots(contracts) {
 		require.NoError(t, domains.DomainPut(kv.StorageDomain, rwTx, []byte(key), value, 10, nil))
 	}
 	require.NoError(t, domains.Commit(t.Context(), rwTx))
@@ -132,17 +147,18 @@ func newRunAheadDB(t *testing.T, contracts []runAheadContract) (kv.TemporalRoDB,
 	return db, bra, stateCache
 }
 
-func runAheadPayload(gas uint64) (*types.Header, *types.Body) {
+func runAheadPayload(t *testing.T, gas uint64) (*types.Header, *types.Body) {
+	t.Helper()
 	header := mempoolWarmupChild(&types.Header{Number: *uint256.NewInt(1), GasLimit: 30_000_000})
 	header.BaseFee, header.ExcessBlobGas = uint256.NewInt(1), new(uint64)
-	txn := types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), nil)
-	txn.SetSender(accounts.InternAddress(mempoolWarmupFrom))
+	txn, err := types.SignTx(types.NewTransaction(0, mempoolWarmupTo, new(uint256.Int), gas, uint256.NewInt(1), nil), *types.LatestSignerForChainID(nil), runAheadKeyPair)
+	require.NoError(t, err)
 	return header, &types.Body{Transactions: types.Transactions{txn}}
 }
 
-func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas uint64) {
+func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas uint64) types.Transaction {
 	t.Helper()
-	header, body := runAheadPayload(gas)
+	header, body := runAheadPayload(t, gas)
 	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 		bra.AddHeaderAndBody(t.Context(), db, tx, header, body)
 		return nil
@@ -151,6 +167,7 @@ func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas ui
 	defer cancel()
 	bra.WaitForWarmup(waitCtx)
 	require.NoError(t, waitCtx.Err(), "the warmup must end")
+	return body.Transactions[0]
 }
 
 func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
@@ -166,7 +183,7 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, tc.contracts)
-			header, body := runAheadPayload(10_000_000)
+			header, body := runAheadPayload(t, 10_000_000)
 			queue := make(chan runAheadKey, runAheadQueue)
 			asked := map[kv.Domain]int{}
 			done := make(chan struct{})
@@ -198,54 +215,127 @@ func TestRunAheadLoadsStoredValues(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			db, bra, stateCache := newRunAheadDB(t, contracts)
 			slow := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onRead: func([]byte, kv.GetLatestOptions) { time.Sleep(time.Millisecond) }}
-			warmPayload(t, slow, bra, 10_000_000)
-			accountKeys, slots := runAheadStored(contracts)
-			for key, want := range slots {
+			txn := warmPayload(t, slow, bra, 10_000_000)
+			_, ok := txn.GetSender()
+			require.False(t, ok, "the run must not write to the transactions of the block")
+			for key, want := range runAheadSlots(contracts) {
 				got, ok := stateCache.View(nil).Get(kv.StorageDomain, []byte(key))
 				require.True(t, ok, "slot %x", key)
 				require.Equal(t, want, got, "the cache must hold the stored value, not a guess")
 			}
-			for i, key := range accountKeys {
-				got, ok := stateCache.View(nil).Get(kv.AccountsDomain, []byte(key))
-				require.True(t, ok, "account %x", key)
-				code, ok := stateCache.View(nil).GetCodeByAddressHash([]byte(key))
-				require.True(t, ok, "code of %x", key)
-				require.Equal(t, contracts[i].code, code)
-				require.Equal(t, accounts.InternCodeHash(crypto.Keccak256Hash(contracts[i].code)).Value(), common.Hash(accounts.DeserialiseV3CodeHash(got)))
+			for _, contract := range contracts {
+				got, ok := stateCache.View(nil).Get(kv.AccountsDomain, contract.addr[:])
+				require.True(t, ok, "account %x", contract.addr)
+				require.Equal(t, contract.account(), got, "the cache must hold the stored account, not a guess")
+				code, ok := stateCache.View(nil).GetCodeByAddressHash(contract.addr[:])
+				require.True(t, ok, "code of %x", contract.addr)
+				require.Equal(t, contract.code, code)
 			}
 		})
 	}
 }
 
-func TestRunAheadSkipsLightTransactions(t *testing.T) {
-	db, bra, stateCache := newRunAheadDB(t, slotLoopContracts())
-	warmPayload(t, db, bra, runAheadMinGas-1)
-	_, slots := runAheadStored(slotLoopContracts())
+func loadedRunAheadSlots(stateCache *cache.StateCache, contracts []runAheadContract) (loaded, total int) {
+	slots := runAheadSlots(contracts)
 	for key := range slots {
-		_, ok := stateCache.View(nil).Get(kv.StorageDomain, []byte(key))
-		require.False(t, ok, "slot %x", key)
+		if _, ok := stateCache.View(nil).Get(kv.StorageDomain, []byte(key)); ok {
+			loaded++
+		}
 	}
+	return loaded, len(slots)
+}
+
+func TestRunAheadSkipsTransactionsOutsideGasRange(t *testing.T) {
+	contracts := slotLoopContracts()
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	bra.SetRunAhead(nil, chain.TestChainBerlinConfig, nil)
+	for _, gas := range []uint64{runAheadMinGas - 1, params.MaxTxnGasLimit + 1} {
+		header, body := runAheadPayload(t, gas)
+		require.NoError(t, bra.runHeavyTxns(t.Context(), db, header, body.Transactions, 4))
+		loaded, _ := loadedRunAheadSlots(stateCache, contracts)
+		require.Zero(t, loaded, "gas limit %d", gas)
+	}
+}
+
+func TestRunAheadSkipsHeaderWithoutBlobGasPrice(t *testing.T) {
+	contracts := slotLoopContracts()
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	header, body := runAheadPayload(t, 10_000_000)
+	*header.ExcessBlobGas = math.MaxUint64
+	require.NotPanics(t, func() {
+		require.NoError(t, bra.runHeavyTxns(t.Context(), db, header, body.Transactions, 4))
+	})
+	loaded, _ := loadedRunAheadSlots(stateCache, contracts)
+	require.Zero(t, loaded)
 }
 
 func TestRunAheadWithFewReadTransactions(t *testing.T) {
 	contracts := slotLoopContracts()
 	db, bra, stateCache := newRunAheadDB(t, contracts)
-	header, body := runAheadPayload(10_000_000)
-	_, slots := runAheadStored(contracts)
+	header, body := runAheadPayload(t, 10_000_000)
 	for i := range int64(200) {
 		stateCache.Applier().Clear()
-		limited := &mempoolWarmupReadDB{TemporalRoDB: db, maxTxs: 1 + i%4}
-		require.ErrorIs(t, bra.runHeavyTxns(t.Context(), limited, header, body.Transactions, 4), kv.ErrReadTxLimitExceeded)
-		require.Zero(t, limited.open.Load())
-		loaded := 0
-		for key := range slots {
-			if _, ok := stateCache.View(nil).Get(kv.StorageDomain, []byte(key)); ok {
-				loaded++
+		var blocking atomic.Int64
+		limited := &mempoolWarmupReadDB{TemporalRoDB: db, maxTxs: 1 + i%4, onBegin: func(ctx context.Context) error {
+			if !kv.IsNonBlockingAcquire(ctx) {
+				blocking.Add(1)
 			}
+			return nil
+		}}
+		if err := bra.runHeavyTxns(t.Context(), limited, header, body.Transactions, 4); err != nil {
+			require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
 		}
-		if loaded > 1 {
-			require.Equal(t, len(slots), loaded, "a loader without a read transaction must leave the keys to the others")
+		require.Zero(t, limited.open.Load())
+		require.Zero(t, blocking.Load(), "the run must not wait for a read transaction")
+		if loaded, total := loadedRunAheadSlots(stateCache, contracts); limited.maxTxs > 1 {
+			require.Equal(t, total, loaded, "a loader without a read transaction must leave the keys to the others")
 		}
+	}
+}
+
+func TestRunAheadRunsOnWithoutARefusedRunner(t *testing.T) {
+	contracts := slotLoopContracts()
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	header, body := runAheadPayload(t, 10_000_000)
+	body.Transactions = append(body.Transactions, body.Transactions[0])
+	for range 50 {
+		stateCache.Applier().Clear()
+		var begun atomic.Int64
+		limited := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onBegin: func(context.Context) error {
+			if begun.Add(1) == 2 {
+				return kv.ErrReadTxLimitExceeded
+			}
+			return nil
+		}, onRead: func([]byte, kv.GetLatestOptions) { time.Sleep(10 * time.Microsecond) }}
+		if err := bra.runHeavyTxns(t.Context(), limited, header, body.Transactions, 4); err != nil {
+			require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+		}
+		loaded, total := loadedRunAheadSlots(stateCache, contracts)
+		require.Equal(t, total, loaded, "a refused runner must not stop the other one")
+	}
+}
+
+func TestRunAheadEndsOnLoaderReadError(t *testing.T) {
+	contracts := slotLoopContracts()
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	header, body := runAheadPayload(t, 10_000_000)
+	failed := errors.New("read failed")
+	for i, slot := range []int{runAheadItems - 2, runAheadItems / 2, 0, runAheadItems - 2, runAheadItems - 2, runAheadItems - 2} {
+		stateCache.Applier().Clear()
+		maxTxs := int64(0)
+		if i > 2 {
+			maxTxs = 2
+		}
+		broken := &mempoolWarmupReadDB{TemporalRoDB: db, maxTxs: maxTxs, domain: kv.StorageDomain, readErr: failed, errKey: append(mempoolWarmupTo[:], contracts[0].slots[slot]...)}
+		done := make(chan error, 1)
+		go func() { done <- bra.runHeavyTxns(t.Context(), broken, header, body.Transactions, 4) }()
+		select {
+		case err := <-done:
+			require.ErrorIs(t, err, failed, "a refused loader must not hide the failed read")
+		case <-time.After(20 * time.Second):
+			t.Fatal("a failed read must not leave the run waiting")
+		}
+		require.Zero(t, broken.open.Load())
 	}
 }
 
@@ -266,10 +356,14 @@ func TestRunAheadCancelStopsRunningTransaction(t *testing.T) {
 	p, loop := program.New().Jumpdest()
 	db, bra, _ := newRunAheadDB(t, []runAheadContract{{addr: mempoolWarmupTo, code: p.Jump(loop).Bytes()}})
 	bra.SetRunAhead(nil, chain.TestChainBerlinConfig, nil)
-	header, body := runAheadPayload(gas)
+	header, body := runAheadPayload(t, gas)
 	header.GasLimit = gas
 	ctx, cancel := context.WithCancel(t.Context())
 	timer := time.AfterFunc(50*time.Millisecond, cancel)
-	require.ErrorIs(t, bra.runHeavyTxns(ctx, db, header, body.Transactions, 4), context.Canceled)
+	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		_, err := bra.runHeavyTxn(ctx, tx, header, body.Transactions[0], nil)
+		require.ErrorIs(t, err, context.Canceled)
+		return nil
+	}))
 	require.False(t, timer.Stop(), "the transaction must run until the cancel")
 }
