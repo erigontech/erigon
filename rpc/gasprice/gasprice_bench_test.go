@@ -23,52 +23,51 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/rpc/gasprice"
+	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
+	"github.com/erigontech/erigon/rpc/jsonrpc"
 )
 
-func BenchmarkHeapPercentile_N20(b *testing.B) {
-	testData := make([][]*uint256.Int, iterations)
-	for i := range iterations {
-		testData[i] = generateUint256Slice(sliceSizeSmall)
-	}
-
-	for b.Loop() {
-		for j := range iterations {
-			values := copyUint256Slice(testData[j])
-			_ = heapPercentile(values, percentile)
-		}
-	}
+type countedSenderTx struct {
+	types.Transaction
+	calls *int
 }
 
-func BenchmarkKthPercentile_N20(b *testing.B) {
-	testData := make([][]*uint256.Int, iterations)
-	for i := range iterations {
-		testData[i] = generateUint256Slice(sliceSizeSmall)
-	}
-
-	for b.Loop() {
-		for j := range iterations {
-			values := copyUint256Slice(testData[j])
-			index := (len(values) - 1) * percentile / 100
-			_ = findKthUint256(values, index)
-		}
-	}
+func (tx countedSenderTx) GetSender() (accounts.Address, bool) {
+	*tx.calls++
+	return tx.Transaction.GetSender()
 }
 
-func BenchmarkHeapPercentile(b *testing.B) {
-	testData := generateUint256Slice(sliceSizeLarge)
-
-	for b.Loop() {
-		values := copyUint256Slice(testData)
-		_ = heapPercentile(values, percentile)
-	}
-}
-
-func BenchmarkKthPercentile(b *testing.B) {
-	testData := generateUint256Slice(sliceSizeLarge)
-
-	for b.Loop() {
-		values := copyUint256Slice(testData)
-		index := (len(values) - 1) * percentile / 100
-		_ = findKthUint256(values, index)
+func BenchmarkSuggestTipCapBlock(b *testing.B) {
+	for _, order := range tipOrders {
+		b.Run(order, func(b *testing.B) {
+			backend := tipSampleChain(order)
+			cache := jsonrpc.NewGasPriceCache()
+			oracle := gasprice.NewOracle(backend, gaspricecfg.Config{Blocks: 1, Percentile: 50}, cache, nil, log.New())
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				cache.SetLatest(common.Hash{}, nil)
+				if _, err := oracle.SuggestTipCap(ctx); err != nil {
+					b.Fatal(err)
+				}
+			}
+			calls := 0
+			txs := backend.blocks[1].Transactions()
+			for i, tx := range txs {
+				txs[i] = countedSenderTx{tx, &calls}
+			}
+			cache.SetLatest(common.Hash{}, nil)
+			tip, err := oracle.SuggestTipCap(ctx)
+			require.NoError(b, err)
+			require.Equal(b, uint256.NewInt(3), tip)
+			b.ReportMetric(float64(calls), "senders/op")
+		})
 	}
 }

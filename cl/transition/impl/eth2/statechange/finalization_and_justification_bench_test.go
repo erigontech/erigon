@@ -27,7 +27,7 @@ import (
 )
 
 func BenchmarkTargetBalances2400k(b *testing.B) {
-	s := newRewardsTestState(b, 2_400_000)
+	s := newRewardsTestState(b, mainnetValidators())
 	upgradeTo(b, s, clparams.FuluVersion)
 	b.ReportAllocs()
 	for b.Loop() {
@@ -37,7 +37,7 @@ func BenchmarkTargetBalances2400k(b *testing.B) {
 }
 
 func BenchmarkTargetBalancesWarmCache2400k(b *testing.B) {
-	s := newRewardsTestState(b, 2_400_000)
+	s := newRewardsTestState(b, mainnetValidators())
 	upgradeTo(b, s, clparams.FuluVersion)
 	require.NoError(b, ProcessJustificationBitsAndFinality(s, nil))
 	b.ReportAllocs()
@@ -48,7 +48,7 @@ func BenchmarkTargetBalancesWarmCache2400k(b *testing.B) {
 
 func benchmarkAttestationParticipation(b *testing.B, warmCache bool) {
 	const attesters = 30_000
-	s := newRewardsTestState(b, 2_400_000)
+	s := newRewardsTestState(b, mainnetValidators())
 	upgradeTo(b, s, clparams.FuluVersion)
 	cfg := s.BeaconConfig()
 	perm := rand.New(rand.NewSource(1)).Perm(s.ValidatorLength())

@@ -24,9 +24,11 @@ import (
 	"github.com/erigontech/erigon/rpc"
 )
 
+var errNoEthAPI = errors.New("no connection to the Erigon server or `eth` namespace isn't enabled")
+
 func checkBlockNumber(ctx context.Context, blockNumber rpc.BlockNumber, api EthAPI) error {
 	if api == nil {
-		return errors.New("no connection to the Erigon server or `eth` namespace isn't enabled")
+		return errNoEthAPI
 	}
 	data, err := api.GetBlockByNumber(ctx, blockNumber, false)
 	if err != nil {

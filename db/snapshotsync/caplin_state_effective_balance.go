@@ -57,8 +57,8 @@ func EffectiveBalanceDiffRequired(cfg *clparams.BeaconChainConfig, slot uint64, 
 
 // requireEffectiveBalanceRows fails a dump of a ValidatorEffectiveBalance range that has a required row missing.
 // SlotData comes from the visible segments first: the DB rows of a frozen range are pruned.
-func (s *CaplinStateSnapshots) requireEffectiveBalanceRows(view *CaplinStateView, getter KeyValueGetter) KeyValueGetter {
-	cfg, dbSlotData := s.snapshotTypes.Config, s.snapshotTypes.KeyValueGetters[kv.SlotData]
+func (s *CaplinStateSnapshots) requireEffectiveBalanceRows(view *CaplinStateView, getter, dbSlotData KeyValueGetter) KeyValueGetter {
+	cfg := s.snapshotTypes.Config
 	if cfg == nil || dbSlotData == nil {
 		return getter
 	}

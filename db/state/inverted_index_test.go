@@ -2218,6 +2218,56 @@ func TestInvertedIndexChunkLayout(t *testing.T) {
 	require.Error(t, err, "odd deltas length")
 }
 
+func TestInvertedIndex_IdxRange_Limit(t *testing.T) {
+	t.Parallel()
+	db, ii, _ := filledInvIndexOfSize(t, 60, 16, 15)
+	tx := beginRo(t, db)
+	for step := range kv.Step(3) {
+		require.NoError(t, ii.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	require.Len(t, ic.files, 3)
+	key := binary.BigEndian.AppendUint64(nil, 15)
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		for _, limit := range []int{0, 1, 2, -1, -2} {
+			t.Run(fmt.Sprintf("asc=%t/limit=%d", asc, limit), func(t *testing.T) {
+				want := func(txs uint64) []uint64 {
+					values := filledInvIndexRange(15, txs, -1, -1, asc)
+					if limit >= 0 {
+						return values[:limit]
+					}
+					return values
+				}
+				files, err := ic.iterateRangeOnFiles(key, -1, -1, asc, limit)
+				require.NoError(t, err)
+				defer files.Close()
+				streamtest.ExpectEqualU64(t, stream.Array(want(47)), files)
+				if limit == 0 {
+					assert.Nil(t, files.seqIt)
+				} else if limit > 0 {
+					assert.Len(t, files.files, len(ic.files)-limit)
+				}
+
+				roTx := &prefetchIndexReadTx{Tx: tx, cursor: &prefetchIndexCursor{}}
+				it, err := ic.IdxRange(key, -1, -1, asc, limit, roTx)
+				require.NoError(t, err)
+				defer it.Close()
+				streamtest.ExpectEqualU64(t, stream.Array(want(60)), it)
+				if limit == 0 {
+					require.Zero(t, roTx.cursor.prefetchSeeks.Load())
+				}
+			})
+		}
+		from, to := 1, 0
+		if !asc {
+			from, to = to, from
+		}
+		_, err := ic.IdxRange(key, from, to, asc, 0, tx)
+		require.Error(t, err)
+	}
+}
+
 func TestInvertedIndex_IdxRange_Seek(t *testing.T) {
 	t.Parallel()
 	db, ii, txs := filledInvIndexOfSize(t, 512, 16, 7)
