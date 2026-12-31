@@ -38,9 +38,9 @@ jobs:
           sparse-checkout: /.github/workflows/changes.yml
 
       - id: queue
-        if: github.event_name == 'merge_group'
+        if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && github.event.pull_request.number == 28943)
         env:
-          BASE_REF: ${{ github.event.merge_group.base_ref }}
+          BASE_REF: ${{ github.event.merge_group.base_ref || format('refs/heads/{0}', github.base_ref) }}
           GH_TOKEN: ${{ github.token }}
         run: |
           if [[ "$BASE_REF" == refs/heads/?* ]] && strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
