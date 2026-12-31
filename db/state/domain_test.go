@@ -3866,6 +3866,10 @@ func TestDomain_HistoryCoverageStart(t *testing.T) {
 		require.NotEmpty(t, dc.ht.files)
 		dc.ht.iit.files = nil
 		require.Equal(t, dc.files.EndTxNum(), dc.HistoryCoverageStart())
+
+		start, err := dc.HistoryStartFrom(tx)
+		require.NoError(t, err)
+		require.Equal(t, dc.files.EndTxNum(), start)
 	})
 }
 
