@@ -313,10 +313,12 @@ func (c *PagedWriter) initWorkers() {
 	c.pendingResults = make(map[int]*pageResult, queueDepth)
 	c.eg, c.egCtx = errgroup.WithContext(c.ctx)
 
-	workerEg, workerCtx := errgroup.WithContext(c.egCtx)
+	// Workers share egCtx: a child context is cancelled after its parent, so a worker
+	// could see workCh closed and return nil.
+	var workerEg errgroup.Group
 	for range c.numWorkers {
 		workerEg.Go(func() error {
-			return c.compressionWorker(workerCtx)
+			return c.compressionWorker(c.egCtx)
 		})
 	}
 	c.eg.Go(func() error {
@@ -355,12 +357,12 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return ctx.Err() // channel closed
+				return context.Cause(ctx) // channel closed
 			}
 			processItem(item)
 
 		case <-ctx.Done():
-			return ctx.Err()
+			return context.Cause(ctx)
 		}
 	}
 }
@@ -460,6 +462,11 @@ func (c *PagedWriter) writePage() error {
 	if len(c.kLengths) == 0 {
 		return nil
 	}
+	// Once the group is cancelled, workCh may be closed: a send would panic.
+	if c.egCtx.Err() != nil {
+		c.resetPage()
+		return c.abort()
+	}
 
 	item := getPageWorkItem()
 
@@ -476,11 +483,21 @@ func (c *PagedWriter) writePage() error {
 
 	select {
 	case c.workCh <- item:
-		return nil
+		// The send can win over a cancellation. The page may then never be written.
+		if c.egCtx.Err() == nil {
+			return nil
+		}
 	case <-c.egCtx.Done():
 		putPageWorkItem(item)
-		return context.Cause(c.egCtx)
 	}
+	return c.abort()
+}
+
+// abort returns why the group was cancelled. It waits for the reducer first, so the caller
+// can close the parent.
+func (c *PagedWriter) abort() error {
+	c.stopWorkers() //nolint:errcheck
+	return context.Cause(c.egCtx)
 }
 
 func (c *PagedWriter) Add(k, v []byte) (err error) {
