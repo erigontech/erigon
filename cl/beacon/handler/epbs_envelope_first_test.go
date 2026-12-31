@@ -750,7 +750,15 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 					f.forkchoice.RecordExecutionPayloadArrival(f.root, f.slot, time.Now())
 				}
 				want := http.StatusBadRequest
+				reads := 0
 				if tc.claimErr != nil {
+					f.forkchoice.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+						reads++
+						return stored, nil
+					}
+					f.forkchoice.RememberEnvelopeArrivalFunc = func(*cltypes.SignedExecutionPayloadEnvelope, time.Time) {
+						t.Error("a successful admission read must not queue another disk read")
+					}
 					f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 						store()
 						return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, tc.claimErr
@@ -763,6 +771,9 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 					f.failImport(tc.importErr)
 				}
 				response := f.postAllBlobs(false, "?broadcast_validation=consensus")
+				if tc.claimErr != nil {
+					require.Equal(t, 1, reads)
+				}
 				require.Equal(t, want, response.Code, response.Body.String())
 				require.Equal(t, !tc.mismatch, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, deadline))
 			})

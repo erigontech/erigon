@@ -142,11 +142,11 @@ func (f *ForkChoiceStore) ensureClaimedEnvelopeIndexRepair(
 	applied bool,
 ) (*cltypes.SignedExecutionPayloadEnvelope, bool, error) {
 	if tracked && token.valuesKnown {
-		envelope, indexed, err := f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, token.root, envelopeForIndexRepair(token), false)
+		envelope, indexed, err := f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, token.root, envelopeForIndexRepair(token))
 		return envelope, token.notify || indexed, err
 	}
 	if token.persisted != nil && f.db != nil && f.forkGraph.HasEnvelope(blockRoot) {
-		return f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, blockRoot, token.persisted, false)
+		return f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, blockRoot, token.persisted)
 	}
 	return f.ensureExecutionPayloadEnvelopeIndices(ctx, blockRoot, signedEnvelope, applied)
 }
@@ -1893,7 +1893,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	}
 
 	// Reject authenticated mismatches before waiting for columns that may never arrive.
-	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, f.importReceiptTime(signedEnvelope, missingMode, validatePayload, receivedAt))
+	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, f.importReceiptTime(signedEnvelope, validatePayload, receivedAt))
 	if err != nil {
 		return false, err
 	}
@@ -1959,18 +1959,10 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	return true, nil
 }
 
-// importReceiptTime returns the earliest time that an import can credit, or zero.
-func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPayloadEnvelope, missingMode missingEnvelopeMode, validatePayload bool, receivedAt time.Time) time.Time {
-	if !validatePayload {
-		// Sync downloads the envelope, so its own time is not a receipt.
-		receivedAt = time.Time{}
-	}
-	// A retry already uses the time of its parked copy.
-	if missingMode == retryQueuedEnvelope || f.pendingEnvelopes == nil || !f.pendingEnvelopes.Contains(signed.Message.BeaconBlockRoot) {
-		return receivedAt
-	}
-	if at := f.pendingEnvelopeReceivedAt(signed, receivedAt); receivedAt.IsZero() || at.Before(receivedAt) {
-		return at
+// A signed receipt can outlive its parked copy. Sync itself supplies no receipt.
+func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPayloadEnvelope, validatePayload bool, receivedAt time.Time) time.Time {
+	if !validatePayload || receivedAt.IsZero() {
+		return f.pendingEnvelopeReceivedAt(signed, time.Time{})
 	}
 	return receivedAt
 }
@@ -2068,12 +2060,12 @@ func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedE
 }
 
 func (f *ForkChoiceStore) recordValidatedEnvelopeArrivalLocked(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
-	root := signed.Message.BeaconBlockRoot
-	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, signed.Message.Payload.BlockHash) || f.IsEnvelopeRejected(root) {
+	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
+	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) {
 		return
 	}
 	receipt := f.rememberPendingEnvelopeArrival(signed, receivedAt, true)
-	f.recordExecutionPayloadArrival(root, signed.Message.Payload.SlotNumber, receipt.receivedAt)
+	f.recordExecutionPayloadArrival(root, payload.SlotNumber, receipt.receivedAt)
 }
 
 // Merge by signed identity under one lock so validation and a delayed receipt can arrive in either order.
@@ -2284,10 +2276,7 @@ func (f *ForkChoiceStore) OnExecutionPayloadAt(ctx context.Context, signedEnvelo
 	if applied && !validatePayload {
 		// A POST can lose admission before sync stores the same signed envelope.
 		// Reconcile outside the store lock, without crediting sync's own time.
-		f.initPendingEnvelopeArrival()
-		if f.pendingPostArrival.Len() > 0 {
-			f.recordPendingEnvelopeArrival(signedEnvelope)
-		}
+		f.recordPendingEnvelopeArrival(signedEnvelope)
 	}
 	// A background repair can finish before the first disk read returns.
 	var receipt pendingEnvelopeReceipt
@@ -2485,8 +2474,8 @@ func (f *ForkChoiceStore) ensureExecutionPayloadEnvelopeIndices(ctx context.Cont
 	return f.ensureExecutionPayloadEnvelopeIndicesWithTrust(ctx, blockRoot, signedEnvelope, applied, false)
 }
 
-func (f *ForkChoiceStore) ensureKnownExecutionPayloadEnvelopeIndices(ctx context.Context, blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, applied bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, error) {
-	return f.ensureExecutionPayloadEnvelopeIndicesWithTrust(ctx, blockRoot, signedEnvelope, applied, true)
+func (f *ForkChoiceStore) ensureKnownExecutionPayloadEnvelopeIndices(ctx context.Context, blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) (*cltypes.SignedExecutionPayloadEnvelope, bool, error) {
+	return f.ensureExecutionPayloadEnvelopeIndicesWithTrust(ctx, blockRoot, signedEnvelope, false, true)
 }
 
 func (f *ForkChoiceStore) ensureExecutionPayloadEnvelopeIndicesWithTrust(ctx context.Context, blockRoot common.Hash, signedEnvelope *cltypes.SignedExecutionPayloadEnvelope, applied, knownPersisted bool) (*cltypes.SignedExecutionPayloadEnvelope, bool, error) {

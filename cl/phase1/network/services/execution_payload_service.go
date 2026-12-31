@@ -376,9 +376,7 @@ func (s *executionPayloadService) processMessage(
 	if s.pending.count.Load() > 0 {
 		receivedAt = s.earliestQueuedArrival(beaconBlockRoot, signedEnvelope, receivedAt)
 	}
-	if !s.forkchoiceStore.ExecutionPayloadInvalidated(beaconBlockRoot, envelope.Payload.BlockHash) {
-		s.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
-	}
+	s.forkchoiceStore.RecordValidatedEnvelopeArrival(signedEnvelope, receivedAt)
 	s.emitters.NotifyEnvelopeArrived(beaconBlockRoot)
 	var importBytes int64
 	if preclaimedAdmission == nil {

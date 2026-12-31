@@ -1159,7 +1159,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	retrying := false
 	var retryClaimed bool
 	if err != nil {
-		a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAlreadySeen) {
 			lookupRequired := errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired)
 			// The anchor envelope is stored at checkpoint sync without data availability, the state transition or a broadcast by this node.
@@ -1176,9 +1175,16 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 				}
 			}
+			// A successful lookup already settles the signed identity. Retry only a miss.
+			recordAdmissionRead := func(stored *cltypes.SignedExecutionPayloadEnvelope) bool {
+				if stored == nil {
+					a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
+				}
+				return recordMatchingArrival(stored)
+			}
 			matched := false
 			if lookupRequired {
-				matched = recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
+				matched = recordAdmissionRead(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey))
 			}
 			if lookupRequired && !matched {
 				recordGossipArrival()
@@ -1194,7 +1200,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// Only read for timing if this request can improve the stored receipt.
 			if !matched && !retryClaimed &&
 				(answerFromState || !a.forkchoiceStore.ExecutionPayloadReceivedBefore(gossipKey.BeaconBlockRoot, receivedAt)) {
-				matched = recordMatchingArrival(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
+				matched = recordAdmissionRead(a.persistedExecutionPayloadEnvelope(gossipKey.BeaconBlockRoot))
 				if !matched {
 					recordGossipArrival()
 				}
@@ -1221,11 +1227,12 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 				return
 			}
 			defer a.finishExecutionPayloadEnvelopeRetry(gossipKey)
-			if !lookupRequired && !recordMatchingArrival(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
+			if !lookupRequired && !recordAdmissionRead(a.readExecutionPayloadEnvelopeForAdmissionRetry(gossipKey)) {
 				beaconhttp.NewEndpointError(http.StatusServiceUnavailable, err).WriteTo(w)
 				return
 			}
 		} else {
+			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 			status := http.StatusBadRequest
 			if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeAdmissionBusy) {
 				status = http.StatusServiceUnavailable

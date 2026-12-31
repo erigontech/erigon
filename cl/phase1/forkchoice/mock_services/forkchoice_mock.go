@@ -652,7 +652,7 @@ func (f *ForkChoiceStorageMock) QueuePendingExecutionPayloadEnvelope(envelope *c
 }
 
 func (f *ForkChoiceStorageMock) RecordValidatedEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
-	f.RecordExecutionPayloadArrival(signed.Message.BeaconBlockRoot, signed.Message.Payload.SlotNumber, receivedAt)
+	f.RecordKnownEnvelopeArrival(signed, receivedAt)
 }
 
 func (f *ForkChoiceStorageMock) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
