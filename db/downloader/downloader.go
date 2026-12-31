@@ -27,7 +27,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/http/httptrace"
 	"os"
 	"path"
 	"path/filepath"
@@ -249,7 +248,9 @@ var (
 	maxConnsPerHost    = initIntFromEnv("DOWNLOADER_MAX_CONNS_PER_HOST", 10, 0)
 	tcpReadBufferSize  = initIntFromEnv("DOWNLOADER_TCP_READ_BUFFER_SIZE", 0, 0)
 	useHttp3           = os.Getenv("DOWNLOADER_HTTP3") != ""
-	forceIpv4          = os.Getenv("DOWNLOADER_FORCE_IPV4") != ""
+	// Same as http.DefaultTransport. A custom Transport has no handshake limit by default.
+	tlsHandshakeTimeout = 10 * time.Second
+	forceIpv4           = os.Getenv("DOWNLOADER_FORCE_IPV4") != ""
 )
 
 // Configure a downloader transport (requests and metainfo sources). These now use common settings.
@@ -262,6 +263,7 @@ func makeTransport() http.RoundTripper {
 		// Big hammer to achieve one request per connection.
 		DisableKeepAlives:     os.Getenv("DOWNLOADER_DISABLE_KEEP_ALIVES") != "",
 		ResponseHeaderTimeout: time.Minute,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
 		MaxConnsPerHost:       maxConnsPerHost,
 		IdleConnTimeout:       10 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (conn net.Conn, err error) {
@@ -1570,25 +1572,11 @@ func GetMetainfoFromWebseed(
 	}()
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	// The timeout starts once a connection is obtained, so time queued for a connection doesn't
-	// count. Not every transport reports GotConn, so it also starts once headers arrive.
-	timer := time.AfterFunc(metainfoFetchTimeout, func() { cancel(errMetainfoFetchTimeout) })
-	timer.Stop()
-	defer timer.Stop()
-	var timerStarted atomic.Bool
-	startFetchTimeout := func() {
-		if timerStarted.CompareAndSwap(false, true) {
-			timer.Reset(metainfoFetchTimeout)
-		}
-	}
 	defer func() {
 		if err != nil && errors.Is(context.Cause(ctx), errMetainfoFetchTimeout) {
 			err = errMetainfoFetchTimeout
 		}
 	}()
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		GotConn: func(httptrace.GotConnInfo) { startFetchTimeout() },
-	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return
@@ -1597,7 +1585,10 @@ func GetMetainfoFromWebseed(
 	if err != nil {
 		return
 	}
-	startFetchTimeout()
+	// The transport bounds the wait for headers, so only the body needs a timer. Starting it here
+	// also keeps time queued for a connection out of it.
+	timer := time.AfterFunc(metainfoFetchTimeout, func() { cancel(errMetainfoFetchTimeout) })
+	defer timer.Stop()
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		err = fmt.Errorf("unexpected http response status code: %v", resp.StatusCode)
@@ -1626,8 +1617,8 @@ func GetMetainfoFromWebseed(
 }
 
 var (
-	// Bounds the whole request, body included: the transport only bounds the wait for headers.
-	// Matches the anacrolix/torrent default for metainfo sources.
+	// Bounds reading the body: the transport only bounds the wait for headers. Matches the
+	// anacrolix/torrent default for metainfo sources.
 	metainfoFetchTimeout = time.Minute
 	// Matches the cap anacrolix/torrent applies to metainfo sources.
 	maxWebseedMetainfoSize int64 = 64 << 20

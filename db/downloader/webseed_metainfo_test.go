@@ -3,6 +3,7 @@ package downloader
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -100,4 +101,42 @@ func TestGetMetainfoFromWebseedTimeoutExcludesConnQueue(t *testing.T) {
 	_, err := GetMetainfoFromWebseed(context.Background(), srv.URL+"/", "x.seg", client, io.Discard)
 	require.NoError(t, err)
 	<-holdDone
+}
+
+func TestGetMetainfoFromWebseedStalledTLSHandshake(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		var conns []net.Conn
+		defer func() {
+			for _, c := range conns {
+				c.Close()
+			}
+		}()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, conn)
+		}
+	}()
+
+	old := tlsHandshakeTimeout
+	tlsHandshakeTimeout = 100 * time.Millisecond
+	defer func() { tlsHandshakeTimeout = old }()
+	client := &http.Client{Transport: MakeWebseedRoundTripper()}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, err := GetMetainfoFromWebseed(context.Background(), "https://"+ln.Addr().String()+"/", "x.seg", client, io.Discard)
+		errCh <- err
+	}()
+	select {
+	case err := <-errCh:
+		require.ErrorContains(t, err, "TLS handshake timeout")
+	case <-time.After(10 * time.Second):
+		t.Fatal("fetch did not time out on a stalled TLS handshake")
+	}
 }
