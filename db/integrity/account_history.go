@@ -163,6 +163,9 @@ func walkLatest(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, d kv.Dom
 			var prev common.Address
 			seen := false
 			for it.HasNext() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				k, v, err := it.Next()
 				if err != nil {
 					return err
