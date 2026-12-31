@@ -219,6 +219,10 @@ func lexLine(l *lexer) stateFn {
 		case r == '"':
 			return lexInsideString
 		default:
+			// A width of zero is the end of the input.
+			if l.width > 0 {
+				l.emit(invalidStatement)
+			}
 			return nil
 		}
 	}
@@ -250,6 +254,8 @@ func lexLabel(l *lexer) stateFn {
 func lexInsideString(l *lexer) stateFn {
 	if l.acceptRunUntil('"') {
 		l.emit(stringValue)
+	} else {
+		l.emit(invalidStatement)
 	}
 
 	return lexLine

@@ -98,3 +98,21 @@ func TestCompilerRejectsUnknownOpcode(t *testing.T) {
 		})
 	}
 }
+
+func TestCompilerRejectsUnknownCharacter(t *testing.T) {
+	t.Parallel()
+	for _, src := range []string{
+		"push 1\n# comment\npush 2\n",
+		"push 1\n; comment\npush 2\n",
+		"push 1\nadd\n,\npush 2\n",
+		"push 1\n\"unterminated",
+		"\ufeffpush 1\n",
+		"push 1\n\x00push 2\n",
+	} {
+		c := NewCompiler(false)
+		c.Feed(Lex([]byte(src), false))
+		if output, errs := c.Compile(); len(errs) == 0 {
+			t.Errorf("expected compilation error for %q, got bytecode %q", src, output)
+		}
+	}
+}
