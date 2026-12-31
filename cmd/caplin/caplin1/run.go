@@ -552,9 +552,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	logger := log.New("app", "caplin")
 
-	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
-	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
-
 	epbsPool := pool.NewEpbsPool()
 	pool := pool.NewOperationsPool(beaconConfig)
 	attestationProducer := attestation_producer.New(beaconConfig)
@@ -657,6 +654,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		closeP2P()
 		return fmt.Errorf("forget blob history: %w", err)
 	}
+
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
+	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)

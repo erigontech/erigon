@@ -235,6 +235,17 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 	}
 }
 
+func keepCaplinBlobHistory(t *testing.T, dirs datadir.Dirs, floor uint64) uint64 {
+	t.Helper()
+	_, blobs, closeDBs, err := caplin1.OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	require.NoError(t, err)
+	defer closeDBs()
+	_, beacon := clparams.GetConfigsByNetwork(chainspec.SepoliaChainID)
+	end, err := blobs.KeepHistory(t.Context(), floor, beacon.MinSlotsForBlobsSidecarsRequest())
+	require.NoError(t, err)
+	return end
+}
+
 func TestEmbeddedCaplinRetentionOnNetworkFailure(t *testing.T) {
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
 	for _, tc := range []struct {
@@ -249,21 +260,33 @@ func TestEmbeddedCaplinRetentionOnNetworkFailure(t *testing.T) {
 	} {
 		caplinNodeCase(t, tc.name, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
+			var historyEnd uint64
 			if tc.previous != nil {
+				require.NoError(t, os.Mkdir(filepath.Join(dirs.CaplinBlobs, "0"), 0o700))
+				historyEnd = keepCaplinBlobHistory(t, dirs, 200_000)
+				require.Positive(t, historyEnd)
 				data, err := json.Marshal(tc.previous)
 				require.NoError(t, err)
 				require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
 			}
 			var port uint64
+			var bindErr syscall.Errno
 			if tc.nat == "" {
 				occupied, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 				require.NoError(t, err)
 				defer occupied.Close()
-				port = uint64(occupied.LocalAddr().(*net.UDPAddr).Port)
+				addr := occupied.LocalAddr().(*net.UDPAddr)
+				port = uint64(addr.Port)
+				probe, err := net.ListenUDP("udp4", addr)
+				if probe != nil {
+					probe.Close()
+				}
+				require.ErrorAs(t, err, &bindErr)
 			}
 			stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(cfg *ethconfig.Config) {
 				cfg.CaplinConfig.DisabledCheckpointSync = true
 				cfg.CaplinConfig.PruneFlagsSet = true
+				cfg.CaplinConfig.BlobPruningDisabled = tc.previous != nil
 				cfg.CaplinConfig.CaplinNAT = tc.nat
 				cfg.CaplinConfig.CaplinDiscoveryAddr = "127.0.0.1"
 				cfg.CaplinConfig.CaplinDiscoveryPort = port
@@ -273,10 +296,13 @@ func TestEmbeddedCaplinRetentionOnNetworkFailure(t *testing.T) {
 				if tc.nat != "" {
 					require.ErrorContains(t, err, "invalid --caplin.nat")
 				} else {
-					require.ErrorIs(t, err, syscall.EADDRINUSE)
+					require.ErrorIs(t, err, bindErr)
 				}
 			case <-time.After(time.Minute):
 				t.Fatal("Serve did not return after network startup failed")
+			}
+			if tc.previous != nil {
+				require.Equal(t, historyEnd, keepCaplinBlobHistory(t, dirs, 0))
 			}
 			stored, err := caplin1.ReadCaplinRetention(dirs)
 			require.NoError(t, err)
@@ -307,6 +333,7 @@ func TestCaplinRetentionFailureClosesP2P(t *testing.T) {
 			CaplinDiscoveryAddr:    ip.String(),
 			CaplinDiscoveryPort:    uint64(udpAddr.Port),
 			CaplinDiscoveryTCPPort: uint64(tcpAddr.Port),
+			CaplinDisableQUIC:      true,
 			StoredRetention:        &clparams.CaplinRetention{Blocks: true},
 		}
 		var bound bool

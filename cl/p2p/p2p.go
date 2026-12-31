@@ -21,6 +21,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	elp2p "github.com/erigontech/erigon/p2p"
@@ -220,7 +221,7 @@ func NewP2Pmanager(ctx context.Context, cfg *P2PConfig, logger log.Logger, ethCl
 		"quic_port", cfg.QUICPort,
 		"enr_quic", enrQUIC,
 		"advertised_addrs", host.Addrs())
-	go p.updateENR()
+	go p.updateENR(p2pCtx)
 	go p.peerMonitor(p2pCtx)
 	initialized = true
 	return &p, nil
@@ -355,7 +356,7 @@ func (p *p2pManager) setupENR() error {
 	return nil
 }
 
-func (p *p2pManager) updateENR() {
+func (p *p2pManager) updateENR(ctx context.Context) {
 	node := p.udpv5.LocalNode()
 	if node == nil {
 		panic("local node is nil")
@@ -368,7 +369,9 @@ func (p *p2pManager) updateENR() {
 		// sleep until next fork epoch
 		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch).Add(time.Second)
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
-		time.Sleep(time.Until(wakeupTime)) // add 1 second for safety
+		if err := common.Sleep(ctx, time.Until(wakeupTime)); err != nil {
+			return
+		}
 		nfd, err := p.ethClock.NextForkDigest()
 		if err != nil {
 			log.Warn("[Sentinel] Could not get next fork digest", "err", err)

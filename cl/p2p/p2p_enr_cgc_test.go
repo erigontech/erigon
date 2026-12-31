@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -109,6 +110,21 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 	}
 }
 
+func TestENRUpdateStopsOnCancel(t *testing.T) {
+	p, _ := newENRTestP2P(t, false)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		p.ethClock = eth_clock.NewEthereumClock(uint64(start.Unix()), common.Hash{}, p.cfg.BeaconConfig)
+		require.NoError(t, p.setupENR())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second, cancel)
+		p.updateENR(ctx)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Equal(t, time.Second, time.Since(start))
+	})
+}
+
 func TestENRSyncSubnetAtAltair(t *testing.T) {
 	p, listener := newENRTestP2P(t, false)
 	cfg := p.cfg.BeaconConfig
@@ -128,7 +144,7 @@ func TestENRSyncSubnetAtAltair(t *testing.T) {
 	p.UpdateENRSyncNets(1, true)
 	var before, after bitfield.Bitvector4
 	require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &before)))
-	p.updateENR()
+	p.updateENR(t.Context())
 	require.NoError(t, listener.LocalNode().Node().Load(enr.WithEntry(p.cfg.NetworkConfig.SyncCommsSubnetKey, &after)))
 	require.Equal(t, []byte{0}, before.Bytes())
 	require.Equal(t, []byte{0x02}, after.Bytes())
