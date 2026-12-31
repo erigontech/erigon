@@ -369,9 +369,14 @@ check-eest-shards:
 	done
 	@bash tools/check-eest-shard-coverage.sh
 
+BENCH_PACKAGES = $(sort $(dir $(addprefix ./,$(shell git grep --no-color -G -l '^func Benchmark' -- '*_test.go'))))
+
 ## test-bench:                         check the benchmarks compile and run
 test-bench: override GO_FLAGS += -run=^$$ -bench=. -benchtime=1x -short -timeout=5m
-test-bench:
+## test-bench-build:                   build the benchmark test binaries without running tests or benchmarks
+test-bench-build: override GO_FLAGS += -run=^$$
+test-bench test-bench-build: GOTEST_PACKAGES = $(BENCH_PACKAGES)
+test-bench test-bench-build:
 	$(GOTEST)
 
 ## fuzz PKG=<pkg> FUZZ=<FuzzName> [FUZZTIME=60s]:  run one Go fuzz target (see docs/fuzzing.md)

@@ -56,7 +56,7 @@ func calculatorRoots(t *testing.T, wantFeed bool) [][]byte {
 	require.Equal(t, wantFeed, doms.GetCommitmentContext().AcceptsFeed())
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -132,14 +132,15 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 		build()
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(ws, true)
-	view := func() *state.VersionMapView { return vm.View(txIdx+1, nil) }
+	updates := emitAndCheckFeed(t, vm, txIdx+1, state.NewVersionMapWriteView(ws, vm, txIdx))
+	require.Len(t, updates, 7)
+}
 
-	plain := &commitmentCalculator{updates: newTestUpdates()}
-	plain.accumulateTouched(state.NewVersionMapWriteView(ws, vm, txIdx), nil)
-	updates := newTestUpdates()
-	require.NoError(t, plain.emitTouched(view(), updates))
+func emitAndCheckFeed(t *testing.T, vm *state.VersionMap, lastTxNum uint64, writes ...state.WriteSetView) map[string]commitment.Update {
+	t.Helper()
+	updates := emitTouchedUpdates(t, vm, lastTxNum, nil, writes...)
 	want := map[string]commitment.Update{}
-	for key, u := range collectUpdates(t, updates) {
+	for key, u := range updates {
 		hash := crypto.Keccak256([]byte(key[:20]))
 		if len(key) > 20 {
 			hash = append(hash, crypto.Keccak256([]byte(key[20:]))...)
@@ -148,8 +149,10 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 	}
 
 	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
-	cc.accumulateTouched(state.NewVersionMapWriteView(ws, vm, txIdx), nil)
-	require.NoError(t, cc.emitTouchedFeed(view()))
+	for _, w := range writes {
+		cc.accumulateTouched(w, nil)
+	}
+	require.NoError(t, cc.emitTouchedFeed(vm.View(lastTxNum, nil)))
 	feed := cc.feed.Feed
 	got := map[string]commitment.Update{}
 	distinct := map[[32]byte]struct{}{}
@@ -165,10 +168,10 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 			got[string(append(account.Hash[:], slot.Hash[:]...))] = u
 		}
 	}
-	require.Len(t, want, 7)
 	require.Len(t, distinct, len(feed.Accounts))
 	require.Equal(t, len(want), feed.Keys)
 	require.Equal(t, want, got)
+	return updates
 }
 
 func TestComputeAheadFeedRootMatchesHexPatricia(t *testing.T) {
@@ -188,7 +191,7 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -228,4 +231,22 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 		require.Len(t, cc.branchPrefetch.work, queued, "compute-ahead leaves queued walks to the workers like a block compute, and queues nothing the BAL request already queued")
 	}
 	return rh
+}
+
+func TestAccumulateTouchedQueuesSlotWithoutBAL(t *testing.T) {
+	var addr common.Address
+	addr[0] = 1
+	var slot common.Hash
+	slot[0], slot[31] = 2, 3
+	ws := newWS().stor(accounts.InternAddress(addr), accounts.InternKey(slot), state.Version{}, uint256.Int{1}).build()
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 2)
+	cc := &commitmentCalculator{branchPrefetch: p}
+	cc.accumulateTouched(ws, nil)
+	require.Len(t, p.work, 2)
+	hash := crypto.Keccak256Hash(addr[:])
+	require.Equal(t, prefetchItem{account: hash}, <-p.work)
+	require.Equal(t, prefetchItem{account: hash, slot: crypto.Keccak256Hash(slot[:]), storage: true}, <-p.work)
+	cc.accumulateTouched(ws, nil)
+	require.Empty(t, p.work)
 }

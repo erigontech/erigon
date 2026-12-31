@@ -148,52 +148,52 @@ func caplinPruneSidecars(ctx *cli.Command, cfg *ethconfig.Config, allBlocks bool
 	return clparams.CaplinFloor{Distance: slot}, nil
 }
 
-func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
-	var advised clparams.CaplinRetention
+func warnDeprecatedCaplinRetentionFlags(ctx *cli.Command, cfg *ethconfig.Config) {
 	var set []string
 	for _, name := range append(caplinLegacyRetentionFlags, CaplinDisableBlobPruningFlag.Name) {
 		if ctx.IsSet(name) {
 			set = append(set, "--"+name)
 		}
 	}
-	if len(set) > 0 {
-		warning := " are deprecated and go away in the next release"
-		if len(set) == 1 {
-			warning = " is deprecated and goes away in the next release"
-		}
-		deferAdvice := (ctx.Bool(CaplinImmediateBlobBackfillFlag.Name) || ctx.Uint64(CaplinColumnKeepSlotsFlag.Name) > 0 ||
-			ctx.Bool(CaplinDisableBlobPruningFlag.Name)) && !cfg.CaplinConfig.PruneFlagsSet
-		if cfg.CaplinConfig.EnableEngineAPI {
-			var ignored strings.Builder
-			ignored.WriteString("the --caplin.prune.* flags are ignored when engine API is enabled")
-			for _, name := range []string{CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name} {
-				if ctx.IsSet(name) {
-					ignored.WriteString("; --" + name + " still applies and has no replacement in this mode")
-				}
-			}
-			log.Warn(strings.Join(set, ", ") + warning + "; " + ignored.String())
-			if deferAdvice {
-				return ignored.String(), advised
-			}
-			return "", advised
-		}
-		var advice string
-		if !caplinPruneFlagsSet(ctx) {
-			advice, advised = caplinNewRetentionForm(ctx, cfg)
-		} else if ctx.IsSet(CaplinDisableBlobPruningFlag.Name) {
-			advice = "it has no new form"
-		}
-		advice = cfg.CaplinConfig.WithBlobPruningWarning(advice)
-		var deferred string
-		if deferAdvice {
-			deferred = advice
-		} else if advice != "" && (!cfg.InternalCL || advised == (clparams.CaplinRetention{})) {
-			warning += "; " + advice
-		}
-		log.Warn(strings.Join(set, ", ") + warning)
-		return deferred, advised
+	if len(set) == 0 {
+		return
 	}
-	return "", advised
+	warning := strings.Join(set, ", ")
+	if len(set) == 1 {
+		warning += " is deprecated and goes away in the next release"
+	} else {
+		warning += " are deprecated and go away in the next release"
+	}
+	c := &cfg.CaplinConfig
+	if c.EnableEngineAPI {
+		parts := []string{warning, "the --caplin.prune.* flags are ignored when engine API is enabled"}
+		for _, name := range []string{CaplinColumnKeepSlotsFlag.Name, CaplinImmediateBlobBackfillFlag.Name} {
+			if ctx.IsSet(name) {
+				parts = append(parts, "--"+name+" still applies and has no replacement in this mode")
+			}
+		}
+		log.Warn(strings.Join(parts, "; "))
+		return
+	}
+	if c.PruneFlagsSet {
+		log.Warn(c.WithBlobPruningWarning(warning + "; it has no new form"))
+		return
+	}
+	beaconCfg, err := caplinRetentionBeaconConfig(cfg)
+	if err != nil {
+		beaconCfg = &clparams.MainnetBeaconConfig
+	}
+	c.DeprecatedFlags = warning
+	c.AdvisedRetention = c.Retention
+	if !c.Retention.Sidecars.Archive && (c.ImmediateBlobsBackfilling || c.ColumnKeepSlots > beaconCfg.MinSlotsForDataColumnSidecarsRequests()) {
+		c.AdvisedRetention.Sidecars.Distance = max(c.ColumnKeepSlots, caplinSidecarWindow(beaconCfg))
+		if c.AdvisedRetention.Sidecars.Distance > beaconCfg.MinSlotsForBlockRequests() {
+			c.AdvisedRetention.Blocks = true
+		}
+	}
+	if !cfg.InternalCL {
+		log.Warn(c.CaplinRetentionWarning(beaconCfg))
+	}
 }
 
 func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
@@ -204,54 +204,4 @@ func caplinArchiveRetention(ctx *cli.Command) clparams.CaplinRetention {
 		States:   states,
 		Sidecars: clparams.CaplinFloor{Archive: blobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
 	}
-}
-
-func caplinNewRetentionForm(ctx *cli.Command, cfg *ethconfig.Config) (string, clparams.CaplinRetention) {
-	retention := cfg.CaplinConfig.Retention
-	beaconCfg, err := caplinRetentionBeaconConfig(cfg)
-	if err != nil {
-		beaconCfg = &clparams.MainnetBeaconConfig
-	}
-	columnWindow := beaconCfg.MinSlotsForDataColumnSidecarsRequests()
-	columns := ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
-	immediate := ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
-	if !retention.Sidecars.Archive && (immediate || columns > columnWindow) {
-		retention.Sidecars.Distance = max(columns, caplinSidecarWindow(beaconCfg))
-		if retention.Sidecars.Distance > beaconCfg.MinSlotsForBlockRequests() {
-			retention.Blocks = true
-		}
-	}
-	message := "use no new flag"
-	if retention != (clparams.CaplinRetention{}) {
-		message = "use " + retention.Flags()
-	}
-	slots := retention.Sidecars.Distance
-	switch {
-	case retention.Sidecars.Archive && columns > columnWindow:
-		message += "; --caplin.columns-keep-slots has no new form with a blob archive: data columns are kept for the window"
-	case retention.Sidecars.Distance > 0 && !immediate:
-		message += "; --caplin.prune.sidecars also takes all data columns and stores whole blobs; it backfills one blob serving window"
-	case !retention.Sidecars.Archive && slots == 0 && columns > 0:
-		message += "; the default column window can turn lazy blob storage back on for supernodes"
-	}
-	if columns > 0 && columns < columnWindow {
-		message += fmt.Sprintf("; this keeps data columns for %d slots instead of %d", max(columnWindow, slots), columns)
-	}
-	if slots > 0 && !cfg.CaplinConfig.Retention.Blocks {
-		if retention.Blocks && clparams.SupportBackfilling(beaconCfg.DepositNetworkID) {
-			message += "; this also downloads and keeps all beacon blocks; forward sync waits for missing beacon blocks back to Bellatrix or existing snapshots"
-		} else {
-			if retention.Blocks {
-				message += "; this network does not backfill all beacon blocks"
-			}
-			message += "; forward sync waits for missing beacon blocks back to the start of the blob serving window"
-		}
-	}
-	if slots > beaconCfg.MinSlotsForBlobsSidecarsRequest() && !cfg.CaplinConfig.BlobPruningDisabled {
-		message += fmt.Sprintf("; this keeps blobs for %d slots instead of one serving window", slots)
-	}
-	if immediate && slots > 0 && cfg.CaplinConfig.Retention.Blocks && ctx.Bool(CaplinEnableSnapshotGeneration.Name) {
-		message += "; a slot count builds no new blob snapshots"
-	}
-	return message, retention
 }

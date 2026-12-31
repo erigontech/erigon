@@ -148,6 +148,8 @@ func (s *KvServer) rollback(id uint64) {
 		tx.Lock()
 		defer tx.Unlock()
 		tx.Rollback() //nolint
+		// A `with` that found the tx before can still wait for its lock.
+		tx.TemporalTx = nil
 	}
 }
 
@@ -193,6 +195,9 @@ func (s *KvServer) with(id uint64, f func(kv.TemporalTx) error) error {
 			s.logger.Info(fmt.Sprintf("[kv_server] with %d unlock %s\n", id, dbg.Stack()[:2]))
 		}
 	}()
+	if tx.TemporalTx == nil {
+		return fmt.Errorf("txn %d already rollback", id)
+	}
 	return f(tx.TemporalTx)
 }
 
@@ -270,26 +275,31 @@ func (s *KvServer) Tx(stream remoteproto.KV_TxServer) error {
 				return fmt.Errorf("kvserver: %w", err)
 			}
 			continue
-		case remoteproto.Op_CLOSE:
-			c.Close()
-			delete(cursors, in.Cursor)
-			if err := stream.Send(&remoteproto.Pair{}); err != nil {
-				return fmt.Errorf("server-side error: %w", err)
-			}
-			continue
 		default:
 		}
 
-		if err := handleOp(c, stream, in); err != nil {
+		var reply *remoteproto.Pair
+		if err := s.with(id, func(kv.TemporalTx) (err error) {
+			reply, err = handleOp(c, in)
+			return err
+		}); err != nil {
+			return fmt.Errorf("server-side error: %w", err)
+		}
+		if in.Op == remoteproto.Op_CLOSE {
+			delete(cursors, in.Cursor)
+		}
+		if err := stream.Send(reply); err != nil {
 			return fmt.Errorf("server-side error: %w", err)
 		}
 	}
 }
 
-func handleOp(c kv.Cursor, stream remoteproto.KV_TxServer, in *remoteproto.Cursor) error {
+func handleOp(c kv.Cursor, in *remoteproto.Cursor) (*remoteproto.Pair, error) {
 	var k, v []byte
 	var err error
 	switch in.Op {
+	case remoteproto.Op_CLOSE:
+		c.Close()
 	case remoteproto.Op_FIRST:
 		k, v, err = c.First()
 	case remoteproto.Op_FIRST_DUP:
@@ -321,16 +331,12 @@ func handleOp(c kv.Cursor, stream remoteproto.KV_TxServer, in *remoteproto.Curso
 	case remoteproto.Op_SEEK_BOTH_EXACT:
 		k, v, err = c.(kv.CursorDupSort).SeekBothExact(in.K, in.V)
 	default:
-		return fmt.Errorf("unknown operation: %s", in.Op)
+		return nil, fmt.Errorf("unknown operation: %s", in.Op)
 	}
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if err := stream.Send(&remoteproto.Pair{K: k, V: v}); err != nil {
-		return err
-	}
-
-	return nil
+	return &remoteproto.Pair{K: k, V: v}, nil
 }
 
 // SubscriptionReadyNotifier is an optional interface that KV_StateChangesServer
