@@ -92,7 +92,7 @@ func TestAddPendingListsPreservesCachedRoot(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEqual(t, cached, freshRoot)
 
-			require.NoError(t, store.addPendingDeposits(blockRoot, source))
+			store.addPendingDeposits(blockRoot, source)
 			stored, ok := store.GetPendingDeposits(blockRoot)
 			require.True(t, ok)
 			storedRoot, err := stored.HashSSZ()
@@ -121,7 +121,7 @@ func TestAddPendingListsPreservesCachedRoot(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEqual(t, cached, freshRoot)
 
-			require.NoError(t, store.addPendingConsolidations(blockRoot, source))
+			store.addPendingConsolidations(blockRoot, source)
 			stored, ok := store.GetPendingConsolidations(blockRoot)
 			require.True(t, ok)
 			storedRoot, err := stored.HashSSZ()
@@ -150,7 +150,7 @@ func TestAddPendingListsPreservesCachedRoot(t *testing.T) {
 			require.NoError(t, err)
 			require.NotEqual(t, cached, freshRoot)
 
-			require.NoError(t, store.addPendingPartialWithdrawals(blockRoot, source))
+			store.addPendingPartialWithdrawals(blockRoot, source)
 			stored, ok := store.GetPendingPartialWithdrawals(blockRoot)
 			require.True(t, ok)
 			storedRoot, err := stored.HashSSZ()
@@ -175,7 +175,7 @@ func TestAddPendingDepositsIsolatesListMutations(t *testing.T) {
 	rootAtCopy, err := source.HashSSZ()
 	require.NoError(t, err)
 
-	require.NoError(t, store.addPendingDeposits(blockRoot, source))
+	store.addPendingDeposits(blockRoot, source)
 	stored, ok := store.GetPendingDeposits(blockRoot)
 	require.True(t, ok)
 	storedRoot, err := stored.HashSSZ()
@@ -195,4 +195,88 @@ func TestAddPendingDepositsIsolatesListMutations(t *testing.T) {
 
 	stored.Append(&solid.PendingDeposit{Amount: 6, Slot: 6})
 	require.Equal(t, len(originals), source.Len())
+}
+
+func TestAddPendingListsSharesUnchangedParentList(t *testing.T) {
+	blockRoot, parentRoot := common.Hash{0x01}, common.Hash{0x02}
+	cases := []struct {
+		name   string
+		change func(*solid.ListSSZ[*solid.PendingDeposit])
+		shared bool
+	}{
+		{name: "unchanged", change: func(*solid.ListSSZ[*solid.PendingDeposit]) {}, shared: true},
+		{name: "appended", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) { l.Append(&solid.PendingDeposit{Amount: 9}) }},
+		{name: "removed first", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) { l.Cut(1) }},
+		{name: "removed last", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) { l.Truncate(2) }},
+		{name: "replaced", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) { l.Set(1, &solid.PendingDeposit{Amount: 9}) }},
+		{name: "reordered", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) {
+			first, second := l.Get(0), l.Get(1)
+			l.Set(0, second)
+			l.Set(1, first)
+		}},
+		{name: "rotated", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) {
+			first := l.Get(0)
+			l.Cut(1)
+			l.Append(first)
+		}},
+		{name: "equal but separately built", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) {
+			element := *l.Get(1)
+			l.Set(1, &element)
+		}, shared: true},
+		{name: "separately built with one field changed", change: func(l *solid.ListSSZ[*solid.PendingDeposit]) {
+			element := *l.Get(1)
+			element.Slot++
+			l.Set(1, &element)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newPendingListsTestStore(t, map[common.Hash]*cltypes.BeaconBlockHeader{blockRoot: {ParentRoot: parentRoot}})
+			parent := solid.NewPendingDepositList(store.beaconCfg)
+			for i := range 3 {
+				parent.Append(&solid.PendingDeposit{Amount: uint64(i)})
+			}
+			store.pendingDeposits.Add(parentRoot, parent)
+			source := parent.ShallowCopy()
+			tc.change(source)
+
+			store.addPendingDeposits(blockRoot, source)
+			stored, ok := store.GetPendingDeposits(blockRoot)
+			require.True(t, ok)
+			if tc.shared {
+				require.Same(t, parent, stored)
+				return
+			}
+			require.NotSame(t, parent, stored)
+			require.Equal(t, source.Len(), stored.Len())
+			for i := range source.Len() {
+				require.Same(t, source.Get(i), stored.Get(i))
+			}
+		})
+	}
+}
+
+func TestAddPendingConsolidationsAndWithdrawalsShareUnchangedParentList(t *testing.T) {
+	blockRoot, parentRoot := common.Hash{0x01}, common.Hash{0x02}
+	store := newPendingListsTestStore(t, map[common.Hash]*cltypes.BeaconBlockHeader{blockRoot: {ParentRoot: parentRoot}})
+
+	consolidations := solid.NewPendingConsolidationList(store.beaconCfg)
+	consolidations.Append(&solid.PendingConsolidation{SourceIndex: 1})
+	store.pendingConsolidations.Add(parentRoot, consolidations)
+	rebuiltConsolidations := solid.NewPendingConsolidationList(store.beaconCfg)
+	rebuiltConsolidations.Append(&solid.PendingConsolidation{SourceIndex: 1})
+	store.addPendingConsolidations(blockRoot, rebuiltConsolidations)
+	storedConsolidations, ok := store.GetPendingConsolidations(blockRoot)
+	require.True(t, ok)
+	require.Same(t, consolidations, storedConsolidations)
+
+	withdrawals := solid.NewPendingWithdrawalList(store.beaconCfg)
+	withdrawals.Append(&solid.PendingPartialWithdrawal{ValidatorIndex: 1})
+	store.partialWithdrawals.Add(parentRoot, withdrawals)
+	rebuiltWithdrawals := solid.NewPendingWithdrawalList(store.beaconCfg)
+	rebuiltWithdrawals.Append(&solid.PendingPartialWithdrawal{ValidatorIndex: 1})
+	store.addPendingPartialWithdrawals(blockRoot, rebuiltWithdrawals)
+	storedWithdrawals, ok := store.GetPendingPartialWithdrawals(blockRoot)
+	require.True(t, ok)
+	require.Same(t, withdrawals, storedWithdrawals)
 }

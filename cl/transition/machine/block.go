@@ -348,26 +348,11 @@ func processRandao(impl BlockProcessor, s abstract.BeaconState, body cltypes.Gen
 func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
 	// Process each proposer slashing
 	err = solid.RangeErr[*cltypes.ProposerSlashing](blockBody.GetProposerSlashings(), func(index int, propSlashing *cltypes.ProposerSlashing, length int) error {
-		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{propSlashing.Header1, propSlashing.Header2} {
-			proposer, err := s.ValidatorForValidatorIndex(int(propSlashing.Header1.Header.ProposerIndex))
-			if err != nil {
-				return err
-			}
-
-			domain, err := s.GetDomain(
-				s.BeaconConfig().DomainBeaconProposer,
-				state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
-			)
-			if err != nil {
-				return fmt.Errorf("unable to get domain: %w", err)
-			}
-			signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
-			if err != nil {
-				return fmt.Errorf("unable to compute signing root: %w", err)
-			}
-			pk := proposer.PublicKey()
-			sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
+		slashingSigs, slashingMsgs, slashingPubKeys, err := ProposerSlashingSignatures(s, propSlashing)
+		if err != nil {
+			return err
 		}
+		sigs, msgs, pubKeys = append(sigs, slashingSigs...), append(msgs, slashingMsgs...), append(pubKeys, slashingPubKeys...)
 
 		if err = impl.ProcessProposerSlashing(s, propSlashing); err != nil {
 			return fmt.Errorf("ProcessProposerSlashing: %w", err)
@@ -376,6 +361,30 @@ func processProposerSlashings(impl BlockOperationProcessor, s abstract.BeaconSta
 	})
 
 	return
+}
+
+// ProposerSlashingSignatures returns the signatures, signing roots and public keys of both headers of a proposer slashing.
+func ProposerSlashingSignatures(s abstract.BeaconState, propSlashing *cltypes.ProposerSlashing) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {
+	proposer, err := s.ValidatorForValidatorIndex(int(propSlashing.Header1.Header.ProposerIndex))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	pk := proposer.PublicKey()
+	for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{propSlashing.Header1, propSlashing.Header2} {
+		domain, err := s.GetDomain(
+			s.BeaconConfig().DomainBeaconProposer,
+			state.GetEpochAtSlot(s.BeaconConfig(), signedHeader.Header.Slot),
+		)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("unable to get domain: %w", err)
+		}
+		signingRoot, err := fork.ComputeSigningRoot(signedHeader.Header, domain)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("unable to compute signing root: %w", err)
+		}
+		sigs, msgs, pubKeys = append(sigs, signedHeader.Signature[:]), append(msgs, signingRoot[:]), append(pubKeys, pk[:])
+	}
+	return sigs, msgs, pubKeys, nil
 }
 
 func processVoluntaryExits(impl BlockOperationProcessor, s abstract.BeaconState, blockBody cltypes.GenericBeaconBody) (sigs [][]byte, msgs [][]byte, pubKeys [][]byte, err error) {

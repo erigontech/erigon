@@ -102,3 +102,13 @@ func TestGasPriceOracleFlags_Set(t *testing.T) {
 	require.Equal(t, 20, ethconfig.Defaults.GPO.Blocks, "flags must not modify the shared defaults")
 	require.Equal(t, 60, ethconfig.Defaults.GPO.Percentile, "flags must not modify the shared defaults")
 }
+
+func TestBeaconVirtualHosts(t *testing.T) {
+	app := &cli.Command{Flags: DefaultFlags, Action: func(ctx context.Context, cmd *cli.Command) error {
+		var cfg ethconfig.Config
+		BuildEthConfig(ctx, cmd, &nodecfg.Config{}, &cfg, log.New())
+		require.Equal(t, []string{"proxy.local", "beacon"}, cfg.CaplinConfig.BeaconAPIRouter.VirtualHosts)
+		return nil
+	}}
+	require.NoError(t, app.Run(t.Context(), []string{"erigon", "--datadir=" + t.TempDir(), "--downloader.api.addr=localhost:9090", "--beacon.api.vhosts=proxy.local,beacon"}))
+}

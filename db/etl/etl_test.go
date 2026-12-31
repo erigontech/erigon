@@ -740,6 +740,69 @@ func drainBuffer(b Buffer) []sortableBufferEntry {
 	}
 }
 
+func TestSortableBufferMixedWidths(t *testing.T) {
+	buf := NewSortableBuffer(BufferOptimalSize)
+	defer buf.Reset()
+	buf.Put([]byte("abcdefgh"), []byte{1})
+	buf.Put([]byte("a"), []byte{2})
+	buf.Sort()
+	require.Equal(t, []sortableBufferEntry{
+		{key: []byte("a"), value: []byte{2}},
+		{key: []byte("abcdefgh"), value: []byte{1}},
+	}, drainBuffer(buf))
+}
+
+func TestSortableBufferFixedWidth(t *testing.T) {
+	keys := []string{"\xff12345678", "abcd\xff0000", "abcdefgh2", "abcdefgh1", "abcdefgh1", "abcd\x000000", "\x0012345678"}
+	buf := NewSortableBuffer(BufferOptimalSize)
+	defer buf.Reset()
+	for _, values := range [][][]byte{
+		{{0}, {1}, {2}, {3}, {4}, {5}, {6}},
+		{{0, 1}, {1}, {2}, nil, {}, {5, 6, 7}, {6}},
+	} {
+		buf.Reset()
+		for i, key := range keys {
+			buf.Put([]byte(key), values[i])
+		}
+		for range 2 {
+			buf.Sort()
+			got := drainBuffer(buf)
+			require.Len(t, got, len(keys))
+			for i, j := range []int{6, 5, 3, 4, 2, 1, 0} {
+				require.Equal(t, []byte(keys[j]), got[i].key)
+				require.Equal(t, values[j], got[i].value)
+			}
+		}
+	}
+}
+
+func TestSortableBufferSharedPrefix(t *testing.T) {
+	buf := NewSortableBuffer(BufferOptimalSize)
+	defer buf.Reset()
+	for _, keys := range [][]string{
+		{"\xff000", "a000", "a000", "\x00000"},
+		{"abcdefgh0002", "abcdefgh0001", "abcdefgh0001", "abcdefgh0000"},
+		{"abcdefgh0002", "abcdefgh0001", "aazzzzzz9999", "abcdefgh0000"},
+	} {
+		for _, values := range [][][]byte{
+			{{0}, {1}, {2}, {3}},
+			{{0}, nil, {2, 2}, {}},
+		} {
+			buf.Reset()
+			var want []sortableBufferEntry
+			for i, key := range keys {
+				buf.Put([]byte(key), values[i])
+				want = append(want, sortableBufferEntry{key: []byte(key), value: values[i]})
+			}
+			slices.SortStableFunc(want, func(a, b sortableBufferEntry) int {
+				return bytes.Compare(a.key, b.key)
+			})
+			buf.Sort()
+			require.Equal(t, want, drainBuffer(buf))
+		}
+	}
+}
+
 func TestSortableBufferStableSort(t *testing.T) {
 	buf := NewSortableBuffer(256 * 1024 * 1024)
 
@@ -1592,4 +1655,29 @@ func TestMergeLoadInterleavesCollectors(t *testing.T) {
 		return nil
 	}, TransformArgs{}))
 	require.Equal(t, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, keys)
+}
+
+func TestMergeLoadDuplicateKeys(t *testing.T) {
+	logger := log.New()
+	tmp := t.TempDir()
+	first := NewCollector(t.Name(), tmp, NewSortableBuffer(1), logger)
+	defer first.Close()
+	second := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer second.Close()
+	third := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer third.Close()
+	require.NoError(t, first.Collect([]byte{1}, []byte{'a'}))
+	require.NoError(t, first.Collect([]byte{1}, []byte{'b'}))
+	require.NoError(t, first.Collect([]byte{3}, []byte{'c'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'d'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'g'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'h'}))
+	require.NoError(t, second.Collect([]byte{2}, []byte{'e'}))
+	require.NoError(t, third.Collect([]byte{1}, []byte{'f'}))
+	var got []string
+	require.NoError(t, MergeLoad(t.Name(), []*Collector{first, second, third}, func(k, v []byte) error {
+		got = append(got, fmt.Sprintf("%d:%s", k[0], v))
+		return nil
+	}, TransformArgs{}))
+	require.Equal(t, []string{"1:a", "1:b", "1:d", "1:g", "1:h", "1:f", "2:e", "3:c"}, got)
 }

@@ -72,8 +72,8 @@ func BenchmarkAttesterSlashingLock(b *testing.B) {
 
 // BenchmarkAttesterSlashingFinishUnchangedHead measures finishAttesterSlashing when the
 // head was not republished after verification, so it reuses the verified signing inputs
-// instead of copying both key lists again. The state and the index set are at the Electra
-// limits, where the saved copy is about 12 MiB per call.
+// instead of copying both key lists again. Without -short, the state and the index set are
+// at the Electra limits, where the saved copy is about 12 MiB per call.
 func BenchmarkAttesterSlashingFinishUnchangedHead(b *testing.B) {
 	store, s, slashing := signedAttesterSlashingLargeFixture(b)
 	require.NoError(b, store.syncedDataManager.OnOwnedHeadStateWithBlockRoot(s, common.Hash{1}))
@@ -117,7 +117,12 @@ func signedAttesterSlashingLargeFixture(b testing.TB) (*ForkChoiceStore, *state.
 	s := state.New(&cfg)
 	// Electra raises the attesting-index limit to MaxValidatorsPerCommittee * MaxCommitteesPerSlot.
 	s.SetVersion(clparams.ElectraVersion)
-	indices := make([]uint64, cfg.MaxValidatorsPerCommittee*cfg.MaxCommitteesPerSlot)
+	attesters := cfg.MaxValidatorsPerCommittee * cfg.MaxCommitteesPerSlot
+	if testing.Short() {
+		// One index above the pre-Electra limit, so the fixture still needs the Electra limit.
+		attesters = cfg.MaxValidatorsPerCommittee + 1
+	}
+	indices := make([]uint64, attesters)
 	keys := make([]*bls.PrivateKey, len(indices))
 	for i := range indices {
 		key, err := bls.GenerateKey()

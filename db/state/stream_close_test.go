@@ -35,7 +35,7 @@ func TestHistoryRangeAsOfDBAdvanceSmallValsReturnsSeekError(t *testing.T) {
 			require.Equal(t, []byte("a"), seek)
 			return []byte("a"), nil, nil
 		}
-		require.Equal(t, []byte("b"), seek)
+		require.Equal(t, []byte("a\x00"), seek)
 		return nil, nil, seekErr
 	}
 	hi := &HistoryRangeAsOfDB{

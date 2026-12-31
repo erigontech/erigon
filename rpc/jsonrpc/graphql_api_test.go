@@ -265,6 +265,13 @@ func TestGraphQLBlockDetailsOmmers(t *testing.T) {
 			got, err := json.Marshal(details["ommers"])
 			require.NoError(t, err)
 			require.JSONEq(t, string(wantJSON), string(got))
+
+			block := details["block"].(*GraphQLBlock)
+			wantBlock, err := json.Marshal(block.RPCBlock)
+			require.NoError(t, err)
+			got, err = json.Marshal(block)
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantBlock), string(got))
 		}
 	}
 }
@@ -279,6 +286,12 @@ func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
 	data, err := json.Marshal(got)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"v":"0x1b","r":"0xa","s":"0xb"`)
+
+	withoutSource := *got
+	withoutSource.Transaction, withoutSource.Receipt = nil, nil
+	want, err := json.Marshal(withoutSource)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(data), "the source must not be in the response")
 }
 
 type pendingPoolClient struct {
