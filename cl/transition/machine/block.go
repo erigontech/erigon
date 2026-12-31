@@ -143,21 +143,26 @@ func ProcessBlockWithSignatureValidation(impl BlockProcessor, s abstract.BeaconS
 
 	// process signature validation
 	if validateSignatures && len(signatures) != 0 {
-		valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
-		if err != nil || !valid {
-			if bidSignature != nil {
-				bidValid, bidErr := bls.Verify(bidSignature, bidMessage, bidPublicKey)
-				if bidErr != nil {
-					return fmt.Errorf("processBlock: failed to verify bid signature: %w", bidErr)
+		if err := impl.CheckSignatures(func() error {
+			valid, err := bls.VerifyMultipleSignatures(signatures, messages, publicKeys)
+			if err != nil || !valid {
+				if bidSignature != nil {
+					bidValid, bidErr := bls.Verify(bidSignature, bidMessage, bidPublicKey)
+					if bidErr != nil {
+						return fmt.Errorf("processBlock: failed to verify bid signature: %w", bidErr)
+					}
+					if !bidValid {
+						return fmt.Errorf("processBlock: %w: invalid bid signature", ErrInvalidExecutionPayloadBid)
+					}
 				}
-				if !bidValid {
-					return fmt.Errorf("processBlock: %w: invalid bid signature", ErrInvalidExecutionPayloadBid)
+				if err != nil {
+					return err
 				}
+				return errors.New("block signature validation failed")
 			}
-			if err != nil {
-				return err
-			}
-			return errors.New("block signature validation failed")
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 
