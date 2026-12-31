@@ -97,7 +97,7 @@ func TestValidationCellsServedByGetBlobs(t *testing.T) {
 	require.Len(t, bundles, 2)
 	for i, bundle := range bundles {
 		require.Nil(t, slot.BlobBundles[i].Cells, "pooled txn still holds the cells of blob %d", i)
-		require.Nil(t, pool.blobs.bundles[slot.GetBlobHashes()[i]].bundle.Cells, "blob store entry holds the cells of blob %d", i)
+		require.Nil(t, pool.blobs.bundles[slot.GetBlobHashes()[i]][0].bundle.Cells, "blob store entry holds the cells of blob %d", i)
 		require.NotNil(t, bundle.Cells, "cells served for blob %d", i)
 		want, err := kzg.Ctx().ComputeCells((*goethkzg.Blob)(bundle.Blob), 2)
 		require.NoError(t, err)

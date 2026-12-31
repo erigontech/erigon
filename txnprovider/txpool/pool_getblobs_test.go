@@ -67,6 +67,8 @@ func TestGetBlobsSharedByPooledTxns(t *testing.T) {
 		t.Helper()
 		txn := makeBlobTxn()
 		txn.IDHash[0] = sender[0]
+		txn.IDHash[1] = 0
+		require.Contains(t, pool.byHash, string(txn.IDHash[:]))
 		txn.Nonce = 0
 		txn.Txn.(*types.BlobTx).Nonce = 0
 		var mined TxnSlots

@@ -28,20 +28,20 @@ import (
 
 type blobStore struct {
 	mu      sync.RWMutex
-	bundles map[common.Hash]blobStoreEntry
+	bundles map[common.Hash][]blobStoreEntry
 	cells   *lru.Cache[common.Hash, *[goethkzg.CellsPerExtBlob]*goethkzg.Cell]
 }
 
 const blobCellsCacheSize = 256
 
 type blobStoreEntry struct {
-	bundle    PoolBlobBundle
-	txnHashes []common.Hash
+	bundle  PoolBlobBundle
+	txnHash common.Hash
 }
 
 func newBlobStore() *blobStore {
 	cells, _ := lru.New[common.Hash, *[goethkzg.CellsPerExtBlob]*goethkzg.Cell](blobCellsCacheSize)
-	return &blobStore{bundles: make(map[common.Hash]blobStoreEntry), cells: cells}
+	return &blobStore{bundles: make(map[common.Hash][]blobStoreEntry), cells: cells}
 }
 
 func (s *blobStore) put(blobHash, txnHash common.Hash, bundle PoolBlobBundle) {
@@ -51,7 +51,7 @@ func (s *blobStore) put(blobHash, txnHash common.Hash, bundle PoolBlobBundle) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.bundles[blobHash] = blobStoreEntry{bundle: bundle, txnHashes: append(s.bundles[blobHash].txnHashes, txnHash)}
+	s.bundles[blobHash] = append(s.bundles[blobHash], blobStoreEntry{bundle: bundle, txnHash: txnHash})
 }
 
 func (s *blobStore) remove(txnHash common.Hash, blobHashes []common.Hash) {
@@ -61,14 +61,13 @@ func (s *blobStore) remove(txnHash common.Hash, blobHashes []common.Hash) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, h := range blobHashes {
-		e := s.bundles[h]
-		i := slices.Index(e.txnHashes, txnHash)
+		entries := s.bundles[h]
+		i := slices.IndexFunc(entries, func(e blobStoreEntry) bool { return e.txnHash == txnHash })
 		if i < 0 {
 			continue
 		}
-		e.txnHashes = slices.Delete(e.txnHashes, i, i+1)
-		if len(e.txnHashes) > 0 {
-			s.bundles[h] = e
+		if len(entries) > 1 {
+			s.bundles[h] = slices.Delete(entries, i, i+1)
 			continue
 		}
 		delete(s.bundles, h)
@@ -81,8 +80,8 @@ func (s *blobStore) get(blobHashes []common.Hash) []PoolBlobBundle {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i, h := range blobHashes {
-		if e, ok := s.bundles[h]; ok {
-			bundles[i] = e.bundle
+		if entries := s.bundles[h]; len(entries) > 0 {
+			bundles[i] = entries[len(entries)-1].bundle
 			bundles[i].Cells, _ = s.cells.Get(h)
 		}
 	}

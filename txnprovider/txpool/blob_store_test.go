@@ -50,6 +50,16 @@ func TestBlobStoreAliasing(t *testing.T) {
 	require.Nil(pool.GetBlobs([]common.Hash{h})[0].Blob)
 }
 
+func TestBlobStoreServesRemainingTxnBundle(t *testing.T) {
+	s := newBlobStore()
+	h, txnA, txnB := common.Hash{0x42}, common.Hash{0xa}, common.Hash{0xb}
+	s.put(h, txnA, PoolBlobBundle{Blob: []byte("A")})
+	s.put(h, txnB, PoolBlobBundle{Blob: []byte("B")})
+
+	s.remove(txnB, []common.Hash{h})
+	require.Equal(t, []byte("A"), s.get([]common.Hash{h})[0].Blob)
+}
+
 func TestBlobStoreRemoveDropsCells(t *testing.T) {
 	s := newBlobStore()
 	h, owner := common.Hash{0x42}, common.Hash{0xa}
