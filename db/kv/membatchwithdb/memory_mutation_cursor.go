@@ -53,6 +53,10 @@ type memoryMutationCursor struct {
 	afterDupSeek    []byte
 	isPrevFromDb    bool
 	pureDupSort     bool
+	// positioned reports whether the last First, Last or seek selected a row.
+	positioned bool
+	// clears is the table's clear count from before that move: a later clear drops the position.
+	clears uint64
 }
 
 func (m *memoryMutationCursor) tableDeletions() *tableDeletions {
@@ -70,6 +74,19 @@ func (m *memoryMutationCursor) isTableCleared() bool {
 	return m.tableDeletions().isTableCleared()
 }
 
+func (m *memoryMutationCursor) beginMove() {
+	m.clears = m.tableDeletions().clearCount()
+}
+
+func (m *memoryMutationCursor) endMove(k, v []byte, err error) ([]byte, []byte, error) {
+	m.positioned = k != nil && err == nil
+	return k, v, err
+}
+
+func (m *memoryMutationCursor) isPositioned() bool {
+	return m.positioned && m.clears == m.tableDeletions().clearCount()
+}
+
 func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
 	d := m.tableDeletions()
 	return d.isEntryDeleted(key) || d.isDupDeleted(key, value)
@@ -77,6 +94,11 @@ func (m *memoryMutationCursor) isEntryDeleted(key []byte, value []byte) bool {
 
 // First move cursor to first position and return key and value accordingly.
 func (m *memoryMutationCursor) First() ([]byte, []byte, error) {
+	m.beginMove()
+	return m.endMove(m.first())
+}
+
+func (m *memoryMutationCursor) first() ([]byte, []byte, error) {
 	memKey, memValue, err := m.memCursor.First()
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err
@@ -126,6 +148,9 @@ func (m *memoryMutationCursor) getNextOnDb(t NextType) (key []byte, value []byte
 
 // Current return the current key and values the cursor is on.
 func (m *memoryMutationCursor) Current() ([]byte, []byte, error) {
+	if !m.isPositioned() {
+		return nil, nil, nil
+	}
 	if m.isTableCleared() {
 		return m.memCursor.Current()
 	}
@@ -181,6 +206,9 @@ func (m *memoryMutationCursor) resolveCursorPriority(memKey, memValue, dbKey, db
 
 // Next returns the next element of the mutation.
 func (m *memoryMutationCursor) Next() ([]byte, []byte, error) {
+	if !m.isPositioned() {
+		return nil, nil, nil
+	}
 	if m.isTableCleared() {
 		return m.memCursor.Next()
 	}
@@ -213,6 +241,9 @@ func (m *memoryMutationCursor) Next() ([]byte, []byte, error) {
 
 // NextDup returns the next element of the mutation.
 func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
+	if !m.isPositioned() {
+		return nil, nil, nil
+	}
 	if m.isTableCleared() {
 		return m.memCursor.NextDup()
 	}
@@ -241,7 +272,8 @@ func (m *memoryMutationCursor) NextDup() ([]byte, []byte, error) {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) Seek(seek []byte) ([]byte, []byte, error) {
-	return m.seek(seek, Normal)
+	m.beginMove()
+	return m.endMove(m.seek(seek, Normal))
 }
 
 func (m *memoryMutationCursor) seek(seek []byte, step NextType) ([]byte, []byte, error) {
@@ -279,6 +311,7 @@ func (m *memoryMutationCursor) SeekExact(seek []byte) ([]byte, []byte, error) {
 	if k != nil && bytes.Equal(k, seek) {
 		return k, v, nil
 	}
+	m.positioned = false
 	return nil, nil, nil
 }
 
@@ -307,15 +340,18 @@ func (m *memoryMutationCursor) Delete(k []byte) error {
 }
 
 func (m *memoryMutationCursor) DeleteCurrent() error {
+	m.mutation.mu.Lock()
+	defer m.mutation.mu.Unlock()
+	if !m.isPositioned() {
+		return nil
+	}
 	if m.isTableCleared() {
-		m.mutation.mu.Lock()
-		defer m.mutation.mu.Unlock()
 		return m.memCursor.DeleteCurrent()
 	}
 	if !m.pureDupSort {
-		return m.mutation.Delete(m.table, m.currentPair.key)
+		return m.mutation.deleteLocked(m.table, m.currentPair.key)
 	}
-	return m.mutation.deleteDup(m.table, m.currentPair.key, m.currentPair.value)
+	return m.mutation.deleteDupLocked(m.table, m.currentPair.key, m.currentPair.value)
 }
 
 func (m *memoryMutationCursor) DeleteExact(k, v []byte) error {
@@ -323,6 +359,8 @@ func (m *memoryMutationCursor) DeleteExact(k, v []byte) error {
 }
 
 func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
+	m.mutation.mu.Lock()
+	defer m.mutation.mu.Unlock()
 	k, _, err := m.Current()
 	if err != nil {
 		return err
@@ -330,7 +368,7 @@ func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
 	if k == nil {
 		return nil
 	}
-	if err := m.Delete(k); err != nil {
+	if err := m.mutation.deleteLocked(m.table, k); err != nil {
 		return err
 	}
 	if len(m.afterDupSeek) > 0 {
@@ -342,18 +380,11 @@ func (m *memoryMutationCursor) DeleteCurrentDuplicates() error {
 
 // Seek move pointer to a key at a certain position.
 func (m *memoryMutationCursor) SeekBothRange(key, value []byte) ([]byte, error) {
-	if m.isTableCleared() {
-		return m.memCursor.SeekBothRange(key, value)
-	}
-
 	_, v, err := m.seekBoth(key, value, false)
 	return v, err
 }
 
 func (m *memoryMutationCursor) SeekBothExact(key, value []byte) ([]byte, []byte, error) {
-	if m.isTableCleared() {
-		return m.memCursor.SeekBothExact(key, value)
-	}
 	return m.seekBoth(key, value, true)
 }
 
@@ -372,8 +403,19 @@ func seekDup(c kv.CursorDupSort, key, value []byte) ([]byte, []byte, error) {
 }
 
 func (m *memoryMutationCursor) seekBoth(key, value []byte, exact bool) ([]byte, []byte, error) {
+	m.beginMove()
+	return m.endMove(m.seekBothLayers(key, value, exact))
+}
+
+func (m *memoryMutationCursor) seekBothLayers(key, value []byte, exact bool) ([]byte, []byte, error) {
 	if key == nil {
 		key = []byte{}
+	}
+	if m.isTableCleared() {
+		if exact {
+			return m.memCursor.SeekBothExact(key, value)
+		}
+		return seekDup(m.memCursor, key, value)
 	}
 	memKey, memValue, err := seekDup(m.memCursor, key, value)
 	if err != nil {
@@ -415,6 +457,11 @@ func (m *memoryMutationCursor) seekBoth(key, value []byte, exact bool) ([]byte, 
 }
 
 func (m *memoryMutationCursor) Last() ([]byte, []byte, error) {
+	m.beginMove()
+	return m.endMove(m.last())
+}
+
+func (m *memoryMutationCursor) last() ([]byte, []byte, error) {
 	memKey, memValue, err := m.memCursor.Last()
 	if err != nil || m.isTableCleared() {
 		return memKey, memValue, err
@@ -494,6 +541,9 @@ func (m *memoryMutationCursor) FirstDup() ([]byte, error) {
 }
 
 func (m *memoryMutationCursor) NextNoDup() ([]byte, []byte, error) {
+	if !m.isPositioned() {
+		return nil, nil, nil
+	}
 	if m.isTableCleared() {
 		return m.memCursor.NextNoDup()
 	}
