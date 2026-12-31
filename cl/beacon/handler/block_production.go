@@ -2414,6 +2414,11 @@ AttLoop:
 			}
 			rawIdxs = append(rawIdxs, currentValidatorIndex)
 		}
+		for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			if valid, err := state.IsValidIndexedAttestation(s, att); err != nil || !valid {
+				continue AttLoop
+			}
+		}
 		encoded, err := slashing.EncodeSSZ(nil)
 		if err != nil {
 			continue
@@ -2442,6 +2447,13 @@ AttLoop:
 		}
 		v := s.ValidatorSet().Get(int(proposerIndex))
 		if !v.IsSlashable(targetSlot / a.beaconChainCfg.SlotsPerEpoch) {
+			continue
+		}
+		sigs, msgs, pubKeys, err := machine.ProposerSlashingSignatures(s, slashing)
+		if err != nil {
+			continue
+		}
+		if valid, err := bls.VerifyMultipleSignatures(sigs, msgs, pubKeys); err != nil || !valid {
 			continue
 		}
 		proposerSlashings.Append(slashing)
