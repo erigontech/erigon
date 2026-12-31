@@ -12,7 +12,7 @@ import (
 	"testing"
 )
 
-// frontier size is 16^(leafDepth-64); depth 68 gives 65536, matching production.
+// frontier size is 16^(leafDepth-64).
 func buildFullTree(hash []byte, leafDepth int) syntheticTree {
 	tree := syntheticTree{}
 	var rec func(path []byte, depth int)

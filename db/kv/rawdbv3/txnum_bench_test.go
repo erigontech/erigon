@@ -60,7 +60,7 @@ func BenchmarkMapTxNum2BlockNumIter(b *testing.B) {
 	})
 	require.NoError(b, err)
 
-	// Worst case: one txNum per block — every Next() changes block — maximum cursor opens
+	// Worst case: one txNum per block, so every Next() changes block
 	txNumsPerBlock := make([]uint64, numBlocks)
 	err = db.View(ctx, func(tx kv.Tx) error {
 		for blockNum := range uint64(numBlocks) {
@@ -79,16 +79,14 @@ func BenchmarkMapTxNum2BlockNumIter(b *testing.B) {
 	defer tx.Rollback()
 	b.Cleanup(tx.Rollback)
 
-	b.Run("CurrentCursorPerCall", func(b *testing.B) {
-		b.ReportAllocs()
-		for i := 0; i < b.N; i++ {
-			it := TxNums2BlockNums(ctx, tx, TxNums, stream.Array(txNumsPerBlock), order.Asc)
-			for it.HasNext() {
-				if _, _, _, _, _, _, err := it.Next(); err != nil {
-					b.Fatal(err)
-				}
+	b.ReportAllocs()
+	for b.Loop() {
+		it := TxNums2BlockNums(ctx, tx, TxNums, stream.Array(txNumsPerBlock), order.Asc)
+		for it.HasNext() {
+			if _, _, _, _, _, _, err := it.Next(); err != nil {
+				b.Fatal(err)
 			}
-			it.Close()
 		}
-	})
+		it.Close()
+	}
 }
