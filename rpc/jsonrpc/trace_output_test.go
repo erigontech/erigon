@@ -49,7 +49,8 @@ func TestBlockTraceOutputKeepsOrderUnderLimit(t *testing.T) {
 				stream = jsonstream.New(nil)
 			}
 			synctest.Test(t, func(t *testing.T) {
-				out := newBlockTraceOutput(txns, waiting)
+				withWaitingTraceSlots(t, waiting)
+				out := newBlockTraceOutput(txns)
 				var finished atomic.Int32
 				for i := txns - 1; i >= 0; i-- {
 					go func() {
@@ -88,7 +89,8 @@ func TestBlockTraceOutputKeepsOrderUnderLimit(t *testing.T) {
 // its output, the one in turn still ends its value.
 func TestBlockTraceOutputCancel(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		out := newBlockTraceOutput(2, 1)
+		withWaitingTraceSlots(t, 1)
+		out := newBlockTraceOutput(2)
 		ctx, cancel := context.WithCancel(t.Context())
 		var got bytes.Buffer
 		stream := jsonstream.New(&got)
@@ -116,6 +118,7 @@ func TestBlockTraceOutputCancel(t *testing.T) {
 		first.finish()
 		wg.Wait()
 
+		out.releaseUnwritten()
 		require.ErrorIs(t, waitErr, context.Canceled)
 		require.False(t, out.writeTxn(ctx, 1, stream))
 		stream.WriteArrayEnd()
@@ -126,7 +129,8 @@ func TestBlockTraceOutputCancel(t *testing.T) {
 
 func TestBlockTraceOutputStopsWhenClientIsGone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		out := newBlockTraceOutput(1, 1)
+		withWaitingTraceSlots(t, 1)
+		out := newBlockTraceOutput(1)
 		first := out.txn(t.Context(), 0)
 		var writeErr error
 		var wg sync.WaitGroup
@@ -139,6 +143,7 @@ func TestBlockTraceOutputStopsWhenClientIsGone(t *testing.T) {
 		require.Error(t, stream.Flush())
 		close(out.writerGone)
 		wg.Wait()
+		out.releaseUnwritten()
 		require.ErrorIs(t, writeErr, errTraceWriterGone)
 	})
 }

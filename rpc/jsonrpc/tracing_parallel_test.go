@@ -31,6 +31,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -78,10 +79,15 @@ func requireSameTraceOnAnyCores(t *testing.T, m *execmoduletester.ExecModuleTest
 	return parallel
 }
 
-func withMaxWaitingTraceChunks(t *testing.T, n int) {
-	prev := maxWaitingTraceChunks
-	maxWaitingTraceChunks = n
-	t.Cleanup(func() { maxWaitingTraceChunks = prev })
+// withWaitingTraceSlots gives this test n waiting slots of its own. In a synctest bubble it must be called inside it:
+// waiting on a channel from outside does not count as blocked. At the end every slot must be free again.
+func withWaitingTraceSlots(t *testing.T, n int) {
+	prev, slots := waitingTraceSlots, make(chan struct{}, n)
+	waitingTraceSlots = slots
+	t.Cleanup(func() {
+		waitingTraceSlots = prev
+		require.Empty(t, slots, "waiting slots still held")
+	})
 }
 
 func prestateDiffTracer() *tracersConfig.TraceConfig {
@@ -309,9 +315,9 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 func TestTraceBlockParallelWaitKeepsTimeout(t *testing.T) {
 	m, _ := createLargeTraceTestModule(t)
 	withReplayCPUs(t, 16)
-	withMaxWaitingTraceChunks(t, 1)
 	timeout := "1s"
 	synctest.Test(t, func(t *testing.T) {
+		withWaitingTraceSlots(t, 1)
 		stall := sync.OnceFunc(func() { time.Sleep(time.Minute) })
 		stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
 			stall()
@@ -347,31 +353,64 @@ func TestTraceBlockReturnsReadError(t *testing.T) {
 	}
 }
 
-// TestTraceBlockStopsWhenClientIsGone has a client that stops reading in the last transaction, and leaves once the
-// trace waits for a free chunk.
+// TestTraceBlockStopsWhenClientIsGone has a client that stops reading in one transaction, and leaves once the trace
+// waits for a free chunk or, with many slots, once the transactions after it have queued their output.
 func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 	m, block := createLargeTraceTestModule(t)
-	withMaxWaitingTraceChunks(t, 1)
-	lastHash := []byte(block.Transactions()[block.Transactions().Len()-1].Hash().Hex())
 	errGone := errors.New("client is gone")
-	for _, cpus := range []int{1, 16} {
-		withReplayCPUs(t, cpus)
+	for _, tc := range []struct{ cpus, slots, txnIndex int }{{1, 1, 11}, {16, 1, 11}, {16, 256, 1}} {
+		withReplayCPUs(t, tc.cpus)
+		goneAt := []byte(block.Transactions()[tc.txnIndex].Hash().Hex())
 		db := &openTxCountingDB{TemporalRoDB: m.DB}
 		db.left.Store(100)
 		api := newDebugApiForTest(m)
 		api.db = db
 		synctest.Test(t, func(t *testing.T) {
+			withWaitingTraceSlots(t, tc.slots)
 			stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
-				if bytes.Contains(p, lastHash) {
+				if bytes.Contains(p, goneAt) {
 					synctest.Wait()
 					return 0, errGone
 				}
 				return len(p), nil
 			}))
-			require.ErrorIs(t, api.TraceBlockByNumber(t.Context(), rpc.BlockNumber(1), nil, stream), errGone, "cpus=%d", cpus)
+			require.ErrorIs(t, api.TraceBlockByNumber(t.Context(), rpc.BlockNumber(1), nil, stream), errGone, "%+v", tc)
 		})
-		require.Zero(t, db.open.Load(), "cpus=%d", cpus)
+		require.Zero(t, db.open.Load(), "%+v", tc)
 	}
+}
+
+// TestTraceBlockParallelSharesWaitingSlots has clients that stop reading and so hold every waiting slot: another
+// request must still get its whole trace.
+func TestTraceBlockParallelSharesWaitingSlots(t *testing.T) {
+	m, _ := createLargeTraceTestModule(t)
+	want := requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig { return nil })
+	api := newDebugApiForTest(m)
+	const slots = 4
+	synctest.Test(t, func(t *testing.T) {
+		withWaitingTraceSlots(t, slots)
+		resume := make(chan struct{})
+		var stalled sync.WaitGroup
+		for range 3 {
+			stalled.Go(func() {
+				stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
+					<-resume
+					return len(p), nil
+				}))
+				assert.NoError(t, api.TraceBlockByNumber(t.Context(), rpc.BlockNumber(1), nil, stream))
+			})
+		}
+		synctest.Wait()
+		require.Len(t, waitingTraceSlots, slots)
+
+		var got bytes.Buffer
+		stream := jsonstream.New(&got)
+		require.NoError(t, api.TraceBlockByNumber(t.Context(), rpc.BlockNumber(1), nil, stream))
+		require.NoError(t, stream.Flush())
+		require.True(t, want == got.String())
+		close(resume)
+		stalled.Wait()
+	})
 }
 
 // TestTraceBlockParallelCancelBeforeLargeResult cancels the request when a transaction has its turn but no output yet,
@@ -379,21 +418,21 @@ func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 func TestTraceBlockParallelCancelBeforeLargeResult(t *testing.T) {
 	m := createClearSlotTestModule(t)
 	withReplayCPUs(t, 16)
-	withMaxWaitingTraceChunks(t, 1)
 	useOpcodeCounter()
 	counter := "opcodeCounter"
-	large := json.RawMessage(`"` + strings.Repeat("a", 20*traceChunkSize) + `"`)
+	large := strings.Repeat("a", 20*traceChunkSize)
 	synctest.Test(t, func(t *testing.T) {
+		withWaitingTraceSlots(t, 1)
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var canceling atomic.Bool
-		ctx = withTraceResult(ctx, func() json.RawMessage {
+		ctx = withTraceResult(ctx, func(_ int, s *jsonstream.Stream) {
 			if canceling.CompareAndSwap(false, true) {
 				synctest.Wait()
 				cancel()
 			}
 			<-ctx.Done()
-			return large
+			s.WriteString(large)
 		})
 		err := newDebugApiForTest(m).TraceBlockByNumber(ctx, rpc.BlockNumber(1), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
 		require.ErrorIs(t, err, context.Canceled)
@@ -467,4 +506,37 @@ func TestTraceBlockParallelCancelInLastTransaction(t *testing.T) {
 	var traces []json.RawMessage
 	require.NoError(t, json.Unmarshal(append(got.Bytes(), ']'), &traces))
 	require.Len(t, traces, last+1)
+}
+
+// TestTraceBlockParallelPanicKeepsValidJSON crashes the tracer of the first transaction while it writes its result. Its
+// object must end when a part of it is already written, and must not be written at all otherwise.
+func TestTraceBlockParallelPanicKeepsValidJSON(t *testing.T) {
+	m := createClearSlotTestModule(t)
+	withReplayCPUs(t, 16)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	for _, partWritten := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := withTraceResult(t.Context(), func(txnIndex int, s *jsonstream.Stream) {
+				if txnIndex != 0 {
+					s.WriteNil()
+					return
+				}
+				if partWritten {
+					s.WriteString(strings.Repeat("a", 2*traceChunkSize))
+					assert.NoError(t, s.Flush())
+				}
+				synctest.Wait()
+				panic("test crash")
+			})
+			var got bytes.Buffer
+			stream := jsonstream.New(&got)
+			err := newDebugApiForTest(m).TraceBlockByNumber(ctx, rpc.BlockNumber(1), &tracersConfig.TraceConfig{Tracer: &counter}, stream)
+			require.ErrorIs(t, err, errReplayWorkerPanic)
+			require.NoError(t, stream.Flush())
+			var traces []json.RawMessage
+			require.NoError(t, json.Unmarshal(append(got.Bytes(), ']'), &traces))
+			require.Equal(t, partWritten, len(traces) > 0)
+		})
+	}
 }

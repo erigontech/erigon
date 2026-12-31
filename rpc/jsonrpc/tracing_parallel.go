@@ -44,7 +44,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	header := block.HeaderNoCopy()
 	engine := api.engine()
 
-	out := newBlockTraceOutput(len(txns), maxWaitingTraceChunks)
+	out := newBlockTraceOutput(len(txns))
 	usages := make([]mdgas.TxnGasUsage, len(txns))
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -95,6 +95,7 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 	stop := sync.OnceValue(func() error {
 		cancel()
 		close(out.writerGone)
+		defer out.releaseUnwritten()
 		return replay.Wait()
 	})
 	defer func() { _ = stop() }()

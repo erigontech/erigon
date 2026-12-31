@@ -33,9 +33,9 @@ const (
 	turnTraceChunks = 4
 )
 
-// maxWaitingTraceChunks bounds what one request holds for transactions that wait for their
-// turn: about 64 MB. Only tests change it.
-var maxWaitingTraceChunks = 256
+// waitingTraceSlots bounds the chunks all requests together hold for transactions that wait for
+// their turn: about 64 MB. Only tests change it.
+var waitingTraceSlots = make(chan struct{}, 256)
 
 var (
 	traceChunkPool = sync.Pool{New: func() any { return new([traceChunkSize]byte) }}
@@ -45,11 +45,11 @@ var (
 
 // blockTraceOutput passes the output of transactions traced in parallel to one writer, in block
 // order. A transaction whose turn it is hands its chunks over as they come; the ones after it
-// queue theirs, and wait for their turn once the request holds as many as waiting allows. The
-// transaction in turn never waits for those, so it always gets to the end.
+// queue theirs, and wait for their turn when no waiting slot is free. The transaction in turn has
+// slots of its own, so a request always gets to the end, even when others hold every waiting slot.
 type blockTraceOutput struct {
 	writerGone chan struct{}
-	waiting    chan struct{}
+	waiting    chan struct{} // shared by all requests
 	inTurn     chan struct{}
 	txns       []txnTraceOutput
 }
@@ -81,10 +81,16 @@ func (c *traceChunk) release() {
 	}
 }
 
-func newBlockTraceOutput(txnCount, waiting int) *blockTraceOutput {
+func releaseTraceChunks(chunks []traceChunk) {
+	for i := range chunks {
+		chunks[i].release()
+	}
+}
+
+func newBlockTraceOutput(txnCount int) *blockTraceOutput {
 	o := &blockTraceOutput{
 		writerGone: make(chan struct{}),
-		waiting:    make(chan struct{}, waiting),
+		waiting:    waitingTraceSlots,
 		inTurn:     make(chan struct{}, turnTraceChunks),
 		txns:       make([]txnTraceOutput, txnCount),
 	}
@@ -197,14 +203,17 @@ func (o *blockTraceOutput) writeTxn(ctx context.Context, txnIndex int, stream *j
 		return false
 	}
 	stream.WriteRawParts(func(yield func([]byte) bool) {
+		var chunks []traceChunk
+		var finished bool
+		defer func() { releaseTraceChunks(chunks) }()
 		for {
-			chunks, finished := t.take()
-			for i := range chunks {
-				ok := yield(chunks[i].data)
-				chunks[i].release()
-				if !ok {
+			chunks, finished = t.take()
+			for len(chunks) > 0 {
+				if !yield(chunks[0].data) {
 					return
 				}
+				chunks[0].release()
+				chunks = chunks[1:]
 			}
 			if finished {
 				return
@@ -213,4 +222,12 @@ func (o *blockTraceOutput) writeTxn(ctx context.Context, txnIndex int, stream *j
 		}
 	})
 	return true
+}
+
+// releaseUnwritten gives back the slots of the chunks no one will write. The workers must be done.
+func (o *blockTraceOutput) releaseUnwritten() {
+	for i := range o.txns {
+		chunks, _ := o.txns[i].take()
+		releaseTraceChunks(chunks)
+	}
 }

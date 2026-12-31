@@ -3478,9 +3478,9 @@ func onHundredthOpcode(ctx context.Context, run func()) context.Context {
 	return context.WithValue(ctx, opcodeHookKey{}, run)
 }
 
-// withTraceResult makes the opcodeCounter tracer answer what result returns.
-func withTraceResult(ctx context.Context, result func() json.RawMessage) context.Context {
-	return context.WithValue(ctx, resultHookKey{}, result)
+// withTraceResult makes the opcodeCounter tracer write its result with write.
+func withTraceResult(ctx context.Context, write func(txnIndex int, s *jsonstream.Stream)) context.Context {
+	return context.WithValue(ctx, resultHookKey{}, write)
 }
 
 // useOpcodeCounter registers the opcodeCounter tracer and forgets the counts of earlier traces.
@@ -3496,8 +3496,8 @@ func useOpcodeCounter() {
 			opcodeCounts = append(opcodeCounts, c)
 			opcodeCountsMu.Unlock()
 			onOpcode, _ := ctx.Ctx.Value(opcodeHookKey{}).(func())
-			result, _ := ctx.Ctx.Value(resultHookKey{}).(func() json.RawMessage)
-			return &tracers.Tracer{
+			writeResult, _ := ctx.Ctx.Value(resultHookKey{}).(func(int, *jsonstream.Stream))
+			tracer := &tracers.Tracer{
 				Hooks: &tracing.Hooks{OnOpcodeV2: func(uint64, byte, mdgas.MdGas, mdgas.MdGasCost, tracing.OpContext, []byte, int, error) {
 					if c.ops.Add(1) == 100 && onOpcode != nil {
 						onOpcode()
@@ -3507,9 +3507,6 @@ func useOpcodeCounter() {
 					if reason := c.stopReason.Load(); reason != nil {
 						return nil, *reason // as the built-in tracers answer once stopped
 					}
-					if result != nil {
-						return result(), nil
-					}
 					return json.RawMessage(`{}`), nil
 				},
 				Stop: func(err error) {
@@ -3517,7 +3514,17 @@ func useOpcodeCounter() {
 						c.stopReason.Store(&err)
 					}
 				},
-			}, nil
+			}
+			if writeResult != nil {
+				tracer.MarshalFastJSONTo = func(s *jsonstream.Stream) error {
+					if reason := c.stopReason.Load(); reason != nil {
+						return *reason
+					}
+					writeResult(ctx.TxIndex, s)
+					return nil
+				}
+			}
+			return tracer, nil
 		})
 	})
 	opcodeCountsMu.Lock()
@@ -3623,9 +3630,9 @@ func TestTraceTimeoutStopsTheTransaction(t *testing.T) {
 			})
 			t.Run("structLogger", func(t *testing.T) {
 				// The memory makes the trace too large for the free chunks, so the slow writer holds back the parallel path too.
-				withMaxWaitingTraceChunks(t, 1)
 				config := &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{EnableMemory: true}}
 				synctest.Test(t, func(t *testing.T) {
+					withWaitingTraceSlots(t, 1)
 					stream := jsonstream.New(slowTraceWriter{delay: tracePause})
 					require.EqualError(t, tc.trace(t.Context(), config, stream), "execution timeout")
 				})
