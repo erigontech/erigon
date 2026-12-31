@@ -93,24 +93,3 @@ func (b *BeaconState) updateTargetBalances(index int, change func()) {
 	b.targetBalances.previous += newPrevious - oldPrevious
 	b.targetBalances.current += newCurrent - oldCurrent
 }
-
-// adjustTargetBalancesForParticipation applies a change of one validator's TIMELY_TARGET bit to a live cache.
-func (b *BeaconState) adjustTargetBalancesForParticipation(isCurrentEpoch bool, index int, hasTarget bool) {
-	v := b.validators.Get(index)
-	epoch := b.targetBalances.epoch
-	total := &b.targetBalances.current
-	if !isCurrentEpoch {
-		total = &b.targetBalances.previous
-		if epoch > 0 {
-			epoch--
-		}
-	}
-	if v.Slashed() || !v.Active(epoch) {
-		return
-	}
-	if hasTarget {
-		*total += v.EffectiveBalance()
-	} else {
-		*total -= v.EffectiveBalance()
-	}
-}

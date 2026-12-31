@@ -26,6 +26,7 @@ import (
 	"io"
 	"math/big"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -471,31 +472,37 @@ func pbinCollectOp(collector *etl.Collector, scratch *[8 + eip8297.ValueLength]b
 	return collector.Collect(op.Key, scratch[:])
 }
 
-func pbinLoadSortedLeafCollectors(ctx context.Context, collectors []*etl.Collector, emit func(PBinLeaf) error, progress etl.Progress) error {
-	var previousKey, previousValue []byte
-	var previousStamp uint64
+func pbinLoadSortedLeafCollectors(ctx context.Context, collectors []*etl.Collector, emit func(PBinLeaf) error, progress *PBTProgress) error {
+	var batch *pbtProgressBatch
+	if progress != nil {
+		batch = &pbtProgressBatch{progress: progress, threshold: 4096}
+	}
+	var pending PBinLeaf
 	flush := func() error {
-		if previousKey == nil {
+		if pending.Key == nil {
 			return nil
 		}
-		return emit(PBinLeaf{Key: previousKey, Value: previousValue, Stamp: previousStamp})
+		return emit(pending)
 	}
 	err := etl.MergeLoad("pbin leaf stream", collectors, func(key, value []byte) error {
-		if previousKey != nil && bytes.Equal(previousKey, key) {
-			if !bytes.Equal(previousValue, value[8:]) {
+		batch.Add(1)
+		if pending.Key != nil && bytes.Equal(pending.Key, key) {
+			if !bytes.Equal(pending.Value, value[8:]) {
 				return fmt.Errorf("pbin leaf stream: conflicting values for key %x", key)
 			}
-			previousStamp = max(previousStamp, binary.BigEndian.Uint64(value))
+			pending.Stamp = max(pending.Stamp, binary.BigEndian.Uint64(value))
 			return nil
 		}
 		if err := flush(); err != nil {
 			return err
 		}
-		previousKey = bytes.Clone(key)
-		previousValue = bytes.Clone(value[8:])
-		previousStamp = binary.BigEndian.Uint64(value)
+		row := slices.Concat(key, value[8:])
+		pending.Key = row[:len(key):len(key)]
+		pending.Value = row[len(key):]
+		pending.Stamp = binary.BigEndian.Uint64(value)
 		return nil
-	}, etl.TransformArgs{Progress: progress, Quit: ctx.Done()})
+	}, etl.TransformArgs{Quit: ctx.Done()})
+	batch.Done()
 	if errors.Is(err, common.ErrStopped) && ctx.Err() != nil {
 		return ctx.Err()
 	}

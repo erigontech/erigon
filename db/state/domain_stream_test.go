@@ -5,6 +5,8 @@ import (
 	"container/heap"
 	"context"
 	"math/rand/v2"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
@@ -525,6 +528,74 @@ func TestWalkLatestInDB(t *testing.T) {
 	}
 	require.Equal(t, []string{"b=new", "c=", "d=only"}, walk(10))
 	require.Equal(t, []string{"b=new"}, walk(1))
+}
+
+func TestDomain_FileWalksReturnReadError(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	require := require.New(t)
+
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
+	prefix := []byte{0x01, 0x02}
+	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	for _, k := range keys {
+		require.NoError(writer.PutWithPrev(k, []byte{0xAA}, 1, nil))
+	}
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), true)
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(dt.files, 1)
+
+	// Copy the .kv file without the value of its last key.
+	src := dt.files[0].src.decompressor
+	r := d.dataReader(src)
+	r.Reset(0)
+	var lastKeyEnd, wordsLen uint64
+	for r.HasNext() {
+		_, lastKeyEnd = r.Next(nil)
+		wordsLen, _ = r.Skip()
+	}
+	raw := readFileBytesForTest(t, src.FilePath())
+	wordsStart := uint64(src.Size()) - wordsLen
+	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
+	truncated, err := seg.NewDecompressor(truncatedPath)
+	require.NoError(err)
+	defer truncated.Close()
+	dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
+
+	roTx, err := db.BeginRo(ctx)
+	require.NoError(err)
+	defer roTx.Rollback()
+
+	var visited int
+	var ramIter btree2.MapIter[string, []dataWithTxNum]
+	err = dt.debugIteratePrefixLatest(prefix, ramIter, func(k, v []byte) (bool, error) {
+		visited++
+		return true, nil
+	}, roTx)
+	require.ErrorContains(err, "val not found")
+	require.Positive(visited, "the seek must succeed so the walk reaches the missing value")
+
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
+	}
+	require.ErrorContains(err, "val not found")
 }
 
 func TestDomain_IteratePrefix_MatchesModel(t *testing.T) {

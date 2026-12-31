@@ -113,10 +113,6 @@ func (p *pbtProgressBatch) Reset() {
 	p.progress.mu.Unlock()
 }
 
-func (p *pbtProgressBatch) ProgressBatchSize() uint64 {
-	return p.threshold
-}
-
 func (p *pbtProgressBatch) Done() {
 	if p == nil {
 		return

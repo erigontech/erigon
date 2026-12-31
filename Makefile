@@ -382,7 +382,8 @@ check-eest-shards:
 	done
 	@bash tools/check-eest-shard-coverage.sh
 
-BENCH_PACKAGES = $(sort $(dir $(addprefix ./,$(shell git grep --no-color -G -l '^func Benchmark' -- '*_test.go'))))
+# -z stops git quoting non-ASCII names; sed cuts file names before make splits words; --untracked fails under submodule.recurse=true.
+BENCH_PACKAGES = $(sort $(shell git grep -z --untracked --no-recurse-submodules --no-color -G -l '^func Benchmark' -- '*_test.go' | tr '\0' '\n' | sed 's|^|./|; s|/[^/]*$$|/|'))
 
 ## test-bench:                         check the benchmarks compile and run
 test-bench: override GO_FLAGS += -run=^$$ -bench=. -benchtime=1x -short -timeout=5m

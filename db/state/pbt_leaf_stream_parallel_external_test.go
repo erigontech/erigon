@@ -108,7 +108,7 @@ func TestForEachPBinLeafWithWorkersMatchesSerial(t *testing.T) {
 		at := agg.BeginFilesRo()
 		var parallel []state.PBinLeaf
 		err := state.ForEachPBinLeafWithWorkers(t.Context(), at, nil, true, workers, func(leaf state.PBinLeaf) error {
-			parallel = append(parallel, state.PBinLeaf{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value), Stamp: leaf.Stamp})
+			parallel = append(parallel, leaf)
 			return nil
 		})
 		at.Close()

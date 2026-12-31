@@ -33,7 +33,10 @@ const targetCacheTestEpoch = 10
 func scanTargetBalances(b *BeaconState) (previous, current uint64) {
 	cfg := b.BeaconConfig()
 	currentEpoch := b.Slot() / cfg.SlotsPerEpoch
-	previousEpoch := currentEpoch - 1
+	previousEpoch := currentEpoch
+	if previousEpoch > 0 {
+		previousEpoch--
+	}
 	for i := 0; i < b.ValidatorLength(); i++ {
 		v, _ := b.ValidatorForValidatorIndex(i)
 		if v.Slashed() {

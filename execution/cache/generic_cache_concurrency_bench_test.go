@@ -88,23 +88,6 @@ func BenchmarkGenericCacheParallelMixed(b *testing.B) {
 	b.ReportMetric(100*float64(hits)/float64(hits+misses), "hit%")
 }
 
-// Filling a cache from cold to a large working set. On main this pays whole-
-// cache migration copies; here each shard migrates on its own. Uses only the
-// public put path, so it runs unchanged on both.
-func BenchmarkGenericCacheFill(b *testing.B) {
-	const keys = 1 << 20
-	val := make([]byte, 32)
-	for b.Loop() {
-		c := NewGenericCache[[]byte](128*datasize.MB, func(v []byte) int { return len(v) }, ModeEvictLRU)
-		k := make([]byte, 8)
-		for i := range uint64(keys) {
-			binary.BigEndian.PutUint64(k, i*0x9E3779B97F4A7C15)
-			c.Put(k, val, 1)
-		}
-		c.Close()
-	}
-}
-
 // Read-ahead workers filling distinct cold accounts into one cache at once. The
 // cache already holds 2M entries, so the timed fill grows no table.
 func BenchmarkGenericCacheParallelFill(b *testing.B) {

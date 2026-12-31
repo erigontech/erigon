@@ -45,12 +45,16 @@ func TestPBinLeafStreamDeduplicatesAndRejectsConflicts(t *testing.T) {
 	require.NoError(t, pbinCollectOp(collector, new([8 + eip8297.ValueLength]byte), pbinTestOp(key, value), 3))
 	require.NoError(t, pbinCollectOp(collector, new([8 + eip8297.ValueLength]byte), pbinTestOp(key, value), 7))
 	var leaves []PBinLeaf
+	progress := NewPBTProgress(PBTProgressConfig{Total: 2})
 	require.NoError(t, pbinLoadSortedLeafCollectors(t.Context(), []*etl.Collector{collector}, func(leaf PBinLeaf) error {
 		leaves = append(leaves, leaf)
 		return nil
-	}, nil))
+	}, progress))
+	require.EqualValues(t, 2, progress.done.Load())
 	require.Len(t, leaves, 1)
 	require.EqualValues(t, 7, leaves[0].Stamp)
+	leaves[0].Key = append(leaves[0].Key, 1)
+	require.Equal(t, value, leaves[0].Value)
 
 	conflicting := etl.NewCollector("pbin-leaf-stream-conflict-test", t.TempDir(), etl.NewSortableBuffer(1024), log.Root())
 	defer conflicting.Close()
@@ -87,18 +91,24 @@ func TestPBinLeafStreamStopsWhenCancelled(t *testing.T) {
 }
 
 func TestPBinLeafStreamKeepsEmitterStop(t *testing.T) {
-	collector := etl.NewCollector("pbin-leaf-stream-stop-test", t.TempDir(), etl.NewSortableBuffer(1024), log.Root())
-	defer collector.Close()
 	value := make([]byte, eip8297.ValueLength)
 	value[eip8297.ValueLength-1] = 1
-	for i := range 2 {
-		require.NoError(t, pbinCollectOp(collector, new([8 + eip8297.ValueLength]byte), pbinTestOp(eip8297.TreeKeyCodeChunk(common.Hash{1}, i), value), 1))
+	for name, background := range map[string]bool{"serial": false, "background": true} {
+		t.Run(name, func(t *testing.T) {
+			collector := etl.NewCollector("pbin-leaf-stream-stop-test", t.TempDir(), etl.NewSortableBuffer(1024), log.Root()).MergeInBackground(background)
+			defer collector.Close()
+			for i := range 3 {
+				require.NoError(t, pbinCollectOp(collector, new([8 + eip8297.ValueLength]byte), pbinTestOp(eip8297.TreeKeyCodeChunk(common.Hash{1}, i), value), 1))
+			}
+			progress := NewPBTProgress(PBTProgressConfig{Total: 3})
+			var emitted int
+			err := pbinLoadSortedLeafCollectors(t.Context(), []*etl.Collector{collector}, func(PBinLeaf) error {
+				emitted++
+				return common.ErrStopped
+			}, progress)
+			require.Equal(t, 1, emitted)
+			require.ErrorIs(t, err, common.ErrStopped)
+			require.EqualValues(t, 2, progress.done.Load())
+		})
 	}
-	var emitted int
-	err := pbinLoadSortedLeafCollectors(t.Context(), []*etl.Collector{collector}, func(PBinLeaf) error {
-		emitted++
-		return common.ErrStopped
-	}, nil)
-	require.Equal(t, 1, emitted)
-	require.ErrorIs(t, err, common.ErrStopped)
 }

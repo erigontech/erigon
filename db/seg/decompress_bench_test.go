@@ -19,9 +19,7 @@ package seg
 import (
 	"bytes"
 	"encoding/binary"
-	"fmt"
 	"math/rand"
-	"os"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -270,39 +268,6 @@ func BenchmarkMatchCmpUncompressed(b *testing.B) {
 			i := b.N % len(words)
 			g.Reset(offsets[i])
 			g.NextUncompressed()
-		}
-	})
-}
-
-func BenchmarkDecompressTorrent(t *testing.B) {
-	//fpath := "/Volumes/wotah/mainnet/snapshots/v1.0-013500-014000-bodies.seg"
-	fpath := "/Volumes/wotah/mainnet/snapshots/v1.0-013500-014000-transactions.seg"
-	//fpath := "./v1.0-006000-006500-transactions.seg"
-	st, err := os.Stat(fpath)
-	if err != nil {
-		t.Skipf("requires local snapshot file %s", fpath)
-	}
-	fmt.Printf("file: %v, size: %d\n", st.Name(), st.Size())
-
-	t.Run("init", func(t *testing.B) {
-		for i := 0; i < t.N; i++ {
-			d, err := NewDecompressor(fpath)
-			require.NoError(t, err)
-			d.Close()
-		}
-	})
-	t.Run("run", func(t *testing.B) {
-		d, err := NewDecompressor(fpath)
-		require.NoError(t, err)
-		defer d.Close()
-
-		getter := d.MakeGetter()
-
-		for i := 0; i < t.N && getter.HasNext(); i++ {
-			_, sz := getter.Next(nil)
-			if sz == 0 {
-				t.Fatal("sz == 0")
-			}
 		}
 	})
 }
