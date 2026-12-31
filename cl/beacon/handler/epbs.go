@@ -1148,7 +1148,6 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	recordPublished := func() {
 		payload := signedEnvelope.Message.Payload
-		a.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
 		block, ok := a.forkchoiceStore.GetBlock(gossipKey.BeaconBlockRoot)
 		if ok && block != nil && forkchoice.ValidatePayloadBlobHashes(payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
 			a.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)

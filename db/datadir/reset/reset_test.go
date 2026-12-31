@@ -427,6 +427,23 @@ func makeEntries(t *testing.T, entries []fsEntry, root *os.Root) {
 	}
 }
 
+func TestResetKeepsSnapshotsAndChaindataWhenCaplinRemovalFails(t *testing.T) {
+	withOsRoot(t, func(root *os.Root) {
+		startEntries := []fsEntry{
+			{Name: "caplin/history/mdbx.dat", Remove: func() error { return fs.ErrPermission }},
+			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
+			{Name: "snapshots/" + snaptype.PrivateMarkerName, Data: "private\n"},
+			{Name: "snapshots/" + datadir.PreverifiedFileName},
+			{Name: "chaindata/mdbx.dat"},
+		}
+		makeEntries(t, startEntries, root)
+		r := makeTestingReset(t, startEntries, root, "", ".")
+		r.RemoveCaplin = true
+		qt.Assert(t, qt.ErrorIs(r.Run(), fs.ErrPermission))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+	})
+}
+
 func TestResetKeepsPrivateMarkerWhenARemovalFails(t *testing.T) {
 	withOsRoot(t, func(root *os.Root) {
 		startEntries := []fsEntry{
@@ -448,9 +465,13 @@ func TestResetRefusesBadPrivateMarker(t *testing.T) {
 			{Name: "snapshots/" + snaptype.PrivateMarkerName, Data: "not the marker line"},
 			{Name: "snapshots/v1.1-000020-000030-beaconblocks.seg"},
 			{Name: "chaindata/mdbx.dat"},
+			{Name: "caplin/history/mdbx.dat"},
 		}
 		makeEntries(t, startEntries, root)
 		r := makeTestingReset(t, startEntries, root, "", ".")
+		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*"+snaptype.PrivateMarkerName+".*"))
+		checkFs(t, root.FS(), haveEntries(startEntries...)...)
+		r.RemoveCaplin = true
 		qt.Assert(t, qt.ErrorMatches(r.Run(), ".*"+snaptype.PrivateMarkerName+".*"))
 		checkFs(t, root.FS(), haveEntries(startEntries...)...)
 	})

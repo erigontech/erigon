@@ -235,6 +235,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.BeaconAPIFlag,
 	&utils.BeaconApiAddrFlag,
 	&utils.BeaconApiAllowMethodsFlag,
+	&utils.BeaconApiVirtualHostsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.BeaconApiAllowCredentialsFlag,
 	&utils.BeaconApiPreserveGraffitiFlag,

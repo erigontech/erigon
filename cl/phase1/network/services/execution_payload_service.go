@@ -77,7 +77,6 @@ type pendingEnvelopeLookupRetry struct {
 
 const (
 	seenEnvelopeCacheSize              = 1000
-	duplicateReplayFailedCacheSize     = 16
 	pendingEnvelopeExpiry              = 30 * time.Second
 	pendingEnvelopeCheckInterval       = 100 * time.Millisecond
 	pendingEnvelopeLookupRetryInterval = 5 * time.Second
@@ -106,11 +105,6 @@ type executionPayloadService struct {
 
 	// Cache to track seen envelopes: (beaconBlockRoot, builderIndex) -> struct{}
 	seenEnvelopesCache *lru.Cache[seenEnvelopeKey, struct{}]
-
-	// Payload block hashes whose duplicate is being validated. A copy for a hash in it is dropped, never waited on.
-	duplicateInFlight sync.Map
-	// Beacon block roots whose state replay failed for a duplicate; copies are ignored for a slot.
-	duplicateReplayFailed *lru.CacheWithTTL[common.Hash, struct{}]
 
 	pending               *pendingJobQueue[pendingEnvelopeKey, *pendingEnvelopeJob]
 	pendingBytes          atomic.Uint64
@@ -143,7 +137,6 @@ func NewExecutionPayloadService(
 		emitters:              emitters,
 		gossipManager:         gossipManager,
 		seenEnvelopesCache:    seenEnvelopesCache,
-		duplicateReplayFailed: lru.NewWithTTL[common.Hash, struct{}]("duplicate_envelope_replay_failed", duplicateReplayFailedCacheSize, time.Duration(beaconCfg.SecondsPerSlot)*time.Second),
 		backgroundImportBytes: semaphore.NewWeighted(int64(maxBackgroundImportBytes)),
 		now:                   time.Now,
 	}
@@ -368,7 +361,6 @@ func (s *executionPayloadService) processMessage(
 		}
 		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
-	s.forkchoiceStore.RecordGossipExecutionPayload(envelope.Payload.BlockHash, envelope.Payload.GasLimit)
 	// The gossip checks do not compare the blob hashes with the bid. The import does, but only later.
 	if forkchoice.ValidatePayloadBlobHashes(envelope.Payload, block.Block.Body.GetSignedExecutionPayloadBid().Message.VersionedHashes()) == nil {
 		s.forkchoiceStore.RecordGossipEnvelope(signedEnvelope)
@@ -432,9 +424,6 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 	if payload.BlockHash != block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash {
 		return nil
 	}
-	if err := s.validateDuplicate(incoming); err != nil {
-		return err
-	}
 	if queued != nil {
 		receivedAt = s.queuedArrival(*queued, receivedAt)
 	}
@@ -446,10 +435,7 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 		held, _ := s.forkchoiceStore.GetGossipEnvelope(root)
 		matched = held.Equal(incoming)
 		if !matched {
-			// A suppressed or failed state replay must not turn every live duplicate into a disk read.
-			// The queue is bounded, and a queued receipt has no later chance.
-			_, validated := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash)
-			if !validated && queued == nil || !s.forkchoiceStore.HasEnvelope(root) {
+			if !s.forkchoiceStore.HasEnvelope(root) {
 				return nil
 			}
 			persisted, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
@@ -464,36 +450,6 @@ func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlo
 			receivedAt = s.queuedArrival(*queued, receivedAt)
 		}
 		s.forkchoiceStore.RecordKnownEnvelopeArrival(incoming, receivedAt)
-	}
-	return nil
-}
-
-// validateDuplicate warms the gossip gas-limit cache when possible. A concurrent
-// validation or failed replay can skip this work, so a nil error does not mean that the envelope is valid.
-func (s *executionPayloadService) validateDuplicate(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) error {
-	blockRoot, payload := signedEnvelope.Message.BeaconBlockRoot, signedEnvelope.Message.Payload
-	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
-		return nil
-	}
-	if _, busy := s.duplicateInFlight.LoadOrStore(payload.BlockHash, struct{}{}); busy {
-		return nil
-	}
-	defer s.duplicateInFlight.Delete(payload.BlockHash)
-	if _, failed := s.duplicateReplayFailed.Get(blockRoot); failed {
-		return nil
-	}
-	if _, ok := s.forkchoiceStore.GetGossipExecutionPayloadGasLimit(payload.BlockHash); ok {
-		return nil
-	}
-	err := s.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope)
-	switch {
-	case err == nil:
-		s.forkchoiceStore.RecordGossipExecutionPayload(payload.BlockHash, payload.GasLimit)
-	case errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed),
-		errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable):
-		s.duplicateReplayFailed.Add(blockRoot, struct{}{})
-	case !errors.Is(err, forkchoice.ErrIgnore):
-		return fmt.Errorf("%w: %w", forkchoice.ErrInvalidExecutionPayloadEnvelope, err)
 	}
 	return nil
 }

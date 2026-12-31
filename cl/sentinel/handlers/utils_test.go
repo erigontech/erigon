@@ -32,7 +32,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 )
 
-func setupStore(t *testing.T) (freezeblocks.BeaconSnapshotReader, kv.RwDB) {
+func setupStore(t testing.TB) (freezeblocks.BeaconSnapshotReader, kv.RwDB) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	return tests.NewMockBlockReader(), db
 }

@@ -119,6 +119,9 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	// The anchor is the oldest block in the graph and all others descend from it, so they share every dependent block
+	// before it.
+	dependentSlot = max(dependentSlot, f.forkGraph.AnchorSlot())
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -170,7 +173,17 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+// CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
+// this store would not build either.
+func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
+	cached, err := f.cachedTargetCheckpointState(target)
+	if cached == nil {
+		return nil, err
+	}
+	return cached.beaconCommittee, nil
+}
+
+func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
 	header, ok := f.forkGraph.GetHeader(target.Root)
 	if !ok {
 		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
@@ -180,6 +193,13 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
+	}
+	return nil, nil
+}
+
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	if cached, err := f.cachedTargetCheckpointState(target); cached != nil || err != nil {
+		return cached, err
 	}
 	f.targetStateBuildsMu.Lock()
 	if build, ok := f.targetStateBuilds[target]; ok {

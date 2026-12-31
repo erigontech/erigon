@@ -321,3 +321,96 @@ func TestPreparePostStateMatchesInlineComputation(t *testing.T) {
 		require.Equal(t, want, prepared.attestingIndices[i].indices)
 	}
 }
+
+// After a restart the graph has no blocks below the anchor. The import must still take the committees of the first two
+// epochs from the block's own state, and the first head must find the state of its justified checkpoint without a replay.
+func TestInitialSyncReplaysNoStateNearAnchor(t *testing.T) {
+	blocks, anchor, _ := tests.GetBellatrixRandom()
+	store := newBlockAttestationStore(t, blocks, anchor, false)
+	graph := &stateReadCountingForkGraph{ForkGraph: store.forkGraph}
+	store.forkGraph = graph
+	slotsPerEpoch := anchor.BeaconConfig().SlotsPerEpoch
+	anchorEpoch := graph.AnchorSlot() / slotsPerEpoch
+	epochStarts := map[uint64]common.Hash{anchorEpoch: graph.AnchorRoot()}
+	var headRoot common.Hash
+	for _, block := range blocks {
+		require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		epoch := block.Block.Slot / slotsPerEpoch
+		if block.Block.Slot%slotsPerEpoch == 0 {
+			epochStarts[epoch] = root
+		}
+		if epoch == anchorEpoch+1 {
+			headRoot = root
+		}
+	}
+	_, _, err := store.GetHeadNode()
+	require.NoError(t, err)
+	require.Zero(t, graph.reads)
+
+	headState, err := graph.ForkGraph.ReplayState(headRoot)
+	require.NoError(t, err)
+	for epoch := anchorEpoch; epoch <= anchorEpoch+1; epoch++ {
+		target := solid.Checkpoint{Epoch: epoch, Root: epochStarts[epoch]}
+		require.True(t, store.HeadStateHasTargetShuffling(headState, headRoot, target), "epoch %d", epoch)
+		want, err := store.getCheckpointState(target)
+		require.NoError(t, err)
+		for slot := epoch * slotsPerEpoch; slot < (epoch+1)*slotsPerEpoch; slot++ {
+			for index := range headState.CommitteeCount(epoch) {
+				wantCommittee, _ := want.beaconCommittee(slot, index)
+				got, err := headState.GetBeaconCommitee(slot, index)
+				require.NoError(t, err)
+				require.Equal(t, wantCommittee, got, "slot %d", slot)
+			}
+		}
+	}
+}
+
+func TestInitialSyncBuildsRecentCheckpointStates(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		clockEpoch uint64
+		headServed bool
+		want       []uint64
+	}{
+		{name: "last two epochs", clockEpoch: 5, want: []uint64{3, 4, 5}},
+		{name: "older epoch", clockEpoch: 6, want: []uint64{4, 5}},
+		{name: "head served", clockEpoch: 5, headServed: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			blocks, anchor, _ := tests.GetBellatrixRandom()
+			store := newBlockAttestationStore(t, blocks, anchor, false)
+			cfg := anchor.BeaconConfig()
+			store.OnTick((anchor.GenesisTime() + (test.clockEpoch*cfg.SlotsPerEpoch+1)*cfg.SecondsPerSlot) * 1000)
+			if test.headServed {
+				require.NoError(t, store.syncedDataManager.OnHeadStateWithBlockRoot(anchor, store.forkGraph.AnchorRoot()))
+			}
+			var built []uint64
+			for _, block := range blocks {
+				require.NoError(t, store.OnBlock(t.Context(), block, false, true, false))
+				if block.Block.Slot%cfg.SlotsPerEpoch != 0 {
+					continue
+				}
+				root, err := block.Block.HashSSZ()
+				require.NoError(t, err)
+				checkpoint := solid.Checkpoint{Epoch: block.Block.Slot / cfg.SlotsPerEpoch, Root: root}
+				got, ok := store.checkpointStates.Load(checkpoint)
+				if !ok {
+					continue
+				}
+				built = append(built, checkpoint.Epoch)
+				replayed, err := store.forkGraph.ReplayState(root)
+				require.NoError(t, err)
+				want, err := store.buildCheckpointState(checkpoint, replayed)
+				require.NoError(t, err)
+				if block == blocks[len(blocks)-1] {
+					// The next blocks change this state in place. The checkpoint state must not follow.
+					require.NoError(t, store.forkGraph.CurrentStateLocked(root).UpgradeToCapella())
+				}
+				require.Equal(t, want, got)
+			}
+			require.Equal(t, test.want, built)
+		})
+	}
+}

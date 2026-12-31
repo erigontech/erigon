@@ -37,12 +37,14 @@ import (
 	protocolrules "github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
+	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
@@ -58,6 +60,7 @@ type auraChain struct {
 	builder *aura.AuRa // simulates the blocks to import, so the engine's copies start without rebuilt epochs
 	head    *types.Header
 	nonce   uint64
+	txData  []byte // the input of the transactions that call a contract
 }
 
 var (
@@ -165,13 +168,16 @@ func (c *auraChain) buildBlock(t *testing.T, signer common.Address, contract *co
 	header := builder.MakeEmptyHeader(parent, c.genesis.Config, parent.Time+5, nil)
 	header.Coinbase = signer
 	block := simulatedBlock(signer, contract, c.nonce)
+	if contract != nil && c.txData != nil {
+		block.Calls[0].Data = (*hexutil.Bytes)(&c.txData)
+	}
 	if gasLimit > 0 {
 		header.GasLimit = gasLimit
 		block.BlockOverrides.GasLimit = (*hexutil.Uint64)(&gasLimit)
 	}
 	var txs types.Transactions
 	if contract != nil {
-		txn, err := types.SignTx(types.NewTransaction(c.nonce, *contract, new(uint256.Int), uint64(*block.Calls[0].Gas), uint256.NewInt(1), nil), *types.LatestSignerForChainID(c.genesis.Config.ChainID), auraSenderKey)
+		txn, err := types.SignTx(types.NewTransaction(c.nonce, *contract, new(uint256.Int), uint64(*block.Calls[0].Gas), uint256.NewInt(1), c.txData), *types.LatestSignerForChainID(c.genesis.Config.ChainID), auraSenderKey)
 		require.NoError(t, err)
 		txs = types.Transactions{txn}
 		c.nonce++
@@ -795,6 +801,139 @@ func TestExecutionWitnessAuRaRegistrar(t *testing.T) {
 	got, err := c.witness(c.engine, 5)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+}
+
+// TestIntermediateRootsAuRaWithoutEpochRows checks debug_intermediateRoots on an engine without epoch rows, as on a
+// node that took the AuRa blocks from snapshots: the first root of an epoch's first block holds finalizeChange.
+func TestIntermediateRootsAuRaWithoutEpochRows(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	for i := range 5 {
+		c.signal(t, ab[i%2], contract) // a transaction in every block, so that each has roots
+	}
+	roots := func(engine *aura.AuRa, block *types.Block) []common.Hash {
+		base := newBaseApiForTest(c.m)
+		base._engine = merge.New(engine)
+		got, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).IntermediateRoots(t.Context(), block.Hash(), nil)
+		require.NoError(t, err)
+		return got
+	}
+	for _, block := range c.blocks(t, 1, c.head.Number.Uint64()) {
+		// The end of a block changes no state on this chain, so the root after its only transaction is its own.
+		want := roots(c.engine, block)
+		require.Equal(t, []common.Hash{block.Root()}, want, "block %d", block.NumberU64())
+		require.Equal(t, want, roots(c.newEngine(t), block), "block %d", block.NumberU64())
+	}
+
+	// Without the logs the epochs are rebuilt from, the request returns the pruning error.
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(c.newEngine(t))
+	base._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
+	_, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).IntermediateRoots(t.Context(), c.head.Hash(), nil)
+	require.ErrorIs(t, err, state.ErrPruned)
+}
+
+// TestTraceBlockAuRaStoredWithoutEpochRows checks trace_block and trace_transaction on an engine without epoch rows, in
+// the first block of an epoch, with a validator contract that counts its finalizeChange calls: the transaction sees the
+// count the chain has. The replay starts from the state after the block's first system call, so the engine must not
+// run the call again.
+func TestTraceBlockAuRaStoredWithoutEpochRows(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	genesis := newAuRaChain(t, ab, contractSet{2, ab}).genesis
+	// A system call jumps to offset 0x33: finalizeChange adds one to slot 0, any other call returns the validators.
+	// A transaction stores the count in slot 1 and returns it.
+	head := "6000356000" + "1a" + "607514" + "33" + "73" + "fffffffffffffffffffffffffffffffffffffffe" + "14" + "610033" + "57"
+	txPath := "600054" + "80" + "600155" + "600052" + "60206000f3"
+	validators := "6020600052" + fmt.Sprintf("60%02x602052", len(ab))
+	for i, v := range ab {
+		validators += "73" + v.Hex()[2:] + fmt.Sprintf("60%02x52", 0x40+0x20*i)
+	}
+	validators += fmt.Sprintf("60%02x6000f3", 0x40+0x20*len(ab))
+	system := "5b" + fmt.Sprintf("61%04x57", 0x33+1+4+len(validators)/2) + validators + "5b" + "6001600054016000" + "55" + "00"
+	genesis.Alloc[contract] = types.GenesisAccount{Code: hexutil.MustDecode("0x" + head + txPath + system), Balance: new(big.Int)}
+	c := newAuRaChainFromGenesis(t, genesis)
+	c.extend(t, a, b)
+	c.signal(t, a, contract)
+	c.signal(t, b, contract) // block 4, the first of the epoch of the contract set
+	base := newBaseApiForTest(c.m)
+	base._engine = merge.New(c.newEngine(t))
+	counts := func(slot string, block rpc.BlockNumber) common.Hash {
+		count, err := newEthApiForTest(base, c.m.DB, nil, nil).GetStorageAt(t.Context(), contract, slot, new(rpc.BlockNumberOrHashWithNumber(block)))
+		require.NoError(t, err)
+		return count
+	}
+	require.Equal(t, common.Hash{31: 1}, counts("0x0", 3))
+	require.Equal(t, common.Hash{31: 2}, counts("0x0", 4), "finalizeChange runs in block 4")
+	traces, err := NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Block(t.Context(), 4, nil)
+	require.NoError(t, err)
+	require.NotEmpty(t, traces)
+	require.Equal(t, counts("0x1", 4).Hex(), traces[0].Result.(*TraceResult).Output.String())
+	traces, err = NewTraceAPI(base, c.m.DB, &rpccfg.TraceApiConfig{}).Transaction(t.Context(), *traces[0].TransactionHash, nil)
+	require.NoError(t, err)
+	require.Equal(t, counts("0x1", 4).Hex(), traces[0].Result.(*TraceResult).Output.String())
+}
+
+// waitsInRebuild holds the first log query of an engine copy, which the copy makes while it rebuilds the epochs, until
+// the copy's request ends.
+type waitsInRebuild struct{ *merge.Merge }
+
+func (e waitsInRebuild) ForReplay(history aura.ChainHistory) protocolrules.Engine {
+	history.Logs = func(common.Address, common.Hash, uint64, uint64) (types.Logs, error) {
+		<-history.Ctx.Done()
+		return nil, history.Ctx.Err()
+	}
+	return e.Merge.ForReplay(history)
+}
+
+// TestIntermediateRootsAuRaRebuildEndsAtTimeout checks that the rebuild of the epochs for debug_intermediateRoots stops
+// at the EVM timeout, as the replay of the block does.
+func TestIntermediateRootsAuRaRebuildEndsAtTimeout(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	for i := range 4 {
+		c.signal(t, ab[i%2], contract)
+	}
+	base := newBaseApiForTest(c.m)
+	base._engine = waitsInRebuild{merge.New(c.newEngine(t))}
+	base.evmCallTimeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).IntermediateRoots(t.Context(), c.head.Hash(), nil)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "execution aborted (timeout")
+	case <-time.After(10 * time.Second):
+		t.Fatal("the rebuild did not stop at the timeout")
+	}
+}
+
+// TestTraceBlockAuRaNotStoredWithoutEpochRows checks debug_traceBlock of a block that is not stored, the first of an
+// epoch, on an engine without epoch rows: its transaction runs after finalizeChange, as when the block is imported.
+func TestTraceBlockAuRaNotStoredWithoutEpochRows(t *testing.T) {
+	a, b, contract := common.Address{0x11}, common.Address{0x22}, common.Address{0xaa}
+	ab := []common.Address{a, b}
+	c := newAuRaChain(t, ab, contractSet{2, ab})
+	c.signal(t, a, contract)
+	c.signal(t, b, contract)
+	c.txData = []byte{0x75} // writes the slot finalizeChange marks in its block, which costs less gas after it
+	next := c.buildBlock(t, a, &contract, 0)
+	encoded, err := rlp.EncodeToBytes(next.Blocks[0])
+	require.NoError(t, err)
+	for name, engine := range map[string]*aura.AuRa{"epoch rows": c.engine, "no epoch rows": c.newEngine(t)} {
+		base := newBaseApiForTest(c.m)
+		base._engine = merge.New(engine)
+		var traces []struct{ Result struct{ Gas uint64 } }
+		readGasTrace(t, &traces, func(stream *jsonstream.Stream) error {
+			return NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).TraceBlock(t.Context(), encoded, nil, stream)
+		})
+		require.Len(t, traces, 1, name)
+		require.Equal(t, next.Headers[0].GasUsed, traces[0].Result.Gas, name)
+	}
 }
 
 // TestExecutionWitnessAuRaGenesis checks that genesis, which has no epochs before it, gets a witness of its own state.

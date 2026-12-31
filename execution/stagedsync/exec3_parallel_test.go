@@ -541,6 +541,7 @@ func newSimExecutor(config *chain.Config, db kv.TemporalRwDB, domains *execctx.S
 	return &parallelExecutor{
 		txExecutor: txExecutor{
 			cfg: ExecuteBlockCfg{
+				cache:       NewExecWorkerCache(),
 				chainConfig: config,
 				db:          db,
 				engine:      ethash.NewFaker(),
@@ -694,7 +695,7 @@ func TestParallelExecutorWorkerPoolSize(t *testing.T) {
 			chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 			pe := &parallelExecutor{
 				txExecutor: txExecutor{
-					cfg:    ExecuteBlockCfg{chainConfig: chainSpec.Config, db: db},
+					cfg:    ExecuteBlockCfg{chainConfig: chainSpec.Config, db: db, cache: NewExecWorkerCache()},
 					doms:   domains,
 					rs:     state.NewStateV3Buffered(state.NewStateV3(domains, false, log.New())),
 					logger: log.New(),
@@ -979,6 +980,15 @@ func TestAlternatingTxWithMetadata(t *testing.T) {
 
 // --- Benchmarks (full parameter sweeps, only run with -bench) ---
 
+func firstCaseUnderShort(sweeps ...*[]int) {
+	if !testing.Short() {
+		return
+	}
+	for _, sweep := range sweeps {
+		*sweep = (*sweep)[:1]
+	}
+}
+
 // BenchmarkLessConflicts runs the full low-contention parameter sweep.
 // Run with: go test -run='^$' -bench=BenchmarkLessConflicts -benchtime=1x
 func BenchmarkLessConflicts(b *testing.B) {
@@ -990,12 +1000,7 @@ func BenchmarkLessConflicts(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1029,12 +1034,7 @@ func BenchmarkLessConflictsWithMetadata(b *testing.B) {
 	numReads := []int{100, 200}
 	numWrites := []int{100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	taskRunner := func(numTx int, numRead int, numWrite int, numNonIO int) (time.Duration, time.Duration, time.Duration) {
 		rng := rand.New(rand.NewSource(0))
@@ -1058,12 +1058,7 @@ func BenchmarkMoreConflicts(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1097,12 +1092,7 @@ func BenchmarkMoreConflictsWithMetadata(b *testing.B) {
 	numReads := []int{100, 200}
 	numWrites := []int{100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	taskRunner := func(numTx int, numRead int, numWrite int, numNonIO int) (time.Duration, time.Duration, time.Duration) {
 		rng := rand.New(rand.NewSource(0))
@@ -1126,12 +1116,7 @@ func BenchmarkRandomTx(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1165,12 +1150,7 @@ func BenchmarkRandomTxWithMetadata(b *testing.B) {
 	numReads := []int{100, 200}
 	numWrites := []int{100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	taskRunner := func(numTx int, numRead int, numWrite int, numNonIO int) (time.Duration, time.Duration, time.Duration) {
 		rng := rand.New(rand.NewSource(0))
@@ -1194,12 +1174,7 @@ func BenchmarkTxWithLongTailRead(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
-	if testing.Short() {
-		totalTxs = totalTxs[:1]
-		numReads = numReads[:1]
-		numWrites = numWrites[:1]
-		numNonIO = numNonIO[:1]
-	}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	for _, numTx := range totalTxs {
 		for _, numRead := range numReads {
@@ -1234,6 +1209,7 @@ func BenchmarkTxWithLongTailReadWithMetadata(b *testing.B) {
 	numReads := []int{100, 200}
 	numWrites := []int{100, 200}
 	numNonIO := []int{100, 500}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	taskRunner := func(numTx int, numRead int, numWrite int, numNonIO int) (time.Duration, time.Duration, time.Duration) {
 		rng := rand.New(rand.NewSource(0))
@@ -1344,6 +1320,7 @@ func BenchmarkDexScenario(b *testing.B) {
 	numReads := []int{20, 100, 200}
 	numWrites := []int{20, 100, 200}
 	numNonIO := []int{100, 500}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	checks := composeValidations([]propertyCheck{checkNoStatusOverlap, dexPostValidation, checkNoDroppedTx})
 
@@ -1396,6 +1373,7 @@ func BenchmarkDexScenarioWithMetadata(b *testing.B) {
 	numReads := []int{100, 200}
 	numWrites := []int{100, 200}
 	numNonIO := []int{100, 500}
+	firstCaseUnderShort(&totalTxs, &numReads, &numWrites, &numNonIO)
 
 	checks := composeValidations([]propertyCheck{checkNoStatusOverlap, dexPostValidation, checkNoDroppedTx})
 
@@ -1497,6 +1475,7 @@ func newResumeTestExec(t *testing.T, db kv.TemporalRwDB, config *chain.Config) (
 	pe := &parallelExecutor{
 		txExecutor: txExecutor{
 			cfg: ExecuteBlockCfg{
+				cache:       NewExecWorkerCache(),
 				chainConfig: config,
 				db:          db,
 				engine:      ethash.NewFaker(),

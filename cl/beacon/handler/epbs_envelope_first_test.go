@@ -681,7 +681,6 @@ func TestPostEnvelopeContentsGossipModeEnvelopePublishFailureStopsBeforeColumns(
 	require.False(t, f.forkchoice.OnExecutionPayloadCalled)
 	f.requireNoArrival()
 	f.requireContentsRequiredRecord(false)
-	require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
 
 	f.failEnvelope = nil
 	second := f.postContents(t.Context(), body, "")

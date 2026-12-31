@@ -2055,7 +2055,7 @@ func TestPostExecutionPayloadEnvelopesEmitsImportedAndAvailableEvents(t *testing
 	}
 }
 
-func TestPostExecutionPayloadEnvelopeRecordsPayloadOnlyAfterGossipValidation(t *testing.T) {
+func TestPostExecutionPayloadEnvelopePublishesOnlyAfterGossipValidation(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		validation error
@@ -2079,7 +2079,6 @@ func TestPostExecutionPayloadEnvelopeRecordsPayloadOnlyAfterGossipValidation(t *
 			envelope.Message.BeaconBlockRoot = root
 			envelope.Message.BuilderIndex = 4
 			envelope.Message.Payload.BlockHash = common.HexToHash("0xb10c")
-			envelope.Message.Payload.GasLimit = 31_000_000
 			fcu.Blocks = map[common.Hash]*cltypes.SignedBeaconBlock{
 				root: {Block: &cltypes.BeaconBlock{Slot: 13, Body: cltypes.NewBeaconBody(handler.beaconChainCfg, clparams.GloasVersion)}},
 			}
@@ -2096,10 +2095,8 @@ func TestPostExecutionPayloadEnvelopeRecordsPayloadOnlyAfterGossipValidation(t *
 
 			if tc.validation == nil {
 				require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-				require.Equal(t, map[common.Hash]uint64{envelope.Message.Payload.BlockHash: 31_000_000}, fcu.GossipExecutionPayloadGasLimitMap)
 			} else {
 				require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
-				require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 			}
 		})
 	}
@@ -2201,7 +2198,6 @@ func TestPostExecutionPayloadEnvelopeConsensusFailureIsNotBroadcast(t *testing.T
 			require.True(t, fcu.ValidateExecutionPayloadEnvelopeForGossipCalled)
 			require.True(t, fcu.ValidateExecutionPayloadEnvelopeForConsensusCalled)
 			require.False(t, fcu.OnExecutionPayloadCalled)
-			require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 		})
 	}
 }
@@ -2233,7 +2229,6 @@ func TestPostExecutionPayloadEnvelopesRejectsEquivocatingBlockBeforeGossip(t *te
 
 	require.Equal(t, http.StatusBadRequest, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), "equivocation")
-	require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 }
 
 func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *testing.T) {
@@ -2267,7 +2262,6 @@ func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *test
 
 	require.Equal(t, http.StatusInternalServerError, recorder.Code, recorder.Body.String())
 	require.Contains(t, recorder.Body.String(), "gossip unavailable")
-	require.Empty(t, fcu.GossipExecutionPayloadGasLimitMap)
 	for range 3 {
 		<-events
 	}
@@ -2280,7 +2274,6 @@ func TestPostExecutionPayloadEnvelopesReturnsErrorWhenGossipPublishFails(t *test
 	recorder = httptest.NewRecorder()
 	handler.PostEthV1BeaconExecutionPayloadEnvelope(recorder, request)
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
-	require.Len(t, fcu.GossipExecutionPayloadGasLimitMap, 1)
 	select {
 	case event := <-events:
 		t.Fatalf("retry emitted duplicate event %s", event.Event)
