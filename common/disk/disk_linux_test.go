@@ -20,34 +20,18 @@ package disk
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common/dir"
 )
 
 func TestStorageGaugesMatchProcStorageBytes(t *testing.T) {
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	defer r.Close()
-	defer w.Close()
-	page := make([]byte, 4096)
-	for range 16 {
-		_, err = w.Write(page)
-		require.NoError(t, err)
-		_, err = io.ReadFull(r, page)
-		require.NoError(t, err)
-	}
-
-	f, err := os.Create(filepath.Join(t.TempDir(), "storage"))
-	require.NoError(t, err)
-	defer f.Close()
-	_, err = f.Write(page[:1])
-	require.NoError(t, err)
-	require.NoError(t, f.Sync())
+	require.NoError(t, dir.WriteFileWithFsync(filepath.Join(t.TempDir(), "storage"), []byte{1}, 0o644))
 
 	readBytes.SetUint64(math.MaxUint32)
 	writeBytes.SetUint64(math.MaxUint32)
