@@ -285,6 +285,7 @@ func TestAggregateIsIgnoredIfHeadIsNotOnFinalizedChain(t *testing.T) {
 			message.AggregatorIndex = 0
 			message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
 			prepareTargetShufflingAggregate(t, s, fcu, agg, []uint32{0, tc.attester}, true)
+			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return tc.headOnFinalized, nil })
 			message.AggregatorIndex = tc.aggregator
 			if tc.cached {
 				fcu.CachedTargetCommitteesFn = func(target solid.Checkpoint) (forkchoice.TargetCommitteeView, error) {
