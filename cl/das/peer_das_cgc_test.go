@@ -76,7 +76,7 @@ func TestPeerDasCustodyRaiseMovesEarliestAvailableSlot(t *testing.T) {
 	peerDas.UpdateValidatorsCustody(clparams.MainnetBeaconConfig.SamplesPerSlot + 1)
 	require.Equal(t, uint64(1001), state.GetEarliestAvailableSlot())
 
-	require.NoError(t, peerDas.PruneBelow(200))
+	require.NoError(t, peerDas.PruneBelow(t.Context(), 200))
 	require.Equal(t, uint64(1001), state.GetEarliestAvailableSlot(), "the prune floor must not lower it below the raise")
 }
 
@@ -98,7 +98,7 @@ func TestPeerDasRestoresCustodyRaiseSlot(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	second.Start(ctx)
-	require.NoError(t, second.PruneBelow(200))
+	require.NoError(t, second.PruneBelow(t.Context(), 200))
 	require.Equal(t, uint64(1001), secondState.GetEarliestAvailableSlot())
 }
 
@@ -110,7 +110,7 @@ func TestPeerDasRestartAfterRaiseWithinSampledColumnsKeepsEarliestAvailableSlot(
 
 	second, secondState := newCgcTestPeerDas(t, db, newCgcTestLocalNode(t), 5000)
 	second.Start(t.Context())
-	require.NoError(t, second.PruneBelow(200))
+	require.NoError(t, second.PruneBelow(t.Context(), 200))
 	require.Equal(t, uint64(200), secondState.GetEarliestAvailableSlot())
 }
 
@@ -123,12 +123,12 @@ func TestPeerDasStartRecordsRaiseSlotForCountStoredWithoutOne(t *testing.T) {
 
 	first, firstState := newCgcTestPeerDas(t, db, newCgcTestLocalNode(t), 5000)
 	first.Start(t.Context())
-	require.NoError(t, first.PruneBelow(200))
+	require.NoError(t, first.PruneBelow(t.Context(), 200))
 	require.Equal(t, uint64(5001), firstState.GetEarliestAvailableSlot())
 
 	second, secondState := newCgcTestPeerDas(t, db, newCgcTestLocalNode(t), 9000)
 	second.Start(t.Context())
-	require.NoError(t, second.PruneBelow(200))
+	require.NoError(t, second.PruneBelow(t.Context(), 200))
 	require.Equal(t, uint64(5001), secondState.GetEarliestAvailableSlot(), "the recorded raise slot must be persisted")
 }
 
@@ -215,8 +215,8 @@ func newCgcTestPeerDasWithClock(t *testing.T, db kv.RwDB, localNode *enode.Local
 	clock := eth_clock.NewMockEthereumClock(ctrl)
 	clock.EXPECT().GetCurrentSlot().DoAndReturn(currentSlot).AnyTimes()
 	columnStorage := blob_storage_mock_services.NewMockDataColumnStorage(ctrl)
-	columnStorage.EXPECT().PruneBelow(gomock.Any()).Return(nil).AnyTimes()
-	columnStorage.EXPECT().EarliestStoredSlot().Return(uint64(150), true, nil).AnyTimes()
+	columnStorage.EXPECT().PruneBelow(gomock.Any(), gomock.Any()).Return(nil).AnyTimes()
+	columnStorage.EXPECT().EarliestStoredSlot(gomock.Any()).Return(uint64(150), true, nil).AnyTimes()
 	state := peerdasstate.NewPeerDasState(&beaconConfig, &networkConfig)
 	state.SetLocalNodeID(localNode)
 	return NewPeerDas(nil, &beaconConfig, &clparams.CaplinConfig{}, columnStorage, nil, nil, localNode.ID(), clock, state, gossipManager, nil, db), state

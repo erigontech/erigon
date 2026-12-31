@@ -72,7 +72,7 @@ type PeerDas interface {
 	IsDataAvailable(slot uint64, blockRoot common.Hash) (bool, error)
 	ImportColumnsFromBlobs(ctx context.Context, block *cltypes.SignedBeaconBlock, blobs [][]byte, cellProofs [][][]byte, claim func([]*cltypes.DataColumnSidecar)) ([]*cltypes.DataColumnSidecar, error)
 	ImportFuluColumnsFromBlobs(ctx context.Context, column *cltypes.DataColumnSidecar, blobs [][]byte, cellProofs [][][]byte) ([]*cltypes.DataColumnSidecar, error)
-	PruneBelow(slot uint64) error
+	PruneBelow(ctx context.Context, slot uint64) error
 	UpdateValidatorsCustody(cgc uint64)
 	TryScheduleRecover(slot uint64, blockRoot common.Hash) error
 	IsBlobAlreadyRecovered(blockRoot common.Hash) bool
@@ -624,9 +624,9 @@ func (d *peerdas) UpdateValidatorsCustody(cgc uint64) {
 
 // InitEarliestAvailableSlot advertises the stored columns before the first prune, which runs
 // only once the node reaches the head; until then the zero value would claim the full history.
-func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, caplinConfig *clparams.CaplinConfig, currentSlot uint64) {
-	stored, found, err := columnStorage.EarliestStoredSlot()
-	if err != nil {
+func InitEarliestAvailableSlot(ctx context.Context, state *peerdasstate.PeerDasState, columnStorage blob_storage.DataColumnStorage, beaconConfig *clparams.BeaconChainConfig, caplinConfig *clparams.CaplinConfig, currentSlot uint64) {
+	stored, found, err := columnStorage.EarliestStoredSlot(ctx)
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[peerdas] failed to read the earliest stored column slot", "err", err)
 	}
 	if err != nil || !found {
@@ -636,15 +636,15 @@ func InitEarliestAvailableSlot(state *peerdasstate.PeerDasState, columnStorage b
 	state.SetEarliestAvailableSlot(max(caplinConfig.ColumnRetentionFloor(beaconConfig, currentSlot), stored))
 }
 
-func (d *peerdas) PruneBelow(slot uint64) error {
-	err := d.columnStorage.PruneBelow(slot)
+func (d *peerdas) PruneBelow(ctx context.Context, slot uint64) error {
+	err := d.columnStorage.PruneBelow(ctx, slot)
 	if errors.Is(err, blob_storage.ErrPruneNotStarted) {
 		return err
 	}
 	d.pruneBlobRecoveriesBelow(slot)
 	// The prune floor does not mean the columns above it are stored, so advertise the earliest
 	// stored column slot when it is higher. It drops when a backfill stores earlier columns.
-	stored, found, storedErr := d.columnStorage.EarliestStoredSlot()
+	stored, found, storedErr := d.columnStorage.EarliestStoredSlot(ctx)
 	if storedErr == nil {
 		d.state.SetLocalReadFloor(max(slot, stored))
 		if !found {
@@ -653,6 +653,9 @@ func (d *peerdas) PruneBelow(slot uint64) error {
 		}
 		d.state.SetEarliestAvailableSlot(max(slot, stored))
 		return err
+	}
+	if errors.Is(storedErr, context.Canceled) { // shutdown
+		return storedErr
 	}
 	log.Warn("[peerdas] failed to read the earliest stored column slot", "err", storedErr)
 	if slot == 0 || slot > d.state.GetLocalReadFloor() {

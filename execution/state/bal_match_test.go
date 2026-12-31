@@ -239,3 +239,57 @@ func TestBlockAccessListBuilderMatchesRandomHistories(t *testing.T) {
 		require.False(t, build().Matches(other))
 	}
 }
+
+func TestBlockAccessListFieldOrder(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	b := NewBlockAccessListBuilder()
+	for i, tx := range []int{3, -1, 1, 3, -1} {
+		w := new(WriteSet)
+		header := WriteHeader{Address: addr, Version: Version{TxIndex: tx}}
+		w.SetNonce(addr, &VersionedWrite[uint64]{WriteHeader: header, Val: uint64(i + 1)})
+		w.SetBalance(addr, &VersionedWrite[uint256.Int]{WriteHeader: header, Val: uint256.Int{uint64(i + 1)}})
+		w.SetCode(addr, &VersionedWrite[accounts.Code]{WriteHeader: header, Val: accounts.Code{Bytes: []byte{byte(i + 1)}}})
+		b.Add(b.Next(), ReadSet{}, w)
+	}
+	want := types.BlockAccessList{{Address: addr.Value()}}
+	for i, v := range []uint64{5, 3, 4} {
+		idx := uint32(2 * i)
+		want[0].NonceChanges = append(want[0].NonceChanges, &types.NonceChange{Index: idx, Value: v})
+		want[0].BalanceChanges = append(want[0].BalanceChanges, &types.BalanceChange{Index: idx, Value: uint256.Int{v}})
+		want[0].CodeChanges = append(want[0].CodeChanges, &types.CodeChange{Index: idx, Bytecode: []byte{byte(v)}})
+	}
+	require.True(t, b.Matches(want))
+	require.True(t, b.Matches(want))
+	require.Equal(t, want, b.Build())
+}
+
+func TestBlockAccessListFieldOwnership(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	empty := accounts.InternAddress(common.Address{2})
+	b := NewBlockAccessListBuilder()
+	for _, a := range []accounts.Address{addr, empty} {
+		account := ensureAccountState(b.ac, a)
+		account.updateReadBalance(uint256.Int{7})
+		account.applyWriteBalance(uint256.Int{9}, 1)
+		account.applyWriteBalance(uint256.Int{7}, 1)
+	}
+	b.ac[empty].initialCodeEmpty = true
+	b.ac[empty].applyWriteCode(accounts.Code{Bytes: []byte{1}}, 1)
+	b.ac[empty].applyWriteCode(accounts.Code{}, 1)
+
+	code := []byte{0x60, 1}
+	b.ac[addr].applyWriteCode(accounts.Code{Bytes: code}, 1)
+	want := types.BlockAccessList{
+		{Address: addr.Value(), CodeChanges: []*types.CodeChange{{Index: 1, Bytecode: []byte{0x60, 1}}}},
+		{Address: empty.Value()},
+	}
+	require.True(t, b.Matches(want))
+	b.ac[addr].applyWriteBalance(uint256.Int{8}, 1)
+	want[0].BalanceChanges = []*types.BalanceChange{{Index: 1, Value: uint256.Int{8}}}
+	require.True(t, b.Matches(want))
+	got := b.Build()
+	clear(code)
+	require.Equal(t, want, got)
+	require.Nil(t, got[1].BalanceChanges)
+	require.Nil(t, got[1].CodeChanges)
+}

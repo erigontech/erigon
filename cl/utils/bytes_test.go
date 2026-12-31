@@ -72,3 +72,40 @@ func TestIsNonStrictSupersetBitlist(t *testing.T) {
 	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0b1111}, []byte{0b0111}))
 	require.False(t, utils.IsNonStrictSupersetBitlist([]byte{0xff, 0x01}, []byte{0xff}))
 }
+
+func TestAppendSnappyDecodedWithLimit(t *testing.T) {
+	payload := []byte("payload")
+	compressed := utils.CompressSnappy(payload)
+	want := append([]byte{1, 2}, payload...)
+
+	got, err := utils.AppendSnappyDecodedWithLimit([]byte{1, 2}, compressed, 100)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+
+	roomy := append(make([]byte, 0, 64), 1, 2)
+	got, err = utils.AppendSnappyDecodedWithLimit(roomy, compressed, 100)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Same(t, &roomy[0], &got[0])
+}
+
+func TestAppendSnappyDecodedKeepsDstAndGrownCapacityOnCorruptBody(t *testing.T) {
+	dst := []byte{1, 2}
+	corrupt := []byte{16, 0xff, 0xff} // declares 16 decoded bytes, body is not snappy
+	got, err := utils.AppendSnappyDecodedWithLimit(dst, corrupt, 100)
+	require.Error(t, err)
+	require.Equal(t, dst, got)
+	require.GreaterOrEqual(t, cap(got), len(dst)+16)
+}
+
+func TestDecompressSnappyOfAnEmptyPayloadIsNonNil(t *testing.T) {
+	empty := utils.CompressSnappy(nil)
+	got, err := utils.DecompressSnappyWithLimit(empty, 0)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got)
+	got, err = utils.DecompressSnappy(empty, true)
+	require.NoError(t, err)
+	require.NotNil(t, got)
+	require.Empty(t, got)
+}

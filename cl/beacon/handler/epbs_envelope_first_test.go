@@ -686,7 +686,6 @@ func TestPostEnvelopeContentsGossipModeEnvelopePublishFailureStopsBeforeColumns(
 	retry, ok := f.handler.matchingExecutionPayloadEnvelopeRetry(key, root)
 	require.True(t, ok)
 	require.False(t, retry.ContentsRequired)
-	require.Empty(t, f.forkchoice.GossipExecutionPayloadGasLimitMap)
 
 	f.failEnvelope = nil
 	second := f.postContents(t.Context(), body, "")

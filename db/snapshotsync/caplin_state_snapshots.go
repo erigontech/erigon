@@ -82,18 +82,22 @@ func BeaconSimpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, tmp
 }
 
 func getKvGetterForStateTable(db kv.RoDB, tableName string) KeyValueGetter {
-	return func(numId uint64) ([]byte, []byte, error) {
-		var key, value []byte
-		if err := db.View(context.TODO(), func(tx kv.Tx) error {
-			key = base_encoding.Encode64ToBytes4(numId)
-			v, err := tx.GetOne(tableName, key)
-			value = bytes.Clone(v)
-			return err
-		}); err != nil {
-			return nil, nil, err
-		}
-		return key, value, nil
+	return func(slot uint64) ([]byte, []byte, error) {
+		return stateTableRow(context.Background(), db, tableName, slot)
 	}
+}
+
+func stateTableRow(ctx context.Context, db kv.RoDB, table string, slot uint64) ([]byte, []byte, error) {
+	key := base_encoding.Encode64ToBytes4(slot)
+	var value []byte
+	if err := db.View(ctx, func(tx kv.Tx) error {
+		v, err := tx.GetOne(table, key)
+		value = bytes.Clone(v)
+		return err
+	}); err != nil {
+		return nil, nil, err
+	}
+	return key, value, nil
 }
 
 // PQRegistrationsRowRequired reports whether the PQRegistrations table must have a row at the slot: the Heze fork slot
@@ -167,17 +171,32 @@ func checkStoredPQRegistrationsRow(cfg *clparams.BeaconChainConfig, slot uint64,
 	return nil
 }
 
+func checkedStateGetter(cfg *clparams.BeaconChainConfig, table string, getter KeyValueGetter) KeyValueGetter {
+	switch table {
+	case kv.PQRegistrations:
+		return requirePQRegistrationsRows(cfg, getter)
+	case kv.PtcWindowEpochTable:
+		if cfg != nil {
+			return requireEpochRows(cfg, table, forkSlot(cfg, cfg.GloasForkEpoch), 0, getter)
+		}
+	case kv.RandaoMixes:
+		var first uint64
+		if cfg != nil {
+			first = cfg.RoundSlotToEpoch(cfg.GenesisSlot)
+		}
+		return requireEpochRows(cfg, table, first, length.Hash, getter)
+	}
+	return getter
+}
+
 func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) SnapshotTypes {
-	pqRegistrationsGetter := requirePQRegistrationsRows(cfg, getKvGetterForStateTable(db, kv.PQRegistrations))
-	var gloasForkSlot, hezeForkSlot, randaoMixesFirstSlot uint64
+	var gloasForkSlot, hezeForkSlot uint64
 	if cfg != nil {
-		randaoMixesFirstSlot = cfg.RoundSlotToEpoch(cfg.GenesisSlot)
 		gloasForkSlot = forkSlot(cfg, cfg.GloasForkEpoch)
 		hezeForkSlot = forkSlot(cfg, cfg.HezeForkEpoch)
 	}
-	ptcWindowEpochGetter := requireEpochRows(cfg, kv.PtcWindowEpochTable, gloasForkSlot, 0, getKvGetterForStateTable(db, kv.PtcWindowEpochTable))
-	randaoMixesGetter := requireEpochRows(cfg, kv.RandaoMixes, randaoMixesFirstSlot, length.Hash, getKvGetterForStateTable(db, kv.RandaoMixes))
-	return SnapshotTypes{
+	types := SnapshotTypes{
+		db: db,
 		KeyValueGetters: map[string]KeyValueGetter{
 			kv.ValidatorEffectiveBalance:     getKvGetterForStateTable(db, kv.ValidatorEffectiveBalance),
 			kv.ValidatorSlashings:            getKvGetterForStateTable(db, kv.ValidatorSlashings),
@@ -193,7 +212,7 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.CurrentSyncCommittee:          getKvGetterForStateTable(db, kv.CurrentSyncCommittee),
 			kv.Eth1DataVotes:                 getKvGetterForStateTable(db, kv.Eth1DataVotes),
 			kv.IntraRandaoMixes:              getKvGetterForStateTable(db, kv.IntraRandaoMixes),
-			kv.RandaoMixes:                   randaoMixesGetter,
+			kv.RandaoMixes:                   getKvGetterForStateTable(db, kv.RandaoMixes),
 			kv.BalancesDump:                  getKvGetterForStateTable(db, kv.BalancesDump),
 			kv.EffectiveBalancesDump:         getKvGetterForStateTable(db, kv.EffectiveBalancesDump),
 			kv.PendingConsolidations:         getKvGetterForStateTable(db, kv.PendingConsolidations),
@@ -212,14 +231,18 @@ func MakeCaplinStateSnapshotsTypes(db kv.RoDB, cfg *clparams.BeaconChainConfig) 
 			kv.ExecutionPayloadAvailabilityTable: getKvGetterForStateTable(db, kv.ExecutionPayloadAvailabilityTable),
 			kv.BuilderPendingPaymentsTable:       getKvGetterForStateTable(db, kv.BuilderPendingPaymentsTable),
 			kv.LatestExecutionPayloadBidTable:    getKvGetterForStateTable(db, kv.LatestExecutionPayloadBidTable),
-			kv.PtcWindowEpochTable:               ptcWindowEpochGetter,
-			kv.PQRegistrations:                   pqRegistrationsGetter,
+			kv.PtcWindowEpochTable:               getKvGetterForStateTable(db, kv.PtcWindowEpochTable),
+			kv.PQRegistrations:                   getKvGetterForStateTable(db, kv.PQRegistrations),
 		},
 		Compression:   map[string]bool{},
 		GloasForkSlot: gloasForkSlot,
 		HezeForkSlot:  hezeForkSlot,
 		Config:        cfg,
 	}
+	for table, getter := range types.KeyValueGetters {
+		types.KeyValueGetters[table] = checkedStateGetter(cfg, table, getter)
+	}
+	return types
 }
 
 // value: chunked(ssz(SignedBeaconBlocks))
@@ -239,6 +262,7 @@ type CaplinStateSnapshots struct {
 type KeyValueGetter func(numId uint64) ([]byte, []byte, error)
 
 type SnapshotTypes struct {
+	db              kv.RoDB
 	KeyValueGetters map[string]KeyValueGetter
 	Compression     map[string]bool
 	GloasForkSlot   uint64
@@ -611,7 +635,7 @@ func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, _ *chain.
 		Salt:       &salt,
 		BaseDataID: sn.From,
 	}
-	if err := snaptype.BuildIndexWithSnapName(ctx, sn, cfg, log.LvlDebug, p, func(idx *recsplit.RecSplit, i, offset uint64, word []byte) error {
+	if err := snaptype.BuildOffsetIndex(ctx, sn, cfg, log.LvlDebug, p, func(idx *recsplit.RecSplit, i, offset uint64) error {
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Generating idx for "+sn.Name(), "progress", i)
 		}
@@ -643,6 +667,67 @@ func caplinStateFileName(snapName string, fromSlot, toSlot uint64) (string, erro
 type caplinStateDumpJob struct {
 	name     string
 	from, to uint64
+}
+
+type stateDumpBatch struct {
+	from, to uint64
+	words    [128][]byte
+	buf      []byte
+}
+
+func (b *stateDumpBatch) read(ctx context.Context, db kv.RoDB, table string, from, to uint64) error {
+	const maxBytes = 1 << 20
+	b.from = from
+	b.to = min(to, from+uint64(len(b.words)))
+	clear(b.words[:])
+	b.buf = b.buf[:0]
+	return db.View(ctx, func(tx kv.Tx) error {
+		c, err := tx.Cursor(table)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		last := base_encoding.Encode64ToBytes4(b.to - 1)
+		for k, v, err := c.Seek(base_encoding.Encode64ToBytes4(from)); ; k, v, err = c.Next() {
+			if err != nil {
+				return err
+			}
+			if k == nil || bytes.Compare(k, last) > 0 {
+				return nil
+			}
+			if len(k) != 4 {
+				continue
+			}
+			slot := base_encoding.Decode64FromBytes4(k)
+			if slot > from && len(v) > maxBytes-len(b.buf) {
+				b.to = slot
+				return nil
+			}
+			start := len(b.buf)
+			b.buf = append(b.buf, v...)
+			b.words[slot-from] = b.buf[start:len(b.buf):len(b.buf)]
+		}
+	})
+}
+
+func (types SnapshotTypes) dumpGetter(ctx context.Context, table string, from, to uint64) KeyValueGetter {
+	getter := types.KeyValueGetters[table]
+	if getter == nil || types.db == nil {
+		return getter
+	}
+	to = min(to, math.MaxUint32+1)
+	batch := stateDumpBatch{from: from}
+	return checkedStateGetter(types.Config, table, func(slot uint64) ([]byte, []byte, error) {
+		if slot < batch.from || slot >= to {
+			return stateTableRow(ctx, types.db, table, slot)
+		}
+		if slot >= batch.to {
+			if err := batch.read(ctx, types.db, table, slot, to); err != nil {
+				return nil, nil, err
+			}
+		}
+		return nil, batch.words[slot-batch.from], nil
+	})
 }
 
 // missingRanges returns the sub-ranges of [0, toSlot) not covered by `covered`
@@ -762,6 +847,9 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 				continue
 			}
 			if errors.Is(err, errIncompleteStateRange) {
+				if cancelErr := ctx.Err(); cancelErr != nil {
+					return cancelErr
+				}
 				logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
@@ -772,7 +860,7 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 }
 
 func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job caplinStateDumpJob, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, onDelete func(context.Context, []string) error) error {
-	getter := s.snapshotTypes.KeyValueGetters[job.name]
+	getter := s.snapshotTypes.dumpGetter(ctx, job.name, job.from, job.to)
 	if job.name == kv.PQRegistrations && s.snapshotTypes.Config != nil {
 		rows := s.segmentFirstPQRegistrationsRows(getter)
 		replay := NewPQRegistrationsReplay(s.snapshotTypes.Config)
@@ -787,9 +875,13 @@ func (s *CaplinStateSnapshots) dumpCaplinStateJob(ctx context.Context, job capli
 	if job.name == kv.ValidatorEffectiveBalance {
 		view := s.View()
 		defer view.Close()
-		getter = s.requireEffectiveBalanceRows(view, getter)
+		slotData := s.snapshotTypes.dumpGetter(ctx, kv.SlotData, job.from, job.to)
+		getter = s.requireEffectiveBalanceRows(view, getter, slotData)
 	}
 	beforeWrite := func(f snaptype.FileInfo) (bool, error) {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
 		return s.prepareStateOutput(ctx, f, onDelete)
 	}
 	return dumpCaplinState(ctx, job.name, getter, job.from, job.to, salt, dirs, workers, lvl, logger, s.snapshotTypes.Compression[job.name], beforeWrite)

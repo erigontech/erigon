@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sync"
@@ -173,12 +174,9 @@ type ForkChoiceStore struct {
 	envelopeAppliesMu       sync.Mutex
 	envelopeApplies         map[common.Hash]struct{} // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
-	// Used by block production to request builder bids.
+	// Used by block production and bid gossip.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
-	// from their block, Gloas payloads whose envelope passed gossip validation.
-	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	gossipEnvelopes                *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
+	gossipEnvelopes          *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	// childrens
 	childrens sync.Map
 
@@ -189,6 +187,11 @@ type ForkChoiceStore struct {
 	// Bit set of the indices in attester slashings that passed validation. It differs from equivocatingIndicies, which
 	// also gets the indices of a slashing with no slashable validator.
 	seenAttesterSlashingIndices []byte
+	// unappliedSlashings maps the hashes of block slashings that failed the check against the justified state to the
+	// slot of the carrying block. Gossip ignores a copy while it cannot slash on the head, or while there is no head. The
+	// hash is of the SSZ encoding: the hash tree root depends on the indices limit of the fork, and one aggregate
+	// signature can fit several signer lists.
+	unappliedSlashings map[[sha256.Size]byte]uint64
 
 	forkGraph   fork_graph.ForkGraph
 	blobStorage blob_storage.BlobStorage
@@ -479,10 +482,6 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	gossipExecutionPayloadGasLimit, err := lru.New[common.Hash, uint64](checkpointsPerCache)
-	if err != nil {
-		return nil, err
-	}
 	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	if err != nil {
 		return nil, err
@@ -563,7 +562,6 @@ func NewForkChoiceStore(
 		executionPayloadStatus:         executionPayloadStatus,
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
-		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		gossipEnvelopes:                gossipEnvelopes,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
@@ -668,13 +666,11 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 	})
 }
 
-// GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	if f.executionHashMarkedInvalid(executionBlockHash) {
+		return 0, false
+	}
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
-}
-
-func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
-	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
 }
 
 func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
@@ -690,14 +686,14 @@ func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExe
 
 func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool) {
 	signedEnvelope, ok := f.gossipEnvelopes.Peek(blockRoot)
-	if !ok || f.executionHashMarkedInvalid(signedEnvelope.Message.Payload.BlockHash) {
+	if !ok {
+		return nil, false
+	}
+	payload := signedEnvelope.Message.Payload
+	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) {
 		return nil, false
 	}
 	return signedEnvelope, true
-}
-
-func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
-	return f.gossipExecutionPayloadGasLimit.Get(executionBlockHash)
 }
 
 // IsBlobDataAvailable returns the local node's assessment of blob data availability
@@ -1442,7 +1438,6 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
-	gasLimit *uint64,
 	location payloadSource,
 ) (execution_client.PayloadStatus, bool) {
 	if f.IsEnvelopeRejected(blockRoot) {
@@ -1450,25 +1445,19 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	}
 	guard, ok := f.forkGraph.(retainedBlockGuard)
 	if !ok {
-		effective := f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
-		return effective, true
+		return f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location), true
 	}
 	effective := status
 	retained := guard.WithRetainedBlock(blockRoot, func(isRetained func(common.Hash) bool) {
 		effective = f.markPayloadStatus(blockRoot, executionBlockHash, status, isRetained, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
 	})
 	return effective, retained
 }
 
-func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(executionBlockHash common.Hash, gasLimit uint64) {
-	if f.executionPayloadGasLimit != nil {
-		f.executionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+// cacheExecutionPayloadGasLimit skips a payload whose envelope is not stored yet: a bid can only build on a stored payload.
+func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(blockRoot common.Hash, payload *cltypes.Eth1Block) {
+	if f.executionPayloadGasLimit != nil && f.forkGraph.HasEnvelope(blockRoot) {
+		f.executionPayloadGasLimit.Add(payload.BlockHash, payload.GasLimit)
 	}
 }
 
@@ -1555,7 +1544,7 @@ func hasInlinePayload(block *cltypes.SignedBeaconBlock) bool {
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
 	switch status, _ := f.payloadStatusAuthority(root); status {
 	case execution_client.PayloadStatusNotValidated:
-		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
 	}
@@ -1975,70 +1964,46 @@ func (f *ForkChoiceStore) DumpBeaconStateOnDisk(bs *state.CachingBeaconState) er
 	return f.forkGraph.DumpBeaconStateOnDisk(anchorRoot, bs, false)
 }
 
-func (f *ForkChoiceStore) addPendingConsolidations(blockRoot common.Hash, pendingConsolidations *solid.ListSSZ[*solid.PendingConsolidation]) error {
-	// If the parent node has the same list, store the parent's list instead of a copy.
-	if header, ok := f.forkGraph.GetHeader(blockRoot); ok {
-		if parentConsolidations, ok := f.pendingConsolidations.Get(header.ParentRoot); ok {
-			pendingConsolidationsHash, err := pendingConsolidations.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parentConsolidationsHash, err := parentConsolidations.HashSSZ()
-			if err != nil {
-				return err
-			}
-			if pendingConsolidationsHash == parentConsolidationsHash {
-				f.pendingConsolidations.Add(blockRoot, parentConsolidations)
-				return nil
-			}
-		}
-	}
-	f.pendingConsolidations.Add(blockRoot, pendingConsolidations.ShallowCopy())
-	return nil
+func (f *ForkChoiceStore) addPendingConsolidations(blockRoot common.Hash, pendingConsolidations *solid.ListSSZ[*solid.PendingConsolidation]) {
+	addPendingList(f.forkGraph, f.pendingConsolidations, blockRoot, pendingConsolidations)
 }
 
-func (f *ForkChoiceStore) addPendingDeposits(blockRoot common.Hash, pendingDeposits *solid.ListSSZ[*solid.PendingDeposit]) error {
-	// If the parent node has the same list, store the parent's list instead of a copy.
-	if header, ok := f.forkGraph.GetHeader(blockRoot); ok {
-		if parentDeposits, ok := f.pendingDeposits.Get(header.ParentRoot); ok {
-			pendingDepositsHash, err := pendingDeposits.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parentDepositsHash, err := parentDeposits.HashSSZ()
-			if err != nil {
-				return err
-			}
-			if pendingDepositsHash == parentDepositsHash {
-				f.pendingDeposits.Add(blockRoot, parentDeposits)
-				return nil
-			}
-		}
-	}
-	f.pendingDeposits.Add(blockRoot, pendingDeposits.ShallowCopy())
-	return nil
+func (f *ForkChoiceStore) addPendingDeposits(blockRoot common.Hash, pendingDeposits *solid.ListSSZ[*solid.PendingDeposit]) {
+	addPendingList(f.forkGraph, f.pendingDeposits, blockRoot, pendingDeposits)
 }
 
-func (f *ForkChoiceStore) addPendingPartialWithdrawals(blockRoot common.Hash, pendingPartialWithdrawals *solid.ListSSZ[*solid.PendingPartialWithdrawal]) error {
-	// If the parent node has the same list, store the parent's list instead of a copy.
-	if header, ok := f.forkGraph.GetHeader(blockRoot); ok {
-		if parentWithdrawals, ok := f.partialWithdrawals.Get(header.ParentRoot); ok {
-			pendingPartialWithdrawalsHash, err := pendingPartialWithdrawals.HashSSZ()
-			if err != nil {
-				return err
-			}
-			parentWithdrawalsHash, err := parentWithdrawals.HashSSZ()
-			if err != nil {
-				return err
-			}
-			if pendingPartialWithdrawalsHash == parentWithdrawalsHash {
-				f.partialWithdrawals.Add(blockRoot, parentWithdrawals)
-				return nil
-			}
+func (f *ForkChoiceStore) addPendingPartialWithdrawals(blockRoot common.Hash, pendingPartialWithdrawals *solid.ListSSZ[*solid.PendingPartialWithdrawal]) {
+	addPendingList(f.forkGraph, f.partialWithdrawals, blockRoot, pendingPartialWithdrawals)
+}
+
+// addPendingList stores the list of blockRoot, sharing the parent's list when both have equal elements.
+func addPendingList[E comparable, T interface {
+	*E
+	solid.EncodableHashableSSZ
+}](forkGraph fork_graph.ForkGraph, lists *lru.Cache[common.Hash, *solid.ListSSZ[T]], blockRoot common.Hash, list *solid.ListSSZ[T]) {
+	if header, ok := forkGraph.GetHeader(blockRoot); ok {
+		if parent, ok := lists.Get(header.ParentRoot); ok && equalElements(list, parent) {
+			lists.Add(blockRoot, parent)
+			return
 		}
 	}
-	f.partialWithdrawals.Add(blockRoot, pendingPartialWithdrawals.ShallowCopy())
-	return nil
+	lists.Add(blockRoot, list.ShallowCopy())
+}
+
+func equalElements[E comparable, T interface {
+	*E
+	solid.EncodableHashableSSZ
+}](a, b *solid.ListSSZ[T]) bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	for i := range a.Len() {
+		// Unchanged elements are usually the same pointer; a state rebuilt from disk holds equal copies.
+		if x, y := a.Get(i), b.Get(i); x != y && *x != *y {
+			return false
+		}
+	}
+	return true
 }
 
 func (f *ForkChoiceStore) GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool) {

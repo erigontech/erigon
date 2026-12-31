@@ -17,8 +17,10 @@
 package forkchoice
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 
 	lru "github.com/hashicorp/golang-lru/v2"
@@ -241,6 +243,7 @@ func (f *ForkChoiceStore) onNewFinalized(newFinalized solid.Checkpoint) {
 	if f.gloasWeightTree != nil {
 		f.gloasWeightTree.pruneFinalized(finalizedSlot)
 	}
+	maps.DeleteFunc(f.unappliedSlashings, func(_ [sha256.Size]byte, slot uint64) bool { return slot <= finalizedSlot })
 	// Clean up GLOAS-specific payload votes for finalized blocks.
 	// Note: envelope files are cleaned up in forkGraph.Prune().
 	if newFinalized.Epoch >= f.beaconCfg.GloasForkEpoch {
@@ -522,8 +525,9 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 	}
 	mixes := baseState.RandaoMixes()
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
+	// A fork upgrade changes the fork of baseState in place, so the checkpoint state keeps a copy.
 	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
-		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
+		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork().Copy(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
 	}
