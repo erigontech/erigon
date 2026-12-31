@@ -131,17 +131,18 @@ func TestMsgIDOfAMessageWithoutTopic(t *testing.T) {
 	require.Equal(t, withEmptyTopic, MsgID(&pubsubpb.Message{Data: data}, &clparams.MainnetBeaconConfig, &n))
 }
 
-func TestMsgIDDoesNotKeepALargePreimage(t *testing.T) {
+func TestMsgIDKeepsTheOldBufferWhenThePreimageGrowsAboveThePoolLimit(t *testing.T) {
 	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
-	msg := &pubsubpb.Message{Data: snappy.Encode(nil, make([]byte, pool.MaxBufferCap+1)), Topic: &topic}
-	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
-	runtime.ReadMemStats(&after)
-	// A kept preimage would make this call allocate only the ID.
-	require.Greater(t, after.TotalAlloc-before.TotalAlloc, uint64(pool.MaxBufferCap))
+	valid := snappy.Encode(nil, make([]byte, pool.MaxBufferCap+1))
+	corrupt := append(binary.AppendUvarint(nil, pool.MaxBufferCap+1), 0xff, 0xff)
+	for name, data := range map[string][]byte{"valid": valid, "corrupt": corrupt} {
+		t.Run(name, func(t *testing.T) {
+			buf := bytes.NewBuffer(make([]byte, 0, 1024))
+			msgID(buf, &pubsubpb.Message{Data: data, Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+			require.Equal(t, 1024, buf.Cap())
+		})
+	}
 }
 
 func TestMsgIDInvalidSnappyDoesNotCopyData(t *testing.T) {
