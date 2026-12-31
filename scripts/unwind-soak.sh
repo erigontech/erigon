@@ -36,6 +36,10 @@ OUT="${OUT:-$OUT_DEFAULT}"
 RECOVERY_WINDOW_BLOCKS=1000
 # shellcheck source=scripts/lib/sync-liveness.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
+# shellcheck source=scripts/lib/unstable-process.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/unstable-process.sh"
+# shellcheck source=scripts/lib/consumer-restart.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/consumer-restart.sh"
 
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
@@ -46,6 +50,14 @@ SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min floor on t
 # with -32002 after about 2 min and we re-issue at once — or the node drops the
 # unwind between telling us to ask again and us asking.
 SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
+
+# Interruptions this leg performs, as the "slot:kind" lines unstable_plan emits.
+# Empty is the default: the soak then runs exactly as it does without the flag,
+# so a campaign hunting a baseline defect can rule the disturbances out.
+UNSTABLE_PLAN="${UNSTABLE_PLAN:-}"
+UNSTABLE_KILL_AFTER_SEC="${UNSTABLE_KILL_AFTER_SEC:-20}"
+UNSTABLE_RPC_READY_SEC="${UNSTABLE_RPC_READY_SEC:-900}"
+UNSTABLE_RECOVERY_SEC="${UNSTABLE_RECOVERY_SEC:-5400}"
 
 # Log lines that abort an iteration. The first group is a wedged or
 # halted node; "append with gap" is the txnum index refusing a head that
@@ -837,6 +849,130 @@ if [[ ! -s "$OUT" ]]; then
     echo "iter,phase,target,pre_head,post_head,duration_sec,error_count,note" > "$OUT"
 fi
 
+# unstable_restart <label> [drop] — a graceful stop and relaunch between
+# unwinds. With "drop" the chaindata goes too, so the node's own files alone
+# decide where execution resumes.
+unstable_restart() {
+    local label="$1" drop="${2:-}" floor_hex floor
+    floor_hex=$(eth_block_number)
+    if [[ "$floor_hex" == "null" || -z "$floor_hex" ]]; then
+        echo "  $label: no head to restart from"
+        return 1
+    fi
+    floor=$(hex_to_dec "$floor_hex")
+    echo "  $label: head before restart=$floor"
+    consumer_stop graceful || return 1
+    consumer_wait_rpc_down 180 || return 1
+    if [[ "$drop" == "drop" ]]; then
+        rm -rf "$DATADIR/chaindata"
+        echo "  $label: removed $DATADIR/chaindata"
+    fi
+    consumer_relaunch
+    consumer_wait_head_above "$floor" "$UNSTABLE_RECOVERY_SEC" "$label"
+}
+
+# scenario_kill_mid <phase> <iter> <depth> — SIGKILL the node with an unwind in
+# flight, then require it back past where it started. An unwind is two durable
+# acts and only the block half resumes, so the question here is whether the node
+# restarts at all; the mode's own verification runs afterwards on the node this
+# brought back.
+scenario_kill_mid() {
+    local phase=$1 iter=$2 depth=$3
+    local pre_head_hex pre_head target target_hex log_offset start_ts
+    local killed_head_hex killed_head sethead_pid post_head_hex
+    local duration errors spec_errors note rc=0
+    PHASE_RC=0
+    pre_head_hex=$(eth_block_number)
+    if [[ "$pre_head_hex" == "null" || -z "$pre_head_hex" ]]; then
+        echo "iter $iter $phase+kill: ABORT — eth_blockNumber returned null"
+        capture_diag "$iter" "$phase+kill" "no-head" "eth_blockNumber returned null"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    pre_head=$(hex_to_dec "$pre_head_hex")
+    target=$((pre_head - depth))
+    if [[ $target -lt 1 ]]; then
+        echo "iter $iter $phase+kill: ABORT — target $target below 1"
+        echo "$iter,$phase+kill,$target,$pre_head,,0,0,abort:target-too-low" >> "$OUT"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    target_hex=$(dec_to_hex "$target")
+    log_offset=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+    start_ts=$(date +%s)
+    echo "iter $iter $phase+kill: $(date +%T) pre_head=$pre_head depth=$depth target=$target ($target_hex) kill_after=${UNSTABLE_KILL_AFTER_SEC}s"
+
+    # No operation id: the lease exists so a lost reply can re-attach to the
+    # unwind the node owns, which is the opposite of what this measures.
+    curl -s --max-time "$SETHEAD_CALL_TIMEOUT_SEC" -X POST -H "Content-Type: application/json" \
+        --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
+        "$RPC" >/dev/null 2>&1 &
+    sethead_pid=$!
+
+    sleep "$UNSTABLE_KILL_AFTER_SEC"
+    killed_head_hex=$(eth_block_number)
+    killed_head=$(hex_to_dec "${killed_head_hex:-0x0}")
+    echo "iter $iter $phase+kill: killing at $(date +%T) head=$killed_head"
+
+    if ! consumer_stop hard; then
+        rc=1
+    fi
+    wait "$sethead_pid" 2>/dev/null || true
+
+    consumer_relaunch
+    post_head_hex=""
+    local rpc_end=$(( $(date +%s) + UNSTABLE_RPC_READY_SEC ))
+    while [[ $(date +%s) -lt $rpc_end ]]; do
+        post_head_hex=$(eth_block_number)
+        [[ -n "$post_head_hex" && "$post_head_hex" != "null" ]] && break
+        sleep 5
+    done
+    if [[ -z "$post_head_hex" || "$post_head_hex" == "null" ]]; then
+        duration=$(( $(date +%s) - start_ts ))
+        echo "iter $iter $phase+kill: RPC did not return within ${UNSTABLE_RPC_READY_SEC}s"
+        echo "$iter,$phase+kill,$target,$pre_head,,$duration,0,fail:kill-rpc-timeout" >> "$OUT"
+        capture_diag "$iter" "$phase+kill" "kill-rpc-timeout" "no RPC after relaunch"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    post_head=$(hex_to_dec "$post_head_hex")
+    echo "iter $iter $phase+kill: RPC back at $(date +%T) head=$post_head"
+
+    if ! consumer_wait_head_above "$((pre_head + 1))" "$UNSTABLE_RECOVERY_SEC" \
+        "iter $iter $phase+kill recovery"; then
+        rc=1
+    fi
+    post_head_hex=$(eth_block_number)
+    post_head=$(hex_to_dec "${post_head_hex:-0x0}")
+    PHASE_POST_HEAD=$post_head
+    duration=$(( $(date +%s) - start_ts ))
+
+    errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -cE "$FORBIDDEN_PATTERNS" || true)
+    spec_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -cE "$SPEC_FATAL_PATTERNS" || true)
+    note="ok"
+    if [[ $rc -ne 0 ]]; then
+        note="fail:kill-recovery"
+    fi
+    if [[ ${errors:-0} -gt 0 ]]; then
+        note="${note}+errors=${errors}"
+        rc=1
+    fi
+    if [[ ${spec_errors:-0} -gt 0 ]]; then
+        note="${note}+spec=${spec_errors}"
+        rc=1
+        tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -nE "$SPEC_FATAL_PATTERNS" | head -5 >&2 || true
+    fi
+    echo "$iter,$phase+kill,$target,$pre_head,$post_head,$duration,${errors:-0},$note" >> "$OUT"
+    echo "iter $iter $phase+kill: $note post_head=$post_head duration=${duration}s errors=${errors:-0}"
+    if [[ $rc -ne 0 ]]; then
+        PHASE_RC=1
+        OVERALL_RC=1
+    fi
+}
+
 echo "soak: rpc=$RPC log=$LOG iter=$ITER out=$OUT depths=$DEPTHS_CSV"
 echo "       scenario1_depth=$SCENARIO1_DEPTH scenario2_depth=$SCENARIO2_DEPTH stress=$STRESS_MODE snap_dir=$SNAP_DIR"
 echo
@@ -904,6 +1040,33 @@ for ((i=1; i<=ITER; i++)); do
     if [[ -n "${SCENARIO_3_MAX_ITER:-}" && "$i" -gt "$SCENARIO_3_MAX_ITER" ]]; then
         continue
     fi
+
+    # This iteration's slot in the plan. A kill-mid runs the crash and then
+    # falls through to the scenario below, so the mode is still verified in
+    # full on the node the crash brought back.
+    UNSTABLE_KIND=$(unstable_kind_for_slot "$UNSTABLE_PLAN" "$i")
+    case "$UNSTABLE_KIND" in
+        restart | restart-dropdb)
+            echo "iter $i: unstable plan — $UNSTABLE_KIND before $S3_MODE"
+            UNSTABLE_DROP=""
+            [[ "$UNSTABLE_KIND" == "restart-dropdb" ]] && UNSTABLE_DROP="drop"
+            if ! unstable_restart "iter $i $UNSTABLE_KIND" "$UNSTABLE_DROP"; then
+                echo "$i,$S3_MODE+$UNSTABLE_KIND,,,,0,0,fail:unstable-restart" >> "$OUT"
+                echo "iter $i: ABORTING — $UNSTABLE_KIND did not recover"
+                OVERALL_RC=1
+                break
+            fi
+            echo "$i,$S3_MODE+$UNSTABLE_KIND,,,,0,0,ok" >> "$OUT"
+            ;;
+        kill-mid)
+            echo "iter $i: unstable plan — kill-mid during $S3_MODE"
+            scenario_kill_mid "$S3_MODE" "$i" "$DEPTH"
+            if [[ $OVERALL_RC -ne 0 ]]; then
+                echo "iter $i: ABORTING — kill-mid recovery regression"
+                break
+            fi
+            ;;
+    esac
 
     # Scenario 3: regime-driven depth from Phase 3.5. Target may land
     # in changeset / MDBX / per-step file / merged file — the CSV label

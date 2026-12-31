@@ -29,6 +29,10 @@ set -u
 
 # shellcheck source=scripts/lib/sync-liveness.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
+# shellcheck source=scripts/lib/unstable-process.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/unstable-process.sh"
+# shellcheck source=scripts/lib/consumer-restart.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/consumer-restart.sh"
 
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-soak.bkzAnZ}"
 REBUILD_STAGNATION_POLL_LIMIT="${REBUILD_STAGNATION_POLL_LIMIT:-24}"
@@ -58,6 +62,23 @@ INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
 REBUILD_SETHEAD_TIMEOUT_SEC="${REBUILD_SETHEAD_TIMEOUT_SEC:-3600}"
 REBUILD_SETHEAD_LEASE_SEC="${REBUILD_SETHEAD_LEASE_SEC:-300}"
 REBUILD_RECOVERY_TIMEOUT_SEC="${REBUILD_RECOVERY_TIMEOUT_SEC:-7200}"
+
+# UNSTABLE_PROCESS=1 spreads a fixed budget of process interruptions over the
+# leg instead of restarting twice at the same point, so across cycles every
+# unwind mode meets every kind. Off by default: while a baseline defect is
+# still being hunted, a failure has to be attributable without asking whether
+# the harness caused it. The seed is recorded so a plan that does cause one
+# can be replayed exactly.
+UNSTABLE_PROCESS="${UNSTABLE_PROCESS:-0}"
+UNSTABLE_BUDGET="${UNSTABLE_BUDGET:-2}"
+UNSTABLE_SEED="${UNSTABLE_SEED:-$RANDOM}"
+UNSTABLE_PLAN=""
+UNSTABLE_SLOT0=""
+# The soak interrupts the node too, so the live pid lives in a file: this
+# script's exit trap has to keep protecting the datadir across a restart its
+# child performed.
+CONSUMER_PID_FILE="${CONSUMER_PID_FILE:-$LOG.pid}"
+rm -f "$CONSUMER_PID_FILE"
 SYNC_TIMEOUT_SEC="${SYNC_TIMEOUT_SEC:-1800}"
 # Aggregator step size in txnums. Phase 5's disk-clean assertion needs
 # this to convert v4 raw-txnum filenames to step indices for the shared
@@ -89,6 +110,9 @@ done
 # rc=1 is exactly what happened twice on 2026-07-30 before this trap.
 ELPID=""
 cleanup_erigon() {
+    local filed
+    filed=$(consumer_pid_read)
+    [[ -n "$filed" ]] && ELPID="$filed"
     if [[ -n "$ELPID" ]] && kill -0 "$ELPID" 2>/dev/null; then
         echo "  cleanup: killing erigon pid=$ELPID"
         kill "$ELPID" 2>/dev/null || true
@@ -153,6 +177,7 @@ relaunch_consumer() {
     DATADIR="$DATADIR" LOG="$LOG" \
         nohup $LAUNCH_CMD </dev/null >/dev/null 2>&1 &
     ELPID=$!
+    consumer_pid_write "$ELPID"
     echo "  relaunched pid=$ELPID"
 }
 
@@ -403,6 +428,7 @@ stage "Phase 2: launch erigon ($LAUNCH_CMD)"
 # shellcheck disable=SC2086
 DATADIR="$DATADIR" LOG="$LOG" nohup $LAUNCH_CMD </dev/null >/dev/null 2>&1 &
 ELPID=$!
+consumer_pid_write "$ELPID"
 echo "  launched pid=$ELPID"
 
 # Phase 3: wait for sync to live tip. Strategy:
@@ -538,11 +564,29 @@ fi
 # prefix is replayable only if the history of the step below the frontier
 # is held — the rule in Storage.Startability. A set that fails it does not
 # stall, it refuses to start.
-stage "Phase 3a: restart from the files the node holds"
-restart_consumer "restart" "start1"
+if [[ "$UNSTABLE_PROCESS" == "1" ]]; then
+    UNSTABLE_PLAN=$(unstable_plan "$UNSTABLE_SEED" "$ITER" "$UNSTABLE_BUDGET")
+    UNSTABLE_SLOT0=$(unstable_kind_for_slot "$UNSTABLE_PLAN" 0)
+    stage "Phase 3a/3b: unstable-process plan (seed=$UNSTABLE_SEED budget=$UNSTABLE_BUDGET)"
+    echo "  plan: $(echo "$UNSTABLE_PLAN" | tr '\n' ' ')"
+    case "$UNSTABLE_SLOT0" in
+        restart)
+            restart_consumer "restart" "start1"
+            ;;
+        restart-dropdb)
+            restart_consumer "restart without chaindata" "start1" --drop-chaindata
+            ;;
+        *)
+            echo "  plan places no interruption before the first unwind"
+            ;;
+    esac
+else
+    stage "Phase 3a: restart from the files the node holds"
+    restart_consumer "restart" "start1"
 
-stage "Phase 3b: restart with chaindata removed"
-restart_consumer "restart without chaindata" "start2" --drop-chaindata
+    stage "Phase 3b: restart with chaindata removed"
+    restart_consumer "restart without chaindata" "start2" --drop-chaindata
+fi
 
 # Phase 3.5: compute DEPTHS from live file layout via `integration
 # regime-depths`. Requires regimes 1, 2, 4 and 5 to be reachable — a per-step
@@ -786,7 +830,9 @@ SOAK_DRIVER_LOG="/tmp/unwind-fresh-then-soak-driver.log"
 set -o pipefail
 # The soak polls the consumer for liveness. Name it by pid: a bare
 # process-name match also sees the publisher, which outlives any crash.
-ERIGON_PID="$ELPID" "$SOAK_CMD" --rpc "$RPC" --log "$LOG" --iter "$ITER" \
+ERIGON_PID="$ELPID" UNSTABLE_PLAN="$UNSTABLE_PLAN" \
+    DATADIR="$DATADIR" LAUNCH_CMD="$LAUNCH_CMD" CONSUMER_PID_FILE="$CONSUMER_PID_FILE" \
+    "$SOAK_CMD" --rpc "$RPC" --log "$LOG" --iter "$ITER" \
     --depths "$DEPTHS" --regimes "${REGIMES:-}" \
     --snap-dir "$SNAP_DIR" --out "$SOAK_OUT" \
     2>&1 | tee "$SOAK_DRIVER_LOG"

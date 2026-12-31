@@ -36,6 +36,13 @@ REFRESH_BEFORE_LEG_M="${REFRESH_BEFORE_LEG_M:-1}"
 PUB_HTTP_PORT="${PUB_HTTP_PORT:-19845}"
 ITER="${ITER:-5}"
 RANDOMIZE_DEPTHS="${RANDOMIZE_DEPTHS:-true}"
+# UNSTABLE_PROCESS=1 lets each leg interrupt its own node — see
+# scripts/lib/unstable-process.sh. Off by default so a campaign hunting a
+# baseline defect can rule the harness out. Each leg draws from
+# UNSTABLE_SEED_BASE + cycle, recorded per cycle so a plan is replayable.
+UNSTABLE_PROCESS="${UNSTABLE_PROCESS:-0}"
+UNSTABLE_BUDGET="${UNSTABLE_BUDGET:-2}"
+UNSTABLE_SEED_BASE="${UNSTABLE_SEED_BASE:-$RANDOM}"
 RESULTS_DIR="${RESULTS_DIR:-/erigon/tmp/continuous-soak-results}"
 # Cycle dirs used to be keyed on number and leg alone, so the next campaign
 # overwrote the evidence of the one that failed. A campaign that cannot say
@@ -400,9 +407,15 @@ run_leg_p() {
   local out="$RUN_DIR/cycle-$(printf '%03d' "$cycle")-legP"
   fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg P → $out"
+  if [[ "$UNSTABLE_PROCESS" == "1" ]]; then
+    echo "seed=$((UNSTABLE_SEED_BASE + cycle)) budget=$UNSTABLE_BUDGET iter=$ITER" \
+      >"$out/unstable-seed.txt"
+  fi
   local rc=0
   env -u PUBLISHER_ENR \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
+    UNSTABLE_PROCESS="$UNSTABLE_PROCESS" UNSTABLE_BUDGET="$UNSTABLE_BUDGET" \
+    UNSTABLE_SEED="$((UNSTABLE_SEED_BASE + cycle))" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \
     DATADIR=/erigon/tmp/erigon-hoodi-soak.continuous \
     scripts/unwind-fresh-sync-then-soak.sh \
@@ -418,6 +431,10 @@ run_leg_m() {
   local out="$RUN_DIR/cycle-$(printf '%03d' "$cycle")-legM"
   fresh_cycle_dir "$out"
   echo "[continuous-soak] cycle $cycle leg M → $out"
+  if [[ "$UNSTABLE_PROCESS" == "1" ]]; then
+    echo "seed=$((UNSTABLE_SEED_BASE + cycle)) budget=$UNSTABLE_BUDGET iter=$ITER" \
+      >"$out/unstable-seed.txt"
+  fi
 
   if [[ "$REFRESH_BEFORE_LEG_M" == "1" ]]; then
     echo "[continuous-soak] refreshing master publisher before leg M..."
@@ -467,6 +484,8 @@ run_leg_m() {
   env PUBLISHER_ENR="$ENR" \
     ${ARCHIVE_ENV:+ARCHIVE_ENR="$ARCHIVE_ENR"} \
     ITER="$ITER" RANDOMIZE_DEPTHS="$RANDOMIZE_DEPTHS" \
+    UNSTABLE_PROCESS="$UNSTABLE_PROCESS" UNSTABLE_BUDGET="$UNSTABLE_BUDGET" \
+    UNSTABLE_SEED="$((UNSTABLE_SEED_BASE + cycle))" \
     LAUNCH_CMD=scripts/erigon-launch-hoodi-soak.sh \
     DATADIR=/erigon/tmp/erigon-hoodi-soak.continuous \
     scripts/unwind-fresh-sync-then-soak.sh \

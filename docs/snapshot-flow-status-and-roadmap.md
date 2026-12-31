@@ -254,6 +254,39 @@ This session hardened the liveness model:
 
 Catches first-time-bootstrap interactions that the running-datadir soak misses: initial OtterSync + manifest exchange + first Inventory snapshot + first retire/merge cycle into the new setHead path.
 
+### 6.2a Process instability — `UNSTABLE_PROCESS`
+
+Restarting at one fixed point only ever tests that point. `UNSTABLE_PROCESS=1`
+spreads a fixed budget of interruptions over the leg instead, so across cycles
+every unwind mode meets every kind without a leg paying for one per mode.
+
+`scripts/lib/unstable-process.sh` draws the plan. Slot 0 is the gap between the
+sync gate and the first unwind; slots 1..N are that iteration's regime-driven
+unwind. Kinds:
+
+| Kind | What it does |
+|---|---|
+| `restart` | graceful stop, relaunch from the files the node holds |
+| `restart-dropdb` | the same with chaindata removed, so the files alone decide where execution resumes |
+| `kill-mid` | SIGKILL with the unwind in flight, then relaunch |
+
+`kill-mid` runs the crash and then falls through to the iteration's normal
+scenario, so the mode is still verified in full on the node the crash brought
+back. `scripts/unwind-kill-mid.sh` drives the same interruption at a fixed depth
+for a directed repro.
+
+Off by default. While a baseline defect is still being hunted a failure has to be
+attributable without first asking whether the harness caused it, so the flag
+exists to be left off — and to be turned off again if a disturbed campaign starts
+going in circles. With it on, `continuous-soak.sh` seeds each leg from
+`UNSTABLE_SEED_BASE + cycle` and records the seed in the cycle directory, so a
+plan that does cause a failure replays exactly.
+
+Both halves of the restart path are the same code: the leg driver and the soak it
+runs share `scripts/lib/consumer-restart.sh`, and the live pid lives in a file so
+the driver's exit trap keeps protecting the datadir across a restart its child
+performed.
+
 ### 6.3 Erigon launcher
 
 `scripts/erigon-launch-hoodi-soak.sh`. Standard flag set, used by the manual restart path AND the soak harness — single source of truth for V2-mode launches.
