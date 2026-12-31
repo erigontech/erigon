@@ -2597,8 +2597,8 @@ func TestForwardPublishedBlockToBuilderCancelsAtPayloadDeadline(t *testing.T) {
 		builderURL := "https://builder.example"
 		require.True(t, handler.builderRoutes.Add(root, builderURL))
 		ctrl := gomock.NewController(t)
-		start := time.Now()
-		handler.ethClock = slotTimeClock{slotStart: start}
+		slotStart := time.Now().Add(-40 * time.Millisecond)
+		handler.ethClock = slotTimeClock{slotStart: slotStart}
 		errCh := make(chan error, 1)
 		builderClient := builder_mock.NewMockBuilderClient(ctrl)
 		builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
@@ -2618,7 +2618,7 @@ func TestForwardPublishedBlockToBuilderCancelsAtPayloadDeadline(t *testing.T) {
 		select {
 		case err := <-errCh:
 			require.ErrorIs(t, err, context.DeadlineExceeded)
-			require.Equal(t, start.Add(100*time.Millisecond), time.Now())
+			require.Equal(t, slotStart.Add(100*time.Millisecond), time.Now())
 		case <-time.After(2 * time.Second):
 			t.Fatal("builder submission did not finish")
 		}
