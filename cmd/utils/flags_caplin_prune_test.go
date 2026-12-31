@@ -366,7 +366,7 @@ func TestCaplinReplacementKeepsStoredRetention(t *testing.T) {
 	}{
 		{"--caplin.blocks-archive", clparams.CaplinRetention{Blocks: true, States: true}, "use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all"},
 		{"--caplin.blobs-immediate-backfill", clparams.CaplinRetention{Blocks: true, States: true}, "use --caplin.prune.distance=keep-all --caplin.prune.states=keep-all --caplin.prune.sidecars=131072"},
-		{"--caplin.columns-keep-slots=200000", clparams.CaplinRetention{}, "the replacement flags --caplin.prune.sidecars=200000 need a new Caplin database"},
+		{"--caplin.columns-keep-slots=200000", clparams.CaplinRetention{}, "the replacement flags --caplin.prune.sidecars=200000 need a new datadir"},
 		{"--caplin.columns-keep-slots=200000", clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true}}, "use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all; --caplin.columns-keep-slots has no new form with a blob archive"},
 		{"--caplin.blobs-no-pruning", clparams.CaplinRetention{Blocks: true}, "use --caplin.prune.distance=keep-all; --caplin.blobs-no-pruning has no new form: without it, Caplin deletes expired blob folders except those kept as history"},
 	} {

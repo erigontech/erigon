@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -205,6 +206,7 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 			configure := func(cfg *ethconfig.Config) {
 				cfg.CaplinConfig.PruneFlagsSet = true
 				cfg.CaplinConfig.Retention = tc.next
+				cfg.CaplinConfig.CaplinDiscoveryAddr = "127.0.0.1"
 				cfg.CaplinConfig.DisabledCheckpointSync = tc.local
 			}
 			var stopped <-chan error
@@ -231,6 +233,99 @@ func TestEmbeddedCaplinReductionAtCheckpoint(t *testing.T) {
 			requireServeEndsCleanly(t, cancel, stopped)
 		})
 	}
+}
+
+func TestEmbeddedCaplinRetentionOnNetworkFailure(t *testing.T) {
+	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	for _, tc := range []struct {
+		name     string
+		previous *clparams.CaplinRetention
+		nat      string
+	}{
+		{"new NAT", nil, "invalid"},
+		{"archive NAT", &archive, "invalid"},
+		{"new discovery", nil, ""},
+		{"archive discovery", &archive, ""},
+	} {
+		caplinNodeCase(t, tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			if tc.previous != nil {
+				data, err := json.Marshal(tc.previous)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+			}
+			var port uint64
+			if tc.nat == "" {
+				occupied, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+				require.NoError(t, err)
+				defer occupied.Close()
+				port = uint64(occupied.LocalAddr().(*net.UDPAddr).Port)
+			}
+			stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(cfg *ethconfig.Config) {
+				cfg.CaplinConfig.DisabledCheckpointSync = true
+				cfg.CaplinConfig.PruneFlagsSet = true
+				cfg.CaplinConfig.CaplinNAT = tc.nat
+				cfg.CaplinConfig.CaplinDiscoveryAddr = "127.0.0.1"
+				cfg.CaplinConfig.CaplinDiscoveryPort = port
+			}, nil)
+			select {
+			case err := <-stopped:
+				if tc.nat != "" {
+					require.ErrorContains(t, err, "invalid --caplin.nat")
+				} else {
+					require.ErrorIs(t, err, syscall.EADDRINUSE)
+				}
+			case <-time.After(time.Minute):
+				t.Fatal("Serve did not return after network startup failed")
+			}
+			stored, err := caplin1.ReadCaplinRetention(dirs)
+			require.NoError(t, err)
+			require.Equal(t, tc.previous, stored)
+		})
+	}
+}
+
+func TestCaplinRetentionFailureClosesP2P(t *testing.T) {
+	caplinNodeCase(t, "changed during startup", func(t *testing.T) {
+		ip := net.ParseIP("127.0.0.1")
+		udp, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+		require.NoError(t, err)
+		udpAddr := udp.LocalAddr().(*net.UDPAddr)
+		require.NoError(t, udp.Close())
+		tcp, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: ip})
+		require.NoError(t, err)
+		tcpAddr := tcp.Addr().(*net.TCPAddr)
+		require.NoError(t, tcp.Close())
+
+		bootKey, err := crypto.GenerateKey()
+		require.NoError(t, err)
+		cfg := clparams.CaplinConfig{
+			NetworkId:              chainspec.SepoliaChainID,
+			DisabledCheckpointSync: true,
+			BootstrapNodes:         []string{enode.NewV4(&bootKey.PublicKey, ip, 1, 1).URLv4()},
+			StaticPeers:            []string{},
+			CaplinDiscoveryAddr:    ip.String(),
+			CaplinDiscoveryPort:    uint64(udpAddr.Port),
+			CaplinDiscoveryTCPPort: uint64(tcpAddr.Port),
+			StoredRetention:        &clparams.CaplinRetention{Blocks: true},
+		}
+		var bound bool
+		log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+			if r.Msg == "[Caplin] P2P networking started" {
+				bound = true
+			}
+			return false
+		}, log.DiscardHandler()))
+		err = caplin1.RunCaplinService(t.Context(), nil, cfg, datadir.New(t.TempDir()), nil, nil, nil, nil)
+		require.ErrorContains(t, err, "retention changed during startup")
+		require.True(t, bound)
+		udp, err = net.ListenUDP("udp4", udpAddr)
+		require.NoError(t, err)
+		require.NoError(t, udp.Close())
+		tcp, err = net.ListenTCP("tcp4", tcpAddr)
+		require.NoError(t, err)
+		require.NoError(t, tcp.Close())
+	})
 }
 
 func requireStoredCaplinRetention(t *testing.T, dirs datadir.Dirs, want *clparams.CaplinRetention) {

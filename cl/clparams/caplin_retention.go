@@ -52,7 +52,7 @@ func (c *CaplinConfig) CaplinRetentionWarning(beaconCfg *BeaconChainConfig) stri
 	case advised == (CaplinRetention{}):
 		message += "; use no new flag"
 	case c.StoredRetention != nil && !c.Retention.MayChangeTo(advised, beaconCfg.DefaultSidecarWindowSlots()):
-		message += "; the replacement flags " + advised.Flags() + " need a new Caplin database"
+		message += "; the replacement flags " + advised.Flags() + " need a new datadir"
 	default:
 		message += "; use " + advised.Flags()
 	}
