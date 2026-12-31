@@ -38,6 +38,9 @@ permissions:
 
 jobs:
   warm:
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/test-kurtosis-gloas.yml
     with:
       cl-images-only: true
