@@ -2457,8 +2457,6 @@ type blockExecutor struct {
 	// Stats for debugging purposes
 	cntExec, cntSpecExec, cntValidationFail, cntValidationSkip int
 
-	oracleHook func()
-
 	// finalizedResults stores the finalized execResult snapshot per TX, so the
 	// publish loop can't see a different incarnation if be.results[tx] is overwritten
 	// between finalize and publish.
@@ -3153,13 +3151,8 @@ func (be *blockExecutor) arrivalValid(txIdx int, valStamp uint64) (bool, int) {
 	if validationSkipHook != nil {
 		validationSkipHook(txIdx)
 	}
-	if dbg.AssertEnabled {
-		if be.oracleHook != nil {
-			be.oracleHook()
-		}
-		if !be.validateNow(txIdx) && be.blockState.VersionMap.QuietBelow(txIdx, valStamp) {
-			panic(fmt.Sprintf("validation skip oracle: tx %d skipped arrival validation but is stale", txIdx))
-		}
+	if dbg.AssertEnabled && !be.validateNow(txIdx) && be.blockState.VersionMap.QuietBelow(txIdx, valStamp) {
+		panic(fmt.Sprintf("validation skip oracle: tx %d skipped arrival validation but is stale", txIdx))
 	}
 	return true, -1
 }

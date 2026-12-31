@@ -231,41 +231,33 @@ func TestValSkip_StorageOnlyPromotionOnLifecycleEntryBumps(t *testing.T) {
 		"validated": func(vm *VersionMap, ws *WriteSet) { vm.MarkWritesValidated(ws, nil) },
 		"complete":  func(vm *VersionMap, ws *WriteSet) { vm.MarkWritesComplete(ws) },
 	}
-	lifecycle := map[string]AccountPath{
-		"incarnation":    IncarnationPath,
-		"createContract": CreateContractPath,
-		"selfDestruct":   SelfDestructPath,
-	}
-	for name, promote := range promotions {
-		for cell, path := range lifecycle {
-			vm := newStampedMap(32)
-			flushPath(vm, addr, 1, path)
-			ws := newWriteSet(&VersionedWrite[uint256.Int]{
-				WriteHeader: WriteHeader{Address: addr, Key: slot, Version: Version{TxIndex: 3}, Path: StoragePath},
-				Val:         *uint256.NewInt(1),
-			})
-			vm.FlushWrites(ws, false)
-			stamp := vm.WriteSeq()
-			promote(vm, ws)
-			require.False(t, vm.QuietBelow(5, stamp), "%s, %s cell: a storage-only promotion on an entry with lifecycle cells must bump", name, cell)
-			require.True(t, vm.QuietBelow(5, vm.WriteSeq()), "%s, %s cell: the promotion must close its stamp bracket", name, cell)
-		}
-		t.Run(name+", selfDestruct=false", func(t *testing.T) {
-			vm := newStampedMap(32)
-			ws := newWriteSet(&VersionedWrite[bool]{
+	lifecycle := map[string]func(*VersionMap){
+		"incarnation":    func(vm *VersionMap) { flushPath(vm, addr, 1, IncarnationPath) },
+		"createContract": func(vm *VersionMap) { flushPath(vm, addr, 1, CreateContractPath) },
+		"selfDestruct":   func(vm *VersionMap) { flushPath(vm, addr, 1, SelfDestructPath) },
+		"selfDestruct=false": func(vm *VersionMap) {
+			vm.FlushWrites(newWriteSet(&VersionedWrite[bool]{
 				WriteHeader: WriteHeader{Address: addr, Version: Version{TxIndex: 1}, Path: SelfDestructPath},
 				Val:         false,
+			}), false)
+		},
+	}
+	for name, promote := range promotions {
+		for cell, flush := range lifecycle {
+			t.Run(name+", "+cell, func(t *testing.T) {
+				vm := newStampedMap(32)
+				flush(vm)
+				ws := newWriteSet(&VersionedWrite[uint256.Int]{
+					WriteHeader: WriteHeader{Address: addr, Key: slot, Version: Version{TxIndex: 3}, Path: StoragePath},
+					Val:         *uint256.NewInt(1),
+				})
+				vm.FlushWrites(ws, false)
+				stamp := vm.WriteSeq()
+				promote(vm, ws)
+				require.False(t, vm.QuietBelow(5, stamp), "a storage-only promotion on an entry with lifecycle cells must bump")
+				require.True(t, vm.QuietBelow(5, vm.WriteSeq()), "the promotion must close its stamp bracket")
 			})
-			vm.FlushWrites(ws, false)
-			storage := newWriteSet(&VersionedWrite[uint256.Int]{
-				WriteHeader: WriteHeader{Address: addr, Key: slot, Version: Version{TxIndex: 3}, Path: StoragePath},
-				Val:         *uint256.NewInt(1),
-			})
-			vm.FlushWrites(storage, false)
-			stamp := vm.WriteSeq()
-			promote(vm, storage)
-			require.False(t, vm.QuietBelow(5, stamp), "%s, selfDestruct=false: a storage-only promotion on a lifecycle entry must bump", name)
-		})
+		}
 	}
 }
 

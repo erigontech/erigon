@@ -121,12 +121,15 @@ func TestArrivalValidSkipsOnlyWhenNoLowerWrite(t *testing.T) {
 func TestArrivalValidOracleIgnoresLowerWriteAfterSkip(t *testing.T) {
 	armAssert(t)
 	be, res := newArrivalExecutor(t)
-	be.oracleHook = func() { writeBalanceBelowReader(be.blockState.VersionMap) }
+	previous := validationSkipHook
+	t.Cleanup(func() { validationSkipHook = previous })
+	validationSkipHook = func(int) { writeBalanceBelowReader(be.blockState.VersionMap) }
 	require.NotPanics(t, func() {
 		valid, _ := be.arrivalValid(arrivalReader, res.ValStamp)
 		require.True(t, valid)
 	},
 		"a lower write landing after the skip decision is finalize's to catch, not the oracle's")
+	require.False(t, be.validateNow(arrivalReader), "the lower write must make the skipped read stale")
 }
 
 func TestDeliveredStampedResultSkipsArrivalValidation(t *testing.T) {
