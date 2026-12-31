@@ -87,6 +87,31 @@ import (
 	p2pnat "github.com/erigontech/erigon/p2p/nat"
 )
 
+type caplinWriter struct {
+	sync.WaitGroup
+	cancel   context.CancelFunc
+	unlock   func()
+	closeDBs func()
+}
+
+func lockCaplinWriter(parent context.Context, dirs datadir.Dirs) (context.Context, *caplinWriter, error) {
+	unlock, err := dirs.TryCaplinFlock()
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock Caplin datadir: %w", err)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return ctx, &caplinWriter{cancel: cancel, unlock: unlock}, nil
+}
+
+func (w *caplinWriter) close() {
+	defer w.unlock()
+	w.cancel()
+	w.Wait()
+	if w.closeDBs != nil {
+		w.closeDBs()
+	}
+}
+
 func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
@@ -247,11 +272,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		}
 	}
 
-	unlock, err := dirs.TryCaplinFlock()
+	ctx, writer, err := lockCaplinWriter(ctx, dirs)
 	if err != nil {
-		return fmt.Errorf("lock Caplin datadir: %w", err)
+		return err
 	}
-	defer unlock()
+	defer writer.close()
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
@@ -355,7 +380,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	// Join maintenance before closing the databases it uses.
-	defer closeDBs()
+	writer.closeDBs = closeDBs
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -388,11 +413,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if engineWithCfg, ok := engine.(*execution_client.ExecutionClientEngine); ok {
 		engineWithCfg.SetBeaconChainConfig(beaconConfig)
 	}
-
-	var snapshotWriter sync.WaitGroup
-	defer snapshotWriter.Wait()
-	ctx, cn := context.WithCancel(ctx)
-	defer cn()
 
 	option := &option{}
 	for _, opt := range caplinOptions {
@@ -657,7 +677,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
-	snapshotWriter.Go(func() {
+	writer.Go(func() {
 		for {
 			select {
 			case <-ctx.Done():

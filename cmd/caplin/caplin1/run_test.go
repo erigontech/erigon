@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -453,6 +454,49 @@ func TestRunCaplinServiceWriterLock(t *testing.T) {
 		release, err = dirs.TryCaplinFlock()
 		require.NoError(t, err)
 		release()
+	})
+}
+
+func TestSnapshotWriterStopHoldsCaplinLockUntilWriterReturns(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	synctest.Test(t, func(t *testing.T) {
+		canceled, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
+			if !assert.NoError(t, err) {
+				return
+			}
+			defer writer.close()
+			writer.Go(func() {
+				<-ctx.Done()
+				close(canceled)
+				<-release
+			})
+		}()
+		synctest.Wait()
+
+		select {
+		case <-canceled:
+		default:
+			assert.Fail(t, "shutdown did not cancel the snapshot writer")
+		}
+		select {
+		case <-stopped:
+			assert.Fail(t, "shutdown returned while the snapshot writer was running")
+		default:
+		}
+		unlock, err := dirs.TryCaplinFlock()
+		if err == nil {
+			unlock()
+		}
+		assert.ErrorIs(t, err, datadir.ErrDataDirLocked)
+
+		close(release)
+		<-stopped
+		unlock, err = dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		unlock()
 	})
 }
 

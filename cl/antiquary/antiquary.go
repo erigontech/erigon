@@ -238,12 +238,15 @@ func (s *Antiquary) Loop() error {
 
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
+	var states sync.WaitGroup
 	if s.states {
-		var states sync.WaitGroup
-		states.Go(func() { s.loopStates(s.ctx) })
-		defer states.Wait()
+		ctx, cancel := context.WithCancel(s.ctx)
+		states.Go(func() { s.loopStates(ctx) })
+		defer cancel()
 	}
-	return s.retirementLoop()
+	err = s.retirementLoop()
+	states.Wait()
+	return err
 }
 
 func (s *Antiquary) retirementLoop() error {

@@ -89,6 +89,55 @@ func TestLoopWaitsForStateReader(t *testing.T) {
 	})
 }
 
+type panickingViewDB struct {
+	kv.RwDB
+	views int
+	cause error
+}
+
+func (db *panickingViewDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	db.views++
+	if db.views == 2 {
+		panic(db.cause)
+	}
+	return db.RwDB.View(ctx, f)
+}
+
+func TestLoopPropagatesRetirementPanicWithStates(t *testing.T) {
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	a.states = true
+	a.NotifyBackfilled()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		db := &pausedStateReadDB{RwDB: a.mainDB, started: make(chan struct{}), resume: make(chan struct{})}
+		defer close(db.resume)
+		defer cancel()
+		a.ctx = ctx
+		cause := errors.New("injected retirement panic")
+		a.mainDB = &panickingViewDB{RwDB: db, cause: cause}
+		recovered := make(chan any, 1)
+		go func() {
+			defer func() { recovered <- recover() }()
+			assert.NoError(t, a.Loop())
+		}()
+		select {
+		case <-db.started:
+		case got := <-recovered:
+			t.Fatalf("loop exited before state read: %v", got)
+		case <-time.After(13 * time.Second):
+			t.Fatal("state worker did not start")
+		}
+		time.Sleep(13 * time.Second)
+		synctest.Wait()
+		select {
+		case got := <-recovered:
+			require.Same(t, cause, got)
+		default:
+			require.FailNow(t, "retirement panic did not reach the Loop caller with a live context")
+		}
+	})
+}
+
 func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
