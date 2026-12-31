@@ -123,6 +123,47 @@ func TestCheckStorageOfAbsentAccount(t *testing.T) {
 	})
 }
 
+func TestCheckStorageOfAbsentAccountWithoutHistoryFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		present bool
+	}{
+		{"live account", true},
+		{"missing account", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+			tx, domains := temporaltest.NewTestTxSD(t, db)
+			addr := common.HexToAddress("0xc0")
+			if tc.present {
+				acc := accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}
+				require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
+			}
+			for _, n := range []byte{1, 2} {
+				slot := common.BytesToHash([]byte{n})
+				require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, append(addr[:], slot[:]...), []byte{7}, 1, nil))
+			}
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+
+			for _, failFast := range []bool{true, false} {
+				err := integrity.CheckStorageOfAbsentAccount(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, failFast, 0, log.New())
+				if tc.present {
+					require.ErrorIs(t, err, integrity.ErrSkipped)
+					continue
+				}
+				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.NotErrorIs(t, err, integrity.ErrSkipped)
+				if failFast {
+					require.ErrorContains(t, err, "absent in the latest state")
+				} else {
+					require.ErrorContains(t, err, "StorageOfAbsentAccount: found 1 problem(s)")
+				}
+			}
+		})
+	}
+}
+
 func TestCheckCodeHashWithoutHistoryFiles(t *testing.T) {
 	delegate := common.HexToAddress("0xde")
 	code := append([]byte{0xef, 0x01, 0x00}, delegate[:]...)
@@ -155,6 +196,7 @@ func TestCheckCodeHashWithoutHistoryFiles(t *testing.T) {
 					continue
 				}
 				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.NotErrorIs(t, err, integrity.ErrSkipped)
 				if failFast {
 					require.ErrorContains(t, err, "in the latest state")
 				} else {

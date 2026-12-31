@@ -44,7 +44,7 @@ import (
 // destroying tx, and that every account with storage in the latest state exists.
 func CheckStorageOfAbsentAccount(ctx context.Context, sc SamplerCfg, db kv.TemporalRoDB, failFast bool, fromStep uint64, logger log.Logger) error {
 	var probs problems
-	if err := walkAccountHistory(ctx, sc, db, fromStep, logger, StorageOfAbsentAccount, func(tx kv.TemporalTx, addr []byte, txNum uint64, before, after []byte) error {
+	historyErr := walkAccountHistory(ctx, sc, db, fromStep, logger, StorageOfAbsentAccount, func(tx kv.TemporalTx, addr []byte, txNum uint64, before, after []byte) error {
 		asOf, state := txNum, "absent before"
 		switch {
 		case len(before) == 0:
@@ -59,8 +59,9 @@ func CheckStorageOfAbsentAccount(ctx context.Context, sc SamplerCfg, db kv.Tempo
 		}
 		return probs.report(failFast, fmt.Errorf("%w: %s: account %x is %s txNum %d, but its slot %x is set",
 			ErrIntegrity, StorageOfAbsentAccount, addr, state, txNum, slot))
-	}); err != nil {
-		return err
+	})
+	if historyErr != nil && !errors.Is(historyErr, ErrSkipped) {
+		return historyErr
 	}
 	if err := walkLatest(ctx, sc, db, kv.StorageDomain, logger, StorageOfAbsentAccount, func(tx kv.TemporalTx, k, _ []byte) error {
 		addr := k[:length.Addr]
@@ -73,7 +74,7 @@ func CheckStorageOfAbsentAccount(ctx context.Context, sc SamplerCfg, db kv.Tempo
 	}); err != nil {
 		return err
 	}
-	return probs.verdict(string(StorageOfAbsentAccount))
+	return cmp.Or(probs.verdict(string(StorageOfAbsentAccount)), historyErr)
 }
 
 func firstStorageAsOf(tx kv.TemporalTx, addr []byte, txNum uint64) ([]byte, error) {
