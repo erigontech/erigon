@@ -638,13 +638,12 @@ func TestStateByRootOfAHeadThatIsNotWrittenYet(t *testing.T) {
 	require.NoError(t, err)
 	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
 	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
-	fcu.WeightsMock = []forkchoice.ForkNode{{BlockRoot: root}}
 	fcu.StateAtBlockRootVal[root] = postState
 
 	read := func(stateRoot common.Hash) (answers []string) {
 		for _, endpoint := range []string{"root", "fork", "validators", "validators/0", "validator_balances"} {
 			got := get(t, handler, "/eth/v1/beacon/states/"+stateRoot.Hex()+"/"+endpoint)
-			answers = append(answers, fmt.Sprintf("%d %s", got.Code, got.Body.String()))
+			answers = append(answers, fmt.Sprintf("%d %s %s", got.Code, endpoint, got.Body.String()))
 		}
 		return answers
 	}
@@ -676,7 +675,6 @@ func TestStateRootStaysServedAfterTheHeadMovesAway(t *testing.T) {
 		require.NoError(t, err)
 		fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
 		fcu.HeadSlotVal = block.Block.Slot
-		fcu.WeightsMock = append(fcu.WeightsMock, forkchoice.ForkNode{BlockRoot: root})
 		return root
 	}
 	stateRootA := common.Hash{0x5a}
@@ -741,5 +739,116 @@ func TestValidatorByPublicKeyMatchesByIndexInAStateAheadOfTheHead(t *testing.T) 
 	require.True(t, strings.HasPrefix(unknown[0], "404 "), unknown[0])
 	for _, answer := range unknown[1:] {
 		require.Contains(t, answer, `"data":[]`)
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedInTheRequestedStateWithOneLoad(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.Block.StateRoot = common.Hash{0x5b}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	withValidators := func(pubkeys ...common.Bytes48) *state.CachingBeaconState {
+		st, err := postState.Copy()
+		require.NoError(t, err)
+		for _, pubkey := range pubkeys {
+			validator := solid.NewValidator()
+			validator.SetPublicKey(pubkey)
+			require.NoError(t, st.AddValidator(validator, 32))
+		}
+		return st
+	}
+	// The synced head is on another branch, where the key has the index of another validator of the requested state.
+	pubkey, other, unknownToHead := common.Bytes48{0x99, 0x42}, common.Bytes48{0x99, 0x43}, common.Bytes48{0x99, 0x44}
+	require.NoError(t, syncedData.(*synced_data.SyncedDataManager).OnHeadState(withValidators(pubkey)))
+	requested := withValidators(other, pubkey, unknownToHead)
+	loads := 0
+	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		loads++
+		return requested, nil
+	}
+
+	base := "/eth/v1/beacon/states/" + block.Block.StateRoot.Hex()
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, base+path, strings.NewReader(body)))
+		return w
+	}
+	for key, index := range map[common.Bytes48]int{pubkey: requested.ValidatorLength() - 2, unknownToHead: requested.ValidatorLength() - 1} {
+		id := key.Hex()
+		for name, request := range map[string]func() *httptest.ResponseRecorder{
+			"validator":               func() *httptest.ResponseRecorder { return get(t, handler, base+"/validators/"+id) },
+			"validators":              func() *httptest.ResponseRecorder { return get(t, handler, base+"/validators?id="+id) },
+			"validators POST":         func() *httptest.ResponseRecorder { return post("/validators", `{"ids":["`+id+`"]}`) },
+			"validator_balances":      func() *httptest.ResponseRecorder { return get(t, handler, base+"/validator_balances?id="+id) },
+			"validator_balances POST": func() *httptest.ResponseRecorder { return post("/validator_balances", `["`+id+`"]`) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				loads = 0
+				got := request()
+				require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+				require.Contains(t, got.Body.String(), `"index":"`+strconv.Itoa(index)+`"`)
+				require.Equal(t, 1, loads)
+			})
+		}
+	}
+}
+
+// Both answers need more than the block: the next canonical block, and a committee cache that is kept per period.
+func TestSiblingThatIsNotIndexedHasNoWithdrawalsOrSyncCommittees(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	sibling := blocks[0].Clone().(*cltypes.SignedBeaconBlock)
+	sibling.Block.Slot = blocks[0].Block.Slot
+	sibling.Block.StateRoot = common.Hash{0x5b}
+	root, err := sibling.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = sibling, sibling.SignedBeaconBlockHeader().Header
+	committees := [2]*solid.SyncCommittee{{}, {}}
+	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(sibling.Block.Slot)] = committees
+
+	stateRoot := sibling.Block.StateRoot.Hex()
+	for _, path := range []string{
+		"/eth/v1/builder/states/" + stateRoot + "/expected_withdrawals",
+		"/eth/v1/beacon/states/" + stateRoot + "/sync_committees",
+	} {
+		got := get(t, handler, path)
+		require.Equal(t, http.StatusNotFound, got.Code, "%s: %s", path, got.Body.String())
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedInTheEmptySlotState(t *testing.T) {
+	f := newEmptySlotFixture(t, clparams.Phase0Version, 8300)
+	pubkey := common.Bytes48{0x99, 0x42}
+	parent, err := f.parent.Copy()
+	require.NoError(t, err)
+	validator := solid.NewValidator()
+	validator.SetPublicKey(pubkey)
+	require.NoError(t, parent.AddValidator(validator, 32))
+	f.fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) { return parent.Copy() }
+
+	id := common.Bytes48(pubkey).Hex()
+	for _, endpoint := range []string{"/validators/" + id, "/validators?id=" + id, "/validator_balances?id=" + id} {
+		require.Contains(t, string(f.get(t, endpoint).Data), `"index":"`+strconv.Itoa(parent.ValidatorLength()-1)+`"`, endpoint)
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedForAHistoricalState(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	pubkey := postState.ValidatorSet().Get(1).PublicKey()
+
+	id := common.Bytes48(pubkey).Hex()
+	base := "/eth/v1/beacon/states/" + strconv.FormatUint(slot, 10)
+	for _, path := range []string{"/validators/" + id, "/validators?id=" + id, "/validator_balances?id=" + id} {
+		got := get(t, handler, base+path)
+		require.Equal(t, http.StatusOK, got.Code, "%s: %s", path, got.Body.String())
+		require.Contains(t, got.Body.String(), `"index":"1"`, path)
 	}
 }

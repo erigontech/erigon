@@ -137,9 +137,9 @@ func (a *ApiHandler) orLiveBlockByRoot(root common.Hash, blk *cltypes.SignedBeac
 	return a.readLiveBlockByRoot(root)
 }
 
-// blockSlotByRoot returns nil for an unknown block. A block that fork choice just imported is above finality and is
+// orLiveBlockSlot returns nil for an unknown block. A block that fork choice just imported is above finality and is
 // indexed shortly after. Finalized history without indices stays not found, since its finalized flag cannot be derived.
-func (a *ApiHandler) blockSlotByRoot(tx kv.Tx, root common.Hash) (*uint64, error) {
+func (a *ApiHandler) orLiveBlockSlot(tx kv.Tx, root common.Hash) (*uint64, error) {
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
 	if err != nil || slot != nil {
 		return slot, err
@@ -308,7 +308,7 @@ func (a *ApiHandler) GetEthV1BeaconBlockRoot(w http.ResponseWriter, r *http.Requ
 		return nil, err
 	}
 	// check if the root exist
-	slot, err := a.blockSlotByRoot(tx, root)
+	slot, err := a.orLiveBlockSlot(tx, root)
 	if err != nil {
 		return nil, err
 	}

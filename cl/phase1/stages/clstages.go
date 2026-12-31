@@ -103,6 +103,7 @@ type Cfg struct {
 	forkChoiceWaitingForIndices  bool
 	forkChoiceSuperseded         bool
 	forkChoiceIndicesChanged     <-chan struct{}
+	forkChoiceBlockAccepted      <-chan struct{}
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
 	chainTipGap                  *chainTipGap
@@ -598,6 +599,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						case <-ctx.Done():
 							return ctx.Err()
 						case <-cfg.forkChoiceIndicesChanged:
+						case <-cfg.forkChoiceBlockAccepted:
 						case <-timer.C:
 						}
 						return nil

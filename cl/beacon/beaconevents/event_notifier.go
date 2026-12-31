@@ -74,7 +74,7 @@ func (e *EventEmitter) NotifyBlockIndicesChanged() {
 	e.blockIndices.signal()
 }
 
-// BlockAccepted returns a channel that closes when fork choice accepts a block, which may not be written yet.
+// BlockAccepted returns a channel that closes when a block from gossip is accepted. It may not be written yet.
 func (e *EventEmitter) BlockAccepted() <-chan struct{} {
 	if e == nil {
 		return nil
@@ -141,9 +141,10 @@ func (e *EventEmitter) EmitHeadV2IfCurrent(headV2 *HeadV2Data, current func() bo
 
 // SendChainReorg also forgets the last head if it is not the new one, so that going back to it sends its events again.
 func (e *EventEmitter) SendChainReorg(data *ChainReorgData) {
-	e.stateFeed.SendChainReorg(data)
+	// Held over the send, so heads and reorgs reach subscribers in one order.
 	e.headEventMu.Lock()
 	defer e.headEventMu.Unlock()
+	e.stateFeed.SendChainReorg(data)
 	e.hasHeadEvent = e.hasHeadEvent && e.lastHeadRoot == data.NewHeadBlock
 	e.hasHeadV2Event = e.hasHeadV2Event && e.lastHeadV2Root == data.NewHeadBlock
 }

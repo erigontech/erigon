@@ -218,3 +218,40 @@ func TestChainReorgForgetsOnlyAnotherHead(t *testing.T) {
 	head(b)
 	require.Equal(t, []EventTopic{StateChainReorg, StateChainReorg, StateHead, StateHeadV2}, seen())
 }
+
+func TestHeadEmittedDuringAChainReorgSendComesAfterItOnce(t *testing.T) {
+	emitter := NewEventEmitter()
+	events := make(chan *EventStream, 16)
+	defer emitter.State().Subscribe(events).Unsubscribe()
+	// Nothing reads held until it is asked to, so the reorg stays in its send.
+	held := make(chan *EventStream)
+	defer emitter.State().Subscribe(held).Unsubscribe()
+	head := func() {
+		emitter.EmitHeadEventsIfCurrent(&HeadData{Block: common.Hash{0xb}}, &HeadV2Data{Data: HeadV2Content{Block: common.Hash{0xb}}}, func() bool { return true })
+	}
+	reorgSent := make(chan struct{})
+	go func() {
+		defer close(reorgSent)
+		emitter.SendChainReorg(&ChainReorgData{NewHeadBlock: common.Hash{0xa}})
+	}()
+	require.Equal(t, StateChainReorg, (<-events).Event)
+
+	headSent := make(chan struct{})
+	go func() {
+		defer close(headSent)
+		head()
+	}()
+	early := false
+	select {
+	case <-headSent:
+		early = true
+	case <-time.After(100 * time.Millisecond):
+	}
+	<-held
+	<-reorgSent
+	<-headSent
+	head()
+
+	require.False(t, early, "the head overtook the chain_reorg")
+	require.Len(t, events, 2, "head and head_v2, once each")
+}

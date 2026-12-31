@@ -353,7 +353,10 @@ func listenToIncomingBlocksUntilANewBlockIsReceived(importCtx, fetchCtx context.
 	// An accepted block ends the wait once it reaches the target; an index commit does once that block is indexed.
 	indicesChanged := cfg.emitter.BlockIndicesChanged()
 	blockAccepted := cfg.emitter.BlockAccepted()
-	if highestSeenBlockIndexed(importCtx, cfg, args.targetSlot) {
+	// An acceptance before the subscription sends no further signal. A block that is visible but not accepted yet has no
+	// early head to send, so it does not end the wait here.
+	accepted, ok := cfg.forkChoice.GetHeader(cfg.emitter.LastAcceptedBlock())
+	if ok && accepted.Slot >= args.targetSlot || highestSeenBlockIndexed(importCtx, cfg, args.targetSlot) {
 		return nil
 	}
 MainLoop:

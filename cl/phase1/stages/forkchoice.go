@@ -274,7 +274,10 @@ func updateCanonicalChainInTheDatabase(tx kv.RwTx, headSlot uint64, head forkcho
 	}
 	if eventOldRoot != (common.Hash{}) && commonSlot < eventOldSlot {
 		log.Debug("cl reorg", "new_head_slot", headSlot, "fork_slot", commonSlot, "old_head", eventOldRoot, "new_canonical", headRoot)
-		sendChainReorg(tx, cfg, head, headSlot, eventOldRoot, eventOldSlot-commonSlot)
+		// A pass that cannot send it must fail: the head event that follows would hide the reorg for good.
+		if err := sendChainReorg(tx, cfg, head, headSlot, eventOldRoot, eventOldSlot-commonSlot); err != nil {
+			return 0, false, fmt.Errorf("failed to send chain reorg: %w", err)
+		}
 	}
 
 	return currentSlot, reorged, nil
@@ -304,16 +307,14 @@ func commonAncestorSlot(store forkchoice.ForkChoiceStorageReader, a, b common.Ha
 	return aSlot, headerA.Slot, true
 }
 
-func sendChainReorg(tx kv.Tx, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64, oldHeadRoot common.Hash, depth uint64) {
+func sendChainReorg(tx kv.Tx, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot uint64, oldHeadRoot common.Hash, depth uint64) error {
 	oldStateRoot, err := blockStateRoot(tx, cfg, oldHeadRoot)
 	if err != nil {
-		log.Warn("failed to read state root by block root", "err", err, "block_root", oldHeadRoot)
-		return
+		return fmt.Errorf("failed to read state root of block %x: %w", oldHeadRoot, err)
 	}
 	newStateRoot, err := blockStateRoot(tx, cfg, head.Root)
 	if err != nil {
-		log.Warn("failed to read state root by block root", "err", err, "block_root", head.Root)
-		return
+		return fmt.Errorf("failed to read state root of block %x: %w", head.Root, err)
 	}
 	cfg.emitter.SendChainReorg(&beaconevents.ChainReorgData{
 		Slot:                headSlot,
@@ -326,6 +327,7 @@ func sendChainReorg(tx kv.Tx, cfg *Cfg, head forkchoice.ForkChoiceNode, headSlot
 		ExecutionOptimistic: cfg.forkChoice.IsNodeOptimistic(head),
 	})
 	cfg.publishedHead = head.Root
+	return nil
 }
 
 // blockStateRoot also serves a block that fork choice has without indices, such as the trusted anchor or a new head.
@@ -729,6 +731,7 @@ func gloasHeadStatePublished(cfg *Cfg, headSlot uint64, headRoot common.Hash) bo
 func doForkchoiceRoutine(ctx context.Context, logger log.Logger, cfg *Cfg, args Args) error {
 	cfg.forkChoiceWaitingForIndices = false
 	cfg.forkChoiceSuperseded = false
+	cfg.forkChoiceBlockAccepted = cfg.emitter.BlockAccepted()
 	head, headSlot, err := selectForkChoiceHead(cfg)
 	if err != nil {
 		if cfg.safeUpdatePending {

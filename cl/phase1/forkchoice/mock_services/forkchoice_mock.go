@@ -842,6 +842,15 @@ func (f *ForkChoiceStorageMock) GetHeader(
 	return f.Headers[blockRoot], f.Headers[blockRoot] != nil
 }
 
+func (f *ForkChoiceStorageMock) BlockRootByStateRoot(stateRoot common.Hash) (common.Hash, bool) {
+	for root, header := range f.Headers {
+		if header.Root == stateRoot {
+			return root, true
+		}
+	}
+	return common.Hash{}, false
+}
+
 func (f *ForkChoiceStorageMock) GetBlock(
 	blockRoot common.Hash,
 ) (*cltypes.SignedBeaconBlock, bool) {
@@ -1009,14 +1018,6 @@ func (f *ForkChoiceStorageMock) ShouldBuildOnFull(head forkchoice.ForkChoiceNode
 		return *f.ShouldBuildOnFullVal
 	}
 	return true
-}
-
-func (f *ForkChoiceStorageMock) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	st := f.StateAtBlockRootVal[blockRoot]
-	if st == nil {
-		return nil, fork_graph.ErrStateNotFound
-	}
-	return st.Balances(), nil
 }
 
 func (f *ForkChoiceStorageMock) GetPreviousParticipationIndicies(

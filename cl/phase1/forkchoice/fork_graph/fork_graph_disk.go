@@ -336,6 +336,18 @@ func (f *forkGraphDisk) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlockHe
 	return header, true
 }
 
+func (f *forkGraphDisk) BlockRootByStateRoot(stateRoot common.Hash) (root common.Hash, found bool) {
+	f.headers.Range(func(key, value any) bool {
+		if value.(*cltypes.BeaconBlockHeader).Root == stateRoot {
+			if _, ok := f.GetHeader(key.(common.Hash)); ok {
+				root, found = key.(common.Hash), true
+			}
+		}
+		return !found
+	})
+	return root, found
+}
+
 func (f *forkGraphDisk) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 	obj, has := f.blocks.Load(blockRoot)
 	if !has {

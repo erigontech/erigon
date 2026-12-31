@@ -92,7 +92,7 @@ func (a *ApiHandler) GetEthV1BeaconBlobSidecars(w http.ResponseWriter, r *http.R
 	if err != nil {
 		return nil, err
 	}
-	slot, err := a.blockSlotByRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -198,7 +198,7 @@ func (a *ApiHandler) GetEthV1DebugBeaconDataColumnSidecars(w http.ResponseWriter
 	if err != nil {
 		return nil, err
 	}
-	slot, err := a.blockSlotByRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}

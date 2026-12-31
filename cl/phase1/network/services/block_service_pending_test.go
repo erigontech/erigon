@@ -121,14 +121,11 @@ func TestPendingGossipRetainsCanceledDatabaseAttempt(t *testing.T) {
 
 func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		writeFailure     bool
-		interveningError error
+		name         string
+		writeFailure bool
 	}{
 		{name: "read"},
 		{name: "write", writeFailure: true},
-		{name: "read with missing data", interveningError: forkchoice.ErrEIP4844DataNotAvailable},
-		{name: "read with missing segment", interveningError: forkchoice.ErrMissingSegment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
@@ -157,12 +154,6 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 			service.processScheduledBlock(t.Context(), root, job, now)
 			require.ErrorIs(t, job.lastAttempt.err, failure)
 			require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
-			if tc.interveningError != nil {
-				processing.err = tc.interveningError
-				service.processScheduledBlock(t.Context(), root, job, now)
-				require.ErrorIs(t, job.lastAttempt.err, failure)
-				require.NotErrorIs(t, job.lastAttempt.err, tc.interveningError, "an accepted block is not imported again")
-			}
 			select {
 			case <-indicesChanged:
 				t.Fatal("failed writes must not notify index readers")

@@ -168,18 +168,22 @@ func (a *ApiHandler) EventSourceGetV1Events(w http.ResponseWriter, r *http.Reque
 	ticker := time.NewTicker(time.Duration(a.beaconChainCfg.SecondsPerSlot) * time.Second)
 	defer ticker.Stop()
 
+	var lastHead *event.EventStream
 	for {
 		var e *event.EventStream
 		select {
 		case e = <-sub.state:
+			// The state feed and the head feeds send the same head event, one after the other.
 			if isHeadTopic(e.Event) {
-				continue // a stream gets head and head_v2 from their own feeds
+				if e == lastHead {
+					continue
+				}
+				lastHead = e
 			}
 		case e = <-sub.op:
 			if isPayloadTopic(e.Event) {
 				continue // a stream gets execution_payload and execution_payload_available from their own feeds
 			}
-		case e = <-sub.head:
 		case e = <-sub.payload:
 		case <-ticker.C:
 			// keep connection alive
@@ -283,12 +287,13 @@ const eventStreamFeedBuffer = 128
 
 // eventStreamSubscription subscribes a stream only to the feeds that carry its topics, each into its own buffer. State
 // events must never share a buffer with operation events: the operation feed carries thousands of gossip events per
-// slot. head, head_v2, execution_payload and execution_payload_available come from feeds of their own: they are sent
+// slot. head, head_v2, execution_payload and execution_payload_available have feeds of their own: they are sent
 // without waiting for subscribers, and a stream that misses one it asked for is closed, so the client reconnects. A
-// missed one of those it did not ask for must not close it. A channel and subscription of a feed the stream does not
-// need stay nil, and a nil channel is never ready in a select.
+// missed one of those it did not ask for must not close it. The head feeds share the state buffer, which keeps the
+// order of the sends. A channel and subscription of a feed the stream does not need stay nil, and a nil channel is
+// never ready in a select.
 type eventStreamSubscription struct {
-	state, op, head, payload                                             chan *event.EventStream
+	state, op, payload                                                   chan *event.EventStream
 	stateSub, opSub, headSub, headV2Sub, payloadSub, payloadAvailableSub ethevent.Subscription
 }
 
@@ -305,13 +310,13 @@ func subscribeEventStream(emitters *event.EventEmitter, topics mapset.Set[event.
 	for topic := range topics.Iter() {
 		switch {
 		case isHeadTopic(topic):
-			if s.head == nil {
-				s.head = make(chan *event.EventStream, eventStreamFeedBuffer)
+			if s.state == nil {
+				s.state = make(chan *event.EventStream, eventStreamFeedBuffer)
 			}
 			if topic == event.StateHead {
-				s.headSub = emitters.State().SubscribeHead(s.head)
+				s.headSub = emitters.State().SubscribeHead(s.state)
 			} else {
-				s.headV2Sub = emitters.State().SubscribeHeadV2(s.head)
+				s.headV2Sub = emitters.State().SubscribeHeadV2(s.state)
 			}
 		case isPayloadTopic(topic):
 			if s.payload == nil {
@@ -325,6 +330,8 @@ func subscribeEventStream(emitters *event.EventEmitter, topics mapset.Set[event.
 		case validTopics[topic] == stateFeed:
 			if s.state == nil {
 				s.state = make(chan *event.EventStream, eventStreamFeedBuffer)
+			}
+			if s.stateSub == nil {
 				s.stateSub = emitters.State().Subscribe(s.state)
 			}
 		case validTopics[topic] == operationFeed:

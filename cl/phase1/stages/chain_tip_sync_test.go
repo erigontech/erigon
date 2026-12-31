@@ -461,6 +461,40 @@ func TestChainTipListenerWakesOnAcceptedBlockBeforeItIsIndexed(t *testing.T) {
 	})
 }
 
+func TestChainTipListenerReturnsWhenTargetWasAcceptedBeforeListening(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, block := newChainTipListenerFixture(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.NoError(t, cfg.forkChoice.OnBlock(ctx, block, false, true, false))
+		cfg.emitter.NotifyBlockAccepted(cfg.forkChoice.HighestSeenRoot())
+		start := time.Now()
+
+		require.NoError(t, <-listenInBackground(ctx, cfg, block.Block.Slot))
+
+		require.Zero(t, time.Since(start))
+	})
+}
+
+// The pass that a visible block starts before its acceptance has no early head to send.
+func TestChainTipListenerWaitsForTheAcceptanceOfAVisibleBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, block := newChainTipListenerFixture(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.NoError(t, cfg.forkChoice.OnBlock(ctx, block, false, true, false))
+		start := time.Now()
+		done := listenInBackground(ctx, cfg, block.Block.Slot)
+		synctest.Wait()
+		require.Empty(t, done, "a block that is not accepted yet must not end the wait at once")
+
+		cfg.emitter.NotifyBlockAccepted(cfg.forkChoice.HighestSeenRoot())
+
+		require.NoError(t, <-done)
+		require.Zero(t, time.Since(start))
+	})
+}
+
 func TestChainTipListenerFallsBackToTicker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, block := newChainTipListenerFixture(t)

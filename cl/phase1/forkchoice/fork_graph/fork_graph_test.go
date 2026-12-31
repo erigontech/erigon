@@ -361,6 +361,26 @@ func TestForkGraphInDisk(t *testing.T) {
 	require.Equal(t, PreValidated, status)
 }
 
+func TestForkGraphBlockRootByStateRoot(t *testing.T) {
+	block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
+	require.NoError(t, utils.DecodeSSZSnappy(block, block1, int(clparams.Phase0Version)))
+	anchorState := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+	graph, err := NewForkGraphDisk(anchorState, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	require.NoError(t, err)
+	_, _, err = graph.AddChainSegment(block, true)
+	require.NoError(t, err)
+	want, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+
+	got, ok := graph.BlockRootByStateRoot(block.Block.StateRoot)
+	require.True(t, ok)
+	require.Equal(t, common.Hash(want), got)
+
+	_, ok = graph.BlockRootByStateRoot(common.Hash{0x42})
+	require.False(t, ok)
+}
+
 // TestNewForkGraphDiskReturnsErrorOnDumpFailure pins that a failure to
 // persist the anchor state to disk is returned as an error instead of
 // panicking during startup.

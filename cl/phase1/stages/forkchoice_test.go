@@ -8,6 +8,7 @@ import (
 	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1320,6 +1321,11 @@ func TestForkchoiceRoutineSendsTheHeadOfAnExtensionBeforeItsWriteTransaction(t *
 	defer writer.Rollback()
 	done := make(chan error, 1)
 	go func() { done <- doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}) }()
+	release := sync.OnceValue(func() error {
+		writer.Rollback()
+		return <-done
+	})
+	defer func() { _ = release() }()
 
 	var first []*beaconevents.EventStream
 	for len(first) < 2 {
@@ -1327,15 +1333,12 @@ func TestForkchoiceRoutineSendsTheHeadOfAnExtensionBeforeItsWriteTransaction(t *
 		case evt := <-events:
 			first = append(first, evt)
 		case <-time.After(5 * time.Second):
-			writer.Rollback()
-			<-done
 			t.Fatal("the head event must not wait for the database writer")
 		}
 	}
 	require.Equal(t, beaconevents.StateHead, first[0].Event)
 	require.Equal(t, beaconevents.StateHeadV2, first[1].Event)
-	writer.Rollback()
-	require.NoError(t, <-done)
+	require.NoError(t, release())
 	require.Empty(t, seen(), "each head event is sent once")
 	require.Equal(t, f.branchRoot, f.cfg.committedRoot)
 }
@@ -1345,9 +1348,6 @@ func TestForkchoiceRoutineSendsAChainReorgBeforeTheHeadWithACommittedRoot(t *tes
 	keepHeadStateInPlace(f.graph, f.block, f.branchRoot)
 	f.cfg.committedRoot, f.cfg.publishedHead = oldTipRoot, oldTipRoot
 	gossipImported(f.cfg, f.branchRoot)
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-	f.cfg.peerDas = peerDas
 	seen, _ := subscribeHeadAndReorgEvents(t, f.cfg)
 
 	require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}))
@@ -1422,12 +1422,35 @@ func TestForkchoiceRoutineSendsNoEarlyHeadForALocallyImportedBlock(t *testing.T)
 	require.Equal(t, common.Hash(root), cfg.publishedHead)
 }
 
+func TestForkChoiceSendsTheHeadOnAnAcceptanceAfterTheStartOfThePass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg, graph, block, root := newForkChoicePublicationFixture(t)
+		keepHeadStateInPlace(graph, block, root)
+		cfg.committedRoot, cfg.publishedHead = block.Block.ParentRoot, block.Block.ParentRoot
+		cfg.emitter.State().SendBlock(&beaconevents.BlockData{Block: root})
+		require.NoError(t, cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
+			writeTestBlockIndices(t, tx, block.Block.ParentRoot, common.Hash{}, common.Hash{0xa0}, block.Block.Slot-1, true)
+			return nil
+		}))
+		seen, _ := subscribeHeadAndReorgEvents(t, cfg)
+		stages := ConsensusClStages().Stages
+		require.NoError(t, stages[ForkChoice].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+		require.Empty(t, seen())
+		cfg.emitter.NotifyBlockAccepted(root)
+
+		start := time.Now()
+		require.NoError(t, stages[SleepForSlot].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+		require.NoError(t, stages[ForkChoice].ActionFunc(t.Context(), log.New(), cfg, Args{}))
+
+		require.Zero(t, time.Since(start))
+		require.Equal(t, []beaconevents.EventTopic{beaconevents.StateHead, beaconevents.StateHeadV2}, seen())
+		require.True(t, cfg.forkChoiceWaitingForIndices, "the block is still not indexed")
+	})
+}
+
 func TestForkchoiceRoutineSendsNoHeadBeforeOnBlockReturns(t *testing.T) {
 	cfg, graph, block, _ := newForwardSyncPersistenceFixture(t)
 	cfg.syncedData = cfg.syncedData.(*pausingHeadView).SyncedData
-	cfg.blobDownloader = &network2.BlobHistoryDownloader{}
-	cfg.attestationDataProducer = noOpAttestationDataProducer{}
-	cfg.dirs = datadir.New(t.TempDir())
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	keepHeadStateInPlace(graph, block, root)
@@ -1496,9 +1519,6 @@ func TestForkchoiceRoutineReportsAReorgFromTheLastHeadOfAFailedPass(t *testing.T
 			return nil
 		}))
 		xRoot, x = announceSibling(t, f.cfg, f.graph, a, f.block.Block.Slot+1)
-		peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-		peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-		f.cfg.peerDas = peerDas
 		return f, a, x, xRoot
 	}
 
@@ -1528,9 +1548,6 @@ func TestForkchoiceRoutineReportsAReorgFromTheLastHeadOfAFailedPass(t *testing.T
 		_, events := subscribeHeadAndReorgEvents(t, f.cfg)
 		require.ErrorIs(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}), wantErr)
 		requireOneReorgFrom(t, events, xRoot, x, f.forkSlot)
-		for len(events) > 0 {
-			<-events
-		}
 
 		require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 			_, reorged, err := updateCanonicalChainInTheDatabase(tx, f.block.Block.Slot, forkchoice.ForkChoiceNode{Root: a}, f.cfg)
@@ -1736,9 +1753,6 @@ func TestForkchoiceRoutineReportsOneReorgFromAnAnnouncedHeadOnAForkBelow(t *test
 	knownBlock(f, common.Hash{0xaa, 2}, common.Hash{0xaa, 1}, f.block.Block.Slot)
 	knownBlock(f, oldTipRoot, common.Hash{0xaa, 2}, f.block.Block.Slot+1)
 	oldRoot, old := announceSibling(t, f.cfg, f.graph, oldTipRoot, f.block.Block.Slot+2)
-	peerDas := das_mock_services.NewMockPeerDas(gomock.NewController(t))
-	peerDas.EXPECT().BackfillCustodyColumns(gomock.Any(), gomock.Any()).AnyTimes()
-	f.cfg.peerDas = peerDas
 	_, events := subscribeHeadAndReorgEvents(t, f.cfg)
 
 	require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}))
@@ -1767,6 +1781,23 @@ func TestForkchoiceRoutineReportsNoReorgForAChildOfTheAnnouncedHead(t *testing.T
 	require.Equal(t, f.branchRoot, f.cfg.publishedHead)
 }
 
+// writeTxSignalDB signals when a write transaction has been opened.
+type writeTxSignalDB struct {
+	kv.RwDB
+	opened chan struct{}
+}
+
+func (db writeTxSignalDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	tx, err := db.RwDB.BeginRw(ctx) //nolint:gocritic // the caller rolls it back
+	if err == nil {
+		select {
+		case db.opened <- struct{}{}:
+		default:
+		}
+	}
+	return tx, err
+}
+
 func TestForkchoiceRoutineDoesNotHoldItsTransactionWhileWaitingForExecution(t *testing.T) {
 	entered, release := make(chan struct{}), make(chan struct{})
 	cfg, graph, block, engine := newForwardSyncPersistenceFixture(t)
@@ -1777,16 +1808,18 @@ func TestForkchoiceRoutineDoesNotHoldItsTransactionWhileWaitingForExecution(t *t
 	keepHeadStateInPlace(graph, block, root)
 	engine.forkChoiceFn = blockingForkChoice(entered, release)
 	cfg.forkChoice.MarkPayloadStatus(root, block.Block.Body.ExecutionPayload.BlockHash, execution_client.PayloadStatusValidated)
+	db := cfg.indiciesDB
+	opened := make(chan struct{}, 1)
+	cfg.indiciesDB = writeTxSignalDB{RwDB: db, opened: opened}
 	done := make(chan error, 1)
 	// The head's block is not indexed, so the pass waits for the execution layer and publishes nothing.
 	go func() { done <- doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}) }()
 	receiveWithin(t, entered, "the forkchoice update was not sent")
 
-	// The pass may not have opened its transaction yet, so give it time to reach the wait.
-	time.Sleep(200 * time.Millisecond)
+	receiveWithin(t, opened, "the pass did not open its write transaction")
 	written := make(chan error, 1)
 	// The goroutine keeps the transaction on one thread, and a blocked writer lock cannot be canceled.
-	go func() { written <- cfg.indiciesDB.Update(t.Context(), func(kv.RwTx) error { return nil }) }()
+	go func() { written <- db.Update(t.Context(), func(kv.RwTx) error { return nil }) }()
 	var blocked bool
 	select {
 	case err := <-written:
@@ -1826,30 +1859,45 @@ func (tx failingStateRootReadTx) GetOne(table string, key []byte) ([]byte, error
 	return tx.RwTx.GetOne(table, key)
 }
 
-func TestUpdateCanonicalChainReportsAReorgWhenTheEventCannotBeBuilt(t *testing.T) {
-	for _, failOldTip := range []bool{true, false} {
+type failingStateRootReadDB struct {
+	kv.RwDB
+	root common.Hash
+	err  error
+}
+
+func (db failingStateRootReadDB) BeginRw(ctx context.Context) (kv.RwTx, error) {
+	tx, err := db.RwDB.BeginRw(ctx) //nolint:gocritic // the caller rolls it back
+	if err != nil {
+		return nil, err
+	}
+	return failingStateRootReadTx{RwTx: tx, root: db.root, err: db.err}, nil
+}
+
+func TestForkchoiceRoutineRetriesAReorgWhoseStateRootReadFailed(t *testing.T) {
+	for _, failOldHead := range []bool{true, false} {
 		name := "new head state root"
-		if failOldTip {
+		if failOldHead {
 			name = "old head state root"
 		}
 		t.Run(name, func(t *testing.T) {
 			f, oldTipRoot := newReorgOntoTwoBlockBranchFixture(t)
+			keepHeadStateInPlace(f.graph, f.block, f.branchRoot)
+			f.cfg.publishedHead = oldTipRoot
 			failingRoot := f.branchRoot
-			if failOldTip {
+			if failOldHead {
 				failingRoot = oldTipRoot
 			}
+			wantErr := errors.New("state root read failed")
+			db := f.cfg.indiciesDB
+			f.cfg.indiciesDB = failingStateRootReadDB{RwDB: db, root: failingRoot, err: wantErr}
+			seen, _ := subscribeHeadAndReorgEvents(t, f.cfg)
 
-			require.NoError(t, f.cfg.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
-				faultyTx := failingStateRootReadTx{RwTx: tx, root: failingRoot, err: errors.New("state root read failed")}
-				forkSlot, reorged, err := updateCanonicalChainInTheDatabase(faultyTx, f.block.Block.Slot, forkchoice.ForkChoiceNode{Root: f.branchRoot}, f.cfg)
-				require.NoError(t, err)
-				require.True(t, reorged)
-				require.Equal(t, f.forkSlot, forkSlot)
-				root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, f.block.Block.Slot)
-				require.NoError(t, err)
-				require.Equal(t, f.branchRoot, root, "the canonical chain was changed")
-				return nil
-			}))
+			require.ErrorIs(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}), wantErr)
+			require.Empty(t, seen())
+
+			f.cfg.indiciesDB = db
+			require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), f.cfg, Args{}))
+			require.Equal(t, []beaconevents.EventTopic{beaconevents.StateChainReorg, beaconevents.StateHead, beaconevents.StateHeadV2}, seen())
 		})
 	}
 }
