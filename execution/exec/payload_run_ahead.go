@@ -17,6 +17,7 @@
 package exec
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"errors"
@@ -107,7 +108,7 @@ func (g *runAheadGetter) ask(domain kv.Domain, key []byte) {
 	}
 	g.asked[string(key)] = struct{}{}
 	g.loads.Add(1)
-	g.queue <- runAheadKey{domain: domain, key: common.Copy(key), loads: &g.loads}
+	g.queue <- runAheadKey{domain: domain, key: bytes.Clone(key), loads: &g.loads}
 }
 
 func (g *runAheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLatestOptions) ([]byte, kv.Step, error) {
@@ -128,9 +129,9 @@ func (g *runAheadGetter) GetLatest(domain kv.Domain, key []byte, opts kv.GetLate
 		return nil, 0, err
 	}
 	if domain == kv.StorageDomain {
-		g.slots[g.pc] = common.Copy(value)
+		g.slots[g.pc] = bytes.Clone(value)
 	} else {
-		g.lastAddr, g.lastAccount = common.Address(key), common.Copy(value)
+		g.lastAddr, g.lastAccount = common.Address(key), bytes.Clone(value)
 	}
 	return value, step, nil
 }
