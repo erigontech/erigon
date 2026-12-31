@@ -221,6 +221,42 @@ func blockSegmentFiles(from, to uint64) []string {
 	return files
 }
 
+type reopeningDownloader struct {
+	*recordingDownloader
+	reopen func() error
+}
+
+func (d *reopeningDownloader) Delete(ctx context.Context, names []string) error {
+	if err := d.recordingDownloader.Delete(ctx, names); err != nil {
+		return err
+	}
+	return d.reopen()
+}
+
+func TestRemoveBlockOverlapsRestoresSeeding(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, archive := range []bool{true, false} {
+		t.Run(fmt.Sprintf("archive_%t", archive), func(t *testing.T) {
+			a, d := antiquaryWithBlockSegments(t, 0, limit)
+			a.blocks = archive
+			writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 2*limit, a.logger)
+			require.NoError(t, a.sn.OpenFolder())
+			files := blockSegmentFiles(0, limit)
+			a.downloader = &reopeningDownloader{d, func() error {
+				return a.sn.OpenList(files[:1], false)
+			}}
+			a.removeBlockOverlaps()
+			require.Contains(t, d.deletedNames(), files[0])
+			require.Equal(t, files[:1], a.sn.Files())
+			if archive {
+				require.Equal(t, files[:1], d.seededNames())
+			} else {
+				require.Empty(t, d.seededNames())
+			}
+		})
+	}
+}
+
 func TestMergeBlocksMergesSegmentsOnDisk(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a, d := antiquaryWithBlockSegments(t, 0, tier)
@@ -993,6 +1029,148 @@ func TestPrivateFreezeKeepsSubsetWhenCoverDisappears(t *testing.T) {
 	require.EqualValues(t, 29_999, a.sn.BlocksAvailable())
 }
 
+func TestPrivateFreezeRetryAfterFirstRenameFails(t *testing.T) {
+	for _, archive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("archive_%t", archive), func(t *testing.T) {
+			a := localRangeNode(t, false, localRangeSlots(9_999, 52_000, 500), common.Hash{1}, 50_000)
+			f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 10_000, 20_000)
+			require.NoError(t, os.Mkdir(f.Path, 0o700))
+			require.ErrorContains(t, a.antiquate(), "rename")
+			require.NoError(t, dir.RemoveFile(f.Path))
+			if archive {
+				require.NoError(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}))
+				require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+				return
+			}
+			setLocalFinalized(t, a, 70_000)
+			require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.PruneBlocks(tx, 15_000)
+			}))
+			before := localRangeBodies(t, a)
+			require.NoError(t, a.antiquate())
+			requireLocalRanges(t, a, 20_000, 50_000, before)
+		})
+	}
+}
+
+func TestPrivateFreezePendingBeforeDownloadDrop(t *testing.T) {
+	const from, to = 20_000, 30_000
+	a := localRangeNode(t, false, localRangeSlots(from-1, to+2_000, 500), common.Hash{1}, to+safetyMargin)
+	other := localRangeNode(t, false, localRangeSlots(from-1, to+2_000, 250), common.Hash{1}, to+safetyMargin)
+	dumpLocalRange(t, other, from, to)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, from, to, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
+	f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to)
+	idx := snaptype.BeaconBlocks.IdxFileName(f.Version, from, to)
+	require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, idx), localRangeFiles(t, other)[idx], 0o600))
+	stop := errors.New("drop failed")
+	_, err := freezeblocks.DumpBeaconBlocksWithBoundaryChecks(t.Context(), a.mainDB, from, to, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger, func(_, _ uint64) error {
+		assert.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+		cold := newFreezeLoop(t, a.dirs, a.mainDB, nil, false, false)
+		require.NoError(t, cold.sn.OpenFolder())
+		assert.Zero(t, cold.sn.BlocksAvailable())
+		return stop
+	})
+	require.ErrorIs(t, err, stop)
+	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+}
+
+func TestPrivateFreezePendingAfterPrune(t *testing.T) {
+	const from, to, end = 30_000, 40_000, 100_000
+	slots := localRangeSlots(0, end, 500)
+	published := localRangeNode(t, true, slots, common.Hash{}, end+safetyMargin)
+	require.NoError(t, published.antiquate())
+	require.NoError(t, published.mergeBlocks())
+	pair := localRangeFiles(t, published)
+	require.Len(t, pair, 2)
+	for _, cover := range []string{"none", "segment", "indexed", "different chain", "damaged pending", "missing pending"} {
+		t.Run(cover, func(t *testing.T) {
+			local := slots
+			if cover == "different chain" || cover == "missing pending" {
+				local = localRangeSlots(0, end, 250)
+			}
+			a := localRangeNode(t, false, local, common.Hash{}, from+safetyMargin)
+			before := localRangeBodies(t, a)
+			require.NoError(t, a.antiquate())
+			require.EqualValues(t, from-1, a.sn.BlocksAvailable())
+			installed, err := a.dumpPrivateRange(from, to)
+			require.NoError(t, err)
+			require.True(t, installed)
+			if cover == "missing pending" {
+				f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to)
+				require.NoError(t, dir.RemoveFile(f.Path))
+				require.NoError(t, dir.RemoveFile(strings.TrimSuffix(f.Path, ".seg")+".idx"))
+			} else {
+				require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+					return beacon_indicies.PruneBlocks(tx, to)
+				}))
+			}
+			if cover == "damaged pending" {
+				f := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to)
+				require.NoError(t, os.WriteFile(f.Path, []byte("damaged"), 0o600))
+			}
+			if cover != "none" {
+				for name, data := range pair {
+					if cover != "segment" || strings.HasSuffix(name, ".seg") {
+						require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, name), data, 0o600))
+					}
+				}
+			}
+			for start := range 2 {
+				a.sn.Close()
+				a = newFreezeLoop(t, a.dirs, a.mainDB, &recordingDownloader{}, false, false)
+				if cover == "different chain" {
+					require.Error(t, a.sn.OpenFolder())
+					require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to).Path)
+					continue
+				}
+				if cover == "missing pending" || cover == "damaged pending" {
+					remaining := localRangeBodies(t, a)
+					var root common.Hash
+					require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+						var err error
+						root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, from)
+						return err
+					}))
+					err := withFreezeLoop(t, a, func(t *testing.T) {})
+					assert.NoError(t, err)
+					assert.EqualValues(t, from-1, a.sn.BlocksAvailable())
+					require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
+						got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, from)
+						require.NoError(t, err)
+						assert.Equal(t, root, got)
+						progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)
+						require.NoError(t, err)
+						assert.EqualValues(t, from-1, progress)
+						return nil
+					}))
+					require.Equal(t, remaining, localRangeBodies(t, a))
+					requireFrozenBlockReads(t, a, before, 0, from)
+					files, err := snaptype.ReadPrivateBeaconFiles(a.dirs.Snap)
+					require.NoError(t, err)
+					require.NotNil(t, files.Unverified)
+					continue
+				}
+				require.NoError(t, a.sn.OpenFolder())
+				requireFrozenBlockReads(t, a, before, 0, to)
+				require.NoError(t, a.sn.BuildMissingIndices(t.Context(), a.logger))
+				require.NoError(t, a.sn.OpenFolder())
+				a.removeBlockOverlaps()
+				if start == 0 {
+					require.FileExists(t, snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, from, to).Path)
+				}
+				require.NoError(t, a.pruneVisibleBlocks(to, to-1, nil))
+				a.removeBlockOverlaps()
+				requireFrozenBlockReads(t, a, before, 0, to)
+				files, err := snaptype.ReadPrivateBeaconFiles(a.dirs.Snap)
+				require.NoError(t, err)
+				require.NotNil(t, files)
+				require.Nil(t, files.Pending)
+				require.Nil(t, files.Unverified)
+			}
+		})
+	}
+}
+
 func TestPrivateFreezeInterruptedBeforeRename(t *testing.T) {
 	const from, to = 20_000, 30_000
 	a := localRangeNode(t, false, localRangeSlots(from-1, 32_000, 250), common.Hash{1}, 50_000)
@@ -1094,6 +1272,13 @@ func TestPrivateFreezeFailedInstallKeepsPendingRange(t *testing.T) {
 			}
 			require.NoError(t, a.sn.OpenFolder())
 			require.Zero(t, a.sn.BlocksAvailable())
+			if failure == "rename" {
+				injected := errors.New("drop failed")
+				a.downloader = &recordingDownloader{deleteErr: injected}
+				require.ErrorIs(t, a.antiquate(), injected)
+				require.NoError(t, a.sn.OpenFolder())
+				require.Zero(t, a.sn.BlocksAvailable())
+			}
 		})
 	}
 }
@@ -2064,6 +2249,7 @@ func TestFailedDumpKeepsMarkerWhenSegmentRemainsOnDisk(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.NoFileExists(t, segment.Path)
 	require.FileExists(t, linked)
+	require.ErrorContains(t, CheckPrivateMarker(a.dirs, clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}), "private Caplin marker")
 	require.FileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 }
 
@@ -2457,19 +2643,17 @@ func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")
 		before := localRangeBodies(t, a)
 		require.Same(t, d, a.downloader)
-		var atDump, atCompress bool
+		var atCompress, atIndex bool
 		a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
 			switch r.Msg {
-			case "Dumping beacon blocks", "[Snapshot BeaconBlocks] Compress":
-				info, err := os.Stat(marker)
-				if err != nil || !info.Mode().IsRegular() {
-					t.Errorf("%s: marker %s: stat=%v err=%v", r.Msg, marker, info, err)
-				}
-				if r.Msg == "Dumping beacon blocks" {
-					atDump = true
-				} else {
+			case "[Snapshot BeaconBlocks] Compress":
+				if !atCompress {
+					assert.NoFileExists(t, marker)
 					atCompress = true
 				}
+			case "Generating idx for beaconblocks":
+				assert.FileExists(t, marker)
+				atIndex = true
 			}
 			return false
 		}, log.StreamHandler(io.Discard, log.LogfmtFormat())))
@@ -2479,7 +2663,7 @@ func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 			a.NotifyBackfilled()
 			advanceRetirementTick()
 			requireLocalRanges(t, a, from, to, before)
-			require.True(t, atDump && atCompress, "dump observed=%t compression observed=%t", atDump, atCompress)
+			require.True(t, atCompress && atIndex, "compression observed=%t indexing observed=%t", atCompress, atIndex)
 			require.FileExists(t, marker)
 			_, _, parsed := snaptype.ParseFileName(a.dirs.Snap, filepath.Base(marker))
 			require.False(t, parsed, "private marker parsed as a snapshot")

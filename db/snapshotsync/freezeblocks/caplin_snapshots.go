@@ -288,16 +288,11 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	}
 	defer tx.Rollback()
 	output := f.Path
-	var marker *snaptype.PrivateBeaconFiles
 	if private {
 		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
 			return false, err
 		}
 		logger.Info("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
-		marker, err = snaptype.PreparePrivateSegment(snapDir, f)
-		if err != nil {
-			return false, err
-		}
 		logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
 		output += ".tmp"
 	}
@@ -368,8 +363,12 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 		if err := snapshotsync.CheckPrivateBeaconInstall(snapDir, f); err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
 		}
-		if err := dropDownloads(fromSlot, toSlot); err != nil {
+		marker, err := snaptype.PreparePrivateSegment(snapDir, f)
+		if err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
+		}
+		if err := dropDownloads(fromSlot, toSlot); err != nil {
+			return false, errors.Join(err, marker.CancelPrepare(snapDir), dir.RemoveFile(output))
 		}
 		if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BeaconBlocks); err != nil {
 			return false, errors.Join(err, dir.RemoveFile(output))
@@ -645,11 +644,6 @@ func DumpBlobsSidecar(ctx context.Context, blobStorage blob_storage.BlobStorage,
 	return nil
 }
 
-// BuildMissingIndices indexes every caplin segment that is on disk but not indexed yet.
-// It opens the folder first because the dirty set it walks only exists after an open, and
-// the antiquary calls this before its own OpenFolder. That open is optimistic so that a
-// corrupt .idx reaches the dirty set unindexed and gets rebuilt here, rather than failing
-// the open and leaving the node with no way to repair it.
 func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Logger) error {
 	if s == nil {
 		return nil

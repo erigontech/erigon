@@ -17,6 +17,7 @@
 package snaptype
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -48,8 +49,8 @@ func PrivateNames(snapDir string) (func(name string) bool, error) {
 }
 
 func HasPrivateMarker(snapDir string) (bool, error) {
-	_, present, err := ReadPrivateMarker(snapDir)
-	return present, err
+	files, err := readPrivateBeaconFiles(snapDir)
+	return files != nil, err
 }
 
 type PrivateBeaconFiles struct {
@@ -61,12 +62,25 @@ type PrivateBeaconFiles struct {
 	pendingHash string
 }
 
-func ReadPrivateMarker(snapDir string) (firstSlot uint64, present bool, err error) {
-	files, err := readPrivateBeaconFiles(snapDir)
-	if files == nil {
-		return 0, false, err
+func (files *PrivateBeaconFiles) MissingFirst() bool {
+	if files.Legacy || len(files.Segments) != 0 {
+		return false
 	}
-	return files.FirstSlot, true, nil
+	f := cmp.Or(files.Unverified, files.Pending)
+	if f == nil {
+		return false
+	}
+	entries, err := os.ReadDir(f.Dir())
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		other, _, ok := ParseFileName(f.Dir(), entry.Name())
+		if ok && other.Type != nil && other.Type.Enum() == BeaconBlocks.Enum() && other.Ext == ".seg" && other.From == f.From && other.To == f.To {
+			return false
+		}
+	}
+	return true
 }
 
 type PrivateBeaconCache struct {
@@ -92,7 +106,7 @@ func (c *PrivateBeaconCache) Read(snapDir string) (*PrivateBeaconFiles, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	if info != nil && info.Mode().IsRegular() {
+	if info != nil && info.Mode().IsRegular() && files.pendingHash != "-" {
 		if c.info != nil && c.hash == files.pendingHash && sameBeaconSegment(info, c.info) {
 			return files, nil
 		}
@@ -168,13 +182,6 @@ func readPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
 			return nil, invalid
 		}
 		data = rest
-		if strings.HasPrefix(line, "start ") && files.FirstSlot == ^uint64(0) && data == "" {
-			slot, err := strconv.ParseUint(strings.TrimPrefix(line, "start "), 10, 64)
-			if err != nil {
-				return nil, invalid
-			}
-			return &PrivateBeaconFiles{FirstSlot: slot}, nil
-		}
 		if !files.Legacy && len(files.Segments) == 0 {
 			if slot, err := strconv.ParseUint(line, 10, 64); err == nil {
 				files.FirstSlot, files.Legacy = slot, true
@@ -184,11 +191,13 @@ func readPrivateBeaconFiles(snapDir string) (*PrivateBeaconFiles, error) {
 		name, pending := strings.CutPrefix(line, "pending ")
 		if pending {
 			files.pendingHash, name, ok = strings.Cut(name, " ")
-			if !ok || len(files.pendingHash) != 2*sha256.Size {
+			if !ok {
 				return nil, invalid
 			}
-			if _, err := hex.DecodeString(files.pendingHash); err != nil {
-				return nil, invalid
+			if files.pendingHash != "-" {
+				if _, err := hex.DecodeString(files.pendingHash); err != nil || len(files.pendingHash) != 2*sha256.Size {
+					return nil, invalid
+				}
 			}
 		}
 		f, _, ok := ParseFileName(snapDir, name)
@@ -211,16 +220,24 @@ func PreparePrivateSegment(snapDir string, segment FileInfo) (*PrivateBeaconFile
 		return nil, err
 	}
 	if files == nil {
-		files = &PrivateBeaconFiles{FirstSlot: segment.From}
+		files = &PrivateBeaconFiles{FirstSlot: segment.From, Pending: &segment}
 		if err := files.write(snapDir); err != nil {
 			return nil, err
 		}
+		return files, nil
 	}
-	if prev := files.Pending; prev != nil && prev.Name() != segment.Name() {
+	if prev := files.Pending; prev != nil && prev.Name() != segment.Name() && !files.MissingFirst() {
 		return nil, fmt.Errorf("private beacon segment %s is still pending", prev.Name())
 	}
 	files.Pending = &segment
 	return files, nil
+}
+
+func (files *PrivateBeaconFiles) CancelPrepare(snapDir string) error {
+	if files.pendingHash != "" || files.Legacy || len(files.Segments) != 0 {
+		return nil
+	}
+	return RemovePrivateMarker(snapDir)
 }
 
 func (files *PrivateBeaconFiles) WritePending(snapDir string) error {
@@ -238,6 +255,13 @@ func (files *PrivateBeaconFiles) FinishPending(snapDir string) error {
 	return files.write(snapDir)
 }
 
+func RemovePrivateMarker(snapDir string) error {
+	if err := dir.RemoveFile(filepath.Join(snapDir, PrivateMarkerName)); err != nil {
+		return err
+	}
+	return dir.FsyncDir(snapDir)
+}
+
 func (files *PrivateBeaconFiles) write(snapDir string) error {
 	markerPath := filepath.Join(snapDir, PrivateMarkerName)
 	tmp := markerPath + ".tmp"
@@ -247,14 +271,12 @@ func (files *PrivateBeaconFiles) write(snapDir string) error {
 	data := []byte(privateMarkerContent)
 	if files.Legacy {
 		data = fmt.Appendf(data, "%d\n", files.FirstSlot)
-	} else if len(files.Segments) == 0 && files.Pending == nil {
-		data = fmt.Appendf(data, "start %d\n", files.FirstSlot)
 	}
 	for i := range files.Segments {
 		data = fmt.Appendf(data, "%s\n", files.Segments[i].Name())
 	}
 	if files.Pending != nil {
-		data = fmt.Appendf(data, "pending %s %s\n", files.pendingHash, files.Pending.Name())
+		data = fmt.Appendf(data, "pending %s %s\n", cmp.Or(files.pendingHash, "-"), files.Pending.Name())
 	}
 	if err := dir.WriteExclusiveFileWithFsync(tmp, data, 0o600); err != nil {
 		return fmt.Errorf("write private Caplin marker %s: %w", markerPath, err)

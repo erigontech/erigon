@@ -401,6 +401,9 @@ func (s *DirtySegment) openIdx(dir string, dirEntries []string) (err error) {
 		s.indexes = append(s.indexes, nil)
 	}
 
+	if s.Type().Enum() == snaptype.CaplinEnums.BeaconBlocks || s.Type().Enum() == snaptype.CaplinEnums.BlobSidecars {
+		dirEntries = []string{s.Type().IdxFileName(s.Version(), s.From(), s.To())}
+	}
 	for i, fileName := range s.Type().IdxFileNames(s.from, s.to) {
 		if s.indexes[i] != nil {
 			continue
@@ -501,6 +504,7 @@ type BaseRoSnapshots struct {
 	keepUnindexedlyCovered bool
 	anchoredAtLowestDirty  []snaptype.Enum
 	privateCache           snaptype.PrivateBeaconCache
+	privateGap             *snaptype.FileInfo
 
 	// (type, from, to) of files a producer is currently building — a merge
 	// output, a dump, or a missed-index rebuild. The data file can be on disk
@@ -962,6 +966,9 @@ func (s *BaseRoSnapshots) recalcVisibleFiles(alignMin bool, retired retiredSegme
 	hidden := s.mergedFilesNotInEveryType()
 	for _, t := range s.enums {
 		newVisibleSegments := s.visibleSegments(t, hidden)
+		if t == snaptype.CaplinEnums.BeaconBlocks && s.privateGap != nil && len(newVisibleSegments) > 0 && newVisibleSegments[0].From() > s.privateGap.To {
+			newVisibleSegments = nil
+		}
 		visible[t] = newVisibleSegments
 		var to uint64
 		if len(newVisibleSegments) > 0 {
@@ -1346,7 +1353,7 @@ func privateBeaconVersions(dir string, names []string, files *snaptype.PrivateBe
 	}
 	for _, name := range names {
 		f, _, ok := snaptype.ParseFileName(dir, name)
-		if !ok || f.Type == nil || f.Type.Enum() != blocks.Enum() || f.To <= f.From || f.Ext != ".seg" && f.Ext != ".idx" {
+		if !ok || f.Type == nil || f.Type.Enum() != blocks.Enum() || f.To <= f.From || f.Ext != ".seg" {
 			continue
 		}
 		r := NewRange(f.From, f.To)
@@ -1369,9 +1376,67 @@ func (s *VisibleSegment) MatchesBeaconFile(f *snaptype.FileInfo) bool {
 	return s.src.FileName() == f.Name() && s.src.Index().FileName() == snaptype.BeaconBlocks.IdxFileName(f.Version, f.From, f.To)
 }
 
+func (s *VisibleSegment) CoversBeaconFile(f *snaptype.FileInfo) bool {
+	if s.From() > f.From || s.To() < f.To || s.From() == f.From && s.To() == f.To {
+		return false
+	}
+	return s.src.hasSlotIndex() && !hasWrongWordCount(s.src)
+}
+
+func (s *DirtySegment) hasSlotIndex() bool {
+	idx := s.Index()
+	return idx != nil && idx.Enums() && idx.BaseDataID() == s.From() && idx.KeyCount() == uint64(s.Count())
+}
+
+func (s *DirtySegment) validSlotOffsets(pending *DirtySegment) (valid bool) {
+	defer func() {
+		if recover() != nil {
+			valid = false
+		}
+	}()
+	idx := s.Index()
+	cover := s.MakeGetter()
+	var part *seg.Getter
+	if pending != nil {
+		part = pending.MakeGetter()
+	}
+	var word []byte
+	var offset uint64
+	for i := range idx.KeyCount() {
+		if !cover.HasNext() || idx.OrdinalLookup(i) != offset {
+			return false
+		}
+		slot := s.From() + i
+		if pending == nil || slot < pending.From() || slot >= pending.To() {
+			offset, _ = cover.Skip()
+			continue
+		}
+		word, offset = cover.Next(word[:0])
+		if !part.HasNext() || part.MatchCmp(word) != 0 {
+			return false
+		}
+	}
+	return (part == nil || !part.HasNext()) && offset == uint64(cover.Size())
+}
+
+func (s *DirtySegment) openSlotIndex(dir string, optimistic bool, entries []string, pending bool) error {
+	_, newest, _, err := version.MatchVersionedFile(snaptype.SegmentFileMask(s.From(), s.To(), s.Type().Enum()), entries, dir)
+	if err != nil {
+		return err
+	}
+	older := newest.Greater(s.Version())
+	if err := s.OpenIdxIfNeed(dir, optimistic || older, entries); err != nil || !s.IsIndexed() {
+		return err
+	}
+	if (pending || older) && (!s.hasSlotIndex() || !s.validSlotOffsets(nil)) {
+		s.closeIdx()
+	}
+	return nil
+}
+
 func unverifiedBeaconRange(files *snaptype.PrivateBeaconFiles, f *snaptype.FileInfo) bool {
 	return files != nil && files.Unverified != nil && f.Type != nil && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks &&
-		f.From == files.Unverified.From && f.To == files.Unverified.To
+		f.From < files.Unverified.To && f.To > files.Unverified.From
 }
 
 func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignMin bool, installed *snaptype.FileInfo) error {
@@ -1405,10 +1470,8 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	var previous []previousSegment
 	if private != nil && private.Pending != nil {
 		for _, t := range s.enums {
-			s.dirty[t].Walk(func(segments []*DirtySegment) bool {
-				for _, sn := range segments {
-					previous = append(previous, previousSegment{sn, sn.IsIndexed(), sn.superseded})
-				}
+			s.dirty[t].Scan(func(sn *DirtySegment) bool {
+				previous = append(previous, previousSegment{sn, sn.IsIndexed(), sn.superseded})
 				return true
 			})
 		}
@@ -1416,6 +1479,10 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	publish := private == nil || private.Pending == nil
 	defer func() {
 		if publish {
+			s.privateGap = nil
+			if private != nil {
+				s.privateGap = private.Unverified
+			}
 			retire(mvcc.RetireReasonWasDeletedFromDisk, detached)
 			s.recalcVisibleFiles(alignMin, detached)
 			return
@@ -1441,6 +1508,9 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	if !publish && !s.canPublishBeaconFile(private.Pending, installed == nil) {
 		return fmt.Errorf("private beacon segment %s and its index are not active", private.Pending.Name())
 	}
+	if private != nil && len(private.Segments) > 0 {
+		s.checkPrivateCovers(private.Segments)
+	}
 	if installed != nil {
 		if err := private.FinishPending(s.dir); err != nil {
 			return err
@@ -1450,27 +1520,60 @@ func (s *BaseRoSnapshots) reopen(fileNames []string, replace, optimistic, alignM
 	return nil
 }
 
-func (s *BaseRoSnapshots) canPublishBeaconFile(pending *snaptype.FileInfo, allowMissingIndex bool) bool {
-	t := snaptype.CaplinEnums.BeaconBlocks
-	segments := s.visibleSegments(t, nil)
-	if allowMissingIndex && (len(segments) == 0 || segments[len(segments)-1].To() <= pending.From) {
-		for i, prev := range s.visible.Load().segments[t] {
-			if i >= len(segments) || prev.src != segments[i].src {
-				return false
+func (s *BaseRoSnapshots) checkPrivateCovers(files []snaptype.FileInfo) {
+	tree := s.dirty[snaptype.CaplinEnums.BeaconBlocks]
+	files = slices.Clone(files)
+	slices.SortFunc(files, func(a, b snaptype.FileInfo) int { return cmp.Compare(a.From, b.From) })
+	tree.Scan(func(sn *DirtySegment) bool {
+		if sn.superseded || !sn.IsIndexed() {
+			return true
+		}
+		start, _ := slices.BinarySearchFunc(files, sn.From(), func(f snaptype.FileInfo, slot uint64) int {
+			return cmp.Compare(f.From, slot)
+		})
+		for i := start; i < len(files) && files[i].From < sn.To(); i++ {
+			f := &files[i]
+			if sn.To() < f.To || sn.FileName() == f.Name() {
+				continue
+			}
+			part, ok := tree.Get(NewDirtySegment(f.Type, f.Version, f.From, f.To, false))
+			if ok && (!sn.hasSlotIndex() || hasWrongWordCount(sn) || !sn.validSlotOffsets(part)) {
+				sn.superseded = true
+				break
 			}
 		}
-		if !dirtyReachesWithoutHole(s.dirty[t], pending.To) {
-			return false
+		return true
+	})
+}
+
+func (s *BaseRoSnapshots) canPublishBeaconFile(pending *snaptype.FileInfo, recovery bool) bool {
+	t := snaptype.CaplinEnums.BeaconBlocks
+	sn, ok := FindOpenSegment(s.dirty[t], pending.Name())
+	if !ok {
+		return false
+	}
+	segments := s.visibleSegments(t, nil)
+	if recovery {
+		if !sn.IsIndexed() {
+			for _, prev := range s.visible.Load().segments[t] {
+				if prev.Range == sn.Range {
+					prev.src.superseded = false
+				}
+			}
 		}
 		segments = buildVisibleSegments(s.dirty[t], nil)
 	}
 	for _, seg := range segments {
 		if seg.From() <= pending.From && pending.From < seg.To() {
-			return seg.MatchesBeaconFile(pending)
+			if seg.MatchesBeaconFile(pending) {
+				return true
+			}
+			if seg.CoversBeaconFile(pending) {
+				return recovery && seg.src.validSlotOffsets(sn)
+			}
 		}
 	}
-	sn, ok := FindOpenSegment(s.dirty[t], pending.Name())
-	return allowMissingIndex && ok && !sn.IsIndexed()
+	return recovery && !sn.IsIndexed()
 }
 
 func (s *BaseRoSnapshots) openSegments(fileNames []string, optimistic bool, private *snaptype.PrivateBeaconFiles) error {
@@ -1593,15 +1696,17 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, optimistic bool, priv
 			continue
 		}
 		indexJobs[sn] = struct{}{}
-		indexNames := dirEntries
-		if f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks {
-			if sn.superseded {
+		if f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks || f.Type.Enum() == snaptype.CaplinEnums.BlobSidecars {
+			if sn.IsIndexed() {
 				continue
 			}
-			indexNames = []string{snaptype.BeaconBlocks.IdxFileName(segmentVersion, f.From, f.To)}
+			pending := private != nil && private.Pending != nil && private.Pending.Name() == sn.FileName()
+			optional := optimistic || sn.superseded
+			wg.Go(func() error { return sn.openSlotIndex(s.dir, optional, dirEntries, pending) })
+			continue
 		}
 		wg.Go(func() error {
-			return sn.OpenIdxIfNeed(s.dir, optimistic, indexNames)
+			return sn.OpenIdxIfNeed(s.dir, optimistic, dirEntries)
 		})
 
 	}
@@ -1659,10 +1764,6 @@ func (s *BaseRoSnapshots) OpenFolderWithBeaconFile(installed *snaptype.FileInfo)
 // OpenList retires segments whose filenames are absent from fileNames, then opens
 // segments selected by the list. A recognized index name selects the segment of
 // the same type, range and version. A v0.0 index selects the current version.
-// Strict mode stops at the first missing segment without an error and fails on
-// any other open error; optimistic mode skips each segment it cannot open. Both
-// modes skip ranges held by builders and panic if the version check finds an
-// unsupported Caplin segment on disk.
 func (s *BaseRoSnapshots) OpenList(fileNames []string, optimistic bool) error {
 	err := func() error {
 		s.dirtyLock.Lock()
@@ -1831,19 +1932,17 @@ func supersededEqualRangeVersions(list []snaptype.FileInfo) (kept, superseded []
 	return kept, superseded
 }
 
-func keepWithoutVisibleCover(v *View, keep, remove []snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
-	if len(remove) == 0 {
-		return keep, remove
-	}
-	keepers := make(map[string]bool, len(keep))
+func keepWithoutVisibleCover(v *View, keep, remove []snaptype.FileInfo, pending *snaptype.FileInfo) ([]snaptype.FileInfo, []snaptype.FileInfo) {
+	keepNames := make(map[string]bool, len(keep))
 	for i := range keep {
-		keepers[keep[i].Name()] = true
+		keepNames[keep[i].Name()] = true
 	}
-	stillRemove := make([]snaptype.FileInfo, 0, len(remove))
+	stillRemove := remove[:0]
 	for i := range remove {
 		f := &remove[i]
 		cover, ok := v.Segment(f.Type, f.From)
-		if f.From == f.To || ok && cover.To() >= f.To && keepers[cover.src.FileName()] && cover.src.indexesOnDisk() {
+		protected := pending != nil && ok && f.Type.Enum() == snaptype.CaplinEnums.BeaconBlocks && cover.CoversBeaconFile(pending)
+		if !protected && (f.From == f.To || ok && cover.To() >= f.To && keepNames[cover.src.FileName()] && cover.src.indexesOnDisk()) {
 			stillRemove = append(stillRemove, *f)
 			continue
 		}
@@ -1879,8 +1978,16 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 	keepSegments, segmentsToRemove := findOverlaps(slices.DeleteFunc(list, hidden))
 	keepSegments = append(keepSegments, keepHidden...)
 	segmentsToRemove = append(segmentsToRemove, superseded...)
-	if checkedCover {
-		keepSegments, segmentsToRemove = keepWithoutVisibleCover(v, keepSegments, segmentsToRemove)
+	if checkedCover && len(segmentsToRemove) != 0 {
+		private, err := s.ReadPrivateBeaconFiles()
+		if err != nil {
+			return err
+		}
+		var pending *snaptype.FileInfo
+		if private != nil {
+			pending = cmp.Or(private.Pending, private.Unverified)
+		}
+		keepSegments, segmentsToRemove = keepWithoutVisibleCover(v, keepSegments, segmentsToRemove, pending)
 	}
 
 	keepNames := make([]string, 0, len(keepSegments))

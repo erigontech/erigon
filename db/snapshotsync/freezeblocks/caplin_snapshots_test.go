@@ -54,6 +54,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -849,9 +850,8 @@ func TestPrivateBeaconRollbackKeepsOlderVersion(t *testing.T) {
 	require.NoError(t, dir.RemoveAll(blocked))
 	require.NoError(t, sn.RemoveOverlaps(nil))
 	require.EqualValues(t, limit-1, sn.BlocksAvailable())
-	view := sn.View()
-	defer view.Close()
-	s, ok := view.BeaconBlocksSegment(42)
+	s, ok, closeSegment := sn.ViewSingleFile(blocks, 42)
+	defer closeSegment()
 	require.True(t, ok)
 	word, err := s.Get(42)
 	require.NoError(t, err)
@@ -884,19 +884,157 @@ func TestPrivateBeaconRebuildsExactIndex(t *testing.T) {
 			require.NoError(t, sn.OpenFolderOptimistically())
 			require.Zero(t, sn.BlocksAvailable())
 			require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
-			view := sn.View()
-			s, ok := view.BeaconBlocksSegment(42)
+			s, ok, closeSegment := sn.ViewSingleFile(blocks, 42)
 			require.True(t, ok)
 			require.True(t, s.MatchesBeaconFile(&f))
 			word, err := s.Get(42)
 			require.NoError(t, err)
 			require.Equal(t, slotWord(42), word)
-			view.Close()
+			closeSegment()
 			require.NoError(t, sn.RemoveOverlaps(nil))
 			require.NoFileExists(t, filepath.Join(dirs.Snap, blocks.FileName(version.V1_0, 0, limit)))
 			require.NoFileExists(t, filepath.Join(dirs.Snap, blocks.IdxFileName(version.V1_0, 0, limit)))
 		})
 	}
+}
+
+func TestPrivateBeaconRecovery(t *testing.T) {
+	const n = snaptype.CaplinMergeLimit
+	b := snaptype.BeaconBlocks
+	for _, mode := range []string{"stale index", "orphan index", "gap", "unverified", "replacement", "committed", "truncated", "cover", "subset", "restore", "acquire", "merge"} {
+		t.Run(mode, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(sn.Close)
+			f := b.FileInfo(dirs.Snap, 0, n)
+			switch mode {
+			case "subset":
+				writeCaplinSegment(t, dirs, b, 0, n/2, true, slotWord)
+				writeCaplinSegment(t, dirs, b, 0, n, false, slotWord)
+				markPendingBeacon(t, dirs, f)
+			case "restore":
+				writeCaplinSegmentVersion(t, dirs, b, 0, n, version.V1_0, true, slotWord)
+				writeCaplinSegment(t, dirs, b, n, 2*n, true, slotWord)
+				require.NoError(t, sn.OpenFolder())
+				writeCaplinSegment(t, dirs, b, 0, n, false, slotWord)
+				markPendingBeacon(t, dirs, f)
+				require.Error(t, sn.OpenFolderWithBeaconFile(&f))
+				require.NoError(t, sn.OpenFolderOptimistically())
+				_, ok, closeSegment := sn.ViewSingleFile(b, 42)
+				closeSegment()
+				require.True(t, ok)
+			case "acquire":
+				writeEmptyCaplinSegment(t, dirs, b, 0, n, false)
+				require.NoError(t, sn.OpenFolder())
+				require.NoError(t, sn.AcquireForReplacement(f))
+				writeCaplinSegment(t, dirs, b, 0, n, true, slotWord)
+				markPendingBeacon(t, dirs, f)
+				sn.ReleaseRange(b.Enum(), 0, n)
+				require.NoError(t, sn.OpenFolderWithBeaconFile(&f))
+			case "merge":
+				writeCaplinSegment(t, dirs, b, 0, n, true, slotWord)
+				writeCaplinSegment(t, dirs, b, n, 2*n, true, slotWord)
+				pending := b.FileInfo(dirs.Snap, n, 2*n)
+				markPendingBeacon(t, dirs, pending)
+				require.NoError(t, sn.OpenFolder())
+				merger := snapshotsync.NewMerger(dirs.Tmp, 1, log.LvlDebug, nil, &chain.Config{}, log.New())
+				require.NoError(t, merger.Merge(t.Context(), &sn.BaseRoSnapshots, []snaptype.Type{b}, []snapshotsync.Range{snapshotsync.NewRange(0, 2*n)}, dirs.Snap, true, nil, nil))
+				require.FileExists(t, pending.Path)
+				require.NoError(t, sn.OpenFolder())
+				require.EqualValues(t, 2*n-1, sn.BlocksAvailable())
+				return
+			case "orphan index":
+				writeCaplinSegment(t, dirs, b, 0, n, true, slotWord)
+				name := b.IdxFileName(f.Version.BumpMinor(), 0, n)
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), nil, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
+			case "gap", "unverified":
+				writeCaplinSegment(t, dirs, b, 0, n, true, slotWord)
+				writeCaplinSegment(t, dirs, b, 2*n, 3*n, false, slotWord)
+				tail := b.FileInfo(dirs.Snap, 2*n, 3*n)
+				if mode == "unverified" {
+					markPendingBeacon(t, dirs, f)
+					require.NoError(t, dir.RemoveFile(f.Path))
+				} else {
+					markPendingBeacon(t, dirs, tail)
+				}
+				require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+				require.FileExists(t, filepath.Join(dirs.Snap, b.IdxFileName(tail.Version, 2*n, 3*n)))
+				if mode == "unverified" {
+					require.Zero(t, sn.BlocksAvailable())
+					return
+				}
+				require.EqualValues(t, n-1, sn.BlocksAvailable())
+			case "replacement":
+				writeCaplinSegmentVersion(t, dirs, b, 0, n, version.V1_0, true, slotWord)
+				require.NoError(t, sn.OpenFolder())
+				writeCaplinSegment(t, dirs, b, 0, n, false, slotWord)
+				markPendingBeacon(t, dirs, f)
+				require.Error(t, sn.OpenFolderWithBeaconFile(&f))
+				require.EqualValues(t, n-1, sn.BlocksAvailable())
+			case "stale index":
+				writeEmptyCaplinSegment(t, dirs, b, 0, n, true)
+				writeCaplinSegment(t, dirs, b, 0, n, false, slotWord)
+				markPendingBeacon(t, dirs, f)
+				require.NoError(t, sn.OpenFolderOptimistically())
+				require.Zero(t, sn.BlocksAvailable())
+			case "committed", "truncated", "cover":
+				writeCaplinSegment(t, dirs, b, 0, n, true, slotWord)
+				files := markPendingBeacon(t, dirs, f)
+				if mode == "committed" {
+					require.NoError(t, files.FinishPending(dirs.Snap))
+					writeEmptyCaplinSegment(t, dirs, b, 0, 2*n, true)
+				} else {
+					writeCaplinSegment(t, dirs, b, 0, 2*n, true, slotWord)
+					if mode == "truncated" {
+						path := b.FileInfo(dirs.Snap, 0, 2*n).Path
+						info, err := os.Stat(path)
+						require.NoError(t, err)
+						require.NoError(t, os.Truncate(path, info.Size()-1))
+						require.Error(t, sn.OpenFolderOptimistically())
+						return
+					}
+				}
+			}
+			require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+			require.NoError(t, sn.RemoveOverlaps(nil))
+			segment, ok, closeSegment := sn.ViewSingleFile(b, 42)
+			defer closeSegment()
+			require.True(t, ok)
+			if mode == "cover" {
+				require.EqualValues(t, 2*n, segment.To())
+			} else {
+				require.FileExists(t, f.Path)
+				require.True(t, segment.MatchesBeaconFile(&f))
+			}
+			word, err := segment.Get(42)
+			require.NoError(t, err)
+			require.Equal(t, slotWord(42), word)
+		})
+	}
+}
+
+func TestPrivateMarkerRejectsStaleCoverIndex(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	blocks := snaptype.BeaconBlocks
+	writeEmptyCaplinSegment(t, dirs, blocks, 0, limit, true)
+	markPendingBeacon(t, dirs, blocks.FileInfo(dirs.Snap, 0, limit))
+	writeEmptyCaplinSegment(t, dirs, blocks, 0, 2*limit, true)
+	writeCaplinSegment(t, dirs, blocks, 0, 2*limit, false, func(slot uint64) []byte {
+		if slot == limit+1 {
+			return slotWord(slot)
+		}
+		return nil
+	})
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	sn.SetPruned()
+	require.ErrorContains(t, sn.OpenFolder(), "not active")
+	require.Zero(t, sn.BlocksAvailable())
+	require.NoError(t, dir.RemoveFile(blocks.FileInfo(dirs.Snap, 0, limit).Path))
+	require.NoError(t, sn.OpenFolder())
+	require.Zero(t, sn.BlocksAvailable())
 }
 
 func TestPrivateMarkerRecoversMissingIndexBeforePendingRange(t *testing.T) {
@@ -1000,14 +1138,15 @@ func TestArchiveKeepsIndexedBeaconVersionUntilReplacementIsReady(t *testing.T) {
 	t.Cleanup(sn.Close)
 	require.NoError(t, sn.OpenFolder())
 	require.NoError(t, sn.RemoveOverlaps(nil))
-	view := sn.View()
-	segment, ok := view.BeaconBlocksSegment(42)
+	segment, ok, closeSegment := sn.ViewSingleFile(blocks, 42)
 	require.True(t, ok)
 	word, err := segment.Get(42)
 	require.NoError(t, err)
 	require.Equal(t, slotWord(42), word)
 	require.True(t, segment.MatchesBeaconFile(&f))
-	view.Close()
+	_, offset := segment.Src().MakeGetter().Next(nil)
+	require.Equal(t, offset, segment.Src().Index().OrdinalLookup(1))
+	closeSegment()
 	require.FileExists(t, f.Path)
 	idx := filepath.Join(dirs.Snap, blocks.IdxFileName(f.Version, 0, limit))
 	require.FileExists(t, idx)
@@ -1016,29 +1155,83 @@ func TestArchiveKeepsIndexedBeaconVersionUntilReplacementIsReady(t *testing.T) {
 	require.NoError(t, sn.RemoveOverlaps(nil))
 	require.NoFileExists(t, f.Path)
 	require.NoFileExists(t, idx)
-	view = sn.View()
-	defer view.Close()
-	segment, ok = view.BeaconBlocksSegment(42)
+	segment, ok, closeSegment = sn.ViewSingleFile(blocks, 42)
+	defer closeSegment()
 	require.True(t, ok)
 	require.Equal(t, blocks.FileName(newer, 0, limit), segment.Src().FileName())
 	require.Equal(t, blocks.IdxFileName(newer, 0, limit), segment.Src().Index().FileName())
 }
 
-func TestBeaconIndexUsesRequestedSegment(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	blocks := snaptype.BeaconBlocks
+func TestCaplinIndexesWithOlderVersion(t *testing.T) {
+	const n = snaptype.CaplinMergeLimit
+	b := snaptype.BeaconBlocks
+	for _, private := range []bool{false, true} {
+		t.Run(fmt.Sprintf("private_%t", private), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			writeCaplinSegmentVersion(t, dirs, b, 0, n, version.V1_0, true, slotWord)
+			writeCaplinSegment(t, dirs, b, 0, n, private, slotWord)
+			if private {
+				files := markPendingBeacon(t, dirs, b.FileInfo(dirs.Snap, 0, n))
+				require.NoError(t, files.FinishPending(dirs.Snap))
+			} else {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, b.IdxFileName(version.V1_0, 0, n)), []byte("bad"), 0o600))
+			}
+			sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(sn.Close)
+			require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+			require.EqualValues(t, n-1, sn.BlocksAvailable())
+			if private {
+				sn.WalkDirtySegments(b.Enum(), func(s *snapshotsync.DirtySegment) bool {
+					require.True(t, s.IsIndexed(), s.FileName())
+					return true
+				})
+			}
+		})
+	}
+}
+
+func TestCaplinRebuildsIndexFromAnotherVersion(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
-	f := blocks.FileInfo(dirs.Snap, 0, limit)
-	writeCaplinSegmentVersion(t, dirs, blocks, 0, limit, f.Version.BumpMinor(), false, func(uint64) []byte { return nil })
-	writeCaplinSegment(t, dirs, blocks, 0, limit, true, slotWord)
-	index, err := recsplit.OpenIndex(filepath.Join(dirs.Snap, blocks.IdxFileName(f.Version, 0, limit)))
+	for _, typ := range snaptype.CaplinSnapshotTypes {
+		t.Run(typ.Name(), func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			v := typ.Versions().Current
+			newer := v.BumpMinor()
+			writeCaplinSegmentVersion(t, dirs, typ, 0, limit, newer, true, slotWord)
+			writeEmptyCaplinSegment(t, dirs, typ, 0, limit, false)
+			require.NoError(t, os.Rename(filepath.Join(dirs.Snap, typ.IdxFileName(newer, 0, limit)), filepath.Join(dirs.Snap, typ.IdxFileName(v, 0, limit))))
+			sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+			t.Cleanup(sn.Close)
+			require.NoError(t, sn.OpenFolder())
+			require.Empty(t, sn.Files())
+			require.NoError(t, sn.BuildMissingIndices(t.Context(), log.New()))
+			segment, ok, closeSegment := sn.ViewSingleFile(typ, 42)
+			defer closeSegment()
+			require.True(t, ok)
+			word, err := segment.Get(42)
+			require.NoError(t, err)
+			require.Equal(t, slotWord(42), word)
+		})
+	}
+}
+
+func TestBlobIndexMatchesVisibleSegment(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	blobs := snaptype.BlobSidecars
+	f := blobs.FileInfo(dirs.Snap, 0, limit)
+	writeCaplinSegmentVersion(t, dirs, blobs, 0, limit, f.Version.BumpMinor(), false, func(uint64) []byte { return nil })
+	writeCaplinSegment(t, dirs, blobs, 0, limit, true, slotWord)
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+	segment, ok, closeSegment := sn.ViewSingleFile(blobs, 42)
+	defer closeSegment()
+	require.True(t, ok)
+	require.Equal(t, f.Name(), segment.Src().FileName())
+	word, err := segment.Get(42)
 	require.NoError(t, err)
-	defer index.Close()
-	d, err := seg.NewDecompressor(f.Path)
-	require.NoError(t, err)
-	defer d.Close()
-	_, offset := d.MakeGetter().Next(nil)
-	require.Equal(t, offset, index.OrdinalLookup(1))
+	require.Equal(t, slotWord(42), word)
 }
 
 func caplinIdxFiles(t *testing.T, dirs datadir.Dirs) []string {

@@ -38,6 +38,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/freeport"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -48,14 +49,17 @@ import (
 	"github.com/erigontech/erigon/db/kv/remotedbserver"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/ethash"
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
+	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/privateapi"
@@ -113,16 +117,62 @@ func TestRpcdaemonCommitmentV3DatadirSelection(t *testing.T) {
 	}
 }
 
-func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
+func TestRemoteServicesRefusesUnsupportedCommitmentFile(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1, 2, 3, 4}, 0o644))
+	}
+	const name = "v4.0-commitment.0-1.kv"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	require.NoError(t, checkDatadirCompatibility(dirs))
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := stages.SaveStageProgress(tx, stages.Snapshots, 1); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, common.Hash{}, &chain.Config{ChainName: "test"})
+	}))
+	db.Close()
+	cfg := &httpcfg.HttpCfg{WithDatadir: true, Dirs: dirs, DBReadConcurrency: 2, PrivateApiAddr: "127.0.0.1:0"}
+	for range 2 {
+		_, _, _, _, _, _, _, _, err := RemoteServices(t.Context(), cfg, log.New(), func() {})
+		require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+		require.ErrorContains(t, err, name)
+	}
+}
+
+func TestReopenSnapshotsKeepsRunningOnReadError(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
+	t.Cleanup(blocks.Close)
+	var opened, stopped, logged bool
+	reopenSnapshots(t.Context(), dirs, blocks, func(context.Context) error {
+		opened = true
+		return os.ErrPermission
+	}, func() { logged = true }, log.New(), func() { stopped = true })
+	require.True(t, opened)
+	require.False(t, stopped)
+	require.False(t, logged)
+}
+
+func TestReopenSnapshotsStopsOnIncompatibleCommitmentFiles(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3))
 	for _, tc := range []struct {
 		name string
 		v3   bool
 		file string
+		late bool
 		stop bool
 	}{
+		{name: "future version", v3: true, file: "v4.0-commitment.0-1.kv", stop: true},
 		{name: "v3 rpcdaemon, legacy files", v3: true, file: "v2.0-commitment.0-1.kv", stop: true},
 		{name: "legacy rpcdaemon, v3 files", v3: false, file: "v3.0-commitment.0-1.kv", stop: true},
+		{name: "legacy file after v3 check", v3: true, file: "v2.0-commitment.0-1.kv", late: true, stop: true},
+		{name: "v3 file after legacy check", v3: false, file: "v3.0-commitment.0-1.kv", late: true, stop: true},
+		{name: "legacy history after v3 check", v3: true, file: "v2.0-commitment.0-1.v", late: true, stop: true},
+		{name: "v3 history after legacy check", v3: false, file: "v3.0-commitment.0-1.v", late: true, stop: true},
 		{name: "v3 rpcdaemon, v3 files", v3: true, file: "v3.0-commitment.0-1.kv"},
 		{name: "legacy rpcdaemon, legacy files", v3: false, file: "v2.0-commitment.0-1.kv"},
 		{name: "v3 rpcdaemon, no commitment files", v3: true},
@@ -133,12 +183,24 @@ func TestReopenSnapshotsStopsOnlyOnFilesOfTheOtherTrie(t *testing.T) {
 			db := temporaltest.NewTestDB(t, dirs).(*temporal.DB)
 			blocks := blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, log.New())
 			t.Cleanup(blocks.Close)
-			if tc.file != "" {
-				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, tc.file), nil, 0o644))
+			dir := dirs.SnapDomain
+			if filepath.Ext(tc.file) == ".v" {
+				dir = dirs.SnapHistory
 			}
-
+			openState := db.OpenStateSnapshots
+			if tc.late {
+				openState = func(ctx context.Context) error {
+					require.NoError(t, os.WriteFile(filepath.Join(dir, tc.file), nil, 0o644))
+					err := db.OpenStateSnapshots(ctx)
+					require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+					require.ErrorContains(t, err, tc.file)
+					return err
+				}
+			} else if tc.file != "" {
+				require.NoError(t, os.WriteFile(filepath.Join(dir, tc.file), nil, 0o644))
+			}
 			var stopped, reopened bool
-			reopenSnapshots(t.Context(), dirs, blocks, db, func() { reopened = true }, log.New(), func() { stopped = true })
+			reopenSnapshots(t.Context(), dirs, blocks, openState, func() { reopened = true }, log.New(), func() { stopped = true })
 			require.Equal(t, tc.stop, stopped)
 			require.Equal(t, !tc.stop, reopened)
 		})

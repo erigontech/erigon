@@ -256,6 +256,17 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 		return nil
 	}
 
+	var pending *snaptype.FileInfo
+	if slices.ContainsFunc(snapTypes, func(t snaptype.Type) bool { return t.Enum() == snaptype.CaplinEnums.BeaconBlocks }) {
+		files, err := v.s.ReadPrivateBeaconFiles()
+		if err != nil {
+			return err
+		}
+		if files != nil {
+			pending = cmp.Or(files.Pending, files.Unverified)
+		}
+	}
+
 	// Claim every (type, range) we're about to produce before writing any file,
 	// so openers skip the not-yet-indexed output and no other builder races us.
 	// A range we can't fully claim is being built elsewhere — skip it this pass.
@@ -270,6 +281,9 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 	base := v.s.baseSegType
 	state := base.Enum() >= snaptype.MinCaplinStateEnum && base.Enum() < snaptype.MaxCaplinEnum
 	for _, r := range mergeRanges {
+		if pending != nil && r.From() < pending.To && r.To() > pending.From {
+			continue
+		}
 		if state && (r.From()%snaptype.CaplinStateMergeLimit != 0 || r.To()-r.From() != snaptype.CaplinStateMergeLimit) {
 			continue
 		}

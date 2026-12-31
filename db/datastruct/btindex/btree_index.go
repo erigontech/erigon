@@ -72,6 +72,7 @@ type Cursor struct {
 	ef         *eliasfano32.EliasFano
 	returnInto *sync.Pool
 	getter     *seg.Reader
+	err        error
 	key        []byte
 	value      []byte
 	d          uint64
@@ -84,13 +85,14 @@ func (c *Cursor) Close() {
 	c.key, c.value = nil, nil
 	c.d = 0
 	c.getter = nil
+	c.err = nil
 	if c.returnInto != nil {
 		c.returnInto.Put(c)
 	}
 }
 
 // getter should be alive all the time of cursor usage
-// Key and value is valid until cursor.Next is called
+// Key and value stay valid after Next and Close while the file is open: the cursor never writes into a slice it returned.
 func (c *Cursor) Key() []byte {
 	return c.key
 }
@@ -116,27 +118,17 @@ func (c *Cursor) nextNoRead() bool {
 	return true
 }
 
-func (c *Cursor) Next() bool { // could return error instead
-	if !c.next() {
-		// c.Close()
-		return false
-	}
-
-	if err := c.readKV(); err != nil {
-		fmt.Printf("nextKV error %v\n", err)
-		return false
-	}
-	return true
-}
-
-// next returns if another key/value pair is available int that index.
-// moves pointer d to next element if successful
-func (c *Cursor) next() bool {
-	if c.d+1 == c.ef.Count() {
+func (c *Cursor) Next() bool {
+	if c.err != nil || c.d+1 == c.ef.Count() {
 		return false
 	}
 	c.d++
-	return true
+	c.err = c.readKV()
+	return c.err == nil
+}
+
+func (c *Cursor) Err() error {
+	return c.err
 }
 
 func (c *Cursor) resetNoRead(di uint64, g *seg.Reader) error {
@@ -156,7 +148,8 @@ func (c *Cursor) resetNoRead(di uint64, g *seg.Reader) error {
 func (c *Cursor) Reset(di uint64, g *seg.Reader) error {
 	c.d = di
 	c.getter = g
-	return c.readKV()
+	c.err = c.readKV()
+	return c.err
 }
 
 func (c *Cursor) readKV() error {
@@ -170,11 +163,11 @@ func (c *Cursor) readKV() error {
 	offset := c.ef.Get(c.d)
 	c.getter.Reset(offset)
 	if !c.getter.HasNext() {
-		return fmt.Errorf("pair %d/%d key not found, file: %s/%s", c.d, c.ef.Count(), c.getter.FileName(), c.getter.FileName())
+		return fmt.Errorf("pair %d/%d key not found, file: %s", c.d, c.ef.Count(), c.getter.FileName())
 	}
 	c.key, _ = c.getter.Next(nil)
 	if !c.getter.HasNext() {
-		return fmt.Errorf("pair %d/%d val not found, file: %s/%s", c.d, c.ef.Count(), c.getter.FileName(), c.getter.FileName())
+		return fmt.Errorf("pair %d/%d val not found, file: %s", c.d, c.ef.Count(), c.getter.FileName())
 	}
 	c.value, _ = c.getter.Next(nil) // if value is not compressed, we getting ptr to slice from mmap, may need to copy
 	return nil
@@ -622,7 +615,6 @@ func (b *BtIndex) dataLookup(di uint64, g *seg.Reader) (k, v []byte, offset uint
 }
 
 // getter should be alive all the time of cursor usage
-// Key and value is valid until cursor.Next is called
 func (b *BtIndex) newCursor(k, v []byte, d uint64, g *seg.Reader) *Cursor {
 	c := b.pool.Get().(*Cursor)
 	c.ef = b.ef

@@ -879,7 +879,10 @@ The first start on 3.10 converts the existing `chaindata/` to a new layout. The 
 - **Downgrade**: older Erigon versions refuse the converted datadir. To go back, remove `chaindata/`; Erigon then [rebuilds it from the snapshots](https://docs.erigon.tech/fundamentals/database).
 - **Downgrade and expired Caplin sidecars**: Caplin now renames an expired folder in `<datadir>/caplin/blobs` or `<datadir>/caplin/column` to `.pruning-<number>` or `.pruning-<number>-<n>` and deletes it in the background, also after a restart. Older versions ignore these folders and never delete them. Before a downgrade, wait until none are left, or stop the node and delete them by hand.
 - **Transaction pool**: the default `--txpool.globalqueue` is 10000 instead of 30000, and queued transactions above it are discarded. Set `--txpool.globalqueue=30000` to keep the old limit.
-- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches. JSON blocks sent to the publish endpoints are also checked more strictly. Body fields of another fork or block type, and a Deneb to Fulu request to `/eth/v*/beacon/blocks` without `signed_block`, now get a `400` response. From Gloas on, an unknown field directly in the block body or in `signed_execution_payload_bid` gets a `400` response. In Gloas, this also applies to `eth1_data`. Before Heze, execution requests with `validator_pq_registrations` or `builder_pq_registrations`, even if empty or null, also get a `400` response.
+- **Beacon API hostnames**. If your validator or proxy uses a service name such as `consensus:5052`, add `--beacon.api.vhosts=consensus` when you switch to the new binary. Older versions do not recognize this flag. By default, Caplin accepts localhost, IP addresses and the listen name. Other hostnames receive HTTP 403.
+- **Beacon API browser clients**. CORS is off by default. Set `--beacon.api.cors.allow-origins` for cross-origin access. Every cross-origin POST needs an exact origin and an allowed method. Neither `*` nor `https://*.example` permits a POST.
+- **Beacon API request bodies**. Send JSON with `Content-Type: application/json` or SSZ with `application/octet-stream` where supported. Other media types on non-empty POST requests return HTTP 415. With `curl -d`, add `-H 'Content-Type: application/json'`.
+- **Beacon API**: request bodies of the Caplin `POST` endpoints for validators and pool operations now have size limits. Batches under `/eth/v1/beacon/pool/` and `/eth/v*/validator/` also have item limits, for example 2,048 aggregates in a JSON body or 1,024 in an SSZ body, or 512 sync committee contributions on mainnet. A larger body or batch gets a `400` response, so split large batches. JSON blocks sent to the publish endpoints are also checked more strictly. Body fields of another fork or block type, and a Deneb to Fulu request to `/eth/v*/beacon/blocks` without `signed_block`, now get a `400` response. From Gloas on, an unknown field directly in the block body or in `signed_execution_payload_bid` gets a `400` response. In Gloas, this also applies to `eth1_data`. Before Heze, execution requests with `validator_pq_registrations` or `builder_pq_registrations`, even if empty or null, also get a `400` response. A block body without one of the fields of its fork, or execution requests without one of their lists, get a `400` response too. From Gloas on, a null list in the execution requests also gets a `400` response. The two rules for these lists also apply to `/eth/v1/beacon/execution_payload_envelopes` and `/eth/v1/beacon/execution_payload_envelope`.
 - **Light client API**: in Caplin light client responses and events from Capella until Gloas, the execution payload header is now `execution`, not `execution_payload_header`. Clients that read the old key must read `execution`.
 - **Fee recipients**: `prepare_beacon_proposer` answers `200` but keeps a fee recipient only for an index in the head state's validator registry, and none while Caplin has no head state. A validator client that registers only once at startup can then propose with the zero address, so make sure it registers again every epoch.
 - **Block tracing RPC**: in `debug_traceBlock`, `debug_traceBlockByNumber` and `debug_traceBlockByHash`, the `error` of a transaction that could not be traced is now the error message string, not a `{code, message}` object. Clients that read `error.message` must read `error`.
@@ -2125,6 +2128,8 @@ erigon seg reset --datadir /your/datadir
 | `--allow-mixed-state` | Proceed even when a step range would keep its commitment file and its accounts/storage files from different builds. Default: `false`. |
 | `--dry-run`, `-n` | Print the files that would be removed and exit without removing anything. Default: `false`. |
 | `--preverified <remote\|local>` | Which preverified snapshot list to reset against. Default: `remote`. |
+| `--caplin` | Also remove `caplin/indexing`, `caplin/latest` and `caplin/history`. Keep `caplin/genesis-state`. By default, reset keeps `caplin/blobs` and `caplin/column`. Caplin needs the block index to serve these files. Default: `false`. |
+| `--caplin-blobs` | Also remove `caplin/blobs` and `caplin/column`. Implies `--caplin`. Peers need not serve blob sidecars and data columns older than the network's serving window. You may need a blob snapshot file or an archive endpoint to recover older data. Default: `false`. |
 
 `seg reset` is **destructive and not reversible**: it deletes `chaindata/`, any leftover `heimdall/` and `polygon-bridge/` directories, and, unless `--keep-local-snapshots` is set, any locally generated snapshot files. It also deletes any `.torrent` file whose infohash does not match the preverified list; the snapshot data file it described stays. On the next start the downloader re-hashes every preverified snapshot that has no matching `.torrent` and fetches only the pieces that differ; a snapshot with a matching `.torrent` is kept as it is. With `--no-downloader` nothing is re-hashed or fetched, so kept files stay as they are. The node must be **stopped** — the command takes an exclusive lock on the datadir.
 
@@ -2335,16 +2340,21 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 | --- | --- | --- |
 | `--beacon.api.addr` | `localhost` | Listening address for the Beacon API |
 | `--beacon.api.port` | `5555` | Listening port for the Beacon API |
-| `--beacon.api.cors.allow-origins` | (empty) | Cross-Origin Resource Sharing (CORS) allowed origins |
+| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports. Use the ASCII (Punycode) form for internationalized names. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
+| `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Every cross-origin POST requires an exact origin such as `https://dashboard.example` and an allowed method, even for queries such as `validator_balances`. Omit the default port (`:443` for HTTPS or `:80` for HTTP) to match the browser’s `Origin` header. For credentialed requests, list exact origins only. |
 | `--beacon.api.cors.allow-methods` | `GET, POST, PUT, DELETE, OPTIONS` | CORS allowed methods |
 | `--beacon.api.cors.allow-credentials` | `false` | Allow credentials in CORS requests |
-| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp` or `tcp4` or `tcp6`) |
-| `--beacon.api.read.timeout` | `5` | HTTP server read timeout, in seconds |
+| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp`, `tcp4` or `tcp6`). Standalone Caplin always uses `tcp`. |
+| `--beacon.api.read.timeout` | `5` (embedded), `60` (standalone) | HTTP server read timeout, in seconds |
 | `--beacon.api.write.timeout` | `31536000` | HTTP server write timeout, in seconds (~1 year) |
-| `--beacon.api.idle.timeout` | `25` | HTTP server idle timeout, in seconds |
+| `--beacon.api.idle.timeout` | `25` | Idle timeout in seconds for embedded Caplin. Standalone Caplin uses the write timeout. |
 | `--beacon.api.preserve-graffiti` | `false` | Use validator-supplied graffiti exactly as given, without prefixing the EL+CL client identification segment |
 
-The API is not served until you enable it with `--beacon.api=<namespaces>`; see [Caplin for staking](https://docs.erigon.tech/staking/caplin) for the full namespace list.
+For JSON POST requests, set `Content-Type: application/json` (for example, `curl -H 'Content-Type: application/json' -d '[]'`). For SSZ, use `application/octet-stream` on endpoints that support it. The default form encoding from `curl -d` returns HTTP 415 for non-empty POST bodies.
+
+Behind a reverse proxy, preserve the original `Host` header (in nginx, `proxy_set_header Host $http_host;`) and add the public hostname to `--beacon.api.vhosts`. Rewriting the host can cause browser POST requests to return HTTP 403.
+
+Enable the API with `--beacon.api=<namespaces>`. In embedded Caplin, `--chain=dev` enables `beacon,node,validator,config,events` automatically. See [Caplin for staking](https://docs.erigon.tech/staking/caplin) for the full namespace list.
 
 By default, block-production requests that include a `graffiti` value have the [client-version graffiti standard](https://github.com/ethereum/execution-apis/blob/main/src/engine/identification.md)'s identification segment (execution and consensus client codes and commit prefixes, e.g. `EGab48CN5c2c`) prefixed to them, truncating the supplied graffiti to fit the 32-byte field if needed. Set `--beacon.api.preserve-graffiti` to use the supplied graffiti as decoded instead, with no prefix or truncation. A supplied `graffiti` value shorter than 32 bytes is right-padded (its bytes come first, zero bytes fill the rest) under both settings.
 
@@ -3221,6 +3231,7 @@ Flags for configuring the [Caplin](https://docs.erigon.tech/fundamentals/caplin)
 - `--caplin.use-engine-api`: Uses the Engine API for internal Caplin.
   - Default: `false`
 
+- `--beacon.api.vhosts value` accepts a comma-separated list of additional exact hostnames without ports, such as `consensus,proxy.local`. By default, Caplin accepts localhost, IP addresses and the configured listen name.
 - `--beacon.api.read.timeout value`: HTTP read timeout for the Beacon API server, in seconds.
   - Default: `5`
 
@@ -6490,7 +6501,7 @@ Returns the RLP-encoded block access list ([EIP-7928](https://eips.ethereum.org/
 
 | Parameter | Type | Description |
 | --- | --- | --- |
-| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, hash of a canonical block or EIP-1898 object |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, block hash or EIP-1898 object. A hash may select a non-canonical block unless `requireCanonical` is set |
 
 #### Example
 
@@ -6502,7 +6513,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 | Type | Description |
 | --- | --- |
-| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned or the list of a non-canonical block is not stored |
 
 ### debug_getRawTransaction
 
@@ -6797,6 +6808,8 @@ In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only 
 
 Returns Geth style transaction traces for an RLP-encoded block, which the node does not need to know. The canonical block, once it is executed and while its own history is kept, is traced as `debug_traceBlockByHash` traces it. Any other block is traced on the state at the end of its parent, which must be a canonical, executed block whose state history is kept, and its header is checked against that parent: from the merge on, and on a proof-of-stake parent, it must pass the proof-of-stake header checks, as in `engine_newPayload`, and before the merge the proof-of-work header checks other than the difficulty and the seal. A block with more transactions than its gas limit fits at the least gas a transaction uses is refused, as in `engine_newPayload`. The block's system calls run before its transactions, which share the block's gas and blob gas limits as in block execution: a transaction that cannot run gets an error in its own entry, and the first one that asks for more gas or blob gas than the earlier ones left gets an error in its own entry and ends the answer. Such a request ends as a whole at the server's EVM timeout (`--rpc.evmtimeout`), which also bounds the size of the answer. Two cases are refused for a block traced on its parent: block 1 of an AuRa chain, and `NoRefunds` before Amsterdam.
 
+On Gnosis, a block from 1,300 up to the merge that is traced on its parent also needs the logs and the state history from block 1,299.
+
 #### Parameters
 
 | Parameter | Type | Description |
@@ -6913,6 +6926,8 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_traceCall","params":[{"to":"0x1
 
 Traces bundles of calls executed one after the other, each on the state left by the previous ones.
 
+All calls of a request share one `--rpc.gascap` budget: a gas limit above the gas the earlier calls left is reduced to it, and a call that finds the budget used up, or left with less than its intrinsic gas, ends the request with `-38026`. With `--rpc.gascap=0` there is no budget.
+
 #### Parameters
 
 | Parameter | Type | Description |
@@ -6969,6 +6984,8 @@ Returns the state root after each transaction of a canonical block. Every root i
 ```
 
 The call fails with `4444` (`Pruned history unavailable`) on a node that does not keep commitment history, and for a block whose commitment history, state history or body is no longer kept.
+
+On Gnosis, a block from 1,300 up to the merge also needs the logs and the state history from block 1,299.
 
 #### Parameters
 

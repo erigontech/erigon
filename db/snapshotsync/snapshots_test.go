@@ -252,21 +252,24 @@ func TestFindMergeRangeCaplinState(t *testing.T) {
 		expectTargets Ranges
 	}{
 		{
-			name:   "ten 10k files",
-			ranges: files(0, 100_000, 10_000),
+			name:          "ten 10k files",
+			ranges:        files(0, 100_000, 10_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
 		},
 		{
-			name:   "two 50k files",
-			ranges: files(0, 100_000, 50_000),
+			name:          "two 50k files",
+			ranges:        files(0, 100_000, 50_000),
+			expectTargets: Ranges{NewRange(0, 100_000)},
 		},
 		{
-			name:   "an odd 50k file and five 10k files",
-			ranges: slices.Concat(files(15_800_000, 15_850_000, 50_000), files(15_850_000, 15_900_000, 10_000)),
+			name:          "an odd 50k file and five 10k files",
+			ranges:        slices.Concat(files(15_800_000, 15_850_000, 50_000), files(15_850_000, 15_900_000, 10_000)),
+			expectTargets: Ranges{NewRange(15_800_000, 15_900_000)},
 		},
 		{
 			name:          "nine 100k, nine 10k and ten 1k files",
 			ranges:        slices.Concat(files(0, 900_000, 100_000), files(900_000, 990_000, 10_000), files(990_000, 1_000_000, 1_000)),
-			expectTargets: Ranges{NewRange(0, 1_000_000)},
+			expectTargets: Ranges{NewRange(900_000, 1_000_000)},
 		},
 		{
 			name:   "ten 1k files",
@@ -275,21 +278,21 @@ func TestFindMergeRangeCaplinState(t *testing.T) {
 		{
 			name:          "50k files up to 1m",
 			ranges:        files(0, 1_000_000, 50_000),
-			expectTargets: Ranges{NewRange(0, 1_000_000)},
+			expectTargets: files(0, 1_000_000, 100_000),
 		},
 		{
-			name:          "a 1m file is final",
-			ranges:        slices.Concat(files(0, 1_000_000, 1_000_000), files(1_000_000, 2_000_000, 100_000)),
-			expectTargets: Ranges{NewRange(1_000_000, 2_000_000)},
+			name:   "a 1m file and ten 100k files are final",
+			ranges: slices.Concat(files(0, 1_000_000, 1_000_000), files(1_000_000, 2_000_000, 100_000)),
 		},
 		{
-			name:          "a wide published file that ends off the 1m grid",
+			name:          "a wide published file that ends on the 100k grid",
 			ranges:        slices.Concat(Ranges{NewRange(0, 10_500_000)}, files(10_500_000, 12_000_000, 50_000)),
-			expectTargets: Ranges{NewRange(11_000_000, 12_000_000)},
+			expectTargets: files(10_500_000, 12_000_000, 100_000),
 		},
 		{
-			name:   "a wide published file that ends inside the next 1m",
-			ranges: slices.Concat(Ranges{NewRange(0, 11_200_000)}, files(11_200_000, 12_000_000, 50_000)),
+			name:          "a wide file that ends inside the next 100k",
+			ranges:        slices.Concat(Ranges{NewRange(0, 11_250_000)}, files(11_250_000, 11_400_000, 50_000)),
+			expectTargets: Ranges{NewRange(11_300_000, 11_400_000)},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -684,6 +687,22 @@ func TestMergeKeepsFinishedRangesOnLaterFailure(t *testing.T) {
 			return true
 		})
 		require.True(ok, "merged %s [0, 20000) must be integrated, not left open and untracked", snT.Name())
+	}
+}
+
+func TestMergedCaplinIndexUsesOutputVersion(t *testing.T) {
+	for _, typ := range snaptype.CaplinSnapshotTypes {
+		t.Run(typ.Name(), func(t *testing.T) {
+			dir := t.TempDir()
+			v := typ.Versions().Current
+			createTestSegmentFile(t, 0, 10_000, typ.Enum(), dir, v, log.New())
+			require.NoError(t, buildOneKeyIdx(t.Context(), filepath.Join(dir, typ.IdxFileName(v.BumpMinor(), 0, 10_000)), dir, log.New()))
+			s := NewDirtySegment(typ, v, 0, 10_000, false)
+			require.NoError(t, s.Open(dir))
+			defer s.close()
+			require.NoError(t, s.openIdx(dir, nil))
+			require.Equal(t, typ.IdxFileName(v, 0, 10_000), s.Index().FileName())
+		})
 	}
 }
 

@@ -86,9 +86,8 @@ type addrState struct {
 	incarnation    g.Option[uint64]
 	codeHash       g.Option[accounts.CodeHash]
 	code           []byte
-	balanceDeleted bool
 	codeWritten    bool
-	selfDestruct   bool
+	resetAccount   bool
 	createContract bool
 	storage        []foldedSlot
 }
@@ -156,8 +155,11 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		if writes.hasPath(BalancePath) {
 			for a, vw := range writes.Balances() {
 				d := group.ensure(a)
-				d.balance = g.Some(vw.Val)
-				d.balanceDeleted = vw.Deletes()
+				if vw.Deletes() {
+					d.resetAccount = true
+				} else {
+					d.balance = g.Some(vw.Val)
+				}
 			}
 		}
 		if writes.hasPath(NoncePath) {
@@ -186,7 +188,8 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 		}
 		if writes.hasPath(SelfDestructPath) {
 			for a, vw := range writes.SelfDestructs() {
-				group.ensure(a).selfDestruct = vw.Val
+				d := group.ensure(a)
+				d.resetAccount = d.resetAccount || vw.Val
 			}
 		}
 		if writes.hasPath(CreateContractPath) {
@@ -220,10 +223,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			// writes so it reaches the pure-delete branch below (a raw versionMap view
 			// still carries them). A self-destruct that preserves a non-zero balance
 			// (EIP-8246) is not balance-deleted and survives as an EOA.
-			if d.balanceDeleted {
-				d.balance.SetNone()
-			}
-			if d.selfDestruct || d.balanceDeleted {
+			if d.resetAccount {
 				d.nonce.SetNone()
 				d.incarnation.SetNone()
 				d.codeHash.SetNone()
@@ -268,7 +268,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 			}
 
 			// Contract creation: clear stale storage before writing new account.
-			if d.createContract && !d.selfDestruct {
+			if d.createContract && !d.resetAccount {
 				committed, err := committedAccount(domains, roTx, address[:])
 				if err != nil {
 					return err
@@ -289,7 +289,7 @@ func ApplyWrites(writes WriteSetView, domains *execctx.SharedDomains, roTx kv.Te
 				// its base stays empty so cleared fields cannot be resurrected.
 				acc := accounts.NewAccount()
 				var prev []byte
-				if !d.selfDestruct {
+				if !d.resetAccount {
 					v, _, err := domains.GetLatest(kv.AccountsDomain, roTx, address[:])
 					if err != nil {
 						return err

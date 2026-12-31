@@ -1078,7 +1078,7 @@ var (
 	}
 	BeaconApiIdleTimeoutFlag = cli.Uint64Flag{
 		Name:  "beacon.api.idle.timeout",
-		Usage: "Sets the seconds for a write time out in the beacon api",
+		Usage: "Beacon API idle timeout in seconds",
 		Value: 25,
 	}
 	BeaconApiAddrFlag = cli.StringFlag{
@@ -1187,9 +1187,13 @@ var (
 		Usage: "set the cors' allow methods",
 		Value: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 	}
+	BeaconApiVirtualHostsFlag = cli.StringSliceFlag{
+		Name:  "beacon.api.vhosts",
+		Usage: "additional exact Beacon API hostnames without ports or wildcards (any is a literal hostname)",
+	}
 	BeaconApiAllowOriginsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.cors.allow-origins",
-		Usage: "set the cors' allow origins",
+		Usage: "allowed Beacon API origins (cross-origin POST requires an exact origin)",
 		Value: []string{},
 	}
 	CaplinCustomConfigFlag = cli.StringFlag{
@@ -1928,6 +1932,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 	cfg.CaplinConfig.BeaconAPIRouter.WriteTimeout = time.Duration(ctx.Uint64(BeaconApiWriteTimeoutFlag.Name)) * time.Second
 	cfg.CaplinConfig.BeaconAPIRouter.IdleTimeout = time.Duration(ctx.Uint64(BeaconApiIdleTimeoutFlag.Name)) * time.Second
 	cfg.CaplinConfig.BeaconAPIRouter.AllowedMethods = ctx.StringSlice(BeaconApiAllowMethodsFlag.Name)
+	cfg.CaplinConfig.BeaconAPIRouter.VirtualHosts = ctx.StringSlice(BeaconApiVirtualHostsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.AllowedOrigins = ctx.StringSlice(BeaconApiAllowOriginsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.AllowCredentials = ctx.Bool(BeaconApiAllowCredentialsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.PreserveGraffiti = ctx.Bool(BeaconApiPreserveGraffitiFlag.Name)

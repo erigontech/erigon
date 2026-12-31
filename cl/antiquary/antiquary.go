@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -201,7 +202,6 @@ func (s *Antiquary) Loop() error {
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
-	s.removeBlockOverlaps()
 	if s.blocks && s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
@@ -241,6 +241,7 @@ func (s *Antiquary) Loop() error {
 		return err
 	}
 
+	s.removeBlockOverlaps()
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
 	if s.blocks && s.states {
@@ -555,31 +556,22 @@ func (s *Antiquary) antiquate() error {
 	return nil
 }
 
-func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) (err error) {
+func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) error {
 	files, err := s.sn.ReadPrivateBeaconFiles()
 	if err != nil {
 		return err
 	}
-	if files != nil && files.Unverified != nil {
+	present, err := keepPrivateMarker(s.dirs, files)
+	if err != nil {
+		return err
+	}
+	if files != nil && files.Unverified != nil && (present || !searchFirstRange) {
 		from = files.Unverified.From
 		searchFirstRange = false
 	}
-	var unpublished []string
-	if files == nil {
-		if unpublished, err = beaconBlockSegments(s.dirs); err != nil {
-			return err
-		}
-	}
-	defer func() {
-		_, removeErr := removeUnusedPrivateMarker(s.dirs, unpublished)
-		err = errors.Join(err, removeErr)
-	}()
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
-		installed, err := s.dumpPrivateRange(rangeFrom, rangeTo)
-		if installed {
-			unpublished = nil
-		}
+		_, err := s.dumpPrivateRange(rangeFrom, rangeTo)
 		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
@@ -644,7 +636,7 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.
 	}
 	if installed != nil {
 		segment, ok := view.BeaconBlocksSegment(installed.From)
-		if !ok || !segment.MatchesBeaconFile(installed) {
+		if !ok || !segment.MatchesBeaconFile(installed) && (recovery == nil || !segment.CoversBeaconFile(installed)) {
 			return fmt.Errorf("private beacon segment %s and its index are not active", installed.Name())
 		}
 		if recovery != nil {
@@ -719,12 +711,28 @@ func (s *Antiquary) removeBlockOverlapsWithSync(syncDir func(string) error) {
 			return
 		}
 	}
+	var dropped []string
 	var onDelete func(l []string) error
 	if s.downloader != nil {
-		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }
+		onDelete = func(l []string) error {
+			dropped = l
+			return s.downloader.Delete(s.ctx, l)
+		}
 	}
 	if err := s.sn.RemoveOverlaps(onDelete); err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
+	}
+	if s.blocks && len(dropped) != 0 {
+		slices.Sort(dropped)
+		retained := slices.DeleteFunc(s.sn.Files(), func(name string) bool {
+			_, found := slices.BinarySearch(dropped, name)
+			return !found
+		})
+		if len(retained) != 0 {
+			if err := s.downloader.Seed(s.ctx, retained); err != nil {
+				s.logger.Warn("[Antiquary] Failed to seed retained segments", "err", err)
+			}
+		}
 	}
 }
 

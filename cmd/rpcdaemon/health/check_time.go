@@ -31,6 +31,9 @@ func checkTime(
 	seconds int,
 	ethAPI EthAPI,
 ) error {
+	if ethAPI == nil {
+		return errNoEthAPI
+	}
 	i, err := ethAPI.GetBlockByNumber(r.Context(), rpc.LatestBlockNumber, false)
 	if err != nil {
 		return err

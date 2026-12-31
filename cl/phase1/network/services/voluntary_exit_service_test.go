@@ -70,7 +70,7 @@ func (t *voluntaryExitTestSuite) SetupTest() {
 	t.Require().NoError(t.syncedData.OnHeadState(st))
 	t.beaconCfg = &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	t.ethClock = eth_clock.NewEthereumClock(0, common.Hash{}, t.beaconCfg)
-	batchSignatureVerifier := NewBatchSignatureVerifier(context.TODO(), nil)
+	batchSignatureVerifier := NewBatchSignatureVerifier(t.T().Context(), nil)
 	batchSignatureVerifier.Start()
 	t.voluntaryExitService = NewVoluntaryExitService(*t.operationsPool, t.emitters, t.syncedData, t.beaconCfg, t.ethClock, batchSignatureVerifier)
 	t.voluntaryExitService.(*voluntaryExitService).now = func() time.Time { return t.ethClock.GetSlotTime(100 * t.beaconCfg.SlotsPerEpoch) }

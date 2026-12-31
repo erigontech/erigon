@@ -88,12 +88,8 @@ func replayTxnsParallel(ctx context.Context, db kv.TemporalRoDB, callerTx kv.Tem
 				return fmt.Errorf("%w: requested block %d, history is available from txNum %d", state.ErrPruned, blockNum, startTxNum)
 			}
 			// After a reorg the block's txNums belong to the new fork.
-			canonical, err := stillCanonical(tx, blockNum, blockHash)
-			if err != nil {
+			if err := stillCanonical(tx, blockNum, blockHash); err != nil {
 				return err
-			}
-			if !canonical {
-				return fmt.Errorf("%w: block %d", errBlockNotCanonical, blockNum)
 			}
 			job, err := newWorker(gctx, tx)
 			if err != nil {
@@ -120,23 +116,23 @@ func replayTxnsParallel(ctx context.Context, db kv.TemporalRoDB, callerTx kv.Tem
 	return &txnReplay{Group: g, ctx: gctx, writtenTxns: writtenTxns}, nil
 }
 
-// stillCanonical reports whether blockNum still has the canonical hash hash in tx. A reorg
+// stillCanonical fails when blockNum no longer has the canonical hash hash in tx. A reorg
 // rewrites the block's marker or deletes it with all the markers above it, while the prune of
 // frozen blocks deletes the lowest markers only, so a missing marker with one above it is pruned.
-func stillCanonical(tx kv.Tx, blockNum uint64, hash common.Hash) (bool, error) {
+func stillCanonical(tx kv.Tx, blockNum uint64, hash common.Hash) error {
 	c, err := tx.Cursor(kv.HeaderCanonical)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer c.Close()
 	k, v, err := c.Seek(hexutil.EncodeTs(blockNum))
-	if err != nil || k == nil {
-		return false, err
+	if err != nil {
+		return err
 	}
-	if binary.BigEndian.Uint64(k) > blockNum {
-		return true, nil
+	if k == nil || binary.BigEndian.Uint64(k) == blockNum && common.BytesToHash(v) != hash {
+		return fmt.Errorf("%w: block %d", errBlockNotCanonical, blockNum)
 	}
-	return common.BytesToHash(v) == hash, nil
+	return nil
 }
 
 type txnReplay struct {

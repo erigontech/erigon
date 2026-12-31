@@ -1122,10 +1122,8 @@ func TestCheckPrivateMarkerInterruptedFirstDump(t *testing.T) {
 	_, err := snaptype.PreparePrivateSegment(dirs.Snap, blocks.FileInfo(dirs.Snap, 30_000, 40_000))
 	require.NoError(t, err)
 	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
-	err = CheckPrivateMarker(dirs, archive)
-	require.ErrorContains(t, err, "no private segment")
-	require.NotContains(t, err.Error(), "resync")
-	require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+	require.NoError(t, CheckPrivateMarker(dirs, archive))
+	require.NoFileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 }
 
 func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
