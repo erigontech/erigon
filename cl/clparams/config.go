@@ -51,8 +51,8 @@ type CaplinConfig struct {
 	Retention                 CaplinRetention
 	PruneFlagsSet             bool            `json:"-" toml:"-" yaml:"-"`
 	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
-	RetentionPending          bool            `json:"-" toml:"-" yaml:"-"`
-	RetentionAdvice           string          `json:"-" toml:"-" yaml:"-"`
+	PreviousRetention         CaplinRetention `json:"-" toml:"-" yaml:"-"`
+	DeprecatedFlags           string          `json:"-" toml:"-" yaml:"-"`
 	AdvisedRetention          CaplinRetention `json:"-" toml:"-" yaml:"-"`
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool

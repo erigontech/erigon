@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,7 +29,6 @@ import (
 	"github.com/urfave/cli/v3"
 
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
 	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
@@ -37,60 +37,16 @@ import (
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/node/logging"
 )
 
 func TestRunCaplinRefusesStoredArchive(t *testing.T) {
 	dirs := datadir.Open(t.TempDir())
-	cfg := clparams.CaplinConfig{
-		Retention: clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}},
-	}
-	_, err := caplin1.ResolveCaplinRetention(t.Context(), dirs, "mainnet", &cfg, nil, false, log.New())
-	require.NoError(t, err)
-	require.True(t, cfg.RetentionStored)
-	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-	require.NoError(t, err)
-	err = db.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.WriteHighestFinalized(tx, 0)
-	})
-	db.Close()
-	require.NoError(t, err)
-
-	requireStandaloneArchiveRefusal(t, dirs)
-}
-
-func TestRunCaplinLeavesPendingArchiveOnRefusal(t *testing.T) {
-	dirs := datadir.Open(t.TempDir())
 	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
-	db, err := caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
+	record, err := json.Marshal(archive)
 	require.NoError(t, err)
-	err = db.Update(t.Context(), func(tx kv.RwTx) error {
-		if err := beacon_indicies.WriteHighestFinalized(tx, 0); err != nil {
-			return err
-		}
-		return beacon_indicies.WriteCaplinRetentionPending(tx, archive)
-	})
-	db.Close()
-	require.NoError(t, err)
-	requireStandaloneArchiveRefusal(t, dirs)
-
-	db, err = caplin1.OpenCaplinIndexDb(t.Context(), dirs.CaplinIndexing)
-	require.NoError(t, err)
-	defer db.Close()
-	tx, err := db.BeginRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
-	stored, err := beacon_indicies.ReadCaplinRetention(tx)
-	require.NoError(t, err)
-	require.Nil(t, stored)
-	pending, err := beacon_indicies.ReadCaplinRetentionPending(tx)
-	require.NoError(t, err)
-	require.Equal(t, &archive, pending)
-}
-
-func requireStandaloneArchiveRefusal(t *testing.T, dirs datadir.Dirs) {
-	t.Helper()
+	require.NoError(t, os.MkdirAll(filepath.Dir(dirs.CaplinRetentionPath()), 0o700))
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), record, 0o600))
 	t.Setenv("GOMEMLIMIT", "off")
 	defer log.Root().SetHandler(log.Root().GetHandler())
 	data, chain := utils.DataDirFlag, utils.ChainFlag
@@ -99,9 +55,12 @@ func requireStandaloneArchiveRefusal(t *testing.T, dirs datadir.Dirs) {
 		Flags:  []cli.Flag{&data, &chain, &verbosity, &disable},
 		Action: runCaplinNode,
 	}
-	err := cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
+	err = cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
 	require.ErrorContains(t, err, "standalone Caplin keeps only the minimal Caplin retention, but the datadir stores --caplin.prune.mode=archive")
 	require.ErrorContains(t, err, "--caplin-blobs")
+	stored, err := caplin1.ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &archive, stored)
 }
 
 func TestCaplinEngineStartup(t *testing.T) {

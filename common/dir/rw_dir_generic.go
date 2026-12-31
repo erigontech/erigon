@@ -18,14 +18,7 @@
 
 package dir
 
-import (
-	"os"
-	"syscall"
-)
-
-func HasMultipleLinks(_ string, info os.FileInfo) (bool, error) {
-	return info.Sys().(*syscall.Stat_t).Nlink > 1, nil
-}
+import "os"
 
 func ReadDir(name string) ([]os.DirEntry, error) {
 	return os.ReadDir(name)

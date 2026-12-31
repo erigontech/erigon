@@ -168,12 +168,15 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 		Dirs:                  &dirs,
 		RemoveUnknown:         !keepLocal,
 		AllowMixedStateBuilds: allowMixedState,
-		DryRun:                dryRun,
 		RemoveCaplin:          removeCaplin,
 		RemoveCaplinBlobs:     removeCaplinBlobs,
 		Logger:                logger,
 		PreverifiedSnapshots:  cfg.Preverified.Items,
 		RemoveFunc: func(osName reset.OsFilePath) error {
+			if dryRun {
+				println(osName)
+				return nil
+			}
 			logger.Debug("Removing datadir file", "name", osName)
 			//return datadirOsRoot.Remove(string(osName))
 			return dir.RemoveFile(string(osName))

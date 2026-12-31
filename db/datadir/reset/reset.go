@@ -2,7 +2,6 @@ package reset
 
 import (
 	"bufio"
-	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -14,13 +13,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/backup"
-	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/preverified"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
@@ -33,7 +26,6 @@ import (
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
-	mdbxgo "github.com/erigontech/mdbx-go/mdbx"
 )
 
 type Stats struct {
@@ -50,12 +42,9 @@ type Reset struct {
 	RemoveUnknown        bool
 	// AllowMixedStateBuilds skips the commitment/state build check.
 	AllowMixedStateBuilds bool
-	DryRun                bool
 	RemoveCaplin          bool
 	RemoveCaplinBlobs     bool
 	Dirs                  *datadir.Dirs
-
-	keptCaplinIndex os.FileInfo
 
 	stats struct {
 		removed  Stats
@@ -297,13 +286,7 @@ func openHashMap(path string) error {
 	return nil
 }
 
-func (reset Reset) Run() (err error) {
-	if reset.DryRun {
-		reset.RemoveFunc = func(name OsFilePath) error {
-			println(name)
-			return nil
-		}
-	}
+func (reset *Reset) Run() (err error) {
 	logger := reset.Logger
 	caplinStores, err := reset.caplinStoresWithData()
 	if err != nil {
@@ -425,7 +408,21 @@ func (reset *Reset) doCaplin(stores []string) error {
 		}
 		return nil
 	}
-	if len(stores) == 0 {
+	var retention string
+	if reset.RemoveCaplinBlobs {
+		path := reset.Dirs.CaplinRetentionPath()
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return err
+		case !info.Mode().IsRegular():
+			return fmt.Errorf("%s is not a regular file", path)
+		default:
+			retention = path
+		}
+	}
+	if len(stores) == 0 && retention == "" {
 		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
 		return nil
 	}
@@ -440,125 +437,14 @@ func (reset *Reset) doCaplin(stores []string) error {
 	for _, store := range stores {
 		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))
 		ra := reset.makeRemoveAll(OsFilePath(store))
-		if store == reset.Dirs.CaplinIndexing && !reset.RemoveCaplinBlobs && !reset.DryRun {
-			var err error
-			reset.keptCaplinIndex, err = reset.keepCaplinRetention()
-			if err != nil {
-				return fmt.Errorf("keeping Caplin retention: %w", err)
-			}
-		}
 		if err := ra.do(); err != nil {
 			return err
 		}
 	}
+	if retention != "" {
+		return reset.RemoveFunc(OsFilePath(retention))
+	}
 	return nil
-}
-
-func caplinIndexFile(path string) (os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	shared, err := dir.HasMultipleLinks(path, info)
-	if err != nil {
-		return nil, err
-	}
-	if shared {
-		return nil, fmt.Errorf("%s has multiple hard links", path)
-	}
-	return info, nil
-}
-
-func (reset *Reset) keepCaplinRetention() (_ os.FileInfo, err error) {
-	index := reset.Dirs.CaplinIndexing
-	data := filepath.Join(index, "mdbx.dat")
-	info, err := caplinIndexFile(data)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	if _, lockErr := caplinIndexFile(filepath.Join(index, "mdbx.lck")); lockErr != nil && !errors.Is(lockErr, fs.ErrNotExist) {
-		return nil, lockErr
-	}
-
-	readError := func(err error) error {
-		return fmt.Errorf("%w. Try opening a backup of the datadir with the version that wrote the index. Only --caplin-blobs can reset an unreadable index. It deletes chaindata, blob sidecars and data columns", err)
-	}
-	ctx := context.Background()
-	opts := mdbx.New(dbcfg.CaplinDB, reset.Logger).Path(index).Accede(true).Exclusive(true).
-		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.TableCfg{kv.DatabaseInfo: {}, kv.HighestFinalized: {}} })
-	const mdbxWannaRecovery = mdbxgo.Errno(-30419)
-	src, err := opts.Readonly(true).Open(ctx)
-	if errors.Is(err, mdbxWannaRecovery) {
-		src, err = opts.Open(ctx)
-	}
-	if err != nil {
-		return nil, readError(err)
-	}
-	defer src.Close()
-	var stored, pending *clparams.CaplinRetention
-	var ran bool
-	err = src.View(ctx, func(tx kv.Tx) error {
-		var readErr error
-		ran, readErr = beacon_indicies.CaplinHasRun(tx)
-		if readErr != nil {
-			return readErr
-		}
-		stored, readErr = beacon_indicies.ReadCaplinRetention(tx)
-		if readErr != nil {
-			return readErr
-		}
-		pending, readErr = beacon_indicies.ReadCaplinRetentionPending(tx)
-		return readErr
-	})
-	if err != nil {
-		return nil, readError(err)
-	}
-	if !ran && stored == nil && pending == nil {
-		return nil, nil
-	}
-
-	tmp, err := os.MkdirTemp(index, "reset-")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { err = errors.Join(err, dir.RemoveAll(tmp)) }()
-	dst, err := mdbx.New(dbcfg.CaplinDB, reset.Logger).Path(tmp).Durable().Open(ctx)
-	if err != nil {
-		return nil, err
-	}
-	err = dst.Update(ctx, func(tx kv.RwTx) error {
-		if ran {
-			if writeErr := beacon_indicies.WriteCaplinHasRun(tx); writeErr != nil {
-				return writeErr
-			}
-		}
-		if stored != nil {
-			if writeErr := beacon_indicies.WriteCaplinRetention(tx, *stored); writeErr != nil {
-				return writeErr
-			}
-		}
-		if pending != nil {
-			return beacon_indicies.WriteCaplinRetentionPending(tx, *pending)
-		}
-		return nil
-	})
-	dst.Close()
-	if err != nil {
-		return nil, err
-	}
-	if err := backup.ReplaceDataFile(src, filepath.Join(tmp, "mdbx.dat"), data, info); err != nil {
-		return nil, err
-	}
-	if err := dir.FsyncDir(index); err != nil {
-		return nil, err
-	}
-	return os.Stat(data)
 }
 
 func (reset *Reset) dataDirOsPath() OsFilePath {
@@ -573,9 +459,6 @@ func (reset *Reset) makeRemoveAll(root OsFilePath) removeAll {
 	return removeAll{
 		logger: reset.Logger,
 		removeFunc: func(name OsFilePath, info fs.FileInfo) error {
-			if reset.keptCaplinIndex != nil && info.Name() == "mdbx.dat" && os.SameFile(reset.keptCaplinIndex, info) {
-				return nil
-			}
 			return reset.RemoveFunc(name)
 		},
 		root:       reset.dataDirOsPath().JoinClobbering(root),

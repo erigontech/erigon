@@ -25,19 +25,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func HasMultipleLinks(name string, _ os.FileInfo) (bool, error) {
-	f, err := os.Open(name)
-	if err != nil {
-		return false, err
-	}
-	defer f.Close()
-	var info windows.ByHandleFileInformation
-	if err := windows.GetFileInformationByHandle(windows.Handle(f.Fd()), &info); err != nil {
-		return false, err
-	}
-	return info.NumberOfLinks > 1, nil
-}
-
 func ReadDir(name string) ([]os.DirEntry, error) {
 	files, err := os.ReadDir(name)
 	if err != nil {

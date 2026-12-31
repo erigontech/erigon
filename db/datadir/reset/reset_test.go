@@ -427,21 +427,6 @@ func makeEntries(t *testing.T, entries []fsEntry, root *os.Root) {
 	}
 }
 
-func TestResetDryRunKeepsCaplin(t *testing.T) {
-	withOsRoot(t, func(root *os.Root) {
-		files := []fsEntry{
-			{Name: "caplin/history/mdbx.dat"},
-			{Name: "chaindata/mdbx.dat"},
-		}
-		makeEntries(t, files, root)
-		r := makeTestingReset(t, files, root, "", ".")
-		r.RemoveCaplin = true
-		r.DryRun = true
-		qt.Assert(t, qt.IsNil(r.Run()))
-		checkFs(t, root.FS(), haveEntries(files...)...)
-	})
-}
-
 func TestResetKeepsSnapshotsAndChaindataWhenCaplinRemovalFails(t *testing.T) {
 	withOsRoot(t, func(root *os.Root) {
 		startEntries := []fsEntry{
