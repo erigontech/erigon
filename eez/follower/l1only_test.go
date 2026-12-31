@@ -182,6 +182,43 @@ func TestL1OnlyRootCheck(t *testing.T) {
 	require.NoError(t, newNode(t, struct{ l1.ChainReader }{c.L1}).follower.Boot(t.Context()))
 }
 
+// logsUpTo is an L1 that serves no logs above block last.
+type logsUpTo struct {
+	*recording.MemoryChain
+	last uint64
+}
+
+func (r logsUpTo) Logs(ctx context.Context, from, to uint64, address common.Address, topics [][]common.Hash) ([]*types.Log, error) {
+	if from > r.last {
+		return nil, nil
+	}
+	return r.MemoryChain.Logs(ctx, from, min(to, r.last), address, topics)
+}
+
+// TestL1OnlyRootNotDerived: an L1-only boot whose L1 leaves out the logs of
+// the finalized settlement stops, though the overlay stored the root or made
+// it canonical.
+func TestL1OnlyRootNotDerived(t *testing.T) {
+	for _, canonical := range []bool{false, true} {
+		t.Run(fmt.Sprint("canonical=", canonical), func(t *testing.T) {
+			c := derivertest.NewComposer(t)
+			first := composeBatches(t, c, 1, 1)[0]
+			last, err := c.L1.Head(t.Context())
+			require.NoError(t, err)
+			second := composeBatches(t, c, 1, 1)[0]
+			finalizeHead(t, c)
+			n := newNode(t, logsUpTo{c.L1, last.Number})
+			blocks := blocksOf(first, second)
+			require.NoError(t, n.chain.Insert(t.Context(), blocks))
+			if canonical {
+				head := blocks[len(blocks)-1].Hash()
+				require.NoError(t, n.chain.ForkChoice(t.Context(), head, common.Hash{}, common.Hash{}))
+			}
+			require.ErrorIs(t, n.follower.Boot(t.Context()), follower.ErrL1HistoryIncomplete)
+		})
+	}
+}
+
 // TestL1OnlyBootRaisesFinalized: an L1-only restart from a checkpoint above
 // L1's finalized block finalizes the parent of the root that block holds,
 // which L1 finalized while the node was down.

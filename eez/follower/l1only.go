@@ -116,9 +116,9 @@ func (f *Follower) historyIncomplete(ctx context.Context, err error) error {
 	return fmt.Errorf("%w: L1 no longer serves block %d, %d blocks below its head: %w", ErrL1HistoryIncomplete, u.Block, head.Number-u.Block, err)
 }
 
-// checkRoot checks that the local chain holds the root before names, or a
-// block a later batch resuming the root's settlement rebuilt in its place,
-// and finalizes the root's parent.
+// checkRoot checks that derivation reached the root before names, which the
+// local chain holds or a later batch resuming the root's settlement rebuilt
+// in its place, and finalizes the root's parent.
 func (f *Follower) checkRoot(ctx context.Context, before *l1.Commitment) error {
 	if before == nil || before.Outcome != l1.CommitmentAnchor {
 		return nil
@@ -130,7 +130,8 @@ func (f *Follower) checkRoot(ctx context.Context, before *l1.Commitment) error {
 	if err != nil {
 		return err
 	}
-	if ok {
+	// The overlay stores blocks L1 never settled.
+	if ok && number <= f.deriver.Safe() {
 		f.anchorReached(number)
 		if err := f.deriver.RaiseFinalized(ctx, number); err != nil {
 			return err
@@ -142,8 +143,7 @@ func (f *Follower) checkRoot(ctx context.Context, before *l1.Commitment) error {
 }
 
 // rebuilt returns the number of the stored block hash when its parent is
-// canonical: derivation, the only builder in L1-only mode, replaces a block
-// it built only to rebuild it for a batch resuming its settlement.
+// canonical, as when a later batch resuming its settlement rebuilt it.
 func (f *Follower) rebuilt(ctx context.Context, hash common.Hash) (uint64, bool, error) {
 	h, err := f.chain.HeaderByHash(ctx, hash)
 	if err != nil || h == nil {

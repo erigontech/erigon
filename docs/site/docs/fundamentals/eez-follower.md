@@ -105,7 +105,7 @@ In peers mode the follower takes the history below the root that L1's finalized 
   --nodiscover --trustedpeers=enode://<node-a>@<host>:30303
 ```
 
-An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without the root L1 had finalized before it or a block a later batch resuming its settlement rebuilt in its place, and otherwise finalizes the root's parent. A boot over local history stops with "L1 does not know the rollup of the local chain" when L1 knows the rollup neither at its finalized block nor at its head; while L1's head is below the L1 block of the reconcile checkpoint it waits instead, as an L1 restarting with the node would be.
+An L1-only boot on a rollup0 network checks the same root: it stops with "L1 history incomplete" when L1 no longer serves a block more than 64 below its head that the scan needs, or when the scan ends without deriving the root L1 had finalized before it or a block a later batch resuming its settlement rebuilt in its place, and otherwise finalizes the root's parent. A boot over local history stops with "L1 does not know the rollup of the local chain" when L1 knows the rollup neither at its finalized block nor at its head; while L1's head is below the L1 block of the reconcile checkpoint it waits instead, as an L1 restarting with the node would be.
 
 ### Signed heads
 
