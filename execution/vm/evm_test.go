@@ -1104,3 +1104,19 @@ func TestStaticCallTouch(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+func TestObserveSloadsLeavesOtherEVMsAlone(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	contract := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ts.SetCode(contract, []byte{byte(PUSH0), byte(SLOAD), byte(PUSH1), 7, byte(SLOAD)}, tracing.CodeChangeUnspecified))
+	observed := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	other := NewEVM(gasTraceBlockContext(), evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+	var pcs []uint64
+	observed.ObserveSloads(func(pc uint64) { pcs = append(pcs, pc) })
+	for _, evm := range []*EVM{observed, other} {
+		_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+		require.NoError(t, err)
+	}
+	require.Equal(t, []uint64{1, 4}, pcs)
+}

@@ -388,6 +388,16 @@ func (evm *EVM) SetPrecompileGasCap(gas uint32) {
 	evm.precompileGasCap = gas
 }
 
+func (evm *EVM) ObserveSloads(observe func(pc uint64)) {
+	table := copyJumpTable(evm.jt)
+	execute := table[SLOAD].execute
+	table[SLOAD].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
+		observe(pc)
+		return execute(pc, evm, scope)
+	}
+	evm.jt = table
+}
+
 // SetPrecompiles replaces the active set for state-override RPC calls. The
 // next ResetBetweenBlocks restores the chain's own set. A nil map means the
 // chain's own set; pass an empty non-nil map to disable every precompile.

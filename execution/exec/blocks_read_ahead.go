@@ -55,6 +55,8 @@ type BlockReadAheader struct {
 	// cursors — disconnected from the cache layer the EVM actually reads.
 	// Mirrors reth's CachedReads / ExecutionCache "same hashmap" property.
 	stateCache *cache.StateCache
+
+	runAhead *runAheadConfig
 }
 
 func NewBlockReadAheader() *BlockReadAheader {
@@ -500,11 +502,21 @@ func (bra *BlockReadAheader) warmBody(ctx context.Context, db kv.RoDB, header *t
 			return bra.warmBAL(kv.WithNonBlockingAcquire(ctx), db, accounts, nil, balCodeWarmupNone, workers)
 		})
 	}
+	var heavy errgroup.Group
+	if temporal, ok := db.(kv.TemporalRoDB); ok {
+		heavy.Go(func() error {
+			txnBegins.Wait()
+			return bra.runHeavyTxns(ctx, temporal, header, body.Transactions, workers)
+		})
+	}
 	if err := bra.warmTxns(ctx, db, body.Transactions, txnWorkers, &txnBegins); err != nil && !errors.Is(err, context.Canceled) {
 		log.Warn("[warmTxns] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 	if err := credits.Wait(); err != nil && !warmupSkipped(err) {
 		log.Warn("[warmBody] block credits failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
+	}
+	if err := heavy.Wait(); err != nil && !warmupSkipped(err) {
+		log.Warn("[run ahead] failed", "blockNum", header.Number.Uint64(), "blockHash", header.Hash(), "err", err)
 	}
 }
 
