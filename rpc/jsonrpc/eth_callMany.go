@@ -269,6 +269,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 		txIndex++
 	}
 	gasBudget := requestGasBudget(api.GasCap)
+	const budgetUsedUp = "the transactions of the request used all of --rpc.gascap"
 	for bundleIdx, bundle := range bundles {
 		// first change blockContext
 		if err := bundle.BlockOverride.OverrideBlockContext(&blockCtx, ethapi.BlockHashOverrides(overrideBlockHash)); err != nil {
@@ -286,7 +287,7 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 			jsonResult, rerr := func() (map[string]any, error) {
 				defer state.ReleasePooled(cur)
 				if gasBudget == 0 {
-					return nil, clientLimitExceededError("the transactions of the request used all of --rpc.gascap")
+					return nil, clientLimitExceededError(budgetUsedUp)
 				}
 				msg, err := txn.ToMessage(gasBudget, &blockCtx.BaseFee)
 				if err != nil {
@@ -302,6 +303,9 @@ func (api *APIImpl) CallMany(ctx context.Context, bundles []Bundle, simulateCont
 				storeEVM(evm)
 				result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, api.engine())
 				if err != nil {
+					if errors.Is(err, protocol.ErrIntrinsicGas) && msg.Gas() == gasBudget {
+						return nil, clientLimitExceededError(budgetUsedUp)
+					}
 					return nil, err
 				}
 

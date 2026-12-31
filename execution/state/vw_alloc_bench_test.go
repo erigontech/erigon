@@ -166,30 +166,6 @@ func BenchmarkPoolCycle_TxBatch(b *testing.B) {
 	}
 }
 
-// BenchmarkPoolCycle_Reuse exercises the "second write to same addr" path:
-// recordWrite* should reuse the existing entry in place (no alloc, no pool
-// op).
-func BenchmarkPoolCycle_Reuse(b *testing.B) {
-	addr := accounts.InternAddress([20]byte{0x03})
-	v1 := *uint256.NewInt(1)
-	v2 := *uint256.NewInt(2)
-	var s WriteSet
-	vw := getVWBalance()
-	vw.WriteHeader = WriteHeader{Address: addr, Path: BalancePath}
-	vw.Val = v1
-	s.SetBalance(addr, vw)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		if existing, ok := s.GetBalance(addr); ok {
-			existing.Val = v2
-			continue
-		}
-		b.Fatal("expected GetBalance hit")
-	}
-}
-
 // BenchmarkArenaOverflowCycle records more storage writes than the slabs can
 // hold and resets, so every cycle pays for the cells past vwMaxCells.
 func BenchmarkArenaOverflowCycle(b *testing.B) {

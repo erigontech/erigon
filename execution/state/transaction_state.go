@@ -2404,12 +2404,6 @@ func (ts *TransactionState) WriteFlushedTo(writes *WriteSet, stateWriter StateWr
 		if err := after.Err(); err != nil {
 			return err
 		}
-		// A ValueDeleted balance write is the removal verdict (an EIP-161 touched-empty or a
-		// burning self-destruct) encoded as data at finalization; compose() does not gate on
-		// it, so force the account absent to take the delete / EIP-8246-preserve path below.
-		if bal, ok := writes.GetBalance(addr); ok && bal.Deletes() {
-			account = nil
-		}
 		if account == nil {
 			if bal, ok := writes.GetBalance(addr); ok && !bal.Deletes() && !bal.Val.IsZero() {
 				// An EIP-8246 SELFDESTRUCT leaves a balance-only account, as updateAccount does.

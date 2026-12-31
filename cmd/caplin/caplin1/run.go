@@ -720,7 +720,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				log.Warn("[Beacon API] error serving", "err", err)
 			}
 		}()
-		log.Info("Beacon API started", "addr", config.BeaconAPIRouter.Address)
 		apiHandler.LogGraffitiIdentification()
 	}
 

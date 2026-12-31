@@ -105,24 +105,6 @@ func BenchmarkWriteTimeSameLocationDifferentTxIdx(b *testing.B) {
 	}
 }
 
-func BenchmarkReadTimeSameLocationDifferentTxIdx(b *testing.B) {
-	mvh2 := NewVersionMap(nil)
-	ap2 := getAddress(2)
-	txIdxSlice := []int{}
-
-	for b.Loop() {
-		txIdx := rand.Intn(1000000000000000)
-		txIdxSlice = append(txIdxSlice, txIdx)
-		writeFor(mvh2, ap2, ValuesPath, accounts.NilKey, Version{0, 0, txIdx, 1}, valueFor(ValuesPath, txIdx, 1), true)
-	}
-
-	b.ResetTimer()
-
-	for _, value := range txIdxSlice {
-		readFor(mvh2, ap2, ValuesPath, accounts.NilKey, value)
-	}
-}
-
 func BenchmarkMarkWritesValidated(b *testing.B) {
 	const n = 4096
 	vm := NewVersionMap(nil)

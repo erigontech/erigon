@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
@@ -246,32 +247,50 @@ func TestAggregateAndProofRejectsCommitteeRangeBeforeFinalizedAncestor(t *testin
 	require.NotErrorIs(t, err, ErrIgnore)
 }
 
-func TestAggregateAndProofAllowsNextEpochWhenForkchoiceHasSeenIt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
+func TestAggregateAndProofChecksTargetEpochBeforeImpossibleCommitteeIndex(t *testing.T) {
 	agg, s := getAggregateAndProofAndState()
-	nextEpochSlot := s.Slot() + clparams.MainnetBeaconConfig.SlotsPerEpoch
-	nextEpoch := nextEpochSlot / clparams.MainnetBeaconConfig.SlotsPerEpoch
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot = nextEpochSlot
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Source.Epoch = nextEpoch - 1
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = nextEpoch
-
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
-	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.HighestSeenVal = nextEpochSlot
-	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
-	fcu.Headers[agg.SignedAggregateAndProof.Message.Aggregate.Data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
-	committee, err := s.GetBeaconCommitee(nextEpochSlot, agg.SignedAggregateAndProof.Message.Aggregate.Data.CommitteeIndex)
-	require.NoError(t, err)
-	require.NotEmpty(t, committee)
-	agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
+	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
+	data.Target.Epoch++
+	data.CommitteeIndex = clparams.MainnetBeaconConfig.MaxCommitteesPerSlot
+	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
 
-	err = aggService.ProcessMessage(context.Background(), nil, agg)
-	require.NoError(t, err)
+	err := aggService.ProcessMessage(t.Context(), nil, agg)
+	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
+}
+
+func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) {
+	for _, missingAggregator := range []bool{true, false} {
+		for _, headOnFinalized := range []bool{true, false} {
+			t.Run(fmt.Sprintf("missingAggregator=%v headOnFinalized=%v", missingAggregator, headOnFinalized), func(t *testing.T) {
+				agg, s := getAggregateAndProofAndState()
+				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+				message := agg.SignedAggregateAndProof.Message
+				message.Aggregate.Data.BeaconBlockRoot = common.Hash{0x81}
+				require.NoError(t, sd.OnHeadState(s))
+				missing := uint32(s.ValidatorLength())
+				message.AggregatorIndex = 0
+				message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+				prepareTargetShufflingAggregate(t, s, fcu, agg, []uint32{0, missing}, true)
+				if missingAggregator {
+					message.AggregatorIndex = uint64(missing)
+					fcu.TargetBeaconCommitteeFn = nil // the aggregator is checked before the committee is built
+				}
+				headRoot := sd.HeadRoot()
+				fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+					if root == headRoot && !headOnFinalized {
+						return forkchoice.ForkChoiceNode{Root: common.Hash{0xff}}
+					}
+					return fcu.Ancestors[slot]
+				}
+
+				err := service.ProcessMessage(t.Context(), nil, agg)
+				require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
+				require.Equal(t, !headOnFinalized, errors.Is(err, ErrIgnore), "%v", err)
+			})
+		}
+	}
 }
 
 func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testing.T) {
@@ -294,7 +313,6 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 
 			aggService, sd, fcu := setupAggregateAndProofTest(t)
 			require.NoError(t, sd.OnHeadState(s))
-			fcu.HighestSeenVal = s.Slot()
 			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 			fcu.Ancestors[slot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
@@ -303,6 +321,9 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 			require.NoError(t, err)
 			require.NotEmpty(t, committee)
 			agg.SignedAggregateAndProof.Message.AggregatorIndex = uint64(committee[0])
+			if test.epochDelta > 1 {
+				prepareTargetShufflingAggregate(t, s, fcu, agg, committee, true)
+			}
 
 			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, slot, 0)
 
@@ -311,9 +332,7 @@ func TestAggregateAndProofAllowsEpochReachedByClockBeforeItsFirstBlock(t *testin
 	}
 }
 
-// The shared gossip window admits an aggregate for the first slot of the next epoch within the clock disparity,
-// so the epoch range counts the admitted slot even before fork choice has seen the next-epoch block.
-func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T) {
+func TestAggregateAndProofAcceptsNextEpochWithinClockDisparity(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
 
@@ -327,7 +346,6 @@ func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T
 	aggService, sd, fcu := setupAggregateAndProofTest(t)
 	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, nextEpochSlot, -400*time.Millisecond)
 	require.NoError(t, sd.OnHeadState(s))
-	fcu.HighestSeenVal = s.Slot()
 	fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 	fcu.Ancestors[s.FinalizedCheckpoint().Epoch*clparams.MainnetBeaconConfig.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 	fcu.Ancestors[nextEpochSlot] = forkchoice.ForkChoiceNode{Root: agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Root}
@@ -339,27 +357,6 @@ func TestAggregateAndProofAcceptsNextEpochBeforeForkchoiceHasSeenIt(t *testing.T
 
 	err = aggService.ProcessMessage(context.Background(), nil, agg)
 	require.NoError(t, err)
-}
-
-func TestAggregateAndProofRejectsBeyondNextEpochDespiteForkchoiceHavingSeenIt(t *testing.T) {
-	ctrl := gomock.NewController(t)
-	defer ctrl.Finish()
-
-	agg, s := getAggregateAndProofAndState()
-	beyondNextEpochSlot := s.Slot() + 2*clparams.MainnetBeaconConfig.SlotsPerEpoch
-	beyondNextEpoch := beyondNextEpochSlot / clparams.MainnetBeaconConfig.SlotsPerEpoch
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Slot = beyondNextEpochSlot
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Source.Epoch = beyondNextEpoch - 1
-	agg.SignedAggregateAndProof.Message.Aggregate.Data.Target.Epoch = beyondNextEpoch
-
-	aggService, sd, fcu := setupAggregateAndProofTest(t)
-	aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(&clparams.MainnetBeaconConfig, beyondNextEpochSlot, -400*time.Millisecond)
-	require.NoError(t, sd.OnHeadState(s))
-	fcu.HighestSeenVal = beyondNextEpochSlot
-
-	err := aggService.ProcessMessage(context.Background(), nil, agg)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "epoch outside validation range")
 }
 
 func TestAggregateAndProofAncestorMissing(t *testing.T) {
@@ -1009,6 +1006,7 @@ func TestAggregateAndProofBuildsUncachedTargetOncePerAggregatorAndEpoch(t *testi
 	data.BeaconBlockRoot, data.Target.Root = secondBlockRoot, secondTargetRoot
 	err = service.ProcessMessage(context.Background(), nil, aggregate)
 	require.ErrorIs(t, err, ErrIgnore)
+	require.ErrorContains(t, err, "already claimed")
 	require.Equal(t, 1, builds)
 }
 
@@ -1156,22 +1154,11 @@ func TestAggregateAndProofForImportedBlockWithAnOldFailedMarkIsNotRejected(t *te
 	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
 	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
 	fcu.HeadLacksTargetShuffling = true
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, true}
+	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu}
 
 	err := service.ProcessMessage(t.Context(), nil, agg)
 	require.ErrorIs(t, err, ErrIgnore)
 	require.ErrorContains(t, err, "target block ancestor is unknown")
-}
-
-func TestAggregateAndProofForBlockThatFailsDuringTheHeadReadIsRejected(t *testing.T) {
-	agg, s := getAggregateAndProofAndState()
-	service, sd, fcu := setupAggregateAndProofTest(t)
-	require.NoError(t, sd.OnHeadState(s))
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &forkChoiceWithFailedMark{fcu, false}
-
-	err := service.ProcessMessage(t.Context(), nil, agg)
-	require.ErrorContains(t, err, "failed validation")
-	require.NotErrorIs(t, err, ErrIgnore)
 }
 
 func TestAggregateAndProofForBlockWithInvalidPayloadIsIgnored(t *testing.T) {
@@ -2306,7 +2293,6 @@ func TestAggregateAndProofIgnoresAggregateOutsideGossipSlotWindow(t *testing.T) 
 			aggService, sd, fcu := setupAggregateAndProofTestWithConfig(t, tc.cfg)
 			aggService.(*aggregateAndProofServiceImpl).ethClock = clockAtSlot(tc.cfg, tc.nowSlot, 0)
 			require.NoError(t, sd.OnHeadState(s))
-			fcu.HighestSeenVal = s.Slot()
 			fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
 			fcu.Ancestors[s.FinalizedCheckpoint().Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 			fcu.Ancestors[data.Target.Epoch*tc.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
@@ -2334,8 +2320,6 @@ func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
 	denebCfg.DenebForkEpoch = 0
 	electraCfg := denebCfg
 	electraCfg.ElectraForkEpoch = 0
-	smallLimitCfg := denebCfg
-	smallLimitCfg.MaxCommitteesPerSlot = 4
 	const (
 		firstInvalidIndex = 1 // the state has one committee per slot
 		impossible        = 64
@@ -2350,21 +2334,18 @@ func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
 		noBlock    bool
 		ignored    bool
 		wantErr    error
-		wantText   string // for the only error without a sentinel
 	}{
 		{name: "impossible index", cfg: &denebCfg, index: impossible, wantErr: errCommitteeIndexOutOfRange},
 		{name: "first invalid index", cfg: &denebCfg, index: firstInvalidIndex, wantErr: errCommitteeIndexOutOfRange},
 		{name: "first invalid index in electra", cfg: &electraCfg, index: firstInvalidIndex, wantErr: errCommitteeIndexOutOfRange},
-		{name: "future slot and impossible index", cfg: &denebCfg, nowSlot: 150, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "future slot and impossible index", cfg: &denebCfg, nowSlot: 150, index: impossible, ignored: true, wantErr: errAggregateNotInPropagationRange},
 		{name: "future slot and valid index", cfg: &denebCfg, nowSlot: 150, ignored: true, wantErr: errAggregateNotInPropagationRange},
-		{name: "two epochs old and impossible index", cfg: &denebCfg, nowSlot: 225, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "two epochs old and impossible index", cfg: &denebCfg, nowSlot: 225, index: impossible, ignored: true, wantErr: errAggregateNotInPropagationRange},
 		{name: "two epochs old and first invalid index", cfg: &denebCfg, nowSlot: 225, index: firstInvalidIndex, ignored: true, wantErr: errAggregateNotInPropagationRange},
 		{name: "two epochs old and first invalid index in electra", cfg: &electraCfg, nowSlot: 225, index: firstInvalidIndex, ignored: true, wantErr: errAggregateNotInPropagationRange},
-		{name: "two epochs old and highest protocol index", cfg: &denebCfg, nowSlot: 225, index: impossible - 1, ignored: true, wantErr: errAggregateNotInPropagationRange},
-		{name: "two epochs old and impossible index with a smaller limit", cfg: &smallLimitCfg, nowSlot: 225, index: smallLimitCfg.MaxCommitteesPerSlot, wantErr: errCommitteeIndexOutOfRange},
 		{name: "two epochs old and valid index", cfg: &denebCfg, nowSlot: 225, ignored: true, wantErr: errAggregateNotInPropagationRange},
-		{name: "past the head state horizon and impossible index", cfg: &denebCfg, epochDelta: 2, index: impossible, wantErr: errCommitteeIndexOutOfRange},
-		{name: "past the head state horizon and first invalid index", cfg: &denebCfg, epochDelta: 2, index: firstInvalidIndex, ignored: true, wantText: "epoch outside validation range"},
+		{name: "past the head state and impossible index", cfg: &denebCfg, epochDelta: 2, index: impossible, wantErr: errCommitteeIndexOutOfRange},
+		{name: "past the head state and first invalid index", cfg: &denebCfg, epochDelta: 2, index: firstInvalidIndex, wantErr: errCommitteeIndexOutOfRange},
 		{name: "two epochs old, impossible index and seen aggregator", cfg: &denebCfg, nowSlot: 225, index: impossible, seen: true, ignored: true, wantErr: ErrAggregatorAlreadyKnown},
 		{name: "two epochs old, impossible index and unseen block", cfg: &denebCfg, nowSlot: 225, index: impossible, noBlock: true, ignored: true, wantErr: errAggregateNotInPropagationRange},
 	} {
@@ -2390,9 +2371,14 @@ func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
 			impl := aggService.(*aggregateAndProofServiceImpl)
 			impl.ethClock = clockAtSlot(tc.cfg, nowSlot, 0)
 			require.NoError(t, sd.OnHeadState(s))
-			fcu.HighestSeenVal = s.Slot() + 1 // a later block was selected, so the horizon is the next epoch
 			if !tc.noBlock {
 				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{}
+			}
+			if tc.epochDelta != 0 {
+				prepareTargetShufflingAggregate(t, s, fcu, agg, nil, true)
+			}
+			if tc.index == impossible {
+				fcu.TargetBeaconCommitteeFn = nil // no state has this index, so no committee is built
 			}
 			if tc.seen {
 				seenData, bits := distinctAggregateBits()
@@ -2401,11 +2387,7 @@ func TestAggregateAndProofCommitteeIndexOutOfRangeOrder(t *testing.T) {
 			}
 
 			err := aggService.ProcessMessage(t.Context(), nil, agg)
-			if tc.wantText != "" {
-				require.ErrorContains(t, err, tc.wantText)
-			} else {
-				require.ErrorIs(t, err, tc.wantErr)
-			}
+			require.ErrorIs(t, err, tc.wantErr)
 			require.Equal(t, tc.ignored, errors.Is(err, ErrIgnore), "IGNORE result: %v", err)
 			require.Empty(t, impl.awaitingBlock.byRoot)
 		})
@@ -2443,82 +2425,6 @@ func TestAggregateAndProofFromAPIOutsideGossipSlotWindow(t *testing.T) {
 			require.NotErrorIs(t, err, tc.known)
 		})
 	}
-}
-
-// headViewArrivalForkChoice imports the late block while the service reads the head state.
-type headViewArrivalForkChoice struct {
-	*lateBlockForkChoice
-	committeeComputed bool
-}
-
-func (f *headViewArrivalForkChoice) HighestSeen() uint64 {
-	f.arrived.Store(true)
-	return f.lateBlockForkChoice.HighestSeen()
-}
-
-func (f *headViewArrivalForkChoice) HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool {
-	f.committeeComputed = true
-	return f.lateBlockForkChoice.HeadStateHasTargetShuffling(headState, headRoot, target)
-}
-
-func TestAggregateAndProofBlockArrivesDuringHeadStateView(t *testing.T) {
-	for _, tc := range []struct {
-		name           string
-		fork           clparams.StateVersion
-		committeeIndex int
-		wantErr        error
-	}{
-		{name: "valid index", fork: clparams.GloasVersion},
-		{name: "first invalid index", fork: clparams.GloasVersion, committeeIndex: 1, wantErr: errCommitteeIndexOutOfRange},
-		{name: "index above protocol limit", fork: clparams.DenebVersion, committeeIndex: 64, wantErr: errCommitteeIndexOutOfRange},
-	} {
-		for _, immediate := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/immediate=%t", tc.name, immediate), func(t *testing.T) {
-				cfg := forkBoundaryConfig(tc.fork)
-				agg, s := getAggregateAndProofAndState()
-				agg.ImmediateProcess = immediate
-				aggregate := agg.SignedAggregateAndProof.Message.Aggregate
-				data := aggregate.Data
-				if tc.fork >= clparams.ElectraVersion {
-					aggregate.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
-					require.NoError(t, aggregate.CommitteeBits.SetBitAt(tc.committeeIndex, true))
-				} else {
-					data.CommitteeIndex = uint64(tc.committeeIndex)
-				}
-
-				service, sd, fcu := setupAggregateAndProofTestWithConfig(t, &cfg)
-				impl := service.(*aggregateAndProofServiceImpl)
-				require.NoError(t, sd.OnHeadState(s))
-				fcu.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-				fcu.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
-				fcu.Ancestors[data.Target.Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
-				fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
-				fc := &headViewArrivalForkChoice{lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot}}
-				impl.forkchoiceStore = fc
-
-				err := service.ProcessMessage(t.Context(), nil, agg)
-				require.ErrorIs(t, err, tc.wantErr)
-				require.NotErrorIs(t, err, ErrIgnore)
-				require.Empty(t, impl.awaitingBlock.byRoot)
-				require.Equal(t, uint64(tc.committeeIndex) < cfg.MaxCommitteesPerSlot, fc.committeeComputed)
-			})
-		}
-	}
-}
-
-func TestAggregateAndProofWrongTargetEpochIsRejectedWhenBlockArrivesDuringHeadStateView(t *testing.T) {
-	agg, s := getAggregateAndProofAndState()
-	service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
-	require.NoError(t, sd.OnHeadState(s))
-	data := agg.SignedAggregateAndProof.Message.Aggregate.Data
-	data.Target.Epoch++
-	fcu.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: data.Slot}
-	service.(*aggregateAndProofServiceImpl).forkchoiceStore = &headViewArrivalForkChoice{
-		lateBlockForkChoice: &lateBlockForkChoice{ForkChoiceStorageMock: fcu, root: data.BeaconBlockRoot},
-	}
-
-	err := service.ProcessMessage(t.Context(), nil, agg)
-	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
 func TestAggregateAndProofSecondAggregateOfAnAggregatorInOneBatchIsIgnored(t *testing.T) {
@@ -2652,4 +2558,6 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 
 	_, err = GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
 	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
+	otherBranch := &mock_services.ForkChoiceStorageMock{FinalizedCheckpointVal: solid.Checkpoint{Root: common.Hash{1}}}
+	require.NotErrorIs(t, ignoreIfHeadCanLackSigner(otherBranch, s, common.Hash{2}, err), ErrIgnore)
 }

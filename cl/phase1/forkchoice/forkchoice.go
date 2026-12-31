@@ -174,12 +174,9 @@ type ForkChoiceStore struct {
 	envelopeAppliesMu        sync.Mutex
 	envelopeApplies          map[common.Hash]int // envelope applies past the signature check, by block root
 	// [New in Gloas:EIP7732] Track execution payload gas_limit by execution block hash.
-	// Used by block production to request builder bids.
+	// Used by block production and bid gossip.
 	executionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	// Gas limits of payloads that bid gossip accepts as a parent, by execution block hash: pre-Gloas payloads
-	// from their block, Gloas payloads whose envelope passed gossip validation.
-	gossipExecutionPayloadGasLimit *lru.Cache[common.Hash, uint64]
-	gossipEnvelopes                *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
+	gossipEnvelopes          *lru.Cache[common.Hash, *cltypes.SignedExecutionPayloadEnvelope]
 	// childrens
 	childrens sync.Map
 
@@ -484,10 +481,6 @@ func NewForkChoiceStore(
 	if err != nil {
 		return nil, err
 	}
-	gossipExecutionPayloadGasLimit, err := lru.New[common.Hash, uint64](checkpointsPerCache)
-	if err != nil {
-		return nil, err
-	}
 	gossipEnvelopes, err := lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](queueCacheSize)
 	if err != nil {
 		return nil, err
@@ -568,7 +561,6 @@ func NewForkChoiceStore(
 		executionPayloadStatus:         executionPayloadStatus,
 		payloadStatusByRoot:            payloadStatusByRoot,
 		executionPayloadGasLimit:       executionPayloadGasLimit,
-		gossipExecutionPayloadGasLimit: gossipExecutionPayloadGasLimit,
 		gossipEnvelopes:                gossipEnvelopes,
 		payloadAttestationContexts:     payloadAttestationContexts,
 		db:                             db,
@@ -673,13 +665,11 @@ func (f *ForkChoiceStore) initParentBuilderExitRequests() {
 	})
 }
 
-// GetExecutionPayloadGasLimit looks up the cached gas limit, including for optimistic payloads.
 func (f *ForkChoiceStore) GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
+	if f.executionHashMarkedInvalid(executionBlockHash) {
+		return 0, false
+	}
 	return f.executionPayloadGasLimit.Get(executionBlockHash)
-}
-
-func (f *ForkChoiceStore) RecordGossipExecutionPayload(executionBlockHash common.Hash, gasLimit uint64) {
-	f.gossipExecutionPayloadGasLimit.Add(executionBlockHash, gasLimit)
 }
 
 func (f *ForkChoiceStore) RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope) {
@@ -698,15 +688,12 @@ func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.Sig
 	if !ok {
 		return nil, false
 	}
+	// The payload keeps the parent hash after the block is pruned.
 	payload := signedEnvelope.Message.Payload
-	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) {
+	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.cutOffByInvalidation(blockRoot) {
 		return nil, false
 	}
 	return signedEnvelope, true
-}
-
-func (f *ForkChoiceStore) GetGossipExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool) {
-	return f.gossipExecutionPayloadGasLimit.Get(executionBlockHash)
 }
 
 // IsBlobDataAvailable returns the local node's assessment of blob data availability
@@ -1451,7 +1438,6 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	blockRoot common.Hash,
 	executionBlockHash common.Hash,
 	status execution_client.PayloadStatus,
-	gasLimit *uint64,
 	location payloadSource,
 ) (execution_client.PayloadStatus, bool) {
 	if f.IsEnvelopeRejected(blockRoot) {
@@ -1459,25 +1445,19 @@ func (f *ForkChoiceStore) markPayloadStatusIfRetainedLocked(
 	}
 	guard, ok := f.forkGraph.(retainedBlockGuard)
 	if !ok {
-		effective := f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
-		return effective, true
+		return f.markPayloadStatus(blockRoot, executionBlockHash, status, nil, location), true
 	}
 	effective := status
 	retained := guard.WithRetainedBlock(blockRoot, func(isRetained func(common.Hash) bool) {
 		effective = f.markPayloadStatus(blockRoot, executionBlockHash, status, isRetained, location)
-		if gasLimit != nil {
-			f.cacheExecutionPayloadGasLimit(executionBlockHash, *gasLimit)
-		}
 	})
 	return effective, retained
 }
 
-func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(executionBlockHash common.Hash, gasLimit uint64) {
-	if f.executionPayloadGasLimit != nil {
-		f.executionPayloadGasLimit.Add(executionBlockHash, gasLimit)
+// cacheExecutionPayloadGasLimit skips a payload whose envelope is not stored yet: a bid can only build on a stored payload.
+func (f *ForkChoiceStore) cacheExecutionPayloadGasLimit(blockRoot common.Hash, payload *cltypes.Eth1Block) {
+	if f.executionPayloadGasLimit != nil && f.forkGraph.HasEnvelope(blockRoot) {
+		f.executionPayloadGasLimit.Add(payload.BlockHash, payload.GasLimit)
 	}
 }
 
@@ -1564,7 +1544,7 @@ func hasInlinePayload(block *cltypes.SignedBeaconBlock) bool {
 func (f *ForkChoiceStore) validateInlinePayloadLocked(root, executionBlockHash common.Hash) {
 	switch status, _ := f.payloadStatusAuthority(root); status {
 	case execution_client.PayloadStatusNotValidated:
-		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, nil, payloadInBeaconBlock)
+		f.markPayloadStatusIfRetainedLocked(root, executionBlockHash, execution_client.PayloadStatusValidated, payloadInBeaconBlock)
 	case execution_client.PayloadStatusNone:
 		f.withRetainedBlock(root, func() { f.forkGraph.MarkPayloadAccepted(root, true) })
 	}

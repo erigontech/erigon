@@ -669,7 +669,7 @@ func TestBeaconBodyGloasJSONRejectsNullRequiredFields(t *testing.T) {
 	} {
 		t.Run(input, func(t *testing.T) {
 			body := NewBeaconBody(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-			require.Error(t, json.Unmarshal([]byte(input), body))
+			require.Error(t, json.Unmarshal(bodyJSONWith(t, body, input), body))
 		})
 	}
 }
@@ -692,22 +692,84 @@ func TestBeaconBodyJSONRejectsNullRequiredFields(t *testing.T) {
 		for _, field := range fields {
 			t.Run(version.String()+"/"+field, func(t *testing.T) {
 				body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
-				err := json.Unmarshal([]byte(`{"`+field+`":null}`), body)
+				err := json.Unmarshal(bodyJSONWith(t, body, `{"`+field+`":null}`), body)
 				require.ErrorContains(t, err, "beacon body contains null")
 			})
 		}
 	}
 }
 
-func TestBeaconBodyJSONAcceptsOmittedFields(t *testing.T) {
-	for _, version := range []clparams.StateVersion{clparams.Phase0Version, clparams.AltairVersion, clparams.BellatrixVersion, clparams.CapellaVersion, clparams.DenebVersion, clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
-		t.Run(version.String(), func(t *testing.T) {
-			body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
-			require.NoError(t, json.Unmarshal([]byte(`{}`), body))
-			_, err := body.HashSSZ()
+func TestBeaconBodyJSONRequiresFieldsOfItsFork(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	phase0 := []string{"randao_reveal", "eth1_data", "graffiti", "proposer_slashings", "attester_slashings", "attestations", "deposits", "voluntary_exits"}
+	altair := slices.Concat(phase0, []string{"sync_aggregate"})
+	capella := slices.Concat(altair, []string{"bls_to_execution_changes"})
+	deneb := slices.Concat(capella, []string{"blob_kzg_commitments"})
+	electra := slices.Concat(deneb, []string{"execution_requests"})
+	gloas := slices.Concat(capella, []string{"signed_execution_payload_bid", "payload_attestations", "parent_execution_requests"})
+	heze := slices.DeleteFunc(slices.Clone(gloas), func(field string) bool { return field == "eth1_data" || field == "deposits" })
+	for version, common := range map[clparams.StateVersion][]string{
+		clparams.Phase0Version:    phase0,
+		clparams.AltairVersion:    altair,
+		clparams.BellatrixVersion: altair,
+		clparams.CapellaVersion:   capella,
+		clparams.DenebVersion:     deneb,
+		clparams.ElectraVersion:   electra,
+		clparams.FuluVersion:      electra,
+		clparams.GloasVersion:     gloas,
+		clparams.HezeVersion:      heze,
+		clparams.PQVersion:        heze,
+	} {
+		full, blinded := common, slices.Concat(common, []string{"execution_payload_header"})
+		hasPayload := version >= clparams.BellatrixVersion && version < clparams.GloasVersion
+		if hasPayload {
+			full = slices.Concat(common, []string{"execution_payload"})
+		}
+		requireBodyFields(t, version.String()+" beacon body", func() any { return NewBeaconBody(cfg, version) }, full)
+		if hasPayload {
+			requireBodyFields(t, version.String()+" blinded beacon body", func() any { return NewBlindedBeaconBody(cfg, version) }, blinded)
+		}
+	}
+}
+
+func requireBodyFields(t *testing.T, kind string, newBody func() any, required []string) {
+	t.Helper()
+	type hashable interface{ HashSSZ() ([32]byte, error) }
+	source, decoded := newBody(), newBody()
+	// HashSSZ fills in nil fields, so the source is encoded before it is hashed.
+	encoded := bodyJSONWith(t, source, `{}`)
+	require.NoError(t, json.Unmarshal(encoded, decoded), kind)
+	want, err := source.(hashable).HashSSZ()
+	require.NoError(t, err)
+	got, err := decoded.(hashable).HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, want, got, kind)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(encoded, &fields))
+	require.ElementsMatch(t, required, slices.Collect(maps.Keys(fields)), kind)
+	for _, field := range required {
+		t.Run(kind+"/"+field, func(t *testing.T) {
+			incomplete := maps.Clone(fields)
+			delete(incomplete, field)
+			encoded, err := json.Marshal(incomplete)
 			require.NoError(t, err)
+			require.EqualError(t, json.Unmarshal(encoded, newBody()), kind+" is missing "+field)
+			require.Error(t, json.Unmarshal(bodyJSONWith(t, newBody(), `{"`+field+`":null}`), newBody()))
 		})
 	}
+}
+
+// bodyJSONWith returns the JSON of body with the given fields added or replaced.
+func bodyJSONWith(t *testing.T, body any, fields string) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(body)
+	require.NoError(t, err)
+	merged := map[string]json.RawMessage{}
+	require.NoError(t, json.Unmarshal(encoded, &merged))
+	require.NoError(t, json.Unmarshal([]byte(fields), &merged))
+	encoded, err = json.Marshal(merged)
+	require.NoError(t, err)
+	return encoded
 }
 
 func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
@@ -715,21 +777,21 @@ func TestBeaconBodyJSONValidatesAttestationsAcrossElectra(t *testing.T) {
 	require.NoError(t, err)
 	deneb := `{"aggregation_bits":"0x03","data":` + string(data) + `}`
 	electra := `{"aggregation_bits":"0x03","data":` + string(data) + `,"committee_bits":"0x0100000000000000"}`
-	denebJSON := []byte(`{"attestations":[` + deneb + `]}`)
-	electraJSON := []byte(`{"attestations":[` + electra + `]}`)
-	mixedJSON := []byte(`{"attestations":[` + deneb + `,` + electra + `]}`)
+	denebJSON := `{"attestations":[` + deneb + `]}`
+	electraJSON := `{"attestations":[` + electra + `]}`
+	mixedJSON := `{"attestations":[` + deneb + `,` + electra + `]}`
 	cfg := &clparams.MainnetBeaconConfig
 
 	before := NewBeaconBody(cfg, clparams.DenebVersion)
-	require.NoError(t, json.Unmarshal(denebJSON, before))
-	require.ErrorContains(t, json.Unmarshal(electraJSON, before), "committee bits before Electra")
-	require.ErrorContains(t, json.Unmarshal(mixedJSON, before), "committee bits before Electra")
+	require.NoError(t, json.Unmarshal(bodyJSONWith(t, before, denebJSON), before))
+	require.ErrorContains(t, json.Unmarshal(bodyJSONWith(t, before, electraJSON), before), "committee bits before Electra")
+	require.ErrorContains(t, json.Unmarshal(bodyJSONWith(t, before, mixedJSON), before), "committee bits before Electra")
 	require.Equal(t, 1, before.Attestations.Len())
 
 	after := NewBeaconBody(cfg, clparams.ElectraVersion)
-	require.NoError(t, json.Unmarshal(electraJSON, after))
+	require.NoError(t, json.Unmarshal(bodyJSONWith(t, after, electraJSON), after))
 	require.NotNil(t, after.Attestations.Get(0).CommitteeBits)
-	require.ErrorContains(t, json.Unmarshal(denebJSON, after), "missing committee bits after Electra")
+	require.ErrorContains(t, json.Unmarshal(bodyJSONWith(t, after, denebJSON), after), "missing committee bits after Electra")
 }
 
 func TestBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
@@ -737,7 +799,7 @@ func TestBeaconBodyJSONRejectsIncompleteOperations(t *testing.T) {
 		for _, tc := range incompleteOperationsJSON(version) {
 			t.Run(version.String()+"/"+tc.input, func(t *testing.T) {
 				body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
-				require.ErrorContains(t, json.Unmarshal([]byte(tc.input), body), tc.wantErr)
+				require.ErrorContains(t, json.Unmarshal(bodyJSONWith(t, body, tc.input), body), tc.wantErr)
 			})
 		}
 	}
@@ -816,33 +878,14 @@ func TestSignedBeaconBlockGloasJSONValidatesPayloadAttestationBits(t *testing.T)
 			cfg := clparams.MainnetBeaconConfig
 			cfg.PtcSize = test.ptcSize
 			block := NewSignedBeaconBlock(&cfg, clparams.GloasVersion)
-			input := []byte(fmt.Sprintf(`{"message":{"body":{"payload_attestations":[{"aggregation_bits":%q,"data":{}}]}}}`, test.bits))
+			body := bodyJSONWith(t, block.Block.Body, fmt.Sprintf(`{"payload_attestations":[{"aggregation_bits":%q,"data":{}}]}`, test.bits))
 
-			err := json.Unmarshal(input, block)
+			err := json.Unmarshal(slices.Concat([]byte(`{"message":{"body":`), body, []byte(`}}`)), block)
 			if test.wantErr != nil {
 				require.ErrorIs(t, err, test.wantErr)
 				return
 			}
 			require.NoError(t, err)
-		})
-	}
-}
-
-func TestSignedBeaconBlockJSONPayloadAttestationValidationVersionBoundary(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		version clparams.StateVersion
-		input   string
-	}{
-		{name: "Fulu body", version: clparams.FuluVersion, input: `{"message":{"body":{}}}`},
-		{name: "Gloas omitted attestations", version: clparams.GloasVersion, input: `{"message":{"body":{}}}`},
-		{name: "Gloas empty attestations", version: clparams.GloasVersion, input: `{"message":{"body":{"payload_attestations":[]}}}`},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			cfg := clparams.MainnetBeaconConfig
-			block := NewSignedBeaconBlock(&cfg, test.version)
-
-			require.NoError(t, json.Unmarshal([]byte(test.input), block))
 		})
 	}
 }
@@ -953,10 +996,7 @@ func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
 		}
 	}
 	for i, kind := range kinds {
-		// A new body leaves out sync_aggregate, a decoded one has all fields of its fork.
-		body := kind.newBody()
-		require.NoError(t, json.Unmarshal([]byte("{}"), body))
-		encoded, err := json.Marshal(body)
+		encoded, err := json.Marshal(kind.newBody())
 		require.NoError(t, err)
 		require.NoError(t, json.Unmarshal(encoded, &kinds[i].fields))
 		require.NoError(t, json.Unmarshal(encoded, kind.newBody()))
@@ -983,7 +1023,8 @@ func TestBeaconBodyJSONRejectsFieldsOfOtherBodies(t *testing.T) {
 func TestBeaconBodyJSONUnknownFields(t *testing.T) {
 	for version := clparams.Phase0Version; version <= clparams.PQVersion; version++ {
 		t.Run(version.String(), func(t *testing.T) {
-			err := json.Unmarshal([]byte(`{"no_such_field":1}`), NewBeaconBody(&clparams.MainnetBeaconConfig, version))
+			body := NewBeaconBody(&clparams.MainnetBeaconConfig, version)
+			err := json.Unmarshal(bodyJSONWith(t, body, `{"no_such_field":1}`), body)
 			if version < clparams.GloasVersion {
 				require.NoError(t, err)
 			} else {

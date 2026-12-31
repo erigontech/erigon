@@ -268,7 +268,7 @@ func (api *DebugAPIImpl) traceBlockTxns(ctx context.Context, tx kv.TemporalTx, v
 		if minTxBlockGas := mdgas.MinTxBlockGas(blockRules.IsLondon, blockRules.IsPrague, blockRules.IsAmsterdam); uint64(len(txns)) > block.GasLimit()/minTxBlockGas {
 			return &rpc.InvalidParamsError{Message: fmt.Sprintf("%v: %d transactions use at least %d gas each", protocol.ErrGasLimitReached, len(txns), minTxBlockGas)}
 		}
-		stateCache, err := api.blockStartStateCache(tx, block.HeaderNoCopy(), chainConfig, rules, reader)
+		stateCache, err := api.blockStartStateCache(api.engineForReplay(ctx, tx, chainConfig), tx, block.HeaderNoCopy(), chainConfig, rules, reader)
 		if err != nil {
 			return err
 		}

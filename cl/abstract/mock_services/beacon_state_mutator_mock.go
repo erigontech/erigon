@@ -115,6 +115,46 @@ func (c *MockBeaconStateMutatorAddCurrentEpochParticipationFlagsCall) DoAndRetur
 	return c
 }
 
+// AddEpochParticipation mocks base method.
+func (m *MockBeaconStateMutator) AddEpochParticipation(isCurrentEpoch bool, indices []uint64, flags cltypes.ParticipationFlags) ([3]uint64, uint64, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddEpochParticipation", isCurrentEpoch, indices, flags)
+	ret0, _ := ret[0].([3]uint64)
+	ret1, _ := ret[1].(uint64)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// AddEpochParticipation indicates an expected call of AddEpochParticipation.
+func (mr *MockBeaconStateMutatorMockRecorder) AddEpochParticipation(isCurrentEpoch, indices, flags any) *MockBeaconStateMutatorAddEpochParticipationCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddEpochParticipation", reflect.TypeOf((*MockBeaconStateMutator)(nil).AddEpochParticipation), isCurrentEpoch, indices, flags)
+	return &MockBeaconStateMutatorAddEpochParticipationCall{Call: call}
+}
+
+// MockBeaconStateMutatorAddEpochParticipationCall wrap *gomock.Call
+type MockBeaconStateMutatorAddEpochParticipationCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockBeaconStateMutatorAddEpochParticipationCall) Return(increments [3]uint64, newBalance uint64, err error) *MockBeaconStateMutatorAddEpochParticipationCall {
+	c.Call = c.Call.Return(increments, newBalance, err)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockBeaconStateMutatorAddEpochParticipationCall) Do(f func(bool, []uint64, cltypes.ParticipationFlags) ([3]uint64, uint64, error)) *MockBeaconStateMutatorAddEpochParticipationCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockBeaconStateMutatorAddEpochParticipationCall) DoAndReturn(f func(bool, []uint64, cltypes.ParticipationFlags) ([3]uint64, uint64, error)) *MockBeaconStateMutatorAddEpochParticipationCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // AddEth1DataVote mocks base method.
 func (m *MockBeaconStateMutator) AddEth1DataVote(vote *cltypes.Eth1Data) error {
 	m.ctrl.T.Helper()
@@ -1279,42 +1319,6 @@ func (c *MockBeaconStateMutatorSetEffectiveBalanceForValidatorAtIndexCall) Do(f 
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockBeaconStateMutatorSetEffectiveBalanceForValidatorAtIndexCall) DoAndReturn(f func(int, uint64) error) *MockBeaconStateMutatorSetEffectiveBalanceForValidatorAtIndexCall {
-	c.Call = c.Call.DoAndReturn(f)
-	return c
-}
-
-// SetEpochParticipationForValidatorIndex mocks base method.
-func (m *MockBeaconStateMutator) SetEpochParticipationForValidatorIndex(isCurrentEpoch bool, index int, flags cltypes.ParticipationFlags) {
-	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "SetEpochParticipationForValidatorIndex", isCurrentEpoch, index, flags)
-}
-
-// SetEpochParticipationForValidatorIndex indicates an expected call of SetEpochParticipationForValidatorIndex.
-func (mr *MockBeaconStateMutatorMockRecorder) SetEpochParticipationForValidatorIndex(isCurrentEpoch, index, flags any) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetEpochParticipationForValidatorIndex", reflect.TypeOf((*MockBeaconStateMutator)(nil).SetEpochParticipationForValidatorIndex), isCurrentEpoch, index, flags)
-	return &MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall{Call: call}
-}
-
-// MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall wrap *gomock.Call
-type MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall struct {
-	*gomock.Call
-}
-
-// Return rewrite *gomock.Call.Return
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) Return() *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Return()
-	return c
-}
-
-// Do rewrite *gomock.Call.Do
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) Do(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
-	c.Call = c.Call.Do(f)
-	return c
-}
-
-// DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall) DoAndReturn(f func(bool, int, cltypes.ParticipationFlags)) *MockBeaconStateMutatorSetEpochParticipationForValidatorIndexCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
