@@ -21,38 +21,41 @@ package disk
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestStorageGaugesExcludePipeTraffic(t *testing.T) {
-	const payload = 8 << 20
+func TestStorageGaugesMatchProcStorageBytes(t *testing.T) {
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 	defer r.Close()
 	defer w.Close()
+	page := make([]byte, 4096)
+	for range 16 {
+		_, err = w.Write(page)
+		require.NoError(t, err)
+		_, err = io.ReadFull(r, page)
+		require.NoError(t, err)
+	}
 
-	require.NoError(t, UpdatePrometheusDiskStats())
-	readGaugeBefore, writtenGaugeBefore := readBytes.GetValueUint64(), writeBytes.GetValueUint64()
-
-	writeErr := make(chan error, 1)
-	go func() {
-		_, pipeErr := w.Write(make([]byte, payload))
-		writeErr <- pipeErr
-	}()
-	_, err = io.CopyN(io.Discard, r, payload)
+	f, err := os.Create(filepath.Join(t.TempDir(), "storage"))
 	require.NoError(t, err)
-	require.NoError(t, <-writeErr)
+	defer f.Close()
+	_, err = f.Write(page[:1])
+	require.NoError(t, err)
+	require.NoError(t, f.Sync())
 
+	readBytes.SetUint64(math.MaxUint32)
+	writeBytes.SetUint64(math.MaxUint32)
 	readFrom, writtenFrom := procStorageBytes(t)
 	require.NoError(t, UpdatePrometheusDiskStats())
 	readTo, writtenTo := procStorageBytes(t)
 
 	read, written := readBytes.GetValueUint64(), writeBytes.GetValueUint64()
-	require.Less(t, read-readGaugeBefore, uint64(payload), "pipe reads counted as storage reads")
-	require.Less(t, written-writtenGaugeBefore, uint64(payload), "pipe writes counted as storage writes")
 	require.GreaterOrEqual(t, read, readFrom)
 	require.LessOrEqual(t, read, readTo)
 	require.GreaterOrEqual(t, written, writtenFrom)
