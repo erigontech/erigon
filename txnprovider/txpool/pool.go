@@ -3477,7 +3477,7 @@ func (p *TxPool) promoteSubPools(pendingBaseFee uint64, pendingBlobFee uint64, a
 // reorgs
 func (p *TxPool) Run(ctx context.Context) error {
 	defer p.logger.Info("[txpool] stopped")
-	defer p.poolDB.Close()
+	defer p.Close()
 	p.p2pFetcher.ConnectCore()
 	p.p2pFetcher.ConnectSentries()
 	defer p.p2pFetcher.Wait()
@@ -3666,6 +3666,12 @@ func (p *TxPool) Run(ctx context.Context) error {
 		case <-syncToNewPeersEvery.C: // new peer
 			p.syncNewPeers()
 		}
+	}
+}
+
+func (p *TxPool) Close() {
+	if p.poolDB != nil {
+		p.poolDB.Close()
 	}
 }
 

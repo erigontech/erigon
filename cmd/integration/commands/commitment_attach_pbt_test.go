@@ -183,11 +183,11 @@ func TestAttachPBTRefusesLockedDatadirWithoutMutation(t *testing.T) {
 	configurePBTAttachTest(t, commitment.PBinHashBlake3)
 	source, published, _ := publishPBTTestSource(t)
 	setExecutionProgress(t, source.Chaindata, 1)
+	before := snapshotTree(t, source.DataDir)
 	unlock, err := datadir.Open(source.DataDir).TryFlock()
 	require.NoError(t, err)
-	defer unlock()
-	before := snapshotTree(t, source.DataDir)
 	err = attachPBT(t.Context(), source.DataDir, published, "", log.New())
+	unlock()
 	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
 	require.Equal(t, before, snapshotTree(t, source.DataDir))
 }

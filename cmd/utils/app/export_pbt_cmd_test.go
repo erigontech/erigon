@@ -277,16 +277,7 @@ func TestRunExportPBTRefusesExistingPublishDir(t *testing.T) {
 	refuse()
 }
 
-type pbtLogHook func([]byte)
-
-func (h pbtLogHook) Write(line []byte) (int, error) {
-	h(line)
-	return len(line), nil
-}
-
 func TestRunExportPBTFailedPublishKeepsPreviousSet(t *testing.T) {
-	tx, root := newPBTExportReadOnlyTx(t)
-	headerAt := pbtExportHeader(root)
 	previous := map[string]string{
 		pbtSnapshotFileName:  "previous snapshot",
 		pbtPreimagesFileName: "previous preimages",
@@ -295,21 +286,16 @@ func TestRunExportPBTFailedPublishKeepsPreviousSet(t *testing.T) {
 	for _, missing := range []string{pbtSnapshotFileName, pbtPreimagesFileName} {
 		t.Run(missing, func(t *testing.T) {
 			outDir := t.TempDir()
+			stagingDir := t.TempDir()
 			for name, content := range previous {
 				require.NoError(t, os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644))
-			}
-			var stagedSnapshot string
-			logger := log.New()
-			logger.SetHandler(log.StreamHandler(pbtLogHook(func(line []byte) {
-				if bytes.Contains(line, []byte("preimage digest")) {
-					require.NoError(t, dir.RemoveFile(filepath.Join(filepath.Dir(stagedSnapshot), missing+".tmp")))
+				if name != missing && name != pbtMetaFileName {
+					require.NoError(t, os.WriteFile(filepath.Join(stagingDir, name+".tmp"), []byte("new "+name), 0o644))
 				}
-			}), log.LogfmtFormat()))
-			err := runExportPBTWithReadbackHook(t.Context(), tx, headerAt, outDir, logger, func(path string) error {
-				stagedSnapshot = path
-				return nil
-			})
+			}
+			err := publishPBTExport(stagingDir, outDir, []byte("new meta"))
 			require.ErrorIs(t, err, os.ErrNotExist)
+			require.ErrorContains(t, err, missing)
 			for name, content := range previous {
 				got, err := os.ReadFile(filepath.Join(outDir, name))
 				require.NoError(t, err)

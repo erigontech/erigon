@@ -1618,6 +1618,9 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Drain()
 	}
+	if s.txPool != nil {
+		s.txPool.Close()
+	}
 
 	// Wait for any in-flight read-ahead warmup goroutines that hold DB read
 	// transactions. The read-aheader spawns fire-and-forget goroutines via
@@ -1651,6 +1654,7 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Close()
 	}
+	s.blockSnapshots.Close()
 
 	return nil
 }

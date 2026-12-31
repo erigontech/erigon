@@ -189,12 +189,12 @@ func TestImportPBTRejectsPreCancunCheckpoint(t *testing.T) {
 
 func TestImportPBTRefusesLockedDatadirWithoutMutation(t *testing.T) {
 	fixture := newPBTImportFixture(t)
+	before := snapshotTree(t, fixture.dataDir)
 	dirs := datadir.Open(fixture.dataDir)
 	unlock, err := dirs.TryFlock()
 	require.NoError(t, err)
-	defer unlock()
-	before := snapshotTree(t, fixture.dataDir)
 	err = importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New())
+	unlock()
 	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
 	require.Equal(t, before, snapshotTree(t, fixture.dataDir))
 }

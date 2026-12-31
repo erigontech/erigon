@@ -469,6 +469,9 @@ func TestNewRequiresPBTConversionBlockAtCancun(t *testing.T) {
 			if tc.want == "" {
 				require.NoError(t, err)
 				require.NoError(t, backend.Stop())
+				poolDB, openErr := mdbx.New(dbcfg.TxPoolDB, log.New()).Path(dirs.TxPool).Exclusive(true).Open(t.Context())
+				require.NoError(t, openErr)
+				poolDB.Close()
 			} else {
 				require.ErrorContains(t, err, tc.want)
 			}
@@ -529,7 +532,12 @@ func TestNewReadsPBTConversionHeaderFromSnapshots(t *testing.T) {
 					backend, err := startPBTTestNode(t, stack, cancun, variant, &conversion)
 					if tc.want == "" {
 						require.NoError(t, err)
+						view := backend.blockSnapshots.View()
+						bodies, ok := view.BodiesSegment(conversion)
+						view.Close()
 						require.NoError(t, backend.Stop())
+						require.True(t, ok)
+						require.False(t, bodies.Src().IsOpen())
 					} else {
 						require.ErrorContains(t, err, tc.want)
 					}
