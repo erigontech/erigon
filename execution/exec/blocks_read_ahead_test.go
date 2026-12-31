@@ -1286,7 +1286,6 @@ func captureWarnings(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
-// warmCredits runs the credits pass of a block without transactions.
 func warmCredits(t *testing.T, db kv.RoDB) {
 	enableSystemCallWarmup(t)
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}, Difficulty: *uint256.NewInt(1)}
@@ -1357,15 +1356,19 @@ func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
 		return tx, nil
 	}}
 	txns := make(types.Transactions, 4)
+	recipients := make([][]byte, len(txns))
 	for i := range txns {
-		txns[i] = types.NewTransaction(uint64(i), common.Address{19: byte(i + 1)}, nil, 0, nil, nil)
+		recipient := common.Address{19: byte(i + 1)}
+		txns[i] = types.NewTransaction(uint64(i), recipient, nil, 0, nil, nil)
+		recipients[i] = recipient[:]
 	}
 	header := &types.Header{Number: *uint256.NewInt(1)}
 
 	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
 
 	require.Equal(t, int64(len(txns)), txnBegins.Load(), "transaction warmup workers")
-	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains, "the warmup must read every transaction recipient")
+	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains)
+	require.ElementsMatch(t, recipients, tx.keys, "the warmup must read every transaction recipient once")
 }
 
 func TestBlockCredits(t *testing.T) {
