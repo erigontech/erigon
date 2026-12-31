@@ -261,6 +261,9 @@ func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs 
 	if err := q.drain(ctx, s); err != nil {
 		return nil, err
 	}
+	if q.tooMany() { // return before the wait, so that the helpers are canceled
+		return nil, errTooManyLogs(s.maxResults)
+	}
 	wg.Wait()
 
 	for i := range q.chunks {

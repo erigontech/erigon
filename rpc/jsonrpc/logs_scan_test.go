@@ -27,7 +27,9 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
@@ -51,6 +53,14 @@ const (
 // newManyLogsChain has one log per tx, enough of them for a parallel scan.
 func newManyLogsChain(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModuleTester, filters.FilterCriteria) {
 	t.Helper()
+	m, crit, generate := newManyLogsGenerator(t, txsPerBlock)
+	require.NoError(t, m.InsertChain(generate(manyLogsBlocks)))
+	return m, crit
+}
+
+// newManyLogsGenerator also returns the generator of the chain. Chains that share a number of blocks fork after it.
+func newManyLogsGenerator(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModuleTester, filters.FilterCriteria, func(shared int) *blockgen.ChainPack) {
+	t.Helper()
 	require.Greater(t, manyLogsBlocks*txsPerBlock, logScanMinParallel)
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -63,51 +73,78 @@ func newManyLogsChain(t *testing.T, txsPerBlock int) (*execmoduletester.ExecModu
 		},
 	}))
 	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
-	nonce := uint64(0)
-	pack, err := m.GenerateChain(manyLogsBlocks, func(_ int, b *blockgen.BlockGen) {
-		for range txsPerBlock {
-			txn, err := types.SignTx(types.NewTransaction(nonce, emitter, new(uint256.Int), 50_000, uint256.NewInt(100*common.GWei), nil), *signer, key)
-			require.NoError(t, err)
-			b.AddTx(txn)
-			nonce++
-		}
+	generate := func(shared int) *blockgen.ChainPack {
+		nonce := uint64(0)
+		pack, err := m.GenerateChain(manyLogsBlocks, func(i int, b *blockgen.BlockGen) {
+			if i >= shared {
+				b.SetCoinbase(common.Address{0xfe})
+			}
+			for range txsPerBlock {
+				txn, err := types.SignTx(types.NewTransaction(nonce, emitter, new(uint256.Int), 50_000, uint256.NewInt(100*common.GWei), nil), *signer, key)
+				require.NoError(t, err)
+				b.AddTx(txn)
+				nonce++
+			}
+		})
+		require.NoError(t, err)
+		return pack
+	}
+	return m, filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(manyLogsBlocks), Addresses: []common.Address{emitter}}, generate
+}
+
+// withLogScanSlots lets one request have n helpers on any machine. At the end every slot must be free again. Tests that
+// use it are not parallel.
+func withLogScanSlots(t *testing.T, n int64) {
+	prev, slots := logScanSlots, semaphore.NewWeighted(n)
+	logScanSlots = slots
+	t.Cleanup(func() {
+		logScanSlots = prev
+		require.True(t, slots.TryAcquire(n), "a helper kept its slot")
 	})
-	require.NoError(t, err)
-	require.NoError(t, m.InsertChain(pack))
-	return m, filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(manyLogsBlocks), Addresses: []common.Address{emitter}}
 }
 
-// helperReadDB makes the request wait at its first receipt until a helper has read one, or failed to.
-type helperReadDB struct {
+// scanReadDB calls its hooks for every read tx. Its number tells whose it is: 1 is the request, the others are helpers.
+type scanReadDB struct {
 	kv.TemporalRoDB
-	helperErr  error // returned by the receipt reads of the helpers
-	begins     atomic.Int32
-	helperRead chan struct{}
-	once       sync.Once
+	begins        atomic.Int32
+	beforeBegin   func(txNumber int32)
+	beforeReceipt func(ctx context.Context, txNumber int32) error
+	afterRollback func(txNumber int32)
 }
 
-func (db *helperReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+func (db *scanReadDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	number := db.begins.Add(1)
+	if db.beforeBegin != nil {
+		db.beforeBegin(number)
+	}
 	tx, err := db.TemporalRoDB.BeginTemporalRo(ctx) //nolint:gocritic
 	if err != nil {
 		return nil, err
 	}
-	return &helperReadTx{TemporalTx: tx, db: db, ctx: ctx, helper: db.begins.Add(1) > 1}, nil
+	return &scanReadTx{TemporalTx: tx, db: db, ctx: ctx, number: number}, nil
 }
 
-type helperReadTx struct {
+type scanReadTx struct {
 	kv.TemporalTx
-	db     *helperReadDB
+	db     *scanReadDB
 	ctx    context.Context
-	helper bool
+	number int32
 }
 
-func (tx *helperReadTx) BlockFilesRoTx() *blocksnapshots.View {
+func (tx *scanReadTx) Rollback() {
+	tx.TemporalTx.Rollback()
+	if tx.db.afterRollback != nil {
+		tx.db.afterRollback(tx.number)
+	}
+}
+
+func (tx *scanReadTx) BlockFilesRoTx() *blocksnapshots.View {
 	return tx.TemporalTx.(membatchwithdb.HasBlockFilesRoTx).BlockFilesRoTx()
 }
 
-func (tx *helperReadTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+func (tx *scanReadTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
 	if name == kv.RCacheDomain {
-		if err := tx.beforeReceipt(); err != nil {
+		if err := tx.db.beforeReceipt(tx.ctx, tx.number); err != nil {
 			return nil, false, err
 		}
 	}
@@ -115,24 +152,22 @@ func (tx *helperReadTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte
 }
 
 // GetAsOf is how a receipt that is not read from the receipt cache starts its re-execution.
-func (tx *helperReadTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
-	if err := tx.beforeReceipt(); err != nil {
+func (tx *scanReadTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if err := tx.db.beforeReceipt(tx.ctx, tx.number); err != nil {
 		return nil, false, err
 	}
 	return tx.TemporalTx.GetAsOf(name, k, ts)
 }
 
-func (tx *helperReadTx) beforeReceipt() error {
-	if tx.helper {
-		tx.db.once.Do(func() { close(tx.db.helperRead) })
-		return tx.db.helperErr
+func waitFor(ctx context.Context, events ...<-chan struct{}) error {
+	for _, event := range events {
+		select {
+		case <-event:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
-	select {
-	case <-tx.db.helperRead:
-		return nil
-	case <-tx.ctx.Done():
-		return tx.ctx.Err()
-	}
+	return nil
 }
 
 func requireManyLogs(t *testing.T, logs types.Logs, txsPerBlock int) {
@@ -145,26 +180,106 @@ func requireManyLogs(t *testing.T, logs types.Logs, txsPerBlock int) {
 	}
 }
 
-// Not parallel: the other tests could hold every helper slot.
 func TestGetLogsParallelScanKeepsOrder(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
-	for name, helperErr := range map[string]error{
-		"helper reads": nil,
-		"helper fails": errors.New("helper read failed"),
+	for name, helperRead := range map[string]func() error{
+		"helper reads":  func() error { return nil },
+		"helper fails":  func() error { return errors.New("helper read failed") },
+		"helper panics": func() error { panic("test crash") },
 	} {
 		t.Run(name, func(t *testing.T) {
-			db := &helperReadDB{TemporalRoDB: m.DB, helperErr: helperErr, helperRead: make(chan struct{})}
-			api := newEthApiForTest(newBaseApiForTest(m), db, nil, nil)
-			logs, err := logsOf(api.GetLogs(readTxLimitCtx(t, m.Ctx), crit))
+			withLogScanSlots(t, logScanHelpers)
+			helped := make(chan struct{})
+			markHelped := sync.OnceFunc(func() { close(helped) })
+			db := &scanReadDB{TemporalRoDB: m.DB, beforeReceipt: func(ctx context.Context, txNumber int32) error {
+				if txNumber == 1 {
+					return waitFor(ctx, helped)
+				}
+				markHelped()
+				return helperRead()
+			}}
+			ctx := readTxLimitCtx(t, m.Ctx)
+			logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(ctx, crit))
 			require.NoError(t, err)
 			requireManyLogs(t, logs, manyLogsTxsPerBlock)
-			select {
-			case <-db.helperRead:
-			default:
-				require.Fail(t, "no helper read a receipt")
-			}
+			require.NoError(t, waitFor(ctx, helped), "no helper read a receipt")
 		})
 	}
+}
+
+// TestGetLogsParallelScanDuringReorg replaces the second half of the chain after the request opened its read tx and
+// before the helpers open theirs. The request reads its first receipt when the helpers are gone.
+func TestGetLogsParallelScanDuringReorg(t *testing.T) {
+	m, crit, generate := newManyLogsGenerator(t, manyLogsTxsPerBlock)
+	requested, replacement := generate(manyLogsBlocks), generate(manyLogsBlocks/2)
+	require.NoError(t, m.InsertChain(requested))
+	withLogScanSlots(t, logScanHelpers)
+	var helpers sync.WaitGroup
+	helpers.Add(logScanHelpers)
+	reorg := sync.OnceFunc(func() { assert.NoError(t, m.InsertChain(replacement)) })
+	db := &scanReadDB{
+		TemporalRoDB: m.DB,
+		beforeBegin: func(txNumber int32) {
+			if txNumber > 1 {
+				reorg()
+			}
+		},
+		beforeReceipt: func(_ context.Context, txNumber int32) error {
+			if txNumber == 1 {
+				helpers.Wait()
+			}
+			return nil
+		},
+		afterRollback: func(txNumber int32) {
+			if txNumber > 1 {
+				helpers.Done()
+			}
+		},
+	}
+	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(m.Ctx, crit))
+	require.NoError(t, err)
+	requireManyLogs(t, logs, manyLogsTxsPerBlock)
+	for _, l := range logs {
+		require.Equal(t, requested.Blocks[l.BlockNumber-1].Hash(), l.BlockHash, "block %d", l.BlockNumber)
+	}
+}
+
+// TestGetLogsOverMaxResultsStopsTheHelpers has one helper finish its chunk while the request reads its own, which puts
+// the two together over the limit. The other helper is inside a chunk, and leaves it only when it is canceled.
+func TestGetLogsOverMaxResultsStopsTheHelpers(t *testing.T) {
+	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
+	withLogScanSlots(t, 2)
+	requestReads, helperStuck, helperDone := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	markRequestReads := sync.OnceFunc(func() { close(requestReads) })
+	var stuck atomic.Int32
+	db := &scanReadDB{
+		TemporalRoDB: m.DB,
+		beforeReceipt: func(ctx context.Context, txNumber int32) error {
+			if txNumber == 1 {
+				markRequestReads()
+				return waitFor(ctx, helperStuck, helperDone)
+			}
+			if stuck.CompareAndSwap(0, txNumber) {
+				close(helperStuck)
+			}
+			if stuck.Load() == txNumber {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return waitFor(ctx, requestReads)
+		},
+		afterRollback: func(txNumber int32) {
+			if txNumber > 1 && txNumber != stuck.Load() {
+				close(helperDone)
+			}
+		},
+	}
+	base := newBaseApiForTest(m)
+	base.getLogsMaxResults = 200 // more than one chunk has, less than two have
+	ctx := readTxLimitCtx(t, m.Ctx)
+	_, err := newEthApiForTest(base, db, nil, nil).GetLogs(ctx, crit)
+	require.ErrorContains(t, err, errExceedLogResults)
+	require.NoError(t, ctx.Err(), "the request waited for the helper")
 }
 
 // Not parallel: the other tests could hold every helper slot.
