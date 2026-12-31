@@ -429,6 +429,8 @@ func (c *jsonCodec) WriteJSON(ctx context.Context, v any) error {
 	deadline, ok := ctx.Deadline()
 	if !ok {
 		deadline = time.Now().Add(c.writeTimeout)
+	} else if !time.Now().Before(deadline) {
+		return context.DeadlineExceeded // a failed write closes the connection, which other calls may share
 	}
 	if err := c.conn.SetWriteDeadline(deadline); err != nil {
 		_ = c.conn.Close()

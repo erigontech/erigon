@@ -666,6 +666,11 @@ func (s *eventsService) Events(ctx context.Context) (*Subscription, error) {
 }
 
 func serveEvents(ctx context.Context, t *testing.T, count int, coalesce bool, wrap func(net.Conn) Conn) (*eventsService, net.Conn) {
+	service, _, conn := serveEventsOn(ctx, t, count, coalesce, func(c net.Conn) ServerCodec { return NewCodec(wrap(c)) })
+	return service, conn
+}
+
+func serveEventsOn(ctx context.Context, t *testing.T, count int, coalesce bool, newCodec func(net.Conn) ServerCodec) (*eventsService, *Server, net.Conn) {
 	logger := log.New()
 	logger.SetHandler(log.DiscardHandler())
 	server := newTestServer(logger)
@@ -675,13 +680,13 @@ func serveEvents(ctx context.Context, t *testing.T, count int, coalesce bool, wr
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		server.ServeCodecWithContext(ctx, NewCodec(wrap(serverConn)))
+		server.ServeCodecWithContext(ctx, newCodec(serverConn))
 	}()
 	t.Cleanup(func() {
 		clientConn.Close()
 		<-served
 	})
-	return service, clientConn
+	return service, server, clientConn
 }
 
 const (
@@ -731,6 +736,31 @@ func TestNotifyWaitsForSubscriptionAnswer(t *testing.T) {
 			})
 		})
 	}
+}
+
+// slowBatchCodec gives other writers time to go before a batch answer.
+type slowBatchCodec struct{ ServerCodec }
+
+func (c slowBatchCodec) WriteJSON(ctx context.Context, v any) error {
+	if _, ok := v.(rawBatch); ok {
+		time.Sleep(time.Second)
+	}
+	return c.ServerCodec.WriteJSON(ctx, v)
+}
+
+func TestNotifyWaitsUntilTheBatchAnswerIsWritten(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		_, _, conn := serveEventsOn(t.Context(), t, 1, false, func(c net.Conn) ServerCodec { return slowBatchCodec{NewCodec(c)} })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "]"))
+		require.NoError(t, err)
+		in := json.NewDecoder(conn)
+		var answers []jsonrpcMessage
+		require.NoError(t, in.Decode(&answers), "the event came before the answer")
+		_, event, err := readAndValidateMessage(in)
+		require.NoError(t, err)
+		require.NotNil(t, event)
+	})
 }
 
 // Events that wait for their subscription's answer must not hold back other answers on the connection.
@@ -882,4 +912,54 @@ func TestDisconnectReleasesWaitingNotifications(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestServerStopReleasesWaitingNotificationsAfterCancel(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		service, server, conn := serveEventsOn(ctx, t, 1, false, func(c net.Conn) ServerCodec { return NewCodec(c) })
+		_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
+		require.NoError(t, err)
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		require.False(t, service.ended.Load())
+
+		server.Stop()
+		synctest.Wait()
+		require.True(t, service.ended.Load(), "the sender still waits for the slow call")
+		require.Zero(t, service.notified.Load())
+	})
+}
+
+// Other calls share the connection, so a call that has no time left to be sent must not close it.
+func TestExpiredCallKeepsTheConnection(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		logger := log.New()
+		logger.SetHandler(log.DiscardHandler())
+		server := newTestServer(logger)
+		client, err := newClient(t.Context(), func(ctx context.Context) (ServerCodec, error) {
+			if err := ctx.Err(); err != nil { // as a dialer does
+				return nil, err
+			}
+			clientConn, serverConn := net.Pipe()
+			go server.ServeCodec(NewCodec(serverConn))
+			return NewCodec(clientConn), nil
+		}, logger)
+		require.NoError(t, err)
+		defer client.Close()
+		inFlight := make(chan error, 1)
+		go func() { inFlight <- client.CallContext(t.Context(), nil, "test_sleep", 2*time.Second) }()
+		synctest.Wait()
+
+		expired, cancel := context.WithDeadline(t.Context(), time.Now())
+		defer cancel()
+		for range 100 { // the client can also see the deadline before it writes
+			require.ErrorIs(t, client.CallContext(expired, nil, "test_sleep", time.Duration(0)), context.DeadlineExceeded)
+		}
+		require.NoError(t, <-inFlight)
+	})
 }
