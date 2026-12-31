@@ -186,6 +186,11 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 
 	h := s.newConnHandler(context.WithValue(connCtx, peerInfoContextKey{}, codec.peerInfo()), codec)
 	queue := &callQueue{maxInFlight: s.callLimit, maxBytes: s.queueLimit, connClosed: codec.closed()}
+	ws, isWebsocket := codec.(*websocketCodec)
+	if !isWebsocket {
+		// Many users can share such a connection through a proxy: slow it down, do not close it.
+		queue.room = make(chan struct{}, 1)
+	}
 	for {
 		msgs, batch, err := readBatch(codec, s.batchLimit, s.logger)
 		tooLarge, isTooLarge := errors.AsType[*batchTooLargeError](err)
@@ -199,11 +204,7 @@ func (s *Server) ServeCodecWithContext(connCtx context.Context, codec ServerCode
 				h.log().Debug("Closing RPC connection", "err", err)
 				// The client may not read, and a call blocked on its answer ends only with the connection.
 				// Close it before the calls are canceled: a canceled batch would send only a part of its answers.
-				if ws, ok := codec.(*websocketCodec); ok {
-					ws.refuse(err.Error())
-				} else {
-					codec.Close()
-				}
+				ws.refuse(err.Error())
 			}
 			// The connection is gone, so there is no point in finishing calls that
 			// are still being served on it. Cancel them before waiting for them.

@@ -271,29 +271,75 @@ func TestCallLimitSeesClientLeave(t *testing.T) {
 	})
 }
 
-func TestCallQueueFullClosesConnection(t *testing.T) {
+// Behind a proxy one connection serves many users, so a full queue must not close it.
+func TestCallQueueFullStopsReading(t *testing.T) {
 	t.Parallel()
-	for _, method := range []string{"quick", "block"} {
-		t.Run(method, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				// Room for two calls, whose buffers may be up to twice their size.
-				waiting := 2 * int64(2*len(workCall(1, method))+queuedCallOverhead)
-				service, server, conn := serveWorkOn(t, 1, waiting)
-				start := time.Now()
-				sendAll(conn, workCall(1, method), workCall(2, method), workCall(3, method))
-				synctest.Wait()
-				require.Equal(t, 1, server.codecs.Cardinality())
+	synctest.Test(t, func(t *testing.T) {
+		const total = 20
+		// Room for two calls, whose buffers may be up to twice their size.
+		waiting := 2 * int64(2*len(workCall(10, "second"))+queuedCallOverhead)
+		_, server, conn := serveWorkOn(t, 1, waiting)
+		var sent atomic.Int64
+		go func() {
+			for id := range total {
+				if _, err := conn.Write([]byte(workCall(10+id, "second"))); err != nil {
+					return
+				}
+				sent.Add(1)
+			}
+		}()
+		in := json.NewDecoder(conn)
+		for id := range total {
+			synctest.Wait()
+			require.LessOrEqual(t, sent.Load(), int64(id+5), "the server reads although the queue is full")
+			var msg jsonrpcMessage
+			require.NoError(t, in.Decode(&msg))
+			require.Equal(t, strconv.Itoa(10+id), string(msg.ID))
+			require.Nil(t, msg.Error)
+		}
+		require.Equal(t, 1, server.codecs.Cardinality())
+	})
+}
 
-				sendAll(conn, workCall(4, method))
-				synctest.Wait()
-				require.Zero(t, server.codecs.Cardinality())
-				require.Zero(t, service.running.Load())
-				require.EqualValues(t, 1, service.started.Load())
-				require.Zero(t, time.Since(start))
-			})
-		})
-	}
+func TestServerStopEndsTheWaitForRoom(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		service, server, conn := serveWorkOn(t, 1, 1)
+		sendAll(conn, workCall(1, "block"), workCall(2, "block"), workCall(3, "block"))
+		synctest.Wait()
+		require.Equal(t, 1, server.codecs.Cardinality())
+		server.Stop()
+		synctest.Wait()
+		require.Zero(t, server.codecs.Cardinality())
+		require.Zero(t, service.running.Load())
+		require.EqualValues(t, 1, service.started.Load())
+	})
+}
+
+func TestServerLimitsCallsByDefault(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		defaults := newTestServer(log.New())
+		service, conn := serveWork(t, defaults.callLimit)
+		requests := make([]string, maxCallsInFlight+76)
+		for i := range requests {
+			requests[i] = workCall(i, "block")
+		}
+		sendAll(conn, requests...)
+		synctest.Wait()
+		require.EqualValues(t, maxCallsInFlight, service.running.Load())
+	})
+}
+
+// A flow of small calls could otherwise hold back a batch forever.
+func TestCallLimitKeepsTheOrderOfWaitingRequests(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		service, conn := serveWork(t, 4)
+		sendAll(conn, workBatch(3, "block"), workBatch(3, "block"), workCall(1, "block"))
+		synctest.Wait()
+		require.EqualValues(t, 3, service.started.Load())
+	})
 }
 
 func TestServerStopDropsQueuedCalls(t *testing.T) {

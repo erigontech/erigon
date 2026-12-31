@@ -39,11 +39,13 @@ var errCallQueueFull = errors.New("too many requests are waiting on this connect
 
 // callQueue starts the requests of one connection in the order they arrive, as many as fit in
 // the limit of calls in flight. The others wait in the queue, not in the read loop: only a
-// server that keeps reading answers pings and sees that the client left.
+// server that keeps reading answers pings and sees that the client left. Without pings to answer,
+// the read loop may wait for room once the queue is full.
 type callQueue struct {
 	maxInFlight int64
 	maxBytes    int64
 	connClosed  <-chan any
+	room        chan struct{} // signals that a request left the queue; nil when a full queue refuses requests
 
 	mu       sync.Mutex
 	inFlight int64
@@ -91,15 +93,23 @@ func (h *handler) queuedRequest(codec ServerCodec, msgs []*jsonrpcMessage, batch
 	}
 }
 
-// add starts the request, or queues it behind the calls in flight. It fails when the queue is
-// full; one waiting request always fits, whatever its size.
+// add starts the request, or queues it behind the calls in flight. When the queue is full it waits
+// for room or fails; one waiting request always fits, whatever its size.
 func (q *callQueue) add(r *queuedRequest) error {
 	r.calls = min(r.calls, q.maxInFlight)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.waiting.Len() > 0 && q.bytes+r.bytes > q.maxBytes {
-		r.free()
-		return errCallQueueFull
+	for q.waiting.Len() > 0 && q.bytes+r.bytes > q.maxBytes && !q.isClosed() {
+		if q.room == nil {
+			r.free()
+			return errCallQueueFull
+		}
+		q.mu.Unlock()
+		select {
+		case <-q.room:
+		case <-q.connClosed:
+		}
+		q.mu.Lock()
 	}
 	q.waiting.PushBack(r)
 	q.bytes += r.bytes
@@ -123,6 +133,10 @@ func (q *callQueue) startReady() {
 		}
 		q.waiting.Remove(first)
 		q.bytes -= r.bytes
+		select {
+		case q.room <- struct{}{}:
+		default:
+		}
 		q.inFlight += r.calls
 		q.mu.Unlock()
 		r.start(func() { q.finish(r) })

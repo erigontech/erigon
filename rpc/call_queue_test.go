@@ -400,6 +400,14 @@ func TestQueuedRequestSlots(t *testing.T) {
 	}
 }
 
+func TestCallQueueStartsNothingOnAClosedConnection(t *testing.T) {
+	t.Parallel()
+	closed := make(chan any)
+	close(closed)
+	queue := &callQueue{maxInFlight: 1, maxBytes: 1, connClosed: closed}
+	require.NoError(t, queue.add(&queuedRequest{calls: 1, start: func(func()) { t.Error("started") }}))
+}
+
 func TestQueueLimitFollowsTheBodyLimit(t *testing.T) {
 	t.Parallel()
 	server := newTestServer(log.New())
