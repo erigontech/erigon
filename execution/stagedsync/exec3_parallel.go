@@ -2629,8 +2629,7 @@ func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 	}
 	left := be.tasks[0].BlockGasLimit()
 	gas := func(i int) uint64 { return be.tasks[i].Tx().GetGasLimit() }
-	var top [heavyDispatchMaxTasks + 1]int
-	heavy := top[:0]
+	var heavy []int
 	for i := first; i < len(be.tasks); i++ {
 		txn := be.tasks[i].Tx()
 		if txn == nil || txn.Type() == types.FrameTxType {
@@ -2639,6 +2638,9 @@ func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 		gl := txn.GetGasLimit()
 		if gl < heavyDispatchMinGasLimit || gl > left {
 			continue
+		}
+		if heavy == nil {
+			heavy = make([]int, 0, heavyDispatchMaxTasks+1)
 		}
 		pos := len(heavy)
 		for pos > 0 && gl > gas(heavy[pos-1]) {
@@ -2650,12 +2652,11 @@ func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 	for i, tx := range heavy {
 		gl := gas(tx)
 		if gl > left {
-			heavy = heavy[:i]
-			break
+			return heavy[:i]
 		}
 		left -= gl
 	}
-	return append([]int(nil), heavy...)
+	return heavy
 }
 
 // readersAbove returns the readers in the ascending list l that are > tx.

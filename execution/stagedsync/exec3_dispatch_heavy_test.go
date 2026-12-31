@@ -31,9 +31,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/chain"
@@ -316,8 +314,7 @@ func TestParallelLateHeavyTxStartsEarlyAndHandlesConflict(t *testing.T) {
 
 func newHeavyTestDB(t testing.TB, contractRaw common.Address, numTx int) kv.TemporalRwDB {
 	t.Helper()
-	dirs := datadir.New(t.TempDir())
-	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(16))
+	db := newExecTestDB(t)
 
 	seedResumeTestDB(t, db, func(putter kv.TemporalPutDel) error {
 		cAcc := accounts.NewAccount()
