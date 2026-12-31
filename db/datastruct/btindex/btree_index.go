@@ -92,7 +92,7 @@ func (c *Cursor) Close() {
 }
 
 // getter should be alive all the time of cursor usage
-// Key and value is valid until cursor.Next is called
+// Key and value stay valid after Next and Close while the file is open: the cursor never writes into a slice it returned.
 func (c *Cursor) Key() []byte {
 	return c.key
 }
@@ -615,7 +615,6 @@ func (b *BtIndex) dataLookup(di uint64, g *seg.Reader) (k, v []byte, offset uint
 }
 
 // getter should be alive all the time of cursor usage
-// Key and value is valid until cursor.Next is called
 func (b *BtIndex) newCursor(k, v []byte, d uint64, g *seg.Reader) *Cursor {
 	c := b.pool.Get().(*Cursor)
 	c.ef = b.ef
