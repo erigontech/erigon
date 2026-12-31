@@ -88,7 +88,13 @@ func newPoolWithBlobTxn(t *testing.T, fork string) (context.Context, *TxPool, *T
 }
 
 func TestValidationCellsServedByGetBlobs(t *testing.T) {
-	ctx, pool, slot, txns := newPoolWithBlobTxn(t, "Amsterdam")
+	for _, fork := range []string{"Osaka", "Amsterdam"} {
+		t.Run(fork, func(t *testing.T) { testValidationCellsServedByGetBlobs(t, fork) })
+	}
+}
+
+func testValidationCellsServedByGetBlobs(t *testing.T, fork string) {
+	ctx, pool, slot, txns := newPoolWithBlobTxn(t, fork)
 	reasons, err := pool.AddLocalTxns(ctx, txns)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
@@ -117,7 +123,13 @@ func TestValidationCachesNoCellsOnBlobHashMismatch(t *testing.T) {
 }
 
 func TestPooledBlobSidecarReuse(t *testing.T) {
-	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks["Amsterdam"])
+	for _, fork := range []string{"Osaka", "Amsterdam"} {
+		t.Run(fork, func(t *testing.T) { testPooledBlobSidecarReuse(t, fork) })
+	}
+}
+
+func testPooledBlobSidecarReuse(t *testing.T, fork string) {
+	ctx, pool, poolDB, _ := newTestPool(t, testforks.Forks[fork])
 	key, keyErr := crypto.GenerateKey()
 	require.NoError(t, keyErr)
 	sender := crypto.PubkeyToAddress(key.PublicKey)
@@ -210,14 +222,6 @@ func TestPooledLegacySidecarReuseStopsAtOsaka(t *testing.T) {
 	reasons, err := pool.processRemoteBatch(ctx)
 	require.NoError(t, err)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
-}
-
-func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {
-	ctx, pool, _, txns := newPoolWithBlobTxn(t, "Osaka")
-	reasons, err := pool.AddLocalTxns(ctx, txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
-	require.Zero(t, pool.blobs.cells.Len(), "cells cached before Amsterdam, where no getBlobs version serves them")
 }
 
 func TestValidationCachesNoCellsForRejectedTxn(t *testing.T) {

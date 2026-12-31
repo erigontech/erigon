@@ -1682,7 +1682,6 @@ func (p *TxPool) addedBlobs(txn *TxnSlot, penalty senderPenalty) uint64 {
 
 // validateBlobSidecar verifies the sidecar against the transaction using the active fork's
 // proof rules. Fork checks use atomic flags, so verification can run without the pool lock.
-// From Amsterdam onward, callers can collect the derived cells in cellsByHash.
 func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpoolcfg.DiscardReason {
 	blobHashes := txn.GetBlobHashes()
 	blobCount := len(blobHashes)
@@ -1720,7 +1719,7 @@ func (p *TxPool) validateBlobSidecar(txn *TxnSlot, cellsByHash blobCells) txpool
 		if err != nil {
 			return txpoolcfg.UnmatchedBlobTxExt
 		}
-		if p.isAmsterdam() && cellsByHash != nil {
+		if cellsByHash != nil {
 			for i, h := range blobHashes {
 				cellsByHash.add(h, cells[i])
 			}
@@ -1759,7 +1758,7 @@ func (p *TxPool) reusePooledSidecar(txn *TxnSlot, cells blobCells) bool {
 			return false
 		}
 	}
-	if cells != nil && p.isAmsterdam() {
+	if cells != nil {
 		// Collect cells only after the entire sidecar matches. GetBlobsV4 can
 		// derive any cells missing from the bounded cache.
 		for i, hash := range hashes {
