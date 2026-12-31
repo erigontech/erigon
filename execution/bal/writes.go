@@ -17,11 +17,9 @@
 package bal
 
 import (
+	"iter"
 	"slices"
 
-	"github.com/holiman/uint256"
-
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -38,53 +36,33 @@ func finalChangeUpTo[T indexedChange](changes []T, maxTxIndex uint32) (T, bool) 
 	return zero, false
 }
 
-// changedIn returns the latest change at or before maxTxIndex when it is after afterTxIndex.
-func changedIn[T indexedChange](changes []T, afterTxIndex int64, maxTxIndex uint32) (T, bool) {
-	change, ok := finalChangeUpTo(changes, maxTxIndex)
-	if !ok || int64(change.GetIndex()) <= afterTxIndex {
-		var zero T
-		return zero, false
-	}
-	return change, true
+func changedIn[T indexedChange](changes []T, after int64, end uint32) bool {
+	change, ok := finalChangeUpTo(changes, end)
+	return ok && int64(change.GetIndex()) > after
 }
 
-// ToWriteSet returns the latest BAL changes at or before maxTxIndex as state writes.
-func ToWriteSet(blockAccessList types.BlockAccessList, maxTxIndex uint32) *state.WriteSet {
-	return ToWriteSetAfter(blockAccessList, -1, maxTxIndex)
-}
-
-// ToWriteSetAfter is ToWriteSet limited to fields whose latest change at or before maxTxIndex is after afterTxIndex.
-func ToWriteSetAfter(blockAccessList types.BlockAccessList, afterTxIndex int64, maxTxIndex uint32) *state.WriteSet {
-	writes := &state.WriteSet{}
-	for i := range blockAccessList {
-		accountChanges := &blockAccessList[i]
-		addr := accounts.InternAddress(accountChanges.Address)
-		if balance, ok := changedIn(accountChanges.BalanceChanges, afterTxIndex, maxTxIndex); ok {
-			writes.SetBalance(addr, &state.VersionedWrite[uint256.Int]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.BalancePath}, Val: balance.Value,
-			})
-		}
-		if nonce, ok := changedIn(accountChanges.NonceChanges, afterTxIndex, maxTxIndex); ok {
-			writes.SetNonce(addr, &state.VersionedWrite[uint64]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.NoncePath}, Val: nonce.Value,
-			})
-		}
-		if code, ok := changedIn(accountChanges.CodeChanges, afterTxIndex, maxTxIndex); ok {
-			c := accounts.NewCode(code.Bytecode)
-			writes.SetCode(addr, &state.VersionedWrite[accounts.Code]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodePath}, Val: c,
-			})
-			writes.SetCodeHash(addr, &state.VersionedWrite[accounts.CodeHash]{
-				WriteHeader: state.WriteHeader{Address: addr, Path: state.CodeHashPath}, Val: c.Hash,
-			})
-		}
-		for _, slotChanges := range accountChanges.StorageChanges {
-			if change, ok := changedIn(slotChanges.Changes, afterTxIndex, maxTxIndex); ok {
-				writes.SetStorage(addr, slotChanges.Slot, &state.VersionedWrite[uint256.Int]{
-					WriteHeader: state.WriteHeader{Address: addr, Path: state.StoragePath, Key: slotChanges.Slot}, Val: change.Value,
-				})
+func ChangedKeysAfter(list types.BlockAccessList, after int64, end uint32) iter.Seq2[accounts.Address, *accounts.StorageKey] {
+	return func(yield func(accounts.Address, *accounts.StorageKey) bool) {
+		for i := range list {
+			ac := &list[i]
+			addr := accounts.InternAddress(ac.Address)
+			touched := changedIn(ac.BalanceChanges, after, end) || changedIn(ac.NonceChanges, after, end) || changedIn(ac.CodeChanges, after, end)
+			if touched && !yield(addr, nil) {
+				return
+			}
+			for j := range ac.StorageChanges {
+				slot := &ac.StorageChanges[j]
+				if !changedIn(slot.Changes, after, end) {
+					continue
+				}
+				if !touched && !yield(addr, nil) {
+					return
+				}
+				if !yield(addr, &slot.Slot) {
+					return
+				}
+				touched = true
 			}
 		}
 	}
-	return writes
 }

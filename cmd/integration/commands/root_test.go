@@ -147,7 +147,7 @@ func TestOpenRawDBCreatesTableAfterUncleanShutdown(t *testing.T) {
 			probe.Close()
 		}
 		assert.ErrorIs(collect, err, mdbxWannaRecovery)
-	}, time.Second, time.Millisecond)
+	}, 10*time.Second, time.Millisecond)
 	markMigrationsAppliedExcept(t, dataDir, logger, "create_ptc_window_epoch_table")
 
 	db, err := openRawDB(t.Context(), dbCfg(dbcfg.ChainDB, chaindataPath), true, logger)

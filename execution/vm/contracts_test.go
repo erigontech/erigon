@@ -866,6 +866,7 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 			output, cached bool
 		}{
 			{"valid", valid, true, true},
+			{"valid, 127 bytes", with(127, 0)[:127], true, true},
 			{"r not on the curve", with(64, common.LeftPadBytes([]byte{5}, 32)...), false, true},
 			{"v too low", with(63, 26), false, false},
 			{"v too high", with(63, 29), false, false},
@@ -877,6 +878,8 @@ func TestInvalidEcrecoverInputIsNotCached(t *testing.T) {
 			{"empty", nil, false, false},
 		} {
 			t.Run(fmt.Sprintf("%T/%s", p, tc.name), func(t *testing.T) {
+				_, keyed := precompileCacheKey(p)(tc.input)
+				require.Equal(t, tc.cached, keyed, "a rejected input must skip the cache lookup")
 				requireCached(t, p, tc.input, tc.output, tc.cached)
 			})
 		}

@@ -19,7 +19,9 @@ package integrity_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -35,6 +38,8 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
+	"github.com/erigontech/erigon/db/recsplit"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -42,9 +47,161 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
+func TestCheckKvisIgnoresUnpublishedFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, name := range []string{"v2.2-commitment.0-8.kv", "v2.1-commitment.0-8.kvi", "backup-commitment.7-9.kvi"} {
+		t.Run(name, func(t *testing.T) {
+			dirs, db, files := buildCacheCheckDB(t, false, 70)
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			agg.CloseFilesNoReopen()
+			src := files[0]
+			if strings.HasSuffix(name, ".kvi") {
+				src = files[1]
+			}
+			buf, err := os.ReadFile(src)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), buf, 0o600))
+			require.NoError(t, agg.ReloadFiles())
+			for _, failFast := range []bool{false, true} {
+				err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, nil, failFast, log.New())
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestCheckKvisPinnedIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	for _, badPinned := range []bool{true, false} {
+		t.Run(fmt.Sprintf("badPinned=%t", badPinned), func(t *testing.T) {
+			dirs, db, files := buildCacheCheckDB(t, false, 40)
+			require.Len(t, files, 2)
+			agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+			agg.CloseFilesNoReopen()
+			newer := files[1]
+			pinned := filepath.Join(dirs.SnapDomain, "v2.0-commitment.0-4.kvi")
+			buf, err := os.ReadFile(newer)
+			require.NoError(t, err)
+			require.NoError(t, dir.RemoveFile(newer))
+			pinnedData := bytes.Clone(buf)
+			const firstOffset = 8 + 8 + 1
+			if badPinned {
+				pinnedData[firstOffset] ^= 1
+			} else {
+				buf[firstOffset] ^= 1
+			}
+			require.NoError(t, os.WriteFile(pinned, pinnedData, 0o600))
+			require.NoError(t, agg.ReloadFiles())
+			require.NoError(t, os.WriteFile(newer, buf, 0o600))
+
+			buildTorrents(t, dirs.Snap, []string{files[0], pinned, newer})
+			logger := log.New()
+			var logs bytes.Buffer
+			logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+			cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+			require.NoError(t, err)
+			for _, failFast := range []bool{false, true} {
+				logs.Reset()
+				err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, failFast, logger)
+				if badPinned {
+					require.ErrorIs(t, err, integrity.ErrIntegrity)
+					require.ErrorContains(t, err, "offset mismatch")
+					require.ErrorContains(t, err, filepath.Base(pinned))
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotContains(t, logs.String(), filepath.Base(newer))
+			}
+			require.Equal(t, !badPinned, strings.Contains(logs.String(), "skipping (cache hit)"))
+		})
+	}
+}
+
+func TestCheckKvisUnreadableKey(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+
+	logger := log.New()
+	comp, err := seg.NewCompressor(t.Context(), "test", files[0], t.TempDir(), seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	require.NoError(t, comp.AddWord(nil))
+	require.NoError(t, comp.AddUncompressedWord(nil))
+	require.NoError(t, comp.Compress())
+	comp.Close()
+
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, LeafSize: 8, Salt: &salt,
+		TmpDir: t.TempDir(), IndexFile: files[1],
+	}, logger)
+	require.NoError(t, err)
+	require.NoError(t, idx.AddKey(nil, 0))
+	require.NoError(t, idx.Build(t.Context()))
+	idx.Close()
+
+	_, err = integrity.CheckKvi(t.Context(), files[1], files[0], statecfg.Schema.CommitmentDomain.Compression, integrity.SamplerCfg{SampleRatio: 1}, true, logger)
+	require.NoError(t, err)
+	data, err := os.ReadFile(files[0])
+	require.NoError(t, err)
+	data[len(data)-2] ^= 1
+	require.NoError(t, os.WriteFile(files[0], data, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
+}
+
+func TestCheckKvisDamagedIndex(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	path := files[1]
+	idx, err := recsplit.OpenIndex(path)
+	require.NoError(t, err)
+	total, _, ef, rice, _, _ := idx.Sizes()
+	idx.Close()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	const doubleEFHeader = 5 * 8
+	end := total - ef - doubleEFHeader
+	require.Positive(t, rice)
+	clear(data[end-rice : end])
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
+}
+
+func TestCheckKvisMissingTorrent(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 6)
+	buildTorrents(t, dirs.Snap, files[1:2])
+	buildTorrents(t, dirs.Snap, files[3:])
+	logger := log.New()
+	var logs bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logs, log.LogfmtFormat())))
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+	require.NoError(t, err)
+	for _, failFast := range []bool{true, false, false} {
+		logs.Reset()
+		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, failFast, logger)
+		require.ErrorIs(t, err, os.ErrNotExist)
+		require.ErrorContains(t, err, filepath.Base(files[0]))
+		if failFast {
+			require.NotContains(t, logs.String(), "kvi=")
+		} else {
+			require.ErrorContains(t, err, filepath.Base(files[2]))
+			require.Contains(t, logs.String(), "kvi="+filepath.Base(files[1]))
+		}
+	}
+	require.Equal(t, len(files)/2-2, strings.Count(logs.String(), "skipping (cache hit)"))
+}
+
 func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	dirs, db, files := buildCacheCheckDB(t, false)
+	dirs, db, files := buildCacheCheckDB(t, false, 80)
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer
@@ -53,23 +210,69 @@ func TestCheckKvisUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	cachePath := filepath.Join(t.TempDir(), "integrity.cache")
 	cache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
 	require.NoError(t, err)
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, cache, true, logger))
+	for _, ratio := range []float64{0, 0.5, 1} {
+		logBuffer.Reset()
+		sc := integrity.SamplerCfg{SampleRatio: ratio}
+		require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), sc, db, cache, true, logger))
+		require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+	}
 	require.NoError(t, cache.Save())
 
 	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, cache, true, logger))
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, true, logger))
 	require.Contains(t, logBuffer.String(), "skipping (cache hit)")
 
 	coldCache, err := integrity.LoadIntegrityCache(cachePath)
 	require.NoError(t, err)
 	logBuffer.Reset()
-	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{}, db, coldCache, true, logger))
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, coldCache, true, logger))
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+
+	saved, err := os.ReadFile(cachePath)
+	require.NoError(t, err)
+	legacy := bytes.ReplaceAll(saved, []byte("CommitmentKvi.offsets\t"), []byte("CommitmentKvi\t"))
+	require.Contains(t, string(legacy), "CommitmentKvi\t")
+	require.NoError(t, os.WriteFile(cachePath, legacy, 0o600))
+	legacyCache, err := integrity.PrepareIntegrityCache(t.Context(), cachePath, dirs.Snap, true, logger)
+	require.NoError(t, err)
+	logBuffer.Reset()
+	require.NoError(t, integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, legacyCache, true, logger))
+	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
+}
+
+func TestCheckKvisCachesSuccessfulFiles(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs, db, files := buildCacheCheckDB(t, false, 70)
+	require.GreaterOrEqual(t, len(files), 4)
+	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
+	agg.CloseFilesNoReopen()
+	index, err := os.ReadFile(files[len(files)-1])
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(files[1], index, 0o600))
+	require.NoError(t, agg.ReloadFiles())
+	assertKviCacheAfterFailure(t, dirs, db, files)
+}
+
+func assertKviCacheAfterFailure(t *testing.T, dirs datadir.Dirs, db kv.TemporalRoDB, files []string) {
+	t.Helper()
+	buildTorrents(t, dirs.Snap, files)
+	logger := log.New()
+	var logBuffer bytes.Buffer
+	logger.SetHandler(log.SyncHandler(log.StreamHandler(&logBuffer, log.LogfmtFormat())))
+	cache, err := integrity.PrepareIntegrityCache(t.Context(), filepath.Join(t.TempDir(), "integrity.cache"), dirs.Snap, true, logger)
+	require.NoError(t, err)
+	for _, failFast := range []bool{true, false, false} {
+		logBuffer.Reset()
+		err = integrity.CheckCommitmentKvi(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, cache, failFast, logger)
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, filepath.Base(files[1]))
+	}
+	require.Equal(t, len(files)/2-1, strings.Count(logBuffer.String(), "skipping (cache hit)"))
 }
 
 func TestCheckCommitmentKvDerefUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))
-	dirs, db, files := buildCacheCheckDB(t, true)
+	dirs, db, files := buildCacheCheckDB(t, true, 80)
 	buildTorrents(t, dirs.Snap, files)
 	logger := log.New()
 	var logBuffer bytes.Buffer
@@ -92,10 +295,9 @@ func TestCheckCommitmentKvDerefUsesOnlyVerifiedCacheEntries(t *testing.T) {
 	require.NotContains(t, logBuffer.String(), "skipping (cache hit)")
 }
 
-func buildCacheCheckDB(t *testing.T, referencesInCommitmentBranches bool) (datadir.Dirs, kv.TemporalRoDB, []string) {
+func buildCacheCheckDB(t *testing.T, referencesInCommitmentBranches bool, txs uint64) (datadir.Dirs, kv.TemporalRoDB, []string) {
 	t.Helper()
 	const stepSize = uint64(10)
-	const txs = 80
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithStepSize(stepSize))
 	agg := db.(state.HasAgg).Agg().(*state.Aggregator)
