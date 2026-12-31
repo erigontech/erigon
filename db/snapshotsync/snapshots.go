@@ -1744,22 +1744,30 @@ func (s *BaseRoSnapshots) RemoveOverlaps(onDelete func(l []string) error) error 
 		s.logger.Warn("[snapshots] could not sweep leftover .tmp files", "err", err)
 	}
 
-	entries, err := dir.ReadDir(s.dir)
-	if err != nil {
-		s.logger.Warn("[snapshots] could not read directory for covered indexes", "err", err)
-	}
-	orphaned := slices.DeleteFunc(coveredIdx, func(idx snaptype.FileInfo) bool {
-		if err != nil || idx.To < idx.From {
-			return true
-		}
-		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
-		return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
-			matched, _ := filepath.Match(mask, e.Name())
-			return matched && filepath.Ext(e.Name()) != ".torrent"
-		})
-	})
-	s.removeOrphanedIdx(append(supersededIdx, orphaned...))
+	s.removeOrphanedIdx(supersededIdx, coveredIdx)
 	return nil
+}
+
+// The newer index may have disappeared or become unreadable during the seeder callback.
+func hasUsableIndexReplacement(idx *snaptype.FileInfo, names []string) bool {
+	if idx.To < idx.From {
+		return false
+	}
+	mask := snaptype.IdxFileMask(idx.From, idx.To, idx.TypeString)
+	path, ver, found, err := version.MatchVersionedFile(mask, names, idx.Dir())
+	if err != nil || !found || !ver.Greater(idx.Version) {
+		return false
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	index, err := recsplit.OpenIndex(path)
+	if err != nil {
+		return false
+	}
+	index.Close()
+	return true
 }
 
 // RemoveOwnTmpFiles unlinks leftover .tmp files of this collection's own types, leaving those of
@@ -1796,12 +1804,23 @@ func (s *BaseRoSnapshots) ownsTmpFile(path string) bool {
 	return s.HasType(fileInfo.Type)
 }
 
-// removeOrphanedIdx unlinks the superseded index files neither a dirty segment nor a pinned
-// retired one has open. The read lock spans the unlink, or openSegments could reopen one.
-func (s *BaseRoSnapshots) removeOrphanedIdx(superseded []snaptype.FileInfo) {
-	if len(superseded) == 0 {
+// The read lock spans the replacement check and unlink so openSegments cannot reopen a candidate.
+func (s *BaseRoSnapshots) removeOrphanedIdx(superseded, covered []snaptype.FileInfo) {
+	if len(superseded) == 0 && len(covered) == 0 {
 		return
 	}
+	entries, err := dir.ReadDir(s.dir)
+	if err != nil {
+		s.logger.Warn("[snapshots] could not read directory for index cleanup", "err", err)
+		return
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if !e.IsDir() {
+			names = append(names, e.Name())
+		}
+	}
+
 	s.dirtyLock.RLock()
 	defer s.dirtyLock.RUnlock()
 
@@ -1823,12 +1842,32 @@ func (s *BaseRoSnapshots) removeOrphanedIdx(superseded []snaptype.FileInfo) {
 	}
 	s.forEachRetired(hold)
 
-	orphans := make([]string, 0, len(superseded))
+	hasSegment := func(idx *snaptype.FileInfo) bool {
+		if idx.To < idx.From {
+			return true
+		}
+		mask := snaptype.SegmentFileMask(idx.From, idx.To, idx.Type.Enum()) + "*"
+		return slices.ContainsFunc(names, func(name string) bool {
+			matched, _ := filepath.Match(mask, name)
+			return matched && filepath.Ext(name) != ".torrent"
+		})
+	}
+	orphans := make([]string, 0, len(superseded)+len(covered))
+	for i := range covered {
+		idx := &covered[i]
+		if _, ok := held[idx.Path]; !ok && !hasSegment(idx) {
+			orphans = append(orphans, idx.Path)
+		}
+	}
 	for i := range superseded {
-		if _, ok := held[superseded[i].Path]; ok {
+		idx := &superseded[i]
+		if _, ok := held[idx.Path]; ok {
 			continue
 		}
-		orphans = append(orphans, superseded[i].Path)
+		if hasSegment(idx) && !hasUsableIndexReplacement(idx, names) {
+			continue
+		}
+		orphans = append(orphans, idx.Path)
 	}
 	removeOldFiles(orphans) // pairs each file with its .torrent, as reclamation does
 }

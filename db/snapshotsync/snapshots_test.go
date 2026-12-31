@@ -1216,6 +1216,57 @@ func TestRemoveOverlaps_CrossingTypeString(t *testing.T) {
 	require.Equal(4, len(list))
 }
 
+func TestRemoveOverlapsRechecksReplacementIndex(t *testing.T) {
+	for _, change := range []string{"unchanged", "missing", "empty", "truncated", "symlink"} {
+		t.Run(change, func(t *testing.T) {
+			logger := log.New()
+			dir := t.TempDir()
+			headers := snaptype2.Enums.Headers
+			createTestSegmentFile(t, 0, 500_000, headers, dir, version.V1_0, logger)
+			oldIdx := filepath.Join(dir, snaptype.IdxFileName(version.V1_0, 0, 500_000, headers.String()))
+			newIdx := filepath.Join(dir, snaptype.IdxFileName(version.V1_1, 0, 500_000, headers.String()))
+			data, err := os.ReadFile(oldIdx)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(newIdx, data, 0o644))
+
+			s := NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+			defer s.Close()
+			require.NoError(t, s.RemoveOverlaps(func(names []string) error {
+				require.Equal(t, []string{filepath.Base(oldIdx)}, names)
+				switch change {
+				case "missing":
+					return dir2.RemoveFile(newIdx)
+				case "empty":
+					return os.Truncate(newIdx, 0)
+				case "truncated":
+					return os.Truncate(newIdx, 1)
+				case "symlink":
+					require.NoError(t, dir2.RemoveFile(newIdx))
+					return os.Symlink(oldIdx, newIdx)
+				}
+				return nil
+			}))
+
+			want := oldIdx
+			if change == "unchanged" {
+				require.NoFileExists(t, oldIdx)
+				want = newIdx
+			} else {
+				require.FileExists(t, oldIdx)
+				if change != "missing" {
+					require.NoError(t, dir2.RemoveFile(newIdx))
+				}
+			}
+			require.NoError(t, s.OpenFolder())
+			view := s.View()
+			defer view.Close()
+			seg, ok := view.Segment(snaptype2.Headers, 0)
+			require.True(t, ok)
+			require.Equal(t, want, seg.Src().Index().FilePath())
+		})
+	}
+}
+
 func TestRemoveOverlapsKeepsSecondIdxTheSurvivorResolvesTo(t *testing.T) {
 	logger := log.New()
 	dir := t.TempDir()
