@@ -228,6 +228,31 @@ func checkMempoolWarmupHead(tx kv.TemporalTx, hash common.Hash, height uint64) e
 	return nil
 }
 
+func newWarmupEVM(ctx context.Context, tx kv.TemporalTx, reader dbservices.CanonicalReader, config *chain.Config, engine rules.EngineReader, header *types.Header, ts *state.TransactionState) *vm.EVM {
+	blockHash := func(number uint64) (common.Hash, error) {
+		hash, _, err := reader.CanonicalHash(ctx, tx, number)
+		return hash, err
+	}
+	blockCtx := protocol.NewEVMBlockContext(header, blockHash, engine, accounts.InternAddress(header.Coinbase), config)
+	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
+	evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
+	return evm
+}
+
+func applyWarmupMessage(ctx context.Context, evm *vm.EVM, ts *state.TransactionState, msg *types.Message, gp *protocol.GasPool) error {
+	evm.Reset(protocol.NewEVMTxContext(msg), ts)
+	stop := context.AfterFunc(ctx, evm.Cancel)
+	// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
+	_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
+	if !stop() {
+		return ctx.Err()
+	}
+	if errors.Is(applyErr, protocol.ErrExecPanic) {
+		return applyErr
+	}
+	return ts.StateReadError()
+}
+
 func (bra *BlockReadAheader) warmMempoolTxns(
 	ctx context.Context, db kv.TemporalRoDB, reader dbservices.CanonicalReader,
 	config *chain.Config, engine rules.EngineReader, child *types.Header, headHash common.Hash, txns types.Transactions, seen mapset.Set[[32]byte], v3Paths *mempoolV3Paths, total *mempoolWarmupStats,
@@ -276,13 +301,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			ts := state.New(state.NewReaderV3(getter))
 			defer ts.Close()
 			ts.WithTxContext(child.Number.Uint64(), 0)
-			blockHash := func(number uint64) (common.Hash, error) {
-				hash, _, err := reader.CanonicalHash(workerCtx, tx, number)
-				return hash, err
-			}
-			blockCtx := protocol.NewEVMBlockContext(child, blockHash, engine, accounts.InternAddress(child.Coinbase), config)
-			evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
-			evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
+			evm := newWarmupEVM(workerCtx, tx, reader, config, engine, child, ts)
 			gp := protocol.NewGasPool(0, 0)
 
 			for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
@@ -309,17 +328,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 					}
 				}
 				gp.Reset(child.GasLimit, txn.GetBlobGas())
-				evm.Reset(protocol.NewEVMTxContext(msg), ts)
-				stop := context.AfterFunc(workerCtx, evm.Cancel)
-				// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
-				_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
-				if !stop() {
-					return workerCtx.Err()
-				}
-				if errors.Is(applyErr, protocol.ErrExecPanic) {
-					return applyErr
-				}
-				if err := ts.StateReadError(); err != nil {
+				if err := applyWarmupMessage(workerCtx, evm, ts, msg, gp); err != nil {
 					return err
 				}
 			}

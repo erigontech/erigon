@@ -175,11 +175,10 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 		name      string
 		contracts []runAheadContract
 		accounts  int
-		slots     int
 	}{
-		{"slots of one loop", slotLoopContracts(), 0, runAheadItems - 1},
-		{"slots named by slots", indexedSlotContracts(), 0, runAheadItems - 1},
-		{"calls to clones", cloneLoopContracts(), runAheadItems + 3 - runAheadAccountReads, runAheadItems - 1},
+		{"slots of one loop", slotLoopContracts(), 0},
+		{"slots named by slots", indexedSlotContracts(), 0},
+		{"calls to clones", cloneLoopContracts(), runAheadItems + 3 - runAheadAccountReads},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, tc.contracts)
@@ -203,7 +202,7 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 			}))
 			close(queue)
 			<-done
-			require.Equal(t, tc.slots, asked[kv.StorageDomain])
+			require.Equal(t, runAheadItems-1, asked[kv.StorageDomain])
 			require.Equal(t, tc.accounts, asked[kv.AccountsDomain])
 			require.LessOrEqual(t, codeReads, runAheadAccountReads, "a guessed account must use the code of its source")
 		})

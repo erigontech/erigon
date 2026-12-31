@@ -40,9 +40,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
-	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/execution/vm"
-	"github.com/erigontech/erigon/execution/vm/evmtypes"
 )
 
 const (
@@ -274,19 +271,13 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 	if !ok {
 		return 0, nil
 	}
-	reader, config := bra.runAhead.reader, bra.runAhead.config
-	blockHash := func(number uint64) (common.Hash, error) {
-		hash, _, err := reader.CanonicalHash(ctx, tx, number)
-		return hash, err
-	}
+	config := bra.runAhead.config
 	getter := &runAheadGetter{cachePopulatingGetter: populating, ctx: ctx, queue: queue, asked: map[string]struct{}{}}
 	defer getter.loads.Wait()
 	ts := state.New(state.NewReaderV3(getter))
 	defer ts.Close()
 	ts.WithTxContext(header.Number.Uint64(), 0)
-	blockCtx := protocol.NewEVMBlockContext(header, blockHash, bra.runAhead.engine, accounts.InternAddress(header.Coinbase), config)
-	evm := vm.NewEVM(blockCtx, evmtypes.TxContext{}, ts, config, vm.Config{NoBAL: true})
-	evm.SetPrecompileGasCap(mempoolWarmupPrecompileGas)
+	evm := newWarmupEVM(ctx, tx, bra.runAhead.reader, config, bra.runAhead.engine, header, ts)
 	evm.ObserveSloads(func(pc uint64) { getter.pc = pc })
 	msg, err := txn.AsMessage(*types.MakeSigner(config, header.Number.Uint64(), header.Time), header.BaseFee, evm.ChainRules())
 	if err != nil {
@@ -301,16 +292,7 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 		ts.Reset()
 		ts.SetNoConflictDetection()
 		gp.Reset(header.GasLimit, txn.GetBlobGas())
-		evm.Reset(protocol.NewEVMTxContext(msg), ts)
-		stop := context.AfterFunc(ctx, evm.Cancel)
-		_, applyErr := protocol.ApplyMessage(evm, msg, gp, true, false, nil)
-		if !stop() {
-			return rounds, ctx.Err()
-		}
-		if errors.Is(applyErr, protocol.ErrExecPanic) {
-			return rounds, applyErr
-		}
-		if err := ts.StateReadError(); err != nil {
+		if err := applyWarmupMessage(ctx, evm, ts, msg, gp); err != nil {
 			return rounds, err
 		}
 		if len(getter.asked) == asked {
