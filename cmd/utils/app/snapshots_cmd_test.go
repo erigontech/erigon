@@ -2174,6 +2174,10 @@ func TestIntegrityCodeHashLatest(t *testing.T) {
 	closeDB()
 
 	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--seed", "1"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "CodeHashLatest: account")
+
 	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--failFast=false", "--seed", "1"})
 	require.ErrorIs(t, err, integrity.ErrIntegrity)
 	require.ErrorContains(t, err, "CodeHashLatest: found 2 problem(s)")

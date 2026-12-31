@@ -299,6 +299,16 @@ func TestStorageKeptAfterDestroyNotRecreated(t *testing.T) {
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
 		require.ErrorContains(t, err, "found 1 problem(s)")
 	})
+	t.Run("history reported before latest", func(t *testing.T) {
+		db := buildDestroyedContract(t, 25, 29)
+		err := integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, true, 6, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "absent in the latest state")
+
+		err = integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, true, 0, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "destroyed at txNum 15")
+	})
 	t.Run("never wiped", func(t *testing.T) {
 		db := buildDestroyedContract(t, 15, 20)
 		err := integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, true, 0, log.New())
