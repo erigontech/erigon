@@ -80,7 +80,7 @@ func (s *TopicSubscriptionsTestSuite) TearDownTest() {
 }
 
 func (s *TopicSubscriptionsTestSuite) TestNewTopicSubscriptions() {
-	ts := NewTopicSubscriptions(context.Background(), s.mockP2P)
+	ts := NewTopicSubscriptions(s.T().Context(), s.mockP2P)
 	s.NotNil(ts)
 	s.NotNil(ts.subs)
 	s.Equal(s.mockP2P, ts.p2p)

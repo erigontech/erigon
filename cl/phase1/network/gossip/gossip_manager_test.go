@@ -630,11 +630,13 @@ type subscribeUpcomingTopicsTestSuite struct {
 	ctrl      *gomock.Controller
 	mockClock *eth_clock.MockEthereumClock
 	host      host.Host
+	cancel    context.CancelFunc
 }
 
 // SetupTest is called before each test method
 func (s *subscribeUpcomingTopicsTestSuite) SetupTest() {
-	ctx := context.Background()
+	var ctx context.Context
+	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ctrl = gomock.NewController(s.T())
 	s.mockClock = eth_clock.NewMockEthereumClock(s.ctrl)
 
@@ -690,6 +692,9 @@ func (s *subscribeUpcomingTopicsTestSuite) SetupTest() {
 func (s *subscribeUpcomingTopicsTestSuite) TearDownTest() {
 	if s.gm != nil {
 		s.gm.Close()
+	}
+	if s.cancel != nil {
+		s.cancel()
 	}
 	if s.host != nil {
 		s.host.Close()
