@@ -291,7 +291,6 @@ func New(
 		}
 	}
 
-	dirs := stack.Config().Dirs
 	blobsFromSlot := caplinConfig.Retention.Sidecars.Slot
 	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
 	if embeddedCaplin {
@@ -304,7 +303,7 @@ func New(
 			chain = ""
 		}
 		var err error
-		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, dirs, chain, &caplinConfig, beaconCfg, false, logger)
+		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, stack.Config().Dirs, chain, &caplinConfig, beaconCfg, false, logger)
 		if err != nil {
 			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
 		}
@@ -326,6 +325,8 @@ func New(
 			logger.Info("KZG crypto context ready", "took", time.Since(t))
 		}()
 	}
+
+	dirs := stack.Config().Dirs
 
 	tmpdir := dirs.Tmp
 	if err := RemoveContents(tmpdir); err != nil { // clean it on startup
