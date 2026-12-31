@@ -1029,13 +1029,17 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
-		cutOff func(f *ForkChoiceStore, parentRoot, parentHash common.Hash)
+		cutOff func(v *viabilityTree, parent, child common.Hash)
 	}{
-		{name: "parent payload is invalid", cutOff: func(f *ForkChoiceStore, parentRoot, parentHash common.Hash) {
-			f.RecordGloasPayloadResult(parentRoot, &cltypes.Eth1Block{BlockHash: parentHash}, execution_client.PayloadStatusInvalidated, nil)
+		{name: "parent payload is invalid", cutOff: func(v *viabilityTree, parent, _ common.Hash) {
+			v.store.RecordGloasPayloadResult(parent, &cltypes.Eth1Block{BlockHash: parent}, execution_client.PayloadStatusInvalidated, nil)
 		}},
-		{name: "parent envelope is rejected", cutOff: func(f *ForkChoiceStore, parentRoot, _ common.Hash) {
-			f.RejectEnvelope(parentRoot)
+		{name: "parent payload is invalid and the block is pruned", cutOff: func(v *viabilityTree, parent, child common.Hash) {
+			v.store.RecordGloasPayloadResult(parent, &cltypes.Eth1Block{BlockHash: parent}, execution_client.PayloadStatusInvalidated, nil)
+			delete(v.graph.blocks, child)
+		}},
+		{name: "parent envelope is rejected", cutOff: func(v *viabilityTree, parent, _ common.Hash) {
+			v.store.RejectEnvelope(parent)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1054,16 +1058,13 @@ func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
 					Payload:         &cltypes.Eth1Block{BlockHash: root, ParentHash: v.graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash},
 				}})
 			}
-			_, childHeld := v.store.GetGossipEnvelope(childRoot)
-			_, emptyChildHeld := v.store.GetGossipEnvelope(emptyChildRoot)
-			require.True(t, childHeld && emptyChildHeld)
+			requireGossipEnvelope(t, v.store, childRoot, true)
+			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
 
-			tc.cutOff(v.store, parentRoot, v.graph.blocks[parentRoot].Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash)
+			tc.cutOff(v, parentRoot, childRoot)
 
-			_, childHeld = v.store.GetGossipEnvelope(childRoot)
-			_, emptyChildHeld = v.store.GetGossipEnvelope(emptyChildRoot)
-			require.False(t, childHeld)
-			require.True(t, emptyChildHeld, "the block does not build on the parent payload")
+			requireGossipEnvelope(t, v.store, childRoot, false)
+			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
 		})
 	}
 }

@@ -490,30 +490,36 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 }
 
 func TestExecutionPayloadServiceHoldsEnvelopeOnlyWithMatchingBlobHashes(t *testing.T) {
-	for _, matching := range []bool{true, false} {
-		t.Run(fmt.Sprintf("matching=%t", matching), func(t *testing.T) {
+	blockRoot := common.Hash{1}
+	block := newTestGloasBlock(100, 7)
+	bid := block.Block.Body.SignedExecutionPayloadBid.Message
+	bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
+	for _, tc := range []struct {
+		name       string
+		blobHashes []common.Hash
+		held       bool
+	}{
+		{name: "matching hashes", blobHashes: bid.VersionedHashes(), held: true},
+		{name: "different hashes", blobHashes: []common.Hash{{2}}},
+		{name: "no blob transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			service, fcu := setupExecutionPayloadService(t)
-			blockRoot := common.Hash{1}
-			block := newTestGloasBlock(100, 7)
-			bid := block.Block.Body.SignedExecutionPayloadBid.Message
-			bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
 			fcu.Blocks[blockRoot] = block
-			blobHashes := bid.VersionedHashes()
-			if !matching {
-				blobHashes[0] = common.Hash{2}
-			}
-			raw, err := types.MarshalTransactionsBinary(types.Transactions{&types.BlobTx{
-				DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}},
-				BlobVersionedHashes:   blobHashes,
-			}})
-			require.NoError(t, err)
 			envelope := newTestSignedEnvelope(100, blockRoot, 7)
-			envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+			if tc.blobHashes != nil {
+				raw, err := types.MarshalTransactionsBinary(types.Transactions{&types.BlobTx{
+					DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}},
+					BlobVersionedHashes:   tc.blobHashes,
+				}})
+				require.NoError(t, err)
+				envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+			}
 
 			require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
 			_, held := fcu.GetGossipEnvelope(blockRoot)
-			require.Equal(t, matching, held)
+			require.Equal(t, tc.held, held)
 			requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 7)
 		})
 	}

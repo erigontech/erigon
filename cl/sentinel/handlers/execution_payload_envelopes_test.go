@@ -788,25 +788,20 @@ func TestExecutionPayloadEnvelopesByRootServesGossipEnvelopeWhenReadFails(t *tes
 }
 
 func TestExecutionPayloadEnvelopesByRootLogsPeerWithoutEnvelope(t *testing.T) {
-	for _, withRebuilder := range []bool{true, false} {
-		t.Run(fmt.Sprintf("withRebuilder=%t", withRebuilder), func(t *testing.T) {
-			c, cfg, roots, rebuilder := newRootHistoryHandler(t)
-			clear(rebuilder.envelopes)
-			if !withRebuilder {
-				c.envelopeRebuilder = nil
-			}
-			records := make(chan *log.Record, 2)
-			previous := log.Root().GetHandler()
-			log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
-				return r.Msg == "[Sentinel] execution payload envelope not served"
-			}, log.ChannelHandler(records)))
-			t.Cleanup(func() { log.Root().SetHandler(previous) })
+	c, cfg, roots, rebuilder := newRootHistoryHandler(t)
+	clear(rebuilder.envelopes)
+	records := make(chan *log.Record, 2)
+	previous := log.Root().GetHandler()
+	log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		return r.Msg == "[Sentinel] execution payload envelope not served"
+	}, log.ChannelHandler(records)))
+	t.Cleanup(func() { log.Root().SetHandler(previous) })
 
-			require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[:1]))
+	for _, c.envelopeRebuilder = range []EnvelopeRebuilder{rebuilder, nil} {
+		require.Empty(t, runRootHistoryRequest(t, c, cfg, roots[:1]))
 
-			require.Len(t, records, 1)
-			require.Equal(t, []any{"blockRoot", roots[0], "peer", peer.ID("history-peer").String()}, (<-records).Ctx)
-		})
+		require.Len(t, records, 1)
+		require.Equal(t, []any{"blockRoot", roots[0], "peer", peer.ID("history-peer").String()}, (<-records).Ctx)
 	}
 }
 
