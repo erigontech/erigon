@@ -54,7 +54,7 @@ func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
 	if offset+size < length { // slice fully inside memory
 		return memoryCopy(m, offset, size), nil
 	}
-	paddingNeeded := offset + size - length
+	paddingNeeded := offset + size - max(length, offset)
 	if paddingNeeded > memoryPadLimit {
 		return nil, fmt.Errorf("reached limit for padding memory slice: %d", paddingNeeded)
 	}

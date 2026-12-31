@@ -1014,7 +1014,11 @@ func (do *dbObj) GetState(addrSlice goja.Value, hashSlice goja.Value) goja.Value
 		return nil
 	}
 	hash := accounts.InternKey(common.BytesToHash(h))
-	outValue, _ := do.ts.GetState(addr, hash)
+	outValue, err := do.ts.GetState(addr, hash)
+	if err != nil {
+		do.vm.Interrupt(err)
+		return nil
+	}
 	res, err := do.toBuf(do.vm, outValue.PaddedBytes(32))
 	if err != nil {
 		do.vm.Interrupt(err)

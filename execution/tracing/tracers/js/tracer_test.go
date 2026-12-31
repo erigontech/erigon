@@ -920,3 +920,31 @@ func TestStopEndsSignerRecovery(t *testing.T) {
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, timeout.Error())
 }
+
+type storageReadErrReader struct{ *state.NoopReader }
+
+func (storageReadErrReader) ReadAccountData(accounts.Address) (*accounts.Account, error) {
+	return &accounts.Account{}, nil
+}
+
+func (storageReadErrReader) ReadAccountStorage(accounts.Address, accounts.StorageKey) (uint256.Int, bool, error) {
+	return uint256.Int{}, false, errors.New("storage read failed")
+}
+
+func TestGetStateStopsTheTraceOnAReadError(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		value: null,
+		storageAccess: function(addr, slot, db) { this.value = toHex(db.getState(addr, slot)); },
+		fault: function() {},
+		result: function() { return this.value; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	ts := state.New(storageReadErrReader{state.NewNoopReader()})
+	t.Cleanup(ts.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.OnStorageAccess(addr, accounts.InternKey(common.Hash{}))
+	_, err = tracer.GetResult()
+	require.ErrorContains(t, err, "storage read failed")
+}
