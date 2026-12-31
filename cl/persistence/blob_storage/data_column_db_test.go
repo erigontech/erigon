@@ -3,6 +3,7 @@ package blob_storage
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -790,6 +791,42 @@ func TestDataColumnStorePartialPruneStillRejectsLateWrites(t *testing.T) {
 	exists, err := storage.ColumnSidecarExists(t.Context(), subdivisionSlot-1, root, 0)
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestDataColumnStoreCloseRejectsLateChanges(t *testing.T) {
+	const slot = 1000
+	root := common.Hash{1}
+	closedStore := func(t *testing.T) (*dataColumnStorageImpl, afero.Fs) {
+		storage, fs, _ := setupTestDataColumnStorage(t)
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(slot, 0)))
+		impl := storage.(*dataColumnStorageImpl)
+		impl.Close()
+		return impl, fs
+	}
+
+	t.Run("write", func(t *testing.T) {
+		storage, fs := closedStore(t)
+		_, file := storage.path(slot, root, 1)
+
+		err := storage.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1))
+
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		exists, err := afero.Exists(fs, file)
+		require.NoError(t, err)
+		assert.False(t, exists, "a closed store created a column file")
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		storage, fs := closedStore(t)
+		_, file := storage.path(slot, root, 0)
+
+		err := storage.RemoveColumnSidecars(t.Context(), slot, root, 0)
+
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		exists, err := afero.Exists(fs, file)
+		require.NoError(t, err)
+		assert.True(t, exists, "a closed store removed a column file")
+	})
 }
 
 func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {

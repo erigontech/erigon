@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -86,6 +87,64 @@ func runTest(t *testing.T, blocks []*cltypes.SignedBeaconBlock, preState, postSt
 	vt := state_accessors.NewStaticValidatorTable()
 	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
+}
+
+type cancelingBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	cancel   context.CancelFunc
+	cancelAt uint64
+	reads    int
+}
+
+func (r *cancelingBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.reads++
+	if slot < r.cancelAt {
+		return r.BeaconSnapshotReader.ReadBlockBySlot(ctx, tx, slot)
+	}
+	r.cancel()
+	return nil, nil
+}
+
+func TestIncrementBeaconStateStopsBetweenSlots(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		rotate bool
+	}{
+		{name: "first slot"},
+		{name: "after a batch rotation", rotate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks, preState, postState := tests.GetCapellaRandom()
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader := &cancelingBlockReader{BeaconSnapshotReader: tests.LoadChain(blocks, db, t), cancel: cancel}
+			syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+			require.NoError(t, syncedData.OnHeadState(postState))
+			dirs := datadir.New(t.TempDir())
+			a := NewAntiquary(ctx, nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, dirs, nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
+
+			firstSlot := preState.Slot() + 1
+			cancelAt, wantProgress := firstSlot, uint64(0)
+			if tc.rotate {
+				cancelAt, wantProgress = blocks[1].Block.Slot+1, blocks[0].Block.Slot
+				a.maxSlotsPerCommit = blocks[1].Block.Slot - firstSlot
+			}
+			reader.cancelAt = cancelAt
+
+			err := a.IncrementBeaconState(ctx, cancelAt+2)
+			require.Equal(t, int(cancelAt-firstSlot)+1, reader.reads)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				progress, err := state_accessors.GetStateProcessingProgress(tx)
+				require.Equal(t, wantProgress, progress)
+				return err
+			}))
+			files, err := filepath.Glob(filepath.Join(dirs.Tmp, "erigon-sortable-buf-*"))
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
 }
 
 func TestStateAntiquaryElectra(t *testing.T) {

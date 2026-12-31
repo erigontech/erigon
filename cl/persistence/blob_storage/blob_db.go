@@ -58,6 +58,10 @@ type BlobStore struct {
 }
 
 func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
+	return OpenBlobStore(db, fs)
+}
+
+func OpenBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)
@@ -98,6 +102,9 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		defer bs.finishWrite()
 		err := func() error {
 			defer lock.Unlock()
+			if bs.closed {
+				return io.ErrClosedPipe
+			}
 			for _, blobSidecar := range blobSidecars {
 				if _, err := bs.writeAdmitted(blobSidecar.SignedBlockHeader.Header.Slot, blockRoot, blobSidecar.Index, blobSidecar); err != nil {
 					return err

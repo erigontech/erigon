@@ -66,6 +66,7 @@ type bucketStore struct {
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
 	pruneFloor  atomic.Uint64
+	closed      bool
 	bucketLocks keyedLocks[uint64]
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows    func(roots []common.Hash) error
@@ -79,6 +80,12 @@ type bucketStore struct {
 
 func (b *bucketStore) init(fs afero.Fs) {
 	b.fs = fs
+}
+
+func (b *bucketStore) Close() {
+	b.pruneMutex.Lock()
+	defer b.pruneMutex.Unlock()
+	b.closed = true
 }
 
 // Waiters keep their key alive. Never hold the registry mutex while waiting

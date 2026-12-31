@@ -19,6 +19,7 @@ package blob_storage
 import (
 	"context"
 	"fmt"
+	"io"
 	"runtime"
 	"slices"
 	"strings"
@@ -400,6 +401,61 @@ func (c *createOrderFs) order() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.creates)
+}
+
+func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	fs := newCreateOrderFs(afero.NewMemMapFs())
+	bs := OpenBlobStore(db, fs)
+	const slot = 100
+	root, lateRoot := common.Hash{1}, common.Hash{2}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseWrite := sync.OnceFunc(func() { close(release) })
+	defer releaseWrite()
+	var once sync.Once
+	fs.hook = func(string) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- bs.WriteBlobSidecars(context.Background(), root, []*cltypes.BlobSidecar{testSidecar(slot, 0, 1)})
+	}()
+	<-entered
+
+	var count uint32
+	var countErr error
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		bs.Close()
+		count, countErr = bs.KzgCommitmentsCount(context.Background(), root)
+	}()
+	require.Eventually(t, func() bool {
+		if !bs.pruneMutex.TryRLock() {
+			return true
+		}
+		bs.pruneMutex.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond, "Close did not wait for the write in flight")
+
+	releaseWrite()
+	require.NoError(t, <-writeDone)
+	<-closed
+	require.NoError(t, countErr)
+	require.EqualValues(t, 1, count, "Close returned before the write committed its row")
+
+	err := bs.WriteBlobSidecars(t.Context(), lateRoot, []*cltypes.BlobSidecar{testSidecar(slot, 0, 2)})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	exists, err := bs.BlobSidecarExists(t.Context(), slot, lateRoot, 0)
+	require.NoError(t, err)
+	require.False(t, exists)
 }
 
 func TestBlobStoreRemoveSucceedsWhenAFileIsAlreadyGone(t *testing.T) {

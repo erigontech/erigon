@@ -163,10 +163,12 @@ func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
 			caplin.Retention.Sidecars.Distance = tc.distance
 			cfg := ClStagesCfg(t.Context(), nil, nil, clock, beacon, nil, nil, nil, nil, nil, nil,
 				datadir.New(t.TempDir()), caplin, nil, nil, nil, nil, nil)
-			t.Cleanup(func() { require.NoError(t, cfg.Close()) })
-
 			cfg.blobDownloader.Start()
 			require.Equal(t, tc.wantStart, cfg.blobDownloader.Running())
+			require.NoError(t, cfg.Close())
+			require.False(t, cfg.blobDownloader.Running())
+			cfg.blobDownloader.Start()
+			require.False(t, cfg.blobDownloader.Running())
 		})
 	}
 }

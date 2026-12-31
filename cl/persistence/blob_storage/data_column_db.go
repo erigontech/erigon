@@ -59,6 +59,10 @@ type dataColumnStorageImpl struct {
 }
 
 func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) DataColumnStorage {
+	return OpenDataColumnStore(fs, beaconChainConfig, emitters)
+}
+
+func OpenDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) *dataColumnStorageImpl {
 	impl := &dataColumnStorageImpl{
 		beaconChainConfig: beaconChainConfig,
 		emitters:          emitters,
@@ -133,6 +137,9 @@ func (s *dataColumnStorageImpl) writeColumns(blockRoot common.Hash, slot uint64,
 			return nil, nil
 		}
 		defer s.finishWrite()
+		if s.closed {
+			return nil, io.ErrClosedPipe
+		}
 		existing, created, err := s.writeMissingAdmitted(slot, blockRoot, entries)
 		key := s.columnKey(slot, blockRoot)
 		for _, i := range slices.Concat(existing, created) {
@@ -380,6 +387,11 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 		return nil
 	}
 	defer s.roots.lock(blockRoot).unlock()
+	s.pruneMutex.RLock()
+	defer s.pruneMutex.RUnlock()
+	if s.closed {
+		return io.ErrClosedPipe
+	}
 	deleted := false
 	defer func() {
 		if deleted {

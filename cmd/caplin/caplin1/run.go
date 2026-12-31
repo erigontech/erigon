@@ -132,11 +132,13 @@ func OpenCaplinDatabase(ctx context.Context,
 	if err := tx.Commit(); err != nil {
 		return nil, nil, nil, err
 	}
+	blobStorage := blob_storage.OpenBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
 	closeDBs := func() {
+		blobStorage.Close()
 		db.Close()
 		blobDB.Close()
 	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
+	return db, blobStorage, closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -487,7 +489,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
-	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	columnStorage := blob_storage.OpenDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	defer columnStorage.Close()
 	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
 	defer stopCleanup()
 	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())

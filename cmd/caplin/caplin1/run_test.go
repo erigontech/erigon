@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
@@ -453,6 +454,21 @@ func TestRunCaplinServiceWriterLock(t *testing.T) {
 		require.NoError(t, err)
 		release()
 	})
+}
+
+func TestClosedCaplinDatabaseRefusesBlobFiles(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	_, blobStorage, closeDBs, err := OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	require.NoError(t, err)
+	closeDBs()
+
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1}}
+	sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{}, header, solid.NewHashVector(cltypes.CommitmentBranchSize))
+	root := common.Hash{1}
+	require.Error(t, blobStorage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+	exists, err := blobStorage.BlobSidecarExists(t.Context(), header.Header.Slot, root, sidecar.Index)
+	require.NoError(t, err)
+	require.False(t, exists, "closed Caplin database left a blob file")
 }
 
 func TestRunCaplinServiceRejectsUnknownNetwork(t *testing.T) {
