@@ -38,15 +38,13 @@ permissions:
   pull-requests: write
 
 jobs:
-  # Docs-only detection lives in changes.yml so every workflow that needs it
-  # shares one implementation. Outputs: code / docs_site / pq.
   changes:
     uses: ./.github/workflows/changes.yml
     permissions:
       contents: read
 
   lint:
-    if: needs.changes.outputs.code != 'false'
+    if: needs.changes.outputs.lint != 'false'
     needs: [changes]
     uses: ./.github/workflows/lint.yml
 

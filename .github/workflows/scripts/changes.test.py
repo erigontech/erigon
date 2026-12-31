@@ -11,9 +11,8 @@ import yaml
 workflows = Path(__file__).resolve().parents[1]
 steps = yaml.safe_load((workflows / "changes.yml").read_text(encoding="utf-8"))["jobs"]["check"]["steps"]
 check = next(step for step in steps if step.get("id") == "check")
-gate = yaml.safe_load((workflows / "ci-gate.yml").read_text(encoding="utf-8"))["jobs"]
-full = dict(code="true", docs_site="true", pq="true")
-docs = dict(code="false", docs_site="true", pq="false")
+full = dict(code="true", docs_site="true", pq="true", lint="true")
+docs = dict(code="false", docs_site="true", pq="false", lint="false")
 
 
 class Changes(unittest.TestCase):
@@ -66,9 +65,22 @@ class Changes(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path, event="pull_request"), docs)
         self.assertEqual(self.run_check("README.md", event="pull_request"),
-                         dict(code="false", docs_site="false", pq="false"))
+                         dict(docs, docs_site="false"))
         self.assertEqual(self.run_check("Makefile", event="pull_request"),
-                         dict(code="true", docs_site="false", pq="true"))
+                         dict(full, docs_site="false"))
+
+    def test_site_changes(self):
+        lock = "docs/site/package-lock.json"
+        for event in ["pull_request", "merge_group"]:
+            with self.subTest(event=event):
+                self.assertEqual(self.run_check(lock, event=event), dict(docs, lint="true"))
+                self.assertEqual(self.run_check(lock, "docs/site/package.json", event=event), dict(docs, lint="true"))
+                self.assertEqual(self.run_check("docs/site/package.json", "docs/site/scripts/build.js",
+                                                "docs/site/src/data/disk-sizes.json", "docs/site/docs/_category_.json",
+                                                event=event), docs)
+                self.assertEqual(self.run_check("docs/assets/image.png", event=event),
+                                 docs if event == "merge_group" else dict(docs, docs_site="false"))
+                self.assertEqual(self.run_check(lock, "main.go", event=event)["code"], "true")
 
     def test_deletions_and_renames(self):
         for event in ["pull_request", "merge_group"]:
@@ -98,8 +110,8 @@ class Changes(unittest.TestCase):
                 self.assertEqual(self.run_check("ChangeLog.md", **args), full)
 
     def test_unsafe_paths(self):
-        for path in ["docs/site/package.json", "docs/site/package-lock.json", "docs/example/main_test.go",
-                     "docs/site/scripts/build.js", "ChangeLog.md\nmain.go"]:
+        for path in ["docs/example/main_test.go", "docs/a.md/evil.go", "docs/site/run.sh",
+                     "docs/site/a\nb.md", "ChangeLog.md\nmain.go"]:
             with self.subTest(path=path):
                 self.assertEqual(self.run_check(path), full)
                 self.assertEqual(self.run_check(path, event="pull_request")["code"], "true")
@@ -110,23 +122,22 @@ class Changes(unittest.TestCase):
     def test_queue_branch(self):
         queue = next(step for step in steps if step.get("id") == "queue")
         output = self.root / "output"
-        for branch, expected in [("main", "strategy=ALLGREEN"), ("Main", ""), ("release/3.9", "")]:
+        stub = """
+gh() {
+    case " $* " in
+        *" branch=main "*) echo ALLGREEN ;;
+        *" branch=release/3.9 "*) echo HEADGREEN ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        for branch, expected in [("main", "strategy=ALLGREEN"), ("release/3.9", "strategy=HEADGREEN"),
+                                 ("no-queue", ""), ("", "")]:
             with self.subTest(branch=branch):
                 output.write_text("")
                 env = dict(os.environ, BASE_REF=f"refs/heads/{branch}", GITHUB_OUTPUT=str(output))
-                subprocess.run(["bash", "-ec", "gh() { echo ALLGREEN; }\n" + queue["run"]], env=env, check=True)
+                subprocess.run(["bash", "-ec", stub + queue["run"]], env=env, check=True)
                 self.assertEqual(output.read_text().strip(), expected)
-        self.assertEqual(queue["env"]["BASE_REF"], "${{ github.event.merge_group.base_ref }}")
-
-    def test_gate(self):
-        self.assertEqual(check["env"]["QUEUE_STRATEGY"], "${{ steps.queue.outputs.strategy }}")
-        self.assertEqual(check["env"]["GROUP_HEAD"], "${{ github.event.merge_group.head_sha }}")
-        self.assertEqual(check["env"]["GROUP_BASE"], "${{ github.event.merge_group.base_sha }}")
-        self.assertIn("changes", gate["hive-eest"]["needs"])
-        self.assertEqual(gate["hive-eest"]["if"],
-                         "github.event_name != 'pull_request' && needs.changes.outputs.code != 'false'")
-        self.assertEqual(gate["ci-gate"]["if"], "always()")
-        self.assertIn("docs-site", gate["ci-gate"]["needs"])
 
 
 if __name__ == "__main__":

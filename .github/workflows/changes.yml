@@ -9,6 +9,9 @@ on:
       docs_site:
         description: "Run site and generated documentation checks"
         value: ${{ jobs.check.outputs.docs_site }}
+      lint:
+        description: "Run lint for code or the docs site lockfile"
+        value: ${{ jobs.check.outputs.lint }}
       pq:
         description: "Run post-quantum cryptography checks"
         value: ${{ jobs.check.outputs.pq }}
@@ -23,6 +26,7 @@ jobs:
     outputs:
       code: ${{ steps.check.outputs.code }}
       docs_site: ${{ steps.check.outputs.docs_site }}
+      lint: ${{ steps.check.outputs.lint }}
       pq: ${{ steps.check.outputs.pq }}
     steps:
       - uses: actions/checkout@v7
@@ -39,9 +43,9 @@ jobs:
           BASE_REF: ${{ github.event.merge_group.base_ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$BASE_REF" == refs/heads/main ]] && strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
-            -f query='query($owner:String!, $repo:String!) {
-              repository(owner:$owner, name:$repo) { mergeQueue(branch:"main") { configuration { mergingStrategy } } }
+          if [[ "$BASE_REF" == refs/heads/?* ]] && strategy=$(gh api graphql -F owner='{owner}' -F repo='{repo}' \
+            -f branch="${BASE_REF#refs/heads/}" -f query='query($owner:String!, $repo:String!, $branch:String!) {
+              repository(owner:$owner, name:$repo) { mergeQueue(branch:$branch) { configuration { mergingStrategy } } }
             }' --jq .data.repository.mergeQueue.configuration.mergingStrategy); then
             echo "strategy=$strategy" >> "$GITHUB_OUTPUT"
           fi
@@ -57,7 +61,7 @@ jobs:
           import re
           import subprocess
 
-          full = True, True, True
+          full = True, True, True, True
 
           def classify():
               event = os.environ["GITHUB_EVENT_NAME"]
@@ -76,20 +80,22 @@ jobs:
               if not raw.endswith(b"\0"):
                   return full
               fields = raw[:-1].split(b"\0")
-              code = site = pq = False
+              code = site = pq = lockfile = False
               for header, path in zip(fields[::2], fields[1::2], strict=True):
                   regular = header.startswith((b":100644 100644 ", b":000000 100644 ", b":100644 000000 "))
-                  doc = re.fullmatch(rb"docs/.+\.mdx?|(?:docs/site/static/)?llms(?:-full)?\.txt|"
+                  doc = re.fullmatch(rb"docs/.+|llms(?:-full)?\.txt|"
                                      rb"[^/\n]+\.md|\.claude/rules/branch-naming\.md", path)
-                  code |= not (regular and doc)
+                  code |= not (regular and doc) or path.endswith((b".go", b".sh"))
+                  lockfile |= path == b"docs/site/package-lock.json"
                   site |= path.startswith(b"docs/site/") or path in {b"llms.txt", b"llms-full.txt"}
                   pq |= path.startswith(b"cl/crypto/pq/") or path in {
                       b".github/workflows/test-cl-crypto-pq.yml", b"Makefile", b"go.mod",
                       b".golangci.yml", b"golangci-lint.mod", b"golangci-lint.sum",
                   }
               if event == "merge_group":
-                  return code, True, code
-              return code, site, pq
+                  site = True
+                  pq = code
+              return code, site, pq, code or lockfile
 
           try:
               result = classify()
@@ -97,5 +103,5 @@ jobs:
               print(f"Full CI requested because of {error}")
               result = full
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              for key, value in zip(("code", "docs_site", "pq"), result):
+              for key, value in zip(("code", "docs_site", "pq", "lint"), result, strict=True):
                   print(f"{key}={str(value).lower()}", file=output)
