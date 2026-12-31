@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestVerifyIsReadOnlyAcrossChurnRounds(t *testing.T) {
@@ -75,7 +76,7 @@ func testVerifyReadOnlyChurn(t *testing.T, seed int64) {
 		want, err := NewTrie(reference).Process(ops)
 		require.NoError(t, err)
 		updateChurnState(state, ops)
-		spec := [32]byte(eip8297.StateRootWithHash(entriesFromOps(churnEntries(state)), eip8297.SelectedHash()))
+		spec := [32]byte(pbtfixtures.StateRootWithHash(entriesFromOps(churnEntries(state)), eip8297.SelectedHash()))
 		require.Equal(t, [32]byte(want), root, "reference mismatch at batch %d", batch)
 		require.Equal(t, spec, root, "spec mismatch at batch %d", batch)
 		require.NoError(t, trie.Verify(), "verify after batch %d", batch)

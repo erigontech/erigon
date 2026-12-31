@@ -54,7 +54,7 @@ func openPBTState(ctx context.Context, dirs datadir.Dirs, settings *dbstate.Erig
 	return agg, nil
 }
 
-func verifyPBTRows(ctx context.Context, rawDB, folderDB kv.RwDB, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, what string, logger log.Logger) (common.Hash, error) {
+func verifyPBTRows(ctx context.Context, rawDB, folderDB kv.RwDB, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, what string, workers int, logger log.Logger) (common.Hash, error) {
 	agg, err := openPBTState(ctx, dirs, settings, folderDB, logger)
 	if err != nil {
 		return common.Hash{}, err
@@ -70,7 +70,7 @@ func verifyPBTRows(ctx context.Context, rawDB, folderDB kv.RwDB, dirs datadir.Di
 		return common.Hash{}, err
 	}
 	defer tx.Rollback()
-	root, err := dbstate.VerifyPBinDomainRoot(ctx, tx, agg, domain)
+	root, err := dbstate.VerifyPBinDomainRoot(ctx, tx, agg, domain, workers)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("%s: %w", what, err)
 	}

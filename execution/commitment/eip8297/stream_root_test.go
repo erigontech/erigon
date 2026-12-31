@@ -29,6 +29,7 @@ import (
 	"lukechampine.com/blake3"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestStreamRootBuilderMatchesReference(t *testing.T) {
@@ -48,13 +49,13 @@ func TestStreamRootBuilderMatchesReference(t *testing.T) {
 						if i == len(corpus.entries)/2 {
 							root, err := builder.RootHash()
 							require.NoError(t, err)
-							require.Equal(t, StateRootWithHash(corpus.entries[:i], sum), root)
+							require.Equal(t, pbtfixtures.StateRootWithHash(corpus.entries[:i], sum), root)
 						}
 						require.NoError(t, builder.Add(entry.Key, entry.Value))
 					}
 					root, err := builder.RootHash()
 					require.NoError(t, err)
-					require.Equal(t, StateRootWithHash(corpus.entries, sum), root)
+					require.Equal(t, pbtfixtures.StateRootWithHash(corpus.entries, sum), root)
 				})
 			}
 		})
@@ -116,23 +117,29 @@ func TestStreamRootBuilderRejectsInvalidLeaves(t *testing.T) {
 	}
 }
 
-func streamRootEntries() []Entry {
-	states := make([]State, 0, 258)
+func streamRootEntries() []pbtfixtures.Entry {
+	var entries []pbtfixtures.Entry
+	add := func(key []byte, value [ValueLength]byte) {
+		entries = append(entries, pbtfixtures.Entry{Key: key, Value: value[:]})
+	}
+	addAccount := func(address []byte, nonce uint64, balance *uint256.Int, code []byte) {
+		basic, err := EncodeBasicData(nonce, balance, uint64(len(code)))
+		if err != nil {
+			panic(err)
+		}
+		codeHash := keccak.Sum256(code)
+		add(TreeKeyAccount(address, BasicDataLeafKey), basic)
+		add(TreeKeyAccount(address, CodeHashLeafKey), CodeHashValue(codeHash))
+		for index, chunk := range ChunkifyCode(code) {
+			add(TreeKeyCodeChunk(codeHash, index), chunk)
+		}
+	}
 	for i := range 2 {
 		address := referenceAddress(uint64(100 + i))
-		var balance uint256.Int
-		balance.SetUint64(uint64(i + 1))
-		states = append(states, State{
-			Address: address,
-			Nonce:   uint64(i + 1),
-			Balance: balance,
-			Slots: map[string][]byte{
-				string(referenceSlot(0)):   {byte(i + 1)},
-				string(referenceSlot(64)):  {byte(i + 2)},
-				string(referenceSlot(256)): {byte(i + 3)},
-			},
-			Code: []byte{byte(i + 1), 0x01, 0x02},
-		})
+		addAccount(address, uint64(i+1), uint256.NewInt(uint64(i+1)), []byte{byte(i + 1), 0x01, 0x02})
+		for j, slot := range []uint64{0, 64, 256} {
+			add(TreeKeyStorage(address, referenceSlot(slot)), EncodeStorageValue([]byte{byte(i + j + 1)}))
+		}
 	}
 	for chunks := 1; chunks <= 256; chunks++ {
 		code := make([]byte, chunks*ChunkDataLen)
@@ -142,30 +149,30 @@ func streamRootEntries() []Entry {
 				code[i] = 1
 			}
 		}
-		states = append(states, State{Address: referenceAddress(uint64(1000 + chunks)), Code: code})
+		addAccount(referenceAddress(uint64(1000+chunks)), 0, new(uint256.Int), code)
 	}
-	return sortStreamEntries(EmbedState([][]State{states}))
+	return sortStreamEntries(entries)
 }
 
-func streamRootLongKeys() []Entry {
+func streamRootLongKeys() []pbtfixtures.Entry {
 	key := bytes.Repeat([]byte{0xaa}, maxReferenceKeyLength)
 	next := slices.Clone(key)
 	next[len(next)-1] ^= 1
-	return []Entry{
+	return []pbtfixtures.Entry{
 		{Key: []byte{0}, Value: streamRootValue(1)},
 		{Key: key, Value: streamRootValue(2)},
 		{Key: next, Value: streamRootValue(3)},
 	}
 }
 
-func streamRootCorpora(entries []Entry) []struct {
+func streamRootCorpora(entries []pbtfixtures.Entry) []struct {
 	name    string
-	entries []Entry
+	entries []pbtfixtures.Entry
 } {
 	long := streamRootLongKeys()
 	corpora := []struct {
 		name    string
-		entries []Entry
+		entries []pbtfixtures.Entry
 	}{
 		{name: "all zones and code stems", entries: entries},
 		{name: "single leaf", entries: entries[:1]},
@@ -177,21 +184,21 @@ func streamRootCorpora(entries []Entry) []struct {
 	}
 	rnd := rand.New(rand.NewSource(0x8297))
 	for range 8 {
-		selected := make([]Entry, 1+rnd.Intn(len(entries)))
+		selected := make([]pbtfixtures.Entry, 1+rnd.Intn(len(entries)))
 		for j, index := range rnd.Perm(len(entries))[:len(selected)] {
 			selected[j] = entries[index]
 		}
 		corpora = append(corpora, struct {
 			name    string
-			entries []Entry
+			entries []pbtfixtures.Entry
 		}{name: "random", entries: sortStreamEntries(selected)})
 	}
 	return corpora
 }
 
-func sortStreamEntries(entries []Entry) []Entry {
+func sortStreamEntries(entries []pbtfixtures.Entry) []pbtfixtures.Entry {
 	entries = slices.Clone(entries)
-	slices.SortFunc(entries, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(entries, func(a, b pbtfixtures.Entry) int { return bytes.Compare(a.Key, b.Key) })
 	return entries
 }
 

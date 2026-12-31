@@ -198,7 +198,8 @@ func (t *Trie) replaceSubtreeRow(row *rowNode, prefix *eip8297.Bitpath, result p
 	}
 	if row.path.BitLen == prefix.BitLen {
 		if row.parent == nil {
-			return t.replaceRootDescriptor(*prefix, result) == nil, nil
+			err := t.replaceRootDescriptor(*prefix, result)
+			return err == nil, err
 		}
 		return t.replaceRowCell(row.parent, row.parentSlot, prefix, result)
 	}

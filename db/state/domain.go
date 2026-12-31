@@ -2003,7 +2003,7 @@ func (dt *DomainRoTx) DebugRangeLatestFromFiles(fromKey, toKey []byte, limit int
 	return dt.debugRangeLatestFromFiles(fromKey, toKey, limit, false, 0)
 }
 
-func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upperBits int16) (map[uint64][]uint64, []uint64, map[string][]byte, error) {
+func (dt *DomainRoTx) DebugRangeLatestVerifyData(ctx context.Context, roTx kv.Tx, rootKey []byte, upperBits int16, workers int) (map[uint64][]uint64, []uint64, map[string][]byte, error) {
 	if !dt.d.Accessors.Has(statecfg.AccessorHashMap) {
 		return nil, nil, nil, nil
 	}
@@ -2013,13 +2013,18 @@ func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upp
 		end           uint64
 	}
 	data := make([]fileData, len(dt.files))
-	scan := func(fileIndex int) {
+	scan := func(ctx context.Context, fileIndex int) error {
 		reader := dt.dataReader(dt.files[fileIndex].src.decompressor)
 		reader.Reset(0)
 		result := fileData{prefixOffsets: make(map[uint64]uint64), upperRows: make(map[string][]byte)}
 		var keyBuf, valueBuf []byte
 		var offset uint64
-		for reader.HasNext() {
+		for rows := 0; reader.HasNext(); rows++ {
+			if rows%1024 == 0 {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+			}
 			currentOffset := offset
 			key, _ := reader.Next(keyBuf[:0])
 			keyBuf = key
@@ -2041,12 +2046,16 @@ func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upp
 		}
 		result.end = offset
 		data[fileIndex] = result
+		return nil
 	}
-	var group sync.WaitGroup
+	group, scanCtx := errgroup.WithContext(ctx)
+	group.SetLimit(max(workers, 1))
 	for fileIndex := range data {
-		group.Go(func() { scan(fileIndex) })
+		group.Go(func() error { return scan(scanCtx, fileIndex) })
 	}
-	group.Wait()
+	if err := group.Wait(); err != nil {
+		return nil, nil, nil, err
+	}
 	prefixOffsets := make(map[uint64][]uint64)
 	fileEnds := make([]uint64, len(data))
 	upperRows := make(map[string][]byte)
@@ -2072,14 +2081,17 @@ func (dt *DomainRoTx) DebugRangeLatestVerifyData(roTx kv.Tx, rootKey []byte, upp
 		}
 	}
 	if roTx != nil {
-		if err := dt.debugVerifyUpperRowsFromDB(roTx, rootKey, upperBits, upperRows); err != nil {
+		if err := dt.debugVerifyUpperRowsFromDB(ctx, roTx, rootKey, upperBits, upperRows); err != nil {
 			return nil, nil, nil, err
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
 	}
 	return prefixOffsets, fileEnds, upperRows, nil
 }
 
-func (dt *DomainRoTx) debugVerifyUpperRowsFromDB(roTx kv.Tx, rootKey []byte, upperBits int16, upperRows map[string][]byte) error {
+func (dt *DomainRoTx) debugVerifyUpperRowsFromDB(ctx context.Context, roTx kv.Tx, rootKey []byte, upperBits int16, upperRows map[string][]byte) error {
 	isUpper := func(key []byte) bool {
 		if bytes.Equal(key, rootKey) {
 			return true
@@ -2087,7 +2099,12 @@ func (dt *DomainRoTx) debugVerifyUpperRowsFromDB(roTx kv.Tx, rootKey []byte, upp
 		path, err := eip8297.DecodeBitPath(key)
 		return err == nil && path.BitLen < upperBits
 	}
+	rows := 0
 	return dt.walkLatestInDB(nil, nil, roTx, func(key, value []byte) bool {
+		if rows%1024 == 0 && ctx.Err() != nil {
+			return false
+		}
+		rows++
 		if isUpper(key) {
 			if len(value) == 0 {
 				delete(upperRows, string(key))

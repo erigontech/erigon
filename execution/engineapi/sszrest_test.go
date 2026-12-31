@@ -1387,6 +1387,23 @@ func TestSSZRESTPayloadWitnessOmittedWhenNotValid(t *testing.T) {
 	require.Nil(t, witness)
 }
 
+func TestSSZRESTPayloadWitnessRejectsPBTBeforeInsertion(t *testing.T) {
+	cfg := allForksConfig()
+	cfg.BinaryTrieTime = common.NewUint64(500)
+	payload := engine_types.NewExecutionPayloadSSZ(clparams.GloasVersion)
+	payload.Timestamp = 500
+	payload.BlockAccessList = &hexutil.Bytes{0xc0}
+	body, err := encodeNewPayloadEnvelope(clparams.GloasVersion, payload, common.Hash{}, nil)
+	require.NoError(t, err)
+	srv := newTestEngineServer(cfg, true)
+	rec := httptest.NewRecorder()
+	srv.SSZRESTHandler().ServeHTTP(rec, newSSZRequest(t.Context(), http.MethodPost, "/engine/v1/payloads/witness", "amsterdam", body))
+
+	require.Equal(t, http.StatusNotImplemented, rec.Code)
+	require.Equal(t, problemUnsupportedWitness, problemType(t, rec))
+	require.Contains(t, rec.Body.String(), "binary-trie")
+}
+
 func TestSSZRESTNewPayloadRejectsExcessTransactionsBeforeDecoding(t *testing.T) {
 	const txCount = 10_000
 	var tx bytes.Buffer

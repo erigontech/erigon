@@ -428,7 +428,7 @@ func rebuildCommitmentFromScratch(t *testing.T, db kv.TemporalRwDB, agg *state.A
 	require.NoError(t, err)
 
 	ctx := t.Context()
-	finalRoot, _, err := state.RebuildCommitmentFiles(ctx, db, &rawdbv3.TxNums, log.New(), rebuildFiles, state.RebuildTarget{})
+	finalRoot, err := state.RebuildCommitmentFiles(ctx, db, &rawdbv3.TxNums, log.New(), rebuildFiles)
 	require.NoError(t, err)
 	require.NotEmpty(t, finalRoot)
 	require.NotEqual(t, empty.RootHash[:], finalRoot)

@@ -90,7 +90,7 @@ func BenchmarkPBinVerifyWorkers(b *testing.B) {
 			for b.Loop() {
 				tx, err := run.db.BeginTemporalRo(b.Context()) //nolint:gocritic
 				require.NoError(b, err)
-				_, err = state.VerifyPBinDomainRoot(b.Context(), tx, run.agg, kv.CommitmentBinDomain)
+				_, err = state.VerifyPBinDomainRoot(b.Context(), tx, run.agg, kv.CommitmentBinDomain, 0)
 				tx.Rollback()
 				require.NoError(b, err)
 			}

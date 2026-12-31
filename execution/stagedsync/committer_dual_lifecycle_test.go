@@ -41,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -55,7 +56,7 @@ func dualCalculatorTest(t *testing.T) (kv.TemporalRwDB, kv.TemporalRwTx, *execct
 
 func assertPBinEngineIdentity(t *testing.T, tx kv.TemporalTx) {
 	t.Helper()
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
 }
 
 func TestDualCalculatorUsesHexCollectorWithBinarySelected(t *testing.T) {
@@ -126,7 +127,7 @@ func TestStoppedShadowIsDiscardedWithCalculator(t *testing.T) {
 	first := &commitmentCalculator{roTx: tx, doms: doms}
 	first.stopShadowDomain(kv.CommitmentBinDomain)
 	second := &commitmentCalculator{roTx: tx, doms: doms}
-	require.False(t, second.ShadowDomainStopped(kv.CommitmentBinDomain))
+	require.False(t, second.domainStopped(kv.CommitmentBinDomain))
 }
 
 type dualReplayContext struct {
@@ -153,7 +154,7 @@ func TestDualCompletionDiscardsFailedBinaryFold(t *testing.T) {
 	require.Equal(t, []byte{4}, result.canonicalRoot)
 	require.Nil(t, result.shadowRoot)
 	require.Zero(t, backend.writes)
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentBinDomain))
+	require.True(t, cc.domainStopped(kv.CommitmentBinDomain))
 }
 
 func TestDualCompletionDoesNotReplayShadowAfterCanonicalFailure(t *testing.T) {
@@ -186,8 +187,27 @@ func TestDualCompletionStopsShadowOnReplayError(t *testing.T) {
 			require.Equal(t, 1, backend.writes)
 			require.NotNil(t, result.canonicalRoot)
 			require.Nil(t, result.shadowRoot)
-			require.True(t, cc.ShadowDomainStopped(shadow))
+			require.True(t, cc.domainStopped(shadow))
 		})
+	}
+}
+
+func TestDualCompletionReturnsReplayCancellation(t *testing.T) {
+	for _, canonical := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
+			t.Run(canonical.String()+"/"+cause.Error(), func(t *testing.T) {
+				shadow := otherCommitmentDomain(canonical)
+				buffered := commitmentdb.NewBufferedPatriciaContext(&dualReplayContext{err: fmt.Errorf("replay: %w", cause)})
+				require.NoError(t, buffered.PutBranch([]byte{1}, []byte{2}, nil))
+				cc := &commitmentCalculator{}
+				_, err := cc.finishDualFolds(canonical, shadow, []dualFoldResult{
+					{domain: kv.CommitmentDomain, root: []byte{3}},
+					{domain: kv.CommitmentBinDomain, root: []byte{4}},
+				}, &commitmentFoldArm{buffered: buffered})
+				require.ErrorIs(t, err, cause)
+				require.False(t, cc.domainStopped(shadow))
+			})
+		}
 	}
 }
 
@@ -200,7 +220,7 @@ func TestDualCompletionReturnsShadowCancellation(t *testing.T) {
 				{domain: kv.CommitmentBinDomain, err: fmt.Errorf("fold: %w", cause)},
 			}, &commitmentFoldArm{})
 			require.ErrorIs(t, err, cause)
-			require.False(t, cc.ShadowDomainStopped(kv.CommitmentBinDomain))
+			require.False(t, cc.domainStopped(kv.CommitmentBinDomain))
 		})
 	}
 }

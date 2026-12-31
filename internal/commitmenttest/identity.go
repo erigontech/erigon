@@ -14,13 +14,14 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package pbt
+package commitmenttest
 
 import (
 	"fmt"
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 )
 
 type StoredRecord struct {
@@ -44,7 +45,7 @@ func validateStoredRecord(i int, key, value []byte) error {
 	if len(value) == 0 || commitment.IsCommitmentStateKey(key) {
 		return nil
 	}
-	if _, err := DecodeRecord(key, value); err != nil {
+	if _, err := pbt.DecodeRecord(key, value); err != nil {
 		return fmt.Errorf("stored record %d key %x: %w", i, key, err)
 	}
 	return nil

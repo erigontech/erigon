@@ -445,8 +445,7 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 	if endTxNum < baseTxNum {
 		return nil, fmt.Errorf("pbin resume range writer: end txNum %d is before base txNum %d", endTxNum, baseTxNum)
 	}
-	stepSize := aggregator.StepSize()
-	if stepSize == 0 {
+	if aggregator.StepSize() == 0 {
 		return nil, fmt.Errorf("pbin resume range writer: step size is zero")
 	}
 	at := aggregator.BeginFilesRo()
@@ -460,37 +459,6 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 			return nil, fmt.Errorf("pbin resume range writer: target %s file range %d-%d is past selected base txNum %d", domain, file.StartRootNum(), file.EndRootNum(), baseTxNum)
 		}
 	}
-	writer := &PBinRangeWriter{
-		aggregator:   aggregator,
-		domain:       domain,
-		endTxNum:     endTxNum,
-		leafStamp:    endTxNum,
-		maxOps:       pbinRangeWriterMaxOps,
-		maxBytes:     pbinRangeWriterMaxBytes,
-		workers:      dbg.PBTWorkers,
-		stateInFiles: true,
-		resume:       true,
-	}
-	var files kv.VisibleFiles
-	useBaseFiles := len(baseState) == 0
-	if useBaseFiles {
-		state, found, _, end, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
-		if err != nil {
-			return nil, fmt.Errorf("pbin resume range writer: read base state: %w", err)
-		}
-		if !found || end < baseTxNum {
-			return nil, fmt.Errorf("pbin resume range writer: base domain %s has no state at txNum %d", domain, baseTxNum)
-		}
-		baseState, baseStateEnd = state, end
-	} else {
-		files = pbinAccountFiles(at.Files(kv.AccountsDomain))
-		if len(files) == 0 {
-			files = baseFiles
-		}
-		if baseStateEnd == 0 {
-			baseStateEnd = files.EndRootNum()
-		}
-	}
 	if len(baseState) < 16 {
 		return nil, fmt.Errorf("pbin resume range writer: target %s state is invalid", domain)
 	}
@@ -498,60 +466,34 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 	if stateTx > baseTxNum {
 		return nil, fmt.Errorf("pbin resume range writer: target %s state is past selected base txNum %d at %d", domain, baseTxNum, stateTx)
 	}
-	if !useBaseFiles && baseStateEnd <= baseTxNum {
+	if baseStateEnd <= baseTxNum {
 		return nil, fmt.Errorf("pbin resume range writer: base domain %s has no state at txNum %d", domain, baseTxNum)
 	}
-	if len(sourceRanges) != 0 {
-		if err := pbinValidateResumeBaseRanges(baseFiles, sourceRanges, baseTxNum); err != nil {
-			return nil, err
-		}
-		writer.resumeSourceLayout = true
-		writer.ranges = make([]pbinRange, 0, len(sourceRanges))
-		for _, span := range sourceRanges {
-			if span[1] > baseTxNum {
-				if err := writer.addRange(span[0], span[1]); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if len(writer.ranges) == 0 {
-			return nil, fmt.Errorf("pbin resume range writer: source commitment ranges end at or before selected base txNum %d", baseTxNum)
-		}
-		return writer, nil
+	if err := pbinValidateResumeBaseRanges(baseFiles, sourceRanges, baseTxNum); err != nil {
+		return nil, err
 	}
-	start := baseStateEnd
-	writer.ranges = make([]pbinRange, 0, max(1, len(files)))
-	for _, file := range files {
-		fileStart, fileEnd := file.StartRootNum(), file.EndRootNum()
-		if fileEnd <= start {
-			continue
-		}
-		fileStart = max(fileStart, start)
-		fileEnd = max(fileEnd, fileStart+stepSize)
-		if fileEnd > endTxNum {
-			fileEnd = (endTxNum + stepSize) / stepSize * stepSize
-		}
-		if fileEnd <= fileStart {
-			continue
-		}
-		if err := writer.addRange(fileStart, fileEnd); err != nil {
-			return nil, err
-		}
+	writer := &PBinRangeWriter{
+		aggregator:         aggregator,
+		domain:             domain,
+		endTxNum:           endTxNum,
+		leafStamp:          endTxNum,
+		maxOps:             pbinRangeWriterMaxOps,
+		maxBytes:           pbinRangeWriterMaxBytes,
+		workers:            dbg.PBTWorkers,
+		stateInFiles:       true,
+		resume:             true,
+		resumeSourceLayout: true,
+		ranges:             make([]pbinRange, 0, len(sourceRanges)),
 	}
-	if len(writer.ranges) == 0 {
-		end := max(endTxNum+1, start+stepSize)
-		if err := writer.addRange(start, ((end+stepSize-1)/stepSize)*stepSize); err != nil {
-			return nil, err
-		}
-	}
-	if !useBaseFiles {
-		last := writer.ranges[len(writer.ranges)-1].end
-		if last < endTxNum+1 {
-			end := ((endTxNum + 1 + stepSize - 1) / stepSize) * stepSize
-			if err := writer.addRange(last, end); err != nil {
+	for _, span := range sourceRanges {
+		if span[1] > baseTxNum {
+			if err := writer.addRange(span[0], span[1]); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if len(writer.ranges) == 0 {
+		return nil, fmt.Errorf("pbin resume range writer: source commitment ranges end at or before selected base txNum %d", baseTxNum)
 	}
 	return writer, nil
 }
@@ -740,22 +682,18 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 			state = bytes.Clone(data)
 			return nil
 		}
-		rangeIndex := len(w.ranges) - 1
-		if stamps != nil {
-			stamp, ok := stamps[string(key)]
-			if !ok {
-				return fmt.Errorf("pbin range writer: row %x has no leaf stamp", key)
+		stamp, ok := stamps[string(key)]
+		if !ok {
+			return fmt.Errorf("pbin range writer: row %x has no leaf stamp", key)
+		}
+		if w.checkStamp != nil {
+			if err := w.checkStamp(key, stamp); err != nil {
+				return err
 			}
-			if w.checkStamp != nil {
-				if err := w.checkStamp(key, stamp); err != nil {
-					return err
-				}
-			}
-			var rangeErr error
-			rangeIndex, rangeErr = w.rangeForStamp(stamp)
-			if rangeErr != nil {
-				return rangeErr
-			}
+		}
+		rangeIndex, rangeErr := w.rangeForStamp(stamp)
+		if rangeErr != nil {
+			return rangeErr
 		}
 		route, collectErr := w.ranges[rangeIndex].rows.collect(key, data)
 		if collectErr != nil {
@@ -774,31 +712,17 @@ func (w *PBinRangeWriter) WriteAtBlock(ctx context.Context, tx kv.TemporalTx, do
 		}
 		return nil
 	}
-	var pipeline *pbinFoldPipeline
-	var cancel context.CancelFunc
-	if !w.resume || w.resumeSourceLayout {
-		pipeline = newPBinFoldPipeline(ctx, compute, process, w.pipelineHook)
-		cancel = pipeline.cancel
-	}
+	pipeline := newPBinFoldPipeline(ctx, compute, process, w.pipelineHook)
 	batchIndex := 0
 	visit := func(batch []pbt.Op, stamps []uint64, lookahead [][]byte, final bool) error {
 		foldProgress.Add(1)
 		index := batchIndex
 		batchIndex++
-		if pipeline != nil {
-			return pipeline.submitBatch(batch, stamps, lookahead, final, index)
-		}
-		current := &pbinFoldBatch{batch: batch, lookahead: lookahead, final: final}
-		if err := compute(ctx, current); err != nil {
-			return err
-		}
-		return process(current)
+		return pipeline.submitBatch(batch, stamps, lookahead, final, index)
 	}
-	err := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, cancel, visit, leaves)
-	if pipeline != nil {
-		if pipelineErr := pipeline.close(); err == nil {
-			err = pipelineErr
-		}
+	err := pbinForEachLeafBatch(w.aggregator.Dirs().Tmp, w.maxOps, w.maxBytes, pipeline.cancel, visit, leaves)
+	if pipelineErr := pipeline.close(); err == nil {
+		err = pipelineErr
 	}
 	if err != nil {
 		return common.Hash{}, err

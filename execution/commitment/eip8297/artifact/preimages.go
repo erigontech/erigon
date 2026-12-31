@@ -153,10 +153,10 @@ func (w *PreimageRecordWriter) Close() error {
 	if w == nil || w.slotFile == nil {
 		return nil
 	}
-	if err := preimageScratchFileFlush(w.slotWriter); err != nil {
-		return err
+	err := preimageScratchFileFlush(w.slotWriter)
+	if closeErr := w.slotFile.Close(); err == nil {
+		err = closeErr
 	}
-	err := w.slotFile.Close()
 	if removeErr := dir.RemoveFile(w.slotFile.Name()); err == nil {
 		err = removeErr
 	}

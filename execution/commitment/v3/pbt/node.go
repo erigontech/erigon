@@ -54,6 +54,7 @@ type rowNode struct {
 const (
 	rowChunkInitial = 4
 	rowChunkMax     = 64
+	arenaChunkLimit = 64
 )
 
 type rowChunk struct {
@@ -208,8 +209,8 @@ func (t *Trie) rowFromRecord(path eip8297.Bitpath, key, raw []byte, record *Reco
 	n := t.newRow(path, key, raw)
 	for slot := range n.cells {
 		if record.Cells[slot].Kind != EmptyCell {
-			cell := record.Cells[slot]
-			n.cells[slot] = rowCell{Cell: &cell, Kind: cell.Kind}
+			cell := t.newCell(record.Cells[slot])
+			n.cells[slot] = rowCell{Cell: cell, Kind: cell.Kind}
 		}
 	}
 	if refs := leafRefsOf(t.ctx, key, raw); refs != nil {

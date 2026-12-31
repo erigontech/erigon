@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func requireBucketRecord(t *testing.T, ctx *trieTestContext, address []byte) Record {
@@ -56,7 +57,7 @@ func TestTrieBucketTransitions(t *testing.T) {
 
 	root, err := NewTrie(ctx).Process([]Op{{Key: keyA, Value: valueA}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(3)},
 		{Key: keyA, Value: valueA[:]},
 	}), root)
@@ -65,7 +66,7 @@ func TestTrieBucketTransitions(t *testing.T) {
 
 	root, err = NewTrie(ctx).Process([]Op{{Key: keyB, Value: valueB}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(3)},
 		{Key: keyA, Value: valueA[:]},
 		{Key: keyB, Value: valueB[:]},
@@ -74,7 +75,7 @@ func TestTrieBucketTransitions(t *testing.T) {
 
 	root, err = NewTrie(ctx).Process([]Op{{Key: keyB}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(3)},
 		{Key: keyA, Value: valueA[:]},
 	}), root)
@@ -83,7 +84,7 @@ func TestTrieBucketTransitions(t *testing.T) {
 
 	root, err = NewTrie(ctx).Process([]Op{{Key: keyA}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: account, Value: testTrieValueBytes(3)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: account, Value: testTrieValueBytes(3)}}), root)
 	_, exists = ctx.records[string(key)]
 	require.False(t, exists)
 	require.NoError(t, NewTrie(ctx).Verify())
@@ -109,7 +110,7 @@ func TestTrieBucketCollapseMovesPrefixToLastBit(t *testing.T) {
 
 	root, err := NewTrie(ctx).Process([]Op{{Key: k0}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(1)},
 		{Key: k1, Value: testTrieValueBytes(3)},
 		{Key: k2, Value: testTrieValueBytes(4)},
@@ -160,7 +161,7 @@ func TestTrieHeaderAndOverflowShareOneBatch(t *testing.T) {
 	ctx := newTrieTestContext()
 	root, err := NewTrie(ctx).Process(entries)
 	require.NoError(t, err)
-	want := eip8297.StateRoot([]eip8297.Entry{
+	want := pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(1)},
 		{Key: header, Value: testTrieValueBytes(2)},
 		{Key: overflow, Value: testTrieValueBytes(3)},

@@ -266,7 +266,7 @@ func (api *APIImpl) SimulateV1(ctx context.Context, req SimulationRequest, block
 		return nil, err
 	}
 
-	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger)
+	sharedDomains, err := newSnapshotCommitmentDomains(ctx, tx, api.logger, simulationCommitmentDomainOptions(tx, chainConfig, headers)...)
 	if err != nil {
 		return nil, err
 	}
@@ -790,7 +790,7 @@ func (s *simulator) simulateBlock(
 	// Receipts sum post-refund gas; the header takes the pre-refund block gas.
 	var gasUsed protocol.GasUsed
 
-	stateReader, minTxNum, firstMinTxNum, err := s.newStateReaderForBlock(ctx, tx, sharedDomains, blockNumber, ancestors, latest)
+	stateReader, minTxNum, firstMinTxNum, err := s.newStateReaderForBlock(ctx, tx, sharedDomains, blockNumber, header.Time, ancestors, latest)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -986,6 +986,7 @@ func (s *simulator) newStateReaderForBlock(
 	tx kv.TemporalTx,
 	sharedDomains *execctx.SharedDomains,
 	blockNumber uint64,
+	blockTime uint64,
 	ancestors []*types.Header,
 	latest bool,
 ) (state.StateReader, uint64, uint64, error) {
@@ -1016,7 +1017,7 @@ func (s *simulator) newStateReaderForBlock(
 		return nil, 0, 0, fmt.Errorf("%w: min tx: %d", state.ErrPruned, minTxNum)
 	}
 	if s.commitmentHistory {
-		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(s.canonicalCommitmentDomain(blockTime, sharedDomains))
 		if err != nil {
 			return nil, 0, 0, err
 		}
@@ -1043,6 +1044,35 @@ func (s *simulator) touchPBinStorageWipes(c *commitmentdb.SharedDomainsCommitmen
 	}
 }
 
+func simulationCommitmentDomainOptions(tx kv.TemporalTx, chainConfig *chain.Config, headers []*types.Header) []execctx.SharedDomainOption {
+	if len(headers) == 0 {
+		return nil
+	}
+	provider, ok := tx.AggTx().(interface{ CommitmentDomains() []kv.Domain })
+	if !ok || !slices.Contains(provider.CommitmentDomains(), kv.CommitmentBinDomain) {
+		return nil
+	}
+	firstBinary := chainConfig.IsBinaryTrie(headers[0].Time)
+	lastBinary := chainConfig.IsBinaryTrie(headers[len(headers)-1].Time)
+	if firstBinary != lastBinary {
+		return nil
+	}
+	if firstBinary {
+		return []execctx.SharedDomainOption{execctx.WithCommitmentDomainOnly(kv.CommitmentBinDomain)}
+	}
+	if !slices.Contains(provider.CommitmentDomains(), kv.CommitmentDomain) {
+		return nil
+	}
+	return []execctx.SharedDomainOption{execctx.WithCommitmentDomainOnly(kv.CommitmentDomain)}
+}
+
+func (s *simulator) canonicalCommitmentDomain(blockTime uint64, sharedDomains *execctx.SharedDomains) kv.Domain {
+	if sharedDomains != nil && s.chainConfig.IsBinaryTrie(blockTime) && sharedDomains.GetCommitmentCtxForDomain(kv.CommitmentBinDomain) != nil {
+		return kv.CommitmentBinDomain
+	}
+	return kv.CommitmentDomain
+}
+
 // computeSimulatedStateRoot computes the stateRoot for the simulated block and sets it on the block header.
 func (s *simulator) computeSimulatedStateRoot(
 	ctx context.Context,
@@ -1055,65 +1085,52 @@ func (s *simulator) computeSimulatedStateRoot(
 	ancestors []*types.Header,
 	latest bool,
 ) error {
-	canonicalDomain := kv.CommitmentDomain
-	if s.chainConfig.IsBinaryTrie(block.Time()) && sharedDomains.GetCommitmentCtxForDomain(kv.CommitmentBinDomain) != nil {
-		canonicalDomain = kv.CommitmentBinDomain
-	}
+	canonicalDomain := s.canonicalCommitmentDomain(block.Time(), sharedDomains)
 	if latest || s.commitmentHistory {
 		foldTx := tx
 		if !latest {
 			foldTx = commitmentReconstructionView(tx)
 		}
-		for _, domain := range sharedDomains.CommitmentDomains() {
-			if p, ok := tx.AggTx().(interface {
-				IsDomainFrozen(kv.Domain) (uint64, bool)
-			}); ok {
-				if _, frozen := p.IsDomainFrozen(domain); frozen && domain != canonicalDomain {
-					continue
+		if p, ok := foldTx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok && p.CommitmentDomainStopped(canonicalDomain) {
+			return fmt.Errorf("simulation commitment domain %s is stopped", canonicalDomain)
+		}
+		commitmentCtx := sharedDomains.GetCommitmentCtxForDomain(canonicalDomain)
+		if commitmentCtx == nil {
+			return fmt.Errorf("simulation commitment domain %s is unavailable", canonicalDomain)
+		}
+		commitTxNum := minTxNum
+		if !latest {
+			if len(ancestors) == 0 || s.canonicalCommitmentDomain(ancestors[len(ancestors)-1].Time, sharedDomains) != canonicalDomain {
+				commitmentCtx.SetHistoryStateReader(tx, firstMinTxNum)
+				var err error
+				commitTxNum, _, err = commitmentCtx.SeekCommitment(ctx, foldTx)
+				if err != nil {
+					return err
 				}
 			}
-			if p, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok && p.CommitmentDomainStopped(domain) {
-				if domain == canonicalDomain {
-					return fmt.Errorf("simulation commitment domain %s is stopped", domain)
+			if len(ancestors) != 0 {
+				commitTxNum = minTxNum - 1
+			}
+			commitmentCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum))
+		}
+		if commitmentCtx != sharedDomains.GetCommitmentCtx() || commitmentCtx.Trie().Variant() == commitment.VariantBinPatriciaTrie {
+			for address, locations := range touchedKeys {
+				addressValue := address.Value()
+				commitmentCtx.TouchKey(kv.AccountsDomain, string(addressValue[:]), nil)
+				commitmentCtx.TouchKey(kv.CodeDomain, string(addressValue[:]), nil)
+				for _, location := range locations {
+					locationValue := location.Value()
+					key := string(addressValue[:]) + string(locationValue[:])
+					commitmentCtx.TouchKey(kv.StorageDomain, key, nil)
 				}
-				continue
-			}
-			commitmentCtx := sharedDomains.GetCommitmentCtxForDomain(domain)
-			commitTxNum := minTxNum
-			if !latest {
-				if len(ancestors) == 0 {
-					commitmentCtx.SetHistoryStateReader(tx, minTxNum)
-					var err error
-					commitTxNum, _, err = commitmentCtx.SeekCommitment(ctx, foldTx)
-					if err != nil {
-						return err
-					}
-				} else {
-					commitTxNum = minTxNum - 1
-				}
-				commitmentCtx.SetStateReader(newHistoryCommitmentOnlyReader(tx, sharedDomains, firstMinTxNum+1, firstMinTxNum))
-			}
-			if commitmentCtx != sharedDomains.GetCommitmentCtx() || commitmentCtx.Trie().Variant() == commitment.VariantBinPatriciaTrie {
-				for address, locations := range touchedKeys {
-					addressValue := address.Value()
-					commitmentCtx.TouchKey(kv.AccountsDomain, string(addressValue[:]), nil)
-					commitmentCtx.TouchKey(kv.CodeDomain, string(addressValue[:]), nil)
-					for _, location := range locations {
-						locationValue := location.Value()
-						key := string(addressValue[:]) + string(locationValue[:])
-						commitmentCtx.TouchKey(kv.StorageDomain, key, nil)
-					}
-				}
-			}
-			s.touchPBinStorageWipes(commitmentCtx)
-			stateRoot, err := commitmentCtx.ComputeCommitment(ctx, foldTx, false, block.NumberU64(), commitTxNum, "eth_simulateV1", nil)
-			if err != nil {
-				return err
-			}
-			if domain == canonicalDomain {
-				block.HeaderNoCopy().Root = common.BytesToHash(stateRoot)
 			}
 		}
+		s.touchPBinStorageWipes(commitmentCtx)
+		stateRoot, err := commitmentCtx.ComputeCommitment(ctx, foldTx, false, block.NumberU64(), commitTxNum, "eth_simulateV1", nil)
+		if err != nil {
+			return err
+		}
+		block.HeaderNoCopy().Root = common.BytesToHash(stateRoot)
 		return nil
 	}
 

@@ -123,7 +123,7 @@ func TestTemporalUnwindRejectsConversionPointAndKeepsValue(t *testing.T) {
 	require.NoError(t, domains.Flush(t.Context(), tx))
 
 	err = tx.Unwind(t.Context(), conversionTx, nil)
-	require.ErrorIs(t, err, state.ErrConversionFloor)
+	require.ErrorIs(t, err, kv.ErrConversionFloor)
 	got, _, err := tx.GetLatest(kv.AccountsDomain, key, kv.GetLatestOptions{})
 	require.NoError(t, err)
 	require.Equal(t, value, got)

@@ -26,6 +26,8 @@ import (
 	"github.com/erigontech/erigon/common"
 )
 
+const maxReferenceKeyLength = 8192
+
 var ErrStreamRootHash = errors.New("eip8297: stream root hash function is nil")
 
 type streamRootBranch struct {

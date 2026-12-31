@@ -40,6 +40,7 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 	"github.com/erigontech/erigon/rpc"
 )
 
@@ -789,7 +790,7 @@ func TestPBinWitnessCorruptCases(t *testing.T) {
 		require.NoError(t, err)
 		encodedHash := eip8297.CodeHashValue(codeHash)
 		ctx := newPBinWitnessInputContext()
-		entries := []eip8297.Entry{{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]}, {Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: encodedHash[:]}}
+		entries := []pbtfixtures.Entry{{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]}, {Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: encodedHash[:]}}
 		root, err := pbtengine.NewTrie(ctx).Process(pbinStatelessEntriesToOps(entries))
 		require.NoError(t, err)
 		paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(t.Context(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})

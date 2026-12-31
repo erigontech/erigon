@@ -191,7 +191,7 @@ func readPBTGoldenCase(t *testing.T, name, output, hash string) pbtGoldenCase {
 func readPBTGoldenRoot(t *testing.T, files []pbtGoldenFile, hash string) common.Hash {
 	t.Helper()
 	require.Equal(t, hash, eip8297.HashSuiteName())
-	entriesByKey := make(map[string]eip8297.Entry)
+	entriesByKey := make(map[string]pbtfixtures.Entry)
 	for _, file := range files {
 		for _, row := range file.Rows {
 			key, err := hex.DecodeString(row.Key)
@@ -206,12 +206,12 @@ func readPBTGoldenRoot(t *testing.T, files []pbtGoldenFile, hash string) common.
 			for i := range record.Cells {
 				cell := &record.Cells[i]
 				if cell.Kind == pbt.LeafCell {
-					entriesByKey[string(cell.Key)] = eip8297.Entry{Key: bytes.Clone(cell.Key), Value: bytes.Clone(cell.Value[:])}
+					entriesByKey[string(cell.Key)] = pbtfixtures.Entry{Key: bytes.Clone(cell.Key), Value: bytes.Clone(cell.Value[:])}
 				}
 			}
 		}
 	}
-	entries := make([]eip8297.Entry, 0, len(entriesByKey))
+	entries := make([]pbtfixtures.Entry, 0, len(entriesByKey))
 	for _, entry := range entriesByKey {
 		entries = append(entries, entry)
 	}

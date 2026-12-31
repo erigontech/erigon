@@ -183,7 +183,7 @@ func resumePBinAtWithAbsent(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *s
 		options.TargetDB = targetDB
 		options.RangeWriterLimits = &state.PBinRangeWriterLimits{AbsentProbe: probe}
 		options.Workers = 4
-		options.Resume = &state.PBinResumeOptions{BaseTxNum: 8, SourceTxNum: endTxNum, Workers: 4, PostCancun: true}
+		options.Resume = pbinResumeOptions(t, targetAgg, 8, endTxNum, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
 	})
 }
 
@@ -191,8 +191,24 @@ func resumePBinAt(t *testing.T, sourceDB kv.TemporalRwDB, sourceAgg *state.Aggre
 	return convertPBin(t, sourceDB, sourceAgg, targetDB, targetAgg, endTxNum, func(options *state.PBinConvertOptions) {
 		options.TargetDB = targetDB
 		options.Workers = 4
-		options.Resume = &state.PBinResumeOptions{BaseTxNum: baseTxNum, SourceRanges: sourceRanges, SourceTxNum: endTxNum, Workers: 4, PostCancun: true}
+		options.Resume = pbinResumeOptions(t, targetAgg, baseTxNum, endTxNum, sourceRanges)
 	})
+}
+
+func pbinResumeBaseState(t *testing.T, agg *state.Aggregator, domain kv.Domain) ([]byte, uint64) {
+	t.Helper()
+	at := agg.BeginFilesRo()
+	defer at.Close()
+	value, found, _, end, err := at.DebugGetLatestFromFiles(domain, commitment.KeyCommitmentState, ^uint64(0))
+	require.NoError(t, err)
+	require.True(t, found)
+	return bytes.Clone(value), end
+}
+
+func pbinResumeOptions(t *testing.T, targetAgg *state.Aggregator, baseTxNum, endTxNum uint64, sourceRanges [][2]uint64) *state.PBinResumeOptions {
+	t.Helper()
+	baseState, baseStateEnd := pbinResumeBaseState(t, targetAgg, kv.CommitmentDomain)
+	return &state.PBinResumeOptions{BaseTxNum: baseTxNum, BaseState: baseState, BaseStateEnd: baseStateEnd, SourceRanges: sourceRanges, SourceTxNum: endTxNum, Workers: 4}
 }
 
 func TestPBinResumeUsesWorkerAbsentView(t *testing.T) {
@@ -206,11 +222,13 @@ func TestPBinResumeUsesWorkerAbsentView(t *testing.T) {
 	require.NoError(t, err)
 	activityBefore := run.activity.Load()
 
-	resume, err := state.NewPBinRangeWriterForResume(run.agg, kv.CommitmentBinDomain, 8, 16)
+	baseState, baseStateEnd := pbinResumeBaseState(t, run.agg, kv.CommitmentBinDomain)
+	resume, err := state.NewPBinRangeWriterForResume(run.agg, kv.CommitmentBinDomain, 8, 16, baseState, baseStateEnd, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
 	require.NoError(t, err)
 	resume.SetWorkersForTest(4)
 	updated := slices.Clone(base)
 	for i := range updated {
+		updated[i].Stamp = 16
 		if i%2 == 0 {
 			updated[i].Value = make([]byte, eip8297.ValueLength)
 		}
@@ -229,7 +247,7 @@ func TestPBinResumeEmptyGapKeepsBaseRoot(t *testing.T) {
 	baseDB, baseAgg := pbinResumeDB(t, account)
 	targetDB, targetAgg := pbinResumeDB(t, account, targetFuture, targetFuture)
 	baseRoot := convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumeRoot := resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 16, nil)
+	resumeRoot := resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 16, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
 	require.Equal(t, baseRoot, resumeRoot)
 	requireResumeStateFile(t, targetAgg, 16, 24)
 	emptyRows := pbinRangeRows(t, targetAgg, 16, 24)
@@ -256,14 +274,14 @@ func TestPBinResumeDeletedSubtreeKeepsTombstones(t *testing.T) {
 	require.NoError(t, resumeAgg.BuildFiles2(t.Context(), resumeDB, 0, 2, collateAll, false))
 	targetDB, targetAgg := pbinResumeDB(t, account, account, account)
 	baseRoot := convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumeRoot := resumePBinAt(t, resumeDB, resumeAgg, targetDB, targetAgg, 8, 16, nil)
+	resumeRoot := resumePBinAt(t, resumeDB, resumeAgg, targetDB, targetAgg, 8, 16, [][2]uint64{{0, 8}, {8, 16}, {16, 24}})
 	require.NotEqual(t, baseRoot, resumeRoot)
 	require.Equal(t, eip8297.EmptyTreeHash, resumeRoot)
 	requireResumeStateFile(t, targetAgg, 16, 24)
 	var cache eip8297.DigestCache
 	headerPrefix := cache.AccountHeaderStem(account[0].address)
 	storagePrefix := cache.AccountStoragePrefix(account[0].address)
-	rows := pbinRangeRows(t, targetAgg, 16, 24)
+	rows := pbinRangeRows(t, targetAgg, 8, 16)
 	var tombstones int
 	for key, value := range rows {
 		if bytes.HasPrefix([]byte(key), headerPrefix) || bytes.HasPrefix([]byte(key), storagePrefix) {
@@ -339,7 +357,7 @@ func TestPBinResumeRejectsBasePastY(t *testing.T) {
 	writePBinLeafStreamRange(t, targetDB, 0, 32, initial)
 	require.NoError(t, targetAgg.BuildFiles2(t.Context(), targetDB, 0, 4, collateAll, false))
 	convertPBinBetween(t, baseDB, baseAgg, targetDB, targetAgg, 8)
-	resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 24, nil)
+	resumePBinAt(t, baseDB, baseAgg, targetDB, targetAgg, 8, 24, [][2]uint64{{0, 8}, {8, 16}, {16, 32}})
 	sourceTx, err := baseDB.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer sourceTx.Rollback()
@@ -356,9 +374,9 @@ func TestPBinResumeRejectsBasePastY(t *testing.T) {
 		EndTxNum:         16,
 		Hash:             eip8297.HashBytes,
 		Workers:          4,
-		Resume:           &state.PBinResumeOptions{BaseTxNum: 8, SourceTxNum: 16, PostCancun: true, Workers: 4},
+		Resume:           pbinResumeOptions(t, targetAgg, 8, 16, [][2]uint64{{0, 8}, {8, 16}}),
 	})
-	require.Error(t, err, "resume accepted base state at 24 beyond Y=16: err=%v root=%x", err, root)
+	require.ErrorContains(t, err, "resume base state is at txNum 24", "resume accepted base state at 24 beyond Y=16: root=%x", root)
 }
 
 func TestPBinResumeConsultsBaseRowsForAbsent(t *testing.T) {
@@ -458,8 +476,9 @@ func testPBinResumeRejectsFilesPastBase(t *testing.T, baseTx uint64, link bool) 
 	at.Close()
 	require.True(t, future, "the target must expose the extra binary file [%d,%d)", futureStart, futureEnd)
 	require.NotEmpty(t, pbinRangeRows(t, targetAgg, futureStart, futureEnd), "the file past X must contain rows")
-	_, err := state.NewPBinRangeWriterForResume(targetAgg, kv.CommitmentDomain, baseTx, 48)
-	require.Error(t, err, "resume accepted binary file [%d,%d) past base X=%d; got %v", futureStart, futureEnd, baseTx, err)
+	baseState, baseStateEnd := pbinResumeBaseState(t, targetAgg, kv.CommitmentDomain)
+	_, err := state.NewPBinRangeWriterForResume(targetAgg, kv.CommitmentDomain, baseTx, 48, baseState, baseStateEnd, [][2]uint64{{0, 48}})
+	require.ErrorContains(t, err, fmt.Sprintf("file range %d-%d is past selected base txNum %d", futureStart, futureEnd, baseTx))
 }
 
 func TestPBinResumeZeroStartPreservesUntouchedBaseRows(t *testing.T) {

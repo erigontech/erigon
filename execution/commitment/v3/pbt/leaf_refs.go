@@ -132,7 +132,7 @@ func computeCellRefs(path eip8297.Bitpath, record *Record, slots []int, from, to
 			fromBit = path.BitLen
 		}
 		prefix := rowPrefix(&path, slots[from], fromBit, split)
-		hash := branchHash(&prefix, &left.hash, &right.hash)
+		hash := branchHash(&prefix, &left.hash, &right.hash, nil)
 		*internal = append(*internal, commitment.PBinInternalRef{
 			Mask:        slotsMask(slots, from, to),
 			ParentSplit: parentSplit,
@@ -149,11 +149,11 @@ func computeCellRefs(path eip8297.Bitpath, record *Record, slots []int, from, to
 	var hash common.Hash
 	switch cell.Kind {
 	case LeafCell:
-		hash = leafHash(cell)
+		hash = leafHash(cell, nil)
 	case BranchCell:
 		prefix := rowPrefix(&path, slot, parentSplit+1, path.BitLen+4)
 		prefix.Append(&cell.Prefix)
-		hash = branchHash(&prefix, &cell.Left, &cell.Right)
+		hash = branchHash(&prefix, &cell.Left, &cell.Right, nil)
 		prefixes[slot] = eip8297.EncodeBitPath(&prefix)
 	default:
 		return foldNode{}, fmt.Errorf("row cell %d is empty", slot)

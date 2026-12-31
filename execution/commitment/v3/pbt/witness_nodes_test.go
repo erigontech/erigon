@@ -32,6 +32,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/witness"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type pbinOracleNode struct {
@@ -60,7 +61,7 @@ func TestPBinWitnessResolverRowsMatchModel(t *testing.T) {
 
 func TestPBinWitnessResolverAwkwardShapes(t *testing.T) {
 	pbinUseBlake3(t)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount([]byte{1}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKeyAccount([]byte{2}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(2)},
 	}
@@ -70,9 +71,9 @@ func TestPBinWitnessResolverAwkwardShapes(t *testing.T) {
 func TestPBinWitnessResolverOverflowStorage(t *testing.T) {
 	pbinUseBlake3(t)
 	address := []byte{0xd3}
-	entries := make([]eip8297.Entry, 0, 17)
+	entries := make([]pbtfixtures.Entry, 0, 17)
 	for slot := uint64(256); slot <= 272; slot++ {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
 	ctx, root := pbinResolverRows(t, entries)
 	wantNodes, _ := pbinOracleNodes(t, entries)
@@ -87,7 +88,7 @@ func TestPBinWitnessResolverRejectsPathBelowGroup(t *testing.T) {
 	var first, second [32]byte
 	first[len(first)-1] = 0x72
 	second[len(second)-1] = 0x73
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKey(eip8297.AccountZone, first[:], 0), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, first[:], 128), Value: testTrieValueBytes(2)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, second[:], 0), Value: testTrieValueBytes(3)},
@@ -118,9 +119,9 @@ func TestPBinWitnessResolverRejectsPathBelowGroup(t *testing.T) {
 func TestPBinWitnessResolverAnchorsGlobalRoot(t *testing.T) {
 	pbinUseBlake3(t)
 	address := []byte{0xd3}
-	entries := make([]eip8297.Entry, 0, 4)
+	entries := make([]pbtfixtures.Entry, 0, 4)
 	for _, slot := range []uint64{64, 65, 256, 272} {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
 	ctx, root := pbinResolverRows(t, entries)
 	ctx.records[string(GlobalRootKey())][4] ^= 0xff
@@ -131,7 +132,7 @@ func TestPBinWitnessResolverAnchorsGlobalRoot(t *testing.T) {
 func TestPBinWitnessResolverRejectsMissingBucketDescriptor(t *testing.T) {
 	pbinUseBlake3(t)
 	address := common.Address{19: 0xd3}
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyStorage(address[:], pbinResolverSlot(256)), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKeyStorage(address[:], pbinResolverSlot(272)), Value: pbinResolverValue(1, 2)},
 	}
@@ -146,13 +147,13 @@ func TestPBinWitnessResolverRejectsMissingBucketDescriptor(t *testing.T) {
 func TestPBinWitnessResolverGroupRootReadBound(t *testing.T) {
 	pbinUseBlake3(t)
 	stem := bytes.Repeat([]byte{0x72}, 32)
-	entries := make([]eip8297.Entry, 0, 256)
+	entries := make([]pbtfixtures.Entry, 0, 256)
 	for sub := range 256 {
 		value := testTrieValueBytes(byte(sub))
 		if sub == eip8297.DelegationLeafKey {
 			value = pbinDelegationValue()
 		}
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem, byte(sub)), Value: value})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem, byte(sub)), Value: value})
 	}
 	requireResolverReadBound(t, entries, 18)
 }
@@ -160,14 +161,14 @@ func TestPBinWitnessResolverGroupRootReadBound(t *testing.T) {
 func TestPBinWitnessResolverBucketGroupRootReadBound(t *testing.T) {
 	pbinUseBlake3(t)
 	address := bytes.Repeat([]byte{0xd3}, 20)
-	entries := make([]eip8297.Entry, 0, 256)
+	entries := make([]pbtfixtures.Entry, 0, 256)
 	for slot := uint64(256); slot < 512; slot++ {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0xd3, byte(slot))})
 	}
 	requireResolverReadBound(t, entries, 19)
 }
 
-func requireResolverReadBound(t *testing.T, entries []eip8297.Entry, limit int) {
+func requireResolverReadBound(t *testing.T, entries []pbtfixtures.Entry, limit int) {
 	t.Helper()
 	ctx, root := pbinResolverRows(t, entries)
 	ctx.reads = nil
@@ -179,19 +180,19 @@ func requireResolverReadBound(t *testing.T, entries []eip8297.Entry, limit int) 
 func TestPBinWitnessResolverSystematicShapes(t *testing.T) {
 	pbinUseBlake3(t)
 	for poolIndex, pool := range pbinResolverShapePools() {
-		pbinForEachSubset(pool, 1, 4, func(entries []eip8297.Entry) {
+		pbinForEachSubset(pool, 1, 4, func(entries []pbtfixtures.Entry) {
 			pbinAssertResolverShape(t, fmt.Sprintf("pool-%d", poolIndex), entries)
 		})
 	}
 	sample := pbinResolverShapeSample()
-	pbinForEachSubset(sample, 5, len(sample), func(entries []eip8297.Entry) {
+	pbinForEachSubset(sample, 5, len(sample), func(entries []pbtfixtures.Entry) {
 		pbinAssertResolverShape(t, fmt.Sprintf("sample-%d", len(entries)), entries)
 	})
 }
 
 func TestPBinWitnessResolverOverflowShapes(t *testing.T) {
 	pbinUseBlake3(t)
-	unique := make(map[string]eip8297.Entry)
+	unique := make(map[string]pbtfixtures.Entry)
 	for _, count := range []int{1, 2, 16, 17, 64, 256} {
 		entries := pbinOverflowShapeEntries(count)
 		pbinAssertResolverShape(t, fmt.Sprintf("overflow-%d", count), entries)
@@ -204,13 +205,13 @@ func TestPBinWitnessResolverOverflowShapes(t *testing.T) {
 
 func TestPBinWitnessResolverCorruption(t *testing.T) {
 	pbinUseBlake3(t)
-	trees := [][]eip8297.Entry{
+	trees := [][]pbtfixtures.Entry{
 		pbinResolverShapeSample()[:4],
 		pbinResolverCorruptionEntries(),
 		pbinResolverShapeSample(),
 	}
 	for treeIndex, entries := range trees {
-		entries := append([]eip8297.Entry(nil), entries...)
+		entries := append([]pbtfixtures.Entry(nil), entries...)
 		ctx, _ := pbinResolverRows(t, entries)
 		wantNodes, wantRoot := pbinOracleNodes(t, entries)
 		for recordKey, raw := range ctx.records {
@@ -238,12 +239,12 @@ func TestPBinWitnessResolverCorruption(t *testing.T) {
 
 func TestPBinWitnessResolverRejectsCorruptAuthenticatedEmptyChild(t *testing.T) {
 	pbinUseBlake3(t)
-	entries := make([]eip8297.Entry, 0, 8)
+	entries := make([]pbtfixtures.Entry, 0, 8)
 	for digest := range 4 {
 		var stem [32]byte
 		stem[len(stem)-1] = byte(digest)
 		for _, sub := range []byte{0, 128} {
-			entries = append(entries, eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem[:], sub), Value: testTrieValueBytes(1)})
+			entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, stem[:], sub), Value: testTrieValueBytes(1)})
 		}
 	}
 	ctx, root := pbinResolverRows(t, entries)
@@ -275,7 +276,7 @@ func TestPBinWitnessResolverRejectsCorruptAuthenticatedEmptyChild(t *testing.T) 
 func TestPBinWitnessResolverBucketReadBound(t *testing.T) {
 	pbinUseBlake3(t)
 	address := bytes.Repeat([]byte{0x91}, 20)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(256)), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(272)), Value: pbinResolverValue(1, 2)},
 	}
@@ -346,7 +347,7 @@ func TestPBinWitnessResolverRejectsBadRows(t *testing.T) {
 func TestPBinWitnessResolverRejectsCorruptGroup(t *testing.T) {
 	pbinUseBlake3(t)
 	var codeHash common.Hash
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyCodeChunk(codeHash, 0), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKeyCodeChunk(codeHash, 1), Value: pbinResolverValue(1, 2)},
 	}
@@ -424,7 +425,7 @@ func pbinLargeNodePath(t *testing.T, ctx *trieTestContext) eip8297.Bitpath {
 	return path
 }
 
-func pbinLargeEntries(seed int64, count int) []eip8297.Entry {
+func pbinLargeEntries(seed int64, count int) []pbtfixtures.Entry {
 	entries := randomEntries(seed, count)
 	for i := range entries {
 		seed := byte(i)
@@ -476,8 +477,8 @@ func pbinDelegationValue() []byte {
 	return encoded[:]
 }
 
-func pbinResolverEntries() []eip8297.Entry {
-	entries := make([]eip8297.Entry, 0, 500)
+func pbinResolverEntries() []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, 0, 500)
 	for group, count := range []int{1, 2, 17, 64, 128, 256} {
 		address := []byte{byte(group + 1)}
 		for sub := range count {
@@ -487,46 +488,46 @@ func pbinResolverEntries() []eip8297.Entry {
 			} else if sub == eip8297.DelegationLeafKey {
 				value = pbinDelegationValue()
 			}
-			entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyAccount(address, byte(sub)), Value: value})
+			entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyAccount(address, byte(sub)), Value: value})
 		}
 	}
 	address := []byte{0x40}
 	for _, slot := range []uint64{64, 65, 256, 257, 1000} {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0x40, byte(slot))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0x40, byte(slot))})
 	}
 	codeHash := common.Hash{0x55}
 	for chunk := range 3 {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunk), Value: pbinResolverValue(0x60, byte(chunk))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunk), Value: pbinResolverValue(0x60, byte(chunk))})
 	}
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	return entries
 }
 
-func pbinResolverShapePools() [][]eip8297.Entry {
-	accounts := make([]eip8297.Entry, 0, 8)
+func pbinResolverShapePools() [][]pbtfixtures.Entry {
+	accounts := make([]pbtfixtures.Entry, 0, 8)
 	for address := byte(1); address <= 8; address++ {
-		accounts = append(accounts, eip8297.Entry{Key: eip8297.TreeKeyAccount([]byte{address}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(address)})
+		accounts = append(accounts, pbtfixtures.Entry{Key: eip8297.TreeKeyAccount([]byte{address}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(address)})
 	}
-	codes := make([]eip8297.Entry, 0, 8)
+	codes := make([]pbtfixtures.Entry, 0, 8)
 	for hashValue := byte(1); hashValue <= 4; hashValue++ {
 		var codeHash common.Hash
 		codeHash[0] = hashValue
 		for chunk := range 2 {
-			codes = append(codes, eip8297.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunk), Value: pbinResolverValue(hashValue, byte(chunk))})
+			codes = append(codes, pbtfixtures.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunk), Value: pbinResolverValue(hashValue, byte(chunk))})
 		}
 	}
 	address := []byte{0x42}
-	storage := make([]eip8297.Entry, 0, 6)
+	storage := make([]pbtfixtures.Entry, 0, 6)
 	for _, slot := range []uint64{0, 63, 64, 255, 256, 272} {
-		storage = append(storage, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0x42, byte(slot))})
+		storage = append(storage, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(0x42, byte(slot))})
 	}
-	return [][]eip8297.Entry{accounts, codes, storage, pbinResolverShapeSample()}
+	return [][]pbtfixtures.Entry{accounts, codes, storage, pbinResolverShapeSample()}
 }
 
-func pbinResolverShapeSample() []eip8297.Entry {
+func pbinResolverShapeSample() []pbtfixtures.Entry {
 	var first, second [32]byte
 	second[0] = 0x80
-	return []eip8297.Entry{
+	return []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount([]byte{1}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKeyAccount([]byte{8}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(8)},
 		{Key: eip8297.TreeKeyCodeChunk(common.Hash{1}, 0), Value: pbinResolverValue(1, 0)},
@@ -538,33 +539,33 @@ func pbinResolverShapeSample() []eip8297.Entry {
 	}
 }
 
-func pbinResolverCorruptionEntries() []eip8297.Entry {
-	entries := make([]eip8297.Entry, 0, 10)
+func pbinResolverCorruptionEntries() []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, 0, 10)
 	for address := byte(1); address <= 8; address++ {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyAccount([]byte{address}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(address)})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyAccount([]byte{address}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(address)})
 	}
 	address := []byte{9}
 	for slot := uint64(256); slot <= 272; slot++ {
-		entries = append(entries, eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(9, byte(slot))})
+		entries = append(entries, pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)), Value: pbinResolverValue(9, byte(slot))})
 	}
 	return entries
 }
 
-func pbinOverflowShapeEntries(count int) []eip8297.Entry {
+func pbinOverflowShapeEntries(count int) []pbtfixtures.Entry {
 	address := make([]byte, 20)
 	address[len(address)-1] = 0xd3
 	firstStorage := eip8297.TreeKeyStorage(address, pbinResolverSlot(256))
 	firstStem := bytes.Clone(firstStorage[1:33])
 	neighborStem := bytes.Clone(firstStem)
 	neighborStem[len(neighborStem)-1]++
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKey(eip8297.AccountZone, firstStem, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, firstStem, eip8297.CodeHashLeafKey), Value: pbinResolverValue(1, 1)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, neighborStem, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(2)},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, neighborStem, eip8297.CodeHashLeafKey), Value: pbinResolverValue(2, 2)},
 	}
 	for slot := uint64(256); slot < 256+uint64(count); slot++ {
-		entries = append(entries, eip8297.Entry{
+		entries = append(entries, pbtfixtures.Entry{
 			Key:   eip8297.TreeKeyStorage(address, pbinResolverSlot(slot)),
 			Value: pbinResolverValue(0xd3, byte(slot)),
 		})
@@ -572,12 +573,12 @@ func pbinOverflowShapeEntries(count int) []eip8297.Entry {
 	return entries
 }
 
-func pbinForEachSubset(entries []eip8297.Entry, minSize, maxSize int, visit func([]eip8297.Entry)) {
-	var subset []eip8297.Entry
+func pbinForEachSubset(entries []pbtfixtures.Entry, minSize, maxSize int, visit func([]pbtfixtures.Entry)) {
+	var subset []pbtfixtures.Entry
 	var walk func(int, int)
 	walk = func(start, size int) {
 		if size == 0 {
-			visit(append([]eip8297.Entry(nil), subset...))
+			visit(append([]pbtfixtures.Entry(nil), subset...))
 			return
 		}
 		for index := start; index <= len(entries)-size; index++ {
@@ -591,7 +592,7 @@ func pbinForEachSubset(entries []eip8297.Entry, minSize, maxSize int, visit func
 	}
 }
 
-func pbinResolverRows(t *testing.T, entries []eip8297.Entry) (*trieTestContext, common.Hash) {
+func pbinResolverRows(t *testing.T, entries []pbtfixtures.Entry) (*trieTestContext, common.Hash) {
 	t.Helper()
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	ctx := newTrieTestContext()
@@ -600,7 +601,7 @@ func pbinResolverRows(t *testing.T, entries []eip8297.Entry) (*trieTestContext, 
 	return ctx, root
 }
 
-func pbinAssertResolverShape(t *testing.T, name string, entries []eip8297.Entry) {
+func pbinAssertResolverShape(t *testing.T, name string, entries []pbtfixtures.Entry) {
 	t.Helper()
 	ctx, engineRoot := pbinResolverRows(t, entries)
 	wantNodes, wantRoot := pbinOracleNodes(t, entries)
@@ -664,7 +665,7 @@ func pbinShapeAbsentPaths(nodes []pbinOracleNode) [][]byte {
 	return paths
 }
 
-func entriesToOps(entries []eip8297.Entry) []Op {
+func entriesToOps(entries []pbtfixtures.Entry) []Op {
 	ops := make([]Op, len(entries))
 	for i, entry := range entries {
 		ops[i] = Op{Key: entry.Key, Value: valueArray(entry.Value)}
@@ -718,7 +719,7 @@ func pbinResolverAbsentPaths() [][]byte {
 	}
 }
 
-func pbinOracleNodes(t *testing.T, entries []eip8297.Entry) ([]pbinOracleNode, common.Hash) {
+func pbinOracleNodes(t *testing.T, entries []pbtfixtures.Entry) ([]pbinOracleNode, common.Hash) {
 	t.Helper()
 	var result []pbinOracleNode
 	root := pbinOracleBuild(t, entries, eip8297.Bitpath{}, &result)
@@ -726,7 +727,7 @@ func pbinOracleNodes(t *testing.T, entries []eip8297.Entry) ([]pbinOracleNode, c
 	return result, root.hash
 }
 
-func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath, nodes *[]pbinOracleNode) pbinOracleNode {
+func pbinOracleBuild(t *testing.T, entries []pbtfixtures.Entry, walk eip8297.Bitpath, nodes *[]pbinOracleNode) pbinOracleNode {
 	t.Helper()
 	if len(entries) == 0 {
 		t.Fatal("empty oracle subtree")
@@ -761,8 +762,8 @@ func pbinOracleBuild(t *testing.T, entries []eip8297.Entry, walk eip8297.Bitpath
 		divergence++
 	}
 	prefix := firstPath.Slice(walk.BitLen, divergence)
-	leftEntries := make([]eip8297.Entry, 0, len(entries))
-	rightEntries := make([]eip8297.Entry, 0, len(entries))
+	leftEntries := make([]pbtfixtures.Entry, 0, len(entries))
+	rightEntries := make([]pbtfixtures.Entry, 0, len(entries))
 	for _, entry := range entries {
 		path := eip8297.PathFromBytes(entry.Key)
 		if path.Bit(divergence) == 0 {

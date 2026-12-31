@@ -130,7 +130,7 @@ func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.
 			logger.Warn(err.Error())
 			integrityErr = err
 		}
-		_, err = state.VerifyPBinDomainRoot(ctx, tx, aggTx.Agg(), binaryDomain)
+		_, err = state.VerifyPBinDomainRoot(ctx, tx, aggTx.Agg(), binaryDomain, 0)
 		if err != nil {
 			err = fmt.Errorf("%w: binary commitment: %w", ErrIntegrity, err)
 			if failFast {
@@ -159,7 +159,7 @@ func (c *commitmentRootChecker) checkPBinCommitmentStateFiles(ctx context.Contex
 	if len(files) == 0 {
 		return errors.New("commitment state is missing from binary files")
 	}
-	_, conversionTx, hasConversion, err := state.ReadErigonDBConversionPoint(tx.Debug().Dirs())
+	_, conversionTx, hasConversion, err := kv.ReadConversionPoint(tx.Debug().Dirs())
 	if err != nil {
 		return err
 	}

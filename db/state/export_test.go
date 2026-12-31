@@ -35,12 +35,12 @@ func NewPBinRangeWriterWithLimitsForTest(aggregator *Aggregator, domain kv.Domai
 	return newPBinRangeWriter(aggregator, domain, endTxNum, PBinRangeWriterLimits{MaxOps: maxOps, MaxBytes: maxBytes})
 }
 
-func NewPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseTxNum, endTxNum uint64) (*PBinRangeWriter, error) {
-	return newPBinRangeWriterForResume(aggregator, domain, baseTxNum, endTxNum, nil, 0, nil)
+func NewPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseTxNum, endTxNum uint64, baseState []byte, baseStateEnd uint64, sourceRanges [][2]uint64) (*PBinRangeWriter, error) {
+	return newPBinRangeWriterForResume(aggregator, domain, baseTxNum, endTxNum, baseState, baseStateEnd, sourceRanges)
 }
 
 func VerifyPBinDomainRootWithStats(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, stats *pbt.VerifyStats) (common.Hash, error) {
-	return verifyPBinDomainRoot(ctx, tx, aggregator, domain, stats)
+	return verifyPBinDomainRoot(ctx, tx, aggregator, domain, 0, stats)
 }
 
 func (a *Aggregator) DirtyFilesLockFreeForTest() bool {

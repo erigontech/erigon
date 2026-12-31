@@ -36,9 +36,9 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -326,7 +326,7 @@ func TestPBinGenesisComputesBothRootsAtBlockZero(t *testing.T) {
 	require.NoError(t, err)
 	stateBlob, _, ok := sd.GetLatestFromMemory(kv.CommitmentBinDomain, commitment.KeyCommitmentState)
 	require.True(t, ok)
-	require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+	require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 	require.Equal(t, hexRoot, headerRoot)
 	require.NotEqual(t, hexRoot, binRoot)
 	got, err := rawdb.ReadShadowStateRoot(tx, head.Hash(), 0)
@@ -386,9 +386,9 @@ func pbinGenesisRootForDomain(t *testing.T, g *types.Genesis, domain kv.Domain) 
 	require.NoError(t, err)
 	stateBlob, _, ok := sd.GetLatestFromMemory(domain, commitment.KeyCommitmentState)
 	require.True(t, ok)
-	require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+	require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 	require.NoError(t, sd.Flush(t.Context(), tx))
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, domain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, domain))
 	return root
 }
 

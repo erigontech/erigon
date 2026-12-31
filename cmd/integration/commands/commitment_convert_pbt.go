@@ -81,7 +81,9 @@ func init() {
 	cmdCommitmentConvertPBT.Flags().BoolVar(&convertPBTKeepHex, "keep-hex", false, "keep the source v3 hex commitment files")
 	cmdCommitmentConvertPBT.Flags().StringVar(&convertPBTOutputDatadir, "output.datadir", "", "new datadir for the converted commitment files")
 	cmdCommitmentConvertPBT.Flags().IntVar(&convertPBTWorkers, "workers", dbg.PBTWorkers, "source walk and commitment workers")
-	cmdCommitmentConvertPBT.Flags().BoolVar(&convertPBTResume, "resume", false, "resume a binary commitment conversion from its state point")
+	cmdCommitmentConvertPBT.Flags().BoolVar(&convertPBTResume, "extend", false, "extend a finished binary commitment conversion from its state point")
+	cmdCommitmentConvertPBT.Flags().BoolVar(&convertPBTResume, "resume", false, "extend a finished binary commitment conversion from its state point")
+	must(cmdCommitmentConvertPBT.Flags().MarkDeprecated("resume", "use --extend"))
 	cmdCommitmentConvertPBT.Flags().BoolVar(&convertPBTSkipVerify, "skip-verify", false, "build only: check the source end by file ranges instead of a leaf pass, and skip re-verifying the written rows and root")
 	must(cmdCommitmentConvertPBT.MarkFlagDirname("output.datadir"))
 	must(cmdCommitmentConvertPBT.MarkFlagRequired("output.datadir"))
@@ -389,7 +391,7 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		TrieVariant:                    &trieVariant,
 		TrieHash:                       &hashName,
 	}
-	targetChaindata, err := os.MkdirTemp("", "convert-pbt-target-chaindata-")
+	targetChaindata, err := os.MkdirTemp(outputDirs.Tmp, "convert-pbt-target-chaindata-")
 	if err != nil {
 		return err
 	}
@@ -448,7 +450,6 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 			SourceRanges: resumeSourceRanges,
 			SourceTxNum:  point.TxNum,
 			Workers:      hooks.workers,
-			PostCancun:   true,
 			Progress:     gapProgress.Add,
 			GapKeys:      &gapKeyCount,
 		}
@@ -531,7 +532,7 @@ func convertPBTWithOptions(ctx context.Context, sourcePath, outputPath string, k
 		logger.Warn("PBT verification check skipped", "check", "C-d")
 		logger.Warn("PBT verification check skipped", "check", "C-e")
 	} else {
-		if err := verifyPBTOutputRows(ctx, outputDirs, targetSettings, targetDomain, logger); err != nil {
+		if err := verifyPBTOutputRows(ctx, outputDirs, targetSettings, targetDomain, hooks.workers, logger); err != nil {
 			return err
 		}
 		if err := verifyPBTOutputIdentity(sourceDirs, outputDirs, visibleRanges, targetSettings, targetDomain, point, logger); err != nil {
@@ -1274,16 +1275,22 @@ func configurePBTSourceVariant(settings *dbstate.ErigonDBSettings) {
 	}
 }
 
-func verifyPBTOutputRows(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, logger log.Logger) error {
+func verifyPBTOutputRows(ctx context.Context, dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, workers int, logger log.Logger) error {
 	configurePBTSourceVariant(settings)
-	chaindataDir, err := os.MkdirTemp("", "pbt-verify-chaindata-")
+	if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
+		return err
+	}
+	chaindataDir, err := os.MkdirTemp(dirs.Tmp, "pbt-verify-chaindata-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = dir.RemoveAll(chaindataDir) }()
-	rawDB := mdbx.New(dbcfg.ChainDB, logger).Path(chaindataDir).MustOpen()
+	rawDB, err := mdbx.New(dbcfg.ChainDB, logger).Path(chaindataDir).Open(ctx)
+	if err != nil {
+		return err
+	}
 	defer rawDB.Close()
-	_, err = verifyPBTRows(ctx, rawDB, nil, dirs, settings, domain, "commitment convert-pbt: verify written rows", logger)
+	_, err = verifyPBTRows(ctx, rawDB, nil, dirs, settings, domain, "commitment convert-pbt: verify written rows", workers, logger)
 	return err
 }
 
@@ -1491,6 +1498,9 @@ func readPBinForkPoint(ctx context.Context, tx kv.Tx, blockReader *freezeblocks.
 	}
 	if chainConfig == nil || header == nil {
 		return header, false, false, nil
+	}
+	if !chainConfig.IsCancun(header.Time) {
+		return nil, false, false, fmt.Errorf("commitment convert-pbt: conversion point block %d is before Cancun", point.BlockNum)
 	}
 	afterFork = chainConfig.IsBinaryTrie(header.Time)
 	maxTxNum, found, txErr := blockReader.TxnumReader().MaxExact(ctx, tx, nil, point.BlockNum)

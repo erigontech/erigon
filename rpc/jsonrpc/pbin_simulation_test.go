@@ -32,9 +32,9 @@ import (
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/commitment"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/rpchelper"
@@ -48,6 +48,16 @@ func pbinSimulationCall(n uint64) SimulatedBlock {
 	value := common.BigToHash(uint256.NewInt(n).ToBig())
 	data := hexutil.Bytes(value[:])
 	return SimulatedBlock{BlockOverrides: &ethapi.BlockOverrides{Time: &time}, Calls: []ethapi.CallArgs{{From: &from, To: &to, Gas: &gas, Value: (*hexutil.U256)(uint256.NewInt(1)), Input: &data}}}
+}
+
+func pbinSimulationStorageCall(n uint64) SimulatedBlock {
+	return pbinSimulationCall(n)
+}
+
+func pbinSimulationNoopCall(n uint64) SimulatedBlock {
+	call := pbinSimulationCall(n)
+	call.Calls = nil
+	return call
 }
 
 func TestPBinBinOnlySimulation(t *testing.T) {
@@ -201,6 +211,10 @@ func TestPBinDualSimulation(t *testing.T) {
 		require.NoError(t, err)
 		agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 		require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
+		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+			return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentDomain)
+		}))
+		agg.StopCommitmentDomain(kv.CommitmentDomain)
 		for i, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				after, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: tc.blocks}, new(rpc.BlockNumberOrHashWithNumber(tc.base)))
@@ -217,12 +231,32 @@ func TestPBinDualSimulation(t *testing.T) {
 	assertPBinEngineIdentity(t, m.DB, kv.CommitmentBinDomain)
 }
 
+func TestPBinDualSimulationRetainsPreActivationWrite(t *testing.T) {
+	_, m := pbinWitnessFixture(t, 30)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	preActivation := pbinSimulationStorageCall(2)
+	postActivation := pbinSimulationNoopCall(3)
+	selector := new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(1)))
+	multi, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{preActivation, postActivation}}, selector)
+	require.NoError(t, err)
+	require.Len(t, multi, 2)
+	contract := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000001"))
+	value := common.BigToHash(uint256.NewInt(2).ToBig())
+	stateDiff := map[common.Hash]common.Hash{{}: value}
+	independent := postActivation
+	independent.StateOverrides = &ethapi.StateOverrides{contract: {StateDiff: &stateDiff}}
+	result, err := api.SimulateV1(t.Context(), SimulationRequest{BlockStateCalls: []SimulatedBlock{independent}}, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(2))))
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Equal(t, multi[1].StateRoot, result[0].StateRoot)
+}
+
 func assertPBinEngineIdentity(t *testing.T, db kv.TemporalRoDB, domain kv.Domain) {
 	t.Helper()
 	tx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer tx.Rollback()
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, domain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, domain))
 }
 
 func readDualCommittedCommitmentState(t *testing.T, ctx context.Context, db kv.TemporalRoDB) (uint64, []byte) {

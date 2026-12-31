@@ -18,9 +18,11 @@ package pbt
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"sync"
 	"sync/atomic"
 
@@ -44,6 +46,8 @@ func (t *Trie) newVerifier() *Trie {
 		verifyOnly:            true,
 		verifyProgress:        t.verifyProgress,
 		verifyStats:           t.verifyStats,
+		verifyRowByteLimit:    t.verifyRowByteLimit,
+		verifyMemory:          t.verifyMemory,
 	}
 	if t.ownedPrefix != nil {
 		prefix := *t.ownedPrefix
@@ -87,6 +91,13 @@ func (t *Trie) VerifyContext(ctx context.Context, workers int, factory commitmen
 
 const verifyChainBits = 16
 
+const (
+	verifyRowByteLimit = 8 << 20
+	verifyReportBytes  = 1 << 20
+)
+
+var errVerifyRangeStopped = errors.New("verification range stopped")
+
 type VerifyRangeReader interface {
 	ReadVerifyRange(from, to []byte, emit func([]byte, []byte) error) (uint64, error)
 }
@@ -96,10 +107,17 @@ type verifyRangeTaskPreparer interface {
 }
 
 type verifyUpperRowPreparer interface {
-	PrepareVerifyUpper(rootKey []byte, upperBits int16) (map[string][]byte, error)
+	PrepareVerifyUpper(ctx context.Context, rootKey []byte, upperBits int16, workers int) (map[string][]byte, error)
+}
+
+type VerifyMemory struct {
+	LiveRows     atomic.Uint64
+	LiveBytes    atomic.Uint64
+	liveProgress func(uint64, uint64)
 }
 
 type VerifyStats struct {
+	VerifyMemory
 	PointLookups       atomic.Uint64
 	ExactRangeReads    atomic.Uint64
 	RangeTasks         atomic.Uint64
@@ -111,17 +129,18 @@ type VerifyStats struct {
 	TaskWorkers        atomic.Uint64
 	TaskRowsLoaded     atomic.Uint64
 	TaskRowsReleased   atomic.Uint64
-	LiveRows           atomic.Uint64
-	LiveBytes          atomic.Uint64
 	PeakRows           atomic.Uint64
 	PeakBytes          atomic.Uint64
 	MaxTaskRows        atomic.Uint64
 	UpperRowsAtStart   atomic.Uint64
-	liveProgress       func(uint64, uint64)
 }
 
 func (t *Trie) SetVerifyStats(stats *VerifyStats) {
 	t.verifyStats = stats
+	t.verifyMemory = nil
+	if stats != nil {
+		t.verifyMemory = &stats.VerifyMemory
+	}
 	if setter, ok := t.ctx.(interface{ SetVerifyRangeOffsetCounter(*atomic.Uint64) }); ok {
 		if stats == nil {
 			setter.SetVerifyRangeOffsetCounter(nil)
@@ -131,36 +150,23 @@ func (t *Trie) SetVerifyStats(stats *VerifyStats) {
 	}
 }
 
-func (s *VerifyStats) SetLiveProgress(progress func(uint64, uint64)) {
-	s.liveProgress = progress
+func (t *Trie) SetVerifyMemory(memory *VerifyMemory) { t.verifyMemory = memory }
+
+func (m *VerifyMemory) SetLiveProgress(progress func(uint64, uint64)) {
+	m.liveProgress = progress
 }
 
-func (s *VerifyStats) holdRows(rows, bytes uint64) {
-	liveRows := s.LiveRows.Add(rows)
-	liveBytes := s.LiveBytes.Add(bytes)
-	for peak := s.PeakRows.Load(); liveRows > peak && !s.PeakRows.CompareAndSwap(peak, liveRows); peak = s.PeakRows.Load() {
+func (m *VerifyMemory) add(rows, bytes uint64) (uint64, uint64) {
+	liveRows := m.LiveRows.Add(rows)
+	liveBytes := m.LiveBytes.Add(bytes)
+	if m.liveProgress != nil {
+		m.liveProgress(liveRows, liveBytes)
 	}
-	for peak := s.PeakBytes.Load(); liveBytes > peak && !s.PeakBytes.CompareAndSwap(peak, liveBytes); peak = s.PeakBytes.Load() {
-	}
-	if s.liveProgress != nil {
-		s.liveProgress(liveRows, liveBytes)
-	}
+	return liveRows, liveBytes
 }
 
-func (s *VerifyStats) recordTaskRows(rows uint64) {
-	for maximum := s.MaxTaskRows.Load(); rows > maximum && !s.MaxTaskRows.CompareAndSwap(maximum, rows); maximum = s.MaxTaskRows.Load() {
-	}
-}
-
-func (s *VerifyStats) releaseRows(rows, bytes uint64) {
-	if rows != 0 {
-		s.LiveRows.Add(0 - rows)
-	}
-	if bytes != 0 {
-		s.LiveBytes.Add(0 - bytes)
-	}
-	if s.liveProgress != nil {
-		s.liveProgress(s.LiveRows.Load(), s.LiveBytes.Load())
+func storeMax(maximum *atomic.Uint64, value uint64) {
+	for old := maximum.Load(); value > old && !maximum.CompareAndSwap(old, value); old = maximum.Load() {
 	}
 }
 
@@ -217,7 +223,7 @@ func (t *Trie) verifyKeyOwnedByTask(key []byte) bool {
 
 func (t *Trie) verifyChains(ctx context.Context, workers int, factory commitment.TrieContextFactory) error {
 	if preparer, ok := t.ctx.(verifyUpperRowPreparer); ok {
-		upperRows, err := preparer.PrepareVerifyUpper(t.rootRecordKey(), verifyChainBits)
+		upperRows, err := preparer.PrepareVerifyUpper(ctx, t.rootRecordKey(), verifyChainBits, workers)
 		if err != nil {
 			return err
 		}
@@ -389,68 +395,138 @@ func (t *Trie) loadVerifyRows(path eip8297.Bitpath) error {
 		t.verifyStats.RangeTaskReads.Add(1)
 	}
 	from, to := verifyRangeBounds(&path)
-	rows := make(map[string][]byte)
-	var taskRows, taskBytes, heldRows, heldBytes uint64
-	hold := func() {
-		if t.verifyStats != nil && taskRows != heldRows {
-			t.verifyStats.holdRows(taskRows-heldRows, taskBytes-heldBytes)
-		}
-		heldRows, heldBytes = taskRows, taskBytes
-	}
-	count, err := reader.ReadVerifyRange(from, to, func(key, value []byte) error {
-		if commitment.IsCommitmentStateKey(key) {
+	t.verifyNext, t.verifyStop = iter.Pull2(func(yield func([]byte, []byte) bool) {
+		count, err := reader.ReadVerifyRange(from, to, func(key, value []byte) error {
+			if commitment.IsCommitmentStateKey(key) {
+				return nil
+			}
+			rowPath, decodeErr := eip8297.DecodeBitPath(key)
+			if decodeErr != nil || rowPath.BitLen < path.BitLen || !rowPath.HasPrefix(&path) {
+				return nil
+			}
+			if !yield(key, value) {
+				return errVerifyRangeStopped
+			}
 			return nil
-		}
-		rowPath, decodeErr := eip8297.DecodeBitPath(key)
-		if decodeErr != nil || rowPath.BitLen < path.BitLen || !rowPath.HasPrefix(&path) {
-			return nil
-		}
-		copied := bytes.Clone(value)
-		rows[string(key)] = copied
-		taskRows++
-		taskBytes += uint64(len(key) + len(copied))
-		if taskBytes-heldBytes >= 1<<20 {
-			hold()
-		}
-		return nil
-	})
-	hold()
-	if t.verifyStats != nil {
-		t.verifyStats.RangeReads.Add(1)
-		t.verifyStats.RangeRows.Add(count)
-	}
-	if err != nil {
+		})
 		if t.verifyStats != nil {
-			t.verifyStats.releaseRows(taskRows, taskBytes)
+			t.verifyStats.RangeReads.Add(1)
+			t.verifyStats.RangeRows.Add(count)
 		}
-		return err
-	}
-	t.verifyRows = rows
-	t.verifyRowsUsed = make(map[string]struct{}, len(rows))
+		if !errors.Is(err, errVerifyRangeStopped) {
+			t.verifyStreamErr = err
+		}
+	})
+	t.verifyRows = make(map[string][]byte)
 	t.verifyRowsExact = false
-	t.verifyTaskRows = taskRows
-	t.verifyTaskBytes = taskBytes
 	t.verifyTaskLoaded = true
 	if t.verifyStats != nil {
 		t.verifyStats.TaskRowsLoaded.Add(1)
-		t.verifyStats.recordTaskRows(t.verifyTaskRows)
 	}
-	return nil
+	limit := cmp.Or(t.verifyRowByteLimit, verifyRowByteLimit)
+	for t.verifyTaskBytes < limit && t.bufferVerifyRow() {
+	}
+	t.reportVerifyRows()
+	return t.verifyStreamErr
+}
+
+func (t *Trie) bufferVerifyRow() bool {
+	if t.verifyNext == nil {
+		return false
+	}
+	key, value, ok := t.verifyNext()
+	if !ok {
+		t.verifyNext = nil
+		return false
+	}
+	t.verifyStreamKey = append(t.verifyStreamKey[:0], key...)
+	if _, ahead := t.verifyRowsUsed[string(key)]; ahead && bytes.Equal(t.verifyRows[string(key)], value) {
+		delete(t.verifyRows, string(key))
+		delete(t.verifyRowsUsed, string(key))
+		return true
+	}
+	t.verifyRows[string(key)] = bytes.Clone(value)
+	t.verifyTaskRows++
+	t.verifyTaskBytes += uint64(len(key) + len(value))
+	if t.verifyTaskBytes >= t.verifyHeldBytes+verifyReportBytes {
+		t.reportVerifyRows()
+	}
+	return true
+}
+
+func (t *Trie) takeVerifyRow(key []byte) ([]byte, error) {
+	limit := cmp.Or(t.verifyRowByteLimit, verifyRowByteLimit)
+	data, ok := t.verifyRows[string(key)]
+	for !ok && bytes.Compare(t.verifyStreamKey, key) < 0 {
+		if t.verifyNext != nil && t.verifyTaskBytes >= limit {
+			if len(t.verifyStreamKey) >= len(key) && bytes.HasPrefix(t.verifyStreamKey, key[:len(key)-1]) {
+				return t.readVerifyRowAhead(key)
+			}
+			if _, held := t.verifyRows[string(t.verifyStreamKey)]; held && !bytes.HasPrefix(key, t.verifyStreamKey[:len(t.verifyStreamKey)-1]) {
+				return nil, fmt.Errorf("unreferenced verification row %x", t.verifyStreamKey)
+			}
+		}
+		if !t.bufferVerifyRow() {
+			break
+		}
+		data, ok = t.verifyRows[string(key)]
+	}
+	if ok {
+		delete(t.verifyRows, string(key))
+		t.verifyReferencedKeys++
+		t.verifyTaskRows--
+		t.verifyTaskBytes -= uint64(len(key) + len(data))
+	}
+	return data, t.verifyStreamErr
+}
+
+func (t *Trie) readVerifyRowAhead(key []byte) ([]byte, error) {
+	if t.verifyStats != nil {
+		t.verifyStats.PointLookups.Add(1)
+	}
+	data, _, err := t.ctx.Branch(key)
+	if err != nil || len(data) == 0 {
+		return nil, err
+	}
+	data = bytes.Clone(data)
+	if t.verifyRowsUsed == nil {
+		t.verifyRowsUsed = make(map[string]struct{})
+	}
+	t.verifyRowsUsed[string(key)] = struct{}{}
+	t.verifyRows[string(key)] = data
+	t.verifyReferencedKeys++
+	return data, nil
+}
+
+func (t *Trie) reportVerifyRows() {
+	if t.verifyMemory == nil {
+		return
+	}
+	liveRows, liveBytes := t.verifyMemory.add(t.verifyTaskRows-t.verifyHeldRows, t.verifyTaskBytes-t.verifyHeldBytes)
+	if t.verifyStats != nil {
+		storeMax(&t.verifyStats.PeakRows, liveRows)
+		storeMax(&t.verifyStats.PeakBytes, liveBytes)
+		storeMax(&t.verifyStats.MaxTaskRows, t.verifyTaskRows)
+	}
+	t.verifyHeldRows, t.verifyHeldBytes = t.verifyTaskRows, t.verifyTaskBytes
 }
 
 func (t *Trie) releaseVerifyRows() {
 	if !t.verifyTaskLoaded {
 		return
 	}
+	t.verifyStop()
 	if t.verifyStats != nil {
 		t.verifyStats.TaskRowsReleased.Add(1)
-		t.verifyStats.releaseRows(t.verifyTaskRows, t.verifyTaskBytes)
 	}
+	if t.verifyMemory != nil {
+		t.verifyMemory.add(0-t.verifyHeldRows, 0-t.verifyHeldBytes)
+	}
+	t.verifyTaskRows, t.verifyTaskBytes, t.verifyHeldRows, t.verifyHeldBytes = 0, 0, 0, 0
+	t.verifyNext, t.verifyStop, t.verifyStreamKey, t.verifyStreamErr = nil, nil, nil, nil
 	t.verifyRows = nil
 	t.verifyRowsUsed = nil
 	t.verifyRowsExact = false
-	t.verifyTaskRows = 0
-	t.verifyTaskBytes = 0
 	t.verifyTaskLoaded = false
 }
 
@@ -490,13 +566,18 @@ func (t *Trie) loadVerifyExact(key []byte) error {
 }
 
 func (t *Trie) verifyRowsComplete() error {
+	for len(t.verifyRows) == len(t.verifyRowsUsed) && t.bufferVerifyRow() {
+	}
 	for key := range t.verifyRows {
 		if _, ok := t.verifyRowsUsed[key]; !ok {
 			return fmt.Errorf("unreferenced verification row %x", []byte(key))
 		}
 	}
-	if !t.verifyRowsExact {
-		t.verifyReferencedKeys += uint64(len(t.verifyRows))
+	if t.verifyStreamErr != nil {
+		return t.verifyStreamErr
+	}
+	for key := range t.verifyRowsUsed {
+		return fmt.Errorf("verification row %x does not match its range", []byte(key))
 	}
 	return nil
 }
@@ -515,6 +596,10 @@ func (t *Trie) verifyBranch(key []byte) ([]byte, kv.Step, error) {
 			}
 			return data, 0, nil
 		}
+	}
+	if t.verifyOnly && t.verifyRows != nil && !t.verifyRowsExact {
+		data, err := t.takeVerifyRow(key)
+		return data, 0, err
 	}
 	if t.verifyOnly {
 		data, ok := t.verifyRows[string(key)]
@@ -870,8 +955,11 @@ func (t *Trie) verifyBucketRecordPath(path *eip8297.Bitpath, descriptor bucketDe
 }
 
 func (t *Trie) verifyBucketRecord(key []byte, descriptor bucketDescriptor) error {
-	data, _, err := t.verifyBranch(key)
-	if err != nil {
+	var data []byte
+	var err error
+	if descriptor.form == RowRoot && bytes.Equal(key, descriptor.row.key) {
+		data = descriptor.row.raw
+	} else if data, _, err = t.verifyBranch(key); err != nil {
 		return err
 	}
 	if len(data) == 0 {

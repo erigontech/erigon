@@ -126,7 +126,12 @@ func pbtVerifyFlushCollector(collector *etl.Collector, path, phase string) error
 	return err
 }
 
-func verifyPBTStreamingState(snapshot io.ReaderAt, snapshotSize int64, preimages io.ReaderAt, preimageSize int64, scratch string, maxCodeSize uint64) (common.Hash, error) {
+func verifyPBTStreamingState(snapshot io.ReaderAt, snapshotSize int64, preimages io.ReaderAt, preimageSize int64, scratch string, maxCodeSize uint64) (_ common.Hash, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("malformed input: %v", recovered)
+		}
+	}()
 	addresses := pbtVerifyNewCollector("pbt-verify-addresses", scratch)
 	defer addresses.Close()
 	if err := pbtVerifyCollectAddresses(preimages, preimageSize, addresses); err != nil {

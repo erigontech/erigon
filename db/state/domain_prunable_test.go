@@ -56,6 +56,36 @@ func TestDomain_PrunableStepsGauge(t *testing.T) {
 	})
 }
 
+func TestDomain_CanPruneUntilStopsAtCommitmentFilesEnd(t *testing.T) {
+	const aggStep = uint64(4)
+
+	ctx := t.Context()
+	logEvery := time.NewTicker(time.Hour)
+	defer logEvery.Stop()
+
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CommitmentDomain, aggStep)
+	tx, err := db.BeginRw(ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	drt := d.beginForTests()
+	w := drt.NewWriter(db)
+	for txNum := range 2 * aggStep {
+		require.NoError(t, w.PutWithPrev(fmt.Appendf(nil, "key-%d", txNum), []byte("value"), txNum, nil))
+	}
+	require.NoError(t, w.Flush(ctx, tx))
+	w.Close()
+	drt.Close()
+
+	require.NoError(t, d.collateBuildIntegrate(ctx, 0, tx, background.NewProgressSet()))
+	drt = d.beginForTests()
+	defer drt.Close()
+	_, err = drt.Prune(ctx, tx, 0, 0, aggStep, math.MaxUint64, logEvery)
+	require.NoError(t, err)
+
+	require.False(t, drt.CanPruneUntil(tx, 2*aggStep), "no file covers step 1")
+}
+
 // requirePrunableGauge writes 5 steps, collates and prunes the first 3, then
 // collates the remaining 2 without pruning them, asserting the gauge after each
 // stage. The sentinel makes a gauge that is never written fail loudly.

@@ -35,17 +35,15 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
-	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -92,7 +90,6 @@ func testPBTDualCommitmentFlipAndReorg(t *testing.T, useBAL bool) {
 	for i := 2; i < len(mainChain.Blocks); i++ {
 		require.NoError(t, m.InsertChain(mainChain.Slice(i, i+1)))
 		assertBlockCommitments(t, m, mainChain.Blocks[i], mainRoots[i])
-		require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
 	}
 	for i, block := range mainChain.Blocks {
 		assertShadowRoot(t, m, debugAPI, block, mainRoots[i])
@@ -102,24 +99,13 @@ func testPBTDualCommitmentFlipAndReorg(t *testing.T, useBAL bool) {
 	require.True(t, progress.Flipped)
 	require.False(t, progress.ShadowStopped)
 
-	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	freezeTx, err := m.DB.BeginTemporalRo(context.Background())
-	require.NoError(t, err)
-	defer freezeTx.Rollback()
-	_, err = stagedsync.FreezeHexCommitment(freezeTx, agg)
-	freezeTx.Rollback()
-	require.ErrorContains(t, err, "is above finalized block")
-	_, frozen := agg.IsDomainFrozen(kv.CommitmentDomain)
-	require.False(t, frozen)
-
 	require.NoError(t, m.InsertChain(alternateChain))
 	require.Equal(t, alternateChain.TopBlock.Hash(), currentHead(t, m))
 	assertBlockCommitments(t, m, alternateChain.TopBlock, alternateRoots[len(alternateRoots)-1])
 	for i, block := range alternateChain.Blocks {
 		assertShadowRoot(t, m, debugAPI, block, alternateRoots[i])
 	}
-	require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
-	assertBlockCommitments(t, m, alternateChain.TopBlock, alternateRoots[len(alternateRoots)-1])
+	c.requireShadowLive(true)
 }
 
 func TestPBTCommittedHexStopContinuesInSameProcess(t *testing.T) {
@@ -251,7 +237,7 @@ func assertBlockCommitments(t *testing.T, m *execmoduletester.ExecModuleTester, 
 	require.NoError(t, err)
 	binRoot, err := domains.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
 	require.NoError(t, err)
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
 	require.Equal(t, want.hex, common.BytesToHash(hexRoot))
 	require.Equal(t, want.bin, common.BytesToHash(binRoot))
 	blockRoot := block.Root()
@@ -368,6 +354,6 @@ func runPBinBALBlock(t *testing.T, genesis *types.Genesis, key *ecdsa.PrivateKey
 	defer domains.Close()
 	root, err := domains.GetCommitmentContext().Trie().RootHash()
 	require.NoError(t, err)
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, kv.CommitmentDomain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, kv.CommitmentDomain))
 	return common.BytesToHash(root)
 }

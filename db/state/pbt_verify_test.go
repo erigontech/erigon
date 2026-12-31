@@ -54,6 +54,7 @@ func TestPBinVerifyStreamsRowsWithoutPointLookups(t *testing.T) {
 	require.Positive(t, stats.TaskRowsLoaded.Load())
 	require.Equal(t, stats.TaskRowsLoaded.Load(), stats.TaskRowsReleased.Load(), "every verification task must release its rows")
 	require.Zero(t, stats.UpperRowsAtStart.Load(), "upper rows must be verified after task rows are released")
+	require.NotZero(t, stats.UpperRowsLoaded.Load())
 	require.Equal(t, stats.RangeTaskReads.Load(), stats.RangeReadsAtOffset.Load(), "every verification task must start at a planned file offset")
 	require.LessOrEqual(t, stats.PeakRows.Load(), stats.TaskWorkers.Load()*stats.MaxTaskRows.Load(), "verification row memory exceeded the worker bound")
 }
@@ -77,7 +78,7 @@ func TestPBinVerifyDataKeepsOnlyUpperRows(t *testing.T) {
 	}
 	iter.Close()
 	require.Positive(t, bucketRows)
-	_, _, upperRows, err := at.DebugRangeLatestVerifyData(tx, kv.CommitmentDomain, pbt.GlobalRootKey(), 16)
+	_, _, upperRows, err := at.DebugRangeLatestVerifyData(t.Context(), tx, kv.CommitmentDomain, pbt.GlobalRootKey(), 16, 2)
 	require.NoError(t, err)
 	for key := range upperRows {
 		if key == string(pbt.GlobalRootKey()) {
@@ -103,7 +104,7 @@ func TestPBinVerifySerialManyStorageSlots(t *testing.T) {
 	previousWorkers := dbg.PBTWorkers
 	dbg.PBTWorkers = 1
 	t.Cleanup(func() { dbg.PBTWorkers = previousWorkers })
-	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain)
+	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain, 0)
 	require.NoError(t, err)
 }
 
@@ -157,7 +158,7 @@ func verifyPBinRejectsUnreferencedRow(t *testing.T, selectRow pbinUnreferencedRo
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
-	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain)
+	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain, 0)
 	require.ErrorContains(t, err, "unreferenced verification row")
 }
 

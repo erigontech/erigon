@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestTrieRejectsInvalidOperationOrder(t *testing.T) {
@@ -81,7 +82,7 @@ func TestTrieRefreshesRoutingWithinBatch(t *testing.T) {
 			requireProcess(t, ctx, tt.initial)
 			root, err := NewTrie(ctx).Process(tt.batch)
 			require.NoError(t, err)
-			require.Equal(t, eip8297.StateRoot(entriesFromOps(tt.want)), root)
+			require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(tt.want)), root)
 			assertPersistedTrie(t, ctx, tt.want)
 		})
 	}
@@ -140,7 +141,7 @@ func TestTrieNestedSplitKeepsLoadedChild(t *testing.T) {
 	}
 	got, err := NewTrie(ctx).Process(batch)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entriesFromOps(want)), got)
+	require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(want)), got)
 	require.NoError(t, NewTrie(ctx).Verify())
 	assertPersistedTrie(t, ctx, want)
 }

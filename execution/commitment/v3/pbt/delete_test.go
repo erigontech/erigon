@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestTrieZeroValueDeletesAndCollapses(t *testing.T) {
@@ -40,7 +41,7 @@ func TestTrieZeroValueDeletesAndCollapses(t *testing.T) {
 	delTrie := NewTrie(ctx)
 	root, err := delTrie.Process([]Op{{Key: keyB, Value: [eip8297.ValueLength]byte{}}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: keyA, Value: valueA[:]}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: keyA, Value: valueA[:]}}), root)
 	require.NoError(t, NewTrie(ctx).Verify())
 	entries = []Op{{Key: keyA, Value: valueA}}
 	assertPersistedTrie(t, ctx, entries)
@@ -70,7 +71,7 @@ func TestTrieDropStoragePrefix(t *testing.T) {
 	prefix := bytes.Clone(keyA[:33])
 	root, err := NewTrie(ctx).Process([]Op{Drop(prefix)})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: account, Value: testTrieValueBytes(1)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: account, Value: testTrieValueBytes(1)}}), root)
 	require.NoError(t, NewTrie(ctx).Verify())
 	for key := range ctx.records {
 		require.False(t, bytes.HasPrefix([]byte(key), prefix))
@@ -99,7 +100,7 @@ func TestTrieDropAndRewriteSameBatch(t *testing.T) {
 			ops := append([]Op{{Drop: prefix}}, tc.rewrite...)
 			root, err := NewTrie(ctx).Process(ops)
 			require.NoError(t, err)
-			require.Equal(t, eip8297.StateRoot(entriesFromOps(tc.want)), root)
+			require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(tc.want)), root)
 			assertPersistedTrie(t, ctx, tc.want)
 		})
 	}
@@ -114,7 +115,7 @@ func TestTrieDropAndRewriteSameBatch(t *testing.T) {
 	requireProcess(t, ctx, initial)
 	root, err := NewTrie(ctx).Process(append([]Op{{Drop: bytes.Clone(k0[:33])}}, initial[1:]...))
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entriesFromOps(initial)), root)
+	require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(initial)), root)
 	assertPersistedTrie(t, ctx, initial)
 }
 
@@ -139,7 +140,7 @@ func TestTrieDeleteAndInsertKeepsTopRowsAttached(t *testing.T) {
 			require.NoError(t, err)
 			want := append([]Op(nil), initial[1:]...)
 			want = append(want, Op{Key: newKey, Value: testTrieValue(4)})
-			require.Equal(t, eip8297.StateRoot(entriesFromOps(want)), root)
+			require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(want)), root)
 			assertPersistedTrie(t, ctx, want)
 		})
 	}
@@ -166,7 +167,7 @@ func TestTrieCollapseMovesStorageSplitToLastBit(t *testing.T) {
 	ctx.reads = nil
 	root, err := NewTrie(ctx).Process([]Op{{Key: k0, Value: [32]byte{}}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(4)},
 		{Key: k1, Value: testTrieValueBytes(2)},
 		{Key: k2, Value: testTrieValueBytes(3)},
@@ -194,7 +195,7 @@ func TestTrieCollapseThenInsertInOneBatch(t *testing.T) {
 		{Key: keyC, Value: testTrieValue(3)},
 	})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: keyA, Value: testTrieValueBytes(1)},
 		{Key: keyC, Value: testTrieValueBytes(3)},
 	}), root)
@@ -233,10 +234,10 @@ func storageKeyWithSuffix(prefix []byte, first, last byte) []byte {
 	return key
 }
 
-func entriesFromOps(ops []Op) []eip8297.Entry {
-	entries := make([]eip8297.Entry, 0, len(ops))
+func entriesFromOps(ops []Op) []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, 0, len(ops))
 	for _, op := range ops {
-		entries = append(entries, eip8297.Entry{Key: op.Key, Value: op.Value[:]})
+		entries = append(entries, pbtfixtures.Entry{Key: op.Key, Value: op.Value[:]})
 	}
 	return entries
 }

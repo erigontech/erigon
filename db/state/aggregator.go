@@ -89,9 +89,7 @@ type Aggregator struct {
 	ownCommitmentStopFile       bool
 	commitmentLifecycleRestored atomic.Bool
 	trieVariant                 string
-	frozenMu                    sync.RWMutex
-	frozenAtTxNum               [kv.DomainLen]uint64
-	frozen                      [kv.DomainLen]bool
+	frozenAtTxNum               atomic.Pointer[map[kv.Domain]uint64]
 	// visible is CoW field updated only by `recalcVisibleFiles`.
 	visible atomic.Pointer[aggregatorVisible]
 	// oldestVisible head of linked-list of visibleFiles objects (oldest still-have-reader object). Mutated only under dirtyFilesLock.
@@ -339,27 +337,28 @@ func (a *Aggregator) ClearStoppedCommitmentDomains() {
 }
 
 func (a *Aggregator) setFrozenAtTxNums(values map[string]uint64) {
-	a.frozenMu.Lock()
-	defer a.frozenMu.Unlock()
-	a.frozenAtTxNum = [kv.DomainLen]uint64{}
-	a.frozen = [kv.DomainLen]bool{}
+	if len(values) == 0 {
+		a.frozenAtTxNum.Store(nil)
+		return
+	}
+	limits := make(map[kv.Domain]uint64, len(values))
 	for name, txNum := range values {
 		domain, err := kv.String2Domain(name)
 		if err != nil || (domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain) {
 			continue
 		}
-		a.frozenAtTxNum[domain] = txNum
-		a.frozen[domain] = true
+		limits[domain] = txNum
 	}
+	a.frozenAtTxNum.Store(&limits)
 }
 
 func (a *Aggregator) IsDomainFrozen(domain kv.Domain) (uint64, bool) {
-	if domain >= kv.DomainLen {
+	limits := a.frozenAtTxNum.Load()
+	if limits == nil {
 		return 0, false
 	}
-	a.frozenMu.RLock()
-	defer a.frozenMu.RUnlock()
-	return a.frozenAtTxNum[domain], a.frozen[domain]
+	txNum, frozen := (*limits)[domain]
+	return txNum, frozen
 }
 
 func (a *Aggregator) isDomainFrozen(domain kv.Domain) bool {
@@ -814,20 +813,11 @@ func (a *Aggregator) restoreCommitmentLifecycle(db kv.RoDB, stoppedInDB [kv.Doma
 		}
 	}
 	if err := db.View(a.ctx, func(tx kv.Tx) error {
-		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
-		if err != nil {
-			return err
+		domain, found, err := headCommitmentDomain(tx)
+		if found {
+			a.SetCanonicalCommitmentDomain(domain)
 		}
-		config, err := rawdb.ReadChainConfig(tx, genesisHash)
-		if err != nil {
-			return err
-		}
-		if config != nil {
-			if head := rawdb.ReadCurrentHeaderHavingBody(tx); head != nil && config.IsBinaryTrie(head.Time) {
-				a.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
-			}
-		}
-		return nil
+		return err
 	}); err != nil {
 		return fmt.Errorf("read canonical commitment domain: %w", err)
 	}
@@ -2045,21 +2035,71 @@ func (at *AggregatorRoTx) SetCanonicalCommitmentDomain(domain kv.Domain) {
 	at.a.SetCanonicalCommitmentDomain(domain)
 }
 
-func (at *AggregatorRoTx) StopCommitmentDomain(domain kv.Domain) {
-	at.a.StopCommitmentDomain(domain)
-}
-
-func (at *AggregatorRoTx) CommitmentStopper() func(kv.Domain) {
+func (at *AggregatorRoTx) CommitmentPublisher(tx kv.Getter) (func(), error) {
 	a := at.a
 	if a.trieVariant != TrieVariantHexBin {
-		return nil
+		return nil, nil
 	}
-	return func(domain kv.Domain) {
-		a.StopCommitmentDomain(domain)
-		if err := a.WriteCommitmentStopFile(domain); err != nil {
-			a.logger.Error("failed to write commitment stop marker", "domain", domain, "err", err)
+	head, found, err := headCommitmentDomain(tx)
+	if err != nil {
+		return nil, err
+	}
+	var stopped []kv.Domain
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		isStopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
+		if err != nil {
+			return nil, err
+		}
+		if isStopped {
+			stopped = append(stopped, domain)
 		}
 	}
+	return func() {
+		if found {
+			a.SetCanonicalCommitmentDomain(head)
+		}
+		for _, domain := range stopped {
+			a.StopCommitmentDomain(domain)
+			if err := a.WriteCommitmentStopFile(domain); err != nil {
+				a.logger.Error("failed to write commitment stop marker", "domain", domain, "err", err)
+			}
+		}
+	}, nil
+}
+
+type errGetter struct {
+	kv.Getter
+	err error
+}
+
+func (g *errGetter) GetOne(table string, key []byte) ([]byte, error) {
+	v, err := g.Getter.GetOne(table, key)
+	g.err = errors.Join(g.err, err)
+	return v, err
+}
+
+func headCommitmentDomain(tx kv.Getter) (kv.Domain, bool, error) {
+	genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
+	if err != nil {
+		return 0, false, err
+	}
+	config, err := rawdb.ReadChainConfig(tx, genesisHash)
+	if err != nil || config == nil {
+		return 0, false, err
+	}
+	reader := &errGetter{Getter: tx}
+	head := rawdb.ReadCurrentHeaderHavingBody(reader)
+	if head == nil || reader.err != nil {
+		return 0, false, reader.err
+	}
+	if config.IsBinaryTrie(head.Time) {
+		return kv.CommitmentBinDomain, true, nil
+	}
+	return kv.CommitmentDomain, true, nil
+}
+
+func (at *AggregatorRoTx) StopCommitmentDomain(domain kv.Domain) {
+	at.a.StopCommitmentDomain(domain)
 }
 
 func (at *AggregatorRoTx) CommitmentDomainStopped(domain kv.Domain) bool {
@@ -3207,8 +3247,8 @@ func (at *AggregatorRoTx) DebugRangeLatestWithOffsets(tx kv.Tx, domain kv.Domain
 	return at.d[domain].DebugRangeLatestWithOffsets(tx, from, to, limit, fileOffsets)
 }
 
-func (at *AggregatorRoTx) DebugRangeLatestVerifyData(tx kv.Tx, domain kv.Domain, rootKey []byte, upperBits int16) (map[uint64][]uint64, []uint64, map[string][]byte, error) {
-	return at.d[domain].DebugRangeLatestVerifyData(tx, rootKey, upperBits)
+func (at *AggregatorRoTx) DebugRangeLatestVerifyData(ctx context.Context, tx kv.Tx, domain kv.Domain, rootKey []byte, upperBits int16, workers int) (map[uint64][]uint64, []uint64, map[string][]byte, error) {
+	return at.d[domain].DebugRangeLatestVerifyData(ctx, tx, rootKey, upperBits, workers)
 }
 
 // DebugRangeLatestFromFiles iterates over keys in .kv snapshot files only,

@@ -1,7 +1,7 @@
 # EIP-8297 row encoding
 
 The binary commitment engine is `execution/commitment/v3/pbt`. Its EIP-8297 rules are in
-`execution/commitment/eip8297`; `TreeKey`, `Bitpath`, `EncodeBitPrefix`, the value codec and the
+`execution/commitment/eip8297`; `TreeKey`, `Bitpath`, the value codec and the
 hash primitives are shared by the reference and the engine. The engine stores rows, not a binary
 node for every level.
 
@@ -92,7 +92,7 @@ bytes. Compact values must re-encode to exactly the bytes that were decoded.
 The empty root is zero. A one-entry subtree is its leaf hash. A row root folds occupied slots in
 order. Leaf hashes are `H(0x00 || completeKey || value)`. Branch hashes are
 `H(0x01 || EncodeBitPrefix(prefix) || left || right)`, where `EncodeBitPrefix` is the EIP-8297
-variable-length bit-prefix encoding in `eip8297/reference.go`. A top split after a non-empty prefix is
+variable-length bit-prefix encoding in `internal/commitmenttest/pbtfixtures/reference.go`. A top split after a non-empty prefix is
 an extension root with the same branch formula. The selected hash suite applies to both node
 hashes and key derivation; `SetHashSuite` in `eip8297/hash.go` selects Keccak or BLAKE3.
 

@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -110,24 +111,121 @@ func TestPBTImportUnknownChainOmitsStageExecRemedy(t *testing.T) {
 }
 
 func TestImportPBTUsesDatadirScratch(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			fixture := newPBTImportFixture(t)
+			dirs := datadir.Open(fixture.dataDir)
+			unknown := filepath.Join(dirs.Snap, ".import-pbt-unknown")
+			kept := []string{filepath.Join(dirs.Snap, ".import-pbt", "keep"), filepath.Join(unknown, "keep")}
+			for _, path := range kept {
+				require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+				require.NoError(t, os.WriteFile(path, []byte(path), 0o644))
+			}
+			requireKept := func() {
+				t.Helper()
+				for _, path := range kept {
+					data, err := os.ReadFile(path)
+					require.NoError(t, err)
+					require.Equal(t, path, string(data))
+				}
+			}
+			stages := func() []string {
+				t.Helper()
+				found, err := filepath.Glob(filepath.Join(dirs.Snap, ".import-pbt-*"))
+				require.NoError(t, err)
+				return found
+			}
+			missing := filepath.Join(t.TempDir(), "missing")
+			tmpFile := filepath.Join(t.TempDir(), "tmp-file")
+			require.NoError(t, os.WriteFile(tmpFile, nil, 0o644))
+			t.Setenv("TMPDIR", tmpFile)
+			statecfg.SetCommitmentV3(v3)
+
+			require.ErrorContains(t, importPBT(t.Context(), fixture.dataDir, missing, "", log.New()), "read metadata")
+			requireKept()
+
+			require.ErrorContains(t, importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), func(at string) error {
+				if at != "staging-built" {
+					return nil
+				}
+				found := stages()
+				require.Len(t, found, 2)
+				for _, stage := range found {
+					if stage != unknown {
+						require.DirExists(t, filepath.Join(stage, "snapshots"))
+						require.NoDirExists(t, filepath.Join(stage, "snapshots", filepath.Base(unknown)))
+					}
+				}
+				return errors.New("injected staging failure")
+			}), "injected staging failure")
+			requireKept()
+			require.Equal(t, []string{unknown}, stages())
+
+			require.NoError(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()))
+			requireKept()
+			require.Equal(t, []string{unknown}, stages())
+		})
+	}
+}
+
+func TestImportPBTRejectsPreCancunCheckpoint(t *testing.T) {
+	later := uint64(math.MaxUint64)
+	for _, test := range []struct {
+		name       string
+		cancunTime *uint64
+	}{
+		{name: "scheduled later", cancunTime: &later},
+		{name: "unscheduled"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fixture := newPBTImportFixture(t)
+			setPBTChainCancunTime(t, datadir.Open(fixture.dataDir), 2, test.cancunTime)
+			before := snapshotTree(t, fixture.dataDir)
+			require.ErrorContains(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()), "before Cancun")
+			require.Equal(t, before, snapshotTree(t, fixture.dataDir))
+		})
+	}
+}
+
+func TestImportPBTRefusesLockedDatadirWithoutMutation(t *testing.T) {
 	fixture := newPBTImportFixture(t)
-	tmpFile := filepath.Join(t.TempDir(), "tmp-file")
-	require.NoError(t, os.WriteFile(tmpFile, nil, 0o644))
-	t.Setenv("TMPDIR", tmpFile)
-	require.NoError(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()))
+	dirs := datadir.Open(fixture.dataDir)
+	unlock, err := dirs.TryFlock()
+	require.NoError(t, err)
+	defer unlock()
+	before := snapshotTree(t, fixture.dataDir)
+	err = importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New())
+	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+	require.Equal(t, before, snapshotTree(t, fixture.dataDir))
 }
 
 func interruptPBTImport(t *testing.T, fixture pbtImportFixture, at string) {
 	t.Helper()
+	command := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestImportPBTInterruptHelperProcess$", "-test.v")
+	command.Env = append(os.Environ(),
+		"GO_WANT_IMPORT_PBT_INTERRUPT_HELPER=1",
+		"IMPORT_PBT_DATADIR="+fixture.dataDir,
+		"IMPORT_PBT_SNAPSHOT="+fixture.snapshot,
+		"IMPORT_PBT_INTERRUPT_AT="+at,
+	)
+	output, err := command.CombinedOutput()
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "%s", output)
+	require.Equal(t, 17, exitErr.ExitCode(), "%s", output)
+}
+
+func TestImportPBTInterruptHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_IMPORT_PBT_INTERRUPT_HELPER") != "1" {
+		return
+	}
+	at := os.Getenv("IMPORT_PBT_INTERRUPT_AT")
 	hook := func(step string) error {
 		if step == at {
-			panic(at)
+			os.Exit(17)
 		}
 		return nil
 	}
-	require.PanicsWithValue(t, at, func() {
-		_ = importPBTWithHook(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New(), hook)
-	})
+	_ = importPBTWithHook(t.Context(), os.Getenv("IMPORT_PBT_DATADIR"), os.Getenv("IMPORT_PBT_SNAPSHOT"), "", log.New(), hook)
 }
 
 func runPBTImportCommand(t *testing.T, fixture pbtImportFixture) ([]byte, error) {
@@ -400,20 +498,15 @@ func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	require.NoError(t, attachPBT(t.Context(), convertedTarget.Tester.Dirs.DataDir, converted, "", log.New()))
 	selectPBTCommandSuite(t)
-	convertedReopened := execmoduletester.New(t,
-		execmoduletester.WithExistingDataDir(convertedTarget.Tester.Dirs),
-		execmoduletester.WithGenesisSpec(convertedTarget.Genesis),
-		execmoduletester.WithKey(convertedTarget.Key),
-		execmoduletester.WithStepSize(1),
-		execmoduletester.WithEnableDomain(kv.CommitmentBinDomain),
-	)
+	convertedReopened := reopenPBTChain(t, convertedTarget, 1, true)
 	require.NoError(t, convertedReopened.ReExecuteTo(t.Context(), convertedTarget.Chain.TopBlock.NumberU64()))
 	convertedRaw := convertedReopened.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	t.Cleanup(convertedReopened.Close)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
-	before := snapshotTree(t, target.Tester.Dirs.DataDir)
 	target.Tester.Close()
+	releasePBTDatadirLock(t, target.Tester.Dirs)
+	before := snapshotTree(t, target.Tester.Dirs.DataDir)
 	fixture := pbtImportFixture{dataDir: target.Tester.Dirs.DataDir, snapshot: filepath.Join(output, "pbt-snapshot.bin")}
 	failImport := func(at, message string) {
 		t.Helper()
@@ -729,6 +822,7 @@ func newPBTImportFixture(t *testing.T) pbtImportFixture {
 	target := replayPBTHexChain(t, 2)
 	buildPBTAcceptanceFilesAt(t, target, 7)
 	target.Tester.Close()
+	releasePBTDatadirLock(t, target.Tester.Dirs)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	return pbtImportFixture{

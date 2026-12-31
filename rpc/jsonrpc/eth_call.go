@@ -552,7 +552,7 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 	if !isLatest {
 		roTx = commitmentReconstructionView(roTx)
 	}
-	domains, err := execctx.NewSharedDomains(ctx, roTx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithoutSharedBranchCache(), execctx.WithHexCommitmentOnly())
+	domains, err := newSnapshotCommitmentDomains(ctx, roTx, logger, execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return nil, false, err
 	}
@@ -749,6 +749,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if !commitmentHistoryEnabled {
 		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
+	tx = commitmentReconstructionView(tx)
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
 	if err != nil {
@@ -809,7 +810,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, errors.New("engine is not rules.Engine")
 	}
 
-	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, witnessModeLegacy, nil)
+	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, witnessModeLegacy, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -827,7 +828,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 
-	domains, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithoutSharedBranchCache(), execctx.WithHexCommitmentOnly())
+	domains, err := newSnapshotCommitmentDomains(ctx, tx, logger, execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return nil, err
 	}
@@ -905,7 +906,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		for i, node := range leanNodes {
 			verifyResult.State[i] = node
 		}
-		newStateRoot, _, err := execBlockStatelessly(verifyResult, block, chainConfig, fullEngine, expectedPostRoot)
+		newStateRoot, _, err := execBlockStatelessly(verifyResult, block, chainConfig, fullEngine, expectedPostRoot, expectedParentRoot)
 		if err != nil {
 			logger.Warn("stateless re-execution failed for witness", "block", blockNr, "err", err)
 		} else if newStateRoot != expectedPostRoot {

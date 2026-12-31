@@ -55,6 +55,8 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 	commitmenttemporal "github.com/erigontech/erigon/internal/commitmenttest/temporal"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
@@ -112,15 +114,15 @@ func TestPBinRangeWriterStreamsLeavesIntoBinFiles(t *testing.T) {
 	t.Cleanup(at.Close)
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
-	var entries []eip8297.Entry
+	var entries []pbtfixtures.Entry
 	root, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
 		return state.ForEachPBinLeaf(at, nil, true, func(leaf state.PBinLeaf) error {
-			entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
+			entries = append(entries, pbtfixtures.Entry{Key: leaf.Key, Value: leaf.Value})
 			return emit(leaf)
 		})
 	}, 0)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
+	require.Equal(t, pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 	out := agg.BeginFilesRo()
 	t.Cleanup(out.Close)
 	binFiles := out.Files(kv.CommitmentBinDomain)
@@ -154,7 +156,7 @@ func TestPBinRangeWriterStreamsLeavesIntoBinFilesWithTinyBatches(t *testing.T) {
 	require.NotEmpty(t, stateValue)
 }
 
-func writePBinEntries(t *testing.T, writer *state.PBinRangeWriter, tx kv.TemporalRwTx, domains *execctx.SharedDomains, entries []eip8297.Entry) {
+func writePBinEntries(t *testing.T, writer *state.PBinRangeWriter, tx kv.TemporalRwTx, domains *execctx.SharedDomains, entries []pbtfixtures.Entry) {
 	t.Helper()
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	_, err := writer.WriteAtBlock(t.Context(), tx, domains, func(emit func(state.PBinLeaf) error) error {
@@ -202,7 +204,7 @@ func TestPBinRangeWriterWritesEmptyTargetRange(t *testing.T) {
 	defer domains.Close()
 	writer, err := state.NewPBinRangeWriter(targetAgg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
-	entries := eip8297.EmbedState([][]eip8297.State{{
+	entries := pbtstate.EmbedState([][]pbtstate.State{{
 		{Address: bytes.Repeat([]byte{0x11}, length.Addr), Nonce: 1, Balance: *uint256.NewInt(1), Code: []byte{0x60, 0x01, 0x60, 0x00, 0x52}, Slots: map[string][]byte{string(bytes.Repeat([]byte{0x22}, 32)): {1}}},
 	}})
 	writePBinEntries(t, writer, tx, domains, entries)
@@ -276,9 +278,9 @@ func TestPBinRangeWriterReleasesFinishedRows(t *testing.T) {
 		agg, tx, domains := run.agg, run.tx, run.domains
 		writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 		require.NoError(t, err)
-		entries := make([]eip8297.Entry, 0, int(accountCount))
+		entries := make([]pbtfixtures.Entry, 0, int(accountCount))
 		for i := byte(1); i <= accountCount; i++ {
-			entries = append(entries, eip8297.EmbedState([][]eip8297.State{{{
+			entries = append(entries, pbtstate.EmbedState([][]pbtstate.State{{{
 				Address: bytes.Repeat([]byte{i}, length.Addr),
 				Nonce:   uint64(i),
 				Balance: *uint256.NewInt(uint64(i)),
@@ -297,7 +299,7 @@ func TestPBinRangeWriterStampsRowsByMaximumLeafAndKeepsEmptyRanges(t *testing.T)
 	writer, err := state.NewPBinRangeWriter(agg, kv.CommitmentBinDomain, 23)
 	require.NoError(t, err)
 	run.writer = writer
-	entries := eip8297.EmbedState([][]eip8297.State{{
+	entries := pbtstate.EmbedState([][]pbtstate.State{{
 		{Address: bytes.Repeat([]byte{0x11}, length.Addr), Nonce: 1, Balance: *uint256.NewInt(1), Code: []byte{0x60, 0x01, 0x60, 0x00, 0x52}, Slots: map[string][]byte{string(bytes.Repeat([]byte{0x22}, 32)): {1}, string(bytes.Repeat([]byte{0x23}, 32)): {2}}},
 	}})
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
@@ -311,7 +313,7 @@ func TestPBinRangeWriterStampsRowsByMaximumLeafAndKeepsEmptyRanges(t *testing.T)
 	}
 	root, err := run.write(t.Context(), leaves)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
+	require.Equal(t, pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 	out := agg.BeginFilesRo()
 	t.Cleanup(out.Close)
 	files := out.Files(kv.CommitmentBinDomain)

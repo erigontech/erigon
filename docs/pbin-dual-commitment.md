@@ -73,14 +73,11 @@ writing its settings.
 embedding or selected binary hash suite requires running `commitment convert-pbt` into a fresh
 binary datadir.
 
-## Freeze and RPC
+## Frozen domains and RPC
 
-`integration commitment freeze` registers the v3 setting and reads each domain's state with the
-variant-specific state key. It freezes the selected hex domain at its recorded transaction and
-leaves the binary domain canonical when the schedule has flipped. `FreezeHexCommitment` in
-`execution/stagedsync/commitment_freeze.go` refuses the freeze while that block is above the last
-finalized block: an unwind below a frozen domain's transaction is rejected, so a freeze above
-finality would refuse an ordinary reorg, including one back across the activation block.
+No command freezes a commitment domain: the hex shadow stops on its own, as described above.
+If `erigondb.toml` already records `frozen_at_txnum` for a commitment domain, the node keeps that
+protection: it refuses writes to the domain and any unwind below the recorded transaction.
 
 `debug_shadowStateRoot` reports the non-canonical root stored by
 `rawdb.WriteShadowStateRoot`. `debug_executionWitness` serves the requested trie through

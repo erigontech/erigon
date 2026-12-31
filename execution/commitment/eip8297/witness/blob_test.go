@@ -217,13 +217,13 @@ func pbinReferenceGroupHash(group *PBinGroup) common.Hash {
 	bitsByKey := make([][]byte, len(group.Subs))
 	for i, sub := range group.Subs {
 		key := append(append([]byte(nil), group.Stem...), sub)
-		bitsByKey[i] = eip8297.BitsFromBytes(key)
+		bitsByKey[i] = pbtfixtures.BitsFromBytes(key)
 	}
-	var build func(int, int, int) eip8297.Node
-	build = func(start, end, depth int) eip8297.Node {
+	var build func(int, int, int) pbtfixtures.Node
+	build = func(start, end, depth int) pbtfixtures.Node {
 		if end-start == 1 {
 			key := append(append([]byte(nil), group.Stem...), group.Subs[start])
-			return &eip8297.Leaf{Key: key, Value: group.Values[start]}
+			return &pbtfixtures.Leaf{Key: key, Value: group.Values[start]}
 		}
 		divergence := depth
 		for bitsByKey[start][divergence] == bitsByKey[end-1][divergence] {
@@ -234,9 +234,9 @@ func pbinReferenceGroupHash(group *PBinGroup) common.Hash {
 			middle++
 		}
 		prefix := append([]byte(nil), bitsByKey[start][depth:divergence]...)
-		return &eip8297.Branch{Prefix: prefix, Left: build(start, middle, divergence+1), Right: build(middle, end, divergence+1)}
+		return &pbtfixtures.Branch{Prefix: prefix, Left: build(start, middle, divergence+1), Right: build(middle, end, divergence+1)}
 	}
-	return eip8297.MerkelizeWith(build(0, len(group.Subs), int(group.Position)), func(preimage []byte) common.Hash {
+	return pbtfixtures.MerkelizeWith(build(0, len(group.Subs), int(group.Position)), func(preimage []byte) common.Hash {
 		sum := blake3.Sum256(preimage)
 		return common.Hash(sum)
 	})

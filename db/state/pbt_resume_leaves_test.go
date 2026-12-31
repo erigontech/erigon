@@ -88,7 +88,6 @@ func TestPBinResumeLeavesMatchesSourceState(t *testing.T) {
 		BaseTxNum:   2 * pbinLeafStreamStepSize,
 		SourceTxNum: 3 * pbinLeafStreamStepSize,
 		Workers:     4,
-		PostCancun:  true,
 	}, func(leaf state.PBinLeaf) error {
 		got = append(got, state.PBinLeaf{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value), Stamp: leaf.Stamp})
 		return nil
@@ -140,7 +139,6 @@ func TestPBinResumeLeavesKeepsShortStorageSlotsDistinct(t *testing.T) {
 		BaseTxNum:   pbinLeafStreamStepSize,
 		SourceTxNum: 2 * pbinLeafStreamStepSize,
 		Workers:     2,
-		PostCancun:  true,
 	}, func(leaf state.PBinLeaf) error {
 		got[string(leaf.Key)] = bytes.Clone(leaf.Value)
 		return nil
@@ -170,7 +168,6 @@ func TestPBinResumeLeavesSkipsFileEndingAtBase(t *testing.T) {
 		BaseTxNum:   pbinLeafStreamStepSize - 1,
 		SourceTxNum: 2*pbinLeafStreamStepSize - 1,
 		Workers:     2,
-		PostCancun:  true,
 	}, func(leaf state.PBinLeaf) error {
 		emitted[string(leaf.Key)] = struct{}{}
 		return nil
@@ -179,25 +176,74 @@ func TestPBinResumeLeavesSkipsFileEndingAtBase(t *testing.T) {
 	require.NotContains(t, emitted, string(eip8297.TreeKeyAccount(converted, eip8297.BasicDataLeafKey)), "a file ending at the inclusive base txNum is already converted")
 }
 
-func TestPBinResumeLeavesIgnoresOnlyBaseFileBeforeCancun(t *testing.T) {
+func TestPBinResumeLeavesRefusesFilesPastSource(t *testing.T) {
 	selectPBinLeafStreamHash(t)
 	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
-	writePBinLeafStreamRange(t, db, 0, pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
-	agg.WaitForFiles()
-
+	address := pbinLeafStreamAddress(0x11)
+	slot := append(make([]byte, 31), 1)
+	for i, txNum := range []uint64{0, pbinLeafStreamStepSize, 3*pbinLeafStreamStepSize - 1} {
+		writePBinLeafStreamRange(t, db, txNum, txNum+1, []pbinLeafStreamAccount{
+			{address: address, nonce: 1, balance: 1, slots: map[string][]byte{string(slot): {byte(i + 1)}}},
+		})
+	}
+	for step := range uint64(3) {
+		require.NoError(t, agg.BuildFiles2(t.Context(), db, kv.Step(step), kv.Step(step+1), collateAll, false))
+		agg.WaitForFiles()
+	}
 	at := agg.BeginFilesRo()
 	t.Cleanup(at.Close)
-	var emitted int
+	for _, sourceTxNum := range []uint64{3*pbinLeafStreamStepSize - 2, 2*pbinLeafStreamStepSize - 1} {
+		var emittedSlot []byte
+		err := state.PBinResumeLeaves(t.Context(), at, state.PBinResumeOptions{
+			BaseTxNum:   pbinLeafStreamStepSize - 1,
+			SourceTxNum: sourceTxNum,
+			Workers:     2,
+		}, func(leaf state.PBinLeaf) error {
+			if bytes.Equal(leaf.Key, eip8297.TreeKeyStorage(address, slot)) {
+				emittedSlot = bytes.Clone(leaf.Value)
+			}
+			return nil
+		})
+		require.Nil(t, emittedSlot, "source txNum %d", sourceTxNum)
+		require.ErrorContains(t, err, "past source txNum")
+	}
+}
+
+func TestPBinResumeLeavesTakesNewestGapSlotValue(t *testing.T) {
+	selectPBinLeafStreamHash(t)
+	db, agg := testDbAndAggregatorv3(t, pbinLeafStreamStepSize)
+	address := pbinLeafStreamAddress(0x11)
+	kept := append(make([]byte, 31), 1)
+	deleted := append(make([]byte, 31), 2)
+	for step, slots := range []map[string][]byte{
+		{string(kept): {1}, string(deleted): {1}},
+		{string(kept): {2}, string(deleted): {2}},
+		{string(kept): {3}},
+	} {
+		from := uint64(step) * pbinLeafStreamStepSize
+		writePBinLeafStreamRange(t, db, from, from+pbinLeafStreamStepSize, []pbinLeafStreamAccount{{address: address, nonce: 1, balance: 1, slots: slots}})
+		if step == 2 {
+			deletePBinResumeKey(t, db, kv.StorageDomain, append(bytes.Clone(address), deleted...), from+1)
+		}
+	}
+	for step := range 3 {
+		require.NoError(t, agg.BuildFiles2(t.Context(), db, kv.Step(step), kv.Step(step+1), collateAll, false))
+		agg.WaitForFiles()
+	}
+	at := agg.BeginFilesRo()
+	t.Cleanup(at.Close)
+	got := make(map[string][]byte)
 	require.NoError(t, state.PBinResumeLeaves(t.Context(), at, state.PBinResumeOptions{
 		BaseTxNum:   pbinLeafStreamStepSize - 1,
-		SourceTxNum: 2*pbinLeafStreamStepSize - 1,
+		SourceTxNum: 3*pbinLeafStreamStepSize - 1,
 		Workers:     2,
-	}, func(state.PBinLeaf) error {
-		emitted++
+	}, func(leaf state.PBinLeaf) error {
+		got[string(leaf.Key)] = bytes.Clone(leaf.Value)
 		return nil
 	}))
-	require.Zero(t, emitted)
+	want := eip8297.EncodeStorageValue([]byte{3})
+	require.Equal(t, want[:], got[string(eip8297.TreeKeyStorage(address, kept))])
+	require.Equal(t, make([]byte, eip8297.ValueLength), got[string(eip8297.TreeKeyStorage(address, deleted))])
 }
 
 func TestPBinResumeLeavesRefusesUnsafeSource(t *testing.T) {
@@ -211,9 +257,7 @@ func TestPBinResumeLeavesRefusesUnsafeSource(t *testing.T) {
 		opts state.PBinResumeOptions
 		want string
 	}{
-		{name: "zero start", opts: state.PBinResumeOptions{BaseTxNum: 1, SourceTxNum: 2 * pbinLeafStreamStepSize, Workers: 2, PostCancun: true}, want: "starts at txNum 0"},
-		{name: "pre Cancun", opts: state.PBinResumeOptions{BaseTxNum: pbinLeafStreamStepSize, SourceTxNum: 2 * pbinLeafStreamStepSize, Workers: 2}, want: "not entirely post-Cancun"},
-		{name: "bytecode rewrite", opts: state.PBinResumeOptions{BaseTxNum: pbinLeafStreamStepSize, SourceTxNum: 2 * pbinLeafStreamStepSize, Workers: 2, PostCancun: true, BytecodeRewrite: true}, want: "bytecode rewrite"},
+		{name: "zero start", opts: state.PBinResumeOptions{BaseTxNum: 1, SourceTxNum: 2 * pbinLeafStreamStepSize, Workers: 2}, want: "starts at txNum 0"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			at := agg.BeginFilesRo()

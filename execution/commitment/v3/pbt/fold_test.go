@@ -40,7 +40,7 @@ func TestFoldLeafRoot(t *testing.T) {
 
 	got, err := Fold(GlobalRootKey(), &record)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: key, Value: value[:]}}), got)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: key, Value: value[:]}}), got)
 }
 
 func TestFoldRootForms(t *testing.T) {
@@ -50,19 +50,19 @@ func TestFoldRootForms(t *testing.T) {
 	keyD := foldTestKey(0x01, 3)
 	cases := []struct {
 		name    string
-		entries []eip8297.Entry
+		entries []pbtfixtures.Entry
 	}{
 		{name: "empty"},
-		{name: "leaf root", entries: []eip8297.Entry{{Key: keyA, Value: foldTestValue(1)}}},
-		{name: "row root", entries: []eip8297.Entry{{Key: keyA, Value: foldTestValue(1)}, {Key: keyB, Value: foldTestValue(2)}}},
-		{name: "extension root", entries: []eip8297.Entry{{Key: keyC, Value: foldTestValue(2)}, {Key: keyD, Value: foldTestValue(3)}}},
+		{name: "leaf root", entries: []pbtfixtures.Entry{{Key: keyA, Value: foldTestValue(1)}}},
+		{name: "row root", entries: []pbtfixtures.Entry{{Key: keyA, Value: foldTestValue(1)}, {Key: keyB, Value: foldTestValue(2)}}},
+		{name: "extension root", entries: []pbtfixtures.Entry{{Key: keyC, Value: foldTestValue(2)}, {Key: keyD, Value: foldTestValue(3)}}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			built := buildReferenceRows(tc.entries, nil, eip8297.Bitpath{})
 			got, err := Fold(built.rootKey, &built.root)
 			require.NoError(t, err)
-			require.Equal(t, eip8297.StateRoot(tc.entries), got)
+			require.Equal(t, pbtfixtures.StateRoot(tc.entries), got)
 		})
 	}
 }
@@ -73,17 +73,17 @@ func TestFoldSplitsInsideWindow(t *testing.T) {
 			left := make([]byte, eip8297.AccountKeyLength)
 			right := make([]byte, eip8297.AccountKeyLength)
 			right[1] = 1 << uint(7-offset)
-			entries := []eip8297.Entry{{Key: left, Value: foldTestValue(1)}, {Key: right, Value: foldTestValue(2)}}
+			entries := []pbtfixtures.Entry{{Key: left, Value: foldTestValue(1)}, {Key: right, Value: foldTestValue(2)}}
 			built := buildReferenceRows(entries, nil, eip8297.Bitpath{})
 			got, err := Fold(built.rootKey, &built.root)
 			require.NoError(t, err)
-			require.Equal(t, eip8297.StateRoot(entries), got)
+			require.Equal(t, pbtfixtures.StateRoot(entries), got)
 		})
 	}
 }
 
 func TestFoldTopSplitAwayFromWindowOffsetZero(t *testing.T) {
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: foldTestKey(0x00, 1), Value: foldTestValue(1)},
 		{Key: foldTestKey(0x00, 2), Value: foldTestValue(2)},
 	}
@@ -91,7 +91,7 @@ func TestFoldTopSplitAwayFromWindowOffsetZero(t *testing.T) {
 	require.Equal(t, ExtRoot, built.root.Form)
 	got, err := Fold(built.rootKey, &built.root)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entries), got)
+	require.Equal(t, pbtfixtures.StateRoot(entries), got)
 }
 
 func TestFoldAdjacentKeyLengths(t *testing.T) {
@@ -99,11 +99,11 @@ func TestFoldAdjacentKeyLengths(t *testing.T) {
 	storage := make([]byte, eip8297.StorageKeyLength)
 	storage[0] = eip8297.StorageZone
 	storage[len(storage)-1] = 1
-	entries := []eip8297.Entry{{Key: account, Value: foldTestValue(1)}, {Key: storage, Value: foldTestValue(2)}}
+	entries := []pbtfixtures.Entry{{Key: account, Value: foldTestValue(1)}, {Key: storage, Value: foldTestValue(2)}}
 	built := buildReferenceRows(entries, nil, eip8297.Bitpath{})
 	got, err := Fold(built.rootKey, &built.root)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entries), got)
+	require.Equal(t, pbtfixtures.StateRoot(entries), got)
 }
 
 func TestFoldInRowPrefixStartsAfterParentSplit(t *testing.T) {
@@ -128,14 +128,14 @@ func TestFoldBucketRootForms(t *testing.T) {
 	}
 	for _, tc := range keys {
 		t.Run(tc.name, func(t *testing.T) {
-			entries := []eip8297.Entry{{Key: bucketKey(rootPath, 0x00), Value: foldTestValue(1)}}
+			entries := []pbtfixtures.Entry{{Key: bucketKey(rootPath, 0x00), Value: foldTestValue(1)}}
 			if tc.name != "leaf" {
-				entries = append(entries, eip8297.Entry{Key: tc.key, Value: foldTestValue(2)})
+				entries = append(entries, pbtfixtures.Entry{Key: tc.key, Value: foldTestValue(2)})
 			}
 			built := buildReferenceRows(entries, nil, rootPath)
 			got, err := Fold(built.rootKey, &built.root)
 			require.NoError(t, err)
-			want := eip8297.MerkelizeWith(referenceSubtreeForEntries(entries, &rootPath), nil)
+			want := pbtfixtures.MerkelizeWith(referenceSubtreeForEntries(entries, &rootPath), nil)
 			require.Equal(t, want, got)
 		})
 	}
@@ -150,9 +150,9 @@ func TestFoldVectorsThroughStaticBuilder(t *testing.T) {
 	require.NoError(t, eip8297.SetHashSuite(eip8297.HashBlake3))
 	for _, vector := range pbtfixtures.Binary(t).TrieRoots {
 		t.Run(vector.Name, func(t *testing.T) {
-			entries := make([]eip8297.Entry, 0, len(vector.Entries))
+			entries := make([]pbtfixtures.Entry, 0, len(vector.Entries))
 			for _, entry := range vector.Entries {
-				entries = append(entries, eip8297.Entry{Key: pbtfixtures.Hex(t, entry.Key), Value: pbtfixtures.Hex(t, entry.Value)})
+				entries = append(entries, pbtfixtures.Entry{Key: pbtfixtures.Hex(t, entry.Key), Value: pbtfixtures.Hex(t, entry.Value)})
 			}
 			built := buildReferenceRows(entries, blake3Hash, eip8297.Bitpath{})
 			got, err := Fold(built.rootKey, &built.root)
@@ -164,7 +164,7 @@ func TestFoldVectorsThroughStaticBuilder(t *testing.T) {
 
 func testFoldThreeLeafBranch(t *testing.T) {
 	t.Helper()
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: foldTestKey(0x00, 1), Value: foldTestValue(1)},
 		{Key: foldTestStorageKey(2), Value: foldTestValue(2)},
 		{Key: foldTestStorageKey(3), Value: foldTestValue(3)},
@@ -172,11 +172,11 @@ func testFoldThreeLeafBranch(t *testing.T) {
 	built := buildReferenceRows(entries, nil, eip8297.Bitpath{})
 	got, err := Fold(built.rootKey, &built.root)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entries), got)
+	require.Equal(t, pbtfixtures.StateRoot(entries), got)
 }
 
 func TestFoldRowsMatchReferenceSubtrees(t *testing.T) {
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: foldTestKey(0x00, 1), Value: foldTestValue(1)},
 		{Key: foldTestKey(0x00, 2), Value: foldTestValue(2)},
 	}
@@ -217,7 +217,7 @@ func TestFoldPropertyMatchesReference(t *testing.T) {
 				foldReferenceRows(t, &built, eip8297.SelectedHash())
 				got, err := Fold(built.rootKey, &built.root)
 				require.NoErrorf(t, err, "suite=%s seed=%d count=%d", suite, seed, count)
-				want := eip8297.StateRootWithHash(entries, eip8297.SelectedHash())
+				want := pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash())
 				require.Equalf(t, want, got, "suite=%s seed=%d count=%d", suite, seed, count)
 			}
 		}
@@ -284,33 +284,33 @@ type referenceRows struct {
 	root            Record
 	rootKey         []byte
 	rows            map[string]Record
-	referenceNodes  map[string]eip8297.Node
+	referenceNodes  map[string]pbtfixtures.Node
 	referenceSplits map[string]int16
 }
 
-func buildReferenceRows(entries []eip8297.Entry, sum eip8297.HashFn, rootPath eip8297.Bitpath) referenceRows {
-	var tree eip8297.Tree
+func buildReferenceRows(entries []pbtfixtures.Entry, sum eip8297.HashFn, rootPath eip8297.Bitpath) referenceRows {
+	var tree pbtfixtures.Tree
 	ordered := slices.Clone(entries)
-	slices.SortFunc(ordered, func(a, b eip8297.Entry) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(ordered, func(a, b pbtfixtures.Entry) int { return bytes.Compare(a.Key, b.Key) })
 	for _, entry := range ordered {
 		tree.Insert(entry.Key, entry.Value)
 	}
 	result := referenceRows{
 		rootKey:         rootKey(rootPath),
 		rows:            make(map[string]Record),
-		referenceNodes:  make(map[string]eip8297.Node),
+		referenceNodes:  make(map[string]pbtfixtures.Node),
 		referenceSplits: make(map[string]int16),
 	}
 	if tree.Root == nil {
 		return result
 	}
 	node := referenceSubtree(tree.Root, 0, &rootPath)
-	if leaf, ok := node.(*eip8297.Leaf); ok {
+	if leaf, ok := node.(*pbtfixtures.Leaf); ok {
 		result.root.Form = LeafRoot
 		result.root.Cells[0] = Cell{Kind: LeafCell, Key: slices.Clone(leaf.Key), Value: valueArray(leaf.Value)}
 		return result
 	}
-	branch := node.(*eip8297.Branch)
+	branch := node.(*pbtfixtures.Branch)
 	depth := rootPath.BitLen
 	split := depth + int16(len(branch.Prefix))
 	if split < depth+4 {
@@ -322,22 +322,22 @@ func buildReferenceRows(entries []eip8297.Entry, sum eip8297.HashFn, rootPath ei
 	}
 	result.root.Form = ExtRoot
 	result.root.SelfExt = bitpathFromBits(branch.Prefix)
-	result.root.Left = eip8297.MerkelizeWith(branch.Left, sum)
-	result.root.Right = eip8297.MerkelizeWith(branch.Right, sum)
+	result.root.Left = pbtfixtures.MerkelizeWith(branch.Left, sum)
+	result.root.Right = pbtfixtures.MerkelizeWith(branch.Right, sum)
 	result.addRow(node, depth, sum)
 	return result
 }
 
-func referenceSubtreeForEntries(entries []eip8297.Entry, path *eip8297.Bitpath) eip8297.Node {
-	var tree eip8297.Tree
+func referenceSubtreeForEntries(entries []pbtfixtures.Entry, path *eip8297.Bitpath) pbtfixtures.Node {
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
 	return referenceSubtree(tree.Root, 0, path)
 }
 
-func (r *referenceRows) addRow(node eip8297.Node, depth int16, sum eip8297.HashFn) {
-	branch := node.(*eip8297.Branch)
+func (r *referenceRows) addRow(node pbtfixtures.Node, depth int16, sum eip8297.HashFn) {
+	branch := node.(*pbtfixtures.Branch)
 	split := depth + int16(len(branch.Prefix))
 	windowStart := (split / 4) * 4
 	firstPath := firstLeafPath(node)
@@ -351,7 +351,7 @@ func (r *referenceRows) addRow(node eip8297.Node, depth int16, sum eip8297.HashF
 	}
 }
 
-func collectRow(node eip8297.Node, depth int16, rowPath eip8297.Bitpath, sum eip8297.HashFn, rows *referenceRows) Record {
+func collectRow(node pbtfixtures.Node, depth int16, rowPath eip8297.Bitpath, sum eip8297.HashFn, rows *referenceRows) Record {
 	record := Record{Form: RowRoot}
 	windowStart := rowPath.BitLen
 	windowEnd := windowStart + 4
@@ -359,13 +359,13 @@ func collectRow(node eip8297.Node, depth int16, rowPath eip8297.Bitpath, sum eip
 	return record
 }
 
-func collectWindow(node eip8297.Node, depth, windowStart, windowEnd int16, record *Record, sum eip8297.HashFn, rows *referenceRows) {
+func collectWindow(node pbtfixtures.Node, depth, windowStart, windowEnd int16, record *Record, sum eip8297.HashFn, rows *referenceRows) {
 	switch current := node.(type) {
-	case *eip8297.Leaf:
+	case *pbtfixtures.Leaf:
 		path := eip8297.PathFromBits(current.Key, int16(len(current.Key)*8))
 		slot := int(slotFromPath(&path, windowStart))
 		record.Cells[slot] = Cell{Kind: LeafCell, Key: slices.Clone(current.Key), Value: valueArray(current.Value)}
-	case *eip8297.Branch:
+	case *pbtfixtures.Branch:
 		split := depth + int16(len(current.Prefix))
 		if split < windowEnd {
 			collectWindow(current.Left, split+1, windowStart, windowEnd, record, sum, rows)
@@ -378,25 +378,25 @@ func collectWindow(node eip8297.Node, depth, windowStart, windowEnd int16, recor
 		record.Cells[slot] = Cell{
 			Kind:   BranchCell,
 			Prefix: prefix,
-			Left:   eip8297.MerkelizeWith(current.Left, sum),
-			Right:  eip8297.MerkelizeWith(current.Right, sum),
+			Left:   pbtfixtures.MerkelizeWith(current.Left, sum),
+			Right:  pbtfixtures.MerkelizeWith(current.Right, sum),
 		}
 		rows.addRow(node, depth, sum)
 	}
 }
 
-func referenceSubtree(node eip8297.Node, depth int16, path *eip8297.Bitpath) eip8297.Node {
+func referenceSubtree(node pbtfixtures.Node, depth int16, path *eip8297.Bitpath) pbtfixtures.Node {
 	if depth == path.BitLen {
 		return node
 	}
-	if _, ok := node.(*eip8297.Leaf); ok {
+	if _, ok := node.(*pbtfixtures.Leaf); ok {
 		return node
 	}
-	branch := node.(*eip8297.Branch)
+	branch := node.(*pbtfixtures.Branch)
 	split := depth + int16(len(branch.Prefix))
 	if path.BitLen <= split {
 		offset := path.BitLen - depth
-		return &eip8297.Branch{Prefix: slices.Clone(branch.Prefix[offset:]), Left: branch.Left, Right: branch.Right}
+		return &pbtfixtures.Branch{Prefix: slices.Clone(branch.Prefix[offset:]), Left: branch.Left, Right: branch.Right}
 	}
 	if path.Bit(split) == 0 {
 		return referenceSubtree(branch.Left, split+1, path)
@@ -404,17 +404,17 @@ func referenceSubtree(node eip8297.Node, depth int16, path *eip8297.Bitpath) eip
 	return referenceSubtree(branch.Right, split+1, path)
 }
 
-func firstLeafPath(node eip8297.Node) eip8297.Bitpath {
-	var leaf *eip8297.Leaf
-	var find func(eip8297.Node)
-	find = func(current eip8297.Node) {
+func firstLeafPath(node pbtfixtures.Node) eip8297.Bitpath {
+	var leaf *pbtfixtures.Leaf
+	var find func(pbtfixtures.Node)
+	find = func(current pbtfixtures.Node) {
 		if leaf != nil {
 			return
 		}
 		switch value := current.(type) {
-		case *eip8297.Leaf:
+		case *pbtfixtures.Leaf:
 			leaf = value
-		case *eip8297.Branch:
+		case *pbtfixtures.Branch:
 			find(value.Left)
 			find(value.Right)
 		}
@@ -479,9 +479,9 @@ func blake3Hash(data []byte) common.Hash {
 	return common.Hash(blake3.Sum256(data))
 }
 
-func randomEntries(seed int64, count int) []eip8297.Entry {
+func randomEntries(seed int64, count int) []pbtfixtures.Entry {
 	rng := rand.New(rand.NewSource(seed))
-	entries := make([]eip8297.Entry, 0, count)
+	entries := make([]pbtfixtures.Entry, 0, count)
 	seen := make(map[string]struct{}, count)
 	for len(entries) < count {
 		zone := len(entries) % 3
@@ -502,7 +502,7 @@ func randomEntries(seed int64, count int) []eip8297.Entry {
 		seen[string(key)] = struct{}{}
 		value := make([]byte, eip8297.ValueLength)
 		_, _ = rng.Read(value)
-		entries = append(entries, eip8297.Entry{Key: key, Value: value})
+		entries = append(entries, pbtfixtures.Entry{Key: key, Value: value})
 	}
 	return entries
 }
@@ -518,7 +518,7 @@ func recordPath(key []byte) eip8297.Bitpath {
 	return path
 }
 
-func referenceFoldResult(node eip8297.Node, split int16, sum eip8297.HashFn) FoldResult {
-	branch := node.(*eip8297.Branch)
-	return FoldResult{Split: split, Left: eip8297.MerkelizeWith(branch.Left, sum), Right: eip8297.MerkelizeWith(branch.Right, sum)}
+func referenceFoldResult(node pbtfixtures.Node, split int16, sum eip8297.HashFn) FoldResult {
+	branch := node.(*pbtfixtures.Branch)
+	return FoldResult{Split: split, Left: pbtfixtures.MerkelizeWith(branch.Left, sum), Right: pbtfixtures.MerkelizeWith(branch.Right, sum)}
 }

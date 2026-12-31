@@ -1,8 +1,8 @@
 # PBT witnesses
 
 Erigon exposes execution witnesses through `debug_executionWitness`. A PBT witness is built from the state before the
-requested block and is checked by replaying that block without reading the database. MPT replay keeps the existing
-`witnessVerifySkipped` assertion gate.
+requested block and is checked by replaying that block without reading the database. MPT replay runs when assertions
+are enabled.
 
 ## Request parameters
 
@@ -10,10 +10,10 @@ requested block and is checked by replaying that block without reading the datab
 the binary-trie fork and PBT after it. The explicit values are `"mpt"` and `"pbt"`. Any other value is an
 `rpc.InvalidParamsError`.
 
-`mode` selects the MPT response form. When omitted, it is `legacy`; the empty string and `"legacy"` have the same
-meaning. `"canonical"` requests the canonical MPT form. Other values are rejected. `mode` is an MPT-only parameter,
-so supplying it with a PBT result is an error saying that the mode applies to the MPT witness only. Canonical mode is
-valid for MPT after the binary-trie fork as well.
+`mode` selects the response form. When omitted, it is `legacy`; the empty string and `"legacy"` have the same meaning.
+`"canonical"` requests the canonical MPT form. Other values are rejected. PBT accepts omitted, empty and `"legacy"`
+mode values. `"canonical"` remains an MPT-only value. Canonical mode is valid for MPT after the binary-trie fork as
+well.
 
 The request resolution is implemented by `resolveWitnessRequest`, `resolveWitnessTrie` and `resolveWitnessMode` in
 `rpc/jsonrpc`.
@@ -40,6 +40,10 @@ names the requested trie and the failed condition. The check does not fall back 
 In dual mode, the hex trie is `kv.CommitmentDomain` and the binary trie is `kv.CommitmentBinDomain`. In a binary-only
 datadir, the binary trie uses `kv.CommitmentDomain`.
 
+Historical MPT requests use a reconstruction view of the commitment transaction. They remain available after the hex
+domain is stopped, while the live domain lifecycle still protects current-state operations. `eth_getProof`,
+`eth_getWitness` and historical `eth_simulateV1` use this view.
+
 ## Blob format
 
 The PBT blobs follow geth-pbt ref `793dedb`, in `trie/bintrie`, but Erigon uses its own witness implementation. The
@@ -52,6 +56,10 @@ sub-indices and 32-byte values. Its hash is the positional fold at that stored p
 
 The root path is empty. Every other path is the bit-prefix encoding produced by the witness path encoder. Paths are
 ordered by their encoded bytes, and `keys` and `state` remain parallel in that order.
+
+The SSZ `payloads/witness` endpoint does not serve PBT witnesses. Its current wire schema has no path list for PBT
+blobs, and its node-size limit is smaller than the PBT branch format. The endpoint returns an explicit unsupported
+witness error for binary-trie payloads.
 
 ## Node sets
 

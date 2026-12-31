@@ -19,7 +19,6 @@ package commands
 import (
 	"bufio"
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/hex"
 	"errors"
@@ -82,7 +81,6 @@ import (
 var (
 	branchPrefixFlag string
 	txnumFlag        uint64
-	freezeTrieFlag   string
 	verifyAsOf       []uint
 	verifyHistory    bool
 )
@@ -136,17 +134,7 @@ func init() {
 	withClearCommitment(cmdCommitmentRebuild)
 	withResume(cmdCommitmentRebuild)
 	withNoHistory(cmdCommitmentRebuild)
-	withRebuildOutputDatadir(cmdCommitmentRebuild)
-	cmdCommitmentRebuild.Flags().Uint64Var(&rebuildMaxShardSteps, "shard.steps", 0,
-		"steps one rebuild shard covers; 0 sizes it from the machine's RAM")
 	commitmentCmd.AddCommand(cmdCommitmentRebuild)
-
-	withChain(cmdCommitmentFreeze)
-	withDataDir(cmdCommitmentFreeze)
-	withConfig(cmdCommitmentFreeze)
-	withExperimentalCommitment(cmdCommitmentFreeze)
-	cmdCommitmentFreeze.Flags().StringVar(&freezeTrieFlag, "trie", dbstate.TrieVariantHex, "commitment trie to freeze")
-	commitmentCmd.AddCommand(cmdCommitmentFreeze)
 
 	// commitment print
 	withChain(cmdCommitmentPrint)
@@ -205,37 +193,6 @@ func init() {
 var commitmentCmd = &cobra.Command{
 	Use:   "commitment",
 	Short: "Commitment domain commands",
-}
-
-var cmdCommitmentFreeze = &cobra.Command{
-	Use:          "freeze",
-	Short:        "Freeze a commitment trie at the current state",
-	SilenceUsage: true,
-	RunE: func(cmd *cobra.Command, args []string) error {
-		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		if freezeTrieFlag != dbstate.TrieVariantHex {
-			return fmt.Errorf("only the hex commitment trie can be frozen, not %q", freezeTrieFlag)
-		}
-		dirs := datadir.New(datadirCli)
-		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, dirs.Chaindata), true, logger)
-		if err != nil {
-			return fmt.Errorf("opening DB: %w", err)
-		}
-		defer db.Close()
-
-		tx, err := db.BeginTemporalRo(ctx)
-		if err != nil {
-			return fmt.Errorf("begin temporal tx: %w", err)
-		}
-		defer tx.Rollback()
-		agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-		txNum, err := stagedsync.FreezeHexCommitment(tx, agg)
-		if err != nil {
-			return fmt.Errorf("freeze commitment domain: %w", err)
-		}
-		fmt.Printf("froze %s at txnum %d\n", kv.CommitmentDomain, txNum)
-		return nil
-	},
 }
 
 // integration commitment branch
@@ -328,93 +285,6 @@ func readBranch(stateReader commitmentdb.StateReader, prefix []byte, stepSize ui
 	return nil
 }
 
-// rebuildOutput is a datadir a rebuild writes into instead of the source, whose
-// non-commitment snapshots appear here as hardlinks.
-type rebuildOutput struct {
-	dirs   datadir.Dirs
-	target dbstate.RebuildTarget
-	source *dbstate.ErigonDBSettings
-}
-
-func refuseRebuildFromSettings(_ dbstate.RebuildTarget, source *dbstate.ErigonDBSettings, sourcePath string) error {
-	if source.TrieVariantName() == dbstate.TrieVariantBin || source.TrieVariantName() == dbstate.TrieVariantHexBin {
-		return fmt.Errorf("commitment rebuild: source datadir %s uses the bin commitment trie; use commitment convert-pbt", sourcePath)
-	}
-	return nil
-}
-
-func refuseRebuildFromSource(target dbstate.RebuildTarget, src datadir.Dirs) error {
-	source, err := dbstate.ReadErigonDBSettings(src)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("commitment rebuild: read source erigondb.toml: %w", err)
-	}
-	return refuseRebuildFromSettings(target, source, src.DataDir)
-}
-
-func stageRebuildOutput(src datadir.Dirs, outPath string, target dbstate.RebuildTarget, resume bool, logger log.Logger) (*rebuildOutput, error) {
-	if outPath == "" {
-		return nil, errors.New("commitment rebuild: empty output datadir")
-	}
-	// Nesting either way makes the hardlink walk descend into what it is creating.
-	// Checked before datadir.New, which would create that tree inside the source.
-	outDataDir := datadir.Open(outPath).DataDir
-	if nested, err := pathsOverlap(src.DataDir, outDataDir); err != nil {
-		return nil, err
-	} else if nested {
-		return nil, fmt.Errorf("commitment rebuild: output datadir %s overlaps the source datadir %s", outDataDir, src.DataDir)
-	}
-	out := datadir.New(outPath)
-	if !resume {
-		hasFiles, err := datadirHasFiles(out.DataDir)
-		if err != nil {
-			return nil, err
-		}
-		if hasFiles {
-			return nil, fmt.Errorf("commitment rebuild: output datadir %s is not empty; pass --resume to continue that run or point --output.datadir elsewhere", out.DataDir)
-		}
-	}
-
-	existing, err := commitmentFilesIn(out.SnapDomain)
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) > 0 && !resume {
-		return nil, fmt.Errorf("commitment rebuild: %s already holds %d commitment files; pass --resume to continue that run or point --output.datadir elsewhere", out.SnapDomain, len(existing))
-	}
-
-	source, err := dbstate.ReadErigonDBSettings(src)
-	if err != nil {
-		return nil, fmt.Errorf("commitment rebuild: read source erigondb.toml: %w", err)
-	}
-
-	o := &rebuildOutput{dirs: out, target: target, source: source}
-	if len(existing) > 0 {
-		if err := requireKeptFilesMatchTarget(out, o.settings()); err != nil {
-			return nil, err
-		}
-	}
-	if resume {
-		if err := validateStagedOutput(src, out, o.settings()); err != nil {
-			return nil, err
-		}
-	}
-
-	linked, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
-	if err != nil {
-		return nil, err
-	}
-
-	if err := dbstate.WriteErigonDBSettings(out, o.settings()); err != nil {
-		return nil, err
-	}
-	logger.Info("[commitment_rebuild] staged output datadir", "path", out.DataDir,
-		"linkedFiles", linked, "keptCommitmentFiles", len(existing))
-	return o, nil
-}
-
 func datadirHasFiles(root string) (bool, error) {
 	var hasFiles bool
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -427,87 +297,6 @@ func datadirHasFiles(root string) (bool, error) {
 		return nil
 	})
 	return hasFiles, err
-}
-
-func validateStagedOutput(src, out datadir.Dirs, want *dbstate.ErigonDBSettings) error {
-	if _, err := os.Stat(out.DataDir); err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	return filepath.WalkDir(out.DataDir, func(path string, entry os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if entry.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(out.DataDir, path)
-		if err != nil {
-			return err
-		}
-		snapRel, err := filepath.Rel(out.Snap, path)
-		if err != nil {
-			return err
-		}
-		if snapRel == "." || strings.HasPrefix(snapRel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("commitment rebuild: unexpected file outside snapshots: %s", rel)
-		}
-		if snapRel == dbstate.ERIGONDB_SETTINGS_FILE {
-			return nil
-		}
-		commitmentRel, err := filepath.Rel(out.SnapDomain, path)
-		if err != nil {
-			return err
-		}
-		if commitmentRel != "." && !strings.HasPrefix(commitmentRel, ".."+string(filepath.Separator)) && isCommitmentFileName(entry.Name()) {
-			return nil
-		}
-		sourcePath := filepath.Join(src.Snap, snapRel)
-		sourceInfo, err := os.Stat(sourcePath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return fmt.Errorf("commitment rebuild: unexpected file in resumed output: %s", snapRel)
-			}
-			return err
-		}
-		outputInfo, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !os.SameFile(sourceInfo, outputInfo) {
-			return fmt.Errorf("commitment rebuild: existing output file %s does not match source; remove it or restart with a clean output datadir", snapRel)
-		}
-		return nil
-	})
-}
-
-// requireKeptFilesMatchTarget refuses a --resume run under a scheme other than the
-// one the kept commitment files were built with. Staging is about to overwrite the
-// toml that describes them, which is the only record of what they are.
-func requireKeptFilesMatchTarget(out datadir.Dirs, want *dbstate.ErigonDBSettings) error {
-	kept, err := dbstate.ReadErigonDBSettings(out)
-	if errors.Is(err, fs.ErrNotExist) {
-		kept = &dbstate.ErigonDBSettings{} // no toml: those files read as hex
-	} else if err != nil {
-		return fmt.Errorf("commitment rebuild: read output erigondb.toml: %w", err)
-	}
-	if kept.TrieVariantName() == want.TrieVariantName() && kept.TrieHashName() == want.TrieHashName() {
-		return nil
-	}
-	return fmt.Errorf("commitment rebuild: %s holds commitment files built as %s/%s; --resume cannot continue them as %s/%s",
-		out.SnapDomain, kept.TrieVariantName(), kept.TrieHashName(), want.TrieVariantName(), want.TrieHashName())
-}
-
-func (o *rebuildOutput) settings() *dbstate.ErigonDBSettings {
-	refs := o.source.RefsInCommitmentBranches()
-	s := &dbstate.ErigonDBSettings{
-		StepSize:                       o.source.StepSize,
-		StepsInFrozenFile:              o.source.StepsInFrozenFile,
-		ReferencesInCommitmentBranches: &refs,
-	}
-	return s
 }
 
 // pathsOverlap reports whether either path is the other or contains it.
@@ -559,130 +348,6 @@ func isCommitmentFileName(name string) bool {
 	return ok && (parsed.TypeString == kv.CommitmentDomain.String() || parsed.TypeString == kv.CommitmentBinDomain.String())
 }
 
-func isHexCommitmentFileName(name string) bool {
-	parsed, _, ok := snaptype.ParseFileName("", name)
-	return ok && parsed.TypeString == kv.CommitmentDomain.String()
-}
-
-// commitmentFileSize is one commitment .kv as it ended up on disk.
-type commitmentFileSize struct {
-	Name     string
-	StepFrom uint64
-	StepTo   uint64
-	Bytes    int64
-}
-
-// commitmentFileSizes stats the commitment .kv files a rebuild left in a
-// SnapDomain directory, in step order. A directory that was never written is a
-// rebuild with nothing to report rather than an error.
-func commitmentFileSizes(snapDomain string) ([]commitmentFileSize, error) {
-	entries, err := os.ReadDir(snapDomain)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var sizes []commitmentFileSize
-	for _, e := range entries {
-		if e.IsDir() || filepath.Ext(e.Name()) != ".kv" || !isHexCommitmentFileName(e.Name()) {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			return nil, err
-		}
-		f := commitmentFileSize{Name: e.Name(), Bytes: info.Size()}
-		if parsed, _, ok := snaptype.ParseFileName(snapDomain, e.Name()); ok {
-			f.StepFrom, f.StepTo = parsed.From, parsed.To
-		}
-		sizes = append(sizes, f)
-	}
-	slices.SortFunc(sizes, func(a, b commitmentFileSize) int {
-		if a.StepFrom != b.StepFrom {
-			return cmp.Compare(a.StepFrom, b.StepFrom)
-		}
-		return cmp.Compare(a.StepTo, b.StepTo)
-	})
-	return sizes, nil
-}
-
-func totalCommitmentBytes(files []commitmentFileSize) int64 {
-	var total int64
-	for _, f := range files {
-		total += f.Bytes
-	}
-	return total
-}
-
-// rebuildReportDir is the SnapDomain the rebuild wrote its commitment files to,
-// which for an output run is the staged directory and not the source it read.
-func rebuildReportDir(out *rebuildOutput, src datadir.Dirs) string {
-	if out != nil {
-		return out.dirs.SnapDomain
-	}
-	return src.SnapDomain
-}
-
-// formatRebuildReport lays the rebuild's counts and the sizes on disk out as
-// tab-separated tables. Column names are part of the output: the numbers are
-// meant to be pasted next to another run's.
-func formatRebuildReport(files []commitmentFileSize, report *dbstate.RebuildReport) string {
-	var b strings.Builder
-	if report != nil {
-		fmt.Fprintf(&b, "# commitment_rebuild target=%s\n", report.Target.Variant)
-	}
-
-	b.WriteString("# commitment_files\nfile\tstep_from\tstep_to\tbytes\n")
-	var stepFrom, stepTo uint64
-	for i, f := range files {
-		if i == 0 {
-			stepFrom = f.StepFrom
-		}
-		stepTo = max(stepTo, f.StepTo)
-		fmt.Fprintf(&b, "%s\t%d\t%d\t%d\n", f.Name, f.StepFrom, f.StepTo, f.Bytes)
-	}
-	fmt.Fprintf(&b, "total\t%d\t%d\t%d\n", stepFrom, stepTo, totalCommitmentBytes(files))
-	if report == nil {
-		return b.String()
-	}
-
-	b.WriteString("\n# rebuild_ranges\nstep_from\tstep_to\ttxn_from\ttxn_to\tkeys_in_files\tkeys_processed\troot\n")
-	for _, r := range report.Ranges {
-		fmt.Fprintf(&b, "%d\t%d\t%d\t%d\t%d\t%d\t%x\n", r.StepFrom, r.StepTo, r.TxnFrom, r.TxnTo, r.KeysInFiles, r.KeysProcessed, r.RootHash)
-	}
-
-	b.WriteString("\n# rebuild_shards\nrange_step_from\trange_step_to\tstep_from\tstep_to\tkeys\n")
-	for _, r := range report.Ranges {
-		for _, s := range r.Shards {
-			fmt.Fprintf(&b, "%d\t%d\t%d\t%d\t%d\n",
-				r.StepFrom, r.StepTo, s.StepFrom, s.StepTo, s.Keys)
-		}
-	}
-	return b.String()
-}
-
-func commitmentFilesIn(snapDomain string) ([]string, error) {
-	entries, err := os.ReadDir(snapDomain)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	var found []string
-	for _, e := range entries {
-		if !e.IsDir() && isHexCommitmentFileName(e.Name()) {
-			found = append(found, e.Name())
-		}
-	}
-	return found, nil
-}
-
-// linkSnapshotsExceptCommitment hardlinks srcRoot's tree into dstRoot, leaving out
-// the source's commitment files and its erigondb.toml: those are the rebuild's own
-// output. Destinations that already exist are kept, which is what makes a --resume
-// run reuse the commitment files it produced earlier.
 func linkSnapshotsExceptCommitment(srcRoot, dstRoot string) (int, error) {
 	return linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot, false)
 }
@@ -702,10 +367,13 @@ func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt
 			if rel == "." {
 				return nil
 			}
+			if strings.HasPrefix(rel, pbtImportStagePrefix) {
+				return filepath.SkipDir
+			}
 			return os.MkdirAll(dst, 0o755)
 		}
 		if !d.Type().IsRegular() {
-			return fmt.Errorf("commitment rebuild: %s is not a regular file; the output can only be staged from a tree the hardlink walk can reproduce", p)
+			return fmt.Errorf("link snapshots: %s is not a regular file; the output can only be staged from a tree the hardlink walk can reproduce", p)
 		}
 		if isCommitmentFileName(d.Name()) || d.Name() == dbstate.ERIGONDB_SETTINGS_FILE || d.Name() == "pbt-manifest.toml" || d.Name() == dbstate.COMMITMENT_STOP_FILE {
 			return nil
@@ -721,7 +389,7 @@ func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt
 					return readErr
 				}
 				if !bytes.Equal(sourceSalt, destinationSalt) {
-					return fmt.Errorf("commitment rebuild: existing output file %s differs from source", rel)
+					return fmt.Errorf("link snapshots: existing output file %s differs from source", rel)
 				}
 				return nil
 			}
@@ -730,14 +398,14 @@ func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt
 				return err
 			}
 			if !os.SameFile(srcInfo, dstInfo) {
-				return fmt.Errorf("commitment rebuild: existing output file %s does not match source; remove it or restart with a clean output datadir", rel)
+				return fmt.Errorf("link snapshots: existing output file %s does not match source; remove it or restart with a clean output datadir", rel)
 			}
 			return nil
 		} else if !os.IsNotExist(err) {
 			return err
 		}
 		if err := os.Link(p, dst); err != nil {
-			return fmt.Errorf("commitment rebuild: hardlink %s: %w (the output datadir must be on the same filesystem as the source)", rel, err)
+			return fmt.Errorf("link snapshots: hardlink %s: %w (the output datadir must be on the same filesystem as the source)", rel, err)
 		}
 		linked++
 		return nil
@@ -745,7 +413,6 @@ func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt
 	return linked, err
 }
 
-// integration commitment rebuild
 var cmdCommitmentVerify = &cobra.Command{
 	Use:          "verify",
 	Short:        "Fold the v3 commitment records to the stored state root, at the latest state and at --asof txNums; fails on orphan records",
@@ -795,88 +462,33 @@ var cmdCommitmentRebuild = &cobra.Command{
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
-		return runCommitmentRebuild(cmd, args, logger, ctx)
-	},
-}
-
-func runCommitmentRebuild(cmd *cobra.Command, _ []string, logger log.Logger, ctx context.Context) error {
-	sourceDirs := datadir.Open(datadirCli)
-	if _, _, _, err := utils.SetCommitmentV3FromFiles(sourceDirs); err != nil {
-		return err
-	}
-	target, err := resolveCommitmentRebuildTarget()
-	if err != nil {
-		return err
-	}
-	target.MaxShardSteps = rebuildMaxShardSteps
-	if err := checkRebuildFlags(rebuildOutputDatadir != ""); err != nil {
-		return err
-	}
-	// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
-	statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
-	commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset && rebuildOutputDatadir == ""
-	defer func() { commitmentRebuildOpen, clearsCommitmentState = false, false }()
-	if reset {
+		if err := refuseBinTrieRebuild(datadir.Open(datadirCli)); err != nil {
+			return err
+		}
+		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
+		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
+		commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset
+		defer func() { commitmentRebuildOpen, clearsCommitmentState = false, false }()
 		db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), true, logger)
 		if err != nil {
 			return fmt.Errorf("opening DB: %w", err)
 		}
 		defer db.Close()
-		return rawdbreset.Reset(ctx, db, stages.Execution)
-	}
-	if err := refuseRebuildFromSource(target, sourceDirs); err != nil {
-		return err
-	}
-	var out *rebuildOutput
-	if rebuildOutputDatadir != "" {
-		if out, err = stageRebuildOutput(datadir.Open(datadirCli), rebuildOutputDatadir, target, resume, logger); err != nil {
-			return err
-		}
-		datadirCli = out.dirs.DataDir
-	}
-	db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), out == nil, logger)
-	if err != nil {
-		return fmt.Errorf("opening DB: %w", err)
-	}
-	defer db.Close()
-	return commitmentRebuild(db, cmd.Context(), logger, target, out)
-}
-
-func resolveCommitmentRebuildTarget() (dbstate.RebuildTarget, error) {
-	return dbstate.DefaultRebuildTarget().Resolve()
+		return commitmentRebuild(db, cmd.Context(), logger)
+	},
 }
 
 var commitmentRebuildOpen, clearsCommitmentState bool
 
-// checkRebuildFlags refuses the flag combinations a rebuild cannot honour. It runs
-// before the output datadir is staged, so a refused run touches no filesystem.
-func checkRebuildFlags(hasOutput bool) error {
+func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	if clearCommitment && resume {
 		return errors.New("--clear-commitment and --resume are mutually exclusive")
 	}
 	if noHistory && clearCommitment {
 		return errors.New("--no-history and --clear-commitment are mutually exclusive")
 	}
-	if hasOutput && clearCommitment {
-		return errors.New("--clear-commitment and --output.datadir are mutually exclusive: --clear-commitment deletes the source datadir's commitment files")
-	}
-	if hasOutput && reset {
-		return errors.New("--reset and --output.datadir are mutually exclusive: --reset writes to the source datadir")
-	}
-	if hasOutput && !noHistory {
-		return errors.New("--output.datadir needs --no-history: the staged directory holds no commitment history files to extend, and the with-history rebuild ignores the rebuild target")
-	}
-	return nil
-}
 
-func commitmentRebuildDomain(_ dbstate.RebuildTarget, _ []kv.Domain) kv.Domain {
-	return kv.CommitmentDomain
-}
-
-func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logger, rebuildTarget dbstate.RebuildTarget, out *rebuildOutput) error {
-	if err := checkRebuildFlags(out != nil); err != nil {
-		return err
-	}
+	dirs := datadir.New(datadirCli)
 	if reset {
 		return rawdbreset.Reset(ctx, db, stages.Execution)
 	}
@@ -885,27 +497,6 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 			return err
 		}
 	}
-
-	dirs := datadir.New(datadirCli)
-	var source *dbstate.ErigonDBSettings
-	if out != nil {
-		source = out.source
-	} else {
-		var err error
-		source, err = dbstate.ReadErigonDBSettings(dirs)
-		if errors.Is(err, fs.ErrNotExist) {
-			source = nil
-		} else if err != nil {
-			return fmt.Errorf("commitment rebuild: read source erigondb.toml: %w", err)
-		}
-	}
-	if source != nil {
-		if err := refuseRebuildFromSettings(rebuildTarget, source, dirs.DataDir); err != nil {
-			return err
-		}
-	}
-	agg := db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	rebuildDomain := commitmentRebuildDomain(rebuildTarget, agg.CommitmentDomains())
 
 	br, _ := blocksIO(db, logger)
 	cfg := stagedsync.StageTrieCfg(db, true, true, dirs.Tmp, br, dbg.MaxReorgDepth)
@@ -920,7 +511,7 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 	}
 
 	if !clearCommitment {
-		domainProgress := rwTx.Debug().DomainProgress(rebuildDomain)
+		domainProgress := rwTx.Debug().DomainProgress(kv.CommitmentDomain)
 		ok, err := br.TxnumReader().IsMaxTxNumPopulated(rwTx, domainProgress)
 		if err != nil {
 			return err
@@ -965,12 +556,9 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 		}
 	}
 
-	switch {
-	case out != nil:
-		// The staged output holds no commitment files unless --resume asked for them,
-		// so there is nothing to clear; the source datadir and its DB stay inputs.
-		rwTx.Rollback()
-	case !resume:
+	temporalDB := db.(*temporal.DB)
+	agg := temporalDB.Agg().(*dbstate.Aggregator)
+	if !resume {
 		agg.CloseFilesNoReopen()
 		// remove all existing state commitment snapshots
 		// when not rebuilding with history, only delete domain files (preserve existing history/index)
@@ -981,13 +569,13 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 			DryRun:                 false,
 			StepRange:              "0-999999",
 			OnlyDomain:             !withHistory,
-			DomainNames:            []string{rebuildDomain.String()},
+			DomainNames:            []string{kv.CommitmentDomain.String()},
 		}); err != nil {
 			return err
 		}
 
 		log.Info("Clearing commitment-related DB tables to rebuild on clean data...")
-		sconf := statecfg.Schema.GetDomainCfg(rebuildDomain)
+		sconf := statecfg.Schema.CommitmentDomain
 		for _, tn := range sconf.Tables() {
 			log.Info("Clearing", "table", tn)
 			if err := rwTx.ClearTable(tn); err != nil {
@@ -1002,7 +590,7 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 				return err
 			}
 		}
-	default:
+	} else {
 		rwTx.Rollback()
 	}
 
@@ -1011,34 +599,37 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 		return nil
 	}
 
-	temporalDB := db.(*temporal.DB)
 	if err = temporalDB.OpenStateSnapshots(ctx); err != nil { // reopen after snapshot file deletions
 		return fmt.Errorf("failed to re-open aggregator: %w", err)
 	}
 
 	blockSnapBuildSema := semaphore.NewWeighted(int64(runtime.NumCPU()))
-	agg.ForTestReferencesInCommitmentBranches(rebuildDomain, false)
+	agg.ForTestReferencesInCommitmentBranches(kv.CommitmentDomain, false)
 	agg.SetSnapshotBuildSema(blockSnapBuildSema)
 	agg.SetErigondbDomainStepsInFrozenFile(config3.UnboundedDomainMerge)
 	agg.PresetOfflineMerge()
 	agg.PeriodicalyPrintProcessSet(ctx)
 
-	var report *dbstate.RebuildReport
 	if withHistory {
 		if _, err := stagedsync.RebuildPatriciaTrieWithHistory(ctx, cfg, squeeze); err != nil {
 			return err
 		}
 	} else {
-		if _, report, err = stagedsync.RebuildPatriciaTrieBasedOnFiles(ctx, cfg, squeeze, rebuildTarget); err != nil {
+		if _, err := stagedsync.RebuildPatriciaTrieBasedOnFiles(ctx, cfg, squeeze); err != nil {
 			return err
 		}
 	}
+	return nil
+}
 
-	files, err := commitmentFileSizes(rebuildReportDir(out, dirs))
-	if err != nil {
-		return err
+func refuseBinTrieRebuild(dirs datadir.Dirs) error {
+	settings, err := dbstate.ReadErigonDBSettings(dirs)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("commitment rebuild: read erigondb.toml: %w", err)
 	}
-	fmt.Println(formatRebuildReport(files, report))
+	if statecfg.ExperimentalBinCommitment || !reset && settings != nil && (settings.TrieVariantName() == dbstate.TrieVariantBin || settings.TrieVariantName() == dbstate.TrieVariantHexBin) {
+		return fmt.Errorf("commitment rebuild: %s uses the bin commitment trie; use commitment convert-pbt", dirs.DataDir)
+	}
 	return nil
 }
 

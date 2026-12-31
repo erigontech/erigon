@@ -220,15 +220,16 @@ func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, err
 	return root, nil
 }
 
-func VerifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain) (common.Hash, error) {
-	return verifyPBinDomainRoot(ctx, tx, aggregator, domain, nil)
+func VerifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, workers int) (common.Hash, error) {
+	return verifyPBinDomainRoot(ctx, tx, aggregator, domain, workers, nil)
 }
 
-func verifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, stats *pbt.VerifyStats) (common.Hash, error) {
+func verifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, workers int, stats *pbt.VerifyStats) (common.Hash, error) {
 	if tx == nil || aggregator == nil {
 		return common.Hash{}, fmt.Errorf("pbin verification: missing database input")
 	}
 	cfg := pbinConversionTrieConfig()
+	cfg.WarmupNumWorkers = PBinConvertWorkers(workers)
 	at := aggregator.BeginFilesRo()
 	defer at.Close()
 	progress := NewPBTProgress(PBTProgressConfig{Message: "PBT verification progress", Phase: "domain root verify " + domain.String(), TempDir: aggregator.Dirs().Tmp})
@@ -236,14 +237,6 @@ func verifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Agg
 	if len(at.Files(domain)) == 0 {
 		return eip8297.EmptyTreeHash, nil
 	}
-	verifyStats := stats
-	if verifyStats == nil {
-		verifyStats = new(pbt.VerifyStats)
-	}
-	verifyStats.SetLiveProgress(func(rows, bytes uint64) {
-		progress.SetFields("rows_live", rows, "bytes_live", bytes)
-	})
-	defer verifyStats.SetLiveProgress(nil)
 	log.Root().Info("PBT verification started", "phase", "pbt verify", "domain", domain.String())
 	domains, err := execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(domain), execctx.WithoutCommitmentSeek())
 	if err != nil {
@@ -254,36 +247,39 @@ func verifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Agg
 	if commitmentCtx == nil {
 		return common.Hash{}, fmt.Errorf("pbin verification: commitment domain %s is unavailable", domain)
 	}
-	commitmentCtx.SetVerifyPointLookupCounter(&verifyStats.PointLookups)
-	defer commitmentCtx.SetVerifyPointLookupCounter(nil)
 	err = commitmentCtx.PrepareForVerification(tx)
 	if err != nil {
 		return common.Hash{}, fmt.Errorf("pbin verification: prepare: %w", err)
 	}
-	trie := commitmentCtx.Trie()
-	verifier, ok := trie.(interface {
-		VerifyContext(context.Context, int, commitment.TrieContextFactory) error
-	})
+	trie, ok := commitmentCtx.Trie().(*pbt.CommitmentTrie)
 	if !ok {
 		return common.Hash{}, fmt.Errorf("pbin verification: trie does not support verification")
 	}
+	memory := new(pbt.VerifyMemory)
+	if stats != nil {
+		memory = &stats.VerifyMemory
+		trie.SetVerifyStats(stats)
+		defer trie.SetVerifyStats(nil)
+	} else {
+		trie.SetVerifyMemory(memory)
+		defer trie.SetVerifyMemory(nil)
+	}
+	memory.SetLiveProgress(func(rows, bytes uint64) {
+		progress.SetFields("rows_live", rows, "bytes_live", bytes)
+	})
+	defer memory.SetLiveProgress(nil)
 	var verifiedRows uint64
-	if progressTrie, ok := trie.(interface{ SetVerifyProgress(func([]byte)) }); ok {
-		progressTrie.SetVerifyProgress(func([]byte) {
-			verifiedRows++
-			if verifiedRows%4096 == 0 {
-				progress.Add(4096)
-			}
-		})
-		defer progressTrie.SetVerifyProgress(nil)
-	}
-	if statsTrie, ok := trie.(interface{ SetVerifyStats(*pbt.VerifyStats) }); ok {
-		statsTrie.SetVerifyStats(verifyStats)
-		defer statsTrie.SetVerifyStats(nil)
-	}
+	trie.SetVerifyProgress(func([]byte) {
+		verifiedRows++
+		if verifiedRows%4096 == 0 {
+			progress.Add(4096)
+		}
+	})
+	defer trie.SetVerifyProgress(nil)
 	factory, release := commitmentCtx.VerificationContextFactory(tx)
 	defer release()
-	verifyErr := verifier.VerifyContext(ctx, cfg.PBinWorkersOrDefault(), factory)
+	verifyErr := trie.VerifyContext(ctx, cfg.PBinWorkersOrDefault(), factory)
+	progress.SetFields("rows_live", memory.LiveRows.Load(), "bytes_live", memory.LiveBytes.Load())
 	if remainder := verifiedRows % 4096; remainder != 0 {
 		progress.Add(remainder)
 	}

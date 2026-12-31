@@ -28,6 +28,8 @@ import (
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/artifact"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 func TestForEachPBinArtifactLeafStreamsEmptyArtifact(t *testing.T) {
@@ -49,12 +51,12 @@ func TestForEachPBinArtifactLeafStreamsEmptyArtifact(t *testing.T) {
 func TestForEachPBinArtifactLeafKeepsCodeZoneLeaves(t *testing.T) {
 	var balance uint256.Int
 	balance.SetUint64(1)
-	entries := eip8297.EmbedState([][]eip8297.State{{
+	entries := pbtstate.EmbedState([][]pbtstate.State{{
 		{Address: []byte{1}, Balance: balance, Code: []byte{1, 2, 3}, Slots: map[string][]byte{"\x01": {1}, "\x41": {2, 0}, "\x42": {3}}},
 		{Address: []byte{2}, Nonce: 2, Code: append(bytes.Clone(eip8297.DelegationMarker[:]), bytes.Repeat([]byte{3}, 20)...)},
 	}})
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	wantRoot := eip8297.StateRootWithHash(entries, eip8297.HashBytes)
+	wantRoot := pbtfixtures.StateRootWithHash(entries, eip8297.HashBytes)
 	var snapshot bytes.Buffer
 	_, err := artifact.WriteSnapshotStream(&snapshot, func(emit func([]byte, []byte) error) error {
 		for _, entry := range entries {

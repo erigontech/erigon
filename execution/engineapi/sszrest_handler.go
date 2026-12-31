@@ -50,8 +50,11 @@ const (
 	problemUnsupportedMediaType = "/engine-api/errors/unsupported-media-type"
 	problemInvalidBody          = "/engine-api/errors/invalid-body"
 	problemInvalidAttributes    = "/engine-api/errors/invalid-attributes"
+	problemUnsupportedWitness   = "/engine-api/errors/unsupported-witness"
 	problemInternal             = "/engine-api/errors/internal"
 )
+
+var errSSZPBTWitnessUnsupported = errors.New("SSZ newPayload with witness is not supported for binary-trie payloads")
 
 func (e *EngineServer) SSZRESTHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -275,7 +278,7 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func (e *EngineServer) handleSSZNewPayload(w http.ResponseWriter, r *http.Request, forkName string, version clparams.StateVersion) {
-	status, ok := e.sszNewPayload(w, r, forkName, version, nil)
+	status, ok := e.sszNewPayload(w, r, forkName, version, false, nil)
 	if !ok {
 		return
 	}
@@ -290,7 +293,7 @@ func (e *EngineServer) handleSSZNewPayloadWithWitness(w http.ResponseWriter, r *
 	}
 	var witness *jsonrpc.ExecutionWitnessResult
 	var witnessErr error
-	status, ok := e.sszNewPayload(w, r, forkName, version, func(payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) {
+	status, ok := e.sszNewPayload(w, r, forkName, version, true, func(payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) {
 		witness, witnessErr = e.payloadWitness(r.Context(), payload, built)
 	})
 	if !ok {
@@ -333,7 +336,7 @@ func (e *EngineServer) payloadWitness(ctx context.Context, payload *engine_types
 }
 
 // sszNewPayload returns false once it has written an error response.
-func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, forkName string, version clparams.StateVersion, onValid func(payload *engine_types.ExecutionPayload, witness *jsonrpc.ExecutionWitnessResult)) (*engine_types.PayloadStatus, bool) {
+func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, forkName string, version clparams.StateVersion, rejectPBTWitness bool, onValid func(payload *engine_types.ExecutionPayload, witness *jsonrpc.ExecutionWitnessResult)) (*engine_types.PayloadStatus, bool) {
 	if !checkSSZContentType(w, r) {
 		return nil, false
 	}
@@ -347,6 +350,10 @@ func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, for
 		return nil, false
 	}
 	if !e.checkSSZForkTimestamp(w, forkName, uint64(payload.Timestamp)) {
+		return nil, false
+	}
+	if rejectPBTWitness && e.config.IsBinaryTrie(uint64(payload.Timestamp)) {
+		writeProblem(w, http.StatusNotImplemented, problemUnsupportedWitness, errSSZPBTWitnessUnsupported.Error())
 		return nil, false
 	}
 	var status *engine_types.PayloadStatus

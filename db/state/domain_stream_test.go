@@ -73,6 +73,10 @@ func TestCommitmentDomain_DebugRangeLatestOffsetsSkipPrefix(t *testing.T) {
 	}
 	require.NoError(t, writer.Flush(ctx, tx))
 	writer.Close()
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, _, _, err = domainRoTx.DebugRangeLatestVerifyData(cancelled, tx, pbt.GlobalRootKey(), 4, 1)
+	require.ErrorIs(t, err, context.Canceled)
 	domainRoTx.Close()
 	collateAndMerge(t, tx, d, 160)
 	require.NoError(t, tx.Commit())
@@ -104,7 +108,9 @@ func TestCommitmentDomain_DebugRangeLatestOffsetsSkipPrefix(t *testing.T) {
 		}
 	}
 	require.Len(t, starts, 2)
-	prefixOffsets, fileEnds, _, err := domainRoTx.DebugRangeLatestVerifyData(readTx, pbt.GlobalRootKey(), 4)
+	_, _, _, err = domainRoTx.DebugRangeLatestVerifyData(cancelled, nil, pbt.GlobalRootKey(), 4, 1)
+	require.ErrorIs(t, err, context.Canceled)
+	prefixOffsets, fileEnds, _, err := domainRoTx.DebugRangeLatestVerifyData(ctx, readTx, pbt.GlobalRootKey(), 4, 1)
 	require.NoError(t, err)
 	offsets := make([][]uint64, len(starts))
 	for i, start := range starts {

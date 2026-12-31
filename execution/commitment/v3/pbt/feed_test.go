@@ -29,6 +29,8 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 func TestTranslateFeedBuildsBasicData(t *testing.T) {
@@ -45,6 +47,13 @@ func TestTranslateFeedBuildsBasicData(t *testing.T) {
 	require.Len(t, ops, 2)
 	require.Equal(t, eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey), ops[0].Key)
 	require.Equal(t, eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey), ops[1].Key)
+}
+
+func TestInsertWithMergeReportsMissingZeroBasicAsNew(t *testing.T) {
+	key := eip8297.TreeKeyAccount(common.Hex2Bytes("0000000000000000000000000000000000000001"), eip8297.BasicDataLeafKey)
+	existing, err := NewTrie(newTrieTestContext()).insertWithMerge(key, [eip8297.ValueLength]byte{}, &feedMerge{kind: mergeBasicData})
+	require.NoError(t, err)
+	require.False(t, existing)
 }
 
 func TestTranslateFeedMergeOperationsCanBeProcessedInSingleOperationBatches(t *testing.T) {
@@ -70,6 +79,71 @@ func TestTranslateFeedMergeOperationsCanBeProcessedInSingleOperationBatches(t *t
 	require.Equal(t, want, got)
 }
 
+func TestProcessFeedExistingMergeSplitAcrossParallelCallsPreservesDelegation(t *testing.T) {
+	address := common.Hex2Bytes("0000000000000000000000000000000000000011")
+	firstOps, updateOps := delegationMergeOps(t, address)
+	ctx := newTrieTestContext()
+	trie := NewTrie(ctx)
+	_, err := trie.Process(firstOps)
+	require.NoError(t, err)
+	_, err = trie.ProcessParallelContext(t.Context(), []Op{updateOps[0]}, 2)
+	require.NoError(t, err)
+	got, err := trie.ProcessParallelContext(t.Context(), []Op{updateOps[1]}, 2)
+	require.NoError(t, err)
+	freshCtx := newTrieTestContext()
+	fresh := NewTrie(freshCtx)
+	_, err = fresh.Process(firstOps)
+	require.NoError(t, err)
+	want, err := fresh.Process(updateOps)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, freshCtx.records, ctx.records)
+}
+
+func TestProcessFeedExistingMergeSplitAtParallelBatchBoundary(t *testing.T) {
+	address := common.Hex2Bytes("0000000000000000000000000000000000000011")
+	firstOps, updateOps := delegationMergeOps(t, address)
+	other := feedAccount(common.Hex2Bytes("0000000000000000000000000000000000000010"))
+	otherOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{other}})
+	require.NoError(t, err)
+	batch := append(append([]Op{}, otherOps...), updateOps[0])
+	ctx := newTrieTestContext()
+	trie := NewTrie(ctx)
+	_, err = trie.Process(firstOps)
+	require.NoError(t, err)
+	_, err = trie.ProcessParallelContext(t.Context(), batch, 2)
+	require.NoError(t, err)
+	got, err := trie.ProcessParallelContext(t.Context(), []Op{updateOps[1]}, 2)
+	require.NoError(t, err)
+	freshCtx := newTrieTestContext()
+	fresh := NewTrie(freshCtx)
+	_, err = fresh.Process(firstOps)
+	require.NoError(t, err)
+	_, err = fresh.Process(batch)
+	require.NoError(t, err)
+	want, err := fresh.Process([]Op{updateOps[1]})
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, freshCtx.records, ctx.records)
+}
+
+func delegationMergeOps(t *testing.T, address []byte) ([]Op, []Op) {
+	t.Helper()
+	delegation := append([]byte{0xef, 0x01, 0x00}, bytes.Repeat([]byte{0x07}, 20)...)
+	first := feedAccount(address)
+	first.CodeWritten = true
+	first.Code = delegation
+	first.CodeHash = feedCode(delegation)
+	update := feedAccount(address)
+	update.Nonce = 2
+	update.CodeHash = first.CodeHash
+	firstOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first}})
+	require.NoError(t, err)
+	updateOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{update}})
+	require.NoError(t, err)
+	return firstOps, updateOps
+}
+
 func TestProcessFeedMergeSplitsExistingCodeHashLeaf(t *testing.T) {
 	first := feedAccount(common.Hex2Bytes("0000000000000000000000000000000000000001"))
 	first.CodeWritten = true
@@ -86,7 +160,7 @@ func TestProcessFeedMergeSplitsExistingCodeHashLeaf(t *testing.T) {
 
 	assertFeedState(t,
 		[]commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first, second}}, {Accounts: []commitment.PBinFeedAccount{updated, second}}},
-		[][]eip8297.State{{feedState(first), feedState(second)}, {feedState(updated), feedState(second)}},
+		[][]pbtstate.State{{feedState(first), feedState(second)}, {feedState(updated), feedState(second)}},
 	)
 }
 
@@ -97,7 +171,7 @@ func TestProcessFeedZeroMergeAbsentLeafIsNoOp(t *testing.T) {
 	second := feedAccount(common.Hex2Bytes("0000000000000000000000000000000000000002"))
 	second.Code = []byte{}
 	second.CodeHash = empty.CodeHash
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first, second}}}, [][]eip8297.State{{feedState(first), feedState(second)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first, second}}}, [][]pbtstate.State{{feedState(first), feedState(second)}})
 }
 
 func TestProcessFeedZeroMergeBranchPathDeletesBasicData(t *testing.T) {
@@ -115,16 +189,16 @@ func TestProcessFeedZeroMergeBranchPathDeletesBasicData(t *testing.T) {
 	for _, accounts := range [][]commitment.PBinFeedAccount{{first, second}, {second, first}} {
 		assertFeedState(t,
 			[]commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{accounts[0]}}, {Accounts: []commitment.PBinFeedAccount{accounts[1]}}},
-			[][]eip8297.State{{feedState(accounts[0])}, {feedState(accounts[1])}},
+			[][]pbtstate.State{{feedState(accounts[0])}, {feedState(accounts[1])}},
 		)
-		trie := NewTrie(newTrieTestContext())
+		ctx := newTrieTestContext()
+		trie := NewTrie(ctx)
 		_, err := trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{accounts[0]}})
 		require.NoError(t, err)
 		_, err = trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{accounts[1]}})
 		require.NoError(t, err)
 		for _, account := range accounts {
-			_, found, err := trie.lookupLeaf(eip8297.TreeKeyAccount(account.Address, eip8297.BasicDataLeafKey))
-			require.NoError(t, err)
+			_, found := findTestLeaf(ctx, eip8297.TreeKeyAccount(account.Address, eip8297.BasicDataLeafKey))
 			require.False(t, found, "zero BASIC_DATA must not be inserted for %x", account.Address)
 		}
 	}
@@ -162,8 +236,8 @@ func feedCode(code []byte) common.Hash {
 	return common.Hash(keccak.Sum256(code))
 }
 
-func feedState(account commitment.PBinFeedAccount) eip8297.State {
-	state := eip8297.State{
+func feedState(account commitment.PBinFeedAccount) pbtstate.State {
+	state := pbtstate.State{
 		Address: bytes.Clone(account.Address),
 		Nonce:   account.Nonce,
 		Balance: account.Balance,
@@ -177,8 +251,8 @@ func feedState(account commitment.PBinFeedAccount) eip8297.State {
 	return state
 }
 
-func entriesOps(entries []eip8297.Entry) []Op {
-	entries = append([]eip8297.Entry(nil), entries...)
+func entriesOps(entries []pbtfixtures.Entry) []Op {
+	entries = append([]pbtfixtures.Entry(nil), entries...)
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	ops := make([]Op, len(entries))
 	for i, entry := range entries {
@@ -189,7 +263,7 @@ func entriesOps(entries []eip8297.Entry) []Op {
 	return ops
 }
 
-func assertFeedState(t *testing.T, feeds []commitment.PBinFeed, states [][]eip8297.State) {
+func assertFeedState(t *testing.T, feeds []commitment.PBinFeed, states [][]pbtstate.State) {
 	t.Helper()
 	ctx := newTrieTestContext()
 	trie := NewTrie(ctx)
@@ -197,8 +271,8 @@ func assertFeedState(t *testing.T, feeds []commitment.PBinFeed, states [][]eip82
 		_, err := trie.ProcessFeed(&feed)
 		require.NoError(t, err)
 	}
-	entries := eip8297.EmbedState(states)
-	wantRoot := eip8297.StateRootWithHash(entries, eip8297.SelectedHash())
+	entries := pbtstate.EmbedState(states)
+	wantRoot := pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash())
 	gotRoot, err := NewTrie(ctx).Process(nil)
 	require.NoError(t, err)
 	require.Equal(t, wantRoot, gotRoot)
@@ -215,7 +289,7 @@ func TestProcessFeedCodelessAccountMatchesReference(t *testing.T) {
 	account := feedAccount(address)
 	account.Nonce = 7
 	account.Balance = *uint256.NewInt(9)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]eip8297.State{{feedState(account)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]pbtstate.State{{feedState(account)}})
 }
 
 func TestProcessFeedKeepsCodeSizeFromExistingBasicData(t *testing.T) {
@@ -230,7 +304,7 @@ func TestProcessFeedKeepsCodeSizeFromExistingBasicData(t *testing.T) {
 	second.CodeHash = first.CodeHash
 	secondState := feedState(second)
 	secondState.Code = bytes.Clone(code)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{second}}}, [][]eip8297.State{{feedState(first)}, {secondState}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{second}}}, [][]pbtstate.State{{feedState(first)}, {secondState}})
 }
 
 func TestProcessFeedRejectsMissingCodeSize(t *testing.T) {
@@ -275,7 +349,7 @@ func TestTranslateFeedDeduplicatesSharedCodeChunks(t *testing.T) {
 		}
 	}
 	require.Len(t, chunkKeys, len(eip8297.ChunkifyCode(code)))
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{a, b}}}, [][]eip8297.State{{feedState(a), feedState(b)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{a, b}}}, [][]pbtstate.State{{feedState(a), feedState(b)}})
 }
 
 func TestProcessFeedDelegationAndClear(t *testing.T) {
@@ -287,7 +361,7 @@ func TestProcessFeedDelegationAndClear(t *testing.T) {
 	clear.CodeWritten = true
 	clear.Code = []byte{}
 	clear.CodeHash = empty.CodeHash
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{set}}, {Accounts: []commitment.PBinFeedAccount{clear}}}, [][]eip8297.State{{feedState(set)}, {feedState(clear)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{set}}, {Accounts: []commitment.PBinFeedAccount{clear}}}, [][]pbtstate.State{{feedState(set)}, {feedState(clear)}})
 }
 
 func TestProcessFeedDelegationReplacementAndAccountUpdate(t *testing.T) {
@@ -308,7 +382,7 @@ func TestProcessFeedDelegationReplacementAndAccountUpdate(t *testing.T) {
 	update.Nonce = 3
 	assertFeedState(t,
 		[]commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{set}}, {Accounts: []commitment.PBinFeedAccount{replace}}, {Accounts: []commitment.PBinFeedAccount{update}}},
-		[][]eip8297.State{{{Address: address, Nonce: 1, Code: delegationA}}, {{Address: address, Nonce: 2, Code: delegationB}}, {{Address: address, Nonce: 3, Code: delegationB}}},
+		[][]pbtstate.State{{{Address: address, Nonce: 1, Code: delegationA}}, {{Address: address, Nonce: 2, Code: delegationB}}, {{Address: address, Nonce: 3, Code: delegationB}}},
 	)
 }
 
@@ -373,7 +447,7 @@ func TestProcessFeedWipeAndRewriteMatchesReference(t *testing.T) {
 	second.Slots = []commitment.PBinFeedSlot{{Key: []byte{64}, Value: []byte{8}}}
 	firstState := feedState(first)
 	secondState := feedState(second)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{second}}}, [][]eip8297.State{{firstState}, {secondState}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{second}}}, [][]pbtstate.State{{firstState}, {secondState}})
 }
 
 func TestProcessParallelFeedWipeAndRewriteMatchesReference(t *testing.T) {
@@ -393,7 +467,7 @@ func TestProcessParallelFeedWipeAndRewriteMatchesReference(t *testing.T) {
 	require.NoError(t, err)
 	secondOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{second}})
 	require.NoError(t, err)
-	wantRoot := eip8297.StateRoot(eip8297.EmbedState([][]eip8297.State{{feedState(first)}, {feedState(second)}}))
+	wantRoot := pbtfixtures.StateRoot(pbtstate.EmbedState([][]pbtstate.State{{feedState(first)}, {feedState(second)}}))
 	for _, workers := range []int{1, 2, 8} {
 		ctx := newTrieTestContext()
 		_, err = NewTrie(ctx).Process(firstOps)
@@ -424,7 +498,7 @@ func TestProcessFeedAbsentDropsOnly(t *testing.T) {
 	_, err = trie.ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{gone}})
 	require.NoError(t, err)
 	require.Empty(t, ctx.records)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{gone}}}, [][]eip8297.State{{feedState(first)}, {feedState(gone)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first}}, {Accounts: []commitment.PBinFeedAccount{gone}}}, [][]pbtstate.State{{feedState(first)}, {feedState(gone)}})
 }
 
 func TestProcessFeedEmptyCodeWriteLeavesCodeHash(t *testing.T) {
@@ -449,7 +523,7 @@ func TestProcessFeedEmptyCodeWriteLeavesCodeHash(t *testing.T) {
 	}
 	require.True(t, found)
 	require.True(t, deletedBasic)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]eip8297.State{{feedState(account)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]pbtstate.State{{feedState(account)}})
 }
 
 func TestProcessFeedEmptyAccountStorageMatchesReference(t *testing.T) {
@@ -460,7 +534,7 @@ func TestProcessFeedEmptyAccountStorageMatchesReference(t *testing.T) {
 	account.Code = []byte{}
 	account.CodeHash = empty.CodeHash
 	account.Slots = []commitment.PBinFeedSlot{{Key: []byte{0}, Value: []byte{0x01}}, {Key: []byte{1, 0}, Value: []byte{0x02}}}
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]eip8297.State{{feedState(account)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]pbtstate.State{{feedState(account)}})
 }
 
 func TestProcessFeedEmptyAccountStorageMatchesReferenceWithoutCodeWritten(t *testing.T) {
@@ -472,11 +546,26 @@ func TestProcessFeedEmptyAccountStorageMatchesReferenceWithoutCodeWritten(t *tes
 	ctx := newTrieTestContext()
 	_, err := NewTrie(ctx).ProcessFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{account}})
 	require.NoError(t, err)
-	codeHash, found, err := NewTrie(ctx).lookupLeaf(eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey))
-	require.NoError(t, err)
+	codeHash, found := findTestLeaf(ctx, eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey))
 	require.True(t, found, "an empty account with storage must carry its code-hash leaf")
 	require.Equal(t, eip8297.CodeHashValue(empty.CodeHash), codeHash.Value, "an empty account with storage must carry its code-hash leaf")
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]eip8297.State{{feedState(account)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]pbtstate.State{{feedState(account)}})
+}
+
+func findTestLeaf(ctx *trieTestContext, key []byte) (Cell, bool) {
+	for recordKey, data := range ctx.records {
+		record, err := DecodeRecord([]byte(recordKey), data)
+		if err != nil {
+			continue
+		}
+		for slot := range record.Cells {
+			cell := record.Cells[slot]
+			if cell.Kind == LeafCell && bytes.Equal(cell.Key, key) {
+				return cell, true
+			}
+		}
+	}
+	return Cell{}, false
 }
 
 func TestProcessFeedZeroMergeDeletesExistingBasicDataForCodeWrittenVariants(t *testing.T) {
@@ -563,7 +652,7 @@ func TestProcessFeedZeroCodeChunkIsDeleted(t *testing.T) {
 	account.CodeWritten = true
 	account.Code = make([]byte, eip8297.ChunkDataLen)
 	account.CodeHash = feedCode(account.Code)
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]eip8297.State{{feedState(account)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{account}}}, [][]pbtstate.State{{feedState(account)}})
 	ops, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{account}})
 	require.NoError(t, err)
 	for _, op := range ops {
@@ -586,5 +675,5 @@ func TestTranslateFeedSharesDelegationWithoutChunks(t *testing.T) {
 			require.NotEqual(t, eip8297.CodeZone, op.Key[0])
 		}
 	}
-	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first, second}}}, [][]eip8297.State{{feedState(first), feedState(second)}})
+	assertFeedState(t, []commitment.PBinFeed{{Accounts: []commitment.PBinFeedAccount{first, second}}}, [][]pbtstate.State{{feedState(first), feedState(second)}})
 }

@@ -17,7 +17,6 @@
 package pbt
 
 import (
-	"bytes"
 	"fmt"
 
 	"github.com/erigontech/erigon/common"
@@ -96,27 +95,27 @@ func (t *Trie) bucketRecordPrevious(key []byte) ([]byte, error) {
 	return t.roundPrev[string(key)], nil
 }
 
-func (t *Trie) bucketKeysFromRecord(key []byte) ([][]byte, error) {
+func (t *Trie) bucketKeysFromRecord(key []byte, visit func(key []byte) error) error {
 	data, _, err := t.verifyBranch(key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	t.rememberPrev(key, data)
 	if len(data) == 0 {
-		return nil, nil
+		return nil
 	}
 	record, err := DecodeRecord(key, data)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	path, err := bucketPathForKey(key)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	var row *rowNode
 	switch record.Form {
 	case LeafRoot:
-		return [][]byte{bytes.Clone(record.Cells[0].Key)}, nil
+		return visit(record.Cells[0].Key)
 	case RowRoot:
 		row = t.rowFromRecord(path, key, data, &record)
 		t.rows[string(key)] = row
@@ -127,125 +126,124 @@ func (t *Trie) bucketKeysFromRecord(key []byte) ([][]byte, error) {
 		childPath.Append(&part)
 		row, err = t.loadRow(childPath)
 		if err != nil {
-			return nil, err
+			return err
 		}
 	default:
-		return nil, fmt.Errorf("unknown bucket form %d", record.Form)
+		return fmt.Errorf("unknown bucket form %d", record.Form)
 	}
-	return t.rowKeys(row)
+	return t.rowKeys(row, visit)
 }
 
-func (t *Trie) keysUnderPrefix(prefix []byte) ([][]byte, error) {
+func (t *Trie) keysUnderPrefix(prefix []byte, visit func(key []byte) error) error {
 	if len(prefix) != 33 {
-		return nil, errInsertKey
+		return errInsertKey
 	}
 	if prefix[0] == eip8297.StorageZone {
 		bucketKey, err := bucketKeyForPrefix(prefix)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return t.bucketKeysFromRecord(bucketKey)
+		return t.bucketKeysFromRecord(bucketKey, visit)
 	}
 	if prefix[0] != eip8297.AccountZone {
-		return nil, errInsertKey
+		return errInsertKey
 	}
 	path := eip8297.PathFromBits(prefix, 264)
 	root, err := t.loadRoot()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	switch root.form {
 	case LeafRoot:
 		keyPath, err := keyPath(root.leaf.Key)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if pathHasPrefix(&keyPath, &path) {
-			return [][]byte{bytes.Clone(root.leaf.Key)}, nil
+			return visit(root.leaf.Key)
 		}
-		return nil, nil
+		return nil
 	case ExtRoot:
 		if !pathHasPrefix(&root.self, &path) && !pathHasPrefix(&path, &root.self) {
-			return nil, nil
+			return nil
 		}
 		row, err := t.extTopRow(root)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if pathHasPrefix(&root.self, &path) {
-			return t.rowKeys(row)
+			return t.rowKeys(row, visit)
 		}
-		return t.keysUnderRow(row, &path)
+		return t.keysUnderRow(row, &path, visit)
 	case RowRoot:
 		if root.row == nil {
-			return nil, nil
+			return nil
 		}
-		return t.keysUnderRow(root.row, &path)
+		return t.keysUnderRow(root.row, &path, visit)
 	default:
-		return nil, fmt.Errorf("unknown root form %d", root.form)
+		return fmt.Errorf("unknown root form %d", root.form)
 	}
 }
 
-func (t *Trie) keysUnderRow(row *rowNode, prefix *eip8297.Bitpath) ([][]byte, error) {
+func (t *Trie) keysUnderRow(row *rowNode, prefix *eip8297.Bitpath, visit func(key []byte) error) error {
 	if row.path.BitLen >= prefix.BitLen {
 		if pathHasPrefix(&row.path, prefix) {
-			return t.rowKeys(row)
+			return t.rowKeys(row, visit)
 		}
-		return nil, nil
+		return nil
 	}
 	if !pathHasPrefix(prefix, &row.path) {
-		return nil, nil
+		return nil
 	}
 	slot := slotAt(prefix, row.path.BitLen)
 	cell := row.cell(slot)
 	switch cell.Kind {
 	case EmptyCell:
-		return nil, nil
+		return nil
 	case LeafCell:
 		keyPath, err := keyPath(cell.Key)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if pathHasPrefix(&keyPath, prefix) {
-			return [][]byte{bytes.Clone(cell.Key)}, nil
+			return visit(cell.Key)
 		}
-		return nil, nil
+		return nil
 	case BranchCell:
 		full := branchPath(row, slot, cell)
 		if !pathHasPrefix(&full, prefix) && !pathHasPrefix(prefix, &full) {
-			return nil, nil
+			return nil
 		}
 		child, err := t.loadBranchChild(row, slot)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if pathHasPrefix(&full, prefix) {
-			return t.rowKeys(child)
+			return t.rowKeys(child, visit)
 		}
-		return t.keysUnderRow(child, prefix)
+		return t.keysUnderRow(child, prefix, visit)
 	default:
-		return nil, errInsertKey
+		return errInsertKey
 	}
 }
 
-func (t *Trie) rowKeys(row *rowNode) ([][]byte, error) {
-	keys := make([][]byte, 0)
+func (t *Trie) rowKeys(row *rowNode, visit func(key []byte) error) error {
 	for slot := range row.cells {
 		cell := row.cell(slot)
 		switch cell.Kind {
 		case LeafCell:
-			keys = append(keys, bytes.Clone(cell.Key))
+			if err := visit(cell.Key); err != nil {
+				return err
+			}
 		case BranchCell:
 			child, err := t.loadBranchChild(row, slot)
 			if err != nil {
-				return nil, err
+				return err
 			}
-			childKeys, err := t.rowKeys(child)
-			if err != nil {
-				return nil, err
+			if err := t.rowKeys(child, visit); err != nil {
+				return err
 			}
-			keys = append(keys, childKeys...)
 		}
 	}
-	return keys, nil
+	return nil
 }

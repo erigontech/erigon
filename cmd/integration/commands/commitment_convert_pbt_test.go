@@ -65,6 +65,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
@@ -567,7 +569,7 @@ func convertedPBTAcceptanceRows(t *testing.T, sharedCode []byte, maxOps int) (ma
 	buildPBTAcceptanceFiles(t, source)
 	require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
 	entries := pbtAcceptanceReferenceEntries(source)
-	wantRoot := eip8297.StateRootWithHash(entries, eip8297.SelectedHash())
+	wantRoot := pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash())
 	selectPBTCommandSuite(t)
 	output := filepath.Join(t.TempDir(), "output")
 	require.NoError(t, convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New(), pbtConvertHooks{rangeWriterLimits: &dbstate.PBinRangeWriterLimits{MaxOps: maxOps, MaxBytes: 1 << 30}}))
@@ -651,10 +653,10 @@ func TestConvertPBTSourceWalkWorkersMatchSerial(t *testing.T) {
 	}
 }
 
-func pbtAcceptanceReferenceEntries(source *execmoduletester.PBTAcceptanceChain) []eip8297.Entry {
+func pbtAcceptanceReferenceEntries(source *execmoduletester.PBTAcceptanceChain) []pbtfixtures.Entry {
 	addressBytes := func(address common.Address) []byte { return append([]byte(nil), address[:]...) }
 	hashBytes := func(hash common.Hash) []byte { return append([]byte(nil), hash[:]...) }
-	states := make([]eip8297.State, 0, len(source.Genesis.Alloc))
+	states := make([]pbtstate.State, 0, len(source.Genesis.Alloc))
 	for address, account := range source.Genesis.Alloc {
 		balance := new(big.Int)
 		if account.Balance != nil {
@@ -664,7 +666,7 @@ func pbtAcceptanceReferenceEntries(source *execmoduletester.PBTAcceptanceChain) 
 		for slot, value := range account.Storage {
 			slots[string(hashBytes(slot))] = hashBytes(value)
 		}
-		states = append(states, eip8297.State{Address: addressBytes(address), Nonce: account.Nonce, Balance: *uint256.MustFromBig(balance), Code: bytes.Clone(account.Code), Slots: slots})
+		states = append(states, pbtstate.State{Address: addressBytes(address), Nonce: account.Nonce, Balance: *uint256.MustFromBig(balance), Code: bytes.Clone(account.Code), Slots: slots})
 	}
 	for i := range states {
 		switch string(states[i].Address) {
@@ -676,8 +678,8 @@ func pbtAcceptanceReferenceEntries(source *execmoduletester.PBTAcceptanceChain) 
 	}
 	zeroAddress := common.Address{}
 	zeroFunds := new(big.Int).Mul(big.NewInt(8), new(big.Int).SetUint64(common.Ether))
-	states = append(states, eip8297.State{Address: addressBytes(zeroAddress), Balance: *uint256.MustFromBig(zeroFunds)})
-	entries := eip8297.EmbedState([][]eip8297.State{states})
+	states = append(states, pbtstate.State{Address: addressBytes(zeroAddress), Balance: *uint256.MustFromBig(zeroFunds)})
+	entries := pbtstate.EmbedState([][]pbtstate.State{states})
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
 	return entries
 }
@@ -861,7 +863,8 @@ func TestConvertPBTHexBinSourceWithOrdinaryHexFlags(t *testing.T) {
 			return err
 		}
 		forkTime := uint64(1)
-		if err := rawdb.WriteChainConfig(tx, genesisHash, &chainpkg.Config{BinaryTrieTime: &forkTime}); err != nil {
+		cancunTime := uint64(0)
+		if err := rawdb.WriteChainConfig(tx, genesisHash, &chainpkg.Config{BinaryTrieTime: &forkTime, CancunTime: &cancunTime}); err != nil {
 			return err
 		}
 		header := &types.Header{Number: *uint256.NewInt(1), Time: 1, Root: dualRoot}
@@ -1546,6 +1549,8 @@ func newPBTConversionSourceAtWithRows(t *testing.T, stateTx, futureLeafStamp, st
 	genesis := common.Hash{1}
 	require.NoError(t, rawdb.WriteCanonicalHash(tx, genesis, 0))
 	chainConfig := &chainpkg.Config{}
+	cancunTime := uint64(0)
+	chainConfig.CancunTime = &cancunTime
 	if len(sharedCode) != 0 {
 		binaryTrieTime := uint64(0)
 		chainConfig.BinaryTrieTime = &binaryTrieTime

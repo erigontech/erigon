@@ -53,6 +53,8 @@ import (
 	"github.com/erigontech/erigon/node/debug"
 )
 
+const pbtImportStagePrefix = ".import-pbt-"
+
 var importPBTSnapshot string
 
 type pbtImportMeta struct {
@@ -103,6 +105,11 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return errors.New("commitment import-pbt: datadir and snapshot are required")
 	}
 	dirs := datadir.Open(dataDir)
+	unlock, err := dirs.TryFlock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	meta, err := readPBTImportMeta(snapshotPath)
 	if err != nil {
 		return err
@@ -209,7 +216,10 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return err
 	}
 
-	stageRoot, err := os.MkdirTemp(filepath.Dir(dirs.DataDir), ".import-pbt-")
+	if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
+		return err
+	}
+	stageRoot, err := os.MkdirTemp(dirs.Snap, pbtImportStagePrefix)
 	if err != nil {
 		return err
 	}
@@ -243,9 +253,6 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	statecfg.ExperimentalHexBinCommitment = true
 	statecfg.SetCommitmentV3(true)
 	statecfg.BinCommitmentHash = meta.HashSuite
-	if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
-		return err
-	}
 	stageRawPath, err := os.MkdirTemp(dirs.Tmp, "import-pbt-chaindata-")
 	if err != nil {
 		return err
@@ -322,9 +329,6 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	settingsWritten := false
 	checkpointWritten := false
 	defer func() {
-		if recovered := recover(); recovered != nil {
-			panic(recovered)
-		}
 		if !settingsWritten {
 			cleanupErr := removePBTImportFiles(moved)
 			if checkpointWritten {
@@ -376,7 +380,7 @@ func verifyPBTImportRows(ctx context.Context, dirs datadir.Dirs, settings *dbsta
 		return err
 	}
 	defer rawDB.Close()
-	_, err = verifyPBTRows(ctx, rawDB, rawDB, dirs, settings, kv.CommitmentBinDomain, "commitment import-pbt: verify written rows", logger)
+	_, err = verifyPBTRows(ctx, rawDB, rawDB, dirs, settings, kv.CommitmentBinDomain, "commitment import-pbt: verify written rows", 0, logger)
 	return err
 }
 
@@ -589,6 +593,9 @@ func validatePBTImportBlock(ctx context.Context, rawDB kv.RoDB, blockReader *fre
 	}
 	if chainConfig.ChainID == nil || chainConfig.ChainID.String() != meta.ChainID {
 		return "", fmt.Errorf("commitment import-pbt: chain id %q does not match target", meta.ChainID)
+	}
+	if !chainConfig.IsCancun(header.Time) {
+		return "", fmt.Errorf("commitment import-pbt: conversion point block %d is before Cancun", meta.Block)
 	}
 	progress, err := stages.GetStageProgress(readTx, stages.Execution)
 	if err != nil {

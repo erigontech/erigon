@@ -57,7 +57,7 @@ func TestResolveWitnessRequest(t *testing.T) {
 		{name: "omitted pbt", binTrie: true, wantTrie: witnessTriePBT, wantMode: witnessModeLegacy},
 		{name: "explicit mpt post-fork", trie: stringPtr("mpt"), binTrie: true, wantTrie: witnessTrieMPT, wantMode: witnessModeLegacy},
 		{name: "explicit pbt pre-fork", trie: stringPtr("pbt"), wantTrie: witnessTriePBT, wantMode: witnessModeLegacy},
-		{name: "pbt with legacy mode", trie: stringPtr("pbt"), mode: stringPtr("legacy"), wantError: "mode applies to the MPT witness only"},
+		{name: "pbt with legacy mode", trie: stringPtr("pbt"), mode: stringPtr("legacy"), wantTrie: witnessTriePBT, wantMode: witnessModeLegacy},
 		{name: "pbt with canonical mode", trie: stringPtr("pbt"), mode: stringPtr("canonical"), wantError: "mode applies to the MPT witness only"},
 		{name: "unknown trie", trie: stringPtr("binary"), wantInvalid: true},
 		{name: "mpt legacy mode", trie: stringPtr("mpt"), mode: stringPtr("legacy"), wantTrie: witnessTrieMPT, wantMode: witnessModeLegacy},

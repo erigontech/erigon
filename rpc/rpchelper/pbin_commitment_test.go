@@ -37,8 +37,8 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -99,7 +99,7 @@ func TestPBinDualCommitmentReplayGenesis(t *testing.T) {
 				if domain == kv.CommitmentBinDomain {
 					state, _, ok := sd.GetLatestFromMemory(domain, commitment.KeyCommitmentState)
 					require.True(t, ok)
-					require.NoError(t, pbt.ValidateEngineStateBlob(state))
+					require.NoError(t, commitmenttest.ValidateEngineStateBlob(state))
 				}
 				return sd.GetCommitmentCtx().Trie().RootHash()
 			}, target...)

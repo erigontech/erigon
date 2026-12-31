@@ -138,7 +138,7 @@ func TestSimulationSkipsDisabledCommitmentHistory(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("commitment_history_%t", enabled), func(t *testing.T) {
 			sim := simulator{txNumReader: apis.eth._txNumReader, commitmentHistory: enabled}
-			reader, _, _, err := sim.newStateReaderForBlock(t.Context(), view, nil, chainInfo.old.num, nil, false)
+			reader, _, _, err := sim.newStateReaderForBlock(t.Context(), view, nil, chainInfo.old.num, 0, nil, false)
 			if enabled {
 				require.ErrorIs(t, err, wantErr)
 			} else {

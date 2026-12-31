@@ -1464,32 +1464,18 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		}
 		return nil
 	}
-	var stopCommitted func(kv.Domain)
-	if temporalTx, ok := tx.(kv.TemporalTx); ok {
-		if scheduler, ok := temporalTx.AggTx().(interface{ CommitmentStopper() func(kv.Domain) }); ok {
-			stopCommitted = scheduler.CommitmentStopper()
+	readPublisher := func() (func(), error) {
+		temporalTx, ok := tx.(kv.TemporalTx)
+		if !ok {
+			return nil, nil
 		}
-	}
-	var stopped []kv.Domain
-	readStopped := func() error {
-		if stopCommitted == nil {
-			return nil
+		aggTx, ok := temporalTx.AggTx().(interface {
+			CommitmentPublisher(kv.Getter) (func(), error)
+		})
+		if !ok {
+			return nil, nil
 		}
-		for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-			isStopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
-			if err != nil {
-				return err
-			}
-			if isStopped {
-				stopped = append(stopped, domain)
-			}
-		}
-		return nil
-	}
-	applyStopped := func() {
-		for _, domain := range stopped {
-			stopCommitted(domain)
-		}
+		return aggTx.CommitmentPublisher(tx)
 	}
 
 	if sd.branchCache == nil && sd.stateCache == nil {
@@ -1502,13 +1488,16 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		if err := requireStateVersion(tx, committedStateVersion); err != nil {
 			return err
 		}
-		if err := readStopped(); err != nil {
+		publish, err := readPublisher()
+		if err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		applyStopped()
+		if publish != nil {
+			publish()
+		}
 		return nil
 	}
 
@@ -1586,14 +1575,17 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	if err := requireStateVersion(tx, committedStateVersion); err != nil {
 		return err
 	}
-	if err := readStopped(); err != nil {
+	publish, err := readPublisher()
+	if err != nil {
 		return err
 	}
 	viewID := tx.ViewID()
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	applyStopped()
+	if publish != nil {
+		publish()
+	}
 	// Reads opened before the commit still see the replaced or unwound branches and may fill them.
 	if sd.branchCache != nil {
 		if sd.cacheUnwind.pending {

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -27,7 +28,10 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
@@ -35,7 +39,9 @@ import (
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/node"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/nodecfg"
@@ -352,6 +358,186 @@ func TestEthereumNewRefusesPBTImportMarker(t *testing.T) {
 	defer stack.Close()
 	_, err = New(t.Context(), stack, &ethconfig.Config{}, nil, log.New(), nil)
 	require.ErrorContains(t, err, "commitment import-pbt")
+}
+
+func startPBTTestNode(t *testing.T, stack *node.Node, cancunTime uint64, variant string, conversion *uint64) (*Ethereum, error) {
+	dirs := stack.Config().Dirs
+	refs, hash := false, commitment.PBinHashBlake3
+	settings := state.ErigonDBSettings{StepSize: config3.DefaultStepSize, StepsInFrozenFile: config3.DefaultStepsInFrozenFile, ReferencesInCommitmentBranches: &refs, TrieVariant: &variant, ConversionBlockNum: conversion, ConversionTxNum: conversion}
+	if variant != state.TrieVariantHex {
+		settings.TrieHash = &hash
+	}
+	require.NoError(t, state.WriteErigonDBSettings(dirs, &settings))
+
+	chainConfig := chain.AllProtocolChanges.Copy()
+	chainConfig.CancunTime = &cancunTime
+	chainConfig.PragueTime, chainConfig.OsakaTime, chainConfig.AmsterdamTime = nil, nil, nil
+	cfg := ethconfig.Defaults
+	cfg.Dirs = dirs
+	cfg.Genesis = &types.Genesis{Config: chainConfig}
+	cfg.Snapshot.ChainName = networkname.Test
+	cfg.Snapshot.NoDownloader = true
+	cfg.WarmupKzgCtxOnInit = false
+	cfg.TxPool.DBDir = dirs.TxPool
+	return New(t.Context(), stack, &cfg, nil, log.New(), nil)
+}
+
+func newPBTTestStack(t *testing.T) *node.Node {
+	commitmentflags.Restore(t)
+	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment, statecfg.BinCommitmentHash = false, false, ""
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: datadir.New(t.TempDir()), DisableSentry: true}, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { stack.Close() })
+	require.NoError(t, os.Mkdir(filepath.Join(stack.Config().Dirs.Snap, "salt-blocks.txt"), 0o755))
+	return stack
+}
+
+func requireChainDBClosed(t *testing.T, dirs datadir.Dirs) {
+	db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Exclusive(true).Open(t.Context())
+	require.NoError(t, err)
+	db.Close()
+}
+
+func writeCanonicalHeader(t *testing.T, dirs datadir.Dirs, blockNum, blockTime uint64) {
+	db, err := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).Exclusive(true).Open(t.Context())
+	require.NoError(t, err)
+	defer db.Close()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		header := &types.Header{Number: *uint256.NewInt(blockNum), Time: blockTime}
+		if err := rawdb.WriteHeader(tx, header); err != nil {
+			return err
+		}
+		return rawdb.WriteCanonicalHash(tx, header.Hash(), blockNum)
+	}))
+}
+
+func TestNewRefusesPBTBeforeCancunWithoutConversionPoint(t *testing.T) {
+	const passed, refused = "salt-blocks.txt", "no conversion point"
+	for _, tc := range []struct {
+		name    string
+		variant string
+		cancun  uint64
+		want    string
+	}{
+		{name: "bin pre-Cancun genesis", variant: state.TrieVariantBin, cancun: 1, want: refused},
+		{name: "hex+bin pre-Cancun genesis", variant: state.TrieVariantHexBin, cancun: 1, want: refused},
+		{name: "hex pre-Cancun genesis", variant: state.TrieVariantHex, cancun: 1, want: passed},
+		{name: "bin Cancun at genesis", variant: state.TrieVariantBin, want: passed},
+		{name: "hex+bin Cancun at genesis", variant: state.TrieVariantHexBin, want: passed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newPBTTestStack(t)
+			for range 2 {
+				_, err := startPBTTestNode(t, stack, tc.cancun, tc.variant, nil)
+				require.ErrorContains(t, err, tc.want)
+			}
+			requireChainDBClosed(t, stack.Config().Dirs)
+		})
+	}
+}
+
+func TestNewRequiresPBTConversionBlockAtCancun(t *testing.T) {
+	const cancun = 10
+	const preCancun, missing = "conversion block 1 (timestamp 9) is before Cancun", "no header for conversion block 1"
+	for _, tc := range []struct {
+		name       string
+		variant    string
+		headerTime uint64
+		want       string
+	}{
+		{name: "bin pre-Cancun conversion", variant: state.TrieVariantBin, headerTime: cancun - 1, want: preCancun},
+		{name: "hex+bin pre-Cancun conversion", variant: state.TrieVariantHexBin, headerTime: cancun - 1, want: preCancun},
+		{name: "bin missing conversion header", variant: state.TrieVariantBin, want: missing},
+		{name: "hex+bin missing conversion header", variant: state.TrieVariantHexBin, want: missing},
+		{name: "bin Cancun conversion", variant: state.TrieVariantBin, headerTime: cancun},
+		{name: "hex+bin Cancun conversion", variant: state.TrieVariantHexBin, headerTime: cancun},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stack := newPBTTestStack(t)
+			dirs := stack.Config().Dirs
+			conversion := uint64(1)
+
+			_, err := startPBTTestNode(t, stack, cancun, tc.variant, &conversion)
+			require.ErrorContains(t, err, "salt-blocks.txt")
+			require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, "salt-blocks.txt")))
+
+			if tc.headerTime != 0 {
+				writeCanonicalHeader(t, dirs, conversion, tc.headerTime)
+			}
+
+			backend, err := startPBTTestNode(t, stack, cancun, tc.variant, &conversion)
+			if tc.want == "" {
+				require.NoError(t, err)
+				require.NoError(t, backend.Stop())
+			} else {
+				require.ErrorContains(t, err, tc.want)
+			}
+			requireChainDBClosed(t, dirs)
+		})
+	}
+}
+
+func freezeHeaders(t *testing.T, dirs datadir.Dirs, blockNum, blockTime uint64) {
+	logger := log.New()
+	_, err := snaptype.LoadSalt(dirs.Snap, true, logger)
+	require.NoError(t, err)
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		var parent common.Hash
+		for num := range uint64(snaptype.Erigon2MinSegmentSize + 1) {
+			header := &types.Header{Number: *uint256.NewInt(num), ParentHash: parent}
+			if num == blockNum {
+				header.Time = blockTime
+			}
+			parent = header.Hash()
+			if err := rawdb.WriteHeader(tx, header); err != nil {
+				return err
+			}
+			if err := rawdb.WriteCanonicalHash(tx, header.Hash(), num); err != nil {
+				return err
+			}
+			if err := rawdb.WriteBody(tx, header.Hash(), num, &types.Body{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	reader := freezeblocks.NewBlockReader(blocksnapshots.NewRoSnapshots(ethconfig.Defaults.Snapshot, dirs.Snap, logger))
+	require.NoError(t, freezeblocks.DumpBlocks(t.Context(), 0, snaptype.Erigon2MinSegmentSize, chain.AllProtocolChanges, dirs.Tmp, dirs.Snap, db, 1, log.LvlInfo, logger, reader, snapcfg.KnownCfgOrDevnet(networkname.Test), nil))
+}
+
+func TestNewReadsPBTConversionHeaderFromSnapshots(t *testing.T) {
+	const cancun = 10
+	for _, v3 := range []bool{false, true} {
+		for _, variant := range []string{state.TrieVariantBin, state.TrieVariantHexBin} {
+			for _, tc := range []struct {
+				name       string
+				headerTime uint64
+				want       string
+			}{
+				{name: "Cancun conversion", headerTime: cancun},
+				{name: "pre-Cancun conversion", headerTime: cancun - 1, want: "conversion block 1 (timestamp 9) is before Cancun"},
+			} {
+				t.Run(fmt.Sprintf("v3=%t/%s/%s", v3, variant, tc.name), func(t *testing.T) {
+					stack := newPBTTestStack(t)
+					t.Cleanup(statecfg.SetCommitmentV3(v3))
+					dirs := stack.Config().Dirs
+					require.NoError(t, dir.RemoveFile(filepath.Join(dirs.Snap, "salt-blocks.txt")))
+					conversion := uint64(1)
+					freezeHeaders(t, dirs, conversion, tc.headerTime)
+
+					backend, err := startPBTTestNode(t, stack, cancun, variant, &conversion)
+					if tc.want == "" {
+						require.NoError(t, err)
+						require.NoError(t, backend.Stop())
+					} else {
+						require.ErrorContains(t, err, tc.want)
+					}
+					requireChainDBClosed(t, dirs)
+				})
+			}
+		}
+	}
 }
 
 func TestDevBeaconURL(t *testing.T) {

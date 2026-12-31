@@ -24,17 +24,16 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon/common"
-	keccak "github.com/erigontech/fastkeccak"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type referenceCorpus struct {
 	name    string
-	entries []Entry
+	entries []pbtfixtures.Entry
 }
 
 func referenceValue(seed uint64) []byte {
@@ -65,7 +64,7 @@ func referenceSlot(seed uint64) []byte {
 }
 
 func referenceSharedBits(a, b []byte) int {
-	aBits, bBits := BitsFromBytes(a), BitsFromBytes(b)
+	aBits, bBits := pbtfixtures.BitsFromBytes(a), pbtfixtures.BitsFromBytes(b)
 	shared := 0
 	for shared < len(aBits) && shared < len(bBits) && aBits[shared] == bBits[shared] {
 		shared++
@@ -78,13 +77,13 @@ func referenceCorpora() []referenceCorpus {
 		{name: "empty"},
 		{
 			name:    "single key",
-			entries: []Entry{{Key: TreeKeyAccount(referenceAddress(1), BasicDataLeafKey), Value: referenceValue(1)}},
+			entries: []pbtfixtures.Entry{{Key: TreeKeyAccount(referenceAddress(1), BasicDataLeafKey), Value: referenceValue(1)}},
 		},
 		{
 			name: "split at bit 0",
-			entries: func() []Entry {
+			entries: func() []pbtfixtures.Entry {
 				address := referenceAddress(2)
-				return []Entry{
+				return []pbtfixtures.Entry{
 					{Key: TreeKeyAccount(address, BasicDataLeafKey), Value: referenceValue(1)},
 					{Key: TreeKeyStorage(address, referenceSlot(1000)), Value: referenceValue(2)},
 				}
@@ -92,9 +91,9 @@ func referenceCorpora() []referenceCorpus {
 		},
 		{
 			name: "split at bit 527",
-			entries: func() []Entry {
+			entries: func() []pbtfixtures.Entry {
 				address := referenceAddress(3)
-				return []Entry{
+				return []pbtfixtures.Entry{
 					{Key: TreeKeyStorage(address, referenceSlot(256)), Value: referenceValue(1)},
 					{Key: TreeKeyStorage(address, referenceSlot(257)), Value: referenceValue(2)},
 				}
@@ -102,7 +101,7 @@ func referenceCorpora() []referenceCorpus {
 		},
 		{
 			name: "split inside prefix",
-			entries: []Entry{
+			entries: []pbtfixtures.Entry{
 				{Key: referenceSyntheticAccountKey(0x00), Value: referenceValue(1)},
 				{Key: referenceSyntheticAccountKey(0x01), Value: referenceValue(2)},
 				{Key: referenceSyntheticAccountKey(0x40), Value: referenceValue(3)},
@@ -121,12 +120,12 @@ func referenceSyntheticAccountKey(stemByte byte) []byte {
 
 func referenceOneAccountCorpus() referenceCorpus {
 	address := referenceAddress(4)
-	entries := []Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: TreeKeyAccount(address, BasicDataLeafKey), Value: referenceValue(1)},
 		{Key: TreeKeyAccount(address, CodeHashLeafKey), Value: referenceValue(2)},
 	}
 	for i, slot := range []uint64{0, 1, 63, 64, 65, 255, 256, 1000} {
-		entries = append(entries, Entry{
+		entries = append(entries, pbtfixtures.Entry{
 			Key:   TreeKeyStorage(address, referenceSlot(slot)),
 			Value: referenceValue(uint64(10 + i)),
 		})
@@ -135,9 +134,9 @@ func referenceOneAccountCorpus() referenceCorpus {
 }
 
 func referenceDeepSharedPrefixCorpus() referenceCorpus {
-	entries := make([]Entry, 0, 4)
+	entries := make([]pbtfixtures.Entry, 0, 4)
 	for i, address := range referenceMinedAddresses() {
-		entries = append(entries, Entry{
+		entries = append(entries, pbtfixtures.Entry{
 			Key:   TreeKeyAccount(address, BasicDataLeafKey),
 			Value: referenceValue(uint64(i)),
 		})
@@ -169,17 +168,17 @@ var referenceMinedAddresses = sync.OnceValue(func() [][]byte {
 	return addresses
 })
 
-func referenceRoot(entries []Entry) common.Hash {
-	var tree Tree
+func referenceRoot(entries []pbtfixtures.Entry) common.Hash {
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
 	return tree.RootHash()
 }
 
-func referenceOrderings(entries []Entry) map[string][]Entry {
+func referenceOrderings(entries []pbtfixtures.Entry) map[string][]pbtfixtures.Entry {
 	byKeyAsc := slices.Clone(entries)
-	slices.SortFunc(byKeyAsc, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(byKeyAsc, func(a, b pbtfixtures.Entry) int { return bytes.Compare(a.Key, b.Key) })
 	byKeyDesc := slices.Clone(byKeyAsc)
 	slices.Reverse(byKeyDesc)
 	reversed := slices.Clone(entries)
@@ -187,7 +186,7 @@ func referenceOrderings(entries []Entry) map[string][]Entry {
 	shuffled := slices.Clone(entries)
 	rnd := rand.New(rand.NewSource(0x8297))
 	rnd.Shuffle(len(shuffled), func(i, j int) { shuffled[i], shuffled[j] = shuffled[j], shuffled[i] })
-	return map[string][]Entry{
+	return map[string][]pbtfixtures.Entry{
 		"reversed":       reversed,
 		"key ascending":  byKeyAsc,
 		"key descending": byKeyDesc,
@@ -210,29 +209,29 @@ func TestReferenceEncodeBitPrefix(t *testing.T) {
 		{name: "nine bits", prefix: []byte{1, 0, 1, 0, 1, 0, 1, 0, 1}, want: "0009aa80"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, hex.EncodeToString(EncodeBitPrefix(tc.prefix)))
+			require.Equal(t, tc.want, hex.EncodeToString(pbtfixtures.EncodeBitPrefix(tc.prefix)))
 		})
 	}
 }
 
 func TestReferenceEncodeBitPrefixLongRun(t *testing.T) {
 	prefix := bytes.Repeat([]byte{1}, MaxPathBits)
-	got := EncodeBitPrefix(prefix)
+	got := pbtfixtures.EncodeBitPrefix(prefix)
 	require.Len(t, got, 2+66)
 	require.Equal(t, []byte{0x02, 0x10}, got[:2])
 	require.Equal(t, bytes.Repeat([]byte{0xFF}, 66), got[2:])
 }
 
 func TestReferenceEmptyTreeHash(t *testing.T) {
-	var tree Tree
+	var tree pbtfixtures.Tree
 	require.Equal(t, common.Hash{}, tree.RootHash())
 }
 
 func TestReferenceSingleKeyRootIsLeafHash(t *testing.T) {
 	entry := referenceCorpora()[1].entries[0]
-	var tree Tree
+	var tree pbtfixtures.Tree
 	tree.Insert(entry.Key, entry.Value)
-	require.IsType(t, &Leaf{}, tree.Root)
+	require.IsType(t, &pbtfixtures.Leaf{}, tree.Root)
 	preimage := append([]byte{0x00}, entry.Key...)
 	preimage = append(preimage, entry.Value...)
 	require.Equal(t, handKeccak(preimage), tree.RootHash())
@@ -240,11 +239,11 @@ func TestReferenceSingleKeyRootIsLeafHash(t *testing.T) {
 
 func TestReferenceTwoKeyRootIsBranchHash(t *testing.T) {
 	entries := referenceCorpora()[2].entries
-	var tree Tree
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
-	branch, ok := tree.Root.(*Branch)
+	branch, ok := tree.Root.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.Empty(t, branch.Prefix)
 	left, right := treeHash(branch.Left), treeHash(branch.Right)
@@ -255,7 +254,7 @@ func TestReferenceTwoKeyRootIsBranchHash(t *testing.T) {
 }
 
 func TestReferenceMerkelizeIndependentBranchOrder(t *testing.T) {
-	entries := []Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: []byte{0x00}, Value: referenceValue(1)},
 		{Key: []byte{0x80}, Value: referenceValue(2)},
 	}
@@ -265,7 +264,7 @@ func TestReferenceMerkelizeIndependentBranchOrder(t *testing.T) {
 	preimage = append(preimage, left[:]...)
 	preimage = append(preimage, right[:]...)
 
-	require.Equal(t, handKeccak(preimage), StateRoot(entries))
+	require.Equal(t, handKeccak(preimage), pbtfixtures.StateRoot(entries))
 }
 
 func TestReferenceBranchPreimageUsesHandAssembledBytes(t *testing.T) {
@@ -287,7 +286,7 @@ func TestReferenceMerkelizeSupportsVariableLengthPrefixes(t *testing.T) {
 	keyB[len(keyB)-1] = 1
 	var got common.Hash
 	require.NotPanics(t, func() {
-		got = StateRoot([]Entry{{Key: keyA, Value: referenceValue(1)}, {Key: keyB, Value: referenceValue(2)}})
+		got = pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: keyA, Value: referenceValue(1)}, {Key: keyB, Value: referenceValue(2)}})
 	})
 	require.NotEqual(t, common.Hash{}, got)
 }
@@ -296,145 +295,6 @@ func handKeccak(preimage []byte) common.Hash {
 	h := sha3.NewLegacyKeccak256()
 	_, _ = h.Write(preimage)
 	return common.BytesToHash(h.Sum(nil))
-}
-
-func TestEmbedStateRemovalsRunBeforeBatchUpdates(t *testing.T) {
-	address := referenceAddress(9)
-	slot := referenceSlot(64)
-	value := EncodeStorageValue([]byte{0x42})
-	entries := EmbedState([][]State{
-		{{Address: address, Nonce: 1}},
-		{
-			{Address: address, Slots: map[string][]byte{string(slot): {0x42}}},
-			{Address: address, Deleted: true},
-		},
-	})
-	want := []Entry{{Key: TreeKeyStorage(address, slot), Value: value[:]}}
-	require.Equal(t, want, entries)
-	require.Equal(t, StateRoot(want), StateRoot(entries))
-}
-
-func TestEmbedStateLastAccountDeletionWins(t *testing.T) {
-	address := referenceAddress(10)
-	entries := EmbedState([][]State{{
-		{Address: address, Nonce: 1},
-		{Address: address, Deleted: true},
-	}})
-	require.Empty(t, entries)
-	require.Equal(t, common.Hash{}, StateRoot(entries))
-}
-
-func TestEmbedStateAccountRewriteKeepsEarlierSlots(t *testing.T) {
-	address := referenceAddress(11)
-	slot := referenceSlot(65)
-	encoded := EncodeStorageValue([]byte{0x42})
-	wantSlot := Entry{Key: TreeKeyStorage(address, slot), Value: encoded[:]}
-	entries := EmbedState([][]State{
-		{{Address: address, Nonce: 1, Slots: map[string][]byte{string(slot): {0x42}}}},
-		{
-			{Address: address, Deleted: true},
-			{Address: address, Nonce: 2},
-		},
-	})
-	found := false
-	for _, entry := range entries {
-		if bytes.Equal(entry.Key, wantSlot.Key) {
-			found = true
-			require.Equal(t, wantSlot.Value, entry.Value)
-		}
-	}
-	require.True(t, found)
-}
-
-func TestEmbedStateStorageOnlyBatchKeepsAccount(t *testing.T) {
-	address := referenceAddress(12)
-	slot := referenceSlot(64)
-	basic, err := EncodeBasicData(7, new(uint256.Int), 0)
-	require.NoError(t, err)
-	storage := EncodeStorageValue([]byte{0x42})
-	entries := EmbedState([][]State{
-		{{Address: address, Nonce: 7}},
-		{{Address: address, Slots: map[string][]byte{string(slot): {0x42}}}},
-	})
-	require.Contains(t, entries, Entry{Key: TreeKeyAccount(address, BasicDataLeafKey), Value: basic[:]})
-	require.Contains(t, entries, Entry{Key: TreeKeyStorage(address, slot), Value: storage[:]})
-}
-
-func TestEmbedStateStorageOnlyUpdateKeepsPendingAccount(t *testing.T) {
-	address := referenceAddress(14)
-	code := []byte{0x60, 0x01}
-	basic, err := EncodeBasicData(7, uint256.NewInt(9), uint64(len(code)))
-	require.NoError(t, err)
-	codeHash := CodeHashValue(common.Hash(keccak.Sum256(code)))
-	chunks := ChunkifyCode(code)
-	storage := EncodeStorageValue([]byte{0x42})
-	entries := EmbedState([][]State{{
-		{Address: address, Nonce: 7, Balance: *uint256.NewInt(9), Code: code},
-		{Address: address, Slots: map[string][]byte{string(referenceSlot(64)): {0x42}}},
-	}})
-	want := []Entry{
-		{Key: TreeKeyAccount(address, BasicDataLeafKey), Value: basic[:]},
-		{Key: TreeKeyAccount(address, CodeHashLeafKey), Value: codeHash[:]},
-		{Key: TreeKeyCodeChunk(common.Hash(keccak.Sum256(code)), 0), Value: chunks[0][:]},
-		{Key: TreeKeyStorage(address, referenceSlot(64)), Value: storage[:]},
-	}
-	require.Equal(t, want, entries)
-}
-
-func TestEmbedStateRandomPendingAccountUpdates(t *testing.T) {
-	for sequence := range 200 {
-		rnd := rand.New(rand.NewSource(int64(sequence + 1)))
-		states := make([]State, 0, 20)
-		want := make(map[string]Entry)
-		for accountIndex := byte(1); accountIndex <= 4; accountIndex++ {
-			address := referenceAddress(uint64(accountIndex))
-			code := []byte{0x60, accountIndex}
-			balance := *uint256.NewInt(uint64(rnd.Intn(100)))
-			state := State{Address: address, Nonce: uint64(rnd.Intn(10)), Balance: balance, Code: code}
-			states = append(states, state)
-			basic, err := EncodeBasicData(state.Nonce, &state.Balance, uint64(len(code)))
-			require.NoError(t, err)
-			want[string(TreeKeyAccount(address, BasicDataLeafKey))] = Entry{Key: TreeKeyAccount(address, BasicDataLeafKey), Value: basic[:]}
-			codeHash := common.Hash(keccak.Sum256(code))
-			codeHashValue := CodeHashValue(codeHash)
-			want[string(TreeKeyAccount(address, CodeHashLeafKey))] = Entry{Key: TreeKeyAccount(address, CodeHashLeafKey), Value: codeHashValue[:]}
-			chunks := ChunkifyCode(code)
-			chunk := chunks[0]
-			want[string(TreeKeyCodeChunk(codeHash, 0))] = Entry{Key: TreeKeyCodeChunk(codeHash, 0), Value: chunk[:]}
-		}
-		for range rnd.Intn(16) + 1 {
-			accountIndex := byte(rnd.Intn(4) + 1)
-			address := referenceAddress(uint64(accountIndex))
-			slot := referenceSlot(uint64([]uint64{0, 64, 256, 257}[rnd.Intn(4)]))
-			value := byte(rnd.Intn(4))
-			states = append(states, State{Address: address, Slots: map[string][]byte{string(slot): {value}}})
-			key := TreeKeyStorage(address, slot)
-			if value == 0 {
-				delete(want, string(key))
-				continue
-			}
-			encoded := EncodeStorageValue([]byte{value})
-			want[string(key)] = Entry{Key: key, Value: encoded[:]}
-		}
-		got := EmbedState([][]State{states})
-		wantEntries := make([]Entry, 0, len(want))
-		for _, entry := range want {
-			wantEntries = append(wantEntries, entry)
-		}
-		slices.SortFunc(wantEntries, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
-		slices.SortFunc(got, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
-		require.Equal(t, wantEntries, got, "sequence %d", sequence)
-	}
-}
-
-func TestEmbedStateStorageOnlyFirstBatchCreatesCodelessAccount(t *testing.T) {
-	address := referenceAddress(13)
-	slot := referenceSlot(64)
-	zero := common.Hash{}
-	emptyCodeHash := CodeHashValue(zero)
-	entries := EmbedState([][]State{{{Address: address, Slots: map[string][]byte{string(slot): {0x42}}}}})
-	require.NotContains(t, entries, Entry{Key: TreeKeyAccount(address, BasicDataLeafKey)})
-	require.Contains(t, entries, Entry{Key: TreeKeyAccount(address, CodeHashLeafKey), Value: emptyCodeHash[:]})
 }
 
 func TestReferenceDelegationHelpersUseSpecBytes(t *testing.T) {
@@ -448,54 +308,54 @@ func TestReferenceDelegationHelpersUseSpecBytes(t *testing.T) {
 	require.Equal(t, want, got)
 }
 
-func treeHash(node Node) common.Hash {
-	return (&Tree{Root: node}).RootHash()
+func treeHash(node pbtfixtures.Node) common.Hash {
+	return (&pbtfixtures.Tree{Root: node}).RootHash()
 }
 
 func TestReferenceSplitAtLastBit(t *testing.T) {
 	entries := referenceCorpora()[3].entries
 	require.Equal(t, MaxPathBits-1, referenceSharedBits(entries[0].Key, entries[1].Key))
-	var tree Tree
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
-	branch, ok := tree.Root.(*Branch)
+	branch, ok := tree.Root.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.Len(t, branch.Prefix, MaxPathBits-1)
 }
 
 func TestReferenceSplitInsidePrefix(t *testing.T) {
 	entries := referenceCorpora()[4].entries
-	var pair Tree
+	var pair pbtfixtures.Tree
 	pair.Insert(entries[0].Key, entries[0].Value)
 	pair.Insert(entries[1].Key, entries[1].Value)
-	pairRoot, ok := pair.Root.(*Branch)
+	pairRoot, ok := pair.Root.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.Len(t, pairRoot.Prefix, 15)
 
-	var tree Tree
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
-	root, ok := tree.Root.(*Branch)
+	root, ok := tree.Root.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.Len(t, root.Prefix, 9)
-	survivor, ok := root.Left.(*Branch)
+	survivor, ok := root.Left.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.Len(t, survivor.Prefix, 5)
 	require.Equal(t, pairRoot.Prefix[10:], survivor.Prefix)
-	require.IsType(t, &Leaf{}, root.Right)
+	require.IsType(t, &pbtfixtures.Leaf{}, root.Right)
 }
 
 func TestReferenceDuplicateKeyUpdatesValue(t *testing.T) {
 	entries := referenceCorpora()[2].entries
 	updated := referenceValue(0xDEAD)
-	var tree Tree
+	var tree pbtfixtures.Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
 	tree.Insert(entries[0].Key, updated)
-	var want Tree
+	var want pbtfixtures.Tree
 	want.Insert(entries[0].Key, updated)
 	want.Insert(entries[1].Key, entries[1].Value)
 	require.Equal(t, want.RootHash(), tree.RootHash())
@@ -506,16 +366,16 @@ func TestReferenceRejectsInvalidInsert(t *testing.T) {
 	key := referenceCorpora()[1].entries[0].Key
 	for _, tc := range []struct {
 		name string
-		call func(*Tree)
+		call func(*pbtfixtures.Tree)
 	}{
-		{name: "value length", call: func(tree *Tree) { tree.Insert(key, make([]byte, ValueLength-1)) }},
-		{name: "empty key", call: func(tree *Tree) { tree.Insert(nil, referenceValue(0)) }},
-		{name: "key length", call: func(tree *Tree) { tree.Insert(make([]byte, maxReferenceKeyLength+1), referenceValue(0)) }},
-		{name: "key prefix", call: func(tree *Tree) { tree.Insert(key[:8], referenceValue(1)) }},
-		{name: "key extension", call: func(tree *Tree) { tree.Insert(key, referenceValue(1)) }},
+		{name: "value length", call: func(tree *pbtfixtures.Tree) { tree.Insert(key, make([]byte, ValueLength-1)) }},
+		{name: "empty key", call: func(tree *pbtfixtures.Tree) { tree.Insert(nil, referenceValue(0)) }},
+		{name: "key length", call: func(tree *pbtfixtures.Tree) { tree.Insert(make([]byte, maxReferenceKeyLength+1), referenceValue(0)) }},
+		{name: "key prefix", call: func(tree *pbtfixtures.Tree) { tree.Insert(key[:8], referenceValue(1)) }},
+		{name: "key extension", call: func(tree *pbtfixtures.Tree) { tree.Insert(key, referenceValue(1)) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var tree Tree
+			var tree pbtfixtures.Tree
 			if tc.name == "key prefix" {
 				tree.Insert(key, referenceValue(0))
 			} else if tc.name == "key extension" {
@@ -559,11 +419,11 @@ func TestReferenceDeepSharedPrefixCorpus(t *testing.T) {
 	for _, entry := range corpus.entries[1:] {
 		require.GreaterOrEqual(t, referenceSharedBits(corpus.entries[0].Key, entry.Key), 20)
 	}
-	var tree Tree
+	var tree pbtfixtures.Tree
 	for _, entry := range corpus.entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
-	root, ok := tree.Root.(*Branch)
+	root, ok := tree.Root.(*pbtfixtures.Branch)
 	require.True(t, ok)
 	require.GreaterOrEqual(t, len(root.Prefix), 19)
 }

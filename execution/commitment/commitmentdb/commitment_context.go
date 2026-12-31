@@ -73,22 +73,21 @@ type sd interface {
 }
 
 type SharedDomainsCommitmentContext struct {
-	sharedDomains      sd
-	commitmentDomain   kv.Domain
-	updates            *commitment.Updates
-	codeKeys           map[string]struct{}
-	pbinWipes          map[string]struct{}
-	feed               *commitment.Feed
-	pbinFeed           *commitment.PBinFeed
-	pbinOps            []pbt.Op
-	patriciaTrie       commitment.Trie
-	variant            commitment.TrieVariant
-	justRestored       atomic.Bool
-	traceW             io.Writer
-	stateReader        StateReader
-	paraTrieDB         kv.TemporalRoDB
-	verifyPointLookups *atomic.Uint64
-	verifyRangePlan    *verifyRangePlan
+	sharedDomains    sd
+	commitmentDomain kv.Domain
+	updates          *commitment.Updates
+	codeKeys         map[string]struct{}
+	pbinWipes        map[string]struct{}
+	feed             *commitment.Feed
+	pbinFeed         *commitment.PBinFeed
+	pbinOps          []pbt.Op
+	patriciaTrie     commitment.Trie
+	variant          commitment.TrieVariant
+	justRestored     atomic.Bool
+	traceW           io.Writer
+	stateReader      StateReader
+	paraTrieDB       kv.TemporalRoDB
+	verifyRangePlan  *verifyRangePlan
 	// warmupBase holds the construction-time portion of the per-call WarmupConfig.
 	// CtxFactory / MaxDepth / LogPrefix are per-call and filled in ComputeCommitment.
 	warmupBase commitment.WarmupConfig
@@ -118,7 +117,7 @@ type v3Trie interface {
 	BranchChildCount(read func([]byte) ([]byte, error), nibblePrefix []byte) (int, error)
 }
 
-type deferredDeltaTrie interface {
+type DeferredDeltaTrie interface {
 	SetDeferCommitmentUpdates(bool)
 	TakeDeferredDeltas() [][]commitment.BranchDelta
 }
@@ -394,13 +393,12 @@ func (sdc *SharedDomainsCommitmentContext) trieContext(tx kv.TemporalTx, blockNu
 		putter = sdc.sharedDomains.AsPutDel(tx)
 	}
 	mainTtx := &TrieContext{
-		putter:             putter,
-		commitmentDomain:   sdc.CommitmentDomain(),
-		stepSize:           sdc.sharedDomains.StepSize(),
-		txNum:              txNum,
-		blockNum:           blockNum,
-		traceW:             sdc.traceW,
-		verifyPointLookups: sdc.verifyPointLookups,
+		putter:           putter,
+		commitmentDomain: sdc.CommitmentDomain(),
+		stepSize:         sdc.sharedDomains.StepSize(),
+		txNum:            txNum,
+		blockNum:         blockNum,
+		traceW:           sdc.traceW,
 	}
 	if directPutter, ok := putter.(interface {
 		PutCommitmentBranchDirect([]byte, []byte, []byte, uint64) error
@@ -438,10 +436,6 @@ func (sdc *SharedDomainsCommitmentContext) KeysCount() uint64 {
 
 func (sdc *SharedDomainsCommitmentContext) Trie() commitment.Trie {
 	return sdc.patriciaTrie
-}
-
-func (sdc *SharedDomainsCommitmentContext) SetVerifyPointLookupCounter(counter *atomic.Uint64) {
-	sdc.verifyPointLookups = counter
 }
 
 func (sdc *SharedDomainsCommitmentContext) PrepareForVerification(tx kv.TemporalTx) error {
@@ -490,13 +484,12 @@ func (sdc *SharedDomainsCommitmentContext) VerificationContextFactory(tx kv.Temp
 			return &errorTrieContext{err: errVerificationViewDrifted}, func() {}
 		}
 		return &TrieContext{
-			putter:             sdc.sharedDomains.AsPutDel(roTx),
-			stateReader:        NewLatestStateReader(roTx, sdc.sharedDomains, LatestStateReaderOptions{}),
-			commitmentDomain:   sdc.CommitmentDomain(),
-			stepSize:           sdc.sharedDomains.StepSize(),
-			verifyRange:        verifyRangeReader(roTx, sdc.CommitmentDomain(), sdc.verifyRangePlan),
-			verifyRangePlan:    sdc.verifyRangePlan,
-			verifyPointLookups: sdc.verifyPointLookups,
+			putter:           sdc.sharedDomains.AsPutDel(roTx),
+			stateReader:      NewLatestStateReader(roTx, sdc.sharedDomains, LatestStateReaderOptions{}),
+			commitmentDomain: sdc.CommitmentDomain(),
+			stepSize:         sdc.sharedDomains.StepSize(),
+			verifyRange:      verifyRangeReader(roTx, sdc.CommitmentDomain(), sdc.verifyRangePlan),
+			verifyRangePlan:  sdc.verifyRangePlan,
 		}, roTx.Rollback
 	}
 	return factory, pin.Close
@@ -724,7 +717,9 @@ func (sdc *SharedDomainsCommitmentContext) ComputeCommitmentWithDiff(ctx context
 
 func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context, tx kv.TemporalTx, saveState bool, blockNum uint64, txNum uint64, logPrefix string, onProgress func(*commitment.CommitProgress), putter kv.TemporalPutDel, stateReader StateReader, decorate func(commitment.PatriciaContext) commitment.PatriciaContext) (rootHash []byte, err error) {
 	defer func() {
-		sdc.ResetCodeKeys()
+		if err == nil {
+			sdc.ResetCodeKeys()
+		}
 		sdc.pbinFeed = nil
 		sdc.pbinOps = nil
 	}()
@@ -912,7 +907,7 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 			defer trie.SetLeaveDeferredForCaller(false)
 		}
 	}
-	if trie, ok := sdc.patriciaTrie.(deferredDeltaTrie); ok && sdc.deferCommitmentUpdates {
+	if trie, ok := sdc.patriciaTrie.(DeferredDeltaTrie); ok && sdc.deferCommitmentUpdates {
 		trie.SetDeferCommitmentUpdates(true)
 		defer trie.SetDeferCommitmentUpdates(false)
 	}
@@ -991,7 +986,7 @@ func (sdc *SharedDomainsCommitmentContext) computeCommitment(ctx context.Context
 			}
 		}
 	}
-	if trie, ok := sdc.patriciaTrie.(deferredDeltaTrie); ok && sdc.deferCommitmentUpdates {
+	if trie, ok := sdc.patriciaTrie.(DeferredDeltaTrie); ok && sdc.deferCommitmentUpdates {
 		if deltas := trie.TakeDeferredDeltas(); deltas != nil {
 			sdc.pendingUpdate = &commitment.PendingCommitmentUpdate{
 				BlockNum: blockNum,
@@ -1545,12 +1540,11 @@ type TrieContext struct {
 	txNum            uint64
 	blockNum         uint64
 
-	stepSize           uint64
-	traceW             io.Writer // nil = disabled; traces branch reads/writes (see [SDC] lines)
-	stateReader        StateReader
-	newCollector       func() *etl.Collector
-	localCollector     *etl.Collector // per-goroutine collector for concurrent PutBranch
-	verifyPointLookups *atomic.Uint64
+	stepSize       uint64
+	traceW         io.Writer // nil = disabled; traces branch reads/writes (see [SDC] lines)
+	stateReader    StateReader
+	newCollector   func() *etl.Collector
+	localCollector *etl.Collector // per-goroutine collector for concurrent PutBranch
 
 	branchBuf       []byte // reused across Branch calls; see the ownership note on Branch
 	verifyRange     func([]byte, []byte, func([]byte, []byte) error) (uint64, error)
@@ -1561,7 +1555,7 @@ type TrieContext struct {
 }
 
 type verifyRangePlanner interface {
-	DebugRangeLatestVerifyData(kv.Tx, kv.Domain, []byte, int16) (map[uint64][]uint64, []uint64, map[string][]byte, error)
+	DebugRangeLatestVerifyData(context.Context, kv.Tx, kv.Domain, []byte, int16, int) (map[uint64][]uint64, []uint64, map[string][]byte, error)
 }
 
 type verifyDomainKeyCounter interface {
@@ -1607,11 +1601,11 @@ func (p *verifyRangePlan) prepare(starts [][]byte) error {
 	return nil
 }
 
-func (p *verifyRangePlan) prepareUpper(rootKey []byte, upperBits int16) (map[string][]byte, error) {
+func (p *verifyRangePlan) prepareUpper(ctx context.Context, rootKey []byte, upperBits int16, workers int) (map[string][]byte, error) {
 	if p.upperRowsReady {
 		return p.upperRows, nil
 	}
-	prefixOffsets, fileEnds, upperRows, err := p.planner.DebugRangeLatestVerifyData(p.tx, p.domain, rootKey, upperBits)
+	prefixOffsets, fileEnds, upperRows, err := p.planner.DebugRangeLatestVerifyData(ctx, p.tx, p.domain, rootKey, upperBits, workers)
 	if err != nil {
 		return nil, err
 	}
@@ -1643,11 +1637,11 @@ func (sdc *TrieContext) PrepareVerifyRanges(starts [][]byte) error {
 	return sdc.verifyRangePlan.prepare(starts)
 }
 
-func (sdc *TrieContext) PrepareVerifyUpper(rootKey []byte, upperBits int16) (map[string][]byte, error) {
+func (sdc *TrieContext) PrepareVerifyUpper(ctx context.Context, rootKey []byte, upperBits int16, workers int) (map[string][]byte, error) {
 	if sdc.verifyRangePlan == nil {
 		return nil, nil
 	}
-	return sdc.verifyRangePlan.prepareUpper(rootKey, upperBits)
+	return sdc.verifyRangePlan.prepareUpper(ctx, rootKey, upperBits, workers)
 }
 
 func (sdc *TrieContext) SetVerifyRangeOffsetCounter(counter *atomic.Uint64) {
@@ -1720,9 +1714,6 @@ func NewTrieContextRo(reader StateReader, stepSize uint64) *TrieContext {
 }
 
 func (sdc *TrieContext) Branch(pref []byte) ([]byte, kv.Step, error) {
-	if sdc.verifyPointLookups != nil {
-		sdc.verifyPointLookups.Add(1)
-	}
 	enc, step, err := sdc.readDomain(sdc.commitmentDomainValue(), pref)
 	if err != nil {
 		return nil, 0, err

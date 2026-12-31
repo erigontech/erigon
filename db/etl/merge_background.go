@@ -16,11 +16,7 @@
 
 package etl
 
-import (
-	"sync"
-
-	"github.com/erigontech/erigon/common"
-)
+import "github.com/erigontech/erigon/common"
 
 const (
 	mergeBatchEntries = 4096
@@ -40,10 +36,6 @@ type mergeBatchEntry struct {
 type mergeBatch struct {
 	entries []mergeBatchEntry
 	arena   []byte
-}
-
-func newMergeBatch(entries, arena int) *mergeBatch {
-	return &mergeBatch{entries: make([]mergeBatchEntry, 0, entries), arena: make([]byte, 0, arena)}
 }
 
 func (b *mergeBatch) full(key, value []byte) bool {
@@ -77,87 +69,57 @@ func (b *mergeBatch) row(index int) ([]byte, []byte) {
 }
 
 func mergeSortFilesInBackground(logPrefix string, providers []dataProvider, loadFunc simpleLoadFunc, args TransformArgs) error {
-	free := make(chan *mergeBatch, mergeBatchRing)
-	ready := make(chan *mergeBatch, mergeBatchRing)
+	free := make(chan []mergeBatchEntry, mergeBatchRing)
+	ready := make(chan mergeBatch, mergeBatchRing)
+	stop := make(chan struct{})
+	args.stop = stop
 	for range mergeBatchRing {
-		free <- newMergeBatch(0, 0)
+		free <- nil
 	}
 
-	mergeQuit := make(chan struct{})
-	producerStop := make(chan struct{})
-	producerDone := make(chan struct{})
-	producerResult := make(chan error, 1)
-	var stopMerge sync.Once
-	var stopProducer sync.Once
-	stop := func() {
-		stopProducer.Do(func() { close(producerStop) })
-		stopMerge.Do(func() { close(mergeQuit) })
-	}
-
-	watchDone := make(chan struct{})
+	var producerErr error
 	go func() {
-		defer close(watchDone)
-		select {
-		case <-args.Quit:
-			stopMerge.Do(func() { close(mergeQuit) })
-		case <-producerDone:
-		}
-	}()
-
-	go func() {
-		defer close(producerDone)
-		take := func() (*mergeBatch, error) {
+		defer close(ready)
+		current := mergeBatch{entries: <-free, arena: []byte{}}
+		publish := func() error {
 			select {
-			case batch := <-free:
-				return batch, nil
-			case <-producerStop:
-				return nil, common.ErrStopped
-			}
-		}
-		current, err := take()
-		if err != nil {
-			producerResult <- err
-			close(ready)
-			return
-		}
-		publish := func(batch *mergeBatch) error {
-			select {
-			case ready <- batch:
+			case ready <- current:
 				return nil
-			case <-producerStop:
+			case <-stop:
 				return common.ErrStopped
 			}
 		}
 		emit := func(key, value []byte) error {
 			select {
-			case <-producerStop:
+			case <-stop:
 				return common.ErrStopped
 			default:
 			}
 			if current.full(key, value) {
-				if publishErr := publish(current); publishErr != nil {
-					return publishErr
+				if err := publish(); err != nil {
+					return err
 				}
-				next, takeErr := take()
-				if takeErr != nil {
-					return takeErr
+				select {
+				case entries := <-free:
+					current = mergeBatch{entries: entries, arena: make([]byte, 0, len(current.arena))}
+				case <-stop:
+					return common.ErrStopped
 				}
-				current = next
 			}
 			current.add(key, value)
 			return nil
 		}
-		mergeArgs := args
-		mergeArgs.Quit = mergeQuit
-		err = mergeSortFiles(logPrefix, providers, emit, mergeArgs)
+		producerErr = mergeSortFiles(logPrefix, providers, emit, args)
 		if len(current.entries) != 0 {
-			publishErr := publish(current)
-			if err == nil {
-				err = publishErr
+			if err := publish(); producerErr == nil {
+				producerErr = err
 			}
 		}
-		producerResult <- err
-		close(ready)
+	}()
+	defer func() {
+		close(stop)
+		for range ready {
+		}
 	}()
 
 	var consumed uint64
@@ -166,26 +128,15 @@ func mergeSortFilesInBackground(logPrefix string, providers []dataProvider, load
 			consumed++
 			if consumed%1024 == 0 {
 				if err := common.Stopped(args.Quit); err != nil {
-					stop()
-					producerErr := <-producerResult
-					<-watchDone
-					_ = producerErr
 					return err
 				}
 			}
-			key, value := batch.row(i)
-			if err := loadFunc(key, value); err != nil {
-				stop()
-				producerErr := <-producerResult
-				<-watchDone
-				_ = producerErr
+			if err := loadFunc(batch.row(i)); err != nil {
 				return err
 			}
 		}
-		free <- newMergeBatch(len(batch.entries), len(batch.arena))
+		free <- batch.entries[:0]
 	}
-	producerErr := <-producerResult
-	<-watchDone
 	if producerErr != nil {
 		return producerErr
 	}

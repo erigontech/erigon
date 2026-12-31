@@ -44,10 +44,10 @@ func makeGasSStoreFunc(clearingRefund uint64) gasFunc {
 		}
 		var coldAccess, writeCreate, writeExisting, clearRefund, stateCreate uint64
 		if rules.IsAmsterdam {
-			coldAccess = coldStorageAccessCost(rules)
+			coldAccess = params.ColdStorageAccessCostEIP8038
 			writeCreate = params.StorageWriteCostEIP8038
 			writeExisting = params.StorageWriteCostEIP8038
-			clearRefund = sstoreClearsRefund(rules)
+			clearRefund = params.SstoreClearsScheduleRefundEIP8038
 			stateCreate = params.StateGasPerStorageSet
 		} else {
 			coldAccess = params.SstoreColdAccessEIP2929
@@ -298,7 +298,7 @@ func makeSelfdestructGasFn(refundsEnabled bool) gasFunc {
 		evm.TransactionState().MarkAddressAccess(address, false)
 		if empty && !balance.IsZero() {
 			if evm.chainRules.IsAmsterdam {
-				gas.Execution += accountWriteCost(evm.chainRules)
+				gas.Execution += params.AccountWriteCostEIP8038
 				gas.State = params.StateGasNewAccount
 			} else {
 				gas.Execution += params.CreateBySelfdestructGas

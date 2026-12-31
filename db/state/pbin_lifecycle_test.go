@@ -18,6 +18,8 @@ package state
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +27,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -48,23 +51,8 @@ func TestPBinAggregatorRestoresCanonicalDomain(t *testing.T) {
 		t.Run(variant, func(t *testing.T) {
 			dirs := datadir.New(t.TempDir())
 			require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
-			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-			activation := uint64(10)
-			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				genesis := common.Hash{1}
-				if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
-					return err
-				}
-				if err := rawdb.WriteChainConfig(tx, genesis, &chain.Config{BinaryTrieTime: &activation}); err != nil {
-					return err
-				}
-				header := &types.Header{Number: *uint256.NewInt(1), Time: 11}
-				if err := rawdb.WriteHeader(tx, header); err != nil {
-					return err
-				}
-				rawdb.WriteHeadBlockHash(tx, header.Hash())
-				return nil
-			}))
+			db := pbinActivatedDB(t)
+			writePBinHead(t, db)
 			agg := NewTest(dirs).Logger(log.New()).MustOpen(t.Context())
 			t.Cleanup(agg.Close)
 			require.NoError(t, agg.OpenFolder(db))
@@ -73,6 +61,106 @@ func TestPBinAggregatorRestoresCanonicalDomain(t *testing.T) {
 				want = kv.CommitmentBinDomain
 			}
 			require.Equal(t, want, agg.CanonicalCommitmentDomain())
+		})
+	}
+}
+
+func pbinActivatedDB(t *testing.T) kv.RwDB {
+	t.Helper()
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	activation := uint64(10)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		genesis := common.Hash{1}
+		if err := rawdb.WriteCanonicalHash(tx, genesis, 0); err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, genesis, &chain.Config{BinaryTrieTime: &activation})
+	}))
+	return db
+}
+
+func writePBinHead(t *testing.T, db kv.RwDB) {
+	t.Helper()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		header := &types.Header{Number: *uint256.NewInt(1), Time: 11}
+		if err := rawdb.WriteHeader(tx, header); err != nil {
+			return err
+		}
+		rawdb.WriteHeadBlockHash(tx, header.Hash())
+		return nil
+	}))
+}
+
+var errHeadRead = errors.New("head read failed")
+
+type failingReadTx struct {
+	kv.Tx
+	table string
+}
+
+func (tx failingReadTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == tx.table {
+		return nil, errHeadRead
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
+type failingReadDB struct {
+	kv.RoDB
+	table string
+}
+
+func (db failingReadDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	return db.RoDB.View(ctx, func(tx kv.Tx) error { return f(failingReadTx{tx, db.table}) })
+}
+
+func TestPBinHeadReadErrorFailsCanonicalDomainRead(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		for _, table := range []string{kv.HeadBlockKey, kv.HeaderNumber, kv.Headers} {
+			t.Run(fmt.Sprintf("v3=%t/%s", v3, table), func(t *testing.T) {
+				t.Cleanup(statecfg.SetCommitmentV3(v3))
+				dirs := datadir.New(t.TempDir())
+				variant := TrieVariantHexBin
+				require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
+				db := pbinActivatedDB(t)
+				writePBinHead(t, db)
+				agg := NewTest(dirs).Logger(log.New()).MustOpen(t.Context())
+				t.Cleanup(agg.Close)
+
+				assert.ErrorIs(t, agg.OpenFolder(failingReadDB{db, table}), errHeadRead)
+
+				at := agg.BeginFilesRo()
+				defer at.Close()
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					_, err := at.CommitmentPublisher(failingReadTx{tx, table})
+					assert.ErrorIs(t, err, errHeadRead)
+					return nil
+				}))
+			})
+		}
+	}
+}
+
+func TestPBinAbsentHeadKeepsCanonicalDomain(t *testing.T) {
+	for _, v3 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("v3=%t", v3), func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(v3))
+			dirs := datadir.New(t.TempDir())
+			variant := TrieVariantHexBin
+			require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
+			db := pbinActivatedDB(t)
+			agg := NewTest(dirs).Logger(log.New()).MustOpen(t.Context())
+			t.Cleanup(agg.Close)
+			require.NoError(t, agg.OpenFolder(db))
+			at := agg.BeginFilesRo()
+			defer at.Close()
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				publish, err := at.CommitmentPublisher(tx)
+				require.NoError(t, err)
+				publish()
+				return nil
+			}))
+			require.Equal(t, kv.CommitmentDomain, agg.CanonicalCommitmentDomain())
 		})
 	}
 }

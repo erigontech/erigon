@@ -122,8 +122,6 @@ type commitmentCalculator struct {
 	binFeed            *commitment.PBinFeed
 	binOnly            bool
 	shadowStopped      map[kv.Domain]bool
-	onDualArmComplete  func(kv.Domain)
-	bufferShadowParts  bool
 	hexStopWindow      uint64
 	finalizedBlockNum  uint64
 	activationBlock    uint64
@@ -753,7 +751,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		return
 	}
 	rh := roots.canonicalRoot
-	if headerRootMismatch(rh, req.stateRoot[:]) {
+	if !bytes.Equal(rh, req.stateRoot[:]) {
 		fail(fmt.Errorf("%w: BAL-driven block %d root %x expected %x",
 			ErrWrongTrieRoot, req.blockNum, rh, req.stateRoot))
 		return
@@ -865,7 +863,6 @@ func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t co
 		if cc.binOnly {
 			reader.prefetched = cc.branchPrefetch.bin
 		} else {
-			cc.setCanonicalCommitmentDomain(t.blockTime)
 			result, err := cc.computeDual(ctx, t, reader)
 			return result, nil, err
 		}
@@ -1059,7 +1056,7 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 	}
 
 	rh := roots.canonicalRoot
-	mismatch := m.checkRoot && headerRootMismatch(rh, t.stateRoot[:])
+	mismatch := m.checkRoot && !bytes.Equal(rh, t.stateRoot[:])
 	if flushOwn != nil {
 		if mismatch {
 			cc.doms.GetCommitmentContext().ResetPendingUpdates()
@@ -1105,7 +1102,7 @@ func (cc *commitmentCalculator) recordProgress(p *commitment.CommitProgress) {
 }
 
 func canonicalRootError(t commitTarget, root []byte) error {
-	if !headerRootMismatch(root, t.stateRoot[:]) {
+	if bytes.Equal(root, t.stateRoot[:]) {
 		return nil
 	}
 	return fmt.Errorf("%w: block %d root %x expected %x", ErrWrongTrieRoot, t.blockNum, root, t.stateRoot)
@@ -1115,12 +1112,7 @@ type commitmentFoldArm struct {
 	ctx      *commitmentdb.SharedDomainsCommitmentContext
 	reader   *asOfStateReader
 	buffered *commitmentdb.BufferedPatriciaContext
-	deferred deferredDeltaTrie
-}
-
-type deferredDeltaTrie interface {
-	SetDeferCommitmentUpdates(bool)
-	TakeDeferredDeltas() [][]commitment.BranchDelta
+	deferred commitmentdb.DeferredDeltaTrie
 }
 
 func (cc *commitmentCalculator) beginCommitmentWorkerTxs(ctx context.Context) (kv.TemporalTx, kv.TemporalTx, kv.TemporalFilesPin, error) {
@@ -1182,20 +1174,19 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 	} else {
 		shadowArm = &binArm
 	}
-	if cc.ShadowDomainStopped(canonicalDomain) {
+	if cc.domainStopped(canonicalDomain) {
 		return dualCommitmentResult{}, fmt.Errorf("commitment domain %s is stopped", canonicalDomain)
 	}
 	if cc.domainFrozenAfter(canonicalDomain, t.lastTxNum) {
 		return dualCommitmentResult{}, fmt.Errorf("commitment domain %s is frozen", canonicalDomain)
 	}
-	if canonicalDomain == kv.CommitmentDomain && cc.ShadowDomainStopped(kv.CommitmentBinDomain) && cc.logger != nil {
-		cc.logger.Error("["+cc.logPrefix+"] binary commitment domain is stopped; blocks from binaryTrieTime on will fail", "block", t.blockNum, "remedy", binaryShadowStoppedRemedy)
-	}
+	hexDefers := hexCtx.DeferCommitmentUpdates()
 	shadowDefers := shadowArm.ctx.DeferCommitmentUpdates()
 	hexCtx.SetDeferCommitmentUpdates(false)
 	shadowArm.ctx.SetDeferCommitmentUpdates(false)
+	defer hexCtx.SetDeferCommitmentUpdates(hexDefers)
 	defer shadowArm.ctx.SetDeferCommitmentUpdates(shadowDefers)
-	if trie, ok := shadowArm.ctx.Trie().(deferredDeltaTrie); ok && !cc.bufferShadowParts {
+	if trie, ok := shadowArm.ctx.Trie().(commitmentdb.DeferredDeltaTrie); ok {
 		shadowArm.deferred = trie
 	}
 	arms := []*commitmentFoldArm{&hexArm, &binArm}
@@ -1203,7 +1194,7 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 	var wg sync.WaitGroup
 	for i, arm := range arms {
 		if cc.domainFrozenAfter(arm.ctx.CommitmentDomain(), t.lastTxNum) ||
-			(arm.ctx.CommitmentDomain() == shadowDomain && cc.ShadowDomainStopped(shadowDomain)) {
+			(arm.ctx.CommitmentDomain() == shadowDomain && cc.domainStopped(shadowDomain)) {
 			continue
 		}
 		wg.Go(func() {
@@ -1219,9 +1210,6 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 				return inner
 			}
 			root, armErr := cc.computeCommitmentArm(ctx, t, arm, decorate)
-			if cc.onDualArmComplete != nil {
-				cc.onDualArmComplete(arm.ctx.CommitmentDomain())
-			}
 			folds[i] = dualFoldResult{domain: arm.ctx.CommitmentDomain(), root: root, err: armErr}
 		})
 	}
@@ -1262,6 +1250,9 @@ func (cc *commitmentCalculator) finishDualFolds(canonicalDomain, shadowDomain kv
 	}
 	if shadowArm.buffered != nil && result.shadowRoot != nil {
 		if err := replayShadowArm(shadowArm.buffered, parts); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return result, err
+			}
 			cc.logShadowStop(shadowDomain, err)
 			cc.stopShadowDomain(shadowDomain)
 			result.shadowRoot = nil
@@ -1298,7 +1289,7 @@ func shouldStopHexShadow(activationBlock, window, finalizedBlock, blockNum uint6
 }
 
 func (cc *commitmentCalculator) stopHexShadowAtWindow(ctx context.Context, t commitTarget) {
-	if cc.ShadowDomainStopped(kv.CommitmentDomain) {
+	if cc.domainStopped(kv.CommitmentDomain) {
 		return
 	}
 	if !cc.hasActivationBlock && (cc.blockReader != nil || t.blockNum == 0) {
@@ -1323,16 +1314,6 @@ func (cc *commitmentCalculator) canonicalCommitmentDomain(blockTime uint64) kv.D
 		return kv.CommitmentBinDomain
 	}
 	return kv.CommitmentDomain
-}
-
-func (cc *commitmentCalculator) setCanonicalCommitmentDomain(blockTime uint64) {
-	domain := cc.canonicalCommitmentDomain(blockTime)
-	if cc.roTx == nil {
-		return
-	}
-	if p, ok := cc.roTx.AggTx().(interface{ SetCanonicalCommitmentDomain(kv.Domain) }); ok {
-		p.SetCanonicalCommitmentDomain(domain)
-	}
 }
 
 func (cc *commitmentCalculator) domainFrozenAfter(domain kv.Domain, txNum uint64) bool {
@@ -1362,12 +1343,19 @@ func (cc *commitmentCalculator) stopShadowDomain(domain kv.Domain) {
 }
 
 func (cc *commitmentCalculator) logShadowStop(domain kv.Domain, err error) {
-	if cc.logger != nil {
-		cc.logger.Error("["+cc.logPrefix+"] shadow commitment domain stopped", "domain", domain, "err", err)
+	if cc.logger == nil {
+		return
 	}
+	msg := "[" + cc.logPrefix + "] shadow commitment domain stopped"
+	args := []any{"domain", domain, "err", err}
+	if domain == kv.CommitmentBinDomain {
+		msg += "; blocks from binaryTrieTime on will fail"
+		args = append(args, "remedy", binaryShadowStoppedRemedy)
+	}
+	cc.logger.Error(msg, args...)
 }
 
-func (cc *commitmentCalculator) ShadowDomainStopped(domain kv.Domain) bool {
+func (cc *commitmentCalculator) domainStopped(domain kv.Domain) bool {
 	if cc.shadowStopped[domain] {
 		return true
 	}

@@ -92,12 +92,6 @@ func pbtVerifyUsageError(err error) error {
 }
 
 func verifyPBTFilesWithMaxCodeSize(ctx context.Context, dataDir, snapshotPath, preimagesPath string, block, maxCodeSize uint64, scratchDir string) (err error) {
-	defer func() {
-		if recovered := recover(); recovered != nil {
-			err = fmt.Errorf("%w: malformed input: %v", errVerifyPBTInvalid, recovered)
-		}
-	}()
-
 	dirs, err := openExportDirs(dataDir)
 	if err != nil {
 		return fmt.Errorf("verify-pbt: %w", err)

@@ -54,25 +54,16 @@ func (t *Trie) applyMerge(op Op) error {
 	switch merge.kind {
 	case mergeBasicData:
 		existing, err := t.insertWithMerge(op.Key, [eip8297.ValueLength]byte{}, merge)
-		if err == nil {
-			if !existing {
-				t.mergeCreatedStems[string(op.Key)] = struct{}{}
-			} else {
-				delete(t.mergeCreatedStems, string(op.Key))
-			}
+		t.pendingExistingBasic = nil
+		if existing && err == nil {
+			t.pendingExistingBasic = op.Key
 		}
 		return err
 	case mergeCodeHash:
-		basicKey := bytes.Clone(op.Key)
-		basicKey[len(basicKey)-1] = eip8297.BasicDataLeafKey
-		if _, created := t.mergeCreatedStems[string(basicKey)]; !created {
-			original, err := t.originalLeaf(basicKey)
-			if err != nil {
-				return err
-			}
-			if original != nil && !t.droppedLeaf(basicKey) {
-				return nil
-			}
+		pending := t.pendingExistingBasic
+		t.pendingExistingBasic = nil
+		if len(op.Key) > 0 && len(pending) == len(op.Key) && bytes.Equal(pending[:len(pending)-1], op.Key[:len(op.Key)-1]) {
+			return nil
 		}
 		return t.insert(op.Key, eip8297.CodeHashValue(merge.codeHash))
 	default:
@@ -85,7 +76,7 @@ func (t *Trie) mergeValue(merge *feedMerge, existing *Cell, key []byte) ([eip829
 		return [eip8297.ValueLength]byte{}, nil
 	}
 	codeSize := uint64(0)
-	if existing != nil && !t.droppedLeaf(existing.Key) {
+	if existing != nil {
 		codeSize = uint64(binary.BigEndian.Uint32(existing.Value[eip8297.BasicDataCodeSizeOffset:]))
 	} else if !eip8297.IsEmptyCodeHash(merge.codeHash) {
 		return [eip8297.ValueLength]byte{}, fmt.Errorf("%w for %x", errFeedCodeSize, key)
@@ -108,142 +99,6 @@ func (t *Trie) mergeInsertValue(value [eip8297.ValueLength]byte, merge *feedMerg
 		return value, false, errInsertValue
 	}
 	return value, false, nil
-}
-
-func (t *Trie) droppedLeaf(key []byte) bool {
-	_, ok := t.droppedLeafKeys[string(key)]
-	return ok
-}
-
-func (t *Trie) originalLeaf(key []byte) (*Cell, error) {
-	name := string(key)
-	if cached, ok := t.originalLeaves[name]; ok {
-		return cached, nil
-	}
-	lookup := t.lookupLeafRaw
-	if t.ownedPrefix != nil {
-		lookup = t.lookupLeaf
-	}
-	cell, found, err := lookup(key)
-	if err != nil {
-		return nil, err
-	}
-	if t.originalLeaves == nil {
-		t.originalLeaves = make(map[string]*Cell)
-	}
-	if !found {
-		t.originalLeaves[name] = nil
-		return nil, nil
-	}
-	cached := cell
-	t.originalLeaves[name] = &cached
-	return &cached, nil
-}
-
-func (t *Trie) lookupLeaf(key []byte) (Cell, bool, error) {
-	path, err := keyPath(key)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	root, err := t.loadRoot()
-	if err != nil {
-		return Cell{}, false, err
-	}
-	switch root.form {
-	case RowRoot:
-		if root.row == nil {
-			return Cell{}, false, nil
-		}
-		return t.lookupRowLeaf(root.row, &path, key)
-	case LeafRoot:
-		return root.leaf, bytes.Equal(root.leaf.Key, key), nil
-	case ExtRoot:
-		if !pathHasPrefix(&path, &root.self) {
-			return Cell{}, false, nil
-		}
-		row, err := t.extTopRow(root)
-		if err != nil {
-			return Cell{}, false, err
-		}
-		return t.lookupRowLeaf(row, &path, key)
-	default:
-		return Cell{}, false, fmt.Errorf("unknown root form %d", root.form)
-	}
-}
-
-func (t *Trie) lookupLeafRaw(key []byte) (Cell, bool, error) {
-	path, err := keyPath(key)
-	if err != nil {
-		return Cell{}, false, err
-	}
-	rowKey, rowPath := t.rootRecordKey(), t.rootRecordPath()
-	rootDepth := rowPath.BitLen
-	for {
-		raw, _, err := t.ctx.Branch(rowKey)
-		if err != nil || len(raw) == 0 {
-			return Cell{}, false, err
-		}
-		record, err := DecodeRecord(rowKey, raw)
-		if err != nil {
-			return Cell{}, false, err
-		}
-		switch {
-		case rowPath.BitLen == rootDepth && record.Form == LeafRoot:
-			return record.Cells[0], bytes.Equal(record.Cells[0].Key, key), nil
-		case rowPath.BitLen == rootDepth && record.Form == ExtRoot:
-			rowPath.Append(&record.SelfExt)
-		default:
-			if !path.HasPrefix(&rowPath) || path.BitLen < rowPath.BitLen+4 {
-				return Cell{}, false, nil
-			}
-			slot := slotAt(&path, rowPath.BitLen)
-			cell := &record.Cells[slot]
-			switch cell.Kind {
-			case EmptyCell:
-				return Cell{}, false, nil
-			case LeafCell:
-				return *cell, bytes.Equal(cell.Key, key), nil
-			case BranchCell:
-				rowPath = branchPathFrom(rowPath, slot, &cell.Prefix)
-			default:
-				return Cell{}, false, errInsertKey
-			}
-		}
-		if !path.HasPrefix(&rowPath) {
-			return Cell{}, false, nil
-		}
-		rowPath.Truncate(rowPath.BitLen / 4 * 4)
-		rowKey, err = EncodeRowKey(&rowPath)
-		if err != nil {
-			return Cell{}, false, err
-		}
-	}
-}
-
-func (t *Trie) lookupRowLeaf(row *rowNode, path *eip8297.Bitpath, key []byte) (Cell, bool, error) {
-	if !pathHasPrefix(path, &row.path) || path.BitLen < row.path.BitLen+4 {
-		return Cell{}, false, nil
-	}
-	slot := slotAt(path, row.path.BitLen)
-	cell := row.cell(slot)
-	switch cell.Kind {
-	case EmptyCell:
-		return Cell{}, false, nil
-	case LeafCell:
-		return *cell.Cell, bytes.Equal(cell.Key, key), nil
-	case BranchCell:
-		full := branchPath(row, slot, cell)
-		if !pathHasPrefix(path, &full) {
-			return Cell{}, false, nil
-		}
-		child, err := t.loadBranchChild(row, slot)
-		if err != nil {
-			return Cell{}, false, err
-		}
-		return t.lookupRowLeaf(child, path, key)
-	default:
-		return Cell{}, false, errInsertKey
-	}
 }
 
 func (t *Trie) insert(key []byte, value [eip8297.ValueLength]byte) error {
@@ -272,7 +127,7 @@ func (t *Trie) insertWithMerge(key []byte, value [eip8297.ValueLength]byte, merg
 		if skip {
 			root.form = RowRoot
 			root.leaf = Cell{}
-			return true, nil
+			return false, nil
 		}
 		root.form = LeafRoot
 		root.leaf = *t.leafCell(key, value).Cell
@@ -590,9 +445,6 @@ func (t *Trie) refreshRouting() error {
 }
 
 func (t *Trie) remove(key []byte) error {
-	if len(key) == eip8297.AccountKeyLength && key[len(key)-1] == eip8297.BasicDataLeafKey {
-		delete(t.mergeCreatedStems, string(key))
-	}
 	path, err := keyPath(key)
 	if err != nil {
 		return err
@@ -787,20 +639,7 @@ func (t *Trie) normalizeRow(row *rowNode) error {
 }
 
 func (t *Trie) dropPrefix(prefix []byte) error {
-	keys, err := t.keysUnderPrefix(prefix)
-	if err != nil {
-		return err
-	}
-	for _, key := range keys {
-		if _, err := t.originalLeaf(key); err != nil {
-			return err
-		}
-		t.droppedLeafKeys[string(key)] = struct{}{}
-		if err := t.remove(key); err != nil {
-			return err
-		}
-	}
-	return nil
+	return t.keysUnderPrefix(prefix, t.remove)
 }
 
 func (t *Trie) refreshBranch(parent *rowNode, slot int, child *rowNode) error {

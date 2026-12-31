@@ -30,24 +30,24 @@ import (
 	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
-func vectorEntries(t *testing.T, vector pbtfixtures.TrieVector) []Entry {
+func vectorEntries(t *testing.T, vector pbtfixtures.TrieVector) []pbtfixtures.Entry {
 	t.Helper()
-	entries := make([]Entry, 0, len(vector.Entries))
+	entries := make([]pbtfixtures.Entry, 0, len(vector.Entries))
 	for _, entry := range vector.Entries {
-		entries = append(entries, Entry{Key: pbtfixtures.Hex(t, entry.Key), Value: pbtfixtures.Hex(t, entry.Value)})
+		entries = append(entries, pbtfixtures.Entry{Key: pbtfixtures.Hex(t, entry.Key), Value: pbtfixtures.Hex(t, entry.Value)})
 	}
 	return entries
 }
 
-func specEntries(values map[string][]byte) []Entry {
+func specEntries(values map[string][]byte) []pbtfixtures.Entry {
 	keys := make([]string, 0, len(values))
 	for key := range values {
 		keys = append(keys, key)
 	}
 	slices.Sort(keys)
-	entries := make([]Entry, 0, len(keys))
+	entries := make([]pbtfixtures.Entry, 0, len(keys))
 	for _, key := range keys {
-		entries = append(entries, Entry{Key: []byte(key), Value: values[key]})
+		entries = append(entries, pbtfixtures.Entry{Key: []byte(key), Value: values[key]})
 	}
 	return entries
 }
@@ -89,7 +89,7 @@ func TestPBinConformanceTrieRoots(t *testing.T) {
 		t.Run(vector.Name, func(t *testing.T) {
 			t.Log("reference-only: generic binary-trie fixture uses synthetic keys outside the allocated EIP-8297 state")
 			entries := vectorEntries(t, vector)
-			root := StateRootWithHash(entries, blake3Hash)
+			root := pbtfixtures.StateRootWithHash(entries, blake3Hash)
 			require.Equal(t, vector.Root, "0x"+hex.EncodeToString(root[:]))
 		})
 	}
@@ -123,7 +123,7 @@ func TestPBinOracleMatchesSpecTrieRoots(t *testing.T) {
 	for _, vector := range pbtfixtures.Spec(t).TrieVectors {
 		t.Run(vector.Name, func(t *testing.T) {
 			entries := vectorEntries(t, vector)
-			root := StateRootWithHash(entries, blake3Hash)
+			root := pbtfixtures.StateRootWithHash(entries, blake3Hash)
 			require.Equal(t, common.HexToHash(vector.Root), root)
 		})
 	}
@@ -141,7 +141,7 @@ func TestPBinOracleMatchesSpecSequenceRoots(t *testing.T) {
 				} else {
 					values[string(key)] = pbtfixtures.Hex(t, op.Value)
 				}
-				root := StateRootWithHash(specEntries(values), blake3Hash)
+				root := pbtfixtures.StateRootWithHash(specEntries(values), blake3Hash)
 				require.Equal(t, common.HexToHash(vector.RootsAfter[i]), root, "operation %d", i)
 			}
 		})
@@ -155,7 +155,7 @@ func TestPBinBlake3SuiteMatchesSpecRoots(t *testing.T) {
 	for _, vector := range pbtfixtures.Spec(t).TrieVectors {
 		t.Run(vector.Name, func(t *testing.T) {
 			entries := vectorEntries(t, vector)
-			require.Equal(t, common.HexToHash(vector.Root), StateRootWithHash(entries, SelectedHash()))
+			require.Equal(t, common.HexToHash(vector.Root), pbtfixtures.StateRootWithHash(entries, SelectedHash()))
 		})
 	}
 }

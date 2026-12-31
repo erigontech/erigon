@@ -79,6 +79,7 @@ type TransformArgs struct {
 	BufferType      int
 	BufferSize      int
 	EmptyVals       bool // `v=nil` case: `false` means `Del(k)`, `true` means `Put(k, nil)`
+	stop            <-chan struct{}
 }
 
 func Transform(

@@ -24,6 +24,7 @@ import (
 
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type pbinReusedBranchContext struct {
@@ -47,7 +48,7 @@ func TestTrieVerifyThenProcessWithReusedBranchBuffer(t *testing.T) {
 	require.NoError(t, trie.Verify())
 	root, err := trie.Process(entriesOps(entries[50:]))
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entries), root)
+	require.Equal(t, pbtfixtures.StateRoot(entries), root)
 }
 
 func TestTrieVerifyRejectsStaleBranchHash(t *testing.T) {

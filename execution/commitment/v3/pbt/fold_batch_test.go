@@ -29,12 +29,9 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 )
 
-func countHashes(t *testing.T) *atomic.Int64 {
-	t.Helper()
+func countHashes(trie *Trie) *atomic.Int64 {
 	var calls atomic.Int64
-	prev := hashHook
-	hashHook = func([]byte) { calls.Add(1) }
-	t.Cleanup(func() { hashHook = prev })
+	trie.hooks.hash = func([]byte) { calls.Add(1) }
 	return &calls
 }
 
@@ -47,9 +44,9 @@ func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 	require.NoError(t, err)
 
 	folded := make(map[string]int)
-	hashCalls := countHashes(t)
 	trie := NewTrie(ctx)
-	trie.foldHook = func(key []byte) { folded[string(key)]++ }
+	hashCalls := countHashes(trie)
+	trie.hooks.fold = func(row *rowNode) { folded[string(row.key)]++ }
 	_, err = trie.Process([]Op{{Key: keyA, Value: testTrieValue(4)}, {Key: keyB, Value: testTrieValue(5)}})
 	require.NoError(t, err)
 	require.NotEmpty(t, folded)
@@ -61,8 +58,8 @@ func TestTrieFoldsDirtyRowsOncePerBatch(t *testing.T) {
 
 func TestTrieHashHookSeesParallelRows(t *testing.T) {
 	ctx := newTrieTestContext()
-	hashCalls := countHashes(t)
 	trie := parallelTestTrie(ctx)
+	hashCalls := countHashes(trie)
 	_, err := trie.ProcessParallelContext(t.Context(), []Op{
 		{Key: trieCodeKey(0, 0, 1), Value: testTrieValue(1)},
 		{Key: trieCodeKey(0x80, 0, 2), Value: testTrieValue(2)},
@@ -155,8 +152,8 @@ func TestTrieParallelSteadyStateAllocations(t *testing.T) {
 
 func TestTrieHashHookCountsBucketAndJoinRows(t *testing.T) {
 	ops := whaleOps()
-	hashCalls := countHashes(t)
 	trie := NewTrie(newTrieTestContext())
+	hashCalls := countHashes(trie)
 	_, err := trie.processParallelContext(t.Context(), ops, 2, 7)
 	require.NoError(t, err)
 	require.Equal(t, int64(33), hashCalls.Load())
@@ -172,17 +169,15 @@ func TestTrieDirtyPathFoldUsesCachedInternalHashes(t *testing.T) {
 		ctx.refs[key] = cachedLeafRef{data: bytes.Clone(data), refs: ComputeLeafRefs([]byte(key), data)}
 	}
 
-	hashCalls := countHashes(t)
+	hashCalls := countHashes(trie)
 	var foldedRows atomic.Int64
 	var foldedRowsWithRefs atomic.Int64
-	previousFoldRefHook := foldRefHook
-	foldRefHook = func(hasRefs bool) {
+	trie.hooks.fold = func(row *rowNode) {
 		foldedRows.Add(1)
-		if hasRefs {
+		if row.refs != nil {
 			foldedRowsWithRefs.Add(1)
 		}
 	}
-	t.Cleanup(func() { foldRefHook = previousFoldRefHook })
 	_, err = trie.Process([]Op{{Key: ops[7].Key, Value: testTrieValue(0xf7)}})
 	require.NoError(t, err)
 	require.LessOrEqual(t, hashCalls.Load(), int64(6))

@@ -25,9 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/dir"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -75,13 +73,6 @@ func hexBinSourceDatadirFixture(t *testing.T) datadir.Dirs {
 	return dirs
 }
 
-func hexTarget(t *testing.T) dbstate.RebuildTarget {
-	t.Helper()
-	target, err := dbstate.RebuildTarget{Variant: commitment.VariantHexPatriciaTrie}.Resolve()
-	require.NoError(t, err)
-	return target
-}
-
 func withBinCommitmentProcess(t *testing.T, hash string) {
 	t.Helper()
 	commitmentflags.Restore(t)
@@ -104,145 +95,84 @@ func domainFileNames(t *testing.T, snapDomain string) []string {
 	return names
 }
 
-func TestResolveCommitmentRebuildTargetUsesProcessFlags(t *testing.T) {
-	commitmentflags.Restore(t)
-	statecfg.ExperimentalBinCommitment = false
-	for _, test := range []struct {
-		name    string
-		v3      bool
-		variant commitment.TrieVariant
-	}{
-		{name: "flagless", variant: commitment.VariantParallelHexPatricia},
-		{name: "v3", v3: true, variant: commitment.VariantCommitmentV3},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			statecfg.ExperimentalCommitmentV3 = test.v3
-			target, err := resolveCommitmentRebuildTarget()
-			require.NoError(t, err)
-			require.Equal(t, test.variant, target.Variant)
-		})
-	}
-}
-
-func TestCommitmentRebuildDomainUsesCommitmentDomain(t *testing.T) {
-	require.Equal(t, kv.CommitmentDomain, commitmentRebuildDomain(dbstate.RebuildTarget{}, []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain}))
-}
-
-func TestStageRebuildOutputLinksInputsAndOmitsCommitment(t *testing.T) {
+func TestLinkSnapshotsLinksInputsAndOmitsCommitment(t *testing.T) {
 	src := sourceDatadirFixture(t)
-	out, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+	out := datadir.New(t.TempDir())
+	_, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
 	require.NoError(t, err)
 	require.Equal(t, []string{
 		"v1.0-accounts.0-64.bt", "v1.0-accounts.0-64.kv", "v1.0-accounts.0-64.kvei",
 		"v1.0-code.0-64.bt", "v1.0-code.0-64.kv", "v1.0-storage.0-64.bt", "v1.0-storage.0-64.kv",
-	}, domainFileNames(t, out.dirs.SnapDomain))
+	}, domainFileNames(t, out.SnapDomain))
 	for _, name := range []string{"v1.0-accounts.0-64.kv", "v1.0-storage.0-64.kv", "v1.0-code.0-64.kv"} {
 		sourceInfo, statErr := os.Stat(filepath.Join(src.SnapDomain, name))
 		require.NoError(t, statErr)
-		outputInfo, statErr := os.Stat(filepath.Join(out.dirs.SnapDomain, name))
+		outputInfo, statErr := os.Stat(filepath.Join(out.SnapDomain, name))
 		require.NoError(t, statErr)
 		require.True(t, os.SameFile(sourceInfo, outputInfo))
 	}
-	_, err = os.Stat(filepath.Join(out.dirs.SnapHistory, "v1.0-accounts.0-64.v"))
-	require.NoError(t, err)
-	_, err = os.Stat(filepath.Join(out.dirs.SnapIdx, "v1.0-commitment.0-64.ef"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, filepath.Join(out.SnapHistory, "v1.0-accounts.0-64.v"))
+	require.NoFileExists(t, filepath.Join(out.SnapIdx, "v1.0-commitment.0-64.ef"))
+	require.NoFileExists(t, filepath.Join(out.Snap, dbstate.ERIGONDB_SETTINGS_FILE))
 }
 
-func TestStageRebuildOutputSkipsCommitmentStopMarker(t *testing.T) {
+func TestLinkSnapshotsSkipsCommitmentStopMarker(t *testing.T) {
 	src := sourceDatadirFixture(t)
 	marker := filepath.Join(src.Snap, dbstate.COMMITMENT_STOP_FILE)
 	require.NoError(t, os.WriteFile(marker, []byte(`{"commitment":true}`), 0o644))
-	out, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+	out := datadir.New(t.TempDir())
+	_, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
 	require.NoError(t, err)
-	outMarker := filepath.Join(out.dirs.Snap, dbstate.COMMITMENT_STOP_FILE)
-	require.NoFileExists(t, outMarker)
-	require.FileExists(t, marker)
-	_, err = stageRebuildOutput(src, out.dirs.DataDir, hexTarget(t), true, log.New())
-	require.NoError(t, err)
-	require.NoFileExists(t, outMarker)
+	require.NoFileExists(t, filepath.Join(out.Snap, dbstate.COMMITMENT_STOP_FILE))
 	require.FileExists(t, marker)
 }
 
-func TestStageRebuildOutputLeavesSourceIntact(t *testing.T) {
+func TestLinkSnapshotsKeepsLinksAndRefusesForeignFile(t *testing.T) {
 	src := sourceDatadirFixture(t)
+	out := datadir.New(t.TempDir())
 	before := snapshotTree(t, src.Snap)
-	out, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+	_, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(out.dirs.SnapDomain, "v1.0-commitment.0-64.kv"), []byte("rebuilt"), 0o644))
+	linked, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
+	require.NoError(t, err)
+	require.Zero(t, linked)
+	foreign := filepath.Join(out.SnapDomain, "v1.0-accounts.0-64.kv")
+	require.NoError(t, dir.RemoveFile(foreign))
+	require.NoError(t, os.WriteFile(foreign, []byte("foreign"), 0o644))
+	_, err = linkSnapshotsExceptCommitment(src.Snap, out.Snap)
+	require.ErrorContains(t, err, "does not match source")
 	require.Equal(t, before, snapshotTree(t, src.Snap))
 }
 
-func TestStageRebuildOutputResumeAndRefusals(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	outPath := filepath.Join(t.TempDir(), "out")
-	out, err := stageRebuildOutput(src, outPath, hexTarget(t), false, log.New())
-	require.NoError(t, err)
-	rebuilt := filepath.Join(out.dirs.SnapDomain, "v1.0-commitment.0-64.kv")
-	require.NoError(t, os.WriteFile(rebuilt, []byte("rebuilt"), 0o644))
-	_, err = stageRebuildOutput(src, outPath, hexTarget(t), false, log.New())
-	require.ErrorContains(t, err, "--resume")
-	_, err = stageRebuildOutput(src, outPath, hexTarget(t), true, log.New())
-	require.NoError(t, err)
-}
-
-func TestStageRebuildOutputRefusesOverlappingPaths(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	_, err := stageRebuildOutput(src, src.DataDir, hexTarget(t), false, log.New())
-	require.ErrorContains(t, err, "overlaps")
-	_, err = stageRebuildOutput(src, filepath.Join(src.Snap, "out"), hexTarget(t), false, log.New())
-	require.ErrorContains(t, err, "overlaps")
-}
-
-func TestStageRebuildOutputRefusesNonRegularSourceFile(t *testing.T) {
+func TestLinkSnapshotsRefusesNonRegularSourceFile(t *testing.T) {
 	src := sourceDatadirFixture(t)
 	require.NoError(t, os.Symlink(filepath.Join(src.SnapDomain, "v1.0-accounts.0-64.kv"), filepath.Join(src.SnapDomain, "v1.0-storage.64-128.kv")))
-	_, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+	_, err := linkSnapshotsExceptCommitment(src.Snap, datadir.New(t.TempDir()).Snap)
 	require.ErrorContains(t, err, "not a regular file")
 }
 
-func TestStageRebuildOutputRefusesSymlinkedOutput(t *testing.T) {
+func TestPathsOverlap(t *testing.T) {
 	src := sourceDatadirFixture(t)
-	outPath := filepath.Join(t.TempDir(), "out")
-	require.NoError(t, os.Symlink(src.DataDir, outPath))
-	_, err := stageRebuildOutput(src, outPath, hexTarget(t), false, log.New())
-	require.ErrorContains(t, err, "overlaps the source datadir")
-}
-
-func TestStageRebuildOutputResumeRefusesUnrelatedExistingFile(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	outPath := filepath.Join(t.TempDir(), "out")
-	require.NoError(t, os.MkdirAll(filepath.Join(outPath, "snapshots"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(outPath, "snapshots", "stale"), []byte("stale"), 0o644))
-	_, err := stageRebuildOutput(src, outPath, hexTarget(t), true, log.New())
-	require.ErrorContains(t, err, "unexpected file in resumed output")
-}
-
-func TestStageRebuildOutputRefusesNonEmptyOutput(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	outPath := filepath.Join(t.TempDir(), "out")
-	require.NoError(t, os.MkdirAll(filepath.Join(outPath, "snapshots"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(outPath, "stale"), []byte("stale"), 0o644))
-	_, err := stageRebuildOutput(src, outPath, hexTarget(t), false, log.New())
-	require.ErrorContains(t, err, "is not empty")
-}
-
-func TestRebuildOutputSettingsKeepSourceScheme(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	out, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+	symlinked := filepath.Join(t.TempDir(), "out")
+	require.NoError(t, os.Symlink(src.DataDir, symlinked))
+	for _, path := range []string{src.DataDir, filepath.Join(src.Snap, "out"), symlinked} {
+		nested, err := pathsOverlap(src.DataDir, path)
+		require.NoError(t, err)
+		require.True(t, nested, path)
+	}
+	nested, err := pathsOverlap(src.DataDir, filepath.Join(t.TempDir(), "out"))
 	require.NoError(t, err)
-	settings, err := dbstate.ReadErigonDBSettings(out.dirs)
-	require.NoError(t, err)
-	require.Nil(t, settings.TrieVariant)
-	require.Nil(t, settings.TrieHash)
-	require.True(t, settings.RefsInCommitmentBranches())
+	require.False(t, nested)
 }
 
-func TestStageRebuildOutputDoesNotCreateSourceMigrations(t *testing.T) {
-	src := sourceDatadirFixture(t)
-	require.NoError(t, dir.RemoveFile(src.Migrations))
-	_, err := stageRebuildOutput(src, filepath.Join(t.TempDir(), "out"), hexTarget(t), false, log.New())
+func TestDatadirHasFiles(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "snapshots"), 0o755))
+	hasFiles, err := datadirHasFiles(root)
 	require.NoError(t, err)
-	_, err = os.Stat(src.Migrations)
-	require.ErrorIs(t, err, os.ErrNotExist)
+	require.False(t, hasFiles)
+	require.NoError(t, os.WriteFile(filepath.Join(root, "stale"), []byte("stale"), 0o644))
+	hasFiles, err = datadirHasFiles(root)
+	require.NoError(t, err)
+	require.True(t, hasFiles)
 }

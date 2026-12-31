@@ -96,7 +96,7 @@ func TestDualCompletionAppliesShadowPartsOnlyWhenAccepted(t *testing.T) {
 			if !tc.wantErr {
 				require.Equal(t, tc.wantStored, result.shadowRoot != nil)
 			}
-			require.Equal(t, tc.wantStop, cc.ShadowDomainStopped(kv.CommitmentBinDomain))
+			require.Equal(t, tc.wantStop, cc.domainStopped(kv.CommitmentBinDomain))
 		})
 	}
 }
@@ -114,11 +114,13 @@ func shadowAccounts(from, to byte, base uint64) types.BlockAccessList {
 	return changes
 }
 
-func runShadowDeferBlocks(t *testing.T, buffered bool, perBlockFrom uint64) shadowDeferRun {
+func runShadowDeferBlocks(t *testing.T, binCanonical bool, perBlockFrom uint64) shadowDeferRun {
 	t.Helper()
 	db, tx, doms := dualCalculatorTest(t)
 	cc, _ := newAheadCalculator(t, doms, db, perBlockFrom)
-	cc.bufferShadowParts = buffered
+	if binCanonical {
+		cc.chainConfig.BinaryTrieTime = new(uint64)
+	}
 	var run shadowDeferRun
 	for block, span := range [][2]byte{{1, 40}, {20, 60}} {
 		blockNum := uint64(block + 1)
@@ -127,8 +129,12 @@ func runShadowDeferBlocks(t *testing.T, buffered bool, perBlockFrom uint64) shad
 			doms.SavePastChangesetAccumulator(target.blockHash, blockNum, &changeset.StateChangeSet{})
 		}
 		dual := foldTestBAL(t, cc, target, shadowAccounts(span[0], span[1], blockNum*100))
-		require.NotEmpty(t, dual.shadowRoot, "block %d has no shadow root", blockNum)
-		run.roots = append(run.roots, dual.shadowRoot)
+		root := dual.shadowRoot
+		if binCanonical {
+			root = dual.canonicalRoot
+		}
+		require.NotEmpty(t, root, "block %d has no bin root", blockNum)
+		run.roots = append(run.roots, root)
 	}
 	require.NoError(t, doms.Flush(t.Context(), tx))
 	run.records = make(map[string][]byte)
@@ -144,7 +150,7 @@ func runShadowDeferBlocks(t *testing.T, buffered bool, perBlockFrom uint64) shad
 	return run
 }
 
-func TestDualShadowDeferredPartsMatchBufferedWrites(t *testing.T) {
+func TestDualShadowDeferredPartsMatchCanonicalWrites(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		perBlockFrom uint64
@@ -155,7 +161,7 @@ func TestDualShadowDeferredPartsMatchBufferedWrites(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			want := runShadowDeferBlocks(t, true, tc.perBlockFrom)
 			got := runShadowDeferBlocks(t, false, tc.perBlockFrom)
-			require.Equal(t, want.roots, got.roots, "shadow roots")
+			require.Equal(t, want.roots, got.roots, "bin roots")
 			stateKey := string(commitment.KeyCommitmentState)
 			for key, value := range want.records {
 				if key != stateKey {
@@ -170,7 +176,7 @@ func TestDualShadowDeferredPartsMatchBufferedWrites(t *testing.T) {
 	}
 }
 
-func runShadowWithSelectedContext(t *testing.T, buffered bool, selected kv.Domain, blockTime uint64) (root []byte, records map[string][]byte) {
+func runShadowWithSelectedContext(t *testing.T, selected kv.Domain, blockTime uint64) (root []byte, records map[string][]byte) {
 	t.Helper()
 	db, tx, _ := dualCalculatorTest(t)
 	doms, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithCommitmentDomain(selected), execctx.WithParaTrieDB(db))
@@ -182,23 +188,25 @@ func runShadowWithSelectedContext(t *testing.T, buffered bool, selected kv.Domai
 	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
 	activation := uint64(10)
 	cc.chainConfig.BinaryTrieTime = &activation
-	cc.bufferShadowParts = buffered
-	shadow := otherCommitmentDomain(cc.canonicalCommitmentDomain(blockTime))
-	require.Equal(t, selected, shadow, "the selected context must be the shadow")
-	shadowDefers := doms.GetCommitmentCtxForDomain(shadow).DeferCommitmentUpdates()
+	isShadow := cc.canonicalCommitmentDomain(blockTime) != selected
+	defers := doms.GetCommitmentCtxForDomain(selected).DeferCommitmentUpdates()
 	result := foldTestBAL(t, cc, commitTarget{blockNum: 1, blockHash: common.Hash{1}, lastTxNum: 1, blockTime: blockTime}, shadowAccounts(1, 24, 0))
-	require.NotEmpty(t, result.shadowRoot)
-	if shadow == kv.CommitmentBinDomain {
-		rootRecord, _, err := doms.GetLatest(shadow, tx, pbt.GlobalRootKey())
+	root = result.canonicalRoot
+	if isShadow {
+		root = result.shadowRoot
+	}
+	require.NotEmpty(t, root)
+	if selected == kv.CommitmentBinDomain {
+		rootRecord, _, err := doms.GetLatest(selected, tx, pbt.GlobalRootKey())
 		require.NoError(t, err)
 		require.NotEmpty(t, rootRecord)
 	}
-	require.True(t, shadowDefers)
-	require.True(t, doms.GetCommitmentCtxForDomain(shadow).DeferCommitmentUpdates(), "the shadow context's deferral was not restored")
-	require.False(t, doms.GetCommitmentCtxForDomain(shadow).HasPendingUpdate(), "the shadow fold left a pending update")
+	require.True(t, defers)
+	require.True(t, doms.GetCommitmentCtxForDomain(selected).DeferCommitmentUpdates(), "the selected context's deferral was not restored")
+	require.False(t, doms.GetCommitmentCtxForDomain(selected).HasPendingUpdate(), "the fold left a pending update")
 	require.NoError(t, doms.Flush(t.Context(), tx))
 	records = make(map[string][]byte)
-	it, err := tx.Debug().RangeLatest(shadow, nil, nil, kv.Unlim)
+	it, err := tx.Debug().RangeLatest(selected, nil, nil, kv.Unlim)
 	require.NoError(t, err)
 	defer it.Close()
 	for it.HasNext() {
@@ -209,21 +217,22 @@ func runShadowWithSelectedContext(t *testing.T, buffered bool, selected kv.Domai
 		}
 	}
 	require.NotEmpty(t, records)
-	return result.shadowRoot, records
+	return root, records
 }
 
 func TestDualShadowDeferralWithShadowContextSelected(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		selected  kv.Domain
-		blockTime uint64
+		name          string
+		selected      kv.Domain
+		blockTime     uint64
+		canonicalTime uint64
 	}{
-		{name: "hex canonical, bin shadow", selected: kv.CommitmentBinDomain, blockTime: 1},
-		{name: "bin canonical, hex shadow", selected: kv.CommitmentDomain, blockTime: 10},
+		{name: "hex canonical, bin shadow", selected: kv.CommitmentBinDomain, blockTime: 1, canonicalTime: 10},
+		{name: "bin canonical, hex shadow", selected: kv.CommitmentDomain, blockTime: 10, canonicalTime: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			wantRoot, wantRecords := runShadowWithSelectedContext(t, true, tc.selected, tc.blockTime)
-			gotRoot, gotRecords := runShadowWithSelectedContext(t, false, tc.selected, tc.blockTime)
+			wantRoot, wantRecords := runShadowWithSelectedContext(t, tc.selected, tc.canonicalTime)
+			gotRoot, gotRecords := runShadowWithSelectedContext(t, tc.selected, tc.blockTime)
 			require.Equal(t, wantRoot, gotRoot)
 			require.Equal(t, wantRecords, gotRecords)
 		})

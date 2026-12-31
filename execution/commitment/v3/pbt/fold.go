@@ -37,11 +37,7 @@ type FoldResult struct {
 	Left, Right common.Hash
 }
 
-var (
-	hashHook        func([]byte)
-	foldRefHook     func(bool)
-	hashScratchPool sync.Pool
-)
+var hashScratchPool sync.Pool
 
 type hashScratchBuffer struct {
 	bytes []byte
@@ -57,6 +53,10 @@ func rowRoutingResult(row *rowNode) (FoldResult, error) {
 }
 
 func Fold(key []byte, record *Record) (common.Hash, error) {
+	return fold(key, record, nil)
+}
+
+func fold(key []byte, record *Record, onHash func([]byte)) (common.Hash, error) {
 	k, err := decodeRecordKey(key)
 	if err != nil {
 		return common.Hash{}, err
@@ -73,23 +73,23 @@ func Fold(key []byte, record *Record) (common.Hash, error) {
 		if !ok {
 			return common.Hash{}, fmt.Errorf("leaf root must contain one leaf")
 		}
-		return leafHash(&cell), nil
+		return leafHash(&cell, onHash), nil
 	case ExtRoot:
 		if !k.root {
 			return common.Hash{}, fmt.Errorf("extension root must use a root key")
 		}
-		return branchHash(&record.SelfExt, &record.Left, &record.Right), nil
+		return branchHash(&record.SelfExt, &record.Left, &record.Right, onHash), nil
 	case RowRoot:
 		if !k.root {
 			return common.Hash{}, fmt.Errorf("row root must use a root key")
 		}
-		node, err := foldRowWithRefs(k.path, record, nil)
+		node, err := foldRowWithRefs(k.path, record, nil, onHash)
 		if err != nil {
 			return common.Hash{}, err
 		}
 		slots := occupiedSlots(record)
 		prefix := rowPrefix(&k.path, slots[0], k.path.BitLen, node.split)
-		return branchHash(&prefix, &node.left, &node.right), nil
+		return branchHash(&prefix, &node.left, &node.right, onHash), nil
 	default:
 		return common.Hash{}, fmt.Errorf("unknown record form %d", record.Form)
 	}
@@ -153,13 +153,13 @@ func (t *Trie) foldDirtyRows() error {
 			row.parent.markCellDirty(row.parentSlot)
 		}
 		if t.root != nil && t.root.row == row {
-			t.foldedRoot = branchHash(&path, &left, &right)
+			t.foldedRoot = branchHash(&path, &left, &right, t.hooks.hash)
 			t.foldedRootReady = true
 		}
 		if t.root != nil && t.root.topRow == row && t.root.form == ExtRoot {
 			t.root.self = path
 			t.root.left, t.root.right = left, right
-			t.foldedRoot = branchHash(&t.root.self, &t.root.left, &t.root.right)
+			t.foldedRoot = branchHash(&t.root.self, &t.root.left, &t.root.right, t.hooks.hash)
 			t.foldedRootReady = true
 		}
 	}
@@ -168,7 +168,7 @@ func (t *Trie) foldDirtyRows() error {
 	}
 	switch t.root.form {
 	case LeafRoot:
-		t.foldedRoot = leafHash(&t.root.leaf)
+		t.foldedRoot = leafHash(&t.root.leaf, t.hooks.hash)
 		t.foldedRootReady = true
 	case RowRoot:
 		if t.root.row == nil {
@@ -177,7 +177,7 @@ func (t *Trie) foldDirtyRows() error {
 		}
 	case ExtRoot:
 		if !t.foldedRootReady {
-			t.foldedRoot = branchHash(&t.root.self, &t.root.left, &t.root.right)
+			t.foldedRoot = branchHash(&t.root.self, &t.root.left, &t.root.right, t.hooks.hash)
 			t.foldedRootReady = true
 		}
 	}
@@ -198,7 +198,7 @@ func (t *Trie) rowDescriptor(row *rowNode) (eip8297.Bitpath, common.Hash, common
 			if err != nil {
 				return eip8297.Bitpath{}, common.Hash{}, common.Hash{}, err
 			}
-			return path, leafHash(cell.Cell), common.Hash{}, nil
+			return path, leafHash(cell.Cell, t.hooks.hash), common.Hash{}, nil
 		case BranchCell:
 			return branchPath(row, slots[0], cell), cell.Left, cell.Right, nil
 		default:
@@ -224,14 +224,14 @@ func FoldRow(key []byte, record *Record) (FoldResult, error) {
 	if record == nil || record.Form != RowRoot {
 		return FoldResult{}, fmt.Errorf("row fold requires a row record")
 	}
-	node, err := foldRowWithRefs(k.path, record, nil)
+	node, err := foldRowWithRefs(k.path, record, nil, nil)
 	if err != nil {
 		return FoldResult{}, err
 	}
 	return FoldResult{Split: node.split, Left: node.left, Right: node.right}, nil
 }
 
-func foldRowWithRefs(path eip8297.Bitpath, record *Record, refs *rowNode) (foldNode, error) {
+func foldRowWithRefs(path eip8297.Bitpath, record *Record, refs *rowNode, onHash func([]byte)) (foldNode, error) {
 	slots := occupiedSlots(record)
 	if len(slots) < 2 {
 		return foldNode{}, fmt.Errorf("row must contain at least two cells")
@@ -243,10 +243,10 @@ func foldRowWithRefs(path eip8297.Bitpath, record *Record, refs *rowNode) (foldN
 			return node, nil
 		}
 	}
-	return foldRange(path, record, slots, 0, len(slots), refs)
+	return foldRange(path, record, slots, 0, len(slots), refs, onHash)
 }
 
-func foldRange(path eip8297.Bitpath, record *Record, slots []int, from, to int, refs *rowNode) (foldNode, error) {
+func foldRange(path eip8297.Bitpath, record *Record, slots []int, from, to int, refs *rowNode, onHash func([]byte)) (foldNode, error) {
 	split := firstSlotSplit(slots[from], slots[to-1], path.BitLen)
 	middle := from
 	for middle < to && slotBit(slots[middle], int(split-path.BitLen)) == 0 {
@@ -255,18 +255,18 @@ func foldRange(path eip8297.Bitpath, record *Record, slots []int, from, to int, 
 	if middle == from || middle == to {
 		return foldNode{}, fmt.Errorf("row cells do not split at bit %d", split)
 	}
-	left, err := foldChild(path, record, slots, from, middle, split, refs)
+	left, err := foldChild(path, record, slots, from, middle, split, refs, onHash)
 	if err != nil {
 		return foldNode{}, err
 	}
-	right, err := foldChild(path, record, slots, middle, to, split, refs)
+	right, err := foldChild(path, record, slots, middle, to, split, refs, onHash)
 	if err != nil {
 		return foldNode{}, err
 	}
 	return foldNode{split: split, left: left, right: right}, nil
 }
 
-func foldChild(path eip8297.Bitpath, record *Record, slots []int, from, to int, parentSplit int16, refs *rowNode) (common.Hash, error) {
+func foldChild(path eip8297.Bitpath, record *Record, slots []int, from, to int, parentSplit int16, refs *rowNode, onHash func([]byte)) (common.Hash, error) {
 	if to-from > 1 {
 		split := firstSlotSplit(slots[from], slots[to-1], path.BitLen)
 		prefix := rowPrefix(&path, slots[from], parentSplit+1, split)
@@ -275,12 +275,12 @@ func foldChild(path eip8297.Bitpath, record *Record, slots []int, from, to int, 
 				return node.hash, nil
 			}
 		}
-		node, err := foldRange(path, record, slots, from, to, refs)
+		node, err := foldRange(path, record, slots, from, to, refs, onHash)
 		if err != nil {
 			return common.Hash{}, err
 		}
 		prefix = rowPrefix(&path, slots[from], parentSplit+1, node.split)
-		return branchHash(&prefix, &node.left, &node.right), nil
+		return branchHash(&prefix, &node.left, &node.right, onHash), nil
 	}
 	cell := &record.Cells[slots[from]]
 	switch cell.Kind {
@@ -290,7 +290,7 @@ func foldChild(path eip8297.Bitpath, record *Record, slots []int, from, to int, 
 				return hash, nil
 			}
 		}
-		return leafHash(cell), nil
+		return leafHash(cell, onHash), nil
 	case BranchCell:
 		if int(path.BitLen)+4+int(cell.Prefix.BitLen) > eip8297.MaxPathBits {
 			return common.Hash{}, fmt.Errorf("branch cell prefix exceeds the key length")
@@ -302,25 +302,25 @@ func foldChild(path eip8297.Bitpath, record *Record, slots []int, from, to int, 
 				return hash, nil
 			}
 		}
-		return branchHash(&prefix, &cell.Left, &cell.Right), nil
+		return branchHash(&prefix, &cell.Left, &cell.Right, onHash), nil
 	default:
 		return common.Hash{}, fmt.Errorf("row cell %d is empty", slots[from])
 	}
 }
 
-func branchHash(prefix *eip8297.Bitpath, left, right *common.Hash) common.Hash {
+func branchHash(prefix *eip8297.Bitpath, left, right *common.Hash, onHash func([]byte)) common.Hash {
 	scratch := getHashScratch(1 + 2 + (int(prefix.BitLen)+7)/8 + 64)
 	preimage := eip8297.BranchPreimage(scratch.bytes[:0], prefix, left, right)
-	hash := hashBytes(preimage)
+	hash := hashBytes(preimage, onHash)
 	scratch.bytes = preimage[:0]
 	hashScratchPool.Put(scratch)
 	return hash
 }
 
-func leafHash(cell *Cell) common.Hash {
+func leafHash(cell *Cell, onHash func([]byte)) common.Hash {
 	scratch := getHashScratch(1 + len(cell.Key) + eip8297.ValueLength)
 	preimage := eip8297.LeafPreimage(scratch.bytes[:0], cell.Key, cell.Value[:])
-	hash := hashBytes(preimage)
+	hash := hashBytes(preimage, onHash)
 	scratch.bytes = preimage[:0]
 	hashScratchPool.Put(scratch)
 	return hash
@@ -337,9 +337,9 @@ func getHashScratch(size int) *hashScratchBuffer {
 	return scratch
 }
 
-func hashBytes(preimage []byte) common.Hash {
-	if hashHook != nil {
-		hashHook(preimage)
+func hashBytes(preimage []byte, onHash func([]byte)) common.Hash {
+	if onHash != nil {
+		onHash(preimage)
 	}
 	return eip8297.HashBytes(preimage)
 }

@@ -14,7 +14,7 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package eip8297
+package pbtfixtures
 
 import (
 	"bytes"
@@ -22,19 +22,25 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/holiman/uint256"
 	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon/common"
-	keccak "github.com/erigontech/fastkeccak"
 )
 
-const maxReferenceKeyLength = 8192
+const (
+	maxReferenceKeyLength = 8192
+	valueLength           = 32
+)
 
 const (
 	referenceLeafTag   byte = 0x00
 	referenceBranchTag byte = 0x01
 )
+
+type Entry struct {
+	Key   []byte
+	Value []byte
+}
 
 type Node interface{ node() }
 
@@ -60,8 +66,8 @@ func (t *Tree) Insert(key, value []byte) {
 	if len(key) < 1 || len(key) > maxReferenceKeyLength {
 		panic(fmt.Sprintf("eip8297: key length %d out of range", len(key)))
 	}
-	if len(value) != ValueLength {
-		panic(fmt.Sprintf("eip8297: value of %d bytes, want %d", len(value), ValueLength))
+	if len(value) != valueLength {
+		panic(fmt.Sprintf("eip8297: value of %d bytes, want %d", len(value), valueLength))
 	}
 	if t.Root == nil {
 		t.Root = &Leaf{Key: slices.Clone(key), Value: slices.Clone(value)}
@@ -134,112 +140,12 @@ func StateRoot(entries []Entry) common.Hash {
 	return StateRootWithHash(entries, nil)
 }
 
-func StateRootWithHash(entries []Entry, sum HashFn) common.Hash {
+func StateRootWithHash(entries []Entry, sum func([]byte) common.Hash) common.Hash {
 	var tree Tree
 	for _, entry := range entries {
 		tree.Insert(entry.Key, entry.Value)
 	}
 	return merkelize(tree.Root, sum)
-}
-
-type Entry struct {
-	Key   []byte
-	Value []byte
-}
-
-type State struct {
-	Address []byte
-	Nonce   uint64
-	Balance uint256.Int
-	Code    []byte
-	Slots   map[string][]byte
-	Deleted bool
-}
-
-func EmbedState(batches [][]State) []Entry {
-	var order []string
-	values := make(map[string][]byte)
-	owners := make(map[string]string)
-	set := func(key []byte, value [ValueLength]byte, owner []byte) {
-		name := string(key)
-		if _, seen := values[name]; !seen {
-			order = append(order, name)
-		}
-		if value == ([ValueLength]byte{}) {
-			values[name] = nil
-		} else {
-			values[name] = slices.Clone(value[:])
-		}
-		if owner != nil {
-			owners[name] = string(owner)
-		}
-	}
-	for _, batch := range batches {
-		lastAccounts := make(map[string]int)
-		lastSlots := make(map[string]map[string][]byte)
-		lastSlotWrites := make(map[string]int)
-		for index, state := range batch {
-			address := string(state.Address)
-			_, pendingAccount := lastAccounts[address]
-			accountPresent := values[string(TreeKeyAccount(state.Address, BasicDataLeafKey))] != nil ||
-				values[string(TreeKeyAccount(state.Address, CodeHashLeafKey))] != nil ||
-				values[string(TreeKeyAccount(state.Address, DelegationLeafKey))] != nil ||
-				pendingAccount
-			if state.Deleted || state.Code != nil || state.Nonce != 0 || !state.Balance.IsZero() || (len(state.Slots) != 0 && !accountPresent) {
-				lastAccounts[address] = index
-			}
-			if lastSlots[address] == nil {
-				lastSlots[address] = make(map[string][]byte)
-			}
-			for slot, value := range state.Slots {
-				lastSlots[address][slot] = slices.Clone(value)
-				lastSlotWrites[address] = index
-			}
-		}
-		for address, index := range lastAccounts {
-			if batch[index].Deleted {
-				for key, owner := range owners {
-					if owner == address {
-						values[key] = nil
-					}
-				}
-			}
-		}
-		for index, state := range batch {
-			address := string(state.Address)
-			addressBytes := []byte(address)
-			accountIndex, hasAccount := lastAccounts[address]
-			if hasAccount && accountIndex == index && !state.Deleted {
-				basic, err := EncodeBasicData(state.Nonce, &state.Balance, uint64(len(state.Code)))
-				if err != nil {
-					panic(err)
-				}
-				set(TreeKeyAccount(addressBytes, BasicDataLeafKey), basic, addressBytes)
-				if IsDelegation(state.Code) {
-					set(TreeKeyAccount(addressBytes, DelegationLeafKey), EncodeDelegation(state.Code), addressBytes)
-					set(TreeKeyAccount(addressBytes, CodeHashLeafKey), [ValueLength]byte{}, addressBytes)
-				} else {
-					set(TreeKeyAccount(addressBytes, CodeHashLeafKey), CodeHashValue(keccak.Sum256(state.Code)), addressBytes)
-					set(TreeKeyAccount(addressBytes, DelegationLeafKey), [ValueLength]byte{}, addressBytes)
-					for index, chunk := range ChunkifyCode(state.Code) {
-						set(TreeKeyCodeChunk(keccak.Sum256(state.Code), index), chunk, nil)
-					}
-				}
-			}
-			if lastSlotWrites[address] == index {
-				for slot, value := range lastSlots[address] {
-					set(TreeKeyStorage(addressBytes, []byte(slot)), EncodeStorageValue(value), addressBytes)
-				}
-			}
-		}
-	}
-	entries := make([]Entry, 0, len(order))
-	for _, key := range order {
-		if values[key] != nil {
-			entries = append(entries, Entry{Key: []byte(key), Value: values[key]})
-		}
-	}
-	return entries
 }
 
 func BitsFromBytes(data []byte) []byte {
@@ -264,9 +170,9 @@ func EncodeBitPrefix(prefix []byte) []byte {
 	return out
 }
 
-func merkelize(node Node, sum HashFn) common.Hash {
+func merkelize(node Node, sum func([]byte) common.Hash) common.Hash {
 	if node == nil {
-		return EmptyTreeHash
+		return common.Hash{}
 	}
 	var preimage []byte
 	switch current := node.(type) {
@@ -290,6 +196,6 @@ func merkelize(node Node, sum HashFn) common.Hash {
 	return common.BytesToHash(h.Sum(nil))
 }
 
-func MerkelizeWith(node Node, sum HashFn) common.Hash {
+func MerkelizeWith(node Node, sum func([]byte) common.Hash) common.Hash {
 	return merkelize(node, sum)
 }

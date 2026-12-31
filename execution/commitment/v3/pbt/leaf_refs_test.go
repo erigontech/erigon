@@ -18,7 +18,6 @@ package pbt
 
 import (
 	"bytes"
-	"sync/atomic"
 	"testing"
 	"unsafe"
 
@@ -181,8 +180,8 @@ func TestPBinComputeLeafRefsHashesEveryRowCell(t *testing.T) {
 	refs := ComputeLeafRefs(key, encoded)
 	require.NotNil(t, refs)
 	require.Equal(t, uint16(0x8001), refs.Mask)
-	require.Equal(t, leafHash(&record.Cells[0]), common.Hash(refs.Refs[0]))
-	require.Equal(t, leafHash(&record.Cells[15]), common.Hash(refs.Refs[1]))
+	require.Equal(t, leafHash(&record.Cells[0], nil), common.Hash(refs.Refs[0]))
+	require.Equal(t, leafHash(&record.Cells[15], nil), common.Hash(refs.Refs[1]))
 }
 
 func TestPBinRowNodeLayout(t *testing.T) {
@@ -210,11 +209,9 @@ func TestPBinLeafRefsReduceFoldHashing(t *testing.T) {
 	withRefs := &leafRefTestContext{trieTestContext: &trieTestContext{records: cloneTrieRecords(plain.records)}, refKey: GlobalRootKey(), refData: bytes.Clone(changed)}
 	withRefs.refs = ComputeLeafRefs(GlobalRootKey(), changed)
 	count := func(ctx commitment.PatriciaContext) (common.Hash, int64) {
-		var calls atomic.Int64
-		previous := hashHook
-		hashHook = func([]byte) { calls.Add(1) }
-		defer func() { hashHook = previous }()
-		root, processErr := NewTrie(ctx).Process([]Op{{Key: first, Value: testTrieValue(3)}})
+		trie := NewTrie(ctx)
+		calls := countHashes(trie)
+		root, processErr := trie.Process([]Op{{Key: first, Value: testTrieValue(3)}})
 		require.NoError(t, processErr)
 		return root, calls.Load()
 	}

@@ -20,6 +20,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"testing"
+
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func BenchmarkParallelStreamRootSkewed(b *testing.B) {
@@ -66,8 +68,8 @@ func BenchmarkParallelStreamRootHoodiMix(b *testing.B) {
 	}
 }
 
-func parallelStreamRootHoodiEntries(count int) []Entry {
-	entries := make([]Entry, count)
+func parallelStreamRootHoodiEntries(count int) []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, count)
 	for i := range entries {
 		stem := uint64(i / 256)
 		subIndex := byte(i)
@@ -87,7 +89,7 @@ func parallelStreamRootHoodiEntries(count int) []Entry {
 		binary.BigEndian.PutUint64(position[positionLength-8:], stem)
 		value := streamRootValue(byte(i))
 		value[0] = 1
-		entries[i] = Entry{Key: TreeKey(zone, position, subIndex), Value: value}
+		entries[i] = pbtfixtures.Entry{Key: TreeKey(zone, position, subIndex), Value: value}
 	}
 	return sortStreamEntries(entries)
 }

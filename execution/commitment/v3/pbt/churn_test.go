@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestTrieRandomizedChurn(t *testing.T) {
@@ -63,7 +64,7 @@ func FuzzPBinProcessMatchesOracle(f *testing.F) {
 			root, err := NewTrie(ctx).Process(ops)
 			require.NoError(t, err)
 			updateChurnState(state, ops)
-			want := eip8297.StateRootWithHash(entriesFromOps(churnEntries(state)), eip8297.SelectedHash())
+			want := pbtfixtures.StateRootWithHash(entriesFromOps(churnEntries(state)), eip8297.SelectedHash())
 			require.Equal(t, want, root)
 		}
 	})
@@ -178,7 +179,7 @@ func runTrieChurn(t *testing.T, seed int64) {
 			updateChurnState(state, ops)
 		}
 		entries := churnEntries(state)
-		want := eip8297.StateRootWithHash(entriesFromOps(entries), eip8297.SelectedHash())
+		want := pbtfixtures.StateRootWithHash(entriesFromOps(entries), eip8297.SelectedHash())
 		if root != want {
 			t.Fatalf("seed=%d batch=%d root mismatch: got %x want %x ops=%x", seed, batch, root, want, churnOpKeys(ops))
 		}

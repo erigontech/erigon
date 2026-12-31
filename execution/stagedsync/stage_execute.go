@@ -173,14 +173,14 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
-func checkUnwindConversionPoint(dirs datadir.Dirs, requested uint64, kind state.ConversionFloorKind) error {
-	conversionBlock, conversionTxNum, ok, err := state.ReadErigonDBConversionPoint(dirs)
+func checkUnwindConversionPoint(dirs datadir.Dirs, requested uint64, kind kv.ConversionFloorKind) error {
+	conversionBlock, conversionTxNum, ok, err := kv.ReadConversionPoint(dirs)
 	if err != nil {
 		return err
 	}
-	tooDeep := ok && ((kind == state.ConversionFloorTx && requested <= conversionTxNum) || (kind == state.ConversionFloorBlock && requested < conversionBlock))
+	tooDeep := ok && ((kind == kv.ConversionFloorTx && requested <= conversionTxNum) || (kind == kv.ConversionFloorBlock && requested < conversionBlock))
 	if tooDeep {
-		return fmt.Errorf("%w: %w", ErrTooDeepUnwind, state.NewConversionFloorError(conversionBlock, conversionTxNum, requested, kind))
+		return fmt.Errorf("%w: %w", ErrTooDeepUnwind, kv.NewConversionFloorError(conversionBlock, conversionTxNum, requested, kind))
 	}
 	return nil
 }
@@ -604,7 +604,7 @@ func unwindDomsToBlock(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.
 	if err != nil {
 		return 0, err
 	}
-	if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), txNum, state.ConversionFloorTx); err != nil {
+	if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), txNum, kv.ConversionFloorTx); err != nil {
 		return 0, err
 	}
 	doms.Unwind(txNum, changeset) // drops [txNum, ∞)
@@ -641,7 +641,7 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 	if !ok {
-		if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), u.UnwindPoint, state.ConversionFloorBlock); err != nil {
+		if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), u.UnwindPoint, kv.ConversionFloorBlock); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: %d < %d", ErrTooDeepUnwind, u.UnwindPoint, unwindToLimit)

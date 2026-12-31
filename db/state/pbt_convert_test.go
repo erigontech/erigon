@@ -39,6 +39,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 	"github.com/erigontech/erigon/internal/commitmenttest/temporal"
 )
 
@@ -47,18 +48,18 @@ func TestConvertPBinMatchesReferenceRoot(t *testing.T) {
 	db, agg := temporal.Open(t, 8)
 	writePBinConvertState(t, db)
 	require.NoError(t, agg.BuildFiles2(t.Context(), db, 0, 1, collateAll, false))
-	var entries []eip8297.Entry
+	var entries []pbtfixtures.Entry
 	root := convertPBin(t, db, agg, db, agg, 7, func(options *state.PBinConvertOptions) {
 		options.TargetDomain = kv.CommitmentBinDomain
 		at := agg.BeginFilesRo()
 		t.Cleanup(at.Close)
 		require.NoError(t, state.ForEachPBinLeaf(at, options.SourceTx, false, func(leaf state.PBinLeaf) error {
-			entries = append(entries, eip8297.Entry{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value)})
+			entries = append(entries, pbtfixtures.Entry{Key: bytes.Clone(leaf.Key), Value: bytes.Clone(leaf.Value)})
 			return nil
 		}))
 	})
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.HashBytes), root)
+	require.Equal(t, pbtfixtures.StateRootWithHash(entries, eip8297.HashBytes), root)
 }
 
 func TestConvertPBinEmptyStreamHasZeroRoot(t *testing.T) {
@@ -190,7 +191,7 @@ func TestVerifyPBinDomainRejectsCorruptedRow(t *testing.T) {
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
-	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain)
+	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain, 0)
 	require.Error(t, verifyErr)
 }
 
@@ -199,7 +200,7 @@ func TestVerifyPBinDomainAcceptsBinOnlyConversion(t *testing.T) {
 	verifyTx, err := db.BeginTemporalRo(t.Context())
 	require.NoError(t, err)
 	defer verifyTx.Rollback()
-	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain)
+	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain, 0)
 	require.NoError(t, verifyErr)
 }
 
@@ -217,7 +218,7 @@ func TestVerifyPBinDomainReportsProgress(t *testing.T) {
 		log.Root().SetHandler(previousHandler)
 		state.PBTProgressInterval = previousInterval
 	})
-	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain)
+	_, err = state.VerifyPBinDomainRoot(t.Context(), verifyTx, agg, kv.CommitmentDomain, 0)
 	require.NoError(t, err)
 	require.Contains(t, logs.String(), "PBT verification progress")
 	require.NotContains(t, logs.String(), `done=1 `)
@@ -364,7 +365,7 @@ func verifyPBinDomainWith(t *testing.T, db kv.TemporalRwDB, agg *state.Aggregato
 	require.NoError(t, err)
 	defer tx.Rollback()
 	var begun, closed atomic.Int32
-	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), &pbinVerifyPinTx{TemporalTx: tx, begun: &begun, closed: &closed}, agg, kv.CommitmentDomain)
+	_, verifyErr := state.VerifyPBinDomainRoot(t.Context(), &pbinVerifyPinTx{TemporalTx: tx, begun: &begun, closed: &closed}, agg, kv.CommitmentDomain, 0)
 	require.Equal(t, begun.Load(), closed.Load(), "worker transactions left open")
 	return verifyErr, begun.Load()
 }
@@ -404,4 +405,23 @@ func TestVerifyPBinDomainVerifiesChainsOnPinnedWorkerViews(t *testing.T) {
 	parallelErr, begun := verifyPBinDomainWith(t, db, agg, 4, false)
 	require.Greater(t, begun, int32(1))
 	require.EqualError(t, parallelErr, sequentialErr.Error())
+}
+
+func TestVerifyPBinDomainHonorsCallerWorkers(t *testing.T) {
+	db, agg := convertedPBinDB(t, 1024)
+	previous := dbg.PBTWorkers
+	t.Cleanup(func() { dbg.PBTWorkers = previous })
+	verify := func(fallback, workers int) int32 {
+		dbg.PBTWorkers = fallback
+		tx, err := db.BeginTemporalRo(t.Context())
+		require.NoError(t, err)
+		defer tx.Rollback()
+		var begun, closed atomic.Int32
+		_, err = state.VerifyPBinDomainRoot(t.Context(), &pbinVerifyPinTx{TemporalTx: tx, begun: &begun, closed: &closed}, agg, kv.CommitmentDomain, workers)
+		require.NoError(t, err)
+		require.Equal(t, begun.Load(), closed.Load())
+		return begun.Load()
+	}
+	require.Zero(t, verify(4, 1))
+	require.Greater(t, verify(1, 4), int32(1))
 }

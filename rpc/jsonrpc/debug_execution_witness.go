@@ -109,7 +109,6 @@ func NewRecordingState(inner state.StateReader) *RecordingState {
 		PreStateCode:          make(map[common.Address][]byte),
 		accountReadSources:    make(map[common.Address]recordingReadSource),
 		storageReadSources:    make(map[common.Address]map[common.Hash]recordingReadSource),
-		pbtCodeReads:          make(map[string][]byte),
 		createdCodeHashes:     make(map[common.Hash]struct{}),
 		codeHashes:            make(map[string]common.Hash),
 		accountOverlay:        make(map[common.Address]*accounts.Account),
@@ -160,7 +159,10 @@ func (s *RecordingState) recordStorageRead(addr common.Address, key common.Hash,
 }
 
 func (s *RecordingState) recordPBTCode(code []byte) {
-	if len(code) > 0 {
+	if s.pbtCodeReads == nil || len(code) == 0 {
+		return
+	}
+	if _, seen := s.pbtCodeReads[string(code)]; !seen {
 		s.pbtCodeReads[string(code)] = bytes.Clone(code)
 	}
 }
@@ -630,7 +632,7 @@ type ExecutionWitnessResult struct {
 
 	// Header lookups for BLOCKHASH and stateless block initialization; not serialized.
 	headerByNumber map[uint64]*types.Header
-	legacyRoot     hexutil.Bytes
+	auraHistory    rules.ChainReader
 }
 
 // MarshalFastJSONTo writes the result field by field, in the order and form encoding/json uses.
@@ -728,12 +730,12 @@ func resolveWitnessRequest(modeParam, trieParam *string, binTrie bool) (witnessR
 	if err != nil {
 		return witnessRequest{}, err
 	}
-	if trie == witnessTriePBT && modeParam != nil {
-		return witnessRequest{}, errWitnessModeMPTOnly
-	}
 	mode, err := resolveWitnessMode(modeParam)
 	if err != nil {
 		return witnessRequest{}, err
+	}
+	if trie == witnessTriePBT && mode == witnessModeCanonical {
+		return witnessRequest{}, errWitnessModeMPTOnly
 	}
 	return witnessRequest{trie: trie, mode: mode}, nil
 }
@@ -750,6 +752,7 @@ func (api *BaseAPI) buildAccessedState(
 	firstTxNumInBlock uint64,
 	mode witnessMode,
 	parent commitmentdb.ParentState,
+	recordPBTCode bool,
 ) (accessed *accessedState, accessedBlockHashes []uint64, err error) {
 	blockNum := block.NumberU64()
 
@@ -761,6 +764,9 @@ func (api *BaseAPI) buildAccessedState(
 
 	// Create a combined recording state (reader + writer with in-memory overlay)
 	recordingState := NewRecordingState(stateReader)
+	if recordPBTCode {
+		recordingState.pbtCodeReads = make(map[string][]byte)
+	}
 	recordingState.SetAccountsToTrace([]common.Address{
 		// Add addresses to trace here, e.g.:
 		// common.HexToAddress("0x8863786beBE8eB9659DF00b49f8f1eeEc7e2C8c1"),
@@ -1374,7 +1380,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	if hc != nil && hc.records != nil {
 		parent = hc.records.State
 	}
-	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, mode, parent)
+	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, mode, parent, binTrie)
 	if err != nil {
 		return nil, err
 	}
@@ -1472,14 +1478,11 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	if !fullEngineOK {
 		return nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
-	if err := api.verifyWitnessStateless(ctx, tx, result, block, fullEngine, postRoot); err != nil {
+	if err := api.verifyWitnessStateless(ctx, tx, result, block, fullEngine, postRoot, parentRoot); err != nil {
 		return nil, fmt.Errorf("%w: %w", errWitnessVerifyFailed, err)
 	}
 
 	result.State = appendLegacyEmptyStorageNode(result.State, mode)
-	if len(result.State) > 0 {
-		result.legacyRoot = bytes.Clone(result.State[0])
-	}
 	slices.SortFunc(result.State, func(a, b hexutil.Bytes) int {
 		return bytes.Compare(a, b)
 	})
@@ -2015,8 +2018,9 @@ func (api *DebugAPIImpl) verifyWitnessStateless(
 	block *types.Block,
 	fullEngine rules.Engine,
 	expectedRoot common.Hash,
+	parentRoot common.Hash,
 ) error {
-	if witnessVerifySkipped() {
+	if !dbg.AssertEnabled {
 		return nil
 	}
 
@@ -2024,12 +2028,16 @@ func (api *DebugAPIImpl) verifyWitnessStateless(
 	if err != nil {
 		return fmt.Errorf("failed to get chain config: %w", err)
 	}
-
-	return verifyWitnessAgainstBlock(ctx, result, block, chainCfg, fullEngine, expectedRoot)
-}
-
-func witnessVerifySkipped() bool {
-	return !dbg.AssertEnabled || dbg.EnvBool("ERIGON_WITNESS_NO_VERIFY", false)
+	if chainCfg.Aura != nil {
+		freshEngine, ok := api.engineForReplay(ctx, tx, chainCfg).(rules.Engine)
+		if !ok {
+			return fmt.Errorf("engine does not support full rules.Engine interface")
+		}
+		internal := *result
+		internal.auraHistory = consensuschain.NewReader(chainCfg, tx, api._blockReader, log.Root())
+		return verifyWitnessAgainstBlock(ctx, &internal, block, chainCfg, freshEngine, expectedRoot, parentRoot)
+	}
+	return verifyWitnessAgainstBlock(ctx, result, block, chainCfg, fullEngine, expectedRoot, parentRoot)
 }
 
 // verifyWitnessAgainstBlock re-executes the block from the witness alone and
@@ -2042,8 +2050,9 @@ func verifyWitnessAgainstBlock(
 	chainCfg *chain.Config,
 	fullEngine rules.Engine,
 	expectedRoot common.Hash,
+	parentRoot common.Hash,
 ) error {
-	newStateRoot, stateless, err := execBlockStatelessly(result, block, chainCfg, fullEngine, expectedRoot)
+	newStateRoot, stateless, err := execBlockStatelessly(result, block, chainCfg, fullEngine, expectedRoot, parentRoot)
 	if err != nil {
 		return fmt.Errorf("[debug_executionWitness] stateless block execution failed: %w", err)
 	}
@@ -2080,13 +2089,7 @@ func ReplayExecutionWitness(result *ExecutionWitnessResult, block *types.Block, 
 	if parent == nil || parent.Hash() != block.ParentHash() {
 		return common.Hash{}, fmt.Errorf("witness headers do not end at the parent of block %d", block.NumberU64())
 	}
-	replay.State = slices.Clone(result.State)
-	rootIndex := slices.IndexFunc(replay.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == parent.Root })
-	if rootIndex < 0 {
-		return common.Hash{}, fmt.Errorf("witness state has no node for parent root %x", parent.Root)
-	}
-	replay.State[0], replay.State[rootIndex] = replay.State[rootIndex], replay.State[0]
-	root, _, err := execBlockStatelessly(&replay, block, chainConfig, engine, block.Root())
+	root, _, err := execBlockStatelessly(&replay, block, chainConfig, engine, block.Root(), parent.Root)
 	return root, err
 }
 
@@ -2147,6 +2150,7 @@ type witnessStateless struct {
 	created        map[common.Address]struct{}                    // created contracts
 	trace          bool
 	strictVerify   bool // error on trie nodes missing from the witness
+	internalAuRa   bool
 
 	// preimages the witness trie actually supplied during re-exec; keys[] must cover these
 	usedTrieAddrs map[common.Address]struct{}
@@ -2182,22 +2186,17 @@ var (
 )
 
 // newWitnessStateless creates a new witnessStateless from ExecutionWitnessResult
-func newWitnessStateless(result *ExecutionWitnessResult) (*witnessStateless, error) {
+func newWitnessStateless(result *ExecutionWitnessResult, parentRoot common.Hash) (*witnessStateless, error) {
 	// Decode the witness trie from RLP-encoded nodes
-	state := result.State
-	if len(result.legacyRoot) > 0 {
-		state = make([]hexutil.Bytes, 0, len(result.State))
-		state = append(state, result.legacyRoot)
-		for _, node := range result.State {
-			if !bytes.Equal(node, result.legacyRoot) {
-				state = append(state, node)
-			}
-		}
+	rootIndex := slices.IndexFunc(result.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == parentRoot })
+	if rootIndex < 0 {
+		return nil, fmt.Errorf("witness state has no node for parent root %x", parentRoot)
 	}
-	encodedNodes := make([][]byte, len(state))
-	for i, node := range state {
+	encodedNodes := make([][]byte, len(result.State))
+	for i, node := range result.State {
 		encodedNodes[i] = node
 	}
+	encodedNodes[0], encodedNodes[rootIndex] = encodedNodes[rootIndex], encodedNodes[0]
 
 	witnessTrie, err := trie.RLPDecode(encodedNodes)
 	if err != nil {
@@ -2221,6 +2220,7 @@ func newWitnessStateless(result *ExecutionWitnessResult) (*witnessStateless, err
 		created:        make(map[common.Address]struct{}),
 		trace:          false,
 		strictVerify:   dbg.EnvBool("WITNESS_STRICT_VERIFY", false),
+		internalAuRa:   result.auraHistory != nil,
 		usedTrieAddrs:  make(map[common.Address]struct{}),
 		usedTrieSlots:  make(map[common.Hash]struct{}),
 	}, nil
@@ -2538,6 +2538,12 @@ func (s *witnessStateless) Finalize() (common.Hash, error) {
 	// Apply account updates
 	for addr, account := range s.accountUpdates {
 		addrHash := crypto.Keccak256Hash(addr[:])
+		if _, resolved := s.t.GetAccount(addrHash[:]); !resolved {
+			if s.internalAuRa && addr == params.SystemAddress.Value() && account != nil && account.Empty() {
+				continue
+			}
+			return common.Hash{}, fmt.Errorf("cannot apply unresolved account update for %x", addr)
+		}
 		if account != nil {
 			// fmt.Printf("  UpdateAccount %x: Nonce=%d, Balance=%s\n", addr[:8], account.Nonce, account.Balance.String())
 			s.t.UpdateAccount(addrHash[:], account)
@@ -2630,7 +2636,6 @@ func (s *witnessStateless) Finalize() (common.Hash, error) {
 	return finalHash, nil
 }
 
-// witnessHeaderReader serves only the verified parent during block initialization.
 type witnessHeaderReader struct {
 	config *chain.Config
 	parent *types.Header
@@ -2662,9 +2667,12 @@ func (r witnessHeaderReader) GetHeaderByHash(hash common.Hash) *types.Header {
 	return nil
 }
 
+func (r witnessHeaderReader) GetBlock(common.Hash, uint64) *types.Block { return nil }
+func (r witnessHeaderReader) HasBlock(common.Hash, uint64) bool         { return false }
+
 // execBlockStatelessly executes the block statelessly.
 // It decodes the witness trie, executes all transactions and returns the resulting state root
-func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, chainConfig *chain.Config, engine rules.Engine, expectedRoot common.Hash) (postStateRoot common.Hash, stateless *witnessStateless, err error) {
+func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, chainConfig *chain.Config, engine rules.Engine, expectedRoot, parentRoot common.Hash) (postStateRoot common.Hash, stateless *witnessStateless, err error) {
 	// Skip verification for genesis block - it has no transactions to execute
 	// but has pre-allocated accounts which would cause a state root mismatch
 	if block.NumberU64() == 0 {
@@ -2675,7 +2683,7 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		return common.Hash{}, nil, fmt.Errorf("empty State field in witness")
 	}
 	// Create stateless state from the witness - this is both reader and writer
-	stateless, err = newWitnessStateless(result)
+	stateless, err = newWitnessStateless(result, parentRoot)
 	if err != nil {
 		return common.Hash{}, nil, fmt.Errorf("failed to create witness stateless: %w", err)
 	}
@@ -2724,9 +2732,12 @@ func replayBlockOverWitness(result *ExecutionWitnessResult, block *types.Block, 
 
 	// Run block initialization (e.g. EIP-2935 blockhash contract, EIP-4788 beacon root)
 	parentNumber := blockNum - 1
-	chainReader := witnessHeaderReader{
+	var chainReader rules.ChainReader = witnessHeaderReader{
 		config: chainConfig,
 		parent: matchingParent(result.headerByNumber[parentNumber], header.ParentHash, parentNumber),
+	}
+	if result.auraHistory != nil {
+		chainReader = result.auraHistory
 	}
 	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
@@ -2792,9 +2803,7 @@ func replayBlockOverWitness(result *ExecutionWitnessResult, block *types.Block, 
 	allLogs := finState.Logs()
 	statelessReceipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
-	// Only AuRa finalization reads ancestor headers, so its witness may need additional
-	// headers accessed during engine.Finalize(). Ethereum finalization needs no reader.
-	_, err := engine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), statelessReceipts, block.Withdrawals(), nil /* chainReader */, syscall, false /*skipReceiptsEval*/, log.Root())
+	_, err := engine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), statelessReceipts, block.Withdrawals(), chainReader, syscall, false /*skipReceiptsEval*/, log.Root())
 	if err != nil {
 		return fmt.Errorf("[statelessExec] engine.Finalize failed: %w", err)
 	}

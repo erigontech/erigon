@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"slices"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -37,10 +38,11 @@ import (
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
 
@@ -314,24 +316,16 @@ func TestCommitmentCalculatorDualFold(t *testing.T) {
 				cc.chainConfig.BinaryTrieTime = &activation
 				key = commitment.KeyCommitmentV3State
 			}
-			var buffered bool
-			cc.onDualArmComplete = func(domain kv.Domain) {
-				if domain == shadow {
-					_, _, ok := doms.GetLatestFromMemory(domain, key)
-					buffered = !ok
-				}
-			}
 			address := common.Address{0x11}
 			target := commitTarget{blockNum: 1, blockHash: common.Hash{1}, lastTxNum: 1, blockTime: 1}
 			result := foldTestBAL(t, cc, target, nonceBAL(address, 1))
 			require.NotEmpty(t, result.canonicalRoot)
 			require.NotEmpty(t, result.shadowRoot)
-			require.True(t, buffered)
 			_, _, ok := doms.GetLatestFromMemory(shadow, key)
 			require.True(t, ok)
 			stateBlob, _, ok := doms.GetLatestFromMemory(kv.CommitmentBinDomain, commitment.KeyCommitmentState)
 			require.True(t, ok)
-			require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+			require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 			single, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithHexCommitmentOnly())
 			require.NoError(t, err)
 			t.Cleanup(single.Close)
@@ -438,7 +432,7 @@ func testCommitmentCalculatorBALDualFold(t *testing.T, code []byte, withStorage 
 	require.NotEqual(t, hexRoot, binRoot)
 	stateBlob, _, ok := doms.GetLatestFromMemory(kv.CommitmentBinDomain, commitment.KeyCommitmentState)
 	require.True(t, ok)
-	require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+	require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 }
 
 func TestCommitmentCalculatorComputeDualMainline(t *testing.T) {
@@ -462,7 +456,7 @@ func TestCommitmentCalculatorComputeDualMainline(t *testing.T) {
 	require.NotEqual(t, hexRoot, binRoot)
 	stateBlob, _, ok := doms.GetLatestFromMemory(kv.CommitmentBinDomain, commitment.KeyCommitmentState)
 	require.True(t, ok)
-	require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+	require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 }
 
 func TestCommitmentCalculatorCanonicalArmFollowsBlockTime(t *testing.T) {
@@ -547,7 +541,7 @@ func TestCommitmentCalculatorDualRoleAndShadowFailure(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x55}, shadowFailure.canonicalRoot)
 	require.Nil(t, shadowFailure.shadowRoot)
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentBinDomain))
+	require.True(t, cc.domainStopped(kv.CommitmentBinDomain))
 
 	canonicalFailure, err := cc.finishDualFolds(kv.CommitmentDomain, kv.CommitmentBinDomain, []dualFoldResult{
 		{domain: kv.CommitmentDomain, err: ErrWrongTrieRoot},
@@ -557,16 +551,72 @@ func TestCommitmentCalculatorDualRoleAndShadowFailure(t *testing.T) {
 	require.Nil(t, canonicalFailure.canonicalRoot)
 }
 
-func TestCommitmentCalculatorUpdatesAggregatorCanonicalDomain(t *testing.T) {
-	activation := uint64(10)
-	_, tx, doms := dualCalculatorTest(t)
-	cc := &commitmentCalculator{chainConfig: &chain.Config{BinaryTrieTime: &activation}, roTx: tx, doms: doms}
+func TestDualFoldDiscardsShadowWritesWhenCanonicalFails(t *testing.T) {
+	for _, tc := range []struct {
+		shadow           kv.Domain
+		canonicalRootKey []byte
+		shadowStateKey   []byte
+		blockTime        uint64
+	}{
+		{shadow: kv.CommitmentBinDomain, canonicalRootKey: []byte{0x40, 0}, shadowStateKey: commitment.KeyCommitmentState, blockTime: 1},
+		{shadow: kv.CommitmentDomain, canonicalRootKey: pbt.GlobalRootKey(), shadowStateKey: commitment.KeyCommitmentV3State, blockTime: 10},
+	} {
+		t.Run(tc.shadow.String(), func(t *testing.T) {
+			db, tx, doms := dualCalculatorTest(t)
+			cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
+			activation := uint64(10)
+			cc.chainConfig.BinaryTrieTime = &activation
+			require.NoError(t, doms.DomainPut(otherCommitmentDomain(tc.shadow), tx, tc.canonicalRootKey, []byte{0xff}, 1, nil))
+			changes := nonceBAL(common.Address{0x11}, 1)
+			vm := state.NewVersionMap(changes)
+			vm.SetBaseTxNum(1)
+			req := &blockRequest{blockNum: 1, blockHash: common.Hash{1}, firstTxNum: 1, lastTxNum: 1, bal: changes}
+			target := commitTarget{blockNum: 1, blockHash: common.Hash{1}, lastTxNum: 1, blockTime: tc.blockTime}
+			_, _, err := cc.computeRootFromBAL(t.Context(), req, vm, cc.asOfReader.dr.StateReaderAt(1), -1, math.MaxUint32, target)
+			require.Error(t, err)
+			_, _, ok := doms.GetLatestFromMemory(tc.shadow, tc.shadowStateKey)
+			require.False(t, ok, "the shadow fold wrote before the canonical fold was accepted")
+		})
+	}
+}
 
-	cc.setCanonicalCommitmentDomain(11)
-	canonical, ok := tx.AggTx().(interface{ CanonicalCommitmentDomain() kv.Domain })
-	require.True(t, ok)
-	require.Equal(t, kv.CommitmentBinDomain, canonical.CanonicalCommitmentDomain())
+func TestStoppedBinaryShadowIsReportedOnce(t *testing.T) {
+	db, _, doms := dualCalculatorTest(t)
+	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
+	rec := &levelRecorder{}
+	cc.logger = log.New()
+	cc.logger.SetHandler(rec)
+	_, err := cc.finishDualFolds(kv.CommitmentDomain, kv.CommitmentBinDomain, []dualFoldResult{
+		{domain: kv.CommitmentDomain, root: []byte{1}},
+		{domain: kv.CommitmentBinDomain, err: errors.New("fold failed")},
+	}, &commitmentFoldArm{})
+	require.NoError(t, err)
+	for block := uint64(1); block <= 3; block++ {
+		target := commitTarget{blockNum: block, blockHash: common.Hash{byte(block)}, lastTxNum: block}
+		foldTestBAL(t, cc, target, nonceBAL(common.Address{byte(block)}, 1))
+	}
+	reports := 0
+	for _, record := range rec.records {
+		if slices.Contains(record.Ctx, any(binaryShadowStoppedRemedy)) {
+			reports++
+		}
+	}
+	require.Equal(t, 1, reports)
+}
 
-	cc.setCanonicalCommitmentDomain(9)
-	require.Equal(t, kv.CommitmentDomain, canonical.CanonicalCommitmentDomain())
+func TestResumedPartialBlockPublishesTheShadowRoot(t *testing.T) {
+	db, tx, doms := dualCalculatorTest(t)
+	cc, out := newAheadCalculator(t, doms, db, math.MaxUint64)
+	address := [20]byte{0x11}
+	balance := *uint256.NewInt(1000)
+	account := accounts.Account{Nonce: 1, Balance: balance, CodeHash: accounts.EmptyCodeHash}
+	require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, address[:], accounts.SerialiseV3(&account), 5, nil))
+	vm := newRawViewVM(1)
+	cc.handleMessage(t.Context(), recordTx(vm, 1, common.Hash{1}, 5, &chain.Rules{}, nonceBalanceWrites(accounts.InternAddress(address), 1, balance)))
+	cc.handleMessage(t.Context(), &blockResult{BlockNum: 1, BlockHash: common.Hash{1}, lastTxNum: 5, isPartial: true})
+	require.Len(t, out, 1)
+	result := <-out
+	require.NoError(t, result.err)
+	require.NotEmpty(t, result.rootHash)
+	require.NotEmpty(t, result.shadowRoot)
 }

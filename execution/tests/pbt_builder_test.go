@@ -122,7 +122,6 @@ func testPBTBuilderCanonicalCommitment(t *testing.T, dual bool) {
 			require.Equal(t, uint64(1), built.Receipts[0].Status)
 			pack := &blockgen.ChainPack{Headers: []*types.Header{built.Block.Header()}, Blocks: []*types.Block{built.Block}, Receipts: []types.Receipts{built.Receipts}, TopBlock: built.Block}
 			require.NoError(t, m.InsertChain(pack))
-			require.NoError(t, m.ExecModule.ResetCurrentContext(t.Context()))
 			parent = built.Block
 		}) {
 			break

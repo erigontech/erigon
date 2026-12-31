@@ -158,7 +158,7 @@ func (r *PBinWitnessResolver) resolveRecord(path eip8297.Bitpath, record *Record
 			split = branchPathFrom(path, slots[0], &cell.Prefix)
 			left, right = cell.Left, cell.Right
 		default:
-			folded, err := foldRange(path, record, slots, 0, len(slots), nil)
+			folded, err := foldRange(path, record, slots, 0, len(slots), nil, nil)
 			if err != nil {
 				return nil, err
 			}

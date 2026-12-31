@@ -25,12 +25,27 @@ hex+bin datadir. Without it, conversion writes a post-fork bin-only datadir.
 The output contains files and settings, not the source chaindata. Publish the
 completed output together with its `erigondb.toml`.
 
+Use `--extend` only to continue a finished conversion from its recorded state
+point. The old `--resume` flag remains an alias for `--extend`; it does not
+resume a process killed before the output was published. An interrupted output
+swap is recovered automatically on the next `--extend` run. Set `--workers` to
+control source walking and commitment work. With `--skip-verify`, conversion
+checks the source range instead of scanning the leaves again. It still writes
+file digests to the manifest but skips verification of the written rows and
+root. Use this flag only if another process checks them.
+
 The conversion point is `(B, S)`. `S` is the latest commitment transaction
 number in the source files, as read by `readPBinConversionPointFromFiles`; it
 can be in the middle of a block. The converter reads the source files only;
 database rows newer than the files are not part of the conversion. It refuses
 a source whose latest file contains writes after `S`. Provenance stamps are
 file-granular, so wait for the next step when the last file extends past `S`.
+
+Start PBT at or after Cancun. On an older chain, sync the hex node through
+Cancun, then make a full conversion. A PBT shadow replayed from
+pre-Cancun history can retain code chunks after the last holder dies, while a
+fresh conversion reads live code only. The roots can differ even when the
+conversion point is post-Cancun.
 
 The producer and node must use the network's state salt and hash suite. Pass
 `--experimental.bin-commitment.hash=<suite>` to both `convert-pbt` and
@@ -91,7 +106,8 @@ integration stage_exec --datadir=<node-datadir> --unwind=<count> --chain=<chain>
 integration stage_exec --datadir=<node-datadir> --chain=<chain> --block=<B> --experimental.commitment-v3
 ```
 
-Attach then adopts the published files:
+Back up the stopped node before attaching the published files. Keep the
+published directory unchanged until attach completes.
 
 ```sh
 integration commitment attach-pbt \
@@ -116,11 +132,17 @@ fork, attach writes the PBT root as the shadow root; after the fork it writes
 the adopted hex root. If the post-fork hex root is unavailable, it writes no
 shadow record.
 
-A refused attach leaves the node unchanged. An interrupted attach leaves an
-in-progress marker and the node refuses to start until the same
-`attach-pbt --from` operation is rerun. If the marker cannot be decoded,
-remove only the marker and rerun `attach-pbt --from <published-datadir>`;
-do not remove adopted files. Recovery removes the marker last.
+Attach locks the node datadir and stages the replacement files under
+`snapshots`. It checks the manifest and tests that the staged files can be
+renamed into each destination directory before removing old files. The
+`--workers` flag limits digest workers. For a pre-fork attach, `--skip-verify`
+skips the file digest checks.
+
+An interruption during the swap can leave a partial set of files. The
+in-progress marker blocks startup. Keep the marker and rerun
+`attach-pbt --from <published-datadir>` with the same published files. Attach
+removes the marker last. If the marker is missing or damaged after an
+interruption, restore the backup before retrying.
 
 ## Dual window and automatic hex stop
 
@@ -150,10 +172,9 @@ the next block through `stopHexShadowAtWindow` and
 commitment. The stop survives restart, and an unwind below the activation
 block is refused.
 
-A binary domain that fails to fold before the fork stops for good. Every
-block then logs an error, and a node whose chain config schedules
-`binaryTrieTime` refuses to start, because every block from the fork on would
-fail. Convert the stopped node into a new output datadir with
+A binary domain that fails to fold before the fork stops for good, and a node
+whose chain config schedules `binaryTrieTime` refuses to start, because every
+block from the fork on would fail. Convert the stopped node into a new output datadir with
 `convert-pbt --keep-hex`, then run `attach-pbt --from` it; attach accepts the
 node's stale binary files, resets execution and clears the stop. A cancelled
 batch never stops the domain.
@@ -186,6 +207,12 @@ then run
 Export defaults to BLAKE3 and has no block flag. `export-preimages` uses the same pin for a
 preimage-only operation. Export does not require restoring every shadow domain;
 a lagging or frozen shadow is not the pin.
+
+Export checks the new files before replacing the previous set. It publishes
+`pbt-snapshot.meta.json` last. If `.pbt-export-backup` exists, another
+publisher is active or a previous run stopped during the swap. Stop all
+publishers before recovery. Keep both directories until you verify a complete
+set against its metadata. To make a fresh export, use a new output directory.
 
 ## Verify a BLAKE3 export
 
@@ -230,13 +257,18 @@ COMMITMENT_V3=true integration stage_exec \
   --experimental.bin-commitment.hash=<suite>
 ```
 
-The target must be a stopped, hex-only v3 datadir at `X`. The metadata must
+The target must be a stopped, hex-only v3 datadir at a Cancun or later
+block `X`. The metadata must
 match its chain, canonical block, last transaction, hex checkpoint, state root,
 hash suite and snapshot digest. Import streams the artifact into staged
 `commitment-bin` files, verifies the root and rows, then writes hex+bin settings
 last. It changes no state-domain files and has no preimage or block-hash flag.
-Any refusal leaves the datadir unchanged. A frozen block is read from block
-snapshots through the block reader.
+The block reader reads frozen headers from block snapshots.
+
+Import takes the datadir lock before it reads or stages files. Like attach,
+it can leave an empty `LOCK` file after a refusal. Import stages hard links
+under `snapshots/.import-pbt-*` and puts temporary chaindata under `temp`.
+The two directories can be on different filesystems.
 
 Import is a test substitute for conversion and attach. It checks the artifact
 against its metadata and the rows it writes, but it does not compare every

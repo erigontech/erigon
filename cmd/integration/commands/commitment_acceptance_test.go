@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -91,6 +92,8 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	buildPBTAcceptanceFilesAt(t, node, 7)
 	resetPBTAcceptanceExecution(t, node)
 	node.Tester.Close()
+	zero := uint64(0)
+	setPBTChainCancunTime(t, node.Tester.Dirs, 2, &zero)
 
 	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
 	require.NoError(t, err)
@@ -98,6 +101,7 @@ func runPBTAttachAcceptance(t *testing.T, skipVerify bool) {
 	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
 	buildPBTAcceptanceFiles(t, source)
 	source.Tester.Close()
+	setPBTChainCancunTime(t, source.Tester.Dirs, 1, &zero)
 	selectPBTCommandSuite(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New(), pbtConvertHooks{skipVerify: skipVerify}))
@@ -261,6 +265,7 @@ func newPBTAttachFixture(t *testing.T, resetExecution bool) (*execmoduletester.P
 	selectPBTCommandSuite(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.Tester.Dirs.DataDir, published, true, "", log.New()))
+	releasePBTDatadirLock(t, node.Tester.Dirs)
 	return node, published
 }
 
@@ -314,6 +319,219 @@ func TestPBTAttachRejectsWithoutMutation(t *testing.T) {
 			test.check(t, node, published)
 		})
 	}
+}
+
+func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		prepare func(*testing.T, *execmoduletester.PBTAcceptanceChain, string) (string, string)
+		want    string
+	}{
+		{
+			name: "overlapping datadirs",
+			prepare: func(_ *testing.T, node *execmoduletester.PBTAcceptanceChain, _ string) (string, string) {
+				return node.Tester.Dirs.DataDir, node.Tester.Dirs.DataDir
+			},
+			want: "overlaps node datadir",
+		},
+		{
+			name: "marker header root",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				marker := interruptPBTAttachAtMarker(t, node, published)
+				marker.HeaderRoot = common.Hash{0xaa}.Hex()
+				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "current header root",
+		},
+		{
+			name: "manifest point",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.Point.TxNum++ })
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "manifest point",
+		},
+		{
+			name: "manifest trie hash",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.TrieHash = "wrong" })
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "manifest trie_hash",
+		},
+		{
+			name: "marker node root",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				marker := interruptPBTAttachAtMarker(t, node, published)
+				marker.NodeHexRoot = common.Hash{0xaa}.Hex()
+				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "node hex root",
+		},
+		{
+			name: "header root",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
+				require.NoError(t, err)
+				blockNum, _, ok, err := settings.ConversionPoint()
+				require.NoError(t, err)
+				require.True(t, ok)
+				db := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
+				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+					hash, err := rawdb.ReadCanonicalHash(tx, blockNum)
+					if err != nil {
+						return err
+					}
+					header := rawdb.ReadHeader(tx, hash, blockNum)
+					if header == nil {
+						return errors.New("header is missing")
+					}
+					header.Root = common.Hash{0xaa}
+					if err := rawdb.WriteHeader(tx, header); err != nil {
+						return err
+					}
+					return rawdb.WriteCanonicalHash(tx, header.Hash(), blockNum)
+				}))
+				db.Close()
+				headerFiles, globErr := filepath.Glob(filepath.Join(node.Tester.Dirs.Snap, "*headers.seg"))
+				require.NoError(t, globErr)
+				for _, headerFile := range headerFiles {
+					require.NoError(t, dir.RemoveFile(headerFile))
+				}
+				reopened := execmoduletester.New(
+					t,
+					execmoduletester.WithExistingDataDir(node.Tester.Dirs),
+					execmoduletester.WithGenesisSpec(node.Genesis),
+					execmoduletester.WithKey(node.Key),
+					execmoduletester.WithStepSize(1),
+					execmoduletester.WithoutGenesisCommit(),
+				)
+				config := snapcfg.KnownCfgOrDevnet(node.Tester.ChainConfig.ChainName)
+				require.NoError(t, freezeblocks.DumpBlocks(t.Context(), 0, blockNum, node.Tester.ChainConfig, node.Tester.Dirs.Tmp, node.Tester.Dirs.Snap, reopened.DB, 1, log.LvlInfo, log.New(), reopened.BlockReader, config, nil))
+				reopened.Close()
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "differs from header root",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node, published := newPBTAttachFixture(t, true)
+			nodePath, publishedPath := test.prepare(t, node, published)
+			before := snapshotTree(t, node.Tester.Dirs.DataDir)
+			err := attachPBTWithHooks(t.Context(), nodePath, publishedPath, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis})
+			require.ErrorContains(t, err, test.want)
+			require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
+		})
+	}
+}
+
+func TestPBTAttachRejectsPreCancunCheckpointWithoutMutation(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		scheduled bool
+	}{
+		{name: "scheduled later", scheduled: true},
+		{name: "unscheduled", scheduled: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			node, published := newPBTAttachFixture(t, true)
+			settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
+			require.NoError(t, err)
+			blockNum, _, ok, err := settings.ConversionPoint()
+			require.NoError(t, err)
+			require.True(t, ok)
+			var cancunTime *uint64
+			if test.scheduled {
+				value := uint64(math.MaxUint64)
+				cancunTime = &value
+			}
+			headerTime := setPBTChainCancunTime(t, node.Tester.Dirs, blockNum, cancunTime)
+			if cancunTime != nil {
+				require.Greater(t, *cancunTime, headerTime)
+			}
+			before := snapshotTree(t, node.Tester.Dirs.DataDir)
+			err = attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis})
+			require.ErrorContains(t, err, "before Cancun")
+			require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
+		})
+	}
+}
+
+func TestPBTConvertRejectsPreCancunCheckpoint(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		scheduled bool
+	}{
+		{name: "scheduled later", scheduled: true},
+		{name: "unscheduled", scheduled: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			selectPBTCommandSuite(t)
+			source, _ := newPBTConversionSourceAtWithRows(t, 7, 0, 0, []byte{0x60, 0x01})
+			var cancunTime *uint64
+			if test.scheduled {
+				value := uint64(2)
+				cancunTime = &value
+			}
+			headerTime := setPBTChainCancunTime(t, source.Dirs, 1, cancunTime)
+			if cancunTime != nil {
+				require.Greater(t, *cancunTime, headerTime)
+			}
+			output := filepath.Join(t.TempDir(), "output")
+			err := convertPBT(t.Context(), source.DataDir, output, true, "", log.New())
+			require.ErrorContains(t, err, "before Cancun")
+			_, statErr := os.Stat(output)
+			require.ErrorIs(t, statErr, os.ErrNotExist)
+		})
+	}
+}
+
+func interruptPBTAttachAtMarker(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) *dbstate.PBTAttachMarker {
+	t.Helper()
+	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, step: func(step string) error {
+		if step == "marker" {
+			return errors.New("interrupted attach")
+		}
+		return nil
+	}}
+	require.ErrorContains(t, attachPBTWithHooks(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New(), hooks), "interrupted attach")
+	marker, err := dbstate.ReadPBTAttachMarker(node.Tester.Dirs)
+	require.NoError(t, err)
+	return marker
+}
+
+func setPBTChainCancunTime(t *testing.T, dirs datadir.Dirs, blockNum uint64, cancunTime *uint64) uint64 {
+	t.Helper()
+	rawDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()
+	headerTime := uint64(0)
+	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
+		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return err
+		}
+		cfg, err := rawdb.ReadChainConfig(tx, genesisHash)
+		if err != nil {
+			return err
+		}
+		header := rawdb.ReadHeaderByNumber(tx, blockNum)
+		if header == nil {
+			return fmt.Errorf("header %d is missing", blockNum)
+		}
+		headerTime = header.Time
+		cfg.CancunTime = cancunTime
+		return rawdb.WriteChainConfig(tx, genesisHash, cfg)
+	}))
+	rawDB.Close()
+	return headerTime
+}
+
+func releasePBTDatadirLock(t *testing.T, dirs datadir.Dirs) {
+	t.Helper()
+	unlock, err := dirs.TryFlock()
+	require.NoError(t, err)
+	unlock()
 }
 
 func TestPBTAttachRejectsStateBeyondCheckpointWithoutMutation(t *testing.T) {
@@ -758,6 +976,7 @@ func publishPBTTestSource(t *testing.T) (pbtConversionSource, string, common.Has
 	source, root := newPBTConversionSource(t)
 	published := filepath.Join(t.TempDir(), "published")
 	require.NoError(t, convertPBT(t.Context(), source.DataDir, published, true, "", log.New()))
+	releasePBTDatadirLock(t, source.Dirs)
 	return source, published, root
 }
 

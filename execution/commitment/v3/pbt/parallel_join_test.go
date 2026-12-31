@@ -25,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestParallelGlobalJoinDoesNotEncodeChainRowsTwice(t *testing.T) {
@@ -41,7 +42,7 @@ func TestParallelGlobalJoinDoesNotEncodeChainRowsTwice(t *testing.T) {
 	requireProcess(t, ctx, initial)
 	counts := make(map[string]int)
 	trie := NewTrie(ctx)
-	trie.coreEncodeHook = func(_ phaseTask, key []byte) error {
+	trie.hooks.coreEncode = func(_ phaseTask, key []byte) error {
 		counts[string(key)]++
 		return nil
 	}
@@ -73,7 +74,7 @@ func TestParallelWhaleJoinUsesChildDescriptor(t *testing.T) {
 	batch := []Op{{Key: absent}, {Key: keyA}}
 	root, err := NewTrie(ctx).processParallelContext(t.Context(), batch, 2, 1)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: keyB, Value: testTrieValueBytes(2)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: keyB, Value: testTrieValueBytes(2)}}), root)
 	require.NoError(t, NewTrie(ctx).Verify())
 	bucketKey, err := bucketKeyForStorage(keyA)
 	require.NoError(t, err)

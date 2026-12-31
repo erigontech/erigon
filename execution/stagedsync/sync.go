@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -163,7 +162,7 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 				return err
 			}
 			if !ok {
-				if err := checkUnwindConversionPoint(ttx.Debug().Dirs(), unwindPoint, dbstate.ConversionFloorBlock); err != nil {
+				if err := checkUnwindConversionPoint(ttx.Debug().Dirs(), unwindPoint, kv.ConversionFloorBlock); err != nil {
 					return err
 				}
 				return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindPoint, unwindPointWithCommitment)

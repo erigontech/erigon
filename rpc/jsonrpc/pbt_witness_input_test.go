@@ -32,16 +32,24 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	pbtengine "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
+
+func newPBinRecordingState(inner state.StateReader) *RecordingState {
+	rs := NewRecordingState(inner)
+	rs.pbtCodeReads = make(map[string][]byte)
+	return rs
+}
 
 func TestPBinWitnessInputExcludesOverlayReads(t *testing.T) {
 	address := common.HexToAddress("0x4600000000000000000000000000000000000000")
 	original := &accounts.Account{Nonce: 1}
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: original}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	_, err := rs.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
 	updated := *original
@@ -55,7 +63,7 @@ func TestPBinWitnessInputExcludesOverlayReads(t *testing.T) {
 	wantKey := eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey)
 	require.Equal(t, [][]byte{wantKey}, got.Reads, "the pre-state read must be retained exactly once")
 
-	overlayOnly := NewRecordingState(inner)
+	overlayOnly := newPBinRecordingState(inner)
 	require.NoError(t, overlayOnly.UpdateAccountData(accounts.InternAddress(address), original, &updated))
 	_, err = overlayOnly.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
@@ -68,7 +76,7 @@ func TestPBinWitnessInputKeepsSystemAddressSystemCallReads(t *testing.T) {
 	address := params.SystemAddress.Value()
 	slot := common.HexToHash("0x80")
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	_, err := rs.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
 	_, _, err = rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
@@ -84,7 +92,7 @@ func TestPBinWitnessInputKeepsSystemContractReads(t *testing.T) {
 	address := params.HistoryStorageAddress.Value()
 	slot := common.HexToHash("0x80")
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	_, err := rs.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
 	_, _, err = rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
@@ -99,7 +107,7 @@ func TestPBinWitnessInputKeepsSystemContractReads(t *testing.T) {
 func TestPBinWitnessInputKeepsSystemAddressReads(t *testing.T) {
 	address := params.SystemAddress.Value()
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Balance: *uint256.NewInt(5)}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	_, err := rs.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
 
@@ -112,7 +120,7 @@ func TestPBinWitnessInputKeepsRevertedCallReads(t *testing.T) {
 	address := common.HexToAddress("0x4700000000000000000000000000000000000000")
 	slot := common.HexToHash("0x80")
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	func() {
 		_, _, err := rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
 		require.NoError(t, err)
@@ -130,7 +138,7 @@ func TestPBinWitnessInputCodesAreContentKeyed(t *testing.T) {
 	first := []byte{0x60, 0x01, 0x60, 0x00, 0x52}
 	second := []byte{0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3}
 	reader := &pbinCodeReader{fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}, codes: map[common.Address][]byte{address: first}}
-	rs := NewRecordingState(reader)
+	rs := newPBinRecordingState(reader)
 	size, err := rs.ReadAccountCodeSize(accounts.InternAddress(address))
 	require.NoError(t, err)
 	require.Equal(t, len(first), size)
@@ -158,7 +166,7 @@ func TestPBinWitnessInputCollectsNetWrites(t *testing.T) {
 		fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: original}},
 		codes:           map[common.Address][]byte{address: {0x60, 0x00}},
 	}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	updated := *original
 	updated.Nonce = 2
 	require.NoError(t, rs.UpdateAccountData(accounts.InternAddress(address), original, &updated))
@@ -185,7 +193,7 @@ func TestPBinWitnessInputHandlesCreationDeletionAndDelegation(t *testing.T) {
 	designator := append([]byte{}, eip8297.DelegationMarker[:]...)
 	designator = append(designator, bytes.Repeat([]byte{2}, eip8297.DelegationCodeLength-len(designator))...)
 	inner := &pbinCodeReader{fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{delegated: {Nonce: 1}}}, codes: map[common.Address][]byte{delegated: nil}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	require.NoError(t, rs.CreateContract(accounts.InternAddress(created)))
 	require.NoError(t, rs.DeleteAccount(accounts.InternAddress(created), nil))
 	require.NoError(t, rs.UpdateAccountCode(accounts.InternAddress(delegated), 0, accounts.InternCodeHash(common.Hash{}), designator))
@@ -196,7 +204,7 @@ func TestPBinWitnessInputHandlesCreationDeletionAndDelegation(t *testing.T) {
 	require.Len(t, got.Accounts, 1)
 	require.Equal(t, designator, got.Accounts[0].Delegation)
 
-	rs = NewRecordingState(&pbinCodeReader{fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{delegated: {Nonce: 1}}}, codes: map[common.Address][]byte{delegated: designator}})
+	rs = newPBinRecordingState(&pbinCodeReader{fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{delegated: {Nonce: 1}}}, codes: map[common.Address][]byte{delegated: designator}})
 	require.NoError(t, rs.UpdateAccountCode(accounts.InternAddress(delegated), 0, accounts.InternCodeHash(common.Hash{}), []byte{}))
 	got, err = buildPBinWitnessInput(rs)
 	require.NoError(t, err)
@@ -213,7 +221,7 @@ func TestPBinWitnessInputNewAccountMatchesEngineRoot(t *testing.T) {
 	basic, err := eip8297.EncodeBasicData(0, balance, 0)
 	require.NoError(t, err)
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(sender[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(sender[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 	}
@@ -222,7 +230,7 @@ func TestPBinWitnessInputNewAccountMatchesEngineRoot(t *testing.T) {
 	require.NoError(t, err)
 
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{sender: {Balance: *balance, CodeHash: accounts.EmptyCodeHash}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	newAccount := &accounts.Account{Balance: *uint256.NewInt(10), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, rs.UpdateAccountData(accounts.InternAddress(receiver), nil, newAccount))
 	input, err := buildPBinWitnessInput(rs)
@@ -252,7 +260,7 @@ func TestPBinWitnessInputIgnoresStaleDelegationCode(t *testing.T) {
 		fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: original}},
 		codes:           map[common.Address][]byte{address: designator},
 	}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	updated := *original
 	updated.Balance = *uint256.NewInt(2)
 	require.NoError(t, rs.UpdateAccountData(accounts.InternAddress(address), original, &updated))
@@ -268,7 +276,7 @@ func TestPBinWitnessInputIgnoresStaleDelegationCode(t *testing.T) {
 	preBasic, err := eip8297.EncodeBasicData(original.Nonce, &original.Balance, 0)
 	require.NoError(t, err)
 	preContext := newPBinWitnessInputContext()
-	preEntries := []eip8297.Entry{
+	preEntries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: preBasic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 	}
@@ -295,7 +303,7 @@ func TestPBinWitnessInputReDelegationWritesDelegation(t *testing.T) {
 		fakeStateReader: &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: original}},
 		codes:           map[common.Address][]byte{address: designator},
 	}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	updated := *original
 	updated.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(designator))
 	require.NoError(t, rs.UpdateAccountData(accounts.InternAddress(address), original, &updated))
@@ -313,7 +321,7 @@ func TestPBinWitnessInputReDelegationWritesDelegation(t *testing.T) {
 func TestPBinWitnessInputCodelessAccountFromEmptyStateIncludesCodeHash(t *testing.T) {
 	address := common.HexToAddress("0x5200000000000000000000000000000000000000")
 	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {}}}
-	rs := NewRecordingState(inner)
+	rs := newPBinRecordingState(inner)
 	updated := &accounts.Account{Balance: *uint256.NewInt(1), CodeHash: accounts.EmptyCodeHash}
 	require.NoError(t, rs.UpdateAccountData(accounts.InternAddress(address), &accounts.Account{}, updated))
 	got, err := buildPBinWitnessInput(rs)

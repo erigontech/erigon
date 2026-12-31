@@ -265,7 +265,7 @@ func witnessGoldenCollapseCandidates(t *testing.T, api *DebugAPIImpl, m *execmod
 	require.NoError(t, err)
 	chainConfig, err := api.chainConfig(ctx, tx)
 	require.NoError(t, err)
-	accessed, _, err := api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil)
+	accessed, _, err := api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil, false)
 	require.NoError(t, err)
 	accessed.Addresses[common.Address(params.SystemAddress.Value())] = struct{}{}
 	require.NoError(t, addDeletedAccountStorage(tx, info.FirstTxNumInBlock, accessed))

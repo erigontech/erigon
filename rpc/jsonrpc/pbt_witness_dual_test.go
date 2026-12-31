@@ -101,7 +101,7 @@ func TestPBinDualExecutionWitness(t *testing.T) {
 						if trie == witnessTriePBT {
 							require.NoError(t, verifyPBinWitnessAgainstBlock(t.Context(), result, block, parentRoot, postRoot, m.ChainConfig, m.Engine))
 						} else {
-							require.NoError(t, verifyWitnessAgainstBlock(t.Context(), result, block, m.ChainConfig, m.Engine, postRoot))
+							require.NoError(t, verifyWitnessAgainstBlock(t.Context(), result, block, m.ChainConfig, m.Engine, postRoot, parentRoot))
 							require.NotEmpty(t, result.Codes, "MPT witness must carry accessed code")
 							require.NotEqual(t, common.Hash{}, parentRoot)
 							require.NotEqual(t, common.Hash{}, postRoot)

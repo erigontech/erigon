@@ -20,6 +20,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -57,6 +58,7 @@ const (
 	pbtSnapshotFileName  = "pbt-snapshot.bin"
 	pbtPreimagesFileName = "framed.bin"
 	pbtMetaFileName      = "pbt-snapshot.meta.json"
+	pbtBackupDirName     = ".pbt-export-backup"
 )
 
 var exportPBTCommand = cli.Command{
@@ -151,20 +153,14 @@ func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums r
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return err
 	}
-	snapshotPath := filepath.Join(outDir, pbtSnapshotFileName)
-	preimagePath := filepath.Join(outDir, pbtPreimagesFileName)
-	metaPath := filepath.Join(outDir, pbtMetaFileName)
-	_ = dir.RemoveFile(metaPath)
-	completed := false
-	defer func() {
-		if completed {
-			return
-		}
-		_ = dir.RemoveFile(snapshotPath)
-		_ = dir.RemoveFile(preimagePath)
-		_ = dir.RemoveFile(metaPath)
-	}()
-	snapshotFile, err := os.Create(snapshotPath)
+	stagingDir, err := os.MkdirTemp(outDir, "pbt-export-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.RemoveAll(stagingDir) }()
+	stagedSnapshotPath := filepath.Join(stagingDir, pbtSnapshotFileName+".tmp")
+	stagedPreimagePath := filepath.Join(stagingDir, pbtPreimagesFileName+".tmp")
+	snapshotFile, err := os.Create(stagedSnapshotPath)
 	if err != nil {
 		return err
 	}
@@ -195,7 +191,7 @@ func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums r
 	if err := checkExportPBTStreamRoot(root, pin, binRoot, found); err != nil {
 		return err
 	}
-	preimageFile, err := os.Create(preimagePath)
+	preimageFile, err := os.Create(stagedPreimagePath)
 	if err != nil {
 		return err
 	}
@@ -232,12 +228,12 @@ func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums r
 		return closeErr
 	}
 	if beforeReadback != nil {
-		if err := beforeReadback(snapshotPath); err != nil {
+		if err := beforeReadback(stagedSnapshotPath); err != nil {
 			return err
 		}
 	}
 	logger.Info("PBT export progress", "phase", "snapshot readback")
-	snapshotRead, err := os.Open(snapshotPath)
+	snapshotRead, err := os.Open(stagedSnapshotPath)
 	if err != nil {
 		return err
 	}
@@ -267,7 +263,7 @@ func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums r
 	if err != nil {
 		return fmt.Errorf("export-pbt: read back snapshot: %w", err)
 	}
-	preimageRead, err := os.Open(preimagePath)
+	preimageRead, err := os.Open(stagedPreimagePath)
 	if err != nil {
 		return err
 	}
@@ -310,11 +306,68 @@ func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums r
 		return err
 	}
 	metaBytes = append(metaBytes, '\n')
-	if err := dir.WriteFileAtomic(metaPath, metaBytes, 0o644); err != nil {
+	if err := errors.Join(snapshotRead.Close(), preimageRead.Close()); err != nil {
 		return err
 	}
-	completed = true
-	return nil
+	return publishPBTExport(stagingDir, outDir, metaBytes)
+}
+
+func publishPBTExport(stagingDir, outDir string, metaBytes []byte) (err error) {
+	backupDir := filepath.Join(outDir, pbtBackupDirName)
+	if err := os.Mkdir(backupDir, 0o755); err != nil {
+		return fmt.Errorf("export-pbt: create publish backup, if it exists a publication is active or was interrupted: %w", err)
+	}
+	keepBackup := false
+	defer func() {
+		if !keepBackup {
+			err = errors.Join(err, dir.RemoveAll(backupDir))
+		}
+	}()
+	names := []string{pbtSnapshotFileName, pbtPreimagesFileName, pbtMetaFileName}
+	metaPath := filepath.Join(outDir, pbtMetaFileName)
+	intact := true
+	for _, name := range names {
+		exists, err := dir.FileExist(filepath.Join(outDir, name))
+		if err != nil {
+			return err
+		}
+		intact = intact && exists
+	}
+	if !intact {
+		if err := dir.RemoveFile(metaPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, name := range names {
+			path := filepath.Join(outDir, name)
+			if !intact {
+				_ = dir.RemoveFile(path)
+				continue
+			}
+			if restoreErr := os.Rename(filepath.Join(backupDir, name), path); restoreErr != nil && !errors.Is(restoreErr, os.ErrNotExist) {
+				keepBackup = true
+				err = errors.Join(err, fmt.Errorf("export-pbt: restore previous output from %s: %w", backupDir, restoreErr))
+				return
+			}
+		}
+	}()
+	if intact {
+		for _, name := range []string{pbtMetaFileName, pbtSnapshotFileName, pbtPreimagesFileName} {
+			if err := os.Rename(filepath.Join(outDir, name), filepath.Join(backupDir, name)); err != nil {
+				return err
+			}
+		}
+	}
+	for _, name := range []string{pbtSnapshotFileName, pbtPreimagesFileName} {
+		if err := os.Rename(filepath.Join(stagingDir, name+".tmp"), filepath.Join(outDir, name)); err != nil {
+			return err
+		}
+	}
+	return dir.WriteFileAtomic(metaPath, metaBytes, 0o644)
 }
 
 func checkExportPBTStreamRoot(root common.Hash, pin exportPin, binRoot common.Hash, found bool) error {

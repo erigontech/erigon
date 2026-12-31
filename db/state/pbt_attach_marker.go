@@ -67,7 +67,7 @@ func RemovePBTAttachMarker(dirs datadir.Dirs) error {
 func RefusePBTAttachMarker(dirs datadir.Dirs) error {
 	marker, err := ReadPBTAttachMarker(dirs)
 	if err != nil {
-		return fmt.Errorf("commitment attach-pbt marker is invalid; remove only %s and rerun attach-pbt --from <published-dir>: %w", PBTAttachMarkerPath(dirs), err)
+		return fmt.Errorf("commitment attach-pbt marker is invalid; restore node snapshot files from the pre-attach backup if the swap may have started, then rerun attach-pbt --from <published-dir>: %w", err)
 	}
 	if marker == nil {
 		return nil

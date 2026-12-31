@@ -29,6 +29,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type trieTestContext struct {
@@ -108,7 +109,7 @@ func assertPersistedTrie(t *testing.T, ctx *trieTestContext, entries []Op) {
 	t.Helper()
 	ordered := append([]Op(nil), entries...)
 	sort.Slice(ordered, func(i, j int) bool { return bytes.Compare(ordered[i].Key, ordered[j].Key) < 0 })
-	wantRoot := eip8297.StateRootWithHash(entriesFromOps(ordered), eip8297.SelectedHash())
+	wantRoot := pbtfixtures.StateRootWithHash(entriesFromOps(ordered), eip8297.SelectedHash())
 
 	reopened := NewTrie(ctx)
 	gotRoot := eip8297.EmptyTreeHash
@@ -323,7 +324,7 @@ func TestTrieSerialInsertsPersistedBatches(t *testing.T) {
 	trie := NewTrie(ctx)
 	root, err := trie.Process(ops)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: first, Value: testTrieValueBytes(1)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: first, Value: testTrieValueBytes(1)}}), root)
 	require.NoError(t, trie.Verify())
 	entries := []Op{{Key: first, Value: testTrieValue(1)}}
 	assertPersistedTrie(t, ctx, entries)
@@ -332,7 +333,7 @@ func TestTrieSerialInsertsPersistedBatches(t *testing.T) {
 	trie = NewTrie(ctx)
 	root, err = trie.Process([]Op{{Key: second, Value: testTrieValue(2)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: first, Value: testTrieValueBytes(1)},
 		{Key: second, Value: testTrieValueBytes(2)},
 	}), root)
@@ -344,7 +345,7 @@ func TestTrieSerialInsertsPersistedBatches(t *testing.T) {
 	trie = NewTrie(ctx)
 	root, err = trie.Process([]Op{{Key: third, Value: testTrieValue(3)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: first, Value: testTrieValueBytes(1)},
 		{Key: second, Value: testTrieValueBytes(2)},
 		{Key: third, Value: testTrieValueBytes(3)},
@@ -361,12 +362,12 @@ func TestTrieRootForms(t *testing.T) {
 	storage := eip8297.TreeKeyStorage(bytes.Repeat([]byte{1}, 20), storageSlotKey())
 	root, err := trie.Process([]Op{{Key: account, Value: testTrieValue(1)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: account, Value: testTrieValueBytes(1)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: account, Value: testTrieValueBytes(1)}}), root)
 	entries := []Op{{Key: account, Value: testTrieValue(1)}}
 	assertPersistedTrie(t, ctx, entries)
 	root, err = trie.Process([]Op{{Key: storage, Value: testTrieValue(2)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: account, Value: testTrieValueBytes(1)},
 		{Key: storage, Value: testTrieValueBytes(2)},
 	}), root)
@@ -412,7 +413,7 @@ func TestTrieBranchInsertJoinAndNewRow(t *testing.T) {
 	trie := NewTrie(ctx)
 	root, err := trie.Process([]Op{{Key: join, Value: testTrieValue(3)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: a, Value: testTrieValueBytes(1)},
 		{Key: b, Value: testTrieValueBytes(2)},
 		{Key: storage, Value: storageValue[:]},
@@ -433,7 +434,7 @@ func TestTrieBranchInsertJoinAndNewRow(t *testing.T) {
 	trie = NewTrie(ctx)
 	root, err = trie.Process([]Op{{Key: newRow, Value: testTrieValue(4)}})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{
 		{Key: a, Value: testTrieValueBytes(1)},
 		{Key: b, Value: testTrieValueBytes(2)},
 		{Key: storage, Value: storageValue[:]},
@@ -496,7 +497,7 @@ func TestTrieProcessEmptyLoadsPersistedRoot(t *testing.T) {
 		root, err = NewTrie(ctx).Process(nil)
 	})
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot([]eip8297.Entry{{Key: key, Value: testTrieValueBytes(1)}}), root)
+	require.Equal(t, pbtfixtures.StateRoot([]pbtfixtures.Entry{{Key: key, Value: testTrieValueBytes(1)}}), root)
 }
 
 func TestTrieIncrementalRecordParity(t *testing.T) {
@@ -521,6 +522,27 @@ func TestTrieIncrementalRecordParity(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, freshRoot, incrementalRoot)
 		require.Equal(t, freshContext.records, incrementalContext.records)
+	}
+}
+
+func TestTrieArenaDropsOutlierChunksAfterResetContext(t *testing.T) {
+	ops := make([]Op, 60000)
+	for i := range ops {
+		ops[i] = Op{Key: trieCodeKey(byte(i>>16), byte(i>>8), byte(i)), Value: testTrieValue(byte(i))}
+	}
+	trie := NewTrie(newTrieTestContext())
+	_, err := trie.Process(ops)
+	require.NoError(t, err)
+	require.Greater(t, len(trie.rowChunks), 64)
+	require.Greater(t, len(trie.cellChunks), 64)
+	trie.ResetContext(newTrieTestContext())
+	require.LessOrEqual(t, len(trie.rowChunks), 64)
+	require.LessOrEqual(t, len(trie.cellChunks), 64)
+	for _, chunk := range trie.rowChunks[arenaChunkLimit:cap(trie.rowChunks)] {
+		require.Nil(t, chunk)
+	}
+	for _, chunk := range trie.cellChunks[arenaChunkLimit:cap(trie.cellChunks)] {
+		require.Nil(t, chunk)
 	}
 }
 

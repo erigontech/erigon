@@ -60,21 +60,18 @@ func TestCommitmentRebuildRunResetOnExecutedHexBinDatadir(t *testing.T) {
 
 	previousDatadir := datadirCli
 	previousChaindata := chaindata
-	previousOutput := rebuildOutputDatadir
 	previousNoHistory := noHistory
 	previousYes := yes
 	previousReset := reset
 	t.Cleanup(func() {
 		datadirCli = previousDatadir
 		chaindata = previousChaindata
-		rebuildOutputDatadir = previousOutput
 		noHistory = previousNoHistory
 		yes = previousYes
 		reset = previousReset
 	})
 	datadirCli = fixture.dirs.DataDir
 	chaindata = fixture.dirs.Chaindata
-	rebuildOutputDatadir = ""
 	noHistory = false
 	yes = true
 	reset = true

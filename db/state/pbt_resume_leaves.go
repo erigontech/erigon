@@ -27,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
@@ -34,16 +35,14 @@ import (
 )
 
 type PBinResumeOptions struct {
-	BaseTxNum       uint64
-	BaseState       []byte
-	BaseStateEnd    uint64
-	SourceRanges    [][2]uint64
-	SourceTxNum     uint64
-	Workers         int
-	PostCancun      bool
-	BytecodeRewrite bool
-	Progress        PBinResumeProgressFunc
-	GapKeys         *atomic.Uint64
+	BaseTxNum    uint64
+	BaseState    []byte
+	BaseStateEnd uint64
+	SourceRanges [][2]uint64
+	SourceTxNum  uint64
+	Workers      int
+	Progress     PBinResumeProgressFunc
+	GapKeys      *atomic.Uint64
 }
 
 type PBinResumeProgressFunc func(uint64)
@@ -118,44 +117,34 @@ func PBinResumeLeaves(ctx context.Context, at *AggregatorRoTx, opts PBinResumeOp
 }
 
 func pbinResumeValidateSource(at *AggregatorRoTx, opts PBinResumeOptions) error {
-	var hasGap bool
-	baseEnd := pbinResumeBaseEnd(opts.BaseTxNum)
+	baseEnd := pbinResumeExclusiveEnd(opts.BaseTxNum)
+	sourceEnd := pbinResumeExclusiveEnd(opts.SourceTxNum)
 	for _, domain := range [...]kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
 		domainRoTx := at.d[domain]
 		if domainRoTx == nil {
 			continue
 		}
 		for _, file := range domainRoTx.files {
-			if file.endTxNum <= baseEnd {
-				continue
+			if file.endTxNum > sourceEnd {
+				return fmt.Errorf("pbin resume: source %s file ends at txNum %d, past source txNum %d", domain, file.endTxNum, opts.SourceTxNum)
 			}
-			hasGap = true
 			if file.startTxNum == 0 && file.endTxNum > baseEnd {
 				return fmt.Errorf("pbin resume: source %s file starts at txNum 0 and spans base txNum %d", domain, opts.BaseTxNum)
 			}
 		}
 	}
-	if !hasGap {
-		return nil
-	}
-	if !opts.PostCancun {
-		return errors.New("pbin resume: gap is not entirely post-Cancun")
-	}
-	if opts.BytecodeRewrite {
-		return errors.New("pbin resume: chain has a bytecode rewrite")
-	}
 	return nil
 }
 
-func pbinResumeBaseEnd(baseTxNum uint64) uint64 {
-	if baseTxNum < ^uint64(0) {
-		return baseTxNum + 1
+func pbinResumeExclusiveEnd(txNum uint64) uint64 {
+	if txNum < ^uint64(0) {
+		return txNum + 1
 	}
-	return baseTxNum
+	return txNum
 }
 
 func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange pbinLeafAddressRange, opts PBinResumeOptions, collector *etl.Collector) error {
-	cursors, err := openPBinCursors(at, nil, true, addressRange, pbinResumeBaseEnd(opts.BaseTxNum))
+	cursors, err := openPBinCursors(at, nil, true, addressRange, pbinResumeExclusiveEnd(opts.BaseTxNum))
 	if err != nil {
 		return err
 	}
@@ -171,14 +160,9 @@ func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange p
 		if err != nil {
 			return err
 		}
-		var accountStamp, codeStamp, storageStamp uint64
+		var accountStamp, codeStamp uint64
 		var codeTouched bool
-		var accountTouched bool
-		var storageReadSlots [][]byte
-		var storageSlots [][]byte
-		storageStamps := make(map[string]uint64)
 		if cursors[0].ok && bytes.Equal(cursors[0].key, address) {
-			accountTouched = true
 			accountStamp = cursors[0].stamp
 			if err := cursors[0].advance(); err != nil {
 				return err
@@ -191,58 +175,50 @@ func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange p
 				return err
 			}
 		}
+		account, accountErr := commitmentdb.BinFeedAccountFromState(address, nil, true, false, reader)
+		if accountErr != nil {
+			return accountErr
+		}
+		headerStamp := max(accountStamp, codeStamp)
 		for cursors[2].ok && bytes.HasPrefix(cursors[2].key, address) {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
 			slot := cursors[2].key[len(address):]
 			if len(slot) > eip8297.ValueLength {
 				return fmt.Errorf("pbin resume: storage slot for address %x has length %d", address, len(slot))
 			}
-			storageReadSlots = append(storageReadSlots, bytes.Clone(slot))
 			slot32 := eip8297.RightAlign32(slot)
-			slotKey := bytes.Clone(slot32[:])
-			storageSlots = append(storageSlots, slotKey)
-			storageStamp = max(storageStamp, cursors[2].stamp)
-			storageStamps[string(slotKey)] = cursors[2].stamp
+			op := pbt.Op{Key: eip8297.TreeKeyStorage(address, slot32[:])}
+			if account.Exists {
+				op.Value = eip8297.EncodeStorageValue(cursors[2].value)
+			}
+			headerStamp = max(headerStamp, cursors[2].stamp)
+			if err := pbinResumeCollectOp(collector, op, cursors[2].stamp); err != nil {
+				return err
+			}
 			if err := cursors[2].advance(); err != nil {
 				return err
 			}
 		}
-		if !accountTouched && !codeTouched && len(storageSlots) == 0 {
-			continue
-		}
-		reader.storageAliases = make(map[string][]byte, len(storageReadSlots))
-		for _, slot := range storageReadSlots {
-			slot32 := eip8297.RightAlign32(slot)
-			normalizedKey := append(append([]byte(nil), address...), slot32[:]...)
-			rawKey := append(append([]byte(nil), address...), slot...)
-			reader.storageAliases[string(normalizedKey)] = rawKey
-		}
-		if err := pbinResumeEmitAddress(address, accountStamp, codeStamp, storageStamp, codeTouched, storageReadSlots, storageSlots, storageStamps, reader, collector); err != nil {
+		if err := pbinResumeEmitHeader(address, account, codeTouched, headerStamp, codeStamp, collector); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func pbinResumeEmitAddress(address []byte, accountStamp, codeStamp, storageStamp uint64, codeTouched bool, storageReadSlots, storageSlots [][]byte, storageStamps map[string]uint64, reader *pbinResumeStateReader, collector *etl.Collector) error {
-	account, err := commitmentdb.BinFeedAccountFromState(address, storageReadSlots, true, false, reader)
-	if err != nil {
-		return err
-	}
-	headerStamp := max(accountStamp, codeStamp, storageStamp)
+func pbinResumeEmitHeader(address []byte, account commitment.PBinFeedAccount, codeTouched bool, headerStamp, codeStamp uint64, collector *etl.Collector) error {
 	if !account.Exists {
 		for _, key := range [][]byte{
 			eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey),
 			eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey),
 			eip8297.TreeKeyAccount(address, eip8297.DelegationLeafKey),
 		} {
-			if collectErr := pbinResumeCollectOp(collector, pbt.Op{Key: key}, headerStamp); collectErr != nil {
-				return collectErr
-			}
-		}
-		for _, slot := range storageSlots {
-			treeKey := eip8297.TreeKeyStorage(address, slot)
-			if collectErr := pbinResumeCollectOp(collector, pbt.Op{Key: treeKey}, storageStamps[string(slot)]); collectErr != nil {
-				return collectErr
+			if err := pbinResumeCollectOp(collector, pbt.Op{Key: key}, headerStamp); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -274,18 +250,6 @@ func pbinResumeEmitAddress(address []byte, accountStamp, codeStamp, storageStamp
 			}
 		}
 	}
-	storageValues := make(map[string][]byte, len(account.Slots))
-	for _, slot := range account.Slots {
-		normalized := eip8297.RightAlign32(slot.Key)
-		storageValues[string(normalized[:])] = slot.Value
-	}
-	for _, slotKey := range storageSlots {
-		treeKey := eip8297.TreeKeyStorage(address, slotKey)
-		stamp := storageStamps[string(slotKey)]
-		if err := pbinResumeCollectOp(collector, pbt.Op{Key: treeKey, Value: eip8297.EncodeStorageValue(storageValues[string(slotKey)])}, stamp); err != nil {
-			return err
-		}
-	}
 	return nil
 }
 
@@ -297,10 +261,9 @@ func pbinResumeCollectOp(collector *etl.Collector, op pbt.Op, stamp uint64) erro
 }
 
 type pbinResumeStateReader struct {
-	at             *AggregatorRoTx
-	sourceTxNum    uint64
-	stepSize       uint64
-	storageAliases map[string][]byte
+	at          *AggregatorRoTx
+	sourceTxNum uint64
+	stepSize    uint64
 }
 
 func (r *pbinResumeStateReader) WithHistory() bool { return false }
@@ -308,13 +271,7 @@ func (r *pbinResumeStateReader) WithHistory() bool { return false }
 func (r *pbinResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
 
 func (r *pbinResumeStateReader) Read(domain kv.Domain, key []byte, _ uint64) ([]byte, kv.Step, error) {
-	readKey := key
-	if domain == kv.StorageDomain {
-		if alias, ok := r.storageAliases[string(key)]; ok {
-			readKey = alias
-		}
-	}
-	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, readKey, r.sourceTxNum)
+	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, r.sourceTxNum)
 	if err != nil {
 		return nil, 0, err
 	}

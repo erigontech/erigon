@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func parallelTestTrie(ctx commitment.PatriciaContext) *Trie {
@@ -42,10 +43,38 @@ func parallelTestTrie(ctx commitment.PatriciaContext) *Trie {
 	return trie
 }
 
+func TestTrieParallelRoundFailureRestoresRoot(t *testing.T) {
+	address := bytes.Repeat([]byte{0x51}, 20)
+	ops := []Op{
+		{Key: eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey), Value: testTrieValue(1)},
+		{Key: eip8297.TreeKeyStorage(address, storageSlot(64)), Value: testTrieValue(2)},
+	}
+	ctx := newTrieTestContext()
+	trie := parallelTestTrie(ctx)
+	trie.hooks.coreEncode = func(task phaseTask, _ []byte) error {
+		if task.kind == phaseJoin {
+			return fmt.Errorf("test upper write failure")
+		}
+		return nil
+	}
+	_, err := trie.ProcessParallelContext(t.Context(), ops, 2)
+	require.ErrorContains(t, err, "test upper write failure")
+	got, err := trie.RootHash()
+	require.NoError(t, err)
+	require.Equal(t, eip8297.EmptyTreeHash, got)
+
+	trie.hooks.coreEncode = nil
+	want, err := NewTrie(newTrieTestContext()).Process(ops)
+	require.NoError(t, err)
+	got, err = trie.ProcessParallelContext(t.Context(), ops, 2)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
+
 func countConcurrentTasks(trie *Trie, kind phaseTaskKind) *atomic.Int32 {
 	started := make(chan struct{})
 	var count atomic.Int32
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if task.kind != kind || op != nil {
 			return nil
 		}
@@ -88,7 +117,7 @@ func TestTrieParallelAccountChainRunsWithBucketTask(t *testing.T) {
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
 	accountStarted := make(chan struct{})
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op == nil {
 			select {
 			case <-accountStarted:
@@ -119,7 +148,7 @@ func TestTrieParallelStorageChainWaitsForBucketResult(t *testing.T) {
 	ctx := newTrieTestContext()
 	trie := parallelTestTrie(ctx)
 	var bucketFinished, chainBeforeBucket atomic.Bool
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if task.kind == phaseBucket && op != nil && op.Key[len(op.Key)-1] == 65 {
 			bucketFinished.Store(true)
 		}
@@ -151,7 +180,7 @@ func TestTrieParallelPhaseAAttributesEveryOpOnce(t *testing.T) {
 	counts := make(map[string]int)
 	var mu sync.Mutex
 	trie := parallelTestTrie(ctx)
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
 		}
@@ -191,7 +220,7 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 	encoded := make(map[string]phaseTaskKind)
 	var mu sync.Mutex
 	trie := parallelTestTrie(ctx)
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if op == nil {
 			return nil
 		}
@@ -205,7 +234,7 @@ func TestTrieParallelCoreAttribution(t *testing.T) {
 		}
 		return nil
 	}
-	trie.coreEncodeHook = func(task phaseTask, key []byte) error {
+	trie.hooks.coreEncode = func(task phaseTask, key []byte) error {
 		mu.Lock()
 		defer mu.Unlock()
 		if _, exists := encoded[string(key)]; exists {
@@ -260,7 +289,7 @@ func requireConcurrentMutations(t *testing.T, ops []Op, kind phaseTaskKind) {
 	var mu sync.Mutex
 	bothStarted := make(chan struct{})
 	trie := parallelTestTrie(ctx)
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if task.kind != kind || op == nil {
 			return nil
 		}
@@ -322,7 +351,7 @@ func TestTrieParallelRoundFailureLeavesContextUnchanged(t *testing.T) {
 	ops := []Op{{Key: account, Value: testTrieValue(2)}, {Key: storage, Value: testTrieValue(3)}}
 	sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 	trie := NewTrie(ctx)
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if task.kind == phaseJoin && op == nil {
 			return fmt.Errorf("phase B failure")
 		}
@@ -501,7 +530,7 @@ func TestTrieParallelChurnParity(t *testing.T) {
 				parallelRoot := checkBatch(ops, fmt.Sprintf("batch=%d", batch))
 				updateChurnState(state, ops)
 				entries := churnEntries(state)
-				require.Equal(t, eip8297.StateRootWithHash(entriesFromOps(entries), eip8297.SelectedHash()), parallelRoot, "batch=%d", batch)
+				require.Equal(t, pbtfixtures.StateRootWithHash(entriesFromOps(entries), eip8297.SelectedHash()), parallelRoot, "batch=%d", batch)
 				assertPersistedTrie(t, parallelContext.trieTestContext, entries)
 			}
 		})
@@ -512,7 +541,7 @@ func TestTrieParallelSkipsPlanForSmallBatch(t *testing.T) {
 	ctx := newTrieTestContext()
 	trie := NewTrie(ctx)
 	var planned atomic.Int32
-	trie.phaseHook = func(phaseTask, *Op) error {
+	trie.hooks.phase = func(phaseTask, *Op) error {
 		planned.Add(1)
 		return nil
 	}
@@ -781,7 +810,7 @@ func TestTrieParallelWipeAndRewriteAcrossPhases(t *testing.T) {
 	root, err := NewTrie(ctx).ProcessParallelContext(t.Context(), batch, 4)
 	require.NoError(t, err)
 	want := []Op{{Key: account, Value: testTrieValue(4)}, {Key: keyA, Value: testTrieValue(5)}, {Key: keyB, Value: testTrieValue(6)}}
-	require.Equal(t, eip8297.StateRoot(entriesFromOps(want)), root)
+	require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(want)), root)
 	assertPersistedTrie(t, ctx, want)
 }
 
@@ -796,7 +825,7 @@ func TestTrieParallelHeaderAndOverflowShareOneBatch(t *testing.T) {
 	ctx := newTrieTestContext()
 	root, err := NewTrie(ctx).ProcessParallelContext(t.Context(), entries, 4)
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRoot(entriesFromOps(entries)), root)
+	require.Equal(t, pbtfixtures.StateRoot(entriesFromOps(entries)), root)
 	require.NoError(t, NewTrie(ctx).Verify())
 	assertPersistedTrie(t, ctx, entries)
 }

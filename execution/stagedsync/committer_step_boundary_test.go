@@ -48,16 +48,16 @@ import (
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
-	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
-	pbt "github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 func nonceBalanceWrites(addr accounts.Address, nonce uint64, bal uint256.Int) *state.WriteSet {
@@ -162,7 +162,7 @@ func TestHandleMessage_StepBoundaryCheckpointBothCommitmentDomains(t *testing.T)
 	}
 	require.Empty(t, out)
 	require.NoError(t, doms.Flush(ctx, tx))
-	require.NoError(t, pbt.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
 	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
 		key := commitment.KeyCommitmentState
 		if domain == kv.CommitmentDomain {
@@ -173,7 +173,7 @@ func TestHandleMessage_StepBoundaryCheckpointBothCommitmentDomains(t *testing.T)
 		require.NotEmpty(t, stateBlob, "domain %s commitment state", domain)
 		var gotTxNum, gotBlockNum uint64
 		if domain == kv.CommitmentBinDomain {
-			require.NoError(t, pbt.ValidateEngineStateBlob(stateBlob))
+			require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
 			gotTxNum, gotBlockNum = commitmentdb.DecodeTxBlockNums(stateBlob)
 		} else {
 			gotTxNum, gotBlockNum = stateTxBlockNums(t, stateBlob)
@@ -217,7 +217,7 @@ func TestHandleMessage_StepBoundaryBinFeedUsesPendingState(t *testing.T) {
 	require.Equal(t, newCode.Bytes, feed.Accounts[0].Code, "step-boundary bin feed must include pending code")
 	require.Equal(t, common.Hash(newCode.Hash.Value()), feed.Accounts[0].CodeHash)
 	require.Equal(t, []commitment.PBinFeedSlot{{Key: slot[:], Value: []byte{42}}}, feed.Accounts[0].Slots)
-	want := eip8297.StateRoot(eip8297.EmbedState([][]eip8297.State{{{Address: address[:], Nonce: 1, Balance: newBalance, Code: newCode.Bytes, Slots: map[string][]byte{string(slot[:]): {42}}}}}))
+	want := pbtfixtures.StateRoot(pbtstate.EmbedState([][]pbtstate.State{{{Address: address[:], Nonce: 1, Balance: newBalance, Code: newCode.Bytes, Slots: map[string][]byte{string(slot[:]): {42}}}}}))
 	got, err := doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
 	require.NoError(t, err)
 	require.Equal(t, want[:], got, "step-boundary bin root must include pending balance")

@@ -302,19 +302,31 @@ func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers, gr
 	if err := t.beginDeferredRound(); err != nil {
 		return common.Hash{}, err
 	}
+	if t.ctx == nil || workers == 1 || len(ops) < 2 || mergeNeedsSerialBoundary(ops) {
+		return t.Process(ops)
+	}
 	if t.roundPending {
 		t.ResetContext(t.ctx)
-	}
-	if t.ctx == nil || workers == 1 || len(ops) < 2 {
-		return t.Process(ops)
 	}
 	plan, err := buildPhasePlanGrain(ops, grain)
 	if err != nil {
 		return common.Hash{}, err
 	}
+	t.roundPending = true
 	hash, err := t.processParallelPhaseA(ctx, workers, plan)
-	if err == nil {
-		t.roundPending = true
+	if err != nil {
+		t.ResetContext(t.ctx)
 	}
 	return hash, err
+}
+
+func mergeNeedsSerialBoundary(ops []Op) bool {
+	if len(ops) == 0 {
+		return false
+	}
+	if ops[0].merge != nil && ops[0].merge.kind == mergeCodeHash {
+		return true
+	}
+	last := ops[len(ops)-1].merge
+	return last != nil && last.kind == mergeBasicData
 }

@@ -28,6 +28,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -161,6 +162,19 @@ func newPBTAcceptanceChain(tb testing.TB, binary bool, dual bool, sharedCode []b
 		}
 	})
 	if err != nil {
+		tester.Close()
+		return nil, err
+	}
+	cancunTime := uint64(0)
+	commandConfig := config.Copy()
+	commandConfig.CancunTime = &cancunTime
+	if err := tester.DB.Update(tester.Ctx, func(tx kv.RwTx) error {
+		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return err
+		}
+		return rawdb.WriteChainConfig(tx, genesisHash, commandConfig)
+	}); err != nil {
 		tester.Close()
 		return nil, err
 	}

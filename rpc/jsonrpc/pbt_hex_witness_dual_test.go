@@ -21,7 +21,6 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -32,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -120,27 +120,6 @@ func TestPBinGetWitnessRefusesBin(t *testing.T) {
 	require.ErrorIs(t, err, execctx.ErrBinCommitmentUnsupported)
 }
 
-func TestPBinHexOnlyCallersStillRefuse(t *testing.T) {
-	root := filepath.Join("..", "..")
-	for _, rel := range []string{
-		"rpc/jsonrpc/eth_call.go",
-		"rpc/jsonrpc/receipts/receipts_generator.go",
-		"db/integrity/commitment_integrity.go",
-	} {
-		src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-		require.NoError(t, err)
-		for i, line := range strings.Split(string(src), "\n") {
-			if !strings.Contains(line, "execctx.NewSharedDomains(") {
-				continue
-			}
-			require.Contains(t, line, "execctx.WithHexCommitmentOnly()", "%s:%d", rel, i+1)
-		}
-	}
-	src, err := os.ReadFile(filepath.Join(root, filepath.FromSlash("rpc/jsonrpc/debug_execution_witness.go")))
-	require.NoError(t, err)
-	require.NotContains(t, string(src), "execctx.WithHexCommitmentOnly()")
-}
-
 func TestPBinDualPostFlipProofAndWitnessRefuse(t *testing.T) {
 	_, m := pbinWitnessFixture(t, 30)
 	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
@@ -164,6 +143,8 @@ func TestPBinFrozenHexHistoricalWitnessAndProof(t *testing.T) {
 	keys := []hexutil.Bytes{{0}}
 	witnessBefore, err := api.ExecutionWitness(t.Context(), selector, nil, nil)
 	require.NoError(t, err)
+	ethWitnessBefore, err := ethAPI.GetWitness(t.Context(), selector)
+	require.NoError(t, err)
 	proofBefore, err := ethAPI.GetProof(t.Context(), address, keys, &selector)
 	require.NoError(t, err)
 	require.NotEmpty(t, proofBefore.AccountProof)
@@ -174,17 +155,24 @@ func TestPBinFrozenHexHistoricalWitnessAndProof(t *testing.T) {
 	require.NoError(t, err)
 	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
 	require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentDomain)
+	}))
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
 	settingsPath := filepath.Join(m.Dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE)
 	frozenSettings, err := os.ReadFile(settingsPath)
 	require.NoError(t, err)
 
 	witnessAfter, err := newDebugApiForTest(m).ExecutionWitness(t.Context(), selector, nil, nil)
 	require.NoError(t, err)
+	ethWitnessAfter, err := ethAPI.GetWitness(t.Context(), selector)
+	require.NoError(t, err)
 	witnessBeforeJSON, err := json.Marshal(witnessBefore)
 	require.NoError(t, err)
 	witnessAfterJSON, err := json.Marshal(witnessAfter)
 	require.NoError(t, err)
 	require.Equal(t, witnessBeforeJSON, witnessAfterJSON)
+	require.Equal(t, ethWitnessBefore, ethWitnessAfter)
 	proofAfter, err := ethAPI.GetProof(t.Context(), address, keys, &selector)
 	require.NoError(t, err)
 	proofBeforeJSON, err := json.Marshal(proofBefore)

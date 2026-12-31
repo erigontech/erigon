@@ -27,13 +27,14 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/eip8297/witness"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestPBinWitnessMatchesModel(t *testing.T) {
 	pbinUseBlake3(t)
 	address := []byte{1}
 	slot := pbinResolverSlot(4096)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(1)},
 		{Key: eip8297.TreeKeyAccount([]byte{2}, eip8297.BasicDataLeafKey), Value: testTrieValueBytes(2)},
 		{Key: eip8297.TreeKeyStorage([]byte{3}, pbinResolverSlot(64)), Value: testTrieValueBytes(3)},

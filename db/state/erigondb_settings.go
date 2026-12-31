@@ -28,22 +28,6 @@ const (
 	TrieVariantHexBin = "hex+bin"
 )
 
-var ErrConversionFloor = kv.ErrConversionFloor
-
-type (
-	ConversionFloorKind  = kv.ConversionFloorKind
-	ConversionFloorError = kv.ConversionFloorError
-)
-
-const (
-	ConversionFloorBlock = kv.ConversionFloorBlock
-	ConversionFloorTx    = kv.ConversionFloorTx
-)
-
-func NewConversionFloorError(blockNum, txNum, requested uint64, kind ConversionFloorKind) error {
-	return kv.NewConversionFloorError(blockNum, txNum, requested, kind)
-}
-
 type ErigonDBSettings struct {
 	StepSize                       uint64            `toml:"step_size"`
 	StepsInFrozenFile              uint64            `toml:"steps_in_frozen_file"`
@@ -90,15 +74,10 @@ func (s *ErigonDBSettings) FrozenAt(domain kv.Domain) (uint64, bool) {
 }
 
 func (s *ErigonDBSettings) ConversionPoint() (blockNum, txNum uint64, ok bool, err error) {
-	blockSet := s != nil && s.ConversionBlockNum != nil
-	txSet := s != nil && s.ConversionTxNum != nil
-	if !blockSet && !txSet {
+	if s == nil {
 		return 0, 0, false, nil
 	}
-	if blockSet != txSet {
-		return 0, 0, false, errors.New("erigondb.toml: conversion point requires conversion_block and conversion_txnum")
-	}
-	return *s.ConversionBlockNum, *s.ConversionTxNum, true, nil
+	return kv.ResolveConversionPoint(s.ConversionBlockNum, s.ConversionTxNum)
 }
 
 func resolveTrieVariant(s *ErigonDBSettings, logger log.Logger) error {
@@ -239,17 +218,6 @@ func commitmentFileVersions(dirs datadir.Dirs) (bool, bool, error) {
 		}
 	}
 	return hasLegacy, hasV3, nil
-}
-
-func ReadErigonDBConversionPoint(dirs datadir.Dirs) (blockNum, txNum uint64, ok bool, err error) {
-	settings, err := ReadErigonDBSettings(dirs)
-	if errors.Is(err, os.ErrNotExist) {
-		return 0, 0, false, nil
-	}
-	if err != nil {
-		return 0, 0, false, err
-	}
-	return settings.ConversionPoint()
 }
 
 func ResolveErigonDBStepSize(dirs datadir.Dirs) (uint64, error) {

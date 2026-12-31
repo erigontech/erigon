@@ -19,9 +19,43 @@ package kv
 import (
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/erigontech/erigon/db/datadir"
 )
 
 var ErrConversionFloor = errors.New("conversion point floor")
+
+func ReadConversionPoint(dirs datadir.Dirs) (blockNum, txNum uint64, ok bool, err error) {
+	data, err := os.ReadFile(filepath.Join(dirs.Snap, "erigondb.toml"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	var settings struct {
+		ConversionBlockNum *uint64 `toml:"conversion_block"`
+		ConversionTxNum    *uint64 `toml:"conversion_txnum"`
+	}
+	if err := toml.Unmarshal(data, &settings); err != nil {
+		return 0, 0, false, err
+	}
+	return ResolveConversionPoint(settings.ConversionBlockNum, settings.ConversionTxNum)
+}
+
+func ResolveConversionPoint(conversionBlock, conversionTx *uint64) (blockNum, txNum uint64, ok bool, err error) {
+	if conversionBlock == nil && conversionTx == nil {
+		return 0, 0, false, nil
+	}
+	if conversionBlock == nil || conversionTx == nil {
+		return 0, 0, false, errors.New("erigondb.toml: conversion point requires conversion_block and conversion_txnum")
+	}
+	return *conversionBlock, *conversionTx, true, nil
+}
 
 type ConversionFloorKind string
 

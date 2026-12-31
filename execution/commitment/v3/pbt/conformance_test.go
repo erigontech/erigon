@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 func TestPBinConformancePBTState(t *testing.T) {
@@ -37,7 +38,7 @@ func TestPBinConformancePBTState(t *testing.T) {
 	require.NoError(t, eip8297.SetHashSuite(eip8297.HashBlake3))
 	for _, vector := range pbtfixtures.Binary(t).PBTState {
 		t.Run(vector.Name, func(t *testing.T) {
-			states := make([]eip8297.State, 0, len(vector.Accounts))
+			states := make([]pbtstate.State, 0, len(vector.Accounts))
 			feed := commitment.PBinFeed{Accounts: make([]commitment.PBinFeedAccount, 0, len(vector.Accounts))}
 			for addressHex, account := range vector.Accounts {
 				address := pbtfixtures.Hex(t, addressHex)
@@ -45,7 +46,7 @@ func TestPBinConformancePBTState(t *testing.T) {
 				codeHash := common.BytesToHash(pbtfixtures.Hex(t, account.CodeHash))
 				balance, err := uint256.FromHex(account.Balance)
 				require.NoError(t, err)
-				state := eip8297.State{Address: address, Nonce: account.Nonce, Balance: *balance, Code: code, Slots: make(map[string][]byte)}
+				state := pbtstate.State{Address: address, Nonce: account.Nonce, Balance: *balance, Code: code, Slots: make(map[string][]byte)}
 				feedAccount := commitment.PBinFeedAccount{Address: address, Exists: true, Nonce: account.Nonce, Balance: *balance, CodeHash: codeHash, CodeWritten: true, Code: code}
 				for slot, valueHex := range account.Storage {
 					slotBytes := uint256.MustFromDecimal(slot).Bytes32()
@@ -56,7 +57,7 @@ func TestPBinConformancePBTState(t *testing.T) {
 				states = append(states, state)
 				feed.Accounts = append(feed.Accounts, feedAccount)
 			}
-			want := eip8297.StateRootWithHash(eip8297.EmbedState([][]eip8297.State{states}), eip8297.SelectedHash())
+			want := pbtfixtures.StateRootWithHash(pbtstate.EmbedState([][]pbtstate.State{states}), eip8297.SelectedHash())
 			recorded := common.HexToHash(vector.Root)
 			ctx := newTrieTestContext()
 			got, err := NewTrie(ctx).ProcessFeed(&feed)
@@ -75,16 +76,16 @@ func TestPBinEngineMatchesSpecTrieRoots(t *testing.T) {
 	for _, vector := range pbtfixtures.Spec(t).TrieVectors {
 		t.Run(vector.Name, func(t *testing.T) {
 			ops := make([]Op, 0, len(vector.Entries))
-			entries := make([]eip8297.Entry, 0, len(vector.Entries))
+			entries := make([]pbtfixtures.Entry, 0, len(vector.Entries))
 			for _, entry := range vector.Entries {
 				key := pbtfixtures.Hex(t, entry.Key)
 				value := pbtfixtures.Hex(t, entry.Value)
 				ops = append(ops, Op{Key: key, Value: valueArray(value)})
-				entries = append(entries, eip8297.Entry{Key: key, Value: value})
+				entries = append(entries, pbtfixtures.Entry{Key: key, Value: value})
 			}
 			sort.Slice(ops, func(i, j int) bool { return bytes.Compare(ops[i].Key, ops[j].Key) < 0 })
 			want := common.HexToHash(vector.Root)
-			require.Equal(t, want, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()))
+			require.Equal(t, want, pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash()))
 			if vector.Name == "full_header_stem" {
 				t.Log("reference-only: full_header_stem carries an invalid DELEGATION marker")
 				return

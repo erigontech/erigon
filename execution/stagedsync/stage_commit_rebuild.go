@@ -51,13 +51,13 @@ func StageTrieCfg(db kv.TemporalRwDB, checkRoot, saveNewHashesToDB bool, tmpDir 
 
 var ErrInvalidStateRootHash = errors.New("invalid state root hash")
 
-func RebuildPatriciaTrieBasedOnFiles(ctx context.Context, cfg TrieCfg, squeeze bool, target state.RebuildTarget) (common.Hash, *state.RebuildReport, error) {
+func RebuildPatriciaTrieBasedOnFiles(ctx context.Context, cfg TrieCfg, squeeze bool) (common.Hash, error) {
 	txNumsReader := cfg.blockReader.TxnumReader()
-	rh, report, err := state.RebuildCommitmentFiles(ctx, cfg.db, &txNumsReader, log.New(), squeeze, target)
+	rh, err := state.RebuildCommitmentFiles(ctx, cfg.db, &txNumsReader, log.New(), squeeze)
 	if err != nil {
-		return empty.RootHash, report, err
+		return empty.RootHash, err
 	}
-	return common.BytesToHash(rh), report, err
+	return common.BytesToHash(rh), err
 }
 
 func RebuildPatriciaTrieWithHistory(ctx context.Context, cfg TrieCfg, squeeze bool) (common.Hash, error) {

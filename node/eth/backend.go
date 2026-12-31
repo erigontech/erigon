@@ -379,8 +379,6 @@ func New(
 		return nil, err
 	}
 
-	dbg.WarnHeaderStateRootCheckDisabled()
-
 	ctx, ctxCancel := context.WithCancel(context.Background())
 
 	// kv_remote architecture does blocks on stream.Send - means current architecture require unlimited amount of txs to provide good throughput
@@ -434,6 +432,11 @@ func New(
 	setDefaultMinerGasLimit(config, chainConfig)
 
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
+	preCancunConversion, err := refusePBTPreCancunGenesis(dbSettings, chainConfig, genesis.Time())
+	if err != nil {
+		rawChainDB.Close()
+		return nil, err
+	}
 	if dbSettings.TrieVariantName() == state.TrieVariantHexBin && !chainConfig.IsBinaryTrieScheduled() {
 		logger.Warn("hex+bin datadir with no binaryTrieTime: the hex root stays canonical at every block, so this node splits off when the network forks to the binary trie; schedule it with --override.binary-trie")
 	}
@@ -453,6 +456,14 @@ func New(
 	}
 	backend.blockSnapshots, backend.blockReader, backend.blockWriter = allSnapshots, blockReader, blockWriter
 	backend.chainDB = temporalDb
+	if preCancunConversion != nil {
+		allSnapshots.OptimisticalyOpenFolder()
+		if err := refusePBTPreCancunConversion(ctx, temporalDb, blockReader, chainConfig, *preCancunConversion); err != nil {
+			temporalDb.Close()
+			allSnapshots.Close()
+			return nil, err
+		}
+	}
 	if err := temporalDb.View(ctx, func(tx kv.Tx) error { return stagedsync.CheckBinaryShadowRunning(tx, chainConfig, logger) }); err != nil {
 		return nil, err
 	}
@@ -1051,6 +1062,36 @@ func refusePBTStartupMarkers(dirs datadir.Dirs, chainName string) error {
 		return err
 	}
 	return state.RefusePBTImportMarker(dirs, chainName)
+}
+
+func refusePBTPreCancunGenesis(settings *state.ErigonDBSettings, chainConfig *chain.Config, genesisTime uint64) (conversionBlock *uint64, err error) {
+	if !statecfg.ExperimentalBinCommitment || chainConfig.IsCancun(genesisTime) {
+		return nil, nil
+	}
+	blockNum, _, converted, err := settings.ConversionPoint()
+	if err != nil {
+		return nil, err
+	}
+	if !converted {
+		return nil, fmt.Errorf("binary commitment trie: genesis timestamp %d is before Cancun and erigondb.toml has no conversion point, so a destroyed contract's code would stay in the state root; convert a hex datadir at a post-Cancun block with `integration commitment convert-pbt`", genesisTime)
+	}
+	return &blockNum, nil
+}
+
+func refusePBTPreCancunConversion(ctx context.Context, db kv.RoDB, headers dbservices.HeaderReader, chainConfig *chain.Config, blockNum uint64) error {
+	return db.View(ctx, func(tx kv.Tx) error {
+		header, err := headers.HeaderByNumber(ctx, tx, blockNum)
+		if err != nil {
+			return err
+		}
+		if header == nil {
+			return fmt.Errorf("binary commitment trie: no header for conversion block %d, cannot confirm that it is at Cancun or later", blockNum)
+		}
+		if !chainConfig.IsCancun(header.Time) {
+			return fmt.Errorf("binary commitment trie: conversion block %d (timestamp %d) is before Cancun, so a destroyed contract's code would stay in the state root; convert a hex datadir at a post-Cancun block with `integration commitment convert-pbt`", blockNum, header.Time)
+		}
+		return nil
+	})
 }
 
 func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {

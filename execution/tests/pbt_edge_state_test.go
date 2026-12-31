@@ -349,7 +349,6 @@ func edgeGenesis(config *chain.Config, env *pbtEdgeEnv, tc pbtEdgeCase) *types.G
 func edgeDual(t *testing.T, tc pbtEdgeCase, oracle *pbtEdgeOracle, bal bool) []common.Hash {
 	extra := edgeExtraAlloc(tc)
 	c := newPBTForkChainWithAlloc(t, extra, bal)
-	require.NoError(t, c.m.ExecModule.ResetCurrentContext(t.Context()))
 	env := &pbtEdgeEnv{config: c.config, key: c.key, from: c.from}
 	pack := edgeGenerate(t, c.m, env, tc)
 	roots := make([]pbtBlockRoots, len(pack.Blocks))

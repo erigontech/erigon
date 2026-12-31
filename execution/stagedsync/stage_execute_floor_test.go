@@ -65,7 +65,7 @@ func TestUnwindExecutionStageConversionBlockFloor(t *testing.T) {
 	err = UnwindExecutionStage(u, s, doms, tx, context.Background(), cfg, log.New())
 	require.ErrorContains(t, err, "conversion point", "an unwind below the conversion block must name the conversion point")
 	require.ErrorIs(t, err, ErrTooDeepUnwind)
-	require.ErrorIs(t, err, state.ErrConversionFloor)
+	require.ErrorIs(t, err, kv.ErrConversionFloor)
 
 	u = &UnwindState{ID: stages.Execution, UnwindPoint: conversionBlock, CurrentBlockNumber: conversionBlock}
 	require.NoError(t, UnwindExecutionStage(u, s, doms, tx, context.Background(), cfg, log.New()), "the conversion block itself must remain unwindable")
@@ -95,7 +95,7 @@ func TestUnwindExecutionStageConversionTxFloor(t *testing.T) {
 
 	_, err = unwindDomsToBlock(context.Background(), tx, br, doms, conversionBlock, nil)
 	require.ErrorContains(t, err, "conversion point")
-	require.ErrorIs(t, err, state.ErrConversionFloor)
+	require.ErrorIs(t, err, kv.ErrConversionFloor)
 	_, err = unwindDomsToBlock(context.Background(), tx, br, doms, conversionBlock+1, nil)
 	require.NoError(t, err, "an unwind above the conversion txNum must be allowed")
 }
@@ -123,7 +123,7 @@ func TestUnwindExecutionStageConversionPointMayBeMidBlock(t *testing.T) {
 	defer doms.Close()
 	_, err = unwindDomsToBlock(context.Background(), tx, br, doms, conversionBlock-1, nil)
 	require.ErrorContains(t, err, "conversion point")
-	require.ErrorIs(t, err, state.ErrConversionFloor)
+	require.ErrorIs(t, err, kv.ErrConversionFloor)
 	_, err = unwindDomsToBlock(context.Background(), tx, br, doms, conversionBlock, nil)
 	require.NoError(t, err)
 }
@@ -143,5 +143,5 @@ func TestSyncUnwindToConversionBlockFloorIsTyped(t *testing.T) {
 	sync := New(ethconfig.Defaults.Sync, nil, nil, nil, log.New(), stages.ModeApplyingBlocks)
 	err = sync.UnwindTo(conversionBlock-1, UnwindReason{}, tx)
 	require.ErrorIs(t, err, ErrTooDeepUnwind)
-	require.ErrorIs(t, err, state.ErrConversionFloor)
+	require.ErrorIs(t, err, kv.ErrConversionFloor)
 }

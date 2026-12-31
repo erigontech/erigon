@@ -182,7 +182,7 @@ func TestRecordingState_accountExists(t *testing.T) {
 func TestRecordingStateDeleteAccountClearsModifiedCode(t *testing.T) {
 	address := common.HexToAddress("0x5600000000000000000000000000000000000000")
 	code := []byte{0x60, 0x01, 0x00}
-	rs := NewRecordingState(&fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}})
+	rs := newPBinRecordingState(&fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}})
 	require.NoError(t, rs.UpdateAccountCode(accounts.InternAddress(address), 0, accounts.InternCodeHash(crypto.Keccak256Hash(code)), code))
 	require.NoError(t, rs.DeleteAccount(accounts.InternAddress(address), nil))
 	funded := &accounts.Account{Balance: *uint256.NewInt(1)}
@@ -911,6 +911,10 @@ func TestGetWitnessV3HistoryPastBlock(t *testing.T) {
 		require.NoError(t, err, "mode %s", mode)
 		require.NotEmpty(t, result.State, "mode %s state", mode)
 		require.NotEmpty(t, result.Keys, "mode %s keys", mode)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var roundTrip ExecutionWitnessResult
+		require.NoError(t, json.Unmarshal(encoded, &roundTrip))
 		var accountKeys int
 		for _, key := range result.Keys {
 			if len(key) != len(common.Address{}) {
@@ -921,7 +925,7 @@ func TestGetWitnessV3HistoryPastBlock(t *testing.T) {
 			require.True(t, resolved, "mode %s account %x must resolve from eth_getWitness", mode, key)
 		}
 		require.NotZero(t, accountKeys, "mode %s account keys", mode)
-		root, err := ReplayExecutionWitness(result, testChain.Blocks[2], m.ChainConfig, m.Engine)
+		root, err := ReplayExecutionWitness(&roundTrip, testChain.Blocks[2], m.ChainConfig, m.Engine)
 		require.NoError(t, err, "mode %s stateless replay", mode)
 		require.Equal(t, testChain.Blocks[2].Root(), root, "mode %s post-state root", mode)
 	}
@@ -1058,11 +1062,11 @@ func TestWitnessStatelessVerifyOnlyRunsUnderAssert(t *testing.T) {
 	bad := &ExecutionWitnessResult{State: []hexutil.Bytes{{0xde, 0xad, 0xbe, 0xef}}}
 
 	dbg.AssertEnabled = false
-	require.NoError(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root()),
-		"without the gate a witness is never replayed, so a wrong one passes")
+	require.NoError(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root(), common.Hash{}))
 
+	t.Setenv("ERIGON_WITNESS_NO_VERIFY", "true")
 	dbg.AssertEnabled = true
-	require.Error(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root()),
+	require.Error(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root(), common.Hash{}),
 		"under the gate the stateless replay rejects a wrong witness")
 }
 
@@ -1170,7 +1174,7 @@ func TestExecBlockStatelesslyBalancer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			witness, block, config := balancerReplayWitness(t, tc.parentTime, tc.wantRewrite)
-			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()), block.Root())
+			root, _, err := execBlockStatelessly(witness, block, config, merge.New(ethash.NewFaker()), block.Root(), witness.headerByNumber[block.NumberU64()-1].Root)
 			require.NoError(t, err)
 			require.Equal(t, block.Root(), root)
 		})
@@ -1202,10 +1206,58 @@ func TestExecBlockStatelesslyBalancerRejectsInvalidParent(t *testing.T) {
 			header := block.Header()
 			header.ParentHash = tc.requestedHash
 			testBlock := types.NewBlockWithHeader(header, nil)
-			_, _, err := execBlockStatelessly(&testWitness, testBlock, config, merge.New(ethash.NewFaker()), testBlock.Root())
+			_, _, err := execBlockStatelessly(&testWitness, testBlock, config, merge.New(ethash.NewFaker()), testBlock.Root(), parent.Root)
 			require.ErrorIs(t, err, rules.ErrUnknownAncestor)
 		})
 	}
+}
+
+func TestNewWitnessStatelessRejectsMissingParentRoot(t *testing.T) {
+	witness, _, _ := balancerReplayWitness(t, 99, true)
+	for _, parentRoot := range []common.Hash{{}, {1}} {
+		_, err := newWitnessStateless(witness, parentRoot)
+		require.ErrorContains(t, err, "witness state has no node for parent root")
+	}
+}
+
+func TestWitnessStatelessFinalizeUnwitnessedPaths(t *testing.T) {
+	system := params.SystemAddress.Value()
+	other := common.Address{0x11}
+	untouched := accounts.NewAccount()
+	funded := accounts.NewAccount()
+	funded.Balance.SetUint64(1)
+	stateTrie := trie.NewInMemoryTrie(nil)
+	stateTrie.UpdateAccount(crypto.Keccak256(system[:]), &untouched)
+	stateTrie.UpdateAccount(crypto.Keccak256(other[:]), &funded)
+	nodes, err := stateTrie.RLPEncode()
+	require.NoError(t, err)
+	parentRoot := stateTrie.Hash()
+	witness := &ExecutionWitnessResult{}
+	for _, node := range nodes {
+		if crypto.Keccak256Hash(node) == parentRoot {
+			witness.State = append(witness.State, node)
+		}
+	}
+	finalize := func(address accounts.Address, account accounts.Account, ignore bool) (common.Hash, error) {
+		witnessCopy := *witness
+		if ignore {
+			witnessCopy.auraHistory = witnessHeaderReader{}
+		}
+		stateless, err := newWitnessStateless(&witnessCopy, parentRoot)
+		require.NoError(t, err)
+		require.NoError(t, stateless.UpdateAccountData(address, &accounts.Account{}, &account))
+		return stateless.Finalize()
+	}
+
+	root, err := finalize(params.SystemAddress, untouched, true)
+	require.NoError(t, err)
+	require.Equal(t, parentRoot, root)
+	_, err = finalize(params.SystemAddress, funded, true)
+	require.ErrorContains(t, err, "cannot apply unresolved account update")
+	_, err = finalize(params.SystemAddress, untouched, false)
+	require.ErrorContains(t, err, "cannot apply unresolved account update")
+	_, err = finalize(accounts.InternAddress(other), untouched, true)
+	require.ErrorContains(t, err, "cannot apply unresolved account update")
 }
 
 func balancerReplayWitness(t *testing.T, parentTime uint64, wantRewrite bool) (*ExecutionWitnessResult, *types.Block, *chain.Config) {
@@ -1348,7 +1400,7 @@ func TestBuildAccessedStateStopsOnCancelledContext(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(m.Ctx)
 	cancel()
-	_, _, err = api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil)
+	_, _, err = api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil, false)
 	require.ErrorIs(t, err, context.Canceled)
 }
 

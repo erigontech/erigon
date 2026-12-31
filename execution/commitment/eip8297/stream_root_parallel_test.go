@@ -30,6 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestParallelStreamRootMatchesSerial(t *testing.T) {
@@ -108,16 +109,16 @@ func TestParallelStreamRootBuildsShardsConcurrently(t *testing.T) {
 			sum, concurrent, release := parallelStreamRootGatedHash(t, streamRootHash(HashKeccak))
 			parallel, err := NewParallelStreamRoot(sum, 4)
 			require.NoError(t, err)
-			entries := make([]Entry, 0, 48)
+			entries := make([]pbtfixtures.Entry, 0, 48)
 			for shard := range 16 {
 				for leaf := range 3 {
 					position := make([]byte, test.positionBytes)
 					position[0] = byte(shard << 4)
 					position[test.positionBytes-1] = byte(leaf + 1)
-					entries = append(entries, Entry{Key: TreeKey(test.zone, position, byte(leaf)), Value: streamRootValue(byte(leaf + 1))})
+					entries = append(entries, pbtfixtures.Entry{Key: TreeKey(test.zone, position, byte(leaf)), Value: streamRootValue(byte(leaf + 1))})
 				}
 			}
-			slices.SortFunc(entries, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+			slices.SortFunc(entries, func(a, b pbtfixtures.Entry) int { return bytes.Compare(a.Key, b.Key) })
 			done := make(chan error, 1)
 			go func() {
 				for _, entry := range entries {
@@ -203,21 +204,21 @@ func TestParallelStreamRootProducerStopsAtQueueBudget(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-func parallelStreamRootSkewedEntries(count int) []Entry {
-	entries := make([]Entry, count)
+func parallelStreamRootSkewedEntries(count int) []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, count)
 	for i := range entries {
 		key := make([]byte, StorageKeyLength)
 		key[0] = StorageZone
 		binary.BigEndian.PutUint64(key[StorageKeyLength-8:], uint64(i))
 		value := streamRootValue(byte(i))
 		value[0] = 1
-		entries[i] = Entry{Key: key, Value: value}
+		entries[i] = pbtfixtures.Entry{Key: key, Value: value}
 	}
 	return entries
 }
 
-func parallelStreamRootCorpora() [][]Entry {
-	return [][]Entry{
+func parallelStreamRootCorpora() [][]pbtfixtures.Entry {
+	return [][]pbtfixtures.Entry{
 		nil,
 		parallelStreamRootEntries(1, nil, 1),
 		parallelStreamRootEntries(2, nil, 1),
@@ -227,8 +228,8 @@ func parallelStreamRootCorpora() [][]Entry {
 	}
 }
 
-func parallelStreamRootEntries(count int, prefix []byte, positionStart byte) []Entry {
-	entries := make([]Entry, count)
+func parallelStreamRootEntries(count int, prefix []byte, positionStart byte) []pbtfixtures.Entry {
+	entries := make([]pbtfixtures.Entry, count)
 	for i := range entries {
 		position := make([]byte, 32)
 		if len(prefix) == 0 {
@@ -236,22 +237,22 @@ func parallelStreamRootEntries(count int, prefix []byte, positionStart byte) []E
 		}
 		copy(position, prefix)
 		position[31] = byte(i) + positionStart
-		entries[i] = Entry{Key: TreeKey(AccountZone, position, byte(i)), Value: streamRootValue(byte(i + 1))}
+		entries[i] = pbtfixtures.Entry{Key: TreeKey(AccountZone, position, byte(i)), Value: streamRootValue(byte(i + 1))}
 	}
 	return entries
 }
 
-func parallelStreamRootZoneEntries() []Entry {
+func parallelStreamRootZoneEntries() []pbtfixtures.Entry {
 	account := TreeKey(AccountZone, bytes.Repeat([]byte{0x12}, 32), 0)
 	code := TreeKey(CodeZone, bytes.Repeat([]byte{0x34}, 32), 0)
 	storage := TreeKey(StorageZone, bytes.Repeat([]byte{0x56}, 64), 0)
-	entries := []Entry{{Key: account, Value: streamRootValue(1)}, {Key: code, Value: streamRootValue(2)}, {Key: storage, Value: streamRootValue(3)}}
+	entries := []pbtfixtures.Entry{{Key: account, Value: streamRootValue(1)}, {Key: code, Value: streamRootValue(2)}, {Key: storage, Value: streamRootValue(3)}}
 	return sortStreamEntries(entries)
 }
 
-func randomParallelStreamRootEntries(rnd *rand.Rand) []Entry {
+func randomParallelStreamRootEntries(rnd *rand.Rand) []pbtfixtures.Entry {
 	count := rnd.Intn(32)
-	entries := make([]Entry, 0, count)
+	entries := make([]pbtfixtures.Entry, 0, count)
 	seen := make(map[string]struct{}, count)
 	for len(entries) < count {
 		zone := []byte{AccountZone, CodeZone, StorageZone}[rnd.Intn(3)]
@@ -271,9 +272,9 @@ func randomParallelStreamRootEntries(rnd *rand.Rand) []Entry {
 		if bytes.Equal(value, make([]byte, ValueLength)) {
 			value[0] = 1
 		}
-		entries = append(entries, Entry{Key: key, Value: value})
+		entries = append(entries, pbtfixtures.Entry{Key: key, Value: value})
 	}
-	slices.SortFunc(entries, func(a, b Entry) int { return bytes.Compare(a.Key, b.Key) })
+	slices.SortFunc(entries, func(a, b pbtfixtures.Entry) int { return bytes.Compare(a.Key, b.Key) })
 	return entries
 }
 

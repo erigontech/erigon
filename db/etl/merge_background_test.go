@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"io"
 	"math/rand"
 	"os"
 	"runtime"
@@ -69,7 +71,7 @@ func TestMergeInBackgroundEmptyAndSingleProvider(t *testing.T) {
 func TestMergeInBackgroundLoadError(t *testing.T) {
 	collector := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(4*1024), log.New()).MergeInBackground(true)
 	defer collector.Close()
-	for i := range 5000 {
+	for i := range 8 * mergeBatchEntries {
 		require.NoError(t, collector.Collect([]byte{byte(i >> 8), byte(i)}, []byte{byte(i)}))
 	}
 	want := errors.New("load failed")
@@ -183,17 +185,16 @@ func TestBackgroundRetainedSlices(t *testing.T) {
 				}
 				t.Run(name, func(t *testing.T) {
 					collector, _ := backgroundMergeCollector(t, 6*mergeBatchEntries, disk, background)
-					var firstKey, firstValue []byte
+					var keys, values [][]byte
 					err := backgroundMergeLoad(collector, merged, func(k, v []byte) error {
-						if firstKey == nil {
-							firstKey, firstValue = k, v
-						}
+						keys, values = append(keys, k), append(values, v)
 						return nil
 					}, TransformArgs{})
 					require.NoError(t, err)
-					gotKey, gotValue := binary.BigEndian.Uint64(firstKey), binary.BigEndian.Uint64(firstValue)
-					if gotKey != 0 || gotValue != 0 {
-						t.Errorf("retained row changed after six batches: key=%d value=%d; want key=0 value=0", gotKey, gotValue)
+					require.Len(t, keys, 6*mergeBatchEntries)
+					for i := range keys {
+						require.Equal(t, uint64(i), binary.BigEndian.Uint64(keys[i]))
+						require.Equal(t, uint64(i), binary.BigEndian.Uint64(values[i]))
 					}
 				})
 			}
@@ -232,25 +233,109 @@ func (p *backgroundFailingProvider) Next() ([]byte, []byte, error) {
 
 func TestBackgroundProviderErrorPrefix(t *testing.T) {
 	readErr := errors.New("provider read failed")
-	for _, background := range []bool{false, true} {
-		name := "serial"
-		if background {
-			name = "background"
-		}
-		t.Run(name, func(t *testing.T) {
-			collector, dir := backgroundMergeCollector(t, 20, true, background)
-			collector.dataProviders[0] = &backgroundFailingProvider{dataProvider: collector.dataProviders[0], failAt: 11, err: readErr}
-			loads := 0
-			err := backgroundMergeLoad(collector, false, func(_, _ []byte) error { loads++; return nil }, TransformArgs{})
-			require.ErrorIs(t, err, readErr)
-			collector.Close()
-			files, listErr := os.ReadDir(dir)
-			require.NoError(t, listErr)
-			require.Empty(t, files)
-			if loads != 10 {
-				t.Errorf("valid rows delivered before provider error: got %d; want 10", loads)
+	for _, failAt := range []int{1, 11} {
+		for _, background := range []bool{false, true} {
+			name := "serial"
+			if background {
+				name = "background"
 			}
+			t.Run(fmt.Sprintf("%s/read%d", name, failAt), func(t *testing.T) {
+				collector, dir := backgroundMergeCollector(t, 20, true, background)
+				collector.dataProviders[0] = &backgroundFailingProvider{dataProvider: collector.dataProviders[0], failAt: failAt, err: readErr}
+				loads := 0
+				var err error
+				require.NotPanics(t, func() {
+					err = backgroundMergeLoad(collector, false, func(_, _ []byte) error { loads++; return nil }, TransformArgs{})
+				})
+				require.ErrorIs(t, err, readErr)
+				collector.Close()
+				files, listErr := os.ReadDir(dir)
+				require.NoError(t, listErr)
+				require.Empty(t, files)
+				require.Equal(t, failAt-1, loads, "valid rows delivered before provider error")
+			})
+		}
+	}
+}
+
+type duplicateTailProvider struct {
+	dataProvider
+	key, value []byte
+	tail, read int
+	inTail     chan struct{}
+}
+
+func (p *duplicateTailProvider) Next() ([]byte, []byte, error) {
+	k, v, err := p.dataProvider.Next()
+	if !errors.Is(err, io.EOF) {
+		p.key, p.value = bytes.Clone(k), bytes.Clone(v)
+		return k, v, err
+	}
+	if p.read == p.tail {
+		return nil, nil, io.EOF
+	}
+	if p.read == 0 {
+		close(p.inTail)
+	}
+	p.read++
+	return p.key, p.value, nil
+}
+
+func TestBackgroundLoadErrorStopsDuplicateTail(t *testing.T) {
+	for name, buffer := range map[string]Buffer{
+		"oldest": NewOldestEntryBuffer(BufferOptimalSize),
+		"append": NewAppendBuffer(BufferOptimalSize),
+	} {
+		t.Run(name, func(t *testing.T) {
+			collector := NewCollector(t.Name(), t.TempDir(), buffer, log.New()).MergeInBackground(true)
+			defer collector.Close()
+			for i := range 2 * mergeBatchEntries {
+				var row [8]byte
+				binary.BigEndian.PutUint64(row[:], uint64(i))
+				require.NoError(t, collector.Collect(row[:], row[:]))
+			}
+			require.NoError(t, collector.Flush())
+			provider := &duplicateTailProvider{dataProvider: collector.dataProviders[0], tail: 1 << 22, inTail: make(chan struct{})}
+			collector.dataProviders[0] = provider
+			want := errors.New("load failed")
+			err := backgroundMergeLoad(collector, false, func(_, _ []byte) error {
+				<-provider.inTail
+				return want
+			}, TransformArgs{})
+			require.ErrorIs(t, err, want)
+			require.Less(t, provider.read, provider.tail, "producer drained the duplicate tail after the consumer failed")
 		})
+	}
+}
+
+func TestBackgroundNilAndEmptyRows(t *testing.T) {
+	empty, _ := backgroundMergeCollector(t, 0, false, true)
+	require.NoError(t, empty.Collect([]byte{}, []byte{}))
+	require.NoError(t, backgroundMergeLoad(empty, false, func(k, v []byte) error {
+		require.NotNil(t, k)
+		require.NotNil(t, v)
+		return nil
+	}, TransformArgs{}))
+
+	want := []mergeTestEntry{{value: []byte{1}}, {key: []byte{}}, {key: []byte{1}, value: []byte{}}}
+	for _, disk := range []bool{false, true} {
+		for _, background := range []bool{false, true} {
+			t.Run(fmt.Sprintf("disk=%t/background=%t", disk, background), func(t *testing.T) {
+				collector, _ := backgroundMergeCollector(t, 0, false, background)
+				for _, row := range want {
+					require.NoError(t, collector.Collect(row.key, row.value))
+				}
+				if disk {
+					require.NoError(t, collector.Flush())
+				}
+				var got []mergeTestEntry
+				require.NoError(t, backgroundMergeLoad(collector, false, func(k, v []byte) error {
+					got = append(got, mergeTestEntry{bytes.Clone(k), bytes.Clone(v)})
+					return nil
+				}, TransformArgs{}))
+				require.Equal(t, want, got)
+			})
+		}
 	}
 }
 
@@ -304,9 +389,8 @@ func TestBackgroundCancellationAfterMerge(t *testing.T) {
 					}
 					return nil
 				}, TransformArgs{Quit: ctx.Done()})
-				if !errors.Is(err, common.ErrStopped) {
-					t.Errorf("cancellation after first load: got err=%v loads=%d; want ErrStopped (serial loads=1023)", err, loads)
-				}
+				require.ErrorIs(t, err, common.ErrStopped)
+				require.Equal(t, 1023, loads)
 			})
 		}
 	}

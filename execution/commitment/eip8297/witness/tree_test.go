@@ -27,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func newPBinEmptyTree() *PBinTree {
@@ -39,13 +40,13 @@ func TestPBinTreeRandomLeafSets(t *testing.T) {
 		tree := newPBinEmptyTree()
 		for index, entry := range entries {
 			require.NoError(t, tree.Put(entry.Key, entry.Value))
-			wantAfter := eip8297.StateRootWithHash(entries[:index+1], func(preimage []byte) common.Hash {
+			wantAfter := pbtfixtures.StateRootWithHash(entries[:index+1], func(preimage []byte) common.Hash {
 				sum := blake3.Sum256(preimage)
 				return common.Hash(sum)
 			})
 			require.Equal(t, wantAfter, tree.RootHash(), "incremental root comparison at %d", index)
 		}
-		want := eip8297.StateRootWithHash(entries, func(preimage []byte) common.Hash {
+		want := pbtfixtures.StateRootWithHash(entries, func(preimage []byte) common.Hash {
 			sum := blake3.Sum256(preimage)
 			return common.Hash(sum)
 		})
@@ -61,7 +62,7 @@ func TestPBinTreeLazyReadsAndOperations(t *testing.T) {
 	key1 := eip8297.TreeKeyAccount(address, 1)
 	storage := eip8297.TreeKeyStorage(address, pbinSlot(64))
 	otherKey := eip8297.TreeKeyAccount(other, 0)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: key0, Value: pbinValueBytes(1)},
 		{Key: key1, Value: pbinValueBytes(2)},
 		{Key: storage, Value: pbinValueBytes(3)},
@@ -80,7 +81,7 @@ func TestPBinTreeLazyReadsAndOperations(t *testing.T) {
 	require.NoError(t, tree.Put(otherKey, pbinValueBytes(5)))
 	require.NoError(t, tree.Delete(storage))
 	require.NoError(t, tree.Delete(key1))
-	wantEntries := []eip8297.Entry{{Key: key0, Value: pbinValueBytes(4)}, {Key: otherKey, Value: pbinValueBytes(5)}}
+	wantEntries := []pbtfixtures.Entry{{Key: key0, Value: pbinValueBytes(4)}, {Key: otherKey, Value: pbinValueBytes(5)}}
 	require.Equal(t, pbinReferenceRoot(wantEntries), tree.RootHash())
 }
 
@@ -92,7 +93,7 @@ func TestPBinTreeGroupShapeTransitions(t *testing.T) {
 	require.NoError(t, tree.Put(key0, pbinValueBytes(1)))
 	require.NoError(t, tree.Put(key1, pbinValueBytes(2)))
 	require.NoError(t, tree.Delete(key0))
-	require.Equal(t, pbinReferenceRoot([]eip8297.Entry{{Key: key1, Value: pbinValueBytes(2)}}), tree.RootHash())
+	require.Equal(t, pbinReferenceRoot([]pbtfixtures.Entry{{Key: key1, Value: pbinValueBytes(2)}}), tree.RootHash())
 }
 
 func TestPBinTreeCollapseRehashesGroup(t *testing.T) {
@@ -100,16 +101,16 @@ func TestPBinTreeCollapseRehashesGroup(t *testing.T) {
 	key0 := eip8297.TreeKeyAccount([]byte{4}, 0)
 	key1 := eip8297.TreeKeyAccount([]byte{5}, 0)
 	key2 := eip8297.TreeKeyAccount([]byte{5}, 1)
-	tree, _ := pbinLazyTree(t, []eip8297.Entry{{Key: key0, Value: pbinValueBytes(1)}, {Key: key1, Value: pbinValueBytes(2)}, {Key: key2, Value: pbinValueBytes(3)}})
+	tree, _ := pbinLazyTree(t, []pbtfixtures.Entry{{Key: key0, Value: pbinValueBytes(1)}, {Key: key1, Value: pbinValueBytes(2)}, {Key: key2, Value: pbinValueBytes(3)}})
 	require.NoError(t, tree.Delete(key0))
-	require.Equal(t, pbinReferenceRoot([]eip8297.Entry{{Key: key1, Value: pbinValueBytes(2)}, {Key: key2, Value: pbinValueBytes(3)}}), tree.RootHash())
+	require.Equal(t, pbinReferenceRoot([]pbtfixtures.Entry{{Key: key1, Value: pbinValueBytes(2)}, {Key: key2, Value: pbinValueBytes(3)}}), tree.RootHash())
 }
 
 func TestPBinTreeAccountDeletionStopsAtOverflowCutPoint(t *testing.T) {
 	pbinUseBlake3(t)
 	address := []byte{6}
 	other := []byte{7}
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address, 0), Value: pbinValueBytes(1)},
 		{Key: eip8297.TreeKeyAccount(address, 1), Value: pbinValueBytes(2)},
 		{Key: eip8297.TreeKeyStorage(address, pbinSlot(64)), Value: pbinValueBytes(3)},
@@ -119,7 +120,7 @@ func TestPBinTreeAccountDeletionStopsAtOverflowCutPoint(t *testing.T) {
 	}
 	tree, calls := pbinLazyTree(t, entries)
 	require.NoError(t, tree.DeleteAccount(address))
-	require.Equal(t, pbinReferenceRoot([]eip8297.Entry{{Key: eip8297.TreeKeyAccount(other, 0), Value: pbinValueBytes(5)}}), tree.RootHash())
+	require.Equal(t, pbinReferenceRoot([]pbtfixtures.Entry{{Key: eip8297.TreeKeyAccount(other, 0), Value: pbinValueBytes(5)}}), tree.RootHash())
 	var cache eip8297.DigestCache
 	cut := eip8297.PathFromBytes(cache.AccountStoragePrefix(address))
 	for encoded := range calls {
@@ -137,7 +138,7 @@ func TestPBinTreeCreatedSurvivorIsNotResolvedAgain(t *testing.T) {
 	keyA := pbinSyntheticAccountKey(0x00)
 	keyB := pbinSyntheticAccountKey(0x80)
 	keyC := pbinSyntheticAccountKey(0xc0)
-	tree, calls := pbinLazyTree(t, []eip8297.Entry{{Key: keyA, Value: pbinValueBytes(1)}, {Key: keyB, Value: pbinValueBytes(2)}})
+	tree, calls := pbinLazyTree(t, []pbtfixtures.Entry{{Key: keyA, Value: pbinValueBytes(1)}, {Key: keyB, Value: pbinValueBytes(2)}})
 	_, ok, err := tree.Read(keyA)
 	require.NoError(t, err)
 	require.True(t, ok)
@@ -181,7 +182,22 @@ func TestPBinTreeChecksPointersAndGroupPositions(t *testing.T) {
 	require.ErrorContains(t, err, "group position")
 }
 
-func pbinLazyTree(t *testing.T, entries []eip8297.Entry) (*PBinTree, map[string]int) {
+func TestPBinTreeRejectsBranchPrefixAtKeyEnd(t *testing.T) {
+	pbinUseBlake3(t)
+	key := eip8297.TreeKeyAccount(make([]byte, 20), eip8297.BasicDataLeafKey)
+	prefix := eip8297.PathFromBytes(key)
+	left, right := common.Hash{1}, common.Hash{2}
+	blob, err := PBinEncodeBranch(&prefix, &left, &right)
+	require.NoError(t, err)
+	root, err := PBinHashBlob(blob)
+	require.NoError(t, err)
+	tree, err := NewPBinTree(root, func([]byte) ([]byte, error) { return blob, nil })
+	require.NoError(t, err)
+	_, _, err = tree.Read(key)
+	require.ErrorContains(t, err, "branch prefix reaches the key path end")
+}
+
+func pbinLazyTree(t *testing.T, entries []pbtfixtures.Entry) (*PBinTree, map[string]int) {
 	t.Helper()
 	eager := newPBinEmptyTree()
 	for _, entry := range entries {
@@ -242,8 +258,8 @@ func PBinHashBlobMust(blob []byte) common.Hash {
 	return hash
 }
 
-func pbinReferenceRoot(entries []eip8297.Entry) common.Hash {
-	return eip8297.StateRootWithHash(entries, func(preimage []byte) common.Hash {
+func pbinReferenceRoot(entries []pbtfixtures.Entry) common.Hash {
+	return pbtfixtures.StateRootWithHash(entries, func(preimage []byte) common.Hash {
 		sum := blake3.Sum256(preimage)
 		return common.Hash(sum)
 	})
@@ -261,26 +277,26 @@ func pbinSyntheticAccountKey(seed byte) []byte {
 	return key
 }
 
-func pbinTreeTestEntries() [][]eip8297.Entry {
+func pbinTreeTestEntries() [][]pbtfixtures.Entry {
 	rng := rand.New(rand.NewSource(0x8297))
-	entries := make([][]eip8297.Entry, 0, 3)
+	entries := make([][]pbtfixtures.Entry, 0, 3)
 	for range 3 {
-		var current []eip8297.Entry
+		var current []pbtfixtures.Entry
 		for group, count := range []int{1, 2, 17, 64, 128, 256} {
 			address := make([]byte, 20)
 			rng.Read(address)
 			for sub := range count {
 				value := make([]byte, eip8297.ValueLength)
 				rng.Read(value)
-				current = append(current, eip8297.Entry{
+				current = append(current, pbtfixtures.Entry{
 					Key:   eip8297.TreeKeyAccount(address, byte(sub)),
 					Value: value,
 				})
 			}
 			if group == 0 {
 				current = append(current,
-					eip8297.Entry{Key: eip8297.TreeKeyStorage(address, pbinSlot(64)), Value: pbinValue(rng)},
-					eip8297.Entry{Key: eip8297.TreeKeyCodeChunk(pbinHash(1), 0), Value: pbinValue(rng)},
+					pbtfixtures.Entry{Key: eip8297.TreeKeyStorage(address, pbinSlot(64)), Value: pbinValue(rng)},
+					pbtfixtures.Entry{Key: eip8297.TreeKeyCodeChunk(pbinHash(1), 0), Value: pbinValue(rng)},
 				)
 			}
 		}

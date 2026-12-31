@@ -34,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 )
@@ -200,14 +201,14 @@ func requirePBinLeafStreamRoot(t *testing.T, leaves []state.PBinLeaf) {
 	t.Helper()
 	builder, err := eip8297.NewStreamRootBuilder(eip8297.SelectedHash())
 	require.NoError(t, err)
-	entries := make([]eip8297.Entry, 0, len(leaves))
+	entries := make([]pbtfixtures.Entry, 0, len(leaves))
 	for _, leaf := range leaves {
-		entries = append(entries, eip8297.Entry{Key: leaf.Key, Value: leaf.Value})
+		entries = append(entries, pbtfixtures.Entry{Key: leaf.Key, Value: leaf.Value})
 		require.NoError(t, builder.Add(leaf.Key, leaf.Value))
 	}
 	root, err := builder.RootHash()
 	require.NoError(t, err)
-	require.Equal(t, eip8297.StateRootWithHash(entries, eip8297.SelectedHash()), root)
+	require.Equal(t, pbtfixtures.StateRootWithHash(entries, eip8297.SelectedHash()), root)
 }
 
 func pbinLeafStreamAssertLeaves(t *testing.T, leaves []state.PBinLeaf) {

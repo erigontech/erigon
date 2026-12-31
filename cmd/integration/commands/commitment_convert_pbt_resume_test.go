@@ -38,6 +38,7 @@ import (
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	chainpkg "github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/stretchr/testify/require"
 )
@@ -225,6 +226,15 @@ func TestPBTEmptyOutputRefusalPreservesDirectory(t *testing.T) {
 }
 
 func TestPBTBytecodeRewriteRefusalPreservesOutput(t *testing.T) {
+	requirePBTResumeChainRefusal(t, func(config *chainpkg.Config) { config.ChainName = "gnosis" }, "bytecode rewrite")
+}
+
+func TestPBTResumePreCancunRefusalPreservesOutput(t *testing.T) {
+	requirePBTResumeChainRefusal(t, func(config *chainpkg.Config) { config.CancunTime = nil }, "is before Cancun")
+}
+
+func requirePBTResumeChainRefusal(t *testing.T, edit func(*chainpkg.Config), want string) {
+	t.Helper()
 	source, output := pbtResumeFixture(t, 1, false, false)
 	db := dbCfg(dbcfg.ChainDB, source.Tester.Dirs.Chaindata).MustOpen()
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
@@ -236,15 +246,15 @@ func TestPBTBytecodeRewriteRefusalPreservesOutput(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		config.ChainName = "gnosis"
+		edit(config)
 		return rawdb.WriteChainConfig(tx, hash, config)
 	}))
 	db.Close()
 	before := domainFileNames(t, datadir.Open(output).SnapDomain)
 	err := convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New(), pbtConvertHooks{resume: true, workers: 1})
-	require.ErrorContains(t, err, "bytecode rewrite")
+	require.ErrorContains(t, err, want)
 	after := domainFileNames(t, datadir.Open(output).SnapDomain)
-	require.Equal(t, before, after, "bytecode-rewrite refusal changed the output domain file list: before=%d after=%d", len(before), len(after))
+	require.Equal(t, before, after, "refusal changed the output domain file list: before=%d after=%d", len(before), len(after))
 }
 
 func pbtResumeFixture(t *testing.T, frozen uint64, mergeBase, mergeSource bool) (*execmoduletester.PBTAcceptanceChain, string) {

@@ -38,19 +38,24 @@ var errOperationOrder = fmt.Errorf("operation list must be sorted by key with at
 
 func Drop(prefix []byte) Op { return Op{Drop: bytes.Clone(prefix)} }
 
+type trieHooks struct {
+	phase        func(phaseTask, *Op) error
+	join         func(phaseTask, commitment.PatriciaContext) error
+	coreEncode   func(phaseTask, []byte) error
+	coreActivity func(bool)
+	fold         func(*rowNode)
+	hash         func([]byte)
+}
+
 type Trie struct {
 	ctx                   commitment.PatriciaContext
 	ctxFactory            commitment.TrieContextFactory
 	phaseBase             commitment.PatriciaContext
-	phaseHook             func(phaseTask, *Op) error
-	joinHook              func(phaseTask, commitment.PatriciaContext) error
+	hooks                 trieHooks
 	deferUpdates          bool
 	deferred              [][]commitment.BranchDelta
 	deferredRoot          []byte
 	deferredRootSet       bool
-	coreEncodeHook        func(phaseTask, []byte) error
-	coreActivityHook      func(bool)
-	foldHook              func([]byte)
 	coreTask              *phaseTask
 	ownedPrefix           *eip8297.Bitpath
 	suppressRoot          bool
@@ -77,9 +82,7 @@ type Trie struct {
 	bucketDirty           map[string][]byte
 	deltas                []commitment.BranchDelta
 	roundPrev             map[string][]byte
-	originalLeaves        map[string]*Cell
-	droppedLeafKeys       map[string]struct{}
-	mergeCreatedStems     map[string]struct{}
+	pendingExistingBasic  []byte
 	verifiedBucketKeys    map[string]struct{}
 	verifiedChains        map[string]verifiedChain
 	verifyProgress        func([]byte)
@@ -91,17 +94,24 @@ type Trie struct {
 	verifyTaskRows        uint64
 	verifyTaskBytes       uint64
 	verifyTaskLoaded      bool
+	verifyHeldRows        uint64
+	verifyHeldBytes       uint64
+	verifyRowByteLimit    uint64
+	verifyNext            func() ([]byte, []byte, bool)
+	verifyStop            func()
+	verifyStreamKey       []byte
+	verifyStreamErr       error
 	verifyReferencedKeys  uint64
 	verifyStats           *VerifyStats
+	verifyMemory          *VerifyMemory
 }
 
 func NewTrie(ctx commitment.PatriciaContext) *Trie {
 	return &Trie{
-		ctx:               ctx,
-		rows:              make(map[string]*rowNode),
-		dirtyRows:         make(map[string]*rowNode),
-		bucketDirty:       make(map[string][]byte),
-		mergeCreatedStems: make(map[string]struct{}),
+		ctx:         ctx,
+		rows:        make(map[string]*rowNode),
+		dirtyRows:   make(map[string]*rowNode),
+		bucketDirty: make(map[string][]byte),
 	}
 }
 
@@ -110,7 +120,8 @@ func (t *Trie) SetVerifyProgress(progress func([]byte)) {
 }
 
 func (t *Trie) Reset() {
-	t.mergeCreatedStems = make(map[string]struct{})
+	t.rowChunks = nil
+	t.cellChunks = nil
 	t.deferredRoot, t.deferredRootSet = nil, false
 	t.ResetContext(t.ctx)
 }
@@ -172,7 +183,7 @@ func newSubtreeTrie(ctx commitment.PatriciaContext, prefix eip8297.Bitpath, desc
 
 func (t *Trie) SetTrieContextFactory(factory commitment.TrieContextFactory) { t.ctxFactory = factory }
 
-func (t *Trie) SetCoreActivityHook(hook func(bool)) { t.coreActivityHook = hook }
+func (t *Trie) SetCoreActivityHook(hook func(bool)) { t.hooks.coreActivity = hook }
 
 func (t *Trie) SetDeferCommitmentUpdates(deferUpdates bool) { t.deferUpdates = deferUpdates }
 
@@ -208,14 +219,11 @@ func (t *Trie) deferBaseWrites() bool {
 }
 
 func (t *Trie) foldRowResult(row *rowNode) (FoldResult, error) {
-	if t.foldHook != nil {
-		t.foldHook(row.key)
-	}
-	if foldRefHook != nil {
-		foldRefHook(row.refs != nil)
+	if t.hooks.fold != nil {
+		t.hooks.fold(row)
 	}
 	record := row.record()
-	node, err := foldRowWithRefs(row.path, &record, row)
+	node, err := foldRowWithRefs(row.path, &record, row, t.hooks.hash)
 	if err != nil {
 		return FoldResult{}, err
 	}
@@ -243,11 +251,21 @@ func (t *Trie) ResetContext(ctx commitment.PatriciaContext) {
 		t.dirtyRows = make(map[string]*rowNode)
 	}
 	t.routingRows = t.routingRows[:0]
+	if len(t.rowChunks) > arenaChunkLimit {
+		clear(t.rowChunks[arenaChunkLimit:])
+		t.rowChunks = t.rowChunks[:arenaChunkLimit]
+	}
 	for _, chunk := range t.rowChunks {
+		clear(chunk.rows)
 		chunk.used = 0
 	}
 	t.rowChunkIndex = 0
+	if len(t.cellChunks) > arenaChunkLimit {
+		clear(t.cellChunks[arenaChunkLimit:])
+		t.cellChunks = t.cellChunks[:arenaChunkLimit]
+	}
 	for _, chunk := range t.cellChunks {
+		clear(chunk.cells)
 		chunk.used = 0
 	}
 	t.cellChunkIndex = 0
@@ -257,11 +275,7 @@ func (t *Trie) ResetContext(ctx commitment.PatriciaContext) {
 	}
 	t.deltas = nil
 	t.roundPrev = nil
-	t.originalLeaves = nil
-	t.droppedLeafKeys = nil
-	if t.mergeCreatedStems == nil {
-		t.mergeCreatedStems = make(map[string]struct{})
-	}
+	t.pendingExistingBasic = nil
 }
 
 func (t *Trie) rootRecordKey() []byte {
@@ -279,6 +293,12 @@ func (t *Trie) rootRecordPath() eip8297.Bitpath {
 }
 
 func (t *Trie) Process(ops []Op) (common.Hash, error) {
+	success := false
+	defer func() {
+		if !success {
+			t.pendingExistingBasic = nil
+		}
+	}()
 	if t.ctx == nil {
 		return common.Hash{}, fmt.Errorf("nil Patricia context")
 	}
@@ -286,7 +306,11 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	if t.roundPending {
+		pending := t.pendingExistingBasic
 		t.ResetContext(t.ctx)
+		if len(ops) != 0 {
+			t.pendingExistingBasic = pending
+		}
 	}
 	if err := validateOps(ops); err != nil {
 		return common.Hash{}, err
@@ -296,12 +320,6 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 		t.roundPrev = make(map[string][]byte)
 	} else {
 		clear(t.roundPrev)
-	}
-	clear(t.originalLeaves)
-	if t.droppedLeafKeys == nil {
-		t.droppedLeafKeys = make(map[string]struct{})
-	} else {
-		clear(t.droppedLeafKeys)
 	}
 	if t.bucketDirty == nil {
 		t.bucketDirty = make(map[string][]byte)
@@ -320,6 +338,9 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 		op.Key = bytes.Clone(op.Key)
 		if err := t.coreApply(&op); err != nil {
 			return common.Hash{}, err
+		}
+		if op.merge == nil {
+			t.pendingExistingBasic = nil
 		}
 		var err error
 		switch {
@@ -364,7 +385,12 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 	if t.deferBaseWrites() && len(t.deltas) != 0 {
 		t.keepDeferred([][]commitment.BranchDelta{slices.Clone(t.deltas)})
 	}
-	return t.rootHash()
+	root, err := t.rootHash()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	success = true
+	return root, nil
 }
 
 func (t *Trie) RootHash() (common.Hash, error) {
@@ -388,12 +414,12 @@ func (t *Trie) rootHash() (common.Hash, error) {
 	}
 	switch t.root.form {
 	case LeafRoot:
-		return leafHash(&t.root.leaf), nil
+		return leafHash(&t.root.leaf, t.hooks.hash), nil
 	case ExtRoot:
-		return branchHash(&t.root.self, &t.root.left, &t.root.right), nil
+		return branchHash(&t.root.self, &t.root.left, &t.root.right, t.hooks.hash), nil
 	case RowRoot:
 		record := t.root.row.record()
-		return Fold(t.rootRecordKey(), &record)
+		return fold(t.rootRecordKey(), &record, t.hooks.hash)
 	default:
 		return common.Hash{}, fmt.Errorf("unknown root form %d", t.root.form)
 	}

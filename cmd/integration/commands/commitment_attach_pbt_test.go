@@ -179,13 +179,26 @@ func TestAttachPBTRejectsHistorySpanningPointWithoutMutation(t *testing.T) {
 	require.Equal(t, before, snapshotTree(t, source.DataDir))
 }
 
+func TestAttachPBTRefusesLockedDatadirWithoutMutation(t *testing.T) {
+	configurePBTAttachTest(t, commitment.PBinHashBlake3)
+	source, published, _ := publishPBTTestSource(t)
+	setExecutionProgress(t, source.Chaindata, 1)
+	unlock, err := datadir.Open(source.DataDir).TryFlock()
+	require.NoError(t, err)
+	defer unlock()
+	before := snapshotTree(t, source.DataDir)
+	err = attachPBT(t.Context(), source.DataDir, published, "", log.New())
+	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+	require.Equal(t, before, snapshotTree(t, source.DataDir))
+}
+
 func TestAdoptPBTFilesRemovesSupersededNodeFiles(t *testing.T) {
 	node, published := newPBTAttachFileTrees(t, true)
 	superseded := []string{"v1.0-commitment-bin.0-4.kv", "v1.0-commitment-bin.0-2.kv", "v1.0-accounts.0-4.kv", "v1.0-accounts.0-2.kv"}
 	for _, name := range superseded {
 		require.NoError(t, os.WriteFile(filepath.Join(node.SnapDomain, name), []byte("node"), 0o644))
 	}
-	require.NoError(t, adoptPBTFiles(node, published, 8, 7))
+	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
 	for _, name := range superseded {
 		_, err := os.Stat(filepath.Join(node.SnapDomain, name))
 		require.ErrorIs(t, err, os.ErrNotExist, name)
@@ -199,7 +212,7 @@ func TestAdoptPBTFilesReplacesStateAndCommitmentFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-receipt.2-3.v"), []byte("past"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-rcache.2-3.v"), []byte("past"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapIdx, "v1.0-logtopics.2-3.ef"), []byte("past"), 0o644))
-	require.NoError(t, adoptPBTFiles(node, published, 8, 7))
+	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
 	_, err := os.Stat(filepath.Join(node.SnapDomain, "v1.0-accounts.1-2.kv"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 	_, err = os.Stat(filepath.Join(node.SnapDomain, "v1.0-receipt.2-3.kv"))
@@ -851,6 +864,8 @@ func newPBTAttachRemedyFixture(t *testing.T, stepSize, sourceTx, nodeFileTx uint
 	require.NoError(t, node.Tester.InsertChain(node.Chain))
 	cfg := node.Tester.ChainConfig.Copy()
 	cfg.ChainName = "test"
+	cancunTime := uint64(0)
+	cfg.CancunTime = &cancunTime
 	rawDB := node.Tester.DB.(interface{ InternalDB() kv.RwDB }).InternalDB()
 	require.NoError(t, rawDB.Update(t.Context(), func(tx kv.RwTx) error {
 		genesisHash, err := rawdb.ReadCanonicalHash(tx, 0)
@@ -992,7 +1007,7 @@ func TestAdoptPBTFilesKeepsTorrentSidecarsWithBytes(t *testing.T) {
 	require.NoError(t, os.WriteFile(orphan+".torrent", []byte("orphan torrent"), 0o644))
 	require.NoError(t, os.WriteFile(publishedFile, []byte("new"), 0o644))
 	require.NoError(t, os.WriteFile(publishedFile+".torrent", []byte("new torrent"), 0o644))
-	require.NoError(t, adoptPBTFiles(node, published, 8, 7))
+	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
 	got, err := os.ReadFile(nodeFile)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), got)
@@ -1048,16 +1063,32 @@ func TestAttachPBTRetryAfterPartialSwap(t *testing.T) {
 	configurePBTAttachTest(t, "")
 	source, published, _ := publishPBTTestSource(t)
 	setExecutionProgress(t, source.Chaindata, 1)
-	interruptPBTAttach(t, source, published, "marker")
-	files, err := pbtAttachFiles(datadir.Open(source.DataDir))
-	require.NoError(t, err)
-	for _, file := range files {
-		if file.domain == kv.AccountsDomain && file.data {
-			require.NoError(t, dir.RemoveFile(file.path))
-			break
+	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, afterCopy: func() error {
+		files, err := pbtAttachFiles(datadir.Open(source.DataDir))
+		require.NoError(t, err)
+		for _, file := range files {
+			if file.domain == kv.AccountsDomain && file.data {
+				require.NoError(t, dir.RemoveFile(file.path))
+				break
+			}
 		}
-	}
+		return errors.New("interrupted after swap")
+	}}
+	require.ErrorContains(t, attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), hooks), "interrupted after swap")
 	require.NoError(t, attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis}))
+}
+
+func TestAdoptPBTFilesRequiresManifestDuringSwap(t *testing.T) {
+	configurePBTAttachTest(t, "")
+	node, published, _ := publishPBTTestSource(t)
+	manifestPath := filepath.Join(datadir.Open(published).Snap, "pbt-manifest.toml")
+	manifest, err := state.ReadPBTManifest(manifestPath)
+	require.NoError(t, err)
+	require.NoError(t, dir.RemoveFile(manifestPath))
+	before := snapshotTree(t, node.DataDir)
+	err = adoptPBTFilesWithValidation(context.Background(), datadir.Open(node.DataDir), datadir.Open(published), 8, 7, &manifest, "", 1, false, log.New())
+	require.ErrorContains(t, err, "manifest.toml disappeared")
+	require.Equal(t, before, snapshotTree(t, node.DataDir))
 }
 
 func TestAttachPBTRetryAfterPartialSettingsWrite(t *testing.T) {
@@ -1214,6 +1245,7 @@ func newPBTAttachFileTrees(t *testing.T, both bool) (datadir.Dirs, datadir.Dirs)
 	} {
 		require.NoError(t, os.WriteFile(filepath.Join(published.SnapDomain, name), []byte("published"), 0o644))
 	}
+	releasePBTDatadirLock(t, node)
 	return node, published
 }
 

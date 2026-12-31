@@ -895,70 +895,11 @@ func RebuildCommitmentFilesWithHistory(ctx context.Context, rwDb kv.TemporalRwDB
 	return latestRoot, nil
 }
 
-type RebuildTarget struct {
-	Variant       commitment.TrieVariant
-	MaxShardSteps uint64
-}
-
-// DefaultRebuildTarget is what a rebuild produces when the caller names no
-// target: the scheme this process is configured for.
-func DefaultRebuildTarget() RebuildTarget {
-	return RebuildTarget{Variant: execctx.PickTrieVariant()}
-}
-
-// Resolve fills in what the caller left unset and refuses a combination the
-// rebuild cannot honour.
-func (t RebuildTarget) Resolve() (RebuildTarget, error) {
-	switch t.Variant {
-	case "":
-		shardSteps := t.MaxShardSteps
-		t = DefaultRebuildTarget()
-		t.MaxShardSteps = shardSteps
-	case commitment.VariantCommitmentV3, commitment.VariantHexPatriciaTrie, commitment.VariantParallelHexPatricia:
-	case commitment.VariantBinPatriciaTrie:
-		return RebuildTarget{}, errors.New("commitment rebuild: the bin target was removed; use commitment convert-pbt")
-	default:
-		return RebuildTarget{}, fmt.Errorf("commitment rebuild: unknown trie variant %q", t.Variant)
-	}
-	return t, nil
-}
-
-// RebuildReport is what only the rebuild can tell its caller: the counts it
-// walked. File sizes are on disk and are the caller's to stat.
-type RebuildReport struct {
-	Target RebuildTarget
-	Ranges []RebuildRangeReport
-}
-
-type RebuildRangeReport struct {
-	StepFrom      kv.Step
-	StepTo        kv.Step
-	TxnFrom       uint64
-	TxnTo         uint64
-	KeysInFiles   uint64 // accounts + storage keys the range's files hold
-	KeysProcessed uint64 // keys the shards below actually walked
-	RootHash      []byte
-	Shards        []RebuildShardReport
-}
-
-type RebuildShardReport struct {
-	StepFrom kv.Step
-	StepTo   kv.Step
-	Keys     uint64
-}
-
 // RebuildCommitmentFiles recreates commitment files from existing accounts and storage kv files
 // If some commitment exists, they will be accepted as correct and next kv range will be processed.
 // DB expected to be empty, committed into db keys will be not processed.
-// A zero target resolves to the scheme this process is configured for.
-func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsReader *rawdbv3.TxNumsReader, logger log.Logger, squeeze bool, target RebuildTarget) (latestRoot []byte, report *RebuildReport, err error) {
-	target, err = target.Resolve()
-	if err != nil {
-		return nil, nil, err
-	}
-	report = &RebuildReport{Target: target}
+func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsReader *rawdbv3.TxNumsReader, logger log.Logger, squeeze bool) (latestRoot []byte, _ error) {
 	a := rwDb.(HasAgg).Agg().(*Aggregator)
-	logger.Info("[commitment_rebuild] target", "variant", target.Variant)
 
 	// disable hard alignment; allowing commitment and storage/account to have
 	// different visibleFiles
@@ -994,7 +935,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 	}
 	sf, err := acRo.filesInRange(rng)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
 	ranges := make([]MergeRange, 0)
@@ -1008,7 +949,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		})
 	}
 	if len(ranges) == 0 {
-		return nil, nil, errors.New("no account files found")
+		return nil, errors.New("no account files found")
 	}
 
 	logger.Info("[commitment_rebuild] collected shards to build", "count", len(sf.d[kv.AccountsDomain]))
@@ -1026,10 +967,12 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 	start := time.Now()
 
+	// Warmup stays off in this files-only rebuild path to match main; the WithHistory
+	// variant enables it explicitly. Variant is set once, before the loop.
 	rebuildTrieCfg := commitment.DefaultTrieConfig()
 	rebuildTrieCfg.EnableTrieWarmup = false
-	rebuildTrieCfg.Variant = target.Variant
-	totalMemory := estimate.TotalMemory()
+	rebuildTrieCfg.Variant = execctx.PickTrieVariant()
+	maxShardSteps := uint64(commitment.DefaultRebuildShardMaxSteps)
 
 	var totalKeysCommitted uint64
 
@@ -1043,7 +986,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 		roTx, err := rwDb.BeginRo(ctx)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		defer roTx.Rollback() //nolint:gocritic
 
@@ -1059,14 +1002,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		stepsInShard := uint64(shardTo - shardFrom)
 		keysPerStep := totalKeys / stepsInShard // how many keys in just one step?
 
-		shardSteps := rebuildShardSteps(totalMemory, stepsInShard, keysPerStep)
-		if target.MaxShardSteps != 0 {
-			shardSteps = min(target.MaxShardSteps, prevPowerOfTwo(stepsInShard))
-		}
-		logger.Info("[commitment_rebuild] shard sizing", "shardSteps", shardSteps,
-			"stepsInRange", stepsInShard, "keysPerStep", keysPerStep,
-			"totalMemory", common.ByteCount(totalMemory))
-		shardStepsSize := kv.Step(shardSteps)
+		shardStepsSize := kv.Step(min(uint64(math.Pow(2, math.Log2(float64(stepsInShard)))), maxShardSteps))
 		if uint64(shardStepsSize) != stepsInShard { // processing shard in several smaller steps
 			shardTo = shardFrom + shardStepsSize // if shard is quite big, we will process it in several steps
 		}
@@ -1086,33 +1022,25 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		var rebuiltCommit *rebuiltCommitment
 		var processed uint64
 
-		rangeReport := RebuildRangeReport{
-			StepFrom:    shardFrom,
-			StepTo:      lastShard,
-			TxnFrom:     r.from,
-			TxnTo:       r.to,
-			KeysInFiles: totalKeys,
-		}
-
 		streamAcc, err := acRo.FileStream(kv.AccountsDomain, rangeFromTxNum, rangeToTxNum)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		streamSto, err := acRo.FileStream(kv.StorageDomain, rangeFromTxNum, rangeToTxNum)
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
 		keyIter := stream.UnionKV(streamAcc, streamSto, -1)
 		// blockNum, ok, err := txNumsReader.FindBlockNum(ctx, roTx, rangeToTxNum-1)
 		blockNum, ok, err := txNumsReader.FindBlockNum(ctx, roTx, rangeToTxNum-1)
 		if err != nil {
-			return nil, nil, fmt.Errorf("CommitmentRebuild: FindBlockNum(%d) %w", rangeToTxNum, err)
+			return nil, fmt.Errorf("CommitmentRebuild: FindBlockNum(%d) %w", rangeToTxNum, err)
 		}
 		if !ok {
 			// var txnum uint64
 			blockNum, _, err = txNumsReader.Last(roTx)
 			if err != nil {
-				return nil, nil, fmt.Errorf("CommitmentRebuild: Last() %w", err)
+				return nil, fmt.Errorf("CommitmentRebuild: Last() %w", err)
 			}
 		}
 		roTx.Rollback()
@@ -1137,13 +1065,13 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 			rwTx, err := rwDb.BeginTemporalRw(ctx)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			defer rwTx.Rollback() //nolint:gocritic
 
 			domains, err := execctx.NewSharedDomains(ctx, rwTx, log.New(), execctx.WithTrieConfig(rebuildTrieCfg))
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 
 			domains.SetTxNum(lastTxnumInShard - 1)
@@ -1168,13 +1096,8 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 				LogPrefix:   fmt.Sprintf("[commitment_rebuild] range %s shard %d-%d", r.String("", a.StepSize()), shardFrom, shardTo),
 			})
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
-			rangeReport.Shards = append(rangeReport.Shards, RebuildShardReport{
-				StepFrom: rebuiltCommit.StepFrom,
-				StepTo:   rebuiltCommit.StepTo,
-				Keys:     rebuiltCommit.Keys,
-			})
 			domains.Close()
 
 			rwTx.Rollback()
@@ -1182,7 +1105,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 			for {
 				smthDone, err := a.mergeCommitmentStep(ctx, rangeToTxNum)
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
 				if !smthDone {
 					break
@@ -1207,9 +1130,6 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 			rhx = hex.EncodeToString(rebuiltCommit.RootHash)
 			latestRoot = rebuiltCommit.RootHash
 		}
-		rangeReport.KeysProcessed = processed
-		rangeReport.RootHash = latestRoot
-		report.Ranges = append(report.Ranges, rangeReport)
 
 		alloc, sys := dbg.MemUsage()
 		logger.Info("[rebuild_commitment] finished range", "stateRoot", rhx, "range", r.String("", a.StepSize()),
@@ -1218,7 +1138,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 		for {
 			smthDone, err := a.mergeLoopStep(ctx, rangeToTxNum)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 			if !smthDone {
 				break
@@ -1233,7 +1153,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 	acRo.Close()
 
 	if !squeeze && !wantsReferencesInBranches {
-		return latestRoot, report, nil
+		return latestRoot, nil
 	}
 	logger.Info("[squeeze] starting")
 	a.dirtyFilesLock.Lock()
@@ -1249,7 +1169,7 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 	if err = SqueezeCommitmentFiles(ctx, actx, logger); err != nil {
 		logger.Warn("[squeeze] failed", "err", err)
 		logger.Info("[squeeze] rebuilt commitment files still available. Instead of re-run, you have to run 'erigon snapshots squeeze' to finish squeezing")
-		return nil, nil, err
+		return nil, err
 	}
 	actx.Close()
 	if err = a.ReloadFiles(); err != nil {
@@ -1258,10 +1178,10 @@ func RebuildCommitmentFiles(ctx context.Context, rwDb kv.TemporalRwDB, txNumsRea
 
 	if err = rwDb.BuildMissedAccessors(ctx, 4); err != nil {
 		logger.Warn("[squeeze] failed to build missed accessors", "err", err)
-		return nil, nil, err
+		return nil, err
 	}
 
-	return latestRoot, report, nil
+	return latestRoot, nil
 }
 
 func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx kv.TemporalTx, next func() (ok bool, k, v []byte), cfg *rebuiltCommitment) (*rebuiltCommitment, error) {
@@ -1272,8 +1192,9 @@ func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx k
 
 	logger := sd.Logger()
 
+	visComFiles := tx.(kv.WithFreezeInfo).FreezeInfo().Files(kv.CommitmentDomain)
 	logger.Info(cfg.LogPrefix+" started", "totalKeys", common.PrettyCounter(cfg.Keys), "block", cfg.BlockNumber, "txn", cfg.TxnNumber,
-		"files", fmt.Sprintf("%d", len(tx.(kv.WithFreezeInfo).FreezeInfo().Files(kv.CommitmentDomain))))
+		"files", fmt.Sprintf("%d %v", len(visComFiles), visComFiles.String()))
 
 	sf := time.Now()
 	var processed uint64
@@ -1288,6 +1209,7 @@ func rebuildCommitmentShard(ctx context.Context, sd *execctx.SharedDomains, tx k
 			break
 		}
 	}
+
 	collectionSpent := time.Since(sf)
 	rh, err := sd.GetCommitmentCtx().ComputeCommitment(ctx, tx, true, cfg.BlockNumber, cfg.TxnNumber, fmt.Sprintf("%d-%d", cfg.StepFrom, cfg.StepTo), nil)
 	if err != nil {

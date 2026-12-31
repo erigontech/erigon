@@ -256,6 +256,9 @@ func (t *PBinTree) readChild(child *pbinChild, walk, keyPath eip8297.Bitpath) ([
 	if matched < branch.prefix.BitLen {
 		return nil, false, nil
 	}
+	if keyPath.BitLen <= walk.BitLen+branch.prefix.BitLen {
+		return nil, false, errors.New("pbin witness: branch prefix reaches the key path end")
+	}
 	edge := keyPath.Bit(walk.BitLen + branch.prefix.BitLen)
 	childWalk := pbinChildWalk(walk, &branch.prefix, edge)
 	if edge == 0 {
@@ -283,6 +286,9 @@ func (t *PBinTree) insertRef(ref *pbinChild, walk, keyPath eip8297.Bitpath, key,
 	matched := eip8297.CommonPrefixBitsAt(&keyPath, walk.BitLen, &branch.prefix)
 	if matched < branch.prefix.BitLen {
 		return pbinSplitBranch(node, keyPath, matched, walk.BitLen, key, value), nil
+	}
+	if keyPath.BitLen <= walk.BitLen+branch.prefix.BitLen {
+		return nil, errors.New("pbin witness: branch prefix reaches the key path end")
 	}
 	edge := keyPath.Bit(walk.BitLen + branch.prefix.BitLen)
 	childWalk := pbinChildWalk(walk, &branch.prefix, edge)
@@ -322,6 +328,9 @@ func (t *PBinTree) deleteChild(ref *pbinChild, walk, keyPath eip8297.Bitpath) (*
 	matched := eip8297.CommonPrefixBitsAt(&keyPath, walk.BitLen, &branch.prefix)
 	if matched < branch.prefix.BitLen {
 		return ref, false, nil
+	}
+	if keyPath.BitLen <= walk.BitLen+branch.prefix.BitLen {
+		return nil, false, errors.New("pbin witness: branch prefix reaches the key path end")
 	}
 	edge := keyPath.Bit(walk.BitLen + branch.prefix.BitLen)
 	childWalk := pbinChildWalk(walk, &branch.prefix, edge)

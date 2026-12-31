@@ -286,7 +286,7 @@ func holdFirstTaskForSecond(t *testing.T, trie *Trie) {
 func holdFirstTaskForSecondWithin(trie *Trie, wait time.Duration) {
 	var started atomic.Int32
 	both := make(chan struct{})
-	trie.phaseHook = func(_ phaseTask, op *Op) error {
+	trie.hooks.phase = func(_ phaseTask, op *Op) error {
 		if op != nil {
 			return nil
 		}
@@ -578,7 +578,7 @@ func TestParallelRoundJoinRefusesTaskOwnedRecords(t *testing.T) {
 				require.NotEqual(t, -1, owner)
 				trie := newParallelRoundBase(seed.records).trie()
 				joined := false
-				trie.joinHook = func(task phaseTask, ctx commitment.PatriciaContext) error {
+				trie.hooks.join = func(task phaseTask, ctx commitment.PatriciaContext) error {
 					if !tc.join(task) {
 						return nil
 					}
@@ -920,7 +920,7 @@ func TestParallelRoundBatchedDependentsClaimedEarly(t *testing.T) {
 	base := newParallelRoundBase(map[string][]byte{})
 	trie := base.trie()
 	var batches atomic.Int32
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if op == nil && len(task.batch) != 0 {
 			batches.Add(1)
 			time.Sleep(100 * time.Millisecond)
@@ -970,10 +970,10 @@ func TestReviewGateDelayedFactory(t *testing.T) {
 	base := newParallelRoundBase(seed.records)
 	trie := base.trie()
 	holdFirstTaskForSecond(t, trie)
-	hook := trie.phaseHook
+	hook := trie.hooks.phase
 	started := make(chan struct{})
 	var calls atomic.Int32
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if op == nil && calls.Add(1) == 1 {
 			close(started)
 		}
@@ -997,7 +997,7 @@ func TestParallelRoundServedViewsRejectsIdleReader(t *testing.T) {
 	base := newParallelRoundBase(corpus.snapshot)
 	trie := base.trie()
 	holdFirstTaskForSecondWithin(trie, 5*time.Second)
-	hook := trie.phaseHook
+	hook := trie.hooks.phase
 	joined := make(chan struct{})
 	warmed := make(chan struct{})
 	var factories atomic.Int32
@@ -1015,7 +1015,7 @@ func TestParallelRoundServedViewsRejectsIdleReader(t *testing.T) {
 		}
 		return view, cleanup
 	})
-	trie.phaseHook = func(task phaseTask, op *Op) error {
+	trie.hooks.phase = func(task phaseTask, op *Op) error {
 		if op == nil && task.kind == phaseJoin {
 			close(joined)
 		}
@@ -1050,7 +1050,7 @@ func TestReviewCachedStorageChainCollapse(t *testing.T) {
 	require.NoError(t, err)
 	var joined, cached, stale bool
 	var branchErr error
-	trie.joinHook = func(task phaseTask, ctx commitment.PatriciaContext) error {
+	trie.hooks.join = func(task phaseTask, ctx commitment.PatriciaContext) error {
 		if task.kind != phaseJoin {
 			return nil
 		}
@@ -1090,7 +1090,7 @@ func TestReviewPhaseHookPreservesCallerOps(t *testing.T) {
 			second[33] = 0x21
 			ops := []Op{{Key: first, Value: testTrieValue(1)}, {Key: second, Value: testTrieValue(2)}}
 			trie := newParallelRoundBase(map[string][]byte{}).trie()
-			trie.phaseHook = func(_ phaseTask, op *Op) error {
+			trie.hooks.phase = func(_ phaseTask, op *Op) error {
 				if op != nil {
 					op.Value = testTrieValue(9)
 				}
@@ -1110,7 +1110,7 @@ func TestPBinReviewPhaseHookPreservesCallerKeyBytes(t *testing.T) {
 	original := bytes.Clone(first)
 	base := newParallelRoundBase(map[string][]byte{})
 	trie := base.trie()
-	trie.phaseHook = func(_ phaseTask, op *Op) error {
+	trie.hooks.phase = func(_ phaseTask, op *Op) error {
 		if op != nil {
 			op.Key[len(op.Key)-1] = 2
 		}
@@ -1140,7 +1140,7 @@ func TestPBinReviewPhaseHookPreservesCallerMerge(t *testing.T) {
 	require.NoError(t, err)
 	trie := NewTrie(newTrieTestContext())
 	var mutated bool
-	trie.phaseHook = func(_ phaseTask, op *Op) error {
+	trie.hooks.phase = func(_ phaseTask, op *Op) error {
 		if op != nil && op.merge != nil && op.merge.kind == mergeBasicData {
 			op.merge.nonce = 99
 			mutated = true

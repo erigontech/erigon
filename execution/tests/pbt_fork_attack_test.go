@@ -175,6 +175,20 @@ func (c *pbtForkChain) requireShadowLive(flipped bool) {
 	require.False(c.t, progress.ShadowStopped)
 }
 
+func (c *pbtForkChain) requireCanonicalDomainFor(head *types.Block) {
+	require.Equal(c.t, head.Hash(), currentHead(c.t, c.m))
+	tx, err := c.m.DB.BeginTemporalRo(c.t.Context())
+	require.NoError(c.t, err)
+	defer tx.Rollback()
+	selector, ok := tx.AggTx().(interface{ CanonicalCommitmentDomain() kv.Domain })
+	require.True(c.t, ok)
+	want := kv.CommitmentDomain
+	if c.config.IsBinaryTrie(head.Time()) {
+		want = kv.CommitmentBinDomain
+	}
+	require.Equal(c.t, want, selector.CanonicalCommitmentDomain(), "canonical commitment domain with head at block %d", head.NumberU64())
+}
+
 func firstPostForkHeight(config *chain.Config, blocks ...*types.Block) uint64 {
 	for _, block := range blocks {
 		if config.IsBinaryTrie(block.Time()) {
@@ -222,8 +236,7 @@ func TestPBTReorgBetweenBranchesActivatingAtDifferentHeights(t *testing.T) {
 
 	c.requireInserted(main.Blocks[2:], common.Hash{})
 	assertBlockCommitments(t, c.m, main.TopBlock, mainRoots[len(mainRoots)-1])
-	require.NoError(t, c.m.ExecModule.ResetCurrentContext(t.Context()))
-	assertBlockCommitments(t, c.m, main.TopBlock, mainRoots[len(mainRoots)-1])
+	c.requireShadowLive(true)
 }
 
 func TestPBTRejectsTheOtherTreesRootAroundActivation(t *testing.T) {
@@ -248,9 +261,10 @@ func TestPBTRejectsTheOtherTreesRootAroundActivation(t *testing.T) {
 		fcu := c.insert([]*types.Block{forged}, common.Hash{})
 		require.Equal(t, execmodule.ExecutionStatusBadBlock, fcu.Status, "block %d carrying the other tree's root", block.NumberU64())
 		require.Contains(t, fcu.ValidationError, "invalid state root")
-		require.Equal(t, pack.Blocks[tc.index-1].Hash(), currentHead(t, c.m))
+		c.requireCanonicalDomainFor(pack.Blocks[tc.index-1])
 
 		c.requireInserted([]*types.Block{block}, common.Hash{})
+		c.requireCanonicalDomainFor(block)
 		assertBlockCommitments(t, c.m, block, roots[tc.index])
 	}
 	c.requireInserted(pack.Blocks[4:], common.Hash{})
@@ -258,6 +272,30 @@ func TestPBTRejectsTheOtherTreesRootAroundActivation(t *testing.T) {
 	for i, block := range pack.Blocks {
 		assertShadowRoot(t, c.m, c.api, block, roots[i])
 	}
+}
+
+func TestPBTCanonicalDomainFollowsCommittedHead(t *testing.T) {
+	c := newPBTForkChain(t)
+	pack := c.generate(c.m.Genesis, 3, 0x10, 0)
+	require.Equal(t, uint64(3), firstPostForkHeight(c.config, pack.Blocks...))
+	parent, activation := pack.Blocks[1], pack.Blocks[2]
+	c.requireInserted(pack.Blocks[:2], common.Hash{})
+
+	status, err := c.m.InsertBlocks(t.Context(), pack.Blocks[2:])
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	validation, err := c.m.ValidateChain(t.Context(), activation)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, validation.ValidationStatus, validation.ValidationError)
+	c.requireCanonicalDomainFor(parent)
+
+	c.requireInserted(pack.Blocks[2:], common.Hash{})
+	c.requireCanonicalDomainFor(activation)
+
+	fcu, err := c.m.UpdateForkChoice(t.Context(), parent.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status, fcu.ValidationError)
+	c.requireCanonicalDomainFor(parent)
 }
 
 func TestPBTReorgBelowActivationWhileFinalityStalls(t *testing.T) {

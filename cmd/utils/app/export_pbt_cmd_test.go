@@ -32,6 +32,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -62,6 +63,22 @@ import (
 
 func runExportPBTWithReadbackHook(ctx context.Context, tx kv.TemporalTx, headerAt func(uint64) (*types.Header, error), outDir string, logger log.Logger, beforeReadback func(string) error) error {
 	return runExportPBTWithTxNumReader(ctx, tx, rawdbv3.TxNums, headerAt, outDir, logger, beforeReadback)
+}
+
+func newPBTExportReadOnlyTx(t *testing.T) (kv.TemporalTx, common.Hash) {
+	t.Helper()
+	selectPBTExportSuite(t)
+	db, root := newPBTExportDB(t)
+	tx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(tx.Rollback)
+	return tx, root
+}
+
+func pbtExportHeader(root common.Hash) func(uint64) (*types.Header, error) {
+	return func(uint64) (*types.Header, error) {
+		return &types.Header{Root: root, Time: 10}, nil
+	}
 }
 
 func TestRunExportPBTWritesStrictArtifacts(t *testing.T) {
@@ -164,6 +181,147 @@ func TestRunExportPBTReadbackRefusesTruncatedSnapshot(t *testing.T) {
 	require.Error(t, err, "truncated output must fail strict read-back")
 }
 
+func TestRunExportPBTRerunPublishesOnlyCompleteSets(t *testing.T) {
+	tx, root := newPBTExportReadOnlyTx(t)
+	headerAt := pbtExportHeader(root)
+	outDir := filepath.Join(t.TempDir(), "export")
+	require.NoError(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()))
+	read := func() map[string]string {
+		entries, err := os.ReadDir(outDir)
+		require.NoError(t, err)
+		files := make(map[string]string, len(entries))
+		for _, entry := range entries {
+			content, err := os.ReadFile(filepath.Join(outDir, entry.Name()))
+			require.NoError(t, err)
+			files[entry.Name()] = string(content)
+		}
+		return files
+	}
+	published := read()
+	require.Len(t, published, 3)
+
+	err := runExportPBTWithReadbackHook(t.Context(), tx, headerAt, outDir, log.New(), func(path string) error {
+		return os.Truncate(path, 1)
+	})
+	require.Error(t, err)
+	require.Equal(t, published, read(), "a failed rerun must keep the published artifacts")
+	require.NoError(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()))
+	require.Equal(t, published, read())
+
+	preimagePath := filepath.Join(outDir, pbtPreimagesFileName)
+	require.NoError(t, dir.RemoveFile(preimagePath))
+	require.NoError(t, os.MkdirAll(filepath.Join(preimagePath, "blocked"), 0o755))
+	require.Error(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()))
+	require.NoFileExists(t, filepath.Join(outDir, pbtSnapshotFileName))
+	require.NoFileExists(t, filepath.Join(outDir, pbtMetaFileName))
+}
+
+func TestRunExportPBTKeepsUnrelatedTempFiles(t *testing.T) {
+	tx, root := newPBTExportReadOnlyTx(t)
+	outDir := t.TempDir()
+	names := []string{pbtSnapshotFileName + ".tmp", pbtPreimagesFileName + ".tmp"}
+	for _, name := range names {
+		require.NoError(t, os.WriteFile(filepath.Join(outDir, name), []byte("unrelated"), 0o644))
+	}
+	require.NoError(t, RunExportPBT(t.Context(), tx, pbtExportHeader(root), outDir, log.New()))
+	for _, name := range names {
+		content, err := os.ReadFile(filepath.Join(outDir, name))
+		require.NoError(t, err)
+		require.Equal(t, "unrelated", string(content), name)
+	}
+}
+
+func TestRunExportPBTOverlappingRunsDoNotShareStaging(t *testing.T) {
+	tx, root := newPBTExportReadOnlyTx(t)
+	headerAt := pbtExportHeader(root)
+	outDir := t.TempDir()
+	require.NoError(t, runExportPBTWithReadbackHook(t.Context(), tx, headerAt, outDir, log.New(), func(string) error {
+		return RunExportPBT(t.Context(), tx, headerAt, outDir, log.New())
+	}))
+	entries, err := os.ReadDir(outDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 3)
+}
+
+func TestRunExportPBTRefusesExistingPublishDir(t *testing.T) {
+	tx, root := newPBTExportReadOnlyTx(t)
+	headerAt := pbtExportHeader(root)
+	outDir := t.TempDir()
+	require.NoError(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()))
+	backupDir := filepath.Join(outDir, ".pbt-export-backup")
+	require.NoError(t, os.Mkdir(backupDir, 0o755))
+	kept := map[string]string{
+		filepath.Join(backupDir, pbtSnapshotFileName): "interrupted snapshot",
+		filepath.Join(outDir, pbtSnapshotFileName):    "healthy snapshot",
+		filepath.Join(outDir, pbtPreimagesFileName):   "healthy preimages",
+		filepath.Join(outDir, pbtMetaFileName):        "healthy meta",
+	}
+	for path, content := range kept {
+		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	}
+	refuse := func() {
+		require.ErrorContains(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()), backupDir)
+		for path, content := range kept {
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, content, string(got), path)
+		}
+		entries, err := os.ReadDir(outDir)
+		require.NoError(t, err)
+		require.Len(t, entries, len(kept))
+	}
+	refuse()
+	preimagePath := filepath.Join(outDir, pbtPreimagesFileName)
+	require.NoError(t, dir.RemoveFile(preimagePath))
+	delete(kept, preimagePath)
+	refuse()
+}
+
+type pbtLogHook func([]byte)
+
+func (h pbtLogHook) Write(line []byte) (int, error) {
+	h(line)
+	return len(line), nil
+}
+
+func TestRunExportPBTFailedPublishKeepsPreviousSet(t *testing.T) {
+	tx, root := newPBTExportReadOnlyTx(t)
+	headerAt := pbtExportHeader(root)
+	previous := map[string]string{
+		pbtSnapshotFileName:  "previous snapshot",
+		pbtPreimagesFileName: "previous preimages",
+		pbtMetaFileName:      "previous meta",
+	}
+	for _, missing := range []string{pbtSnapshotFileName, pbtPreimagesFileName} {
+		t.Run(missing, func(t *testing.T) {
+			outDir := t.TempDir()
+			for name, content := range previous {
+				require.NoError(t, os.WriteFile(filepath.Join(outDir, name), []byte(content), 0o644))
+			}
+			var stagedSnapshot string
+			logger := log.New()
+			logger.SetHandler(log.StreamHandler(pbtLogHook(func(line []byte) {
+				if bytes.Contains(line, []byte("preimage digest")) {
+					require.NoError(t, dir.RemoveFile(filepath.Join(filepath.Dir(stagedSnapshot), missing+".tmp")))
+				}
+			}), log.LogfmtFormat()))
+			err := runExportPBTWithReadbackHook(t.Context(), tx, headerAt, outDir, logger, func(path string) error {
+				stagedSnapshot = path
+				return nil
+			})
+			require.ErrorIs(t, err, os.ErrNotExist)
+			for name, content := range previous {
+				got, err := os.ReadFile(filepath.Join(outDir, name))
+				require.NoError(t, err)
+				require.Equal(t, content, string(got), name)
+			}
+			entries, err := os.ReadDir(outDir)
+			require.NoError(t, err)
+			require.Len(t, entries, len(previous))
+		})
+	}
+}
+
 func TestRunExportPBTDigestsAreStable(t *testing.T) {
 	selectPBTExportSuite(t)
 	db, root := newPBTExportDB(t)
@@ -234,7 +392,6 @@ func TestRunExportPBTUsesStoppedExecutionStage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, full.Tester.InsertChain(full.Chain))
 	require.NoError(t, rawdbreset.ResetExec(t.Context(), full.Tester.DB))
-	require.NoError(t, full.Tester.ExecModule.ResetCurrentContext(t.Context()))
 	require.NoError(t, full.Tester.ReExecuteTo(t.Context(), block))
 	fullDir := filepath.Join(t.TempDir(), "full")
 	fullTx, err := full.Tester.DB.BeginTemporalRo(t.Context())

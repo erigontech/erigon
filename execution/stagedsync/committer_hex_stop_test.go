@@ -61,10 +61,10 @@ func TestCommitmentCalculatorStopsHexShadowAfterWindow(t *testing.T) {
 	for blockNum := uint64(10); blockNum <= 12; blockNum++ {
 		cc.recordBlockTarget(commitTarget{blockNum: blockNum, blockTime: activationTime})
 		cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: blockNum, blockTime: activationTime})
-		require.False(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "hex shadow must fold through block %d", blockNum)
+		require.False(t, cc.domainStopped(kv.CommitmentDomain), "hex shadow must fold through block %d", blockNum)
 	}
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 13, blockTime: activationTime})
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "hex shadow must stop on block 13")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "hex shadow must stop on block 13")
 }
 
 func TestCommitmentCalculatorKeepsHexShadowUntilActivationIsFinal(t *testing.T) {
@@ -77,10 +77,10 @@ func TestCommitmentCalculatorKeepsHexShadowUntilActivationIsFinal(t *testing.T) 
 	cc.recordBlockTarget(commitTarget{blockNum: 9, blockTime: activationTime - 1})
 	cc.recordBlockTarget(commitTarget{blockNum: 10, blockTime: activationTime})
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 1_000, blockTime: activationTime})
-	require.False(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "the hex shadow must stay live until the activation block is finalized")
+	require.False(t, cc.domainStopped(kv.CommitmentDomain), "the hex shadow must stay live until the activation block is finalized")
 	cc.finalizedBlockNum = 10
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 1_001, blockTime: activationTime})
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "the hex shadow must stop once the activation block is finalized")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "the hex shadow must stop once the activation block is finalized")
 }
 
 func TestNewCommitmentCalculatorReadsFinalizedBlock(t *testing.T) {
@@ -102,7 +102,7 @@ func TestCommitmentCalculatorUsesCurrentBranchHeaderForActivation(t *testing.T) 
 		finalizedBlockNum: 5,
 	}
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 7, blockTime: activationTime})
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "hex shadow must stop at the first block after the activation window")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "hex shadow must stop at the first block after the activation window")
 }
 
 func TestCommitmentCalculatorKeepsHexWhenActivationIsUnresolved(t *testing.T) {
@@ -114,7 +114,7 @@ func TestCommitmentCalculatorKeepsHexWhenActivationIsUnresolved(t *testing.T) {
 		finalizedBlockNum: 100,
 	}
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 7, blockTime: activationTime})
-	require.False(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "an unresolved activation must not stop the hex shadow")
+	require.False(t, cc.domainStopped(kv.CommitmentDomain), "an unresolved activation must not stop the hex shadow")
 }
 
 func TestCommitmentCalculatorResolvesActivationFromBatchTargets(t *testing.T) {
@@ -133,7 +133,7 @@ func TestCommitmentCalculatorResolvesActivationFromBatchTargets(t *testing.T) {
 		cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: blockNum, blockTime: activationTime})
 	}
 	require.Equal(t, uint64(5), cc.activationBlock)
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "the crossing target must resolve the activation block")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "the crossing target must resolve the activation block")
 }
 
 func TestCommitmentCalculatorStartsAtActivation(t *testing.T) {
@@ -152,7 +152,7 @@ func TestCommitmentCalculatorStartsAtActivation(t *testing.T) {
 				target := commitTarget{blockNum: n, blockTime: activationTime}
 				cc.recordBlockTarget(target)
 				cc.stopHexShadowAtWindow(t.Context(), target)
-				require.Equal(t, n == first+3, cc.ShadowDomainStopped(kv.CommitmentDomain), "block %d", n)
+				require.Equal(t, n == first+3, cc.domainStopped(kv.CommitmentDomain), "block %d", n)
 			}
 			require.Equal(t, first, cc.activationBlock)
 		})
@@ -172,15 +172,15 @@ func TestCommitmentCalculatorSearchesBelowRestartBlock(t *testing.T) {
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 7, blockTime: activationTime})
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 8, blockTime: activationTime})
 	require.Equal(t, uint64(5), cc.activationBlock)
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "a restart inside the window must retain the fork activation")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "a restart inside the window must retain the fork activation")
 }
 
 func TestCommitmentCalculatorDiscardsLocalStopAfterRejectedBlock(t *testing.T) {
 	cc := &commitmentCalculator{}
 	cc.stopShadowDomain(kv.CommitmentDomain)
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain))
+	require.True(t, cc.domainStopped(kv.CommitmentDomain))
 	cc.handleMessage(t.Context(), &blockResult{Err: errors.New("rejected")})
-	require.False(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "a rejected block must discard its local shadow stop")
+	require.False(t, cc.domainStopped(kv.CommitmentDomain), "a rejected block must discard its local shadow stop")
 }
 
 func TestCommitmentCalculatorStopsFoldingHexAtWindowEnd(t *testing.T) {
@@ -206,7 +206,7 @@ func TestCommitmentCalculatorStopsFoldingHexAtWindowEnd(t *testing.T) {
 	require.NotEqual(t, roots[0], roots[1], "the hex shadow must fold block 11")
 	require.NotEqual(t, roots[1], roots[2], "the hex shadow must fold through block 12")
 	require.Equal(t, roots[2], roots[3], "the hex shadow must not fold block 13")
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain), "the hex shadow must be stopped at the window boundary")
+	require.True(t, cc.domainStopped(kv.CommitmentDomain), "the hex shadow must be stopped at the window boundary")
 }
 
 func TestAutomaticHexStopRecordsMarkerInCommitmentTransaction(t *testing.T) {
@@ -224,7 +224,7 @@ func TestAutomaticHexStopRecordsMarkerInCommitmentTransaction(t *testing.T) {
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 4, blockTime: activationTime})
 	cc.recordBlockTarget(commitTarget{blockNum: 5, blockTime: activationTime})
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 5, blockTime: activationTime})
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain))
+	require.True(t, cc.domainStopped(kv.CommitmentDomain))
 	require.NoError(t, recordStoppedCommitmentDomains(tx, cc.shadowStopped))
 	stopped, err := rawdb.ReadCommitmentDomainStopped(tx, kv.CommitmentDomain)
 	require.NoError(t, err)
@@ -291,7 +291,7 @@ func TestForkMergeSeeksCommitmentAfterForkLocalHexStop(t *testing.T) {
 	cc.recordBlockTarget(commitTarget{blockNum: 3, blockTime: activationTime - 1})
 	cc.recordBlockTarget(commitTarget{blockNum: 4, blockTime: activationTime})
 	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: head + 1, blockTime: activationTime})
-	require.True(t, cc.ShadowDomainStopped(kv.CommitmentDomain))
+	require.True(t, cc.domainStopped(kv.CommitmentDomain))
 	_, err = fork.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).ComputeCommitment(t.Context(), tx, true, head+1, head+1, "", nil)
 	require.NoError(t, err)
 	require.NoError(t, recordStoppedCommitmentDomains(fork.BlockOverlay(), cc.shadowStopped))
@@ -391,4 +391,31 @@ type missingActivationHeaderReader struct {
 
 func (missingActivationHeaderReader) HeaderByNumber(context.Context, kv.Getter, uint64) (*types.Header, error) {
 	return nil, nil
+}
+
+type staleHeadersAboveBatchReader struct {
+	dbservices.FullBlockReader
+}
+
+func (staleHeadersAboveBatchReader) HeaderByNumber(_ context.Context, _ kv.Getter, number uint64) (*types.Header, error) {
+	if number == 5 || number == 6 {
+		return &types.Header{Time: 10}, nil
+	}
+	return &types.Header{}, nil
+}
+
+func TestCommitmentCalculatorSearchesActivationBelowTheFirstBinaryBlock(t *testing.T) {
+	activationTime := uint64(10)
+	cc := &commitmentCalculator{
+		chainConfig:       &chain.Config{BinaryTrieTime: &activationTime},
+		blockReader:       staleHeadersAboveBatchReader{},
+		firstBlockNum:     6,
+		firstBlockTime:    activationTime,
+		hasFirstBlock:     true,
+		hexStopWindow:     2,
+		finalizedBlockNum: 5,
+	}
+	cc.stopHexShadowAtWindow(t.Context(), commitTarget{blockNum: 9, blockTime: activationTime})
+	require.Equal(t, uint64(5), cc.activationBlock)
+	require.True(t, cc.domainStopped(kv.CommitmentDomain))
 }

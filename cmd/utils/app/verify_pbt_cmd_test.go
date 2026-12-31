@@ -67,12 +67,12 @@ func TestVerifyPBTAcceptsSoundArtifacts(t *testing.T) {
 	address32 := eip8297.RightAlign32(address[:])
 	addressHash := common.Hash(blake3.Sum256(address32[:]))
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.HeaderStorageOffset+1), Value: slotValue[:]},
 	}
-	root := eip8297.StateRootWithHash(entries, pbtVerifyHash)
+	root := pbtfixtures.StateRootWithHash(entries, pbtVerifyHash)
 	var snapshot bytes.Buffer
 	_, err := artifact.WriteSnapshotStream(&snapshot, func(yield func([]byte, []byte) error) error {
 		for _, entry := range entries {
@@ -222,6 +222,42 @@ func TestVerifyPBTRejectsMalformedArtifactWithoutPanic(t *testing.T) {
 	require.ErrorIs(t, err, errVerifyPBTInvalid)
 }
 
+type pbtDBPanicContext struct{ context.Context }
+
+func (pbtDBPanicContext) Done() <-chan struct{} { panic("opening chaindata") }
+
+func TestVerifyPBTDoesNotBlameArtifactForDatabasePanic(t *testing.T) {
+	anchor := datadir.New(t.TempDir())
+	artifactPath := filepath.Join(anchor.DataDir, "artifact")
+	require.NoError(t, os.WriteFile(artifactPath, nil, 0o644))
+	require.PanicsWithValue(t, "opening chaindata", func() {
+		_ = verifyPBTFilesWithMaxCodeSize(pbtDBPanicContext{t.Context()}, anchor.DataDir, artifactPath, artifactPath, 0, params.MaxCodeSizeAmsterdam, "")
+	})
+}
+
+type panickingReaderAt struct{}
+
+func (panickingReaderAt) ReadAt([]byte, int64) (int, error) { panic("read past record") }
+
+func TestVerifyPBTStreamingStateReportsParserPanic(t *testing.T) {
+	var err error
+	require.NotPanics(t, func() {
+		_, err = verifyPBTStreamingState(panickingReaderAt{}, 64, panickingReaderAt{}, 64, t.TempDir(), params.MaxCodeSizeAmsterdam)
+	})
+	require.ErrorContains(t, err, "malformed input: read past record")
+}
+
+func TestVerifyPBTRejectsSurplusAddressPreimage(t *testing.T) {
+	snapshotPath, _, _ := buildMeasuredPBT(t, 0)
+	_, preimagesPath, _ := buildMeasuredPBT(t, 1)
+	snapshot, err := os.ReadFile(snapshotPath)
+	require.NoError(t, err)
+	preimages, err := os.ReadFile(preimagesPath)
+	require.NoError(t, err)
+	_, err = verifyPBTStreamingState(bytes.NewReader(snapshot), int64(len(snapshot)), bytes.NewReader(preimages), int64(len(preimages)), t.TempDir(), params.MaxCodeSizeAmsterdam)
+	require.ErrorContains(t, err, "surplus address row")
+}
+
 func TestVerifyPBTAcceptsExportWithLeadingZeroCodeChunk(t *testing.T) {
 	verifyPBTRealExportWithSharedCode(t, []byte{0, 1})
 }
@@ -274,11 +310,11 @@ func TestVerifyPBTRejectsCodeSizeAboveConfiguredLimitBeforeExpansion(t *testing.
 	require.NoError(t, err)
 	codeHash := common.Hash{2}
 	codeHashValue := eip8297.CodeHashValue(codeHash)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.CodeHashLeafKey), Value: codeHashValue[:]},
 	}
-	root := eip8297.StateRootWithHash(entries, pbtVerifyHash)
+	root := pbtfixtures.StateRootWithHash(entries, pbtVerifyHash)
 	var snapshot bytes.Buffer
 	_, err = artifact.WriteSnapshotStream(&snapshot, func(yield func([]byte, []byte) error) error {
 		for _, entry := range entries {
@@ -522,7 +558,7 @@ func verifyPBTLiveHeap() uint64 {
 
 func buildMeasuredPBT(t *testing.T, count int) (string, string, common.Hash) {
 	t.Helper()
-	entries := make([]eip8297.Entry, 0, count*3)
+	entries := make([]pbtfixtures.Entry, 0, count*3)
 	addresses := make([]common.Address, count)
 	for i := range addresses {
 		addresses[i][length.Addr-4] = byte(i >> 24)
@@ -537,13 +573,13 @@ func buildMeasuredPBT(t *testing.T, count int) (string, string, common.Hash) {
 		slotValue := make([]byte, eip8297.ValueLength)
 		slotValue[len(slotValue)-1] = 1
 		entries = append(entries,
-			eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.BasicDataLeafKey), Value: basic[:]},
-			eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.CodeHashLeafKey), Value: emptyCode[:]},
-			eip8297.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.HeaderStorageOffset+1), Value: slotValue},
+			pbtfixtures.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.BasicDataLeafKey), Value: basic[:]},
+			pbtfixtures.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.CodeHashLeafKey), Value: emptyCode[:]},
+			pbtfixtures.Entry{Key: eip8297.TreeKey(eip8297.AccountZone, addressHash[:], eip8297.HeaderStorageOffset+1), Value: slotValue},
 		)
 	}
 	sort.Slice(entries, func(i, j int) bool { return bytes.Compare(entries[i].Key, entries[j].Key) < 0 })
-	root := eip8297.StateRootWithHash(entries, pbtVerifyHash)
+	root := pbtfixtures.StateRootWithHash(entries, pbtVerifyHash)
 	var snapshot bytes.Buffer
 	_, err := artifact.WriteSnapshotStream(&snapshot, func(yield func([]byte, []byte) error) error {
 		for _, entry := range entries {

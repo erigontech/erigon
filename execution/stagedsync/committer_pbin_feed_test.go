@@ -28,12 +28,13 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
-	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 type calcPBinReader struct {
@@ -119,7 +120,7 @@ func TestPBinFeedSourcesMatchGeneratedCreateOverStorage(t *testing.T) {
 	keys := map[string]struct{}{string(addr[:]): {}}
 	sharedFeed, err := commitmentdb.BinFeedFromState(keys, nil, keys, finalReader)
 	require.NoError(t, err)
-	want := eip8297.StateRoot(eip8297.EmbedState([][]eip8297.State{
+	want := pbtfixtures.StateRoot(pbtstate.EmbedState([][]pbtstate.State{
 		{{Address: addr[:], Balance: balance, Slots: slots}},
 		{{Address: addr[:], Deleted: true}},
 		{{Address: addr[:], Balance: balance, Nonce: 1}},
@@ -144,7 +145,7 @@ func TestPBinFeedSourcesMatchGeneratedCreateOverStorage(t *testing.T) {
 func TestPBinFeedSourcesMatchReferenceAcrossBlocks(t *testing.T) {
 	address := common.Address{7}
 	addr := accounts.InternAddress(address)
-	states := [][]eip8297.State{
+	states := [][]pbtstate.State{
 		{{Address: address[:], Nonce: 1, Balance: *uint256.NewInt(9), Code: []byte{0x60, 0x01}}},
 		{{Address: address[:], Deleted: true}},
 		{{Address: address[:], Nonce: 3, Balance: *uint256.NewInt(11), Code: []byte{0x60, 0x02}}},
@@ -173,7 +174,7 @@ func TestPBinFeedSourcesMatchReferenceAcrossBlocks(t *testing.T) {
 		}
 		shared, err := commitmentdb.BinFeedFromState(keys, codeKeys, nil, reader)
 		require.NoError(t, err)
-		want := eip8297.StateRoot(eip8297.EmbedState(states[:i+1]))
+		want := pbtfixtures.StateRoot(pbtstate.EmbedState(states[:i+1]))
 		for j, feed := range []*commitment.PBinFeed{pbinFeedFromWrites(t, writes.build()), pbinFeedFromBAL(t, changes, state.NewNoopReader()), shared} {
 			got, err := pbt.NewTrie(contexts[j]).ProcessFeed(feed)
 			require.NoError(t, err)

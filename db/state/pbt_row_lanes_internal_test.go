@@ -20,12 +20,17 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io/fs"
 	"math/rand"
+	"path/filepath"
 	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common/dir"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
@@ -129,6 +134,28 @@ func TestPBinRowLanesRejectDuplicateBetweenLaneAndSkip(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "duplicate-skip")
 	require.Contains(t, err.Error(), fmt.Sprintf("%x", key))
+}
+
+func TestPBinRowLanesFinalizeReturnsFlushError(t *testing.T) {
+	rows, err := newPBinRowLanes(t.TempDir(), "flush-error")
+	require.NoError(t, err)
+	defer rows.close()
+	key := pbinRowLaneTestKey(0x40)
+	_, err = rows.collect(key, []byte{1})
+	require.NoError(t, err)
+	require.NoError(t, dir.RemoveFile(rows.lanes[pbinPartitionOf(key)].path))
+	require.ErrorIs(t, rows.finalize(), fs.ErrNotExist)
+}
+
+func TestPBinRowLanesLoadReturnsSkipError(t *testing.T) {
+	rows, err := newPBinRowLanes(t.TempDir(), "skip-error")
+	require.NoError(t, err)
+	defer rows.close()
+	rows.skip.Close()
+	rows.skip = etl.NewCollector("pbin-range-skip-error", filepath.Join(t.TempDir(), "missing"), etl.NewSortableBuffer(1), log.Root()).SortAndFlushInBackground(true)
+	_, err = rows.collect([]byte{1}, []byte{1})
+	require.NoError(t, err)
+	require.ErrorIs(t, rows.load(context.Background(), func([]byte, []byte) error { return nil }), fs.ErrNotExist)
 }
 
 func pbinRowLaneTestKey(value byte) []byte {

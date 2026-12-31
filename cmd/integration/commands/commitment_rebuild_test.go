@@ -132,7 +132,7 @@ func TestCommitmentRebuildWithoutHistoryDropsTheDBTail(t *testing.T) {
 	t.Cleanup(func() { datadirCli, noHistory, yes = prevDatadir, prevNoHistory, prevYes })
 	datadirCli, noHistory, yes = dirs.DataDir, true, true
 
-	require.NoError(t, commitmentRebuild(db, t.Context(), log.New(), state.RebuildTarget{}, nil))
+	require.NoError(t, commitmentRebuild(db, t.Context(), log.New()))
 	requireExecutionReset(t, db, countTail)
 }
 
@@ -144,7 +144,7 @@ func TestCommitmentRebuildRefusesUnretiredSteps(t *testing.T) {
 	datadirCli, noHistory, yes = dirs.DataDir, true, true
 
 	tail := countTail()
-	require.ErrorContains(t, commitmentRebuild(db, t.Context(), log.New(), state.RebuildTarget{}, nil), "run `erigon seg retire` first")
+	require.ErrorContains(t, commitmentRebuild(db, t.Context(), log.New()), "run `erigon seg retire` first")
 	require.Equal(t, tail, countTail())
 }
 
@@ -197,7 +197,7 @@ func TestCommitmentClearKeepsTheDBTail(t *testing.T) {
 	datadirCli, clearCommitment, yes = dirs.DataDir, true, true
 
 	tail := countTail()
-	require.NoError(t, commitmentRebuild(db, t.Context(), log.New(), state.RebuildTarget{}, nil))
+	require.NoError(t, commitmentRebuild(db, t.Context(), log.New()))
 	require.Equal(t, tail, countTail(), "--clear-commitment removes commitment only")
 }
 
@@ -250,7 +250,7 @@ func TestCommitmentRebuildWithoutHistoryAfterPrunedHistoryRefusal(t *testing.T) 
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
 
-	require.NoError(t, commitmentRebuild(db, t.Context(), log.New(), state.RebuildTarget{}, nil))
+	require.NoError(t, commitmentRebuild(db, t.Context(), log.New()))
 	commitmentHistory, err := filepath.Glob(filepath.Join(dirs.SnapHistory, "*-commitment.*.v"))
 	require.NoError(t, err)
 	require.Empty(t, commitmentHistory, "--no-history rebuilds the domain only")

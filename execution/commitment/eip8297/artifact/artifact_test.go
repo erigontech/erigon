@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"io"
 	"math/rand"
 	"os"
@@ -40,6 +41,23 @@ import (
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
+
+func TestPreimageRecordWriterCloseCleansUpAfterFlushFailure(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "preimage-close-")
+	require.NoError(t, err)
+	path := file.Name()
+	writer := &PreimageRecordWriter{slotFile: file, slotWriter: bufio.NewWriter(file)}
+	previousFlush := preimageScratchFileFlush
+	preimageScratchFileFlush = func(*bufio.Writer) error { return errors.New("test flush failure") }
+	t.Cleanup(func() { preimageScratchFileFlush = previousFlush })
+
+	closeErr := writer.Close()
+	require.ErrorContains(t, closeErr, "test flush failure")
+	require.Nil(t, writer.slotFile)
+	_, err = os.Stat(path)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.Error(t, file.Close())
+}
 
 type Preimage struct {
 	Address common.Address

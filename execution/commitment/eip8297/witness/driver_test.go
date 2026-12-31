@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 func TestPBinDriverBuildsEmbeddingInOrder(t *testing.T) {
@@ -60,7 +61,7 @@ func TestPBinDriverBuildsEmbeddingInOrder(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Empty(t, resolved)
-	want := []eip8297.Entry{
+	want := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyStorage(addressA, slot0), Value: storage0},
 		{Key: eip8297.TreeKeyStorage(addressB, slot64), Value: storage64},
 		{Key: eip8297.TreeKeyAccount(addressA, eip8297.BasicDataLeafKey), Value: pbinValueBytes(3)},
@@ -71,7 +72,7 @@ func TestPBinDriverBuildsEmbeddingInOrder(t *testing.T) {
 		{Key: eip8297.TreeKeyAccount(addressC, eip8297.CodeHashLeafKey), Value: codeHashValue[:]},
 	}
 	for chunkID, chunk := range eip8297.ChunkifyCode(code) {
-		want = append(want, eip8297.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunkID), Value: chunk[:]})
+		want = append(want, pbtfixtures.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunkID), Value: chunk[:]})
 	}
 	require.Equal(t, pbinReferenceRoot(want), root)
 
@@ -82,9 +83,9 @@ func TestPBinDriverBuildsEmbeddingInOrder(t *testing.T) {
 	require.NoError(t, err)
 	want = pbinRemoveEntry(want, eip8297.TreeKeyStorage(addressA, slot0))
 	want = pbinRemoveEntry(want, eip8297.TreeKeyAccount(addressA, eip8297.DelegationLeafKey))
-	want = append(want, eip8297.Entry{Key: eip8297.TreeKeyAccount(addressA, eip8297.CodeHashLeafKey), Value: codeHashValue[:]})
+	want = append(want, pbtfixtures.Entry{Key: eip8297.TreeKeyAccount(addressA, eip8297.CodeHashLeafKey), Value: codeHashValue[:]})
 	for chunkID, chunk := range eip8297.ChunkifyCode(code) {
-		want = append(want, eip8297.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunkID), Value: chunk[:]})
+		want = append(want, pbtfixtures.Entry{Key: eip8297.TreeKeyCodeChunk(codeHash, chunkID), Value: chunk[:]})
 	}
 	require.Equal(t, pbinReferenceRoot(pbinUniqueEntries(want)), root)
 }
@@ -93,12 +94,12 @@ func TestPBinDriverReadsBeforeWrites(t *testing.T) {
 	pbinUseBlake3(t)
 	key := eip8297.TreeKeyAccount([]byte{11}, 0)
 	value := pbinValueBytes(1)
-	tree, calls := pbinLazyTree(t, []eip8297.Entry{{Key: key, Value: value}})
+	tree, calls := pbinLazyTree(t, []pbtfixtures.Entry{{Key: key, Value: value}})
 	root, resolved, err := tree.Apply(PBinDriverInput{Reads: [][]byte{key}, Accounts: []PBinAccountUpdate{{Address: []byte{11}, Values: map[byte][]byte{0: pbinValueBytes(2)}}}})
 	require.NoError(t, err)
 	require.NotEmpty(t, resolved)
 	require.GreaterOrEqual(t, len(calls), 1)
-	require.NotEqual(t, pbinReferenceRoot([]eip8297.Entry{{Key: key, Value: value}}), root)
+	require.NotEqual(t, pbinReferenceRoot([]pbtfixtures.Entry{{Key: key, Value: value}}), root)
 }
 
 func TestPBinDriverDeletesZeroAccountValue(t *testing.T) {
@@ -116,7 +117,7 @@ func TestPBinDriverDeletesZeroAccountValue(t *testing.T) {
 	require.False(t, present)
 }
 
-func pbinRemoveEntry(entries []eip8297.Entry, key []byte) []eip8297.Entry {
+func pbinRemoveEntry(entries []pbtfixtures.Entry, key []byte) []pbtfixtures.Entry {
 	result := entries[:0]
 	for _, entry := range entries {
 		if !bytes.Equal(entry.Key, key) {
@@ -126,9 +127,9 @@ func pbinRemoveEntry(entries []eip8297.Entry, key []byte) []eip8297.Entry {
 	return result
 }
 
-func pbinUniqueEntries(entries []eip8297.Entry) []eip8297.Entry {
+func pbinUniqueEntries(entries []pbtfixtures.Entry) []pbtfixtures.Entry {
 	seen := make(map[string]struct{}, len(entries))
-	result := make([]eip8297.Entry, 0, len(entries))
+	result := make([]pbtfixtures.Entry, 0, len(entries))
 	for _, entry := range entries {
 		if _, ok := seen[string(entry.Key)]; ok {
 			continue

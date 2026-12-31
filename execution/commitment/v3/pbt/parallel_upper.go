@@ -133,12 +133,6 @@ type absentSource interface {
 	Absent(key []byte) bool
 }
 
-func (t *Trie) inheritHooks(dst *Trie) {
-	dst.coreActivityHook = t.coreActivityHook
-	dst.phaseHook = t.phaseHook
-	dst.coreEncodeHook = t.coreEncodeHook
-}
-
 func descriptorWithFallback(descriptor bucketDescriptor, present bool, err error, deltas []commitment.BranchDelta, initial *phaseBucketResult) (bucketDescriptor, bool, error) {
 	if err == nil {
 		return descriptor, present, nil
@@ -201,7 +195,7 @@ func (t *Trie) runSubtreeTask(workerCtx context.Context, workerContext commitmen
 		}
 	}
 	subtreeTrie.coreTask = &task
-	t.inheritHooks(subtreeTrie)
+	subtreeTrie.hooks = t.hooks
 	if _, err := subtreeTrie.Process(task.ops); err != nil {
 		return phaseBucketResult{}, fmt.Errorf("process subtree %x: %w", []byte(task.key), err)
 	}
@@ -278,8 +272,8 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 	}
 	var finalRoot common.Hash
 	if err := runPhasePlan(ctx, phaseWorkers, plan, factory, func(workerCtx context.Context, workerContext commitment.PatriciaContext, task phaseTask) error {
-		if t.phaseHook != nil {
-			if err := t.phaseHook(task, nil); err != nil {
+		if t.hooks.phase != nil {
+			if err := t.hooks.phase(task, nil); err != nil {
 				return err
 			}
 		}
@@ -314,8 +308,8 @@ func (t *Trie) processParallelPhaseA(ctx context.Context, workers int, plan phas
 			if round.owners, err = phaseOwners(plan.tasks, task.dependencies); err != nil {
 				return err
 			}
-			if t.joinHook != nil {
-				if err := t.joinHook(task, round); err != nil {
+			if t.hooks.join != nil {
+				if err := t.hooks.join(task, round); err != nil {
 					return err
 				}
 			}
@@ -372,7 +366,7 @@ func (t *Trie) runBucketJoin(workerCtx context.Context, workerContext commitment
 		return phaseBucketResult{}, err
 	}
 	bucketTrie.coreTask = &task
-	t.inheritHooks(bucketTrie)
+	bucketTrie.hooks = t.hooks
 	bucketTrie.roundPrev = make(map[string][]byte)
 	bucketTrie.bucketDirty = make(map[string][]byte)
 	childDeltas := make([]commitment.BranchDelta, 0)
@@ -389,8 +383,8 @@ func (t *Trie) runBucketJoin(workerCtx context.Context, workerContext commitment
 	if local.owners, err = phaseOwners(tasks, task.dependencies); err != nil {
 		return phaseBucketResult{}, err
 	}
-	if t.joinHook != nil {
-		if err := t.joinHook(task, local); err != nil {
+	if t.hooks.join != nil {
+		if err := t.hooks.join(task, local); err != nil {
 			return phaseBucketResult{}, err
 		}
 	}
@@ -417,7 +411,7 @@ func (t *Trie) runChainTask(workerCtx context.Context, workerContext commitment.
 		return phaseBucketResult{}, err
 	}
 	chainTrie.coreTask = &task
-	t.inheritHooks(chainTrie)
+	chainTrie.hooks = t.hooks
 	if task.zone == eip8297.StorageZone {
 		changed := make(map[string]phaseBucketResult)
 		for _, dependency := range task.dependencies {
@@ -474,11 +468,11 @@ func (t *Trie) coreApply(op *Op) error {
 	if t.coreTask == nil {
 		return nil
 	}
-	if t.coreActivityHook != nil {
-		t.coreActivityHook(true)
-		defer t.coreActivityHook(false)
+	if t.hooks.coreActivity != nil {
+		t.hooks.coreActivity(true)
+		defer t.hooks.coreActivity(false)
 	}
-	if t.phaseHook == nil {
+	if t.hooks.phase == nil {
 		return nil
 	}
 	op.Drop = bytes.Clone(op.Drop)
@@ -486,14 +480,14 @@ func (t *Trie) coreApply(op *Op) error {
 		copied := *op.merge
 		op.merge = &copied
 	}
-	return t.phaseHook(*t.coreTask, op)
+	return t.hooks.phase(*t.coreTask, op)
 }
 
 func (t *Trie) coreEncode(key []byte) error {
-	if t.coreEncodeHook == nil || t.coreTask == nil {
+	if t.hooks.coreEncode == nil || t.coreTask == nil {
 		return nil
 	}
-	return t.coreEncodeHook(*t.coreTask, key)
+	return t.hooks.coreEncode(*t.coreTask, key)
 }
 
 func (t *Trie) ownsRecordKey(key []byte) bool {

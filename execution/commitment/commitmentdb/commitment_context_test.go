@@ -76,7 +76,30 @@ func TestLegacyCommitmentStateDispatch(t *testing.T) {
 	}
 }
 
+func TestComputeCommitmentKeepsCodeKeysAfterFailure(t *testing.T) {
+	sdc := &SharedDomainsCommitmentContext{
+		sharedDomains:    &pbinStateStubSD{},
+		commitmentDomain: kv.CommitmentBinDomain,
+		updates:          commitment.NewUpdates(commitment.ModeDirect, t.TempDir(), nil),
+		codeKeys:         map[string]struct{}{"code": {}},
+		pbinFeed:         &commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{{Address: []byte{1}}}},
+		patriciaTrie:     &failingPBinTrie{},
+		variant:          commitment.VariantBinPatriciaTrie,
+	}
+	_, err := sdc.ComputeCommitment(t.Context(), nil, false, 0, 0, "", nil)
+	require.ErrorContains(t, err, "test pbin process failure")
+	require.Equal(t, map[string]struct{}{"code": {}}, sdc.codeKeys)
+}
+
 type stateCodecTrie struct{ testTrie }
+
+type failingPBinTrie struct{ testTrie }
+
+func (*failingPBinTrie) Variant() commitment.TrieVariant { return commitment.VariantBinPatriciaTrie }
+
+func (*failingPBinTrie) ProcessPBinFeed(context.Context, *commitment.PBinFeed, func(*commitment.CommitProgress)) ([]byte, error) {
+	return nil, errors.New("test pbin process failure")
+}
 
 type testTrie struct{}
 

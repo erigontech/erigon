@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/rules/merge"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
 )
 
 type pbinStatelessFixture struct {
@@ -60,7 +61,7 @@ func newPBinStatelessFixture(t *testing.T) *pbinStatelessFixture {
 	otherBasic, err := eip8297.EncodeBasicData(0, uint256.NewInt(3), 0)
 	require.NoError(t, err)
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 		{Key: eip8297.TreeKeyAccount(other[:], eip8297.BasicDataLeafKey), Value: otherBasic[:]},
@@ -97,7 +98,7 @@ func pbinStatelessValueArray(value byte) [eip8297.ValueLength]byte {
 	return result
 }
 
-func pbinStatelessEntriesToOps(entries []eip8297.Entry) []pbtengine.Op {
+func pbinStatelessEntriesToOps(entries []pbtfixtures.Entry) []pbtengine.Op {
 	result := make([]pbtengine.Op, len(entries))
 	for i, entry := range entries {
 		var value [eip8297.ValueLength]byte
@@ -198,7 +199,7 @@ func TestPBinWitnessStatelessWithdrawalUsesBasicCodeSize(t *testing.T) {
 	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), uint64(len(code)))
 	require.NoError(t, err)
 	codeHash := eip8297.CodeHashValue(crypto.Keccak256Hash(code))
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: codeHash[:]},
 	}
@@ -230,7 +231,7 @@ func TestPBinWitnessStatelessDelegationUsesDesignatorCodeHash(t *testing.T) {
 	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), 0)
 	require.NoError(t, err)
 	delegationValue := eip8297.EncodeDelegation(delegation)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey), Value: delegationValue[:]},
 	}
@@ -258,7 +259,7 @@ func TestPBinWitnessStatelessClearsDelegationToEmptyCodeHash(t *testing.T) {
 	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), 0)
 	require.NoError(t, err)
 	delegationValue := eip8297.EncodeDelegation(delegation)
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey), Value: delegationValue[:]},
 	}
@@ -378,7 +379,7 @@ func TestPBinWitnessStatelessGenuineSystemAccessNeedsProof(t *testing.T) {
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
 	otherBasic := pbinStatelessAccountBasic(1)
 	ctx := newPBinWitnessInputContext()
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(system[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(system[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 		{Key: eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey), Value: otherBasic[:]},
@@ -511,7 +512,7 @@ func TestPBinWitnessStatelessMissingStorageForExistingEmptyAccountErrors(t *test
 	address := common.HexToAddress("0x6600000000000000000000000000000000000000")
 	codeHash := eip8297.CodeHashValue(common.Hash{})
 	slot := common.HexToHash("0x100")
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: codeHash[:]},
 		{Key: eip8297.TreeKeyStorage(address[:], slot[:]), Value: pbinStatelessValue(1)},
 	}
@@ -534,7 +535,7 @@ func TestPBinWitnessStatelessMissingStorageForExistingEmptyAccountErrors(t *test
 func TestPBinWitnessStatelessRejectsHeaderOnlyAccountWithoutIdentityLeaf(t *testing.T) {
 	address := common.HexToAddress("0x6900000000000000000000000000000000000000")
 	slot := common.HexToHash("0x03")
-	entries := []eip8297.Entry{{
+	entries := []pbtfixtures.Entry{{
 		Key:   eip8297.TreeKeyStorage(address[:], slot[:]),
 		Value: pbinStatelessValue(9),
 	}}
@@ -624,7 +625,7 @@ func pbinSystemAddressWitness(t *testing.T, f *pbinStatelessFixture, system comm
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
 	otherBasic := pbinStatelessAccountBasic(1)
 	ctx := newPBinWitnessInputContext()
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(system[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(system[:], eip8297.CodeHashLeafKey), Value: emptyCodeHash[:]},
 		{Key: eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey), Value: otherBasic[:]},
@@ -649,7 +650,7 @@ func pbinSystemContractWitness(t *testing.T, address common.Address) (*Execution
 	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(1), uint64(len(code)))
 	require.NoError(t, err)
 	codeHash := eip8297.CodeHashValue(crypto.Keccak256Hash(code))
-	entries := []eip8297.Entry{
+	entries := []pbtfixtures.Entry{
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
 		{Key: eip8297.TreeKeyAccount(address[:], eip8297.CodeHashLeafKey), Value: codeHash[:]},
 	}

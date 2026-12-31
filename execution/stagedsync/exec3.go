@@ -17,7 +17,6 @@
 package stagedsync
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -37,7 +36,6 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawdbhelpers"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -722,20 +720,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 	return nil
 }
 
-// headerRootMismatch reports whether a computed state root fails the header
-// state-root check. Variant-independent and on by default;
-// dbg.CheckHeaderStateRoot switches the check off for a chain whose headers
-// this node cannot reproduce.
-func headerRootMismatch(computed, expected []byte) bool {
-	if !dbg.CheckHeaderStateRoot {
-		// Every execution entry point runs through here, so this is what reaches the
-		// integration and test runners too, not just node startup.
-		dbg.WarnHeaderStateRootCheckDisabled()
-		return false
-	}
-	return !bytes.Equal(computed, expected)
-}
-
 func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, applyTx kv.TemporalRwTx, s *StageState, logger log.Logger, u Unwinder) error {
 	minBlockNum := s.BlockNumber
 	if blockNumber <= minBlockNum {
@@ -753,7 +737,7 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	unwindTo := blockNumber - jump
 
 	if unwindTo < unwindToLimit {
-		if err := checkUnwindConversionPoint(applyTx.Debug().Dirs(), unwindTo, dbstate.ConversionFloorBlock); err != nil {
+		if err := checkUnwindConversionPoint(applyTx.Debug().Dirs(), unwindTo, kv.ConversionFloorBlock); err != nil {
 			return err
 		}
 		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, unwindToLimit)
