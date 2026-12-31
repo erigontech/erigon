@@ -159,10 +159,28 @@ func (tx *AccessListTx) MarshalJSON() ([]byte, error) {
 }
 
 func (tx *DynamicFeeTransaction) MarshalJSON() ([]byte, error) {
-	var enc txJSON
-	// These are set for all txn types.
+	enc := toDynamicFeeTxJSON(tx)
 	enc.Hash = tx.Hash()
 	enc.Type = hexutil.Uint64(tx.Type())
+	return json.Marshal(enc)
+}
+
+func (tx *SetCodeTransaction) MarshalJSON() ([]byte, error) {
+	enc := toDynamicFeeTxJSON(&tx.DynamicFeeTransaction)
+	enc.Hash = tx.Hash()
+	enc.Type = hexutil.Uint64(tx.Type())
+	auths := make([]JsonAuthorization, len(tx.Authorizations))
+	for i := range tx.Authorizations {
+		auths[i] = JsonAuthorization{}.FromAuthorization(tx.Authorizations[i])
+	}
+	enc.Authorizations = &auths
+	return json.Marshal(enc)
+}
+
+// toDynamicFeeTxJSON leaves Hash and Type to the caller: types that embed
+// DynamicFeeTransaction have their own.
+func toDynamicFeeTxJSON(tx *DynamicFeeTransaction) *txJSON {
+	var enc txJSON
 	enc.ChainID = (*hexutil.U256)(&tx.ChainID)
 	enc.AccessList = &tx.AccessList
 	enc.Nonce = (*hexutil.Uint64)(&tx.Nonce)
@@ -175,7 +193,7 @@ func (tx *DynamicFeeTransaction) MarshalJSON() ([]byte, error) {
 	enc.V = (*hexutil.U256)(&tx.V)
 	enc.R = (*hexutil.U256)(&tx.R)
 	enc.S = (*hexutil.U256)(&tx.S)
-	return json.Marshal(&enc)
+	return &enc
 }
 
 func toBlobTxJSON(tx *BlobTx) *txJSON {
