@@ -438,7 +438,7 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 		{name: "minimal with no published segments", head: 166_080, stored: true, wantFloor: 35_008, wantLog: true},
 		{name: "minimal with two published segments", head: 166_080, stored: true, published: []uint64{0, limit}, wantFloor: 35_008, wantFirst: 2 * limit, wantLog: true},
 		{name: "minimal with only the second segment published", head: 166_080, stored: true, published: []uint64{limit}, wantFloor: 35_008, wantLog: true},
-		{name: "minimal on restart with published segments", head: 160_000, stored: true, unopened: true, published: []uint64{0, limit}, wantFloor: 28_928, wantFirst: 2 * limit, wantLog: true},
+		{name: "minimal on restart with published segments", head: 160_000, stored: true, unopened: true, published: []uint64{0, limit}, wantFloor: 28_928, wantFirst: 2 * limit},
 		{name: "minimal without a stored regime", head: 160_000, wantFloor: 28_928},
 		{name: "distance", head: 160_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 150_000}, wantFloor: 10_000, wantLog: true},
 		{name: "distance past tip", head: 1_000_000, stored: true, sidecars: clparams.CaplinFloor{Distance: 300_000}, wantFloor: 700_000, wantLog: true},
@@ -495,7 +495,10 @@ func TestCleanupAndPruningRetiresBlobSnapshotsByFloor(t *testing.T) {
 				blobStore:    blobStore,
 				peerDas:      peerDas,
 				antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, retention.Blocks, tc.sidecars.Archive, false, tc.sidecars.Slot, clock.GetCurrentSlot, nil),
-				caplinConfig: clparams.CaplinConfig{Retention: retention, RetentionStored: tc.stored, BlobPruningDisabled: tc.disabled},
+				caplinConfig: clparams.CaplinConfig{Retention: retention, BlobPruningDisabled: tc.disabled},
+			}
+			if tc.stored {
+				cfg.caplinConfig.StoredRetention = &retention
 			}
 			if tc.worker {
 				clock.EXPECT().GetCurrentSlot().Return(tc.head)
@@ -585,7 +588,7 @@ func TestCleanupAndPruningPrunesColumnsAfterBlobSnapshotRetirementPanics(t *test
 		blobStore:    blobStore,
 		peerDas:      peerDas,
 		antiquary:    antiquary.NewAntiquary(t.Context(), nil, nil, nil, &beaconCfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, false, false, false, 0, nil, nil),
-		caplinConfig: clparams.CaplinConfig{RetentionStored: true},
+		caplinConfig: clparams.CaplinConfig{StoredRetention: &clparams.CaplinRetention{}},
 	}
 
 	require.NoError(t, cleanupAndPruning(t.Context(), logger, cfg, Args{}))

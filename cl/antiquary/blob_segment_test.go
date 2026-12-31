@@ -198,6 +198,37 @@ func TestRetireBlobSnapshotsBelowNotifiesDownloaderWithoutBlockRetention(t *test
 	require.FileExists(t, second)
 }
 
+func TestRetireBlobSnapshotsBelowLeavesSegmentsUnopened(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	for _, tc := range []struct {
+		name   string
+		floor  uint64
+		blocks bool
+		ready  bool
+	}{
+		{name: "zero floor"},
+		{name: "block history", floor: limit, blocks: true},
+		{name: "folder already open", floor: limit, ready: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch = 0
+			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &cfg, dirs, log.New())
+			t.Cleanup(sn.Close)
+			if tc.ready {
+				require.NoError(t, sn.OpenFolder())
+			}
+			writeCaplinSegment(t, dirs, snaptype.BlobSidecars, 0, log.New())
+			a := NewAntiquary(t.Context(), nil, nil, nil, &cfg, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, tc.blocks, false, false, 0, nil, nil)
+			require.NoError(t, a.RetireBlobSnapshotsBelow(tc.floor, true))
+			require.Zero(t, sn.FrozenBlobs())
+			require.NoError(t, sn.OpenFolder())
+			require.Equal(t, uint64(limit), sn.FrozenBlobs())
+		})
+	}
+}
+
 func TestRetireBlobSnapshotsBelowBacksOffAfterAFailedOpen(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	cfg := clparams.MainnetBeaconConfig

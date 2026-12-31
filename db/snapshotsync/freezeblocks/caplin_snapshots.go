@@ -691,11 +691,12 @@ func (s *CaplinSnapshots) RetireBlobsBelow(floor uint64, publishedOnly bool, onD
 	if publishedOnly {
 		cfg, _ := snapcfg.KnownCfg(s.Cfg().ChainName)
 		for _, seg := range blobs {
+			if seg.To() >= blockTo {
+				break
+			}
 			if !cfg.Preverified.Items.Contains(seg.Src().FileName()) {
-				if seg.From()+1 < blockTo {
-					s.logger.Debug("Keeping snapshots from the first unpublished segment", "from", seg.From(), "type", snaptype.BlobSidecars.Name())
-				}
-				blockTo = min(blockTo, seg.From()+1)
+				s.logger.Debug("Keeping snapshots from the first unpublished segment", "from", seg.From(), "type", snaptype.BlobSidecars.Name())
+				blockTo = seg.From() + 1
 				break
 			}
 		}
