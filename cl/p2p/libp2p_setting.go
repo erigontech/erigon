@@ -63,7 +63,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		BehaviourPenaltyDecay:       scoreDecay(10*oneEpochDuration, beaconConfig), // 10 epochs
 		DecayInterval:               oneSlotDuration,
 		DecayToZero:                 gossip.DecayToZero,
-		RetainScore:                 100 * oneEpochDuration, // Retain for 100 epochs
+		RetainScore:                 clparams.MaxEpochsPerTimer * oneEpochDuration,
 		SeenMsgTTL:                  seenTTL,
 	}
 	pubsubQueueSize := 600
@@ -79,6 +79,7 @@ func (p *p2pManager) pubsubOptions(beaconConfig *clparams.BeaconChainConfig) ([]
 		pubsub.WithGossipSubParams(pubsubGossipParam()),
 		pubsub.WithSubscriptionFilter(gossipSubscriptionFilter(forkDigests, gossipTopicNames(p.cfg.NetworkConfig, beaconConfig))),
 		pubsub.WithMessagePriority(gossipMessageHasPriority),
+		pubsub.WithAppSpecificRpcInspector(newEnvelopeInspector()),
 		pubsub.WithMaxOutboundSubscriptionsPerRPC(maxOutboundSubscriptionsPerRPC),
 	}
 	return psOpts, nil

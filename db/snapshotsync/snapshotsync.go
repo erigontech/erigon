@@ -667,7 +667,7 @@ func SnapshotsToDownload(
 			continue
 		}
 
-		if isStateSnapshot(p.Name) && blockReader.FreezingCfg().DisableDownloadE3 {
+		if skipStateSnapshot(p.Name, blockReader.FreezingCfg().DisableDownloadE3, syncCfg) {
 			continue
 		}
 		if skipBlobDownload(p.Name, caplinRetention.Sidecars.Archive, blobFloor) {
@@ -678,13 +678,6 @@ func SnapshotsToDownload(
 		}
 		if headerchain &&
 			!(strings.Contains(p.Name, "headers") || strings.Contains(p.Name, "bodies") || p.Name == "salt-blocks.txt" || p.Name == "erigondb.toml") {
-			continue
-		}
-		if !syncCfg.KeepExecutionProofs && isStateHistory(p.Name) && strings.Contains(p.Name, kv.CommitmentDomain.String()) {
-			continue
-		}
-
-		if !syncCfg.PersistReceiptsCacheV2 && isStateSnapshot(p.Name) && strings.Contains(p.Name, kv.RCacheDomain.String()) {
 			continue
 		}
 
@@ -713,6 +706,62 @@ func SnapshotsToDownload(
 		items = append(items, p)
 	}
 	return items, nil
+}
+
+func skipStateSnapshot(name string, disableE3 bool, syncCfg ethconfig.Sync) bool {
+	if !isStateSnapshot(name) {
+		return false
+	}
+	return disableE3 ||
+		!syncCfg.PersistReceiptsCacheV2 && strings.Contains(name, kv.RCacheDomain.String()) ||
+		!syncCfg.KeepExecutionProofs && isStateHistory(name) && strings.Contains(name, kv.CommitmentDomain.String())
+}
+
+func checkCommitmentDownloads(items []snapcfg.PreverifiedItem, incompatible map[string]bool, localV3Tip uint64, localV3 bool) error {
+	v3Remedy := "sync with `--experimental.commitment-v3` off, then convert it with `integration commitment convert --v3` before enabling it"
+	if localV3 {
+		v3Remedy = "run with `--snap.skip-state-snapshot-download`, or restore with `integration commitment convert --restore`, sync with `--experimental.commitment-v3` off and convert again"
+	}
+	legacyRemedy := "run with `--experimental.commitment-v3` or `--snap.skip-state-snapshot-download`"
+	var stateTip uint64
+	commitmentTip := localV3Tip
+	var skippedTip uint64
+	for _, p := range items {
+		if missing, ok := incompatible[p.Name]; ok {
+			if missing && isStateHistory(p.Name) {
+				return fmt.Errorf("the snapshot manifest has both v2 and v3 commitment history for the step range of %s: "+
+					"delete the chaindata folder and restart without `--prune.include-commitment-history` or with `--snap.skip-state-snapshot-download`", p.Name)
+			}
+			if missing && !statecfg.ExperimentalCommitmentV3 {
+				return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has no matching legacy commitment for %s: %s", p.Name, legacyRemedy)
+			}
+			if missing {
+				return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", p.Name, v3Remedy)
+			}
+			if info, _, ok := snaptype.ParseFileName("", p.Name); ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
+				skippedTip = max(skippedTip, info.To)
+			}
+			continue
+		}
+		if !strings.HasPrefix(p.Name, "domain/") {
+			continue
+		}
+		info, _, ok := snaptype.ParseFileName("", p.Name)
+		if !ok {
+			continue
+		}
+		stateTip = max(stateTip, info.To)
+		if info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
+			commitmentTip = max(commitmentTip, info.To)
+		}
+	}
+	if stateTip > commitmentTip && statecfg.ExperimentalCommitmentV3 {
+		return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for steps %d-%d of its state: %s", commitmentTip, stateTip, v3Remedy)
+	}
+	if stateTip > commitmentTip && skippedTip > commitmentTip {
+		return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has no matching legacy commitment for steps %d-%d of its state: %s", commitmentTip, min(stateTip, skippedTip), legacyRemedy)
+	}
+	return nil
 }
 
 // SyncSnapshots - Check snapshot states, determine what needs to be requested from the downloader
@@ -780,60 +829,35 @@ func SyncSnapshots(
 			}
 		}
 		incompatibleCommitment := incompatibleCommitmentFiles(snapCfg.Preverified.Items, localV3Tip)
-		v3Remedy := "sync with `--experimental.commitment-v3` off, then convert it with `integration commitment convert --v3` before enabling it"
-		if localV3 {
-			v3Remedy = "run with `--snap.skip-state-snapshot-download`, or restore with `integration commitment convert --restore`, sync with `--experimental.commitment-v3` off and convert again"
-		}
-		legacyRemedy := "run with `--experimental.commitment-v3` or `--snap.skip-state-snapshot-download`"
 		items, err := SnapshotsToDownload(ctx, logPrefix, headerchain, caplinRetention, blobRetention, prune, tx, blockReader, cc, syncCfg, stepSize, snapCfg.Preverified, toBlock, toStep)
 		if err != nil {
 			return err
 		}
+		toCheck := items
+		if headerchain && toBlock == 0 {
+			toCheck = nil
+			checkHistory := !prune.History.Enabled() && !prune.CommitmentHistoryAmount().Enabled()
+			for _, p := range snapCfg.Preverified.Items {
+				if !strings.HasPrefix(p.Name, "domain/") && !(checkHistory && isStateHistory(p.Name)) {
+					continue
+				}
+				if !skipStateSnapshot(p.Name, blockReader.FreezingCfg().DisableDownloadE3, syncCfg) {
+					toCheck = append(toCheck, p)
+				}
+			}
+		}
+		if err := checkCommitmentDownloads(toCheck, incompatibleCommitment, localV3Tip, localV3); err != nil {
+			return err
+		}
 		downloadRequest := make([]dbservices.DownloadRequest, 0, len(items))
-		var skippedTip uint64
 		for _, p := range items {
-			if missing, ok := incompatibleCommitment[p.Name]; ok {
-				if missing && isStateHistory(p.Name) {
-					return fmt.Errorf("the snapshot manifest has both v2 and v3 commitment history for the step range of %s: "+
-						"delete the chaindata folder and restart without `--prune.include-commitment-history` or with `--snap.skip-state-snapshot-download`", p.Name)
-				}
-				if missing && !statecfg.ExperimentalCommitmentV3 {
-					return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for %s: %s", p.Name, legacyRemedy)
-				}
-				if missing {
-					return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for %s: %s", p.Name, v3Remedy)
-				}
-				if info, _, ok := snaptype.ParseFileName("", p.Name); ok && info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
-					skippedTip = max(skippedTip, info.To)
-				}
+			if _, skip := incompatibleCommitment[p.Name]; skip {
 				continue
 			}
 			downloadRequest = append(downloadRequest, dbservices.DownloadRequest{
 				Path:        p.Name,
 				TorrentHash: p.Hash,
 			})
-		}
-
-		var stateTip uint64
-		commitmentTip := localV3Tip
-		for _, request := range downloadRequest {
-			if !strings.HasPrefix(request.Path, "domain/") {
-				continue
-			}
-			info, _, ok := snaptype.ParseFileName("", request.Path)
-			if !ok {
-				continue
-			}
-			stateTip = max(stateTip, info.To)
-			if info.TypeString == kv.CommitmentDomain.String() && info.Ext == ".kv" {
-				commitmentTip = max(commitmentTip, info.To)
-			}
-		}
-		if stateTip > commitmentTip && statecfg.ExperimentalCommitmentV3 {
-			return fmt.Errorf("commitment v3 is enabled, but the snapshot manifest has no v3 commitment for steps %d-%d of its state: %s", commitmentTip, stateTip, v3Remedy)
-		}
-		if stateTip > commitmentTip && skippedTip > commitmentTip {
-			return fmt.Errorf("commitment v3 is disabled, but the snapshot manifest has only v3 commitment for steps %d-%d of its state: %s", commitmentTip, min(stateTip, skippedTip), legacyRemedy)
 		}
 
 		// Only add the preverified hashes until the initial sync completed for the first time.

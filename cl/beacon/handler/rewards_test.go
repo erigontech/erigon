@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -46,24 +47,21 @@ import (
 func TestFindEpochRootEmptyEpochZero(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	a := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
-	var root common.Hash
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		root, err = a.findEpochRoot(tx, 0)
+	require.ErrorContains(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, _, err := a.findEpochRoot(tx, 0)
 		return err
-	}))
-	require.Zero(t, root, "findEpochRoot on empty epoch zero must return the zero hash")
+	}), "no block found for epoch 0")
 }
 
 func TestFindEpochRootBoundsEpoch(t *testing.T) {
 	root := common.Hash{1}
 	for _, tt := range []struct {
-		name string
-		slot uint64
-		want common.Hash
+		name  string
+		slot  uint64
+		found bool
 	}{
-		{name: "first slot", slot: 32, want: root},
-		{name: "last slot", slot: 63, want: root},
+		{name: "first slot", slot: 32, found: true},
+		{name: "last slot", slot: 63, found: true},
 		{name: "previous epoch", slot: 31},
 		{name: "next epoch", slot: 64},
 	} {
@@ -74,13 +72,19 @@ func TestFindEpochRootBoundsEpoch(t *testing.T) {
 				return beacon_indicies.MarkRootCanonical(tx, tt.slot, root)
 			}))
 
-			var got common.Hash
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				var err error
-				got, err = a.findEpochRoot(tx, 1)
+			var gotRoot common.Hash
+			var gotSlot uint64
+			err := db.View(t.Context(), func(tx kv.Tx) (err error) {
+				gotRoot, gotSlot, err = a.findEpochRoot(tx, 1)
 				return err
-			}))
-			require.Equal(t, tt.want, got)
+			})
+			if !tt.found {
+				require.ErrorContains(t, err, "no block found for epoch 1")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, root, gotRoot)
+			require.Equal(t, tt.slot, gotSlot)
 		})
 	}
 }
@@ -268,6 +272,40 @@ func TestGetBlockRewards(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, c.expectedResp, string(out))
 		})
+	}
+}
+
+func TestGetBlockRewardsArchiveRejectsNoncanonicalRoot(t *testing.T) {
+	db, blocks, _, pre, post, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
+	fcu.FinalizedSlotVal = post.Slot() + 1
+	readWithoutExecutionBodies(t, h, db, pre)
+	canonicalRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.FinalizedCheckpointVal = solid.Checkpoint{Root: canonicalRoot}
+	for _, blockID := range []string{common.Hash(canonicalRoot).Hex(), fmt.Sprint(post.Slot()), "finalized"} {
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+blockID)
+		require.Equal(t, http.StatusOK, status, "block %s: %s", blockID, body)
+		require.Contains(t, body, `"finalized":true`)
+	}
+
+	sideRoot, err := writeNoncanonicalHeader(t, db, post.Slot()).HashSSZ()
+	require.NoError(t, err)
+	status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+	require.Equal(t, http.StatusNotFound, status, body)
+	require.Contains(t, body, "state not found")
+
+	// From LowestAvailableSlot on, fork choice has the rewards of the noncanonical block.
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{sideRoot: {Attestations: 7}}
+	for _, tc := range []struct {
+		lowestAvailableSlot uint64
+		status              int
+	}{
+		{post.Slot(), http.StatusOK},
+		{post.Slot() + 1, http.StatusNotFound},
+	} {
+		fcu.LowestAvailableSlotVal = &tc.lowestAvailableSlot
+		status, body := getProposerDutiesStatus(t, h, "/eth/v1/beacon/rewards/blocks/"+common.Hash(sideRoot).Hex())
+		require.Equal(t, tc.status, status, "lowest available slot %d: %s", tc.lowestAvailableSlot, body)
 	}
 }
 

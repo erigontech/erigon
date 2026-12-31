@@ -35,6 +35,8 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
+	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
@@ -229,6 +231,51 @@ func TestGraphQLCallStatus(t *testing.T) {
 	}
 }
 
+// Over JSON-RPC an ommer looks as in eth_getUncleByBlockNumberAndIndex, plus its total difficulty.
+func TestGraphQLBlockDetailsOmmers(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	chain, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i == 1 {
+			ommer := b.PrevBlock(0).Header()
+			ommer.Extra = []byte("ommer")
+			b.AddUncle(ommer)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	base := newBaseApiForTest(m)
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	api := NewGraphQLAPI(base, m.DB, eth, nil, &rpccfg.GraphQLApiConfig{})
+
+	uncle, err := eth.GetUncleByBlockNumberAndIndex(t.Context(), 2, 0)
+	require.NoError(t, err)
+	ommerTd := new(uint256.Int).Add(&m.Genesis.HeaderNoCopy().Difficulty, &chain.Blocks[1].Uncles()[0].Difficulty)
+	uncle.TotalDifficulty = (*hexutil.U256)(ommerTd)
+
+	for i, want := range [][]*ethapi.RPCBlock{{}, {uncle}} {
+		wantJSON, err := json.Marshal(want)
+		require.NoError(t, err)
+		byNumber, err := api.GetBlockDetails(t.Context(), rpc.BlockNumber(i+1), nil)
+		require.NoError(t, err)
+		byHash, err := api.GetBlockDetailsByHash(t.Context(), chain.Blocks[i].Hash(), nil)
+		require.NoError(t, err)
+		for _, details := range []map[string]any{byNumber, byHash} {
+			got, err := json.Marshal(details["ommers"])
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantJSON), string(got))
+
+			block := details["block"].(*GraphQLBlock)
+			wantBlock, err := json.Marshal(block.RPCBlock)
+			require.NoError(t, err)
+			got, err = json.Marshal(block)
+			require.NoError(t, err)
+			require.JSONEq(t, string(wantBlock), string(got))
+		}
+	}
+}
+
 func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
 	t.Parallel()
 
@@ -239,6 +286,12 @@ func TestGraphQLReceiptMarshalsSignature(t *testing.T) {
 	data, err := json.Marshal(got)
 	require.NoError(t, err)
 	require.Contains(t, string(data), `"v":"0x1b","r":"0xa","s":"0xb"`)
+
+	withoutSource := *got
+	withoutSource.Transaction, withoutSource.Receipt = nil, nil
+	want, err := json.Marshal(withoutSource)
+	require.NoError(t, err)
+	require.JSONEq(t, string(want), string(data), "the source must not be in the response")
 }
 
 type pendingPoolClient struct {

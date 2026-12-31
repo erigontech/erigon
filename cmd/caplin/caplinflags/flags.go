@@ -45,12 +45,14 @@ var CliFlags = []cli.Flag{
 	&utils.CaplinAcceptAttesterSlashingsFlag,
 	&utils.CaplinPartialColumnsFlag,
 	&utils.BeaconApiAllowMethodsFlag,
+	&utils.BeaconApiVirtualHostsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.CaplinCheckpointSyncUrlFlag,
 	&utils.CaplinMaxPeerCount,
 	&utils.CaplinIPBlockLimitsDisableFlag,
 	&utils.CaplinIPBlockLimitsTrustedCIDRsFlag,
 	&utils.CaplinSubscribeAllTopicsFlag,
+	&utils.CaplinNATFlag,
 }
 
 var (

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"runtime"
 	"slices"
 	"time"
 
@@ -346,10 +347,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	go func(ctx context.Context) {
-		<-ctx.Done()
-		closeDBs()
-	}(ctx)
+	// Join maintenance before closing the databases it uses.
+	defer closeDBs()
 	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
 		return fmt.Errorf("forget blob history: %w", err)
 	}
@@ -493,7 +492,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
-	das.InitEarliestAvailableSlot(peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
+	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
+	defer stopCleanup()
+	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
 	var envelopeRebuilder interface {
 		handlers.EnvelopeRebuilder
 		Rebuild(context.Context, *envelope_history.PreparedRebuild) (*cltypes.SignedExecutionPayloadEnvelope, error)
@@ -745,8 +746,13 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				log.Warn("[Beacon API] error serving", "err", err)
 			}
 		}()
-		log.Info("Beacon API started", "addr", config.BeaconAPIRouter.Address)
 		apiHandler.LogGraffitiIdentification()
+	}
+
+	// Retiring loose copies requires a durable directory rename.
+	if runtime.GOOS != "windows" {
+		stopCompaction := blob_storage.StartColumnCompaction(ctx, indexDB, columnStorage)
+		defer stopCompaction()
 	}
 
 	stageCfg := stages.ClStagesCfg(
@@ -771,6 +777,8 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		peerDas,
 	)
 	defer stageCfg.Close()
+	stopMaintenance := stageCfg.StartSidecarMaintenance(ctx, logger)
+	defer stopMaintenance()
 	sync := stages.ConsensusClStages()
 
 	logger.Info("[Caplin] starting clstages loop")

@@ -162,8 +162,8 @@ func (t *TopicSubscriptions) SubscribeWithExpiry(topic string, expiry time.Time)
 				return err
 			}
 		}
-		// subscribe the topic
-		s, err := sub.topic.Subscribe()
+		// Messages are handled in the topic validator and the subscription is never read.
+		s, err := sub.topic.Subscribe(pubsub.WithMessageFilter(func(*pubsub.Message) bool { return false }))
 		if err != nil {
 			return err
 		}

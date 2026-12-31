@@ -282,68 +282,6 @@ const resultsFile = "/tmp/erigon_gzip_latency_results.txt"
 
 // --- Benchmarks ---
 
-func benchmarkGzipHandler(b *testing.B, payload []byte, wrap func(http.Handler) http.Handler) {
-	handler := wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write(payload) //nolint:errcheck
-	}))
-
-	srv := httptest.NewServer(handler)
-	defer srv.Close()
-
-	client := &http.Client{Transport: &http.Transport{DisableCompression: true}}
-
-	for range 5 {
-		req, _ := http.NewRequestWithContext(b.Context(), http.MethodPost, srv.URL, bytes.NewReader(payload))
-		req.Header.Set("Accept-Encoding", "gzip")
-		resp, _ := client.Do(req)
-		if resp != nil {
-			io.Copy(io.Discard, resp.Body) //nolint:errcheck
-			resp.Body.Close()
-		}
-	}
-
-	b.SetBytes(int64(len(payload)))
-	b.ReportAllocs()
-	b.ResetTimer()
-
-	var totalLatency time.Duration
-	for i := 0; i < b.N; i++ {
-		req, _ := http.NewRequestWithContext(b.Context(), http.MethodPost, srv.URL, bytes.NewReader(payload))
-		req.Header.Set("Accept-Encoding", "gzip")
-		start := time.Now()
-		resp, err := client.Do(req)
-		if err != nil {
-			b.Fatal(err)
-		}
-		io.Copy(io.Discard, resp.Body) //nolint:errcheck
-		resp.Body.Close()
-		totalLatency += time.Since(start)
-	}
-	b.ReportMetric(float64(totalLatency.Microseconds())/float64(b.N), "µs/req")
-}
-
-var (
-	benchPayload     []byte
-	benchPayloadOnce sync.Once
-)
-
-func getBenchPayload(b *testing.B) []byte {
-	b.Helper()
-	benchPayloadOnce.Do(func() {
-		benchPayload = fetchPayload(b, "0xC65D58") // block 12,999,000
-	})
-	return benchPayload
-}
-
-func BenchmarkKlauspostGzipBestSpeed(b *testing.B) {
-	benchmarkGzipHandler(b, getBenchPayload(b), newGzipHandler)
-}
-
-func BenchmarkStdlibGzipBestSpeed(b *testing.B) {
-	benchmarkGzipHandler(b, getBenchPayload(b), newStdlibGzipHandler)
-}
-
 // syntheticBlockJSON builds a payload shaped like eth_getBlockByNumber output:
 // many repeated tx objects with high-entropy hex fields, so the compressor sees
 // realistic redundancy rather than a trivially compressible run.

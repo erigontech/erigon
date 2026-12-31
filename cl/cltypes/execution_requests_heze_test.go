@@ -18,6 +18,7 @@ package cltypes_test
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -182,6 +183,18 @@ func TestHezeExecutionRequestsList(t *testing.T) {
 	}
 }
 
+func TestExecutionRequestsJSONRejectsPQRegistrationsBeforeHeze(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	for _, version := range []clparams.StateVersion{clparams.ElectraVersion, clparams.FuluVersion, clparams.GloasVersion} {
+		for _, field := range []string{"validator_pq_registrations", "builder_pq_registrations"} {
+			for _, value := range []string{"[]", "null"} {
+				err := json.Unmarshal([]byte(`{"`+field+`":`+value+`}`), cltypes.NewExecutionRequestsWithVersion(cfg, version))
+				require.ErrorContains(t, err, "before heze", "%s %s=%s", version, field, value)
+			}
+		}
+	}
+}
+
 func TestHezeExecutionRequestsJSONRejectsNullPQRegistration(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	filled, err := json.Marshal(newFilledRequests(t, clparams.HezeVersion))
@@ -197,5 +210,43 @@ func TestHezeExecutionRequestsJSONRejectsNullPQRegistration(t *testing.T) {
 			decoded := cltypes.NewExecutionRequestsWithVersion(cfg, clparams.HezeVersion)
 			require.ErrorContains(t, json.Unmarshal(body, decoded), "null list element")
 		})
+	}
+}
+
+func TestExecutionRequestsJSONRequiresListsOfItsFork(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	electra := []string{"deposits", "withdrawals", "consolidations"}
+	gloas := slices.Concat(electra, []string{"builder_deposits", "builder_exits"})
+	heze := slices.Concat(gloas, []string{"validator_pq_registrations", "builder_pq_registrations"})
+	for version, lists := range map[clparams.StateVersion][]string{
+		clparams.ElectraVersion: electra,
+		clparams.FuluVersion:    electra,
+		clparams.GloasVersion:   gloas,
+		clparams.HezeVersion:    heze,
+		clparams.PQVersion:      heze,
+	} {
+		for _, list := range lists {
+			t.Run(version.String()+"/"+list, func(t *testing.T) {
+				fields := map[string]any{}
+				for _, name := range lists {
+					fields[name] = []any{}
+				}
+				decode := func() error {
+					return json.Unmarshal(mustMarshal(t, fields), cltypes.NewExecutionRequestsWithVersion(cfg, version))
+				}
+				require.NoError(t, decode())
+
+				wantErr := version.String() + " execution requests: " + list
+				delete(fields, list)
+				require.EqualError(t, decode(), wantErr+" is missing")
+
+				fields[list] = nil
+				if version < clparams.GloasVersion {
+					require.NoError(t, decode())
+				} else {
+					require.EqualError(t, decode(), wantErr+" is null")
+				}
+			})
+		}
 	}
 }

@@ -189,6 +189,56 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 	require.NoDirExists(t, dataDir)
 }
 
+func TestSegLSDirectories(t *testing.T) {
+	if dir := os.Getenv("ERIGON_TEST_SEG_LS_DIR"); dir != "" {
+		app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+		args := []string{"erigon", "seg", "ls", "--datadir", dir}
+		if option := os.Getenv("ERIGON_TEST_SEG_LS_OPTION"); option != "" {
+			args = append(args, option)
+		}
+		_, statErr := os.Stat(dir)
+		err := app.Run(t.Context(), args)
+		if os.IsNotExist(statErr) {
+			require.ErrorContains(t, err, "datadir does not exist")
+		} else {
+			require.NoError(t, err)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name    string
+		option  string
+		missing bool
+	}{
+		{"missing", "--log.dir.disable", true},
+		{"missing with explicit file logging", "--log.dir.verbosity=error", true},
+		{"snapshots only", "", false},
+		{"explicit file logging", "--log.dir.verbosity=error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.Open(filepath.Join(t.TempDir(), "node"))
+			if !tc.missing {
+				require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSegLSDirectories$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_SEG_LS_DIR="+dirs.DataDir, "ERIGON_TEST_SEG_LS_OPTION="+tc.option)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			if tc.missing {
+				require.NoDirExists(t, dirs.DataDir)
+				return
+			}
+			if tc.option == "" {
+				require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
+			} else {
+				require.FileExists(t, filepath.Join(dirs.DataDir, "logs", "erigon.log"))
+			}
+			require.NoDirExists(t, dirs.Chaindata)
+			require.NoDirExists(t, dirs.SnapDomain)
+		})
+	}
+}
+
 func TestSegLS_NoChaindata(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dirs := datadir.New(t.TempDir())
@@ -2097,6 +2147,43 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 		"--skip-check", "TorrentPieces",
 	})
 	require.NoError(t, err)
+}
+
+func TestIntegrityCommitmentKviChecksOffsetsByDefault(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "false")
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs := datadir.New(t.TempDir())
+	logger := log.New()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, t.Context(), chainDB, networkname.Mainnet, 1)
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+
+	path := filepath.Join(dirs.SnapDomain, "v2.1-commitment.0-1.kv")
+	comp, err := seg.NewCompressor(t.Context(), t.Name(), path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer comp.Close()
+	w := seg.NewWriter(comp, statecfg.Schema.CommitmentDomain.Compression)
+	for _, word := range [][]byte{{1}, {2}} {
+		_, err = w.Write(word)
+		require.NoError(t, err)
+	}
+	require.NoError(t, comp.Compress())
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, LeafSize: 8, Salt: &salt, TmpDir: dirs.Tmp, IndexFile: path + "i",
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.NoError(t, idx.AddKey([]byte{1}, 1))
+	require.NoError(t, idx.Build(t.Context()))
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CommitmentKvi"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "offset mismatch")
 }
 
 func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {

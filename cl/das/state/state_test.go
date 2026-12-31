@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2026 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -14,35 +14,19 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state_test
+package peerdasstate
 
 import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-
-	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
 )
 
-// Curr: 4358340
-func BenchmarkStateRootNonCached(b *testing.B) {
-	var err error
-	for b.Loop() {
-		base := state.New(&clparams.MainnetBeaconConfig)
-		_, err = base.HashSSZ()
+func TestAdvancePruneFloorNeverMovesBack(t *testing.T) {
+	s := &PeerDasState{}
+	for _, slot := range []uint64{100, 50} {
+		s.AdvancePruneFloor(slot)
+		require.Equal(t, uint64(100), s.GetLocalReadFloor())
+		require.Equal(t, uint64(100), s.GetEarliestAvailableSlot())
 	}
-	require.NoError(b, err)
-}
-
-// Prev: 1400
-// Curr: 139.4
-func BenchmarkStateRootCached(b *testing.B) {
-	// Re-use same fields
-	base := state.New(&clparams.MainnetBeaconConfig)
-	var err error
-	for b.Loop() {
-		_, err = base.HashSSZ()
-	}
-	require.NoError(b, err)
 }

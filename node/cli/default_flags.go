@@ -235,6 +235,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.BeaconAPIFlag,
 	&utils.BeaconApiAddrFlag,
 	&utils.BeaconApiAllowMethodsFlag,
+	&utils.BeaconApiVirtualHostsFlag,
 	&utils.BeaconApiAllowOriginsFlag,
 	&utils.BeaconApiAllowCredentialsFlag,
 	&utils.BeaconApiPreserveGraffitiFlag,
@@ -244,6 +245,10 @@ var DefaultFlags = []cli.Flag{
 	&utils.BeaconApiProtocolFlag,
 	&utils.BeaconApiIdleTimeoutFlag,
 
+	&utils.CaplinPruneModeFlag,
+	&utils.CaplinPruneDistanceFlag,
+	&utils.CaplinPruneSidecarsFlag,
+	&utils.CaplinPruneStatesFlag,
 	&utils.CaplinArchiveBlocksFlag,
 	&utils.CaplinArchiveBlobsFlag,
 	&utils.CaplinArchiveBlobsFromSlotFlag,

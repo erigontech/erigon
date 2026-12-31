@@ -595,6 +595,39 @@ func BenchmarkContextAddress(b *testing.B) {
 	}
 }
 
+func BenchmarkContractProof(b *testing.B) {
+	arith := bytes.Repeat([]byte{byte(PUSH0), byte(CALLDATALOAD), byte(DUP1), byte(MUL), byte(PUSH1), 1, byte(ADD), byte(POP)}, 128)
+	context := bytes.Repeat([]byte{byte(CALLER), byte(ORIGIN), byte(EQ), byte(NUMBER), byte(TIMESTAMP), byte(ADD), byte(ADD), byte(POP)}, 128)
+	for _, tc := range []struct {
+		name  string
+		code  []byte
+		proof bool
+	}{
+		{"proof", arith, true},
+		{"ordinary", arith, false},
+		{"context", context, false},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ts := state.New(state.NewNoopReader())
+			defer ts.Close()
+			evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
+			gas := mdgas.MdGas{Execution: 100_000}
+			input := []byte{1, 2, 3, 4}
+			for b.Loop() {
+				var err error
+				if tc.proof {
+					err = evm.runContractProof(accounts.ZeroAddress, accounts.Code{Bytes: tc.code}, gas, input)
+				} else {
+					_, _, _, err = evm.Run(Contract{Code: tc.code}, gas, input, false)
+				}
+				if err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkCopyLoop runs 64 KB of one zero-length copy after the other, as the
 // codecopy benchmark fixture does, and ADD for comparison.
 func BenchmarkCopyLoop(b *testing.B) {
