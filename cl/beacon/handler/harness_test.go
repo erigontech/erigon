@@ -27,9 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/beacon/beacontest"
 	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/kv"
 )
 
 func TestHarnessPhase0(t *testing.T) {
@@ -91,36 +89,29 @@ func TestHarnessForkChoice(t *testing.T) {
 }
 
 func TestAttestationRewardsAltairRulesOmitInclusionDelay(t *testing.T) {
+	const stateEpoch = 4
 	for _, tc := range []struct {
-		name                 string
-		stateEpoch           uint64
-		version              clparams.StateVersion
-		seedCalculationEpoch bool
+		name      string
+		forkEpoch uint64
+		version   clparams.StateVersion
 	}{
-		{name: "last phase0 requested epoch", stateEpoch: 4, version: clparams.Phase0Version},
-		{name: "first Altair requested epoch", stateEpoch: 5, version: clparams.BellatrixVersion, seedCalculationEpoch: true},
+		{name: "last phase0 requested epoch", forkEpoch: 5, version: clparams.Phase0Version},
+		{name: "first Altair requested epoch", forkEpoch: 4, version: clparams.BellatrixVersion},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, blocks, _, _, postState, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
-			h.beaconChainCfg.AltairForkEpoch = 5
-			h.beaconChainCfg.BellatrixForkEpoch = 5
-			if tc.seedCalculationEpoch {
-				blockRoot, err := blocks[len(blocks)-1].Block.HashSSZ()
-				require.NoError(t, err)
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return beacon_indicies.MarkRootCanonical(tx, 6*h.beaconChainCfg.SlotsPerEpoch, blockRoot)
-				}))
-			}
-			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, h.beaconChainCfg.RoundSlotToEpoch(blocks[len(blocks)-1].Block.Slot), (tc.stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch, postState.FinalizedCheckpoint().Epoch)
+			h.beaconChainCfg.AltairForkEpoch = tc.forkEpoch
+			h.beaconChainCfg.BellatrixForkEpoch = tc.forkEpoch
+			writeFinalizedCheckpoint(t, db, h.beaconChainCfg, h.beaconChainCfg.RoundSlotToEpoch(blocks[len(blocks)-1].Block.Slot), (stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch, postState.FinalizedCheckpoint().Epoch)
 			fcu.HeadVal, _ = blocks[len(blocks)-1].Block.HashSSZ()
 			fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
-			if headSlot := (tc.stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch - 1; fcu.HeadSlotVal < headSlot {
+			if headSlot := (stateEpoch+2)*h.beaconChainCfg.SlotsPerEpoch - 1; fcu.HeadSlotVal < headSlot {
 				fcu.HeadSlotVal = headSlot
 			}
 			fcu.FinalizedSlotVal = math.MaxUint64
-			require.Equal(t, tc.version, h.beaconChainCfg.GetCurrentStateVersion(tc.stateEpoch))
+			require.Equal(t, tc.version, h.beaconChainCfg.GetCurrentStateVersion(stateEpoch))
 
-			w := postAttestationRewards(t, h, tc.stateEpoch)
+			w := postAttestationRewards(t, h, stateEpoch)
 			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
 			var response struct {
 				Data map[string][]map[string]string `json:"data"`

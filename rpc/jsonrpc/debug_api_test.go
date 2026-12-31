@@ -116,6 +116,7 @@ var debugTraceTransactionNoRefundTests = []struct {
 
 func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -134,6 +135,8 @@ func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableRaw},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "debug_getRawBlockAccessList", cases)
 }

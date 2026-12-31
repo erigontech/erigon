@@ -369,9 +369,15 @@ check-eest-shards:
 	done
 	@bash tools/check-eest-shard-coverage.sh
 
+# -z stops git quoting non-ASCII names; sed cuts file names before make splits words; --untracked fails under submodule.recurse=true.
+BENCH_PACKAGES = $(sort $(shell git grep -z --untracked --no-recurse-submodules --no-color -G -l '^func Benchmark' -- '*_test.go' | tr '\0' '\n' | sed 's|^|./|; s|/[^/]*$$|/|'))
+
 ## test-bench:                         check the benchmarks compile and run
 test-bench: override GO_FLAGS += -run=^$$ -bench=. -benchtime=1x -short -timeout=5m
-test-bench:
+## test-bench-build:                   build the benchmark test binaries without running tests or benchmarks
+test-bench-build: override GO_FLAGS += -run=^$$
+test-bench test-bench-build: GOTEST_PACKAGES = $(BENCH_PACKAGES)
+test-bench test-bench-build:
 	$(GOTEST)
 
 ## fuzz PKG=<pkg> FUZZ=<FuzzName> [FUZZTIME=60s]:  run one Go fuzz target (see docs/fuzzing.md)

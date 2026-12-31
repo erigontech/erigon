@@ -187,21 +187,23 @@ func TestTraceTxCompletionV2(t *testing.T) {
 			msg := types.NewMessage(sender, recipient, 0, uint256.NewInt(0), gasLimit,
 				uint256.NewInt(0), uint256.NewInt(0), uint256.NewInt(0), nil, nil, false, false, true, false, nil)
 			blockCtx := evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer, GasLimit: 1_000_000}
-			txnGasUsage, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
+			execResult, err := TraceTx(t.Context(), nil, nil, msg, blockCtx, protocol.NewEVMTxContext(msg),
 				uint256.NewInt(0), common.Hash{}, 0, ts, &tracersConfig.TraceConfig{Tracer: &name},
 				chain.AllProtocolChanges, jsonstream.New(io.Discard), time.Second, nil, nil)
 			require.Equal(t, 1, calls)
-			require.Equal(t, received, txnGasUsage)
 			if gasLimit == 100 {
 				require.Error(t, err)
 				require.ErrorIs(t, err, completionErr)
 				require.Zero(t, received)
 				require.Nil(t, receivedReceipt)
+				require.Nil(t, execResult)
 				return
 			}
 			require.NoError(t, err)
 			require.NoError(t, completionErr)
 			require.NotNil(t, receivedReceipt)
+			require.Equal(t, received, execResult.TxnGasUsage)
+			require.Equal(t, receivedReceipt.GasUsed, execResult.ReceiptGasUsed)
 			require.EqualValues(t, params.StateGasPerStorageSet, received.BlockStateGasUsed)
 			require.Equal(t, receivedReceipt.GasUsed, received.BlockExecutionGasUsed+received.BlockStateGasUsed)
 			require.Zero(t, received.GasRefund)

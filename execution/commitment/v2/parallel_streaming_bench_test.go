@@ -29,7 +29,6 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -117,6 +116,26 @@ func runParallelBenchWith(b *testing.B, pk [][]byte, updates []commitment.Update
 	}
 }
 
+// benchSize shrinks a benchmark corpus under -short, where CI runs every benchmark once.
+func benchSize(n int) int {
+	if testing.Short() {
+		return max(n/100, 1)
+	}
+	return n
+}
+
+// benchLabel names a corpus of n keys by its size after benchSize.
+func benchLabel(n int) string {
+	n = benchSize(n)
+	switch {
+	case n%1_000_000 == 0:
+		return fmt.Sprintf("%dM", n/1_000_000)
+	case n%1_000 == 0:
+		return fmt.Sprintf("%dK", n/1_000)
+	}
+	return fmt.Sprint(n)
+}
+
 func benchWorkerCounts() []int {
 	w := []int{1, 4, 8, runtime.NumCPU()}
 	slices.Sort(w)
@@ -136,18 +155,19 @@ func Benchmark_Commitment_SmallCounts(b *testing.B) {
 	}
 }
 
-func Benchmark_Commitment_1MWhales(b *testing.B) {
+func Benchmark_Commitment_Whales(b *testing.B) {
 	pk, updates := buildWhaleCorpus(whale1M())
 	b.Logf("corpus keys=%d", len(pk))
 	ncpu := runtime.NumCPU()
 	workers := []int{ncpu, ncpu * 2, ncpu * 4}
 	slices.Sort(workers)
 	workers = slices.Compact(workers)
-	b.Run("ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
+	size := benchLabel(1_000_000)
+	b.Run(size+"/ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
 	for _, w := range workers {
-		b.Run(fmt.Sprintf("ModeParallel-w%d", w), func(b *testing.B) { runParallelBench(b, pk, updates, w) })
+		b.Run(fmt.Sprintf("%s/ModeParallel-w%d", size, w), func(b *testing.B) { runParallelBench(b, pk, updates, w) })
 	}
-	b.Run(fmt.Sprintf("collecting-w%d", ncpu), func(b *testing.B) { runCollectingParallelBench(b, pk, updates, ncpu) })
+	b.Run(fmt.Sprintf("%s/collecting-w%d", size, ncpu), func(b *testing.B) { runCollectingParallelBench(b, pk, updates, ncpu) })
 }
 
 func Benchmark_Commitment_DirectVsParallel(b *testing.B) {
@@ -155,7 +175,7 @@ func Benchmark_Commitment_DirectVsParallel(b *testing.B) {
 	slices.Sort(workers)
 	workers = slices.Compact(workers)
 
-	b.Run("100K-AccountsOnly", func(b *testing.B) {
+	b.Run(benchLabel(100_000)+"-AccountsOnly", func(b *testing.B) {
 		pk, updates := build100KAccountsCorpus(b)
 
 		b.Run("ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
@@ -166,7 +186,7 @@ func Benchmark_Commitment_DirectVsParallel(b *testing.B) {
 		}
 	})
 
-	b.Run("500K-StorageHeavy", func(b *testing.B) {
+	b.Run(benchLabel(500_000)+"-StorageHeavy", func(b *testing.B) {
 		pk, updates := build500KStorageHeavyCorpus(b)
 
 		b.Run("ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
@@ -226,174 +246,16 @@ func Benchmark_Commitment_HotContractStraggler(b *testing.B) {
 }
 
 func Benchmark_Commitment_Clustered(b *testing.B) {
-	for _, c := range []struct {
-		name     string
-		accounts int
-		slots    int
-	}{
-		{"4acct-500K", 4, 125_000},
-		{"8acct-500K", 8, 62_500},
-	} {
-		pk, updates := buildClusteredStorageCorpus(b, c.accounts, c.slots)
-		b.Run(c.name+"/ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
+	const slots = 500_000
+	for _, accounts := range []int{4, 8} {
+		pk, updates := buildClusteredStorageCorpus(b, accounts, benchSize(slots/accounts))
+		name := fmt.Sprintf("%dacct-%s", accounts, benchLabel(slots))
+		b.Run(name+"/ModeDirect", func(b *testing.B) { runDirectBench(b, pk, updates) })
 		for _, w := range []int{1, 4, 8, 18} {
-			b.Run(fmt.Sprintf("%s/ModeParallel-w%d", c.name, w), func(b *testing.B) {
+			b.Run(fmt.Sprintf("%s/ModeParallel-w%d", name, w), func(b *testing.B) {
 				runParallelBench(b, pk, updates, w)
 			})
 		}
-	}
-}
-
-type storageGroup struct {
-	pk      [][]byte
-	updates []commitment.Update
-}
-
-func buildWhaleStorageGroups(slots, groups int) []storageGroup {
-	rnd := rand.New(rand.NewSource(919273))
-	addr := make([]byte, length.Addr)
-	rnd.Read(addr)
-	a := hex.EncodeToString(addr)
-
-	ubs := make([]*UpdateBuilder, groups)
-	for i := range ubs {
-		ubs[i] = NewUpdateBuilder()
-		ubs[i].Balance(a, rnd.Uint64()+1)
-	}
-	for i := range slots {
-		addRandomSlot(ubs[i%groups], rnd, a)
-	}
-
-	out := make([]storageGroup, groups)
-	for i := range ubs {
-		pk, upd := ubs[i].Build()
-		out[i] = storageGroup{pk: pk, updates: upd}
-	}
-	return out
-}
-
-type groupRun struct {
-	hph  *HexPatriciaHashed
-	upds *commitment.Updates
-}
-
-func setupGroup(tb testing.TB, g storageGroup) groupRun {
-	ms := NewMockState(tb)
-	require.NoError(tb, ms.applyPlainUpdates(g.pk, g.updates))
-	hph := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
-	upds := WrapKeyUpdates(tb, commitment.ModeDirect, commitment.KeyToHexNibbleHash, g.pk, g.updates)
-	return groupRun{hph: hph, upds: upds}
-}
-
-// Returns err, not require: FailNow is unsafe off the test goroutine.
-func (r groupRun) process() error {
-	_, err := r.hph.Process(context.Background(), r.upds, "", nil, commitment.WarmupConfig{})
-	return err
-}
-
-func setupGroups(tb testing.TB, gs []storageGroup) []groupRun {
-	rs := make([]groupRun, len(gs))
-	for i := range gs {
-		rs[i] = setupGroup(tb, gs[i])
-	}
-	return rs
-}
-
-func closeGroups(rs []groupRun) {
-	for _, r := range rs {
-		r.upds.Close()
-	}
-}
-
-func Benchmark_StorageConcurrency(b *testing.B) {
-	for _, slots := range []int{750_000} {
-		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
-			single := buildWhaleStorageGroups(slots, 1)
-			b.Run("Single", func(b *testing.B) {
-				for b.Loop() {
-					b.StopTimer()
-					r := setupGroup(b, single[0])
-					b.StartTimer()
-					require.NoError(b, r.process())
-					b.StopTimer()
-					r.upds.Close()
-					b.StartTimer()
-				}
-			})
-
-			for _, groups := range []int{4, 8, 16} {
-				gs := buildWhaleStorageGroups(slots, groups)
-				b.Run(fmt.Sprintf("Groups%d-Serial", groups), func(b *testing.B) {
-					for b.Loop() {
-						b.StopTimer()
-						rs := setupGroups(b, gs)
-						b.StartTimer()
-						for _, r := range rs {
-							require.NoError(b, r.process())
-						}
-						b.StopTimer()
-						closeGroups(rs)
-						b.StartTimer()
-					}
-				})
-				b.Run(fmt.Sprintf("Groups%d-Parallel", groups), func(b *testing.B) {
-					for b.Loop() {
-						b.StopTimer()
-						rs := setupGroups(b, gs)
-						b.StartTimer()
-						var eg errgroup.Group
-						for _, r := range rs {
-							eg.Go(r.process)
-						}
-						require.NoError(b, eg.Wait())
-						b.StopTimer()
-						closeGroups(rs)
-						b.StartTimer()
-					}
-				})
-			}
-		})
-	}
-}
-
-func Benchmark_DeepStorageWhale(b *testing.B) {
-	for _, slots := range []int{750_000} {
-		addr, accHash, accNib, accUpd, pk, upds, groups := whaleByNibble(slots)
-		b.Run(fmt.Sprintf("slots=%d", slots), func(b *testing.B) {
-			b.Run("Sequential", func(b *testing.B) {
-				for b.Loop() {
-					b.StopTimer()
-					ms := NewMockState(b)
-					require.NoError(b, ms.applyPlainUpdates(pk, upds))
-					hph := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
-					upd := WrapKeyUpdates(b, commitment.ModeDirect, commitment.KeyToHexNibbleHash, pk, upds)
-					b.StartTimer()
-					_, err := hph.Process(context.Background(), upd, "", nil, commitment.WarmupConfig{})
-					b.StopTimer()
-					require.NoError(b, err)
-					upd.Close()
-					b.StartTimer()
-				}
-			})
-			for _, parallel := range []bool{false, true} {
-				name := "ConcurrentStorage-serial"
-				if parallel {
-					name = "ConcurrentStorage-parallel"
-				}
-				b.Run(name, func(b *testing.B) {
-					for b.Loop() {
-						b.StopTimer()
-						ms := NewMockState(b)
-						require.NoError(b, ms.applyPlainUpdates(pk, upds))
-						b.StartTimer()
-						_, err := concurrentAccountRoot(ms, addr, accHash, accNib, accUpd, groups, parallel)
-						b.StopTimer()
-						require.NoError(b, err)
-						b.StartTimer()
-					}
-				})
-			}
-		})
 	}
 }
 
@@ -495,20 +357,20 @@ func Benchmark_Commitment_GrainSweep(b *testing.B) {
 			b.Run(g.name, func(b *testing.B) { runParallelBenchGrain(b, pk, upds, w, g.grain) })
 		}
 	})
-	b.Run("500K-StorageHeavy", func(b *testing.B) {
+	b.Run(benchLabel(500_000)+"-StorageHeavy", func(b *testing.B) {
 		pk, upds := build500KStorageHeavyCorpus(b)
 		for _, g := range grains {
 			b.Run(g.name, func(b *testing.B) { runParallelBenchGrain(b, pk, upds, w, g.grain) })
 		}
 	})
-	b.Run("1MWhales", func(b *testing.B) {
+	b.Run(benchLabel(1_000_000)+"Whales", func(b *testing.B) {
 		pk, upds := buildWhaleCorpus(whale1M())
 		for _, g := range grains {
 			b.Run(g.name, func(b *testing.B) { runParallelBenchGrain(b, pk, upds, w, g.grain) })
 		}
 	})
-	b.Run("Clustered-8acct-500K", func(b *testing.B) {
-		pk, upds := buildClusteredStorageCorpus(b, 8, 62_500)
+	b.Run("Clustered-8acct-"+benchLabel(500_000), func(b *testing.B) {
+		pk, upds := buildClusteredStorageCorpus(b, 8, benchSize(62_500))
 		for _, g := range grains {
 			b.Run(g.name, func(b *testing.B) { runParallelBenchGrain(b, pk, upds, w, g.grain) })
 		}
@@ -650,8 +512,8 @@ func Benchmark_ModeParallel_TouchAndProcess(b *testing.B) {
 		name  string
 		build func(testing.TB) ([][]byte, []commitment.Update)
 	}{
-		{"100K-AccountsOnly", build100KAccountsCorpus},
-		{"500K-StorageHeavy", build500KStorageHeavyCorpus},
+		{benchLabel(100_000) + "-AccountsOnly", build100KAccountsCorpus},
+		{benchLabel(500_000) + "-StorageHeavy", build500KStorageHeavyCorpus},
 	} {
 		pk, updates := c.build(b)
 		for _, w := range []int{4, ncpu} {
