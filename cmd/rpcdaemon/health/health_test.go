@@ -592,3 +592,31 @@ func TestProcessHealthcheckIfNeeded_BodyTooLarge(t *testing.T) {
 		t.Fatalf("unexpected response %v", got)
 	}
 }
+
+func TestProcessHealthcheckIfNeeded_HeadersWithoutEthAPI(t *testing.T) {
+	apis := []rpc.API{{Namespace: "net", Service: &netApiStub{response: 1}}}
+	for header, key := range map[string]string{
+		"synced":                synced,
+		"check_block1":          checkBlock,
+		"max_seconds_behind600": maxSecondsBehind,
+	} {
+		t.Run(key, func(t *testing.T) {
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health", nil)
+			r.Header.Set(healthHeader, header)
+			w := httptest.NewRecorder()
+
+			ProcessHealthcheckIfNeeded(w, r, apis)
+
+			if w.Code != http.StatusInternalServerError {
+				t.Fatalf("expected status code %v, got %v", http.StatusInternalServerError, w.Code)
+			}
+			var got map[string]string
+			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(got[key], "`eth` namespace isn't enabled") {
+				t.Fatalf("unexpected response %v", got)
+			}
+		})
+	}
+}
