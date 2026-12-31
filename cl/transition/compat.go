@@ -32,7 +32,7 @@ var (
 )
 
 func TransitionState(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool) error {
-	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector}
+	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector, BackgroundSignatureChecks: true}
 	return machine2.TransitionState(cvm, s, block)
 }
 
@@ -42,6 +42,6 @@ func TransitionStateForReplay(s abstract.BeaconState, block *cltypes.SignedBeaco
 }
 
 func TransitionStateFromPrecomputedEpochState(s abstract.BeaconState, block *cltypes.SignedBeaconBlock, blockRewardsCollector *eth2.BlockRewardsCollector, fullValidation bool) error {
-	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector}
+	cvm := &eth2.Impl{FullValidation: fullValidation, BlockRewardsCollector: blockRewardsCollector, BackgroundSignatureChecks: true}
 	return machine2.TransitionStateFromPrecomputedEpochState(cvm, s, block)
 }

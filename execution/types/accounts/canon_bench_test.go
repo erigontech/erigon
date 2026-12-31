@@ -17,58 +17,36 @@
 package accounts
 
 import (
-	"cmp"
 	"encoding/binary"
 	"runtime"
-	"slices"
 	"testing"
 	"time"
-	"unsafe"
 
 	"github.com/erigontech/erigon/common"
 )
 
-func BenchmarkCanonMigrationOrder(b *testing.B) {
-	const keys = 1 << 20
-	byAddress := func(a, b *common.Hash) int {
-		return cmp.Compare(uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b)))
+func BenchmarkCanonToWeak(b *testing.B) {
+	keys := int64(1 << 20)
+	if testing.Short() {
+		keys = 1 << 16
 	}
-	orders := []struct {
-		name string
-		sort func([]*common.Hash)
-	}{
-		{"range", func([]*common.Hash) {}},
-		{"ascending", func(p []*common.Hash) { slices.SortFunc(p, byAddress) }},
-		{"descending", func(p []*common.Hash) { slices.SortFunc(p, func(a, b *common.Hash) int { return byAddress(b, a) }) }},
-	}
-	for _, o := range orders {
-		b.Run(o.name, func(b *testing.B) {
-			for b.Loop() {
-				b.StopTimer()
-				c := newCanonTable[common.Hash](keys + 1)
-				for i := range keys {
-					var k common.Hash
-					binary.BigEndian.PutUint64(k[:], uint64(i))
-					c.intern(k)
-				}
-				old := c.swap()
-				runtime.GC()
-				b.StartTimer()
-				ptrs := make([]*common.Hash, 0, old.Size())
-				old.Range(func(_ common.Hash, p *common.Hash) bool {
-					ptrs = append(ptrs, p)
-					return true
-				})
-				o.sort(ptrs)
-				c.addWeak(ptrs)
-				c.prev.Store(nil) // the cleanups capture c, so a set prev would keep this generation alive across iterations
-				b.StopTimer()
-				for c.weak.Size() > 0 { // cleanups run after runtime.GC returns; they must not overlap the next timed migration
-					runtime.GC()
-					time.Sleep(time.Millisecond)
-				}
-				b.StartTimer()
-			}
-		})
+	for b.Loop() {
+		b.StopTimer()
+		c := newCanonTable[common.Hash](keys + 1)
+		for i := range keys {
+			var k common.Hash
+			binary.BigEndian.PutUint64(k[:], uint64(i))
+			c.intern(k)
+		}
+		old := c.swap()
+		runtime.GC()
+		b.StartTimer()
+		c.toWeak(old)
+		b.StopTimer()
+		for c.weak.Size() > 0 { // cleanups run after runtime.GC returns; they must not overlap the next timed migration
+			runtime.GC()
+			time.Sleep(time.Millisecond)
+		}
+		b.StartTimer()
 	}
 }

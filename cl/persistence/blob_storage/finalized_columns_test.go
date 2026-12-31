@@ -104,35 +104,46 @@ func TestCompactOnlyFinalizedCanonical(t *testing.T) {
 
 type interruptedCompactionFS struct {
 	afero.Fs
-	pause            string
+	pause, fail      string
 	unlinked, resume chan struct{}
 }
 
 func (f *interruptedCompactionFS) Remove(name string) error {
-	if name == f.pause {
-		close(f.unlinked)
-		<-f.resume
+	if name == f.fail {
 		return os.ErrPermission
 	}
-	return f.Fs.Remove(name)
+	err := f.Fs.Remove(name)
+	if name == f.pause && err == nil {
+		close(f.unlinked)
+		<-f.resume
+	}
+	return err
 }
 
 func TestCompactMixedPackInterrupted(t *testing.T) {
-	base := compactionFS(t)
-	fs := &interruptedCompactionFS{Fs: base, unlinked: make(chan struct{}), resume: make(chan struct{})}
-	s := implOf(newBatchHarness(t, fs))
 	root := common.Hash{7}
 	const slot = 35123
+	base := compactionFS(t)
+	hold := newRenameHoldFs(t, base, testPackFile(slot, root))
+	fs := &interruptedCompactionFS{Fs: hold, unlinked: make(chan struct{}), resume: make(chan struct{})}
+	s := implOf(newBatchHarness(t, fs))
 	ctx := t.Context()
 	require.NoError(t, s.WriteColumnSidecarsBatch(ctx, root, batchTestSidecars(slot, 0, 1)))
 	for _, i := range []int64{2, 3, 4} {
 		require.NoError(t, s.WriteColumnSidecars(ctx, root, i, createTestDataColumnSidecar(slot, i)))
 	}
-	_, fs.pause = s.path(slot, root, 3)
+	_, fs.pause = s.path(slot, root, 2)
+	_, fs.fail = s.path(slot, root, 3)
+	hold.armed.Store(true)
 	done := make(chan error, 1)
 	go func() { done <- s.compactColumns(ctx, slot, root) }()
 	func() {
 		defer closeOnce(t, fs.resume)()
+		hold.waitForRename(t)
+		response := NewColumnResponse(s)
+		defer response.Close()
+		require.NoError(t, response.WriteStream(io.Discard, slot, root, 0))
+		hold.let()
 		select {
 		case <-fs.unlinked:
 		case err := <-done:
@@ -142,6 +153,7 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 		}
 		// At this point 0 and 1 came from the old pack, 2 has just
 		// moved into the new pack and 3 still has both copies.
+		require.NoError(t, response.WriteStream(io.Discard, slot, root, 2))
 		requireAllReadable(t, s, slot, root, 0, 1, 2, 3)
 	}()
 	unlinkErr := waitForResult(t, done)
@@ -156,7 +168,7 @@ func TestCompactMixedPackInterrupted(t *testing.T) {
 	saved, err := s.GetSavedColumnIndex(ctx, slot, root)
 	require.NoError(t, err)
 	require.Equal(t, []uint64{0, 1, 2, 3, 4}, saved)
-	_, err = base.Stat(fs.pause)
+	_, err = base.Stat(fs.fail)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
 

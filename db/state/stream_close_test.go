@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"encoding/binary"
 	"errors"
 	"testing"
 	"unsafe"
@@ -35,7 +36,7 @@ func TestHistoryRangeAsOfDBAdvanceSmallValsReturnsSeekError(t *testing.T) {
 			require.Equal(t, []byte("a"), seek)
 			return []byte("a"), nil, nil
 		}
-		require.Equal(t, []byte("b"), seek)
+		require.Equal(t, []byte("a\x00"), seek)
 		return nil, nil, seekErr
 	}
 	hi := &HistoryRangeAsOfDB{
@@ -48,6 +49,59 @@ func TestHistoryRangeAsOfDBAdvanceSmallValsReturnsSeekError(t *testing.T) {
 
 	require.ErrorIs(t, err, seekErr)
 	require.Equal(t, 2, seekCalls)
+}
+
+func TestHistoryRangeAsOfDBAdvanceSmallValsNextNoDupAfterHit(t *testing.T) {
+	nextErr := errors.New("cursor next failed")
+	c := &testCursorDupSort{dupVal: historyKey(1, []byte("v"), nil), nextErr: nextErr}
+	c.seekFn = func(seek []byte) ([]byte, []byte, error) {
+		require.Equal(t, []byte("a"), seek)
+		return []byte("a"), nil, nil
+	}
+	hi := &HistoryRangeAsOfDB{roTx: &testTx{dupCursor: c}, from: []byte("a")}
+	defer hi.Close()
+
+	require.NoError(t, hi.advanceSmallVals())
+	require.Equal(t, []byte("a"), hi.nextKey)
+	require.Equal(t, []byte("v"), hi.nextVal)
+	require.ErrorIs(t, hi.advanceSmallVals(), nextErr)
+}
+
+func TestHistoryRangeAsOfDBAdvanceLargeValsReturnsSeekError(t *testing.T) {
+	seekErr := errors.New("cursor seek failed")
+	seekCalls := 0
+	c := &testCursor{}
+	c.seekFn = func(seek []byte) ([]byte, []byte, error) {
+		seekCalls++
+		if seekCalls == 1 {
+			require.Equal(t, []byte("a"), seek)
+			return binary.BigEndian.AppendUint64([]byte("a"), 1), nil, nil
+		}
+		require.Equal(t, binary.BigEndian.AppendUint64([]byte("a"), 2), seek)
+		return nil, nil, seekErr
+	}
+	hi := &HistoryRangeAsOfDB{
+		roTx:       &testTx{cursor: c},
+		from:       []byte("a"),
+		startTxNum: 2,
+		startTxKey: [8]byte{7: 2},
+	}
+	defer hi.Close()
+
+	require.ErrorIs(t, hi.advanceLargeVals(), seekErr)
+	require.Equal(t, 2, seekCalls)
+}
+
+func TestHistoryChangesIterDBAdvanceLargeValsReturnsInitialSeekError(t *testing.T) {
+	seekErr := errors.New("cursor seek failed")
+	c := &testCursor{seekFn: func(seek []byte) ([]byte, []byte, error) {
+		require.Nil(t, seek)
+		return nil, nil, seekErr
+	}}
+	hi := &HistoryChangesIterDB{roTx: &testTx{cursor: c}}
+	defer hi.Close()
+
+	require.ErrorIs(t, hi.advanceLargeVals(), seekErr)
 }
 
 func TestDomainLatestIterFileCloseClosesHeldDbCursors(t *testing.T) {
@@ -144,16 +198,19 @@ func (c *testCursor) Close()                                       { c.closed++ 
 
 type testCursorDupSort struct {
 	testCursor
+	dupVal  []byte
+	nextErr error
 }
 
 func (c *testCursorDupSort) SeekBothExact(key, value []byte) ([]byte, []byte, error) {
 	return nil, nil, nil
 }
-func (c *testCursorDupSort) SeekBothRange(key, value []byte) ([]byte, error) { return nil, nil }
+
+func (c *testCursorDupSort) SeekBothRange(key, value []byte) ([]byte, error) { return c.dupVal, nil }
 func (c *testCursorDupSort) FirstDup() ([]byte, error)                       { return nil, nil }
 func (c *testCursorDupSort) NextDup() ([]byte, []byte, error)                { return nil, nil, nil }
 
-func (c *testCursorDupSort) NextNoDup() ([]byte, []byte, error) { return nil, nil, nil }
+func (c *testCursorDupSort) NextNoDup() ([]byte, []byte, error) { return nil, nil, c.nextErr }
 
 func (c *testCursorDupSort) PrevDup() ([]byte, []byte, error) { return nil, nil, nil }
 

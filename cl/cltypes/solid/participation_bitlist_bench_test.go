@@ -43,3 +43,18 @@ func BenchmarkParticipationBitListHash(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkParticipationBitListHashProgressive(b *testing.B) {
+	const validators = 2_100_001
+	bitList := NewParticipationBitList(validators, int(clparams.MainnetBeaconConfig.ValidatorRegistryLimit))
+	rng := rand.New(rand.NewSource(1))
+	for i := range validators {
+		bitList.Set(i, byte(rng.Intn(8)))
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := bitList.HashSSZProgressive(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

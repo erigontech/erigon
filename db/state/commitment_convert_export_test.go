@@ -126,3 +126,5 @@ func BuildCommitmentAccessorsForTest(ctx context.Context, a *Aggregator, kvPath,
 	bt.Close()
 	return nil
 }
+
+func (a *Aggregator) SetCompressWorkersForTest(i int) { a.setCompressWorkers(i) }

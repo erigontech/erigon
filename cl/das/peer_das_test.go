@@ -1711,6 +1711,10 @@ func TestBlobsRecoverWorkerPacesPersistentPrewriteUnavailableUntilCancellation(t
 }
 
 func TestBlobsRecoverWorkersDoNotStarveHealthyRootBehindPersistentUnavailable(t *testing.T) {
+	synctest.Test(t, checkBlobRecoveryWorkerProgress)
+}
+
+func checkBlobRecoveryWorkerProgress(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	cfg.FuluForkEpoch = 0
 	cfg.InitializeForkSchedule()

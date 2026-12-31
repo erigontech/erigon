@@ -17,8 +17,10 @@
 package p2p
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"runtime"
 	"testing"
 
 	"github.com/golang/snappy"
@@ -29,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/cl/gossip"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/pool"
+	"github.com/erigontech/erigon/common/race"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -103,4 +107,53 @@ func TestMsgIDUsesInvalidDomainAbovePayloadBounds(t *testing.T) {
 	}
 	msg = &pubsubpb.Message{Data: inefficient, Topic: &blockTopic}
 	require.Equal(t, expectedID(n.MessageDomainInvalidSnappy, blockTopic, inefficient), s.msgId(msg), "data above max_compressed_len")
+}
+
+func TestMsgIDAllocatesOnlyTheID(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_attestation_1/ssz_snappy"
+	msg := &pubsubpb.Message{Data: snappy.Encode(nil, make([]byte, 300)), Topic: &topic}
+	// The returned string is the only allocation a warm call needs. AllocsPerRun rounds the average down,
+	// so a rare sync.Pool miss fits; the race detector drops pool puts at random and needs more room.
+	limit := 1.0
+	if race.Enabled {
+		limit = 4
+	}
+	allocs := testing.AllocsPerRun(100, func() { MsgID(msg, &clparams.MainnetBeaconConfig, &n) })
+	require.LessOrEqual(t, allocs, limit)
+}
+
+func TestMsgIDOfAMessageWithoutTopic(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	data := snappy.Encode(nil, []byte("valid"))
+	empty := ""
+	withEmptyTopic := MsgID(&pubsubpb.Message{Data: data, Topic: &empty}, &clparams.MainnetBeaconConfig, &n)
+	require.Equal(t, withEmptyTopic, MsgID(&pubsubpb.Message{Data: data}, &clparams.MainnetBeaconConfig, &n))
+}
+
+func TestMsgIDDoesNotKeepALargePreimage(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	msg := &pubsubpb.Message{Data: snappy.Encode(nil, make([]byte, pool.MaxBufferCap+1)), Topic: &topic}
+	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	runtime.ReadMemStats(&after)
+	// A kept preimage would make this call allocate only the ID.
+	require.Greater(t, after.TotalAlloc-before.TotalAlloc, uint64(pool.MaxBufferCap))
+}
+
+func TestMsgIDInvalidSnappyDoesNotCopyData(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	msg := &pubsubpb.Message{Data: bytes.Repeat([]byte{0xff}, 4<<20), Topic: &topic}
+	MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range 10 {
+		MsgID(msg, &clparams.MainnetBeaconConfig, &n)
+	}
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(len(msg.Data)))
 }

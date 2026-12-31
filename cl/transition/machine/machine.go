@@ -41,6 +41,9 @@ type BlockProcessor interface {
 }
 
 type BlockValidator interface {
+	// BeginSignatureChecks and WaitSignatureChecks enclose the signature checks of one block.
+	BeginSignatureChecks(s abstract.BeaconState, block *cltypes.BeaconBlock)
+	WaitSignatureChecks() error
 	VerifyBlockSignature(s abstract.BeaconState, block *cltypes.SignedBeaconBlock) error
 	VerifyTransition(s abstract.BeaconState, block *cltypes.BeaconBlock) error
 }
@@ -79,4 +82,6 @@ type BlockOperationProcessor interface {
 	// ProcessPayloadAttestation leaves signature verification to the ProcessBlock batch.
 	ProcessPayloadAttestation(s abstract.BeaconState, payloadAttestation *cltypes.PayloadAttestation) error
 	FullValidate() bool
+	// CheckSignatures may run check in the background and report its error from WaitSignatureChecks.
+	CheckSignatures(check func() error) error
 }

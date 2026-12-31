@@ -441,7 +441,7 @@ func (t *jsTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 	log.pc = pc
 	log.gas = gas
 	log.cost = cost
-	log.refund = t.env.TransactionState.GetRefund()
+	log.refund = scope.RefundBeforeOpcode()
 	log.depth = depth
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
