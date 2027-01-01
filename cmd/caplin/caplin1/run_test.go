@@ -529,6 +529,30 @@ func anchorCaplinPastGenesis(t *testing.T, dirs datadir.Dirs, genesis *state.Cac
 }
 
 func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
+	const phaseKey = "ERIGON_TEST_CAPLIN_GENESIS_LOCK_PHASE"
+	if phase := os.Getenv(phaseKey); phase != "" {
+		caseDir := os.Getenv(caplinCaseDirKey)
+		require.NotEmpty(t, caseDir)
+		dirs := datadir.Open(caseDir)
+		ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
+		if phase == "busy" {
+			require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+			return
+		}
+		require.NoError(t, err)
+		defer writer.close()
+		_, _, writer.closeDBs, err = OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+		require.NoError(t, err)
+		return
+	}
+	runChild := func(t *testing.T, phase string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCaplinUsesStoredDevGenesisTime$", "-test.v", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), phaseKey+"="+phase)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		require.Contains(t, string(out), "--- PASS: TestCaplinUsesStoredDevGenesisTime")
+	}
 	for _, fromHistory := range []bool{false, true} {
 		caplinStartCase(t, fmt.Sprintf("stored_genesis_time_from_history_%t", fromHistory), func(t *testing.T) {
 			dirs := datadir.New(os.Getenv(caplinCaseDirKey))
@@ -692,10 +716,12 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 					release()
 				}
 				require.ErrorIs(t, lockErr, datadir.ErrDataDirLocked)
+				runChild(t, "busy")
 				releaseWriter()
 				require.ErrorIs(t, <-runErr, context.Canceled)
 				require.Error(t, viewDB())
 				require.ErrorIs(t, held.graph.DumpBeaconStateOnDisk(held.graph.AnchorRoot(), stored, true), io.ErrClosedPipe)
+				runChild(t, "reopen")
 			} else {
 				cancel()
 				require.ErrorIs(t, <-runErr, context.Canceled)
