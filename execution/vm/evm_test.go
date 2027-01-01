@@ -1118,5 +1118,5 @@ func TestObserveSloadsLeavesOtherEVMsAlone(t *testing.T) {
 		_, _, _, err := evm.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
 		require.NoError(t, err)
 	}
-	require.Equal(t, []uint64{1, 4}, pcs)
+	require.Equal(t, []uint64{1, math.MaxUint64, 4, math.MaxUint64}, pcs)
 }

@@ -34,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
-	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -84,9 +83,12 @@ func slotLoopContracts() []runAheadContract {
 	return []runAheadContract{contract}
 }
 
-func indexedSlotContracts() []runAheadContract {
+func indexedSlotContracts(store bool) []runAheadContract {
 	contract := runAheadContract{addr: mempoolWarmupTo, code: countDown(func(p *program.Program) {
 		requireSlot(p.Op(vm.DUP1, vm.SLOAD))
+		if store {
+			p.Push(1).Op(vm.DUP2).Push(0x200).Op(vm.ADD, vm.SSTORE)
+		}
 	})}
 	for i := range runAheadItems {
 		contract.slots = append(contract.slots, mempoolWarmupSlot(byte(i+1)))
@@ -102,7 +104,8 @@ func indexedSlotContracts() []runAheadContract {
 func cloneLoopContracts() []runAheadContract {
 	base := runAheadClone(0)
 	contracts := []runAheadContract{{addr: mempoolWarmupTo, code: countDown(func(p *program.Program) {
-		p.Op(vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.DUP6).Push(base).Op(vm.ADD, vm.GAS, vm.CALL).AssertEq(1)
+		p.Op(vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.PUSH0, vm.DUP6).Push(base).Op(vm.ADD)
+		p.Op(vm.DUP1, vm.EXTCODESIZE, vm.POP, vm.GAS, vm.CALL).AssertEq(1)
 	})}}
 	clone := requireSlot(program.New().Push0()).Op(vm.STOP).Bytes()
 	for i := range runAheadItems {
@@ -123,7 +126,6 @@ func runAheadSlots(contracts []runAheadContract) map[string][]byte {
 
 func newRunAheadDB(t *testing.T, contracts []runAheadContract) (kv.TemporalRoDB, *BlockReadAheader, *cache.StateCache) {
 	t.Helper()
-	t.Cleanup(statecfg.SetCommitmentV3(false))
 	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()), temporaltest.WithStepSize(16))
 	stateCache := newTestStateCache()
 	t.Cleanup(stateCache.Close)
@@ -175,11 +177,13 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		contracts []runAheadContract
+		slots     int
 		accounts  int
 	}{
-		{"slots of one loop", slotLoopContracts(), 0},
-		{"slots named by slots", indexedSlotContracts(), 0},
-		{"calls to clones", cloneLoopContracts(), runAheadItems + 3 - runAheadAccountReads},
+		{"slots of one loop", slotLoopContracts(), runAheadItems - 1, 0},
+		{"slots named by slots", indexedSlotContracts(false), runAheadItems - 1, 0},
+		{"reads and writes", indexedSlotContracts(true), 2 * (runAheadItems - 1), 0},
+		{"calls to clones", cloneLoopContracts(), runAheadItems - 1, runAheadItems + 3 - runAheadAccountReads},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, bra, _ := newRunAheadDB(t, tc.contracts)
@@ -203,7 +207,7 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 			}))
 			close(queue)
 			<-done
-			require.Equal(t, runAheadItems-1, asked[kv.StorageDomain])
+			require.Equal(t, tc.slots, asked[kv.StorageDomain])
 			require.Equal(t, tc.accounts, asked[kv.AccountsDomain])
 			require.LessOrEqual(t, codeReads, runAheadAccountReads, "a guessed account must use the code of its source")
 		})
@@ -211,7 +215,7 @@ func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
 }
 
 func TestRunAheadLoadsStoredValues(t *testing.T) {
-	for name, contracts := range map[string][]runAheadContract{"slots": slotLoopContracts(), "slots named by slots": indexedSlotContracts(), "clones": cloneLoopContracts()} {
+	for name, contracts := range map[string][]runAheadContract{"slots": slotLoopContracts(), "slots named by slots": indexedSlotContracts(false), "clones": cloneLoopContracts()} {
 		t.Run(name, func(t *testing.T) {
 			db, bra, stateCache := newRunAheadDB(t, contracts)
 			slow := &mempoolWarmupReadDB{TemporalRoDB: db, domain: kv.StorageDomain, onRead: func([]byte, kv.GetLatestOptions) { time.Sleep(time.Millisecond) }}
@@ -243,6 +247,50 @@ func loadedRunAheadSlots(stateCache *cache.StateCache, contracts []runAheadContr
 		}
 	}
 	return loaded, len(slots)
+}
+
+func TestRunAheadSstorePreservesSloadGuess(t *testing.T) {
+	contracts := indexedSlotContracts(true)
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	loaded, total := loadedRunAheadSlots(stateCache, contracts)
+	require.Equal(t, total, loaded)
+}
+
+func TestRunAheadReplacesGuessedCode(t *testing.T) {
+	contracts := cloneLoopContracts()
+	last := &contracts[1]
+	last.code = requireSlot(program.New().Push(1)).Op(vm.STOP).Bytes()
+	last.slots = [][]byte{mempoolWarmupSlot(1)}
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	_, ok := stateCache.View(nil).Get(kv.StorageDomain, append(last.addr[:], last.slots[0]...))
+	require.True(t, ok, "only the real code reads slot 1")
+}
+
+func TestRunAheadStopsAfterFourRounds(t *testing.T) {
+	p, loop := program.New().Push(1).Jumpdest()
+	p.Op(vm.DUP1, vm.SLOAD, vm.DUP1, vm.SWAP2, vm.EQ, vm.ISZERO).Push(loop).Op(vm.JUMPI)
+	contract := runAheadContract{addr: mempoolWarmupTo, code: p.Bytes(), slots: [][]byte{mempoolWarmupSlot(1)}}
+	for i := range 5 {
+		slot := mempoolWarmupSlot(byte(i + 1))
+		slot[30] = 1
+		contract.slots = append(contract.slots, slot)
+	}
+	contracts := []runAheadContract{contract}
+	db, bra, stateCache := newRunAheadDB(t, contracts)
+	warmPayload(t, db, bra, 10_000_000)
+	loaded, _ := loadedRunAheadSlots(stateCache, contracts)
+	require.Equal(t, 5, loaded, "one initial slot and one new link per round")
+}
+
+func TestRunAheadPrioritizesHeavyCalls(t *testing.T) {
+	first := types.NewTransaction(0, mempoolWarmupTo, nil, runAheadMinGas, nil, nil)
+	second := types.NewTransaction(1, mempoolWarmupTo, nil, params.MaxTxnGasLimit, nil, nil)
+	create := types.NewContractCreation(2, nil, params.MaxTxnGasLimit, nil, nil)
+	txns := types.Transactions{first, second, create}
+	require.Equal(t, types.Transactions{second, first}, heavyTxns(txns))
+	require.Equal(t, types.Transactions{first, second, create}, txns)
 }
 
 func TestRunAheadSkipsTransactionsOutsideGasRange(t *testing.T) {

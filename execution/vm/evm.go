@@ -23,6 +23,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"sync/atomic"
 
@@ -393,6 +394,7 @@ func (evm *EVM) ObserveSloads(observe func(pc uint64)) {
 	execute := table[SLOAD].execute
 	table[SLOAD].execute = func(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 		observe(pc)
+		defer observe(math.MaxUint64)
 		return execute(pc, evm, scope)
 	}
 	evm.jt = table
