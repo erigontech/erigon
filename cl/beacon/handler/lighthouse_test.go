@@ -43,7 +43,6 @@ func (f *participationForkChoice) TotalActiveBalance(common.Hash) (uint64, bool)
 	return 224, true
 }
 
-// GetStateAtBlockRoot returns no state without validators, and a phase0 state without participation lists.
 func (f *participationForkChoice) GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error) {
 	if f.validators == nil {
 		return nil, nil

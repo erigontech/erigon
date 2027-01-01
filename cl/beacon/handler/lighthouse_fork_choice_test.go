@@ -19,7 +19,6 @@ package handler
 import (
 	"math"
 	"net/http"
-	"net/http/httptest"
 	"strconv"
 	"testing"
 
@@ -38,7 +37,6 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/cl/utils/bls"
@@ -48,11 +46,11 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 )
 
-func forkChoiceFromAnchor(t *testing.T, handler *ApiHandler, fcu *mock_services.ForkChoiceStorageMock, anchor *state.CachingBeaconState) (*forkchoice.ForkChoiceStore, func(*cltypes.SignedBeaconBlock)) {
+func forkChoiceFromAnchor(t *testing.T, handler *ApiHandler, anchor *state.CachingBeaconState) (*forkchoice.ForkChoiceStore, func(*cltypes.SignedBeaconBlock)) {
 	t.Helper()
 	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Lighthouse: true})
 	require.NoError(t, err)
-	store, err := forkchoice.NewForkChoiceStore(handler.ethClock, anchor, nil, fcu.Pool, graph, beaconevents.NewEventEmitter(),
+	store, err := forkchoice.NewForkChoiceStore(handler.ethClock, anchor, nil, handler.operationsPool, graph, beaconevents.NewEventEmitter(),
 		synced_data.NewSyncedDataManager(handler.beaconChainCfg, true), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
 	require.NoError(t, err)
 	return store, func(block *cltypes.SignedBeaconBlock) {
@@ -88,7 +86,7 @@ func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testin
 
 			anchor := state.New(handler.beaconChainCfg)
 			require.NoError(t, preState.CopyInto(anchor))
-			store, importBlock := forkChoiceFromAnchor(t, handler, fcu, anchor)
+			store, importBlock := forkChoiceFromAnchor(t, handler, anchor)
 			for _, block := range chain[:votedSlot-firstSlot+1] {
 				importBlock(block)
 			}
@@ -119,33 +117,31 @@ func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testin
 				importBlock(block)
 			}
 
-			get := func() map[string]string {
+			getAll := func() map[string]string {
 				answers := make(map[string]string)
 				paths := []string{"global"}
 				for i := range preState.ValidatorLength() {
 					paths = append(paths, strconv.Itoa(i))
 				}
 				for _, path := range paths {
-					rec := httptest.NewRecorder()
-					handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
+					rec := get(t, handler, "/lighthouse/validator_inclusion/4/"+path)
 					require.Equal(t, http.StatusOK, rec.Code, rec.Body)
 					answers[path] = rec.Body.String()
 				}
 				return answers
 			}
 			fcu.LowestAvailableSlotVal = new(uint64(math.MaxUint64))
-			historical := get()
+			historical := getAll()
 			require.NotContains(t, historical["global"], `"current_epoch_target_attesting_gwei":0`)
 			handler.lighthouseInclusionCache.Clear()
 			handler.forkchoiceStore = store
-			require.Equal(t, historical, get())
+			require.Equal(t, historical, getAll())
 
-			// A block without votes on another branch, imported last.
 			last := chain[len(chain)-1]
 			sibling := copyBlock(t, handler, last)
 			sibling.Block.Body.Attestations.Clear()
 			importBlock(sibling)
-			require.Equal(t, historical, get())
+			require.Equal(t, historical, getAll())
 		})
 	}
 }
@@ -153,7 +149,7 @@ func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testin
 // The last block of the epoch adds a validator. A block on another branch without it has shorter participation lists.
 func TestLighthouseValidatorInclusionAfterAShorterListOnAnotherBranch(t *testing.T) {
 	const firstSlot, lastSlot = 65, 159
-	db, blocks, _, preState, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+	db, blocks, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
 	anchor := state.New(handler.beaconChainCfg)
 	require.NoError(t, preState.CopyInto(anchor))
 	// One vote short of the majority: the vote of the last block makes its deposit valid.
@@ -161,7 +157,7 @@ func TestLighthouseValidatorInclusionAfterAShorterListOnAnotherBranch(t *testing
 	for range handler.beaconChainCfg.Eth1DataVotesLength() / 2 {
 		require.NoError(t, anchor.AddEth1DataVote(eth1Data))
 	}
-	store, importBlock := forkChoiceFromAnchor(t, handler, fcu, anchor)
+	store, importBlock := forkChoiceFromAnchor(t, handler, anchor)
 
 	chain := blocks[:lastSlot-firstSlot+1]
 	parent, err := anchor.BlockRoot()
@@ -191,10 +187,9 @@ func TestLighthouseValidatorInclusionAfterAShorterListOnAnotherBranch(t *testing
 
 	handler.forkchoiceStore = store
 	for _, path := range []string{"global", strconv.Itoa(preState.ValidatorLength())} {
-		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
+		rec := get(t, handler, "/lighthouse/validator_inclusion/4/"+path)
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body)
-		require.NotContains(t, rec.Body.String(), `"data":null`) // the new validator exists
+		require.NotContains(t, rec.Body.String(), `"data":null`)
 	}
 }
 
@@ -215,10 +210,7 @@ func signedDeposit(t *testing.T, cfg *clparams.BeaconChainConfig) *cltypes.Depos
 func TestLighthouseValidatorInclusionWithoutForkChoiceParticipation(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
 	fcu.LowestAvailableSlotVal = new(uint64)
-	validators := solid.NewValidatorSet(64)
-	for range 64 {
-		validators.Append(solid.NewValidator())
-	}
+	validators := solid.NewValidatorSetWithLength(64, 64, false)
 	for _, test := range []struct {
 		name       string
 		validators *solid.ValidatorSet
@@ -230,8 +222,7 @@ func TestLighthouseValidatorInclusionWithoutForkChoiceParticipation(t *testing.T
 		t.Run(test.name, func(t *testing.T) {
 			handler.forkchoiceStore = &participationForkChoice{ForkChoiceStorageMock: fcu, validators: test.validators}
 			for _, path := range []string{"global", "0"} {
-				rec := httptest.NewRecorder()
-				handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
+				rec := get(t, handler, "/lighthouse/validator_inclusion/4/"+path)
 				require.Equal(t, http.StatusNotFound, rec.Code, path)
 				require.Contains(t, rec.Body.String(), test.want, path)
 			}
