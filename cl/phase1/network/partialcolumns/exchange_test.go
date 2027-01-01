@@ -992,11 +992,11 @@ func TestExchangeServesOwnBlockBeforeImport(t *testing.T) {
 	})
 }
 
-// The node publishes its own block with a custody of column 1. The import raises it to columns 1 and 2.
+// The node publishes its own block with a custody of column 1. The import raises it to columns 1 to 3.
 func TestExchangeAddsColumnsAtImportOfOwnBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
-		a, b := n.add("a", 1, 2), n.add("b", 1, 2)
+		a, b := n.add("a", 1, 2, 3), n.add("b", 1, 2)
 		n.connect(a, b)
 		b.importBlock(testRoot)
 		b.offer(testColumn(2))
@@ -1007,15 +1007,18 @@ func TestExchangeAddsColumnsAtImportOfOwnBlock(t *testing.T) {
 		a.requestColumns(testRoot, testSlot)
 		synctest.Wait()
 		require.Equal(t, []uint64{1}, a.knownBlock(testRoot).needed)
-		require.ElementsMatch(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
+		require.Equal(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
 
 		a.run(func() { a.imported[testRoot] = block })
+		a.offer(testColumn(3)) // the import event is not handled yet
 		a.addBlock(testRoot, testSlot)
 		synctest.Wait()
-		require.Equal(t, []uint64{1, 2}, a.knownBlock(testRoot).needed)
+		require.Equal(t, []uint64{1, 2, 3}, a.knownBlock(testRoot).needed)
 		require.Equal(t, []uint64{2}, a.completed, "the earlier end of the wait still counts")
 		require.Equal(t, []string{"a>b 1:[0 1 2]", "b>a 2:[0 1 2]"}, n.sentCells())
 		require.True(t, a.assembler.isComplete(testRoot, 1))
+		require.True(t, a.assembler.isComplete(testRoot, 3))
+		require.Empty(t, a.pending)
 	})
 }
 
