@@ -19,6 +19,7 @@ package vm
 import (
 	"bytes"
 	"errors"
+	"fmt"
 
 	"github.com/holiman/uint256"
 
@@ -40,9 +41,7 @@ const keyHeaderLen = length.Addr + 1
 var frameKeySlot = *uint256.NewInt(0).SetBytes(
 	common.FromHex("4CF110AF0614B7ABFDF5BFD60516D2AF6541BC1D8BEA938B4179B8D8C495C500"))
 
-// frameKeyedAccountCode is the delegation indicator that marks an account as
-// keyed: an ECDSA-disabled delegation to the default account.
-var frameKeyedAccountCode = types.AddressToECDSADisabledDelegation(frameDefaultAccount)
+var frameKeyedAccountCode = types.FrameKeyedAccountCode
 
 // defaultSenderOp returns the default-code operation a SENDER frame selects, or
 // nil when the first calldata byte names no operation.
@@ -97,7 +96,7 @@ func (evm *EVM) defaultCodeScope(target accounts.Address, execGas uint64) *CallC
 // mirroring the interpreter's per-opcode accounting of execution and frame
 // state gas. Operands must already be on the stack.
 func (evm *EVM) runStorageOp(scope *CallContext, op OpCode) error {
-	operation := &bogotaInstructionSet[op]
+	operation := &evm.jt[op]
 	scope.cacheGen++
 	if scope.gas < operation.constantGas {
 		return ErrOutOfGas
@@ -105,6 +104,9 @@ func (evm *EVM) runStorageOp(scope *CallContext, op OpCode) error {
 	scope.gas -= operation.constantGas
 	cost, err := operation.dynamicGas(evm, scope, scope.Gas(), 0)
 	if err != nil {
+		if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
+			err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
+		}
 		return err
 	}
 	if scope.gas < cost.Execution {
@@ -114,8 +116,18 @@ func (evm *EVM) runStorageOp(scope *CallContext, op OpCode) error {
 	if cost.State != 0 && !applyStateGas(scope, cost.State) {
 		return ErrOutOfGas
 	}
+	evm.traceStorageAccess(scope.Contract.Address(), accounts.InternKey(scope.Stack.peek().Bytes32()))
 	_, _, err = operation.execute(0, evm, scope)
 	return err
+}
+
+// traceStorageAccess reports a default-code storage read or write to a tracer
+// that wants storage accesses: the default code runs SLOAD and SSTORE outside
+// the traced interpreter loop, so their slots would otherwise be invisible.
+func (evm *EVM) traceStorageAccess(account accounts.Address, slot accounts.StorageKey) {
+	if tracer := evm.config.Tracer; tracer != nil && tracer.OnStorageAccess != nil {
+		tracer.OnStorageAccess(account, slot)
+	}
 }
 
 func (evm *EVM) readKeyWord(scope *CallContext, index uint64) ([length.Hash]byte, error) {

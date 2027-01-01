@@ -24,6 +24,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -302,6 +303,32 @@ func TestAccountRead(t *testing.T) {
 	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
 }
 
+func TestStorageAccess(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		access: null,
+		storageAccess: function(addr, slot, db, ctx) {
+			this.access = {address: toHex(addr), slot: toHex(slot), value: toHex(db.getState(addr, slot)), from: toHex(ctx.from)};
+		},
+		fault: function() {},
+		result: function() { return this.access; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	require.NotNil(t, tracer.OnStorageAccess)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	from := accounts.InternAddress(common.HexToAddress("0x2000"))
+	slot := accounts.InternKey(common.Hash{31: 7})
+	require.NoError(t, ts.SetState(addr, slot, *uint256.NewInt(42)))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
+	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+	tracer.OnStorageAccess(addr, slot)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","slot":"0x0000000000000000000000000000000000000000000000000000000000000007","value":"0x000000000000000000000000000000000000000000000000000000000000002a","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+}
+
 func TestAccountReadError(t *testing.T) {
 	tracer, err := newJsTracer(`{
 		reads: 0,
@@ -380,6 +407,29 @@ func TestFaultStateGasWithoutStep(t *testing.T) {
 	result, err := tracer.GetResult()
 	require.NoError(t, err)
 	require.JSONEq(t, `[100,200,10,-300]`, string(result))
+}
+
+func TestRefundBeforeStep(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		refunds: [],
+		step: function(log) { this.refunds.push(log.getRefund()); },
+		fault: function() {},
+		result: function() { return this.refunds; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	code := program.New().Sstore(0, 1).Sstore(0, 0).Op(vm.STOP).Bytes()
+	contract := accounts.InternAddress(common.HexToAddress("0xc0de"))
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	require.NoError(t, ts.SetCode(contract, code, tracing.CodeChangeContractCreation))
+	ctx := testCtx()
+	env := vm.NewEVM(ctx.blockCtx, ctx.txCtx, ts, chain.TestChainOsakaConfig, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, contract.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	_, _, _, err = env.Call(accounts.ZeroAddress, contract, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	out, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`[0,0,0,0,0,0,%d]`, params.SstoreWriteCreateEIP2929), string(out))
 }
 
 func TestSetSelfDelegateEvmdisTracer(t *testing.T) {

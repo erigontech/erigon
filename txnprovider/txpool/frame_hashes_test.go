@@ -44,6 +44,8 @@ import (
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
 
+func hb(h common.Hash) []byte { return h[:] }
+
 // framePoolVariant returns one transaction with a proof for the secp256k1
 // protocol verifier. Variants differ only in the proof bytes, so they share the
 // transaction hash: both proofs are valid signatures of one message.
@@ -58,7 +60,7 @@ func framePoolVariant(t *testing.T, sender common.Address, proof byte) *TxnSlot 
 	if proof == otherValidFrameProof {
 		witness = otherFrameVariantWitness(t, msg, witness)
 	}
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: key, Message: msg}
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: hb(key), Message: hb(msg)}
 	tx.Frames = append([]types.Frame{claim.ProofFrame(witness, 7000)}, tx.Frames...)
 	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 	require.NoError(t, tx.Validate())

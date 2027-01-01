@@ -44,7 +44,7 @@
   max-allowed-failures: 0
 - shard: statetests-devnet-parallel
   workers: 12
-  max-allowed-failures: 13279 # hegota-devnet-1 EIP-8141, EIP-8151, EIP-8565, EIP-7851 and EIP-4758 are not implemented yet (https://github.com/erigontech/erigon/issues/28281); an EIP-7702 delegation to a precompile with code runs that code (https://github.com/erigontech/erigon/issues/26983)
+  max-allowed-failures: 13279 # hegota-devnet-1 EIP-8151, EIP-8565, EIP-7851 and EIP-4758 are not implemented yet (https://github.com/erigontech/erigon/issues/28281)
 - shard: transactiontests-stable-race
   workers: 12
   max-allowed-failures: 0

@@ -95,13 +95,6 @@ func (ctx *FrameContext) HasClaim(verifier common.Address, claim []byte) bool {
 	return ok
 }
 
-// HasSecp256k1TransactionSignature checks for a verified claim over this
-// transaction's 32-byte signature hash under the sender's address key.
-func (ctx *FrameContext) HasSecp256k1TransactionSignature(address common.Address) bool {
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: address.Hash()}
-	return ctx.HasClaim(claim.Verifier, claim.ClaimBytes(ctx.SigningHash()))
-}
-
 // ResetFrameTransientStorage isolates transient storage between transaction
 // frames. The reset is journaled so an enclosing batch or transaction rollback can undo it.
 // The vouch store is tx-scoped and must survive across frames, so it is not reset here.

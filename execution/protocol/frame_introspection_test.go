@@ -37,7 +37,7 @@ func TestFrameIntrospection(t *testing.T) {
 	txparam := vm.OpCode(0xb0)
 	frameparam := vm.OpCode(0xb3)
 	word := func(p *program.Program) []byte { return p.Push0().Op(vm.MSTORE).Return(0, 32).Bytes() }
-	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")}
+	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: hb(common.HexToHash("0x1")), Message: hb(common.HexToHash("0x2"))}
 	claimBytes := recorded.ClaimBytes(common.Hash{})
 	// hasClaim lays the claim bytes in memory, then HASCLAIM(verifier, 0, length).
 	hasClaim := func(verifier any, data []byte, length int) []byte {
@@ -125,7 +125,7 @@ func introspectionEnv(t *testing.T, code []byte) (*vm.EVM, *types.FrameTransacti
 	ts := evm.TransactionState()
 	require.NoError(t, ts.SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	evm.FrameContext = ts.NewFrameContext(tx, *uint256.NewInt(777))
-	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: common.HexToHash("0x1"), Message: common.HexToHash("0x2")}
+	recorded := types.FrameClaim{Verifier: common.HexToAddress("0x2000"), Key: hb(common.HexToHash("0x1")), Message: hb(common.HexToHash("0x2"))}
 	evm.FrameContext.RecordClaim(recorded.Verifier, recorded.ClaimBytes(common.Hash{}))
 	evm.FrameContext.Index = 1
 	evm.FrameContext.Receipts[0] = types.FrameReceipt{Status: 1, GasUsed: mdgas.MdGas{Execution: 11, State: 12}}

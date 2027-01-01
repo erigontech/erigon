@@ -296,7 +296,7 @@ func TestSenderAsProofVerifierWithUnexecutedSetSelfDelegate(t *testing.T) {
 		Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE, vm.STOP, vm.SETSELFDELEGATE).Bytes()
 	require.NoError(t, evm.TransactionState().SetCode(accounts.InternAddress(tx.SenderAddress), code, tracing.CodeChangeUnspecified))
 	tx.Frames = []types.Frame{
-		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 5_000),
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: hb(common.Hash{1})}).ProofFrame(nil, 5_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
 	}
 	_, err := ValidateFrameTransaction(evm, tx)
@@ -312,7 +312,7 @@ func TestECDSADisabledSenderCannotVerifyItsOwnProof(t *testing.T) {
 	wallet := accounts.InternAddress(common.HexToAddress("0x4545"))
 	require.NoError(t, evm.TransactionState().SetCode(sender, types.AddressToECDSADisabledDelegation(wallet), tracing.CodeChangeSelfDelegation))
 	tx.Frames = []types.Frame{
-		(types.FrameClaim{Verifier: tx.SenderAddress, Key: common.Hash{1}}).ProofFrame(nil, 10_000),
+		(types.FrameClaim{Verifier: tx.SenderAddress, Key: hb(common.Hash{1})}).ProofFrame(nil, 10_000),
 		{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 5_000}},
 	}
 	_, err := ValidateFrameTransaction(evm, tx)

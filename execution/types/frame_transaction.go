@@ -18,6 +18,7 @@ package types
 
 import (
 	"bytes"
+	"crypto/sha3"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -26,7 +27,6 @@ import (
 	"sync/atomic"
 
 	"github.com/holiman/uint256"
-	"golang.org/x/crypto/sha3"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/length"
@@ -62,20 +62,6 @@ func validModeAndFlags(mode, flags uint8) bool {
 
 // FrameTxPayloadFields is the number of RLP fields in a bare frame transaction.
 const FrameTxPayloadFields = 7
-
-// frameIntrinsicGas is the frame-transaction intrinsic: the devnet-1 value, or
-// the lower value the EIP-8141 tree hash uses.
-func frameIntrinsicGas() uint64 {
-	if frameSSZTreeHashEnabled() {
-		return params.FrameTreeHashIntrinsicGas
-	}
-	return params.FrameIntrinsicGas
-}
-
-// frameFloorFixedBytes is the per-frame floor overhead under the EIP-8141 tree
-// hash: the summed byte sizes of a BasicFrame's non-data fields (mode 1, flags
-// 1, target 20, two limits 8 each, value 32).
-const frameFloorFixedBytes = 70
 
 var FrameExpiryVerifier = common.HexToAddress("0x81413f0cF12e9b6a49B1D0439E081c577D57FfFf")
 
@@ -306,9 +292,6 @@ func (tx *FrameTransaction) validateStructure() error {
 		if !validModeAndFlags(frame.Mode, frame.Flags) {
 			return fmt.Errorf("invalid frame %d mode or flags", i)
 		}
-		if frameSSZTreeHashEnabled() && frame.Target == nil {
-			return fmt.Errorf("invalid frame %d mode or flags: target must be present", i)
-		}
 		if frame.Mode == FrameProof {
 			if i > 0 && tx.Frames[i-1].Mode != FrameProof {
 				return fmt.Errorf("invalid frame %d mode or flags: PROOF frames must precede all other modes", i)
@@ -389,7 +372,7 @@ func (tx *FrameTransaction) GetGasLimit() uint64 {
 // limits separately. The floor on encoded frame bytes raises only the execution
 // limit. Each dimension has its own budget.
 func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.MdGas, err error) {
-	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames)), IntrinsicGas: frameIntrinsicGas()}
+	args := mdgas.FrameIntrinsicGasCalcArgs{FramesLen: uint64(len(tx.Frames))}
 	var total uint64
 	for i := range tx.Frames {
 		frame := &tx.Frames[i]
@@ -402,11 +385,7 @@ func (tx *FrameTransaction) GasLimits() (intrinsic, floor uint64, limits mdgas.M
 		}
 		limits.Execution += frame.Limits.Execution
 		limits.State += frame.Limits.State
-		if frameSSZTreeHashEnabled() {
-			args.EncodedFramesLen += frameFloorFixedBytes + uint64(len(frame.Data))
-		} else {
-			args.EncodedFramesLen += uint64(frame.encodingSize())
-		}
+		args.EncodedFramesLen += uint64(frame.encodingSize())
 		if !frame.Value.IsZero() && frame.ResolvedTarget(tx.SenderAddress) != tx.SenderAddress {
 			args.ValueTransfersLen++
 		}
@@ -519,10 +498,6 @@ func (tx *FrameTransaction) ValidateNonce() error {
 }
 
 func (tx *FrameTransaction) MarshalBinary(w io.Writer) error {
-	if frameSSZWireEnabled() {
-		_, err := w.Write(tx.MarshalSSZ())
-		return err
-	}
 	if _, err := w.Write([]byte{FrameTxType}); err != nil {
 		return err
 	}
@@ -635,10 +610,8 @@ func (frame *Frame) elide() elidedFrame {
 
 // sigHash40 is the 40-byte SHAKE256 hash of FRAME_TX_TYPE followed by the RLP of
 // the elided transaction.
-func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
-	if frameSSZTreeHashEnabled() {
-		return tx.sszSigHash40()
-	}
+// signingPreimage is FRAME_TX_TYPE followed by the RLP of the elided transaction.
+func signingPreimage(tx *FrameTransaction) []byte {
 	frames := make([]elidedFrame, len(tx.Frames))
 	for i := range tx.Frames {
 		frames[i] = tx.Frames[i].elide()
@@ -652,11 +625,17 @@ func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
 		Fees:                &tx.Fees,
 		BlobVersionedHashes: tx.BlobVersionedHashes,
 	}
-	sha := sha3.NewShake256()
-	sha.Write(prefixSlices[FrameTxType]) //nolint:errcheck
-	if err := rlp.Encode(sha, preimage); err != nil {
+	var buf bytes.Buffer
+	buf.Write(prefixSlices[FrameTxType])
+	if err := rlp.Encode(&buf, preimage); err != nil {
 		panic(err)
 	}
+	return buf.Bytes()
+}
+
+func (tx *FrameTransaction) SigHash40() [SigHash40Size]byte {
+	sha := sha3.NewSHAKE256()
+	sha.Write(signingPreimage(tx)) //nolint:errcheck
 	var out [SigHash40Size]byte
 	sha.Read(out[:]) //nolint:errcheck
 	return out

@@ -45,7 +45,7 @@ const (
 
 // DEFAULT_ACCOUNT: a keyed account is an ECDSA-disabled delegation to this
 // address, which runs the protocol default code instead of a wallet.
-var frameDefaultAccount = accounts.InternAddress(common.HexToAddress("0x8141"))
+var frameDefaultAccount = accounts.InternAddress(types.FrameDefaultAccount)
 
 var ErrFrameContext = errors.New("opcode requires a frame transaction")
 

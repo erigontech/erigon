@@ -225,7 +225,7 @@ func (tr *TRand) RandFrameTransaction(withProof bool) *FrameTransaction {
 		Fees:          FrameFees{MaxFee: *uint256.NewInt(100), TipCap: *uint256.NewInt(1)},
 	}
 	if withProof {
-		claim := FrameClaim{Verifier: tr.RandAddress(), Key: tr.RandHash(), Message: tr.RandHash()}
+		claim := FrameClaim{Verifier: tr.RandAddress(), Key: hb(tr.RandHash()), Message: hb(tr.RandHash())}
 		witness := tr.RandBytes(tr.RandIntInRange(1, 100))
 		tx.Frames = append(tx.Frames, claim.ProofFrame(witness, 10_000))
 	}

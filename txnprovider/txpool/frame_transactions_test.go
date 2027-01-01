@@ -137,7 +137,7 @@ func frameTestProof(t *testing.T, key *ecdsa.PrivateKey) types.Frame {
 	sig, err := crypto.Sign(msg[:], key)
 	require.NoError(t, err)
 	witness := append([]byte{sig[crypto.RecoveryIDOffset]}, sig[:crypto.RecoveryIDOffset]...)
-	return types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: claimKey, Message: msg}.ProofFrame(witness, 7000)
+	return types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: hb(claimKey), Message: hb(msg)}.ProofFrame(witness, 7000)
 }
 
 func framePoolSlot(t *testing.T, sender common.Address, tip, feePerGas uint64) *TxnSlot {
@@ -182,7 +182,7 @@ func framePoolSlotWithInvalidProof(t *testing.T, sender common.Address) *TxnSlot
 	t.Helper()
 	tx := framePoolTransaction(sender, 0, 1, 2)
 	require.NoError(t, tx.Validate())
-	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: hb(common.Hash{1})}
 	proof := claim.ProofFrame(make([]byte, crypto.SignatureLength), 3_100)
 	tx.Frames = append([]types.Frame{proof}, tx.Frames...)
 	return framePoolSlotFromTransaction(t, tx)
@@ -236,7 +236,7 @@ func TestFramePoolPrecheckBeforeProofs(t *testing.T) {
 			frame.Frames[0].Limits = tc.limits
 			proofs := make([]types.Frame, tc.proofs)
 			for i := range proofs {
-				proofs[i] = (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: common.Hash{1}}).ProofFrame(nil, 7000)
+				proofs[i] = (types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: hb(common.Hash{1})}).ProofFrame(nil, 7000)
 			}
 			frame.Frames = slices.Concat(proofs, frame.Frames)
 			var encoded bytes.Buffer

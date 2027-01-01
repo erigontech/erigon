@@ -86,9 +86,9 @@ func BenchmarkFrameTransactionValidateArbitrary(b *testing.B) {
 				tx, _ = signedFrameTransaction(b, nil)
 				hash := tx.SigningHash(nil)
 				// The message is the trailing 32 bytes of the length-prefixed claim.
-				copy(tx.Frames[0].Data[StdClaimLen-length.Hash:StdClaimLen], hash[:])
+				copy(tx.Frames[0].Data[FrameClaim32Size-length.Hash:FrameClaim32Size], hash[:])
 			}
-			proof := (FrameClaim{Key: common.Hash{1}}).ProofFrame(make([]byte, 128<<10), 10_000)
+			proof := (FrameClaim{Key: hb(common.Hash{1})}).ProofFrame(make([]byte, 128<<10), 10_000)
 			tx.Frames = append([]Frame{proof}, tx.Frames...)
 			require.NoError(b, tx.Validate())
 			b.ReportAllocs()

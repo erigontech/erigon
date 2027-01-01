@@ -23,6 +23,7 @@ import (
 	"github.com/holiman/uint256"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/bitutil"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/crypto/leansphincs"
 	"github.com/erigontech/erigon/common/length"
@@ -37,7 +38,46 @@ var (
 
 	secp256k1Verifier   = accounts.InternAddress(FrameSecp256k1Verifier)
 	leanSphincsVerifier = accounts.InternAddress(FrameLeanSphincsVerifier)
+
+	// FrameDefaultAccount is the EIP-8141 DEFAULT_ACCOUNT: a keyed account
+	// delegates to its code.
+	FrameDefaultAccount = common.HexToAddress("0x8141")
+
+	// FrameKeyedAccountCode is the ECDSA-disabled delegation to DEFAULT_ACCOUNT
+	// that marks a keyed account.
+	FrameKeyedAccountCode = AddressToECDSADisabledDelegation(accounts.InternAddress(FrameDefaultAccount))
+
+	frameKeySlot = uint256.MustFromHex("0x4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500")
 )
+
+// FrameAccountKeyPrefix is the stored prefix before a keyed account's key: the
+// 20-byte verifier address and the 1-byte key length.
+const FrameAccountKeyPrefix = length.Addr + 1
+
+// FrameKeySlot is the i'th storage slot of a keyed account's verifier and key.
+func FrameKeySlot(i int) accounts.StorageKey {
+	slot := new(uint256.Int).AddUint64(frameKeySlot, uint64(i))
+	return accounts.InternKey(slot.Bytes32())
+}
+
+// FrameAccountKeyWords is the number of 32-byte words a key of length k occupies.
+func FrameAccountKeyWords(k int) int {
+	return (FrameAccountKeyPrefix + k + length.Hash - 1) / length.Hash
+}
+
+// EncodeFrameAccountKey lays out verifier || len(key) || key in 32-byte words,
+// padding the last word with zero bytes.
+func EncodeFrameAccountKey(verifier common.Address, key []byte) []uint256.Int {
+	data := make([]byte, FrameAccountKeyWords(len(key))*length.Hash)
+	copy(data, verifier[:])
+	data[length.Addr] = byte(len(key))
+	copy(data[FrameAccountKeyPrefix:], key)
+	words := make([]uint256.Int, len(data)/length.Hash)
+	for i := range words {
+		words[i].SetBytes32(data[i*length.Hash:])
+	}
+	return words
+}
 
 const (
 	// A claim is a length-prefixed key and message: k || m || key || msg, where
@@ -45,8 +85,8 @@ const (
 	MinClaimLen = length.Hash // 32
 	MaxClaimLen = 64
 
-	// StdClaimLen is the encoded length of a claim over a 32-byte key and message.
-	StdClaimLen = 2 + 2*length.Hash
+	// FrameClaim32Size is the encoded length of a claim over a 32-byte key and message.
+	FrameClaim32Size = 2 + 2*length.Hash
 )
 
 // ClaimLength validates the claim prefix of data and returns the number of
@@ -70,12 +110,7 @@ func ClaimLength(data []byte) (int, error) {
 }
 
 func isZero(b []byte) bool {
-	for _, c := range b {
-		if c != 0 {
-			return false
-		}
-	}
-	return true
+	return !bitutil.TestBytes(b)
 }
 
 // ResolveClaim returns the resolved claim bytes k || m || key || msg. A message
@@ -118,34 +153,33 @@ func (frame *Frame) proofParts() (claim, proof []byte, ok bool) {
 	return frame.Data[:end], frame.Data[end:], true
 }
 
-// FrameClaim builds and describes a claim over a 32-byte key and message, the
-// common shape used outside tests only for the default secp256k1 signature.
+// FrameClaim builds and describes a claim over a key and message.
 type FrameClaim struct {
 	Verifier     common.Address
-	Key, Message common.Hash
+	Key, Message []byte
 }
 
-// ProofFrame encodes a length-prefixed claim over the 32-byte key and message
-// followed by a proof. A zero message selects the transaction's signature hash.
+// NewFrameClaim builds a claim over a key and message of arbitrary length.
+func NewFrameClaim(verifier common.Address, key, msg []byte) FrameClaim {
+	return FrameClaim{Verifier: verifier, Key: key, Message: msg}
+}
+
+// ProofFrame encodes a length-prefixed claim over the key and message followed
+// by a proof. An empty message defaults to 32 zero bytes, which resolves to the
+// signature hash.
 func (claim FrameClaim) ProofFrame(proof []byte, gas uint64) Frame {
-	target := claim.Verifier
-	data := make([]byte, 0, StdClaimLen+len(proof))
-	data = append(data, length.Hash, length.Hash)
-	data = append(data, claim.Key[:]...)
-	data = append(data, claim.Message[:]...)
-	data = append(data, proof...)
-	return Frame{Mode: FrameProof, Target: &target, Limits: mdgas.MdGas{Execution: gas}, Data: data}
+	msg := claim.Message
+	if len(msg) == 0 {
+		msg = make([]byte, length.Hash)
+	}
+	return ProofFrameBytes(claim.Verifier, claim.Key, msg, proof, gas)
 }
 
 // ProofFrameBytes encodes a length-prefixed claim over a key and message of
 // arbitrary length (each 32..64) followed by a proof.
 func ProofFrameBytes(verifier common.Address, key, msg, proof []byte, gas uint64) Frame {
 	target := verifier
-	data := make([]byte, 0, 2+len(key)+len(msg)+len(proof))
-	data = append(data, byte(len(key)), byte(len(msg)))
-	data = append(data, key...)
-	data = append(data, msg...)
-	data = append(data, proof...)
+	data := append(ClaimBytesRaw(key, msg), proof...)
 	return Frame{Mode: FrameProof, Target: &target, Limits: mdgas.MdGas{Execution: gas}, Data: data}
 }
 
@@ -158,18 +192,14 @@ func ClaimBytesRaw(key, msg []byte) []byte {
 	return data
 }
 
-// ClaimBytes returns the resolved claim bytes for a 32-byte key and message:
-// a zero message resolves to the 32-byte signature hash.
+// ClaimBytes returns the resolved claim bytes: a zero message resolves to the
+// 32-byte signature hash.
 func (claim FrameClaim) ClaimBytes(sigHash common.Hash) []byte {
 	msg := claim.Message
-	if msg == (common.Hash{}) {
-		msg = sigHash
+	if len(msg) == 0 || (len(msg) == length.Hash && isZero(msg)) {
+		msg = sigHash[:]
 	}
-	data := make([]byte, 0, StdClaimLen)
-	data = append(data, length.Hash, length.Hash)
-	data = append(data, claim.Key[:]...)
-	data = append(data, msg[:]...)
-	return data
+	return ClaimBytesRaw(claim.Key, msg)
 }
 
 // Claim resolves a proof frame's claim against the 40-byte signature hash and

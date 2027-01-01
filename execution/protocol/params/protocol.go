@@ -42,10 +42,7 @@ const (
 	TxDataZeroGas         uint64 = 4     // Per byte of data attached to a transaction that equals zero. NOTE: Not payable on data of calls between transactions.
 
 	FrameIntrinsicGas uint64 = 12_000
-	// FrameTreeHashIntrinsicGas is the lower frame intrinsic the EIP-8141 tree hash
-	// (devnet-2 preview) uses; devnet-1 keeps FrameIntrinsicGas.
-	FrameTreeHashIntrinsicGas uint64 = 9_000
-	FrameOverheadGas          uint64 = 475
+	FrameOverheadGas  uint64 = 475
 	// EIP-8141 signature floor: a protocol verifier's proof bytes are priced below
 	// FLOOR_GAS_PER_BYTE (provisional until EIP-8288 aggregates signatures).
 	SignatureFloorGasPerByte uint64 = 48

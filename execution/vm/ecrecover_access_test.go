@@ -354,3 +354,31 @@ func TestNestedEcrecoverRejectsSignerWithCode(t *testing.T) {
 		})
 	}
 }
+
+func TestResolveCallCodeDelegationToPrecompile(t *testing.T) {
+	config := chain.AllProtocolChanges.Copy()
+	config.BogotaTime = new(uint64)
+	precompile := accounts.InternAddress(common.HexToAddress("0x01"))
+	contract := accounts.InternAddress(common.HexToAddress("0x3000"))
+	toPrecompile := accounts.InternAddress(common.HexToAddress("0x4000"))
+	toContract := accounts.InternAddress(common.HexToAddress("0x5000"))
+	contractCode := []byte{byte(STOP)}
+
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	// The precompile address also carries code, to show that following a
+	// delegation to it disables dispatch rather than running that code.
+	require.NoError(t, ts.SetCode(precompile, contractCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(contract, contractCode, tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(toPrecompile, types.AddressToDelegation(precompile), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(toContract, types.AddressToDelegation(contract), tracing.CodeChangeUnspecified))
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, config, Config{})
+
+	code, err := evm.resolveCallCode(toPrecompile)
+	require.NoError(t, err)
+	require.Empty(t, code.Bytes)
+
+	code, err = evm.resolveCallCode(toContract)
+	require.NoError(t, err)
+	require.Equal(t, contractCode, code.Bytes)
+}
