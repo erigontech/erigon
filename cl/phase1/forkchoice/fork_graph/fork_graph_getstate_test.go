@@ -63,7 +63,7 @@ func TestReplayStateUsesSyncedHead(t *testing.T) {
 }
 
 // TestGetState_InfiniteLoopOnMissingStateFile reproduces the infinite loop in
-// getState when a header exists at a dump slot but the corresponding state file
+// getState when a header exists but the corresponding state file
 // is missing from disk and the block is not in the blocks map.
 //
 // Before the fix, getState spins forever because the !isSegmentPresent branch
@@ -77,10 +77,9 @@ func TestGetState_InfiniteLoopOnMissingStateFile(t *testing.T) {
 	require.NoError(t, err)
 	graph := fg.(*forkGraphDisk)
 
-	// Craft a fake root and header at a dump slot (slot % dumpSlotFrequency == 0).
 	fakeRoot := common.Hash{0xde, 0xad}
 	fakeHeader := &cltypes.BeaconBlockHeader{
-		Slot: dumpSlotFrequency * 100, // guaranteed to be a dump slot
+		Slot: 400,
 	}
 
 	// Store the header but NOT the block, and don't write a state file.
@@ -105,9 +104,9 @@ func TestGetState_InfiniteLoopOnMissingStateFile(t *testing.T) {
 	}
 }
 
-// offDumpSlotAnchor returns blockB and blockA's post-state, optionally
-// advanced through empty slots, as an anchor whose block is off the dump grid.
-func offDumpSlotAnchor(t *testing.T, advanceTo uint64) (*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
+// midEpochAnchor returns blockB and blockA's post-state, optionally
+// advanced through empty slots, as an anchor in the middle of an epoch.
+func midEpochAnchor(t *testing.T, advanceTo uint64) (*cltypes.SignedBeaconBlock, *state.CachingBeaconState) {
 	t.Helper()
 	blockA := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
 	blockB := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.DenebVersion)
@@ -126,13 +125,13 @@ func offDumpSlotAnchor(t *testing.T, advanceTo uint64) (*cltypes.SignedBeaconBlo
 	if advanceTo > anchorState.Slot() {
 		require.NoError(t, transition.DefaultMachine.ProcessSlots(anchorState, advanceTo))
 	}
-	require.NotZero(t, anchorState.LatestBlockHeader().Slot%dumpSlotFrequency)
+	require.NotZero(t, anchorState.LatestBlockHeader().Slot%anchorState.BeaconConfig().SlotsPerEpoch)
 	return blockB, anchorState
 }
 
-// TestGetState_AnchorOffDumpSlot pins that the anchor state is reloaded from
-// disk when its block is off the dump grid and currentState has moved on.
-func TestGetState_AnchorOffDumpSlot(t *testing.T) {
+// TestGetState_MidEpochAnchor pins that the anchor state of a mid-epoch block
+// is reloaded from disk when currentState has moved on.
+func TestGetState_MidEpochAnchor(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		advanceTo uint64
@@ -141,7 +140,7 @@ func TestGetState_AnchorOffDumpSlot(t *testing.T) {
 		{name: "state advanced through empty slots", advanceTo: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			blockB, anchorState := offDumpSlotAnchor(t, tc.advanceTo)
+			blockB, anchorState := midEpochAnchor(t, tc.advanceTo)
 			wantRoot, err := anchorState.HashSSZ()
 			require.NoError(t, err)
 			wantSlot := anchorState.Slot()
@@ -166,6 +165,7 @@ func TestGetState_AnchorOffDumpSlot(t *testing.T) {
 			bRoot, err := blockB.Block.HashSSZ()
 			require.NoError(t, err)
 			graph.currentState = nil
+			graph.replayedStates.clear()
 			desc, err := graph.ReplayState(bRoot)
 			require.NoError(t, err)
 			require.NotNil(t, desc)

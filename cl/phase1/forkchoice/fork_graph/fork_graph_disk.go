@@ -41,10 +41,7 @@ import (
 	"github.com/erigontech/erigon/diagnostics/metrics"
 )
 
-const (
-	dumpSlotFrequency = 4
-	pruneBatchSize    = 256
-)
+const pruneBatchSize = 256
 
 type syncCommittees struct {
 	currentSyncCommittee *solid.SyncCommittee
@@ -180,10 +177,11 @@ type forkGraphDisk struct {
 	invalidEnvelopes  sync.Map // common.Hash -> struct{}
 	rejectedEnvelopes sync.Map // common.Hash -> struct{}
 
-	// stateDumpLock serializes state file reads and writes and guards the key of the last state dump
-	stateDumpLock  sync.Mutex
-	lastDumpedRoot common.Hash
-	lastDumpedSlot uint64
+	// stateDumpLock serializes state file reads and writes and guards the fields below
+	stateDumpLock sync.Mutex
+	stateBase     *stateBase
+	patchBases    map[common.Hash]common.Hash // patch root -> root of the full state it needs
+	retiredBases  []common.Hash               // pruned roots whose full state a kept patch needs
 
 	// envelopeMu guards the reusable envelope buffer
 	envelopeMu        sync.Mutex
@@ -243,6 +241,7 @@ func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_d
 		rcfg:        rcfg,
 		syncedData:  syncedData,
 		children:    make(map[common.Hash]*validatedChildren),
+		patchBases:  make(map[common.Hash]common.Hash),
 	}
 	f.lowestAvailableBlock.Store(anchorState.Slot())
 	f.headers.Store(common.Hash(anchorRoot), &anchorHeader)
@@ -560,32 +559,34 @@ func (f *forkGraphDisk) replayState(blockRoot common.Hash, addChainSegment bool)
 		block, isSegmentPresent := f.GetBlock(currentIteratorRoot)
 		if !isSegmentPresent {
 			// check if it is in the header
-			// The anchor state is dumped at startup whatever its slot.
-			bHeader, ok := f.GetHeader(currentIteratorRoot)
-			if ok && (bHeader.Slot%dumpSlotFrequency == 0 || currentIteratorRoot == f.anchorRoot) {
-				copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
-				if err != nil {
-					if currentIteratorRoot == f.anchorRoot {
-						// Once currentState has moved on, this file is the only copy of the anchor state.
-						log.Warn("Could not read the anchor state file", "root", currentIteratorRoot, "err", err)
-					} else {
-						log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)
-					}
-					return nil, nil
+			if _, ok := f.GetHeader(currentIteratorRoot); !ok {
+				log.Trace("Could not retrieve state: Missing header", "missing", currentIteratorRoot)
+				return nil, nil
+			}
+		} else if !addChainSegment {
+			// Block import does not use this cache: its result must not depend on earlier API requests.
+			if parent, ok := f.replayedStates.get(block.Block.ParentRoot); ok {
+				if parentCopy, copyErr := parent.Copy(); copyErr == nil {
+					copyReferencedState = parentCopy
+					blocksInTheWay = append(blocksInTheWay, block)
+					break
 				}
-				continue
 			}
-			log.Trace("Could not retrieve state: Missing header", "missing", currentIteratorRoot)
-			return nil, nil
 		}
-		if block.Block.Slot%dumpSlotFrequency == 0 {
-			copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
-			if err != nil {
-				log.Trace("Could not retrieve state: Missing header", "missing", currentIteratorRoot, "err", err)
+		copyReferencedState, err = f.readBeaconStateFromDisk(currentIteratorRoot)
+		if err != nil {
+			if !isSegmentPresent && currentIteratorRoot == f.anchorRoot {
+				// Once currentState has moved on, this file is the only copy of the anchor state.
+				log.Warn("Could not read the anchor state file", "root", currentIteratorRoot, "err", err)
+			} else {
+				log.Trace("Could not retrieve state", "missing", currentIteratorRoot, "err", err)
 			}
-			if copyReferencedState != nil {
-				break
-			}
+		}
+		if copyReferencedState != nil {
+			break
+		}
+		if !isSegmentPresent {
+			return nil, nil
 		}
 
 		// [Modified in Gloas:EIP7732 defer-payload] No need to track parent envelopes
@@ -761,8 +762,12 @@ func (f *forkGraphDisk) WithRetainedBlock(blockRoot common.Hash, fn func(func(co
 }
 
 func (f *forkGraphDisk) HasBeaconStateOnDisk(blockRoot common.Hash) bool {
-	exists, err := afero.Exists(f.fs, getBeaconStateFilename(blockRoot))
-	return err == nil && exists
+	for _, filename := range []string{getBeaconStateFilename(blockRoot), getBeaconStatePatchFilename(blockRoot)} {
+		if exists, err := afero.Exists(f.fs, filename); err == nil && exists {
+			return true
+		}
+	}
+	return false
 }
 
 type badBlock struct {
@@ -862,10 +867,12 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	}
 	f.removeValidatedChildren(validatedRootsByParent)
 
-	for _, root := range oldRoots {
-		if removeErr := f.fs.Remove(getBeaconStateFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-			log.Debug("failed to remove pruned beacon state file", "root", root, "err", removeErr)
+	for _, filename := range f.releaseStateFiles(oldRoots) {
+		if removeErr := f.fs.Remove(filename); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+			log.Debug("failed to remove pruned beacon state file", "file", filename, "err", removeErr)
 		}
+	}
+	for _, root := range oldRoots {
 		if removeErr := f.fs.Remove(getEnvelopeFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
 			err = errors.Join(err, fmt.Errorf("remove envelope for root %x: %w", root, removeErr))
 		}
@@ -875,6 +882,34 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 	}
 	log.Debug("Pruned old blocks", "pruneSlot", pruneSlot)
 	return
+}
+
+// releaseStateFiles drops the bookkeeping of the pruned roots and returns the state files to remove.
+func (f *forkGraphDisk) releaseStateFiles(prunedRoots []common.Hash) []string {
+	f.stateDumpLock.Lock()
+	defer f.stateDumpLock.Unlock()
+	var files []string
+	for _, root := range prunedRoots {
+		delete(f.patchBases, root)
+		files = append(files, getBeaconStatePatchFilename(root))
+	}
+	needed := make(map[common.Hash]bool)
+	for _, base := range f.patchBases {
+		needed[base] = true
+	}
+	var retired []common.Hash
+	for _, root := range slices.Concat(f.retiredBases, prunedRoots) {
+		if needed[root] {
+			retired = append(retired, root)
+			continue
+		}
+		files = append(files, getBeaconStateFilename(root))
+		if f.stateBase != nil && f.stateBase.root == root {
+			f.stateBase = nil
+		}
+	}
+	f.retiredBases = retired
+	return files
 }
 
 func (f *forkGraphDisk) GetSyncCommittees(period uint64) (*solid.SyncCommittee, *solid.SyncCommittee, bool) {

@@ -73,10 +73,10 @@ func newStreamGraph(t testing.TB, anchor *state.CachingBeaconState, fs afero.Fs)
 	return graph.(*forkGraphDisk)
 }
 
-// readStateFile returns the snappy-decoded file: version, big-endian length, ssz body and the optional state root.
-func readStateFile(t testing.TB, fs afero.Fs, root common.Hash) []byte {
+// readStateFile returns the content of a state file or a patch file, without the snappy framing.
+func readStateFile(t testing.TB, fs afero.Fs, name string) []byte {
 	t.Helper()
-	file, err := fs.Open(getBeaconStateFilename(root))
+	file, err := fs.Open(name)
 	require.NoError(t, err)
 	defer file.Close()
 	raw, err := io.ReadAll(snappy.NewReader(file))
@@ -84,9 +84,9 @@ func readStateFile(t testing.TB, fs afero.Fs, root common.Hash) []byte {
 	return raw
 }
 
-func writeStateFile(t testing.TB, fs afero.Fs, root common.Hash, raw []byte) {
+func writeStateFile(t testing.TB, fs afero.Fs, name string, raw []byte) {
 	t.Helper()
-	file, err := fs.Create(getBeaconStateFilename(root))
+	file, err := fs.Create(name)
 	require.NoError(t, err)
 	sw := snappy.NewBufferedWriter(file)
 	_, err = sw.Write(raw)
@@ -115,7 +115,7 @@ func TestDumpedStateFileIsByteIdenticalToEncodeSSZ(t *testing.T) {
 			fs := afero.NewMemMapFs()
 			graph := newStreamGraph(t, tc.state, fs)
 
-			raw := readStateFile(t, fs, graph.anchorRoot)
+			raw := readStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot))
 			body, err := tc.state.EncodeSSZ(nil)
 			require.NoError(t, err)
 			require.Equal(t, byte(tc.state.Version()), raw[0])
@@ -179,7 +179,7 @@ func TestDumpedStateFileReplacesPreviousFile(t *testing.T) {
 	got, err := graph.readBeaconStateFromDisk(streamTestRoot)
 	require.NoError(t, err)
 	requireSameState(t, second, got)
-	exists, err := afero.Exists(fs, getBeaconStateTempFilename(streamTestRoot))
+	exists, err := afero.Exists(fs, getBeaconStateFilename(streamTestRoot)+".tmp")
 	require.NoError(t, err)
 	require.False(t, exists)
 }
@@ -270,8 +270,7 @@ func TestDumpFailureKeepsPreviousFile(t *testing.T) {
 			err := graph.DumpBeaconStateOnDisk(streamTestRoot, second, true)
 
 			require.ErrorIs(t, err, tc.want)
-			require.Equal(t, common.Hash{}, graph.lastDumpedRoot)
-			exists, existsErr := afero.Exists(fs, getBeaconStateTempFilename(streamTestRoot))
+			exists, existsErr := afero.Exists(fs, getBeaconStateFilename(streamTestRoot)+".tmp")
 			require.NoError(t, existsErr)
 			require.False(t, exists, "temp file left behind")
 			got, readErr := graph.readBeaconStateFromDisk(streamTestRoot)
@@ -280,7 +279,6 @@ func TestDumpFailureKeepsPreviousFile(t *testing.T) {
 
 			*fs = faultFs{Fs: fs.Fs}
 			require.NoError(t, graph.DumpBeaconStateOnDisk(streamTestRoot, second, true))
-			require.Equal(t, streamTestRoot, graph.lastDumpedRoot)
 			got, readErr = graph.readBeaconStateFromDisk(streamTestRoot)
 			require.NoError(t, readErr)
 			requireSameState(t, second, got)
@@ -314,7 +312,7 @@ func TestCorruptStateFileIsRejected(t *testing.T) {
 	anchor := shareTestState(t)
 	validFs := afero.NewMemMapFs()
 	validGraph := newStreamGraph(t, anchor, validFs)
-	valid := readStateFile(t, validFs, validGraph.anchorRoot)
+	valid := readStateFile(t, validFs, getBeaconStateFilename(validGraph.anchorRoot))
 	bodyLen := len(valid) - 9 - 32
 	firstOffsetPos := 9 + 8 + 32 + 8 + 16 + 112 + 2*8192*32
 
@@ -345,10 +343,13 @@ func TestCorruptStateFileIsRejected(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fs := afero.NewMemMapFs()
 			graph := newStreamGraph(t, anchor, fs)
-			writeStateFile(t, fs, graph.anchorRoot, raw)
+			writeStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot), raw)
 
 			_, err := graph.readBeaconStateFromDisk(graph.anchorRoot)
 			require.Error(t, err)
+			if name == "length above max" {
+				require.ErrorContains(t, err, "exceeds max")
+			}
 			replayed, err := graph.ReplayState(graph.anchorRoot)
 			require.NoError(t, err)
 			require.Nil(t, replayed)
@@ -360,14 +361,14 @@ func TestStateFileWithTooManyValidatorsIsRejected(t *testing.T) {
 	big := streamCorruptionState(t, &clparams.MainnetBeaconConfig, 1100)
 	bigFs := afero.NewMemMapFs()
 	bigGraph := newStreamGraph(t, big, bigFs)
-	raw := readStateFile(t, bigFs, bigGraph.anchorRoot)
+	raw := readStateFile(t, bigFs, getBeaconStateFilename(bigGraph.anchorRoot))
 
 	cfg := clparams.MainnetBeaconConfig
 	cfg.ValidatorRegistryLimit = 1000
 	small := streamCorruptionState(t, &cfg, 10)
 	fs := afero.NewMemMapFs()
 	graph := newStreamGraph(t, small, fs)
-	writeStateFile(t, fs, graph.anchorRoot, raw)
+	writeStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot), raw)
 
 	_, err := graph.readBeaconStateFromDisk(graph.anchorRoot)
 	require.ErrorContains(t, err, "exceeds limit")
@@ -401,6 +402,13 @@ func TestForkGraphDoesNotRetainAStateSizedBuffer(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&afterRead)
 	require.Less(t, int(afterRead.HeapAlloc)-int(afterDump.HeapAlloc), size/4, "retained after a read")
+
+	// An unforced dump keeps a base to compare later states with.
+	require.NoError(t, graph.DumpBeaconStateOnDisk(common.Hash{0xac}, st, false))
+	require.NotNil(t, graph.stateBase)
+	runtime.GC()
+	runtime.ReadMemStats(&afterDump)
+	require.Less(t, int(afterDump.HeapAlloc)-int(afterRead.HeapAlloc), size/4, "retained by the base")
 	runtime.KeepAlive(graph)
 }
 
@@ -416,7 +424,7 @@ func TestDumpBeaconStateWriterPanicLeavesNoTempFile(t *testing.T) {
 		_ = f.DumpBeaconStateOnDisk(streamTestRoot, anchor, true)
 	})
 
-	exists, err := afero.Exists(baseFs, getBeaconStateTempFilename(streamTestRoot))
+	exists, err := afero.Exists(baseFs, getBeaconStateFilename(streamTestRoot)+".tmp")
 	require.NoError(t, err)
 	require.False(t, exists, "temp file left behind after a writer panic")
 }
@@ -448,7 +456,7 @@ type pruneOnRenameFs struct {
 }
 
 func (p *pruneOnRenameFs) Rename(oldname, newname string) error {
-	if newname == getBeaconStateFilename(p.root) {
+	if newname == getBeaconStateFilename(p.root) || newname == getBeaconStatePatchFilename(p.root) {
 		p.prune()
 	}
 	return p.Fs.Rename(oldname, newname)
@@ -462,7 +470,12 @@ func (p *pruneOnRenameFs) Remove(name string) error {
 }
 
 func newPruneTestGraph(fs afero.Fs, roots map[common.Hash]uint64) *forkGraphDisk {
-	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig, children: make(map[common.Hash]*validatedChildren)}
+	f := &forkGraphDisk{
+		fs:         fs,
+		beaconCfg:  &clparams.MainnetBeaconConfig,
+		children:   make(map[common.Hash]*validatedChildren),
+		patchBases: make(map[common.Hash]common.Hash),
+	}
 	for root, slot := range roots {
 		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.FuluVersion)
 		block.Block.Slot = slot
@@ -489,35 +502,43 @@ func TestPruneDuringStateDumpLeavesNoStateFile(t *testing.T) {
 		name                 string
 		blockSlot, stateSlot uint64
 		pruneSlot            uint64
+		forced, patch        bool
 		wantFile             bool
 	}{
-		{"block below prune slot", 100, 100, 150, false},
-		{"skipped slot state of a pruned block", 99, 100, 100, false},
-		{"block at prune slot", 100, 100, 100, true},
+		{name: "block below prune slot", blockSlot: 100, stateSlot: 100, pruneSlot: 150, forced: true},
+		{name: "skipped slot state of a pruned block", blockSlot: 99, stateSlot: 100, pruneSlot: 100, forced: true},
+		{name: "block at prune slot", blockSlot: 100, stateSlot: 100, pruneSlot: 100, forced: true, wantFile: true},
+		{name: "unforced full state", blockSlot: 100, stateSlot: 100, pruneSlot: 150},
+		{name: "patch", blockSlot: 100, stateSlot: 100, pruneSlot: 150, patch: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			oldRoot, newRoot := common.Hash{1}, common.Hash{2}
 			fs := &pruneOnRenameFs{Fs: afero.NewMemMapFs(), root: oldRoot}
 			f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: tc.blockSlot, newRoot: 200})
-			require.NoError(t, afero.WriteFile(fs.Fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
-			fs.prune = func() { require.NoError(t, f.Prune(tc.pruneSlot)) }
+			if tc.patch {
+				require.NoError(t, f.DumpBeaconStateOnDisk(newRoot, prunableState(t, 200), false))
+			}
+			// A concurrent Prune raises the boundary first. The hook cannot call Prune itself, because Prune waits
+			// for the lock that the dump holds.
+			fs.prune = func() { f.lowestAvailableBlock.Store(tc.pruneSlot + 1) }
 
-			require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableStateAt(t, tc.blockSlot, tc.stateSlot), true))
+			require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableStateAt(t, tc.blockSlot, tc.stateSlot), tc.forced))
 
-			exists, err := afero.Exists(fs.Fs, getBeaconStateFilename(oldRoot))
-			require.NoError(t, err)
-			require.Equal(t, tc.wantFile, exists)
+			requireStored(t, f, oldRoot, tc.wantFile, false)
+			require.NotContains(t, f.patchBases, oldRoot)
+			if f.stateBase != nil {
+				require.NotEqual(t, oldRoot, f.stateBase.root)
+			}
 		})
 	}
 }
 
 func TestPrunedStateFileRemoveFailureDoesNotFailTheDump(t *testing.T) {
-	oldRoot, newRoot := common.Hash{1}, common.Hash{2}
+	oldRoot := common.Hash{1}
 	fs := &pruneOnRenameFs{Fs: afero.NewMemMapFs(), root: oldRoot, removeErr: errInjected}
-	f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: 100, newRoot: 200})
-	require.NoError(t, afero.WriteFile(fs.Fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
-	fs.prune = func() { require.NoError(t, f.Prune(150)) }
+	f := newPruneTestGraph(fs, map[common.Hash]uint64{oldRoot: 100})
+	fs.prune = func() { f.lowestAvailableBlock.Store(151) }
 
 	require.NoError(t, f.DumpBeaconStateOnDisk(oldRoot, prunableState(t, 100), true))
 }
@@ -542,12 +563,12 @@ func TestStateFileWithUnknownForkVersionIsRejected(t *testing.T) {
 	require.NoError(t, gloas.UpgradeToGloas())
 	fs := afero.NewMemMapFs()
 	graph := newStreamGraph(t, gloas, fs)
-	raw := readStateFile(t, fs, graph.anchorRoot)
+	raw := readStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot))
 	_, err = graph.readBeaconStateFromDisk(graph.anchorRoot)
 	require.NoError(t, err)
 
 	raw[0] = 255
-	writeStateFile(t, fs, graph.anchorRoot, raw)
+	writeStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot), raw)
 
 	_, _, err = graph.decodeBeaconStateFile(graph.anchorRoot)
 	require.Error(t, err)
@@ -557,7 +578,7 @@ func TestStateFilePreviousRootEnvelope(t *testing.T) {
 	anchor := shareTestState(t)
 	validFs := afero.NewMemMapFs()
 	validGraph := newStreamGraph(t, anchor, validFs)
-	valid := readStateFile(t, validFs, validGraph.anchorRoot)
+	valid := readStateFile(t, validFs, getBeaconStateFilename(validGraph.anchorRoot))
 	body := valid[:len(valid)-32]
 
 	cases := map[string]struct {
@@ -574,7 +595,7 @@ func TestStateFilePreviousRootEnvelope(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			fs := afero.NewMemMapFs()
 			graph := newStreamGraph(t, anchor, fs)
-			writeStateFile(t, fs, graph.anchorRoot, c.raw)
+			writeStateFile(t, fs, getBeaconStateFilename(graph.anchorRoot), c.raw)
 
 			_, prevRoot, err := graph.decodeBeaconStateFile(graph.anchorRoot)
 			if c.wantErr {

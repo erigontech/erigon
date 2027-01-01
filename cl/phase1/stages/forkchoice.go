@@ -634,9 +634,9 @@ func postForkchoiceOperations(tx kv.RwTx, logger log.Logger, cfg *Cfg, headSlot 
 	}()
 
 	if err := cfg.syncedData.ViewHeadState(func(headState *state.CachingBeaconState) error {
-		// Dump the head state on disk for ease of chain reorgs
+		// Stored states make reorgs cheap. Without this one they replay more blocks, so a failure must not stop the pass.
 		if err := cfg.forkChoice.DumpBeaconStateOnDisk(headState); err != nil {
-			return fmt.Errorf("failed to dump beacon state on disk: %w", err)
+			logger.Warn("[Caplin] failed to dump beacon state on disk, continuing", "slot", headSlot, "root", headRoot, "err", err)
 		}
 
 		// Shuffle validator set for the next epoch

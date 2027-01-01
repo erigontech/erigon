@@ -63,8 +63,13 @@ func newBlockAttestationStore(t *testing.T, blocks []*cltypes.SignedBeaconBlock,
 
 func newBlockTestStore(t *testing.T, anchor *state.CachingBeaconState) *ForkChoiceStore {
 	t.Helper()
+	return newBlockTestStoreOnFs(t, anchor, afero.NewMemMapFs())
+}
+
+func newBlockTestStoreOnFs(t *testing.T, anchor *state.CachingBeaconState, fs afero.Fs) *ForkChoiceStore {
+	t.Helper()
 	cfg := anchor.BeaconConfig()
-	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{})
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, fs, beacon_router_configuration.RouterConfiguration{})
 	require.NoError(t, err)
 	store, err := NewForkChoiceStore(
 		eth_clock.NewEthereumClock(anchor.GenesisTime(), anchor.GenesisValidatorsRoot(), cfg),

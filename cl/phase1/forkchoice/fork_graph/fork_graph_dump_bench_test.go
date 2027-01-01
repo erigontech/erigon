@@ -85,7 +85,6 @@ func BenchmarkForkGraphStateFile2400k(b *testing.B) {
 		root := graph.anchorRoot
 		b.ReportAllocs()
 		for b.Loop() {
-			graph.lastDumpedRoot = common.Hash{}
 			if err := graph.DumpBeaconStateOnDisk(root, st, true); err != nil {
 				b.Fatal(err)
 			}

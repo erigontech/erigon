@@ -1026,6 +1026,12 @@ func TestPostForkchoiceOperationsCopiesTheHeadIntoTheSpareState(t *testing.T) {
 func newForkChoicePublicationFixture(t *testing.T) (*Cfg, *cltypes.SignedBeaconBlock, common.Hash) {
 	t.Helper()
 	cfg, _, block, _ := newForwardSyncPersistenceFixture(t)
+	return cfg, block, publishFixtureBlock(t, cfg, block)
+}
+
+// publishFixtureBlock imports block and makes it the head, so that doForkchoiceRoutine can publish it.
+func publishFixtureBlock(t *testing.T, cfg *Cfg, block *cltypes.SignedBeaconBlock) common.Hash {
+	t.Helper()
 	cfg.syncedData = cfg.syncedData.(*pausingHeadView).SyncedData
 	cfg.blobDownloader = &network2.BlobHistoryDownloader{}
 	cfg.attestationDataProducer = noOpAttestationDataProducer{}
@@ -1036,7 +1042,19 @@ func newForkChoicePublicationFixture(t *testing.T) (*Cfg, *cltypes.SignedBeaconB
 	head, _, err := cfg.forkChoice.GetHeadNode()
 	require.NoError(t, err)
 	require.Equal(t, common.Hash(root), head.Root)
-	return cfg, block, root
+	return root
+}
+
+func TestForkchoiceRoutineCommitsWhenTheStateDumpFails(t *testing.T) {
+	cfg, graph, block, _ := newForwardSyncPersistenceFixture(t)
+	root := publishFixtureBlock(t, cfg, block)
+	require.NoError(t, persistAcceptedBlock(t.Context(), cfg, block))
+	graph.ForkGraph = failingDumpForkGraph{ForkGraph: graph.ForkGraph, err: errors.New("dump failed")}
+
+	require.NoError(t, doForkchoiceRoutine(t.Context(), log.New(), cfg, Args{}))
+
+	require.Equal(t, root, cfg.committedRoot)
+	requireCanonicalRoot(t, cfg.indiciesDB, block.Block.Slot, root)
 }
 
 func TestForkChoiceWakesOnIndexCommit(t *testing.T) {
@@ -2336,21 +2354,19 @@ func TestHeadEventsDeduplicateAcrossStateCopy(t *testing.T) {
 	require.Equal(t, 1, headEvents, "head events after the head root changes")
 }
 
-func TestPostForkchoiceSameRootRerunFinishesFailedPass(t *testing.T) {
+func TestPostForkchoiceSameRootRerunRetriesFailedDump(t *testing.T) {
 	finalizedSaveSlot := 5 * clparams.MainnetBeaconConfig.SlotsPerEpoch
 	f := newSameRootFixture(t, 0, finalizedSaveSlot)
 	f.graph.failDumpOnce.Store(true)
 
-	require.ErrorContains(t, f.runPass(), "dump failed")
+	require.NoError(t, f.runPass())
 	require.EqualValues(t, 1, f.graph.dumpCalls.Load())
-	f.requireCopiesAndPublishes(t, 1)
-	requireNoFinalizedStateFile(t, f.cfg.dirs)
+	require.FileExists(t, finalizedStateFilePath(f.cfg.dirs))
 
 	require.NoError(t, f.runPass())
 
 	require.EqualValues(t, 2, f.graph.dumpCalls.Load())
 	f.requireCopiesAndPublishes(t, 1)
-	require.FileExists(t, finalizedStateFilePath(f.cfg.dirs))
 }
 
 func TestPostForkchoiceSameRootAfterOtherWriterRunsPerPassSteps(t *testing.T) {
