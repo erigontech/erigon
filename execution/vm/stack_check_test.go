@@ -609,7 +609,7 @@ func TestZeroLengthCopyNeedsNoMemory(t *testing.T) {
 		"above 2^64":        {byte(PUSH9), 1, 0, 0, 0, 0, 0, 0, 0, 1},
 	}
 	for name, memOffset := range memOffsets {
-		for _, op := range []OpCode{CALLDATACOPY, CODECOPY, RETURNDATACOPY} {
+		for _, op := range []OpCode{CALLDATACOPY, CODECOPY, RETURNDATACOPY, MCOPY} {
 			for _, traced := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/traced=%v", op, name, traced), func(t *testing.T) {
 					ts := state.New(state.NewNoopReader())
