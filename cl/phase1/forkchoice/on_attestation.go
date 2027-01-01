@@ -131,8 +131,8 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 }
 
 // ErrTargetCheckpointUnavailable marks a target checkpoint this store refuses to serve right now:
-// past the stall horizon, absent from the fork graph, or over the build limit. Endpoints answer it
-// with 503; every other target-state error is a failed build and stays a 500.
+// past the stall horizon, absent from the fork graph, off the finalized chain, or over the build limit.
+// Endpoints answer it with 503; every other target-state error is a failed build and stays a 500.
 var ErrTargetCheckpointUnavailable = errors.New("target checkpoint is unavailable")
 
 func targetCheckpointUnavailable(reason string) error {
@@ -175,7 +175,7 @@ type targetStateBuild struct {
 }
 
 // CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
-// this store would not build either.
+// this store never builds, but does not check the build limit.
 func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
 	cached, err := f.cachedTargetCheckpointState(target)
 	if cached == nil {
@@ -191,6 +191,10 @@ func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (
 	}
 	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
 		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
+	}
+	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
+		f.Ancestor(target.Root, f.computeStartSlotAtEpoch(finalized.Epoch)).Root != finalized.Root {
+		return nil, targetCheckpointUnavailable("target checkpoint does not descend from finalized checkpoint")
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
@@ -233,16 +237,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.buildTargetCheckpointState(target)
-	return build.state, build.err
-}
-
-func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
-	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
-		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
-		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
+	// Finality can advance during the claim.
+	if _, build.err = f.cachedTargetCheckpointState(target); build.err == nil {
+		build.state, build.err = f.getCheckpointState(target)
 	}
-	return f.getCheckpointState(target)
+	return build.state, build.err
 }
 
 func (f *ForkChoiceStore) ProcessAttestingIndicies(

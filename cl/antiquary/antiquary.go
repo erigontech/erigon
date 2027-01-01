@@ -767,7 +767,8 @@ func (s *Antiquary) antiquateBlobs() error {
 			return fmt.Errorf("blob snapshots end at slot %d and cannot be extended: the blobs of slot %d are missing and the backfill does not fetch them; "+
 				"remove the blob snapshot files (freezing then starts at the next %d-slot boundary at or above the archive start), "+
 				"or lower the start slot from %d to %d or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>), "+
-				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs",
+				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs. "+
+				"If Caplin retention is stored, follow the reset steps in the Caplin retention docs before you lower the start slot",
 				currentBlobsProgress, s.blobCheckedTo, snaptype.CaplinMergeLimit, s.blobsArchiveFromSlot, currentBlobsProgress)
 		}
 		return nil

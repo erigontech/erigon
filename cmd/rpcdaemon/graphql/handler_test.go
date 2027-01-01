@@ -20,8 +20,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -29,23 +31,28 @@ import (
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/direct"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
 func TestGraphQLRequestBodyLimit(t *testing.T) {
@@ -102,7 +109,11 @@ func TestGraphQLReadTxLimitIsServiceUnavailable(t *testing.T) {
 }
 
 func queryGraphQL(m *execmoduletester.ExecModuleTester, txPool txpoolproto.TxpoolClient) func(t *testing.T, q string) string {
-	h := CreateHandler(jsonrpc.APIList(m.DB, nil, txPool, nil, nil, m.StateCache, m.BlockReader,
+	return queryGraphQLWithBackend(m, nil, txPool)
+}
+
+func queryGraphQLWithBackend(m *execmoduletester.ExecModuleTester, backend rpchelper.ApiBackend, txPool txpoolproto.TxpoolClient) func(t *testing.T, q string) string {
+	h := CreateHandler(jsonrpc.APIList(m.DB, backend, txPool, nil, nil, m.StateCache, m.BlockReader,
 		&httpcfg.HttpCfg{GraphQLEnabled: true, Gascap: rpccfg.DefaultGasCap, Dirs: m.Dirs}, m.Engine, m.Log, nil, nil))
 	return func(t *testing.T, q string) string {
 		t.Helper()
@@ -379,6 +390,119 @@ func TestGraphQLRawFields(t *testing.T) {
 	require.JSONEq(t, `{"data":{"logs":[{"transaction":`+txns[1]+`}]}}`, query(t, `{logs(filter:{fromBlock:2 toBlock:2}){transaction{raw rawReceipt}}}`))
 	require.JSONEq(t, `{"data":{"transaction":{"block":{"raw":"`+raw+`","rawHeader":"`+rawHeader+`"}}}}`,
 		query(t, `{transaction(hash:"`+block.Transactions()[0].Hash().Hex()+`"){block{raw rawHeader}}}`))
+}
+
+func TestGraphQLNextBaseFeeAndEffectiveTip(t *testing.T) {
+	t.Parallel()
+
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	config := *chain.TestChainBerlinConfig
+	config.LondonBlock = common.NewUint64(2)
+	// The gas limit doubles in the first London block, so its gas target is the 84000 of the genesis block.
+	m := execmoduletester.New(t, execmoduletester.WithKey(key), execmoduletester.WithGenesisSpec(&types.Genesis{
+		Config: &config, GasLimit: 4 * params.TxGas,
+		Alloc: types.GenesisAlloc{crypto.PubkeyToAddress(key.PublicKey): {Balance: big.NewInt(common.Ether)}},
+	}))
+	signer := *types.LatestSignerForChainID(config.ChainID)
+	var nonce uint64
+	commonTx := func() types.CommonTx {
+		nonce++
+		return types.CommonTx{Nonce: nonce - 1, GasLimit: params.TxGas, To: &common.Address{1}}
+	}
+	legacy := func(gasPrice uint64) types.Transaction {
+		return &types.LegacyTx{CommonTx: commonTx(), GasPrice: *uint256.NewInt(gasPrice)}
+	}
+	accessList := func(gasPrice uint64) types.Transaction {
+		return &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx(), GasPrice: *uint256.NewInt(gasPrice)}, ChainID: *config.ChainID}
+	}
+	dynamicFee := func(tipCap, feeCap uint64) types.Transaction {
+		return &types.DynamicFeeTransaction{
+			CommonTx: commonTx(),
+			ChainID:  *config.ChainID, TipCap: *uint256.NewInt(tipCap), FeeCap: *uint256.NewInt(feeCap),
+		}
+	}
+	const gwei = common.GWei
+	txns := [][]types.Transaction{
+		{legacy(3 * gwei)},
+		{accessList(10 * gwei), dynamicFee(2*gwei, 5*gwei), dynamicFee(2*gwei, 2.5*gwei)},
+		{legacy(10 * gwei), legacy(10 * gwei), legacy(10 * gwei), legacy(10 * gwei), legacy(10 * gwei)},
+		{},
+	}
+	pack, err := m.GenerateChain(len(txns), func(i int, b *blockgen.BlockGen) {
+		for _, txn := range txns[i] {
+			signed, err := types.SignTx(txn, signer, key)
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+		if i == 3 {
+			ommer := b.PrevBlock(2).Header()
+			ommer.GasUsed = ommer.GasLimit / 2
+			b.AddUncle(ommer)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	query := queryGraphQL(m, nil)
+
+	const fields = `nextBaseFeePerGas transactions{effectiveTip}`
+	blocks := append([]*types.Block{m.Genesis}, pack.Blocks...)
+	for number, want := range []struct {
+		nextBaseFee string
+		tips        []string
+	}{
+		{`null`, nil},
+		{`"0x3b9aca00"`, []string{"0xb2d05e00"}}, // the initial base fee, and the whole gas price
+		// Used 63000 of 84000: 1000000000 - 1000000000*21000/84000/8 = 968750000.
+		// The last tip is limited by the fee cap: 2.5 - 1 gwei.
+		{`"0x39bdf3b0"`, []string{"0x218711a00", "0x77359400", "0x59682f00"}},
+		// Used 105000 of 84000: 968750000 + 968750000*21000/84000/8 = 999023437.
+		// Each tip is 10000000000 - 968750000 = 9031250000.
+		{`"0x3b8be34d"`, []string{"0x21a4df050", "0x21a4df050", "0x21a4df050", "0x21a4df050", "0x21a4df050"}},
+	} {
+		tips := make([]string, len(want.tips))
+		for i, tip := range want.tips {
+			tips[i] = `{"effectiveTip":"` + tip + `"}`
+		}
+		wantBlock := `{"nextBaseFeePerGas":` + want.nextBaseFee + `,"transactions":[` + strings.Join(tips, ",") + `]}`
+		require.JSONEq(t, `{"data":{"block":`+wantBlock+`}}`, query(t, fmt.Sprintf(`{block(number:%d){%s}}`, number, fields)))
+		require.JSONEq(t, `{"data":{"block":`+wantBlock+`}}`, query(t, byHash(blocks[number], fields)))
+		require.JSONEq(t, `{"data":{"block":{"baseFeePerGas":`+want.nextBaseFee+`,"parent":`+wantBlock+`}}}`,
+			query(t, fmt.Sprintf(`{block(number:%d){baseFeePerGas parent{%s}}}`, number+1, fields)))
+	}
+
+	// The ommer of block 4, at height 3, used exactly its gas target, so its base fee does not change.
+	require.JSONEq(t, `{"data":{"block":{"ommers":[{"baseFeePerGas":"0x39bdf3b0","nextBaseFeePerGas":"0x39bdf3b0"}]}}}`,
+		query(t, `{block(number:4){ommers{baseFeePerGas nextBaseFeePerGas}}}`))
+	require.JSONEq(t, `{"data":{"transaction":{"effectiveTip":"0x59682f00"}}}`,
+		query(t, `{transaction(hash:"`+pack.Blocks[1].Transactions()[2].Hash().Hex()+`"){effectiveTip}}`))
+}
+
+type syncingBackend struct {
+	rpchelper.ApiBackend
+	reply *remoteproto.SyncingReply
+	err   error
+}
+
+func (b syncingBackend) Syncing(context.Context) (*remoteproto.SyncingReply, error) {
+	return b.reply, b.err
+}
+
+func TestGraphQLSyncing(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	const q = `{syncing{startingBlock currentBlock highestBlock}}`
+	reply := &remoteproto.SyncingReply{Syncing: true, StartingBlock: proto.Uint64(100), CurrentBlock: 150, LastNewBlockSeen: 500}
+	require.JSONEq(t, `{"data":{"syncing":{"startingBlock":"0x64","currentBlock":"0x96","highestBlock":"0x1f4"}}}`,
+		queryGraphQLWithBackend(m, syncingBackend{reply: reply}, nil)(t, q))
+
+	synced := &remoteproto.SyncingReply{StartingBlock: proto.Uint64(100), CurrentBlock: 500, LastNewBlockSeen: 500}
+	require.JSONEq(t, `{"data":{"syncing":null}}`, queryGraphQLWithBackend(m, syncingBackend{reply: synced}, nil)(t, q))
+
+	got := queryGraphQLWithBackend(m, syncingBackend{err: errors.New("backend error")}, nil)(t, q)
+	require.Contains(t, got, `"message":"backend error"`)
+	require.Contains(t, got, `"data":{"syncing":null}`)
 }
 
 func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
