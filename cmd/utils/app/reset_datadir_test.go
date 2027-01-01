@@ -317,6 +317,63 @@ func newResetDatadirWithCaplin(t *testing.T) (datadir.Dirs, []string) {
 	return dirs, files
 }
 
+func TestResetCaplinRepairsIndex(t *testing.T) {
+	for _, contents := range []string{"", "broken", "linked"} {
+		name := contents
+		if name == "" {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			dirs, _ := newResetDatadirWithCaplin(t)
+			data := filepath.Join(dirs.CaplinIndexing, "mdbx.dat")
+			require.NoError(t, os.WriteFile(data, []byte(contents), 0o600))
+			backup := filepath.Join(dirs.DataDir, "backup")
+			if contents == "linked" {
+				require.NoError(t, os.Link(data, backup))
+			}
+			runTestReset(t, dirs, "--caplin")
+			require.NoFileExists(t, data)
+			require.FileExists(t, filepath.Join(dirs.CaplinBlobs, "data"))
+			require.FileExists(t, filepath.Join(dirs.CaplinColumnData, "data"))
+			if contents == "linked" {
+				got, err := os.ReadFile(backup)
+				require.NoError(t, err)
+				require.Equal(t, contents, string(got))
+			}
+		})
+	}
+}
+
+func TestResetCaplinChecksRetentionBeforeRemovingStores(t *testing.T) {
+	for _, args := range [][]string{{"--caplin-blobs", "--dry-run"}, {"--caplin-blobs"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			dirs, files := newResetDatadirWithCaplin(t)
+			path := dirs.CaplinRetentionPath()
+			require.NoError(t, os.Mkdir(path, 0o700))
+			require.NoError(t, os.WriteFile(filepath.Join(path, "data"), nil, 0o600))
+			_, err := runTestResetErr(t, dirs, args...)
+			require.ErrorContains(t, err, path)
+			for _, file := range files {
+				require.FileExists(t, file)
+			}
+		})
+	}
+}
+
+func TestResetCaplinRetention(t *testing.T) {
+	dirs := newResetTestDirs(t)
+	file := dirs.CaplinRetentionPath()
+	require.NoError(t, os.WriteFile(file, []byte("keep"), 0o600))
+	for _, args := range [][]string{nil, {"--caplin"}, {"--caplin-blobs", "--dry-run"}} {
+		runTestReset(t, dirs, args...)
+		data, err := os.ReadFile(file)
+		require.NoError(t, err)
+		require.Equal(t, "keep", string(data))
+	}
+	runTestReset(t, dirs, "--caplin-blobs")
+	require.NoFileExists(t, file)
+}
+
 func TestResetCaplinKeepsSidecars(t *testing.T) {
 	dirs, _ := newResetDatadirWithCaplin(t)
 	logs := runTestReset(t, dirs, "--caplin")

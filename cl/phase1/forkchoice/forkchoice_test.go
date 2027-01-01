@@ -2442,12 +2442,6 @@ func (g *getFinalizedExecutionHashForkGraph) stateRoots() []common.Hash {
 	return slices.Clone(g.getStateRoots)
 }
 
-func (g *getFinalizedExecutionHashForkGraph) forkGraphCalls() (int, int) {
-	g.getStateMu.Lock()
-	defer g.getStateMu.Unlock()
-	return g.getHeaderCalls, g.getBlockCalls
-}
-
 func (g *getFinalizedExecutionHashForkGraph) GetCurrentJustifiedCheckpoint(common.Hash) (solid.Checkpoint, bool) {
 	return g.currentJustified, true
 }

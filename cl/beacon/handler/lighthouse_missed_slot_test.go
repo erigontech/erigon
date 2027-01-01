@@ -175,6 +175,7 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
 				require.Equal(t, wantSlashed, response.Data.IsSlashed)
 				require.Equal(t, !wantSlashed, response.Data.IsActiveUnslashedInCurrentEpoch)
+				require.Equal(t, !wantSlashed, response.Data.IsPreviousEpochTargetAttester)
 			}
 			// The slashed validator voted for the previous target. In this chain no vote has another flag.
 			want.PreviousEpochTargetAttestingGwei -= preState.ValidatorSet().Get(slashed).EffectiveBalance()
@@ -183,7 +184,7 @@ func TestLighthouseValidatorInclusionReadsEndOfEpoch(t *testing.T) {
 	}
 }
 
-func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
+func TestLighthouseValidatorInclusionExcludesSlashedVotes(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), false)
 	fcu.LowestAvailableSlotVal = new(uint64)
 	store := &participationForkChoice{fcu, solid.NewValidatorSet(3), solid.NewParticipationBitList(3, 3), solid.NewParticipationBitList(3, 3)}
@@ -213,4 +214,47 @@ func TestLighthouseValidatorInclusionGlobalExcludesSlashedVotes(t *testing.T) {
 		"previous_epoch_target_attesting_gwei":160,
 		"previous_epoch_head_attesting_gwei":160
 	}}`, rec.Body.String())
+
+	for idx, want := range []LighthouseValidatorInclusion{
+		{
+			IsActiveUnslashedInCurrentEpoch: true, IsActiveUnslashedInPreviousEpoch: true, CurrentEpochEffectiveBalanceGwei: 32,
+			IsCurrentEpochTargetAttester: true, IsPreviousEpochTargetAttester: true, IsPreviousEpochHeadAttester: true,
+		},
+		{IsSlashed: true, CurrentEpochEffectiveBalanceGwei: 64},
+		{
+			IsActiveUnslashedInCurrentEpoch: true, IsActiveUnslashedInPreviousEpoch: true, CurrentEpochEffectiveBalanceGwei: 128,
+			IsPreviousEpochTargetAttester: true, IsPreviousEpochHeadAttester: true,
+		},
+	} {
+		want.IsWithdrawableInCurrentEpoch = true // the withdrawable epoch of the test validators is 0
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+strconv.Itoa(idx), nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body)
+		var response struct {
+			Data LighthouseValidatorInclusion `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &response))
+		require.Equal(t, want, response.Data, idx)
+	}
+}
+
+func TestLighthouseValidatorInclusionReportsSlashedVotesInPhase0(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	handler := &ApiHandler{beaconChainCfg: &cfg}
+	validators := solid.NewValidatorSet(1)
+	validator := solid.NewValidator()
+	validator.SetExitEpoch(math.MaxUint64)
+	validator.SetSlashed(true)
+	validators.Append(validator)
+	votes := solid.ParticipationBitListFromBytes([]byte{1<<cfg.TimelyTargetFlagIndex | 1<<cfg.TimelyHeadFlagIndex}, 1)
+	for epoch, want := range map[uint64]bool{cfg.AltairForkEpoch - 1: true, cfg.AltairForkEpoch: false} {
+		inclusion, err := handler.computeLighthouseValidatorInclusion(0, epoch-1, epoch, validators, votes, votes)
+		require.NoError(t, err)
+		require.True(t, inclusion.IsSlashed)
+		require.False(t, inclusion.IsActiveUnslashedInCurrentEpoch)
+		require.False(t, inclusion.IsActiveUnslashedInPreviousEpoch)
+		require.Equal(t, want, inclusion.IsCurrentEpochTargetAttester, epoch)
+		require.Equal(t, want, inclusion.IsPreviousEpochTargetAttester, epoch)
+		require.Equal(t, want, inclusion.IsPreviousEpochHeadAttester, epoch)
+	}
 }

@@ -569,11 +569,18 @@ func (api *APIImpl) BaseFee(ctx context.Context) (*hexutil.U256, error) {
 	if err != nil {
 		return nil, err
 	}
-	if header == nil || config == nil || !config.IsLondon(header.Number.Uint64()+1) {
+	if header == nil || config == nil {
 		return nil, nil
 	}
-	baseFee := misc.CalcBaseFee(config, header)
-	return (*hexutil.U256)(baseFee), nil
+	return nextBaseFee(config, header), nil
+}
+
+// nextBaseFee returns nil when the block after header is before London.
+func nextBaseFee(chainConfig *chain.Config, header *types.Header) *hexutil.U256 {
+	if !chainConfig.IsLondon(header.Number.Uint64() + 1) {
+		return nil
+	}
+	return (*hexutil.U256)(misc.CalcBaseFee(chainConfig, header))
 }
 
 // EthHardForkConfig represents config of a hard-fork

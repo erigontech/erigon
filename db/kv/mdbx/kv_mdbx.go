@@ -270,6 +270,13 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	return opts
 }
 
+// minTxnDpLimit is the smallest OptTxnDpLimit libmdbx accepts on 64-bit builds (CURSOR_STACK_SIZE*4).
+const minTxnDpLimit = 128
+
+func txnDpLimit(dirtySpace uint64, pageSize datasize.ByteSize) uint64 {
+	return max(dirtySpace/pageSize.Bytes(), minTxnDpLimit)
+}
+
 var ErrDBDoesNotExists = errors.New("can't create database - because opening in `Accede` mode. probably another (main) process can create it")
 
 func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
@@ -398,7 +405,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 			}
 		}
 		// can't use real pagesize here - it will be known only after env.Open()
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/requestedPageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, requestedPageSize)); err != nil {
 			return nil, err
 		}
 
@@ -427,7 +434,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 	// an existing db, so a stale limit would scale the dirty-page memory by the size ratio.
 	// Accede must stay lock-free here - SetOption after Open takes the rwtx-lock.
 	if dirtySpace > 0 && opts.pageSize != requestedPageSize && !opts.HasFlag(mdbx.Accede) {
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/opts.pageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, opts.pageSize)); err != nil {
 			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
 		}
 	}
