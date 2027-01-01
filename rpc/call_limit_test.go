@@ -301,6 +301,27 @@ func TestCallQueueFullStopsReading(t *testing.T) {
 	})
 }
 
+// The queue can get room just before the read loop starts to wait for it.
+func TestCallQueueFullAnswersEveryCall(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const total = 20_000
+		_, _, conn := serveWorkOn(t, 1, 1)
+		requests := make([]string, total)
+		for i := range requests {
+			requests[i] = workCall(i, "quick")
+		}
+		sendAll(conn, requests...)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Minute)))
+		in := json.NewDecoder(conn)
+		for i := range total {
+			var msg jsonrpcMessage
+			require.NoError(t, in.Decode(&msg), "after %d answers", i)
+			require.Nil(t, msg.Error)
+		}
+	})
+}
+
 func TestServerStopEndsTheWaitForRoom(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
