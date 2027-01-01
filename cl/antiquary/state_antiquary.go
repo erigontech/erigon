@@ -92,7 +92,9 @@ func (s *Antiquary) loopStates(ctx context.Context) {
 					s.logger.Warn("Failed to increment beacon state", "err", err)
 				}
 				s.currentState = nil
-				time.Sleep(5 * time.Second)
+				if common.Sleep(ctx, 5*time.Second) != nil {
+					return
+				}
 			}
 
 		case <-ctx.Done():
@@ -184,7 +186,7 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 	}
 
 	stateAntiquaryCollector := newBeaconStatesCollector(s.cfg, s.dirs.Tmp, s.logger)
-	defer stateAntiquaryCollector.close()
+	defer func() { stateAntiquaryCollector.close() }()
 
 	freshState := s.currentState == nil
 	if err := s.initializeStateAntiquaryIfNeeded(ctx, tx); err != nil {
@@ -381,6 +383,9 @@ func (s *Antiquary) IncrementBeaconState(ctx context.Context, to uint64) error {
 
 	var prevEffectiveBalances, newEffectiveBalances []byte
 	for ; slot < to && startLoop.Add(timeBeforeCommit).After(time.Now()); slot++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		// Bound each mdbx commit: once maxSlotsPerCommit slots have accumulated,
 		// flush + commit them and start a fresh collector, so no single commit
 		// carries a huge retired-page list.

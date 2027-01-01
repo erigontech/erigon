@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 	"strings"
@@ -41,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1985,6 +1987,92 @@ func TestDumpEnvelopeRejectsPrunedRoot(t *testing.T) {
 	exists, err := afero.Exists(fs, getEnvelopeFilename(oldRoot))
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestDumpEnvelopeAfterClose(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+	root := common.HexToHash("0x1")
+	addEnvelopeTestBlock(f, root, 1)
+	inFlightRoot := common.HexToHash("0x2")
+	addEnvelopeTestBlock(f, inFlightRoot, 2)
+	blockingFs := &envelopeBlockingRenameFs{Fs: fs, reached: make(chan struct{}), release: make(chan struct{})}
+	f.fs = blockingFs
+	releaseRename := sync.OnceFunc(func() { close(blockingFs.release) })
+	defer releaseRename()
+
+	dumpDone := make(chan error, 1)
+	go func() {
+		dumpDone <- f.DumpEnvelopeOnDisk(inFlightRoot, testEnvelopeWithTransaction(inFlightRoot, []byte{1}))
+	}()
+	waitEnvelopeTestSignal(t, blockingFs.reached, "envelope rename")
+
+	var existedAtClose bool
+	closeDone := make(chan error, 1)
+	go func() {
+		f.Close()
+		var err error
+		existedAtClose, err = afero.Exists(fs, getEnvelopeFilename(inFlightRoot))
+		closeDone <- err
+	}()
+	require.Eventually(t, func() bool {
+		if f.writeMu.TryRLock() {
+			f.writeMu.RUnlock()
+			return false
+		}
+		return true
+	}, time.Second, time.Millisecond)
+
+	releaseRename()
+	waitEnvelopeTestResult(t, dumpDone, "in-flight envelope dump")
+	waitEnvelopeTestResult(t, closeDone, "close")
+	assert.True(t, existedAtClose)
+
+	assert.ErrorIs(t, f.DumpEnvelopeOnDisk(root, testEnvelopeWithTransaction(root, []byte{1})), io.ErrClosedPipe)
+	for _, name := range []string{getEnvelopeFilename(root), getEnvelopeTempFilename(root)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.False(t, exists, name)
+	}
+}
+
+func TestForcedDumpBeaconStateAfterClose(t *testing.T) {
+	anchorState := state.New(&clparams.MainnetBeaconConfig)
+	require.NoError(t, utils.DecodeSSZSnappy(anchorState, anchor, int(clparams.Phase0Version)))
+	root, err := anchorState.BlockRoot()
+	require.NoError(t, err)
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+
+	f.Close()
+
+	assert.ErrorIs(t, f.DumpBeaconStateOnDisk(root, anchorState, true), io.ErrClosedPipe)
+	for _, name := range []string{getBeaconStateFilename(root), getBeaconStateTempFilename(root)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.False(t, exists, name)
+	}
+}
+
+func TestPruneAfterClose(t *testing.T) {
+	fs := afero.NewMemMapFs()
+	f := &forkGraphDisk{fs: fs, beaconCfg: &clparams.MainnetBeaconConfig}
+	oldRoot := common.HexToHash("0x1")
+	newRoot := common.HexToHash("0x2")
+	addEnvelopeTestBlock(f, oldRoot, 1)
+	addEnvelopeTestBlock(f, newRoot, 3)
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(oldRoot), []byte{1}, 0o644))
+	require.NoError(t, afero.WriteFile(fs, getBeaconStateFilename(newRoot), []byte{1}, 0o644))
+	require.NoError(t, f.DumpEnvelopeOnDisk(oldRoot, testEnvelopeWithTransaction(oldRoot, []byte{1})))
+
+	f.Close()
+
+	assert.ErrorIs(t, f.Prune(2), io.ErrClosedPipe)
+	for _, name := range []string{getBeaconStateFilename(oldRoot), getEnvelopeFilename(oldRoot)} {
+		exists, err := afero.Exists(fs, name)
+		require.NoError(t, err)
+		assert.True(t, exists, name)
+	}
 }
 
 func TestDumpEnvelopeAppliesConfiguredTransactionLimit(t *testing.T) {

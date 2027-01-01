@@ -72,7 +72,6 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 
 	dirs := datadir.Open(r.Datadir)
 	backups := []string{filepath.Join(dirs.DataDir, "blob-repair"), filepath.Join(dirs.Snap, "blob-repair")}
-	_, lockErr := os.Stat(filepath.Join(dirs.DataDir, "LOCK"))
 	pending := false
 	for _, backup := range backups {
 		for _, path := range []string{backup, backup + ".done"} {
@@ -81,17 +80,16 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 			}
 		}
 	}
-	if errors.Is(lockErr, os.ErrNotExist) && !pending {
-		if _, err := r.checkFrozenRange(dirs, cfg); err != nil {
+	if !pending {
+		if err := r.checkBeforeCreatingLocks(dirs, cfg); err != nil {
 			return err
 		}
 	}
-	unlock, err := dirs.TryFlock()
+	unlock, err := tryLockDatadir(dirs)
 	if err != nil {
-		return fmt.Errorf("stop the node that uses the datadir first: %w", err)
+		return err
 	}
 	defer unlock()
-	// A standalone caplin takes no datadir flock, but it keeps the beacon index open.
 	db, err := caplinDB(dirs.CaplinIndexing).Readonly(true).Exclusive(true).Open(ctx)
 	if err != nil {
 		return fmt.Errorf("stop the node that uses the datadir first: open the beacon index: %w", err)
@@ -163,6 +161,33 @@ func (r *BlobSnapshotsRepair) Run(ctx context.Context) error {
 		}
 	}
 	return nil
+}
+
+func (r *BlobSnapshotsRepair) checkBeforeCreatingLocks(dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) error {
+	node, err := dir.FileExist(filepath.Join(dirs.DataDir, "LOCK"))
+	if err != nil {
+		return err
+	}
+	caplin, err := dir.FileExist(filepath.Join(dirs.DataDir, "LOCK.caplin"))
+	if err != nil || (node && caplin) {
+		return err
+	}
+	if node || caplin {
+		lock, holder := dirs.TryFlock, "the node"
+		if caplin {
+			lock, holder = dirs.TryCaplinFlock, "Caplin"
+		}
+		unlock, err := lock()
+		if errors.Is(err, datadir.ErrDataDirLocked) {
+			return fmt.Errorf("stop %s before repair: %w", holder, err)
+		}
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	_, err = r.checkFrozenRange(dirs, cfg)
+	return err
 }
 
 func (r *BlobSnapshotsRepair) checkFrozenRange(dirs datadir.Dirs, cfg *clparams.BeaconChainConfig) ([]snaptype.FileInfo, error) {

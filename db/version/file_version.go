@@ -206,23 +206,26 @@ var mustSupportLogOnce sync.Once
 // MustSupport panics if ver is unsupported: older than MinSupported, or a newer
 // major than Current (a newer minor within a supported major is allowed).
 func (v Versions) MustSupport(ver Version, filename string) {
+	if err := v.CheckSupported(ver, filename); err != nil {
+		mustSupportLogOnce.Do(func() { log.Error(err.Error()) })
+		panic(err.Error())
+	}
+}
+
+func (v Versions) CheckSupported(ver Version, filename string) error {
 	if v.Supports(ver) {
-		return
+		return nil
 	}
-	var msg string
 	if ver.Less(v.MinSupported) {
-		msg = fmt.Sprintf(
-			"Snapshot file is too old for this Erigon build: file=%s, minimum_required=%s. To fix, reset snapshots: `erigon snapshots reset --datadir $DATADIR --chain $CHAIN`",
-			filename, v.MinSupported,
-		)
-	} else {
-		msg = fmt.Sprintf(
-			"Snapshot file is newer than this Erigon build supports: file=%s, highest_supported=v%d.x. To fix, either upgrade Erigon to a newer release, or align snapshots by command: `erigon snapshots reset --datadir $DATADIR --chain $CHAIN`",
-			filename, v.Current.Major,
+		return fmt.Errorf(
+			"%w: Snapshot file is too old for this Erigon build: file=%s, minimum_required=%s. To fix, reset snapshots: `erigon snapshots reset --datadir $DATADIR --chain $CHAIN`",
+			ErrVersionIsNotSupported, filename, v.MinSupported,
 		)
 	}
-	mustSupportLogOnce.Do(func() { log.Error(msg) })
-	panic(msg)
+	return fmt.Errorf(
+		"%w: Snapshot file is newer than this Erigon build supports: file=%s, highest_supported=v%d.x. To fix, either upgrade Erigon to a newer release, or align snapshots by command: `erigon snapshots reset --datadir $DATADIR --chain $CHAIN`",
+		ErrVersionIsNotSupported, filename, v.Current.Major,
+	)
 }
 
 // FindFilesWithVersionsByPattern returns the highest-version file matching pattern.
@@ -351,20 +354,16 @@ func MakeMaskedWithExtReplace(path string, newExt string) string {
 		return ""
 	}
 
-	return strings.ReplaceAll(fName, filepath.Ext(path), newExt)
+	return strings.TrimSuffix(fName, filepath.Ext(path)) + newExt
 }
 
 func ReplaceVersionWithMask(path string) (string, error) {
-	_, fName := filepath.Split(path)
-
-	ver, err := ParseVersion(fName)
-	if err != nil {
+	dir, name := filepath.Split(path)
+	prefix, _, _ := strings.Cut(name, "-")
+	if _, err := ParseVersion(prefix); err != nil {
 		return "", err
 	}
-	fNameOld := fName
-	fName = strings.ReplaceAll(fName, ver.String(), "*")
-
-	return strings.ReplaceAll(path, fNameOld, fName), nil
+	return dir + "*" + name[len(prefix):], nil
 }
 
 func (v *Version) UnmarshalYAML(node *yaml.Node) error {

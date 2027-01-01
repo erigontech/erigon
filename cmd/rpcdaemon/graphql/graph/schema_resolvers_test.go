@@ -149,9 +149,15 @@ func TestTopicsFromModel(t *testing.T) {
 		t.Fatal("unexpected topic shape")
 	}
 
-	_, err = topicsFromModel([][]string{{"not-hex"}})
-	if err == nil {
-		t.Fatal("expected error for invalid topic")
+	if topics[0][0] != common.HexToHash(validTopic) {
+		t.Fatal("unexpected topic value")
+	}
+
+	for _, invalid := range []string{"not-hex", "0xff" + validTopic[2:], validTopic[:64], validTopic[2:], "0x", ""} {
+		_, err = topicsFromModel([][]string{{invalid}})
+		if err == nil {
+			t.Fatalf("expected error for invalid topic %q", invalid)
+		}
 	}
 }
 
@@ -440,6 +446,10 @@ func (m *mockGraphQLAPI) MaxPriorityFeePerGas(_ context.Context) (string, error)
 func (m *mockGraphQLAPI) GetLogs(_ context.Context, crit filters.FilterCriteria) (types.Logs, error) {
 	m.getLogsCrit = crit
 	return m.getLogsResult, m.getLogsErr
+}
+
+func (m *mockGraphQLAPI) Syncing(_ context.Context) (*jsonrpc.GraphQLSyncState, error) {
+	return nil, nil
 }
 
 func (m *mockGraphQLAPI) GetPendingTransactions(_ context.Context) ([]types.Transaction, error) {
@@ -936,6 +946,8 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		BlobVersionedHashes: []common.Hash{{0x01}},
 	}, signer).(*types.BlobTx)
 	v, r, s := blobTxn.RawSignatureValues()
+	var rawBlobTxn bytes.Buffer // without the sidecar
+	require.NoError(t, blobTxn.MarshalBinary(&rawBlobTxn))
 	pooledBlobTxn := blobTxn.WithSidecar(&types.BlobTxWrapper{WrapperVersion: 1})
 	creation := sign(&types.LegacyTx{CommonTx: types.CommonTx{GasLimit: 53000}, GasPrice: *uint256.NewInt(60)}, *types.MakeFrontierSigner())
 	setCode := sign(&types.SetCodeTransaction{
@@ -969,10 +981,10 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		return pending, mock
 	}
 
-	got, _ := query(pooledBlobTxn, `hash nonce gas type value gasPrice maxFeePerGas maxPriorityFeePerGas maxFeePerBlobGas inputData v r s accessList{address storageKeys}`)
+	got, _ := query(pooledBlobTxn, `hash nonce gas type value gasPrice maxFeePerGas maxPriorityFeePerGas maxFeePerBlobGas inputData v r s raw rawReceipt accessList{address storageKeys}`)
 	require.JSONEq(t, want(`{"hash":"`+blobTxn.Hash().Hex()+`","nonce":"0x3","gas":"0x5208","type":"0x3","value":"0x5",
 		"gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2","maxFeePerBlobGas":"0x9","inputData":"0xdead",
-		"v":"`+v.Hex()+`","r":"`+r.Hex()+`","s":"`+s.Hex()+`",
+		"v":"`+v.Hex()+`","r":"`+r.Hex()+`","s":"`+s.Hex()+`","raw":"`+hexutil.Encode(rawBlobTxn.Bytes())+`","rawReceipt":"0x",
 		"accessList":[{"address":"0xabcdef0123456789abcdef0123456789abcdef04","storageKeys":["`+common.Hash{0x0a}.Hex()+`"]}]}`), got)
 
 	got, mock := query(pooledBlobTxn, `from{address balance}`)
@@ -992,8 +1004,8 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
 
-	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas from{address} accessList{address}`)
-	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2",
+	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas effectiveTip from{address} accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2","effectiveTip":null,
 		"from":{"address":"`+sender+`"},"accessList":[]}`), got)
 
 	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}
@@ -1187,7 +1199,7 @@ func TestQueryResolver_BlockTransactionsBySelection(t *testing.T) {
 	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: txn.Hash(), GasUsed: 21000, BlockNumber: uint256.NewInt(7)}
 	mock := &mockGraphQLAPI{
 		blockDetails: map[string]any{
-			"block":    ethapi.RPCMarshalBlock(block, false, false),
+			"block":    &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)},
 			"receipts": []*jsonrpc.GraphQLReceipt{jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header)},
 		},
 		txBlockNum: 7,
@@ -1240,8 +1252,8 @@ func TestStateIsReadAtTheLoadedBlock(t *testing.T) {
 			callResult:     &jsonrpc.GraphQLCallResult{},
 			getLogsResult:  logs,
 			blockDetails: map[string]any{
-				"block":    ethapi.RPCMarshalBlock(block, false, false),
-				"ommers":   []*ethapi.RPCBlock{ethapi.RPCMarshalBlock(types.NewBlockWithHeader(ommer, nil), false, false)},
+				"block":    &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)},
+				"ommers":   []*jsonrpc.GraphQLBlock{jsonrpc.NewGraphQLOmmer(ommer)},
 				"receipts": []*jsonrpc.GraphQLReceipt{jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header)},
 			},
 		}
@@ -1310,7 +1322,7 @@ func (m *countingBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockN
 	}
 	header := &types.Header{Number: *uint256.NewInt(uint64(number))}
 	block := types.NewBlockFromStorage(header.Hash(), header, nil, nil, nil, nil)
-	return map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false)}, nil
+	return map[string]any{"block": &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)}}, nil
 }
 
 func queryBlocks(t *testing.T, api jsonrpc.GraphQLAPI, query string) string {
@@ -1399,7 +1411,7 @@ func (m *chainBlocksAPI) details(b *types.Block) map[string]any {
 	if b == nil {
 		return nil
 	}
-	return map[string]any{"block": ethapi.RPCMarshalBlock(b, false, false), "receipts": []*jsonrpc.GraphQLReceipt{}}
+	return map[string]any{"block": &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(b, false, false)}, "receipts": []*jsonrpc.GraphQLReceipt{}}
 }
 
 func (m *chainBlocksAPI) GetBlockDetails(_ context.Context, number rpc.BlockNumber, _ *bool) (map[string]any, error) {
@@ -1455,7 +1467,7 @@ func TestLogResolver_TransactionIsTheEmittingTransaction(t *testing.T) {
 	receipt := &types.Receipt{Status: types.ReceiptStatusSuccessful, TxHash: txn.Hash(), GasUsed: 30000, CumulativeGasUsed: 30000, BlockNumber: uint256.NewInt(7), Logs: types.Logs{log}}
 	mock := &mockGraphQLAPI{
 		blockDetails: map[string]any{
-			"block":    ethapi.RPCMarshalBlock(block, false, false),
+			"block":    &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)},
 			"receipts": []*jsonrpc.GraphQLReceipt{jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header)},
 		},
 		getLogsResult: types.Logs{log},
@@ -1519,7 +1531,7 @@ func TestLogResolver_TransactionLoadsEachBlockOnce(t *testing.T) {
 		receipts = append(receipts, jsonrpc.NewGraphQLReceipt(receipt, txn, chain.TestChainOsakaConfig, header))
 	}
 	mock := &countingByHashAPI{mockGraphQLAPI: &mockGraphQLAPI{
-		blockDetails:  map[string]any{"block": ethapi.RPCMarshalBlock(block, false, false), "receipts": receipts},
+		blockDetails:  map[string]any{"block": &jsonrpc.GraphQLBlock{RPCBlock: ethapi.RPCMarshalBlock(block, false, false)}, "receipts": receipts},
 		getLogsResult: logs,
 	}}
 	srv := handler.New(NewExecutableSchema(Config{Resolvers: &Resolver{GraphQLAPI: mock}}))

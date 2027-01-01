@@ -57,7 +57,7 @@ type fastOp struct {
 	copyLen    string // the stack item a copy charges wordGas per word of
 	wordGas    string // gas per word of copyLen
 	jump       bool   // a taken jump also charges the JUMPDEST it lands on and steps over it
-	fork       bool   // the op is not in every fork, so the case checks that jt has it
+	fork       bool   // the op is absent from some fork or the proof table, so check jt
 	index      string // for a DUP or SWAP that shares its case with its neighbours: the op's distance from DUP1 or SWAP1
 	minStack   string // the stack height such a shared case needs, in terms of index
 }
@@ -88,7 +88,7 @@ func fastOps() []fastOp {
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
-		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
+		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && callContext.Memory.allocatedWrite(stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
 	}
 	for n := 3; n <= 32; n++ {
 		ops = append(ops, op(fmt.Sprintf("PUSH%d", n), "", "GasFastestStep", 0, 1))
@@ -127,19 +127,19 @@ func coldOps() []fastOp {
 		forked(alu("SHL", "opSHL", 2)),
 		forked(alu("SHR", "opSHR", 2)),
 		forked(alu("SAR", "opSAR", 2)),
-		op("ADDRESS", "opAddress"),
-		op("ORIGIN", "opOrigin"),
-		op("CALLER", "opCaller"),
+		forked(op("ADDRESS", "opAddress")),
+		forked(op("ORIGIN", "opOrigin")),
+		forked(op("CALLER", "opCaller")),
 		op("CALLDATASIZE", "opCallDataSize"),
 		alu("CALLDATALOAD", "opCallDataLoad", 1),
 		op("CODESIZE", "opCodeSize"),
-		op("GASPRICE", "opGasprice"),
+		forked(op("GASPRICE", "opGasprice")),
 		forked(op("RETURNDATASIZE", "opReturnDataSize")),
-		op("COINBASE", "opCoinbase"),
-		op("TIMESTAMP", "opTimestamp"),
-		op("NUMBER", "opNumber"),
-		op("DIFFICULTY", "opDifficulty"),
-		op("GASLIMIT", "opGasLimit"),
+		forked(op("COINBASE", "opCoinbase")),
+		forked(op("TIMESTAMP", "opTimestamp")),
+		forked(op("NUMBER", "opNumber")),
+		forked(op("DIFFICULTY", "opDifficulty")),
+		forked(op("GASLIMIT", "opGasLimit")),
 		forked(op("CHAINID", "opChainID")),
 		forked(op("BASEFEE", "opBaseFee")),
 		forked(op("BLOBBASEFEE", "opBlobBaseFee")),

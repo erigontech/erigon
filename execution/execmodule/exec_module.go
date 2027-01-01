@@ -407,9 +407,13 @@ func (e *ExecModule) Close() {
 // under e.lock first, so getters holding the read lock (beginOverlayOrRo) can
 // never obtain a SharedDomains that is about to be closed.
 func (e *ExecModule) closeModuleContext() {
+	e.replaceModuleContext(nil)
+}
+
+func (e *ExecModule) replaceModuleContext(next *execctx.SharedDomains) {
 	e.lock.Lock()
 	old := e.currentContext
-	e.currentContext = nil
+	e.currentContext = next
 	e.lock.Unlock()
 	if old != nil {
 		old.Close()
@@ -722,7 +726,6 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
-	doms.WithoutFills()
 	// Either unwind path may run, and both can run in one validation. Share one
 	// lazy suspension so it spans every staged-state read without penalising the
 	// common case where validation needs no unwind.

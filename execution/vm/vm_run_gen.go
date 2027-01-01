@@ -313,7 +313,7 @@ frames:
 						continue run
 					}
 				case MCOPY:
-					if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && callContext.Memory.allocatedWrite(stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						dst, src, length := stack.pop3()
 						callContext.gas, callContext.savedPC = gasLeft, pc
@@ -576,7 +576,7 @@ frames:
 						continue run
 					}
 				case 11: // ADDRESS
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[ADDRESS].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordSelf, callContext.Contract.Address()))
@@ -585,7 +585,7 @@ frames:
 						continue run
 					}
 				case 12: // ORIGIN
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[ORIGIN].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordOrigin, evm.Origin))
@@ -594,7 +594,7 @@ frames:
 						continue run
 					}
 				case 13: // CALLER
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[CALLER].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCaller, callContext.Contract.Caller()))
@@ -645,7 +645,7 @@ frames:
 						continue run
 					}
 				case 17: // GASPRICE
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[GASPRICE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.push(evm.GasPrice)
 						pc++
@@ -659,7 +659,7 @@ frames:
 						continue run
 					}
 				case 19: // COINBASE
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[COINBASE].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						callContext.gas, callContext.savedPC = gasLeft, pc
 						stack.pushRef().Set(callContext.addressWord(addressWordCoinbase, evm.Context.Coinbase))
@@ -668,21 +668,21 @@ frames:
 						continue run
 					}
 				case 20: // TIMESTAMP
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[TIMESTAMP].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.Time)
 						pc++
 						continue run
 					}
 				case 21: // NUMBER
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[NUMBER].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						stack.pushRef().SetUint64(evm.Context.BlockNumber)
 						pc++
 						continue run
 					}
 				case 22: // DIFFICULTY
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[DIFFICULTY].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.PrevRanDao != nil {
 
@@ -694,7 +694,7 @@ frames:
 						continue run
 					}
 				case 23: // GASLIMIT
-					if sLen < stackLimit && gasLeft >= GasQuickStep {
+					if jt[GASLIMIT].constantGas != 0 && sLen < stackLimit && gasLeft >= GasQuickStep {
 						gasLeft -= GasQuickStep
 						if evm.Context.MaxGasLimit {
 							stack.pushRef().SetAllOne()

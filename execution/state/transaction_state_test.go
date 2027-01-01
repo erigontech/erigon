@@ -1920,6 +1920,59 @@ func TestCloseReleasesOriginCells(t *testing.T) {
 	require.Empty(t, ts.origins.slots, "Close kept the origins")
 }
 
+func TestApplyWritesDeletedBalanceWithoutSelfDestruct(t *testing.T) {
+	_, tx, domains := NewTestRwTx(t)
+	address := common.Address{1}
+	addr := accounts.InternAddress(address)
+	domains.SetTxNum(1)
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, address[:], accounts.SerialiseV3(acctBal(1)), 1, nil))
+	writes := &WriteSet{}
+	writes.SetEmptyRemoval(addr, Version{TxIndex: 1})
+	writes.DelSelfDestruct(addr)
+	domains.SetTxNum(2)
+	require.NoError(t, ApplyWrites(writes, domains, tx, 1, 2, false))
+	data, _, err := domains.GetLatest(kv.AccountsDomain, tx, address[:])
+	require.NoError(t, err)
+	require.Empty(t, data)
+}
+
+type priorIncarnationReader struct{ fakeBaseReader }
+
+func (*priorIncarnationReader) ReadAccountIncarnation(accounts.Address) (uint64, error) {
+	return 7, nil
+}
+
+func TestVersionedReaderSkipsBALExistenceMarker(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{1})
+	vm := NewVersionMap(types.BlockAccessList{{
+		Address:      addr.Value(),
+		NonceChanges: []*types.NonceChange{{Index: 1, Value: 1}},
+	}})
+	vm.SeedAddresses()
+	base := &priorIncarnationReader{}
+	ts := NewWithVersionMap(base, vm)
+	defer ts.Close()
+	ts.WithTxContext(1, 2)
+	exists, err := ts.Exist(addr)
+	require.NoError(t, err)
+	require.True(t, exists)
+	reads := ts.Reads()
+	r, ok := reads.GetAddress(addr)
+	require.True(t, ok)
+	require.Equal(t, AccountFromBAL, r.accSource)
+	reader := NewVersionedStateReader(2, reads, vm, base)
+	incarnation, err := reader.ReadAccountIncarnation(addr)
+	require.NoError(t, err)
+	require.Equal(t, uint64(7), incarnation)
+	debug, err := reader.ReadAccountDataForDebug(addr)
+	require.NoError(t, err)
+	require.Nil(t, debug)
+	account, err := reader.ReadAccountData(addr)
+	require.NoError(t, err)
+	require.NotNil(t, account)
+	require.Equal(t, uint64(1), account.Nonce)
+}
+
 // A versioned state hands a finished tx to a StateWriter: the touched empty account is removed.
 func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 	t.Parallel()
@@ -1948,6 +2001,9 @@ func TestWriteFlushedToRemovesTouchedEmptyAccount(t *testing.T) {
 	writes, err := versioned.FinalizedWrites(rules)
 	require.NoError(t, err)
 	versioned.FlushWritesToVersionMap(writes)
+	after := NewVersionedAccountView(empty, 1, versioned.blockState.VersionMap, reader)
+	require.Nil(t, after.Account())
+	require.NoError(t, after.Err())
 	got := newFinalStateWriter()
 	require.NoError(t, versioned.WriteFlushedTo(writes, got))
 

@@ -254,3 +254,24 @@ func TestNextEpochToPrecompute(t *testing.T) {
 		require.Equal(t, test.want, nextEpochToPrecompute(test.currentSlot, test.lastEpoch, 32))
 	}
 }
+
+func TestPrecomputeNextEpochStateCachesTotalActiveBalance(t *testing.T) {
+	test := newEpochPrecomputeTest(t)
+	require.NoError(t, test.manager.OnHeadStateWithBlockRoot(test.parent, test.block.Block.ParentRoot))
+	require.NoError(t, test.store.precomputeNextEpochState(t.Context(), test.nextEpochStart))
+	next := test.graph.state
+	require.NotNil(t, next)
+
+	// A copy rescans the registry.
+	fresh, err := next.Copy()
+	require.NoError(t, err)
+	want := fresh.GetTotalActiveBalance()
+
+	// The registry change shows up only in a scan that runs after it.
+	index := int(next.GetActiveValidatorsIndices(state.Epoch(next))[0])
+	balance, err := next.ValidatorEffectiveBalance(index)
+	require.NoError(t, err)
+	require.NoError(t, next.SetEffectiveBalanceForValidatorAtIndex(index, balance-next.BeaconConfig().EffectiveBalanceIncrement))
+
+	require.Equal(t, want, next.GetTotalActiveBalance())
+}

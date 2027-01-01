@@ -503,8 +503,9 @@ func (f *ForkChoiceStore) buildCheckpointState(checkpoint solid.Checkpoint, base
 	}
 	mixes := baseState.RandaoMixes()
 	f.publicKeysRegistry.AddState(checkpoint, baseState)
+	// A fork upgrade changes the fork of baseState in place, so the checkpoint state keeps a copy.
 	checkpointState := newCheckpointState(f.beaconCfg, f.publicKeysRegistry, baseState.ValidatorSet(),
-		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
+		mixes, baseState.GenesisValidatorsRoot(), baseState.Fork().Copy(), getUnslashedActiveBalance(baseState), epoch, checkpoint, shuffledSet)
 	if f.belowFinalized(checkpoint) {
 		return checkpointState, nil
 	}

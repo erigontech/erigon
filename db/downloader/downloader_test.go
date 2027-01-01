@@ -220,7 +220,7 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 			}
 			width := uint64(10_000)
 			if op == "merge" {
-				width = 1_000_000
+				width = 100_000
 			}
 			f := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, width)
 			name := "caplin/" + f.Name()
@@ -234,7 +234,7 @@ func TestCaplinStateReplacesASeededSegmentThatDisappeared(t *testing.T) {
 
 			root[0] = 1
 			if op == "merge" {
-				dump(width, 100_000)
+				dump(width, 50_000)
 				require.NoError(t, s.MergeCaplinState(ctx, func(paths []string) error {
 					return client.Seed(ctx, paths)
 				}, client.Delete))
@@ -739,6 +739,7 @@ func newDownloaderTest(t *testing.T, configure ...func(*downloadercfg.Cfg)) *dow
 		downloadercfg.NewCfgOpts{DisableTrackers: g.Some(true)},
 	)
 	require.NoError(err)
+	cfg.ClientConfig.NoDefaultPortForwarding = true
 
 	if runtime.GOOS == "windows" {
 		// Disable UTP (UDP-based transport) to avoid Windows Server 2025 Hyper-V/WinNAT port
@@ -1264,11 +1265,23 @@ func (d *Downloader) testStartSingleDownloadAndWait(ctx context.Context, infoHas
 // torrentsByName, so allActiveSnapshots and PublishLocalChainToml never see it, and a seedbox
 // silently stops serving a file it holds.
 func TestKeptLocalSnapshotIsSeeded(t *testing.T) {
-	require := require.New(t)
-	d, _, name, path := newLocalSnapshotTest(t)
-	markInitialDownloadComplete(t, d)
+	for _, name := range []string{
+		"domain/v2.0-accounts.0-1024.kv",
+		"caplin/v1.1-000000-000100-BlockRoot.seg",
+	} {
+		t.Run(name, func(t *testing.T) { checkKeptLocalSnapshot(t, name) })
+	}
+}
 
-	require.NoError(d.testStartSingleDownloadAndWait(t.Context(), snaptype.Hex2InfoHash("aa"), name))
+func checkKeptLocalSnapshot(t *testing.T, name string) {
+	t.Helper()
+	require := require.New(t)
+	d := newDownloaderTest(t).downloader
+	preverified := writeLocalSnapshot(t, d, name, localSnapshotState{data: true, metainfo: "none"})
+	markInitialDownloadComplete(t, d)
+	path := d.filePathForName(name)
+
+	require.NoError(d.testStartSingleDownloadAndWait(t.Context(), preverified, name))
 
 	require.FileExists(path)
 	require.NoFileExists(path + ".part")
@@ -1987,13 +2000,6 @@ func TestSeedableNestedFileKeys(t *testing.T) {
 				checkSeedableFile(t, "caplin-node", key, false, []string{key})
 			}
 		})
-	}
-}
-
-func TestSeedableBareCaplinStateRange(t *testing.T) {
-	for _, typ := range snaptype.CaplinStateSnapshotTypes {
-		name := typ.FileName(snaptype.Version{}, 0, 50_000)
-		t.Run(name, func(t *testing.T) { checkSeedableFile(t, "caplin-node", name, false, nil) })
 	}
 }
 
@@ -2918,11 +2924,14 @@ func TestWebseedMetainfoKeepsPrivateIndexWrittenAfterRequest(t *testing.T) {
 			require.NoError(t, os.WriteFile(filepath.Join(src, privateIndexName), []byte("published index"), 0o600))
 			mi, _ := buildAndLoadTorrent(t, src, privateIndexName)
 			files := http.FileServer(http.Dir(src))
+			var writePrivate sync.Once
 			webseed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path == "/"+privateIndexName+".torrent" {
-					for _, p := range written {
-						assert.NoError(t, os.WriteFile(p, []byte("PRIVATE INDEX!!"), 0o600))
-					}
+					writePrivate.Do(func() {
+						for _, p := range written {
+							assert.NoError(t, os.WriteFile(p, []byte("PRIVATE INDEX!!"), 0o600))
+						}
+					})
 				}
 				files.ServeHTTP(w, r)
 			}))

@@ -26,13 +26,6 @@ import (
 	keccak "github.com/erigontech/fastkeccak"
 )
 
-func BenchmarkSha3(b *testing.B) {
-	a := []byte("hello world")
-	for b.Loop() {
-		Keccak256(a)
-	}
-}
-
 func BenchmarkKeccak256Hash(b *testing.B) {
 	b.Run("1", func(b *testing.B) {
 		b.ReportAllocs()

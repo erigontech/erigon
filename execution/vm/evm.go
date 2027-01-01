@@ -194,8 +194,7 @@ type EVM struct {
 	// replaced wholesale by SetPrecompiles for state-override RPC calls.
 	precompiles PrecompiledContracts
 
-	readOnly   bool // Whether to throw on stateful modifications
-	pure       bool
+	readOnly   bool   // Whether to throw on stateful modifications
 	returnData []byte // Last CALL's return data for subsequent reuse
 
 	spareFrame *CallContext // a finished nested frame's context, see putCallContext
@@ -796,10 +795,11 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
 	// The touch of an absent account that EIP-161 would remove again is a no-op,
-	// and an account with code is never empty.
+	// and an account with code is never empty. An account absent before the block
+	// is absent or not empty now: EIP-161 removes every empty account a transaction touches.
 	touch := isPrecompile || code.Len() == 0
 	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
-		if touch, err = evm.intraBlockState.Exist(addr); err != nil {
+		if touch, err = evm.intraBlockState.OriginExist(addr); err != nil {
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
 	}

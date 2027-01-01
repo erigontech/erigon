@@ -3,6 +3,7 @@ package blob_storage
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"slices"
 	"strings"
@@ -98,11 +99,10 @@ func (f *blockingColumnFs) Create(name string) (afero.File, error) {
 func TestDataColumnStorageDoesNotReportTruncatedSidecar(t *testing.T) {
 	fs := newFailingFs(afero.NewMemMapFs())
 	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
-	impl := storage.(*dataColumnStorageImpl)
 	root := common.HexToHash("0x1234567890abcdef")
 	const slot = 1000
 	const index = 1
-	_, filepath := impl.path(slot, root, index)
+	_, filepath := storage.path(slot, root, index)
 	fs.failWritesAfter(filepath, 1, errInducedFailure)
 	fs.failWritesAfter(filepath+tmpSuffix, 1, errInducedFailure)
 
@@ -225,15 +225,14 @@ func TestColumnWritePanicReleasesLocks(t *testing.T) {
 	for name, write := range writes {
 		t.Run(name, func(t *testing.T) {
 			storage := NewDataColumnStore(panicCreateFs{afero.NewMemMapFs()}, globalBeaconConfig, beaconevents.NewEventEmitter())
-			impl := storage.(*dataColumnStorageImpl)
-			lock := impl.roots.retain(root)
+			lock := storage.roots.retain(root)
 			require.Panics(t, func() { write(storage) })
 			require.True(t, lock.TryLock())
 			lock.Unlock()
 			lock.release()
-			require.Empty(t, impl.roots.active)
-			require.True(t, impl.pruneMutex.TryLock())
-			impl.pruneMutex.Unlock()
+			require.Empty(t, storage.roots.active)
+			require.True(t, storage.pruneMutex.TryLock())
+			storage.pruneMutex.Unlock()
 		})
 	}
 }
@@ -245,9 +244,8 @@ func TestDataColumnWholeSlotOperationsDoNotInterleaveWithWrite(t *testing.T) {
 		root := common.HexToHash("0x1234567890abcdef")
 		const slot = 1000
 		require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(slot, 0)))
-		impl := storage.(*dataColumnStorageImpl)
-		_, statPath := impl.path(slot, root, 0)
-		_, createPath := impl.path(slot, root, 1)
+		_, statPath := storage.path(slot, root, 0)
+		_, createPath := storage.path(slot, root, 1)
 		fs.blockStatPath = statPath
 		fs.statEntered = make(chan struct{})
 		fs.statRelease = make(chan struct{})
@@ -290,9 +288,8 @@ func TestDataColumnWholeSlotOperationsDoNotInterleaveWithWrite(t *testing.T) {
 		for index := range int64(2) {
 			require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, index, createTestDataColumnSidecar(slot, index)))
 		}
-		impl := storage.(*dataColumnStorageImpl)
-		_, removePath := impl.path(slot, root, 0)
-		_, createPath := impl.path(slot, root, 2)
+		_, removePath := storage.path(slot, root, 0)
+		_, createPath := storage.path(slot, root, 2)
 		fs.blockRemovePath = removePath
 		fs.removeEntered = make(chan struct{})
 		fs.removeRelease = make(chan struct{})
@@ -322,6 +319,44 @@ func TestDataColumnWholeSlotOperationsDoNotInterleaveWithWrite(t *testing.T) {
 	})
 }
 
+func TestRemoveDoesNotStallOtherBucketWrites(t *testing.T) {
+	fs := &blockingColumnFs{Fs: afero.NewMemMapFs()}
+	storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
+	root1, root2 := common.Hash{1}, common.Hash{2}
+	const slot, otherSlot = uint64(1), 5 * subdivisionSlot
+	require.NoError(t, storage.WriteColumnSidecars(t.Context(), root1, 0, createTestDataColumnSidecar(slot, 0)))
+
+	_, removePath := storage.path(slot, root1, 0)
+	fs.blockRemovePath = removePath
+	fs.removeEntered, fs.removeRelease = make(chan struct{}), make(chan struct{})
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(fs.removeRelease)
+	wg.Go(func() { assert.NoError(t, storage.RemoveColumnSidecars(t.Context(), slot, root1, 0)) })
+	requireReached(t, fs.removeEntered, "column removal did not reach the blocking remove")
+
+	wg.Go(func() { assert.NoError(t, storage.PruneBelow(t.Context(), slot)) })
+	require.Eventually(t, func() bool {
+		if storage.pruneFloor.Load() >= slot {
+			return true
+		}
+		locked := storage.pruneMutex.TryRLock()
+		if locked {
+			storage.pruneMutex.RUnlock()
+		}
+		return !locked
+	}, 5*time.Second, time.Millisecond)
+
+	writeDone := make(chan struct{})
+	wg.Go(func() {
+		assert.NoError(t, storage.WriteColumnSidecars(t.Context(), root2, 0, createTestDataColumnSidecar(otherSlot, 0)))
+		close(writeDone)
+	})
+	requireReached(t, writeDone, "write to another bucket waited for removal")
+	requireAllReadable(t, storage, otherSlot, root2, 0)
+}
+
 func TestNewDataColumnStore(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	beaconConfig := &clparams.BeaconChainConfig{}
@@ -330,10 +365,8 @@ func TestNewDataColumnStore(t *testing.T) {
 
 	assert.NotNil(t, storage)
 
-	impl, ok := storage.(*dataColumnStorageImpl)
-	assert.True(t, ok)
-	assert.Equal(t, fs, impl.fs)
-	assert.Equal(t, beaconConfig, impl.beaconChainConfig)
+	assert.Equal(t, fs, storage.fs)
+	assert.Equal(t, beaconConfig, storage.beaconChainConfig)
 }
 
 func TestWriteColumnSidecars(t *testing.T) {
@@ -577,8 +610,7 @@ func TestRemoveColumnSidecarsContinuesPastAFailureOnAMiddleIndex(t *testing.T) {
 		require.NoError(t, storage.WriteColumnSidecars(ctx, blockRoot, i, createTestDataColumnSidecar(slot, i)))
 	}
 
-	impl := storage.(*dataColumnStorageImpl)
-	_, failPath := impl.path(slot, blockRoot, 1)
+	_, failPath := storage.path(slot, blockRoot, 1)
 	fs.failOn[failPath] = errInducedFailure
 
 	err := storage.RemoveColumnSidecars(ctx, slot, blockRoot, 0, 1, 2)
@@ -790,6 +822,76 @@ func TestDataColumnStorePartialPruneStillRejectsLateWrites(t *testing.T) {
 	exists, err := storage.ColumnSidecarExists(t.Context(), subdivisionSlot-1, root, 0)
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestDataColumnStoreCloseRejectsLateChanges(t *testing.T) {
+	const slot = 1000
+	root := common.Hash{1}
+	closedStore := func(t *testing.T) (*dataColumnStorageImpl, afero.Fs) {
+		storage, fs, _ := setupTestDataColumnStorage(t)
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), root, 0, createTestDataColumnSidecar(slot, 0)))
+		impl := storage.(*dataColumnStorageImpl)
+		impl.Close()
+		return impl, fs
+	}
+
+	t.Run("write", func(t *testing.T) {
+		storage, fs := closedStore(t)
+		_, file := storage.path(slot, root, 1)
+
+		err := storage.WriteColumnSidecars(t.Context(), root, 1, createTestDataColumnSidecar(slot, 1))
+
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		exists, err := afero.Exists(fs, file)
+		require.NoError(t, err)
+		assert.False(t, exists, "a closed store created a column file")
+	})
+
+	t.Run("remove", func(t *testing.T) {
+		storage, fs := closedStore(t)
+		_, file := storage.path(slot, root, 0)
+
+		err := storage.RemoveColumnSidecars(t.Context(), slot, root, 0)
+
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		exists, err := afero.Exists(fs, file)
+		require.NoError(t, err)
+		assert.True(t, exists, "a closed store removed a column file")
+	})
+}
+
+func TestDataColumnStoreCloseWaitsForRemove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slot = batchTestSlot
+		root := common.Hash{1}
+		fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(slot, root))
+		s := implOf(newBatchHarness(t, fs))
+
+		require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1, 2)))
+		fs.armed.Store(true)
+
+		removed := make(chan error, 1)
+		go func() { removed <- s.RemoveColumnSidecars(t.Context(), slot, root, 0) }()
+		fs.waitForRename(t)
+
+		closed := make(chan struct{})
+		go func() {
+			s.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("Close returned before the pack rename")
+		default:
+		}
+
+		fs.let()
+		require.NoError(t, <-removed)
+		<-closed
+		require.False(t, columnExists(t, s, slot, root, 0))
+		requireAllReadable(t, s, slot, root, 1, 2)
+	})
 }
 
 func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {

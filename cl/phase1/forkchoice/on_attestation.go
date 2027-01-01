@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/utils/threading"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -119,6 +120,9 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	// The anchor is the oldest block in the graph and all others descend from it, so they share every dependent block
+	// before it.
+	dependentSlot = max(dependentSlot, f.forkGraph.AnchorSlot())
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -127,8 +131,8 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 }
 
 // ErrTargetCheckpointUnavailable marks a target checkpoint this store refuses to serve right now:
-// past the stall horizon, absent from the fork graph, or over the build limit. Endpoints answer it
-// with 503; every other target-state error is a failed build and stays a 500.
+// past the stall horizon, absent from the fork graph, off the finalized chain, or over the build limit.
+// Endpoints answer it with 503; every other target-state error is a failed build and stays a 500.
 var ErrTargetCheckpointUnavailable = errors.New("target checkpoint is unavailable")
 
 func targetCheckpointUnavailable(reason string) error {
@@ -170,7 +174,17 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+// CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
+// this store never builds, but does not check the build limit.
+func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
+	cached, err := f.cachedTargetCheckpointState(target)
+	if cached == nil {
+		return nil, err
+	}
+	return cached.beaconCommittee, nil
+}
+
+func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
 	header, ok := f.forkGraph.GetHeader(target.Root)
 	if !ok {
 		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
@@ -178,8 +192,19 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	if target.Epoch > StallHorizonEpoch(header.Slot/f.beaconCfg.SlotsPerEpoch) {
 		return nil, targetCheckpointUnavailable("target checkpoint block is too old")
 	}
+	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
+		f.Ancestor(target.Root, f.computeStartSlotAtEpoch(finalized.Epoch)).Root != finalized.Root {
+		return nil, targetCheckpointUnavailable("target checkpoint does not descend from finalized checkpoint")
+	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
+	}
+	return nil, nil
+}
+
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	if cached, err := f.cachedTargetCheckpointState(target); cached != nil || err != nil {
+		return cached, err
 	}
 	f.targetStateBuildsMu.Lock()
 	if build, ok := f.targetStateBuilds[target]; ok {
@@ -212,16 +237,11 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 		f.targetStateBuildsMu.Unlock()
 		close(build.done)
 	}()
-	build.state, build.err = f.buildTargetCheckpointState(target)
-	return build.state, build.err
-}
-
-func (f *ForkChoiceStore) buildTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
-	if finalized, ok := f.finalizedCheckpoint.Load().(solid.Checkpoint); ok &&
-		f.Ancestor(target.Root, finalized.Epoch*f.beaconCfg.SlotsPerEpoch).Root != finalized.Root {
-		return nil, errors.New("target checkpoint does not descend from finalized checkpoint")
+	// Finality can advance during the claim.
+	if _, build.err = f.cachedTargetCheckpointState(target); build.err == nil {
+		build.state, build.err = f.getCheckpointState(target)
 	}
-	return f.getCheckpointState(target)
+	return build.state, build.err
 }
 
 func (f *ForkChoiceStore) ProcessAttestingIndicies(
@@ -350,9 +370,44 @@ func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, i
 		return
 	}
 	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
-	for _, index := range indices {
-		f.applyLatestMessage(index, message, gloas)
+	// The filter only pays off when ParallelChunks can split the work.
+	var newer []bool
+	if len(indices) >= 2*threading.MinItemsPerChunk {
+		newer = f.findNewerVotes(message, indices, gloas)
 	}
+	for i, index := range indices {
+		if len(newer) == 0 || newer[i] {
+			f.applyLatestMessage(index, message, gloas)
+		}
+	}
+}
+
+// findNewerVotes reports, for each index, whether message would replace its latest vote. Most votes of a block
+// are already known from gossip, so this read-only filter runs in parallel. The caller must hold f.mu.
+func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64, gloas bool) []bool {
+	newer := make([]bool, len(indices))
+	f.latestMessages.mu.RLock()
+	defer f.latestMessages.mu.RUnlock()
+	threading.ParallelChunks(len(indices), func(from, to int) {
+		for i := from; i < to; i++ {
+			if f.isUnequivocating(indices[i]) {
+				continue
+			}
+			previous, has := f.latestMessages.getRLocked(int(indices[i]))
+			newer[i] = isNewerVote(message, previous, has, gloas)
+		}
+	})
+	return newer
+}
+
+func isNewerVote(message, previous LatestMessage, has, gloas bool) bool {
+	if !has {
+		return true
+	}
+	if gloas {
+		return message.Slot > previous.Slot
+	}
+	return message.Epoch > previous.Epoch
 }
 
 func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
@@ -402,15 +457,12 @@ func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage
 		return
 	}
 	previous, has := f.getLatestMessage(index)
+	if !isNewerVote(message, previous, has, gloas) {
+		return
+	}
 	if gloas {
-		if has && message.Slot <= previous.Slot {
-			return
-		}
 		message.Epoch = 0
 	} else {
-		if has && message.Epoch <= previous.Epoch {
-			return
-		}
 		message.PayloadPresent = false
 	}
 	f.setLatestMessage(index, message)

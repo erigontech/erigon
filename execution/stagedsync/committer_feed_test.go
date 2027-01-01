@@ -18,6 +18,7 @@ package stagedsync
 
 import (
 	"context"
+	"errors"
 	"math"
 	"math/rand"
 	"testing"
@@ -56,7 +57,7 @@ func calculatorRoots(t *testing.T, wantFeed bool) [][]byte {
 	require.Equal(t, wantFeed, doms.GetCommitmentContext().AcceptsFeed())
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -132,14 +133,15 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 		build()
 	vm := state.NewVersionMap(nil)
 	vm.FlushWrites(ws, true)
-	view := func() *state.VersionMapView { return vm.View(txIdx+1, nil) }
+	updates := emitAndCheckFeed(t, vm, txIdx+1, state.NewVersionMapWriteView(ws, vm, txIdx))
+	require.Len(t, updates, 7)
+}
 
-	plain := &commitmentCalculator{updates: newTestUpdates()}
-	plain.accumulateTouched(state.NewVersionMapWriteView(ws, vm, txIdx), nil)
-	updates := newTestUpdates()
-	require.NoError(t, plain.emitTouched(view(), updates))
+func emitAndCheckFeed(t *testing.T, vm *state.VersionMap, lastTxNum uint64, writes ...state.WriteSetView) map[string]commitment.Update {
+	t.Helper()
+	updates := emitTouchedUpdates(t, vm, lastTxNum, nil, writes...)
 	want := map[string]commitment.Update{}
-	for key, u := range collectUpdates(t, updates) {
+	for key, u := range updates {
 		hash := crypto.Keccak256([]byte(key[:20]))
 		if len(key) > 20 {
 			hash = append(hash, crypto.Keccak256([]byte(key[20:]))...)
@@ -148,8 +150,10 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 	}
 
 	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
-	cc.accumulateTouched(state.NewVersionMapWriteView(ws, vm, txIdx), nil)
-	require.NoError(t, cc.emitTouchedFeed(view()))
+	for _, w := range writes {
+		cc.accumulateTouched(w, nil)
+	}
+	require.NoError(t, cc.emitTouchedFeed(vm.View(lastTxNum, nil)))
 	feed := cc.feed.Feed
 	got := map[string]commitment.Update{}
 	distinct := map[[32]byte]struct{}{}
@@ -165,10 +169,77 @@ func TestEmitTouchedFeedCarriesWhatEmitTouchedEmits(t *testing.T) {
 			got[string(append(account.Hash[:], slot.Hash[:]...))] = u
 		}
 	}
-	require.Len(t, want, 7)
 	require.Len(t, distinct, len(feed.Accounts))
 	require.Equal(t, len(want), feed.Keys)
 	require.Equal(t, want, got)
+	return updates
+}
+
+func TestBALFeedMatchesAccumulatedFeed(t *testing.T) {
+	addr := func(b byte) common.Address { return common.Address{19: b} }
+	key := func(b byte) accounts.StorageKey { return accounts.InternKey(common.Hash{31: b}) }
+	stor := func(index uint32, v uint64) *types.StorageChange {
+		return &types.StorageChange{Index: index, Value: *uint256.NewInt(v)}
+	}
+	list := types.BlockAccessList{
+		{Address: addr(1), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(5)}}},
+		{Address: addr(2), StorageChanges: []types.SlotChanges{
+			{Slot: key(1), Changes: []*types.StorageChange{stor(1, 7), stor(3, 0)}},
+			{Slot: key(2), Changes: []*types.StorageChange{stor(2, 9)}},
+			{Changes: []*types.StorageChange{stor(2, 6)}},
+		}},
+		{Address: addr(3), StorageReads: []common.Hash{{31: 1}}},
+		{
+			Address:        addr(4),
+			NonceChanges:   []*types.NonceChange{{Index: 3, Value: 1}},
+			CodeChanges:    []*types.CodeChange{{Index: 3, Bytecode: []byte{0x60, 0x00}}},
+			StorageChanges: []types.SlotChanges{{Slot: key(3), Changes: []*types.StorageChange{stor(3, 4)}}},
+		},
+		{Address: addr(5), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, StorageChanges: []types.SlotChanges{
+			{Slot: key(4), Changes: []*types.StorageChange{stor(2, 8)}},
+		}},
+		{Address: addr(6), NonceChanges: []*types.NonceChange{{Index: 2, Value: 3}}},
+		{Address: addr(7), CodeChanges: []*types.CodeChange{{Index: 2, Bytecode: []byte{0x00}}}},
+	}
+	type account struct {
+		update commitment.Update
+		slots  map[[32]byte]string
+	}
+	collect := func(f *commitment.Feed) map[[32]byte]account {
+		out := map[[32]byte]account{}
+		for _, a := range f.Accounts {
+			slots := map[[32]byte]string{}
+			for _, s := range a.Slots {
+				slots[s.Hash] = string(s.Value)
+			}
+			out[a.Hash] = account{update: *a.Update, slots: slots}
+		}
+		require.Len(t, out, len(f.Accounts))
+		return out
+	}
+	owner := addr(2)
+	ownerHash, zeroSlotHash := [32]byte(crypto.Keccak256Hash(owner[:])), [32]byte(crypto.Keccak256Hash(make([]byte, 32)))
+	for _, end := range []uint32{0, 1, 2, 3, math.MaxUint32} {
+		for after := int64(-1); after <= int64(min(end, 4)); after++ {
+			vm := state.NewVersionMap(list)
+			vm.SetBaseTxNum(1)
+			view := func() *state.VersionMapView { return vm.View(1+uint64(min(end, 4)), nil) }
+
+			old := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+			old.accumulateBAL(list, after, end)
+			require.NoError(t, old.emitTouchedFeed(view()))
+
+			cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+			require.NoError(t, cc.emitBALFeed(view(), list, hashBALKeys(list), after, end))
+
+			require.Equal(t, old.feed.Keys, cc.feed.Keys, "after %d end %d", after, end)
+			got := collect(&cc.feed.Feed)
+			require.Equal(t, collect(&old.feed.Feed), got, "after %d end %d", after, end)
+			if after < 2 && end >= 2 {
+				require.Equal(t, "\x06", got[ownerHash].slots[zeroSlotHash], "after %d end %d", after, end)
+			}
+		}
+	}
 }
 
 func TestComputeAheadFeedRootMatchesHexPatricia(t *testing.T) {
@@ -188,7 +259,7 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -221,11 +292,67 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	req := &blockRequest{blockNum: 2, firstTxNum: 2, lastTxNum: 3, bal: bal}
 	vm := state.NewVersionMap(req.bal)
 	vm.SetBaseTxNum(req.firstTxNum)
-	rh, _, err := cc.computeRootFromBAL(ctx, req, vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, commitTarget{blockNum: req.blockNum, lastTxNum: req.lastTxNum})
+	rh, _, err := cc.computeRootFromBAL(ctx, req, hashBALKeys(req.bal), vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, commitTarget{blockNum: req.blockNum, lastTxNum: req.lastTxNum})
 	require.NoError(t, err)
 	require.Equal(t, wantFeed, cc.feed.Keys > 0, "v3 compute-ahead folds through the feed")
 	if wantFeed {
 		require.Len(t, cc.branchPrefetch.work, queued, "compute-ahead leaves queued walks to the workers like a block compute, and queues nothing the BAL request already queued")
 	}
 	return rh
+}
+
+func TestHashBALKeysSkipsReadOnlyAccounts(t *testing.T) {
+	read, written := common.Address{19: 1}, common.Address{19: 2}
+	keys := hashBALKeys(types.BlockAccessList{
+		{Address: read, StorageReads: []common.Hash{{31: 1}}},
+		{Address: written, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}},
+	})
+	require.Zero(t, keys.accounts[0])
+	require.Equal(t, [32]byte(crypto.Keccak256Hash(written[:])), keys.accounts[1])
+}
+
+func TestEmitBALFeedReturnsBaseReadError(t *testing.T) {
+	list := types.BlockAccessList{{Address: common.Address{19: 1}, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}}}
+	boom := errors.New("boom")
+	view := state.NewVersionMap(nil).View(5, &failingAccountReader{mapStateReader: newMapStateReader(), err: boom})
+	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+	require.ErrorIs(t, cc.emitBALFeed(view, list, hashBALKeys(list), -1, math.MaxUint32), boom)
+}
+
+// The shadow-mode incremental path calls initTouched between the BAL folds of a block.
+func TestBALFeedKeepsDestructIndexAcrossInitTouched(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{19: 1})
+	ver := state.Version{TxIndex: 1}
+	vm := state.NewVersionMap(nil)
+	vm.FlushWrites(newWS().selfDestruct(addr, ver, true).bal(addr, ver, *uint256.NewInt(3)).build(), true)
+	list := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(3)}}}}
+	keys := hashBALKeys(list)
+	fold := func(cc *commitmentCalculator, after int64) commitment.Update {
+		require.NoError(t, cc.emitBALFeed(vm.View(3, nil), list, keys, after, math.MaxUint32))
+		require.Len(t, cc.feed.Accounts, 1)
+		return *cc.feed.Accounts[0].Update
+	}
+
+	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+	require.True(t, fold(cc, -1).DeleteStorageSubtree)
+	cc.initTouched()
+	require.False(t, fold(cc, 0).DeleteStorageSubtree, "a later fold must not wipe the storage the first fold already reset")
+}
+
+func TestAccumulateTouchedQueuesSlotWithoutBAL(t *testing.T) {
+	var addr common.Address
+	addr[0] = 1
+	var slot common.Hash
+	slot[0], slot[31] = 2, 3
+	ws := newWS().stor(accounts.InternAddress(addr), accounts.InternKey(slot), state.Version{}, uint256.Int{1}).build()
+	p := newPrefetchRecords()
+	p.work = make(chan prefetchItem, 2)
+	cc := &commitmentCalculator{branchPrefetch: p}
+	cc.accumulateTouched(ws, nil)
+	require.Len(t, p.work, 2)
+	hash := crypto.Keccak256Hash(addr[:])
+	require.Equal(t, prefetchItem{account: hash}, <-p.work)
+	require.Equal(t, prefetchItem{account: hash, slot: crypto.Keccak256Hash(slot[:]), storage: true}, <-p.work)
+	cc.accumulateTouched(ws, nil)
+	require.Empty(t, p.work)
 }

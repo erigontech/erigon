@@ -125,6 +125,12 @@ func TestNextLiteralGaps(t *testing.T) {
 	buf := make([]byte, 1, 512)
 	buf[0] = 0xff
 	for _, w := range corpus {
+		require.True(t, g.MatchPrefix(w.data[:1]))
+		require.False(t, g.MatchPrefix([]byte{w.data[0] ^ 1}))
+		if len(w.data) > 1 {
+			require.True(t, g.MatchPrefix(w.data[:2]))
+			require.False(t, g.MatchPrefix([]byte{w.data[0], w.data[1] ^ 1}))
+		}
 		got, end := g.Next(buf)
 		require.Same(t, &buf[0], &got[0])
 		require.Equal(t, append([]byte{0xff}, w.data...), got)
@@ -1457,7 +1463,6 @@ func TestGetterNextRejectsUnderflowedWordLen(t *testing.T) {
 }
 
 func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
-	// A 0x80 byte starts a varint that never terminates; 0x01 is a complete one-byte varint.
 	patternDict := func(dict ...byte) []byte {
 		aux := make([]byte, 24+len(dict)+8)                       // trailing bytes hold the position dict size
 		binary.BigEndian.PutUint64(aux[16:24], uint64(len(dict))) // pattern dict size in bytes
@@ -1483,11 +1488,14 @@ func TestDecompressorRejectsMalformedDictionaries(t *testing.T) {
 		"patternLength":       {patternDict(0x01, 0x80), "invalid pattern length varint"},
 		"positionDepth":       {positionDict(0x80), "invalid position depth varint"},
 		"positionValue":       {positionDict(0x01, 0x80), "invalid position varint"},
+		"widePattern":         {patternDict(0x80, 0x02, 1, 'a'), "depth=256"},
+		"widePosition":        {positionDict(0x80, 0x02, 1), "posMaxDepth=256"},
 		"trailingPatterns":    {withWord(patternDict(0, 1, 'a', 1, 1, 'b')), "trailing pattern dictionary entries"},
 		"missingPattern":      {withWord(patternDict(1, 1, 'a')), "missing pattern leaf"},
 		"missingPosition":     {withWord(positionDict(1, 1)), "missing position leaf"},
 		"missingDeepPosition": {withWord(positionDict(10, 1)), "missing position leaf"},
 		"trailingPositions":   {withWord(positionDict(0, 1, 1, 0)), "trailing position dictionary entries"},
+		"patternPastDict":     {withWord(patternDict(0, 1)), "incomplete file"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			fpath := filepath.Join(t.TempDir(), name)

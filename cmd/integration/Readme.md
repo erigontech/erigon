@@ -118,11 +118,29 @@ integration stage_exec
 # Option 2 is good 
 ```
 
+## Verify a v3 commitment history record
+
+`integration commitment verify --history` samples one point in each history file, and `--asof` accepts other comma-separated txNums to check.
+
 ## How to re-gen CommitmentDomain
 
 ```sh
 integration commitment rebuild
 ```
+
+When rebuilding the v3 commitment trie without history, Erigon caps
+top-level storage workers at one per 4 GiB, with a minimum of one. It uses
+the smallest of total RAM, the cgroup limit and any startup `GOMEMLIMIT`.
+Large tasks can start extra workers. Legacy commitment files select the
+legacy trie by default.
+
+One Linux mainnet run at `e9ed503d8fd` used `ERIGON_COMMITMENT_V3=true`
+and `--no-history` to rebuild 10,112 steps on 16 logical CPUs. The cgroup
+reached its 96 GiB limit.
+The largest Go heap sample in `GODEBUG=gctrace=1` was 68,404 MiB.
+GNU `time -v` recorded a peak resident set size of 98.6 GiB. This includes
+mapped snapshot pages. Linux can [charge shared pages to a different cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership).
+This run does not establish a minimum RAM requirement.
 
 ## How to re-generate optional Domain/Index
 

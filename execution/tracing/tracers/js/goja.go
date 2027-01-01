@@ -441,7 +441,7 @@ func (t *jsTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 	log.pc = pc
 	log.gas = gas
 	log.cost = cost
-	log.refund = t.env.TransactionState.GetRefund()
+	log.refund = scope.RefundBeforeOpcode()
 	log.depth = depth
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
@@ -558,8 +558,17 @@ func (t *jsTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, 
 	}
 }
 
-// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error
+// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error.
+// The error that stopped the trace wins over an error of 'result', which often follows from it.
 func (t *jsTracer) GetResult() (json.RawMessage, error) {
+	encoded, err := t.encodeResult()
+	if t.err != nil {
+		return encoded, plainError(t.vm, t.err)
+	}
+	return encoded, err
+}
+
+func (t *jsTracer) encodeResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
@@ -573,7 +582,7 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, plainError(t.vm, err)
 	}
-	return json.RawMessage(encoded), plainError(t.vm, t.err)
+	return json.RawMessage(encoded), nil
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
@@ -608,9 +617,7 @@ func (t *jsTracer) Stop(err error) {
 	t.vm.Interrupt(err)
 }
 
-// onError is called anytime the running JS code is interrupted
-// and returns an error. It in turn pings the EVM to cancel its
-// execution.
+// onError records err: later hooks skip, and GetResult returns it.
 func (t *jsTracer) onError(context string, err error) {
 	t.err = wrapError(t.vm, context, err)
 }
@@ -1014,7 +1021,11 @@ func (do *dbObj) GetState(addrSlice goja.Value, hashSlice goja.Value) goja.Value
 		return nil
 	}
 	hash := accounts.InternKey(common.BytesToHash(h))
-	outValue, _ := do.ts.GetState(addr, hash)
+	outValue, err := do.ts.GetState(addr, hash)
+	if err != nil {
+		do.vm.Interrupt(err)
+		return nil
+	}
 	res, err := do.toBuf(do.vm, outValue.PaddedBytes(32))
 	if err != nil {
 		do.vm.Interrupt(err)
