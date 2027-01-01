@@ -2442,12 +2442,23 @@ func requireEmptyOK(t *testing.T, handle beaconhttp.EndpointHandlerFunc[*beaconh
 	}
 }
 
-func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	handler.beaconChainCfg.InitializeForkSchedule()
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
+func newBuilderHandoff(version clparams.StateVersion) (*ApiHandler, *cltypes.SignedBeaconBlock) {
+	cfg := clparams.MainnetBeaconConfig
+	if version >= clparams.GloasVersion {
+		scheduleForksThroughGloas(&cfg)
+	}
+	handler := &ApiHandler{
+		logger:         log.Root(),
+		beaconChainCfg: &cfg,
+		builderRoutes:  newBuilderRouteStore(builderRouteCapacity, builderRouteTTL, time.Now),
+	}
+	block := cltypes.NewSignedBeaconBlock(&cfg, version)
 	startBuilderHandoffWindow(handler, block.Block.Slot)
+	return handler, block
+}
+
+func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	builderURL := "https://builder.example"
@@ -2467,11 +2478,7 @@ func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	select {
-	case <-forwardedCh:
-	case <-time.After(time.Second):
-		t.Fatal("signed block was not forwarded")
-	}
+	requireClosedWithin(t, forwardedCh, time.Second, "signed block was not forwarded")
 	for range 32 {
 		handler.forwardPublishedBlockToBuilder(builderURL, block)
 	}
@@ -2479,11 +2486,7 @@ func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
 }
 
 func TestForwardPublishedBlockTrustedReservationSupersedesUnboundClaim(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	handler.beaconChainCfg.InitializeForkSchedule()
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
-	startBuilderHandoffWindow(handler, block.Block.Slot)
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	builderURL := "https://builder.example"
@@ -2506,11 +2509,7 @@ func TestForwardPublishedBlockTrustedReservationSupersedesUnboundClaim(t *testin
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	select {
-	case <-forwarded:
-	case <-time.After(time.Second):
-		t.Fatal("trusted route was not forwarded")
-	}
+	requireClosedWithin(t, forwarded, time.Second, "trusted route was not forwarded")
 	handler.builderRoutes.Complete(blockRoot, builderURL, unboundClaimID, true)
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
 	close(release)
@@ -2523,8 +2522,7 @@ func TestForwardPublishedBlockTrustedReservationSupersedesUnboundClaim(t *testin
 }
 
 func TestForwardPublishedBlockToBuilderDoesNotForwardPreGloasBlock(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.ElectraVersion)
+	handler, block := newBuilderHandoff(clparams.ElectraVersion)
 	blockRoot, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	builderURL := "https://builder.example"
@@ -2538,9 +2536,7 @@ func TestForwardPublishedBlockToBuilderDoesNotForwardPreGloasBlock(t *testing.T)
 }
 
 func TestForwardPublishedBlockToBuilderDoesNotStartPastPayloadDeadline(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	builderURL := "https://builder.example"
@@ -2558,11 +2554,9 @@ func TestForwardPublishedBlockToBuilderDoesNotStartPastPayloadDeadline(t *testin
 }
 
 func TestForwardPublishedBlockToBuilderStopsAtPayloadDeadline(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.beaconChainCfg.SecondsPerSlot = 1
 	handler.beaconChainCfg.PayloadDueBps = 1000
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
 	builderURL := "https://builder.example"
@@ -2582,7 +2576,7 @@ func TestForwardPublishedBlockToBuilderStopsAtPayloadDeadline(t *testing.T) {
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	<-started
+	requireClosed(t, started, "builder submission did not start")
 	require.Eventually(t, func() bool {
 		handler.builderRoutes.mu.Lock()
 		defer handler.builderRoutes.mu.Unlock()
@@ -2591,10 +2585,7 @@ func TestForwardPublishedBlockToBuilderStopsAtPayloadDeadline(t *testing.T) {
 }
 
 func TestConfiguredBuilderReservationCancelsPreemptedUntrustedHandoff(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
-	startBuilderHandoffWindow(handler, block.Block.Slot)
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.builderRoutes = newBuilderRouteStore(1, time.Minute, time.Now)
 	started := make(chan struct{})
 	canceled := make(chan struct{})
@@ -2611,23 +2602,15 @@ func TestConfiguredBuilderReservationCancelsPreemptedUntrustedHandoff(t *testing
 	handler.builderClient = builderClient
 
 	handler.forwardPublishedBlockToBuilder("https://untrusted.example", block)
-	<-started
+	requireClosed(t, started, "untrusted builder submission did not start")
 	require.True(t, handler.builderRoutes.Reserve())
-	select {
-	case <-canceled:
-	case <-time.After(time.Second):
-		t.Fatal("preempted untrusted handoff retained its builder request")
-	}
+	requireClosedWithin(t, canceled, time.Second, "preempted untrusted handoff retained its builder request")
 	handler.builderRoutes.ReleaseReservation()
 }
 
 func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-		handler.beaconChainCfg.GloasForkEpoch = 0
-		handler.beaconChainCfg.InitializeForkSchedule()
-		block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
-		startBuilderHandoffWindow(handler, block.Block.Slot)
+		handler, block := newBuilderHandoff(clparams.GloasVersion)
 		blockRoot, err := block.Block.HashSSZ()
 		require.NoError(t, err)
 		builderURL := "https://builder.example"
@@ -2694,15 +2677,12 @@ func (c *publicBuilderSubmitter) SubmitSignedBeaconBlockPublic(ctx context.Conte
 }
 
 func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
-	_, _, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
-	handler.beaconChainCfg.GloasForkEpoch = 0
-	handler.beaconChainCfg.InitializeForkSchedule()
+	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.builderRoutes = newBuilderRouteStore(1, time.Minute, time.Now)
 	handler.beaconChainCfg.SecondsPerSlot = 1
 	handler.beaconChainCfg.PayloadDueBps = 1000
-	block := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, clparams.GloasVersion)
 	clock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
-	clock.EXPECT().GetSlotTime(block.Block.Slot).Return(time.Now()).AnyTimes()
+	clock.EXPECT().GetSlotTime(block.Block.Slot).DoAndReturn(func(uint64) time.Time { return time.Now() }).Times(2)
 	handler.ethClock = clock
 	root, err := block.Block.HashSSZ()
 	require.NoError(t, err)
@@ -2723,11 +2703,7 @@ func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
 	}}
 
 	handler.forwardPublishedBlockToBuilder(firstURL, block)
-	select {
-	case <-firstDone:
-	case <-time.After(time.Second):
-		t.Fatal("unbound route attempts did not finish")
-	}
+	requireClosedWithin(t, firstDone, time.Second, "unbound route attempts did not finish")
 	require.Eventually(t, func() bool {
 		handler.builderRoutes.mu.Lock()
 		defer handler.builderRoutes.mu.Unlock()
@@ -3392,9 +3368,14 @@ func (f *publishedColumnsFixture) custodyColumns(t *testing.T) []uint64 {
 
 func requireClosed(t *testing.T, ch <-chan struct{}, msg string) {
 	t.Helper()
+	requireClosedWithin(t, ch, 5*time.Second, msg)
+}
+
+func requireClosedWithin(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
+	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second):
+	case <-time.After(timeout):
 		t.Fatal(msg)
 	}
 }
