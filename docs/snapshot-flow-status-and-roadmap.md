@@ -291,20 +291,29 @@ performed.
 
 A leg runs one scenario-3 unwind per slot, and `scripts/lib/regime-plan.sh`
 decides which regime each slot gets. `REGIME_REPEATS` (default 2) is how many
-slots each unwind regime receives; regime 1 keeps a single slot because it
-performs no unwind and every iteration already runs two `mode_a` scenarios.
-`ITER` follows from the plan rather than bounding it, so the default leg is 9
-iterations: regimes 1-5 once plus 2-5 a second time, shuffled.
+slots each regime receives. `ITER` follows from the plan rather than bounding
+it, so the default leg is 10 iterations: every regime twice, shuffled.
 
 The second slot is the point. With one slot per regime, a regime's files are
 only ever unwound in the shape forward sync left them. A regime that appears
 twice meets, on its second slot, the files its own earlier unwind rebuilt.
 
-| `REGIME_REPEATS` | slots | leg |
-|---|---|---|
-| 1 | 5 | single sweep |
-| 2 | 9 | default |
-| 3 | 13 | |
+| `REGIME_REPEATS` | slots |
+|---|---|
+| 1 | 5 (single sweep) |
+| 2 | 10 (default) |
+| 3 | 15 |
+
+Two fixed-depth probes run once at leg start: a shallow preflight that catches
+a wedged node before the leg spends hours on deep regimes, and one aimed just
+past the changeset window, a boundary the per-regime draws rarely hit exactly.
+Both previously ran at *every* iteration and both were labelled `mode_a`, so
+two fixed depths outnumbered every measured regime ten to one. The second is
+not `mode_a` at all — the changeset window is ~96 blocks and the probe aims
+300 below the head — so half the `mode_a` rows were `mode_b`. Probe labels now
+come from `regime_classify` against the live bands rather than being asserted.
+
+Per leg the modes land roughly 3/3/2/2/2 (a/b/c/d/e) instead of 11/1/1/1/1.
 
 Order is seeded and recorded (`RANDOM_SEED`), so a failing leg replays.
 

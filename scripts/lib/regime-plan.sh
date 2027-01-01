@@ -4,9 +4,7 @@
 #
 # One slot per regime only ever unwinds a regime's files in the shape forward
 # sync left them. A regime that appears twice meets its own rebuild output the
-# second time, which is the shape no single-sweep leg reaches. Regime 1 stays
-# at one slot: it performs no unwind, and every iteration already runs two
-# mode_a scenarios.
+# second time, which is the shape no single-sweep leg reaches.
 #
 # Bands come from `integration regime-depths` and move as files merge and
 # retire, so a plan drawn once at leg start goes stale. Callers re-read them
@@ -19,12 +17,15 @@ regime_multiset() {
     shift
     local r n
     for r in "$@"; do
-        if [[ "$r" == "1" ]]; then
-            echo 1
-            continue
-        fi
         for ((n = 0; n < repeats; n++)); do echo "$r"; done
     done
+}
+
+# regime_classify <bands-file> <target> — the regime whose band holds the
+# target, or empty. A label asserted from a fixed depth goes stale when the
+# window it assumed moves, so callers name the mode from the measurement.
+regime_classify() {
+    regime_bands "$1" | awk -v t="$2" '$2 <= t && t <= $3 { print $1; exit }'
 }
 
 _regime_rand_source() {

@@ -19,18 +19,16 @@ check() {
 }
 
 echo "regime_multiset:"
-check "repeats=1 is today's single sweep" \
+check "repeats=1 is a single sweep" \
     "1 2 3 4 5" "$(regime_multiset 1 1 2 3 4 5 | sort -n | tr '\n' ' ' | sed 's/ $//')"
-check "repeats=2 gives 9 slots" \
-    "9" "$(regime_multiset 2 1 2 3 4 5 | wc -l | tr -d ' ')"
-check "repeats=2 keeps mode_a (regime 1) at one slot" \
-    "1" "$(regime_multiset 2 1 2 3 4 5 | grep -c '^1$')"
-check "repeats=2 doubles every unwind regime" \
-    "2 2 2 2" "$(for r in 2 3 4 5; do regime_multiset 2 1 2 3 4 5 | grep -c "^$r\$"; done | tr '\n' ' ' | sed 's/ $//')"
+check "repeats=2 gives 10 slots" \
+    "10" "$(regime_multiset 2 1 2 3 4 5 | wc -l | tr -d ' ')"
+check "repeats=2 doubles every regime, regime 1 included" \
+    "2 2 2 2 2" "$(for r in 1 2 3 4 5; do regime_multiset 2 1 2 3 4 5 | grep -c "^$r\$"; done | tr '\n' ' ' | sed 's/ $//')"
 check "a missing regime 3 does not renumber the rest" \
-    "1 2 2 4 4 5 5" "$(regime_multiset 2 1 2 4 5 | sort -n | tr '\n' ' ' | sed 's/ $//')"
-check "repeats=3 gives 13 slots" \
-    "13" "$(regime_multiset 3 1 2 3 4 5 | wc -l | tr -d ' ')"
+    "1 1 2 2 4 4 5 5" "$(regime_multiset 2 1 2 4 5 | sort -n | tr '\n' ' ' | sed 's/ $//')"
+check "repeats=3 gives 15 slots" \
+    "15" "$(regime_multiset 3 1 2 3 4 5 | wc -l | tr -d ' ')"
 
 echo "regime_shuffle:"
 a=$(regime_multiset 2 1 2 3 4 5 | regime_shuffle seed-x | tr '\n' ' ')
@@ -62,6 +60,23 @@ check "parses regime/lo/hi, skipping non-regime lines" \
     "$(regime_bands "$sample" | tr '\n' '|' | sed 's/|$//')"
 check "an absent regime is simply absent" "" "$(regime_bands "$sample" | awk '$1==3')"
 rm -f "$sample"
+
+echo "regime_classify:"
+bsample=$(mktemp)
+cat > "$bsample" <<'SAMPLE'
+regime=1 depth=49 target=4327233 in=changeset lo=4327186 hi=4327281
+regime=2 depth=5341 target=4321941 in=mdbx lo=4316698 hi=4327184
+regime=4 depth=23942 target=4300484 in=per-step lo=4295117 hi=4305852
+SAMPLE
+check "a shallow target is regime 1" "1" "$(regime_classify "$bsample" 4327232)"
+# The 300-deep probe: the whole point is that it is NOT regime 1.
+check "a 300-deep target is regime 2, not 1" "2" "$(regime_classify "$bsample" 4326982)"
+check "band edges belong to their band" "1|1" \
+    "$(regime_classify "$bsample" 4327186)|$(regime_classify "$bsample" 4327281)"
+check "a target in a file-backed band classifies" "4" "$(regime_classify "$bsample" 4300484)"
+check "a gap between bands is unclassified" "" "$(regime_classify "$bsample" 4310000)"
+check "a target above every band is unclassified" "" "$(regime_classify "$bsample" 4327999)"
+rm -f "$bsample"
 
 echo "regime_draw:"
 d1=$(regime_draw tag-1 100 200); d2=$(regime_draw tag-1 100 200)

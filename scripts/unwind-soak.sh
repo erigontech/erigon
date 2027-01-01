@@ -1017,6 +1017,49 @@ regime_fresh_depth() {
     echo $((head - target))
 }
 
+# mode_for_depth <depth> — the mode a target this far below the head lands in,
+# read from the live bands rather than asserted. The changeset window is ~96
+# blocks, so a fixed 300 is not mode_a; calling it one overcounted mode_a by
+# half and hid the same number of mode_b runs.
+mode_for_depth() {
+    local depth="$1" out head_hex head target regime=""
+    head_hex=$(eth_block_number)
+    if [[ "$head_hex" == "null" || -z "$head_hex" ]]; then
+        echo mode_bcd
+        return
+    fi
+    head=$(hex_to_dec "$head_hex")
+    target=$((head - depth))
+    out=$(mktemp)
+    if "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain="$REGIME_CHAIN" >"$out" 2>&1; then
+        regime=$(regime_classify "$out" "$target")
+    fi
+    rm -f "$out"
+    regime2mode "$regime"
+}
+
+# Leg-start probes. Scenario 1 is the preflight: a shallow unwind cheap enough
+# to catch a wedged node before the leg spends hours on deep regimes. Scenario
+# 2 aims just past the changeset window, a boundary the per-regime draws rarely
+# hit exactly. Running them once a leg rather than once an iteration stops two
+# fixed depths outnumbering every measured regime ten to one.
+if [[ "${SKIP_SCENARIOS_1_2:-0}" != "1" ]]; then
+    scenario_test "$(mode_for_depth "$SCENARIO1_DEPTH")" 0 "$SCENARIO1_DEPTH" \
+        "$SETHEAD_PREFLIGHT_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
+    if [[ $OVERALL_RC -ne 0 ]]; then
+        echo "leg: ABORTING — preflight probe (depth $SCENARIO1_DEPTH) regression"
+        ITER=0
+    fi
+    if [[ $OVERALL_RC -eq 0 ]]; then
+        scenario_test "$(mode_for_depth "$SCENARIO2_DEPTH")" 0 "$SCENARIO2_DEPTH" \
+            "$SETHEAD_CALL_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
+        if [[ $OVERALL_RC -ne 0 ]]; then
+            echo "leg: ABORTING — past-changeset probe (depth $SCENARIO2_DEPTH) regression"
+            ITER=0
+        fi
+    fi
+fi
+
 for ((i=1; i<=ITER; i++)); do
     DEPTH=${DEPTHS[$((i-1))]}
     # Regime for scenario 3 comes from Phase 3.5 (regime-depths). Absent
@@ -1039,37 +1082,8 @@ for ((i=1; i<=ITER; i++)); do
         fi
     fi
 
-    # SKIP_SCENARIOS_1_2=1 short-circuits past both mode-A scenarios
-    # straight to scenario 3. Used when hunting a scenario-3 failure
-    # (mode-B/C/D) without spending time on mode-A warmups whose success
-    # depends on external factors like Caplin peer availability.
-    if [[ "${SKIP_SCENARIOS_1_2:-0}" != "1" ]]; then
-        # Scenario 1: shallow depth (default 50) — target ~always in the
-        # retained changeset → mode-A code path (no unwind).
-        scenario_test mode_a "$i" "$SCENARIO1_DEPTH" \
-            "$SETHEAD_PREFLIGHT_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
-        if [[ $OVERALL_RC -ne 0 ]]; then
-            echo "iter $i: ABORTING — scenario 1 (mode_a) regression"
-            break
-        fi
-
-        # Scenario 2: SCENARIO2_DEPTH (default 300) — target still in the
-        # retained changeset → also mode-A. Kept as a separate row because
-        # the commitment-recompute step inside setHead can take as long as
-        # a genuine mode-B/C/D unwind when the pre/target span crosses a
-        # step boundary, so it uses the full setHead timeout budget rather
-        # than the preflight budget (iter-13 false-fail 2026-07 fix).
-        scenario_test mode_a "$i" "$SCENARIO2_DEPTH" \
-            "$SETHEAD_CALL_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
-        if [[ $OVERALL_RC -ne 0 ]]; then
-            echo "iter $i: ABORTING — scenario 2 (mode_a, past-changeset baseline) regression"
-            break
-        fi
-    fi
-
-    # SKIP_SCENARIO_3=1 short-circuits after the two mode_a scenarios
-    # so the loop iterates only on the SetHead-mode-B path (scenario 2,
-    # depth ≥ retained changeset window). Used when narrowing to
+    # SKIP_SCENARIO_3=1 leaves the loop with nothing to do, so the leg runs
+    # only its two leg-start probes. Used when narrowing to
     # mode-B failures without spending time on mode-C/D regen paths.
     if [[ "${SKIP_SCENARIO_3:-0}" == "1" ]]; then
         continue
