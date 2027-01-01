@@ -653,6 +653,14 @@ func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64)
 // from the cross-block incremental accumulator.
 func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pendingBlock) {
 	req := pb.req
+	aT0 := time.Now()
+	var aVM, aAmb, aSeed, aCkpt, aRoot time.Duration
+	if logNpPhases {
+		defer func() {
+			cc.logger.Info("[np-phase] ahead-split", "blk", req.blockNum, "total", time.Since(aT0),
+				"newvm", aVM, "ambiguous", aAmb, "seedRemovals", aSeed, "checkpoint", aCkpt, "root", aRoot)
+		}()
+	}
 	br := &blockResult{
 		BlockNum:  req.blockNum,
 		BlockHash: req.blockHash,
@@ -666,6 +674,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	}
 	vm := state.NewVersionMap(req.bal)
 	vm.SetBaseTxNum(req.firstTxNum)
+	aVM = time.Since(aT0)
 	eip161Enabled := req.blockNum != 0 && cc.chainConfig.IsEIP161Enabled(req.blockNum)
 	isAura := cc.chainConfig.Aura != nil
 	base := newMemoAccountReader(cc.asOfReader.dr.StateReaderAt(req.firstTxNum))
@@ -676,19 +685,25 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		pb.mode = calcModeIncremental
 		return
 	}
+	aAmb = time.Since(aT0) - aVM
 	if err := vm.SeedEmptyRemovals(eip161Enabled, isAura, base); err != nil {
 		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
 		return
 	}
+	aSeed = time.Since(aT0) - aVM - aAmb
 	// A block straddling an unfrozen step edge must checkpoint at that edge, else
 	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
 	// compute-ahead do this mid-block.
+	aCk0 := time.Now()
 	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
 	if err != nil {
 		fail(err)
 		return
 	}
+	aCkpt = time.Since(aCk0)
+	aR0 := time.Now()
 	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, targetOf(br))
+	aRoot = time.Since(aR0)
 	if err != nil {
 		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
 		return

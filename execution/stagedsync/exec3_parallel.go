@@ -1331,11 +1331,15 @@ func (pe *parallelExecutor) startBlock(be *blockExecutor) error {
 			reader = state.NewHistoryReaderV3WithSharedDomains(pe.applyTx, pe.domainsRead(), blockStartTxNum)
 		}
 		base := pe.prevBlockBase(reader, be.blockNum)
+		sT0 := time.Now()
 		if err := be.blockState.SeedEmptyRemovals(
 			be.blockNum != 0 && pe.cfg.chainConfig.IsEIP161Enabled(be.blockNum),
 			pe.cfg.chainConfig.Aura != nil,
 			base); err != nil {
 			return fmt.Errorf("seed EIP-161 removals of block %d: %w", be.blockNum, err)
+		}
+		if logNpPhases {
+			pe.logger.Info("[np-phase] exec-seed", "blk", be.blockNum, "seedRemovals", time.Since(sT0), "sinceBegin", time.Since(be.begin))
 		}
 	}
 	if be.execStarted.IsZero() {
@@ -2552,8 +2556,13 @@ func (be *blockExecutor) sendResult(ctx context.Context, r applyResult, mustDeli
 }
 
 func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasPool, accessList types.BlockAccessList, consumers *resultStream, profile bool, exhausted *ErrLoopExhausted) *blockExecutor {
+	nT0 := time.Now()
 	blockState := state.NewBlockState(accessList)
+	nVM := time.Since(nT0)
 	blockState.SeedAddresses()
+	if logNpPhases && len(accessList) > 0 {
+		log.Info("[np-phase] exec-newvm", "blk", blockNum, "newvm", nVM, "seedAddresses", time.Since(nT0)-nVM)
+	}
 	be := &blockExecutor{
 		blockNum:            blockNum,
 		blockHash:           blockHash,
