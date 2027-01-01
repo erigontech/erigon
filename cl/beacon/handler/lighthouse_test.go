@@ -27,6 +27,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -34,29 +35,31 @@ import (
 
 type participationForkChoice struct {
 	*mock_services.ForkChoiceStorageMock
-	validators *solid.ValidatorSet
-	current    *solid.ParticipationBitList
+	validators        *solid.ValidatorSet
+	current, previous *solid.ParticipationBitList
 }
 
 func (f *participationForkChoice) TotalActiveBalance(common.Hash) (uint64, bool) {
-	return 64, true
+	return 224, true
 }
 
-func (f *participationForkChoice) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {
-	return f.validators, nil
-}
-
-func (f *participationForkChoice) GetCurrentParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return f.current, nil
-}
-
-func (f *participationForkChoice) GetPreviousParticipationIndicies(common.Hash) (*solid.ParticipationBitList, error) {
-	return solid.NewParticipationBitList(f.validators.Length(), f.validators.Length()), nil
+func (f *participationForkChoice) GetStateAtBlockRoot(common.Hash) (*state.CachingBeaconState, error) {
+	if f.validators == nil {
+		return nil, nil
+	}
+	st := state.New(&clparams.MainnetBeaconConfig)
+	st.SetValidatorSet(f.validators)
+	if f.current != nil {
+		st.SetVersion(clparams.BellatrixVersion)
+		st.SetCurrentEpochParticipation(f.current)
+		st.SetPreviousEpochParticipation(f.previous)
+	}
+	return st, nil
 }
 
 func TestLighthouseValidatorInclusionGlobalCachesOnlyHistoricalStates(t *testing.T) {
 	_, _, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), false)
-	store := &participationForkChoice{ForkChoiceStorageMock: fcu, validators: solid.NewValidatorSet(1)}
+	store := &participationForkChoice{ForkChoiceStorageMock: fcu, validators: solid.NewValidatorSet(1), previous: solid.NewParticipationBitList(1, 1)}
 	validator := solid.NewValidator()
 	validator.SetEffectiveBalance(32)
 	store.validators.Append(validator)

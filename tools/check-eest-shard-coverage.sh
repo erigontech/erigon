@@ -137,6 +137,11 @@ else
 	echo "==== witness check SKIPPED (index not found: $witness_index) ===="
 fi
 echo
+rlp_regexes=$(hive_consumer_regexes eest_stable consume-rlp)
+test_rows "$stable_index" blockchain_test consume-rlp | check_partition "hive stable consume-rlp (sim-limit)" blockchain_test \
+	"$rlp_regexes
+outside-rlp=^(?!.*(eip2930_access_list|eip4844_blobs))" || rc=1
+echo
 for sim in consume-enginex consume-wirex; do
 	test_rows "$stable_index" blockchain_test_engine_x "$sim" | check_partition "hive stable $sim (sim-limit)" blockchain_test_engine_x "$(hive_consumer_regexes eest_stable "$sim")" || rc=1
 	echo

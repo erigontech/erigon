@@ -205,9 +205,8 @@ func TestWriteColumnSidecarsBatchWiderThanAPackHeaderStaysLoose(t *testing.T) {
 
 	require.NoError(t, storage.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(batchTestSlot, 0, 1)))
 
-	impl := storage.(*dataColumnStorageImpl)
-	_, first := impl.path(batchTestSlot, root, 0)
-	_, second := impl.path(batchTestSlot, root, 1)
+	_, first := storage.path(batchTestSlot, root, 0)
+	_, second := storage.path(batchTestSlot, root, 1)
 	require.ElementsMatch(t, []string{first, second}, listFiles(t, fs))
 	packsExist, err := afero.DirExists(fs, path.Dir(testPackFile(batchTestSlot, root)))
 	require.NoError(t, err)

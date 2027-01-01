@@ -16,7 +16,17 @@
 
 package mdbx
 
+import "testing"
+
 func RoTxPoolLen(db *MdbxKV) int { return db.roTxPool.Len() }
+
+var ReadaheadFits = readaheadFits
+
+func SetPageCacheMemory(t *testing.T, memory uint64) {
+	saved := pageCacheMemory
+	t.Cleanup(func() { pageCacheMemory = saved })
+	pageCacheMemory = func() uint64 { return memory }
+}
 
 func ScannedSpaceDirty(tx *MdbxTx) (uint64, error) {
 	info, err := tx.tx.Info(true)

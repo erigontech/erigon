@@ -156,6 +156,8 @@ const (
 	// a code write or delete dropped while the account's code hash changed.
 	CodeHash Check = "CodeHash"
 
+	CodeHashLatest Check = "CodeHashLatest"
+
 	// StorageOfAbsentAccount verifies that an account absent before a txNum of the accounts
 	// history files has no storage as of that txNum. Catches a destroyed account whose storage
 	// history misses the wipe in the destroying tx.
@@ -171,7 +173,7 @@ var FastChecks = []Check{
 }
 
 var (
-	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinStateReplay, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount}
+	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinStateReplay, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, CodeHashLatest, StorageOfAbsentAccount}
 	DeprecatedChecks = []Check{
 		CommitmentKvDeref, // StateVerify - will overcome
 		StateProgress,

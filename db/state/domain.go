@@ -793,9 +793,14 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 		g := dt.reusableReader(i)
 		g.SetProbe(dt.probe)
 		g.Reset(offset)
-
+		if !g.HasNext() {
+			return nil, false, 0, fmt.Errorf("key not found at offset %d in %s", offset, g.FileName())
+		}
 		if g.MatchCmp(filekey) != 0 { // MPH false-positives protection
 			return nil, false, 0, nil
+		}
+		if !g.HasNext() {
+			return nil, false, 0, fmt.Errorf("val not found for key %x in %s", filekey, g.FileName())
 		}
 		v, _ := g.Next(buf[:0])
 		return v, true, 0, nil
@@ -821,8 +826,14 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 		}
 		g := dt.reusableReader(i)
 		g.Reset(offset)
+		if !g.HasNext() {
+			return 0, false, fmt.Errorf("key not found at offset %d in %s", offset, g.FileName())
+		}
 		if g.MatchCmp(filekey) != 0 {
 			return 0, false, nil
+		}
+		if !g.HasNext() {
+			return 0, false, fmt.Errorf("val not found for key %x in %s", filekey, g.FileName())
 		}
 		return g.PeekSize(), true, nil
 	}
@@ -1673,12 +1684,12 @@ func (dt *DomainRoTx) GetLatestValSize(key []byte, roTx kv.Tx) (size int, found 
 	return dt.getLatestFromFilesValSize(key, 0)
 }
 
-// Returns the first txNum from available history
+// HistoryStartFrom returns the first txNum from available history: with history files it is HistoryCoverageStart.
 func (dt *DomainRoTx) HistoryStartFrom(tx kv.Tx) (uint64, error) {
 	if len(dt.ht.files) == 0 { // if no history files, check in MDBX
 		return dt.ht.h.minTxNumInDB(tx)
 	}
-	return dt.ht.files[0].startTxNum, nil
+	return dt.HistoryCoverageStart(), nil
 }
 
 // HistoryCoverageStart returns the first txNum the domain's history covers, as

@@ -118,6 +118,10 @@ integration stage_exec
 # Option 2 is good 
 ```
 
+## Verify a v3 commitment history record
+
+`integration commitment verify --history` samples one point in each history file, and `--asof` accepts other comma-separated txNums to check.
+
 ## How to re-gen CommitmentDomain
 
 ```sh

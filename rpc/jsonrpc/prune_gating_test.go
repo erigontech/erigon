@@ -96,6 +96,8 @@ type pruneGatingAPIs struct {
 	trace   *TraceAPIImpl
 	// rwDB lets a test remove data the stored prune mode only claims is gone.
 	rwDB kv.TemporalRwDB
+	// tester builds more APIs over the same node, with empty caches.
+	tester *execmoduletester.ExecModuleTester
 }
 
 type pruneGatingRef struct {
@@ -309,6 +311,9 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"erigon_getBlockByTimestamp", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.erigon.GetBlockByTimestamp(ctx, rpc.Timestamp(ref.time), false)
 	}},
+	{"erigon_getBalanceChangesInBlock", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.erigon.GetBalanceChangesInBlock(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true))
+	}},
 	// The base-fee and gas-used series come from headers alone. Reward percentiles are
 	// computed from the transactions of each block weighted by the gas used their
 	// receipts report, which is read from the tiny-receipt history rather than the
@@ -474,6 +479,14 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	{"ots_hasCode", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.ots.HasCode(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
+	{"ots_getTransactionBySenderAndNonce", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		// Every block but the empty one holds one transaction of testAddr.
+		nonce := ref.num - 1
+		if ref.num > pruneGatingEmptyBlockIdx+1 {
+			nonce--
+		}
+		return apis.ots.GetTransactionBySenderAndNonce(ctx, testAddr, nonce)
+	}},
 }
 
 // pruneGatingCallArgs is a plain transfer, the cheapest call that still reads the
@@ -626,7 +639,7 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.ErrorIs(t, err, state.ErrPruned)
 							// The witness entry calls the resolution step, not the endpoint that
 							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "erigon_") || strings.HasPrefix(ep.name, "ots_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {
@@ -824,6 +837,7 @@ func newPruneGatingAPIs(m *execmoduletester.ExecModuleTester) pruneGatingAPIs {
 	apis.overlay = NewOverlayAPI(otsBase, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, apis.ots)
 	apis.trace = NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	apis.rwDB = m.DB
+	apis.tester = m
 	return apis
 }
 
@@ -858,9 +872,10 @@ type prunedHistoryConfig struct {
 	receiptCache bool
 }
 
-// setupPhysicallyPrunedHistory retires state history on disk instead of only storing the
-// prune mode, which setupPruneGating deliberately does not do. Files are built as finality
-// advances, so the chain is PoS and the forkchoice is driven block by block.
+// setupPhysicallyPrunedHistory retires history files on disk instead of only storing the
+// prune mode, which setupPruneGating deliberately does not do. A mode that keeps all state
+// history must retire the receipt cache. Files are built as finality advances, so the
+// chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
 	ctx := t.Context()
@@ -916,9 +931,13 @@ func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneG
 	require.NoError(t, tx.Commit())
 
 	old := c.Blocks[prunedHistoryOldBlockIdx]
-	requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
-	if cfg.receiptCache {
-		requirePersistedReceipts(t, m, old)
+	if cfg.mode.History.PruneTo(prunedHistoryChainLen) > 0 {
+		requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
+		if cfg.receiptCache {
+			requirePersistedReceipts(t, m, old)
+		}
+	} else {
+		requireRetiredAbove(t, m, kv.RCacheDomain, old.NumberU64())
 	}
 
 	ref := func(b *types.Block) pruneGatingRef {

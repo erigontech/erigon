@@ -17,11 +17,16 @@
 package mdbx_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -60,27 +65,118 @@ func BaseCaseDB(t *testing.T) kv.RwDB {
 }
 
 func TestChaindataReadahead(t *testing.T) {
-	tests := []struct {
-		name            string
+	path := t.TempDir()
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen().Close()
+	mdbx.SetPageCacheMemory(t, 1) // the database does not fit
+	for _, test := range []struct {
 		value           string
 		wantNoReadahead bool
 	}{
-		{name: "default", wantNoReadahead: false},
-		{name: "disabled", value: "false", wantNoReadahead: true},
-		{name: "enabled", value: "true", wantNoReadahead: false},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
+		{value: "", wantNoReadahead: true},
+		{value: "false", wantNoReadahead: true},
+		{value: "true", wantNoReadahead: false},
+	} {
+		t.Run("CHAINDATA_READAHEAD="+test.value, func(t *testing.T) {
 			t.Setenv("CHAINDATA_READAHEAD", test.value)
-			opts := mdbx.New(dbcfg.ChainDB, log.New())
-			require.Equal(t, test.wantNoReadahead, opts.HasFlag(mdbxgo.NoReadahead))
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+			t.Cleanup(db.Close)
+			require.Equal(t, test.wantNoReadahead, envHasNoReadahead(t, db))
 		})
 	}
 
 	t.Setenv("CHAINDATA_READAHEAD", "true")
 	opts := mdbx.New(dbcfg.TxPoolDB, log.New())
 	require.True(t, opts.HasFlag(mdbxgo.NoReadahead))
+}
+
+func envHasNoReadahead(t *testing.T, db kv.RwDB) bool {
+	t.Helper()
+	flags, err := db.(*mdbx.MdbxKV).Env().Flags()
+	require.NoError(t, err)
+	return flags&mdbxgo.NoReadahead != 0
+}
+
+func TestChaindataReadaheadDefaultFollowsDatabaseSize(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	path := t.TempDir()
+	open := func() kv.RwDB {
+		return mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+	}
+	open().Close()
+	st, err := os.Stat(filepath.Join(path, "mdbx.dat"))
+	require.NoError(t, err)
+	dbSize := uint64(st.Size())
+	require.NotZero(t, dbSize)
+
+	for _, tc := range []struct {
+		memory          uint64
+		wantNoReadahead bool
+	}{
+		{memory: 2 * dbSize, wantNoReadahead: false},
+		{memory: 2*dbSize - 1, wantNoReadahead: true},
+	} {
+		t.Run(fmt.Sprintf("memory %d, database %d", tc.memory, dbSize), func(t *testing.T) {
+			mdbx.SetPageCacheMemory(t, tc.memory)
+			db := open()
+			t.Cleanup(db.Close)
+			require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db))
+		})
+	}
+}
+
+func TestChaindataReadaheadAddFlagsWins(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).AddFlags(mdbxgo.NoReadahead).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db))
+}
+
+// An Accede open takes the mode flags of a writer in another process: in-process, the second open fails.
+func TestChaindataOpenLogShowsTheAccededReadahead(t *testing.T) {
+	if path := os.Getenv("MDBX_TEST_FIRST_WRITER"); path != "" {
+		t.Setenv("CHAINDATA_READAHEAD", "false")
+		db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+		defer db.Close()
+		fmt.Println("first writer open")
+		_, _ = io.ReadAll(os.Stdin) // hold the database until the parent closes stdin
+		return
+	}
+	path := t.TempDir()
+	firstWriter := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChaindataOpenLogShowsTheAccededReadahead$")
+	firstWriter.Env = append(os.Environ(), "MDBX_TEST_FIRST_WRITER="+path)
+	stdin, err := firstWriter.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := firstWriter.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, firstWriter.Start())
+	t.Cleanup(func() { stdin.Close(); _ = firstWriter.Wait() })
+	for lines := bufio.NewScanner(stdout); ; {
+		require.True(t, lines.Scan(), "the first writer exited before it opened the database")
+		if lines.Text() == "first writer open" {
+			break
+		}
+	}
+
+	t.Setenv("CHAINDATA_READAHEAD", "true")
+	var logs bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	db := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db), "an Accede writer takes the flags of the first writer")
+	require.Contains(t, logs.String(), "readaheadAllowed=false")
+}
+
+func TestReadaheadFits(t *testing.T) {
+	const gb = uint64(datasize.GB)
+	require.True(t, mdbx.ReadaheadFits(0, 16*gb), "a new database")
+	require.True(t, mdbx.ReadaheadFits(24*gb, 62*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 48*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 32*gb))
+	require.False(t, mdbx.ReadaheadFits(24*gb, 16*gb))
+	require.True(t, mdbx.ReadaheadFits(24*gb, 0), "unknown memory keeps readahead")
 }
 
 func BaseCase(t *testing.T) (kv.RwDB, kv.RwTx, kv.RwCursorDupSort) {
@@ -151,6 +247,77 @@ func TestSeekBothRange(t *testing.T) {
 	v, err = c.SeekBothRange([]byte("key3"), []byte("value3.2"))
 	require.NoError(t, err)
 	require.Equal(t, "value3.3", string(v))
+}
+
+func TestRangeWriteAtBound(t *testing.T) {
+	db := BaseCaseDB(t)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, key := range []byte{1, 3, 5} {
+			if err := tx.Put(kv.Sequence, []byte{key}, []byte{key}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.Range(kv.Sequence, nil, []byte{5}, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+
+	require.True(t, it.HasNext())
+	k, _, err := it.Next()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, k)
+	require.True(t, it.HasNext())
+	require.NoError(t, tx.Delete(kv.Sequence, []byte{3}))
+	require.False(t, it.HasNext())
+}
+
+func TestRangeReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Commit())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ro, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		from, to []byte
+		asc      order.By
+		want     []string
+	}{
+		{nil, nil, order.Asc, []string{"1.1", "1.3", "3.1", "3.3"}},
+		{[]byte("key1"), []byte("key3"), order.Asc, []string{"1.1", "1.3"}},
+		{[]byte("key2"), []byte("key1"), order.Desc, nil},
+		{[]byte("key1"), nil, order.Desc, []string{"1.3", "1.1"}},
+		{[]byte("key3"), []byte("key1"), order.Desc, []string{"3.3", "3.1"}},
+		{[]byte{0xff}, nil, order.Desc, []string{"3.3", "3.1", "1.3", "1.1"}},
+	} {
+		t.Run(fmt.Sprintf("%x/%t", tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.Range("Table", tc.from, tc.to, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, suffix := range tc.want {
+				require.True(t, it.HasNext())
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, "key"+suffix[:1], string(k))
+				require.Equal(t, "value"+suffix, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+
+	it, err := ro.Range("Table", nil, nil, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	cancel()
+	_, _, err = it.Next()
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestRange(t *testing.T) {
@@ -473,14 +640,14 @@ func TestRangeRwTxInterleavedWrite(t *testing.T) {
 	// Write to {3} - the key cursor is now sitting on.
 	// This triggers MDBX copy-on-write page operations that would invalidate a
 	// stored raw nextK pointer (the bug before using cursor.Current()).
-	require.NoError(t, tx.Put(table, []byte{3}, []byte{31}))
+	require.NoError(t, tx.Put(table, []byte{3}, []byte("a longer value")))
 
 	// Iterator must survive the write and reflect the updated value.
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
 	require.NoError(t, err)
 	require.Equal(t, []byte{3}, k)
-	require.Equal(t, []byte{31}, v)
+	require.Equal(t, []byte("a longer value"), v)
 
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
@@ -1311,27 +1478,13 @@ func TestMdbxWithSyncBytes(t *testing.T) {
 	t.Cleanup(db.Close)
 }
 
-func TestAutoRemove(t *testing.T) {
-	logger := log.New()
+func TestInMemRemovesFilesOnClose(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).MustOpen()
+	dbPath := db.(*mdbx.MdbxKV).Path()
 
-	t.Run("autoRemove enabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(true).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.NoDirExists(t, dbPath)
-	})
-	t.Run("autoRemove disabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(false).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.DirExists(t, dbPath)
-	})
+	require.DirExists(t, dbPath)
+	db.Close()
+	require.NoDirExists(t, dbPath)
 }
 
 func TestTxnDpLimitFromRealPageSize(t *testing.T) {
@@ -1766,4 +1919,29 @@ func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
 	require.NoError(t, rw.Commit())
 	require.Positive(t, size.GetValueUint64())
 	require.Positive(t, limit.GetValueUint64())
+}
+
+func TestTxnDpLimitNotBelowLibmdbxMinimum(t *testing.T) {
+	path := t.TempDir()
+	logger := log.New()
+	const dirtySpace = uint64(256*datasize.MB) / 42 // automatic budget under a 256 MiB memory limit
+	const libmdbxMinTxnDpLimit = 128
+
+	open := func(requestedPageSize datasize.ByteSize) kv.RwDB {
+		db, err := mdbx.New(dbcfg.ConsensusDB, logger).Path(path).
+			PageSize(requestedPageSize).DirtySpace(dirtySpace).Open(t.Context())
+		require.NoError(t, err)
+		return db
+	}
+
+	db := open(64 * datasize.KB)
+	db.Close()
+
+	db = open(4 * datasize.KB)
+	defer db.Close()
+	require.Equal(t, 64*datasize.KB, db.PageSize())
+
+	dpLimit, err := db.(*mdbx.MdbxKV).Env().GetOption(mdbxgo.OptTxnDpLimit)
+	require.NoError(t, err)
+	require.Equal(t, uint64(libmdbxMinTxnDpLimit), dpLimit)
 }

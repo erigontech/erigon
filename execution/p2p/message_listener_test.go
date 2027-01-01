@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"errors"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -58,7 +59,7 @@ func expectPeerStream(t *testing.T, client *direct.MockSentryClient) *libsentry.
 }
 
 func TestPeerTrackerFailedReconnect(t *testing.T) {
-	for _, failure := range []string{"SetStatus", "PeerEvents", "Recv"} {
+	for _, failure := range []string{"SetStatus", "PeerEvents", "Recv", "Malformed"} {
 		t.Run(failure, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				test := newMessageListenerTest(t)
@@ -74,14 +75,13 @@ func TestPeerTrackerFailedReconnect(t *testing.T) {
 					client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
 				case "Recv":
 					expectPeerStream(t, client).Err(unavailable)
-				default:
+				case "PeerEvents":
 					client.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, unavailable)
 				}
 				client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
-				expectPeerStream(t, client)
+				replacement := expectPeerStream(t, client)
 				tracker := NewPeerTracker(test.logger, test.messageListener)
-				done := make(chan error, 1)
-				go func() { done <- tracker.Run(test.ctx) }()
+				startTracker(t, tracker)
 				peer := PeerIdFromUint64(1)
 				require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}))
 				synctest.Wait()
@@ -94,14 +94,145 @@ func TestPeerTrackerFailedReconnect(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				synctest.Wait()
 				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+				if failure == "Malformed" {
+					id := peer.H512()
+					id.Lo.Hi = nil
+					require.NoError(t, replacement.Send(&sentryproto.PeerEvent{PeerId: id}))
+					synctest.Wait()
+				}
 				time.Sleep(4499 * time.Millisecond)
 				synctest.Wait()
 				assert.Equal(t, []*PeerId{peer}, tracker.ListPeers())
 				time.Sleep(time.Millisecond)
 				synctest.Wait()
 				require.Empty(t, tracker.ListPeers(), "a silent stream cannot extend the grace period")
-				test.ctxCancel()
-				require.ErrorIs(t, <-done, context.Canceled)
+			})
+		})
+	}
+}
+
+func TestPeerTrackerReplayKeepsPeerVisible(t *testing.T) {
+	test := newMessageListenerTest(t)
+	defer test.ctxCancel()
+	first := expectPeerStream(t, test.sentryClient)
+	peer := PeerIdFromUint64(1)
+	connect := &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}
+	lost := errors.New("stream lost")
+	finished := make(chan struct{})
+	// Even a burst of replacements should leave only the current expiry waiter.
+	before := runtime.NumGoroutine()
+	remaining := 2000
+	test.sentryClient.EXPECT().PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+		func(ctx context.Context, _ *sentryproto.PeerEventsRequest, _ ...grpc.CallOption) (sentryproto.Sentry_PeerEventsClient, error) {
+			server, stream := libsentry.NewSentryStream[*sentryproto.PeerEvent](ctx)
+			if remaining == 0 {
+				close(finished)
+				return stream, nil
+			}
+			remaining--
+			if err := server.Send(connect); err != nil {
+				return nil, err
+			}
+			server.Err(lost)
+			return stream, nil
+		}).AnyTimes()
+	test.mockSentryStreams()
+	tracker := NewPeerTracker(test.logger, test.messageListener)
+	startTracker(t, tracker)
+
+	require.NoError(t, first.Send(connect))
+	require.Eventually(t, func() bool { return len(tracker.ListPeers()) == 1 }, 5*time.Second, time.Millisecond)
+	first.Err(lost)
+	timeout := time.After(10 * time.Second)
+	for {
+		select {
+		case <-finished:
+			require.Equal(t, []*PeerId{peer}, tracker.ListPeers())
+			require.Eventually(t, func() bool { return runtime.NumGoroutine()-before < 100 }, time.Second, time.Millisecond, "replaced waiters were not released")
+			return
+		case <-timeout:
+			t.Fatal("peer replay did not finish")
+		default:
+			if len(tracker.ListPeers()) == 0 {
+				t.Fatal("peer disappeared between withdrawal and replay")
+			}
+		}
+	}
+}
+
+func TestPeerTrackerColdStartWithOfflineSentry(t *testing.T) {
+	for name, offlineLast := range map[string]bool{"offline first": false, "offline last": true} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				test := newMessageListenerTest(t)
+				defer test.ctxCancel()
+				offline := direct.NewMockSentryClient(gomock.NewController(t))
+				offline.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*sentryproto.HandShakeReply, error) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}).Times(2)
+				client := test.sentryClient
+				client.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil).AnyTimes()
+				client.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
+				events := expectPeerStream(t, client)
+				replies, stream := libsentry.NewSentryStream[*sentryproto.InboundMessage](test.ctx)
+				client.EXPECT().Messages(gomock.Any(), gomock.Any(), gomock.Any()).Return(stream, nil)
+
+				listener := test.messageListener
+				sources := []sentryproto.SentryClient{offline, client}
+				if offlineLast {
+					sources[0], sources[1] = sources[1], sources[0]
+				}
+				listener.sentryClient = libsentry.NewSentryMultiplexer(sources)
+				listener.peerPenalizer = NewPeerPenalizer(listener.sentryClient)
+				offline.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					})
+				badPeer := PeerIdFromUint64(2)
+				// Hold the healthy kick open through the burst so all ten calls overlap.
+				release := make(chan struct{})
+				defer close(release)
+				client.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+					func(_ context.Context, r *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+						assert.Equal(t, badPeer, PeerIdFromH512(r.PeerId))
+						<-release
+						return &emptypb.Empty{}, nil
+					})
+				tracker := NewPeerTracker(test.logger, listener)
+				received := make(chan uint64, 1)
+				defer listener.RegisterBlockHeadersObserver(func(msg *DecodedInboundMessage[*eth.BlockHeadersPacket66]) {
+					received <- msg.Decoded.RequestId
+				})()
+				test.start()
+				startTracker(t, tracker)
+				peer := PeerIdFromUint64(1)
+				require.NoError(t, events.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}))
+				synctest.Wait()
+				require.Equal(t, []*PeerId{peer}, tracker.ListPeersMayHaveBlockNum(100))
+				sendReply := func(id uint64) {
+					t.Helper()
+					require.NoError(t, replies.Send(&sentryproto.InboundMessage{
+						Id: sentryproto.MessageId_BLOCK_HEADERS_66, PeerId: peer.H512(),
+						Data: newMockBlockHeadersPacket66Bytes(t, id, 1),
+					}))
+				}
+				sendReply(7)
+				synctest.Wait()
+				require.Len(t, received, 1, "an offline sentry must not block replies from the connected peer")
+				require.Equal(t, uint64(7), <-received)
+
+				for range 10 {
+					require.NoError(t, replies.Send(&sentryproto.InboundMessage{
+						Id: sentryproto.MessageId_BLOCK_HEADERS_66, PeerId: badPeer.H512(), Data: []byte{0xc1},
+					}))
+				}
+				sendReply(8)
+				synctest.Wait()
+				require.Len(t, received, 1, "healthy reply must arrive before the first penalty times out")
+				require.Equal(t, uint64(8), <-received)
 			})
 		})
 	}
@@ -118,14 +249,12 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		other := expectPeerStream(t, test.sentryClient)
 		for _, c := range []*direct.MockSentryClient{offline, test.sentryClient} {
 			c.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil).AnyTimes()
-			c.EXPECT().MarkDisconnected().AnyTimes()
 		}
 		offline.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil)
 		offline.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, status.Error(codes.Unavailable, "offline")).MinTimes(1)
 		test.sentryClient.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
 		pt := NewPeerTracker(test.logger, test.messageListener)
-		done := make(chan error, 1)
-		go func() { done <- pt.Run(test.ctx) }()
+		startTracker(t, pt)
 		gone, shared, keep := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
 		connect := func(id *PeerId) *sentryproto.PeerEvent {
 			return &sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: id.H512()}
@@ -168,8 +297,6 @@ func TestPeerTrackerKeepsHealthySentry(t *testing.T) {
 		require.NoError(t, other.Send(connect(keep)))
 		synctest.Wait()
 		require.ElementsMatch(t, []*PeerId{shared, keep}, pt.ListPeersMayHaveBlockNum(100))
-		test.ctxCancel()
-		require.ErrorIs(t, <-done, context.Canceled)
 	})
 }
 
@@ -232,6 +359,9 @@ func TestPeerTrackerStreamObserverPanic(t *testing.T) {
 			synctest.Wait()
 		}
 		require.Equal(t, 3, calls, "replacement callback must be able to unregister itself")
+		sendConnections(t, second, PeerIdFromUint64(2))
+		synctest.Wait()
+		require.Equal(t, 3, calls, "no callbacks after unregister")
 	})
 }
 
@@ -244,8 +374,7 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 		second := expectPeerStream(t, test.sentryClient)
 		test.mockSentryStreams()
 		tracker := NewPeerTracker(test.logger, test.messageListener)
-		done := make(chan error, 1)
-		go func() { done <- tracker.Run(test.ctx) }()
+		startTracker(t, tracker)
 		keep, gone := PeerIdFromUint64(1), PeerIdFromUint64(2)
 		for _, peer := range []*PeerId{keep, gone} {
 			require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: peer.H512()}))
@@ -261,14 +390,15 @@ func testPeerTrackerStreamReplay(t *testing.T, end func(*libsentry.SentryStreamS
 		time.Sleep(3 * time.Second)
 		synctest.Wait()
 		require.ElementsMatch(t, []*PeerId{keep, gone}, tracker.ListPeers())
+		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: 99, PeerId: keep.H512()}))
+		synctest.Wait()
+		require.ElementsMatch(t, []*PeerId{keep, gone}, tracker.ListPeers())
 		require.NoError(t, second.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: keep.H512()}))
 		synctest.Wait()
 		time.Sleep(11 * time.Second) // An old expiry must not clear the new stream.
 		synctest.Wait()
 		require.Equal(t, []*PeerId{keep}, tracker.ListPeers())
 		require.Empty(t, tracker.ListPeersMayHaveBlockNum(100))
-		test.ctxCancel()
-		require.ErrorIs(t, <-done, context.Canceled)
 	})
 }
 
@@ -446,16 +576,19 @@ func TestMessageListenerPenalizesMalformedListEnvelope(t *testing.T) {
 		{"extra field after payload", sentryproto.MessageId_BLOCK_ACCESS_LISTS_71, []byte{0xc3, 1, 0xc0, 0x80}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			test := newMessageListenerTest(t)
-			defer test.ctxCancel()
-			peerId := PeerIdFromUint64(1)
-			mockExpectPenalizePeer(t, test.sentryClient, peerId)
-			err := test.messageListener.notifyListResponse(t.Context(), &sentryproto.InboundMessage{
-				Id:     tc.id,
-				PeerId: peerId.H512(),
-				Data:   tc.data,
+			synctest.Test(t, func(t *testing.T) {
+				test := newMessageListenerTest(t)
+				defer test.ctxCancel()
+				peerId := PeerIdFromUint64(1)
+				mockExpectPenalizePeer(t, test.sentryClient, peerId)
+				err := test.messageListener.notifyListResponse(t.Context(), &sentryproto.InboundMessage{
+					Id:     tc.id,
+					PeerId: peerId.H512(),
+					Data:   tc.data,
+				})
+				require.True(t, rlp.IsInvalidRLPError(err))
+				synctest.Wait()
 			})
-			require.True(t, rlp.IsInvalidRLPError(err))
 		})
 	}
 }
@@ -734,4 +867,418 @@ func mockExpectPenalizePeer(t *testing.T, sentryClient *direct.MockSentryClient,
 			return &emptypb.Empty{}, nil
 		}).
 		Times(1)
+}
+
+func TestPenaltyDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		release := make(chan struct{})
+		defer close(release)
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-release // The in-process server may ignore cancellation.
+				return &emptypb.Empty{}, nil
+			})
+		result := make(chan error, 1)
+		go func() {
+			err := &ErrTooManyHeaders{}
+			f := NewPenalizingFetcher(test.logger, nil, test.messageListener.peerPenalizer)
+			result <- f.maybePenalize(test.ctx, PeerIdFromUint64(1), err, err)
+		}()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		select {
+		case err := <-result:
+			require.NotErrorIs(t, err, context.DeadlineExceeded)
+			require.ErrorContains(t, err, "penalty failed")
+			var invalid *ErrTooManyHeaders
+			require.ErrorAs(t, err, &invalid)
+		default:
+			t.Fatal("fetcher is still waiting for the direct sentry")
+		}
+	})
+}
+
+func TestPenaltyFailureDoesNotCancelSibling(t *testing.T) {
+	for _, directMux := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			first, second := direct.NewMockSentryClient(gomock.NewController(t)), direct.NewMockSentryClient(gomock.NewController(t))
+			offline, refused := errors.New("offline"), errors.New("kick refused")
+			first.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil, offline)
+			second.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+					time.Sleep(5 * time.Millisecond)
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return nil, refused
+				})
+			mux := libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{first, second})
+			var err error
+			if directMux {
+				_, err = mux.PenalizePeer(t.Context(), &sentryproto.PenalizePeerRequest{PeerId: PeerIdFromUint64(1).H512(), Penalty: sentryproto.PenaltyKind_Kick})
+			} else {
+				err = NewPeerPenalizer(mux).Penalize(t.Context(), PeerIdFromUint64(1))
+			}
+			require.ErrorIs(t, err, offline)
+			require.ErrorIs(t, err, refused)
+		})
+	}
+}
+
+func TestReplayObserverSources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		a, b, stalled := test.sentryClient, direct.NewMockSentryClient(gomock.NewController(t)), direct.NewMockSentryClient(gomock.NewController(t))
+		stalled.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*sentryproto.HandShakeReply, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+		for _, c := range []*direct.MockSentryClient{a, b} {
+			c.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil).AnyTimes()
+			c.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil).AnyTimes()
+		}
+		first, next, other := expectPeerStream(t, a), expectPeerStream(t, a), expectPeerStream(t, b)
+		test.messageListener.sentryClient = libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{a, b, stalled})
+		peers := make(map[PeerId]bool)
+		defer test.messageListener.RegisterPeerEventObserver(func(e *sentryproto.PeerEvent) {
+			id := *PeerIdFromH512(e.PeerId)
+			if e.EventId == sentryproto.PeerEvent_Connect {
+				peers[id] = true
+			} else {
+				delete(peers, id)
+			}
+		}, WithReplayConnected(test.ctx, func(remaining map[PeerId]int) {
+			for id := range peers {
+				if remaining[id] == 0 {
+					delete(peers, id)
+				}
+			}
+		}))()
+		shared, gone, fresh := PeerIdFromUint64(1), PeerIdFromUint64(2), PeerIdFromUint64(3)
+		sendConnections(t, first, shared, gone)
+		sendConnections(t, other, shared)
+		synctest.Wait()
+		require.Len(t, peers, 2)
+		require.NoError(t, first.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect, PeerId: shared.H512()}))
+		synctest.Wait()
+		require.True(t, peers[*shared])
+		first.Close()
+		time.Sleep(5 * time.Second)
+		sendConnections(t, next, fresh)
+		synctest.Wait()
+		require.Equal(t, map[PeerId]bool{*shared: true, *fresh: true}, peers)
+	})
+}
+
+func sendConnections(t *testing.T, stream *libsentry.SentryStreamS[*sentryproto.PeerEvent], ids ...*PeerId) {
+	t.Helper()
+	for _, id := range ids {
+		require.NoError(t, stream.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Connect, PeerId: id.H512()}))
+	}
+}
+
+func TestPenaltyBounds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		p := test.messageListener.peerPenalizer
+		release := make(chan struct{})
+		defer close(release)
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-release
+				return &emptypb.Empty{}, nil
+			}).Times(maxPendingPenalties)
+		for i := range maxPendingPenalties {
+			p.penalizeAsync(test.ctx, PeerIdFromUint64(uint64(i)), test.logger)
+		}
+		synctest.Wait()
+		// Waiting for a slot must respect the caller's shorter deadline.
+		ctx, cancel := context.WithTimeout(test.ctx, 50*time.Millisecond)
+		defer cancel()
+		started := time.Now()
+		require.ErrorIs(t, p.Penalize(ctx, PeerIdFromUint64(0)), context.DeadlineExceeded)
+		require.Equal(t, 50*time.Millisecond, time.Since(started))
+		time.Sleep(time.Second)
+		synctest.Wait()
+		// A timed-out call still owns its slot until the local sentry actually returns.
+		require.ErrorIs(t, p.Penalize(test.ctx, PeerIdFromUint64(maxPendingPenalties)), context.DeadlineExceeded)
+	})
+}
+
+func TestPenaltyCallsHaveIndependentCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		p := test.messageListener.peerPenalizer
+		peer := PeerIdFromUint64(1)
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				select {
+				case <-time.After(20 * time.Millisecond):
+					return &emptypb.Empty{}, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}).Times(2)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first, second := make(chan error, 1), make(chan error, 1)
+		go func() { first <- p.Penalize(ctx, peer) }()
+		synctest.Wait()
+		go func() { second <- p.Penalize(t.Context(), peer) }()
+		synctest.Wait()
+		cancel()
+		require.ErrorIs(t, <-first, context.Canceled)
+		require.NoError(t, <-second)
+	})
+}
+
+func TestBALPenalizesAllRespondingPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		const total = 100
+		kicked := make(chan PeerId, total)
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(_ context.Context, r *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				time.Sleep(20 * time.Millisecond)
+				kicked <- *PeerIdFromH512(r.PeerId)
+				return &emptypb.Empty{}, nil
+			}).Times(total)
+		f := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), test.messageListener.peerPenalizer, NewPeerTracker(test.logger, nil))
+		peers := make([]PeerId, total)
+		for i := range peers {
+			peers[i] = *PeerIdFromUint64(uint64(i + 1))
+		}
+		f.Penalize(t.Context(), peers)
+		require.Len(t, kicked, total)
+		got := make([]PeerId, total)
+		for i := range got {
+			got[i] = <-kicked
+		}
+		require.ElementsMatch(t, peers, got)
+	})
+}
+
+type excessHeadersFetcher struct{ Fetcher }
+
+func (excessHeadersFetcher) FetchHeaders(context.Context, uint64, uint64, *PeerId, ...FetcherOption) (FetcherResponse[[]*types.Header], error) {
+	return FetcherResponse[[]*types.Header]{}, &ErrTooManyHeaders{requested: 2, received: 3}
+}
+
+func TestPenaltyTimeoutKeepsRespondingPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+		tr := NewPeerTracker(test.logger, nil)
+		peer := PeerIdFromUint64(1)
+		tr.PeerConnected(peer)
+		f := NewTrackingFetcher(NewPenalizingFetcher(test.logger, excessHeadersFetcher{}, test.messageListener.peerPenalizer), tr)
+		_, err := f.FetchHeaders(t.Context(), 10, 12, peer)
+		require.ErrorAs(t, err, new(*ErrTooManyHeaders))
+		require.Equal(t, []*PeerId{peer}, tr.ListPeersMayHaveBlockNum(10))
+	})
+}
+
+func TestAsyncPenaltyAcrossReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		slow := direct.NewMockSentryClient(gomock.NewController(t))
+		listener := test.messageListener
+		p := NewPeerPenalizer(libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{test.sentryClient, slow}))
+		listener.peerPenalizer = p
+		stream := expectPeerStream(t, test.sentryClient)
+		test.mockSentryStreams()
+		startTracker(t, NewPeerTracker(test.logger, listener))
+		peer := PeerIdFromUint64(1)
+		var kicks, expired atomic.Int32
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				kicks.Add(1)
+				return &emptypb.Empty{}, nil
+			}).Times(5)
+		slow.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-ctx.Done()
+				expired.Add(1)
+				return nil, ctx.Err()
+			}).Times(3)
+		sendConnections(t, stream, peer)
+		synctest.Wait()
+		p.penalizeAsync(test.ctx, peer, test.logger)
+		synctest.Wait()
+		require.Equal(t, int32(1), kicks.Load())
+		// Messages and tracker events arrive on independent streams.
+		time.Sleep(penaltyTimeout / 4)
+		p.penalizeAsync(test.ctx, peer, test.logger)
+		synctest.Wait()
+		require.Equal(t, int32(2), kicks.Load(), "healthy sentry can kick before the tracker sees Connect")
+		require.NoError(t, stream.Send(&sentryproto.PeerEvent{EventId: sentryproto.PeerEvent_Disconnect, PeerId: peer.H512()}))
+		sendConnections(t, stream, peer)
+		synctest.Wait()
+		p.penalizeAsync(test.ctx, peer, test.logger)
+		synctest.Wait()
+		require.Equal(t, int32(3), kicks.Load())
+		time.Sleep(3 * penaltyTimeout / 4)
+		synctest.Wait()
+		require.Equal(t, int32(1), expired.Load())
+		p.penalizeAsync(test.ctx, peer, test.logger)
+		synctest.Wait()
+		require.Equal(t, int32(4), kicks.Load())
+		time.Sleep(penaltyTimeout / 4)
+		synctest.Wait()
+		require.Equal(t, int32(2), expired.Load(), "first timeout must leave the replacement token intact")
+		p.penalizeAsync(test.ctx, peer, test.logger)
+		synctest.Wait()
+		require.Equal(t, int32(5), kicks.Load())
+	})
+}
+
+func TestReplayResetKeepsSnapshotAndSurvivesExpiryPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		first := expectPeerStream(t, test.sentryClient)
+		next := expectPeerStream(t, test.sentryClient)
+		test.mockSentryStreams()
+		var snapshots []map[PeerId]int
+		var calls int
+		defer test.messageListener.RegisterPeerEventObserver(func(*sentryproto.PeerEvent) { calls++ }, WithReplayConnected(test.ctx, func(remaining map[PeerId]int) {
+			snapshots = append(snapshots, remaining)
+			if len(snapshots) == 2 {
+				panic("expiry")
+			}
+		}))()
+		sendConnections(t, first, PeerIdFromUint64(1))
+		synctest.Wait()
+		require.Len(t, snapshots, 1)
+		require.Empty(t, snapshots[0])
+		first.Close()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		require.Len(t, snapshots, 2)
+		sendConnections(t, next, PeerIdFromUint64(2))
+		synctest.Wait()
+		require.Equal(t, 2, calls)
+	})
+}
+
+func TestIncompletePeerIDKeepsStream(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		stream := expectPeerStream(t, test.sentryClient)
+		test.mockSentryStreams()
+		tracker := NewPeerTracker(test.logger, test.messageListener)
+		startTracker(t, tracker)
+		bad := PeerIdFromUint64(9).H512()
+		bad.Lo.Hi = nil
+		require.NoError(t, stream.Send(&sentryproto.PeerEvent{PeerId: bad}))
+		sendConnections(t, stream, PeerIdFromUint64(1))
+		synctest.Wait()
+		require.Equal(t, []*PeerId{PeerIdFromUint64(1)}, tracker.ListPeers())
+	})
+}
+
+func TestPenaltyCapacityIsPerSentry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		slow := direct.NewMockSentryClient(gomock.NewController(t))
+		release := make(chan struct{})
+		defer close(release)
+		slow.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-release
+				return &emptypb.Empty{}, nil
+			}).Times(maxPendingPenalties)
+		var calls atomic.Int32
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				calls.Add(1)
+				return &emptypb.Empty{}, nil
+			}).Times(maxPendingPenalties + 2)
+		p := NewPeerPenalizer(libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{slow, test.sentryClient}))
+		for i := range maxPendingPenalties {
+			p.penalizeAsync(test.ctx, PeerIdFromUint64(uint64(i)), test.logger)
+		}
+		synctest.Wait()
+		time.Sleep(penaltyTimeout)
+		synctest.Wait()
+		p.penalizeAsync(test.ctx, PeerIdFromUint64(maxPendingPenalties), test.logger)
+		synctest.Wait()
+		require.ErrorIs(t, p.Penalize(test.ctx, PeerIdFromUint64(maxPendingPenalties+1)), context.DeadlineExceeded)
+		require.Equal(t, int32(maxPendingPenalties+2), calls.Load())
+	})
+}
+
+func TestBALPenalizesHealthySentryBeforeBatchDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		slow := direct.NewMockSentryClient(gomock.NewController(t))
+		slow.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *sentryproto.PenalizePeerRequest, _ ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}).Times(maxPendingPenalties)
+		const total = 100
+		var count atomic.Int32
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				count.Add(1)
+				return &emptypb.Empty{}, nil
+			}).Times(total)
+		p := NewPeerPenalizer(libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{slow, test.sentryClient}))
+		f := NewBALFetcher(test.logger, test.messageListener, NewMessageSender(test.sentryClient), p, NewPeerTracker(test.logger, nil))
+		peers := make([]PeerId, total)
+		for i := range peers {
+			peers[i] = *PeerIdFromUint64(uint64(i + 1))
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), penaltyTimeout)
+		defer cancel()
+		done := make(chan struct{})
+		go func() { defer close(done); f.Penalize(ctx, peers) }()
+		synctest.Wait()
+		assert.Equal(t, int32(total), count.Load(), "healthy sentry must finish before the shared deadline")
+		cancel()
+		<-done
+	})
+}
+
+func TestPlainObserverWithStalledSentry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		slow := direct.NewMockSentryClient(gomock.NewController(t))
+		slow.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(ctx context.Context, _ *emptypb.Empty, _ ...grpc.CallOption) (*sentryproto.HandShakeReply, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			})
+		c := test.sentryClient
+		c.EXPECT().HandShake(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH68}, nil)
+		c.EXPECT().SetStatus(gomock.Any(), gomock.Any(), gomock.Any()).Return(&sentryproto.SetStatusReply{}, nil)
+		events := expectPeerStream(t, c)
+		listener := test.messageListener
+		listener.sentryClient = libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{slow, c})
+		var got *PeerId
+		defer listener.RegisterPeerEventObserver(func(e *sentryproto.PeerEvent) { got = PeerIdFromH512(e.PeerId) })()
+		go listener.listenPeerEventsBackground(test.ctx)
+		peer := PeerIdFromUint64(2)
+		sendConnections(t, events, peer)
+		synctest.Wait()
+		require.Equal(t, peer, got)
+	})
 }

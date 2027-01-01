@@ -2,12 +2,10 @@ package btindex
 
 import (
 	"bytes"
-	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -133,50 +131,6 @@ func BenchmarkBpsTreeSeek(t *testing.B) {
 	t.ReportAllocs()
 }
 
-func BenchmarkBpsTreeGet(t *testing.B) {
-	tmp := t.TempDir()
-	logger := log.New()
-	keyCount := 100_000
-	compressFlags := seg.CompressKeys | seg.CompressVals
-
-	dataPath := generateKV(t, tmp, 52, 180, keyCount, logger, compressFlags)
-	indexPath := filepath.Join(tmp, filepath.Base(dataPath)+".bti")
-	buildBtreeIndex(t, dataPath, indexPath, compressFlags, 1, logger, true)
-
-	kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, dataPath, compressFlags)
-	require.NoError(t, err)
-	require.EqualValues(t, bt.KeyCount(), keyCount)
-	defer bt.Close()
-	defer kv.Close()
-
-	// collect all keys
-	getter := seg.NewReader(kv.MakeGetter(), compressFlags)
-	getter.Reset(0)
-	keys := make([][]byte, 0, keyCount)
-	for getter.HasNext() {
-		k, _ := getter.Next(nil)
-		getter.Skip()
-		keys = append(keys, k)
-	}
-
-	rng := rand.New(rand.NewSource(42))
-	t.ResetTimer()
-	t.ReportAllocs()
-	for t.Loop() {
-		k := keys[rng.Intn(len(keys))]
-		_, v, _, ok, err := bt.Get(k, nil, getter)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !ok {
-			t.Fatalf("key not found: %x", k)
-		}
-		if len(v) == 0 {
-			t.Fatalf("empty value for key: %x", k)
-		}
-	}
-}
-
 func BenchmarkBpsTreeGetReal(t *testing.B) {
 	dataDir := os.Getenv("ERIGON_DATADIR")
 	if dataDir == "" {
@@ -265,75 +219,5 @@ func BenchmarkBpsTreeGetReal(t *testing.B) {
 			t.Fatalf("key not found: %x", k)
 		}
 		_ = v
-	}
-}
-
-// BenchmarkBpsTree_bs benchmarks the in-memory binary search over cached pivot nodes.
-func BenchmarkBpsTree_bs(b *testing.B) {
-	const keySize = 20
-	rng := rand.New(rand.NewSource(42))
-
-	for _, cfg := range []struct {
-		N int
-		M int
-	}{
-		{1_000_000, 256},
-		{1_000_000, 64},
-		{10_000_000, 256},
-	} {
-		nodeCount := cfg.N / cfg.M
-		name := fmt.Sprintf("N%d_M%d_nodes%d", cfg.N, cfg.M, nodeCount)
-
-		b.Run(name, func(b *testing.B) {
-			allKeys := make([][]byte, nodeCount)
-			for i := range allKeys {
-				k := make([]byte, keySize)
-				rng.Read(k)
-				binary.BigEndian.PutUint64(k[keySize-8:], uint64(i))
-				allKeys[i] = k
-			}
-			slices.SortFunc(allKeys, bytes.Compare)
-
-			var blob []byte
-			var hdr [2]byte
-			for _, k := range allKeys {
-				binary.BigEndian.PutUint16(hdr[:], uint16(len(k)))
-				blob = append(blob, hdr[:]...)
-				blob = append(blob, k...)
-			}
-			nd, _, err := decodeNodes(blob, uint64(nodeCount))
-			if err != nil {
-				b.Fatal(err)
-			}
-
-			totalCount := uint64(cfg.N)
-			ef := eliasfano32.NewEliasFano(totalCount, totalCount*100)
-			for i := range totalCount {
-				ef.AddOffset(i * 100)
-			}
-			ef.Build()
-
-			nd.stride = uint64(cfg.M)
-			bt := &BpsTree{M: uint64(cfg.M), offt: ef, keysBlob: blob}
-			bt.setPivots(nd)
-
-			lookupKeys := make([][]byte, 10000)
-			for i := range lookupKeys {
-				if i%2 == 0 {
-					lookupKeys[i] = allKeys[rng.Intn(len(allKeys))]
-				} else {
-					k := make([]byte, keySize)
-					rng.Read(k)
-					lookupKeys[i] = k
-				}
-			}
-
-			b.ResetTimer()
-			b.ReportAllocs()
-			for b.Loop() {
-				p := b.N % len(lookupKeys)
-				bt.bs(lookupKeys[p], nil)
-			}
-		})
 	}
 }

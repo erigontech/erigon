@@ -42,7 +42,8 @@ func TestLeafEdges(t *testing.T) {
 			if BtInterp && BtInterpBudget > 0 {
 				reader := bt.ef.Reader(nil)
 				require.Equal(t, i, interpMid(k, key(0), key(count-1), 0, count))
-				_, _, at, pos, found := bt.bplus.interpNarrow(g, k, key(0), key(count-1), 0, count, &reader)
+				_, _, at, pos, found, err := bt.bplus.interpNarrow(g, k, key(0), key(count-1), 0, count, &reader)
+				require.NoError(t, err)
 				require.True(t, found)
 				require.Equal(t, i, at)
 				require.Equal(t, off, pos)

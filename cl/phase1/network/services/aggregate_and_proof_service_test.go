@@ -260,36 +260,52 @@ func TestAggregateAndProofChecksTargetEpochBeforeImpossibleCommitteeIndex(t *tes
 	require.EqualError(t, err, "invalid target epoch in aggregate and proof")
 }
 
-func TestAggregateSignerMissingFromHeadStateIsIgnoredOnlyIfHeadCanLackIt(t *testing.T) {
-	for _, missingAggregator := range []bool{true, false} {
-		for _, headOnFinalized := range []bool{true, false} {
-			t.Run(fmt.Sprintf("missingAggregator=%v headOnFinalized=%v", missingAggregator, headOnFinalized), func(t *testing.T) {
-				agg, s := getAggregateAndProofAndState()
-				service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
-				message := agg.SignedAggregateAndProof.Message
-				message.Aggregate.Data.BeaconBlockRoot = common.Hash{0x81}
-				require.NoError(t, sd.OnHeadState(s))
-				missing := uint32(s.ValidatorLength())
-				message.AggregatorIndex = 0
-				message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
-				prepareTargetShufflingAggregate(t, s, fcu, agg, []uint32{0, missing}, true)
-				if missingAggregator {
-					message.AggregatorIndex = uint64(missing)
-					fcu.TargetBeaconCommitteeFn = nil // the aggregator is checked before the committee is built
+func TestAggregateIsIgnoredIfHeadIsNotOnFinalizedChain(t *testing.T) {
+	_, s := getAggregateAndProofAndState()
+	unknown := uint32(s.ValidatorLength())
+	for _, tc := range []struct {
+		name            string
+		headOnFinalized bool
+		aggregator      uint64
+		attester        uint32
+		cached          bool
+		want            error
+	}{
+		{name: "unknown aggregator", headOnFinalized: true, aggregator: uint64(unknown), attester: 1, want: raw.ErrInvalidValidatorIndex},
+		{name: "unknown attester", headOnFinalized: true, attester: unknown, want: raw.ErrInvalidValidatorIndex},
+		{name: "head on another branch", attester: 1, want: ErrIgnore},
+		{name: "head on another branch, cached target state", attester: 1, cached: true, want: ErrIgnore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agg, s := getAggregateAndProofAndState()
+			service, sd, fcu := setupAggregateAndProofGossipTestWithConfig(t, &clparams.MainnetBeaconConfig)
+			message := agg.SignedAggregateAndProof.Message
+			message.Aggregate.Data.BeaconBlockRoot = common.Hash{0x81}
+			require.NoError(t, sd.OnHeadState(s))
+			message.AggregatorIndex = 0
+			message.Aggregate.AggregationBits = solid.BitlistFromBytes([]byte{0b111}, 2048)
+			prepareTargetShufflingAggregate(t, s, fcu, agg, []uint32{0, tc.attester}, true)
+			blsVerifyMultipleSignatures = withoutDecompressed(func(_, _, _ [][]byte) (bool, error) { return tc.headOnFinalized, nil })
+			message.AggregatorIndex = tc.aggregator
+			if tc.cached {
+				fcu.CachedTargetCommitteesFn = func(target solid.Checkpoint) (forkchoice.TargetCommitteeView, error) {
+					return func(slot, committeeIndex uint64) ([]uint32, uint64) {
+						return []uint32{0, tc.attester}, s.CommitteeCount(target.Epoch)
+					}, nil
 				}
-				headRoot := sd.HeadRoot()
-				fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
-					if root == headRoot && !headOnFinalized {
-						return forkchoice.ForkChoiceNode{Root: common.Hash{0xff}}
-					}
-					return fcu.Ancestors[slot]
+			}
+			headRoot := sd.HeadRoot()
+			fcu.AncestorFn = func(root common.Hash, slot uint64) forkchoice.ForkChoiceNode {
+				if root == headRoot && !tc.headOnFinalized {
+					return forkchoice.ForkChoiceNode{Root: common.Hash{0xff}}
 				}
+				return fcu.Ancestors[slot]
+			}
 
-				err := service.ProcessMessage(t.Context(), nil, agg)
-				require.ErrorIs(t, err, raw.ErrInvalidValidatorIndex)
-				require.Equal(t, !headOnFinalized, errors.Is(err, ErrIgnore), "%v", err)
-			})
-		}
+			err := service.ProcessMessage(t.Context(), nil, agg)
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, errors.Is(tc.want, ErrIgnore), errors.Is(err, ErrIgnore), "%v", err)
+		})
 	}
 }
 
@@ -2558,6 +2574,4 @@ func TestGetSignaturesOnAggregateRejectsCancellingKeys(t *testing.T) {
 
 	_, err = GetSignaturesOnAggregate(s, agg.SignedAggregateAndProof, []uint64{0, 1})
 	require.ErrorIs(t, err, bls.ErrInfinitePublicKey)
-	otherBranch := &mock_services.ForkChoiceStorageMock{FinalizedCheckpointVal: solid.Checkpoint{Root: common.Hash{1}}}
-	require.NotErrorIs(t, ignoreIfHeadCanLackSigner(otherBranch, s, common.Hash{2}, err), ErrIgnore)
 }
