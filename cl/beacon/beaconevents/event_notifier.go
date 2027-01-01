@@ -13,6 +13,31 @@ const dataColumnStoredBufferSize = 256
 // A full buffer drops the notification, which only skips that block's retry.
 const envelopeArrivedBufferSize = 64
 
+// broadcast wakes every current waiter at once. Capture the channel before reading the awaited condition, so a signal
+// between checking and waiting cannot be missed.
+type broadcast struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (b *broadcast) wait() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	return b.ch
+}
+
+func (b *broadcast) signal() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = nil
+	}
+}
+
 type EventEmitter struct {
 	stateFeed                    *stateFeed     // block state feed
 	operationFeed                *operationFeed // block operation feed
@@ -23,8 +48,9 @@ type EventEmitter struct {
 	hasHeadEvent                 bool
 	hasHeadV2Event               bool
 	payloadAttributesSubscribers atomic.Int64
-	blockIndicesMu               sync.Mutex
-	blockIndicesChanged          chan struct{}
+	blockIndices                 broadcast
+	blockAccepted                broadcast
+	lastAcceptedBlock            atomic.Pointer[common.Hash]
 	dataColumnStored             chan common.Hash
 	envelopeRetryWake            chan struct{}
 	envelopeArrived              chan common.Hash
@@ -37,12 +63,7 @@ func (e *EventEmitter) BlockIndicesChanged() <-chan struct{} {
 	if e == nil {
 		return nil
 	}
-	e.blockIndicesMu.Lock()
-	defer e.blockIndicesMu.Unlock()
-	if e.blockIndicesChanged == nil {
-		e.blockIndicesChanged = make(chan struct{})
-	}
-	return e.blockIndicesChanged
+	return e.blockIndices.wait()
 }
 
 // NotifyBlockIndicesChanged must be called after the index transaction commits.
@@ -50,12 +71,32 @@ func (e *EventEmitter) NotifyBlockIndicesChanged() {
 	if e == nil {
 		return
 	}
-	e.blockIndicesMu.Lock()
-	defer e.blockIndicesMu.Unlock()
-	if e.blockIndicesChanged != nil {
-		close(e.blockIndicesChanged)
-		e.blockIndicesChanged = nil
+	e.blockIndices.signal()
+}
+
+// BlockAccepted returns a channel that closes when a block from gossip is accepted. It may not be written yet.
+func (e *EventEmitter) BlockAccepted() <-chan struct{} {
+	if e == nil {
+		return nil
 	}
+	return e.blockAccepted.wait()
+}
+
+// NotifyBlockAccepted is for a gossip block only, after fork choice accepted it.
+func (e *EventEmitter) NotifyBlockAccepted(root common.Hash) {
+	if e == nil {
+		return
+	}
+	e.lastAcceptedBlock.Store(&root)
+	e.blockAccepted.signal()
+}
+
+// LastAcceptedBlock returns the root of the last block that NotifyBlockAccepted got, or zero.
+func (e *EventEmitter) LastAcceptedBlock() common.Hash {
+	if root := e.lastAcceptedBlock.Load(); root != nil {
+		return *root
+	}
+	return common.Hash{}
 }
 
 func (e *EventEmitter) TrackPayloadAttributesSubscriber() func() {
@@ -96,6 +137,16 @@ func (e *EventEmitter) EmitHeadV2IfCurrent(headV2 *HeadV2Data, current func() bo
 	}
 	e.sendHeadV2IfChanged(headV2)
 	return true
+}
+
+// SendChainReorg also forgets the last head if it is not the new one, so that going back to it sends its events again.
+func (e *EventEmitter) SendChainReorg(data *ChainReorgData) {
+	// Held over the send, so heads and reorgs reach subscribers in one order.
+	e.headEventMu.Lock()
+	defer e.headEventMu.Unlock()
+	e.stateFeed.SendChainReorg(data)
+	e.hasHeadEvent = e.hasHeadEvent && e.lastHeadRoot == data.NewHeadBlock
+	e.hasHeadV2Event = e.hasHeadV2Event && e.lastHeadV2Root == data.NewHeadBlock
 }
 
 func (e *EventEmitter) sendHeadV2IfChanged(headV2 *HeadV2Data) {

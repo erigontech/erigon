@@ -2636,10 +2636,12 @@ func TestPublishedBlockJobUpgradeKeepsWaiterOnRequiredStoreGeneration(t *testing
 				close(firstStarted)
 				<-firstRelease
 			}
+			var db *blockDBError
 			if tc.blockOnly {
-				service.db = &blockDBError{viewErr: tc.err, beforeView: waitForRelease}
-				service.forkchoiceStore = mock_services.NewForkChoiceStorageMock(t)
-				service.ScheduleBlockForLaterProcessing(block)
+				db = &blockDBError{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB), viewErr: tc.err, beforeView: waitForRelease}
+				service.db = db
+				// Only the write of an accepted block reads the block database.
+				service.scheduleBlockForLaterProcessing(block, nil, true, true)
 			} else {
 				service.SchedulePublishedBlockForLaterProcessing(block, func(context.Context) error {
 					waitForRelease()
@@ -2669,6 +2671,7 @@ func TestPublishedBlockJobUpgradeKeepsWaiterOnRequiredStoreGeneration(t *testing
 			require.ErrorIs(t, job.lastAttempt.err, tc.err)
 			if tc.blockOnly {
 				require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
+				db.viewErr, db.beforeView = nil, nil
 			}
 			_, scheduled := service.blocksScheduledForLaterExecution.Load(root)
 			require.True(t, scheduled)

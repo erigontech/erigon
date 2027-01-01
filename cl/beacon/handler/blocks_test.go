@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/spf13/afero"
@@ -36,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/execution_client"
@@ -43,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
 	"github.com/erigontech/erigon/cl/transition"
+	"github.com/erigontech/erigon/cl/transition/impl/eth2"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -233,6 +237,64 @@ func TestImportedBlockNotInBlockStore(t *testing.T) {
 				require.Contains(t, got.Body.String(), `"finalized":false`)
 			})
 		}
+	}
+}
+
+func TestBlockEndpointsServeAnImportedBlockBeforeItIsWritten(t *testing.T) {
+	db, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	handler.beaconChainCfg.FuluForkEpoch = 1
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	require.Equal(t, clparams.FuluVersion, handler.ethClock.StateVersionByEpoch(block.Block.Slot/handler.beaconChainCfg.SlotsPerEpoch))
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root] = block
+	fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {Attestations: 7}}
+	require.NoError(t, handler.blobStoage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{{
+		Blob:                     cltypes.Blob{1},
+		SignedBlockHeader:        block.SignedBeaconBlockHeader(),
+		CommitmentInclusionProof: solid.NewHashVector(cltypes.CommitmentBranchSize),
+	}}))
+	columns := blob_storage.NewDataColumnStore(afero.NewMemMapFs(), handler.beaconChainCfg, beaconevents.NewEventEmitter())
+	require.NoError(t, columns.WriteColumnSidecars(t.Context(), root, 0, makeTestDataColumnSidecar(block.Block.Slot, 0)))
+	handler.columnStorage = columns
+
+	endpoints := []string{
+		"/eth/v1/beacon/rewards/blocks/",
+		"/eth/v1/beacon/blob_sidecars/",
+		"/eth/v1/debug/beacon/data_column_sidecars/",
+	}
+	ids := []string{common.Hash(root).Hex(), "head"}
+	read := func() map[string]string {
+		bodies := map[string]string{}
+		for _, endpoint := range endpoints {
+			for _, id := range ids {
+				got := get(t, handler, endpoint+id)
+				require.Equal(t, http.StatusOK, got.Code, "%s%s: %s", endpoint, id, got.Body.String())
+				bodies[endpoint+id] = got.Body.String()
+			}
+		}
+		return bodies
+	}
+
+	before := read()
+	for _, id := range ids {
+		_, indices := decodeDataColumnSidecars(t, get(t, handler, "/eth/v1/debug/beacon/data_column_sidecars/"+id), clparams.FuluVersion)
+		require.Equal(t, []uint64{0}, indices)
+	}
+	for _, endpoint := range endpoints {
+		got := get(t, handler, endpoint+common.Hash{0x42}.Hex())
+		require.Equal(t, http.StatusNotFound, got.Code, "%s: %s", endpoint, got.Body.String())
+	}
+
+	handler.blockReader.(*tests.MockBlockReader).U[block.Block.Slot] = block
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	for path, body := range read() {
+		require.JSONEq(t, body, before[path], path)
 	}
 }
 
@@ -521,4 +583,272 @@ func TestExpectedWithdrawalsNextBlockWithoutExecutionBody(t *testing.T) {
 	forkchoiceStore.Blocks[root] = blocks[1]
 	recorder = get()
 	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+}
+
+type importOnHeaderReadBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	importBlock func()
+}
+
+func (r *importOnHeaderReadBlockReader) ReadHeaderByRoot(context.Context, kv.Tx, common.Hash) (*cltypes.SignedBeaconBlockHeader, error) {
+	r.importBlock()
+	return nil, nil
+}
+
+func TestBlockRewardsReadsTheOptimisticStatusAfterTheBlockLookup(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	header := block.SignedBeaconBlockHeader().Header
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {}}
+	// Fork choice reports a root it does not know as not optimistic.
+	fcu.IsRootOptimisticFn = func(r common.Hash) bool { return fcu.Headers[r] != nil }
+	handler.blockReader = &importOnHeaderReadBlockReader{
+		BeaconSnapshotReader: handler.blockReader,
+		importBlock:          func() { fcu.Blocks[root], fcu.Headers[root] = block, header },
+	}
+
+	got := get(t, handler, "/eth/v1/beacon/rewards/blocks/"+common.Hash(root).Hex())
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+	require.Contains(t, got.Body.String(), `"execution_optimistic":true`)
+}
+
+func TestBlockRewardsOfAFinalizedBlockThatWasNeverWrittenIsNotFound(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	fcu.BlockRewardsVal = map[common.Hash]*eth2.BlockRewardsCollector{root: {}}
+	fcu.FinalizedSlotVal = block.Block.Slot
+
+	got := get(t, handler, "/eth/v1/beacon/rewards/blocks/"+common.Hash(root).Hex())
+	require.Equal(t, http.StatusNotFound, got.Code, got.Body.String())
+}
+
+func TestStateByRootOfAHeadThatIsNotWrittenYet(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.Block.StateRoot = common.Hash{0x5b}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	fcu.HeadVal, fcu.HeadSlotVal = root, block.Block.Slot
+	fcu.StateAtBlockRootVal[root] = postState
+
+	read := func(stateRoot common.Hash) (answers []string) {
+		for _, endpoint := range []string{"root", "fork", "validators", "validators/0", "validator_balances"} {
+			got := get(t, handler, "/eth/v1/beacon/states/"+stateRoot.Hex()+"/"+endpoint)
+			answers = append(answers, fmt.Sprintf("%d %s %s", got.Code, endpoint, got.Body.String()))
+		}
+		return answers
+	}
+
+	before := read(block.Block.StateRoot)
+	unknown := read(common.Hash{0x42})
+	for _, answer := range unknown {
+		require.True(t, strings.HasPrefix(answer, "404 "), answer)
+	}
+
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	after := read(block.Block.StateRoot)
+	for _, answer := range after {
+		require.True(t, strings.HasPrefix(answer, "200 "), answer)
+	}
+	require.Equal(t, after, before)
+	require.Equal(t, unknown, read(common.Hash{0x42}))
+}
+
+func TestStateRootStaysServedAfterTheHeadMovesAway(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), false)
+	imported := func(stateRoot common.Hash) common.Hash {
+		block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+		block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+		block.Block.StateRoot = stateRoot
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+		fcu.HeadSlotVal = block.Block.Slot
+		return root
+	}
+	stateRootA := common.Hash{0x5a}
+	path := "/eth/v1/beacon/states/" + stateRootA.Hex() + "/root"
+
+	fcu.HeadVal = imported(stateRootA)
+	got := get(t, handler, path)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+
+	fcu.HeadVal = imported(common.Hash{0x5b})
+	got = get(t, handler, path)
+	require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+}
+
+func TestValidatorByPublicKeyMatchesByIndexInAStateAheadOfTheHead(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.Block.StateRoot = common.Hash{0x5b}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	st, err := postState.Copy()
+	require.NoError(t, err)
+	index := st.ValidatorLength()
+	pubkey := common.Bytes48{0x99, 0x42}
+	validator := solid.NewValidator()
+	validator.SetPublicKey(pubkey)
+	require.NoError(t, st.AddValidator(validator, 32))
+	fcu.StateAtBlockRootVal[root] = st
+
+	base := "/eth/v1/beacon/states/" + block.Block.StateRoot.Hex()
+	post := func(id string) *httptest.ResponseRecorder {
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, base+"/validators", strings.NewReader(`{"ids":["`+id+`"]}`))
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return w
+	}
+	read := func(id string) (answers []string) {
+		for _, got := range []*httptest.ResponseRecorder{
+			get(t, handler, base+"/validators/"+id),
+			get(t, handler, base+"/validators?id="+id),
+			post(id),
+			get(t, handler, base+"/validator_balances?id="+id),
+		} {
+			answers = append(answers, fmt.Sprintf("%d %s", got.Code, got.Body.String()))
+		}
+		return answers
+	}
+
+	byIndex := read(strconv.Itoa(index))
+	for _, answer := range byIndex {
+		require.True(t, strings.HasPrefix(answer, "200 "), answer)
+		require.Contains(t, answer, `"index":"`+strconv.Itoa(index)+`"`)
+	}
+	require.Equal(t, byIndex, read(common.Bytes48(pubkey).Hex()))
+
+	unknown := read(common.Bytes48{0x77}.Hex())
+	require.True(t, strings.HasPrefix(unknown[0], "404 "), unknown[0])
+	for _, answer := range unknown[1:] {
+		require.Contains(t, answer, `"data":[]`)
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedInTheRequestedStateWithOneLoad(t *testing.T) {
+	db, blocks, _, _, postState, handler, _, syncedData, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	block := blocks[len(blocks)-1].Clone().(*cltypes.SignedBeaconBlock)
+	block.Block.Slot = blocks[len(blocks)-1].Block.Slot + 1
+	block.Block.StateRoot = common.Hash{0x5b}
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = block, block.SignedBeaconBlockHeader().Header
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, false)
+	}))
+	withValidators := func(pubkeys ...common.Bytes48) *state.CachingBeaconState {
+		st, err := postState.Copy()
+		require.NoError(t, err)
+		for _, pubkey := range pubkeys {
+			validator := solid.NewValidator()
+			validator.SetPublicKey(pubkey)
+			require.NoError(t, st.AddValidator(validator, 32))
+		}
+		return st
+	}
+	// The synced head is on another branch, where the key has the index of another validator of the requested state.
+	pubkey, other, unknownToHead := common.Bytes48{0x99, 0x42}, common.Bytes48{0x99, 0x43}, common.Bytes48{0x99, 0x44}
+	require.NoError(t, syncedData.(*synced_data.SyncedDataManager).OnHeadState(withValidators(pubkey)))
+	requested := withValidators(other, pubkey, unknownToHead)
+	loads := 0
+	fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) {
+		loads++
+		return requested, nil
+	}
+
+	base := "/eth/v1/beacon/states/" + block.Block.StateRoot.Hex()
+	post := func(path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, base+path, strings.NewReader(body)))
+		return w
+	}
+	for key, index := range map[common.Bytes48]int{pubkey: requested.ValidatorLength() - 2, unknownToHead: requested.ValidatorLength() - 1} {
+		id := key.Hex()
+		for name, request := range map[string]func() *httptest.ResponseRecorder{
+			"validator":               func() *httptest.ResponseRecorder { return get(t, handler, base+"/validators/"+id) },
+			"validators":              func() *httptest.ResponseRecorder { return get(t, handler, base+"/validators?id="+id) },
+			"validators POST":         func() *httptest.ResponseRecorder { return post("/validators", `{"ids":["`+id+`"]}`) },
+			"validator_balances":      func() *httptest.ResponseRecorder { return get(t, handler, base+"/validator_balances?id="+id) },
+			"validator_balances POST": func() *httptest.ResponseRecorder { return post("/validator_balances", `["`+id+`"]`) },
+		} {
+			t.Run(name, func(t *testing.T) {
+				loads = 0
+				got := request()
+				require.Equal(t, http.StatusOK, got.Code, got.Body.String())
+				require.Contains(t, got.Body.String(), `"index":"`+strconv.Itoa(index)+`"`)
+				require.Equal(t, 1, loads)
+			})
+		}
+	}
+}
+
+// Both answers need more than the block: the next canonical block, and a committee cache that is kept per period.
+func TestSiblingThatIsNotIndexedHasNoWithdrawalsOrSyncCommittees(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.Root(), true)
+	sibling := blocks[0].Clone().(*cltypes.SignedBeaconBlock)
+	sibling.Block.Slot = blocks[0].Block.Slot
+	sibling.Block.StateRoot = common.Hash{0x5b}
+	root, err := sibling.Block.HashSSZ()
+	require.NoError(t, err)
+	fcu.Blocks[root], fcu.Headers[root] = sibling, sibling.SignedBeaconBlockHeader().Header
+	committees := [2]*solid.SyncCommittee{{}, {}}
+	fcu.GetSyncCommitteesVal[handler.beaconChainCfg.SyncCommitteePeriod(sibling.Block.Slot)] = committees
+
+	stateRoot := sibling.Block.StateRoot.Hex()
+	for _, path := range []string{
+		"/eth/v1/builder/states/" + stateRoot + "/expected_withdrawals",
+		"/eth/v1/beacon/states/" + stateRoot + "/sync_committees",
+	} {
+		got := get(t, handler, path)
+		require.Equal(t, http.StatusNotFound, got.Code, "%s: %s", path, got.Body.String())
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedInTheEmptySlotState(t *testing.T) {
+	f := newEmptySlotFixture(t, clparams.Phase0Version, 8300)
+	pubkey := common.Bytes48{0x99, 0x42}
+	parent, err := f.parent.Copy()
+	require.NoError(t, err)
+	validator := solid.NewValidator()
+	validator.SetPublicKey(pubkey)
+	require.NoError(t, parent.AddValidator(validator, 32))
+	f.fcu.GetStateAtBlockRootFn = func(common.Hash) (*state.CachingBeaconState, error) { return parent.Copy() }
+
+	id := common.Bytes48(pubkey).Hex()
+	for _, endpoint := range []string{"/validators/" + id, "/validators?id=" + id, "/validator_balances?id=" + id} {
+		require.Contains(t, string(f.get(t, endpoint).Data), `"index":"`+strconv.Itoa(parent.ValidatorLength()-1)+`"`, endpoint)
+	}
+}
+
+func TestValidatorPublicKeyIsResolvedForAHistoricalState(t *testing.T) {
+	_, blocks, _, _, postState, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.Phase0Version, log.Root(), true)
+	slot := blocks[len(blocks)-1].Block.Slot
+	lowest := slot + 1
+	fcu.LowestAvailableSlotVal = &lowest
+	pubkey := postState.ValidatorSet().Get(1).PublicKey()
+
+	id := common.Bytes48(pubkey).Hex()
+	base := "/eth/v1/beacon/states/" + strconv.FormatUint(slot, 10)
+	for _, path := range []string{"/validators/" + id, "/validators?id=" + id, "/validator_balances?id=" + id} {
+		got := get(t, handler, base+path)
+		require.Equal(t, http.StatusOK, got.Code, "%s: %s", path, got.Body.String())
+		require.Contains(t, got.Body.String(), `"index":"1"`, path)
+	}
 }

@@ -55,16 +55,18 @@ func (a *ApiHandler) GetEthV1BeaconRewardsBlocks(w http.ResponseWriter, r *http.
 	if err != nil {
 		return nil, err
 	}
-	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	blk, err := a.blockReader.ReadHeaderByRoot(ctx, tx, root)
+	blk, live, err := a.readHeaderByRoot(ctx, tx, root)
 	if err != nil {
 		return nil, err
 	}
-	if blk == nil {
+	finalizedSlot := a.forkchoiceStore.FinalizedSlot()
+	// A block that was never written and is finalized by slot can be an orphan.
+	if blk == nil || live && blk.Header.Slot <= finalizedSlot {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("block not found"))
 	}
+	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
 	slot := blk.Header.Slot
-	isFinalized := slot <= a.forkchoiceStore.FinalizedSlot()
+	isFinalized := slot <= finalizedSlot
 	if slot >= a.forkchoiceStore.LowestAvailableSlot() {
 		// finalized case
 		blkRewards, ok := a.forkchoiceStore.BlockRewards(root)

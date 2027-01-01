@@ -428,11 +428,12 @@ func newForwardSyncPersistenceFixture(t *testing.T) (*Cfg, *chainTipBatchForkGra
 		envelopes:   make(map[common.Hash]*cltypes.SignedExecutionPayloadEnvelope),
 		added:       make(map[common.Hash]int),
 		insertOnAdd: true,
+		validators:  validator_params.NewValidatorParams(),
 	}
 	cfg.forkChoice, err = forkchoice.NewForkChoiceStore(
 		cfg.ethClock, fixture.headState, engine, pool.NewOperationsPool(cfg.beaconCfg),
 		graph, cfg.emitter, fixture.syncedData, nil,
-		public_keys_registry.NewInMemoryPublicKeysRegistry(), validator_params.NewValidatorParams(), false, nil,
+		public_keys_registry.NewInMemoryPublicKeysRegistry(), graph.validators, false, nil,
 	)
 	require.NoError(t, err)
 	cfg.executionClient = engine

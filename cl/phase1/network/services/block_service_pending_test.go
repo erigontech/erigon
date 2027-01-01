@@ -97,21 +97,11 @@ func TestPendingGossipRetainsCanceledDatabaseAttempt(t *testing.T) {
 			service.db = db
 
 			err := service.ProcessMessage(ctx, nil, block)
-			if operation == "write" {
-				require.NoError(t, err, "an accepted block can propagate while its write is retried")
-			} else {
-				require.ErrorIs(t, err, ErrIgnore)
-				require.ErrorIs(t, err, context.Canceled)
-				require.NotErrorIs(t, err, errBlockStorage)
-			}
+			require.NoError(t, err, "an accepted block can propagate while its write is retried")
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
 			job := serviceJob(t, service, root)
-			if operation == "write" {
-				require.Equal(t, int32(1), processing.calls.Load())
-			} else {
-				require.Zero(t, processing.calls.Load())
-			}
+			require.Equal(t, int32(1), processing.calls.Load())
 
 			service.processScheduledBlock(ctx, root, job, time.Now())
 			require.ErrorIs(t, job.lastAttempt.err, context.Canceled)
@@ -131,14 +121,11 @@ func TestPendingGossipRetainsCanceledDatabaseAttempt(t *testing.T) {
 
 func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 	for _, tc := range []struct {
-		name             string
-		writeFailure     bool
-		interveningError error
+		name         string
+		writeFailure bool
 	}{
 		{name: "read"},
 		{name: "write", writeFailure: true},
-		{name: "read with missing data", interveningError: forkchoice.ErrEIP4844DataNotAvailable},
-		{name: "read with missing segment", interveningError: forkchoice.ErrMissingSegment},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
@@ -157,33 +144,16 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 			service.db = db
 
 			err := service.ProcessMessage(t.Context(), nil, block)
-			if tc.writeFailure {
-				require.NoError(t, err, "an accepted block can propagate while its write is retried")
-			} else {
-				require.ErrorIs(t, err, ErrIgnore)
-				require.ErrorIs(t, err, failure)
-			}
+			require.NoError(t, err, "an accepted block can propagate while its write is retried")
 			root, err := block.Block.HashSSZ()
 			require.NoError(t, err)
 			job := serviceJob(t, service, root)
-			if tc.writeFailure {
-				require.Equal(t, int32(1), processing.calls.Load())
-			} else {
-				require.Zero(t, processing.calls.Load())
-			}
+			require.Equal(t, int32(1), processing.calls.Load())
 
 			now := time.Now()
 			service.processScheduledBlock(t.Context(), root, job, now)
 			require.ErrorIs(t, job.lastAttempt.err, failure)
 			require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
-			if tc.interveningError != nil {
-				db.viewErr = nil
-				processing.err = tc.interveningError
-				service.processScheduledBlock(t.Context(), root, job, now)
-				require.ErrorIs(t, job.lastAttempt.err, tc.interveningError)
-				processing.err = nil
-				now = now.Add(blockRetryMaxDelay)
-			}
 			select {
 			case <-indicesChanged:
 				t.Fatal("failed writes must not notify index readers")
@@ -198,15 +168,37 @@ func TestPendingGossipRetainsInitialDatabaseFailure(t *testing.T) {
 			default:
 				t.Fatal("the successful retry must notify index readers")
 			}
-			if tc.writeFailure {
-				require.Equal(t, callsBefore, processing.calls.Load())
-			} else {
-				require.Equal(t, callsBefore+1, processing.calls.Load())
-			}
+			require.Equal(t, callsBefore, processing.calls.Load())
 			_, queued := service.blocksScheduledForLaterExecution.Load(root)
 			require.False(t, queued)
 		})
 	}
+}
+
+func TestAcceptedBlockIsSignaledBeforeTheBlockDatabase(t *testing.T) {
+	api, block, fcu, _, _ := newGloasGossipValidationFixture(t, func(head, _ common.Hash) common.Hash { return head })
+	service := api.(*blockService)
+	processing := &onBlockErrorStore{ForkChoiceStorage: fcu}
+	service.forkchoiceStore = processing
+	service.emitter = beaconevents.NewEventEmitter()
+	accepted := service.emitter.BlockAccepted()
+	databaseCalls := 0
+	requireImported := func() {
+		databaseCalls++
+		require.Equal(t, int32(1), processing.calls.Load(), "the import must not wait for the block database")
+		select {
+		case <-accepted:
+		default:
+			t.Error("the accepted block must be signaled before the block database")
+		}
+	}
+	service.db = &blockDBError{RwDB: service.db, beforeView: requireImported, beforeUpdate: requireImported}
+
+	require.NoError(t, service.ProcessMessage(t.Context(), nil, block))
+	require.Equal(t, 2, databaseCalls)
+	root, err := block.Block.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, common.Hash(root), service.emitter.LastAcceptedBlock())
 }
 
 func TestPendingGossipBlockLeavesHighestFinalizedToForkChoice(t *testing.T) {
@@ -954,10 +946,15 @@ func TestStorageBackoffGrowsOncePerOutage(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		db := &readOutageDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB)}
 		db.failing.Store(true)
-		service := &blockService{db: db, forkchoiceStore: mock_services.NewForkChoiceStorageMock(t), gossipImportTimeout: time.Minute}
+		fcu := mock_services.NewForkChoiceStorageMock(t)
+		service := &blockService{db: db, forkchoiceStore: fcu, gossipImportTimeout: time.Minute}
 		for slot := uint64(1); slot <= maxConcurrentGossipBlockImports; slot++ {
 			block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.Phase0Version)
 			block.Block.Slot = slot
+			root, err := block.Block.HashSSZ()
+			require.NoError(t, err)
+			// The import retry finds the block in fork choice, so only its write is left.
+			fcu.Headers[root] = block.SignedBeaconBlockHeader().Header
 			service.scheduleBlockForLaterProcessing(block, nil, true, false)
 		}
 		ctx, cancel := context.WithCancel(t.Context())
@@ -1382,9 +1379,8 @@ func TestAuthenticatedGossipBlockThatCannotBeImportedGivesItsPlace(t *testing.T)
 	fcu.PayloadStatusByRootMap[child.Block.ParentRoot] = execution_client.PayloadStatusInvalidated
 	require.ErrorContains(t, service.ProcessMessage(t.Context(), nil, child), "parent payload is not verified")
 	require.False(t, job.prioritized, "a block that cannot be imported must lose its priority")
-	service.db = &blockDBError{RwDB: service.db, viewErr: errors.New("database unavailable")}
 	service.processScheduledBlock(t.Context(), root, job, time.Now())
-	require.ErrorIs(t, job.lastAttempt.err, errBlockStorage)
+	require.ErrorIs(t, job.lastAttempt.err, forkchoice.ErrEIP7594ColumnDataNotAvailable)
 	require.False(t, job.terminal)
 	require.False(t, job.prioritized, "processing must not give priority to a block that cannot be imported")
 

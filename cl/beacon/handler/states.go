@@ -75,6 +75,10 @@ func (a *ApiHandler) blockRootFromStateId(tx kv.Tx, stateId *beaconhttp.SegmentI
 		if err != nil {
 			return common.Hash{}, http.StatusInternalServerError, err
 		}
+		// A block can be served before it is written, and it stays served after the head moves away from it.
+		if root == (common.Hash{}) {
+			root, _ = a.forkchoiceStore.BlockRootByStateRoot(*stateId.GetRoot())
+		}
 		return
 	default:
 		return common.Hash{}, http.StatusInternalServerError, errors.New("cannot parse state id")
@@ -236,7 +240,7 @@ func (a *ApiHandler) getStateFork(w http.ResponseWriter, r *http.Request) (*beac
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.orLiveBlockSlot(tx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -294,11 +298,16 @@ func (a *ApiHandler) getStateRoot(w http.ResponseWriter, r *http.Request) (*beac
 		return nil, err
 	}
 	if stateRoot == (common.Hash{}) {
+		if header, ok := a.forkchoiceStore.GetHeader(root); ok {
+			stateRoot = header.Root
+		}
+	}
+	if stateRoot == (common.Hash{}) {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("could not read block header: %x", root))
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.orLiveBlockSlot(tx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -366,7 +375,7 @@ func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beac
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
 	}
 
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, fmt.Errorf("could not read block slot: %x", blockRoot))
 	}
@@ -383,7 +392,7 @@ func (a *ApiHandler) getFullState(w http.ResponseWriter, r *http.Request) (*beac
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 	if state == nil {
-		slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+		slot, err := a.orLiveBlockSlot(tx, blockRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -449,7 +458,7 @@ func (a *ApiHandler) getFinalityCheckpoints(w http.ResponseWriter, r *http.Reque
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -678,7 +687,7 @@ func (a *ApiHandler) getRandao(w http.ResponseWriter, r *http.Request) (*beaconh
 	if err != nil {
 		return nil, err
 	}
-	slotPtr, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slotPtr, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -780,7 +789,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingConsolidations(w http.ResponseWr
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -848,7 +857,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingDeposits(w http.ResponseWriter, 
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -916,7 +925,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesPendingPartialWithdrawals(w http.Respon
 	}
 
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(blockRoot)
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -1030,7 +1039,7 @@ func (a *ApiHandler) GetEthV1BeaconStatesProposerLookahead(w http.ResponseWriter
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
 	}
 
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slot, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(
 			http.StatusInternalServerError,

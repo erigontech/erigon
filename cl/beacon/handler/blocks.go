@@ -137,6 +137,20 @@ func (a *ApiHandler) orLiveBlockByRoot(root common.Hash, blk *cltypes.SignedBeac
 	return a.readLiveBlockByRoot(root)
 }
 
+// orLiveBlockSlot returns nil for an unknown block. A block that fork choice just imported is above finality and is
+// indexed shortly after. Finalized history without indices stays not found, since its finalized flag cannot be derived.
+func (a *ApiHandler) orLiveBlockSlot(tx kv.Tx, root common.Hash) (*uint64, error) {
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil || slot != nil {
+		return slot, err
+	}
+	header, ok := a.forkchoiceStore.GetHeader(root)
+	if !ok || root == a.forkchoiceStore.FinalizedCheckpoint().Root || header.Slot <= a.forkchoiceStore.FinalizedSlot() {
+		return nil, nil
+	}
+	return &header.Slot, nil
+}
+
 func canonicalSlotOf(tx kv.Tx, root common.Hash) (uint64, bool, error) {
 	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
 	if err != nil || slot == nil {
@@ -294,18 +308,12 @@ func (a *ApiHandler) GetEthV1BeaconBlockRoot(w http.ResponseWriter, r *http.Requ
 		return nil, err
 	}
 	// check if the root exist
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.orLiveBlockSlot(tx, root)
 	if err != nil {
 		return nil, err
 	}
 	if slot == nil {
-		// A block that fork choice just imported is above finality and is indexed shortly after. Finalized history
-		// without indices stays not found, since its finalized flag cannot be derived.
-		header, ok := a.forkchoiceStore.GetHeader(root)
-		if !ok || root == a.forkchoiceStore.FinalizedCheckpoint().Root || header.Slot <= a.forkchoiceStore.FinalizedSlot() {
-			return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
-		}
-		slot = &header.Slot
+		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("block not found %x", root))
 	}
 	// Read after the lookups, so the status belongs to the block found and not to a root fork choice did not know yet.
 	isOptimistic := a.forkchoiceStore.IsRootOptimistic(root)

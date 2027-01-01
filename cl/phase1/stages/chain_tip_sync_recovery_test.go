@@ -92,6 +92,7 @@ type chainTipBatchForkGraph struct {
 	rejected    map[common.Hash]bool
 	added       map[common.Hash]int
 	insertOnAdd bool
+	validators  *validator_params.ValidatorParams
 	envReads    map[common.Hash]int
 	anchorSlot  *uint64
 	dumpErr     error

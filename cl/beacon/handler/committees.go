@@ -146,7 +146,7 @@ func (a *ApiHandler) getCommittees(w http.ResponseWriter, r *http.Request) (*bea
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(httpStatus, err)
 	}
-	slotPtr, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+	slotPtr, err := a.orLiveBlockSlot(tx, blockRoot)
 	if err != nil {
 		return nil, err
 	}

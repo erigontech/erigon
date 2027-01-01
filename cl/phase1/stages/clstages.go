@@ -98,10 +98,12 @@ type Cfg struct {
 	forkChoiceRetryAt            time.Time
 	forkChoiceRerunAt            time.Time
 	committedRoot                common.Hash
+	publishedHead                common.Hash // the head that event subscribers hold, from the last sent head or chain_reorg event
 	committedExecutionHead       common.Hash
 	forkChoiceWaitingForIndices  bool
 	forkChoiceSuperseded         bool
 	forkChoiceIndicesChanged     <-chan struct{}
+	forkChoiceBlockAccepted      <-chan struct{}
 	chainTipRejections           *chainTipRejections
 	ancestorLookupFailedSlot     uint64
 	chainTipGap                  *chainTipGap
@@ -597,6 +599,7 @@ func ConsensusClStages() *clstages.StageGraph[*Cfg, Args] {
 						case <-ctx.Done():
 							return ctx.Err()
 						case <-cfg.forkChoiceIndicesChanged:
+						case <-cfg.forkChoiceBlockAccepted:
 						case <-timer.C:
 						}
 						return nil

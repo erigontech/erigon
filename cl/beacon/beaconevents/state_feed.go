@@ -1,6 +1,9 @@
 package beaconevents
 
 import (
+	"sync/atomic"
+
+	"github.com/erigontech/erigon/common"
 	ethevent "github.com/erigontech/erigon/common/event"
 )
 
@@ -10,6 +13,7 @@ type stateFeed struct {
 	// ethevent.ErrSubscriberLagged. A lag report there is always about a topic the subscriber asked for; on feed,
 	// which carries every state topic, they are dropped silently.
 	head, headV2 ethevent.Feed
+	lastBlock    atomic.Pointer[common.Hash]
 }
 
 func newStateFeed() *stateFeed {
@@ -48,10 +52,20 @@ func (f *stateFeed) SendHeadV2(value *HeadV2Data) int {
 
 // The node has received a block (from P2P or API) that is successfully imported on the fork-choice on_block handler
 func (f *stateFeed) SendBlock(value *BlockData) int {
-	return f.feed.Send(&EventStream{
+	sent := f.feed.Send(&EventStream{
 		Event: StateBlock,
 		Data:  value,
 	})
+	f.lastBlock.Store(&value.Block)
+	return sent
+}
+
+// LastSentBlock returns the root of the last block event that is out, or zero.
+func (f *stateFeed) LastSentBlock() common.Hash {
+	if root := f.lastBlock.Load(); root != nil {
+		return *root
+	}
+	return common.Hash{}
 }
 
 // The node has received a block (from P2P or API) that passes validation rules of the beacon_block topic

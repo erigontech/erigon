@@ -2389,6 +2389,10 @@ func (g *getFinalizedExecutionHashForkGraph) GetBlock(blockRoot common.Hash) (*c
 	return block, block != nil
 }
 
+func (g *getFinalizedExecutionHashForkGraph) BlockRootByStateRoot(common.Hash) (common.Hash, bool) {
+	return common.Hash{}, false
+}
+
 func (g *getFinalizedExecutionHashForkGraph) RangeRetainedBlocks(visit func(common.Hash, *cltypes.BeaconBlock)) {
 	for root, block := range g.blocks {
 		visit(root, block.Block)
@@ -2528,10 +2532,6 @@ func (g *getFinalizedExecutionHashForkGraph) NewestLightClientUpdate() *cltypes.
 func (g *getFinalizedExecutionHashForkGraph) GetLightClientUpdates(_, _ uint64, head common.Hash) []*cltypes.LightClientUpdate {
 	g.lightClientHeads = append(g.lightClientHeads, head)
 	return nil
-}
-
-func (g *getFinalizedExecutionHashForkGraph) GetBalances(common.Hash) (solid.Uint64ListSSZ, error) {
-	panic("not used")
 }
 
 func (g *getFinalizedExecutionHashForkGraph) GetValidatorSet(common.Hash) (*solid.ValidatorSet, error) {

@@ -42,9 +42,11 @@ func TestEventStreamSubscribesOnlyTheFeedsOfItsTopics(t *testing.T) {
 	defer sub.unsubscribe()
 
 	require.Zero(t, emitters.Operation().SendSingleAttestation(&beaconevents.SingleAttestationData{}))
-	// The state feed reaches the block buffer, which ignores head; the head feed reaches the head buffer.
+	// The state feed and the head feed both reach the state buffer, with the same event.
 	require.Equal(t, 2, emitters.State().TrySendHead(&beaconevents.HeadData{}))
-	require.Equal(t, beaconevents.StateHead, (<-sub.head).Event)
+	e := <-sub.state
+	require.Equal(t, beaconevents.StateHead, e.Event)
+	require.Same(t, e, <-sub.state)
 }
 
 // State and operation events have separate buffers: a full operation buffer does not make the stream miss a head event,
@@ -58,7 +60,7 @@ func TestEventStreamHeadIsNotCrowdedOutByOperationEvents(t *testing.T) {
 	}
 
 	require.Equal(t, 1, emitters.State().TrySendHead(&beaconevents.HeadData{}), "head event dropped behind operation events")
-	e := <-sub.head
+	e := <-sub.state
 	require.Equal(t, beaconevents.StateHead, e.Event)
 }
 
@@ -366,7 +368,7 @@ func TestEventStreamStaysOpenWhenAnUnrequestedEventIsDropped(t *testing.T) {
 	}
 }
 
-// A stream with head and another state topic takes head from the head feed only, not again from the state feed.
+// A stream with head and another state topic writes a head once, though both feeds carry it.
 func TestEventStreamDeliversAHeadEventOnce(t *testing.T) {
 	a, w, _ := startTopicStream(t, "head,block")
 	require.Eventually(t, func() bool { return a.emitters.State().SendBlock(&beaconevents.BlockData{}) > 0 }, 5*time.Second, 10*time.Millisecond, "event stream never subscribed")
@@ -374,8 +376,7 @@ func TestEventStreamDeliversAHeadEventOnce(t *testing.T) {
 
 	require.Equal(t, 2, a.emitters.State().SendHead(&beaconevents.HeadData{}))
 	require.Equal(t, 1, a.emitters.State().SendBlock(&beaconevents.BlockData{}))
-	// The second block follows the state feed's copy of the head in the same buffer, so once it is written that copy
-	// has been handled. The head's own buffer is read independently, so wait for it before counting.
+	// The second block follows both copies of the head in the same buffer.
 	require.Eventually(t, func() bool { return w.count(beaconevents.StateBlock) == 2 }, 5*time.Second, 10*time.Millisecond)
 	require.Eventually(t, func() bool { return w.count(beaconevents.StateHead) >= 1 }, 5*time.Second, 10*time.Millisecond)
 	require.Never(t, func() bool { return w.count(beaconevents.StateHead) > 1 }, 200*time.Millisecond, 10*time.Millisecond)

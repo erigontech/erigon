@@ -1222,6 +1222,10 @@ func (f *ForkChoiceStore) GetHeader(blockRoot common.Hash) (*cltypes.BeaconBlock
 	return f.forkGraph.GetHeader(blockRoot)
 }
 
+func (f *ForkChoiceStore) BlockRootByStateRoot(stateRoot common.Hash) (common.Hash, bool) {
+	return f.forkGraph.BlockRootByStateRoot(stateRoot)
+}
+
 func (f *ForkChoiceStore) GetBlock(blockRoot common.Hash) (*cltypes.SignedBeaconBlock, bool) {
 	return f.forkGraph.GetBlock(blockRoot)
 }
@@ -1809,14 +1813,6 @@ func (f *ForkChoiceStore) existingStateAtBlockRoot(blockRoot common.Hash) (*stat
 		return nil, fork_graph.ErrStateNotFound
 	}
 	return st, nil
-}
-
-func (f *ForkChoiceStore) GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error) {
-	st, err := f.existingStateAtBlockRoot(blockRoot)
-	if err != nil {
-		return nil, err
-	}
-	return st.Balances(), nil
 }
 
 func (f *ForkChoiceStore) GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error) {

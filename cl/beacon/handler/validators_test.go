@@ -237,14 +237,21 @@ func TestHeadValidatorsFilteredByIdCopyOnlyTheRequestedEntries(t *testing.T) {
 	var allocated uint64
 	handler.syncedData = allocationInViewSyncedData{SyncedData: syncedData, allocated: &allocated}
 
-	var ids []string
+	var repeated []string
+	mixed := []string{common.Bytes48(head.ValidatorSet().Get(1).PublicKey()).Hex()}
 	for i := range 30_000 {
-		ids = append(ids, strconv.Itoa(i%3), strconv.Itoa(head.ValidatorLength()+i))
+		repeated = append(repeated, strconv.Itoa(i%3), strconv.Itoa(head.ValidatorLength()+i))
+		mixed = append(mixed, strconv.Itoa(head.ValidatorLength()+i))
 	}
-	response := httptest.NewRecorder()
-	handler.mux.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/head/validators?id="+strings.Join(ids, ","), http.NoBody))
-	require.Equal(t, http.StatusOK, response.Code)
-	require.Less(t, allocated, uint64(8*len(ids)), "bytes allocated under the head-state lock, against one copy of the requested ids")
+	for name, ids := range map[string][]string{"repeated indices": repeated, "indices and a public key": mixed} {
+		t.Run(name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			handler.mux.ServeHTTP(response, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/eth/v1/beacon/states/head/validators?id="+strings.Join(ids, ","), http.NoBody))
+			require.Equal(t, http.StatusOK, response.Code)
+			require.Contains(t, response.Body.String(), `"index":"1"`)
+			require.Less(t, allocated, uint64(8*len(ids)), "bytes allocated under the head-state lock, against one copy of the requested ids")
+		})
+	}
 }
 
 func TestCopyValidatorEntriesByIdAllocatesOneBuffer(t *testing.T) {

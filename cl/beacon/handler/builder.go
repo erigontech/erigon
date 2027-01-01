@@ -228,7 +228,7 @@ func (a *ApiHandler) PostEthV1BeaconStatesBuilders(w http.ResponseWriter, r *htt
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(statusCode, err)
 	}
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	slot, err := a.orLiveBlockSlot(tx, root)
 	if err != nil {
 		return nil, err
 	}
