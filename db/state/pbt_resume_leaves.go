@@ -149,7 +149,7 @@ func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange p
 		return err
 	}
 	defer cursors.close()
-	reader := &pbinResumeStateReader{at: at, limitTxNum: opts.SourceTxNum, stepSize: at.StepSize()}
+	reader := &pbinResumeStateReader{at: at, stepSize: at.StepSize()}
 	for cursors[0].ok || cursors[1].ok || cursors[2].ok {
 		select {
 		case <-ctx.Done():

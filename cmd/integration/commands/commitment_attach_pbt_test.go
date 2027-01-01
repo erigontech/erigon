@@ -517,34 +517,64 @@ func TestAttachPBTSkipVerifyChecksRootsButSkipsDigests(t *testing.T) {
 	}
 }
 
+func TestAttachPBTRejectsRelativeSymlink(t *testing.T) {
+	for _, skipVerify := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skip=%t", skipVerify), func(t *testing.T) {
+			configurePBTAttachTest(t, "")
+			source, published, _ := publishPBTTestSource(t)
+			publishedDirs := datadir.Open(published)
+			statePath := pbtAttachManifestStateFile(t, published)
+			targetPath := filepath.Join(publishedDirs.Snap, "relative-target.kv")
+			require.NoError(t, os.Rename(statePath, targetPath))
+			require.NoError(t, os.Symlink(filepath.Join("..", filepath.Base(targetPath)), statePath))
+			setExecutionProgress(t, source.Chaindata, 1)
+			before := snapshotTreeDigest(t, source.Snap)
+			err := attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis, skipVerify: skipVerify})
+			require.ErrorContains(t, err, "not a regular file")
+			after := snapshotTreeDigest(t, source.Snap)
+			delete(after, state.PBTAttachMarkerFileName)
+			require.Equal(t, before, after)
+		})
+	}
+}
+
 func TestAttachPBTStageFailureBeforeSwap(t *testing.T) {
-	configurePBTAttachTest(t, "")
-	source, published, _ := publishPBTTestSource(t)
-	setExecutionProgress(t, source.Chaindata, 1)
-	sourcePath := pbtAttachManifestStateFile(t, published)
-	publishedDirs := datadir.Open(published)
-	sourceDirs := datadir.Open(source.DataDir)
-	rel, err := filepath.Rel(publishedDirs.Snap, sourcePath)
-	require.NoError(t, err)
-	destinationPath := filepath.Join(sourceDirs.Snap, rel)
-	before, err := os.ReadFile(destinationPath)
-	require.NoError(t, err)
-	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, step: func(step string) error {
-		if step != "marker" {
-			return nil
-		}
-		data, err := os.ReadFile(sourcePath)
-		if err != nil {
-			return err
-		}
-		data[0] ^= 1
-		return dir.WriteFileAtomic(sourcePath, data, 0o644)
-	}}
-	err = attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), hooks)
-	require.ErrorContains(t, err, "digest mismatch")
-	after, readErr := os.ReadFile(destinationPath)
-	require.NoError(t, readErr)
-	require.Equal(t, before, after)
+	for _, test := range []struct {
+		name       string
+		manifest   bool
+		skipVerify bool
+		want       string
+	}{
+		{name: "published file", want: "digest mismatch"},
+		{name: "manifest", manifest: true, want: "staged manifest digest"},
+		{name: "manifest with skip verify", manifest: true, skipVerify: true, want: "staged manifest digest"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			configurePBTAttachTest(t, "")
+			source, published, _ := publishPBTTestSource(t)
+			setExecutionProgress(t, source.Chaindata, 1)
+			before := snapshotTreeDigest(t, source.Snap)
+			hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, skipVerify: test.skipVerify, step: func(step string) error {
+				if step != "marker" {
+					return nil
+				}
+				path := filepath.Join(datadir.Open(published).Snap, "pbt-manifest.toml")
+				if !test.manifest {
+					path = pbtAttachManifestStateFile(t, published)
+				}
+				data, err := os.ReadFile(path)
+				require.NoError(t, err)
+				data[0] ^= 1
+				require.NoError(t, dir.WriteFileAtomic(path, data, 0o644))
+				return nil
+			}}
+			err := attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), hooks)
+			require.ErrorContains(t, err, test.want)
+			after := snapshotTreeDigest(t, source.Snap)
+			delete(after, state.PBTAttachMarkerFileName)
+			require.Equal(t, before, after)
+		})
+	}
 }
 
 func pbtAttachManifestStateFile(t *testing.T, published string) string {

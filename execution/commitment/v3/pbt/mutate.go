@@ -50,9 +50,6 @@ func (t *Trie) applyMerge(op Op) error {
 	if err != nil || existing {
 		return err
 	}
-	if err := t.refreshRouting(); err != nil {
-		return err
-	}
 	codeHashKey := bytes.Clone(op.Key)
 	codeHashKey[len(codeHashKey)-1] = eip8297.CodeHashLeafKey
 	return t.insert(codeHashKey, eip8297.CodeHashValue(merge.codeHash))

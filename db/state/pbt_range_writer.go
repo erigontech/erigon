@@ -435,10 +435,11 @@ func NewPBinRangeWriterWithinFiles(aggregator *Aggregator, domain kv.Domain, end
 	return newPBinRangeWriter(aggregator, domain, endTxNum, PBinRangeWriterLimits{MaxOps: pbinRangeWriterMaxOps, MaxBytes: pbinRangeWriterMaxBytes, NoRangePastFrontier: true})
 }
 
-func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseTxNum, endTxNum uint64, baseState []byte, baseStateEnd uint64, sourceRanges [][2]uint64) (*PBinRangeWriter, error) {
-	if aggregator == nil {
+func newPBinRangeWriterForResume(at *AggregatorRoTx, domain kv.Domain, baseTxNum, endTxNum uint64, baseState []byte, baseStateEnd uint64, sourceRanges [][2]uint64) (*PBinRangeWriter, error) {
+	if at == nil {
 		return nil, fmt.Errorf("pbin resume range writer: nil aggregator")
 	}
+	aggregator := at.a
 	if domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain {
 		return nil, fmt.Errorf("pbin resume range writer: invalid domain %s", domain)
 	}
@@ -448,8 +449,6 @@ func newPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseT
 	if aggregator.StepSize() == 0 {
 		return nil, fmt.Errorf("pbin resume range writer: step size is zero")
 	}
-	at := aggregator.BeginFilesRo()
-	defer at.Close()
 	baseFiles := pbinAccountFiles(at.Files(domain))
 	if len(baseFiles) == 0 {
 		return nil, fmt.Errorf("pbin resume range writer: base domain %s has no files", domain)

@@ -33,7 +33,7 @@ root and the binary block's shadow root; a PBT request uses the parent's shadow 
 `witnessAnchorForBlock` and `witnessAnchors` implement this table.
 
 Before building a witness, `checkWitnessAvailability` verifies that the datadir contains the requested trie's domain,
-that the domain covers the parent, and that it was not frozen or stopped before the parent. It also checks
+that the domain covers the parent, and that it was not stopped before the parent. It also checks
 `HistoryStartFrom` for retained commitment history and requires every shadow root needed by the anchor table. A failure
 names the requested trie and the failed condition. The check does not fall back to the other trie.
 

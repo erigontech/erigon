@@ -136,9 +136,19 @@ func TestConvertPBTResumeEarlierOutputMatchesFresh(t *testing.T) {
 	require.NoError(t, resumedSettingsErr)
 	resumedAgg, resumedAggErr := openPBTState(t.Context(), datadir.Open(baseOutput), resumedSettings, nil, log.New())
 	require.NoError(t, resumedAggErr)
+	defer resumedAgg.Close()
 	resumedAt := resumedAgg.BeginFilesRo()
-	resumedAt.Close()
-	resumedAgg.Close()
+	defer resumedAt.Close()
+	_, found, start, end, stateErr := resumedAt.DebugGetLatestFromFiles(kv.CommitmentBinDomain, commitment.KeyCommitmentState, ^uint64(0))
+	require.NoError(t, stateErr)
+	require.True(t, found)
+	require.Greater(t, start, uint64(0))
+	for _, txNum := range []uint64{start - 1, end} {
+		t.Run(fmt.Sprint(txNum), func(t *testing.T) {
+			err := verifyPBTStateRecords(resumedAt, []pbtStateRecord{{kv.CommitmentBinDomain, commitment.KeyCommitmentState}}, 0, txNum, "resume")
+			require.ErrorContains(t, err, fmt.Sprintf("not at conversion txNum %d", txNum))
+		})
+	}
 	require.Equal(t, readPBTBinLeaves(t, freshOutput, source.Tester.Dirs.Chaindata), readPBTBinLeaves(t, baseOutput, source.Tester.Dirs.Chaindata))
 	freshRows, resumedRows := readPBTBinRows(t, freshOutput, source.Tester.Dirs.Chaindata), readPBTBinRows(t, baseOutput, source.Tester.Dirs.Chaindata)
 	require.Equal(t, freshRows, resumedRows)

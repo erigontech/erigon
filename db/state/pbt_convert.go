@@ -48,11 +48,10 @@ type PBinConvertOptions struct {
 }
 
 type pbinResumeStateReader struct {
-	at         *AggregatorRoTx
-	state      []byte
-	baseTxNum  uint64
-	limitTxNum uint64
-	stepSize   uint64
+	at        *AggregatorRoTx
+	state     []byte
+	baseTxNum uint64
+	stepSize  uint64
 }
 
 func (r *pbinResumeStateReader) WithHistory() bool { return false }
@@ -70,7 +69,7 @@ func (r *pbinResumeStateReader) Read(domain kv.Domain, key []byte, stepSize uint
 			return bytes.Clone(record), step, err
 		}
 	}
-	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, r.limitTxNum)
+	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, 0)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -132,12 +131,13 @@ func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, err
 		return common.Hash{}, err
 	}
 	defer domains.Close()
-	if opts.Resume != nil {
-		baseTxNum := opts.Resume.BaseTxNum
+	var writer *PBinRangeWriter
+	limits.Workers = workers
+	if resume := opts.Resume; resume != nil {
+		baseTxNum := resume.BaseTxNum
 		baseFiles := opts.TargetAggregator.BeginFilesRo()
 		defer baseFiles.Close()
-		limitTxNum := max(baseTxNum, opts.Resume.BaseStateEnd)
-		commitmentReader := commitmentdb.StateReader(&pbinResumeStateReader{at: baseFiles, state: opts.Resume.BaseState, baseTxNum: baseTxNum, limitTxNum: limitTxNum, stepSize: opts.TargetAggregator.StepSize()})
+		commitmentReader := commitmentdb.StateReader(&pbinResumeStateReader{at: baseFiles, state: resume.BaseState, baseTxNum: baseTxNum, stepSize: opts.TargetAggregator.StepSize()})
 		plainReader := commitmentdb.NewLatestStateReader(opts.TargetTx, domains, commitmentdb.LatestStateReaderOptions{})
 		domains.GetCommitmentCtxForDomain(opts.TargetDomain).SetStateReader(commitmentdb.NewCommitmentSplitStateReader(
 			commitmentReader,
@@ -151,6 +151,18 @@ func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, err
 		}
 		if gotTxNum != baseTxNum {
 			return common.Hash{}, fmt.Errorf("pbin conversion: resume base state is at txNum %d, want %d", gotTxNum, baseTxNum)
+		}
+		writer, err = newPBinRangeWriterForResume(baseFiles, opts.TargetDomain, resume.BaseTxNum, opts.EndTxNum, resume.BaseState, resume.BaseStateEnd, resume.SourceRanges)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		writer.maxOps = limits.MaxOps
+		writer.maxBytes = limits.MaxBytes
+		writer.workers = workers
+	} else {
+		writer, err = newPBinRangeWriter(opts.TargetAggregator, opts.TargetDomain, opts.EndTxNum, limits)
+		if err != nil {
+			return common.Hash{}, err
 		}
 	}
 
@@ -192,22 +204,6 @@ func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, err
 			return returnErr
 		}
 		return streamErr
-	}
-	var writer *PBinRangeWriter
-	limits.Workers = workers
-	if opts.Resume != nil {
-		resume := *opts.Resume
-		writer, err = newPBinRangeWriterForResume(opts.TargetAggregator, opts.TargetDomain, resume.BaseTxNum, opts.EndTxNum, resume.BaseState, resume.BaseStateEnd, resume.SourceRanges)
-		if writer != nil {
-			writer.maxOps = limits.MaxOps
-			writer.maxBytes = limits.MaxBytes
-			writer.workers = workers
-		}
-	} else {
-		writer, err = newPBinRangeWriter(opts.TargetAggregator, opts.TargetDomain, opts.EndTxNum, limits)
-	}
-	if err != nil {
-		return common.Hash{}, err
 	}
 	writer.absentProbe = limits.AbsentProbe
 	root, err := writer.WriteAtBlock(ctx, opts.TargetTx, domains, leaves, opts.BlockNum)

@@ -24,7 +24,7 @@ import (
 
 const (
 	mergeBatchEntries = 4096
-	mergeBatchBytes   = 4 * 1024 * 1024
+	mergeBatchBytes   = 512 * 1024
 	mergeBatchRing    = 4
 )
 

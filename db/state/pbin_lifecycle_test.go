@@ -24,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -316,6 +317,93 @@ func TestPBinStoppedShadowDoesNotMerge(t *testing.T) {
 	merges := at.findMergeRange(2*alignStepSize, alignStepSize, 8)
 	require.False(t, merges.domain[kv.CommitmentDomain].any())
 	require.True(t, merges.domain[kv.AccountsDomain].values.needMerge)
+}
+
+func writeStoppedGuardRow(t *testing.T, db kv.RwDB, d *Domain, txNum uint64) {
+	t.Helper()
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	ro := d.beginForTests()
+	writer := ro.NewWriter(db)
+	require.NoError(t, writer.PutWithPrev([]byte(fmt.Sprintf("stopped-guard-%d", txNum)), []byte("value"), txNum, nil))
+	require.NoError(t, writer.Flush(t.Context(), tx))
+	writer.Close()
+	ro.Close()
+	require.NoError(t, tx.Commit())
+}
+
+func stoppedBuildCount(t *testing.T, db kv.RoDB, agg *Aggregator, toTxNum uint64) int32 {
+	t.Helper()
+	var builds atomic.Int32
+	agg.SetMaintenanceObserver(func(_ context.Context, event MaintenanceEvent) {
+		if event.Point == MaintenanceBuildStarted {
+			builds.Add(1)
+		}
+	})
+	finished, started := agg.buildFilesInBackground(db, toTxNum, false, toTxNum)
+	require.True(t, started)
+	<-finished
+	return builds.Load()
+}
+
+func TestPBinStoppedDomainDoesNotBuildSnapshot(t *testing.T) {
+	db, agg := pbinDualAggregator(t)
+	dirs := agg.Dirs()
+	ranges := []testFileRange{{0, 1}}
+	generateStateFiles(t, dirs, ranges)
+	generateCommitmentFile(t, dirs, ranges)
+	require.NoError(t, agg.OpenFolder(db))
+	writeStoppedGuardRow(t, db, agg.d[kv.CommitmentDomain], agg.StepSize()+9)
+	before := agg.d[kv.CommitmentDomain].dirtyFiles.Len()
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+
+	require.NoError(t, agg.buildFiles(t.Context(), db, kv.Step(1), 2*agg.StepSize(), nil, false))
+	require.Equal(t, before, agg.d[kv.CommitmentDomain].dirtyFiles.Len())
+}
+
+func TestPBinStoppedCommitmentDoesNotHoldStateMerge(t *testing.T) {
+	db, agg := pbinDualAggregator(t)
+	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	dirs := agg.Dirs()
+	generateStateFiles(t, dirs, []testFileRange{{0, 4}, {4, 5}, {5, 6}})
+	generateCommitmentFile(t, dirs, []testFileRange{{0, 1}})
+	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 4}, {4, 5}, {5, 6}})
+	require.NoError(t, agg.OpenFolder(db))
+	agg.ForTestReferencesInCommitmentBranches(kv.CommitmentDomain, true)
+	require.True(t, agg.referencesInCommitmentBranches())
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+
+	at := agg.BeginFilesRo()
+	ranges := at.findMergeRange(6*agg.StepSize(), agg.StepSize(), 8)
+	at.Close()
+	require.True(t, ranges.domain[kv.AccountsDomain].values.needMerge)
+	require.Equal(t, uint64(6*agg.StepSize()), ranges.domain[kv.AccountsDomain].values.to)
+}
+
+func TestPBinStoppedDomainDoesNotScheduleBackgroundBuild(t *testing.T) {
+	db, agg := pbinDualAggregator(t)
+	writeStoppedGuardRow(t, db, agg.d[kv.CommitmentDomain], agg.StepSize()+5)
+	require.NoError(t, agg.OpenFolder(db))
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+
+	require.Zero(t, stoppedBuildCount(t, db, agg, 2*agg.StepSize()))
+}
+
+func TestPBinStoppedShadowDoesNotClampBackgroundBuild(t *testing.T) {
+	db, agg := pbinDualAggregator(t)
+	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	dirs := agg.Dirs()
+	generateStateFiles(t, dirs, []testFileRange{{0, 2}})
+	generateCommitmentFile(t, dirs, []testFileRange{{0, 1}})
+	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 2}})
+	require.NoError(t, agg.OpenFolder(db))
+	writeStoppedGuardRow(t, db, agg.d[kv.AccountsDomain], 25)
+	writeStoppedGuardRow(t, db, agg.d[kv.AccountsDomain], 35)
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+
+	require.EqualValues(t, 1, stoppedBuildCount(t, db, agg, 3*agg.StepSize()))
 }
 
 func TestPBinStoppedHexReferencesSurviveStateMerge(t *testing.T) {

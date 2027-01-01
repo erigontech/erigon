@@ -1305,7 +1305,7 @@ type commitmentStateCandidate struct {
 }
 
 func SeekCommitments(ctx context.Context, tx kv.TemporalTx, contexts ...*SharedDomainsCommitmentContext) (txNum, blockNum uint64, err error) {
-	activeContexts := make([]*SharedDomainsCommitmentContext, 0, len(contexts))
+	activeContexts := 0
 	candidates := make([]commitmentStateCandidate, 0, len(contexts))
 	stoppedProvider, _ := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool })
 	for _, sdc := range contexts {
@@ -1317,7 +1317,7 @@ func SeekCommitments(ctx context.Context, tx kv.TemporalTx, contexts ...*SharedD
 			sdc.ResetPendingUpdates()
 			continue
 		}
-		activeContexts = append(activeContexts, sdc)
+		activeContexts++
 		trieContext := sdc.trieContext(tx, 0, 0, ctx, nil, nil)
 		candidateBlock, candidateTx, state, candidateErr := sdc.LatestCommitmentState(trieContext)
 		if candidateErr != nil {
@@ -1337,7 +1337,7 @@ func SeekCommitments(ctx context.Context, tx kv.TemporalTx, contexts ...*SharedD
 	}
 
 	if len(candidates) != 0 {
-		if len(candidates) != len(activeContexts) {
+		if len(candidates) != activeContexts {
 			return 0, 0, fmt.Errorf("%w: commitment state is missing for one or more domains", ErrTornCommitmentDatadir)
 		}
 		first := candidates[0]

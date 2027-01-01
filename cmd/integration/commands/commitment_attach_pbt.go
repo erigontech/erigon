@@ -1081,12 +1081,15 @@ func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs da
 		if err := linkOrCopyPBTFile(file.path, dst); err != nil {
 			return err
 		}
-		if err := syncPBTFileSidecar(file.path, dst); err != nil {
-			return err
-		}
 		stagedPaths = append(stagedPaths, rel)
-		if _, sidecarErr := os.Stat(file.path + ".torrent"); sidecarErr == nil {
+		sidecarPath := file.path + ".torrent"
+		if _, sidecarErr := os.Lstat(sidecarPath); sidecarErr == nil {
+			if err := linkOrCopyPBTFile(sidecarPath, dst+".torrent"); err != nil {
+				return err
+			}
 			stagedPaths = append(stagedPaths, rel+".torrent")
+		} else if !errors.Is(sidecarErr, fs.ErrNotExist) {
+			return sidecarErr
 		}
 		progress.Add(1)
 		touched[filepath.Dir(dst)] = struct{}{}
@@ -1247,21 +1250,13 @@ func removePBTPath(path string) error {
 	return nil
 }
 
-func syncPBTFileSidecar(src, dst string) error {
-	_, err := os.Stat(src + ".torrent")
-	if errors.Is(err, fs.ErrNotExist) {
-		return removePBTPath(dst + ".torrent")
-	}
-	if err != nil {
-		return err
-	}
-	return linkOrCopyPBTFile(src+".torrent", dst+".torrent")
-}
-
 func linkOrCopyPBTFile(src, dst string) error {
-	srcInfo, err := os.Stat(src)
+	srcInfo, err := os.Lstat(src)
 	if err != nil {
 		return err
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return fmt.Errorf("commitment attach-pbt: published file %s is not a regular file", src)
 	}
 	if dstInfo, statErr := os.Stat(dst); statErr == nil && os.SameFile(srcInfo, dstInfo) {
 		return nil

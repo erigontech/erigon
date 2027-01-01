@@ -1153,3 +1153,20 @@ func TestPBinReviewPhaseHookPreservesCallerMerge(t *testing.T) {
 	require.True(t, mutated)
 	require.Equal(t, uint64(7), ops[0].merge.nonce)
 }
+
+func TestProcessParallelRejectsMergeOnStorageKey(t *testing.T) {
+	for _, workers := range []int{1, 16} {
+		t.Run(fmt.Sprint(workers), func(t *testing.T) {
+			ops, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{
+				{Address: make([]byte, 20), Exists: true, Nonce: 7},
+				{Address: bytes.Repeat([]byte{1}, 20), Exists: true, Nonce: 8},
+			}})
+			require.NoError(t, err)
+			ops[0].Key = parallelRoundStorageKey(make([]byte, 32), 1)
+			base := newParallelRoundBase(map[string][]byte{})
+			_, err = base.trie().ProcessParallelContext(t.Context(), sortParallelRoundOps(ops), workers)
+			require.ErrorIs(t, err, errInsertKey)
+			require.Empty(t, base.main.records)
+		})
+	}
+}

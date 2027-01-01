@@ -36,7 +36,12 @@ func NewPBinRangeWriterWithLimitsForTest(aggregator *Aggregator, domain kv.Domai
 }
 
 func NewPBinRangeWriterForResume(aggregator *Aggregator, domain kv.Domain, baseTxNum, endTxNum uint64, baseState []byte, baseStateEnd uint64, sourceRanges [][2]uint64) (*PBinRangeWriter, error) {
-	return newPBinRangeWriterForResume(aggregator, domain, baseTxNum, endTxNum, baseState, baseStateEnd, sourceRanges)
+	var at *AggregatorRoTx
+	if aggregator != nil {
+		at = aggregator.BeginFilesRo()
+		defer at.Close()
+	}
+	return newPBinRangeWriterForResume(at, domain, baseTxNum, endTxNum, baseState, baseStateEnd, sourceRanges)
 }
 
 func VerifyPBinDomainRootWithStats(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, stats *pbt.VerifyStats) (common.Hash, error) {
