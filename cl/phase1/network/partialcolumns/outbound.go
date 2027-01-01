@@ -29,6 +29,8 @@ import (
 const (
 	maxOutboundBytes        = 128 << 20
 	maxOutboundBytesPerPeer = 8 << 20 // about 190 full columns of 21 blobs
+	// A peer can always have this much in its queue, also above maxOutboundBytes. So slow peers cannot stop the others.
+	minOutboundBytesPerPeer = 512 << 10
 )
 
 // outbound counts the bytes of the messages with cells that wait in the outbound queues of pubsub. After a peer reconnects,
@@ -117,7 +119,8 @@ func (o *outbound) reserve(id peer.ID, metadata []byte, size int) *outboundMessa
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.streams[id]
-	if s == nil || s.bytes+size > maxOutboundBytesPerPeer || o.bytes+size > maxOutboundBytes {
+	if s == nil || s.bytes+size > maxOutboundBytesPerPeer ||
+		s.bytes+size > minOutboundBytesPerPeer && o.bytes+size > maxOutboundBytes {
 		return nil
 	}
 	m := &outboundMessage{size: size}

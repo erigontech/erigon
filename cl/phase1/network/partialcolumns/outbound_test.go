@@ -41,9 +41,11 @@ func TestOutboundLimits(t *testing.T) {
 		require.NotNil(t, o.reserve(peer.ID(id), metadata, maxOutboundBytesPerPeer))
 	}
 	o.open("z")
-	require.Nil(t, o.reserve("z", metadata, 1), "limit of all peers")
+	require.NotNil(t, o.reserve("z", metadata, minOutboundBytesPerPeer), "slow peers do not stop the others")
+	require.Nil(t, o.reserve("z", []byte{1}, 1), "limit of all peers")
 	o.close("a")
-	require.NotNil(t, o.reserve("z", metadata, maxOutboundBytesPerPeer))
+	require.NotNil(t, o.reserve("z", []byte{1}, maxOutboundBytesPerPeer-minOutboundBytesPerPeer))
+	require.Nil(t, o.reserve("z", []byte{1}, 1))
 }
 
 func TestOutboundReconnect(t *testing.T) {

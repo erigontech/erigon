@@ -218,11 +218,9 @@ func sendRaw(t *testing.T, stream network.Stream, rpc *pubsub_pb.RPC) {
 }
 
 func TestPubsubCutsLongGroupID(t *testing.T) {
-	_, commitments := realCells(t, 1, 2)
-	block := blockInfo{root: testRoot, slot: testSlot, version: clparams.GloasVersion, commitments: commitments, needed: []uint64{1}}
 	synctest.Test(t, func(t *testing.T) {
 		net := mocknet.New()
-		node := newGossipNode(t, net, block, true)
+		node := newGossipNode(t, net, testBlock(testRoot, testSlot, testBlobs, 1), true)
 		node.join()
 		_, stream := connectRaw(t, net, node, func(s network.Stream) { _, _ = io.Copy(io.Discard, s); _ = s.Close() })
 		topic, id := testTopic(1), make([]byte, 1000)
@@ -237,12 +235,10 @@ func TestPubsubCutsLongGroupID(t *testing.T) {
 
 // Pubsub can report a stream as open after it closed. If the peer then leaves, pubsub does not report the stream as closed.
 func TestExchangeForgetsLostStreams(t *testing.T) {
-	_, commitments := realCells(t, testBlobs, 2)
-	block := blockInfo{root: testRoot, slot: testSlot, version: clparams.GloasVersion, commitments: commitments, needed: []uint64{1}}
 	synctest.Test(t, func(t *testing.T) {
 		net := mocknet.New()
 		net.SetLinkDefaults(mocknet.LinkOptions{Latency: 5 * time.Millisecond})
-		node := newGossipNode(t, net, block, true)
+		node := newGossipNode(t, net, testBlock(testRoot, testSlot, testBlobs, 1), true)
 		node.join()
 		node.addBlock(testRoot, testSlot)
 		node.offerColumn(testColumn(1))
