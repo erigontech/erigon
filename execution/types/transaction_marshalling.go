@@ -88,6 +88,15 @@ func (l AuthorizationList) MarshalFastJSONTo(s *jsonstream.Stream) error {
 	return nil
 }
 
+// ToAuthorizationList never returns nil, so an empty list is still written as an array.
+func ToAuthorizationList(auths []Authorization) AuthorizationList {
+	list := make(AuthorizationList, len(auths))
+	for i := range auths {
+		list[i] = JsonAuthorization{}.FromAuthorization(auths[i])
+	}
+	return list
+}
+
 func writeAuthorizationElem(s *jsonstream.Stream, a *JsonAuthorization) {
 	_ = a.MarshalFastJSONTo(s)
 }
@@ -169,10 +178,7 @@ func (tx *SetCodeTransaction) MarshalJSON() ([]byte, error) {
 	enc := toDynamicFeeTxJSON(&tx.DynamicFeeTransaction)
 	enc.Hash = tx.Hash()
 	enc.Type = hexutil.Uint64(tx.Type())
-	auths := make([]JsonAuthorization, len(tx.Authorizations))
-	for i := range tx.Authorizations {
-		auths[i] = JsonAuthorization{}.FromAuthorization(tx.Authorizations[i])
-	}
+	auths := []JsonAuthorization(ToAuthorizationList(tx.Authorizations))
 	enc.Authorizations = &auths
 	return json.Marshal(enc)
 }
@@ -197,25 +203,12 @@ func toDynamicFeeTxJSON(tx *DynamicFeeTransaction) *txJSON {
 }
 
 func toBlobTxJSON(tx *BlobTx) *txJSON {
-	var enc txJSON
-	// These are set for all txn types.
+	enc := toDynamicFeeTxJSON(&tx.DynamicFeeTransaction)
 	enc.Hash = tx.Hash()
 	enc.Type = hexutil.Uint64(tx.Type())
-	enc.ChainID = (*hexutil.U256)(&tx.ChainID)
-	enc.AccessList = &tx.AccessList
-	enc.Nonce = (*hexutil.Uint64)(&tx.Nonce)
-	enc.Gas = (*hexutil.Uint64)(&tx.GasLimit)
-	enc.MaxFeePerGas = (*hexutil.U256)(&tx.FeeCap)
-	enc.MaxPriorityFeePerGas = (*hexutil.U256)(&tx.TipCap)
-	enc.Value = (*hexutil.U256)(&tx.Value)
-	enc.Data = (*hexutil.Bytes)(&tx.Data)
-	enc.To = tx.To
-	enc.V = (*hexutil.U256)(&tx.V)
-	enc.R = (*hexutil.U256)(&tx.R)
-	enc.S = (*hexutil.U256)(&tx.S)
 	enc.MaxFeePerBlobGas = (*hexutil.U256)(&tx.MaxFeePerBlobGas)
 	enc.BlobVersionedHashes = tx.GetBlobHashes()
-	return &enc
+	return enc
 }
 
 func (btx *BlobTx) MarshalJSON() ([]byte, error) {

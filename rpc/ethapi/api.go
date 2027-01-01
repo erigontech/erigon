@@ -970,12 +970,7 @@ func newRPCTransaction(txn types.Transaction, baseFee, blobBaseFee *uint256.Int,
 			result.Accesses, result.YParity, result.V, result.R, result.S = nil, nil, nil, nil, nil
 		case types.SetCodeTxType:
 			setCodeTx := txn.(*types.SetCodeTransaction)
-			auths := setCodeTx.GetAuthorizations()
-			ats := make(types.AuthorizationList, len(auths))
-			for i := range auths {
-				ats[i] = types.JsonAuthorization{}.FromAuthorization(auths[i])
-			}
-			result.Authorizations = ats
+			result.Authorizations = types.ToAuthorizationList(setCodeTx.GetAuthorizations())
 		}
 	}
 
