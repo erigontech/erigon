@@ -37,7 +37,8 @@ type ContractCreatorData struct {
 	Creator common.Address `json:"creator"`
 }
 
-func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common.Address) (*ContractCreatorData, error) {
+func (api *OtterscanAPIImpl) GetContractCreator(ctx context.Context, addr common.Address) (_ *ContractCreatorData, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
