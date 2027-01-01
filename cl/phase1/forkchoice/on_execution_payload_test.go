@@ -6515,7 +6515,9 @@ func TestParkedEnvelopeEarlierReceiptDuringApply(t *testing.T) {
 		DoAndReturn(func(context.Context, *cltypes.Eth1Block, *common.Hash, []common.Hash, []hexutil.Bytes) (execution_client.PayloadStatus, error) {
 			// Fork choice released the lock while waiting for the engine.
 			earlier := *envelope
+			require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 			f.QueuePendingExecutionPayloadEnvelope(&earlier, deadline.Add(-time.Millisecond))
+			require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline), "a vote can run before NewPayload returns")
 			return execution_client.PayloadStatusValidated, nil
 		})
 
@@ -7448,4 +7450,43 @@ func TestSyncEnvelopePostAtHashRefreshBeforeColumns(t *testing.T) {
 	_, err := f.applyEnvelopeCoordinated(t.Context(), env, true, false, true, queueMissingEnvelope, time.Time{}, state, false)
 	require.ErrorIs(t, err, ErrEIP7594ColumnDataNotAvailable)
 	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+}
+
+func TestParkedEnvelopeDuringHashRefresh(t *testing.T) {
+	for _, mode := range []string{"later import", "deferred import", "with engine", "wrong execution hash", "different signature"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, state, block, env := validBlobEnvelopeFixture(t)
+			root := env.Message.BeaconBlockRoot
+			f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+			peerDas := das_mock.NewMockPeerDas(gomock.NewController(t))
+			peerDas.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, nil)
+			f.peerDas = peerDas
+			deadline := time.Now()
+			at := deadline
+			if mode == "wrong execution hash" {
+				env.Message.Payload.StateRoot[0] ^= 1
+				resignAdmissionEnvelope(t, cfg, state, env)
+			}
+			if mode == "with engine" || mode == "wrong execution hash" {
+				f.engine = execution_client.NewMockExecutionEngine(gomock.NewController(t))
+				f.recordExecutionPayloadArrival(root, block.Block.Slot, deadline)
+			}
+			if mode == "deferred import" {
+				at = time.Time{}
+			}
+			f.forkGraph = &postAtHashRefreshGraph{persistedEnvelopeForkGraph: graph, post: func() {
+				earlier := *env
+				if mode == "different signature" {
+					earlier.Signature[0] ^= 1
+				}
+				f.parkEnvelopeLocked(&earlier, deadline.Add(-time.Millisecond), false)
+				require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
+			}}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			_, err := f.applyEnvelopeCoordinated(t.Context(), env, true, true, true, queueMissingEnvelope, at, state, true)
+			require.ErrorIs(t, err, ErrEIP7594ColumnDataNotAvailable)
+			require.Equal(t, mode != "different signature" && mode != "wrong execution hash", f.ExecutionPayloadReceivedBefore(root, deadline))
+		})
+	}
 }

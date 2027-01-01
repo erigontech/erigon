@@ -689,7 +689,7 @@ func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 	if err != nil {
 		return nil, err
 	}
-	credit := f.canImproveEnvelopeArrival(root, receivedAt) && f.validateGossipTransactions(block.Block, envelope.Payload) == nil
+	credit := !receivedAt.IsZero() && f.validateGossipTransactions(block.Block, envelope.Payload) == nil
 	var blobErr error
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
@@ -1592,17 +1592,24 @@ func (f *ForkChoiceStore) parkEnvelopeLocked(signedEnvelope *cltypes.SignedExecu
 	if f.IsEnvelopeRejected(root) || f.forkGraph.HasEnvelope(root) {
 		return true
 	}
+	alreadyParked := false
 	if !replace {
 		if parked, ok := f.pendingEnvelopes.Peek(root); ok {
 			if !parked.Equal(signedEnvelope) {
 				return false
 			}
-			// A second delivery of the parked copy can carry an earlier receipt.
-			f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
-			return true
+			alreadyParked = true
 		}
 	}
-	f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
+	receipt := f.rememberPendingEnvelopeArrival(signedEnvelope, receivedAt, false)
+	// An identical delivery may arrive while NewPayload is still running.
+	// Only the signed copy that passed validation can move firstSeen.
+	if receipt.validated && f.canImproveEnvelopeArrival(root, receipt.receivedAt) {
+		f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, receipt.receivedAt)
+	}
+	if alreadyParked {
+		return true
+	}
 	if replace {
 		f.pendingEnvelopes.Add(root, signedEnvelope)
 		return true
@@ -1916,17 +1923,28 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	// Reject authenticated mismatches before waiting for columns that may never arrive.
 	// Sync with payload validation supplies a receipt. Without it, only a
 	// matching delivery can contribute a time, even while hashing is unlocked.
-	if validatePayload && receivedAt.IsZero() {
-		receivedAt = f.pendingEnvelopeReceivedAt(signedEnvelope, receivedAt)
+	if !validatePayload || !f.canImproveEnvelopeArrival(beaconBlockRoot, receivedAt) {
+		receivedAt = time.Time{}
 	}
 	block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, receivedAt)
 	if err != nil {
 		return false, err
 	}
-	if !validatePayload {
+	// A timed import already merged any earlier parked copy when recording
+	// validation. A deferred import may have gained its first receipt meanwhile.
+	if receivedAt.IsZero() {
 		at := f.pendingEnvelopeReceivedAt(signedEnvelope, time.Time{})
-		if f.canImproveEnvelopeArrival(beaconBlockRoot, at) && f.validateGossipTransactions(block.Block, envelope.Payload) == nil {
-			f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, at)
+		if f.canImproveEnvelopeArrival(beaconBlockRoot, at) {
+			if validatePayload && f.engine != nil {
+				// Only bid commitments were checked. Authenticate the execution
+				// hash off-lock before using this newly eligible receipt.
+				block, err = f.validateEnvelopeHashesLocked(signedEnvelope, block, at)
+				if err != nil {
+					return false, err
+				}
+			} else if f.validateGossipTransactions(block.Block, envelope.Payload) == nil {
+				f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, at)
+			}
 		}
 	}
 	if checkBlobData {
