@@ -3145,6 +3145,8 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 // failure. It does NOT use the contiguous VersionTooEarly gate (inherently in-order,
 // would block every out-of-order tx); read stability for base reads is instead
 // enforced by the write-change re-validation in nextResult.
+var occTailValidate = dbg.EnvBool("OCC_TAIL_VALIDATE", true)
+
 func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	// Run to a fixpoint: advancing the frontier at the end of a pass can unblock more
 	// txs, which would otherwise wait for a worker result that may never arrive once
@@ -3166,7 +3168,10 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 
 			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
 			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			valid, blocker := true, -1 // bound stub: validation assumed valid
+			if occTailValidate {
+				valid, blocker = be.validateWithBlocker(txVersion.TxIndex)
+			}
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
