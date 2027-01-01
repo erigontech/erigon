@@ -95,6 +95,30 @@ func (t transientStorage) Set(j *journal, snapshot int, addr accounts.Address, k
 	}
 }
 
+// SetVouch is Set for the EIP-8565 vouch store: it journals under kindVouchStorage
+// so a revert restores the vouch store rather than transient storage.
+func (t transientStorage) SetVouch(j *journal, addr accounts.Address, key *TransientKey, value *uint256.Int) {
+	s := t[addr]
+	i, cell := -1, -1
+	if s != nil {
+		i, cell = s.find(key)
+	}
+	if i < 0 {
+		if value.IsZero() {
+			return
+		}
+		if s == nil {
+			s = &transientSlots{}
+			t[addr] = s
+		}
+		i = s.add(key, cell)
+	}
+	if prev := s.values[i]; prev != *value {
+		j.vouchStorageChange(addr, i, prev)
+		s.values[i] = *value
+	}
+}
+
 // restore writes back a value that Set journalled for the slot index. It skips slots
 // that Prepare's clear dropped: a revert crosses it when transactions share one snapshot.
 func (t transientStorage) restore(addr accounts.Address, slot int, value uint256.Int) {

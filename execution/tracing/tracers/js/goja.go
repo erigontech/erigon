@@ -136,14 +136,13 @@ type jsTracer struct {
 	stopped           atomic.Bool
 
 	// Methods exposed by tracer
-	result        goja.Callable
-	fault         goja.Callable
-	step          goja.Callable
-	enter         goja.Callable
-	exit          goja.Callable
-	accountRead   goja.Callable
-	storageAccess goja.Callable
-	txStart       goja.Callable
+	result      goja.Callable
+	fault       goja.Callable
+	step        goja.Callable
+	enter       goja.Callable
+	exit        goja.Callable
+	accountRead goja.Callable
+	txStart     goja.Callable
 
 	// Underlying structs being passed into JS
 	log         *steplog
@@ -161,14 +160,11 @@ type jsTracer struct {
 // the name of a built-in JS tracer or a Javascript snippet which
 // evaluates to an expression returning an object with certain methods.
 // The methods `result` and `fault` are required to be present.
-// The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess` and `txStart` are optional,
+// The methods `step`, `enter`, `exit`, `accountRead` and `txStart` are optional,
 // but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
 // reads that account, after the account access gas is paid. ctx contains the
 // transaction context available so far; completion fields such as gasUsed are not set yet.
-// storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
-// storage slots when protocol code reads or writes the slot without executing SLOAD or
-// SSTORE, after the access is paid and before a write changes the slot.
 // txStart(addrs, db) runs before a transaction changes any state. addrs holds byte-buffer
 // addresses of the accounts the transaction names: the sender, the recipient or the frame
 // targets, and the signers of its EIP-7702 authorizations.
@@ -259,9 +255,6 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	if t.accountRead, _, err = method("accountRead"); err != nil {
 		return nil, err
 	}
-	if t.storageAccess, _, err = method("storageAccess"); err != nil {
-		return nil, err
-	}
 	if t.txStart, _, err = method("txStart"); err != nil {
 		return nil, err
 	}
@@ -304,9 +297,6 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	if t.accountRead != nil {
 		hooks.OnAccountRead = t.OnAccountRead
-	}
-	if t.storageAccess != nil {
-		hooks.OnStorageAccess = t.OnStorageAccess
 	}
 	return &tracers.Tracer{
 		Hooks:     hooks,
@@ -461,26 +451,6 @@ func (t *jsTracer) OnAccountRead(addr accounts.Address) {
 	}
 	if _, err := t.accountRead(t.obj, value, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
 		t.onError("accountRead", err)
-	}
-}
-
-func (t *jsTracer) OnStorageAccess(addr accounts.Address, slot accounts.StorageKey) {
-	if t.err != nil {
-		return
-	}
-	address, key := addr.Value(), slot.Value()
-	addrValue, err := t.toBuf(t.vm, address[:])
-	if err != nil {
-		t.onError("storageAccess", err)
-		return
-	}
-	slotValue, err := t.toBuf(t.vm, key[:])
-	if err != nil {
-		t.onError("storageAccess", err)
-		return
-	}
-	if _, err := t.storageAccess(t.obj, addrValue, slotValue, t.dbValue, t.vm.ToValue(t.ctx)); err != nil {
-		t.onError("storageAccess", err)
 	}
 }
 

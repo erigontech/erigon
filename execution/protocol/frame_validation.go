@@ -56,7 +56,7 @@ type FrameValidation struct {
 // FrameSignerDependency records a recovered signer's paid ECRECOVER code read,
 // including reads that reject the signer. CodeAllowed means the raw code is
 // empty or an EIP-7702 delegation indicator.
-// Canonical means the digest equals the signature hash.
+// Canonical means the digest equals TXPARAM(0x08).
 type FrameSignerDependency struct {
 	Address     common.Address
 	CodeAllowed bool
@@ -259,10 +259,7 @@ func (v *frameValidationTracer) checkTarget(address accounts.Address, top bool) 
 			v.fail(errors.New("delegated validation target"))
 			return
 		}
-		// A frame at a keyed account loads nothing from its delegate.
-		if !bytes.Equal(code, types.FrameKeyedAccountCode) {
-			v.dependencies[delegate.Value()] = struct{}{}
-		}
+		v.dependencies[delegate.Value()] = struct{}{}
 	}
 	if len(code) == 0 && !allowEmptyCode {
 		v.fail(errors.New("validation target has no code"))
@@ -355,8 +352,20 @@ func (v *frameValidationTracer) onOpcode(pc uint64, op byte, gas mdgas.MdGas, co
 	case vm.BLOCKHASH, vm.COINBASE, vm.NUMBER, vm.SLOTNUM, vm.DIFFICULTY, vm.GASLIMIT,
 		vm.GASPRICE, vm.BASEFEE, vm.BLOBBASEFEE,
 		vm.BALANCE, vm.SELFBALANCE,
-		vm.INVALID, vm.SELFDESTRUCT, vm.SETSELFDELEGATE:
+		vm.INVALID, vm.SELFDESTRUCT:
 		banned = true
+	case vm.SETSELFDELEGATE:
+		// Banned except while tx.sender is being created inside the first deploy
+		// frame, where installing the sender's code is the purpose of the frame.
+		banned = true
+		if deploying && scope.Address().Value() == ctx.Transaction.SenderAddress {
+			created, err := v.evm.TransactionState().IsBeingCreated(scope.Address())
+			if err != nil {
+				v.fail(err)
+				return
+			}
+			banned = !created
+		}
 	case vm.TIMESTAMP:
 		frame := &ctx.Transaction.Frames[ctx.Index]
 		banned = !frame.IsExpiryVerifier() || scope.Address().Value() != types.FrameExpiryVerifier || !bytes.Equal(scope.Code(), frameExpiryCode)

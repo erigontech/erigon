@@ -70,11 +70,6 @@
 		this.lookupAccount(addr, db);
 	},
 
-	storageAccess: function(addr, slot, db, ctx) {
-		this.lookupAccount(addr, db);
-		this.lookupStorage(addr, slot, db);
-	},
-
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
 		this.lookupAccount(log.contract.getAddress(), db);

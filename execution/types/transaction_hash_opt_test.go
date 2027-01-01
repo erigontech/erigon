@@ -18,7 +18,6 @@ package types
 
 import (
 	"bytes"
-	"crypto/sha3"
 	"testing"
 
 	"github.com/erigontech/erigon/common"
@@ -141,8 +140,12 @@ func TestFrameHashWithoutProofs(t *testing.T) {
 		if err := tx.MarshalBinary(&buf); err != nil {
 			t.Fatalf("MarshalBinary: %v", err)
 		}
-		if got, want := tx.Hash(), common.Hash(sha3.SumSHAKE256(buf.Bytes(), 32)); got != want {
+		want := shake256SigHash(buf.Bytes())
+		if got := tx.Hash(); got != want {
 			t.Fatalf("Frame Hash %x != signature hash %x", got, want)
+		}
+		if got := tx.SigningHash(nil); got != want {
+			t.Fatalf("Frame SigningHash %x != signature hash %x", got, want)
 		}
 	}
 }

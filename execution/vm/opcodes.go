@@ -112,8 +112,12 @@ const (
 )
 
 const (
+	// VOUCH (EIP-8565): write-only vouch store read by ecRecover.
+	VOUCH           OpCode = 0xa5
 	SETSELFDELEGATE OpCode = 0xa7
 	APPROVE         OpCode = 0xaa
+	// EIP-8163 reserves EXTENSION; it has no operation and behaves as INVALID on L1.
+	EXTENSION OpCode = 0xae
 )
 
 const (
@@ -425,7 +429,9 @@ var opCodeToString = [256]string{
 	INVALID:      "INVALID",
 	SELFDESTRUCT: "SELFDESTRUCT",
 
+	VOUCH:           "VOUCH",
 	SETSELFDELEGATE: "SETSELFDELEGATE",
+	EXTENSION:       "EXTENSION",
 }
 
 func (op OpCode) String() string {
@@ -599,7 +605,9 @@ var stringToOp = map[string]OpCode{
 	"INVALID":        INVALID,
 	"SELFDESTRUCT":   SELFDESTRUCT,
 
+	"VOUCH":           VOUCH,
 	"SETSELFDELEGATE": SETSELFDELEGATE,
+	"EXTENSION":       EXTENSION,
 }
 
 // StringToOp returns the opcode for an uppercase mnemonic.

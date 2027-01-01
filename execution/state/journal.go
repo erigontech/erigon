@@ -56,6 +56,7 @@ const (
 	kindAccessListAddAccount
 	kindAccessListAddSlot
 	kindTransientStorage
+	kindVouchStorage
 	kindTransientSlotsAdded
 	kindFrameApproval
 	kindFrameStateGas
@@ -294,6 +295,10 @@ func (j *journal) transientStorageChange(account accounts.Address, slot int, pre
 	j.push(journalEntry{kind: kindTransientStorage, account: account, value: prevalue, aux: uint64(slot)})
 }
 
+func (j *journal) vouchStorageChange(account accounts.Address, slot int, prevalue uint256.Int) {
+	j.push(journalEntry{kind: kindVouchStorage, account: account, value: prevalue, aux: uint64(slot)})
+}
+
 // transientSlotsAdded journals the slots [aux, value[0]) of account as added; Set grows value[0].
 func (j *journal) transientSlotsAdded(account accounts.Address, firstSlot int) {
 	j.push(journalEntry{kind: kindTransientSlotsAdded, account: account, value: uint256.Int{uint64(firstSlot + 1)}, aux: uint64(firstSlot)})
@@ -305,7 +310,7 @@ func (j *journal) transientSlotsAdded(account accounts.Address, firstSlot int) {
 // dropping either loses a recreated account from dirties, diverging the state root.
 func (je *journalEntry) dirtied() (accounts.Address, bool) {
 	switch je.kind {
-	case kindPendingDelegation, kindTransientStorage, kindTransientSlotsAdded, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
+	case kindPendingDelegation, kindTransientStorage, kindVouchStorage, kindTransientSlotsAdded, kindRefund, kindDeferredCredit, kindAccessListAddAccount, kindAccessListAddSlot:
 		return accounts.NilAddress, false
 	case kindFrameApproval, kindFrameStateGas, kindFrameStorageOwner, kindFrameTransient:
 		return accounts.NilAddress, false
@@ -435,6 +440,9 @@ func (je *journalEntry) revert(s *TransactionState) error {
 		s.transientStorage.restore(je.account, int(je.aux), je.value)
 		return nil
 
+	case kindVouchStorage:
+		s.vouchStore.restore(je.account, int(je.aux), je.value)
+		return nil
 	case kindTransientSlotsAdded:
 		s.transientStorage.clearRange(je.account, int(je.aux), int(je.value[0]))
 		return nil

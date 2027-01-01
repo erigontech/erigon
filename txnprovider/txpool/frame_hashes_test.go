@@ -58,7 +58,7 @@ func framePoolVariant(t *testing.T, sender common.Address, proof byte) *TxnSlot 
 	if proof == otherValidFrameProof {
 		witness = otherFrameVariantWitness(t, msg, witness)
 	}
-	claim := types.NewFrameClaim(types.FrameSecp256k1Verifier, key[:], msg[:])
+	claim := types.FrameClaim{Verifier: types.FrameSecp256k1Verifier, Key: key, Message: msg}
 	tx.Frames = append([]types.Frame{claim.ProofFrame(witness, 7000)}, tx.Frames...)
 	tx.Fees.MaxFee.SetUint64(2 * tx.GetGasLimit())
 	require.NoError(t, tx.Validate())

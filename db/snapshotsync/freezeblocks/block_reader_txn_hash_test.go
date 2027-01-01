@@ -450,8 +450,7 @@ func signTxns(t *testing.T, n int) []types.Transaction {
 }
 
 func frameTxnWithProof() *types.FrameTransaction {
-	claimKey, claimMsg := common.Hash{1}, common.Hash{}
-	claim := types.NewFrameClaim(common.Address{1}, claimKey[:], claimMsg[:])
+	claim := types.FrameClaim{Verifier: common.Address{1}, Key: common.Hash{1}}
 	return &types.FrameTransaction{Frames: []types.Frame{claim.ProofFrame([]byte{1, 2}, 5_000)}}
 }
 
