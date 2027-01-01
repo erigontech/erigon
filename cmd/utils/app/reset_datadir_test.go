@@ -609,3 +609,10 @@ func TestResetCaplinRefusesParentLinkWithoutTarget(t *testing.T) {
 	require.ErrorContains(t, err, caplin)
 	require.FileExists(t, snapshot)
 }
+
+func TestChainNameFromChaindataWithoutDatabaseDoesNotOpenIt(t *testing.T) {
+	chainName, err := getChainNameFromChainData(t.Context(), log.Root(), t.TempDir())
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotErrorIs(t, err, mdbx.ErrDBDoesNotExists)
+	require.False(t, chainName.Ok)
+}
