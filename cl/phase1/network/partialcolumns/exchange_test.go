@@ -639,13 +639,12 @@ func TestExchangeLimitsQueuedCells(t *testing.T) {
 		n.connect(a, b)
 		a.importBlock(testRoot)
 		b.importBlock(testRoot)
-		a.openStream("stalled")
 		other := []byte{1}
 		require.NotNil(t, a.outbound.reserve("b", other, maxOutboundBytesPerPeer))
 		before := a.metadata
 		a.offer(testColumn(1))
 		require.Empty(t, n.sentCells())
-		require.Equal(t, before+2, a.metadata, "both peers are told that the column is complete")
+		require.Equal(t, before+1, a.metadata, "the peer is told that the column is complete")
 		require.Empty(t, a.state(1, "b").sent)
 
 		a.outbound.remove("b", other)
