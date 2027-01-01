@@ -172,3 +172,29 @@ func TestBlockPostValidation_StaleReceiptBloomIsRejected(t *testing.T) {
 	err := DefaultBlockPostValidation(header, 21_000, 0, true, true, receipts, nil, log.New())
 	require.ErrorContains(t, err, "receiptHash mismatch")
 }
+
+func TestBlockPostValidation_WrongHeaderBloomIsRejectedWithExecutorBlooms(t *testing.T) {
+	t.Parallel()
+
+	receipt := &types.Receipt{
+		Status:            types.ReceiptStatusSuccessful,
+		CumulativeGasUsed: 21_000,
+		Logs: []*types.Log{{
+			Address: common.HexToAddress("0x1111111111111111111111111111111111111111"),
+			Topics:  []common.Hash{common.HexToHash("0x01")},
+		}},
+	}
+	receipts := types.Receipts{receipt}
+	receipt.Bloom = types.CreateBloom(receipts)
+	header := &types.Header{
+		Number:      *uint256.NewInt(4_370_000),
+		GasUsed:     21_000,
+		ReceiptHash: types.DeriveSha(receipts),
+	}
+
+	err := DefaultBlockPostValidation(header, 21_000, 0, true, true, receipts, nil, log.New())
+	require.ErrorContains(t, err, "invalid bloom")
+
+	header.Bloom = receipt.Bloom
+	require.NoError(t, DefaultBlockPostValidation(header, 21_000, 0, true, true, receipts, nil, log.New()))
+}
