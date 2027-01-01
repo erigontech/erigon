@@ -31,9 +31,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -600,6 +602,48 @@ func TestFacadePruneRejectsAWriteIntoTheBucketItRemoves(t *testing.T) {
 
 	close(fs.removeRelease)
 	require.NoError(t, <-pruneDone)
+}
+
+func TestFacadeCloseWaitsForARunningPruneAndRejectsLaterOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newPruneRaceFs(afero.NewMemMapFs())
+		fs.removePath = "0"
+		storage := OpenDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
+
+		const retainedSlot = subdivisionSlot + 1
+		retainedRoot := common.Hash{2}
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), common.Hash{1}, 0, createTestDataColumnSidecar(1, 0)))
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), retainedRoot, 0, createTestDataColumnSidecar(retainedSlot, 0)))
+
+		pruneDone := make(chan error, 1)
+		go func() { pruneDone <- storage.PruneBelow(t.Context(), subdivisionSlot) }()
+		<-fs.removeEntered
+
+		closeDone := make(chan struct{})
+		go func() {
+			storage.Close()
+			close(closeDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-closeDone:
+			assert.Fail(t, "Close returned while a prune was removing a bucket")
+		default:
+		}
+
+		close(fs.removeRelease)
+		require.NoError(t, <-pruneDone)
+		<-closeDone
+
+		err := storage.PruneBelow(t.Context(), 2*subdivisionSlot)
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		assert.ErrorIs(t, err, ErrPruneNotStarted)
+		assert.Equal(t, uint64(subdivisionSlot), storage.pruneFloor.Load())
+		assert.Equal(t, []string{"1"}, rootEntryNames(t, fs))
+		exists, err := storage.ColumnSidecarExists(t.Context(), retainedSlot, retainedRoot, 0)
+		require.NoError(t, err)
+		assert.True(t, exists)
+	})
 }
 
 func TestFacadeWriteRacingPruneLeavesNoPartialFile(t *testing.T) {

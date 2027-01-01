@@ -174,6 +174,10 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 	if bs.historyRead.Load() {
 		return 0, nil
 	}
+	if err := bs.startMaintenance(); err != nil {
+		return 0, err
+	}
+	defer bs.maintenance.Done()
 	buckets, err := bs.buckets()
 	if err != nil {
 		return 0, err
@@ -205,6 +209,10 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 }
 
 func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 	return bs.db.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Delete(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
 	})
@@ -253,6 +261,10 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 	lock := bs.forSlot(slot)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 
 	tx, err := bs.db.BeginRw(ctx)
 	if err != nil {

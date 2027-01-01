@@ -18,6 +18,7 @@ package blob_storage
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"runtime"
@@ -29,6 +30,7 @@ import (
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -536,6 +538,48 @@ func TestBlobStoreCloseRefusesALaterEmptyBatch(t *testing.T) {
 		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
 		require.NoError(t, err)
 		require.Nil(t, row, "a refused empty batch must not leave a count row")
+		return nil
+	}))
+}
+
+func TestBlobStoreCloseRefusesALaterRemove(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	root := common.Hash{1}
+	const slot = 100
+	sidecar := testSidecar(slot, 0, 1)
+	require.NoError(t, bs.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+
+	bs.Close()
+	assert.ErrorIs(t, bs.RemoveBlobSidecars(t.Context(), slot, root), io.ErrClosedPipe)
+	sidecars, found, err := bs.ReadBlobSidecars(t.Context(), slot, root)
+	require.NoError(t, err)
+	require.True(t, found, "a refused remove must leave the sidecar readable")
+	require.Len(t, sidecars, 1)
+}
+
+func TestBlobStoreClosePreservesHistoryEnd(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	bs.Close()
+
+	_, err := bs.KeepHistory(t.Context(), 100_000, 20_000)
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+	stored := binary.BigEndian.AppendUint64(nil, subdivisionSlot)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		row, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		require.NoError(t, err)
+		assert.Nil(t, row)
+		return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, stored)
+	}))
+
+	assert.ErrorIs(t, bs.ForgetHistory(t.Context()), io.ErrClosedPipe)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		require.NoError(t, err)
+		require.Equal(t, stored, row, "a refused ForgetHistory must keep the history end")
 		return nil
 	}))
 }
