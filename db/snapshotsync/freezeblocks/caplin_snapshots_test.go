@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/version"
@@ -1064,6 +1065,72 @@ func TestRetireBlobsBelowKeepsSegmentsOpenedAfterTheListCheck(t *testing.T) {
 	require.NoError(t, err)
 	require.FileExists(t, snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit).Path)
 	require.False(t, retired)
+}
+
+func TestRetireBlobsBelowKeepsSegmentsAfterASkippedFile(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	const slot = uint64(2*limit + 7)
+	encoded, err := blobSidecar(slot, 3).EncodeSSZ(nil)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name        string
+		replacement []byte
+	}{
+		{name: "corrupt file", replacement: []byte("corrupt")},
+		{name: "zero byte file", replacement: []byte{}},
+	} {
+		for _, publishedOnly := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s published %t", tc.name, publishedOnly), func(t *testing.T) {
+				dirs := datadir.New(t.TempDir())
+				writeEmptyBlobSidecarsSegment(t, dirs, 0, limit)
+				writeEmptyBlobSidecarsSegment(t, dirs, limit, 2*limit)
+				writeCaplinSegment(t, dirs, snaptype.BlobSidecars, 2*limit, 3*limit, true, func(s uint64) []byte {
+					if s == slot {
+						return encoded
+					}
+					return nil
+				})
+				a := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit)
+				b := snaptype.BlobSidecars.FileInfo(dirs.Snap, limit, 2*limit)
+				c := snaptype.BlobSidecars.FileInfo(dirs.Snap, 2*limit, 3*limit)
+				validA, err := os.ReadFile(a.Path)
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(a.Path, tc.replacement, 0o644))
+
+				previous := append([]byte{}, snapcfg.GetToml("mainnet")...)
+				original, _ := snapcfg.KnownCfg("mainnet")
+				t.Cleanup(func() { require.NoError(t, snapcfg.SetToml("mainnet", previous, original.Local)) })
+				require.NoError(t, snapcfg.SetToml("mainnet", []byte(fmt.Sprintf("%q = \"aa\"\n", b.Name())), false))
+
+				sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+				t.Cleanup(sn.Close)
+				require.NoError(t, sn.OpenFolderOptimistically())
+				view := sn.View()
+				require.Len(t, view.BlobSidecars(), 2)
+				require.Equal(t, b.Name(), view.BlobSidecars()[0].Src().FileName())
+				require.Equal(t, c.Name(), view.BlobSidecars()[1].Src().FileName())
+				view.Close()
+
+				deleteCalls := 0
+				retired, err := sn.RetireBlobsBelow(2*limit, publishedOnly, func([]string) error {
+					deleteCalls++
+					return nil
+				})
+				require.NoError(t, err)
+				require.FileExists(t, b.Path)
+				require.False(t, retired)
+				require.Zero(t, deleteCalls)
+
+				require.NoError(t, os.WriteFile(a.Path, validA, 0o644))
+				require.NoError(t, sn.OpenFolderOptimistically())
+				sidecars, err := sn.ReadBlobSidecars(slot)
+				require.NoError(t, err)
+				require.Len(t, sidecars, 1)
+				require.Equal(t, slot, sidecars[0].SignedBlockHeader.Header.Slot)
+				require.Equal(t, uint64(3*limit), sn.FrozenBlobs())
+			})
+		}
+	}
 }
 
 func TestRetireBlobsBelowWaitsForOverlapCleanup(t *testing.T) {

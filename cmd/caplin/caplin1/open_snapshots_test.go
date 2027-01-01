@@ -27,6 +27,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/clparams"
@@ -178,19 +179,39 @@ func TestRetireBlobSnapshotsAfterStartup(t *testing.T) {
 }
 
 func TestRetireBlobSnapshotsUsesNetworkList(t *testing.T) {
-	for _, network := range []string{"mainnet", "sepolia", "hoodi", "gnosis", "chiado", "bloatnet"} {
-		t.Run(network, func(t *testing.T) {
-			_, beaconCfg, networkID, err := clparams.GetConfigsByNetworkName(network)
+	for _, tc := range []struct {
+		network    string
+		customName string
+	}{
+		{network: "mainnet"},
+		{network: "sepolia"},
+		{network: "hoodi"},
+		{network: "gnosis"},
+		{network: "chiado"},
+		{network: "bloatnet"},
+		{network: "mainnet", customName: "mainnet"},
+		{network: "mainnet", customName: "unknown-custom"},
+	} {
+		name := tc.network
+		if tc.customName != "" {
+			name += " custom " + tc.customName
+		}
+		t.Run(name, func(t *testing.T) {
+			_, beaconCfg, networkID, err := clparams.GetConfigsByNetworkName(tc.network)
 			require.NoError(t, err)
+			if tc.customName != "" {
+				networkID = clparams.CustomNetwork
+				beaconCfg.ConfigName = tc.customName
+			}
 			beaconCfg.DenebForkEpoch = 0
 			const limit = uint64(2 * snaptype.CaplinMergeLimit)
 			dirs := datadir.New(t.TempDir())
-			previous := append([]byte{}, snapcfg.GetToml(network)...)
-			original, _ := snapcfg.KnownCfg(network)
-			t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(network, previous, original.Local)) })
+			previous := append([]byte{}, snapcfg.GetToml(tc.network)...)
+			original, _ := snapcfg.KnownCfg(tc.network)
+			t.Cleanup(func() { require.NoError(t, snapcfg.SetToml(tc.network, previous, original.Local)) })
 			first := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, snaptype.CaplinMergeLimit)
 			newest := snaptype.BlobSidecars.FileInfo(dirs.Snap, snaptype.CaplinMergeLimit, limit)
-			require.NoError(t, snapcfg.SetToml(network, []byte(fmt.Sprintf("%q = \"aa\"\n", first.Name())), false))
+			require.NoError(t, snapcfg.SetToml(tc.network, []byte(fmt.Sprintf("%q = \"aa\"\n", first.Name())), false))
 
 			logger := log.New()
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
@@ -199,12 +220,24 @@ func TestRetireBlobSnapshotsUsesNetworkList(t *testing.T) {
 			require.NoError(t, freezeblocks.DumpBlobsSidecar(t.Context(), store, db, 0, limit, 0, dirs, 1, noBlobs, log.LvlDebug, logger))
 			require.FileExists(t, first.Path)
 
+			deleteCalls := 0
+			client := downloaderproto.NewMockDownloaderClient(gomock.NewController(t))
+			client.EXPECT().Delete(gomock.Any(), gomock.Any()).AnyTimes().Do(func(context.Context, *downloaderproto.DeleteRequest, ...grpc.CallOption) {
+				deleteCalls++
+			})
+			snDownloader := downloader.NewRpcClient(client, dirs.Snap)
 			sn := openCaplinSnapshots(beaconCfg, networkID, dirs, false, logger)
 			t.Cleanup(sn.Close)
 			require.Equal(t, limit, sn.FrozenBlobs())
-			a := antiquary.NewAntiquary(t.Context(), store, nil, nil, beaconCfg, dirs, nil, db, nil, sn, nil, nil, logger, false, false, false, false, 0, nil, nil)
+			a := antiquary.NewAntiquary(t.Context(), store, nil, nil, beaconCfg, dirs, snDownloader, db, nil, sn, nil, nil, logger, false, false, false, false, 0, nil, nil)
 			require.NoError(t, a.RetireBlobSnapshotsBelow(limit, true))
-			require.NoFileExists(t, first.Path)
+			if tc.customName == "" {
+				require.NoFileExists(t, first.Path)
+				require.Equal(t, 1, deleteCalls)
+			} else {
+				require.FileExists(t, first.Path)
+				require.Zero(t, deleteCalls)
+			}
 			require.FileExists(t, newest.Path)
 		})
 	}
