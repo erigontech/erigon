@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"math"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -72,8 +73,10 @@ func TestKeccak256PreimageTracer(t *testing.T) {
 		{"out of gas on memory growth", "6001620fffff2000", 100_000, [][]byte{{0}}},
 		{"stack underflow", "600020", 100_000, nil},
 		{"ends 1 MiB past the end of memory", "621000005f2000", 10_000_000, [][]byte{make([]byte, 1<<20)}},
-		{"ends more than 1 MiB past the end of memory", "6001621000012000", 100_000, nil},
+		{"pads more than 1 MiB", "621000015f2000", 100_000, nil},
+		{"one byte more than 1 MiB past the end of memory", "6001621000012000", 100_000, [][]byte{{0}}},
 		{"offset from 2^63", "600167ffffffffffffffff2000", 100_000, nil},
+		{"empty at offset 2^63", "5f6780000000000000002000", 100_000, [][]byte{{}}},
 		{"offset plus size overflows int64", "6740000000000000006740000000000000002000", 100_000, nil},
 		{"operands are cut to 64 bits", "60007f01000000000000000000000000000000000000000000000000000000000000002000", 100_000, [][]byte{{}}},
 	} {
@@ -156,6 +159,21 @@ func TestKeccak256PreimageTracerRecordedBytes(t *testing.T) {
 	tracer.Stop(errors.New("execution timeout"))
 	_, err = tracer.GetResult()
 	require.EqualError(t, err, "trace exceeds the size limit")
+}
+
+// An empty input reads no memory, so a failed KECCAK256 records the empty preimage without padding at any offset.
+func TestKeccak256PreimageTracerEmptyInputFarPastMemory(t *testing.T) {
+	t.Parallel()
+	failed := errors.New("out of gas")
+	for _, offset := range []uint64{64, 1 << 63, math.MaxUint64} {
+		tracer := &keccak256PreimageTracer{preimages: make(map[common.Hash]hexutil.Bytes)}
+		scope := &fakeOpContext{stack: []uint256.Int{{}, *uint256.NewInt(offset)}, memory: make([]byte, 32)}
+		for range 2 {
+			tracer.OnOpcodeV2(0, byte(vm.KECCAK256), mdgas.MdGas{}, mdgas.MdGasCost{}, scope, nil, 1, failed)
+			require.Nil(t, tracer.reason.Load(), "offset %d", offset)
+			require.Equal(t, preimageEntrySize(nil), tracer.recordedBytes, "offset %d", offset)
+		}
+	}
 }
 
 // A child that runs out of gas on KECCAK256(0, size) costs about 700 gas but is recorded with size bytes of zero padding.

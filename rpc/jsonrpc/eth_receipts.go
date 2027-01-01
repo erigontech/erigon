@@ -49,7 +49,6 @@ const ErrBlockRangeIntoFuture = "block range extends beyond current head block"
 var errBlockRangeIntoFuture = &rpc.CustomError{Message: ErrBlockRangeIntoFuture, Code: rpc.ErrCodeInvalidParams}
 
 var (
-	errInvalidBlockRange               = "invalid block range params"
 	errExceedBlockRange                = "query block range exceeds server limit, narrow your filter"
 	errBlockHashWithRange              = "can't specify fromBlock/toBlock with blockHash"
 	errExceedLogResults                = "query returns too many logs, narrow your filter"
@@ -236,7 +235,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (_
 	}
 
 	if end < begin {
-		return LogsResult{}, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
+		return LogsResult{}, &rpc.CustomError{Message: rpchelper.ErrInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
 	}
 	if end > roaring.MaxUint32 {
 		latest, err := rpchelper.GetLatestBlockNumber(tx)

@@ -254,6 +254,65 @@ func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
 	require.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}, {100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 
+func TestMergeCaplinStateKeepsRowsAfterIndexingAWideFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000).Path, 0, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 200_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	for range 2 {
+		require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	}
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
+
+	require.Contains(t, s.visibleRangesForType(kv.BlockRoot), Range{0, 150_000})
+	assert.EqualValues(t, 200_000, s.ContiguousCoverageEnd(kv.BlockRoot))
+	requireStateRows(t, s, kv.BlockRoot, 199_999, 200_000, 1)
+
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 200_000, 300_000)
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Contains(t, s.visibleRangesForType(kv.BlockRoot), Range{200_000, 300_000})
+}
+
+func TestMergeCaplinStateMergesAnotherTableWhileWaitingForAnIndex(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 50_000, 150_000).Path, 50_000, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 50_000, 0, 100_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{0, 100_000}}, s.visibleRangesForType(kv.BalancesDump))
+}
+
+func TestMergeCaplinStateRetriesAfterRemovingAWideFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	wide := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000)
+	writeBlockRootWords(t, dirs, wide.Path, 0, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 300_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 150_000}, {150_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
+
+	require.NoError(t, s.OpenList(nil, false))
+	require.NoError(t, dir2.RemoveFile(wide.Path))
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
+}
+
+func TestMergeCaplinStateIgnoresAShortOverlappingFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000).Path, 0, 149_999)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 200_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+}
+
 func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	s := openBlockRootsWithUnindexedOutput(t, dirs, 1)

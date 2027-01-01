@@ -86,26 +86,6 @@ func BenchmarkBeaconStateCopyInto(b *testing.B) {
 	}
 }
 
-func BenchmarkValidatorIndexLookup(b *testing.B) {
-	state := benchmarkBeaconState(b, clparams.FuluVersion)
-	keys := [][]byte{
-		activeValidatorWithIndex(0).PublicKeyBytes(),
-		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKeyBytes(),
-		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKeyBytes(),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		_, _ = state.ValidatorIndexByPubkey(keys[i%len(keys)])
-	}
-}
-
-func benchmarkBeaconState(b *testing.B, version clparams.StateVersion) *CachingBeaconState {
-	b.Helper()
-	return benchmarkBeaconStateWithSize(b, version, benchmarkValidatorCount)
-}
-
 func benchmarkBeaconStateWithSize(b testing.TB, version clparams.StateVersion, count int) *CachingBeaconState {
 	b.Helper()
 	state := New(&clparams.MainnetBeaconConfig)

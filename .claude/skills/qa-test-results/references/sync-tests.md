@@ -99,8 +99,9 @@ Initial/Final/Rate of metric 'exec_blocks': ...
 - **`exec_mgas_sec` / `exec_txns`** — raw execution throughput (gauge: min/max/mean).
 - **`exec_blocks`** — counter; its `rate` is blocks/s from the metrics side,
   a cross-check on `*** Blocks per second`.
-- **`chain_tip_mgas_per_sec`** — `nan` is normal when the node was never
-  processing at the tip.
+- **`chain_tip_mgas_per_sec`** — gauge: Mgas/s of the last block validated at the
+  tip. Ignore the `Rate` of its line; the harness still reads it as a counter.
+  `nan` is normal when the node was never processing at the tip.
 
 Plots of all of these ship in the `metric-plots*` artifact
 (`metrics-<chain>-plots_<metric>_*.png`) — usually faster to read than the numbers.

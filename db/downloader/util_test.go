@@ -1,4 +1,4 @@
-// Copyright 2024 The Erigon Authors
+// Copyright 2027 The Erigon Authors
 // This file is part of Erigon.
 //
 // Erigon is free software: you can redistribute it and/or modify
@@ -14,35 +14,25 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with Erigon. If not, see <http://www.gnu.org/licenses/>.
 
-package state_test
+package downloader
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/erigontech/erigon/cl/clparams"
-	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/db/datadir"
 )
 
-// Curr: 4358340
-func BenchmarkStateRootNonCached(b *testing.B) {
-	var err error
-	for b.Loop() {
-		base := state.New(&clparams.MainnetBeaconConfig)
-		_, err = base.HashSSZ()
-	}
-	require.NoError(b, err)
-}
-
-// Prev: 1400
-// Curr: 139.4
-func BenchmarkStateRootCached(b *testing.B) {
-	// Re-use same fields
-	base := state.New(&clparams.MainnetBeaconConfig)
-	var err error
-	for b.Loop() {
-		_, err = base.HashSSZ()
-	}
-	require.NoError(b, err)
+func TestBuildTorrentFilesIfNeedReturnsWhenTheFilesAreBuilt(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, "salt-blocks.txt"), []byte("salt"), 0o600))
+	start := time.Now()
+	created, err := BuildTorrentFilesIfNeed(t.Context(), dirs, NewAtomicTorrentFS(dirs.Snap), "mainnet", nil, true)
+	require.NoError(t, err)
+	require.Equal(t, 1, created)
+	require.Less(t, time.Since(start), 10*time.Second)
 }

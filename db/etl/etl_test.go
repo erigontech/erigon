@@ -167,9 +167,16 @@ func TestNextKey(t *testing.T) {
 		require.True(t, ok)
 		input := decodeHex(inputStr)
 		expectedOutput := decodeHex(expectedStr)
-		actualOutput, err := NextKey(input)
+		actualOutput, err := NextKey(nil, input)
 		require.NoError(t, err)
 		assert.Equal(t, expectedOutput, actualOutput)
+
+		dst := make([]byte, len(input)+8)
+		actualOutput, err = NextKey(dst, input)
+		require.NoError(t, err)
+		require.Equal(t, expectedOutput, actualOutput)
+		assert.Same(t, &dst[0], &actualOutput[0])
+		assert.Equal(t, decodeHex(inputStr), input)
 	}
 }
 
@@ -179,7 +186,7 @@ func TestNextKeyErr(t *testing.T) {
 		"FFFFFF",
 	} {
 		input := decodeHex(tc)
-		_, err := NextKey(input)
+		_, err := NextKey(nil, input)
 		assert.Error(t, err)
 	}
 }
@@ -1655,4 +1662,29 @@ func TestMergeLoadInterleavesCollectors(t *testing.T) {
 		return nil
 	}, TransformArgs{}))
 	require.Equal(t, []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, keys)
+}
+
+func TestMergeLoadDuplicateKeys(t *testing.T) {
+	logger := log.New()
+	tmp := t.TempDir()
+	first := NewCollector(t.Name(), tmp, NewSortableBuffer(1), logger)
+	defer first.Close()
+	second := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer second.Close()
+	third := NewCollector(t.Name(), tmp, NewSortableBuffer(BufferOptimalSize), logger)
+	defer third.Close()
+	require.NoError(t, first.Collect([]byte{1}, []byte{'a'}))
+	require.NoError(t, first.Collect([]byte{1}, []byte{'b'}))
+	require.NoError(t, first.Collect([]byte{3}, []byte{'c'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'d'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'g'}))
+	require.NoError(t, second.Collect([]byte{1}, []byte{'h'}))
+	require.NoError(t, second.Collect([]byte{2}, []byte{'e'}))
+	require.NoError(t, third.Collect([]byte{1}, []byte{'f'}))
+	var got []string
+	require.NoError(t, MergeLoad(t.Name(), []*Collector{first, second, third}, func(k, v []byte) error {
+		got = append(got, fmt.Sprintf("%d:%s", k[0], v))
+		return nil
+	}, TransformArgs{}))
+	require.Equal(t, []string{"1:a", "1:b", "1:d", "1:g", "1:h", "1:f", "2:e", "3:c"}, got)
 }

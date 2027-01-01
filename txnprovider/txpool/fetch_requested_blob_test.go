@@ -190,7 +190,7 @@ func TestRequestedReplyReusesPooledSidecar(t *testing.T) {
 	test.addLocal(t, encoded)
 	// A KZG check would reject this sidecar, so only reuse lets it pass.
 	for _, h := range test.slot.GetBlobHashes()[:1] {
-		test.pool.blobs.bundles[h].bundle.Blob[31] ^= 0x01
+		test.pool.blobs.bundles[h][0].bundle.Blob[31] ^= 0x01
 	}
 	reasons := test.reply(t, client, peer, server.requests[0], badBlobProof(t, test.signed, encoded))
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.DuplicateHash}, reasons)

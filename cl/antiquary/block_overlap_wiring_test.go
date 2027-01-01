@@ -53,6 +53,91 @@ import (
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
+type pausedStateReadDB struct {
+	kv.RwDB
+	started chan struct{}
+	resume  chan struct{}
+}
+
+func (db *pausedStateReadDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	close(db.started)
+	<-db.resume
+	return db.RwDB.BeginRo(ctx)
+}
+
+func TestLoopWaitsForStateReader(t *testing.T) {
+	a := newStateLoop(t, t.Context(), datadir.New(t.TempDir()), log.New())
+	a.states = true
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		a.ctx = ctx
+		db := &pausedStateReadDB{RwDB: a.mainDB, started: make(chan struct{}), resume: make(chan struct{})}
+		a.mainDB = db
+		done := make(chan error, 1)
+		go func() { done <- a.Loop() }()
+		select {
+		case <-db.started:
+		case err := <-done:
+			t.Fatalf("loop exited before state read: %v", err)
+		}
+		cancel()
+		synctest.Wait()
+		assert.Empty(t, done, "loop returned with a state read in progress")
+		close(db.resume)
+		require.NoError(t, <-done)
+	})
+}
+
+type panickingViewDB struct {
+	kv.RwDB
+	views int
+	cause error
+}
+
+func (db *panickingViewDB) View(ctx context.Context, f func(kv.Tx) error) error {
+	db.views++
+	if db.views == 2 {
+		panic(db.cause)
+	}
+	return db.RwDB.View(ctx, f)
+}
+
+func TestLoopPropagatesRetirementPanicWithStates(t *testing.T) {
+	a, _ := antiquaryWithBlockSegments(t, 0, 0)
+	a.states = true
+	a.NotifyBackfilled()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		db := &pausedStateReadDB{RwDB: a.mainDB, started: make(chan struct{}), resume: make(chan struct{})}
+		defer close(db.resume)
+		defer cancel()
+		a.ctx = ctx
+		cause := errors.New("injected retirement panic")
+		a.mainDB = &panickingViewDB{RwDB: db, cause: cause}
+		recovered := make(chan any, 1)
+		go func() {
+			defer func() { recovered <- recover() }()
+			assert.NoError(t, a.Loop())
+		}()
+		select {
+		case <-db.started:
+		case got := <-recovered:
+			t.Fatalf("loop exited before state read: %v", got)
+		case <-time.After(13 * time.Second):
+			t.Fatal("state worker did not start")
+		}
+		time.Sleep(13 * time.Second)
+		synctest.Wait()
+		select {
+		case got := <-recovered:
+			require.Same(t, cause, got)
+		default:
+			require.FailNow(t, "retirement panic did not reach the Loop caller with a live context")
+		}
+	})
+}
+
 func TestLoopRemovesCoveredBlockSegmentsAtStartup(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())

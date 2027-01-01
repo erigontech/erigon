@@ -239,10 +239,13 @@ func (a *aggregateAndProofServiceImpl) verifyAggregateBeforeBuild(aggregateAndPr
 	signedAggregate := aggregateAndProof.SignedAggregateAndProof
 	var signature1, signingRoot1, pubKey1, signature2, signingRoot2, pubKey2 []byte
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		var err error
+		err := requireHeadOnFinalizedChain(a.forkchoiceStore, headRoot, a.beaconCfg.SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
 		signature1, signingRoot1, pubKey1, err = AggregateAndProofSignature(headState, signedAggregate.Message)
 		if err != nil {
-			return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
+			return err
 		}
 		signature2, signingRoot2, pubKey2, err = AggregatorSignature(headState, signedAggregate)
 		return err
@@ -456,9 +459,12 @@ func (a *aggregateAndProofServiceImpl) ProcessMessage(
 	// aggregate signatures for later verification
 	var aggregateVerificationData *AggregateVerificationData
 	if err := a.syncedDataManager.ViewHeadStateWithIdentity(func(headState *state.CachingBeaconState, headRoot common.Hash, _ uint64) error {
-		var err error
+		err := requireHeadOnFinalizedChain(a.forkchoiceStore, headRoot, a.beaconCfg.SlotsPerEpoch)
+		if err != nil {
+			return err
+		}
 		aggregateVerificationData, err = GetSignaturesOnAggregate(headState, aggregateAndProof.SignedAggregateAndProof, attestingIndices)
-		return ignoreIfHeadCanLackSigner(a.forkchoiceStore, headState, headRoot, err)
+		return err
 	}); err != nil {
 		return err
 	}
