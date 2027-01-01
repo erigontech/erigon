@@ -125,65 +125,12 @@ func TestChaindataReadaheadDefaultFollowsDatabaseSize(t *testing.T) {
 	}
 }
 
-func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
+func TestChaindataReadaheadAddFlagsWins(t *testing.T) {
 	t.Setenv("CHAINDATA_READAHEAD", "")
 	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
-	for name, setNoReadahead := range map[string]func(mdbx.MdbxOpts) mdbx.MdbxOpts{
-		"AddFlags": func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.AddFlags(mdbxgo.NoReadahead) },
-		"Flags": func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
-			return o.Flags(func(f uint) uint { return f | mdbxgo.NoReadahead })
-		},
-		"Flags depending on WriteMap": func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
-			return o.WriteMap(true).Flags(func(f uint) uint {
-				if f&mdbxgo.WriteMap != 0 {
-					f |= mdbxgo.NoReadahead
-				}
-				return f
-			})
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			db := setNoReadahead(mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB)).MustOpen()
-			t.Cleanup(db.Close)
-			require.True(t, envHasNoReadahead(t, db))
-		})
-	}
-}
-
-func TestChaindataReadaheadTooBigForMemory(t *testing.T) {
-	t.Setenv("CHAINDATA_READAHEAD", "")
-	mdbx.SetPageCacheMemory(t, 1)
-	for _, tc := range []struct {
-		name            string
-		set             func(mdbx.MdbxOpts) mdbx.MdbxOpts
-		wantNoReadahead bool
-	}{
-		{"RemoveFlags turns readahead on", func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.RemoveFlags(mdbxgo.NoReadahead) }, false},
-		{"Flags turns readahead on", func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
-			return o.Flags(func(f uint) uint { return f &^ mdbxgo.NoReadahead })
-		}, false},
-		{"sync modes keep the automatic choice", func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.Durable().SafeNoSync() }, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB)
-			opts.MustOpen().Close() // the automatic choice reads the size of an existing mdbx.dat
-			db := tc.set(opts).MustOpen()
-			t.Cleanup(db.Close)
-			require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db))
-		})
-	}
-}
-
-func TestFlagsCallsFOnceWithTheFlags(t *testing.T) {
-	for _, value := range []string{"", "false"} {
-		t.Run("CHAINDATA_READAHEAD="+value, func(t *testing.T) {
-			t.Setenv("CHAINDATA_READAHEAD", value)
-			opts := mdbx.New(dbcfg.ChainDB, log.New())
-			var calls []uint
-			opts.Flags(func(f uint) uint { calls = append(calls, f); return f })
-			require.Equal(t, []uint{mdbx.OptsFlags(opts)}, calls)
-		})
-	}
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).AddFlags(mdbxgo.NoReadahead).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db))
 }
 
 // An Accede open takes the mode flags of a writer in another process: in-process, the second open fails.

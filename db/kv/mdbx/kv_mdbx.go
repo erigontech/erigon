@@ -153,7 +153,7 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 			opts = opts.SafeNoSync()
 		}
 		if dbg.MdbxNoSyncUnsafe {
-			opts.flags = opts.flags&^mdbx.Durable | mdbx.UtterlyNoSync | mdbx.NoMetaSync
+			opts = opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.UtterlyNoSync | mdbx.NoMetaSync })
 		}
 	}
 
@@ -196,14 +196,14 @@ func (opts MdbxOpts) SyncInCommitIfUnsyncedFor(d time.Duration) MdbxOpts {
 // SafeNoSync defers the sync to the poller. Mdbx keeps the last synced commit-point, so a crash
 // rolls back to it and never corrupts the file. It is the default; Durable opts out.
 func (opts MdbxOpts) SafeNoSync() MdbxOpts {
-	opts.flags = opts.flags&^mdbx.Durable | mdbx.SafeNoSync
-	return opts
+	return opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.SafeNoSync })
 }
 
 // Durable syncs on every commit, undoing SafeNoSync.
 func (opts MdbxOpts) Durable() MdbxOpts {
-	opts.flags = opts.flags&^(mdbx.UtterlyNoSync|mdbx.SafeNoSync|mdbx.NoMetaSync) | mdbx.Durable
-	return opts
+	return opts.Flags(func(f uint) uint {
+		return f&^(mdbx.UtterlyNoSync|mdbx.SafeNoSync|mdbx.NoMetaSync) | mdbx.Durable
+	})
 }
 
 // resolveSync settles the sync mode once every option is in, so no setter order can leave a
@@ -216,8 +216,7 @@ func (opts MdbxOpts) resolveSync() MdbxOpts {
 	}
 	if opts.HasFlag(mdbx.Readonly) || opts.HasFlag(mdbx.Accede) {
 		opts.syncBytes, opts.pollerSyncPeriod = nil, 0
-		opts.flags &^= mdbx.SafeNoSync
-		return opts
+		return opts.Flags(func(f uint) uint { return f &^ mdbx.SafeNoSync })
 	}
 	if !opts.HasFlag(mdbx.SafeNoSync) {
 		return opts
@@ -252,26 +251,9 @@ func (opts MdbxOpts) HasFlag(flag uint) bool { return opts.flags&flag != 0 }
 func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
-
-// Flags calls f once. Its NoReadahead bit replaces the automatic readahead choice.
-func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts {
-	return opts.setFlags(f(opts.flags), true)
-}
-
-func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {
-	return opts.setFlags(opts.flags|flags, flags&mdbx.NoReadahead != 0)
-}
-
-func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts {
-	return opts.setFlags(opts.flags&^flags, flags&mdbx.NoReadahead != 0)
-}
-
-func (opts MdbxOpts) setFlags(flags uint, explicitReadahead bool) MdbxOpts {
-	opts.flags = flags
-	opts.readaheadIfFits = opts.readaheadIfFits && !explicitReadahead
-	return opts
-}
-
+func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts { opts.flags = f(opts.flags); return opts }
+func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts     { opts.flags |= flags; return opts }
+func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts  { opts.flags &^= flags; return opts }
 func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
 	if enabled {
 		return opts.AddFlags(flag)
@@ -453,14 +435,8 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		}
 	}
 
-	if opts.readaheadIfFits {
-		var dbSize uint64
-		if exists {
-			dbSize = uint64(dat.Size())
-		}
-		if !readaheadFits(dbSize, pageCacheMemory()) {
-			opts.flags |= mdbx.NoReadahead
-		}
+	if opts.readaheadIfFits && exists && !readaheadFits(uint64(dat.Size()), pageCacheMemory()) {
+		opts.flags |= mdbx.NoReadahead
 	}
 
 	err = env.Open(opts.path, opts.flags, 0o664)
