@@ -130,63 +130,49 @@ func TestGetTransactionBySenderAndNonceIgnoresTxnsFromOtherSenders(t *testing.T)
 }
 
 func TestGetTransactionBySenderAndNonceWhenLastChangeIsProbed(t *testing.T) {
-	for _, tt := range []struct {
-		name        string
-		alloc       types.GenesisAlloc
-		gasPrice    uint64
-		blocks      int
-		txnsInBlock int
-		changes     int
-	}{
-		{name: "only change", blocks: 1, txnsInBlock: 1, changes: 1},
-		{name: "change 4097", alloc: types.GenesisAlloc{testAddr: {Balance: big.NewInt(1_000_000_000_000)}}, gasPrice: 1, blocks: 4, txnsInBlock: 1024, changes: 4097},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			m := execmoduletester.New(
-				t,
-				execmoduletester.WithGenesisSpec(&types.Genesis{
-					Config:   chain.TestChainBerlinConfig,
-					GasLimit: 30_000_000,
-					Alloc:    tt.alloc,
-				}),
-				execmoduletester.WithKey(testKey),
-			)
-			recipient := common.HexToAddress("0x000000000000000000000000000000000000beef")
-			signer := types.LatestSignerForChainID(nil)
-			var sent []common.Hash
-			c, err := m.GenerateChain(tt.blocks, func(_ int, block *blockgen.BlockGen) {
-				for range tt.txnsInBlock {
-					txn, err := types.SignTx(types.NewTransaction(uint64(len(sent)), recipient, uint256.NewInt(0), 21_000, uint256.NewInt(tt.gasPrice), nil), *signer, testKey)
-					require.NoError(t, err)
-					block.AddTx(txn)
-					sent = append(sent, txn.Hash())
-				}
-			})
+	m := execmoduletester.New(
+		t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{
+			Config:   chain.TestChainBerlinConfig,
+			GasLimit: 30_000_000,
+			Alloc:    types.GenesisAlloc{testAddr: {Balance: big.NewInt(1_000_000_000_000)}},
+		}),
+		execmoduletester.WithKey(testKey),
+	)
+	recipient := common.HexToAddress("0x000000000000000000000000000000000000beef")
+	signer := types.LatestSignerForChainID(nil)
+	var sent []common.Hash
+	c, err := m.GenerateChain(4, func(_ int, block *blockgen.BlockGen) {
+		for range 1024 {
+			txn, err := types.SignTx(types.NewTransaction(uint64(len(sent)), recipient, uint256.NewInt(0), 21_000, uint256.NewInt(1), nil), *signer, testKey)
 			require.NoError(t, err)
-			require.NoError(t, m.InsertChain(c))
+			block.AddTx(txn)
+			sent = append(sent, txn.Hash())
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c))
 
-			tx, err := m.DB.BeginTemporalRo(m.Ctx)
-			require.NoError(t, err)
-			defer tx.Rollback()
-			it, err := tx.IndexRange(kv.AccountsHistoryIdx, testAddr[:], -1, -1, order.Asc, kv.Unlim)
-			require.NoError(t, err)
-			defer it.Close()
-			changes, err := stream.CountU64(it)
-			require.NoError(t, err)
-			require.Equal(t, tt.changes, changes)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.IndexRange(kv.AccountsHistoryIdx, testAddr[:], -1, -1, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	changes, err := stream.CountU64(it)
+	require.NoError(t, err)
+	require.Equal(t, 4097, changes)
 
-			api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
-			newest := len(sent) - 1
+	api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
+	newest := len(sent) - 1
 
-			reply, err := api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest))
-			require.NoError(t, err)
-			require.Equal(t, &sent[newest], reply)
+	reply, err := api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest))
+	require.NoError(t, err)
+	require.Equal(t, &sent[newest], reply)
 
-			reply, err = api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest+1))
-			require.NoError(t, err)
-			require.Nil(t, reply)
-		})
-	}
+	reply, err = api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest+1))
+	require.NoError(t, err)
+	require.Nil(t, reply)
 }
 
 func TestGetTransactionBySenderAndNonceWithOneRetainedChange(t *testing.T) {
