@@ -187,7 +187,7 @@ type (
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
-	// DelegateReadHook runs when a call frame loads its code from the EIP-7702 or
+	// DelegateReadHook runs after a call frame loads its code from the EIP-7702 or
 	// EIP-7851 delegate of the called account, before the frame's enter hook.
 	DelegateReadHook = func(delegate accounts.Address)
 

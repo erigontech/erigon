@@ -1104,3 +1104,39 @@ func TestStaticCallTouch(t *testing.T) {
 		require.True(t, ok)
 	})
 }
+
+type delegateReadErrReader struct {
+	state.StateReader
+	fail accounts.Address
+	err  error
+}
+
+func (r delegateReadErrReader) ReadAccountData(addr accounts.Address) (*accounts.Account, error) {
+	if addr == r.fail {
+		return nil, r.err
+	}
+	return r.StateReader.ReadAccountData(addr)
+}
+
+func (r delegateReadErrReader) ReadAccountCode(addr accounts.Address) ([]byte, error) {
+	if addr == r.fail {
+		return nil, r.err
+	}
+	return r.StateReader.ReadAccountCode(addr)
+}
+
+func TestDelegateReadNotReportedWhenItsCodeReadFails(t *testing.T) {
+	caller := accounts.InternAddress(common.HexToAddress("0x1000"))
+	authority := accounts.InternAddress(common.HexToAddress("0x2000"))
+	delegate := accounts.InternAddress(common.HexToAddress("0x3000"))
+	readFailed := errors.New("delegate read failed")
+	ts := state.New(delegateReadErrReader{StateReader: state.NewNoopReader(), fail: delegate, err: readFailed})
+	t.Cleanup(ts.Close)
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(delegate), tracing.CodeChangeUnspecified))
+	var reported []accounts.Address
+	hooks := &tracing.Hooks{OnDelegateRead: func(addr accounts.Address) { reported = append(reported, addr) }}
+	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{Tracer: hooks})
+	_, _, _, err := evm.Call(caller, authority, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.ErrorIs(t, err, readFailed)
+	require.Empty(t, reported)
+}

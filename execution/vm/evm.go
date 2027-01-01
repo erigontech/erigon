@@ -90,10 +90,11 @@ func (evm *EVM) resolveCallCode(addr accounts.Address) (accounts.Code, error) {
 		evm.intraBlockState.MarkAddressAccess(target, false)
 		return accounts.EmptyCode, nil
 	}
-	if tracer != nil && tracer.OnDelegateRead != nil {
+	code, err = evm.intraBlockState.ResolveCode(target, false)
+	if err == nil && tracer != nil && tracer.OnDelegateRead != nil {
 		tracer.OnDelegateRead(target)
 	}
-	return evm.intraBlockState.ResolveCode(target, false)
+	return code, err
 }
 
 // runPrecompile puts the output of a precompile that can append it into the buffer a RETURN of the
