@@ -295,6 +295,25 @@ func New(
 		}
 	}
 
+	blobsFromSlot := caplinConfig.Retention.Sidecars.Slot
+	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
+	if embeddedCaplin {
+		beaconCfg := devnetBeacon
+		if beaconCfg == nil {
+			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
+		}
+		chain := config.Snapshot.ChainName
+		if config.GenesisFromFile {
+			chain = ""
+		}
+		var err error
+		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, stack.Config().Dirs, chain, &caplinConfig, beaconCfg, false, logger)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
+		}
+		config.CaplinConfig.Retention = caplinConfig.Retention
+	}
+
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -357,7 +376,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, blobsFromSlot); err != nil {
 			return err
 		}
 
@@ -992,7 +1011,7 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet()) {
+	if embeddedCaplin {
 		backend.caplinErr = make(chan error, 1)
 		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
 		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)

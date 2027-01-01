@@ -96,3 +96,18 @@ func TestShellQuote(t *testing.T) {
 		require.Equal(t, want, ShellQuote(in), in)
 	}
 }
+
+func TestShellArg(t *testing.T) {
+	for in, want := range map[string]struct{ posix, windows string }{
+		"/data/chaindata": {`'/data/chaindata'`, `"/data/chaindata"`},
+		"/data/my node":   {`'/data/my node'`, `"/data/my node"`},
+		"/data/it's":      {`'/data/it'\''s'`, `"/data/it's"`},
+		"":                {`''`, `""`},
+	} {
+		expected := want.posix
+		if runtime.GOOS == "windows" {
+			expected = want.windows
+		}
+		require.Equal(t, expected, ShellArg(in), in)
+	}
+}

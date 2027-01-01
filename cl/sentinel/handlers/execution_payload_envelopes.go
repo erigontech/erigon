@@ -386,13 +386,16 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		slot, readErr := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
-		if readErr != nil {
-			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
-			return true
-		}
-		// Get the held copy after the slot lookup, so that an invalid verdict in that time still hides it.
 		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
+		var slot *uint64
+		var readErr error
+		if !held {
+			slot, readErr = beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+			if readErr != nil {
+				log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
+				return true
+			}
+		}
 		if !held && c.forkChoiceReader.HasEnvelope(blockRoot) {
 			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
 			if readErr != nil {
@@ -417,9 +420,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		}
 
 		if envelope == nil {
-			if c.envelopeRebuilder != nil {
-				rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
-			}
+			rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
 			return true
 		}
 
@@ -443,17 +444,15 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			continue
 		}
 
-		prepared, err := c.envelopeRebuilder.Prepare(requestCtx, tx, candidate.slot, candidate.blockRoot)
-		if err != nil {
-			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
-			break
-		}
 		var envelope *cltypes.SignedExecutionPayloadEnvelope
-		if prepared != nil {
-			if c.responseBudgetSpent(start, count) {
-				break
+		if c.envelopeRebuilder != nil {
+			prepared, err := c.envelopeRebuilder.Prepare(requestCtx, tx, candidate.slot, candidate.blockRoot)
+			if err == nil && prepared != nil {
+				if c.responseBudgetSpent(start, count) {
+					break
+				}
+				envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 			}
-			envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
 			if err != nil {
 				log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
 				break

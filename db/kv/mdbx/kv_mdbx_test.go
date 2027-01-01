@@ -1838,3 +1838,28 @@ func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
 	require.Positive(t, size.GetValueUint64())
 	require.Positive(t, limit.GetValueUint64())
 }
+
+func TestTxnDpLimitNotBelowLibmdbxMinimum(t *testing.T) {
+	path := t.TempDir()
+	logger := log.New()
+	const dirtySpace = uint64(256*datasize.MB) / 42 // automatic budget under a 256 MiB memory limit
+	const libmdbxMinTxnDpLimit = 128
+
+	open := func(requestedPageSize datasize.ByteSize) kv.RwDB {
+		db, err := mdbx.New(dbcfg.ConsensusDB, logger).Path(path).
+			PageSize(requestedPageSize).DirtySpace(dirtySpace).Open(t.Context())
+		require.NoError(t, err)
+		return db
+	}
+
+	db := open(64 * datasize.KB)
+	db.Close()
+
+	db = open(4 * datasize.KB)
+	defer db.Close()
+	require.Equal(t, 64*datasize.KB, db.PageSize())
+
+	dpLimit, err := db.(*mdbx.MdbxKV).Env().GetOption(mdbxgo.OptTxnDpLimit)
+	require.NoError(t, err)
+	require.Equal(t, uint64(libmdbxMinTxnDpLimit), dpLimit)
+}
