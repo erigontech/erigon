@@ -58,7 +58,7 @@ func TestQueuedSuccessorStaysQueuedAfterPendingOverflow(t *testing.T) {
 	require.Equal(t, QueuedSubPool, successor.currentSubPool)
 
 	pool.pending.limit = 1
-	addTestTxn(t, pool, rival, 3, newTestTxnSlot(0, 0, 50, 100, 21_000))
+	addTestTxn(t, pool, rival, 3, newTestTxnSlot(0, 0, 50, 200, 21_000))
 	require.Equal(t, txpoolcfg.PendingPoolOverflow, predecessor.discardReason)
 	pool.pending.limit = 10
 
