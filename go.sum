@@ -731,8 +731,8 @@ github.com/tklauser/numcpus v0.12.0 h1:NR85qdvHA9pFse3x3weVZ0r0ST8R6l5RHbZrlRaqo
 github.com/tklauser/numcpus v0.12.0/go.mod h1:ABHeXzJnr/qqwguhClkZKT1/8VABcYrsyUiUGobwWJg=
 github.com/ugorji/go/codec v1.2.13 h1:6nvAfJXxwEVFG0UdQwvobVN44a+xQAFiQajSG1Z6bU8=
 github.com/ugorji/go/codec v1.2.13/go.mod h1:UNopzCgEMSXjBc6AOMqYvWC1ktqTAfzJZUZgYf6w6lg=
-github.com/urfave/cli/v3 v3.16.0 h1:aBdFTjfpSCKQOnaN1UcHrpru+3Eg28KQOsAO344CgFk=
-github.com/urfave/cli/v3 v3.16.0/go.mod h1:46u8vEChwARuHoD5yXzYNOFNgcle005IZDuzevnAdvo=
+github.com/urfave/cli/v3 v3.17.1 h1:M/7E8/IAXlWVOcfaBgbslqbAtu22A4zWFAx9P/DAhd8=
+github.com/urfave/cli/v3 v3.17.1/go.mod h1:46u8vEChwARuHoD5yXzYNOFNgcle005IZDuzevnAdvo=
 github.com/valyala/fastjson v1.6.10 h1:/yjJg8jaVQdYR3arGxPE2X5z89xrlhS0eGXdv+ADTh4=
 github.com/valyala/fastjson v1.6.10/go.mod h1:e6FubmQouUNP73jtMLmcbxS6ydWIpOfhz34TSfO3JaE=
 github.com/vektah/gqlparser/v2 v2.5.67 h1:On7u4oLxAsKvHmhpCY8zq4zBFOfdIFyX9e3pkynZtEs=

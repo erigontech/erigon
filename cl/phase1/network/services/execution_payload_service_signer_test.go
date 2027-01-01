@@ -520,3 +520,29 @@ func TestExecutionPayloadServiceSignerFillsWhileResolving(t *testing.T) {
 	require.False(t, queued)
 	require.Equal(t, early, s.earliestQueuedArrival(root, env, deadline))
 }
+
+func TestEnvelopeLiveReadFailureBeforeSignerAvailable(t *testing.T) {
+	s, f := newPendingEnvelopeTestService(t)
+	root := common.Hash{1}
+	env := newTestSignedEnvelope(100, root, 1)
+	f.Blocks[root] = newTestGloasBlock(100, 1)
+	f.SetEnvelope(root, env)
+	s.seenEnvelopesCache.Add(seenEnvelopeKey{root, 1}, struct{}{})
+	head := synced_data_mock.NewMockSyncedData(gomock.NewController(t))
+	head.EXPECT().ViewHeadState(gomock.Any()).Return(errors.New("head not available"))
+	s.syncedData = head
+	f.ReadEnvelopeFromDiskFunc = func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+		return nil, errors.New("temporary read failure")
+	}
+	var got time.Time
+	f.RememberEnvelopeArrivalFunc = func(signed *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
+		require.True(t, signed.Equal(env))
+		got = at
+	}
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, env), ErrIgnore)
+	require.Zero(t, s.pending.count.Load())
+	require.False(t, f.ExecutionPayloadReceivedBefore(root, now.Add(time.Second)))
+	require.Equal(t, now, got)
+}

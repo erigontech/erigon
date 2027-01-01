@@ -47,11 +47,13 @@ type commitmentRecordingTx struct {
 	kv.TemporalTx
 	mu      sync.Mutex
 	domains []kv.Domain
+	keys    [][]byte
 }
 
-func (tx *commitmentRecordingTx) GetLatest(domain kv.Domain, _ []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
+func (tx *commitmentRecordingTx) GetLatest(domain kv.Domain, key []byte, _ kv.GetLatestOptions) ([]byte, kv.Step, error) {
 	tx.mu.Lock()
 	tx.domains = append(tx.domains, domain)
+	tx.keys = append(tx.keys, bytes.Clone(key))
 	tx.mu.Unlock()
 	return nil, 0, nil
 }
@@ -176,6 +178,17 @@ func TestWarmBALCommitmentReadsCommitmentDomain(t *testing.T) {
 	for _, domain := range tx.domains {
 		require.Equal(t, kv.CommitmentDomain, domain)
 	}
+}
+
+func TestWarmBALCommitmentKeepsReadFailureJoinedWithPermitRefusal(t *testing.T) {
+	readErr := errors.New("database read failed")
+	db := &commitmentBeginErrorDB{errs: []error{kv.ErrReadTxLimitExceeded, readErr}}
+
+	err := warmBALCommitment(t.Context(), db, balCommitmentWarmupKeys(threeAccountChanges()), 2)
+
+	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
+	require.False(t, warmupSkipped(err))
+	require.ErrorIs(t, err, readErr)
 }
 
 func TestWarmBALCommitmentCollectsWorkerFactoryErrors(t *testing.T) {

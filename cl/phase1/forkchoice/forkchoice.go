@@ -695,8 +695,9 @@ func (f *ForkChoiceStore) GetGossipEnvelope(blockRoot common.Hash) (*cltypes.Sig
 	if !ok {
 		return nil, false
 	}
+	// The payload keeps the parent hash after the block is pruned.
 	payload := signedEnvelope.Message.Payload
-	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) {
+	if f.executionHashMarkedInvalid(payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.cutOffByInvalidation(blockRoot) {
 		return nil, false
 	}
 	return signedEnvelope, true

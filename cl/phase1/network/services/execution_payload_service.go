@@ -453,8 +453,11 @@ func (s *executionPayloadService) retryLiveDuplicate(block *cltypes.SignedBeacon
 		return
 	}
 	if s.forkchoiceStore.HasEnvelope(root) {
-		// Retain the receipt only within the existing signature, signer and byte limits.
-		_, _ = s.queueSignedEnvelope(root, block, incoming, receivedAt)
+		// If the head is unavailable, keep only the signed hash and time.
+		// The disk retry still has to prove an exact match.
+		if _, err := s.queueSignedEnvelope(root, block, incoming, receivedAt); errors.Is(err, errEnvelopeSignerUnavailable) {
+			s.forkchoiceStore.RememberEnvelopeArrival(incoming, receivedAt)
+		}
 	}
 }
 
@@ -463,7 +466,7 @@ func (s *executionPayloadService) retryLiveDuplicate(block *cltypes.SignedBeacon
 func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlock, incoming *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, lookup bool) (readFailed bool) {
 	root, payload := incoming.Message.BeaconBlockRoot, incoming.Message.Payload
 	eligible := payload.BlockHash == block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash &&
-		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) && !s.forkchoiceStore.IsEnvelopeRejected(root)
+		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash)
 	if !lookup {
 		if !eligible {
 			return false
@@ -574,7 +577,7 @@ func (s *executionPayloadService) queueSignedEnvelope(blockRoot common.Hash, blo
 	}
 	signer, pk, domain, err := s.resolveEnvelopeSigner(block, envelope.Message)
 	if err != nil {
-		return false, fmt.Errorf("%w: cannot resolve envelope signer: %w", ErrIgnore, err)
+		return false, fmt.Errorf("%w: %w: %w", ErrIgnore, errEnvelopeSignerUnavailable, err)
 	}
 	s.pendingMu.Lock()
 	// A later copy can fill the last signer slot while we resolve the key.
@@ -624,8 +627,9 @@ func (s *executionPayloadService) resolveEnvelopeSigner(block *cltypes.SignedBea
 }
 
 var (
-	errSignerEntryCap  = errors.New("pending envelope entry cap of the signer reached")
-	errSignerByteLimit = errors.New("pending envelope byte limit of the signer reached")
+	errEnvelopeSignerUnavailable = errors.New("cannot resolve envelope signer")
+	errSignerEntryCap            = errors.New("pending envelope entry cap of the signer reached")
+	errSignerByteLimit           = errors.New("pending envelope byte limit of the signer reached")
 )
 
 // signerPendingAdmit checks the load the signer puts on the pending queue. The byte limit keeps
@@ -789,7 +793,8 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
 	if retryAt, ok := s.pendingLookupRetryAt.Load(seenKey); ok {
 		retry := retryAt.(pendingEnvelopeLookupRetry)
-		if retry.retryAt > time.Now().UnixNano() && (retry.stateReplay || s.forkchoiceStore.HasEnvelope(key.blockRoot)) {
+		// A stored copy ends a replay wait. A disk retry applies only while the copy is stored.
+		if retry.retryAt > time.Now().UnixNano() && retry.stateReplay != s.forkchoiceStore.HasEnvelope(key.blockRoot) {
 			job.processing.Store(false)
 			return pendingJobKeep
 		}

@@ -1167,7 +1167,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// A copy validated for gossip counts for timing, but cannot prove persistence.
 			recordGossipArrival := func() {
 				held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
-				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) {
+				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) && recordPublished() {
 					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 				}
 			}
@@ -1249,7 +1249,13 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		beaconhttp.NewEndpointError(http.StatusBadRequest, errExecutionPayloadEnvelopeContentsRequired).WriteTo(w)
 		return
 	}
+	rememberTransient := func(err error) {
+		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) || errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed) || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
+		}
+	}
 	if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForGossip(signedEnvelope); err != nil {
+		rememberTransient(err)
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 		return
 	}
@@ -1302,6 +1308,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 	}
 	if validation != BlockPublishingValidationGossip {
 		if err := a.forkchoiceStore.ValidateExecutionPayloadEnvelopeForConsensus(r.Context(), signedEnvelope, columnWork == nil); err != nil {
+			rememberTransient(err)
 			beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
 			return
 		}
@@ -1533,7 +1540,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 }
 
 func (a *ApiHandler) persistedExecutionPayloadEnvelope(blockRoot common.Hash) *cltypes.SignedExecutionPayloadEnvelope {
-	persisted, err := a.forkchoiceStore.ReadEnvelopeFromDisk(blockRoot)
+	persisted, err := a.forkchoiceStore.ReadEnvelopeForAdmission(blockRoot)
 	if err != nil || persisted == nil || persisted.Message == nil {
 		return nil
 	}

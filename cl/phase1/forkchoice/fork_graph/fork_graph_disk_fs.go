@@ -143,6 +143,11 @@ func (f *forkGraphDisk) DumpBeaconStateOnDisk(blockRoot common.Hash, bs *state.C
 	}
 	f.stateDumpLock.Lock()
 	defer f.stateDumpLock.Unlock()
+	f.writeMu.RLock()
+	defer f.writeMu.RUnlock()
+	if f.closed {
+		return io.ErrClosedPipe
+	}
 	slot := bs.Slot()
 	if blockRoot == f.lastDumpedRoot && slot == f.lastDumpedSlot {
 		return nil
@@ -428,6 +433,11 @@ func (f *forkGraphDisk) DumpEnvelopeOnDisk(blockRoot common.Hash, envelope *clty
 	}
 	f.envelopeMu.Lock()
 	defer f.envelopeMu.Unlock()
+	f.writeMu.RLock()
+	defer f.writeMu.RUnlock()
+	if f.closed {
+		return io.ErrClosedPipe
+	}
 
 	if f.IsEnvelopeRejected(blockRoot) {
 		return fmt.Errorf("execution payload envelope rejected for root %x", blockRoot)

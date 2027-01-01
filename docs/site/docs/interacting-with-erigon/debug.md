@@ -126,7 +126,7 @@ Returns the RLP-encoded block access list ([EIP-7928](https://eips.ethereum.org/
 
 | Parameter     | Type                    | Description                                                                  |
 | ------------- | ----------------------- | ---------------------------------------------------------------------------- |
-| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, hash of a canonical block or EIP-1898 object |
+| blockNrOrHash | QUANTITY \| TAG \| DATA | Block number, tag, block hash or EIP-1898 object. A hash may select a non-canonical block unless `requireCanonical` is set |
 
 #### Example
 
@@ -138,7 +138,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_getRawBlockAccessList","params"
 
 | Type | Description                                                                                                                                                                                                                                                                                                        |
 | ---- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned |
+| DATA | RLP-encoded block access list. A list that is not stored is regenerated. The call fails with error code `-32001` (`Resource not found`) for an unknown or pending block or a block before Amsterdam, and with `4444` (`Pruned history unavailable`) when the history needed to regenerate the list has been pruned or the list of a non-canonical block is not stored |
 
 ### debug\_getRawTransaction
 
@@ -429,7 +429,7 @@ In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only 
 
 `erc7562Tracer` returns a call tree like `callTracer`, where each frame also lists the opcodes it ran, the storage slots and transient slots it accessed and the code sizes it looked up, for the ERC-7562 validation rules; the root frame lists the `KECCAK256` preimages of the whole transaction. `ignoredOpcodes` replaces the default list of opcodes left out of `usedOpcodes`. A trace past 64 MiB fails with `trace exceeds the size limit`.
 
-`keccak256PreimageTracer` returns an object that maps the hash of each `KECCAK256` operation of the transaction to its input. An operation whose input ends more than 1 MiB past the end of memory is left out. The same 64 MiB limit applies.
+`keccak256PreimageTracer` returns an object that maps the hash of each `KECCAK256` operation of the transaction to its input. An operation whose input needs more than 1 MiB of zero padding past the end of memory is left out. The same 64 MiB limit applies.
 
 #### Errors
 

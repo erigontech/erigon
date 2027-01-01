@@ -965,6 +965,10 @@ func (f *ForkChoiceStorageMock) IsPayloadVerified(blockRoot common.Hash) bool {
 	return f.VerifiedPayloads[blockRoot]
 }
 
+func (f *ForkChoiceStorageMock) ReadEnvelopeForAdmission(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	return f.ReadEnvelopeFromDisk(root)
+}
+
 func (f *ForkChoiceStorageMock) ReadEnvelopeFromDisk(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
 	if f.ReadEnvelopeFromDiskFunc != nil {
 		return f.ReadEnvelopeFromDiskFunc(blockRoot)

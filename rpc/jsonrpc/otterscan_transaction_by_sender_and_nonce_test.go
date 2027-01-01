@@ -25,7 +25,11 @@ import (
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/prune"
+	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
@@ -123,4 +127,93 @@ func TestGetTransactionBySenderAndNonceIgnoresTxnsFromOtherSenders(t *testing.T)
 		require.NoError(t, err)
 		require.Nil(t, reply, "nonce %d", nonce)
 	}
+}
+
+func TestGetTransactionBySenderAndNonceWhenLastChangeIsProbed(t *testing.T) {
+	m := execmoduletester.New(
+		t,
+		execmoduletester.WithGenesisSpec(&types.Genesis{
+			Config:   chain.TestChainBerlinConfig,
+			GasLimit: 30_000_000,
+			Alloc:    types.GenesisAlloc{testAddr: {Balance: big.NewInt(1_000_000_000_000)}},
+		}),
+		execmoduletester.WithKey(testKey),
+	)
+	recipient := common.HexToAddress("0x000000000000000000000000000000000000beef")
+	signer := types.LatestSignerForChainID(nil)
+	var sent []common.Hash
+	c, err := m.GenerateChain(4, func(_ int, block *blockgen.BlockGen) {
+		for range 1024 {
+			txn, err := types.SignTx(types.NewTransaction(uint64(len(sent)), recipient, uint256.NewInt(0), 21_000, uint256.NewInt(1), nil), *signer, testKey)
+			require.NoError(t, err)
+			block.AddTx(txn)
+			sent = append(sent, txn.Hash())
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(c))
+
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.IndexRange(kv.AccountsHistoryIdx, testAddr[:], -1, -1, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	changes, err := stream.CountU64(it)
+	require.NoError(t, err)
+	require.Equal(t, 4097, changes)
+
+	api := NewOtterscanAPI(newBaseApiForTest(m), m.DB, 25)
+	newest := len(sent) - 1
+
+	reply, err := api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest))
+	require.NoError(t, err)
+	require.Equal(t, &sent[newest], reply)
+
+	reply, err = api.GetTransactionBySenderAndNonce(m.Ctx, testAddr, uint64(newest+1))
+	require.NoError(t, err)
+	require.Nil(t, reply)
+}
+
+func TestGetTransactionBySenderAndNonceWithOneRetainedChange(t *testing.T) {
+	t.Parallel()
+	otherKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	other := crypto.PubkeyToAddress(otherKey.PublicKey)
+	var sent []common.Hash
+	var otherNonce uint64
+	apis, _ := setupPhysicallyPrunedHistory(t, prunedHistoryConfig{
+		mode: prune.Mode{Initialised: true, History: prunedHistoryDistance, Blocks: prune.KeepAllBlocksPruneMode},
+		generateBlock: func(m *execmoduletester.ExecModuleTester, block *blockgen.BlockGen) {
+			signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+			gasPrice := uint256.NewInt(m.Genesis.BaseFee().Uint64())
+			number := block.Number().Uint64()
+			if number <= 4 || number == prunedHistoryChainLen-2 {
+				txn, err := types.SignTx(types.NewTransaction(uint64(len(sent)), other, uint256.NewInt(common.Ether/10), 500_000, gasPrice, nil), *signer, m.Key)
+				require.NoError(t, err)
+				block.AddTx(txn)
+				sent = append(sent, txn.Hash())
+				return
+			}
+			txn, err := types.SignTx(types.NewTransaction(otherNonce, other, uint256.NewInt(0), 21_000, gasPrice, nil), *signer, otherKey)
+			require.NoError(t, err)
+			block.AddTx(txn)
+			otherNonce++
+		},
+	})
+	sender := apis.tester.Address
+	tx, err := apis.ots.db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.IndexRange(kv.AccountsHistoryIdx, sender[:], -1, -1, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	changes, err := stream.CountU64(it)
+	require.NoError(t, err)
+	require.Equal(t, 1, changes)
+
+	newest := len(sent) - 1
+	reply, err := apis.ots.GetTransactionBySenderAndNonce(t.Context(), sender, uint64(newest))
+	require.NoError(t, err)
+	require.Equal(t, &sent[newest], reply)
 }

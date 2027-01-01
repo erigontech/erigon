@@ -748,7 +748,7 @@ func (f *ForkChoiceStore) writePendingEnvelopeIndices(ctx context.Context, block
 	indexEnvelope, notify, err := f.ensureClaimedEnvelopeIndexRepair(ctx, blockRoot, token, tracked, pending, envelopeApplied)
 	if err == nil {
 		if tracked {
-			f.envelopeIndexRepairs.complete(token)
+			notify = f.envelopeIndexRepairs.finishWrite(token, notify)
 		}
 		if notify {
 			f.emitExecutionPayloadIntegrationEvents(blockRoot, indexEnvelope)
@@ -1015,8 +1015,7 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 				f.pendingEnvelopeReads.Remove(repair.root)
 				f.recordPendingEnvelopeArrival(persisted)
 			}
-			f.envelopeIndexRepairs.complete(repair)
-			if repair.notify {
+			if f.envelopeIndexRepairs.complete(repair) && repair.notify {
 				f.emitExecutionPayloadIntegrationEvents(repair.root, persisted)
 			}
 		}

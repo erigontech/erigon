@@ -224,7 +224,6 @@ func TestMempoolWarmupWarmsSystemCallSlotsAndBranches(t *testing.T) {
 
 func TestMempoolWarmupRunsRoundsBesideSystemCallSlots(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		t.Cleanup(statecfg.SetCommitmentV3(false))
 		enableSystemCallWarmup(t)
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
@@ -300,7 +299,6 @@ func TestWarmSystemCallsSkipsSlots(t *testing.T) {
 }
 
 func TestMempoolWarmupSkipsSystemCallSlotsWithReadAheadOff(t *testing.T) {
-	t.Cleanup(statecfg.SetCommitmentV3(false))
 	enableSystemCallWarmup(t)
 	dbg.SetReadAhead(false)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
