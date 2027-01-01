@@ -517,7 +517,8 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 		return nil, err
 	}
 	if found {
-		if err := cur.resetNoRead(at, g); err != nil {
+		err = cur.resetNoRead(at, g)
+		if err != nil {
 			return nil, err
 		}
 		if !g.HasNext() {
@@ -536,7 +537,8 @@ func (b *BpsTree) Seek(g *seg.Reader, seekKey []byte) (cur *Cursor, _ error) {
 		if r-l <= DefaultBtreeStartSkip { // found small range, faster to scan now
 			// m = l
 			if cur.d == 0 {
-				if err := cur.resetNoRead(l, g); err != nil {
+				err = cur.resetNoRead(l, g)
+				if err != nil {
 					return nil, err
 				}
 			} else {
@@ -644,10 +646,12 @@ func (b *BpsTree) seekExact(g *seg.Reader, key []byte) (ok bool, offset uint64, 
 	}
 	for l < r && r-l > DefaultBtreeStartSkip {
 		m := (l + r) >> 1
-		cmp, off, err := b.compareKey(g, key, m, &reader)
-		switch {
-		case err != nil:
+		var cmp int
+		var off uint64
+		if cmp, off, err = b.compareKey(g, key, m, &reader); err != nil {
 			return false, 0, err
+		}
+		switch {
 		case cmp == 0:
 			return true, off, nil
 		case cmp < 0:
