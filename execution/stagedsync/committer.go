@@ -305,7 +305,9 @@ func newCommitmentCalculator(
 			}
 		}
 		cc.branchPrefetch = newBranchPrefetcher(workCtx, db, spareQueue)
-		asOfReader.prefetched = cc.branchPrefetch
+		if cc.branchPrefetch.hasWorkers() {
+			asOfReader.prefetched = cc.branchPrefetch
+		}
 	}
 	if dbg.BALCommitmentWarmupReaders() > 0 {
 		cc.prefetchFn = func(plainKey []byte) {
@@ -771,7 +773,7 @@ func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after 
 // (and the seeded EIP-161 removal) is read from the version map view over base, the
 // state before the block: the map holds every in-block write, so a later base adds nothing.
 func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) ([]byte, func() error, error) {
-	reader := &asOfStateReader{sd: cc.doms, roTx: cc.roTx, txNum: t.lastTxNum + 1, dr: cc.asOfReader.dr, prefetched: cc.branchPrefetch, cur: vm, curTxNum: t.lastTxNum}
+	reader := &asOfStateReader{sd: cc.doms, roTx: cc.roTx, txNum: t.lastTxNum + 1, dr: cc.asOfReader.dr, prefetched: cc.asOfReader.prefetched, cur: vm, curTxNum: t.lastTxNum}
 	if cc.balUpdates == nil {
 		cc.balUpdates = cc.updates.NewEmpty()
 		// ModeDirect must upgrade to ModeUpdate to carry the BAL values.

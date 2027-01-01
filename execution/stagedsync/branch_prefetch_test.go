@@ -383,6 +383,7 @@ func TestBranchPrefetcherDoesNotCacheSmallQueue(t *testing.T) {
 }
 
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	spareQueue := make(chan chan prefetchItem, 1)
 	first := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	queue := first.work
@@ -439,4 +440,20 @@ func TestBranchPrefetcherStartsNoWorkerWithOneP(t *testing.T) {
 		"with one P a prefetch cannot overlap the fold, so no worker may read")
 	close(db.release)
 	p.close()
+}
+
+func TestBranchPrefetchQueuesAndReadsNothingWithOneP(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	ctx := t.Context()
+	db, _, doms := setupStepTest(t)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, make(chan commitmentResult, 1), state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
+	require.NoError(t, err)
+	defer cc.Stop()
+	require.NotNil(t, cc.branchPrefetch, "the fold still takes the feed")
+
+	cc.queueBranch(make([]byte, 32), nil)
+	require.Zero(t, len(cc.branchPrefetch.work), "nothing drains the queue")
+	require.Zero(t, cc.branchPrefetch.dropped.Load())
+	require.Nil(t, cc.asOfReader.prefetched, "a branch read must not look up records nobody fills")
 }
