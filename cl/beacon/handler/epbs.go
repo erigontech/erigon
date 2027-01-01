@@ -1167,7 +1167,7 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 			// A copy validated for gossip counts for timing, but cannot prove persistence.
 			recordGossipArrival := func() {
 				held, _ := a.forkchoiceStore.GetGossipEnvelope(gossipKey.BeaconBlockRoot)
-				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) {
+				if !recordMatchingArrival(held) && a.executionPayloadEnvelopeBroadcasts.Contains(requestRoot) && recordPublished() {
 					a.forkchoiceStore.RecordKnownEnvelopeArrival(signedEnvelope, receivedAt)
 				}
 			}

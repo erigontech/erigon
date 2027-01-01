@@ -140,3 +140,17 @@ func TestTLSChecksPeerCertificate(t *testing.T) {
 		require.Equal(t, x509.IncompatibleUsage, invalid.Reason)
 	})
 }
+
+func TestTLSRejectsCAFileWithoutCertificates(t *testing.T) {
+	peer := issue(t, nil, true)
+	keyDER, err := x509.MarshalECPrivateKey(peer.key)
+	require.NoError(t, err)
+	certFile, keyFile := writeFile(t, "CERTIFICATE", peer.cert.Raw), writeFile(t, "EC PRIVATE KEY", keyDER)
+
+	for name, caFile := range map[string]string{"empty": writeFile(t, "CERTIFICATE"), "key instead of certificate": keyFile} {
+		t.Run(name, func(t *testing.T) {
+			_, err := TLS(caFile, certFile, keyFile)
+			require.ErrorContains(t, err, "no certificates")
+		})
+	}
+}

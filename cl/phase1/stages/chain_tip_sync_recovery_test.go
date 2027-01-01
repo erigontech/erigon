@@ -387,6 +387,11 @@ func newChainTipBatchFixtureWithRecordedStatus(t *testing.T, replayStatus execut
 
 func newChainTipBatchFixtureWithBlob(t *testing.T, replayStatus execution_client.PayloadStatus, recordStatus, withBlob bool) (*Cfg, *chainTipBatchForkGraph, common.Hash, *cltypes.SignedBeaconBlock, *cltypes.SignedBeaconBlock, *testExecutionEngine) {
 	t.Helper()
+	return newChainTipBatchFixtureWithBlobHash(t, replayStatus, recordStatus, withBlob, false)
+}
+
+func newChainTipBatchFixtureWithBlobHash(t *testing.T, replayStatus execution_client.PayloadStatus, recordStatus, withBlob, mismatch bool) (*Cfg, *chainTipBatchForkGraph, common.Hash, *cltypes.SignedBeaconBlock, *cltypes.SignedBeaconBlock, *testExecutionEngine) {
+	t.Helper()
 
 	beaconCfg, anchorState, parentBid, envelope, _ := validAnchorEnvelopeFixture(t, 0)
 	beaconCfg.AltairForkEpoch = 0
@@ -420,6 +425,9 @@ func newChainTipBatchFixtureWithBlob(t *testing.T, replayStatus execution_client
 		commitment := new(cltypes.KZGCommitment)
 		versionedHash, err := utils.KzgCommitmentToVersionedHash(common.Bytes48(*commitment))
 		require.NoError(t, err)
+		if mismatch {
+			versionedHash[5] ^= 1
+		}
 		txn := &types.BlobTx{
 			DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}},
 			BlobVersionedHashes:   []common.Hash{versionedHash},

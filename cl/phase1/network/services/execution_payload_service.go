@@ -463,7 +463,7 @@ func (s *executionPayloadService) retryLiveDuplicate(block *cltypes.SignedBeacon
 func (s *executionPayloadService) handleDuplicate(block *cltypes.SignedBeaconBlock, incoming *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time, lookup bool) (readFailed bool) {
 	root, payload := incoming.Message.BeaconBlockRoot, incoming.Message.Payload
 	eligible := payload.BlockHash == block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash &&
-		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash) && !s.forkchoiceStore.IsEnvelopeRejected(root)
+		!s.forkchoiceStore.ExecutionPayloadInvalidated(root, payload.BlockHash)
 	if !lookup {
 		if !eligible {
 			return false
@@ -789,7 +789,8 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 	seenKey := seenEnvelopeKey{key.blockRoot, job.envelope.Message.BuilderIndex}
 	if retryAt, ok := s.pendingLookupRetryAt.Load(seenKey); ok {
 		retry := retryAt.(pendingEnvelopeLookupRetry)
-		if retry.retryAt > time.Now().UnixNano() && (retry.stateReplay || s.forkchoiceStore.HasEnvelope(key.blockRoot)) {
+		// A stored copy ends a replay wait. A disk retry applies only while the copy is stored.
+		if retry.retryAt > time.Now().UnixNano() && retry.stateReplay != s.forkchoiceStore.HasEnvelope(key.blockRoot) {
 			job.processing.Store(false)
 			return pendingJobKeep
 		}

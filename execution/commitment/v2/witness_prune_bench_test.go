@@ -44,47 +44,6 @@ func benchCapturedSuperset(b *testing.B, accts, slots, touch int) (full, provedK
 	return full, provedKeys, root
 }
 
-func BenchmarkWitnessPrune_RLPDecode(b *testing.B) {
-	full, provedKeys, _ := benchCapturedSuperset(b, 512, 8, 32)
-	b.Logf("captured superset nodes=%d provedKeys=%d", len(full), len(provedKeys))
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		wt, err := trie.RLPDecode(full)
-		if err != nil {
-			b.Fatal(err)
-		}
-		lean, err := wt.WitnessNodesForKeys(provedKeys)
-		if err != nil {
-			b.Fatal(err)
-		}
-		if len(lean) == 0 {
-			b.Fatal("empty lean set")
-		}
-	}
-}
-
-func BenchmarkBranchWitnessTotal(b *testing.B) {
-	ctx := context.Background()
-	ms := NewMockState(b)
-	hph := NewHexPatriciaHashed(length.Addr, ms, commitment.DefaultTrieConfig())
-	hph.SetTraceWriter(nil)
-	addrs := buildWitnessCorpus(b, ms, hph, 512, 8)
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := 0; i < b.N; i++ {
-		toWitness := commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash)
-		touchAccountsSlots(toWitness, addrs[:32], 8)
-		full, provedKeys, _, err := hph.Witnesses(ctx, toWitness, true)
-		toWitness.Close()
-		require.NoError(b, err)
-		if _, err := trie.WitnessNodesForKeysFromNodes(full, provedKeys); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkWitnessPrune_ByHash(b *testing.B) {
 	full, provedKeys, _ := benchCapturedSuperset(b, 512, 8, 32)
 	b.ReportAllocs()

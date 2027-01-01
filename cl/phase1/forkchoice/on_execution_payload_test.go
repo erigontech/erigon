@@ -1028,17 +1028,47 @@ func TestInvalidPayloadHidesGossipEnvelope(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestInvalidParentPayloadHidesGossipEnvelope(t *testing.T) {
-	f := newGloasPayloadTestStore(t)
-	payload := &cltypes.Eth1Block{ParentHash: common.Hash{1}, BlockHash: common.Hash{2}}
-	f.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{Payload: payload}})
-	_, ok := f.GetGossipEnvelope(common.Hash{})
-	require.True(t, ok)
+func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cutOff func(v *viabilityTree, parent, child common.Hash)
+	}{
+		{name: "parent payload is invalid", cutOff: func(v *viabilityTree, parent, _ common.Hash) {
+			v.store.RecordGloasPayloadResult(parent, &cltypes.Eth1Block{BlockHash: parent}, execution_client.PayloadStatusInvalidated, nil)
+		}},
+		{name: "parent payload is invalid and the block is pruned", cutOff: func(v *viabilityTree, parent, child common.Hash) {
+			v.store.RecordGloasPayloadResult(parent, &cltypes.Eth1Block{BlockHash: parent}, execution_client.PayloadStatusInvalidated, nil)
+			delete(v.graph.blocks, child)
+		}},
+		{name: "parent envelope is rejected", cutOff: func(v *viabilityTree, parent, _ common.Hash) {
+			v.store.RejectEnvelope(parent)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newViabilityTree(t)
+			parentRoot, childRoot, emptyChildRoot := common.Hash{1}, common.Hash{2}, common.Hash{3}
+			v.add(parentRoot, v.justified.Root, 64, true, true)
+			v.add(childRoot, parentRoot, 65, true, true)
+			v.add(emptyChildRoot, parentRoot, 65, false, true)
+			v.graph.noEnvelope = map[common.Hash]bool{childRoot: true, emptyChildRoot: true}
+			var err error
+			v.store.gossipEnvelopes, err = lru.New[common.Hash, *cltypes.SignedExecutionPayloadEnvelope](2)
+			require.NoError(t, err)
+			for _, root := range []common.Hash{childRoot, emptyChildRoot} {
+				v.store.RecordGossipEnvelope(&cltypes.SignedExecutionPayloadEnvelope{Message: &cltypes.ExecutionPayloadEnvelope{
+					BeaconBlockRoot: root,
+					Payload:         &cltypes.Eth1Block{BlockHash: root, ParentHash: v.graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash},
+				}})
+			}
+			requireGossipEnvelope(t, v.store, childRoot, true)
+			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
 
-	f.invalidatedExecutionPayloads.Store(payload.ParentHash, (*optimisticPayload)(nil))
+			tc.cutOff(v, parentRoot, childRoot)
 
-	_, ok = f.GetGossipEnvelope(common.Hash{})
-	require.False(t, ok)
+			requireGossipEnvelope(t, v.store, childRoot, false)
+			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
+		})
+	}
 }
 
 func TestRecordExecutionPayloadArrivalKeepsFirstArrival(t *testing.T) {
@@ -6710,24 +6740,17 @@ func TestParkedEnvelopeWithInvalidParent(t *testing.T) {
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 }
 
-func TestValidatedReceiptAfterConcurrentInvalidation(t *testing.T) {
+func TestValidatedReceiptRechecksUnderLock(t *testing.T) {
 	cfg, state, block, env := validAdmissionCancellationFixture(t)
 	root := env.Message.BeaconBlockRoot
 	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
 	deadline := time.Now()
 	f.RecordValidatedEnvelopeArrival(env, deadline)
-	// Gossip has checked the signed copy when another import takes the store lock.
+	// Invalidation can win after gossip checks the envelope but before recording it.
 	f.mu.Lock()
-	started, done := make(chan struct{}), make(chan struct{})
-	go func() {
-		close(started)
-		f.RecordValidatedEnvelopeArrival(env, deadline.Add(-time.Millisecond))
-		close(done)
-	}()
-	<-started
 	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
+	f.recordValidatedEnvelopeArrivalLocked(env, deadline.Add(-time.Millisecond))
 	f.mu.Unlock()
-	<-done
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Millisecond)))
 }

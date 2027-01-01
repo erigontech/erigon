@@ -36,7 +36,8 @@ func finalChangeUpTo[T indexedChange](changes []T, maxTxIndex uint32) (T, bool) 
 	return zero, false
 }
 
-func changedIn[T indexedChange](changes []T, after int64, end uint32) bool {
+// Changed reports whether the latest change with index <= end has index > after.
+func Changed[T indexedChange](changes []T, after int64, end uint32) bool {
 	change, ok := finalChangeUpTo(changes, end)
 	return ok && int64(change.GetIndex()) > after
 }
@@ -46,13 +47,13 @@ func ChangedKeysAfter(list types.BlockAccessList, after int64, end uint32) iter.
 		for i := range list {
 			ac := &list[i]
 			addr := accounts.InternAddress(ac.Address)
-			touched := changedIn(ac.BalanceChanges, after, end) || changedIn(ac.NonceChanges, after, end) || changedIn(ac.CodeChanges, after, end)
+			touched := Changed(ac.BalanceChanges, after, end) || Changed(ac.NonceChanges, after, end) || Changed(ac.CodeChanges, after, end)
 			if touched && !yield(addr, nil) {
 				return
 			}
 			for j := range ac.StorageChanges {
 				slot := &ac.StorageChanges[j]
-				if !changedIn(slot.Changes, after, end) {
+				if !Changed(slot.Changes, after, end) {
 					continue
 				}
 				if !touched && !yield(addr, nil) {

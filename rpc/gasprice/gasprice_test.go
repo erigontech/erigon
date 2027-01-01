@@ -20,7 +20,6 @@
 package gasprice_test
 
 import (
-	"container/heap"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -302,116 +301,6 @@ func TestOracleWithPrunedFrameReceipt(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, rewards)
 	})
-}
-
-const (
-	sliceSizeSmall = 20
-	sliceSizeLarge = 3600
-	percentile     = 60
-	iterations     = 20
-)
-
-func generateUint256Slice(n int) []*uint256.Int {
-	out := make([]*uint256.Int, n)
-	for i := range n {
-		out[i] = uint256.NewInt(uint64(rand.Int63()))
-	}
-	return out
-}
-
-func copyUint256Slice(src []*uint256.Int) []*uint256.Int {
-	dst := make([]*uint256.Int, len(src))
-	for i, v := range src {
-		dst[i] = new(uint256.Int).Set(v)
-	}
-	return dst
-}
-
-type sortingHeap []*uint256.Int
-
-func (s sortingHeap) Len() int           { return len(s) }
-func (s sortingHeap) Less(i, j int) bool { return s[i].Lt(s[j]) }
-func (s sortingHeap) Swap(i, j int)      { s[i], s[j] = s[j], s[i] }
-
-func (s *sortingHeap) Push(x any) {
-	*s = append(*s, x.(*uint256.Int))
-}
-
-func (s *sortingHeap) Pop() any {
-	old := *s
-	n := len(old)
-	x := old[n-1]
-	old[n-1] = nil
-	*s = old[:n-1]
-	return x
-}
-
-func heapPercentile(values []*uint256.Int, percentile int) *uint256.Int {
-	h := sortingHeap(values)
-	heap.Init(&h)
-	pos := (h.Len() - 1) * percentile / 100
-	for range pos {
-		heap.Pop(&h)
-	}
-	return h[0]
-}
-
-func partitionUint256(values []*uint256.Int, left, right int) int {
-	pivot := values[right]
-	i := left
-	for j := left; j < right; j++ {
-		if values[j].Lt(pivot) {
-			values[i], values[j] = values[j], values[i]
-			i++
-		}
-	}
-	values[i], values[right] = values[right], values[i]
-	return i
-}
-
-func findKthUint256(values []*uint256.Int, k int) *uint256.Int {
-	left, right := 0, len(values)-1
-	for left < right {
-		pivot := left + rand.Intn(right-left+1)
-		values[pivot], values[right] = values[right], values[pivot]
-		pos := partitionUint256(values, left, right)
-		switch {
-		case pos == k:
-			return values[k]
-		case pos < k:
-			left = pos + 1
-		default:
-			right = pos - 1
-		}
-	}
-	return values[left]
-}
-
-func TestKthAlgorithmCorrectness(t *testing.T) {
-	for i := range iterations {
-		original := generateUint256Slice(sliceSizeSmall)
-
-		// Create independent copies
-		heapCopy := copyUint256Slice(original)
-		kthCopy := copyUint256Slice(original)
-
-		// Heap-based percentile (current Erigon behavior)
-		heapResult := heapPercentile(heapCopy, percentile)
-
-		// K-th / QuickSelect percentile (optimized behavior)
-		index := (len(kthCopy) - 1) * percentile / 100
-		kthResult := findKthUint256(kthCopy, index)
-
-		// Verify results match
-		if heapResult.Cmp(kthResult) != 0 {
-			t.Fatalf(
-				"Iteration %d: percentile mismatch\nheap=%s\nkth =%s",
-				i,
-				heapResult.String(),
-				kthResult.String(),
-			)
-		}
-	}
 }
 
 // mockOracleBackend is a minimal OracleBackend for unit tests.

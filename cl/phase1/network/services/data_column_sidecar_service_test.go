@@ -1225,13 +1225,30 @@ func (t *dataColumnSidecarTestSuite) finalizeGloasEpochAfterTestSlot() {
 	t.mockForkChoice.FinalizedSlotVal = (testEpoch+2)*testSlotsPerEpoch - 1
 }
 
-// The Gloas gossip rules have no finality condition: a sidecar of a known block is validated at any slot.
-func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenSlotFinalizedAndBlockKnown_StoresSidecar() {
-	t.finalizeGloasEpochAfterTestSlot()
-	t.expectGloasSidecarStored(testSlot, 0)
-	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenSlotIsFinalizedEpochStart_ReturnsErrIgnore() {
+	t.expectGloasSidecarOutsideCustody(true)
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch}
+	finalizedStartSlot := testEpoch * testSlotsPerEpoch
+	failedRoot := common.Hash{0xfa}
+	t.importBlock(testBlockRoot, createMockGloasBlock(finalizedStartSlot))
+	t.mockForkChoice.InvalidBlocks = map[common.Hash]struct{}{failedRoot: {}}
+	laterRoot := common.Hash{0x1a}
+	t.importBlock(laterRoot, createMockGloasBlock(finalizedStartSlot+1))
 
-	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
+	for name, root := range map[string]common.Hash{"imported block": testBlockRoot, "invalid block": failedRoot, "block of another slot": laterRoot} {
+		err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(finalizedStartSlot, 1, root))
+		t.ErrorIs(err, ErrIgnore, name)
+	}
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenSlotAfterFinalizedEpochStart_StoresSidecar() {
+	t.activateGloas()
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch}
+	slot := testEpoch*testSlotsPerEpoch + 1
+	t.expectGloasSidecarStored(slot, 0)
+	t.importBlock(testBlockRoot, createMockGloasBlock(slot))
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(slot, 0, testBlockRoot))
 
 	t.NoError(err)
 }
@@ -1302,36 +1319,6 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenBlockIsStillImp
 	t.Equal(int32(1), service.pendingGloasSidecars.count.Load(), "the queue keeps the sidecar until the block is imported")
 }
 
-// importingWhileFinalizing imports a block when finality is read, as when fork choice imports the block and finality
-// moves past its slot between the block lookup and the importability check.
-type importingWhileFinalizing struct {
-	*forkchoice_mock.ForkChoiceStorageMock
-	importBlock func()
-}
-
-func (f *importingWhileFinalizing) FinalizedCheckpoint() solid.Checkpoint {
-	f.importBlock()
-	return f.ForkChoiceStorageMock.FinalizedCheckpoint()
-}
-
-func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesSidecarWhenBlockIsImportedAsFinalityMoves() {
-	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
-	sidecar := createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot)
-	service.scheduleSidecarForLaterProcessing(t.T().Context(), sidecar)
-	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
-	t.finalizeGloasEpochAfterTestSlot()
-	t.expectGloasSidecarStored(testSlot, 0)
-	t.expectRelayOnNewGossipMock(service, sidecar)
-	service.forkChoice = &importingWhileFinalizing{
-		ForkChoiceStorageMock: t.mockForkChoice,
-		importBlock:           func() { t.importBlock(testBlockRoot, createMockGloasBlock(testSlot)) },
-	}
-
-	service.pendingGloasSidecars.processPending(t.T().Context())
-
-	t.Zero(service.pendingGloasSidecars.count.Load())
-}
-
 // importingWhileReadingAnchor imports a block when the anchor slot is read, as when the importability check waits
 // for fork choice to finish importing the block.
 type importingWhileReadingAnchor struct {
@@ -1358,6 +1345,21 @@ func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenBlockIsImported
 
 	t.NoError(err)
 	t.Zero(service.pendingGloasSidecars.count.Load())
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasProcessMessage_WhenBlockIsImportedDuringLookupAsFinalityMoves_ReturnsErrIgnore() {
+	t.expectGloasSidecarOutsideCustody(true)
+	t.dataColumnSidecarService.(*dataColumnSidecarService).forkChoice = &importingWhileReadingAnchor{
+		ForkChoiceStorageMock: t.mockForkChoice,
+		importBlock: func() {
+			t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
+			t.finalizeGloasEpochAfterTestSlot()
+		},
+	}
+
+	err := t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot))
+
+	t.ErrorIs(err, ErrIgnore)
 }
 
 func (t *dataColumnSidecarTestSuite) expectGloasSidecarStored(slot, index uint64) {
@@ -1514,14 +1516,17 @@ func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueDropsSidecarWhoseBlock
 	t.Zero(service.pendingGloasSidecars.count.Load())
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueProcessesFinalizedSidecarWhenBlockArrives() {
+func (t *dataColumnSidecarTestSuite) TestGloasPendingQueueDropsFinalizedSidecarWhenBlockArrives() {
 	service := t.dataColumnSidecarService.(*dataColumnSidecarService)
-	sidecar := createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot)
-	service.scheduleSidecarForLaterProcessing(t.T().Context(), sidecar)
+	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
+	t.admit(service, peerN(1), createMockGloasDataColumnSidecar(testSlot, 0, testBlockRoot))
 	t.Require().Equal(int32(1), service.pendingGloasSidecars.count.Load())
+	// Without the finality rule, the invalid proofs would ban the peer.
+	t.expectGloasSidecarOutsideCustody(false)
+	gossip := gossipmock.NewMockGossip(t.gomockCtrl)
+	gossip.EXPECT().BanPeer(gomock.Any()).Times(0)
+	service.gossipManager = gossip
 	t.finalizeGloasEpochAfterTestSlot()
-	t.expectGloasSidecarStored(testSlot, 0)
-	t.expectRelayOnNewGossipMock(service, sidecar)
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
@@ -1998,22 +2003,22 @@ func (t *dataColumnSidecarTestSuite) TestGloasPublishColumns_MarksColumnSeenSoGo
 	t.Equal(ErrIgnore, t.dataColumnSidecarService.ProcessMessage(t.T().Context(), nil, sidecar))
 }
 
-func (t *dataColumnSidecarTestSuite) TestGloasPublishColumns_WhenSlotFinalizedAndBlockImported_PublishesColumns() {
+func (t *dataColumnSidecarTestSuite) TestGloasPublishColumns_WhenSlotFinalizedAndBlockImported_DoesNotPublish() {
 	t.finalizeGloasEpochAfterTestSlot()
 	t.importBlock(testBlockRoot, createMockGloasBlock(testSlot))
-	publisher := gossipmock.NewMockGossip(t.gomockCtrl)
-	t.dataColumnSidecarService.(*dataColumnSidecarService).gossipManager = publisher
-	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
-	t.mockEthClock.EXPECT().ComputeForkDigest(testSlot/testSlotsPerEpoch).Return(common.Bytes4{1, 2, 3, 4}, nil)
-	publisher.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gossip.TopicNameDataColumnSidecar(1), gomock.Any()).Return(nil).Times(1)
-
-	t.dataColumnSidecarService.PublishColumns(t.T().Context(), []*cltypes.DataColumnSidecar{createMockGloasDataColumnSidecar(testSlot, 1, testBlockRoot)})
+	t.assertGloasColumnNotPublished()
 }
 
-// Recovery also runs for blocks backfilled below finality, which fork choice never imports; peers no longer need their
-// columns.
+// Recovery also runs for backfilled blocks, which fork choice never imports; peers no longer need their columns.
 func (t *dataColumnSidecarTestSuite) TestGloasPublishColumns_WhenBlockCannotBeImported_DoesNotPublish() {
-	t.finalizeGloasEpochAfterTestSlot()
+	t.activateGloas()
+	t.mockForkChoice.AnchorSlotVal = testSlot
+	t.assertGloasColumnNotPublished()
+}
+
+func (t *dataColumnSidecarTestSuite) assertGloasColumnNotPublished() {
+	computeSubnetForDataColumnSidecar = func(index uint64) uint64 { return index }
+	t.mockEthClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(common.Bytes4{1, 2, 3, 4}, nil).AnyTimes()
 	publisher := gossipmock.NewMockGossip(t.gomockCtrl)
 	t.dataColumnSidecarService.(*dataColumnSidecarService).gossipManager = publisher
 	publisher.EXPECT().PublishToForkDigest(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Times(0)

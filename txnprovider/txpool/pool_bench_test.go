@@ -19,7 +19,6 @@ package txpool
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -37,32 +36,6 @@ import (
 	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/txnprovider/txpool/txpoolcfg"
 )
-
-func BenchmarkCountContent(b *testing.B) {
-	for _, frames := range []int{0, 100, 10_000} {
-		b.Run(fmt.Sprintf("frames=%d", frames), func(b *testing.B) {
-			pool := &TxPool{
-				pending: NewPendingSubPool(PendingSubPool, frames),
-				baseFee: NewSubPool(BaseFeeSubPool, frames),
-				queued:  NewSubPool(QueuedSubPool, frames),
-				byHash:  make(map[string]*metaTxn, frames),
-				all:     &BySenderAndNonce{senderIDFrameTxn: make(map[uint64]*metaTxn, frames)},
-			}
-			for i := range frames {
-				mt := &metaTxn{}
-				pool.byHash[fmt.Sprint(i)] = mt
-				pool.all.senderIDFrameTxn[uint64(i)] = mt
-			}
-			pending, baseFee, queued := pool.CountContent()
-			require.Zero(b, pending+baseFee)
-			require.Equal(b, frames, queued)
-			b.ReportAllocs()
-			for b.Loop() {
-				pool.CountContent()
-			}
-		})
-	}
-}
 
 func BenchmarkRejectRemoteTxns(b *testing.B) {
 	for _, reason := range []string{"duplicate", "byte budget"} {

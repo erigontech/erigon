@@ -683,7 +683,7 @@ func (f *ForkChoiceStore) validateEnvelopeHashesLocked(
 	if err != nil {
 		return nil, err
 	}
-	credit := !receivedAt.IsZero() && f.validateGossipTransactions(block.Block, envelope.Payload) == nil
+	credit := f.canImproveEnvelopeArrival(root, receivedAt) && f.validateGossipTransactions(block.Block, envelope.Payload) == nil
 	var blobErr error
 	hashErr := f.withForkChoiceLockYielded(func() error {
 		blobErr = ValidatePayloadBlobHashes(envelope.Payload, versionedHashes)
@@ -1368,7 +1368,7 @@ func (f *ForkChoiceStore) validateGossipTransactions(block *cltypes.BeaconBlock,
 // A timing correction must not replay state or change the import result.
 func (f *ForkChoiceStore) RecordKnownEnvelopeArrival(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
-	if receivedAt.IsZero() || f.ExecutionPayloadReceivedBefore(root, receivedAt) {
+	if !f.canImproveEnvelopeArrival(root, receivedAt) {
 		return
 	}
 	f.mu.RLock()
@@ -1955,6 +1955,16 @@ func (f *ForkChoiceStore) importReceiptTime(signed *cltypes.SignedExecutionPaylo
 	return receivedAt
 }
 
+func (f *ForkChoiceStore) canImproveEnvelopeArrival(root common.Hash, at time.Time) bool {
+	if at.IsZero() {
+		return false
+	}
+	f.executionPayloadFirstSeenMu.Lock()
+	defer f.executionPayloadFirstSeenMu.Unlock()
+	first, ok := f.executionPayloadFirstSeen[root]
+	return !ok || at.Before(first.receivedAt)
+}
+
 func (f *ForkChoiceStore) ExecutionPayloadReceivedBefore(blockRoot common.Hash, deadline time.Time) bool {
 	f.executionPayloadFirstSeenMu.Lock()
 	defer f.executionPayloadFirstSeenMu.Unlock()
@@ -2030,11 +2040,14 @@ func (f *ForkChoiceStore) rememberPendingEnvelopeArrival(envelope *cltypes.Signe
 }
 
 func (f *ForkChoiceStore) pendingEnvelopeReceivedAt(envelope *cltypes.SignedExecutionPayloadEnvelope, fallback time.Time) time.Time {
+	f.initPendingEnvelopeArrival()
+	if f.pendingEnvelopeArrival.Len() == 0 {
+		return fallback
+	}
 	key, ok := pendingEnvelopeArrivalIdentity(envelope)
 	if !ok {
 		return fallback
 	}
-	f.initPendingEnvelopeArrival()
 	f.pendingEnvelopeArrivalMu.Lock()
 	defer f.pendingEnvelopeArrivalMu.Unlock()
 	receivedAt, ok := f.pendingEnvelopeArrival.Peek(key)

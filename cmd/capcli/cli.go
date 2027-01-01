@@ -97,15 +97,26 @@ func (o outputFolder) lockDatadir() (dirs datadir.Dirs, unlock func(), err error
 	return datadir.New(o.Datadir), unlock, nil
 }
 
-func tryLockDatadir(dirs datadir.Dirs) (unlock func(), err error) {
-	unlock, err = dirs.TryFlock()
+func tryLockDatadir(dirs datadir.Dirs) (func(), error) {
+	unlock, err := dirs.TryFlock()
 	if errors.Is(err, datadir.ErrDataDirLocked) {
 		return nil, fmt.Errorf("stop the node that uses the datadir first: %w", err)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lock the datadir: %w", err)
 	}
-	return unlock, nil
+	unlockCaplin, err := dirs.TryCaplinFlock()
+	if err != nil {
+		unlock()
+		if errors.Is(err, datadir.ErrDataDirLocked) {
+			return nil, fmt.Errorf("stop Caplin before using the datadir: %w", err)
+		}
+		return nil, fmt.Errorf("lock Caplin datadir: %w", err)
+	}
+	return func() {
+		unlockCaplin()
+		unlock()
+	}, nil
 }
 
 type withSentinel struct {

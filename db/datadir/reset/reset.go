@@ -304,7 +304,8 @@ func (reset *Reset) Run() (err error) {
 	if err != nil {
 		return fmt.Errorf("resetting snapshots: %w", err)
 	}
-	if err = reset.doCaplin(caplinStores); err != nil {
+	retention, err := reset.doCaplin(caplinStores)
+	if err != nil {
 		return fmt.Errorf("removing Caplin data: %w", err)
 	}
 	logger.Info("Resetting snapshots directory", "path", reset.pathForLog(datadir.SnapDir))
@@ -319,7 +320,6 @@ func (reset *Reset) Run() (err error) {
 	logger.Info("Files removed from snapshots directory",
 		"torrents", reset.stats.removed.TorrentFiles,
 		"data", reset.stats.removed.DataFiles)
-	// Remove chaindata last, so that the config is available if there's an error.
 	// Left over from Polygon support; harmless on chains that never had them.
 	for _, extraDir := range []slashName{
 		"heimdall",
@@ -347,6 +347,11 @@ func (reset *Reset) Run() (err error) {
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		err = fmt.Errorf("removing snapshot lock file: %w", err)
 		return
+	}
+	if retention != "" {
+		if err := reset.RemoveFunc(retention); err != nil {
+			return fmt.Errorf("removing Caplin retention: %w", err)
+		}
 	}
 	return nil
 }
@@ -401,16 +406,30 @@ func dirHasEntries(path string) (bool, error) {
 	return len(entries) > 0, err
 }
 
-func (reset *Reset) doCaplin(stores []string) error {
+func (reset *Reset) doCaplin(stores []string) (OsFilePath, error) {
 	if !reset.RemoveCaplin {
 		if len(stores) > 0 {
 			reset.Logger.Warn("Caplin stores left in place and may no longer match the node's files. Use --caplin to reset Caplin. Add --caplin-blobs to remove blob sidecars and data columns.", "stores", strings.Join(stores, ", "))
 		}
-		return nil
+		return "", nil
 	}
-	if len(stores) == 0 {
+	var retention OsFilePath
+	if reset.RemoveCaplinBlobs {
+		path := reset.Dirs.CaplinRetentionPath()
+		info, err := os.Lstat(path)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return "", err
+		case !info.Mode().IsRegular():
+			return "", fmt.Errorf("%s is not a regular file", path)
+		default:
+			retention = OsFilePath(path)
+		}
+	}
+	if len(stores) == 0 && retention == "" {
 		reset.Logger.Info("No Caplin database or hot stores found (normal with an external consensus client), --caplin removes nothing")
-		return nil
+		return "", nil
 	}
 	if slices.ContainsFunc(stores, reset.isSidecarStore) {
 		if reset.RemoveCaplinBlobs {
@@ -424,10 +443,10 @@ func (reset *Reset) doCaplin(stores []string) error {
 		reset.Logger.Info("Removing Caplin dir", "path", reset.pathForLog(store))
 		ra := reset.makeRemoveAll(OsFilePath(store))
 		if err := ra.do(); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	return retention, nil
 }
 
 func (reset *Reset) dataDirOsPath() OsFilePath {

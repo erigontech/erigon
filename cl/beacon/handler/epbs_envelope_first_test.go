@@ -771,6 +771,15 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 	}
 }
 
+func setMatchingBlobTransaction(t *testing.T, f *envelopeContentsFixture) {
+	t.Helper()
+	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
+	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
+	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
+	require.NoError(t, err)
+	f.signedEnvelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+}
+
 func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 	for _, mode := range []string{"consensus", "gossip"} {
 		for name, broadcast := range map[string]bool{"held from gossip": false, "broadcast": true} {
@@ -788,6 +797,7 @@ func TestPostEnvelopeKnownCopyKeepsReceipt(t *testing.T) {
 				t.Run(mode+"/"+name+"/"+tc.name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
 						f := newEnvelopeContentsFixture(t, 0, 2)
+						setMatchingBlobTransaction(t, f)
 						if tc.readFails {
 							f.forkchoice.ClaimExecutionPayloadEnvelopeForGossipFunc = func(context.Context, common.Hash, uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {
 								return forkchoice.ExecutionPayloadEnvelopeAdmissionToken{}, forkchoice.ErrExecutionPayloadEnvelopeLookupRequired
@@ -923,11 +933,7 @@ func TestPostBareEnvelopePendingIndices(t *testing.T) {
 
 func TestPostEnvelopeContentsGossipModeRecordsDecodeTimeAsArrival(t *testing.T) {
 	f := newEnvelopeContentsFixture(t, 0, 1)
-	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
-	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
-	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
-	require.NoError(t, err)
-	f.signedEnvelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+	setMatchingBlobTransaction(t, f)
 	var bodyDone, gossipEntry, arrival time.Time
 	var arrivalRecorded, sampled bool
 	f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error {
@@ -2182,4 +2188,15 @@ func TestPostEnvelopeContentsRepostNotAnsweredFromStateKeepsItsStatus(t *testing
 		require.Len(t, f.eventsOf(eventEnvelopePublish), 1)
 		f.requireContentsRequiredRecord(false)
 	})
+}
+
+func TestBroadcastWithMismatchedBlobHashesGetsNoReceipt(t *testing.T) {
+	f := newEnvelopeContentsFixture(t, 0, 2)
+	f.markSeenThroughGossip()
+	h, err := f.signedEnvelope.HashSSZ()
+	require.NoError(t, err)
+	f.handler.executionPayloadEnvelopeBroadcasts.Add(h, struct{}{})
+	resp := f.postAllBlobs(false, "?broadcast_validation=gossip")
+	require.Equal(t, http.StatusAccepted, resp.Code, resp.Body.String())
+	require.False(t, f.forkchoice.ExecutionPayloadReceivedBefore(f.root, time.Now().Add(time.Hour)))
 }

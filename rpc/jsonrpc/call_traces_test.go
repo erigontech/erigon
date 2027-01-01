@@ -44,6 +44,7 @@ import (
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
+	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
 func blockNumbersFromTraces(t *testing.T, b []byte) []int {
@@ -410,7 +411,7 @@ func TestFilterRangeDefaults(t *testing.T) {
 				var rpcErr rpc.Error
 				require.ErrorAs(t, err, &rpcErr)
 				require.Equal(t, rpc.ErrCodeInvalidParams, rpcErr.ErrorCode())
-				require.ErrorContains(t, err, errInvalidBlockRange)
+				require.ErrorContains(t, err, rpchelper.ErrInvalidBlockRange)
 				return
 			}
 			require.NoError(t, err)
