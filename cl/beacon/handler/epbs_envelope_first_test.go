@@ -785,6 +785,8 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 func setMatchingBlobTransaction(t *testing.T, f *envelopeContentsFixture) {
 	t.Helper()
 	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
+	bid.GasLimit = 30_000_000
+	f.signedEnvelope.Message.Payload.GasLimit = bid.GasLimit
 	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
 	require.NoError(t, err)
@@ -2254,16 +2256,27 @@ func TestEnvelopePostTransientValidationReceipt(t *testing.T) {
 		failure    error
 		remember   bool
 	}{
+		{"block unavailable", "gossip", forkchoice.ErrExecutionPayloadEnvelopeBlockUnavailable, true},
+		{"other ignored gossip", "gossip", forkchoice.ErrIgnore, false},
 		{"state unavailable", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
 		{"state replay failed", "gossip", forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed, true},
 		{"missing columns", "consensus", nil, true},
+		{"state lost after gossip", "consensus", forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable, true},
 		{"invalid gossip", "gossip", forkchoice.ErrInvalidExecutionPayloadEnvelope, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				f := newEnvelopeContentsFixture(t, 0, 2)
+				blobs := 2
+				if tc.mode == "consensus" && tc.failure != nil {
+					blobs = 0
+				}
+				f := newEnvelopeContentsFixture(t, 0, blobs)
 				f.expirePendingLocal()
-				f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error { return tc.failure }
+				if tc.mode == "consensus" {
+					f.forkchoice.ValidateExecutionPayloadEnvelopeForConsensusErr = tc.failure
+				} else {
+					f.forkchoice.ValidateExecutionPayloadEnvelopeForGossipFunc = func(*cltypes.SignedExecutionPayloadEnvelope) error { return tc.failure }
+				}
 				var got time.Time
 				f.forkchoice.RememberEnvelopeArrivalFunc = func(env *cltypes.SignedExecutionPayloadEnvelope, at time.Time) {
 					require.True(t, env.Equal(f.signedEnvelope))

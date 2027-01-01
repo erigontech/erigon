@@ -140,6 +140,7 @@ type ForkChoiceStorageMock struct {
 	ValidateExecutionPayloadEnvelopeForConsensusErr    error
 	ValidateExecutionPayloadEnvelopeForConsensusCalled bool
 	EnvelopeGossipAdmissions                           forkchoice.ExecutionPayloadEnvelopeAdmissions
+	ReadEnvelopeForAdmissionFunc                       func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	ReadEnvelopeFromDiskFunc                           func(common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error)
 	GetBeaconCommitteeMock                             func(slot, committeeIndex uint64) ([]uint64, error)
 	HeadLacksTargetShuffling                           bool
@@ -966,6 +967,9 @@ func (f *ForkChoiceStorageMock) IsPayloadVerified(blockRoot common.Hash) bool {
 }
 
 func (f *ForkChoiceStorageMock) ReadEnvelopeForAdmission(root common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, error) {
+	if f.ReadEnvelopeForAdmissionFunc != nil {
+		return f.ReadEnvelopeForAdmissionFunc(root)
+	}
 	return f.ReadEnvelopeFromDisk(root)
 }
 

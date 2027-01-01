@@ -993,9 +993,9 @@ func (f *ForkChoiceStore) RetryPendingExecutionPayloadEnvelopeIndices(ctx contex
 			f.pendingEnvelopeReads.Remove(repair.root)
 			f.recordPendingEnvelopeArrival(persisted)
 		}
-		_, indexed, err := f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, repair.root, envelopeForIndexRepair(repair))
+		_, indexed, err := f.ensureKnownExecutionPayloadEnvelopeIndices(ctx, repair, envelopeForIndexRepair(repair))
 		if indexed {
-			repair = f.envelopeIndexRepairs.markNotify(repair)
+			repair.notify = true
 		}
 		if err != nil {
 			f.envelopeIndexRepairs.retryFailed(repair)

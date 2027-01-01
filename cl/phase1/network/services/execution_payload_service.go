@@ -416,7 +416,7 @@ func (s *executionPayloadService) storedEnvelopeHash(root common.Hash) (common.H
 		if hash, ok := s.storedEnvelopeHashes.Get(root); ok && s.forkchoiceStore.HasEnvelope(root) {
 			return hash, nil
 		}
-		stored, err := s.forkchoiceStore.ReadEnvelopeFromDisk(root)
+		stored, err := s.forkchoiceStore.ReadEnvelopeForAdmission(root)
 		if err != nil {
 			return nil, err
 		}
@@ -795,6 +795,13 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		retry := retryAt.(pendingEnvelopeLookupRetry)
 		// A stored copy ends a replay wait. A disk retry applies only while the copy is stored.
 		if retry.retryAt > time.Now().UnixNano() && retry.stateReplay != s.forkchoiceStore.HasEnvelope(key.blockRoot) {
+			// A held copy can prove timing while columns are missing.
+			// Keep the replay backoff and the job until import can proceed.
+			if retry.stateReplay {
+				if held, _ := s.forkchoiceStore.GetGossipEnvelope(key.blockRoot); held.Equal(job.envelope) {
+					s.forkchoiceStore.RecordKnownEnvelopeArrival(job.envelope, job.receivedAt)
+				}
+			}
 			job.processing.Store(false)
 			return pendingJobKeep
 		}

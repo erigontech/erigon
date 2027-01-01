@@ -106,11 +106,11 @@ func (t *envelopeIndexRepairTracker) markNotify(token envelopeIndexRepairToken) 
 	return tokenForEnvelopeIndexRepair(token.root, entry)
 }
 
-// An index writer owns its fresh event even if a waiter retires the entry first.
-// A previously queued event, however, belongs only to the completion winner.
+// A fresh writer and an importer may both have a notification for the same
+// generation. Only the caller that retires it owns the event.
 func (t *envelopeIndexRepairTracker) finishWrite(token envelopeIndexRepairToken, notify bool) bool {
-	completed := t.complete(token)
-	return notify && (!token.notify || completed)
+	token.notify = token.notify || notify
+	return t.complete(token) && notify
 }
 
 // Only the caller that retires this generation may send its pending notification.

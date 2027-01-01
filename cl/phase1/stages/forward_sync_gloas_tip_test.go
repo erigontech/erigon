@@ -580,7 +580,9 @@ func TestForwardSyncTipWithMismatchedBlobHashes(t *testing.T) {
 		f.cfg.blockCollector = &gloasCollectorTest{}
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 		defer cancel()
-		_ = forwardSync(ctx, log.Root(), f.cfg, Args{})
+		err := forwardSync(ctx, log.Root(), f.cfg, Args{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.True(t, f.cfg.forkChoice.IsEnvelopeRejected(f.tipRoot))
 		require.False(t, f.cfg.forkChoice.HasEnvelope(f.tipRoot))
 		require.False(t, f.cfg.forkChoice.ExecutionPayloadReceivedBefore(f.tipRoot, time.Now()))
 	})

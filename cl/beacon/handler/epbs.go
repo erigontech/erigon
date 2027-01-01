@@ -1250,7 +1250,10 @@ func (a *ApiHandler) postEthV1BeaconExecutionPayloadEnvelope(w http.ResponseWrit
 		return
 	}
 	rememberTransient := func(err error) {
-		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) || errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed) || errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
+		if errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeBlockUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateUnavailable) ||
+			errors.Is(err, forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed) ||
+			errors.Is(err, forkchoice.ErrEIP7594ColumnDataNotAvailable) {
 			a.forkchoiceStore.RememberEnvelopeArrival(signedEnvelope, receivedAt)
 		}
 	}
