@@ -554,13 +554,11 @@ func TestSetCodeTransactionJSON(t *testing.T) {
 
 			data, err := json.Marshal(txn)
 			require.NoError(t, err)
-			var fields struct {
-				Type hexutil.Uint64
-				Hash common.Hash
-			}
+			// a map because struct decoding ignores the case of keys
+			var fields map[string]any
 			require.NoError(t, json.Unmarshal(data, &fields))
-			require.Equal(t, hexutil.Uint64(SetCodeTxType), fields.Type)
-			require.Equal(t, crypto.Keccak256Hash(binary.Bytes()), fields.Hash)
+			require.Equal(t, hexutil.Uint64(SetCodeTxType).String(), fields["type"])
+			require.Equal(t, crypto.Keccak256Hash(binary.Bytes()).Hex(), fields["hash"])
 
 			parsed, err := UnmarshalTransactionFromJSON(data)
 			require.NoError(t, err)
