@@ -108,6 +108,8 @@ func TestCompilerRejectsUnknownCharacter(t *testing.T) {
 		"push 1\n\"unterminated",
 		"\ufeffpush 1\n",
 		"push 1\n\x00push 2\n",
+		"push 1\n;",
+		";",
 	} {
 		c := NewCompiler(false)
 		c.Feed(Lex([]byte(src), false))
