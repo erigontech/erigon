@@ -140,14 +140,13 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 			}
 		}
 
-		if s.SyncMode() == stages.ModeForkValidation {
+		registered, _ := cfg.readAheader.TakeSendersRecovery(blockHash)
+		if s.SyncMode() == stages.ModeForkValidation && registered != nil && registered.Covers(len(body.Transactions)) {
 			// Execution takes each sender from the recovery as it is ready, then writes them.
-			if r, ok := cfg.readAheader.TakeSendersRecovery(blockHash); ok {
-				cfg.readAheader.DeferSenders(blockHash, r)
-				continue
-			}
+			cfg.readAheader.DeferSenders(blockHash, registered)
+			continue
 		}
-		batch.add(cfg, header, blockHash, body, cached)
+		batch.add(cfg, header, blockHash, body, cached, registered)
 		if len(batch.txns) >= sendersBatchTxs || len(batch.blocks) >= sendersBatchBlocks {
 			if bad, err = batch.flush(ctx, cfg.readAheader.SenderCache(), collectorSenders); err != nil {
 				return err
@@ -220,18 +219,17 @@ type sendersBatch struct {
 	signers []*types.Signer
 }
 
-func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Hash, body *types.Body, cached bool) {
+func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Hash, body *types.Body, cached bool, registered *exec.SendersRecovery) {
 	blk := sendersBlock{
-		number: header.Number.Uint64(),
-		hash:   hash,
-		signer: types.MakeSigner(cfg.chainConfig, header.Number.Uint64(), header.Time),
-		body:   body,
-		cached: cached,
-		first:  len(b.txns),
+		number:     header.Number.Uint64(),
+		hash:       hash,
+		signer:     types.MakeSigner(cfg.chainConfig, header.Number.Uint64(), header.Time),
+		body:       body,
+		cached:     cached,
+		registered: registered,
+		first:      len(b.txns),
 	}
-	if r, ok := cfg.readAheader.TakeSendersRecovery(hash); ok {
-		blk.registered = r
-	} else {
+	if registered == nil {
 		b.txns = append(b.txns, body.Transactions...)
 		for range body.Transactions {
 			b.signers = append(b.signers, blk.signer)

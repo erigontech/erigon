@@ -17,6 +17,7 @@
 package execmodule_test
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"math/big"
 	"slices"
@@ -128,6 +129,40 @@ func TestValidateChainRejectsABadSignatureOfARegisteredRecovery(t *testing.T) {
 			result := validateWithSendersRecovery(t, m, tc.config, block)
 			require.Equal(t, execmodule.ExecutionStatusBadBlock, result.ValidationStatus)
 			require.Contains(t, result.ValidationError, "error recovering sender for tx="+bad.Hash().Hex()[2:])
+			require.Nil(t, m.ReadAheader.DeferredSenders(block.Hash()), "a fork-validation run releases the recovery it deferred on every exit")
+		})
+	}
+}
+
+func TestValidateChainFallsBackFromAFailedRecovery(t *testing.T) {
+	for _, tc := range sendersTestConfigs {
+		t.Run(tc.name, func(t *testing.T) {
+			m, key := newSendersTester(t, tc.config)
+			block := payloadBlock(t, m, key, 64)
+			cancelled, cancel := context.WithCancel(t.Context())
+			cancel()
+			recovery := exec.StartSendersRecovery(cancelled, nil, types.MakeSigner(tc.config, block.NumberU64(), block.Time()), block.Transactions())
+			_, err := recovery.Wait(t.Context())
+			require.ErrorIs(t, err, context.Canceled)
+			m.ExecModule.AddSendersRecovery(block.Hash(), recovery)
+
+			status, err := m.InsertBlocks(t.Context(), []*types.Block{block})
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+			result, err := m.ValidateChain(t.Context(), block)
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, result.ValidationStatus, result.ValidationError)
+			fcu, err := m.UpdateForkChoice(t.Context(), block.Header())
+			require.NoError(t, err)
+			require.Equal(t, execmodule.ExecutionStatusSuccess, fcu.Status)
+
+			want := slices.Repeat([]common.Address{crypto.PubkeyToAddress(key.PublicKey)}, len(block.Transactions()))
+			require.NoError(t, m.DB.View(t.Context(), func(tx kv.Tx) error {
+				senders, err := rawdb.ReadSenders(tx, block.Hash(), block.NumberU64())
+				require.NoError(t, err)
+				require.Equal(t, want, senders)
+				return nil
+			}))
 		})
 	}
 }

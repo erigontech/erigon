@@ -39,10 +39,11 @@ type BlockReadAheader struct {
 
 	recoveries   *lru.Cache[common.Hash, *SendersRecovery]
 	recoveriesMu sync.Mutex // serializes AddSendersRecovery so that only it evicts
-	// deferred keeps the recoveries that fork validation left running for execution:
+	// deferred keeps the recoveries that one fork-validation run left to execution:
 	// execution writes their senders to the DB, so other blocks' recoveries must not evict them.
-	deferred *lru.Cache[common.Hash, *SendersRecovery]
-	senders  *types.SenderCache
+	deferred   map[common.Hash]*SendersRecovery
+	deferredMu sync.Mutex
+	senders    *types.SenderCache
 
 	// The single permit belongs either to one warmup or to the code suspending
 	// warmup across an unwind. Warmups never wait for it: read-ahead is
@@ -80,13 +81,9 @@ func NewBlockReadAheader() *BlockReadAheader {
 	if err != nil {
 		panic(err)
 	}
-	deferred, err := lru.New[common.Hash, *SendersRecovery](4)
-	if err != nil {
-		panic(err)
-	}
 	return &BlockReadAheader{
 		recoveries: recoveries,
-		deferred:   deferred,
+		deferred:   map[common.Hash]*SendersRecovery{},
 		senders:    types.NodeSenderCache(),
 		headers:    headers,
 		bodies:     bodies,
@@ -409,6 +406,20 @@ func (r *SendersRecovery) Wait(ctx context.Context) ([]accounts.Address, error) 
 	}
 }
 
+// Covers reports whether execution can take the senders of a block with txns txs from r:
+// r has one sender per tx and has not ended with an error other than an invalid signature.
+func (r *SendersRecovery) Covers(txns int) bool {
+	if len(r.senders) != txns {
+		return false
+	}
+	select {
+	case <-r.done:
+		return r.err == nil || errors.Is(r.err, rules.ErrInvalidBlock)
+	default:
+		return true
+	}
+}
+
 func (r *SendersRecovery) FailedTx() int {
 	return r.failedTx
 }
@@ -436,23 +447,37 @@ func (bra *BlockReadAheader) TakeSendersRecovery(blockHash common.Hash) (*Sender
 }
 
 func (bra *BlockReadAheader) DeferSenders(blockHash common.Hash, r *SendersRecovery) {
-	bra.deferred.Add(blockHash, r)
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	bra.deferred[blockHash] = r
 }
 
 func (bra *BlockReadAheader) DeferredSenders(blockHash common.Hash) *SendersRecovery {
 	if bra == nil {
 		return nil
 	}
-	r, _ := bra.deferred.Peek(blockHash)
-	return r
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	return bra.deferred[blockHash]
 }
 
 func (bra *BlockReadAheader) TakeDeferredSenders(blockHash common.Hash) (*SendersRecovery, bool) {
-	r, ok := bra.deferred.Peek(blockHash)
-	if ok {
-		bra.deferred.Remove(blockHash)
-	}
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	r, ok := bra.deferred[blockHash]
+	delete(bra.deferred, blockHash)
 	return r, ok
+}
+
+// ReleaseDeferredSenders ends the fork-validation run that deferred recoveries. It waits for
+// each recovery, as it still sets senders on txs that other readers share.
+func (bra *BlockReadAheader) ReleaseDeferredSenders() {
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	for hash, r := range bra.deferred {
+		<-r.done
+		delete(bra.deferred, hash)
+	}
 }
 
 func (bra *BlockReadAheader) AddBlockAccessList(blockHash common.Hash, bal *types.BlockAccessListSidecar) {
@@ -830,7 +855,7 @@ func (bra *BlockReadAheader) ReadBlockWithSenders(blockHash common.Hash) (*types
 	if body == nil || !ok {
 		return nil, false
 	}
-	if _, running := bra.deferred.Peek(blockHash); !running {
+	if bra.DeferredSenders(blockHash) == nil {
 		// A registered recovery still sets senders on these txs.
 		if r, ok := bra.recoveries.Peek(blockHash); ok {
 			<-r.done
