@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv/kvcache"
@@ -92,4 +93,54 @@ func TestEnforceTotalCapacityLimits(t *testing.T) {
 			require.Equal(t, tc.wantKept, kept)
 		})
 	}
+}
+
+func TestBaseFeeOverflowEvictsLowestFeeCap(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	senders := []common.Address{{1}, {2}, {3}, {4}}
+	require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(1, 1_000_000, 100, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	pool.baseFee.limit = 2
+
+	for i, tc := range []struct {
+		feeCap uint64
+		want   txpoolcfg.DiscardReason
+		kept   []uint64
+	}{
+		{feeCap: 10, want: txpoolcfg.Success, kept: []uint64{10}},
+		{feeCap: 20, want: txpoolcfg.Success, kept: []uint64{20, 10}},
+		{feeCap: 90, want: txpoolcfg.Success, kept: []uint64{90, 20}},
+		{feeCap: 5, want: txpoolcfg.BaseFeePoolOverflow, kept: []uint64{90, 20}},
+	} {
+		txn := newTestTxnSlot(0, 0, 1, tc.feeCap, 21_000)
+		txn.IDHash[0] = byte(i + 1)
+		require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, senders[i], txn), "fee cap %d", tc.feeCap)
+
+		var kept []uint64
+		for _, mt := range pool.byHash {
+			require.Equal(t, BaseFeeSubPool, mt.currentSubPool)
+			kept = append(kept, mt.minFeeCap.Uint64())
+		}
+		require.ElementsMatch(t, tc.kept, kept, "after fee cap %d", tc.feeCap)
+	}
+}
+
+func TestTxnDemotedToFullBaseFeePoolReturnsToPending(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	senders := []common.Address{{1}, {2}}
+	announceBaseFee := func(height, baseFee uint64) {
+		require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(height, 1_000_000, baseFee, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	}
+	announceBaseFee(1, 50)
+	pool.baseFee.limit = 1
+	low, paying := newTestTxnSlot(0, 0, 1, 10, 21_000), newTestTxnSlot(0, 0, 1, 90, 21_000)
+	low.IDHash[0], paying.IDHash[0] = 1, 2
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[0], low))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[1], paying))
+	require.Equal(t, 1, pool.pending.Len())
+	require.Equal(t, 1, pool.baseFee.Len())
+
+	announceBaseFee(2, 100)
+	announceBaseFee(3, 50)
+	require.Contains(t, pool.byHash, string(paying.IDHash[:]), "the base-fee overflow must drop the lower fee cap")
+	require.Equal(t, PendingSubPool, pool.byHash[string(paying.IDHash[:])].currentSubPool)
 }

@@ -166,7 +166,12 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int) bool {
 		if mt.cumulativeBalanceDistance != than.cumulativeBalanceDistance {
 			return mt.cumulativeBalanceDistance > than.cumulativeBalanceDistance
 		}
-	case BaseFeeSubPool, QueuedSubPool:
+	case BaseFeeSubPool:
+		if mt.minFeeCap != than.minFeeCap {
+			return mt.minFeeCap.Lt(&than.minFeeCap)
+		}
+		fallthrough
+	case QueuedSubPool:
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance > than.nonceDistance
 		}
