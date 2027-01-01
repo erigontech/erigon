@@ -110,6 +110,7 @@ type exchange struct {
 	assembler      *assembler
 	publishPartial func(topic string, groupID []byte, actions partialmessages.PublishActionsFn[*peerState]) error
 	peerFeedback   func(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) error
+	peers          func() []peer.ID // all peers of pubsub
 
 	received    chan cellMessage
 	wake        chan struct{} // there is something in dirty or feedback
@@ -211,6 +212,7 @@ func (x *exchange) start(ps *pubsub.PubSub, node nodeFuncs) {
 		return pubsub.PublishPartial(ps, topic, groupID, actions)
 	}
 	x.peerFeedback = ps.PeerFeedback
+	x.peers = func() []peer.ID { return ps.ListPeers("") }
 	x.run(node)
 }
 
@@ -455,6 +457,7 @@ func (x *exchange) runPublisher() {
 		case <-x.ctx.Done():
 			return
 		case <-ticker.C:
+			x.outbound.closeLost(x.peers)
 			x.refresh()
 		case <-x.wake:
 		}

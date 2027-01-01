@@ -142,6 +142,12 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 		}[kind]))
 		return nil
 	}
+	node.peers = func() []peer.ID {
+		node.sync()
+		node.outbound.mu.Lock()
+		defer node.outbound.mu.Unlock()
+		return slices.Collect(maps.Keys(node.outbound.streams))
+	}
 	go func() {
 		for {
 			select {
@@ -898,6 +904,7 @@ func TestExchangeWaitsForImportEvent(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1, 2)
 		a.imported[testRoot] = testBlock(testRoot, testSlot, testBlobs, 1)
 		a.offer(testColumn(1))
+		a.offer(testColumn(2))
 		a.requestColumns(testRoot, testSlot)
 		wait(2 * refreshInterval)
 		require.Empty(t, a.blocks)
@@ -909,6 +916,7 @@ func TestExchangeWaitsForImportEvent(t *testing.T) {
 		require.Equal(t, []uint64{1, 2}, a.blocks[testRoot].needed)
 		require.True(t, a.requests(testRoot))
 		require.True(t, a.assembler.isComplete(testRoot, 1))
+		require.True(t, a.assembler.isComplete(testRoot, 2))
 		require.Empty(t, a.pending)
 	})
 }

@@ -17,6 +17,7 @@
 package partialcolumns
 
 import (
+	"maps"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -70,6 +71,32 @@ func (o *outbound) open(id peer.ID) {
 func (o *outbound) close(id peer.ID) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.drop(id)
+}
+
+// closeLost closes the streams of peers that pubsub no longer has. If a stream closed before pubsub reported it as open, and
+// pubsub then cannot open another one, it never reports the stream as closed.
+func (o *outbound) closeLost(peers func() []peer.ID) {
+	o.mu.Lock()
+	lost := maps.Clone(o.streams)
+	o.mu.Unlock()
+	if len(lost) == 0 {
+		return
+	}
+	for _, id := range peers() {
+		delete(lost, id)
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for id, s := range lost {
+		if o.streams[id] == s { // not a newer stream
+			o.drop(id)
+		}
+	}
+}
+
+// drop is called with the lock.
+func (o *outbound) drop(id peer.ID) {
 	if s := o.streams[id]; s != nil {
 		o.bytes -= s.bytes
 		delete(o.streams, id)
