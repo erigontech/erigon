@@ -3,8 +3,6 @@
 package vm
 
 import (
-	"errors"
-	"fmt"
 
 	"github.com/erigontech/erigon/common/math"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
@@ -27,7 +25,6 @@ func (evm *EVM) run(debug, trace bool) (ret []byte, gasRemaining mdgas.MdGas, ga
 		// It's theoretically possible to go above 2^64. The YP defines the PC
 		// to be uint256. Practically much less so feasible.
 		pc   = uint64(0) // program counter
-		cost mdgas.MdGasCost
 		res  []byte // result of the opcode execution function
 	)
 
@@ -947,73 +944,11 @@ frames:
 			callContext.savedPC = pc
 			// Get the operation from the jump table and validate the stack to ensure there are
 			// enough stack items available to perform the operation.
-			operation := &jt[op]
-			cost = mdgas.MdGasCost{Execution: operation.constantGas} // For tracing
-			// Valid iff numPop <= sLen <= maxStack, as one unsigned range check:
-			// a stack shallower than numPop wraps negative and fails the compare.
-			if sLen := stack.len(); uint(sLen-operation.numPop) > uint(operation.maxStack-operation.numPop) {
-				res, err = nil, stackBoundsErr(sLen, operation)
+			var early bool
+			pc, res, err, early = evm.genericStep(callContext, jt, op)
+			if early {
 				goto failed
 			}
-			// for tracing: this gas consumption event is emitted below in the debug section.
-			if callContext.gas < cost.Execution {
-				res, err = nil, ErrOutOfGas
-				goto failed
-			} else {
-				callContext.gas -= cost.Execution
-			}
-
-			// All ops with a dynamic memory usage also has a dynamic gas cost.
-			var memorySize uint64
-			if operation.dynamicGas != nil {
-				// calculate the new memory size and expand the memory to fit
-				// the operation
-				// Memory check needs to be done prior to evaluating the dynamic gas portion,
-				// to detect calculation overflows
-				if operation.memorySize != nil {
-					memSize, overflow := operation.memorySize(callContext)
-					if overflow {
-						res, err = nil, ErrGasUintOverflow
-						goto failed
-					}
-					// memory is expanded in words of 32 bytes. Gas
-					// is also calculated in words.
-					if memorySize, overflow = math.SafeMul(ToWordSize(memSize), 32); overflow {
-						res, err = nil, ErrGasUintOverflow
-						goto failed
-					}
-				}
-				// Reset callGasTemp so we can detect if dynamicGas sets it (CALL variants)
-				evm.callGasTemp = 0
-				// Consume the gas and return an error if not enough gas is available.
-				// cost is explicitly set so that the capture state defer method can get the proper cost
-				var dynamicCost mdgas.MdGasCost
-				dynamicCost, err = operation.dynamicGas(evm, callContext, callContext.Gas(), memorySize)
-				if err != nil {
-					// Proof target checks run before the call's gas is calculated.
-					if !errors.Is(err, ErrOutOfGas) && !errors.Is(err, ErrProofStaticCallTarget) {
-						err = fmt.Errorf("%w: %w", ErrOutOfGas, err)
-					}
-					res = nil
-					goto failed
-				}
-				if callContext.gas < dynamicCost.Execution {
-					res, err = nil, ErrOutOfGas
-					goto failed
-				}
-				callContext.gas -= dynamicCost.Execution
-				if dynamicCost.State != 0 && !applyStateGas(callContext, dynamicCost.State) {
-					res, err = nil, ErrOutOfGas
-					goto failed
-				}
-			}
-
-			if memorySize > 0 {
-				callContext.Memory.Resize(memorySize)
-			}
-
-			// execute the operation
-			pc, res, err = operation.execute(callContext.savedPC, evm, callContext)
 			gasLeft = callContext.gas
 			if err != nil {
 				break run
