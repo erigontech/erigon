@@ -281,6 +281,35 @@ func TestBlobSnapshotsRepairRefusesLockedDatadirWithoutChanges(t *testing.T) {
 	err = f.run(t, from, f.to, url)
 	require.Equal(t, before, repairTree(t, f.dirs.DataDir))
 	require.ErrorContains(t, err, "stop the node")
+	require.NotContains(t, err.Error(), "stop Caplin")
+	err = f.run(t, from, f.to+2*repairSpan, url)
+	require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+	require.Equal(t, before, repairTree(t, f.dirs.DataDir))
+}
+
+func TestBlobSnapshotsRepairRefusesStandaloneCaplin(t *testing.T) {
+	f := newRepairFixture(t, fillTestSlot, fillTestSlot)
+	require.NoError(t, os.Rename(filepath.Join(f.dirs.DataDir, "LOCK"), filepath.Join(f.dirs.DataDir, "LOCK.caplin")))
+	url, _ := f.endpoint(false)
+	before := repairTree(t, f.dirs.DataDir)
+	for _, tc := range []struct {
+		name string
+		to   uint64
+	}{
+		{"invalid range", f.to + 2*repairSpan},
+		{"valid range", f.to},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			unlock, err := f.dirs.TryCaplinFlock()
+			require.NoError(t, err)
+			err = f.run(t, f.from, tc.to, url)
+			unlock()
+			require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+			require.ErrorContains(t, err, "stop Caplin")
+			require.NotContains(t, err.Error(), "stop the node")
+			require.Equal(t, before, repairTree(t, f.dirs.DataDir))
+		})
+	}
 }
 
 func TestBlobSnapshotsRepairRefusesInvalidBoundsWithoutChanges(t *testing.T) {

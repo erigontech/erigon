@@ -19,6 +19,7 @@ package fork_graph
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math"
 	"slices"
@@ -189,12 +190,23 @@ type forkGraphDisk struct {
 	envelopeMu        sync.Mutex
 	envelopeSSZBuffer []byte
 
+	writeMu sync.RWMutex
+	closed  bool
+
 	rcfg       beacon_router_configuration.RouterConfiguration
 	syncedData synced_data.SyncedData
 }
 
 // Initialize fork graph with a new state.
 func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_data.SyncedData, aferoFs afero.Fs, rcfg beacon_router_configuration.RouterConfiguration) (ForkGraph, error) {
+	graph, err := OpenForkGraphDisk(anchorState, syncedData, aferoFs, rcfg)
+	if err != nil {
+		return nil, err
+	}
+	return graph, nil
+}
+
+func OpenForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_data.SyncedData, aferoFs afero.Fs, rcfg beacon_router_configuration.RouterConfiguration) (*forkGraphDisk, error) {
 	farthestExtendingPath := make(map[common.Hash]bool)
 	anchorRoot, err := anchorState.BlockRoot()
 	if err != nil {
@@ -250,6 +262,12 @@ func NewForkGraphDisk(anchorState *state.CachingBeaconState, syncedData synced_d
 		return nil, err
 	}
 	return f, nil
+}
+
+func (f *forkGraphDisk) Close() {
+	f.writeMu.Lock()
+	defer f.writeMu.Unlock()
+	f.closed = true
 }
 
 func (f *forkGraphDisk) AnchorSlot() uint64 {
@@ -861,6 +879,12 @@ func (f *forkGraphDisk) Prune(pruneSlot uint64) (err error) {
 		f.pruneChildrenHook()
 	}
 	f.removeValidatedChildren(validatedRootsByParent)
+
+	f.writeMu.RLock()
+	defer f.writeMu.RUnlock()
+	if f.closed {
+		return io.ErrClosedPipe
+	}
 
 	for _, root := range oldRoots {
 		if removeErr := f.fs.Remove(getBeaconStateFilename(root)); removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
