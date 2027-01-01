@@ -2351,6 +2351,8 @@ func (ts *TransactionState) FinalizedWrites(chainRules *chain.Rules) (*WriteSet,
 	}
 	ts.withholdCreatedEmptyAccounts(chainRules, writes)
 	ts.encodeExistingEmptyRemovals(chainRules, writes, realSelfDestruct, replaced)
+	// The emptiness checks above can be the tx's first read of an account.
+	ts.PublishOrigins()
 	return writes, ts.StateReadError()
 }
 
