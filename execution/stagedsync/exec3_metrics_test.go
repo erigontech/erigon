@@ -123,3 +123,24 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 		require.Equal(t, float64(tick.aborted), sumExecMetric(mxDiscardsTotal, "abort")-aborts)
 	}
 }
+
+func TestTxnsPerBlockGaugeKeepsItsValueWithoutNewBlocks(t *testing.T) {
+	_, tx := temporaltest.NewTestTx(t)
+	quiet := log.New()
+	quiet.SetHandler(log.DiscardHandler())
+	doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
+	require.NoError(t, err)
+	defer doms.Close()
+	pe := &parallelExecutor{txExecutor: txExecutor{
+		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
+		progress:        NewProgress(5, 100, 0, "test", quiet),
+		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
+	}}
+	pe.lastExecutedBlockNum.Store(6)
+	pe.lastExecutedTxNum.Store(400)
+
+	pe.LogExecution()
+	require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
+	pe.LogExecution()
+	require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
+}

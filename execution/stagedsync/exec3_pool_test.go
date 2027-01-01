@@ -174,6 +174,16 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 	return total
 }
 
+func TestExecBlockGaugesCountAReplayedBlockOnce(t *testing.T) {
+	fx := counterChainFixture(t, poolTestTxs)
+	blocks := mxExecBlocks.GetValue()
+
+	require.NoError(t, runPoolReplay(t, context.Background(), fx, "4", nil))
+
+	require.Equal(t, 1.0, mxExecBlocks.GetValue()-blocks)
+	require.InDelta(t, poolTestTxs, mxExecTxnPerBlock.GetValue(), 2, "only the two system txs of the block may be added")
+}
+
 // The first tx runs only after the last one has started. A worker starts the last tx only after an
 // earlier one finished, so a later tx has read the counter before the first tx writes it, and must re-run.
 func TestPoolRepeatMetricsCountInPoolReruns(t *testing.T) {

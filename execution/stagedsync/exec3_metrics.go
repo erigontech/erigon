@@ -653,9 +653,10 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	executedDiffBlocks := max(te.lastExecutedBlockNum.Load()-int64(p.prevExecutedBlockNum), 0)
 	executedDiffTxs := uint64(max(te.lastExecutedTxNum.Load()-int64(p.prevExecutedTxNum), 0))
 
-	mxExecBlocks.Add(float64(executedDiffBlocks))
 	mxExecTransactions.Set(float64(executedDiffTxs) / seconds)
-	mxExecTxnPerBlock.Set(float64(executedDiffBlocks) / float64(executedDiffTxs))
+	if executedDiffBlocks > 0 {
+		mxExecTxnPerBlock.Set(float64(executedDiffTxs) / float64(executedDiffBlocks))
+	}
 
 	var execVals []any
 	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
