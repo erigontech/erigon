@@ -802,11 +802,6 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 		if touch, err = evm.intraBlockState.OriginExist(addr); err != nil {
 			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
 		}
-		if touch {
-			if touch, err = evm.intraBlockState.Exist(addr); err != nil {
-				return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
-			}
-		}
 	}
 	if touch {
 		if err := evm.intraBlockState.TouchAccount(addr); err != nil {
