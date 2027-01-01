@@ -17,6 +17,7 @@
 package integrity
 
 import (
+	"context"
 	"math"
 	"strings"
 	"testing"
@@ -33,6 +34,27 @@ import (
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
+
+func TestWalkLatestStopsWithinPrefix(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, domains := temporaltest.NewTestTxSD(t, db)
+	for _, addr := range []common.Address{{0, 1}, {0, 2}} {
+		require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addr[:], []byte{1}, 1, nil))
+	}
+	require.NoError(t, domains.Flush(t.Context(), tx))
+	require.NoError(t, tx.Commit())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	visited := 0
+	err := walkLatest(ctx, SamplerCfg{SampleRatio: 1}, db, kv.CodeDomain, log.New(), CodeHash, func(kv.TemporalTx, []byte, []byte) error {
+		visited++
+		cancel()
+		return nil
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Equal(t, 1, visited)
+}
 
 // A hot account with more changes than a batch holds is split across batches, so one account
 // cannot make a batch grow without bound.
