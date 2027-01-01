@@ -1170,6 +1170,9 @@ func (f *ForkChoiceStore) applyTerminalPayloadValidationResultLocked(
 	enqueue func(common.Hash, *cltypes.SignedExecutionPayloadEnvelope),
 	caller string,
 ) (bool, error) {
+	if errors.Is(validationErr, errBeforeFinalizedSlot) {
+		return false, validationErr
+	}
 	envelope := signedEnvelope.Message
 	root := envelope.BeaconBlockRoot
 	if errors.Is(validationErr, ErrPayloadValidationInterrupted) {
@@ -1902,9 +1905,6 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	// Validate payload with EL
 	if validatePayload && f.engine != nil {
 		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), checkFinality)
-		if errors.Is(validationErr, errBeforeFinalizedSlot) {
-			return false, validationErr
-		}
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
 			mode, f.addPendingEnvelope, "OnExecutionPayload",
@@ -2563,6 +2563,13 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 		log.Trace("applyLocalSelfBuildEnvelopeCoordinated: block not found in fork graph", "beaconBlockRoot", common.Hash(beaconBlockRoot))
 		return false, fmt.Errorf("%w: block not found in fork graph for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
 	}
+	var checkFinality func() error
+	if mode == retryQueuedEnvelope {
+		checkFinality = func() error { return f.checkEnvelopeFinality(beaconBlockRoot, block.Block.Slot, mode) }
+		if err := checkFinality(); err != nil {
+			return false, err
+		}
+	}
 	if admissionErr == nil {
 		finishImport := f.BeginPayloadImport(block.Block.Slot)
 		defer finishImport()
@@ -2586,7 +2593,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 
 	// Validate payload with EL (NewPayload).
 	if f.engine != nil {
-		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), nil)
+		payloadStatus, validationErr := f.validatePayloadWithEL(ctx, envelope, block, common.Hash(beaconBlockRoot), checkFinality)
 		validationApplied, err := f.applyTerminalPayloadValidationResultLocked(
 			payloadStatus, validationErr, signedEnvelope, block,
 			mode, f.addPendingLocalEnvelope, "applyLocalSelfBuildEnvelopeCoordinated",

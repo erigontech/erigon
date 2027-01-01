@@ -944,7 +944,7 @@ func TestEnvelopeFinalizedDuringAdmissionSkipsEL(t *testing.T) {
 }
 
 func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
-	for _, mode := range []string{"validate", "import", "retry", "retry of the finalized root"} {
+	for _, mode := range []string{"validate", "import", "retry", "retry of the finalized root", "local retry"} {
 		cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 		root := envelope.Message.BeaconBlockRoot
 		synctest.Test(t, func(t *testing.T) {
@@ -960,6 +960,9 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 			go func() {
 				defer close(done)
 				switch mode {
+				case "local retry":
+					f.addPendingLocalEnvelope(root, envelope)
+					f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, true)
 				case "retry of the finalized root":
 					f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: finalizedEpoch, Root: root})
 					finalizedEpoch++
@@ -981,13 +984,22 @@ func TestEnvelopeFinalizedDuringELWaitSkipsEL(t *testing.T) {
 				require.ErrorIs(t, err, errBeforeFinalizedSlot)
 			}
 			require.False(t, pending.Contains(root), "a finalized envelope must leave the pending queue")
+			require.False(t, f.pendingLocalSelfBuildEnvelopes.Contains(root))
 		})
 	}
 }
 
 func TestPendingEnvelopeRetryAfterFinality(t *testing.T) {
-	for name, checkpointBlock := range map[string]bool{"older block": false, "checkpoint block": true} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		local, checkpointBlock bool
+	}{
+		{name: "older block"},
+		{name: "checkpoint block", checkpointBlock: true},
+		{name: "local older block", local: true},
+		{name: "local checkpoint block", local: true, checkpointBlock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cfg, state, block, envelope := validAdmissionCancellationFixture(t)
 			root := envelope.Message.BeaconBlockRoot
 			f, pending := newRetryPendingStore(t, nil)
@@ -996,20 +1008,25 @@ func TestPendingEnvelopeRetryAfterFinality(t *testing.T) {
 			f.engine = engine
 			checkpoint := solid.Checkpoint{Epoch: block.Block.Slot/cfg.SlotsPerEpoch + 1, Root: common.Hash{0xaa}}
 			calls := 0
-			if checkpointBlock {
+			if tc.checkpointBlock {
 				checkpoint.Root, calls = root, 1
 			}
 			engine.EXPECT().NewPayload(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
 				Return(execution_client.PayloadStatusNone, errors.New("no answer")).Times(calls)
 			f.finalizedCheckpoint.Store(checkpoint)
-			f.addPendingEnvelope(root, envelope)
+			if tc.local {
+				f.addPendingLocalEnvelope(root, envelope)
+				pending = f.pendingLocalSelfBuildEnvelopes
+			} else {
+				f.addPendingEnvelope(root, envelope)
+			}
 
 			f.ProcessPendingExecutionPayloadEnvelope(t.Context(), root, true)
 
-			if !checkpointBlock {
+			if !tc.checkpointBlock {
 				require.False(t, pending.Contains(root))
 			}
-			require.Equal(t, checkpointBlock, state.PeekPreviousStateRoot() != common.Hash{}, "only an undecided payload may enter the state transition")
+			require.Equal(t, tc.checkpointBlock, state.PeekPreviousStateRoot() != common.Hash{}, "only an undecided payload may enter the state transition")
 		})
 	}
 }
