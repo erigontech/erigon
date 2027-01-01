@@ -251,8 +251,14 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 	}
 }
 
+var frontierWaitSystem = dbg.EnvBool("FRONTIER_WAIT_SYSTEM", false)
+
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
+	if frontierWaitSystem && tv.Index > 0 && be.tasks[tv.Index-1].TxIndex < 0 && be.requeueAt(tv.Index, tv.Index-1, pt, be.wakeAt) {
+		pt.next = psRun
+		return false
+	}
 	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))
