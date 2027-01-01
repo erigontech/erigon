@@ -28,7 +28,6 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
-	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 )
@@ -63,12 +62,9 @@ func (a *ApiHandler) findEpochRoot(tx kv.Tx, epoch uint64) (common.Hash, uint64,
 // inclusionStateFromForkChoice returns the state after the block with this root. Fork choice stores
 // participation by epoch, so its lists can come from a block on another branch.
 func (a *ApiHandler) inclusionStateFromForkChoice(root common.Hash) (*state.CachingBeaconState, error) {
-	st, err := a.forkchoiceStore.GetStateAtBlockRoot(root)
+	st, err := a.stateAtBlockRoot(root)
 	if err != nil {
 		return nil, err
-	}
-	if st == nil {
-		return nil, fork_graph.ErrStateNotFound
 	}
 	if st.Version() == clparams.Phase0Version {
 		return nil, beaconhttp.NewEndpointError(http.StatusNotFound, errors.New("participation not found for current epoch"))
