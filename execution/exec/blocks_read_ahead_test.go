@@ -1616,11 +1616,6 @@ func TestReadBlockWithSendersAcceptsTxsOfADeferredRecovery(t *testing.T) {
 	_, ok := bra.ReadBlockWithSenders(blockHash)
 	require.True(t, ok, "execution takes the senders from the recovery that fills them")
 	require.Same(t, r, bra.DeferredSenders(blockHash))
-
-	taken, ok := bra.TakeDeferredSenders(blockHash)
-	require.True(t, ok)
-	require.Same(t, r, taken)
-	require.Nil(t, bra.DeferredSenders(blockHash))
 }
 
 func TestAddSendersRecoveryEvictsOnlyAFinishedRecovery(t *testing.T) {

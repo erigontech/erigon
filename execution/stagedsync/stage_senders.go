@@ -290,8 +290,8 @@ func writeDeferredSenders(ctx context.Context, tx kv.RwTx, readAheader *exec.Blo
 		if err != nil {
 			return err
 		}
-		r, ok := readAheader.TakeDeferredSenders(hash)
-		if !ok {
+		r := readAheader.DeferredSenders(hash)
+		if r == nil {
 			continue
 		}
 		senders, err := r.Wait(ctx)

@@ -461,14 +461,6 @@ func (bra *BlockReadAheader) DeferredSenders(blockHash common.Hash) *SendersReco
 	return bra.deferred[blockHash]
 }
 
-func (bra *BlockReadAheader) TakeDeferredSenders(blockHash common.Hash) (*SendersRecovery, bool) {
-	bra.deferredMu.Lock()
-	defer bra.deferredMu.Unlock()
-	r, ok := bra.deferred[blockHash]
-	delete(bra.deferred, blockHash)
-	return r, ok
-}
-
 // ReleaseDeferredSenders ends the fork-validation run that deferred recoveries. It waits for
 // each recovery, as it still sets senders on txs that other readers share.
 func (bra *BlockReadAheader) ReleaseDeferredSenders() {
