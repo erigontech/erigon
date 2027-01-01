@@ -57,9 +57,9 @@
 
 	// step is invoked for every opcode that the VM executes.
 	step: function(log, db) {
-		// Skip any opcodes that are not internal calls
+		// Skip any opcodes that are not internal calls, and calls that faulted before they ran
 		var ct = this.callType(log.op.toString());
-		if (!ct) {
+		if (!ct || log.getError() !== undefined) {
 			return;
 		}
 		// Skip any pre-compile invocations, those are just fancy opcodes
