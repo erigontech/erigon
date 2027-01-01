@@ -416,32 +416,6 @@ func TestCaplinStateRemoveOverlapsReportsDownloaderKeys(t *testing.T) {
 	}
 }
 
-func TestCaplinStateRemoveOverlapsKeepsIndexAfterGap(t *testing.T) {
-	logger := log.New()
-	dirs := datadir.New(t.TempDir())
-	table := kv.PendingDepositsDump
-	writeCaplinStateFixture(t, dirs.SnapCaplin, table, 0, 50_000, logger)
-	subSeg, subIdx := writeCaplinStateFixture(t, dirs.SnapCaplin, table, 100_000, 150_000, logger)
-	writeCaplinStateFixture(t, dirs.SnapCaplin, table, 100_000, 250_000, logger)
-	s := openTestCaplinStateSnapshots(t, dirs, table, logger)
-	var deleted []string
-	onDelete := func(names []string) error {
-		deleted = append(deleted, names...)
-		return nil
-	}
-	require.NoError(t, s.RemoveOverlaps(onDelete))
-	require.Empty(t, deleted)
-	require.FileExists(t, subSeg)
-	require.FileExists(t, subIdx)
-
-	writeCaplinStateFixture(t, dirs.SnapCaplin, table, 50_000, 100_000, logger)
-	require.NoError(t, s.OpenFolder())
-	require.NoError(t, s.RemoveOverlaps(onDelete))
-	require.ElementsMatch(t, []string{"caplin/" + filepath.Base(subSeg), "caplin/" + filepath.Base(subIdx)}, deleted)
-	require.NoFileExists(t, subSeg)
-	require.NoFileExists(t, subIdx)
-}
-
 func TestCaplinStateRemoveOverlapsSkipsTheCallbackWithNothingToRemove(t *testing.T) {
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())

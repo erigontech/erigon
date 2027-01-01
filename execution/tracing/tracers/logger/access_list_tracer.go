@@ -263,7 +263,7 @@ func (a *AccessListTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, c
 
 	case vm.CREATE:
 		// contract address for CREATE can only be generated with state
-		if a.state == nil {
+		if a.state == nil || err != nil {
 			return
 		}
 		nonce, _ := a.state.GetNonce(scope.Address())
@@ -273,6 +273,10 @@ func (a *AccessListTracer) OnOpcodeV2(pc uint64, opcode byte, gas mdgas.MdGas, c
 		}
 
 	case vm.CREATE2:
+		// A faulted create never warms its address, so a later access still needs a cold entry.
+		if err != nil {
+			return
+		}
 		stackData := scope.StackData()
 		if len(stackData) < 4 {
 			return

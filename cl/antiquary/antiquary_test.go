@@ -1113,17 +1113,31 @@ func TestCanonicalHeadCapIsReportedOncePerInterval(t *testing.T) {
 	require.Equal(t, 2, strings.Count(buf.String(), "canonicalHead="))
 }
 
-func TestCheckPrivateMarkerInterruptedFirstDump(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	blocks := snaptype.BeaconBlocks
-	for _, from := range []uint64{20_000, 40_000} {
-		writeStateFixture(t, dirs.Snap, blocks.Name(), from, from+10_000, log.New())
+func TestPrivateMarkerRoundTripAfterFreeze(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(19_999, 52_000, 500), common.Hash{1}, 50_100)
+	marker := filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName)
+	target := filepath.Join(a.dirs.Snap, "unrelated")
+	require.NoError(t, os.WriteFile(target, []byte("original"), 0o600))
+	if err := os.Symlink(target, marker+".tmp"); err != nil {
+		require.NoError(t, os.Link(target, marker+".tmp"))
 	}
-	_, err := snaptype.PreparePrivateSegment(dirs.Snap, blocks.FileInfo(dirs.Snap, 30_000, 40_000))
+	require.NoError(t, a.antiquate())
+	require.NoFileExists(t, marker+".tmp")
+	content, err := os.ReadFile(marker)
 	require.NoError(t, err)
-	archive := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Blocks: true}}
-	require.NoError(t, CheckPrivateMarker(dirs, archive))
-	require.NoFileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
+	require.Equal(t, "private\n20000\n", string(content))
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "original", string(data))
+	info, err := os.Lstat(marker)
+	require.NoError(t, err)
+	require.True(t, info.Mode().IsRegular())
+	present, err := snaptype.HasPrivateMarker(a.dirs.Snap)
+	require.NoError(t, err)
+	require.True(t, present)
+	isPrivate, err := snaptype.PrivateNames(a.dirs.Snap)
+	require.NoError(t, err)
+	require.True(t, isPrivate(snaptype.BeaconBlocks.FileName(snaptype.BeaconBlocks.Versions().Current, 20_000, 30_000)))
 }
 
 func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
@@ -1137,6 +1151,7 @@ func TestCheckPrivateMarkerDropsMarkerWithoutBeaconSegments(t *testing.T) {
 				err := CheckPrivateMarker(dirs, archive)
 				require.ErrorContains(t, err, "--caplin.prune.distance=keep-all")
 				require.ErrorContains(t, err, "preverified.toml")
+				require.ErrorContains(t, err, "stop Erigon first")
 				require.ErrorContains(t, err, "--caplin.blocks-archive")
 				require.ErrorContains(t, err, "remove "+filepath.Join(dirs.DataDir, "caplin")+", the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in "+dirs.Snap+")")
 				require.FileExists(t, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))

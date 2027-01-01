@@ -192,42 +192,34 @@ func readStoredBlockBySlot[T any](r *beaconSnapshotReader, tx kv.Tx, slot uint64
 	return block, frozen, err
 }
 
-func (r *beaconSnapshotReader) locateRoot(tx kv.Tx, view *CaplinView, root common.Hash) (*uint64, *snapshotsync.VisibleSegment, error) {
-	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
-	if err != nil || slot == nil {
-		return nil, nil, err
-	}
-	seg, frozen := view.BeaconBlocksSegment(*slot)
-	if !frozen {
-		return slot, nil, nil
-	}
-	canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, nil, err
-	}
-	if canonical == root {
-		return slot, seg, nil
-	}
-	if r.sn.pruned {
-		return slot, nil, nil
-	}
-	return nil, nil, nil
-}
-
 func (r *beaconSnapshotReader) ReadBlockByRoot(ctx context.Context, tx kv.Tx, root common.Hash) (*cltypes.SignedBeaconBlock, error) {
 	view := r.sn.View()
 	defer view.Close()
 
-	slot, seg, err := r.locateRoot(tx, view, root)
-	if err != nil || slot == nil {
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
 		return nil, err
+	}
+	if slot == nil {
+		return nil, nil
 	}
 
 	var buf []byte
-	if seg == nil {
-		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
-	} else {
+	seg, frozen := view.BeaconBlocksSegment(*slot)
+	if frozen {
+		canonical, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+		if err != nil {
+			return nil, err
+		}
+		if canonical != root && !r.sn.pruned {
+			return nil, nil
+		}
+		frozen = canonical == root
+	}
+	if frozen {
 		buf, err = seg.Get(*slot)
+	} else {
+		buf, err = tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(*slot, root))
 	}
 	if err != nil || len(buf) == 0 {
 		return nil, err
@@ -247,11 +239,28 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 	view := r.sn.View()
 	defer view.Close()
 
-	slot, seg, err := r.locateRoot(tx, view, root)
-	if err != nil || slot == nil {
+	slot, err := beacon_indicies.ReadBlockSlotByBlockRoot(tx, root)
+	if err != nil {
 		return nil, err
 	}
-	if seg == nil {
+	if slot == nil {
+		return nil, nil
+	}
+
+	seg, frozen := view.BeaconBlocksSegment(*slot)
+	if !frozen {
+		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
+		return h, err
+	}
+	// Find canonical block
+	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+	if err != nil {
+		return nil, err
+	}
+	if canonicalBlockRoot != root {
+		if !r.sn.pruned {
+			return nil, nil
+		}
 		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 		return h, err
 	}

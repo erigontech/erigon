@@ -190,7 +190,7 @@ func TestRetireRemovesCoveredCaplinFiles(t *testing.T) {
 	}
 }
 
-func TestRetireRejectsCompetingPrivateBeaconVersion(t *testing.T) {
+func TestRetireSelectsPublishedBeaconVersionWithMarker(t *testing.T) {
 	dirs, _, closeDB := openRetireDatadir(t, networkname.Mainnet)
 	closeDB()
 	blocks := snaptype.BeaconBlocks
@@ -198,12 +198,15 @@ func TestRetireRejectsCompetingPrivateBeaconVersion(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, snaptype.PrivateMarkerName), []byte("private\n0\n"), 0o600))
 	files := writeCaplinSegment(t, dirs, blocks, 0, limit)
 	newer := blocks.FileName(blocks.Versions().Current.BumpMinor(), 0, limit)
-	data, err := os.ReadFile(files[0])
-	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, newer), data, 0o600))
-	require.ErrorContains(t, doRetireCommand(t.Context(), &cli.Command{}, dirs), "conflicts with")
-	require.FileExists(t, files[0])
-	require.FileExists(t, files[1])
+	newerIdx := filepath.Join(dirs.Snap, blocks.IdxFileName(blocks.Versions().Current.BumpMinor(), 0, limit))
+	for _, pair := range [][2]string{{files[0], filepath.Join(dirs.Snap, newer)}, {files[1], newerIdx}, {files[2], filepath.Join(dirs.Snap, newer+".torrent")}} {
+		data, err := os.ReadFile(pair[0])
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(pair[1], data, 0o600))
+	}
+	require.NoError(t, doRetireCommand(t.Context(), &cli.Command{}, dirs))
+	require.NoFileExists(t, files[0])
+	require.FileExists(t, filepath.Join(dirs.Snap, newer))
 }
 
 func TestRetireKeepsCaplinFiles(t *testing.T) {

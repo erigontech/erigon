@@ -17,12 +17,15 @@
 package antiquary
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/snaptype"
 )
@@ -32,11 +35,8 @@ func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 		_, err := snaptype.HasPrivateMarker(dirs.Snap)
 		return err
 	}
-	files, err := snaptype.ReadPrivateBeaconFiles(dirs.Snap)
-	if err != nil {
-		return err
-	}
-	if present, err := keepPrivateMarker(dirs, files); err != nil || !present {
+	kept, _, err := keepPrivateMarker(dirs)
+	if err != nil || !kept {
 		return err
 	}
 	return fmt.Errorf("private Caplin marker %s prevents keeping all beacon blocks (--caplin.prune.mode=archive or --caplin.prune.distance=keep-all). It also rejects --caplin.blocks-archive, --caplin.states-archive, --caplin.blobs-archive and --caplin.blobs-archive-from-slot. To switch modes, %s",
@@ -44,33 +44,62 @@ func CheckPrivateMarker(dirs datadir.Dirs, config clparams.CaplinConfig) error {
 }
 
 func privateResyncSteps(dirs datadir.Dirs) string {
-	return fmt.Sprintf("remove %s, the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in %s), and the marker %s, then resync. This also deletes published beacon segments. With preverified.toml present, Caplin skips the snapshot download and peers may lack older blocks",
+	return fmt.Sprintf("stop Erigon first, then remove %s, the beacon block segments and their indexes (*-beaconblocks.seg and *-beaconblocks.idx in %s), and the marker %s, then resync. This also deletes published beacon segments. With preverified.toml present, Caplin skips the snapshot download and peers may lack older blocks",
 		filepath.Join(dirs.DataDir, "caplin"), dirs.Snap, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 }
 
-func keepPrivateMarker(dirs datadir.Dirs, files *snaptype.PrivateBeaconFiles) (bool, error) {
-	if files == nil {
-		return false, nil
+func writePrivateMarker(dirs datadir.Dirs, first uint64) error {
+	if present, err := snaptype.HasPrivateMarker(dirs.Snap); err != nil || present {
+		return err
 	}
-	if files.MissingFirst() {
-		return false, snaptype.RemovePrivateMarker(dirs.Snap)
+	marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+	tmp := marker + ".tmp"
+	if err := dir.RemoveFile(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
 	}
-	if files.Pending != nil || files.Unverified != nil {
-		return true, nil
+	if err := dir.WriteExclusiveFileWithFsync(tmp, fmt.Appendf(nil, "private\n%d\n", first), 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, marker); err != nil {
+		return errors.Join(err, dir.RemoveFile(tmp))
+	}
+	return nil
+}
+
+func keepPrivateMarker(dirs datadir.Dirs) (kept bool, end uint64, err error) {
+	present, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil || !present {
+		return false, 0, err
+	}
+	marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
+	content, err := os.ReadFile(marker)
+	if err != nil {
+		return false, 0, err
+	}
+	var first uint64
+	if slot := strings.TrimSuffix(strings.TrimPrefix(string(content), "private\n"), "\n"); slot != "" {
+		first, err = strconv.ParseUint(slot, 10, 64)
+		if err != nil {
+			return false, 0, err
+		}
 	}
 	entries, err := os.ReadDir(dirs.Snap)
 	if err != nil {
-		return false, err
+		return false, 0, err
 	}
-	suffix := "-" + snaptype.BeaconBlocks.Name() + ".seg"
 	for _, entry := range entries {
-		if !strings.HasSuffix(entry.Name(), suffix) {
+		if !strings.HasSuffix(entry.Name(), "-beaconblocks.seg") {
 			continue
 		}
 		info, _, ok := snaptype.ParseFileName(dirs.Snap, entry.Name())
-		if !ok || info.To > files.FirstSlot {
-			return true, nil
-		}
+		kept = kept || !ok || info.To > first
+		end = max(end, info.To)
 	}
-	return false, snaptype.RemovePrivateMarker(dirs.Snap)
+	if kept {
+		return true, end, nil
+	}
+	if err := dir.RemoveFile(marker); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, 0, err
+	}
+	return false, 0, dir.FsyncDir(dirs.Snap)
 }

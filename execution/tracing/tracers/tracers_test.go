@@ -160,3 +160,12 @@ func TestNewReportsJSTracerError(t *testing.T) {
 		})
 	}
 }
+
+func TestGetMemoryCopyPaddedLimitsOnlyTheZeroFill(t *testing.T) {
+	const beyondPadLimit = 2 << 20
+	got, err := tracers.GetMemoryCopyPadded(nil, beyondPadLimit, 1)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0}, got)
+	_, err = tracers.GetMemoryCopyPadded(nil, 0, beyondPadLimit)
+	require.ErrorContains(t, err, "reached limit for padding memory slice")
+}

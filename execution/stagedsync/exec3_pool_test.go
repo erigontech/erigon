@@ -20,6 +20,7 @@ import (
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -172,6 +173,34 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 		total += cv.WithLabelValues(append([]string{mode}, labels...)...).GetValue()
 	}
 	return total
+}
+
+func TestExecBlockGaugesCountAReplayedBlockOnce(t *testing.T) {
+	disableExecGaugeReset()
+	fx := counterChainFixture(t, poolTestTxs)
+	for _, workers := range []string{"1", "4"} {
+		t.Run(workers, func(t *testing.T) {
+			blocks := mxExecBlocks.GetValue()
+
+			require.NoError(t, runPoolReplay(t, context.Background(), fx, workers, nil))
+
+			require.Equal(t, 1.0, mxExecBlocks.GetValue()-blocks)
+			require.Equal(t, float64(poolTestTxs), mxExecTxnPerBlock.GetValue())
+		})
+	}
+}
+
+func TestExecBlockGaugeSkipsARejectedBlock(t *testing.T) {
+	disableExecGaugeReset()
+	fx := counterChainFixture(t, poolTestTxs)
+	sender := fx.Accounts[fx.Senders[0]]
+	sender.Nonce = 1
+	fx.Accounts[fx.Senders[0]] = sender
+	blocks := mxExecBlocks.GetValue()
+
+	require.ErrorIs(t, runPoolReplay(t, context.Background(), fx, "4", nil), rules.ErrInvalidBlock)
+
+	require.Equal(t, blocks, mxExecBlocks.GetValue())
 }
 
 // The first tx runs only after the last one has started. A worker starts the last tx only after an

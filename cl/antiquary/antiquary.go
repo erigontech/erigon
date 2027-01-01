@@ -22,7 +22,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"slices"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -31,7 +34,6 @@ import (
 	"github.com/erigontech/erigon/cl/beacon/synced_data"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -166,7 +168,7 @@ func (s *Antiquary) Loop() error {
 	}
 	// Skip if we don't support backfilling for the current network
 	if !clparams.SupportBackfilling(s.cfg.DepositNetworkID) {
-		if s.snapgen {
+		if !s.blocks && s.snapgen {
 			s.logger.Warn("[Antiquary] --caplin.snapgen has no effect on this network", "depositNetworkID", s.cfg.DepositNetworkID)
 		}
 		return nil
@@ -202,6 +204,7 @@ func (s *Antiquary) Loop() error {
 	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
+	s.removeBlockOverlaps()
 	if s.blocks && s.stateSn != nil {
 		if err := s.stateSn.OpenFolder(); err != nil {
 			return err
@@ -237,17 +240,23 @@ func (s *Antiquary) Loop() error {
 	log.Info("[Caplin] Stat", "blocks-static", s.sn.BlocksAvailable(), "states-static", stateBlocksAvailable, "blobs-static", s.sn.FrozenBlobs(),
 		"state-history-enabled", s.states, "block-history-enabled", s.blocks, "blob-history-enabled", s.blobs, "snapgen", s.snapgen)
 
-	if err := s.pruneVisibleBlocks(indexedTo, indexedTo, nil); err != nil {
+	pruneTo := indexedTo
+	if !s.blocks && indexedTo != 0 {
+		pruneTo++
+	}
+	if err := s.pruneVisibleBlocks(pruneTo, indexedTo, dir.FsyncDir); err != nil {
 		return err
 	}
 
-	s.removeBlockOverlaps()
 	s.logger.Info("[Antiquary] Restarting Caplin")
 
-	if s.blocks && s.states {
-		go s.loopStates(s.ctx)
+	var states sync.WaitGroup
+	if s.states {
+		states.Go(func() { s.loopStates(s.ctx) })
 	}
-	return s.retirementLoop()
+	err = s.retirementLoop()
+	states.Wait()
+	return err
 }
 
 func (s *Antiquary) retirementLoop() error {
@@ -461,36 +470,58 @@ func (s *Antiquary) pruneBeaconBlocksAndWriteProgress(pruneFrom, pruneTo, progre
 
 // Antiquate will antiquate a specific block range (aka. retire snapshots), this should be ran in the background.
 func (s *Antiquary) antiquate() error {
+	return s.antiquateWithSync(dir.FsyncDir)
+}
+
+func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 	if !s.snapgen {
 		return nil
 	}
-
-	var searchFirstRange bool
+	var private, stalled bool
 	if !s.blocks {
-		view := s.sn.View()
-		searchFirstRange = len(view.BeaconBlocks()) == 0
-		view.Close()
+		var diskEnd uint64
+		var err error
+		private, diskEnd, err = keepPrivateMarker(s.dirs)
+		if err != nil {
+			return err
+		}
+		if diskEnd > s.sn.BlocksAvailable()+1 {
+			if err := s.sn.BuildMissingIndices(s.ctx, s.logger); err != nil {
+				return err
+			}
+			if err := s.sn.OpenFolder(); err != nil {
+				return err
+			}
+		}
 	}
 
-	var from, to, canonicalHead uint64
-
+	var to, canonicalHead, progress uint64
+	available := s.sn.BlocksAvailable()
+	from := available + 1
+	searchFirstRange := !s.blocks && available == 0
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
-		// read the last beacon snapshots
-		from = s.sn.BlocksAvailable() + 1
-		if searchFirstRange {
-			key, err := kv.FirstKey(roTx, kv.CanonicalBlockRoots)
-			if err != nil {
-				return err
-			}
+		if searchFirstRange || private {
 			body, err := kv.FirstKey(roTx, kv.BeaconBlocks)
-			if err != nil {
+			if err != nil || body == nil {
 				return err
 			}
-			if key != nil {
-				from = base_encoding.Decode64FromBytes4(key)
-				if body != nil {
-					from = max(from, binary.BigEndian.Uint64(body))
+			firstBody := binary.BigEndian.Uint64(body)
+			if private {
+				progress, err = beacon_indicies.ReadLastBeaconSnapshot(roTx)
+				if err != nil {
+					return err
 				}
+				if firstBody > from {
+					if err := beacon_indicies.RangeBlockRoots(roTx, from, firstBody-1, func(uint64, common.Hash) bool {
+						stalled = true
+						return false
+					}); err != nil {
+						return err
+					}
+				}
+			}
+			if searchFirstRange || stalled {
+				from = firstBody
 			}
 		}
 		// read the finalized head
@@ -503,6 +534,19 @@ func (s *Antiquary) antiquate() error {
 		return err
 	}); err != nil {
 		return err
+	}
+	if stalled {
+		if err := s.removeBeaconFiles(func(f snaptype.FileInfo, _ bool) bool { return f.To <= available+1 }); err != nil {
+			return err
+		}
+		if err := s.sn.OpenFolder(); err != nil {
+			return err
+		}
+		searchFirstRange = true
+	} else if private && progress < available {
+		if err := s.pruneVisibleBlocks(available+1, available, syncDir); err != nil {
+			return err
+		}
 	}
 
 	from = (from / snaptype.CaplinMergeLimit) * snaptype.CaplinMergeLimit
@@ -523,7 +567,7 @@ func (s *Antiquary) antiquate() error {
 		s.reportCanonicalHeadCap(canonicalHead, uncapped, time.Now())
 	}
 	if !s.blocks {
-		return s.antiquatePrivate(from, to, searchFirstRange)
+		return s.antiquatePrivate(from, to, searchFirstRange, syncDir)
 	}
 
 	if from >= to || to-from < snaptype.CaplinMergeLimit {
@@ -556,23 +600,11 @@ func (s *Antiquary) antiquate() error {
 	return nil
 }
 
-func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) error {
-	files, err := s.sn.ReadPrivateBeaconFiles()
-	if err != nil {
-		return err
-	}
-	present, err := keepPrivateMarker(s.dirs, files)
-	if err != nil {
-		return err
-	}
-	if files != nil && files.Unverified != nil && (present || !searchFirstRange) {
-		from = files.Unverified.From
-		searchFirstRange = false
-	}
+func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool, syncDir func(string) error) error {
 	for from < to && to-from >= snaptype.CaplinMergeLimit {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
-		_, err := s.dumpPrivateRange(rangeFrom, rangeTo)
-		if errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
+		err := s.dumpPrivateRange(rangeFrom, rangeTo, syncDir, s.dropBlockDownloads)
+		if errors.Is(err, snapshotsync.ErrRangeBuildInProgress) || errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
 		if errors.Is(err, freezeblocks.ErrBeaconBlocksData) {
@@ -585,66 +617,75 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool) err
 		if err != nil {
 			return fmt.Errorf("failed to dump beacon blocks at range %d-%d: %w", rangeFrom, rangeTo, err)
 		}
-		if err := s.reopenAndPruneBlocks(rangeTo); err != nil {
+		if present, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil {
+			return err
+		} else if !present {
+			return fmt.Errorf("private Caplin marker missing in %s", s.dirs.Snap)
+		}
+		if err := syncDir(s.dirs.Snap); err != nil {
 			return err
 		}
-		s.removeBlockOverlaps()
+		if err := s.sn.OpenFolder(); err != nil {
+			return err
+		}
+		if err := s.pruneVisibleBlocks(rangeTo, rangeTo-1, nil); err != nil {
+			return err
+		}
+		s.logger.Info("[Antiquary] Antiquating", "from", rangeFrom, "to", rangeTo)
 		searchFirstRange = false
 		from = max(rangeTo, (s.sn.BlocksAvailable()+1)/snaptype.CaplinMergeLimit*snaptype.CaplinMergeLimit)
 	}
 	return nil
 }
 
-func (s *Antiquary) dumpPrivateRange(from, to uint64) (bool, error) {
+func (s *Antiquary) dumpPrivateRange(from, to uint64, syncDir func(string) error, drop func(uint64, uint64) error) error {
 	f := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, from, to)
-	if err := s.sn.AcquireForReplacement(f); err != nil {
-		return false, err
+	if !s.sn.TryAcquireRange(f.Type.Enum(), from, to) {
+		return snapshotsync.ErrRangeBuildInProgress
 	}
 	defer s.sn.ReleaseRange(f.Type.Enum(), from, to)
-	return freezeblocks.DumpBeaconBlocksWithBoundaryChecks(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, s.dropBlockDownloads)
+	beforeRename := func() error {
+		if err := writePrivateMarker(s.dirs, from); err != nil {
+			return fmt.Errorf("private Caplin marker: %w", err)
+		}
+		if err := drop(from, to); err != nil {
+			return err
+		}
+		if err := s.removeBeaconFiles(func(info snaptype.FileInfo, torrent bool) bool {
+			return info.From == from && info.To == to && !info.Version.Greater(f.Version) && (info.Ext == ".idx" || torrent)
+		}); err != nil {
+			return err
+		}
+		if info, err := os.Stat(f.Path); err == nil && info.Mode().IsRegular() {
+			if err := dir.RemoveFile(f.Path); err != nil {
+				return err
+			}
+			if err := s.sn.OpenFolder(); err != nil {
+				return err
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		return syncDir(s.dirs.Snap)
+	}
+	err := freezeblocks.DumpBeaconBlocksRange(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, beforeRename)
+	if err != nil {
+		_, _, cleanupErr := keepPrivateMarker(s.dirs)
+		return errors.Join(err, cleanupErr)
+	}
+	return nil
 }
 
 func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
-	var installed *snaptype.FileInfo
-	if !s.blocks {
-		f := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, to-snaptype.CaplinMergeLimit, to)
-		installed = &f
-	}
-	if err := s.sn.OpenFolderWithBeaconFile(installed); err != nil {
+	if err := s.sn.OpenFolder(); err != nil {
 		return err
 	}
-	return s.pruneVisibleBlocks(to, to-1, installed)
+	return s.pruneVisibleBlocks(to, to-1, dir.FsyncDir)
 }
 
-func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.FileInfo) error {
+func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, syncDir func(string) error) error {
 	view := s.sn.View()
 	defer view.Close()
-	var recovery *snaptype.PrivateBeaconFiles
-	if !s.blocks && installed == nil && to > 0 {
-		files, err := s.sn.ReadPrivateBeaconFiles()
-		if err != nil {
-			return err
-		}
-		if files != nil && files.Unverified != nil && files.Unverified.From < to {
-			if _, active := view.BeaconBlocksSegment(files.Unverified.From); active {
-				return fmt.Errorf("pending private beacon segment %s changed before pruning", files.Unverified.Name())
-			}
-		}
-		if files != nil && files.Pending != nil && files.Pending.To <= to+1 {
-			recovery, installed = files, files.Pending
-		}
-	}
-	if installed != nil {
-		segment, ok := view.BeaconBlocksSegment(installed.From)
-		if !ok || !segment.MatchesBeaconFile(installed) && (recovery == nil || !segment.CoversBeaconFile(installed)) {
-			return fmt.Errorf("private beacon segment %s and its index are not active", installed.Name())
-		}
-		if recovery != nil {
-			if err := recovery.FinishPending(s.dirs.Snap); err != nil {
-				return err
-			}
-		}
-	}
 	segments := view.BeaconBlocks()
 	var from, reach uint64
 	if len(segments) != 0 {
@@ -654,12 +695,30 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, installed *snaptype.
 		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
 		return nil
 	}
-	if to != 0 {
-		if err := dir.FsyncDir(s.dirs.Snap); err != nil {
+	if to != 0 && syncDir != nil {
+		if err := syncDir(s.dirs.Snap); err != nil {
 			return err
 		}
 	}
 	return s.pruneBeaconBlocksAndWriteProgress(from, to, progress)
+}
+
+func (s *Antiquary) removeBeaconFiles(remove func(snaptype.FileInfo, bool) bool) error {
+	entries, err := os.ReadDir(s.dirs.Snap)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name, torrent := strings.CutSuffix(entry.Name(), ".torrent")
+		f, _, ok := snaptype.ParseFileName(s.dirs.Snap, name)
+		if entry.IsDir() || !ok || f.Type == nil || f.Type.Enum() != snaptype.CaplinEnums.BeaconBlocks || (f.Ext != ".seg" && f.Ext != ".idx") || !remove(f, torrent) {
+			continue
+		}
+		if err := dir.RemoveFile(filepath.Join(s.dirs.Snap, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Antiquary) dropBlockDownloads(from, to uint64) error {
@@ -711,28 +770,12 @@ func (s *Antiquary) removeBlockOverlapsWithSync(syncDir func(string) error) {
 			return
 		}
 	}
-	var dropped []string
 	var onDelete func(l []string) error
 	if s.downloader != nil {
-		onDelete = func(l []string) error {
-			dropped = l
-			return s.downloader.Delete(s.ctx, l)
-		}
+		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }
 	}
 	if err := s.sn.RemoveOverlaps(onDelete); err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
-	}
-	if s.blocks && len(dropped) != 0 {
-		slices.Sort(dropped)
-		retained := slices.DeleteFunc(s.sn.Files(), func(name string) bool {
-			_, found := slices.BinarySearch(dropped, name)
-			return !found
-		})
-		if len(retained) != 0 {
-			if err := s.downloader.Seed(s.ctx, retained); err != nil {
-				s.logger.Warn("[Antiquary] Failed to seed retained segments", "err", err)
-			}
-		}
 	}
 }
 
@@ -922,7 +965,8 @@ func (s *Antiquary) antiquateBlobs() error {
 			return fmt.Errorf("blob snapshots end at slot %d and cannot be extended: the blobs of slot %d are missing and the backfill does not fetch them; "+
 				"remove the blob snapshot files (freezing then starts at the next %d-slot boundary at or above the archive start), "+
 				"or lower the start slot from %d to %d or less in the flag you already use (--caplin.prune.sidecars=from:<slot> or --caplin.blobs-archive-from-slot=<slot>), "+
-				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs",
+				"with peers or a --caplin.blobs-backfill-endpoint that still serve these blobs. "+
+				"If Caplin retention is stored, follow the reset steps in the Caplin retention docs before you lower the start slot",
 				currentBlobsProgress, s.blobCheckedTo, snaptype.CaplinMergeLimit, s.blobsArchiveFromSlot, currentBlobsProgress)
 		}
 		return nil

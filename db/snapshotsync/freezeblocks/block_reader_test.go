@@ -86,6 +86,7 @@ func createTestSegmentFile(t testing.TB, from, to uint64, name snaptype.Enum, di
 			TmpDir:     dir,
 			IndexFile:  filepath.Join(dir, snaptype.IdxFileName(ver, from, to, snaptype2.Indexes.TxnHash2BlockNum.Name)),
 			LeafSize:   8,
+			NoFsync:    true,
 		}, logger)
 		require.NoError(t, err)
 		err = idx.AddKey([]byte{1}, 0)

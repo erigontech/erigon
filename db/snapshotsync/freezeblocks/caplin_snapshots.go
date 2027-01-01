@@ -28,7 +28,6 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
-	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
@@ -188,11 +187,6 @@ type CaplinView struct {
 	base *snapshotsync.View
 }
 
-var (
-	ErrBeaconBlocksRangeWait = errors.New("beacon block range has no canonical successor")
-	ErrBeaconBlocksData      = errors.New("bad beacon block data")
-)
-
 func (s *CaplinSnapshots) View() *CaplinView {
 	return &CaplinView{base: s.BaseRoSnapshots.View()}
 }
@@ -211,133 +205,92 @@ func (v *CaplinView) BeaconBlocksSegment(slot uint64) (*snapshotsync.VisibleSegm
 	return v.base.Segment(snaptype.BeaconBlocks, slot)
 }
 
-func validateBeaconBlocksRangeLinks(tx kv.Tx, fromSlot, toSlot uint64) error {
-	cursor, err := tx.Cursor(kv.CanonicalBlockRoots)
-	if err != nil {
-		return err
-	}
-	defer cursor.Close()
+var (
+	ErrBeaconBlocksRangeWait = errors.New("beacon block range has no canonical successor")
+	ErrBeaconBlocksData      = errors.New("bad beacon block data")
+)
 
-	successorKey, successorValue, err := cursor.Seek(base_encoding.Encode64ToBytes4(toSlot))
-	if err != nil {
-		return err
-	}
-	if successorKey == nil {
-		return ErrBeaconBlocksRangeWait
-	}
-	successorSlot := base_encoding.Decode64FromBytes4(successorKey)
-	successorRoot := common.BytesToHash(successorValue)
-	_, lastValue, err := cursor.Prev()
-	if err != nil {
-		return err
-	}
-	lastRoot := common.BytesToHash(lastValue)
-	firstKey, firstValue, err := cursor.Seek(base_encoding.Encode64ToBytes4(fromSlot))
-	if err != nil {
-		return err
-	}
-	if base_encoding.Decode64FromBytes4(firstKey) >= toSlot {
-		return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, fromSlot+1000)
-	}
-	firstSlot := base_encoding.Decode64FromBytes4(firstKey)
-	firstRoot := common.BytesToHash(firstValue)
-	successorParent, err := beacon_indicies.ReadParentBlockRoot(tx, successorRoot)
-	if err != nil {
-		return err
-	}
-	if successorParent != lastRoot {
-		return fmt.Errorf("%w: successor canonical block parent mismatch at slot %d", ErrBeaconBlocksData, successorSlot)
-	}
-
-	firstParent, err := beacon_indicies.ReadParentBlockRoot(tx, firstRoot)
-	if err != nil {
-		return err
-	}
-	if fromSlot == 0 {
-		if firstSlot != 0 {
-			return fmt.Errorf("%w: first canonical block at slot %d is not genesis", ErrBeaconBlocksData, firstSlot)
-		}
-		if firstParent != (common.Hash{}) {
-			return fmt.Errorf("%w: genesis block at slot %d has parent %x", ErrBeaconBlocksData, firstSlot, firstParent)
-		}
-	} else {
-		predecessorKey, predecessorValue, err := cursor.Prev()
-		if err != nil {
-			return err
-		}
-		if predecessorKey == nil {
-			return fmt.Errorf("%w: no canonical predecessor for first block at slot %d", ErrBeaconBlocksData, firstSlot)
-		}
-		predecessorRoot := common.BytesToHash(predecessorValue)
-		if firstParent != predecessorRoot {
-			return fmt.Errorf("%w: first canonical block parent mismatch at slot %d", ErrBeaconBlocksData, firstSlot)
-		}
-	}
-	return nil
-}
-
-func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, private bool, dropDownloads func(from, to uint64) error) (bool, error) {
+func DumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, beforeRename func() error) error {
+	private := beforeRename != nil
 	tmpDir, snapDir := dirs.Tmp, dirs.Snap
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, fromSlot, toSlot)
 	f, _, _ := snaptype.ParseFileName(snapDir, segName)
-
-	tx, err := db.BeginRo(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback()
 	output := f.Path
-	if private {
-		if err := validateBeaconBlocksRangeLinks(tx, fromSlot, toSlot); err != nil {
-			return false, err
-		}
-		logger.Info("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
-		logger.Log(lvl, "Dumping beacon blocks", "from", fromSlot, "to", toSlot)
-		output += ".tmp"
-	}
 
 	compressCfg := seg.DefaultCfg
 	compressCfg.Workers = workers
+	if private {
+		output += ".tmp"
+	}
 	sn, err := seg.NewCompressor(ctx, "Snapshot BeaconBlocks", output, tmpDir, compressCfg, lvl, logger)
 	if err != nil {
-		return false, err
+		return err
 	}
 	defer sn.Close()
 
-	dataError := func(format string, args ...any) error {
-		if private {
-			return fmt.Errorf("%w: %s", ErrBeaconBlocksData, fmt.Sprintf(format, args...))
-		}
-		return fmt.Errorf(format, args...)
+	tx, err := db.BeginRo(ctx)
+	if err != nil {
+		return err
 	}
+	defer tx.Rollback()
+	var prevBlockRoot, successor common.Hash
+	var successorSlot uint64
+	if private {
+		if err := beacon_indicies.RangeBlockRoots(tx, toSlot, math.MaxUint64, func(slot uint64, root common.Hash) bool {
+			successorSlot, successor = slot, root
+			return false
+		}); err != nil {
+			return err
+		}
+		if successorSlot == 0 {
+			return ErrBeaconBlocksRangeWait
+		}
+		prevBlockRoot, err = beacon_indicies.ReadLastCanonicalBlockRootBefore(tx, fromSlot)
+		if err != nil {
+			return err
+		}
+	}
+
 	skippedInARow := 0
-	var prevBlockRoot common.Hash
 
 	// Generate .seg file, which is just the list of beacon blocks.
 	for i := fromSlot; i < toSlot; i++ {
 		// read root.
 		blockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, i)
 		if err != nil {
-			return false, err
+			return err
 		}
 		parentRoot, err := beacon_indicies.ReadParentBlockRoot(tx, blockRoot)
 		if err != nil {
-			return false, err
+			return err
 		}
-		if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
-			return false, dataError("parent block root mismatch at slot %d", i)
+		if private && blockRoot != (common.Hash{}) {
+			if prevBlockRoot == (common.Hash{}) && i != 0 {
+				if fromSlot == 0 {
+					return fmt.Errorf("%w: first canonical block at slot %d is not genesis", ErrBeaconBlocksData, i)
+				}
+				return fmt.Errorf("%w: no canonical predecessor at slot %d", ErrBeaconBlocksData, i)
+			}
+			if parentRoot != prevBlockRoot {
+				return fmt.Errorf("%w: parent block root mismatch at slot %d", ErrBeaconBlocksData, i)
+			}
+		} else if blockRoot != (common.Hash{}) && prevBlockRoot != (common.Hash{}) && parentRoot != prevBlockRoot {
+			return fmt.Errorf("parent block root mismatch at slot %d", i)
 		}
 
 		dump, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(i, blockRoot))
 		if err != nil {
-			return false, err
+			return err
 		}
 		if i%20_000 == 0 {
 			logger.Log(lvl, "Dumping beacon blocks", "progress", i)
 		}
 		if len(dump) == 0 && blockRoot != (common.Hash{}) {
-			return false, dataError("canonical block %x at slot %d has no body", blockRoot, i)
+			if private {
+				return fmt.Errorf("%w: canonical block %x at slot %d has no body", ErrBeaconBlocksData, blockRoot, i)
+			}
+			return fmt.Errorf("canonical block %x at slot %d has no body", blockRoot, i)
 		}
 		if len(dump) == 0 {
 			skippedInARow++
@@ -346,57 +299,47 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 			skippedInARow = 0
 		}
 		if skippedInARow > 1000 {
-			return false, dataError("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, i)
+			if private {
+				return fmt.Errorf("%w: skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", ErrBeaconBlocksData, fromSlot, toSlot, i)
+			}
+			return fmt.Errorf("skipped too many blocks in a row during snapshot generation, range %d-%d at slot %d", fromSlot, toSlot, i)
 		}
 		if err := sn.AddWord(dump); err != nil {
-			return false, err
+			return err
 		}
+	}
+	if private {
+		parent, err := beacon_indicies.ReadParentBlockRoot(tx, successor)
+		if err != nil {
+			return err
+		}
+		if parent != prevBlockRoot {
+			return fmt.Errorf("%w: successor canonical block parent mismatch at slot %d", ErrBeaconBlocksData, successorSlot)
+		}
+		logger.Debug("[Antiquary] Antiquating", "from", fromSlot, "to", toSlot)
 	}
 	tx.Rollback()
 	if sn.Count() != snaptype.CaplinMergeLimit {
-		return false, fmt.Errorf("expected %d blocks, got %d", snaptype.CaplinMergeLimit, sn.Count())
+		return fmt.Errorf("expected %d blocks, got %d", snaptype.CaplinMergeLimit, sn.Count())
 	}
 	if err := sn.Compress(); err != nil {
-		return false, fmt.Errorf("compress: %w", err)
+		return fmt.Errorf("compress: %w", err)
 	}
 	if private {
-		if err := snapshotsync.CheckPrivateBeaconInstall(snapDir, f); err != nil {
-			return false, errors.Join(err, dir.RemoveFile(output))
-		}
-		marker, err := snaptype.PreparePrivateSegment(snapDir, f)
-		if err != nil {
-			return false, errors.Join(err, dir.RemoveFile(output))
-		}
-		if err := dropDownloads(fromSlot, toSlot); err != nil {
-			return false, errors.Join(err, marker.CancelPrepare(snapDir), dir.RemoveFile(output))
-		}
-		if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BeaconBlocks); err != nil {
-			return false, errors.Join(err, dir.RemoveFile(output))
-		}
-		if err := dir.FsyncDir(snapDir); err != nil {
-			return false, errors.Join(err, dir.RemoveFile(output))
-		}
-		if err := marker.WritePending(snapDir); err != nil {
-			return false, errors.Join(err, dir.RemoveFile(output))
+		if err := beforeRename(); err != nil {
+			return errors.Join(err, dir.RemoveFile(output))
 		}
 		if err := os.Rename(output, f.Path); err != nil {
-			return false, errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
+			return errors.Join(fmt.Errorf("rename: %w", err), dir.RemoveFile(output))
 		}
 	}
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
-
-	if err := snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger); err != nil {
-		if !private {
-			return true, err
-		}
-		removeErr := dir.RemoveFile(f.Path)
-		if removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-			return true, errors.Join(err, removeErr)
-		}
-		return false, errors.Join(err, removeErr)
+	err = snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
+	if private && err != nil {
+		return errors.Join(err, dir.RemoveFile(f.Path))
 	}
-	return true, nil
+	return err
 }
 
 func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage.BlobStorage, fromSlot uint64, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, blobCountFn BlobCountBySlotFn, lvl log.Lvl, logger log.Logger) error {
@@ -487,7 +430,7 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 	if err := sn.Compress(); err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
-	if err := removeIndexAndTorrents(snapDir, fromSlot, toSlot, snaptype.BlobSidecars); err != nil {
+	if err := removeBlobIndexAndTorrents(snapDir, fromSlot, toSlot); err != nil {
 		return err
 	}
 	if err := os.Rename(stagingPath, f.Path); err != nil {
@@ -499,9 +442,9 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 	return snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
 }
 
-func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapType) error {
-	idx := snaptype.IdxFileMask(from, to, typ.Indexes()[0].Name)
-	masks := []string{idx, idx + ".torrent", typ.FileMask(from, to) + ".torrent"}
+func removeBlobIndexAndTorrents(snapDir string, from, to uint64) error {
+	idx := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
+	masks := []string{idx, idx + ".torrent", snaptype.SegmentFileMask(from, to, snaptype.CaplinEnums.BlobSidecars) + ".torrent"}
 	entries, err := os.ReadDir(snapDir)
 	if err != nil {
 		return err
@@ -514,12 +457,6 @@ func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapTy
 			matched, _ := filepath.Match(mask, e.Name())
 			return matched
 		}) {
-			if typ.Enum() == snaptype.CaplinEnums.BeaconBlocks {
-				v, err := version.ParseVersion(e.Name())
-				if err != nil || v.Greater(typ.Versions().Current) {
-					continue
-				}
-			}
 			if err := dir.RemoveFile(filepath.Join(snapDir, e.Name())); err != nil {
 				return err
 			}
@@ -528,15 +465,11 @@ func removeIndexAndTorrents(snapDir string, from, to uint64, typ snaptype.SnapTy
 	return nil
 }
 
-func DumpBeaconBlocksWithBoundaryChecks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger, dropDownloads func(from, to uint64) error) (installed bool, err error) {
-	return dumpBeaconBlocksRange(ctx, db, fromSlot, toSlot, salt, dirs, workers, lvl, logger, true, dropDownloads)
-}
-
 func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {
 	for i := fromSlot; i+snaptype.CaplinMergeLimit <= toSlot; i += snaptype.CaplinMergeLimit {
 		to := i + snaptype.CaplinMergeLimit
 		logger.Log(lvl, "Dumping beacon blocks", "from", i, "to", to)
-		if _, err := dumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, false, nil); err != nil {
+		if err := DumpBeaconBlocksRange(ctx, db, i, to, salt, dirs, workers, lvl, logger, nil); err != nil {
 			return err
 		}
 	}
@@ -644,6 +577,11 @@ func DumpBlobsSidecar(ctx context.Context, blobStorage blob_storage.BlobStorage,
 	return nil
 }
 
+// BuildMissingIndices indexes every caplin segment that is on disk but not indexed yet.
+// It opens the folder first because the dirty set it walks only exists after an open, and
+// the antiquary calls this before its own OpenFolder. That open is optimistic so that a
+// corrupt .idx reaches the dirty set unindexed and gets rebuilt here, rather than failing
+// the open and leaving the node with no way to repair it.
 func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Logger) error {
 	if s == nil {
 		return nil
