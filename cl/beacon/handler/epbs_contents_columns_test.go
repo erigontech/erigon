@@ -174,7 +174,7 @@ func (d *dataAvailabilityForkchoice) ExecutionPayloadInvalidated(blockRoot, exec
 	}
 	d.f.invalidatedBlockRoot = blockRoot
 	d.f.invalidatedExecutionHash = executionBlockHash
-	return d.f.payloadInvalidated
+	return d.f.payloadInvalidated && blockRoot == d.f.root && executionBlockHash == d.f.signedEnvelope.Message.Payload.BlockHash
 }
 
 func (d *dataAvailabilityForkchoice) ClaimExecutionPayloadEnvelopeForGossip(ctx context.Context, root common.Hash, builderIndex uint64) (forkchoice.ExecutionPayloadEnvelopeAdmissionToken, error) {

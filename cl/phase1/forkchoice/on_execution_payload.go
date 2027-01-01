@@ -60,6 +60,8 @@ var ErrExecutionPayloadEnvelopeIndicesPending = errors.New("execution payload en
 var ErrExecutionPayloadEnvelopePersistenceFailed = errors.New("execution payload envelope persistence failed")
 
 var (
+	ErrExecutionPayloadValidationPending         = errors.New("execution payload envelope is not fully validated by EL")
+	ErrExecutionPayloadColumnRead                = errors.New("checkDataAvailability: failed to check data availability")
 	ErrInvalidExecutionPayloadEnvelope           = errors.New("invalid execution payload envelope")
 	ErrExecutionPayloadEnvelopeStateUnavailable  = fmt.Errorf("%w: execution payload envelope state unavailable", ErrIgnore)
 	ErrExecutionPayloadEnvelopeStateReplayFailed = fmt.Errorf("%w: execution payload envelope state replay failed", ErrIgnore)
@@ -355,7 +357,7 @@ func (f *ForkChoiceStore) checkDataAvailability(
 	// because we need to ensure blobs are stored in CL's blob storage for beacon API.
 	available, err := f.peerDas.IsDataAvailable(block.Block.Slot, beaconBlockRoot)
 	if err != nil {
-		return fmt.Errorf("checkDataAvailability: failed to check data availability: %w", err)
+		return fmt.Errorf("%w: %w", ErrExecutionPayloadColumnRead, err)
 	}
 	if !available {
 		if f.syncedDataManager.Syncing() {
@@ -1693,6 +1695,9 @@ func (f *ForkChoiceStore) ValidateExecutionPayloadEnvelopeForConsensus(ctx conte
 	if err != nil {
 		return fmt.Errorf("execution payload envelope EL validation failed: %w", err)
 	}
+	if payloadStatus == execution_client.PayloadStatusNotValidated {
+		return fmt.Errorf("%w: status %d", ErrExecutionPayloadValidationPending, payloadStatus)
+	}
 	if payloadStatus != execution_client.PayloadStatusValidated {
 		return fmt.Errorf("execution payload envelope is not fully validated by EL: status %d", payloadStatus)
 	}
@@ -1833,7 +1838,7 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 		}
 		if blockState == nil {
 			f.queuePendingEnvelopeWhileYieldingForkChoiceLock(signedEnvelope, mode, receivedAt)
-			return false, fmt.Errorf("%w: block state disappeared during commitment validation for beacon_block_root %v", ErrIgnore, beaconBlockRoot)
+			return false, fmt.Errorf("%w: block state disappeared during commitment validation for beacon_block_root %v", ErrExecutionPayloadEnvelopeStateUnavailable, beaconBlockRoot)
 		}
 	}
 
@@ -2547,7 +2552,7 @@ func (f *ForkChoiceStore) applyLocalSelfBuildEnvelopeCoordinated(ctx context.Con
 			f.addPendingLocalEnvelope(beaconBlockRoot, signedEnvelope)
 		}
 		log.Trace("applyLocalSelfBuildEnvelopeCoordinated: block state not found", "beaconBlockRoot", common.Hash(beaconBlockRoot))
-		return false, fmt.Errorf("%w: block state not found for beacon_block_root %v", ErrIgnore, common.Hash(beaconBlockRoot))
+		return false, fmt.Errorf("%w: block state not found for beacon_block_root %v", ErrExecutionPayloadEnvelopeStateUnavailable, common.Hash(beaconBlockRoot))
 	}
 
 	block, ok := f.forkGraph.GetBlock(beaconBlockRoot)

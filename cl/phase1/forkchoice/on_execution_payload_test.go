@@ -5964,6 +5964,7 @@ func TestValidateExecutionPayloadEnvelopeForConsensusRequiresELValidation(t *tes
 			}
 			store.finalizedCheckpoint.Store(solid.Checkpoint{})
 			err := store.ValidateExecutionPayloadEnvelopeForConsensus(t.Context(), envelope, true)
+			require.Equal(t, tc.status == execution_client.PayloadStatusNotValidated, errors.Is(err, ErrExecutionPayloadValidationPending))
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -6390,4 +6391,47 @@ func TestHeadV2ReorgBackAfterPayloadArrival(t *testing.T) {
 		roots = append(roots, (<-events).Data.(*beaconevents.HeadV2Data).Data.Block)
 	}
 	require.Equal(t, []common.Hash{oldRoot, root, oldRoot}, roots, "head_v2 must announce a return to the old head after payload integration announced another head")
+}
+
+func TestCheckpointEnvelopeSurvivesStateReplayFailure(t *testing.T) {
+	for _, local := range []bool{false, true} {
+		for _, stateErr := range []error{nil, errors.New("state read failed")} {
+			t.Run(fmt.Sprintf("local=%t/err=%v", local, stateErr), func(t *testing.T) {
+				cfg, _, block, env := validBlobEnvelopeFixture(t)
+				root := env.Message.BeaconBlockRoot
+				f, pending := newRetryPendingStore(t, das_mock.NewMockPeerDas(gomock.NewController(t)))
+				f.beaconCfg = cfg
+				var calls atomic.Int32
+				f.forkGraph = dataAvailabilityForkGraph{block: block, stateErr: &stateErr, replayCalls: &calls}
+				if local {
+					pending = f.pendingLocalSelfBuildEnvelopes
+				}
+				pending.Add(root, env)
+				epoch := block.Block.Slot/cfg.SlotsPerEpoch + 1
+				f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: epoch, Root: root})
+				_, _, applied, err := f.applyPendingEnvelope(t.Context(), root, true)
+				require.NoError(t, err)
+				require.False(t, applied)
+				require.Positive(t, calls.Load())
+				require.True(t, pending.Contains(root))
+				f.finalizedCheckpoint.Store(solid.Checkpoint{Epoch: epoch + 1, Root: common.Hash{1}})
+				_, _, applied, err = f.applyPendingEnvelope(t.Context(), root, true)
+				require.NoError(t, err)
+				require.False(t, applied)
+				require.False(t, pending.Contains(root))
+			})
+		}
+	}
+}
+
+func TestEnvelopeColumnReadError(t *testing.T) {
+	cfg, _, block, env := validBlobEnvelopeFixture(t)
+	root := env.Message.BeaconBlockRoot
+	das := das_mock.NewMockPeerDas(gomock.NewController(t))
+	readErr := errors.New("column read failed")
+	das.EXPECT().IsDataAvailable(block.Block.Slot, root).Return(false, readErr)
+	f := &ForkChoiceStore{beaconCfg: cfg, peerDas: das}
+	err := f.checkDataAvailability(block, root)
+	require.ErrorIs(t, err, readErr)
+	require.ErrorIs(t, err, ErrExecutionPayloadColumnRead)
 }

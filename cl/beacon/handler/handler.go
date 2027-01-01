@@ -203,8 +203,7 @@ type executionPayloadEnvelopeGossipKey struct {
 
 // executionPayloadEnvelopeRetry lets the same signed envelope finish its publication after another import stored it.
 type executionPayloadEnvelopeRetry struct {
-	EnvelopeRoot [32]byte
-	// GossipEventSent is set when subscribers got the gossip event but the publication failed.
+	EnvelopeRoot     [32]byte
 	GossipEventSent  bool
 	ContentsRequired bool
 }
@@ -489,16 +488,6 @@ func (a *ApiHandler) recordExecutionPayloadEnvelopeRetry(key executionPayloadEnv
 	a.executionPayloadEnvelopeRetryMu.Lock()
 	defer a.executionPayloadEnvelopeRetryMu.Unlock()
 	a.executionPayloadEnvelopeRetries.Add(key, retry)
-}
-
-func (a *ApiHandler) finishExecutionPayloadEnvelopePublication(key executionPayloadEnvelopeGossipKey, root [32]byte) {
-	a.executionPayloadEnvelopeRetryMu.Lock()
-	defer a.executionPayloadEnvelopeRetryMu.Unlock()
-	// Keep the signed retry eligible for import without repeating successful work.
-	if retry, ok := a.executionPayloadEnvelopeRetries.Peek(key); ok && retry.EnvelopeRoot == root {
-		retry.ContentsRequired = false
-		a.executionPayloadEnvelopeRetries.Add(key, retry)
-	}
 }
 
 func (a *ApiHandler) clearExecutionPayloadEnvelopeRetry(key executionPayloadEnvelopeGossipKey) {

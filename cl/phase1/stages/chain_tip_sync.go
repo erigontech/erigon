@@ -635,8 +635,8 @@ func recoverForkParentEnvelope(partCtx, ctx context.Context, cfg *Cfg, fork *clt
 		}
 	}
 	if forkParentEnvelopeMissing(cfg, fork) {
-		// A local import can fail without leaving a queued copy. In particular,
-		// a retry drops envelopes older than the finalized epoch start.
+		// A failed import may leave no queued copy. A waiting checkpoint can
+		// keep its envelope even before the finalized epoch start.
 		if received {
 			return errForkParentEnvelopePending
 		}
