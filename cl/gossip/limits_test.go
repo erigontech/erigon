@@ -123,6 +123,5 @@ func TestDecompressMessageOfAnEmptyPayloadIsNonNil(t *testing.T) {
 	net := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	got, err := gossip.DecompressMessage(gossip.TopicNameBeaconBlock, snappy.Encode(nil, nil), &clparams.MainnetBeaconConfig, &net)
 	require.NoError(t, err)
-	require.NotNil(t, got)
-	require.Empty(t, got)
+	require.Equal(t, []byte{}, got)
 }

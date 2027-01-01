@@ -134,15 +134,34 @@ func TestMsgIDOfAMessageWithoutTopic(t *testing.T) {
 func TestMsgIDKeepsTheOldBufferWhenThePreimageGrowsAboveThePoolLimit(t *testing.T) {
 	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
-	valid := snappy.Encode(nil, make([]byte, pool.MaxBufferCap+1))
+	payload := make([]byte, pool.MaxBufferCap+1)
 	corrupt := append(binary.AppendUvarint(nil, pool.MaxBufferCap+1), 0xff, 0xff)
-	for name, data := range map[string][]byte{"valid": valid, "corrupt": corrupt} {
+	for name, tc := range map[string]struct {
+		domain       [4]byte
+		data, hashed []byte
+	}{
+		"valid":   {n.MessageDomainValidSnappy, snappy.Encode(nil, payload), payload},
+		"corrupt": {n.MessageDomainInvalidSnappy, corrupt, corrupt},
+	} {
 		t.Run(name, func(t *testing.T) {
-			buf := bytes.NewBuffer(make([]byte, 0, 1024))
-			msgID(buf, &pubsubpb.Message{Data: data, Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+			array := make([]byte, 1024)
+			buf := bytes.NewBuffer(array[:0])
+			id := msgID(buf, &pubsubpb.Message{Data: tc.data, Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+			want := crypto.Sha256(tc.domain[:], utils.Uint64ToLE(uint64(len(topic))), []byte(topic), tc.hashed)
+			require.Equal(t, string(want[:20]), id)
 			require.Equal(t, 1024, buf.Cap())
+			require.Same(t, &array[0], &buf.AvailableBuffer()[:1][0])
 		})
 	}
+}
+
+func TestMsgIDKeepsAPreimageOfExactlyThePoolLimit(t *testing.T) {
+	n := clparams.NetworkConfigs[chainspec.MainnetChainID]
+	topic := "/eth2/6c7a2141/beacon_block/ssz_snappy"
+	payload := make([]byte, pool.MaxBufferCap-len(n.MessageDomainValidSnappy)-8-len(topic))
+	buf := bytes.NewBuffer(make([]byte, 0, 1024))
+	msgID(buf, &pubsubpb.Message{Data: snappy.Encode(nil, payload), Topic: &topic}, &clparams.MainnetBeaconConfig, &n)
+	require.Equal(t, pool.MaxBufferCap, buf.Cap())
 }
 
 func TestMsgIDInvalidSnappyDoesNotCopyData(t *testing.T) {
