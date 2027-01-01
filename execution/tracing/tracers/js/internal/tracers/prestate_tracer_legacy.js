@@ -106,8 +106,8 @@
 				var size = log.stack.peek(2).valueOf()
 				var end = offset + size
 				// Memory grows after the gas is paid, so a faulted CREATE2 can name init code that memory.slice
-				// cannot read: it zero-fills at most 1 MiB from the end of memory to the end of a non-empty slice.
-				if (faulted && size > 0 && end - log.memory.length() > 1024 * 1024) break;
+				// cannot read: it zero-fills at most 1 MiB of a non-empty slice past the end of memory.
+				if (faulted && size > 0 && end - Math.max(log.memory.length(), offset) > 1024 * 1024) break;
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":

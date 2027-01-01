@@ -328,6 +328,18 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender, contract, recipient, recipientCreates2Empty},
 		},
 		{
+			name: "a nested CREATE2 of one byte more than 1 MiB past memory runs out of state gas after it reads an empty destination",
+			code: program.New().Call(uint256.NewInt(2_227_816), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push(1).Push(1<<20+32).Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.CreateAccount(recipientCreates2, false))
+			},
+			tx: func(t *testing.T) types.Transaction {
+				return types.NewTransaction(5, contract.Value(), uint256.NewInt(0), 3_000_000, uint256.NewInt(10), nil)
+			},
+			read: []accounts.Address{sender, contract, recipient, recipientCreates2},
+		},
+		{
 			name: "a nested CREATE2 names more memory than its gas pays for",
 			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: func(t *testing.T, ts *state.TransactionState) {
