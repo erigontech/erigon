@@ -37,6 +37,7 @@ import (
 type accountHistoryFaults struct {
 	storageKeptAfterDestroy bool
 	codeKeptAfterClear      bool
+	codeDeletedLate         bool
 }
 
 // buildAccountHistory writes, in files of 10-tx steps: a contract with two storage slots
@@ -93,7 +94,11 @@ func buildAccountHistory(t *testing.T, faults accountHistoryFaults) kv.TemporalR
 
 	put(kv.AccountsDomain, eoa[:], account(2, nil), 25)
 	if !faults.codeKeptAfterClear {
-		del(kv.CodeDomain, eoa[:], 25)
+		deleteTxNum := uint64(25)
+		if faults.codeDeletedLate {
+			deleteTxNum = 28
+		}
+		del(kv.CodeDomain, eoa[:], deleteTxNum)
 	}
 
 	filler := common.HexToAddress("0xf0")
@@ -224,6 +229,13 @@ func TestCheckCodeHash(t *testing.T) {
 		err := integrity.CheckCodeHash(t.Context(), sc, db, true, 4, log.New())
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
 		require.ErrorContains(t, err, "latest")
+	})
+	t.Run("code deleted late, history only", func(t *testing.T) {
+		db := buildAccountHistory(t, accountHistoryFaults{codeDeletedLate: true})
+		require.NoError(t, integrity.CheckCodeHashLatest(t.Context(), sc, db, false, log.New()))
+		err := integrity.CheckCodeHash(t.Context(), sc, db, false, 0, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "CodeHash: found 1 problem(s)")
 	})
 	t.Run("never wiped, one problem per account", func(t *testing.T) {
 		db := buildDestroyedContract(t, 15, 20)

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"slices"
 	"sync"
@@ -60,6 +61,9 @@ const (
 	FilterTypePendingTxs FilterType = "pendingTxs"
 	FilterTypeSyncing    FilterType = "syncing"
 )
+
+// ErrInvalidBlockRange is the message for a block range that starts after its end.
+const ErrInvalidBlockRange = "invalid block range params"
 
 // ErrTooManySubscriptions rejects a new filter or subscription while RpcSubscriptionFiltersMaxSubscriptions live ones exist.
 var ErrTooManySubscriptions = &rpc.CustomError{Code: rpc.ErrCodeServerOverloaded, Message: "too many filters and subscriptions"}
@@ -813,6 +817,10 @@ func (ff *Filters) sendReceiptsFilterUpdate(ack bool) error {
 func (ff *Filters) SubscribeLogs(size int, criteria filters.FilterCriteria, protocol SubProtocol) (<-chan *types.Log, LogsSubID, error) {
 	if err := criteria.ValidateTopicPositions(); err != nil {
 		return nil, "", err
+	}
+	// Such a filter would match no block, so it is an error, as in geth.
+	if blockBound(criteria.FromBlock, 0) > blockBound(criteria.ToBlock, math.MaxUint64) {
+		return nil, "", &rpc.InvalidParamsError{Message: ErrInvalidBlockRange}
 	}
 	limits := ff.config.logFilterLimits()
 	if err := limits.Validate(criteria); err != nil {
