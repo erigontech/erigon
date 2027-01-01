@@ -27,7 +27,7 @@ on:
           - full
         default: short
       followers:
-        description: "Also follow the devnet and Chiado, remote L1 and all-in-one (pushes to <prefix>/eez always do, Chiado all-in-one only)"
+        description: "Also follow the devnet and Chiado, remote L1 and all-in-one (pushes to <prefix>/eez always do)"
         type: boolean
         default: false
       drift:
@@ -207,9 +207,6 @@ jobs:
     if: needs.tier.outputs.followers == 'true'
     uses: ./.github/workflows/eez-chiado.yml
     with:
-      # Pushes skip the remote follower: eez.dev's L1 RPC serves Chiado from
-      # block 24000000, above eez-chiado's L1 anchor 23731489.
-      remote: ${{ github.event_name == 'workflow_dispatch' }}
       all-in-one-runner: ${{ github.event_name == 'push' && 'ubuntu-latest' || inputs.chiado-runner }}
     permissions:
       contents: read
