@@ -252,6 +252,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 }
 
 var frontierWaitSystem = dbg.EnvBool("FRONTIER_WAIT_SYSTEM", false)
+var frontierLog = dbg.EnvBool("FRONTIER_LOG", false)
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv

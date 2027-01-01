@@ -3252,6 +3252,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	txVersion := res.Version()
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
+	if frontierLog {
+		pe.logger.Warn("[frontier-start]", "block", be.blockNum, "tx", tx, "stamped", res.StartedAtFrontier, "inc", res.Version().Incarnation)
+	}
 	if !res.StartedAtFrontier {
 		be.indexReads(tx, res.TxIn)
 	}
