@@ -92,3 +92,21 @@ func TestOutboundBatches(t *testing.T) {
 		require.True(t, first.writtenBefore(written), "later cells do not change it")
 	})
 }
+
+func TestOutboundClosesLostStreams(t *testing.T) {
+	o := newOutbound()
+	o.closeLost(func() []peer.ID { panic("no stream is open") })
+	for _, id := range []peer.ID{"a", "b", "c"} {
+		o.open(id)
+		require.NotNil(t, o.reserve(id, 10))
+	}
+	o.closeLost(func() []peer.ID {
+		o.open("c") // the peer came back after pubsub listed the peers
+		require.NotNil(t, o.reserve("c", 5))
+		return []peer.ID{"a", "d"}
+	})
+	require.NotNil(t, o.stream("a"))
+	require.Nil(t, o.stream("b"))
+	require.NotNil(t, o.stream("c"))
+	require.Equal(t, 15, o.bytes)
+}

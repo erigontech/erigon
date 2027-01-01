@@ -80,6 +80,9 @@ func (n *testNetwork) sentCells() []string {
 	return slices.Clone(n.sent)
 }
 
+// lostPeer is a peer that pubsub no longer has, but whose stream it did not report as closed.
+const lostPeer = peer.ID("lost")
+
 // testNode is an exchange with its own pubsub loop.
 type testNode struct {
 	*exchange
@@ -141,6 +144,13 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 			pubsub.PeerFeedbackUsefulMessage: "useful", pubsub.PeerFeedbackInvalidMessage: "invalid",
 		}[kind]))
 		return nil
+	}
+	node.peers = func() []peer.ID {
+		node.sync()
+		node.outbound.mu.Lock()
+		defer node.outbound.mu.Unlock()
+		peers := slices.Collect(maps.Keys(node.outbound.streams))
+		return slices.DeleteFunc(peers, func(id peer.ID) bool { return id == lostPeer })
 	}
 	go func() {
 		for {
@@ -327,9 +337,10 @@ func (n *testNode) state(column uint64, id peer.ID) (state *peerState) {
 }
 
 // told reports whether the node sent the peer its metadata for the column.
-func (n *testNode) told(column uint64, id peer.ID) bool {
+func (n *testNode) told(column uint64, id peer.ID) (told bool) {
 	state := n.state(column, id)
-	return state != nil && state.told != nil
+	n.run(func() { told = state != nil && state.told != nil })
+	return told
 }
 
 func (n *testNode) queuedBytes() int {
@@ -876,6 +887,20 @@ func TestExchangeWaitsForExecutionClient(t *testing.T) {
 	}
 }
 
+func TestExchangeClosesStreamOfLostPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1)
+		for _, id := range []peer.ID{"b", lostPeer} {
+			a.openStream(id)
+			require.NotNil(t, a.outbound.reserve(id, 10))
+		}
+		wait(refreshInterval)
+		require.NotNil(t, a.outbound.stream("b"))
+		require.Nil(t, a.outbound.stream(lostPeer))
+		require.Equal(t, 10, a.outbound.bytes)
+	})
+}
+
 func TestExchangeRequestsNothingWithAllColumns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
@@ -898,6 +923,7 @@ func TestExchangeWaitsForImportEvent(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1, 2)
 		a.imported[testRoot] = testBlock(testRoot, testSlot, testBlobs, 1)
 		a.offer(testColumn(1))
+		a.offer(testColumn(2))
 		a.requestColumns(testRoot, testSlot)
 		wait(2 * refreshInterval)
 		require.Empty(t, a.blocks)
@@ -909,6 +935,7 @@ func TestExchangeWaitsForImportEvent(t *testing.T) {
 		require.Equal(t, []uint64{1, 2}, a.blocks[testRoot].needed)
 		require.True(t, a.requests(testRoot))
 		require.True(t, a.assembler.isComplete(testRoot, 1))
+		require.True(t, a.assembler.isComplete(testRoot, 2))
 		require.Empty(t, a.pending)
 	})
 }
@@ -932,7 +959,9 @@ func TestExchangeServesOwnBlockBeforeImport(t *testing.T) {
 
 		a.run(func() { a.imported[testRoot] = block })
 		a.addBlock(testRoot, testSlot)
-		synctest.Wait()
+		wait(requestDelay - 1)
+		require.False(t, a.told(2, "b"), "the execution client can still have the blobs")
+		wait(1)
 		require.True(t, a.told(2, "b"))
 	})
 }
