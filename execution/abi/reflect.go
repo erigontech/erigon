@@ -107,6 +107,9 @@ func set(dst, src reflect.Value) error {
 	case dstType.Kind() == reflect.Interface && dst.Elem().Kind() == reflect.Pointer:
 		return set(dst.Elem(), src)
 	case dstType.Kind() == reflect.Pointer && dstType.Elem() != reflect.TypeFor[big.Int]():
+		if dst.IsNil() {
+			return fmt.Errorf("abi: cannot unmarshal %v in to nil %v", srcType, dstType)
+		}
 		return set(dst.Elem(), src)
 	case srcType.AssignableTo(dstType) && dst.CanSet():
 		dst.Set(src)

@@ -289,4 +289,8 @@ func TestCopyIntoFilledInterface(t *testing.T) {
 		require.Equal(t, uint8(1), a)
 		require.Equal(t, "x", b)
 	})
+	t.Run("nil pointer is an error", func(t *testing.T) {
+		var out any = (*uint8)(nil)
+		require.Error(t, one.Copy(&out, []any{uint8(1)}))
+	})
 }
