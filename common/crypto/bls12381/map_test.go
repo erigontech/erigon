@@ -24,26 +24,25 @@ import (
 )
 
 func TestMapToG2MatchesGnark(t *testing.T) {
-	var one, minusOne fp.Element
-	one.SetOne()
-	minusOne.Neg(&one)
-	edges := []fp.Element{{}, one, minusOne}
-	var inputs []bls12381.E2
-	for _, a := range edges {
-		for _, b := range edges {
-			inputs = append(inputs, bls12381.E2{A0: a, A1: b})
-		}
-	}
-	for range 1000 {
-		var u bls12381.E2
-		u.A0.MustSetRandom()
-		u.A1.MustSetRandom()
-		inputs = append(inputs, u)
-	}
-	for _, u := range inputs {
+	check := func(u bls12381.E2) {
+		t.Helper()
 		want := bls12381.MapToG2(u)
 		if got := MapToG2(u); !got.Equal(&want) {
 			t.Fatalf("MapToG2(%v) = %v, want %v", u, got, want)
 		}
+	}
+	var one, minusOne fp.Element
+	one.SetOne()
+	minusOne.Neg(&one)
+	edges := []fp.Element{{}, one, minusOne}
+	for _, a := range edges {
+		for _, b := range edges {
+			check(bls12381.E2{A0: a, A1: b})
+		}
+	}
+	for range 1000 {
+		var u bls12381.E2
+		u.MustSetRandom()
+		check(u)
 	}
 }

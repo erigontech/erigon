@@ -34,8 +34,6 @@ void blst_p2_serialize(uint8_t out[192], const blst_p2 *in);
 import "C"
 
 import (
-	"unsafe"
-
 	bls12381 "github.com/consensys/gnark-crypto/ecc/bls12-381"
 	_ "github.com/supranational/blst/bindings/go"
 )
@@ -44,12 +42,12 @@ import (
 func MapToG2(u bls12381.E2) (p bls12381.G2Affine) {
 	a0, a1 := u.A0.Bytes(), u.A1.Bytes()
 	var in C.blst_fp2
-	C.blst_fp_from_bendian(&in.fp[0], (*C.uint8_t)(unsafe.Pointer(&a0[0])))
-	C.blst_fp_from_bendian(&in.fp[1], (*C.uint8_t)(unsafe.Pointer(&a1[0])))
+	C.blst_fp_from_bendian(&in.fp[0], (*C.uint8_t)(&a0[0]))
+	C.blst_fp_from_bendian(&in.fp[1], (*C.uint8_t)(&a1[0]))
 	var out C.blst_p2
 	C.blst_map_to_g2(&out, &in, nil)
 	var b [192]byte
-	C.blst_p2_serialize((*C.uint8_t)(unsafe.Pointer(&b[0])), &out)
+	C.blst_p2_serialize((*C.uint8_t)(&b[0]), &out)
 	const infinityFlag = 0x40
 	if b[0]&infinityFlag != 0 {
 		return p
