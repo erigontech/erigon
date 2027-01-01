@@ -70,6 +70,11 @@ type TxResult struct {
 	// means every read was settled.
 	Dep int
 
+	// StartedAtFrontier reports that every lower tx was final before the run's first read, on a block
+	// without a BAL. Its read set cannot go stale: nothing lower can still write, and the origin layer
+	// changes only at in-order finalize, so the executor skips its validation and read index.
+	StartedAtFrontier bool
+
 	// Duration is the wall-clock time the worker spent in Execute, for the
 	// parallel executor's occupancy accounting and per-tx profiling.
 	Duration time.Duration

@@ -3164,9 +3164,15 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			txResult := be.results[tx]
 			txVersion := txResult.TxTask.Version()
 
-			// Validation is unconditional: a verdict also depends on the unstamped origin layer, so a quiet
-			// write stamp does not imply an unchanged read set.
-			valid, blocker := be.validateWithBlocker(txVersion.TxIndex)
+			// A quiet write stamp does not imply an unchanged read set: a verdict also depends on the
+			// unstamped origin layer. Only a frontier-start run, whose origin layer could not change, skips it.
+			valid, blocker := true, -1
+			if !txResult.StartedAtFrontier || dbg.AssertEnabled {
+				valid, blocker = be.validateWithBlocker(txVersion.TxIndex)
+				if txResult.StartedAtFrontier && !valid {
+					panic(fmt.Sprintf("frontier-start oracle: block %d tx %d failed validation", be.blockNum, tx))
+				}
+			}
 
 			if valid {
 				// A regular OCC tx's writes go Validated here, not Done: a reader
@@ -3246,7 +3252,9 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	txVersion := res.Version()
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
-	be.indexReads(tx, res.TxIn)
+	if !res.StartedAtFrontier {
+		be.indexReads(tx, res.TxIn)
+	}
 	// This tx's writes just published; flag any successor that already read one of
 	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut)

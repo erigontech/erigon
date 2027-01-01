@@ -286,6 +286,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
+	result.StartedAtFrontier = finalExec && !be.blockState.HasBAL
 	return pt.afterRun(p, result, finalExec)
 }
 
@@ -318,7 +319,13 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	pt.prevWrites = result.TxOut
 
 	committed := be.frontier()
-	valid, target, blocker, scanned := be.selfLoopEvaluate(tv, result)
+	valid, target, blocker, scanned := true, -1, -1, true
+	if !result.StartedAtFrontier || dbg.AssertEnabled {
+		valid, target, blocker, scanned = be.selfLoopEvaluate(tv, result)
+		if result.StartedAtFrontier && !valid {
+			panic(fmt.Sprintf("frontier-start oracle: block %d tx %d failed self-loop validation", be.blockNum, tv.Index))
+		}
+	}
 	if !valid {
 		p.pe.reruns[rerunPoolInvalid].Add(1)
 		return pt.rerunStale(blocker, scanned)
