@@ -92,6 +92,7 @@ func TestCacheStatsLogIsTraceDuringForkValidation(t *testing.T) {
 }
 
 func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
+	disableExecGaugeReset()
 	_, tx := temporaltest.NewTestTx(t)
 	quiet := log.New()
 	quiet.SetHandler(log.DiscardHandler())
@@ -100,9 +101,11 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 	defer doms.Close()
 	pe := &parallelExecutor{txExecutor: txExecutor{
 		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
-		progress:        NewProgress(0, 0, 0, "test", quiet),
+		progress:        NewProgress(5, 100, 0, "test", quiet),
 		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
 	}}
+	pe.lastExecutedBlockNum.Store(6)
+	pe.lastExecutedTxNum.Store(400)
 	flush := func() { pe.progress.FlushReruns(&pe.txExecutor) }
 
 	for _, tick := range []struct {
@@ -118,6 +121,7 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 		pe.keptRuns.Add(tick.kept)
 		pe.reruns[rerunAbort].Add(tick.aborted)
 		tick.publish()
+		require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
 		require.Equal(t, float64(tick.kept+tick.aborted), sumExecMetric(mxExecsTotal)-execs)
 		require.Equal(t, float64(tick.aborted), sumExecMetric(mxRepeatsTotal)-repeats)
 		require.Equal(t, float64(tick.aborted), sumExecMetric(mxDiscardsTotal, "abort")-aborts)
@@ -131,26 +135,4 @@ func disableExecGaugeReset() {
 		execResetTask.Timer = time.NewTimer(resetDelay)
 	}
 	execResetTask.gauges = nil
-}
-
-func TestTxnsPerBlockGaugeKeepsItsValueWithoutNewBlocks(t *testing.T) {
-	disableExecGaugeReset()
-	_, tx := temporaltest.NewTestTx(t)
-	quiet := log.New()
-	quiet.SetHandler(log.DiscardHandler())
-	doms, err := execctx.NewSharedDomains(t.Context(), tx, quiet)
-	require.NoError(t, err)
-	defer doms.Close()
-	pe := &parallelExecutor{txExecutor: txExecutor{
-		rs: state.NewStateV3Buffered(state.NewStateV3(doms, false, quiet)), doms: doms, logger: quiet,
-		progress:        NewProgress(5, 100, 0, "test", quiet),
-		taskExecMetrics: exec.NewWorkerMetrics(), blockExecMetrics: newBlockExecMetrics(),
-	}}
-	pe.lastExecutedBlockNum.Store(6)
-	pe.lastExecutedTxNum.Store(400)
-
-	pe.LogExecution()
-	require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
-	pe.LogExecution()
-	require.Equal(t, 150.0, mxExecTxnPerBlock.GetValue())
 }

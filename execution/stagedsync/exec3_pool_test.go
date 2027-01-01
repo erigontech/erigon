@@ -20,6 +20,7 @@ import (
 	"github.com/erigontech/erigon/execution/blockreplay"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
@@ -187,21 +188,16 @@ func TestExecBlockGaugesCountAReplayedBlockOnce(t *testing.T) {
 	require.LessOrEqual(t, txnsPerBlock, float64(poolTestTxs+2), "only the two system txs of the block may be added")
 }
 
-func TestExecBlockGaugeSkipsABlockThatDidNotFinish(t *testing.T) {
+func TestExecBlockGaugeSkipsARejectedBlock(t *testing.T) {
 	disableExecGaugeReset()
 	fx := counterChainFixture(t, poolTestTxs)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	c := countPool(t)
-	poolOnRoTxOpen = func() {
-		c.opens.Add(1)
-		cancel()
-	}
+	sender := fx.Accounts[fx.Senders[0]]
+	sender.Nonce = 1
+	fx.Accounts[fx.Senders[0]] = sender
 	blocks := mxExecBlocks.GetValue()
 
-	require.ErrorIs(t, runPoolReplay(t, ctx, fx, "4", nil), context.Canceled)
+	require.ErrorIs(t, runPoolReplay(t, context.Background(), fx, "4", nil), rules.ErrInvalidBlock)
 
-	require.Positive(t, c.opens.Load(), "no pool worker ran: the block was never dispatched")
 	require.Equal(t, blocks, mxExecBlocks.GetValue())
 }
 
