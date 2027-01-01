@@ -587,6 +587,7 @@ func closeWithoutView(view *func() error, close func()) {
 // validateChain with revalidate executes again a non-canonical block that passed validation before, so the fork
 // validator holds its state.
 func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, revalidate bool) (ValidationResult, error) {
+	npT0 := time.Now()
 	e.stopMempoolWarmup()
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {
@@ -719,10 +720,13 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	// reassign its backing db to our soon-to-be-rolled-back roTx and leave
 	// e.currentContext in an inconsistent state for UpdateForkChoice.
 	if e.currentContext != nil && e.currentContext.BlockOverlay() != nil {
+		npTF := time.Now()
+		e.logger.Info("[np-phase] vc-pre-flush", "since", npTF.Sub(npT0))
 		if err := e.currentContext.BlockOverlay().Flush(ctx, tx); err != nil {
 			doms.Close()
 			return ValidationResult{}, fmt.Errorf("ValidateChain: flush overlay to validation tx: %w", err)
 		}
+		e.logger.Info("[np-phase] vc-flush", "dur", time.Since(npTF))
 	}
 	// Set state cache in SharedDomains for use during state reading
 	doms.SetStateCache(e.stateCache)
@@ -753,6 +757,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		}
 		return ValidationResult{}, err
 	}
+	e.logger.Info("[np-phase] vc-pre-validate", "since", time.Since(npT0))
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
