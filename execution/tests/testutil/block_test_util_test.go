@@ -23,6 +23,7 @@ import (
 	"maps"
 	"math/big"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -33,6 +34,8 @@ import (
 	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
@@ -46,7 +49,9 @@ import (
 // edit changes its JSON.
 func runEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) error {
 	t.Helper()
-	return loadEditedBlockTest(t, edit).RunCLI()
+	bt := loadEditedBlockTest(t, edit)
+	t.Cleanup(releaseCommitmentVariant)
+	return bt.RunCLI()
 }
 
 func loadEditedBlockTest(t *testing.T, edit func(fixture, block map[string]any)) *BlockTest {
@@ -269,6 +274,7 @@ func TestBlockTestChecksTipHeaderWithoutPostState(t *testing.T) {
 	bt.wrapBlockReader = func(br dbservices.FullBlockReader) dbservices.FullBlockReader {
 		return tipGasLimitReader{br, common.Hash(bt.json.BestBlock)}
 	}
+	t.Cleanup(releaseCommitmentVariant)
 	require.ErrorContains(t, bt.RunCLI(), "gasLimit")
 }
 
@@ -392,10 +398,59 @@ func TestExecModuleTesterCloseReleasesRetainedFork(t *testing.T) {
 	bt := loadEditedBlockTest(t, func(fixture, block map[string]any) {})
 	m, err := bt.newTester(nil, false)
 	require.NoError(t, err)
+	t.Cleanup(releaseCommitmentVariant)
+	t.Cleanup(m.Close)
 	require.NoError(t, bt.runCLI(m))
 	_, _, sd := m.ForkValidator.ExtendingFork()
 	require.NotNil(t, sd, "validation retains the fork")
 	m.Close()
 	_, _, sd = m.ForkValidator.ExtendingFork()
 	require.Nil(t, sd)
+}
+
+// TestSelectCommitmentVariantLatches: the trie the fixtures run under is a
+// process-global choice, so a mixed run has to fail rather than re-root one
+// network's fixtures under the other's engine. No t.Parallel here — the test
+// writes the same globals a concurrent one would read.
+func TestSelectCommitmentVariantLatches(t *testing.T) {
+	t.Run("bin refuses to share the process", func(t *testing.T) {
+		require.NoError(t, selectCommitmentVariant(t, true))
+		require.True(t, statecfg.ExperimentalBinCommitment)
+		require.Equal(t, commitment.PBinHashBlake3, commitment.PBinHashSuiteName())
+
+		require.NoError(t, selectCommitmentVariant(t, true), "the same variant twice is the ordinary case")
+		require.Error(t, selectCommitmentVariant(t, false))
+	})
+
+	require.False(t, statecfg.ExperimentalBinCommitment, "the subtest has to hand the process back")
+	require.Equal(t, commitment.PBinHashKeccak, commitment.PBinHashSuiteName())
+
+	t.Run("hex refuses to share the process", func(t *testing.T) {
+		require.NoError(t, selectCommitmentVariant(t, false))
+		require.False(t, statecfg.ExperimentalBinCommitment)
+		require.Error(t, selectCommitmentVariant(t, true))
+	})
+}
+
+// TestSelectCommitmentVariantHoldsForOverlappingUsers: fixture files run as
+// parallel subtests, so two of them hold the same variant at once and the one
+// that finishes first must not hand the process back under the other.
+func TestSelectCommitmentVariantHoldsForOverlappingUsers(t *testing.T) {
+	rawFirst, err := acquireCommitmentVariant(true)
+	require.NoError(t, err)
+	rawSecond, err := acquireCommitmentVariant(true)
+	require.NoError(t, err)
+	// A failed assertion between the two releases would otherwise leave the process
+	// latched as bin for every test that runs after this one.
+	first, second := sync.OnceFunc(rawFirst), sync.OnceFunc(rawSecond)
+	t.Cleanup(first)
+	t.Cleanup(second)
+
+	first()
+	require.True(t, statecfg.ExperimentalBinCommitment, "a variant is still held, so it cannot be handed back")
+	require.Equal(t, commitment.PBinHashBlake3, commitment.PBinHashSuiteName())
+
+	second()
+	require.False(t, statecfg.ExperimentalBinCommitment, "the last holder has to hand the process back")
+	require.Equal(t, commitment.PBinHashKeccak, commitment.PBinHashSuiteName())
 }

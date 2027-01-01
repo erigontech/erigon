@@ -72,6 +72,8 @@ jobs:
           - { name: patricia,                   pkg: db/seg/patricia,                fn: FuzzPatricia }
           - { name: patricia-longest-match,     pkg: db/seg/patricia,                fn: FuzzLongestMatch }
           - { name: abi,                        pkg: execution/abi,                  fn: FuzzABI }
+          - { name: pbin-bitpath-codec,         pkg: execution/commitment/eip8297,   fn: FuzzPBinBitPathCodec }
+          - { name: pbin-process-oracle,        pkg: execution/commitment/v3/pbt,    fn: FuzzPBinProcessMatchesOracle }
           - { name: nibbles-hexcompact,         pkg: execution/commitment/nibbles,   fn: FuzzHexCompactRoundtrip }
           - { name: rlp,                        pkg: execution/types,                fn: FuzzRLP }
           - { name: precompiles,                pkg: execution/vm,                   fn: FuzzPrecompiledContracts }

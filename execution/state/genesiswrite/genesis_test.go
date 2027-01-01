@@ -41,10 +41,13 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/state/genesiswrite"
@@ -68,7 +71,7 @@ func TestGenesisBlockHashes(t *testing.T) {
 		require.NoError(t, err)
 		defer tx.Rollback()
 
-		_, block, err := genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), network, nil, nil, false, datadir.New(t.TempDir()), logger)
+		_, block, err := genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), network, nil, nil, nil, false, datadir.New(t.TempDir()), logger)
 		require.NoError(t, err)
 
 		expect, err := chainspec.ChainSpecByName(network)
@@ -130,13 +133,13 @@ func TestCommitGenesisIdempotency(t *testing.T) {
 	defer tx.Rollback()
 
 	spec := chainspec.Mainnet
-	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
+	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, nil, false, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 	seq, err := tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
 	require.Equal(t, uint64(2), seq)
 
-	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, false, datadir.New(t.TempDir()), logger)
+	_, _, err = genesiswrite.WriteGenesisBlock(tx, spec.Genesis(), networkname.Mainnet, nil, nil, nil, false, datadir.New(t.TempDir()), logger)
 	require.NoError(t, err)
 	seq, err = tx.ReadSequence(kv.EthTx)
 	require.NoError(t, err)
@@ -157,7 +160,7 @@ func TestCommitGenesisBlockOverrideLeavesTheSpecConfigAlone(t *testing.T) {
 	db := temporaltest.NewTestDB(t, dirs)
 
 	cfg, _, err := genesiswrite.CommitGenesisBlockWithOverride(
-		db, nil, "", common.NewUint64(1765000000), nil, false, dirs, log.New(),
+		db, nil, "", common.NewUint64(1765000000), nil, nil, false, dirs, log.New(),
 	)
 	require.NoError(t, err)
 	require.Equal(t, uint64(1765000000), *cfg.OsakaTime, "the override must reach the returned config")
@@ -179,7 +182,7 @@ func TestCommitGenesisBlockOverrideLeavesTheSpecGenesisAlone(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	db := temporaltest.NewTestDB(t, dirs)
 	_, _, err = genesiswrite.CommitGenesisBlockWithOverride(
-		db, spec.Genesis(), networkname.Sepolia, common.NewUint64(1760500000), nil, false, dirs, log.New(),
+		db, spec.Genesis(), networkname.Sepolia, common.NewUint64(1760500000), nil, nil, false, dirs, log.New(),
 	)
 	require.NoError(t, err)
 
@@ -216,7 +219,7 @@ func TestCommitGenesisBlockWithOverrideKeepStoredChainConfig(t *testing.T) {
 		"supplied genesis": gspec,
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, err := genesiswrite.CommitGenesisBlockWithOverride(m.DB, genesis, "", overrideOsakaTime, nil, true, datadir.New(t.TempDir()), logger)
+			_, _, err := genesiswrite.CommitGenesisBlockWithOverride(m.DB, genesis, "", overrideOsakaTime, nil, nil, true, datadir.New(t.TempDir()), logger)
 
 			require.Error(t, err)
 			var compatErr *chain.ConfigCompatError
@@ -322,7 +325,7 @@ func TestCommitGenesisBlockHeadHeaderOutsideTheDB(t *testing.T) {
 	// No block snapshots in this datadir either, so the head time is unknowable and the
 	// rescheduled Osaka cannot be cleared.
 	_, _, err = genesiswrite.CommitGenesisBlockWithOverride(
-		m.DB, nil, "", common.NewUint64(500), nil, true, datadir.New(t.TempDir()), logger,
+		m.DB, nil, "", common.NewUint64(500), nil, nil, true, datadir.New(t.TempDir()), logger,
 	)
 	require.Error(t, err, "an unresolvable head time must not let a rescheduled fork through")
 
@@ -350,7 +353,7 @@ func TestCommitGenesisBlockHeadHeaderOutsideTheDBUnchangedSchedule(t *testing.T)
 	dropHeadHeader(t, m.DB)
 
 	_, _, err = genesiswrite.CommitGenesisBlockWithOverride(
-		m.DB, nil, "", nil, nil, true, datadir.New(t.TempDir()), logger,
+		m.DB, nil, "", nil, nil, nil, true, datadir.New(t.TempDir()), logger,
 	)
 	require.NoError(t, err)
 }
@@ -888,12 +891,18 @@ func TestGenesisStorageBearingEmptyAccountIsPresent(t *testing.T) {
 	assert.Equal(u256.U64(0x2a), got, "storage slot must be readable")
 }
 
-func TestAmsterdamGenesisCarriesSlotNumber(t *testing.T) {
-	t.Parallel()
-
+func amsterdamGenesisConfig(t *testing.T) *chain.Config {
+	t.Helper()
 	cfg := chain.AllProtocolChanges.Copy()
 	zero := uint64(0)
 	cfg.AmsterdamTime = &zero
+	return cfg
+}
+
+func TestAmsterdamGenesisCarriesSlotNumber(t *testing.T) {
+	t.Parallel()
+
+	cfg := amsterdamGenesisConfig(t)
 	head, _ := genesiswrite.GenesisWithoutStateToBlock(&types.Genesis{Config: cfg})
 
 	// merge.VerifyHeader rejects an Amsterdam header without one (ErrMissingSlotNumber),
@@ -904,6 +913,77 @@ func TestAmsterdamGenesisCarriesSlotNumber(t *testing.T) {
 	cfg.AmsterdamTime = nil
 	head, _ = genesiswrite.GenesisWithoutStateToBlock(&types.Genesis{Config: cfg})
 	require.Nil(t, head.SlotNumber, "pre-Amsterdam genesis header must not carry slotNumber")
+}
+
+// The genesis alone selects the trie: no COMMITMENT_BIN, no flag, no ambient state.
+//
+// No t.Parallel: withBinCommitment mutates process-global state.
+func TestBinaryTrieGenesisSelectsTheTrie(t *testing.T) {
+	withBinCommitment(t, false)
+
+	zero := uint64(0)
+	dirs := datadir.New(t.TempDir())
+	cfg := amsterdamGenesisConfig(t)
+	cfg.BinaryTrieTime = &zero
+
+	_, _, err := genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: cfg, Timestamp: 0}, dirs, log.Root())
+	require.NoError(t, err, "a PBT genesis must not need COMMITMENT_BIN to be set")
+
+	settings, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), true)
+	require.NoError(t, err)
+	require.Equal(t, dbstate.TrieVariantBin, settings.TrieVariantName(), "the datadir must record the bin trie")
+	require.Equal(t, commitment.PBinHashBlake3, settings.TrieHashName(),
+		"a datadir created for the tree takes blake3; keccak agrees with no other client")
+	require.True(t, statecfg.ExperimentalBinCommitment, "the process must be on the bin trie")
+}
+
+// The guard still has a job once the genesis selects the trie: a datadir already built hex
+// cannot serve a PBT chain, and saying so here beats failing later on an unknown parent.
+//
+// No t.Parallel: withBinCommitment mutates process-global state.
+func TestBinaryTrieGenesisRefusesAHexDatadir(t *testing.T) {
+	withBinCommitment(t, false)
+
+	zero, ten := uint64(0), uint64(10)
+	dirs := datadir.New(t.TempDir())
+
+	// Persist a hex erigondb.toml. GenesisToBlock alone would not: a hex datadir with a
+	// downloader running leaves the file for the downloader to deliver.
+	_, err := dbstate.ResolveErigonDBSettings(dirs, log.Root(), true)
+	require.NoError(t, err)
+
+	// Now a genesis that schedules the tree, onto that datadir.
+	cfg := amsterdamGenesisConfig(t)
+	cfg.BinaryTrieTime = &zero
+	_, _, err = genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: cfg, Timestamp: 0}, dirs, log.Root())
+	require.ErrorContains(t, err, "merkle-patricia")
+
+	// An unscheduled tree leaves that datadir alone.
+	_, _, err = genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: amsterdamGenesisConfig(t)}, dirs, log.Root())
+	require.NoError(t, err)
+
+	// Before Amsterdam the tree is undefined, whichever trie the node runs.
+	cfg = amsterdamGenesisConfig(t)
+	cfg.AmsterdamTime = &ten
+	cfg.BinaryTrieTime = &zero
+	_, _, err = genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: cfg}, datadir.New(t.TempDir()), log.Root())
+	require.ErrorContains(t, err, "amsterdamTime")
+}
+
+func TestBinaryTrieAfterGenesisIsRefused(t *testing.T) {
+	withBinCommitment(t, true)
+
+	zero, later := uint64(0), uint64(3600)
+	dirs := datadir.New(t.TempDir())
+
+	cfg := amsterdamGenesisConfig(t)
+	cfg.BinaryTrieTime = &later
+	_, _, err := genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: cfg, Timestamp: 0}, dirs, log.Root())
+	require.ErrorContains(t, err, "after the genesis timestamp")
+
+	cfg.BinaryTrieTime = &zero
+	_, _, err = genesiswrite.GenesisToBlockWithSettings(&types.Genesis{Config: cfg, Timestamp: 0}, dirs, log.Root())
+	require.NoError(t, err)
 }
 
 // See https://github.com/erigontech/erigon/pull/11264

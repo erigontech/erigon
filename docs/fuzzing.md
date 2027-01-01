@@ -32,6 +32,8 @@ Two things run these fuzzers:
 | `db/seg` | `FuzzCompress`, `FuzzDecompressMatch` |
 | `db/seg/patricia` | `FuzzPatricia`, `FuzzLongestMatch` |
 | `execution/abi` | `FuzzABI` |
+| `execution/commitment/eip8297` | `FuzzPBinBitPathCodec` |
+| `execution/commitment/v3/pbt` | `FuzzPBinProcessMatchesOracle` |
 | `execution/commitment/nibbles` | `FuzzHexCompactRoundtrip` |
 | `execution/types` | `FuzzRLP` |
 | `execution/vm` | `FuzzPrecompiledContracts` |

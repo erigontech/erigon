@@ -48,7 +48,7 @@ func TestMaintenanceObserverFilePublication(t *testing.T) {
 			published += stepSize
 		}
 		assert.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-			for _, domain := range kv.StateDomains {
+			for _, domain := range kv.StateDomains(kv.CommitmentDomain) {
 				assert.Equal(t, published, tx.Debug().DomainFiles(domain).EndRootNum(),
 					"%s visibility at maintenance point %d", domain, event.Point)
 			}

@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -22,7 +24,9 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/temporal"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 	"github.com/erigontech/erigon/node/ethconfig"
@@ -30,13 +34,15 @@ import (
 )
 
 type stepRebasePlan struct {
-	renames      []string // flattened from/to pairs
-	deletions    []string
-	resetExec    bool
-	fromStepSize uint64
-	alignFactor  uint64
-	alignEnd     uint64
-	settings     state.ErigonDBSettings
+	renames         []string // flattened from/to pairs
+	deletions       []string
+	resetExec       bool
+	fromStepSize    uint64
+	alignFactor     uint64
+	alignEnd        uint64
+	stoppedEnds     map[kv.Domain]uint64
+	plannedSettings state.ErigonDBSettings
+	settings        state.ErigonDBSettings
 }
 
 var stepFileRe = regexp.MustCompile(`^v(\d+(?:\.\d+)?)-(.+)\.(\d+)-(\d+)\.([^.]+)$`)
@@ -67,16 +73,7 @@ func stepRebase(ctx context.Context, cliCtx *cli.Command) error {
 		logger.Info("Step size is already at the desired value; exiting", "new-step-size", newStepSize)
 		return nil
 	}
-	var alignEnd uint64
-	if newStepSize > settings.StepSize {
-		if err := withStepRebaseAgg(ctx, dirs, keepBlocks, logger, func(agg *state.Aggregator) (err error) {
-			alignEnd, err = agg.StepAlignedEnd(newStepSize)
-			return err
-		}); err != nil {
-			return err
-		}
-	}
-	plan, err := buildStepRebasePlan(dirs, settings, newStepSize, keepBlocks, alignEnd, logger)
+	plan, err := planStepRebase(ctx, dirs, settings, newStepSize, keepBlocks, logger)
 	if err != nil {
 		return err
 	}
@@ -91,13 +88,43 @@ func stepRebase(ctx context.Context, cliCtx *cli.Command) error {
 	return applyStepRebasePlan(ctx, dirs, plan, logger)
 }
 
-func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, newStepSize uint64, keepBlocks bool, alignEnd uint64, logger log.Logger) (stepRebasePlan, error) {
+func planStepRebase(ctx context.Context, dirs datadir.Dirs, settings *state.ErigonDBSettings, newStepSize uint64, keepBlocks bool, logger log.Logger) (stepRebasePlan, error) {
+	var alignEnd uint64
+	var stoppedEnds map[kv.Domain]uint64
+	var merged []string
+	if newStepSize > settings.StepSize {
+		if err := withStepRebaseAgg(ctx, dirs, keepBlocks, logger, func(agg *state.Aggregator) error {
+			var stoppedEnd uint64
+			var err error
+			if alignEnd, stoppedEnd, err = agg.StepAlignedEnd(newStepSize); err != nil {
+				return err
+			}
+			merged = agg.StepAlignedNames()
+			stoppedEnds = stoppedCommitmentEnds(agg, stoppedEnd)
+			return nil
+		}); err != nil {
+			return stepRebasePlan{}, err
+		}
+	} else {
+		var err error
+		stoppedEnds, err = readStoppedCommitmentEnds(ctx, dirs)
+		if err != nil {
+			return stepRebasePlan{}, err
+		}
+	}
+	return buildStepRebasePlan(dirs, settings, newStepSize, keepBlocks, alignEnd, stoppedEnds, merged, logger)
+}
+
+func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, newStepSize uint64, keepBlocks bool, alignEnd uint64, stoppedEnds map[kv.Domain]uint64, merged []string, logger log.Logger) (stepRebasePlan, error) {
 	currentStepSize := settings.StepSize
 	if newStepSize > currentStepSize && newStepSize%currentStepSize != 0 {
 		return stepRebasePlan{}, fmt.Errorf("new step size must be a multiple of %d", currentStepSize)
 	}
 	if currentStepSize > newStepSize && currentStepSize%newStepSize != 0 {
 		return stepRebasePlan{}, fmt.Errorf("new step size must be divisible from %d", currentStepSize)
+	}
+	if len(stoppedEnds) > 0 && !keepBlocks {
+		return stepRebasePlan{}, fmt.Errorf("a stopped commitment domain needs --keep-blocks: its stop marker is kept in chaindata")
 	}
 	factor := newStepSize / currentStepSize
 	decr := newStepSize < currentStepSize
@@ -112,7 +139,7 @@ func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, ne
 	var alignFactor uint64
 	if decr {
 		for _, p := range stateSnapDirs(dirs) {
-			list, err := collectRenameList(p, decr, factor, math.MaxUint64)
+			list, err := collectRenameList(p, decr, factor, math.MaxUint64, nil)
 			if err != nil {
 				return stepRebasePlan{}, err
 			}
@@ -123,12 +150,30 @@ func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, ne
 			return stepRebasePlan{}, fmt.Errorf("references_in_commitment_branches is on: merged commitment files would be referenced, and read as plain at step size %d", newStepSize)
 		}
 		alignFactor = factor
-		tail, err := collectFilesPast(stateSnapDirs(dirs), alignEnd/currentStepSize)
+		keep := stoppedEndSteps(stoppedEnds, currentStepSize)
+		tail, err := collectFilesPast(stateSnapDirs(dirs), alignEnd/currentStepSize, keep)
 		if err != nil {
 			return stepRebasePlan{}, err
 		}
-		if alignEnd == 0 && len(tail) > 0 {
+		if err := refuseReferencedCommitmentFiles(dirs.SnapDomain, factor, alignEnd/currentStepSize, keep); err != nil {
+			return stepRebasePlan{}, err
+		}
+		if err := refuseUnmergedMisaligned(stateSnapDirs(dirs), factor, alignEnd/currentStepSize, keep, merged); err != nil {
+			return stepRebasePlan{}, err
+		}
+		keptEnd := alignEnd
+		for _, end := range stoppedEnds {
+			keptEnd = min(keptEnd, end)
+		}
+		if keptEnd == 0 && len(tail) > 0 {
 			return stepRebasePlan{}, fmt.Errorf("no file boundary common to all state files is a multiple of %d txs, nothing would be kept", newStepSize)
+		}
+		_, conversionTxNum, converted, err := settings.ConversionPoint()
+		if err != nil {
+			return stepRebasePlan{}, err
+		}
+		if converted && keptEnd <= conversionTxNum {
+			return stepRebasePlan{}, fmt.Errorf("the last file boundary at a multiple of %d txs is txNum %d, not past the PBT conversion point txNum %d", newStepSize, keptEnd, conversionTxNum)
 		}
 		dels = append(dels, tail...)
 	}
@@ -151,7 +196,72 @@ func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, ne
 	newSettings := *settings
 	newSettings.StepSize = newStepSize
 	newSettings.StepsInFrozenFile = newFrozenSteps
-	return stepRebasePlan{renames: rens, deletions: dels, resetExec: keepBlocks, fromStepSize: currentStepSize, alignFactor: alignFactor, alignEnd: alignEnd, settings: newSettings}, nil
+	return stepRebasePlan{renames: rens, deletions: dels, resetExec: keepBlocks, fromStepSize: currentStepSize, alignFactor: alignFactor, alignEnd: alignEnd, stoppedEnds: stoppedEnds, plannedSettings: *settings, settings: newSettings}, nil
+}
+
+func stoppedCommitmentEnds(agg *state.Aggregator, end uint64) map[kv.Domain]uint64 {
+	var ends map[kv.Domain]uint64
+	for _, d := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		if agg.CommitmentDomainStopped(d) {
+			if ends == nil {
+				ends = make(map[kv.Domain]uint64)
+			}
+			ends[d] = end
+		}
+	}
+	return ends
+}
+
+func readStoppedCommitmentEnds(ctx context.Context, dirs datadir.Dirs) (map[kv.Domain]uint64, error) {
+	exists, err := dir.FileExist(filepath.Join(dirs.Chaindata, "mdbx.dat"))
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, nil
+	}
+	chainDB, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Accede(false).Open(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer chainDB.Close()
+	var stopped map[kv.Domain]uint64
+	err = chainDB.View(ctx, func(tx kv.Tx) error {
+		for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+			isStopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
+			if err != nil {
+				return err
+			}
+			if isStopped {
+				if stopped == nil {
+					stopped = make(map[kv.Domain]uint64)
+				}
+				stopped[domain] = 0
+			}
+		}
+		return nil
+	})
+	return stopped, err
+}
+
+func stoppedCommitmentSetsEqual(got, want map[kv.Domain]uint64) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for domain := range want {
+		if _, ok := got[domain]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func stoppedEndSteps(ends map[kv.Domain]uint64, stepSize uint64) map[string]uint64 {
+	steps := make(map[string]uint64, len(ends))
+	for d, end := range ends {
+		steps[d.String()] = end / stepSize
+	}
+	return steps
 }
 
 func printStepRebasePlan(plan stepRebasePlan) {
@@ -182,29 +292,72 @@ func applyStepRebasePlan(ctx context.Context, dirs datadir.Dirs, plan stepRebase
 	if current.StepSize != plan.fromStepSize {
 		return fmt.Errorf("step size is %d, the plan was made at %d", current.StepSize, plan.fromStepSize)
 	}
+	if plan.alignFactor != 0 {
+		if current.RefsInCommitmentBranches() {
+			return fmt.Errorf("references_in_commitment_branches is on: merged commitment files would be referenced, and read as plain at step size %d", plan.settings.StepSize)
+		}
+		_, conversionTxNum, converted, err := current.ConversionPoint()
+		if err != nil {
+			return err
+		}
+		keptEnd := plan.alignEnd
+		for _, end := range plan.stoppedEnds {
+			keptEnd = min(keptEnd, end)
+		}
+		if converted && keptEnd <= conversionTxNum {
+			return fmt.Errorf("the last file boundary at a multiple of %d txs is txNum %d, not past the PBT conversion point txNum %d", plan.settings.StepSize, keptEnd, conversionTxNum)
+		}
+	}
+	if !reflect.DeepEqual(current, &plan.plannedSettings) {
+		return fmt.Errorf("erigondb.toml changed since the plan")
+	}
+	stoppedEnds, err := readStoppedCommitmentEnds(ctx, dirs)
+	if err != nil {
+		return err
+	}
+	if !stoppedCommitmentSetsEqual(stoppedEnds, plan.stoppedEnds) {
+		return fmt.Errorf("commitment stop markers changed since the plan")
+	}
+	newSettings := *current
+	newSettings.StepSize = plan.settings.StepSize
+	factor := plan.settings.StepSize / plan.fromStepSize
+	if plan.settings.StepSize > plan.fromStepSize {
+		newSettings.StepsInFrozenFile = current.StepsInFrozenFile / factor
+	} else {
+		factor = plan.fromStepSize / plan.settings.StepSize
+		newSettings.StepsInFrozenFile = current.StepsInFrozenFile * factor
+	}
 	renames, deletions := plan.renames, slices.Clone(plan.deletions)
 	if plan.alignFactor != 0 {
 		if err := withStepRebaseAgg(ctx, dirs, plan.resetExec, logger, func(agg *state.Aggregator) error {
-			end, err := agg.AlignFilesToStepSize(ctx, plan.settings.StepSize)
+			alignedEnd, alignedStoppedEnd, err := agg.StepAlignedEnd(newSettings.StepSize)
 			if err != nil {
 				return err
 			}
-			if end != plan.alignEnd {
-				return fmt.Errorf("state files changed since the plan: aligned up to txNum %d, planned %d", end, plan.alignEnd)
+			if alignedEnd != plan.alignEnd || !maps.Equal(stoppedCommitmentEnds(agg, alignedStoppedEnd), plan.stoppedEnds) {
+				return fmt.Errorf("state files changed since the plan: aligned up to txNum %d (stopped commitment %d), planned %d %v", alignedEnd, alignedStoppedEnd, plan.alignEnd, plan.stoppedEnds)
+			}
+			_, stoppedEnd, err := agg.AlignFilesToStepSize(ctx, newSettings.StepSize)
+			if err != nil {
+				return err
+			}
+			if !maps.Equal(stoppedCommitmentEnds(agg, stoppedEnd), plan.stoppedEnds) {
+				return fmt.Errorf("commitment stop markers changed since the plan")
 			}
 			return nil
 		}); err != nil {
 			return err
 		}
 		endStep := plan.alignEnd / plan.fromStepSize
+		keep := stoppedEndSteps(plan.stoppedEnds, plan.fromStepSize)
 		for _, p := range stateSnapDirs(dirs) {
-			list, err := collectRenameList(p, false, plan.alignFactor, endStep)
+			list, err := collectRenameList(p, false, plan.alignFactor, endStep, keep)
 			if err != nil {
 				return err
 			}
 			renames = append(renames, list...)
 		}
-		tail, err := collectFilesPast(stateSnapDirs(dirs), endStep)
+		tail, err := collectFilesPast(stateSnapDirs(dirs), endStep, keep)
 		if err != nil {
 			return err
 		}
@@ -241,7 +394,7 @@ func applyStepRebasePlan(ctx context.Context, dirs datadir.Dirs, plan stepRebase
 		}
 		fmt.Printf("Renamed: %s => %s\n", from, to)
 	}
-	settingsBytes, err := toml.Marshal(plan.settings)
+	settingsBytes, err := toml.Marshal(newSettings)
 	if err != nil {
 		return err
 	}
@@ -271,24 +424,56 @@ func resetExecState(ctx context.Context, dirs datadir.Dirs, logger log.Logger) e
 	if err != nil {
 		return err
 	}
-	return rawdbreset.ResetExec(ctx, tdb)
+	return rawdbreset.ResetExecKeepStoppedCommitment(ctx, tdb)
 }
 
 func withStepRebaseAgg(ctx context.Context, dirs datadir.Dirs, keepBlocks bool, logger log.Logger, fn func(*state.Aggregator) error) error {
-	exists, err := dir.FileExist(filepath.Join(dirs.Chaindata, "mdbx.dat"))
+	chaindata := dirs.Chaindata
+	exists, err := dir.FileExist(filepath.Join(chaindata, "mdbx.dat"))
 	if err != nil {
 		return err
 	}
 	if !exists && keepBlocks {
 		return fmt.Errorf("no chaindata database to keep at %s", dirs.Chaindata)
 	}
-	chainDB, err := dbCfg(dbcfg.ChainDB, dirs.Chaindata).Accede(false).Exclusive(true).Open(ctx)
+	if !exists {
+		if err := os.MkdirAll(dirs.Tmp, 0o755); err != nil {
+			return err
+		}
+		if chaindata, err = os.MkdirTemp(dirs.Tmp, "step-rebase-chaindata-"); err != nil {
+			return err
+		}
+		defer func() { _ = dir.RemoveAll(chaindata) }()
+	}
+	chainDB, err := dbCfg(dbcfg.ChainDB, chaindata).Accede(false).Exclusive(true).Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer chainDB.Close()
 	if _, err := features.EnableSyncCfg(chainDB, ethconfig.Sync{}); err != nil {
 		return err
+	}
+	if !exists {
+		hasRCache, err := hasSnapshotFiles([]string{dirs.SnapHistory, dirs.SnapIdx}, kv.RCacheDomain.String())
+		if err != nil {
+			return err
+		}
+		if hasRCache {
+			statecfg.EnableHistoricalRCache()
+		}
+		hasCommitmentHistory, err := hasSnapshotFiles([]string{dirs.SnapHistory, dirs.SnapIdx}, kv.CommitmentDomain.String())
+		if err != nil {
+			return err
+		}
+		if !hasCommitmentHistory {
+			hasCommitmentHistory, err = hasSnapshotFiles([]string{dirs.SnapHistory, dirs.SnapIdx}, kv.CommitmentBinDomain.String())
+			if err != nil {
+				return err
+			}
+		}
+		if hasCommitmentHistory {
+			statecfg.EnableHistoricalCommitment()
+		}
 	}
 	agg, err := tryOpenAgg(ctx, dirs, chainDB, false, logger)
 	if err != nil {
@@ -298,7 +483,26 @@ func withStepRebaseAgg(ctx context.Context, dirs datadir.Dirs, keepBlocks bool, 
 	return fn(agg)
 }
 
-func collectFilesPast(roots []string, endStep uint64) ([]string, error) {
+func hasSnapshotFiles(roots []string, filenameBase string) (bool, error) {
+	for _, root := range roots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return false, err
+		}
+		for _, entry := range entries {
+			matches := stepFileRe.FindStringSubmatch(entry.Name())
+			if len(matches) >= 3 && matches[2] == filenameBase {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func collectFilesPast(roots []string, endStep uint64, keepTo map[string]uint64) ([]string, error) {
 	var past []string
 	for _, root := range roots {
 		entries, err := os.ReadDir(root)
@@ -317,7 +521,11 @@ func collectFilesPast(roots []string, endStep uint64) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			if to > endStep {
+			limit, ok := keepTo[matches[2]]
+			if !ok {
+				limit = endStep
+			}
+			if to > limit {
 				past = append(past, filepath.Join(root, entry.Name()))
 			}
 		}
@@ -325,9 +533,82 @@ func collectFilesPast(roots []string, endStep uint64) ([]string, error) {
 	return past, nil
 }
 
+func refuseUnmergedMisaligned(roots []string, factor, endStep uint64, keepTo map[string]uint64, merged []string) error {
+	for _, root := range roots {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return err
+		}
+		for _, entry := range entries {
+			matches := stepFileRe.FindStringSubmatch(entry.Name())
+			if len(matches) < 5 || slices.Contains(merged, matches[2]) {
+				continue
+			}
+			from, err := strconv.ParseUint(matches[3], 10, 64)
+			if err != nil {
+				return err
+			}
+			to, err := strconv.ParseUint(matches[4], 10, 64)
+			if err != nil {
+				return err
+			}
+			limit, ok := keepTo[matches[2]]
+			if !ok {
+				limit = endStep
+			}
+			if to <= limit && (from%factor != 0 || to%factor != 0) {
+				return fmt.Errorf("%s is not merged by the aggregator and does not start and end at a multiple of %d steps", filepath.Join(root, entry.Name()), factor)
+			}
+		}
+	}
+	return nil
+}
+
+func refuseReferencedCommitmentFiles(root string, factor, endStep uint64, keepTo map[string]uint64) error {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		matches := stepFileRe.FindStringSubmatch(entry.Name())
+		if len(matches) < 6 || matches[2] != kv.CommitmentDomain.String() || matches[5] != "kv" {
+			continue
+		}
+		from, err := strconv.ParseUint(matches[3], 10, 64)
+		if err != nil {
+			return err
+		}
+		to, err := strconv.ParseUint(matches[4], 10, 64)
+		if err != nil {
+			return err
+		}
+		limit, ok := keepTo[matches[2]]
+		if !ok {
+			limit = endStep
+		}
+		if to > limit || from%factor != 0 || to%factor != 0 {
+			continue
+		}
+		ver, err := version.ParseVersion(entry.Name())
+		if err != nil {
+			return err
+		}
+		if state.CommitmentBranchReferenced(ver, 1, from, to) && !state.CommitmentBranchReferenced(ver, 1, from/factor, to/factor) {
+			return fmt.Errorf("%s: referenced commitment branches would be read as plain at the new step size", filepath.Join(root, entry.Name()))
+		}
+	}
+	return nil
+}
+
 // collectRenameList walks the snapshot domain directory and builds a list of
 // from/to file paths to be renamed according to the new step size rules.
-func collectRenameList(domainPath string, decr bool, factor, keepToStep uint64) ([]string, error) {
+func collectRenameList(domainPath string, decr bool, factor, keepToStep uint64, keepTo map[string]uint64) ([]string, error) {
 	renList := make([]string, 0, 100)
 
 	walkErr := fs.WalkDir(os.DirFS(domainPath), ".", func(path string, d fs.DirEntry, err error) error {
@@ -346,7 +627,11 @@ func collectRenameList(domainPath string, decr bool, factor, keepToStep uint64) 
 		if err != nil {
 			return err
 		}
-		if to > keepToStep {
+		limit, ok := keepTo[matches[2]]
+		if !ok {
+			limit = keepToStep
+		}
+		if to > limit {
 			return nil
 		}
 		if !decr && (from%factor != 0 || to%factor != 0) {

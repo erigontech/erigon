@@ -206,6 +206,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.EthStatsURLFlag,
 	&utils.OverrideOsakaFlag,
 	&utils.OverrideAmsterdamFlag,
+	&utils.OverrideBinaryTrieFlag,
 	&utils.OverrideGenesisFlag,
 	&utils.KeepStoredChainConfigFlag,
 
@@ -291,6 +292,8 @@ var DefaultFlags = []cli.Flag{
 	&utils.GDBMeFlag,
 
 	&utils.ExperimentalParallelCommitmentFlag,
+	&utils.ExperimentalBinCommitmentFlag,
+	&utils.ExperimentalBinCommitmentHashFlag,
 	&utils.ExperimentalCommitmentV3Flag,
 
 	&utils.MCPDisableFlag,

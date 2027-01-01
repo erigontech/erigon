@@ -8,9 +8,12 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/kvmetrics"
 	"github.com/erigontech/erigon/execution/cache"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/state"
 )
@@ -162,4 +165,24 @@ func disableExecGaugeReset() {
 		execResetTask.Timer = time.NewTimer(resetDelay)
 	}
 	execResetTask.gauges = nil
+}
+
+func TestUpdateExecDomainMetricsUsesCanonicalCommitmentDomain(t *testing.T) {
+	_, tx, doms := dualCalculatorTest(t)
+	logger := log.New()
+	pe := &parallelExecutor{txExecutor: txExecutor{doms: doms}}
+	progress := NewProgress(0, 0, 0, "test", logger)
+	rs := state.NewStateV3(doms, false, logger)
+	metrics := doms.Metrics()
+	metrics.Domains[kv.CommitmentDomain] = &kvmetrics.DomainIOMetrics{DbReadCount: 1}
+	metrics.Domains[kv.CommitmentBinDomain] = &kvmetrics.DomainIOMetrics{DbReadCount: 2}
+
+	progress.LogCommitments(rs, pe, 0, commitment.CommitProgress{}, canonicalCommitmentDomain(tx))
+	require.Equal(t, int64(1), progress.prevDomainMetrics.Domains[kv.CommitmentDomain].DbReadCount)
+	require.NotContains(t, progress.prevDomainMetrics.Domains, kv.CommitmentBinDomain)
+
+	tx.AggTx().(interface{ SetCanonicalCommitmentDomain(kv.Domain) }).SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	progress.LogCommitments(rs, pe, 0, commitment.CommitProgress{}, canonicalCommitmentDomain(tx))
+	require.Contains(t, progress.prevDomainMetrics.Domains, kv.CommitmentBinDomain)
+	require.Equal(t, int64(2), progress.prevDomainMetrics.Domains[kv.CommitmentBinDomain].DbReadCount)
 }

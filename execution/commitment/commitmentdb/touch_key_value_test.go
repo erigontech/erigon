@@ -24,12 +24,15 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
 func TestTouchKeyValueKeepsTheValueInModeUpdate(t *testing.T) {
-	sdc := NewSharedDomainsCommitmentContext(nil, commitment.ModeUpdate, t.TempDir(), commitment.TrieConfig{})
+	sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentDomain, commitment.ModeUpdate, t.TempDir(), commitment.TrieConfig{})
+	require.NoError(t, err)
+	defer sdc.Close()
 	addr := make([]byte, length.Addr)
 	addr[19] = 1
 	acc := accounts.Account{Nonce: 7, Balance: *uint256.NewInt(5), CodeHash: accounts.EmptyCodeHash}

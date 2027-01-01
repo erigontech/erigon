@@ -322,7 +322,7 @@ func (tx *tx) NewMemBatch(ioMetrics any) kv.TemporalMemBatch {
 }
 
 func (tx *tx) AggTx() any {
-	panic("not implemented")
+	return nil
 }
 
 func (tx *tx) Debug() kv.TemporalDebugTx {

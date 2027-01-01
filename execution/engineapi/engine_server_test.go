@@ -51,6 +51,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/kvcache"
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
@@ -63,6 +64,7 @@ import (
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 	"github.com/erigontech/erigon/node/direct"
 	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
@@ -511,8 +513,8 @@ func TestNewPayloadBuildsTheWitnessAfterTheEngineLock(t *testing.T) {
 
 	var validHash common.Hash
 	var freeInOnValid bool
-	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(blockHash common.Hash, _ *jsonrpc.ExecutionWitnessResult) {
-		validHash, freeInOnValid = blockHash, engineLockFree()
+	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(validated *engine_types.ExecutionPayload, _ *jsonrpc.ExecutionWitnessResult) {
+		validHash, freeInOnValid = validated.BlockHash, engineLockFree()
 	})
 	require.NoError(t, err)
 	require.Equal(t, engine_types.ValidStatus, status.Status)
@@ -536,7 +538,7 @@ func TestNewPayloadWaitsForReadinessWithoutTheEngineLock(t *testing.T) {
 		return true, nil
 	}
 
-	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(common.Hash, *jsonrpc.ExecutionWitnessResult) {})
+	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(*engine_types.ExecutionPayload, *jsonrpc.ExecutionWitnessResult) {})
 	require.NoError(t, err)
 	require.Equal(t, engine_types.ValidStatus, status.Status)
 	require.False(t, lockHeldInReady)
@@ -2316,6 +2318,27 @@ func TestGetPayloadBodiesByHashOmitsAnInvalidBlockStoredAfterItsValidation(t *te
 	}
 }
 
+func TestPBinPayloadWitnessFromHistory(t *testing.T) {
+	for _, dual := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dual=%t", dual), func(t *testing.T) {
+			commitmentflags.Restore(t)
+			statecfg.EnableHistoricalCommitment()
+			chain, err := execmoduletester.NewPBTAcceptanceChain(t, true, dual)
+			require.NoError(t, err)
+			m := chain.Tester
+			require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error { return rawdb.WriteDBCommitmentHistoryEnabled(tx, true) }))
+			require.NoError(t, m.InsertChain(chain.Chain))
+			srv := newEngineServerWithReorgDepth(t, m, m.ExecModule, 16)
+			srv.witnessBuilder = jsonrpc.NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
+			payload, err := engine_types.ExecutionPayloadFromBlock(chain.Chain.Blocks[1])
+			require.NoError(t, err)
+			witness, err := srv.payloadWitness(t.Context(), payload, nil)
+			require.NoError(t, err)
+			require.NotEmpty(t, witness.State)
+		})
+	}
+}
+
 // witnessChain is a committed genesis with a four-block chain of transfers and a three-block side fork on it, none of
 // them sent to the server yet.
 type witnessChain struct {
@@ -2360,8 +2383,8 @@ func (c *witnessChain) witness(block *types.Block) (*engine_types.PayloadStatus,
 	require.NoError(c.t, err)
 	var witness *jsonrpc.ExecutionWitnessResult
 	var witnessErr error
-	status, err := c.srv.newPayload(c.t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(blockHash common.Hash, built *jsonrpc.ExecutionWitnessResult) {
-		witness, witnessErr = c.srv.payloadWitness(c.t.Context(), blockHash, built)
+	status, err := c.srv.newPayload(c.t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) {
+		witness, witnessErr = c.srv.payloadWitness(c.t.Context(), payload, built)
 	})
 	require.NoError(c.t, err)
 	return status, witness, witnessErr
@@ -2433,9 +2456,9 @@ func TestNewPayloadWitnessSurvivesAnEvictionBeforeOnValid(t *testing.T) {
 	require.NoError(t, err)
 	var witness *jsonrpc.ExecutionWitnessResult
 	var witnessErr error
-	status, err := c.srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(blockHash common.Hash, built *jsonrpc.ExecutionWitnessResult) {
+	status, err := c.srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) {
 		c.dropCachedWitnesses()
-		witness, witnessErr = c.srv.payloadWitness(t.Context(), blockHash, built)
+		witness, witnessErr = c.srv.payloadWitness(t.Context(), payload, built)
 	})
 	require.NoError(t, err)
 	require.Equal(t, engine_types.ValidStatus, status.Status)
@@ -2530,7 +2553,7 @@ func TestNewPayloadWitnessAnswersSyncingWhenTheModuleIsBusy(t *testing.T) {
 	}
 
 	onValidCalled := false
-	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(common.Hash, *jsonrpc.ExecutionWitnessResult) { onValidCalled = true })
+	status, err := srv.newPayload(t.Context(), payload, nil, nil, nil, clparams.CapellaVersion, false, func(*engine_types.ExecutionPayload, *jsonrpc.ExecutionWitnessResult) { onValidCalled = true })
 	require.NoError(t, err)
 	require.Equal(t, engine_types.SyncingStatus, status.Status)
 	require.False(t, onValidCalled)

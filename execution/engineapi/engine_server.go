@@ -360,7 +360,7 @@ func invalidPayloadStatus(err error) *engine_types.PayloadStatus {
 func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.ExecutionPayload,
 	expectedBlobHashes []common.Hash, parentBeaconBlockRoot *common.Hash,
 	executionRequests []hexutil.Bytes, version clparams.StateVersion, allowMissingBlobHashes bool,
-	onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult),
+	onValid func(payload *engine_types.ExecutionPayload, witness *jsonrpc.ExecutionWitnessResult),
 ) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
 	defer func() { e.recordAnswer(answer) }()
@@ -607,7 +607,7 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 			}
 		}
 		if validated {
-			onValid(blockHash, witness.result)
+			onValid(req, witness.result)
 		}
 	}()
 	e.lock.Lock()

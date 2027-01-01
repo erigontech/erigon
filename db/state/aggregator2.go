@@ -30,11 +30,17 @@ type AggOpts struct { //nolint:gocritic
 	erigondbDomainStepsInFrozenFile uint64
 	referencesInCommitmentBranches  *bool // nil = leave global schema default untouched
 
-	genSaltIfNeed                  bool
-	sanityOldNaming                bool // prevent start directory with old file names
-	disableFsync                   bool // for tests speed
-	disableBranchCache             bool // for one-shot aggregators with no cross-block reuse (e.g. genesis)
-	skipFilesDBGapCheck            bool
+	genSaltIfNeed         bool
+	sanityOldNaming       bool // prevent start directory with old file names
+	disableFsync          bool // for tests speed
+	disableBranchCache    bool // for one-shot aggregators with no cross-block reuse (e.g. genesis)
+	skipFilesDBGapCheck   bool
+	skipPBinStateDBCheck  bool
+	ownCommitmentStopFile bool
+	// disableInterDomainDeps drops the accounts/storage -> commitment alignment for a
+	// directory that holds state files and no commitment yet, which is what the
+	// commitment rebuild reads from. Left on, every state file is invisible there.
+	disableInterDomainDeps         bool
 	buildsMissedAccessorsAfterOpen bool
 	btIndexInMem                   bool // see BtIndexInMem
 }
@@ -47,6 +53,14 @@ func New(dirs datadir.Dirs) AggOpts { //nolint:gocritic
 		sanityOldNaming: false,
 		disableFsync:    false,
 	}
+}
+
+func NewPBTStateAggregator(dirs datadir.Dirs, settings *ErigonDBSettings, logger log.Logger) AggOpts {
+	opts := New(dirs).Logger(logger).SkipFilesDBGapCheck().SkipPBinStateDBCheck().DisableInterDomainDeps()
+	if settings != nil {
+		opts = opts.WithErigonDBSettings(settings)
+	}
+	return opts
 }
 
 func NewTest(dirs datadir.Dirs) AggOpts { //nolint:gocritic
@@ -81,6 +95,8 @@ func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:go
 	a.branchCacheDisabled = opts.disableBranchCache
 	a.disableFsync = opts.disableFsync
 	a.skipFilesDBGapCheck = opts.skipFilesDBGapCheck
+	a.skipPBinStateDBCheck = opts.skipPBinStateDBCheck
+	a.ownCommitmentStopFile = opts.ownCommitmentStopFile
 	a.buildsMissedAccessorsAfterOpen = opts.buildsMissedAccessorsAfterOpen
 
 	a.savedSalt = salt
@@ -91,6 +107,11 @@ func (opts AggOpts) Open(ctx context.Context) (*Aggregator, error) { //nolint:go
 
 	if err := a.ConfigureDomains(); err != nil {
 		return nil, err
+	}
+	// After ConfigureDomains, which is what registers the dependencies, and before
+	// OpenFolder, which is what first reads them.
+	if opts.disableInterDomainDeps && a.checker != nil {
+		a.checker.DisableInterDomain()
 	}
 	if opts.btIndexInMem {
 		budget := newBtInMemBudget(estimate.TotalMemory())
@@ -133,7 +154,15 @@ func (opts AggOpts) GenSaltIfNeed(v bool) AggOpts { opts.genSaltIfNeed = v; retu
 func (opts AggOpts) Logger(l log.Logger) AggOpts  { opts.logger = l; return opts }          //nolint:gocritic
 func (opts AggOpts) DisableFsync() AggOpts        { opts.disableFsync = true; return opts } //nolint:gocritic
 
-func (opts AggOpts) SkipFilesDBGapCheck() AggOpts { opts.skipFilesDBGapCheck = true; return opts } //nolint:gocritic
+func (opts AggOpts) SkipFilesDBGapCheck() AggOpts  { opts.skipFilesDBGapCheck = true; return opts }  //nolint:gocritic
+func (opts AggOpts) SkipPBinStateDBCheck() AggOpts { opts.skipPBinStateDBCheck = true; return opts } //nolint:gocritic
+
+func (opts AggOpts) OwnCommitmentStopFile() AggOpts { opts.ownCommitmentStopFile = true; return opts } //nolint:gocritic
+
+func (opts AggOpts) DisableInterDomainDeps() AggOpts { //nolint:gocritic
+	opts.disableInterDomainDeps = true
+	return opts
+}
 
 // BuildsMissedAccessorsAfterOpen defers the files/DB gap check while accessors are missing: the caller runs BuildMissedAccessors, which checks after the build.
 func (opts AggOpts) BuildsMissedAccessorsAfterOpen() AggOpts { //nolint:gocritic

@@ -124,6 +124,9 @@ func NewTemporalMemBatch(tx kv.TemporalTx, db kv.RoDB, ioMetrics any) *TemporalM
 	}
 
 	for id, d := range aggTx.d {
+		if d == nil {
+			continue
+		}
 		sd.domainWriters[id] = d.NewWriter(db)
 	}
 
@@ -214,21 +217,16 @@ func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, 
 	return sd.putHistory(domain, common.ToBytesZeroCopy(k), nil, txNum, preval, sameTxNumUpdate)
 }
 
-// PutCommitmentBranchDiff writes a kv.CommitmentDomain entry with an explicit
-// diff target instead of domainWriters[kv.CommitmentDomain]'s own diff field.
-// The commitment domain has exactly one writer (the parallel commitment
-// calculator, one block at a time), so routing its diff this way needs no
-// lock against SetChangesetAccumulator, unlike DomainPut/DomainDel.
-func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
-	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, bytes.Clone(v), txNum)
+func (sd *TemporalMemBatch) PutCommitmentBranchDiff(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
+	sameTxNumUpdate := sd.putLatest(domain, k, bytes.Clone(v), txNum)
 	kb := common.ToBytesZeroCopy(k)
 	if sameTxNumUpdate {
-		return sd.domainWriters[kv.CommitmentDomain].addValue(kb, v, kv.Step(txNum/sd.stepSize))
+		return sd.domainWriters[domain].addValue(kb, v, kv.Step(txNum/sd.stepSize))
 	}
 	if len(v) == 0 {
-		return sd.domainWriters[kv.CommitmentDomain].DeleteWithPrevDiff(kb, txNum, preval, diff)
+		return sd.domainWriters[domain].DeleteWithPrevDiff(kb, txNum, preval, diff)
 	}
-	return sd.domainWriters[kv.CommitmentDomain].PutWithPrevDiff(kb, v, txNum, preval, diff)
+	return sd.domainWriters[domain].PutWithPrevDiff(kb, v, txNum, preval, diff)
 }
 
 func (sd *TemporalMemBatch) addPutMetrics(domain kv.Domain, puts int64, putKeySize, putValueSize int) {
@@ -264,7 +262,7 @@ func replaceLatest(old []dataWithTxNum, next dataWithTxNum, keepHistory bool) (u
 	return old[:1], false, valueSizeDelta
 }
 
-func (sd *TemporalMemBatch) PutOwnedCommitmentBranches(parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error {
+func (sd *TemporalMemBatch) PutOwnedCommitmentBranches(domain kv.Domain, parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error {
 	count := 0
 	for _, part := range parts {
 		count += len(part)
@@ -286,18 +284,17 @@ func (sd *TemporalMemBatch) PutOwnedCommitmentBranches(parts [][]commitment.Bran
 			}
 			written <- err
 		}()
-		err = sd.writeCommitmentOps(flat, sameTxNum, ready, txNum, diff)
+		err = sd.writeCommitmentOps(domain, flat, sameTxNum, ready, txNum, diff)
 	}()
-	putKeySize, putValueSize := sd.insertOwnedCommitmentBranches(flat, sameTxNum, make([]dataWithTxNum, count), txNum, ready)
+	putKeySize, putValueSize := sd.insertOwnedCommitmentBranches(domain, flat, sameTxNum, make([]dataWithTxNum, count), txNum, ready)
 	err := <-written
-	sd.addPutMetrics(kv.CommitmentDomain, int64(len(flat)), putKeySize, putValueSize)
+	sd.addPutMetrics(domain, int64(len(flat)), putKeySize, putValueSize)
 	return err
 }
 
 const commitmentWriteChunk = 8192
 
-func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(flat []*commitment.BranchDelta, sameTxNum []bool, versions []dataWithTxNum, txNum uint64, ready chan<- int) (putKeySize, putValueSize int) {
-	const domain = kv.CommitmentDomain
+func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(domain kv.Domain, flat []*commitment.BranchDelta, sameTxNum []bool, versions []dataWithTxNum, txNum uint64, ready chan<- int) (putKeySize, putValueSize int) {
 	defer close(ready)
 	sd.lockDomain(domain)
 	defer sd.unlockDomain(domain)
@@ -334,8 +331,8 @@ func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(flat []*commitment.Bra
 	return putKeySize, putValueSize
 }
 
-func (sd *TemporalMemBatch) writeCommitmentOps(flat []*commitment.BranchDelta, sameTxNum []bool, ready <-chan int, txNum uint64, diff *kv.DomainDiff) error {
-	writer := sd.domainWriters[kv.CommitmentDomain]
+func (sd *TemporalMemBatch) writeCommitmentOps(domain kv.Domain, flat []*commitment.BranchDelta, sameTxNum []bool, ready <-chan int, txNum uint64, diff *kv.DomainDiff) error {
+	writer := sd.domainWriters[domain]
 	step := kv.Step(txNum / sd.stepSize)
 	lo := 0
 	var err error
@@ -416,6 +413,13 @@ func (sd *TemporalMemBatch) putLatestLocked(domain kv.Domain, key string, valWit
 	}
 
 	return sameTxNumUpdate, putKeySize, putValueSize
+}
+
+func (sd *TemporalMemBatch) forgetCommitmentBranch(domain kv.Domain, key []byte) {
+	sh := &sd.latest[domain][shardIndex(domain, common.ToStringZeroCopy(key))]
+	sh.Lock()
+	delete(sh.m, string(key))
+	sh.Unlock()
 }
 
 func (sd *TemporalMemBatch) GetLatest(domain kv.Domain, key []byte) (v []byte, step kv.Step, ok bool) {
@@ -631,6 +635,9 @@ func (sd *TemporalMemBatch) GetChangesetAccumulator() *changeset.StateChangeSet 
 func (sd *TemporalMemBatch) SetChangesetAccumulator(acc *changeset.StateChangeSet) {
 	sd.currentChangesAccumulator = acc
 	for idx := range sd.domainWriters {
+		if sd.domainWriters[idx] == nil {
+			continue
+		}
 		if sd.currentChangesAccumulator == nil {
 			sd.domainWriters[idx].SetDiff(nil)
 		} else {
@@ -639,22 +646,20 @@ func (sd *TemporalMemBatch) SetChangesetAccumulator(acc *changeset.StateChangeSe
 	}
 }
 
-// SetCommitmentDiff redirects only the commitment writer's diff, leaving every
-// other domain writer pointed at the live accumulator.
-func (sd *TemporalMemBatch) SetCommitmentDiff(acc *changeset.StateChangeSet) {
+func (sd *TemporalMemBatch) SetCommitmentDiff(domain kv.Domain, acc *changeset.StateChangeSet) {
 	if acc == nil {
-		sd.domainWriters[kv.CommitmentDomain].SetDiff(nil)
+		sd.domainWriters[domain].SetDiff(nil)
 		return
 	}
-	sd.domainWriters[kv.CommitmentDomain].SetDiff(&acc.Diffs[kv.CommitmentDomain])
+	sd.domainWriters[domain].SetDiff(&acc.Diffs[domain])
 }
 
-func (sd *TemporalMemBatch) CommitmentDiff() *kv.DomainDiff {
-	return sd.domainWriters[kv.CommitmentDomain].Diff()
+func (sd *TemporalMemBatch) CommitmentDiff(domain kv.Domain) *kv.DomainDiff {
+	return sd.domainWriters[domain].Diff()
 }
 
-func (sd *TemporalMemBatch) SetCommitmentDiffRaw(d *kv.DomainDiff) {
-	sd.domainWriters[kv.CommitmentDomain].SetDiff(d)
+func (sd *TemporalMemBatch) SetCommitmentDiffRaw(domain kv.Domain, d *kv.DomainDiff) {
+	sd.domainWriters[domain].SetDiff(d)
 }
 
 func (sd *TemporalMemBatch) SavePastChangesetAccumulator(blockHash common.Hash, blockNumber uint64, acc *changeset.StateChangeSet) {
@@ -915,7 +920,9 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 			sd.pastDomainWriters[domain] = append(sd.pastDomainWriters[domain], writer.detach())
 		}
 		sd.pastDomainWriters[domain] = append(sd.pastDomainWriters[domain], other.pastDomainWriters[domain]...)
-		sd.pastDomainWriters[domain] = append(sd.pastDomainWriters[domain], other.domainWriters[domain])
+		if w := other.domainWriters[domain]; w != nil {
+			sd.pastDomainWriters[domain] = append(sd.pastDomainWriters[domain], w)
+		}
 		other.pastDomainWriters[domain] = nil
 		other.domainWriters[domain] = nil
 	}
@@ -1098,7 +1105,7 @@ func (sd *TemporalMemBatch) DetachBuffered() kv.BufferedWrites {
 	}
 	b := &bufferedWrites{iis: make([]*InvertedIndexBufferedWriter, 0, len(sd.iiWriters))}
 	for d, w := range sd.domainWriters {
-		if w != nil && kv.Domain(d) != kv.CommitmentDomain {
+		if w != nil && kv.Domain(d) != kv.CommitmentDomain && kv.Domain(d) != kv.CommitmentBinDomain {
 			b.domains[d] = []*DomainBufferedWriter{w.detach()}
 		}
 	}
@@ -1113,12 +1120,15 @@ func (sd *TemporalMemBatch) DetachBuffered() kv.BufferedWrites {
 // DetachCommitment is DetachBuffered for the commitment writes. Only the goroutine that writes them may call it, and
 // it must hold the lock that guards the commitment writer's diff.
 func (sd *TemporalMemBatch) DetachCommitment() kv.BufferedWrites {
-	w := sd.domainWriters[kv.CommitmentDomain]
-	if w == nil || sd.hasMergedWriters() {
+	if sd.domainWriters[kv.CommitmentDomain] == nil || sd.hasMergedWriters() {
 		return nil
 	}
 	b := &bufferedWrites{}
-	b.domains[kv.CommitmentDomain] = []*DomainBufferedWriter{w.detach()}
+	for _, domain := range [...]kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		if w := sd.domainWriters[domain]; w != nil {
+			b.domains[domain] = []*DomainBufferedWriter{w.detach()}
+		}
+	}
 	return b
 }
 

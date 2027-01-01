@@ -50,8 +50,11 @@ const (
 	problemUnsupportedMediaType = "/engine-api/errors/unsupported-media-type"
 	problemInvalidBody          = "/engine-api/errors/invalid-body"
 	problemInvalidAttributes    = "/engine-api/errors/invalid-attributes"
+	problemUnsupportedWitness   = "/engine-api/errors/unsupported-witness"
 	problemInternal             = "/engine-api/errors/internal"
 )
+
+var errSSZPBTWitnessUnsupported = errors.New("SSZ newPayload with witness is not supported for binary-trie payloads")
 
 func (e *EngineServer) SSZRESTHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -290,8 +293,8 @@ func (e *EngineServer) handleSSZNewPayloadWithWitness(w http.ResponseWriter, r *
 	}
 	var witness *jsonrpc.ExecutionWitnessResult
 	var witnessErr error
-	status, ok := e.sszNewPayload(w, r, forkName, version, func(blockHash common.Hash, built *jsonrpc.ExecutionWitnessResult) {
-		witness, witnessErr = e.payloadWitness(r.Context(), blockHash, built)
+	status, ok := e.sszNewPayload(w, r, forkName, version, func(payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) {
+		witness, witnessErr = e.payloadWitness(r.Context(), payload, built)
 	})
 	if !ok {
 		return
@@ -310,17 +313,21 @@ func (e *EngineServer) handleSSZNewPayloadWithWitness(w http.ResponseWriter, r *
 }
 
 // payloadWitness returns built when the validation built the witness; a concurrent build may have evicted it from the cache.
-func (e *EngineServer) payloadWitness(ctx context.Context, blockHash common.Hash, built *jsonrpc.ExecutionWitnessResult) (*jsonrpc.ExecutionWitnessResult, error) {
+func (e *EngineServer) payloadWitness(ctx context.Context, payload *engine_types.ExecutionPayload, built *jsonrpc.ExecutionWitnessResult) (*jsonrpc.ExecutionWitnessResult, error) {
 	if built != nil {
 		return built, nil
 	}
+	blockHash := payload.BlockHash
 	if witness, ok := e.payloadWitnesses.Get(blockHash); ok {
 		return witness, nil
 	}
 	// Without the payload's state held or its changesets kept, only commitment history can rebuild the witness.
 	witness, err := e.payloadWitnesses.BuildPayloadWitness(ctx, blockHash, func(ctx context.Context) (*jsonrpc.ExecutionWitnessResult, error) {
-		mode := "canonical"
-		return e.witnessBuilder.ExecutionWitness(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), &mode)
+		var mode *string
+		if !e.config.IsBinaryTrie(uint64(payload.Timestamp)) {
+			mode = new("canonical")
+		}
+		return e.witnessBuilder.ExecutionWitness(ctx, rpc.BlockNumberOrHashWithHash(blockHash, true), mode, nil)
 	})
 	if err != nil {
 		return nil, fmt.Errorf("payload witness unavailable: the payload's state is no longer held: %w", err)
@@ -329,7 +336,7 @@ func (e *EngineServer) payloadWitness(ctx context.Context, blockHash common.Hash
 }
 
 // sszNewPayload returns false once it has written an error response.
-func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, forkName string, version clparams.StateVersion, onValid func(blockHash common.Hash, witness *jsonrpc.ExecutionWitnessResult)) (*engine_types.PayloadStatus, bool) {
+func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, forkName string, version clparams.StateVersion, onValid func(payload *engine_types.ExecutionPayload, witness *jsonrpc.ExecutionWitnessResult)) (*engine_types.PayloadStatus, bool) {
 	if !checkSSZContentType(w, r) {
 		return nil, false
 	}
@@ -343,6 +350,10 @@ func (e *EngineServer) sszNewPayload(w http.ResponseWriter, r *http.Request, for
 		return nil, false
 	}
 	if !e.checkSSZForkTimestamp(w, forkName, uint64(payload.Timestamp)) {
+		return nil, false
+	}
+	if onValid != nil && e.config.IsBinaryTrie(uint64(payload.Timestamp)) {
+		writeProblem(w, http.StatusNotImplemented, problemUnsupportedWitness, errSSZPBTWitnessUnsupported.Error())
 		return nil, false
 	}
 	var status *engine_types.PayloadStatus

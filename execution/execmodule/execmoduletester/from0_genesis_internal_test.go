@@ -30,11 +30,9 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/stagedsync"
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
@@ -43,7 +41,6 @@ import (
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
-	"github.com/erigontech/erigon/execution/vm"
 )
 
 // Verifies the bug is fixed on the ResetExec → SeekCommitment → ExecV3
@@ -183,34 +180,6 @@ func TestFromZero_AuraGenesisEmptyZeroAddressRetained(t *testing.T) {
 	require.NotEmpty(t, readZero(), "re-exec from 0 must keep the empty zero-address account")
 }
 
-// setupOfflineExec rebuilds the exec-stage cfg directly (execmoduletester's own
-// copy is buried in emt.Sync) and locks the offline-execution writers like the
-// integration tool does, so periodic snapshot retiring doesn't fight the re-exec.
-func setupOfflineExec(emt *ExecModuleTester, batchSize datasize.ByteSize, badBlockHalt bool) stagedsync.ExecuteBlockCfg {
-	cfg := stagedsync.StageExecuteBlocksCfg(
-		emt.DB,
-		emt.cfg.Prune,
-		batchSize,
-		emt.ChainConfig,
-		emt.Engine,
-		&vm.Config{},
-		emt.Notifications,
-		emt.cfg.StateStream,
-		badBlockHalt,
-		emt.Dirs,
-		emt.BlockReader,
-		emt.cfg.Genesis,
-		emt.cfg.Sync,
-		exec.NewBlockReadAheader(),
-	)
-	if agg, ok := emt.DB.(dbstate.HasAgg); ok {
-		if aggT, okT := agg.Agg().(*dbstate.Aggregator); okT {
-			aggT.PresetOfflineExecution()
-		}
-	}
-	return cfg
-}
-
 // reExecViaIntegrationPath drives execution the way cmd/integration/commands/
 // stages.go does: SpawnExecuteBlocksStage one batch per rwtx and per
 // SharedDomains, each committed with doms.Commit. This bypasses the engine
@@ -220,55 +189,7 @@ func setupOfflineExec(emt *ExecModuleTester, batchSize datasize.ByteSize, badBlo
 func reExecViaIntegrationPath(t *testing.T, ctx context.Context, emt *ExecModuleTester, toBlock uint64, batchSize datasize.ByteSize, badBlockHalt bool, logger log.Logger) error {
 	t.Helper()
 
-	cfg := setupOfflineExec(emt, batchSize, badBlockHalt)
-
-	for {
-		progress, err := execOneBatch(ctx, emt, cfg, toBlock, logger)
-		if err != nil {
-			return err
-		}
-		if progress >= toBlock {
-			return nil
-		}
-	}
-}
-
-// execOneBatch runs a single batch in its own rwtx and its own SharedDomains
-// (a fresh one per call avoids reusing a committed, spent one — same as the
-// integration tool). doms.Commit commits the tx and refreshes the BranchCache.
-// Returns the Execution stage progress after the batch.
-func execOneBatch(ctx context.Context, emt *ExecModuleTester, cfg stagedsync.ExecuteBlockCfg, toBlock uint64, logger log.Logger) (uint64, error) {
-	tx, err := emt.DB.BeginTemporalRw(ctx)
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	doms, err := execctx.NewSharedDomains(ctx, tx, logger)
-	if err != nil {
-		return 0, err
-	}
-	defer doms.Close()
-	doms.SetInMemHistoryReads(false)
-
-	s, err := emt.Sync.StageState(stages.Execution, tx, true, false)
-	if err != nil {
-		return 0, err
-	}
-
-	err = stagedsync.SpawnExecuteBlocksStage(s, emt.Sync, doms, tx, toBlock, ctx, cfg, logger)
-	if err != nil && !stagedsync.IsOnlyLoopExhausted(err) {
-		return 0, err
-	}
-
-	progress, err := stages.GetStageProgress(tx, stages.Execution)
-	if err != nil {
-		return 0, err
-	}
-	if err := doms.Commit(ctx, tx); err != nil {
-		return 0, err
-	}
-	return progress, nil
+	return emt.reExecuteTo(ctx, toBlock, setupOfflineExec(emt, batchSize, badBlockHalt), logger)
 }
 
 // TestFromZero_BranchCacheCoherentAcrossBatches pins the fix for the chiado

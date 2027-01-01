@@ -46,6 +46,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -628,11 +629,11 @@ func TestSetEthConfigLegacyDatadirWarningsRespectSnapshotDownloads(t *testing.T)
 
 func runSetCommitmentV3(t *testing.T, dirs datadir.Dirs, chain string, logger log.Logger, args ...string) bool {
 	t.Helper()
-	flag := ExperimentalCommitmentV3Flag
+	flag, bin := ExperimentalCommitmentV3Flag, ExperimentalBinCommitmentFlag
 	chainTomlURL := SnapChainTomlURLFlag
 	p2pManifest := SnapP2PManifestFlag
 	app := &cli.Command{
-		Flags: []cli.Flag{&flag, &chainTomlURL, &p2pManifest},
+		Flags: []cli.Flag{&flag, &bin, &chainTomlURL, &p2pManifest},
 		Action: func(_ context.Context, cmd *cli.Command) error {
 			snCfg := ethconfig.BlocksFreezing{ChainTomlURL: cmd.String(SnapChainTomlURLFlag.Name), P2PManifest: cmd.Bool(SnapP2PManifestFlag.Name)}
 			setCommitmentV3(cmd, dirs, chain, logger, snCfg)
@@ -677,6 +678,68 @@ func TestSetCommitmentV3FollowsDatadir(t *testing.T) {
 	t.Setenv("ERIGON_COMMITMENT_V3", "false")
 	statecfg.SetCommitmentV3(false)
 	require.False(t, runSetCommitmentV3(t, v3Dirs, "mainnet", log.Root()), "ERIGON_COMMITMENT_V3=false must not be switched by the datadir")
+}
+
+func TestSetCommitmentV3PBTWithoutFiles(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	for _, variant := range []string{dbstate.TrieVariantBin, dbstate.TrieVariantHexBin} {
+		t.Run(variant, func(t *testing.T) {
+			want := variant == dbstate.TrieVariantHexBin
+			t.Cleanup(statecfg.SetCommitmentV3(!want))
+			key := commitment.KeyCommitmentState
+			if want {
+				key = commitment.KeyCommitmentV3State
+			}
+			dirs := datadirWithState(t, key)
+			require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{TrieVariant: &variant}))
+			t.Run("default", func(t *testing.T) {
+				v3, found, _, err := SetCommitmentV3FromFiles(dirs)
+				require.NoError(t, err)
+				require.False(t, found)
+				require.Equal(t, want, v3)
+				require.Equal(t, want, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
+				db := mdbx.New(dbcfg.ChainDB, log.Root()).Path(dirs.Chaindata).MustOpen()
+				defer db.Close()
+				require.NoError(t, dbstate.CheckChaindataTrie(t.Context(), db, dirs))
+			})
+			t.Setenv("COMMITMENT_V3", fmt.Sprint(!want))
+			_, _, _, err := SetCommitmentV3FromFiles(dirs)
+			require.ErrorContains(t, err, "trie_variant")
+			t.Setenv("COMMITMENT_V3", fmt.Sprint(want))
+			v3, _, name, err := SetCommitmentV3FromFiles(dirs)
+			require.NoError(t, err)
+			require.Equal(t, want, v3)
+			require.Equal(t, "COMMITMENT_V3", name)
+		})
+	}
+}
+
+func TestSetCommitmentV3PBTFlag(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	if variant := os.Getenv("ERIGON_TEST_PBT_VARIANT"); variant != "" {
+		dirs := datadirWith(t)
+		args := []string{"--" + ExperimentalBinCommitmentFlag.Name}
+		if variant != "fresh" {
+			require.NoError(t, dbstate.WriteErigonDBSettings(dirs, &dbstate.ErigonDBSettings{TrieVariant: &variant}))
+			args = nil
+		}
+		args = append(args, fmt.Sprintf("--%s=%t", ExperimentalCommitmentV3Flag.Name, variant != dbstate.TrieVariantHexBin))
+		runSetCommitmentV3(t, dirs, "mainnet", log.Root(), args...)
+		return
+	}
+	t.Run("default", func(t *testing.T) {
+		require.False(t, runSetCommitmentV3(t, datadirWith(t), "mainnet", log.Root(), "--"+ExperimentalBinCommitmentFlag.Name))
+	})
+	for _, variant := range []string{"fresh", dbstate.TrieVariantBin, dbstate.TrieVariantHexBin} {
+		t.Run(variant, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetCommitmentV3PBTFlag$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_PBT_VARIANT="+variant)
+			output, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			require.Contains(t, string(output), "trie_variant")
+		})
+	}
 }
 
 func TestSetCommitmentV3WarnsOnLegacyDatadir(t *testing.T) {

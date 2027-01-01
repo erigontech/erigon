@@ -86,3 +86,13 @@ func EmitTouchedAsOf(ws WriteSetView, view *VersionMapView, updates *commitment.
 	}
 	return view.Err()
 }
+
+func (view *VersionMapView) BinFeedAccount(addr accounts.Address, u *commitment.Update) commitment.PBinFeedAccount {
+	address := addr.Value()
+	code, written := view.GetCode(addr)
+	return commitment.PBinFeedAccount{
+		Address: address[:], Exists: u.Flags != commitment.DeleteUpdate, Wiped: u.DeleteStorageSubtree,
+		Balance: u.Balance, Nonce: u.Nonce, CodeHash: u.CodeHash,
+		Code: code, CodeWritten: written,
+	}
+}

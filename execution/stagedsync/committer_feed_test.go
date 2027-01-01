@@ -298,7 +298,7 @@ func computeAheadRoot(t *testing.T, wantFeed bool) []byte {
 	if wantFeed {
 		require.Len(t, cc.branchPrefetch.work, queued, "compute-ahead leaves queued walks to the workers like a block compute, and queues nothing the BAL request already queued")
 	}
-	return rh
+	return rh.canonicalRoot
 }
 
 func TestHashBALKeysSkipsReadOnlyAccounts(t *testing.T) {
@@ -351,8 +351,9 @@ func TestAccumulateTouchedQueuesSlotWithoutBAL(t *testing.T) {
 	cc.accumulateTouched(ws, nil)
 	require.Len(t, p.work, 2)
 	hash := crypto.Keccak256Hash(addr[:])
-	require.Equal(t, prefetchItem{account: hash}, <-p.work)
-	require.Equal(t, prefetchItem{account: hash, slot: crypto.Keccak256Hash(slot[:]), storage: true}, <-p.work)
+	slotHash := crypto.Keccak256Hash(slot[:])
+	require.Equal(t, prefetchKey(hash[:], nil), <-p.work)
+	require.Equal(t, prefetchKey(hash[:], slotHash[:]), <-p.work)
 	cc.accumulateTouched(ws, nil)
 	require.Empty(t, p.work)
 }

@@ -24,9 +24,13 @@ import (
 	"sync"
 	"sync/atomic"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 const (
@@ -37,9 +41,15 @@ const (
 )
 
 type prefetchItem struct {
-	account [32]byte
-	slot    [32]byte
-	storage bool
+	key  [eip8297.StorageKeyLength]byte
+	size uint8
+}
+
+func prefetchKey(key, slot []byte) prefetchItem {
+	var it prefetchItem
+	n := copy(it.key[:], key)
+	it.size = uint8(n + copy(it.key[n:], slot))
+	return it
 }
 
 type prefetchedRecord struct {
@@ -49,7 +59,18 @@ type prefetchedRecord struct {
 }
 
 func (r prefetchedRecord) size(key string) int64 {
-	return int64(len(key) + len(r.data))
+	size := len(key) + len(r.data)
+	if r.refs != nil {
+		size += 32 * len(r.refs.Refs)
+		for _, prefix := range r.refs.Prefixes {
+			size += len(prefix)
+		}
+		for i := range r.refs.PBinInternal {
+			ref := &r.refs.PBinInternal[i]
+			size += 3*2 + len(ref.Left) + len(ref.Right) + len(ref.Hash) + len(ref.Prefix)
+		}
+	}
+	return int64(size)
 }
 
 type prefetchedShard struct {
@@ -60,12 +81,14 @@ type prefetchedShard struct {
 type branchPrefetcher struct {
 	spareQueue chan chan prefetchItem
 
-	work   chan prefetchItem
-	stop   chan struct{}
-	wg     sync.WaitGroup
-	seed   maphash.Seed
-	shards [branchPrefetchShards]prefetchedShard
-	bytes  atomic.Int64
+	bin       *branchPrefetcher
+	binDomain kv.Domain
+	work      chan prefetchItem
+	stop      chan struct{}
+	wg        sync.WaitGroup
+	seed      maphash.Seed
+	shards    [branchPrefetchShards]prefetchedShard
+	bytes     *atomic.Int64
 
 	dropped atomic.Uint64
 }
@@ -90,7 +113,7 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB, spareQueue cha
 }
 
 func newPrefetchRecords() *branchPrefetcher {
-	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{})}
+	p := &branchPrefetcher{seed: maphash.MakeSeed(), stop: make(chan struct{}), bytes: new(atomic.Int64)}
 	for i := range p.shards {
 		p.shards[i].records = make(map[string]prefetchedRecord)
 	}
@@ -108,6 +131,46 @@ func (p *branchPrefetcher) add(it prefetchItem) {
 	case p.work <- it:
 	default:
 		p.dropped.Add(1)
+	}
+}
+
+func (p *branchPrefetcher) addBinaryKey(key []byte) {
+	p.add(prefetchKey(key, nil))
+}
+
+func (p *branchPrefetcher) addBinaryAccount(address []byte) {
+	key := eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey)
+	p.addBinaryKey(key)
+	key[len(key)-1] = eip8297.CodeHashLeafKey
+	p.addBinaryKey(key)
+	key[len(key)-1] = eip8297.DelegationLeafKey
+	p.addBinaryKey(key)
+}
+
+func (p *branchPrefetcher) addBinaryBAL(bal types.BlockAccessList) {
+	var keys eip8297.DigestCache
+	for i := range bal {
+		ac := &bal[i]
+		if len(ac.BalanceChanges)+len(ac.NonceChanges)+len(ac.CodeChanges)+len(ac.StorageChanges) == 0 {
+			continue
+		}
+		p.addBinaryAccount(ac.Address[:])
+		var latest *types.CodeChange
+		for _, change := range ac.CodeChanges {
+			if change != nil && (latest == nil || change.Index > latest.Index) {
+				latest = change
+			}
+		}
+		if latest != nil {
+			hash := crypto.Keccak256Hash(latest.Bytecode)
+			for i := range (len(latest.Bytecode) + eip8297.ChunkDataLen - 1) / eip8297.ChunkDataLen {
+				p.addBinaryKey(eip8297.TreeKeyCodeChunk(hash, i))
+			}
+		}
+		for _, sc := range ac.StorageChanges {
+			slot := sc.Slot.Value()
+			p.addBinaryKey(keys.StorageKey(ac.Address[:], slot[:]))
+		}
 	}
 }
 
@@ -149,7 +212,10 @@ func (p *branchPrefetcher) get(key []byte) ([]byte, kv.Step, bool) {
 
 func (p *branchPrefetcher) leafRefs(key, data []byte) *commitment.LeafRefs {
 	r, ok := p.lookup(key)
-	if !ok || len(r.data) != len(data) || &r.data[0] != &data[0] {
+	if !ok || r.refs == nil || len(data) == 0 || len(r.data) != len(data) {
+		return nil
+	}
+	if &r.data[0] != &data[0] && (len(r.refs.PBinInternal) == 0 || !bytes.Equal(r.data, data)) {
 		return nil
 	}
 	return r.refs
@@ -168,11 +234,16 @@ func (p *branchPrefetcher) put(key, data []byte, step kv.Step, refs *pathLeafRef
 		return old.data
 	}
 	r := prefetchedRecord{data: data, step: step}
+	if refs == nil {
+		r.refs = pbt.ComputeLeafRefs(key, data)
+	}
 	s.records[string(key)] = r
 	p.bytes.Add(r.size(string(key)))
 	s.mu.Unlock()
-	if n := refs.add(key, data); n > 0 {
-		p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
+	if refs != nil {
+		if n := refs.add(key, data); n > 0 {
+			p.bytes.Add(int64(32 * n)) // charged now, so the cap counts hashes that set publishes later
+		}
 	}
 	return data
 }
@@ -229,28 +300,30 @@ func (p *branchPrefetcher) run(ctx context.Context, db kv.TemporalRoDB) {
 		if err != nil {
 			continue
 		}
-		read := func(key []byte) []byte {
-			if data, _, ok := p.get(key); ok {
-				return data
+		read := func(records *branchPrefetcher, domain kv.Domain, batch *pathLeafRefs) func([]byte) []byte {
+			return func(key []byte) []byte {
+				if data, _, ok := records.get(key); ok {
+					return data
+				}
+				data, step, err := tx.GetLatest(domain, key, kv.GetLatestOptions{})
+				if err != nil {
+					return nil
+				}
+				return records.put(key, data, step, batch)
 			}
-			data, step, err := tx.GetLatest(kv.CommitmentDomain, key, kv.GetLatestOptions{})
-			if err != nil {
-				return nil
-			}
-			return p.put(key, data, step, &refs)
 		}
-		p.walkChunk(it, read, &refs)
+		p.walkChunk(it, read(p, kv.CommitmentDomain, &refs), read(p.bin, p.binDomain, nil), &refs)
 		tx.Rollback()
 	}
 }
 
-func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []byte, refs *pathLeafRefs) {
-	it.touch(read)
+func (p *branchPrefetcher) walkChunk(it prefetchItem, read, readBin func(key []byte) []byte, refs *pathLeafRefs) {
+	it.touch(read, readBin)
 	refs.set(p)
 	for range branchPrefetchPerTx - 1 {
 		select {
 		case next := <-p.work:
-			next.touch(read)
+			next.touch(read, readBin)
 			refs.set(p)
 		default:
 			return
@@ -258,10 +331,13 @@ func (p *branchPrefetcher) walkChunk(it prefetchItem, read func(key []byte) []by
 	}
 }
 
-func (it *prefetchItem) touch(read func(key []byte) []byte) {
-	var slot []byte
-	if it.storage {
-		slot = it.slot[:]
+func (it *prefetchItem) touch(read, readBin func(key []byte) []byte) {
+	switch it.size {
+	case 32:
+		v3.PrefetchPath(read, it.key[:32], nil)
+	case 64:
+		v3.PrefetchPath(read, it.key[:32], it.key[32:64])
+	default:
+		pbt.PrefetchPath(readBin, it.key[:it.size])
 	}
-	v3.PrefetchPath(read, it.account[:], slot)
 }

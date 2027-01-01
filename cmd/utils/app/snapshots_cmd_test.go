@@ -2031,6 +2031,15 @@ func Test_removeAccessorsForRebuild(t *testing.T) {
 	confirmExist(t, dataTorrent)
 }
 
+func TestCommitmentStateTypesFullyRemovedPerDomain(t *testing.T) {
+	hex := snaptype.FileInfo{Path: "v1.0-commitment.0-1.kv", TypeString: kv.CommitmentDomain.String()}
+	bin := snaptype.FileInfo{Path: "v1.0-commitment-bin.0-1.kv", TypeString: kv.CommitmentBinDomain.String()}
+	files := []commitmentStateFile{{file: hex}, {file: bin}}
+	require.Equal(t, []string{kv.CommitmentBinDomain.String()}, commitmentStateTypesFullyRemoved(files, map[string]snaptype.FileInfo{bin.Path: bin}))
+	require.Empty(t, commitmentStateTypesFullyRemoved(files, map[string]snaptype.FileInfo{}))
+	require.Equal(t, []string{kv.CommitmentDomain.String(), kv.CommitmentBinDomain.String()}, commitmentStateTypesFullyRemoved(files, map[string]snaptype.FileInfo{hex.Path: hex, bin.Path: bin}))
+}
+
 func TestCheckCommitmentFileHasRoot_Bt(t *testing.T) {
 	for name, c := range map[string]struct {
 		keys     []string

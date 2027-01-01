@@ -56,6 +56,8 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/internal/commitmenttest"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures"
+	"github.com/erigontech/erigon/internal/commitmenttest/pbtstate"
 )
 
 func nonceBalanceWrites(addr accounts.Address, nonce uint64, bal uint256.Int) *state.WriteSet {
@@ -111,6 +113,143 @@ func recordTx(vm *state.VersionMap, blockNum uint64, blockHash common.Hash, txNu
 		writes = state.NewVersionMapWriteView(ws, vm, txIdx)
 	}
 	return &txResult{blockNum: blockNum, blockHash: blockHash, txNum: txNum, rules: rules, writes: writes, versionMap: vm}
+}
+
+type domainStepFrontierTx struct {
+	kv.TemporalTx
+	frontiers map[kv.Domain]kv.Step
+}
+
+func (tx *domainStepFrontierTx) StepsInFiles(domains ...kv.Domain) kv.Step {
+	if len(domains) == 0 {
+		return 0
+	}
+	return tx.frontiers[domains[0]]
+}
+
+func TestSharedDomainsStepEdgeUsesDomainFrontier(t *testing.T) {
+	_, tx, doms := setupStepTest(t)
+	frontierTx := &domainStepFrontierTx{
+		TemporalTx: tx,
+		frontiers: map[kv.Domain]kv.Step{
+			kv.CommitmentDomain:    0,
+			kv.CommitmentBinDomain: 1,
+		},
+	}
+
+	require.True(t, doms.IsUnfrozenStepEdge(frontierTx, kv.CommitmentDomain, 15))
+	require.False(t, doms.IsUnfrozenStepEdge(frontierTx, kv.CommitmentBinDomain, 15))
+	require.False(t, doms.IsUnfrozenStepEdge(frontierTx, kv.CommitmentDomain, 14))
+}
+
+func TestHandleMessage_StepBoundaryCheckpointBothCommitmentDomains(t *testing.T) {
+	ctx := context.Background()
+	db, tx, doms := dualCalculatorTest(t)
+	cc, out := newAheadCalculator(t, doms, db, 1<<62)
+	vm := newRawViewVM(1)
+	addr := accounts.InternAddress(common.Address{0x42})
+	addrBytes := addr.Value()
+	for txNum := uint64(1); txNum <= 20; txNum++ {
+		balance := *uint256.NewInt(txNum * 1000)
+		account := accounts.Account{Nonce: txNum, Balance: balance, CodeHash: accounts.EmptyCodeHash}
+		encoded := accounts.SerialiseV3(&account)
+		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes[:], encoded, txNum, nil))
+		blockNum := uint64(1)
+		if txNum > 10 {
+			blockNum = 2
+		}
+		cc.handleMessage(ctx, recordTx(vm, blockNum, common.Hash{}, txNum, &chain.Rules{}, nonceBalanceWrites(addr, txNum, balance)))
+	}
+	require.Empty(t, out)
+	require.NoError(t, doms.Flush(ctx, tx))
+	require.NoError(t, commitmenttest.ValidateEngineIdentityFromTx(tx, kv.CommitmentBinDomain))
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		key := commitment.KeyCommitmentState
+		if domain == kv.CommitmentDomain {
+			key = commitment.KeyCommitmentV3State
+		}
+		stateBlob, _, err := doms.GetLatest(domain, tx, key)
+		require.NoError(t, err)
+		require.NotEmpty(t, stateBlob, "domain %s commitment state", domain)
+		var gotTxNum, gotBlockNum uint64
+		if domain == kv.CommitmentBinDomain {
+			require.NoError(t, commitmenttest.ValidateEngineStateBlob(stateBlob))
+			gotTxNum, gotBlockNum = commitmentdb.DecodeTxBlockNums(stateBlob)
+		} else {
+			gotTxNum, gotBlockNum = stateTxBlockNums(t, stateBlob)
+		}
+		require.Equal(t, uint64(15), gotTxNum, "domain %s checkpoint", domain)
+		require.Equal(t, uint64(2), gotBlockNum, "domain %s checkpoint", domain)
+	}
+
+	accountAtEdge, ok, err := doms.GetAsOf(kv.AccountsDomain, addrBytes[:], 16)
+	require.NoError(t, err)
+	require.True(t, ok)
+	var expected accounts.Account
+	expected.Nonce = 15
+	expected.Balance = *uint256.NewInt(15 * 1000)
+	expected.CodeHash = accounts.EmptyCodeHash
+	require.Equal(t, accounts.SerialiseV3(&expected), accountAtEdge)
+}
+
+func TestHandleMessage_StepBoundaryBinFeedUsesPendingState(t *testing.T) {
+	ctx := context.Background()
+	db, tx, doms := dualCalculatorTest(t)
+	cc, out := newAheadCalculator(t, doms, db, 1<<62)
+
+	addr := accounts.InternAddress(common.Address{0x43})
+	address := addr.Value()
+	oldCode := accounts.NewCode([]byte{0x60, 0x01})
+	oldAccount := accounts.Account{Nonce: 1, Balance: *uint256.NewInt(1), CodeHash: oldCode.Hash}
+	require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, address[:], accounts.SerialiseV3(&oldAccount), 0, nil))
+	require.NoError(t, doms.DomainPut(kv.CodeDomain, tx, address[:], oldCode.Bytes, 0, nil))
+
+	newBalance := *uint256.NewInt(9)
+	newCode := accounts.NewCode([]byte{0x60, 0x02})
+	slot := common.Hash{0x24}
+	require.NoError(t, doms.DomainPut(kv.StorageDomain, tx, append(address[:], slot[:]...), []byte{1}, 0, nil))
+	v := state.Version{}
+	writes := newWS().bal(addr, v, newBalance).code(addr, v, newCode).codeHash(addr, v, newCode.Hash).stor(addr, accounts.InternKey(slot), v, *uint256.NewInt(42)).build()
+	cc.handleMessage(ctx, recordTx(newRawViewVM(15), 1, common.Hash{}, 15, &chain.Rules{}, writes))
+	require.Empty(t, out)
+	feed := cc.binFeed
+	require.Len(t, feed.Accounts, 1, "step-boundary bin feed must include the pending account")
+	require.Equal(t, newCode.Bytes, feed.Accounts[0].Code, "step-boundary bin feed must include pending code")
+	require.Equal(t, common.Hash(newCode.Hash.Value()), feed.Accounts[0].CodeHash)
+	require.Equal(t, []commitment.PBinFeedSlot{{Key: slot[:], Value: []byte{42}}}, feed.Accounts[0].Slots)
+	want := pbtfixtures.StateRoot(pbtstate.EmbedState([][]pbtstate.State{{{Address: address[:], Nonce: 1, Balance: newBalance, Code: newCode.Bytes, Slots: map[string][]byte{string(slot[:]): {42}}}}}))
+	got, err := doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
+	require.NoError(t, err)
+	require.Equal(t, want[:], got, "step-boundary bin root must include pending balance")
+}
+
+func TestReadCommitmentBlockFromDBUsesCanonicalVariantState(t *testing.T) {
+	db, tx, doms := dualCalculatorTest(t)
+	root := common.Hash{1}
+	hexState, err := commitment.EncodeCommitmentV3State(root[:], 7, 10)
+	require.NoError(t, err)
+	binState, err := commitmentdb.NewCommitmentState(15, 9, nil).Encode()
+	require.NoError(t, err)
+	require.NoError(t, doms.DomainPut(kv.CommitmentDomain, tx, commitment.KeyCommitmentV3State, hexState, 10, nil))
+	require.NoError(t, doms.DomainPut(kv.CommitmentBinDomain, tx, commitment.KeyCommitmentState, binState, 10, nil))
+	tx.AggTx().(interface{ SetCanonicalCommitmentDomain(kv.Domain) }).SetCanonicalCommitmentDomain(kv.CommitmentDomain)
+	require.NoError(t, doms.Flush(t.Context(), tx))
+	require.NoError(t, tx.Commit())
+	require.Equal(t, uint64(7), readCommitmentBlockFromDB(t.Context(), db))
+
+	tx2, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx2.Rollback()
+	doms2, err := execctx.NewSharedDomains(t.Context(), tx2, log.New(), execctx.WithoutCommitmentSeek())
+	require.NoError(t, err)
+	binState, err = commitmentdb.NewCommitmentState(21, 12, nil).Encode()
+	require.NoError(t, err)
+	require.NoError(t, doms2.DomainPut(kv.CommitmentBinDomain, tx2, commitment.KeyCommitmentState, binState, 12, nil))
+	tx2.AggTx().(interface{ SetCanonicalCommitmentDomain(kv.Domain) }).SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	require.NoError(t, doms2.Flush(t.Context(), tx2))
+	require.NoError(t, tx2.Commit())
+	doms2.Close()
+	require.Equal(t, uint64(12), readCommitmentBlockFromDB(t.Context(), db))
 }
 
 // A step edge inside an unfinished block must already have a commitment

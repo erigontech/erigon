@@ -17,6 +17,7 @@
 package recsplit
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -398,6 +399,28 @@ func TestTwoLayerIndex(t *testing.T) {
 	})
 }
 
+func TestCanceledBuildDoesNotPublish(t *testing.T) {
+	for _, workers := range []int{1, 2} {
+		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "index")
+			salt := uint32(1)
+			rs, err := NewRecSplit(RecSplitArgs{
+				KeyCount: 1, BucketSize: 100, LeafSize: 8, Workers: workers,
+				IndexFile: path, TmpDir: dir, Salt: &salt, NoFsync: true,
+			}, log.New())
+			require.NoError(t, err)
+			defer rs.Close()
+			require.NoError(t, rs.AddKey([]byte("key"), 17))
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			err = rs.Build(ctx)
+			require.ErrorIs(t, err, context.Canceled, "wrote %d of %d keys", rs.bucketSizeAcc[len(rs.bucketSizeAcc)-1], rs.keysAdded)
+			require.NoFileExists(t, path)
+		})
+	}
+}
+
 func TestIndexLookupParallel(t *testing.T) {
 	logger := log.New()
 	tmpDir := t.TempDir()
@@ -467,11 +490,11 @@ func TestParallelMatchesSequential(t *testing.T) {
 		return h.Sum(nil)
 	}
 
-	build := func(workers int, indexFile string) {
+	build := func(workers, bucketSize int, indexFile string) {
 		t.Helper()
 		rs, err := NewRecSplit(RecSplitArgs{
 			KeyCount:   N,
-			BucketSize: 100,
+			BucketSize: bucketSize,
 			Salt:       &salt,
 			TmpDir:     tmpDir,
 			IndexFile:  indexFile,
@@ -487,17 +510,17 @@ func TestParallelMatchesSequential(t *testing.T) {
 		require.NoError(t, rs.Build(t.Context()))
 	}
 
-	seqFile := filepath.Join(tmpDir, "seq.idx")
-	build(1, seqFile)
-	seqSum := fileChecksum(seqFile)
-
-	for _, workers := range []int{2, 4, 8} {
-		t.Run(fmt.Sprintf("workers=%d", workers), func(t *testing.T) {
-			parFile := filepath.Join(tmpDir, fmt.Sprintf("par_w%d.idx", workers))
-			build(workers, parFile)
-			assert.Equal(t, seqSum, fileChecksum(parFile),
-				"parallel (workers=%d) index file differs from sequential", workers)
-		})
+	for _, size := range []int{100, 2} {
+		seqFile := filepath.Join(tmpDir, fmt.Sprintf("seq_%d.idx", size))
+		build(1, size, seqFile)
+		seqSum := fileChecksum(seqFile)
+		for _, workers := range []int{2, 4, 8} {
+			t.Run(fmt.Sprintf("size=%d/workers=%d", size, workers), func(t *testing.T) {
+				parFile := filepath.Join(t.TempDir(), "par.idx")
+				build(workers, size, parFile)
+				assert.Equal(t, seqSum, fileChecksum(parFile))
+			})
+		}
 	}
 }
 

@@ -127,6 +127,116 @@ func TestDeserializeNilValue(t *testing.T) {
 	require.Equal(t, []byte{}, deserialized[2].Value)
 }
 
+func TestStateChangeSetFramingRoundTrip(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	hash := common.Hash{1}
+	var changes, binaryChanges changeset.StateChangeSet
+	changes.Diffs[kv.AccountsDomain].DomainUpdate([]byte("account"), 3, []byte("previous"))
+	binaryChanges.Diffs[kv.CommitmentBinDomain].DomainUpdate([]byte("branch"), 3, []byte("root"))
+	require.NoError(t, changeset.WriteDiffSet(tx, 1, hash, &changes))
+	key := append(dbutils.BlockBodyKey(1, hash), make([]byte, 8)...)
+	raw, err := tx.GetOne(kv.ChangeSets3, key)
+	require.NoError(t, err)
+	var legacy []byte
+	for i := range kv.CommitmentBinDomain {
+		legacy = append(legacy, frameDiffDomains(changeset.SerializeDiffSet(changes.Diffs[i].GetDiffSet(), nil))...)
+	}
+	require.Equal(t, legacy, raw)
+
+	first := map[kv.Domain]kv.Step{kv.CommitmentBinDomain: 3}
+	require.NoError(t, changeset.RewriteDiffSet(tx, 1, hash, first, 3, &binaryChanges))
+	changes.Diffs[kv.CommitmentBinDomain] = binaryChanges.Diffs[kv.CommitmentBinDomain]
+	require.NoError(t, changeset.WriteDiffSet(tx, 2, hash, &changes))
+	for _, block := range []uint64{1, 2} {
+		diffs, found, err := changeset.ReadDiffSet(tx, block, hash)
+		require.NoError(t, err)
+		require.True(t, found)
+		require.Equal(t, changes.Diffs[kv.AccountsDomain].GetDiffSet(), diffs[kv.AccountsDomain])
+		require.Equal(t, changes.Diffs[kv.CommitmentBinDomain].GetDiffSet(), diffs[kv.CommitmentBinDomain])
+	}
+}
+
+func TestStateChangeSetFramingShortDomainCount(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blockHash := common.Hash{2}
+	payload := frameDiffDomains(
+		changeset.SerializeDiffSet([]kv.DomainEntryDiff{{Key: "account", Value: []byte("value")}}, nil),
+		changeset.SerializeDiffSet(nil, nil),
+	)
+	payload = append([]byte{0xff, 1, 2}, payload...)
+	writeRawDiffSet(t, db, 2, blockHash, payload)
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	diffs, found, err := changeset.ReadDiffSet(tx, 2, blockHash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, diffs[0], 1)
+	require.Nil(t, diffs[2])
+	require.Nil(t, diffs[kv.DomainLen-1])
+}
+
+func TestStateChangeSetFramingLegacy(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blockHash := common.Hash{3}
+	domains := make([][]byte, 6)
+	for i := range domains {
+		domains[i] = changeset.SerializeDiffSet(nil, nil)
+	}
+	domains[kv.CommitmentDomain] = changeset.SerializeDiffSet([]kv.DomainEntryDiff{{Key: "state", Value: []byte("root")}}, nil)
+	writeRawDiffSet(t, db, 3, blockHash, frameDiffDomains(domains...))
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	diffs, found, err := changeset.ReadDiffSet(tx, 3, blockHash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, diffs[kv.CommitmentDomain], 1)
+	require.Equal(t, []byte("root"), diffs[kv.CommitmentDomain][0].Value)
+	require.Nil(t, diffs[kv.CommitmentBinDomain])
+}
+
+func TestStateChangeSetFramingTruncated(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blockHash := common.Hash{4}
+	writeRawDiffSet(t, db, 4, blockHash, []byte{0xff, 1, byte(kv.DomainLen), 0, 0, 0, 4})
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	_, found, err := changeset.ReadDiffSet(tx, 4, blockHash)
+	require.ErrorContains(t, err, "truncated changeset domain 0: need 4 bytes")
+	require.False(t, found)
+}
+
+func writeRawDiffSet(tb testing.TB, db kv.RwDB, blockNumber uint64, blockHash common.Hash, payload []byte) {
+	tb.Helper()
+	err := db.Update(tb.Context(), func(tx kv.RwTx) error {
+		blockKey := dbutils.BlockBodyKey(blockNumber, blockHash)
+		if err := tx.Put(kv.ChangeSets3, blockKey, dbutils.EncodeBlockNumber(1)); err != nil {
+			return err
+		}
+		chunkKey := make([]byte, len(blockKey)+8)
+		copy(chunkKey, blockKey)
+		return tx.Put(kv.ChangeSets3, chunkKey, payload)
+	})
+	require.NoError(tb, err)
+}
+
+func frameDiffDomains(domains ...[]byte) []byte {
+	var payload []byte
+	for _, domain := range domains {
+		payload = binary.BigEndian.AppendUint32(payload, uint32(len(domain)))
+		payload = append(payload, domain...)
+	}
+	return payload
+}
+
 func TestMergeDiffSet(t *testing.T) {
 	t.Parallel()
 
@@ -195,6 +305,30 @@ func createTestDiffSet(tb testing.TB, numAccounts, numStorage, numCode, numCommi
 	}
 
 	return diffSet
+}
+
+func TestStateChangeSetFramingLegacyAccountsLengthLooksVersioned(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	blockHash := common.Hash{5}
+	domains := make([][]byte, 6)
+	for i := range domains {
+		domains[i] = changeset.SerializeDiffSet(nil, nil)
+	}
+	value := make([]byte, 1<<24+64)
+	domains[kv.AccountsDomain] = changeset.SerializeDiffSet([]kv.DomainEntryDiff{{Key: "account", Value: value}}, nil)
+	payload := frameDiffDomains(domains...)
+	require.Equal(t, []byte{1, 0}, payload[:2])
+	writeRawDiffSet(t, db, 5, blockHash, payload)
+
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+
+	diffs, found, err := changeset.ReadDiffSet(tx, 5, blockHash)
+	require.NoError(t, err)
+	require.True(t, found)
+	require.Len(t, diffs[kv.AccountsDomain], 1)
+	require.Len(t, diffs[kv.AccountsDomain][0].Value, len(value))
 }
 
 func TestReadDiffSetHashes(t *testing.T) {
@@ -331,7 +465,7 @@ func TestClearDomainDiffsWithLegacyChunkSize(t *testing.T) {
 
 	// An older writer could fit this entire changeset in one 4,064-byte chunk.
 	var chunk []byte
-	for i := range original.Diffs {
+	for i := range original.Diffs[:kv.CommitmentBinDomain] {
 		field := legacyDiffSet(original.Diffs[i].GetDiffSet(), ^uint64(0))
 		chunk = binary.BigEndian.AppendUint32(chunk, uint32(len(field)))
 		chunk = append(chunk, field...)

@@ -32,6 +32,32 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 )
 
+func TestParseDomainsFlagIncludesCommitmentBin(t *testing.T) {
+	all, err := parseDomainsFlag("all")
+	require.NoError(t, err)
+	require.Equal(t, []kv.Domain{
+		kv.AccountsDomain,
+		kv.StorageDomain,
+		kv.CodeDomain,
+		kv.CommitmentDomain,
+		kv.CommitmentBinDomain,
+	}, all)
+
+	selected, err := parseDomainsFlag("commitment-bin")
+	require.NoError(t, err)
+	require.Equal(t, []kv.Domain{kv.CommitmentBinDomain}, selected)
+}
+
+func TestCalculateWriteAmplificationSkipsUnregisteredDomain(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	domains, err := parseDomainsFlag("all")
+	require.NoError(t, err)
+	require.NotPanics(t, func() {
+		err = calculateWriteAmplification(t.Context(), db, domains, log.New())
+	})
+	require.NoError(t, err)
+}
+
 func corruptAccountsKV(t *testing.T) kv.TemporalRwDB {
 	t.Helper()
 	dirs := datadir.New(t.TempDir())

@@ -105,6 +105,7 @@ type recsplitScratch struct {
 
 	// Input fields used by the parallel path: producer fills these, worker reads them.
 	bucketIdx uint64
+	sequence  uint64
 	bucket    []uint64
 	offsets   []uint64
 }
@@ -112,6 +113,7 @@ type recsplitScratch struct {
 // bucketResult contains the output of processing a single bucket.
 type bucketResult struct {
 	bucketIdx  uint64
+	sequence   uint64
 	offsetData []byte     // Serialized leaf-offset bytes
 	gr         GolombRice // Per-bucket Golomb-Rice fixed-length encoding
 	unaryBuf   []uint64   // Per-bucket unary encoding (parallel path only)
@@ -134,6 +136,7 @@ func (br *bucketResult) Reset() {
 	br.unaryBuf = br.unaryBuf[:0]
 	br.bucketSize = 0
 	br.bucketIdx = 0
+	br.sequence = 0
 	br.err = nil
 }
 
@@ -1036,6 +1039,12 @@ func (rs *RecSplit) Build(ctx context.Context) error {
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if written := rs.bucketSizeAcc[len(rs.bucketSizeAcc)-1]; written != rs.keysAdded {
+		return fmt.Errorf("recsplit %s: wrote %d of %d keys", rs.fileName, written, rs.keysAdded)
+	}
 	if rs.enums && rs.keysAdded > 0 {
 		if err := rs.buildOffsetEf(); err != nil {
 			return err
@@ -1126,7 +1135,7 @@ func (rs *RecSplit) Build(ctx context.Context) error {
 		return err
 	}
 
-	if err := os.Rename(rs.indexF.Name(), rs.filePath); err != nil {
+	if err := dir.RenameFile(rs.indexF.Name(), rs.filePath); err != nil {
 		rs.logger.Warn("[index] rename", "file", rs.indexF.Name(), "err", err)
 		return err
 	}
@@ -1275,6 +1284,7 @@ func recsplitBucketWorker(ctx context.Context, tasks <-chan *recsplitScratch, re
 	for sc := range tasks {
 		result := getBucketResult()
 		result.bucketIdx = sc.bucketIdx
+		result.sequence = sc.sequence
 		result.bucketSize = len(sc.bucket)
 
 		if len(sc.bucket) > 1 {
@@ -1416,26 +1426,24 @@ func (rs *RecSplit) buildWithWorkers(ctx context.Context) error {
 	producerErrCh := make(chan error, 1)
 	go func() {
 		defer close(taskCh)
-		var curBucketIdx uint64 = math.MaxUint64
+		var sequence uint64
 		var sc *recsplitScratch
 		err := rs.bucketCollector.Load(nil, "", func(k, v []byte, _ etl.CurrentTableReader, _ etl.LoadNextFunc) error {
 			// k is 4-byte BigEndian bucketIdx (uint32) + 8-byte fingerprint; v is the offset.
 			bucketIdx := uint64(binary.BigEndian.Uint32(k))
-			if curBucketIdx != bucketIdx {
-				if curBucketIdx != math.MaxUint64 {
-					sc.bucketIdx = curBucketIdx
+			if sc == nil || sc.bucketIdx != bucketIdx {
+				if sc != nil {
 					select {
 					case taskCh <- sc:
 					case <-ctx.Done():
 						return ctx.Err()
 					}
-					sc = nil
 				}
-				curBucketIdx = bucketIdx
-			}
-			if sc == nil {
 				select {
 				case sc = <-freeScratchCh:
+					sc.bucketIdx = bucketIdx
+					sc.sequence = sequence
+					sequence++
 				case <-ctx.Done():
 					return ctx.Err()
 				}
@@ -1444,8 +1452,7 @@ func (rs *RecSplit) buildWithWorkers(ctx context.Context) error {
 			sc.offsets = append(sc.offsets, binary.BigEndian.Uint64(v))
 			return nil
 		}, etl.TransformArgs{Quit: ctx.Done()})
-		if err == nil && sc != nil && len(sc.bucket) > 0 {
-			sc.bucketIdx = curBucketIdx
+		if err == nil && sc != nil {
 			select {
 			case taskCh <- sc:
 			case <-ctx.Done():
@@ -1461,7 +1468,7 @@ func (rs *RecSplit) buildWithWorkers(ctx context.Context) error {
 	nextWrite := uint64(0)
 
 	writeOrdered := func() error {
-		for resultQueue.Len() > 0 && resultQueue[0].bucketIdx == nextWrite {
+		for resultQueue.Len() > 0 && resultQueue[0].sequence == nextWrite {
 			r := heap.Pop(&resultQueue).(*bucketResult)
 			err := rs.writeResult(r)
 			putBucketResult(r)

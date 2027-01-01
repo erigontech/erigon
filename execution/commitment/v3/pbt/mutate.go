@@ -1,0 +1,702 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package pbt
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sort"
+
+	"github.com/holiman/uint256"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/commitment/eip8297"
+)
+
+var (
+	errInsertKey    = fmt.Errorf("invalid insert key")
+	errInsertValue  = fmt.Errorf("zero insert value")
+	errFeedCodeSize = errors.New("pbin: code size unavailable for non-empty code hash")
+)
+
+type feedMerge struct {
+	nonce    uint64
+	balance  uint256.Int
+	codeHash common.Hash
+}
+
+func (t *Trie) applyMerge(op Op) error {
+	merge := op.merge
+	if len(op.Key) != eip8297.AccountKeyLength || op.Key[0] != eip8297.AccountZone || op.Key[len(op.Key)-1] != eip8297.BasicDataLeafKey {
+		return errInsertKey
+	}
+	existing, err := t.insertWithMerge(op.Key, [eip8297.ValueLength]byte{}, merge)
+	if err != nil || existing {
+		return err
+	}
+	codeHashKey := bytes.Clone(op.Key)
+	codeHashKey[len(codeHashKey)-1] = eip8297.CodeHashLeafKey
+	return t.insert(codeHashKey, eip8297.CodeHashValue(merge.codeHash))
+}
+
+func (t *Trie) mergeValue(merge *feedMerge, existing *Cell, key []byte) ([eip8297.ValueLength]byte, error) {
+	if merge == nil {
+		return [eip8297.ValueLength]byte{}, nil
+	}
+	codeSize := uint64(0)
+	if existing != nil {
+		codeSize = uint64(binary.BigEndian.Uint32(existing.Value[eip8297.BasicDataCodeSizeOffset:]))
+	} else if !eip8297.IsEmptyCodeHash(merge.codeHash) {
+		return [eip8297.ValueLength]byte{}, fmt.Errorf("%w for %x", errFeedCodeSize, key)
+	}
+	return eip8297.EncodeBasicData(merge.nonce, &merge.balance, codeSize)
+}
+
+func (t *Trie) mergeInsertValue(value [eip8297.ValueLength]byte, merge *feedMerge, existing *Cell, key []byte) ([eip8297.ValueLength]byte, bool, error) {
+	if merge != nil {
+		var err error
+		value, err = t.mergeValue(merge, existing, key)
+		if err != nil {
+			return [eip8297.ValueLength]byte{}, false, err
+		}
+	}
+	if value == ([eip8297.ValueLength]byte{}) {
+		if merge != nil {
+			return value, true, nil
+		}
+		return value, false, errInsertValue
+	}
+	return value, false, nil
+}
+
+func (t *Trie) insert(key []byte, value [eip8297.ValueLength]byte) error {
+	_, err := t.insertWithMerge(key, value, nil)
+	return err
+}
+
+func (t *Trie) insertWithMerge(key []byte, value [eip8297.ValueLength]byte, mergeOp *feedMerge) (bool, error) {
+	path, err := keyPath(key)
+	if err != nil {
+		return false, err
+	}
+	if mergeOp == nil && value == ([eip8297.ValueLength]byte{}) {
+		return false, errInsertValue
+	}
+	root, err := t.loadRoot()
+	if err != nil {
+		return false, err
+	}
+	if root.form == RowRoot && root.row == nil {
+		var skip bool
+		value, skip, err = t.mergeInsertValue(value, mergeOp, nil, key)
+		if err != nil {
+			return false, err
+		}
+		if skip {
+			root.form = RowRoot
+			root.leaf = Cell{}
+			return false, nil
+		}
+		root.form = LeafRoot
+		root.leaf = *t.leafCell(key, value).Cell
+		root.raw = nil
+		return false, nil
+	}
+	switch root.form {
+	case RowRoot:
+		return t.insertRow(root.row, path, key, value, mergeOp)
+	case LeafRoot:
+		oldPath, err := keyPath(root.leaf.Key)
+		if err != nil {
+			return false, err
+		}
+		d := firstDifference(&oldPath, &path)
+		if oldPath.BitLen == path.BitLen && d == oldPath.BitLen {
+			var skip bool
+			value, skip, err = t.mergeInsertValue(value, mergeOp, &root.leaf, key)
+			if err != nil {
+				return false, err
+			}
+			if skip {
+				root.form = RowRoot
+				root.leaf = Cell{}
+				return true, nil
+			}
+			root.leaf = *t.leafCell(key, value).Cell
+			return true, nil
+		}
+		var skip bool
+		value, skip, err = t.mergeInsertValue(value, mergeOp, nil, key)
+		if err != nil {
+			return false, err
+		}
+		if skip {
+			return false, nil
+		}
+		return false, t.splitRootLeaf(root, oldPath, root.leaf, key, value, d)
+	case ExtRoot:
+		return t.insertExtRoot(root, path, key, value, mergeOp)
+	default:
+		return false, fmt.Errorf("unknown root form %d", root.form)
+	}
+}
+
+func (t *Trie) splitRootLeaf(root *treeRoot, oldPath eip8297.Bitpath, old Cell, newKey []byte, newValue [eip8297.ValueLength]byte, split int16) error {
+	window := (split / 4) * 4
+	path := oldPath.Slice(0, window)
+	row, err := t.twoLeafRow(path, old.Key, old.Value, newKey, newValue)
+	if err != nil {
+		return err
+	}
+	if window == t.rootRecordPath().BitLen {
+		row.prev = bytes.Clone(root.raw)
+		root.form = RowRoot
+		root.row = row
+		t.registerRow(row)
+		return nil
+	}
+	root.form = ExtRoot
+	root.self = oldPath.Slice(0, split)
+	root.left, root.right = common.Hash{}, common.Hash{}
+	root.topRow = row
+	t.registerRow(row)
+	return nil
+}
+
+func (t *Trie) insertExtRoot(root *treeRoot, path eip8297.Bitpath, key []byte, value [eip8297.ValueLength]byte, merge *feedMerge) (bool, error) {
+	d := firstDifference(&root.self, &path)
+	split := root.self.BitLen
+	if d >= split || d/4 == split/4 {
+		row, err := t.extTopRow(root)
+		if err != nil {
+			return false, err
+		}
+		existing, err := t.insertRow(row, path, key, value, merge)
+		if err != nil {
+			return false, err
+		}
+		t.markDirty(row)
+		return existing, nil
+	}
+	value, skip, err := t.mergeInsertValue(value, merge, nil, key)
+	if err != nil {
+		return false, err
+	}
+	if skip {
+		return false, nil
+	}
+	window := (d / 4) * 4
+	oldPath := root.self
+	if window == t.rootRecordPath().BitLen {
+		rootPath := t.rootRecordPath()
+		row := t.newRow(rootPath, t.rootRecordKey(), root.raw)
+		oldSlot := slotAt(&oldPath, rootPath.BitLen)
+		newSlot := slotAt(&path, rootPath.BitLen)
+		oldPrefix := oldPath.Slice(rootPath.BitLen+4, oldPath.BitLen)
+		row.cells[oldSlot] = t.branchCell(oldPrefix, root.left, root.right)
+		if root.topRow != nil {
+			row.cells[oldSlot].child = root.topRow
+			root.topRow.parent = row
+			root.topRow.parentSlot = oldSlot
+		}
+		row.cells[newSlot] = t.leafCell(key, value)
+		row.markDirty()
+		root.form = RowRoot
+		root.row = row
+		t.registerRow(row)
+		return false, nil
+	}
+	rowPath := path.Slice(0, window)
+	row, err := t.newRowFromBranch(rowPath, path, key, value, oldPath, root.left, root.right)
+	if err != nil {
+		return false, err
+	}
+	oldChild := root.topRow
+	oldSlot := slotAt(&oldPath, rowPath.BitLen)
+	root.self = path.Slice(0, d)
+	root.topRow = row
+	if oldChild != nil {
+		row.cells[oldSlot].child = oldChild
+		oldChild.parent = row
+		oldChild.parentSlot = oldSlot
+	}
+	t.registerRow(row)
+	return false, nil
+}
+
+func (t *Trie) extTopRow(root *treeRoot) (*rowNode, error) {
+	if root.topRow != nil {
+		return root.topRow, nil
+	}
+	window := (root.self.BitLen / 4) * 4
+	path := root.self.Slice(0, window)
+	row, err := t.loadRow(path)
+	if err != nil {
+		return nil, err
+	}
+	root.topRow = row
+	return row, nil
+}
+
+func (t *Trie) refreshRootFromRow(root *treeRoot, row *rowNode) error {
+	result, err := rowRoutingResult(row)
+	if err != nil {
+		return err
+	}
+	self, err := rowTopPrefix(row, result.Split)
+	if err != nil {
+		return err
+	}
+	root.self = self
+	root.topRow = row
+	return nil
+}
+
+func (t *Trie) insertRow(row *rowNode, path eip8297.Bitpath, key []byte, value [eip8297.ValueLength]byte, merge *feedMerge) (bool, error) {
+	if path.BitLen <= row.path.BitLen || eip8297.CommonPrefixBitsAt(&path, 0, &row.path) != row.path.BitLen {
+		return false, errInsertKey
+	}
+	slot := slotAt(&path, row.path.BitLen)
+	cell := row.cell(slot)
+	switch cell.Kind {
+	case EmptyCell:
+		value, skip, err := t.mergeInsertValue(value, merge, nil, key)
+		if err != nil {
+			return false, err
+		}
+		if skip {
+			return false, nil
+		}
+		t.setLeaf(row, slot, key, value)
+		t.markDirty(row)
+		return false, nil
+	case LeafCell:
+		oldPath, err := keyPath(cell.Key)
+		if err != nil {
+			return false, err
+		}
+		d := firstDifference(&oldPath, &path)
+		if oldPath.BitLen == path.BitLen && d == oldPath.BitLen {
+			value, skip, err := t.mergeInsertValue(value, merge, cell.Cell, key)
+			if err != nil {
+				return false, err
+			}
+			if skip {
+				row.cells[slot] = rowCell{}
+				row.markCellDirty(slot)
+				t.markDirty(row)
+				return true, nil
+			}
+			t.setLeaf(row, slot, key, value)
+			t.markDirty(row)
+			return true, nil
+		}
+		value, skip, err := t.mergeInsertValue(value, merge, nil, key)
+		if err != nil {
+			return false, err
+		}
+		if skip {
+			return false, nil
+		}
+		window := (d / 4) * 4
+		childPath := path.Slice(0, window)
+		child, err := t.twoLeafRow(childPath, cell.Key, cell.Value, key, value)
+		if err != nil {
+			return false, err
+		}
+		result, err := rowRoutingResult(child)
+		if err != nil {
+			return false, err
+		}
+		prefix := path.Slice(row.path.BitLen+4, result.Split)
+		t.attachChildRow(row, slot, child, t.branchCell(prefix, common.Hash{}, common.Hash{}), nil, 0)
+		return false, nil
+	case BranchCell:
+		return t.insertBranch(row, slot, path, key, value, merge)
+	default:
+		return false, errInsertKey
+	}
+}
+
+func (t *Trie) insertBranch(row *rowNode, slot int, path eip8297.Bitpath, key []byte, value [eip8297.ValueLength]byte, merge *feedMerge) (bool, error) {
+	cell := row.cell(slot)
+	oldChild := cell.child
+	branchPath := branchPath(row, slot, cell)
+	d := firstDifference(&branchPath, &path)
+	split := branchSplit(row, cell)
+	if d >= split || d/4 == split/4 {
+		child, err := t.loadBranchChild(row, slot)
+		if err != nil {
+			return false, err
+		}
+		existing, err := t.insertRow(child, path, key, value, merge)
+		if err != nil {
+			return false, err
+		}
+		t.markDirty(row)
+		return existing, nil
+	}
+	value, skip, err := t.mergeInsertValue(value, merge, nil, key)
+	if err != nil {
+		return false, err
+	}
+	if skip {
+		return false, nil
+	}
+	window := (d / 4) * 4
+	childPath := path.Slice(0, window)
+	child, err := t.newRowFromBranch(childPath, path, key, value, branchPath, cell.Left, cell.Right)
+	if err != nil {
+		return false, err
+	}
+	result, err := rowRoutingResult(child)
+	if err != nil {
+		return false, err
+	}
+	full, err := rowTopPrefix(child, result.Split)
+	if err != nil {
+		return false, err
+	}
+	prefix := full.Slice(row.path.BitLen+4, result.Split)
+	oldSlot := slotAt(&branchPath, child.path.BitLen)
+	t.attachChildRow(row, slot, child, t.branchCell(prefix, common.Hash{}, common.Hash{}), oldChild, oldSlot)
+	return false, nil
+}
+
+func (t *Trie) attachChildRow(row *rowNode, slot int, child *rowNode, cell rowCell, oldChild *rowNode, oldSlot int) {
+	setBranch(row, slot, cell)
+	row.cell(slot).child = child
+	child.parent = row
+	child.parentSlot = slot
+	if oldChild != nil {
+		child.cell(oldSlot).child = oldChild
+		oldChild.parent = child
+		oldChild.parentSlot = oldSlot
+	}
+	t.registerRow(child)
+	t.markDirty(row)
+}
+
+func (t *Trie) refreshRouting() error {
+	if t.root == nil {
+		return nil
+	}
+	sort.SliceStable(t.routingRows, func(i, j int) bool { return t.routingRows[i].path.BitLen > t.routingRows[j].path.BitLen })
+	for _, row := range t.routingRows {
+		if t.stopsUpperPath(&row.path) {
+			continue
+		}
+		if row.parent == nil || row.parent.cell(row.parentSlot).child != row {
+			continue
+		}
+		if err := t.refreshBranch(row.parent, row.parentSlot, row); err != nil {
+			return err
+		}
+	}
+	t.clearRoutingRows()
+	switch t.root.form {
+	case RowRoot:
+		return nil
+	case ExtRoot:
+		if t.stopsAtSubtree(&t.root.self) {
+			return nil
+		}
+		row, err := t.extTopRow(t.root)
+		if err != nil {
+			return err
+		}
+		if row.occupiedCount() >= 2 {
+			return t.refreshRootFromRow(t.root, row)
+		}
+	}
+	return nil
+}
+
+func (t *Trie) remove(key []byte) error {
+	path, err := keyPath(key)
+	if err != nil {
+		return err
+	}
+	root, err := t.loadRoot()
+	if err != nil {
+		return err
+	}
+	switch root.form {
+	case RowRoot:
+		if root.row == nil {
+			return nil
+		}
+		_, err := t.removeFromRow(root.row, path, key)
+		return err
+	case LeafRoot:
+		if !bytes.Equal(root.leaf.Key, key) {
+			return nil
+		}
+		root.form = RowRoot
+		root.leaf = Cell{}
+		return nil
+	case ExtRoot:
+		if firstDifference(&root.self, &path) < root.self.BitLen {
+			return nil
+		}
+		row, err := t.extTopRow(root)
+		if err != nil {
+			return err
+		}
+		_, err = t.removeFromRow(row, path, key)
+		return err
+	default:
+		return fmt.Errorf("unknown root form %d", root.form)
+	}
+}
+
+func (t *Trie) removeFromRow(row *rowNode, path eip8297.Bitpath, key []byte) (bool, error) {
+	if path.BitLen <= row.path.BitLen || eip8297.CommonPrefixBitsAt(&path, 0, &row.path) != row.path.BitLen {
+		return false, nil
+	}
+	slot := slotAt(&path, row.path.BitLen)
+	cell := row.cell(slot)
+	switch cell.Kind {
+	case EmptyCell:
+		return false, nil
+	case LeafCell:
+		if !bytes.Equal(cell.Key, key) {
+			return false, nil
+		}
+		row.cells[slot] = rowCell{}
+		row.markCellDirty(slot)
+		t.markDirty(row)
+		return true, nil
+	case BranchCell:
+		branchPath := branchPath(row, slot, cell)
+		if firstDifference(&branchPath, &path) < branchPath.BitLen {
+			return false, nil
+		}
+		child, err := t.loadBranchChild(row, slot)
+		if err != nil {
+			return false, err
+		}
+		return t.removeFromRow(child, path, key)
+	default:
+		return false, errInsertKey
+	}
+}
+
+func (t *Trie) normalize() error {
+	root := t.root
+	switch root.form {
+	case RowRoot:
+		if root.row == nil {
+			return nil
+		}
+		return t.normalizeRootRow(root, root.row)
+	case ExtRoot:
+		if t.stopsAtSubtree(&root.self) {
+			return nil
+		}
+		row, err := t.extTopRow(root)
+		if err != nil {
+			return err
+		}
+		return t.normalizeRootRow(root, row)
+	default:
+		return nil
+	}
+}
+
+func (t *Trie) normalizeRootRow(root *treeRoot, row *rowNode) error {
+	if err := t.normalizeChildren(row); err != nil {
+		return err
+	}
+	var occupied [maxCells]int
+	slots := row.occupiedInto(occupied[:0])
+	if len(slots) >= 2 {
+		if root.form == ExtRoot {
+			return t.refreshRootFromRow(root, row)
+		}
+		return nil
+	}
+	t.rootDirty = true
+	if row.path.BitLen == t.rootRecordPath().BitLen {
+		delete(t.dirtyRows, string(t.rootRecordKey()))
+	} else {
+		row.tombstone = true
+		t.markDirty(row)
+	}
+	if len(slots) == 0 {
+		root.form = RowRoot
+		root.row = nil
+		root.topRow = nil
+		root.self = eip8297.Bitpath{}
+		root.left, root.right = common.Hash{}, common.Hash{}
+		return nil
+	}
+	cell := row.cell(slots[0])
+	if cell.Kind == LeafCell {
+		root.form = LeafRoot
+		root.leaf = *cell.Cell
+	} else {
+		full := branchPath(row, slots[0], cell)
+		root.form = ExtRoot
+		root.self = full
+		root.left, root.right = cell.Left, cell.Right
+	}
+	root.row = nil
+	root.topRow = nil
+	return nil
+}
+
+func (t *Trie) normalizeChildren(row *rowNode) error {
+	for slot := range row.cells {
+		cell := row.cell(slot)
+		if cell.Kind != BranchCell || cell.child == nil {
+			continue
+		}
+		if t.stopsAtSubtree(&cell.child.path) {
+			continue
+		}
+		if err := t.normalizeRow(cell.child); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (t *Trie) normalizeRow(row *rowNode) error {
+	if err := t.normalizeChildren(row); err != nil {
+		return err
+	}
+	if !row.dirty {
+		return nil
+	}
+	var occupied [maxCells]int
+	slots := row.occupiedInto(occupied[:0])
+	if len(slots) >= 2 {
+		if row.parent == nil {
+			return nil
+		}
+		return t.refreshBranch(row.parent, row.parentSlot, row)
+	}
+	row.tombstone = true
+	t.markDirty(row)
+	parent := row.parent
+	if parent == nil {
+		return nil
+	}
+	if len(slots) == 0 {
+		parent.cells[row.parentSlot] = rowCell{}
+	} else {
+		cell := *row.cell(slots[0])
+		if cell.Kind == BranchCell {
+			full := branchPath(row, slots[0], row.cell(slots[0]))
+			start := parent.path.BitLen + 4
+			if full.BitLen < start {
+				return errInsertKey
+			}
+			cell.Prefix = full.Slice(start, full.BitLen)
+			if cell.child != nil {
+				cell.child.parent = parent
+				cell.child.parentSlot = row.parentSlot
+			}
+		}
+		parent.cells[row.parentSlot] = cell
+	}
+	parent.markCellDirty(row.parentSlot)
+	t.markDirty(parent)
+	return nil
+}
+
+func (t *Trie) dropPrefix(prefix []byte) error {
+	return t.keysUnderPrefix(prefix, t.remove)
+}
+
+func (t *Trie) refreshBranch(parent *rowNode, slot int, child *rowNode) error {
+	start := parent.path.BitLen + 4
+	if child.occupiedCount() == 0 {
+		parent.cells[slot] = rowCell{}
+		child.tombstone = true
+		parent.markCellDirty(slot)
+		t.markDirty(parent)
+		return nil
+	}
+	cell := parent.cell(slot)
+	split := child.path.BitLen
+	if child.occupiedCount() >= 2 {
+		result, err := rowRoutingResult(child)
+		if err != nil {
+			return err
+		}
+		full, err := rowTopPrefix(child, result.Split)
+		if err != nil {
+			return err
+		}
+		if full.BitLen < start {
+			return errInsertKey
+		}
+		split = result.Split
+		cell.Prefix = full.Slice(start, split)
+	} else {
+		if split < start {
+			return errInsertKey
+		}
+		cell.Prefix = child.path.Slice(start, split)
+	}
+	cell.child = child
+	parent.markCellDirty(slot)
+	t.markDirty(parent)
+	return nil
+}
+
+func (t *Trie) twoLeafRow(path eip8297.Bitpath, keyA []byte, valueA [eip8297.ValueLength]byte, keyB []byte, valueB [eip8297.ValueLength]byte) (*rowNode, error) {
+	keyAPath, err := keyPath(keyA)
+	if err != nil {
+		return nil, err
+	}
+	keyBPath, err := keyPath(keyB)
+	if err != nil {
+		return nil, err
+	}
+	if keyAPath.BitLen <= path.BitLen || keyBPath.BitLen <= path.BitLen || eip8297.CommonPrefixBitsAt(&keyAPath, 0, &path) != path.BitLen || eip8297.CommonPrefixBitsAt(&keyBPath, 0, &path) != path.BitLen {
+		return nil, errInsertKey
+	}
+	a := slotAt(&keyAPath, path.BitLen)
+	b := slotAt(&keyBPath, path.BitLen)
+	if a == b {
+		return nil, errInsertKey
+	}
+	row := t.newRow(path, nil, nil)
+	row.cells[a] = t.leafCell(keyA, valueA)
+	row.cells[b] = t.leafCell(keyB, valueB)
+	row.markDirty()
+	return row, nil
+}
+
+func (t *Trie) newRowFromBranch(path, keyPath eip8297.Bitpath, key []byte, value [eip8297.ValueLength]byte, oldPath eip8297.Bitpath, left, right common.Hash) (*rowNode, error) {
+	if oldPath.BitLen < path.BitLen+4 {
+		return nil, errInsertKey
+	}
+	row := t.newRow(path, nil, nil)
+	newSlot := slotAt(&keyPath, path.BitLen)
+	oldSlot := slotAt(&oldPath, path.BitLen)
+	row.cells[newSlot] = t.leafCell(key, value)
+	oldPrefix := oldPath.Slice(path.BitLen+4, oldPath.BitLen)
+	row.cells[oldSlot] = t.branchCell(oldPrefix, left, right)
+	row.markDirty()
+	return row, nil
+}

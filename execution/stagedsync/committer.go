@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"runtime/pprof"
 	"sync"
@@ -15,9 +16,11 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/dbservices"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/diagnostics/metrics"
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
@@ -31,11 +34,13 @@ import (
 
 // commitmentResult is the outcome of a single commitment computation.
 type commitmentResult struct {
-	blockNum  uint64
-	blockHash common.Hash
-	txNum     uint64
-	rootHash  []byte
-	err       error
+	blockNum   uint64
+	blockHash  common.Hash
+	txNum      uint64
+	rootHash   []byte
+	shadowRoot []byte
+	stopped    map[kv.Domain]bool
+	err        error
 }
 
 // commitComputeRequest tells the calculator to compute commitment now. It flows
@@ -60,6 +65,8 @@ var (
 	computedAheadCount atomic.Int64
 	batchedBlockCount  atomic.Int64
 )
+
+var mxCommitmentShadowFolds = metrics.GetOrCreateCounter("commitment_shadow_folds_total")
 
 // logNpPhases emits the per-block additive newPayload phase breakdown
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
@@ -98,7 +105,7 @@ type commitmentCalculator struct {
 	// logCommit emits the periodic commit log/gauges for the executor; nil disables
 	// it. Called on this calculator's goroutine, serialized against the exec
 	// goroutine's LogExecution by Progress.logMu.
-	logCommit func(commitment.CommitProgress)
+	logCommit func(commitment.CommitProgress, kv.Domain)
 
 	// lastCommitProgress is the trie's most recent per-round counters, captured by
 	// recordProgress during compute; touched only on this calculator's goroutine.
@@ -112,7 +119,16 @@ type commitmentCalculator struct {
 	// drains synchronously, so by the next rotation the handed-off buffer is idle.
 	spare *commitment.Updates
 
-	feed feedBuffer
+	feed               feedBuffer
+	binFeed            *commitment.PBinFeed
+	binOnly            bool
+	shadowStopped      map[kv.Domain]bool
+	hexStopWindow      uint64
+	finalizedBlockNum  uint64
+	activationBlock    uint64
+	hasActivationBlock bool
+	blockReader        dbservices.FullBlockReader
+	previousBlockTime  uint64
 
 	branchPrefetch *branchPrefetcher
 
@@ -190,8 +206,9 @@ type commitmentCalculator struct {
 
 	// firstBlockNum is the batch's first block, whose baseline the prior cycle
 	// already committed, so its compute-ahead gate is open at once.
-	firstBlockNum uint64
-	hasFirstBlock bool
+	firstBlockNum  uint64
+	firstBlockTime uint64
+	hasFirstBlock  bool
 
 	// lastBlockResultSeen is the highest block whose blockResult has arrived. The
 	// compute-ahead gate for block N is lastBlockResultSeen >= N-1: N-1's state
@@ -244,13 +261,19 @@ func newCommitmentCalculator(
 	blockRequests chan *blockRequest,
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
-	logCommit func(commitment.CommitProgress),
+	logCommit func(commitment.CommitProgress, kv.Domain),
 	spareQueue chan chan prefetchItem,
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
 	// trie reads leaf values from the as-of reader and v3 owns its own collected
 	// feed, so only ModeDirect needs the upgrade.
-	sdCtxUpdates := doms.GetCommitmentContext().GetUpdates()
+	collector := doms.GetCommitmentContext()
+	dual := doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain) != nil
+	if dual {
+		collector = doms.GetCommitmentCtxForDomain(kv.CommitmentDomain)
+	}
+	binOnly := collector.Trie().Variant() == commitment.VariantBinPatriciaTrie
+	sdCtxUpdates := collector.GetUpdates()
 	calcUpdates := sdCtxUpdates.NewEmpty()
 	spareUpdates := sdCtxUpdates.NewEmpty()
 	if sdCtxUpdates.Mode() == commitment.ModeDirect {
@@ -294,17 +317,33 @@ func newCommitmentCalculator(
 		pending:              map[uint64]*pendingBlock{},
 		computedAhead:        map[uint64]bool{},
 		balRoots:             map[uint64][]byte{},
-		forcePerBlockCompute: forcePerBlockCompute,
+		forcePerBlockCompute: forcePerBlockCompute || dual || binOnly,
+		binOnly:              binOnly,
 		perBlockFrom:         perBlockFrom,
 		done:                 make(chan struct{}),
 	}
-	if doms.GetCommitmentContext().AcceptsFeed() {
+	if dual || binOnly {
+		cc.binFeed = new(commitment.PBinFeed)
+		if dual {
+			cc.finalizedBlockNum = rawdb.ReadForkchoiceFinalizedNum(roTx)
+		}
+	}
+	if collector.AcceptsFeed() {
 		if n, err := stages.GetStageProgress(roTx, stages.Execution); err == nil {
 			if h, err := rawdb.ReadCanonicalHash(roTx, n); err == nil {
 				cc.readAtNum, cc.readAtHash = n, h
 			}
 		}
 		cc.branchPrefetch = newBranchPrefetcher(workCtx, db, spareQueue)
+		if cc.binFeed != nil {
+			cc.branchPrefetch.bin = newPrefetchRecords()
+			cc.branchPrefetch.bin.bytes = cc.branchPrefetch.bytes
+			if dual {
+				cc.branchPrefetch.binDomain = kv.CommitmentBinDomain
+			} else {
+				cc.branchPrefetch.binDomain = kv.CommitmentDomain
+			}
+		}
 		if cc.branchPrefetch.hasWorkers() {
 			asOfReader.prefetched = cc.branchPrefetch
 		}
@@ -331,7 +370,7 @@ func (cc *commitmentCalculator) Stop() {
 	if p := cc.branchPrefetch; p != nil {
 		p.close()
 		cc.logger.Log(execLogLvl(cc.isForkValidation, log.LvlDebug), "["+cc.logPrefix+"] commitment branch prefetch", "bytes", p.bytes.Load(), "dropped", p.dropped.Load())
-		if commitmentdb.ParentReadsWanted() {
+		if !cc.binOnly && commitmentdb.ParentReadsWanted() {
 			if r := cc.parentRecords(); r != nil {
 				commitmentdb.PublishParentRecords(r)
 			}
@@ -377,7 +416,7 @@ func (cc *commitmentCalculator) loop(ctx context.Context) {
 			reqs = cc.acceptBlockRequest(ctx, reqs, req, ok)
 		case <-logEvery.C:
 			if cc.logCommit != nil {
-				cc.logCommit(cc.lastCommitProgress)
+				cc.logCommit(cc.lastCommitProgress, canonicalCommitmentDomain(cc.roTx))
 			}
 		}
 	}
@@ -462,7 +501,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		// commitment .kv inconsistent. If a late-consumed blockRequest leaves
 		// computedAhead[n] unset and both paths checkpoint the same edge, that is
 		// benign — both emit identical values at the same txNum.
-		stepEdge := cc.doms.IsUnfrozenStepEdge(cc.roTx, r.txNum)
+		stepEdge := cc.isUnfrozenStepEdge(r.txNum)
 		// Intra-block checkpoint: for a non-BAL per-block block, fold every
 		// commitmentIntraBlockTxs txs so the commitment hash overlaps execution
 		// rather than running wholly at block end. The block-end fold then covers
@@ -477,11 +516,14 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			if intraBlock && !stepEdge {
 				label = "intra-block "
 			}
-			cc.compute(ctx, targetOf(&blockResult{BlockNum: r.blockNum, BlockHash: r.blockHash, lastTxNum: r.txNum}), computeMode{label: label, midBlock: true})
+			cc.compute(ctx, targetOf(&blockResult{BlockNum: r.blockNum, BlockHash: r.blockHash, BlockTime: r.blockTime, lastTxNum: r.txNum}), computeMode{label: label, midBlock: true})
 			cc.txsSinceCheckpoint = 0
 		}
 
 	case *blockResult:
+		if r.Err != nil {
+			cc.shadowStopped = nil
+		}
 		if pb, ok := cc.pending[r.BlockNum]; (ok && pb.failed) || (r.Err != nil && cc.computedAhead[r.BlockNum]) {
 			cc.dropPendingUpdate(r.BlockNum)
 			cc.forgetBlock(r.BlockNum)
@@ -504,7 +546,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 		// (its baseline is now in sd.mem).
 		cc.lastBlockResult = r
 		cc.lastBlockResultSeen = r.BlockNum
-		cc.hasSeenBlockResult = true
+		cc.recordBlockTarget(targetOf(r))
 		cc.txsSinceCheckpoint = 0
 
 		commitStart := time.Now()
@@ -523,7 +565,7 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			if cc.lastComputedBlock == 0 && r.isPartial {
 				// First block resumed mid-block: compute (as serial does) to save
 				// trie state without checking the root.
-				cc.compute(ctx, targetOf(r), computeMode{label: "partial-block "})
+				cc.compute(ctx, targetOf(r), computeMode{label: "partial-block ", publishRoot: cc.binFeed != nil && !cc.binOnly})
 			} else {
 				// Per-block compute that validates the root, publishing only on
 				// mismatch (silent success keeps the bounded output channel from
@@ -571,6 +613,14 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 	}
 }
 
+func (cc *commitmentCalculator) recordBlockTarget(t commitTarget) {
+	if cc.chainConfig != nil && cc.hasSeenBlockResult && !cc.chainConfig.IsBinaryTrie(cc.previousBlockTime) && cc.chainConfig.IsBinaryTrie(t.blockTime) {
+		cc.activationBlock, cc.hasActivationBlock = t.blockNum, true
+	}
+	cc.previousBlockTime = t.blockTime
+	cc.hasSeenBlockResult = true
+}
+
 // handleBlockRequest records the per-block mode from a blockRequest —
 // BAL-driven when the block carries a BAL, BAL I/O is enabled and
 // BALDrivenCommitment is set, else incremental — then tries to compute the
@@ -582,6 +632,7 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 	// missing n.
 	if !cc.hasFirstBlock {
 		cc.firstBlockNum = req.blockNum
+		cc.firstBlockTime = req.blockTime
 		cc.hasFirstBlock = true
 	}
 	// Drop a request whose block result was already processed: re-inserting
@@ -592,8 +643,13 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 	}
 	var keys *balKeys
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil {
-		keys = hashBALKeys(req.bal)
-		cc.prefetchBAL(req.bal, keys)
+		if !cc.binOnly {
+			keys = hashBALKeys(req.bal)
+			cc.prefetchBAL(req.bal, keys)
+		}
+		if cc.binFeed != nil {
+			cc.branchPrefetch.addBinaryBAL(req.bal)
+		}
 	}
 	mode := calcModeIncremental
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && dbg.BALDrivenCommitment {
@@ -642,7 +698,7 @@ func (cc *commitmentCalculator) maybeComputeAhead(ctx context.Context, n uint64)
 		return
 	}
 	if cc.ownsChangeset(n) {
-		if cc.branchPrefetch == nil || !pb.txSeen || cc.doms.GetChangesetByHash(n, pb.req.blockHash) == nil || dbg.BALShadowCompute || commitmentdb.ParentReadsWanted() {
+		if cc.binFeed != nil || cc.branchPrefetch == nil || !pb.txSeen || cc.doms.GetChangesetByHash(n, pb.req.blockHash) == nil || dbg.BALShadowCompute || commitmentdb.ParentReadsWanted() {
 			return
 		}
 	}
@@ -660,6 +716,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	req := pb.req
 	br := &blockResult{
 		BlockNum:  req.blockNum,
+		BlockTime: req.blockTime,
 		BlockHash: req.blockHash,
 		StateRoot: req.stateRoot,
 		lastTxNum: req.lastTxNum,
@@ -693,11 +750,12 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		fail(err)
 		return
 	}
-	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, pb.keys, vm, base, after, math.MaxUint32, targetOf(br))
+	roots, flushOwn, err := cc.computeRootFromBAL(ctx, req, pb.keys, vm, base, after, math.MaxUint32, targetOf(br))
 	if err != nil {
 		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
 		return
 	}
+	rh := roots.canonicalRoot
 	if !bytes.Equal(rh, req.stateRoot[:]) {
 		fail(fmt.Errorf("%w: BAL-driven block %d root %x expected %x",
 			ErrWrongTrieRoot, req.blockNum, rh, req.stateRoot))
@@ -719,7 +777,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 		cc.logger.Info("[np-phase] ahead", "blk", req.blockNum, "window", cc.ownsChangeset(req.blockNum))
 	}
 	if !dbg.BALShadowCompute && !cc.ownsChangeset(req.blockNum) {
-		cc.publish(ctx, commitmentResult{blockNum: req.blockNum, blockHash: req.blockHash, txNum: req.lastTxNum, rootHash: rh})
+		cc.publish(ctx, commitmentResult{blockNum: req.blockNum, blockHash: req.blockHash, txNum: req.lastTxNum, rootHash: rh, shadowRoot: roots.shadowRoot})
 	}
 }
 
@@ -736,10 +794,10 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 		return after, nil
 	}
 	for edge := ((req.firstTxNum/ss)+1)*ss - 1; edge < req.lastTxNum; edge += ss {
-		if !cc.doms.IsUnfrozenStepEdge(cc.roTx, edge) {
+		if !cc.isUnfrozenStepEdge(edge) {
 			continue
 		}
-		stepBr := &blockResult{BlockNum: req.blockNum, BlockHash: req.blockHash, lastTxNum: edge}
+		stepBr := &blockResult{BlockNum: req.blockNum, BlockHash: req.blockHash, BlockTime: req.blockTime, lastTxNum: edge}
 		idx := uint32(edge - req.firstTxNum)
 		_, flushOwn, err := cc.computeRootFromBAL(ctx, req, keys, vm, base, after, idx, targetOf(stepBr))
 		if err != nil {
@@ -772,7 +830,7 @@ func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after 
 // checkpoints so the two can't drift. The BAL supplies the touched-key set; every value
 // (and the seeded EIP-161 removal) is read from the version map view over base, the
 // state before the block: the map holds every in-block write, so a later base adds nothing.
-func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) ([]byte, func() error, error) {
+func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blockRequest, keys *balKeys, vm *state.VersionMap, base state.StateReader, afterTxIndex int64, maxTxIndex uint32, t commitTarget) (dualCommitmentResult, func() error, error) {
 	reader := &asOfStateReader{sd: cc.doms, roTx: cc.roTx, txNum: t.lastTxNum + 1, dr: cc.asOfReader.dr, prefetched: cc.asOfReader.prefetched, cur: vm, curTxNum: t.lastTxNum}
 	if cc.balUpdates == nil {
 		cc.balUpdates = cc.updates.NewEmpty()
@@ -792,15 +850,15 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 	}
 	cc.balBlock = true
 	var err error
-	if cc.branchPrefetch != nil {
+	if cc.branchPrefetch != nil && cc.binFeed == nil {
 		err = cc.emitBALFeed(cc.foldView(vm, t.lastTxNum, base), req.bal, keys, afterTxIndex, maxTxIndex)
 	} else {
 		cc.accumulateBAL(req.bal, afterTxIndex, maxTxIndex)
-		err = cc.emitTouched(cc.foldView(vm, t.lastTxNum, base), balUpdates)
+		err = cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	}
 	cc.clearFoldedKeys()
 	if err != nil {
-		return nil, nil, fmt.Errorf("base read: %w", err)
+		return dualCommitmentResult{}, nil, fmt.Errorf("base read: %w", err)
 	}
 	return cc.computeRootFromUpdates(ctx, t, balUpdates, reader)
 }
@@ -809,20 +867,36 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 // commitment context and computes the root, routed by ownsChangeset like
 // compute(). Used by BAL compute-ahead, which supplies its own BAL-folded updates
 // buffer rather than compute()'s shared one.
-func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) ([]byte, func() error, error) {
+func (cc *commitmentCalculator) computeRootFromUpdates(ctx context.Context, t commitTarget, updates *commitment.Updates, reader *asOfStateReader) (dualCommitmentResult, func() error, error) {
+	reader.txNum = t.lastTxNum + 1
+	if cc.binFeed != nil {
+		if !cc.binOnly {
+			result, err := cc.computeDual(ctx, t, reader)
+			return result, nil, err
+		}
+		if reader.prefetched != nil {
+			reader.prefetched = cc.branchPrefetch.bin
+		}
+	}
 	sdCtx := cc.doms.GetCommitmentContext()
-	if cc.branchPrefetch != nil {
+	switch {
+	case cc.binOnly:
+		sdCtx.SetPBinFeed(cc.binFeed)
+	case cc.branchPrefetch != nil:
 		sdCtx.SetFeed(&cc.feed.Feed)
-	} else {
+	default:
 		sdCtx.SetUpdates(updates)
 	}
-	reader.txNum = t.lastTxNum + 1
 	sdCtx.SetStateReader(reader)
+	var root []byte
+	var flush func() error
+	var err error
 	if !cc.ownsChangeset(t.blockNum) {
-		return cc.computeIsolated(ctx, t)
+		root, flush, err = cc.computeIsolated(ctx, t, sdCtx, cc.roTx, nil, nil)
+	} else {
+		root, err = cc.computeWithBlockAccumulator(ctx, t, sdCtx, cc.roTx, nil, nil)
 	}
-	rh, err := cc.computeWithBlockAccumulator(ctx, t)
-	return rh, nil, err
+	return dualCommitmentResult{canonicalRoot: root}, flush, err
 }
 
 // shadowCrossCheck recomputes block N incrementally and asserts the root matches
@@ -840,11 +914,12 @@ func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockRe
 		cc.fail(ctx, r, fmt.Errorf("shadow incremental base read: %w", err))
 		return
 	}
-	rh, flushOwn, err := cc.computeRootFromUpdates(ctx, targetOf(r), incUpdates, cc.asOfReader)
+	roots, flushOwn, err := cc.computeRootFromUpdates(ctx, targetOf(r), incUpdates, cc.asOfReader)
 	if err != nil {
 		cc.fail(ctx, r, fmt.Errorf("shadow incremental compute: %w", err))
 		return
 	}
+	rh := roots.canonicalRoot
 	if !bytes.Equal(rh, balRoot) {
 		cc.doms.GetCommitmentContext().ResetPendingUpdates()
 		cc.fail(ctx, r, fmt.Errorf("%w: shadow mismatch block %d incremental %x BAL-driven %x",
@@ -857,7 +932,7 @@ func (cc *commitmentCalculator) shadowCrossCheck(ctx context.Context, r *blockRe
 			return
 		}
 	}
-	cc.publish(ctx, commitmentResult{blockNum: r.BlockNum, blockHash: r.BlockHash, txNum: r.lastTxNum, rootHash: rh})
+	cc.publish(ctx, commitmentResult{blockNum: r.BlockNum, blockHash: r.BlockHash, txNum: r.lastTxNum, rootHash: rh, shadowRoot: roots.shadowRoot})
 }
 
 // fail publishes a calculator error. It does NOT cancel execution: the apply
@@ -892,12 +967,13 @@ type commitTarget struct {
 	blockHash  common.Hash
 	parentHash common.Hash
 	lastTxNum  uint64
+	blockTime  uint64
 	stateRoot  common.Hash
 	parent     commitmentdb.ParentState
 }
 
 func targetOf(br *blockResult) commitTarget {
-	t := commitTarget{blockNum: br.BlockNum, blockHash: br.BlockHash, lastTxNum: br.lastTxNum, stateRoot: br.StateRoot, parent: br.parentState}
+	t := commitTarget{blockNum: br.BlockNum, blockHash: br.BlockHash, lastTxNum: br.lastTxNum, stateRoot: br.StateRoot, blockTime: br.BlockTime, parent: br.parentState}
 	if br.Header != nil {
 		t.parentHash = br.Header.ParentHash
 	}
@@ -927,7 +1003,7 @@ type computeMode struct {
 	label       string // error-message context, e.g. "step-boundary "
 	midBlock    bool   // mid-block checkpoint: keep block flags dirty and don't advance lastComputedBlock (block-end otherwise)
 	checkRoot   bool   // compare the computed root against target.stateRoot
-	publishRoot bool   // with checkRoot, publish the successful root too (batch-boundary request), not just mismatches
+	publishRoot bool
 }
 
 // handOffUpdates returns the filled buffer for the caller to compute against and
@@ -983,13 +1059,14 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		return
 	}
 
-	rh, flushOwn, err := cc.computeRootFromUpdates(ctx, t, cc.handOffUpdates(), cc.asOfReader)
+	roots, flushOwn, err := cc.computeRootFromUpdates(ctx, t, cc.handOffUpdates(), cc.asOfReader)
 	if err != nil {
 		cc.computeErr = fmt.Errorf("commitmentCalculator: %scompute failed: %w", m.label, err)
 		cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 		return
 	}
 
+	rh := roots.canonicalRoot
 	mismatch := m.checkRoot && !bytes.Equal(rh, t.stateRoot[:])
 	if flushOwn != nil {
 		if mismatch {
@@ -1013,15 +1090,15 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 		}
 	}
 
-	if !m.checkRoot {
+	if !m.checkRoot && !m.publishRoot {
 		return
 	}
-	if !m.publishRoot && !mismatch {
+	if !m.publishRoot && !mismatch && roots.shadowRoot == nil && len(cc.shadowStopped) == 0 {
 		return
 	}
-	r := commitmentResult{blockNum: t.blockNum, blockHash: t.blockHash, txNum: t.lastTxNum, rootHash: rh}
+	r := commitmentResult{blockNum: t.blockNum, blockHash: t.blockHash, txNum: t.lastTxNum, rootHash: rh, shadowRoot: roots.shadowRoot}
 	if mismatch {
-		r.err = fmt.Errorf("%w: block %d root %x expected %x", ErrWrongTrieRoot, t.blockNum, rh, t.stateRoot)
+		r.err = canonicalRootError(t, rh)
 	}
 	cc.publish(ctx, r)
 }
@@ -1035,28 +1112,344 @@ func (cc *commitmentCalculator) recordProgress(p *commitment.CommitProgress) {
 	}
 }
 
-// computeIsolated computes under a nil changeset accumulator, so a block that
-// owns no changeset records into none. It returns the root and the flush of its
-// own deferred updates, which the caller runs only once the root is accepted.
-func (cc *commitmentCalculator) computeIsolated(ctx context.Context, t commitTarget) ([]byte, func() error, error) {
-	// Flush the previous block's own pending update, hash-routed. The commitment
-	// diff is swapped to nil for the flush so that when that block owns no saved
-	// changeset the flush does not leak its branch deltas into the live
-	// accumulator (a later window block's changeset).
-	if err := func() error {
-		cc.doms.LockChangesetAccumulator()
-		defer cc.doms.UnlockChangesetAccumulator()
-		defer cc.doms.SwapCommitmentDiffLocked(nil)()
-		return cc.doms.FlushPendingUpdatesLocked(cc.roTx)
-	}(); err != nil {
-		return nil, nil, err
+func canonicalRootError(t commitTarget, root []byte) error {
+	if bytes.Equal(root, t.stateRoot[:]) {
+		return nil
+	}
+	return fmt.Errorf("%w: block %d root %x expected %x", ErrWrongTrieRoot, t.blockNum, root, t.stateRoot)
+}
+
+type commitmentFoldArm struct {
+	ctx      *commitmentdb.SharedDomainsCommitmentContext
+	reader   *asOfStateReader
+	buffered *commitmentdb.BufferedPatriciaContext
+	deferred commitmentdb.DeferredDeltaTrie
+}
+
+func (cc *commitmentCalculator) beginCommitmentWorkerTxs(ctx context.Context) (kv.TemporalTx, kv.TemporalTx, kv.TemporalFilesPin, error) {
+	var pin kv.TemporalFilesPin
+	if pinner, ok := cc.roTx.(interface{ Pin() kv.TemporalFilesPin }); ok {
+		pin = pinner.Pin()
+	}
+	hexTx, err := commitmentdb.BeginWorkerRo(ctx, cc.db, pin)
+	if err != nil {
+		if pin != nil {
+			pin.Close()
+		}
+		return nil, nil, nil, err
+	}
+	binTx, err := commitmentdb.BeginWorkerRo(ctx, cc.db, pin)
+	if err != nil {
+		hexTx.Rollback()
+		if pin != nil {
+			pin.Close()
+		}
+		return nil, nil, nil, err
+	}
+	return hexTx, binTx, pin, nil
+}
+
+type dualCommitmentResult struct {
+	canonicalRoot []byte
+	shadowRoot    []byte
+}
+
+type dualFoldResult struct {
+	domain kv.Domain
+	root   []byte
+	err    error
+}
+
+func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget, reader *asOfStateReader) (dualCommitmentResult, error) {
+	hexTx, binTx, pin, err := cc.beginCommitmentWorkerTxs(ctx)
+	if err != nil {
+		return dualCommitmentResult{}, err
+	}
+	defer hexTx.Rollback()
+	defer binTx.Rollback()
+	if pin != nil {
+		defer pin.Close()
 	}
 
-	rh, err := cc.doms.GetCommitmentContext().ComputeCommitmentWithDiff(ctx, cc.roTx, true, t.blockNum, t.lastTxNum, cc.logPrefix, cc.recordProgress, nil)
+	hexCtx := cc.doms.GetCommitmentCtxForDomain(kv.CommitmentDomain)
+	binCtx := cc.doms.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
+	hexArm := commitmentFoldArm{ctx: hexCtx, reader: cloneCommitmentReader(reader, hexTx, kv.CommitmentDomain, t.lastTxNum+1)}
+	binArm := commitmentFoldArm{ctx: binCtx, reader: cloneCommitmentReader(reader, binTx, kv.CommitmentBinDomain, t.lastTxNum+1)}
+
+	canonicalDomain := cc.canonicalCommitmentDomain(t.blockTime)
+	shadowDomain := otherCommitmentDomain(canonicalDomain)
+	var shadowArm *commitmentFoldArm
+	if canonicalDomain == kv.CommitmentBinDomain {
+		cc.stopHexShadowAtWindow(ctx, t)
+		shadowArm = &hexArm
+	} else {
+		shadowArm = &binArm
+	}
+	if cc.domainStopped(canonicalDomain) {
+		return dualCommitmentResult{}, fmt.Errorf("commitment domain %s is stopped", canonicalDomain)
+	}
+	hexDefers := hexCtx.DeferCommitmentUpdates()
+	shadowDefers := shadowArm.ctx.DeferCommitmentUpdates()
+	hexCtx.SetDeferCommitmentUpdates(false)
+	shadowArm.ctx.SetDeferCommitmentUpdates(false)
+	defer hexCtx.SetDeferCommitmentUpdates(hexDefers)
+	defer shadowArm.ctx.SetDeferCommitmentUpdates(shadowDefers)
+	if trie, ok := shadowArm.ctx.Trie().(commitmentdb.DeferredDeltaTrie); ok {
+		shadowArm.deferred = trie
+	}
+	arms := []*commitmentFoldArm{&hexArm, &binArm}
+	folds := make([]dualFoldResult, len(arms))
+	var wg sync.WaitGroup
+	for i, arm := range arms {
+		if arm.ctx.CommitmentDomain() == shadowDomain && cc.domainStopped(shadowDomain) {
+			continue
+		}
+		wg.Go(func() {
+			if arm.deferred != nil {
+				arm.deferred.SetDeferCommitmentUpdates(true)
+				defer arm.deferred.SetDeferCommitmentUpdates(false)
+			}
+			decorate := func(inner commitment.PatriciaContext) commitment.PatriciaContext {
+				if arm.ctx.CommitmentDomain() == shadowDomain {
+					arm.buffered = commitmentdb.NewBufferedPatriciaContext(inner)
+					return arm.buffered
+				}
+				return inner
+			}
+			root, armErr := cc.computeCommitmentArm(ctx, t, arm, decorate)
+			folds[i] = dualFoldResult{domain: arm.ctx.CommitmentDomain(), root: root, err: armErr}
+		})
+	}
+	wg.Wait()
+
+	return cc.finishDualFolds(canonicalDomain, shadowDomain, folds, shadowArm)
+}
+
+func (cc *commitmentCalculator) finishDualFolds(canonicalDomain, shadowDomain kv.Domain, folds []dualFoldResult, shadowArm *commitmentFoldArm) (dualCommitmentResult, error) {
+	var parts [][]commitment.BranchDelta
+	if shadowArm.deferred != nil {
+		parts = shadowArm.deferred.TakeDeferredDeltas()
+	}
+	var result dualCommitmentResult
+	for _, fold := range folds {
+		if fold.domain == canonicalDomain {
+			if fold.err != nil {
+				return result, fold.err
+			}
+			result.canonicalRoot = fold.root
+			continue
+		}
+		if fold.domain != shadowDomain {
+			continue
+		}
+		if fold.err != nil {
+			if errors.Is(fold.err, context.Canceled) || errors.Is(fold.err, context.DeadlineExceeded) {
+				return result, fold.err
+			}
+			cc.logShadowStop(shadowDomain, fold.err)
+			cc.stopShadowDomain(shadowDomain)
+			continue
+		}
+		result.shadowRoot = fold.root
+	}
+	if result.canonicalRoot == nil {
+		return result, fmt.Errorf("commitment: canonical domain %s did not produce a root", canonicalDomain)
+	}
+	if shadowArm.buffered != nil && result.shadowRoot != nil {
+		if err := replayShadowArm(shadowArm.buffered, parts); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return result, err
+			}
+			cc.logShadowStop(shadowDomain, err)
+			cc.stopShadowDomain(shadowDomain)
+			result.shadowRoot = nil
+		}
+	}
+	if result.shadowRoot != nil {
+		mxCommitmentShadowFolds.Inc()
+	}
+	return result, nil
+}
+
+func replayShadowArm(buffered *commitmentdb.BufferedPatriciaContext, parts [][]commitment.BranchDelta) error {
+	for _, part := range parts {
+		for i := range part {
+			if err := buffered.PatriciaContext.PutBranch(part[i].Key, part[i].Data, part[i].Prev); err != nil {
+				return err
+			}
+		}
+	}
+	return buffered.Replay()
+}
+
+func otherCommitmentDomain(domain kv.Domain) kv.Domain {
+	if domain == kv.CommitmentBinDomain {
+		return kv.CommitmentDomain
+	}
+	return kv.CommitmentBinDomain
+}
+
+const hexShadowStopMargin = 32
+
+func shouldStopHexShadow(activationBlock, window, finalizedBlock, blockNum uint64) bool {
+	return finalizedBlock >= activationBlock && blockNum > activationBlock && blockNum-activationBlock > window
+}
+
+func (cc *commitmentCalculator) stopHexShadowAtWindow(ctx context.Context, t commitTarget) {
+	if cc.domainStopped(kv.CommitmentDomain) {
+		return
+	}
+	if !cc.hasActivationBlock && (cc.blockReader != nil || t.blockNum == 0) {
+		binaryBlock := t.blockNum
+		if cc.hasFirstBlock && cc.chainConfig.IsBinaryTrie(cc.firstBlockTime) {
+			binaryBlock = cc.firstBlockNum
+		}
+		if activation, found, err := binaryTrieActivationBlock(ctx, cc.roTx, cc.blockReader, cc.chainConfig, binaryBlock); err == nil && found {
+			cc.activationBlock, cc.hasActivationBlock = activation, true
+		}
+	}
+	if cc.hasActivationBlock && shouldStopHexShadow(cc.activationBlock, cc.hexStopWindow, cc.finalizedBlockNum, t.blockNum) {
+		cc.stopShadowDomain(kv.CommitmentDomain)
+		if cc.logger != nil {
+			cc.logger.Info("["+cc.logPrefix+"] hex shadow commitment stopped: binary-trie activation block is finalized", "activation", cc.activationBlock, "finalized", cc.finalizedBlockNum, "block", t.blockNum)
+		}
+	}
+}
+
+func (cc *commitmentCalculator) canonicalCommitmentDomain(blockTime uint64) kv.Domain {
+	if cc.chainConfig != nil && cc.chainConfig.IsBinaryTrie(blockTime) {
+		return kv.CommitmentBinDomain
+	}
+	return kv.CommitmentDomain
+}
+
+func (cc *commitmentCalculator) stopShadowDomain(domain kv.Domain) {
+	if cc.shadowStopped == nil {
+		cc.shadowStopped = make(map[kv.Domain]bool)
+	}
+	cc.shadowStopped[domain] = true
+	if cc.doms != nil {
+		if ctx := cc.doms.GetCommitmentCtxForDomain(domain); ctx != nil {
+			ctx.ResetPendingUpdates()
+		}
+	}
+}
+
+func (cc *commitmentCalculator) logShadowStop(domain kv.Domain, err error) {
+	if cc.logger == nil {
+		return
+	}
+	msg := "[" + cc.logPrefix + "] shadow commitment domain stopped"
+	args := []any{"domain", domain, "err", err}
+	if domain == kv.CommitmentBinDomain {
+		msg += "; blocks from binaryTrieTime on will fail"
+		args = append(args, "remedy", binaryShadowStoppedRemedy)
+	}
+	cc.logger.Error(msg, args...)
+}
+
+func (cc *commitmentCalculator) domainStopped(domain kv.Domain) bool {
+	if cc.shadowStopped[domain] {
+		return true
+	}
+	if cc.roTx == nil {
+		return false
+	}
+	p, ok := cc.roTx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool })
+	return ok && p.CommitmentDomainStopped(domain)
+}
+
+func recordStoppedCommitmentDomains(tx kv.TemporalRwTx, local map[kv.Domain]bool) error {
+	stopped, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool })
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		if !local[domain] && (!ok || !stopped.CommitmentDomainStopped(domain)) {
+			continue
+		}
+		if err := rawdb.WriteCommitmentDomainStopped(tx, domain); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func cloneCommitmentReader(reader *asOfStateReader, roTx kv.TemporalTx, domain kv.Domain, txNum uint64) *asOfStateReader {
+	clone := *reader
+	clone.roTx = roTx
+	clone.dr = reader.dr.CloneWithTx(roTx)
+	if domain == kv.CommitmentBinDomain && reader.prefetched != nil {
+		clone.prefetched = reader.prefetched.bin
+	}
+	clone.txNum = txNum
+	return &clone
+}
+
+func (cc *commitmentCalculator) computeCommitmentArm(ctx context.Context, t commitTarget, arm *commitmentFoldArm, decorate func(commitment.PatriciaContext) commitment.PatriciaContext) ([]byte, error) {
+	arm.ctx.SetStateReader(arm.reader)
+	if arm.ctx.CommitmentDomain() == kv.CommitmentDomain {
+		arm.ctx.SetFeed(&cc.feed.Feed)
+	} else {
+		arm.ctx.SetPBinFeed(cc.binFeed)
+	}
+	if !cc.ownsChangeset(t.blockNum) {
+		rh, flushOwn, err := cc.computeIsolated(ctx, t, arm.ctx, arm.reader.roTx, arm.reader, decorate)
+		if err != nil {
+			return nil, err
+		}
+		if flushOwn != nil {
+			if err := flushOwn(); err != nil {
+				return nil, err
+			}
+		}
+		return rh, nil
+	}
+	return cc.computeWithBlockAccumulator(ctx, t, arm.ctx, arm.reader.roTx, arm.reader, decorate)
+}
+
+// computeIsolated computes with no changeset diff, so a block that owns no
+// changeset records into none. It returns the root and the flush of its own
+// deferred updates, which the caller runs only once the root is accepted.
+func (cc *commitmentCalculator) computeIsolated(ctx context.Context, t commitTarget, sdc *commitmentdb.SharedDomainsCommitmentContext, roTx kv.TemporalTx, reader commitmentdb.StateReader, decorate func(commitment.PatriciaContext) commitment.PatriciaContext) ([]byte, func() error, error) {
+	if sdc == cc.doms.GetCommitmentContext() {
+		if err := func() error {
+			cc.doms.LockChangesetAccumulator()
+			defer cc.doms.UnlockChangesetAccumulator()
+			defer cc.doms.SwapCommitmentDiffLocked(sdc.CommitmentDomain(), nil)()
+			return cc.doms.FlushPendingUpdatesLocked(roTx)
+		}(); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	rh, err := sdc.ComputeCommitmentWithDiff(ctx, roTx, true, t.blockNum, t.lastTxNum, cc.logPrefix, cc.progressFor(sdc), nil, reader, decorate)
 	if err != nil {
 		return nil, nil, err
 	}
-	return rh, func() error { return cc.doms.FlushPendingUpdatesWithoutChangeset(cc.roTx) }, nil
+	if sdc == cc.doms.GetCommitmentContext() {
+		return rh, func() error { return cc.doms.FlushPendingUpdatesWithoutChangeset(roTx) }, nil
+	}
+	return rh, nil, nil
+}
+
+func (cc *commitmentCalculator) isUnfrozenStepEdge(txNum uint64) bool {
+	if cc.binFeed == nil {
+		return cc.doms.IsUnfrozenStepEdge(cc.roTx, kv.CommitmentDomain, txNum)
+	}
+	if ss := cc.doms.StepSize(); ss == 0 || (txNum+1)%ss != 0 {
+		return false
+	}
+	for _, domain := range cc.doms.CommitmentDomains() {
+		if cc.doms.IsUnfrozenStepEdge(cc.roTx, domain, txNum) {
+			return true
+		}
+	}
+	return false
+}
+
+func (cc *commitmentCalculator) progressFor(sdc *commitmentdb.SharedDomainsCommitmentContext) func(*commitment.CommitProgress) {
+	if sdc == cc.doms.GetCommitmentContext() {
+		return cc.recordProgress
+	}
+	return nil
 }
 
 // flushPendingUpdatesWithoutChangeset eagerly applies the pending deferred
@@ -1064,14 +1457,7 @@ func (cc *commitmentCalculator) computeIsolated(ctx context.Context, t commitTar
 // not pend into the first window block's changeset-routed compute.
 
 func (cc *commitmentCalculator) flushPendingUpdatesWithoutChangeset(ctx context.Context, br *blockResult) {
-	// The closure bounds the locked window: publish must stay outside it, since
-	// its send can block on the apply loop, which contends on changesetMu.
-	err := func() error {
-		cc.doms.LockChangesetAccumulator()
-		defer cc.doms.UnlockChangesetAccumulator()
-		defer cc.doms.SwapCommitmentDiffLocked(nil)()
-		return cc.doms.FlushPendingUpdatesLocked(cc.roTx)
-	}()
+	err := cc.doms.FlushPendingUpdatesWithoutChangeset(cc.roTx)
 	if err != nil {
 		cc.publish(ctx, commitmentResult{
 			blockNum: br.BlockNum,
@@ -1082,6 +1468,9 @@ func (cc *commitmentCalculator) flushPendingUpdatesWithoutChangeset(ctx context.
 }
 
 func (cc *commitmentCalculator) publish(ctx context.Context, r commitmentResult) {
+	if len(cc.shadowStopped) != 0 {
+		r.stopped = maps.Clone(cc.shadowStopped)
+	}
 	// Best-effort send; log only genuine errors (wrong-root and shutdown cancels
 	// are expected). The apply loop surfaces the authoritative error.
 	if r.err != nil && cc.logger != nil &&
@@ -1109,17 +1498,19 @@ func (cc *commitmentCalculator) publish(ctx context.Context, r commitmentResult)
 // match, misrouting the [state] write and producing off-by-one wrong roots. It
 // also stamps the pending deferred update with the block's hash so the next
 // call's FlushPendingUpdates uses the same hash-aware routing.
-func (cc *commitmentCalculator) computeWithBlockAccumulator(ctx context.Context, t commitTarget) ([]byte, error) {
+func (cc *commitmentCalculator) computeWithBlockAccumulator(ctx context.Context, t commitTarget, sdc *commitmentdb.SharedDomainsCommitmentContext, roTx kv.TemporalTx, reader commitmentdb.StateReader, decorate func(commitment.PatriciaContext) commitment.PatriciaContext) ([]byte, error) {
 	defer func() {
-		if upd := cc.doms.GetCommitmentContext().PeekPendingUpdate(); upd != nil && upd.BlockNum == t.blockNum {
+		if upd := sdc.PeekPendingUpdate(); upd != nil && upd.BlockNum == t.blockNum {
 			upd.BlockHash = t.blockHash
 		}
 	}()
 
 	// Flush block N-1's own pending update (hash-routed to N-1's saved changeset,
 	// independent of N's diff below).
-	if err := cc.doms.FlushPendingUpdates(cc.roTx); err != nil {
-		return nil, err
+	if sdc == cc.doms.GetCommitmentContext() {
+		if err := cc.doms.FlushPendingUpdates(roTx); err != nil {
+			return nil, err
+		}
 	}
 
 	// The exec loop saves the accumulator by hash before dispatching the block, so
@@ -1129,8 +1520,8 @@ func (cc *commitmentCalculator) computeWithBlockAccumulator(ctx context.Context,
 	if cs == nil {
 		return nil, fmt.Errorf("no changeset accumulator saved for block %d (%x)", t.blockNum, t.blockHash)
 	}
-	diff := &cs.Diffs[kv.CommitmentDomain]
-	return cc.doms.GetCommitmentContext().ComputeCommitmentWithDiff(ctx, cc.roTx, true, t.blockNum, t.lastTxNum, cc.logPrefix, cc.recordProgress, diff)
+	diff := &cs.Diffs[sdc.CommitmentDomain()]
+	return sdc.ComputeCommitmentWithDiff(ctx, roTx, true, t.blockNum, t.lastTxNum, cc.logPrefix, cc.progressFor(sdc), diff, reader, decorate)
 }
 
 // asOfStateReader reads account/storage/code at a specific txNum via
@@ -1168,8 +1559,8 @@ func (r *asOfStateReader) CheckDataAvailable(d kv.Domain, step kv.Step) error {
 }
 
 func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (enc []byte, step kv.Step, err error) {
-	if d == kv.CommitmentDomain {
-		if enc, step, ok := r.prefetchedBranch(plainKey); ok {
+	if d == kv.CommitmentDomain || d == kv.CommitmentBinDomain {
+		if enc, step, ok := r.prefetchedBranch(d, plainKey); ok {
 			return enc, step, nil
 		}
 		// Branches: use GetLatest — written only by this calculator, sequential.
@@ -1201,11 +1592,11 @@ func (r *asOfStateReader) Read(d kv.Domain, plainKey []byte, stepSize uint64) (e
 	return enc, step, nil
 }
 
-func (r *asOfStateReader) prefetchedBranch(key []byte) ([]byte, kv.Step, bool) {
+func (r *asOfStateReader) prefetchedBranch(d kv.Domain, key []byte) ([]byte, kv.Step, bool) {
 	if r.prefetched == nil {
 		return nil, 0, false
 	}
-	if _, maxStep, inMem := r.sd.GetLatestFromMemory(kv.CommitmentDomain, key); inMem || maxStep != kv.NoStepBound {
+	if _, maxStep, inMem := r.sd.GetLatestFromMemory(d, key); inMem || maxStep != kv.NoStepBound {
 		return nil, 0, false
 	}
 	return r.prefetched.get(key)
@@ -1253,3 +1644,29 @@ func (r *asOfStateReader) clone(tx kv.TemporalTx, workerCtx context.Context) com
 // BindsWorkerTx: CloneForWorker rebinds roTx and the domain reader to the handed
 // tx, so every read resolves on the worker's own tx and the fold need not serialize.
 func (r *asOfStateReader) BindsWorkerTx() bool { return true }
+
+const binaryShadowStoppedRemedy = "convert this datadir with integration commitment convert-pbt --keep-hex --output.datadir=<new dir>, then run integration commitment attach-pbt --from=<new dir>"
+
+func CheckBinaryShadowRunning(tx kv.Getter, config *chain.Config, logger log.Logger) error {
+	if config == nil {
+		return nil
+	}
+	stopped, err := rawdb.ReadCommitmentDomainStopped(tx, kv.CommitmentBinDomain)
+	if err != nil {
+		return err
+	}
+	if lifecycle, ok := tx.(interface{ AggTx() any }); ok {
+		if provider, ok := lifecycle.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok {
+			stopped = stopped || provider.CommitmentDomainStopped(kv.CommitmentBinDomain)
+		}
+	}
+	if !stopped {
+		return nil
+	}
+	if !config.IsBinaryTrieScheduled() {
+		logger.Warn("binary commitment domain is stopped; a node given binaryTrieTime will refuse to start until it is rebuilt: " + binaryShadowStoppedRemedy)
+		return nil
+	}
+	return fmt.Errorf("binary commitment domain is stopped and binaryTrieTime %d is scheduled, so every block from the fork on would fail: %s",
+		*config.BinaryTrieTime, binaryShadowStoppedRemedy)
+}

@@ -45,16 +45,26 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 )
+
+type commitmentRootChecker struct {
+	br           dbservices.FullBlockReader
+	logger       log.Logger
+	config       *chain.Config
+	binaryDomain kv.Domain
+}
 
 func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.FullBlockReader, failFast bool, logger log.Logger) error {
 	tx, err := db.BeginTemporalRo(ctx)
@@ -64,32 +74,41 @@ func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.
 	defer tx.Rollback()
 	aggTx := state.AggTx(tx)
 	defer aggTx.Close()
-	allFiles := aggTx.Files(kv.CommitmentDomain)
+	binaryDomain, hasBinDomain := aggTx.Agg().BinaryCommitmentDomain()
+	checker := commitmentRootChecker{br: br, logger: logger, binaryDomain: binaryDomain}
+	if binaryDomain == kv.CommitmentBinDomain {
+		genesis, err := rawdb.ReadCanonicalHash(tx, 0)
+		if err != nil {
+			return err
+		}
+		checker.config, err = rawdb.ReadChainConfig(tx, genesis)
+		if err != nil {
+			return err
+		}
+	}
 	// atm our older files are missing the root due to purification, so this flag can be used to only check the last file
 	onlyCheckLastFile := dbg.EnvBool("CHECK_COMMITMENT_ROOT_ONLY_LAST_FILE", false)
 	// may want to check all files for root key presence, but only recompute for the last file (due to purification)
 	onlyRecomputeLastFile := dbg.EnvBool("CHECK_COMMITMENT_ROOT_ONLY_LAST_FILE_RECOMPUTE", false)
-	files := make([]state.VisibleFile, 0, len(allFiles))
-	for _, f := range allFiles {
-		if strings.HasSuffix(f.Fullpath(), ".kv") {
-			files = append(files, f)
-		}
-	}
-	logger.Info("[integrity] CommitmentRoot files discovered", "total", len(allFiles), "kvFiles", len(files), "onlyCheckLastFile", onlyCheckLastFile, "onlyRecomputeLastFile", onlyRecomputeLastFile)
 	if err := aggTx.AssertFilesGap(); err != nil {
 		return fmt.Errorf("%w: CommitmentRoot: %w", ErrIntegrity, err)
 	}
-	if len(files) == 0 {
+	var files []state.VisibleFile
+	if binaryDomain != kv.CommitmentDomain {
+		files = commitmentDataFiles(tx, kv.CommitmentDomain)
+	}
+	logger.Info("[integrity] CommitmentRoot files discovered", "hexFiles", len(files), "onlyCheckLastFile", onlyCheckLastFile, "onlyRecomputeLastFile", onlyRecomputeLastFile)
+	if len(files) == 0 && !hasBinDomain {
 		logger.Warn("[integrity] CommitmentRoot: no commitment .kv files found, nothing to check")
 		return nil
 	}
-	if onlyCheckLastFile {
+	if onlyCheckLastFile && len(files) != 0 {
 		files = files[len(files)-1:]
 	}
 	var integrityErr error
 	for i, file := range files {
 		recompute := !onlyRecomputeLastFile || i == len(files)-1
-		err = checkCommitmentRootInFile(ctx, db, br, file, recompute, logger)
+		err = checker.checkCommitmentRootInFile(ctx, db, file, recompute)
 		if err != nil {
 			if !errors.Is(err, ErrIntegrity) {
 				return err
@@ -102,10 +121,99 @@ func CheckCommitmentRoot(ctx context.Context, db kv.TemporalRoDB, br dbservices.
 			continue
 		}
 	}
+	if hasBinDomain {
+		if err := checker.checkPBinCommitmentStateFiles(ctx, tx); err != nil {
+			err = fmt.Errorf("%w: binary commitment state: %w", ErrIntegrity, err)
+			if failFast {
+				return err
+			}
+			logger.Warn(err.Error())
+			integrityErr = err
+		}
+		_, err = state.VerifyPBinDomainRoot(ctx, tx, aggTx.Agg(), binaryDomain, 0)
+		if err != nil {
+			err = fmt.Errorf("%w: binary commitment: %w", ErrIntegrity, err)
+			if failFast {
+				return err
+			}
+			logger.Warn(err.Error())
+			integrityErr = err
+		}
+	}
 	return integrityErr
 }
 
-func checkCommitmentRootInFile(ctx context.Context, db kv.TemporalRoDB, br dbservices.FullBlockReader, f state.VisibleFile, recompute bool, logger log.Logger) error {
+func commitmentDataFiles(tx kv.TemporalTx, domain kv.Domain) []state.VisibleFile {
+	allFiles := tx.Debug().DomainFiles(domain)
+	files := make([]state.VisibleFile, 0, len(allFiles))
+	for _, file := range allFiles {
+		if strings.HasSuffix(file.Fullpath(), ".kv") {
+			files = append(files, file)
+		}
+	}
+	return files
+}
+
+func (c *commitmentRootChecker) checkPBinCommitmentStateFiles(ctx context.Context, tx kv.TemporalTx) error {
+	files := commitmentDataFiles(tx, c.binaryDomain)
+	if len(files) == 0 {
+		return errors.New("commitment state is missing from binary files")
+	}
+	_, conversionTx, hasConversion, err := kv.ReadConversionPoint(tx.Debug().Dirs())
+	if err != nil {
+		return err
+	}
+	for i, file := range files {
+		maxTxNum := fileLookupMaxTxNum(file.EndRootNum())
+		value, found, start, end, err := tx.Debug().GetLatestFromFiles(c.binaryDomain, commitment.KeyCommitmentState, maxTxNum)
+		if err != nil {
+			return err
+		}
+		if !found || len(value) == 0 {
+			if i < len(files)-1 && hasConversion && file.EndRootNum() <= conversionTx {
+				continue
+			}
+			return fmt.Errorf("binary commitment state is missing from %s", filepath.Base(file.Fullpath()))
+		}
+		if start != file.StartRootNum() || end != file.EndRootNum() {
+			return fmt.Errorf("binary commitment state range does not match %s", filepath.Base(file.Fullpath()))
+		}
+		if commitment.IsPBinState(value) {
+			return fmt.Errorf("binary commitment state has no block and transaction numbers in %s", filepath.Base(file.Fullpath()))
+		}
+		rootRecord, err := commitment.PBinStateRootRecord(value)
+		if err != nil {
+			return err
+		}
+		var info commitmentRootInfo
+		info.txNum, info.blockNum = commitmentdb.DecodeTxBlockNums(value)
+		key := pbt.GlobalRootKey()
+		branch, _, _, _, err := tx.Debug().GetLatestFromFiles(c.binaryDomain, key, maxTxNum)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(rootRecord, branch) {
+			return fmt.Errorf("binary commitment state does not match root record in %s", filepath.Base(file.Fullpath()))
+		}
+		if len(branch) != 0 {
+			record, err := pbt.DecodeRecord(key, branch)
+			if err != nil {
+				return err
+			}
+			info.rootHash, err = pbt.Fold(key, &record)
+			if err != nil {
+				return err
+			}
+		}
+		if err := c.checkRoot(ctx, tx, file, &info, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (c *commitmentRootChecker) checkCommitmentRootInFile(ctx context.Context, db kv.TemporalRoDB, f state.VisibleFile, recompute bool) error {
+	logger := c.logger
 	tx, err := db.BeginTemporalRo(ctx) // we need separate RoTx per file if we re-compute commitment for more than 1 file
 	if err != nil {
 		return err
@@ -115,7 +223,10 @@ func checkCommitmentRootInFile(ctx context.Context, db kv.TemporalRoDB, br dbser
 	startTxNum := f.StartRootNum()
 	endTxNum := f.EndRootNum()
 	logger.Info("[integrity] CommitmentRoot", "kv", fileName, "startTxNum", startTxNum, "endTxNum", endTxNum)
-	info, err := checkCommitmentRootViaFileData(ctx, tx, br, f, logger)
+	info, err := checkCommitmentRootViaFileData(tx, f)
+	if err == nil {
+		err = c.checkRoot(ctx, tx, f, &info, false)
+	}
 	if err != nil {
 		return fmt.Errorf("%w: in %s with startTxNum=%d, endTxNum=%d", err, fileName, startTxNum, endTxNum)
 	}
@@ -147,11 +258,11 @@ func (info commitmentRootInfo) PartialBlock() bool {
 	return info.txNum < info.blockMaxTxNum
 }
 
-func checkCommitmentRootViaFileData(ctx context.Context, tx kv.TemporalTx, br dbservices.FullBlockReader, f state.VisibleFile, logger log.Logger) (commitmentRootInfo, error) {
+func checkCommitmentRootViaFileData(tx kv.TemporalTx, f state.VisibleFile) (commitmentRootInfo, error) {
 	var info commitmentRootInfo
 	startTxNum := f.StartRootNum()
 	endTxNum := f.EndRootNum()
-	maxTxNum := endTxNum - 1
+	maxTxNum := fileLookupMaxTxNum(endTxNum)
 	stateKey, v, ok, start, end, err := latestCommitmentStateFromFiles(tx, maxTxNum)
 	if err != nil {
 		return info, err
@@ -165,54 +276,74 @@ func checkCommitmentRootViaFileData(ctx context.Context, tx kv.TemporalTx, br db
 	if end != endTxNum {
 		return info, fmt.Errorf("%w: commitment root not found with same endTxNum: %d != %d", ErrIntegrity, end, endTxNum)
 	}
-	rootHashBytes, blockNum, txNum, err := extractCommitmentStateRoot(stateKey, v)
+	rootHashBytes, blockNum, txNum, err := ExtractCommitmentStateRoot(stateKey, v)
 	if err != nil {
 		return info, fmt.Errorf("%w: commitment root could not be extracted: %w", ErrIntegrity, err)
 	}
-	if txNum >= endTxNum {
-		return info, fmt.Errorf("%w: commitment root txNum is gte endTxNum: %d >= %d", ErrIntegrity, txNum, endTxNum)
+	info.rootHash, info.blockNum, info.txNum = common.Hash(rootHashBytes), blockNum, txNum
+	return info, nil
+}
+
+func (c *commitmentRootChecker) checkRoot(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info *commitmentRootInfo, binary bool) error {
+	blockNum, txNum := info.blockNum, info.txNum
+	startTxNum, endTxNum := f.StartRootNum(), f.EndRootNum()
+	if txNum > endTxNum {
+		return fmt.Errorf("%w: commitment root txNum is gt endTxNum: %d > %d", ErrIntegrity, txNum, endTxNum)
 	}
 	if txNum < startTxNum {
-		return info, fmt.Errorf("%w: commitment root txNum is lt startTxNum: %d < %d", ErrIntegrity, txNum, startTxNum)
+		return fmt.Errorf("%w: commitment root txNum is lt startTxNum: %d < %d", ErrIntegrity, txNum, startTxNum)
 	}
-	txNumReader := br.TxnumReader()
+	txNumReader := c.br.TxnumReader()
 	blockMinTxNum, err := txNumReader.Min(ctx, tx, blockNum)
 	if err != nil {
-		return info, err
+		return err
 	}
 	blockMaxTxNum, err := txNumReader.Max(ctx, tx, blockNum)
 	if err != nil {
-		return info, err
+		return err
 	}
 	if txNum > blockMaxTxNum {
-		return info, fmt.Errorf("%w: commitment root txNum gt blockMaxTxNum for block %d: %d > %d", ErrIntegrity, blockNum, txNum, blockMaxTxNum)
+		return fmt.Errorf("%w: commitment root txNum gt blockMaxTxNum for block %d: %d > %d", ErrIntegrity, blockNum, txNum, blockMaxTxNum)
 	}
 	if txNum < blockMinTxNum {
-		return info, fmt.Errorf("%w: commitment root txNum is lt blockMinTxNum for block %d: %d < %d", ErrIntegrity, blockNum, txNum, blockMinTxNum)
+		return fmt.Errorf("%w: commitment root txNum is lt blockMinTxNum for block %d: %d < %d", ErrIntegrity, blockNum, txNum, blockMinTxNum)
 	}
 	if txNum == 0 {
-		return info, fmt.Errorf("%w: commitment root txNum should not be zero", ErrIntegrity)
+		return fmt.Errorf("%w: commitment root txNum should not be zero", ErrIntegrity)
 	}
-	rootHash := common.Hash(rootHashBytes)
-	if rootHash == (common.Hash{}) {
-		return info, fmt.Errorf("%w: commitment root is empty", ErrIntegrity)
+	if !binary && info.rootHash == (common.Hash{}) {
+		return fmt.Errorf("%w: commitment root is empty", ErrIntegrity)
 	}
-	info.rootHash, info.blockNum, info.txNum, info.blockMinTxNum, info.blockMaxTxNum = rootHash, blockNum, txNum, blockMinTxNum, blockMaxTxNum
+	info.blockMinTxNum, info.blockMaxTxNum = blockMinTxNum, blockMaxTxNum
 	if info.PartialBlock() {
-		logger.Info("[integrity] CommitmentRoot skipping partial block", "file", filepath.Base(f.Fullpath()), "blockNum", blockNum, "txNum", txNum, "blockMinTxNum", blockMinTxNum, "blockMaxTxNum", blockMaxTxNum)
-		return info, nil
+		c.logger.Info("[integrity] CommitmentRoot skipping partial block", "file", filepath.Base(f.Fullpath()), "blockNum", blockNum, "txNum", txNum, "blockMinTxNum", blockMinTxNum, "blockMaxTxNum", blockMaxTxNum)
+		return nil
 	}
-	h, err := br.HeaderByNumber(ctx, tx, blockNum)
+	h, err := c.br.HeaderByNumber(ctx, tx, blockNum)
 	if err != nil {
-		return info, err
+		return err
 	}
 	if h == nil {
-		return info, fmt.Errorf("%w: missing canonical header for block %d", ErrIntegrity, blockNum)
+		return fmt.Errorf("%w: missing canonical header for block %d", ErrIntegrity, blockNum)
 	}
-	if h.Root != rootHash {
-		return info, fmt.Errorf("%w: commitment root does not match header root for block %d: %s != %s", ErrIntegrity, blockNum, h.Root, rootHash)
+	want := h.Root
+	if c.binaryDomain == kv.CommitmentBinDomain && binary != (c.config != nil && c.config.IsBinaryTrie(h.Time)) {
+		shadow, err := rawdb.ReadShadowStateRoot(tx, h.Hash(), blockNum)
+		if err != nil {
+			return err
+		}
+		if len(shadow) == 0 && binary && c.config == nil {
+			return nil
+		}
+		if len(shadow) != length.Hash {
+			return fmt.Errorf("%w: missing shadow root for block %d", ErrIntegrity, blockNum)
+		}
+		want = common.Hash(shadow)
 	}
-	return info, nil
+	if want != info.rootHash {
+		return fmt.Errorf("%w: commitment root does not match expected root for block %d: %s != %s", ErrIntegrity, blockNum, want, info.rootHash)
+	}
+	return nil
 }
 
 func latestCommitmentStateFromFiles(tx kv.TemporalTx, maxTxNum uint64) (stateKey, value []byte, found bool, startTxNum, endTxNum uint64, err error) {
@@ -225,7 +356,7 @@ func latestCommitmentStateFromFiles(tx kv.TemporalTx, maxTxNum uint64) (stateKey
 	return nil, nil, false, 0, 0, nil
 }
 
-func extractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64, error) {
+func ExtractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64, error) {
 	if bytes.Equal(stateKey, commitment.KeyCommitmentV3State) {
 		blockNum, txNum, root, err := commitment.DecodeCommitmentV3State(value)
 		return root, blockNum, txNum, err
@@ -233,9 +364,16 @@ func extractCommitmentStateRoot(stateKey, value []byte) ([]byte, uint64, uint64,
 	return v2.HexTrieExtractStateRoot(value)
 }
 
+func fileLookupMaxTxNum(endTxNum uint64) uint64 {
+	if endTxNum == 0 {
+		return 0
+	}
+	return endTxNum - 1
+}
+
 func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.VisibleFile, info commitmentRootInfo, logger log.Logger) (*execctx.SharedDomains, error) {
-	maxTxNum := f.EndRootNum() - 1
-	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithSequentialCommitment())
+	maxTxNum := f.EndRootNum()
+	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return nil, err
 	}
@@ -244,7 +382,7 @@ func checkCommitmentRootViaSd(ctx context.Context, tx kv.TemporalTx, f state.Vis
 	} else {
 		sd.GetCommitmentCtx().SetTraceWriter(nil)
 	}
-	sd.GetCommitmentCtx().SetStateReader(commitmentdb.NewFilesOnlyStateReader(tx, maxTxNum))
+	sd.GetCommitmentCtx().SetStateReader(commitmentdb.NewFilesOnlyStateReader(tx, fileLookupMaxTxNum(maxTxNum)))
 	latestTxNum, _, err := sd.SeekCommitment(ctx, tx) // seek commitment again to use the new state reader instead
 	if err != nil {
 		return nil, err
@@ -595,7 +733,7 @@ func computeCommitmentFileScan(file state.VisibleFile) commitmentFileScan {
 			return commitmentFileScan{referenced: true}
 		}
 		v, _ = g.Next(v[:0])
-		if bytes.Equal(k, commitmentdb.KeyCommitmentState) {
+		if commitment.IsCommitmentStateKey(k) {
 			continue
 		}
 		counts.branchKeys++
@@ -697,7 +835,7 @@ func checkCommitmentKvDeref(ctx context.Context, file state.VisibleFile, stepSiz
 				return
 			}
 			branchValue, _ := commReader.Next(branchValueBuf[:0])
-			if bytes.Equal(branchKey, commitmentdb.KeyCommitmentState) {
+			if commitment.IsCommitmentStateKey(branchKey) {
 				logger.Info("[integrity] CommitmentKvDeref skipping state key", "valueLen", len(branchValue), "file", fileName)
 				continue
 			}
@@ -1002,8 +1140,8 @@ func checkCommitmentHistValBucket(ctx context.Context, tx kv.TemporalTx, br dbse
 		if err != nil {
 			return 0, err
 		}
-		if bytes.Equal(k, commitmentdb.KeyCommitmentState) {
-			rootHashBytes, blockNum, txNum, err := v2.HexTrieExtractStateRoot(v)
+		if commitment.IsCommitmentStateKey(k) {
+			rootHashBytes, blockNum, txNum, err := ExtractCommitmentStateRoot(k, v)
 			if err != nil {
 				return 0, fmt.Errorf("issue extracting state root value in %s for [%d,%d) tx nums: %w", fileName, bucketStart, bucketEnd, err)
 			}
@@ -1170,7 +1308,7 @@ func CheckCommitmentHistAtBlk(ctx context.Context, db kv.TemporalRoDB, br dbserv
 		return err
 	}
 	defer tx.Rollback()
-	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithSequentialCommitment())
+	sd, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return err
 	}
@@ -1239,7 +1377,7 @@ func CheckCommitmentHistAtBlkRange(ctx context.Context, sc SamplerCfg, db kv.Tem
 				return err
 			}
 			defer tx.Rollback()
-			sd, err := execctx.NewSharedDomains(wCtx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithSequentialCommitment())
+			sd, err := execctx.NewSharedDomains(wCtx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithHexCommitmentOnly())
 			if err != nil {
 				return err
 			}
@@ -1253,7 +1391,7 @@ func CheckCommitmentHistAtBlkRange(ctx context.Context, sc SamplerCfg, db kv.Tem
 			for blockNum := range sampler.BlockNums(windowStart, windowEnd) {
 				// Fresh SharedDomains per block: an SD is committed-or-closed,
 				// never reset in place.
-				sd, err := execctx.NewSharedDomains(wCtx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithSequentialCommitment())
+				sd, err := execctx.NewSharedDomains(wCtx, tx, logger, execctx.WithoutDeferredBranchUpdates(), execctx.WithHexCommitmentOnly(), execctx.WithSequentialCommitment())
 				if err != nil {
 					return err
 				}
@@ -1422,7 +1560,7 @@ func checkStateCorrespondenceBase(ctx context.Context, file state.VisibleFile, f
 		}
 		branchValue, _ := commReader.Next(branchValueBuf[:0])
 
-		if bytes.Equal(branchKey, commitmentdb.KeyCommitmentState) {
+		if commitment.IsCommitmentStateKey(branchKey) {
 			continue
 		}
 		branchKeys++
@@ -1636,7 +1774,7 @@ func checkStateCorrespondenceReverse(ctx context.Context, file state.VisibleFile
 		}
 		branchValue, _ := commReader.Next(branchValueBuf[:0])
 
-		if bytes.Equal(branchKey, commitmentdb.KeyCommitmentState) {
+		if commitment.IsCommitmentStateKey(branchKey) {
 			continue
 		}
 		branchKeys++
@@ -2015,7 +2153,7 @@ func extractCommitmentRefsToCollectors(ctx context.Context, file state.VisibleFi
 		}
 		branchValue, _ := commReader.Next(branchValueBuf[:0])
 
-		if bytes.Equal(branchKey, commitmentdb.KeyCommitmentState) {
+		if commitment.IsCommitmentStateKey(branchKey) {
 			continue
 		}
 
@@ -2205,7 +2343,7 @@ func checkHashVerification(ctx context.Context, file state.VisibleFile, failFast
 			}
 			branchValue, _ := commReader.Next(branchValueBuf[:0])
 
-			if bytes.Equal(branchKey, commitmentdb.KeyCommitmentState) {
+			if commitment.IsCommitmentStateKey(branchKey) {
 				continue
 			}
 

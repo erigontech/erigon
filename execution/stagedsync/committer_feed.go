@@ -98,12 +98,18 @@ func (cc *commitmentCalculator) prefetchBAL(list types.BlockAccessList, keys *ba
 
 type feedBuffer struct {
 	commitment.Feed
-	updates []commitment.Update
-	slots   []commitment.FeedSlot
-	values  []byte
+	updates  []commitment.Update
+	slots    []commitment.FeedSlot
+	binSlots []commitment.PBinFeedSlot
+	values   []byte
 }
 
 func (f *feedBuffer) appendSlot(view *state.VersionMapView, addr accounts.Address, slot accounts.StorageKey, hash [32]byte) {
+	value := f.appendSlotValue(view, addr, slot)
+	f.slots = append(f.slots, commitment.FeedSlot{Hash: hash, Value: value})
+}
+
+func (f *feedBuffer) appendSlotValue(view *state.VersionMapView, addr accounts.Address, slot accounts.StorageKey) []byte {
 	at := len(f.values)
 	if val, ok := view.GetStorage(addr, slot); ok && !val.IsZero() {
 		n := val.ByteLen()
@@ -111,7 +117,7 @@ func (f *feedBuffer) appendSlot(view *state.VersionMapView, addr accounts.Addres
 		val.WriteToSlice(f.values[at:])
 	}
 	end := len(f.values)
-	f.slots = append(f.slots, commitment.FeedSlot{Hash: hash, Value: f.values[at:end:end]})
+	return f.values[at:end:end]
 }
 
 // emitBALFeed is accumulateBAL(list, afterTxIndex, maxTxIndex) followed by
@@ -163,19 +169,42 @@ func (cc *commitmentCalculator) emitTouchedFeed(view *state.VersionMapView) erro
 		slots += len(m)
 	}
 	f.Keys = len(cc.touchedAccounts) + slots
-	f.Accounts = slices.Grow(f.Accounts[:0], len(cc.touchedAccounts))
-	f.updates = slices.Grow(f.updates[:0], len(cc.touchedAccounts))
-	f.slots = slices.Grow(f.slots[:0], slots)
+	if !cc.binOnly {
+		f.Accounts = slices.Grow(f.Accounts[:0], len(cc.touchedAccounts))
+		f.updates = slices.Grow(f.updates[:0], len(cc.touchedAccounts))
+		f.slots = slices.Grow(f.slots[:0], slots)
+	}
+	if bin := cc.binFeed; bin != nil {
+		clear(bin.Accounts)
+		bin.Accounts = slices.Grow(bin.Accounts[:0], len(cc.touchedAccounts))
+		clear(f.binSlots)
+		f.binSlots = slices.Grow(f.binSlots[:0], slots)
+	}
 	f.values = slices.Grow(f.values[:0], length.Hash*slots)
 	for addr, hashed := range cc.touchedAccounts {
-		f.updates = append(f.updates, cc.accountUpdate(view, addr))
-		u := &f.updates[len(f.updates)-1]
-		start := len(f.slots)
+		u := cc.accountUpdate(view, addr)
+		start, binStart := len(f.slots), len(f.binSlots)
 		for slot, slotHash := range cc.touchedStorage[addr] {
-			f.appendSlot(view, addr, slot, [32]byte(slotHash))
+			value := f.appendSlotValue(view, addr, slot)
+			if !cc.binOnly {
+				f.slots = append(f.slots, commitment.FeedSlot{Hash: [32]byte(slotHash), Value: value})
+			}
+			if cc.binFeed != nil {
+				key := slot.Value()
+				f.binSlots = append(f.binSlots, commitment.PBinFeedSlot{Key: key[:], Value: value})
+			}
 		}
-		end := len(f.slots)
-		f.Accounts = append(f.Accounts, commitment.FeedAccount{Hash: [32]byte(hashed), Update: u, Slots: f.slots[start:end:end]})
+		if !cc.binOnly {
+			f.updates = append(f.updates, u)
+			end := len(f.slots)
+			f.Accounts = append(f.Accounts, commitment.FeedAccount{Hash: [32]byte(hashed), Update: &f.updates[len(f.updates)-1], Slots: f.slots[start:end:end]})
+		}
+		if bin := cc.binFeed; bin != nil {
+			a := view.BinFeedAccount(addr, &u)
+			end := len(f.binSlots)
+			a.Slots = f.binSlots[binStart:end:end]
+			bin.Accounts = append(bin.Accounts, a)
+		}
 	}
 	return view.Err()
 }

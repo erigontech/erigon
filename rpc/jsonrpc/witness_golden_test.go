@@ -135,7 +135,7 @@ func witnessGoldenFixturesFor(t *testing.T, commitmentV3 bool) []witnessGoldenFi
 		bn := rpc.BlockNumber(shape.blockNum)
 		at := rpc.BlockNumberOrHash{BlockNumber: &bn}
 		for _, mode := range []string{"legacy", "canonical"} {
-			result, err := debugAPI.ExecutionWitness(ctx, at, &mode)
+			result, err := debugAPI.ExecutionWitness(ctx, at, &mode, nil)
 			require.NoError(t, err, "block %d mode %s", shape.blockNum, mode)
 			data, err := json.Marshal(result)
 			require.NoError(t, err)
@@ -265,7 +265,7 @@ func witnessGoldenCollapseCandidates(t *testing.T, api *DebugAPIImpl, m *execmod
 	require.NoError(t, err)
 	chainConfig, err := api.chainConfig(ctx, tx)
 	require.NoError(t, err)
-	accessed, _, err := api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil)
+	accessed, _, err := api.buildAccessedState(ctx, tx, info.Block, chainConfig, api.engine(), info.FirstTxNumInBlock, witnessModeLegacy, nil, false)
 	require.NoError(t, err)
 	accessed.Addresses[common.Address(params.SystemAddress.Value())] = struct{}{}
 	require.NoError(t, addDeletedAccountStorage(tx, info.FirstTxNumInBlock, accessed))
@@ -364,7 +364,7 @@ func TestWitnessReplayReadsOlderHeaders(t *testing.T) {
 			requireCommitmentVariant(t, m, commitmentV3)
 			block := generated.Blocks[2]
 			mode := "legacy"
-			result, err := newDebugApiForTest(m).ExecutionWitness(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64())), &mode)
+			result, err := newDebugApiForTest(m).ExecutionWitness(context.Background(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64())), &mode, nil)
 			require.NoError(t, err)
 			require.Len(t, result.Headers, 2)
 			root, err := ReplayExecutionWitness(result, block, m.ChainConfig, m.Engine)

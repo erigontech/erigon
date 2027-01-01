@@ -62,7 +62,7 @@ func requireVisibleEndOrEmpty(t *testing.T, agg *Aggregator, end uint64, emptyAl
 	t.Helper()
 	at := agg.BeginFilesRo()
 	defer at.Close()
-	for _, d := range kv.StateDomains {
+	for _, d := range kv.StateDomains(kv.CommitmentDomain) {
 		if !emptyAllowed || len(at.d[d].files) > 0 {
 			require.EqualValues(t, end, at.d[d].files.EndTxNum(), "domain %s", d)
 		}
@@ -72,6 +72,22 @@ func requireVisibleEndOrEmpty(t *testing.T, agg *Aggregator, end uint64, emptyAl
 			require.EqualValues(t, end, ii.files.EndTxNum(), "index %s", ii.name)
 		}
 	}
+}
+
+func TestStateMinimaxUsesCanonicalCommitmentDomain(t *testing.T) {
+	t.Parallel()
+
+	visible := &aggregatorVisible{}
+	for _, domain := range []kv.Domain{kv.AccountsDomain, kv.StorageDomain, kv.CodeDomain} {
+		visible.d[domain] = newDomainVisible(domain, visibleFiles{{endTxNum: 50}})
+	}
+	visible.d[kv.CommitmentDomain] = newDomainVisible(kv.CommitmentDomain, visibleFiles{{endTxNum: 40}})
+	visible.d[kv.ReceiptDomain] = newDomainVisible(kv.ReceiptDomain, nil)
+
+	require.EqualValues(t, 40, visible.stateMinimaxTxNum(kv.CommitmentDomain))
+
+	visible.d[kv.CommitmentDomain] = newDomainVisible(kv.CommitmentDomain, nil)
+	require.EqualValues(t, 0, visible.stateMinimaxTxNum(kv.CommitmentDomain))
 }
 
 // state visible past commitment's files = state no commitment covers
@@ -369,7 +385,7 @@ func pruneEverythingTo(t *testing.T, db kv.RwDB, agg *Aggregator, txNum uint64, 
 	require.NoError(t, err)
 	defer tx.Rollback()
 	stat := &prune.Stat{TxTo: txNum}
-	for _, id := range kv.StateDomains {
+	for _, id := range kv.StateDomains(kv.CommitmentDomain) {
 		d := agg.d[id]
 		require.NoError(t, SavePruneValProgress(tx, d.ValuesTable, stat))
 		if id != kv.CommitmentDomain { // the fixture has no commitment history
@@ -416,7 +432,7 @@ func TestVisibleFilesAligned_EntityWithoutFilesDoesNotClamp(t *testing.T) {
 
 	at := agg.BeginFilesRo()
 	defer at.Close()
-	for _, d := range kv.StateDomains {
+	for _, d := range kv.StateDomains(kv.CommitmentDomain) {
 		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
 	}
 }
@@ -437,7 +453,7 @@ func TestUnalign_KeepsStateVisibleWhileReceiptsLag(t *testing.T) {
 
 	realign := agg.Unalign(kv.ReceiptDomain)
 	at := agg.BeginFilesRo()
-	for _, d := range kv.StateDomains {
+	for _, d := range kv.StateDomains(kv.CommitmentDomain) {
 		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
 	}
 	at.Close()
@@ -736,7 +752,7 @@ func TestUnalignIdx_KeepsStateVisibleWhileAnIndexLags(t *testing.T) {
 
 	realign := agg.UnalignIdx(kv.LogAddrIdx)
 	at := agg.BeginFilesRo()
-	for _, d := range kv.StateDomains {
+	for _, d := range kv.StateDomains(kv.CommitmentDomain) {
 		require.EqualValues(t, 2*alignStepSize, at.d[d].files.EndTxNum(), "domain %s", d)
 	}
 	at.Close()

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"sync"
 
@@ -20,10 +21,12 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -41,6 +44,13 @@ import (
 	"github.com/erigontech/erigon/rpc/transactions"
 )
 
+type recordingReadSource uint8
+
+const (
+	recordingReadPreState recordingReadSource = 1 << iota
+	recordingReadOverlay
+)
+
 // RecordingState combines a StateReader and StateWriter with an in-memory overlay.
 // Reads check the overlay first (accounting for deletes and modifications), then
 // fall back to the inner reader. Writes go to the overlay. All accesses and
@@ -51,11 +61,14 @@ type RecordingState struct {
 	prefix string
 
 	// Read tracking (all accessed keys, including reads that hit the overlay)
-	AccessedAccounts  map[common.Address]struct{}
-	AccessedStorage   map[common.Address]map[common.Hash]struct{}
-	AccessedCode      map[common.Address][]byte // all code seen during execution
-	PreStateCode      map[common.Address][]byte // code read from the inner reader (pre-block state only)
-	emptyCodeAccessed bool                      // an empty-code account had its code loaded (legacy emits one empty bytecode)
+	AccessedAccounts   map[common.Address]struct{}
+	AccessedStorage    map[common.Address]map[common.Hash]struct{}
+	AccessedCode       map[common.Address][]byte // all code seen during execution
+	PreStateCode       map[common.Address][]byte // code read from the inner reader (pre-block state only)
+	accountReadSources map[common.Address]recordingReadSource
+	storageReadSources map[common.Address]map[common.Hash]recordingReadSource
+	pbtCodeReads       map[string][]byte
+	emptyCodeAccessed  bool // an empty-code account had its code loaded (legacy emits one empty bytecode)
 	// createdCodeHashes holds code hashes written in-block; a pre-state read of a hash
 	// already created in-block is redundant in the witness (the verifier replays the create).
 	createdCodeHashes map[common.Hash]struct{}
@@ -76,6 +89,9 @@ type RecordingState struct {
 	ModifiedCode          map[common.Address][]byte
 	DeletedAccounts       map[common.Address]struct{}
 	CreatedContracts      map[common.Address]struct{}
+	DeletedInBlock        map[common.Address]struct{}
+	originalAccounts      map[common.Address]*accounts.Account
+	originalStorage       map[common.Address]map[common.Hash]uint256.Int
 
 	// for debugging: addresses to trace operations on
 	accountsToTrace map[common.Address]struct{}
@@ -91,6 +107,8 @@ func NewRecordingState(inner state.StateReader) *RecordingState {
 		AccessedStorage:       make(map[common.Address]map[common.Hash]struct{}),
 		AccessedCode:          make(map[common.Address][]byte),
 		PreStateCode:          make(map[common.Address][]byte),
+		accountReadSources:    make(map[common.Address]recordingReadSource),
+		storageReadSources:    make(map[common.Address]map[common.Hash]recordingReadSource),
 		createdCodeHashes:     make(map[common.Hash]struct{}),
 		codeHashes:            make(map[string]common.Hash),
 		accountOverlay:        make(map[common.Address]*accounts.Account),
@@ -102,6 +120,9 @@ func NewRecordingState(inner state.StateReader) *RecordingState {
 		ModifiedCode:          make(map[common.Address][]byte),
 		DeletedAccounts:       make(map[common.Address]struct{}),
 		CreatedContracts:      make(map[common.Address]struct{}),
+		DeletedInBlock:        make(map[common.Address]struct{}),
+		originalAccounts:      make(map[common.Address]*accounts.Account),
+		originalStorage:       make(map[common.Address]map[common.Hash]uint256.Int),
 	}
 }
 
@@ -126,6 +147,26 @@ func (s *RecordingState) tracing(addr common.Address) bool {
 	return ok
 }
 
+func (s *RecordingState) recordAccountRead(addr common.Address, source recordingReadSource) {
+	s.accountReadSources[addr] |= source
+}
+
+func (s *RecordingState) recordStorageRead(addr common.Address, key common.Hash, source recordingReadSource) {
+	if s.storageReadSources[addr] == nil {
+		s.storageReadSources[addr] = make(map[common.Hash]recordingReadSource)
+	}
+	s.storageReadSources[addr][key] |= source
+}
+
+func (s *RecordingState) recordPBTCode(code []byte) {
+	if s.pbtCodeReads == nil || len(code) == 0 {
+		return
+	}
+	if _, seen := s.pbtCodeReads[string(code)]; !seen {
+		s.pbtCodeReads[string(code)] = bytes.Clone(code)
+	}
+}
+
 // --- StateReader implementation ---
 
 func (s *RecordingState) ReadAccountData(address accounts.Address) (*accounts.Account, error) {
@@ -133,17 +174,20 @@ func (s *RecordingState) ReadAccountData(address accounts.Address) (*accounts.Ac
 	s.AccessedAccounts[addr] = struct{}{}
 	// Check overlay: deleted accounts return nil
 	if _, deleted := s.DeletedAccounts[addr]; deleted {
+		s.recordAccountRead(addr, recordingReadOverlay)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountData %s -> deleted\n", addr.Hex())
 		}
 		return nil, nil
 	}
 	if acc, ok := s.accountOverlay[addr]; ok {
+		s.recordAccountRead(addr, recordingReadOverlay)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountData %s -> overlay nonce=%d balance=%d codeHash=%x\n", addr.Hex(), acc.Nonce, &acc.Balance, acc.CodeHash)
 		}
 		return acc, nil
 	}
+	s.recordAccountRead(addr, recordingReadPreState)
 	acc, err := s.inner.ReadAccountData(address)
 	if acc != nil && acc.IsEmptyCodeHash() {
 		// Pre-state load of an empty-code account materializes the empty
@@ -173,17 +217,20 @@ func (s *RecordingState) ReadAccountDataForDebug(address accounts.Address) (*acc
 	addr := address.Value()
 	s.AccessedAccounts[addr] = struct{}{}
 	if _, deleted := s.DeletedAccounts[addr]; deleted {
+		s.recordAccountRead(addr, recordingReadOverlay)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountDataForDebug %s -> deleted\n", addr.Hex())
 		}
 		return nil, nil
 	}
 	if acc, ok := s.accountOverlay[addr]; ok {
+		s.recordAccountRead(addr, recordingReadOverlay)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountDataForDebug %s -> overlay nonce=%d balance=%d codeHash=%x\n", addr.Hex(), acc.Nonce, &acc.Balance, acc.CodeHash)
 		}
 		return acc, nil
 	}
+	s.recordAccountRead(addr, recordingReadPreState)
 	acc, err := s.inner.ReadAccountDataForDebug(address)
 	if s.tracing(addr) {
 		if acc != nil {
@@ -204,6 +251,7 @@ func (s *RecordingState) ReadAccountStorage(address accounts.Address, key accoun
 	s.AccessedStorage[addr][key.Value()] = struct{}{}
 	// Deleted accounts have no storage
 	if _, deleted := s.DeletedAccounts[addr]; deleted {
+		s.recordStorageRead(addr, key.Value(), recordingReadOverlay)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountStorage %s key=%s -> deleted\n", addr.Hex(), key.Value().Hex())
 		}
@@ -212,6 +260,7 @@ func (s *RecordingState) ReadAccountStorage(address accounts.Address, key accoun
 	// Check if this storage slot has been written in the overlay
 	if mods, ok := s.ModifiedStorage[addr]; ok {
 		if _, modified := mods[key.Value()]; modified {
+			s.recordStorageRead(addr, key.Value(), recordingReadOverlay)
 			val := s.storageOverlay[addr][key.Value()]
 			if s.tracing(addr) {
 				fmt.Printf("[TRACE] ReadAccountStorage %s key=%s -> overlay val=%d\n", addr.Hex(), key.Value().Hex(), &val)
@@ -219,6 +268,7 @@ func (s *RecordingState) ReadAccountStorage(address accounts.Address, key accoun
 			return val, !val.IsZero(), nil
 		}
 	}
+	s.recordStorageRead(addr, key.Value(), recordingReadPreState)
 	val, ok, err := s.inner.ReadAccountStorage(address, key)
 	if s.tracing(addr) {
 		fmt.Printf("[TRACE] ReadAccountStorage %s key=%s -> inner val=%d ok=%v err=%v\n", addr.Hex(), key.Value().Hex(), &val, ok, err)
@@ -236,6 +286,7 @@ func (s *RecordingState) ReadAccountCode(address accounts.Address) ([]byte, erro
 		return nil, nil
 	}
 	if code, ok := s.codeOverlay[addr]; ok {
+		s.recordPBTCode(code)
 		if len(code) > 0 {
 			s.AccessedCode[addr] = code
 		}
@@ -269,6 +320,7 @@ func (s *RecordingState) ReadAccountCodeSize(address accounts.Address) (int, err
 		return 0, nil
 	}
 	if code, ok := s.codeOverlay[addr]; ok {
+		s.recordPBTCode(code)
 		if s.tracing(addr) {
 			fmt.Printf("[TRACE] ReadAccountCodeSize %s -> overlay %d\n", addr.Hex(), len(code))
 		}
@@ -312,6 +364,15 @@ func (s *RecordingState) TracePrefix() string {
 
 func (s *RecordingState) UpdateAccountData(address accounts.Address, original, account *accounts.Account) error {
 	addr := address.Value()
+	if _, seen := s.originalAccounts[addr]; !seen {
+		if original != nil {
+			copyOriginal := new(accounts.Account)
+			copyOriginal.Copy(original)
+			s.originalAccounts[addr] = copyOriginal
+		} else {
+			s.originalAccounts[addr] = nil
+		}
+	}
 	s.ModifiedAccounts[addr] = struct{}{}
 	if original == nil || account.Nonce != original.Nonce || !account.Balance.Eq(&original.Balance) || account.CodeHash != original.CodeHash {
 		s.ReallyChangedAccounts[addr] = struct{}{}
@@ -375,10 +436,12 @@ func (s *RecordingState) DeleteAccount(address accounts.Address, original *accou
 	addr := address.Value()
 	s.ModifiedAccounts[addr] = struct{}{}
 	s.DeletedAccounts[addr] = struct{}{}
+	s.DeletedInBlock[addr] = struct{}{}
 	delete(s.accountOverlay, addr)
 	// Clear storage overlay for this account
 	delete(s.storageOverlay, addr)
 	delete(s.codeOverlay, addr)
+	delete(s.ModifiedCode, addr)
 	if s.tracing(addr) {
 		fmt.Printf("[TRACE] DeleteAccount %s\n", addr.Hex())
 	}
@@ -395,6 +458,12 @@ func (s *RecordingState) WriteAccountStorage(address accounts.Address, incarnati
 	// Store in overlay
 	if s.storageOverlay[addr] == nil {
 		s.storageOverlay[addr] = make(map[common.Hash]uint256.Int)
+	}
+	if s.originalStorage[addr] == nil {
+		s.originalStorage[addr] = make(map[common.Hash]uint256.Int)
+	}
+	if _, seen := s.originalStorage[addr][key.Value()]; !seen {
+		s.originalStorage[addr][key.Value()] = original
 	}
 	s.storageOverlay[addr][key.Value()] = value
 	if s.tracing(addr) {
@@ -489,6 +558,7 @@ func (s *RecordingState) GetModifiedKeys() ([]common.Address, map[common.Address
 }
 
 func (s *RecordingState) OnCodeAccess(address accounts.Address, code []byte) {
+	s.recordPBTCode(code)
 	if len(code) > 0 {
 		addr := address.Value()
 		s.AccessedCode[addr] = code
@@ -562,6 +632,7 @@ type ExecutionWitnessResult struct {
 
 	// Header lookups for BLOCKHASH and stateless block initialization; not serialized.
 	headerByNumber map[uint64]*types.Header
+	auraHistory    rules.ChainReader
 }
 
 // MarshalFastJSONTo writes the result field by field, in the order and form encoding/json uses.
@@ -606,20 +677,67 @@ const (
 	witnessModeCanonical
 )
 
-// resolveWitnessMode resolves the witness mode from the request param; absent, defaults to legacy.
-// An explicit param value other than "legacy"/"canonical" is rejected.
+type witnessTrie int
+
+const (
+	witnessTrieMPT witnessTrie = iota
+	witnessTriePBT
+)
+
+type witnessRequest struct {
+	trie witnessTrie
+	mode witnessMode
+}
+
+var (
+	errWitnessModeMPTOnly     = errors.New("witness mode applies to the MPT witness only")
+	errWitnessTrieUnavailable = errors.New("requested witness trie is unavailable on this cache-only node")
+)
+
+func resolveWitnessTrie(trieParam *string, binTrie bool) (witnessTrie, error) {
+	if trieParam == nil {
+		if binTrie {
+			return witnessTriePBT, nil
+		}
+		return witnessTrieMPT, nil
+	}
+	switch *trieParam {
+	case "mpt":
+		return witnessTrieMPT, nil
+	case "pbt":
+		return witnessTriePBT, nil
+	default:
+		return witnessTrieMPT, &rpc.InvalidParamsError{Message: fmt.Sprintf("invalid witness trie %q: must be \"mpt\" or \"pbt\"", *trieParam)}
+	}
+}
+
 func resolveWitnessMode(modeParam *string) (witnessMode, error) {
 	if modeParam == nil {
 		return witnessModeLegacy, nil
 	}
 	switch *modeParam {
-	case "legacy":
+	case "", "legacy":
 		return witnessModeLegacy, nil
 	case "canonical":
 		return witnessModeCanonical, nil
 	default:
 		return witnessModeLegacy, fmt.Errorf("invalid witness mode %q: must be \"legacy\" or \"canonical\"", *modeParam)
 	}
+}
+
+func resolveWitnessRequest(modeParam, trieParam *string, binTrie bool) (witnessRequest, error) {
+	trie, err := resolveWitnessTrie(trieParam, binTrie)
+	if err != nil {
+		return witnessRequest{}, err
+	}
+	mode, err := resolveWitnessMode(modeParam)
+	if err != nil {
+		return witnessRequest{}, err
+	}
+	if trie == witnessTriePBT && mode == witnessModeCanonical {
+		return witnessRequest{}, errWitnessModeMPTOnly
+	}
+	return witnessRequest{trie: trie, mode: mode}, nil
 }
 
 // buildAccessedState re-executes a block against a recording historical-state reader
@@ -634,6 +752,7 @@ func (api *BaseAPI) buildAccessedState(
 	firstTxNumInBlock uint64,
 	mode witnessMode,
 	parent commitmentdb.ParentState,
+	recordPBTCode bool,
 ) (accessed *accessedState, accessedBlockHashes []uint64, err error) {
 	blockNum := block.NumberU64()
 
@@ -645,6 +764,9 @@ func (api *BaseAPI) buildAccessedState(
 
 	// Create a combined recording state (reader + writer with in-memory overlay)
 	recordingState := NewRecordingState(stateReader)
+	if recordPBTCode {
+		recordingState.pbtCodeReads = make(map[string][]byte)
+	}
 	recordingState.SetAccountsToTrace([]common.Address{
 		// Add addresses to trace here, e.g.:
 		// common.HexToAddress("0x8863786beBE8eB9659DF00b49f8f1eeEc7e2C8c1"),
@@ -808,29 +930,41 @@ func (r *parentStateReader) ReadAccountStorage(address accounts.Address, key acc
 			return v, false, err
 		}
 	}
-	return v, len(val) > 0, nil
+	return v, !v.IsZero(), nil
 }
 
 // ExecutionWitness implements debug_executionWitness.
 // It executes a block using a historical state reader, records all state accesses
 // (accounts, storage, code), and builds merkle proofs for the accessed keys.
-func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (_ *ExecutionWitnessResult, err error) {
+func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode, trieParam *string) (_ *ExecutionWitnessResult, err error) {
 	defer func() { err = wrapPrunedHistory(err) }()
 	if err := rejectPendingState(blockNrOrHash); err != nil {
 		return nil, err
 	}
-	resolvedMode, err := resolveWitnessMode(mode)
-	if err != nil {
-		return nil, err
-	}
-
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 
-	cached, ok, reorgedAway := api.serveFromWitnessCache(ctx, tx, blockNrOrHash, resolvedMode)
+	blockHeader, err := api.resolveWitnessHeader(ctx, tx, blockNrOrHash)
+	if err != nil {
+		if _, missing := errors.AsType[rpc.BlockNotFoundErr](err); missing && api.witnessCache != nil && api.witnessCache.CacheOnly() {
+			return nil, errWitnessOutOfWindow
+		}
+		return nil, err
+	}
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	isBinary := chainConfig.IsBinaryTrie(blockHeader.Time)
+	defaultTrie, _ := resolveWitnessTrie(nil, isBinary)
+	request, err := resolveWitnessRequest(mode, trieParam, isBinary)
+	if err != nil {
+		return nil, err
+	}
+	cached, ok, reorgedAway := api.serveFromWitnessCache(ctx, tx, blockNrOrHash, request.mode, request.trie, defaultTrie)
 	if ok {
 		return cached, nil
 	}
@@ -840,7 +974,10 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 	// reported distinctly, and a canonical-mode request is rejected distinctly since the
 	// cache only ever builds legacy witnesses.
 	if api.witnessCache != nil && api.witnessCache.CacheOnly() {
-		if resolvedMode != witnessModeLegacy {
+		if request.trie != defaultTrie {
+			return nil, errWitnessTrieUnavailable
+		}
+		if request.mode != witnessModeLegacy {
 			return nil, errWitnessCanonicalUnavailable
 		}
 		if reorgedAway {
@@ -863,9 +1000,9 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 	}
 
 	build := func(ctx context.Context) (*ExecutionWitnessResult, error) {
-		return api.buildWitnessResult(ctx, tx, nil, info, resolvedMode)
+		return api.buildWitnessResult(ctx, tx, nil, info, request.mode, request.trie)
 	}
-	if api.witnessCache == nil || resolvedMode != witnessModeLegacy {
+	if api.witnessCache == nil || request.mode != witnessModeLegacy || request.trie != defaultTrie {
 		return build(ctx)
 	}
 	return api.witnessCache.buildOnce(ctx, info.Block.Hash(), build, nil)
@@ -879,8 +1016,8 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 // out-of-window error). A by-hash request whose block number is no longer
 // canonical never serves its still-resident entry; reorgedAway then flags the distinct
 // orphan case so the cache-only caller can report it separately from a plain miss.
-func (api *DebugAPIImpl) serveFromWitnessCache(ctx context.Context, tx kv.TemporalTx, blockNrOrHash rpc.BlockNumberOrHash, mode witnessMode) (result *ExecutionWitnessResult, hit, reorgedAway bool) {
-	if api.witnessCache == nil || mode != witnessModeLegacy {
+func (api *DebugAPIImpl) serveFromWitnessCache(ctx context.Context, tx kv.TemporalTx, blockNrOrHash rpc.BlockNumberOrHash, mode witnessMode, trie, defaultTrie witnessTrie) (result *ExecutionWitnessResult, hit, reorgedAway bool) {
+	if api.witnessCache == nil || mode != witnessModeLegacy || trie != defaultTrie {
 		return nil, false, false
 	}
 	// Resolve without requiring canonical even when the request set requireCanonical: this
@@ -1038,20 +1175,20 @@ func (hc *headCaptureSource) warmPaths(accessed *accessedState) {
 // collapseReaderFor selects the collapse-detection state reader: plain state at block
 // end in both modes, commitment from the pinned parent latest (head-capture) or the
 // parent-block history txNum (durable).
-func collapseReaderFor(hc *headCaptureSource, tx kv.TemporalTx, firstTxNumInBlock, endTxNum uint64) commitmentdb.StateReader {
+func collapseReaderFor(hc *headCaptureSource, tx kv.TemporalTx, commitmentDomain kv.Domain, firstTxNumInBlock, endTxNum uint64) commitmentdb.StateReader {
 	if hc != nil {
-		return commitmentdb.NewHeadCaptureStateReader(hc.pinnedParentTx, tx, endTxNum).WithParentRecords(hc.recordReader())
+		return commitmentdb.NewHeadCaptureStateReaderForDomain(hc.pinnedParentTx, tx, commitmentDomain, endTxNum).WithParentRecords(hc.recordReader())
 	}
-	return commitmentdb.NewSplitHistoryReader(tx, firstTxNumInBlock, endTxNum, false /* withHistory */)
+	return commitmentdb.NewSplitHistoryReaderForDomain(tx, commitmentDomain, firstTxNumInBlock, endTxNum, false /* withHistory */)
 }
 
 // trieReaderFor selects the witness-trie state reader: plain state at the parent
 // (firstTxNumInBlock) in both modes, commitment from the pinned parent latest
 // (head-capture) or the same parent history txNum (durable). Both report
 // WithHistory()==true so the read-only witness-capture fold does not write branches.
-func trieReaderFor(hc *headCaptureSource, tx kv.TemporalTx, firstTxNumInBlock uint64) commitmentdb.StateReader {
+func trieReaderFor(hc *headCaptureSource, tx kv.TemporalTx, commitmentDomain kv.Domain, firstTxNumInBlock uint64) commitmentdb.StateReader {
 	if hc != nil {
-		return commitmentdb.NewHeadCaptureTrieStateReader(hc.pinnedParentTx, tx, firstTxNumInBlock).WithParentRecords(hc.recordReader())
+		return commitmentdb.NewHeadCaptureTrieStateReaderForDomain(hc.pinnedParentTx, tx, commitmentDomain, firstTxNumInBlock).WithParentRecords(hc.recordReader())
 	}
 	return commitmentdb.NewHistoryStateReader(tx, firstTxNumInBlock)
 }
@@ -1062,9 +1199,124 @@ func trieReaderFor(hc *headCaptureSource, tx kv.TemporalTx, firstTxNumInBlock ui
 // state is read from committedTx's history exactly as the durable path does; only the
 // commitment source changes. Direct tx.GetLatest reads keep the pinned commitment
 // state independent of the build's in-memory commitment fold.
-func (api *DebugAPIImpl) buildWitnessResultHeadCapture(ctx context.Context, committedTx kv.TemporalTx, pin *rollingPin, records *commitmentdb.ParentRecords, info *witnessBlockInfo, mode witnessMode) (*ExecutionWitnessResult, error) {
+func (api *DebugAPIImpl) buildWitnessResultHeadCapture(ctx context.Context, committedTx kv.TemporalTx, pin *rollingPin, records *commitmentdb.ParentRecords, info *witnessBlockInfo, mode witnessMode, requestedTrie witnessTrie) (*ExecutionWitnessResult, error) {
 	hc := &headCaptureSource{pinnedParentTx: pin.tx, warmTxs: pin.warm, records: records}
-	return api.buildWitnessResult(ctx, committedTx, hc, info, mode)
+	return api.buildWitnessResult(ctx, committedTx, hc, info, mode, requestedTrie)
+}
+
+func witnessTrieName(trie witnessTrie) string {
+	if trie == witnessTriePBT {
+		return "pbt"
+	}
+	return "mpt"
+}
+
+func witnessAnchorForBlock(tx kv.TemporalTx, header *types.Header, blockNum uint64, trie witnessTrie, chainConfig *chain.Config) (common.Hash, error) {
+	trieName := witnessTrieName(trie)
+	if (trie == witnessTriePBT) == chainConfig.IsBinaryTrie(header.Time) {
+		return header.Root, nil
+	}
+	shadowRoot, err := rawdb.ReadShadowStateRoot(tx, header.Hash(), blockNum)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("%s witness shadow root for block %d: %w", trieName, blockNum, err)
+	}
+	if len(shadowRoot) != len(common.Hash{}) {
+		return common.Hash{}, fmt.Errorf("%s witness shadow root missing for block %d", trieName, blockNum)
+	}
+	return common.BytesToHash(shadowRoot), nil
+}
+
+func (api *DebugAPIImpl) witnessAnchors(ctx context.Context, tx kv.TemporalTx, info *witnessBlockInfo, trie witnessTrie, chainConfig *chain.Config) (common.Hash, common.Hash, error) {
+	blockHeader := info.Block.HeaderNoCopy()
+	parentHeader := blockHeader
+	if info.BlockNum > 0 {
+		var err error
+		parentHeader, err = api._blockReader.HeaderByNumber(ctx, tx, info.ParentNum)
+		if err != nil {
+			return common.Hash{}, common.Hash{}, err
+		}
+		if parentHeader == nil {
+			return common.Hash{}, common.Hash{}, fmt.Errorf("parent header %d not found", info.ParentNum)
+		}
+	}
+	parentRoot, err := witnessAnchorForBlock(tx, parentHeader, info.ParentNum, trie, chainConfig)
+	if err != nil {
+		return common.Hash{}, common.Hash{}, err
+	}
+	postRoot, err := witnessAnchorForBlock(tx, blockHeader, info.BlockNum, trie, chainConfig)
+	if err != nil {
+		return common.Hash{}, common.Hash{}, err
+	}
+	return parentRoot, postRoot, nil
+}
+
+type witnessAvailability struct {
+	domain     kv.Domain
+	parentRoot common.Hash
+	postRoot   common.Hash
+}
+
+func (api *DebugAPIImpl) checkWitnessAvailability(ctx context.Context, tx kv.TemporalTx, info *witnessBlockInfo, trie witnessTrie, chainConfig *chain.Config, skipHistory bool) (witnessAvailability, error) {
+	agg := tx.AggTx()
+	if agg == nil {
+		return witnessAvailability{}, execctx.ErrRemoteDB
+	}
+	trieName := witnessTrieName(trie)
+	variant := dbstate.TrieVariantHex
+	settings, err := dbstate.ReadErigonDBSettings(api.dirs)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return witnessAvailability{}, err
+	}
+	if settings != nil {
+		variant = settings.TrieVariantName()
+	}
+	domain := kv.CommitmentBinDomain
+	if trie == witnessTrieMPT || variant == dbstate.TrieVariantBin {
+		domain = kv.CommitmentDomain
+	}
+	if (trie == witnessTrieMPT && variant == dbstate.TrieVariantBin) || (trie == witnessTriePBT && variant == dbstate.TrieVariantHex) {
+		return witnessAvailability{}, fmt.Errorf("%s commitment domain is missing from datadir", trieName)
+	}
+	provider, ok := agg.(interface{ CommitmentDomains() []kv.Domain })
+	if !ok {
+		return witnessAvailability{}, fmt.Errorf("%s commitment domain is unavailable", trieName)
+	}
+	if !slices.Contains(provider.CommitmentDomains(), domain) {
+		return witnessAvailability{}, fmt.Errorf("%s commitment domain is missing from datadir", trieName)
+	}
+
+	parentTxNum := uint64(0)
+	if info.BlockNum > 0 {
+		parentTxNum, err = api._txNumReader.Max(ctx, tx, info.ParentNum)
+		if err != nil {
+			return witnessAvailability{}, err
+		}
+	}
+	lifecycle, hasLifecycle := agg.(interface{ CommitmentDomainStopped(kv.Domain) bool })
+	stopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
+	if err != nil {
+		return witnessAvailability{}, err
+	}
+	if hasLifecycle && lifecycle.CommitmentDomainStopped(domain) {
+		stopped = true
+	}
+	if stopped && tx.Debug().DomainProgress(domain) < parentTxNum {
+		return witnessAvailability{}, fmt.Errorf("%s commitment was stopped before parent block %d", trieName, info.ParentNum)
+	}
+	if !skipHistory {
+		historyStart, err := tx.Debug().HistoryStartFrom(domain)
+		if err != nil {
+			return witnessAvailability{}, err
+		}
+		if info.FirstTxNumInBlock < historyStart {
+			return witnessAvailability{}, fmt.Errorf("%w: %s commitment history pruned: start %d, last tx: %d", state.ErrPruned, trieName, historyStart, info.FirstTxNumInBlock)
+		}
+	}
+	parentRoot, postRoot, err := api.witnessAnchors(ctx, tx, info, trie, chainConfig)
+	if err != nil {
+		return witnessAvailability{}, err
+	}
+	return witnessAvailability{domain: domain, parentRoot: parentRoot, postRoot: postRoot}, nil
 }
 
 // ValidatedBlockWitness builds the canonical-mode witness of blockHash from blockTx, a view
@@ -1074,7 +1326,12 @@ func (api *DebugAPIImpl) ValidatedBlockWitness(ctx context.Context, blockTx kv.T
 	if err != nil {
 		return nil, err
 	}
-	return api.buildWitnessResult(ctx, blockTx, &headCaptureSource{pinnedParentTx: parentState}, info, witnessModeCanonical)
+	cfg, err := api.chainConfig(ctx, blockTx)
+	if err != nil {
+		return nil, err
+	}
+	selected, _ := resolveWitnessTrie(nil, cfg.IsBinaryTrie(info.Block.Time()))
+	return api.buildWitnessResult(ctx, blockTx, &headCaptureSource{pinnedParentTx: parentState}, info, witnessModeCanonical, selected)
 }
 
 // buildWitnessResult runs the witness-building pipeline for an already-resolved block
@@ -1084,37 +1341,33 @@ func (api *DebugAPIImpl) ValidatedBlockWitness(ctx context.Context, blockTx kv.T
 // builder, so both produce byte-identical results; never fork the build logic. A non-nil
 // hc redirects only the commitment-domain reads to a pinned parent snapshot (head-capture);
 // nil is the durable-history path.
-func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalTx, hc *headCaptureSource, info *witnessBlockInfo, mode witnessMode) (*ExecutionWitnessResult, error) {
+func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalTx, hc *headCaptureSource, info *witnessBlockInfo, mode witnessMode, requestedTrie witnessTrie) (*ExecutionWitnessResult, error) {
 	blockNum := info.BlockNum
 	block := info.Block
 	firstTxNumInBlock := info.FirstTxNumInBlock
 	endTxNum := info.EndTxNum
 	parentNum := info.ParentNum
 
-	// Head-capture reads parent commitment from the pinned snapshot, not commitment
-	// history, so the history-availability check only applies to the durable path.
-	if hc == nil {
-		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
-		if err != nil {
-			return nil, err
-		}
-		if firstTxNumInBlock < commitmentStartingTxNum {
-			return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
-		}
-	}
-
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
+	availability, err := api.checkWitnessAvailability(ctx, tx, info, requestedTrie, chainConfig, hc != nil)
+	if err != nil {
+		return nil, err
+	}
+	binTrie := requestedTrie == witnessTriePBT
+	commitmentDomain := availability.domain
+	parentRoot, postRoot := availability.parentRoot, availability.postRoot
 
 	engine := api.engineForReplay(ctx, tx, chainConfig)
+	fullEngine, fullEngineOK := engine.(rules.Engine)
 
 	var parent commitmentdb.ParentState
 	if hc != nil && hc.records != nil {
 		parent = hc.records.State
 	}
-	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, mode, parent)
+	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, mode, parent, binTrie)
 	if err != nil {
 		return nil, err
 	}
@@ -1128,33 +1381,59 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 
 	// Build merkle proofs for all accessed accounts
 	// Use the proof infrastructure from the commitment context.
-	// Witness generation uses sequential HPH or v3; this option replaces parallel HPH.
-	domains, err := execctx.NewSharedDomains(ctx, tx, log.New(), execctx.WithoutDeferredBranchUpdates(), execctx.WithoutSharedBranchCache(), execctx.WithSequentialCommitment())
-	if domains != nil {
-		defer domains.Close()
-	}
-	// A side-fork view has TxNums only up to its tip, below the committed commitment. Head-capture seeks the
-	// commitment on the pinned parent instead.
-	if err != nil && (hc == nil || !errors.Is(err, commitmentdb.ErrBehindCommitment)) {
-		return nil, err
-	}
-	sdCtx := domains.GetCommitmentContext()
-
-	// Get the expected parent state root for verification
-	var expectedParentRoot common.Hash
-
-	// Get the parent header for state root verification
-	parentHeader, err := api._blockReader.HeaderByNumber(ctx, tx, parentNum)
+	tx = commitmentReconstructionView(tx)
+	domains, err := newSnapshotCommitmentDomains(ctx, tx, log.New(), execctx.WithCommitmentDomain(commitmentDomain), execctx.WithoutCommitmentSeek())
 	if err != nil {
 		return nil, err
 	}
-	if parentHeader == nil {
-		return nil, fmt.Errorf("parent header %d not found", parentNum)
+	defer domains.Close()
+	sdCtx := domains.GetCommitmentCtxForDomain(commitmentDomain)
+	if sdCtx == nil {
+		return nil, fmt.Errorf("%s commitment domain is unavailable", witnessTrieName(requestedTrie))
 	}
-	expectedParentRoot = parentHeader.Root
-	log.Debug("expected parent root", "stateRoot", expectedParentRoot)
+	log.Debug("expected parent root", "stateRoot", parentRoot)
+	if binTrie {
+		sdCtx.SetPBinWitnessStateReader(trieReaderFor(hc, tx, commitmentDomain, firstTxNumInBlock))
+		input, err := buildPBinWitnessInput(accessed.recordingState)
+		if err != nil {
+			return nil, err
+		}
+		result.Codes = make([]hexutil.Bytes, len(input.Codes))
+		for index, code := range input.Codes {
+			result.Codes[index] = hexutil.Bytes(code)
+		}
+		headers, byNumber, err := api.collectAccessedHeaders(ctx, tx, parentNum, accessedBlockHashes)
+		if err != nil {
+			return nil, err
+		}
+		result.Headers = headers
+		result.headerByNumber = byNumber
+		paths, blobs, pbtPostRoot, err := sdCtx.PBinWitness(ctx, parentRoot, input.PBinDriverInput)
+		if err != nil {
+			return nil, err
+		}
+		result.Keys = make([]hexutil.Bytes, len(paths))
+		result.State = make([]hexutil.Bytes, len(blobs))
+		for index := range paths {
+			result.Keys[index] = hexutil.Bytes(paths[index])
+			result.State[index] = hexutil.Bytes(blobs[index])
+		}
+		if pbtPostRoot != postRoot {
+			return nil, fmt.Errorf("pbin witness builder post-state root %x differs from block anchor %x", pbtPostRoot, postRoot)
+		}
+		if parentRoot == eip8297.EmptyTreeHash && len(result.State) == 0 {
+			result.Keys = nil
+		}
+		if !fullEngineOK {
+			return nil, fmt.Errorf("engine does not support full rules.Engine interface")
+		}
+		if err := verifyPBinWitnessAgainstBlock(ctx, result, block, parentRoot, postRoot, chainConfig, fullEngine); err != nil {
+			return nil, fmt.Errorf("%w: %w", errWitnessVerifyFailed, err)
+		}
+		return result, nil
+	}
 
-	if accessed.isEmpty() { // nothing touched, return empty witness
+	if accessed.isEmpty() {
 		return result, nil
 	}
 	if hc != nil && len(hc.warmTxs) != 0 {
@@ -1163,14 +1442,14 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 
 	siblingPaths, err := detectCollapseSiblings(ctx, tx, hc, domains, sdCtx,
 		firstTxNumInBlock, endTxNum, blockNum, parentNum,
-		block.Root(), accessed, mode)
+		postRoot, accessed, mode)
 	if err != nil {
 		return nil, err
 	}
 
 	// Materialize exclusion-proof branches for strict sparse-trie verifiers in legacy/default
 	// mode; canonical mode stays minimal to match the reference witness.
-	nodes, err := buildWitnessTrie(ctx, tx, hc, domains, sdCtx, firstTxNumInBlock, expectedParentRoot, siblingPaths, accessed, mode != witnessModeCanonical)
+	nodes, err := buildWitnessTrie(ctx, tx, hc, domains, sdCtx, firstTxNumInBlock, parentRoot, siblingPaths, accessed, mode != witnessModeCanonical)
 	if err != nil {
 		return nil, err
 	}
@@ -1183,32 +1462,35 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	result.Headers = headers
 	result.headerByNumber = byNumber
 
-	fullEngine, ok := engine.(rules.Engine)
-	if !ok {
+	if !fullEngineOK {
 		return nil, fmt.Errorf("engine does not support full rules.Engine interface")
 	}
-	if err := api.verifyWitnessStateless(ctx, tx, result, block, fullEngine); err != nil {
+	if err := api.verifyWitnessStateless(ctx, tx, result, block, fullEngine, postRoot, parentRoot); err != nil {
 		return nil, fmt.Errorf("%w: %w", errWitnessVerifyFailed, err)
 	}
 
-	// legacy carries the empty storage-trie node (0x80) once when some account has an
-	// empty storage root (EmptyRoot appears only as an account-leaf storage-root field);
-	// canonical omits it. Added after stateless verification, which rejects the bare node.
-	if mode == witnessModeLegacy {
-		for _, node := range result.State {
-			if bytes.Contains(node, empty.RootHash[:]) {
-				result.State = append(result.State, hexutil.Bytes{0x80})
-				break
-			}
-		}
-	}
-
-	// Sort after verifyWitnessStateless: RLPDecode treats result.State[0] as the trie root.
+	result.State = appendLegacyEmptyStorageNode(result.State, mode)
 	slices.SortFunc(result.State, func(a, b hexutil.Bytes) int {
 		return bytes.Compare(a, b)
 	})
 
 	return result, nil
+}
+
+// appendLegacyEmptyStorageNode appends the empty storage-trie node (0x80) once when some
+// account leaf carries an empty storage root (EmptyRoot appears only as an account-leaf
+// storage-root field). It is an MPT artifact: canonical mode omits it and the binary trie
+// has no such node. Called after stateless verification, which rejects the bare node.
+func appendLegacyEmptyStorageNode(nodes []hexutil.Bytes, mode witnessMode) []hexutil.Bytes {
+	if mode != witnessModeLegacy {
+		return nodes
+	}
+	for _, node := range nodes {
+		if bytes.Contains(node, empty.RootHash[:]) {
+			return append(nodes, hexutil.Bytes{0x80})
+		}
+	}
+	return nodes
 }
 
 // accessedState summarizes everything the witness needs from a recorded execution:
@@ -1217,13 +1499,14 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 // trie generation. WitnessKeys holds the standalone preimages (20B addresses, 32B
 // slots) that go into result.Keys.
 type accessedState struct {
-	WitnessKeys []hexutil.Bytes
-	Addresses   map[common.Address]struct{}
-	Storage     map[common.Address]map[common.Hash]struct{}
-	CodeAddrs   map[common.Address]struct{}
-	SortedCodes []hexutil.Bytes
-	CodeReads   map[common.Hash][]byte
-	Deleted     map[common.Address]struct{}
+	WitnessKeys    []hexutil.Bytes
+	Addresses      map[common.Address]struct{}
+	Storage        map[common.Address]map[common.Hash]struct{}
+	CodeAddrs      map[common.Address]struct{}
+	SortedCodes    []hexutil.Bytes
+	CodeReads      map[common.Hash][]byte
+	Deleted        map[common.Address]struct{}
+	recordingState *RecordingState
 }
 
 // isEmpty reports whether no accounts, storage slots, or code addresses were touched.
@@ -1265,9 +1548,6 @@ func (a *accessedState) touchNonZeroKeys(sdCtx *commitmentdb.SharedDomainsCommit
 	}
 }
 
-// touchAll touches every accessed account, storage slot, and code address on the
-// commitment context. Order matches the original inline implementation: accounts
-// first, then storage, then code.
 func (a *accessedState) touchAll(sdCtx *commitmentdb.SharedDomainsCommitmentContext) {
 	for addr := range a.Addresses {
 		sdCtx.TouchKey(kv.AccountsDomain, string(addr[:]), nil)
@@ -1288,18 +1568,19 @@ func (a *accessedState) touchAll(sdCtx *commitmentdb.SharedDomainsCommitmentCont
 // verifier re-derives in-block-created code by replaying the transactions.
 func collectAccessedState(rs *RecordingState, mode witnessMode) *accessedState {
 	out := &accessedState{
-		Addresses:   make(map[common.Address]struct{}),
-		Storage:     make(map[common.Address]map[common.Hash]struct{}),
-		CodeAddrs:   make(map[common.Address]struct{}),
-		SortedCodes: []hexutil.Bytes{},
-		WitnessKeys: []hexutil.Bytes{},
-		CodeReads:   make(map[common.Hash][]byte),
-		Deleted:     make(map[common.Address]struct{}),
+		Addresses:      make(map[common.Address]struct{}),
+		Storage:        make(map[common.Address]map[common.Hash]struct{}),
+		CodeAddrs:      make(map[common.Address]struct{}),
+		SortedCodes:    []hexutil.Bytes{},
+		WitnessKeys:    []hexutil.Bytes{},
+		CodeReads:      make(map[common.Hash][]byte),
+		Deleted:        make(map[common.Address]struct{}),
+		recordingState: rs,
 	}
+
 	for addr := range rs.DeletedAccounts {
 		out.Deleted[addr] = struct{}{}
 	}
-
 	readAddresses, readStorageKeys := rs.GetAccessedKeys()
 	writeAddresses, writeStorageKeys := rs.GetModifiedKeys()
 
@@ -1443,6 +1724,12 @@ func collectAccessedState(rs *RecordingState, mode witnessMode) *accessedState {
 // (commitment from parent state, plain state from block end) and returns the sibling
 // paths the trie collapses through. The witness build must touch them, else collapsed-
 // sibling data is missing and stateless re-execution diverges from the root.
+//
+// The whole phase is hex-only. The binary trie does collapse branches, but it needs no
+// second pass to find them: its pruner keeps the sibling hanging off every branch a
+// proved key descends, so the survivor of any collapse is already in the witness. Both
+// tools this phase uses refuse bin anyway — SetCollapseTracer panics and
+// BranchChildCount is keyed by a hex nibble prefix.
 func detectCollapseSiblings(
 	ctx context.Context,
 	tx kv.TemporalTx,
@@ -1457,12 +1744,13 @@ func detectCollapseSiblings(
 	// Set up split reader: commitment from block beginning (durable) or the pinned
 	// parent snapshot (head-capture), plain state from block end. withHistory=false
 	// so branch updates are written using PutBranch().
-	splitStateReader := collapseReaderFor(hc, tx, firstTxNumInBlock, endTxNum)
+	splitStateReader := collapseReaderFor(hc, tx, sdCtx.CommitmentDomain(), firstTxNumInBlock, endTxNum)
 	sdCtx.SetStateReader(splitStateReader)
-	_, seekBlockNum, err := domains.SeekCommitment(ctx, tx)
+	seekTxNum, seekBlockNum, err := sdCtx.SeekCommitment(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to re-seek commitment for collapse detection: %w", err)
 	}
+	domains.SetTxNum(seekTxNum)
 	// With commitment history enabled, SeekCommitment at firstTxNumInBlock must land on the
 	// parent block's committed state. Any other position means the history has been pruned
 	// for this block range.
@@ -1545,10 +1833,12 @@ func buildWitnessTrie(
 	accessed *accessedState,
 	produceExclusionProofs bool,
 ) (encodedNodes []hexutil.Bytes, err error) {
-	sdCtx.SetStateReader(trieReaderFor(hc, tx, firstTxNumInBlock))
-	if _, _, err := domains.SeekCommitment(ctx, tx); err != nil {
+	sdCtx.SetStateReader(trieReaderFor(hc, tx, sdCtx.CommitmentDomain(), firstTxNumInBlock))
+	seekTxNum, _, err := sdCtx.SeekCommitment(ctx, tx)
+	if err != nil {
 		return nil, fmt.Errorf("failed to reset commitment for regular witness: %w", err)
 	}
+	domains.SetTxNum(seekTxNum)
 
 	accessed.touchAll(sdCtx)
 
@@ -1633,10 +1923,31 @@ func (api *DebugAPIImpl) resolveWitnessBlock(
 	}, nil
 }
 
-// collectAccessedHeaders builds the witness header chain and indexes it by block
-// number. The parent anchors the pre-state and supplies the timestamp for hardfork
-// transitions. Intermediate headers let the verifier check older BLOCKHASH results
-// by following parent hashes.
+func (api *DebugAPIImpl) resolveWitnessHeader(
+	ctx context.Context,
+	tx kv.TemporalTx,
+	blockNrOrHash rpc.BlockNumberOrHash,
+) (*types.Header, error) {
+	resolve := blockNrOrHash
+	resolve.RequireCanonical = false
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, resolve, tx, api._blockReader)
+	if err != nil {
+		return nil, err
+	}
+	header, err := api._blockReader.Header(ctx, tx, hash, blockNum)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, rpc.BlockNotFoundErr{BlockId: blockNrOrHash.String()}
+	}
+	return header, nil
+}
+
+// collectAccessedHeaders gathers the headers a stateless verifier needs to anchor
+// pre-state and resolve BLOCKHASH lookups. The headers form a contiguous chain
+// from the parent back to the oldest block reached via the BLOCKHASH opcode, so
+// each header can be validated against the next one's parentHash.
 func (api *BaseAPI) collectAccessedHeaders(
 	ctx context.Context,
 	tx kv.TemporalTx,
@@ -1693,6 +2004,8 @@ func (api *DebugAPIImpl) verifyWitnessStateless(
 	result *ExecutionWitnessResult,
 	block *types.Block,
 	fullEngine rules.Engine,
+	expectedRoot common.Hash,
+	parentRoot common.Hash,
 ) error {
 	if !dbg.AssertEnabled {
 		return nil
@@ -1702,13 +2015,35 @@ func (api *DebugAPIImpl) verifyWitnessStateless(
 	if err != nil {
 		return fmt.Errorf("failed to get chain config: %w", err)
 	}
+	if chainCfg.Aura != nil {
+		freshEngine, ok := api.engineForReplay(ctx, tx, chainCfg).(rules.Engine)
+		if !ok {
+			return fmt.Errorf("engine does not support full rules.Engine interface")
+		}
+		internal := *result
+		internal.auraHistory = consensuschain.NewReader(chainCfg, tx, api._blockReader, log.Root())
+		return verifyWitnessAgainstBlock(ctx, &internal, block, chainCfg, freshEngine, expectedRoot, parentRoot)
+	}
+	return verifyWitnessAgainstBlock(ctx, result, block, chainCfg, fullEngine, expectedRoot, parentRoot)
+}
 
-	newStateRoot, stateless, err := execBlockStatelessly(result, block, chainCfg, fullEngine)
+// verifyWitnessAgainstBlock re-executes the block from the witness alone and
+// asserts it reaches the header's post-state root, then that keys[] carries a
+// preimage for every leaf the re-execution resolved.
+func verifyWitnessAgainstBlock(
+	ctx context.Context,
+	result *ExecutionWitnessResult,
+	block *types.Block,
+	chainCfg *chain.Config,
+	fullEngine rules.Engine,
+	expectedRoot common.Hash,
+	parentRoot common.Hash,
+) error {
+	newStateRoot, stateless, err := execBlockStatelessly(result, block, chainCfg, fullEngine, expectedRoot, parentRoot)
 	if err != nil {
 		return fmt.Errorf("[debug_executionWitness] stateless block execution failed: %w", err)
 	}
 
-	expectedRoot := block.Root()
 	if newStateRoot != expectedRoot {
 		return fmt.Errorf("[debug_executionWitness] state root mismatch after stateless execution : got %x, expected %x", newStateRoot, expectedRoot)
 	}
@@ -1741,13 +2076,7 @@ func ReplayExecutionWitness(result *ExecutionWitnessResult, block *types.Block, 
 	if parent == nil || parent.Hash() != block.ParentHash() {
 		return common.Hash{}, fmt.Errorf("witness headers do not end at the parent of block %d", block.NumberU64())
 	}
-	replay.State = slices.Clone(result.State)
-	rootIndex := slices.IndexFunc(replay.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == parent.Root })
-	if rootIndex < 0 {
-		return common.Hash{}, fmt.Errorf("witness state has no node for parent root %x", parent.Root)
-	}
-	replay.State[0], replay.State[rootIndex] = replay.State[rootIndex], replay.State[0]
-	root, _, err := execBlockStatelessly(&replay, block, chainConfig, engine)
+	root, _, err := execBlockStatelessly(&replay, block, chainConfig, engine, block.Root(), parent.Root)
 	return root, err
 }
 
@@ -1808,6 +2137,7 @@ type witnessStateless struct {
 	created        map[common.Address]struct{}                    // created contracts
 	trace          bool
 	strictVerify   bool // error on trie nodes missing from the witness
+	internalAuRa   bool
 
 	// preimages the witness trie actually supplied during re-exec; keys[] must cover these
 	usedTrieAddrs map[common.Address]struct{}
@@ -1843,12 +2173,17 @@ var (
 )
 
 // newWitnessStateless creates a new witnessStateless from ExecutionWitnessResult
-func newWitnessStateless(result *ExecutionWitnessResult) (*witnessStateless, error) {
+func newWitnessStateless(result *ExecutionWitnessResult, parentRoot common.Hash) (*witnessStateless, error) {
 	// Decode the witness trie from RLP-encoded nodes
+	rootIndex := slices.IndexFunc(result.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == parentRoot })
+	if rootIndex < 0 {
+		return nil, fmt.Errorf("witness state has no node for parent root %x", parentRoot)
+	}
 	encodedNodes := make([][]byte, len(result.State))
 	for i, node := range result.State {
 		encodedNodes[i] = node
 	}
+	encodedNodes[0], encodedNodes[rootIndex] = encodedNodes[rootIndex], encodedNodes[0]
 
 	witnessTrie, err := trie.RLPDecode(encodedNodes)
 	if err != nil {
@@ -1872,6 +2207,7 @@ func newWitnessStateless(result *ExecutionWitnessResult) (*witnessStateless, err
 		created:        make(map[common.Address]struct{}),
 		trace:          false,
 		strictVerify:   dbg.EnvBool("WITNESS_STRICT_VERIFY", false),
+		internalAuRa:   result.auraHistory != nil,
 		usedTrieAddrs:  make(map[common.Address]struct{}),
 		usedTrieSlots:  make(map[common.Hash]struct{}),
 	}, nil
@@ -2189,6 +2525,12 @@ func (s *witnessStateless) Finalize() (common.Hash, error) {
 	// Apply account updates
 	for addr, account := range s.accountUpdates {
 		addrHash := crypto.Keccak256Hash(addr[:])
+		if _, resolved := s.t.GetAccount(addrHash[:]); !resolved {
+			if s.internalAuRa && addr == params.SystemAddress.Value() && account != nil && account.Empty() {
+				continue
+			}
+			return common.Hash{}, fmt.Errorf("cannot apply unresolved account update for %x", addr)
+		}
 		if account != nil {
 			// fmt.Printf("  UpdateAccount %x: Nonce=%d, Balance=%s\n", addr[:8], account.Nonce, account.Balance.String())
 			s.t.UpdateAccount(addrHash[:], account)
@@ -2281,7 +2623,6 @@ func (s *witnessStateless) Finalize() (common.Hash, error) {
 	return finalHash, nil
 }
 
-// witnessHeaderReader serves only the verified parent during block initialization.
 type witnessHeaderReader struct {
 	config *chain.Config
 	parent *types.Header
@@ -2313,20 +2654,23 @@ func (r witnessHeaderReader) GetHeaderByHash(hash common.Hash) *types.Header {
 	return nil
 }
 
+func (r witnessHeaderReader) GetBlock(common.Hash, uint64) *types.Block { return nil }
+func (r witnessHeaderReader) HasBlock(common.Hash, uint64) bool         { return false }
+
 // execBlockStatelessly executes the block statelessly.
 // It decodes the witness trie, executes all transactions and returns the resulting state root
-func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, chainConfig *chain.Config, engine rules.Engine) (postStateRoot common.Hash, stateless *witnessStateless, err error) {
+func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, chainConfig *chain.Config, engine rules.Engine, expectedRoot, parentRoot common.Hash) (postStateRoot common.Hash, stateless *witnessStateless, err error) {
 	// Skip verification for genesis block - it has no transactions to execute
 	// but has pre-allocated accounts which would cause a state root mismatch
 	if block.NumberU64() == 0 {
-		return block.Root(), nil, nil
+		return expectedRoot, nil, nil
 	}
 
 	if len(result.State) == 0 {
 		return common.Hash{}, nil, fmt.Errorf("empty State field in witness")
 	}
 	// Create stateless state from the witness - this is both reader and writer
-	stateless, err = newWitnessStateless(result)
+	stateless, err = newWitnessStateless(result, parentRoot)
 	if err != nil {
 		return common.Hash{}, nil, fmt.Errorf("failed to create witness stateless: %w", err)
 	}
@@ -2335,6 +2679,30 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		// common.HexToAddress("0x8863786beBE8eB9659DF00b49f8f1eeEc7e2C8c1"),
 	})
 
+	if err := replayBlockOverWitness(result, block, chainConfig, engine, stateless); err != nil {
+		return common.Hash{}, stateless, err
+	}
+
+	// Finalize and compute the resulting state root
+	newStateRoot, err := stateless.Finalize()
+	if err != nil {
+		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] stateless.Finalize() failed: %w", err)
+	}
+	return newStateRoot, stateless, nil
+}
+
+// statelessWitnessState is the reader/writer seam a witness re-execution runs
+// against. Hex and bin resolve a leaf and merkelize differently but replay a
+// block identically, so the replay itself is shared.
+type statelessWitnessState interface {
+	state.StateReader
+	state.StateWriter
+}
+
+// replayBlockOverWitness drives the block through the EVM against a witness-backed
+// reader/writer. It stops short of the post-state root, which each variant computes
+// its own way.
+func replayBlockOverWitness(result *ExecutionWitnessResult, block *types.Block, chainConfig *chain.Config, engine rules.Engine, stateless statelessWitnessState) error {
 	// Each phase runs in a fresh per-transaction state over one shared block store;
 	// FinalizeCallTxTo publishes each phase's writes to that store (and the witness
 	// overlay) for the next phase.
@@ -2351,9 +2719,12 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 
 	// Run block initialization (e.g. EIP-2935 blockhash contract, EIP-4788 beacon root)
 	parentNumber := blockNum - 1
-	chainReader := witnessHeaderReader{
+	var chainReader rules.ChainReader = witnessHeaderReader{
 		config: chainConfig,
 		parent: matchingParent(result.headerByNumber[parentNumber], header.ParentHash, parentNumber),
+	}
+	if result.auraHistory != nil {
+		chainReader = result.auraHistory
 	}
 	systemCallCustom := func(contract accounts.Address, data []byte, ibState *state.TransactionState, hdr *types.Header, constCall bool) ([]byte, error) {
 		return protocol.SysCallContract(contract, data, chainConfig, ibState, hdr, engine, constCall, vm.Config{}, blockCtx.GetHash)
@@ -2369,14 +2740,17 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 		}
 		return nil
 	}(); err != nil {
-		return common.Hash{}, stateless, err
+		return err
 	}
 
 	// Execute all transactions in the block
+	_, bin := stateless.(*pbinWitnessStateless)
+	var userReceipts types.Receipts
+	var gasUsed protocol.GasUsed
 	for txIndex, txn := range block.Transactions() {
 		msg, err := txn.AsMessage(*signer, header.BaseFee, blockRules)
 		if err != nil {
-			return common.Hash{}, stateless, fmt.Errorf("[statelessExec] failed to convert tx %d to message: %w", txIndex, err)
+			return fmt.Errorf("[statelessExec] failed to convert tx %d to message: %w", txIndex, err)
 		}
 
 		if err := func() error {
@@ -2385,16 +2759,24 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 			evm := vm.NewEVM(blockCtx, protocol.NewEVMTxContext(msg), cur, chainConfig, vm.Config{})
 			gp := new(protocol.GasPool).AddGas(header.GasLimit).AddBlobGas(chainConfig.GetMaxBlobGasPerBlock(header.Time))
 			// Apply the message - gasBailout must be false to properly deduct gas from sender
-			if _, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine); err != nil {
+			result, err := protocol.ApplyMessage(evm, msg, gp, true /* refunds */, false /* gasBailout */, engine)
+			if err != nil {
 				return fmt.Errorf("[statelessExec] failed to apply tx %d: %w", txIndex, err)
 			}
 			// Finalize tx - state changes go to the witness stateless
 			if err := ethapi.FinalizeCallTxTo(cur, blockRules, stateless); err != nil {
 				return fmt.Errorf("[statelessExec] failed to finalize tx %d: %w", txIndex, err)
 			}
+			if bin {
+				gasUsed.Receipt += result.ReceiptGasUsed
+				gasUsed.BlockExecution += result.BlockExecutionGasUsed
+				gasUsed.BlockState += result.BlockStateGasUsed
+				gasUsed.Blob += txn.GetBlobGas()
+				userReceipts = append(userReceipts, protocol.MakeReceipt(&header.Number, header.Hash(), txn, gasUsed.Receipt, result, cur, evm))
+			}
 			return nil
 		}(); err != nil {
-			return common.Hash{}, stateless, err
+			return err
 		}
 	}
 
@@ -2408,22 +2790,29 @@ func execBlockStatelessly(result *ExecutionWitnessResult, block *types.Block, ch
 	allLogs := finState.Logs()
 	statelessReceipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
-	// Only AuRa finalization reads ancestor headers, so its witness may need additional
-	// headers accessed during engine.Finalize(). Ethereum finalization needs no reader.
-	_, err = engine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), statelessReceipts, block.Withdrawals(), nil /* chainReader */, syscall, false /*skipReceiptsEval*/, log.Root())
+	_, err := engine.Finalize(chainConfig, types.CopyHeader(header), finState, block.Uncles(), statelessReceipts, block.Withdrawals(), chainReader, syscall, false /*skipReceiptsEval*/, log.Root())
 	if err != nil {
-		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] engine.Finalize failed: %w", err)
+		return fmt.Errorf("[statelessExec] engine.Finalize failed: %w", err)
 	}
 
 	err = ethapi.FinalizeCallTxTo(finState, blockRules, stateless)
 	if err != nil {
-		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] FinalizeCallTxTo failed: %w", err)
+		return fmt.Errorf("[statelessExec] FinalizeCallTxTo failed: %w", err)
 	}
 
-	// Finalize and compute the resulting state root
-	newStateRoot, err := stateless.Finalize()
-	if err != nil {
-		return common.Hash{}, stateless, fmt.Errorf("[statelessExec] stateless.Finalize() failed: %w", err)
+	if bin {
+		if chainConfig.IsByzantium(blockNum) {
+			if got := types.DeriveSha(userReceipts); got != header.ReceiptHash {
+				return fmt.Errorf("[statelessExec] receipts root mismatch: got %x, expected %x", got, header.ReceiptHash)
+			}
+		}
+		if got := gasUsed.BlockGasUsed(); got != header.GasUsed {
+			return fmt.Errorf("[statelessExec] gas used mismatch: got %d, expected %d", got, header.GasUsed)
+		}
+		if header.BlobGasUsed != nil && gasUsed.Blob != *header.BlobGasUsed {
+			return fmt.Errorf("[statelessExec] blob gas used mismatch: got %d, expected %d", gasUsed.Blob, *header.BlobGasUsed)
+		}
 	}
-	return newStateRoot, stateless, nil
+
+	return nil
 }

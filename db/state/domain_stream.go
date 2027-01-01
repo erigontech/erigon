@@ -105,19 +105,26 @@ func (ch *CursorHeap) Pop() any {
 type DomainLatestIterFile struct {
 	roTx kv.Tx
 
-	limit       int
-	filesOnly   bool // when true, iterate only over .kv files, ignoring MDBX
-	from, to    []byte
-	orderAscend order.By
+	limit           int
+	filesOnly       bool // when true, iterate only over .kv files, ignoring MDBX
+	includeEmpty    bool
+	minFileEndTxNum uint64
+	from, to        []byte
+	orderAscend     order.By
+	fileOffsets     []uint64
 
 	h   *CursorHeap
 	err error
 
 	nextKey, nextVal       []byte
+	nextStamp              uint64
 	k, v, kBackup, vBackup []byte
+	stamp                  uint64
 
 	logger log.Logger
 }
+
+func (hi *DomainLatestIterFile) Stamp() uint64 { return hi.stamp }
 
 func (hi *DomainLatestIterFile) Close() {
 	if hi.h == nil {
@@ -182,7 +189,10 @@ var _ execctx.LatestInDBWalker = (*AggregatorRoTx)(nil)
 
 // WalkLatestInDB visits the keys in [from, to) that have a DB row newer than files, with their latest value.
 func (at *AggregatorRoTx) WalkLatestInDB(domain kv.Domain, from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error {
-	dt := at.d[domain]
+	return at.d[domain].walkLatestInDB(from, to, roTx, visit)
+}
+
+func (dt *DomainRoTx) walkLatestInDB(from, to []byte, roTx kv.Tx, visit func(k, v []byte) bool) error {
 	inRange := func(k []byte) bool { return to == nil || bytes.Compare(k, to) < 0 }
 	var h CursorHeap
 	defer func() {
@@ -257,6 +267,10 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 	}
 
 	for i, item := range domainRoTx.files {
+		key, value = nil, nil
+		if item.endTxNum <= hi.minFileEndTxNum {
+			continue
+		}
 		txNum := item.endTxNum - 1 // !important: .kv files have semantic [from, t)
 		if domainRoTx.d.Accessors.Has(statecfg.AccessorBTree) {
 			// Use BTree cursor for domains with BTree accessor
@@ -277,20 +291,36 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 				btCursor.Close()
 			}
 		} else if domainRoTx.d.Accessors.Has(statecfg.AccessorHashMap) {
-			// For domains without BTree (e.g., commitment with HashMap accessor),
-			// iterate the data file directly using linear scan.
-			// RecSplit indices don't support OrdinalLookup (no enums), so we can't binary search.
-			reader := domainRoTx.reusableReader(i)
-			reader.Reset(0)
-
-			// Linear scan to find first key >= hi.from
-			for reader.HasNext() {
-				key, _ = reader.Next(nil)
-				if hi.from == nil || bytes.Compare(key, hi.from) >= 0 {
+			reader := domainRoTx.dataReader(item.src.decompressor)
+			if len(hi.fileOffsets) == len(domainRoTx.files) {
+				reader.Reset(hi.fileOffsets[i])
+				if reader.HasNext() {
+					key, _ = reader.Next(nil)
 					value, _ = reader.Next(nil)
-					break
 				}
-				reader.Skip() // skip value
+			} else {
+				reader.Reset(0)
+				if hi.from == nil {
+					if reader.HasNext() {
+						key, _ = reader.Next(nil)
+						value, _ = reader.Next(nil)
+					}
+				} else {
+					for reader.HasNext() {
+						cmp := reader.MatchCmp(hi.from)
+						if cmp <= 0 {
+							if cmp < 0 {
+								key, _ = reader.Next(nil)
+							} else {
+								key = hi.from
+							}
+							value, _ = reader.Next(nil)
+							break
+						}
+						reader.Skip()
+						reader.Skip()
+					}
+				}
 			}
 
 			if key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
@@ -309,6 +339,7 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 	for hi.h.Len() > 0 {
 		lastKey := (*hi.h)[0].key
 		lastVal := (*hi.h)[0].val
+		nextStamp := (*hi.h)[0].endTxNum
 		if (*hi.h)[0].btCursor != nil {
 			lastKey = append(hi.k[:0], lastKey...)
 			lastVal = append(hi.v[:0], lastVal...)
@@ -343,12 +374,12 @@ func (hi *DomainLatestIterFile) advanceInFiles() error {
 				}
 			}
 		}
-		if len(lastVal) > 0 {
-			hi.nextKey, hi.nextVal = lastKey, lastVal
+		if len(lastVal) > 0 || hi.includeEmpty {
+			hi.nextKey, hi.nextVal, hi.nextStamp = lastKey, lastVal, nextStamp
 			return nil // founc
 		}
 	}
-	hi.nextKey = nil
+	hi.nextKey, hi.nextStamp = nil, 0
 	return nil
 }
 
@@ -378,6 +409,7 @@ func (hi *DomainLatestIterFile) Next() ([]byte, []byte, error) {
 	}
 	hi.limit--
 	hi.k, hi.v = append(hi.k[:0], hi.nextKey...), append(hi.v[:0], hi.nextVal...)
+	hi.stamp = hi.nextStamp
 
 	// Satisfy iter.Dual Invariant 2
 	hi.k, hi.kBackup, hi.v, hi.vBackup = hi.kBackup, hi.k, hi.vBackup, hi.v

@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"runtime"
 	"runtime/debug"
 
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
+	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/rlp"
@@ -85,8 +87,10 @@ type PrivateDebugAPI interface {
 	GetRawReceipts(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
 	GetBadBlocks(ctx context.Context) ([]map[string]any, error)
 	GetRawTransaction(ctx context.Context, hash common.Hash) (hexutil.Bytes, error)
+	ShadowStateRoot(ctx context.Context, blockHash common.Hash) (*common.Hash, error)
+	MigrationProgress(ctx context.Context) (*MigrationProgress, error)
+	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode, trie *string) (*ExecutionWitnessResult, error)
 	GetRawTransactions(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash) ([]hexutil.Bytes, error)
-	ExecutionWitness(ctx context.Context, blockNrOrHash rpc.BlockNumberOrHash, mode *string) (*ExecutionWitnessResult, error)
 	ExecutionWitnesses(ctx context.Context, opts *WitnessSubscriptionOpts) (*rpc.Subscription, error)
 	SetHead(ctx context.Context, number hexutil.Uint64) error
 	FreeOSMemory()
@@ -95,6 +99,13 @@ type PrivateDebugAPI interface {
 	GcStats() *debug.GCStats
 	MemStats() *runtime.MemStats
 	IntermediateRoots(ctx context.Context, hash common.Hash, config *tracersConfig.TraceConfig) ([]common.Hash, error)
+}
+
+type MigrationProgress struct {
+	Mode           string          `json:"mode"`
+	ActivationTime *hexutil.Uint64 `json:"activationTime,omitempty"`
+	Flipped        bool            `json:"flipped"`
+	ShadowStopped  bool            `json:"shadowStopped"`
 }
 
 // PrivateDebugAPIImpl is implementation of the PrivateDebugAPI interface based on remote Db access
@@ -108,6 +119,93 @@ type DebugAPIImpl struct {
 	// memory, keyed by block hash; nil disables it (only the embedded node wires one).
 	witnessCache *witnessResultCache
 	txPool       txpoolproto.TxpoolClient
+}
+
+func (api *DebugAPIImpl) ShadowStateRoot(ctx context.Context, blockHash common.Hash) (*common.Hash, error) {
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	blockNumber, err := api._blockReader.HeaderNumber(ctx, tx, blockHash)
+	if err != nil {
+		return nil, err
+	}
+	if blockNumber == nil {
+		return nil, nil
+	}
+	root, err := rawdb.ReadShadowStateRoot(tx, blockHash, *blockNumber)
+	if err != nil {
+		return nil, err
+	}
+	if len(root) == 0 {
+		return nil, nil
+	}
+	result := common.BytesToHash(root)
+	return &result, nil
+}
+
+func (api *DebugAPIImpl) MigrationProgress(ctx context.Context) (*MigrationProgress, error) {
+	tx, err := api.db.BeginTemporalRo(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	config, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	mode, err := api.trieVariant()
+	if err != nil {
+		return nil, err
+	}
+	progress := &MigrationProgress{Mode: mode}
+	if config.BinaryTrieTime != nil {
+		activationTime := hexutil.Uint64(*config.BinaryTrieTime)
+		progress.ActivationTime = &activationTime
+	}
+	latest, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return nil, err
+	}
+	head, err := api._blockReader.HeaderByNumber(ctx, tx, latest)
+	if err != nil {
+		return nil, err
+	}
+	if head != nil {
+		progress.Flipped = config.IsBinaryTrie(head.Time)
+	}
+	if mode == dbstate.TrieVariantHexBin {
+		shadowDomain := kv.CommitmentBinDomain
+		if progress.Flipped {
+			shadowDomain = kv.CommitmentDomain
+		}
+		stopped, err := rawdb.ReadCommitmentDomainStopped(tx, shadowDomain)
+		if err != nil {
+			return nil, err
+		}
+		if provider, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok {
+			stopped = stopped || provider.CommitmentDomainStopped(shadowDomain)
+		}
+		progress.ShadowStopped = stopped
+	}
+	return progress, nil
+}
+
+func (api *DebugAPIImpl) trieVariant() (string, error) {
+	if api.dirs.Snap == "" {
+		return dbstate.TrieVariantHex, nil
+	}
+	settings, err := dbstate.ReadErigonDBSettings(api.dirs)
+	if errors.Is(err, fs.ErrNotExist) {
+		return dbstate.TrieVariantHex, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return settings.TrieVariantName(), nil
 }
 
 // NewPrivateDebugAPI returns PrivateDebugAPIImpl instance

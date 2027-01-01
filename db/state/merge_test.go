@@ -1184,7 +1184,7 @@ func TestHistoryIndexMergeRetiresCoveredIndexInputs(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
 			for step := range kv.Step(2) {
-				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil, false))
 			}
 			progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
 			require.NoError(t, err)
@@ -1235,20 +1235,20 @@ func TestAlignFilesToStepSizeRetiresHistoryIndexOnError(t *testing.T) {
 	ctx := t.Context()
 	db, agg := testDbAndAggregatorv3(t, stepSize)
 	for step := range kv.Step(2) {
-		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil, false))
 	}
 	accounts := agg.d[kv.AccountsDomain].History
 	storage := agg.d[kv.StorageDomain].History
 	for _, h := range []*History{accounts, storage} {
 		require.NoError(t, os.MkdirAll(filepath.Join(h.vNewFilePath(0, 2), "block"), 0o755))
 	}
-	_, err := agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	_, _, err := agg.AlignFilesToStepSize(ctx, 2*stepSize)
 	require.Error(t, err)
 
 	require.NoError(t, dir.RemoveAll(accounts.vNewFilePath(0, 2)))
 	reader := agg.BeginFilesRo()
 	defer reader.Close()
-	_, err = agg.AlignFilesToStepSize(ctx, 2*stepSize)
+	_, _, err = agg.AlignFilesToStepSize(ctx, 2*stepSize)
 	require.ErrorContains(t, err, storage.vNewFilePath(0, 2))
 	require.FileExists(t, accounts.vNewFilePath(0, 2))
 	require.FileExists(t, accounts.InvertedIndex.efNewFilePath(0, 2))
@@ -1283,7 +1283,7 @@ func TestHistoryOnlyMergePairsWithIndex(t *testing.T) {
 		return writer.Flush(ctx, tx)
 	}))
 	for step := range kv.Step(2) {
-		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil, false))
 	}
 	progressed, err := agg.mergeLoopStep(ctx, 2*stepSize)
 	require.NoError(t, err)
@@ -1333,7 +1333,7 @@ func TestMergeReplacementClosesAfterReaders(t *testing.T) {
 			ctx := t.Context()
 			db, agg := testDbAndAggregatorv3(t, stepSize)
 			for step := range kv.Step(2) {
-				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+				require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil, false))
 			}
 			// Each domain merges its values before its own history and history index.
 			// Standalone indexes wait for a pass with no domain value merges.
@@ -1701,8 +1701,8 @@ func TestMergeFilesWithDependency(t *testing.T) {
 		defer sc.Close()
 		defer cc.Close()
 
-		checkFn(ac, 2)
-		checkFn(sc, 2)
+		checkFn(ac, 0)
+		checkFn(sc, 0)
 		checkFn(cc, 2)
 
 		// delete the smaller files

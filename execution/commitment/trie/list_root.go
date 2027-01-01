@@ -21,6 +21,7 @@ package trie
 
 import (
 	"bytes"
+	"errors"
 	"runtime"
 	"slices"
 	"sync"
@@ -217,7 +218,7 @@ func sumManyParallel(msgs [][]byte, out [][32]byte) {
 
 type listHasher struct {
 	hashBuilder
-	groups [2 * maxListIndexBytes]uint16 // child masks for open branches, indexed by nibble depth
+	groups [2 * length.Hash]uint16 // child masks for open branches, indexed by nibble depth
 }
 
 // closeBranches closes the branches that the next key, which branches at nextDepth, leaves
@@ -238,4 +239,48 @@ func (h *listHasher) closeBranches(key []byte, depth, nextDepth int) {
 	if nextDepth >= 0 {
 		h.groups[nextDepth] |= 1 << key[nextDepth]
 	}
+}
+
+type StateRoot struct {
+	h     listHasher
+	key   [2*length.Hash + 1]byte
+	value []byte
+	depth int
+}
+
+func (r *StateRoot) Add(key, encoded []byte) error {
+	if len(key) != length.Hash || len(encoded) == 0 {
+		return errors.New("invalid state trie leaf")
+	}
+	var next [2*length.Hash + 1]byte
+	nibbles.Expand(key, next[:])
+	next[len(next)-1] = nibbles.Terminator
+	depth := -1
+	if len(r.value) != 0 {
+		if bytes.Compare(r.key[:], next[:]) >= 0 {
+			return errors.New("state trie keys must be strictly increasing")
+		}
+		depth = nibbles.CommonPrefixLen(r.key[:], next[:])
+		r.flush(depth)
+	}
+	r.key = next
+	r.depth = depth
+	r.value = append(r.value[:0], encoded...)
+	return nil
+}
+
+func (r *StateRoot) flush(next int) {
+	hashLeaf(&r.h.hashBuilder, r.key[max(r.depth, next)+1:], rlp.RlpEncodedBytes(r.value))
+	r.h.closeBranches(r.key[:], r.depth, next)
+}
+
+func (r *StateRoot) Root() common.Hash {
+	if len(r.value) == 0 {
+		return empty.RootHash
+	}
+	r.flush(-1)
+	root := r.h.stack[0].hash()
+	r.h.stack = r.h.stack[:0]
+	r.value = r.value[:0]
+	return root
 }

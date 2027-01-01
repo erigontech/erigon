@@ -100,7 +100,7 @@ func TestPutCommitmentBranchesMatchesPerRecordPuts(t *testing.T) {
 				continue
 			}
 			for _, d := range runner.CloneDeltas(round.deltas) {
-				require.NoError(t, sd.DomainPutCommitmentDiff(tx, d.Key, d.Data, round.txNum, d.Prev, &diff))
+				require.NoError(t, sd.DomainPutCommitmentDiff(kv.CommitmentDomain, tx, d.Key, d.Data, round.txNum, d.Prev, &diff))
 			}
 		}
 		latest := make(map[string][]byte, len(seed))
@@ -331,4 +331,26 @@ func TestFlushPendingWithoutChangesetLeavesLiveAccumulatorEmpty(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, next.Data, got)
 	require.Zero(t, len(live.Diffs[kv.CommitmentDomain].GetDiffSet()))
+}
+
+func TestPutCommitmentBranchesTargetsConfiguredDomain(t *testing.T) {
+	withDualCommitmentFlags(t)
+	seed := commitmentPutCorpus(64)
+	db := newTestDb(t, 16)
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithCommitmentDomain(kv.CommitmentBinDomain))
+	require.NoError(t, err)
+	defer sd.Close()
+
+	require.NoError(t, sd.PutCommitmentBranches(tx, slices.Collect(slices.Chunk(runner.CloneDeltas(seed), 7)), 1, nil))
+	for _, d := range seed {
+		bin, _, err := sd.GetLatest(kv.CommitmentBinDomain, tx, d.Key)
+		require.NoError(t, err)
+		require.Equal(t, d.Data, bin, "bin record %x", d.Key)
+		hex, _, err := sd.GetLatest(kv.CommitmentDomain, tx, d.Key)
+		require.NoError(t, err)
+		require.Empty(t, hex, "hex record %x", d.Key)
+	}
 }

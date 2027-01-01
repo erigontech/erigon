@@ -138,6 +138,72 @@ func WriteFileWithFsync(name string, data []byte, perm os.FileMode) error {
 	return writeFileWithFsyncAndFlags(name, data, perm, 0)
 }
 
+func OpenShared(path string) (*os.File, error) {
+	if runtime.GOOS == "windows" {
+		f, err := os.OpenInRoot(filepath.Dir(path), filepath.Base(path))
+		if err == nil {
+			return f, nil
+		}
+	}
+	return os.Open(path)
+}
+
+func RemoveShared(path string) error {
+	if runtime.GOOS != "windows" {
+		return RemoveFile(path)
+	}
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.Remove(filepath.Base(path))
+}
+
+func RenameFile(from, to string) error {
+	if runtime.GOOS != "windows" || filepath.Dir(from) != filepath.Dir(to) {
+		return os.Rename(from, to)
+	}
+	root, err := os.OpenRoot(filepath.Dir(to))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	err = root.Rename(filepath.Base(from), filepath.Base(to))
+	if linkErr, ok := errors.AsType[*os.LinkError](err); ok {
+		linkErr.Old, linkErr.New = from, to
+	}
+	return err
+}
+
+func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		_ = tmp.Close()
+		_ = RemoveFile(tmpPath)
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := renameAtomic(tmpPath, path); err != nil {
+		return err
+	}
+	return FsyncDir(filepath.Dir(path))
+}
+
 func WriteExclusiveFileWithFsync(name string, data []byte, perm os.FileMode) error {
 	return writeFileWithFsyncAndFlags(name, data, perm, os.O_EXCL)
 }

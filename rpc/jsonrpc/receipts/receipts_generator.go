@@ -379,7 +379,7 @@ func (g *Generator) GetReceipt(ctx context.Context, cfg *chain.Config, tx kv.Tem
 	var written *blockWrites
 
 	if calculatePostState && postState.CommitmentHistory {
-		sharedDomains, err = execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithoutDeferredBranchUpdates(), execctx.WithSequentialCommitment())
+		sharedDomains, err = execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithoutDeferredBranchUpdates(), execctx.WithHexCommitmentOnly())
 		if err != nil {
 			return nil, err
 		}
@@ -645,7 +645,7 @@ func (g *Generator) GetReceiptsPrefetched(ctx context.Context, cfg *chain.Config
 		var stateWriter state.StateWriter
 		var written *blockWrites
 		if opts.CommitmentHistoryEnabled {
-			sharedDomains, err = execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithoutDeferredBranchUpdates(), execctx.WithSequentialCommitment())
+			sharedDomains, err = execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithoutDeferredBranchUpdates(), execctx.WithHexCommitmentOnly())
 			if err != nil {
 				return nil, err
 			}

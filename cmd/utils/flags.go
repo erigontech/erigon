@@ -69,6 +69,7 @@ import (
 	"github.com/erigontech/erigon/execution/builder/buildercfg"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/commitment"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
 	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -152,6 +153,10 @@ var (
 	OverrideAmsterdamFlag = cli.Uint64Flag{
 		Name:  "override.amsterdam",
 		Usage: "Manually specify the Amsterdam fork time, overriding the bundled setting",
+	}
+	OverrideBinaryTrieFlag = cli.Uint64Flag{
+		Name:  "override.binary-trie",
+		Usage: "Manually specify the EIP-8297 binary trie fork time (binaryTrieTime), overriding the bundled setting",
 	}
 	OverrideGenesisFlag = cli.StringFlag{
 		Name:  "override.genesis",
@@ -1234,6 +1239,23 @@ var (
 		Usage: "Compute commitment on the v3 trie.",
 		Value: statecfg.DefaultCommitmentV3,
 	}
+	// ExperimentalBinCommitmentFlag selects the EIP-8297 binary commitment trie.
+	// A whole-datadir property: honoured on a fresh datadir, persisted to
+	// erigondb.toml there, and adopted from it on later starts.
+	ExperimentalBinCommitmentFlag = cli.BoolFlag{
+		Name:  "experimental.bin-commitment",
+		Usage: "EXPERIMENTAL: enables the EIP-8297 binary commitment trie. Takes effect on a fresh datadir only and is persisted there.",
+		Value: false,
+	}
+	// ExperimentalBinCommitmentHashFlag picks H for the binary trie. Persisted and
+	// adopted like the variant itself: roots do not survive a change.
+	ExperimentalBinCommitmentHashFlag = cli.StringFlag{
+		Name:  "experimental.bin-commitment.hash",
+		Usage: "EXPERIMENTAL: hash for the EIP-8297 binary commitment trie: \"blake3\" (default) or \"keccak\". blake3 matches the execution-specs reference and the other clients on the binary-trie testnets. Takes effect on a fresh datadir only and is persisted there.",
+		// Empty, not "keccak": an unset flag must stay distinguishable from an
+		// explicit one, which a hex datadir refuses.
+		Value: "",
+	}
 	GDBMeFlag = cli.BoolFlag{
 		Name:  "gdbme",
 		Usage: "restart erigon under gdb for debug purposes",
@@ -2075,21 +2097,9 @@ func warnParallelCommitmentDeprecated(ctx *cli.Command, logger log.Logger) {
 }
 
 func setCommitmentV3(ctx *cli.Command, dirs datadir.Dirs, chain string, logger log.Logger, snCfg ethconfig.BlocksFreezing) {
-	if ctx.IsSet(ExperimentalCommitmentV3Flag.Name) {
-		on := ctx.Bool(ExperimentalCommitmentV3Flag.Name)
-		envV3, envSet, _, err := commitmentV3Env()
-		if err != nil {
-			Fatalf("%v", err)
-		}
-		if envSet && envV3 != on {
-			Fatalf("--%s=%t conflicts with ERIGON_COMMITMENT_V3=%t", ExperimentalCommitmentV3Flag.Name, on, envV3)
-		}
-		statecfg.SetCommitmentV3(on)
-		return
-	}
-	v3, found, _, err := SetCommitmentV3FromFiles(dirs)
+	v3, found, _, err := selectCommitmentV3(dirs, ctx)
 	if err != nil {
-		Fatalf("reading the commitment files of the datadir: %v", err)
+		Fatalf("%v", err)
 	}
 	if found {
 		logger.Info("[commitment] the datadir selects the commitment trie", "v3", v3)
@@ -2125,21 +2135,48 @@ func commitmentV3Env() (v3, set bool, name string, err error) {
 }
 
 func SetCommitmentV3FromFiles(dirs datadir.Dirs) (v3, found bool, envName string, err error) {
-	if v3, set, name, err := commitmentV3Env(); err != nil || set {
-		if err != nil {
-			return false, false, "", err
-		}
-		statecfg.SetCommitmentV3(v3)
-		return v3, false, name, nil
-	}
-	v3, found, err = dbstate.CommitmentV3OfFiles(dirs)
+	return selectCommitmentV3(dirs, nil)
+}
+
+func selectCommitmentV3(dirs datadir.Dirs, cmd *cli.Command) (v3, found bool, envName string, err error) {
+	v3, explicit, name, err := commitmentV3Env()
 	if err != nil {
 		return false, false, "", err
 	}
-	if found {
-		statecfg.SetCommitmentV3(v3)
+	if cmd != nil && cmd.IsSet(ExperimentalCommitmentV3Flag.Name) {
+		on := cmd.Bool(ExperimentalCommitmentV3Flag.Name)
+		if explicit && v3 != on {
+			return false, false, "", fmt.Errorf("--%s=%t conflicts with %s=%t", ExperimentalCommitmentV3Flag.Name, on, name, v3)
+		}
+		v3, explicit, name = on, true, "--"+ExperimentalCommitmentV3Flag.Name
 	}
-	return v3, found, "", nil
+	settings, err := dbstate.ReadErigonDBSettings(dirs)
+	if err != nil && !os.IsNotExist(err) {
+		return false, false, "", err
+	}
+	variant := dbstate.TrieVariantHex
+	if settings != nil {
+		variant = settings.TrieVariantName()
+	} else if statecfg.ExperimentalBinCommitment || cmd != nil && cmd.Bool(ExperimentalBinCommitmentFlag.Name) {
+		variant = dbstate.TrieVariantBin
+		if statecfg.ExperimentalHexBinCommitment {
+			variant = dbstate.TrieVariantHexBin
+		}
+	}
+	if variant == dbstate.TrieVariantBin || variant == dbstate.TrieVariantHexBin {
+		required := variant == dbstate.TrieVariantHexBin
+		if explicit && v3 != required {
+			return false, false, "", fmt.Errorf("%s=%t conflicts with trie_variant=%q, which requires --%s=%t", name, v3, variant, ExperimentalCommitmentV3Flag.Name, required)
+		}
+		v3 = required
+	} else if !explicit {
+		v3, found, err = dbstate.CommitmentV3OfFiles(dirs)
+		if err != nil || !found {
+			return false, false, "", err
+		}
+	}
+	statecfg.SetCommitmentV3(v3)
+	return v3, found, name, nil
 }
 
 func hasSnapshotListOverride(snCfg ethconfig.BlocksFreezing) bool {
@@ -2262,6 +2299,24 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	warnParallelCommitmentDeprecated(ctx, logger)
 	setCommitmentV3(ctx, nodeConfig.Dirs, chain, logger, cfg.Snapshot)
 
+	if ctx.Bool(ExperimentalBinCommitmentFlag.Name) {
+		cfg.ExperimentalBinCommitment = true
+		// The variant has to be process-wide before any genesis is computed here:
+		// dev mode derives the beacon Eth1Data from the EL genesis hash while still
+		// setting up the config, long before the backend applies the flag.
+		statecfg.ExperimentalBinCommitment = true
+	}
+
+	if h := ctx.String(ExperimentalBinCommitmentHashFlag.Name); h != "" {
+		if err := commitment.SetPBinHashSuite(h); err != nil {
+			Fatalf("%v", err)
+		}
+		// Genesis is computed here too, so the suite has to be live before the
+		// datadir reconciles it.
+		cfg.BinCommitmentHash = h
+		statecfg.BinCommitmentHash = h
+	}
+
 	cfg.FcuTimeout = ctx.Duration(FcuTimeoutFlag.Name)
 	cfg.FcuBackgroundPrune = ctx.Bool(FcuBackgroundPruneFlag.Name)
 
@@ -2373,6 +2428,10 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if ctx.IsSet(OverrideAmsterdamFlag.Name) {
 		v := ctx.Uint64(OverrideAmsterdamFlag.Name)
 		cfg.OverrideAmsterdamTime = &v
+	}
+	if ctx.IsSet(OverrideBinaryTrieFlag.Name) {
+		v := ctx.Uint64(OverrideBinaryTrieFlag.Name)
+		cfg.OverrideBinaryTrieTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
 

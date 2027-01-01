@@ -61,6 +61,11 @@ type Trie interface {
 	Release()
 }
 
+type StatefulTrie interface {
+	EncodeCurrentState(buf []byte) ([]byte, error)
+	SetState(buf []byte) error
+}
+
 type TrieStateCodec interface {
 	EncodeState(blockNum, txNum uint64) ([]byte, error)
 	RestoreState(value []byte) (blockNum, txNum uint64, err error)
@@ -89,14 +94,17 @@ type TrieVariant string
 const (
 	VariantHexPatriciaTrie     TrieVariant = "hex-patricia-hashed"
 	VariantParallelHexPatricia TrieVariant = "hex-parallel-patricia-hashed"
+	VariantBinPatriciaTrie     TrieVariant = "bin-patricia-hashed"
 	VariantCommitmentV3        TrieVariant = "commitment-v3"
 	CommitmentV3StateMarker    byte        = 0x04
 )
 
 var (
-	KeyCommitmentState   = []byte("state")
-	KeyCommitmentV3State = []byte{0x42}
-	CommitmentStateKeys  = [][]byte{KeyCommitmentV3State, KeyCommitmentState}
+	ErrPBinUnsupported    = errors.New("pbin: unsupported under the bin commitment variant")
+	ErrPBinWitnessBlinded = errors.New("pbin: witness node is blinded")
+	KeyCommitmentState    = []byte("state")
+	KeyCommitmentV3State  = []byte{0x42}
+	CommitmentStateKeys   = [][]byte{KeyCommitmentV3State, KeyCommitmentState}
 )
 
 const CommitmentV3StateSize = 1 + 8 + 8 + 32
@@ -216,9 +224,21 @@ type Feed struct {
 	Keys     int
 }
 
+type PBinInternalRef struct {
+	Mask        uint16
+	ParentSplit int16
+	Split       int16
+	Prefix      []byte
+	Left        [32]byte
+	Right       [32]byte
+	Hash        [32]byte
+}
+
 type LeafRefs struct {
-	Mask uint16
-	Refs [][32]byte
+	Mask         uint16
+	Refs         [][32]byte
+	Prefixes     [][]byte
+	PBinInternal []PBinInternalRef
 }
 
 type PendingCommitmentUpdate struct {
@@ -359,6 +379,8 @@ func ApplyDeferredBranchUpdates(
 func ParseTrieVariant(s string) TrieVariant {
 	var trieVariant TrieVariant
 	switch s {
+	case "bin":
+		trieVariant = VariantBinPatriciaTrie
 	case "v3":
 		trieVariant = VariantCommitmentV3
 	case "parallel":
@@ -559,14 +581,18 @@ func (t *Updates) spillDirect() {
 func (t *Updates) Mode() Mode { return t.mode }
 
 func (t *Updates) PlainKeys() map[string]struct{} {
-	if (t.mode != ModeDirect && t.mode != ModeParallel) || t.keys == nil {
+	switch t.mode {
+	case ModeDirect, ModeParallel:
+		return maps.Clone(t.keys)
+	case ModeUpdate, ModeCollect:
+		keys := make(map[string]struct{}, len(t.treeIdx))
+		for k := range t.treeIdx {
+			keys[k] = struct{}{}
+		}
+		return keys
+	default:
 		return nil
 	}
-	cp := make(map[string]struct{}, len(t.keys))
-	for k := range t.keys {
-		cp[k] = struct{}{}
-	}
-	return cp
 }
 
 func (t *Updates) Size() (updates uint64) {
@@ -1304,6 +1330,9 @@ func (u *Update) Decode(buf []byte, pos int) (int, error) {
 			return 0, errors.New("decode Update: storage pos overflow")
 		}
 		pos += n
+		if l > uint64(len(u.Storage)) {
+			return 0, errors.New("decode Update: storage len out of range")
+		}
 		if len(buf) < pos+int(l) {
 			return 0, errors.New("decode Update: buffer too small for storage")
 		}

@@ -343,6 +343,10 @@ var (
 	consolidationRequestCodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(consolidationRequestCode))
 )
 
+func PragueRequestContracts() (withdrawal, consolidation []byte) {
+	return bytes.Clone(withdrawalRequestCode), bytes.Clone(consolidationRequestCode)
+}
+
 func InitPraguePreDeploys(db kv.TemporalRwDB, config *chain.Config, logger log.Logger) error {
 	ctx := context.Background()
 	withdrawalAddr := config.GetWithdrawalRequestContract()
@@ -439,6 +443,16 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 	domains.EnableParaTrieDB(db)
 	if _, _, err := domains.SeekCommitment(ctx, tx); err != nil {
 		return nil, err
+	}
+
+	overlays := []*execctx.SharedDomains{domains}
+	if config.BinaryTrieTime != nil && len(domains.CommitmentDomains()) > 1 {
+		bin, err := execctx.NewSharedDomains(ctx, tx, logger, execctx.WithPBinOnly())
+		if err != nil {
+			return nil, err
+		}
+		defer bin.Close()
+		overlays = append(overlays, bin)
 	}
 
 	stateReader := state.NewReaderV3(domains.AsStateGetter(tx, execctxapi.StateGetterOptions{}))
@@ -549,8 +563,10 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 				if ws == nil || ws.IsEmpty() {
 					continue
 				}
-				if err := state.ApplyWrites(ws, domains, tx, blockNum, txNum, false); err != nil {
-					return nil, nil, fmt.Errorf("apply versioned block writes: %w", err)
+				for _, overlay := range overlays {
+					if err := state.ApplyWrites(ws, overlay, tx, blockNum, txNum, false); err != nil {
+						return nil, nil, fmt.Errorf("apply versioned block writes: %w", err)
+					}
 				}
 			}
 
@@ -565,11 +581,15 @@ func GenerateChainWithTimeOffsets(config *chain.Config, parent *types.Block, eng
 				b.header.BlockAccessListHash = &balHash
 			}
 
-			stateRoot, err := domains.ComputeCommitment(ctx, tx, true, b.header.Number.Uint64(), uint64(txNum), "", nil)
-			if err != nil {
-				return nil, nil, fmt.Errorf("call to CalcTrieRoot: %w", err)
+			for _, overlay := range overlays {
+				root, err := overlay.ComputeCommitment(ctx, tx, true, blockNum, txNum, "", nil)
+				if err != nil {
+					return nil, nil, fmt.Errorf("call to CalcTrieRoot: %w", err)
+				}
+				if overlay == domains || config.IsBinaryTrie(b.header.Time) {
+					b.header.Root = common.BytesToHash(root)
+				}
 			}
-			b.header.Root = common.BytesToHash(stateRoot)
 			// Recreating block to make sure Root makes it into the header
 			block := types.NewBlockForAsembling(b.header, b.txs, b.uncles, b.receipts, b.withdrawals, types.NewBlockAccessListSidecar(bal))
 			return block, b.receipts, nil

@@ -344,7 +344,7 @@ func dirtyFilePattern(filenameBase, ext string) *regexp.Regexp {
 	return reVal.(*regexp.Regexp)
 }
 
-func checkFileVersions(names []string, base, ext string, supported version.Versions) error {
+func checkFileVersions(names []string, base, ext string, supported version.Versions, bin bool) error {
 	pattern := dirtyFilePattern(base, ext)
 	for _, name := range names {
 		if !pattern.MatchString(name) {
@@ -356,6 +356,9 @@ func checkFileVersions(names []string, base, ext string, supported version.Versi
 		}
 		if err := supported.CheckSupported(v, name); err != nil {
 			if v.Major <= 3 {
+				if bin {
+					return fmt.Errorf("%w: unsupported binary commitment file %s: run commitment convert-pbt", version.ErrVersionIsNotSupported, name)
+				}
 				if mismatch := checkCommitmentFileTrie(name, v.Major); mismatch != nil {
 					return fmt.Errorf("%w: %w", version.ErrVersionIsNotSupported, mismatch)
 				}

@@ -234,8 +234,13 @@ endif
 
 test-filtered: export ERIGON_SKIP_CL_SPECTEST = true
 test-filtered:
-	@if $(GO) list $(GOTEST_PACKAGES) | grep -qx 'github.com/erigontech/erigon/cl/ssz/sszspecs'; then \
+	@set -e; \
+	packages="$$($(GO) list -f '{{.ImportPath}} {{join .TestImports " "}} {{join .XTestImports " "}}' $(GOTEST_PACKAGES))"; \
+	if echo "$$packages" | grep -q '^github.com/erigontech/erigon/cl/ssz/sszspecs '; then \
 		tools/test-fixtures.sh test-fixtures.json test-fixtures-cache ssz_specs; \
+	fi; \
+	if echo "$$packages" | grep -qw 'github.com/erigontech/erigon/internal/commitmenttest/pbtfixtures'; then \
+		tools/test-fixtures.sh test-fixtures.json test-fixtures-cache pbt; \
 	fi
 	@_rd=""; \
 	_cleanup() { [ -n "$$_rd" ] && hdiutil detach -force "$$_rd" >/dev/null 2>&1 || true; }; \
@@ -322,6 +327,14 @@ test-fixtures-eest:
 .PHONY: test-fixtures-zkevm
 test-fixtures-zkevm:
 	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache eest_zkevm
+
+.PHONY: test-fixtures-pbt test-pbt
+test-fixtures-pbt:
+	tools/test-fixtures.sh test-fixtures.json test-fixtures-cache pbt
+
+test-pbt: override GO_FLAGS := -timeout 30m $(GO_FLAGS)
+test-pbt: override GOTEST_PACKAGES = ./execution/commitment/eip8297/... ./execution/commitment/v3/pbt ./cmd/utils/app ./cmd/integration/commands
+test-pbt: test-filtered
 
 ## test-fixtures-legacy:                download & extract the pinned legacy execution-test tarballs
 .PHONY: test-fixtures-legacy

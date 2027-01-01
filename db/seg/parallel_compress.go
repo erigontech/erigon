@@ -334,7 +334,7 @@ func (cq *CompressionQueue) Pop() any {
 	return x
 }
 
-func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, logPrefix, segmentFilePath string, cf *os.File, uncompressedFile *RawWordsFile, dictBuilder *DictionaryBuilder, lvl log.Lvl, logger log.Logger) error {
+func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, logPrefix, segmentFilePath string, cf *os.File, uncompressedFile *RawWordsFile, dictBuilder *DictionaryBuilder, lvl log.Lvl, logger log.Logger, progress func(uint64)) error {
 	logEvery := time.NewTicker(60 * time.Second)
 	defer logEvery.Stop()
 
@@ -794,6 +794,9 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 			}
 		}
 		wc++
+		if progress != nil {
+			progress(1)
+		}
 		if wc%1024 == 0 {
 			select {
 			case <-logEvery.C:
@@ -816,7 +819,7 @@ func compressWithPatternCandidates(ctx context.Context, trace bool, cfg Cfg, log
 	return nil
 }
 
-func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, lvl log.Lvl, logger log.Logger) error {
+func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *RawWordsFile, lvl log.Lvl, logger log.Logger, progress func(uint64)) error {
 	var numBuf [binary.MaxVarintLen64]byte
 
 	inCount := uncompressedFile.count
@@ -860,7 +863,11 @@ func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *Raw
 			}
 		}
 		if l == 0 {
-			return hc.flush()
+			err := hc.flush()
+			if err == nil && progress != nil {
+				progress(1)
+			}
+			return err
 		}
 		if c := pos2code[0]; c != nil {
 			if e := hc.encode(c.code, c.codeBits); e != nil {
@@ -871,6 +878,9 @@ func compressNoWordPatterns(logPrefix string, cf *os.File, uncompressedFile *Raw
 			return e
 		}
 		_, e := cw.Write(v)
+		if e == nil && progress != nil {
+			progress(1)
+		}
 		return e
 	}); err != nil {
 		return err

@@ -82,6 +82,48 @@ func composite(k, k2 []byte) []byte {
 	return append(bytes.Clone(k), k2...)
 }
 
+func TestSharedDomainsCommitmentDiffUnwindUsesBothDomains(t *testing.T) {
+	withDualCommitmentFlags(t)
+
+	db := newTestDb(t, 16)
+	rwTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+
+	sd, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+
+	cs := &changeset.StateChangeSet{}
+	key := []byte{0xaa, 0x01}
+	domains := [...]kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain}
+	for _, domain := range domains {
+		require.NoError(t, sd.DomainPutCommitmentDiff(domain, rwTx, key, []byte{byte(domain + 1)}, 1, nil, &cs.Diffs[domain]))
+	}
+	for _, domain := range domains {
+		got, _, err := sd.GetLatest(domain, rwTx, key)
+		require.NoError(t, err)
+		require.Equal(t, []byte{byte(domain + 1)}, got)
+	}
+	require.NoError(t, sd.Flush(t.Context(), rwTx))
+	var diffs [kv.DomainLen][]kv.DomainEntryDiff
+	for _, domain := range domains {
+		diffs[domain] = cs.Diffs[domain].GetDiffSet()
+		require.Len(t, diffs[domain], 1)
+	}
+	require.NoError(t, rwTx.Unwind(t.Context(), 0, &diffs))
+	require.NoError(t, rwTx.Commit())
+
+	roTx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	for _, domain := range domains {
+		value, _, err := roTx.GetLatest(domain, key, kv.GetLatestOptions{})
+		require.NoError(t, err)
+		require.Empty(t, value)
+	}
+}
+
 func TestSharedDomain_UnwindAfterClose(t *testing.T) {
 	db := newTestDb(t, 100)
 	tx, err := db.BeginTemporalRw(t.Context())
@@ -190,6 +232,22 @@ Loop:
 	}
 
 	goto Loop
+}
+
+func TestSharedDomainUnwindClearsCodeKeys(t *testing.T) {
+	db := newTestDb(t, 16)
+	rwTx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	domains, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New(), execctx.WithTrieConfig(commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie}))
+	require.NoError(t, err)
+	t.Cleanup(domains.Close)
+
+	address := make([]byte, 20)
+	domains.GetCommitmentContext().TouchKey(kv.CodeDomain, string(address), []byte{1})
+	require.NotEmpty(t, domains.GetCommitmentContext().CodeKeys())
+	domains.Unwind(0, nil)
+	require.Empty(t, domains.GetCommitmentContext().CodeKeys())
 }
 
 // TestSharedDomain_UnwindDoesNotRestoreOverlayForNewKey reproduces the
@@ -782,7 +840,7 @@ func TestSharedDomain_HandOffBufferedWhileWritesGoOn(t *testing.T) {
 		calculated <- func() error {
 			for txNum := uint64(1); txNum <= txs; txNum++ {
 				v := binary.BigEndian.AppendUint64(nil, txNum)
-				if err := sd.DomainPutCommitmentDiff(calcTx, []byte{0xc0, byte(txNum % keys)}, v, txNum, branches[txNum%keys], nil); err != nil {
+				if err := sd.DomainPutCommitmentDiff(kv.CommitmentDomain, calcTx, []byte{0xc0, byte(txNum % keys)}, v, txNum, branches[txNum%keys], nil); err != nil {
 					return err
 				}
 				branches[txNum%keys] = v
@@ -1832,7 +1890,7 @@ func TestSharedDomain_IteratePrefix(t *testing.T) {
 		defer rwTx.Rollback()
 
 		ac := state.AggTx(rwTx)
-		require.Equal(int(stepSize*2), int(ac.TxNumsInFiles(kv.StateDomains...)))
+		require.Equal(int(stepSize*2), int(ac.TxNumsInFiles(kv.StateDomains(kv.CommitmentDomain)...)))
 
 		_, err := ac.PruneSmallBatches(ctx, time.Hour, rwTx)
 		require.NoError(err)
@@ -1879,9 +1937,19 @@ func TestSharedDomain_IteratePrefix(t *testing.T) {
 		domains, err = execctx.NewSharedDomains(ctx, rwTx, log.New(), execctx.WithParaTrieDB(db))
 		require.NoError(err)
 		defer domains.Close()
-		err := domains.DomainDelPrefix(kv.StorageDomain, rwTx, []byte{}, txNum+1)
+		deleted := make(map[string]struct{})
+		err = domains.IteratePrefix(kv.StorageDomain, nil, rwTx, func(k, _ []byte) (bool, error) {
+			deleted[string(k)] = struct{}{}
+			return true, nil
+		})
+		require.NoError(err)
+		err = domains.DomainDelPrefix(kv.StorageDomain, rwTx, []byte{}, txNum+1)
 		require.NoError(err)
 		require.Equal(0, iterCount(domains))
+		for key := range deleted {
+			_, ok := domains.GetCommitmentContext().GetUpdates().PlainKeys()[key]
+			require.True(ok)
+		}
 	}
 }
 
@@ -2234,6 +2302,53 @@ func TestSharedDomain_TouchChangedKeysFromHistory(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, expectedRootHash, rootHash)
 	}
+}
+
+func TestSharedDomain_TouchChangedKeysFromHistoryRecordsCodeKeys(t *testing.T) {
+	originalBin := statecfg.ExperimentalBinCommitment
+	originalSchema := statecfg.Schema
+	t.Cleanup(func() {
+		statecfg.ExperimentalBinCommitment = originalBin
+		statecfg.Schema = originalSchema
+	})
+	statecfg.ExperimentalBinCommitment = true
+	statecfg.EnableCommitmentV3Records(&statecfg.Schema.CommitmentDomain)
+
+	db1 := newTestDb(t, 1)
+	rwTx, err := db1.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer rwTx.Rollback()
+	addr := common.HexToAddress("0xc0ffee0000000000000000000000000000000000")
+	code := []byte{0x60, 0x00, 0x56}
+	account := accounts.NewAccount()
+	account.CodeHash = accounts.InternCodeHash(crypto.Keccak256Hash(code))
+	sd1, err := execctx.NewSharedDomains(t.Context(), rwTx, log.New())
+	require.NoError(t, err)
+	require.NoError(t, sd1.DomainPut(kv.AccountsDomain, rwTx, addr[:], accounts.SerialiseV3(&account), 1, nil))
+	require.NoError(t, sd1.DomainPut(kv.CodeDomain, rwTx, addr[:], code, 1, nil))
+	require.NoError(t, sd1.Flush(t.Context(), rwTx))
+	require.NoError(t, rwTx.Commit())
+	sd1.Close()
+
+	db1RoTx, err := db1.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer db1RoTx.Rollback()
+	db2 := newTestDb(t, 1)
+	db2RoTx, err := db2.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer db2RoTx.Rollback()
+	sd2, err := execctx.NewSharedDomains(t.Context(), db2RoTx, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		sd2.Close()
+	})
+
+	_, _, err = sd2.TouchChangedKeysFromHistory(db1RoTx, 1, 2)
+	require.NoError(t, err)
+	require.Equal(t, map[string]struct{}{string(addr[:]): {}}, sd2.GetCommitmentContext().CodeKeys())
+	sd2.GetCommitmentContext().SetStateReader(commitmentdb.NewCommitmentReplayStateReader(db2RoTx, db1RoTx, sd2, 2))
+	_, err = sd2.ComputeCommitment(t.Context(), db2RoTx, false, 1, 1, "", nil)
+	require.NoError(t, err)
 }
 
 // Deleting an already-absent key must not record a redundant empty->empty

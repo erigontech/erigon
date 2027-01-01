@@ -35,6 +35,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/rawdb"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/commitment/trie"
 	witnesstypes "github.com/erigontech/erigon/execution/commitment/witness"
@@ -540,8 +541,18 @@ func (api *APIImpl) getProof(ctx context.Context, roTx kv.TemporalTx, address co
 	if header == nil {
 		return nil, false, fmt.Errorf("header not found for block %d", blockNumber)
 	}
+	chainConfig, err := api.chainConfig(ctx, roTx)
+	if err != nil {
+		return nil, false, err
+	}
+	if chainConfig.IsBinaryTrie(header.Time) {
+		return nil, false, execctx.ErrBinCommitmentUnsupported
+	}
 
-	domains, err := newSnapshotCommitmentDomains(ctx, roTx, logger)
+	if !isLatest {
+		roTx = commitmentReconstructionView(roTx)
+	}
+	domains, err := newSnapshotCommitmentDomains(ctx, roTx, logger, execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return nil, false, err
 	}
@@ -738,6 +749,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if !commitmentHistoryEnabled {
 		return nil, fmt.Errorf("%w: eth_getWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
+	tx = commitmentReconstructionView(tx)
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNr)
 	if err != nil {
@@ -777,11 +789,20 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 	if parentHeader == nil {
 		return nil, fmt.Errorf("parent header %d not found", parentNum)
 	}
-	expectedParentRoot := parentHeader.Root
-
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return nil, fmt.Errorf("error loading chain config: %w", err)
+	}
+	if chainConfig.IsBinaryTrie(block.Time()) {
+		return nil, execctx.ErrBinCommitmentUnsupported
+	}
+	expectedParentRoot, err := witnessAnchorForBlock(tx, parentHeader, parentNum, witnessTrieMPT, chainConfig)
+	if err != nil {
+		return nil, err
+	}
+	expectedPostRoot, err := witnessAnchorForBlock(tx, block.HeaderNoCopy(), blockNr, witnessTrieMPT, chainConfig)
+	if err != nil {
+		return nil, err
 	}
 	engine := api.engineForReplay(ctx, tx, chainConfig)
 	fullEngine, ok := engine.(rules.Engine)
@@ -789,7 +810,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, errors.New("engine is not rules.Engine")
 	}
 
-	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, witnessModeLegacy, nil)
+	accessed, accessedBlockHashes, err := api.buildAccessedState(ctx, tx, block, chainConfig, engine, firstTxNumInBlock, witnessModeLegacy, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -807,7 +828,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		return nil, err
 	}
 
-	domains, err := newSnapshotCommitmentDomains(ctx, tx, logger)
+	domains, err := newSnapshotCommitmentDomains(ctx, tx, logger, execctx.WithHexCommitmentOnly())
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +837,7 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 
 	siblingPaths, err := detectCollapseSiblings(ctx, tx, nil, domains, sdCtx,
 		firstTxNumInBlock, endTxNum, blockNr, parentNum,
-		block.Root(), accessed, witnessModeLegacy)
+		expectedPostRoot, accessed, witnessModeLegacy)
 	if err != nil {
 		return nil, err
 	}
@@ -885,11 +906,11 @@ func (api *BaseAPI) getWitness(ctx context.Context, db kv.TemporalRoDB, blockNrO
 		for i, node := range leanNodes {
 			verifyResult.State[i] = node
 		}
-		newStateRoot, _, err := execBlockStatelessly(verifyResult, block, chainConfig, fullEngine)
+		newStateRoot, _, err := execBlockStatelessly(verifyResult, block, chainConfig, fullEngine, expectedPostRoot, expectedParentRoot)
 		if err != nil {
 			logger.Warn("stateless re-execution failed for witness", "block", blockNr, "err", err)
-		} else if newStateRoot != block.Root() {
-			logger.Warn("state root mismatch after stateless execution", "actual", newStateRoot, "expected", block.Root())
+		} else if newStateRoot != expectedPostRoot {
+			logger.Warn("state root mismatch after stateless execution", "actual", newStateRoot, "expected", expectedPostRoot)
 		}
 	}
 

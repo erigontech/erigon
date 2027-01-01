@@ -661,7 +661,7 @@ func TestExecutionWitnessReportsPrunedHistoryCode(t *testing.T) {
 	require.NoError(t, apis.rwDB.Update(t.Context(), func(tx kv.RwTx) error {
 		return rawdb.WriteDBCommitmentHistoryEnabled(tx, true)
 	}))
-	_, err := apis.debug.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)), nil)
+	_, err := apis.debug.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)), nil, nil)
 	require.ErrorIs(t, err, state.ErrPruned)
 	requirePrunedHistoryCode(t, err)
 }

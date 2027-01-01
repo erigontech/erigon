@@ -939,6 +939,15 @@ func Test_CheckIfBlockSnapshotsPublishable_IgnoresStateSubdirs(t *testing.T) {
 	require.NoError(t, checkIfBlockSnapshotsPublishable(dirs.Snap))
 }
 
+func Test_CheckStateSnapshotFiles_BinOnlyNeedsNoCommitmentBin(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	bin, hexBin := statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment
+	t.Cleanup(func() { statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = bin, hexBin })
+	statecfg.ExperimentalBinCommitment, statecfg.ExperimentalHexBinCommitment = true, false
+	dirs := setupWorkingStateMockDatadir(t)
+	require.NoError(t, checkStateSnapshotFiles(dirs, false, false))
+}
+
 func Test_CheckIfBlockSnapshotsPublishable_LastRangeCompanions(t *testing.T) {
 	t.Parallel()
 	tests := []struct {

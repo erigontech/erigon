@@ -229,7 +229,7 @@ func resetDomainGauges(ctx context.Context) {
 }
 
 func updateExecDomainMetrics(metrics *kvmetrics.DomainMetrics, prevMetrics *kvmetrics.DomainMetrics, interval time.Duration,
-	executing bool,
+	executing bool, commitmentDomain kv.Domain,
 ) *kvmetrics.DomainMetrics {
 	metrics.RLock()
 	defer metrics.RUnlock()
@@ -377,10 +377,10 @@ func updateExecDomainMetrics(metrics *kvmetrics.DomainMetrics, prevMetrics *kvme
 		prevMetrics.Domains[kv.CodeDomain] = &prevCodeMetrics
 	}
 
-	if commitmentMetrics, ok := metrics.Domains[kv.CommitmentDomain]; !executing && ok {
+	if commitmentMetrics, ok := metrics.Domains[commitmentDomain]; !executing && ok {
 		var prevCommitmentMetrics kvmetrics.DomainIOMetrics
 
-		if prev, ok := prevMetrics.Domains[kv.CommitmentDomain]; ok {
+		if prev, ok := prevMetrics.Domains[commitmentDomain]; ok {
 			prevCommitmentMetrics = *prev
 		}
 
@@ -409,7 +409,7 @@ func updateExecDomainMetrics(metrics *kvmetrics.DomainMetrics, prevMetrics *kvme
 		mxCommitmentDomainFileReadDuration.Set(float64(fileDuration) / float64(fileReads))
 
 		prevCommitmentMetrics = *commitmentMetrics
-		prevMetrics.Domains[kv.CommitmentDomain] = &prevCommitmentMetrics
+		prevMetrics.Domains[commitmentDomain] = &prevCommitmentMetrics
 	}
 
 	return prevMetrics
@@ -691,7 +691,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	p.log("executed", suffix, te, rs, interval, uint64(te.lastExecutedBlockNum.Load()), executedDiffBlocks,
 		executedDiffTxs, executedTxSec, executedGasSec, uncommitedGas, 0, execVals)
 
-	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, true)
+	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, true, kv.CommitmentDomain)
 
 	p.prevExecTime = currentTime
 
@@ -702,7 +702,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	}
 }
 
-func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64, lastProgress commitment.CommitProgress) {
+func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, stepsInDb float64, lastProgress commitment.CommitProgress, domain kv.Domain) {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
 	te := &pe.txExecutor
@@ -739,7 +739,7 @@ func (p *Progress) LogCommitments(rs *state.StateV3, pe *parallelExecutor, steps
 	p.log("committed", suffix, te, rs, interval, te.lastCommittedBlockNum.Load(), committedDiffBlocks,
 		te.lastCommittedTxNum.Load()-p.prevCommittedTxNum, committedTxSec, gasSec, 0, stepsInDb, commitVals)
 
-	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, false)
+	p.prevDomainMetrics = updateExecDomainMetrics(te.doms.Metrics(), p.prevDomainMetrics, interval, false, domain)
 
 	p.prevCommitTime = currentTime
 

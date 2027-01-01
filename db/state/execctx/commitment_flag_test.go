@@ -101,6 +101,19 @@ func TestSharedDomains_ParallelFlag_RootEquivalence(t *testing.T) {
 		seqRoot, parRoot)
 }
 
+func TestPickTrieVariant_BinFlag(t *testing.T) {
+	// No t.Parallel: mutates process-global statecfg flags.
+	origBin := statecfg.ExperimentalBinCommitment
+	t.Cleanup(func() { statecfg.ExperimentalBinCommitment = origBin })
+
+	statecfg.ExperimentalBinCommitment = true
+	require.Equal(t, commitment.VariantBinPatriciaTrie, execctx.PickTrieVariant())
+
+	// Bin is a persisted datadir property, so it wins over the runtime experiment.
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	require.Equal(t, commitment.VariantBinPatriciaTrie, execctx.PickTrieVariant())
+}
+
 // TestSharedDomains_WithParaTrieDB_SelectsParallelTrie pins the construction-time
 // wiring: selecting the parallel trie and supplying the DB it needs happen in one
 // expression, so there is no second call left to forget.
@@ -209,4 +222,19 @@ func TestSharedDomains_WithParaTrieDB_BindsPinController(t *testing.T) {
 	cache.Get(prefix)
 	require.Equal(t, 1, misses,
 		"WithParaTrieDB left the pin controller unbound: the callback is still the test's, so onCacheMiss never fires and nothing is pinned")
+}
+
+func TestDualCommitmentDoesNotUseSharedBranchCache(t *testing.T) {
+	withDualCommitmentFlags(t)
+
+	db := newTestDb(t, 16)
+	roTx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+
+	sd, err := execctx.NewSharedDomains(t.Context(), roTx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	require.False(t, sd.HasSharedBranchCacheFor(kv.CommitmentBinDomain))
+	require.False(t, sd.HasSharedBranchCacheFor(kv.CommitmentDomain))
 }

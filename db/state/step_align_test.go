@@ -76,7 +76,7 @@ func testAlignFilesToStepSize(t *testing.T, merge bool, factor uint64, refsAtBui
 	before := readAlignedState(t, db, agg, keys, commitmentKeys, wantEnd)
 
 	agg.ForTestReferencesInCommitmentBranches(kv.CommitmentDomain, refsAtAlign)
-	end, err := agg.AlignFilesToStepSize(t.Context(), newStepSize)
+	end, _, err := agg.AlignFilesToStepSize(t.Context(), newStepSize)
 	require.NoError(t, err)
 	require.Equal(t, wantEnd, end)
 	require.Equal(t, before, readAlignedState(t, db, agg, keys, commitmentKeys, wantEnd))
@@ -110,7 +110,7 @@ func TestAlignFilesToStepSizeIntegratesMergesThatSucceeded(t *testing.T) {
 	blocked := strings.Replace(inputs[0], ".0-1.ef", ".0-5.ef", 1)
 	require.NoError(t, os.MkdirAll(filepath.Join(blocked, "x"), 0o755))
 
-	_, err = agg.AlignFilesToStepSize(t.Context(), factor*stepSize)
+	_, _, err = agg.AlignFilesToStepSize(t.Context(), factor*stepSize)
 	require.Error(t, err)
 	entries, err := os.ReadDir(dirs.SnapDomain)
 	require.NoError(t, err)
@@ -153,7 +153,7 @@ func TestAlignFilesToStepSizeIntegratesEachMergeOnCompletion(t *testing.T) {
 	dbg.MergeWorkers = 1 << 20
 	defer func() { dbg.MergeWorkers = mergeWorkers }()
 
-	_, err := agg.AlignFilesToStepSize(t.Context(), factor*stepSize)
+	_, _, err := agg.AlignFilesToStepSize(t.Context(), factor*stepSize)
 	require.NoError(t, err)
 	require.Less(t, atFirstDelete, aligned())
 }

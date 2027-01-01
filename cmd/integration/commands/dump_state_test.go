@@ -45,6 +45,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/execctx/execctxapi"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	chainpkg "github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -637,4 +638,19 @@ func TestExecCommandsExposeParallelCommitment(t *testing.T) {
 				"command rejects the deprecated flag")
 		})
 	}
+}
+
+func TestDumpStateExposesCommitmentV3(t *testing.T) {
+	require.NotNil(t, dumpState.Flags().Lookup(utils.ExperimentalCommitmentV3Flag.Name))
+	originalV3, originalSchema := statecfg.ExperimentalCommitmentV3, statecfg.Schema
+	t.Cleanup(func() {
+		statecfg.ExperimentalCommitmentV3 = originalV3
+		statecfg.Schema = originalSchema
+	})
+	statecfg.ExperimentalCommitmentV3 = true
+	dumpState.PreRun(dumpState, nil)
+	require.True(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
+	statecfg.ExperimentalCommitmentV3 = false
+	dumpState.PreRun(dumpState, nil)
+	require.False(t, statecfg.Schema.CommitmentDomain.CommitmentV3Records)
 }

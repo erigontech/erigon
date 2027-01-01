@@ -46,7 +46,7 @@ func InMem(tb testing.TB, opts mdbx.MdbxOpts, tmpDir string) mdbx.MdbxOpts {
 // LegacyDomainVals gives domain values tables the flags they had before schema 7.2.
 func LegacyDomainVals(tables kv.TableCfg) kv.TableCfg {
 	tables = maps.Clone(tables)
-	for _, name := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+	for _, name := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblCommitmentBinVals, kv.TblReceiptVals} {
 		tables[name] = kv.TableCfgItem{Flags: kv.DupSort}
 	}
 	return tables

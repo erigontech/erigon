@@ -1,0 +1,299 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package state
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
+	"github.com/erigontech/erigon/execution/commitment/eip8297"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
+)
+
+type PBinConvertOptions struct {
+	SourceAggregator  *Aggregator
+	SourceTx          kv.TemporalTx
+	TargetAggregator  *Aggregator
+	TargetTx          kv.TemporalRwTx
+	TargetDB          kv.TemporalRoDB
+	TargetDomain      kv.Domain
+	BlockNum          uint64
+	EndTxNum          uint64
+	Hash              eip8297.HashFn
+	RangeWriterLimits *PBinRangeWriterLimits
+	Workers           int
+	Resume            *PBinResumeOptions
+}
+
+type pbinResumeStateReader struct {
+	at        *AggregatorRoTx
+	state     []byte
+	baseTxNum uint64
+	stepSize  uint64
+}
+
+func (r *pbinResumeStateReader) WithHistory() bool { return false }
+
+func (r *pbinResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
+
+func (r *pbinResumeStateReader) Read(domain kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
+	if len(r.state) != 0 && (domain == kv.CommitmentDomain || domain == kv.CommitmentBinDomain) {
+		step := kv.Step((r.baseTxNum + 1) / stepSize)
+		if bytes.Equal(key, commitment.KeyCommitmentState) {
+			return bytes.Clone(r.state), step, nil
+		}
+		if bytes.Equal(key, pbt.GlobalRootKey()) {
+			record, err := commitment.PBinStateRootRecord(r.state)
+			return bytes.Clone(record), step, err
+		}
+	}
+	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, 0)
+	if err != nil {
+		return nil, 0, err
+	}
+	if !found {
+		return nil, 0, nil
+	}
+	return bytes.Clone(value), kv.Step(endTxNum / r.stepSize), nil
+}
+
+func (r *pbinResumeStateReader) Clone(kv.TemporalTx) commitmentdb.StateReader { return r }
+
+func (r *pbinResumeStateReader) CloneForWorker(context.Context, kv.TemporalTx) commitmentdb.StateReader {
+	return r
+}
+
+func (r *pbinResumeStateReader) BindsWorkerTx() bool { return false }
+
+func PBinRootFromStream(hash eip8297.HashFn, stream func(func(PBinLeaf) error) error) (common.Hash, error) {
+	builder, err := eip8297.NewStreamRootBuilder(hash)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if err := stream(func(leaf PBinLeaf) error { return builder.Add(leaf.Key, leaf.Value) }); err != nil {
+		return common.Hash{}, err
+	}
+	return builder.RootHash()
+}
+
+func PBinConvertWorkers(workers int) int {
+	if workers <= 0 {
+		workers = dbg.PBTWorkers
+	}
+	return max(workers, 1)
+}
+
+func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, error) {
+	if opts.SourceAggregator == nil || opts.SourceTx == nil || opts.TargetAggregator == nil || opts.TargetTx == nil {
+		return common.Hash{}, fmt.Errorf("pbin conversion: missing database input")
+	}
+	if opts.TargetDomain != kv.CommitmentDomain && opts.TargetDomain != kv.CommitmentBinDomain {
+		return common.Hash{}, fmt.Errorf("pbin conversion: invalid target domain %s", opts.TargetDomain)
+	}
+	if opts.Hash == nil {
+		return common.Hash{}, fmt.Errorf("pbin conversion: nil hash function")
+	}
+	workers := PBinConvertWorkers(opts.Workers)
+	limits := PBinRangeWriterLimits{MaxOps: pbinRangeWriterMaxOps, MaxBytes: pbinRangeWriterMaxBytes}
+	if opts.RangeWriterLimits != nil {
+		limits = *opts.RangeWriterLimits
+	}
+	cfg := pbinConversionTrieConfig()
+	cfg.WarmupNumWorkers = workers
+	options := []execctx.SharedDomainOption{execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(opts.TargetDomain), execctx.WithoutCommitmentSeek()}
+	if opts.TargetDB != nil {
+		options = append(options, execctx.WithParaTrieDB(opts.TargetDB))
+	}
+	domains, err := execctx.NewSharedDomains(ctx, opts.TargetTx, log.Root(), options...)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer domains.Close()
+	var writer *PBinRangeWriter
+	limits.Workers = workers
+	if resume := opts.Resume; resume != nil {
+		baseTxNum := resume.BaseTxNum
+		baseFiles := opts.TargetAggregator.BeginFilesRo()
+		defer baseFiles.Close()
+		commitmentReader := commitmentdb.StateReader(&pbinResumeStateReader{at: baseFiles, state: resume.BaseState, baseTxNum: baseTxNum, stepSize: opts.TargetAggregator.StepSize()})
+		plainReader := commitmentdb.NewLatestStateReader(opts.TargetTx, domains, commitmentdb.LatestStateReaderOptions{})
+		domains.GetCommitmentCtxForDomain(opts.TargetDomain).SetStateReader(commitmentdb.NewCommitmentSplitStateReader(
+			commitmentReader,
+			plainReader,
+			opts.TargetDomain,
+			false,
+		))
+		gotTxNum, _, seekErr := domains.SeekCommitment(ctx, opts.TargetTx)
+		if seekErr != nil {
+			return common.Hash{}, fmt.Errorf("pbin conversion: resume base seek: %w", seekErr)
+		}
+		if gotTxNum != baseTxNum {
+			return common.Hash{}, fmt.Errorf("pbin conversion: resume base state is at txNum %d, want %d", gotTxNum, baseTxNum)
+		}
+		writer, err = newPBinRangeWriterForResume(baseFiles, opts.TargetDomain, resume.BaseTxNum, opts.EndTxNum, resume.BaseState, resume.BaseStateEnd, resume.SourceRanges)
+		if err != nil {
+			return common.Hash{}, err
+		}
+		writer.maxOps = limits.MaxOps
+		writer.maxBytes = limits.MaxBytes
+		writer.workers = workers
+	} else {
+		writer, err = newPBinRangeWriter(opts.TargetAggregator, opts.TargetDomain, opts.EndTxNum, limits)
+		if err != nil {
+			return common.Hash{}, err
+		}
+	}
+
+	sourceFiles := opts.SourceAggregator.BeginFilesRo()
+	defer sourceFiles.Close()
+	var streamRoot common.Hash
+	var streamErr error
+	leaves := func(emit func(PBinLeaf) error) error {
+		if opts.Resume != nil {
+			resume := *opts.Resume
+			if resume.SourceTxNum == 0 {
+				resume.SourceTxNum = opts.EndTxNum
+			}
+			if resume.Workers <= 0 {
+				resume.Workers = workers
+			}
+			if resume.SourceTxNum != opts.EndTxNum {
+				return fmt.Errorf("pbin conversion: resume source txNum %d differs from end txNum %d", resume.SourceTxNum, opts.EndTxNum)
+			}
+			return PBinResumeLeaves(ctx, sourceFiles, resume, emit)
+		}
+		rootBuilder, rootErr := eip8297.NewParallelStreamRoot(opts.Hash, workers)
+		if rootErr != nil {
+			return rootErr
+		}
+		returnErr := ForEachPBinLeafWithWorkers(ctx, sourceFiles, opts.SourceTx, true, workers, func(leaf PBinLeaf) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			if addErr := rootBuilder.AddContext(ctx, leaf.Key, leaf.Value); addErr != nil {
+				return addErr
+			}
+			return emit(leaf)
+		})
+		streamRoot, streamErr = rootBuilder.RootHash()
+		if returnErr != nil {
+			return returnErr
+		}
+		return streamErr
+	}
+	writer.absentProbe = limits.AbsentProbe
+	root, err := writer.WriteAtBlock(ctx, opts.TargetTx, domains, leaves, opts.BlockNum)
+	if err != nil {
+		return common.Hash{}, err
+	}
+	if opts.Resume == nil && root != streamRoot {
+		return common.Hash{}, fmt.Errorf("pbin conversion: engine root %x differs from stream root %x", root, streamRoot)
+	}
+	return root, nil
+}
+
+func VerifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, workers int) (common.Hash, error) {
+	return verifyPBinDomainRoot(ctx, tx, aggregator, domain, workers, nil)
+}
+
+func verifyPBinDomainRoot(ctx context.Context, tx kv.TemporalTx, aggregator *Aggregator, domain kv.Domain, workers int, stats *pbt.VerifyStats) (common.Hash, error) {
+	if tx == nil || aggregator == nil {
+		return common.Hash{}, fmt.Errorf("pbin verification: missing database input")
+	}
+	cfg := pbinConversionTrieConfig()
+	cfg.WarmupNumWorkers = PBinConvertWorkers(workers)
+	at := aggregator.BeginFilesRo()
+	defer at.Close()
+	progress := NewPBTProgress(PBTProgressConfig{Message: "PBT verification progress", Phase: "domain root verify " + domain.String(), TempDir: aggregator.Dirs().Tmp})
+	defer progress.Done()
+	if len(at.Files(domain)) == 0 {
+		return eip8297.EmptyTreeHash, nil
+	}
+	log.Root().Info("PBT verification started", "phase", "pbt verify", "domain", domain.String())
+	domains, err := execctx.NewSharedDomains(ctx, tx, log.Root(), execctx.WithTrieConfig(cfg), execctx.WithCommitmentDomainOnly(domain), execctx.WithoutCommitmentSeek())
+	if err != nil {
+		return common.Hash{}, err
+	}
+	defer domains.Close()
+	commitmentCtx := domains.GetCommitmentCtxForDomain(domain)
+	if commitmentCtx == nil {
+		return common.Hash{}, fmt.Errorf("pbin verification: commitment domain %s is unavailable", domain)
+	}
+	err = commitmentCtx.PrepareForVerification(tx)
+	if err != nil {
+		return common.Hash{}, fmt.Errorf("pbin verification: prepare: %w", err)
+	}
+	trie, ok := commitmentCtx.Trie().(*pbt.CommitmentTrie)
+	if !ok {
+		return common.Hash{}, fmt.Errorf("pbin verification: trie does not support verification")
+	}
+	memory := new(pbt.VerifyMemory)
+	if stats != nil {
+		memory = &stats.VerifyMemory
+		trie.SetVerifyStats(stats)
+		defer trie.SetVerifyStats(nil)
+	} else {
+		trie.SetVerifyMemory(memory)
+		defer trie.SetVerifyMemory(nil)
+	}
+	memory.SetLiveProgress(func(rows, bytes uint64) {
+		progress.SetFields("rows_live", rows, "bytes_live", bytes)
+	})
+	defer memory.SetLiveProgress(nil)
+	var verifiedRows uint64
+	trie.SetVerifyProgress(func([]byte) {
+		verifiedRows++
+		if verifiedRows%4096 == 0 {
+			progress.Add(4096)
+		}
+	})
+	defer trie.SetVerifyProgress(nil)
+	factory, release := commitmentCtx.VerificationContextFactory(tx)
+	defer release()
+	verifyErr := trie.VerifyContext(ctx, cfg.PBinWorkersOrDefault(), factory)
+	progress.SetFields("rows_live", memory.LiveRows.Load(), "bytes_live", memory.LiveBytes.Load())
+	if remainder := verifiedRows % 4096; remainder != 0 {
+		progress.Add(remainder)
+	}
+	if verifyErr != nil {
+		return common.Hash{}, verifyErr
+	}
+	root, err := trie.RootHash()
+	if err != nil {
+		return common.Hash{}, err
+	}
+	result := common.BytesToHash(root)
+	log.Root().Info("PBT verification finished", "phase", "pbt verify", "domain", domain.String(), "root", result)
+	return result, nil
+}
+
+func pbinConversionTrieConfig() commitment.TrieConfig {
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantBinPatriciaTrie
+	cfg.EnableTrieWarmup = false
+	return cfg
+}

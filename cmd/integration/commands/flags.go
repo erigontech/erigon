@@ -21,6 +21,7 @@ import (
 
 	"github.com/erigontech/erigon/cmd/utils"
 	"github.com/erigontech/erigon/cmd/utils/flags"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/node/cli"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -35,6 +36,7 @@ var (
 	batchSizeStr                 string
 	domain                       string
 	reset, squeeze, yes          bool
+	ownCommitmentStopFile        bool
 	bucket                       string
 	datadirCli, toChaindata      string
 	migration                    string
@@ -170,8 +172,18 @@ func withDataDir(cmd *cobra.Command) {
 }
 
 func withExperimentalCommitment(cmd *cobra.Command) {
+	withRebuildCommitment(cmd)
+	cmd.Flags().BoolVar(&statecfg.ExperimentalBinCommitment, utils.ExperimentalBinCommitmentFlag.Name, statecfg.ExperimentalBinCommitment, utils.ExperimentalBinCommitmentFlag.Usage)
+	cmd.Flags().StringVar(&statecfg.BinCommitmentHash, utils.ExperimentalBinCommitmentHashFlag.Name, statecfg.BinCommitmentHash, utils.ExperimentalBinCommitmentHashFlag.Usage)
+}
+
+func withRebuildCommitment(cmd *cobra.Command) {
 	cmd.Flags().Bool(utils.ExperimentalParallelCommitmentFlag.Name, true, utils.ExperimentalParallelCommitmentFlag.Usage)
 	must(cmd.Flags().MarkDeprecated(utils.ExperimentalParallelCommitmentFlag.Name, "commitment always runs on the parallel trie"))
+	cmd.Flags().BoolVar(&statecfg.ExperimentalCommitmentV3, utils.ExperimentalCommitmentV3Flag.Name, statecfg.ExperimentalCommitmentV3, utils.ExperimentalCommitmentV3Flag.Usage)
+	cmd.PreRun = func(*cobra.Command, []string) {
+		statecfg.SetCommitmentV3(statecfg.ExperimentalCommitmentV3)
+	}
 }
 
 func withBatchSize(cmd *cobra.Command) {

@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"math/rand"
 	"os"
@@ -60,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -112,6 +114,7 @@ func init() {
 	withChain(commitmentBranchCmd)
 	withDataDir(commitmentBranchCmd)
 	withConfig(commitmentBranchCmd)
+	withExperimentalCommitment(commitmentBranchCmd)
 	commitmentBranchCmd.Flags().Uint64Var(&txnumFlag, "txnum", 0, "txnum to read as of")
 	commitmentBranchCmd.Flags().StringVar(&branchPrefixFlag, "prefix", "", "hex prefix to read (e.g., 'aa', '0a1b')")
 	commitmentCmd.AddCommand(commitmentBranchCmd)
@@ -123,7 +126,7 @@ func init() {
 	withReset(cmdCommitmentRebuild)
 	withSqueeze(cmdCommitmentRebuild)
 	withBlock(cmdCommitmentRebuild)
-	withExperimentalCommitment(cmdCommitmentRebuild)
+	withRebuildCommitment(cmdCommitmentRebuild)
 	withUnwind(cmdCommitmentRebuild)
 	withIntegrityChecks(cmdCommitmentRebuild)
 	withChaosMonkey(cmdCommitmentRebuild)
@@ -137,12 +140,14 @@ func init() {
 	withChain(cmdCommitmentPrint)
 	withDataDir(cmdCommitmentPrint)
 	withConfig(cmdCommitmentPrint)
+	withExperimentalCommitment(cmdCommitmentPrint)
 	commitmentCmd.AddCommand(cmdCommitmentPrint)
 
 	// commitment convert
 	withChain(cmdCommitmentConvert)
 	withDataDir(cmdCommitmentConvert)
 	withConfig(cmdCommitmentConvert)
+	withExperimentalCommitment(cmdCommitmentConvert)
 	withConvertFlags(cmdCommitmentConvert)
 	commitmentCmd.AddCommand(cmdCommitmentConvert)
 
@@ -156,7 +161,7 @@ func init() {
 	// commitment visualize
 	cmdCommitmentVisualize.Flags().StringVar(&visualizeOutputDir, "output", "", "existing directory to store output HTML. By default, same as commitment files")
 	cmdCommitmentVisualize.Flags().IntVarP(&visualizeConcurrency, "concurrency", "j", 4, "amount of concurrently processed files")
-	cmdCommitmentVisualize.Flags().StringVar(&visualizeTrieVariant, "trie", "hex", "commitment trie variant (values are hex and parallel)")
+	cmdCommitmentVisualize.Flags().StringVar(&visualizeTrieVariant, "trie", "hex", "commitment trie variant (hex or parallel)")
 	cmdCommitmentVisualize.Flags().StringVar(&visualizeCompression, "compression", "none", "compression type (none, k, v, kv)")
 	cmdCommitmentVisualize.Flags().BoolVar(&visualizePrintState, "state", false, "print state of file")
 	cmdCommitmentVisualize.Flags().IntVar(&visualizeDepth, "depth", 0, "depth of the prefixes to analyze")
@@ -166,6 +171,7 @@ func init() {
 	withChain(cmdCommitmentBenchLookup)
 	withDataDir(cmdCommitmentBenchLookup)
 	withConfig(cmdCommitmentBenchLookup)
+	withExperimentalCommitment(cmdCommitmentBenchLookup)
 	cmdCommitmentBenchLookup.Flags().IntVar(&benchSampleSize, "sample-size", 10000000, "number of random keys to sample via reservoir sampling")
 	cmdCommitmentBenchLookup.Flags().Int64Var(&benchSeed, "seed", 0, "random seed for sampling (0 = use current time)")
 	cmdCommitmentBenchLookup.Flags().BoolVar(&benchUseGetAsOf, "use-get-as-of", false, "use GetAsOf(math.MaxUint64) instead of GetLatest() for lookups")
@@ -175,6 +181,7 @@ func init() {
 	withChain(cmdCommitmentBenchHistoryLookup)
 	withDataDir(cmdCommitmentBenchHistoryLookup)
 	withConfig(cmdCommitmentBenchHistoryLookup)
+	withExperimentalCommitment(cmdCommitmentBenchHistoryLookup)
 	cmdCommitmentBenchHistoryLookup.Flags().StringVar(&benchHistoryPrefix, "prefix", "", "hex-encoded key prefix to look up in commitment domain (empty = root lookup)")
 	cmdCommitmentBenchHistoryLookup.Flags().Float64Var(&benchHistorySamplePct, "sample-percentage", 10.0, "percentage of txnums to sample from each history file's range or from MDBX (0-100)")
 	cmdCommitmentBenchHistoryLookup.Flags().Int64Var(&benchHistorySeed, "seed", 0, "random seed for sampling (0 = use current time)")
@@ -278,6 +285,169 @@ func readBranch(stateReader commitmentdb.StateReader, prefix []byte, stepSize ui
 	return nil
 }
 
+func datadirHasFiles(root string) (bool, error) {
+	var hasFiles bool
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path != root && !entry.IsDir() {
+			hasFiles = true
+		}
+		return nil
+	})
+	return hasFiles, err
+}
+
+// pathsOverlap reports whether either path is the other or contains it.
+func pathsOverlap(a, b string) (bool, error) {
+	absA, err := resolvePathForOverlap(a)
+	if err != nil {
+		return false, err
+	}
+	absB, err := resolvePathForOverlap(b)
+	if err != nil {
+		return false, err
+	}
+	if absA == absB {
+		return true, nil
+	}
+	return strings.HasPrefix(absA, absB+string(filepath.Separator)) ||
+		strings.HasPrefix(absB, absA+string(filepath.Separator)), nil
+}
+
+func resolvePathForOverlap(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(abs)
+		if err == nil {
+			for _, part := range slices.Backward(missing) {
+				resolved = filepath.Join(resolved, part)
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return abs, nil
+		}
+		missing = append(missing, filepath.Base(abs))
+		abs = parent
+	}
+}
+
+func isCommitmentFileName(name string) bool {
+	parsed, _, ok := snaptype.ParseFileName("", name)
+	return ok && (parsed.TypeString == kv.CommitmentDomain.String() || parsed.TypeString == kv.CommitmentBinDomain.String())
+}
+
+func linkSnapshotsExceptCommitment(srcRoot, dstRoot string) (int, error) {
+	return linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot, false)
+}
+
+const (
+	pbtAttachStagePrefix = ".attach-pbt-"
+	pbtImportStagePrefix = ".import-pbt-"
+)
+
+func removePBTStagingDirs(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		suffix, ok := strings.CutPrefix(name, pbtAttachStagePrefix)
+		if !ok {
+			suffix, ok = strings.CutPrefix(name, pbtImportStagePrefix)
+		}
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+			continue
+		}
+		if err := dir.RemoveAll(filepath.Join(root, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt bool) (int, error) {
+	linked := 0
+	err := filepath.WalkDir(srcRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(srcRoot, p)
+		if err != nil {
+			return err
+		}
+		dst := filepath.Join(dstRoot, rel)
+		if d.IsDir() {
+			if rel == "." {
+				return nil
+			}
+			if strings.HasPrefix(rel, pbtAttachStagePrefix) || strings.HasPrefix(rel, pbtImportStagePrefix) {
+				return filepath.SkipDir
+			}
+			return os.MkdirAll(dst, 0o755)
+		}
+		if !d.Type().IsRegular() {
+			return fmt.Errorf("link snapshots: %s is not a regular file; the output can only be staged from a tree the hardlink walk can reproduce", p)
+		}
+		if isCommitmentFileName(d.Name()) || d.Name() == dbstate.ERIGONDB_SETTINGS_FILE || d.Name() == "pbt-manifest.toml" || d.Name() == dbstate.COMMITMENT_STOP_FILE {
+			return nil
+		}
+		if dstInfo, err := os.Lstat(dst); err == nil {
+			if preserveSalt && (d.Name() == "salt-state.txt" || d.Name() == "salt.txt") {
+				sourceSalt, readErr := os.ReadFile(p)
+				if readErr != nil {
+					return readErr
+				}
+				destinationSalt, readErr := os.ReadFile(dst)
+				if readErr != nil {
+					return readErr
+				}
+				if !bytes.Equal(sourceSalt, destinationSalt) {
+					return fmt.Errorf("link snapshots: existing output file %s differs from source", rel)
+				}
+				return nil
+			}
+			srcInfo, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if !os.SameFile(srcInfo, dstInfo) {
+				return fmt.Errorf("link snapshots: existing output file %s does not match source; remove it or restart with a clean output datadir", rel)
+			}
+			return nil
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.Link(p, dst); err != nil {
+			return fmt.Errorf("link snapshots: hardlink %s: %w (the output datadir must be on the same filesystem as the source)", rel, err)
+		}
+		linked++
+		return nil
+	})
+	return linked, err
+}
+
 var cmdCommitmentVerify = &cobra.Command{
 	Use:          "verify",
 	Short:        "Fold the v3 commitment records to the stored state root, at the latest state and at --asof txNums; fails on orphan records",
@@ -327,6 +497,9 @@ var cmdCommitmentRebuild = &cobra.Command{
 	SilenceUsage: true,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
+		if err := refuseBinTrieRebuild(datadir.Open(datadirCli)); err != nil {
+			return err
+		}
 		// The rebuild writes a file per shard and per merge; in-memory existence filters and hash indexes of those files grow the heap until the run ends.
 		statecfg.Schema.CommitmentDomain.ExistenceFilter = statecfg.ExistenceFilterRandom
 		commitmentRebuildOpen, clearsCommitmentState = true, !resume && !reset
@@ -480,6 +653,17 @@ func commitmentRebuild(db kv.TemporalRwDB, ctx context.Context, logger log.Logge
 		if _, err := stagedsync.RebuildPatriciaTrieBasedOnFiles(ctx, cfg, squeeze); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func refuseBinTrieRebuild(dirs datadir.Dirs) error {
+	settings, err := dbstate.ReadErigonDBSettings(dirs)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("commitment rebuild: read erigondb.toml: %w", err)
+	}
+	if statecfg.ExperimentalBinCommitment || !reset && settings != nil && (settings.TrieVariantName() == dbstate.TrieVariantBin || settings.TrieVariantName() == dbstate.TrieVariantHexBin) {
+		return fmt.Errorf("commitment rebuild: %s uses the bin commitment trie; use commitment convert-pbt", dirs.DataDir)
 	}
 	return nil
 }
@@ -1534,6 +1718,9 @@ func extractKVPairFromCompressed(filename string, keysSink chan branch.BranchSta
 	}
 	defer dec.Close()
 	tv := commitment.ParseTrieVariant(visualizeTrieVariant)
+	if tv == commitment.VariantBinPatriciaTrie {
+		return fmt.Errorf("commitment visualize decodes hex records only, not %s", tv)
+	}
 
 	fc, err := seg.ParseFileCompression(visualizeCompression)
 	if err != nil {

@@ -142,6 +142,17 @@ GNU `time -v` recorded a peak resident set size of 98.6 GiB. This includes
 mapped snapshot pages. Linux can [charge shared pages to a different cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory-ownership).
 This run does not establish a minimum RAM requirement.
 
+## Commitment migration
+
+To add a partitioned binary trie (PBT), stop the v3 hex node. Run
+`integration commitment convert-pbt --keep-hex` with a separate output
+directory. Publish the output with its `erigondb.toml`. Run
+`integration commitment attach-pbt` on a stopped node at the conversion point.
+The producer and the node must use the same state salt and hash suite.
+
+Use `import-pbt` only for tests. See the [PBT migration guide](../../docs/pbt-migration.md)
+for the full commands, checkpoint requirements and recovery steps.
+
 ## How to re-generate optional Domain/Index
 
 ```sh

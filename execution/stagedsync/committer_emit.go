@@ -21,6 +21,7 @@ import (
 
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/execution/commitment/eip8297"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -100,23 +101,34 @@ func (cc *commitmentCalculator) addTouchedSlot(a accounts.Address, k accounts.St
 		return
 	}
 	slot := k.Value()
-	if cc.branchPrefetch != nil {
+	if cc.branchPrefetch == nil {
+		address := a.Value()
+		plainKey := slices.Concat(address[:], slot[:])
+		m[k] = cc.touchHash(plainKey)
+		if cc.prefetchFn != nil {
+			cc.prefetchFn(plainKey)
+		}
+		return
+	}
+	if cc.binOnly {
+		m[k] = nil
+	} else {
 		hash := crypto.Keccak256Hash(slot[:])
 		m[k] = hash[:]
 		if !cc.balBlock {
 			cc.queueBranch(cc.touchedAccounts[a], hash[:])
 		}
-		return
 	}
-	address := a.Value()
-	plainKey := slices.Concat(address[:], slot[:])
-	m[k] = cc.touchHash(plainKey)
-	if cc.prefetchFn != nil {
-		cc.prefetchFn(plainKey)
+	if cc.binFeed != nil && !cc.balBlock {
+		address := a.Value()
+		cc.branchPrefetch.addBinaryKey(eip8297.TreeKeyStorage(address[:], slot[:]))
 	}
 }
 
 func (cc *commitmentCalculator) touchHash(plainKey []byte) []byte {
+	if cc.binOnly {
+		return nil
+	}
 	if cc.branchPrefetch != nil {
 		hash := crypto.Keccak256Hash(plainKey)
 		return hash[:]
@@ -145,16 +157,17 @@ func (cc *commitmentCalculator) addTouchedAccount(a accounts.Address, base state
 			cc.prefetchFn(address[:])
 		}
 	} else if !cc.balBlock {
-		cc.queueBranch(cc.touchedAccounts[a], nil)
+		if !cc.binOnly {
+			cc.queueBranch(cc.touchedAccounts[a], nil)
+		}
+		if cc.binFeed != nil {
+			cc.branchPrefetch.addBinaryAccount(address[:])
+		}
 	}
 }
 
 func (cc *commitmentCalculator) queueBranch(account, slot []byte) {
-	it := prefetchItem{account: [32]byte(account)}
-	if slot != nil {
-		it.slot, it.storage = [32]byte(slot), true
-	}
-	cc.branchPrefetch.add(it)
+	cc.branchPrefetch.add(prefetchKey(account, slot))
 }
 
 // emitTouched writes one commitment Update per touched key, reading each final value

@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/common/u256"
 	"github.com/erigontech/erigon/db/consensuschain"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/changeset"
@@ -419,13 +420,16 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 	// stopCause. Separating them lets a clean-stop cancel signal the calculator
 	// without aborting an in-flight commitment.
 	commitDomainReader := state.NewLayeredDomainReader(pe.rs.Domains(), nil, pe.prevBlocks)
-	// committedTransactions=0: handleCommitResult already stored the absolute
-	// lastCommittedTxNum, so the commit log must not re-add a delta.
-	logCommit := func(p commitment.CommitProgress) { pe.LogCommitments(0, stepsInDb, p) }
+	logCommit := func(p commitment.CommitProgress, domain kv.Domain) {
+		pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, p, domain)
+		pe.logDomainMetrics("domain reads")
+	}
 	calculator, err := newCommitmentCalculator(ctx, executorContext, pe.rs.Domains(), pe.cfg.db, pe.cfg.chainConfig, pe.logPrefix, pe.logger, forcePerBlockCompute, pe.changesetWindowStart, commitResults, blockRequests, rootResults, commitDomainReader, logCommit, pe.cfg.cache.spareQueue)
 	if err != nil {
 		return nil, nil, err
 	}
+	calculator.hexStopWindow = pe.cfg.syncCfg.MaxReorgDepth + hexShadowStopMargin
+	calculator.blockReader = pe.cfg.blockReader
 	calculator.isForkValidation = pe.isForkValidation
 	calculator.Start(ctx)
 	defer calculator.Stop()
@@ -522,6 +526,14 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				pe.logWrongTrieRoot(fmt.Sprintf("[%s] Wrong trie root of block %d: %x (%v)",
 					pe.logPrefix, cr.blockNum, cr.rootHash, cr.err))
 				return fmt.Errorf("%w, block=%d", ErrWrongTrieRoot, cr.blockNum)
+			}
+			if cr.shadowRoot != nil {
+				if err := rawdb.WriteShadowStateRoot(rwTx, cr.blockHash, cr.blockNum, cr.shadowRoot); err != nil {
+					return fmt.Errorf("[%s] commitment shadow root: %w", pe.logPrefix, err)
+				}
+			}
+			if err := recordStoppedCommitmentDomains(rwTx, cr.stopped); err != nil {
+				return fmt.Errorf("[%s] commitment shadow stop: %w", pe.logPrefix, err)
 			}
 			pe.txExecutor.lastCommittedBlockNum.Store(cr.blockNum)
 			pe.txExecutor.lastCommittedTxNum.Store(cr.txNum)
@@ -858,12 +870,6 @@ func (pe *parallelExecutor) logDomainMetrics(msg string) {
 			pe.logger.Log(lvl, fmt.Sprintf("[%s] %s", pe.logPrefix, domain), domainMetrics...)
 		}
 	}
-}
-
-func (pe *parallelExecutor) LogCommitments(committedTransactions uint64, stepsInDb float64, lastProgress commitment.CommitProgress) {
-	pe.txExecutor.lastCommittedTxNum.Add(committedTransactions)
-	pe.progress.LogCommitments(pe.rs.StateV3, pe, stepsInDb, lastProgress)
-	pe.logDomainMetrics("domain reads")
 }
 
 // triggerBatchCommitment queues the final commitment request before the exec loop
@@ -1716,6 +1722,7 @@ type blockResult struct {
 }
 
 type txResult struct {
+	blockTime             uint64
 	blockNum              uint64
 	blockHash             common.Hash
 	txNum                 uint64
@@ -3317,6 +3324,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			result := be.finalizedResults[tx]
 
 			applyResult := txResult{
+				blockTime:             task.BlockTime(),
 				blockNum:              be.blockNum,
 				blockHash:             be.blockHash,
 				traceFroms:            result.TraceFroms,
@@ -3538,6 +3546,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 			// The final virtual task has already published its receipt-cache update.
 			// Keep the block-end logs separate so folding them does not write receipts.
 			if err := be.sendResult(ctx, &txResult{
+				blockTime:  txTask.BlockTime(),
 				blockNum:   be.blockNum,
 				blockHash:  be.blockHash,
 				txNum:      txTask.Version().TxNum,

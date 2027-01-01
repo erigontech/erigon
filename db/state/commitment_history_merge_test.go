@@ -51,7 +51,7 @@ func TestAggregator_CommitmentHistoryWiderThanValues(t *testing.T) {
 		return w.Flush(ctx, tx)
 	}))
 	for step := range kv.Step(6) {
-		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil))
+		require.NoError(t, agg.buildFiles(ctx, db, step, collateAll, nil, false))
 	}
 	merged, err := agg.mergeLoopStep(ctx, wideEnd)
 	require.NoError(t, err)

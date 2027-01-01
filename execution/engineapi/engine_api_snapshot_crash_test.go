@@ -293,7 +293,7 @@ func TestSnapshotCrashTableCountsRejectMalformedRecords(t *testing.T) {
 func assertSnapshotCrashState(t *testing.T, db kv.TemporalRoDB, want crashRecoveryState) {
 	t.Helper()
 	require.NoError(t, db.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		for _, domain := range kv.StateDomains {
+		for _, domain := range kv.StateDomains(kv.CommitmentDomain) {
 			require.NotEmpty(t, tx.Debug().DomainFiles(domain), "recovery must read %s files", domain)
 		}
 		assertEquivalentCrashRecoveryState(t, want, readCrashRecoveryTx(t, tx))
@@ -382,7 +382,7 @@ func runSnapshotCrashChild(t *testing.T) {
 			}
 			if point == state.MaintenanceFilesBuilt || point == state.MaintenanceFilesPublished {
 				err := eat.ChainDB.ViewTemporal(observerCtx, func(tx kv.TemporalTx) error {
-					for _, domain := range kv.StateDomains {
+					for _, domain := range kv.StateDomains(kv.CommitmentDomain) {
 						visible := len(tx.Debug().DomainFiles(domain)) > 0
 						published := point == state.MaintenanceFilesPublished
 						if visible != published {

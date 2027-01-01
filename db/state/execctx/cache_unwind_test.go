@@ -31,7 +31,7 @@ import (
 
 func TestCachesRepeatedUnwind(t *testing.T) {
 	t.Parallel()
-	for _, domain := range kv.StateDomains {
+	for _, domain := range kv.StateDomains(kv.CommitmentDomain) {
 		t.Run(domain.String(), func(t *testing.T) {
 			ctx := t.Context()
 			db := newTestDb(t, 16)

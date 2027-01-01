@@ -209,12 +209,7 @@ func ExecV3(ctx context.Context,
 	// panic on the dropped sequential-buffer keys.
 	if !cfg.discardCommitment {
 		doms.EnableParaTrieDB(cfg.db)
-		doms.SetDeferCommitmentUpdates(false)
-		// Deferred commitment updates batch commitment to block boundaries rather than
-		// per-transaction, cutting re-org validation overhead.
-		if isForkValidation || isApplyingBlocks {
-			doms.SetDeferCommitmentUpdates(true)
-		}
+		doms.SetDeferCommitmentUpdates(isForkValidation || isApplyingBlocks)
 		defer doms.SetDeferCommitmentUpdates(false)
 		doms.SetStorageFanOutMin(storageFanOutMin(initialCycle))
 	}
@@ -306,7 +301,7 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 	// was invalidated by Flush/CommitAndBegin). Use a fresh roTx for the check.
 	var lastFrozenStep kv.Step
 	if stepCheckTx, stepErr := cfg.db.BeginTemporalRo(ctx); stepErr == nil {
-		lastFrozenStep = kv.Step(stepCheckTx.StepsInFiles(kv.CommitmentDomain))
+		lastFrozenStep = kv.Step(stepCheckTx.StepsInFiles(canonicalCommitmentDomain(stepCheckTx)))
 		stepCheckTx.Rollback()
 	}
 
@@ -327,6 +322,30 @@ func execV3Finalize(ctx context.Context, cfg ExecuteBlockCfg, doms *execctx.Shar
 	}
 
 	return nil
+}
+
+func canonicalCommitmentDomain(tx interface{ AggTx() any }) kv.Domain {
+	if p, ok := tx.AggTx().(interface{ CanonicalCommitmentDomain() kv.Domain }); ok {
+		return p.CanonicalCommitmentDomain()
+	}
+	return kv.CommitmentDomain
+}
+
+func snapshotStepAlignment(tx interface {
+	AggTx() any
+	StepsInFiles(...kv.Domain) kv.Step
+},
+) (kv.Step, error) {
+	cmtStep := tx.StepsInFiles(canonicalCommitmentDomain(tx))
+	acctStep := tx.StepsInFiles(kv.AccountsDomain)
+	storStep := tx.StepsInFiles(kv.StorageDomain)
+	codeStep := tx.StepsInFiles(kv.CodeDomain)
+	maxStateStep := max(acctStep, storStep, codeStep)
+	if maxStateStep > cmtStep {
+		return 0, fmt.Errorf("snapshot step misalignment: state domains (accounts=%d, storage=%d, code=%d) ahead of commitment=%d — snapshot files need rebuilding",
+			acctStep, storStep, codeStep, cmtStep)
+	}
+	return cmtStep, nil
 }
 
 type txExecutor struct {
@@ -583,16 +602,10 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 
 		// Use the max of all state domain steps (not just commitment) to
 		// determine which txNums need history reads.
-		cmtStep := execRoTx.StepsInFiles(kv.CommitmentDomain)
-		acctStep := execRoTx.StepsInFiles(kv.AccountsDomain)
-		storStep := execRoTx.StepsInFiles(kv.StorageDomain)
-		codeStep := execRoTx.StepsInFiles(kv.CodeDomain)
-		maxStateStep := max(acctStep, storStep, codeStep)
-		if maxStateStep > cmtStep {
-			return fmt.Errorf("snapshot step misalignment: state domains (accounts=%d, storage=%d, code=%d) ahead of commitment=%d — snapshot files need rebuilding",
-				acctStep, storStep, codeStep, cmtStep)
+		lastFrozenStep, err := snapshotStepAlignment(execRoTx)
+		if err != nil {
+			return err
 		}
-		lastFrozenStep := cmtStep
 
 		var lastFrozenTxNum uint64
 		if lastFrozenStep > 0 {
@@ -723,6 +736,9 @@ func handleIncorrectRootHashError(blockNumber uint64, blockHash common.Hash, app
 	unwindTo := blockNumber - jump
 
 	if unwindTo < unwindToLimit {
+		if err := checkUnwindConversionPoint(applyTx.Debug().Dirs(), unwindTo, kv.ConversionFloorBlock); err != nil {
+			return err
+		}
 		return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindTo, unwindToLimit)
 	}
 	logger.Warn("Unwinding due to incorrect root hash", "to", unwindTo)

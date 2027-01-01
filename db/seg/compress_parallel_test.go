@@ -157,7 +157,7 @@ func TestCompressKeepsFewLargeWordsInMemory(t *testing.T) {
 
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	require.NoError(t, compressWithPatternCandidates(t.Context(), false, DefaultCfg, t.Name(), out.Name(), out, raw, &DictionaryBuilder{}, log.LvlDebug, log.New()))
+	require.NoError(t, compressWithPatternCandidates(t.Context(), false, DefaultCfg, t.Name(), out.Name(), out, raw, &DictionaryBuilder{}, log.LvlDebug, log.New(), nil))
 	runtime.ReadMemStats(&after)
 	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(words*wordSize/2))
 }

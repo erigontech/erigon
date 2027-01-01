@@ -588,6 +588,21 @@ func TestParseFileCompression(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestCompressorProgressCountsEmptyWords(t *testing.T) {
+	tmp := t.TempDir()
+	c, err := NewCompressor(t.Context(), t.Name(), filepath.Join(tmp, "data.kv"), tmp, DefaultCfg, log.LvlTrace, log.New())
+	require.NoError(t, err)
+	defer c.Close()
+	words := [][]byte{[]byte("key"), nil, []byte("other"), []byte("value")}
+	for _, word := range words {
+		require.NoError(t, c.AddUncompressedWord(word))
+	}
+	var done uint64
+	c.SetProgress(func(n uint64) { done += n })
+	require.NoError(t, c.Compress())
+	require.EqualValues(t, c.Count(), done, "successful compression must report every word, including empty values; done=%d total=%d", done, c.Count())
+}
+
 func TestCompressWithPatternCandidatesStopsWorkersOnCancel(t *testing.T) {
 	tmpDir := t.TempDir()
 	raw, err := NewRawWordsFile(filepath.Join(tmpDir, "raw"))
@@ -606,7 +621,7 @@ func TestCompressWithPatternCandidatesStopsWorkersOnCancel(t *testing.T) {
 	cfg := DefaultCfg
 	cfg.Workers = 4
 	running := goleak.IgnoreCurrent()
-	err = compressWithPatternCandidates(ctx, false, cfg, t.Name(), filepath.Join(tmpDir, "seg"), cf, raw, &DictionaryBuilder{}, log.LvlDebug, log.New())
+	err = compressWithPatternCandidates(ctx, false, cfg, t.Name(), filepath.Join(tmpDir, "seg"), cf, raw, &DictionaryBuilder{}, log.LvlDebug, log.New(), nil)
 	require.ErrorIs(t, err, context.Canceled)
 	goleak.VerifyNone(t, running)
 }

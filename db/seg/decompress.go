@@ -33,6 +33,7 @@ import (
 	"github.com/c2h5oh/datasize"
 
 	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/common/mmap"
 )
@@ -208,7 +209,7 @@ func NewDecompressor(compressedFilePath string) (*Decompressor, error) {
 }
 
 func NewDecompressorWithMetadata(compressedFilePath string, hasMetadata bool) (*Decompressor, error) {
-	f, err := os.Open(compressedFilePath)
+	f, err := dir.OpenShared(compressedFilePath)
 	if err != nil {
 		return nil, err
 	}

@@ -129,3 +129,22 @@ func TestSumManyParallelMatchesSumMany256(t *testing.T) {
 		require.Equal(t, want, got, "n %d", n)
 	}
 }
+
+func TestStateRootMatchesTrie(t *testing.T) {
+	var stream StateRoot
+	for _, size := range []int{0, 1, 2, 17, 257, 4097} {
+		tr := NewTestRLPTrie(common.Hash{})
+		for i := range size {
+			var key common.Hash
+			key[0], key[30], key[31] = byte(i>>10), byte(i>>8), byte(i)
+			val := bytes.Repeat([]byte{byte(i)}, 1+i%128)
+			tr.Update(key[:], val)
+			require.NoError(t, stream.Add(key[:], val))
+		}
+		require.Equal(t, tr.Hash(), stream.Root(), "size %d", size)
+	}
+	key := make([]byte, 32)
+	require.Error(t, stream.Add(key[:31], []byte{1}))
+	require.NoError(t, stream.Add(key, []byte{1}))
+	require.Error(t, stream.Add(key, []byte{1}))
+}

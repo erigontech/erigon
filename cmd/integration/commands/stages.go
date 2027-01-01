@@ -95,7 +95,7 @@ import (
 // makeStageCmd creates a cobra command that opens the DB, runs stageFn, and handles errors.
 // Set applyMigrations=false for read-only commands. Set timeit=true to log elapsed time.
 // Set debugVerbosity=true to force log verbosity to "debug" before SetupCobra.
-func makeStageCmd(use string, stageFn func(kv.TemporalRwDB, context.Context, log.Logger) error, applyMigrations, timeit, debugVerbosity bool) *cobra.Command {
+func makeStageCmd(use string, stageFn func(kv.TemporalRwDB, context.Context, log.Logger) error, applyMigrations, timeit, debugVerbosity, executes bool) *cobra.Command {
 	return &cobra.Command{
 		Use:          use,
 		Short:        "",
@@ -106,6 +106,7 @@ func makeStageCmd(use string, stageFn func(kv.TemporalRwDB, context.Context, log
 				_ = cmd.Flags().Set(logging.LogConsoleVerbosityFlag.Name, "debug")
 			}
 			logger, ctx := debug.SetupCobra(cmd, "integration"), cmd.Context()
+			ownCommitmentStopFile = executes
 			db, err := openDB(ctx, dbCfg(dbcfg.ChainDB, chaindata), applyMigrations, logger)
 			if err != nil {
 				return fmt.Errorf("opening DB: %w", err)
@@ -123,16 +124,16 @@ func makeStageCmd(use string, stageFn func(kv.TemporalRwDB, context.Context, log
 }
 
 var (
-	cmdStageSnapshots   = makeStageCmd("stage_snapshots", stageSnapshots, true, false, false)
-	cmdStageHeaders     = makeStageCmd("stage_headers", stageHeaders, true, false, false)
-	cmdStageBodies      = makeStageCmd("stage_bodies", stageBodies, true, false, false)
-	cmdStageSenders     = makeStageCmd("stage_senders", stageSenders, true, false, false)
-	cmdStageExec        = resetWithoutChaindata(makeStageCmd("stage_exec", stageExec, true, true, false))
-	cmdStageExecReplay  = makeStageCmd("stage_exec_replay", stageExecReplay, true, true, false)
-	cmdCaptureBlock     = makeStageCmd("capture_block", captureBlock, false, true, false)
-	cmdStageCustomTrace = makeStageCmd("stage_custom_trace", stageCustomTrace, true, true, false)
-	cmdStageTxLookup    = makeStageCmd("stage_tx_lookup", stageTxLookup, true, false, false)
-	cmdPrintStages      = makeStageCmd("print_stages", printAllStages, false, false, true)
+	cmdStageSnapshots   = makeStageCmd("stage_snapshots", stageSnapshots, true, false, false, false)
+	cmdStageHeaders     = makeStageCmd("stage_headers", stageHeaders, true, false, false, false)
+	cmdStageBodies      = makeStageCmd("stage_bodies", stageBodies, true, false, false, false)
+	cmdStageSenders     = makeStageCmd("stage_senders", stageSenders, true, false, false, false)
+	cmdStageExec        = resetWithoutChaindata(makeStageCmd("stage_exec", stageExec, true, true, false, true))
+	cmdStageExecReplay  = makeStageCmd("stage_exec_replay", stageExecReplay, true, true, false, true)
+	cmdCaptureBlock     = makeStageCmd("capture_block", captureBlock, false, true, false, false)
+	cmdStageCustomTrace = makeStageCmd("stage_custom_trace", stageCustomTrace, true, true, false, false)
+	cmdStageTxLookup    = makeStageCmd("stage_tx_lookup", stageTxLookup, true, false, false, false)
+	cmdPrintStages      = makeStageCmd("print_stages", printAllStages, false, false, true, false)
 )
 
 var cmdAlloc = &cobra.Command{
@@ -738,7 +739,6 @@ func checkSenders(ctx context.Context, tx kv.Tx, br dbservices.FullBlockReader, 
 
 func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error {
 	dirs := datadir.New(datadirCli)
-	defer startExecProfiling(dirs, logger)()
 
 	_, clean, engine, vmConfig, sync := newSync(ctx, db, nil /* miningConfig */, logger)
 	defer clean()
@@ -782,8 +782,8 @@ func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error
 		dirs, br, genesis, syncCfg, exec.NewBlockReadAheader())
 
 	if unwind > 0 {
-		if unwind > s.BlockNumber {
-			return errors.New("cannot unwind past 0")
+		if err := validateStageExecUnwind(s.BlockNumber, unwind); err != nil {
+			return err
 		}
 		if err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
 			minUnwindableBlockNum, _, err := rawtemporaldb.CanUnwindBeforeBlockNum(s.BlockNumber-unwind, tx)
@@ -859,6 +859,7 @@ func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error
 		return nil
 	}
 
+	defer startExecProfiling(dirs, logger)()
 	temporalDB := db.(*temporal.DB)
 	agg := temporalDB.Agg().(*dbstate.Aggregator)
 
@@ -927,6 +928,13 @@ func stageExec(db kv.TemporalRwDB, ctx context.Context, logger log.Logger) error
 		if execProgress >= block {
 			break
 		}
+	}
+	return nil
+}
+
+func validateStageExecUnwind(progress, unwind uint64) error {
+	if unwind > progress {
+		return fmt.Errorf("cannot unwind %d blocks from execution progress %d", unwind, progress)
 	}
 	return nil
 }
@@ -1251,6 +1259,9 @@ func newTemporalDB(ctx context.Context, db kv.RwDB, logger log.Logger) (kv.Tempo
 		return nil, err
 	}
 	aggOpts := dbstate.New(dirs).Logger(logger).WithErigonDBSettings(erigonDBSettings)
+	if ownCommitmentStopFile {
+		aggOpts = aggOpts.OwnCommitmentStopFile()
+	}
 	if reset || (commitmentRebuildOpen && statecfg.ExperimentalCommitmentV3) {
 		aggOpts = aggOpts.SkipFilesDBGapCheck()
 	}

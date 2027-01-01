@@ -24,6 +24,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"strings"
 
@@ -40,10 +41,14 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/db/snaptype2"
+	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
@@ -80,16 +85,16 @@ func (e *GenesisMismatchError) Error() string {
 // Above block 0, conflicting configuration changes return *chain.ConfigCompatError
 // and the rejected configuration. Other errors may return a nil configuration.
 func CommitGenesisBlock(db kv.RwDB, genesis *types.Genesis, chainName string, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
-	return CommitGenesisBlockWithOverride(db, genesis, chainName, nil, nil, false, dirs, logger)
+	return CommitGenesisBlockWithOverride(db, genesis, chainName, nil, nil, nil, false, dirs, logger)
 }
 
-func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+func CommitGenesisBlockWithOverride(db kv.RwDB, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime, overrideBinaryTrieTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
 	tx, err := db.BeginRw(context.Background())
 	if err != nil {
 		return nil, nil, err
 	}
 	defer tx.Rollback()
-	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, keepStoredChainConfig, dirs, logger)
+	c, b, err := WriteGenesisBlock(tx, genesis, chainName, overrideOsakaTime, overrideAmsterdamTime, overrideBinaryTrieTime, keepStoredChainConfig, dirs, logger)
 	if err != nil {
 		return c, b, err
 	}
@@ -113,7 +118,7 @@ func configOrDefault(g *types.Genesis, chainName string, genesisHash common.Hash
 	return chain.AllProtocolChanges
 }
 
-func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
+func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, overrideOsakaTime, overrideAmsterdamTime, overrideBinaryTrieTime *uint64, keepStoredChainConfig bool, dirs datadir.Dirs, logger log.Logger) (*chain.Config, *types.Block, error) {
 	if err := rawdb.WriteGenesisIfNotExist(tx, genesis); err != nil {
 		return nil, nil, err
 	}
@@ -139,6 +144,9 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		if overrideAmsterdamTime != nil {
 			config.AmsterdamTime = overrideAmsterdamTime
 		}
+		if overrideBinaryTrieTime != nil {
+			config.BinaryTrieTime = overrideBinaryTrieTime
+		}
 	}
 
 	custom := genesis != nil
@@ -152,10 +160,19 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 		g := *genesis
 		g.Config = g.Config.Copy()
 		genesis = &g
+		genesisBinaryTrieTime := genesis.Config.BinaryTrieTime
 		applyOverrides(genesis.Config)
+		if overrideBinaryTrieTime != nil {
+			if err := checkBinaryTrieOverrideTime(genesisBinaryTrieTime, *overrideBinaryTrieTime, genesis.Timestamp); err != nil {
+				return genesis.Config, nil, err
+			}
+		}
 	}
 
 	if (storedHash == common.Hash{}) {
+		if err := prepareGenesis(genesis, dirs, logger); err != nil {
+			return genesis.Config, nil, err
+		}
 		block, err1 := write(tx, genesis)
 		if err1 != nil {
 			return genesis.Config, nil, err1
@@ -168,7 +185,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 
 	// Check whether the genesis block is already written.
 	if genesis != nil {
-		block, ts, err1 := GenesisToBlock(genesis)
+		block, ts, err1 := GenesisToBlockWithSettings(genesis, dirs, logger)
 		if err1 != nil {
 			return genesis.Config, nil, err1
 		}
@@ -191,6 +208,7 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// singleton -- chain.AllProtocolChanges, or a chainspec's own *chain.Config -- so the
 	// overrides go onto a copy or they rewrite the schedule for every later reader.
 	newCfg := configOrDefault(genesis, chainName, storedHash).Copy()
+	configuredBinaryTrieTime := newCfg.BinaryTrieTime
 	applyOverrides(newCfg)
 	storedCfg, storedErr := rawdb.ReadChainConfig(tx, storedHash)
 	if storedErr != nil {
@@ -199,6 +217,18 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	if storedCfg == nil {
 		if err := newCfg.CheckConfigForkOrder(); err != nil {
 			return newCfg, nil, err
+		}
+		if overrideBinaryTrieTime != nil {
+			spec, err := rawdb.ReadGenesis(tx)
+			if err != nil {
+				return newCfg, nil, err
+			}
+			if spec != nil && spec.Config != nil {
+				configuredBinaryTrieTime = spec.Config.BinaryTrieTime
+			}
+			if err := checkBinaryTrieOverride(newCfg, configuredBinaryTrieTime, storedGenesis, dirs); err != nil {
+				return newCfg, nil, err
+			}
 		}
 		logger.Warn("Found genesis block without chain config")
 		err1 := rawdb.WriteChainConfig(tx, storedHash, newCfg)
@@ -235,6 +265,11 @@ func WriteGenesisBlock(tx kv.RwTx, genesis *types.Genesis, chainName string, ove
 	// the node never adopts and passes the one it does.
 	if err := newCfg.CheckConfigForkOrder(); err != nil {
 		return newCfg, nil, err
+	}
+	if overrideBinaryTrieTime != nil {
+		if err := checkBinaryTrieOverride(newCfg, storedCfg.BinaryTrieTime, storedGenesis, dirs); err != nil {
+			return newCfg, nil, err
+		}
 	}
 	// Check config compatibility and write the config. Compatibility errors
 	// are returned to the caller unless we're already at block zero.
@@ -416,6 +451,166 @@ func WriteGenesisBesideState(block *types.Block, tx kv.RwTx, g *types.Genesis) e
 	return rawdb.WriteChainConfig(tx, block.Hash(), config)
 }
 
+func checkBinaryTrieSchedule(g *types.Genesis, settings *dbstate.ErigonDBSettings) error {
+	if g.Config == nil || g.Config.BinaryTrieTime == nil {
+		return nil
+	}
+	if g.Config.AmsterdamTime == nil || *g.Config.BinaryTrieTime < *g.Config.AmsterdamTime {
+		return fmt.Errorf("binaryTrieTime %d needs amsterdamTime scheduled no later: EIP-8297 is defined from Amsterdam onwards",
+			*g.Config.BinaryTrieTime)
+	}
+	if *g.Config.BinaryTrieTime > g.Timestamp && settings.TrieVariantName() != dbstate.TrieVariantHexBin {
+		return fmt.Errorf("binaryTrieTime %d is after the genesis timestamp %d: a post-genesis binary trie needs a hex+bin datadir, initialized fresh with COMMITMENT_HEX_BIN=true",
+			*g.Config.BinaryTrieTime, g.Timestamp)
+	}
+	return nil
+}
+
+func checkBinaryTrieOverride(cfg *chain.Config, previous *uint64, genesisBlock *types.Block, dirs datadir.Dirs) error {
+	settings, err := dbstate.ReadErigonDBSettings(dirs)
+	if errors.Is(err, fs.ErrNotExist) {
+		settings, err = &dbstate.ErigonDBSettings{}, nil
+	}
+	if err != nil {
+		return err
+	}
+	g := &types.Genesis{Config: cfg}
+	if genesisBlock != nil {
+		g.Timestamp = genesisBlock.Time()
+	}
+	if err := checkBinaryTrieOverrideTime(previous, *cfg.BinaryTrieTime, g.Timestamp); err != nil {
+		return err
+	}
+	return checkBinaryTrieSchedule(g, settings)
+}
+
+func checkBinaryTrieOverrideTime(previous *uint64, binaryTrieTime, genesisTime uint64) error {
+	if binaryTrieTime <= genesisTime {
+		return fmt.Errorf("--override.binary-trie %d is not after the genesis timestamp %d: a binary trie from genesis is scheduled by the genesis file",
+			binaryTrieTime, genesisTime)
+	}
+	if previous != nil && *previous <= genesisTime {
+		return fmt.Errorf("--override.binary-trie %d cannot reschedule a binary trie that starts at genesis (binaryTrieTime %d, genesis timestamp %d)",
+			binaryTrieTime, *previous, genesisTime)
+	}
+	return nil
+}
+
+func checkBinaryTrieCommitment(g *types.Genesis, settings *dbstate.ErigonDBSettings) error {
+	if g.Config == nil || g.Config.BinaryTrieTime == nil || settings.TrieVariantName() != dbstate.TrieVariantHex {
+		return nil
+	}
+	return errors.New("genesis schedules EIP-8297 (binaryTrieTime) but this merkle-patricia datadir does not carry a binary commitment domain")
+}
+
+func prepareGenesis(g *types.Genesis, dirs datadir.Dirs, logger log.Logger) error {
+	if g.Config != nil && g.Config.BinaryTrieTime != nil && *g.Config.BinaryTrieTime > g.Timestamp && !statecfg.ExperimentalHexBinCommitment {
+		if _, err := dbstate.ReadErigonDBSettings(dirs); errors.Is(err, fs.ErrNotExist) {
+			if err := checkBinaryTrieSchedule(g, &dbstate.ErigonDBSettings{}); err != nil {
+				return err
+			}
+		}
+	}
+	erigonDBSettings, err := dbstate.ResolveErigonDBSettingsForGenesis(dirs, logger, false,
+		g.Config != nil && g.Config.BinaryTrieTime != nil)
+	if err != nil {
+		return err
+	}
+	// After the resolve, not before: a bin datadir adopts the variant from erigondb.toml
+	// here, so an earlier read would refuse `erigon init` on a datadir that is already bin
+	// whenever COMMITMENT_BIN is unset.
+	if err := checkBinaryTrieSchedule(g, erigonDBSettings); err != nil {
+		return err
+	}
+	return checkBinaryTrieCommitment(g, erigonDBSettings)
+}
+
+func GenesisToBlockWithSettings(g *types.Genesis, dirs datadir.Dirs, logger log.Logger) (*types.Block, *state.TransactionState, error) {
+	if err := prepareGenesis(g, dirs, logger); err != nil {
+		return nil, nil, err
+	}
+	return GenesisToBlock(g)
+}
+
+func genesisBinFeed(writes *state.WriteSet, vm *state.VersionMap) (*commitment.PBinFeed, error) {
+	view := vm.View(1, state.NewNoopReader())
+	index := make(map[accounts.Address]int)
+	feed := new(commitment.PBinFeed)
+	account := func(addr accounts.Address) *commitment.PBinFeedAccount {
+		if i, ok := index[addr]; ok {
+			return &feed.Accounts[i]
+		}
+		i := len(feed.Accounts)
+		index[addr] = i
+		update, _ := view.AccountUpdate(addr)
+		feed.Accounts = append(feed.Accounts, view.BinFeedAccount(addr, &update))
+		return &feed.Accounts[i]
+	}
+	for addr := range writes.AccountChanges() {
+		account(addr)
+	}
+	for addr, slots := range writes.StorageChanges() {
+		a := account(addr)
+		a.Slots = make([]commitment.PBinFeedSlot, 0, len(slots))
+		for slot := range slots {
+			key := slot.Value()
+			value, _ := view.GetStorage(addr, slot)
+			a.Slots = append(a.Slots, commitment.PBinFeedSlot{Key: key[:], Value: value.Bytes()})
+		}
+	}
+	return feed, view.Err()
+}
+
+func ComputeGenesisCommitment(ctx context.Context, g *types.Genesis, tx kv.TemporalTx, sd *execctx.SharedDomains, head *types.Header) ([]byte, *state.TransactionState, error) {
+	statedb, writes, err := GenesisState(g, head)
+	if err != nil {
+		return nil, nil, err
+	}
+	const blockNum, txNum = 0, 1
+	if err := state.ApplyWrites(writes, sd, tx, blockNum, txNum, false); err != nil {
+		return nil, nil, err
+	}
+	commitmentDomains := sd.CommitmentDomains()
+	roots := make(map[kv.Domain][]byte, len(commitmentDomains))
+	for _, domain := range commitmentDomains {
+		c := sd.GetCommitmentCtxForDomain(domain)
+		if c.Trie().Variant() == commitment.VariantBinPatriciaTrie {
+			feed, err := genesisBinFeed(writes, statedb.VersionMap())
+			if err != nil {
+				return nil, nil, err
+			}
+			c.SetPBinFeed(feed)
+		} else if c != sd.GetCommitmentContext() {
+			if err := state.EmitTouchedAsOf(writes, statedb.VersionMap().View(txNum, state.NewNoopReader()), c.GetUpdates()); err != nil {
+				return nil, nil, err
+			}
+		}
+		root, err := c.ComputeCommitment(ctx, tx, true, blockNum, txNum, "genesis", nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		roots[domain] = root
+	}
+	if len(commitmentDomains) == 1 {
+		head.Root = common.BytesToHash(roots[commitmentDomains[0]])
+		return roots[commitmentDomains[0]], statedb, nil
+	}
+	canonicalDomain, shadowDomain := kv.CommitmentDomain, kv.CommitmentBinDomain
+	if g.Config != nil && g.Config.IsBinaryTrie(head.Time) {
+		canonicalDomain, shadowDomain = shadowDomain, canonicalDomain
+	}
+	canonicalRoot := roots[canonicalDomain]
+	head.Root = common.BytesToHash(canonicalRoot)
+	dbPutter, ok := any(tx).(kv.Putter)
+	if !ok {
+		return nil, nil, errors.New("genesis shadow root requires a writable transaction")
+	}
+	if err := rawdb.WriteShadowStateRoot(dbPutter, head.Hash(), blockNum, roots[shadowDomain]); err != nil {
+		return nil, nil, err
+	}
+	return canonicalRoot, statedb, nil
+}
+
 // GenesisToBlock creates the genesis block from a genesis specification, computing its
 // state root from the genesis allocation alone — block 0 has no prior state, so the
 // root follows from the version map with no database.
@@ -429,7 +624,17 @@ func GenesisToBlock(g *types.Genesis) (*types.Block, *state.TransactionState, er
 		return nil, nil, err
 	}
 
-	rh, err := genesisStateRoot(writes, statedb.VersionMap())
+	var rh []byte
+	if (g.Config != nil && g.Config.IsBinaryTrie(g.Timestamp)) || (statecfg.ExperimentalBinCommitment && !statecfg.ExperimentalHexBinCommitment) {
+		feed, feedErr := genesisBinFeed(writes, statedb.VersionMap())
+		if feedErr != nil {
+			return nil, nil, feedErr
+		}
+		root, rootErr := pbt.NewTrie(commitment.NewMemoryContext()).ProcessFeed(feed)
+		rh, err = root[:], rootErr
+	} else {
+		rh, err = genesisStateRoot(writes, statedb.VersionMap())
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -457,7 +662,7 @@ func genesisStateRoot(writes *state.WriteSet, vm *state.VersionMap) ([]byte, err
 // TransactionState, returning it with the finalized write set already published to the
 // state's version map.
 func GenesisState(g *types.Genesis, head *types.Header) (*state.TransactionState, *state.WriteSet, error) {
-	statedb := state.New(state.NewNoopReader())
+	statedb := state.New(state.NewNoopReader()).WithTxContext(0, -1)
 	statedb.SetTrace(false)
 
 	hasConstructorAllocation := false

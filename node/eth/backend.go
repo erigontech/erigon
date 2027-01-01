@@ -79,6 +79,7 @@ import (
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/engineapi"
 	"github.com/erigontech/erigon/execution/engineapi/engine_block_downloader"
 	"github.com/erigontech/erigon/execution/exec"
@@ -124,6 +125,8 @@ import (
 	"github.com/erigontech/erigon/txnprovider/shutter"
 	"github.com/erigontech/erigon/txnprovider/txpool"
 )
+
+const pbinCommitmentUnsupportedMethods = "eth_getProof, eth_getAccount, eth_getWitness, eth_getTxWitness, collapse tracing and trie traces"
 
 // Ethereum implements the Ethereum full node service.
 type Ethereum struct {
@@ -328,6 +331,9 @@ func New(
 	}
 
 	dirs := stack.Config().Dirs
+	if err := refusePBTStartupMarkers(dirs, config.Snapshot.ChainName); err != nil {
+		return nil, err
+	}
 
 	tmpdir := dirs.Tmp
 	if err := RemoveContents(tmpdir); err != nil { // clean it on startup
@@ -335,6 +341,15 @@ func New(
 	}
 
 	// Assemble the Ethereum object
+	if config.ExperimentalBinCommitment {
+		statecfg.ExperimentalBinCommitment = true
+	}
+	if config.BinCommitmentHash != "" {
+		if err := commitment.SetPBinHashSuite(config.BinCommitmentHash); err != nil {
+			return nil, err
+		}
+		statecfg.BinCommitmentHash = config.BinCommitmentHash
+	}
 	stack.Config().ExecWorkerCount = config.Sync.ExecWorkerCount
 	rawChainDB, err := node.OpenDatabase(ctx, stack.Config(), dbcfg.ChainDB, "", false, logger)
 	if err != nil {
@@ -409,8 +424,20 @@ func New(
 	// settings against the real dir and would create erigondb.toml with the default regime,
 	// which the later flag-aware resolve in SetUpBlockReader then reads as pre-existing and
 	// drops the flag. Seeding here first makes --commitment.plainValues stick.
-	if _, err := state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart()); err != nil {
+	dbSettings, err := state.ResolveErigonDBSettingsWithRefsDefault(dirs, logger, config.Snapshot.NoDownloader, config.CommitmentRefsFirstStart())
+	if err != nil {
 		return nil, err
+	}
+
+	// After the resolve: a flagless restart of a bin datadir adopts the variant
+	// and the hash recorded there, so both are read back rather than assumed.
+	if statecfg.ExperimentalBinCommitment {
+		peers := "matches the execution-specs reference"
+		if commitment.PBinHashSuiteName() == commitment.PBinHashKeccak {
+			peers = "agrees with no other client"
+		}
+		logger.Warn("Experimental EIP-8297 binary commitment trie enabled",
+			"hash", commitment.PBinHashSuiteName(), "compatibility", peers, "unsupportedOnBinaryState", pbinCommitmentUnsupportedMethods)
 	}
 
 	chainConfig, genesis, err := setupGenesis(rawChainDB, config, dirs, logger, tracer)
@@ -424,6 +451,14 @@ func New(
 	setDefaultMinerGasLimit(config, chainConfig)
 
 	logger.Info("Initialised chain configuration", "config", chainConfig, "genesis", genesis.Hash())
+	preCancunConversion, err := refusePBTPreCancunGenesis(dbSettings, chainConfig, genesis.Time())
+	if err != nil {
+		rawChainDB.Close()
+		return nil, err
+	}
+	if dbSettings.TrieVariantName() == state.TrieVariantHexBin && !chainConfig.IsBinaryTrieScheduled() {
+		logger.Warn("hex+bin datadir with no binaryTrieTime: the hex root stays canonical at every block, so this node splits off when the network forks to the binary trie; schedule it with --override.binary-trie")
+	}
 	if dbg.OnlyCreateDB {
 		logger.Info("done")
 		os.Exit(1)
@@ -440,6 +475,17 @@ func New(
 	}
 	backend.blockSnapshots, backend.blockReader, backend.blockWriter = allSnapshots, blockReader, blockWriter
 	backend.chainDB = temporalDb
+	if preCancunConversion != nil {
+		allSnapshots.OptimisticalyOpenFolder()
+		if err := refusePBTPreCancunConversion(ctx, temporalDb, blockReader, chainConfig, *preCancunConversion, logger); err != nil {
+			temporalDb.Close()
+			allSnapshots.Close()
+			return nil, err
+		}
+	}
+	if err := temporalDb.View(ctx, func(tx kv.Tx) error { return stagedsync.CheckBinaryShadowRunning(tx, chainConfig, logger) }); err != nil {
+		return nil, err
+	}
 
 	// Initialize extracted components.
 	//
@@ -1030,6 +1076,44 @@ func New(
 	return backend, nil
 }
 
+func refusePBTStartupMarkers(dirs datadir.Dirs, chainName string) error {
+	if err := state.RefusePBTAttachMarker(dirs); err != nil {
+		return err
+	}
+	return state.RefusePBTImportMarker(dirs, chainName)
+}
+
+func refusePBTPreCancunGenesis(settings *state.ErigonDBSettings, chainConfig *chain.Config, genesisTime uint64) (conversionBlock *uint64, err error) {
+	if !statecfg.ExperimentalBinCommitment || chainConfig.IsCancun(genesisTime) {
+		return nil, nil
+	}
+	blockNum, _, converted, err := settings.ConversionPoint()
+	if err != nil {
+		return nil, err
+	}
+	if !converted {
+		return nil, fmt.Errorf("binary commitment trie: genesis timestamp %d is before Cancun and erigondb.toml has no conversion point, so a destroyed contract's code would stay in the state root; convert a hex datadir at a post-Cancun block with `integration commitment convert-pbt`", genesisTime)
+	}
+	return &blockNum, nil
+}
+
+func refusePBTPreCancunConversion(ctx context.Context, db kv.RoDB, headers dbservices.HeaderReader, chainConfig *chain.Config, blockNum uint64, logger log.Logger) error {
+	return db.View(ctx, func(tx kv.Tx) error {
+		header, err := headers.HeaderByNumber(ctx, tx, blockNum)
+		if err != nil {
+			return err
+		}
+		if header == nil {
+			logger.Warn("binary commitment trie: conversion header is missing; continuing startup", "block", blockNum)
+			return nil
+		}
+		if !chainConfig.IsCancun(header.Time) {
+			return fmt.Errorf("binary commitment trie: conversion block %d (timestamp %d) is before Cancun, so a destroyed contract's code would stay in the state root; convert a hex datadir at a post-Cancun block with `integration commitment convert-pbt`", blockNum, header.Time)
+		}
+		return nil
+	})
+}
+
 func (s *Ethereum) Init(stack *node.Node, config *ethconfig.Config) error {
 	blockReader := s.blockReader
 	ctx := s.sentryCtx
@@ -1209,7 +1293,7 @@ func setupGenesis(db kv.RwDB, config *ethconfig.Config, dirs datadir.Dirs, logge
 			return err
 		}
 
-		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.KeepStoredChainConfig, dirs, logger)
+		chainConfig, genesisBlock, err = genesiswrite.WriteGenesisBlock(tx, genesisSpec, config.Snapshot.ChainName, config.OverrideOsakaTime, config.OverrideAmsterdamTime, config.OverrideBinaryTrieTime, config.KeepStoredChainConfig, dirs, logger)
 		return err
 	}); err != nil {
 		if _, ok := errors.AsType[*chain.ConfigCompatError](err); ok {
@@ -1341,6 +1425,7 @@ func SetUpBlockReader(ctx context.Context, db kv.RwDB, dirs datadir.Dirs, snConf
 		aggOpts := state.New(dirs).
 			Logger(logger).
 			SanityOldNaming().
+			OwnCommitmentStopFile().
 			GenSaltIfNeed(createNewSaltFileIfNeeded).
 			WithErigonDBSettings(erigonDBSettings).
 			BuildsMissedAccessorsAfterOpen().
@@ -1553,6 +1638,9 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Drain()
 	}
+	if s.txPool != nil {
+		s.txPool.Close()
+	}
 
 	// Wait for any in-flight read-ahead warmup goroutines that hold DB read
 	// transactions. The read-aheader spawns fire-and-forget goroutines via
@@ -1586,6 +1674,7 @@ func (s *Ethereum) Stop() error {
 	if s.execModule != nil {
 		s.execModule.Close()
 	}
+	s.blockSnapshots.Close()
 
 	return nil
 }

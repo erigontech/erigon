@@ -39,6 +39,12 @@ type StateChangeSet struct {
 	Diffs [kv.DomainLen]kv.DomainDiff
 }
 
+const (
+	diffSetMagic         = byte(0xff)
+	diffSetFormatVersion = byte(1)
+	legacyDomainCount    = 6
+)
+
 func SerializeDiffSet(diffSet []kv.DomainEntryDiff, out []byte) []byte {
 	out = slices.Grow(out, serializeDiffSetBufLen(diffSet))
 
@@ -230,7 +236,12 @@ func appendDomainDiff(out []byte, entries []kv.DomainEntryDiff) []byte {
 }
 
 func (s *StateChangeSet) serializeKeys(out []byte, blockNumber uint64) []byte {
-	for i := range s.Diffs {
+	count := legacyDomainCount
+	if s.Diffs[kv.CommitmentBinDomain].Len() > 0 {
+		count = len(s.Diffs)
+		out = append(out, diffSetMagic, diffSetFormatVersion, byte(count))
+	}
+	for i := range count {
 		diffSet := s.Diffs[i].GetDiffSet()
 
 		if dbg.TraceUnwinds {
@@ -287,15 +298,33 @@ func (s *StateChangeSet) serializeKeys(out []byte, blockNumber uint64) []byte {
 	return out
 }
 
-func deserializeKeys(in []byte) [kv.DomainLen][]kv.DomainEntryDiff {
-	var ret [kv.DomainLen][]kv.DomainEntryDiff
-	for i := range ret {
-		diffSetLen := binary.BigEndian.Uint32(in)
-		in = in[4:]
-		ret[i] = DeserializeDiffSet(in[:diffSetLen])
-		in = in[diffSetLen:]
+func diffSetFields(in []byte) (fields [kv.DomainLen][]byte, err error) {
+	count := legacyDomainCount
+	if len(in) > 0 && in[0] == diffSetMagic {
+		if len(in) < 3 || in[1] != diffSetFormatVersion {
+			return fields, fmt.Errorf("unsupported changeset framing %x", in[:min(len(in), 3)])
+		}
+		count = int(in[2])
+		in = in[3:]
 	}
-	return ret
+	if count > len(fields) {
+		return fields, fmt.Errorf("changeset domain count %d exceeds supported count %d", count, len(fields))
+	}
+	for i := range count {
+		if len(in) < 4 {
+			return fields, fmt.Errorf("truncated changeset domain %d length", i)
+		}
+		n := binary.BigEndian.Uint32(in)
+		in = in[4:]
+		if uint64(n) > uint64(len(in)) {
+			return fields, fmt.Errorf("truncated changeset domain %d: need %d bytes, have %d", i, n, len(in))
+		}
+		fields[i], in = in[:n], in[n:]
+	}
+	if len(in) != 0 {
+		return fields, fmt.Errorf("changeset has %d trailing bytes after %d domains", len(in), count)
+	}
+	return fields, nil
 }
 
 // The chunk count is stored under the block key. Each chunk uses the same key with its index appended.
@@ -392,7 +421,15 @@ func ReadDiffSet(tx kv.Tx, blockNumber uint64, blockHash common.Hash) ([kv.Domai
 	if err != nil || !found {
 		return [kv.DomainLen][]kv.DomainEntryDiff{}, found, err
 	}
-	return deserializeKeys(data), true, nil
+	var diffs [kv.DomainLen][]kv.DomainEntryDiff
+	fields, err := diffSetFields(data)
+	if err != nil {
+		return diffs, false, err
+	}
+	for i, field := range fields {
+		diffs[i] = DeserializeDiffSet(field)
+	}
+	return diffs, true, nil
 }
 
 // RewriteDiffSet updates one block's changeset. For each domain in first, it removes
@@ -406,17 +443,22 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 	if err != nil || !found {
 		return err
 	}
-	// Delay copying untouched fields so a clear with no matching entries needs no output buffer.
-	var updated []byte
-	var fieldEnd, copyFrom int
+	fields, err := diffSetFields(data)
+	if err != nil {
+		return err
+	}
+	count := legacyDomainCount
+	if data[0] == diffSetMagic {
+		count = int(data[2])
+	}
+	var replacements [kv.DomainLen][]kv.DomainEntryDiff
+	changed := false
 	for domain := range kv.DomainLen {
-		fieldStart := fieldEnd
-		fieldEnd += 4 + int(binary.BigEndian.Uint32(data[fieldStart:]))
 		from, selected := first[domain]
 		if !selected {
 			continue
 		}
-		stored := DeserializeDiffSet(data[fieldStart+4 : fieldEnd])
+		stored := DeserializeDiffSet(fields[domain])
 		entries := slices.DeleteFunc(stored, func(entry kv.DomainEntryDiff) bool {
 			step := diffKeyStep(entry.Key)
 			return from <= step && step <= last
@@ -426,17 +468,25 @@ func RewriteDiffSet(tx kv.RwTx, blockNumber uint64, hash common.Hash, first map[
 		} else if len(entries) == len(stored) {
 			continue
 		}
-		if updated == nil {
-			updated = make([]byte, 0, len(data))
-		}
-		updated = append(updated, data[copyFrom:fieldStart]...)
-		updated = appendDomainDiff(updated, entries)
-		copyFrom = fieldEnd
+		replacements[domain] = entries
+		count = max(count, int(domain)+1)
+		changed = true
 	}
-	if updated == nil {
+	if !changed {
 		return nil
 	}
-	updated = append(updated, data[copyFrom:]...)
+	updated := make([]byte, 0, len(data))
+	if count != legacyDomainCount || data[0] == diffSetMagic {
+		updated = append(updated, diffSetMagic, diffSetFormatVersion, byte(count))
+	}
+	for i := range count {
+		if replacements[i] != nil || fields[i] == nil {
+			updated = appendDomainDiff(updated, replacements[i])
+		} else {
+			updated = binary.BigEndian.AppendUint32(updated, uint32(len(fields[i])))
+			updated = append(updated, fields[i]...)
+		}
+	}
 	if bytes.Equal(updated, data) {
 		return nil
 	}

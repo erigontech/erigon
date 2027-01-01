@@ -1,0 +1,211 @@
+// Copyright 2026 The Erigon Authors
+// This file is part of Erigon.
+//
+// Erigon is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Lesser General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// Erigon is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Lesser General Public License for more details.
+//
+// You should have received a copy of the GNU Lesser General Public License
+// along with Erigon. If not, see <http://www.gnu.org/licenses/>.
+
+package jsonrpc
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
+
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
+	"github.com/erigontech/erigon/common/hexutil"
+	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/rawdb"
+	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
+	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/execution/commitment"
+	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
+	"github.com/erigontech/erigon/rpc"
+)
+
+func configurePBTWitnessGlobals(t *testing.T, commitmentV3, dual bool) {
+	t.Helper()
+	previousAssert := dbg.AssertEnabled
+	commitmentflags.Restore(t)
+	t.Cleanup(func() {
+		dbg.AssertEnabled = previousAssert
+	})
+	dbg.AssertEnabled = true
+	statecfg.ExperimentalBinCommitment = dual
+	statecfg.ExperimentalHexBinCommitment = dual
+	t.Cleanup(statecfg.SetCommitmentV3(commitmentV3))
+	statecfg.EnableHistoricalCommitment()
+	if dual {
+		statecfg.BinCommitmentHash = commitment.PBinHashBlake3
+		require.NoError(t, commitment.SetPBinHashSuite(commitment.PBinHashBlake3))
+	}
+}
+
+func TestPBTPreForkProofParity(t *testing.T) {
+	selector := rpc.BlockNumberOrHashWithNumber(2)
+	addresses := []struct {
+		name string
+		addr common.Address
+		keys []hexutil.Bytes
+	}{
+		{name: "account", addr: common.Address{1}, keys: []hexutil.Bytes{{0}}},
+		{name: "storage", addr: common.HexToAddress("0x1000000000000000000000000000000000000001"), keys: []hexutil.Bytes{{0}}},
+		{name: "missing account", addr: common.HexToAddress("0x2000000000000000000000000000000000000002")},
+	}
+	proofs := make([][]byte, 0, len(addresses)*2)
+	for _, tc := range []struct {
+		name string
+		dual bool
+	}{
+		{name: "hex"},
+		{name: "hex+bin", dual: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			configurePBTWitnessGlobals(t, true, tc.dual)
+			activation := uint64(30)
+			if !tc.dual {
+				activation = 0
+			}
+			_, m := pbinWitnessFixture(t, activation, tc.dual)
+			ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+			for _, address := range addresses {
+				t.Run(address.name, func(t *testing.T) {
+					proof, err := ethAPI.GetProof(t.Context(), address.addr, address.keys, &selector)
+					require.NoError(t, err)
+					encoded, err := json.Marshal(proof)
+					require.NoError(t, err)
+					proofs = append(proofs, encoded)
+					if address.name == "storage" {
+						require.Len(t, proof.StorageProof, 1)
+						require.NotEqual(t, uint64(0), (*uint256.Int)(proof.StorageProof[0].Value).Uint64())
+					}
+					if address.name == "missing account" {
+						require.NotEmpty(t, proof.AccountProof)
+					}
+				})
+			}
+		})
+	}
+	require.Len(t, proofs, len(addresses)*2)
+	for i, address := range addresses {
+		require.Equal(t, proofs[i], proofs[len(addresses)+i], address.name)
+	}
+}
+
+func TestPBinGetWitnessRefusesBin(t *testing.T) {
+	withCommitmentHistory(t)
+	withBinCommitmentDatadir(t)
+	m, _, _, _ := chainWithDeployedContract(t)
+	enableCommitmentHistoryFlag(t, m.DB)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	block := rpc.BlockNumber(3)
+	_, err := api.GetWitness(t.Context(), rpc.BlockNumberOrHash{BlockNumber: &block})
+	require.ErrorIs(t, err, execctx.ErrBinCommitmentUnsupported)
+}
+
+func TestPBinDualPostFlipProofAndWitnessRefuse(t *testing.T) {
+	_, m := pbinWitnessFixture(t, 30)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	address := common.HexToAddress("0x1000000000000000000000000000000000000001")
+	for _, block := range []rpc.BlockNumber{3, 4} {
+		t.Run(block.String(), func(t *testing.T) {
+			selector := rpc.BlockNumberOrHashWithNumber(block)
+			_, err := api.GetProof(t.Context(), address, []hexutil.Bytes{{0}}, &selector)
+			require.ErrorIs(t, err, execctx.ErrBinCommitmentUnsupported)
+			_, err = api.GetWitness(t.Context(), selector)
+			require.ErrorIs(t, err, execctx.ErrBinCommitmentUnsupported)
+		})
+	}
+}
+
+func TestPBinStoppedHexHistoricalWitnessAndProof(t *testing.T) {
+	api, m := pbinWitnessFixture(t, 30)
+	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	selector := rpc.BlockNumberOrHashWithNumber(2)
+	address := common.HexToAddress("0x1000000000000000000000000000000000000001")
+	keys := []hexutil.Bytes{{0}}
+	witnessBefore, err := api.ExecutionWitness(t.Context(), selector, nil, nil)
+	require.NoError(t, err)
+	ethWitnessBefore, err := ethAPI.GetWitness(t.Context(), selector)
+	require.NoError(t, err)
+	proofBefore, err := ethAPI.GetProof(t.Context(), address, keys, &selector)
+	require.NoError(t, err)
+	require.NotEmpty(t, proofBefore.AccountProof)
+	require.Len(t, proofBefore.StorageProof, 1)
+
+	_, state := readDualCommittedCommitmentState(t, t.Context(), m.DB)
+	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
+	settingsPath := filepath.Join(m.Dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE)
+	settingsBefore, err := os.ReadFile(settingsPath)
+	require.NoError(t, err)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentDomain)
+	}))
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+	witnessAfter, err := newDebugApiForTest(m).ExecutionWitness(t.Context(), selector, nil, nil)
+	require.NoError(t, err)
+	ethWitnessAfter, err := ethAPI.GetWitness(t.Context(), selector)
+	require.NoError(t, err)
+	witnessBeforeJSON, err := json.Marshal(witnessBefore)
+	require.NoError(t, err)
+	witnessAfterJSON, err := json.Marshal(witnessAfter)
+	require.NoError(t, err)
+	require.Equal(t, witnessBeforeJSON, witnessAfterJSON)
+	require.Equal(t, ethWitnessBefore, ethWitnessAfter)
+	proofAfter, err := ethAPI.GetProof(t.Context(), address, keys, &selector)
+	require.NoError(t, err)
+	proofBeforeJSON, err := json.Marshal(proofBefore)
+	require.NoError(t, err)
+	proofAfterJSON, err := json.Marshal(proofAfter)
+	require.NoError(t, err)
+	require.Equal(t, proofBeforeJSON, proofAfterJSON)
+	settingsAfter, err := os.ReadFile(settingsPath)
+	require.NoError(t, err)
+	require.Equal(t, settingsBefore, settingsAfter)
+	_, currentState := readDualCommittedCommitmentState(t, t.Context(), m.DB)
+	require.Equal(t, state, currentState)
+	require.True(t, agg.CommitmentDomainStopped(kv.CommitmentDomain))
+}
+
+func TestDebugExecutionWitnessReportsPrunedCommitmentHistory(t *testing.T) {
+	api, m := pbinWitnessFixture(t, 30)
+	tx, err := m.DB.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	pruneTo, err := m.BlockReader.TxnumReader().Min(t.Context(), tx, 3)
+	require.NoError(t, err)
+	cursor, err := tx.RwCursorDupSort(kv.TblCommitmentHistoryKeys)
+	require.NoError(t, err)
+	defer cursor.Close()
+	for {
+		key, _, err := cursor.First()
+		require.NoError(t, err)
+		if key == nil || binary.BigEndian.Uint64(key) >= pruneTo {
+			break
+		}
+		require.NoError(t, cursor.DeleteCurrentDuplicates())
+	}
+	cursor.Close()
+	require.NoError(t, tx.Commit())
+
+	block := rpc.BlockNumber(2)
+	result, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHash{BlockNumber: &block}, nil, nil)
+	require.ErrorContains(t, err, "commitment history pruned")
+	require.Nil(t, result)
+}

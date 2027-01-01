@@ -162,6 +162,9 @@ func (s *Sync) UnwindTo(unwindPoint uint64, reason UnwindReason, tx kv.Tx) error
 				return err
 			}
 			if !ok {
+				if err := checkUnwindConversionPoint(ttx.Debug().Dirs(), unwindPoint, kv.ConversionFloorBlock); err != nil {
+					return err
+				}
 				return fmt.Errorf("%w: requested=%d, minAllowed=%d", ErrTooDeepUnwind, unwindPoint, unwindPointWithCommitment)
 			}
 			unwindPoint = unwindPointWithCommitment

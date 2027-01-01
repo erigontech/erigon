@@ -23,3 +23,7 @@ import "os"
 func ReadDir(name string) ([]os.DirEntry, error) {
 	return os.ReadDir(name)
 }
+
+func renameAtomic(tmpPath, path string) error {
+	return os.Rename(tmpPath, path)
+}

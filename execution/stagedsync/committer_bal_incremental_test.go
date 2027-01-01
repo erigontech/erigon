@@ -81,7 +81,7 @@ func balFoldRoot(t *testing.T, checkpoint bool, after int64, destroy bool) []byt
 	}
 	rh, _, err := cc.computeRootFromBAL(ctx, req, hashBALKeys(req.bal), vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), after, math.MaxUint32, commitTarget{blockNum: 2, lastTxNum: 10})
 	require.NoError(t, err)
-	return rh
+	return rh.canonicalRoot
 }
 
 func TestBALFoldAfterCheckpointMatchesFullFold(t *testing.T) {

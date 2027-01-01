@@ -1,6 +1,7 @@
 package commitmentdb
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
+	"github.com/erigontech/erigon/execution/commitment/v3/pbt"
 	"github.com/stretchr/testify/require"
 
 	v2 "github.com/erigontech/erigon/execution/commitment/v2"
@@ -74,7 +76,30 @@ func TestLegacyCommitmentStateDispatch(t *testing.T) {
 	}
 }
 
+func TestComputeCommitmentKeepsCodeKeysAfterFailure(t *testing.T) {
+	sdc := &SharedDomainsCommitmentContext{
+		sharedDomains:    &pbinStateStubSD{},
+		commitmentDomain: kv.CommitmentBinDomain,
+		updates:          commitment.NewUpdates(commitment.ModeDirect, t.TempDir(), nil),
+		codeKeys:         map[string]struct{}{"code": {}},
+		pbinFeed:         &commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{{Address: []byte{1}}}},
+		patriciaTrie:     &failingPBinTrie{},
+		variant:          commitment.VariantBinPatriciaTrie,
+	}
+	_, err := sdc.ComputeCommitment(t.Context(), nil, false, 0, 0, "", nil)
+	require.ErrorContains(t, err, "test pbin process failure")
+	require.Equal(t, map[string]struct{}{"code": {}}, sdc.codeKeys)
+}
+
 type stateCodecTrie struct{ testTrie }
+
+type failingPBinTrie struct{ testTrie }
+
+func (*failingPBinTrie) Variant() commitment.TrieVariant { return commitment.VariantBinPatriciaTrie }
+
+func (*failingPBinTrie) ProcessPBinFeed(context.Context, *commitment.PBinFeed, func(*commitment.CommitProgress)) ([]byte, error) {
+	return nil, errors.New("test pbin process failure")
+}
 
 type testTrie struct{}
 
@@ -106,13 +131,157 @@ func (*stateCodecTrie) RestoreState(value []byte) (uint64, uint64, error) {
 }
 
 type testStateReader struct {
-	branchData   []byte
-	step         kv.Step
-	readDomain   kv.Domain
-	readKey      []byte
-	readStepSize uint64
-	readCalls    int
-	withHistory  bool
+	branchData       []byte
+	step             kv.Step
+	commitmentDomain kv.Domain
+	readDomain       kv.Domain
+	readKey          []byte
+	readStepSize     uint64
+	readCalls        int
+	withHistory      bool
+}
+
+type seekStateReader struct {
+	domain kv.Domain
+	state  []byte
+}
+
+func (r *seekStateReader) WithHistory() bool { return false }
+
+func (r *seekStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
+
+func (r *seekStateReader) Read(domain kv.Domain, key []byte, _ uint64) ([]byte, kv.Step, error) {
+	if domain == r.domain && bytes.Equal(key, KeyCommitmentState) {
+		return r.state, 0, nil
+	}
+	return nil, 0, nil
+}
+
+func (r *seekStateReader) Clone(kv.TemporalTx) StateReader { return r }
+
+func (r *seekStateReader) CloneForWorker(context.Context, kv.TemporalTx) StateReader { return r }
+func (r *seekStateReader) BindsWorkerTx() bool                                       { return false }
+
+type seekSharedDomains struct {
+	sd
+}
+
+func (seekSharedDomains) StepSize() uint64 { return 1 }
+
+func (seekSharedDomains) AsPutDel(kv.TemporalTx) kv.TemporalPutDel { return &fakePutDel{} }
+
+func (seekSharedDomains) HasSharedBranchCache() bool { return false }
+
+type seekTemporalTx struct {
+	kv.TemporalTx
+	progress []byte
+	agg      any
+}
+
+func (tx *seekTemporalTx) GetOne(string, []byte) ([]byte, error) { return tx.progress, nil }
+func (tx *seekTemporalTx) AggTx() any                            { return tx.agg }
+func (tx *seekTemporalTx) GetLatest(kv.Domain, []byte, kv.GetLatestOptions) ([]byte, kv.Step, error) {
+	return nil, 0, nil
+}
+
+type seekCommitmentLifecycle struct {
+	stopped map[kv.Domain]bool
+}
+
+func (s seekCommitmentLifecycle) CommitmentDomainStopped(domain kv.Domain) bool {
+	return s.stopped[domain]
+}
+
+func TestSeekCommitmentsIgnoresStoppedShadowOnRecreation(t *testing.T) {
+	t.Parallel()
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 9, 28, true)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 7, 22, true)
+	tx := &seekTemporalTx{agg: seekCommitmentLifecycle{stopped: map[kv.Domain]bool{kv.CommitmentBinDomain: true}}}
+
+	txNum, blockNum, err := SeekCommitments(t.Context(), tx, hexCtx, binCtx)
+	require.NoError(t, err)
+	require.EqualValues(t, 28, txNum)
+	require.EqualValues(t, 9, blockNum)
+	require.True(t, hexCtx.justRestored.Load())
+	require.False(t, binCtx.justRestored.Load())
+}
+
+func TestSeekCommitmentsIgnoresStoppedHexShadowOnRecreation(t *testing.T) {
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 7, 22, true)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 9, 28, true)
+	tx := &seekTemporalTx{agg: seekCommitmentLifecycle{stopped: map[kv.Domain]bool{kv.CommitmentDomain: true}}}
+
+	txNum, blockNum, err := SeekCommitments(t.Context(), tx, hexCtx, binCtx)
+	require.NoError(t, err)
+	require.EqualValues(t, 28, txNum)
+	require.EqualValues(t, 9, blockNum)
+	require.False(t, hexCtx.justRestored.Load())
+	require.True(t, binCtx.justRestored.Load())
+}
+
+func seekContext(t *testing.T, domain kv.Domain, variant commitment.TrieVariant, blockNum, txNum uint64, withState bool) *SharedDomainsCommitmentContext {
+	t.Helper()
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = variant
+	sdc, err := NewSharedDomainsCommitmentContext(seekSharedDomains{}, domain, commitment.ModeDirect, t.TempDir(), cfg)
+	require.NoError(t, err)
+	if withState {
+		stateful, ok := sdc.patriciaTrie.(commitment.StatefulTrie)
+		require.True(t, ok)
+		trieState, err := stateful.EncodeCurrentState(nil)
+		require.NoError(t, err)
+		storedState, err := NewCommitmentState(txNum, blockNum, trieState).Encode()
+		require.NoError(t, err)
+		sdc.SetStateReader(&seekStateReader{domain: domain, state: storedState})
+	} else {
+		sdc.SetStateReader(&seekStateReader{domain: domain})
+	}
+	t.Cleanup(sdc.Close)
+	return sdc
+}
+
+func TestSeekCommitmentsRestoresBothDomainsAtSamePosition(t *testing.T) {
+	t.Parallel()
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 7, 22, true)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 7, 22, true)
+
+	txNum, blockNum, err := SeekCommitments(t.Context(), &seekTemporalTx{}, hexCtx, binCtx)
+	require.NoError(t, err)
+	require.EqualValues(t, 22, txNum)
+	require.EqualValues(t, 7, blockNum)
+	require.True(t, hexCtx.justRestored.Load())
+	require.True(t, binCtx.justRestored.Load())
+}
+
+func TestSeekCommitmentsRejectsMismatchedPositions(t *testing.T) {
+	t.Parallel()
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 7, 22, true)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 8, 22, true)
+
+	_, _, err := SeekCommitments(t.Context(), &seekTemporalTx{}, hexCtx, binCtx)
+	require.ErrorIs(t, err, ErrTornCommitmentDatadir)
+	require.False(t, hexCtx.justRestored.Load())
+	require.False(t, binCtx.justRestored.Load())
+}
+
+func TestSeekCommitmentsTreatsMissingProgressAsFresh(t *testing.T) {
+	t.Parallel()
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 0, 0, false)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 0, 0, false)
+
+	txNum, blockNum, err := SeekCommitments(t.Context(), &seekTemporalTx{}, hexCtx, binCtx)
+	require.NoError(t, err)
+	require.Zero(t, txNum)
+	require.Zero(t, blockNum)
+}
+
+func TestSeekCommitmentsRejectsOneDomainMissingState(t *testing.T) {
+	t.Parallel()
+	hexCtx := seekContext(t, kv.CommitmentDomain, commitment.VariantHexPatriciaTrie, 7, 22, true)
+	binCtx := seekContext(t, kv.CommitmentBinDomain, commitment.VariantBinPatriciaTrie, 0, 0, false)
+
+	_, _, err := SeekCommitments(t.Context(), &seekTemporalTx{}, hexCtx, binCtx)
+	require.ErrorIs(t, err, ErrTornCommitmentDatadir)
 }
 
 var _ StateReader = (*testStateReader)(nil)
@@ -126,7 +295,11 @@ func (r *testStateReader) Read(d kv.Domain, key []byte, stepSize uint64) ([]byte
 	r.readDomain = d
 	r.readKey = append(r.readKey[:0], key...)
 	r.readStepSize = stepSize
-	if r.readDomain != kv.CommitmentDomain {
+	commitmentDomain := r.commitmentDomain
+	if commitmentDomain == kv.AccountsDomain {
+		commitmentDomain = kv.CommitmentDomain
+	}
+	if r.readDomain != commitmentDomain {
 		return nil, 0, nil
 	}
 	return r.branchData, r.step, nil
@@ -162,6 +335,83 @@ func Test_TrieContext_BranchCopiesData(t *testing.T) {
 
 	branch[1] = 8
 	require.Equal(t, []byte{9, 2, 3}, reader.branchData)
+}
+
+func TestPBinTrieContextVerifyWithoutRangeReader(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, pbt.NewTrie(NewTrieContextRo(&testStateReader{}, 1)).Verify())
+}
+
+// Test_NewSharedDomainsCommitmentContext_AcceptsBinVariant pins that the bin
+// variant constructs like any other stateful trie and carries its own variant
+// tag instead of the hex default.
+func Test_NewSharedDomainsCommitmentContext_AcceptsBinVariant(t *testing.T) {
+	t.Parallel()
+
+	cfg := commitment.DefaultTrieConfig()
+	cfg.Variant = commitment.VariantBinPatriciaTrie
+	sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentBinDomain, commitment.ModeDirect, t.TempDir(), cfg)
+	require.NoError(t, err)
+	defer sdc.Close()
+	require.Equal(t, commitment.VariantBinPatriciaTrie, sdc.Trie().Variant())
+	require.Equal(t, commitment.VariantBinPatriciaTrie, sdc.variant)
+}
+
+func TestCommitmentContextUsesBoundBinDomain(t *testing.T) {
+	t.Parallel()
+
+	reader := &testStateReader{branchData: []byte{1, 2, 3}, commitmentDomain: kv.CommitmentBinDomain}
+	putter := &fakePutDel{}
+	sdc := &SharedDomainsCommitmentContext{commitmentDomain: kv.CommitmentBinDomain, stateReader: reader}
+	trieContext := &TrieContext{commitmentDomain: sdc.CommitmentDomain(), stateReader: reader, putter: putter, txNum: 7}
+
+	branch, _, err := trieContext.Branch([]byte{0xaa})
+	require.NoError(t, err)
+	require.Equal(t, []byte{1, 2, 3}, branch)
+	require.Equal(t, kv.CommitmentBinDomain, reader.readDomain)
+
+	require.NoError(t, trieContext.PutBranch([]byte{0xbb}, []byte{4}, []byte{5}))
+	require.Len(t, putter.puts, 1)
+	require.Equal(t, kv.CommitmentBinDomain, putter.puts[0].domain)
+}
+
+func TestSharedDomainsCodeKeysClearOnResetPaths(t *testing.T) {
+	key := string(make([]byte, 20))
+	for _, variant := range []commitment.TrieVariant{commitment.VariantHexPatriciaTrie, commitment.VariantCommitmentV3, commitment.VariantBinPatriciaTrie} {
+		t.Run(string(variant), func(t *testing.T) {
+			cfg := commitment.DefaultTrieConfig()
+			cfg.Variant = variant
+			sdc, err := NewSharedDomainsCommitmentContext(nil, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), cfg)
+			require.NoError(t, err)
+			t.Cleanup(sdc.Close)
+			for _, reset := range []func(){sdc.Reset, sdc.ResetPendingUpdates, func() {
+				sdc.SetUpdates(commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash))
+			}} {
+				sdc.TouchKey(kv.CodeDomain, key, []byte{1})
+				if variant == commitment.VariantBinPatriciaTrie {
+					require.Equal(t, map[string]struct{}{key: {}}, sdc.CodeKeys())
+				} else {
+					require.Empty(t, sdc.CodeKeys())
+				}
+				reset()
+				require.Empty(t, sdc.CodeKeys())
+			}
+		})
+	}
+}
+
+func TestSharedDomainsCodeKeysClearAfterCompute(t *testing.T) {
+	rec := &commitmentTimeRecorder{}
+	sdc, err := NewSharedDomainsCommitmentContext(rec, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{Variant: commitment.VariantBinPatriciaTrie})
+	require.NoError(t, err)
+	t.Cleanup(sdc.Close)
+	sdc.SetStateReader(&testStateReader{})
+	sdc.TouchKey(kv.CodeDomain, string(make([]byte, 20)), []byte{1})
+	require.NotEmpty(t, sdc.CodeKeys())
+	_, err = sdc.ComputeCommitment(t.Context(), nil, false, 0, 0, "", nil)
+	require.NoError(t, err)
+	require.Empty(t, sdc.CodeKeys())
 }
 
 type branchChildCountDomains struct {
@@ -329,7 +579,7 @@ func Test_TrieContext_BranchKeepsNilAndEmptyDistinct(t *testing.T) {
 }
 
 type commitmentTimeRecorder struct {
-	sd
+	pbinStateStubSD
 	calls int
 }
 
@@ -338,9 +588,10 @@ func (r *commitmentTimeRecorder) AddCommitmentTime(time.Duration) { r.calls++ }
 func TestComputeCommitmentReportsItsDuration(t *testing.T) {
 	t.Parallel()
 	rec := &commitmentTimeRecorder{}
-	sdc := NewSharedDomainsCommitmentContext(rec, commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{})
+	sdc, err := NewSharedDomainsCommitmentContext(rec, kv.CommitmentDomain, commitment.ModeDirect, t.TempDir(), commitment.TrieConfig{})
+	require.NoError(t, err)
 
-	_, err := sdc.ComputeCommitment(t.Context(), nil, false, 0, 0, "", nil)
+	_, err = sdc.ComputeCommitment(t.Context(), nil, false, 0, 0, "", nil)
 	require.NoError(t, err)
 	require.Equal(t, 1, rec.calls)
 }
@@ -375,13 +626,15 @@ func (r identityLeafRefsReader) LeafRefs(_, data []byte) *commitment.LeafRefs {
 
 func TestSyncStateReaderKeepsOwnedBranchIdentity(t *testing.T) {
 	t.Parallel()
-	var mu sync.Mutex
-	fake := identityLeafRefsReader{ownedTestStateReader{&testStateReader{branchData: []byte{1, 2, 3}}}}
-	tc := &TrieContext{stateReader: newSyncStateReader(&mu, fake)}
+	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
+		var mu sync.Mutex
+		fake := identityLeafRefsReader{ownedTestStateReader{&testStateReader{commitmentDomain: domain, branchData: []byte{1, 2, 3}}}}
+		tc := &TrieContext{commitmentDomain: domain, stateReader: newSyncStateReader(&mu, fake)}
 
-	got, _, err := tc.BranchOwned([]byte{0xaa})
-	require.NoError(t, err)
-	require.NotNil(t, tc.LeafRefs([]byte{0xaa}, got))
+		got, _, err := tc.BranchOwned([]byte{0xaa})
+		require.NoError(t, err)
+		require.NotNil(t, tc.LeafRefs([]byte{0xaa}, got), domain.String())
+	}
 }
 
 func TestInitializeTrieAndUpdates_Variants(t *testing.T) {
@@ -396,6 +649,7 @@ func TestInitializeTrieAndUpdates_Variants(t *testing.T) {
 	}{
 		{"parallel", commitment.VariantParallelHexPatricia, (*v2.ParallelPatriciaHashed)(nil), commitment.ModeParallel, true},
 		{"hex unchanged", commitment.VariantHexPatriciaTrie, (*v2.HexPatriciaHashed)(nil), commitment.ModeDirect, false},
+		{"bin", commitment.VariantBinPatriciaTrie, (*pbt.CommitmentTrie)(nil), commitment.ModeDirect, false},
 		{"v3", commitment.VariantCommitmentV3, (*v3.Trie)(nil), commitment.ModeCollect, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

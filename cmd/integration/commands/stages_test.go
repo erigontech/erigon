@@ -229,3 +229,8 @@ func TestCompareStatesReturnsDBOpenError(t *testing.T) {
 	require.Error(t, compareStates(t.Context(), notDir, notDir))
 	require.Error(t, compareBucketBetweenDatabases(t.Context(), notDir, notDir, kv.TxLookup))
 }
+
+func TestValidateStageExecUnwindRejectsWraparound(t *testing.T) {
+	require.ErrorContains(t, validateStageExecUnwind(0, 1), "cannot unwind 1 blocks from execution progress 0")
+	require.NoError(t, validateStageExecUnwind(5, 5))
+}

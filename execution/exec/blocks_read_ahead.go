@@ -557,7 +557,8 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 	})
 	var group sync.WaitGroup
 	var trieErr, stateErr error
-	hexWarmups := balHexTrieWarmups(execctx.PickTrieVariant())
+	variant := execctx.PickTrieVariant()
+	hexWarmups := variant != commitment.VariantBinPatriciaTrie && balHexTrieWarmups(variant)
 	if dbg.TrieBALWarmupers > 0 && hexWarmups {
 		group.Go(func() {
 			trieErr = warmBALCommitment(ctx, db, trieKeys(), dbg.TrieBALWarmupers)
@@ -565,13 +566,15 @@ func (bra *BlockReadAheader) warmBAL(ctx context.Context, db kv.RoDB, bal types.
 	}
 	var cold coldState
 	if mmap.NewProbe() != nil {
-		prefetchTrie := prefetchBALCommitment
-		if !hexWarmups {
-			prefetchTrie = prefetchBALCommitmentV3
+		if variant != commitment.VariantBinPatriciaTrie {
+			prefetchTrie := prefetchBALCommitment
+			if !hexWarmups {
+				prefetchTrie = prefetchBALCommitmentV3
+			}
+			group.Go(func() {
+				prefetchTrie(ctx, db, trieKeys())
+			})
 		}
-		group.Go(func() {
-			prefetchTrie(ctx, db, trieKeys())
-		})
 		cold = stateKeysCold(ctx, db, bal)
 	}
 	group.Go(func() {

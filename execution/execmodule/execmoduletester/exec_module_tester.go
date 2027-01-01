@@ -179,9 +179,15 @@ type ExecModuleTester struct {
 	ReceiptsReader *receipts.Generator
 	posStagedSync  *stagedsync.Sync
 	bgComponentsEg errgroup.Group
+	closeOnce      sync.Once
+	ownsDataDir    bool
 }
 
 func (emt *ExecModuleTester) Close() {
+	emt.closeOnce.Do(emt.close)
+}
+
+func (emt *ExecModuleTester) close() {
 	emt.Cancel()
 	err := emt.bgComponentsEg.Wait()
 	if emt.blockRetire != nil {
@@ -205,7 +211,7 @@ func (emt *ExecModuleTester) Close() {
 	if emt.ExecModule != nil {
 		emt.ExecModule.Close()
 	}
-	if emt.tb == nil && emt.Dirs.DataDir != "" {
+	if emt.ownsDataDir && emt.Dirs.DataDir != "" {
 		_ = dir.RemoveAll(emt.Dirs.DataDir)
 	}
 	if err != nil && emt.tb != nil {
@@ -397,6 +403,30 @@ func WithEnableDomain(domain kv.Domain) Option {
 	}
 }
 
+func WithoutAutomaticStateSnapshots() Option {
+	return func(opts *options) {
+		opts.noAutomaticStateSnapshots = true
+	}
+}
+
+func WithExistingDataDir(dirs datadir.Dirs) Option {
+	return func(opts *options) {
+		opts.existingDirs = &dirs
+	}
+}
+
+func WithoutGenesisCommit() Option {
+	return func(opts *options) {
+		opts.skipGenesisCommit = true
+	}
+}
+
+func WithDataDir(dirs datadir.Dirs) Option {
+	return func(opts *options) {
+		opts.dataDirs = &dirs
+	}
+}
+
 func WithChainConfig(cfg *chain.Config) Option {
 	return func(opts *options) {
 		opts.chainConfig = cfg
@@ -491,32 +521,36 @@ func WithDefaultStateCacheBudget() Option {
 }
 
 type options struct {
-	executionFaults          *chaos_monkey.Faults
-	defaultStateCacheBudget  bool
-	executionPathReporter    func(ethconfig.BlockExecutionPath)
-	stepSize                 *uint64
-	e2RetireStep             *uint64
-	genesis                  *types.Genesis
-	chainConfig              *chain.Config
-	key                      *ecdsa.PrivateKey
-	engine                   rules.Engine
-	pruneMode                *prune.Mode
-	withTxPool               bool
-	enableDomains            []kv.Domain
-	fcuBackgroundPrune       bool
-	parallelStateFlushing    bool
-	alwaysGenerateChangesets *bool
-	maxReorgDepth            *uint64
-	loopBlockLimit           uint
-	batchSize                datasize.ByteSize
-	slowBlockThreshold       *time.Duration
-	execWorkerCount          int
-	sentryProtocol           uint
-	stateTransitionObserver  execmodule.StateTransitionObserver
-	skipSystemContracts      bool
-	wrapBlockReader          func(dbservices.FullBlockReader) dbservices.FullBlockReader
-	wrapExecModuleDB         func(kv.TemporalRwDB) kv.TemporalRwDB
-	wrapStateChangeConsumer  func(shards.StateChangeConsumer) shards.StateChangeConsumer
+	executionFaults           *chaos_monkey.Faults
+	defaultStateCacheBudget   bool
+	executionPathReporter     func(ethconfig.BlockExecutionPath)
+	stepSize                  *uint64
+	e2RetireStep              *uint64
+	genesis                   *types.Genesis
+	chainConfig               *chain.Config
+	key                       *ecdsa.PrivateKey
+	engine                    rules.Engine
+	pruneMode                 *prune.Mode
+	withTxPool                bool
+	enableDomains             []kv.Domain
+	fcuBackgroundPrune        bool
+	parallelStateFlushing     bool
+	alwaysGenerateChangesets  *bool
+	maxReorgDepth             *uint64
+	loopBlockLimit            uint
+	batchSize                 datasize.ByteSize
+	slowBlockThreshold        *time.Duration
+	execWorkerCount           int
+	sentryProtocol            uint
+	stateTransitionObserver   execmodule.StateTransitionObserver
+	existingDirs              *datadir.Dirs
+	dataDirs                  *datadir.Dirs
+	skipGenesisCommit         bool
+	noAutomaticStateSnapshots bool
+	skipSystemContracts       bool
+	wrapBlockReader           func(dbservices.FullBlockReader) dbservices.FullBlockReader
+	wrapExecModuleDB          func(kv.TemporalRwDB) kv.TemporalRwDB
+	wrapStateChangeConsumer   func(shards.StateChangeConsumer) shards.StateChangeConsumer
 }
 
 func applyOptions(opts []Option) options {
@@ -612,11 +646,24 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	engine := opt.engine
 	pruneMode := *opt.pruneMode
 	withTxPool := opt.withTxPool
-	tmpdir, err := os.MkdirTemp("", "mock-sentry-*")
-	if err != nil {
-		panic(err)
+	var err error
+	var tmpdir string
+	var dirs datadir.Dirs
+	ownsDataDir := false
+	switch {
+	case opt.existingDirs != nil:
+		dirs = *opt.existingDirs
+	case opt.dataDirs != nil:
+		dirs = *opt.dataDirs
+	default:
+		tmpdir, err = os.MkdirTemp("", "mock-sentry-*")
+		if err != nil {
+			panic(err)
+		}
+		dirs = datadir.New(tmpdir)
+		ownsDataDir = true
 	}
-	if tb != nil {
+	if tb != nil && ownsDataDir {
 		// we can't use tb.TempDir() here because some tests produce names long
 		// enough to cause 'file name too long' errors when reused as paths
 		tb.Cleanup(func() {
@@ -624,7 +671,6 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		})
 	}
 	ctrl := gomock.NewController(tb)
-	dirs := datadir.New(tmpdir)
 
 	cfg := ethconfig.Defaults
 	cfg.StateStream = true
@@ -686,10 +732,16 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 		ctx = chaos_monkey.WithFaults(ctx, *opt.executionFaults)
 	}
 	var dbOpts []temporaltest.Option
+	if !ownsDataDir {
+		dbOpts = append(dbOpts, temporaltest.WithOpenExisting())
+	}
 	if opt.stepSize != nil {
 		dbOpts = append(dbOpts, temporaltest.WithStepSize(*opt.stepSize))
 	}
 	db := temporaltest.NewTestDB(tb, dirs, dbOpts...)
+	if opt.noAutomaticStateSnapshots {
+		db.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).SetProduceMod(false)
+	}
 
 	// Enable domains before any background goroutines start (e.g. InsertChain
 	// spawns a pipeline that calls agg.OpenFolder concurrently).
@@ -718,6 +770,7 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 
 	mock := &ExecModuleTester{
 		Ctx: ctx, Cancel: ctxCancel, DB: db,
+		ownsDataDir:        ownsDataDir,
 		tb:                 tb,
 		Log:                logger,
 		Dirs:               dirs,
@@ -743,7 +796,15 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	}
 
 	// Committed genesis will be shared between download and mock sentry
-	_, mock.Genesis, err = genesiswrite.CommitGenesisBlock(mock.DB, gspec, "", datadir.New(tmpdir), mock.Log)
+	if opt.skipGenesisCommit {
+		var genesisState *state.TransactionState
+		mock.Genesis, genesisState, err = genesiswrite.GenesisToBlock(gspec)
+		if genesisState != nil {
+			genesisState.Close()
+		}
+	} else {
+		_, mock.Genesis, err = genesiswrite.CommitGenesisBlock(mock.DB, gspec, "", dirs, mock.Log)
+	}
 	var compatErr *chain.ConfigCompatError
 	if err != nil && !errors.As(err, &compatErr) {
 		if tb != nil {
@@ -997,14 +1058,15 @@ func New(tb testing.TB, opts ...Option) *ExecModuleTester {
 	})
 	mock.StreamWg.Wait()
 
-	// app expecting that genesis will always be in db
-	c := &blockgen.ChainPack{
-		Headers:  []*types.Header{mock.Genesis.HeaderNoCopy()},
-		Blocks:   []*types.Block{mock.Genesis},
-		TopBlock: mock.Genesis,
-	}
-	if err = mock.InsertChain(c); err != nil {
-		tb.Fatal(err)
+	if opt.existingDirs == nil {
+		c := &blockgen.ChainPack{
+			Headers:  []*types.Header{mock.Genesis.HeaderNoCopy()},
+			Blocks:   []*types.Block{mock.Genesis},
+			TopBlock: mock.Genesis,
+		}
+		if err = mock.InsertChain(c); err != nil {
+			tb.Fatal(err)
+		}
 	}
 	if withTxPool {
 		mock.waitForTxPoolStartup(5 * time.Second)

@@ -173,6 +173,67 @@ func (cfg ExecuteBlockCfg) WithAuthor(author accounts.Address) ExecuteBlockCfg {
 
 var ErrTooDeepUnwind = errors.New("too deep unwind")
 
+func checkUnwindConversionPoint(dirs datadir.Dirs, requested uint64, kind kv.ConversionFloorKind) error {
+	conversionBlock, conversionTxNum, ok, err := kv.ReadConversionPoint(dirs)
+	if err != nil {
+		return err
+	}
+	tooDeep := ok && ((kind == kv.ConversionFloorTx && requested <= conversionTxNum) || (kind == kv.ConversionFloorBlock && requested < conversionBlock))
+	if tooDeep {
+		return fmt.Errorf("%w: %w", ErrTooDeepUnwind, kv.NewConversionFloorError(conversionBlock, conversionTxNum, requested, kind))
+	}
+	return nil
+}
+
+func stoppedHexShadowUnwindError(unwindPoint, activationBlock uint64) error {
+	if unwindPoint >= activationBlock {
+		return nil
+	}
+	return fmt.Errorf("%w: hex commitment shadow stopped at activation block %d", ErrTooDeepUnwind, activationBlock)
+}
+
+func checkStoppedHexShadowUnwind(ctx context.Context, tx kv.TemporalTx, br dbservices.FullBlockReader, config *chain.Config, currentBlock, unwindPoint uint64) error {
+	if config == nil || config.BinaryTrieTime == nil || br == nil {
+		return nil
+	}
+	stopped, err := rawdb.ReadCommitmentDomainStopped(tx, kv.CommitmentDomain)
+	if err != nil {
+		return err
+	}
+	if provider, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok {
+		stopped = stopped || provider.CommitmentDomainStopped(kv.CommitmentDomain)
+	}
+	if !stopped {
+		return nil
+	}
+	head, err := br.HeaderByNumber(ctx, tx, currentBlock)
+	if err != nil || head == nil || !config.IsBinaryTrie(head.Time) {
+		return err
+	}
+	activationBlock, found, err := binaryTrieActivationBlock(ctx, tx, br, config, currentBlock)
+	if err != nil || !found {
+		return err
+	}
+	return stoppedHexShadowUnwindError(unwindPoint, activationBlock)
+}
+
+func binaryTrieActivationBlock(ctx context.Context, tx kv.TemporalTx, br dbservices.FullBlockReader, config *chain.Config, binaryBlock uint64) (uint64, bool, error) {
+	low, high, found := uint64(0), binaryBlock, true
+	for low < high {
+		middle := low + (high-low)/2
+		header, err := br.HeaderByNumber(ctx, tx, middle)
+		if err != nil {
+			return 0, false, err
+		}
+		if header == nil || config.IsBinaryTrie(header.Time) {
+			high, found = middle, header != nil
+		} else {
+			low = middle + 1
+		}
+	}
+	return low, found, nil
+}
+
 // topDiffsetHash returns the canonical hash at blockNum, or else the only hash with a
 // diffset there.
 func topDiffsetHash(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.FullBlockReader, doms *execctx.SharedDomains, blockNum uint64) (common.Hash, error) {
@@ -543,12 +604,18 @@ func unwindDomsToBlock(ctx context.Context, rwTx kv.TemporalRwTx, br dbservices.
 	if err != nil {
 		return 0, err
 	}
+	if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), txNum, kv.ConversionFloorTx); err != nil {
+		return 0, err
+	}
 	doms.Unwind(txNum, changeset) // drops [txNum, ∞)
 	doms.SetTxNum(txNum)
 	return txNum, nil
 }
 
 func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDomains, rwTx kv.TemporalRwTx, ctx context.Context, cfg ExecuteBlockCfg, logger log.Logger) (err error) {
+	if err := checkStoppedHexShadowUnwind(ctx, rwTx, cfg.blockReader, cfg.chainConfig, s.BlockNumber, u.UnwindPoint); err != nil {
+		return err
+	}
 	if u.UnwindPoint >= s.BlockNumber {
 		// Disk holds nothing above s.BlockNumber, but the in-RAM overlay may.
 
@@ -574,6 +641,9 @@ func UnwindExecutionStage(u *UnwindState, s *StageState, doms *execctx.SharedDom
 		return err
 	}
 	if !ok {
+		if err := checkUnwindConversionPoint(rwTx.Debug().Dirs(), u.UnwindPoint, kv.ConversionFloorBlock); err != nil {
+			return err
+		}
 		return fmt.Errorf("%w: %d < %d", ErrTooDeepUnwind, u.UnwindPoint, unwindToLimit)
 	}
 
@@ -778,7 +848,7 @@ func producesStateFiles(blockReader dbservices.FullBlockReader) bool {
 
 // blocksInFilesEnd is the block after the last block in the visible state files.
 func blocksInFilesEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbservices.FullBlockReader) (uint64, error) {
-	filesEnd := tx.Debug().TxNumsInFiles(kv.StateDomains...)
+	filesEnd := tx.Debug().TxNumsInFiles(kv.StateDomains(canonicalCommitmentDomain(tx))...)
 	if filesEnd == 0 {
 		return 0, nil
 	}
@@ -812,7 +882,7 @@ func collatableStepsEnd(ctx context.Context, tx kv.TemporalTx, blockReader dbser
 	}
 	stepSize := tx.Debug().StepSize()
 	stepsEnd := (collateToTxNum + 1) / stepSize * stepSize
-	if stepsEnd <= tx.Debug().TxNumsInFiles(kv.StateDomains...) {
+	if stepsEnd <= tx.Debug().TxNumsInFiles(kv.StateDomains(canonicalCommitmentDomain(tx))...) {
 		return end, nil
 	}
 	lastBlock, ok, err := txNumsReader.FindBlockNum(ctx, tx, stepsEnd-1)
@@ -852,8 +922,9 @@ func historyRetireCutoffs(ctx context.Context, tx kv.Tx, blockReader dbservices.
 	return kv.RetireCutoffs{
 		Default: historyTxNum,
 		PerDomain: map[kv.Domain]uint64{
-			kv.CommitmentDomain: commitmentTxNum,
-			kv.RCacheDomain:     rcacheTxNum,
+			kv.CommitmentDomain:    commitmentTxNum,
+			kv.CommitmentBinDomain: commitmentTxNum,
+			kv.RCacheDomain:        rcacheTxNum,
 		},
 	}, nil
 }

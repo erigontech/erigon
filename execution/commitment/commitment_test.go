@@ -19,6 +19,7 @@ package commitment
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"slices"
 	"strconv"
 	"sync"
@@ -32,6 +33,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/empty"
+	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
 )
@@ -935,4 +937,38 @@ func TestParallelPatriciaHashedSkeletonParseTrieVariant(t *testing.T) {
 	assert.Equal(t, VariantHexPatriciaTrie, ParseTrieVariant("hex"))
 	assert.Equal(t, VariantHexPatriciaTrie, ParseTrieVariant("nonsense"))
 	assert.Equal(t, VariantCommitmentV3, ParseTrieVariant("v3"))
+}
+
+func TestUpdateDecodeRefusesOversizedStorage(t *testing.T) {
+	t.Parallel()
+
+	for _, storageLen := range []uint64{uint64(length.Hash) + 1, 200} {
+		buf := []byte{byte(StorageUpdate)}
+		buf = binary.AppendUvarint(buf, storageLen)
+		buf = append(buf, bytes.Repeat([]byte{0xAA}, int(storageLen))...)
+
+		var u Update
+		_, err := u.Decode(buf, 0)
+		require.Error(t, err, "storage len %d", storageLen)
+	}
+}
+
+func TestUpdatesPlainKeys_AllModes(t *testing.T) {
+	t.Parallel()
+
+	keys := []string{"account-a", "storage-a", "deleted"}
+	for _, mode := range []Mode{ModeUpdate, ModeDirect, ModeParallel} {
+		updates := NewUpdates(mode, t.TempDir(), keyHasherNoop)
+		t.Cleanup(updates.Close)
+		for _, key := range keys {
+			updates.TouchPlainKey(key, []byte("value"), updates.TouchStorage)
+		}
+		updates.TouchPlainKey("deleted", nil, updates.TouchStorage)
+
+		require.Equal(t, map[string]struct{}{
+			"account-a": {},
+			"storage-a": {},
+			"deleted":   {},
+		}, updates.PlainKeys())
+	}
 }

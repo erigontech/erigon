@@ -72,7 +72,7 @@ func (at *AggregatorRoTx) Retire(cutoffs kv.RetireCutoffs) (retiredCount int, er
 	// Select over visible files (no lock — at.d/at.iis are the pinned visible generation).
 	var aged []agedFiles
 	for _, dt := range at.d {
-		if !dt.d.Enabled || dt.d.SnapshotsDisabled || dt.d.HistoryDisabled {
+		if dt == nil || !dt.d.Enabled || dt.d.SnapshotsDisabled || dt.d.HistoryDisabled {
 			continue
 		}
 		cutoffTxNum := cutoffs.Default

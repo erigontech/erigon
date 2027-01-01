@@ -138,7 +138,7 @@ func TestSimulationSkipsDisabledCommitmentHistory(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		t.Run(fmt.Sprintf("commitment_history_%t", enabled), func(t *testing.T) {
 			sim := simulator{txNumReader: apis.eth._txNumReader, commitmentHistory: enabled}
-			reader, _, _, err := sim.newStateReaderForBlock(t.Context(), view, nil, chainInfo.old.num, nil, false)
+			reader, _, _, err := sim.newStateReaderForBlock(t.Context(), view, nil, chainInfo.old.num, 0, nil, false)
 			if enabled {
 				require.ErrorIs(t, err, wantErr)
 			} else {
@@ -1586,7 +1586,7 @@ func TestComputeSimulatedStateRootWithoutCommitmentHistory(t *testing.T) {
 					t.Fatalf("state-history commitment was computed on a frozen chain: %v", r)
 				}
 			}()
-			sim := &simulator{blockReader: observedFrozenBlocks{frozen: tc.frozen, observed: tc.observed}}
+			sim := &simulator{chainConfig: &chain.Config{}, blockReader: observedFrozenBlocks{frozen: tc.frozen, observed: tc.observed}}
 			block := types.NewBlockWithHeader(&types.Header{Number: *uint256.NewInt(1)}, nil)
 
 			err := sim.computeSimulatedStateRoot(context.Background(), nil, nil, &SimulatedBlock{}, block, 0, 0, nil, nil, false)

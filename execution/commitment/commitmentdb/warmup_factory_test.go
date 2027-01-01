@@ -392,7 +392,7 @@ func TestConcurrentTrieContextV2DrainsWorkerBranches(t *testing.T) {
 	}
 
 	putter := &fakePutDel{}
-	_, err := sdc.computeCommitment(t.Context(), &snapshotTx{viewID: 7}, false, 0, 42, "", nil, putter)
+	_, err := sdc.computeCommitment(t.Context(), &snapshotTx{viewID: 7}, false, 0, 42, "", nil, putter, nil, nil)
 	require.NoError(t, err)
 	require.Positive(t, db.opens.Load())
 	require.Len(t, putter.puts, 1)

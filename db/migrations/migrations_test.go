@@ -489,6 +489,7 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 			{kv.TblAccountVals, []byte("addr-2"), step(2)},                        // deleted account
 			{kv.TblCodeVals, row([]byte("addr-1"), step(2)), []byte("code")},
 			{kv.TblCodeVals, row([]byte("addr-2"), step(1)), []byte{}},
+			{kv.TblCommitmentBinVals, []byte("branch"), row(step(2), []byte("value"))},
 		} {
 			if err := tx.Put(r.table, r.k, r.v); err != nil {
 				return err
@@ -515,7 +516,7 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 		require.NoError(t, migrator.StampVersion(db, ""))
 		got := map[string][]string{}
 		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-			for _, table := range []string{kv.TblAccountVals, kv.TblCodeVals} {
+			for _, table := range []string{kv.TblAccountVals, kv.TblCodeVals, kv.TblCommitmentBinVals} {
 				if err := tx.ForEach(table, nil, func(k, v []byte) error {
 					got[table] = append(got[table], fmt.Sprintf("%d %s=%s", ^binary.BigEndian.Uint64(k), k[8:], v))
 					return nil
@@ -526,12 +527,13 @@ func testApplyMovesDomainValsStepToFront(t *testing.T, versioned bool) {
 			return nil
 		}))
 		require.Equal(t, map[string][]string{
-			kv.TblAccountVals: {"2 addr-1=new", "2 addr-2=", "1 addr-1=old"},
-			kv.TblCodeVals:    {"2 addr-1=code", "1 addr-2="},
+			kv.TblAccountVals:       {"2 addr-1=new", "2 addr-2=", "1 addr-1=old"},
+			kv.TblCodeVals:          {"2 addr-1=code", "1 addr-2="},
+			kv.TblCommitmentBinVals: {"2 branch=value"},
 		}, got)
 		db.Close()
 		db = opts.MustOpen()
-		for _, table := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblReceiptVals} {
+		for _, table := range []string{kv.TblAccountVals, kv.TblStorageVals, kv.TblCommitmentVals, kv.TblCommitmentBinVals, kv.TblReceiptVals} {
 			require.Zero(t, db.AllTables()[table].Flags&kv.DupSort, table)
 		}
 	}

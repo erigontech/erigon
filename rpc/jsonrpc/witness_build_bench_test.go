@@ -113,7 +113,7 @@ func witnessBenchBuildBlock(b *testing.B, ctx context.Context, run *witnessBench
 	at := rpc.BlockNumberOrHash{BlockNumber: &blockNumber}
 	switch method {
 	case "legacy", "canonical":
-		result, err := debugAPI.ExecutionWitness(ctx, at, &method)
+		result, err := debugAPI.ExecutionWitness(ctx, at, &method, nil)
 		if err != nil {
 			b.Fatal(err)
 		}

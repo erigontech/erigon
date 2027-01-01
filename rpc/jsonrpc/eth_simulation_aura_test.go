@@ -740,7 +740,7 @@ func TestExecutionWitnessAuRa(t *testing.T) {
 			block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(uint64(i)/2 + 1))
 			g.Go(func() (err error) {
 				if i%2 == 0 {
-					results[i], err = debugAPI.ExecutionWitness(t.Context(), block, nil)
+					results[i], err = debugAPI.ExecutionWitness(t.Context(), block, nil, nil)
 				} else {
 					results[i], err = ethAPI.GetWitness(t.Context(), block)
 				}
@@ -942,7 +942,7 @@ func TestExecutionWitnessAuRaGenesis(t *testing.T) {
 	c := newAuRaChain(t, []common.Address{a}, contractSet{2, []common.Address{a}})
 	base := newBaseApiForTest(c.m)
 	base._engine = merge.New(c.newEngine(t))
-	result, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(0), nil)
+	result, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(0), nil, nil)
 	require.NoError(t, err)
 	require.True(t, slices.ContainsFunc(result.State, func(node hexutil.Bytes) bool { return crypto.Keccak256Hash(node) == c.head.Root }))
 }
@@ -987,7 +987,7 @@ func (c *auraChain) witness(engine *aura.AuRa, number uint64) (string, error) {
 
 func (c *auraChain) witnessOn(base *BaseAPI, number uint64) (string, error) {
 	block := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(number))
-	debugWitness, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(context.Background(), block, nil)
+	debugWitness, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(context.Background(), block, nil, nil)
 	if err != nil {
 		return "", err
 	}
@@ -1011,7 +1011,7 @@ func TestExecutionWitnessAuRaPrunedHistory(t *testing.T) {
 	base._engine = merge.New(c.engine)
 	base._pruneMode.Store(&prune.Mode{Initialised: true, History: prune.Distance(2), Blocks: prune.KeepAllBlocksPruneMode})
 	block := rpc.BlockNumberOrHashWithNumber(4)
-	_, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(t.Context(), block, nil)
+	_, err := NewPrivateDebugAPI(base, c.m.DB, nil, &rpccfg.DebugApiConfig{}).ExecutionWitness(t.Context(), block, nil, nil)
 	require.ErrorIs(t, err, state.ErrPruned)
 	_, err = newEthApiForTest(base, c.m.DB, nil, nil).GetWitness(t.Context(), block)
 	require.ErrorIs(t, err, state.ErrPruned)
@@ -1098,7 +1098,7 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 	block := rpc.BlockNumberOrHashWithNumber(4)
 	rebuilt, waited := make(chan error, 1), make(chan error, 1)
 	go func() {
-		_, err := api.ExecutionWitness(context.WithValue(t.Context(), marked{}, true), block, nil)
+		_, err := api.ExecutionWitness(context.WithValue(t.Context(), marked{}, true), block, nil, nil)
 		rebuilt <- err
 	}()
 	free := sync.OnceFunc(func() { close(release) })
@@ -1109,7 +1109,7 @@ func TestExecutionWitnessAuRaWaitEndsWithRequest(t *testing.T) {
 		t.Fatal("the first request did not start to rebuild")
 	}
 	go func() {
-		_, err := api.ExecutionWitness(ctx, block, nil)
+		_, err := api.ExecutionWitness(ctx, block, nil, nil)
 		waited <- err
 	}()
 	select {

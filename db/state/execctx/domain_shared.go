@@ -227,7 +227,8 @@ func IsDomainAheadOfBlocks(ctx context.Context, tx kv.TemporalRwTx, logger log.L
 }
 
 type SharedDomains struct {
-	sdCtx *commitmentdb.SharedDomainsCommitmentContext
+	sdCtx          *commitmentdb.SharedDomainsCommitmentContext
+	commitmentCtxs [2]*commitmentdb.SharedDomainsCommitmentContext
 
 	stepSize uint64
 
@@ -318,6 +319,17 @@ type SharedDomains struct {
 	adaptivePinController *branchcache.AdaptivePinController
 }
 
+func (sd *SharedDomains) commitmentDomainValue() kv.Domain {
+	if sd.sdCtx == nil {
+		return kv.CommitmentDomain
+	}
+	return sd.sdCtx.CommitmentDomain()
+}
+
+func (sd *SharedDomains) HasSharedBranchCacheFor(domain kv.Domain) bool {
+	return domain == kv.CommitmentDomain && sd.branchCache != nil
+}
+
 // cacheUnwindState records the lowest boundary that the next durable cache
 // publication must invalidate. It is separate from mem-batch changesets
 // because an unwind without changesets must still revoke cache entries;
@@ -334,7 +346,12 @@ type cacheUnwindState struct {
 // entry points instead of leaving Variant unset and relying on an implicit
 // fallback inside the trie constructor.
 func PickTrieVariant() commitment.TrieVariant {
-	if statecfg.ExperimentalCommitmentV3 {
+	switch {
+	// Bin is a persisted whole-datadir property, so it wins over the runtime
+	// experiment (the settings resolver refuses the combination outright).
+	case statecfg.ExperimentalBinCommitment:
+		return commitment.VariantBinPatriciaTrie
+	case statecfg.ExperimentalCommitmentV3:
 		return commitment.VariantCommitmentV3
 	}
 	return commitment.VariantParallelHexPatricia
@@ -349,10 +366,54 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 	for _, opt := range opts {
 		opt(&o)
 	}
-	if o.trieCfg.Variant == commitment.VariantCommitmentV3 {
+	commitmentDomains := []kv.Domain{kv.CommitmentDomain}
+	if p, ok := tx.AggTx().(interface{ CommitmentDomains() []kv.Domain }); ok {
+		commitmentDomains = p.CommitmentDomains()
+	} else if o.trieCfg.Variant == commitment.VariantBinPatriciaTrie {
+		commitmentDomains = []kv.Domain{kv.CommitmentBinDomain}
+	}
+	if o.pbinOnly {
+		if !slices.Contains(commitmentDomains, kv.CommitmentBinDomain) {
+			return nil, fmt.Errorf("commitment domain %s is not registered", kv.CommitmentBinDomain)
+		}
+		commitmentDomains = []kv.Domain{kv.CommitmentBinDomain}
+		o.trieCfg.Variant = commitment.VariantBinPatriciaTrie
+	}
+	if o.hexCommitmentOnly {
+		if len(commitmentDomains) == 1 && (statecfg.ExperimentalBinCommitment || o.trieCfg.Variant == commitment.VariantBinPatriciaTrie) {
+			return nil, ErrBinCommitmentUnsupported
+		}
+		commitmentDomains = []kv.Domain{kv.CommitmentDomain}
+	}
+	if o.hexCommitmentOnly || len(commitmentDomains) > 1 && o.trieCfg.Variant == commitment.VariantBinPatriciaTrie {
+		o.trieCfg.Variant = commitment.VariantHexPatriciaTrie
+		if statecfg.ExperimentalCommitmentV3 {
+			o.trieCfg.Variant = commitment.VariantCommitmentV3
+		}
+	}
+	if len(commitmentDomains) > 1 && o.trieCfg.Variant != commitment.VariantCommitmentV3 {
+		return nil, ErrHexBinRequiresV3
+	}
+	commitmentDomain := commitmentDomains[0]
+	if o.commitmentDomain != nil {
+		requestedDomain := *o.commitmentDomain
+		if requestedDomain == kv.CommitmentBinDomain && o.trieCfg.Variant == commitment.VariantBinPatriciaTrie && !slices.Contains(commitmentDomains, requestedDomain) {
+			requestedDomain = kv.CommitmentDomain
+		}
+		if !slices.Contains(commitmentDomains, requestedDomain) {
+			return nil, fmt.Errorf("commitment domain %s is not registered", *o.commitmentDomain)
+		}
+		commitmentDomain = requestedDomain
+	}
+	if o.commitmentDomainOnly {
+		commitmentDomains = []kv.Domain{commitmentDomain}
+		if commitmentDomain == kv.CommitmentBinDomain {
+			o.trieCfg.Variant = commitment.VariantBinPatriciaTrie
+		}
+	}
+	if o.trieCfg.Variant == commitment.VariantCommitmentV3 || o.trieCfg.Variant == commitment.VariantBinPatriciaTrie {
 		o.useSharedBranchCache = false
 	}
-	trieCfg := o.trieCfg
 
 	generationTx := kv.UnderlyingTx(tx)
 	if generationTx == nil {
@@ -371,7 +432,7 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 		baseTxWritable:   kv.UnderlyingTxIsWritable(generationTx),
 		baseStateVersion: stateVersion,
 		localCacheUnwind: o.localCacheUnwind,
-		commitmentV3:     trieCfg.Variant == commitment.VariantCommitmentV3,
+		commitmentV3:     o.trieCfg.Variant == commitment.VariantCommitmentV3,
 	}
 
 	if o.mem != nil {
@@ -395,7 +456,20 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 	if p, ok := tx.AggTx().(kvmetrics.MetricsCollectorProvider); ok {
 		sd.collector = p.MetricsCollector()
 	}
-	sd.sdCtx = commitmentdb.NewSharedDomainsCommitmentContext(sd, commitment.ModeDirect, tx.Debug().Dirs().Tmp, trieCfg)
+	for i, domain := range commitmentDomains {
+		cfg := o.trieCfg
+		if domain == kv.CommitmentBinDomain {
+			cfg.Variant = commitment.VariantBinPatriciaTrie
+		}
+		ctx, err := commitmentdb.NewSharedDomainsCommitmentContext(sd, domain, commitment.ModeDirect, tx.Debug().Dirs().Tmp, cfg)
+		if err != nil {
+			return nil, err
+		}
+		sd.commitmentCtxs[i] = ctx
+		if domain == commitmentDomain {
+			sd.sdCtx = ctx
+		}
+	}
 
 	// The pin controller is aggregator-scoped (co-located with branchCache) so pin
 	// residency ages by block-access recency across all SharedDomains, not per-SD.
@@ -407,6 +481,10 @@ func NewSharedDomains(ctx context.Context, tx kv.TemporalTx, logger log.Logger, 
 	// bare sdCtx call would not.
 	if o.paraTrieDB != nil {
 		sd.EnableParaTrieDB(o.paraTrieDB)
+	}
+
+	if o.skipCommitmentSeek {
+		return sd, nil
 	}
 
 	_, blockNum, err := sd.SeekCommitment(ctx, tx)
@@ -536,6 +614,9 @@ func (sd *SharedDomains) FlushPendingUpdatesWithoutChangeset(tx kv.TemporalTx) e
 		return nil
 	}
 	defer upd.Clear()
+	if p, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok && p.CommitmentDomainStopped(sd.commitmentDomainValue()) {
+		return nil
+	}
 	return sd.applyPendingUpdate(tx, upd, nil)
 }
 
@@ -544,7 +625,7 @@ func (sd *SharedDomains) applyPendingUpdate(tx kv.TemporalTx, upd *commitment.Pe
 		return sd.PutCommitmentBranches(tx, upd.Deltas, upd.TxNum, diff)
 	}
 	putBranch := func(prefix, data, prevData []byte) error {
-		return sd.DomainPutCommitmentDiff(tx, prefix, data, upd.TxNum, prevData, diff)
+		return sd.DomainPutCommitmentDiff(sd.commitmentDomainValue(), tx, prefix, data, upd.TxNum, prevData, diff)
 	}
 	_, err := commitment.ApplyDeferredBranchUpdates(upd.Deferred, runtime.NumCPU(), putBranch, upd.Metrics)
 	return err
@@ -552,11 +633,12 @@ func (sd *SharedDomains) applyPendingUpdate(tx kv.TemporalTx, upd *commitment.Pe
 
 func (sd *SharedDomains) PutCommitmentBranches(roTx kv.TemporalTx, parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error {
 	if batch, ok := sd.mem.(commitmentBranchBatchWriter); ok {
-		return batch.PutOwnedCommitmentBranches(parts, txNum, diff)
+		domain := sd.commitmentDomainValue()
+		return batch.PutOwnedCommitmentBranches(domain, parts, txNum, diff)
 	}
 	for _, part := range parts {
 		for i := range part {
-			if err := sd.DomainPutCommitmentDiff(roTx, part[i].Key, part[i].Data, txNum, part[i].Prev, diff); err != nil {
+			if err := sd.DomainPutCommitmentDiff(sd.commitmentDomainValue(), roTx, part[i].Key, part[i].Data, txNum, part[i].Prev, diff); err != nil {
 				return err
 			}
 		}
@@ -570,6 +652,9 @@ func (sd *SharedDomains) flushPendingUpdates(tx kv.TemporalTx, lockHeld bool) er
 		return nil
 	}
 	defer upd.Clear()
+	if p, ok := tx.AggTx().(interface{ CommitmentDomainStopped(kv.Domain) bool }); ok && p.CommitmentDomainStopped(sd.commitmentDomainValue()) {
+		return nil
+	}
 
 	if switcher, ok := sd.mem.(changesetSwitcher); ok {
 		// Hash-aware lookup when the pending update carries a BlockHash. This
@@ -587,7 +672,7 @@ func (sd *SharedDomains) flushPendingUpdates(tx kv.TemporalTx, lockHeld bool) er
 		if cs != nil {
 			// Writing into the changeset's own diff leaves the commitment writer's
 			// diff alone, so the apply fold's changeset binds do not wait on the flush.
-			return sd.applyPendingUpdate(tx, upd, &cs.Diffs[kv.CommitmentDomain])
+			return sd.applyPendingUpdate(tx, upd, &cs.Diffs[sd.commitmentDomainValue()])
 		}
 	}
 
@@ -596,7 +681,7 @@ func (sd *SharedDomains) flushPendingUpdates(tx kv.TemporalTx, lockHeld bool) er
 		sd.changesetMu.Lock()
 		defer sd.changesetMu.Unlock()
 	}
-	return sd.applyPendingUpdate(tx, upd, sd.mem.(commitmentDiffSwapper).CommitmentDiff())
+	return sd.applyPendingUpdate(tx, upd, sd.mem.(commitmentDiffSwapper).CommitmentDiff(sd.commitmentDomainValue()))
 }
 
 // AsStateGetter returns an execution-aware getter with optimized code reads.
@@ -718,7 +803,7 @@ func (sd *SharedDomains) getChangesetAccumulatorLocked() *changeset.StateChangeS
 // silently drops the explicit diff and records into whatever
 // SetChangesetAccumulator last installed.
 type commitmentBranchDiffWriter interface {
-	PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error
+	PutCommitmentBranchDiff(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error
 }
 
 // DomainPutCommitmentDiff is DomainPut(kv.CommitmentDomain, ...) with an
@@ -726,23 +811,33 @@ type commitmentBranchDiffWriter interface {
 // recently installed on the commitment writer. The commitment domain has
 // exactly one writer (the parallel commitment calculator), so this needs no
 // lock to stay race-free — see TemporalMemBatch.PutCommitmentBranchDiff.
-func (sd *SharedDomains) DomainPutCommitmentDiff(roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, diff *kv.DomainDiff) error {
+func (sd *SharedDomains) DomainPutCommitmentDiff(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, diff *kv.DomainDiff) error {
 	if v == nil {
 		return errors.New("DomainPutCommitmentDiff: trying to put nil value, not allowed")
 	}
 	ks := string(k)
-	prevVal, err := sd.resolvePrevVal(kv.CommitmentDomain, roTx, k, ks, v, prevVal)
+	prevVal, err := sd.resolvePrevVal(domain, roTx, k, ks, v, prevVal)
 	if err != nil {
 		return err
 	}
 	if bytes.Equal(prevVal, v) {
 		return nil
 	}
-	return sd.mem.(commitmentBranchDiffWriter).PutCommitmentBranchDiff(ks, v, txNum, prevVal, diff)
+	return sd.mem.(commitmentBranchDiffWriter).PutCommitmentBranchDiff(domain, ks, v, txNum, prevVal, diff)
 }
 
-type commitmentBranchBatchWriter interface {
-	PutOwnedCommitmentBranches(parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error
+func (sd *SharedDomains) DomainPutCommitmentDiffNoRead(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, diff *kv.DomainDiff) error {
+	if v == nil {
+		return errors.New("DomainPutCommitmentDiffNoRead: trying to put nil value, not allowed")
+	}
+	ks := string(k)
+	if !sd.disableInlineTouchKey {
+		sd.sdCtx.TouchKey(domain, ks, v)
+	}
+	if bytes.Equal(prevVal, v) {
+		return nil
+	}
+	return sd.mem.(commitmentBranchDiffWriter).PutCommitmentBranchDiff(domain, ks, v, txNum, prevVal, diff)
 }
 
 // commitmentDiffPutDel implements kv.TemporalPutDel, routing commitment-domain
@@ -750,28 +845,37 @@ type commitmentBranchBatchWriter interface {
 // shared, lockable target SetChangesetAccumulator installs. Non-commitment
 // domains fall back to the normal DomainPut/DomainDel — TrieContext.PutBranch
 // (the only real caller) only ever writes kv.CommitmentDomain.
+type commitmentBranchBatchWriter interface {
+	PutOwnedCommitmentBranches(domain kv.Domain, parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error
+}
+
 type commitmentDiffPutDel struct {
 	temporalPutDel
-	diff *kv.DomainDiff
+	commitmentDomain kv.Domain
+	diff             *kv.DomainDiff
 }
 
 func (p *commitmentDiffPutDel) DomainPut(domain kv.Domain, k, v []byte, txNum uint64, prevVal []byte) error {
-	if domain == kv.CommitmentDomain {
-		return p.sd.DomainPutCommitmentDiff(p.tx, k, v, txNum, prevVal, p.diff)
+	if domain == p.commitmentDomain {
+		return p.sd.DomainPutCommitmentDiff(domain, p.tx, k, v, txNum, prevVal, p.diff)
 	}
 	return p.temporalPutDel.DomainPut(domain, k, v, txNum, prevVal)
 }
 
+func (p *commitmentDiffPutDel) PutCommitmentBranchDirect(k, v, prevVal []byte, txNum uint64) error {
+	return p.sd.DomainPutCommitmentDiffNoRead(p.commitmentDomain, p.tx, k, v, txNum, prevVal, p.diff)
+}
+
 func (p *commitmentDiffPutDel) DomainDel(domain kv.Domain, k []byte, txNum uint64, prevVal []byte) error {
-	if domain == kv.CommitmentDomain {
-		panic("commitmentDiffPutDel.DomainDel called for kv.CommitmentDomain: branch removal must go through DomainPut with an empty, non-nil value so it routes through the explicit diff")
+	if domain == p.commitmentDomain {
+		panic("commitmentDiffPutDel.DomainDel called for commitment domain: branch removal must go through DomainPut with an empty, non-nil value so it routes through the explicit diff")
 	}
 	return p.temporalPutDel.DomainDel(domain, k, txNum, prevVal)
 }
 
 func (p *commitmentDiffPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, txNum uint64) error {
-	if domain == kv.CommitmentDomain {
-		panic("commitmentDiffPutDel.DomainDelPrefix called for kv.CommitmentDomain: not supported by the explicit-diff routing path")
+	if domain == p.commitmentDomain {
+		panic("commitmentDiffPutDel.DomainDelPrefix called for commitment domain: not supported by the explicit-diff routing path")
 	}
 	return p.temporalPutDel.DomainDelPrefix(domain, prefix, txNum)
 }
@@ -779,8 +883,8 @@ func (p *commitmentDiffPutDel) DomainDelPrefix(domain kv.Domain, prefix []byte, 
 // AsPutDelWithDiff is AsPutDel, but commitment-domain writes route
 // through diff explicitly rather than the shared SetChangesetAccumulator
 // target — see commitmentDiffPutDel.
-func (sd *SharedDomains) AsPutDelWithDiff(tx kv.TemporalTx, diff *kv.DomainDiff) kv.TemporalPutDel {
-	return &commitmentDiffPutDel{temporalPutDel{sd, tx}, diff}
+func (sd *SharedDomains) AsPutDelWithDiff(tx kv.TemporalTx, diff *kv.DomainDiff, commitmentDomain kv.Domain) kv.TemporalPutDel {
+	return &commitmentDiffPutDel{temporalPutDel: temporalPutDel{sd, tx}, commitmentDomain: commitmentDomain, diff: diff}
 }
 
 type LatestInDBWalker interface {
@@ -791,21 +895,21 @@ type LatestInDBWalker interface {
 // SharedDomains: the only alternative is redirecting all domain writers,
 // which is unsafe now that DomainPut takes no lock.
 type commitmentDiffSwapper interface {
-	SetCommitmentDiff(acc *changeset.StateChangeSet)
-	SetCommitmentDiffRaw(d *kv.DomainDiff)
-	CommitmentDiff() *kv.DomainDiff
+	SetCommitmentDiff(domain kv.Domain, acc *changeset.StateChangeSet)
+	SetCommitmentDiffRaw(domain kv.Domain, d *kv.DomainDiff)
+	CommitmentDiff(domain kv.Domain) *kv.DomainDiff
 }
 
 // SwapCommitmentDiffLocked points the commitment writer's diff at acc and
 // returns a func restoring the previous one. Every other domain writer is left
 // alone, so apply-side writes need no lock. Callers must hold changesetMu.
-// A write with a known target diff should use DomainPutCommitmentDiff
-// instead, which needs no lock.
-func (sd *SharedDomains) SwapCommitmentDiffLocked(acc *changeset.StateChangeSet) (restore func()) {
+// Used only by flushPendingUpdates's hash-aware routing — a call with a known
+// target diff should use DomainPutCommitmentDiff instead, which needs no lock.
+func (sd *SharedDomains) SwapCommitmentDiffLocked(domain kv.Domain, acc *changeset.StateChangeSet) (restore func()) {
 	h := sd.mem.(commitmentDiffSwapper)
-	prev := h.CommitmentDiff()
-	h.SetCommitmentDiff(acc)
-	return func() { h.SetCommitmentDiffRaw(prev) }
+	prev := h.CommitmentDiff(domain)
+	h.SetCommitmentDiff(domain, acc)
+	return func() { h.SetCommitmentDiffRaw(domain, prev) }
 }
 
 // GetChangesetByBlockNum returns the saved changeset for a given block
@@ -875,6 +979,7 @@ func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][
 	if sd.sdCtx == nil {
 		panic("assert: SharedDomains.Unwind after Close")
 	}
+	sd.sdCtx.ResetCodeKeys()
 	if sd.wipedStorage != nil {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
@@ -999,6 +1104,15 @@ func (sd *SharedDomains) GetCommitmentCtx() *commitmentdb.SharedDomainsCommitmen
 	return sd.sdCtx
 }
 
+func (sd *SharedDomains) GetCommitmentCtxForDomain(domain kv.Domain) *commitmentdb.SharedDomainsCommitmentContext {
+	for _, ctx := range sd.commitmentCtxs {
+		if ctx != nil && ctx.CommitmentDomain() == domain {
+			return ctx
+		}
+	}
+	return nil
+}
+
 func (sd *SharedDomains) Logger() log.Logger { return sd.logger }
 
 // SetStateCache hands this SD the process-global state cache to manage:
@@ -1082,10 +1196,22 @@ func (sd *SharedDomains) IndexAdd(table kv.InvertedIdx, key []byte, txNum uint64
 
 func (sd *SharedDomains) StepSize() uint64 { return sd.stepSize }
 
+// HasSharedBranchCache reports whether commitment-branch reads go through the
+// aggregator-scope BranchCache shared across SharedDomains instances.
+func (sd *SharedDomains) HasSharedBranchCache() bool { return sd.branchCache != nil }
+
+func (sd *SharedDomains) CommitmentDomains() []kv.Domain {
+	domains := make([]kv.Domain, 0, len(sd.commitmentCtxs))
+	for _, ctx := range sd.commitmentCtxs {
+		if ctx != nil {
+			domains = append(domains, ctx.CommitmentDomain())
+		}
+	}
+	return domains
+}
+
 // IsUnfrozenStepEdge reports whether txNum is the last tx of a step whose
-// commitment is not yet frozen into files — where a step-boundary checkpoint
-// must be written.
-func (sd *SharedDomains) IsUnfrozenStepEdge(roTx kv.TemporalTx, txNum uint64) bool {
+func (sd *SharedDomains) IsUnfrozenStepEdge(roTx kv.TemporalTx, domain kv.Domain, txNum uint64) bool {
 	ss := sd.stepSize
 	if ss == 0 || sd.discardCommitment {
 		return false
@@ -1093,7 +1219,7 @@ func (sd *SharedDomains) IsUnfrozenStepEdge(roTx kv.TemporalTx, txNum uint64) bo
 	if (txNum+1)%ss != 0 {
 		return false
 	}
-	return txNum/ss >= uint64(roTx.StepsInFiles(kv.CommitmentDomain))
+	return txNum/ss >= uint64(roTx.StepsInFiles(domain))
 }
 
 // SetTxNum sets txNum for all domains as well as common txNum for all domains
@@ -1146,7 +1272,12 @@ func (sd *SharedDomains) Close() {
 
 	sd.CloseBlockOverlay()
 
-	sd.sdCtx.Close()
+	for i, ctx := range sd.commitmentCtxs {
+		if ctx != nil {
+			ctx.Close()
+			sd.commitmentCtxs[i] = nil
+		}
+	}
 	sd.sdCtx = nil
 }
 
@@ -1324,6 +1455,19 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		}
 		return nil
 	}
+	readPublisher := func() (func(), error) {
+		temporalTx, ok := tx.(kv.TemporalTx)
+		if !ok {
+			return nil, nil
+		}
+		aggTx, ok := temporalTx.AggTx().(interface {
+			CommitmentPublisher(kv.Getter) (func(), error)
+		})
+		if !ok {
+			return nil, nil
+		}
+		return aggTx.CommitmentPublisher(tx)
+	}
 
 	if sd.branchCache == nil && sd.stateCache == nil {
 		if err := sd.flushMem(ctx, tx); err != nil {
@@ -1335,7 +1479,17 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 		if err := requireStateVersion(tx, committedStateVersion); err != nil {
 			return err
 		}
-		return tx.Commit()
+		publish, err := readPublisher()
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if publish != nil {
+			publish()
+		}
+		return nil
 	}
 
 	// Stash every cache-bound domain tuple during the flush and publish it only
@@ -1347,7 +1501,7 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	var pendingState []cache.StateUpdate
 	stash := func(domain kv.Domain) kv.FlushOption {
 		return kv.WithFlushCallback(domain, func(k []byte, v []byte, step kv.Step, txNum uint64) {
-			if domain == kv.CommitmentDomain {
+			if domain == sd.commitmentDomainValue() {
 				pendingBranches = append(pendingBranches, branchCacheUpdate{
 					key:  k,
 					val:  v,
@@ -1366,7 +1520,7 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 	}
 	var opts []kv.FlushOption
 	if sd.branchCache != nil {
-		opts = append(opts, stash(kv.CommitmentDomain))
+		opts = append(opts, stash(sd.commitmentDomainValue()))
 	}
 	if sd.stateCache != nil {
 		opts = append(opts, stash(kv.AccountsDomain), stash(kv.StorageDomain), stash(kv.CodeDomain))
@@ -1406,15 +1560,22 @@ func (sd *SharedDomains) Commit(ctx context.Context, tx kv.RwTx, validate ...fun
 				scan(oddFrom, oddTo)
 				return m
 			}
-			sd.adaptivePinController.OnBlockComplete(ctx, sd.txNum, pinBranchResolver(ttx), provider)
+			sd.adaptivePinController.OnBlockComplete(ctx, sd.txNum, pinBranchResolver(ttx, sd.commitmentDomainValue()), provider)
 		}
 	}
 	if err := requireStateVersion(tx, committedStateVersion); err != nil {
 		return err
 	}
+	publish, err := readPublisher()
+	if err != nil {
+		return err
+	}
 	viewID := tx.ViewID()
 	if err := tx.Commit(); err != nil {
 		return err
+	}
+	if publish != nil {
+		publish()
 	}
 	// Reads opened before the commit still see the replaced or unwound branches and may fill them.
 	if sd.branchCache != nil {
@@ -1596,7 +1757,7 @@ func (sd *SharedDomains) getLatest(domain kv.Domain, tx kv.TemporalTx, k []byte,
 	if err != nil {
 		return nil, 0, fmt.Errorf("storage %x read error: %w", k, err)
 	}
-	if domain == kv.CommitmentDomain && sd.commitmentV3 {
+	if domain == kv.CommitmentDomain && sd.commitmentV3 || domain == kv.CommitmentBinDomain {
 		v = bytes.Clone(v)
 	}
 
@@ -2190,7 +2351,28 @@ func (sd *SharedDomains) GetCommitmentContext() *commitmentdb.SharedDomainsCommi
 
 // SeekCommitment lookups latest available commitment and sets it as current
 func (sd *SharedDomains) SeekCommitment(ctx context.Context, tx kv.TemporalTx) (txNum, blockNum uint64, err error) {
-	txNum, blockNum, err = sd.sdCtx.SeekCommitment(ctx, tx)
+	var overlay kv.Getter
+	if blockOverlay := sd.BlockOverlay(); blockOverlay != nil {
+		overlay = blockOverlay.NewReadView(tx)
+	}
+	contexts := make([]*commitmentdb.SharedDomainsCommitmentContext, 0, len(sd.commitmentCtxs))
+	for _, c := range sd.commitmentCtxs {
+		if c == nil {
+			continue
+		}
+		if overlay != nil {
+			stopped, err := rawdb.ReadCommitmentDomainStopped(overlay, c.CommitmentDomain())
+			if err != nil {
+				return 0, 0, err
+			}
+			if stopped {
+				c.ResetPendingUpdates()
+				continue
+			}
+		}
+		contexts = append(contexts, c)
+	}
+	txNum, blockNum, err = commitmentdb.SeekCommitments(ctx, tx, contexts...)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -2211,7 +2393,11 @@ func (sd *SharedDomains) ComputeCommitment(ctx context.Context, tx kv.TemporalTx
 }
 
 func (sd *SharedDomains) EnableParaTrieDB(db kv.TemporalRoDB) {
-	sd.sdCtx.EnableParaTrieDB(db)
+	for _, ctx := range sd.commitmentCtxs {
+		if ctx != nil {
+			ctx.EnableParaTrieDB(db)
+		}
+	}
 	if sd.adaptivePinController != nil {
 		sd.adaptivePinController.Bind()
 	}
@@ -2244,6 +2430,9 @@ func (sd *SharedDomains) TouchChangedKeysFromHistory(tx kv.TemporalTx, fromTxNum
 	if err != nil {
 		return accountChanges, storageChanges, err
 	}
+	if sd.sdCtx.Trie().Variant() == commitment.VariantBinPatriciaTrie {
+		_, err = sd.touchChangedKeys(tx, kv.CodeDomain, fromTxNum, toTxNum)
+	}
 	return accountChanges, storageChanges, err
 }
 
@@ -2270,7 +2459,7 @@ func (sd *SharedDomains) touchChangedKeys(tx kv.TemporalTx, d kv.Domain, fromTxN
 			prev = append(prev[:0], k...)
 		}
 		if !sd.disableInlineTouchKey {
-			if err := sd.GetCommitmentContext().TouchKeyFromState(tx, k); err != nil {
+			if err := sd.GetCommitmentContext().TouchChangedKey(tx, d, k); err != nil {
 				return changes, err
 			}
 		}
