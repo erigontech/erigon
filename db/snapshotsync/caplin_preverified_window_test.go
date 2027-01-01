@@ -59,6 +59,7 @@ func TestTypedKeepsPublishedCaplinEntriesAndDropsUnknownTypes(t *testing.T) {
 		if strings.Contains(name, "-BlockProposers.") {
 			continue
 		}
-		require.Contains(t, items, name, "published known Caplin entry was dropped")
+		_, ok := items[name]
+		require.True(t, ok, "published known Caplin entry %s was dropped", name)
 	}
 }
