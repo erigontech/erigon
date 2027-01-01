@@ -17,6 +17,7 @@
 package services
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -31,7 +32,6 @@ import (
 	serviceinterface "github.com/erigontech/erigon/cl/phase1/network/services/service_interface"
 	"github.com/erigontech/erigon/cl/pool"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
-	"github.com/erigontech/erigon/common"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -42,9 +42,13 @@ type proposerSlashingService struct {
 	ethClock          eth_clock.EthereumClock
 	emitters          *beaconevents.EventEmitter
 
-	seenMu          sync.Mutex
-	seenForkVersion common.Bytes4
-	seenProposers   map[uint64]struct{}
+	seenMu        sync.Mutex
+	seenProposers map[uint64]seenProposerSlashing
+}
+
+type seenProposerSlashing struct {
+	epoch  uint64
+	domain []byte
 }
 
 func NewProposerSlashingService(
@@ -126,14 +130,15 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			return fmt.Errorf("proposer is not slashable: %v", proposer)
 		}
 
+		accepted := seenProposerSlashing{epoch: st.GetEpochAtSlot(s.beaconCfg, h1.Slot)}
+		accepted.domain, err = state.GetDomain(s.beaconCfg.DomainBeaconProposer, accepted.epoch)
+		if err != nil {
+			return fmt.Errorf("unable to get domain: %w", err)
+		}
 		// Verify signatures for both headers
 		for _, signedHeader := range []*cltypes.SignedBeaconBlockHeader{msg.Header1, msg.Header2} {
-			domain, err := state.GetDomain(s.beaconCfg.DomainBeaconProposer, st.GetEpochAtSlot(s.beaconCfg, signedHeader.Header.Slot))
-			if err != nil {
-				return fmt.Errorf("unable to get domain: %w", err)
-			}
 			pk := proposer.PublicKey()
-			signingRoot, err := computeSigningRoot(signedHeader.Header, domain)
+			signingRoot, err := computeSigningRoot(signedHeader.Header, accepted.domain)
 			if err != nil {
 				return fmt.Errorf("unable to compute signing root: %w", err)
 			}
@@ -146,7 +151,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 			}
 		}
 
-		if s.seen(state.Fork().CurrentVersion, pIndex, true) {
+		if s.seen(state, pIndex, &accepted) {
 			return ErrIgnore
 		}
 		s.operationsPool.ProposerSlashingsPool.Insert(pool.ComputeKeyForProposerSlashing(msg), msg)
@@ -158,7 +163,7 @@ func (s *proposerSlashingService) ProcessMessage(ctx context.Context, subnet *ui
 func (s *proposerSlashingService) seenOnHead(pIndex uint64) bool {
 	var seen bool
 	if err := s.syncedDataManager.ViewHeadState(func(state *st.CachingBeaconState) error {
-		seen = s.seen(state.Fork().CurrentVersion, pIndex, false)
+		seen = s.seen(state, pIndex, nil)
 		return nil
 	}); err != nil {
 		s.seenMu.Lock()
@@ -168,17 +173,20 @@ func (s *proposerSlashingService) seenOnHead(pIndex uint64) bool {
 	return seen
 }
 
-func (s *proposerSlashingService) seen(forkVersion common.Bytes4, pIndex uint64, mark bool) bool {
+func (s *proposerSlashingService) seen(state *st.CachingBeaconState, pIndex uint64, accepted *seenProposerSlashing) bool {
 	s.seenMu.Lock()
 	defer s.seenMu.Unlock()
-	// Signature validity depends on the fork version, so the first valid slashing is tracked per fork.
-	if s.seenProposers == nil || forkVersion != s.seenForkVersion {
-		s.seenProposers = map[uint64]struct{}{}
-		s.seenForkVersion = forkVersion
+	// A proposer counts as seen while its accepted slashing still verifies on the head.
+	if prev, ok := s.seenProposers[pIndex]; ok {
+		if domain, err := state.GetDomain(s.beaconCfg.DomainBeaconProposer, prev.epoch); err == nil && bytes.Equal(domain, prev.domain) {
+			return true
+		}
 	}
-	_, seen := s.seenProposers[pIndex]
-	if mark {
-		s.seenProposers[pIndex] = struct{}{}
+	if accepted != nil {
+		if s.seenProposers == nil {
+			s.seenProposers = map[uint64]seenProposerSlashing{}
+		}
+		s.seenProposers[pIndex] = *accepted
 	}
-	return seen
+	return false
 }

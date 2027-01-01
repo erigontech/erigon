@@ -19,6 +19,7 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"sync/atomic"
 	"testing"
@@ -151,7 +152,12 @@ func (t *proposerSlashingTestSuite) TestProcessMessage() {
 		{
 			name: "reject malformed API slashing from a seen proposer",
 			mock: func() {
-				t.proposerSlashingService.seenProposers = map[uint64]struct{}{mockProposerIndex: {}}
+				t.Require().NoError(t.syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
+					domain, err := head.GetDomain(t.beaconCfg.DomainBeaconProposer, 0)
+					t.proposerSlashingService.seenProposers = map[uint64]seenProposerSlashing{mockProposerIndex: {domain: domain}}
+					return err
+				}))
+				t.Require().True(t.proposerSlashingService.seenOnHead(mockProposerIndex))
 			},
 			msg:      malformedMsgFromSeenProposer,
 			wantErr:  true,
@@ -311,7 +317,7 @@ func TestProposerSlashingServiceRejectsMissingHeaders(t *testing.T) {
 }
 
 func TestProposerSlashingServiceAcceptsSpecSignedHeaders(t *testing.T) {
-	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, operationsPool, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	msg := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, msg))
@@ -319,7 +325,7 @@ func TestProposerSlashingServiceAcceptsSpecSignedHeaders(t *testing.T) {
 }
 
 func TestProposerSlashingServiceValidatesKnownSlashingAtHeadEpoch(t *testing.T) {
-	service, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, _, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	msg := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, msg))
 
@@ -341,7 +347,7 @@ func TestProposerSlashingServiceValidatesKnownSlashingAtHeadEpoch(t *testing.T) 
 }
 
 func TestProposerSlashingServiceRejectsMalformedAfterAccepted(t *testing.T) {
-	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, operationsPool, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	valid := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, valid))
 
@@ -356,7 +362,7 @@ func TestProposerSlashingServiceRejectsMalformedAfterAccepted(t *testing.T) {
 }
 
 func TestProposerSlashingServiceRejectsInvalidSignatureAfterAccepted(t *testing.T) {
-	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, operationsPool, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	valid := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	require.NoError(t, service.ProcessMessage(t.Context(), nil, valid))
 
@@ -370,27 +376,24 @@ func TestProposerSlashingServiceRejectsInvalidSignatureAfterAccepted(t *testing.
 }
 
 func TestProposerSlashingServiceIgnoresSeenProposerOnGossip(t *testing.T) {
-	service, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, _, head, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	ctx := serviceinterface.WithGossipPeer(t.Context(), "forwarder")
 	first := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	require.NoError(t, service.ProcessMessage(ctx, nil, first))
 
-	var head *state.CachingBeaconState
-	require.NoError(t, service.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-		var err error
-		head, err = s.Copy()
-		return err
-	}))
 	require.NoError(t, head.SetValidatorSlashed(int(proposerIndex), true))
 	require.NoError(t, service.syncedDataManager.OnHeadState(head))
 
 	second := &cltypes.ProposerSlashing{Header1: first.Header2, Header2: first.Header1}
 	require.ErrorIs(t, service.ProcessMessage(ctx, nil, second), ErrIgnore)
+
+	service.syncedDataManager.UnsetHeadState()
+	require.ErrorIs(t, service.ProcessMessage(ctx, nil, second), ErrIgnore)
 }
 
 func TestProposerSlashingServiceKeepsAcceptedProposerAfterManyOthers(t *testing.T) {
 	const otherProposers = 100
-	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, otherProposers+1)
+	service, operationsPool, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, otherProposers+1)
 	first := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	require.NoError(t, service.ProcessMessage(context.Background(), nil, first))
 
@@ -406,7 +409,7 @@ func TestProposerSlashingServiceKeepsAcceptedProposerAfterManyOthers(t *testing.
 }
 
 func TestProposerSlashingServiceConcurrentValidationAcceptsOne(t *testing.T) {
-	service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+	service, operationsPool, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	first := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
 	second := signedSlashing(proposerIndex, common.Hash{3}, common.Hash{4})
 
@@ -462,50 +465,76 @@ func TestProposerSlashingServiceConcurrentValidationAcceptsOne(t *testing.T) {
 	require.Len(t, operationsPool.ProposerSlashingsPool.Raw(), 1)
 }
 
-func TestProposerSlashingServiceAcceptsFirstSlashingAfterForkChange(t *testing.T) {
+func TestProposerSlashingServiceSeenProposerAcrossForks(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		ctx  func(context.Context) context.Context
+		// Fork epochs relative to the header epoch, applied in order.
+		forkEpochs []uint64
+		wantSeen   bool
 	}{
-		{name: "API", ctx: func(ctx context.Context) context.Context { return ctx }},
-		{name: "gossip", ctx: func(ctx context.Context) context.Context { return serviceinterface.WithGossipPeer(ctx, "forwarder") }},
+		{name: "header in fork epoch", forkEpochs: []uint64{0}},
+		{name: "header before fork epoch", forkEpochs: []uint64{1}, wantSeen: true},
+		{name: "header two forks back", forkEpochs: []uint64{1, 2}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			service, operationsPool, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
-			ctx := tc.ctx(t.Context())
-			require.NoError(t, service.ProcessMessage(ctx, nil, signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})))
-			require.ErrorIs(t, service.ProcessMessage(ctx, nil, signedSlashing(proposerIndex, common.Hash{3}, common.Hash{4})), ErrIgnore)
+		for _, gossip := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/gossip=%t", tc.name, gossip), func(t *testing.T) {
+				service, operationsPool, head, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+				ctx := t.Context()
+				if gossip {
+					ctx = serviceinterface.WithGossipPeer(ctx, "forwarder")
+				}
+				headerEpoch := state.Epoch(head)
+				first := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
+				require.NoError(t, service.ProcessMessage(ctx, nil, first))
+				for i, forkEpoch := range tc.forkEpochs {
+					forkProposerSlashingHead(t, service, head, common.Bytes4{0xf0 + byte(i)}, headerEpoch+forkEpoch)
+				}
 
-			var head *state.CachingBeaconState
-			require.NoError(t, service.syncedDataManager.ViewHeadState(func(s *state.CachingBeaconState) error {
-				var err error
-				head, err = s.Copy()
-				return err
-			}))
-			head.SetFork(&cltypes.Fork{PreviousVersion: head.Fork().CurrentVersion, CurrentVersion: common.Bytes4{0xfe}, Epoch: state.Epoch(head)})
-			require.NoError(t, service.syncedDataManager.OnHeadState(head))
-
-			afterFork := signedSlashing(proposerIndex, common.Hash{5}, common.Hash{6})
-			require.NoError(t, service.ProcessMessage(ctx, nil, afterFork))
-			require.True(t, operationsPool.ProposerSlashingsPool.Has(pool.ComputeKeyForProposerSlashing(afterFork)))
-			require.ErrorIs(t, service.ProcessMessage(ctx, nil, signedSlashing(proposerIndex, common.Hash{7}, common.Hash{8})), ErrIgnore)
-		})
+				next := signedSlashing(proposerIndex, common.Hash{3}, common.Hash{4})
+				if !tc.wantSeen {
+					require.NoError(t, service.ProcessMessage(ctx, nil, next))
+					require.True(t, operationsPool.ProposerSlashingsPool.Has(pool.ComputeKeyForProposerSlashing(next)))
+					require.ErrorIs(t, service.ProcessMessage(ctx, nil, signedSlashing(proposerIndex, common.Hash{5}, common.Hash{6})), ErrIgnore)
+					return
+				}
+				require.ErrorIs(t, service.ProcessMessage(ctx, nil, first), ErrIgnore)
+				require.ErrorIs(t, service.ProcessMessage(ctx, nil, next), ErrIgnore)
+				require.False(t, operationsPool.ProposerSlashingsPool.Has(pool.ComputeKeyForProposerSlashing(next)))
+				if gossip {
+					require.NoError(t, head.SetValidatorSlashed(int(proposerIndex), true))
+					require.NoError(t, service.syncedDataManager.OnHeadState(head))
+					require.ErrorIs(t, service.ProcessMessage(ctx, nil, next), ErrIgnore)
+				}
+			})
+		}
 	}
 }
 
-func TestProposerSlashingServiceIgnoresSeenProposerOnGossipWhenNotSynced(t *testing.T) {
-	service, _, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
+func TestProposerSlashingServiceKeepsSeenProposerAcrossReorg(t *testing.T) {
+	service, _, head, proposerIndex, signedSlashing := newSpecSignedProposerSlashingTest(t, 1)
 	ctx := serviceinterface.WithGossipPeer(t.Context(), "forwarder")
-	require.NoError(t, service.ProcessMessage(ctx, nil, signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})))
+	first := signedSlashing(proposerIndex, common.Hash{1}, common.Hash{2})
+	require.NoError(t, service.ProcessMessage(ctx, nil, first))
 
-	service.syncedDataManager.UnsetHeadState()
-	require.ErrorIs(t, service.ProcessMessage(ctx, nil, &cltypes.ProposerSlashing{
-		Header1: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{ProposerIndex: proposerIndex}},
-		Header2: &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{ProposerIndex: proposerIndex}},
-	}), ErrIgnore)
+	forkA := *head.Fork()
+	forkProposerSlashingHead(t, service, head, common.Bytes4{0xfe}, state.Epoch(head))
+	require.ErrorContains(t, service.ProcessMessage(ctx, nil, first), "invalid signature")
+
+	head.SetFork(&forkA)
+	require.NoError(t, service.syncedDataManager.OnHeadState(head))
+	require.ErrorIs(t, service.ProcessMessage(ctx, nil, first), ErrIgnore)
 }
 
-func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*proposerSlashingService, pool.OperationsPool, uint64, func(uint64, common.Hash, common.Hash) *cltypes.ProposerSlashing) {
+func forkProposerSlashingHead(t *testing.T, service *proposerSlashingService, head *state.CachingBeaconState, version common.Bytes4, forkEpoch uint64) {
+	t.Helper()
+	head.SetFork(&cltypes.Fork{PreviousVersion: head.Fork().CurrentVersion, CurrentVersion: version, Epoch: forkEpoch})
+	if slot := forkEpoch * head.BeaconConfig().SlotsPerEpoch; slot > head.Slot() {
+		require.NoError(t, head.SetSlot(slot))
+	}
+	require.NoError(t, service.syncedDataManager.OnHeadState(head))
+}
+
+func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*proposerSlashingService, pool.OperationsPool, *state.CachingBeaconState, uint64, func(uint64, common.Hash, common.Hash) *cltypes.ProposerSlashing) {
 	t.Helper()
 	saveSignatureGlobals(t)
 	computeSigningRoot = fork.ComputeSigningRoot
@@ -524,14 +553,11 @@ func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*propos
 
 	syncedData := synced_data.NewSyncedDataManager(cfg, true)
 	require.NoError(t, syncedData.OnHeadState(st))
+	slot := st.Slot()
 	signedHeader := func(proposerIndex uint64, root common.Hash) *cltypes.SignedBeaconBlockHeader {
-		header := &cltypes.BeaconBlockHeader{Slot: st.Slot(), ProposerIndex: proposerIndex, Root: root}
-		var domain []byte
-		require.NoError(t, syncedData.ViewHeadState(func(head *state.CachingBeaconState) error {
-			var err error
-			domain, err = head.GetDomain(cfg.DomainBeaconProposer, state.Epoch(head))
-			return err
-		}))
+		header := &cltypes.BeaconBlockHeader{Slot: slot, ProposerIndex: proposerIndex, Root: root}
+		domain, err := st.GetDomain(cfg.DomainBeaconProposer, state.GetEpochAtSlot(cfg, header.Slot))
+		require.NoError(t, err)
 		signingRoot, err := fork.ComputeSigningRoot(header, domain)
 		require.NoError(t, err)
 		signed := &cltypes.SignedBeaconBlockHeader{Header: header}
@@ -544,7 +570,7 @@ func newSpecSignedProposerSlashingTest(t *testing.T, proposerCount int) (*propos
 	ethClock := eth_clock.NewMockEthereumClock(gomock.NewController(t))
 	ethClock.EXPECT().GetCurrentEpoch().Return(state.Epoch(st)).AnyTimes()
 	service := NewProposerSlashingService(operationsPool, syncedData, cfg, ethClock, beaconevents.NewEventEmitter())
-	return service, operationsPool, proposerIndex, func(proposerIndex uint64, firstRoot, secondRoot common.Hash) *cltypes.ProposerSlashing {
+	return service, operationsPool, st, proposerIndex, func(proposerIndex uint64, firstRoot, secondRoot common.Hash) *cltypes.ProposerSlashing {
 		return &cltypes.ProposerSlashing{Header1: signedHeader(proposerIndex, firstRoot), Header2: signedHeader(proposerIndex, secondRoot)}
 	}
 }
