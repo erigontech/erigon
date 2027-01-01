@@ -98,7 +98,6 @@ func TestEnforceTotalCapacityLimits(t *testing.T) {
 func TestBaseFeeOverflowEvictsLowestFeeCap(t *testing.T) {
 	_, pool, _, _ := newTestPool(t)
 	senders := []common.Address{{1}, {2}, {3}, {4}}
-	require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(1, 1_000_000, 100, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 	pool.baseFee.limit = 2
 
 	for i, tc := range []struct {
@@ -111,6 +110,7 @@ func TestBaseFeeOverflowEvictsLowestFeeCap(t *testing.T) {
 		{feeCap: 90, want: txpoolcfg.Success, kept: []uint64{90, 20}},
 		{feeCap: 5, want: txpoolcfg.BaseFeePoolOverflow, kept: []uint64{90, 20}},
 	} {
+		announceBaseFee(t, pool, uint64(i+1), 100, senders...)
 		txn := newTestTxnSlot(0, 0, 1, tc.feeCap, 21_000)
 		txn.IDHash[0] = byte(i + 1)
 		require.Equal(t, []txpoolcfg.DiscardReason{tc.want}, submitRemoteTxns(t, pool, senders[i], txn), "fee cap %d", tc.feeCap)
@@ -127,20 +127,24 @@ func TestBaseFeeOverflowEvictsLowestFeeCap(t *testing.T) {
 func TestTxnDemotedToFullBaseFeePoolReturnsToPending(t *testing.T) {
 	_, pool, _, _ := newTestPool(t)
 	senders := []common.Address{{1}, {2}}
-	announceBaseFee := func(height, baseFee uint64) {
-		require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(height, 1_000_000, baseFee, senders...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
-	}
-	announceBaseFee(1, 50)
 	pool.baseFee.limit = 1
 	low, paying := newTestTxnSlot(0, 0, 1, 10, 21_000), newTestTxnSlot(0, 0, 1, 90, 21_000)
 	low.IDHash[0], paying.IDHash[0] = 1, 2
+
+	announceBaseFee(t, pool, 1, 50, senders...)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[0], low))
+	announceBaseFee(t, pool, 2, 50, senders...)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[1], paying))
 	require.Equal(t, 1, pool.pending.Len())
 	require.Equal(t, 1, pool.baseFee.Len())
 
-	announceBaseFee(2, 100)
-	announceBaseFee(3, 50)
-	require.Contains(t, pool.byHash, string(paying.IDHash[:]), "the base-fee overflow must drop the lower fee cap")
+	announceBaseFee(t, pool, 3, 100, senders...)
+	announceBaseFee(t, pool, 4, 50, senders...)
+	require.Contains(t, pool.byHash, string(paying.IDHash[:]), "the overflow must drop the lower fee cap")
 	require.Equal(t, PendingSubPool, pool.byHash[string(paying.IDHash[:])].currentSubPool)
+}
+
+func announceBaseFee(t *testing.T, pool *TxPool, height, baseFee uint64, accounts ...common.Address) {
+	t.Helper()
+	require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(height, 1_000_000, baseFee, accounts...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
