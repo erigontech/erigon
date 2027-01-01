@@ -487,8 +487,8 @@ groups of transactions, where a group holds the transactions that the pool annou
 Notifications start only after the server has answered the `eth_subscribe` request. In a batch the
 answers are sent together, so a slow call next to `eth_subscribe` delays them, and events
 can be lost in the same way. Send `eth_subscribe` outside a batch to avoid this. Always give the
-request an `id`: without one it gets no answer, so the client does not learn its subscription ID,
-but notifications can still start.
+request an `id`: without one it gets no answer, but notifications can still start. Each of them has
+the subscription ID, but the client cannot tell which request it belongs to.
 
 ### eth\_capabilities
 

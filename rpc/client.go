@@ -118,13 +118,14 @@ func (c *Client) newClientConn(conn ServerCodec) *clientConn {
 	ctx := context.WithValue(context.Background(), clientContextKey{}, c)
 	ctx = context.WithValue(ctx, peerInfoContextKey{}, conn.peerInfo())
 	handler := newHandler(ctx, conn, randomIDGenerator(), c.services, 0, nil, 50, false /* traceRequests */, c.logger, 0)
+	handler.connEnded = make(chan struct{})
 	return &clientConn{conn, handler}
 }
 
 func (cc *clientConn) close(err error, inflightReq *requestOp) {
 	// The connection is gone, so there is no point in finishing calls that are
 	// still being served on it. Cancel them before waiting for them to return.
-	cc.handler.cancelRoot()
+	cc.handler.endConn()
 	cc.handler.close(err, inflightReq)
 	cc.codec.Close()
 }

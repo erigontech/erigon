@@ -66,7 +66,7 @@ type handler struct {
 	respWait       map[string]*requestOp          // active client requests
 	clientSubs     map[string]*ClientSubscription // active client subscriptions
 	callWG         sync.WaitGroup                 // pending call goroutines
-	connCtx        context.Context                // the caller's, can end before the connection
+	connEnded      chan struct{}                  // closed by endConn; nil for a single HTTP request
 	rootCtx        context.Context                // canceled by close()
 	cancelRoot     func()                         // cancel function for rootCtx
 	conn           jsonWriter                     // where responses will be sent
@@ -141,7 +141,6 @@ func newHandler(
 		reg:            reg,
 		idgen:          idgen,
 		conn:           conn,
-		connCtx:        connCtx,
 		rootCtx:        rootCtx,
 		cancelRoot:     cancelRoot,
 		allowSubscribe: true,
@@ -422,6 +421,13 @@ func (h *handler) handleResponses(batch []*jsonrpcMessage, handleCall func(*json
 	for _, op := range resolvedOps {
 		h.removeRequestOp(op)
 	}
+}
+
+// endConn cancels the calls of a connection that is gone, so that close does not wait for them to finish.
+// rootCtx alone does not tell that the connection is gone: it also ends with the context of the caller.
+func (h *handler) endConn() {
+	close(h.connEnded)
+	h.cancelRoot()
 }
 
 // close cancels all requests except for inflightReq and waits for

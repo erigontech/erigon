@@ -163,7 +163,7 @@ func (api *APIImpl) GetFilterLogs(ctx context.Context, index string) (types.Logs
 	return res.Logs, nil
 }
 
-// subscribeRPC creates a subscription and pumps the items of its source channel into notify.
+// subscribeRPC creates a subscription and sends its events.
 // subscribe runs synchronously, before the subscription exists, so an item produced
 // while the client is still receiving its subscription ID queues in the channel, and is
 // lost only when the channel is full; it returns the item channel plus an unsubscribe func.

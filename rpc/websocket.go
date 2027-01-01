@@ -409,6 +409,7 @@ func (a *wsConnAdapter) encode(v any) error {
 	if a.netConn != nil {
 		if !dl.IsZero() {
 			if err := a.netConn.SetWriteDeadline(dl); err != nil {
+				_ = a.conn.CloseNow()
 				return err
 			}
 			defer a.netConn.SetWriteDeadline(time.Time{}) //nolint:errcheck

@@ -101,8 +101,9 @@ type Notifier interface {
 	Closed() <-chan any
 }
 
-// CoalesceNotifications runs send so the notifications it sends leave the socket together. When the
-// connection ends before the subscribe request is done, it returns an error without running send.
+// CoalesceNotifications runs send so the notifications it sends leave the socket together. It first
+// waits until the subscribe request is done, and returns an error without running send when the
+// connection ends during that wait.
 func CoalesceNotifications(n Notifier, send func()) error {
 	if rn, ok := n.(*RemoteNotifier); ok {
 		// While the socket is held, a wait would hold back the other answers on it too.
@@ -281,16 +282,7 @@ func (n *RemoteNotifier) waitActivated() error {
 	select {
 	case <-n.activated:
 		return nil
-	case <-n.h.rootCtx.Done():
-	}
-	if n.h.connCtx.Err() == nil {
-		return errDead
-	}
-	// The context of the connection ended, not the connection: the answer can still be sent.
-	select {
-	case <-n.activated:
-		return nil
-	case <-n.h.conn.closed():
+	case <-n.h.connEnded:
 		return errDead
 	}
 }

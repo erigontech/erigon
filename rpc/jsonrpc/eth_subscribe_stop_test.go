@@ -41,15 +41,20 @@ import (
 	"github.com/erigontech/erigon/rpc/rpchelper"
 )
 
-// goneClientNotifier fails every notification, as the notifier of a client that left does.
-type goneClientNotifier struct{ calls atomic.Int64 }
+// goneClientNotifier fails the notifications after the first ones, as the notifier of a client that left does.
+type goneClientNotifier struct {
+	calls atomic.Int64
+	sent  int64 // how many succeed
+}
 
 func (n *goneClientNotifier) CreateSubscription() *rpc.Subscription {
 	return &rpc.Subscription{ID: "0x1"}
 }
 
 func (n *goneClientNotifier) Notify(rpc.ID, any) error {
-	n.calls.Add(1)
+	if n.calls.Add(1) <= n.sent {
+		return nil
+	}
 	return errors.New("connection closed")
 }
 
@@ -88,7 +93,7 @@ func TestPendingTransactionsStopInsideAGroup(t *testing.T) {
 		defer cancel()
 		ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, log.Root(), nil)
 		api := &APIImpl{BaseAPI: &BaseAPI{filters: ff}}
-		notifier := &goneClientNotifier{}
+		notifier := &goneClientNotifier{sent: 1}
 		_, err := api.NewPendingTransactions(rpc.ContextWithNotifier(ctx, notifier), nil)
 		require.NoError(t, err)
 
@@ -96,7 +101,7 @@ func TestPendingTransactionsStopInsideAGroup(t *testing.T) {
 		require.NoError(t, types.NewTransaction(0, common.Address{1}, uint256.NewInt(1), 21_000, uint256.NewInt(1), nil).MarshalBinary(&txn))
 		ff.OnNewTx(&txpoolproto.OnAddReply{RplTxs: [][]byte{txn.Bytes(), txn.Bytes(), txn.Bytes()}})
 		synctest.Wait()
-		require.EqualValues(t, 1, notifier.calls.Load())
+		require.EqualValues(t, 2, notifier.calls.Load())
 	})
 }
 
@@ -206,29 +211,24 @@ func (l pipeListener) Addr() net.Addr { return &net.UnixAddr{} }
 
 func TestSubscriptionEndsAfterAWriteError(t *testing.T) {
 	t.Parallel()
-	for name, size := range map[string]int{"small event": 100, "large event": 200_000} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			synctest.Test(t, func(t *testing.T) {
-				service, server, _ := newEventsServer(t)
-				client, conn := net.Pipe()
-				defer client.Close()
-				listener := pipeListener{conns: make(chan net.Conn, 1)}
-				listener.conns <- conn
-				close(listener.conns)
-				_ = server.ServeListener(listener)
+	synctest.Test(t, func(t *testing.T) {
+		service, server, _ := newEventsServer(t)
+		client, conn := net.Pipe()
+		defer client.Close()
+		listener := pipeListener{conns: make(chan net.Conn, 1)}
+		listener.conns <- conn
+		close(listener.conns)
+		_ = server.ServeListener(listener)
 
-				_, err := client.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"work_subscribe","params":["events"]}`))
-				require.NoError(t, err)
-				_, err = bufio.NewReader(client).ReadString('\n')
-				require.NoError(t, err)
+		_, err := client.Write([]byte(`{"jsonrpc":"2.0","id":1,"method":"work_subscribe","params":["events"]}`))
+		require.NoError(t, err)
+		_, err = bufio.NewReader(client).ReadString('\n')
+		require.NoError(t, err)
 
-				service.events <- strings.Repeat("x", size)
-				require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Hour+time.Second)))
-				time.Sleep(time.Hour)
-				_, err = io.ReadAll(client)
-				require.NoError(t, err, "the connection is still open")
-			})
-		})
-	}
+		service.events <- strings.Repeat("x", 200_000) // too large to be held for the last flush
+		require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Hour+time.Second)))
+		time.Sleep(time.Hour)
+		_, err = io.ReadAll(client)
+		require.NoError(t, err, "the connection is still open")
+	})
 }

@@ -27,6 +27,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"runtime"
 	"strings"
 	"sync"
@@ -35,6 +37,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -895,13 +898,23 @@ func TestCanceledContextDoesNotEndAnAnsweredSubscription(t *testing.T) {
 
 func TestDisconnectReleasesWaitingNotifications(t *testing.T) {
 	t.Parallel()
-	for name, coalesce := range map[string]bool{"coalesced": true, "one by one": false} {
+	for name, test := range map[string]struct{ coalesce, contextEnded bool }{
+		"coalesced":                   {coalesce: true},
+		"one by one":                  {},
+		"after the context has ended": {contextEnded: true},
+	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			synctest.Test(t, func(t *testing.T) {
-				service, conn := serveEvents(t.Context(), t, 1, coalesce, func(c net.Conn) Conn { return c })
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				service, conn := serveEvents(ctx, t, 1, test.coalesce, func(c net.Conn) Conn { return c })
 				_, err := conn.Write([]byte("[" + subscribeEvents + "," + sleepOneMinute + "]"))
 				require.NoError(t, err)
+				if test.contextEnded {
+					synctest.Wait()
+					cancel()
+				}
 				synctest.Wait()
 				require.False(t, service.ended.Load())
 
@@ -955,4 +968,58 @@ func TestExpiredCallKeepsTheConnection(t *testing.T) {
 		require.NoError(t, client.CallContext(t.Context(), nil, "test_sleep", time.Duration(0)))
 		require.NoError(t, <-inFlight)
 	})
+}
+
+type closeCountingConn struct {
+	net.Conn
+	closes atomic.Int64
+}
+
+func (c *closeCountingConn) Close() error {
+	c.closes.Add(1)
+	return c.Conn.Close()
+}
+
+func TestFailedWriteClosesTheCodecOnce(t *testing.T) {
+	t.Parallel()
+	client, server := net.Pipe()
+	client.Close()
+	conn := &closeCountingConn{Conn: server}
+	codec := NewCodec(conn)
+	require.Error(t, codec.WriteJSON(t.Context(), rawResponse("1")))
+	select {
+	case <-codec.closed():
+	default:
+		t.Error("the codec is still open")
+	}
+	codec.Close()
+	require.EqualValues(t, 1, conn.closes.Load())
+}
+
+func TestFailedWebsocketWriteDeadlineClosesTheConnection(t *testing.T) {
+	t.Parallel()
+	writeErr := make(chan error, 1)
+	httpServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			writeErr <- err
+			return
+		}
+		failing := &failingDeadlineConn{}
+		failing.setDeadlines.Store(1)
+		failing.armed.Store(true)
+		codec := newWebsocketCodec(conn, &heldConn{Conn: failing}, nil, wsMessageSizeLimit, "", nil, "")
+		writeErr <- codec.WriteJSON(r.Context(), rawResponse("1"))
+		<-r.Context().Done()
+	}))
+	defer httpServer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil) //nolint:bodyclose
+	require.NoError(t, err)
+	defer conn.CloseNow() //nolint:errcheck
+	require.ErrorContains(t, <-writeErr, "cannot set the deadline")
+	_, _, err = conn.Read(ctx)
+	require.Error(t, err)
+	require.NoError(t, ctx.Err(), "the connection is still open")
 }
