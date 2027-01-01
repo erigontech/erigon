@@ -630,11 +630,13 @@ type subscribeUpcomingTopicsTestSuite struct {
 	ctrl      *gomock.Controller
 	mockClock *eth_clock.MockEthereumClock
 	host      host.Host
+	cancel    context.CancelFunc
 }
 
 // SetupTest is called before each test method
 func (s *subscribeUpcomingTopicsTestSuite) SetupTest() {
-	ctx := context.Background()
+	var ctx context.Context
+	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ctrl = gomock.NewController(s.T())
 	s.mockClock = eth_clock.NewMockEthereumClock(s.ctrl)
 
@@ -690,6 +692,9 @@ func (s *subscribeUpcomingTopicsTestSuite) SetupTest() {
 func (s *subscribeUpcomingTopicsTestSuite) TearDownTest() {
 	if s.gm != nil {
 		s.gm.Close()
+	}
+	if s.cancel != nil {
+		s.cancel()
 	}
 	if s.host != nil {
 		s.host.Close()
@@ -1518,7 +1523,7 @@ func TestPublishBackground_CapturesForkDigestAtEnqueueTime(t *testing.T) {
 	testHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
 	require.NoError(t, err)
 	defer testHost.Close()
-	ps, err := pubsub.NewGossipSub(context.Background(), testHost, pubsub.WithMessageIdFn(func(pmsg *pb.Message) string {
+	ps, err := pubsub.NewGossipSub(t.Context(), testHost, pubsub.WithMessageIdFn(func(pmsg *pb.Message) string {
 		return string(pmsg.Data)
 	}))
 	require.NoError(t, err)
@@ -1821,8 +1826,13 @@ func TestPublishBackground_DeliversToRemotePeer(t *testing.T) {
 	mockClock := eth_clock.NewMockEthereumClock(ctrl)
 	forkDigest := common.Bytes4{0xab, 0xcd, 0x12, 0x34}
 	mockClock.EXPECT().CurrentForkDigest().Return(forkDigest, nil).AnyTimes()
+	mockClock.EXPECT().ComputeForkDigest(gomock.Any()).Return(forkDigest, nil).AnyTimes()
+	mockClock.EXPECT().GetCurrentSlot().Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().GetCurrentEpoch().Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
+	mockClock.EXPECT().StateVersionByForkDigest(forkDigest).Return(clparams.FuluVersion, nil).AnyTimes()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	msgIDFn := func(pmsg *pb.Message) string { return string(pmsg.Data) }
 
 	publisherHost, err := libp2p.New(libp2p.ListenAddrStrings("/ip4/127.0.0.1/tcp/0"))
@@ -2061,7 +2071,7 @@ func TestRelayBackground_ForwardsAfterIgnore(t *testing.T) {
 	mockClock.EXPECT().GetEpochAtSlot(gomock.Any()).Return(uint64(0)).AnyTimes()
 	mockClock.EXPECT().StateVersionByForkDigest(forkDigest).Return(clparams.FuluVersion, nil).AnyTimes()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	beaconConfig := &clparams.BeaconChainConfig{SlotsPerEpoch: 32, SecondsPerSlot: 12}
 	networkConfig := clparams.NetworkConfigs[chainspec.MainnetChainID]
 	msgIDFn := func(pmsg *pb.Message) string { return p2p.MsgID(pmsg, beaconConfig, &networkConfig) }

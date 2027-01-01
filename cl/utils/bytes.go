@@ -87,7 +87,7 @@ func DecompressSnappyWithLimit(data []byte, maxDecodedLen uint64) ([]byte, error
 }
 
 // AppendSnappyDecodedWithLimit is DecompressSnappyWithLimit that appends the decoded data to dst.
-// dst and data must not overlap. On error the result holds the bytes of dst, maybe in a grown array.
+// dst[:cap(dst)] and data must not overlap. On error the result holds the bytes of dst, maybe in a grown array.
 func AppendSnappyDecodedWithLimit(dst, data []byte, maxDecodedLen uint64) ([]byte, error) {
 	lenDecoded, err := snappy.DecodedLen(data)
 	if err != nil {

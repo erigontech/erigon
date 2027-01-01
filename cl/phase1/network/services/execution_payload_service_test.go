@@ -43,6 +43,7 @@ import (
 	gossipmock "github.com/erigontech/erigon/cl/phase1/network/gossip/mock_services"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func newTestEnvelopeClock(currentSlot uint64) eth_clock.EthereumClock {
@@ -488,18 +489,40 @@ func TestExecutionPayloadServiceAcceptsGossipWhenValidatedEnvelopeWaitsForColumn
 	requireEnvelopeImportKeptSeen(t, forkchoiceMock, blockRoot, 7)
 }
 
-func TestExecutionPayloadServiceDoesNotHoldEnvelopeWithMismatchedBlobHashes(t *testing.T) {
-	service, fcu := setupExecutionPayloadService(t)
+func TestExecutionPayloadServiceHoldsEnvelopeOnlyWithMatchingBlobHashes(t *testing.T) {
 	blockRoot := common.Hash{1}
 	block := newTestGloasBlock(100, 7)
-	block.Block.Body.SignedExecutionPayloadBid.Message.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
-	fcu.Blocks[blockRoot] = block
+	bid := block.Block.Body.SignedExecutionPayloadBid.Message
+	bid.BlobKzgCommitments.Append(&cltypes.KZGCommitment{1})
+	for _, tc := range []struct {
+		name       string
+		blobHashes []common.Hash
+		held       bool
+	}{
+		{name: "matching hashes", blobHashes: bid.VersionedHashes(), held: true},
+		{name: "different hashes", blobHashes: []common.Hash{{2}}},
+		{name: "no blob transaction"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, fcu := setupExecutionPayloadService(t)
+			fcu.Blocks[blockRoot] = block
+			envelope := newTestSignedEnvelope(100, blockRoot, 7)
+			if tc.blobHashes != nil {
+				raw, err := types.MarshalTransactionsBinary(types.Transactions{&types.BlobTx{
+					DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21_000, To: &common.Address{1}}},
+					BlobVersionedHashes:   tc.blobHashes,
+				}})
+				require.NoError(t, err)
+				envelope.Message.Payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+			}
 
-	require.NoError(t, service.ProcessMessage(t.Context(), nil, newTestSignedEnvelope(100, blockRoot, 7)))
+			require.NoError(t, service.ProcessMessage(t.Context(), nil, envelope))
 
-	_, held := fcu.GetGossipEnvelope(blockRoot)
-	require.False(t, held)
-	requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 7)
+			_, held := fcu.GetGossipEnvelope(blockRoot)
+			require.Equal(t, tc.held, held)
+			requireEnvelopeImportKeptSeen(t, fcu, blockRoot, 7)
+		})
+	}
 }
 
 func TestExecutionPayloadServiceNotifiesArrivalOfValidatedEnvelope(t *testing.T) {

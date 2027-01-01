@@ -286,7 +286,7 @@ func NewCaplinStateSnapshots(cfg ethconfig.BlocksFreezing, dirs datadir.Dirs, sn
 	typeEnums := make(map[string]snaptype.Enum, len(snapshotTypes.KeyValueGetters))
 	for name := range snapshotTypes.KeyValueGetters {
 		enum, ok := snaptype.ParseEnum(name)
-		if !ok || enum < snaptype.MinCaplinStateEnum || enum >= snaptype.MaxCaplinEnum {
+		if !ok || !snaptype.IsCaplinState(enum) {
 			panic(fmt.Sprintf("caplin state snapshot type %q is not registered", name))
 		}
 		typ := enum.Type()
@@ -655,7 +655,7 @@ func simpleIdx(ctx context.Context, sn snaptype.FileInfo, salt uint32, _ *chain.
 
 func caplinStateFileName(snapName string, fromSlot, toSlot uint64) (string, error) {
 	enum, ok := snaptype.ParseEnum(snapName)
-	if !ok || enum < snaptype.MinCaplinStateEnum || enum >= snaptype.MaxCaplinEnum {
+	if !ok || !snaptype.IsCaplinState(enum) {
 		return "", fmt.Errorf("unknown caplin state snapshot type %q", snapName)
 	}
 	typ := enum.Type()
@@ -928,6 +928,9 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 		ranges := merger.FindMergeRanges(s.visibleRangesForType(typ.Name()), typ.Enum())
 		next := max(slices.IndexFunc(ranges, func(r Range) bool { return r.from >= s.mergeResume[typ.Enum()] }), 0)
 		for _, r := range slices.Concat(ranges[next:], ranges[:next]) {
+			if s.crossesCompleteFile(typ.Enum(), r) {
+				continue
+			}
 			if err := s.checkMergeInputs(merger, typ, r); err != nil {
 				s.logger.Warn("[snapshots] caplin state range not merged", "err", err)
 				continue
@@ -949,6 +952,17 @@ func (s *CaplinStateSnapshots) MergeCaplinState(ctx context.Context, onMerge fun
 		}
 	}
 	return nil
+}
+
+func (s *CaplinStateSnapshots) crossesCompleteFile(typ snaptype.Enum, r Range) bool {
+	s.dirtyLock.RLock()
+	defer s.dirtyLock.RUnlock()
+	_, found := findOpenSegment(s.dirty[typ], func(sn *DirtySegment) bool {
+		crosses := sn.from < r.from && r.from < sn.to && sn.to < r.to ||
+			r.from < sn.from && sn.from < r.to && r.to < sn.to
+		return crosses && !hasWrongWordCount(sn)
+	})
+	return found
 }
 
 func (s *CaplinStateSnapshots) checkMergeInputs(merger *Merger, typ snaptype.Type, r Range) error {

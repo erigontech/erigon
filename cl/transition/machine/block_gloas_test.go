@@ -131,6 +131,8 @@ func (noopBlockOperationProcessor) ProcessPayloadAttestation(abstract.BeaconStat
 }
 func (noopBlockOperationProcessor) FullValidate() bool { return false }
 
+func (noopBlockOperationProcessor) CheckSignatures(check func() error) error { return check() }
+
 func TestProcessOperationsRejectsOversizedGloasLists(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	tests := []struct {

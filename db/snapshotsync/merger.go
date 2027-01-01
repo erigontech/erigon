@@ -279,7 +279,7 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 		}
 	}()
 	base := v.s.baseSegType
-	state := base.Enum() >= snaptype.MinCaplinStateEnum && base.Enum() < snaptype.MaxCaplinEnum
+	state := snaptype.IsCaplinState(base.Enum())
 	for _, r := range mergeRanges {
 		if pending != nil && r.From() < pending.To && r.To() > pending.From {
 			continue
