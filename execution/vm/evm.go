@@ -495,9 +495,18 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	snapshot = evm.intraBlockState.PushSnapshot()
 	snapshotTaken = true
 
-	exist, err := evm.intraBlockState.Exist(addr)
-	if err != nil {
-		return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+	// An account with code exists. A zero-value call changes nothing on a callee that is
+	// absent or not empty, and a callee absent before the block is one of these (see StaticCall).
+	exist := code.Len() > 0
+	if !exist {
+		if !isPrecompile && evm.chainRules.IsEIP161Enabled() && value.IsZero() {
+			exist, err = evm.intraBlockState.OriginExist(addr)
+		} else {
+			exist, err = evm.intraBlockState.Exist(addr)
+		}
+		if err != nil {
+			return nil, mdgas.MdGas{}, mdgas.MdGasUsage{}, stateFailed(err)
+		}
 	}
 	if !exist {
 		// Under EIP-161, a zero-value CALL to a non-existent
