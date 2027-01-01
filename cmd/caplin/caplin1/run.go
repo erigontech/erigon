@@ -867,6 +867,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	}
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
+	antiq.RetentionStored = config.StoredRetention != nil
 	// Create the antiquary
 	writer.Go(func() {
 		if onAntiquaryStart != nil {

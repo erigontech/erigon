@@ -66,6 +66,7 @@ var (
 	mxAntiquaryPruneBatchBlocks  = metrics.GetOrCreateGauge(`caplin_antiquary_batch_items{phase="prune"}`)
 	mxBlobRetirementGapSlot      = metrics.GetOrCreateGauge(`caplin_antiquary_blob_retirement_gap_slot`) // gap slot the last completeness check found; 0 once a check passes
 	mxAntiquaryPrunedBlocks      = metrics.GetOrCreateCounter("caplin_antiquary_pruned_blocks_total")
+	warnNoRetention              sync.Once
 )
 
 // Antiquary is where the snapshots go, aka old history, it is what keep track of the oldest records.
@@ -87,6 +88,7 @@ type Antiquary struct {
 	blobBackfilled                 *atomic.Bool
 	cfg                            *clparams.BeaconChainConfig
 	states, blocks, blobs, snapgen bool
+	RetentionStored                bool
 	blobsArchiveFromSlot           uint64
 	currentSlot                    func() uint64
 
@@ -162,10 +164,8 @@ func NewAntiquary(ctx context.Context, blobStorage blob_storage.BlobStorage, gen
 
 // Antiquate is the function that starts transactions seeding and shit, very cool but very shit too as a name.
 func (s *Antiquary) Loop() error {
-	if !s.blocks && !s.snapgen {
-		if private, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || !private {
-			return err
-		}
+	if skip, err := s.skipBlockSnapshots(); err != nil || skip {
+		return err
 	}
 	// Skip if we don't support backfilling for the current network
 	if !clparams.SupportBackfilling(s.cfg.DepositNetworkID) {
@@ -258,6 +258,25 @@ func (s *Antiquary) Loop() error {
 	err = s.retirementLoop()
 	states.Wait()
 	return err
+}
+
+func (s *Antiquary) skipBlockSnapshots() (bool, error) {
+	if s.blocks || s.snapgen && s.RetentionStored {
+		return false, nil
+	}
+	if s.snapgen {
+		entries, err := os.ReadDir(s.dirs.Snap)
+		isBlock := func(e os.DirEntry) bool { return !e.IsDir() && strings.HasSuffix(e.Name(), "-beaconblocks.seg") }
+		if err != nil || !slices.ContainsFunc(entries, isBlock) {
+			return false, err
+		}
+	}
+	if marked, err := snaptype.HasPrivateMarker(s.dirs.Snap); err != nil || marked || !s.snapgen {
+		return !marked, err
+	}
+	const warning = "[Antiquary] Skipping --caplin.snapgen because beacon block files exist without a private marker or stored retention. Start once with a prune flag such as --caplin.prune.mode=minimal to store the retention setting."
+	warnNoRetention.Do(func() { s.logger.Warn(warning) })
+	return true, nil
 }
 
 func (s *Antiquary) retirementLoop() error {
@@ -478,9 +497,12 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 	if !s.snapgen {
 		return nil
 	}
-	var private bool
+	if skip, err := s.skipBlockSnapshots(); err != nil || skip {
+		return err
+	}
+	var private, searchFirstRange bool
+	var to, canonicalHead, progress, floor, diskEnd uint64
 	if !s.blocks {
-		var diskEnd uint64
 		var err error
 		private, diskEnd, err = keepPrivateMarker(s.dirs)
 		if err != nil {
@@ -496,10 +518,8 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 		}
 	}
 
-	var to, canonicalHead, progress, floor uint64
 	available := s.sn.BlocksAvailable()
 	from := available + 1
-	var searchFirstRange bool
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
 		// read the finalized head
 		highest, err := beacon_indicies.ReadHighestFinalized(roTx)

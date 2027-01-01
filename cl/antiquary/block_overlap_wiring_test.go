@@ -1163,6 +1163,24 @@ func TestPrivateFreezeRecoversUnderLargerMergedSegment(t *testing.T) {
 	}
 }
 
+func TestPrunedLoopKeepsPublishedOverlapsWithoutStoredRetention(t *testing.T) {
+	a := localRangeNode(t, false, localRangeSlots(0, 32_000, 500), common.Hash{}, 30_000)
+	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 0, 10_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
+	addNewerBeaconPair(t, a, 0)
+	wantFiles := localRangeFiles(t, a)
+	a.sn.Close()
+
+	d := &recordingDownloader{}
+	restart := newFreezeLoop(t, a.dirs, a.mainDB, d, false, true)
+	require.NoError(t, withFreezeLoop(t, restart, func(t *testing.T) {
+		gotFiles := localRangeFiles(t, restart)
+		require.NoFileExists(t, filepath.Join(restart.dirs.Snap, snaptype.PrivateMarkerName))
+		require.ElementsMatch(t, slices.Sorted(maps.Keys(wantFiles)), slices.Sorted(maps.Keys(gotFiles)))
+		require.True(t, maps.EqualFunc(wantFiles, gotFiles, bytes.Equal))
+		assert.Empty(t, d.calls)
+	}))
+}
+
 func TestPrivateFreezeExtendsLegacyMarker(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 41_999, 500), common.Hash{1}, 40_000+safetyMargin)
 	dumpLocalRange(t, a, 20_000, 30_000)
@@ -1175,6 +1193,7 @@ func TestPrivateFreezeExtendsLegacyMarker(t *testing.T) {
 
 func TestPrivateFreezeBelowPublishedVersions(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 61_999, 500), common.Hash{1}, 80_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 40_000, 50_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
 	newer := addNewerBeaconPair(t, a, 40_000)
@@ -1242,6 +1261,7 @@ func TestPrivateFreezeReopensReplacedSegment(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failed_open_%t", fail), func(t *testing.T) {
 			a := localRangeNode(t, false, localRangeSlots(from-1, 32_000, 500), common.Hash{1}, 50_000)
+			a.RetentionStored = true
 			path := writeStateFixture(t, a.dirs.Snap, "beaconblocks", from, to, a.logger)
 			require.NoError(t, dir.RemoveFile(strings.TrimSuffix(path, ".seg")+".idx"))
 			require.NoError(t, a.sn.OpenFolder())
@@ -1335,6 +1355,7 @@ func requireActiveBeaconPair(t *testing.T, sn *freezeblocks.CaplinSnapshots, f s
 
 func TestPrivateFreezeRejectsLostMarkerBeforePublication(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	a.RetentionStored = true
 	before := localRangeBodies(t, a)
 	writeStateFixture(t, a.dirs.Snap, "beaconblocks", 0, 100_000, a.logger)
 	a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
@@ -1350,6 +1371,7 @@ func TestPrivateFreezeRejectsLostMarkerBeforePublication(t *testing.T) {
 
 func TestFailedPrivateDumpSkipsUnindexedFile(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 42_000, 500), common.Hash{1}, 60_000)
+	a.RetentionStored = true
 	path := writeStateFixture(t, a.dirs.Snap, "beaconblocks", 20_000, 30_000, a.logger)
 	require.NoError(t, dir.RemoveFile(strings.TrimSuffix(path, ".seg")+".idx"))
 	require.NoError(t, a.sn.OpenFolder())
@@ -1455,6 +1477,7 @@ func TestAntiquateWritesTrueMissedSlots(t *testing.T) {
 				slices.Sort(slots)
 			}
 			a := localRangeNode(t, false, slots, common.Hash{23}, 70_000)
+			a.RetentionStored = true
 			dumpLocalRange(t, a, 20_000, 30_000)
 			rows := localRangeBodies(t, a)
 			require.NoError(t, a.antiquate())
@@ -1490,6 +1513,7 @@ func privateResyncAdvice(a *Antiquary) string {
 
 func requireRejectedLocalExtension(t *testing.T, a *Antiquary, slot uint64) {
 	t.Helper()
+	a.RetentionStored = true
 	oldFiles, oldBodies := localRangeFiles(t, a), localRangeBodies(t, a)
 	require.ElementsMatch(t, blockSegmentFiles(20_000, 30_000), slices.Sorted(maps.Keys(oldFiles)))
 	marker := filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName)
@@ -1565,6 +1589,7 @@ func TestAntiquateRejectsWrongSuccessorParentInNextRange(t *testing.T) {
 func requireNextRangeAfterRestart(t *testing.T, dirs datadir.Dirs, db kv.RwDB, start uint64, oldFiles map[string][]byte) {
 	t.Helper()
 	a := openLocalRangeNode(t, dirs, db, false)
+	a.RetentionStored = true
 	setLocalFinalized(t, a, start+40_000)
 	rows := localRangeBodies(t, a)
 	require.NoError(t, a.antiquate())
@@ -1673,6 +1698,7 @@ func TestStaleMarkerWithOnlyPublishedSegmentsIsRemoved(t *testing.T) {
 	for _, nextFreeze := range []bool{true, false} {
 		t.Run(fmt.Sprintf("next-freeze-%t", nextFreeze), func(t *testing.T) {
 			a := localRangeNode(t, false, localRangeSlots(19_999, 51_999, 500), common.Hash{1}, 70_000)
+			a.RetentionStored = true
 			dumpLocalRange(t, a, 20_000, 30_000)
 			marker := filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName)
 			require.NoError(t, os.WriteFile(marker, []byte("private\n30000\n"), 0o600))
@@ -1755,6 +1781,7 @@ func TestPrivateFreezeDropsPublishedDownloads(t *testing.T) {
 	for _, mode := range []string{"metainfo", "verify", "index transfer", "segment transfer", "no freeze"} {
 		t.Run(mode, func(t *testing.T) {
 			a := node(t, 500)
+			a.RetentionStored = true
 			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 			defer cancel()
 			started, release := make(chan struct{}), make(chan struct{})
@@ -2006,6 +2033,7 @@ func TestPrivateFreezeStopsWhenDroppingDownloadsFails(t *testing.T) {
 func TestPrivateSegmentKeepsMarkerAfterFreeze(t *testing.T) {
 	const tier = snaptype.Erigon2MergeLimit
 	a := localRangeNode(t, false, localRangeSlots(0, tier, 500), common.Hash{}, tier+safetyMargin)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 0, 30_000)
 	require.NoError(t, a.antiquate())
 	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 30_000, 40_000).Path
@@ -2018,6 +2046,7 @@ func TestPrivateSegmentKeepsMarkerAfterFreeze(t *testing.T) {
 
 func TestFreezeSkipsRangeDiscoveredOnReopen(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 61_999, 500), common.Hash{1}, 80_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 40_000, 50_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
 	deleteLocalCanonicalBody(t, a, 44_999)
@@ -2029,6 +2058,7 @@ func TestFreezeSkipsRangeDiscoveredOnReopen(t *testing.T) {
 
 func TestFailedDumpBelowAPublishedSegmentLeavesNoMarker(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(12_000, 52_000, 500), common.Hash{37}, 70_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	require.NoError(t, freezeblocks.DumpBeaconBlocks(t.Context(), a.mainDB, 40_000, 50_000, a.sn.Salt, a.dirs, 1, log.LvlDebug, a.logger))
 	require.NoError(t, a.sn.OpenFolder())
@@ -2064,6 +2094,7 @@ func TestFailedDumpKeepsMarkerWhenSegmentRemainsOnDisk(t *testing.T) {
 
 func TestFailedDumpKeepsMarkerWhenItCannotRemoveAReplacement(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	a.RetentionStored = true
 	snap := a.dirs.Snap
 	segment := writeStateFixture(t, snap, "beaconblocks", 20_000, 30_000, a.logger)
 	blocked := t.TempDir()
@@ -2226,6 +2257,7 @@ func TestAntiquateEmptyExtensionWithKnownSuccessor(t *testing.T) {
 
 func TestAntiquateWaitsWithOnlyForkAtBoundary(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 39_999, 500), common.Hash{1}, 60_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
 		b := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
@@ -2247,6 +2279,7 @@ func TestAntiquateRejectsDetachedExtension(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 29_999, 500), common.Hash{1}, 60_000)
 	dumpLocalRange(t, a, 20_000, 30_000)
 	restarted := openLocalRangeNode(t, a.dirs, mdbxtest.NewTestDB(t, dbcfg.ChainDB), false)
+	restarted.RetentionStored = true
 	writeLocalRangeChain(t, restarted, localRangeSlots(30_017, 40_017, 500), common.Hash{0xda})
 	setLocalFinalized(t, restarted, 60_000)
 	err := restarted.antiquate()
@@ -2279,6 +2312,7 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 	for _, mode := range []string{"cancel", "rename", "index"} {
 		t.Run(mode, func(t *testing.T) {
 			a := localRangeNode(t, false, localRangeSlots(19_999, 40_499, 500), common.Hash{1}, 60_000)
+			a.RetentionStored = true
 			dumpLocalRange(t, a, 20_000, 30_000)
 			switch mode {
 			case "cancel":
@@ -2316,6 +2350,7 @@ func TestAntiquateOperationalErrors(t *testing.T) {
 
 func TestAntiquateRejectsALastBlockTheSuccessorDoesNotName(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 40_499, 500), common.Hash{1}, 60_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
 		b := cltypes.NewSignedBeaconBlock(a.cfg, clparams.Phase0Version)
@@ -2335,6 +2370,7 @@ func TestAntiquateRejectsALastBlockTheSuccessorDoesNotName(t *testing.T) {
 
 func TestAntiquateWaitsBeforeRejectingUnclosedRange(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 29_999, 500), common.Hash{1}, 60_000)
+	a.RetentionStored = true
 	dumpLocalRange(t, a, 20_000, 30_000)
 	writeLocalRangeChain(t, a, localRangeSlots(30_499, 39_999, 500), common.Hash{0xf1})
 	if err := a.antiquate(); err != nil {
@@ -2445,6 +2481,7 @@ func TestPrunedLoopFreezesBlocksWithACorruptStateSegment(t *testing.T) {
 
 func TestPrunedLoopMarksFirstFreezeWithoutSeeding(t *testing.T) {
 	testFreezeRange(t, func(t *testing.T, a *Antiquary, d *recordingDownloader, from, to uint64) {
+		require.False(t, a.RetentionStored)
 		marker := filepath.Join(a.dirs.Snap, "caplin-private.txt")
 		before := localRangeBodies(t, a)
 		require.Same(t, d, a.downloader)
@@ -2653,27 +2690,8 @@ func TestPrivateFreezeKeepsRetainedRangeAfterMissingBody(t *testing.T) {
 }
 
 func TestPrivateFreezeResumesAfterPublishedRange(t *testing.T) {
-	const head, floor = uint64(50_016), uint64(15_008)
-	cfg := clparams.MainnetBeaconConfig
-	cfg.SlotsPerEpoch = 32
-	cfg.MinEpochsForBlockRequestsConfig = head/cfg.SlotsPerEpoch - floor/cfg.SlotsPerEpoch
-	slots := append(localRangeSlots(0, 50_000, 500), head)
-	slices.Sort(slots)
-	a := localRangeNode(t, false, slots, common.Hash{}, 50_000)
-	a.cfg = &cfg
-	a.currentSlot = func() uint64 { return head }
-	require.Equal(t, floor, a.cfg.BlockServeRangeStartSlot(head))
-	a.snReader = freezeblocks.NewBeaconSnapshotReader(a.sn, getters.NewExecutionEngineReader(t.Context(), nil), a.cfg)
-	before := localRangeBodies(t, a)
-	dumpLocalRange(t, a, 0, 10_000)
-	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
-	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
-		return beacon_indicies.PruneBlocks(tx, floor)
-	}))
-	published := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, 10_000)
-	require.NoError(t, os.WriteFile(published.Path+".torrent", []byte("torrent"), 0o600))
-	orphan := snaptype.BeaconBlocks.FileName(published.Version.BumpMinor(), 0, 10_000)
-	require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, orphan+".torrent"), []byte("orphan"), 0o600))
+	a, before, orphan := privateFreezePublishedRangeFixture(t, 15_008)
+	a.RetentionStored = true
 	oldFiles := localRangeFiles(t, a)
 	injected := errors.New("downloader unreachable")
 	d := &recordingDownloader{deleteErr: injected}
@@ -2696,12 +2714,95 @@ func TestPrivateFreezeResumesAfterPublishedRange(t *testing.T) {
 	requireFrozenBlockReads(t, a, before, 20_000, 30_000)
 	a.sn.Close()
 	restart := newFreezeLoop(t, a.dirs, a.mainDB, &recordingDownloader{}, false, true)
-	restart.cfg = &cfg
-	restart.currentSlot = func() uint64 { return head }
+	restart.RetentionStored = true
+	restart.cfg = a.cfg
+	restart.currentSlot = a.currentSlot
 	restart.snReader = freezeblocks.NewBeaconSnapshotReader(restart.sn, getters.NewExecutionEngineReader(t.Context(), nil), restart.cfg)
 	require.NoError(t, restart.sn.OpenFolder())
 	require.NoError(t, restart.antiquate())
 	requireFrozenBlockReads(t, restart, before, 20_000, 30_000)
+}
+
+func privateFreezePublishedRangeFixture(t *testing.T, floor uint64) (*Antiquary, map[string][]byte, string) {
+	t.Helper()
+	const head = uint64(50_016)
+	cfg := clparams.MainnetBeaconConfig
+	cfg.SlotsPerEpoch = 32
+	cfg.MinEpochsForBlockRequestsConfig = head/cfg.SlotsPerEpoch - floor/cfg.SlotsPerEpoch
+	slots := append(localRangeSlots(0, 50_000, 500), head)
+	slices.Sort(slots)
+	a := localRangeNode(t, false, slots, common.Hash{}, 50_000)
+	a.cfg = &cfg
+	a.currentSlot = func() uint64 { return head }
+	require.Equal(t, floor, a.cfg.BlockServeRangeStartSlot(head))
+	a.snReader = freezeblocks.NewBeaconSnapshotReader(a.sn, getters.NewExecutionEngineReader(t.Context(), nil), a.cfg)
+	before := localRangeBodies(t, a)
+	dumpLocalRange(t, a, 0, 10_000)
+	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+	require.NoError(t, a.mainDB.Update(t.Context(), func(tx kv.RwTx) error {
+		return beacon_indicies.PruneBlocks(tx, floor)
+	}))
+	published := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 0, 10_000)
+	require.NoError(t, os.WriteFile(published.Path+".torrent", []byte("torrent"), 0o600))
+	orphan := snaptype.BeaconBlocks.FileName(published.Version.BumpMinor(), 0, 10_000)
+	require.NoError(t, os.WriteFile(filepath.Join(a.dirs.Snap, orphan+".torrent"), []byte("orphan"), 0o600))
+	return a, before, orphan
+}
+
+func TestPrivateFreezePreservesPublishedFilesWithoutStoredRetention(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		floor     uint64
+		unindexed bool
+	}{
+		{name: "extend", floor: 0},
+		{name: "stall", floor: 15_008},
+		{name: "unindexed", floor: 0, unindexed: true},
+	} {
+		isolatedFreezeCase(t, tc.name, func(t *testing.T) {
+			a, _, _ := privateFreezePublishedRangeFixture(t, tc.floor)
+			if tc.unindexed {
+				a.sn.Close()
+				index := snaptype.BeaconBlocks.IdxFileName(version.V1_1, 0, 10_000)
+				require.NoError(t, dir.RemoveFile(filepath.Join(a.dirs.Snap, index)))
+				a = newFreezeLoop(t, a.dirs, a.mainDB, &recordingDownloader{}, false, true)
+				require.NoError(t, a.sn.OpenFolder())
+				require.Zero(t, a.sn.BlocksAvailable())
+			}
+			require.False(t, a.RetentionStored)
+			beforeFiles := localRangeFiles(t, a)
+			beforeBodies := localRangeBodies(t, a)
+			d := &recordingDownloader{}
+			a.downloader = d
+			var warnings []string
+			a.logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Lvl == log.LvlWarn {
+					warnings = append(warnings, r.Msg)
+				}
+				return false
+			}, log.DiscardHandler()))
+			require.NoError(t, a.antiquate())
+			assert.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+			require.NoError(t, a.antiquate())
+			assert.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+			assert.Empty(t, d.calls)
+			afterFiles := localRangeFiles(t, a)
+			assert.ElementsMatch(t, slices.Sorted(maps.Keys(beforeFiles)), slices.Sorted(maps.Keys(afterFiles)))
+			assert.True(t, maps.EqualFunc(beforeFiles, afterFiles, bytes.Equal))
+			assert.True(t, maps.EqualFunc(beforeBodies, localRangeBodies(t, a), bytes.Equal))
+			require.Len(t, warnings, 1)
+			require.Contains(t, warnings[0], "--caplin.snapgen")
+			require.Contains(t, warnings[0], "without a private marker or stored retention")
+			require.Contains(t, warnings[0], "--caplin.prune.mode=minimal")
+			a.sn.Close()
+			restart := newFreezeLoop(t, a.dirs, a.mainDB, d, false, true)
+			restart.logger = a.logger
+			require.NoError(t, restart.sn.OpenFolder())
+			require.NoError(t, restart.antiquate())
+			require.Len(t, warnings, 1)
+			require.Empty(t, d.calls)
+		})
+	}
 }
 
 func TestArchiveLoopWaitsForBackfillWithSnapgenOff(t *testing.T) {
@@ -2795,6 +2896,7 @@ func TestAntiquateResumesAfterFailedIndexBuild(t *testing.T) {
 
 func TestAntiquateKeepsMarkerAfterReplacingASegmentFile(t *testing.T) {
 	a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+	a.RetentionStored = true
 	segment := snaptype.BeaconBlocks.FileInfo(a.dirs.Snap, 20_000, 30_000).Path
 	require.NoError(t, os.WriteFile(segment, nil, 0o600))
 	require.NoError(t, a.antiquate())
