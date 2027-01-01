@@ -1072,6 +1072,23 @@ func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 	require.Error(t, client.SubmitSignedBeaconBlock(context.Background(), "https://builder.example", block))
 }
 
+func TestSubmitSignedBeaconBlockKeepsEarlierDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
+		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		}))
+		ctx, cancel := context.WithTimeout(t.Context(), builderBeaconBlockTimeout/2)
+		defer cancel()
+
+		start := time.Now()
+		err := client.SubmitSignedBeaconBlock(ctx, "https://builder.example", block)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, builderBeaconBlockTimeout/2, time.Since(start))
+	})
+}
+
 func validBuilderRequestAuth() *cltypes.SignedBuilderRequestAuth {
 	return &cltypes.SignedBuilderRequestAuth{
 		Message: &cltypes.BuilderRequestAuth{Data: []byte("builder-auth"), Slot: 12},
