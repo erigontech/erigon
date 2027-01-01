@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/execmodule"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
@@ -335,7 +336,7 @@ func TestInvalidSafeHashStopsCatchupBeforeBlockExecution(t *testing.T) {
 
 func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
 	var commits int
-	m := execmoduletester.New(t, execmoduletester.WithBatchSize(1),
+	m := execmoduletester.New(t, execmoduletester.WithBatchSize(1), execmoduletester.WithStepSize(16), execmoduletester.WithLoopBlockLimit(8),
 		execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
 			if point == execmodule.StateTransitionFCUCatchupCommitComplete {
 				commits++
@@ -356,6 +357,47 @@ func TestForkchoiceHashesAcrossCatchupBatches(t *testing.T) {
 	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
 	require.Greater(t, commits, 1)
 	assertPersistedForkchoice(t, m.DB, head, safe, finalized)
+}
+
+func TestForkchoiceKeepsInsertedBodyVisibleUntilCommit(t *testing.T) {
+	var checkBody func(execmodule.StateTransitionPoint)
+	m := execmoduletester.New(t, execmoduletester.WithStateTransitionObserver(func(_ context.Context, point execmodule.StateTransitionPoint) {
+		if checkBody != nil && (point == execmodule.StateTransitionOverlayPublished || point == execmodule.StateTransitionCommitReady) {
+			checkBody(point)
+		}
+	}))
+	m.ExecModule.Drain()
+	chain, err := m.GenerateChain(1, nil)
+	require.NoError(t, err)
+	status, err := m.InsertBlocks(t.Context(), chain.Blocks)
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, status)
+	hash := chain.TopBlock.Hash()
+	before, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, before)
+	var checked []execmodule.StateTransitionPoint
+	checkBody = func(point execmodule.StateTransitionPoint) {
+		body, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+		if err != nil || body == nil {
+			t.Errorf("inserted body missing at %v: body=%v err=%v", point, body, err)
+		}
+		checked = append(checked, point)
+	}
+	result, err := m.UpdateForkChoice(t.Context(), chain.TopBlock.Header())
+	require.NoError(t, err)
+	require.Equal(t, execmodule.ExecutionStatusSuccess, result.Status)
+	m.ExecModule.Drain()
+	require.Equal(t, []execmodule.StateTransitionPoint{execmodule.StateTransitionOverlayPublished, execmodule.StateTransitionCommitReady}, checked)
+	var fallback bool
+	m.ExecModule.SetPublishedSD(func() *execctx.SharedDomains {
+		fallback = true
+		return nil
+	})
+	after, err := m.ExecModule.GetBody(t.Context(), &hash, nil)
+	require.NoError(t, err)
+	require.NotNil(t, after)
+	require.True(t, fallback)
 }
 
 func TestCatchupCommitObservations(t *testing.T) {

@@ -51,6 +51,38 @@ func TestSpillReaderRecords(t *testing.T) {
 	require.Positive(t, fileProvider.discarded)
 }
 
+func TestSpillMergeTruncatedRecord(t *testing.T) {
+	const spillSize = 2 * (keyLenSize + len("aa") + valLenSize + len("AA"))
+	for kept := range spillSize + 1 {
+		t.Run(fmt.Sprintf("kept=%d", kept), func(t *testing.T) {
+			c := NewCollector(t.Name(), t.TempDir(), NewSortableBuffer(1<<20), log.New())
+			defer c.Close()
+			require.NoError(t, c.Collect([]byte("aa"), []byte("AA")))
+			require.NoError(t, c.Collect([]byte("cc"), []byte("CC")))
+			require.NoError(t, c.Flush())
+			require.NoError(t, c.Collect([]byte("bb"), []byte("BB")))
+			require.NoError(t, c.Flush())
+			require.Len(t, c.dataProviders, 2)
+			p := c.dataProviders[0].(*fileDataProvider)
+			require.NoError(t, p.file.Truncate(int64(kept)))
+
+			var got [][2]string
+			err := c.Load(nil, "", func(k, v []byte, _ CurrentTableReader, _ LoadNextFunc) error {
+				got = append(got, [2]string{string(k), string(v)})
+				return nil
+			}, TransformArgs{})
+			if kept == spillSize {
+				require.NoError(t, err)
+				require.Equal(t, [][2]string{{"aa", "AA"}, {"bb", "BB"}, {"cc", "CC"}}, got)
+				return
+			}
+			require.ErrorIs(t, err, io.ErrUnexpectedEOF, "loaded %v", got)
+			require.ErrorContains(t, err, fmt.Sprintf("%s: %d of %d bytes", p.file.Name(), kept, spillSize))
+			require.Empty(t, got)
+		})
+	}
+}
+
 func TestSpillReaderAdviceError(t *testing.T) {
 	for _, mode := range []string{"Next", "Load"} {
 		t.Run(mode, func(t *testing.T) {

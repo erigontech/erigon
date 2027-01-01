@@ -87,6 +87,8 @@ func (f *ForkChoiceStore) precomputeNextEpochState(ctx context.Context, nextEpoc
 		return nil
 	}
 	_, _, _ = statechange.WarmTargetBalances(nextState)
+	// The slot advance drops this cache; without it the boundary block import scans the registry.
+	nextState.GetTotalActiveBalance()
 	// Hash here, off f.mu, so the boundary block import does not rehash the post-epoch state.
 	if _, err := nextState.HashSSZ(); err != nil {
 		return fmt.Errorf("hash state at slot %d: %w", nextEpochStart, err)

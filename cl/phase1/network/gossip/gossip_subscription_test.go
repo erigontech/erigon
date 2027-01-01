@@ -44,7 +44,8 @@ type TopicSubscriptionsTestSuite struct {
 }
 
 func (s *TopicSubscriptionsTestSuite) SetupTest() {
-	ctx := context.Background()
+	var ctx context.Context
+	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ctrl = gomock.NewController(s.T())
 
 	// Create actual libp2p host and pubsub
@@ -63,7 +64,6 @@ func (s *TopicSubscriptionsTestSuite) SetupTest() {
 	s.mockP2P.EXPECT().Pubsub().Return(s.ps).AnyTimes()
 	s.mockP2P.EXPECT().UpdateENRSyncNets(gomock.Any(), gomock.Any()).AnyTimes()
 
-	ctx, s.cancel = context.WithCancel(context.Background())
 	s.ts = NewTopicSubscriptions(ctx, s.mockP2P)
 }
 

@@ -33,28 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func BenchmarkHeaderRLP(b *testing.B) {
-	tr := NewTRand()
-	header := tr.RandHeader()
-	var buf bytes.Buffer
-	b.Run(`Encode`, func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			buf.Reset()
-			_ = header.EncodeRLP(&buf)
-		}
-	})
-	b.Run(`Decode`, func(b *testing.B) {
-		b.ReportAllocs()
-		buf.Reset()
-		_ = header.EncodeRLP(&buf)
-		var v Header
-		for b.Loop() {
-			_ = rlp.DecodeBytes(buf.Bytes(), &v)
-		}
-	})
-}
-
 func BenchmarkLegacyTxRLP(b *testing.B) {
 	tr := NewTRand()
 	txn := tr.RandTransaction(LegacyTxType)
@@ -220,32 +198,6 @@ func BenchmarkDeriveFieldsV4ForCachedReceipt(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			receipt.DeriveFieldsV4ForCachedReceipt(blockHash, 123456, txnHash, false)
-		}
-	})
-}
-
-func BenchmarkReceiptRLP(b *testing.B) {
-	tr := NewTRand()
-	receipt := tr.RandReceiptFixed()
-	var buf bytes.Buffer
-
-	b.Run(`Encode`, func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			buf.Reset()
-			receiptStorage := (*ReceiptForStorage)(receipt)
-			_ = receiptStorage.EncodeRLP(&buf)
-		}
-	})
-
-	b.Run(`Decode`, func(b *testing.B) {
-		b.ReportAllocs()
-		buf.Reset()
-		receiptStorage := (*ReceiptForStorage)(receipt)
-		_ = receiptStorage.EncodeRLP(&buf)
-		var decoded ReceiptForStorage
-		for b.Loop() {
-			_ = rlp.DecodeBytes(buf.Bytes(), &decoded)
 		}
 	})
 }

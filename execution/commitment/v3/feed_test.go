@@ -74,7 +74,9 @@ func TestHashFeedMatchesKeyToHexNibbleHash(t *testing.T) {
 		items := feedKeys(tc.n, 1)
 		hashFeed(items, tc.workers)
 		for i, e := range items {
+			require.Equal(t, len(e.hashedKey), cap(e.hashedKey))
 			require.Equal(t, uncachedHashedKey([]byte(e.plainKey)), e.hashedKey, "keys %d, workers %d, item %d", tc.n, tc.workers, i)
+			clear(e.hashedKey)
 		}
 	}
 }

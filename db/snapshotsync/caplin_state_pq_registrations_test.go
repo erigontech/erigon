@@ -466,13 +466,9 @@ func TestDumpCaplinStateSkipsPQRegistrationsRangeWhenPrimeFails(t *testing.T) {
 
 func TestMakeCaplinStateSnapshotsTypesReplaysPQRegistrations(t *testing.T) {
 	cfg := hezeAtSlot4Config()
-	segmentFiles := func(lastDiffLost bool) int {
+	segmentFiles := func(rows map[uint64][]byte) int {
 		t.Helper()
 		db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
-		rows := map[uint64][]byte{4: pqFullRow, 10: pqDiff(4), pqDump: pqFull(10)}
-		if lastDiffLost {
-			rows[pqDump] = pqFull(20)
-		}
 		require.NoError(t, db.Update(context.Background(), func(tx kv.RwTx) error {
 			for slot, row := range rows {
 				if err := tx.Put(kv.PQRegistrations, base_encoding.Encode64ToBytes4(slot), row); err != nil {
@@ -489,8 +485,13 @@ func TestMakeCaplinStateSnapshotsTypesReplaysPQRegistrations(t *testing.T) {
 		require.NoError(t, err)
 		return len(files)
 	}
-	require.Equal(t, 1, segmentFiles(false))
-	require.Equal(t, 0, segmentFiles(true), "the full row names a row that is not in the table")
+	rows := map[uint64][]byte{4: pqFullRow, 10: pqDiff(4), pqDump: pqFull(10)}
+	require.Equal(t, 1, segmentFiles(rows))
+	rows[pqRange] = pqDiff(10)
+	require.Zero(t, segmentFiles(rows), "the next row skips the full row in the dump")
+	delete(rows, pqRange)
+	rows[pqDump] = pqFull(20)
+	require.Zero(t, segmentFiles(rows), "the full row names a row that is not in the table")
 }
 
 func TestDumpPQRegistrationsPrimesFromTheLastSlotOfTheFrozenRange(t *testing.T) {

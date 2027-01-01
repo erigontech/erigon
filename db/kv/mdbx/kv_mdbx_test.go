@@ -236,6 +236,77 @@ func TestSeekBothRange(t *testing.T) {
 	require.Equal(t, "value3.3", string(v))
 }
 
+func TestRangeWriteAtBound(t *testing.T) {
+	db := BaseCaseDB(t)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, key := range []byte{1, 3, 5} {
+			if err := tx.Put(kv.Sequence, []byte{key}, []byte{key}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	it, err := tx.Range(kv.Sequence, nil, []byte{5}, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+
+	require.True(t, it.HasNext())
+	k, _, err := it.Next()
+	require.NoError(t, err)
+	require.Equal(t, []byte{1}, k)
+	require.True(t, it.HasNext())
+	require.NoError(t, tx.Delete(kv.Sequence, []byte{3}))
+	require.False(t, it.HasNext())
+}
+
+func TestRangeReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Commit())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ro, err := db.BeginRo(ctx)
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		from, to []byte
+		asc      order.By
+		want     []string
+	}{
+		{nil, nil, order.Asc, []string{"1.1", "1.3", "3.1", "3.3"}},
+		{[]byte("key1"), []byte("key3"), order.Asc, []string{"1.1", "1.3"}},
+		{[]byte("key2"), []byte("key1"), order.Desc, nil},
+		{[]byte("key1"), nil, order.Desc, []string{"1.3", "1.1"}},
+		{[]byte("key3"), []byte("key1"), order.Desc, []string{"3.3", "3.1"}},
+		{[]byte{0xff}, nil, order.Desc, []string{"3.3", "3.1", "1.3", "1.1"}},
+	} {
+		t.Run(fmt.Sprintf("%x/%t", tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.Range("Table", tc.from, tc.to, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, suffix := range tc.want {
+				require.True(t, it.HasNext())
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, "key"+suffix[:1], string(k))
+				require.Equal(t, "value"+suffix, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+
+	it, err := ro.Range("Table", nil, nil, order.Asc, kv.Unlim)
+	require.NoError(t, err)
+	defer it.Close()
+	cancel()
+	_, _, err = it.Next()
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestRange(t *testing.T) {
 	t.Run("Asc", func(t *testing.T) {
 		_, tx, _ := BaseCase(t)
@@ -300,6 +371,142 @@ func TestRange(t *testing.T) {
 		}
 		require.Equal(t, 2, cnt)
 	})
+}
+
+func TestRangeDupSortReadOnly(t *testing.T) {
+	db, tx, _ := BaseCase(t)
+	require.NoError(t, tx.Put("Table", []byte("key4"), []byte{}))
+	require.NoError(t, tx.Put("Table", []byte{}, []byte("empty")))
+	require.NoError(t, tx.Commit())
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	for _, tc := range []struct {
+		key  []byte
+		from []byte
+		asc  order.By
+		want []string
+	}{
+		{nil, nil, order.Asc, nil},
+		{nil, []byte("e"), order.Desc, nil},
+		{[]byte{}, nil, order.Asc, []string{"empty"}},
+		{[]byte{}, []byte("e"), order.Desc, []string{"empty"}},
+		{[]byte("key1"), nil, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key1"), []byte("value1.2"), order.Asc, []string{"value1.3"}},
+		{[]byte("key1"), []byte("value1"), order.Desc, []string{"value1.3", "value1.1"}},
+		{[]byte("key1"), []byte("value1.2"), order.Desc, []string{"value1.1"}},
+		{[]byte("key1"), []byte("z"), order.Asc, nil},
+		{[]byte("key1"), []byte("a"), order.Desc, nil},
+		{[]byte("key2"), []byte("value"), order.Asc, nil},
+		{[]byte("key2"), []byte("value"), order.Desc, nil},
+		{[]byte("key1"), []byte{}, order.Asc, []string{"value1.1", "value1.3"}},
+		{[]byte("key4"), nil, order.Asc, []string{""}},
+	} {
+		t.Run(fmt.Sprintf("%#v/%#v/%t", tc.key, tc.from, tc.asc), func(t *testing.T) {
+			it, err := ro.RangeDupSort("Table", tc.key, tc.from, nil, tc.asc, kv.Unlim)
+			require.NoError(t, err)
+			defer it.Close()
+			for _, want := range tc.want {
+				require.True(t, it.HasNext())
+				k, v, err := it.Next()
+				require.NoError(t, err)
+				require.Equal(t, tc.key, k)
+				require.Equal(t, want, string(v))
+			}
+			require.False(t, it.HasNext())
+		})
+	}
+}
+
+func TestRangeDupSortInterleaved(t *testing.T) {
+	db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).WithTableCfg(func(_ kv.TableCfg) kv.TableCfg {
+		return kv.TableCfg{
+			"Table": kv.TableCfgItem{Flags: kv.DupSort},
+			"Other": kv.TableCfgItem{Flags: kv.DupSort},
+		}
+	}).MapSize(128 * datasize.MB).MustOpen()
+	t.Cleanup(db.Close)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, p := range [][3]string{
+			{"Table", "key1", "value1.1"},
+			{"Table", "key1", "value1.3"},
+			{"Table", "key3", "value3.1"},
+			{"Table", "key3", "value3.3"},
+			{"Other", "key1", "other1.1"},
+			{"Other", "key1", "other1.3"},
+		} {
+			if err := tx.Put(p[0], []byte(p[1]), []byte(p[2])); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	ro, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer ro.Rollback()
+
+	open := func(table, key string, asc order.By) stream.KV {
+		it, err := ro.RangeDupSort(table, []byte(key), nil, nil, asc, kv.Unlim)
+		require.NoError(t, err)
+		return it
+	}
+	next := func(it stream.KV, key, value string) {
+		require.True(t, it.HasNext())
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		require.Equal(t, key, string(k))
+		require.Equal(t, value, string(v))
+	}
+
+	first := open("Table", "key1", order.Asc)
+	second := open("Table", "key3", order.Asc)
+	next(first, "key1", "value1.1")
+	next(second, "key3", "value3.1")
+	first.Close()
+
+	third := open("Table", "key1", order.Desc)
+	first.Close()
+	fourth := open("Table", "key3", order.Desc)
+	next(third, "key1", "value1.3")
+	next(fourth, "key3", "value3.3")
+	next(second, "key3", "value3.3")
+	next(third, "key1", "value1.1")
+	next(fourth, "key3", "value3.1")
+	require.False(t, second.HasNext())
+	require.False(t, third.HasNext())
+	require.False(t, fourth.HasNext())
+	third.Close()
+
+	miss := open("Table", "key2", order.Asc)
+	require.False(t, miss.HasNext())
+	miss.Close()
+
+	other := open("Other", "key1", order.Asc)
+	next(other, "key1", "other1.1")
+	other.Close()
+
+	other = open("Other", "key1", order.Desc)
+	has, err := ro.Has("Other", []byte("key1"))
+	require.NoError(t, err)
+	require.True(t, has)
+	next(other, "key1", "other1.3")
+	next(other, "key1", "other1.1")
+	require.False(t, other.HasNext())
+	other.Close()
+
+	after := open("Table", "key3", order.Asc)
+	next(after, "key3", "value3.1")
+	next(after, "key3", "value3.3")
+	require.False(t, after.HasNext())
+	after.Close()
+
+	left := open("Table", "key1", order.Asc)
+	next(left, "key1", "value1.1")
+	ro.Rollback()
+	left.Close()
+	second.Close()
+	fourth.Close()
 }
 
 func TestRangeDupSort(t *testing.T) {
@@ -420,14 +627,14 @@ func TestRangeRwTxInterleavedWrite(t *testing.T) {
 	// Write to {3} - the key cursor is now sitting on.
 	// This triggers MDBX copy-on-write page operations that would invalidate a
 	// stored raw nextK pointer (the bug before using cursor.Current()).
-	require.NoError(t, tx.Put(table, []byte{3}, []byte{31}))
+	require.NoError(t, tx.Put(table, []byte{3}, []byte("a longer value")))
 
 	// Iterator must survive the write and reflect the updated value.
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
 	require.NoError(t, err)
 	require.Equal(t, []byte{3}, k)
-	require.Equal(t, []byte{31}, v)
+	require.Equal(t, []byte("a longer value"), v)
 
 	require.True(t, it.HasNext())
 	k, v, err = it.Next()
@@ -1713,4 +1920,29 @@ func TestCommitCollectsMetricsOnlyForWrites(t *testing.T) {
 	require.NoError(t, rw.Commit())
 	require.Positive(t, size.GetValueUint64())
 	require.Positive(t, limit.GetValueUint64())
+}
+
+func TestTxnDpLimitNotBelowLibmdbxMinimum(t *testing.T) {
+	path := t.TempDir()
+	logger := log.New()
+	const dirtySpace = uint64(256*datasize.MB) / 42 // automatic budget under a 256 MiB memory limit
+	const libmdbxMinTxnDpLimit = 128
+
+	open := func(requestedPageSize datasize.ByteSize) kv.RwDB {
+		db, err := mdbx.New(dbcfg.ConsensusDB, logger).Path(path).
+			PageSize(requestedPageSize).DirtySpace(dirtySpace).Open(t.Context())
+		require.NoError(t, err)
+		return db
+	}
+
+	db := open(64 * datasize.KB)
+	db.Close()
+
+	db = open(4 * datasize.KB)
+	defer db.Close()
+	require.Equal(t, 64*datasize.KB, db.PageSize())
+
+	dpLimit, err := db.(*mdbx.MdbxKV).Env().GetOption(mdbxgo.OptTxnDpLimit)
+	require.NoError(t, err)
+	require.Equal(t, uint64(libmdbxMinTxnDpLimit), dpLimit)
 }

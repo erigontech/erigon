@@ -212,7 +212,7 @@ func (s *memStore) Put(table string, k, v []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.getOrCreateTable(table)
-	t.tree.Set(memEntry{k: bytes.Clone(k), v: bytes.Clone(v)})
+	t.tree.Set(memEntry{k: append([]byte{}, k...), v: bytes.Clone(v)})
 	// Keep sequences map in sync when writing to the Sequence table.
 	if table == kv.Sequence && len(v) >= 8 {
 		s.sequences[string(k)] = binary.BigEndian.Uint64(v)

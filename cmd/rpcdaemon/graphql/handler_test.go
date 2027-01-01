@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbutils"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/direct"
@@ -78,18 +79,26 @@ func (overloadedGraphQLAPI) GasPrice(context.Context) (string, error) {
 	return "", kv.ErrReadTxLimitExceeded
 }
 
+func (overloadedGraphQLAPI) GetChainID(context.Context) (*uint256.Int, error) {
+	return nil, kv.ErrReadTxLimitExceeded
+}
+
 func TestGraphQLReadTxLimitIsServiceUnavailable(t *testing.T) {
 	t.Parallel()
 
 	h := CreateHandler([]rpc.API{{Service: overloadedGraphQLAPI{}}})
-	query := `{"query":"{gasPrice}"}`
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(query))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	for _, field := range []string{"gasPrice", "chainID"} {
+		t.Run(field, func(t *testing.T) {
+			query := `{"query":"{` + field + `}"}`
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, urlPath, strings.NewReader(query))
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
 
-	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
-	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			require.Equal(t, "1", rec.Header().Get("Retry-After"))
+		})
+	}
 }
 
 func queryGraphQL(m *execmoduletester.ExecModuleTester, txPool txpoolproto.TxpoolClient) func(t *testing.T, q string) string {
@@ -200,6 +209,71 @@ func TestGraphQLTransactionAccountsOfOrphanedBlock(t *testing.T) {
 	}
 }
 
+func TestGraphQLRejectsMalformedHash(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+	require.NoError(t, err)
+	chain, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) { b.AddTx(txn) })
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	query := queryGraphQL(m, nil)
+
+	for field, hash := range map[string]string{"transaction": txn.Hash().Hex(), "block": chain.Blocks[0].Hash().Hex()} {
+		require.JSONEq(t, `{"data":{"`+field+`":{"hash":"`+hash+`"}}}`, query(t, `{`+field+`(hash:"`+hash+`"){hash}}`))
+		for name, malformed := range map[string]string{
+			"too long":  "0xff" + hash[2:],
+			"too short": "0x" + hash[4:],
+			"no prefix": hash[2:],
+			"no digits": "0x",
+			"empty":     "",
+			"not hex":   "0xzz" + hash[4:],
+		} {
+			t.Run(field+"/"+name, func(t *testing.T) {
+				got := query(t, `{`+field+`(hash:"`+malformed+`"){hash}}`)
+				require.Contains(t, got, `"message":"invalid `+field+` hash \"`+malformed+`\": `)
+				require.Contains(t, got, `"data":{"`+field+`":null}`)
+			})
+		}
+	}
+}
+
+func TestGraphQLLogsRejectMalformedTopic(t *testing.T) {
+	t.Parallel()
+
+	m, chain, _ := rpcdaemontest.CreateTestExecModule(t)
+	query := queryGraphQL(m, nil)
+
+	// Block 10 emits one log.
+	block := chain.Blocks[9]
+	logs := func(topic string) map[string]string {
+		filter := `topics:[["` + topic + `"]]`
+		return map[string]string{
+			"top level": `{logs(filter:{fromBlock:10,toBlock:10,` + filter + `}){topics}}`,
+			"block":     byHash(block, `logs(filter:{`+filter+`}){topics}`),
+		}
+	}
+	var res struct {
+		Data struct {
+			Block struct{ Logs []struct{ Topics []string } }
+		}
+	}
+	require.NoError(t, json.Unmarshal([]byte(query(t, byHash(block, `logs(filter:{}){topics}`))), &res))
+	require.Len(t, res.Data.Block.Logs, 1)
+	topic := res.Data.Block.Logs[0].Topics[0]
+
+	for name, q := range logs(topic) {
+		got := query(t, q)
+		require.Contains(t, got, `"topics":["`+topic+`"`, name)
+		require.NotContains(t, got, "errors", name)
+	}
+	malformed := "0xff" + topic[2:]
+	for name, q := range logs(malformed) {
+		require.Contains(t, query(t, q), `"message":"invalid topic \"`+malformed+`\": `, name)
+	}
+}
+
 func TestGraphQLOmmers(t *testing.T) {
 	t.Parallel()
 
@@ -251,6 +325,62 @@ func TestGraphQLOmmers(t *testing.T) {
 	require.JSONEq(t, `{"data":{"block":{"ommerAt":{"number":"0x2","totalDifficulty":"0x0"}}}}`, query(t, `{block(number:3){ommerAt(index:1){number totalDifficulty}}}`))
 }
 
+func TestGraphQLRawFields(t *testing.T) {
+	t.Parallel()
+
+	m := execmoduletester.New(t)
+	signer := *types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	// The init code emits an empty log, so that the receipt has one.
+	logCode := hexutil.MustDecode("0x60006000a000")
+	var ommer *types.Header
+	chain, err := m.GenerateChain(2, func(i int, b *blockgen.BlockGen) {
+		if i != 1 {
+			return
+		}
+		for _, txn := range []types.Transaction{
+			types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil),
+			&types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: types.CommonTx{Nonce: 1, GasLimit: 100_000, Data: logCode}, GasPrice: *uint256.NewInt(10 * common.GWei)}, ChainID: *m.ChainConfig.ChainID},
+		} {
+			signed, err := types.SignTx(txn, signer, m.Key)
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+		ommer = b.PrevBlock(0).Header()
+		ommer.Extra = []byte("ommer")
+		b.AddUncle(ommer)
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(chain))
+	query, block := queryGraphQL(m, nil), chain.Blocks[1]
+
+	toRLP := func(v any) string {
+		encoded, err := rlp.EncodeToBytes(v)
+		require.NoError(t, err)
+		return hexutil.Encode(encoded)
+	}
+	raw, rawHeader := toRLP(block), toRLP(block.HeaderNoCopy())
+	txns := make([]string, len(block.Transactions()))
+	for i, txn := range block.Transactions() {
+		var encoded bytes.Buffer
+		require.NoError(t, txn.MarshalBinary(&encoded))
+		receipt, err := chain.Receipts[1][i].MarshalBinary()
+		require.NoError(t, err)
+		require.Len(t, chain.Receipts[1][i].Logs, i)
+		txns[i] = fmt.Sprintf(`{"raw":"%#x","rawReceipt":"%#x"}`, encoded.Bytes(), receipt)
+	}
+
+	const fields = `raw rawHeader transactions{raw rawReceipt} ommers{raw rawHeader}`
+	want := `{"data":{"block":{"raw":"` + raw + `","rawHeader":"` + rawHeader + `","transactions":[` + strings.Join(txns, ",") + `],"ommers":[{"raw":"0x","rawHeader":"` + toRLP(ommer) + `"}]}}}`
+	require.JSONEq(t, want, query(t, `{block(number:2){`+fields+`}}`))
+	require.JSONEq(t, want, query(t, byHash(block, fields)))
+
+	require.JSONEq(t, `{"data":{"block":{"parent":{"raw":"`+toRLP(chain.Blocks[0])+`","rawHeader":"`+toRLP(chain.Blocks[0].HeaderNoCopy())+`"}}}}`,
+		query(t, `{block(number:2){parent{raw rawHeader}}}`))
+	require.JSONEq(t, `{"data":{"logs":[{"transaction":`+txns[1]+`}]}}`, query(t, `{logs(filter:{fromBlock:2 toBlock:2}){transaction{raw rawReceipt}}}`))
+	require.JSONEq(t, `{"data":{"transaction":{"block":{"raw":"`+raw+`","rawHeader":"`+rawHeader+`"}}}}`,
+		query(t, `{transaction(hash:"`+block.Transactions()[0].Hash().Hex()+`"){block{raw rawHeader}}}`))
+}
+
 func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
 	m := execmoduletester.New(t, execmoduletester.WithTxPool())
 	txn, err := types.SignTx(types.NewTransaction(0, common.Address{1}, uint256.NewInt(1234), params.TxGas, uint256.NewInt(10*common.GWei), nil), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
@@ -264,19 +394,21 @@ func TestGraphQLTransactionBeforeAndAfterMining(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, m.InsertChain(chain.Slice(0, 1))) // starts the txpool
+	rawReceipt, err := chain.Receipts[1][0].MarshalBinary()
+	require.NoError(t, err)
 
 	query := queryGraphQL(m, direct.NewTxPoolClient(m.TxPoolGrpcServer))
 
 	hash := txn.Hash().Hex()
-	byTxnHash := `{transaction(hash:"` + hash + `"){hash value from{address} block{number} index status}}`
+	byTxnHash := `{transaction(hash:"` + hash + `"){hash value from{address} block{number} index status raw rawReceipt}}`
 	want := func(minedFields string) string {
-		return `{"data":{"transaction":{"hash":"` + hash + `","value":"0x4d2","from":{"address":"` + hexutil.Encode(m.Address[:]) + `"},` + minedFields + `}}}`
+		return `{"data":{"transaction":{"hash":"` + hash + `","raw":"` + hexutil.Encode(encoded.Bytes()) + `","value":"0x4d2","from":{"address":"` + hexutil.Encode(m.Address[:]) + `"},` + minedFields + `}}}`
 	}
 
 	require.JSONEq(t, `{"data":{"transaction":null}}`, query(t, byTxnHash))
 	require.JSONEq(t, `{"data":{"sendRawTransaction":"`+hash+`"}}`, query(t, `mutation{sendRawTransaction(data:"`+hexutil.Encode(encoded.Bytes())+`")}`))
-	require.JSONEq(t, want(`"block":null,"index":null,"status":null`), query(t, byTxnHash))
+	require.JSONEq(t, want(`"block":null,"index":null,"status":null,"rawReceipt":"0x"`), query(t, byTxnHash))
 
 	require.NoError(t, m.InsertChain(chain.Slice(1, 2)))
-	require.JSONEq(t, want(`"block":{"number":"0x2"},"index":"0x0","status":"0x1"`), query(t, byTxnHash))
+	require.JSONEq(t, want(`"block":{"number":"0x2"},"index":"0x0","status":"0x1","rawReceipt":"`+hexutil.Encode(rawReceipt)+`"`), query(t, byTxnHash))
 }
