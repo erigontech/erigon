@@ -496,7 +496,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 	snapshotTaken = true
 
 	// An account with code exists. A zero-value call changes nothing on a callee that is
-	// absent or not empty, and a callee absent before the block is one of these (see StaticCall).
+	// absent or not empty, and a callee absent in the base state is one of these (see StaticCall).
 	zeroValueNoopIfAbsent := !isPrecompile && evm.chainRules.IsEIP161Enabled() && value.IsZero()
 	exist := code.Len() > 0
 	if !exist {
@@ -805,8 +805,9 @@ func (evm *EVM) StaticCall(caller accounts.Address, addr accounts.Address, input
 	// CALL's behavior, which loads the account via Exist() before the
 	// zero-value Transfer. Affects ethereum/tests RevertPrecompiledTouch_d3.
 	// The touch of an absent account that EIP-161 would remove again is a no-op,
-	// and an account with code is never empty. An account absent before the block
-	// is absent or not empty now: EIP-161 removes every empty account a transaction touches.
+	// and an account with code is never empty. An account absent in the base state (a tx boundary:
+	// before the block or after lower txs) is now absent, not empty, or already touched by this tx:
+	// EIP-161 removes every empty account a transaction touches.
 	touch := isPrecompile || code.Len() == 0
 	if touch && !isPrecompile && state.EIP161EmptyRemoval(evm.chainRules.IsEIP161Enabled(), evm.chainRules.IsAura, addr) {
 		if touch, err = evm.intraBlockState.OriginExist(addr); err != nil {
