@@ -103,11 +103,8 @@ func (s *logScanner) scan(ctx context.Context, logs types.Logs, matches []logMat
 		if err != nil {
 			return nil, err
 		}
-		if logs, err = appendRPCLogs(logs, r.Logs, s.filter, s.header.Time, s.maxResults); err != nil {
+		if logs, err = appendRPCLogs(logs, r.Logs, s.filter, s.header.Time, found, s.maxResults); err != nil {
 			return nil, err
-		}
-		if s.maxResults != 0 && found+len(logs) > s.maxResults {
-			return nil, errTooManyLogs(s.maxResults)
 		}
 	}
 	return logs, nil
@@ -232,14 +229,12 @@ func (q *logChunkQueue) drain(ctx context.Context, s *logScanner) error {
 }
 
 // scanParallel is scan with helpers that read on their own tx. Each reader claims the next chunk; the
-// caller's goroutine reads every chunk that no helper completed, so a helper is never required.
+// caller's goroutine reads every chunk that no helper completed, unless the result is over maxResults, so
+// a helper is never required.
 func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs types.Logs, matches []logMatch) (types.Logs, error) {
 	last := matches[len(matches)-1].blockNum
 	lastHash, ok, err := s.api.viewReader().CanonicalHash(ctx, s.tx, last)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
+	if err != nil || !ok { // the scan reports it when it gets to that block, after the errors of the blocks before
 		return s.scan(ctx, logs, matches, 0)
 	}
 

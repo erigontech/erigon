@@ -151,7 +151,7 @@ func (api *BaseAPI) resolveLogsBlockHash(ctx context.Context, tx kv.Tx, hash com
 // block; otherwise negative tags are resolved against the chain, defaulting to the
 // latest executed block. With checkFuture, ranges past the latest executed block are
 // rejected as they are resolved. Tags resolve on the view tx exposes, since
-// callers scan logs through that same tx.
+// callers scan the logs of that view.
 func (api *BaseAPI) resolveLogsRange(ctx context.Context, tx kv.Tx, crit filters.FilterCriteria, checkFuture bool) (begin, end, latestExecuted uint64, err error) {
 	if crit.BlockHash != nil {
 		number, err := api.resolveLogsBlockHash(ctx, tx, *crit.BlockHash)
@@ -466,15 +466,16 @@ func (api *BaseAPI) getLogsV3(ctx context.Context, db kv.TemporalRoDB, tx kv.Tem
 	}
 }
 
-func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, maxResults int) (types.Logs, error) {
+// appendRPCLogs appends the matching logs of a receipt. found more logs are not in logs, but count for maxResults.
+func appendRPCLogs(logs types.Logs, receiptLogs types.Logs, filter *types.LogFilter, blockTime uint64, found, maxResults int) (types.Logs, error) {
 	// One entry past the cap is enough to detect the overflow without converting the rest.
 	// At math.MaxInt there is no such entry, so the append stays unlimited.
 	var limit int
 	if maxResults != 0 && maxResults != math.MaxInt {
-		limit = maxResults + 1
+		limit = max(1, maxResults-found+1)
 	}
 	logs = receiptLogs.AppendFilteredLogs(logs, filter, blockTime, limit)
-	if maxResults != 0 && len(logs) > maxResults {
+	if maxResults != 0 && found+len(logs) > maxResults {
 		return nil, errTooManyLogs(maxResults)
 	}
 	return logs, nil

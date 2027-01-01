@@ -18,6 +18,7 @@ package jsonrpc
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"math"
 	"math/big"
@@ -208,15 +209,14 @@ func TestGetLogsParallelScanKeepsOrder(t *testing.T) {
 	}
 }
 
-// TestGetLogsParallelScanDuringReorg replaces the second half of the chain after the request opened its read tx and
-// before the helpers open theirs. The request reads its first receipt when the helpers are gone.
+// The logs must come from the chain the request sees, also when the helpers see another one.
 func TestGetLogsParallelScanDuringReorg(t *testing.T) {
 	m, crit, generate := newManyLogsGenerator(t, manyLogsTxsPerBlock)
 	requested, replacement := generate(manyLogsBlocks), generate(manyLogsBlocks/2)
 	require.NoError(t, m.InsertChain(requested))
 	withLogScanSlots(t, logScanHelpers)
-	var helpers sync.WaitGroup
-	helpers.Add(logScanHelpers)
+	var gone atomic.Int32
+	helpersGone := make(chan struct{})
 	reorg := sync.OnceFunc(func() { assert.NoError(t, m.InsertChain(replacement)) })
 	db := &scanReadDB{
 		TemporalRoDB: m.DB,
@@ -225,19 +225,19 @@ func TestGetLogsParallelScanDuringReorg(t *testing.T) {
 				reorg()
 			}
 		},
-		beforeReceipt: func(_ context.Context, txNumber int32) error {
+		beforeReceipt: func(ctx context.Context, txNumber int32) error {
 			if txNumber == 1 {
-				helpers.Wait()
+				return waitFor(ctx, helpersGone)
 			}
 			return nil
 		},
 		afterRollback: func(txNumber int32) {
-			if txNumber > 1 {
-				helpers.Done()
+			if txNumber > 1 && gone.Add(1) == logScanHelpers {
+				close(helpersGone)
 			}
 		},
 	}
-	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(m.Ctx, crit))
+	logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), db, nil, nil).GetLogs(readTxLimitCtx(t, m.Ctx), crit))
 	require.NoError(t, err)
 	requireManyLogs(t, logs, manyLogsTxsPerBlock)
 	for _, l := range logs {
@@ -245,8 +245,7 @@ func TestGetLogsParallelScanDuringReorg(t *testing.T) {
 	}
 }
 
-// TestGetLogsOverMaxResultsStopsTheHelpers has one helper finish two chunks while the request reads its own, which then
-// passes the limit. The other helper is inside a chunk, and leaves it only when it is canceled.
+// A request that passes the limit must not wait for a helper that is still inside a chunk.
 func TestGetLogsOverMaxResultsStopsTheHelpers(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
 	withLogScanSlots(t, 2)
@@ -283,8 +282,7 @@ func TestGetLogsOverMaxResultsStopsTheHelpers(t *testing.T) {
 	require.NoError(t, ctx.Err(), "the request waited for the helper")
 }
 
-// TestGetLogsHelperOverMaxResultsStopsTheOthers has a helper pass the limit when the request has no chunk left and waits.
-// The other helper is inside a chunk, and leaves it only when it is canceled.
+// A helper that passes the limit must cancel the others, since the request may already wait for them.
 func TestGetLogsHelperOverMaxResultsStopsTheOthers(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
 	withLogScanSlots(t, 2)
@@ -409,18 +407,30 @@ func TestGetLogsMissingHeaderOfEmptyBlock(t *testing.T) {
 	require.EqualError(t, err, "header not found: 3")
 }
 
-// logIndexTx counts the matches read from the log index, and fails the one at failAt.
+// logIndexTx counts the matches read from the log index, and fails the one at failAt. It also fails
+// the read of the canonical hash of block failCanonical.
 type logIndexTx struct {
 	kv.TemporalTx
-	failAt    int
-	read      int
-	onReceipt func()
+	failAt        int
+	read          int
+	failCanonical uint64
+	onReceipt     func()
 }
 
-var errLogIndex = errors.New("index read failed")
+var (
+	errLogIndex      = errors.New("index read failed")
+	errCanonicalHash = errors.New("canonical hash read failed")
+)
 
 func (tx *logIndexTx) BlockFilesRoTx() *blocksnapshots.View {
 	return tx.TemporalTx.(membatchwithdb.HasBlockFilesRoTx).BlockFilesRoTx()
+}
+
+func (tx *logIndexTx) GetOne(table string, k []byte) ([]byte, error) {
+	if table == kv.HeaderCanonical && tx.failCanonical != 0 && binary.BigEndian.Uint64(k) == tx.failCanonical {
+		return nil, errCanonicalHash
+	}
+	return tx.TemporalTx.GetOne(table, k)
 }
 
 func (tx *logIndexTx) IndexJoin(q kv.IndexQuery) (stream.U64, error) {
@@ -433,6 +443,14 @@ func (tx *logIndexTx) HistorySeek(name kv.Domain, k []byte, ts uint64) ([]byte, 
 		tx.onReceipt()
 	}
 	return tx.TemporalTx.HistorySeek(name, k, ts)
+}
+
+// GetAsOf is how a receipt that is not read from the receipt cache starts its re-execution.
+func (tx *logIndexTx) GetAsOf(name kv.Domain, k []byte, ts uint64) ([]byte, bool, error) {
+	if tx.onReceipt != nil {
+		tx.onReceipt()
+	}
+	return tx.TemporalTx.GetAsOf(name, k, ts)
 }
 
 type logIndexStream struct {
@@ -457,6 +475,19 @@ func TestGetLogsReadsMatchesBeforeIndexError(t *testing.T) {
 	require.ErrorContains(t, err, errExceedLogResults)
 	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, nil, &logIndexTx{TemporalTx: tx, failAt: 10}, 1, manyLogsBlocks, crit, 0, 0)
 	require.ErrorIs(t, err, errLogIndex)
+}
+
+func TestGetLogsParallelScanReadsReceiptsBeforeTheLastHeader(t *testing.T) {
+	t.Parallel()
+	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
+	tx, err := m.DB.BeginTemporalRo(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	failing := &logIndexTx{TemporalTx: tx, failCanonical: manyLogsBlocks}
+	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, m.DB, failing, 1, manyLogsBlocks, crit, 0, 5)
+	require.ErrorContains(t, err, errExceedLogResults)
+	_, err = newBaseApiForTest(m).getLogsV3(m.Ctx, m.DB, failing, 1, manyLogsBlocks, crit, 0, 0)
+	require.ErrorIs(t, err, errCanonicalHash)
 }
 
 func TestGetLogsRemoteReadsEachMatchAtOnce(t *testing.T) {

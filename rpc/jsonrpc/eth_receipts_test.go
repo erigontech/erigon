@@ -46,6 +46,7 @@ func TestAppendRPCLogs(t *testing.T) {
 		name        string
 		logs        types.Logs
 		receiptLogs types.Logs
+		found       int
 		maxResults  int
 		wantLen     int
 		wantErr     bool
@@ -55,13 +56,16 @@ func TestAppendRPCLogs(t *testing.T) {
 		{name: "at limit", receiptLogs: logsWithIndexes(3), maxResults: 3, wantLen: 3},
 		{name: "above limit", receiptLogs: logsWithIndexes(4), maxResults: 3, wantErr: true},
 		{name: "limit counts logs appended earlier", logs: logsWithIndexes(2), receiptLogs: logsWithIndexes(2), maxResults: 3, wantErr: true},
+		{name: "limit counts logs found elsewhere", receiptLogs: logsWithIndexes(2), found: 2, maxResults: 3, wantErr: true},
+		{name: "at limit with logs found elsewhere", receiptLogs: logsWithIndexes(1), found: 2, maxResults: 3, wantLen: 1},
+		{name: "over limit with logs found elsewhere", found: 4, maxResults: 3, wantErr: true},
 		{name: "nothing to append at limit", logs: logsWithIndexes(2), maxResults: 2, wantLen: 2},
 		{name: "cap at math.MaxInt", receiptLogs: logsWithIndexes(3), maxResults: math.MaxInt, wantLen: 3},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, types.NewLogFilter(nil, nil), blockTime, tc.maxResults)
+			got, err := appendRPCLogs(tc.logs, tc.receiptLogs, types.NewLogFilter(nil, nil), blockTime, tc.found, tc.maxResults)
 			if tc.wantErr {
 				require.Nil(t, got)
 				var rpcErr rpc.Error
@@ -78,6 +82,14 @@ func TestAppendRPCLogs(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAppendRPCLogsConvertsOneLogPastTheLimit(t *testing.T) {
+	logs := make(types.Logs, 0, 10)
+	_, err := appendRPCLogs(logs, logsWithIndexes(10), types.NewLogFilter(nil, nil), 42, 999, 1000)
+	require.ErrorContains(t, err, errExceedLogResults)
+	require.NotNil(t, logs[:3][1])
+	require.Nil(t, logs[:3][2])
 }
 
 // Every receipt of every block of the test chain carries the hash of its txn. Some blocks have
