@@ -32,6 +32,7 @@ import (
 
 	"github.com/c2h5oh/datasize"
 	"github.com/coder/websocket"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common/log/v3"
@@ -70,7 +71,7 @@ func dialWork(t *testing.T, callLimit, queueLimit int64) *workClient {
 	// Windows can take a write of any size into its send buffer, so without this a large answer may
 	// not wait for the client to read.
 	httpServer.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
-		_ = conn.(*net.TCPConn).SetWriteBuffer(0)
+		assert.NoError(t, conn.(*net.TCPConn).SetWriteBuffer(0))
 		return ctx
 	}
 	httpServer.Start()
@@ -278,7 +279,10 @@ func TestFullCallQueueTellsTheReasonBehindHeldNotifications(t *testing.T) {
 	<-client.service.holdEvent
 	defer func() { <-client.service.holdEvent }()
 
-	client.send(t, workCall(1, "block"), workCall(2, "block"), workCall(3, "block"))
+	// The quick call may still hold its slot, and then the first of these waits for it.
+	client.send(t, workCall(1, "block"))
+	client.waitRunning(t)
+	client.send(t, workCall(2, "block"), workCall(3, "block"))
 	_, event, err := client.Read(t.Context())
 	require.NoError(t, err)
 	require.Contains(t, string(event), "work_subscription")

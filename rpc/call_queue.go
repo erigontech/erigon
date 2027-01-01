@@ -19,7 +19,6 @@ package rpc
 import (
 	"container/list"
 	"errors"
-	"slices"
 	"sync"
 )
 
@@ -67,9 +66,15 @@ func (h *handler) queuedRequest(codec ServerCodec, msgs []*jsonrpcMessage, batch
 	// Refused and empty batches get an answer too, so they count as one call.
 	atOnce := uint(1)
 	if batch {
-		calls := slices.DeleteFunc(slices.Clone(msgs), (*jsonrpcMessage).runsNoCall)
-		if len(calls) > 0 && !hasInOrderCall(calls) {
-			atOnce = min(uint(len(calls)), h.maxBatchConcurrency)
+		calls, inOrder := uint(0), false
+		for _, msg := range msgs {
+			if !msg.runsNoCall() {
+				calls++
+				inOrder = inOrder || msg.runsInOrder()
+			}
+		}
+		if calls > 0 && !inOrder {
+			atOnce = min(calls, h.maxBatchConcurrency)
 		}
 	}
 	size := codec.messageSize() + max(len(msgs), 1)*queuedCallOverhead

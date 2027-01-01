@@ -37,7 +37,7 @@ import (
 type workService struct {
 	started, running atomic.Int64
 	gate             chan struct{} // Wait ends when it is closed
-	holdEvent        chan struct{} // Events sends its event after the first value, and lets it go after the third
+	holdEvent        chan struct{} // keeps the event of Events unwritten until the test lets it go
 }
 
 func (s *workService) begin() func() {
@@ -58,12 +58,18 @@ func (s *workService) Large() string { return strings.Repeat("x", 16<<20) }
 func (s *workService) Events(ctx context.Context) (*Subscription, error) {
 	notifier, _ := NotifierFromContext(ctx)
 	sub := notifier.CreateSubscription()
+	hold := func() {
+		select {
+		case s.holdEvent <- struct{}{}:
+		case <-s.gate:
+		}
+	}
 	go func() {
-		s.holdEvent <- struct{}{}
+		hold()
 		_ = CoalesceNotifications(notifier, func() {
 			_ = notifier.Notify(sub.ID, 1)
-			s.holdEvent <- struct{}{}
-			s.holdEvent <- struct{}{}
+			hold()
+			hold()
 		})
 	}()
 	return sub, nil
@@ -291,7 +297,7 @@ func TestCallQueueFullStopsReading(t *testing.T) {
 		in := json.NewDecoder(conn)
 		for id := range total {
 			synctest.Wait()
-			require.LessOrEqual(t, sent.Load(), int64(id+5), "the server reads although the queue is full")
+			require.LessOrEqual(t, sent.Load(), int64(id+4), "the server reads although the queue is full")
 			var msg jsonrpcMessage
 			require.NoError(t, in.Decode(&msg))
 			require.Equal(t, strconv.Itoa(10+id), string(msg.ID))
@@ -317,6 +323,7 @@ func TestCallQueueFullAnswersEveryCall(t *testing.T) {
 		for i := range total {
 			var msg jsonrpcMessage
 			require.NoError(t, in.Decode(&msg), "after %d answers", i)
+			require.Equal(t, strconv.Itoa(i), string(msg.ID))
 			require.Nil(t, msg.Error)
 		}
 	})
@@ -416,9 +423,12 @@ func TestCallQueueStartsEveryCall(t *testing.T) {
 	openGate()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Minute)))
 	in := json.NewDecoder(conn)
+	answered := map[string]bool{}
 	for range total {
 		var msg jsonrpcMessage
 		require.NoError(t, in.Decode(&msg))
+		answered[string(msg.ID)] = true
 	}
+	require.Len(t, answered, total)
 	require.EqualValues(t, total, service.started.Load())
 }
