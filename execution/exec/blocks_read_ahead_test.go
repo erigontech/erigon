@@ -1648,3 +1648,28 @@ func TestAddSendersRecoveryEvictsOnlyAFinishedRecovery(t *testing.T) {
 		require.False(t, ok)
 	})
 }
+
+func TestReadBlockWithSendersWaitsForARegisteredRecovery(t *testing.T) {
+	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	want := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	txns := make(types.Transactions, 256)
+	for i := range txns {
+		txns[i], err = types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}, *signer, key)
+		require.NoError(t, err)
+	}
+	bra := NewBlockReadAheader()
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	blockHash := header.Hash()
+	bra.AddHeaderAndBody(context.Background(), nil, nil, header, &types.Body{Transactions: txns})
+	bra.AddSendersRecovery(blockHash, StartSendersRecovery(context.Background(), nil, signer, txns))
+
+	block, ok := bra.ReadBlockWithSenders(blockHash)
+	require.True(t, ok, "a running recovery fills the senders of these txs")
+	for i, txn := range block.Transactions() {
+		sender, ok := txn.GetSender()
+		require.True(t, ok, "tx %d", i)
+		require.Equal(t, want, sender, "tx %d", i)
+	}
+}

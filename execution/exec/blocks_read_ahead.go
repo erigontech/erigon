@@ -831,6 +831,10 @@ func (bra *BlockReadAheader) ReadBlockWithSenders(blockHash common.Hash) (*types
 		return nil, false
 	}
 	if _, running := bra.deferred.Peek(blockHash); !running {
+		// A registered recovery still sets senders on these txs.
+		if r, ok := bra.recoveries.Peek(blockHash); ok {
+			<-r.done
+		}
 		for _, txn := range body.Transactions {
 			if _, ok := txn.GetSender(); !ok {
 				return nil, false
