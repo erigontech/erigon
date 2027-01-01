@@ -199,6 +199,17 @@ func TestPooledLegacySidecarReuseStopsAtOsaka(t *testing.T) {
 	pool.isPostOsaka.Store(true)
 	reasons = submitRemoteTxns(t, pool, sender, &replay)
 	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt}, reasons)
+
+	// A low fee must not hide the peer's use of the old proof format.
+	pool.cfg.MinFeeCap = replay.GetFeeCap().Uint64() + 1
+	next := encodeRemoteTxn(t, newTestTxnSlot(1, 0, 300_000, 300_000, 100_000))
+	var batch TxnSlots
+	batch.Append(&replay, sender[:], false)
+	batch.Append(next, sender[:], false)
+	pool.AddRemoteTxns(ctx, batch, gointerfaces.ConvertHashToH512([64]byte{1}), nil)
+	reasons, err := pool.processRemoteBatch(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.UnmatchedBlobTxExt, txpoolcfg.SkippedAfterKZGFailure}, reasons)
 }
 
 func TestValidationCachesNoCellsBeforeAmsterdam(t *testing.T) {

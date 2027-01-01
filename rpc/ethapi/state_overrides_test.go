@@ -17,6 +17,7 @@ import (
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
+	"github.com/erigontech/erigon/rpc"
 )
 
 type stubPrecompile struct{ name string }
@@ -127,6 +128,20 @@ func TestStateOverrideEmptyStateDiffKeepsAccountAbsent(t *testing.T) {
 	exists, err := ts.Exist(addr)
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+func TestStateOverrideStateAndStateDiffIsInvalidParams(t *testing.T) {
+	t.Parallel()
+
+	addr := accounts.InternAddress(common.HexToAddress("0x1000000000000000000000000000000000000004"))
+	ts := newVersionedCallState(state.NewNoopReader())
+	defer ts.Close()
+	empty := map[common.Hash]common.Hash{}
+	overrides := StateOverrides{addr: Account{State: &empty, StateDiff: &empty}}
+	err := overrides.Override(ts, vm.PrecompiledContracts{}, &chain.Rules{})
+	require.ErrorContains(t, err, "has both 'state' and 'stateDiff'")
+	var rpcErr *rpc.InvalidParamsError
+	require.ErrorAs(t, err, &rpcErr)
 }
 
 func TestStateOverridesBalanceDecoding(t *testing.T) {

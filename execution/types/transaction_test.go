@@ -1043,10 +1043,12 @@ func TestTransactionHashFromEncoding(t *testing.T) {
 			FeeCap:   *uint256.NewInt(2),
 		}
 	}
+	claimKey, claimMsg := common.Hash{1}, common.Hash{}
 	for _, txn := range []Transaction{
 		rightvrsTx,
 		MustSignNewTx(key, *LatestSignerForChainID(&u256.Num1), emptyTx),
 		signedEip2718Tx,
+		&FrameTransaction{Frames: []Frame{NewFrameClaim(to, claimKey[:], claimMsg[:]).ProofFrame([]byte{1, 2}, 5000)}},
 		signedDynFeeTx,
 		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
 		&SetCodeTransaction{DynamicFeeTransaction: dynFee(), Authorizations: []Authorization{{ChainID: u256.Num1, Address: to, Nonce: 2}}},
@@ -1103,9 +1105,11 @@ func TestTxnEncodingsCacheHashes(t *testing.T) {
 			FeeCap:   *uint256.NewInt(2),
 		}
 	}
+	claimKey, claimMsg := common.Hash{1}, common.Hash{}
 	txns := []Transaction{
 		rightvrsTx,
 		signedEip2718Tx,
+		&FrameTransaction{Frames: []Frame{NewFrameClaim(to, claimKey[:], claimMsg[:]).ProofFrame([]byte{1, 2}, 5000)}},
 		signedDynFeeTx,
 		&BlobTx{DynamicFeeTransaction: dynFee(), MaxFeePerBlobGas: *uint256.NewInt(3), BlobVersionedHashes: []common.Hash{{0x01}}},
 		&SetCodeTransaction{DynamicFeeTransaction: dynFee(), Authorizations: []Authorization{{ChainID: u256.Num1, Address: to, Nonce: 2}}},
@@ -1119,7 +1123,7 @@ func TestTxnEncodingsCacheHashes(t *testing.T) {
 			require.NoError(t, err)
 			decoded[i], err = DecodeTransaction(stored)
 			require.NoError(t, err)
-			require.NoError(t, encodings.Add(stored))
+			require.NoError(t, encodings.Add(stored, decoded[i]))
 		}
 		encodings.CacheHashes(decoded)
 		for i, txn := range txns {

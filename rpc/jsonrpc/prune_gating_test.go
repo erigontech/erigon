@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"strings"
 	"testing"
@@ -95,6 +96,8 @@ type pruneGatingAPIs struct {
 	trace   *TraceAPIImpl
 	// rwDB lets a test remove data the stored prune mode only claims is gone.
 	rwDB kv.TemporalRwDB
+	// tester builds more APIs over the same node, with empty caches.
+	tester *execmoduletester.ExecModuleTester
 }
 
 type pruneGatingRef struct {
@@ -178,18 +181,30 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
 		return apis.eth.GetStorageValues(ctx, map[common.Address]StorageKeys{testAddr: {{}}}, &bnh)
 	}},
+	{"eth_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
+		info, err := apis.eth.GetAccountInfo(ctx, testAddr, &bnh)
+		// It reads the same state as eth_getBalance, so it must fail with the same error.
+		if _, balanceErr := apis.eth.GetBalance(ctx, testAddr, &bnh); fmt.Sprint(err) != fmt.Sprint(balanceErr) {
+			return nil, fmt.Errorf("eth_getAccountInfo error %q, eth_getBalance error %q", fmt.Sprint(err), fmt.Sprint(balanceErr))
+		}
+		return info, err
+	}},
 	{"eth_exist", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.eth.Exist(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"graphql_getAccountInfo", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumber(ref.num))
+		balance, nonce, code, err := apis.graphql.GetAccountInfo(ctx, testAddr, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 		return []any{balance, nonce, code}, err
 	}},
 	{"graphql_getAccountStorage", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumber(ref.num))
+		return apis.graphql.GetAccountStorage(ctx, testAddr, "0x0", rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"debug_accountAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.AccountAt(ctx, ref.hash, 0, testAddr)
+	}},
+	{"debug_accountInfoAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.debug.AccountInfoAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr)
 	}},
 	{"debug_accountRange", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
@@ -286,6 +301,9 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	// These serve a block or one of its transactions without reading state or receipts.
 	{"debug_getRawBlock", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawBlock(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+	}},
+	{"debug_getRawTransactions", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
+		return apis.debug.GetRawTransactions(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
 	}},
 	{"debug_getRawTransaction", gatedByBlocks, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetRawTransaction(ctx, ref.txHash)
@@ -421,10 +439,10 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 	}},
 	{"eth_simulateV1", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		req := SimulationRequest{BlockStateCalls: []SimulatedBlock{{Calls: []ethapi.CallArgs{pruneGatingCallArgs()}}}}
-		return apis.eth.SimulateV1(ctx, req, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)))
+		return apis.eth.SimulateV1(ctx, req, new(rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))))
 	}},
 	{"graphql_call", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.graphql.Call(ctx, rpc.BlockNumber(ref.num), pruneGatingCallArgs())
+		return apis.graphql.Call(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num)), pruneGatingCallArgs())
 	}},
 	{"trace_callMany", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		bnh := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(ref.num))
@@ -610,7 +628,7 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.ErrorIs(t, err, state.ErrPruned)
 							// The witness entry calls the resolution step, not the endpoint that
 							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {
@@ -646,6 +664,36 @@ func TestExecutionWitnessReportsPrunedHistoryCode(t *testing.T) {
 	_, err := apis.debug.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)), nil)
 	require.ErrorIs(t, err, state.ErrPruned)
 	requirePrunedHistoryCode(t, err)
+}
+
+// TestEthMethodsReportPrunedHistoryCode covers the eth_* entry points missing from pruneGatingEndpoints.
+func TestEthMethodsReportPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	old := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num))
+	for name, call := range map[string]func() error{
+		"eth_getBlockByHash_withNumber": func() error {
+			_, err := apis.eth.GetBlockByHash(t.Context(), old, false)
+			return err
+		},
+		"eth_getWitness": func() error {
+			_, err := apis.eth.GetWitness(t.Context(), old)
+			return err
+		},
+		"eth_getTxWitness": func() error {
+			_, err := apis.eth.GetTxWitness(t.Context(), old, 0)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			require.ErrorIs(t, err, state.ErrPruned)
+			requirePrunedHistoryCode(t, err)
+		})
+	}
 }
 
 func pruneGateFires(boundary pruneGateBoundary, cfg pruneGatingConfig, blockNum, head uint64) bool {
@@ -778,6 +826,7 @@ func newPruneGatingAPIs(m *execmoduletester.ExecModuleTester) pruneGatingAPIs {
 	apis.overlay = NewOverlayAPI(otsBase, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, apis.ots)
 	apis.trace = NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	apis.rwDB = m.DB
+	apis.tester = m
 	return apis
 }
 
@@ -812,9 +861,10 @@ type prunedHistoryConfig struct {
 	receiptCache bool
 }
 
-// setupPhysicallyPrunedHistory retires state history on disk instead of only storing the
-// prune mode, which setupPruneGating deliberately does not do. Files are built as finality
-// advances, so the chain is PoS and the forkchoice is driven block by block.
+// setupPhysicallyPrunedHistory retires history files on disk instead of only storing the
+// prune mode, which setupPruneGating deliberately does not do. A mode that keeps all state
+// history must retire the receipt cache. Files are built as finality advances, so the
+// chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
 	ctx := t.Context()
@@ -870,9 +920,13 @@ func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneG
 	require.NoError(t, tx.Commit())
 
 	old := c.Blocks[prunedHistoryOldBlockIdx]
-	requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
-	if cfg.receiptCache {
-		requirePersistedReceipts(t, m, old)
+	if cfg.mode.History.PruneTo(prunedHistoryChainLen) > 0 {
+		requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
+		if cfg.receiptCache {
+			requirePersistedReceipts(t, m, old)
+		}
+	} else {
+		requireRetiredAbove(t, m, kv.RCacheDomain, old.NumberU64())
 	}
 
 	ref := func(b *types.Block) pruneGatingRef {

@@ -23,9 +23,12 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
@@ -105,6 +108,163 @@ func TestCustomConfigReadsMaxPayloadSize(t *testing.T) {
 	require.Equal(t, uint64(20_971_520), networkCfg.GossipMaxSize)
 }
 
+func TestCustomConfigHasNoMainnetBootNodes(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte("PRESET_BASE: mainnet\n"), 0o600))
+
+	_, networkCfg, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Empty(t, networkCfg.BootNodes)
+
+	CaplinConfig{BootstrapNodes: []string{"boot"}}.ApplyNetworkOverrides(&networkCfg)
+	require.Equal(t, []string{"boot"}, networkCfg.BootNodes)
+
+	mainnetCfg, _ := GetConfigsByNetwork(chainspec.MainnetChainID)
+	require.Equal(t, MainnetBootstrapNodes, mainnetCfg.BootNodes)
+}
+
+func TestDevnetConfigUsesValidatedSettings(t *testing.T) {
+	root := t.TempDir()
+	cfg := CaplinConfig{
+		CustomConfigPath:       filepath.Join(root, "config.yaml"),
+		CustomGenesisStatePath: filepath.Join(root, "genesis.ssz"),
+	}
+	require.NoError(t, os.WriteFile(cfg.CustomConfigPath, []byte(`PRESET_BASE: minimal
+MAX_PAYLOAD_SIZE: 20971520
+BLOB_SCHEDULE: [{EPOCH: 4, MAX_BLOBS_PER_BLOCK: 9}]
+GAS_LIMIT_SCHEDULE: [{EPOCH: 5, GAS_LIMIT: 200000000}]
+`), 0o600))
+	devnet, err := ReadDevnetConfig(cfg.CustomConfigPath, cfg.CustomGenesisStatePath)
+	require.NoError(t, err)
+	devnet.network.BootNodes = []string{"boot"}
+	devnet.network.StaticPeers = []string{"static"}
+	cfg.Devnet = devnet
+	require.NoError(t, dir.RemoveFile(cfg.CustomConfigPath))
+
+	beacon, network, err := cfg.LoadDevnetConfig()
+	require.NoError(t, err)
+	require.Equal(t, "minimal", beacon.PresetBase)
+	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
+	beacon.PQForkEpoch = 0
+	beacon.ForkVersionSchedule[common.Bytes4{}] = VersionScheduleEntry{StateVersion: PQVersion}
+	beacon.BlobSchedule[0].MaxBlobsPerBlock = 0
+	beacon.GasLimitSchedule[0].GasLimit = 0
+	network.GossipMaxSize = 0
+	network.BootNodes[0] = ""
+	network.StaticPeers[0] = ""
+
+	beacon, network, err = cfg.LoadDevnetConfig()
+	require.NoError(t, err)
+	require.NoError(t, beacon.CheckForkSupport())
+	require.Equal(t, uint64(20_971_520), network.GossipMaxSize)
+	genesis, ok := beacon.ForkVersionSchedule[common.Bytes4{}]
+	require.True(t, ok)
+	assert.Equal(t, Phase0Version, genesis.StateVersion)
+	assert.Equal(t, uint64(9), beacon.BlobSchedule[0].MaxBlobsPerBlock)
+	assert.Equal(t, uint64(200_000_000), beacon.GasLimitSchedule[0].GasLimit)
+	assert.Equal(t, []string{"boot"}, network.BootNodes)
+	assert.Equal(t, []string{"static"}, network.StaticPeers)
+
+	cfg.CustomConfigPath = "testdata/pq.yaml"
+	_, _, err = cfg.LoadDevnetConfig()
+	require.ErrorContains(t, err, "PQ_FORK_EPOCH is scheduled at 5")
+}
+
+func TestCustomConfigRejectsZeroSlotsPerEpoch(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, preset := range []string{"mainnet", "minimal"} {
+		t.Run(preset, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte("PRESET_BASE: "+preset+"\nSLOTS_PER_EPOCH: 0\n"), 0o600))
+			_, _, err := CustomConfig(path)
+			require.ErrorContains(t, err, "SLOTS_PER_EPOCH must be positive")
+		})
+	}
+}
+
+func TestCustomConfigReadsSlotDuration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, test := range []struct {
+		name, yaml string
+		want       uint64
+		wantErr    string
+	}{
+		{name: "mainnet default", yaml: "PRESET_BASE: mainnet\n", want: 12},
+		{name: "minimal default", yaml: "PRESET_BASE: minimal\n", want: 6},
+		{name: "mainnet milliseconds", yaml: "PRESET_BASE: mainnet\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "minimal milliseconds", yaml: "PRESET_BASE: minimal\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "seconds", yaml: "SECONDS_PER_SLOT: 4\n", want: 4},
+		{name: "equal keys", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: 4000\n", want: 4},
+		{name: "different keys", yaml: "SECONDS_PER_SLOT: 12\nSLOT_DURATION_MS: 4000\n", wantErr: "SLOT_DURATION_MS is 4000, but SECONDS_PER_SLOT is 12"},
+		{name: "part of a second", yaml: "SLOT_DURATION_MS: 4500\n", wantErr: "SLOT_DURATION_MS is 4500, want a multiple of 1000"},
+		{name: "less than a second", yaml: "SLOT_DURATION_MS: 500\n", wantErr: "SLOT_DURATION_MS is 500, want a multiple of 1000"},
+		{name: "zero milliseconds", yaml: "SLOT_DURATION_MS: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "zero seconds", yaml: "SECONDS_PER_SLOT: 0\n", wantErr: "a slot has 0 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "fraction of a millisecond", yaml: "SLOT_DURATION_MS: 4000.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction and part of a second", yaml: "SLOT_DURATION_MS: 4500.5\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below one second", yaml: "SECONDS_PER_SLOT: 0.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction below the float precision", yaml: "SLOT_DURATION_MS: 4000.0000000000001\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second", yaml: "SECONDS_PER_SLOT: 4.5\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "whole float seconds", yaml: "SECONDS_PER_SLOT: 12.0\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "seconds above the uint64 range", yaml: "SECONDS_PER_SLOT: 18446744073709551616\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "fraction of a second with equal milliseconds", yaml: "SECONDS_PER_SLOT: 4.5\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank milliseconds", yaml: "SLOT_DURATION_MS:\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "null milliseconds", yaml: "SECONDS_PER_SLOT: 4\nSLOT_DURATION_MS: null\n", wantErr: "SLOT_DURATION_MS must be a non-null YAML integer in the uint64 range"},
+		{name: "blank seconds", yaml: "SECONDS_PER_SLOT:\nSLOT_DURATION_MS: 4000\n", wantErr: "SECONDS_PER_SLOT must be a non-null YAML integer in the uint64 range"},
+		{name: "longest slot", yaml: "SLOT_DURATION_MS: 3600000\n", want: 3600},
+		{name: "too many milliseconds", yaml: "SLOT_DURATION_MS: 3601000\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "too many seconds", yaml: "SECONDS_PER_SLOT: 3601\n", wantErr: "a slot has 3601 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "too many seconds for a long epoch", yaml: "SLOTS_PER_EPOCH: 32768\nSLOTS_PER_HISTORICAL_ROOT: 65536\nSECONDS_PER_SLOT: 3600\n", wantErr: "a slot has 3600 seconds, want 1 to 2814: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+		{name: "longest epoch", yaml: "SLOTS_PER_EPOCH: 92233720\nSLOTS_PER_HISTORICAL_ROOT: 184467440\nSECONDS_PER_SLOT: 1\n", want: 1},
+		{name: "fraction of a slot in an epoch", yaml: "SLOTS_PER_EPOCH: 92233720.5\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
+		{name: "blank slots", yaml: "SLOTS_PER_EPOCH:\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH must be a non-null YAML integer in the uint64 range"},
+		{name: "too many slots in an epoch", yaml: "SLOTS_PER_EPOCH: 92233721\nSECONDS_PER_SLOT: 1\n", wantErr: "SLOTS_PER_EPOCH is 92233721, want at most 92233720"},
+		{name: "epoch longer than the historical root", yaml: "PRESET_BASE: minimal\nSLOTS_PER_EPOCH: 65\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 64, want 2 or more whole epochs of 65 slots"},
+		{name: "historical root with a part of an epoch", yaml: "SLOTS_PER_EPOCH: 24\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 8192, want 2 or more whole epochs of 24 slots"},
+		{name: "zero slots in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 0\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 0, want 2 or more whole epochs of 32 slots"},
+		{name: "one epoch in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 32\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT is 32, want 2 or more whole epochs of 32 slots"},
+		{name: "two epochs in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 64\n", want: 12},
+		{name: "fraction of a slot in a historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT: 8192.5\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
+		{name: "blank historical root", yaml: "SLOTS_PER_HISTORICAL_ROOT:\n", wantErr: "SLOTS_PER_HISTORICAL_ROOT must be a non-null YAML integer in the uint64 range"},
+		{name: "seconds that wrap to the milliseconds", yaml: "SECONDS_PER_SLOT: 2305843009213693956\nSLOT_DURATION_MS: 4000\n", wantErr: "a slot has 2305843009213693956 seconds, want 1 to 3600: check SECONDS_PER_SLOT, SLOT_DURATION_MS and SLOTS_PER_EPOCH"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, os.WriteFile(path, []byte(test.yaml), 0o600))
+			cfg, _, err := CustomConfig(path)
+			if test.wantErr != "" {
+				require.EqualError(t, err, test.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, test.want, cfg.SecondsPerSlot)
+		})
+	}
+}
+
+func TestCustomConfigBlankGloasEpochIsUnscheduled(t *testing.T) {
+	const earlierForks = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+	for _, preset := range []string{"mainnet", "minimal"} {
+		for _, test := range []struct {
+			gloas string
+			want  uint64
+		}{
+			{gloas: "GLOAS_FORK_EPOCH:\n", want: math.MaxUint64},
+			{gloas: "GLOAS_FORK_EPOCH: null\n", want: math.MaxUint64},
+			{gloas: "GLOAS_FORK_EPOCH: 0\n", want: 0},
+			{gloas: "GLOAS_FORK_EPOCH: 7\n", want: 7},
+		} {
+			t.Run(preset+"/"+test.gloas, func(t *testing.T) {
+				configPath := filepath.Join(t.TempDir(), "config.yaml")
+				config := "PRESET_BASE: " + preset + "\n" + earlierForks + test.gloas
+				require.NoError(t, os.WriteFile(configPath, []byte(config), 0o644))
+
+				beaconCfg, _, err := CustomConfig(configPath)
+				require.NoError(t, err)
+				require.Equal(t, test.want, beaconCfg.GloasForkEpoch)
+			})
+		}
+	}
+}
+
 func TestBlockRequestWindowFallsBackToSpecFormula(t *testing.T) {
 	cfg := BeaconChainConfig{MinValidatorWithdrawabilityDelay: 256, ChurnLimitQuotient: 65_536}
 	require.Equal(t, uint64(33_024), cfg.MinEpochsForBlockRequests())
@@ -161,7 +321,10 @@ func TestCustomConfigBoundsMaxValidatorsPerCommittee(t *testing.T) {
 	}
 }
 
-const forksThroughFulu = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+const (
+	forksThroughDeneb = "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\n"
+	forksThroughFulu  = forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 0\n"
+)
 
 func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 	for name, tc := range map[string]struct {
@@ -170,12 +333,11 @@ func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 	}{
 		"HezeBeforeGloas":     {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 10\nHEZE_FORK_EPOCH: 5\n", wantErr: true},
 		"HezeWithoutGloas":    {yaml: forksThroughFulu + "HEZE_FORK_EPOCH: 5\n", wantErr: true},
-		"HezeWithoutFulu":     {yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 0\nELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
+		"HezeWithoutFulu":     {yaml: forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
 		"HezeWithoutAltair":   {yaml: "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 1\n", wantErr: true},
 		"HezeAtGloas":         {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 5\n"},
 		"HezeAfterGloas":      {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n"},
-		"GloasWithoutFulu":    {yaml: "GLOAS_FORK_EPOCH: 5\n"},
-		"ElectraBeforeDeneb":  {yaml: "DENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},
+		"ElectraBeforeDeneb":  {yaml: "ALTAIR_FORK_EPOCH: 0\nBELLATRIX_FORK_EPOCH: 0\nCAPELLA_FORK_EPOCH: 0\nDENEB_FORK_EPOCH: 3\nELECTRA_FORK_EPOCH: 2\n", wantErr: true},
 		"AllForksUnscheduled": {yaml: "SECONDS_PER_SLOT: 12\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -188,6 +350,132 @@ func TestCustomConfigRejectsForkEpochsOutOfOrder(t *testing.T) {
 			}
 			require.NoError(t, err)
 		})
+	}
+}
+
+func TestPQStartupGate(t *testing.T) {
+	for id, cfg := range BeaconConfigs {
+		require.NoError(t, cfg.CheckForkSupport(), id)
+		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch, id)
+	}
+	cfg, _, err := CustomConfig("testdata/pq.yaml")
+	require.NoError(t, err)
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+}
+
+func TestCustomConfigNullForkEpoch(t *testing.T) {
+	for _, preset := range []string{"mainnet", "minimal"} {
+		for _, fork := range []struct {
+			name      string
+			version   StateVersion
+			ancestors string
+			next      string
+		}{
+			{"ALTAIR", AltairVersion, "", "BELLATRIX"},
+			{"FULU", FuluVersion, forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\n", "GLOAS"},
+		} {
+			for _, value := range []string{"omitted", "null", "0"} {
+				t.Run(preset+"/"+fork.name+"/"+value, func(t *testing.T) {
+					path := filepath.Join(t.TempDir(), "config.yaml")
+					config := "PRESET_BASE: " + preset + "\n" + fork.ancestors
+					if value != "omitted" {
+						config += fork.name + "_FORK_EPOCH: " + value + "\n"
+					}
+					require.NoError(t, os.WriteFile(path, []byte(config), 0o644))
+					cfg, _, err := CustomConfig(path)
+					require.NoError(t, err)
+					epoch := cfg.GetForkEpochByVersion(fork.version)
+					config += fork.next + "_FORK_EPOCH: 411393\n"
+					require.NoError(t, os.WriteFile(path, []byte(config), 0o644))
+					_, _, err = CustomConfig(path)
+					if value == "0" {
+						require.Zero(t, epoch)
+						require.NoError(t, err)
+						return
+					}
+					assert.Equal(t, uint64(math.MaxUint64), epoch)
+					require.EqualError(t, err, fork.next+"_FORK_EPOCH requires "+fork.name+"_FORK_EPOCH")
+				})
+			}
+		}
+	}
+}
+
+func TestCustomConfigRejectsForkAfterUnscheduledFork(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml string
+		err  string
+	}{
+		"GloasWithoutFulu":   {forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\nGLOAS_FORK_EPOCH: 5\n", "GLOAS_FORK_EPOCH requires FULU_FORK_EPOCH"},
+		"GloasWithoutAltair": {"GLOAS_FORK_EPOCH: 5\n", "GLOAS_FORK_EPOCH requires ALTAIR_FORK_EPOCH"},
+		"FuluWithoutElectra": {forksThroughDeneb + "FULU_FORK_EPOCH: 5\n", "FULU_FORK_EPOCH requires ELECTRA_FORK_EPOCH"},
+		"PQWithoutHeze":      {forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nPQ_FORK_EPOCH: 0\n", "PQ_FORK_EPOCH requires HEZE_FORK_EPOCH"},
+		"PQBeforeHeze":       {forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 5\nPQ_FORK_EPOCH: 4\n", "PQ_FORK_EPOCH 4 is before HEZE_FORK_EPOCH 5"},
+		"PQWithoutFulu":      {forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\nPQ_FORK_EPOCH: 0\n", "PQ_FORK_EPOCH requires FULU_FORK_EPOCH"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(path)
+			require.EqualError(t, err, tc.err)
+		})
+	}
+}
+
+func requireForkWalkAgreesWithSchedule(t *testing.T, cfg *BeaconChainConfig) {
+	t.Helper()
+	for _, entry := range cfg.ForkVersionSchedule {
+		if entry.Epoch == math.MaxUint64 {
+			continue
+		}
+		for _, epoch := range []uint64{max(entry.Epoch, 1) - 1, entry.Epoch, entry.Epoch + 1} {
+			want := Phase0Version
+			for _, other := range cfg.ForkVersionSchedule {
+				if other.Epoch != math.MaxUint64 && other.Epoch <= epoch {
+					want = max(want, other.StateVersion)
+				}
+			}
+			require.Equal(t, want, cfg.GetCurrentStateVersion(epoch), "%s epoch %d", cfg.ConfigName, epoch)
+		}
+	}
+}
+
+func TestForkWalkAgreesWithForkSchedule(t *testing.T) {
+	for id, cfg := range BeaconConfigs {
+		t.Run(fmt.Sprint(id), func(t *testing.T) {
+			requireForkWalkAgreesWithSchedule(t, &cfg)
+		})
+	}
+	configs := map[string]string{
+		"AllForksUnscheduled": "SECONDS_PER_SLOT: 12\n",
+		"ThroughFulu":         forksThroughFulu,
+		"Gloas":               forksThroughFulu + "GLOAS_FORK_EPOCH: 5\n",
+		"Heze":                forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 6\n",
+		"GloasAtFulu":         forksThroughDeneb + "ELECTRA_FORK_EPOCH: 0\nFULU_FORK_EPOCH: 5\nGLOAS_FORK_EPOCH: 5\n",
+		"PQ":                  forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 7\nPQ_FORK_EPOCH: 9\n",
+		"PQTie":               forksThroughFulu + "GLOAS_FORK_EPOCH: 5\nHEZE_FORK_EPOCH: 7\nPQ_FORK_EPOCH: 7\n",
+	}
+	for name, yaml := range configs {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(path, []byte(yaml), 0o644))
+			cfg, _, err := CustomConfig(path)
+			require.NoError(t, err)
+			requireForkWalkAgreesWithSchedule(t, &cfg)
+		})
+	}
+}
+
+func TestUnscheduledPQCannotReplaceGenesis(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, extra := range []string{"", "FAR_FUTURE_EPOCH: 42\n"} {
+		require.NoError(t, os.WriteFile(path, []byte("GENESIS_FORK_VERSION: 0x12345678\nPQ_FORK_VERSION: 0x12345678\n"+extra), 0o644))
+		cfg, _, err := CustomConfig(path)
+		require.NoError(t, err)
+		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
+		entry, ok := cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0x12345678)]
+		require.True(t, ok)
+		require.Equal(t, VersionScheduleEntry{StateVersion: Phase0Version, Epoch: 0}, entry)
 	}
 }
 
@@ -217,7 +505,7 @@ func TestCustomConfigRejectsScheduledForksSharingAVersion(t *testing.T) {
 
 func TestCustomConfigGasLimitSchedule(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "config.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(`GLOAS_FORK_EPOCH: 10
+	require.NoError(t, os.WriteFile(configPath, []byte(forksThroughFulu+`GLOAS_FORK_EPOCH: 10
 GAS_LIMIT_SCHEDULE:
   - EPOCH: 20
     GAS_LIMIT: 200000000
@@ -414,7 +702,7 @@ MIN_BUILDER_WITHDRAWABILITY_DELAY: 8192
 }
 
 func TestCustomConfigRejectsGloasRequestTypeMismatch(t *testing.T) {
-	yamlContent := `
+	yamlContent := forksThroughFulu + `
 PRESET_BASE: minimal
 GLOAS_FORK_EPOCH: 1
 BUILDER_DEPOSIT_REQUEST_TYPE: 0x09
@@ -429,7 +717,7 @@ BUILDER_DEPOSIT_REQUEST_TYPE: 0x09
 }
 
 func TestCustomConfigRejectsElectraRequestTypeMismatchWithoutGloas(t *testing.T) {
-	yamlContent := `
+	yamlContent := forksThroughDeneb + `
 PRESET_BASE: minimal
 ELECTRA_FORK_EPOCH: 1
 DEPOSIT_REQUEST_TYPE: 0x09
@@ -443,8 +731,18 @@ DEPOSIT_REQUEST_TYPE: 0x09
 	require.Contains(t, err.Error(), "DEPOSIT_REQUEST_TYPE mismatch")
 }
 
-func TestCustomConfigRejectsBaseRequestTypeMismatchWhenOnlyGloasScheduled(t *testing.T) {
-	yamlContent := `
+func TestValidateExecutionRequestTypeConstantsWithOnlyGloasScheduled(t *testing.T) {
+	cfg := MainnetBeaconConfig
+	ApplyMinimalPreset(&cfg)
+	cfg.ElectraForkEpoch = math.MaxUint64
+	cfg.FuluForkEpoch = math.MaxUint64
+	cfg.GloasForkEpoch = 1
+	cfg.DepositRequestType = 0x09
+	require.ErrorContains(t, cfg.ValidateExecutionRequestTypeConstants(), "DEPOSIT_REQUEST_TYPE mismatch")
+}
+
+func TestCustomConfigRejectsBaseRequestTypeMismatchWithGloas(t *testing.T) {
+	yamlContent := forksThroughFulu + `
 PRESET_BASE: minimal
 GLOAS_FORK_EPOCH: 1
 DEPOSIT_REQUEST_TYPE: 0x09
@@ -554,8 +852,35 @@ func TestForkSchemaMatchesSlot(t *testing.T) {
 	}
 }
 
-// Mainnet keeps Gloas at FAR_FUTURE_EPOCH, so no slot maps to it and every
-// Gloas-schema object is inconsistent whatever slot it claims.
+func TestCurrentStateVersionKeepsScheduledDescendantsAfterGenesis(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	yamlContent := forksThroughFulu + "GENESIS_SLOT: 64\nGENESIS_EPOCH: 2\nGLOAS_FORK_EPOCH: 0\n"
+	require.NoError(t, os.WriteFile(configPath, []byte(yamlContent), 0o644))
+	cfg, _, err := CustomConfig(configPath)
+	require.NoError(t, err)
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(1))
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(2))
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(3))
+}
+
+func TestCurrentStateVersionSkipsUnscheduledSentinels(t *testing.T) {
+	cfg := BeaconConfigs[chainspec.HoodiChainID]
+	require.Equal(t, GloasVersion, cfg.GetCurrentStateVersion(math.MaxUint64))
+}
+
+func TestForkSchemaMatchesSlotRejectsUnsupportedForkLayouts(t *testing.T) {
+	cfg, _, err := CustomConfig("testdata/pq.yaml")
+	require.NoError(t, err)
+	slot := cfg.PQForkEpoch * cfg.SlotsPerEpoch
+	require.True(t, cfg.ForkSchemaMatchesSlot(slot-1, HezeVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(slot-1, PQVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(slot, PQVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(slot, HezeVersion))
+	require.False(t, cfg.ForkSchemaMatchesSlot(slot, GloasVersion))
+}
+
+// With Gloas at FAR_FUTURE_EPOCH no slot maps to it, so every Gloas-schema
+// object is inconsistent whatever slot it claims.
 func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 	cfg := MainnetBeaconConfig
 	cfg.InitializeForkSchedule()
@@ -568,10 +893,121 @@ func TestForkSchemaMatchesSlotFarFutureGloas(t *testing.T) {
 }
 
 func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
-	require.Equal(t, uint64(9_000_000), CaplinConfig{BlobsArchiveFromSlot: 9_000_000}.SnapshotBlobsFromSlot())
-	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
+	retention := CaplinRetention{Sidecars: CaplinFloor{Archive: true, Slot: 9_000_000}}
+	require.Equal(t, uint64(9_000_000), CaplinConfig{Retention: retention}.SnapshotBlobsFromSlot())
+	require.Zero(t, CaplinConfig{Retention: retention, CustomConfigPath: "config.yaml"}.SnapshotBlobsFromSlot(),
 		"a custom beacon config may widen the serving window the download filter cannot see")
-	require.Zero(t, CaplinConfig{BlobsArchiveFromSlot: 9_000_000, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
+	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
+}
+
+func TestCaplinRetentionMayChangeTo(t *testing.T) {
+	minimal := CaplinRetention{}
+	window := MainnetBeaconConfig.DefaultSidecarWindowSlots()
+	require.Equal(t, uint64(131_072), window)
+	sidecars := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Sidecars: CaplinFloor{Distance: slots}}
+	}
+	blocks := CaplinRetention{Blocks: true}
+	states := CaplinRetention{Blocks: true, States: true}
+	distance := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Distance: slots}}
+	}
+	from := func(slot uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Archive: true, Slot: slot}}
+	}
+	for _, tc := range []struct {
+		name          string
+		stored, asked CaplinRetention
+		allowed       bool
+	}{
+		{"same minimal", minimal, minimal, true},
+		{"minimal to one window", minimal, sidecars(window), true},
+		{"minimal beyond the window", minimal, sidecars(window + 1), false},
+		{"one window to minimal", sidecars(window), minimal, true},
+		{"reduce sidecar distance", sidecars(300_000), sidecars(200_000), true},
+		{"increase sidecar distance", sidecars(200_000), sidecars(300_000), false},
+		{"reduce stored distance to 150000", sidecars(200_000), sidecars(150_000), true},
+		{"increase stored distance by one slot", sidecars(200_000), sidecars(200_001), false},
+		{"add blocks", minimal, blocks, false},
+		{"drop blocks", blocks, minimal, true},
+		{"add states", blocks, states, false},
+		{"drop states", states, blocks, true},
+		{"trade states for sidecars", states, from(0), false},
+		{"trade sidecars for states", from(0), states, false},
+		{"window to distance", blocks, distance(window + 10), false},
+		{"distance to window", distance(window + 10), blocks, true},
+		{"window to fixed", blocks, from(10), false},
+		{"fixed to window", from(10), blocks, true},
+		{"same distance", distance(window + 10), distance(window + 10), true},
+		{"shorter distance", distance(window + 10), distance(window + 9), true},
+		{"longer distance", distance(window + 10), distance(window + 11), false},
+		{"same slot", from(10), from(10), true},
+		{"later slot", from(10), from(11), true},
+		{"earlier slot", from(10), from(9), false},
+		{"all to fixed", from(0), from(1), true},
+		{"fixed to all", from(1), from(0), false},
+		{"all to distance", from(0), distance(10), true},
+		{"distance to all", distance(10), from(0), false},
+		{"fixed to one window", from(9_000_000), distance(window), true},
+		{"fixed beyond one window", from(9_000_000), distance(window + 1), false},
+		{"distance to fixed", distance(10), from(11), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.allowed, tc.stored.MayChangeTo(tc.asked, window))
+		})
+	}
+}
+
+func TestCaplinRetentionSidecarWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		blobs, columns uint64
+	}{
+		{"shorter column window", 10, 5},
+		{"shorter blob window", 5, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := MainnetBeaconConfig
+			cfg.MinEpochsForBlobSidecarsRequests = tc.blobs
+			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columns
+			window := cfg.DefaultSidecarWindowSlots()
+			require.Equal(t, uint64(160), window)
+			minimal := CaplinRetention{}
+			require.True(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 160}}, window))
+			require.False(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 320}}, window))
+		})
+	}
+}
+
+func TestSidecarDistanceFloors(t *testing.T) {
+	const head = uint64(1_000_017)
+	forked := MainnetBeaconConfig
+	forked.DenebForkEpoch, forked.FuluForkEpoch = 0, 0
+	beforeDeneb := MainnetBeaconConfig
+	beforeDeneb.DenebForkEpoch, beforeDeneb.FuluForkEpoch = math.MaxUint64, math.MaxUint64
+	beforeFulu := MainnetBeaconConfig
+	beforeFulu.DenebForkEpoch, beforeFulu.FuluForkEpoch = 0, math.MaxUint64
+	window := forked.BlobSidecarServeRangeStartSlot(head)
+
+	for _, tc := range []struct {
+		name                 string
+		beacon               *BeaconChainConfig
+		distance             uint64
+		wantBlob, wantColumn uint64
+	}{
+		{"zero distance uses the serving window", &forked, 0, window, window},
+		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
+		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
+		{"longer than the chain", &forked, 2_000_000, 0, 0},
+		{"before Deneb", &beforeDeneb, 300_000, 0, 0},
+		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Distance: tc.distance}}}
+			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
+			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
+		})
+	}
 }
 
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
@@ -585,6 +1021,26 @@ func TestHezeForkConfig(t *testing.T) {
 	}
 	minimal := MainnetBeaconConfig
 	ApplyMinimalPreset(&minimal)
+}
+
+func TestPQForkKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	for _, epoch := range []string{"", "PQ_FORK_EPOCH: null\n", "PQ_FORK_EPOCH: 18446744073709551615\n"} {
+		require.NoError(t, os.WriteFile(path, []byte("PQ_FORK_VERSION: 0x87654321\n"+epoch), 0o644))
+		cfg, _, err := CustomConfig(path)
+		require.NoError(t, err)
+		require.Equal(t, uint64(math.MaxUint64), cfg.PQForkEpoch)
+		require.NoError(t, cfg.CheckForkSupport())
+	}
+	content := forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nHEZE_FORK_EPOCH: 0\nPQ_FORK_VERSION: 0x87654321\nPQ_FORK_EPOCH: 0\n"
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+	cfg, _, err := CustomConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, PQVersion, cfg.GetCurrentStateVersion(0))
+	require.Equal(t, uint32(0x87654321), cfg.GetForkVersionByVersion(PQVersion))
+	require.Zero(t, cfg.GetForkEpochByVersion(PQVersion))
+	require.Equal(t, VersionScheduleEntry{Epoch: 0, StateVersion: PQVersion}, cfg.ForkVersionSchedule[utils.Uint32ToBytes4(0x87654321)])
+	require.EqualError(t, cfg.CheckForkSupport(), "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 0")
 }
 
 func TestHezeForkSchedule(t *testing.T) {
@@ -648,7 +1104,9 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
+		{name: "one window inside an epoch", keep: 4_096 * 16, head: 5_000*16 + 7, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
 		{name: "keep forever", keep: ^uint64(0), head: 11, want: 0},
@@ -657,6 +1115,80 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			require.Equal(t, test.want, CaplinConfig{ColumnKeepSlots: test.keep}.ColumnRetentionFloor(&beaconCfg, test.head))
+		})
+	}
+}
+
+func TestCustomConfigChecksPQRegistrationRequestTypes(t *testing.T) {
+	heze := forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nHEZE_FORK_EPOCH: 2\n"
+	for name, tc := range map[string]struct {
+		yaml    string
+		wantErr string
+	}{
+		"Mainnet values":                  {yaml: heze},
+		"Equal":                           {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x05\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Swapped":                         {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Validator type is old":           {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Builder type is old":             {yaml: heze + "BUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x04\n", wantErr: "BUILDER_PQ_REGISTRATION_REQUEST_TYPE"},
+		"Unscheduled Heze, bad":           {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 1\nVALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x06\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x05\n"},
+		"Ascending pair, not execution's": {yaml: heze + "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE: 0x07\nBUILDER_PQ_REGISTRATION_REQUEST_TYPE: 0x08\n", wantErr: "VALIDATOR_PQ_REGISTRATION_REQUEST_TYPE"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			_, _, err := CustomConfig(configPath)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestAttesterSlashingsDisabledEpochOfBuiltInNetworks(t *testing.T) {
+	for name, want := range map[string]uint64{
+		networkname.Mainnet:  501248,
+		networkname.Sepolia:  373880,
+		networkname.Hoodi:    148672,
+		networkname.Gnosis:   math.MaxUint64,
+		networkname.Chiado:   math.MaxUint64,
+		networkname.Bloatnet: math.MaxUint64,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, cfg, _, err := GetConfigsByNetworkName(name)
+			require.NoError(t, err)
+			require.Equal(t, want, cfg.AttesterSlashingsDisabledEpoch)
+			if want == math.MaxUint64 {
+				require.False(t, cfg.AttesterSlashingsDisabled(math.MaxUint64))
+				return
+			}
+			first := want * cfg.SlotsPerEpoch
+			require.False(t, cfg.AttesterSlashingsDisabled(first-1))
+			require.True(t, cfg.AttesterSlashingsDisabled(first))
+		})
+	}
+}
+
+func TestCustomConfigAttesterSlashingsDisabledEpoch(t *testing.T) {
+	gloas := forksThroughFulu + "GLOAS_FORK_EPOCH: 10\n"
+	for name, tc := range map[string]struct {
+		yaml string
+		want uint64
+	}{
+		"key":                       {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 20\n", want: 20},
+		"key before Gloas":          {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: 5\n", want: 5},
+		"no key":                    {yaml: gloas, want: 10},
+		"no key, Gloas unscheduled": {yaml: forksThroughFulu, want: math.MaxUint64},
+		"null":                      {yaml: gloas + "ATTESTER_SLASHINGS_DISABLED_EPOCH: null\n", want: 10},
+		"explicit never":            {yaml: forksThroughFulu + "GLOAS_FORK_EPOCH: 0\nATTESTER_SLASHINGS_DISABLED_EPOCH: 18446744073709551615\n", want: math.MaxUint64},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configPath := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configPath, []byte(tc.yaml), 0o644))
+			cfg, _, err := CustomConfig(configPath)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.AttesterSlashingsDisabledEpoch)
 		})
 	}
 }

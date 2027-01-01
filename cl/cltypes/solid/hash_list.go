@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/clonable"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/ssz"
 )
@@ -47,11 +48,20 @@ func (h *hashList) Bytes() []byte {
 }
 
 func (h *hashList) MarshalJSON() ([]byte, error) {
-	list := make([]common.Hash, h.l)
-	for i := 0; i < h.l; i++ {
-		list[i] = h.Get(i)
+	if h == nil {
+		return []byte("null"), nil
 	}
-	return json.Marshal(list)
+	used := h.Bytes()
+	out := make([]byte, 0, 2+h.l*(hexutil.QuotedLen(length.Hash)+1))
+	out = append(out, '[')
+	for off := 0; off < len(used); off += length.Hash {
+		if off > 0 {
+			out = append(out, ',')
+		}
+		out = hexutil.AppendQuoted(out, used[off:off+length.Hash])
+	}
+	out = append(out, ']')
+	return out, nil
 }
 
 func (h *hashList) UnmarshalJSON(buf []byte) error {

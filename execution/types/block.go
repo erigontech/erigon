@@ -1516,7 +1516,7 @@ var txnFieldCount = map[byte]int{
 	DynamicFeeTxType: 12,
 	BlobTxType:       14,
 	SetCodeTxType:    13,
-	FrameTxType:      8,
+	FrameTxType:      FrameTxPayloadFields,
 }
 
 // checkTxnShape reports whether binary is framed as one transaction of a type this code knows: the
@@ -1606,16 +1606,15 @@ func (b *Body) RawBody() *RawBody {
 	return br
 }
 
-// Size returns the true RLP encoded storage size of the block, either by encoding
-// and returning it, or returning a previously cached value.
+// Size returns the RLP-encoded size of the block, computed from the encoding
+// lengths or taken from the cached value.
 func (b *Block) Size() common.StorageSize {
 	if size := b.size.Load(); size > 0 {
 		return common.StorageSize(size)
 	}
-	c := writeCounter(0)
-	_ = rlp.Encode(&c, b)
-	b.size.Store(uint64(c))
-	return common.StorageSize(c)
+	size := uint64(rlp.ListLen(b.EncodingSize()))
+	b.size.Store(size)
+	return common.StorageSize(size)
 }
 
 // SanityCheck can be used to prevent that unbounded fields are
@@ -1644,13 +1643,6 @@ func (b *Block) HashCheck(fullCheck bool) error {
 	}
 
 	return nil
-}
-
-type writeCounter common.StorageSize
-
-func (c *writeCounter) Write(b []byte) (int, error) {
-	*c += writeCounter(len(b))
-	return len(b), nil
 }
 
 func CalcUncleHash(uncles []*Header) common.Hash {

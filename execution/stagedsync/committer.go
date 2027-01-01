@@ -25,6 +25,7 @@ import (
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -53,10 +54,11 @@ type pendingBlock struct {
 	txSeen bool
 }
 
-// computedAheadCount counts BAL compute-ahead computations across all calculators;
-// only tests read it (to assert compute-ahead actually engaged rather than
-// silently degrading to incremental).
-var computedAheadCount atomic.Int64
+// Tests use these counters to check which commitment path actually ran.
+var (
+	computedAheadCount atomic.Int64
+	batchedBlockCount  atomic.Int64
+)
 
 // logNpPhases emits the per-block additive newPayload phase breakdown
 // (stage/exec/commit/overlap/gap/residual) for perf attribution.
@@ -72,6 +74,10 @@ var commitmentIntraBlockTxs = dbg.EnvInt("COMMITMENT_INTRABLOCK_TXS", 0)
 // performed so far; ResetComputedAheadForTest zeroes it. Test-only observability.
 func ComputedAheadCountForTest() int64 { return computedAheadCount.Load() }
 func ResetComputedAheadForTest()       { computedAheadCount.Store(0) }
+
+// BatchedBlockCountForTest counts blocks whose commitment was still pending
+// when the calculator reached the end of the next block.
+func BatchedBlockCountForTest() int64 { return batchedBlockCount.Load() }
 
 // commitmentCalculator receives the same txResult/blockResult stream as the
 // apply loop (via a fan-out channel), accumulates key touches, and decides when
@@ -238,6 +244,7 @@ func newCommitmentCalculator(
 	out chan commitmentResult,
 	drTemplate *state.LayeredDomainReader,
 	logCommit func(commitment.CommitProgress),
+	spareQueue chan chan prefetchItem,
 ) (*commitmentCalculator, error) {
 	// ModeUpdate carries values in its btree for the trie to read; the parallel
 	// trie reads leaf values from the as-of reader and v3 owns its own collected
@@ -251,9 +258,7 @@ func newCommitmentCalculator(
 	}
 
 	// Persistent read-only tx for lazy-loading state, living for the calculator's
-	// lifetime. Rolled back in Stop() (not deferred here); it never spans a prune,
-	// since Stop() runs before the stageloop commit and prune only fires between
-	// batches.
+	// lifetime. Rolled back in Stop() (not deferred here).
 	roTx, err := db.BeginTemporalRo(workCtx) //nolint:gocritic
 	if err != nil {
 		// A cancellation here often carries a richer cause (why the batch aborted);
@@ -298,7 +303,7 @@ func newCommitmentCalculator(
 				cc.readAtNum, cc.readAtHash = n, h
 			}
 		}
-		cc.branchPrefetch = newBranchPrefetcher(workCtx, db)
+		cc.branchPrefetch = newBranchPrefetcher(workCtx, db, spareQueue)
 		asOfReader.prefetched = cc.branchPrefetch
 	}
 	if dbg.BALCommitmentWarmupReaders() > 0 {
@@ -488,6 +493,10 @@ func (cc *commitmentCalculator) handleMessage(ctx context.Context, msg applyResu
 			return
 		}
 
+		if cc.shouldComputeOnRequest() {
+			batchedBlockCount.Add(1)
+		}
+
 		// lastBlockResultSeen opens the compute-ahead gate for the next block
 		// (its baseline is now in sd.mem).
 		cc.lastBlockResult = r
@@ -579,7 +588,7 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 		return
 	}
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && cc.branchPrefetch != nil {
-		cc.prefetchWrites(bal.ToWriteSet(req.bal, math.MaxUint32))
+		cc.prefetchBAL(req.bal)
 	}
 	mode := calcModeIncremental
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && dbg.BALDrivenCommitment {
@@ -695,6 +704,7 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 			return
 		}
 	}
+	cc.doms.HandOffCommitment()
 	cc.computedAhead[req.blockNum] = true
 	cc.balRoots[req.blockNum] = rh
 	computedAheadCount.Add(1)
@@ -740,6 +750,17 @@ func (cc *commitmentCalculator) checkpointStepsFromBAL(ctx context.Context, req 
 	return after, nil
 }
 
+func (cc *commitmentCalculator) accumulateBAL(list types.BlockAccessList, after int64, end uint32) {
+	cc.initTouched()
+	for a, k := range bal.ChangedKeysAfter(list, after, end) {
+		if k == nil {
+			cc.addTouchedAccount(a, nil)
+		} else {
+			cc.addTouchedSlot(a, *k, cc.touchedSlots(a))
+		}
+	}
+}
+
 // computeRootFromBAL folds the BAL block's touched keys (up to maxTxIndex) straight
 // from its BAL-seeded version map via emitTouched, into a fresh updates buffer, and
 // computes the root at t. Shared by the block-end compute-ahead and the mid-block step
@@ -765,7 +786,7 @@ func (cc *commitmentCalculator) computeRootFromBAL(ctx context.Context, req *blo
 		cc.clearFoldedKeys()
 	}
 	cc.balBlock = true
-	cc.accumulateTouched(bal.ToWriteSetAfter(req.bal, afterTxIndex, maxTxIndex), nil)
+	cc.accumulateBAL(req.bal, afterTxIndex, maxTxIndex)
 	err := cc.emit(cc.foldView(vm, t.lastTxNum, base), balUpdates)
 	cc.clearFoldedKeys()
 	if err != nil {
@@ -968,6 +989,10 @@ func (cc *commitmentCalculator) compute(ctx context.Context, t commitTarget, m c
 			cc.publish(ctx, commitmentResult{blockNum: t.blockNum, txNum: t.lastTxNum, err: cc.computeErr})
 			return
 		}
+	}
+
+	if !mismatch {
+		cc.doms.HandOffCommitment()
 	}
 
 	if !m.midBlock {

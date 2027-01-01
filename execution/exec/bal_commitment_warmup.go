@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	lru "github.com/hashicorp/golang-lru/v2"
+
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	commonerrors "github.com/erigontech/erigon/common/errors"
@@ -143,7 +145,7 @@ func warmBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte, workers i
 	factoryErrs := make(chan error, workers)
 	warmuper := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
 		Enabled:    true,
-		CtxFactory: balCommitmentContextFactory(db, cacheStats, func(err error) { factoryErrs <- err }),
+		CtxFactory: balCommitmentContextFactory(db, cacheStats, func(err error) { factoryErrs <- err }, nil),
 		NumWorkers: workers,
 		MaxDepth:   commitment.WarmupMaxDepth,
 		LogPrefix:  "BAL",
@@ -199,7 +201,7 @@ func warmBALCommitment(ctx context.Context, db kv.RoDB, keys [][]byte, workers i
 	return err
 }
 
-func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error)) commitment.TrieContextFactory {
+func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats, onErr func(error), seen *lru.Cache[string, struct{}]) commitment.TrieContextFactory {
 	return func(workerCtx context.Context) (commitment.PatriciaContext, func()) {
 		tx, err := db.BeginRo(kv.WithNonBlockingAcquire(workerCtx)) //nolint:gocritic // The returned cleanup owns Rollback.
 		if err != nil {
@@ -216,18 +218,65 @@ func balCommitmentContextFactory(db kv.RoDB, cacheStats *balCommitmentCacheStats
 		if provider, ok := txTemporal.AggTx().(branchcache.BranchCacheProvider); ok {
 			cache = provider.BranchCache()
 		}
-		return &balCommitmentContext{
+		c := &balCommitmentContext{
 			tx:         txTemporal,
 			cache:      cache,
 			cacheStats: cacheStats,
-		}, tx.Rollback
+		}
+		if seen != nil {
+			return &branchPrefetchContext{balCommitmentContext: c, seen: seen, done: workerCtx.Done()}, tx.Rollback
+		}
+		return c, tx.Rollback
+	}
+}
+
+const seenKeySetCap = 1 << 16
+
+type branchPrefetchContext struct {
+	*balCommitmentContext
+	seen         *lru.Cache[string, struct{}]
+	done         <-chan struct{}
+	lastPageSink byte
+}
+
+func (c *branchPrefetchContext) PrefetchLeaf(hashedKey, accountAddr, storageAddr []byte) {
+	if len(accountAddr) == length.Addr && !c.seen.Contains(common.ToStringZeroCopy(accountAddr)) &&
+		!bytes.HasPrefix(hashedKey, commitment.KeyToHexNibbleHash(accountAddr)) {
+		c.readOnce(kv.AccountsDomain, accountAddr)
+	}
+	if len(storageAddr) == length.Addr+length.Hash && !c.seen.Contains(common.ToStringZeroCopy(storageAddr)) &&
+		!bytes.Equal(commitment.KeyToHexNibbleHash(storageAddr), hashedKey) {
+		c.readOnce(kv.StorageDomain, storageAddr)
+	}
+}
+
+func (c *branchPrefetchContext) readOnce(domain kv.Domain, key []byte) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	if dup, _ := c.seen.ContainsOrAdd(string(key), struct{}{}); dup {
+		return
+	}
+	v, _, err := c.tx.GetLatest(domain, key, kv.GetLatestOptions{})
+	if err != nil {
+		c.seen.Remove(string(key))
+		return
+	}
+	if len(v) > 0 {
+		c.lastPageSink ^= v[len(v)-1]
 	}
 }
 
 func StartBranchPrefetch(ctx context.Context, db kv.RoDB, workers int) *commitment.Warmuper {
+	seen, err := lru.New[string, struct{}](seenKeySetCap)
+	if err != nil {
+		panic(err)
+	}
 	prefetch := commitment.NewWarmuper(ctx, commitment.WarmupConfig{
 		Enabled:    true,
-		CtxFactory: balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {}),
+		CtxFactory: balCommitmentContextFactory(db, new(balCommitmentCacheStats), func(error) {}, seen),
 		NumWorkers: workers,
 		MaxDepth:   commitment.WarmupMaxDepth,
 		LogPrefix:  "prefetch",
@@ -356,20 +405,25 @@ func prefetchKeys(ctx context.Context, db kv.RoDB, ttx kv.TemporalTx, domain kv.
 	return first
 }
 
-// firstFailure returns the first error that is a real read failure (not an incomplete batch or a cancellation),
-// else the first non-nil one.
+// firstFailure returns the first error that is a real read failure (not an incomplete batch, a cancellation or a
+// read permit refusal), else the first non-nil one.
 func firstFailure(errs ...error) error {
 	for _, err := range errs {
-		if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) && !commonerrors.IsOnlyCanceled(err) {
+		if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) && !warmupSkipped(err) {
 			return err
 		}
 	}
 	return cmp.Or(errs...)
 }
 
-// logBatchPrefetch logs a finished batch prefetch; a cancelled one is not logged.
+// warmupSkipped reports an error made only of cancels and read permit refusals: the warmup stopped, nothing failed.
+func warmupSkipped(err error) bool {
+	return commonerrors.IsOnly(err, context.Canceled, kv.ErrReadTxLimitExceeded)
+}
+
+// logBatchPrefetch logs a finished batch prefetch; a skipped one is not logged.
 func logBatchPrefetch(ctx context.Context, what string, keys int, started time.Time, err error) {
-	if commonerrors.IsOnlyCanceled(err) || err == nil && ctx.Err() != nil {
+	if warmupSkipped(err) || err == nil && ctx.Err() != nil {
 		return
 	}
 	if err != nil && !errors.Is(err, kv.ErrPrefetchIncomplete) {
@@ -458,10 +512,7 @@ func prefetchBALCommitmentV3(ctx context.Context, db kv.RoDB, hashedKeys [][]byt
 
 // v3TrieKeys returns the distinct v3 node keys of the flat levels of the paths of hashedKeys.
 func v3TrieKeys(hashedKeys [][]byte) [][]byte {
-	var keys [][]byte
-	for _, hk := range hashedKeys {
-		keys = commitmentv3.PathNodeKeys(keys, hk, prefetchFlatDepth)
-	}
+	keys := commitmentv3.BatchPathNodeKeys(hashedKeys, prefetchFlatDepth)
 	slices.SortFunc(keys, bytes.Compare)
 	return slices.CompactFunc(keys, bytes.Equal)
 }

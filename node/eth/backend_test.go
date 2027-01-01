@@ -1,16 +1,20 @@
 package eth
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/rpcdaemon/cli/httpcfg"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dir"
@@ -26,12 +30,16 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/state/statecfg"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/node"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/node/nodecfg"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/jsonrpc"
 	"github.com/erigontech/erigon/txnprovider/shutter"
@@ -51,6 +59,91 @@ func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	state, err := backend.shutterBlockState(t.Context())
 	require.NoError(t, err)
 	require.Equal(t, shutter.BlockState{BlockNum: 40, StateVersionID: 1}, state)
+}
+
+func newStackWithTmpFile(t *testing.T) *node.Node {
+	t.Helper()
+	dirs := datadir.Open(filepath.Join(t.TempDir(), "erigon data"))
+	require.NoError(t, os.Mkdir(dirs.DataDir, 0o700))
+	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
+	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+	return stack
+}
+
+func TestNewCaplinRetention(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	dirs := stack.Config().Dirs
+	require.NoError(t, os.MkdirAll(filepath.Dir(dirs.CaplinRetentionPath()), 0o700))
+	stored := clparams.CaplinRetention{Blocks: true}
+	data, err := json.Marshal(stored)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+
+	cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+	cfg.Snapshot.ChainName = "mainnet"
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.Equal(t, stored, cfg.CaplinConfig.Retention)
+
+	cfg.CaplinConfig.Retention.States = true
+	cfg.CaplinConfig.PruneFlagsSet = true
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "stored "+stored.Flags())
+	require.ErrorContains(t, err, "requested "+cfg.CaplinConfig.Retention.Flags())
+	require.ErrorContains(t, err, "erigon seg reset --datadir="+dir.ShellArg(dirs.DataDir)+" --chain=mainnet --caplin-blobs")
+	require.NoDirExists(t, dirs.Chaindata)
+	cfg.GenesisFromFile = true
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "new datadir")
+	require.NotContains(t, err.Error(), "seg reset")
+	cfg.InternalCL = false
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+}
+
+func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	dirs := stack.Config().Dirs
+
+	cfg := ethconfig.Config{InternalCL: true}
+	cfg.CaplinConfig.CustomConfigPath = "../../cl/clparams/testdata/pq.yaml"
+	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dirs.Chaindata)
+
+	cfg.InternalCL = false
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+
+	cfg.InternalCL = true
+	cfg.CaplinConfig.CustomGenesisStatePath = ""
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "devnet config and genesis state paths must be set together")
+
+	pq, err := os.ReadFile(cfg.CaplinConfig.CustomConfigPath)
+	require.NoError(t, err)
+	cfg.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "config.yaml")
+	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, []byte("PRESET_BASE: minimal\n"), 0o600))
+	devnet, err := clparams.ReadDevnetConfig(cfg.CaplinConfig.CustomConfigPath, cfg.CaplinConfig.CustomGenesisStatePath)
+	require.NoError(t, err)
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.NoError(t, os.WriteFile(cfg.CaplinConfig.CustomConfigPath, pq, 0o600))
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
+	require.NoDirExists(t, dirs.Chaindata)
+
+	cfg.CaplinConfig.Devnet = devnet
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	err = caplin1.RunCaplinService(t.Context(), nil, cfg.CaplinConfig, dirs, nil, nil, nil, nil)
+	require.ErrorContains(t, err, "could not read provided genesis state file")
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestRemoveContents(t *testing.T) {
@@ -153,6 +246,64 @@ func TestSetUpBlockReaderRebuildsMissedAccessor(t *testing.T) {
 	require.FileExists(t, accessors[0])
 }
 
+type snapshotOnSchemaCheck struct {
+	kv.RwDB
+	publish func()
+}
+
+func (db snapshotOnSchemaCheck) AllTables() kv.TableCfg {
+	db.publish()
+	return db.RwDB.AllTables()
+}
+
+func TestNewReleasesDBOnUnsupportedCommitmentFile(t *testing.T) {
+	t.Setenv("ERIGON_COMMITMENT_V3", "")
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	dirs := datadir.New(t.TempDir())
+	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
+	require.NoError(t, err)
+	defer stack.Close()
+	db := mdbx.New(dbcfg.ChainDB, log.New()).Path(dirs.Chaindata).MustOpen()
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
+	}))
+	db.Close()
+	const name = "v4.0-commitment.0-1.kv"
+	require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	for range 2 {
+		cfg := ethconfig.Defaults
+		cfg.Dirs = dirs
+		cfg.Snapshot.NoDownloader = true
+		cfg.WarmupKzgCtxOnInit = false
+		_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+		require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+		require.ErrorContains(t, err, name)
+	}
+}
+
+func TestSetUpBlockReaderRefusesLateCommitmentFile(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	name := "v3.0-commitment.0-1.kv"
+	if statecfg.ExperimentalCommitmentV3 {
+		name = "v2.0-commitment.0-1.kv"
+	}
+	db := snapshotOnSchemaCheck{mdbxtest.NewTestDB(t, dbcfg.ChainDB), func() {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+	}}
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		return stages.SaveStageProgress(tx, stages.Snapshots, 1)
+	}))
+	cfg := ethconfig.Defaults
+	cfg.Snapshot.NoDownloader = true
+	_, _, blocks, temporalDB, err := SetUpBlockReader(t.Context(), db, dirs, &cfg, &chain.Config{ChainName: networkname.Test}, log.New(), nil)
+	if err == nil {
+		blocks.Close()
+		temporalDB.Close()
+	}
+	require.ErrorIs(t, err, version.ErrVersionIsNotSupported)
+	require.ErrorContains(t, err, name)
+}
+
 func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -182,4 +333,28 @@ func TestSetUpBlockReaderRefusesChaindataOfTheOtherTrie(t *testing.T) {
 			require.ErrorContains(t, err, "`rm -rf '"+dirs.Chaindata+"'`")
 		})
 	}
+}
+
+func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		t.Run(strconv.FormatBool(stored), func(t *testing.T) {
+			_, tx := mdbxtest.NewTestTx(t)
+			require.NoError(t, rawdb.WriteDBCommitmentHistoryEnabled(tx, stored))
+			err := checkAndSetCommitmentHistoryFlag(tx, datadir.Dirs{}, &ethconfig.Config{KeepExecutionProofs: !stored})
+			require.ErrorContains(t, err, "--prune.include-commitment-history="+strconv.FormatBool(stored))
+			if stored {
+				require.NotContains(t, err.Error(), "--prune.commitment-history.distance")
+			} else {
+				require.ErrorContains(t, err, "without --prune.commitment-history.distance")
+			}
+		})
+	}
+}
+
+func TestDevBeaconURL(t *testing.T) {
+	require.Equal(t, "http://127.0.0.1:5555", devBeaconURL("", "tcp"))
+	require.Equal(t, "http://127.0.0.1:5052", devBeaconURL(":5052", "tcp4"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL(":5052", "tcp6"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL("[::1]:5052", "tcp"))
+	require.Equal(t, "http://beacon:5052", devBeaconURL("beacon:5052", "tcp"))
 }

@@ -13,6 +13,7 @@ import (
 	reflect "reflect"
 	time "time"
 
+	p2p "github.com/erigontech/erigon/cl/p2p"
 	discover "github.com/erigontech/erigon/p2p/discover"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	host "github.com/libp2p/go-libp2p/core/host"
@@ -99,6 +100,20 @@ func (mr *MockP2PManagerMockRecorder) MarkPeerUseful(pid any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MarkPeerUseful", reflect.TypeOf((*MockP2PManager)(nil).MarkPeerUseful), pid)
 }
 
+// PeerHeads mocks base method.
+func (m *MockP2PManager) PeerHeads() *p2p.PeerHeads {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "PeerHeads")
+	ret0, _ := ret[0].(*p2p.PeerHeads)
+	return ret0
+}
+
+// PeerHeads indicates an expected call of PeerHeads.
+func (mr *MockP2PManagerMockRecorder) PeerHeads() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PeerHeads", reflect.TypeOf((*MockP2PManager)(nil).PeerHeads))
+}
+
 // PeerLastUseful mocks base method.
 func (m *MockP2PManager) PeerLastUseful(pid peer.ID) (time.Time, bool) {
 	m.ctrl.T.Helper()
@@ -150,6 +165,18 @@ func (m *MockP2PManager) SetENRAttSubnets(subnets []uint64) {
 func (mr *MockP2PManagerMockRecorder) SetENRAttSubnets(subnets any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetENRAttSubnets", reflect.TypeOf((*MockP2PManager)(nil).SetENRAttSubnets), subnets)
+}
+
+// SetRefusePolicy mocks base method.
+func (m *MockP2PManager) SetRefusePolicy(arg0 func(peer.ID) bool) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SetRefusePolicy", arg0)
+}
+
+// SetRefusePolicy indicates an expected call of SetRefusePolicy.
+func (mr *MockP2PManagerMockRecorder) SetRefusePolicy(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetRefusePolicy", reflect.TypeOf((*MockP2PManager)(nil).SetRefusePolicy), arg0)
 }
 
 // UDPv5Listener mocks base method.

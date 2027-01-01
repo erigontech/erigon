@@ -1011,6 +1011,69 @@ func TestReadReceiptsCacheV2BadTxIndex(t *testing.T) {
 	}
 }
 
+type failingReceiptCacheTx struct {
+	kv.TemporalTx
+	debug kv.TemporalDebugTx
+	err   error
+	seeks int
+}
+
+func (tx *failingReceiptCacheTx) HistorySeek(kv.Domain, []byte, uint64) ([]byte, bool, error) {
+	tx.seeks++
+	return nil, false, tx.err
+}
+
+func (tx *failingReceiptCacheTx) Debug() kv.TemporalDebugTx { return tx.debug }
+
+type historyStartDebugTx struct {
+	kv.TemporalDebugTx
+	start uint64
+	err   error
+}
+
+func (tx historyStartDebugTx) HistoryStartFrom(kv.Domain) (uint64, error) { return tx.start, tx.err }
+
+func TestReceiptCacheReadError(t *testing.T) {
+	t.Parallel()
+	m := execmoduletester.New(t)
+	roTx, err := m.DB.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	t.Cleanup(roTx.Rollback)
+	txNumReader := m.BlockReader.TxnumReader()
+	maxTxNum, err := txNumReader.Max(t.Context(), roTx, 0)
+	require.NoError(t, err)
+	require.NotZero(t, maxTxNum, "the block needs more than one txNum")
+	seekErr := errors.New("seek failed")
+
+	for name, tc := range map[string]struct {
+		debug kv.TemporalDebugTx
+		miss  bool
+	}{
+		"below the window":        {debug: historyStartDebugTx{start: maxTxNum + 2}, miss: true},
+		"inside the window":       {debug: historyStartDebugTx{start: 1}},
+		"unknown start":           {debug: historyStartDebugTx{start: maxTxNum + 2, err: errors.New("start failed")}},
+		"no debug view of the tx": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx := &failingReceiptCacheTx{TemporalTx: roTx, debug: tc.debug, err: seekErr}
+			receipt, ok, err := rawdb.ReadReceiptCacheV2(tx, rawdb.RCacheV2Query{}, 0)
+			require.Nil(t, receipt)
+			require.False(t, ok)
+			tx.seeks = 0
+			receipts, blockErr := rawdb.ReadBlockReceiptsCacheV2(t.Context(), tx, 0, txNumReader)
+			require.Nil(t, receipts)
+			require.Equal(t, 1, tx.seeks)
+			if tc.miss {
+				require.NoError(t, err)
+				require.NoError(t, blockErr)
+				return
+			}
+			require.ErrorIs(t, err, seekErr)
+			require.ErrorIs(t, blockErr, seekErr)
+		})
+	}
+}
+
 func TestReadReceiptsCacheV2UnorderedTxIndex(t *testing.T) {
 	t.Parallel()
 	m := execmoduletester.New(t, execmoduletester.WithEnableDomain(kv.RCacheDomain))
@@ -1120,6 +1183,11 @@ func TestReadReceiptsCacheV2DerivesTxHashes(t *testing.T) {
 		require.Equal(t, txns[i].Hash(), r.TxHash)
 		require.Len(t, r.Logs, 1)
 		require.Equal(t, txns[i].Hash(), r.Logs[0].TxHash)
+
+		require.True(t, r.Bloom.IsEmpty())
+		r.Logs[0].Address = common.Address{0xff} // a bloom derived at read time would miss this address
+		want := types.CreateBloom(types.Receipts{{Logs: types.Logs{{Address: common.Address{0xff}}}}})
+		require.Equal(t, want, *r.LogsBloom())
 	}
 }
 

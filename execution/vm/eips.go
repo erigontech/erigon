@@ -208,7 +208,7 @@ func enable1153(jt *JumpTable) {
 // opTload implements TLOAD opcode
 func opTload(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
 	loc := scope.Stack.peek()
-	*loc = evm.TransactionState().GetTransientState(scope.Contract.Address(), state.TransientKey(*loc))
+	*loc = evm.TransactionState().GetTransientState(scope.Contract.Address(), (*state.TransientKey)(loc))
 	return pc, nil, nil
 }
 

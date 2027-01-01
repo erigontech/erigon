@@ -655,10 +655,16 @@ func TestGetCodeKeepsBytesAfterLaterWrites(t *testing.T) {
 	require.NoError(t, err)
 	deployBlockCode, err := ethGetCode(api, m.Ctx, contractAddr, &deployBlock)
 	require.NoError(t, err)
+	latestInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &latest)
+	require.NoError(t, err)
+	deployBlockInfo, err := api.GetAccountInfo(m.Ctx, contractAddr, &deployBlock)
+	require.NoError(t, err)
 
 	overwriteFreedCodePages(t, m)
 	require.Equal(t, want, []byte(latestCode), "latest")
 	require.Equal(t, want, []byte(deployBlockCode), "deploy block")
+	require.Equal(t, want, []byte(latestInfo.Code), "eth_getAccountInfo latest")
+	require.Equal(t, want, []byte(deployBlockInfo.Code), "eth_getAccountInfo deploy block")
 }
 
 func TestGetCodeAtCommittedTipIgnoresNextBatch(t *testing.T) {
@@ -743,7 +749,7 @@ func TestGraphQLBlockDetailsSkipReceiptsWithoutTxs(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, withTxs["receipts"])
 
-	hash := withTxs["block"].(*ethapi.RPCBlock).Hash
+	hash := withTxs["block"].(*GraphQLBlock).Hash
 	for _, details := range []func() (map[string]any, error){
 		func() (map[string]any, error) { return api.GetBlockDetails(m.Ctx, 1, &no) },
 		func() (map[string]any, error) { return api.GetBlockDetailsByHash(m.Ctx, *hash, &no) },
@@ -799,7 +805,7 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 	code := func(db kv.TemporalRoDB, block rpc.BlockNumber) (hexutil.Bytes, string, error, error) {
 		blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
 		rpcCode, rpcErr := ethGetCode(newEthApiForTest(base, db, nil, nil), m.Ctx, contractAddr, &blockNrOrHash)
-		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, block)
+		_, _, gqlCode, gqlErr := NewGraphQLAPI(base, db, nil, nil, &rpccfg.GraphQLApiConfig{}).GetAccountInfo(m.Ctx, contractAddr, blockNrOrHash)
 		return rpcCode, gqlCode, rpcErr, gqlErr
 	}
 	// The contract is deployed in block 1.
@@ -812,14 +818,78 @@ func TestGetCodeReturnsReadErrors(t *testing.T) {
 
 		for _, domain := range []kv.Domain{kv.AccountsDomain, kv.CodeDomain} {
 			t.Run(fmt.Sprintf("%s/%s", block, domain), func(t *testing.T) {
-				got, gotGql, err, gqlErr := code(domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}, block)
+				failing := domainReadFailingDB{TemporalRoDB: m.DB, domain: domain}
+				got, gotGql, err, gqlErr := code(failing, block)
 				require.ErrorIs(t, err, errDomainRead)
 				require.Nil(t, got)
 				require.ErrorIs(t, gqlErr, errDomainRead)
 				require.Empty(t, gotGql)
+				blockNrOrHash := rpc.BlockNumberOrHashWithNumber(block)
+				info, err := newEthApiForTest(base, failing, nil, nil).GetAccountInfo(m.Ctx, contractAddr, &blockNrOrHash)
+				require.ErrorIs(t, err, errDomainRead)
+				require.Nil(t, info)
 			})
 		}
 	}
+}
+
+// TestGetAccountInfo checks eth_getAccountInfo against eth_getBalance, eth_getTransactionCount and eth_getCode for
+// accounts that are created, changed and never exist, at every block and by hash.
+func TestGetAccountInfo(t *testing.T) {
+	m, bankAddr, contractAddr, receiverAddr := chainWithDeployedContract(t)
+	api := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
+	missing := common.HexToAddress("0xdeaddeaddeaddeaddeaddeaddeaddeaddeaddead0")
+	head := m.Genesis.NumberU64() + 6
+
+	var selectors []rpc.BlockNumberOrHash
+	require.NoError(t, m.DB.View(m.Ctx, func(tx kv.Tx) error {
+		for n := range head + 1 {
+			hash, err := rawdb.ReadCanonicalHash(tx, n)
+			if err != nil {
+				return err
+			}
+			selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(n)), rpc.BlockNumberOrHashWithHash(hash, true))
+		}
+		return nil
+	}))
+	selectors = append(selectors, rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber))
+	for _, selector := range selectors {
+		for _, addr := range []common.Address{bankAddr, contractAddr, receiverAddr, missing} {
+			info, err := api.GetAccountInfo(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			balance, err := api.GetBalance(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			nonce, err := api.GetTransactionCount(m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			code, err := ethGetCode(api, m.Ctx, addr, &selector)
+			require.NoError(t, err)
+			want, err := json.Marshal(AccountInfo{Balance: *balance, Nonce: *nonce, Code: code})
+			require.NoError(t, err)
+			got, err := json.Marshal(info)
+			require.NoError(t, err)
+			require.JSONEq(t, string(want), string(got), "%s at %s", addr, selector)
+		}
+	}
+
+	// An account that does not exist reads as zero values, and an omitted block means latest.
+	info, err := api.GetAccountInfo(m.Ctx, missing, nil)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(info)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(encoded))
+
+	// A block after the head is an error and pending is served, both as for eth_getBalance.
+	future := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(head + 1))
+	_, balanceErr := api.GetBalance(m.Ctx, bankAddr, &future)
+	require.Error(t, balanceErr)
+	_, infoErr := api.GetAccountInfo(m.Ctx, bankAddr, &future)
+	require.EqualError(t, infoErr, balanceErr.Error())
+	pending := rpc.BlockNumberOrHashWithNumber(rpc.PendingBlockNumber)
+	balance, err := api.GetBalance(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	info, err = api.GetAccountInfo(m.Ctx, bankAddr, &pending)
+	require.NoError(t, err)
+	require.Equal(t, *balance, info.Balance)
 }
 
 // A pooled transaction is priced at its fee cap, and carries no location.
@@ -867,7 +937,7 @@ func TestGetStorageAtExcludesNextBlockSystemCall(t *testing.T) {
 	require.Equal(t, common.Hash{}, common.BytesToHash(values[historyAddr][0]))
 
 	gql := NewGraphQLAPI(newBaseApiForTest(m), m.DB, nil, nil, &rpccfg.GraphQLApiConfig{})
-	stored, err := gql.GetAccountStorage(context.Background(), historyAddr, hexutil.EncodeUint64(bn), rpc.BlockNumber(bn))
+	stored, err := gql.GetAccountStorage(context.Background(), historyAddr, hexutil.EncodeUint64(bn), rpc.BlockNumberOrHashWithNumber(bn))
 	require.NoError(t, err)
 	require.Equal(t, common.Hash{}, common.HexToHash(stored))
 

@@ -60,6 +60,7 @@ type blockAccessListRPCCase struct {
 
 func TestGetBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableJSON := marshalBlockAccessListJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyJSON := marshalBlockAccessListJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -78,13 +79,39 @@ func TestGetBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableJSON},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "eth_getBlockAccessList", cases)
+}
+
+// With requireCanonical a non-canonical hash is rejected, also when its list is stored.
+func TestBlockAccessListRequireCanonical(t *testing.T) {
+	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, _ := nonCanonicalBlockAccessListHeaders(chainPack)
+	selector := map[string]any{"blockHash": stored.Hash(), "requireCanonical": true}
+	for _, method := range []string{"eth_getBlockAccessList", "debug_getRawBlockAccessList"} {
+		var got json.RawMessage
+		err := client.CallContext(t.Context(), &got, method, selector)
+		require.ErrorContains(t, err, "is not currently canonical", method)
+	}
 }
 
 func newBlockAccessListRPCFixture(t *testing.T) (*blockgen.ChainPack, *rpc.Client) {
 	t.Helper()
 	m, chainPack := rpcdaemontest.CreateTestBlockAccessListExecModule(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
+	data, err := types.EncodeBlockAccessListBytes(chainPack.Blocks[1].BlockAccessList())
+	require.NoError(t, err)
+	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
+		if err := rawdb.WriteHeader(tx, stored); err != nil {
+			return err
+		}
+		if err := rawdb.WriteHeader(tx, pruned); err != nil {
+			return err
+		}
+		return rawdb.WriteBlockAccessListBytes(tx, stored.Hash(), stored.Number.Uint64(), data)
+	}))
 	base := newBaseApiForTest(m)
 	ethAPI := newEthApiForTest(base, m.DB, nil, nil)
 	debugAPI := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
@@ -97,6 +124,16 @@ func newBlockAccessListRPCFixture(t *testing.T) (*blockgen.ChainPack, *rpc.Clien
 		server.Stop()
 	})
 	return chainPack, client
+}
+
+// nonCanonicalBlockAccessListHeaders are two side blocks at height 2 that newBlockAccessListRPCFixture
+// writes: the first with the access list of the canonical block stored, the second without a list.
+func nonCanonicalBlockAccessListHeaders(chainPack *blockgen.ChainPack) (stored, pruned *types.Header) {
+	stored = types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	stored.Extra = []byte("stored")
+	pruned = types.CopyHeader(chainPack.Blocks[1].HeaderNoCopy())
+	pruned.Extra = []byte("pruned")
+	return stored, pruned
 }
 
 func marshalBlockAccessListJSON(t *testing.T, bal types.BlockAccessList) json.RawMessage {
@@ -344,6 +381,7 @@ func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 				{"debug_getRawHeader", func() (any, error) { return debugAPI.GetRawHeader(ctx, sel) }},
 				{"debug_getRawBlock", func() (any, error) { return debugAPI.GetRawBlock(ctx, sel) }},
 				{"debug_getRawReceipts", func() (any, error) { return debugAPI.GetRawReceipts(ctx, sel) }},
+				{"debug_getRawTransactions", func() (any, error) { return debugAPI.GetRawTransactions(ctx, sel) }},
 				{"ots_getBlockDetails", func() (any, error) { return ots.GetBlockDetails(ctx, number) }},
 			}
 			for _, c := range nullCalls {
@@ -360,6 +398,14 @@ func TestGetters_UnresolvedSafeOrFinalizedTag(t *testing.T) {
 			}{
 				{"eth_getBalance", -39001, func() error {
 					_, err := eth.GetBalance(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccountInfo", -39001, func() error {
+					_, err := eth.GetAccountInfo(ctx, common.Address{}, &sel)
+					return err
+				}},
+				{"eth_getAccount", -39001, func() error {
+					_, err := eth.GetAccount(ctx, common.Address{}, &sel)
 					return err
 				}},
 				{"debug_getRawBlockAccessList", -32001, func() error {

@@ -50,6 +50,9 @@ const (
 	// StateTransitionStartupCommitComplete means a startup execution cycle is durable,
 	// before file building or the next execution cycle starts.
 	StateTransitionStartupCommitComplete
+	// StateTransitionStartupCommitReady follows flushing a startup execution cycle,
+	// before its MDBX transaction commits.
+	StateTransitionStartupCommitReady
 )
 
 // StateTransitionObserver is an integration-test hook that runs inline at each

@@ -22,6 +22,7 @@ package utils
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"net/netip"
 	"os"
@@ -436,10 +437,10 @@ func TestCaplinColumnKeepSlots_UnsetDefersToChainConfig(t *testing.T) {
 
 func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
 	parse := func(args ...string) ethconfig.Config {
-		blocks, blobs, fromSlot := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag
+		blocks, blobs, fromSlot, snapgen := CaplinArchiveBlocksFlag, CaplinArchiveBlobsFlag, CaplinArchiveBlobsFromSlotFlag, CaplinEnableSnapshotGeneration
 		cfg := ethconfig.Config{}
 		app := &cli.Command{
-			Flags: []cli.Flag{&blocks, &blobs, &fromSlot},
+			Flags: []cli.Flag{&blocks, &blobs, &fromSlot, &snapgen},
 			Action: func(_ context.Context, cmd *cli.Command) error {
 				setCaplin(cmd, &cfg)
 				return nil
@@ -449,14 +450,9 @@ func TestCaplinBlobArchiveFromSlotSetsArchiveConfig(t *testing.T) {
 		return cfg
 	}
 
-	cfg := parse("--caplin.blobs-archive-from-slot=0")
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Zero(t, cfg.CaplinConfig.BlobsArchiveFromSlot)
-
-	cfg = parse("--caplin.blobs-archive-from-slot=12345")
-	require.True(t, cfg.CaplinConfig.ArchiveBlocks)
-	require.True(t, cfg.CaplinConfig.ArchiveBlobs)
-	require.Equal(t, uint64(12345), cfg.CaplinConfig.BlobsArchiveFromSlot)
+	cfg := parse("--caplin.blobs-archive-from-slot=12345", "--caplin.snapgen")
+	require.True(t, cfg.CaplinConfig.SnapshotGenerationEnabled)
+	require.Equal(t, uint64(12345), cfg.CaplinConfig.Retention.Sidecars.Slot)
 }
 
 func TestCaplinIPBlockLimitFlagsReachConfig(t *testing.T) {
@@ -507,6 +503,56 @@ func TestCommitmentPlainValuesFromCtx(t *testing.T) {
 	gotFalse := parse("--commitment.plainValues=false")
 	require.NotNil(t, gotFalse)
 	require.False(t, *gotFalse)
+}
+
+func TestSetEthConfigUsesTheChainSidecarWindow(t *testing.T) {
+	if args := flag.Args(); len(args) > 0 && args[0] == "erigon" {
+		log.Root().SetHandler(log.StreamHandler(os.Stderr, log.LogfmtFormat()))
+		app := &cli.Command{
+			Flags: []cli.Flag{
+				&ChainFlag, &OverrideGenesisFlag, &DevValidatorSeedFlag, &DevSlotTimeFlag,
+				&CaplinPruneSidecarsFlag, &CaplinImmediateBlobBackfillFlag, &DownloaderAddrFlag, &DataDirFlag,
+			},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				cfg := ethconfig.Defaults
+				node := nodecfg.Config{Dirs: datadir.New(cmd.String(DataDirFlag.Name))}
+				SetEthConfig(ctx, cmd, &node, &cfg, log.Root())
+				fmt.Println("distance", cfg.CaplinConfig.Retention.Sidecars.Distance)
+				if cfg.CaplinConfig.DeprecatedFlags != "" {
+					beacon, err := caplinRetentionBeaconConfig(&cfg)
+					require.NoError(t, err)
+					fmt.Println(cfg.CaplinConfig.CaplinRetentionWarning(beacon))
+				}
+				return nil
+			},
+		}
+		require.NoError(t, app.Run(t.Context(), args))
+		return
+	}
+
+	genesis := writeGenesis(t, `{"config":{"chainId":100},"gasLimit":"0x1c9c380","difficulty":"0x0","alloc":{}}`)
+	for _, tc := range []struct {
+		chain, option, want string
+	}{
+		{"--chain=dev", "--caplin.prune.sidecars=32768", "distance 32768"},
+		{"--chain=dev", "--caplin.prune.sidecars=32767", "Fatal: --caplin.prune.sidecars=32767 is below the sidecar window of this chain: the minimum is 32768"},
+		{"--chain=dev", "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=32768"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262144", "distance 262144"},
+		{"--override.genesis=" + genesis, "--caplin.prune.sidecars=262143", "Fatal: --caplin.prune.sidecars=262143 is below the sidecar window of this chain: the minimum is 262144"},
+		{"--override.genesis=" + genesis, "--caplin.blobs-immediate-backfill", "use --caplin.prune.sidecars=262144"},
+	} {
+		t.Run(tc.chain+" "+tc.option, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSetEthConfigUsesTheChainSidecarWindow$",
+				"--", "erigon", "--datadir="+t.TempDir(), "--downloader.api.addr=localhost:9090", tc.chain, tc.option)
+			output, err := cmd.CombinedOutput()
+			if strings.HasPrefix(tc.want, "Fatal:") {
+				require.Error(t, err, string(output))
+			} else {
+				require.NoError(t, err, string(output))
+			}
+			require.Contains(t, string(output), tc.want)
+		})
+	}
 }
 
 func TestSetEthConfigWiresCommitmentV3Flag(t *testing.T) {
@@ -801,4 +847,49 @@ func TestWarnParallelCommitmentDeprecatedOnEnv(t *testing.T) {
 	logger.SetHandler(log.StreamHandler(&out, log.LogfmtFormat()))
 	warnParallelCommitmentDeprecated(&cli.Command{}, logger)
 	require.Contains(t, out.String(), "COMMITMENT_PARALLEL")
+}
+
+func TestSetDataDirDbPageSize(t *testing.T) {
+	run := func(t *testing.T, value string) (nodecfg.Config, error) {
+		t.Helper()
+		datadirFlag := DataDirFlag
+		pageSizeFlag := DbPageSizeFlag
+		sizeLimitFlag := DbSizeLimitFlag
+		var cfg nodecfg.Config
+		app := &cli.Command{
+			Flags: []cli.Flag{&datadirFlag, &pageSizeFlag, &sizeLimitFlag},
+			Action: func(ctx context.Context, cmd *cli.Command) error {
+				return setDataDir(cmd, &cfg)
+			},
+		}
+		err := app.Run(context.Background(), []string{"test", "--datadir=" + t.TempDir(), "--db.pagesize=" + value})
+		return cfg, err
+	}
+
+	for _, tc := range []struct{ value, want string }{
+		{"abc", "failed to parse --db.pagesize"},
+		{"3kb", "invalid --db.pagesize: 3072"},
+		{"128b", "invalid --db.pagesize: 128"},
+		{"128kb", "invalid --db.pagesize: 131072"},
+	} {
+		t.Run("rejects "+tc.value, func(t *testing.T) {
+			_, err := run(t, tc.value)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	for _, tc := range []struct {
+		value string
+		want  uint64
+	}{
+		{"256b", 256},
+		{"4kb", 4096},
+		{"16kb", 16384},
+		{"64kb", 65536},
+	} {
+		t.Run("accepts "+tc.value, func(t *testing.T) {
+			cfg, err := run(t, tc.value)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, cfg.MdbxPageSize.Bytes())
+		})
+	}
 }

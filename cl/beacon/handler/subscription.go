@@ -42,6 +42,10 @@ type ValidatorSyncCommitteeSubscriptionsRequest struct {
 }
 
 func (a *ApiHandler) PostEthV1ValidatorSyncCommitteeSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		err.WriteTo(w)
+		return
+	}
 	var req []ValidatorSyncCommitteeSubscriptionsRequest
 	if err := readJSONBody(w, r, maxValidatorListRequestSize, &req); err != nil {
 		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
@@ -117,7 +121,7 @@ func (a *ApiHandler) PostEthV1ValidatorBeaconCommitteeSubscription(w http.Respon
 	req, err := decodeValidatorObjectList[cltypes.BeaconCommitteeSubscription](w, r, maxValidatorObjectListRequestSize)
 	if err != nil {
 		log.Error("failed to decode request", "err", err)
-		beaconhttp.NewEndpointError(http.StatusBadRequest, err).WriteTo(w)
+		err.WriteTo(w)
 		return
 	}
 	if len(req) == 0 {
@@ -180,9 +184,19 @@ func parseSyncCommitteeContribution(r *http.Request) (slot, subcommitteeIndex ui
 }
 
 func (a *ApiHandler) GetEthV1ValidatorSyncCommitteeContribution(w http.ResponseWriter, r *http.Request) (*beaconhttp.BeaconResponse, error) {
+	if err := a.requireSyncCommittee(a.ethClock.GetCurrentEpoch()); err != nil {
+		return nil, err
+	}
 	slot, subCommitteeIndex, beaconBlockRoot, err := parseSyncCommitteeContribution(r)
 	if err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
 	}
-	return newBeaconResponse(a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)), nil
+	if err := a.refuseOptimisticBlock(beaconBlockRoot); err != nil {
+		return nil, err
+	}
+	contribution, err := a.syncMessagePool.GetSyncContribution(slot, subCommitteeIndex, beaconBlockRoot)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return newBeaconResponse(contribution), nil
 }

@@ -18,6 +18,7 @@ package executiontests
 
 import (
 	"context"
+	"crypto/ecdsa"
 	"fmt"
 	"math/big"
 	"testing"
@@ -128,14 +129,37 @@ func TestRecreateStorageClearedAcrossBlocks(t *testing.T) {
 	}))
 }
 
+// The victim self-destructs to the caller on empty calldata, returns
+// SLOAD(word0) on 32 bytes of calldata and stores word1 at word0 otherwise.
+const storageVictimCode = "3615601d57366020146013576020355f3555005b5f35545f5260205ff35b33ff"
+
+func buildStorageRewriteChain(t *testing.T, alloc types.GenesisAlloc, blocks [][]revivalCall) (*types.Genesis, *ecdsa.PrivateKey, *blockgen.ChainPack) {
+	t.Helper()
+	config := chain.TestChainOsakaConfig.Copy()
+	config.CancunTime, config.PragueTime, config.OsakaTime = nil, nil, nil
+	keys := revivalKeys(t, alloc, 6)
+	gspec := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]))
+	signer := types.LatestSignerForChainID(config.ChainID)
+	chainPack, err := m.GenerateChain(len(blocks), func(i int, b *blockgen.BlockGen) {
+		for j, call := range blocks[i] {
+			sender := crypto.PubkeyToAddress(keys[j].PublicKey)
+			txn := types.NewTransaction(b.TxNonce(sender), call.to, uint256.NewInt(call.value), 1_000_000, uint256.NewInt(100_000_000_000), call.data)
+			signed, err := types.SignTx(txn, *signer, keys[j])
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	return gspec, keys[0], chainPack
+}
+
 // A contract destroyed and re-created at its CREATE2 address may get a slot
 // rewritten with its pre-destruct value. The destruct wiped the slot, so the
 // rewrite is a real change. The parallel import is repeated, because how the
 // executor handles the rewrite depends on the order of the transaction runs.
 func TestParallelStorageRewriteAfterDestroyAndRecreate(t *testing.T) {
-	// The victim self-destructs to the caller on empty calldata, returns
-	// SLOAD(word0) on 32 bytes of calldata and stores word1 at word0 otherwise.
-	victimCode := common.FromHex("3615601d57366020146013576020355f3555005b5f35545f5260205ff35b33ff")
+	victimCode := common.FromHex(storageVictimCode)
 	initCode := program.New().Sstore(0, 7).ReturnViaCodeCopy(victimCode).Bytes()
 	factory := common.HexToAddress("0xfac1")
 	factoryCode := program.New().Create2(initCode, 0).Op(vm.STOP).Bytes()
@@ -152,8 +176,6 @@ func TestParallelStorageRewriteAfterDestroyAndRecreate(t *testing.T) {
 	destroy := revivalCall{to: victim}
 	read := revivalCall{to: reader}
 
-	config := chain.TestChainOsakaConfig.Copy()
-	config.CancunTime, config.PragueTime, config.OsakaTime = nil, nil, nil
 	for _, tc := range []struct {
 		name      string
 		committed bool
@@ -177,20 +199,7 @@ func TestParallelStorageRewriteAfterDestroyAndRecreate(t *testing.T) {
 					common.BigToHash(big.NewInt(0x32)): common.BigToHash(big.NewInt(0x593d)),
 				}}
 			}
-			keys := revivalKeys(t, alloc, 6)
-			gspec := &types.Genesis{Config: config, GasLimit: 30_000_000, Alloc: alloc}
-
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(keys[0]))
-			signer := types.LatestSignerForChainID(config.ChainID)
-			chainPack, err := m.GenerateChain(len(tc.blocks), func(i int, b *blockgen.BlockGen) {
-				for j, call := range tc.blocks[i] {
-					sender := crypto.PubkeyToAddress(keys[j].PublicKey)
-					txn, err := types.SignTx(types.NewTransaction(b.TxNonce(sender), call.to, uint256.NewInt(0), 1_000_000, uint256.NewInt(100_000_000_000), call.data), *signer, keys[j])
-					require.NoError(t, err)
-					b.AddTx(txn)
-				}
-			})
-			require.NoError(t, err)
+			gspec, key, chainPack := buildStorageRewriteChain(t, alloc, tc.blocks)
 
 			check := func(t *testing.T, st *state.TransactionState) {
 				require.Equal(t, *uint256.NewInt(7), storageAt(t, st, victim, 0))
@@ -200,8 +209,43 @@ func TestParallelStorageRewriteAfterDestroyAndRecreate(t *testing.T) {
 				}
 			}
 			for range 25 {
-				importInParallel(t, gspec, keys[0], chainPack, check)
+				importInParallel(t, gspec, key, chainPack, check)
 			}
 		})
 	}
+}
+
+// Recreating identical storage must replace its pending branch tombstone. The
+// next block must still be able to read and update the persisted branch.
+func TestRecreatedStorageBranchSurvivesNextBlock(t *testing.T) {
+	initCode := program.New().Sstore(0, 7).Push(0).Push(0).Op(vm.LOG0).ReturnViaCodeCopy(common.FromHex(storageVictimCode)).Bytes()
+	factory := common.HexToAddress("0xfac1")
+	factoryCode := program.New().Create2(initCode, 0).Op(vm.STOP).Bytes()
+	victim := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
+
+	create := revivalCall{to: factory}
+	write := revivalCall{to: victim, data: common.FromHex(fmt.Sprintf("%064x%064x", 0x32, 0x593d))}
+	destroy := revivalCall{to: victim}
+	touch := revivalCall{to: victim, data: common.FromHex(fmt.Sprintf("%064x%064x", 0x32, 0x1234))}
+	blocks := [][]revivalCall{{create, write}, {destroy, create, write}, {touch}}
+	alloc := types.GenesisAlloc{factory: {Nonce: 1, Code: factoryCode}}
+	gspec, key, chainPack := buildStorageRewriteChain(t, alloc, blocks)
+
+	// The factory transaction can succeed even when CREATE2 returns zero.
+	for _, receipt := range []*types.Receipt{chainPack.Receipts[0][0], chainPack.Receipts[1][1]} {
+		require.Len(t, receipt.Logs, 1, "the child constructor must run on both deployments")
+		require.Equal(t, victim, receipt.Logs[0].Address)
+	}
+
+	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(gspec), execmoduletester.WithKey(key))
+	for blk := range len(blocks) {
+		require.NoErrorf(t, m.InsertChain(chainPack.Slice(blk, blk+1)), "insert block %d", blk+1)
+	}
+	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		st := state.New(m.NewStateReader(tx))
+		defer st.Close()
+		require.Equal(t, *uint256.NewInt(7), storageAt(t, st, victim, 0))
+		require.Equal(t, *uint256.NewInt(0x1234), storageAt(t, st, victim, 0x32))
+		return nil
+	}))
 }

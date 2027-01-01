@@ -33,28 +33,6 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
-func BenchmarkHeaderRLP(b *testing.B) {
-	tr := NewTRand()
-	header := tr.RandHeader()
-	var buf bytes.Buffer
-	b.Run(`Encode`, func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			buf.Reset()
-			_ = header.EncodeRLP(&buf)
-		}
-	})
-	b.Run(`Decode`, func(b *testing.B) {
-		b.ReportAllocs()
-		buf.Reset()
-		_ = header.EncodeRLP(&buf)
-		var v Header
-		for b.Loop() {
-			_ = rlp.DecodeBytes(buf.Bytes(), &v)
-		}
-	})
-}
-
 func BenchmarkLegacyTxRLP(b *testing.B) {
 	tr := NewTRand()
 	txn := tr.RandTransaction(LegacyTxType)
@@ -224,32 +202,6 @@ func BenchmarkDeriveFieldsV4ForCachedReceipt(b *testing.B) {
 	})
 }
 
-func BenchmarkReceiptRLP(b *testing.B) {
-	tr := NewTRand()
-	receipt := tr.RandReceiptFixed()
-	var buf bytes.Buffer
-
-	b.Run(`Encode`, func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			buf.Reset()
-			receiptStorage := (*ReceiptForStorage)(receipt)
-			_ = receiptStorage.EncodeRLP(&buf)
-		}
-	})
-
-	b.Run(`Decode`, func(b *testing.B) {
-		b.ReportAllocs()
-		buf.Reset()
-		receiptStorage := (*ReceiptForStorage)(receipt)
-		_ = receiptStorage.EncodeRLP(&buf)
-		var decoded ReceiptForStorage
-		for b.Loop() {
-			_ = rlp.DecodeBytes(buf.Bytes(), &decoded)
-		}
-	})
-}
-
 func BenchmarkLogJSON(b *testing.B) {
 	tr := NewTRand()
 
@@ -267,9 +219,11 @@ func BenchmarkLogJSON(b *testing.B) {
 
 	b.Run("Log/Single", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(log)
+			benchJSONSink, err = json.Marshal(log)
 		}
+		require.NoError(b, err)
 	})
 
 	logs := make([]*Log, 100)
@@ -278,17 +232,21 @@ func BenchmarkLogJSON(b *testing.B) {
 	}
 	b.Run("Log/Batch100", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(logs)
+			benchJSONSink, err = json.Marshal(logs)
 		}
+		require.NoError(b, err)
 	})
 
 	rpcLog := StampedLog(log, 1700000000)
 	b.Run("Log/Stamped", func(b *testing.B) {
 		b.ReportAllocs()
+		var err error
 		for b.Loop() {
-			benchJSONSink, _ = json.Marshal(rpcLog)
+			benchJSONSink, err = json.Marshal(rpcLog)
 		}
+		require.NoError(b, err)
 	})
 }
 
@@ -505,7 +463,7 @@ func BenchmarkDecodeBlockAccessListSidecar(b *testing.B) {
 			b.ReportAllocs()
 			b.SetBytes(int64(len(enc)))
 			for b.Loop() {
-				if _, err := DecodeBlockAccessListSidecarForBlock(enc, c.gasLimit, c.txCount); err != nil {
+				if _, err := DecodeBlockAccessListSidecarForBlock(enc, c.gasLimit, c.txCount, false); err != nil {
 					b.Fatal(err)
 				}
 			}

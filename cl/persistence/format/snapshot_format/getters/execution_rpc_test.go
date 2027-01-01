@@ -44,10 +44,6 @@ func (missingBodyBlockReader) BodyWithTransactions(context.Context, kv.Getter, c
 	return nil, nil
 }
 
-func (missingBodyBlockReader) Body(context.Context, kv.Getter, common.Hash, uint64) (*types.Body, uint32, error) {
-	return nil, 0, nil
-}
-
 func (f *testExecutionEngineBodyFetcher) GetBodiesByHashes(_ context.Context, hashes []common.Hash) ([]*types.RawBody, error) {
 	bodies := make([]*types.RawBody, len(hashes))
 	for i, hash := range hashes {
@@ -74,12 +70,9 @@ func TestExecutionEngineReaderUsesBlockHash(t *testing.T) {
 		},
 	})
 
-	transactions, err := reader.Transactions(42, sideHash)
+	transactions, withdrawals, err := reader.TransactionsAndWithdrawals(42, sideHash)
 	require.NoError(t, err)
 	require.Equal(t, sideBody.Transactions, transactions.UnderlyngReference())
-
-	withdrawals, err := reader.Withdrawals(42, sideHash)
-	require.NoError(t, err)
 	require.Equal(t, uint64(20), withdrawals.Get(0).Index)
 }
 
@@ -90,10 +83,7 @@ func TestExecutionEngineReaderRejectsMissingBody(t *testing.T) {
 	} {
 		reader := NewExecutionEngineReader(t.Context(), engine)
 
-		_, err := reader.Transactions(42, common.Hash{0x02})
-		require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
-
-		_, err = reader.Withdrawals(42, common.Hash{0x02})
+		_, _, err := reader.TransactionsAndWithdrawals(42, common.Hash{0x02})
 		require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
 	}
 }
@@ -109,19 +99,14 @@ func TestExecutionEngineReaderCacheMatchesBlockHash(t *testing.T) {
 		byHash: map[common.Hash]*types.RawBody{requestedHash: requestedBody},
 	})
 	reader.CacheBody(42, cachedHash, [][]byte{{0x0a}}, []*types.Withdrawal{{Index: 10}})
-	cachedTransactions, err := reader.Transactions(42, cachedHash)
+	cachedTransactions, cachedWithdrawals, err := reader.TransactionsAndWithdrawals(42, cachedHash)
 	require.NoError(t, err)
 	require.Equal(t, [][]byte{{0x0a}}, cachedTransactions.UnderlyngReference())
-	cachedWithdrawals, err := reader.Withdrawals(42, cachedHash)
-	require.NoError(t, err)
 	require.Equal(t, uint64(10), cachedWithdrawals.Get(0).Index)
 
-	transactions, err := reader.Transactions(42, requestedHash)
+	transactions, withdrawals, err := reader.TransactionsAndWithdrawals(42, requestedHash)
 	require.NoError(t, err)
 	require.Equal(t, requestedBody.Transactions, transactions.UnderlyngReference())
-
-	withdrawals, err := reader.Withdrawals(42, requestedHash)
-	require.NoError(t, err)
 	require.Equal(t, uint64(20), withdrawals.Get(0).Index)
 }
 
@@ -136,10 +121,10 @@ func TestExecutionEngineReaderCacheKeepsBodiesAtSameHeight(t *testing.T) {
 	reader.CacheBody(number, hashA, txsA, nil)
 	reader.CacheBody(number, hashB, txsB, nil)
 
-	gotA, err := reader.Transactions(number, hashA)
+	gotA, _, err := reader.TransactionsAndWithdrawals(number, hashA)
 	require.NoError(t, err)
 	require.Equal(t, txsA, gotA.UnderlyngReference())
-	gotB, err := reader.Transactions(number, hashB)
+	gotB, _, err := reader.TransactionsAndWithdrawals(number, hashB)
 	require.NoError(t, err)
 	require.Equal(t, txsB, gotB.UnderlyngReference())
 }
@@ -148,9 +133,6 @@ func TestExecutionSnapshotReaderReportsMissingBody(t *testing.T) {
 	reader := NewExecutionSnapshotReader(t.Context(), missingBodyBlockReader{}, mdbxtest.NewTestDB(t, dbcfg.ChainDB))
 	reader.SetBeaconChainConfig(&clparams.MainnetBeaconConfig)
 
-	_, err := reader.Transactions(42, common.Hash{0x42})
-	require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
-
-	_, err = reader.Withdrawals(42, common.Hash{0x42})
+	_, _, err := reader.TransactionsAndWithdrawals(42, common.Hash{0x42})
 	require.ErrorIs(t, err, snapshot_format.ErrExecutionBodyNotFound)
 }

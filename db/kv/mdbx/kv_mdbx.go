@@ -28,15 +28,14 @@ import (
 	"runtime"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/c2h5oh/datasize"
 	"github.com/erigontech/mdbx-go/mdbx"
 	stack2 "github.com/go-stack/stack"
-	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/estimate"
@@ -95,7 +94,7 @@ type MdbxOpts struct {
 	// roTxsLimiter - without this limiter - it's possible to reach 10K threads (if 10K rotx will wait for IO) - and golang will crush https://groups.google.com/g/golang-dev/c/igMoDruWNwo
 	// most of db must set explicit `roTxsLimiter <= 9K`.
 	// There is way to increase the 10,000 thread limit: https://golang.org/pkg/runtime/debug/#SetMaxThreads
-	roTxsLimiter *semaphore.Weighted
+	roTxsLimiter *concurrent.Semaphore
 
 	metrics bool
 }
@@ -159,10 +158,13 @@ func (opts MdbxOpts) GetPageSize() datasize.ByteSize { return opts.pageSize }
 // Setters
 func (opts MdbxOpts) DirtySpace(s uint64) MdbxOpts { opts.dirtySpace = s; return opts }
 
-func (opts MdbxOpts) RoTxsLimiter(l *semaphore.Weighted) MdbxOpts { opts.roTxsLimiter = l; return opts }
-func (opts MdbxOpts) PageSize(v datasize.ByteSize) MdbxOpts       { opts.pageSize = v; return opts }
-func (opts MdbxOpts) GrowthStep(v datasize.ByteSize) MdbxOpts     { opts.growthStep = v; return opts }
-func (opts MdbxOpts) Path(path string) MdbxOpts                   { opts.path = path; return opts }
+func (opts MdbxOpts) RoTxsLimiter(l *concurrent.Semaphore) MdbxOpts {
+	opts.roTxsLimiter = l
+	return opts
+}
+func (opts MdbxOpts) PageSize(v datasize.ByteSize) MdbxOpts   { opts.pageSize = v; return opts }
+func (opts MdbxOpts) GrowthStep(v datasize.ByteSize) MdbxOpts { opts.growthStep = v; return opts }
+func (opts MdbxOpts) Path(path string) MdbxOpts               { opts.path = path; return opts }
 func (opts MdbxOpts) PollerSyncPeriod(period time.Duration) MdbxOpts {
 	opts.pollerSyncPeriod = period
 	return opts
@@ -266,6 +268,13 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	opts.shrinkThreshold = 0 // disable
 	opts.pageSize = 4096
 	return opts
+}
+
+// minTxnDpLimit is the smallest OptTxnDpLimit libmdbx accepts on 64-bit builds (CURSOR_STACK_SIZE*4).
+const minTxnDpLimit = 128
+
+func txnDpLimit(dirtySpace uint64, pageSize datasize.ByteSize) uint64 {
+	return max(dirtySpace/pageSize.Bytes(), minTxnDpLimit)
 }
 
 var ErrDBDoesNotExists = errors.New("can't create database - because opening in `Accede` mode. probably another (main) process can create it")
@@ -396,7 +405,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 			}
 		}
 		// can't use real pagesize here - it will be known only after env.Open()
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/requestedPageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, requestedPageSize)); err != nil {
 			return nil, err
 		}
 
@@ -425,7 +434,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 	// an existing db, so a stale limit would scale the dirty-page memory by the size ratio.
 	// Accede must stay lock-free here - SetOption after Open takes the rwtx-lock.
 	if dirtySpace > 0 && opts.pageSize != requestedPageSize && !opts.HasFlag(mdbx.Accede) {
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/opts.pageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, opts.pageSize)); err != nil {
 			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
 		}
 	}
@@ -457,10 +466,8 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		// RoTx doesn't create thread, but if user's goroutine facing PageFault in RoTx - such goroutine gets out of CPU-bounded-threads-pool (to unlimited-IO-bounded-threads-pool).
 		// So, 9K goroutines can produce 0 new threads (if no PageFaults) - or 9K io-threads (if read only cold data).
 		targetSemCount := int64(9_000)
-		opts.roTxsLimiter = semaphore.NewWeighted(targetSemCount) // 1 less than max to allow unlocking to happen
+		opts.roTxsLimiter = concurrent.NewSemaphore(targetSemCount)
 	}
-
-	txsCountMutex := &sync.Mutex{}
 
 	db := &MdbxKV{
 		opts:         opts,
@@ -469,10 +476,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		buckets:      kv.TableCfg{},
 		txSize:       dirtyPagesLimit * opts.pageSize.Bytes(),
 		roTxsLimiter: opts.roTxsLimiter,
-		roTxPool:     make(chan *mdbx.Txn, roTxPoolSize),
-
-		txsCountMutex:         txsCountMutex,
-		txsAllDoneOnCloseCond: sync.NewCond(txsCountMutex),
+		roTxPool:     concurrent.NewNonDroppingPool[*mdbx.Txn](roTxPoolSize),
 
 		liveTxs: make(map[*MdbxTx]liveTxInfo),
 
@@ -566,25 +570,23 @@ type MdbxKV struct {
 	log          log.Logger
 	env          *mdbx.Env
 	buckets      kv.TableCfg
-	roTxsLimiter *semaphore.Weighted // does limit amount of concurrent Ro transactions - in most casess runtime.NumCPU() is good value for this channel capacity - this channel can be shared with other components (like Decompressor)
+	roTxsLimiter *concurrent.Semaphore // limits concurrent read txns
 	// roTxPool holds reset read txns: Renew reuses their bound reader slot, BeginTxn locks the reader table to bind one.
-	roTxPool chan *mdbx.Txn
+	roTxPool *concurrent.NonDroppingPool[*mdbx.Txn]
 	opts     MdbxOpts
 	txSize   uint64
-	closed   atomic.Bool
 	path     string
 
 	syncerStop chan struct{}
 	syncerDone chan struct{} // nil when no background sync runs; closed when it has returned
 
-	txsCount              uint
-	txsCountMutex         *sync.Mutex
-	txsAllDoneOnCloseCond *sync.Cond
+	txs concurrent.ClosingWaitGroup // every open tx; Close waits for them before closing the env
 
 	// liveTxs tracks all currently-open chaindata txs so we can dump the
 	// stacks of concurrent txs when a commit observes openTxs > 1 — answering
 	// "who held a tx alive while I was committing?" for diagnostic purposes.
-	// Keyed by the *MdbxTx pointer. Protected by txsCountMutex.
+	// Keyed by the *MdbxTx pointer. Protected by liveTxsMu.
+	liveTxsMu     sync.Mutex
 	liveTxs       map[*MdbxTx]liveTxInfo
 	liveTxCounter uint64
 
@@ -664,17 +666,6 @@ type liveTxInfo struct {
 	stack    string
 }
 
-func (db *MdbxKV) trackTxBegin() bool {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	isOpen := !db.closed.Load()
-	if isOpen {
-		db.txsCount++
-	}
-	return isOpen
-}
-
 // registerLiveTx records an open chaindata tx with its stack so concurrent-tx
 // dumps at commit time can identify it. No-op unless MDBX_TRACE_TX=true and
 // the DB is ChainDB (avoids per-alloc overhead on every ancillary DB tx).
@@ -689,7 +680,7 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 	stack := dbg.Stack()
 	openedAt := time.Now()
 
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	db.liveTxCounter++
 	id := db.liveTxCounter
 	db.liveTxs[tx] = liveTxInfo{
@@ -698,8 +689,8 @@ func (db *MdbxKV) registerLiveTx(tx *MdbxTx, readOnly bool) {
 		openedAt: openedAt,
 		stack:    stack,
 	}
-	count := db.txsCount
-	db.txsCountMutex.Unlock()
+	count := len(db.liveTxs)
+	db.liveTxsMu.Unlock()
 
 	db.log.Trace("MDBX_TX_OPEN", "id", id, "kind", kind, "count", count, "stack", stack)
 }
@@ -710,13 +701,13 @@ func (db *MdbxKV) unregisterLiveTx(tx *MdbxTx, event string) {
 	if !mdbxTraceTx || db.opts.label != dbcfg.ChainDB {
 		return
 	}
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	info, ok := db.liveTxs[tx]
 	if ok {
 		delete(db.liveTxs, tx)
 	}
-	count := db.txsCount
-	db.txsCountMutex.Unlock()
+	count := len(db.liveTxs)
+	db.liveTxsMu.Unlock()
 
 	if !ok {
 		return
@@ -731,7 +722,7 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 	if !mdbxTraceTx || db.opts.label != dbcfg.ChainDB {
 		return
 	}
-	db.txsCountMutex.Lock()
+	db.liveTxsMu.Lock()
 	snapshot := make([]liveTxInfo, 0, len(db.liveTxs))
 	committerID := uint64(0)
 	if info, ok := db.liveTxs[committer]; ok {
@@ -743,39 +734,11 @@ func (db *MdbxKV) dumpConcurrentTxs(committer *MdbxTx) {
 		}
 		snapshot = append(snapshot, info)
 	}
-	db.txsCountMutex.Unlock()
+	db.liveTxsMu.Unlock()
 
 	now := time.Now()
 	for _, info := range snapshot {
 		db.log.Trace("CONCURRENT_TX", "committer_id", committerID, "id", info.id, "kind", info.kind, "alive", now.Sub(info.openedAt), "stack", info.stack)
-	}
-}
-
-func (db *MdbxKV) hasTxsAllDoneAndClosed() bool {
-	return (db.txsCount == 0) && db.closed.Load()
-}
-
-func (db *MdbxKV) trackTxEnd() {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	if db.txsCount > 0 {
-		db.txsCount--
-	} else {
-		panic("MdbxKV: unmatched trackTxEnd")
-	}
-
-	if db.hasTxsAllDoneAndClosed() {
-		db.txsAllDoneOnCloseCond.Signal()
-	}
-}
-
-func (db *MdbxKV) waitTxsAllDoneOnClose() {
-	db.txsCountMutex.Lock()
-	defer db.txsCountMutex.Unlock()
-
-	for !db.hasTxsAllDoneAndClosed() {
-		db.txsAllDoneOnCloseCond.Wait()
 	}
 }
 
@@ -799,10 +762,10 @@ func (db *MdbxKV) syncPoller(interval time.Duration) {
 // Close closes db
 // All transactions must be closed before closing the database.
 func (db *MdbxKV) Close() {
-	if ok := db.closed.CompareAndSwap(false, true); !ok {
+	if !db.txs.BeginClose() {
 		return
 	}
-	db.waitTxsAllDoneOnClose()
+	db.txs.Wait()
 	// Only now is there nothing left to sync: stop the background sync, then take the one
 	// it may have skipped while a writer held the lock.
 	if db.syncerDone != nil {
@@ -835,18 +798,18 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		// otherwise carry on
 	}
 
-	if !db.trackTxBegin() {
+	if !db.txs.TryAdd() {
 		return nil, errors.New("db closed")
 	}
 
-	if kv.IsNonBlockingAcquire(ctx) {
-		if !db.roTxsLimiter.TryAcquire(1) {
-			db.trackTxEnd()
+	if kv.IsNonBlockingAcquire(ctx) || kv.IsRequestAcquire(ctx) {
+		if !db.roTxsLimiter.TryAcquire() {
+			db.txs.Done()
 			dbRoTxOverloaded.Inc()
 			return nil, kv.ErrReadTxLimitExceeded
 		}
-	} else if semErr := db.roTxsLimiter.Acquire(ctx, 1); semErr != nil {
-		db.trackTxEnd()
+	} else if semErr := db.roTxsLimiter.Acquire(ctx); semErr != nil {
+		db.txs.Done()
 		return nil, fmt.Errorf("mdbx.MdbxKV.BeginRo: roTxsLimiter error %w", semErr)
 	}
 
@@ -854,8 +817,8 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 		if txn == nil {
 			// on error, or if there is whatever reason that we don't return a tx,
 			// we need to free up the limiter slot, otherwise it could lead to deadlocks
-			db.roTxsLimiter.Release(1)
-			db.trackTxEnd()
+			db.roTxsLimiter.Release()
+			db.txs.Done()
 		}
 	}()
 
@@ -876,35 +839,24 @@ func (db *MdbxKV) BeginRo(ctx context.Context) (txn kv.Tx, err error) {
 }
 
 func (db *MdbxKV) beginRoTxn() (*mdbx.Txn, error) {
-	select {
-	case tx := <-db.roTxPool:
+	if tx, ok := db.roTxPool.Get(); ok {
 		if err := tx.Renew(); err == nil {
 			return tx, nil
 		}
 		tx.Abort()
-	default:
 	}
 	return db.env.BeginTxn(nil, mdbx.Readonly)
 }
 
 func (db *MdbxKV) drainRoTxPool() {
-	for {
-		select {
-		case tx := <-db.roTxPool:
-			tx.Abort()
-		default:
-			return
-		}
+	for tx, ok := db.roTxPool.Get(); ok; tx, ok = db.roTxPool.Get() {
+		tx.Abort()
 	}
 }
 
 func (db *MdbxKV) releaseRoTxn(tx *mdbx.Txn) {
-	if cap(db.roTxPool) > 0 && tx.Reset() == nil {
-		select {
-		case db.roTxPool <- tx:
-			return
-		default:
-		}
+	if roTxPoolSize > 0 && tx.Reset() == nil && db.roTxPool.Put(tx) {
+		return
 	}
 	tx.Abort()
 }
@@ -930,7 +882,7 @@ func (db *MdbxKV) beginRw(ctx context.Context, flags uint) (txn kv.RwTx, err err
 	default:
 	}
 
-	if !db.trackTxBegin() {
+	if !db.txs.TryAdd() {
 		return nil, errors.New("db closed")
 	}
 
@@ -938,7 +890,7 @@ func (db *MdbxKV) beginRw(ctx context.Context, flags uint) (txn kv.RwTx, err err
 	tx, err := db.env.BeginTxn(nil, flags)
 	if err != nil {
 		runtime.UnlockOSThread() // unlock only in case of error. normal flow is "defer .Rollback()"
-		db.trackTxEnd()
+		db.txs.Done()
 		return nil, fmt.Errorf("%w, lable: %s, trace: %s", err, db.opts.label, stack2.Trace().String())
 	}
 
@@ -962,6 +914,7 @@ type MdbxTx struct {
 
 	toCloseMap map[uint64]kv.Closer
 	cursorID   uint64
+	spareDup   *MdbxDupSortCursor
 }
 
 type MdbxCursor struct {
@@ -1164,111 +1117,6 @@ func (tx *MdbxTx) DistributeCursors(table string, from []byte, n int) ([][]byte,
 
 func (tx *MdbxTx) Apply(_ context.Context, f func(tx kv.Tx) error) (err error) {
 	return f(tx)
-}
-
-func (tx *MdbxTx) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) (err error) {
-	return f(tx)
-}
-
-type TxApplySource interface {
-	ApplyChan() TxApplyChan
-}
-
-type TxApplyChan chan apply
-
-type apply interface {
-	Apply()
-}
-
-type applyTx struct {
-	err chan error
-	tx  kv.Tx
-	f   func(kv.Tx) error
-}
-
-func (a *applyTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type applyRwTx struct {
-	err chan error
-	tx  kv.RwTx
-	f   func(kv.RwTx) error
-}
-
-func (a *applyRwTx) Apply() {
-	defer func() { // Would prefer this not to crash but rather log the error
-		r := recover()
-		if r != nil {
-			a.err <- fmt.Errorf("apply paniced: %s", r)
-		}
-	}()
-	a.err <- a.f(a.tx)
-}
-
-type asyncTx struct {
-	kv.Tx
-	requests chan apply
-}
-
-func NewAsyncTx(tx kv.Tx, queueSize int) *asyncTx {
-	return &asyncTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.Tx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncTx) ApplyChan() TxApplyChan {
-	return a.requests
-}
-
-type asyncRwTx struct {
-	kv.RwTx
-	requests chan apply
-}
-
-func NewAsyncRwTx(tx kv.RwTx, queueSize int) *asyncRwTx {
-	return &asyncRwTx{tx, make(chan apply, queueSize)}
-}
-
-func (a *asyncRwTx) Apply(ctx context.Context, f func(kv.Tx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyRw(ctx context.Context, f func(kv.RwTx) error) error {
-	rc := make(chan error, 1)
-	a.requests <- &applyRwTx{rc, a.RwTx, f}
-	select {
-	case err := <-rc:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-func (a *asyncRwTx) ApplyChan() TxApplyChan {
-	return a.requests
 }
 
 func (db *MdbxKV) UpdateNosync(ctx context.Context, f func(tx kv.RwTx) error) (err error) {
@@ -1498,9 +1346,9 @@ func (tx *MdbxTx) Commit() error {
 	defer func() {
 		tx.db.unregisterLiveTx(tx, "COMMIT")
 		tx.tx = nil
-		tx.db.trackTxEnd()
+		tx.db.txs.Done()
 		if tx.readOnly {
-			tx.db.roTxsLimiter.Release(1)
+			tx.db.roTxsLimiter.Release()
 		} else {
 			runtime.UnlockOSThread()
 		}
@@ -1531,7 +1379,9 @@ func (tx *MdbxTx) Commit() error {
 	// investigating GC / openTxs behavior. Gated behind the same env var so
 	// production runs don't get a log line per chaindata commit.
 	if mdbxTraceTx && tx.db.opts.label == dbcfg.ChainDB {
-		openTxs := tx.db.txsCount
+		tx.db.liveTxsMu.Lock()
+		openTxs := len(tx.db.liveTxs)
+		tx.db.liveTxsMu.Unlock()
 		tx.db.opts.log.Info(
 			"[mdbx] commit",
 			"whole", latency.Whole,
@@ -1569,7 +1419,7 @@ func (tx *MdbxTx) Rollback() {
 	tx.closeCursors()
 	t := tx.tx
 	tx.tx = nil
-	// The pool send stays ahead of trackTxEnd: Close waits on that count before closing
+	// The pool send stays ahead of txs.Done: Close waits on that count before closing
 	// the env, and mdbx Reset has no close guard of its own.
 	if tx.readOnly {
 		tx.db.releaseRoTxn(t)
@@ -1577,9 +1427,9 @@ func (tx *MdbxTx) Rollback() {
 		t.Abort()
 	}
 	tx.db.unregisterLiveTx(tx, "ROLLBACK")
-	tx.db.trackTxEnd()
+	tx.db.txs.Done()
 	if tx.readOnly {
-		tx.db.roTxsLimiter.Release(1)
+		tx.db.roTxsLimiter.Release()
 	} else {
 		runtime.UnlockOSThread()
 	}
@@ -1603,6 +1453,7 @@ func (tx *MdbxTx) closeCursors() {
 	}
 	tx.toCloseMap = nil
 	tx.statelessCursors = nil
+	tx.spareDup = nil
 }
 
 func (tx *MdbxTx) statelessCursor(bucket string) (kv.RwCursor, error) {
@@ -2201,13 +2052,13 @@ func (tx *MdbxTx) Prefix(table string, prefix []byte) (stream.KV, error) {
 }
 
 func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursor2iter{ctx: tx.ctx, tx: tx, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
+	s := &cursor2iter{tx: tx, ctxDone: tx.ctx.Done(), toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
 	}
@@ -2215,115 +2066,47 @@ func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By,
 }
 
 type cursor2iter struct {
-	c  kv.Cursor
+	c  *MdbxCursor
 	id uint64
 	tx *MdbxTx
 
-	fromPrefix, toPrefix []byte
-	orderAscend          order.By
-	limit                int64
-	ctx                  context.Context
-	done                 bool
+	ctxDone     <-chan struct{}
+	toPrefix    []byte
+	orderAscend order.By
+	limit       int64
+	k, v        []byte
 }
 
-func (s *cursor2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursor2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.Cursor(table) //nolint:gocritic
+	c, err := s.tx.stdCursor(table) //nolint:gocritic
 	if err != nil {
 		return err
 	}
-	s.c = c
-
-	var firstK []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstK, _, err = s.c.First()
-		} else {
-			firstK, _, err = s.c.Last()
-		}
-		if err != nil {
-			return err
-		}
-		s.done = firstK == nil
-		return nil
-	}
+	s.c = c.(*MdbxCursor)
 
 	if s.orderAscend {
-		firstK, _, err = s.c.Seek(s.fromPrefix)
+		s.k, s.v, err = c.Seek(fromPrefix)
+		return err
+	}
+
+	if nextPrefix, ok := kv.NextSubtree(fromPrefix); ok {
+		k, _, err := c.Seek(nextPrefix)
 		if err != nil {
 			return err
 		}
-		s.done = firstK == nil
-		return nil
-	}
-
-	// `Seek(s.fromPrefix)` find first key with prefix `s.fromPrefix`, but we need LAST one.
-	// `Seek(nextPrefix)+Prev()` will do the job.
-	nextPrefix, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok { // end of table
-		firstK, _, err = s.c.Last()
-		if err != nil {
-			return err
-		}
-		if firstK == nil {
-			s.done = true
-			return nil
-		}
-
-		// go to last value of this key
-		if casted, ok := s.c.(kv.CursorDupSort); ok {
-			_, err = casted.LastDup()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	firstK, _, err = s.c.Seek(nextPrefix)
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		firstK, _, err = s.c.Last()
-	} else {
-		firstK, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		s.done = true
-		return nil
-	}
-
-	// go to last value of this key
-	if casted, ok := s.c.(kv.CursorDupSort); ok {
-		_, err = casted.LastDup()
-		if err != nil {
+		if k != nil {
+			s.k, s.v, err = c.Prev()
 			return err
 		}
 	}
-	return nil
-}
-
-func (s *cursor2iter) advance() (err error) {
-	var k []byte
-	if s.orderAscend {
-		k, _, err = s.c.Next()
-	} else {
-		k, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	s.done = k == nil
-	return nil
+	s.k, s.v, err = c.Last()
+	return err
 }
 
 func (s *cursor2iter) Close() {
@@ -2334,6 +2117,7 @@ func (s *cursor2iter) Close() {
 		s.c.Close()
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
+		s.k, s.v = nil, nil
 	}
 }
 
@@ -2341,7 +2125,7 @@ func (s *cursor2iter) HasNext() bool {
 	if s.limit == 0 { // limit reached
 		return false
 	}
-	if s.done { // EndOfTable
+	if s.k == nil { // EndOfTable
 		return false
 	}
 	if s.toPrefix == nil {
@@ -2350,9 +2134,13 @@ func (s *cursor2iter) HasNext() bool {
 
 	// Asc:  [from, to) AND from < to
 	// Desc: [from, to) AND from > to
-	k, _, err := s.c.Current()
-	if err != nil || k == nil {
-		return false
+	k := s.k
+	if !s.tx.readOnly {
+		var err error
+		k, _, err = s.c.Current()
+		if err != nil || k == nil {
+			return false
+		}
 	}
 	cmp := bytes.Compare(k, s.toPrefix)
 	return (bool(s.orderAscend) && cmp < 0) || (!bool(s.orderAscend) && cmp > 0)
@@ -2360,39 +2148,41 @@ func (s *cursor2iter) HasNext() bool {
 
 func (s *cursor2iter) Next() (k, v []byte, err error) {
 	select {
-	case <-s.ctx.Done():
-		return nil, nil, s.ctx.Err()
+	case <-s.ctxDone:
+		return nil, nil, s.tx.ctx.Err()
 	default:
 	}
 	s.limit--
-	k, v, err = s.c.Current()
-	if err != nil {
-		return nil, nil, err
+	if s.tx.readOnly {
+		k, v = s.k, s.v
+	} else {
+		k, v, err = s.c.Current()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := s.advance(); err != nil {
+	if s.orderAscend {
+		s.k, s.v, err = s.c.Next()
+	} else {
+		s.k, s.v, err = s.c.Prev()
+	}
+	if err != nil {
+		s.k, s.v = nil, nil
 		return nil, nil, err
 	}
 	return k, v, nil
 }
 
 func (tx *MdbxTx) RangeDupSort(table string, key []byte, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
+	s := &cursorDup2iter{ctx: tx.ctx, tx: tx, key: key, toPrefix: toPrefix, orderAscend: bool(asc), limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
-	}
-	if !s.done {
-		var err error
-		if _, s.v, err = s.c.Current(); err != nil {
-			s.Close()
-			return nil, err
-		}
-		s.done = s.v == nil
 	}
 	return s, nil
 }
@@ -2402,97 +2192,67 @@ type cursorDup2iter struct {
 	id uint64
 	tx *MdbxTx
 
-	key                  []byte
-	fromPrefix, toPrefix []byte
-	orderAscend          bool
-	limit                int64
-	ctx                  context.Context
-	done                 bool
-	v                    []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
+	key         []byte
+	toPrefix    []byte
+	orderAscend bool
+	limit       int64
+	ctx         context.Context
+	done        bool
+	v           []byte // value under the cursor, the next one to return: read once per move, not on every HasNext and Next
 }
 
-func (s *cursorDup2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursorDup2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.CursorDupSort(table) //nolint:gocritic
-	if err != nil {
-		return err
-	}
-	s.c = c
-	k, _, err := c.SeekExact(s.key)
-	if err != nil {
-		return err
-	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-
-	var firstV []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstV, err = s.c.FirstDup()
-		} else {
-			firstV, err = s.c.LastDup()
-		}
+	if spare := s.tx.spareDup; spare != nil && spare.bucketName == table {
+		s.c, s.tx.spareDup = spare, nil
+	} else if c, ok := s.tx.statelessCursors[table].(*MdbxDupSortCursor); ok && s.tx.readOnly {
+		s.c = c
+		delete(s.tx.statelessCursors, table)
+	} else {
+		c, err := s.tx.CursorDupSort(table) //nolint:gocritic
 		if err != nil {
 			return err
 		}
-		s.done = firstV == nil
-		return nil
+		s.c = c
 	}
+	var err error
+	s.v, err = s.first(fromPrefix)
+	s.done = s.v == nil
+	return err
+}
 
+func (s *cursorDup2iter) first(fromPrefix []byte) ([]byte, error) {
+	if s.key == nil {
+		return nil, nil
+	}
 	if s.orderAscend {
-		firstV, err = s.c.SeekBothRange(s.key, s.fromPrefix)
-		if err != nil {
-			return err
+		if fromPrefix != nil {
+			return s.c.SeekBothRange(s.key, fromPrefix)
 		}
-		s.done = firstV == nil
-		return nil
+		_, v, err := s.c.SeekExact(s.key)
+		return v, err
 	}
 
-	// to find LAST dup with given prefix (descending):
-	nextSubtree, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok {
-		firstV, err = s.c.LastDup()
+	if nextSubtree, ok := kv.NextSubtree(fromPrefix); ok {
+		v, err := s.c.SeekBothRange(s.key, nextSubtree)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		s.done = firstV == nil
-		return nil
-	}
-
-	firstV, err = s.c.SeekBothRange(s.key, nextSubtree)
-	if err != nil {
-		return err
-	}
-	if firstV != nil {
-		_, firstV, err = s.c.PrevDup()
-		if err != nil {
-			return err
+		if v != nil {
+			_, v, err = s.c.PrevDup()
+			return v, err
 		}
-		s.done = firstV == nil
-		return nil
 	}
-
-	k, _, err = s.c.SeekExact(s.key)
-	if err != nil {
-		return err
+	k, _, err := s.c.SeekExact(s.key)
+	if err != nil || k == nil {
+		return nil, err
 	}
-	if k == nil {
-		s.done = true
-		return nil
-	}
-	firstV, err = s.c.LastDup()
-	if err != nil {
-		return err
-	}
-	s.done = firstV == nil
-	return nil
+	return s.c.LastDup()
 }
 
 func (s *cursorDup2iter) advance() (err error) {
@@ -2550,7 +2310,16 @@ func (s *cursorDup2iter) Close() {
 		return
 	}
 	if s.c != nil {
-		s.c.Close()
+		if c, ok := s.c.(*MdbxDupSortCursor); ok && s.tx.readOnly && s.tx.spareDup == nil {
+			s.tx.spareDup = c
+		} else if ok && s.tx.readOnly && s.tx.spareDup.bucketName != c.bucketName && s.tx.statelessCursors[c.bucketName] == nil {
+			if s.tx.statelessCursors == nil {
+				s.tx.statelessCursors = make(map[string]kv.RwCursor)
+			}
+			s.tx.statelessCursors[c.bucketName] = c
+		} else {
+			s.c.Close()
+		}
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
 	}

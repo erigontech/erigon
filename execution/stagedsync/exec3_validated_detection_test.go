@@ -2,6 +2,7 @@ package stagedsync
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
@@ -40,6 +41,7 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 		finalizedResults:    map[int]*execResult{},
 		coinbaseFlushedUpTo: -1,
 		execFailed:          make([]int, n),
+		noDeferredCredits:   make([]atomic.Bool, n),
 		poolTasks:           poolTasks,
 		writeChangedPrev:    map[int]*state.WriteSet{},
 		revalidate:          map[int]bool{},
@@ -571,6 +573,78 @@ func TestEstimateReexecWaitsForWriterCommit(t *testing.T) {
 	be.signalCommitted(1)
 	require.Equal(t, 1, pe.pool.queue.Len(), "the commit of an estimate writer must queue the stale reader")
 	require.Same(t, pt, pe.pool.pop())
+}
+
+func TestWipedCodeHashTracksRevival(t *testing.T) {
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 1}
+	for name, writes := range map[string]*state.WriteSet{
+		"balance": newWS().bal(addr, writer, *uint256.NewInt(1)).build(),
+		"nonce":   newWS().nonce(addr, writer, 1).build(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			be := newDetExecutor(t, 3)
+			be.blockState.WriteSelfDestruct(addr, state.Version{TxIndex: 0}, true, true)
+			be.blockState.FlushWrites(writes, false)
+			be.blockState.MarkWritesValidated(writes, nil)
+
+			reader := state.NewWithVersionMap(state.NewNoopReader(), be.blockState.VersionMap)
+			defer reader.Close()
+			reader.WithTxContext(1, 2)
+			hash, err := reader.GetCodeHash(addr)
+			require.NoError(t, err)
+			require.Equal(t, accounts.EmptyCodeHash, hash)
+			be.blockIO.RecordReads(state.Version{TxIndex: 2}, reader.Reads())
+			be.indexReads(2, reader.Reads())
+			require.True(t, be.validateNow(2))
+			be.finalizedResults[2] = &execResult{TxResult: &exec.TxResult{TxTask: be.tasks[2]}}
+			markValidated(be, 2)
+
+			// The finalize filter must include the field that revived the account.
+			be.markReadersDirty(1, writes)
+			if !be.revalidate[2] {
+				t.Error("revival write did not flag the code hash reader")
+			}
+
+			// On retry the writer drops its only write. Only the old set names the dependency.
+			retry := state.Version{TxIndex: 1, Incarnation: 1}
+			empty := &state.WriteSet{}
+			be.selfLoopFlush(retry, &exec.TxResult{TxTask: be.tasks[1], TxOut: empty}, writes)
+			be.blockIO.RecordWrites(retry, empty)
+			require.False(t, be.validateNow(2))
+			be.revalidateCommittedDependents(1, writes)
+			require.False(t, be.validateTasks.checkComplete(2))
+			require.True(t, be.poolTasks[2].pending)
+		})
+	}
+}
+
+func TestWipedReadTracksRepublishedWriter(t *testing.T) {
+	be := newDetExecutor(t, 4)
+	addr := accounts.InternAddress(common.HexToAddress("0xaa"))
+	writer := state.Version{TxIndex: 0}
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	reader := state.NewWithVersionMap(state.NewNoopReader(), be.blockState.VersionMap)
+	defer reader.Close()
+	reader.WithTxContext(1, 3)
+	balance, err := reader.GetBalance(addr)
+	require.NoError(t, err)
+	require.True(t, balance.IsZero())
+	be.blockIO.RecordReads(state.Version{TxIndex: 3}, reader.Reads())
+	require.True(t, be.validateNow(3))
+
+	writer.Incarnation++
+	be.blockState.WriteSelfDestruct(addr, writer, true, true)
+	require.False(t, be.validateNow(3))
+	stale, blocker, scanned := be.staleReadSet(3, be.blockIO.ReadSet(3))
+	require.True(t, stale)
+	require.True(t, scanned)
+	require.Equal(t, -1, blocker, "same writer already republished")
+
+	be.blockState.WriteSelfDestruct(addr, state.Version{TxIndex: 1}, true, true)
+	valid, blocker := be.validateWithBlocker(3)
+	require.False(t, valid)
+	require.Equal(t, 1, blocker, "wait for the new writer, not the unrelated predecessor")
 }
 
 func TestValidateNowNamesHighestWriterPastAnEstimate(t *testing.T) {

@@ -135,6 +135,26 @@ func driveToFinalize(be *blockExecutor, task *exec.TxTask) {
 	be.validateTasks.setComplete(0)
 }
 
+func TestExecLoopPreservesInvalidSenderError(t *testing.T) {
+	config := chain.TestChainBerlinConfig
+	pe, _ := newResumeTestExec(t, newResumeTestDB(t), config)
+	ctx, finish, err := pe.run(t.Context())
+	require.NoError(t, err)
+	defer finish(nil)
+
+	pe.execRequests <- &execRequest{
+		blockNum: 1,
+		blockContext: &exec.BlockContext{
+			Header:          &types.Header{Number: *uint256.NewInt(1)},
+			Config:          config,
+			EvmBlockContext: evmtypes.BlockContext{BlockNumber: 1},
+			Txs:             types.Transactions{&types.LegacyTx{}},
+		},
+	}
+	require.ErrorIs(t, pe.wait(), rules.ErrInvalidBlock)
+	require.ErrorIs(t, context.Cause(ctx), rules.ErrInvalidBlock)
+}
+
 // A block-init (TxIndex == -1) rules-engine error is a block-validity verdict, not an
 // infrastructure failure: Operational stays false and the engine error is carried plain.
 func TestParallelInitializeRulesEngineErrorUsesVerdictPath(t *testing.T) {

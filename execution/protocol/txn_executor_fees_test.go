@@ -98,7 +98,7 @@ func TestTransactionFeeDistribution(t *testing.T) {
 					if kind == "frame" {
 						require.NoError(t, ts.SetCode(sender, program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE).Bytes(), tracing.CodeChangeUnspecified))
 						tx := &types.FrameTransaction{
-							ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender.Value(),
+							ChainID: *cfg.ChainID, SenderAddress: sender.Value(),
 							Frames:              []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 							Fees:                types.FrameFees{TipCap: uint256.Int{test.wantTip}},
 							BlobVersionedHashes: blobs,

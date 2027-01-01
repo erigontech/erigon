@@ -53,7 +53,7 @@ type storageTask struct {
 type accountEntry struct {
 	hashedKey    []byte
 	update       *commitment.Update
-	storageDirty bool
+	storageIndex int
 }
 
 type partitioner struct {
@@ -83,7 +83,7 @@ func partitionSorted(items []feedEntry) ([]storageTask, []accountEntry, error) {
 func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
 	accountHash := hashedKey[:64:64]
 	if len(p.accounts) == 0 || !bytes.Equal(p.accounts[len(p.accounts)-1].hashedKey, accountHash) {
-		p.accounts = append(p.accounts, accountEntry{hashedKey: accountHash})
+		p.accounts = append(p.accounts, accountEntry{hashedKey: accountHash, storageIndex: -1})
 	}
 	current := &p.accounts[len(p.accounts)-1]
 
@@ -92,9 +92,9 @@ func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
 		return nil
 	}
 
-	if !current.storageDirty {
+	if current.storageIndex < 0 {
+		current.storageIndex = len(p.storage)
 		p.storage = append(p.storage, storageTask{addrHash: hashAddressPath(current.hashedKey)})
-		current.storageDirty = true
 	}
 	entry, err := storageEntryOf(hashedKey[64:128:128], update)
 	if err != nil {
@@ -109,12 +109,8 @@ func (p *partitioner) add(hashedKey []byte, update *commitment.Update) error {
 
 func (p *partitioner) done() (storage []storageTask, accounts []accountEntry) {
 	storage, accounts = p.storage, p.accounts
-	next := 0
 	for i := range accounts {
-		task := -1
-		if accounts[i].storageDirty {
-			task, next = next, next+1
-		}
+		task := accounts[i].storageIndex
 		update := accounts[i].update
 		switch {
 		case update == nil:
@@ -130,8 +126,8 @@ func (p *partitioner) done() (storage []storageTask, accounts []accountEntry) {
 				storage[task].wipe = true
 				continue
 			}
+			accounts[i].storageIndex = len(storage)
 			storage = append(storage, storageTask{addrHash: hashAddressPath(accounts[i].hashedKey), wipe: true})
-			accounts[i].storageDirty = true
 		}
 	}
 	return storage, accounts
@@ -180,7 +176,7 @@ func runStorageTaskWithPlan(runCtx context.Context, ctx commitment.PatriciaConte
 				}
 			}
 			return g.ensurePath(ctx, root, task.entries[i].path)
-		}, nil, nil)
+		}, nil)
 		if err != nil {
 			return [32]byte{}, nil, err
 		}

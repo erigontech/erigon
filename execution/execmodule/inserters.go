@@ -136,7 +136,7 @@ func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, ch
 			if header.BlockAccessListHash == nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: block access list provided without hash for block %d", height)
 			}
-			if err := blockAccessList.ValidateForBlock(header.GasLimit, len(block.Transactions())); err != nil {
+			if err := blockAccessList.ValidateForBlock(header.GasLimit, len(block.Transactions()), e.config.IsBogota(header.Time)); err != nil {
 				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: validateBlockAccessList, block %d: %w", height, err)
 			}
 			blockAccessListBytes, err = blockAccessList.Bytes()
@@ -156,8 +156,11 @@ func (e *ExecModule) insertBlocks(ctx context.Context, blocks []*types.Block, ch
 		if height > 0 {
 			// Parent's total difficulty — reads from overlay first, then base RO tx.
 			parentTd, err = rawdb.ReadTd(blockOverlay, header.ParentHash, height-1)
-			if err != nil || parentTd == nil {
-				return 0, fmt.Errorf("parent's total difficulty not found with hash %x and height %d: %w", header.ParentHash, height-1, err)
+			if err != nil {
+				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: read parent's total difficulty with hash %x and height %d: %w", header.ParentHash, height-1, err)
+			}
+			if parentTd == nil {
+				return 0, fmt.Errorf("ethereumExecutionModule.InsertBlocks: parent's total difficulty not found with hash %x and height %d", header.ParentHash, height-1)
 			}
 		} else {
 			parentTd = new(uint256.Int)

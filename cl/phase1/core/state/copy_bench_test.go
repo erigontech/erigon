@@ -86,26 +86,6 @@ func BenchmarkBeaconStateCopyInto(b *testing.B) {
 	}
 }
 
-func BenchmarkValidatorIndexLookup(b *testing.B) {
-	state := benchmarkBeaconState(b, clparams.FuluVersion)
-	keys := [][48]byte{
-		activeValidatorWithIndex(0).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount / 2).PublicKey(),
-		activeValidatorWithIndex(benchmarkValidatorCount + benchmarkValidatorDelta - 1).PublicKey(),
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for i := range b.N {
-		_, _ = state.ValidatorIndexByPubkey(keys[i%len(keys)])
-	}
-}
-
-func benchmarkBeaconState(b *testing.B, version clparams.StateVersion) *CachingBeaconState {
-	b.Helper()
-	return benchmarkBeaconStateWithSize(b, version, benchmarkValidatorCount)
-}
-
 func benchmarkBeaconStateWithSize(b testing.TB, version clparams.StateVersion, count int) *CachingBeaconState {
 	b.Helper()
 	state := New(&clparams.MainnetBeaconConfig)
@@ -132,7 +112,7 @@ func benchmarkBeaconStateWithSize(b testing.TB, version clparams.StateVersion, c
 	state.SetCurrentEpochParticipation(currentParticipation)
 	require.NoError(b, state.InitBeaconState())
 	for i := range benchmarkValidatorDelta {
-		require.NoError(b, state.AddValidator(activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
+		require.NoError(b, addValidator(state, activeValidatorWithIndex(uint64(count+i)), 32_000_000_000))
 	}
 	_, err := state.HashSSZ()
 	require.NoError(b, err)

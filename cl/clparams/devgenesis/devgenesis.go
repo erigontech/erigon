@@ -229,7 +229,7 @@ func BuildGenesisState(
 		}
 		genesisBid = &cltypes.ExecutionPayloadBid{
 			ParentBlockHash:       elGenesisHash,
-			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](int(cfg.MaxBlobCommittmentsPerBlock), 48),
+			BlobKzgCommitments:    *solid.NewStaticProgressiveListSSZ[*cltypes.KZGCommitment](cltypes.MaxBlobCommitmentsForConfig(cfg), 48),
 			ExecutionRequestsRoot: emptyRequestsRoot,
 		}
 		beaconState.SetLatestExecutionPayloadBid(genesisBid)
@@ -252,9 +252,6 @@ func BuildGenesisState(
 		if version >= clparams.CapellaVersion {
 			genesisBody.ExecutionPayload.Withdrawals = solid.NewStaticListSSZ[*cltypes.Withdrawal](int(cfg.MaxWithdrawalsPerPayload), 44)
 		}
-	}
-	if version.HasSyncCommittee() {
-		genesisBody.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.SyncCommitteeSize) / 8)
 	}
 	bodyRoot, err := genesisBody.HashSSZ()
 	if err != nil {

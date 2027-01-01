@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -58,6 +59,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/snapcfg"
+	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/version"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
@@ -630,6 +632,22 @@ func manifest() error {
 		}
 	}
 
+	marked, err := snaptype.HasPrivateMarker(dirs.Snap)
+	if err != nil {
+		return err
+	}
+	if marked {
+		files = slices.DeleteFunc(files, func(name string) bool {
+			if snaptype.IsPrivateName(name) {
+				return true
+			}
+			if !strings.HasSuffix(name, ".torrent") {
+				return false
+			}
+			mi, err := metainfo.LoadFromFile(filepath.Join(dirs.Snap, filepath.FromSlash(name)))
+			return err == nil && downloader.NamesPrivateData(snaptype.IsPrivateName, mi)
+		})
+	}
 	slices.Sort(files)
 	for _, f := range files {
 		fmt.Println(f)
@@ -639,6 +657,10 @@ func manifest() error {
 
 func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	dirs := datadir.New(cobraFlagValues.datadir)
+	isPrivate, err := snaptype.PrivateNames(dirs.Snap)
+	if err != nil {
+		return err
+	}
 	if err := backup.ApplyMigrations(ctx, dirs, logger); err != nil {
 		return err
 	}
@@ -672,12 +694,19 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	for _, t := range torrents {
 		key, err := snapshotTorrentKey(t.InfoBytes)
 		if err != nil {
-			return fmt.Errorf("torrent %s: %w", t.InfoHash, err)
+			return fmt.Errorf("torrent %q (%s): %w", t.DisplayName, t.InfoHash, err)
 		}
-		if prev, dup := res[key]; dup {
-			panic(fmt.Sprintf("duplicate torrent key %q: %s and %s", key, prev, t.InfoHash))
+		if isPrivate(key) {
+			continue
 		}
-		res[key] = t.InfoHash.String()
+		if t.InfoHash.IsZero() {
+			return fmt.Errorf("torrent %q has no v1 info hash", key)
+		}
+		hash := t.InfoHash.String()
+		if prev, dup := res[key]; dup && prev != hash {
+			return fmt.Errorf("duplicate torrent key %q: %s and %s", key, prev, hash)
+		}
+		res[key] = hash
 	}
 	if diffMode {
 		return doDiffTorrentHashes(ctx, res)
@@ -701,9 +730,16 @@ func doPrintTorrentHashes(ctx context.Context, logger log.Logger) error {
 	if err := toml.Unmarshal(oldContent, &oldLines); err != nil {
 		return fmt.Errorf("unmarshal: %w", err)
 	}
+	oldCount := len(oldLines)
+	maps.DeleteFunc(oldLines, func(name, _ string) bool { return isPrivate(name) })
 	if len(oldLines) >= len(res) {
 		logger.Info("amount of lines in target file is equal or greater than amount of lines in snapshot dir", "old", len(oldLines), "new", len(res))
-		return nil
+		if len(oldLines) == oldCount {
+			return nil
+		}
+		if serialized, err = toml.Marshal(oldLines); err != nil {
+			return err
+		}
 	}
 	if err := os.WriteFile(targetFile, serialized, 0o644); err != nil { // nolint
 		return err
@@ -717,6 +753,11 @@ func snapshotTorrentKey(infoBytes []byte) (string, error) {
 	info, err := (&metainfo.MetaInfo{InfoBytes: infoBytes}).UnmarshalInfo()
 	if err != nil {
 		return "", err
+	}
+	if info.HasV2() {
+		if err := info.FileTree.Validate(); err != nil {
+			return "", err
+		}
 	}
 	files := info.UpvertedFiles()
 	if len(files) != 1 {

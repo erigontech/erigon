@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"sync"
+	"slices"
 
 	"github.com/holiman/uint256"
 
@@ -67,10 +67,6 @@ var (
 // Note: After the Merge the work is mostly done on the Consensus Layer, so nothing much is to be added on this side.
 type Merge struct {
 	eth1Engine rules.Engine // Original rules engine used in eth1, e.g. ethash
-
-	// Reusable buffer for collecting logs in Finalize - protected by logsBufMu
-	logsBufMu sync.Mutex
-	logsBuf   types.Logs
 }
 
 // New creates a new instance of the Merge Engine with the given embedded eth1 engine.
@@ -84,6 +80,15 @@ func New(eth1Engine rules.Engine) *Merge {
 // InnerEngine returns the embedded eth1 rules engine.
 func (s *Merge) InnerEngine() rules.Engine {
 	return s.eth1Engine
+}
+
+// ForReplay returns the engine for one request that replays or simulates blocks. Only an AuRa inner engine needs its
+// own copy, which rebuilds its epochs from history.
+func (s *Merge) ForReplay(history aura.ChainHistory) rules.Engine {
+	if auraEngine, ok := s.eth1Engine.(*aura.AuRa); ok {
+		return New(auraEngine.ForReplay(history))
+	}
+	return s
 }
 
 // Type returns the type of the underlying rules engine.
@@ -198,74 +203,64 @@ func (s *Merge) Finalize(config *chain.Config, header *types.Header, state *stat
 
 	var rs types.FlatRequests
 	if config.IsPrague(header.Time) && !skipReceiptsEval {
-		reqCap := 3
-		if config.IsAmsterdam(header.Time) {
-			reqCap = 5
+		amsterdam := config.IsAmsterdam(header.Time)
+		bogota := config.IsBogota(header.Time)
+		reqCap := 3 // Deposits, withdrawals, and consolidations.
+		if amsterdam {
+			reqCap += 2 // Builder deposits and exits.
 		}
-		rs = make(types.FlatRequests, 0, reqCap) // deposit, withdrawal, consolidation, plus builder_deposit, builder_exit if Amsterdam is active
+		if bogota {
+			reqCap += 2 // Validator and builder PQ registrations.
+		}
+		rs = make(types.FlatRequests, 0, reqCap)
 
-		// Try to reuse buffer, fall back to allocation if concurrent access
-		var allLogs types.Logs
-		reuseBuffer := s.logsBufMu.TryLock()
-		if reuseBuffer {
-			allLogs = s.logsBuf[:0]
-		} else {
-			allLogs = make(types.Logs, 0, len(receipts)*4)
+		if i := slices.Index(receipts, nil); i >= 0 {
+			return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
 		}
-
-		for i, rec := range receipts {
-			if rec == nil {
-				if reuseBuffer {
-					s.logsBuf = allLogs
-					s.logsBufMu.Unlock()
-				}
-				return nil, fmt.Errorf("nil receipt: block %d, txId %d, receipts %s", header.Number, i, receipts)
-			}
-			allLogs = append(allLogs, rec.Logs...)
-		}
-		depositReqs, err := misc.ParseDepositLogs(allLogs, config.DepositContract)
-		if reuseBuffer {
-			s.logsBuf = allLogs // save back (might have grown)
-			s.logsBufMu.Unlock()
-		}
+		depositReqs, err := misc.ParseDepositReceipts(receipts, config.DepositContract)
 		if err != nil {
 			return nil, fmt.Errorf("error: could not parse requests logs: %w", err)
 		}
 		if depositReqs != nil {
 			rs = append(rs, *depositReqs)
 		}
-		withdrawalReq, err := misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())
-		if err != nil {
+		appendRequest := func(req *types.FlatRequest, err error) error {
+			if err == nil && req != nil {
+				rs = append(rs, *req)
+			}
+			return err
+		}
+		if err := appendRequest(misc.DequeueWithdrawalRequests7002(syscall, state, config.GetWithdrawalRequestContract())); err != nil {
 			return nil, err
 		}
-		if withdrawalReq != nil {
-			rs = append(rs, *withdrawalReq)
-		}
-		consolidations, err := misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())
-		if err != nil {
+		if err := appendRequest(misc.DequeueConsolidationRequests7251(syscall, state, config.GetConsolidationRequestContract())); err != nil {
 			return nil, err
-		}
-		if consolidations != nil {
-			rs = append(rs, *consolidations)
 		}
 
-		if config.IsAmsterdam(header.Time) {
+		if amsterdam {
 			// EIP-8282
-			builderDepositReq, err := misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderDepositRequests(syscall, state, config.GetBuilderDepositContract())); err != nil {
 				return nil, err
-			}
-			if builderDepositReq != nil {
-				rs = append(rs, *builderDepositReq)
 			}
 
 			// EIP-8282
-			builderExitReq, err := misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())
-			if err != nil {
+			if err := appendRequest(misc.DequeueBuilderExitRequests(syscall, state, config.GetBuilderExitContract())); err != nil {
 				return nil, err
 			}
-			if builderExitReq != nil {
-				rs = append(rs, *builderExitReq)
+		}
+		if bogota {
+			// EIP-8483 requires the validator call (request type 0x05) before the builder call (0x06).
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetValidatorPQRegistrationContract(), types.ValidatorPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
+			}
+			if err := appendRequest(misc.DequeuePQRegistrationRequests(
+				syscall, state,
+				config.GetBuilderPQRegistrationContract(), types.BuilderPQRegistrationRequestType,
+			)); err != nil {
+				return nil, err
 			}
 		}
 		if header.RequestsHash != nil {

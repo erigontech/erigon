@@ -79,34 +79,6 @@ func BenchmarkOnOpcodeStackDepth(b *testing.B) {
 	}
 }
 
-func BenchmarkStackValueWrite(b *testing.B) {
-	vals := make([]uint256.Int, 16)
-	for i := range vals {
-		vals[i].SetUint64(uint64(i)*0x0123456789abcdef + 1)
-	}
-
-	b.Run("WriteString_Hex", func(b *testing.B) {
-		s := jsonstream.New(io.Discard)
-		b.ReportAllocs()
-		for b.Loop() {
-			for i := range vals {
-				s.WriteString(vals[i].Hex())
-			}
-			_ = s.Flush()
-		}
-	})
-	b.Run("WriteRawBytes_stackJSON", func(b *testing.B) {
-		s := jsonstream.New(io.Discard)
-		var enc stackJSON
-		b.ReportAllocs()
-		for b.Loop() {
-			enc.vals = enc.vals[:0]
-			s.WriteRawBytes(enc.encode(vals))
-			_ = s.Flush()
-		}
-	})
-}
-
 // BenchmarkOnOpcodeStorage covers the shape debug_traceTransaction takes by
 // default: two hex strings per touched slot, accumulating across steps.
 func BenchmarkOnOpcodeStorage(b *testing.B) {

@@ -239,7 +239,7 @@ func TestWriteEventStreamClearsDeadlineAfterEachWrite(t *testing.T) {
 
 	require.NoError(t, writeEventStream(w, q, nil))
 	require.Equal(t, "ab", w.Body.String())
-	require.Len(t, w.deadlines, 4)
+	require.Len(t, w.deadlines, 6)
 	for i, d := range w.deadlines {
 		require.Equal(t, i%2 == 1, d.IsZero(), "deadline %d", i)
 	}

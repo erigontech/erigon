@@ -212,7 +212,7 @@ func (s *memStore) Put(table string, k, v []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	t := s.getOrCreateTable(table)
-	t.tree.Set(memEntry{k: bytes.Clone(k), v: bytes.Clone(v)})
+	t.tree.Set(memEntry{k: append([]byte{}, k...), v: bytes.Clone(v)})
 	// Keep sequences map in sync when writing to the Sequence table.
 	if table == kv.Sequence && len(v) >= 8 {
 		s.sequences[string(k)] = binary.BigEndian.Uint64(v)
@@ -443,10 +443,6 @@ func deleteRange(tx kv.RwTx, table string, from, to []byte, limit int) (uint64, 
 }
 
 func (s *memStore) Commit() error { return nil }
-
-func (s *memStore) ApplyRw(_ context.Context, f func(tx kv.RwTx) error) error {
-	return f(s)
-}
 
 // Close is a no-op for the in-memory store.
 func (s *memStore) Close() {}

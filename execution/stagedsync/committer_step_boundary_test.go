@@ -113,14 +113,8 @@ func recordTx(vm *state.VersionMap, blockNum uint64, blockHash common.Hash, txNu
 	return &txResult{blockNum: blockNum, blockHash: blockHash, txNum: txNum, rules: rules, writes: writes, versionMap: vm}
 }
 
-// TestHandleMessage_StepBoundaryCheckpointMidBlock pins the parallel-exec
-// step-boundary commitment bug: a block whose txNum range straddles a step
-// edge must leave a commitment checkpoint at that edge, otherwise the step's
-// commitment .kv lags its account/storage domain .kv. The calculator runs in
-// pure batch mode (no per-block compute), so without the step-boundary hook in
-// handleMessage's txResult case NO commitment state is written at the mid-block
-// step edge: the checkpoint never advances to stepEnd and no step-0 branches
-// are produced to verify against the account domain written through that step.
+// A step edge inside an unfinished block must already have a commitment
+// checkpoint matching its account/storage state, regardless of batching mode.
 func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 	ctx := context.Background()
 	logger := log.New()
@@ -130,13 +124,12 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 
 	// Block 1: txNums 1..10, fully before the step-0 edge (txNum 15).
-	// Block 2: txNums 11..20, straddling the edge at txNum 15.
+	// Block 2 reaches the step edge before its block-end result arrives.
 	const block1End = uint64(10)
-	const block2End = uint64(20)
 	const stepEdgeTxNum = stepSize - 1 // 15, where (txNum+1)%stepSize==0
 
 	rnd := rand.New(rand.NewSource(42))
@@ -151,9 +144,7 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 		acc := accounts.Account{Nonce: txNum, Balance: bal, CodeHash: accounts.EmptyCodeHash}
 		buf := accounts.SerialiseV3(&acc)
 		require.NoError(t, doms.DomainPut(kv.AccountsDomain, tx, addrBytes, buf, txNum, nil))
-		if txNum <= stepEdgeTxNum {
-			accountValues[string(addrBytes)] = buf
-		}
+		accountValues[string(addrBytes)] = buf
 		blockNum, vm := uint64(1), vm1
 		if txNum > block1End {
 			blockNum, vm = 2, vm2
@@ -166,16 +157,13 @@ func TestHandleMessage_StepBoundaryCheckpointMidBlock(t *testing.T) {
 	}
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: common.Hash{0x01}, lastTxNum: block1End})
 
-	for txNum := block1End + 1; txNum <= block2End; txNum++ {
+	for txNum := block1End + 1; txNum <= stepEdgeTxNum; txNum++ {
 		writeAccount(txNum)
 	}
-	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: common.Hash{0x02}, lastTxNum: block2End})
 
 	cc.Stop()
 
-	// Batch mode computes commitment only on an explicit request, which this
-	// stream never sends; the sole writer of a checkpoint is the step-boundary
-	// hook at txNum 15, so the latest checkpoint must decode to that edge.
+	// Read the step checkpoint before the block end can replace it with a later one.
 	stateBlob, _, err := doms.GetLatest(kv.CommitmentDomain, tx, commitmenttest.StateKey())
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, len(stateBlob), 16,
@@ -205,7 +193,7 @@ func TestCommitmentCalculator_ReportsProgress(t *testing.T) {
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
 
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 
 	rnd := rand.New(rand.NewSource(7))
@@ -240,7 +228,7 @@ func TestHandleMessage_StepCheckpointInPerBlockMode(t *testing.T) {
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
 	// forcePerBlockCompute=true => snapshot-producer mode (per-block at every block).
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 
 	const block1End = uint64(10)
@@ -297,7 +285,7 @@ func TestHandleMessage_PartialBlockComputeFailureNotSwallowed(t *testing.T) {
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
 	// forcePerBlockCompute=true routes the first partial block to computeWithoutCheck.
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -335,7 +323,7 @@ func TestHandleMessage_BaseReadErrorFailsTheBlock(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -362,7 +350,7 @@ func TestComputeAhead_BaseReadErrorFailsTheBlock(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	cc.hasFirstBlock = true
@@ -488,7 +476,7 @@ func runBlockEndingOnStepEdge(t *testing.T, edgeTxHasWrites bool) stepEdgeOutcom
 	// forcePerBlockCompute=false + huge perBlockFrom => pure batch mode: the
 	// blockResult never triggers a per-block compute, so the only thing that can
 	// checkpoint the step edge is the step-boundary hook.
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 
 	rnd := rand.New(rand.NewSource(42))
@@ -584,7 +572,7 @@ func TestHandleMessage_StepBoundaryDoesNotPolluteLiveChangeset(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -640,7 +628,7 @@ func TestHandleMessage_StepBoundaryRecordsIntoOwnChangesetInWindow(t *testing.T)
 	out := make(chan commitmentResult, 64)
 	// perBlockFrom=1 => block 1 is in-window, so it routes through the hash-aware
 	// wrap (ownsChangeset(1)=true) rather than the isolated path.
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -681,7 +669,7 @@ func TestHandleMessage_PreWindowPerBlockComputeDoesNotPolluteLiveChangeset(t *te
 	out := make(chan commitmentResult, 64)
 	// forcePerBlockCompute=true + perBlockFrom=5 => block 1 is pre-window yet
 	// still computes per-block.
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 5, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 5, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -771,7 +759,7 @@ func TestComputeAhead_StepBoundaryCheckpointMidBlock(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	// Make block 2 the batch's first block so the compute-ahead gate opens with
@@ -848,7 +836,7 @@ func setAheadFlags(t *testing.T, balDriven bool) {
 func newAheadCalculator(t *testing.T, doms *execctx.SharedDomains, db kv.TemporalRoDB, perBlockFrom uint64) (*commitmentCalculator, chan commitmentResult) {
 	t.Helper()
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(context.Background(), context.Background(), doms, db, &chain.Config{}, "test", log.New(), false, perBlockFrom, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(context.Background(), context.Background(), doms, db, &chain.Config{}, "test", log.New(), false, perBlockFrom, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(cc.Stop)
 	return cc, out
@@ -1065,6 +1053,8 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 	roots := reference()
 	db, tx, doms := setupStepTest(t)
 	doms.SetDeferCommitmentUpdates(true)
+	handOffs := make(chan kv.BufferedWrites, 1)
+	doms.SetBufferedOut(nil, handOffs, 0)
 	changesets := [2]*changeset.StateChangeSet{{}, {}}
 	for i := range changesets {
 		doms.SavePastChangesetAccumulator(hashes[i], uint64(i+1), changesets[i])
@@ -1087,12 +1077,16 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 
 	cc.handleMessage(ctx, recordTx(newRawViewVM(1), 1, hashes[0], 1, &chain.Rules{}, nonceBalanceWrites(addrs[0], 1, values[0])))
 	require.True(t, cc.computedAhead[1])
+	require.Len(t, handOffs, 1, "a computed-ahead block hands off its commitment writes")
+	(<-handOffs).Close()
 	cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hashes[0], StateRoot: common.BytesToHash(roots[0]), lastTxNum: 1})
 	require.False(t, cc.computedAhead[2])
 	cc.handleMessage(ctx, recordTx(newRawViewVM(2), 2, hashes[1], 2, &chain.Rules{}, nonceBalanceWrites(addrs[1], 2, values[1])))
 	require.True(t, cc.computedAhead[2])
 	require.Equal(t, roots[1], cc.balRoots[2])
 	require.Empty(t, out)
+	require.Len(t, handOffs, 1)
+	(<-handOffs).Close()
 
 	cc.handleMessage(ctx, &blockResult{BlockNum: 2, BlockHash: hashes[1], StateRoot: common.BytesToHash(roots[1]), lastTxNum: 2})
 	require.Equal(t, uint64(2), cc.lastComputedBlock)
@@ -1100,6 +1094,72 @@ func TestComputeAhead_WindowBlocksWaitForPreviousResult(t *testing.T) {
 	require.NoError(t, doms.FlushPendingUpdates(tx))
 	require.NotEmpty(t, changesets[0].Diffs[kv.CommitmentDomain].GetDiffSet())
 	require.NotEmpty(t, changesets[1].Diffs[kv.CommitmentDomain].GetDiffSet())
+}
+
+// A block computed ahead from its access list hands off its branch updates after its root is accepted and flushed,
+// and hands off nothing when its root is wrong.
+func TestComputeAhead_HandsOffOnlyAnAcceptedRoot(t *testing.T) {
+	setAheadFlags(t, true)
+	dbg.BatchCommitments = false
+
+	ctx := context.Background()
+	hash := common.Hash{0x91}
+	addr := accounts.InternAddress([20]byte{0x92})
+	value := *uint256.NewInt(11)
+	// A block in the changeset window computes into its changeset; one before it computes isolated and flushes its
+	// own updates once the root is accepted.
+	setup := func(t *testing.T, inWindow bool) (*commitmentCalculator, chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
+		db, tx, doms := setupStepTest(t)
+		handOffs := make(chan kv.BufferedWrites, 1)
+		doms.SetBufferedOut(nil, handOffs, 0)
+		perBlockFrom := uint64(1 << 62)
+		if inWindow {
+			perBlockFrom = 1
+			doms.SavePastChangesetAccumulator(hash, 1, &changeset.StateChangeSet{})
+		}
+		putSeedAccount(t, doms, tx, addr, 1)
+		cc, out := newAheadCalculator(t, doms, db, perBlockFrom)
+		return cc, out, handOffs, tx, doms
+	}
+	tx1 := func() applyResult {
+		return recordTx(newRawViewVM(1), 1, hash, 1, &chain.Rules{}, nonceBalanceWrites(addr, 1, value))
+	}
+	accepted := func() common.Hash {
+		cc, out, _, _, _ := setup(t, true)
+		cc.handleMessage(ctx, tx1())
+		cc.handleMessage(ctx, &blockResult{BlockNum: 1, BlockHash: hash, lastTxNum: 1})
+		require.Len(t, out, 1)
+		res := <-out
+		require.ErrorIs(t, res.err, ErrWrongTrieRoot)
+		return common.BytesToHash(res.rootHash)
+	}()
+
+	for _, tc := range []struct {
+		name     string
+		inWindow bool
+		root     common.Hash
+		handsOff bool
+	}{
+		{name: "accepted root", inWindow: true, root: accepted, handsOff: true},
+		{name: "accepted root before the window", root: accepted, handsOff: true},
+		{name: "wrong root", inWindow: true, root: common.Hash{0x93}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc, out, handOffs, tx, doms := setup(t, tc.inWindow)
+			cc.handleBlockRequest(ctx, &blockRequest{blockNum: 1, blockHash: hash, firstTxNum: 1, lastTxNum: 1, stateRoot: tc.root, bal: oneAccountBAL(addr, value)})
+			cc.handleMessage(ctx, tx1())
+			require.Equal(t, tc.handsOff, cc.computedAhead[1])
+			if !tc.handsOff {
+				require.Len(t, out, 1)
+				require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+				require.Empty(t, handOffs)
+				return
+			}
+			require.Len(t, handOffs, 1)
+			require.NoError(t, (<-handOffs).Flush(ctx, tx))
+			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the block's branch updates")
+		})
+	}
 }
 
 func TestComputeAhead_AfterIncrementalBlock(t *testing.T) {
@@ -1386,7 +1446,7 @@ func TestLoop_BlockRequestBeatsSameNumberedResult(t *testing.T) {
 				in := make(chan applyResult, 4)
 				reqs := make(chan *blockRequest, 4)
 				out := make(chan commitmentResult, 4)
-				cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, reqs, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+				cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1<<62, in, reqs, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 				require.NoError(t, err)
 				cc.hasFirstBlock = true
 				cc.firstBlockNum = i
@@ -1451,7 +1511,7 @@ func feedBlock1Shadow(t *testing.T, n uint64, balRoot []byte) commitmentResult {
 	db, _, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "shadow", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "shadow", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 
 	rnd := rand.New(rand.NewSource(42))
@@ -1508,7 +1568,7 @@ func TestStepBoundaryRecordsIntoTheExecutorsChangeset(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, false, 1, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -1578,7 +1638,7 @@ func isolatedCommitmentBranchCount(t *testing.T, checkRoot bool) (int, []commitm
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 5, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", logger, true, 5, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -1604,15 +1664,8 @@ func isolatedCommitmentBranchCount(t *testing.T, checkRoot bool) (int, []commitm
 	}
 
 	pending := doms.GetCommitmentContext().HasPendingUpdate()
-	var branches int
 	require.NoError(t, doms.Flush(ctx, tx))
-	require.NoError(t, doms.GetMemBatch().IteratePrefix(kv.CommitmentDomain, nil, tx, func(k, v []byte) (bool, error) {
-		if len(v) > 0 && !commitment.IsCommitmentStateKey(k) {
-			branches++
-		}
-		return true, nil
-	}))
-	return branches, published, pending
+	return commitmentBranchCount(t, doms, tx), published, pending
 }
 
 func TestHandleMessage_WrongRootDiscardsIsolatedBranchWrites(t *testing.T) {
@@ -1637,7 +1690,7 @@ func TestHandleMessage_ComputedAheadBlockSkipsTouchedUnion(t *testing.T) {
 
 		in := make(chan applyResult, 64)
 		out := make(chan commitmentResult, 64)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 		require.NoError(t, err)
 
 		addr := accounts.InternAddress([20]byte{0xe3})
@@ -1666,7 +1719,7 @@ func TestHandleMessage_FirstTouchWorkOnlyInPerBlockMode(t *testing.T) {
 		t.Run(fmt.Sprintf("perBlock=%v", perBlock), func(t *testing.T) {
 			ctx := context.Background()
 			db, _, doms := setupStepTest(t)
-			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), perBlock, 1<<62, make(chan applyResult, 4), nil, make(chan commitmentResult, 4), state.NewLayeredDomainReader(doms, nil, nil), nil)
+			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), perBlock, 1<<62, make(chan applyResult, 4), nil, make(chan commitmentResult, 4), state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 			require.NoError(t, err)
 			defer cc.Stop()
 
@@ -1674,7 +1727,20 @@ func TestHandleMessage_FirstTouchWorkOnlyInPerBlockMode(t *testing.T) {
 			slot := accounts.InternKey([32]byte{0x7})
 			ws := nonceBalanceWrites(addr, 1, *uint256.NewInt(5))
 			ws.SetStorage(addr, slot, &state.VersionedWrite[uint256.Int]{WriteHeader: state.WriteHeader{Address: addr, Path: state.StoragePath, Key: slot}, Val: *uint256.NewInt(9)})
-			cc.handleMessage(ctx, recordTx(newRawViewVM(11), 1, common.Hash{0x01}, 12, &chain.Rules{}, ws))
+			vm := newRawViewVM(10)
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 10, &chain.Rules{}, nil))
+			require.Same(t, vm, cc.blockBaseVM)
+			base := &countingAccountReader{mapStateReader: newMapStateReader()}
+			cc.blockBase = base
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 11, &chain.Rules{}, ws))
+			second := newWS().bal(addr, state.Version{TxIndex: 1}, *uint256.NewInt(7)).build()
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{0x01}, 12, &chain.Rules{}, second))
+			require.Same(t, base, cc.blockBase)
+			if perBlock {
+				require.Equal(t, 1, base.reads)
+			} else {
+				require.Zero(t, base.reads)
+			}
 
 			require.Contains(t, cc.touchedAccounts, addr)
 			require.Contains(t, cc.touchedStorage[addr], slot)
@@ -1694,7 +1760,7 @@ func TestHandleMessage_PartialBlockFoldSeesCommittedEarlierTxs(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -1731,7 +1797,7 @@ func TestComputeAhead_StepCheckpointExcludesPostEdgeWrite(t *testing.T) {
 	db, tx, doms := setupStepTest(t)
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 	cc.hasFirstBlock = true
@@ -1812,7 +1878,7 @@ func TestComputeAhead_BALDrainedEmptyAccountFoldsAsAbsent(t *testing.T) {
 		ctx := context.Background()
 		db, tx, doms := setupStepTest(t)
 		out := make(chan commitmentResult, 64)
-		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &cfg, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+		cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &cfg, "test", log.New(), false, 1<<62, make(chan applyResult, 64), nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 		require.NoError(t, err)
 		defer cc.Stop()
 		cc.hasFirstBlock = true
@@ -1950,7 +2016,7 @@ func computeAfterAFailedCompute(t *testing.T) {
 
 	in := make(chan applyResult, 64)
 	out := make(chan commitmentResult, 64)
-	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 	require.NoError(t, err)
 	defer cc.Stop()
 
@@ -1993,7 +2059,7 @@ func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
 
 			in := make(chan applyResult, 64)
 			out := make(chan commitmentResult, 64)
-			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil)
+			cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), true, 1<<62, in, nil, out, state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
 			require.NoError(t, err)
 			defer cc.Stop()
 			cc.hasFirstBlock = true
@@ -2031,4 +2097,73 @@ func TestComputeAhead_FailureStopsLaterRootChecks(t *testing.T) {
 			require.ErrorIs(t, third.err, context.Canceled)
 		})
 	}
+}
+
+// The calculator hands off the commitment writes after every compute without a root mismatch: a step checkpoint, a
+// partial block end and a block end whose root it checked.
+func TestComputeHandsOffCommitmentWrites(t *testing.T) {
+	const stepEdgeTxNum = uint64(15)
+	run := func(t *testing.T, txs uint64, blockEnd *blockResult) (chan commitmentResult, chan kv.BufferedWrites, kv.TemporalRwTx, *execctx.SharedDomains) {
+		ctx := context.Background()
+		db, tx, doms := setupStepTest(t)
+		handOffs := make(chan kv.BufferedWrites, 1)
+		doms.SetBufferedOut(nil, handOffs, 0)
+		cc, out := newAheadCalculator(t, doms, db, 1<<62)
+		cc.forcePerBlockCompute = true
+
+		vm := newRawViewVM(1)
+		for txNum := uint64(1); txNum <= txs; txNum++ {
+			addr := accounts.InternAddress([20]byte{byte(txNum)})
+			putSeedAccount(t, doms, tx, addr, txNum)
+			cc.handleMessage(ctx, recordTx(vm, 1, common.Hash{1}, txNum, &chain.Rules{}, nonceBalanceWrites(addr, txNum, *uint256.NewInt(txNum))))
+		}
+		if blockEnd != nil {
+			cc.handleMessage(ctx, blockEnd)
+		}
+		return out, handOffs, tx, doms
+	}
+	refOut, _, _, _ := run(t, 5, newTestBlockResult(1, common.Hash{1}, 5, false))
+	require.Len(t, refOut, 1)
+	root := common.BytesToHash((<-refOut).rootHash)
+	checked := newTestBlockResult(1, common.Hash{1}, 5, false)
+	checked.StateRoot = root
+
+	for _, tc := range []struct {
+		name     string
+		txs      uint64
+		blockEnd *blockResult
+		handsOff bool
+	}{
+		{name: "step checkpoint", txs: stepEdgeTxNum, handsOff: true},
+		{name: "partial block end", txs: 5, blockEnd: newTestBlockResult(1, common.Hash{1}, 5, true), handsOff: true},
+		{name: "checked root", txs: 5, blockEnd: checked, handsOff: true},
+		{name: "wrong root", txs: 5, blockEnd: newTestBlockResult(1, common.Hash{1}, 5, false)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			out, handOffs, tx, doms := run(t, tc.txs, tc.blockEnd)
+			if !tc.handsOff {
+				require.Len(t, out, 1)
+				require.ErrorIs(t, (<-out).err, ErrWrongTrieRoot)
+				require.Empty(t, handOffs)
+				return
+			}
+			require.Empty(t, out)
+			require.Len(t, handOffs, 1)
+			require.NoError(t, (<-handOffs).Flush(ctx, tx))
+			require.Positive(t, commitmentBranchCount(t, doms, tx), "the hand-off carries the compute's branch updates")
+		})
+	}
+}
+
+func commitmentBranchCount(t *testing.T, doms *execctx.SharedDomains, tx kv.TemporalRwTx) int {
+	t.Helper()
+	var branches int
+	require.NoError(t, doms.GetMemBatch().IteratePrefix(kv.CommitmentDomain, nil, tx, func(k, v []byte) (bool, error) {
+		if len(v) > 0 && !commitment.IsCommitmentStateKey(k) {
+			branches++
+		}
+		return true, nil
+	}))
+	return branches
 }

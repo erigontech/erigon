@@ -66,7 +66,7 @@ models:
       - github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar.Uint64
   BigInt:
     model:
-      - github.com/99designs/gqlgen/graphql.String
+      - github.com/erigontech/erigon/cmd/rpcdaemon/graphql/graph/scalar.BigInt
   Address:
     model:
       - github.com/99designs/gqlgen/graphql.String
@@ -84,6 +84,8 @@ models:
     fields:
       parent:
         resolver: true
+      ommerAt:
+        resolver: true
       transactionAt:
         resolver: true
       account:
@@ -96,6 +98,19 @@ models:
         resolver: true
       miner:
         resolver: true
+      rawHeader:
+        resolver: true
+      raw:
+        resolver: true
+    extraFields:
+      SourceHeader:
+        type: "*github.com/erigontech/erigon/execution/types.Header"
+        overrideTags: 'json:"-"'
+        description: "SourceHeader is what rawHeader encodes."
+      SourceBlock:
+        type: "*github.com/erigontech/erigon/execution/types.Block"
+        overrideTags: 'json:"-"'
+        description: "SourceBlock is what raw encodes. It is nil for an ommer: only its header is in the block that has it."
   Pending:
     fields:
       account:
@@ -112,6 +127,19 @@ models:
         resolver: true
       createdContract:
         resolver: true
+      raw:
+        resolver: true
+      rawReceipt:
+        resolver: true
+    extraFields:
+      SourceTransaction:
+        type: "github.com/erigontech/erigon/execution/types.Transaction"
+        overrideTags: 'json:"-"'
+        description: "SourceTransaction is what raw encodes."
+      SourceReceipt:
+        type: "*github.com/erigontech/erigon/execution/types.Receipt"
+        overrideTags: 'json:"-"'
+        description: "SourceReceipt is what rawReceipt encodes. It is nil for a pooled transaction."
   Log:
     fields:
       account:

@@ -207,7 +207,7 @@ func TestChainEndpointRunFetchesALocalBlockOnlyWhenItsBlobsAreMissing(t *testing
 				sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{}, local.SignedBeaconBlockHeader(), solid.NewHashVector(cltypes.CommitmentBranchSize))
 				err = store.WriteBlobSidecars(t.Context(), localRoot, []*cltypes.BlobSidecar{sidecar})
 				if err == nil && tc.prune {
-					err = store.PruneBelow(slot * 2)
+					err = store.PruneBelow(t.Context(), slot*2)
 				}
 				blobDB.Close()
 				require.NoError(t, err)

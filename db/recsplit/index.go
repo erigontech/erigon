@@ -344,6 +344,33 @@ func (idx *Index) ForceExistenceFilterRandom() {
 	}
 }
 
+func (idx *Index) FingerprintPages(bucketHash uint64) (pages [3][]byte) {
+	if !idx.lessFalsePositives || idx.keyCount == 0 {
+		return pages
+	}
+	var positions [3]*byte
+	switch idx.dataStructureVersion {
+	case 1:
+		positions = idx.existenceV1.Fingerprints(bucketHash)
+	case 2:
+		positions = idx.existenceV2.Fingerprints(bucketHash)
+	}
+	size := uintptr(os.Getpagesize())
+	base := uintptr(unsafe.Pointer(&idx.data[0]))
+	var prev uintptr
+	for i, p := range positions {
+		if p == nil {
+			continue
+		}
+		start := (uintptr(unsafe.Pointer(p)) - base) &^ (size - 1)
+		if i == 0 || start != prev {
+			pages[i] = idx.data[start:min(start+size, uintptr(len(idx.data)))]
+			prev = start
+		}
+	}
+	return pages
+}
+
 func (idx *Index) ForceExistenceFilterInRAM() datasize.ByteSize {
 	existanceSupported := idx.dataStructureVersion >= 1 && idx.lessFalsePositives && idx.keyCount > 0
 	if !existanceSupported {
@@ -397,6 +424,7 @@ func (idx *Index) ModTime() time.Time { return idx.modTime }
 func (idx *Index) BaseDataID() uint64 { return idx.baseDataID }
 func (idx *Index) FilePath() string   { return idx.filePath }
 func (idx *Index) FileName() string   { return idx.fileName }
+func (idx *Index) Salt() uint32       { return idx.salt }
 func (idx *Index) IsOpen() bool       { return idx != nil && idx.f != nil }
 
 func (idx *Index) Close() {

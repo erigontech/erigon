@@ -23,6 +23,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -34,8 +35,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/common/concurrent"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/stream/streamtest"
@@ -1738,7 +1740,7 @@ func TestInvertedIndexPrefetchCancellation(t *testing.T) {
 func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 	for _, slots := range []int64{0, 1} {
 		t.Run(fmt.Sprintf("slots=%d", slots), func(t *testing.T) {
-			limiter := semaphore.NewWeighted(slots)
+			limiter := concurrent.NewSemaphore(slots)
 			db := mdbxtest.InMem(t, mdbx.New(dbcfg.ChainDB, log.New()), t.TempDir()).
 				RoTxsLimiter(limiter).MustOpen()
 			t.Cleanup(db.Close)
@@ -1768,8 +1770,12 @@ func TestInvertedIndexPrefetchReadLimit(t *testing.T) {
 			require.Equal(t, pairs[0][0], key)
 			require.EqualValues(t, slots+1, cursor.prefetchCalls.Load())
 			require.EqualValues(t, slots, cursor.rollbacks.Load())
-			require.True(t, limiter.TryAcquire(slots), "release all partially opened readers")
-			limiter.Release(slots)
+			for range slots {
+				require.True(t, limiter.TryAcquire(), "release all partially opened readers")
+			}
+			for range slots {
+				limiter.Release()
+			}
 		})
 	}
 }
@@ -1850,16 +1856,35 @@ func iiChunkDelete(t *testing.T, tx kv.RwTx, table string, m iiChunkModel, key s
 
 func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 	t.Helper()
-	var want []string
-	for k, txNums := range m {
-		for _, n := range txNums {
-			want = append(want, fmt.Sprintf("%x:%016x", k, n))
+	type pair struct {
+		key   string
+		txNum uint64
+	}
+	var wantPairs, gotPairs []pair
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		for _, n := range m[k] {
+			wantPairs = append(wantPairs, pair{k, n})
 		}
 	}
-	got := iiValuePairs(t, tx, table)
-	slices.Sort(want)
-	slices.Sort(got)
-	require.Equal(t, want, got)
+	require.NoError(t, tx.ForEach(table, nil, func(k, v []byte) error {
+		txNums, err := decodeIIChunk(nil, v)
+		for _, n := range txNums {
+			gotPairs = append(gotPairs, pair{string(k), n})
+		}
+		return err
+	}))
+	if !slices.Equal(wantPairs, gotPairs) {
+		var want []string
+		for k, txNums := range m {
+			for _, n := range txNums {
+				want = append(want, fmt.Sprintf("%x:%016x", k, n))
+			}
+		}
+		got := iiValuePairs(t, tx, table)
+		slices.Sort(want)
+		slices.Sort(got)
+		require.Equal(t, want, got)
+	}
 
 	var prevKey []byte
 	var prevMax uint64
@@ -1901,7 +1926,9 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 						got, err := stream.ToArrayU64(s)
 						s.Close()
 						require.NoError(t, err)
-						require.Equal(t, exp, got, "key=%x from=%d to=%d asc=%t limit=%d", k, from, to, asc, limit)
+						if !slices.Equal(exp, got) {
+							require.Equal(t, exp, got, "key=%x from=%d to=%d asc=%t limit=%d", k, from, to, asc, limit)
+						}
 					}
 				}
 			}
@@ -1924,7 +1951,9 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 				if !asc {
 					slices.Reverse(exp)
 				}
-				require.Equal(t, exp, got, "key=%x seek=%d asc=%t", k, target, asc)
+				if !slices.Equal(exp, got) {
+					require.Equal(t, exp, got, "key=%x seek=%d asc=%t", k, target, asc)
+				}
 				s.Close()
 			}
 		}
@@ -1962,6 +1991,23 @@ func TestInvertedIndexChunks(t *testing.T) {
 		require.Greater(t, n, uint64(4))
 		requireIIChunks(t, tx, table, m)
 	})
+	t.Run("append_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 6)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 3, 9)
+		iiChunkAdd(t, tx, table, m, "", 5)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_middle_chunk", func(t *testing.T) {
+		tx, table, m := setup(t)
+		txNums := m["k"]
+		iiChunkAdd(t, tx, table, m, "k", txNums[1500], txNums[1500]+1)
+		requireIIChunks(t, tx, table, m)
+	})
 	t.Run("merge_below_last_chunk", func(t *testing.T) {
 		tx, table, m := setup(t)
 		txNums := m["k"]
@@ -1990,6 +2036,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 			require.NoError(t, tx.Put(ii.ValuesTable, []byte("k"), binary.BigEndian.AppendUint64(nil, n)))
 			m.add("k", n)
 		}
+		requireIIChunks(t, tx, ii.ValuesTable, m)
+		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 12, 13)
 		requireIIChunks(t, tx, ii.ValuesTable, m)
 		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 15, 20)
 		iiChunkDelete(t, tx, ii.ValuesTable, m, "k", 9, 16)
@@ -2038,6 +2086,59 @@ func TestInvertedIndexChunks(t *testing.T) {
 			requireIIChunks(t, tx, ii.ValuesTable, m)
 		}
 	})
+}
+
+type dupCursorSource struct {
+	kv.TemporalTx
+	tx kv.Tx
+}
+
+func (s dupCursorSource) CursorDupSort(table string) (kv.CursorDupSort, error) {
+	return s.tx.CursorDupSort(table)
+}
+
+func TestInvertedIndexOverlayMiddle(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	table := kv.TblLogAddressIdx
+	chunks := iiChunkModel{}
+	iiChunkAdd(t, tx, table, chunks, "k", 3, 70000)
+
+	overlay, err := membatchwithdb.NewMemoryBatch(dupCursorSource{tx: tx})
+	require.NoError(t, err)
+	defer overlay.Close()
+	cursor, err := overlay.RwCursorDupSort(table)
+	require.NoError(t, err)
+	defer cursor.Close()
+	writer := &iiChunkWriter{c: cursor}
+	require.NoError(t, writer.put([]byte("k"), []uint64{69999}))
+	require.NoError(t, writer.put([]byte("k"), []uint64{70001}))
+
+	first, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{3}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{3}), first)
+	merged, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{69999}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{69999, 70000}), merged)
+	appended, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{70001}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{70001}), appended)
+
+	for _, batch := range [][]uint64{{3, 9}, {5}} {
+		for _, n := range batch {
+			require.NoError(t, writer.add([]byte{}, binary.BigEndian.AppendUint64(nil, n)))
+		}
+		require.NoError(t, writer.flush())
+	}
+	v, err := cursor.SeekBothRange([]byte{}, nil)
+	require.NoError(t, err)
+	var got []uint64
+	for v != nil {
+		got, err = decodeIIChunk(got, v)
+		require.NoError(t, err)
+		_, v, err = cursor.NextDup()
+		require.NoError(t, err)
+	}
+	require.Equal(t, []uint64{3, 5, 9}, got)
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {
@@ -2115,6 +2216,56 @@ func TestInvertedIndexChunkLayout(t *testing.T) {
 	require.Error(t, err, "delta above max")
 	_, err = decodeIIChunk(nil, []byte{0, 0, 0, 0, 0, 0, 0, 9, 2})
 	require.Error(t, err, "odd deltas length")
+}
+
+func TestInvertedIndex_IdxRange_Limit(t *testing.T) {
+	t.Parallel()
+	db, ii, _ := filledInvIndexOfSize(t, 60, 16, 15)
+	tx := beginRo(t, db)
+	for step := range kv.Step(3) {
+		require.NoError(t, ii.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	ic := ii.beginForTests()
+	defer ic.Close()
+	require.Len(t, ic.files, 3)
+	key := binary.BigEndian.AppendUint64(nil, 15)
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		for _, limit := range []int{0, 1, 2, -1, -2} {
+			t.Run(fmt.Sprintf("asc=%t/limit=%d", asc, limit), func(t *testing.T) {
+				want := func(txs uint64) []uint64 {
+					values := filledInvIndexRange(15, txs, -1, -1, asc)
+					if limit >= 0 {
+						return values[:limit]
+					}
+					return values
+				}
+				files, err := ic.iterateRangeOnFiles(key, -1, -1, asc, limit)
+				require.NoError(t, err)
+				defer files.Close()
+				streamtest.ExpectEqualU64(t, stream.Array(want(47)), files)
+				if limit == 0 {
+					assert.Nil(t, files.seqIt)
+				} else if limit > 0 {
+					assert.Len(t, files.files, len(ic.files)-limit)
+				}
+
+				roTx := &prefetchIndexReadTx{Tx: tx, cursor: &prefetchIndexCursor{}}
+				it, err := ic.IdxRange(key, -1, -1, asc, limit, roTx)
+				require.NoError(t, err)
+				defer it.Close()
+				streamtest.ExpectEqualU64(t, stream.Array(want(60)), it)
+				if limit == 0 {
+					require.Zero(t, roTx.cursor.prefetchSeeks.Load())
+				}
+			})
+		}
+		from, to := 1, 0
+		if !asc {
+			from, to = to, from
+		}
+		_, err := ic.IdxRange(key, from, to, asc, 0, tx)
+		require.Error(t, err)
+	}
 }
 
 func TestInvertedIndex_IdxRange_Seek(t *testing.T) {
@@ -2196,4 +2347,49 @@ func (ii *InvertedIndex) beginForTests() *InvertedIndexRoTx {
 	iit := &InvertedIndexRoTx{}
 	ii.initFilesRo(iit, iv)
 	return iit
+}
+
+type observedIndexStream struct {
+	*iiChunkStream
+	read []uint64
+}
+
+func (s *observedIndexStream) Next() (uint64, error) {
+	n, err := s.iiChunkStream.Next()
+	s.read = append(s.read, n)
+	return n, err
+}
+
+func TestIndexJoinSkipsUnreachablePrefix(t *testing.T) {
+	db, ii := testDbAndInvertedIndex(t, 16)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	m := iiChunkModel{}
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "a", 1, 3, 40000, 70000, 90000, 110000)
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "b", 2, 4, 40000, 70000, 90001, 110001)
+	iiChunkAdd(t, tx, ii.ValuesTable, m, "c", 40000, 70000)
+	for _, asc := range []order.By{order.Asc, order.Desc} {
+		var first *observedIndexStream
+		open := func(_ kv.InvertedIdx, k []byte, from, to int, dir order.By, limit int) (stream.U64, error) {
+			it, err := newIIChunkStream(tx, ii.ValuesTable, k, from, to, dir, limit)
+			if string(k) == "a" && err == nil {
+				first = &observedIndexStream{iiChunkStream: it}
+				return first, nil
+			}
+			return it, err
+		}
+		q := kv.IndexQuery{Clauses: [][]kv.IndexKey{{{Key: []byte("a")}}, {{Key: []byte("b")}}, {{Key: []byte("c")}}}, FromTs: -1, ToTs: -1, Asc: asc}
+		joined, err := kv.JoinIndexRanges(q, open)
+		require.NoError(t, err)
+		got, err := stream.ToArrayU64(joined)
+		joined.Close()
+		require.NoError(t, err)
+		want := []uint64{40000, 70000}
+		if !asc {
+			slices.Reverse(want)
+		}
+		require.Equal(t, want, got)
+		require.Equal(t, want[0], first.read[0])
+	}
 }

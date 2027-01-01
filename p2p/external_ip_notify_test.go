@@ -17,13 +17,18 @@
 package p2p
 
 import (
+	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/p2p/nat"
 )
 
 func TestNoopNotifierNeverFires(t *testing.T) {
@@ -41,6 +46,26 @@ func TestNoopNotifierNeverFires(t *testing.T) {
 	})
 }
 
+func TestExternalIPTrackerRetriesSoonAfterFailure(t *testing.T) {
+	t.Parallel()
+	down := fakeResult{err: errors.New("down")}
+	for failures, want := range map[int]time.Duration{0: 0, 1: 30 * time.Second, 3: 210 * time.Second, 6: 1530 * time.Second} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			applied := make(chan time.Duration, 1)
+			tr := &externalIPTracker{
+				nat:    &fakeNAT{results: append(slices.Repeat([]fakeResult{down}, failures), fakeResult{ip: net.ParseIP("203.0.113.7")})},
+				set:    func(net.IP) bool { applied <- time.Since(start); return true },
+				logger: log.New(),
+			}
+			stop := make(chan struct{})
+			defer close(stop)
+			go tr.runWithNotifier(stop, noopNotifier{}, externalIPRefreshInterval, defaultEventDebounce)
+			require.Equal(t, want, <-applied, "%d failures", failures)
+		})
+	}
+}
+
 type fakeNotifier struct{ ch chan struct{} }
 
 func (f *fakeNotifier) Events() <-chan struct{} { return f.ch }
@@ -48,6 +73,7 @@ func (f *fakeNotifier) Close() error            { return nil }
 
 // countingNAT is concurrency-safe and counts ExternalIP calls.
 type countingNAT struct {
+	nat.ExtIP
 	mu    sync.Mutex
 	ips   []net.IP
 	calls int
@@ -70,11 +96,6 @@ func (c *countingNAT) callCount() int {
 	return c.calls
 }
 
-func (c *countingNAT) AddMapping(string, int, int, string, time.Duration) error { return nil }
-func (c *countingNAT) DeleteMapping(string, int, int) error                     { return nil }
-func (c *countingNAT) SupportsMapping() bool                                    { return false }
-func (c *countingNAT) String() string                                           { return "countingNAT" }
-
 func TestNetworkChangeEventTriggersRefresh(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
@@ -83,7 +104,7 @@ func TestNetworkChangeEventTriggersRefresh(t *testing.T) {
 		applied := make(chan net.IP, 4)
 		tr := &externalIPTracker{
 			nat:    &countingNAT{ips: []net.IP{ip1, ip2}},
-			set:    func(ip net.IP) { applied <- ip },
+			set:    func(ip net.IP) bool { applied <- ip; return true },
 			logger: log.New(),
 		}
 		fn := &fakeNotifier{ch: make(chan struct{}, 1)}
@@ -110,7 +131,7 @@ func TestNetworkChangeEventsCoalesce(t *testing.T) {
 		applied := make(chan net.IP, 1)
 		tr := &externalIPTracker{
 			nat:    nat,
-			set:    func(ip net.IP) { applied <- ip },
+			set:    func(ip net.IP) bool { applied <- ip; return true },
 			logger: log.New(),
 		}
 		fn := &fakeNotifier{ch: make(chan struct{}, 16)}

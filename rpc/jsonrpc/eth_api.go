@@ -51,16 +51,20 @@ import (
 	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/rules"
+	"github.com/erigontech/erigon/execution/protocol/rules/aura"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/types/ethutils"
+	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/node/gointerfaces/txpoolproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
 	"github.com/erigontech/erigon/rpc/gasprice"
+	"github.com/erigontech/erigon/rpc/gasprice/gaspricecfg"
 	"github.com/erigontech/erigon/rpc/jsonrpc/receipts"
 	"github.com/erigontech/erigon/rpc/jsonstream"
 	"github.com/erigontech/erigon/rpc/rpccfg"
@@ -115,6 +119,7 @@ type EthAPI interface {
 	GetStorageAt(ctx context.Context, address common.Address, index string, blockNrOrHash *rpc.BlockNumberOrHash) (common.Hash, error)
 	GetStorageValues(ctx context.Context, requests map[common.Address]StorageKeys, blockNrOrHash *rpc.BlockNumberOrHash) (StorageValues, error)
 	GetCode(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash, stream *jsonstream.Stream) error
+	GetAccountInfo(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*AccountInfo, error)
 
 	// System related (see ./eth_system.go)
 	BlockNumber(ctx context.Context) (hexutil.Uint64, error)
@@ -133,7 +138,7 @@ type EthAPI interface {
 	EstimateGas(ctx context.Context, argsOrNil *ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, blockOverrides *ethapi.BlockOverrides) (hexutil.Uint64, error)
 
 	// Simulation related (see ./eth_simulation.go)
-	SimulateV1(ctx context.Context, req SimulationRequest, blockParameter rpc.BlockNumberOrHash) (SimulationResult, error)
+	SimulateV1(ctx context.Context, req SimulationRequest, blockNrOrHash *rpc.BlockNumberOrHash) (SimulationResult, error)
 	SendRawTransaction(ctx context.Context, encodedTx hexutil.Bytes) (common.Hash, error)
 	SendRawTransactionSync(ctx context.Context, encodedTx hexutil.Bytes, timeoutMs *uint64) (*ethutils.RPCReceipt, error)
 	SendTransaction(_ context.Context, txObject any) (common.Hash, error)
@@ -141,6 +146,7 @@ type EthAPI interface {
 	SignTransaction(_ context.Context, txObject any) (common.Hash, error)
 	FillTransaction(ctx context.Context, args ethapi.CallArgs) (*ethapi.SignTransactionResult, error)
 	GetProof(ctx context.Context, address common.Address, storageKeys StorageKeys, blockNr *rpc.BlockNumberOrHash) (*accounts.AccProofResult, error)
+	GetAccount(ctx context.Context, address common.Address, blockNrOrHash *rpc.BlockNumberOrHash) (*Account, error)
 	CreateAccessList(ctx context.Context, args ethapi.CallArgs, blockNrOrHash *rpc.BlockNumberOrHash, overrides *ethapi.StateOverrides, optimizeGas *bool) (*accessListResult, error)
 
 	// Mining related (see ./eth_mining.go)
@@ -278,7 +284,6 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		blocksLRU:         blocksLRU,
 		headersLRU:        headersLRU,
 		blockTxnHashesLRU: blockTxnHashesLRU,
-		_blockReader:      blockReader,
 		_txnReader:        blockReader,
 		_txNumReader:      blockReader.TxnumReader(),
 		evmCallTimeout:    evmCallTimeout,
@@ -290,6 +295,7 @@ func NewBaseApi(f *rpchelper.Filters, stateCache kvcache.Cache, blockReader dbse
 		getLogsMaxResults: conf.GetLogsMaxResults,
 		logQueryLimit:     conf.LogQueryLimit,
 	}
+	api._blockReader = earliestBlockReader{FullBlockReader: blockReader, api: api}
 	_, api.remoteBlocks = unwrapBlockReader(blockReader).(*freezeblocks.RemoteBlockReader)
 	api._preMergeData.SetTTL(defaultPreMergeDataTTL)
 	api._preMergeUnsettledTTL = defaultUnsettledPreMergeTTL
@@ -342,6 +348,21 @@ func (api *BaseAPI) pendingBlock() *types.Block {
 	return api.filters.LastPendingBlock()
 }
 
+// earliestBlockReader resolves the "earliest" tag to the block boundary that the
+// pruning checks and eth_capabilities report.
+type earliestBlockReader struct {
+	dbservices.FullBlockReader
+	api *BaseAPI
+}
+
+func (r earliestBlockReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	head, err := rpchelper.GetLatestBlockNumber(tx)
+	if err != nil {
+		return 0, err
+	}
+	return r.api.blocksAvailableFrom(ctx, tx, head)
+}
+
 // canonicalViewReader resolves mutable canonical mappings through the state transaction.
 // RemoteBlockReader opens separate backend transactions, so it can see a newer
 // canonical chain even when the caller's ViewID has not changed.
@@ -356,6 +377,12 @@ func (r canonicalViewReader) HeaderNumber(ctx context.Context, tx kv.Getter, has
 		return number, nil
 	}
 	return r.FullBlockReader.HeaderNumber(ctx, tx, hash)
+}
+
+// EarliestBlock forwards the "earliest" resolution of the wrapped reader, which the
+// embedded interface would otherwise hide.
+func (r canonicalViewReader) EarliestBlock(ctx context.Context, tx kv.Tx) (uint64, error) {
+	return rpchelper.ResolveEarliestBlock(ctx, tx, r.FullBlockReader)
 }
 
 func (r canonicalViewReader) CanonicalHash(ctx context.Context, tx kv.Getter, number uint64) (common.Hash, bool, error) {
@@ -421,8 +448,92 @@ func (api *BaseAPI) resolveCommittedBlockNumber(ctx context.Context, tx kv.Tx, b
 	return 0, fmt.Errorf("block %s is not available in the committed view", blockNrOrHash.String())
 }
 
+func (api *BaseAPI) viewReader() dbservices.FullBlockReader {
+	if api.remoteBlocks {
+		return canonicalViewReader{api._blockReader}
+	}
+	return api._blockReader
+}
+
+func (api *BaseAPI) requireCanonicalInView(ctx context.Context, tx kv.TemporalTx, view txView, number uint64, hash common.Hash) error {
+	if err := rpchelper.CheckBlockExecuted(tx, number); err != nil {
+		return err
+	}
+	canonicalHash, ok, err := api.viewReader().CanonicalHash(ctx, tx, number)
+	if err != nil {
+		return err
+	}
+	if !ok || canonicalHash != hash {
+		return fmt.Errorf("block %d (%#x) is not canonical in the state view", number, hash)
+	}
+	if currentTxView(tx) != view {
+		return errTxViewChanged
+	}
+	return nil
+}
+
 func (api *BaseAPI) engine() rules.EngineReader {
 	return api._engine
+}
+
+// engineForReplay returns the engine one request runs block hooks with. AuRa keeps finality state and epochs between
+// blocks, so the request gets its own copy, which rebuilds them from the chain's history in tx instead of changing the
+// node's engine. The rebuild reads the logs and the state of the blocks after the newest epoch the engine's copies
+// rebuilt before, from block 1 the first time, so a node that pruned them returns the pruning error.
+func (api *BaseAPI) engineForReplay(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config) rules.EngineReader {
+	engine := api.engine()
+	e, ok := engine.(interface {
+		ForReplay(history aura.ChainHistory) rules.Engine
+	})
+	if !ok {
+		return engine
+	}
+	tx = rpchelper.PinToOverlay(tx, nil) // the log query would read receipts through a newer overlay
+	return e.ForReplay(aura.ChainHistory{
+		Ctx: ctx,
+		Logs: func(contract common.Address, topic common.Hash, from, to uint64) (types.Logs, error) {
+			crit := filters.FilterCriteria{Addresses: []common.Address{contract}, Topics: [][]common.Hash{{topic}}}
+			if err := api.checkLogsAvailable(ctx, tx, from, to, crit); err != nil {
+				return nil, err
+			}
+			return api.getLogsV3(ctx, tx, from, to, crit, 0, 0)
+		},
+		SystemCall: func(number uint64) rules.SystemCall {
+			return func(contract accounts.Address, data []byte) ([]byte, error) {
+				return api.systemCallAfter(ctx, tx, chainConfig, number, contract, data)
+			}
+		},
+		CanonicalHash: func(number uint64) (common.Hash, bool, error) {
+			return api.viewReader().CanonicalHash(ctx, tx, number)
+		},
+	})
+}
+
+// systemCallAfter runs a read-only system call on the state after the canonical block number.
+func (api *BaseAPI) systemCallAfter(ctx context.Context, tx kv.TemporalTx, chainConfig *chain.Config, number uint64, contract accounts.Address, data []byte) ([]byte, error) {
+	header, err := api._blockReader.HeaderByNumber(ctx, tx, number)
+	if err != nil {
+		return nil, err
+	}
+	if header == nil {
+		return nil, fmt.Errorf("header not found: %d", number)
+	}
+	txNum, err := api._txNumReader.Min(ctx, tx, number+1)
+	if err != nil {
+		return nil, err
+	}
+	reader, err := rpchelper.CreateHistoryStateReaderAtTxNum(ctx, tx, number, txNum, api._txNumReader)
+	if err != nil {
+		return nil, err
+	}
+	getHash := func(n uint64) (common.Hash, error) {
+		hash, ok, err := api.viewReader().CanonicalHash(ctx, tx, n)
+		if err == nil && !ok {
+			err = fmt.Errorf("canonical hash of block %d: %w", n, rules.ErrUnknownAncestor)
+		}
+		return hash, err
+	}
+	return protocol.SysCallContract(contract, data, chainConfig, state.New(reader), header, api.engine(), true, vm.Config{}, getHash)
 }
 
 func (api *BaseAPI) txnLookup(ctx context.Context, tx kv.Tx, txnHash common.Hash) (blockNum uint64, txNum uint64, ok bool, err error) {
@@ -535,16 +646,36 @@ func (api *BaseAPI) readBlock(ctx context.Context, tx kv.Tx, hash common.Hash, n
 	return block, nil
 }
 
-func (api *BaseAPI) headerByHashAndNumber(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+func (api *BaseAPI) cachedHeader(hash common.Hash) *types.Header {
 	if api.blocksLRU != nil {
 		if block, ok := api.blocksLRU.Get(hash); ok && block != nil {
-			return block.HeaderNoCopy(), nil
+			return block.HeaderNoCopy()
 		}
 	}
 	if api.headersLRU != nil {
 		if header, ok := api.headersLRU.Get(hash); ok && header != nil {
-			return header, nil
+			return header
 		}
+	}
+	return nil
+}
+
+// headerFromDB is headerByHashAndNumber for a plain db tx: it returns nil for a
+// header that is only in the block files.
+func (api *BaseAPI) headerFromDB(tx kv.Getter, hash common.Hash, number uint64) *types.Header {
+	if header := api.cachedHeader(hash); header != nil {
+		return header
+	}
+	header := rawdb.ReadHeader(tx, hash, number)
+	if header != nil && api.headersLRU != nil {
+		api.headersLRU.Add(hash, header)
+	}
+	return header
+}
+
+func (api *BaseAPI) headerByHashAndNumber(ctx context.Context, tx kv.Getter, hash common.Hash, number uint64) (*types.Header, error) {
+	if header := api.cachedHeader(hash); header != nil {
+		return header, nil
 	}
 	header, err := api._blockReader.Header(ctx, tx, hash, number)
 	if err != nil {
@@ -694,11 +825,6 @@ func (api *BaseAPI) checkPruneState(ctx context.Context, tx kv.Tx, block uint64)
 	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.postState })
 }
 
-// checkPruneStateAfterSystemTx matches state readers opened at Min(block+1)+1.
-func (api *BaseAPI) checkPruneStateAfterSystemTx(ctx context.Context, tx kv.Tx, block uint64) error {
-	return api.checkHistoryFloor(ctx, tx, block, func(f historyPruneFloors) uint64 { return f.stateAfterSystemTx })
-}
-
 func (api *BaseAPI) checkHistoryFloor(ctx context.Context, tx kv.Tx, block uint64, pick func(historyPruneFloors) uint64) error {
 	return api.checkPruneField(tx, block, func(p *prune.Mode) prune.BlockAmount { return p.History }, "history is available", func(head uint64) (uint64, error) {
 		floors, err := api.historyStartBlocks(ctx, tx, head)
@@ -797,11 +923,10 @@ func (api *BaseAPI) blocksAvailableFrom(ctx context.Context, tx kv.Tx, head uint
 }
 
 type historyPruneFloors struct {
-	startTxNum         uint64
-	postState          uint64
-	stateAfterSystemTx uint64
-	wholeBlock         uint64
-	replay             uint64
+	startTxNum uint64
+	postState  uint64
+	wholeBlock uint64
+	replay     uint64
 }
 
 var errHistoryViewChanged = errors.New("history view changed during availability lookup")
@@ -868,6 +993,18 @@ func historyFloorCacheKey(tx kv.TemporalTx, head uint64) (pruneFloorCacheKey, bo
 	}, true
 }
 
+var errTxViewChanged = errors.New("database view changed during the request; retry it")
+
+type txView struct {
+	id, historyFilesGeneration uint64
+	hasGeneration              bool
+}
+
+func currentTxView(tx kv.TemporalTx) txView {
+	generation, ok := historyFilesGeneration(tx)
+	return txView{id: tx.ViewID(), historyFilesGeneration: generation, hasGeneration: ok}
+}
+
 func historyFilesGeneration(tx kv.TemporalTx) (uint64, bool) {
 	files, ok := tx.Debug().(interface{ HistoryFilesGeneration() uint64 })
 	if !ok {
@@ -903,11 +1040,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	if !ok {
 		// No historical block can be proven available; the current state remains readable.
 		return historyPruneFloors{
-			startTxNum:         startTxNum,
-			postState:          head,
-			stateAfterSystemTx: head,
-			wholeBlock:         head,
-			replay:             head,
+			startTxNum: startTxNum,
+			postState:  head,
+			wholeBlock: head,
+			replay:     head,
 		}, nil
 	}
 	// Genesis writes its state at a system txNum inside block 0, and nothing precedes
@@ -922,11 +1058,10 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	// State queries read at the next block's start, while whole-block history
 	// reads need this block's start. Transaction replay skips the initial system tx.
 	floors := historyPruneFloors{
-		startTxNum:         startTxNum,
-		postState:          containingBlock,
-		stateAfterSystemTx: containingBlock,
-		wholeBlock:         containingBlock,
-		replay:             containingBlock,
+		startTxNum: startTxNum,
+		postState:  containingBlock,
+		wholeBlock: containingBlock,
+		replay:     containingBlock,
 	}
 	if !hasStart || startTxNum > blockStartTxNum {
 		floors.wholeBlock = min(containingBlock+1, head)
@@ -935,8 +1070,6 @@ func (api *BaseAPI) historyStartBlocksFromTxNum(ctx context.Context, tx kv.Tx, h
 	}
 	if !hasStart || startTxNum > blockStartTxNum+1 {
 		floors.replay = min(containingBlock+1, head)
-	} else {
-		floors.stateAfterSystemTx = containingBlock - 1
 	}
 	return floors, nil
 }
@@ -1373,6 +1506,7 @@ type APIImpl struct {
 	txPool                      txpoolproto.TxpoolClient
 	mining                      txpoolproto.MiningClient
 	gasCache                    gasprice.Cache
+	gasPriceOracle              *gaspricecfg.Config // nil: ethconfig.Defaults.GPO
 	feeHistoryCache             *gasprice.FeeHistoryCache
 	db                          kv.TemporalRoDB
 	GasCap                      uint64
@@ -1406,6 +1540,7 @@ func NewEthAPI(base *BaseAPI, db kv.TemporalRoDB, eth rpchelper.ApiBackend, txPo
 		txPool:                      txPool,
 		mining:                      mining,
 		gasCache:                    NewGasPriceCache(),
+		gasPriceOracle:              cfg.GasPriceOracle,
 		feeHistoryCache:             gasprice.NewFeeHistoryCache(),
 		GasCap:                      gascap,
 		FeeCap:                      cfg.FeeCap,

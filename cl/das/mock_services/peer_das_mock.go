@@ -428,17 +428,17 @@ func (c *MockPeerDasIsDataAvailableCall) DoAndReturn(f func(uint64, common.Hash)
 }
 
 // PruneBelow mocks base method.
-func (m *MockPeerDas) PruneBelow(slot uint64) error {
+func (m *MockPeerDas) PruneBelow(ctx context.Context, slot uint64) error {
 	m.ctrl.T.Helper()
-	ret := m.ctrl.Call(m, "PruneBelow", slot)
+	ret := m.ctrl.Call(m, "PruneBelow", ctx, slot)
 	ret0, _ := ret[0].(error)
 	return ret0
 }
 
 // PruneBelow indicates an expected call of PruneBelow.
-func (mr *MockPeerDasMockRecorder) PruneBelow(slot any) *MockPeerDasPruneBelowCall {
+func (mr *MockPeerDasMockRecorder) PruneBelow(ctx, slot any) *MockPeerDasPruneBelowCall {
 	mr.mock.ctrl.T.Helper()
-	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockPeerDas)(nil).PruneBelow), slot)
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PruneBelow", reflect.TypeOf((*MockPeerDas)(nil).PruneBelow), ctx, slot)
 	return &MockPeerDasPruneBelowCall{Call: call}
 }
 
@@ -454,13 +454,13 @@ func (c *MockPeerDasPruneBelowCall) Return(arg0 error) *MockPeerDasPruneBelowCal
 }
 
 // Do rewrite *gomock.Call.Do
-func (c *MockPeerDasPruneBelowCall) Do(f func(uint64) error) *MockPeerDasPruneBelowCall {
+func (c *MockPeerDasPruneBelowCall) Do(f func(context.Context, uint64) error) *MockPeerDasPruneBelowCall {
 	c.Call = c.Call.Do(f)
 	return c
 }
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
-func (c *MockPeerDasPruneBelowCall) DoAndReturn(f func(uint64) error) *MockPeerDasPruneBelowCall {
+func (c *MockPeerDasPruneBelowCall) DoAndReturn(f func(context.Context, uint64) error) *MockPeerDasPruneBelowCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }
@@ -607,6 +607,42 @@ func (c *MockPeerDasStateReaderCall) Do(f func() peerdasstate.PeerDasStateReader
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockPeerDasStateReaderCall) DoAndReturn(f func() peerdasstate.PeerDasStateReader) *MockPeerDasStateReaderCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// SyncColumnDataBeforeEnvelope mocks base method.
+func (m *MockPeerDas) SyncColumnDataBeforeEnvelope(block *cltypes.SignedBeaconBlock, blockRoot common.Hash) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "SyncColumnDataBeforeEnvelope", block, blockRoot)
+}
+
+// SyncColumnDataBeforeEnvelope indicates an expected call of SyncColumnDataBeforeEnvelope.
+func (mr *MockPeerDasMockRecorder) SyncColumnDataBeforeEnvelope(block, blockRoot any) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SyncColumnDataBeforeEnvelope", reflect.TypeOf((*MockPeerDas)(nil).SyncColumnDataBeforeEnvelope), block, blockRoot)
+	return &MockPeerDasSyncColumnDataBeforeEnvelopeCall{Call: call}
+}
+
+// MockPeerDasSyncColumnDataBeforeEnvelopeCall wrap *gomock.Call
+type MockPeerDasSyncColumnDataBeforeEnvelopeCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Return() *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Return()
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) Do(f func(*cltypes.SignedBeaconBlock, common.Hash)) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockPeerDasSyncColumnDataBeforeEnvelopeCall) DoAndReturn(f func(*cltypes.SignedBeaconBlock, common.Hash)) *MockPeerDasSyncColumnDataBeforeEnvelopeCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

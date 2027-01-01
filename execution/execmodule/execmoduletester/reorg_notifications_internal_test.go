@@ -352,7 +352,7 @@ func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	cfg.BogotaTime = common.NewUint64(1)
 	frameSender := common.Address{0xcc}
 	frame := &types.FrameTransaction{
-		NonceKeys: nil, ChainID: *cfg.ChainID, SenderAddress: frameSender,
+		ChainID: *cfg.ChainID, SenderAddress: frameSender,
 		Frames: []types.Frame{{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}}},
 		Fees:   types.FrameFees{MaxFee: *uint256.NewInt(10_000_000_000)},
 	}
@@ -423,8 +423,8 @@ func TestReorgCodeRollbackPreservesUnrelatedFrame(t *testing.T) {
 	m.ExecModule.WaitIdle(t.Context())
 	batch := waitForBatchWithHead(side.TopBlock.Hash())
 	require.NoError(t, pool.OnNewBlock(ctx, batch, txpool.TxnSlots{}, txpool.TxnSlots{}, txpool.TxnSlots{}))
-	hash := frame.Hash()
-	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(hash[:]), "the unrelated deployment rollback must keep the frame transaction pooled")
+	poolID := crypto.Keccak256(encoded.Bytes())
+	require.Equal(t, txpoolcfg.AlreadyKnown, pool.KnownTxnReason(poolID), "the unrelated deployment rollback must keep the frame transaction pooled")
 	require.False(t, batch.StateChangesIncomplete, "a streamed code rollback must preserve unrelated frame validations")
 	var restored *remoteproto.AccountChange
 	for _, change := range batch.ChangeBatch {

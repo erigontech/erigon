@@ -398,11 +398,6 @@ func TestVersionedIO_StaleBalanceReadAfterWriteDoesNotCorruptNoOpCheck(t *testin
 // objects from the per-tx execution aren't shared, so the finalize hits the
 // underlying state and observes the post-write value (or, in the validator
 // path, the value pre-populated into the version map from the BAL sidecar).
-//
-// updateRead must not seed initialBalanceValue from this post-write read:
-// otherwise applyToBalance's net-zero filter sees the first recorded write equal
-// to initialBalanceValue and drops it, producing a BAL hash that disagrees with
-// the header.
 func TestVersionedIO_PostWriteBalanceReadDoesNotPoisonInitialBalance(t *testing.T) {
 	t.Parallel()
 
@@ -1434,7 +1429,7 @@ func TestVersionedIO_RemovalFlushedDuringCodeHashReadEmptyCodeChangeOmitted(t *t
 			require.Nil(t, vm.fieldMissHook, "the flush must land in the first code-hash read")
 		}
 		if !codeHash.IsEmpty() {
-			_, ok, err := ts.GetDelegatedDesignation(authority)
+			_, ok, err := ts.GetDelegatedDesignation(authority, false)
 			require.NoError(t, err)
 			require.True(t, ok)
 		}

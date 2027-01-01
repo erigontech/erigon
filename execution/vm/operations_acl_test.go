@@ -86,7 +86,7 @@ func TestFrameCallDoesNotSpillStateGas(t *testing.T) {
 	ts := state.New(state.NewNoopReader())
 	defer ts.Close()
 	evm := NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, Config{})
-	tx := &types.FrameTransaction{NonceKeys: nil, Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 500_000, State: params.StateGasNewAccount - 1}}}}
+	tx := &types.FrameTransaction{Frames: []types.Frame{{Limits: mdgas.MdGas{Execution: 500_000, State: params.StateGasNewAccount - 1}}}}
 	evm.FrameContext = ts.NewFrameContext(tx, uint256.Int{})
 	scope := evm.getCallContext(NewContract(accounts.ZeroAddress, accounts.ZeroAddress, uint256.Int{}), nil, tx.Frames[0].Limits)
 	defer evm.putCallContext(scope)

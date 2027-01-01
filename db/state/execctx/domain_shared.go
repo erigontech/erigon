@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -47,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/commitment/v2/branchcache"
+	v3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
@@ -252,6 +254,9 @@ type SharedDomains struct {
 	mem               kv.TemporalMemBatch
 	metrics           kvmetrics.DomainMetrics
 	nonExecMetrics    kvmetrics.DomainMetrics
+
+	bufferedOut, commitmentOut handOff
+	bufferedEvery              time.Duration
 
 	commitmentNanos atomic.Int64
 
@@ -867,6 +872,9 @@ func (sd *SharedDomains) DiffsetHashes(tx kv.Tx, blockNumber uint64) ([]common.H
 
 // Unwind drops [txNumUnwindTo, ∞)
 func (sd *SharedDomains) Unwind(txNumUnwindTo uint64, changeset *[kv.DomainLen][]kv.DomainEntryDiff) {
+	if sd.sdCtx == nil {
+		panic("assert: SharedDomains.Unwind after Close")
+	}
 	if sd.wipedStorage != nil {
 		panic("assert: SharedDomains.Unwind with in-memory storage wipes enabled")
 	}
@@ -1148,6 +1156,58 @@ func (sd *SharedDomains) Close() {
 // GetLatest / DomainPut. The one exception is read-ahead warmup, which fills
 // the StateCache directly through its own ReadView, under the same
 // admission.
+
+type withDetachBuffered interface {
+	DetachBuffered() kv.BufferedWrites
+	DetachCommitment() kv.BufferedWrites
+}
+
+// handOff sends detached writes to out. It is owned by the one goroutine that writes them, so a channel that is not
+// full has room for its send.
+type handOff struct {
+	out chan<- kv.BufferedWrites
+	at  time.Time
+}
+
+func (h *handOff) send(every time.Duration, detach func() kv.BufferedWrites) {
+	if h.out == nil || len(h.out) == cap(h.out) || time.Since(h.at) < every {
+		return
+	}
+	h.at = time.Now()
+	if b := detach(); b != nil {
+		h.out <- b
+	}
+}
+
+// SetBufferedOut makes HandOffBuffered and HandOffCommitment send the buffered writes to out and commitmentOut, each
+// at most once per every. They never block: they skip a hand-off while the channel is full, so it needs a buffer.
+func (sd *SharedDomains) SetBufferedOut(out, commitmentOut chan<- kv.BufferedWrites, every time.Duration) {
+	sd.bufferedOut, sd.commitmentOut, sd.bufferedEvery = handOff{out: out}, handOff{out: commitmentOut}, every
+}
+
+// HandOffBuffered detaches the domain and index writes buffered so far, except commitment, and sends them to the
+// SetBufferedOut channel. The exec loop calls it at a block end: it is the goroutine that writes them, so the
+// hand-off needs no lock.
+func (sd *SharedDomains) HandOffBuffered() {
+	if mem, ok := sd.mem.(withDetachBuffered); ok {
+		sd.bufferedOut.send(sd.bufferedEvery, mem.DetachBuffered)
+	}
+}
+
+// HandOffCommitment is HandOffBuffered for the commitment writes. Only the goroutine that writes them calls it, after
+// a compute whose root is accepted or not checked. The exec loop sets the commitment writer's diff, so the detach takes
+// changesetMu.
+func (sd *SharedDomains) HandOffCommitment() {
+	mem, ok := sd.mem.(withDetachBuffered)
+	if !ok {
+		return
+	}
+	sd.commitmentOut.send(sd.bufferedEvery, func() kv.BufferedWrites {
+		sd.changesetMu.Lock()
+		defer sd.changesetMu.Unlock()
+		return mem.DetachCommitment()
+	})
+}
 
 // Flush writes the in-memory batch into tx without committing. It deliberately
 // does NOT touch the caches: plain Flush leaves the commit to the caller (who
@@ -1734,6 +1794,12 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 	return v, true, nil
 }
 
+// CodeHashForAddr resolves the latest code hash for addr, reading through
+// the shared domains' cache view.
+func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
+	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
+}
+
 // codeHashForAddr returns the Ethereum codeHash for an account, or nil if the
 // account cannot be resolved or has no code. Reads the account through this
 // SD's normal layered lookup chain so the AccountsDomain cache absorbs the
@@ -1747,12 +1813,6 @@ func (sd *SharedDomains) codeForSegment(tx kv.TemporalTx, view cache.ReadView, a
 // committed account frontier that established the absence of code. The value
 // is passed in by the caller rather than read from sd.txNum, which the parallel
 // execution loop advances concurrently.
-// CodeHashForAddr resolves the code hash for addr as of txNum, reading through
-// the shared domains' cache view.
-func (sd *SharedDomains) CodeHashForAddr(tx kv.TemporalTx, addr []byte, txNum uint64) []byte {
-	return sd.codeHashForAddr(tx, sd.cacheReader(), addr, txNum)
-}
-
 func (sd *SharedDomains) codeHashForAddr(tx kv.TemporalTx, view cache.ReadView, addr []byte, txNum uint64) []byte {
 	if len(addr) == 0 {
 		return nil
@@ -2038,6 +2098,9 @@ func (sd *SharedDomains) EnableInMemStorageWipes() error {
 	if sd.cacheUnwind.pending {
 		return errors.New("EnableInMemStorageWipes: state has a pending unwind")
 	}
+	if sd.sdCtx.HasPendingUpdate() {
+		return errors.New("EnableInMemStorageWipes: commitment update is pending")
+	}
 	if sd.wipedStorage == nil {
 		sd.wipedStorage = map[string]uint64{}
 	}
@@ -2069,8 +2132,14 @@ func (sd *SharedDomains) DomainDelPrefix(domain kv.Domain, roTx kv.TemporalTx, p
 		if len(prefix) != length.Addr {
 			return fmt.Errorf("DomainDelPrefix: a storage wipe needs an address, got %d bytes", len(prefix))
 		}
+		if sd.sdCtx.HasPendingUpdate() {
+			return errors.New("DomainDelPrefix: commitment update is pending")
+		}
 		sd.wipedStorage[string(prefix)] = txNum
 		sd.DeleteStorageSubtree(prefix)
+		if err := sd.mem.DomainDel(kv.CommitmentDomain, string(v3.StorageNodeKey(crypto.Keccak256Hash(prefix), nil, nil)), txNum, nil); err != nil {
+			return err
+		}
 	}
 
 	type tuple struct {

@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	blst "github.com/supranational/blst/bindings/go"
+
+	"github.com/erigontech/erigon/cl/utils/threading"
 )
 
 // InfiniteSignature represents an infinite signature (G2 Point at Infinity).
@@ -97,7 +99,7 @@ func aggregatePublicKeys(publicKeys []PublicKey) *blst.P1 {
 	return aggregate
 }
 
-// Verify verify signature against one public key.
+// Bytes returns the compressed signature.
 func (s Signature) Bytes() []byte {
 	return s.affine.Compress()
 }
@@ -105,6 +107,30 @@ func (s Signature) Bytes() []byte {
 // Verify verify signature against one public key.
 func (s Signature) Verify(msg []byte, pk PublicKey) bool {
 	return s.affine.Verify(false, pk, false, msg, eth2Curve)
+}
+
+// decodePublicKeys decodes encoded[i] into publicKeys[i] for each i in indices, and leaves nil for a bad key.
+func decodePublicKeys(publicKeys []PublicKey, encoded [][]byte, indices []int) {
+	// A few workers instead of one goroutine per key: handing out every key from here is slower than no parallelism
+	// when the CPU is busy, because this goroutine then waits for its turn at each key.
+	workerCount := min(cap(publicKeyDecodeSlots), len(indices))
+	decodeKeys := func(worker int) {
+		for n := worker; n < len(indices); n += workerCount {
+			i := indices[n]
+			publicKeyDecodeSlots <- struct{}{}
+			publicKeys[i], _ = NewPublicKeyFromBytes(encoded[i])
+			<-publicKeyDecodeSlots
+		}
+	}
+	if workerCount == 1 {
+		decodeKeys(0)
+	} else {
+		var workers sync.WaitGroup
+		for worker := range workerCount {
+			workers.Go(func() { decodeKeys(worker) })
+		}
+		workers.Wait()
+	}
 }
 
 // VerifyAggregate verify signature against many public keys.
@@ -118,12 +144,23 @@ func VerifyAggregate(signature []byte, msg []byte, publicKeysBytes [][]byte) (bo
 	}
 
 	publicKeys := make([]PublicKey, len(publicKeysBytes))
-	for i, publicKey := range publicKeysBytes {
-		key, err := NewPublicKeyFromBytes(publicKey)
-		if err != nil {
-			return false, err
+	threading.ParallelChunks(len(publicKeysBytes), func(from, to int) {
+		for i := from; i < to; i++ {
+			publicKeys[i], _ = cachedPublicKey(publicKeysBytes[i])
 		}
-		publicKeys[i] = key
+	})
+	var uncached []int
+	for i, publicKey := range publicKeys {
+		if publicKey == nil {
+			uncached = append(uncached, i)
+		}
+	}
+	if len(uncached) > 0 {
+		decodePublicKeys(publicKeys, publicKeysBytes, uncached)
+	}
+	if i := slices.Index(publicKeys, nil); i >= 0 {
+		_, err := NewPublicKeyFromBytes(publicKeysBytes[i])
+		return false, err
 	}
 
 	return sig.VerifyAggregate(msg, publicKeys), nil
@@ -152,13 +189,18 @@ func Verify(signature []byte, msg []byte, publicKeyBytes []byte) (bool, error) {
 // e(S*, G) = \prod_{i=1}^n \prod_{j=1}^{m_i} e(P'_{i,j}, M_{i,j})
 // Using this we can verify multiple signatures safely.
 func VerifyMultipleSignatures(sigs [][]byte, msgs [][]byte, pubKeys [][]byte) (bool, error) {
-	valid, _, err := VerifyMultipleSignaturesDecompressed(sigs, msgs, pubKeys)
+	valid, _, err := VerifyMultipleSignaturesDecompressed(sigs, msgs, pubKeys, nil)
 	return valid, err
 }
 
 // VerifyMultipleSignaturesDecompressed is VerifyMultipleSignatures that also returns the signatures it decompressed when
 // they are all valid, so a caller that keeps them, such as an aggregator, does not decompress them again.
-func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys [][]byte) (bool, []Signature, error) {
+// validatedKeys is nil or has one entry per signature; a non-nil entry must already be validated and is used instead of
+// pubKeys[i].
+func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys [][]byte, validatedKeys []PublicKey) (bool, []Signature, error) {
+	if validatedKeys != nil && len(validatedKeys) != len(sigs) {
+		return false, nil, fmt.Errorf("provided %d validated keys for %d signatures", len(validatedKeys), len(sigs))
+	}
 	if len(sigs) == 0 || len(pubKeys) == 0 {
 		return false, nil, nil
 	}
@@ -173,11 +215,15 @@ func VerifyMultipleSignaturesDecompressed(sigs [][]byte, msgs [][]byte, pubKeys 
 	rawMsgs := make([]blst.Message, length)
 
 	for i := range length {
-		pk, err := newPublicKeyFromBytes(pubKeys[i], false)
-		if err != nil {
-			return false, nil, err
+		if len(validatedKeys) > 0 && validatedKeys[i] != nil {
+			mulP1Aff[i] = validatedKeys[i]
+		} else {
+			pk, err := newPublicKeyFromBytes(pubKeys[i], false)
+			if err != nil {
+				return false, nil, err
+			}
+			mulP1Aff[i] = pk
 		}
-		mulP1Aff[i] = pk
 		rawMsgs[i] = msgs[i]
 	}
 	if groups := groupByMessage(msgs); 2*len(groups) <= length {
@@ -292,7 +338,11 @@ func AggregateSignatures(sigs [][]byte) ([]byte, error) {
 	// Note the checks could be moved from PublicKeyFromBytes into Aggregate
 	// and take advantage of multi-threading.
 	agg.Aggregate(mulP2, false)
-	return agg.ToAffine().Compress(), nil
+	aggregate := agg.ToAffine().Compress()
+	if bytes.Equal(aggregate, InfiniteSignature[:]) {
+		return nil, ErrInfiniteAggregate
+	}
+	return aggregate, nil
 }
 
 // SignatureAggregator keeps a running aggregate in uncompressed form. It does not group-check

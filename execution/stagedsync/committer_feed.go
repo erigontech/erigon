@@ -17,12 +17,15 @@
 package stagedsync
 
 import (
+	"math"
 	"slices"
 
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/length"
+	"github.com/erigontech/erigon/execution/bal"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/state"
-	"github.com/erigontech/erigon/execution/types/accounts"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commitment.Updates) error {
@@ -32,27 +35,17 @@ func (cc *commitmentCalculator) emit(view *state.VersionMapView, updates *commit
 	return cc.emitTouched(view, updates)
 }
 
-func (cc *commitmentCalculator) prefetchWrites(writes state.WriteSetView) {
-	seen := map[accounts.Address][]byte{}
-	account := func(a accounts.Address) []byte {
-		hash, ok := seen[a]
-		if !ok {
+func (cc *commitmentCalculator) prefetchBAL(list types.BlockAccessList) {
+	var hash []byte
+	for a, k := range bal.ChangedKeysAfter(list, -1, math.MaxUint32) {
+		if k == nil {
 			address := a.Value()
 			hash = cc.touchHash(address[:])
-			seen[a] = hash
 			cc.queueBranch(hash, nil)
-		}
-		return hash
-	}
-	for a := range writes.AccountChanges() {
-		account(a)
-	}
-	for a, slots := range writes.StorageChanges() {
-		hash := account(a)
-		address := a.Value()
-		for k := range slots {
+		} else {
 			slot := k.Value()
-			cc.queueBranch(hash, cc.touchHash(slices.Concat(address[:], slot[:])))
+			slotHash := crypto.Keccak256Hash(slot[:])
+			cc.queueBranch(hash, slotHash[:])
 		}
 	}
 }

@@ -97,7 +97,7 @@ func TestValidateOnAttestationPayloadPresentVote(t *testing.T) {
 			store.beaconCfg = &cfg
 			graph := payloadVoteForkGraph{
 				hasEnvelope:        test.hasEnvelope,
-				invalidatedHeader:  &common.Hash{},
+				invalidatedRoots:   map[common.Hash]bool{},
 				unavailablePayload: &common.Hash{},
 				acceptedPayloads:   map[common.Hash]bool{},
 			}
@@ -381,11 +381,19 @@ func TestTargetBeaconCommitteeClaimsOnlyUncachedBuilds(t *testing.T) {
 	_, _, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.Error(t, err)
 	require.Empty(t, graph.stateRoots())
+	cached, err := store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	require.Nil(t, cached)
 
 	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(true))
 	require.NoError(t, err)
-	_, _, err = store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
+	committee, committeesPerSlot, err := store.TargetBeaconCommittee(target, fixture.attestationSlot, fixture.committeeIndex, claim(false))
 	require.NoError(t, err)
+	cached, err = store.CachedTargetCommittees(target)
+	require.NoError(t, err)
+	cachedCommittee, cachedCommitteesPerSlot := cached(fixture.attestationSlot, fixture.committeeIndex)
+	require.Equal(t, committee, cachedCommittee)
+	require.Equal(t, committeesPerSlot, cachedCommitteesPerSlot)
 	require.Equal(t, []common.Hash{fixture.targetRoot}, graph.stateRoots())
 	require.Equal(t, 2, claims)
 }
@@ -717,6 +725,7 @@ func TestCheckpointStateAttestingIndiciesCoversAllCommittees(t *testing.T) {
 		beaconState.GetTotalActiveBalance(),
 		0,
 		solid.Checkpoint{},
+		nil,
 	)
 
 	bitlistLimit := int(cfg.MaxCommitteesPerSlot * cfg.MaxValidatorsPerCommittee)
@@ -946,4 +955,45 @@ func linkHeadersToBlocks(graph *getFinalizedExecutionHashForkGraph) {
 			header.ParentRoot = block.Block.ParentRoot
 		}
 	}
+}
+
+// The clock can enter the next slot before that slot start runs. A vote of the slot that has just ended must wait
+// for it.
+func TestOnAttestationBeforeTheDeferredSlotStartIsPending(t *testing.T) {
+	cfg := &clparams.MainnetBeaconConfig
+	headState := decodeAttestationAnchorState(t, cfg)
+	targetEpoch := state.Epoch(headState.BeaconState) + 1
+	attestationSlot := targetEpoch * cfg.SlotsPerEpoch
+	committee, err := headState.GetBeaconCommitee(attestationSlot, 0)
+	require.NoError(t, err)
+	headRoot, dependentRoot := common.Hash{0xe1}, common.Hash{0xe2}
+	graph := &getFinalizedExecutionHashForkGraph{
+		headers: map[common.Hash]*cltypes.BeaconBlockHeader{
+			headRoot:      {Slot: headState.Slot()},
+			dependentRoot: {Slot: computeShufflingDependentSlot(targetEpoch, cfg.MinSeedLookahead, cfg.SlotsPerEpoch)},
+		},
+		blocks: map[common.Hash]*cltypes.SignedBeaconBlock{headRoot: testSignedBeaconBlock(cfg, headState.Slot(), dependentRoot)},
+	}
+	linkHeadersToBlocks(graph)
+	store := newAttestationTestStore(t, cfg, headState, headRoot, attestationSlot, graph)
+	store.slotStartsRunThrough = attestationSlot
+	attestation := &solid.Attestation{
+		AggregationBits: aggregationBits(len(committee), int(cfg.MaxValidatorsPerCommittee), 0),
+		Data: &solid.AttestationData{
+			Slot:            attestationSlot,
+			BeaconBlockRoot: headRoot,
+			Target:          solid.Checkpoint{Epoch: targetEpoch, Root: headRoot},
+		},
+	}
+
+	require.NoError(t, store.OnAttestation(attestation, true, false))
+	_, credited := store.getLatestMessage(uint64(committee[0]))
+	require.False(t, credited, "the vote counted before the next slot start")
+
+	store.mu.Lock()
+	store.runSlotStartsToStoreSlotLocked()
+	store.mu.Unlock()
+	message, credited := store.getLatestMessage(uint64(committee[0]))
+	require.True(t, credited)
+	require.Equal(t, headRoot, message.Root)
 }

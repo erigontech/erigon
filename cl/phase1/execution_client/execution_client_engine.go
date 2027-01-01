@@ -65,6 +65,7 @@ type ExecutionClientEngine struct {
 	rpcClient              *rpc.Client                        // non-nil for remote mode (eth_* calls)
 	txpool                 txpoolproto.TxpoolClient           // non-nil for local mode
 	beaconCfg              *clparams.BeaconChainConfig
+	reach                  *reachability
 }
 
 // NewExecutionClientEngineLocal creates an in-process client with direct chain
@@ -96,11 +97,22 @@ func NewExecutionClientEngineRPC(jwtSecret []byte, addr string, port int, beacon
 		engine:    engineRPC,
 		rpcClient: rpcClient,
 		beaconCfg: beaconCfg,
+		reach:     engineRPC.reach,
 	}, nil
 }
 
 func (cc *ExecutionClientEngine) isLocal() bool {
 	return cc.chainRW != nil
+}
+
+// IsOffline reports whether a remote EL has been unreachable for at least one
+// slot. An in-process EL is never offline.
+func (cc *ExecutionClientEngine) IsOffline() bool {
+	if cc.reach == nil || cc.beaconCfg == nil {
+		return false
+	}
+	unreachable := cc.reach.unreachableFor()
+	return unreachable > 0 && unreachable >= time.Duration(cc.beaconCfg.SecondsPerSlot)*time.Second
 }
 
 func (cc *ExecutionClientEngine) SetBeaconChainConfig(beaconCfg *clparams.BeaconChainConfig) {

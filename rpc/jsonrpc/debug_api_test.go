@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"math/big"
 	"reflect"
@@ -114,6 +115,7 @@ var debugTraceTransactionNoRefundTests = []struct {
 
 func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 	chainPack, client := newBlockAccessListRPCFixture(t)
+	stored, pruned := nonCanonicalBlockAccessListHeaders(chainPack)
 	availableRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[1].BlockAccessList())
 	emptyRaw := marshalBlockAccessListBytesJSON(t, chainPack.Blocks[2].BlockAccessList())
 	cases := []blockAccessListRPCCase{
@@ -132,6 +134,8 @@ func TestGetRawBlockAccessListRPCSpec(t *testing.T) {
 		{name: "pruned by number", selector: "0x4", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by tag", selector: "finalized", errCode: 4444, errMessage: "Pruned history unavailable"},
 		{name: "pruned by hash", selector: chainPack.Blocks[3].Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
+		{name: "non-canonical stored", selector: stored.Hash().Hex(), want: availableRaw},
+		{name: "non-canonical pruned", selector: pruned.Hash().Hex(), errCode: 4444, errMessage: "Pruned history unavailable"},
 	}
 	runBlockAccessListRPCCases(t, client, "debug_getRawBlockAccessList", cases)
 }
@@ -1482,6 +1486,39 @@ func TestAccountRange(t *testing.T) {
 	})
 }
 
+func TestAccountRangeNextIsTheStartOfTheNextPage(t *testing.T) {
+	t.Parallel()
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api := newDebugApiForTest(m)
+	latest := rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber)
+	type accountPage struct {
+		Accounts map[common.Address]any
+		Next     string
+	}
+	readPage := func(start string, maxResults int) accountPage {
+		result, err := api.AccountRange(m.Ctx, latest, start, maxResults, true, true, nil)
+		require.NoError(t, err)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		var page accountPage
+		require.NoError(t, json.Unmarshal(encoded, &page))
+		return page
+	}
+
+	all := readPage("0x00", 0)
+	require.Empty(t, all.Next)
+	require.Greater(t, len(all.Accounts), 2)
+
+	paged := map[common.Address]any{}
+	for start := "0x00"; start != ""; {
+		page := readPage(start, 2)
+		require.NotEmpty(t, page.Accounts)
+		maps.Copy(paged, page.Accounts)
+		start = page.Next
+	}
+	require.Equal(t, all.Accounts, paged)
+}
+
 func TestAccountRangeResolvesCommittedBlockTags(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api := newDebugApiForTest(m)
@@ -1813,6 +1850,60 @@ func TestAccountAt(t *testing.T) {
 	})
 }
 
+func TestAccountInfoAt(t *testing.T) {
+	m, key, sender := fundedBankGenesis(t, chain.TestChainBerlinConfig)
+	miner := common.Address{0xaa}
+	contract := types.CreateAddress(sender, 1)
+	initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
+	blocks, err := m.GenerateChain(2, func(i int, block *blockgen.BlockGen) {
+		if i != 0 {
+			return
+		}
+		block.SetCoinbase(miner)
+		for _, txn := range []types.Transaction{
+			types.NewTransaction(0, miner, uint256.NewInt(1), 21_000, nil, nil),
+			types.NewContractCreation(1, uint256.NewInt(7), 100_000, nil, initCode),
+		} {
+			signed, err := types.SignTx(txn, *types.LatestSignerForChainID(nil), key)
+			require.NoError(t, err)
+			block.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(blocks))
+
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(newDebugApiForTest(m))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(block, index any, address common.Address) json.RawMessage {
+		t.Helper()
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_accountInfoAt", block, index, address))
+		return raw
+	}
+
+	hash := blocks.Blocks[0].Hash()
+	require.JSONEq(t, `{"balance":"0x0","nonce":"0x0","code":"0x"}`, string(call(hash, 0, contract)))
+	require.JSONEq(t, `{"balance":"0x7","nonce":"0x1","code":"0x00"}`, string(call("0x1", "0x1", contract)))
+	var senderInfo AccountInfo
+	require.NoError(t, json.Unmarshal(call(hash, 0, sender), &senderInfo))
+	require.EqualValues(t, 1, senderInfo.Nonce)
+	require.JSONEq(t, `{"balance":"0x1","nonce":"0x0","code":"0x"}`, string(call(hash, 1, miner)), "the block reward comes after the last user transaction")
+
+	for _, tc := range []struct {
+		block any
+		index any
+	}{
+		{hash, 2}, {hash, "0xffffffffffffffff"}, {hash, -1}, {"latest", 0},
+	} {
+		var rpcErr rpc.Error
+		err := client.Call(new(AccountInfo), "debug_accountInfoAt", tc.block, tc.index, sender)
+		require.ErrorAs(t, err, &rpcErr)
+		require.Equal(t, -32602, rpcErr.ErrorCode())
+	}
+}
+
 func TestAccountAtKeepsCodeAfterLaterWrites(t *testing.T) {
 	m, _, contractAddr, _ := chainWithDeployedContract(t)
 	api := NewPrivateDebugAPI(newBaseApiReadingCodeFromTx(m), m.DB, nil, &rpccfg.DebugApiConfig{})
@@ -1852,7 +1943,7 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	defer tx.Rollback()
 
-	putBlock := func(number uint64) common.Hash {
+	putBlock := func(number uint64, extra ...types.Transaction) common.Hash {
 		// prepare db so it works with our test
 		signer1 := types.MakeSigner(chainspec.Mainnet.Config, number, number-1)
 		body := &types.Body{
@@ -1862,6 +1953,7 @@ func TestGetBadBlocks(t *testing.T) {
 			},
 			Uncles: []*types.Header{{Extra: []byte("test header")}},
 		}
+		body.Transactions = append(body.Transactions, extra...)
 
 		header := &types.Header{Number: *uint256.NewInt(number)}
 		require.NoError(rawdb.WriteCanonicalHash(tx, header.Hash(), number))
@@ -1881,7 +1973,12 @@ func TestGetBadBlocks(t *testing.T) {
 	}
 	hash1 := putBlock(i)
 	hash2 := putBlock(i + 1)
-	hash3 := putBlock(i + 2)
+	var keys types.FrameNonceKeys
+	require.NoError(rlp.DecodeBytes([]byte{0xc2, 1, 2}, &keys))
+	hash3 := putBlock(i+2, &types.FrameTransaction{
+		NonceKeys: keys,
+		Frames:    []types.Frame{{Mode: types.FrameSender}},
+	})
 	hash4 := putBlock(i + 3)
 	require.NoError(rawdb.TruncateCanonicalHash(tx, i, true)) // trim since i
 
@@ -1902,6 +1999,10 @@ func TestGetBadBlocks(t *testing.T) {
 	require.Equal(data[1]["hash"], hash3)
 	require.Equal(data[2]["hash"], hash2)
 	require.Equal(data[3]["hash"], hash1)
+
+	encoded, err := json.Marshal(data)
+	require.NoError(err)
+	require.Contains(string(encoded), `"nonceKeys":["0x01","0x02"]`)
 }
 
 func TestGetRawTransaction(t *testing.T) {
@@ -1977,6 +2078,130 @@ func TestGetRawReceipts(t *testing.T) {
 		}
 	}
 	require.True(testedNonEmpty, "test chain has no receipts")
+}
+
+// TestGetRawTransactions checks debug_getRawTransactions on every block of the test chain, by number and by hash, cold
+// and cached, against eth_getRawTransactionByBlockNumberAndIndex and the transaction hashes; and its answer for an
+// empty, an unknown and a non-canonical block.
+func TestGetRawTransactions(t *testing.T) {
+	m, chain, orphaned := rpcdaemontest.CreateTestExecModule(t)
+	base := newBaseApiForTest(m)
+	server := rpc.NewServer(50, false, false, true, log.New(), 100)
+	require.NoError(t, server.RegisterName("eth", EthAPI(newEthApiForTest(base, m.DB, nil, nil))))
+	require.NoError(t, server.RegisterName("debug", PrivateDebugAPI(NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{}))))
+	client := rpc.DialInProc(server, log.New())
+	t.Cleanup(func() { client.Close(); server.Stop() })
+	call := func(selector any) json.RawMessage {
+		var raw json.RawMessage
+		require.NoError(t, client.Call(&raw, "debug_getRawTransactions", selector))
+		return raw
+	}
+
+	withTxs := 0
+	for range 2 {
+		for _, b := range chain.Blocks {
+			var byNumber, byHash []hexutil.Bytes
+			require.NoError(t, json.Unmarshal(call(hexutil.Uint64(b.NumberU64())), &byNumber))
+			require.NoError(t, json.Unmarshal(call(b.Hash()), &byHash))
+			require.NotNil(t, byNumber, "block %d", b.NumberU64())
+			require.Equal(t, byNumber, byHash)
+			require.Len(t, byNumber, len(b.Transactions()))
+			for i, txn := range b.Transactions() {
+				var single hexutil.Bytes
+				require.NoError(t, client.Call(&single, "eth_getRawTransactionByBlockNumberAndIndex", hexutil.Uint64(b.NumberU64()), hexutil.Uint(i)))
+				require.Equal(t, single, byNumber[i])
+				require.Equal(t, txn.Hash(), crypto.Keccak256Hash(byNumber[i]))
+			}
+			if len(byNumber) > 0 {
+				withTxs++
+			}
+		}
+	}
+	require.NotZero(t, withTxs)
+	require.JSONEq(t, "[]", string(call(hexutil.Uint64(0))))
+	require.JSONEq(t, "null", string(call(hexutil.Uint64(chain.TopBlock.NumberU64()+1))))
+	require.JSONEq(t, "null", string(call(common.Hash{0x01})))
+
+	// A stored block that is not canonical is found by its hash, as debug_getRawBlock finds it. The side chain has
+	// no transactions, so the answer is [], not null.
+	side := orphaned[0].TopBlock
+	var rawBlock hexutil.Bytes
+	require.NoError(t, client.Call(&rawBlock, "debug_getRawBlock", side.Hash()))
+	require.NotEmpty(t, rawBlock)
+	require.Empty(t, side.Transactions())
+	require.JSONEq(t, "[]", string(call(side.Hash())))
+
+	// Selectors that are refused are refused as debug_getRawBlock refuses them.
+	for name, params := range map[string][]any{
+		"canonical only":   {map[string]any{"blockHash": side.Hash(), "requireCanonical": true}},
+		"malformed":        {"foo"},
+		"missing selector": {},
+	} {
+		var got, want json.RawMessage
+		gotErr := client.Call(&got, "debug_getRawTransactions", params...)
+		wantErr := client.Call(&want, "debug_getRawBlock", params...)
+		require.Error(t, wantErr, name)
+		require.EqualError(t, gotErr, wantErr.Error(), name)
+	}
+}
+
+// TestGetRawTransactionsTypedTransactions checks that debug_getRawTransactions gives every transaction type in its
+// EIP-2718 form, a blob transaction without its sidecar, as eth_getRawTransactionByBlockHashAndIndex gives it.
+func TestGetRawTransactionsTypedTransactions(t *testing.T) {
+	m, bankKey, bank := fundedBankGenesis(t, chain.TestChainOsakaConfig)
+	authorityKey, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signer := types.LatestSignerForChainID(m.ChainConfig.ChainID)
+	chainID := *uint256.MustFromBig(m.ChainConfig.ChainID.ToBig())
+	to := common.Address{0x30}
+	fee := *uint256.NewInt(1_000_000_000_000)
+	pack, err := m.GenerateChain(1, func(_ int, b *blockgen.BlockGen) {
+		commonTx := func() types.CommonTx { return types.CommonTx{Nonce: b.TxNonce(bank), GasLimit: 100_000, To: &to} }
+		dynamicFee := func() types.DynamicFeeTransaction {
+			return types.DynamicFeeTransaction{CommonTx: commonTx(), ChainID: chainID, TipCap: fee, FeeCap: fee}
+		}
+		auth, err := types.SignAuthorization(authorityKey, chainID, to, 0)
+		require.NoError(t, err)
+		for _, txn := range []func() types.Transaction{
+			func() types.Transaction { return &types.LegacyTx{CommonTx: commonTx(), GasPrice: fee} },
+			func() types.Transaction {
+				return &types.AccessListTx{LegacyTx: types.LegacyTx{CommonTx: commonTx(), GasPrice: fee}, ChainID: chainID}
+			},
+			func() types.Transaction { tx := dynamicFee(); return &tx },
+			func() types.Transaction {
+				return &types.BlobTx{DynamicFeeTransaction: dynamicFee(), MaxFeePerBlobGas: fee, BlobVersionedHashes: []common.Hash{{0x01}}}
+			},
+			func() types.Transaction {
+				return &types.SetCodeTransaction{DynamicFeeTransaction: dynamicFee(), Authorizations: []types.Authorization{auth}}
+			},
+		} {
+			signed, err := types.SignTx(txn(), *signer, bankKey)
+			require.NoError(t, err)
+			b.AddTx(signed)
+		}
+	})
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	block := pack.TopBlock
+	require.Len(t, block.Transactions(), 5)
+
+	base := newBaseApiForTest(m)
+	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
+	eth := newEthApiForTest(base, m.DB, nil, nil)
+	raw, err := api.GetRawTransactions(m.Ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true))
+	require.NoError(t, err)
+	require.Len(t, raw, 5)
+	for i, txn := range block.Transactions() {
+		if txn.Type() == types.LegacyTxType {
+			require.GreaterOrEqual(t, raw[i][0], byte(0xc0), "a legacy transaction is an RLP list")
+		} else {
+			require.Equal(t, txn.Type(), raw[i][0], "transaction %d starts with its type", i)
+		}
+		require.Equal(t, txn.Hash(), crypto.Keccak256Hash(raw[i]))
+		single, err := eth.GetRawTransactionByBlockHashAndIndex(m.Ctx, block.Hash(), hexutil.Uint(i))
+		require.NoError(t, err)
+		require.Equal(t, single, raw[i])
+	}
 }
 
 func TestExecutionWitness(t *testing.T) {

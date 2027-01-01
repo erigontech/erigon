@@ -27,7 +27,7 @@ import (
 )
 
 func BenchmarkEpochProcessing(b *testing.B) {
-	for _, validators := range []int{200_000, 2_400_000} {
+	for _, validators := range []int{200_000, mainnetValidators()} {
 		for _, version := range []clparams.StateVersion{clparams.FuluVersion, clparams.GloasVersion} {
 			for _, pattern := range effectiveBalanceWritePatterns {
 				b.Run(fmt.Sprintf("%dk/%s/%s", validators/1000, version, pattern.name), func(b *testing.B) {
@@ -75,8 +75,7 @@ func benchmarkEpochProcessing(b *testing.B, validators int, version clparams.Sta
 	_, err := base.HashSSZ()
 	require.NoError(b, err)
 	requireEffectiveBalanceWrites(b, base, validators, len(writes))
-	eligible := state.EligibleValidatorsIndicies(base)
-	flags := GetUnslashedIndiciesSet(base.BeaconConfig(), state.PreviousEpoch(base), base.ValidatorSet(), base.PreviousEpochParticipation())
+	eligible, flags := state.EligibleValidatorsAndParticipation(base)
 
 	b.Run("RewardsAndPenalties", func(b *testing.B) {
 		b.ReportAllocs()

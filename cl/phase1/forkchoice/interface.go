@@ -39,6 +39,8 @@ type ForkChoiceStorageReader interface {
 	Ancestor(root common.Hash, slot uint64) ForkChoiceNode
 	AttestationData(headRoot common.Hash, slot uint64) (solid.AttestationData, bool)
 	AnchorSlot() uint64
+	RejectsAttesterSlashings(slot uint64) bool
+	RejectsStandaloneAttesterSlashings() bool
 	AnchorRoot() common.Hash
 	AnchorExecutionPayloadBuilderIndex() (uint64, bool)
 	Engine() execution_client.ExecutionEngine
@@ -55,6 +57,7 @@ type ForkChoiceStorageReader interface {
 	LastExecutionHead() common.Hash
 	TryGetHeadNode() (ForkChoiceNode, bool)
 	HeadStateHasTargetShuffling(headState *state.CachingBeaconState, headRoot common.Hash, target solid.Checkpoint) bool
+	CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error)
 	TargetBeaconCommittee(target solid.Checkpoint, slot, committeeIndex uint64, claimBuild func() bool) ([]uint32, uint64, error)
 	ResolveTargetCommittees(target solid.Checkpoint, claimBuild func() bool) (TargetCommitteeView, error)
 	HighestSeen() uint64
@@ -84,7 +87,7 @@ type ForkChoiceStorageReader interface {
 	Slot() uint64
 	Time() uint64
 	Participation(epoch uint64) (*solid.ParticipationBitList, bool)
-	RandaoMixes(blockRoot common.Hash, out solid.HashListSSZ) bool
+	RandaoMix(blockRoot common.Hash, epoch uint64) (common.Hash, bool)
 	BlockRewards(root common.Hash) (*eth2.BlockRewardsCollector, bool)
 	TotalActiveBalance(root common.Hash) (uint64, bool)
 
@@ -100,13 +103,20 @@ type ForkChoiceStorageReader interface {
 	HasBlockChildAtOrAfter(blockRoot common.Hash, slot uint64) bool
 	IsHeadLate(root common.Hash) bool
 	HasBlockEquivocation(slot, proposerIndex uint64, exceptRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is cached for a retained root
+	// [New in Gloas:EIP7732] HasEnvelope reports whether an envelope is stored for a retained root
 	// and is neither corrupt nor rejected. It does not read disk or imply EL validation.
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
+	// GetGossipEnvelope returns a recent envelope that passed the gossip checks, stored or not, unless its payload
+	// is known to be invalid or builds on an invalid or rejected one.
+	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
-	// waiting for its block or its data columns.
+	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
+	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
+	FailedStateTransition(blockRoot common.Hash) bool
+	IsPayloadProcessed(blockRoot common.Hash) bool
+	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that waits
+	// for another import try, for example until its block, state or data columns are available.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ExecutionPayloadApplyInFlight reports an envelope held for import or past its signature
 	// check with the apply still running.
@@ -128,8 +138,7 @@ type ForkChoiceStorageReader interface {
 	// validators can set the blob_data_available flag independently of payload_present.
 	// Returns true if: (a) the block has no blob commitments (trivially available), or
 	// (b) PeerDAS confirms all custody columns are locally available.
-	// Returns false if the envelope does not exist or blob data is missing.
-	IsBlobDataAvailable(slot uint64, blockRoot common.Hash) bool
+	IsBlobDataAvailable(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ShouldExtendPayload returns whether the payload for the given
 	// root should be extended. Used by prepare_execution_payload to decide FULL vs EMPTY path.
 	ShouldExtendPayload(root common.Hash) bool
@@ -138,7 +147,6 @@ type ForkChoiceStorageReader interface {
 	ShouldBuildOnFull(head ForkChoiceNode, proposalSlot uint64) bool
 
 	GetBalances(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
-	GetInactivitiesScores(blockRoot common.Hash) (solid.Uint64ListSSZ, error)
 	GetPreviousParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)
 	GetValidatorSet(blockRoot common.Hash) (*solid.ValidatorSet, error)
 	GetCurrentParticipationIndicies(blockRoot common.Hash) (*solid.ParticipationBitList, error)
@@ -147,7 +155,7 @@ type ForkChoiceStorageReader interface {
 	GetPendingConsolidations(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingConsolidation], bool)
 	GetPendingDeposits(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingDeposit], bool)
 	GetPendingPartialWithdrawals(blockRoot common.Hash) (*solid.ListSSZ[*solid.PendingPartialWithdrawal], bool)
-	GetProposerLookahead(slot uint64) (solid.Uint64VectorSSZ, bool)
+	GetProposerLookahead(blockRoot common.Hash) (solid.Uint64VectorSSZ, bool)
 
 	ValidateOnAttestation(attestation *solid.Attestation) error
 	IsRootOptimistic(root common.Hash) bool
@@ -159,8 +167,8 @@ type ForkChoiceStorageReader interface {
 	// A hit can carry an optimistic or invalidated status. A miss can mean the entry was
 	// evicted even though fork choice still tracks the payload's ancestry.
 	GetRecentExecutionPayloadStatus(executionBlockHash common.Hash) (execution_client.PayloadStatus, bool)
-	// GetExecutionPayloadGasLimit looks up a cached gas limit by execution hash. Bid gossip
-	// ignores a bid if it lacks the parent gas limit needed to check the proposer's target.
+	// GetExecutionPayloadGasLimit returns the gas limit of a recently imported execution payload.
+	// The payload can be optimistic, but not invalid.
 	GetExecutionPayloadGasLimit(executionBlockHash common.Hash) (uint64, bool)
 }
 
@@ -168,6 +176,7 @@ type ForkChoiceStorageWriter interface {
 	LockExecutionHead(ctx context.Context) (unlock func(), err error)
 	TryLockExecutionHead() (unlock func(), ok bool)
 	RecordExecutionHead(hash common.Hash, fcuErr error)
+	RecordGossipEnvelope(signedEnvelope *cltypes.SignedExecutionPayloadEnvelope)
 	BeginPayloadImport(uint64) func()
 	BeginPendingPayloadEnvelope(common.Hash) func()
 	OnAttestation(attestation *solid.Attestation, fromBlock, insert bool) error

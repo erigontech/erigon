@@ -25,12 +25,11 @@ import (
 )
 
 func BenchmarkProcessRewardsAndPenalties2400k(b *testing.B) {
-	base := newRewardsTestState(b, 2_400_000)
+	base := newRewardsTestState(b, mainnetValidators())
 	upgradeTo(b, base, clparams.FuluVersion)
 	_, err := base.HashSSZ()
 	require.NoError(b, err)
-	eligible := state.EligibleValidatorsIndicies(base)
-	flags := GetUnslashedIndiciesSet(base.BeaconConfig(), state.PreviousEpoch(base), base.ValidatorSet(), base.PreviousEpochParticipation())
+	eligible, flags := state.EligibleValidatorsAndParticipation(base)
 	b.ReportAllocs()
 	for b.Loop() {
 		b.StopTimer()
@@ -41,4 +40,13 @@ func BenchmarkProcessRewardsAndPenalties2400k(b *testing.B) {
 		b.StartTimer()
 		require.NoError(b, ProcessRewardsAndPenalties(working, eligible, flags))
 	}
+}
+
+// mainnetValidators is the validator count of the 2400k benchmarks. CI runs every benchmark
+// once with -short, where a smaller state keeps the job fast.
+func mainnetValidators() int {
+	if testing.Short() {
+		return 60_000
+	}
+	return 2_400_000
 }

@@ -164,13 +164,51 @@ func BenchmarkGetHeadGloas(b *testing.B) {
 	}
 	votes := newHeadBenchVotes(f, roots[len(roots)-32:], message)
 	f.checkpointStates.Store(v.justified, votes.cs)
-	runHeadBench(b, func(b *testing.B) {
+	getHead := func(b *testing.B) {
 		f.headHash = common.Hash{}
 		if _, _, err := f.getHeadGloas(false); err != nil {
 			b.Fatal(err)
 		}
-	}, func() {
+	}
+	runHeadBench(b, getHead, func() {
 		slot++
 		votes.recordBlockVotes(message)
+	})
+	b.Run("checkpoint-change", func(b *testing.B) {
+		next := *votes.cs
+		current, other := votes.cs, &next
+		for b.Loop() {
+			current, other = other, current
+			f.checkpointStates.Store(v.justified, current)
+			getHead(b)
+		}
+	})
+}
+
+func BenchmarkSelectHead(b *testing.B) {
+	b.Run("chain", func(b *testing.B) {
+		f, justified, recent := newPreGloasHeadBenchStore()
+		for b.Loop() {
+			tip := recent[len(recent)-1]
+			head, _, weights, err := f.selectHeadLocked(justified, map[common.Hash]uint64{tip: 32}, f.Slot())
+			if err != nil || head != tip || weights[recent[0]] != 32 {
+				b.Fatal(head, err)
+			}
+		}
+	})
+	b.Run("siblings", func(b *testing.B) {
+		f, graph, justified := newPreGloasHeadTestStore()
+		for i := range 32 {
+			root := common.Hash{byte((i * 13) % 32)}
+			graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+			f.updateChildren(320, justified.Root, root)
+			f.headSet[root] = struct{}{}
+		}
+		for b.Loop() {
+			head, _, _, err := f.selectHeadLocked(justified, make(map[common.Hash]uint64), 321)
+			if err != nil || head != (common.Hash{31}) {
+				b.Fatal(head, err)
+			}
+		}
 	})
 }

@@ -176,11 +176,9 @@ func Test_BtreeIndex_Build(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, c)
 	for i := range keys {
-		k := c.Key()
-		if !bytes.Equal(keys[i], k) {
-			fmt.Printf("\tinvalid, want %x\n", keys[i])
-		}
-		c.Next()
+		require.Equal(t, keys[i], c.Key())
+		require.Equal(t, i < len(keys)-1, c.Next())
+		require.NoError(t, c.Err())
 	}
 	c.Close()
 
@@ -266,6 +264,10 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 	v0Path := filepath.Join(tmp, "v0.bt")
 	writeV0Index(t, dataPath, v0Path, compressFlags, M)
 
+	onePair, err := seg.NewDecompressor(generateKV(t, t.TempDir(), 8, 1, 1, logger, compressFlags))
+	require.NoError(t, err)
+	defer onePair.Close()
+
 	for _, tc := range []struct{ name, path string }{{"v0", v0Path}, {"v2", v2Path}} {
 		t.Run(tc.name, func(t *testing.T) {
 			kv, bt, err := OpenBtreeIndexAndDataFile(tc.path, dataPath, compressFlags)
@@ -281,6 +283,19 @@ func Test_BtreeIndex_V0_V2_Read(t *testing.T) {
 				require.Equalf(t, keys[i], c.Key(), "%s forward scan i=%d", tc.name, i)
 				c.Next()
 			}
+			require.NoError(t, c.Err())
+
+			require.NoError(t, c.Reset(0, seg.NewReader(onePair.MakeGetter(), compressFlags)))
+			require.False(t, c.Next())
+			require.False(t, c.Next())
+			require.Equal(t, uint64(1), c.Di())
+			require.ErrorContains(t, c.Err(), "pair 1/500 key not found")
+			require.NoError(t, c.Reset(bt.KeyCount()-2, getter))
+			require.NoError(t, c.Err())
+			require.True(t, c.Next())
+			require.Equal(t, keys[len(keys)-1], c.Key())
+			require.False(t, c.Next())
+			require.NoError(t, c.Err())
 			c.Close()
 			for i := range keys {
 				cur, err := bt.Seek(getter, keys[i])
@@ -718,6 +733,7 @@ func TestDecodeNodes(t *testing.T) {
 	for _, keys := range [][][]byte{
 		nil,
 		{[]byte("a")},
+		{[]byte("a"), []byte("b")},
 		{[]byte("a"), []byte("bcd"), bytes.Repeat([]byte{0xff}, 300)},
 	} {
 		var buf bytes.Buffer
@@ -734,11 +750,12 @@ func TestDecodeNodes(t *testing.T) {
 			require.Nil(t, got.nodeOfft)
 			continue
 		}
-		require.Len(t, got.nodeOfft, len(keys))
-		bp := &BpsTree{keysBlob: buf.Bytes(), nodeOfft: got.nodeOfft, nodeStride: M}
+		require.Equal(t, len(keys), got.count)
+		got.stride = M
+		bp := &BpsTree{keysBlob: buf.Bytes(), pivots: got}
 		for i := range keys {
 			require.Equal(t, uint64(i)*M, bp.nodeDi(i)) // di recomputed, not stored
-			require.True(t, bytes.Equal(keys[i], bp.nodeKey(i)))
+			require.Equal(t, keys[i], bp.nodeKey(i))
 		}
 	}
 }
@@ -763,7 +780,8 @@ func TestDecodeListNodesV0_Validation(t *testing.T) {
 	nd, _, err := decodeListNodesV0(build(0, 32, 64, 96))
 	require.NoError(t, err)
 	require.Equal(t, uint64(32), nd.stride)
-	require.Len(t, nd.nodeOfft, 4)
+	require.Equal(t, 4, nd.count)
+	require.Nil(t, nd.nodeOfft)
 
 	// di0==0 is required, so stride=di1 can't underflow; corrupt progressions are rejected
 	for name, dis := range map[string][]uint64{

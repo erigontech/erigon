@@ -25,7 +25,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
 	event "github.com/erigontech/erigon/cl/beacon/beaconevents"
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 	ethevent "github.com/erigontech/erigon/common/event"
@@ -231,6 +231,9 @@ func (a *ApiHandler) EventSourceGetV1Events(w http.ResponseWriter, r *http.Reque
 
 func writeEventStream(w http.ResponseWriter, q *eventStreamQueue, stop <-chan struct{}) error {
 	rc := http.NewResponseController(w)
+	if err := writeEvent(w, rc, nil, stop); err != nil {
+		return err
+	}
 	for {
 		select {
 		case <-stop:
@@ -256,8 +259,10 @@ func writeEvent(w http.ResponseWriter, rc *http.ResponseController, msg []byte, 
 		return nil
 	default:
 	}
-	if _, err := w.Write(msg); err != nil {
-		return err
+	if len(msg) > 0 {
+		if _, err := w.Write(msg); err != nil {
+			return err
+		}
 	}
 	if err := rc.Flush(); err != nil {
 		return err

@@ -42,7 +42,7 @@ func newHezeTestState(t *testing.T) *BeaconState {
 }
 
 func hezeStateActiveFieldsForTest() []bool {
-	active := make([]bool, StateLeafSizeGloas)
+	active := make([]bool, StateLeafSizeHeze)
 	for i := range active {
 		active[i] = true
 	}
@@ -75,8 +75,9 @@ func TestHezeStateSSZRoundTrip(t *testing.T) {
 	state.eth1DepositIndex = 5
 	encoded, err := state.EncodeSSZ(nil)
 	require.NoError(t, err)
-	// eth1_data, the eth1_data_votes offset, eth1_deposit_index and deposit_requests_start_index are gone.
-	require.Equal(t, len(gloasEncoded)-72-4-8-8, len(encoded))
+	// eth1_data, the eth1_data_votes offset, eth1_deposit_index and deposit_requests_start_index are gone,
+	// and the two PQ registration list offsets are new.
+	require.Equal(t, len(gloasEncoded)-72-4-8-8+4+4, len(encoded))
 	require.Equal(t, len(encoded), state.EncodingSizeSSZ())
 
 	decoded := New(state.beaconConfig)
@@ -135,4 +136,79 @@ func TestHezeStateProofsUseActiveFieldsRoot(t *testing.T) {
 		require.NoError(t, err, name)
 		require.Equal(t, wantActiveRoot, common.Hash(proof[len(proof)-1]), name)
 	}
+}
+
+func TestHezeStatePQRegistrations(t *testing.T) {
+	empty := newHezeTestState(t)
+	emptyRoot, err := empty.HashSSZ()
+	require.NoError(t, err)
+	emptyEncoded, err := empty.EncodeSSZ(nil)
+	require.NoError(t, err)
+
+	state := newHezeTestState(t)
+	validatorRegistration := &solid.ValidatorPQRegistration{ValidatorIndex: 3}
+	validatorRegistration.PQData[0] = 1
+	validatorRegistration.PQData[63] = 2
+	state.GetValidatorPQRegistrations().Append(validatorRegistration)
+	state.SetValidatorPQRegistrations(state.GetValidatorPQRegistrations())
+	builderRegistration := &solid.BuilderPQRegistration{BuilderPubkey: common.Bytes48{4}}
+	builderRegistration.PQData[0] = 5
+	state.GetBuilderPQRegistrations().Append(builderRegistration)
+	state.SetBuilderPQRegistrations(state.GetBuilderPQRegistrations())
+
+	encoded, err := state.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, len(emptyEncoded)+solid.SizeValidatorPQRegistration+solid.SizeBuilderPQRegistration, len(encoded))
+	require.Equal(t, len(encoded), state.EncodingSizeSSZ())
+
+	root, err := state.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, emptyRoot, root)
+
+	decoded := New(state.beaconConfig)
+	require.NoError(t, decoded.DecodeSSZ(encoded, int(clparams.HezeVersion)))
+	require.Equal(t, validatorRegistration, decoded.GetValidatorPQRegistrations().Get(0))
+	require.Equal(t, builderRegistration, decoded.GetBuilderPQRegistrations().Get(0))
+	decodedRoot, err := decoded.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, root, decodedRoot)
+
+	copied, err := state.Copy()
+	require.NoError(t, err)
+	copiedRoot, err := copied.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, root, copiedRoot)
+
+	registrations := copied.GetValidatorPQRegistrations()
+	registrations.Set(0, &solid.ValidatorPQRegistration{ValidatorIndex: 9})
+	copied.SetValidatorPQRegistrations(registrations)
+	require.Equal(t, uint64(3), state.GetValidatorPQRegistrations().Get(0).ValidatorIndex)
+	changedRoot, err := copied.HashSSZ()
+	require.NoError(t, err)
+	require.NotEqual(t, root, changedRoot)
+
+	out, err := json.Marshal(state)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(out, &fields))
+	require.Contains(t, fields, "validator_pq_registrations")
+	require.Contains(t, fields, "builder_pq_registrations")
+}
+
+func TestGloasStateHasNoPQRegistrations(t *testing.T) {
+	state := newHezeTestState(t)
+	state.SetVersion(clparams.GloasVersion)
+	state.GetValidatorPQRegistrations().Append(&solid.ValidatorPQRegistration{ValidatorIndex: 3})
+	encoded, err := state.EncodeSSZ(nil)
+	require.NoError(t, err)
+	clean := newHezeTestState(t)
+	clean.SetVersion(clparams.GloasVersion)
+	cleanEncoded, err := clean.EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.Equal(t, cleanEncoded, encoded)
+	root, err := state.HashSSZ()
+	require.NoError(t, err)
+	cleanRoot, err := clean.HashSSZ()
+	require.NoError(t, err)
+	require.Equal(t, cleanRoot, root)
 }

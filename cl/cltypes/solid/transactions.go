@@ -269,9 +269,13 @@ func NewTransactionsSSZWithLimits(maxTransactionsPerPayload, maxBytesPerTransact
 }
 
 func NewProgressiveTransactionsSSZ() *TransactionsSSZ {
+	return NewProgressiveTransactionsSSZWithLimit(clparams.MaxTransactionsPerPayloadDefault)
+}
+
+func NewProgressiveTransactionsSSZWithLimit(maxTransactionsPerPayload uint64) *TransactionsSSZ {
 	return &TransactionsSSZ{
 		progressiveRoot:           new(atomic.Pointer[[32]byte]),
-		maxTransactionsPerPayload: clparams.MaxTransactionsPerPayloadDefault,
+		maxTransactionsPerPayload: maxTransactionsPerPayload,
 		maxBytesPerTransaction:    clparams.MaxChunkSize,
 		maxEncodedBytes:           clparams.MaxChunkSize,
 	}
@@ -283,11 +287,11 @@ func NewProgressiveTransactionsSSZFromTransactions(txs [][]byte) *TransactionsSS
 	return transactions
 }
 
-func (t *TransactionsSSZ) ValidateProgressiveBounds() error {
+func (t *TransactionsSSZ) ValidateProgressiveBounds(maxTransactions uint64) error {
 	if size := uint64(t.EncodingSizeSSZ()); size > clparams.MaxChunkSize {
 		return fmt.Errorf("transactions encoding size %d exceeds max %d", size, clparams.MaxChunkSize)
 	}
-	return t.ValidateBounds(t.maxTransactions(), clparams.MaxChunkSize)
+	return t.ValidateBounds(maxTransactions, clparams.MaxChunkSize)
 }
 
 func (t *TransactionsSSZ) maxTransactions() uint64 {

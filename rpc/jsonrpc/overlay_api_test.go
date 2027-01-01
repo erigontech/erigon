@@ -22,13 +22,16 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"math/big"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 
 	"github.com/erigontech/erigon/cmd/rpcdaemon/rpcdaemontest"
 	"github.com/erigontech/erigon/common"
@@ -49,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
 	"github.com/erigontech/erigon/execution/vm/program"
+	"github.com/erigontech/erigon/node/gointerfaces/remoteproto"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/ethapi"
 	"github.com/erigontech/erigon/rpc/filters"
@@ -247,7 +251,7 @@ func TestOverlayGetLogsKeepsSuccessfulFrameLogs(t *testing.T) {
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &successfulTarget, Limits: mdgas.MdGas{Execution: 10_000, State: 5_000}},
@@ -589,6 +593,138 @@ func TestOverlayGetLogsReturnsWorkerBeginError(t *testing.T) {
 	require.ErrorContains(t, err, "worker begin failed")
 }
 
+// TestOverlayGetLogsReorgDuringRequest checks that a reorg between the request's view and a worker's view, or behind a
+// worker's view, never gives the logs of a block the request did not resolve: the answer is the requested fork or an error.
+func TestOverlayGetLogsReorgDuringRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reorgAt   int // the read tx after whose opening the reorg comes: 1 is the request's, 2 the first worker's
+		byHash    bool
+		reorgFrom int // the first replaced block
+		wantErr   bool
+	}{
+		{"before the workers, by hash", 1, true, 1, true},
+		{"before the workers, range", 1, false, 1, true},
+		{"before the workers, last block of the range", 1, false, 2, true},
+		{"before the workers, above the range", 1, false, 3, false},
+		{"after the only worker, by hash", 2, true, 1, false},
+		{"between two workers", 2, false, 1, true},
+	} {
+		for _, remote := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/remote=%t", tc.name, remote), func(t *testing.T) {
+				m := newLogsTestModule(t)
+				chain := func(length, from int) *blockgen.ChainPack {
+					pack, err := m.GenerateChain(length, func(i int, b *blockgen.BlockGen) {
+						topic := common.Hash{1, byte(i)}
+						if i+1 >= from {
+							topic[0] = 2
+						}
+						logTopicAt(t, -1, topic)(i, b)
+					})
+					require.NoError(t, err)
+					return pack
+				}
+				requested, replacement := chain(3, 4), chain(4, tc.reorgFrom)
+				require.NoError(t, m.InsertChain(requested))
+				db, base := kv.TemporalRoDB(m.DB), newBaseApiForTest(m)
+				if remote {
+					_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+					db, _ = remoteHistoryDB(t, m.DB)
+					base = remoteLogBase(m, db, remoteproto.NewETHBACKENDClient(conn))
+				}
+				opened := 0
+				var counted *openTxCountingDB
+				if !remote {
+					counted = &openTxCountingDB{TemporalRoDB: db}
+					counted.left.Store(100)
+					t.Cleanup(counted.rollbackLeaked)
+					db = counted
+				}
+				reorging := &beginHookDB{TemporalRoDB: db, t: t, hook: func() error {
+					if opened++; opened == tc.reorgAt {
+						return m.InsertChain(replacement)
+					}
+					return nil
+				}}
+				crit := filters.FilterCriteria{FromBlock: big.NewInt(1), ToBlock: big.NewInt(2)}
+				want := requested.Blocks[:2]
+				if tc.byHash {
+					want = requested.Blocks[1:2]
+					crit = filters.FilterCriteria{BlockHash: new(want[0].Hash())}
+				}
+
+				logs, err := NewOverlayAPI(base, reorging, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil).GetLogs(m.Ctx, crit, nil, nil)
+				if counted != nil {
+					require.Zero(t, counted.open.Load(), "read txs left open")
+				}
+				// A second worker needs a second CPU, and a remote reader a third read tx.
+				if tc.wantErr && (tc.reorgAt == 1 || opened > 2) {
+					require.ErrorIs(t, err, errBlockNotCanonical)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, logs, len(want))
+				for i, block := range want {
+					require.Equal(t, block.Hash(), logs[i].BlockHash)
+					require.Equal(t, block.Transactions()[0].Hash(), logs[i].TxHash)
+				}
+			})
+		}
+	}
+}
+
+type onBodyClient struct {
+	remoteproto.ETHBACKENDClient
+	onBody func()
+}
+
+func (c onBodyClient) CanonicalBodyForStorage(ctx context.Context, req *remoteproto.CanonicalBodyForStorageRequest, opts ...grpc.CallOption) (*remoteproto.CanonicalBodyForStorageReply, error) {
+	defer c.onBody()
+	return c.ETHBACKENDClient.CanonicalBodyForStorage(ctx, req, opts...)
+}
+
+// TestOverlayGetLogsReorgAfterHashLookup checks a reorg right after a remote request found the block of its hash: the
+// hash the workers compare with is of the request's view, not of the backend's newer one.
+func TestOverlayGetLogsReorgAfterHashLookup(t *testing.T) {
+	m := newLogsTestModule(t)
+	chain := func(topic byte, length int) *blockgen.ChainPack {
+		pack, err := m.GenerateChain(length, logTopicAt(t, -1, common.Hash{topic}))
+		require.NoError(t, err)
+		return pack
+	}
+	requested, replacement := chain(1, 1), chain(2, 2)
+	require.NoError(t, m.InsertChain(requested))
+	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	db, _ := remoteHistoryDB(t, m.DB)
+	reorg := sync.OnceFunc(func() { require.NoError(t, m.InsertChain(replacement)) })
+	client := onBodyClient{remoteproto.NewETHBACKENDClient(conn), reorg}
+	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
+	_, err := api.GetLogs(m.Ctx, filters.FilterCriteria{BlockHash: new(requested.Blocks[0].Hash())}, nil, nil)
+	require.ErrorIs(t, err, errBlockNotCanonical)
+}
+
+// TestOverlayGetLogsRangePastHead checks that a range past the head names the missing block, not a reorg.
+func TestOverlayGetLogsRangePastHead(t *testing.T) {
+	setup, crit := newOverlayGetLogsSingleLogSetup(t)
+	crit.ToBlock = big.NewInt(10)
+	_, err := setup.api.GetLogs(setup.m.Ctx, crit, nil, nil)
+	require.EqualError(t, err, "block not found: 10")
+}
+
+// TestOverlayGetLogsRemoteBlockMissing checks that a block the backend no longer has is an error, not an empty answer.
+func TestOverlayGetLogsRemoteBlockMissing(t *testing.T) {
+	m := newLogsTestModule(t)
+	pack, err := m.GenerateChain(1, logTopicAt(t, 0, common.Hash{1}))
+	require.NoError(t, err)
+	require.NoError(t, m.InsertChain(pack))
+	_, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
+	db, _ := remoteHistoryDB(t, m.DB)
+	client := &logBlockClient{ETHBACKENDClient: remoteproto.NewETHBACKENDClient(conn), override: &remoteproto.BlockReply{}}
+	api := NewOverlayAPI(remoteLogBase(m, db, client), db, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, nil)
+	_, err = api.GetLogs(m.Ctx, singleBlock(1), nil, nil)
+	require.ErrorContains(t, err, "not found")
+}
+
 func TestCallConstructorReturnsOverlayError(t *testing.T) {
 	m, _, contractAddress, _ := chainWithDeployedContractAndConfig(t, chain.AllProtocolChanges)
 	base := newBaseApiForTest(m)
@@ -600,9 +736,10 @@ func TestCallConstructorReturnsOverlayError(t *testing.T) {
 		{name: "unlimited", gasCap: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: tc.gasCap}, NewOtterscanAPI(base, m.DB, 25))
+			db := &oneReadTxDB{TemporalRoDB: m.DB} // the request never waits for a read tx while it holds another
+			api := NewOverlayAPI(base, db, &rpccfg.OverlayApiConfig{GasCap: tc.gasCap}, NewOtterscanAPI(base, db, 25))
 			code := hexutil.Bytes{byte(vm.INVALID)}
-			result, err := api.CallConstructor(m.Ctx, contractAddress, code)
+			result, err := api.CallConstructor(readTxLimitCtx(t, m.Ctx), contractAddress, code)
 			require.Nil(t, result)
 			var invalidOpcode *vm.ErrInvalidOpCode
 			require.ErrorAs(t, err, &invalidOpcode)
@@ -1370,7 +1507,7 @@ func TestFrameCallConstructor(t *testing.T) {
 	}
 	m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(genesis))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameDefault, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Data: []byte{1}, Limits: mdgas.MdGas{Execution: 1_000}},
@@ -1474,7 +1611,7 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 		},
 	}))
 	frameTx := &types.FrameTransaction{
-		ChainID: *cfg.ChainID, NonceKeys: nil, SenderAddress: sender,
+		ChainID: *cfg.ChainID, SenderAddress: sender,
 		Frames: []types.Frame{
 			{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
 			{Mode: types.FrameSender, Target: &factory, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
@@ -1499,67 +1636,6 @@ func TestFrameCallConstructorFeeAccounting(t *testing.T) {
 	result, err = api.CallConstructor(m.Ctx, types.CreateAddress(factory, 0), initCode)
 	require.NoError(t, err)
 	require.Equal(t, &CreationCode{Code: &deployed}, result)
-}
-
-func TestFrameCallConstructorAssertionRollback(t *testing.T) {
-	for _, tc := range []struct {
-		name             string
-		createInApproval bool
-	}{
-		{name: "body creation is reverted"},
-		{name: "payment approval creation survives", createInApproval: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := chain.AllProtocolChanges.Copy()
-			cfg.BogotaTime = common.NewUint64(0)
-			sender, factory, assertion := common.HexToAddress("0x1000"), common.HexToAddress("0x2000"), common.HexToAddress("0x3000")
-			contract := types.CreateAddress(factory, 0)
-			initCode := program.New().ReturnData([]byte{byte(vm.STOP)}).Bytes()
-			create := program.New().Mstore(initCode, 0).Push(len(initCode)).Push0().Push0().Op(vm.CREATE, vm.POP, vm.STOP)
-			assertCode := program.New().Push(contract).Op(vm.EXTCODESIZE).AssertEq(1).Op(vm.STOP)
-			approval := program.New().Push(types.FrameApproveBoth).Push0().Push0().Op(vm.APPROVE)
-			frames := []types.Frame{
-				{Mode: types.FrameVerify, Flags: types.FrameApproveBoth, Limits: mdgas.MdGas{Execution: 1_000}},
-				{Mode: types.FrameSender, Target: &factory, Limits: mdgas.MdGas{Execution: 200_000, State: 1_000_000}},
-				{Mode: types.FrameAssert, Target: &assertion, Limits: mdgas.MdGas{Execution: 10_000}},
-			}
-			if tc.createInApproval {
-				approval = program.New().Call(uint256.NewInt(200_000), factory, 0, 0, 0, 0, 0).Op(vm.POP).Append(approval.Bytes())
-				frames = append(frames[:1], frames[2:]...)
-				frames[0].Mode = types.FrameDefault
-				frames[0].Limits = mdgas.MdGas{Execution: 300_000, State: 1_000_000}
-			}
-			m := execmoduletester.New(t, execmoduletester.WithGenesisSpec(&types.Genesis{
-				Config: cfg, GasLimit: 30_000_000, BaseFee: uint256.NewInt(1),
-				Alloc: types.GenesisAlloc{
-					sender:    {Balance: big.NewInt(1_000_000_000_000_000_000), Code: approval.Bytes()},
-					factory:   {Code: create.Bytes()},
-					assertion: {Code: assertCode.Bytes()},
-				},
-			}))
-			frameTx := &types.FrameTransaction{
-				ChainID: *cfg.ChainID, SenderAddress: sender, Frames: frames,
-			}
-			frameTx.Fees.MaxFee.SetUint64(frameTx.GetGasLimit())
-			pack := insertConstructorTx(t, m, frameTx)
-			require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].Status)
-			require.EqualValues(t, types.ReceiptStatusSuccessful, pack.Receipts[0][0].FrameReceipts[len(frames)-1].Status)
-
-			base := newBaseApiForTest(m)
-			api := NewOverlayAPI(base, m.DB, &rpccfg.OverlayApiConfig{GasCap: 2_000_000}, NewOtterscanAPI(base, m.DB, 25))
-			// The replacement changes the code size, so the assertion fails and rolls back the body.
-			want := hexutil.Bytes{byte(vm.PUSH0), byte(vm.STOP)}
-			result, err := api.CallConstructor(m.Ctx, contract, program.New().ReturnData(want).Bytes())
-			require.NoError(t, err)
-			if tc.createInApproval {
-				require.NotNil(t, result)
-				require.NotNil(t, result.Code)
-				require.Equal(t, want, *result.Code)
-			} else {
-				require.Nil(t, result)
-			}
-		})
-	}
 }
 
 func TestCallConstructorRejectsNonContract(t *testing.T) {

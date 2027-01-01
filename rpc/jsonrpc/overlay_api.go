@@ -117,19 +117,10 @@ func (api *OverlayAPIImpl) applyGasBudget(msg *types.Message) {
 }
 
 func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.Address, code hexutil.Bytes) (*CreationCode, error) {
-	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	chainConfig, err := api.chainConfig(ctx, tx)
-	if err != nil {
-		return nil, err
-	}
-
 	defer func(start time.Time) { log.Trace("CallConstructor finished", "runtime", time.Since(start)) }(time.Now())
 
 	var originalCreate2InitCode *vm.Create2InitCode
+	// The lookup opens its own tx, so it comes before this one (see kv.WithRequestAcquire).
 	lookupCtx := context.WithValue(ctx, create2InputHookKey{}, func(input []byte) {
 		originalCreate2InitCode = vm.NewCreate2InitCode(input)
 	})
@@ -139,6 +130,16 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	}
 	if creationData == nil {
 		return nil, fmt.Errorf("no contract at %x", address)
+	}
+
+	tx, err := api.filters.BeginTemporalRoWithOverlay(ctx, api.db)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	chainConfig, err := api.chainConfig(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 
 	blockNum, txNum, ok, err := api.txnLookup(ctx, tx, creationData.Tx)
@@ -200,8 +201,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, fmt.Errorf("block %d(%x) not found", blockNum, block.Hash())
 	}
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, nil)
-	blockCtx := protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, api.engine(), header, tx, api.viewReader(), chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, block.Time())
 	rules := blockCtx.Rules(chainConfig)
 
@@ -269,6 +269,12 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 }
 
 func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria, stateOverride *ethapi.StateOverrides, _ *chain.Rules) ([]*types.Log, error) {
+	if err := crit.ValidateTopicPositions(); err != nil {
+		return nil, err
+	}
+	if err := checkLogQueryLimit(crit, api.logQueryLimit); err != nil {
+		return nil, err
+	}
 	timeout := api.OverlayGetLogsTimeout
 	var cancel context.CancelFunc
 	if timeout > 0 {
@@ -305,23 +311,37 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 		return nil, fmt.Errorf("%s: %d", errExceedBlockRange, api.blockRangeLimit)
 	}
 
+	_, endHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(end)), tx, api.viewReader())
+	if err != nil {
+		return nil, err
+	}
+
 	numBlocks := end - begin + 1
 	var (
 		results = make([]*blockReplayResult, numBlocks)
 		pend    sync.WaitGroup
 	)
 
-	threads := min(runtime.NumCPU(), int(numBlocks))
-	jobs := make(chan *blockReplayTask, threads)
-	for range threads {
-		pend.Go(func() {
-			tx, err := api.db.BeginTemporalRo(ctx)
-			if err != nil {
-				for task := range jobs {
-					results[task.idx] = &blockReplayResult{BlockNumber: task.BlockNumber, Error: err.Error()}
-				}
-				return
+	workerTxs, err := beginReplayReadTxs(ctx, api.db, min(runtime.NumCPU(), int(numBlocks)))
+	if errors.Is(err, errNoReplayReadTx) {
+		workerTxs, err = []kv.TemporalTx{tx}, nil // only the worker reads it from here on
+	}
+	if err != nil {
+		return nil, err
+	}
+	// Each worker replays in a view of its own. A block keeps its hash only while the blocks below it keep
+	// theirs, so the hash of the last block tells whether a view has the whole range.
+	for _, workerTx := range workerTxs {
+		if err := stillCanonical(workerTx, end, endHash); err != nil {
+			for _, tx := range workerTxs {
+				tx.Rollback()
 			}
+			return nil, err
+		}
+	}
+	jobs := make(chan *blockReplayTask, len(workerTxs))
+	for _, tx := range workerTxs {
+		pend.Go(func() {
 			defer tx.Rollback()
 			for task := range jobs {
 				blockNumber := task.BlockNumber
@@ -441,14 +461,17 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	overrideBlockHash = make(map[uint64]common.Hash)
 
 	blockNumber := rpc.BlockNumber(blockNum)
-	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api._blockReader)
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
-	if err != nil || block == nil {
+	if err != nil {
 		return nil, err
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
 	}
 
 	replayTransactions = block.Transactions()
@@ -456,15 +479,11 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 
 	header := block.HeaderNoCopy()
 
-	if header == nil {
-		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
-	}
-
 	timeout := api.OverlayReplayBlockTimeout
 	ctx, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress, chainConfig)
 
@@ -489,7 +508,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 		}
 	}
 
-	// Assertions can observe earlier transactions' fee effects, so any frame
+	// Frames can read balances affected by earlier fees, so any frame
 	// transaction requires original gas budgets and normal fee accounting
 	// for the whole block.
 	relaxedReplay := hasStateOverrides && !slices.ContainsFunc(replayTransactions, func(txn types.Transaction) bool {
@@ -554,7 +573,7 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 }
 
 func getBeginEnd(ctx context.Context, tx kv.Tx, api *OverlayAPIImpl, crit filters.FilterCriteria) (uint64, uint64, error) {
-	begin, end, err := api.resolveLogsRange(ctx, tx, crit, false)
+	begin, end, _, err := api.resolveLogsRange(ctx, tx, crit, false)
 	if err != nil {
 		return 0, 0, err
 	}

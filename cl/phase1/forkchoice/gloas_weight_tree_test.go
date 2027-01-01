@@ -50,6 +50,7 @@ func newGloasWeightTreeTestStore() *ForkChoiceStore {
 
 func TestPreGloasDoesNotDirtyGloasWeightTree(t *testing.T) {
 	f := newGloasWeightTreeTestStore()
+	f.setTimeWithSlotStartsRun(65 * f.beaconCfg.SecondsPerSlot * 1000)
 
 	att := &solid.Attestation{
 		Data: &solid.AttestationData{
@@ -98,6 +99,7 @@ func TestProcessAttestingIndiciesInvalidatesGloasHeadCacheOnlyForNewMessages(t *
 	cfg.InitializeForkSchedule()
 	f := newGloasWeightTreeTestStore()
 	f.beaconCfg = &cfg
+	f.setTimeWithSlotStartsRun(2 * cfg.SecondsPerSlot * 1000)
 	cachedHead := common.HexToHash("0xbeef")
 	f.headHash = cachedHead
 	f.headPayloadStatus = cltypes.PayloadStatusFull
@@ -124,6 +126,7 @@ func TestProcessAttestingIndiciesKeepsPreGloasHeadCache(t *testing.T) {
 	cfg := clparams.MainnetBeaconConfig
 	f := newGloasWeightTreeTestStore()
 	f.beaconCfg = &cfg
+	f.setTimeWithSlotStartsRun(2 * cfg.SecondsPerSlot * 1000)
 	f.headHash = common.HexToHash("0xbeef")
 	f.headPayloadStatus = cltypes.PayloadStatusFull
 	attestation := &solid.Attestation{Data: &solid.AttestationData{
@@ -678,8 +681,11 @@ func TestGloasUpdatesBeforeBaselineAreDropped(t *testing.T) {
 	}
 	store, _, _ := executionHeadFixture(t)
 	f.beaconCfg = store.beaconCfg
+	f.setTimeWithSlotStartsRun(65 * f.beaconCfg.SecondsPerSlot * 1000)
 	f.updateLatestMessages(att, []uint64{1, 2, 3})
 
+	_, has := f.getLatestMessage(2)
+	require.True(t, has)
 	require.Empty(t, f.gloasWeightTree.applied)
 }
 
@@ -1374,4 +1380,51 @@ func TestGloasWeightTreeIgnoresValidatorIndexPastInt(t *testing.T) {
 		require.NotPanics(t, func() { tree.update(index) })
 		require.NotPanics(t, func() { tree.removeAppliedContribution(index) })
 	}
+}
+
+func TestPreGloasHeadChildOrder(t *testing.T) {
+	low, mid, high := common.Hash{}, common.Hash{1}, common.Hash{2}
+	for _, order := range [][]common.Hash{{mid, low, high}, {high, mid, low}, {low, high, mid}} {
+		f, graph, justified := newPreGloasHeadTestStore()
+		for _, root := range order {
+			graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+			f.updateChildren(320, justified.Root, root)
+			f.headSet[root] = struct{}{}
+		}
+		f.updateChildren(320, justified.Root, common.Hash{3})
+		for _, tc := range []struct {
+			name  string
+			votes map[common.Hash]uint64
+			want  common.Hash
+		}{
+			{"no_votes", map[common.Hash]uint64{}, high},
+			{"tie", map[common.Hash]uint64{low: 7, mid: 7, high: 6}, mid},
+			{"heaviest", map[common.Hash]uint64{low: 8, mid: 7}, low},
+		} {
+			t.Run(fmt.Sprintf("order_%d%d%d/%s", order[0][0], order[1][0], order[2][0], tc.name), func(t *testing.T) {
+				head, slot, _, err := f.selectHeadLocked(justified, tc.votes, 321)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, head)
+				require.Equal(t, uint64(321), slot)
+			})
+		}
+	}
+}
+
+func TestPreGloasHeadSharedVotes(t *testing.T) {
+	f, graph, justified := newPreGloasHeadTestStore()
+	parent := common.Hash{1}
+	graph.headers[parent] = &cltypes.BeaconBlockHeader{Slot: 321, ParentRoot: justified.Root}
+	f.updateChildren(320, justified.Root, parent)
+	left, right, empty := common.Hash{2}, common.Hash{3}, common.Hash{4}
+	for _, root := range []common.Hash{left, right, empty} {
+		graph.headers[root] = &cltypes.BeaconBlockHeader{Slot: 322, ParentRoot: parent}
+		f.updateChildren(321, parent, root)
+		f.headSet[root] = struct{}{}
+	}
+	votes := map[common.Hash]uint64{parent: 7, left: 3, right: 5}
+	head, _, weights, err := f.selectHeadLocked(justified, votes, 322)
+	require.NoError(t, err)
+	require.Equal(t, right, head)
+	require.Equal(t, map[common.Hash]uint64{parent: 15, left: 3, right: 5, empty: 0}, weights)
 }

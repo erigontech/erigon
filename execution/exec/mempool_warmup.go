@@ -24,11 +24,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	mapset "github.com/deckarep/golang-set/v2"
+	mapset "github.com/deckarep/golang-set/v3"
+	"github.com/holiman/uint256"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/dbservices"
@@ -39,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/execution/commitment"
 	commitmentv3 "github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/protocol"
+	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/state"
@@ -62,6 +65,63 @@ const (
 const mempoolWarmupMaxBranchPaths = 50_000
 
 var errMempoolWarmupHeadChanged = errors.New("mempool warmup head changed")
+
+// systemHistoryLength is the ring buffer length of the EIP-4788 and EIP-2935 system contracts.
+const systemHistoryLength = 8191
+
+// systemCallWrites returns the storage slots that child's system calls write: the timestamp and root slots of EIP-4788,
+// and from Prague the block hash slot of EIP-2935. The EIP-2935 ring writes a slot again after systemHistoryLength
+// blocks and the EIP-4788 ring after at least systemHistoryLength seconds, so these slots are usually cold when the
+// block arrives.
+func systemCallWrites(config *chain.Config, child *types.Header) types.BlockAccessList {
+	slot := func(index uint64) types.SlotChanges {
+		return types.SlotChanges{Slot: accounts.InternKey(uint256.NewInt(index).Bytes32())}
+	}
+	var writes types.BlockAccessList
+	if config.IsCancun(child.Time) {
+		index := child.Time % systemHistoryLength
+		writes = append(writes, types.AccountChanges{
+			Address:        params.BeaconRootsAddress.Value(),
+			StorageChanges: []types.SlotChanges{slot(index), slot(index + systemHistoryLength)},
+		})
+	}
+	if config.IsPrague(child.Time) {
+		writes = append(writes, types.AccountChanges{
+			Address:        params.HistoryStorageAddress.Value(),
+			StorageChanges: []types.SlotChanges{slot((child.Number.Uint64() - 1) % systemHistoryLength)},
+		})
+	}
+	return writes
+}
+
+// warmSystemCalls skips system contracts without code: a system call to an address without code reads no storage.
+func (bra *BlockReadAheader) warmSystemCalls(ctx context.Context, db kv.TemporalRoDB, config *chain.Config, child *types.Header) error {
+	calls := systemCallWrites(config, child)
+	if len(calls) == 0 {
+		return nil
+	}
+	var writes types.BlockAccessList
+	err := db.ViewTemporal(ctx, func(tx kv.TemporalTx) error {
+		reader := state.NewReaderV3(readAheadGetter(tx, bra.stateCache, false))
+		for i := range calls {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			data, err := reader.ReadAccountData(accounts.InternAddress(calls[i].Address))
+			if err != nil {
+				return err
+			}
+			if data != nil && !data.CodeHash.IsEmpty() {
+				writes = append(writes, calls[i])
+			}
+		}
+		return nil
+	})
+	if err != nil || len(writes) == 0 {
+		return err
+	}
+	return bra.warmBAL(ctx, db, writes, nil, balCodeWarmupNone, len(writes))
+}
 
 type MempoolTransactions func(ctx context.Context, head common.Hash, height, gasBudget uint64, limit int, seen mapset.Set[[32]byte]) (types.Transactions, error)
 
@@ -122,6 +182,10 @@ func (bra *BlockReadAheader) WarmMempool(
 	var stats mempoolWarmupStats
 	var rounds int
 	var lastErr error
+	var systemCalls errgroup.Group
+	if dbg.ReadAhead {
+		systemCalls.Go(func() error { return bra.warmSystemCalls(kv.WithNonBlockingAcquire(ctx), db, config, child) })
+	}
 	for ctx.Err() == nil {
 		remaining := mempoolWarmupMaxTxs - seen.Cardinality()
 		rounds++
@@ -140,6 +204,7 @@ func (bra *BlockReadAheader) WarmMempool(
 		case <-ticker.C:
 		}
 	}
+	lastErr = firstFailure(lastErr, systemCalls.Wait())
 	logger.Debug("[mempool warmup] pass", "head", headHash, "rounds", rounds, "txs", seen.Cardinality(),
 		"accounts", stats.accounts, "slots", stats.slots, "branchPathsWalked", stats.branchPathsWalked, "branchReads", stats.branchReads,
 		"elapsed", time.Since(start), "cancelled", ctx.Err() != nil, "err", lastErr)
@@ -182,7 +247,7 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 			defer func() {
 				if err != nil {
 					seen.Remove(running)
-					if v3Paths != nil {
+					if v3Paths != nil && ctx.Err() == nil {
 						for plainKey := range stats[worker].branchPaths {
 							if v3Paths.walked.Add(plainKey) {
 								v3Paths.retry.Add(plainKey)

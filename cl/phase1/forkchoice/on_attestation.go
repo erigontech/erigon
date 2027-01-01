@@ -24,6 +24,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
+	"github.com/erigontech/erigon/cl/utils/threading"
 	"github.com/erigontech/erigon/common"
 )
 
@@ -119,6 +120,9 @@ func (f *ForkChoiceStore) HeadStateHasTargetShuffling(headState *state.CachingBe
 		return false
 	}
 	dependentSlot := computeShufflingDependentSlot(target.Epoch, f.beaconCfg.MinSeedLookahead, f.beaconCfg.SlotsPerEpoch)
+	// The anchor is the oldest block in the graph and all others descend from it, so they share every dependent block
+	// before it.
+	dependentSlot = max(dependentSlot, f.forkGraph.AnchorSlot())
 	targetDependentRoot := f.Ancestor(target.Root, dependentSlot).Root
 	if targetDependentRoot == (common.Hash{}) {
 		return false
@@ -170,7 +174,17 @@ type targetStateBuild struct {
 	err   error
 }
 
-func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+// CachedTargetCommittees returns the committees of target, or nil if they need a build first. It fails for a target that
+// this store would not build either.
+func (f *ForkChoiceStore) CachedTargetCommittees(target solid.Checkpoint) (TargetCommitteeView, error) {
+	cached, err := f.cachedTargetCheckpointState(target)
+	if cached == nil {
+		return nil, err
+	}
+	return cached.beaconCommittee, nil
+}
+
+func (f *ForkChoiceStore) cachedTargetCheckpointState(target solid.Checkpoint) (*checkpointState, error) {
 	header, ok := f.forkGraph.GetHeader(target.Root)
 	if !ok {
 		return nil, targetCheckpointUnavailable("target checkpoint block does not exist")
@@ -180,6 +194,13 @@ func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBu
 	}
 	if cached, ok := f.checkpointStates.Load(target); ok {
 		return cached.(*checkpointState), nil
+	}
+	return nil, nil
+}
+
+func (f *ForkChoiceStore) targetCheckpointState(target solid.Checkpoint, claimBuild func() bool) (*checkpointState, error) {
+	if cached, err := f.cachedTargetCheckpointState(target); cached != nil || err != nil {
+		return cached, err
 	}
 	f.targetStateBuildsMu.Lock()
 	if build, ok := f.targetStateBuilds[target]; ok {
@@ -308,11 +329,11 @@ func (f *ForkChoiceStore) getLatestMessage(validatorIndex uint64) (LatestMessage
 }
 
 func (f *ForkChoiceStore) isUnequivocating(validatorIndex uint64) bool {
-	return isEquivocating(f.equivocatingIndicies, validatorIndex)
+	return isBitSet(f.equivocatingIndicies, validatorIndex)
 }
 
-func isEquivocating(indices []byte, index uint64) bool {
-	return index/8 < uint64(len(indices)) && indices[index/8]&(1<<(index%8)) != 0
+func isBitSet(bitset []byte, i uint64) bool {
+	return i/8 < uint64(len(bitset)) && bitset[i/8]&(1<<(i%8)) != 0
 }
 
 func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
@@ -345,26 +366,62 @@ func (f *ForkChoiceStore) setUnequivocating(validatorIndex uint64) {
 func (f *ForkChoiceStore) updateLatestMessages(attestation *solid.Attestation, indices []uint64) {
 	data := attestation.Data
 	message := LatestMessage{Epoch: data.Target.Epoch, Slot: data.Slot, Root: data.BeaconBlockRoot, PayloadPresent: data.CommitteeIndex == 1}
-	slot := f.Slot()
-	tracker := f.fastConfirmation
-	if tracker != nil {
-		slot = tracker.voteSlot
-		if data.Slot >= slot {
-			tracker.queueVotes(message, indices)
-			return
-		}
+	if data.Slot >= f.slotStartsRunThrough {
+		f.queueVotes(message, indices)
+		return
 	}
-	gloas := f.prepareVoteUpdate(slot)
-	for _, index := range indices {
-		f.applyLatestMessage(index, message, gloas)
+	gloas := f.prepareVoteUpdate(f.slotStartsRunThrough)
+	// The filter only pays off when ParallelChunks can split the work.
+	var newer []bool
+	if len(indices) >= 2*threading.MinItemsPerChunk {
+		newer = f.findNewerVotes(message, indices, gloas)
+	}
+	for i, index := range indices {
+		if len(newer) == 0 || newer[i] {
+			f.applyLatestMessage(index, message, gloas)
+		}
 	}
 }
 
-func (t *fastConfirmationTracker) queueVotes(message LatestMessage, indices []uint64) {
-	pending := t.pendingVotes[message.Slot]
+// findNewerVotes reports, for each index, whether message would replace its latest vote. Most votes of a block
+// are already known from gossip, so this read-only filter runs in parallel. The caller must hold f.mu.
+func (f *ForkChoiceStore) findNewerVotes(message LatestMessage, indices []uint64, gloas bool) []bool {
+	newer := make([]bool, len(indices))
+	f.latestMessages.mu.RLock()
+	defer f.latestMessages.mu.RUnlock()
+	threading.ParallelChunks(len(indices), func(from, to int) {
+		for i := from; i < to; i++ {
+			if f.isUnequivocating(indices[i]) {
+				continue
+			}
+			previous, has := f.latestMessages.getRLocked(int(indices[i]))
+			newer[i] = isNewerVote(message, previous, has, gloas)
+		}
+	})
+	return newer
+}
+
+func isNewerVote(message, previous LatestMessage, has, gloas bool) bool {
+	if !has {
+		return true
+	}
+	if gloas {
+		return message.Slot > previous.Slot
+	}
+	return message.Epoch > previous.Epoch
+}
+
+func (f *ForkChoiceStore) queueVotes(message LatestMessage, indices []uint64) {
+	if f.pendingVotes == nil {
+		f.pendingVotes = make(map[uint64]map[uint64]LatestMessage)
+	}
+	pending := f.pendingVotes[message.Slot]
 	if pending == nil {
-		pending = make(map[uint64]LatestMessage)
-		t.pendingVotes[message.Slot] = pending
+		pending, f.drainedVotes = f.drainedVotes, nil
+		if pending == nil {
+			pending = make(map[uint64]LatestMessage)
+		}
+		f.pendingVotes[message.Slot] = pending
 	}
 	for _, index := range indices {
 		if _, exists := pending[index]; !exists {
@@ -374,19 +431,18 @@ func (t *fastConfirmationTracker) queueVotes(message LatestMessage, indices []ui
 }
 
 func (f *ForkChoiceStore) applyPendingVotes(currentSlot uint64) {
-	tracker := f.fastConfirmation
-	for tracker.voteSlot < currentSlot {
-		slot := tracker.voteSlot
-		tracker.voteSlot++
-		pending := tracker.pendingVotes[slot]
-		if len(pending) > 0 {
-			gloas := f.prepareVoteUpdate(tracker.voteSlot)
-			for index, message := range pending {
-				f.applyLatestMessage(index, message, gloas)
-			}
-		}
-		delete(tracker.pendingVotes, slot)
+	slot := currentSlot - 1
+	pending, ok := f.pendingVotes[slot]
+	if !ok {
+		return
 	}
+	gloas := f.prepareVoteUpdate(currentSlot)
+	for index, message := range pending {
+		f.applyLatestMessage(index, message, gloas)
+	}
+	delete(f.pendingVotes, slot)
+	clear(pending)
+	f.drainedVotes = pending
 }
 
 func (f *ForkChoiceStore) prepareVoteUpdate(slot uint64) bool {
@@ -402,15 +458,12 @@ func (f *ForkChoiceStore) applyLatestMessage(index uint64, message LatestMessage
 		return
 	}
 	previous, has := f.getLatestMessage(index)
+	if !isNewerVote(message, previous, has, gloas) {
+		return
+	}
 	if gloas {
-		if has && message.Slot <= previous.Slot {
-			return
-		}
 		message.Epoch = 0
 	} else {
-		if has && message.Epoch <= previous.Epoch {
-			return
-		}
 		message.PayloadPresent = false
 	}
 	f.setLatestMessage(index, message)

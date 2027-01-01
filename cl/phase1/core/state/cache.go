@@ -19,6 +19,8 @@ package state
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"errors"
+	"fmt"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -98,7 +100,7 @@ func (b *CachingBeaconState) SetPreviousStateRoot(root common.Hash) {
 	b.previousStateRoot = root
 }
 
-func (b *CachingBeaconState) _updateProposerIndex() (err error) {
+func (b *CachingBeaconState) _updateProposerIndex() error {
 	epoch := Epoch(b)
 
 	hash := sha256.New()
@@ -124,9 +126,13 @@ func (b *CachingBeaconState) _updateProposerIndex() (err error) {
 	// Write the seed to an array.
 	seedArray := [32]byte{}
 	copy(seedArray[:], seed)
-	b.proposerIndex = new(uint64)
-	*b.proposerIndex, err = shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
-	return
+	proposerIndex, err := shuffling.ComputeProposerIndex(b.BeaconState, indices, seedArray)
+	if err != nil {
+		b.proposerIndex = nil
+		return err
+	}
+	b.proposerIndex = &proposerIndex
+	return nil
 }
 
 // _initializeValidatorsPhase0 initializes the validators matching flags based on previous/current attestations
@@ -267,6 +273,9 @@ func (b *CachingBeaconState) initCaches() error {
 }
 
 func (b *CachingBeaconState) InitBeaconState() error {
+	if err := b.checkListLengths(); err != nil {
+		return err
+	}
 	b.rebuildPubkeyIndex()
 	return b.reinitCaches(nil)
 }
@@ -276,6 +285,9 @@ func (b *CachingBeaconState) InitBeaconState() error {
 // or does not call it. The state then shares the reference's registry chunks and pubkey index
 // where they match, and returns the number of shared chunks.
 func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingBeaconState))) (int, error) {
+	if err := b.checkListLengths(); err != nil {
+		return 0, err
+	}
 	var (
 		snapshot = solid.NewValidatorSet(0)
 		refBase  *pubkeyIndexBase
@@ -298,6 +310,27 @@ func (b *CachingBeaconState) InitBeaconStateSharing(view func(func(ref *CachingB
 	return shared, b.reinitCaches(nil)
 }
 
+func (b *CachingBeaconState) checkListLengths() error {
+	want := b.ValidatorLength()
+	check := func(name string, got int) error {
+		if got != want {
+			return fmt.Errorf("%s has length %d, validators have length %d", name, got, want)
+		}
+		return nil
+	}
+	if err := check("balances", b.Balances().Length()); err != nil {
+		return err
+	}
+	if b.Version() < clparams.AltairVersion {
+		return nil
+	}
+	return errors.Join(
+		check("previous_epoch_participation", b.PreviousEpochParticipation().Length()),
+		check("current_epoch_participation", b.CurrentEpochParticipation().Length()),
+		check("inactivity_scores", b.InactivityScores().Length()),
+	)
+}
+
 func (b *CachingBeaconState) rebuildPubkeyIndex() {
 	b.publicKeyIndices = newPubkeyIndex(b.ValidatorSet())
 }
@@ -313,7 +346,9 @@ func (b *CachingBeaconState) reinitCaches(totalActiveBalance *uint64) error {
 	if err := b.initCaches(); err != nil {
 		return err
 	}
-	if err := b._updateProposerIndex(); err != nil {
+	// A state with no active validators has no proposer. Leave the cache empty so
+	// GetBeaconProposerIndex reports the error, rather than failing to build the state.
+	if err := b._updateProposerIndex(); err != nil && !errors.Is(err, shuffling.ErrEmptyProposerIndices) {
 		return err
 	}
 	if b.Version() == clparams.Phase0Version {

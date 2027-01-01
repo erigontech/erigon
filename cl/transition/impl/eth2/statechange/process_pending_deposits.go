@@ -42,7 +42,7 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 		}
 		isValidatorExited := false
 		isValidatorWithdrawn := false
-		if vindex, exist := s.ValidatorIndexByPubkey(d.PubKey); exist {
+		if vindex, exist := s.ValidatorIndexByPubkey(d.PubKey[:]); exist {
 			validator := s.ValidatorSet().Get(int(vindex))
 			isValidatorExited = validator.ExitEpoch() < s.BeaconConfig().FarFutureEpoch
 			isValidatorWithdrawn = validator.WithdrawableEpoch() < nextEpoch
@@ -94,9 +94,12 @@ func ProcessPendingDeposits(s abstract.BeaconState) error {
 }
 
 func applyPendingDeposit(s abstract.BeaconState, d *solid.PendingDeposit) error {
-	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey)
+	vindex, exist := s.ValidatorIndexByPubkey(d.PubKey[:])
 	if !exist {
-		if s.Version().IsHezeLineage() && d.WithdrawalCredentials[0] == byte(s.BeaconConfig().BLSWithdrawalPrefixByte) {
+		// The gate is the slot of the deposit, not of the state, so branches that apply the same deposit
+		// on different sides of the fork assign the same validator indices.
+		if d.WithdrawalCredentials[0] == byte(s.BeaconConfig().BLSWithdrawalPrefixByte) &&
+			state.GetEpochAtSlot(s.BeaconConfig(), d.Slot) >= s.BeaconConfig().HezeForkEpoch {
 			return nil
 		}
 		if valid, _ := IsValidDepositSignature(&cltypes.DepositData{
