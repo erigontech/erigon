@@ -894,6 +894,28 @@ func TestAssemblerEvictsOldestBlock(t *testing.T) {
 	})
 }
 
+func TestAssemblerAddsColumnsToBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := newHarness(t)
+		h.start(2, 1)
+		h.send("a", testCells(1, 2)...)
+		h.send("a", testCells(2, 2)...)
+		synctest.Wait()
+		require.Equal(t, [][]uint64{{1}}, h.completedCalls(), "column 2 is not needed yet")
+		used := verifyBudgetBase + verifyBudgetPerCell*2 - h.blocks[testRoot].budget
+
+		dropped, ok := h.addBlock(testBlock(testRoot, 10, 2, 1, 2))
+		require.True(t, ok)
+		require.Zero(t, dropped)
+		require.True(t, h.isComplete(testRoot, 1))
+		require.Equal(t, verifyBudgetBase+verifyBudgetPerCell*4, h.blocks[testRoot].budget+used)
+		h.send("a", testCells(2, 2)...)
+		synctest.Wait()
+		require.Equal(t, [][]uint64{{1}, {2}}, h.completedCalls())
+		h.requireIdle()
+	})
+}
+
 func TestAssemblerReleasesDroppedBlocks(t *testing.T) {
 	for name, wait := range map[string]func(h *harness){
 		"waiting for a slot":      func(h *harness) { h.verifySlots <- struct{}{} },

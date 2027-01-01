@@ -112,9 +112,9 @@ type exchange struct {
 	peerFeedback   func(topic string, from peer.ID, kind pubsub.PeerFeedbackKind) error
 	peers          func() []peer.ID // all peers of pubsub
 
-	received    chan cellMessage
-	wake        chan struct{} // there is something in dirty or feedback
-	wakePending chan struct{} // there is something new in pending
+	received      chan cellMessage
+	wakePublisher chan struct{} // there is something in dirty or feedback
+	wakePending   chan struct{} // there is something new in pending
 
 	// mu is not held during calls to pubsub or nodeFuncs. Of the assembler, only addBlock is called with it.
 	mu           sync.Mutex
@@ -134,7 +134,7 @@ type exchangedBlock struct {
 	version clparams.StateVersion
 	needed  []uint64
 	// These fields are guarded by exchange.mu. The node requests missing cells when both are true.
-	imported  bool
+	imported  bool // only set by runPending
 	requested bool
 }
 
@@ -171,7 +171,7 @@ func newExchange(ctx context.Context, beacon *clparams.BeaconChainConfig, curren
 		maxMessageSize: sidecarSize(int(maxBlobs), int(maxBlobs)),
 		outbound:       newOutbound(),
 		received:       make(chan cellMessage, maxQueuedMessages),
-		wake:           make(chan struct{}, 1),
+		wakePublisher:  make(chan struct{}, 1),
 		wakePending:    make(chan struct{}, 1),
 		pending:        make(map[common.Hash]*pendingBlock),
 		blocks:         make(map[common.Hash]*exchangedBlock),
@@ -421,7 +421,7 @@ func (x *exchange) addFeedback(topic string, from peer.ID, kind pubsub.PeerFeedb
 	}
 	x.feedback = append(x.feedback, feedback{topic: topic, peer: from, kind: kind})
 	x.feedbackOf[from]++
-	x.wakePublisher()
+	wake(x.wakePublisher)
 }
 
 // markColumn publishes the column again, if its block is under assembly.
@@ -430,7 +430,7 @@ func (x *exchange) markColumn(ref columnRef) {
 	defer x.mu.Unlock()
 	if _, ok := x.blocks[ref.root]; ok {
 		x.dirty[ref] = struct{}{}
-		x.wakePublisher()
+		wake(x.wakePublisher)
 	}
 }
 
@@ -439,12 +439,12 @@ func (x *exchange) markBlock(root common.Hash, b *exchangedBlock) {
 	for _, column := range b.needed {
 		x.dirty[columnRef{root: root, column: column}] = struct{}{}
 	}
-	x.wakePublisher()
+	wake(x.wakePublisher)
 }
 
-func (x *exchange) wakePublisher() {
+func wake(ch chan struct{}) {
 	select {
-	case x.wake <- struct{}{}:
+	case ch <- struct{}{}:
 	default:
 	}
 }
@@ -459,7 +459,7 @@ func (x *exchange) runPublisher() {
 		case <-ticker.C:
 			x.outbound.closeLost(x.peers)
 			x.refresh()
-		case <-x.wake:
+		case <-x.wakePublisher:
 		}
 		// The set is emptied before the columns are read, so a change during the loop is published next time.
 		dirty, feedback := x.takeWork()
@@ -492,7 +492,7 @@ func (x *exchange) refresh() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	if len(x.pending) > 0 {
-		x.wakeRunPending()
+		wake(x.wakePending)
 	}
 	for root, b := range x.blocks {
 		if isRecent(b.slot, current) {
@@ -535,34 +535,33 @@ func (x *exchange) publish(ref columnRef) error {
 				if requestsPartial(id) {
 					cells = p.wantedCells(column)
 				}
-				var batch *outboundBatch
-				size := sidecarSize(len(column.cells), int(cells.Count()))
+				var message *outboundMessage
 				if cells.Count() > 0 {
-					batch = x.outbound.reserve(id, size)
+					message = x.outbound.reserve(id, metadata, sidecarSize(len(column.cells), int(cells.Count())))
 				}
 				action := partialmessages.PublishAction{EncodedPartsMetadata: metadata}
-				if batch == nil {
+				if message == nil {
 					cells = nil // above a limit, the next refresh tries again
 				} else {
 					// Always with the metadata: Lighthouse can drop cells of a peer whose metadata it does not know.
-					message, ok := encoded[string(cells)]
+					sidecar, ok := encoded[string(cells)]
 					if !ok {
-						if message, action.Err = column.encodeCells(cells); action.Err == nil {
-							encoded[string(cells)] = message
+						if sidecar, action.Err = column.encodeCells(cells); action.Err == nil {
+							encoded[string(cells)] = sidecar
 						}
 					}
-					action.EncodedPartialMessage = message
+					action.EncodedPartialMessage = sidecar
 				}
-				if batch == nil && !p.needsMetadata(column, have, time.Now()) {
+				if message == nil && !p.needsMetadata(column, have, time.Now()) {
 					continue
 				}
 				x.queued = false
 				next := yield(id, action)
 				if x.queued {
-					p.delivered(have, cells, batch, time.Now())
+					p.delivered(have, cells, message, time.Now())
 					sentCellsCounter.AddInt(int(cells.Count()))
-				} else if batch != nil { // the outbound queue was full, and the next refresh tries again
-					x.outbound.remove(id, size)
+				} else if message != nil { // the outbound queue was full, and the next refresh tries again
+					x.outbound.remove(id, metadata)
 				}
 				if !next {
 					return
@@ -624,8 +623,8 @@ func (t sendTracer) SendRPC(rpc *pubsub.RPC, _ peer.ID) {
 
 // SendRPCCompleted runs on the goroutine that writes to the peer. It can run before SendRPC for the same RPC.
 func (t sendTracer) SendRPCCompleted(rpc *pubsub.RPC, p peer.ID, _ time.Duration) {
-	if size := len(rpc.GetPartial().GetPartialMessage()); size > 0 {
-		t.outbound.remove(p, size)
+	if metadata := rpc.GetPartial().GetPartsMetadata(); len(metadata) > 0 {
+		t.outbound.remove(p, metadata)
 	}
 }
 

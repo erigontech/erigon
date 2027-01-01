@@ -21,7 +21,6 @@ import (
 	"maps"
 	"time"
 
-	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -53,17 +52,13 @@ func (x *exchange) requestColumns(root common.Hash, slot uint64) {
 	x.updatePending(root, &pendingBlock{slot: slot, requested: true})
 }
 
-// offerColumn takes an encoded full column that the node validated or built, so that peers can request its cells.
-func (x *exchange) offerColumn(encoded []byte, version clparams.StateVersion) error {
-	sidecar := &cltypes.DataColumnSidecar{}
-	if err := sidecar.DecodeSSZ(encoded, int(version)); err != nil {
-		return err
-	}
+// offerColumn takes a full column that the node validated or built, so that peers can request its cells. The sidecar must
+// not change afterwards.
+func (x *exchange) offerColumn(sidecar *cltypes.DataColumnSidecar) {
 	x.updatePending(sidecar.BeaconBlockRoot, &pendingBlock{
 		slot:    sidecar.Slot,
 		columns: map[uint64]*cltypes.DataColumnSidecar{sidecar.Index: sidecar},
 	})
-	return nil
 }
 
 func (x *exchange) updatePending(root common.Hash, news *pendingBlock) {
@@ -73,7 +68,7 @@ func (x *exchange) updatePending(root common.Hash, news *pendingBlock) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	x.mergePending(root, news)
-	x.wakeRunPending()
+	wake(x.wakePending)
 }
 
 // mergePending is called with the lock. If there are too many blocks, it drops the oldest one.
@@ -99,13 +94,6 @@ func (x *exchange) mergePending(root common.Hash, news *pendingBlock) {
 		return
 	}
 	maps.Copy(p.columns, news.columns)
-}
-
-func (x *exchange) wakeRunPending() {
-	select {
-	case x.wakePending <- struct{}{}:
-	default:
-	}
 }
 
 func (x *exchange) runPending() {
@@ -135,7 +123,8 @@ func (x *exchange) takePending() map[common.Hash]*pendingBlock {
 
 // handlePending returns false if it has to be called again later.
 func (x *exchange) handlePending(root common.Hash, p *pendingBlock) bool {
-	if x.knownBlock(root) == nil {
+	// The import of an own block can add columns.
+	if b := x.knownBlock(root); b == nil || p.imported && !b.imported {
 		info, imported, err := x.node.block(root)
 		if errors.Is(err, errUnknownBlock) || err == nil && imported && !p.imported {
 			return false // the import can still change which columns the node needs
@@ -155,7 +144,8 @@ func (x *exchange) handlePending(root common.Hash, p *pendingBlock) bool {
 	return true
 }
 
-// startAssembly returns false if the block is too old or has no columns to exchange.
+// startAssembly also adds new columns to a block under assembly. It returns false if the block is too old or has no columns
+// to exchange.
 func (x *exchange) startAssembly(info blockInfo) bool {
 	if !x.isRecent(info.slot) {
 		return false
@@ -167,7 +157,8 @@ func (x *exchange) startAssembly(info blockInfo) bool {
 		return false
 	}
 	delete(x.blocks, dropped)
-	x.blocks[info.root] = &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed}
+	old := x.blocks[info.root]
+	x.blocks[info.root] = &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed, requested: old != nil && old.requested}
 	return true
 }
 
