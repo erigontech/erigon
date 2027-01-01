@@ -558,8 +558,17 @@ func (t *jsTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, 
 	}
 }
 
-// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error
+// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error.
+// The error that stopped the trace wins over an error of 'result', which often follows from it.
 func (t *jsTracer) GetResult() (json.RawMessage, error) {
+	encoded, err := t.encodeResult()
+	if t.err != nil {
+		return encoded, plainError(t.vm, t.err)
+	}
+	return encoded, err
+}
+
+func (t *jsTracer) encodeResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
@@ -573,7 +582,7 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, plainError(t.vm, err)
 	}
-	return json.RawMessage(encoded), plainError(t.vm, t.err)
+	return json.RawMessage(encoded), nil
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
@@ -608,9 +617,7 @@ func (t *jsTracer) Stop(err error) {
 	t.vm.Interrupt(err)
 }
 
-// onError is called anytime the running JS code is interrupted
-// and returns an error. It in turn pings the EVM to cancel its
-// execution.
+// onError records err: later hooks skip, and GetResult returns it.
 func (t *jsTracer) onError(context string, err error) {
 	t.err = wrapError(t.vm, context, err)
 }

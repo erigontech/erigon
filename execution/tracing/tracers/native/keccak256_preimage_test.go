@@ -75,6 +75,7 @@ func TestKeccak256PreimageTracer(t *testing.T) {
 		{"pads more than 1 MiB", "621000015f2000", 100_000, nil},
 		{"one byte more than 1 MiB past the end of memory", "6001621000012000", 100_000, [][]byte{{0}}},
 		{"offset from 2^63", "600167ffffffffffffffff2000", 100_000, nil},
+		{"empty at offset 2^63", "5f6780000000000000002000", 100_000, [][]byte{{}}},
 		{"offset plus size overflows int64", "6740000000000000006740000000000000002000", 100_000, nil},
 		{"operands are cut to 64 bits", "60007f01000000000000000000000000000000000000000000000000000000000000002000", 100_000, [][]byte{{}}},
 	} {

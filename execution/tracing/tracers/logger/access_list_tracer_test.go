@@ -312,3 +312,14 @@ func TestAccessListTracerSeedNewTracesOpcodes(t *testing.T) {
 	require.True(t, seeded.UsedBeforeCreation(addr))
 	require.Empty(t, seeded.CreatedContracts())
 }
+
+func TestAccessListTracerSkipsAFaultedCreate2(t *testing.T) {
+	tracer := NewAccessListTracer(nil, nil, nil)
+	scope := &testOpContext{
+		address: accounts.InternAddress(addr),
+		// salt, size, offset, value: 1 byte of init code 2 MiB past the empty memory
+		stack: []uint256.Int{{}, *uint256.NewInt(1), *uint256.NewInt(2 << 20), {}},
+	}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE2), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, vm.ErrOutOfGas)
+	require.Empty(t, tracer.CreatedContracts())
+}
