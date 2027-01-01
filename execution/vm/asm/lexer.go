@@ -253,11 +253,10 @@ func lexLabel(l *lexer) stateFn {
 func lexInsideString(l *lexer) stateFn {
 	if l.acceptRunUntil('"') {
 		l.emit(stringValue)
-	} else {
-		l.emit(invalidStatement)
+		return lexLine
 	}
-
-	return lexLine
+	l.emit(invalidStatement)
+	return nil
 }
 
 func lexNumber(l *lexer) stateFn {

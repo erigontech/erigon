@@ -66,6 +66,10 @@ func TestCompiler(t *testing.T) {
 `,
 			output: "6300000006565b",
 		},
+		{
+			input:  "push \"abc\"\n",
+			output: "62616263",
+		},
 	}
 	for _, test := range tests {
 		ch := Lex([]byte(test.input), false)
@@ -101,20 +105,33 @@ func TestCompilerRejectsUnknownOpcode(t *testing.T) {
 
 func TestCompilerRejectsUnknownCharacter(t *testing.T) {
 	t.Parallel()
-	for _, src := range []string{
-		"push 1\n# comment\npush 2\n",
-		"push 1\n; comment\npush 2\n",
-		"push 1\nadd\n,\npush 2\n",
-		"push 1\n\"unterminated",
-		"\ufeffpush 1\n",
-		"push 1\n\x00push 2\n",
-		"push 1\n;",
-		";",
+	const (
+		atLineStart = ", expected label definition or element"
+		atLineEnd   = ", expected end of line"
+		atOperand   = ", expected number, string or label"
+	)
+	for _, test := range []struct {
+		src, err string
+	}{
+		{"push 1\n# comment\npush 2\n", "1 syntax error: unexpected #" + atLineStart},
+		{"push 1\n; comment\npush 2\n", "1 syntax error: unexpected ;" + atLineStart},
+		{"push 1\nadd\n,\npush 2\n", "2 syntax error: unexpected ," + atLineStart},
+		{"push 1\n\"unterminated", "1 syntax error: unexpected \"unterminated" + atLineStart},
+		{"\ufeffpush 1\n", "0 syntax error: unexpected \ufeff" + atLineStart},
+		{"push 1\n\x00push 2\n", "1 syntax error: unexpected \x00" + atLineStart},
+		{"push 1\n;", "1 syntax error: unexpected ;" + atLineStart},
+		{";", "0 syntax error: unexpected ;" + atLineStart},
+		{"add ,\n", "0 syntax error: unexpected ," + atLineEnd},
+		{"push ,\n", "0 syntax error: unexpected ," + atOperand},
+		{"jump ,\n", "0 syntax error: unexpected ," + atOperand},
+		{"push \"abc\n", "0 syntax error: unexpected \"abc\n" + atOperand},
+		{"push \"a\x00b\"\n", "0 syntax error: unexpected \"a\x00" + atOperand},
 	} {
 		c := NewCompiler(false)
-		c.Feed(Lex([]byte(src), false))
-		if output, errs := c.Compile(); len(errs) == 0 {
-			t.Errorf("expected compilation error for %q, got bytecode %q", src, output)
+		c.Feed(Lex([]byte(test.src), false))
+		output, errs := c.Compile()
+		if len(errs) != 1 || errs[0].Error() != test.err {
+			t.Errorf("%q: got bytecode %q and %d errors %q, want one error %q", test.src, output, len(errs), errs, test.err)
 		}
 	}
 }

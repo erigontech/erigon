@@ -133,6 +133,10 @@ func (c *Compiler) next() token {
 // "push 1", "jump @label".
 func (c *Compiler) compileLine() error {
 	n := c.next()
+	// A line that failed can end on eof, and it already has its error.
+	if n.typ == eof {
+		return nil
+	}
 	if n.typ != lineStart {
 		return compileErr(n, n.typ.String(), lineStart.String())
 	}
