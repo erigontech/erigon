@@ -319,6 +319,26 @@ func TestEmitBALFeedReturnsBaseReadError(t *testing.T) {
 	require.ErrorIs(t, cc.emitBALFeed(view, list, hashBALKeys(list), -1, math.MaxUint32), boom)
 }
 
+// The shadow-mode incremental path calls initTouched between the BAL folds of a block.
+func TestBALFeedKeepsDestructIndexAcrossInitTouched(t *testing.T) {
+	addr := accounts.InternAddress(common.Address{19: 1})
+	ver := state.Version{TxIndex: 1}
+	vm := state.NewVersionMap(nil)
+	vm.FlushWrites(newWS().selfDestruct(addr, ver, true).bal(addr, ver, *uint256.NewInt(3)).build(), true)
+	list := types.BlockAccessList{{Address: addr.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(3)}}}}
+	keys := hashBALKeys(list)
+	fold := func(cc *commitmentCalculator, after int64) commitment.Update {
+		require.NoError(t, cc.emitBALFeed(vm.View(3, nil), list, keys, after, math.MaxUint32))
+		require.Len(t, cc.feed.Accounts, 1)
+		return *cc.feed.Accounts[0].Update
+	}
+
+	cc := &commitmentCalculator{branchPrefetch: newPrefetchRecords()}
+	require.True(t, fold(cc, -1).DeleteStorageSubtree)
+	cc.initTouched()
+	require.False(t, fold(cc, 0).DeleteStorageSubtree, "a later fold must not wipe the storage the first fold already reset")
+}
+
 func TestAccumulateTouchedQueuesSlotWithoutBAL(t *testing.T) {
 	var addr common.Address
 	addr[0] = 1

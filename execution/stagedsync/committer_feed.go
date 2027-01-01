@@ -117,9 +117,7 @@ func (f *feedBuffer) appendSlot(view *state.VersionMapView, addr accounts.Addres
 // emitBALFeed is accumulateBAL(list, afterTxIndex, maxTxIndex) followed by
 // emitTouchedFeed, walking the BAL once with its keys hashed beforehand.
 func (cc *commitmentCalculator) emitBALFeed(view *state.VersionMapView, list types.BlockAccessList, keys *balKeys, afterTxIndex int64, maxTxIndex uint32) error {
-	if cc.wipedAt == nil {
-		cc.wipedAt = map[accounts.Address]int{}
-	}
+	cc.initTouched()
 	f := &cc.feed
 	// The feed points into updates, slots and values, so none of them may grow while it is built.
 	f.Accounts = slices.Grow(f.Accounts[:0], keys.changed)
