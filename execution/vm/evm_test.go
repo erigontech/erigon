@@ -1092,6 +1092,12 @@ func TestStaticCallTouch(t *testing.T) {
 		bal, ok := writes.GetBalance(empty)
 		require.True(t, ok && bal.Deletes())
 	})
+	t.Run("absent account is not read", func(t *testing.T) {
+		ts, _ := run(t, absent, false)
+		reads := ts.Reads()
+		_, read := reads.GetAddress(absent)
+		require.False(t, read)
+	})
 	t.Run("account with code is not touched", func(t *testing.T) {
 		ts, _ := run(t, contract, false)
 		reads := ts.Reads()
