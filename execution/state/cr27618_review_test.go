@@ -3,11 +3,14 @@ package state
 import (
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -55,6 +58,54 @@ func TestCR27618CreateMissHasUnknownVersion(t *testing.T) {
 	_, res, ok := vm.ReadCreateContract(addr, 2)
 	require.False(t, ok)
 	require.Equal(t, UnknownDep, res.DepIdx())
+}
+
+func TestCR27618EqualFlushOverSeedOfARevivedAccount(t *testing.T) {
+	old := dbg.AssertEnabled
+	dbg.AssertEnabled = true
+	defer func() { dbg.AssertEnabled = old }()
+
+	x, y := accounts.InternAddress(common.HexToAddress("0xa0")), accounts.InternAddress(common.HexToAddress("0xa1"))
+	five := accounts.NewAccount()
+	five.Balance = *uint256.NewInt(5)
+	reader := &accountStateReader{accounts: map[accounts.Address]*accounts.Account{x: &five}}
+	vm := NewVersionMap(types.BlockAccessList{
+		{Address: x.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1}, {Index: 3, Value: *uint256.NewInt(2)}}},
+		{Address: y.Value(), BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(5)}}},
+	})
+	vm.InitStamps(3)
+	vm.SeedAddresses()
+	require.NoError(t, vm.SeedEmptyRemovals(true, false, reader))
+	flush := func(ts *TransactionState, txIdx int) {
+		ts.EndTransaction()
+		writes := finalizedWrites(t, ts, amsterdamRules)
+		vm.RaiseFrontier(Version{TxIndex: txIdx})
+		vm.FlushWrites(writes, false)
+	}
+
+	tx0 := NewWithVersionMap(reader, vm)
+	defer tx0.Close()
+	tx0.WithTxContext(1, 0)
+	require.NoError(t, tx0.CreateAccount(x, true))
+	require.NoError(t, tx0.SetNonce(x, 1, 0))
+	bal, err := tx0.GetBalance(x)
+	require.NoError(t, err)
+	require.NoError(t, tx0.SubBalance(x, bal, 0))
+	require.NoError(t, tx0.AddBalance(y, bal, 0))
+	_, err = tx0.Selfdestruct(x, true)
+	require.NoError(t, err)
+	flush(tx0, 0)
+
+	tx2 := NewWithVersionMap(reader, vm)
+	defer tx2.Close()
+	tx2.WithTxContext(1, 2)
+	exists, err := tx2.Exist(x)
+	require.NoError(t, err)
+	if !exists {
+		require.NoError(t, tx2.CreateAccount(x, false))
+	}
+	require.NoError(t, tx2.AddBalance(x, *uint256.NewInt(2), 0))
+	require.NotPanics(t, func() { flush(tx2, 2) })
 }
 
 func TestCR27618SupersededBitSurvivesMark(t *testing.T) {

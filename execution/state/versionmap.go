@@ -2001,7 +2001,7 @@ func flushCell[T any](vm *VersionMap, e *AccountEntry, cells *cellStore[T], addr
 	// seed violation for block validation to reject; an intermediate estimate may carry a not-yet-
 	// final value, so only the complete flush marks a violation. A seed-bound write that an estimate
 	// flush dropped here reaches Done through markCell, which records the same divergence.
-	if ci, ok := cells.Get(vw.Version.TxIndex); ok && ci.seeded() && !eq(ci.Value, vw.Val) {
+	if ci, ok := cells.Get(vw.Version.TxIndex); ok && ci.seeded() && (flag != FlagDone || !eq(ci.Value, vw.Val)) {
 		if flag == FlagDone {
 			vm.markSeedViolation(addr, path, vw.Version.TxIndex)
 		}
