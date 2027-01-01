@@ -253,6 +253,7 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 var frontierWaitSystem = dbg.EnvBool("FRONTIER_WAIT_SYSTEM", false)
 var frontierLog = dbg.EnvBool("FRONTIER_LOG", false)
+var frontierBAL = dbg.EnvBool("FRONTIER_BAL", false)
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
@@ -293,7 +294,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
-	result.StartedAtFrontier = finalExec && !be.blockState.HasBAL
+	result.StartedAtFrontier = finalExec && (frontierBAL || !be.blockState.HasBAL)
 	return pt.afterRun(p, result, finalExec)
 }
 
