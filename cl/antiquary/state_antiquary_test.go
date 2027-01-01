@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -262,6 +263,61 @@ func TestLoopStatesReconstructsFinalizedSlot(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond)
 	require.NoError(t, viewErr)
 	require.Equal(t, finalized, progress)
+}
+
+type failingBeginRoDB struct {
+	kv.RwDB
+	reads  int
+	failAt int
+	err    error
+}
+
+func (d *failingBeginRoDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	d.reads++
+	if d.reads == d.failAt {
+		return nil, d.err
+	}
+	return d.RwDB.BeginRo(ctx)
+}
+
+func TestLoopStatesCancelDuringRetryDelay(t *testing.T) {
+	_, _, postState := tests.GetCapellaRandom()
+	db := &failingBeginRoDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB), failAt: 3, err: errors.New("injected state read failure")}
+	syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	require.NoError(t, syncedData.OnHeadState(postState))
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, syncedData, log.New(), true, true, true, false, 0, nil, nil)
+	a.sn = &freezeblocks.CaplinSnapshots{}
+	a.backfilled.Store(true)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			a.loopStates(ctx)
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHighestFinalized(tx, 1)
+		}))
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, db.failAt, db.reads)
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("state loop did not exit during the retry delay")
+		}
+		require.Equal(t, 150*time.Millisecond, time.Since(start))
+	})
 }
 
 func TestIncrementToFinalizedOverAMissedEpochStart(t *testing.T) {

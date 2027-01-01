@@ -152,13 +152,9 @@ func OpenCaplinDatabase(ctx context.Context,
 			return kv.ChaindataTablesCfg
 		}).MustOpen()
 
-	tx, err := db.BeginRw(ctx)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	defer tx.Rollback()
-
-	if err := tx.Commit(); err != nil {
+	if err := db.Update(ctx, func(kv.RwTx) error { return nil }); err != nil {
+		db.Close()
+		blobDB.Close()
 		return nil, nil, nil, err
 	}
 	blobStorage := blob_storage.OpenBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
@@ -552,7 +548,6 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	// Join maintenance before closing the databases it uses.
 	writer.closeDBs = closeDBs
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork

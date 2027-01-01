@@ -42,6 +42,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
@@ -56,13 +57,21 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
@@ -820,31 +829,55 @@ func TestRunCaplinServiceWriterLock(t *testing.T) {
 
 func TestSnapshotWriterStopHoldsCaplinLockUntilWriterReturns(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
+	segment, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, 1000))
+	require.True(t, ok)
+	compressor, err := seg.NewCompressor(t.Context(), t.Name(), segment.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer compressor.Close()
+	for range 1000 {
+		require.NoError(t, compressor.AddWord(nil))
+	}
+	require.NoError(t, compressor.Compress())
+
 	synctest.Test(t, func(t *testing.T) {
-		canceled, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+		defer sn.Close()
+		started, canceled, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		sn.SetIndexBuilder(snaptype.BeaconBlocks, snaptype.IndexBuilderFunc(func(ctx context.Context, _ snaptype.FileInfo, _ uint32, _ *chain.Config, _ string, _ *background.Progress, _ log.Lvl, _ log.Logger) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return ctx.Err()
+		}))
+
+		ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
+		require.NoError(t, err)
+		antiq := antiquary.NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, true, false, true, 0, nil, nil)
+		var loopErr error
+		writer.Go(func() { loopErr = antiq.Loop() })
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			close(release)
+			writer.close()
+			require.FailNow(t, "antiquary did not start the index builder")
+		}
+
 		go func() {
 			defer close(stopped)
-			ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
-			if !assert.NoError(t, err) {
-				return
-			}
-			defer writer.close()
-			writer.Go(func() {
-				<-ctx.Done()
-				close(canceled)
-				<-release
-			})
+			writer.close()
 		}()
 		synctest.Wait()
-
 		select {
 		case <-canceled:
 		default:
-			assert.Fail(t, "shutdown did not cancel the snapshot writer")
+			assert.Fail(t, "shutdown did not cancel the index builder")
 		}
 		select {
 		case <-stopped:
-			assert.Fail(t, "shutdown returned while the snapshot writer was running")
+			assert.Fail(t, "shutdown returned while the index builder was running")
 		default:
 		}
 		unlock, err := dirs.TryCaplinFlock()
@@ -855,6 +888,7 @@ func TestSnapshotWriterStopHoldsCaplinLockUntilWriterReturns(t *testing.T) {
 
 		close(release)
 		<-stopped
+		assert.ErrorIs(t, loopErr, context.Canceled)
 		unlock, err = dirs.TryCaplinFlock()
 		require.NoError(t, err)
 		unlock()
