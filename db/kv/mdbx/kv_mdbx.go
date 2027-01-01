@@ -777,15 +777,23 @@ func (db *MdbxKV) Close() {
 	}
 	db.drainRoTxPool()
 
+	// libmdbx does not sync the data file of an unlinked DB on close. Windows cannot unlink an open file.
+	removeBeforeClose := db.opts.autoRemove && runtime.GOOS != "windows"
+	if removeBeforeClose {
+		db.removeFiles()
+	}
 	if db.env != nil {
 		db.env.Close()
 		db.env = nil
 	}
+	if db.opts.autoRemove && !removeBeforeClose {
+		db.removeFiles()
+	}
+}
 
-	if db.opts.autoRemove {
-		if err := dir.RemoveAll(db.opts.path); err != nil {
-			db.log.Warn("failed to remove in-mem db file", "err", err)
-		}
+func (db *MdbxKV) removeFiles() {
+	if err := dir.RemoveAll(db.opts.path); err != nil {
+		db.log.Warn("failed to remove in-mem db file", "err", err)
 	}
 }
 
