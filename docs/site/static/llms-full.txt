@@ -6754,7 +6754,7 @@ curl -s --data '{"jsonrpc":"2.0","method":"debug_storageRangeAt","params":["0xd3
 
 | Type | Description |
 | --- | --- |
-| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}` |
+| Object | `storage`: map from the keccak256 hash of each slot to `{key, value}`. `nextKey`: the slot where the next page starts, or `null` on the last page. By default slots are ordered by the slot itself; with `--rpc.gethcompat` they are ordered by their hash, as in Geth, and `keyStart` and `nextKey` refer to that order. An unknown block hash returns `{"storage": null, "nextKey": null}`; a block number above the head returns a `block not found` error |
 
 ### Tracing methods
 
