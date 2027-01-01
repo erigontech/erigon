@@ -966,6 +966,24 @@ func TestExchangeServesOwnBlockBeforeImport(t *testing.T) {
 	})
 }
 
+func TestExchangeKeepsEarlyAnswerForOwnBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		n := newTestNetwork(t)
+		a, b := n.add("a", 1, 2), n.add("b", 1, 2)
+		n.connect(a, b)
+		a.published = a.imported
+		a.imported = make(map[common.Hash]blockInfo)
+		a.offer(testColumn(1))
+		require.NotNil(t, a.knownBlock(testRoot))
+		a.requestColumns(testRoot, testSlot) // the execution client answered before the import
+		synctest.Wait()
+		require.False(t, a.told(2, "b"))
+		a.addBlock(testRoot, testSlot)
+		synctest.Wait()
+		require.True(t, a.told(2, "b"), "the node does not wait again")
+	})
+}
+
 func TestExchangeLimitsPendingBlocks(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
