@@ -434,7 +434,7 @@ blockLoop:
 		}
 		for _, l := range res.Logs {
 			if api.getLogsMaxResults != 0 && len(logs) >= api.getLogsMaxResults {
-				return nil, fmt.Errorf("%s: %d", errExceedLogResults, api.getLogsMaxResults)
+				return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("%s: %d", errExceedLogResults, api.getLogsMaxResults)}
 			}
 			logs = append(logs, l)
 		}

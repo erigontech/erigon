@@ -711,8 +711,8 @@ func TestOverlayGetLogsRangePastHead(t *testing.T) {
 	require.EqualError(t, err, "block not found: 10")
 }
 
-// TestOverlayGetLogsRangeErrorsAreInvalidParams checks that a reversed range and a range over
-// --rpc.blockrange.limit return -32602, as in eth_getLogs.
+// TestOverlayGetLogsRangeErrorsAreInvalidParams checks that a reversed range, a range over
+// --rpc.blockrange.limit and a result over --rpc.logs.maxresults return -32602, as in eth_getLogs.
 func TestOverlayGetLogsRangeErrorsAreInvalidParams(t *testing.T) {
 	setup, crit := newOverlayGetLogsSingleLogSetup(t)
 
@@ -727,6 +727,13 @@ func TestOverlayGetLogsRangeErrorsAreInvalidParams(t *testing.T) {
 	overLimit.FromBlock, overLimit.ToBlock = big.NewInt(1), big.NewInt(3)
 	_, err = setup.api.GetLogs(setup.m.Ctx, overLimit, nil, nil)
 	require.ErrorContains(t, err, errExceedBlockRange)
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+
+	setup.api.getLogsMaxResults = 1
+	twoLogs := hexutil.Bytes{byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0), byte(vm.PUSH1), 0x00, byte(vm.PUSH1), 0x00, byte(vm.LOG0)}
+	overrides := ethapi.StateOverrides{accounts.InternAddress(crit.Addresses[0]): {Code: &twoLogs}}
+	_, err = setup.api.GetLogs(setup.m.Ctx, crit, &overrides, setup.rules)
+	require.ErrorContains(t, err, errExceedLogResults)
 	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
 }
 
