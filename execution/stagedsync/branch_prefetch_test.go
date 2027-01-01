@@ -280,27 +280,31 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 		hasFirstBlock:  true,
 		firstBlockNum:  100,
 	}
-	sender, storageOnly, readOnly := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}
-	slotA, slotB := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2})
+	sender, storageOnly, readOnly, storageToo := common.Address{19: 1}, common.Address{19: 2}, common.Address{19: 3}, common.Address{19: 4}
+	slotA, slotB, slotC := accounts.InternKey(common.Hash{31: 1}), accounts.InternKey(common.Hash{31: 2}), accounts.InternKey(common.Hash{31: 3})
 	change := []*types.StorageChange{{Index: 1, Value: *uint256.NewInt(7)}}
 	bal := types.BlockAccessList{
 		{Address: sender, BalanceChanges: []*types.BalanceChange{{Index: 1, Value: *uint256.NewInt(1)}}, NonceChanges: []*types.NonceChange{{Index: 1, Value: 2}}},
 		{Address: storageOnly, StorageChanges: []types.SlotChanges{{Changes: change}, {Slot: slotA, Changes: change}, {Slot: slotB, Changes: change}}},
 		{Address: readOnly, StorageReads: []common.Hash{slotA.Value()}},
+		{Address: storageToo, StorageChanges: []types.SlotChanges{{Slot: slotC, Changes: change}}},
 	}
 
 	cc.handleBlockRequest(context.Background(), &blockRequest{blockNum: 5, bal: bal})
 
 	hash := keccak.Sum256
-	zero, sa, sb := accounts.NilKey.Value(), slotA.Value(), slotB.Value()
+	zero, sa, sb, sc := accounts.NilKey.Value(), slotA.Value(), slotB.Value(), slotC.Value()
 	account, storage := hash(sender[:]), hash(storageOnly[:])
-	z, a, b := hash(zero[:]), hash(sa[:]), hash(sb[:])
+	storageTooHash := hash(storageToo[:])
+	z, a, b, c := hash(zero[:]), hash(sa[:]), hash(sb[:]), hash(sc[:])
 	want := []prefetchItem{
 		prefetchKey(account[:], nil),
 		prefetchKey(storage[:], nil),
 		prefetchKey(storage[:], z[:]),
 		prefetchKey(storage[:], a[:]),
 		prefetchKey(storage[:], b[:]),
+		prefetchKey(storageTooHash[:], nil),
+		prefetchKey(storageTooHash[:], c[:]),
 	}
 	var got []prefetchItem
 	for len(p.work) > 0 {
@@ -310,6 +314,7 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 }
 
 func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	defer func(v bool) { dbg.BALDrivenCommitment = v }(dbg.BALDrivenCommitment)
 	defer func(v bool) { dbg.IgnoreBAL = v }(dbg.IgnoreBAL)
@@ -473,6 +478,7 @@ func TestBranchPrefetcherDoesNotCacheSmallQueue(t *testing.T) {
 }
 
 func TestBranchPrefetcherReusesTheQueueOfAClosedOne(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	spareQueue := make(chan chan prefetchItem, 1)
 	first := newBranchPrefetcher(context.Background(), nil, spareQueue)
 	queue := first.work
@@ -519,4 +525,32 @@ func TestBranchPrefetcherHandsOffItsQueueOnlyAfterItsWorkersStop(t *testing.T) {
 	<-closed
 	queue := <-spareQueue
 	require.Zero(t, len(queue), "the handed-off queue must be drained")
+}
+
+func TestBranchPrefetcherStartsNoWorkerWithOneP(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	db := &blockingPrefetchDB{started: make(chan struct{}, 1), release: make(chan struct{})}
+	p := newBranchPrefetcher(context.Background(), db, make(chan chan prefetchItem, 1))
+	account := common.Hash{1}
+	p.add(prefetchKey(account[:], nil))
+	require.Never(t, func() bool { return len(db.started) > 0 }, 50*time.Millisecond, time.Millisecond,
+		"with one P a prefetch cannot overlap the fold, so no worker may read")
+	close(db.release)
+	p.close()
+}
+
+func TestBranchPrefetchQueuesAndReadsNothingWithOneP(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	t.Cleanup(statecfg.SetCommitmentV3(true))
+	ctx := t.Context()
+	db, _, doms := setupStepTest(t)
+	cc, err := newCommitmentCalculator(ctx, ctx, doms, db, &chain.Config{}, "test", log.New(), false, 0, make(chan applyResult), nil, make(chan commitmentResult, 1), state.NewLayeredDomainReader(doms, nil, nil), nil, nil)
+	require.NoError(t, err)
+	defer cc.Stop()
+	require.NotNil(t, cc.branchPrefetch, "the fold still takes the feed")
+
+	cc.queueBranch(make([]byte, 32), nil)
+	require.Zero(t, len(cc.branchPrefetch.work), "nothing drains the queue")
+	require.Zero(t, cc.branchPrefetch.dropped.Load())
+	require.Nil(t, cc.asOfReader.prefetched, "a branch read must not look up records nobody fills")
 }

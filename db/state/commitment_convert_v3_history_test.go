@@ -55,6 +55,7 @@ import (
 	commitmentconvert "github.com/erigontech/erigon/execution/commitment/convert"
 	"github.com/erigontech/erigon/execution/commitment/nibbles"
 	"github.com/erigontech/erigon/execution/commitment/v2/branch"
+	"github.com/erigontech/erigon/execution/commitment/v3"
 	"github.com/erigontech/erigon/execution/types/accounts"
 )
 
@@ -419,6 +420,35 @@ func TestVerifyCommitmentV3_RejectsOrphanInLastGroup(t *testing.T) {
 	require.NoError(t, state.VerifyCommitmentV3(t.Context(), agg, []uint64{clean, clean, clean}, false, log.New()))
 	err := state.VerifyCommitmentV3(t.Context(), agg, []uint64{clean, clean, clean, orphanTx}, false, log.New())
 	require.ErrorContains(t, err, "orphan records")
+}
+
+func TestVerifyCommitmentV3_LateHistoryRoot(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	db, agg, _ := testDbAggregatorWithCommitmentHistory(t, 10, 4)
+	runOrchestrator(t, db, state.ConvertOpts{TargetV3: true})
+	dirs := agg.Dirs()
+	files, err := filepath.Glob(filepath.Join(dirs.SnapHistory, "v3.*-commitment.*.v"))
+	require.NoError(t, err)
+	require.NotEmpty(t, files)
+	path := files[len(files)-1]
+	cfg := agg.Cfg(kv.CommitmentDomain).Hist
+	pairs := readCommitmentHistoryValues(t, path, cfg)
+	root := v3.NodeKey(v3.PlaneAccount, nil, nil, nil)
+	var asOf uint64
+	for _, pair := range slices.Backward(pairs) {
+		if bytes.Equal(pair.key[8:], root) && len(pair.value) > 0 {
+			asOf = binary.BigEndian.Uint64(pair.key)
+			pair.value[len(pair.value)-1] ^= 1
+			break
+		}
+	}
+	require.NotZero(t, asOf)
+	require.NoError(t, state.VerifyCommitmentV3(t.Context(), agg, []uint64{asOf}, false, log.New()))
+	agg.CloseFilesNoReopen()
+	rewriteCommitmentHistoryV3(t, dirs, path, pairs, cfg)
+	require.NoError(t, agg.ReloadFiles())
+	err = state.VerifyCommitmentV3(t.Context(), agg, []uint64{asOf}, false, log.New())
+	require.ErrorContains(t, err, fmt.Sprintf("as of txNum %d: records fold to root", asOf))
 }
 
 func TestVerifyCommitmentV3_HistoryFlagFromAggregator(t *testing.T) {

@@ -17,7 +17,11 @@
 package rawdb_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"runtime"
 	"testing"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -107,4 +111,42 @@ func TestWriteGenesisDoesNotMutateSpec(t *testing.T) {
 	require.NoError(t, rawdb.WriteGenesisIfNotExist(tx, spec))
 
 	require.Nil(t, spec.Difficulty)
+}
+
+// txScopedGetter hands out a fresh buffer per GetOne, as a database page that is valid only inside its transaction.
+type txScopedGetter struct {
+	kv.Getter
+	val  []byte
+	last weak.Pointer[byte]
+}
+
+func (g *txScopedGetter) GetOne(string, []byte) ([]byte, error) {
+	v := bytes.Clone(g.val)
+	g.last = weak.Make(&v[0])
+	return v, nil
+}
+
+func TestMetadataReadersDoNotRetainTheDBValue(t *testing.T) {
+	genesis, err := json.Marshal(&types.Genesis{Config: chain.AllProtocolChanges, Difficulty: params.GenesisDifficulty})
+	require.NoError(t, err)
+	for name, tc := range map[string]struct {
+		val  []byte
+		read func(kv.Getter) error
+	}{
+		"chain config": {[]byte(`{"chainId":1,"chainName":"test"}`), func(g kv.Getter) error {
+			_, err := rawdb.ReadChainConfig(g, common.Hash{})
+			return err
+		}},
+		"genesis": {genesis, func(g kv.Getter) error {
+			_, err := rawdb.ReadGenesis(g)
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &txScopedGetter{val: tc.val}
+			require.NoError(t, tc.read(g))
+			runtime.GC()
+			require.Nil(t, g.last.Value(), "the value outlived the read: the database may unmap it while it is still referenced")
+		})
+	}
 }

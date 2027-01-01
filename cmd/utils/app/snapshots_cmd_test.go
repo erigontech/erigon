@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
@@ -68,6 +69,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -2155,6 +2157,41 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 		"--check", "CommitmentKvi",
 		"--skip-check", "TorrentPieces",
 	})
+	require.NoError(t, err)
+}
+
+func TestIntegrityCodeHashLatest(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+	settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
+	require.NoError(t, err)
+	db, closeDB := openTestTemporalDB(t, dirs, settings)
+	writeChainMetadata(t, t.Context(), db, networkname.Mainnet, 1)
+	tx, domains := temporaltest.NewTestTxSD(t, db)
+	cleared := common.HexToAddress("0xc0")
+	missing := common.HexToAddress("0xe0")
+	delegate := common.HexToAddress("0xde")
+	code := append([]byte{0xef, 0x01, 0x00}, delegate[:]...)
+	acc := accounts.Account{Nonce: 2, CodeHash: accounts.EmptyCodeHash}
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, cleared[:], accounts.SerialiseV3(&acc), 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, cleared[:], code, 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, missing[:], code, 1, nil))
+	require.NoError(t, domains.Flush(t.Context(), tx))
+	require.NoError(t, tx.Commit())
+	closeDB()
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--seed", "1"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "CodeHashLatest: account")
+
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--failFast=false", "--seed", "1"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "CodeHashLatest: found 2 problem(s)")
+
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--sample", "0.000001", "--seed", "1"})
 	require.NoError(t, err)
 }
 

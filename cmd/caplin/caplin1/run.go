@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/spf13/afero"
@@ -90,6 +91,31 @@ import (
 	p2pnat "github.com/erigontech/erigon/p2p/nat"
 )
 
+type caplinWriter struct {
+	sync.WaitGroup
+	cancel   context.CancelFunc
+	unlock   func()
+	closeDBs func()
+}
+
+func lockCaplinWriter(parent context.Context, dirs datadir.Dirs) (context.Context, *caplinWriter, error) {
+	unlock, err := dirs.TryCaplinFlock()
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock Caplin datadir: %w", err)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return ctx, &caplinWriter{cancel: cancel, unlock: unlock}, nil
+}
+
+func (w *caplinWriter) close() {
+	defer w.unlock()
+	w.cancel()
+	w.Wait()
+	if w.closeDBs != nil {
+		w.closeDBs()
+	}
+}
+
 func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
 	blobDir string,
@@ -126,20 +152,18 @@ func OpenCaplinDatabase(ctx context.Context,
 			return kv.ChaindataTablesCfg
 		}).MustOpen()
 
-	tx, err := db.BeginRw(ctx)
-	if err != nil {
+	if err := db.Update(ctx, func(kv.RwTx) error { return nil }); err != nil {
+		db.Close()
+		blobDB.Close()
 		return nil, nil, nil, err
 	}
-	defer tx.Rollback()
-
-	if err := tx.Commit(); err != nil {
-		return nil, nil, nil, err
-	}
+	blobStorage := blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
 	closeDBs := func() {
+		blobStorage.Close()
 		db.Close()
 		blobDB.Close()
 	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
+	return db, blobStorage, closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -388,6 +412,14 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
+	return runCaplinService(ctx, engine, config, dirs, eth1Getter, snDownloader, creds, snBuildSema, nil)
+}
+
+func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
+	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
+	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
+	onAntiquaryStart func(kv.RwDB, blob_storage.DataColumnStorage, fork_graph.ForkGraph),
+) error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
@@ -408,6 +440,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
+
+	ctx, writer, err := lockCaplinWriter(ctx, dirs)
+	if err != nil {
+		return err
+	}
+	defer writer.close()
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
@@ -510,8 +548,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	// Join maintenance before closing the databases it uses.
-	defer closeDBs()
+	writer.closeDBs = closeDBs
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
@@ -541,9 +578,6 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if engineWithCfg, ok := engine.(*execution_client.ExecutionClientEngine); ok {
 		engineWithCfg.SetBeaconChainConfig(beaconConfig)
 	}
-
-	ctx, cn := context.WithCancel(ctx)
-	defer cn()
 
 	option := &option{}
 	for _, opt := range caplinOptions {
@@ -575,11 +609,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// create the public keys registry
 	pksRegistry := public_keys_registry.NewHeadViewPublicKeysRegistry(syncedDataManager)
 	validatorParameters := validator_params.NewValidatorParams()
-	forkGraphDisk, err := fork_graph.NewForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
+	forkGraphDisk, err := fork_graph.OpenForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
 	if err != nil {
 		logger.Error("Could not create fork graph", "err", err)
 		return err
 	}
+	defer forkGraphDisk.Close()
 	forkChoice, err := forkchoice.NewForkChoiceStore(
 		ethClock, state, engine, pool, forkGraphDisk,
 		emitters, syncedDataManager, blobStorage, pksRegistry, validatorParameters, doLMDSampling, indexDB,
@@ -637,7 +672,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		return err
 	}
 	closeP2P := func() {
-		cn()
+		writer.cancel()
 		listener := p2p.UDPv5Listener()
 		listener.Close()
 		listener.LocalNode().Database().Close()
@@ -660,6 +695,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	defer columnStorage.Close()
 	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
 	defer stopCleanup()
 	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
@@ -826,9 +862,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
-	go func() {
-		keepGoing := true
-		for keepGoing {
+	writer.Go(func() {
+		if onAntiquaryStart != nil {
+			onAntiquaryStart(indexDB, columnStorage, forkGraphDisk)
+		}
+		for {
 			select {
 			case <-ctx.Done():
 				return
@@ -836,11 +874,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				if err := antiq.Loop(); err != nil {
 					logger.Warn("Antiquary failed", "err", err)
 				} else {
-					keepGoing = false
+					return
 				}
 			}
 		}
-	}()
+	})
 
 	if err := tx.Commit(); err != nil {
 		return err

@@ -292,7 +292,7 @@ func foldTestBAL(t *testing.T, cc *commitmentCalculator, target commitTarget, ch
 	req := &blockRequest{blockNum: target.blockNum, blockHash: target.blockHash, firstTxNum: target.lastTxNum, lastTxNum: target.lastTxNum, bal: changes}
 	vm := state.NewVersionMap(changes)
 	vm.SetBaseTxNum(req.firstTxNum)
-	result, flush, err := cc.computeRootFromBAL(t.Context(), req, vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, target)
+	result, flush, err := cc.computeRootFromBAL(t.Context(), req, hashBALKeys(req.bal), vm, cc.asOfReader.dr.StateReaderAt(req.firstTxNum), -1, math.MaxUint32, target)
 	require.NoError(t, err)
 	if flush != nil {
 		require.NoError(t, flush())
@@ -530,7 +530,7 @@ func TestDualFoldDiscardsShadowWritesWhenCanonicalFails(t *testing.T) {
 			vm.SetBaseTxNum(1)
 			req := &blockRequest{blockNum: 1, blockHash: common.Hash{1}, firstTxNum: 1, lastTxNum: 1, bal: changes}
 			target := commitTarget{blockNum: 1, blockHash: common.Hash{1}, lastTxNum: 1, blockTime: tc.blockTime}
-			_, _, err := cc.computeRootFromBAL(t.Context(), req, vm, cc.asOfReader.dr.StateReaderAt(1), -1, math.MaxUint32, target)
+			_, _, err := cc.computeRootFromBAL(t.Context(), req, hashBALKeys(req.bal), vm, cc.asOfReader.dr.StateReaderAt(1), -1, math.MaxUint32, target)
 			require.Error(t, err)
 			_, _, ok := doms.GetLatestFromMemory(tc.shadow, tc.shadowStateKey)
 			require.False(t, ok, "the shadow fold wrote before the canonical fold was accepted")

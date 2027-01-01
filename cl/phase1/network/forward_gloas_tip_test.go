@@ -112,6 +112,12 @@ func acceptAnyTip(*cltypes.SignedBeaconBlock, common.Hash, *cltypes.SignedExecut
 	return true, nil
 }
 
+func fastForwardRequests(t *testing.T) {
+	previousInterval := forwardBeaconRequestInterval
+	forwardBeaconRequestInterval = time.Millisecond
+	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+}
+
 func requestMoreWithin(t *testing.T, downloader *ForwardBeaconDownloader) bool {
 	t.Helper()
 	done := make(chan bool, 1)
@@ -126,9 +132,7 @@ func requestMoreWithin(t *testing.T, downloader *ForwardBeaconDownloader) bool {
 }
 
 func TestForwardBeaconDownloaderReturnsAtScannedGloasTip(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	for _, currentSlot := range []uint64{11, 12, 50} {
 		t.Run(fmt.Sprint(currentSlot), func(t *testing.T) {
@@ -155,9 +159,7 @@ func TestForwardBeaconDownloaderReturnsAtScannedGloasTip(t *testing.T) {
 
 // The answer that brings the tip says nothing about the slots after it, so it does not report the tip.
 func TestForwardBeaconDownloaderNeedsEmptyAnswerAfterTip(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	tip := makeGloasBlock(10, hash(0xaa), common.Hash{})
 	downloader := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
@@ -180,9 +182,7 @@ func TestForwardBeaconDownloaderNeedsEmptyAnswerAfterTip(t *testing.T) {
 // The scan already reached the current slot. One probe answers empty while another is still bringing the successor,
 // so RequestMore must wait for that probe instead of reporting the tip.
 func TestForwardBeaconDownloaderWaitsForProbeInFlightAfterEmptyAnswer(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	tip := makeGloasBlock(10, hash(0xaa), common.Hash{})
 	successor := makeGloasBlock(11, hash(0xbb), common.Hash{})
@@ -396,9 +396,7 @@ func TestForwardBeaconDownloaderKeepsHeldGloasTipWhenContextIsCancelled(t *testi
 }
 
 func TestForwardBeaconDownloaderKeepsPeersWhenContextIsCancelledDuringRequestMore(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	for name, holdTip := range map[string]bool{"plain batch": false, "held tip": true} {
 		t.Run(name, func(t *testing.T) {
@@ -627,6 +625,7 @@ func TestForwardBeaconDownloaderRescansSlotInProgressAtHTTPRequest(t *testing.T)
 
 // A block held back for its missing envelope after its successor arrived is not imported as a tip; the batch path imports it.
 func TestForwardBeaconDownloaderKeepsFullFrontierAfterEmptyAnswer(t *testing.T) {
+	fastForwardRequests(t)
 	cfg := gloasFromGenesisConfig()
 	empty := makeGloasBlock(9, hash(0xa0), common.Hash{})
 	full, envelope, _ := makeFullGloasTipAndEnvelope(t, cfg, 10)
@@ -713,6 +712,7 @@ func TestForwardBeaconDownloaderKeepsFullFrontierAfterEmptyAnswer(t *testing.T) 
 
 // A held block whose successor was downloaded is never imported as a tip, however its successor was dropped.
 func TestForwardBeaconDownloaderDoesNotImportTipAfterSuccessorWasDropped(t *testing.T) {
+	fastForwardRequests(t)
 	const (
 		heldSlot    = 10
 		currentSlot = 13
@@ -896,6 +896,7 @@ func TestForwardBeaconDownloaderImportsTipAfterUnrelatedHigherBlock(t *testing.T
 
 // An unvalidated block naming the held block as parent must not displace the real child's record.
 func TestForwardBeaconDownloaderKeepsChildRecordAfterForgedChildAtLowSlot(t *testing.T) {
+	fastForwardRequests(t)
 	cfg := gloasFromGenesisConfig()
 	a := makeGloasBlock(9, hash(0xa0), common.Hash{})
 	b := makeGloasBlock(10, hash(0xb0), common.Hash{})
@@ -934,6 +935,7 @@ func TestForwardBeaconDownloaderKeepsChildRecordAfterForgedChildAtLowSlot(t *tes
 
 // Every block of a response marks its parent as having a downloaded child, not only the last block.
 func TestForwardBeaconDownloaderRecordsParentOfEveryDownloadedBlock(t *testing.T) {
+	fastForwardRequests(t)
 	cfg := gloasFromGenesisConfig()
 	a := makeGloasBlock(9, hash(0xa0), common.Hash{})
 	b := makeGloasBlock(10, hash(0xb0), common.Hash{})

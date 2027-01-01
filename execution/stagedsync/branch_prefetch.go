@@ -95,6 +95,10 @@ type branchPrefetcher struct {
 
 func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB, spareQueue chan chan prefetchItem) *branchPrefetcher {
 	p := newPrefetchRecords()
+	workers := v3.BranchPrefetchWorkers()
+	if workers == 0 {
+		return p
+	}
 	p.spareQueue = spareQueue
 	select {
 	case p.work = <-spareQueue:
@@ -102,7 +106,7 @@ func newBranchPrefetcher(ctx context.Context, db kv.TemporalRoDB, spareQueue cha
 		p.work = make(chan prefetchItem, branchPrefetchQueue)
 	}
 	ctx = kv.WithNonBlockingAcquire(ctx)
-	for range v3.BranchPrefetchWorkers() {
+	for range workers {
 		p.wg.Go(func() { p.run(ctx, db) })
 	}
 	return p
@@ -116,7 +120,13 @@ func newPrefetchRecords() *branchPrefetcher {
 	return p
 }
 
+// hasWorkers is false with one P: then nothing fills the records, and add queues nothing.
+func (p *branchPrefetcher) hasWorkers() bool { return p.work != nil }
+
 func (p *branchPrefetcher) add(it prefetchItem) {
+	if !p.hasWorkers() {
+		return
+	}
 	select {
 	case p.work <- it:
 	default:
