@@ -91,6 +91,11 @@ func submitAndReadBlock(execCtx context.Context, pe *parallelExecutor, req *exec
 
 func setupHeavyScheduleTest(t *testing.T, txs types.Transactions, workers int, blockGasLimit uint64) (*parallelExecutor, *blockExecutor, kv.TemporalTx) {
 	t.Helper()
+	return setupHeavyScheduleTestAt(t, txs, workers, blockGasLimit, 0, 0)
+}
+
+func setupHeavyScheduleTestAt(t *testing.T, txs types.Transactions, workers int, blockGasLimit uint64, firstTxNum, initialTxNum uint64) (*parallelExecutor, *blockExecutor, kv.TemporalTx) {
+	t.Helper()
 	chainSpec, _ := chainspec.ChainSpecByName(networkname.Mainnet)
 	db := newResumeTestDB(t)
 	pe, roTx := newResumeTestExec(t, db, chainSpec.Config)
@@ -107,46 +112,58 @@ func setupHeavyScheduleTest(t *testing.T, txs types.Transactions, workers int, b
 		blockNum:     1,
 		blockContext: bc,
 		gasPool:      new(protocol.GasPool).AddGas(header.GasLimit),
-		firstTxNum:   0,
-		initialTxNum: 0,
+		firstTxNum:   firstTxNum,
+		initialTxNum: initialTxNum,
 		consumers:    discardConsumers(len(txs) + 16),
 	}
 	require.NoError(t, pe.processRequest(req, roTx))
 	return pe, pe.blockExecutors[1], roTx
 }
 
+func nonNilTaskIndexes(tasks []*poolTask, first int) []int {
+	var admitted []int
+	for taskIdx, task := range tasks {
+		if task != nil && taskIdx >= first {
+			admitted = append(admitted, taskIdx)
+		}
+	}
+	return admitted
+}
+
 func TestScheduleExecutionDispatchesLateHeavyTxPastWindow(t *testing.T) {
 	contract := common.HexToAddress("0xc000000000000000000000000000000000000002")
-	gasLimits := map[int]uint64{
-		10:  15_000_000,
-		150: 3_500_000,
-		160: 4_000_000,
-		170: 10_000_000,
-		190: 5_000_000,
-		210: 12_000_000,
-		220: 8_000_000,
-		240: 4_500_000,
-	}
-	txs := makeHeavyTestBlock(250, gasLimits, contract)
-	_, be, _ := setupHeavyScheduleTest(t, txs, 16, 100_000_000)
+	txs := makeHeavyTestBlock(250, map[int]uint64{
+		10: 15_000_000, 150: 3_500_000, 160: 4_000_000, 170: 10_000_000,
+		190: 5_000_000, 210: 12_000_000, 220: 8_000_000, 240: 4_500_000,
+	}, contract)
+	pe, be, _ := setupHeavyScheduleTest(t, txs, 16, 100_000_000)
 
-	for i := 0; i <= 127; i++ {
-		require.True(t, be.selfLoopDispatched[i], "window task %d should be dispatched", i)
+	want := make([]int, 128, 132)
+	for i := range want {
+		want[i] = i
 	}
-	require.False(t, be.selfLoopDispatched[141], "ordinary late tx should stay behind window")
-	require.False(t, be.selfLoopDispatched[151], "late tx below 4 Mgas floor should stay pending")
+	want = append(want, 171, 191, 211, 221)
+	require.Equal(t, want, nonNilTaskIndexes(be.poolTasks, 0))
+	for i, task := range be.poolTasks {
+		require.Equal(t, task != nil, be.execTasks.checkInProgress(i))
+		require.Equal(t, task == nil, be.execTasks.checkPending(i))
+	}
+	early := be.poolTasks[211]
+	be.signalCommitted(211 - dispatchWindow(pe.workerCount))
+	be.scheduleExecution(pe)
+	require.Same(t, early, be.poolTasks[211])
+	require.NotNil(t, be.poolTasks[210])
+}
 
-	for _, txIdx := range []int{210, 170, 220, 190} {
-		taskIdx := txIdx + 1
-		require.True(t, be.selfLoopDispatched[taskIdx], "top-4 late heavy tx %d (task %d) should dispatch past window", txIdx, taskIdx)
-		require.True(t, be.execTasks.checkInProgress(taskIdx))
-		require.False(t, be.execTasks.checkPending(taskIdx))
-	}
-	for _, txIdx := range []int{240, 160} {
-		taskIdx := txIdx + 1
-		require.False(t, be.selfLoopDispatched[taskIdx], "late heavy tx %d beyond cap should stay pending", txIdx)
-		require.True(t, be.execTasks.checkPending(taskIdx))
-	}
+func TestScheduleExecutionResumesWithOffsetAndStableHeavyTies(t *testing.T) {
+	contract := common.HexToAddress("0xc000000000000000000000000000000000000004")
+	txs := makeHeavyTestBlock(250, map[int]uint64{
+		160: 10_000_000, 170: 10_000_000, 180: 10_000_000, 190: 10_000_000, 200: 10_000_000,
+	}, contract)
+	_, be, _ := setupHeavyScheduleTestAt(t, txs, 16, 100_000_000, 100, 120)
+
+	require.Equal(t, 20, be.tasks[0].TxIndex)
+	require.Equal(t, []int{140, 150, 160, 170}, nonNilTaskIndexes(be.poolTasks, be.dispatchLimit(16)+1))
 }
 
 func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
@@ -155,85 +172,46 @@ func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
 	t.Run("floor_boundary", func(t *testing.T) {
 		txs := makeHeavyTestBlock(250, map[int]uint64{180: 3_500_000, 181: 4_000_000}, contract)
 		_, be, _ := setupHeavyScheduleTest(t, txs, 16, 30_000_000)
-		require.False(t, be.selfLoopDispatched[181], "3.5 Mgas tx below 4 Mgas floor must stay pending")
-		require.True(t, be.selfLoopDispatched[182], "4 Mgas tx at exact floor must dispatch early")
+		require.Nil(t, be.poolTasks[181], "3.5 Mgas tx below 4 Mgas floor must stay pending")
+		require.NotNil(t, be.poolTasks[182], "4 Mgas tx at exact floor must dispatch early")
 	})
 
 	t.Run("gas_budget_and_over_block_limit", func(t *testing.T) {
-		gasLimits := map[int]uint64{
-			150: 30_000_000,
-			170: 12_000_000,
-			190: 10_000_000,
-			210: 8_000_000,
-			230: 5_000_000,
-		}
-		txs := makeHeavyTestBlock(250, gasLimits, contract)
-		_, be, _ := setupHeavyScheduleTest(t, txs, 16, 25_000_000)
+		txs := makeHeavyTestBlock(250, map[int]uint64{
+			150: 30_000_000, 170: 12_000_000, 190: 10_000_000, 210: 8_000_000, 230: 5_000_000,
+		}, contract)
+		_, be, _ := setupHeavyScheduleTest(t, txs, 16, 27_000_000)
 
-		require.False(t, be.selfLoopDispatched[151], "tx exceeding block gas limit must never be selected")
-		require.True(t, be.selfLoopDispatched[171], "12M tx fits within 25M budget")
-		require.True(t, be.selfLoopDispatched[191], "10M tx fits within remaining 13M budget")
-		require.False(t, be.selfLoopDispatched[211], "8M tx would exceed 25M budget")
-		require.False(t, be.selfLoopDispatched[231], "lower ranked tx must not bypass budget stop")
+		require.Equal(t, []int{171, 191}, nonNilTaskIndexes(be.poolTasks, be.dispatchLimit(16)+1))
 	})
 
 	t.Run("frame_tx_excluded", func(t *testing.T) {
 		txs := makeHeavyTestBlock(250, map[int]uint64{180: 6_000_000}, contract)
-		frameTx := &types.FrameTransaction{
+		txs[160] = &types.FrameTransaction{
 			SenderAddress: heavyTestSender(160),
-			Frames: []types.Frame{
-				{Limits: mdgas.MdGas{Execution: 10_000_000}},
-			},
+			Frames:        []types.Frame{{Limits: mdgas.MdGas{Execution: 10_000_000}}},
 		}
-		overflowFrameTx := &types.FrameTransaction{
+		txs[161] = &types.FrameTransaction{
 			SenderAddress: heavyTestSender(161),
-			Frames: []types.Frame{
-				{Limits: mdgas.MdGas{Execution: math.MaxUint64, State: 1}},
-			},
+			Frames:        []types.Frame{{Limits: mdgas.MdGas{Execution: math.MaxUint64, State: 1}}},
 		}
-		txs[160] = frameTx
-		txs[161] = overflowFrameTx
 		_, be, _ := setupHeavyScheduleTest(t, txs, 16, 30_000_000)
 
-		require.False(t, be.selfLoopDispatched[161], "frame tx must be excluded from early bypass")
-		require.False(t, be.selfLoopDispatched[162], "overflow frame tx must be excluded from early bypass")
-		require.True(t, be.selfLoopDispatched[181], "eligible non-frame heavy tx should dispatch")
+		require.Equal(t, []int{181}, nonNilTaskIndexes(be.poolTasks, be.dispatchLimit(16)+1))
 	})
 
 	t.Run("worker_capacity_cap", func(t *testing.T) {
 		gasLimits := map[int]uint64{
-			150: 10_000_000,
-			160: 9_000_000,
-			170: 8_000_000,
-			180: 7_000_000,
-			190: 6_000_000,
+			150: 10_000_000, 160: 9_000_000, 170: 8_000_000, 180: 7_000_000, 190: 6_000_000,
 		}
-		for _, tc := range []struct {
-			workers int
-			want    int
-		}{
-			{workers: 1, want: 0},
-			{workers: 2, want: 0},
-			{workers: 3, want: 0},
-			{workers: 4, want: 1},
-			{workers: 7, want: 1},
-			{workers: 8, want: 2},
-			{workers: 12, want: 3},
-			{workers: 16, want: 4},
-			{workers: 20, want: 4},
-			{workers: 32, want: 4},
+		ordered := []int{151, 161, 171, 181}
+		for _, tc := range []struct{ workers, n int }{
+			{1, 0}, {2, 0}, {3, 0}, {4, 1}, {7, 1}, {8, 2}, {12, 3}, {16, 4}, {20, 4}, {32, 4},
 		} {
 			t.Run(fmt.Sprintf("workers=%d", tc.workers), func(t *testing.T) {
 				txs := makeHeavyTestBlock(250, gasLimits, contract)
 				_, be, _ := setupHeavyScheduleTest(t, txs, tc.workers, 100_000_000)
-				limit := be.dispatchLimit(tc.workers)
-				dispatchedFar := 0
-				for i := limit + 1; i < len(be.tasks); i++ {
-					if be.selfLoopDispatched[i] {
-						dispatchedFar++
-					}
-				}
-				require.Equal(t, tc.want, dispatchedFar)
+				require.ElementsMatch(t, ordered[:tc.n], nonNilTaskIndexes(be.poolTasks, be.dispatchLimit(tc.workers)+1))
 			})
 		}
 	})
@@ -241,19 +219,14 @@ func TestScheduleExecutionEarlyHeavyBudgetCapAndFrameExclusion(t *testing.T) {
 
 func TestScheduleExecutionRespectsDependencyOnLateHeavyTx(t *testing.T) {
 	contract := common.HexToAddress("0xc000000000000000000000000000000000000003")
-	gasLimits := map[int]uint64{
-		210: 10_000_000,
-	}
-	txs := makeHeavyTestBlock(250, gasLimits, contract)
-	tx50 := txs[50].(*types.LegacyTx)
-	tx50.Value = *uint256.NewInt(1)
-	tx210 := txs[210].(*types.LegacyTx)
-	tx210.Value = *uint256.NewInt(1)
+	txs := makeHeavyTestBlock(250, map[int]uint64{210: 10_000_000}, contract)
+	txs[50].(*types.LegacyTx).Value = *uint256.NewInt(1)
+	txs[210].(*types.LegacyTx).Value = *uint256.NewInt(1)
 
 	pe, be, roTx := setupHeavyScheduleTest(t, txs, 16, 100_000_000)
 
 	require.True(t, be.execTasks.isBlocked(211))
-	require.False(t, be.selfLoopDispatched[211])
+	require.Nil(t, be.poolTasks[211])
 
 	resTask := *be.tasks[51]
 	res := &exec.TxResult{
@@ -267,7 +240,7 @@ func TestScheduleExecutionRespectsDependencyOnLateHeavyTx(t *testing.T) {
 	require.Nil(t, blockRes)
 
 	require.False(t, be.execTasks.isBlocked(211))
-	require.True(t, be.selfLoopDispatched[211])
+	require.NotNil(t, be.poolTasks[211])
 	require.True(t, be.execTasks.checkInProgress(211))
 }
 
@@ -530,7 +503,7 @@ func TestParallelEarlyHeavyRetryHeldUntilOrdinaryWindow(t *testing.T) {
 	require.Equal(t, uint64(42), vw.Val.Uint64())
 }
 
-func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*blockResult, map[int]bool) {
+func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*blockResult, []*poolTask) {
 	t.Helper()
 	r, closeFn := setupEphemeralReplay(t, fx)
 	defer closeFn()
@@ -591,7 +564,7 @@ func runRealInvalidBlock(t *testing.T, fx *blockreplay.Fixture, workers int) (*b
 	require.NoError(t, pe.wait())
 	be := pe.blockExecutors[r.num]
 	require.NotNil(t, be)
-	return blkRes, be.selfLoopDispatched
+	return blkRes, be.poolTasks
 }
 
 func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
@@ -601,81 +574,19 @@ func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
 		numTx         int
 		blockGasLimit uint64
 		farGas        map[int]uint64
-		wantCap       int
-		wantRequired  []int
+		wantFar       []int
 	}{
-		{
-			rule:          "cap_only_w4",
-			workers:       4,
-			numTx:         96,
-			blockGasLimit: 16_000_000,
-			farGas: map[int]uint64{
-				64: 5_000_000,
-				65: 5_000_000,
-				66: 5_000_000,
-			},
-			wantCap:      1,
-			wantRequired: []int{64},
-		},
-		{
-			rule:          "budget_only_w16",
-			workers:       16,
-			numTx:         200,
-			blockGasLimit: 15_000_000,
-			farGas: map[int]uint64{
-				160: 7_000_000,
-				161: 6_000_000,
-				162: 5_000_000,
-				163: 5_000_000,
-			},
-			wantCap:      4,
-			wantRequired: []int{160, 161},
-		},
-		{
-			rule:          "over_limit_w16",
-			workers:       16,
-			numTx:         200,
-			blockGasLimit: 15_000_000,
-			farGas: map[int]uint64{
-				160: 20_000_000,
-				161: 6_000_000,
-			},
-			wantCap:      4,
-			wantRequired: []int{161},
-		},
+		{"cap_only_w4", 4, 96, 16_000_000, map[int]uint64{64: 5_000_000, 65: 5_000_000, 66: 5_000_000}, []int{65}},
+		{"budget_only_w16", 16, 200, 15_000_000, map[int]uint64{160: 7_000_000, 161: 6_000_000, 162: 5_000_000, 163: 5_000_000}, []int{161, 162}},
+		{"over_limit_w16", 16, 200, 15_000_000, map[int]uint64{160: 20_000_000, 161: 6_000_000}, []int{162}},
 	} {
 		for _, cause := range []struct {
-			name    string
-			failTx  int
-			wantErr string
-			breakFn func(fx *blockreplay.Fixture, h *types.Header, txs []types.Transaction)
+			name, wantErr string
+			failTx        int
 		}{
-			{
-				name:    "gas_overflow",
-				failTx:  20,
-				wantErr: "gas limit reached",
-				breakFn: func(_ *blockreplay.Fixture, h *types.Header, txs []types.Transaction) {
-					txs[20].(*types.LegacyTx).GasLimit = h.GasLimit
-				},
-			},
-			{
-				name:    "wrong_nonce",
-				failTx:  0,
-				wantErr: "nonce too high",
-				breakFn: func(_ *blockreplay.Fixture, _ *types.Header, txs []types.Transaction) {
-					txs[0].(*types.LegacyTx).Nonce = 1
-				},
-			},
-			{
-				name:    "insufficient_funds",
-				failTx:  0,
-				wantErr: "insufficient funds",
-				breakFn: func(fx *blockreplay.Fixture, _ *types.Header, _ []types.Transaction) {
-					acct := fx.Accounts[fx.Senders[0]]
-					acct.Balance = [32]byte{}
-					fx.Accounts[fx.Senders[0]] = acct
-				},
-			},
+			{"gas_overflow", "gas limit reached", 20},
+			{"wrong_nonce", "nonce too high", 0},
+			{"insufficient_funds", "insufficient funds", 0},
 		} {
 			name := fmt.Sprintf("%s/%s", cfg.rule, cause.name)
 			t.Run(name, func(t *testing.T) {
@@ -684,7 +595,16 @@ func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
 					for idx, gl := range cfg.farGas {
 						txs[idx].(*types.LegacyTx).GasLimit = gl
 					}
-					cause.breakFn(fx, h, txs)
+					switch cause.name {
+					case "gas_overflow":
+						txs[20].(*types.LegacyTx).GasLimit = h.GasLimit
+					case "wrong_nonce":
+						txs[0].(*types.LegacyTx).Nonce = 1
+					case "insufficient_funds":
+						acct := fx.Accounts[fx.Senders[0]]
+						acct.Balance = [32]byte{}
+						fx.Accounts[fx.Senders[0]] = acct
+					}
 				})
 
 				blkRes, dispatched := runRealInvalidBlock(t, fx, cfg.workers)
@@ -694,29 +614,7 @@ func TestInvalidBlockEarlyHeavyBoundedByCapAndBudget(t *testing.T) {
 				require.ErrorContains(t, blkRes.Err, cause.wantErr)
 
 				farThreshold := cause.failTx + dispatchWindow(cfg.workers)
-				farAdmitted := map[int]struct{}{}
-				for taskIdx, ok := range dispatched {
-					if !ok {
-						continue
-					}
-					txIdx := taskIdx - 1
-					if txIdx >= farThreshold {
-						farAdmitted[txIdx] = struct{}{}
-					}
-				}
-
-				var gasSum uint64
-				for txIdx := range farAdmitted {
-					gl, ok := cfg.farGas[txIdx]
-					require.True(t, ok, "unexpected far tx %d admitted on invalid block", txIdx)
-					require.LessOrEqual(t, gl, cfg.blockGasLimit, "far tx %d exceeds block gas limit", txIdx)
-					gasSum += gl
-				}
-				require.LessOrEqual(t, len(farAdmitted), cfg.wantCap, "far tasks admitted exceeded worker capacity cap")
-				require.LessOrEqual(t, gasSum, cfg.blockGasLimit, "far tasks gas sum exceeded block gas limit budget")
-				for _, reqTx := range cfg.wantRequired {
-					require.Contains(t, farAdmitted, reqTx, "eligible far tx %d must dispatch early", reqTx)
-				}
+				require.Equal(t, cfg.wantFar, nonNilTaskIndexes(dispatched, farThreshold+1))
 			})
 		}
 	}

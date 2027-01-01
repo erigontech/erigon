@@ -2529,11 +2529,7 @@ type blockExecutor struct {
 	// execution uses a strictly ascending incarnation. Init -1.
 	runInc            []atomic.Int64
 	noDeferredCredits []atomic.Bool
-	// selfLoopDispatched guards against re-dispatching a task the self-loop worker
-	// already owns: the worker owns all re-execution, so the scheduler dispatches
-	// each task exactly once. Touched only on the exec-loop goroutine.
-	selfLoopDispatched map[int]bool
-	earlyHeavy         []int
+	earlyHeavy        []int
 }
 
 // readyForDepOrderValidation decides whether tx may be validated out of contiguous
@@ -2571,7 +2567,6 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 		writeChangedPrev:    map[int]*state.WriteSet{},
 		readerByAddr:        map[accounts.Address][]addrReader{},
 		revalidate:          map[int]bool{},
-		selfLoopDispatched:  map[int]bool{},
 		wakeAt:              map[int][]*poolTask{},
 		wakeValidated:       map[int][]*poolTask{},
 	}
@@ -2620,18 +2615,26 @@ const (
 
 func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 	capTasks := min(heavyDispatchMaxTasks, workers/4)
-	if capTasks <= 0 {
+	if capTasks <= 0 || first >= len(be.tasks) {
 		return nil
 	}
+	task := be.tasks[first]
 	left := be.tasks[0].BlockGasLimit()
 	gas := func(i int) uint64 { return be.tasks[i].Tx().GetGasLimit() }
 	var heavy []int
-	for i := first; i < len(be.tasks); i++ {
-		txn := be.tasks[i].Tx()
-		if txn == nil || txn.Type() == types.FrameTxType {
-			continue
+	for i, txn := range task.Txs[task.TxIndex:] {
+		var gl uint64
+		switch tx := txn.(type) {
+		case *types.LegacyTx:
+			gl = tx.GetGasLimit()
+		case *types.DynamicFeeTransaction:
+			gl = tx.GetGasLimit()
+		default:
+			if tx == nil || tx.Type() == types.FrameTxType {
+				continue
+			}
+			gl = tx.GetGasLimit()
 		}
-		gl := txn.GetGasLimit()
 		if gl < heavyDispatchMinGasLimit || gl > left {
 			continue
 		}
@@ -2642,7 +2645,7 @@ func (be *blockExecutor) selectEarlyHeavy(first, workers int) []int {
 		for pos > 0 && gl > gas(heavy[pos-1]) {
 			pos--
 		}
-		heavy = slices.Insert(heavy, pos, i)
+		heavy = slices.Insert(heavy, pos, first+i)
 		heavy = heavy[:min(len(heavy), capTasks)]
 	}
 	for i, tx := range heavy {
@@ -3648,21 +3651,16 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 	lastTx := be.dispatchLimit(pe.workerCount)
 
 	dispatchOne := func(nextTx int) {
-		isNextValidated := nextTx == maxValidated+1
-		// Re-execution reuses the existing pool task, so the scheduler must not
-		// create another task for the same transaction.
-		if be.selfLoopDispatched[nextTx] {
-			be.cntExec++
+		be.cntExec++
+		if be.poolTasks[nextTx] != nil {
 			return
 		}
-		be.selfLoopDispatched[nextTx] = true
 		// The task is already fully configured at build (Index set; the shared
 		// BlockContext carries BlockState).
 		pe.dispatchPoolTask(be, be.tasks[nextTx])
-		if !isNextValidated {
+		if nextTx != maxValidated+1 {
 			be.cntSpecExec++
 		}
-		be.cntExec++
 	}
 
 	// Queue tasks within the dispatch window, plus at most one early run per
@@ -3677,7 +3675,7 @@ func (be *blockExecutor) scheduleExecution(pe *parallelExecutor) {
 	}
 
 	for _, tx := range be.earlyHeavy {
-		if be.execTasks.checkPending(tx) {
+		if be.poolTasks[tx] == nil && be.execTasks.checkPending(tx) {
 			be.execTasks.clearPending(tx)
 			be.execTasks.setInProgress(tx)
 			dispatchOne(tx)
