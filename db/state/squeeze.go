@@ -1279,7 +1279,7 @@ func domainFiles(dirs datadir.Dirs, domain kv.Domain) []string {
 	}
 	res := make([]string, 0, len(files))
 	for _, f := range files {
-		if !strings.Contains(f, domain.String()) {
+		if !strings.Contains(filepath.Base(f), domain.String()) {
 			continue
 		}
 		res = append(res, f)

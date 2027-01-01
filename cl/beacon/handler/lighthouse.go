@@ -22,6 +22,7 @@ import (
 	"net/http"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
+	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
@@ -356,6 +357,8 @@ func (a *ApiHandler) computeLighthouseValidatorInclusion(idx int, prevEpoch, epo
 	validator := validatorSet.Get(idx)
 	prevFlags := cltypes.ParticipationFlags(previousEpochParticipation.Get(idx))
 	currFlags := cltypes.ParticipationFlags(currentEpochParticipation.Get(idx))
+	// Lighthouse reports the votes of slashed validators only in phase0.
+	reportsVotes := !validator.Slashed() || a.beaconChainCfg.GetCurrentStateVersion(epoch) == clparams.Phase0Version
 
 	return &LighthouseValidatorInclusion{
 		IsSlashed:                        validator.Slashed(),
@@ -363,8 +366,8 @@ func (a *ApiHandler) computeLighthouseValidatorInclusion(idx int, prevEpoch, epo
 		IsActiveUnslashedInCurrentEpoch:  validator.Active(epoch) && !validator.Slashed(),
 		IsActiveUnslashedInPreviousEpoch: validator.Active(prevEpoch) && !validator.Slashed(),
 		CurrentEpochEffectiveBalanceGwei: validator.EffectiveBalance(),
-		IsCurrentEpochTargetAttester:     currFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
-		IsPreviousEpochTargetAttester:    prevFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
-		IsPreviousEpochHeadAttester:      prevFlags.HasFlag(int(a.beaconChainCfg.TimelyHeadFlagIndex)),
+		IsCurrentEpochTargetAttester:     reportsVotes && currFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
+		IsPreviousEpochTargetAttester:    reportsVotes && prevFlags.HasFlag(int(a.beaconChainCfg.TimelyTargetFlagIndex)),
+		IsPreviousEpochHeadAttester:      reportsVotes && prevFlags.HasFlag(int(a.beaconChainCfg.TimelyHeadFlagIndex)),
 	}, nil
 }

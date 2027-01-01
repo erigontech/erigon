@@ -37,6 +37,7 @@ import (
 type accountHistoryFaults struct {
 	storageKeptAfterDestroy bool
 	codeKeptAfterClear      bool
+	codeDeletedLate         bool
 }
 
 // buildAccountHistory writes, in files of 10-tx steps: a contract with two storage slots
@@ -93,7 +94,11 @@ func buildAccountHistory(t *testing.T, faults accountHistoryFaults) kv.TemporalR
 
 	put(kv.AccountsDomain, eoa[:], account(2, nil), 25)
 	if !faults.codeKeptAfterClear {
-		del(kv.CodeDomain, eoa[:], 25)
+		deleteTxNum := uint64(25)
+		if faults.codeDeletedLate {
+			deleteTxNum = 28
+		}
+		del(kv.CodeDomain, eoa[:], deleteTxNum)
 	}
 
 	filler := common.HexToAddress("0xf0")
@@ -123,6 +128,90 @@ func TestCheckStorageOfAbsentAccount(t *testing.T) {
 	})
 }
 
+func TestCheckStorageOfAbsentAccountWithoutHistoryFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		present bool
+	}{
+		{"live account", true},
+		{"missing account", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+			tx, domains := temporaltest.NewTestTxSD(t, db)
+			addr := common.HexToAddress("0xc0")
+			if tc.present {
+				acc := accounts.Account{Nonce: 1, CodeHash: accounts.EmptyCodeHash}
+				require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addr[:], accounts.SerialiseV3(&acc), 1, nil))
+			}
+			for _, n := range []byte{1, 2} {
+				slot := common.BytesToHash([]byte{n})
+				require.NoError(t, domains.DomainPut(kv.StorageDomain, tx, append(addr[:], slot[:]...), []byte{7}, 1, nil))
+			}
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+
+			for _, failFast := range []bool{true, false} {
+				err := integrity.CheckStorageOfAbsentAccount(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, failFast, 0, log.New())
+				if tc.present {
+					require.ErrorIs(t, err, integrity.ErrSkipped)
+					continue
+				}
+				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.NotErrorIs(t, err, integrity.ErrSkipped)
+				if failFast {
+					require.ErrorContains(t, err, "absent in the latest state")
+				} else {
+					require.ErrorContains(t, err, "StorageOfAbsentAccount: found 1 problem(s)")
+				}
+			}
+		})
+	}
+}
+
+func TestCheckCodeHashWithoutHistoryFiles(t *testing.T) {
+	delegate := common.HexToAddress("0xde")
+	code := append([]byte{0xef, 0x01, 0x00}, delegate[:]...)
+	valid := accounts.Account{Nonce: 1, CodeHash: accounts.InternCodeHash(crypto.Keccak256Hash(code))}
+	cleared := accounts.Account{Nonce: 2, CodeHash: accounts.EmptyCodeHash}
+	for _, tc := range []struct {
+		name    string
+		account []byte
+		stale   bool
+	}{
+		{"valid delegation", accounts.SerialiseV3(&valid), false},
+		{"missing account", nil, true},
+		{"empty code hash", accounts.SerialiseV3(&cleared), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+			tx, domains := temporaltest.NewTestTxSD(t, db)
+			addr := common.HexToAddress("0xe0")
+			if tc.account != nil {
+				require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, addr[:], tc.account, 1, nil))
+			}
+			require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, addr[:], code, 1, nil))
+			require.NoError(t, domains.Flush(t.Context(), tx))
+			require.NoError(t, tx.Commit())
+
+			for _, failFast := range []bool{true, false} {
+				err := integrity.CheckCodeHash(t.Context(), integrity.SamplerCfg{SampleRatio: 1}, db, failFast, 0, log.New())
+				if !tc.stale {
+					require.ErrorIs(t, err, integrity.ErrSkipped)
+					continue
+				}
+				require.ErrorIs(t, err, integrity.ErrIntegrity)
+				require.NotErrorIs(t, err, integrity.ErrSkipped)
+				if failFast {
+					require.ErrorContains(t, err, "in the latest state")
+				} else {
+					require.ErrorContains(t, err, "CodeHash: found 1 problem(s)")
+				}
+			}
+		})
+	}
+}
+
 func TestCheckCodeHash(t *testing.T) {
 	sc := integrity.SamplerCfg{SampleRatio: 1}
 	t.Run("code deleted at clear", func(t *testing.T) {
@@ -140,6 +229,13 @@ func TestCheckCodeHash(t *testing.T) {
 		err := integrity.CheckCodeHash(t.Context(), sc, db, true, 4, log.New())
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
 		require.ErrorContains(t, err, "latest")
+	})
+	t.Run("code deleted late, history only", func(t *testing.T) {
+		db := buildAccountHistory(t, accountHistoryFaults{codeDeletedLate: true})
+		require.NoError(t, integrity.CheckCodeHashLatest(t.Context(), sc, db, false, log.New()))
+		err := integrity.CheckCodeHash(t.Context(), sc, db, false, 0, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "CodeHash: found 1 problem(s)")
 	})
 	t.Run("never wiped, one problem per account", func(t *testing.T) {
 		db := buildDestroyedContract(t, 15, 20)
@@ -214,6 +310,16 @@ func TestStorageKeptAfterDestroyNotRecreated(t *testing.T) {
 		err := integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, false, 0, log.New())
 		require.ErrorIs(t, err, integrity.ErrIntegrity)
 		require.ErrorContains(t, err, "found 1 problem(s)")
+	})
+	t.Run("history reported before latest", func(t *testing.T) {
+		db := buildDestroyedContract(t, 25, 29)
+		err := integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, true, 6, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "absent in the latest state")
+
+		err = integrity.CheckStorageOfAbsentAccount(t.Context(), sc, db, true, 0, log.New())
+		require.ErrorIs(t, err, integrity.ErrIntegrity)
+		require.ErrorContains(t, err, "destroyed at txNum 15")
 	})
 	t.Run("never wiped", func(t *testing.T) {
 		db := buildDestroyedContract(t, 15, 20)

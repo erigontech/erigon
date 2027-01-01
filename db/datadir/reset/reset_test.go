@@ -444,6 +444,26 @@ func TestResetKeepsSnapshotsAndChaindataWhenCaplinRemovalFails(t *testing.T) {
 	})
 }
 
+func TestResetKeepsCaplinRetentionWhenSnapshotLockRemovalFails(t *testing.T) {
+	for _, removeUnknown := range []bool{true, false} {
+		t.Run(fmt.Sprintf("removeUnknown=%t", removeUnknown), func(t *testing.T) {
+			withOsRoot(t, func(root *os.Root) {
+				files := []fsEntry{
+					{Name: "caplin/retention.json", Data: "keep"},
+					{Name: "snapshots/" + datadir.PreverifiedFileName, Remove: func() error { return fs.ErrPermission }},
+				}
+				makeEntries(t, files, root)
+				r := makeTestingReset(t, files, root, "", ".")
+				r.RemoveCaplin = true
+				r.RemoveCaplinBlobs = true
+				r.RemoveUnknown = removeUnknown
+				qt.Assert(t, qt.ErrorIs(r.Run(), fs.ErrPermission))
+				checkFs(t, root.FS(), haveEntries(files...)...)
+			})
+		})
+	}
+}
+
 func TestResetKeepsPrivateMarkerWhenARemovalFails(t *testing.T) {
 	withOsRoot(t, func(root *os.Root) {
 		startEntries := []fsEntry{
