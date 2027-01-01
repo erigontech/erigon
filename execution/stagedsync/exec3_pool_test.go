@@ -604,3 +604,91 @@ func TestPoolSenderErrorWaitsForPredecessorCommit(t *testing.T) {
 	require.False(t, pt.afterRun(d.pe.pool, result, false))
 	require.Equal(t, []*poolTask{pt}, d.be.wakeAt[d.tx(0)])
 }
+
+func countValidations(t *testing.T) func(txIndex int) int {
+	t.Helper()
+	var mu sync.Mutex
+	counts := map[int]int{}
+	poolOnValidate = func(txIndex int) {
+		mu.Lock()
+		counts[txIndex]++
+		mu.Unlock()
+	}
+	t.Cleanup(func() { poolOnValidate = nil })
+	return func(txIndex int) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return counts[txIndex]
+	}
+}
+
+// With only system txs below it, a tx starts once they are final, so nothing lower can still write
+// what it reads: neither the worker nor the exec loop validates its read set.
+func TestPoolTxAfterSystemTxsSkipsValidation(t *testing.T) {
+	validations := countValidations(t)
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, 1), "4", func(r *state.ReaderV3) {
+		counter, _, err := r.ReadAccountStorage(accounts.InternAddress(counterAddr), accounts.InternKey(common.Hash{}))
+		require.NoError(t, err)
+		require.Equal(t, uint64(2), counter.Uint64())
+	}))
+	require.Zero(t, validations(0), "the only user tx started after the system txs were final, yet its read set was validated")
+}
+
+// A tx that starts while a lower user tx is still running reads a stale counter: it must still be
+// validated, fail, and re-run.
+func TestPoolTxStartedBeforeLowerTxFinalIsValidated(t *testing.T) {
+	validations := countValidations(t)
+	secondStarted := make(chan struct{})
+	var once sync.Once
+	poolOnRun = func(tx, run int) {
+		switch {
+		case tx == 1 && run == 1:
+			once.Do(func() { close(secondStarted) })
+		case tx == 0 && run == 1:
+			select {
+			case <-secondStarted:
+			case <-time.After(time.Minute):
+				t.Error("the second tx did not start while the first tx waited")
+			}
+		}
+	}
+	t.Cleanup(func() { poolOnRun = nil })
+	require.NoError(t, runPoolReplay(t, context.Background(), counterChainFixture(t, 2), "4", func(r *state.ReaderV3) {
+		counter, _, err := r.ReadAccountStorage(accounts.InternAddress(counterAddr), accounts.InternKey(common.Hash{}))
+		require.NoError(t, err)
+		require.Equal(t, uint64(3), counter.Uint64(), "the second tx kept its stale read")
+	}))
+	require.Positive(t, validations(1), "a tx that started before its predecessor was final skipped validation")
+}
+
+// A task parked until the system txs are final must not hang the block when a system tx fails or
+// the block is cancelled.
+func TestPoolWaitForSystemTxsDoesNotHang(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		onSys func(cancel context.CancelFunc)
+	}{
+		{"system tx panics", func(context.CancelFunc) { panic("injected system tx failure") }},
+		{"block cancelled", func(cancel context.CancelFunc) { cancel() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var once sync.Once
+			poolOnRun = func(tx, run int) {
+				if tx < 0 {
+					once.Do(func() { tc.onSys(cancel) })
+				}
+			}
+			t.Cleanup(func() { poolOnRun = nil })
+			done := make(chan error, 1)
+			go func() { done <- runPoolReplay(t, ctx, counterChainFixture(t, 4), "4", nil) }()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+			case <-time.After(time.Minute):
+				t.Fatal("the block hung after the system tx failed")
+			}
+		})
+	}
+}

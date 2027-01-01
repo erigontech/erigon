@@ -3168,6 +3168,9 @@ func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.
 			// unstamped origin layer. Only a frontier-start run, whose origin layer could not change, skips it.
 			valid, blocker := true, -1
 			if !txResult.StartedAtFrontier || dbg.AssertEnabled {
+				if poolOnValidate != nil {
+					poolOnValidate(txVersion.TxIndex)
+				}
 				valid, blocker = be.validateWithBlocker(txVersion.TxIndex)
 				if txResult.StartedAtFrontier && !valid {
 					panic(fmt.Sprintf("frontier-start oracle: block %d tx %d failed validation", be.blockNum, tx))

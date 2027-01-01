@@ -84,6 +84,7 @@ type taskPool struct {
 var (
 	poolOnRoTxOpen func()
 	poolOnRun      func(txIndex, runs int)
+	poolOnValidate func(txIndex int)
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -321,6 +322,9 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	committed := be.frontier()
 	valid, target, blocker, scanned := true, -1, -1, true
 	if !result.StartedAtFrontier || dbg.AssertEnabled {
+		if poolOnValidate != nil {
+			poolOnValidate(tv.TxIndex)
+		}
 		valid, target, blocker, scanned = be.selfLoopEvaluate(tv, result)
 		if result.StartedAtFrontier && !valid {
 			panic(fmt.Sprintf("frontier-start oracle: block %d tx %d failed self-loop validation", be.blockNum, tv.Index))
