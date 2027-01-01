@@ -146,5 +146,9 @@ func TestTxnDemotedToFullBaseFeePoolReturnsToPending(t *testing.T) {
 
 func announceBaseFee(t *testing.T, pool *TxPool, height, baseFee uint64, accounts ...common.Address) {
 	t.Helper()
-	require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(height, 1_000_000, baseFee, accounts...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	block := newBlockChangeForAccounts(common.Hash{byte(height)}, 0, accounts...)
+	block.ChangeBatch[0].BlockHeight = height
+	block.PendingBlockBaseFee = baseFee
+	block.BlockGasLimit = 1_000_000
+	require.NoError(t, pool.OnNewBlock(t.Context(), block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
