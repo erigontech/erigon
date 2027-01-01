@@ -123,8 +123,7 @@ func (x *exchange) takePending() map[common.Hash]*pendingBlock {
 
 // handlePending returns false if it has to be called again later.
 func (x *exchange) handlePending(root common.Hash, p *pendingBlock) bool {
-	// The import of an own block can add columns.
-	if b := x.knownBlock(root); b == nil || p.imported && !b.imported {
+	if b := x.knownBlock(root); b == nil || !b.imported {
 		info, imported, err := x.node.block(root)
 		if errors.Is(err, errUnknownBlock) || err == nil && imported && !p.imported {
 			return false // the import can still change which columns the node needs
