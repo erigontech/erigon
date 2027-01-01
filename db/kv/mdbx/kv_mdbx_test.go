@@ -1382,27 +1382,13 @@ func TestMdbxWithSyncBytes(t *testing.T) {
 	t.Cleanup(db.Close)
 }
 
-func TestAutoRemove(t *testing.T) {
-	logger := log.New()
+func TestInMemRemovesFilesOnClose(t *testing.T) {
+	db := mdbx.New(dbcfg.TemporaryDB, log.New()).InMem(t.TempDir()).MustOpen()
+	dbPath := db.(*mdbx.MdbxKV).Path()
 
-	t.Run("autoRemove enabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(true).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.NoDirExists(t, dbPath)
-	})
-	t.Run("autoRemove disabled", func(t *testing.T) {
-		db := mdbx.New(dbcfg.TemporaryDB, logger).InMem(t.TempDir()).AutoRemove(false).MustOpen()
-		mdbxDB := db.(*mdbx.MdbxKV)
-		dbPath := mdbxDB.Path()
-
-		require.DirExists(t, dbPath)
-		db.Close()
-		require.DirExists(t, dbPath)
-	})
+	require.DirExists(t, dbPath)
+	db.Close()
+	require.NoDirExists(t, dbPath)
 }
 
 func TestTxnDpLimitFromRealPageSize(t *testing.T) {

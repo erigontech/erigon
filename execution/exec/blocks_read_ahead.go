@@ -621,11 +621,13 @@ func perKeyWarmupBAL(bal types.BlockAccessList, cold coldState, storageRead bool
 
 func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal types.BlockAccessList, tasks []balWarmupTask, codeMode balCodeWarmupMode, txCodeDestinations map[accounts.Address]struct{}, workers int) error {
 	var nextTask atomic.Uint64
-	wg, workerCtx := errgroup.WithContext(ctx)
+	errs := make([]error, workers)
+	var wg errgroup.Group
 	for w := range workers {
-		wg.Go(func() error {
+		wg.Go(func() (err error) {
+			defer func() { errs[w] = err }()
 			startTime := time.Now()
-			tx, err := db.BeginRo(workerCtx)
+			tx, err := db.BeginRo(ctx)
 			if err != nil {
 				return err
 			}
@@ -638,8 +640,8 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 			tasksProcessed := 0
 			for {
 				select {
-				case <-workerCtx.Done():
-					return workerCtx.Err()
+				case <-ctx.Done():
+					return ctx.Err()
 				default:
 				}
 				taskIndex := int(nextTask.Add(1) - 1)
@@ -648,9 +650,9 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 				}
 				task := tasks[taskIndex]
 				account := &bal[task.accountIndex]
-				if err := warmBALStateTask(workerCtx, stateReader, account, task, codeMode, txCodeDestinations); err != nil {
-					if workerCtx.Err() != nil {
-						return workerCtx.Err()
+				if err := warmBALStateTask(ctx, stateReader, account, task, codeMode, txCodeDestinations); err != nil {
+					if ctx.Err() != nil {
+						return ctx.Err()
 					}
 					log.Warn("[warmBAL] state task failed", "worker", w, "account", account.Address, "err", err)
 				}
@@ -660,7 +662,8 @@ func (bra *BlockReadAheader) warmBALState(ctx context.Context, db kv.RoDB, bal t
 			return nil
 		})
 	}
-	return wg.Wait()
+	_ = wg.Wait()
+	return firstFailure(errs...)
 }
 
 // warmTxns splits txns into workers ranges, at most len(txns). Each worker calls begins.Done once its BeginRo returns.

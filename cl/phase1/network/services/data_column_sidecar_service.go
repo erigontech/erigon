@@ -534,7 +534,7 @@ func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSi
 		return func(context.Context) {}
 	}
 	// The block may have waited for its parent, the EL or recovery while finality moved on; peers would ignore
-	// or reject its Fulu columns then.
+	// or reject its columns then.
 	slot, ok := s.afterFinality(sidecars[0])
 	if !ok {
 		log.Debug("[dataColumnSidecarService] not publishing local columns below finality", "slot", slot)
@@ -568,14 +568,13 @@ func (s *dataColumnSidecarService) ClaimColumns(sidecars []*cltypes.DataColumnSi
 	}
 }
 
-// afterFinality returns the sidecar's slot and whether peers would still accept the sidecar. For Fulu, its slot is
-// after the finalized epoch start and the finalized checkpoint is an ancestor of its block. Gloas has no finality
-// rules, but its block must be imported or still importable: recovery also runs for blocks backfilled below finality,
-// whose columns peers no longer need.
+// afterFinality returns the sidecar's slot and whether peers would still accept the sidecar. Its slot must be after the
+// finalized epoch start. For Fulu, the finalized checkpoint must also be an ancestor of its block. For Gloas, its block
+// must be imported or still importable: recovery also runs for backfilled blocks, whose columns peers no longer need.
 func (s *dataColumnSidecarService) afterFinality(sidecar *cltypes.DataColumnSidecar) (uint64, bool) {
 	if sidecar.Version() >= clparams.GloasVersion {
 		_, _, notImportable := s.lookupBlock(sidecar.Slot, sidecar.BeaconBlockRoot)
-		return sidecar.Slot, !notImportable
+		return sidecar.Slot, !notImportable && !s.isFinalizedSlot(sidecar.Slot)
 	}
 	header := sidecar.SignedBlockHeader.Header
 	finalizedCheckpoint := s.forkChoice.FinalizedCheckpoint()
@@ -629,9 +628,16 @@ func (s *dataColumnSidecarService) processGloasMessage(ctx context.Context, subn
 		return ErrIgnore
 	}
 
+	block, ok, notImportable := s.lookupBlock(slot, blockRoot)
+
+	// [IGNORE] The sidecar is from a slot greater than the latest finalized slot. Checked after the lookup, which can
+	// wait for an import that moves finality.
+	if s.isFinalizedSlot(slot) {
+		return ErrIgnore
+	}
+
 	// [IGNORE] A valid block for the sidecar's slot has been seen.
 	// Only checks recent blocks in forkChoice memory - older blocks don't need sidecar validation.
-	block, ok, notImportable := s.lookupBlock(slot, blockRoot)
 	if !ok {
 		// [REJECT] The block for the sidecar passes validation.
 		if s.forkChoice.IsBlockInvalid(blockRoot) {
@@ -780,11 +786,16 @@ func (s *dataColumnSidecarService) importedBlock(root common.Hash) (*cltypes.Sig
 	return s.forkChoice.GetBlock(root)
 }
 
+// isFinalizedSlot reports whether slot is at or below the start slot of the finalized checkpoint's epoch.
+func (s *dataColumnSidecarService) isFinalizedSlot(slot uint64) bool {
+	finalizedStartSlot, ok := safeMultiplyUint64(s.forkChoice.FinalizedCheckpoint().Epoch, s.cfg.SlotsPerEpoch)
+	return !ok || slot <= finalizedStartSlot
+}
+
 // blockNotImportable reports whether fork choice rejects a block at slot, as at or below the finalized checkpoint
 // start slot or the anchor slot. A Gloas sidecar whose block is unknown at such a slot can never be validated.
 func (s *dataColumnSidecarService) blockNotImportable(slot uint64) bool {
-	finalizedStartSlot, ok := safeMultiplyUint64(s.forkChoice.FinalizedCheckpoint().Epoch, s.cfg.SlotsPerEpoch)
-	return !ok || slot <= max(finalizedStartSlot, s.forkChoice.AnchorSlot())
+	return slot <= s.forkChoice.AnchorSlot() || s.isFinalizedSlot(slot)
 }
 
 // scheduleSidecarForLaterProcessing queues a GLOAS sidecar until its block arrives.

@@ -106,6 +106,9 @@ func runCaplinNode(ctx context.Context, cliCtx *cli.Command) error {
 
 	config.Devnet = devnet
 	config.NetworkId = networkId
+	if _, err := caplin1.ResolveCaplinRetention(ctx, cfg.Dirs, chainName, &config, nil, true, log.Root()); err != nil {
+		return fmt.Errorf("resolve Caplin retention: %w", err)
+	}
 	return caplin1.RunCaplinService(ctx, executionEngine, config, cfg.Dirs, getters.NewExecutionEngineReader(ctx, executionEngine), nil, nil, blockSnapBuildSema)
 }
 

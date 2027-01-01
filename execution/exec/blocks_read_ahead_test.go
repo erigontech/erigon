@@ -1286,7 +1286,6 @@ func captureWarnings(t *testing.T) *bytes.Buffer {
 	return &logs
 }
 
-// warmCredits runs the credits pass of a block without transactions.
 func warmCredits(t *testing.T, db kv.RoDB) {
 	enableSystemCallWarmup(t)
 	header := &types.Header{Number: *uint256.NewInt(1), Coinbase: common.Address{19: 1}, Difficulty: *uint256.NewInt(1)}
@@ -1310,11 +1309,14 @@ func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
 		mmap.BatchPrefetch = false
 		logs := captureWarnings(t)
 		var begins atomic.Int64
-		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
 			if begins.Add(1) == 1 {
 				return nil, kv.ErrReadTxLimitExceeded
 			}
 			time.Sleep(time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, errors.New("database read failed")
 		}}
 
@@ -1322,6 +1324,29 @@ func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
 
 		require.Equal(t, int64(2), begins.Load(), "the trie and the state warmup each begin one read transaction")
 		require.Regexp(t, `block credits failed.*database read failed`, logs.String())
+	})
+}
+
+func TestWarmBALStateKeepsReadFailureOfASecondWorkerBesidePermitRefusal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var begins atomic.Int64
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
+			if begins.Add(1) == 1 {
+				return nil, kv.ErrReadTxLimitExceeded
+			}
+			time.Sleep(time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("database read failed")
+		}}
+		bal := threeAccountChanges()
+		tasks, workers := makeBALWarmupPlan(bal, 2)
+
+		err := NewBlockReadAheader().warmBALState(t.Context(), db, bal, tasks, balCodeWarmupNone, nil, workers)
+
+		require.Equal(t, int64(2), begins.Load(), "each state worker begins one read transaction")
+		require.EqualError(t, err, "database read failed")
 	})
 }
 
@@ -1337,15 +1362,19 @@ func TestWarmBodyLimitsWorkersToTransactions(t *testing.T) {
 		return tx, nil
 	}}
 	txns := make(types.Transactions, 4)
+	recipients := make([][]byte, len(txns))
 	for i := range txns {
-		txns[i] = types.NewTransaction(uint64(i), common.Address{19: byte(i + 1)}, nil, 0, nil, nil)
+		recipient := common.Address{19: byte(i + 1)}
+		txns[i] = types.NewTransaction(uint64(i), recipient, nil, 0, nil, nil)
+		recipients[i] = recipient[:]
 	}
 	header := &types.Header{Number: *uint256.NewInt(1)}
 
 	NewBlockReadAheader().warmBody(t.Context(), db, header, &types.Body{Transactions: txns}, nil, math.MaxInt)
 
 	require.Equal(t, int64(len(txns)), txnBegins.Load(), "transaction warmup workers")
-	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains, "the warmup must read every transaction recipient")
+	require.Equal(t, slices.Repeat([]kv.Domain{kv.AccountsDomain}, len(txns)), tx.domains)
+	require.ElementsMatch(t, recipients, tx.keys, "the warmup must read every transaction recipient once")
 }
 
 func TestBlockCredits(t *testing.T) {

@@ -114,7 +114,7 @@ func BenchmarkTouchedSlots(b *testing.B) {
 		cc := &commitmentCalculator{branchPrefetch: p}
 		b.ReportAllocs()
 		for b.Loop() {
-			cc.prefetchBAL(list)
+			cc.prefetchBAL(list, hashBALKeys(list))
 			if len(p.work) != slots+1 {
 				b.Fatal(len(p.work))
 			}

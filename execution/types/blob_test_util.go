@@ -18,6 +18,7 @@ package types
 
 import (
 	"fmt"
+	"sync"
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/holiman/uint256"
@@ -73,36 +74,43 @@ func MakeBlobTxnRlp() ([]byte, []goethkzg.KZGCommitment) {
 	return wrapperRlp, []goethkzg.KZGCommitment{commitment0, commitment1}
 }
 
+type v1TestBlobData struct {
+	blobs       [2]goethkzg.Blob
+	commitments [2]goethkzg.KZGCommitment
+	proofs      KZGProofs
+}
+
+// Computing the cell proofs of the test blobs takes hundreds of milliseconds, so it is done once per process.
+var v1TestBlobs = sync.OnceValue(func() (b v1TestBlobData) {
+	copy(b.blobs[0][:], hexutil.MustDecodeHex(testdata.ValidBlob1Hex))
+	copy(b.blobs[1][:], hexutil.MustDecodeHex(testdata.ValidBlob2Hex))
+	b.proofs = make(KZGProofs, 0, 2*params.CellsPerExtBlob)
+	for i := range b.blobs {
+		commitment, err := kzg.Ctx().BlobToKZGCommitment(&b.blobs[i], 0)
+		if err != nil {
+			panic(err)
+		}
+		b.commitments[i] = commitment
+		_, proofs, err := kzg.Ctx().ComputeCellsAndKZGProofs(&b.blobs[i], 4)
+		if err != nil {
+			panic(err)
+		}
+		for _, p := range &proofs {
+			b.proofs = append(b.proofs, KZGProof(p))
+		}
+	}
+	return b
+})
+
 func MakeV1WrappedBlobTxnRlp() ([]byte, []goethkzg.KZGCommitment) {
 	bodyRlp := hexutil.MustDecodeHex(testdata.BodyRlpHex)
 	blobsRlpPrefix := hexutil.MustDecodeHex("fa040008")
 	blobRlpPrefix := hexutil.MustDecodeHex("ba020000")
 
-	blob0, blob1 := goethkzg.Blob{}, goethkzg.Blob{}
-	copy(blob0[:], hexutil.MustDecodeHex(testdata.ValidBlob1Hex))
-	copy(blob1[:], hexutil.MustDecodeHex(testdata.ValidBlob2Hex))
-
-	kzgCtx := kzg.Ctx()
-	commitment0, _ := kzgCtx.BlobToKZGCommitment(&blob0, 0)
-	commitment1, _ := kzgCtx.BlobToKZGCommitment(&blob1, 0)
-
-	_, p1, err := kzgCtx.ComputeCellsAndKZGProofs(&blob0, 4)
-	if err != nil {
-		fmt.Println("error", err)
-		return nil, nil
-	}
-	_, p2, err := kzgCtx.ComputeCellsAndKZGProofs(&blob1, 4)
-	if err != nil {
-		fmt.Println("error", err)
-		return nil, nil
-	}
-	proofs := make(KZGProofs, 0, 256)
-	for _, pp := range &p1 {
-		proofs = append(proofs, KZGProof(pp))
-	}
-	for _, pp := range &p2 {
-		proofs = append(proofs, KZGProof(pp))
-	}
+	v1 := v1TestBlobs()
+	blob0, blob1 := v1.blobs[0], v1.blobs[1]
+	commitment0, commitment1 := v1.commitments[0], v1.commitments[1]
+	proofs := v1.proofs
 
 	wrapperRlp := hexutil.MustDecodeHex("03fa04329e")
 	wrapperRlp = append(wrapperRlp, bodyRlp...)
@@ -195,36 +203,13 @@ func MakeV1WrappedBlobTxn(chainId *uint256.Int) *BlobTxWrapper {
 	wrappedTxn.Commitments = make(BlobKzgs, 2)
 	wrappedTxn.Proofs = make(KZGProofs, 0, 2*params.CellsPerExtBlob)
 
-	copy(wrappedTxn.Blobs[0][:], hexutil.MustDecodeHex(testdata.ValidBlob1Hex))
-	copy(wrappedTxn.Blobs[1][:], hexutil.MustDecodeHex(testdata.ValidBlob2Hex))
-
-	kzgCtx := kzg.Ctx()
-	commitment0, err := kzgCtx.BlobToKZGCommitment((*goethkzg.Blob)(&wrappedTxn.Blobs[0]), 0)
-	if err != nil {
-		panic(err)
+	v1 := v1TestBlobs()
+	for i := range v1.blobs {
+		wrappedTxn.Blobs[i] = Blob(v1.blobs[i])
+		wrappedTxn.Commitments[i] = KZGCommitment(v1.commitments[i])
 	}
-	commitment1, err := kzgCtx.BlobToKZGCommitment((*goethkzg.Blob)(&wrappedTxn.Blobs[1]), 0)
-	if err != nil {
-		panic(err)
-	}
-	copy(wrappedTxn.Commitments[0][:], commitment0[:])
-	copy(wrappedTxn.Commitments[1][:], commitment1[:])
-
-	_, p1, err := kzgCtx.ComputeCellsAndKZGProofs((*goethkzg.Blob)(&wrappedTxn.Blobs[0]), 4)
-	if err != nil {
-		panic(err)
-	}
-	_, p2, err := kzgCtx.ComputeCellsAndKZGProofs((*goethkzg.Blob)(&wrappedTxn.Blobs[1]), 4)
-	if err != nil {
-		panic(err)
-	}
-
-	for _, pp := range &p1 {
-		wrappedTxn.Proofs = append(wrappedTxn.Proofs, KZGProof(pp))
-	}
-	for _, pp := range &p2 {
-		wrappedTxn.Proofs = append(wrappedTxn.Proofs, KZGProof(pp))
-	}
+	commitment0, commitment1 := v1.commitments[0], v1.commitments[1]
+	wrappedTxn.Proofs = append(wrappedTxn.Proofs, v1.proofs...)
 
 	wrappedTxn.Tx.BlobVersionedHashes = make([]common.Hash, 2)
 	wrappedTxn.Tx.BlobVersionedHashes[0] = common.Hash(kzg.KZGToVersionedHash(commitment0))

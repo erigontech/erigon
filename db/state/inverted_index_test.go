@@ -1900,6 +1900,7 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 		return nil
 	}))
 
+	var exp []uint64
 	for k, txNums := range m {
 		lo, hi := int(txNums[0]), int(txNums[len(txNums)-1])
 		bounds := []int{-1, lo, lo + 1, (lo + hi) / 2, hi, hi + 1}
@@ -1907,7 +1908,7 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 			for _, to := range bounds {
 				for _, asc := range []order.By{order.Asc, order.Desc} {
 					for _, limit := range []int{-1, 3} {
-						var exp []uint64
+						exp = exp[:0]
 						for _, n := range txNums {
 							if asc && (from < 0 || n >= uint64(from)) && (to < 0 || n < uint64(to)) ||
 								!asc && (from < 0 || n <= uint64(from)) && (to < 0 || n > uint64(to)) {
@@ -1942,7 +1943,7 @@ func requireIIChunks(t *testing.T, tx kv.Tx, table string, m iiChunkModel) {
 				require.NoError(t, s.Seek(uint64(target)))
 				got, err := stream.ToArrayU64(s)
 				require.NoError(t, err)
-				var exp []uint64
+				exp = exp[:0]
 				for _, n := range txNums {
 					if asc && n > head && n >= uint64(target) || !asc && n < head && n <= uint64(target) {
 						exp = append(exp, n)

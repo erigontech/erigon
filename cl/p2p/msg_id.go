@@ -27,14 +27,20 @@ import (
 // A payload above the topic's size limit also uses MESSAGE_DOMAIN_INVALID_SNAPPY: it is rejected before its decoded
 // data is allocated (see gossip.MaxUncompressedSize and NetworkConfig.MaxCompressedPayloadSize).
 func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
-	topic := pmsg.GetTopic()
 	buf := pool.GetBuffer()
 	defer pool.PutBuffer(buf)
+	return msgID(buf, pmsg, beaconCfg, networkCfg)
+}
+
+func msgID(buf *bytes.Buffer, pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
+	topic := pmsg.GetTopic()
 	preimage := append(buf.AvailableBuffer(), networkCfg.MessageDomainValidSnappy[:]...)
 	preimage = binary.LittleEndian.AppendUint64(preimage, uint64(len(topic)))
 	preimage = append(preimage, topic...)
 	preimage, err := gossip.AppendDecompressedMessage(preimage, gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg)
-	*buf = *bytes.NewBuffer(preimage[:0]) // keeps the grown capacity for the next message
+	if cap(preimage) <= pool.MaxBufferCap {
+		*buf = *bytes.NewBuffer(preimage[:0]) // keeps the grown capacity for the next message
+	}
 	var sum [sha256.Size]byte
 	if err != nil {
 		copy(preimage, networkCfg.MessageDomainInvalidSnappy[:])

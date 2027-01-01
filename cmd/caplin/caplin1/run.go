@@ -18,11 +18,15 @@ package caplin1
 
 import (
 	"context"
+	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/spf13/afero"
@@ -79,12 +83,38 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/node/ethconfig"
 	p2pnat "github.com/erigontech/erigon/p2p/nat"
 )
+
+type caplinWriter struct {
+	sync.WaitGroup
+	cancel   context.CancelFunc
+	unlock   func()
+	closeDBs func()
+}
+
+func lockCaplinWriter(parent context.Context, dirs datadir.Dirs) (context.Context, *caplinWriter, error) {
+	unlock, err := dirs.TryCaplinFlock()
+	if err != nil {
+		return nil, nil, fmt.Errorf("lock Caplin datadir: %w", err)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	return ctx, &caplinWriter{cancel: cancel, unlock: unlock}, nil
+}
+
+func (w *caplinWriter) close() {
+	defer w.unlock()
+	w.cancel()
+	w.Wait()
+	if w.closeDBs != nil {
+		w.closeDBs()
+	}
+}
 
 func OpenCaplinDatabase(ctx context.Context,
 	dbPath string,
@@ -122,20 +152,18 @@ func OpenCaplinDatabase(ctx context.Context,
 			return kv.ChaindataTablesCfg
 		}).MustOpen()
 
-	tx, err := db.BeginRw(ctx)
-	if err != nil {
+	if err := db.Update(ctx, func(kv.RwTx) error { return nil }); err != nil {
+		db.Close()
+		blobDB.Close()
 		return nil, nil, nil, err
 	}
-	defer tx.Rollback()
-
-	if err := tx.Commit(); err != nil {
-		return nil, nil, nil, err
-	}
+	blobStorage := blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
 	closeDBs := func() {
+		blobStorage.Close()
 		db.Close()
 		blobDB.Close()
 	}
-	return db, blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir)), closeDBs, nil
+	return db, blobStorage, closeDBs, nil
 }
 
 func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
@@ -149,6 +177,167 @@ func OpenCaplinIndexDb(ctx context.Context, dbPath string) (kv.RwDB, error) {
 		WithTableCfg(func(defaultBuckets kv.TableCfg) kv.TableCfg { // TODO: move Caplin tables to own tables cofig
 			return kv.ChaindataTablesCfg
 		}).Open(ctx)
+}
+
+func ReadCaplinRetention(dirs datadir.Dirs) (*clparams.CaplinRetention, error) {
+	file := dirs.CaplinRetentionPath()
+	data, err := os.ReadFile(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var stored *struct {
+		Blocks, States *bool
+		Sidecars       struct {
+			Archive        *bool
+			Slot, Distance *uint64
+		}
+	}
+	if err := json.Unmarshal(data, &stored, json.RejectUnknownMembers(true)); err != nil {
+		return nil, fmt.Errorf("read %s: %w", file, err)
+	}
+	if stored == nil {
+		return nil, fmt.Errorf("stored Caplin retention in %s is null", file)
+	}
+	sidecars := stored.Sidecars
+	if stored.Blocks == nil || stored.States == nil || sidecars.Archive == nil || sidecars.Slot == nil || sidecars.Distance == nil {
+		return nil, fmt.Errorf("stored Caplin retention in %s has a missing or null field", file)
+	}
+	return &clparams.CaplinRetention{
+		Blocks:   *stored.Blocks,
+		States:   *stored.States,
+		Sidecars: clparams.CaplinFloor{Archive: *sidecars.Archive, Slot: *sidecars.Slot, Distance: *sidecars.Distance},
+	}, nil
+}
+
+func caplinHasRun(ctx context.Context, index kv.RoDB) (bool, error) {
+	tx, err := index.BeginRo(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	return tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+}
+
+func ResolveCaplinRetention(ctx context.Context, dirs datadir.Dirs, chain string, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, standalone bool, logger log.Logger) (uint64, error) {
+	stored, err := ReadCaplinRetention(dirs)
+	if err != nil {
+		return 0, err
+	}
+	config.StoredRetention = stored
+	if stored == nil {
+		if config.PruneFlagsSet || config.Retention.Sidecars.Slot == 0 {
+			return 0, nil
+		}
+		index, err := OpenCaplinIndexDb(ctx, dirs.CaplinIndexing)
+		if err != nil {
+			return 0, err
+		}
+		defer index.Close()
+		ran, err := caplinHasRun(ctx, index)
+		if err != nil || !ran {
+			return 0, err
+		}
+		return config.Retention.Sidecars.Slot, nil
+	}
+	const resetWarning = "Before running without --dry-run, verify that --chain matches the datadir and check the file list. " +
+		"The reset clears Caplin retention and removes chaindata, blob sidecars and data columns. " +
+		"By default it also removes local snapshot files outside the published list"
+	if !stored.MayChangeTo(config.Retention, beaconCfg.DefaultSidecarWindowSlots()) {
+		refusal := fmt.Sprintf("cannot change Caplin retention (stored %s, requested %s)", stored.Flags(), config.Retention.Flags())
+		if _, known := snapcfg.KnownCfg(chain); chain == "" || !known {
+			return 0, fmt.Errorf("%s. Start with a new datadir", refusal)
+		}
+		reset := "erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain
+		return 0, fmt.Errorf("%s. To reset, stop the node and first run %s --caplin-blobs --dry-run. %s. After the reset, start with the new flags",
+			refusal, reset, resetWarning)
+	}
+	if !config.PruneFlagsSet {
+		config.Retention = stored.WithDeprecatedFlags(config.Retention)
+		logger.Info("Using stored Caplin retention", "flags", config.Retention.Flags())
+	}
+	if standalone && config.Retention != (clparams.CaplinRetention{}) {
+		return 0, fmt.Errorf("standalone Caplin keeps only the minimal Caplin retention, but the datadir stores %s. Run Caplin inside erigon or use a new datadir. To reset on a chain with published snapshots, stop the node and first run erigon seg reset with --datadir, --chain and --caplin-blobs --dry-run. %s",
+			config.Retention.Flags(), resetWarning)
+	}
+	if config.EnableEngineAPI && config.Retention != (clparams.CaplinRetention{}) {
+		return 0, fmt.Errorf("--caplin.use-engine-api keeps only the minimal Caplin retention, but the datadir stores %s. Start without --caplin.use-engine-api, or first store the smaller setting: one start with --caplin.prune.mode=minimal and without --caplin.use-engine-api",
+			config.Retention.Flags())
+	}
+	if config.ColumnKeepSlots > 0 && config.ColumnKeepSlots < stored.Sidecars.Distance {
+		return 0, fmt.Errorf("--caplin.columns-keep-slots=%d keeps fewer data columns than the stored Caplin retention %s: remove --caplin.columns-keep-slots",
+			config.ColumnKeepSlots, stored.Flags())
+	}
+	return stored.Sidecars.Slot, nil
+}
+
+func storeCaplinRetention(ctx context.Context, dirs datadir.Dirs, index kv.RwDB, config *clparams.CaplinConfig, beaconCfg *clparams.BeaconChainConfig, logger log.Logger) error {
+	tx, err := index.BeginRw(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	previous, err := ReadCaplinRetention(dirs)
+	if err != nil {
+		return err
+	}
+	if stored := config.StoredRetention; (stored == nil) != (previous == nil) || stored != nil && *stored != *previous {
+		return errors.New("retention changed during startup, restart Caplin")
+	}
+	if previous == nil && !config.PruneFlagsSet {
+		ran, err := tx.Has(kv.HighestFinalized, kv.HighestFinalizedKey)
+		if err != nil || ran {
+			return err
+		}
+	}
+	if previous != nil && *previous == config.Retention {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	data, err := json.Marshal(config.Retention)
+	if err != nil {
+		return err
+	}
+	file := dirs.CaplinRetentionPath()
+	tmpPath := file + ".tmp"
+	if err := dir.RemoveFile(tmpPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err == nil {
+		err = os.Rename(tmpPath, file)
+	}
+	if err != nil {
+		return errors.Join(err, dir.RemoveFile(tmpPath))
+	}
+	if err := dir.FsyncDir(filepath.Dir(file)); err != nil {
+		return err
+	}
+	config.StoredRetention = new(config.Retention)
+	if previous != nil && (!config.Retention.MayChangeTo(*previous, beaconCfg.DefaultSidecarWindowSlots()) ||
+		previous.Sidecars.Distance > 0 && config.Retention.Sidecars.Distance == 0) {
+		warnCaplinReduction(logger, *previous, config.Retention, beaconCfg)
+	}
+	return nil
+}
+
+func warnCaplinReduction(logger log.Logger, previous, next clparams.CaplinRetention, beaconCfg *clparams.BeaconChainConfig) {
+	if previous.Sidecars == (clparams.CaplinFloor{Archive: true}) {
+		if window := beaconCfg.MinSlotsForDataColumnSidecarsRequests(); next.Sidecars.Distance > window {
+			logger = logger.New("columns", fmt.Sprintf("data columns older than the %d-slot serving window are not on disk, and this range fills as the head advances", window))
+		}
+	}
+	logger.Warn("Reduced Caplin retention", "old", previous.Flags(), "new", next.Flags())
 }
 
 // upgradeGenesisState applies sequential fork upgrades to bring a genesis state from
@@ -223,6 +412,14 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
+	return runCaplinService(ctx, engine, config, dirs, eth1Getter, snDownloader, creds, snBuildSema, nil)
+}
+
+func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
+	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
+	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
+	onAntiquaryStart func(kv.RwDB, blob_storage.DataColumnStorage, fork_graph.ForkGraph),
+) error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
@@ -243,6 +440,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 			return err
 		}
 	}
+
+	ctx, writer, err := lockCaplinWriter(ctx, dirs)
+	if err != nil {
+		return err
+	}
+	defer writer.close()
 
 	genesisDb := genesisdb.NewGenesisDB(beaconConfig, dirs.CaplinGenesis)
 	var genesisState *state.CachingBeaconState
@@ -345,11 +548,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
-	// Join maintenance before closing the databases it uses.
-	defer closeDBs()
-	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
-		return fmt.Errorf("forget blob history: %w", err)
-	}
+	writer.closeDBs = closeDBs
 
 	// Write the genesis beacon block to the index DB before the sentinel and fork
 	// choice are created. This ensures the genesis block is available when peers
@@ -380,18 +579,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 		engineWithCfg.SetBeaconChainConfig(beaconConfig)
 	}
 
-	ctx, cn := context.WithCancel(ctx)
-	defer cn()
-
 	option := &option{}
 	for _, opt := range caplinOptions {
 		opt(option)
 	}
 
 	logger := log.New("app", "caplin")
-
-	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
-	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	epbsPool := pool.NewEpbsPool()
 	pool := pool.NewOperationsPool(beaconConfig)
@@ -416,11 +609,12 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// create the public keys registry
 	pksRegistry := public_keys_registry.NewHeadViewPublicKeysRegistry(syncedDataManager)
 	validatorParameters := validator_params.NewValidatorParams()
-	forkGraphDisk, err := fork_graph.NewForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
+	forkGraphDisk, err := fork_graph.OpenForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
 	if err != nil {
 		logger.Error("Could not create fork graph", "err", err)
 		return err
 	}
+	defer forkGraphDisk.Close()
 	forkChoice, err := forkchoice.NewForkChoiceStore(
 		ethClock, state, engine, pool, forkGraphDisk,
 		emitters, syncedDataManager, blobStorage, pksRegistry, validatorParameters, doLMDSampling, indexDB,
@@ -477,8 +671,31 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	if err != nil {
 		return err
 	}
+	closeP2P := func() {
+		writer.cancel()
+		listener := p2p.UDPv5Listener()
+		listener.Close()
+		listener.LocalNode().Database().Close()
+		p2p.Host().Close()
+	}
+	if err := storeCaplinRetention(ctx, dirs, indexDB, &config, beaconConfig, log.Root()); err != nil {
+		closeP2P()
+		return fmt.Errorf("store Caplin retention: %w", err)
+	}
+	if config.DeprecatedFlags != "" {
+		log.Warn(config.CaplinRetentionWarning(beaconConfig))
+	}
+	if err := stages.ForgetBlobHistoryIfKeepingAll(ctx, config, blobStorage); err != nil {
+		closeP2P()
+		return fmt.Errorf("forget blob history: %w", err)
+	}
+
+	csn := openCaplinSnapshots(beaconConfig, dirs, snDownloader != nil, logger)
+	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
+
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
 	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	defer columnStorage.Close()
 	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
 	defer stopCleanup()
 	das.InitEarliestAvailableSlot(ctx, peerDasState, columnStorage, beaconConfig, &config, ethClock.GetCurrentSlot())
@@ -645,9 +862,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	stateSnapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{ChainName: beaconConfig.ConfigName}, dirs, snapshotsync.MakeCaplinStateSnapshotsTypes(indexDB, beaconConfig), logger)
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
-	go func() {
-		keepGoing := true
-		for keepGoing {
+	writer.Go(func() {
+		if onAntiquaryStart != nil {
+			onAntiquaryStart(indexDB, columnStorage, forkGraphDisk)
+		}
+		for {
 			select {
 			case <-ctx.Done():
 				return
@@ -655,11 +874,11 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 				if err := antiq.Loop(); err != nil {
 					logger.Warn("Antiquary failed", "err", err)
 				} else {
-					keepGoing = false
+					return
 				}
 			}
 		}
-	}()
+	})
 
 	if err := tx.Commit(); err != nil {
 		return err

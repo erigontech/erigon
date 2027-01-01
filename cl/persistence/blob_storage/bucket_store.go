@@ -66,6 +66,8 @@ type bucketStore struct {
 	// pruneFloor changes only under pruneMutex; it is atomic so readers that must not queue
 	// behind a pending prune can still load it.
 	pruneFloor  atomic.Uint64
+	closed      bool
+	maintenance sync.WaitGroup
 	bucketLocks keyedLocks[uint64]
 	// dropRows, when set, deletes the index rows of a bucket's roots before the bucket is removed.
 	dropRows    func(roots []common.Hash) error
@@ -79,6 +81,23 @@ type bucketStore struct {
 
 func (b *bucketStore) init(fs afero.Fs) {
 	b.fs = fs
+}
+
+func (b *bucketStore) Close() {
+	b.pruneMutex.Lock()
+	b.closed = true
+	b.pruneMutex.Unlock()
+	b.maintenance.Wait()
+}
+
+func (b *bucketStore) startMaintenance() error {
+	b.pruneMutex.RLock()
+	defer b.pruneMutex.RUnlock()
+	if b.closed {
+		return io.ErrClosedPipe
+	}
+	b.maintenance.Add(1)
+	return nil
 }
 
 // Waiters keep their key alive. Never hold the registry mutex while waiting
@@ -384,6 +403,10 @@ func (b *bucketStore) pruneBetween(ctx context.Context, keepBelow, slot uint64) 
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
 	}
+	if err := b.startMaintenance(); err != nil {
+		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
+	}
+	defer b.maintenance.Done()
 	buckets, cutoff, err := b.advancePruneFloor(ctx, slot)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrPruneNotStarted, err)
