@@ -1369,7 +1369,7 @@ func TestStorageRangeAtRejectsBlockAheadOfExecution(t *testing.T) {
 	m, aheadHash := newHeaderAheadTester(t)
 	api := NewPrivateDebugAPI(newBaseApiForTest(m), m.DB, nil, &rpccfg.DebugApiConfig{})
 
-	_, err := api.StorageRangeAt(m.Ctx, aheadHash, 0, m.Address, nil, 10)
+	_, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(aheadHash, true), 0, m.Address, nil, 10)
 	require.ErrorContains(t, err, "not executed")
 }
 
@@ -1377,7 +1377,7 @@ func TestStorageRangeAtRejectsOverlayOnlyHead(t *testing.T) {
 	base, m, overlayHeader := newOverlayAheadTestAPI(t)
 	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
-	_, err := api.StorageRangeAt(m.Ctx, overlayHeader.Hash(), 0, m.Address, nil, 10)
+	_, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(overlayHeader.Hash(), true), 0, m.Address, nil, 10)
 	require.ErrorContains(t, err, "not executed")
 }
 
@@ -1386,7 +1386,7 @@ func TestStorageRangeAtRejectsOverlayReorgAtExecutedHeight(t *testing.T) {
 	reorgHeader := writeOverlayReorgHeader(t, base, m)
 	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
-	_, err := api.StorageRangeAt(m.Ctx, reorgHeader.Hash(), 0, m.Address, nil, 10)
+	_, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(reorgHeader.Hash(), true), 0, m.Address, nil, 10)
 	require.ErrorContains(t, err, "not available in the committed view")
 }
 
@@ -1396,7 +1396,7 @@ func TestStorageRangeAtPropagatesOverlayProbeError(t *testing.T) {
 	base._blockReader = failOverlayHeaderNumberBlockReader{FullBlockReader: base._blockReader, err: wantErr}
 	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
-	_, err := api.StorageRangeAt(m.Ctx, overlayHeader.Hash(), 0, m.Address, nil, 10)
+	_, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(overlayHeader.Hash(), true), 0, m.Address, nil, 10)
 	require.ErrorIs(t, err, wantErr)
 }
 
@@ -1404,7 +1404,7 @@ func TestStorageRangeAtUnknownHashReturnsEmpty(t *testing.T) {
 	base, m, _ := newOverlayAheadTestAPI(t)
 	api := NewPrivateDebugAPI(base, m.DB, nil, &rpccfg.DebugApiConfig{})
 
-	result, err := api.StorageRangeAt(m.Ctx, common.Hash{0xff}, 0, m.Address, nil, 10)
+	result, err := api.StorageRangeAt(m.Ctx, rpc.BlockNumberOrHashWithHash(common.Hash{0xff}, true), 0, m.Address, nil, 10)
 	require.NoError(t, err)
 	require.Empty(t, result.Storage)
 	require.Nil(t, result.NextKey)

@@ -211,7 +211,7 @@ var pruneGatingEndpoints = []pruneGatingEndpoint{
 		return apis.debug.AccountRange(ctx, bnh, testAddr[:], 1, true, true, nil)
 	}},
 	{"debug_storageRangeAt", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
-		return apis.debug.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 1)
+		return apis.debug.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr, nil, 1)
 	}},
 	{"debug_getModifiedAccountsByNumber", gatedByHistory, func(ctx context.Context, apis pruneGatingAPIs, ref pruneGatingRef) (any, error) {
 		return apis.debug.GetModifiedAccountsByNumber(ctx, rpc.BlockNumber(ref.num), nil)

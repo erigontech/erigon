@@ -341,7 +341,7 @@ Returns information about a range of storage locations for a contract address.
 
 | Parameter       | Type              | Description                             |
 | --------------- | ----------------- | --------------------------------------- |
-| blockHash       | DATA, 32 Bytes    | Hash of block at which to retrieve data |
+| block           | QUANTITY, TAG or HASH | Canonical block number, tag or hash. Pending blocks are unsupported. |
 | txIndex         | Integer           | Transaction index in the block. The storage is read before this transaction runs; a larger index than the number of transactions returns `-32602` |
 | contractAddress | DATA, 20 Bytes    | Contract address                        |
 | keyStart        | DATA              | Storage key, or key prefix, to start from |
