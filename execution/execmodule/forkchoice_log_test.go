@@ -2,6 +2,7 @@ package execmodule
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -41,8 +42,9 @@ func TestHeadValidatedLogsBlockAtInfo(t *testing.T) {
 }
 
 func TestChainTipGaugeHoldsTheLastTimedBlock(t *testing.T) {
+	rec := &recordCollector{}
 	logger := log.New()
-	logger.SetHandler(log.DiscardHandler())
+	logger.SetHandler(rec)
 	e := &ExecModule{logger: logger, forkValidator: newForkValidator(context.Background(), 0, nil, nil, 1, nil)}
 	head := func(hash common.Hash, validation time.Duration) {
 		if validation > 0 {
@@ -55,10 +57,15 @@ func TestChainTipGaugeHoldsTheLastTimedBlock(t *testing.T) {
 	require.Equal(t, 30.0, metrics.ChainTipMgasPerSec.GetValue())
 	head(common.Hash{2}, 3*time.Second)
 	require.Equal(t, 10.0, metrics.ChainTipMgasPerSec.GetValue())
+	speed := rec.records[1].Ctx
+	i := slices.Index(speed, any("mgas/s"))
+	require.GreaterOrEqual(t, i, 0)
+	require.Equal(t, []any{"mgas/s", "10.00", "avg mgas/s", "14.75"}, speed[i:i+4])
 
 	gas, seconds := e.accumGasMgas, e.accumTimeSec
 	head(common.Hash{3}, 0)
 	require.Equal(t, 10.0, metrics.ChainTipMgasPerSec.GetValue(), "a block without timings has no speed")
 	require.Equal(t, gas, e.accumGasMgas, "a block without timings must not add gas to the average")
 	require.Equal(t, seconds, e.accumTimeSec)
+	require.NotContains(t, rec.records[2].Ctx, any("mgas/s"))
 }

@@ -175,13 +175,34 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 }
 
 func TestExecBlockGaugesCountAReplayedBlockOnce(t *testing.T) {
+	disableExecGaugeReset()
 	fx := counterChainFixture(t, poolTestTxs)
 	blocks := mxExecBlocks.GetValue()
 
 	require.NoError(t, runPoolReplay(t, context.Background(), fx, "4", nil))
 
 	require.Equal(t, 1.0, mxExecBlocks.GetValue()-blocks)
-	require.InDelta(t, poolTestTxs, mxExecTxnPerBlock.GetValue(), 2, "only the two system txs of the block may be added")
+	txnsPerBlock := mxExecTxnPerBlock.GetValue()
+	require.GreaterOrEqual(t, txnsPerBlock, float64(poolTestTxs))
+	require.LessOrEqual(t, txnsPerBlock, float64(poolTestTxs+2), "only the two system txs of the block may be added")
+}
+
+func TestExecBlockGaugeSkipsABlockThatDidNotFinish(t *testing.T) {
+	disableExecGaugeReset()
+	fx := counterChainFixture(t, poolTestTxs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := countPool(t)
+	poolOnRoTxOpen = func() {
+		c.opens.Add(1)
+		cancel()
+	}
+	blocks := mxExecBlocks.GetValue()
+
+	require.ErrorIs(t, runPoolReplay(t, ctx, fx, "4", nil), context.Canceled)
+
+	require.Positive(t, c.opens.Load(), "no pool worker ran: the block was never dispatched")
+	require.Equal(t, blocks, mxExecBlocks.GetValue())
 }
 
 // The first tx runs only after the last one has started. A worker starts the last tx only after an

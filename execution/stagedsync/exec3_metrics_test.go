@@ -124,7 +124,17 @@ func TestProgressCountsEachRunOnceAcrossTicks(t *testing.T) {
 	}
 }
 
+func disableExecGaugeReset() {
+	execResetTask.Lock()
+	defer execResetTask.Unlock()
+	if execResetTask.Timer == nil {
+		execResetTask.Timer = time.NewTimer(resetDelay)
+	}
+	execResetTask.gauges = nil
+}
+
 func TestTxnsPerBlockGaugeKeepsItsValueWithoutNewBlocks(t *testing.T) {
+	disableExecGaugeReset()
 	_, tx := temporaltest.NewTestTx(t)
 	quiet := log.New()
 	quiet.SetHandler(log.DiscardHandler())

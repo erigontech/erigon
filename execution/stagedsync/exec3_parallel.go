@@ -998,7 +998,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 						blockExecutor, exists := pe.blockExecutors[br.BlockNum]
 						pe.RUnlock()
 						if exists {
-							pe.lastExecutedBlockNum.Store(int64(br.BlockNum))
+							pe.blockExecuted(br)
 							if err := blockExecutor.sendResult(ctx, br, false); err != nil {
 								return err
 							}
@@ -1041,7 +1041,7 @@ func (pe *parallelExecutor) execLoop(ctx context.Context) (err error) {
 			pe.RUnlock()
 
 			if ok {
-				pe.lastExecutedBlockNum.Store(int64(blockResult.BlockNum))
+				pe.blockExecuted(blockResult)
 				pe.readCount.Add(blockExecutor.blockIO.ReadCount())
 				pe.writeCount.Add(blockExecutor.blockIO.WriteCount())
 
@@ -1544,6 +1544,13 @@ func (pe *parallelExecutor) execLoopExitCheck(ctx context.Context, reason string
 			pendingBlocks, pendingNums, reason)
 	}
 	return nil
+}
+
+func (pe *parallelExecutor) blockExecuted(res *blockResult) {
+	pe.lastExecutedBlockNum.Store(int64(res.BlockNum))
+	if res.Err == nil {
+		mxExecBlocks.Add(1)
+	}
 }
 
 func (pe *parallelExecutor) recordBlockExecMetrics(be *blockExecutor) {
