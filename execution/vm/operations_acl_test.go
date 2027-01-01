@@ -27,8 +27,8 @@ func TestGasSStoreDoesNotRefill(t *testing.T) {
 	defer evm.putCallContext(scope)
 	scope.cacheGen++
 	require.True(t, scope.useMdGas(params.StateGasPerStorageSet, mdgas.StateGas, nil, tracing.GasChangeIgnored))
-	scope.Stack.push(uint256.Int{})
-	scope.Stack.push(uint256.Int{})
+	scope.Stack.push(new(uint256.Int))
+	scope.Stack.push(new(uint256.Int))
 	old := scope.Gas()
 	oldSpill := scope.stateGasSpill
 
@@ -57,13 +57,13 @@ func TestGasCallDoesNotCharge(t *testing.T) {
 			defer evm.putCallContext(scope)
 			scope.cacheGen++
 			for range 4 {
-				scope.Stack.push(uint256.Int{})
+				scope.Stack.push(new(uint256.Int))
 			}
 			if op == CALL || op == CALLCODE {
-				scope.Stack.push(*uint256.NewInt(1))
+				scope.Stack.push(uint256.NewInt(1))
 			}
-			scope.Stack.push(*uint256.NewInt(0x1000))
-			scope.Stack.push(*uint256.NewInt(100_000))
+			scope.Stack.push(uint256.NewInt(0x1000))
+			scope.Stack.push(uint256.NewInt(100_000))
 
 			cost, err := evm.jt[op].dynamicGas(evm, scope, initial, 0)
 			if op == CALL {
@@ -92,11 +92,11 @@ func TestFrameCallDoesNotSpillStateGas(t *testing.T) {
 	defer evm.putCallContext(scope)
 	scope.cacheGen++
 	for range 4 {
-		scope.Stack.push(uint256.Int{})
+		scope.Stack.push(new(uint256.Int))
 	}
-	scope.Stack.push(*uint256.NewInt(1))
-	scope.Stack.push(*uint256.NewInt(0x1000))
-	scope.Stack.push(*uint256.NewInt(500_000))
+	scope.Stack.push(uint256.NewInt(1))
+	scope.Stack.push(uint256.NewInt(0x1000))
+	scope.Stack.push(uint256.NewInt(500_000))
 	_, err := evm.jt[CALL].dynamicGas(evm, scope, tx.Frames[0].Limits, 0)
 	require.ErrorIs(t, err, ErrOutOfGas)
 	require.Zero(t, evm.FrameContext.Receipts[0].GasUsed.State)

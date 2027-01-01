@@ -510,7 +510,7 @@ func stCaller(_ uint64, scope *CallContext) string {
 }
 
 func opCallValue(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	scope.Stack.push(scope.Contract.value)
+	scope.Stack.push(&scope.Contract.value)
 	return pc, nil, nil
 }
 
@@ -748,7 +748,7 @@ func opExtCodeHash(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, err
 }
 
 func opGasprice(pc uint64, evm *EVM, scope *CallContext) (uint64, []byte, error) {
-	scope.Stack.push(evm.GasPrice)
+	scope.Stack.push(&evm.GasPrice)
 	return pc, nil, nil
 }
 
@@ -1213,7 +1213,7 @@ func (ctx *CallContext) createReturned(evm *EVM, res []byte, addr accounts.Addre
 		addrVal := addr.Value()
 		result.SetBytes(addrVal[:])
 	}
-	ctx.Stack.push(result)
+	ctx.Stack.push(&result)
 	if suberr == ErrExecutionReverted { //nolint:errorlint // intentional bare sentinel check
 		evm.returnData = res // set REVERT data to return data buffer
 		return
