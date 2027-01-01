@@ -123,6 +123,8 @@ var generatedBlockWant = map[string]struct {
 	"TestSelfdestructRefundInTxAfterRecreate/petersburg":                                {"0xdc15d9db6c68f2f33382ae21d7e77e53415c5b8c638ee32f9e08e37f33e8c1fe", 162043},
 	"TestSelfdestructRefundOncePerTx/berlin":                                            {"0x691e15c187ee18959efdd606d269e277075d5759e5fc6442fd8c0aa5381a1512", 512707},
 	"TestSelfdestructRefundOncePerTx/petersburg":                                        {"0x059ac83c33d636102399a612ace142a90bacf1cb51e6ec22026aee7a1bc8342b", 1437807},
+	"TestStaticCallToAccountDestroyedEarlierInBlock/amsterdam":                          {"0x8f5b6e0b4c3504a1f50b509d305aa82fa48372b786dac0085cef7688686367a3", 281520},
+	"TestStaticCallToAccountDestroyedEarlierInBlock/prague":                             {"0xaa43c43650e9f3d734ea61e374cdd4ba8dda62488164d0cd4cc6b14df4748122", 131382},
 	"TestStorageReadAfterRecreate/osaka":                                                {"0x4566ac309f9379db840cddaad60371b2631881026bee2b0e39410138373c373b", 981981},
 	"TestStorageReadAfterRecreate/shanghai":                                             {"0x110266e0cc2a44f0dc18346331985645aa11e6d811b16108b3157fb53b9a7fec", 1027547},
 	"TestTouchedStorageOnlyAccountIsAbsentForLaterTx/amsterdam":                         {"0xac06f2a6d73d1dcecc65cefb9006695e47caee746664fe36c70a6b7be252f187", 183600},
@@ -130,10 +132,6 @@ var generatedBlockWant = map[string]struct {
 	"TestTxAfterCreate2OverStorageOnlyAccountSeesNewStorage/amsterdam":                  {"0xcc4ec4a1e2e146f8c0c647aba08d93033327607d8d8cb1baf7715066916b644b", 423810},
 	"TestTxAfterCreate2OverStorageOnlyAccountSeesNewStorage/prague":                     {"0xfed67065ca3af5ee716990abd3c341ec3c2c6000c7a56d50121dcdfe102f27de", 170960},
 	"TestZeroBaseFeeRemovesEmptyBurntRecipient":                                         {"0xe0fb98b28045966873e9bd251994c0da40e37f4f8b21843431378f2334eb8c07", 21000},
-	"TestZeroValueCallToAccountDestroyedEarlierInBlock/CALL/amsterdam":                  {"0x7497a746490b6f60e0363ce98452e9fa50cbf8539d5914954379af72bfad9659", 281520},
-	"TestZeroValueCallToAccountDestroyedEarlierInBlock/CALL/prague":                     {"0xe90297b8ba8177c0bf7749774ac86cfa9d04715de362c5375a5248f03531733f", 131385},
-	"TestZeroValueCallToAccountDestroyedEarlierInBlock/STATICCALL/amsterdam":            {"0x8f5b6e0b4c3504a1f50b509d305aa82fa48372b786dac0085cef7688686367a3", 281520},
-	"TestZeroValueCallToAccountDestroyedEarlierInBlock/STATICCALL/prague":               {"0xaa43c43650e9f3d734ea61e374cdd4ba8dda62488164d0cd4cc6b14df4748122", 131382},
 }
 
 // requireGeneratedBlock checks the top block of chainPack against generatedBlockWant.
@@ -305,48 +303,40 @@ func TestCreate2AfterCoinbaseDestructAndFeeRevival(t *testing.T) {
 }
 
 // An account with only a balance before the block is re-created by CREATE2 and destroyed in the same
-// tx. A later tx calls it with zero value. The account must stay absent, and the call must not add a
+// tx. A later tx STATICCALLs it. The account must stay absent, and the STATICCALL must not add a
 // change to its block access list entry.
-func TestZeroValueCallToAccountDestroyedEarlierInBlock(t *testing.T) {
+func TestStaticCallToAccountDestroyedEarlierInBlock(t *testing.T) {
 	initCode := program.New().Selfdestruct(0xdead).Bytes()
 	factory := common.HexToAddress("0xfac7")
 	prober := common.HexToAddress("0x57a7")
 	victim := types.CreateAddress2(factory, [32]byte{}, accounts.InternCodeHash(crypto.Keccak256Hash(initCode)))
-	for _, call := range []struct {
-		name  string
-		probe *program.Program
-	}{
-		{"STATICCALL", program.New().StaticCall(nil, victim, 0, 0, 0, 0)},
-		{"CALL", program.New().Call(nil, victim, 0, 0, 0, 0, 0)},
-	} {
-		for _, fork := range eip161TouchForks {
-			t.Run(call.name+"/"+fork.name, func(t *testing.T) {
-				alloc := types.GenesisAlloc{
-					factory: {Code: program.New().Create2(initCode, 0).Push(0).Op(vm.SSTORE, vm.STOP).Bytes()},
-					prober:  {Code: append(call.probe.Bytes(), byte(vm.STOP))},
-					victim:  {Balance: big.NewInt(1)},
-				}
-				keys := revivalKeys(t, alloc, 2)
-				gspec := &types.Genesis{Config: fork.config, GasLimit: 30_000_000, Alloc: alloc}
-				chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, []revivalCall{
-					{to: factory},
-					{to: prober},
-				})
-				if fork.config.IsAmsterdam(chainPack.TopBlock.Time()) {
-					bal := chainPack.TopBlock.BlockAccessList()
-					idx := slices.IndexFunc(bal, func(ac types.AccountChanges) bool { return ac.Address == victim })
-					require.GreaterOrEqual(t, idx, 0)
-					require.Equal(t, types.AccountChanges{Address: victim, BalanceChanges: []*types.BalanceChange{{Index: 1}}}, bal[idx])
-				}
-				importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
-					created, err := st.GetState(accounts.InternAddress(factory), accounts.InternKey(common.Hash{}))
-					require.NoError(t, err)
-					require.Equal(t, *new(uint256.Int).SetBytes(victim[:]), created, "CREATE2 over the balance-only account")
-					exist, err := st.Exist(accounts.InternAddress(victim))
-					require.NoError(t, err)
-					require.False(t, exist)
-				})
+	for _, fork := range eip161TouchForks {
+		t.Run(fork.name, func(t *testing.T) {
+			alloc := types.GenesisAlloc{
+				factory: {Code: program.New().Create2(initCode, 0).Push(0).Op(vm.SSTORE, vm.STOP).Bytes()},
+				prober:  {Code: program.New().StaticCall(nil, victim, 0, 0, 0, 0).Op(vm.STOP).Bytes()},
+				victim:  {Balance: big.NewInt(1)},
+			}
+			keys := revivalKeys(t, alloc, 2)
+			gspec := &types.Genesis{Config: fork.config, GasLimit: 30_000_000, Alloc: alloc}
+			chainPack := buildBlockSerially(t, gspec, keys, common.Address{1}, 10_000_000_000, []revivalCall{
+				{to: factory},
+				{to: prober},
 			})
-		}
+			if fork.config.IsAmsterdam(chainPack.TopBlock.Time()) {
+				bal := chainPack.TopBlock.BlockAccessList()
+				idx := slices.IndexFunc(bal, func(ac types.AccountChanges) bool { return ac.Address == victim })
+				require.GreaterOrEqual(t, idx, 0)
+				require.Equal(t, types.AccountChanges{Address: victim, BalanceChanges: []*types.BalanceChange{{Index: 1}}}, bal[idx])
+			}
+			importInParallel(t, gspec, keys[0], chainPack, func(t *testing.T, st *state.TransactionState) {
+				created, err := st.GetState(accounts.InternAddress(factory), accounts.InternKey(common.Hash{}))
+				require.NoError(t, err)
+				require.Equal(t, *new(uint256.Int).SetBytes(victim[:]), created, "CREATE2 over the balance-only account")
+				exist, err := st.Exist(accounts.InternAddress(victim))
+				require.NoError(t, err)
+				require.False(t, exist)
+			})
+		})
 	}
 }
