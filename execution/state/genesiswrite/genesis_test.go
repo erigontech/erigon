@@ -570,6 +570,7 @@ func TestCommitGenesisBlockAcceptsHoodiShadowForkConfig(t *testing.T) {
 	shadowFork.GrayGlacierBlock = nil
 	shadowFork.MergeNetsplitBlock = common.NewUint64(0)
 	shadowFork.AmsterdamTime = common.NewUint64(4_000_000_000)
+	shadowFork.HezeELTime = nil // the post-Amsterdam fork is unscheduled once Amsterdam is pushed out
 	const shadowAmsterdam = `Glamsterdam: 2096-10-02 07:06:40 \+0000 UTC`
 
 	t.Run("init over a bundled datadir", func(t *testing.T) {
