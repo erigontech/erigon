@@ -383,13 +383,21 @@ func (a *ApiHandler) writeValidatorsResponse(
 	responseValidators(w, filterIndicies, statusFilters, stateEpoch, balances, validators, *slot <= a.forkchoiceStore.FinalizedSlot(), isOptimistic)
 }
 
-func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+func (a *ApiHandler) stateAtBlockRoot(blockRoot common.Hash) (*state.CachingBeaconState, error) {
 	st, err := a.forkchoiceStore.GetStateAtBlockRoot(blockRoot)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if st == nil {
-		return nil, nil, fork_graph.ErrStateNotFound
+		return nil, fork_graph.ErrStateNotFound
+	}
+	return st, nil
+}
+
+func (a *ApiHandler) balancesAndValidators(blockRoot common.Hash) (solid.Uint64ListSSZ, *solid.ValidatorSet, error) {
+	st, err := a.stateAtBlockRoot(blockRoot)
+	if err != nil {
+		return nil, nil, err
 	}
 	return st.Balances(), st.Validators(), nil
 }

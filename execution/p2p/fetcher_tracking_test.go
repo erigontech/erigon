@@ -71,7 +71,6 @@ func TestTrackingFetcherFetchHeadersUpdatesPeerTracker(t *testing.T) {
 	test := newTrackingFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
 	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
 	test.run(func(ctx context.Context, t *testing.T) {
-		test.simulateDefaultPeerEvents()
 		var peerIds []*PeerId // peers which may have blocks 1 and 2
 		require.Eventuallyf(t, func() bool {
 			peerIds = test.peerTracker.ListPeersMayHaveBlockNum(2)
@@ -146,7 +145,6 @@ func TestTrackingFetcherFetchHeadersBackwardsUpdatesPeerTracker(t *testing.T) {
 	test := newTrackingFetcherTest(t, newMockRequestGenerator(requestId1, requestId2))
 	test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2)
 	test.run(func(ctx context.Context, t *testing.T) {
-		test.simulateDefaultPeerEvents()
 		var peerIds []*PeerId // peers which may have blocks 1 and 2
 		require.Eventuallyf(t, func() bool {
 			peerIds = test.peerTracker.ListPeersMayHaveBlockNum(2)
@@ -233,7 +231,6 @@ func TestTrackingFetcherFetchBodiesUpdatesPeerTracker(t *testing.T) {
 		test := newTrackingFetcherTest(t, newMockRequestGenerator(requestId1, requestId2, requestId3))
 		test.mockSentryStreams(mockRequestResponse1, mockRequestResponse2, mockRequestResponse3)
 		test.run(func(ctx context.Context, t *testing.T) {
-			test.simulateDefaultPeerEvents()
 			var peerIds []*PeerId // peers which may have block 1
 			require.Eventuallyf(t, func() bool {
 				peerIds = test.peerTracker.ListPeersMayHaveBlockNum(1)
@@ -277,6 +274,7 @@ type trackingFetcherTest struct {
 }
 
 func (tft *trackingFetcherTest) run(f func(ctx context.Context, t *testing.T)) {
+	events := expectPeerStream(tft.t, tft.sentryClient)
 	var done atomic.Bool
 	go func() {
 		defer done.Store(true)
@@ -295,15 +293,6 @@ func (tft *trackingFetcherTest) run(f func(ctx context.Context, t *testing.T)) {
 		tft.ctxCancel()
 		require.Eventually(tft.t, done.Load, time.Second, 5*time.Millisecond)
 	}()
-	waitCond := func() bool {
-		// wait for the tracker to be initialised before simulating peer events,
-		// otherwise the tests may be flake-y because simulated test events in each test
-		// may be consumed by the listener background loop before the tracker has
-		// registered its peer event observer which makes the test unreliable
-		// == 2 since there is one for the background loop and one for the new observer with replay=true
-		return tft.peerEventsSubsCount() == 2
-	}
-	require.Eventually(tft.t, waitCond, time.Second, 100*time.Millisecond, "expected peer tracker to be initialised")
-
+	sendConnections(tft.t, events, PeerIdFromUint64(1), PeerIdFromUint64(2))
 	f(tft.ctx, tft.t)
 }

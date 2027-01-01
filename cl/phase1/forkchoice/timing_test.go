@@ -476,14 +476,15 @@ func TestTickRunningASlotStartDoesNotTakeTheLockAgain(t *testing.T) {
 		return true
 	}, lockScopeTimeout, time.Millisecond)
 
-	readerDone := make(chan struct{})
+	readerDone, releaseReader := make(chan struct{}), make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		holdReadLockAfterTheTick(f)
+		holdReadLockAfterTheTick(f, releaseReader)
 	}()
 	// A failed assertion must release the tick before it waits for the reader.
 	defer func() {
 		unlockCheckpointStates()
+		close(releaseReader)
 		<-readerDone
 	}()
 	requireGoroutineBlockedIn(t, "holdReadLockAfterTheTick", "sync.runtime_SemacquireRWMutexR")
@@ -746,10 +747,10 @@ func TestTryGetHeadLeavesADeferredSlotStartToTheWorker(t *testing.T) {
 	require.True(t, slotStartsDeferred(d))
 }
 
-func holdReadLockAfterTheTick(f *ForkChoiceStore) {
+func holdReadLockAfterTheTick(f *ForkChoiceStore, release <-chan struct{}) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	time.Sleep(2 * time.Second)
+	<-release
 }
 
 // requireGoroutineBlockedIn waits until the stack of a goroutine contains all the given frames.

@@ -65,7 +65,7 @@ func TestGetContractCreator(t *testing.T) {
 			api := NewOtterscanAPI(base, m.DB, 25)
 
 			result, err := api.GetContractCreator(m.Ctx, addr)
-			require.ErrorIs(t, err, state.ErrPruned)
+			requirePrunedHistoryCode(t, err)
 			require.Nil(t, result)
 		})
 	}
@@ -115,7 +115,7 @@ func TestGetContractCreatorGenesisAlloc(t *testing.T) {
 		api := NewOtterscanAPI(base, m.DB, 25)
 
 		creator, err := api.GetContractCreator(m.Ctx, contract)
-		require.ErrorIs(t, err, state.ErrPruned)
+		requirePrunedHistoryCode(t, err)
 		require.Nil(t, creator)
 	})
 }

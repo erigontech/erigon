@@ -31,7 +31,8 @@ import (
 	"github.com/erigontech/erigon/execution/vm"
 )
 
-func (api *OtterscanAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash) ([]*TraceEntry, error) {
+func (api *OtterscanAPIImpl) TraceTransaction(ctx context.Context, hash common.Hash) (_ []*TraceEntry, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err

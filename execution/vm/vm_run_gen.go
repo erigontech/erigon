@@ -313,7 +313,7 @@ frames:
 						continue run
 					}
 				case MCOPY:
-					if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
+					if sLen >= 3 && jt[MCOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && callContext.Memory.allocatedWrite(stack.back(1), stack.back(2)) && gasLeft >= GasFastestStep+params.CopyGas*ToWordSize(stack.back(2).Uint64()) {
 						gasLeft -= GasFastestStep + params.CopyGas*ToWordSize(stack.back(2).Uint64())
 						dst, src, length := stack.pop3()
 						callContext.gas, callContext.savedPC = gasLeft, pc

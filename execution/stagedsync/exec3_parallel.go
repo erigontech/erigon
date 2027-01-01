@@ -656,11 +656,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					}
 					pe.prevBlocks.RemoveTail()
 					var blockValidatorWaiter *blockValidator
+					txs := applyResult.Txs
 					if applyResult.BlockNum > 0 && !applyResult.isPartial { // Disable check for genesis. Maybe need somehow improve it in future - to satisfy TestExecutionSpec
 						checkBloom := !pe.cfg.vmConfig.StatelessExec && !pe.cfg.vmConfig.NoReceipts
 						checkReceipts := checkBloom && pe.cfg.chainConfig.IsByzantium(applyResult.BlockNum)
 
-						header, txs := applyResult.Header, applyResult.Txs
+						header := applyResult.Header
 						if header == nil {
 							b, _, err := pe.cfg.blockReader.BlockWithSenders(ctx, rwTx, applyResult.BlockHash, applyResult.BlockNum)
 							if err != nil {
@@ -761,6 +762,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						tracer.OnBlockAccessList(applyResult.BlockNum, balForHook)
 					}
 
+					pe.progress.blockApplied(len(txs))
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
 
 					// A commit wrong-root deferred for this (or an earlier) block: exec
@@ -817,7 +819,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		}
 	}
 	if hasLoggedExecution {
-		pe.progress.FlushReruns(&pe.txExecutor)
+		pe.progress.FlushExecution(&pe.txExecutor)
 	} else {
 		pe.LogExecution()
 	}
