@@ -711,9 +711,9 @@ func read(name string) []byte {
 func main() {
 	check := len(os.Args) > 1 && os.Args[1] == "-check"
 	srcs := map[string][]byte{"instructions.go": read("instructions.go"), "eips.go": read("eips.go")}
-	cold, coldTable := coldSwitch(srcs, coldOps())
-	switches := "sLen := stack.len()\n" + fastSwitch(srcs, fastOps()) + cold
 	ops := append(fastOps(), coldOps()...)
+	switches := "sLen := stack.len()\n" + treeSwitch(srcs, ops)
+	coldTable := ""
 	files := []struct {
 		name string
 		data []byte
