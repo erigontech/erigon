@@ -205,7 +205,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	ret.SetRandaoMixes(randaoMixes)
 	slashingsVector := solid.NewUint64VectorSSZ(int(r.cfg.EpochsPerSlashingsVector))
 	// Slashings
-	err = r.ReconstructUint64ListDump(kvGetter, slot, kv.ValidatorSlashings, int(r.cfg.EpochsPerSlashingsVector), slashingsVector)
+	err = r.ReconstructUint64ListDump(tx, kvGetter, slot, kv.ValidatorSlashings, int(r.cfg.EpochsPerSlashingsVector), slashingsVector)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read slashings: %w", err)
 	}
@@ -255,7 +255,7 @@ func (r *HistoricalStatesReader) ReadHistoricalState(ctx context.Context, tx kv.
 	inactivityScores := solid.NewUint64ListSSZ(int(r.cfg.ValidatorRegistryLimit))
 	ret.SetInactivityScoresRaw(inactivityScores)
 	// Inactivity
-	err = r.ReconstructUint64ListDump(kvGetter, slot, kv.InactivityScores, int(slotData.ValidatorLength), inactivityScores)
+	err = r.ReconstructUint64ListDump(tx, kvGetter, slot, kv.InactivityScores, int(slotData.ValidatorLength), inactivityScores)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read inactivity scores: %w", err)
 	}
@@ -458,9 +458,17 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 	dumpSlot := slot - slot%clparams.SlotsPerDump
 	var diffs []base_encoding.PQRegistrationsDiff
 	var successorSlot, expectedSlot, lastRowSlot uint64
+	// A missing word can be a lost row. The row after it shows if it is one, because it names its previous row.
+	var missingWord error
 	for currSlot := slot; ; currSlot-- {
 		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(currSlot))
-		if err != nil {
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			if len(diffs) == 0 {
+				missingWord = err
+			} else if currSlot == expectedSlot {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
 		if len(row) != 0 {
@@ -486,23 +494,27 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 				if err := base_encoding.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
 					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
 				}
-				return checkNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot)
+				return checkNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot, missingWord)
 			}
 		}
 		if currSlot == dumpSlot {
 			break
 		}
 	}
+	if missingWord != nil {
+		return missingWord
+	}
 	return fmt.Errorf("%w: missing full row from table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, dumpSlot)
 }
 
 // checkNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
-// row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost.
-func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64) error {
+// row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost. missingWord is
+// the error of a missing word between lastRowSlot and the slot. It is returned unless the row names lastRowSlot.
+func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64, missingWord error) error {
 	nextDumpSlot := slot - slot%clparams.SlotsPerDump + clparams.SlotsPerDump
 	for next := slot + 1; next <= nextDumpSlot; next++ {
 		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(next))
-		if err != nil {
+		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
 			return err
 		}
 		if len(row) == 0 {
@@ -512,12 +524,15 @@ func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, la
 		if err != nil {
 			return fmt.Errorf("%w: table %s slot %d: %w", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, next, err)
 		}
-		if previousSlot <= slot && previousSlot != lastRowSlot {
+		if previousSlot == lastRowSlot {
+			return nil
+		}
+		if previousSlot <= slot && missingWord == nil {
 			return fmt.Errorf("%w: PQ registrations row at slot %d names slot %d as its previous row, the last row at or before slot %d is at slot %d", state_accessors.ErrHistoryRebuildRequired, next, previousSlot, slot, lastRowSlot)
 		}
-		return nil
+		break
 	}
-	return nil
+	return missingWord
 }
 
 func (r *HistoricalStatesReader) readHistoryHashVector(tx kv.Tx, kvGetter state_accessors.GetValFn, genesisVector solid.HashVectorSSZ, slot, size uint64, table string, out solid.HashVectorSSZ) (err error) {
@@ -777,7 +792,7 @@ func (r *HistoricalStatesReader) reconstructEffectiveBalances(tx kv.Tx, kvGetter
 		for currSlot := freshDumpSlot + 1; currSlot <= slot; currSlot++ {
 			key := base_encoding.Encode64ToBytes4(currSlot)
 			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
-			if err != nil {
+			if err != nil && (required[currSlot] || !errors.Is(err, snapshotsync.ErrMissingWord)) {
 				return nil, err
 			}
 			if len(v) == 0 {
@@ -795,7 +810,7 @@ func (r *HistoricalStatesReader) reconstructEffectiveBalances(tx kv.Tx, kvGetter
 		for currSlot := freshDumpSlot + clparams.SlotsPerDump; currSlot > slot && currSlot > r.genesisState.Slot(); currSlot-- {
 			key := base_encoding.Encode64ToBytes4(currSlot)
 			v, err := kvGetter(kv.ValidatorEffectiveBalance, key)
-			if err != nil {
+			if err != nil && (required[currSlot] || !errors.Is(err, snapshotsync.ErrMissingWord)) {
 				return nil, err
 			}
 			if len(v) == 0 {
@@ -876,7 +891,31 @@ func (r *HistoricalStatesReader) reconstructBalances(tx kv.Tx, kvGetter state_ac
 	return replayedList(currentList, true, validatorSetLength, slot)
 }
 
-func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_accessors.GetValFn, slot uint64, bkt string, size int, out solid.Uint64ListSSZ) error {
+// hasUint64ListRow reports whether the antiquary writes a row of the table for the block of the slot. The scores have a
+// row at the same slots as the effective balances. The slashings have one at the first block of an epoch and at a block
+// that slashes a validator, which always gives the proposer a reward.
+func (r *HistoricalStatesReader) hasUint64ListRow(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, bkt string) (bool, error) {
+	if bkt == kv.InactivityScores {
+		required, err := r.requiredEffectiveBalanceDiffs(tx, kvGetter, slot-1, slot)
+		return required[slot], err
+	}
+	sd, err := blockSlotData(tx, kvGetter, slot)
+	if err != nil || sd == nil {
+		return false, err
+	}
+	if sd.ProposerSlashings != 0 || sd.AttesterSlashings != 0 {
+		return true, nil
+	}
+	for s := slot; s > r.cfg.RoundSlotToEpoch(slot); s-- {
+		previous, err := blockSlotData(tx, kvGetter, s-1)
+		if err != nil || previous != nil {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func (r *HistoricalStatesReader) ReconstructUint64ListDump(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, bkt string, size int, out solid.Uint64ListSSZ) error {
 	var (
 		v   []byte
 		err error
@@ -900,7 +939,17 @@ func (r *HistoricalStatesReader) ReconstructUint64ListDump(kvGetter state_access
 	}
 	// Try seeking <= to slot
 	for i := slot + 1; len(v) == 0 && i > lowestSlot; i-- {
-		if v, err = kvGetter(bkt, base_encoding.Encode64ToBytes4(i-1)); err != nil {
+		v, err = kvGetter(bkt, base_encoding.Encode64ToBytes4(i-1))
+		if i-1 > lowestSlot && errors.Is(err, snapshotsync.ErrMissingWord) {
+			hasRow, rowErr := r.hasUint64ListRow(tx, kvGetter, i-1, bkt)
+			if rowErr != nil {
+				return rowErr
+			}
+			if !hasRow {
+				continue
+			}
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -1063,21 +1112,49 @@ func (r *HistoricalStatesReader) ReadPreviousMatchingAttesters(tx kv.Tx, kvGette
 	return matching, minInclusionDelays, nil
 }
 
-// readParticipations shuffles active indicies and returns the participation flags for the given epoch.
+// ReadParticipations shuffles active indicies and returns the participation flags of the epoch of the slot and of the
+// epoch before it.
 func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
+	return r.readParticipations(tx, kvGetter, slot, true, true)
+}
+
+// ReadCurrentParticipation is ReadParticipations for only the epoch of the slot. A missing segment word for the active
+// indicies of the epoch before it is not an error.
+func (r *HistoricalStatesReader) ReadCurrentParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
+	current, _, err := r.readParticipations(tx, kvGetter, slot, true, false)
+	return current, err
+}
+
+// ReadPreviousParticipation is ReadParticipations for only the epoch before the epoch of the slot. A missing segment
+// word for the active indicies of the epoch of the slot is not an error.
+func (r *HistoricalStatesReader) ReadPreviousParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
+	_, previous, err := r.readParticipations(tx, kvGetter, slot, false, true)
+	return previous, err
+}
+
+func (r *HistoricalStatesReader) readParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, needCurrent, needPrevious bool) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
 	var beginSlot uint64
 	epoch, prevEpoch := r.computeRelevantEpochs(slot)
 	beginSlot = prevEpoch * r.cfg.SlotsPerEpoch
 
-	currentActiveIndicies, err := state_accessors.ReadActiveIndicies(kvGetter, epoch*r.cfg.SlotsPerEpoch)
+	// A missing word is an error only if the caller needs the epoch and an attestation needs the indicies.
+	readActiveIndicies := func(epoch uint64, needed bool) (indicies []uint64, missingWord, err error) {
+		indicies, err = state_accessors.ReadActiveIndicies(kvGetter, epoch*r.cfg.SlotsPerEpoch)
+		if errors.Is(err, snapshotsync.ErrMissingWord) {
+			if needed {
+				missingWord = err
+			}
+			return nil, missingWord, nil
+		}
+		return indicies, nil, err
+	}
+	currentActiveIndicies, currentMissingWord, err := readActiveIndicies(epoch, needCurrent)
 	if err != nil {
 		return nil, nil, err
 	}
-	var previousActiveIndicies []uint64
-	if epoch == 0 {
-		previousActiveIndicies = currentActiveIndicies
-	} else {
-		previousActiveIndicies, err = state_accessors.ReadActiveIndicies(kvGetter, (epoch-1)*r.cfg.SlotsPerEpoch)
+	previousActiveIndicies, previousMissingWord := currentActiveIndicies, currentMissingWord
+	if epoch > 0 {
+		previousActiveIndicies, previousMissingWord, err = readActiveIndicies(epoch-1, needPrevious)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1155,10 +1232,15 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 			}
 
 			if len(activeIndicies) == 0 {
+				missingWord := previousMissingWord
 				if data.Target.Epoch == epoch {
+					missingWord = currentMissingWord
 					currentIdxs = nil
 				} else {
 					previousIdxs = nil
+				}
+				if missingWord != nil {
+					return nil, nil, missingWord
 				}
 				continue
 			}
@@ -1305,7 +1387,8 @@ func ReadQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValF
 // ReadRequiredQueueSSZ is like ReadQueueSSZ but returns ErrMissingGloasData when
 // the dump is missing and its slot is after forkSlot. A missing dump at or before
 // forkSlot is read as an empty list, because the first Gloas diff holds the full
-// list. The replay then starts at the dump slot, so a diff stored there is not skipped.
+// list, and the replay starts at forkSlot. A missing segment word of such a dump counts
+// as a missing dump, unless Gloas starts at genesis.
 func ReadRequiredQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot, forkSlot uint64, dumpTable, diffsTable string, out *solid.ListSSZ[T]) error {
 	firstDiffSlot, err := readRequiredDump(kvGetter, slot, forkSlot, dumpTable, out)
 	if err != nil {
@@ -1331,6 +1414,9 @@ func ReadRequiredQueueSSZ[T solid.EncodableHashableSSZ](kvGetter state_accessors
 func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.GetValFn, slot, forkSlot uint64, dumpTable string, out *solid.ListSSZ[T]) (uint64, error) {
 	freshDumpSlot := slot - slot%clparams.SlotsPerDump
 	compressed, err := kvGetter(dumpTable, base_encoding.Encode64ToBytes4(freshDumpSlot))
+	if errors.Is(err, snapshotsync.ErrMissingWord) && forkSlot > 0 && freshDumpSlot <= forkSlot {
+		err = nil // same as a missing dump; with Gloas from genesis, only the dump has the full list
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -1340,7 +1426,7 @@ func readRequiredDump[T solid.EncodableHashableSSZ](kvGetter state_accessors.Get
 		if freshDumpSlot > forkSlot {
 			return 0, fmt.Errorf("%w: table %s, slot %d", ErrMissingGloasData, dumpTable, slot)
 		}
-		firstDiffSlot = freshDumpSlot
+		firstDiffSlot = forkSlot
 	} else {
 		sszEnc, err := base_encoding.DecompressZstd(compressed)
 		if err != nil {
@@ -1359,7 +1445,7 @@ func ReadBuildersSSZ(kvGetter state_accessors.GetValFn, slot, forkSlot, registry
 		return err
 	}
 
-	for currSlot := slot - slot%clparams.SlotsPerDump; currSlot <= slot; currSlot++ {
+	for currSlot := max(slot-slot%clparams.SlotsPerDump, forkSlot); currSlot <= slot; currSlot++ {
 		key := base_encoding.Encode64ToBytes4(currSlot)
 		row, err := kvGetter(kv.Builders, key)
 		if err != nil {
@@ -1375,9 +1461,6 @@ func ReadBuildersSSZ(kvGetter state_accessors.GetValFn, slot, forkSlot, registry
 			if err != nil {
 				return fmt.Errorf("read builders diff from table %s at slot %d: %w", kv.Builders, currSlot, err)
 			}
-			continue
-		}
-		if currSlot < forkSlot {
 			continue
 		}
 		slotData, err := kvGetter(kv.SlotData, key)

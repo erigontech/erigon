@@ -43,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
@@ -285,6 +286,67 @@ func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
 	root, err := got.HashSSZ()
 	require.NoError(t, err)
 	require.Equal(t, block.StateRoot, common.Hash(root))
+}
+
+// Blocks at slots 1 to 64. The state antiquary writes the rows.
+func TestStateReadsWithAMissingWordAtEachSlotWithoutARow(t *testing.T) {
+	db, blocks, expected, hr, _ := setupGloasReplay(t, "finality_no_updates_at_genesis", true)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	stored := state_accessors.GetValFnTxAndSnapshot(tx, nil)
+	for _, table := range []string{kv.ValidatorSlashings, kv.InactivityScores} {
+		rows := 0
+		for _, block := range blocks {
+			slot := block.Block.Slot
+			row, err := stored(table, base_encoding.Encode64ToBytes4(slot))
+			require.NoError(t, err)
+			want := solid.Uint64ListSSZ(solid.NewUint64VectorSSZ(int(expected[slot].BeaconConfig().EpochsPerSlashingsVector)))
+			for i := range want.Length() {
+				want.Set(i, expected[slot].SlashingSegmentAt(i))
+			}
+			if table == kv.InactivityScores {
+				want = expected[slot].InactivityScores()
+			}
+			got := solid.NewUint64ListSSZ(want.Length())
+			err = hr.ReconstructUint64ListDump(tx, func(name string, key []byte) ([]byte, error) {
+				if name == table && base_encoding.Decode64FromBytes4(key) == slot {
+					return nil, snapshotsync.ErrMissingWord
+				}
+				return stored(name, key)
+			}, slot, table, want.Length(), got)
+			if len(row) != 0 {
+				rows++
+				require.ErrorIs(t, err, snapshotsync.ErrMissingWord, "%s at slot %d", table, slot)
+				continue
+			}
+			require.NoError(t, err, "%s at slot %d", table, slot)
+			wantBytes, err := want.EncodeSSZ(nil)
+			require.NoError(t, err)
+			gotBytes, err := got.EncodeSSZ(nil)
+			require.NoError(t, err)
+			require.Equal(t, wantBytes, gotBytes, "%s at slot %d", table, slot)
+		}
+		require.Equal(t, 2, rows, table)
+	}
+}
+
+func TestReadParticipationsDoesNotNeedTheEpochData(t *testing.T) {
+	db, blocks, expected, hr, _ := setupGloasReplay(t, "finality_no_updates_at_genesis", true)
+	tx, err := db.BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	stored := state_accessors.GetValFnTxAndSnapshot(tx, nil)
+	slot := blocks[len(blocks)-1].Block.Slot
+	current, previous, err := hr.ReadParticipations(tx, func(table string, key []byte) ([]byte, error) {
+		if table == kv.EpochData {
+			return nil, snapshotsync.ErrMissingWord
+		}
+		return stored(table, key)
+	}, slot)
+	require.NoError(t, err)
+	require.Equal(t, expected[slot].CurrentEpochParticipation().Bytes(), current.Bytes())
+	require.Equal(t, expected[slot].PreviousEpochParticipation().Bytes(), previous.Bytes())
 }
 
 func TestReadValidatorsForHistoricalStateUsesGloasLayout(t *testing.T) {

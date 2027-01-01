@@ -17,6 +17,7 @@
 package historical_states_reader
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"testing"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
+	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
@@ -32,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 )
 
@@ -115,6 +118,56 @@ func TestReadHistoryHashVector_CorruptEntryIsHardError(t *testing.T) {
 	require.ErrorContains(t, err, "corrupt")
 }
 
+// Blocks at slots 33, 35 and 64. Both tables have a row at the first block of an epoch.
+func TestReconstructUint64ListDumpWithMissingWords(t *testing.T) {
+	const size = 2
+	cfg := &clparams.MainnetBeaconConfig
+	r := &HistoricalStatesReader{cfg: cfg, genesisState: state.New(cfg)}
+	slotData := map[uint64][]byte{}
+	putSlotData := func(slot uint64, sd state_accessors.SlotData) {
+		sd.Eth1Data, sd.Fork = &cltypes.Eth1Data{}, &cltypes.Fork{}
+		var buf bytes.Buffer
+		require.NoError(t, sd.Serialize(&buf))
+		slotData[slot] = buf.Bytes()
+	}
+	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	for _, table := range []string{kv.InactivityScores, kv.ValidatorSlashings} {
+		for _, slot := range []uint64{33, 35, 64} {
+			putSlotData(slot, state_accessors.SlotData{ValidatorLength: size})
+		}
+		rows := map[uint64][]byte{0: zstdDump(t, size*8), 33: zstdDump(t, size*8)}
+		getter := withMissingWords(func(name string, key []byte) ([]byte, error) {
+			if name == kv.SlotData {
+				return slotData[base_encoding.Decode64FromBytes4(key)], nil
+			}
+			return rows[base_encoding.Decode64FromBytes4(key)], nil
+		}, table)
+		read := func(slot uint64) error {
+			return r.ReconstructUint64ListDump(tx, getter, slot, table, size, solid.NewUint64ListSSZ(size))
+		}
+		require.NoError(t, read(35), table)
+		require.ErrorIs(t, read(64), snapshotsync.ErrMissingWord, "%s: first block of an epoch", table)
+
+		putSlotData(35, state_accessors.SlotData{ValidatorLength: size + 1})
+		if table == kv.InactivityScores {
+			require.ErrorIs(t, read(35), snapshotsync.ErrMissingWord, "new validator")
+		} else {
+			require.NoError(t, read(35), "new validator")
+			putSlotData(35, state_accessors.SlotData{ValidatorLength: size, ProposerSlashings: 1})
+			require.ErrorIs(t, read(35), snapshotsync.ErrMissingWord, "proposer slashing")
+			putSlotData(35, state_accessors.SlotData{ValidatorLength: size, AttesterSlashings: 1})
+			require.ErrorIs(t, read(35), snapshotsync.ErrMissingWord, "attester slashing")
+		}
+		putSlotData(35, state_accessors.SlotData{ValidatorLength: size})
+		delete(rows, 33)
+		require.ErrorIs(t, read(35), snapshotsync.ErrMissingWord, "%s: first block of an epoch with an empty first slot", table)
+		delete(rows, 0)
+		require.ErrorIs(t, read(0), snapshotsync.ErrMissingWord, "%s: genesis slot", table)
+	}
+}
+
 func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
 	const readSlot, size = 3000, 8
 	for _, tc := range []struct {
@@ -142,7 +195,7 @@ func TestReconstructUint64ListDump_ScanStopsAtLowestRowSlot(t *testing.T) {
 				keys = append(keys, slot)
 				return rows[slot], nil
 			}
-			err = r.ReconstructUint64ListDump(getter, readSlot, tc.bucket, size, solid.NewUint64ListSSZ(size))
+			err = r.ReconstructUint64ListDump(nil, getter, readSlot, tc.bucket, size, solid.NewUint64ListSSZ(size))
 			return keys, err
 		}
 

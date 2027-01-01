@@ -26,6 +26,7 @@ import (
 
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
@@ -321,6 +322,33 @@ func TestFillStaticValidatorsTableWarnsWhenAMissingWordFailsTheReplay(t *testing
 	require.ErrorContains(t, err, "replay validator events at slot 1500")
 	require.Len(t, records, 1)
 	requireMissingWordsWarning(t, <-records, 1, 999)
+}
+
+func TestGetValFnMissingSegmentWordOfABlockRowTable(t *testing.T) {
+	const noBlock, canonical, onlySlotData = 1, 2, 3
+	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	require.NoError(t, beacon_indicies.MarkRootCanonical(tx, canonical, common.Hash{1}))
+	require.NoError(t, tx.Put(kv.SlotData, base_encoding.Encode64ToBytes4(onlySlotData), []byte{1}))
+	for _, table := range []string{kv.SlotData, kv.Builders} {
+		t.Run(table, func(t *testing.T) {
+			view := snapshotsynctest.OpenShortStateSegment(t, table, 0, func(uint64) []byte { return nil }).View()
+			defer view.Close()
+			get := GetValFnTxAndSnapshot(tx, view)
+			row, err := get(table, base_encoding.Encode64ToBytes4(noBlock))
+			require.NoError(t, err)
+			require.Empty(t, row)
+			for _, slot := range []uint64{0, canonical} {
+				_, err = get(table, base_encoding.Encode64ToBytes4(slot))
+				require.ErrorIs(t, err, snapshotsync.ErrMissingWord, slot)
+			}
+			if table != kv.SlotData {
+				_, err = get(table, base_encoding.Encode64ToBytes4(onlySlotData))
+				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+			}
+		})
+	}
 }
 
 func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {

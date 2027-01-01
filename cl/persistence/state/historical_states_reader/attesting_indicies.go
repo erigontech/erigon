@@ -147,27 +147,24 @@ func (r *HistoricalStatesReader) readHistoricalBlockRoot(kvGetter state_accessor
 }
 
 func (r *HistoricalStatesReader) getAttestationParticipationFlagIndicies(getter state_accessors.GetValFn, version clparams.StateVersion, stateSlot uint64, data solid.AttestationData, inclusionDelay uint64, parentPayloadAvailable bool, skipAssert bool) ([]uint8, error) {
-	currentCheckpoint, previousCheckpoint, _, ok, err := state_accessors.ReadCheckpoints(getter, r.cfg.RoundSlotToEpoch(stateSlot), r.cfg)
-	if err != nil {
-		return nil, err
-	}
-
-	if !ok {
-		currentCheckpoint = r.genesisState.CurrentJustifiedCheckpoint()
-		previousCheckpoint = r.genesisState.PreviousJustifiedCheckpoint()
-	}
-
-	var justifiedCheckpoint solid.Checkpoint
-	// get checkpoint from epoch
-	if data.Target.Epoch == stateSlot/r.cfg.SlotsPerEpoch {
-		justifiedCheckpoint = currentCheckpoint
-	} else {
-		justifiedCheckpoint = previousCheckpoint
+	if !skipAssert {
+		currentCheckpoint, previousCheckpoint, _, ok, err := state_accessors.ReadCheckpoints(getter, r.cfg.RoundSlotToEpoch(stateSlot), r.cfg)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			currentCheckpoint = r.genesisState.CurrentJustifiedCheckpoint()
+			previousCheckpoint = r.genesisState.PreviousJustifiedCheckpoint()
+		}
+		justifiedCheckpoint := previousCheckpoint
+		if data.Target.Epoch == stateSlot/r.cfg.SlotsPerEpoch {
+			justifiedCheckpoint = currentCheckpoint
+		}
+		if !data.Source.Equal(justifiedCheckpoint) {
+			return nil, errors.New("GetAttestationParticipationFlagIndicies: source does not match")
+		}
 	}
 	// Matching roots
-	if !data.Source.Equal(justifiedCheckpoint) && !skipAssert {
-		return nil, errors.New("GetAttestationParticipationFlagIndicies: source does not match")
-	}
 	i := (data.Target.Epoch * r.cfg.SlotsPerEpoch) % r.cfg.SlotsPerHistoricalRoot
 	targetRoot, err := r.readHistoricalBlockRoot(getter, stateSlot, i)
 	if err != nil {

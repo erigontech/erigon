@@ -25,17 +25,37 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
+	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
 )
 
 type GetValFn func(table string, key []byte) ([]byte, error)
 
+// blockRowTables have rows only at slots with a block, except for the rows of the genesis state. The reader accepts a
+// slot without a row in them.
+var blockRowTables = map[string]struct{}{
+	kv.SlotData:                   {},
+	kv.ValidatorEffectiveBalance:  {},
+	kv.InactivityScores:           {},
+	kv.ValidatorSlashings:         {},
+	kv.Eth1DataVotes:              {},
+	kv.PendingDeposits:            {},
+	kv.PendingConsolidations:      {},
+	kv.PendingPartialWithdrawals:  {},
+	kv.Builders:                   {},
+	kv.BuilderPendingWithdrawals:  {},
+	kv.PayloadExpectedWithdrawals: {},
+}
+
 // GetValFnTxAndSnapshot reads the state segments first. If a segment does not have the word, it returns the row of the
-// table, or ErrMissingWord when the table does not have the row either. The state prune deletes the rows of a range that
-// segments cover without reading each word, so the row is there only until the prune reaches it.
+// table. When the table does not have the row either, it returns nil for a block row table at a slot without a block,
+// and ErrMissingWord in all other cases. The state prune deletes the rows of a range that segments cover without
+// reading each word, so the row is there only until the prune reaches it.
 func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView) GetValFn {
-	return func(table string, key []byte) ([]byte, error) {
+	var get GetValFn
+	get = func(table string, key []byte) ([]byte, error) {
 		if snapshotRoTx != nil {
 			slot := uint64(binary.BigEndian.Uint32(key))
 			segment, ok := snapshotRoTx.VisibleSegment(slot, table)
@@ -47,11 +67,27 @@ func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView)
 				if row, txErr := tx.GetOne(table, key); txErr != nil || len(row) != 0 {
 					return row, txErr
 				}
-				return nil, err
+				if _, ok := blockRowTables[table]; !ok || slot == 0 {
+					return nil, err
+				}
+				if table != kv.SlotData { // every block has a SlotData row
+					if slotData, slotDataErr := get(kv.SlotData, key); slotDataErr != nil || len(slotData) != 0 {
+						return nil, err
+					}
+				}
+				root, rootErr := beacon_indicies.ReadCanonicalBlockRoot(tx, slot)
+				if rootErr != nil {
+					return nil, rootErr
+				}
+				if root != (common.Hash{}) {
+					return nil, err
+				}
+				return nil, nil
 			}
 		}
 		return tx.GetOne(table, key)
 	}
+	return get
 }
 
 func GetStateProcessingProgress(tx kv.Tx) (uint64, error) {

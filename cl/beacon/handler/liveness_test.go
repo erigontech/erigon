@@ -35,9 +35,12 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
+	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 )
 
 type consensusBodyOnlyReader struct {
@@ -266,6 +269,21 @@ func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
 	got, err := participation()
 	require.NoError(t, err)
 	require.Equal(t, want.Bytes(), got.Bytes())
+
+	stateSnapshots := handler.caplinStateSnapshots
+	handler.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.ActiveValidatorIndicies,
+		(epoch-1)*handler.beaconChainCfg.SlotsPerEpoch, func(uint64) []byte { return nil })
+	got, err = participation()
+	require.NoError(t, err)
+	require.Equal(t, want.Bytes(), got.Bytes())
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		view := handler.caplinStateSnapshots.View()
+		defer view.Close()
+		_, err := handler.stateReader.ReadPreviousParticipation(tx, state_accessors.GetValFnTxAndSnapshot(tx, view), head.Slot)
+		require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+		return nil
+	}))
+	handler.caplinStateSnapshots = stateSnapshots
 
 	deleteActiveIndicies(epoch)
 	status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), `["0"]`)

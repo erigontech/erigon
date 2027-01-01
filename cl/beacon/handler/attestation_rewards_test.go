@@ -37,6 +37,8 @@ import (
 	"github.com/erigontech/erigon/cl/transition/impl/eth2/statechange"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 )
 
 func leakFinalizedEpoch(st *state.CachingBeaconState) uint64 {
@@ -396,7 +398,13 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 			path := "/eth/v1/beacon/rewards/attestations/" + epochStr(epoch-1)
 			status, want := dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
 			require.Equal(t, http.StatusOK, status, want)
+			var previousRow []byte
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				row, err := tx.GetOne(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4((epoch-1)*slots))
+				if err != nil {
+					return err
+				}
+				previousRow = bytes.Clone(row)
 				return tx.Delete(kv.ActiveValidatorIndicies, base_encoding.Encode64ToBytes4(epoch*slots))
 			}))
 			status, got := dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
@@ -407,6 +415,34 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 				requireStatus(t, err, http.StatusNotFound)
 				return nil
 			}))
+
+			h.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.ActiveValidatorIndicies, epoch*slots, func(slot uint64) []byte {
+				if slot == (epoch-1)*slots {
+					return previousRow
+				}
+				return nil
+			})
+			status, got = dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
+			require.Equal(t, http.StatusOK, status, got)
+			require.Equal(t, want, got)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				view := h.caplinStateSnapshots.View()
+				defer view.Close()
+				getter := state_accessors.GetValFnTxAndSnapshot(tx, view)
+				_, _, err := h.stateReader.ReadParticipations(tx, getter, head.Slot)
+				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+				_, err = h.stateReader.ReadCurrentParticipation(tx, getter, head.Slot)
+				require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+				return nil
+			}))
+
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return tx.Delete(kv.EpochData, base_encoding.Encode64ToBytes4(epoch*slots))
+			}))
+			h.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.EpochData, epoch*slots, func(uint64) []byte { return nil })
+			status, got = dutiesSpecStatusRequest(t, h, http.MethodPost, path, "")
+			require.Equal(t, http.StatusOK, status, got)
+			require.Equal(t, want, got)
 		})
 	}
 }
