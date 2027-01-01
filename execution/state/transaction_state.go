@@ -2026,8 +2026,9 @@ func (ts *TransactionState) createAccount(addr accounts.Address, contractCreatio
 	// Incarnation rides an IN-BLOCK create's ValuesPath record cell (spec:R4a — a version/cell concern;
 	// the committed base's incarnation is carried by prevIncarnation above, only when self-destructed).
 	// Use the record-cell resolver, not ReadAccountValues' origin-value fallback, so the committed base
-	// never leaks into the new incarnation.
-	if val, res, ok := readFloorRecord(ts.blockState.VersionMap, addr, ts.txIndex); ok && res.resolved() && !val.IsNil() {
+	// never leaks into the new incarnation. Stop at an in-block destruct: a create after it starts a
+	// fresh incarnation rather than inheriting the destroyed account's.
+	if val, res, ok := readFloorRecordNoDestruct(ts.blockState.VersionMap, addr, ts.txIndex); ok && res.resolved() && !val.IsNil() {
 		prevInc = max(prevInc, val.incarnation)
 	}
 	balSource, balVersion := StorageRead, UnknownVersion

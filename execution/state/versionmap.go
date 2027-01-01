@@ -1453,6 +1453,57 @@ func readFloorLifecycle(vm *VersionMap, addr accounts.Address, txIdx int) (val a
 	return fv.Value, res, true
 }
 
+// readFloorRecordNoDestruct is readFloorRecord that stops at a self-destruct marker instead of
+// scanning past it. A create after an in-block destruct must not inherit the pre-destruct
+// incarnation: main reads the destruct cell's IncarnationPath (0), so a create→destruct→create
+// in one block gives incarnation 1, not 2.
+func readFloorRecordNoDestruct(vm *VersionMap, addr accounts.Address, txIdx int) (val accountValues, res ReadResult, ok bool) {
+	res.depIdx = UnknownDep
+	res.incarnation = -1
+	if vm == nil {
+		return val, res, false
+	}
+	e := vm.load(addr)
+	if e == nil || e.AccountValues.Len() == 0 {
+		return val, res, false
+	}
+	fk := UnknownDep
+	var fv *WriteCell[accountValues]
+	e.AccountValues.Descend(txIdx-1, func(k int, v *WriteCell[accountValues]) bool {
+		if hiddenFromFloor(vm, k, v) {
+			return true
+		}
+		if v.Value.IsNil() && v.Value.selfDestruct {
+			return false
+		}
+		if v.Value.IsNil() && v.Value.createContract {
+			return true
+		}
+		fk, fv = k, v
+		return false
+	})
+	if fk == UnknownDep || fv == nil {
+		return val, res, false
+	}
+	res.depIdx = fk
+	res.valStatus = fv.valStatus
+	if fv.accSource == AccountFromBAL {
+		res.flags |= readFromBAL
+	}
+	inc, flag := fv.loadState()
+	switch flag {
+	case FlagDone:
+		res.incarnation = inc
+	case FlagValidated:
+		res.incarnation = inc
+		res.flags |= readValidated
+	case FlagEstimate:
+	default:
+		panic("unknown flag value")
+	}
+	return fv.Value, res, true
+}
+
 func (vm *VersionMap) ReadBalance(addr accounts.Address, txIdx int) (uint256.Int, ReadResult, bool) {
 	return readFloor(vm, addr, txIdx, func(e *AccountEntry) *cellStore[uint256.Int] { return &e.Balance })
 }
@@ -1486,6 +1537,8 @@ func (vm *VersionMap) ReadCodeSize(addr accounts.Address, txIdx int) (int, ReadR
 // createContract cell rather than reading the floor.
 func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool, ReadResult, bool) {
 	var res ReadResult
+	res.depIdx = UnknownDep
+	res.incarnation = -1
 	if vm == nil {
 		return false, res, false
 	}
@@ -1523,6 +1576,9 @@ func (vm *VersionMap) ReadCreateContract(addr accounts.Address, txIdx int) (bool
 	case FlagValidated:
 		res.incarnation = inc
 		res.flags |= readValidated
+	case FlagEstimate:
+	default:
+		panic("unknown flag value")
 	}
 	return true, res, true
 }
