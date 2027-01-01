@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -577,28 +576,12 @@ func (s *Antiquary) mergeHooks() (onMerge func([]string) error, onDelete func(co
 }
 
 func (s *Antiquary) removeBlockOverlaps() {
-	var dropped []string
 	var onDelete func(l []string) error
 	if s.downloader != nil {
-		onDelete = func(l []string) error {
-			dropped = l
-			return s.downloader.Delete(s.ctx, l)
-		}
+		onDelete = func(l []string) error { return s.downloader.Delete(s.ctx, l) }
 	}
 	if err := s.sn.RemoveOverlaps(onDelete); err != nil {
 		s.logger.Warn("[Antiquary] Failed to remove block overlaps", "err", err)
-	}
-	if s.blocks && len(dropped) != 0 {
-		slices.Sort(dropped)
-		retained := slices.DeleteFunc(s.sn.Files(), func(name string) bool {
-			_, found := slices.BinarySearch(dropped, name)
-			return !found
-		})
-		if len(retained) != 0 {
-			if err := s.downloader.Seed(s.ctx, retained); err != nil {
-				s.logger.Warn("[Antiquary] Failed to seed retained segments", "err", err)
-			}
-		}
 	}
 }
 

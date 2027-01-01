@@ -509,6 +509,11 @@ func DumpBlobsSidecar(ctx context.Context, blobStorage blob_storage.BlobStorage,
 	return nil
 }
 
+// BuildMissingIndices indexes every caplin segment that is on disk but not indexed yet.
+// It opens the folder first because the dirty set it walks only exists after an open, and
+// the antiquary calls this before its own OpenFolder. That open is optimistic so that a
+// corrupt .idx reaches the dirty set unindexed and gets rebuilt here, rather than failing
+// the open and leaving the node with no way to repair it.
 func (s *CaplinSnapshots) BuildMissingIndices(ctx context.Context, logger log.Logger) error {
 	if s == nil {
 		return nil
