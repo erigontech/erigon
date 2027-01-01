@@ -73,7 +73,7 @@ func probeMemory() {
 			cgroup = cgroupsMemLimit
 		}
 
-		pageCacheCgroup := cgroup
+		var pageCacheCgroup uint64 // only the walk knows the mount root: with a subtree mount, cgroup is the limit of another group
 		if limit, err := cgroupsPageCacheLimit(cgroup); err == nil {
 			pageCacheCgroup = limit
 		}

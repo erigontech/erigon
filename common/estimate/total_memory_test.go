@@ -75,7 +75,7 @@ func TestPageCacheMemoryTakesTheCgroupWalk(t *testing.T) {
 	}{
 		{"parent limit below the leaf", 2 * mb, func(uint64) (uint64, error) { return mb, nil }, mb},
 		{"walk drops the leaf", mb, func(uint64) (uint64, error) { return 2 * mb, nil }, 2 * mb},
-		{"failed walk keeps the leaf", mb, noWalk, mb},
+		{"failed walk drops the leaf: with a subtree mount it is the limit of another group", mb, noWalk, system},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var walkLeaf uint64
