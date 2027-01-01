@@ -187,16 +187,6 @@ func (m *Memory) expand32(off *uint256.Int, gas *uint64, reserve uint64) bool {
 	return true
 }
 
-// allocatedCopy reports whether a copy of length bytes between dst and src
-// stays in allocated memory, so it costs no expansion gas. Zero bytes do at
-// any offsets, as calcMemSize64 has it.
-func (m *Memory) allocatedCopy(dst, src, length *uint256.Int) bool {
-	n, l := uint64(len(m.store)), length[0]
-	nonEmpty := -((l | -l) >> 63) // as in allocatedWrite
-	return length[1]|length[2]|length[3] == 0 && l <= n &&
-		(dst[1]|dst[2]|dst[3]|src[1]|src[2]|src[3])&nonEmpty == 0 && max(dst[0], src[0])&nonEmpty <= n-l
-}
-
 // allocatedWrite reports whether writing length bytes at off stays in allocated
 // memory, so it costs no expansion gas. Zero bytes do at any offset, as
 // calcMemSize64 has it.

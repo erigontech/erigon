@@ -163,26 +163,6 @@ func TestAllocatedWriteZeroLength(t *testing.T) {
 	}
 }
 
-func TestAllocatedCopyZeroLength(t *testing.T) {
-	t.Parallel()
-	var m Memory
-	huge := new(uint256.Int).Lsh(uint256.NewInt(1), 200)
-	zero, one, seven := uint256.NewInt(0), uint256.NewInt(1), uint256.NewInt(7)
-	if !m.allocatedCopy(seven, huge, zero) || !m.allocatedCopy(huge, seven, zero) {
-		t.Fatal("zero bytes at any offsets need no memory")
-	}
-	if m.allocatedCopy(zero, zero, one) || m.allocatedCopy(zero, zero, huge) {
-		t.Fatal("a byte does not fit in empty memory")
-	}
-	m.Resize(32)
-	if !m.allocatedCopy(uint256.NewInt(31), zero, one) || m.allocatedCopy(zero, uint256.NewInt(32), one) || m.allocatedCopy(huge, zero, one) {
-		t.Fatal("one byte fits only inside the 32 allocated bytes")
-	}
-	if !m.allocatedCopy(zero, zero, uint256.NewInt(32)) || m.allocatedCopy(zero, one, uint256.NewInt(32)) {
-		t.Fatal("32 bytes fit only at offset 0")
-	}
-}
-
 func memoryCopyTestData(n int) []byte {
 	data := make([]byte, n)
 	_, _ = rand.NewChaCha8([32]byte{}).Read(data)
