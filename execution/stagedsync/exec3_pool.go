@@ -84,7 +84,7 @@ type taskPool struct {
 var (
 	poolOnRoTxOpen func()
 	poolOnRun      func(txIndex, runs int)
-	poolOnValidate func(txIndex int)
+	poolOnValidate func(txIndex int) // a read-set validation that decides the verdict
 )
 
 func newTaskPool(pe *parallelExecutor, base []*exec.WorkerContext) *taskPool {
@@ -327,7 +327,7 @@ func (pt *poolTask) afterRun(p *taskPool, result *exec.TxResult, finalExec bool)
 	committed := be.frontier()
 	valid, target, blocker, scanned := true, -1, -1, true
 	if !result.StartedAtFrontier || dbg.AssertEnabled {
-		if poolOnValidate != nil {
+		if poolOnValidate != nil && !result.StartedAtFrontier {
 			poolOnValidate(tv.TxIndex)
 		}
 		valid, target, blocker, scanned = be.selfLoopEvaluate(tv, result)

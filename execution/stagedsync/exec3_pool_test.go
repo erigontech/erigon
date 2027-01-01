@@ -672,6 +672,7 @@ func TestPoolWaitForSystemTxsDoesNotHang(t *testing.T) {
 		{"block cancelled", func(cancel context.CancelFunc) { cancel() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			fx := counterChainFixture(t, 4)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			var once sync.Once
@@ -681,14 +682,9 @@ func TestPoolWaitForSystemTxsDoesNotHang(t *testing.T) {
 				}
 			}
 			t.Cleanup(func() { poolOnRun = nil })
-			done := make(chan error, 1)
-			go func() { done <- runPoolReplay(t, ctx, counterChainFixture(t, 4), "4", nil) }()
-			select {
-			case err := <-done:
-				require.Error(t, err)
-			case <-time.After(time.Minute):
-				t.Fatal("the block hung after the system tx failed")
-			}
+			start := time.Now()
+			require.Error(t, runPoolReplay(t, ctx, fx, "4", nil))
+			require.Less(t, time.Since(start), time.Minute, "the block stalled after the system tx failed")
 		})
 	}
 }
