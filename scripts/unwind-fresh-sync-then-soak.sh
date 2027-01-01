@@ -574,10 +574,8 @@ fi
 # is held — the rule in Storage.Startability. A set that fails it does not
 # stall, it refuses to start.
 if [[ "$UNSTABLE_PROCESS" == "1" ]]; then
-    UNSTABLE_PLAN=$(unstable_plan "$UNSTABLE_SEED" "$ITER" "$UNSTABLE_BUDGET")
-    UNSTABLE_SLOT0=$(unstable_kind_for_slot "$UNSTABLE_PLAN" 0)
-    stage "Phase 3a/3b: unstable-process plan (seed=$UNSTABLE_SEED budget=$UNSTABLE_BUDGET)"
-    echo "  plan: $(echo "$UNSTABLE_PLAN" | tr '\n' ' ')"
+    UNSTABLE_SLOT0=$(unstable_bootstrap_kind "$UNSTABLE_SEED")
+    stage "Phase 3a/3b: unstable-process bootstrap (seed=$UNSTABLE_SEED kind=$UNSTABLE_SLOT0)"
     case "$UNSTABLE_SLOT0" in
         restart)
             restart_consumer "restart" "start1"
@@ -827,6 +825,11 @@ if [[ -z "$DEPTHS" ]]; then
 fi
 
 # Phase 4: soak.
+if [[ "$UNSTABLE_PROCESS" == "1" ]]; then
+    UNSTABLE_PLAN=$(unstable_plan "$UNSTABLE_SEED" "$ITER" "$UNSTABLE_BUDGET")
+    echo "  unstable plan over $ITER iters (budget=$UNSTABLE_BUDGET): $(echo "$UNSTABLE_PLAN" | tr '\n' ' ')"
+fi
+
 stage "Phase 4: run soak (iter=$ITER depths=$DEPTHS)"
 SOAK_OUT="/tmp/unwind-fresh-then-soak-$(date -u +%Y-%m-%dT%H%M%S).csv"
 SOAK_DRIVER_LOG="/tmp/unwind-fresh-then-soak-driver.log"

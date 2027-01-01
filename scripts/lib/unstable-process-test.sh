@@ -34,7 +34,7 @@ check 1 "$(unstable_plan 7 5 1 | grep -c .)" "budget 1 plans one"
 check 3 "$(unstable_plan 7 5 3 | grep -c .)" "budget 3 plans three"
 
 # More budget than slots takes every slot once and stops.
-check 6 "$(unstable_plan 7 5 99 | grep -c .)" "budget past the slot count saturates"
+check 5 "$(unstable_plan 7 5 99 | grep -c .)" "budget past the slot count saturates"
 
 # Two disturbances in one slot would nest a restart inside a restart.
 for s in 1 2 3 4 5 6 7 8 9 10; do
@@ -43,20 +43,26 @@ for s in 1 2 3 4 5 6 7 8 9 10; do
     check "" "$dup_slots" "seed $s plans each slot at most once"
 done
 
-# Slot 0 runs between the sync gate and the first unwind, so there is no
-# unwind in flight to interrupt there.
-for s in $(seq 1 60); do
-    kind=$(unstable_plan "$s" 5 6 | awk -F: '$1=="0"{print $2}')
-    if [[ "$kind" == "kill-mid" ]]; then
-        echo "FAIL: seed $s planned kill-mid at the bootstrap slot"
-        fails=$((fails + 1))
-    fi
-done
+# The bootstrap interruption is decided on its own. It runs between the sync
+# gate and the first unwind, before the leg knows how many iterations it will
+# run, so it must not depend on that count.
+check "$(unstable_bootstrap_kind 7)" "$(unstable_bootstrap_kind 7)" "bootstrap kind replays from its seed"
+check 0 "$(for s in $(seq 1 80); do unstable_bootstrap_kind "$s"; done | grep -c kill-mid)" \
+    "bootstrap never plans a kill-mid (no unwind in flight there)"
+check 2 "$(for s in $(seq 1 80); do unstable_bootstrap_kind "$s"; done | sort -u | grep -c .)" \
+    "both bootstrap kinds occur across seeds"
+
+# The plan must cover the whole leg. It used to be built before ITER was
+# final, so a longer leg got interruptions only in its opening slots.
+check "" "$(for s in $(seq 1 60); do unstable_plan "$s" 10 3 | cut -d: -f1; done | awk '$1<1 || $1>10')" \
+    "every planned slot lies in 1..iter"
+check yes "$(for s in $(seq 1 60); do unstable_plan "$s" 10 3 | cut -d: -f1; done | awk '$1>5{f=1} END{print f?"yes":"no"}')" \
+    "a 10-iteration leg can place an interruption in its back half"
 
 # The point of randomising placement is that every mode eventually gets
 # every kind. Neither a slot nor a kind may be unreachable.
 slots_seen=$(for s in $(seq 1 200); do unstable_plan "$s" 5 2 | cut -d: -f1; done | sort -u | tr '\n' ' ')
-check "0 1 2 3 4 5 " "$slots_seen" "every slot is reachable across seeds"
+check "1 2 3 4 5 " "$slots_seen" "every slot is reachable across seeds"
 kinds_seen=$(for s in $(seq 1 200); do unstable_plan "$s" 5 2 | cut -d: -f2; done | sort -u | tr '\n' ' ')
 check "kill-mid restart restart-dropdb " "$kinds_seen" "every kind is reachable across seeds"
 
