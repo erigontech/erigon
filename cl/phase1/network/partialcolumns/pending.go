@@ -47,13 +47,14 @@ func (x *exchange) addBlock(root common.Hash, slot uint64) {
 	x.updatePending(root, &pendingBlock{slot: slot, imported: true})
 }
 
-// requestColumns ends the wait for columns from the execution client. The node now requests the missing ones from the peers.
+// requestColumns ends the wait for columns from the execution client. The node then requests the missing ones from the
+// peers, but not before the import of the block.
 func (x *exchange) requestColumns(root common.Hash, slot uint64) {
 	x.updatePending(root, &pendingBlock{slot: slot, requested: true})
 }
 
-// offerColumn takes a full column that the node validated or built, so that peers can request its cells. The sidecar must
-// not change afterwards.
+// offerColumn takes a full column that the node needs and that it validated or built, so that peers can request its cells.
+// The sidecar must not change afterwards.
 func (x *exchange) offerColumn(sidecar *cltypes.DataColumnSidecar) {
 	x.updatePending(sidecar.BeaconBlockRoot, &pendingBlock{
 		slot:    sidecar.Slot,
