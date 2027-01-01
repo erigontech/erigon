@@ -706,7 +706,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			mxExecBlocks.Add(1)
 
 			if exhausted != nil {
 				break
