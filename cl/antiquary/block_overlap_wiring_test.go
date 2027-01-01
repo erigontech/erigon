@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format/getters"
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -1268,16 +1269,22 @@ func TestPrivateFreezeReopensReplacedSegment(t *testing.T) {
 			require.Zero(t, a.sn.BlocksAvailable())
 			before := localRangeBodies(t, a)
 			if fail {
-				original := a.dirs.Snap
-				moved := original + ".moved"
-				require.NoError(t, os.Rename(original, moved))
-				a.dirs.Snap = moved
-				require.NoError(t, os.WriteFile(original, []byte("blocked"), 0o600))
-				require.ErrorContains(t, a.antiquate(), "OpenFolder")
-				require.NoFileExists(t, filepath.Join(moved, filepath.Base(path)))
-				require.NoError(t, dir.RemoveFile(original))
-				require.NoError(t, os.Rename(moved, original))
-				a.dirs.Snap = original
+				broken := snaptype.BeaconBlocks.FileName(snaptype.BeaconBlocks.Versions().Current, 0, snaptype.CaplinMergeLimit)
+				syncCalls := 0
+				require.ErrorContains(t, a.antiquateWithSync(func(snapDir string) error {
+					syncCalls++
+					if syncCalls == 2 {
+						require.NoError(t, os.WriteFile(filepath.Join(snapDir, broken), []byte("blocked"), 0o600))
+					}
+					return dir.FsyncDir(snapDir)
+				}), "OpenFolder")
+				require.Equal(t, before, localRangeBodies(t, a))
+				d, err := seg.NewDecompressor(path)
+				require.NoError(t, err)
+				count := d.Count()
+				d.Close()
+				require.EqualValues(t, to-from, count)
+				require.NoError(t, dir.RemoveFile(filepath.Join(a.dirs.Snap, broken)))
 			}
 			require.NoError(t, a.antiquate())
 			view := a.sn.View()
@@ -2693,12 +2700,14 @@ func TestPrivateFreezeResumesAfterPublishedRange(t *testing.T) {
 	a, before, orphan := privateFreezePublishedRangeFixture(t, 15_008)
 	a.RetentionStored = true
 	oldFiles := localRangeFiles(t, a)
+	blocksAvailable := a.sn.BlocksAvailable()
 	injected := errors.New("downloader unreachable")
 	d := &recordingDownloader{deleteErr: injected}
 	a.downloader = d
 	assert.ErrorIs(t, a.antiquate(), injected)
 	require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
 	require.Equal(t, oldFiles, localRangeFiles(t, a))
+	require.Equal(t, blocksAvailable, a.sn.BlocksAvailable())
 	d.deleteErr = nil
 	reads := &canonicalRootReadDB{RwDB: a.mainDB}
 	a.mainDB = reads
@@ -2721,6 +2730,121 @@ func TestPrivateFreezeResumesAfterPublishedRange(t *testing.T) {
 	require.NoError(t, restart.sn.OpenFolder())
 	require.NoError(t, restart.antiquate())
 	requireFrozenBlockReads(t, restart, before, 20_000, 30_000)
+}
+
+func TestPrivateFreezeClosesFilesBeforeRemoval(t *testing.T) {
+	for _, mode := range []string{"stall_index", "replacement_segment"} {
+		isolatedFreezeCase(t, mode, func(t *testing.T) {
+			var a *Antiquary
+			if mode == "stall_index" {
+				a, _, _ = privateFreezePublishedRangeFixture(t, 15_008)
+			} else {
+				a = localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+				path := writeStateFixture(t, a.dirs.Snap, "beaconblocks", 20_000, 30_000, a.logger)
+				require.NoError(t, dir.RemoveFile(strings.TrimSuffix(path, ".seg")+".idx"))
+				require.NoError(t, a.sn.OpenFolder())
+			}
+			a.RetentionStored = true
+			writeBlobSegments(t, a.dirs, 10_000, a.logger)
+			require.NoError(t, a.sn.OpenFolder())
+			require.EqualValues(t, 10_000, a.sn.FrozenBlobs())
+			var old *snapshotsync.DirtySegment
+			a.sn.WalkDirtySegments(snaptype.CaplinEnums.BeaconBlocks, func(s *snapshotsync.DirtySegment) bool {
+				old = s
+				return false
+			})
+			require.NotNil(t, old)
+			segment, index := old.Decompressor, old.Index()
+			require.True(t, segment.IsOpen())
+			require.Equal(t, mode == "stall_index", index.IsOpen())
+			path := segment.FilePath()
+			if index != nil {
+				path = index.FilePath()
+			}
+
+			trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
+			defer func() {
+				dbg.TraceDeletion = trace
+				log.Root().SetHandler(handler)
+			}()
+			dbg.TraceDeletion = true
+			var observed bool
+			log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+				if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(path)) {
+					observed = true
+					assert.False(t, segment.IsOpen(), "segment open before removing %s", path)
+					assert.False(t, index.IsOpen(), "index open before removing %s", path)
+					assert.EqualValues(t, 10_000, a.sn.FrozenBlobs())
+				}
+				return true
+			}, handler))
+			require.NoError(t, a.antiquate())
+			require.True(t, observed)
+		})
+	}
+}
+
+func TestPrivateFreezeRetriesPartialStallRemoval(t *testing.T) {
+	a, before, orphan := privateFreezePublishedRangeFixture(t, 15_008)
+	a.RetentionStored = true
+	blocked := filepath.Join(a.dirs.Snap, orphan+".torrent")
+	a.downloader = &recordingDownloader{deleteFn: func([]string) error {
+		require.EqualValues(t, 9_999, a.sn.BlocksAvailable())
+		require.NoError(t, dir.RemoveFile(blocked))
+		return os.MkdirAll(filepath.Join(blocked, "occupied"), 0o700)
+	}}
+	require.ErrorContains(t, a.antiquate(), filepath.Base(blocked))
+	requireFrozenBlockReads(t, a, before, 0, 10_000)
+	require.NoError(t, dir.RemoveAll(blocked))
+	a.downloader = &recordingDownloader{}
+	require.NoError(t, a.antiquate())
+	requireFrozenBlockReads(t, a, before, 20_000, 30_000)
+	for _, name := range blockSegmentFiles(0, 10_000) {
+		require.NoFileExists(t, filepath.Join(a.dirs.Snap, name))
+	}
+}
+
+func TestPrivateFreezeRetriesFailedReplacementRemoval(t *testing.T) {
+	isolatedFreezeCase(t, "unindexed", func(t *testing.T) {
+		a := localRangeNode(t, false, localRangeSlots(19_999, 32_000, 500), common.Hash{1}, 50_000)
+		a.RetentionStored = true
+		before := localRangeBodies(t, a)
+		path := writeStateFixture(t, a.dirs.Snap, "beaconblocks", 20_000, 30_000, a.logger)
+		require.NoError(t, dir.RemoveFile(strings.TrimSuffix(path, ".seg")+".idx"))
+		require.NoError(t, a.sn.OpenFolder())
+		injected := errors.New("downloader unreachable")
+		a.downloader = &recordingDownloader{deleteErr: injected}
+		require.ErrorIs(t, a.antiquate(), injected)
+		require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+		a.downloader = &recordingDownloader{}
+		orphan := filepath.Join(a.dirs.Snap, snaptype.BeaconBlocks.IdxFileName(version.V1_0, 20_000, 30_000))
+		require.NoError(t, os.WriteFile(orphan, nil, 0o600))
+		trace, handler := dbg.TraceDeletion, log.Root().GetHandler()
+		defer func() {
+			dbg.TraceDeletion = trace
+			log.Root().SetHandler(handler)
+		}()
+		dbg.TraceDeletion = true
+		log.Root().SetHandler(log.FilterHandler(func(r *log.Record) bool {
+			if r.Msg == "[removing] removing file" && slices.Contains(r.Ctx, any(orphan)) {
+				log.Root().SetHandler(handler)
+				require.NoError(t, dir.RemoveFile(orphan))
+				require.NoError(t, os.MkdirAll(filepath.Join(orphan, "occupied"), 0o700))
+			}
+			return true
+		}, handler))
+		require.ErrorContains(t, a.antiquate(), filepath.Base(orphan))
+		require.NoFileExists(t, filepath.Join(a.dirs.Snap, snaptype.PrivateMarkerName))
+		require.FileExists(t, path)
+		require.Equal(t, before, localRangeBodies(t, a))
+		require.NoError(t, dir.RemoveAll(orphan))
+		require.NoError(t, a.antiquate())
+		view := a.sn.View()
+		defer view.Close()
+		require.Len(t, view.BeaconBlocks(), 1)
+		require.EqualValues(t, 10_000, view.BeaconBlocks()[0].Src().Count())
+		requireLocalRanges(t, a, 20_000, 30_000, before)
+	})
 }
 
 func privateFreezePublishedRangeFixture(t *testing.T, floor uint64) (*Antiquary, map[string][]byte, string) {

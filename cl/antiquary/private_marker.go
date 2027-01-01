@@ -48,22 +48,22 @@ func privateResyncSteps(dirs datadir.Dirs) string {
 		filepath.Join(dirs.DataDir, "caplin"), dirs.Snap, filepath.Join(dirs.Snap, snaptype.PrivateMarkerName))
 }
 
-func writePrivateMarker(dirs datadir.Dirs, first uint64) error {
+func writePrivateMarker(dirs datadir.Dirs, first uint64) (bool, error) {
 	if present, err := snaptype.HasPrivateMarker(dirs.Snap); err != nil || present {
-		return err
+		return false, err
 	}
 	marker := filepath.Join(dirs.Snap, snaptype.PrivateMarkerName)
 	tmp := marker + ".tmp"
 	if err := dir.RemoveFile(tmp); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
+		return false, err
 	}
 	if err := dir.WriteExclusiveFileWithFsync(tmp, fmt.Appendf(nil, "private\n%d\n", first), 0o600); err != nil {
-		return err
+		return false, err
 	}
 	if err := os.Rename(tmp, marker); err != nil {
-		return errors.Join(err, dir.RemoveFile(tmp))
+		return false, errors.Join(err, dir.RemoveFile(tmp))
 	}
-	return nil
+	return true, nil
 }
 
 func keepPrivateMarker(dirs datadir.Dirs) (kept bool, end uint64, err error) {

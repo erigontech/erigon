@@ -658,35 +658,21 @@ func (s *Antiquary) dumpPrivateRange(from, to uint64, syncDir func(string) error
 	}
 	defer s.sn.ReleaseRange(f.Type.Enum(), from, to)
 	beforeRename := func() error {
-		if err := writePrivateMarker(s.dirs, from); err != nil {
+		created, err := writePrivateMarker(s.dirs, from)
+		if err != nil {
 			return fmt.Errorf("private Caplin marker: %w", err)
 		}
-		if err := s.dropBlockDownloads(from, to); err != nil {
-			return err
+		if err = s.dropBlockDownloads(from, to); err == nil {
+			err = s.removeBeaconFiles(func(info snaptype.FileInfo, torrent bool) bool {
+				return info.From == from && info.To == to && !info.Version.Greater(f.Version) && (info.Name() == f.Name() || info.Ext == ".idx" || torrent)
+			}, false)
 		}
-		if err := s.removeBeaconFiles(func(info snaptype.FileInfo, torrent bool) bool {
-			return info.From == from && info.To == to && !info.Version.Greater(f.Version) && (info.Ext == ".idx" || torrent)
-		}, false); err != nil {
-			return err
+		if err == nil {
+			err = syncDir(s.dirs.Snap)
+		} else if created {
+			err = errors.Join(err, dir.RemoveFile(filepath.Join(s.dirs.Snap, snaptype.PrivateMarkerName)), dir.FsyncDir(s.dirs.Snap))
 		}
-		if info, err := os.Stat(f.Path); err == nil && info.Mode().IsRegular() {
-			if err := dir.RemoveFile(f.Path); err != nil {
-				return err
-			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		held := false
-		s.sn.WalkDirtySegments(f.Type.Enum(), func(segment *snapshotsync.DirtySegment) bool {
-			held = segment.FileName() == f.Name()
-			return !held
-		})
-		if held {
-			if err := s.sn.OpenFolder(); err != nil {
-				return err
-			}
-		}
-		return syncDir(s.dirs.Snap)
+		return err
 	}
 	err := freezeblocks.DumpBeaconBlocksRange(s.ctx, s.mainDB, from, to, s.sn.Salt, s.dirs, 1, log.LvlDebug, s.logger, beforeRename)
 	if err != nil {
@@ -728,14 +714,20 @@ func (s *Antiquary) removeBeaconFiles(remove func(snaptype.FileInfo, bool) bool,
 	if err != nil {
 		return err
 	}
-	var paths, names []string
+	var paths, torrents, names, keepNames []string
+	detach := make(map[string]bool)
 	for _, entry := range entries {
 		name, torrent := strings.CutSuffix(entry.Name(), ".torrent")
 		f, _, ok := snaptype.ParseFileName(s.dirs.Snap, name)
 		if entry.IsDir() || !ok || f.Type == nil || f.Type.Enum() != snaptype.CaplinEnums.BeaconBlocks || (f.Ext != ".seg" && f.Ext != ".idx") || !remove(f, torrent) {
 			continue
 		}
-		paths = append(paths, filepath.Join(s.dirs.Snap, entry.Name()))
+		if torrent {
+			torrents = append(torrents, filepath.Join(s.dirs.Snap, entry.Name()))
+		} else {
+			paths = append(paths, f.Path)
+			detach[name] = true
+		}
 		if notifyDownloader {
 			names = append(names, name)
 		}
@@ -745,9 +737,22 @@ func (s *Antiquary) removeBeaconFiles(remove func(snaptype.FileInfo, bool) bool,
 			return err
 		}
 	}
-	for _, path := range paths {
+	if len(detach) != 0 {
+		for _, typ := range s.sn.Types() {
+			s.sn.WalkDirtySegments(typ.Enum(), func(segment *snapshotsync.DirtySegment) bool {
+				if !detach[segment.FileName()] && (segment.Index() == nil || !detach[segment.Index().FileName()]) {
+					keepNames = append(keepNames, segment.FileName())
+				}
+				return true
+			})
+		}
+		if err := s.sn.OpenList(keepNames, false); err != nil {
+			return errors.Join(err, s.sn.OpenFolder())
+		}
+	}
+	for _, path := range append(torrents, paths...) {
 		if err := dir.RemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+			return errors.Join(err, s.sn.OpenFolder())
 		}
 	}
 	return nil
