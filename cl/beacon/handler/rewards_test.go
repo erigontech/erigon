@@ -47,24 +47,21 @@ import (
 func TestFindEpochRootEmptyEpochZero(t *testing.T) {
 	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 	a := &ApiHandler{beaconChainCfg: &clparams.MainnetBeaconConfig}
-	var root common.Hash
-	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-		var err error
-		root, err = a.findEpochRoot(tx, 0)
+	require.ErrorContains(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, _, err := a.findEpochRoot(tx, 0)
 		return err
-	}))
-	require.Zero(t, root, "findEpochRoot on empty epoch zero must return the zero hash")
+	}), "no block found for epoch 0")
 }
 
 func TestFindEpochRootBoundsEpoch(t *testing.T) {
 	root := common.Hash{1}
 	for _, tt := range []struct {
-		name string
-		slot uint64
-		want common.Hash
+		name  string
+		slot  uint64
+		found bool
 	}{
-		{name: "first slot", slot: 32, want: root},
-		{name: "last slot", slot: 63, want: root},
+		{name: "first slot", slot: 32, found: true},
+		{name: "last slot", slot: 63, found: true},
 		{name: "previous epoch", slot: 31},
 		{name: "next epoch", slot: 64},
 	} {
@@ -75,13 +72,19 @@ func TestFindEpochRootBoundsEpoch(t *testing.T) {
 				return beacon_indicies.MarkRootCanonical(tx, tt.slot, root)
 			}))
 
-			var got common.Hash
-			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
-				var err error
-				got, err = a.findEpochRoot(tx, 1)
+			var gotRoot common.Hash
+			var gotSlot uint64
+			err := db.View(t.Context(), func(tx kv.Tx) (err error) {
+				gotRoot, gotSlot, err = a.findEpochRoot(tx, 1)
 				return err
-			}))
-			require.Equal(t, tt.want, got)
+			})
+			if !tt.found {
+				require.ErrorContains(t, err, "no block found for epoch 1")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, root, gotRoot)
+			require.Equal(t, tt.slot, gotSlot)
 		})
 	}
 }

@@ -1580,7 +1580,7 @@ func (c *bls12381MapFp2ToG2) RunAppend(dst, input []byte) ([]byte, error) {
 	}
 
 	// Compute mapping
-	r := bls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
+	r := libbls12381.MapToG2(bls12381.E2{A0: c0, A1: c1})
 
 	// Encode the G2 point to 256 bytes
 	return appendPointG2(dst, &r), nil

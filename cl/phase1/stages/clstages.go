@@ -199,6 +199,9 @@ func ClStagesCfg(
 
 // Close releases the resources the stage loop owns.
 func (cfg *Cfg) Close() error {
+	if cfg.blobDownloader != nil {
+		cfg.blobDownloader.Stop()
+	}
 	return cfg.blockCollector.Close()
 }
 

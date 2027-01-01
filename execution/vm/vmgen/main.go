@@ -88,7 +88,7 @@ func fastOps() []fastOp {
 		// PUSH0 (from Shanghai on) is one of the most frequent ops in compiled contracts.
 		{name: "PUSH0", execute: "opPush0", gas: "GasQuickStep", push: 1, fork: true},
 		// MCOPY is in the jump table only from Cancun on.
-		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedCopy(stack.peek(), stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
+		{name: "MCOPY", execute: "opMcopy", gas: "GasFastestStep", pop: 3, memorySize: "memoryMcopy", dynamicGas: "gasMcopy", allocated: "jt[MCOPY].memorySize != nil && callContext.Memory.allocatedWrite(stack.peek(), stack.back(2)) && callContext.Memory.allocatedWrite(stack.back(1), stack.back(2))", copyLen: "stack.back(2)", wordGas: "params.CopyGas"},
 	}
 	for n := 3; n <= 32; n++ {
 		ops = append(ops, op(fmt.Sprintf("PUSH%d", n), "", "GasFastestStep", 0, 1))

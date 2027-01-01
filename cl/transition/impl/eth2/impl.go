@@ -16,7 +16,14 @@
 
 package eth2
 
-import "github.com/erigontech/erigon/cl/transition/machine"
+import (
+	"cmp"
+
+	"github.com/erigontech/erigon/cl/abstract"
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/transition/machine"
+)
 
 type Impl = impl
 
@@ -32,4 +39,42 @@ type BlockRewardsCollector struct {
 type impl struct {
 	FullValidation        bool
 	BlockRewardsCollector *BlockRewardsCollector
+	// BackgroundSignatureChecks lets signature checks run beside the state transition.
+	// Only an impl that a single goroutine uses may set it.
+	BackgroundSignatureChecks bool
+
+	inBackground    bool
+	signatureChecks []<-chan error
+}
+
+// BeginSignatureChecks decides how the signatures of block are checked. The checks read only public keys
+// from the validator records, and block processing never changes those.
+func (imp *impl) BeginSignatureChecks(s abstract.BeaconState, block *cltypes.BeaconBlock) {
+	if imp.BackgroundSignatureChecks {
+		imp.inBackground = s.Version() >= clparams.GloasVersion && block.Version() == s.Version()
+	}
+}
+
+// CheckSignatures runs check, whose inputs must stay unchanged until WaitSignatureChecks.
+// A check that runs in the background reports its error there.
+func (imp *impl) CheckSignatures(check func() error) error {
+	if !imp.inBackground {
+		return check()
+	}
+	result := make(chan error, 1)
+	imp.signatureChecks = append(imp.signatureChecks, result)
+	go func() { result <- check() }()
+	return nil
+}
+
+// WaitSignatureChecks waits for all background checks and returns the error of the first one started that failed.
+func (imp *impl) WaitSignatureChecks() (err error) {
+	if !imp.inBackground {
+		return nil
+	}
+	for _, result := range imp.signatureChecks {
+		err = cmp.Or(err, <-result)
+	}
+	imp.inBackground, imp.signatureChecks = false, nil
+	return err
 }

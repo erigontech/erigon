@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	g "github.com/anacrolix/generics"
 	"github.com/urfave/cli/v3"
@@ -46,13 +47,13 @@ var (
 	}
 	resetCaplinFlag = cli.BoolFlag{
 		Name:     "caplin",
-		Usage:    "Also remove caplin/indexing, caplin/latest and caplin/history. Keep caplin/genesis-state. Blob sidecars and data columns stay unless you add --caplin-blobs.",
+		Usage:    "Reset the Caplin index and remove caplin/latest and caplin/history. Keep caplin/genesis-state, retention, blob sidecars and data columns.",
 		Value:    false,
 		Category: "Reset",
 	}
 	resetCaplinBlobsFlag = cli.BoolFlag{
 		Name:     "caplin-blobs",
-		Usage:    "Also remove caplin/blobs and caplin/column. Implies --caplin. Peers need not serve data older than the network's serving window.",
+		Usage:    "Also clear Caplin retention and remove caplin/blobs and caplin/column. Implies --caplin. Peers need not serve data older than the network's serving window.",
 		Value:    false,
 		Category: "Reset",
 	}
@@ -193,7 +194,7 @@ func resetCliAction(ctx context.Context, cliCtx *cli.Command) (err error) {
 }
 
 func getChainNameFromChainData(ctx context.Context, logger log.Logger, chainDataDir string) (_ g.Option[string], err error) {
-	_, err = os.Stat(chainDataDir)
+	_, err = os.Stat(filepath.Join(chainDataDir, "mdbx.dat"))
 	if err != nil {
 		return
 	}

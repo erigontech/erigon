@@ -139,6 +139,9 @@ func buildBlockHeader(blk *jsonrpc.GraphQLBlock) *model.Block {
 	if blk.BaseFeePerGas != nil {
 		block.BaseFeePerGas = ptr(blk.BaseFeePerGas.String())
 	}
+	if blk.NextBaseFeePerGas != nil {
+		block.NextBaseFeePerGas = ptr(blk.NextBaseFeePerGas.String())
+	}
 	if blk.WithdrawalsRoot != nil {
 		block.WithdrawalsRoot = ptr(blk.WithdrawalsRoot.Hex())
 	}
@@ -231,6 +234,9 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
 		trans.GasPrice = *trans.EffectiveGasPrice
+	}
+	if receipt.EffectiveTip != nil {
+		trans.EffectiveTip = ptr(receipt.EffectiveTip.String())
 	}
 	if receipt.MaxFeePerGas != nil {
 		trans.MaxFeePerGas = ptr(receipt.MaxFeePerGas.Hex())
