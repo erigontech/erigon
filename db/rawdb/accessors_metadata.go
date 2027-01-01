@@ -45,6 +45,8 @@ func ReadChainConfig(db kv.Getter, hash common.Hash) (*chain.Config, error) {
 		return nil, nil
 	}
 
+	data = common.Copy(data) // jsoniter keeps its last input in a pooled iterator, which must not point into the database
+
 	var config chain.Config
 	if err := jsoniter.ConfigFastest.Unmarshal(data, &config); err != nil {
 		return nil, fmt.Errorf("invalid chain config JSON: %x, %w", hash, err)
@@ -124,7 +126,7 @@ func ReadGenesis(db kv.Getter) (*types.Genesis, error) {
 		return nil, nil
 	}
 	var g types.Genesis
-	if err := jsoniter.ConfigFastest.Unmarshal(val, &g); err != nil {
+	if err := jsoniter.ConfigFastest.Unmarshal(common.Copy(val), &g); err != nil {
 		return nil, err
 	}
 	return &g, nil
