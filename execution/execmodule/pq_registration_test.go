@@ -17,6 +17,7 @@
 package execmodule_test
 
 import (
+	"bytes"
 	"slices"
 	"testing"
 
@@ -50,9 +51,8 @@ func TestPQRegistrationProofs(t *testing.T) {
 		Signature hexutil.Bytes `json:"signature"`
 	}
 	var vectors struct {
-		ChainID   hexutil.Uint64 `json:"chainId"`
-		Validator proof          `json:"validator"`
-		Builder   proof          `json:"builder"`
+		ChainID hexutil.Uint64 `json:"chainId"`
+		Proofs  []proof        `json:"proofs"`
 	}
 	require.NoError(t, common.LoadJSON("testdata/eip8483_proofs.json", &vectors))
 
@@ -60,50 +60,63 @@ func TestPQRegistrationProofs(t *testing.T) {
 	cfg.ChainID = uint256.NewInt(uint64(vectors.ChainID))
 	cfg.HezeELTime = common.NewUint64(1)
 	// Keep the expected addresses and request types independent of the production constants.
-	for _, tc := range []struct {
-		name           string
-		address        common.Address
-		requestType    byte
-		proof          proof
-		unsignedPQData []byte
-	}{
-		{
-			name: "validator", address: common.HexToAddress("0x0000A087e18201ADFAb5f03b33Cb571F7E158344"),
-			requestType: 0x05, proof: vectors.Validator,
-			unsignedPQData: []byte("validator PQ data, the unsigned part"),
-		},
-		{
-			name: "builder", address: common.HexToAddress("0x00001d225e8c1148b8f9C412a514727f9808ee20"),
-			requestType: 0x06, proof: vectors.Builder,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
-			registration := slices.Concat(tc.proof.BLSPubkey, tc.proof.PQPubkey, tc.unsignedPQData)
-			valid := slices.Concat(registration, tc.proof.Signature)
-			invalid := slices.Clone(valid)
-			invalid[len(invalid)-1] ^= 1
+	validatorAddr := common.HexToAddress("0x8874C93c00294137fc7f76089058d1cdf40A8483")
+	builderAddr := common.HexToAddress("0xB02e5E352e1aBbD14eBB6968110CAc90270b8483")
+	const validatorType, builderType = 0x05, 0x06
 
-			signer := types.LatestSignerForChainID(cfg.ChainID)
-			fee := uint256.NewInt(500_000_000_000_000)
-			var txns []types.Transaction
-			for nonce, input := range [][]byte{invalid, valid} {
-				tx := types.NewTransaction(uint64(nonce), tc.address, fee, 1_000_000, m.Genesis.BaseFee(), input)
-				signed, err := types.SignTx(tx, *signer, m.Key)
-				require.NoError(t, err)
-				signed.SetSender(accounts.InternAddress(m.Address))
-				txns = append(txns, signed)
-			}
-			built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
-			require.NoError(t, err)
-			require.Len(t, built.Receipts, 2)
-			require.Equal(t, types.ReceiptStatusFailed, built.Receipts[0].Status, "corrupted proof")
-			require.Equal(t, types.ReceiptStatusSuccessful, built.Receipts[1].Status, "valid proof")
-			want := types.FlatRequests{{
-				Type: tc.requestType, RequestData: slices.Concat(m.Address[:], registration),
-			}}
-			require.Equal(t, want, built.Requests)
-			require.Equal(t, want.Hash(), built.Block.RequestsHash())
-		})
+	m := execmoduletester.New(t, execmoduletester.WithChainConfig(cfg))
+	signer := types.LatestSignerForChainID(cfg.ChainID)
+	fee := uint256.NewInt(500_000_000_000_000)
+	var txns []types.Transaction
+	send := func(to common.Address, input ...[]byte) {
+		t.Helper()
+		tx := types.NewTransaction(uint64(len(txns)), to, fee, 2_000_000, m.Genesis.BaseFee(), slices.Concat(input...))
+		signed, err := types.SignTx(tx, *signer, m.Key)
+		require.NoError(t, err)
+		signed.SetSender(accounts.InternAddress(m.Address))
+		txns = append(txns, signed)
 	}
+	flipLastByte := func(b []byte) []byte {
+		b = slices.Clone(b)
+		b[len(b)-1] ^= 1
+		return b
+	}
+
+	sweepThreshold := []byte{0x34, 0x12}
+	pqData := slices.Concat(vectors.Proofs[0].PQPubkey, bytes.Repeat([]byte{0xaa}, 40))
+	validator := vectors.Proofs[0]
+	// The verifier signs the first 40 bytes of pq_data only, so the other 40 bytes can change.
+	validatorRegistration := slices.Concat(validator.BLSPubkey, pqData, sweepThreshold)
+	target := bytes.Repeat([]byte{0xcc}, 48)
+	consolidation := slices.Concat(validator.BLSPubkey, make([]byte, 32), target)
+	bldr := vectors.Proofs[1]
+	builderRegistration := slices.Concat(bldr.BLSPubkey, bldr.PQPubkey)
+
+	send(validatorAddr, validatorRegistration, flipLastByte(validator.Signature))
+	send(validatorAddr, validatorRegistration, validator.Signature)
+	send(validatorAddr, consolidation)
+	send(builderAddr, builderRegistration, flipLastByte(bldr.Signature))
+	send(builderAddr, builderRegistration, bldr.Signature)
+	wantStatus := []uint64{
+		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful, types.ReceiptStatusSuccessful,
+		types.ReceiptStatusFailed, types.ReceiptStatusSuccessful,
+	}
+	require.Len(t, validatorRegistration, 130)
+	require.Len(t, consolidation, 128)
+
+	built, err := m.BlockBuilder.Build(t.Context(), pqBlockParams(m, txns), nil)
+	require.NoError(t, err)
+	require.Len(t, built.Receipts, len(wantStatus))
+	for i, want := range wantStatus {
+		require.Equal(t, want, built.Receipts[i].Status, "transaction %d", i)
+	}
+	want := types.FlatRequests{
+		{Type: validatorType, RequestData: slices.Concat(
+			m.Address[:], validatorRegistration,
+			m.Address[:], consolidation, []byte{0, 0},
+		)},
+		{Type: builderType, RequestData: slices.Concat(m.Address[:], builderRegistration)},
+	}
+	require.Equal(t, want, built.Requests)
+	require.Equal(t, want.Hash(), built.Block.RequestsHash())
 }
