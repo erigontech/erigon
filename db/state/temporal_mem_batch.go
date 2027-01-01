@@ -76,8 +76,8 @@ type TemporalMemBatch struct {
 	pastDomainWriters [kv.DomainLen][]*DomainBufferedWriter
 	pastIIWriters     []*InvertedIndexBufferedWriter
 
-	preUnwindDomainWriters [kv.DomainLen][]*DomainBufferedWriter
-	preUnwindIIWriters     []*InvertedIndexBufferedWriter
+	unwinds       []bufferedUnwind
+	flushedUnwind bool
 
 	currentChangesAccumulator *changeset.StateChangeSet
 	// pastChangesAccumulator is read by the parallel commitment calculator
@@ -94,14 +94,6 @@ type TemporalMemBatch struct {
 	// it's intentionally collapsed to one entry per real key so a pre-unwind
 	// value can be found by the same key the overlay uses.
 	unwindChangeset *[kv.DomainLen]map[string]kv.DomainEntryDiff
-	// unwindChangesetRaw preserves every diff entry (distinct by Key+step) so
-	// Flush can replay a complete unwind against MDBX, including multiple
-	// step entries for the same real key (e.g. a commitment branch that was
-	// written in both step N and N+1 during forward execution). Collapsing
-	// these — as unwindChangeset does — loses every step except the one that
-	// happened to be iterated last, so the unwind can put back the wrong
-	// value at the target step.
-	unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
 
 	metrics *kvmetrics.DomainMetrics
 
@@ -201,12 +193,13 @@ func (sd *TemporalMemBatch) DomainPut(domain kv.Domain, k string, v []byte, txNu
 
 func (sd *TemporalMemBatch) DomainPutOwned(domain kv.Domain, k string, v []byte, txNum uint64, preval []byte) error {
 	sameTxNumUpdate := sd.putLatest(domain, k, v, txNum, preval)
-	return sd.putHistory(domain, common.ToBytesZeroCopy(k), v, txNum, preval, sameTxNumUpdate)
+	w := sd.domainWriters[domain]
+	w.recordDiff(w.diff, common.ToBytesZeroCopy(k), v, txNum, preval, sameTxNumUpdate)
+	return nil
 }
 
 func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, preval []byte) error {
-	sameTxNumUpdate := sd.putLatest(domain, k, nil, txNum, preval)
-	return sd.putHistory(domain, common.ToBytesZeroCopy(k), nil, txNum, preval, sameTxNumUpdate)
+	return sd.DomainPutOwned(domain, k, nil, txNum, preval)
 }
 
 // PutCommitmentBranchDiff writes a kv.CommitmentDomain entry with an explicit
@@ -216,11 +209,7 @@ func (sd *TemporalMemBatch) DomainDel(domain kv.Domain, k string, txNum uint64, 
 // lock against SetChangesetAccumulator, unlike DomainPut/DomainDel.
 func (sd *TemporalMemBatch) PutCommitmentBranchDiff(k string, v []byte, txNum uint64, preval []byte, diff *kv.DomainDiff) error {
 	sameTxNumUpdate := sd.putLatest(kv.CommitmentDomain, k, bytes.Clone(v), txNum, preval)
-	kb := common.ToBytesZeroCopy(k)
-	step := kv.Step(txNum / sd.stepSize)
-	if !sameTxNumUpdate && diff != nil {
-		diff.DomainUpdate(kb, step, preval)
-	}
+	sd.domainWriters[kv.CommitmentDomain].recordDiff(diff, common.ToBytesZeroCopy(k), v, txNum, preval, sameTxNumUpdate)
 	return nil
 }
 
@@ -272,7 +261,6 @@ func (sd *TemporalMemBatch) PutOwnedCommitmentBranches(parts [][]commitment.Bran
 
 func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(parts [][]commitment.BranchDelta, versions []dataWithTxNum, txNum uint64, diff *kv.DomainDiff) (putKeySize, putValueSize int) {
 	const domain = kv.CommitmentDomain
-	step := kv.Step(txNum / sd.stepSize)
 	sd.lockDomain(domain)
 	defer sd.unlockDomain(domain)
 	for i := range sd.latest[domain] {
@@ -303,21 +291,10 @@ func (sd *TemporalMemBatch) insertOwnedCommitmentBranches(parts [][]commitment.B
 				putKeySize += len(key)
 				putValueSize += len(d.Data) + len(version.prev)
 			}
-			if !sameTxNum && diff != nil {
-				diff.DomainUpdate(d.Key, step, d.Prev)
-			}
+			sd.domainWriters[domain].recordDiff(diff, d.Key, d.Data, txNum, d.Prev, sameTxNum)
 		}
 	}
 	return putKeySize, putValueSize
-}
-
-func (sd *TemporalMemBatch) putHistory(domain kv.Domain, k, v []byte, txNum uint64, preval []byte, sameTxNumUpdate bool) error {
-	writer := sd.domainWriters[domain]
-	step := kv.Step(txNum / sd.stepSize)
-	if !sameTxNumUpdate && writer.diff != nil {
-		writer.diff.DomainUpdate(k, step, preval)
-	}
-	return nil
 }
 
 // putLatest reports whether this write is a same-txNum update of the key,
@@ -690,12 +667,38 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 	sd.lockAllDomains()
 	defer sd.unlockAllDomains()
 
-	sd.unwindToTxNum = unwindToTxNum
 	if err := sd.drainAllChains(); err != nil {
 		sd.projectErr = err
 	}
-	sd.detachPreUnwindWriters()
+	sd.pruneChains(unwindToTxNum)
 
+	var unwindChangeset *[kv.DomainLen]map[string]kv.DomainEntryDiff
+	var unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
+
+	if changeset != nil {
+		unwindChangeset = &[kv.DomainLen]map[string]kv.DomainEntryDiff{}
+		unwindChangesetRaw = &[kv.DomainLen][]kv.DomainEntryDiff{}
+
+		for domain, changes := range changeset {
+			if unwindChangeset[domain] == nil {
+				unwindChangeset[domain] = map[string]kv.DomainEntryDiff{}
+			}
+
+			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
+			// the full list to put back the right value at the target step.
+			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
+
+			for _, change := range changes {
+				unwindChangeset[domain][change.Key[:len(change.Key)-8]] = change
+			}
+		}
+	}
+
+	sd.mergeUnwindChangeset(unwindToTxNum, unwindChangeset)
+	sd.unwinds = append(sd.unwinds, bufferedUnwind{bufferedWrites: sd.detachWriters(), to: unwindToTxNum, diffs: unwindChangesetRaw})
+}
+
+func (sd *TemporalMemBatch) pruneChains(unwindToTxNum uint64) {
 	pruneSlice := func(entries []dataWithTxNum) []dataWithTxNum {
 		kept := entries[:0]
 		for _, e := range entries {
@@ -742,48 +745,96 @@ func (sd *TemporalMemBatch) Unwind(unwindToTxNum uint64, changeset *[kv.DomainLe
 			}
 		}
 	}
-
-	var unwindChangeset *[kv.DomainLen]map[string]kv.DomainEntryDiff
-	var unwindChangesetRaw *[kv.DomainLen][]kv.DomainEntryDiff
-
-	if changeset != nil {
-		unwindChangeset = &[kv.DomainLen]map[string]kv.DomainEntryDiff{}
-		unwindChangesetRaw = &[kv.DomainLen][]kv.DomainEntryDiff{}
-
-		for domain, changes := range changeset {
-			if unwindChangeset[domain] == nil {
-				unwindChangeset[domain] = map[string]kv.DomainEntryDiff{}
-			}
-
-			// unwindChangesetRaw preserves every (key, step) entry — Flush needs
-			// the full list to put back the right value at the target step.
-			unwindChangesetRaw[domain] = append(unwindChangesetRaw[domain][:0], changes...)
-
-			for _, change := range changes {
-				unwindChangeset[domain][change.Key[:len(change.Key)-8]] = change
-			}
-		}
-	}
-
-	sd.unwindChangeset = unwindChangeset
-	sd.unwindChangesetRaw = unwindChangesetRaw
 }
 
-func (sd *TemporalMemBatch) detachPreUnwindWriters() {
+func (sd *TemporalMemBatch) detachWriters() bufferedWrites {
+	b := bufferedWrites{domains: sd.pastDomainWriters, iis: sd.pastIIWriters}
+	sd.pastDomainWriters = [kv.DomainLen][]*DomainBufferedWriter{}
+	sd.pastIIWriters = nil
 	for d, w := range sd.domainWriters {
-		sd.preUnwindDomainWriters[d] = append(sd.preUnwindDomainWriters[d], sd.pastDomainWriters[d]...)
-		sd.pastDomainWriters[d] = nil
 		if w != nil {
-			sd.preUnwindDomainWriters[d] = append(sd.preUnwindDomainWriters[d], w.detach())
+			b.domains[d] = append(b.domains[d], w.detach())
 		}
 	}
-	sd.preUnwindIIWriters = append(sd.preUnwindIIWriters, sd.pastIIWriters...)
-	sd.pastIIWriters = nil
 	for _, w := range sd.iiWriters {
 		if w != nil {
-			sd.preUnwindIIWriters = append(sd.preUnwindIIWriters, w.detach())
+			b.iis = append(b.iis, w.detach())
 		}
 	}
+	return b
+}
+
+type bufferedUnwind struct {
+	bufferedWrites
+	to    uint64
+	diffs *[kv.DomainLen][]kv.DomainEntryDiff
+}
+
+func hasDomainWrites(w *DomainBufferedWriter) bool {
+	return w != nil && !w.discard && (w.values != nil || w.h.historyVals != nil)
+}
+
+func hasIndexWrites(w *InvertedIndexBufferedWriter) bool {
+	return w != nil && !w.discard && (w.group != nil || w.index != nil || w.indexKeys != nil)
+}
+
+func (b *bufferedWrites) hasWrites() bool {
+	for _, ws := range b.domains {
+		if slices.ContainsFunc(ws, hasDomainWrites) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(b.iis, hasIndexWrites)
+}
+
+func (sd *TemporalMemBatch) hasPendingWrites() bool {
+	past := bufferedWrites{domains: sd.pastDomainWriters, iis: sd.pastIIWriters}
+	if len(sd.unwinds) > 0 || past.hasWrites() || slices.ContainsFunc(sd.iiWriters, hasIndexWrites) {
+		return true
+	}
+	for d, w := range sd.domainWriters {
+		if w == nil || w.discard {
+			continue
+		}
+		pending := hasDomainWrites(w)
+		_ = sd.forEachChain(kv.Domain(d), func(_ string, entries []dataWithTxNum) error {
+			pending = pending || slices.ContainsFunc(entries, func(e dataWithTxNum) bool {
+				return !e.histFlushed || !e.valFlushed
+			})
+			return nil
+		})
+		if pending {
+			return true
+		}
+	}
+	return false
+}
+
+func (sd *TemporalMemBatch) mergeUnwinds(other *TemporalMemBatch) {
+	if len(other.unwinds) == 0 {
+		return
+	}
+	before := sd.detachWriters()
+	first := &other.unwinds[0]
+	for d := range first.domains {
+		first.domains[d] = append(before.domains[d], first.domains[d]...)
+	}
+	first.iis = append(before.iis, first.iis...)
+	if n := len(sd.unwinds); n > 0 && sd.unwinds[n-1].diffs != nil && first.diffs != nil && !first.hasWrites() {
+		last := &sd.unwinds[n-1]
+		for d, next := range first.diffs {
+			if last.to < first.to {
+				last.diffs[d] = changeset.MergeDiffSets(next, last.diffs[d])
+			} else {
+				last.diffs[d] = changeset.MergeDiffSets(last.diffs[d], next)
+			}
+		}
+		last.to = min(last.to, first.to)
+		first.Close()
+		other.unwinds = other.unwinds[1:]
+	}
+	sd.unwinds = append(sd.unwinds, other.unwinds...)
+	other.unwinds = nil
 }
 
 func (sd *TemporalMemBatch) IndexAdd(table kv.InvertedIdx, key []byte, txNum uint64) (err error) {
@@ -814,13 +865,8 @@ func (sd *TemporalMemBatch) Close() {
 	for _, iiWriter := range sd.pastIIWriters {
 		iiWriter.close()
 	}
-	for _, ds := range sd.preUnwindDomainWriters {
-		for _, d := range ds {
-			d.Close()
-		}
-	}
-	for _, iiWriter := range sd.preUnwindIIWriters {
-		iiWriter.close()
+	for i := range sd.unwinds {
+		sd.unwinds[i].Close()
 	}
 }
 
@@ -839,47 +885,25 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 	defer sd.unlockAllDomains()
 	other.rlockAllDomains()
 	defer other.runlockAllDomains()
-	var receiverDiscard [kv.DomainLen]bool
-	for domain, writer := range sd.domainWriters {
-		if writer != nil {
-			receiverDiscard[domain] = writer.discard
-		}
-	}
-	checkDiscard := func(domain int, writer *DomainBufferedWriter) error {
-		if writer != nil && writer.discard != receiverDiscard[domain] {
-			return fmt.Errorf("can't merge batches with discarded writes in %s", kv.Domain(domain))
-		}
-		return nil
-	}
-	checkPast := func(writers *[kv.DomainLen][]*DomainBufferedWriter) error {
-		for d, domainWriters := range writers {
-			for _, writer := range domainWriters {
-				if err := checkDiscard(d, writer); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := checkPast(&sd.pastDomainWriters); err != nil {
-		return err
-	}
-	if err := checkPast(&other.pastDomainWriters); err != nil {
-		return err
-	}
-	for domain, writer := range other.domainWriters {
-		if err := checkDiscard(domain, writer); err != nil {
-			return err
+	for d, w := range sd.domainWriters {
+		if (w != nil && w.discard) != (other.domainWriters[d] != nil && other.domainWriters[d].discard) {
+			return fmt.Errorf("can't merge batches with discarded writes in %s", kv.Domain(d))
 		}
 	}
 	if err := cmp.Or(sd.projectErr, other.projectErr); err != nil {
 		return err
+	}
+	if other.flushedUnwind && sd.hasPendingWrites() {
+		return fmt.Errorf("can't merge a flushed unwind into a batch with pending writes")
 	}
 	if err := sd.drainAllChains(); err != nil {
 		return err
 	}
 	if err := other.drainAllChains(); err != nil {
 		return err
+	}
+	if other.unwindChangeset != nil {
+		sd.pruneChains(other.unwindToTxNum)
 	}
 	for d := range other.latest {
 		for i := range other.latest[d] {
@@ -905,13 +929,8 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 		})
 	}
 
-	unwound := func(b *TemporalMemBatch) bool {
-		return slices.ContainsFunc(b.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
-	}
-	if unwound(other) && !unwound(sd) {
-		sd.unwindToTxNum = other.unwindToTxNum
-		sd.detachPreUnwindWriters()
-	}
+	sd.mergeUnwinds(other)
+	sd.flushedUnwind = sd.flushedUnwind || other.flushedUnwind
 	for domain, writer := range sd.domainWriters {
 		if writer != nil {
 			sd.pastDomainWriters[domain] = append(sd.pastDomainWriters[domain], writer.detach())
@@ -926,13 +945,6 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 	other.iiWriters = nil
 	sd.pastIIWriters = append(sd.pastIIWriters, other.pastIIWriters...)
 	other.pastIIWriters = nil
-
-	for domain, writers := range other.preUnwindDomainWriters {
-		sd.preUnwindDomainWriters[domain] = append(sd.preUnwindDomainWriters[domain], writers...)
-		other.preUnwindDomainWriters[domain] = nil
-	}
-	sd.preUnwindIIWriters = append(sd.preUnwindIIWriters, other.preUnwindIIWriters...)
-	other.preUnwindIIWriters = nil
 
 	// Fixed lock order (receiver write-lock, then `other` read-lock).
 	// Callers must not interleave reciprocal Merge calls — i.e. never run
@@ -951,55 +963,30 @@ func (sd *TemporalMemBatch) Merge(o kv.TemporalMemBatch) error {
 	other.pastChangesLock.RUnlock()
 	sd.pastChangesLock.Unlock()
 
-	if other.unwindChangeset != nil {
-		if sd.unwindChangeset == nil {
-			sd.unwindToTxNum = other.unwindToTxNum
-			sd.unwindChangeset = other.unwindChangeset
-			sd.unwindChangesetRaw = other.unwindChangesetRaw
-		} else {
-			for domain, otherDiffs := range other.unwindChangeset {
-				for key, otherDiff := range otherDiffs {
-					if diff, ok := sd.unwindChangeset[domain][key]; ok {
-						if sd.unwindToTxNum < other.unwindToTxNum {
-							sd.unwindChangeset[domain][key] = changeset.MergeDiffSets([]kv.DomainEntryDiff{otherDiff}, []kv.DomainEntryDiff{diff})[0]
-						} else {
-							sd.unwindChangeset[domain][key] = changeset.MergeDiffSets([]kv.DomainEntryDiff{diff}, []kv.DomainEntryDiff{otherDiff})[0]
-						}
-					} else {
-						sd.unwindChangeset[domain][key] = otherDiff
-					}
-				}
-			}
-			// Also merge the raw changesets — Flush walks these to ensure every
-			// step entry in MDBX gets reverted, not just the collapsed one.
-			//
-			// Precondition: both sd.unwindChangesetRaw[domain] and otherDiffs
-			// must be sorted by Key; MergeDiffSets relies on that ordering.
-			// The invariant is established upstream — DomainDiff.GetDiffSet
-			// sorts (db/kv/helpers.go), the serialize/deserialize pair
-			// preserves order, TemporalMemBatch.Unwind copies its sorted input
-			// verbatim, and MergeDiffSets itself returns sorted output.
-			if other.unwindChangesetRaw != nil {
-				if sd.unwindChangesetRaw == nil {
-					sd.unwindChangesetRaw = other.unwindChangesetRaw
-				} else {
-					for domain, otherDiffs := range other.unwindChangesetRaw {
-						if sd.unwindToTxNum < other.unwindToTxNum {
-							sd.unwindChangesetRaw[domain] = changeset.MergeDiffSets(otherDiffs, sd.unwindChangesetRaw[domain])
-						} else {
-							sd.unwindChangesetRaw[domain] = changeset.MergeDiffSets(sd.unwindChangesetRaw[domain], otherDiffs)
-						}
-					}
-				}
-			}
-			if other.unwindToTxNum < sd.unwindToTxNum {
-				sd.unwindToTxNum = other.unwindToTxNum
+	if other.unwindChangeset != nil || other.unwindToTxNum != 0 {
+		sd.mergeUnwindChangeset(other.unwindToTxNum, other.unwindChangeset)
+	}
+	other.Close()
+	return nil
+}
+
+func (sd *TemporalMemBatch) mergeUnwindChangeset(to uint64, values *[kv.DomainLen]map[string]kv.DomainEntryDiff) {
+	if sd.unwindChangeset == nil {
+		sd.unwindToTxNum, sd.unwindChangeset = to, values
+		return
+	}
+	if values == nil {
+		return
+	}
+	for d, diffs := range values {
+		for key, diff := range diffs {
+			prev, ok := sd.unwindChangeset[d][key]
+			if !ok || diff.Key > prev.Key || diff.Key == prev.Key && to <= sd.unwindToTxNum {
+				sd.unwindChangeset[d][key] = diff
 			}
 		}
 	}
-
-	other.Close()
-	return nil
+	sd.unwindToTxNum = min(sd.unwindToTxNum, to)
 }
 
 func mergeChain(receiver, other []dataWithTxNum) []dataWithTxNum {
@@ -1025,18 +1012,24 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 	if sd.projectErr != nil {
 		return sd.projectErr
 	}
-	if err := flushWriterLists(ctx, tx, &sd.preUnwindDomainWriters, sd.preUnwindIIWriters, 0); err != nil {
-		return err
-	}
-	if sd.unwindChangesetRaw != nil {
-		for domain := range sd.unwindChangesetRaw {
-			slices.SortFunc(sd.unwindChangesetRaw[domain], func(a, b kv.DomainEntryDiff) int {
+	var keepBelow uint64
+	for i := range sd.unwinds {
+		u := &sd.unwinds[i]
+		if err := flushWriterLists(ctx, tx, &u.domains, u.iis, keepBelow); err != nil {
+			return err
+		}
+		if u.diffs == nil {
+			continue
+		}
+		for domain := range u.diffs {
+			slices.SortFunc(u.diffs[domain], func(a, b kv.DomainEntryDiff) int {
 				return cmp.Compare(a.Key, b.Key)
 			})
 		}
-		if err := tx.(kv.TemporalRwTx).Unwind(ctx, sd.unwindToTxNum, sd.unwindChangesetRaw); err != nil {
+		if err := tx.(kv.TemporalRwTx).Unwind(ctx, u.to, u.diffs); err != nil {
 			return err
 		}
+		keepBelow = u.to
 	}
 	if err := sd.flushDiffSet(ctx, tx); err != nil {
 		return err
@@ -1058,6 +1051,8 @@ func (sd *TemporalMemBatch) Flush(ctx context.Context, tx kv.RwTx, opts ...kv.Fl
 		return fmt.Errorf("can't write plain state version: %w", err)
 	}
 
+	sd.flushedUnwind = sd.flushedUnwind || len(sd.unwinds) > 0 && sd.unwindChangeset != nil
+	sd.unwinds = nil
 	if len(opts) > 0 {
 		var cfg kv.FlushConfig
 		for _, opt := range opts {
@@ -1236,9 +1231,8 @@ func (sd *TemporalMemBatch) DetachCommitment() kv.BufferedWrites {
 func (sd *TemporalMemBatch) hasMergedWriters() bool {
 	sd.rlockAllDomains()
 	defer sd.runlockAllDomains()
-	return sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.preUnwindIIWriters) > 0 ||
-		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 }) ||
-		slices.ContainsFunc(sd.preUnwindDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
+	return sd.unwindToTxNum != 0 || len(sd.pastIIWriters) > 0 || len(sd.unwinds) > 0 ||
+		slices.ContainsFunc(sd.pastDomainWriters[:], func(ws []*DomainBufferedWriter) bool { return len(ws) > 0 })
 }
 
 func (sd *TemporalMemBatch) flushDiffSet(_ context.Context, tx kv.RwTx) error {
@@ -1291,6 +1285,7 @@ func flushDomainWriters(ctx context.Context, tx kv.RwTx, ws []*DomainBufferedWri
 			}
 		}
 		w.Close()
+		w.values, w.h.historyVals = nil, nil
 	}
 	return nil
 }
@@ -1306,11 +1301,18 @@ func (sd *TemporalMemBatch) flushWriters(ctx context.Context, tx kv.RwTx) error 
 }
 
 func (sd *TemporalMemBatch) DiscardWrites(domain kv.Domain) {
-	sd.domainWriters[domain].discard = true
-	sd.domainWriters[domain].h.discard = true
-	for _, w := range slices.Concat(sd.pastDomainWriters[domain], sd.preUnwindDomainWriters[domain]) {
+	discard := func(w *DomainBufferedWriter) {
 		w.discard = true
 		w.h.discard = true
+	}
+	discard(sd.domainWriters[domain])
+	for _, w := range sd.pastDomainWriters[domain] {
+		discard(w)
+	}
+	for i := range sd.unwinds {
+		for _, w := range sd.unwinds[i].domains[domain] {
+			discard(w)
+		}
 	}
 }
 

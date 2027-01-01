@@ -281,6 +281,34 @@ func TestSizeEstimateCountsClonedPrev(t *testing.T) {
 	}
 }
 
+func TestMergeUnwindsAroundHistoryWrites(t *testing.T) {
+	db, d := testDbAndDomain(t)
+	dt := d.beginForTests()
+	defer dt.Close()
+	for _, discard := range []bool{false, true} {
+		t.Run(fmt.Sprintf("discard=%t", discard), func(t *testing.T) {
+			parent, child := &TemporalMemBatch{stepSize: 16}, &TemporalMemBatch{stepSize: 16}
+			defer parent.Close()
+			defer child.Close()
+			parent.domainWriters[kv.AccountsDomain] = dt.NewWriter(db)
+			child.domainWriters[kv.AccountsDomain] = dt.NewWriter(db)
+			parent.Unwind(2, &[kv.DomainLen][]kv.DomainEntryDiff{})
+			require.NoError(t, parent.domainWriters[kv.AccountsDomain].h.AddPrevValue([]byte("key"), 3, []byte("old")))
+			child.Unwind(5, &[kv.DomainLen][]kv.DomainEntryDiff{})
+			if discard {
+				parent.DiscardWrites(kv.AccountsDomain)
+				child.DiscardWrites(kv.AccountsDomain)
+			}
+			require.NoError(t, parent.Merge(child))
+			if discard {
+				require.Len(t, parent.unwinds, 1)
+			} else {
+				require.Len(t, parent.unwinds, 2)
+			}
+		})
+	}
+}
+
 func TestMergeRejectedBatchKeepsReceiverUnchanged(t *testing.T) {
 	t.Parallel()
 	newBatch := func() *TemporalMemBatch {

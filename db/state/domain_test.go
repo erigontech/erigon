@@ -1253,7 +1253,7 @@ func TestDomain_Delete(t *testing.T) {
 		if txNum%2 == 0 {
 			err = writer.PutWithPrev([]byte("key1"), []byte("value1"), txNum, original)
 		} else {
-			err = writer.DeleteWithPrev([]byte("key1"), txNum, original)
+			err = writer.PutWithPrev([]byte("key1"), nil, txNum, original)
 		}
 		require.NoError(err)
 	}
@@ -2528,7 +2528,7 @@ func TestDomain_Unwind(t *testing.T) {
 			writer.diff = &kv.DomainDiff{}
 			if i%3 == 0 && i > 0 { // once in 3 txn Put key3 -> value3.i and skip other keys update
 				if i%12 == 0 { // once in 12 txn delete key3 before update
-					err = writer.DeleteWithPrev([]byte("key3"), i, preval3)
+					err = writer.PutWithPrev([]byte("key3"), nil, i, preval3)
 					require.NoError(t, err)
 					preval3 = nil
 					diffSetMap[i] = writer.diff.GetDiffSet()
@@ -3574,7 +3574,7 @@ func TestDomain_DeletedKeyNotResurrectedByFiles(t *testing.T) {
 			defer writer.Close()
 			key, value := []byte("key1"), []byte("value1")
 			require.NoError(t, writer.PutWithPrev(key, value, 2, nil))
-			require.NoError(t, writer.DeleteWithPrev(key, 18, value))
+			require.NoError(t, writer.PutWithPrev(key, nil, 18, value))
 			require.NoError(t, writer.Flush(t.Context(), tx))
 			writer.Close()
 			view.Close()
@@ -3656,7 +3656,7 @@ func TestDomain_UnwindRestoresDeletionMarker(t *testing.T) {
 
 	// txNum 17 (step 1): delete key1 (prev=value1)
 	writer.diff = &kv.DomainDiff{}
-	err = writer.DeleteWithPrev(key, 17, value1)
+	err = writer.PutWithPrev(key, nil, 17, value1)
 	require.NoError(err)
 
 	// txNum 18 (step 1): re-write key1=value2 (prev=nil, key was deleted)

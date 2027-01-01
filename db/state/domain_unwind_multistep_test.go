@@ -83,7 +83,7 @@ func TestDomain_MultiStepUnwindMatchesGroundTruth(t *testing.T) {
 		rkS := string(rk)
 		newVal := int((txn*7 + 3) % 3) // pseudo-random in {0,1,2}, hits 0 often
 		if newVal == 0 {
-			require.NoError(t, w.DeleteWithPrev(rk, txn, enc(cur[rkS])))
+			require.NoError(t, w.PutWithPrev(rk, nil, txn, enc(cur[rkS])))
 		} else {
 			require.NoError(t, w.PutWithPrev(rk, enc(newVal), txn, enc(cur[rkS])))
 		}
@@ -250,7 +250,7 @@ func TestDomain_UnwindRestoresDeletionOverBranchShapedValue(t *testing.T) {
 			// Outside the commitment domain, these four bytes are ordinary data.
 			key, oldValue := []byte("key"), []byte{0xAB, 0xCD, 0, 0}
 			require.NoError(t, writer.PutWithPrev(key, oldValue, 2, nil))
-			require.NoError(t, writer.DeleteWithPrev(key, 33, oldValue))
+			require.NoError(t, writer.PutWithPrev(key, nil, 33, oldValue))
 			writer.SetDiff(&kv.DomainDiff{})
 			require.NoError(t, writer.PutWithPrev(key, []byte{9}, 35, []byte{}))
 			diffs := writer.Diff().GetDiffSet()
@@ -359,7 +359,7 @@ func TestDomain_UnwindRestoresDeletedCommitmentV3Record(t *testing.T) {
 
 	key, old := []byte("key"), []byte{1}
 	require.NoError(t, writer.PutWithPrev(key, old, 2, nil))
-	require.NoError(t, writer.DeleteWithPrev(key, 18, old))
+	require.NoError(t, writer.PutWithPrev(key, nil, 18, old))
 	writer.SetDiff(&kv.DomainDiff{})
 	require.NoError(t, writer.PutWithPrev(key, []byte{2}, 20, []byte{}))
 	diffs := writer.Diff().GetDiffSet()
