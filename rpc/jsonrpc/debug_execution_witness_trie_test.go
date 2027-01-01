@@ -30,6 +30,7 @@ import (
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/dbutils"
@@ -37,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
+	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/rpc"
 	"github.com/erigontech/erigon/rpc/rpccfg"
 )
@@ -396,16 +398,14 @@ func TestExecutionWitnessMPTStoppedAvailability(t *testing.T) {
 }
 
 func TestExecutionWitnessMPTStandaloneDatabase(t *testing.T) {
-	_, m := pbinWitnessFixture(t, 30)
+	dirs := datadir.New(t.TempDir())
+	_, m := pbinWitnessFixtureWithGeneratorNConfig(t, 30, 4, nil, nil, nil, true, nil, execmoduletester.WithDataDir(dirs))
 	primaryDB, ok := m.DB.(*temporal.DB)
 	require.True(t, ok)
-	primaryRawDB, ok := primaryDB.InternalDB().(*mdbx.MdbxKV)
-	require.True(t, ok)
 	blockFiles := primaryDB.DebugBlockFiles()
-	rawPath := primaryRawDB.Path()
 	primaryDB.Close()
 	openAPI := func(readonly bool) (*DebugAPIImpl, *temporal.DB) {
-		rawDB, err := mdbx.New(dbcfg.ChainDB, log.New()).Readonly(readonly).Path(rawPath).Open(t.Context())
+		rawDB, err := mdbx.New(dbcfg.ChainDB, log.New()).Readonly(readonly).Path(dirs.Chaindata).Open(t.Context())
 		require.NoError(t, err)
 		agg, err := dbstate.NewTest(m.Dirs).Logger(log.New()).Open(t.Context())
 		require.NoError(t, err)
@@ -438,6 +438,7 @@ func TestExecutionWitnessMPTStandaloneDatabase(t *testing.T) {
 	}))
 	_, primaryErr := primaryAPI.ExecutionWitness(t.Context(), selector, nil, &mpt)
 	primaryDB.Close()
+	require.ErrorContains(t, primaryErr, "mpt witness shadow root missing for block 4")
 	standaloneAPI, standaloneDB = openAPI(true)
 	_, standaloneErr := standaloneAPI.ExecutionWitness(t.Context(), selector, nil, &mpt)
 	require.EqualError(t, standaloneErr, primaryErr.Error())

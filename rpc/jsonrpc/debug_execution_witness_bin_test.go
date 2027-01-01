@@ -84,18 +84,18 @@ func pbinWitnessFixtureWithGeneratorN(t *testing.T, activation uint64, blockCoun
 }
 
 func pbinWitnessFixtureWithGeneratorNAlloc(t *testing.T, activation uint64, blockCount int, beforeInsert func(*execmoduletester.ExecModuleTester, *blockgen.ChainPack) error, generator pbinWitnessBlockGenerator, extraAlloc types.GenesisAlloc, dualOption ...bool) (*DebugAPIImpl, *execmoduletester.ExecModuleTester) {
-	return pbinWitnessFixtureWithGeneratorNConfig(t, activation, blockCount, beforeInsert, generator, extraAlloc, true, dualOption...)
+	return pbinWitnessFixtureWithGeneratorNConfig(t, activation, blockCount, beforeInsert, generator, extraAlloc, true, dualOption)
 }
 
 func pbinWitnessFixtureWithGeneratorNNoSystemCalls(t *testing.T, activation uint64, blockCount int, generator pbinWitnessBlockGenerator) (*DebugAPIImpl, *execmoduletester.ExecModuleTester) {
-	return pbinWitnessFixtureWithGeneratorNConfig(t, activation, blockCount, nil, generator, nil, false)
+	return pbinWitnessFixtureWithGeneratorNAllocNoSystemCalls(t, activation, blockCount, generator, nil)
 }
 
 func pbinWitnessFixtureWithGeneratorNAllocNoSystemCalls(t *testing.T, activation uint64, blockCount int, generator pbinWitnessBlockGenerator, extraAlloc types.GenesisAlloc) (*DebugAPIImpl, *execmoduletester.ExecModuleTester) {
-	return pbinWitnessFixtureWithGeneratorNConfig(t, activation, blockCount, nil, generator, extraAlloc, false)
+	return pbinWitnessFixtureWithGeneratorNConfig(t, activation, blockCount, nil, generator, extraAlloc, false, nil)
 }
 
-func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blockCount int, beforeInsert func(*execmoduletester.ExecModuleTester, *blockgen.ChainPack) error, generator pbinWitnessBlockGenerator, extraAlloc types.GenesisAlloc, systemCalls bool, dualOption ...bool) (*DebugAPIImpl, *execmoduletester.ExecModuleTester) {
+func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blockCount int, beforeInsert func(*execmoduletester.ExecModuleTester, *blockgen.ChainPack) error, generator pbinWitnessBlockGenerator, extraAlloc types.GenesisAlloc, systemCalls bool, dualOption []bool, options ...execmoduletester.Option) (*DebugAPIImpl, *execmoduletester.ExecModuleTester) {
 	t.Helper()
 	withCommitmentHistory(t)
 	dual := activation > 0
@@ -103,7 +103,6 @@ func pbinWitnessFixtureWithGeneratorNConfig(t *testing.T, activation uint64, blo
 		dual = dualOption[0]
 	}
 	hexOnly := len(dualOption) > 0 && !dual && activation == 0
-	var options []execmoduletester.Option
 	if (activation == 0 && !hexOnly) || dual {
 		withBinCommitmentDatadir(t)
 	}
