@@ -666,6 +666,17 @@ func TestExecutionWitnessReportsPrunedHistoryCode(t *testing.T) {
 	requirePrunedHistoryCode(t, err)
 }
 
+func TestSetHeadReportsPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: prune.KeepAllBlocksPruneMode},
+	})
+	err := apis.debug.SetHead(t.Context(), hexutil.Uint64(chainInfo.old.num))
+	require.ErrorIs(t, err, state.ErrPruned)
+	requirePrunedHistoryCode(t, err)
+}
+
 // TestEthMethodsReportPrunedHistoryCode covers the eth_* entry points missing from pruneGatingEndpoints.
 func TestEthMethodsReportPrunedHistoryCode(t *testing.T) {
 	t.Parallel()
