@@ -37,7 +37,8 @@ type BlockReadAheader struct {
 	bodies  *lru.Cache[common.Hash, *types.Body]
 	bals    *lru.Cache[common.Hash, *types.BlockAccessListSidecar]
 
-	recoveries *lru.Cache[common.Hash, *SendersRecovery]
+	recoveries   *lru.Cache[common.Hash, *SendersRecovery]
+	recoveriesMu sync.Mutex // serializes AddSendersRecovery so that only it evicts
 	// deferred keeps the recoveries that fork validation left running for execution:
 	// execution writes their senders to the DB, so other blocks' recoveries must not evict them.
 	deferred *lru.Cache[common.Hash, *SendersRecovery]
@@ -60,6 +61,8 @@ type BlockReadAheader struct {
 	stateCache *cache.StateCache
 }
 
+const sendersRecoveries = 4
+
 func NewBlockReadAheader() *BlockReadAheader {
 	headers, err := lru.New[common.Hash, *types.Header](4)
 	if err != nil {
@@ -73,7 +76,7 @@ func NewBlockReadAheader() *BlockReadAheader {
 	if err != nil {
 		panic(err)
 	}
-	recoveries, err := lru.New[common.Hash, *SendersRecovery](4)
+	recoveries, err := lru.New[common.Hash, *SendersRecovery](sendersRecoveries)
 	if err != nil {
 		panic(err)
 	}
@@ -413,6 +416,14 @@ func (r *SendersRecovery) FailedTx() int {
 func (bra *BlockReadAheader) SenderCache() *types.SenderCache { return bra.senders }
 
 func (bra *BlockReadAheader) AddSendersRecovery(blockHash common.Hash, r *SendersRecovery) {
+	bra.recoveriesMu.Lock()
+	defer bra.recoveriesMu.Unlock()
+	// An evicted recovery may still set senders on txs that the senders stage recovers again.
+	if !bra.recoveries.Contains(blockHash) && bra.recoveries.Len() == sendersRecoveries {
+		if _, evicted, ok := bra.recoveries.RemoveOldest(); ok {
+			<-evicted.done
+		}
+	}
 	bra.recoveries.Add(blockHash, r)
 }
 
