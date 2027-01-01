@@ -1039,6 +1039,33 @@ func TestRetireBlobsBelowDropsSegmentsUnderTheFloor(t *testing.T) {
 	}
 }
 
+func TestRetireBlobsBelowKeepsSegmentsOpenedAfterTheListCheck(t *testing.T) {
+	const limit = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	writeEmptyBlobSidecarsSegment(t, dirs, limit, 2*limit)
+	writeEmptyBlobSidecarsSegment(t, dirs, 2*limit, 3*limit)
+	logger := log.New()
+	sn := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "unknown"}, &clparams.MainnetBeaconConfig, dirs, logger)
+	t.Cleanup(sn.Close)
+	require.NoError(t, sn.OpenFolder())
+
+	logger.SetHandler(log.FilterHandler(func(r *log.Record) bool {
+		if r.Msg == "Keeping snapshots from the first unpublished segment" {
+			writeEmptyBlobSidecarsSegment(t, dirs, 0, limit)
+			require.NoError(t, sn.OpenFolder())
+			view := sn.View()
+			defer view.Close()
+			require.Len(t, view.BlobSidecars(), 3)
+		}
+		return false
+	}, log.DiscardHandler()))
+
+	retired, err := sn.RetireBlobsBelow(2*limit, true, nil)
+	require.NoError(t, err)
+	require.FileExists(t, snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, limit).Path)
+	require.False(t, retired)
+}
+
 func TestRetireBlobsBelowWaitsForOverlapCleanup(t *testing.T) {
 	const limit = snaptype.CaplinMergeLimit
 	dirs := datadir.New(t.TempDir())
