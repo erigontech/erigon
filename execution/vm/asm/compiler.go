@@ -40,6 +40,8 @@ type Compiler struct {
 
 	pc, pos int
 
+	lastLine int // index of the last lineStart token
+
 	debug bool
 }
 
@@ -64,6 +66,8 @@ func (c *Compiler) Feed(ch <-chan token) {
 	var prev token
 	for i := range ch {
 		switch i.typ {
+		case lineStart:
+			c.lastLine = len(c.tokens)
 		case number:
 			num := math.MustParseBig256(i.text).Bytes()
 			if len(num) == 0 {
@@ -123,18 +127,15 @@ func (c *Compiler) Compile() (string, []error) {
 
 // lineError returns the error of an invalid statement that is later on the failed
 // line, if there is one, and err if not. The lexer stops at an invalid statement,
-// so that is the only error left to report.
+// so it can only be the token before eof, on the last line.
 func (c *Compiler) lineError(err error) error {
-	for _, t := range c.tokens[c.pos:] {
-		switch t.typ {
-		case lineStart:
-			return err
-		case invalidStatement:
-			c.pos = len(c.tokens)
-			return compileErr(t, t.text, lineEnd.String())
-		}
+	i := len(c.tokens) - 2
+	if c.pos <= c.lastLine || c.pos > i || c.tokens[i].typ != invalidStatement {
+		return err
 	}
-	return err
+	t := c.tokens[i]
+	c.pos = len(c.tokens)
+	return compileErr(t, t.text, lineEnd.String())
 }
 
 // next returns the next token and increments the
