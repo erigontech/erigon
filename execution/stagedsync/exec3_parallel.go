@@ -3253,7 +3253,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
 	if frontierLog {
-		pe.logger.Warn("[frontier-start]", "block", be.blockNum, "tx", tx, "stamped", res.StartedAtFrontier, "inc", res.Version().Incarnation)
+		fmt.Fprintf(os.Stderr, "[frontier-start] block=%d tx=%d stamped=%t inc=%d bal=%t\n", be.blockNum, tx, res.StartedAtFrontier, res.Version().Incarnation, be.blockState.HasBAL)
 	}
 	if !res.StartedAtFrontier {
 		be.indexReads(tx, res.TxIn)
