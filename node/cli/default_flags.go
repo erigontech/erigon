@@ -207,6 +207,7 @@ var DefaultFlags = []cli.Flag{
 	&utils.EthStatsURLFlag,
 	&utils.OverrideOsakaFlag,
 	&utils.OverrideAmsterdamFlag,
+	&utils.OverrideHezeELFlag,
 	&utils.OverrideGenesisFlag,
 	&utils.KeepStoredChainConfigFlag,
 

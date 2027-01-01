@@ -153,6 +153,10 @@ var (
 		Name:  "override.amsterdam",
 		Usage: "Manually specify the Amsterdam fork time, overriding the bundled setting",
 	}
+	OverrideHezeELFlag = cli.Uint64Flag{
+		Name:  "override.hezeEl",
+		Usage: "Manually specify the Heze EL (EIP-8483) fork time, overriding the bundled setting",
+	}
 	OverrideGenesisFlag = cli.StringFlag{
 		Name:  "override.genesis",
 		Usage: "Load the genesis block and chain config from this JSON file instead of the --chain network's; written on first start like `erigon init`, and must match a genesis already in the datadir",
@@ -2329,6 +2333,10 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 	if ctx.IsSet(OverrideAmsterdamFlag.Name) {
 		v := ctx.Uint64(OverrideAmsterdamFlag.Name)
 		cfg.OverrideAmsterdamTime = &v
+	}
+	if ctx.IsSet(OverrideHezeELFlag.Name) {
+		v := ctx.Uint64(OverrideHezeELFlag.Name)
+		cfg.OverrideHezeELTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
 
