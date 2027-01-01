@@ -714,6 +714,9 @@ func seedHistoricalState(t *testing.T, cfg *clparams.BeaconChainConfig, slot uin
 	require.NoError(t, tx.Put(kv.StatesProcessingProgress, kv.StatesProcessingKey, slotKey))
 	require.NoError(t, tx.Put(kv.SlotData, slotKey, slotDataBuf.Bytes()))
 	require.NoError(t, tx.Put(kv.EpochData, roundedKey, epochDataBuf.Bytes()))
+	eth1DataVote, err := genesisState.Eth1Data().EncodeSSZ(nil)
+	require.NoError(t, err)
+	require.NoError(t, tx.Put(kv.Eth1DataVotes, slotKey, eth1DataVote))
 	require.NoError(t, tx.Put(kv.BalancesDump, dumpKey, compressedBalances))
 	require.NoError(t, tx.Put(kv.EffectiveBalancesDump, dumpKey, compressedEffBalances))
 	require.NoError(t, tx.Put(kv.ValidatorEffectiveBalance, slotKey, listDiff(t, genesisBalances, genesisBalances)))
@@ -801,7 +804,6 @@ func TestReadHistoricalState_GloasQueuesBeforeFirstDump(t *testing.T) {
 	require.Equal(t, 0, reconstructed.GetPayloadExpectedWithdrawals().Len())
 }
 
-// The word of the dump slot and all later words are missing in one segment. The rows from the fork on are in the tables.
 func TestReadHistoricalState_WithAMissingSegmentWord(t *testing.T) {
 	const dumpSlot = clparams.SlotsPerDump
 	for _, forkSlot := range []uint64{dumpSlot, dumpSlot + 32} {
@@ -836,7 +838,6 @@ func TestReadHistoricalState_WithAMissingSegmentWord(t *testing.T) {
 	}
 }
 
-// Slots 1 to 1023 have no block. The segment lost the words of slots 990 to 999.
 func TestReadHistoricalState_MissingWordsAtSlotsWithoutABlock(t *testing.T) {
 	const slot, firstLost = 1024, 990
 	cfg := clparams.MainnetBeaconConfig
@@ -854,6 +855,7 @@ func TestReadHistoricalState_MissingWordsAtSlotsWithoutABlock(t *testing.T) {
 		require.NoError(t, fixture.db.View(t.Context(), func(tx kv.Tx) error {
 			got, err := fixture.reader.ReadHistoricalState(t.Context(), tx, slot)
 			require.NoError(t, err)
+			require.Equal(t, 1, got.Eth1DataVotes().Len())
 			root, err = got.HashSSZ()
 			return err
 		}))
@@ -879,7 +881,6 @@ func TestReadHistoricalState_MissingWordsAtSlotsWithoutABlock(t *testing.T) {
 	}
 }
 
-// The slots before the fork have blocks, and all their words are missing.
 func TestReadGloasQueuesStartAtTheForkAfterAMissingDump(t *testing.T) {
 	const forkSlot = clparams.SlotsPerDump + 32
 	withdrawals := solid.NewStaticListSSZ[*cltypes.Withdrawal](16, new(cltypes.Withdrawal).EncodingSizeSSZ())
@@ -1492,7 +1493,6 @@ func TestReadPQRegistrationsRejectsBrokenChain(t *testing.T) {
 	require.ErrorContains(t, err, fmt.Sprintf("slot %d", dump+3))
 }
 
-// Each slot without a row has a missing word.
 func TestReadPQRegistrationsWithMissingWords(t *testing.T) {
 	cfg := &clparams.MainnetBeaconConfig
 	const dump = clparams.SlotsPerDump

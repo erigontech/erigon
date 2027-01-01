@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -540,6 +541,23 @@ func TestPrunePQRegistrationsReplayAcrossSegmentAndDBBoundaries(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, got, "slot %d", slot)
 	}
+}
+
+func TestSeedPQRegistrationsAtGenesisWithAMissingWord(t *testing.T) {
+	fixture := tests.GetGloasFixture("empty_epoch_transition", false, 0)
+	fixture.Config.HezeForkEpoch = 0
+	genesisState := state.New(fixture.Config)
+	genesisState.SetVersion(clparams.HezeVersion)
+	a := &Antiquary{
+		cfg: fixture.Config, genesisState: genesisState, currentState: genesisState,
+		stateSn: snapshotsynctest.OpenShortStateSegment(t, kv.PQRegistrations, 0, func(uint64) []byte { return nil }),
+	}
+	collector := newBeaconStatesCollector(a.cfg, t.TempDir(), log.New())
+	defer collector.close()
+	require.NoError(t, mdbxtest.NewTestDB(t, dbcfg.ChainDB).View(t.Context(), func(tx kv.Tx) error {
+		return a.seedPQRegistrations(tx, collector)
+	}))
+	require.Equal(t, base_encoding.PQRegistrationsNoPreviousRow, collector.lastPQRowSlot)
 }
 
 func TestSeedPQRegistrationsFindsRowOnlyInSnapshot(t *testing.T) {

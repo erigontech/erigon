@@ -499,7 +499,7 @@ func FillStaticValidatorsTableIfNeeded(ctx context.Context, logger log.Logger, s
 	var firstMissingErr error
 	defer func() { // also when the replay fails, because the missing changes can be the reason
 		if missing != 0 {
-			logger.Warn("[Caplin-Archive] state events missing in their segment, validators table is incomplete", "slots", missing, "first", firstMissingErr)
+			logger.Warn("[Caplin-Archive] state events missing in their segment, validators table can be incomplete", "slots", missing, "first", firstMissingErr)
 		}
 	}()
 	for slot := uint64(0); slot <= throughSlot; slot++ {

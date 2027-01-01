@@ -118,7 +118,6 @@ func TestReadHistoryHashVector_CorruptEntryIsHardError(t *testing.T) {
 	require.ErrorContains(t, err, "corrupt")
 }
 
-// Blocks at slots 33, 35 and 64. Both tables have a row at the first block of an epoch.
 func TestReconstructUint64ListDumpWithMissingWords(t *testing.T) {
 	const size = 2
 	cfg := &clparams.MainnetBeaconConfig

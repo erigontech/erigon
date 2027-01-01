@@ -288,7 +288,6 @@ func TestReadHistoricalStateMissingActiveIndices(t *testing.T) {
 	require.Equal(t, block.StateRoot, common.Hash(root))
 }
 
-// Blocks at slots 1 to 64. The state antiquary writes the rows.
 func TestStateReadsWithAMissingWordAtEachSlotWithoutARow(t *testing.T) {
 	db, blocks, expected, hr, _ := setupGloasReplay(t, "finality_no_updates_at_genesis", true)
 	tx, err := db.BeginRo(t.Context())
@@ -301,10 +300,7 @@ func TestStateReadsWithAMissingWordAtEachSlotWithoutARow(t *testing.T) {
 			slot := block.Block.Slot
 			row, err := stored(table, base_encoding.Encode64ToBytes4(slot))
 			require.NoError(t, err)
-			want := solid.Uint64ListSSZ(solid.NewUint64VectorSSZ(int(expected[slot].BeaconConfig().EpochsPerSlashingsVector)))
-			for i := range want.Length() {
-				want.Set(i, expected[slot].SlashingSegmentAt(i))
-			}
+			want := solid.Uint64ListSSZ(expected[slot].Slashings())
 			if table == kv.InactivityScores {
 				want = expected[slot].InactivityScores()
 			}

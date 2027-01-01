@@ -71,7 +71,11 @@ func GetValFnTxAndSnapshot(tx kv.Tx, snapshotRoTx *snapshotsync.CaplinStateView)
 					return nil, err
 				}
 				if table != kv.SlotData { // every block has a SlotData row
-					if slotData, slotDataErr := get(kv.SlotData, key); slotDataErr != nil || len(slotData) != 0 {
+					slotData, slotDataErr := get(kv.SlotData, key)
+					if slotDataErr != nil {
+						return nil, slotDataErr
+					}
+					if len(slotData) != 0 {
 						return nil, err
 					}
 				}
@@ -171,7 +175,7 @@ func ReadCheckpoints(getFn GetValFn, slot uint64, beaconConfig *clparams.BeaconC
 	return ed.CurrentJustifiedCheckpoint, ed.PreviousJustifiedCheckpoint, ed.FinalizedCheckpoint, true, nil
 }
 
-// ReadCheckpoints reads the checkpoints from the database, Current, Previous and Finalized
+// ReadNextSyncCommittee returns nil if the slot has no row.
 func ReadNextSyncCommittee(getFn GetValFn, slot uint64) (committee *solid.SyncCommittee, err error) {
 	v, err := getFn(kv.NextSyncCommittee, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {
@@ -187,7 +191,7 @@ func ReadNextSyncCommittee(getFn GetValFn, slot uint64) (committee *solid.SyncCo
 	return
 }
 
-// ReadCheckpoints reads the checkpoints from the database, Current, Previous and Finalized
+// ReadCurrentSyncCommittee returns nil if the slot has no row.
 func ReadCurrentSyncCommittee(getFn GetValFn, slot uint64) (committee *solid.SyncCommittee, err error) {
 	v, err := getFn(kv.CurrentSyncCommittee, base_encoding.Encode64ToBytes4(slot))
 	if err != nil {

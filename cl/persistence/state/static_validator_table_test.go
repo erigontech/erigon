@@ -351,6 +351,30 @@ func TestGetValFnMissingSegmentWordOfABlockRowTable(t *testing.T) {
 	}
 }
 
+type failingSlotDataTx struct {
+	kv.Tx
+	err error
+}
+
+func (tx failingSlotDataTx) GetOne(table string, key []byte) ([]byte, error) {
+	if table == kv.SlotData {
+		return nil, tx.err
+	}
+	return tx.Tx.GetOne(table, key)
+}
+
+func TestGetValFnMissingSegmentWordReturnsTheSlotDataError(t *testing.T) {
+	tx, err := mdbxtest.NewTestDB(t, dbcfg.ChainDB).BeginRo(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	view := snapshotsynctest.OpenShortStateSegment(t, kv.Builders, 0, func(uint64) []byte { return nil }).View()
+	defer view.Close()
+	readErr := errors.New("read failed")
+	_, err = GetValFnTxAndSnapshot(failingSlotDataTx{tx, readErr}, view)(kv.Builders, base_encoding.Encode64ToBytes4(1))
+	require.ErrorIs(t, err, readErr)
+	require.NotErrorIs(t, err, snapshotsync.ErrMissingWord)
+}
+
 func TestGetValFnReadsTheTableAfterAMissingSegmentWord(t *testing.T) {
 	frozen, stored := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
 	view := snapshotsynctest.OpenShortStateSegment(t, kv.BlockRoot, 999, func(uint64) []byte { return frozen }).View()

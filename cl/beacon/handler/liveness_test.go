@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/format/snapshot_format"
 	state_accessors "github.com/erigontech/erigon/cl/persistence/state"
+	"github.com/erigontech/erigon/cl/persistence/state/historical_states_reader"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/snapshotsync"
@@ -57,6 +59,19 @@ func (r *consensusBodyOnlyReader) ReadBeaconBlockBodyBySlot(_ context.Context, _
 		return r.block, nil
 	}
 	return nil, nil
+}
+
+// missingBeforeReader fails the reads of slots before slot like a segment that does not have their words.
+type missingBeforeReader struct {
+	freezeblocks.BeaconSnapshotReader
+	slot uint64
+}
+
+func (r missingBeforeReader) ReadBeaconBlockBodyBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	if slot < r.slot {
+		return nil, fmt.Errorf("read: %w", snapshotsync.ErrMissingWord)
+	}
+	return r.BeaconSnapshotReader.ReadBeaconBlockBodyBySlot(ctx, tx, slot)
 }
 
 func TestUpdateLivenessWithBlock_ProposerIsLive(t *testing.T) {
@@ -241,7 +256,7 @@ func TestLivenessOfFirstHistoryEpoch(t *testing.T) {
 }
 
 func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
-	db, blocks, _, _, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.New(), true)
+	db, blocks, _, preState, _, handler, _, _, _, _ := setupTestingHandler(t, clparams.CapellaVersion, log.New(), true)
 	head := blocks[len(blocks)-1].Block
 	epoch := head.Slot / handler.beaconChainCfg.SlotsPerEpoch
 	participation := func() (current *solid.ParticipationBitList, err error) {
@@ -284,6 +299,17 @@ func TestLivenessNeedsOnlyTheCurrentActiveIndicies(t *testing.T) {
 		return nil
 	}))
 	handler.caplinStateSnapshots = stateSnapshots
+
+	blockReader := missingBeforeReader{BeaconSnapshotReader: handler.blockReader, slot: epoch * handler.beaconChainCfg.SlotsPerEpoch}
+	handler.stateReader = historical_states_reader.NewHistoricalStatesReader(handler.beaconChainCfg, blockReader, nil, preState, nil, handler.syncedData)
+	got, err = participation()
+	require.NoError(t, err)
+	require.Equal(t, want.Bytes(), got.Bytes())
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		_, err := handler.stateReader.ReadPreviousParticipation(tx, tx.GetOne, head.Slot)
+		require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
+		return nil
+	}))
 
 	deleteActiveIndicies(epoch)
 	status, body := dutiesSpecStatusRequest(t, handler, http.MethodPost, "/eth/v1/validator/liveness/"+epochStr(epoch), `["0"]`)
@@ -378,8 +404,13 @@ func epochStr(v uint64) string {
 }
 
 func TestMissingParticipationRandaoMix(t *testing.T) {
-	db, _, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
+	db, blocks, _, _, _, h, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.Root(), true)
 	fcu.FinalizedSlotVal = 159
+	// The blocks of epoch 3 have attestations only for epoch 2, and the liveness needs one for epoch 3.
+	epochEnd := blocks[62].Block
+	require.EqualValues(t, 127, epochEnd.Slot)
+	data := epochEnd.Body.Attestations.Get(0).Data
+	data.Slot, data.Target.Epoch = 126, 3
 	h.beaconChainCfg.MinSeedLookahead = h.beaconChainCfg.EpochsPerHistoricalVector - 1
 	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.ClearTable(kv.IntraRandaoMixes)

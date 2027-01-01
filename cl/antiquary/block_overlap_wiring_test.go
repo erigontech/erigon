@@ -554,7 +554,19 @@ func TestIndexBeaconSnapshotsStopsAtAMissingWord(t *testing.T) {
 		return beacon_indicies.WriteLastBeaconSnapshot(tx, last-1)
 	}))
 
-	_, err = rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, a.sn.ReadHeader, antiquaryIndexBatchSlots, nil, a.logger)
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: last - 1}}
+	headerRoot, err := header.Header.HashSSZ()
+	require.NoError(t, err)
+	readHeader := func(slot uint64, tx kv.Tx) (*cltypes.SignedBeaconBlockHeader, uint64, common.Hash, error) {
+		if slot == last-1 {
+			return header, 0, common.Hash{}, nil
+		}
+		written, err := beacon_indicies.ReadCanonicalBlockRoot(tx, last-1)
+		require.NoError(t, err)
+		require.EqualValues(t, headerRoot, written)
+		return a.sn.ReadHeader(slot, tx)
+	}
+	_, err = rebuildBeaconSnapshotIndex(t.Context(), a.mainDB, a.sn.BlocksAvailable, readHeader, antiquaryIndexBatchSlots, nil, a.logger)
 	require.ErrorContains(t, err, "cannot read ID 9999 at offset 9999")
 	require.NoError(t, a.mainDB.View(t.Context(), func(tx kv.Tx) error {
 		progress, err := beacon_indicies.ReadLastBeaconSnapshot(tx)

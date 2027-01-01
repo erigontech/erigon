@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1665,6 +1666,26 @@ func TestSnapshotReadsOfAMissingWord(t *testing.T) {
 			require.ErrorContains(t, err, ".idx")
 		})
 	}
+}
+
+func TestSnapshotReadOfADamagedWord(t *testing.T) {
+	const slots = snaptype.CaplinMergeLimit
+	dirs := datadir.New(t.TempDir())
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, slots, true, func(uint64) []byte { return nil })
+	// The index stays, so its offsets for the slots after 0 are inside the first word now.
+	first := make([]byte, slots)
+	rand.New(rand.NewSource(1)).Read(first)
+	writeCaplinSegment(t, dirs, snaptype.BeaconBlocks, 0, slots, false, func(slot uint64) []byte {
+		if slot == 0 {
+			return first
+		}
+		return nil
+	})
+	snapshots := NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &clparams.MainnetBeaconConfig, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	require.NoError(t, snapshots.OpenFolder())
+	_, _, _, err := snapshots.ReadHeader(102, nil) // the decoder finds no valid length at this offset
+	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
 }
 
 func TestReadBlockBySlotWithoutTransactionReturnsError(t *testing.T) {

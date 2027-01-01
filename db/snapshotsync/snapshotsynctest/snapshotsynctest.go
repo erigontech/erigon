@@ -17,8 +17,7 @@
 package snapshotsynctest
 
 import (
-	"fmt"
-	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -28,6 +27,7 @@ import (
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
+	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -49,11 +49,10 @@ func OpenShortStateSegment(tb testing.TB, table string, firstLost uint64, word f
 	dump := open()
 	require.NoError(tb, dump.DumpCaplinState(tb.Context(), from+2*width, width, 0, dirs, 1, log.LvlDebug, logger))
 	dump.Close() // Windows cannot remove an open file
-	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, fmt.Sprintf("*-%06d-%06d-*.seg", from/width, from/width+1)))
-	require.NoError(tb, err)
-	require.Len(tb, files, 1)
-	require.NoError(tb, dir.RemoveFile(files[0]))
-	short, err := seg.NewCompressor(tb.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	typeIndex := slices.IndexFunc(snaptype.CaplinStateSnapshotTypes, func(t snaptype.Type) bool { return t.Name() == table })
+	file := snaptype.CaplinStateSnapshotTypes[typeIndex].FileInfo(dirs.SnapCaplin, from, from+width).Path
+	require.NoError(tb, dir.RemoveFile(file))
+	short, err := seg.NewCompressor(tb.Context(), "test", file, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
 	require.NoError(tb, err)
 	defer short.Close()
 	for slot := from; slot < firstLost; slot++ {

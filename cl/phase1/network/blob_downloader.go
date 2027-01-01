@@ -98,8 +98,8 @@ type blobRetryInterval struct {
 type incompleteBlock struct {
 	block *cltypes.SignedBeaconBlock
 	root  common.Hash
-	// payloadUnresolved marks a Gloas block whose canonical child is not indexed yet or not readable, so whether it has
-	// blobs on the network is not known.
+	// payloadUnresolved marks a Gloas block whose canonical child is not indexed yet or missing in its segment, so
+	// whether it has blobs on the network is not known.
 	payloadUnresolved bool
 	// retry marks a slot from the retry list: retries visit scattered slots in their own order, so they do not count
 	// toward an endpoint's window, which assumes the scan's descending order.

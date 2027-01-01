@@ -671,7 +671,6 @@ func TestBlobHandlersContinueAfterAMissingSegmentWord(t *testing.T) {
 			require.NoError(t, storage.WriteBlobSidecars(t.Context(), root, getTestBlobSidecars(block.SignedBeaconBlockHeader())))
 		}
 	}
-	// The blob store has only slot 100, and the segment has only slot 102.
 	held := &countingBlobSegments{headers: map[uint64]*cltypes.SignedBeaconBlockHeader{102: blocks[2].SignedBeaconBlockHeader()}}
 	c := newBlobHandlers(t, db, storage, missingWordBlobSegments{BlobSegmentReader: held, slots: []uint64{100, 101}})
 

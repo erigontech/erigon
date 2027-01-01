@@ -98,14 +98,14 @@ func (a *ApiHandler) historicalDutyRandaoError(err error) error {
 
 func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_accessors.GetValFn, epoch uint64, usePreviousEpochRule bool) (common.Hash, error) {
 	dependentRootSlot := computeDependentRootSlot(epoch, a.beaconChainCfg.SlotsPerEpoch, usePreviousEpochRule)
+	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
+	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
+		return common.Hash{}, err
+	}
+	if len(dependentRootBytes) == 32 {
+		return common.BytesToHash(dependentRootBytes), nil
+	}
 	if dependentRootSlot == 0 {
-		rootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(0))
-		if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
-			return common.Hash{}, err
-		}
-		if len(rootBytes) == 32 {
-			return common.BytesToHash(rootBytes), nil
-		}
 		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 0)
 		if err != nil {
 			return common.Hash{}, err
@@ -114,14 +114,6 @@ func (a *ApiHandler) getHistoricalDependentRoot(tx kv.Tx, stateGetter state_acce
 			return common.Hash{}, beaconhttp.NewEndpointError(a.historicalDutiesMissingDataStatus(), errors.New("genesis block not found"))
 		}
 		return root, nil
-	}
-
-	dependentRootBytes, err := stateGetter(kv.BlockRoot, base_encoding.Encode64ToBytes4(dependentRootSlot))
-	if err != nil && !errors.Is(err, snapshotsync.ErrMissingWord) {
-		return common.Hash{}, err
-	}
-	if len(dependentRootBytes) == 32 {
-		return common.BytesToHash(dependentRootBytes), nil
 	}
 
 	maxIterations := int(maxEpochsLookaheadForDuties * 2 * a.beaconChainCfg.SlotsPerEpoch)

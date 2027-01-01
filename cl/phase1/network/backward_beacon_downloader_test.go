@@ -2662,7 +2662,7 @@ func TestBackwardBeaconDownloaderSkipStopsAtAMissingSegmentWord(t *testing.T) {
 				return err
 			}
 			stored[root] = block
-			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, root != topRoot); err != nil {
 				return err
 			}
 			if err := beacon_indicies.WriteExecutionBlockHash(tx, root, block.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash); err != nil {
@@ -2689,6 +2689,11 @@ func TestBackwardBeaconDownloaderSkipStopsAtAMissingSegmentWord(t *testing.T) {
 	require.Equal(t, blocks[2].Block.ParentRoot, downloader.expectedRoot, "the block without a word must be downloaded again")
 	require.Equal(t, uint64(11), downloader.Progress())
 	require.Equal(t, blocks[2], downloader.prevBatchTopBlock)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 12)
+		require.Equal(t, common.Hash(topRoot), root, "the skip before the missing word must be committed")
+		return err
+	}))
 }
 
 func TestBackwardGloasAnchorWithoutHTTPAuthenticatesAncestors(t *testing.T) {

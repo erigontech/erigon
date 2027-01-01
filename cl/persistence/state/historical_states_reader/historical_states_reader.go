@@ -494,7 +494,7 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 				if err := base_encoding.ApplyPQRegistrationsRows(sszEnc, diffs, out); err != nil {
 					return fmt.Errorf("PQ registrations from the full row at slot %d: %w", currSlot, err)
 				}
-				return checkNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot, missingWord)
+				return CheckNextPQRegistrationsRowLink(kvGetter, slot, lastRowSlot, missingWord)
 			}
 		}
 		if currSlot == dumpSlot {
@@ -507,10 +507,10 @@ func ReadPQRegistrations(kvGetter state_accessors.GetValFn, slot uint64, out *so
 	return fmt.Errorf("%w: missing full row from table %s at slot %d", state_accessors.ErrHistoryRebuildRequired, kv.PQRegistrations, dumpSlot)
 }
 
-// checkNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
+// CheckNextPQRegistrationsRowLink finds the first row after the slot, up to the next dump slot. A row that names a
 // row at or before the slot other than lastRowSlot shows that the row at the slot, or after it, is lost. missingWord is
 // the error of a missing word between lastRowSlot and the slot. It is returned unless the row names lastRowSlot.
-func checkNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64, missingWord error) error {
+func CheckNextPQRegistrationsRowLink(kvGetter state_accessors.GetValFn, slot, lastRowSlot uint64, missingWord error) error {
 	nextDumpSlot := slot - slot%clparams.SlotsPerDump + clparams.SlotsPerDump
 	for next := slot + 1; next <= nextDumpSlot; next++ {
 		row, err := kvGetter(kv.PQRegistrations, base_encoding.Encode64ToBytes4(next))
@@ -718,8 +718,8 @@ func (r *HistoricalStatesReader) validatorLengthAtDump(tx kv.Tx, kvGetter state_
 	return uint64(r.genesisState.ValidatorLength()), nil
 }
 
-// blockSlotData returns nil for a slot without a block and an error wrapping
-// ErrHistoryRebuildRequired for a block slot whose slot data is lost.
+// blockSlotData returns nil for a slot without a block. If the slot data of a block slot is lost, it returns
+// ErrMissingWord when its segment does not have the word, and ErrHistoryRebuildRequired otherwise.
 func blockSlotData(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*state_accessors.SlotData, error) {
 	sd, err := state_accessors.ReadSlotData(kvGetter, slot)
 	if err != nil || sd != nil {
@@ -1118,33 +1118,35 @@ func (r *HistoricalStatesReader) ReadParticipations(tx kv.Tx, kvGetter state_acc
 	return r.readParticipations(tx, kvGetter, slot, true, true)
 }
 
-// ReadCurrentParticipation is ReadParticipations for only the epoch of the slot. A missing segment word for the active
-// indicies of the epoch before it is not an error.
+// ReadCurrentParticipation is ReadParticipations for only the epoch of the slot. It does not read the blocks or the
+// active indicies of the epoch before it.
 func (r *HistoricalStatesReader) ReadCurrentParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
 	current, _, err := r.readParticipations(tx, kvGetter, slot, true, false)
 	return current, err
 }
 
-// ReadPreviousParticipation is ReadParticipations for only the epoch before the epoch of the slot. A missing segment
-// word for the active indicies of the epoch of the slot is not an error.
+// ReadPreviousParticipation is ReadParticipations for only the epoch before the epoch of the slot. It does not read the
+// active indicies of the epoch of the slot.
 func (r *HistoricalStatesReader) ReadPreviousParticipation(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64) (*solid.ParticipationBitList, error) {
 	_, previous, err := r.readParticipations(tx, kvGetter, slot, false, true)
 	return previous, err
 }
 
 func (r *HistoricalStatesReader) readParticipations(tx kv.Tx, kvGetter state_accessors.GetValFn, slot uint64, needCurrent, needPrevious bool) (*solid.ParticipationBitList, *solid.ParticipationBitList, error) {
-	var beginSlot uint64
 	epoch, prevEpoch := r.computeRelevantEpochs(slot)
-	beginSlot = prevEpoch * r.cfg.SlotsPerEpoch
+	beginSlot := prevEpoch * r.cfg.SlotsPerEpoch
+	if !needPrevious { // a block cannot have attestations for a later epoch
+		beginSlot = epoch * r.cfg.SlotsPerEpoch
+	}
 
-	// A missing word is an error only if the caller needs the epoch and an attestation needs the indicies.
+	// A missing word is an error only if an attestation needs the indicies.
 	readActiveIndicies := func(epoch uint64, needed bool) (indicies []uint64, missingWord, err error) {
+		if !needed {
+			return nil, nil, nil
+		}
 		indicies, err = state_accessors.ReadActiveIndicies(kvGetter, epoch*r.cfg.SlotsPerEpoch)
 		if errors.Is(err, snapshotsync.ErrMissingWord) {
-			if needed {
-				missingWord = err
-			}
-			return nil, missingWord, nil
+			return nil, err, nil
 		}
 		return indicies, nil, err
 	}
