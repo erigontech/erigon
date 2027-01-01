@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1139,6 +1140,94 @@ func TestClearTableDropsPositionOfConcurrentSeek(t *testing.T) {
 			require.Nil(t, k)
 			require.NoError(t, c.DeleteCurrent())
 			v, err := batch.GetOne(table, []byte("B"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("2"), v)
+		})
+	}
+}
+
+// clearingCursor clears the table after First has read its row.
+type clearingCursor struct {
+	kv.RwCursorDupSort
+	clearTable func() error
+}
+
+func (c clearingCursor) First() ([]byte, []byte, error) {
+	k, v, err := c.RwCursorDupSort.First()
+	if err != nil {
+		return nil, nil, err
+	}
+	k, v = bytes.Clone(k), bytes.Clone(v)
+	return k, v, c.clearTable()
+}
+
+func TestClearTableDuringSeekDropsPosition(t *testing.T) {
+	const table = kv.HeaderNumber
+	for _, kind := range []string{"memory", "mdbx"} {
+		t.Run(kind, func(t *testing.T) {
+			batch, err := NewMemoryBatch(nil)
+			if kind == "mdbx" {
+				batch, err = NewMemoryBatchMDBX(nil, t.TempDir(), log.New())
+			}
+			require.NoError(t, err)
+			defer batch.Close()
+			batch.readTx = newMemStore()
+			require.NoError(t, batch.Put(table, []byte("A"), []byte("1")))
+			cur, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer cur.Close()
+			c := cur.(*memoryMutationCursor)
+			c.memCursor = clearingCursor{c.memCursor, func() error { return batch.ClearTable(table) }}
+			k, _, err := c.First()
+			require.NoError(t, err)
+			require.Equal(t, []byte("A"), k)
+
+			require.NoError(t, batch.Put(table, []byte("B"), []byte("2")))
+			require.NoError(t, c.DeleteCurrent())
+			v, err := batch.GetOne(table, []byte("B"))
+			require.NoError(t, err)
+			require.Equal(t, []byte("2"), v)
+		})
+	}
+}
+
+func TestDeleteCurrentChecksPositionUnderLock(t *testing.T) {
+	const table = kv.HeaderNumber
+	key := []byte("A")
+	for name, del := range map[string]func(*memoryMutationCursor) error{
+		"DeleteCurrent":           (*memoryMutationCursor).DeleteCurrent,
+		"DeleteCurrentDuplicates": (*memoryMutationCursor).DeleteCurrentDuplicates,
+	} {
+		t.Run(name, func(t *testing.T) {
+			batch, err := NewMemoryBatch(nil)
+			require.NoError(t, err)
+			defer batch.Close()
+			batch.readTx = newMemStore()
+			require.NoError(t, batch.Put(table, key, []byte("1")))
+			cur, err := batch.RwCursorDupSort(table)
+			require.NoError(t, err)
+			defer cur.Close()
+			k, _, err := cur.First()
+			require.NoError(t, err)
+			require.Equal(t, key, k)
+
+			done := make(chan error, 1)
+			func() {
+				batch.mu.Lock()
+				defer batch.mu.Unlock()
+				go func() { done <- del(cur.(*memoryMutationCursor)) }()
+				select {
+				case <-done:
+					t.Fatal("did not wait for the batch lock")
+				case <-time.After(20 * time.Millisecond):
+				}
+				// a clear and a write while the lock is held
+				batch.tableDeletionsLocked(table).clears.Add(1)
+				require.NoError(t, batch.memTx.ClearTable(table))
+				require.NoError(t, batch.memTx.Put(table, key, []byte("2")))
+			}()
+			require.NoError(t, <-done)
+			v, err := batch.GetOne(table, key)
 			require.NoError(t, err)
 			require.Equal(t, []byte("2"), v)
 		})
