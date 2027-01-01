@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -139,6 +140,13 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 			}
 		}
 
+		if s.SyncMode() == stages.ModeForkValidation {
+			// Execution takes each sender from the recovery as it is ready, then writes them.
+			if r, ok := cfg.readAheader.TakeSendersRecovery(blockHash); ok {
+				cfg.readAheader.DeferSenders(blockHash, r)
+				continue
+			}
+		}
 		batch.add(cfg, header, blockHash, body, cached)
 		if len(batch.txns) >= sendersBatchTxs || len(batch.blocks) >= sendersBatchBlocks {
 			if bad, err = batch.flush(ctx, cfg.readAheader.SenderCache(), collectorSenders); err != nil {
@@ -275,6 +283,28 @@ func (b *sendersBatch) flush(ctx context.Context, senderCache *types.SenderCache
 		return nil, batchErr
 	}
 	return nil, nil
+}
+
+// writeDeferredSenders writes the senders of the blocks in [from, to] whose recovery the senders stage left to execution.
+func writeDeferredSenders(ctx context.Context, tx kv.RwTx, readAheader *exec.BlockReadAheader, from, to uint64) error {
+	for blockNum := from; blockNum <= to; blockNum++ {
+		hash, err := rawdb.ReadCanonicalHash(tx, blockNum)
+		if err != nil {
+			return err
+		}
+		r, ok := readAheader.TakeDeferredSenders(hash)
+		if !ok {
+			continue
+		}
+		senders, err := r.Wait(ctx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Put(kv.Senders, dbutils.BlockBodyKey(blockNum, hash), sendersBytes(senders)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sendersBytes(senders []accounts.Address) []byte {

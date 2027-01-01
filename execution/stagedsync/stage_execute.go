@@ -489,11 +489,16 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	// when present, else the live post-exec applyTx (parallel exec may have rolled
 	// the passed-in rwTx via Flush/CommitAndBegin).
 	if savesExecProgress(execErr, out) && out.applyTx != nil {
+		var progressTx kv.RwTx = out.applyTx
 		if overlay := doms.BlockOverlay(); overlay != nil {
-			if err := s.Update(overlay, out.lastCommittedBlockNum); err != nil {
+			progressTx = overlay
+		}
+		if s.SyncMode() == stages.ModeForkValidation {
+			if err := writeDeferredSenders(ctx, progressTx, cfg.readAheader, s.BlockNumber+1, to); err != nil {
 				return err
 			}
-		} else if err := s.Update(out.applyTx, out.lastCommittedBlockNum); err != nil {
+		}
+		if err := s.Update(progressTx, out.lastCommittedBlockNum); err != nil {
 			return err
 		}
 	}
