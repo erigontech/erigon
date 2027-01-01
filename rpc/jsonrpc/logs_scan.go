@@ -255,6 +255,9 @@ func (s *logScanner) scanParallel(ctx context.Context, db kv.TemporalRoDB, logs 
 		wg.Go(func() {
 			defer logScanSlots.Release(1)
 			s.help(helperCtx, db, last, lastHash, q)
+			if q.tooMany() {
+				cancel()
+			}
 		})
 	}
 

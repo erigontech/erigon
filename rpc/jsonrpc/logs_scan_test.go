@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/assert"
@@ -244,8 +245,8 @@ func TestGetLogsParallelScanDuringReorg(t *testing.T) {
 	}
 }
 
-// TestGetLogsOverMaxResultsStopsTheHelpers has one helper finish its chunk while the request reads its own, which puts
-// the two together over the limit. The other helper is inside a chunk, and leaves it only when it is canceled.
+// TestGetLogsOverMaxResultsStopsTheHelpers has one helper finish two chunks while the request reads its own, which then
+// passes the limit. The other helper is inside a chunk, and leaves it only when it is canceled.
 func TestGetLogsOverMaxResultsStopsTheHelpers(t *testing.T) {
 	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
 	withLogScanSlots(t, 2)
@@ -275,11 +276,43 @@ func TestGetLogsOverMaxResultsStopsTheHelpers(t *testing.T) {
 		},
 	}
 	base := newBaseApiForTest(m)
-	base.getLogsMaxResults = 200 // more than one chunk has, less than two have
+	base.getLogsMaxResults = 400 // more than two chunks have, less than three have
 	ctx := readTxLimitCtx(t, m.Ctx)
 	_, err := newEthApiForTest(base, db, nil, nil).GetLogs(ctx, crit)
 	require.ErrorContains(t, err, errExceedLogResults)
 	require.NoError(t, ctx.Err(), "the request waited for the helper")
+}
+
+// TestGetLogsHelperOverMaxResultsStopsTheOthers has a helper pass the limit when the request has no chunk left and waits.
+// The other helper is inside a chunk, and leaves it only when it is canceled.
+func TestGetLogsHelperOverMaxResultsStopsTheOthers(t *testing.T) {
+	m, crit := newManyLogsChain(t, manyLogsTxsPerBlock)
+	withLogScanSlots(t, 2)
+	synctest.Test(t, func(t *testing.T) {
+		stuckReads, lastReads := make(chan struct{}), make(chan struct{})
+		markStuckReads := sync.OnceFunc(func() { close(stuckReads) })
+		markLastReads := sync.OnceFunc(func() { close(lastReads) })
+		db := &scanReadDB{TemporalRoDB: m.DB, beforeReceipt: func(ctx context.Context, txNumber int32) error {
+			switch txNumber {
+			case 1:
+				return waitFor(ctx, stuckReads, lastReads)
+			case 2:
+				markStuckReads()
+				<-ctx.Done()
+				return ctx.Err()
+			default:
+				markLastReads()
+				synctest.Wait()
+				return nil
+			}
+		}}
+		base := newBaseApiForTest(m)
+		base.getLogsMaxResults = 400 // more than two chunks have, less than three have
+		ctx := readTxLimitCtx(t, t.Context())
+		_, err := newEthApiForTest(base, db, nil, nil).GetLogs(ctx, crit)
+		require.ErrorContains(t, err, errExceedLogResults)
+		require.NoError(t, ctx.Err(), "the request waited for the helper")
+	})
 }
 
 // Not parallel: the other tests could hold every helper slot.
