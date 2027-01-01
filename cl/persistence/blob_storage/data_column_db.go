@@ -58,11 +58,7 @@ type dataColumnStorageImpl struct {
 	earliest           earliestCache
 }
 
-func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) DataColumnStorage {
-	return OpenDataColumnStore(fs, beaconChainConfig, emitters)
-}
-
-func OpenDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) *dataColumnStorageImpl {
+func NewDataColumnStore(fs afero.Fs, beaconChainConfig *clparams.BeaconChainConfig, emitters *beaconevents.EventEmitter) *dataColumnStorageImpl {
 	impl := &dataColumnStorageImpl{
 		beaconChainConfig: beaconChainConfig,
 		emitters:          emitters,
@@ -387,11 +383,10 @@ func (s *dataColumnStorageImpl) RemoveColumnSidecars(ctx context.Context, slot u
 		return nil
 	}
 	defer s.roots.lock(blockRoot).unlock()
-	s.pruneMutex.RLock()
-	defer s.pruneMutex.RUnlock()
-	if s.closed {
-		return io.ErrClosedPipe
+	if err := s.startMaintenance(); err != nil {
+		return err
 	}
+	defer s.maintenance.Done()
 	deleted := false
 	defer func() {
 		if deleted {

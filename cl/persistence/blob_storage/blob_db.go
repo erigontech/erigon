@@ -57,11 +57,7 @@ type BlobStore struct {
 	historyRead atomic.Bool
 }
 
-func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
-	return OpenBlobStore(db, fs)
-}
-
-func OpenBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
+func NewBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)

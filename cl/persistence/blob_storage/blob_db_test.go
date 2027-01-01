@@ -279,7 +279,6 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	storage := NewBlobStore(db, fs)
-	bs := storage.(*BlobStore)
 	const slot = 2*subdivisionSlot + 1
 	oldRoot, lateRoot := common.Hash{1}, common.Hash{2}
 	releaseRemove := sync.OnceFunc(func() { close(fs.release) })
@@ -287,7 +286,7 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), oldRoot, []*cltypes.BlobSidecar{testSidecar(slot, 0, 1)}))
 	require.NoError(t, fs.MkdirAll("0", 0o755))
-	_, fs.path = bs.path(slot, oldRoot, 0)
+	_, fs.path = storage.path(slot, oldRoot, 0)
 
 	removeDone := make(chan error, 1)
 	go func() { removeDone <- storage.RemoveBlobSidecars(context.Background(), slot, oldRoot) }()
@@ -421,7 +420,7 @@ func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
 	defer db.Close()
 
 	fs := newCreateOrderFs(afero.NewMemMapFs())
-	bs := OpenBlobStore(db, fs)
+	bs := NewBlobStore(db, fs)
 	const slot = 100
 	root, lateRoot := common.Hash{1}, common.Hash{2}
 
@@ -487,7 +486,7 @@ func TestBlobStoreCloseWaitsForTheEmptyBatchInFlight(t *testing.T) {
 	defer db.Close()
 
 	blocking := &blockingCommitDB{RwDB: db, entered: make(chan struct{}), release: make(chan struct{})}
-	bs := OpenBlobStore(blocking, afero.NewMemMapFs())
+	bs := NewBlobStore(blocking, afero.NewMemMapFs())
 	root := common.Hash{1}
 	releaseCommit := sync.OnceFunc(func() { close(blocking.release) })
 	defer releaseCommit()
@@ -527,7 +526,7 @@ func TestBlobStoreCloseWaitsForTheEmptyBatchInFlight(t *testing.T) {
 func TestBlobStoreCloseRefusesALaterEmptyBatch(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
-	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	root := common.Hash{1}
 
 	bs.Close()
@@ -545,7 +544,7 @@ func TestBlobStoreCloseRefusesALaterEmptyBatch(t *testing.T) {
 func TestBlobStoreCloseRefusesALaterRemove(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
-	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	root := common.Hash{1}
 	const slot = 100
 	sidecar := testSidecar(slot, 0, 1)
@@ -562,7 +561,7 @@ func TestBlobStoreCloseRefusesALaterRemove(t *testing.T) {
 func TestBlobStoreClosePreservesHistoryEnd(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
-	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	bs.Close()
 
 	_, err := bs.KeepHistory(t.Context(), 100_000, 20_000)
@@ -710,7 +709,7 @@ func TestBlobStoreEmptyBatchRecordsItsZeroRowWithoutLocking(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	bs := NewBlobStore(db, afero.NewMemMapFs()).(*BlobStore)
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	root := common.Hash{3}
 
 	for i := range bs.locks {

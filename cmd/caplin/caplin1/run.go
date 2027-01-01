@@ -157,7 +157,7 @@ func OpenCaplinDatabase(ctx context.Context,
 		blobDB.Close()
 		return nil, nil, nil, err
 	}
-	blobStorage := blob_storage.OpenBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
+	blobStorage := blob_storage.NewBlobStore(blobDB, afero.NewBasePathFs(afero.NewOsFs(), blobDir))
 	closeDBs := func() {
 		blobStorage.Close()
 		db.Close()
@@ -694,7 +694,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	rcsn := freezeblocks.NewBeaconSnapshotReader(csn, eth1Getter, beaconConfig)
 
 	peerDasState := peerdasstate.NewPeerDasState(beaconConfig, networkConfig)
-	columnStorage := blob_storage.OpenDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
+	columnStorage := blob_storage.NewDataColumnStore(afero.NewBasePathFs(afero.NewOsFs(), dirs.CaplinColumnData), beaconConfig, emitters)
 	defer columnStorage.Close()
 	stopCleanup := blob_storage.StartBucketCleanup(ctx, blobStorage, columnStorage, peerDasState.AdvancePruneFloor)
 	defer stopCleanup()

@@ -608,7 +608,7 @@ func TestFacadeCloseWaitsForARunningPruneAndRejectsLaterOnes(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fs := newPruneRaceFs(afero.NewMemMapFs())
 		fs.removePath = "0"
-		storage := OpenDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
+		storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
 
 		const retainedSlot = subdivisionSlot + 1
 		retainedRoot := common.Hash{2}
