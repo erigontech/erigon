@@ -254,6 +254,11 @@ func (pt *poolTask) step(p *taskPool, wk *poolWorker) {
 
 func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 	be, tv := pt.be, pt.tv
+	// System txs are short; waiting for them lets the first user tx start at the frontier and skip validation.
+	if tv.Index > 0 && be.tasks[tv.Index-1].TxIndex < 0 && be.requeueAt(tv.Index, tv.Index-1, pt, be.wakeAt) {
+		pt.next = psRun
+		return false
+	}
 	finalExec := be.frontier() >= tv.Index-1
 	if err := wk.ensureTx(p); err != nil {
 		pt.sendOperational(p, fmt.Errorf("block %d tx %d: open roTx: %w", be.blockNum, tv.Index, err))
@@ -287,7 +292,7 @@ func (pt *poolTask) run(p *taskPool, wk *poolWorker) bool {
 		}
 		be.Mutex.Unlock()
 	}
-	result.StartedAtFrontier = finalExec && !be.blockState.HasBAL
+	result.StartedAtFrontier = finalExec
 	return pt.afterRun(p, result, finalExec)
 }
 
