@@ -93,6 +93,12 @@ func TestRegisteredOverlayForkDimension(t *testing.T) {
 
 	registerPrecompiles(t, chainID, PrecompiledContracts{extraAddr: stubPrecompile{"EXTRA"}})
 
+	sets := resolveChainSets(*uint256.NewInt(chainID))
+	for tier, builtins := range forkSets {
+		require.Len(t, sets[tier].contracts, len(builtins.contracts)+1, "tier %d", tier)
+		require.Contains(t, sets[tier].contracts, extraAddr, "tier %d", tier)
+	}
+
 	cancun := &chain.Rules{ChainID: uint256.NewInt(chainID), IsCancun: true}
 	osaka := &chain.Rules{ChainID: uint256.NewInt(chainID), IsCancun: true, IsPrague: true, IsOsaka: true}
 
@@ -104,6 +110,26 @@ func TestRegisteredOverlayForkDimension(t *testing.T) {
 	require.True(t, ok, "the registered chain's Osaka tier must carry the Osaka built-in at 0x0100")
 	_, ok = merged[extraAddr]
 	require.True(t, ok, "the overlay must still be applied at the later fork")
+}
+
+func TestResolveChainSetsDuringRegistration(t *testing.T) {
+	id := uint256.NewInt(900507)
+	t.Cleanup(func() { UnregisterPrecompiles(id) })
+	registered := forkSets
+	started := make(chan struct{})
+	result := make(chan *[forkTierCount]mergedPrecompileSet)
+
+	registryMu.Lock()
+	go func() {
+		close(started)
+		result <- resolveChainSets(*id)
+	}()
+	<-started
+	storeChainSets(*id, &registered)
+	registryMu.Unlock()
+
+	require.Same(t, &registered, <-result)
+	require.Same(t, &registered, resolveChainSets(*id))
 }
 
 func TestRegisteredOverlayWinsOnCollision(t *testing.T) {

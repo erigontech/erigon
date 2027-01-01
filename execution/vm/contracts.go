@@ -251,8 +251,6 @@ var PrecompiledContractsBogota = func() PrecompiledContracts {
 	return contracts
 }()
 
-// Deprecated: prefer ActivePrecompiles, which includes the registered chain's
-// overlay. These are the built-in addresses for a fork and nothing else.
 var (
 	PrecompiledAddressesHomestead []accounts.Address
 	PrecompiledAddressesByzantium []accounts.Address
