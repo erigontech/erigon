@@ -364,6 +364,8 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 ) (answer *engine_types.PayloadStatus, _ error) {
 	defer engineNewPayloadDuration.ObserveDuration(time.Now())
 	defer func() { e.recordAnswer(answer) }()
+	npT0 := time.Now()
+	defer func() { e.logger.Info("[np-phase] handler", "total", time.Since(npT0)) }()
 	if req == nil {
 		return nil, &rpc.InvalidParamsError{Message: "missing payload"}
 	}
@@ -535,13 +537,18 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 		}
 	}
 
+	npTDec := time.Now()
+	e.logger.Info("[np-phase] pre-decode", "since", npTDec.Sub(npT0))
 	txs, transactions, invalidTransactionStatus := e.decodePayloadTransactions(req.Transactions, uint64(req.GasLimit), e.config.IsAmsterdam(uint64(req.Timestamp)))
+	e.logger.Info("[np-phase] decode", "dur", time.Since(npTDec))
 
 	var sendersRecovery *exec.SendersRecovery
 	if headerErr == nil && invalidTransactionStatus == nil && len(transactions) > 0 {
 		sendersRecovery = exec.StartSendersRecovery(ctx, e.executionService.SenderCache(), types.MakeSigner(e.config, req.BlockNumber.Uint64(), uint64(req.Timestamp)), transactions)
 	}
+	npTSha := time.Now()
 	header.TxHash = types.DeriveSha(types.BinaryTransactions(txs))
+	e.logger.Info("[np-phase] derivesha", "dur", time.Since(npTSha))
 
 	blockHash := req.BlockHash
 	if header.Hash() != blockHash {
@@ -1219,9 +1226,12 @@ func (e *EngineServer) HandleNewPayload(
 		}
 	}
 
+	npTIns := time.Now()
+	e.logger.Info("[np-phase] pre-insert")
 	if err := e.chainRW.InsertBlockWithCheck(ctx, block, checkRejection); err != nil {
 		return e.payloadStatusFromError(ctx, headerHash, header.ParentHash, err)
 	}
+	e.logger.Info("[np-phase] insert", "dur", time.Since(npTIns))
 
 	if math.AbsoluteDifference(*currentHeadNumber, headerNumber) >= e.maxReorgDepth {
 		return &engine_types.PayloadStatus{Status: engine_types.AcceptedStatus}, nil
