@@ -55,6 +55,22 @@ func TestAddrPathsReadSet(t *testing.T) {
 	require.Empty(t, ReadSet{}.AddrPaths())
 }
 
+func TestAddrPathsMatchFullHeaders(t *testing.T) {
+	var reads ReadSet
+	for path := AddressPath; path <= CreateContractPath; path++ {
+		addr := accounts.InternAddress(common.Address{byte(path + 1)})
+		reads.SetHeader(addr, path, accounts.NilKey, ReadHeader{})
+	}
+	reads.SetHeader(accounts.ZeroAddress, CodeHashPath, accounts.NilKey, ReadHeader{wiped: true})
+
+	want := make(map[accounts.Address]uint16)
+	reads.RangeFullHeaders(func(addr accounts.Address, path AccountPath, _ accounts.StorageKey, h ReadHeader) bool {
+		want[addr] |= h.DependencyMask(path)
+		return true
+	})
+	require.Equal(t, want, addrPathsMap(t, reads.AddrPaths()))
+}
+
 func TestAddrPathsWriteSet(t *testing.T) {
 	a := accounts.InternAddress(common.HexToAddress("0xaa"))
 	b := accounts.InternAddress(common.HexToAddress("0xbb"))

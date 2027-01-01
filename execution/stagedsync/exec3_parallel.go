@@ -2578,13 +2578,6 @@ func newBlockExec(blockNum uint64, blockHash common.Hash, gasPool *protocol.GasP
 	return be
 }
 
-// indexReads records taskIdx as a reader of every address and path in rs. Entries and path
-// bits only accumulate across incarnations, so the mask over-approximates the latest read
-// set; the DependsOn re-check filters stale entries at the cost of a redundant check.
-func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
-	be.indexReadAddrs(taskIdx, rs.AddrPaths())
-}
-
 func (be *blockExecutor) indexReadAddrs(taskIdx int, addrs []state.AddrPaths) {
 	for _, e := range addrs {
 		l := be.readerByAddr[e.Addr]
@@ -2763,7 +2756,6 @@ func (be *blockExecutor) finalizeValidatedTx(pe *parallelExecutor, applyTx kv.Te
 		existingWrites := be.blockIO.WriteSet(txVersion.TxIndex)
 		merged := existingWrites.Merge(addWrites)
 		be.blockIO.RecordWrites(txVersion, merged)
-		txResult.WriteAddrs = nil
 
 		// Flush the merged writes (including fee changes) so subsequent per-tx
 		// finalizations see the full post-tx state via the versionMap fallback chain.
@@ -2875,7 +2867,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 				// calcFees' coinbase/burnt override (which reads TxOut) would miss it and credit
 				// the fee onto the stale pre-charge balance when the sender is the fee recipient.
 				txResult.TxOut = ownedWrites
-				txResult.WriteAddrs = nil
 			}
 			tipWrites, err := txResult.calcFees(taskVer, be.blockState.VersionMap, *stateReader, txTask.Rules())
 			if err != nil {
@@ -2890,7 +2881,6 @@ func (be *blockExecutor) advanceCoinbaseAndFinalize(pe *parallelExecutor, applyT
 					ownedWrites.MergeFrom(tipWrites)
 				} else {
 					be.blockIO.RecordWrites(txVersion, be.blockIO.WriteSet(txVersion.TxIndex).Merge(tipWrites))
-					txResult.WriteAddrs = nil
 				}
 				be.markReadersDirty(tx, tipWrites, nil)
 			}
@@ -3250,11 +3240,7 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	txVersion := res.Version()
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
-	if res.ReadAddrs != nil {
-		be.indexReadAddrs(tx, res.ReadAddrs)
-	} else {
-		be.indexReads(tx, res.TxIn)
-	}
+	be.indexReadAddrs(tx, res.ReadAddrs)
 	// This tx's writes just published; flag any successor that already read one of
 	// its cells for finalize-boundary re-validation.
 	be.markReadersDirty(tx, res.TxOut, res.WriteAddrs)

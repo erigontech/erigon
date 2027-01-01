@@ -48,6 +48,10 @@ func newDetExecutor(t *testing.T, n int) *blockExecutor {
 	}
 }
 
+func (be *blockExecutor) indexReads(taskIdx int, rs state.ReadSet) {
+	be.indexReadAddrs(taskIdx, rs.AddrPaths())
+}
+
 // markValidated drives a task through pending -> in-progress -> complete, the
 // state a tx reaches when it has been early-validated (trusting the worker
 // verdict) but not yet finalized/sealed.

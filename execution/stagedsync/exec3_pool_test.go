@@ -497,6 +497,7 @@ func TestPoolAfterRunReusesVerdictOnlyWhenTargetCommitted(t *testing.T) {
 
 		if frontier == 0 {
 			require.Len(t, pe.results, 1, "a read target committed before the scan must not be rechecked")
+			require.Equal(t, res.TxIn.AddrPaths(), (<-pe.results).ReadAddrs)
 			require.Empty(t, be.wakeAt)
 		} else {
 			require.Empty(t, pe.results)
