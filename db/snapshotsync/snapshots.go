@@ -25,7 +25,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -355,9 +354,6 @@ func (s *DirtySegment) replaced(path string) (bool, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return false, err
-	}
-	if !info.Mode().IsRegular() {
-		return false, errNotRegularFile
 	}
 	old := s.fileInfo
 	return !os.SameFile(old, info) || old.Size() != info.Size() || !old.ModTime().Equal(info.ModTime()), nil
@@ -1127,18 +1123,6 @@ func (s *BaseRoSnapshots) reclaimRetiredLocked() {
 		h.retired = nil
 		s.oldestVisible = h.next
 	}
-	if len(toDelete) > 0 {
-		s.forEachRetired(func(sn *DirtySegment) {
-			if !sn.canDelete.Load() {
-				return
-			}
-			for _, index := range sn.indexes {
-				if index != nil {
-					held[index.FilePath()] = true
-				}
-			}
-		})
-	}
 	s.reclaimSegments(toDelete, held)
 }
 
@@ -1209,7 +1193,6 @@ func (s *BaseRoSnapshots) reclaimSegments(segs retiredSegments, held map[string]
 			idx.Close()
 			path := idx.FilePath()
 			if err != nil {
-				held[path] = true
 				continue
 			}
 			if replaced {
@@ -1258,12 +1241,6 @@ func (s *BaseRoSnapshots) heldIndexPaths() map[string]bool {
 	return held
 }
 
-// Both v1 and v1.0 are valid prefixes for the same range.
-func snapshotMask(name string) string {
-	_, suffix, _ := strings.Cut(name, "-")
-	return "*-" + suffix
-}
-
 // Keep publication blocked from the directory scan through the last unlink.
 // Only candidates that need another attempt remain in pending.
 func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]indexCandidate, held map[string]bool) {
@@ -1282,7 +1259,10 @@ func (s *BaseRoSnapshots) removeUnusedIndexes(pending map[string]indexCandidate,
 	for _, entry := range entries {
 		ext := filepath.Ext(entry.Name())
 		if !entry.IsDir() && (ext == ".seg" || ext == ".idx") {
-			mask := snapshotMask(entry.Name())
+			mask, err := version.ReplaceVersionWithMask(entry.Name())
+			if err != nil {
+				continue
+			}
 			files[mask] = append(files[mask], entry.Name())
 		}
 	}
@@ -1309,13 +1289,16 @@ func hasUsableIndexReplacement(path string, files map[string][]string, dir strin
 	if err != nil {
 		return false
 	}
-	mask := snapshotMask(name)
+	mask, err := version.ReplaceVersionWithMask(name)
+	if err != nil {
+		return false
+	}
 	best, ver, ok, err := version.MatchVersionedFile(mask, files[mask], dir)
 	if err != nil || !ok || !ver.Greater(current) {
 		return false
 	}
 	info, err := os.Lstat(best)
-	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
 	idx, err := recsplit.OpenIndex(best)
@@ -1468,9 +1451,6 @@ func (s *BaseRoSnapshots) openSegments(fileNames []string, open bool, optimistic
 			continue
 		}
 		seen[fName] = struct{}{}
-		if _, dead := pendingUnlink[fName]; dead {
-			continue
-		}
 		f, isState, ok := snaptype.ParseFileName(s.dir, fName)
 		if !ok || isState || f.Type == nil || snaptype.IsTorrentPartial(f.Ext) {
 			continue

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/spf13/afero"
@@ -121,6 +122,8 @@ func TestDumpBeaconBlocksRangeBuildsSegAndIdx(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	writeSparseCanonicalChain(t, db, math.MaxUint64)
 
+	stale := filepath.Join(dirs.Snap, snaptype.IdxFileName(version.V1_0, 0, snaptype.CaplinMergeLimit, snaptype.CaplinIndexes.BeaconBlockSlot.Name))
+	require.NoError(t, os.WriteFile(stale, []byte("old"), 0o644))
 	require.NoError(t, dumpBeaconBlocksRange(ctx, db, 0, snaptype.CaplinMergeLimit, 1, dirs, 1, log.LvlDebug, log.New()))
 
 	segName := snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, snaptype.CaplinMergeLimit)
@@ -959,7 +962,38 @@ func TestOpenBeaconBlocksIgnoresDamagedBlobSegments(t *testing.T) {
 	require.Zero(t, sn.VisibleSegmentsMaxTo(snaptype.BlobSidecars.Enum()))
 }
 
-func TestRemoveBlobIndexAndTorrents(t *testing.T) {
+func TestDumpBlobSidecarsRangeWaitsForPublication(t *testing.T) {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	store := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	path := snaptype.BlobSidecars.FileInfo(dirs.Snap, 0, snaptype.CaplinMergeLimit).Path
+	ready := make(chan struct{})
+	count := func(_ kv.Tx, slot uint64) (uint64, bool, error) {
+		if slot+1 == snaptype.CaplinMergeLimit {
+			close(ready)
+		}
+		return 0, false, nil
+	}
+	done := make(chan error, 1)
+	seg.PublicationMu.Lock()
+	go func() {
+		done <- DumpBlobSidecarsRange(t.Context(), db, store, 0, snaptype.CaplinMergeLimit, 0, dirs, 1, count, log.LvlDebug, log.New())
+	}()
+	select {
+	case err := <-done:
+		seg.PublicationMu.Unlock()
+		t.Fatalf("dump stopped before publication: %v", err)
+	case <-ready:
+	}
+	time.Sleep(250 * time.Millisecond)
+	_, err := os.Stat(path)
+	seg.PublicationMu.Unlock()
+	require.NoError(t, <-done)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.FileExists(t, path)
+}
+
+func TestRemoveIndexesAndTorrents(t *testing.T) {
 	dirs := datadir.New(filepath.Join(t.TempDir(), "dd[1]"))
 	idx := func(v version.Version, from, to uint64) string {
 		return snaptype.IdxFileName(v, from, to, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
@@ -976,7 +1010,7 @@ func TestRemoveBlobIndexAndTorrents(t *testing.T) {
 		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{1}, 0o644))
 	}
 
-	require.NoError(t, removeBlobIndexAndTorrents(dirs.Snap, 30_000, 40_000))
+	require.NoError(t, removeIndexesAndTorrents(snaptype.BlobSidecars.FileInfo(dirs.Snap, 30_000, 40_000)))
 
 	entries, err := os.ReadDir(dirs.Snap)
 	require.NoError(t, err)

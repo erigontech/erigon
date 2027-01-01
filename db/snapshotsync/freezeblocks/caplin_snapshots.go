@@ -22,9 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
@@ -34,7 +32,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/dbg"
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
@@ -265,7 +262,7 @@ func dumpBeaconBlocksRange(ctx context.Context, db kv.RoDB, fromSlot uint64, toS
 	if sn.Count() != snaptype.CaplinMergeLimit {
 		return fmt.Errorf("expected %d blocks, got %d", snaptype.CaplinMergeLimit, sn.Count())
 	}
-	if err := sn.Compress(); err != nil {
+	if err := compressSnapshot(sn, f); err != nil {
 		return fmt.Errorf("compress: %w", err)
 	}
 	// Generate .idx file, which is the slot => offset mapping.
@@ -282,11 +279,10 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 
 	segName := snaptype.BlobSidecars.FileName(version.ZeroVersion, fromSlot, toSlot)
 	f, _, _ := snaptype.ParseFileName(snapDir, segName)
-	stagingPath := f.Path + ".tmp"
 
 	compressCfg := seg.DefaultCfg
 	compressCfg.Workers = workers
-	sn, err := seg.NewCompressor(ctx, "Snapshot BlobSidecars", stagingPath, tmpDir, compressCfg, lvl, logger)
+	sn, err := seg.NewCompressor(ctx, "Snapshot BlobSidecars", f.Path, tmpDir, compressCfg, lvl, logger)
 	if err != nil {
 		return err
 	}
@@ -359,42 +355,13 @@ func DumpBlobSidecarsRange(ctx context.Context, db kv.RoDB, storage blob_storage
 
 	}
 	tx.Rollback()
-	if err := sn.Compress(); err != nil {
+	if err := compressSnapshot(sn, f); err != nil {
 		return fmt.Errorf("compress: %w", err)
-	}
-	if err := removeBlobIndexAndTorrents(snapDir, fromSlot, toSlot); err != nil {
-		return err
-	}
-	if err := seg.Publish(stagingPath, f.Path); err != nil {
-		return err
 	}
 	// Generate .idx file, which is the slot => offset mapping.
 	p := &background.Progress{}
 
 	return snapshotsync.BeaconSimpleIdx(ctx, f, salt, tmpDir, p, lvl, logger)
-}
-
-func removeBlobIndexAndTorrents(snapDir string, from, to uint64) error {
-	idx := snaptype.IdxFileMask(from, to, snaptype.CaplinIndexes.BlobSidecarSlot.Name)
-	masks := []string{idx, idx + ".torrent", snaptype.SegmentFileMask(from, to, snaptype.CaplinEnums.BlobSidecars) + ".torrent"}
-	entries, err := os.ReadDir(snapDir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if slices.ContainsFunc(masks, func(mask string) bool {
-			matched, _ := filepath.Match(mask, e.Name())
-			return matched
-		}) {
-			if err := dir.RemoveFile(filepath.Join(snapDir, e.Name())); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func DumpBeaconBlocks(ctx context.Context, db kv.RoDB, fromSlot, toSlot uint64, salt uint32, dirs datadir.Dirs, workers int, lvl log.Lvl, logger log.Logger) error {

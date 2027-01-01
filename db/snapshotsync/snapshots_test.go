@@ -1751,6 +1751,73 @@ func TestRemoveOverlapsIgnoresPendingUnlink(t *testing.T) {
 	require.Equal(t, []string{live}, s.Files())
 }
 
+func TestDirtySegmentReplaced(t *testing.T) {
+	stamp := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name     string
+		move     bool
+		data     string
+		mtime    time.Time
+		replaced bool
+	}{
+		{"unchanged", false, "a", stamp, false},
+		{"identity", true, "a", stamp, true},
+		{"size", false, "ab", stamp, true},
+		{"mtime", false, "a", stamp.Add(time.Minute), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "test.seg")
+			require.NoError(t, os.WriteFile(path, []byte("a"), 0o644))
+			require.NoError(t, os.Chtimes(path, stamp, stamp))
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			sn := DirtySegment{fileInfo: info}
+			if tc.move {
+				require.NoError(t, os.Rename(path, path+".old"))
+			}
+			require.NoError(t, os.WriteFile(path, []byte(tc.data), 0o644))
+			require.NoError(t, os.Chtimes(path, tc.mtime, tc.mtime))
+			replaced, err := sn.replaced(path)
+			require.NoError(t, err)
+			require.Equal(t, tc.replaced, replaced)
+		})
+	}
+}
+
+func TestReclaimKeepsStaleIndexCandidate(t *testing.T) {
+	s, pin, path, idx := openPinnedHeaders(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_2, s.logger)
+	later, survivor := openHeaderSurvivor(t, s, idx)
+	second := survivor.FilePath()
+	require.NoError(t, s.RetireFilesAbove(499_999, nil))
+	later.Close()
+	if runtime.GOOS == "windows" {
+		old, ok := pin.Segment(snaptype2.Headers, 0)
+		require.True(t, ok)
+		old.Src().Decompressor.Close()
+		old.Src().Index().Close()
+		survivor.Index().Close()
+	}
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_1, s.logger, 2)
+	pin.Close()
+	require.FileExists(t, path)
+	require.NoFileExists(t, second)
+	require.NoFileExists(t, idx)
+}
+
+func TestReclaimPreservesConcurrentIndexPublication(t *testing.T) {
+	s, pin, _, idx := retirePinnedHeadersForReplacement(t)
+	createTestSegmentOnlyFile(t, 0, 500_000, snaptype2.Enums.Headers, s.Dir(), version.V1_1, s.logger, 2)
+	rs, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, TmpDir: s.Dir(), IndexFile: idx, LeafSize: 8,
+	}, s.logger)
+	require.NoError(t, err)
+	defer rs.Close()
+	rs.DisableFsync()
+	require.NoError(t, rs.AddKey([]byte{2}, 0))
+	checkConcurrentPublication(t, s, pin, idx, func() error { return rs.Build(t.Context()) })
+}
+
 func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
 	s, pin, path, _ := openPinnedHeaders(t)
 	require.NoError(t, s.RetireFilesAbove(499_999, nil))
@@ -1760,6 +1827,11 @@ func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
 	c.DisableFsync()
 	require.NoError(t, c.AddUncompressedWord([]byte("replacement")))
 
+	checkConcurrentPublication(t, s, pin, path, c.Compress)
+}
+
+func checkConcurrentPublication(t *testing.T, s *BaseRoSnapshots, pin *View, path string, publish func() error) {
+	t.Helper()
 	done := make(chan struct{})
 	var publishErr error
 	var started, published bool
@@ -1767,7 +1839,7 @@ func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
 		if name == path {
 			started = true
 			go func() {
-				publishErr = c.Compress()
+				publishErr = publish()
 				close(done)
 			}()
 			select {
@@ -1782,7 +1854,7 @@ func TestReclaimPreservesConcurrentSegmentPublication(t *testing.T) {
 	require.True(t, started)
 	<-done
 	require.NoError(t, publishErr)
-	require.False(t, published, "segment publication must wait for unlink")
+	require.False(t, published, "publication must wait for unlink")
 	require.FileExists(t, path)
 }
 

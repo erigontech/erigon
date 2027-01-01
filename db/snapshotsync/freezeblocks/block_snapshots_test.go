@@ -21,6 +21,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
 	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
 	"github.com/erigontech/erigon/db/snaptype"
@@ -512,6 +514,60 @@ func TestRetireMergedTransactionFilesBelow(t *testing.T) {
 	_, ok, rel = snapshots.BaseRoSnapshots.ViewSingleFile(snaptype2.Headers, testMergeLimit/2)
 	rel()
 	require.True(t, ok, "only transaction segments are retired")
+}
+
+func TestRemoveTransactionIndexesAndTorrents(t *testing.T) {
+	dir := t.TempDir()
+	f := snaptype2.Transactions.FileInfo(dir, 0, 500_000)
+	names := f.Type.IdxFileNames(f.From, f.To)
+	require.Len(t, names, 2)
+	names = append(names, "v1-000000-000500-transactions.idx")
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, nil, 0o644))
+		require.NoError(t, os.WriteFile(path+".torrent", nil, 0o644))
+	}
+	require.NoError(t, removeIndexesAndTorrents(f))
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Empty(t, entries)
+}
+
+func TestDumpRangeRestartBeforeIndexBuild(t *testing.T) {
+	dir, logger := t.TempDir(), log.New()
+	f := snaptype2.Headers.FileInfo(dir, 0, 500_000)
+	createTestSegmentFile(t, f.From, f.To, f.Type.Enum(), dir, f.Version, logger)
+	open := func() *snapshotsync.BaseRoSnapshots {
+		s := snapshotsync.NewBaseRoSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, dir, []snaptype.Type{snaptype2.Headers}, snaptype2.Headers, true, logger)
+		t.Cleanup(s.Close)
+		require.NoError(t, s.OpenFolder())
+		return s
+	}
+	s := open()
+	pin := s.View()
+	defer pin.Close()
+	old, ok := pin.Segment(snaptype2.Headers, 0)
+	require.True(t, ok)
+	require.Equal(t, uint64(1), old.Src().Index().KeyCount())
+	require.NoError(t, s.RetireFilesAbove(f.To-1, nil))
+	if runtime.GOOS == "windows" {
+		old.Src().Decompressor.Close()
+		old.Src().Index().Close()
+	}
+	dumper := func(_ context.Context, _ kv.RoDB, _ *chain.Config, _, _ uint64, _ firstKeyGetter, collect func([]byte) error, _ int, _ log.Lvl, _ log.Logger) (uint64, error) {
+		for i := range 5 {
+			require.NoError(t, collect([]byte{byte(i)}))
+		}
+		return 0, nil
+	}
+	// No salt: stop after publishing the segment, before building the new index.
+	_, err := dumpRange(t.Context(), f, dumper, nil, nil, nil, dir, 1, log.LvlDebug, logger, s)
+	require.ErrorContains(t, err, "salt not found")
+	d, err := seg.NewDecompressor(f.Path)
+	require.NoError(t, err)
+	defer d.Close()
+	require.Equal(t, 5, int(d.Count()))
+	require.Empty(t, open().Files())
 }
 
 func TestDumpRangeErrorsWhenRangeAlreadyClaimed(t *testing.T) {
