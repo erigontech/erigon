@@ -403,6 +403,17 @@ func (c *createOrderFs) order() []string {
 	return slices.Clone(c.creates)
 }
 
+func waitForBlobStoreClose(t *testing.T, bs *BlobStore) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !bs.pruneMutex.TryRLock() {
+			return true
+		}
+		bs.pruneMutex.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond, "Close did not wait for the write in flight")
+}
+
 func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
@@ -437,13 +448,7 @@ func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
 		bs.Close()
 		count, countErr = bs.KzgCommitmentsCount(context.Background(), root)
 	}()
-	require.Eventually(t, func() bool {
-		if !bs.pruneMutex.TryRLock() {
-			return true
-		}
-		bs.pruneMutex.RUnlock()
-		return false
-	}, 5*time.Second, time.Millisecond, "Close did not wait for the write in flight")
+	waitForBlobStoreClose(t, bs)
 
 	releaseWrite()
 	require.NoError(t, <-writeDone)
@@ -456,6 +461,83 @@ func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
 	exists, err := bs.BlobSidecarExists(t.Context(), slot, lateRoot, 0)
 	require.NoError(t, err)
 	require.False(t, exists)
+}
+
+type blockingCommitDB struct {
+	kv.RwDB
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *blockingCommitDB) Update(ctx context.Context, fn func(tx kv.RwTx) error) error {
+	return d.RwDB.Update(ctx, func(tx kv.RwTx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		close(d.entered)
+		<-d.release
+		return nil
+	})
+}
+
+func TestBlobStoreCloseWaitsForTheEmptyBatchInFlight(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	blocking := &blockingCommitDB{RwDB: db, entered: make(chan struct{}), release: make(chan struct{})}
+	bs := OpenBlobStore(blocking, afero.NewMemMapFs())
+	root := common.Hash{1}
+	releaseCommit := sync.OnceFunc(func() { close(blocking.release) })
+	defer releaseCommit()
+
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- bs.WriteBlobSidecars(context.Background(), root, nil) }()
+	select {
+	case <-blocking.entered:
+	case err := <-writeDone:
+		t.Fatalf("empty batch returned before the index update: %v", err)
+	}
+
+	closeCouldProceed := bs.pruneMutex.TryLock()
+	if closeCouldProceed {
+		bs.pruneMutex.Unlock()
+	}
+	require.False(t, closeCouldProceed, "Close would not wait for the empty batch's DB write")
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		bs.Close()
+	}()
+	waitForBlobStoreClose(t, bs)
+	releaseCommit()
+	require.NoError(t, <-writeDone)
+	<-closed
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+		require.NoError(t, err)
+		require.Equal(t, []byte{0, 0, 0, 0}, row)
+		return nil
+	}))
+}
+
+func TestBlobStoreCloseRefusesALaterEmptyBatch(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := OpenBlobStore(db, afero.NewMemMapFs())
+	root := common.Hash{1}
+
+	bs.Close()
+	err := bs.WriteBlobSidecars(t.Context(), root, nil)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+		require.NoError(t, err)
+		require.Nil(t, row, "a refused empty batch must not leave a count row")
+		return nil
+	}))
 }
 
 func TestBlobStoreRemoveSucceedsWhenAFileIsAlreadyGone(t *testing.T) {

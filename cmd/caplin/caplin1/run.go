@@ -422,7 +422,7 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
-	onAntiquaryStart func(kv.RwDB, blob_storage.DataColumnStorage),
+	onAntiquaryStart func(kv.RwDB, blob_storage.DataColumnStorage, fork_graph.ForkGraph),
 ) error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
@@ -614,11 +614,12 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// create the public keys registry
 	pksRegistry := public_keys_registry.NewHeadViewPublicKeysRegistry(syncedDataManager)
 	validatorParameters := validator_params.NewValidatorParams()
-	forkGraphDisk, err := fork_graph.NewForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
+	forkGraphDisk, err := fork_graph.OpenForkGraphDisk(state, syncedDataManager, fcuFs, config.BeaconAPIRouter)
 	if err != nil {
 		logger.Error("Could not create fork graph", "err", err)
 		return err
 	}
+	defer forkGraphDisk.Close()
 	forkChoice, err := forkchoice.NewForkChoiceStore(
 		ethClock, state, engine, pool, forkGraphDisk,
 		emitters, syncedDataManager, blobStorage, pksRegistry, validatorParameters, doLMDSampling, indexDB,
@@ -868,7 +869,7 @@ func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	// Create the antiquary
 	writer.Go(func() {
 		if onAntiquaryStart != nil {
-			onAntiquaryStart(indexDB, columnStorage)
+			onAntiquaryStart(indexDB, columnStorage, forkGraphDisk)
 		}
 		for {
 			select {

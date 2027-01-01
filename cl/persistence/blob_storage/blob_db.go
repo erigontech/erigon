@@ -115,19 +115,19 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		if err != nil {
 			return err
 		}
+	} else {
+		bs.pruneMutex.RLock()
+		defer bs.pruneMutex.RUnlock()
+		if bs.closed {
+			return io.ErrClosedPipe
+		}
 	}
 	val := make([]byte, 4)
 	binary.LittleEndian.PutUint32(val, uint32(len(blobSidecars)))
-	tx, err := bs.db.BeginRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	// Wait for the blob to be written on disk and then write the index on mdbx
-	if err := tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val)
+	})
 }
 
 // ReadBlobSidecars reads the sidecars from the database. it assumes that all blobSidecars are for the same blockRoot and we have all of them.

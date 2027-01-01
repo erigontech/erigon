@@ -52,6 +52,7 @@ import (
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
@@ -575,6 +576,7 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 			type stores struct {
 				indexDB kv.RwDB
 				columns blob_storage.DataColumnStorage
+				graph   fork_graph.ForkGraph
 			}
 			started := make(chan stores, 1)
 			hold := make(chan struct{})
@@ -586,8 +588,8 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 					return
 				}
 				runErr <- runCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1),
-					func(indexDB kv.RwDB, columns blob_storage.DataColumnStorage) {
-						started <- stores{indexDB, columns}
+					func(indexDB kv.RwDB, columns blob_storage.DataColumnStorage, graph fork_graph.ForkGraph) {
+						started <- stores{indexDB, columns, graph}
 						<-hold
 					})
 			}()
@@ -684,6 +686,7 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 				releaseWriter()
 				require.ErrorIs(t, <-runErr, context.Canceled)
 				require.Error(t, viewDB())
+				require.ErrorIs(t, held.graph.DumpBeaconStateOnDisk(held.graph.AnchorRoot(), stored, true), io.ErrClosedPipe)
 			} else {
 				cancel()
 				require.ErrorIs(t, <-runErr, context.Canceled)
