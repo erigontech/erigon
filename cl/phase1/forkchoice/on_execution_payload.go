@@ -1949,9 +1949,20 @@ func (f *ForkChoiceStore) applyEnvelopeCoordinated(
 	}
 	if checkBlobData {
 		if err := f.checkDataAvailability(block, common.Hash(beaconBlockRoot)); err != nil {
-			if missingMode == queueMissingEnvelope && errors.Is(err, ErrEIP7594ColumnDataNotAvailable) {
-				f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
-				f.emitters.WakePendingEnvelopeRetry()
+			if errors.Is(err, ErrEIP7594ColumnDataNotAvailable) {
+				// Sync verified the signature and the full commitments. Retain
+				// proof for a POST during or after the column lookup, even if
+				// sync has no receipt of its own.
+				if !validatePayload && f.validateGossipTransactions(block.Block, envelope.Payload) == nil {
+					receipt := f.rememberPendingEnvelopeArrival(signedEnvelope, time.Time{}, true)
+					if !receipt.receivedAt.IsZero() {
+						f.recordValidatedEnvelopeArrivalLocked(signedEnvelope, receipt.receivedAt)
+					}
+				}
+				if missingMode == queueMissingEnvelope {
+					f.pendingEnvelopes.Add(beaconBlockRoot, signedEnvelope)
+					f.emitters.WakePendingEnvelopeRetry()
+				}
 			}
 			return false, err
 		}

@@ -121,6 +121,10 @@ func (t *envelopeIndexRepairTracker) complete(token envelopeIndexRepairToken) bo
 	if !ok || entry.generation != token.generation {
 		return false
 	}
+	// A stale waiter cannot retire a notification the writer has since queued.
+	if entry.notify && !token.notify {
+		return false
+	}
 	t.remove(token.root)
 	return true
 }

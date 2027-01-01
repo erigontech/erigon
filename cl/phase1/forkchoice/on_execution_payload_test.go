@@ -7490,3 +7490,67 @@ func TestParkedEnvelopeDuringHashRefresh(t *testing.T) {
 		})
 	}
 }
+
+func TestIndexRepairStaleWaiter(t *testing.T) {
+	cfg, state, block, env := validAdmissionCancellationFixture(t)
+	root := env.Message.BeaconBlockRoot
+	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	graph := &receiptDuringStoreGraph{persistingEnvelopeForkGraph: &persistingEnvelopeForkGraph{dataAvailabilityForkGraph: dataAvailabilityForkGraph{state: state, block: block}}}
+	f.forkGraph = graph
+	require.NoError(t, graph.DumpEnvelopeOnDisk(root, env))
+	f.db = mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	f.emitters = beaconevents.NewEventEmitter()
+	events := make(chan *beaconevents.EventStream, 4)
+	sub := f.emitters.Operation().Subscribe(events)
+	defer sub.Unsubscribe()
+	waiter, tracked, err := f.claimEnvelopeIndexRepair(root, env, false)
+	require.NoError(t, err)
+	require.True(t, tracked)
+	require.False(t, waiter.notify)
+	graph.beforeRead = func() {
+		_, notify, err := f.ensureClaimedEnvelopeIndexRepair(t.Context(), root, waiter, true, env, false)
+		require.NoError(t, err)
+		require.False(t, f.envelopeIndexRepairs.finishWrite(waiter, notify))
+	}
+	f.RetryPendingExecutionPayloadEnvelopeIndices(t.Context(), 1)
+	require.Nil(t, graph.beforeRead)
+	require.Empty(t, f.envelopeIndexRepairs.repairs())
+	require.Len(t, events, 2)
+	require.Equal(t, beaconevents.OpExecutionPayload, (<-events).Event)
+	require.Equal(t, beaconevents.OpExecutionPayloadAvailable, (<-events).Event)
+}
+
+func TestEnvelopeReceiptAtColumnCheck(t *testing.T) {
+	for _, mode := range []string{"during", "after", "mismatch", "evicted"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, state, block, env := validBlobEnvelopeFixture(t)
+			root := env.Message.BeaconBlockRoot
+			f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+			deadline := time.Now()
+			early := deadline.Add(-time.Millisecond)
+			post := *env
+			if mode == "mismatch" {
+				post.Signature[0] ^= 1
+			}
+			if mode == "evicted" {
+				f.RecordValidatedEnvelopeArrival(env, deadline)
+				f.forgetPendingEnvelopeArrival(env)
+				f.RememberEnvelopeArrival(&post, early)
+			}
+			das := das_mock.NewMockPeerDas(gomock.NewController(t))
+			das.EXPECT().IsDataAvailable(block.Block.Slot, root).DoAndReturn(func(uint64, common.Hash) (bool, error) {
+				if mode == "during" || mode == "mismatch" {
+					f.RememberEnvelopeArrival(&post, early)
+				}
+				return false, nil
+			})
+			f.peerDas = das
+			require.ErrorIs(t, f.OnExecutionPayloadAt(t.Context(), env, true, mode == "evicted", deadline), ErrEIP7594ColumnDataNotAvailable)
+			if mode == "after" {
+				require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Second)))
+				f.RememberEnvelopeArrival(&post, early)
+			}
+			require.Equal(t, mode != "mismatch", f.ExecutionPayloadReceivedBefore(root, deadline))
+		})
+	}
+}
