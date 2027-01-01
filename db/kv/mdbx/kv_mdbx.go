@@ -89,7 +89,7 @@ type MdbxOpts struct {
 	verbosity                 kv.DBVerbosityLvl
 	label                     kv.Label // marker to distinct db instances - one process may open many databases. for example to collect metrics of only 1 database
 
-	inMem, autoRemove bool
+	inMem bool
 
 	// roTxsLimiter - without this limiter - it's possible to reach 10K threads (if 10K rotx will wait for IO) - and golang will crush https://groups.google.com/g/golang-dev/c/igMoDruWNwo
 	// most of db must set explicit `roTxsLimiter <= 9K`.
@@ -242,11 +242,10 @@ func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
 	}
 	return opts.RemoveFlags(flag)
 }
-func (opts MdbxOpts) WriteMap(v bool) MdbxOpts   { return opts.boolToFlag(v, mdbx.WriteMap) }
-func (opts MdbxOpts) Exclusive(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.Exclusive) }
-func (opts MdbxOpts) Readonly(v bool) MdbxOpts   { return opts.boolToFlag(v, mdbx.Readonly) }
-func (opts MdbxOpts) Accede(v bool) MdbxOpts     { return opts.boolToFlag(v, mdbx.Accede) }
-func (opts MdbxOpts) AutoRemove(v bool) MdbxOpts { opts.autoRemove = v; return opts }
+func (opts MdbxOpts) WriteMap(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.WriteMap) }
+func (opts MdbxOpts) Exclusive(v bool) MdbxOpts { return opts.boolToFlag(v, mdbx.Exclusive) }
+func (opts MdbxOpts) Readonly(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.Readonly) }
+func (opts MdbxOpts) Accede(v bool) MdbxOpts    { return opts.boolToFlag(v, mdbx.Accede) }
 
 func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	if tmpDir != "" {
@@ -260,7 +259,6 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	}
 	opts.path = path
 	opts.inMem = true
-	opts.autoRemove = true
 	opts.flags = mdbx.UtterlyNoSync | mdbx.NoMetaSync | mdbx.NoMemInit
 	opts.growthStep = 2 * datasize.MB
 	opts.mapSize = 16 * datasize.GB
@@ -268,6 +266,13 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	opts.shrinkThreshold = 0 // disable
 	opts.pageSize = 4096
 	return opts
+}
+
+// minTxnDpLimit is the smallest OptTxnDpLimit libmdbx accepts on 64-bit builds (CURSOR_STACK_SIZE*4).
+const minTxnDpLimit = 128
+
+func txnDpLimit(dirtySpace uint64, pageSize datasize.ByteSize) uint64 {
+	return max(dirtySpace/pageSize.Bytes(), minTxnDpLimit)
 }
 
 var ErrDBDoesNotExists = errors.New("can't create database - because opening in `Accede` mode. probably another (main) process can create it")
@@ -398,7 +403,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 			}
 		}
 		// can't use real pagesize here - it will be known only after env.Open()
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/requestedPageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, requestedPageSize)); err != nil {
 			return nil, err
 		}
 
@@ -427,7 +432,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 	// an existing db, so a stale limit would scale the dirty-page memory by the size ratio.
 	// Accede must stay lock-free here - SetOption after Open takes the rwtx-lock.
 	if dirtySpace > 0 && opts.pageSize != requestedPageSize && !opts.HasFlag(mdbx.Accede) {
-		if err := env.SetOption(mdbx.OptTxnDpLimit, dirtySpace/opts.pageSize.Bytes()); err != nil {
+		if err := env.SetOption(mdbx.OptTxnDpLimit, txnDpLimit(dirtySpace, opts.pageSize)); err != nil {
 			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
 		}
 	}
@@ -770,15 +775,23 @@ func (db *MdbxKV) Close() {
 	}
 	db.drainRoTxPool()
 
+	// libmdbx does not sync the data file of an unlinked DB on close. Windows cannot unlink an open file.
+	removeBeforeClose := db.opts.inMem && runtime.GOOS != "windows"
+	if removeBeforeClose {
+		db.removeFiles()
+	}
 	if db.env != nil {
 		db.env.Close()
 		db.env = nil
 	}
+	if db.opts.inMem && !removeBeforeClose {
+		db.removeFiles()
+	}
+}
 
-	if db.opts.autoRemove {
-		if err := dir.RemoveAll(db.opts.path); err != nil {
-			db.log.Warn("failed to remove in-mem db file", "err", err)
-		}
+func (db *MdbxKV) removeFiles() {
+	if err := dir.RemoveAll(db.opts.path); err != nil {
+		db.log.Warn("failed to remove in-mem db file", "err", err)
 	}
 }
 
@@ -2045,13 +2058,13 @@ func (tx *MdbxTx) Prefix(table string, prefix []byte) (stream.KV, error) {
 }
 
 func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By, limit int) (stream.KV, error) {
-	s := &cursor2iter{ctx: tx.ctx, tx: tx, fromPrefix: fromPrefix, toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
+	s := &cursor2iter{tx: tx, ctxDone: tx.ctx.Done(), toPrefix: toPrefix, orderAscend: asc, limit: int64(limit), id: tx.cursorID}
 	tx.cursorID++
 	if tx.toCloseMap == nil {
 		tx.toCloseMap = make(map[uint64]kv.Closer)
 	}
 	tx.toCloseMap[s.id] = s
-	if err := s.init(table, tx); err != nil {
+	if err := s.init(table, fromPrefix); err != nil {
 		s.Close() // it's responsibility of constructor (our) to close resource on error
 		return nil, err
 	}
@@ -2059,115 +2072,47 @@ func (tx *MdbxTx) Range(table string, fromPrefix, toPrefix []byte, asc order.By,
 }
 
 type cursor2iter struct {
-	c  kv.Cursor
+	c  *MdbxCursor
 	id uint64
 	tx *MdbxTx
 
-	fromPrefix, toPrefix []byte
-	orderAscend          order.By
-	limit                int64
-	ctx                  context.Context
-	done                 bool
+	ctxDone     <-chan struct{}
+	toPrefix    []byte
+	orderAscend order.By
+	limit       int64
+	k, v        []byte
 }
 
-func (s *cursor2iter) init(table string, tx kv.Tx) error {
-	if s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) >= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.fromPrefix, s.toPrefix)
+func (s *cursor2iter) init(table string, fromPrefix []byte) error {
+	if s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) >= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", fromPrefix, s.toPrefix)
 	}
-	if !s.orderAscend && s.fromPrefix != nil && s.toPrefix != nil && bytes.Compare(s.fromPrefix, s.toPrefix) <= 0 {
-		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, s.fromPrefix)
+	if !s.orderAscend && fromPrefix != nil && s.toPrefix != nil && bytes.Compare(fromPrefix, s.toPrefix) <= 0 {
+		return fmt.Errorf("tx.Dual: %x must be lexicographicaly before %x", s.toPrefix, fromPrefix)
 	}
-	c, err := tx.Cursor(table) //nolint:gocritic
+	c, err := s.tx.stdCursor(table) //nolint:gocritic
 	if err != nil {
 		return err
 	}
-	s.c = c
-
-	var firstK []byte
-	if s.fromPrefix == nil { // no initial position
-		if s.orderAscend {
-			firstK, _, err = s.c.First()
-		} else {
-			firstK, _, err = s.c.Last()
-		}
-		if err != nil {
-			return err
-		}
-		s.done = firstK == nil
-		return nil
-	}
+	s.c = c.(*MdbxCursor)
 
 	if s.orderAscend {
-		firstK, _, err = s.c.Seek(s.fromPrefix)
+		s.k, s.v, err = c.Seek(fromPrefix)
+		return err
+	}
+
+	if nextPrefix, ok := kv.NextSubtree(fromPrefix); ok {
+		k, _, err := c.Seek(nextPrefix)
 		if err != nil {
 			return err
 		}
-		s.done = firstK == nil
-		return nil
-	}
-
-	// `Seek(s.fromPrefix)` find first key with prefix `s.fromPrefix`, but we need LAST one.
-	// `Seek(nextPrefix)+Prev()` will do the job.
-	nextPrefix, ok := kv.NextSubtree(s.fromPrefix)
-	if !ok { // end of table
-		firstK, _, err = s.c.Last()
-		if err != nil {
-			return err
-		}
-		if firstK == nil {
-			s.done = true
-			return nil
-		}
-
-		// go to last value of this key
-		if casted, ok := s.c.(kv.CursorDupSort); ok {
-			_, err = casted.LastDup()
-			if err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-
-	firstK, _, err = s.c.Seek(nextPrefix)
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		firstK, _, err = s.c.Last()
-	} else {
-		firstK, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	if firstK == nil {
-		s.done = true
-		return nil
-	}
-
-	// go to last value of this key
-	if casted, ok := s.c.(kv.CursorDupSort); ok {
-		_, err = casted.LastDup()
-		if err != nil {
+		if k != nil {
+			s.k, s.v, err = c.Prev()
 			return err
 		}
 	}
-	return nil
-}
-
-func (s *cursor2iter) advance() (err error) {
-	var k []byte
-	if s.orderAscend {
-		k, _, err = s.c.Next()
-	} else {
-		k, _, err = s.c.Prev()
-	}
-	if err != nil {
-		return err
-	}
-	s.done = k == nil
-	return nil
+	s.k, s.v, err = c.Last()
+	return err
 }
 
 func (s *cursor2iter) Close() {
@@ -2178,6 +2123,7 @@ func (s *cursor2iter) Close() {
 		s.c.Close()
 		delete(s.tx.toCloseMap, s.id)
 		s.c = nil
+		s.k, s.v = nil, nil
 	}
 }
 
@@ -2185,7 +2131,7 @@ func (s *cursor2iter) HasNext() bool {
 	if s.limit == 0 { // limit reached
 		return false
 	}
-	if s.done { // EndOfTable
+	if s.k == nil { // EndOfTable
 		return false
 	}
 	if s.toPrefix == nil {
@@ -2194,9 +2140,13 @@ func (s *cursor2iter) HasNext() bool {
 
 	// Asc:  [from, to) AND from < to
 	// Desc: [from, to) AND from > to
-	k, _, err := s.c.Current()
-	if err != nil || k == nil {
-		return false
+	k := s.k
+	if !s.tx.readOnly {
+		var err error
+		k, _, err = s.c.Current()
+		if err != nil || k == nil {
+			return false
+		}
 	}
 	cmp := bytes.Compare(k, s.toPrefix)
 	return (bool(s.orderAscend) && cmp < 0) || (!bool(s.orderAscend) && cmp > 0)
@@ -2204,16 +2154,26 @@ func (s *cursor2iter) HasNext() bool {
 
 func (s *cursor2iter) Next() (k, v []byte, err error) {
 	select {
-	case <-s.ctx.Done():
-		return nil, nil, s.ctx.Err()
+	case <-s.ctxDone:
+		return nil, nil, s.tx.ctx.Err()
 	default:
 	}
 	s.limit--
-	k, v, err = s.c.Current()
-	if err != nil {
-		return nil, nil, err
+	if s.tx.readOnly {
+		k, v = s.k, s.v
+	} else {
+		k, v, err = s.c.Current()
+		if err != nil {
+			return nil, nil, err
+		}
 	}
-	if err := s.advance(); err != nil {
+	if s.orderAscend {
+		s.k, s.v, err = s.c.Next()
+	} else {
+		s.k, s.v, err = s.c.Prev()
+	}
+	if err != nil {
+		s.k, s.v = nil, nil
 		return nil, nil, err
 	}
 	return k, v, nil

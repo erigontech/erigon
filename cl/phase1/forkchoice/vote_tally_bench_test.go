@@ -49,11 +49,6 @@ func BenchmarkVoteTally(b *testing.B) {
 	}
 	checkpoint := solid.Checkpoint{Epoch: 1}
 
-	b.Run("recount", func(b *testing.B) {
-		for b.Loop() {
-			recountVotes(f, cs)
-		}
-	})
 	b.Run("slot-delta", func(b *testing.B) {
 		f.voteTally.votes(f, checkpoint, cs)
 		epoch := uint64(2)

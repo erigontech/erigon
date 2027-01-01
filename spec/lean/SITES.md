@@ -313,21 +313,6 @@ Sites:
 - `node/components/snapshotauth/admission.go` `AdmitPermitsKey`
 - `node/components/snapshotauth/admission.go` `EvaluatePolicy`
 
-## 3 rules across 4 sites
-
-Rules:
-
-- [ ] `Coordinates.a_mid_step_end_straddles_its_step`
-- [ ] `Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum`
-- [ ] `Coordinates.coverageOf`
-
-Sites:
-
-- `db/state/domain_stream.go` `CursorItem.advanceDB`
-- `db/state/domain_stream.go` `CursorItem.setDBRow`
-- `db/state/domain_stream.go` `DomainRoTx.debugIteratePrefixLatest`
-- `db/state/domain_stream.go` `DomainRoTx.pushDBCursors`
-
 ## 6 rules across 4 sites
 
 Rules:
@@ -481,6 +466,20 @@ Sites:
 - `db/rawdb/accessors_chain.go` `FirstFreeUnsafeTxNum`
 - `db/rawdb/accessors_chain.go` `TruncateEthTxToSurvivingBodies`
 - `node/components/storage/provider_unwind_verify.go` `verifyPostUnwindDBImage`
+
+## 3 rules across 3 sites
+
+Rules:
+
+- [ ] `Coordinates.a_mid_step_end_straddles_its_step`
+- [ ] `Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum`
+- [ ] `Coordinates.coverageOf`
+
+Sites:
+
+- `db/state/domain_stream.go` `CursorItem.advanceDB`
+- `db/state/domain_stream.go` `DomainRoTx.debugIteratePrefixLatest`
+- `db/state/domain_stream.go` `DomainRoTx.pushDBCursors`
 
 ## 3 rules across 3 sites
 

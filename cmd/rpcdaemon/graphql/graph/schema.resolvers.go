@@ -259,11 +259,10 @@ func (r *queryResolver) Pending(ctx context.Context) (*model.Pending, error) {
 
 // Transaction is the resolver for the transaction field.
 func (r *queryResolver) Transaction(ctx context.Context, hash string) (*model.Transaction, error) {
-	hashBytes, decErr := hexutil.Decode(hash)
-	if decErr != nil {
-		return nil, fmt.Errorf("invalid transaction hash: %w", decErr)
+	var txHash common.Hash
+	if err := txHash.UnmarshalText([]byte(hash)); err != nil {
+		return nil, fmt.Errorf("invalid transaction hash %q: %w", hash, err)
 	}
-	txHash := common.BytesToHash(hashBytes)
 
 	blockNum, ok, err := r.GraphQLAPI.GetBlockNumberForTx(ctx, txHash)
 	if err != nil {
@@ -334,14 +333,24 @@ func (r *queryResolver) MaxPriorityFeePerGas(ctx context.Context) (string, error
 
 // Syncing is the resolver for the syncing field.
 func (r *queryResolver) Syncing(ctx context.Context) (*model.SyncState, error) {
-	return nil, nil
+	state, err := r.GraphQLAPI.Syncing(ctx)
+	if err != nil || state == nil {
+		return nil, err
+	}
+	return &model.SyncState{
+		StartingBlock: uint64(state.StartingBlock),
+		CurrentBlock:  uint64(state.CurrentBlock),
+		HighestBlock:  uint64(state.HighestBlock),
+	}, nil
 }
 
 // ChainID is the resolver for the chainID field.
 func (r *queryResolver) ChainID(ctx context.Context) (string, error) {
 	chainID, err := r.GraphQLAPI.GetChainID(ctx)
-
-	return hexutil.EncodeUint64(chainID.Uint64()), err
+	if err != nil {
+		return "", err
+	}
+	return hexutil.EncodeUint64(chainID.Uint64()), nil
 }
 
 // From is the resolver for the from field.

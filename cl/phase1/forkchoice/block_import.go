@@ -203,6 +203,12 @@ func (f *ForkChoiceStore) applyBlockImportLocked(
 		f.updateCheckpoints(prepared.postPullupJustified, prepared.postPullupFinalized)
 	}
 
+	// The first head selection needs the state of the justified checkpoint, which is normally at most two epochs old. The
+	// post-state of a block in the first slot of an epoch is that state. Later it takes a replay.
+	if f.computeSlotsSinceEpochStart(block.Slot) == 0 && blockEpoch+2 >= currentEpoch && f.syncedDataManager.Syncing() {
+		_, _ = f.buildCheckpointState(solid.Checkpoint{Epoch: blockEpoch, Root: blockRoot}, postState)
+	}
+
 	block.Body.Attestations.Range(func(i int, attestation *solid.Attestation, _ int) bool {
 		source := &blockAttestationSource{state: postState, root: blockRoot, attestingIndices: prepared.attestingIndices[i]}
 		if err := f.onAttestationLocked(attestation, true, source); err != nil {

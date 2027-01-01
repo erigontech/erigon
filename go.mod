@@ -103,7 +103,7 @@ require (
 	github.com/thomaso-mirodin/intmath v0.0.0-20160323211736-5dc6d854e46e
 	github.com/tidwall/btree v1.8.1
 	github.com/ugorji/go/codec v1.2.13
-	github.com/urfave/cli/v3 v3.16.0
+	github.com/urfave/cli/v3 v3.17.1
 	github.com/valyala/fastjson v1.6.10
 	github.com/vektah/gqlparser/v2 v2.5.67
 	go.opentelemetry.io/otel v1.47.0

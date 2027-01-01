@@ -178,11 +178,12 @@ func (p *fileDataProvider) initMmap() error {
 	if err != nil {
 		return err
 	}
-	if fi.Size() == 0 {
-		log.Warn("[etl] initMmap: 0-byte file → EOF",
-			"file", p.file.Name(),
-			"stack", string(debug.Stack()))
-		return io.EOF
+	written, err := p.file.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return err
+	}
+	if fi.Size() != written {
+		return fmt.Errorf("%s: %d of %d bytes: %w", p.file.Name(), fi.Size(), written, io.ErrUnexpectedEOF)
 	}
 	p.mmapData, err = mmap.OpenRo(p.file, int(fi.Size()))
 	if err != nil {

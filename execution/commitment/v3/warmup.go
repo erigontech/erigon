@@ -62,7 +62,13 @@ func warmupStepV3(data, hashedKey []byte, depth int) (nextDepth int, stop bool) 
 	return nextDepth, false
 }
 
-func BranchPrefetchWorkers() int { return runtime.GOMAXPROCS(0) }
+// BranchPrefetchWorkers is 0 with one P: a prefetch cannot overlap the fold there and only adds work.
+func BranchPrefetchWorkers() int {
+	if n := runtime.GOMAXPROCS(0); n > 1 {
+		return n
+	}
+	return 0
+}
 
 func PrefetchPath(read func(key []byte) []byte, addrHash, slotHash []byte) {
 	plane, hash := byte(tagAccountNode), addrHash

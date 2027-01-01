@@ -495,9 +495,13 @@ func (e *ExecModule) Close() {
 // under e.lock first, so getters holding the read lock (beginOverlayOrRo) can
 // never obtain a SharedDomains that is about to be closed.
 func (e *ExecModule) closeModuleContext() {
+	e.replaceModuleContext(nil)
+}
+
+func (e *ExecModule) replaceModuleContext(next *execctx.SharedDomains) {
 	e.lock.Lock()
 	old := e.currentContext
-	e.currentContext = nil
+	e.currentContext = next
 	e.lock.Unlock()
 	if old != nil {
 		old.Close()

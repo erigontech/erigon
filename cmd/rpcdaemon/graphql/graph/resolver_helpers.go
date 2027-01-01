@@ -62,7 +62,10 @@ func (r *queryResolver) block(ctx context.Context, number *string, hash *string,
 	}
 
 	if hash != nil {
-		blockHash := common.HexToHash(*hash)
+		var blockHash common.Hash
+		if err := blockHash.UnmarshalText([]byte(*hash)); err != nil {
+			return nil, fmt.Errorf("invalid block hash %q: %w", *hash, err)
+		}
 		res, err := r.GraphQLAPI.GetBlockDetailsByHash(ctx, blockHash, &withTxs)
 		if err != nil {
 			return nil, err
@@ -135,6 +138,9 @@ func buildBlockHeader(blk *jsonrpc.GraphQLBlock) *model.Block {
 	}
 	if blk.BaseFeePerGas != nil {
 		block.BaseFeePerGas = ptr(blk.BaseFeePerGas.String())
+	}
+	if blk.NextBaseFeePerGas != nil {
+		block.NextBaseFeePerGas = ptr(blk.NextBaseFeePerGas.String())
 	}
 	if blk.WithdrawalsRoot != nil {
 		block.WithdrawalsRoot = ptr(blk.WithdrawalsRoot.Hex())
@@ -228,6 +234,9 @@ func (r *queryResolver) buildTransaction(block *model.Block, receipt *jsonrpc.Gr
 	if receipt.EffectiveGasPrice != nil {
 		trans.EffectiveGasPrice = ptr(receipt.EffectiveGasPrice.String())
 		trans.GasPrice = *trans.EffectiveGasPrice
+	}
+	if receipt.EffectiveTip != nil {
+		trans.EffectiveTip = ptr(receipt.EffectiveTip.String())
 	}
 	if receipt.MaxFeePerGas != nil {
 		trans.MaxFeePerGas = ptr(receipt.MaxFeePerGas.Hex())
@@ -358,11 +367,11 @@ func topicsFromModel(topicSets [][]string) ([][]common.Hash, error) {
 	for i, set := range topicSets {
 		result[i] = make([]common.Hash, 0, len(set))
 		for _, t := range set {
-			b, err := hexutil.Decode(t)
-			if err != nil {
-				return nil, fmt.Errorf("invalid topic %s: %w", t, err)
+			var topic common.Hash
+			if err := topic.UnmarshalText([]byte(t)); err != nil {
+				return nil, fmt.Errorf("invalid topic %q: %w", t, err)
 			}
-			result[i] = append(result[i], common.BytesToHash(b))
+			result[i] = append(result[i], topic)
 		}
 	}
 	return result, nil

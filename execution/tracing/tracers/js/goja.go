@@ -134,6 +134,7 @@ type jsTracer struct {
 	err               error                 // Any error that should stop tracing
 	obj               *goja.Object          // Trace object
 	stopped           atomic.Bool
+	delegate          accounts.Address // the delegate a call frame loads its code from, until the frame enters
 
 	// Methods exposed by tracer
 	result        goja.Callable
@@ -164,14 +165,16 @@ type jsTracer struct {
 // The methods `step`, `enter`, `exit`, `accountRead`, `storageAccess` and `txStart` are optional,
 // but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
-// reads that account, after the account access gas is paid. ctx contains the
-// transaction context available so far; completion fields such as gasUsed are not set yet.
+// reads that account, after the account access gas is paid, and the EIP-7702 or
+// EIP-7851 delegate a call frame loads its code from, when the frame starts, even if
+// the frame then fails before the code runs. ctx contains
+// the transaction context available so far; completion fields such as gasUsed are not set yet.
 // storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
 // SSTORE, after the access is paid and before a write changes the slot.
 // txStart(addrs, db) runs before a transaction changes any state. addrs holds byte-buffer
-// addresses of the accounts the transaction names: the sender, the recipient or the frame
-// targets, and the signers of its EIP-7702 authorizations.
+// addresses of the accounts the transaction names: the sender, the recipient, the address a
+// creation deploys to or the frame targets, and the signers of its EIP-7702 authorizations.
 func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer *tracers.Tracer, err error) {
 	if c, ok := assetTracers[code]; ok {
 		code = c
@@ -304,6 +307,7 @@ func newJsTracer(code string, ctx *tracers.Context, cfg json.RawMessage) (tracer
 	}
 	if t.accountRead != nil {
 		hooks.OnAccountRead = t.OnAccountRead
+		hooks.OnDelegateRead = t.OnDelegateRead
 	}
 	if t.storageAccess != nil {
 		hooks.OnStorageAccess = t.OnStorageAccess
@@ -329,6 +333,13 @@ func (t *jsTracer) OnTxStart(env *tracing.VMContext, tx types.Transaction, from 
 		}
 	} else if to := tx.GetTo(); to != nil {
 		named = append(named, *to)
+	} else {
+		nonce, err := env.TransactionState.GetNonce(from)
+		if err != nil {
+			t.onError("txStart", err)
+			return
+		}
+		named = append(named, types.CreateAddress(from.Value(), nonce))
 	}
 	auths := tx.GetAuthorizations()
 	for i := 0; i < len(auths) && !t.stopped.Load(); i++ {
@@ -441,7 +452,7 @@ func (t *jsTracer) OnOpcodeV2(pc uint64, op byte, gas mdgas.MdGas, cost mdgas.Md
 	log.pc = pc
 	log.gas = gas
 	log.cost = cost
-	log.refund = t.env.TransactionState.GetRefund()
+	log.refund = scope.RefundBeforeOpcode()
 	log.depth = depth
 	log.err = err
 	if _, err := t.step(t.obj, t.logValue, t.dbValue); err != nil {
@@ -510,13 +521,15 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	if t.err != nil {
 		return
 	}
-
 	if depth == 0 {
 		t.onStart(from, to, vm.OpCode(typ) == vm.CREATE, input, gas, value)
-		return
 	}
-
-	if !t.traceFrame {
+	if !t.delegate.IsNil() {
+		delegate := t.delegate
+		t.delegate = accounts.NilAddress
+		t.OnAccountRead(delegate)
+	}
+	if depth == 0 || !t.traceFrame || t.err != nil {
 		return
 	}
 
@@ -531,6 +544,11 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	if _, err := t.enter(t.obj, t.frameValue); err != nil {
 		t.onError("enter", err)
 	}
+}
+
+// OnDelegateRead keeps the delegate until the frame enters, so a top-level delegate sees the ctx that onStart sets.
+func (t *jsTracer) OnDelegateRead(delegate accounts.Address) {
+	t.delegate = delegate
 }
 
 // OnExitV2 is called when EVM exits a scope, even if the scope didn't
@@ -558,8 +576,17 @@ func (t *jsTracer) OnExitV2(depth int, output []byte, gasUsed mdgas.MdGasUsage, 
 	}
 }
 
-// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error
+// GetResult calls the Javascript 'result' function and returns its value, or any accumulated error.
+// The error that stopped the trace wins over an error of 'result', which often follows from it.
 func (t *jsTracer) GetResult() (json.RawMessage, error) {
+	encoded, err := t.encodeResult()
+	if t.err != nil {
+		return encoded, plainError(t.vm, t.err)
+	}
+	return encoded, err
+}
+
+func (t *jsTracer) encodeResult() (json.RawMessage, error) {
 	ctx := t.vm.ToValue(t.ctx)
 	res, err := t.result(t.obj, ctx, t.dbValue)
 	if err != nil {
@@ -573,7 +600,7 @@ func (t *jsTracer) GetResult() (json.RawMessage, error) {
 	if err != nil {
 		return nil, plainError(t.vm, err)
 	}
-	return json.RawMessage(encoded), plainError(t.vm, t.err)
+	return json.RawMessage(encoded), nil
 }
 
 func marshalResult(vm *goja.Runtime, res goja.Value) (encoded []byte, err error) {
@@ -608,9 +635,7 @@ func (t *jsTracer) Stop(err error) {
 	t.vm.Interrupt(err)
 }
 
-// onError is called anytime the running JS code is interrupted
-// and returns an error. It in turn pings the EVM to cancel its
-// execution.
+// onError records err: later hooks skip, and GetResult returns it.
 func (t *jsTracer) onError(context string, err error) {
 	t.err = wrapError(t.vm, context, err)
 }
@@ -1014,7 +1039,11 @@ func (do *dbObj) GetState(addrSlice goja.Value, hashSlice goja.Value) goja.Value
 		return nil
 	}
 	hash := accounts.InternKey(common.BytesToHash(h))
-	outValue, _ := do.ts.GetState(addr, hash)
+	outValue, err := do.ts.GetState(addr, hash)
+	if err != nil {
+		do.vm.Interrupt(err)
+		return nil
+	}
 	res, err := do.toBuf(do.vm, outValue.PaddedBytes(32))
 	if err != nil {
 		do.vm.Interrupt(err)

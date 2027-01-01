@@ -171,6 +171,7 @@ const (
 	// be folded over. Reads records as the store resolves them, newest layer first, so a
 	// parent a newer file or an unwind replaced makes no claim.
 	CommitmentClaims Check = "CommitmentClaims"
+	CodeHashLatest   Check = "CodeHashLatest"
 
 	// StorageOfAbsentAccount verifies that an account absent before a txNum of the accounts
 	// history files has no storage as of that txNum. Catches a destroyed account whose storage
@@ -187,7 +188,7 @@ var FastChecks = []Check{
 }
 
 var (
-	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinStateReplay, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, StorageOfAbsentAccount, CommitmentClaims}
+	SlowChecks       = []Check{CaplinBlocks, CaplinState, CaplinStateReplay, CaplinBlobSidecars, StateVerify, HistoryVi, CodeHash, CodeHashLatest, StorageOfAbsentAccount, CommitmentClaims}
 	DeprecatedChecks = []Check{
 		CommitmentKvDeref, // StateVerify - will overcome
 		StateProgress,

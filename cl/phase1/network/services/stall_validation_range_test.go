@@ -530,7 +530,7 @@ func TestStallHorizonSkipsSignatureVerification(t *testing.T) {
 }
 
 // The committees come from the state of the attested block, so neither the stall signal nor the published head decides
-// how far a vote may be past the head state. The gossip topics check both before a vote reaches the service.
+// how far a vote may be past the head state.
 func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	saveSignatureGlobals(t)
 	blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
@@ -542,7 +542,7 @@ func TestValidationPastTheHeadStateUsesTheAttestedBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, head.SetSlot(f.anchor.Slot()-2*f.config.SlotsPerEpoch))
 	require.Less(t, forkchoice.StallHorizonEpoch(state.Epoch(head)), f.attestation.Data.Target.Epoch)
-	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, common.Hash{0xde, 0xad}))
+	require.NoError(t, f.synced.OnHeadStateWithBlockRoot(head, f.anchorRoot))
 
 	t.Run("attestation", func(t *testing.T) { testStallValidationAcceptsAttestationFromWire(t, f) })
 	t.Run("aggregate", func(t *testing.T) { testStallValidationAcceptsAggregateFromWire(t, f) })

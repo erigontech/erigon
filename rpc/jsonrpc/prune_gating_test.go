@@ -96,6 +96,8 @@ type pruneGatingAPIs struct {
 	trace   *TraceAPIImpl
 	// rwDB lets a test remove data the stored prune mode only claims is gone.
 	rwDB kv.TemporalRwDB
+	// tester builds more APIs over the same node, with empty caches.
+	tester *execmoduletester.ExecModuleTester
 }
 
 type pruneGatingRef struct {
@@ -626,7 +628,7 @@ func TestPruneModeEndpointGating(t *testing.T) {
 							require.ErrorIs(t, err, state.ErrPruned)
 							// The witness entry calls the resolution step, not the endpoint that
 							// sets the code; TestExecutionWitnessReportsPrunedHistoryCode covers it.
-							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
+							if strings.HasPrefix(ep.name, "eth_") || strings.HasPrefix(ep.name, "erigon_") || strings.HasPrefix(ep.name, "trace_") || (strings.HasPrefix(ep.name, "debug_") && ep.name != "debug_executionWitness") {
 								requirePrunedHistoryCode(t, err)
 							}
 						} else {
@@ -692,6 +694,18 @@ func TestEthMethodsReportPrunedHistoryCode(t *testing.T) {
 			requirePrunedHistoryCode(t, err)
 		})
 	}
+}
+
+// TestErigonMethodsReportPrunedHistoryCode covers the erigon_* entry point missing from pruneGatingEndpoints.
+func TestErigonMethodsReportPrunedHistoryCode(t *testing.T) {
+	t.Parallel()
+
+	apis, chainInfo := setupPruneGating(t, pruneGatingConfig{
+		mode: prune.Mode{Initialised: true, History: pruneGatingDistance, Blocks: pruneGatingDistance},
+	})
+	_, err := apis.erigon.GetBalanceChangesInBlock(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(chainInfo.old.num)))
+	require.ErrorIs(t, err, state.ErrPruned)
+	requirePrunedHistoryCode(t, err)
 }
 
 func pruneGateFires(boundary pruneGateBoundary, cfg pruneGatingConfig, blockNum, head uint64) bool {
@@ -824,6 +838,7 @@ func newPruneGatingAPIs(m *execmoduletester.ExecModuleTester) pruneGatingAPIs {
 	apis.overlay = NewOverlayAPI(otsBase, m.DB, &rpccfg.OverlayApiConfig{GasCap: 1_000_000}, apis.ots)
 	apis.trace = NewTraceAPI(newBaseApiForTest(m), m.DB, &rpccfg.TraceApiConfig{})
 	apis.rwDB = m.DB
+	apis.tester = m
 	return apis
 }
 
@@ -858,9 +873,10 @@ type prunedHistoryConfig struct {
 	receiptCache bool
 }
 
-// setupPhysicallyPrunedHistory retires state history on disk instead of only storing the
-// prune mode, which setupPruneGating deliberately does not do. Files are built as finality
-// advances, so the chain is PoS and the forkchoice is driven block by block.
+// setupPhysicallyPrunedHistory retires history files on disk instead of only storing the
+// prune mode, which setupPruneGating deliberately does not do. A mode that keeps all state
+// history must retire the receipt cache. Files are built as finality advances, so the
+// chain is PoS and the forkchoice is driven block by block.
 func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneGatingAPIs, pruneGatingChain) {
 	t.Helper()
 	ctx := t.Context()
@@ -916,9 +932,13 @@ func setupPhysicallyPrunedHistory(t *testing.T, cfg prunedHistoryConfig) (pruneG
 	require.NoError(t, tx.Commit())
 
 	old := c.Blocks[prunedHistoryOldBlockIdx]
-	requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
-	if cfg.receiptCache {
-		requirePersistedReceipts(t, m, old)
+	if cfg.mode.History.PruneTo(prunedHistoryChainLen) > 0 {
+		requireRetiredAbove(t, m, kv.AccountsDomain, old.NumberU64())
+		if cfg.receiptCache {
+			requirePersistedReceipts(t, m, old)
+		}
+	} else {
+		requireRetiredAbove(t, m, kv.RCacheDomain, old.NumberU64())
 	}
 
 	ref := func(b *types.Block) pruneGatingRef {

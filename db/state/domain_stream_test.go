@@ -4,14 +4,20 @@ import (
 	"bytes"
 	"container/heap"
 	"context"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	btree2 "github.com/tidwall/btree"
 
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/order"
+	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/state/statecfg"
 )
 
@@ -410,153 +416,156 @@ func TestWalkLatestInDB(t *testing.T) {
 	require.Equal(t, []string{"b=new"}, walk(1))
 }
 
-// Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
-// for a LargeValues domain and for both directions at once: a DB row above the
-// files horizon must beat the file entry it supersedes, while a stale row below
-// the horizon must lose to it.
-//
-// It takes two keys to reach advanceLargeValsDBCursor at all. initCursorOnDB
-// pushes the first row at or above the horizon and stops, so the advance runs
-// only once a second qualifying key is there to move on to.
-func TestDomainLatestIterFile_LargeValues_ADbRowAboveTheHorizonWins(t *testing.T) {
-	if testing.Short() {
-		t.Skip()
-	}
+func TestDomain_FileWalksReturnReadError(t *testing.T) {
 	t.Parallel()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	require := require.New(t)
 
-	stepSize := uint64(16)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
-
-	var filed, writable [8]byte
-	filed[0], filed[7] = 0x01, 0x01
-	writable[0], writable[7] = 0x02, 0x02
-
-	var v0, v1, w0, w1 [8]byte
-	v0[7], v1[7], w0[7], w1[7] = 0xAA, 0xBB, 0xCC, 0xDD
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, 16)
+	prefix := []byte{0x01, 0x02}
+	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
 
 	tx, err := db.BeginRw(ctx)
 	require.NoError(err)
 	defer tx.Rollback()
-
 	dt := d.beginForTests()
 	writer := dt.NewWriter(db)
-	require.NoError(writer.PutWithPrev(filed[:], v0[:], 1, nil))
-	require.NoError(writer.PutWithPrev(writable[:], w0[:], 2, nil))
-	require.NoError(writer.Flush(ctx, tx))
-	require.NoError(writer.PutWithPrev(filed[:], v1[:], 17, v0[:]))
-	require.NoError(writer.Flush(ctx, tx))
-	// Step 2 stays in the writable store: no file is built for it.
-	require.NoError(writer.PutWithPrev(writable[:], w1[:], 33, w0[:]))
+	for _, k := range keys {
+		require.NoError(writer.PutWithPrev(k, []byte{0xAA}, 1, nil))
+	}
 	require.NoError(writer.Flush(ctx, tx))
 	writer.Close()
 	dt.Close()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), true)
 	require.NoError(tx.Commit())
 
-	tx, err = db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-	collateAndMergeOnce(t, d, tx, kv.Step(0), false)
-	collateAndMergeOnce(t, d, tx, kv.Step(1), false)
-	require.NoError(tx.Commit())
-
-	dt = d.beginForTests()
-	filesEnd := dt.files.EndTxNum()
-	dt.Close()
-	require.Equal(2*stepSize, filesEnd, "files must stop at the step-2 boundary")
-
-	// Leave only the stale step-0 row for the filed key, so its DB row sits
-	// below the horizon while the other key's step-2 row sits above it.
-	tx, err = db.BeginRw(ctx)
-	require.NoError(err)
-	defer tx.Rollback()
-	require.NoError(tx.Delete(d.ValuesTable, valsKey(nil, filed[:], kv.Step(1))))
-	require.NoError(tx.Commit())
-
-	roTx := beginRo(t, db)
 	dt = d.beginForTests()
 	defer dt.Close()
+	require.Len(dt.files, 1)
 
-	iter, err := dt.DebugRangeLatest(roTx, nil, nil, kv.Unlim)
-	require.NoError(err)
-	defer iter.Close()
-
-	got := map[string][]byte{}
-	for iter.HasNext() {
-		k, v, err := iter.Next()
-		require.NoError(err)
-		got[string(k)] = bytes.Clone(v)
+	// Copy the .kv file without the value of its last key.
+	src := dt.files[0].src.decompressor
+	r := d.dataReader(src)
+	r.Reset(0)
+	var lastKeyEnd, wordsLen uint64
+	for r.HasNext() {
+		_, lastKeyEnd = r.Next(nil)
+		wordsLen, _ = r.Skip()
 	}
+	raw := readFileBytesForTest(t, src.FilePath())
+	wordsStart := uint64(src.Size()) - wordsLen
+	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
+	truncated, err := seg.NewDecompressor(truncatedPath)
+	require.NoError(err)
+	defer truncated.Close()
+	dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
 
-	require.Equal(v1[:], got[string(filed[:])],
-		"a DB row below the files horizon is stale: the file value must win")
-	require.Equal(w1[:], got[string(writable[:])],
-		"a DB row above the files horizon is newer than any file entry: it must win")
+	roTx, err := db.BeginRo(ctx)
+	require.NoError(err)
+	defer roTx.Rollback()
+
+	var visited int
+	var ramIter btree2.MapIter[string, []dataWithTxNum]
+	err = dt.debugIteratePrefixLatest(prefix, ramIter, func(k, v []byte) (bool, error) {
+		visited++
+		return true, nil
+	}, roTx)
+	require.ErrorContains(err, "val not found")
+	require.Positive(visited, "the seek must succeed so the walk reaches the missing value")
+
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
+	}
+	require.ErrorContains(err, "val not found")
 }
 
-// Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
-// under the horizon that makes the two stamps differ.
-//
-// A step-aligned horizon cannot tell them apart: the step's first txNum and the
-// horizon coincide, so either stamp admits the row. Only a horizon inside a
-// step separates them — the step's first txNum falls below it and drops a row
-// the files do not answer for, while the step's last txNum keeps it. The
-// horizon is set directly because a mid-step one is the product of a mode-C or
-// mode-D unwind, not of collation.
-func TestDbCursorsAreStampedWithTheStepsLastTxNum(t *testing.T) {
+func TestDomain_IteratePrefix_MatchesModel(t *testing.T) {
 	t.Parallel()
-
-	ctx := context.Background()
-	require := require.New(t)
-
-	const stepSize = 16
-	const straddledStep = kv.Step(1)
-	db, d := testDbAndDomainOfStep(t, statecfg.Schema.CodeDomain, stepSize)
-
-	var first, second [8]byte
-	first[0], first[7] = 0x01, 0x01
-	second[0], second[7] = 0x02, 0x02
-
-	var v, w [8]byte
-	v[7], w[7] = 0xAA, 0xBB
-
-	tx, err := db.BeginRw(ctx)
-	require.NoError(err)
+	const stepSize = uint64(16)
+	db, d := testDbAndDomainOfStep(t, statecfg.Schema.StorageDomain, stepSize)
+	tx, err := db.BeginRw(t.Context())
+	require.NoError(t, err)
 	defer tx.Rollback()
-	dt := d.beginForTests()
-	writer := dt.NewWriter(db)
-	require.NoError(writer.PutWithPrev(first[:], v[:], straddledStep.ToTxNum(stepSize)+1, nil))
-	require.NoError(writer.PutWithPrev(second[:], w[:], straddledStep.ToTxNum(stepSize)+2, nil))
-	require.NoError(writer.Flush(ctx, tx))
-	writer.Close()
-	dt.Close()
-	require.NoError(tx.Commit())
 
-	roTx := beginRo(t, db)
+	rnd := rand.New(rand.NewPCG(1, 2))
+	model := map[string]string{}
+	randomRow := func() (k, v []byte) {
+		k = []byte{byte(1 + rnd.IntN(30)), 0, byte(rnd.IntN(20))}
+		if rnd.IntN(4) > 0 {
+			v = []byte{byte(1 + rnd.IntN(255)), byte(rnd.IntN(255))}
+		}
+		model[string(k)] = string(v)
+		return k, v
+	}
+
+	dt := d.beginForTests()
+	for _, step := range []uint64{0, 1, 2, 4, 7, 8} { // the DB has step gaps
+		w := dt.NewWriter(db)
+		for range 40 {
+			k, v := randomRow()
+			require.NoError(t, w.PutWithPrev(k, v, step*stepSize, nil))
+		}
+		require.NoError(t, w.Flush(t.Context(), tx))
+		w.Close()
+	}
+	dt.Close()
+	for step := range kv.Step(3) {
+		require.NoError(t, d.collateBuildIntegrate(t.Context(), step, tx, background.NewProgressSet()))
+	}
+	var ram btree2.Map[string, []dataWithTxNum]
+	for range 40 {
+		k, v := randomRow()
+		ram.Set(string(k), []dataWithTxNum{{data: []byte("older")}, {data: v}})
+	}
+
 	dt = d.beginForTests()
 	defer dt.Close()
-
-	var h CursorHeap
-	heap.Init(&h)
-	defer func() {
-		for _, ci := range h {
-			ci.dbCursor.Close()
+	require.Len(t, dt.files, 3)
+	want := map[string]map[string]string{}
+	for k, v := range model {
+		if want[k[:2]] == nil {
+			want[k[:2]] = map[string]string{}
 		}
-	}()
-	inRange := func([]byte) bool { return true }
-	require.NoError(dt.pushDBCursors(&h, roTx, nil, inRange))
-	require.Equal(1, h.Len(), "one cursor for the one step holding rows")
+		want[k[:2]][k] = v
+	}
+	type row struct{ prefix, k, v []byte }
+	var rows []row
+	for addr := range byte(33) { // 0, 31 and 32 are outside of the written range
+		prefix := []byte{addr, 0}
+		tx := &cursorCountingTx{Tx: tx}
+		var keys [][]byte
+		require.NoError(t, dt.debugIteratePrefixLatest(prefix, ram.Iter(), func(k, v []byte) (bool, error) {
+			keys = append(keys, k)
+			rows = append(rows, row{prefix, k, v})
+			return true, nil
+		}, tx))
+		require.True(t, slices.IsSortedFunc(keys, bytes.Compare))
+		if len(want[string(prefix)]) == 0 {
+			require.Equal(t, 1, tx.cursors, "prefix %x: a step without rows must not open a cursor", prefix)
+		}
+	}
+	got := map[string]map[string]string{}
+	for _, r := range rows { // read after all walks: later seeks must not overwrite earlier rows
+		if got[string(r.prefix)] == nil {
+			got[string(r.prefix)] = map[string]string{}
+		}
+		require.NotContains(t, got[string(r.prefix)], string(r.k))
+		got[string(r.prefix)][string(r.k)] = string(r.v)
+	}
+	require.Equal(t, want, got)
+}
 
-	item := heap.Pop(&h).(*CursorItem)
-	require.Equal(first[:], item.key)
-	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
+type cursorCountingTx struct {
+	kv.Tx
+	cursors int
+}
 
-	require.NoError(item.advanceDB(&h, inRange))
-	require.Equal(1, h.Len(), "the advance must carry the same stamp to the next key")
-
-	item = heap.Pop(&h).(*CursorItem)
-	require.Equal(second[:], item.key)
-	require.Equal(straddledStep.LastTxNum(stepSize), item.endTxNum)
+func (tx *cursorCountingTx) Cursor(table string) (kv.Cursor, error) {
+	tx.cursors++
+	return tx.Tx.Cursor(table)
 }

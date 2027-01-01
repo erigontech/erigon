@@ -167,6 +167,10 @@ func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
 
 			cfg.blobDownloader.Start()
 			require.Equal(t, tc.wantStart, cfg.blobDownloader.Running())
+			require.NoError(t, cfg.Close())
+			require.False(t, cfg.blobDownloader.Running())
+			cfg.blobDownloader.Start()
+			require.False(t, cfg.blobDownloader.Running())
 		})
 	}
 }

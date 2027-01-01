@@ -430,18 +430,21 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	if e.cfg == nil {
 		return errors.New("execution requests are not part of this fork")
 	}
-	if !e.isHeze() {
-		// Heze always sends these fields, so an empty or null one also means requests of another fork.
-		var pq struct {
-			Validator jsonPresence `json:"validator_pq_registrations"`
-			Builder   jsonPresence `json:"builder_pq_registrations"`
-		}
-		if err := json.Unmarshal(b, &pq); err != nil {
-			return err
-		}
-		if pq.Validator || pq.Builder {
-			return errors.New("pq registration execution requests before heze")
-		}
+	var present struct {
+		Deposits                 jsonPresence `json:"deposits"`
+		Withdrawals              jsonPresence `json:"withdrawals"`
+		Consolidations           jsonPresence `json:"consolidations"`
+		BuilderDeposits          jsonPresence `json:"builder_deposits"`
+		BuilderExits             jsonPresence `json:"builder_exits"`
+		ValidatorPQRegistrations jsonPresence `json:"validator_pq_registrations"`
+		BuilderPQRegistrations   jsonPresence `json:"builder_pq_registrations"`
+	}
+	if err := json.Unmarshal(b, &present); err != nil {
+		return err
+	}
+	// Heze always sends these fields, so an empty or null one also means requests of another fork.
+	if !e.isHeze() && bool(present.ValidatorPQRegistrations || present.BuilderPQRegistrations) {
+		return errors.New("pq registration execution requests before heze")
 	}
 	e.ensureLists()
 	newDeposits := solid.NewStaticListSSZ[*solid.DepositRequest](int(e.cfg.MaxDepositRequestsPerPayload), solid.SizeDepositRequest)
@@ -449,8 +452,6 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 	newConsolidations := solid.NewStaticListSSZ[*solid.ConsolidationRequest](int(e.cfg.MaxConsolidationRequestsPerPayload), solid.SizeConsolidationRequest)
 	newBuilderDeposits := solid.NewStaticListSSZ[*solid.BuilderDepositRequest](int(e.cfg.MaxBuilderDepositRequestsPerPayload), solid.SizeBuilderDepositRequest)
 	newBuilderExits := solid.NewStaticListSSZ[*solid.BuilderExitRequest](int(e.cfg.MaxBuilderExitRequestsPerPayload), solid.SizeBuilderExitRequest)
-	newValidatorPQRegistrations := newValidatorPQRegistrationRequests(e.cfg)
-	newBuilderPQRegistrations := newBuilderPQRegistrationRequests(e.cfg)
 	if e.effectiveVersion() >= clparams.GloasVersion {
 		newDeposits = solid.NewStaticProgressiveListSSZWithDecodeLimit[*solid.DepositRequest](progressiveRequestDecodeLimit(solid.SizeDepositRequest), solid.SizeDepositRequest)
 		newWithdrawals = solid.NewStaticProgressiveListSSZ[*solid.WithdrawalRequest](limitToInt(e.cfg.MaxWithdrawalRequestsPerPayload), solid.SizeWithdrawalRequest)
@@ -474,19 +475,39 @@ func (e *ExecutionRequests) UnmarshalJSON(b []byte) error {
 		BuilderDeposits: newBuilderDeposits,
 		BuilderExits:    newBuilderExits,
 
-		ValidatorPQRegistrations: newValidatorPQRegistrations,
-		BuilderPQRegistrations:   newBuilderPQRegistrations,
+		ValidatorPQRegistrations: newValidatorPQRegistrationRequests(e.cfg),
+		BuilderPQRegistrations:   newBuilderPQRegistrationRequests(e.cfg),
 	}
 	if err := json.Unmarshal(b, &c); err != nil {
 		return err
+	}
+	// Before Gloas a null list is empty: relays that use go-eth2-client encode a nil list as null.
+	rejectNull := e.effectiveVersion() >= clparams.GloasVersion
+	for _, list := range []struct {
+		name    string
+		present jsonPresence
+		isNull  bool
+	}{
+		{"deposits", present.Deposits, c.Deposits == nil},
+		{"withdrawals", present.Withdrawals, c.Withdrawals == nil},
+		{"consolidations", present.Consolidations, c.Consolidations == nil},
+		{"builder_deposits", present.BuilderDeposits, c.BuilderDeposits == nil},
+		{"builder_exits", present.BuilderExits, c.BuilderExits == nil},
+		{"validator_pq_registrations", present.ValidatorPQRegistrations, c.ValidatorPQRegistrations == nil},
+		{"builder_pq_registrations", present.BuilderPQRegistrations, c.BuilderPQRegistrations == nil},
+	}[:e.width()] {
+		if !list.present {
+			return fmt.Errorf("%s execution requests: %s is missing", e.effectiveVersion(), list.name)
+		}
+		if rejectNull && list.isNull {
+			return fmt.Errorf("%s execution requests: %s is null", e.effectiveVersion(), list.name)
+		}
 	}
 	c.Deposits = coalesceExecutionRequestList(c.Deposits, newDeposits)
 	c.Withdrawals = coalesceExecutionRequestList(c.Withdrawals, newWithdrawals)
 	c.Consolidations = coalesceExecutionRequestList(c.Consolidations, newConsolidations)
 	c.BuilderDeposits = coalesceExecutionRequestList(c.BuilderDeposits, newBuilderDeposits)
 	c.BuilderExits = coalesceExecutionRequestList(c.BuilderExits, newBuilderExits)
-	c.ValidatorPQRegistrations = coalesceExecutionRequestList(c.ValidatorPQRegistrations, newValidatorPQRegistrations)
-	c.BuilderPQRegistrations = coalesceExecutionRequestList(c.BuilderPQRegistrations, newBuilderPQRegistrations)
 	if err := solid.RangeErr(c.Deposits, func(i int, request *solid.DepositRequest, _ int) error {
 		if request == nil {
 			return fmt.Errorf("deposit request %d is null", i)

@@ -153,9 +153,6 @@ var _ = (*AggregatorRoTx).CheckFilesDBGap
 // Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
 var _ = (*CursorItem).advanceDB
 
-// Coordinates.a_mid_step_end_straddles_its_step, Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, Coordinates.coverageOf
-var _ = (*CursorItem).setDBRow
-
 // Coordinates.reachOf
 var _ = (*DirtyFiles).EndTxNumMax
 

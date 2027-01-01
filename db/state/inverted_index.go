@@ -1218,6 +1218,9 @@ func (ii *InvertedIndex) collate(ctx context.Context, step kv.Step, roTx kv.Tx) 
 	if err != nil {
 		return InvertedIndexCollation{}, fmt.Errorf("create %s compressor: %w", ii.FilenameBase, err)
 	}
+	if ii.noFsync {
+		comp.DisableFsync()
+	}
 	coll.writer = seg.NewWriter(comp, ii.Compression)
 
 	// Standalone InvertedIndex never emits v4 tails under the current

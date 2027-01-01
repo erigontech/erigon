@@ -149,9 +149,15 @@ func TestTopicsFromModel(t *testing.T) {
 		t.Fatal("unexpected topic shape")
 	}
 
-	_, err = topicsFromModel([][]string{{"not-hex"}})
-	if err == nil {
-		t.Fatal("expected error for invalid topic")
+	if topics[0][0] != common.HexToHash(validTopic) {
+		t.Fatal("unexpected topic value")
+	}
+
+	for _, invalid := range []string{"not-hex", "0xff" + validTopic[2:], validTopic[:64], validTopic[2:], "0x", ""} {
+		_, err = topicsFromModel([][]string{{invalid}})
+		if err == nil {
+			t.Fatalf("expected error for invalid topic %q", invalid)
+		}
 	}
 }
 
@@ -440,6 +446,10 @@ func (m *mockGraphQLAPI) MaxPriorityFeePerGas(_ context.Context) (string, error)
 func (m *mockGraphQLAPI) GetLogs(_ context.Context, crit filters.FilterCriteria) (types.Logs, error) {
 	m.getLogsCrit = crit
 	return m.getLogsResult, m.getLogsErr
+}
+
+func (m *mockGraphQLAPI) Syncing(_ context.Context) (*jsonrpc.GraphQLSyncState, error) {
+	return nil, nil
 }
 
 func (m *mockGraphQLAPI) GetPendingTransactions(_ context.Context) ([]types.Transaction, error) {
@@ -994,8 +1004,8 @@ func TestQueryResolver_PendingTransactionFields(t *testing.T) {
 		"maxPriorityFeePerGas":null,"inputData":"0x","accessList":null,"block":null,"index":null,"status":null,"gasUsed":null,
 		"cumulativeGasUsed":null,"effectiveGasPrice":null,"createdContract":null,"logs":null}`), got)
 
-	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas from{address} accessList{address}`)
-	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2",
+	got, _ = query(setCode, `type gasPrice maxFeePerGas maxPriorityFeePerGas effectiveTip from{address} accessList{address}`)
+	require.JSONEq(t, want(`{"type":"0x4","gasPrice":"0x64","maxFeePerGas":"0x64","maxPriorityFeePerGas":"0x2","effectiveTip":null,
 		"from":{"address":"`+sender+`"},"accessList":[]}`), got)
 
 	frame := &types.FrameTransaction{ChainID: *uint256.NewInt(1337), SenderAddress: common.Address{0x02}, Frames: []types.Frame{{}}}

@@ -55,14 +55,14 @@ const hashBatch = 64
 // keccak.SumMany256 call.
 func hashFeedBatch(items []feedEntry) {
 	var (
-		hashes         [2 * hashBatch]common.Hash
-		misses         [2 * hashBatch][]byte
-		missAt         [2 * hashBatch]int
-		missHashes     [2 * hashBatch][32]byte
-		addrAt, slotAt [hashBatch]int
-		n, m           int
+		hashes     [2 * hashBatch]common.Hash
+		misses     [2 * hashBatch][]byte
+		missAt     [2 * hashBatch]int
+		missHashes [2 * hashBatch][32]byte
+		offsets    [hashBatch + 1]int
+		n, m       int
 	)
-	hash := func(d []byte) int {
+	hash := func(d []byte) {
 		if h, ok := crypto.Keccak256Cached(d); ok {
 			hashes[n] = h
 		} else {
@@ -70,29 +70,26 @@ func hashFeedBatch(items []feedEntry) {
 			m++
 		}
 		n++
-		return n - 1
 	}
 	for i := range items {
 		key := common.ToBytesZeroCopy(items[i].plainKey)
-		addrAt[i] = hash(key[:min(len(key), length.Addr)])
+		hash(key[:min(len(key), length.Addr)])
 		if len(key) > length.Addr {
-			slotAt[i] = hash(key[length.Addr:])
+			hash(key[length.Addr:])
 		}
+		offsets[i+1] = 64 * n
 	}
 	keccak.SumMany256(misses[:m], missHashes[:m])
 	for j := range m {
 		hashes[missAt[j]] = missHashes[j]
 		crypto.Keccak256CachePut(misses[j], missHashes[j])
 	}
+	paths := make([]byte, 64*n)
+	for j := range n {
+		nibbles.Expand(hashes[j][:], paths[64*j:])
+	}
 	for i := range items {
-		if len(items[i].plainKey) <= length.Addr {
-			items[i].hashedKey = make([]byte, 64)
-			nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
-			continue
-		}
-		items[i].hashedKey = make([]byte, 128)
-		nibbles.Expand(hashes[addrAt[i]][:], items[i].hashedKey)
-		nibbles.Expand(hashes[slotAt[i]][:], items[i].hashedKey[64:])
+		items[i].hashedKey = paths[offsets[i]:offsets[i+1]:offsets[i+1]]
 	}
 }
 
@@ -134,12 +131,23 @@ func partitionFeed(items []feedEntry, workers int) ([]storageTask, []accountEntr
 		slices.SortFunc(bucket, compareFeed)
 		storage[b], accounts[b], errs[b] = partitionSorted(bucket)
 	})
-	for _, err := range &errs {
+	offset := 0
+	for b, err := range &errs {
 		if err != nil {
 			return nil, nil, 0, err
 		}
+		offsetStorage(accounts[b], offset)
+		offset += len(storage[b])
 	}
 	return slices.Concat(storage[:]...), slices.Concat(accounts[:]...), len(items), nil
+}
+
+func offsetStorage(accounts []accountEntry, offset int) {
+	for i := range accounts {
+		if accounts[i].storageIndex >= 0 {
+			accounts[i].storageIndex += offset
+		}
+	}
 }
 
 func partitionUpdates(ctx context.Context, updates *commitment.Updates, workers int, sorted func([]feedEntry) error) ([]storageTask, []accountEntry, int, error) {
@@ -172,21 +180,27 @@ func partitionUpdates(ctx context.Context, updates *commitment.Updates, workers 
 }
 
 func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTask, []accountEntry) {
+	if len(feed) == 0 {
+		return nil, nil
+	}
 	if workers <= 0 {
 		workers = runtime.GOMAXPROCS(0)
 	}
 	bounds := bucketBy(feed, func(a *commitment.FeedAccount) int { return int(a.Hash[0]) })
 	var storage [256][]storageTask
-	var accounts [256][]accountEntry
+	accounts := make([]accountEntry, len(feed))
 	parallelFor(256, workers, 1, func(b int) {
 		bucket := feed[bounds[b]:bounds[b+1]]
 		if len(bucket) == 0 {
 			return
 		}
 		slices.SortFunc(bucket, func(x, y commitment.FeedAccount) int { return bytes.Compare(x.Hash[:], y.Hash[:]) })
-		keys := len(bucket)
+		keys, tasks := len(bucket), 0
 		for i := range bucket {
 			keys += len(bucket[i].Slots)
+			if u := bucket[i].Update; len(bucket[i].Slots) != 0 || u != nil && (u.Deleted() || u.DeleteStorageSubtree) {
+				tasks++
+			}
 		}
 		nibs := make([]byte, 64*keys)
 		entries := make([]storageEntry, keys-len(bucket))
@@ -196,10 +210,13 @@ func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTas
 			nibbles.Expand(hash[:], out)
 			return out
 		}
-		p := &partitioner{accounts: make([]accountEntry, len(bucket))}
+		p := &partitioner{
+			accounts: accounts[bounds[b]:bounds[b+1]:bounds[b+1]],
+			storage:  make([]storageTask, 0, tasks),
+		}
 		for i := range bucket {
 			fa := &bucket[i]
-			p.accounts[i] = accountEntry{hashedKey: expand(&fa.Hash), update: fa.Update, storageDirty: len(fa.Slots) != 0}
+			p.accounts[i] = accountEntry{hashedKey: expand(&fa.Hash), update: fa.Update, storageIndex: -1}
 			if len(fa.Slots) == 0 {
 				continue
 			}
@@ -210,9 +227,17 @@ func partitionAccounts(feed []commitment.FeedAccount, workers int) ([]storageTas
 				v := fa.Slots[j].Value
 				task.entries[j] = storageEntry{path: expand(&fa.Slots[j].Hash), value: v, deleted: len(v) == 0}
 			}
+			p.accounts[i].storageIndex = len(p.storage)
 			p.storage = append(p.storage, task)
 		}
-		storage[b], accounts[b] = p.done()
+		storage[b], _ = p.done()
 	})
-	return slices.Concat(storage[:]...), slices.Concat(accounts[:]...)
+	offset := 0
+	for b := range storage {
+		if len(storage[b]) > 0 {
+			offsetStorage(accounts[bounds[b]:bounds[b+1]], offset)
+			offset += len(storage[b])
+		}
+	}
+	return slices.Concat(storage[:]...), accounts
 }

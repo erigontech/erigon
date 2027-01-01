@@ -5,6 +5,7 @@ participants:
     cl_type: caplin
     cl_image: test/erigon:current
     cl_log_level: "debug"
+    cl_extra_params: ["--beacon.api.vhosts=cl-1-caplin-erigon"]
     use_separate_vc: true
     vc_type: lighthouse
     vc_image: sigp/lighthouse:v8.1.3

@@ -2041,6 +2041,191 @@ func TestRangeAsOf_ValuesMatchHistorySeek(t *testing.T) {
 	})
 }
 
+func TestHistoryRange_DBPrefixKeys(t *testing.T) {
+	db, h := filledHistoryValues(t, false, map[string][]upd{
+		"\x01":         {{txNum: 1}},
+		"\x01\x00":     {{txNum: 2}},
+		"\x01\x00\x03": {{txNum: 3}},
+		"\xff":         {{txNum: 1}},
+		"\xff\x00":     {{txNum: 4}},
+	})
+	hc := h.beginForTests()
+	defer hc.Close()
+	tx := beginRo(t, db)
+	want := [][]byte{{1, 0}, {1, 0, 3}, {0xff, 0}}
+	t.Run("HistoryRange", func(t *testing.T) {
+		it, err := hc.HistoryRange(2, 5, order.Asc, kv.Unlim, tx)
+		require.NoError(t, err)
+		defer it.Close()
+		keys, _, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, want, keys)
+	})
+	t.Run("RangeAsOf", func(t *testing.T) {
+		it, err := hc.RangeAsOf(t.Context(), 2, nil, nil, order.Asc, kv.Unlim, tx)
+		require.NoError(t, err)
+		defer it.Close()
+		keys, _, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, want, keys)
+	})
+}
+
+func TestHistoryRange_DBCarryAtZero(t *testing.T) {
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"\x01\xff": {{txNum: 1}},
+		"\x02\x00": {{txNum: 0}},
+		"\x03\xff": {{txNum: 0}},
+		"\x04\x00": {{txNum: 0}},
+	})
+	hc := h.beginForTests()
+	defer hc.Close()
+	tx := beginRo(t, db)
+	it, err := hc.HistoryRange(0, 1, order.Asc, kv.Unlim, tx)
+	require.NoError(t, err)
+	defer it.Close()
+	keys, _, err := stream.ToArrayKV(it)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{{2, 0}, {3, 0xff}, {4, 0}}, keys)
+
+	nums, err := hc.HistoryKeyTxNumRange(0, 1, order.Asc, kv.Unlim, tx)
+	require.NoError(t, err)
+	require.Equal(t, []string{"0200:0", "03ff:0", "0400:0"}, collectKeyTxNumRange(t, nums))
+
+	asOf, err := hc.RangeAsOf(t.Context(), 0, nil, nil, order.Asc, kv.Unlim, tx)
+	require.NoError(t, err)
+	defer asOf.Close()
+	keys, _, err = stream.ToArrayKV(asOf)
+	require.NoError(t, err)
+	require.Equal(t, [][]byte{{1, 0xff}, {2, 0}, {3, 0xff}, {4, 0}}, keys)
+}
+
+func TestHistoryRange_DBKeyWidths(t *testing.T) {
+	for _, width := range []int{length.Addr, length.Addr + length.Hash} {
+		t.Run(fmt.Sprint(width), func(t *testing.T) {
+			a, b, c := strings.Repeat("a", width), strings.Repeat("b", width), strings.Repeat("c", width)
+			db, h := filledHistoryValues(t, true, map[string][]upd{
+				a: {{txNum: 1}},
+				b: {{txNum: 1}, {txNum: 3, value: []byte("x")}},
+				c: {{txNum: 1}, {txNum: 4, value: []byte("y")}},
+			})
+			hc := h.beginForTests()
+			defer hc.Close()
+			tx := beginRo(t, db)
+			check := func(it stream.KV, err error) {
+				t.Helper()
+				require.NoError(t, err)
+				defer it.Close()
+				keys, values, err := stream.ToArrayKV(it)
+				require.NoError(t, err)
+				require.Equal(t, [][]byte{[]byte(b), []byte(c)}, keys)
+				require.Equal(t, [][]byte{[]byte("x"), []byte("y")}, values)
+			}
+			check(hc.HistoryRange(2, 5, order.Asc, kv.Unlim, tx))
+			check(hc.RangeAsOf(t.Context(), 2, nil, nil, order.Asc, kv.Unlim, tx))
+		})
+	}
+}
+
+func TestHistoryRange_DBCarry(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			db, h := filledHistoryValues(t, large, map[string][]upd{
+				"\x01\xff": {{txNum: 1}, {txNum: 3, value: []byte("a")}},
+				"\x02\x00": {{txNum: 1}, {txNum: 2, value: []byte("b")}},
+				"\xff\xff": {{txNum: 4}},
+			})
+			hc := h.beginForTests()
+			defer hc.Close()
+			tx := beginRo(t, db)
+
+			for _, tc := range []struct {
+				to           int
+				keys, values [][]byte
+			}{
+				{4, [][]byte{{1, 0xff}, {2, 0}}, [][]byte{[]byte("a"), []byte("b")}},
+				{3, [][]byte{{2, 0}}, [][]byte{[]byte("b")}},
+			} {
+				t.Run(fmt.Sprintf("to=%d", tc.to), func(t *testing.T) {
+					it, err := hc.HistoryRange(2, tc.to, order.Asc, kv.Unlim, tx)
+					require.NoError(t, err)
+					defer it.Close()
+					keys, values, err := stream.ToArrayKV(it)
+					require.NoError(t, err)
+					require.Equal(t, tc.keys, keys)
+					require.Equal(t, tc.values, values)
+				})
+			}
+
+			it, err := hc.HistoryKeyTxNumRange(2, 3, order.Asc, kv.Unlim, tx)
+			require.NoError(t, err)
+			require.Equal(t, []string{"0200:2"}, collectKeyTxNumRange(t, it))
+		})
+	}
+}
+
+func TestRangeAsOf_DBLowerBoundInTxSuffix(t *testing.T) {
+	key := func(n uint64) string { return string(binary.BigEndian.AppendUint64([]byte{1}, n)) }
+	db, h := filledHistoryValues(t, false, map[string][]upd{
+		key(255): {{txNum: 1}},
+		"\x01":   {{txNum: 256}},
+		key(257): {{txNum: 3}},
+	})
+	hc := h.beginForTests()
+	defer hc.Close()
+	tx := beginRo(t, db)
+	for _, tc := range []struct {
+		start, from uint64
+		want        [][]byte
+	}{
+		{0, 255, [][]byte{[]byte(key(255)), []byte(key(257))}},
+		{0, 256, [][]byte{[]byte(key(257))}},
+		{2, 255, [][]byte{[]byte(key(257))}},
+	} {
+		t.Run(fmt.Sprintf("start=%d/from=%d", tc.start, tc.from), func(t *testing.T) {
+			it, err := hc.RangeAsOf(t.Context(), tc.start, []byte(key(tc.from)), nil, order.Asc, kv.Unlim, tx)
+			require.NoError(t, err)
+			defer it.Close()
+			keys, _, err := stream.ToArrayKV(it)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, keys)
+		})
+	}
+}
+
+func TestRangeAsOf_DBLowerBound(t *testing.T) {
+	for _, large := range []bool{false, true} {
+		t.Run(fmt.Sprintf("large=%t", large), func(t *testing.T) {
+			db, h := filledHistoryValues(t, large, map[string][]upd{
+				"\x01\xff": {{txNum: 1}, {txNum: 3, value: []byte("before")}},
+				"\x02\x00": {{txNum: 1}, {txNum: 3, value: []byte("after")}},
+			})
+			hc := h.beginForTests()
+			defer hc.Close()
+
+			tx := beginRo(t, db)
+			for _, tc := range []struct {
+				from         string
+				keys, values [][]byte
+			}{
+				{"\x01\xff", [][]byte{{1, 0xff}, {2, 0}}, [][]byte{[]byte("before"), []byte("after")}},
+				{"\x01\xff\x00", [][]byte{{2, 0}}, [][]byte{[]byte("after")}},
+				{"\x02\x00\x00", nil, nil},
+			} {
+				t.Run(fmt.Sprintf("from=%x", tc.from), func(t *testing.T) {
+					it, err := hc.RangeAsOf(t.Context(), 2, []byte(tc.from), nil, order.Asc, kv.Unlim, tx)
+					require.NoError(t, err)
+					defer it.Close()
+					keys, values, err := stream.ToArrayKV(it)
+					require.NoError(t, err)
+					require.Equal(t, tc.keys, keys)
+					require.Equal(t, tc.values, values)
+				})
+			}
+		})
+	}
+}
+
 // TestRangeAsOf_DBIteratorSkipsFileRange verifies that the DB iterator in
 // RangeAsOf does not read entries within the file range. After collating files,
 // we insert a fake DB-only key with a txNum inside the file range. Without the
@@ -2638,6 +2823,86 @@ func TestHistoryVOffsetV1Empty(t *testing.T) {
 	defer idx.Close()
 	_, ok := (&FilesItem{index: idx}).vOffset(0, 0, 5, []byte("aaa"))
 	require.False(t, ok)
+}
+
+func TestHistoryRangeAsOfFilesOwnsResults(t *testing.T) {
+	ctx := t.Context()
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}, {txNum: 5, value: []byte("first")}, {txNum: 17, value: []byte("later")}},
+		"b": {{txNum: 6}},
+		"c": {{txNum: 7}},
+		"d": {{txNum: 2}, {txNum: 8, value: []byte("last")}},
+	})
+	h.CompressorCfg = h.CompressorCfg.WithValuesOnCompressedPage(2)
+	h.HistoryValuesOnCompressedPage = 2
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	it := &HistoryRangeAsOfFiles{hc: hc, startTxNum: 5, orderAscend: order.Asc, limit: kv.Unlim, ctx: ctx}
+	require.NoError(t, it.init(hc.iit.files))
+	defer it.Close()
+
+	var keys, values [][]byte
+	for it.HasNext() {
+		key, value := it.nextKey, it.nextVal
+		k, v, err := it.Next()
+		require.NoError(t, err)
+		require.NotSame(t, &key[0], &k[0])
+		if len(value) > 0 {
+			require.NotSame(t, &value[0], &v[0])
+		}
+		keys = append(keys, k)
+		values = append(values, v)
+	}
+	require.Equal(t, [][]byte{[]byte("a"), []byte("b"), []byte("c"), []byte("d")}, keys)
+	require.Equal(t, [][]byte{[]byte("first"), {}, {}, []byte("last")}, values)
+}
+
+func TestRangeAsOf_FileUpperBound(t *testing.T) {
+	ctx := t.Context()
+	db, h := filledHistoryValues(t, true, map[string][]upd{
+		"a": {{txNum: 1}},
+		"b": {{txNum: 2}},
+		"c": {{txNum: 3}},
+		"d": {{txNum: 17}},
+	})
+	tx := beginRo(t, db)
+	for step := range kv.Step(2) {
+		require.NoError(t, h.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	hc := h.beginForTests()
+	defer hc.Close()
+	require.Len(t, hc.files, 2)
+	require.Len(t, hc.iit.files, 2)
+
+	t.Run("advance", func(t *testing.T) {
+		it := &HistoryRangeAsOfFiles{hc: hc, toPrefix: []byte("c"), orderAscend: order.Asc, limit: kv.Unlim, ctx: ctx}
+		require.NoError(t, it.init(hc.iit.files[:1]))
+		defer it.Close()
+		require.Len(t, it.h, 1)
+		g := it.h[0].g
+		keys, _, err := stream.ToArrayKV(it)
+		require.NoError(t, err)
+		require.Equal(t, [][]byte{[]byte("a"), []byte("b")}, keys)
+		require.True(t, g.HasNext(), "the excluded key's sequence must remain unread")
+	})
+
+	hc.files = hc.files[:1]
+	for _, to := range []string{"d", "cz"} {
+		t.Run("seek/"+to, func(t *testing.T) {
+			it, err := hc.RangeAsOf(ctx, 0, []byte("b"), []byte(to), order.Asc, kv.Unlim, tx)
+			require.NoError(t, err)
+			defer it.Close()
+			keys, _, err := stream.ToArrayKV(it)
+			require.NoError(t, err)
+			require.Equal(t, [][]byte{[]byte("b"), []byte("c")}, keys)
+		})
+	}
+	_, err := hc.RangeAsOf(ctx, 0, []byte("d"), nil, order.Asc, kv.Unlim, tx)
+	require.ErrorContains(t, err, "file found for [64]")
 }
 
 // The II and history file lists are chosen independently, so a positional .vi

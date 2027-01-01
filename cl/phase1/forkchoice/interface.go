@@ -108,15 +108,15 @@ type ForkChoiceStorageReader interface {
 	HasEnvelope(blockRoot common.Hash) bool
 	IsEnvelopeRejected(blockRoot common.Hash) bool
 	// GetGossipEnvelope returns a recent envelope that passed the gossip checks, stored or not, unless its payload
-	// is known to be invalid.
+	// is known to be invalid or builds on an invalid or rejected one.
 	GetGossipEnvelope(blockRoot common.Hash) (*cltypes.SignedExecutionPayloadEnvelope, bool)
 	IsBlockInvalid(blockRoot common.Hash) bool
 	// FailedStateTransition reports whether the block itself is invalid. Unlike IsBlockInvalid, it is false for a block
 	// that is invalid only because the EL rejected its payload, or because it is below the anchor or the pruned boundary.
 	FailedStateTransition(blockRoot common.Hash) bool
 	IsPayloadProcessed(blockRoot common.Hash) bool
-	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that is
-	// waiting for its block, its data columns, or a retry of its execution check or storage.
+	// [New in Gloas:EIP7732] HasPendingExecutionPayloadEnvelope reports an envelope that waits
+	// for another import try, for example until its block, state or data columns are available.
 	HasPendingExecutionPayloadEnvelope(blockRoot common.Hash) bool
 	// [New in Gloas:EIP7732] ExecutionPayloadApplyInFlight reports an envelope held for import or past its signature
 	// check with the apply still running.

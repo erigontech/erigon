@@ -274,22 +274,16 @@ func BuildTorrentFilesIfNeed(ctx context.Context, dirs datadir.Dirs, torrentFile
 		})
 	}
 
-Loop:
-	for int(i.Load()) < len(files) {
+	waitErr := make(chan error, 1)
+	go func() { waitErr <- g.Wait() }()
+	for {
 		select {
-		case <-ctx.Done():
-			break Loop // g.Wait() will return right error
+		case err := <-waitErr:
+			return int(createdAmount.Load()), err
 		case <-logEvery.C:
-			if int(i.Load()) == len(files) {
-				break Loop
-			}
 			log.Info("[snapshots] Creating .torrent files", "progress", fmt.Sprintf("%d/%d", i.Load(), len(files)))
 		}
 	}
-	if err := g.Wait(); err != nil {
-		return int(createdAmount.Load()), err
-	}
-	return int(createdAmount.Load()), nil
 }
 
 func AllTorrentPaths(dirs datadir.Dirs) ([]string, error) {

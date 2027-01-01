@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"io/fs"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -364,6 +365,25 @@ func New(
 		}
 	}
 
+	blobsFromSlot := caplinConfig.Retention.Sidecars.Slot
+	embeddedCaplin := config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || caplinConfig.IsDevnet())
+	if embeddedCaplin {
+		beaconCfg := devnetBeacon
+		if beaconCfg == nil {
+			_, beaconCfg = clparams.GetConfigsByNetwork(clparams.NetworkType(config.NetworkID))
+		}
+		chain := config.Snapshot.ChainName
+		if config.GenesisFromFile {
+			chain = ""
+		}
+		var err error
+		blobsFromSlot, err = caplin1.ResolveCaplinRetention(ctx, stack.Config().Dirs, chain, &caplinConfig, beaconCfg, false, logger)
+		if err != nil {
+			return nil, fmt.Errorf("resolve Caplin retention: %w", err)
+		}
+		config.CaplinConfig.Retention = caplinConfig.Retention
+	}
+
 	options := newOptions{}
 	for _, opt := range opts {
 		opt(&options)
@@ -438,7 +458,7 @@ func New(
 			return err
 		}
 
-		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, caplinConfig.Retention.Sidecars.Slot); err != nil {
+		if err := rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, blobsFromSlot); err != nil {
 			return err
 		}
 
@@ -1926,13 +1946,13 @@ func New(
 	)
 	backend.engineBackendRPC = engineBackendRPC
 	// If we choose not to run a consensus layer, run our embedded.
-	if config.InternalCL && (clparams.EmbeddedSupported(config.NetworkID) || config.CaplinConfig.IsDevnet()) {
-		config.CaplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
-		config.CaplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
+	if embeddedCaplin {
+		caplinConfig.NetworkId = clparams.NetworkType(config.NetworkID)
+		caplinConfig.LoopBlockLimit = uint64(config.LoopBlockLimit)
 		// Install the SetHead WS-window cap. Below this depth, peers
 		// aren't required to serve the data and Caplin can't reanchor
 		// via restart. See docs/plans/20260609-mode-b-cl-rewind-gap.md.
-		if _, beaconCfg := clparams.GetConfigsByNetwork(config.CaplinConfig.NetworkId); beaconCfg != nil {
+		if _, beaconCfg := clparams.GetConfigsByNetwork(caplinConfig.NetworkId); beaconCfg != nil {
 			wsBlocks := beaconCfg.MinEpochsForBlockRequests() * beaconCfg.SlotsPerEpoch
 			backend.execModule.SetSetHeadMaxDepthBlocks(wsBlocks)
 			logger.Info("[caplin-component] SetHead depth capped at WS window",
@@ -1944,7 +1964,7 @@ func New(
 		// a bug to fix, not a depth to refuse. Running with the cap off
 		// to observe actual behaviour under randomized depths.
 		backend.execModule.SetSetHeadMaxModeBGapBlocks(0)
-		if config.CaplinConfig.EnableEngineAPI {
+		if caplinConfig.EnableEngineAPI {
 			executionEngine, err = executionclient.NewExecutionClientEngineLocal(
 				engineBackendRPC,
 				chainreader.NewChainReaderEth1(chainConfig, backend.execModule, config.FcuTimeout),
@@ -2038,7 +2058,7 @@ func New(
 		backend.caplinNetwork = caplinNetwork
 		backend.caplinLaunchBuilder = func(_ *chain.Config) caplincomp.LaunchFn {
 			return func(launchCtx context.Context) error {
-				return caplin1.RunCaplinService(launchCtx, executionEngine, config.CaplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter, execReady, localBlockTipFn, caplinNetwork)
+				return caplin1.RunCaplinService(launchCtx, executionEngine, caplinConfig, dirs, eth1Getter, backend.downloaderClient, creds, segmentsBuildLimiter, execReady, localBlockTipFn, caplinNetwork)
 			}
 		}
 		launchCaplin := backend.caplinLaunchBuilder(chainConfig)
@@ -2051,11 +2071,7 @@ func New(
 		// Start embedded dev validator if configured.
 		if caplinConfig.DevValidatorSeed != "" {
 			go func() {
-				beaconAddr := caplinConfig.BeaconAPIRouter.Address
-				if beaconAddr == "" {
-					beaconAddr = "127.0.0.1:5555"
-				}
-				beaconURL := fmt.Sprintf("http://%s", beaconAddr)
+				beaconURL := devBeaconURL(caplinConfig.BeaconAPIRouter.Address, caplinConfig.BeaconAPIRouter.Protocol)
 				validatorCount := caplinConfig.DevValidatorCount
 				if validatorCount == 0 {
 					validatorCount = 64
@@ -3263,4 +3279,18 @@ func (s *Ethereum) produceRefillRange(ctx context.Context, e flow.RangeRefillNee
 	if err := stagedsync.ProduceCustomTraceRange(ctx, cfg, fromBlock, toBlock, logger); err != nil {
 		logger.Error("[storage] refill: producing the range failed; the types stay short until it is asked again", "err", err, "types", types)
 	}
+}
+
+func devBeaconURL(addr, protocol string) string {
+	if addr == "" {
+		addr = ":5555"
+	}
+	if host, port, err := net.SplitHostPort(addr); err == nil && host == "" {
+		host = "127.0.0.1"
+		if protocol == "tcp6" {
+			host = "::1"
+		}
+		addr = net.JoinHostPort(host, port)
+	}
+	return "http://" + addr
 }

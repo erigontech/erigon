@@ -1177,7 +1177,7 @@ var (
 	}
 	BeaconApiIdleTimeoutFlag = cli.Uint64Flag{
 		Name:  "beacon.api.idle.timeout",
-		Usage: "Sets the seconds for a write time out in the beacon api",
+		Usage: "Beacon API idle timeout in seconds",
 		Value: 25,
 	}
 	BeaconApiAddrFlag = cli.StringFlag{
@@ -1197,7 +1197,7 @@ var (
 	}
 	CaplinPruneModeFlag = cli.StringFlag{
 		Name:  "caplin.prune.mode",
-		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal (default) keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal.",
+		Usage: "archive keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. minimal keeps the chain's serving windows. pruned applies the other --caplin.prune.* flags to minimal. Embedded Caplin saves the setting in caplin/retention.json and reuses it on restart. Only --caplin.prune.* flags can reduce retention. To keep more history, use a new data directory. In an older data directory without a setting, only --caplin.prune.* flags save one.",
 	}
 	CaplinPruneDistanceFlag = cli.StringFlag{
 		Name:  "caplin.prune.distance",
@@ -1223,12 +1223,12 @@ var (
 	}
 	CaplinArchiveBlobsFlag = cli.BoolFlag{
 		Name:  "caplin.blobs-archive",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Archive blobs and beacon blocks. Changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=keep-all) Backfill and keep all blobs and all beacon blocks. To switch from a stored bounded archive to a full blob archive, use a new data directory. Caplin requests missing blobs from --caplin.blobs-backfill-endpoint and peers. For slots older than the serving window, use an archive-capable endpoint.",
 		Value: false,
 	}
 	CaplinArchiveBlobsFromSlotFlag = cli.Uint64Flag{
 		Name:  "caplin.blobs-archive-from-slot",
-		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot (implies --caplin.blobs-archive); also archives blocks, so every beacon block since genesis is downloaded and kept and only blob sidecars are bounded; first sync filters snapshots by slot and spec serving window; with --caplin.custom-config or --caplin.custom-genesis downloads all, then prunes; newest blob snapshot always kept; 0 keeps all since Deneb; changing an existing datadir from a bounded archive to plain --caplin.blobs-archive, or removing the bound, does not download dropped blob snapshots again: the backfill tries to fetch that history from --caplin.blobs-backfill-endpoint and peers, and slots older than the blob retention window need an archive-capable endpoint",
+		Usage: "(DEPRECATED: Use --caplin.prune.distance=keep-all --caplin.prune.sidecars=from:<slot>) Keep blob sidecars from this beacon slot and all beacon blocks. This implies --caplin.blobs-archive. 0 keeps all blobs since Deneb. First sync filters snapshots by slot and serving window. With --caplin.custom-config or --caplin.custom-genesis it downloads all snapshots and then prunes. It always keeps the newest blob snapshot. Omitting retention flags keeps the stored slot. To lower it or switch to a full blob archive, use a new data directory.",
 		Value: 0,
 	}
 	CaplinImmediateBlobBackfillFlag = cli.BoolFlag{
@@ -1252,7 +1252,7 @@ var (
 	}
 	CaplinColumnKeepSlotsFlag = cli.Uint64Flag{
 		Name:  "caplin.columns-keep-slots",
-		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to retain PeerDAS data column sidecars; 0 uses the chain's spec window (MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS * SLOTS_PER_EPOCH), increase for DA oracle or rollup nodes that need longer column history",
+		Usage: "(DEPRECATED: Omit for the column window or less. Above it, set --caplin.prune.sidecars to the larger of this count and the sidecar window. Add --caplin.prune.distance=keep-all above the block window) Number of slots to keep PeerDAS data column sidecars. With 0, keep the longer of the chain's column serving window and the sidecar distance. A nonzero value must be at least the stored sidecar distance.",
 		Value: 0,
 	}
 	CaplinDisableCheckpointSyncFlag = cli.BoolFlag{
@@ -1286,9 +1286,13 @@ var (
 		Usage: "set the cors' allow methods",
 		Value: []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 	}
+	BeaconApiVirtualHostsFlag = cli.StringSliceFlag{
+		Name:  "beacon.api.vhosts",
+		Usage: "additional exact Beacon API hostnames without ports or wildcards (any is a literal hostname)",
+	}
 	BeaconApiAllowOriginsFlag = cli.StringSliceFlag{
 		Name:  "beacon.api.cors.allow-origins",
-		Usage: "set the cors' allow origins",
+		Usage: "allowed Beacon API origins (cross-origin POST requires an exact origin)",
 		Value: []string{},
 	}
 	CaplinCustomConfigFlag = cli.StringFlag{
@@ -2034,6 +2038,7 @@ func setBeaconAPI(ctx *cli.Command, cfg *ethconfig.Config) error {
 	cfg.CaplinConfig.BeaconAPIRouter.WriteTimeout = time.Duration(ctx.Uint64(BeaconApiWriteTimeoutFlag.Name)) * time.Second
 	cfg.CaplinConfig.BeaconAPIRouter.IdleTimeout = time.Duration(ctx.Uint64(BeaconApiIdleTimeoutFlag.Name)) * time.Second
 	cfg.CaplinConfig.BeaconAPIRouter.AllowedMethods = ctx.StringSlice(BeaconApiAllowMethodsFlag.Name)
+	cfg.CaplinConfig.BeaconAPIRouter.VirtualHosts = ctx.StringSlice(BeaconApiVirtualHostsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.AllowedOrigins = ctx.StringSlice(BeaconApiAllowOriginsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.AllowCredentials = ctx.Bool(BeaconApiAllowCredentialsFlag.Name)
 	cfg.CaplinConfig.BeaconAPIRouter.PreserveGraffiti = ctx.Bool(BeaconApiPreserveGraffitiFlag.Name)
@@ -2061,23 +2066,23 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			cfg.CaplinConfig.CustomGenesisStatePath = ctx.String(CaplinCustomGenesisFlag.Name)
 		}
 	}
+	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
+		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
+	}
+
+	pruneSet := caplinPruneFlagsSet(ctx)
+	cfg.CaplinConfig.PruneFlagsSet = pruneSet && !cfg.CaplinConfig.EnableEngineAPI
 
 	// Caplin's block's backfilling is enabled if any of the following flags are set
 	if !cfg.CaplinConfig.EnableEngineAPI {
-		if caplinPruneFlagsSet(ctx) {
+		if pruneSet {
 			retention, err := caplinPruneRetention(ctx, cfg)
 			if err != nil {
 				Fatalf("%v", err)
 			}
 			cfg.CaplinConfig.Retention = retention
 		} else {
-			archiveBlobs := ctx.Bool(CaplinArchiveBlobsFlag.Name) || ctx.IsSet(CaplinArchiveBlobsFromSlotFlag.Name)
-			archiveStates := ctx.Bool(CaplinArchiveStatesFlag.Name)
-			cfg.CaplinConfig.Retention = clparams.CaplinRetention{
-				Blocks:   ctx.Bool(CaplinArchiveBlocksFlag.Name) || archiveStates || archiveBlobs,
-				States:   archiveStates,
-				Sidecars: clparams.CaplinFloor{Archive: archiveBlobs, Slot: ctx.Uint64(CaplinArchiveBlobsFromSlotFlag.Name)},
-			}
+			cfg.CaplinConfig.Retention = caplinArchiveRetention(ctx)
 		}
 		const maxStart uint64 = (math.MaxUint64/snaptype.CaplinMergeLimit - 1) * snaptype.CaplinMergeLimit
 		if cfg.CaplinConfig.Retention.Sidecars.Slot > maxStart {
@@ -2089,7 +2094,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 		}
 		cfg.CaplinConfig.BlobPruningDisabled = ctx.Bool(CaplinDisableBlobPruningFlag.Name)
 	} else {
-		if caplinPruneFlagsSet(ctx) {
+		if pruneSet {
 			log.Warn("Caplin's prune flags are ignored when engine API is enabled")
 		}
 		if ctx.IsSet(CaplinArchiveBlocksFlag.Name) {
@@ -2105,7 +2110,6 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 			log.Warn("Caplin still backfills one blob serving window when engine API is enabled")
 		}
 	}
-	warnDeprecatedCaplinRetentionFlags(ctx, cfg)
 
 	cfg.CaplinConfig.ImmediateBlobsBackfilling = ctx.Bool(CaplinImmediateBlobBackfillFlag.Name)
 	for i, endpoint := range ctx.StringSlice(CaplinBlobsBackfillEndpointFlag.Name) {
@@ -2120,6 +2124,7 @@ func setCaplin(ctx *cli.Command, cfg *ethconfig.Config) {
 	cfg.CaplinConfig.DisabledCheckpointSync = ctx.Bool(CaplinDisableCheckpointSyncFlag.Name)
 	cfg.CaplinConfig.ResumeMaxStalenessEpochs = ctx.Uint64(CaplinResumeMaxStalenessEpochsFlag.Name)
 	cfg.CaplinConfig.ColumnKeepSlots = ctx.Uint64(CaplinColumnKeepSlotsFlag.Name)
+	warnDeprecatedCaplinRetentionFlags(ctx, cfg)
 	// bunch of extra stuff
 	cfg.CaplinConfig.MevRelayUrl = ctx.String(CaplinMevRelayUrl.Name)
 	cfg.CaplinConfig.AllowPrivateBuilderURLs = ctx.Bool(CaplinAllowPrivateBuilderURLs.Name)
@@ -2259,11 +2264,7 @@ func warnLegacyCommitmentDatadir(dirs datadir.Dirs, chain string, logger log.Log
 		if snapshotListOverride {
 			logger.Warn("[commitment] the snapshot list override must be removed before moving this node to the v3 trie")
 		} else {
-			datadirArg := `"` + dirs.DataDir + `"`
-			if runtime.GOOS != "windows" {
-				datadirArg = dir.ShellQuote(dirs.DataDir)
-			}
-			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + datadirArg + " --chain=" + chain)
+			logger.Warn("[commitment] to move this node to the v3 trie: stop erigon, run the command at the end of this line, then start erigon with the same flags; it downloads the v3 snapshots and executes from them: erigon seg reset --datadir=" + dir.ShellArg(dirs.DataDir) + " --chain=" + chain)
 			logger.Warn("[commitment] `erigon seg reset` removes chaindata and the snapshot files that are not in the published snapshot list, which includes the legacy commitment files; add --dry-run to list them first")
 		}
 	}
@@ -2574,10 +2575,6 @@ func SetEthConfig(nodeCtx context.Context, ctx *cli.Command, nodeConfig *nodecfg
 		cfg.OverrideAmsterdamTime = &v
 	}
 	cfg.KeepStoredChainConfig = ctx.Bool(KeepStoredChainConfigFlag.Name)
-
-	if clparams.EmbeddedSupported(cfg.NetworkID) || cfg.CaplinConfig.IsDevnet() {
-		cfg.InternalCL = !ctx.Bool(ExternalConsensusFlag.Name)
-	}
 
 	if ctx.IsSet(TrustedSetupFile.Name) {
 		libkzg.SetTrustedSetupFilePath(ctx.String(TrustedSetupFile.Name))

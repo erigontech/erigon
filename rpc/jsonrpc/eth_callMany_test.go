@@ -213,6 +213,25 @@ func TestCallManySharesTheGasCapAcrossTheRequest(t *testing.T) {
 	}
 }
 
+// A transaction capped to a budget left below its intrinsic gas finds the budget used up, as in
+// debug_traceCallMany.
+func TestCallManyBudgetBelowIntrinsicGas(t *testing.T) {
+	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
+	api, _ := newCallManyApisForTest(m)
+	api.GasCap = 110_000 // 10,000 left for the second transaction
+	txIndex := -1
+	stateCtx := StateContext{BlockNumber: rpc.BlockNumberOrHashWithNumber(rpc.LatestBlockNumber), TransactionIndex: &txIndex}
+	burner := common.HexToAddress("0x00000000000000000000000000000000000000ac")
+	code := hexutil.Bytes(hexutil.MustDecode("0x5b600056"))
+	overrides := ethapi.StateOverrides{accounts.InternAddress(burner): {Code: &code}}
+	gas := hexutil.Uint64(100_000)
+	burn := ethapi.CallArgs{To: &burner, Gas: &gas}
+
+	_, err := api.CallMany(context.Background(), []Bundle{{Transactions: []ethapi.CallArgs{burn, burn}}}, stateCtx, &overrides, nil)
+	require.ErrorContains(t, err, "--rpc.gascap")
+	requireErrorCode(t, err, rpc.ErrCodeClientLimitExceeded)
+}
+
 func TestCallManyWithoutAGasCapRunsTheCalls(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	api, _ := newCallManyApisForTest(m)

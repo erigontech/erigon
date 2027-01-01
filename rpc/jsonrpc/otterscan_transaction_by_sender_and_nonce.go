@@ -43,31 +43,31 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	}
 	defer it.Close()
 
-	var prevTxNum, nextTxNum uint64
+	var prevTxnID, nextTxnID uint64
 	for i := 0; it.HasNext(); i++ {
-		txNum, err := it.Next()
+		txnID, err := it.Next()
 		if err != nil {
 			return nil, err
 		}
 
 		if i%4096 != 0 { // probe history periodically, not on every change
-			nextTxNum = txNum
+			nextTxnID = txnID
 			continue
 		}
 
-		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txNum)
+		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)
 		if err != nil {
 			log.Error("Unexpected error, couldn't find changeset", "txNum", i, "addr", addr)
 			return nil, err
 		}
 		if !ok {
-			err = fmt.Errorf("couldn't find history txNum=%v addr=%v", txNum, addr)
+			err = fmt.Errorf("couldn't find history txNum=%v addr=%v", txnID, addr)
 			log.Error("[rpc] Unexpected error", "err", err)
 			return nil, err
 		}
 
 		if len(v) == 0 { // creation, but maybe not our Incarnation
-			prevTxNum = txNum
+			prevTxnID = txnID
 			continue
 		}
 
@@ -78,20 +78,18 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 		if acc.Nonce > nonce {
 			break
 		}
-		prevTxNum = txNum
+		prevTxnID = txnID
 	}
 
 	var nonceTxnID uint64
 	var searchErr error
 
-	if nextTxNum == 0 {
-		nextTxNum = prevTxNum + 1
-	}
-	// Binary search in [prevTxNum, nextTxNum + 1] range; get first block where desired nonce appears
-	// can be replaced by full-scan over ttx.HistoryRange([prevTxNum, nextTxNum + 1])?
-	idx := sort.Search(int(nextTxNum-prevTxNum+1), func(i int) bool {
-		txNum := uint64(i) + prevTxNum
-		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txNum)
+	nextTxnID = max(nextTxnID, prevTxnID)
+	// Binary search in [prevTxnID, nextTxnID] range; get first block where desired nonce appears
+	// can be replaced by full-scan over ttx.HistoryRange([prevTxnID, nextTxnID])?
+	idx := sort.Search(int(nextTxnID-prevTxnID+1), func(i int) bool {
+		txnID := uint64(i) + prevTxnID
+		v, ok, err := tx.HistorySeek(kv.AccountsDomain, addr[:], txnID)
 		if err != nil {
 			log.Error("[rpc] Unexpected error, couldn't find changeset", "txNum", i, "addr", addr)
 			searchErr = err
@@ -101,7 +99,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 			return false
 		}
 		if len(v) == 0 {
-			nonceTxnID = max(nonceTxnID, txNum)
+			nonceTxnID = max(nonceTxnID, txnID)
 			return false
 		}
 
@@ -115,7 +113,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 		// previous history block contains the actual change; it may contain multiple
 		// nonce changes.
 		if acc.Nonce <= nonce {
-			nonceTxnID = max(nonceTxnID, txNum)
+			nonceTxnID = max(nonceTxnID, txnID)
 			return false
 		}
 		return true
@@ -132,7 +130,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("block not found by txNum=%d", nonceTxnID)
+		return nil, fmt.Errorf("block not found by txnID=%d", nonceTxnID)
 	}
 	minTxNum, err := api._txNumReader.Min(ctx, tx, bn)
 	if err != nil {
@@ -140,7 +138,7 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	}
 	txIndex := int(nonceTxnID) - int(minTxNum) - 1 /* system-tx */
 	if txIndex == -1 {
-		txIndex = (idx + int(prevTxNum)) - int(minTxNum) - 1
+		txIndex = (idx + int(prevTxnID)) - int(minTxNum) - 1
 	}
 	if err := api.checkPruneBlocks(ctx, tx, bn); err != nil {
 		return nil, err

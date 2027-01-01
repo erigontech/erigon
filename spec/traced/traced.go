@@ -1097,12 +1097,12 @@ var RawdbWriteRawBody = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalSlot].
 //
-// Code hash b5c8c20801c8779d; a test runs it.
+// Code hash b5c8c20801c8779d; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalSlot = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalSlot",
 	Hash:     "b5c8c20801c8779d",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -1118,12 +1118,12 @@ var SnapshotsyncCanonicalSlot = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Demote].
 //
-// Code hash 93177acdfc8b43b6; a test runs it.
+// Code hash 93177acdfc8b43b6; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalViewDemote = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Demote",
 	Hash:     "93177acdfc8b43b6",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Quorum_demote,
 	},
@@ -1140,12 +1140,12 @@ var SnapshotsyncCanonicalViewDemote = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.IsCanonical].
 //
-// Code hash 0a5dd3d6926791ff; a test runs it.
+// Code hash 0a5dd3d6926791ff; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalViewIsCanonical = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.IsCanonical",
 	Hash:     "0a5dd3d6926791ff",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -1165,12 +1165,12 @@ var SnapshotsyncCanonicalViewIsCanonical = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.CanonicalView.Observe].
 //
-// Code hash adbb9757d244a019; a test runs it.
+// Code hash adbb9757d244a019; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalViewObserve = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.Observe",
 	Hash:     "adbb9757d244a019",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -1185,12 +1185,12 @@ var SnapshotsyncCanonicalViewObserve = Translation{
 // Rules carried:
 //   - Quorum.floorFor, in spec/lean/Archival/Quorum.lean
 //
-// Code hash 9997002279263c2a; a test runs it.
+// Code hash 9997002279263c2a; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalViewQuorum = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "CanonicalView.quorum",
 	Hash:     "9997002279263c2a",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Quorum_floorFor,
 	},
@@ -1204,12 +1204,12 @@ var SnapshotsyncCanonicalViewQuorum = Translation{
 //   - Lookup.placing_is_idempotent, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_offer_does_not_depend_on_the_spelling, in spec/lean/Archival/Lookup.lean
 //
-// Code hash c7e0a83a21519798; a test runs it.
+// Code hash c7e0a83a21519798; the profile that produced this record does not describe it.
 var SnapshotsyncCanonicalName = Translation{
 	File:     "db/snapshotsync/canonical_view.go",
 	Decl:     "canonicalName",
 	Hash:     "c7e0a83a21519798",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -1554,12 +1554,12 @@ var FreezeblocksDumpRange = Translation{
 // Rules carried:
 //   - Ownership.builder_may_not_establish_published, in spec/lean/Archival/Ownership.lean
 //
-// Code hash 259d57cce3b40849; a test runs it.
+// Code hash fc61d103d3ef9f58; the profile that produced this record does not describe it.
 var SnapshotsyncMergerMergeInView = Translation{
 	File:     "db/snapshotsync/merger.go",
 	Decl:     "Merger.mergeInView",
-	Hash:     "259d57cce3b40849",
-	Evidence: "exercised",
+	Hash:     "fc61d103d3ef9f58",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Ownership_builder_may_not_establish_published,
 	},
@@ -1576,12 +1576,12 @@ var SnapshotsyncMergerMergeInView = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.NewPruneKeeper].
 //
-// Code hash 4c21e8a5dc8409ab; a test runs it.
+// Code hash 4c21e8a5dc8409ab; the profile that produced this record does not describe it.
 var SnapshotsyncNewPruneKeeper = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "NewPruneKeeper",
 	Hash:     "4c21e8a5dc8409ab",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1626,12 +1626,12 @@ var SnapshotsyncPruneKeeper = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.PruneKeeper.Keeps].
 //
-// Code hash 9dc5c8408760fc5a; a test runs it.
+// Code hash 9dc5c8408760fc5a; the profile that produced this record does not describe it.
 var SnapshotsyncPruneKeeperKeeps = Translation{
 	File:     "db/snapshotsync/preverified_filter.go",
 	Decl:     "PruneKeeper.Keeps",
 	Hash:     "9dc5c8408760fc5a",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Retention_a_consumer_fetches_nothing_below_its_frontier,
 		Retention_an_offer_does_not_widen_read_retention,
@@ -1650,12 +1650,12 @@ var SnapshotsyncPruneKeeperKeeps = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.MoveSupersededToMerged].
 //
-// Code hash 51a01d9e070f8076; no test runs it.
+// Code hash 51a01d9e070f8076; the profile that produced this record does not describe it.
 var SnapshotsyncMoveSupersededToMerged = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "MoveSupersededToMerged",
 	Hash:     "51a01d9e070f8076",
-	Evidence: "untested",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Ownership_an_unadvertisable_set_is_neither_readable_nor_gone,
 		Ownership_the_metainfo_arrives_only_while_establishing,
@@ -1672,12 +1672,12 @@ var SnapshotsyncMoveSupersededToMerged = Translation{
 //   - Coordinates.prefixFrom, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.publishedRun, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 27aa36079f36faf5; a test runs it.
+// Code hash 27aa36079f36faf5; the profile that produced this record does not describe it.
 var SnapshotsyncCompleteFrom = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "completeFrom",
 	Hash:     "27aa36079f36faf5",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Coordinates_an_island_below_the_floor_does_not_displace_the_run,
 		Coordinates_atOrAbove,
@@ -1692,12 +1692,12 @@ var SnapshotsyncCompleteFrom = Translation{
 // Rules carried:
 //   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 63c7be9bdf3b5916; a test runs it.
+// Code hash 63c7be9bdf3b5916; the profile that produced this record does not describe it.
 var SnapshotsyncIsIndexedOnDisk = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "isIndexedOnDisk",
 	Hash:     "63c7be9bdf3b5916",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Coordinates_an_incomplete_span_is_not_an_absent_one,
 	},
@@ -1709,12 +1709,12 @@ var SnapshotsyncIsIndexedOnDisk = Translation{
 // Rules carried:
 //   - Coordinates.an_incomplete_span_is_not_an_absent_one, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash bb88e0d89ba2ee01; a test runs it.
+// Code hash bb88e0d89ba2ee01; the profile that produced this record does not describe it.
 var SnapshotsyncKeepUnindexedlyCovered = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "keepUnindexedlyCovered",
 	Hash:     "bb88e0d89ba2ee01",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Coordinates_an_incomplete_span_is_not_an_absent_one,
 	},
@@ -1728,12 +1728,12 @@ var SnapshotsyncKeepUnindexedlyCovered = Translation{
 //   - Ownership.the_metainfo_arrives_only_while_establishing, in spec/lean/Archival/Ownership.lean
 //   - Ownership.unadvertisable, in spec/lean/Archival/Ownership.lean
 //
-// Code hash 80c9535e9518d6c1; a test runs it.
+// Code hash 80c9535e9518d6c1; the profile that produced this record does not describe it.
 var SnapshotsyncMoveToMerged = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "moveToMerged",
 	Hash:     "80c9535e9518d6c1",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Ownership_an_unadvertisable_set_is_neither_readable_nor_gone,
 		Ownership_the_metainfo_arrives_only_while_establishing,
@@ -1750,12 +1750,12 @@ var SnapshotsyncMoveToMerged = Translation{
 //   - Coordinates.prefixFrom, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.publishedRun, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash 78752192efb87dae; a test runs it.
+// Code hash 78752192efb87dae; the profile that produced this record does not describe it.
 var SnapshotsyncTruncateAtGap = Translation{
 	File:     "db/snapshotsync/snapshots.go",
 	Decl:     "truncateAtGap",
 	Hash:     "78752192efb87dae",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Coordinates_an_island_below_the_floor_does_not_displace_the_run,
 		Coordinates_atOrAbove,
@@ -1773,12 +1773,12 @@ var SnapshotsyncTruncateAtGap = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 3a7ee9bb3dc0f5fb; a test runs it.
+// Code hash 3a7ee9bb3dc0f5fb; the profile that produced this record does not describe it.
 var SnapshotsyncIsStateHistory = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistory",
 	Hash:     "3a7ee9bb3dc0f5fb",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -1796,12 +1796,12 @@ var SnapshotsyncIsStateHistory = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 082452a635fcadf8; a test runs it.
+// Code hash 082452a635fcadf8; the profile that produced this record does not describe it.
 var SnapshotsyncIsStateHistoryRel = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateHistoryRel",
 	Hash:     "082452a635fcadf8",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -1819,12 +1819,12 @@ var SnapshotsyncIsStateHistoryRel = Translation{
 //   - Retention.decidesByMember, in spec/lean/Archival/Retention.lean
 //   - Retention.refusing_one_member_of_a_run_holes_it, in spec/lean/Archival/Retention.lean
 //
-// Code hash 27eb4c5e3f00dcbc; a test runs it.
+// Code hash 27eb4c5e3f00dcbc; the profile that produced this record does not describe it.
 var SnapshotsyncIsStateSnapshot = Translation{
 	File:     "db/snapshotsync/snapshotsync.go",
 	Decl:     "isStateSnapshot",
 	Hash:     "27eb4c5e3f00dcbc",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Retention_Spelling,
 		Retention_a_decision_that_reads_the_spelling_is_not_about_the_member,
@@ -1843,12 +1843,12 @@ var SnapshotsyncIsStateSnapshot = Translation{
 //
 // The code is [github.com/erigontech/erigon/db/snapshotsync.ValidateAdvertisement].
 //
-// Code hash e6c15ab9890e174d; a test runs it.
+// Code hash e6c15ab9890e174d; the profile that produced this record does not describe it.
 var SnapshotsyncValidateAdvertisement = Translation{
 	File:     "db/snapshotsync/validate_advertisement.go",
 	Decl:     "ValidateAdvertisement",
 	Hash:     "e6c15ab9890e174d",
-	Evidence: "exercised",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_placed,
 		Lookup_placing_is_idempotent,
@@ -2559,32 +2559,11 @@ var StateDomainRoTxGetLatest = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash c7cc0c109a2f08be; a test runs it.
+// Code hash a336ab3ebae65fae; a test runs it.
 var StateCursorItemAdvanceDB = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "CursorItem.advanceDB",
-	Hash:     "c7cc0c109a2f08be",
-	Evidence: "exercised",
-	Rules: []Rule{
-		Coordinates_a_mid_step_end_straddles_its_step,
-		Coordinates_a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum,
-		Coordinates_coverageOf,
-	},
-}
-
-// StateCursorItemSetDBRow is the recorded translation of 3 rules into
-// db/state/domain_stream.go, CursorItem.setDBRow.
-//
-// Rules carried:
-//   - Coordinates.a_mid_step_end_straddles_its_step, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
-//   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
-//
-// Code hash 0677142029d5270c; a test runs it.
-var StateCursorItemSetDBRow = Translation{
-	File:     "db/state/domain_stream.go",
-	Decl:     "CursorItem.setDBRow",
-	Hash:     "0677142029d5270c",
+	Hash:     "a336ab3ebae65fae",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
@@ -2602,11 +2581,11 @@ var StateCursorItemSetDBRow = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash ce154f99f5f33f3b; a test runs it.
+// Code hash e19772e6b033253b; a test runs it.
 var StateDomainRoTxDebugIteratePrefixLatest = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "DomainRoTx.debugIteratePrefixLatest",
-	Hash:     "ce154f99f5f33f3b",
+	Hash:     "e19772e6b033253b",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
@@ -2623,11 +2602,11 @@ var StateDomainRoTxDebugIteratePrefixLatest = Translation{
 //   - Coordinates.a_writable_row_outranks_the_file_only_when_stamped_with_the_steps_last_txNum, in spec/lean/Storage/Coordinates.lean
 //   - Coordinates.coverageOf, in spec/lean/Storage/Coordinates.lean
 //
-// Code hash c124a36dec84d049; a test runs it.
+// Code hash 9bb9b0862485027c; a test runs it.
 var StateDomainRoTxPushDBCursors = Translation{
 	File:     "db/state/domain_stream.go",
 	Decl:     "DomainRoTx.pushDBCursors",
-	Hash:     "c124a36dec84d049",
+	Hash:     "9bb9b0862485027c",
 	Evidence: "exercised",
 	Rules: []Rule{
 		Coordinates_a_mid_step_end_straddles_its_step,
@@ -7343,12 +7322,12 @@ var ValidationContentCheck = Translation{
 //   - Lookup.the_first_coordinate_misreads_a_straddling_range, in spec/lean/Archival/Lookup.lean
 //   - Lookup.the_replay_span_is_rebuilt_whatever_retention_wants, in spec/lean/Archival/Lookup.lean
 //
-// Code hash 9dd22f575b7027cc; no test runs it.
+// Code hash 9dd22f575b7027cc; the profile that produced this record does not describe it.
 var EthEthereumProduceRefillRange = Translation{
 	File:     "node/eth/backend.go",
 	Decl:     "Ethereum.produceRefillRange",
 	Hash:     "9dd22f575b7027cc",
-	Evidence: "untested",
+	Evidence: "unmeasured",
 	Rules: []Rule{
 		Lookup_Reacquisition,
 		Lookup_a_range_containing_the_cut_is_rebuilt,

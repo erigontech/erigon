@@ -77,6 +77,15 @@ var (
 )
 
 func LoadSalt(baseDir string, autoCreate bool, logger log.Logger) (*uint32, error) {
+	return loadSalt(baseDir, autoCreate, false, logger)
+}
+
+// LoadSaltNoFsync is LoadSalt with autoCreate, for tests: a new salt file is not fsynced.
+func LoadSaltNoFsync(baseDir string, logger log.Logger) (*uint32, error) {
+	return loadSalt(baseDir, true, true, logger)
+}
+
+func loadSalt(baseDir string, autoCreate, noFsync bool, logger log.Logger) (*uint32, error) {
 	// issue: https://github.com/erigontech/erigon/issues/14300
 	// NOTE: The salt value from this is read after snapshot stage AND the value is not
 	// cached before snapshot stage (which downloads salt-blocks.txt too), and therefore
@@ -108,7 +117,11 @@ func LoadSalt(baseDir string, autoCreate bool, logger log.Logger) (*uint32, erro
 
 		saltBytes = make([]byte, 4)
 		binary.BigEndian.PutUint32(saltBytes, randUint32())
-		if err := dir.WriteFileWithFsync(fpath, saltBytes, os.ModePerm); err != nil {
+		writeFile := dir.WriteFileWithFsync
+		if noFsync {
+			writeFile = os.WriteFile
+		}
+		if err := writeFile(fpath, saltBytes, os.ModePerm); err != nil {
 			return nil, err
 		}
 	}

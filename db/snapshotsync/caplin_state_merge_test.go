@@ -31,11 +31,14 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/common/background"
 	dir2 "github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snaptype"
 	"github.com/erigontech/erigon/execution/chain"
@@ -251,6 +254,65 @@ func TestMergeCaplinStateKeepsCompleteUnindexedOutput(t *testing.T) {
 	require.Equal(t, []Range{{0, 50_000}, {50_000, 100_000}, {100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
 }
 
+func TestMergeCaplinStateKeepsRowsAfterIndexingAWideFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000).Path, 0, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 200_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	for range 2 {
+		require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	}
+	require.NoError(t, s.BuildMissingIndices(t.Context(), log.New()))
+
+	require.Contains(t, s.visibleRangesForType(kv.BlockRoot), Range{0, 150_000})
+	assert.EqualValues(t, 200_000, s.ContiguousCoverageEnd(kv.BlockRoot))
+	requireStateRows(t, s, kv.BlockRoot, 199_999, 200_000, 1)
+
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 200_000, 300_000)
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Contains(t, s.visibleRangesForType(kv.BlockRoot), Range{200_000, 300_000})
+}
+
+func TestMergeCaplinStateMergesAnotherTableWhileWaitingForAnIndex(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 50_000, 150_000).Path, 50_000, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 0, 100_000)
+	writeStateRanges(t, dirs, kv.BalancesDump, 50_000, 0, 100_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{0, 100_000}}, s.visibleRangesForType(kv.BalancesDump))
+}
+
+func TestMergeCaplinStateRetriesAfterRemovingAWideFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	wide := snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000)
+	writeBlockRootWords(t, dirs, wide.Path, 0, 150_000)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 300_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 150_000}, {150_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
+
+	require.NoError(t, s.OpenList(nil, false))
+	require.NoError(t, dir2.RemoveFile(wide.Path))
+	require.NoError(t, s.OpenFolder())
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 200_000}, {200_000, 300_000}}, s.visibleRangesForType(kv.BlockRoot))
+}
+
+func TestMergeCaplinStateIgnoresAShortOverlappingFile(t *testing.T) {
+	dirs := newMergeTestDirs(t)
+	writeBlockRootWords(t, dirs, snaptype.BlockRoot.FileInfo(dirs.SnapCaplin, 0, 150_000).Path, 0, 149_999)
+	writeStateRanges(t, dirs, kv.BlockRoot, 50_000, 100_000, 200_000)
+	s := openMergeTestSnapshots(t, dirs)
+
+	require.NoError(t, s.MergeCaplinState(t.Context(), nil, nil))
+	require.Equal(t, []Range{{100_000, 200_000}}, s.visibleRangesForType(kv.BlockRoot))
+}
+
 func TestCaplinStateBuildMissingIndicesSkipsShortFile(t *testing.T) {
 	dirs := newMergeTestDirs(t)
 	s := openBlockRootsWithUnindexedOutput(t, dirs, 1)
@@ -284,13 +346,29 @@ func TestMergeCaplinStateEqualsADirectDump(t *testing.T) {
 	}
 
 	direct := newMergeTestDirs(t)
-	for table := range mergeTestGetters {
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	for table, getter := range mergeTestGetters {
 		require.Equal(t, []Range{{from: 0, to: 100_000}}, s.visibleRangesForType(table), table)
 		require.EqualValues(t, 100_000, s.ContiguousCoverageEnd(table), table)
 		require.Len(t, stateFiles(t, dirs, table), 2, table)
 		requireStateRows(t, s, table, 0, 100_000, 1)
 
-		writeStateRanges(t, direct, table, 100_000, 0, 100_000)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			for slot := range uint64(100_000) {
+				_, word, err := getter(slot)
+				if err != nil {
+					return err
+				}
+				if len(word) != 0 {
+					if err := tx.Append(table, base_encoding.Encode64ToBytes4(slot), word); err != nil {
+						return err
+					}
+				}
+			}
+			return nil
+		}))
+		writer := openTestCaplinStateSnapshotsWithTypes(t, direct, dumpTableTypes(db, table), log.New())
+		require.NoError(t, writer.DumpCaplinState(t.Context(), 100_000, 100_000, 0, direct, 1, log.LvlDebug, log.New()))
 		name := "v1.1-000000-000100-" + table + ".seg"
 		want, err := os.ReadFile(filepath.Join(direct.SnapCaplin, name))
 		require.NoError(t, err)

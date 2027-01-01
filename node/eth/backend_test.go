@@ -2,6 +2,7 @@ package eth
 
 import (
 	"context"
+	"encoding/json/v2"
 	"fmt"
 	"maps"
 	"math"
@@ -33,6 +34,7 @@ import (
 	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/chain/networkname"
+	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/commitment"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -60,18 +62,57 @@ func TestShutterBlockStateUsesExecutionProgress(t *testing.T) {
 	require.Equal(t, shutter.BlockState{BlockNum: 40, StateVersionID: 1}, state)
 }
 
-func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
-	dirs := datadir.Open(t.TempDir())
+func newStackWithTmpFile(t *testing.T) *node.Node {
+	t.Helper()
+	dirs := datadir.Open(filepath.Join(t.TempDir(), "erigon data"))
+	require.NoError(t, os.Mkdir(dirs.DataDir, 0o700))
 	dirs.Tmp = filepath.Join(dirs.DataDir, "file")
 	require.NoError(t, os.WriteFile(dirs.Tmp, nil, 0o600))
 	stack, err := node.New(t.Context(), &nodecfg.Config{Dirs: dirs}, log.New())
 	require.NoError(t, err)
-	defer stack.Close()
+	t.Cleanup(func() { require.NoError(t, stack.Close()) })
+	return stack
+}
+
+func TestNewCaplinRetention(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	dirs := stack.Config().Dirs
+	require.NoError(t, os.MkdirAll(filepath.Dir(dirs.CaplinRetentionPath()), 0o700))
+	stored := clparams.CaplinRetention{Blocks: true}
+	data, err := json.Marshal(stored)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+
+	cfg := ethconfig.Config{InternalCL: true, NetworkID: chainspec.MainnetChainID}
+	cfg.Snapshot.ChainName = "mainnet"
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+	require.Equal(t, stored, cfg.CaplinConfig.Retention)
+
+	cfg.CaplinConfig.Retention.States = true
+	cfg.CaplinConfig.PruneFlagsSet = true
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "stored "+stored.Flags())
+	require.ErrorContains(t, err, "requested "+cfg.CaplinConfig.Retention.Flags())
+	require.ErrorContains(t, err, "erigon seg reset --datadir="+dir.ShellArg(dirs.DataDir)+" --chain=mainnet --caplin-blobs")
+	require.NoDirExists(t, dirs.Chaindata)
+	cfg.GenesisFromFile = true
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "new datadir")
+	require.NotContains(t, err.Error(), "seg reset")
+	cfg.InternalCL = false
+	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	require.ErrorContains(t, err, "clean tmp dir")
+}
+
+func TestNewChecksEmbeddedCaplinBeforeOpeningChainDB(t *testing.T) {
+	stack := newStackWithTmpFile(t)
+	dirs := stack.Config().Dirs
 
 	cfg := ethconfig.Config{InternalCL: true}
 	cfg.CaplinConfig.CustomConfigPath = "../../cl/clparams/testdata/pq.yaml"
 	cfg.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
-	_, err = New(t.Context(), stack, &cfg, nil, log.New(), nil)
+	_, err := New(t.Context(), stack, &cfg, nil, log.New(), nil)
 	require.EqualError(t, err, "PQ support is incomplete: PQ_FORK_EPOCH is scheduled at 5")
 	require.NoDirExists(t, dirs.Chaindata)
 
@@ -309,4 +350,12 @@ func TestCommitmentHistoryMismatchReportsStoredSetting(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDevBeaconURL(t *testing.T) {
+	require.Equal(t, "http://127.0.0.1:5555", devBeaconURL("", "tcp"))
+	require.Equal(t, "http://127.0.0.1:5052", devBeaconURL(":5052", "tcp4"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL(":5052", "tcp6"))
+	require.Equal(t, "http://[::1]:5052", devBeaconURL("[::1]:5052", "tcp"))
+	require.Equal(t, "http://beacon:5052", devBeaconURL("beacon:5052", "tcp"))
 }

@@ -79,6 +79,54 @@ func TestSetDomainStepsInFrozenFile(t *testing.T) {
 	}
 }
 
+// Accessors hold offsets into the data file, so a rewrite makes every version of them stale.
+func TestSqeezeRemovesAccessorsOfAnyVersion(t *testing.T) {
+	for _, prefix := range []string{"v1.0", "v1"} {
+		t.Run(prefix, func(t *testing.T) {
+			dirs := datadir.New(t.TempDir())
+			agg := NewTest(dirs).MustOpen(t.Context())
+			defer agg.Close()
+
+			writeTestKVFile(t, filepath.Join(dirs.SnapDomain, prefix+"-code.0-16.kv"), dirs.Tmp, log.New())
+			kept := []string{"v1-code.16-32.bt", "v1-storage.0-16.bt", "v2.0-code.16-32.bt"}
+			for _, name := range append([]string{prefix + "-code.0-16.bt", "v2.0-code.0-16.bt", "v1.2-code.0-16.kvei"}, kept...) {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), nil, 0o644))
+			}
+
+			require.NoError(t, agg.Sqeeze(t.Context(), kv.CodeDomain))
+
+			entries, err := os.ReadDir(dirs.SnapDomain)
+			require.NoError(t, err)
+			var got []string
+			for _, e := range entries {
+				got = append(got, e.Name())
+			}
+			require.ElementsMatch(t, append(kept, prefix+"-code.0-16.kv"), got)
+		})
+	}
+}
+
+// The names of the domain and of the extension may also be part of the datadir.
+func TestSqeezeIgnoresNamesInDatadir(t *testing.T) {
+	dirs := datadir.New(filepath.Join(t.TempDir(), "my.kv", "code"))
+	agg := NewTest(dirs).MustOpen(t.Context())
+	defer agg.Close()
+
+	accounts := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-16.kv")
+	accountsAccessor := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-16.bt")
+	codeAccessor := filepath.Join(dirs.SnapDomain, "v1.0-code.0-16.bt")
+	// Not a valid .kv file, so Sqeeze fails if it opens it.
+	require.NoError(t, os.WriteFile(accounts, []byte("accounts"), 0o644))
+	writeTestKVFile(t, filepath.Join(dirs.SnapDomain, "v1.0-code.0-16.kv"), dirs.Tmp, log.New())
+	require.NoError(t, os.WriteFile(accountsAccessor, nil, 0o644))
+	require.NoError(t, os.WriteFile(codeAccessor, nil, 0o644))
+
+	require.NoError(t, agg.Sqeeze(t.Context(), kv.CodeDomain))
+
+	require.FileExists(t, accountsAccessor)
+	require.NoFileExists(t, codeAccessor)
+}
+
 func generateKV(tb testing.TB, tmp string, keySize, valueSize, keyCount int, logger log.Logger, compressFlags seg.FileCompression) string {
 	tb.Helper()
 

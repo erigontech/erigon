@@ -68,11 +68,12 @@ func TestValidateDepositLog_Errors(t *testing.T) {
 	}
 }
 
-func TestUnpackDepositLog(t *testing.T) {
+func TestParseDepositLogs_RequestData(t *testing.T) {
 	t.Parallel()
-	data := validDepositLogData(t)
+	contract := common.HexToAddress("0x00000000219ab540356cbb839cbe05303d7705fa")
+	matching := &types.Log{Address: contract, Topics: []common.Hash{depositTopic}, Data: validDepositLogData(t)}
 
-	out, err := unpackDepositLog(data)
+	req, err := ParseDepositLogs([]*types.Log{matching}, contract)
 	require.NoError(t, err)
 
 	want := bytes.Join([][]byte{
@@ -82,13 +83,7 @@ func TestUnpackDepositLog(t *testing.T) {
 		bytes.Repeat([]byte{0x04}, BLSSigLen),
 		bytes.Repeat([]byte{0x05}, 8),
 	}, nil)
-	require.Equal(t, want, out)
-}
-
-func TestUnpackDepositLog_Invalid(t *testing.T) {
-	t.Parallel()
-	_, err := unpackDepositLog([]byte{0x00})
-	require.ErrorIs(t, err, ErrInvalidDepositLog)
+	require.Equal(t, want, req.RequestData)
 }
 
 func TestParseDepositLogs(t *testing.T) {

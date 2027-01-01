@@ -22,6 +22,7 @@ import (
 	peerdasstate "github.com/erigontech/erigon/cl/das/state"
 	"github.com/erigontech/erigon/cl/lifecycle"
 	"github.com/erigontech/erigon/cl/utils/eth_clock"
+	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	elp2p "github.com/erigontech/erigon/p2p"
@@ -381,10 +382,8 @@ func (p *p2pManager) updateENR(ctx context.Context) {
 		}
 		wakeupTime := p.ethClock.GetSlotTime(nextForkEpoch * p.cfg.BeaconConfig.SlotsPerEpoch).Add(time.Second)
 		log.Info("[Sentinel] Sleeping until next fork epoch", "nextForkEpoch", nextForkEpoch, "wakeupTime", wakeupTime)
-		select {
-		case <-ctx.Done():
+		if err := common.Sleep(ctx, time.Until(wakeupTime)); err != nil {
 			return
-		case <-time.After(time.Until(wakeupTime)):
 		}
 		nfd, err := p.ethClock.NextForkDigest()
 		if err != nil {

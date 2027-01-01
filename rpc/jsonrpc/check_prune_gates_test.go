@@ -25,6 +25,8 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"reflect"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -3669,6 +3671,75 @@ func TestReceiptsWithoutCacheStopAtRetiredHistory(t *testing.T) {
 		t.Run(ep.name, func(t *testing.T) {
 			_, err := ep.call(ctx, apis, chainInfo.old)
 			require.ErrorIs(t, err, state.ErrPruned)
+		})
+	}
+}
+
+// Not parallel: it changes the process-wide schema so that the cache has history files.
+func TestReceiptsBelowTheCacheAreReexecuted(t *testing.T) {
+	enableHistoricalRCache(t)
+
+	topic := common.Hash{0x11}
+	logOnCreate := append(append([]byte{0x7f}, topic[:]...), 0x60, 0x00, 0x60, 0x00, 0xa1, 0x00) // PUSH32 topic PUSH1 0 PUSH1 0 LOG1 STOP
+	mode := prune.ArchiveMode
+	mode.Receipts = prunedHistoryDistance
+	setup, chainInfo := setupPhysicallyPrunedHistory(t, prunedHistoryConfig{
+		mode:         mode,
+		receiptCache: true,
+		generateBlock: func(m *execmoduletester.ExecModuleTester, block *blockgen.BlockGen) {
+			for range 2 {
+				txn, err := types.SignTx(types.NewContractCreation(block.TxNonce(m.Address), uint256.NewInt(0), 1_000_000,
+					m.Genesis.BaseFee(), logOnCreate), *types.LatestSignerForChainID(m.ChainConfig.ChainID), m.Key)
+				require.NoError(t, err)
+				block.AddTx(txn)
+			}
+		},
+	})
+	ctx := t.Context()
+	old := chainInfo.old
+
+	for _, ep := range receiptGatedEndpoints() {
+		t.Run(ep.name, func(t *testing.T) {
+			res, err := ep.call(ctx, newPruneGatingAPIs(setup.tester), old)
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			switch r := res.(type) {
+			case LogsResult:
+				res = r.Logs
+			case map[string]any:
+				if receipts, ok := r["receipts"]; ok {
+					res = receipts
+				}
+			}
+			if reflect.TypeOf(res).Kind() == reflect.Slice {
+				require.Len(t, res, 2, "one entry per transaction")
+			}
+		})
+	}
+
+	m := setup.tester
+	byTopic := blockFilter(old.num)
+	byTopic.Topics = [][]common.Hash{{topic}}
+	for name, crit := range map[string]filters.FilterCriteria{"all logs": blockFilter(old.num), "by topic": byTopic} {
+		requireLogs := func(t *testing.T, logs types.Logs, err error) {
+			t.Helper()
+			require.NoError(t, err)
+			require.Len(t, logs, 2)
+			for i, l := range logs {
+				require.Equal(t, old.hash, l.BlockHash)
+				require.EqualValues(t, i, l.TxIndex)
+				require.EqualValues(t, i, l.Index)
+			}
+			require.Equal(t, old.txHash, logs[0].TxHash)
+		}
+		t.Run("eth_getLogs "+name, func(t *testing.T) {
+			logs, err := logsOf(newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil).GetLogs(ctx, crit))
+			requireLogs(t, logs, err)
+		})
+		t.Run("erigon_getLatestLogs "+name, func(t *testing.T) {
+			logs, err := NewErigonAPI(newBaseApiForTest(m), m.DB, nil).GetLatestLogs(ctx, crit, filters.LogFilterOptions{LogCount: 2})
+			slices.Reverse(logs)
+			requireLogs(t, logs, err)
 		})
 	}
 }

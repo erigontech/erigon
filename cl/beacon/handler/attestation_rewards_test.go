@@ -410,3 +410,15 @@ func TestAttestationRewardsWithoutCurrentActiveIndices(t *testing.T) {
 		})
 	}
 }
+
+// Epoch 257 has no blocks. The rewards of epoch 256 are read from its end.
+func TestAttestationRewardsOfEpochWithoutBlocks(t *testing.T) {
+	_, blocks, _, _, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.ElectraVersion, log.New(), true)
+	fcu.HeadSlotVal = blocks[len(blocks)-1].Block.Slot
+	for source, lowestAvailableSlot := range map[string]uint64{"historical states": math.MaxUint64, "fork choice": 0} {
+		fcu.LowestAvailableSlotVal = new(lowestAvailableSlot)
+		rec := postAttestationRewards(t, handler, 256)
+		require.Equal(t, http.StatusNotFound, rec.Code, source)
+		require.Contains(t, rec.Body.String(), "no block found for epoch 257", source)
+	}
+}

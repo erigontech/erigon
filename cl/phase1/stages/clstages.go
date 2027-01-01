@@ -204,12 +204,17 @@ func ClStagesCfg(
 	}
 }
 
-// Close releases what this Cfg owns for one Caplin runtime invocation: today the
-// persistent block collector's MDBX env. It must complete synchronously, because
-// a restart opens the next env as soon as the previous goroutine returns.
-// Idempotent.
+// Close releases what this Cfg owns for one Caplin runtime invocation. It must
+// complete synchronously, because a restart opens the next block collector env
+// as soon as the previous goroutine returns. Idempotent.
 func (cfg *Cfg) Close() error {
-	if cfg == nil || cfg.blockCollector == nil {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.blobDownloader != nil {
+		cfg.blobDownloader.Stop()
+	}
+	if cfg.blockCollector == nil {
 		return nil
 	}
 	return cfg.blockCollector.Close()
@@ -659,12 +664,8 @@ func writeGenesisBeaconBlock(ctx context.Context, cfg *Cfg) error {
 	blk.StateRoot = stateRoot
 
 	// The genesis block body is BeaconBlockBody() with all default/empty values per the spec.
-	// SyncAggregate needs preset-aware bitvector sizing; ExecutionPayload sub-fields
-	// must be initialized (non-nil) for SSZ encoding.
+	// ExecutionPayload sub-fields must be initialized (non-nil) for SSZ encoding.
 	body := blk.Body
-	if version >= clparams.AltairVersion {
-		body.SyncAggregate = cltypes.NewSyncAggregateWithSize(int(cfg.beaconCfg.SyncCommitteeSize) / 8)
-	}
 	// [Modified in Gloas:EIP7732] GLOAS blocks do not have ExecutionPayload in the body.
 	if version >= clparams.BellatrixVersion && version < clparams.GloasVersion {
 		body.ExecutionPayload.Extra = solid.NewExtraData()

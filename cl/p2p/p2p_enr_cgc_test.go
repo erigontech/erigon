@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/OffchainLabs/go-bitfield"
@@ -107,6 +108,21 @@ func TestSetupENRAttestationSubnets(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestENRUpdateStopsOnCancel(t *testing.T) {
+	p, _ := newENRTestP2P(t, false)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		p.ethClock = eth_clock.NewEthereumClock(uint64(start.Unix()), common.Hash{}, p.cfg.BeaconConfig)
+		require.NoError(t, p.setupENR())
+
+		ctx, cancel := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second, cancel)
+		p.updateENR(ctx)
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.Equal(t, time.Second, time.Since(start))
+	})
 }
 
 func TestENRSyncSubnetAtAltair(t *testing.T) {
