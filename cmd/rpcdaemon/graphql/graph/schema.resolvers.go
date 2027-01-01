@@ -333,7 +333,15 @@ func (r *queryResolver) MaxPriorityFeePerGas(ctx context.Context) (string, error
 
 // Syncing is the resolver for the syncing field.
 func (r *queryResolver) Syncing(ctx context.Context) (*model.SyncState, error) {
-	return nil, nil
+	state, err := r.GraphQLAPI.Syncing(ctx)
+	if err != nil || state == nil {
+		return nil, err
+	}
+	return &model.SyncState{
+		StartingBlock: uint64(state.StartingBlock),
+		CurrentBlock:  uint64(state.CurrentBlock),
+		HighestBlock:  uint64(state.HighestBlock),
+	}, nil
 }
 
 // ChainID is the resolver for the chainID field.

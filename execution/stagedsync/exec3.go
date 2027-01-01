@@ -365,6 +365,8 @@ type txExecutor struct {
 	invalidCount atomic.Int64
 	readCount    atomic.Int64
 	writeCount   atomic.Int64
+	// reruns counts self-loop re-executions by cause (indexed by the rerun* consts).
+	reruns [rerunCauses]atomic.Int64
 
 	enableChaosMonkey bool
 	// chaosFaults carries deterministic bug-injection faults from the run context
@@ -697,7 +699,6 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			mxExecBlocks.Add(1)
 
 			if exhausted != nil {
 				break

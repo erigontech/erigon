@@ -4405,3 +4405,122 @@ func beginRo(t testing.TB, db kv.RoDB) kv.Tx {
 	t.Cleanup(tx.Rollback)
 	return tx
 }
+
+func testHashIndexedDomain(t *testing.T) (kv.RwDB, *Domain) {
+	t.Helper()
+	cfg := statecfg.Schema.RCacheDomain // as statecfg.EnableHistoricalRCache sets it
+	cfg.Hist.IiCfg.Enabled, cfg.Hist.HistoryDisabled, cfg.Hist.SnapshotsDisabled = true, false, false
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
+	require.False(t, d.Accessors.Has(statecfg.AccessorBTree))
+	return db, d
+}
+
+func TestDomain_HashIndexedFileScanSkipsFileWithAllKeysBelowFrom(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	require := require.New(t)
+	db, d := testHashIndexedDomain(t)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	require.NoError(writer.PutWithPrev([]byte{0x01, 0x02, 0x05}, []byte{0xAA}, 1, nil))  // step 0
+	require.NoError(writer.PutWithPrev([]byte{0x01, 0x02, 0x01}, []byte{0xBB}, 17, nil)) // step 1
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	for step := range kv.Step(2) {
+		require.NoError(d.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(dt.files, 2)
+
+	it, err := dt.DebugRangeLatestFromFiles([]byte{0x01, 0x02, 0x03}, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	keys, vals, err := stream.ToArrayKV(it)
+	require.NoError(err)
+	require.Equal([][]byte{{0x01, 0x02, 0x05}}, keys)
+	require.Equal([][]byte{{0xAA}}, vals)
+}
+
+func TestDomain_HashIndexedFileScanReturnsErrorOnMissingValue(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	require := require.New(t)
+	db, d := testHashIndexedDomain(t)
+	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	for _, k := range keys {
+		require.NoError(writer.PutWithPrev(k, []byte{0xAA}, 1, nil))
+	}
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	collateAndMergeOnce(t, d, tx, kv.Step(0), true)
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(dt.files, 1)
+
+	src := dt.files[0].src.decompressor
+	r := d.dataReader(src)
+	r.Reset(0)
+	var keyEnds []uint64
+	var wordsLen uint64
+	for r.HasNext() {
+		_, keyEnd := r.Next(nil)
+		keyEnds = append(keyEnds, keyEnd)
+		wordsLen, _ = r.Skip()
+	}
+	raw, err := os.ReadFile(src.FilePath())
+	require.NoError(err)
+	wordsStart := uint64(src.Size()) - wordsLen
+	// Reads go to a copy of the .kv file that ends after key i, without its value.
+	cutAfterKey := func(i int) {
+		truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+		require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+keyEnds[i]], 0o600))
+		truncated, err := seg.NewDecompressor(truncatedPath)
+		require.NoError(err)
+		t.Cleanup(truncated.Close)
+		dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
+	}
+
+	cutAfterKey(0)
+	for _, k := range keys[1:] {
+		_, _, _, _, err = dt.getLatestFromFiles(k, nil, kv.NoStepBound)
+		require.ErrorContains(err, "key not found")
+		_, _, err = dt.getLatestFromFilesValSize(k, 0)
+		require.ErrorContains(err, "key not found")
+	}
+
+	cutAfterKey(len(keys) - 1)
+	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	for err == nil && it.HasNext() {
+		_, _, err = it.Next()
+	}
+	require.ErrorContains(err, "val not found")
+
+	_, err = dt.DebugRangeLatestFromFiles(keys[len(keys)-1], nil, kv.Unlim)
+	require.ErrorContains(err, "val not found")
+
+	_, _, _, _, err = dt.getLatestFromFiles(keys[len(keys)-1], nil, kv.NoStepBound)
+	require.ErrorContains(err, "val not found")
+	_, _, err = dt.getLatestFromFilesValSize(keys[len(keys)-1], 0)
+	require.ErrorContains(err, "val not found")
+}

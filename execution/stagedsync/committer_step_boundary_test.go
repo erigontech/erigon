@@ -1989,7 +1989,7 @@ func TestComputeAhead_BALDrainedEmptyAccountFoldsAsAbsent(t *testing.T) {
 			})
 		}
 		req := &blockRequest{blockNum: 2, firstTxNum: firstTxNum, lastTxNum: lastTxNum, bal: bList}
-		rh, _, ambiguous, err := cc.balDrivenRoot(ctx, req, targetOf(&blockResult{BlockNum: 2, lastTxNum: lastTxNum}))
+		rh, _, ambiguous, err := cc.balDrivenRoot(ctx, req, hashBALKeys(bList), targetOf(&blockResult{BlockNum: 2, lastTxNum: lastTxNum}))
 		require.NoError(t, err)
 		require.False(t, ambiguous, "the BAL fully specifies the base, so compute-ahead must not defer to incremental")
 		return rh

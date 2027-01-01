@@ -124,8 +124,6 @@ type parallelExecutor struct {
 	consumers   *resultStream
 	maxBlockNum uint64 // set before execLoop; exec loop exits when reached
 	accumulator *shards.Accumulator
-	// reruns counts self-loop re-executions by cause (indexed by the rerun* consts).
-	reruns [rerunCauses]atomic.Int64
 	// changesetWindowStart is the first block of the batch that must capture a
 	// changeset; blocks below it run without one.
 	changesetWindowStart uint64
@@ -684,11 +682,12 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					}
 					pe.prevBlocks.RemoveTail()
 					var blockValidatorWaiter *blockValidator
+					txs := applyResult.Txs
 					if applyResult.BlockNum > 0 && !applyResult.isPartial { // Disable check for genesis. Maybe need somehow improve it in future - to satisfy TestExecutionSpec
 						checkBloom := !pe.cfg.vmConfig.StatelessExec && !pe.cfg.vmConfig.NoReceipts
 						checkReceipts := checkBloom && pe.cfg.chainConfig.IsByzantium(applyResult.BlockNum)
 
-						header, txs := applyResult.Header, applyResult.Txs
+						header := applyResult.Header
 						if header == nil {
 							b, _, err := pe.cfg.blockReader.BlockWithSenders(ctx, rwTx, applyResult.BlockHash, applyResult.BlockNum)
 							if err != nil {
@@ -789,6 +788,7 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 						tracer.OnBlockAccessList(applyResult.BlockNum, balForHook)
 					}
 
+					pe.progress.blockApplied(len(txs))
 					appliedBlocks[applyResult.BlockNum] = struct{}{}
 
 					// The BAL goroutine has joined and parent-state is copied: the block's
@@ -842,10 +842,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 
 	executorCancel(nil)
 
-	if !hasLoggedExecution {
-		pe.LogExecution()
-	}
-
 	// Wait for all goroutines to complete before reading shared state.
 	if waitErr := pe.wait(); waitErr != nil {
 		if execErr == nil {
@@ -853,6 +849,11 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 		} else {
 			execErr = errors.Join(execErr, waitErr)
 		}
+	}
+	if hasLoggedExecution {
+		pe.progress.FlushExecution(&pe.txExecutor)
+	} else {
+		pe.LogExecution()
 	}
 
 	// Sender recovery can fail before the apply loop receives a block result.

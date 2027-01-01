@@ -477,12 +477,14 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredDoesNotBanForIgnoreOrLocal
 	service.seenGloas.claim(seenGloasSidecarKey{beaconBlockRoot: testBlockRoot, index: 0})
 	missingBid := deferredCandidate(1, testBlockRoot, 2, false)
 	t.admit(service, peerN(2), missingBid)
-	unimportable := deferredCandidate(2, otherBlockRoot, 3, false)
+	unimportable := deferredCandidateAt(testEpoch*testSlotsPerEpoch, 2, otherBlockRoot, 3, false)
 	t.admit(service, peerN(3), unimportable)
 	block := createMockGloasBlock(testSlot)
 	block.Block.Body.SignedExecutionPayloadBid = nil
 	t.importBlock(testBlockRoot, block)
-	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch + 1}
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch}
+	t.Require().True(t.isQueued(service, missingBid))
+	t.Require().False(service.isFinalizedSlot(missingBid.Slot))
 
 	service.pendingGloasSidecars.processPending(t.T().Context())
 
@@ -656,6 +658,26 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredRelayIsRetriedAfterTheRela
 	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
 }
 
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredWaitingRelayIsSentAfterItsSlotIsFinalized() {
+	service, _, stored, gossip := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	digest := common.Bytes4{1, 2, 3, 4}
+	// Expectations match in registration order.
+	t.expectRelay(gossip, sidecar, digest).Return(gossipmgr.ErrPublishQueueFull)
+	t.expectRelay(gossip, sidecar, digest)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().True(t.isQueued(service, sidecar))
+	t.Len(*stored, 1)
+
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch + 1}
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.False(t.isQueued(service, sidecar))
+	t.Empty(service.relayDeadlines)
+}
+
 func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredWhileItsRelayWaits() {
 	service, counts, stored, gossip := t.setupDeferred()
 	digest := common.Bytes4{1, 2, 3, 4}
@@ -704,6 +726,27 @@ func (t *dataColumnSidecarTestSuite) TestGloasDeferredSidecarIsStoredAndRelayedA
 	t.Equal(1, t.quotaUsed(service, peerN(1), 0))
 	t.Len(service.writeFailed, 1)
 
+	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
+	service.pendingGloasSidecars.processPending(t.T().Context())
+
+	t.Equal([]storedColumn{{testBlockRoot, 0}}, *stored)
+	t.False(t.isQueued(service, sidecar))
+	t.Zero(t.quotaUsed(service, peerN(1), 0))
+	t.Empty(service.writeFailed)
+}
+
+func (t *dataColumnSidecarTestSuite) TestGloasDeferredFailedWriteIsStoredAfterItsSlotIsFinalized() {
+	// Registered before setupDeferred, so it matches first.
+	t.mockColumnSidecarStorage.EXPECT().WriteColumnSidecars(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Return(errors.New("disk full"))
+	service, _, stored, gossip := t.setupDeferred()
+	sidecar := deferredCandidate(0, testBlockRoot, 1, true)
+	t.admit(service, peerN(1), sidecar)
+
+	service.pendingGloasSidecars.processPending(t.T().Context())
+	t.Require().Len(service.writeFailed, 1)
+
+	t.mockForkChoice.FinalizedCheckpointVal = solid.Checkpoint{Epoch: testEpoch + 1}
 	t.expectRelay(gossip, sidecar, common.Bytes4{1, 2, 3, 4})
 	service.pendingGloasSidecars.processPending(t.T().Context())
 

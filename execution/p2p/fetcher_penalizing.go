@@ -145,7 +145,8 @@ func (pf *PenalizingFetcher) maybePenalize(ctx context.Context, peerId *PeerId, 
 		)
 
 		if penalizeErr := pf.peerPenalizer.Penalize(ctx, peerId); penalizeErr != nil {
-			err = fmt.Errorf("%w: %w", penalizeErr, err)
+			// TrackingFetcher must only see a deadline from the fetch itself.
+			err = fmt.Errorf("%w (penalty failed: %s)", err, penalizeErr.Error())
 		}
 	}
 

@@ -57,6 +57,35 @@ func TestGetBlobsHappyPath(t *testing.T) {
 	}
 }
 
+func TestGetBlobsSharedByPooledTxns(t *testing.T) {
+	pool, ctx := newGetBlobsTestPool(t, 2)
+	first, second := common.Address{1}, common.Address{2}
+	blobHashes := addTestBlobTxn(t, pool, ctx, first[0], 0)
+	require.Equal(t, blobHashes, addTestBlobTxn(t, pool, ctx, second[0], 0))
+
+	mine := func(blockHash common.Hash, sender common.Address) {
+		t.Helper()
+		txn := makeBlobSlot(sender[0], false)
+		txn.IDHash[1] = 0
+		require.Contains(t, pool.byHash, string(txn.IDHash[:]))
+		var mined TxnSlots
+		mined.Append(&txn, sender[:], false)
+		require.NoError(t, pool.OnNewBlock(ctx, newBlockChangeForAccounts(blockHash, 1, sender), TxnSlots{}, TxnSlots{}, mined))
+		require.NotContains(t, pool.byHash, string(txn.IDHash[:]))
+	}
+
+	mine(common.Hash{1}, second)
+	require.Len(t, pool.byHash, 1)
+	for i, bundle := range pool.GetBlobs(blobHashes) {
+		require.NotEmpty(t, bundle.Blob, "blob %d lost while a pooled txn has it", i)
+	}
+
+	mine(common.Hash{2}, first)
+	for i, bundle := range pool.GetBlobs(blobHashes) {
+		require.Empty(t, bundle.Blob, "blob %d kept after its last txn left the pool", i)
+	}
+}
+
 func TestGetBlobsRemovedAfterMined(t *testing.T) {
 	require := require.New(t)
 	pool, ctx := newGetBlobsTestPool(t, 1)

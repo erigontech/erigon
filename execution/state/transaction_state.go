@@ -1375,6 +1375,12 @@ func (ts *TransactionState) accountBase(addr accounts.Address, readStorage bool)
 	return readAccount, source, version, nil
 }
 
+// OriginExist reports whether the account existed before the block.
+func (ts *TransactionState) OriginExist(addr accounts.Address) (bool, error) {
+	acc, err := ts.committedAccount(addr)
+	return acc != nil, err
+}
+
 // committedAccount reads the committed (pre-block) account once per tx.
 func (ts *TransactionState) committedAccount(addr accounts.Address) (*accounts.Account, error) {
 	if cached, ok := ts.committedBase[addr]; ok {
