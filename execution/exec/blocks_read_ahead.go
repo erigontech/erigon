@@ -311,7 +311,11 @@ func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signe
 		defer close(r.done)
 		var next atomic.Int64
 		group, groupCtx := errgroup.WithContext(ctx)
-		for w := range min(secp256k1.NumOfContexts(), len(txns)) {
+		workers := secp256k1.NumOfContexts()
+		if dbg.SendersPipeline && dbg.SendersPipelineWorkers > 0 {
+			workers = min(workers, dbg.SendersPipelineWorkers)
+		}
+		for w := range min(workers, len(txns)) {
 			cryptoContext := secp256k1.ContextForThread(w)
 			group.Go(func() error {
 				for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
