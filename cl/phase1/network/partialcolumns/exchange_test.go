@@ -80,6 +80,9 @@ func (n *testNetwork) sentCells() []string {
 	return slices.Clone(n.sent)
 }
 
+// lostPeer is a peer that pubsub no longer has, but whose stream it did not report as closed.
+const lostPeer = peer.ID("lost")
+
 // testNode is an exchange with its own pubsub loop.
 type testNode struct {
 	*exchange
@@ -146,7 +149,8 @@ func (n *testNetwork) add(id peer.ID, columns ...uint64) *testNode {
 		node.sync()
 		node.outbound.mu.Lock()
 		defer node.outbound.mu.Unlock()
-		return slices.Collect(maps.Keys(node.outbound.streams))
+		peers := slices.Collect(maps.Keys(node.outbound.streams))
+		return slices.DeleteFunc(peers, func(id peer.ID) bool { return id == lostPeer })
 	}
 	go func() {
 		for {
@@ -880,6 +884,20 @@ func TestExchangeWaitsForExecutionClient(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestExchangeClosesStreamOfLostPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a := newTestNetwork(t).add("a", 1)
+		for _, id := range []peer.ID{"b", lostPeer} {
+			a.openStream(id)
+			require.NotNil(t, a.outbound.reserve(id, 10))
+		}
+		wait(refreshInterval)
+		require.NotNil(t, a.outbound.stream("b"))
+		require.Nil(t, a.outbound.stream(lostPeer))
+		require.Equal(t, 10, a.outbound.bytes)
+	})
 }
 
 func TestExchangeRequestsNothingWithAllColumns(t *testing.T) {

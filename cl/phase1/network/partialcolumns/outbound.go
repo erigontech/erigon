@@ -62,9 +62,9 @@ func newOutbound() *outbound {
 // open also replaces a stream that pubsub did not report as closed. This happens if the stream closed before pubsub reported
 // it as open.
 func (o *outbound) open(id peer.ID) {
-	o.close(id)
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	o.drop(id)
 	o.streams[id] = &outboundStream{}
 }
 
