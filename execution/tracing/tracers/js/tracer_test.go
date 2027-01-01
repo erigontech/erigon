@@ -38,6 +38,7 @@ import (
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/misc"
 	"github.com/erigontech/erigon/execution/protocol/params"
@@ -279,28 +280,55 @@ func TestIsPrecompile(t *testing.T) {
 }
 
 func TestAccountRead(t *testing.T) {
-	tracer, err := newJsTracer(`{
-		read: null,
-		accountRead: function(addr, db, ctx) {
-			this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from)};
-		},
-		fault: function() {},
-		result: function() { return this.read; }
-	}`, nil, nil)
-	require.NoError(t, err)
-	require.NotNil(t, tracer.OnAccountRead)
-	ts := state.New(state.NewNoopReader())
-	t.Cleanup(ts.Close)
 	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
 	from := accounts.InternAddress(common.HexToAddress("0x2000"))
-	require.NoError(t, ts.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
-	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
-	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), from)
-	tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
-	tracer.OnAccountRead(addr)
-	result, err := tracer.GetResult()
-	require.NoError(t, err)
-	require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000"}`, string(result))
+	delegator := accounts.InternAddress(common.HexToAddress("0x3000"))
+	for _, tc := range []struct {
+		name string
+		to   accounts.Address
+		run  func(t *testing.T, env *vm.EVM, tracer *tracers.Tracer)
+	}{
+		{
+			name: "read by a precompile",
+			to:   addr,
+			run: func(t *testing.T, env *vm.EVM, tracer *tracers.Tracer) {
+				tracer.OnEnterV2(0, byte(vm.CALL), from, addr, false, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil)
+				tracer.OnAccountRead(addr)
+			},
+		},
+		{
+			name: "delegate of the top-level frame",
+			to:   delegator,
+			run: func(t *testing.T, env *vm.EVM, tracer *tracers.Tracer) {
+				_, _, _, err := env.Call(from, delegator, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+				require.NoError(t, err)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer, err := newJsTracer(`{
+				read: null,
+				accountRead: function(addr, db, ctx) {
+					this.read = {address: toHex(addr), code: toHex(db.getCode(addr)), from: toHex(ctx.from), to: toHex(ctx.to)};
+				},
+				fault: function() {},
+				result: function() { return this.read; }
+			}`, nil, nil)
+			require.NoError(t, err)
+			require.NotNil(t, tracer.OnAccountRead)
+			ts := state.New(state.NewNoopReader())
+			t.Cleanup(ts.Close)
+			require.NoError(t, ts.SetCode(addr, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+			require.NoError(t, ts.SetCode(delegator, types.AddressToDelegation(addr), tracing.CodeChangeUnspecified))
+			env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+			tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, tc.to.Value(), nil, 100_000, nil, nil), from)
+			tc.run(t, env, tracer)
+			result, err := tracer.GetResult()
+			require.NoError(t, err)
+			toValue := tc.to.Value()
+			require.JSONEq(t, `{"address":"0x0000000000000000000000000000000000001000","code":"0x00","from":"0x0000000000000000000000000000000000002000","to":"`+hexutil.Encode(toValue[:])+`"}`, string(result))
+		})
+	}
 }
 
 func TestStorageAccess(t *testing.T) {
@@ -875,11 +903,11 @@ func TestTxStartReceivesTheAccountsTheTxNames(t *testing.T) {
 		require.Equal(t, sender, from.Value(), "a buffer must not alias the sender")
 	})
 	t.Run("create", func(t *testing.T) {
-		require.Equal(t, []string{hex(sender)}, run(t, types.NewContractCreation(0, nil, 100_000, nil, nil), from))
+		require.Equal(t, []string{hex(sender), hex(types.CreateAddress(sender, 0))}, run(t, types.NewContractCreation(0, nil, 100_000, nil, nil), from))
 	})
 	t.Run("authorizations skip an invalid signature", func(t *testing.T) {
 		tx := &types.SetCodeTransaction{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{To: &to}}, Authorizations: []types.Authorization{badAuth, auth}}
-		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey))}, run(t, tx, from))
+		require.Equal(t, []string{hex(sender), hex(to), hex(crypto.PubkeyToAddress(key.PublicKey))}, run(t, tx, from), "a delegate is not named: execution can still reject the authorization")
 	})
 	t.Run("frames", func(t *testing.T) {
 		tx := &types.FrameTransaction{SenderAddress: sender, Frames: []types.Frame{{Mode: types.FrameVerify}, {Mode: types.FrameSender, Target: &target}}}
@@ -919,6 +947,76 @@ func TestStopEndsSignerRecovery(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second, "recovering every signer takes seconds")
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, timeout.Error())
+}
+
+func TestPrestateTracerLegacyResultWithoutEntryFrame(t *testing.T) {
+	tracer, err := newJsTracer("prestateTracerLegacy", nil, nil)
+	require.NoError(t, err)
+	res, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(res))
+}
+
+func TestAccountReadDelegateCalledByConstructor(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		read: [],
+		accountRead: function(addr, db) { this.read.push(toHex(addr) + ":" + toHex(db.getCode(addr))); },
+		fault: function() {},
+		result: function() { return this.read; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	authority := accounts.InternAddress(common.HexToAddress("0x1000"))
+	delegate := accounts.InternAddress(common.HexToAddress("0x2000"))
+	from := accounts.InternAddress(common.HexToAddress("0x3000"))
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(delegate), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	constructor := program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).Bytes()
+	env := vm.NewEVM(evmtypes.BlockContext{CanTransfer: protocol.CanTransfer, Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewContractCreation(0, nil, 100_000, nil, constructor), from)
+	_, _, _, _, err = env.Create(from, constructor, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, nil, false)
+	require.NoError(t, err)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `["0x0000000000000000000000000000000000002000:0x00"]`, string(result))
+}
+
+func TestAccountReadErrorStopsEnter(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		accountRead: function() { throw "accountRead failed"; },
+		enter: function() { throw "enter failed"; },
+		exit: function() {},
+		fault: function() {},
+		result: function() { return null; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	from := accounts.InternAddress(common.HexToAddress("0x1000"))
+	caller := accounts.InternAddress(common.HexToAddress("0x2000"))
+	authority := accounts.InternAddress(common.HexToAddress("0x3000"))
+	delegate := accounts.InternAddress(common.HexToAddress("0x4000"))
+	require.NoError(t, ts.SetCode(caller, program.New().Call(nil, authority.Value(), 0, 0, 0, 0, 0).Bytes(), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(delegate), tracing.CodeChangeUnspecified))
+	require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, caller.Value(), nil, 100_000, nil, nil), from)
+	_, _, _, err = env.Call(from, caller, nil, mdgas.MdGas{Execution: 100_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	_, err = tracer.GetResult()
+	require.ErrorContains(t, err, "accountRead failed")
+}
+
+func TestLegacyPrestateUndefinedCreate2BeforeConstantinople(t *testing.T) {
+	tracer, err := newJsTracer("prestateTracerLegacy", nil, nil)
+	require.NoError(t, err)
+	frontier := &chain.Config{ChainID: uint256.NewInt(1)}
+	_, err = runTrace(tracer, testCtx(), frontier, []byte{byte(vm.CREATE2)})
+	var invalid *vm.ErrInvalidOpCode
+	require.ErrorAs(t, err, &invalid)
+	_, err = tracer.GetResult()
+	require.NoError(t, err)
 }
 
 type storageReadErrReader struct{ *state.NoopReader }
