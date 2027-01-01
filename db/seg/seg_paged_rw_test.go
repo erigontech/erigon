@@ -253,6 +253,15 @@ func TestPagedWriterFlushFailsAfterCancelledAdd(t *testing.T) {
 	}
 }
 
+func TestPagedWriterAddFailsAfterFlush(t *testing.T) {
+	w := NewPagedWriter(t.Context(), &multyBytesWriter{pageSize: 2}, true, 2)
+	defer w.Close()
+	require.NoError(t, w.Flush())
+	require.NoError(t, w.Add([]byte("k"), []byte("v")))
+	require.ErrorIs(t, w.Add([]byte("k"), []byte("v")), context.Canceled)
+	require.ErrorIs(t, w.Flush(), context.Canceled)
+}
+
 func TestPagedWriterReturnsWriteErrorAfterWorkersEnd(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		errWrite := errors.New("no space left on device")

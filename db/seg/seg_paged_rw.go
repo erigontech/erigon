@@ -357,12 +357,12 @@ func (c *PagedWriter) compressionWorker(ctx context.Context) error {
 		select {
 		case item, ok := <-c.workCh:
 			if !ok {
-				return context.Cause(ctx) // channel closed
+				return ctx.Err() // channel closed
 			}
 			processItem(item)
 
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return ctx.Err()
 		}
 	}
 }
@@ -405,12 +405,17 @@ func (c *PagedWriter) Close() {
 	c.parent.Close()
 }
 
+// stopWorkers waits for the workers and the reducer to end. If the group failed, it returns
+// the cause, because the first error in the group can be a plain context.Canceled.
 func (c *PagedWriter) stopWorkers() error {
 	if !c.workersShutdown {
 		close(c.workCh)
 		c.workersShutdown = true
 	}
-	return c.eg.Wait()
+	if c.eg.Wait() != nil {
+		return context.Cause(c.egCtx)
+	}
+	return nil
 }
 
 func (c *PagedWriter) Compress() error {
@@ -464,7 +469,6 @@ func (c *PagedWriter) writePage() error {
 	}
 	// Once the group is cancelled, workCh may be closed: a send would panic.
 	if c.egCtx.Err() != nil {
-		c.resetPage()
 		return c.abort()
 	}
 
