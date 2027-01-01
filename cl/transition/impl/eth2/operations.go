@@ -18,9 +18,10 @@ package eth2
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
-	"slices"
+	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/cl/abstract"
@@ -992,20 +993,23 @@ func (imp *impl) ProcessSyncAggregate(s abstract.BeaconState, sync *cltypes.Sync
 			return err
 		}
 		msg := crypto.Sha256(blockRoot[:], domain)
-		isValid, err := bls.VerifyAggregate(sync.SyncCommiteeSignature[:], msg[:], votedKeys)
-		if err != nil {
-			return err
-		}
-		if !isValid {
-			return errors.New("ProcessSyncAggregate: cannot validate sync committee signature")
-		}
+		return imp.CheckSignatures(func() error {
+			isValid, err := bls.VerifyAggregate(sync.SyncCommiteeSignature[:], msg[:], votedKeys)
+			if err != nil {
+				return fmt.Errorf("ProcessSyncAggregate: %w", err)
+			}
+			if !isValid {
+				return errors.New("ProcessSyncAggregate: cannot validate sync committee signature")
+			}
+			return nil
+		})
 	}
 	return nil
 }
 
 // processSyncAggregate applies all the logic in the spec function `process_sync_aggregate` except
-// verifying the BLS signatures. It returns the modified beacons state and the list of validators'
-// public keys that voted, for future signature verification.
+// verifying the BLS signatures. It returns the public keys of the validators that voted, for future
+// signature verification.
 func (imp *impl) processSyncAggregate(
 	s abstract.BeaconState,
 	sync *cltypes.SyncAggregate,
@@ -1122,35 +1126,37 @@ func (imp *impl) ProcessAttestations(
 	attestations *solid.ListSSZ[*solid.Attestation],
 	parentSlot uint64,
 ) error {
-	attestingIndiciesSet := make([][]uint64, attestations.Len())
 	baseRewardPerIncrement := s.BaseRewardPerIncrement()
 
-	var err error
-	if err := solid.RangeErr[*solid.Attestation](attestations, func(i int, a *solid.Attestation, _ int) error {
-		if attestingIndiciesSet[i], err = imp.processAttestation(s, a, baseRewardPerIncrement, parentSlot); err != nil {
+	var pending sync.WaitGroup
+	signatureErrs := make([]error, attestations.Len())
+	start := time.Now()
+
+	err := solid.RangeErr[*solid.Attestation](attestations, func(i int, a *solid.Attestation, _ int) error {
+		indices, err := imp.processAttestation(s, a, baseRewardPerIncrement, parentSlot)
+		if err != nil || !imp.FullValidation {
 			return err
 		}
+		// Unsorted but unique: committees of one slot are disjoint.
+		indexed := state.GetUnsortedIndexedAttestation(a, indices)
+		pending.Go(func() {
+			_, signatureErrs[i] = state.IsValidUniqueIndexedAttestation(s, indexed)
+		})
 		return nil
-	}); err != nil {
+	})
+	if err != nil || !imp.FullValidation {
+		pending.Wait()
 		return err
-	}
-	if err != nil {
-		return err
-	}
-	var valid bool
-	if imp.FullValidation {
-		start := time.Now()
-		valid, err = verifyAttestations(s, attestations, attestingIndiciesSet)
-		if err != nil {
-			return err
-		}
-		if !valid {
-			return errors.New("ProcessAttestation: wrong bls data")
-		}
-		monitor.ObserveAttestationBlockProcessingTime(start)
 	}
 
-	return nil
+	return imp.CheckSignatures(func() error {
+		pending.Wait()
+		if err := cmp.Or(signatureErrs...); err != nil {
+			return fmt.Errorf("attestation signature: %w", err)
+		}
+		monitor.ObserveAttestationBlockProcessingTime(start)
+		return nil
+	})
 }
 
 func (imp *impl) processAttestationPostAltair(
@@ -1222,15 +1228,12 @@ func (imp *impl) processAttestationPostAltair(
 		return nil, err
 	}
 
-	var proposerRewardNumerator uint64
-
 	isCurrentEpoch := data.Target.Epoch == currentEpoch
 
 	// [New in Gloas:EIP7732] Read builder pending payment for weight accumulation
 	var payment *cltypes.BuilderPendingPayment
 	var paymentIndex int
 	var isSameSlot bool
-	var paymentWeightDelta uint64
 	if s.Version() >= clparams.GloasVersion {
 		slotsPerEpoch := beaconConfig.SlotsPerEpoch
 		if isCurrentEpoch {
@@ -1246,45 +1249,25 @@ func (imp *impl) processAttestationPostAltair(
 		}
 	}
 
-	for _, attesterIndex := range attestingIndicies {
-		val, err := s.ValidatorEffectiveBalance(int(attesterIndex))
-		if err != nil {
-			return nil, err
-		}
-
-		baseReward := (val / beaconConfig.EffectiveBalanceIncrement) * baseRewardPerIncrement
-		hadNoParticipation := s.EpochParticipationForValidatorIndex(isCurrentEpoch, int(attesterIndex)) == 0
-		willSetNewFlag := false // [New in Gloas:EIP7732]
-		for flagIndex, weight := range beaconConfig.ParticipationWeights() {
-			flagParticipation := s.EpochParticipationForValidatorIndex(
-				isCurrentEpoch,
-				int(attesterIndex),
-			)
-			if !slices.Contains(participationFlagsIndicies, uint8(flagIndex)) ||
-				flagParticipation.HasFlag(flagIndex) {
-				continue
-			}
-			s.SetEpochParticipationForValidatorIndex(
-				isCurrentEpoch,
-				int(attesterIndex),
-				flagParticipation.Add(flagIndex),
-			)
-			proposerRewardNumerator += baseReward * weight
-			willSetNewFlag = true // [New in Gloas:EIP7732]
-		}
-
-		if s.Version() >= clparams.GloasVersion &&
-			willSetNewFlag &&
-			hadNoParticipation &&
-			isSameSlot &&
-			payment != nil && payment.Withdrawal != nil && payment.Withdrawal.Amount > 0 {
-			paymentWeightDelta += val
+	weights := beaconConfig.ParticipationWeights()
+	var flags cltypes.ParticipationFlags
+	for _, flagIndex := range participationFlagsIndicies {
+		if int(flagIndex) < len(weights) {
+			flags = flags.Add(int(flagIndex))
 		}
 	}
-
-	if s.Version() >= clparams.GloasVersion && payment != nil && paymentWeightDelta > 0 {
+	increments, newParticipantsBalance, err := s.AddEpochParticipation(isCurrentEpoch, attestingIndicies, flags)
+	if err != nil {
+		return nil, err
+	}
+	var proposerRewardNumerator uint64
+	for flagIndex, weight := range weights {
+		proposerRewardNumerator += increments[flagIndex] * baseRewardPerIncrement * weight
+	}
+	// [New in Gloas:EIP7732]
+	if isSameSlot && newParticipantsBalance > 0 && payment != nil && payment.Withdrawal != nil && payment.Withdrawal.Amount > 0 {
 		payment = payment.Clone().(*cltypes.BuilderPendingPayment)
-		payment.Weight += paymentWeightDelta
+		payment.Weight += newParticipantsBalance
 		payments := s.GetBuilderPendingPayments()
 		payments.Set(paymentIndex, payment)
 		s.SetBuilderPendingPayments(payments)
@@ -1474,54 +1457,6 @@ func (imp *impl) processAttestation(
 		return imp.processAttestationPhase0(s, attestation)
 	}
 	return imp.processAttestationPostAltair(s, attestation, baseRewardPerIncrement, parentSlot)
-}
-
-func verifyAttestations(
-	s abstract.BeaconState,
-	attestations *solid.ListSSZ[*solid.Attestation],
-	attestingIndicies [][]uint64,
-) (bool, error) {
-	indexedAttestations := make([]*cltypes.IndexedAttestation, 0, attestations.Len())
-	attestations.Range(func(idx int, a *solid.Attestation, _ int) bool {
-		// Unsorted but unique: committees of one slot are disjoint.
-		indexedAttestations = append(indexedAttestations, state.GetUnsortedIndexedAttestation(a, attestingIndicies[idx]))
-		return true
-	})
-
-	return batchVerifyAttestations(s, indexedAttestations)
-}
-
-type indexedAttestationVerificationResult struct {
-	valid bool
-	err   error
-}
-
-// Concurrent verification of BLS.
-func batchVerifyAttestations(
-	s abstract.BeaconState,
-	indexedAttestations []*cltypes.IndexedAttestation,
-) (valid bool, err error) {
-	c := make(chan indexedAttestationVerificationResult, len(indexedAttestations))
-
-	for idx := range indexedAttestations {
-		go func(idx int) {
-			valid, err := state.IsValidUniqueIndexedAttestation(s, indexedAttestations[idx])
-			c <- indexedAttestationVerificationResult{
-				valid: valid,
-				err:   err,
-			}
-		}(idx)
-	}
-	for range indexedAttestations {
-		result := <-c
-		if result.err != nil {
-			return false, result.err
-		}
-		if !result.valid {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 func (imp *impl) ProcessBlockHeader(s abstract.BeaconState, slot, proposerIndex uint64, parentRoot common.Hash, bodyRoot [32]byte) error {

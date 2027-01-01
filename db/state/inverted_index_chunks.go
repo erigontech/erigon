@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/db/kv"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/prune"
 )
@@ -145,14 +146,47 @@ func (w *iiChunkWriter) flush() error {
 func (w *iiChunkWriter) put(key []byte, txNums []uint64) error {
 	var seek [8]byte
 	binary.BigEndian.PutUint64(seek[:], txNums[0])
-	v, err := w.c.SeekBothRange(key, seek[:])
-	if err != nil {
-		return err
+	var last []byte
+	if c, ok := w.c.(*mdbx.MdbxDupSortCursor); ok {
+		_, first, err := c.SeekExact(key)
+		if err != nil {
+			return err
+		}
+		if first == nil {
+			return w.putChunks(key, txNums)
+		}
+		if bytes.Compare(first, seek[:]) >= 0 {
+			return w.mergeFrom(key, seek[:], first, txNums)
+		}
+		last, err = c.LastDup()
+		if err != nil {
+			return err
+		}
 	}
-	if v != nil { // txNums go into or before existing chunks
+	if last == nil || bytes.Compare(last, seek[:]) >= 0 {
+		v, err := w.c.SeekBothRange(key, seek[:])
+		if err != nil {
+			return err
+		}
+		if v == nil {
+			return w.putChunks(key, txNums)
+		}
 		return w.mergeFrom(key, seek[:], v, txNums)
 	}
-	return w.appendToLast(key, txNums)
+	var err error
+	if w.old, err = decodeIIChunk(w.old[:0], last); err != nil {
+		return err
+	}
+	lastLen := len(w.old)
+	w.old = append(w.old, txNums...)
+	n := iiChunkFit(w.old)
+	if n > lastLen {
+		w.buf = appendIIChunk(w.buf[:0], w.old[:n])
+		if err := w.c.PutCurrent(key, w.buf); err != nil {
+			return err
+		}
+	}
+	return w.putChunks(key, w.old[n:])
 }
 
 // mergeFrom rewrites the chunks of key from v, the one at the cursor, on together with txNums.
@@ -181,34 +215,6 @@ func (w *iiChunkWriter) takeChunk(v []byte) error {
 	}
 	w.old = old
 	return w.c.DeleteCurrent()
-}
-
-// appendToLast adds txNums above every chunk of key to its last chunk and new chunks after it.
-func (w *iiChunkWriter) appendToLast(key []byte, txNums []uint64) error {
-	k, _, err := w.c.SeekExact(key)
-	if err != nil {
-		return err
-	}
-	if k == nil {
-		return w.putChunks(key, txNums)
-	}
-	last, err := w.c.LastDup()
-	if err != nil {
-		return err
-	}
-	if w.old, err = decodeIIChunk(w.old[:0], last); err != nil {
-		return err
-	}
-	lastLen := len(w.old)
-	w.old = append(w.old, txNums...)
-	n := iiChunkFit(w.old)
-	if n > lastLen {
-		w.buf = appendIIChunk(w.buf[:0], w.old[:n])
-		if err := w.c.PutCurrent(key, w.buf); err != nil {
-			return err
-		}
-	}
-	return w.putChunks(key, w.old[n:])
 }
 
 func (w *iiChunkWriter) putChunks(key []byte, txNums []uint64) error {

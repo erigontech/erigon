@@ -1106,13 +1106,13 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 	if compErr != nil {
 		return compErr
 	}
-	defer vComp.Close()
+	vWriter := h.dataWriter(ctx, vComp)
+	defer vWriter.Close()
 	efComp, compErr := seg.NewCompressor(ctx, "commitment_convert_v3 .ef", efPath, h.dirs.Tmp, ii.CompressorCfg, log.LvlTrace, logger)
 	if compErr != nil {
 		return compErr
 	}
 	defer efComp.Close()
-	vWriter := h.dataWriter(ctx, vComp)
 	efWriter := ii.dataWriter(efComp, false)
 
 	var (
@@ -1171,7 +1171,7 @@ func convertCommitmentHistoryFileV3(ctx context.Context, at *AggregatorRoTx, vFi
 	if err := efWriter.Compress(); err != nil {
 		return err
 	}
-	vComp.Close()
+	vWriter.Close()
 	efComp.Close()
 	written := time.Now()
 

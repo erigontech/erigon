@@ -20,9 +20,11 @@ Caplin is enabled by default, at which point an external consensus layer is no l
 
 ## Retention
 
-Embedded Caplin reads `<datadir>/caplin/retention.json` before Erigon opens `chaindata`. Caplin saves the first setting or a reduction after it loads the checkpoint state and opens its databases, before pruning. If startup fails before then, Caplin neither creates nor updates the retention file.
+Embedded Caplin reads `<datadir>/caplin/retention.json` before Erigon opens `chaindata`. Caplin saves the setting after it loads the checkpoint state, opens its databases and sets up the P2P listeners. Pruning starts later. If startup fails before the listeners are ready, the retention file stays unchanged.
 
-Without retention flags, Caplin uses the stored setting. A new data directory defaults to `minimal`. If the index contains a finalized slot from an older version and there is no retention file, Caplin keeps the old behavior until you use `--caplin.prune.*`.
+Without retention flags, Caplin uses the stored setting. A new data directory defaults to `minimal`. If the index contains a finalized slot from an older version and there is no retention file, Caplin keeps the old behavior until you use `--caplin.prune.*`. On that first start with the new flags, Caplin has no stored setting to compare and gives no warning if you reduce retention.
+
+If Caplin cannot read `retention.json`, restore the file from a backup of this data directory. If you remove the file and start without retention flags, Caplin can prune an archive. If you know the previous setting, you can instead stop the node, move the damaged file aside and start Erigon once with all the `--caplin.prune.*` flags for that setting.
 
 Standalone Caplin and nodes that use `--caplin.use-engine-api` support only `minimal` retention. Both refuse to start if the stored setting keeps more history.
 
@@ -35,17 +37,17 @@ Only `--caplin.prune.*` flags can reduce stored retention. Removing a deprecated
 
 Any `--caplin.prune.*` flag sets the whole retention setting. In `pruned` mode, each part you omit returns to its default, even if the stored setting keeps more. For example, on a mainnet archive node, passing only `--caplin.prune.sidecars=131072` turns off block and state archiving.
 
-If you kept the default sidecar windows or used a fixed start slot above zero, the retention check accepts a distance up to the shorter of the blob and data column windows. To switch from a fixed start slot above zero to a longer distance, or from a distance to a fixed slot, reset first. When you first set or raise the blob archive start slot, `erigon seg integrity` can still check blobs from the previous slot in `chaindata` until the next Erigon start.
+If you kept the default sidecar windows or used a fixed start slot above zero, the retention check accepts a distance up to the shorter of the blob and data column windows. To switch from a fixed start slot above zero to a longer distance, or from a distance to a fixed slot, reset first.
 
 To repair a damaged index, stop the node and run `erigon seg reset --datadir=<datadir> --chain=<chain> --caplin --dry-run`. Review the files listed before you repeat the command without `--dry-run`. The reset deletes `chaindata`, the Caplin index and local snapshots outside the published list. It keeps `caplin/blobs`, `caplin/column` and `caplin/retention.json`. The stored limits still apply. If there was no retention file, Caplin treats the next start as a new data directory.
 
-To clear the retention setting, use `--caplin-blobs` instead of `--caplin`. This also deletes blob sidecars and data columns. Peers may no longer have older data. Start with the new flags. For a custom genesis file, an unknown chain or a chain without a published snapshot list, use a new data directory instead of a reset.
+To clear the retention setting, use `--caplin-blobs` instead of `--caplin`. Check the chain and the file list with `--dry-run` first. This reset also deletes blob sidecars and data columns. Peers may no longer have older data. Start with the new flags. For a custom genesis file, an unknown chain or a chain without a published snapshot list, use a new data directory instead of a reset.
 
 | Flag | Values | Meaning |
 |------|--------|---------|
 | `--caplin.prune.mode` | `archive`, `pruned`, `minimal` | `minimal` keeps the serving windows of the chain. `archive` keeps all blocks, states and whole blobs. It keeps data column sidecars only for the serving window. `pruned` applies the other three flags to `minimal`. |
 | `--caplin.prune.distance` | `keep-all` | Keeps beacon blocks since genesis. A number of blocks is not available yet |
-| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. If you switch from a full blob archive to a longer slot count, Caplin warns that older data columns are missing. The extra range fills as the head advances. |
+| `--caplin.prune.sidecars` | `<slots>`, `from:<slot>`, `keep-all` | A slot count keeps whole blobs and data column sidecars for that many slots behind the current slot. `from:<slot>` keeps blobs from that slot. `keep-all` keeps all blobs. Both keep data column sidecars only for the serving window. If you switch from a stored full blob archive to a distance longer than the column serving window, Caplin warns that older data columns are missing. The extra range fills as the head advances. |
 | `--caplin.prune.states` | `0` (default), `keep-all` | Keeps historical beacon states |
 
 * One of the last three flags without `--caplin.prune.mode` means `pruned`. With `archive` or `minimal` it is an error.
@@ -126,16 +128,21 @@ When Caplin is running, it exposes a Beacon API that external tools can query. T
 |------|---------|-------------|
 | `--beacon.api.addr` | `localhost` | Listening address for the Beacon API |
 | `--beacon.api.port` | `5555` | Listening port for the Beacon API |
-| `--beacon.api.cors.allow-origins` | (empty) | Cross-Origin Resource Sharing (CORS) allowed origins |
+| `--beacon.api.vhosts` | (empty) | Additional exact hostnames without ports. Use the ASCII (Punycode) form for internationalized names. Wildcards are unsupported and `any` is a literal hostname. Caplin accepts localhost, IP addresses and the configured listen name by default. |
+| `--beacon.api.cors.allow-origins` | (empty) | CORS is off by default. Every cross-origin POST requires an exact origin such as `https://dashboard.example` and an allowed method, even for queries such as `validator_balances`. Omit the default port (`:443` for HTTPS or `:80` for HTTP) to match the browser’s `Origin` header. For credentialed requests, list exact origins only. |
 | `--beacon.api.cors.allow-methods` | `GET, POST, PUT, DELETE, OPTIONS` | CORS allowed methods |
 | `--beacon.api.cors.allow-credentials` | `false` | Allow credentials in CORS requests |
-| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp` or `tcp4` or `tcp6`) |
-| `--beacon.api.read.timeout` | `5` | HTTP server read timeout, in seconds |
+| `--beacon.api.protocol` | `tcp` | Network protocol (`tcp`, `tcp4` or `tcp6`). Standalone Caplin always uses `tcp`. |
+| `--beacon.api.read.timeout` | `5` (embedded), `60` (standalone) | HTTP server read timeout, in seconds |
 | `--beacon.api.write.timeout` | `31536000` | HTTP server write timeout, in seconds (~1 year) |
-| `--beacon.api.idle.timeout` | `25` | HTTP server idle timeout, in seconds |
+| `--beacon.api.idle.timeout` | `25` | Idle timeout in seconds for embedded Caplin. Standalone Caplin uses the write timeout. |
 | `--beacon.api.preserve-graffiti` | `false` | Use validator-supplied graffiti exactly as given, without prefixing the EL+CL client identification segment |
 
-The API is not served until you enable it with `--beacon.api=<namespaces>`; see [Caplin for staking](../staking/caplin) for the full namespace list.
+For JSON POST requests, set `Content-Type: application/json` (for example, `curl -H 'Content-Type: application/json' -d '[]'`). For SSZ, use `application/octet-stream` on endpoints that support it. The default form encoding from `curl -d` returns HTTP 415 for non-empty POST bodies.
+
+Behind a reverse proxy, preserve the original `Host` header (in nginx, `proxy_set_header Host $http_host;`) and add the public hostname to `--beacon.api.vhosts`. Rewriting the host can cause browser POST requests to return HTTP 403.
+
+Enable the API with `--beacon.api=<namespaces>`. In embedded Caplin, `--chain=dev` enables `beacon,node,validator,config,events` automatically. See [Caplin for staking](../staking/caplin) for the full namespace list.
 
 By default, block-production requests that include a `graffiti` value have the [client-version graffiti standard](https://github.com/ethereum/execution-apis/blob/main/src/engine/identification.md)'s identification segment (execution and consensus client codes and commit prefixes, e.g. `EGab48CN5c2c`) prefixed to them, truncating the supplied graffiti to fit the 32-byte field if needed. Set `--beacon.api.preserve-graffiti` to use the supplied graffiti as decoded instead, with no prefix or truncation. A supplied `graffiti` value shorter than 32 bytes is right-padded (its bytes come first, zero bytes fill the rest) under both settings.
 

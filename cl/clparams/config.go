@@ -49,11 +49,10 @@ type CaplinConfig struct {
 	AcceptAttesterSlashings bool
 	// Archive related config
 	Retention                 CaplinRetention
-	PruneFlagsSet             bool            `json:"-" toml:"-" yaml:"-"`
-	RetentionStored           bool            `json:"-" toml:"-" yaml:"-"`
-	PreviousRetention         CaplinRetention `json:"-" toml:"-" yaml:"-"`
-	DeprecatedFlags           string          `json:"-" toml:"-" yaml:"-"`
-	AdvisedRetention          CaplinRetention `json:"-" toml:"-" yaml:"-"`
+	PruneFlagsSet             bool             `json:"-" toml:"-" yaml:"-"`
+	StoredRetention           *CaplinRetention `json:"-" toml:"-" yaml:"-"`
+	DeprecatedFlags           string           `json:"-" toml:"-" yaml:"-"`
+	AdvisedRetention          CaplinRetention  `json:"-" toml:"-" yaml:"-"`
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
 	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;

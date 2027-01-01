@@ -48,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/kv/membatchwithdb"
 	"github.com/erigontech/erigon/db/kv/order"
 	"github.com/erigontech/erigon/db/kv/stream"
 	"github.com/erigontech/erigon/db/kv/stream/streamtest"
@@ -1990,6 +1991,23 @@ func TestInvertedIndexChunks(t *testing.T) {
 		require.Greater(t, n, uint64(4))
 		requireIIChunks(t, tx, table, m)
 	})
+	t.Run("append_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 6)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_empty_key", func(t *testing.T) {
+		tx, table, m := setup(t)
+		iiChunkAdd(t, tx, table, m, "", 3, 9)
+		iiChunkAdd(t, tx, table, m, "", 5)
+		requireIIChunks(t, tx, table, m)
+	})
+	t.Run("merge_into_middle_chunk", func(t *testing.T) {
+		tx, table, m := setup(t)
+		txNums := m["k"]
+		iiChunkAdd(t, tx, table, m, "k", txNums[1500], txNums[1500]+1)
+		requireIIChunks(t, tx, table, m)
+	})
 	t.Run("merge_below_last_chunk", func(t *testing.T) {
 		tx, table, m := setup(t)
 		txNums := m["k"]
@@ -2018,6 +2036,8 @@ func TestInvertedIndexChunks(t *testing.T) {
 			require.NoError(t, tx.Put(ii.ValuesTable, []byte("k"), binary.BigEndian.AppendUint64(nil, n)))
 			m.add("k", n)
 		}
+		requireIIChunks(t, tx, ii.ValuesTable, m)
+		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 12, 13)
 		requireIIChunks(t, tx, ii.ValuesTable, m)
 		iiChunkAdd(t, tx, ii.ValuesTable, m, "k", 15, 20)
 		iiChunkDelete(t, tx, ii.ValuesTable, m, "k", 9, 16)
@@ -2066,6 +2086,59 @@ func TestInvertedIndexChunks(t *testing.T) {
 			requireIIChunks(t, tx, ii.ValuesTable, m)
 		}
 	})
+}
+
+type dupCursorSource struct {
+	kv.TemporalTx
+	tx kv.Tx
+}
+
+func (s dupCursorSource) CursorDupSort(table string) (kv.CursorDupSort, error) {
+	return s.tx.CursorDupSort(table)
+}
+
+func TestInvertedIndexOverlayMiddle(t *testing.T) {
+	_, tx := mdbxtest.NewTestTx(t)
+	table := kv.TblLogAddressIdx
+	chunks := iiChunkModel{}
+	iiChunkAdd(t, tx, table, chunks, "k", 3, 70000)
+
+	overlay, err := membatchwithdb.NewMemoryBatch(dupCursorSource{tx: tx})
+	require.NoError(t, err)
+	defer overlay.Close()
+	cursor, err := overlay.RwCursorDupSort(table)
+	require.NoError(t, err)
+	defer cursor.Close()
+	writer := &iiChunkWriter{c: cursor}
+	require.NoError(t, writer.put([]byte("k"), []uint64{69999}))
+	require.NoError(t, writer.put([]byte("k"), []uint64{70001}))
+
+	first, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{3}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{3}), first)
+	merged, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{69999}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{69999, 70000}), merged)
+	appended, err := cursor.SeekBothRange([]byte("k"), appendIIChunk(nil, []uint64{70001}))
+	require.NoError(t, err)
+	require.Equal(t, appendIIChunk(nil, []uint64{70001}), appended)
+
+	for _, batch := range [][]uint64{{3, 9}, {5}} {
+		for _, n := range batch {
+			require.NoError(t, writer.add([]byte{}, binary.BigEndian.AppendUint64(nil, n)))
+		}
+		require.NoError(t, writer.flush())
+	}
+	v, err := cursor.SeekBothRange([]byte{}, nil)
+	require.NoError(t, err)
+	var got []uint64
+	for v != nil {
+		got, err = decodeIIChunk(got, v)
+		require.NoError(t, err)
+		_, v, err = cursor.NextDup()
+		require.NoError(t, err)
+	}
+	require.Equal(t, []uint64{3, 5, 9}, got)
 }
 
 func TestInvertedIndexPruneChunksResume(t *testing.T) {
