@@ -17,12 +17,14 @@
 package caplin1
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
 
@@ -39,6 +41,7 @@ import (
 	"github.com/erigontech/erigon/db/downloader"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
+	"github.com/erigontech/erigon/db/kv/mdbx"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/snapcfg"
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
@@ -204,5 +207,25 @@ func TestRetireBlobSnapshotsUsesNetworkList(t *testing.T) {
 			require.NoFileExists(t, first.Path)
 			require.FileExists(t, newest.Path)
 		})
+	}
+}
+
+func TestOpenCaplinDatabaseClosesDBsOnBeginRwError(t *testing.T) {
+	dbPath, blobDir := t.TempDir(), t.TempDir()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	db, blobStorage, closeDBs, err := OpenCaplinDatabase(ctx, dbPath, blobDir, false)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, db)
+	require.Nil(t, blobStorage)
+	require.Nil(t, closeDBs)
+
+	for _, path := range []string{dbPath, filepath.Join(blobDir, "chaindata")} {
+		require.FileExists(t, filepath.Join(path, "mdbx.dat"))
+		reopened, err := mdbx.New(dbcfg.CaplinDB, log.New()).Path(path).Open(t.Context())
+		if assert.NoError(t, err, path) {
+			reopened.Close()
+		}
 	}
 }

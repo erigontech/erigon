@@ -89,7 +89,7 @@ type MdbxOpts struct {
 	verbosity                 kv.DBVerbosityLvl
 	label                     kv.Label // marker to distinct db instances - one process may open many databases. for example to collect metrics of only 1 database
 
-	inMem, autoRemove bool
+	inMem bool
 
 	// roTxsLimiter - without this limiter - it's possible to reach 10K threads (if 10K rotx will wait for IO) - and golang will crush https://groups.google.com/g/golang-dev/c/igMoDruWNwo
 	// most of db must set explicit `roTxsLimiter <= 9K`.
@@ -242,11 +242,10 @@ func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
 	}
 	return opts.RemoveFlags(flag)
 }
-func (opts MdbxOpts) WriteMap(v bool) MdbxOpts   { return opts.boolToFlag(v, mdbx.WriteMap) }
-func (opts MdbxOpts) Exclusive(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.Exclusive) }
-func (opts MdbxOpts) Readonly(v bool) MdbxOpts   { return opts.boolToFlag(v, mdbx.Readonly) }
-func (opts MdbxOpts) Accede(v bool) MdbxOpts     { return opts.boolToFlag(v, mdbx.Accede) }
-func (opts MdbxOpts) AutoRemove(v bool) MdbxOpts { opts.autoRemove = v; return opts }
+func (opts MdbxOpts) WriteMap(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.WriteMap) }
+func (opts MdbxOpts) Exclusive(v bool) MdbxOpts { return opts.boolToFlag(v, mdbx.Exclusive) }
+func (opts MdbxOpts) Readonly(v bool) MdbxOpts  { return opts.boolToFlag(v, mdbx.Readonly) }
+func (opts MdbxOpts) Accede(v bool) MdbxOpts    { return opts.boolToFlag(v, mdbx.Accede) }
 
 func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	if tmpDir != "" {
@@ -260,7 +259,6 @@ func (opts MdbxOpts) InMem(tmpDir string) MdbxOpts {
 	}
 	opts.path = path
 	opts.inMem = true
-	opts.autoRemove = true
 	opts.flags = mdbx.UtterlyNoSync | mdbx.NoMetaSync | mdbx.NoMemInit
 	opts.growthStep = 2 * datasize.MB
 	opts.mapSize = 16 * datasize.GB
@@ -777,15 +775,23 @@ func (db *MdbxKV) Close() {
 	}
 	db.drainRoTxPool()
 
+	// libmdbx does not sync the data file of an unlinked DB on close. Windows cannot unlink an open file.
+	removeBeforeClose := db.opts.inMem && runtime.GOOS != "windows"
+	if removeBeforeClose {
+		db.removeFiles()
+	}
 	if db.env != nil {
 		db.env.Close()
 		db.env = nil
 	}
+	if db.opts.inMem && !removeBeforeClose {
+		db.removeFiles()
+	}
+}
 
-	if db.opts.autoRemove {
-		if err := dir.RemoveAll(db.opts.path); err != nil {
-			db.log.Warn("failed to remove in-mem db file", "err", err)
-		}
+func (db *MdbxKV) removeFiles() {
+	if err := dir.RemoveAll(db.opts.path); err != nil {
+		db.log.Warn("failed to remove in-mem db file", "err", err)
 	}
 }
 

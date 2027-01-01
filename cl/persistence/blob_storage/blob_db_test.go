@@ -18,7 +18,9 @@ package blob_storage
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"runtime"
 	"slices"
 	"strings"
@@ -28,6 +30,7 @@ import (
 
 	goethkzg "github.com/crate-crypto/go-eth-kzg"
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/clparams"
@@ -276,7 +279,6 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 		release: make(chan struct{}),
 	}
 	storage := NewBlobStore(db, fs)
-	bs := storage.(*BlobStore)
 	const slot = 2*subdivisionSlot + 1
 	oldRoot, lateRoot := common.Hash{1}, common.Hash{2}
 	releaseRemove := sync.OnceFunc(func() { close(fs.release) })
@@ -284,7 +286,7 @@ func TestBlobStoreWriterWaitingForSlotDoesNotBlockPrune(t *testing.T) {
 
 	require.NoError(t, storage.WriteBlobSidecars(t.Context(), oldRoot, []*cltypes.BlobSidecar{testSidecar(slot, 0, 1)}))
 	require.NoError(t, fs.MkdirAll("0", 0o755))
-	_, fs.path = bs.path(slot, oldRoot, 0)
+	_, fs.path = storage.path(slot, oldRoot, 0)
 
 	removeDone := make(chan error, 1)
 	go func() { removeDone <- storage.RemoveBlobSidecars(context.Background(), slot, oldRoot) }()
@@ -400,6 +402,185 @@ func (c *createOrderFs) order() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return slices.Clone(c.creates)
+}
+
+func waitForBlobStoreClose(t *testing.T, bs *BlobStore) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		if !bs.pruneMutex.TryRLock() {
+			return true
+		}
+		bs.pruneMutex.RUnlock()
+		return false
+	}, 5*time.Second, time.Millisecond, "Close did not wait for the write in flight")
+}
+
+func TestBlobStoreCloseDrainsTheWriteInFlightAndRefusesLaterOnes(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	fs := newCreateOrderFs(afero.NewMemMapFs())
+	bs := NewBlobStore(db, fs)
+	const slot = 100
+	root, lateRoot := common.Hash{1}, common.Hash{2}
+
+	entered, release := make(chan struct{}), make(chan struct{})
+	releaseWrite := sync.OnceFunc(func() { close(release) })
+	defer releaseWrite()
+	var once sync.Once
+	fs.hook = func(string) {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- bs.WriteBlobSidecars(context.Background(), root, []*cltypes.BlobSidecar{testSidecar(slot, 0, 1)})
+	}()
+	<-entered
+
+	var count uint32
+	var countErr error
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		bs.Close()
+		count, countErr = bs.KzgCommitmentsCount(context.Background(), root)
+	}()
+	waitForBlobStoreClose(t, bs)
+
+	releaseWrite()
+	require.NoError(t, <-writeDone)
+	<-closed
+	require.NoError(t, countErr)
+	require.EqualValues(t, 1, count, "Close returned before the write committed its row")
+
+	err := bs.WriteBlobSidecars(t.Context(), lateRoot, []*cltypes.BlobSidecar{testSidecar(slot, 0, 2)})
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+	exists, err := bs.BlobSidecarExists(t.Context(), slot, lateRoot, 0)
+	require.NoError(t, err)
+	require.False(t, exists)
+}
+
+type blockingCommitDB struct {
+	kv.RwDB
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *blockingCommitDB) Update(ctx context.Context, fn func(tx kv.RwTx) error) error {
+	return d.RwDB.Update(ctx, func(tx kv.RwTx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		close(d.entered)
+		<-d.release
+		return nil
+	})
+}
+
+func TestBlobStoreCloseWaitsForTheEmptyBatchInFlight(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+
+	blocking := &blockingCommitDB{RwDB: db, entered: make(chan struct{}), release: make(chan struct{})}
+	bs := NewBlobStore(blocking, afero.NewMemMapFs())
+	root := common.Hash{1}
+	releaseCommit := sync.OnceFunc(func() { close(blocking.release) })
+	defer releaseCommit()
+
+	writeDone := make(chan error, 1)
+	go func() { writeDone <- bs.WriteBlobSidecars(context.Background(), root, nil) }()
+	select {
+	case <-blocking.entered:
+	case err := <-writeDone:
+		t.Fatalf("empty batch returned before the index update: %v", err)
+	}
+
+	closeCouldProceed := bs.pruneMutex.TryLock()
+	if closeCouldProceed {
+		bs.pruneMutex.Unlock()
+	}
+	require.False(t, closeCouldProceed, "Close would not wait for the empty batch's DB write")
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		bs.Close()
+	}()
+	waitForBlobStoreClose(t, bs)
+	releaseCommit()
+	require.NoError(t, <-writeDone)
+	<-closed
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+		require.NoError(t, err)
+		require.Equal(t, []byte{0, 0, 0, 0}, row)
+		return nil
+	}))
+}
+
+func TestBlobStoreCloseRefusesALaterEmptyBatch(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := NewBlobStore(db, afero.NewMemMapFs())
+	root := common.Hash{1}
+
+	bs.Close()
+	err := bs.WriteBlobSidecars(t.Context(), root, nil)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
+
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.BlockRootToKzgCommitments, root[:])
+		require.NoError(t, err)
+		require.Nil(t, row, "a refused empty batch must not leave a count row")
+		return nil
+	}))
+}
+
+func TestBlobStoreCloseRefusesALaterRemove(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := NewBlobStore(db, afero.NewMemMapFs())
+	root := common.Hash{1}
+	const slot = 100
+	sidecar := testSidecar(slot, 0, 1)
+	require.NoError(t, bs.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+
+	bs.Close()
+	assert.ErrorIs(t, bs.RemoveBlobSidecars(t.Context(), slot, root), io.ErrClosedPipe)
+	sidecars, found, err := bs.ReadBlobSidecars(t.Context(), slot, root)
+	require.NoError(t, err)
+	require.True(t, found, "a refused remove must leave the sidecar readable")
+	require.Len(t, sidecars, 1)
+}
+
+func TestBlobStoreClosePreservesHistoryEnd(t *testing.T) {
+	db := setupTestDB(t)
+	defer db.Close()
+	bs := NewBlobStore(db, afero.NewMemMapFs())
+	bs.Close()
+
+	_, err := bs.KeepHistory(t.Context(), 100_000, 20_000)
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+	stored := binary.BigEndian.AppendUint64(nil, subdivisionSlot)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		row, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		require.NoError(t, err)
+		assert.Nil(t, row)
+		return tx.Put(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey, stored)
+	}))
+
+	assert.ErrorIs(t, bs.ForgetHistory(t.Context()), io.ErrClosedPipe)
+	require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+		row, err := tx.GetOne(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
+		require.NoError(t, err)
+		require.Equal(t, stored, row, "a refused ForgetHistory must keep the history end")
+		return nil
+	}))
 }
 
 func TestBlobStoreRemoveSucceedsWhenAFileIsAlreadyGone(t *testing.T) {
@@ -528,7 +709,7 @@ func TestBlobStoreEmptyBatchRecordsItsZeroRowWithoutLocking(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
-	bs := NewBlobStore(db, afero.NewMemMapFs()).(*BlobStore)
+	bs := NewBlobStore(db, afero.NewMemMapFs())
 	root := common.Hash{3}
 
 	for i := range bs.locks {

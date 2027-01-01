@@ -57,7 +57,7 @@ type BlobStore struct {
 	historyRead atomic.Bool
 }
 
-func NewBlobStore(db kv.RwDB, fs afero.Fs) BlobStorage {
+func NewBlobStore(db kv.RwDB, fs afero.Fs) *BlobStore {
 	bs := &BlobStore{db: db}
 	bs.bucketStore.init(fs)
 	bs.dropRows = deleteRootRows(db, kv.BlockRootToKzgCommitments)
@@ -98,6 +98,9 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		defer bs.finishWrite()
 		err := func() error {
 			defer lock.Unlock()
+			if bs.closed {
+				return io.ErrClosedPipe
+			}
 			for _, blobSidecar := range blobSidecars {
 				if _, err := bs.writeAdmitted(blobSidecar.SignedBlockHeader.Header.Slot, blockRoot, blobSidecar.Index, blobSidecar); err != nil {
 					return err
@@ -108,19 +111,19 @@ func (bs *BlobStore) WriteBlobSidecars(ctx context.Context, blockRoot common.Has
 		if err != nil {
 			return err
 		}
+	} else {
+		bs.pruneMutex.RLock()
+		defer bs.pruneMutex.RUnlock()
+		if bs.closed {
+			return io.ErrClosedPipe
+		}
 	}
 	val := make([]byte, 4)
 	binary.LittleEndian.PutUint32(val, uint32(len(blobSidecars)))
-	tx, err := bs.db.BeginRw(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	// Wait for the blob to be written on disk and then write the index on mdbx
-	if err := tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return bs.db.Update(ctx, func(tx kv.RwTx) error {
+		return tx.Put(kv.BlockRootToKzgCommitments, blockRoot[:], val)
+	})
 }
 
 // ReadBlobSidecars reads the sidecars from the database. it assumes that all blobSidecars are for the same blockRoot and we have all of them.
@@ -167,6 +170,10 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 	if bs.historyRead.Load() {
 		return 0, nil
 	}
+	if err := bs.startMaintenance(); err != nil {
+		return 0, err
+	}
+	defer bs.maintenance.Done()
 	buckets, err := bs.buckets()
 	if err != nil {
 		return 0, err
@@ -198,6 +205,10 @@ func (bs *BlobStore) KeepHistory(ctx context.Context, floor, window uint64) (uin
 }
 
 func (bs *BlobStore) ForgetHistory(ctx context.Context) error {
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 	return bs.db.Update(ctx, func(tx kv.RwTx) error {
 		return tx.Delete(kv.DatabaseInfo, kv.CaplinBlobsHistoryEndKey)
 	})
@@ -246,6 +257,10 @@ func (bs *BlobStore) RemoveBlobSidecars(ctx context.Context, slot uint64, blockR
 	lock := bs.forSlot(slot)
 	lock.Lock()
 	defer lock.Unlock()
+	if err := bs.startMaintenance(); err != nil {
+		return err
+	}
+	defer bs.maintenance.Done()
 
 	tx, err := bs.db.BeginRw(ctx)
 	if err != nil {

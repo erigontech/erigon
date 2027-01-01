@@ -920,3 +920,53 @@ func TestStopEndsSignerRecovery(t *testing.T) {
 	_, err = tracer.GetResult()
 	require.ErrorContains(t, err, timeout.Error())
 }
+
+type storageReadErrReader struct{ *state.NoopReader }
+
+func (storageReadErrReader) ReadAccountStorage(accounts.Address, accounts.StorageKey) (uint256.Int, bool, error) {
+	return uint256.Int{}, false, errors.New("storage read failed")
+}
+
+func TestGetStateStopsTheTraceOnAReadError(t *testing.T) {
+	tracer, err := newJsTracer(`{
+		value: null,
+		storageAccess: function(addr, slot, db) { this.value = toHex(db.getState(addr, slot)); },
+		fault: function() {},
+		result: function() { return this.value.length; }
+	}`, nil, nil)
+	require.NoError(t, err)
+	ts := state.New(storageReadErrReader{state.NewNoopReader()})
+	t.Cleanup(ts.Close)
+	addr := accounts.InternAddress(common.HexToAddress("0x1000"))
+	env := vm.NewEVM(evmtypes.BlockContext{}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, addr.Value(), nil, 100_000, nil, nil), accounts.ZeroAddress)
+	tracer.OnStorageAccess(addr, accounts.InternKey(common.Hash{}))
+	_, err = tracer.GetResult()
+	require.ErrorContains(t, err, "storage read failed")
+}
+
+func TestLegacy4byteSkipsAFaultedCall(t *testing.T) {
+	tracer, err := newJsTracer("4byteTracerLegacy", nil, nil)
+	require.NoError(t, err)
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	parent := accounts.InternAddress(common.HexToAddress("0x2000"))
+	child := accounts.InternAddress(common.HexToAddress("0x1000"))
+	require.NoError(t, ts.SetCode(parent, []byte{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH0),
+		byte(vm.PUSH2), 0x10, 0x00, byte(vm.PUSH2), 0x27, 0x10, byte(vm.CALL), byte(vm.POP), byte(vm.STOP),
+	}, tracing.CodeChangeUnspecified))
+	// The child calls with 4 input bytes 2 MiB past its empty memory: the memory growth runs out of gas.
+	require.NoError(t, ts.SetCode(child, []byte{
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.PUSH1), 4, byte(vm.PUSH3), 0x20, 0x00, 0x00,
+		byte(vm.PUSH0), byte(vm.PUSH0), byte(vm.GAS), byte(vm.CALL), byte(vm.STOP),
+	}, tracing.CodeChangeUnspecified))
+	env := vm.NewEVM(evmtypes.BlockContext{Transfer: misc.Transfer}, evmtypes.TxContext{}, ts, chain.AllProtocolChanges, vm.Config{Tracer: tracer.Hooks})
+	tracer.OnTxStart(env.GetVMContext(), types.NewTransaction(0, parent.Value(), nil, 500_000, nil, nil), accounts.ZeroAddress)
+	_, _, _, err = env.Call(accounts.ZeroAddress, parent, nil, mdgas.MdGas{Execution: 500_000}, uint256.Int{}, false)
+	require.NoError(t, err)
+	tracer.EmitTxEnd(&types.Receipt{}, mdgas.TxnGasUsage{}, nil)
+	result, err := tracer.GetResult()
+	require.NoError(t, err)
+	require.JSONEq(t, `{}`, string(result))
+}

@@ -123,6 +123,21 @@ func (t *dataColumnSidecarTestSuite) TestValidatePartial_Gloas() {
 
 	t.importBlock(invalidPayloadRoot, createMockGloasBlock(testSlot))
 	t.NoError(validate(invalidPayloadRoot, testSlot), "an invalid payload does not make a Gloas block invalid")
+
+	t.mockForkChoice.FinalizedCheckpointVal.Epoch = testEpoch
+	t.NoError(validate(testBlockRoot, testSlot), "the slot is after the start of the finalized epoch")
+	finalizedStartSlot := testEpoch * testSlotsPerEpoch
+	t.importBlock(testBlockRoot, createMockGloasBlock(finalizedStartSlot))
+	t.ErrorIs(validate(testBlockRoot, finalizedStartSlot), ErrIgnore)
+	t.ErrorIs(validate(failedRoot, finalizedStartSlot), ErrIgnore)
+	t.ErrorIs(validate(testBlockRoot, finalizedStartSlot-1), ErrIgnore, "finality is checked before the block's slot")
+
+	empty := createMockPartialSidecar(clparams.GloasVersion)
+	empty.CellsPresentBitmap = solid.BitlistFromBytes([]byte{0b10}, 1)
+	group := &cltypes.PartialDataColumnGroupID{BeaconBlockRoot: testBlockRoot, Slot: finalizedStartSlot}
+	err = t.dataColumnSidecarService.ValidatePartial(t.T().Context(), 3, group, empty)
+	t.ErrorContains(err, "is empty")
+	t.NotErrorIs(err, ErrIgnore)
 }
 
 func (t *dataColumnSidecarTestSuite) TestValidatePartial_IgnoresSchemaOfAnotherFork() {
