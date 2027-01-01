@@ -19,6 +19,7 @@ package main
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,13 +28,40 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/urfave/cli/v3"
 
+	"github.com/erigontech/erigon/cl/clparams"
+	"github.com/erigontech/erigon/cmd/caplin/caplin1"
 	"github.com/erigontech/erigon/cmd/caplin/caplincli"
 	"github.com/erigontech/erigon/cmd/caplin/caplinflags"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelcli"
 	"github.com/erigontech/erigon/cmd/sentinel/sentinelflags"
 	"github.com/erigontech/erigon/cmd/utils"
+	"github.com/erigontech/erigon/common/log/v3"
+	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/node/logging"
 )
+
+func TestRunCaplinRefusesStoredArchive(t *testing.T) {
+	dirs := datadir.Open(t.TempDir())
+	archive := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
+	record, err := json.Marshal(archive)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(dirs.CaplinRetentionPath()), 0o700))
+	require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), record, 0o600))
+	t.Setenv("GOMEMLIMIT", "off")
+	defer log.Root().SetHandler(log.Root().GetHandler())
+	data, chain := utils.DataDirFlag, utils.ChainFlag
+	verbosity, disable := logging.LogVerbosityFlag, logging.LogDirDisableFlag
+	cmd := &cli.Command{
+		Flags:  []cli.Flag{&data, &chain, &verbosity, &disable},
+		Action: runCaplinNode,
+	}
+	err = cmd.Run(t.Context(), []string{"caplin", "--datadir=" + dirs.DataDir, "--chain=unknown", "--log.dir.disable"})
+	require.ErrorContains(t, err, "standalone Caplin keeps only the minimal Caplin retention, but the datadir stores --caplin.prune.mode=archive")
+	require.ErrorContains(t, err, "--caplin-blobs")
+	stored, err := caplin1.ReadCaplinRetention(dirs)
+	require.NoError(t, err)
+	require.Equal(t, &archive, stored)
+}
 
 func TestCaplinEngineStartup(t *testing.T) {
 	for _, test := range []struct {
