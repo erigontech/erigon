@@ -627,18 +627,6 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 				case *blockResult:
 					built := balBuilder
 					balBuilder = nil
-					// A seed violation (execution diverged from a listed BAL value on a path the
-					// computed-BAL hash cannot see) is an authoritative exec verdict for this block.
-					// bal.Process below reports it too; surfacing it here before the finalized skip
-					// covers the case where an earlier block's failure already finalized the loop,
-					// so bal.Process would be skipped and the specific divergence lost.
-					if svErr := bal.SeedViolationError(applyResult.TxIO, applyResult.BlockNum, applyResult.BlockHash, pe.logger); svErr != nil {
-						fail.consider(applyResult.BlockNum, applyResult.BlockHash, true, svErr)
-						appliedBlocks[applyResult.BlockNum] = struct{}{}
-						finalized = true
-						deliberateCancel()
-						continue
-					}
 					if finalized {
 						appliedBlocks[applyResult.BlockNum] = struct{}{}
 						continue
@@ -767,10 +755,22 @@ func (pe *parallelExecutor) execImpl(ctx context.Context,
 					blockApplyCount = 0
 
 					<-balDone
-					// Join the per-block validator spawned above; its verdict wins over
-					// a bal.Process error.
+					// Join the per-block validator spawned above; its gas/receipt/bloom verdict
+					// wins over both a seed violation and a bal.Process error.
 					if err := blockValidatorWaiter.Wait(); err != nil {
 						failInfra(fmt.Errorf("%w, block=%d, %w", rules.ErrInvalidBlock, applyResult.BlockNum, err))
+						continue
+					}
+
+					// A seed violation (execution diverged from a listed BAL value on a path the
+					// computed-BAL hash cannot see) is an authoritative exec verdict, checked after
+					// the block validator so a gas/receipt/bloom error outranks it, and before the
+					// bal.Process wrong-root verdict below.
+					if svErr := bal.SeedViolationError(applyResult.TxIO, applyResult.BlockNum, applyResult.BlockHash, pe.logger); svErr != nil {
+						fail.consider(applyResult.BlockNum, applyResult.BlockHash, true, svErr)
+						appliedBlocks[applyResult.BlockNum] = struct{}{}
+						finalized = true
+						deliberateCancel()
 						continue
 					}
 

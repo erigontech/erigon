@@ -33,6 +33,13 @@ precedence, never invent its own).
   checks below are the validation-mode "did execution reproduce the input" checks, not output-BAL
   comparisons.
 
+- **P1b — post-execution header validation (protocol).** After execution, the header's claimed
+  `gasUsed`, the receipts root and the logs bloom must match what execution produced (the per-block
+  validator). They run after P1 and **outrank P2/P3**: a block whose `gasUsed` is wrong reports
+  *gas used ...*, not *block access list mismatch*, even when the BAL also diverges. The engine's
+  own error is reported verbatim. In the parallel apply loop this validator is joined before the
+  seed violation (P2b) and the bal.Process/wrong-root verdicts are evaluated.
+
 - **P2 — BAL content vs execution (protocol).** Execution must reproduce the input BAL. Two
   sub-checks, same precedence and same error (*block access list mismatch*):
   - **P2a — computed-BAL hash.** `hash(computedBAL) == header.BlockAccessListHash`
@@ -95,6 +102,9 @@ precedence, never invent its own).
 - The apply path must evaluate the seed violation (P2b) and give it precedence over a P3 wrong-root
   for the same block (E1) — the seed violation's *block access list mismatch* supersedes the
   committer's *wrong trie root*, independent of which arrives first.
+- The per-block validator (P1b — gas used, receipts root, log bloom) must be joined and its verdict
+  given precedence over the seed violation (P2b) and the wrong-root (P3) for the same block: a
+  gas/receipt/bloom error outranks both, independent of which arrives first.
 - The P1 BAL-hash check should run as early as possible (pre-seed/async) and cancel execution, so a
   hash-wrong BAL never reaches P2/P3.
 
