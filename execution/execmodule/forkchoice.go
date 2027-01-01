@@ -613,6 +613,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if currentContext == nil {
 			return
 		}
+		e.lock.Lock()
+		if e.currentContext == currentContext {
+			e.currentContext = nil
+		}
+		e.lock.Unlock()
 		if dispatcher := e.pipelineExecutor.Dispatcher(); dispatcher != nil {
 			dispatcher.PublishOverlay(nil)
 			if overlayPublished {
@@ -1027,11 +1032,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 		e.logHeadUpdated(blockHash, fcuHeader, txnum, "head updated", stateFlushingInParallel)
 
-		// Close the persistent SD (overlay was already flushed into rwTx at
-		// the start of updateForkChoice). Clear e.currentContext so InsertBlocks
-		// creates a fresh overlay for the next block cycle.
 		if hasOverlay {
-			e.closeModuleContext()
+			e.replaceModuleContext(currentContext)
 		}
 
 		// Dispatch notifications from the overlay before flush/commit; the semaphore

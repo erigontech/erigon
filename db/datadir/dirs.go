@@ -439,6 +439,10 @@ func (d *Dirs) RenameNewVersions() error {
 	return nil
 }
 
+func (d Dirs) CaplinRetentionPath() string {
+	return filepath.Join(d.DataDir, "caplin", "retention.json")
+}
+
 func (d *Dirs) PreverifiedPath() string {
 	return filepath.Join(d.Snap, PreverifiedFileName)
 }

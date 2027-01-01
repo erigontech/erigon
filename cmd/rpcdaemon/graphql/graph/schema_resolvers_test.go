@@ -149,9 +149,15 @@ func TestTopicsFromModel(t *testing.T) {
 		t.Fatal("unexpected topic shape")
 	}
 
-	_, err = topicsFromModel([][]string{{"not-hex"}})
-	if err == nil {
-		t.Fatal("expected error for invalid topic")
+	if topics[0][0] != common.HexToHash(validTopic) {
+		t.Fatal("unexpected topic value")
+	}
+
+	for _, invalid := range []string{"not-hex", "0xff" + validTopic[2:], validTopic[:64], validTopic[2:], "0x", ""} {
+		_, err = topicsFromModel([][]string{{invalid}})
+		if err == nil {
+			t.Fatalf("expected error for invalid topic %q", invalid)
+		}
 	}
 }
 
