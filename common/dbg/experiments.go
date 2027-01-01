@@ -142,6 +142,7 @@ var (
 	DisableAdaptivePin            = EnvBool("DISABLE_ADAPTIVE_PIN", true)
 	AssertStateCache              = EnvBool("ASSERT_STATE_CACHE", false)
 	ReadAhead                     = EnvBool("READ_AHEAD", true)
+	SendersPipeline               = EnvBool("SENDERS_PIPELINE", false)
 	MempoolWarmup                 = EnvBool("MEMPOOL_WARMUP", true)
 	ReadAheadWorkers              = EnvInt("READ_AHEAD_WORKERS", estimate.AllCPUs())
 	ReadAheadWait                 = EnvBool("READ_AHEAD_WAIT", false)

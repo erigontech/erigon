@@ -323,6 +323,9 @@ func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signe
 						return &senderError{txIndex: i, err: fmt.Errorf("%w: error recovering sender for tx=%x, %w", rules.ErrInvalidBlock, txns[i].Hash(), err)}
 					}
 					r.senders[i] = from
+					if dbg.SendersPipeline {
+						txns[i].SetSender(from)
+					}
 				}
 				return nil
 			})
@@ -738,7 +741,7 @@ func (bra *BlockReadAheader) ReadBlockWithSenders(blockHash common.Hash) (*types
 		return nil, false
 	}
 	for _, txn := range body.Transactions {
-		if _, ok := txn.GetSender(); !ok {
+		if _, ok := txn.GetSender(); !ok && !dbg.SendersPipeline {
 			return nil, false
 		}
 	}

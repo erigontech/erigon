@@ -266,7 +266,9 @@ func (t *TxTask) TxSender() (accounts.Address, error) {
 	if err != nil {
 		return accounts.NilAddress, fmt.Errorf("%w: error recovering sender for tx=%x, %w", rules.ErrInvalidBlock, t.TxHash(), err)
 	}
-	log.Warn("[Execution] expensive lazy sender recovery", "blockNum", t.BlockNumber(), "txIdx", t.TxIndex)
+	if !dbg.SendersPipeline {
+		log.Warn("[Execution] expensive lazy sender recovery", "blockNum", t.BlockNumber(), "txIdx", t.TxIndex)
+	}
 	return sender, nil
 }
 

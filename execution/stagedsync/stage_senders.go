@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -244,6 +245,8 @@ func (b *sendersBatch) flush(ctx context.Context, senderCache *types.SenderCache
 		var senders []accounts.Address
 		var err error
 		switch {
+		case blk.registered != nil && dbg.SendersPipeline:
+			continue
 		case blk.registered != nil:
 			if senders, err = blk.registered.Wait(ctx); err != nil || len(senders) != n {
 				senders, err = exec.StartSendersRecovery(ctx, senderCache, blk.signer, blk.body.Transactions).Wait(ctx)
