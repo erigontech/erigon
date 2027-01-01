@@ -229,6 +229,10 @@ func TestOverlayGetLogsPreservesFailedTxOutcome(t *testing.T) {
 	require.NoError(t, err, "nonce accounting after failure must let the next txn of the same sender replay")
 	require.Len(t, logs, 1, "only the successful control transaction should emit a log")
 	require.Equal(t, hexutil.Uint(1), logs[0].TxIndex, "the log must come from the control transaction")
+
+	want, err := newEthApiForTest(newBaseApiForTest(setup.m), setup.m.DB, nil, nil).GetLogs(setup.m.Ctx, filters.FilterCriteria{FromBlock: setup.blockNumber, ToBlock: setup.blockNumber})
+	require.NoError(t, err)
+	require.Equal(t, []*types.Log(want.Logs), logs, "without overrides the logs are the ones of eth_getLogs")
 }
 
 func TestOverlayGetLogsKeepsSuccessfulFrameLogs(t *testing.T) {

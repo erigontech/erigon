@@ -86,7 +86,8 @@ Example response as in `eth_getLogs`:
       "transactionIndex": "0x7e",
       "blockHash": "0xf5b1c1783f3a0e0e5a26e862da7b77d07f6d7ba01da74182af0fc432cc62e404",
       "logIndex": "0x176",
-      "removed": false
+      "removed": false,
+      "blockTimestamp": "0x65fb4117"
     }
   ]
 }
