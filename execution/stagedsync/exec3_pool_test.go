@@ -178,14 +178,16 @@ func sumExecMetric(cv *metrics.CounterVec, labels ...string) float64 {
 func TestExecBlockGaugesCountAReplayedBlockOnce(t *testing.T) {
 	disableExecGaugeReset()
 	fx := counterChainFixture(t, poolTestTxs)
-	blocks := mxExecBlocks.GetValue()
+	for _, workers := range []string{"1", "4"} {
+		t.Run(workers, func(t *testing.T) {
+			blocks := mxExecBlocks.GetValue()
 
-	require.NoError(t, runPoolReplay(t, context.Background(), fx, "4", nil))
+			require.NoError(t, runPoolReplay(t, context.Background(), fx, workers, nil))
 
-	require.Equal(t, 1.0, mxExecBlocks.GetValue()-blocks)
-	txnsPerBlock := mxExecTxnPerBlock.GetValue()
-	require.GreaterOrEqual(t, txnsPerBlock, float64(poolTestTxs))
-	require.LessOrEqual(t, txnsPerBlock, float64(poolTestTxs+2), "only the two system txs of the block may be added")
+			require.Equal(t, 1.0, mxExecBlocks.GetValue()-blocks)
+			require.Equal(t, float64(poolTestTxs), mxExecTxnPerBlock.GetValue())
+		})
+	}
 }
 
 func TestExecBlockGaugeSkipsARejectedBlock(t *testing.T) {

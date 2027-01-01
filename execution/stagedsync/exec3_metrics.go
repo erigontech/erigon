@@ -445,6 +445,8 @@ type Progress struct {
 	prevExecutedBlockNum    int64
 	prevExecutedTxNum       uint64
 	prevExecutedGas         int64
+	appliedBlocks           uint64
+	appliedTxs              uint64
 	prevKeptRuns            int64
 	prevActivations         int64
 	prevTaskDuration        time.Duration
@@ -471,8 +473,18 @@ type Progress struct {
 	logger                  log.Logger
 }
 
-// publishReruns adds the runs and re-runs accumulated since its last call to the counters.
-func (p *Progress) publishReruns(te *txExecutor) (execs uint64, curReruns [rerunCauses]int, repeats int) {
+func (p *Progress) blockApplied(txs int) {
+	p.appliedBlocks++
+	p.appliedTxs += uint64(txs)
+	mxExecBlocks.Add(1)
+}
+
+func (p *Progress) publishExecution(te *txExecutor) (execs uint64, curReruns [rerunCauses]int, repeats int) {
+	if p.appliedBlocks > 0 {
+		mxExecTxnPerBlock.Set(float64(p.appliedTxs) / float64(p.appliedBlocks))
+		p.appliedBlocks, p.appliedTxs = 0, 0
+	}
+
 	execMode := "other"
 	switch {
 	case te.isForkValidation:
@@ -498,11 +510,10 @@ func (p *Progress) publishReruns(te *txExecutor) (execs uint64, curReruns [rerun
 	return execs, curReruns, repeats
 }
 
-// FlushReruns publishes the re-run totals that accumulated after the last LogExecution.
-func (p *Progress) FlushReruns(te *txExecutor) {
+func (p *Progress) FlushExecution(te *txExecutor) {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
-	p.publishReruns(te)
+	p.publishExecution(te)
 }
 
 func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
@@ -594,7 +605,7 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 		readCount = totalReadCount
 	}
 
-	execDiff, curReruns, repeats := p.publishReruns(te)
+	execDiff, curReruns, repeats := p.publishExecution(te)
 
 	var repeatRatio float64
 
@@ -654,9 +665,6 @@ func (p *Progress) LogExecution(rs *state.StateV3, pe *parallelExecutor) {
 	executedDiffTxs := uint64(max(te.lastExecutedTxNum.Load()-int64(p.prevExecutedTxNum), 0))
 
 	mxExecTransactions.Set(float64(executedDiffTxs) / seconds)
-	if executedDiffBlocks > 0 {
-		mxExecTxnPerBlock.Set(float64(executedDiffTxs) / float64(executedDiffBlocks))
-	}
 
 	var execVals []any
 	if p.logger.Enabled(context.Background(), execLogLvl(te.isForkValidation, log.LvlInfo)) {
