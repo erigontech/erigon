@@ -2246,6 +2246,7 @@ func (result *execResult) finalizeTx(
 	if err != nil {
 		return nil, state.ReadSet{}, nil, err
 	}
+	receipt.Bloom = types.CreateBloom(types.Receipts{receipt})
 	result.Receipt = receipt
 	return receipt, state.ReadSet{}, nil, nil
 }

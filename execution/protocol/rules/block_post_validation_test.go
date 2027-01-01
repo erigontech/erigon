@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/holiman/uint256"
+	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
@@ -144,4 +145,30 @@ func TestBlockPostValidation_ReceiptBloomReuse(t *testing.T) {
 	if !strings.Contains(err.Error(), "invalid bloom") {
 		t.Fatalf("expected \"invalid bloom\" error, got: %v", err)
 	}
+}
+
+func TestBlockPostValidation_StaleReceiptBloomIsRejected(t *testing.T) {
+	t.Parallel()
+
+	receipt := &types.Receipt{
+		Status:            types.ReceiptStatusSuccessful,
+		CumulativeGasUsed: 21_000,
+		Logs: []*types.Log{{
+			Address: common.HexToAddress("0x1111111111111111111111111111111111111111"),
+			Topics:  []common.Hash{common.HexToHash("0x01")},
+		}},
+	}
+	receipts := types.Receipts{receipt}
+	receipt.Bloom = types.CreateBloom(receipts)
+	header := &types.Header{
+		Number:      *uint256.NewInt(4_370_000),
+		GasUsed:     21_000,
+		ReceiptHash: types.DeriveSha(receipts),
+		Bloom:       receipt.Bloom,
+	}
+
+	receipt.Bloom = types.CreateBloom(types.Receipts{{Logs: []*types.Log{{Address: common.HexToAddress("0x2222222222222222222222222222222222222222")}}}})
+
+	err := DefaultBlockPostValidation(header, 21_000, 0, true, true, receipts, nil, log.New())
+	require.ErrorContains(t, err, "receiptHash mismatch")
 }
