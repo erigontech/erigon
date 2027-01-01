@@ -2,9 +2,9 @@ name: EEZ Chiado
 
 # Follow eez-chiado (eez.dev), a live rollupX network, from its genesis with
 # Erigon and require the derived blocks to be eez.dev's
-# (eez/tools/chiado/follow.sh): as a follower reading the public Chiado L1
-# over RPC and as an all-in-one node that syncs Chiado itself, about 40 GB and
-# half an hour on a hosted runner.
+# (eez/tools/chiado/follow.sh): as a follower reading an archive Chiado
+# Erigon beside it over RPC and as an all-in-one node that syncs Chiado
+# itself, each about 40 GB and half an hour on a hosted runner.
 #
 # eez-ci-gate.yml calls it: on pushes to <prefix>/eez and on request on any
 # branch.
@@ -28,7 +28,7 @@ jobs:
     name: chiado (${{ matrix.mode }})
     if: inputs.remote || inputs.all-in-one-runner != ''
     runs-on: ${{ matrix.mode == 'remote' && 'ubuntu-latest' || inputs.all-in-one-runner }}
-    timeout-minutes: ${{ matrix.mode == 'remote' && 150 || 330 }}
+    timeout-minutes: 330
     permissions:
       contents: read
     strategy:
@@ -60,6 +60,8 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: eez-chiado-${{ matrix.mode }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: chiado/erigon.log
+          path: |
+            chiado/erigon.log
+            chiado/l1.log
           if-no-files-found: warn
           retention-days: 7
