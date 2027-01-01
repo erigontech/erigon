@@ -24,22 +24,6 @@ import (
 	"time"
 )
 
-func BenchmarkPruneFloorCacheHit(b *testing.B) {
-	cache := pruneFloorCache[uint64]{ttl: time.Hour}
-	read := func() (uint64, error) { return 1, nil }
-	if _, err := cache.get(context.Background(), 1, read); err != nil {
-		b.Fatal(err)
-	}
-
-	b.ReportAllocs()
-	b.ResetTimer()
-	for b.Loop() {
-		if _, err := cache.get(context.Background(), 1, read); err != nil {
-			b.Fatal(err)
-		}
-	}
-}
-
 func BenchmarkPruneFloorCacheHitParallel(b *testing.B) {
 	for _, views := range []uint64{1, 8} {
 		b.Run(fmt.Sprintf("views=%d", views), func(b *testing.B) {

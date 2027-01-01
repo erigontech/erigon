@@ -872,6 +872,23 @@ func Test_CheckStateSnapshotFiles_DuplicateVersionsTorrent(t *testing.T) {
 	require.ErrorIs(t, err, ErrSnapDuplicateVersions)
 }
 
+func Test_CheckStateSnapshotFiles_DuplicateVersionsLegacyName(t *testing.T) {
+	t.Parallel()
+	dirs := setupWorkingStateMockDatadir(t)
+	createMockFile(t, dirs.SnapDomain, "v1-storage.0-128.kv")
+	err := checkStateSnapshotFiles(dirs, false, false)
+	require.ErrorIs(t, err, ErrSnapDuplicateVersions)
+}
+
+// The other domains and the accessors of a range may have another version than its accounts file.
+func Test_CheckStateSnapshotFiles_LegacyAccountsName(t *testing.T) {
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs := setupWorkingStateMockDatadir(t)
+	require.NoError(t, os.Rename(filepath.Join(dirs.SnapDomain, "v1.1-accounts.0-128.kv"), filepath.Join(dirs.SnapDomain, "v1-accounts.0-128.kv")))
+	require.NoError(t, os.Rename(filepath.Join(dirs.SnapIdx, "v2.0-accounts.0-128.ef"), filepath.Join(dirs.SnapIdx, "v2-accounts.0-128.ef")))
+	require.NoError(t, checkStateSnapshotFiles(dirs, false, false))
+}
+
 // A .tmp leftover isn't a published file, so it must not trip the duplicate check.
 func Test_CheckStateSnapshotFiles_TmpFileIsNotDuplicate(t *testing.T) {
 	t.Cleanup(statecfg.SetCommitmentV3(false))

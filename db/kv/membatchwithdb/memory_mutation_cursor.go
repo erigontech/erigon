@@ -144,7 +144,7 @@ func (m *memoryMutationCursor) resolveCursorPriority(memKey, memValue, dbKey, db
 	if memKey == nil && dbKey == nil {
 		return nil, nil, nil
 	}
-	if bytes.Equal(memKey, dbKey) {
+	if memKey != nil && dbKey != nil && bytes.Equal(memKey, dbKey) {
 		cfg, known := kv.ChaindataTablesCfg[m.table]
 		dupSort := cfg.Flags&kv.DupSort != 0 || !known && t != Normal
 		if dupSort && t != Dup {
@@ -165,7 +165,7 @@ func (m *memoryMutationCursor) resolveCursorPriority(memKey, memValue, dbKey, db
 	m.currentDbEntry = cursorEntry{dbKey, dbValue}
 	m.currentMemEntry = cursorEntry{memKey, memValue}
 	// compare entries
-	if bytes.Equal(memKey, dbKey) {
+	if memKey != nil && dbKey != nil && bytes.Equal(memKey, dbKey) {
 		m.isPrevFromDb = bytes.Compare(memValue, dbValue) > 0
 	} else {
 		m.isPrevFromDb = dbKey != nil && (memKey == nil || bytes.Compare(memKey, dbKey) > 0)
@@ -372,6 +372,9 @@ func seekDup(c kv.CursorDupSort, key, value []byte) ([]byte, []byte, error) {
 }
 
 func (m *memoryMutationCursor) seekBoth(key, value []byte, exact bool) ([]byte, []byte, error) {
+	if key == nil {
+		key = []byte{}
+	}
 	memKey, memValue, err := seekDup(m.memCursor, key, value)
 	if err != nil {
 		return nil, nil, err
@@ -430,7 +433,7 @@ func (m *memoryMutationCursor) Last() ([]byte, []byte, error) {
 	m.afterDupSeek = m.afterDupSeek[:0]
 	m.currentDbEntry, m.currentMemEntry = cursorEntry{}, cursorEntry{}
 	cmp := bytes.Compare(memKey, dbKey)
-	m.isPrevFromDb = cmp < 0 || cmp == 0 && m.pureDupSort && bytes.Compare(memValue, dbValue) < 0
+	m.isPrevFromDb = dbKey != nil && (memKey == nil || cmp < 0 || cmp == 0 && m.pureDupSort && bytes.Compare(memValue, dbValue) < 0)
 	if m.isPrevFromDb {
 		m.currentPair = cursorEntry{dbKey, dbValue}
 		m.currentDbEntry = m.currentPair

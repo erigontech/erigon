@@ -214,6 +214,7 @@ func TestFindFilesWithVersionsByPattern_GlobMetaInDir(t *testing.T) {
 func TestGroupByMaskedName(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{
+		"v1-accounts.0-64.kv", // legacy spelling of v1.0
 		"v1.0-accounts.0-64.kv",
 		"v1.1-accounts.0-64.kv", // same logical file, different version
 		"v1.0-storage.0-64.kv",
@@ -236,11 +237,46 @@ func TestGroupByMaskedName(t *testing.T) {
 	if len(groups) != 2 {
 		t.Fatalf("expected 2 masked groups, got %d: %v", len(groups), groups)
 	}
-	if got := groups["*-accounts.0-64.kv"]; len(got) != 2 {
-		t.Fatalf("expected 2 versions of accounts, got %d: %v", len(got), got)
+	if got := groups["*-accounts.0-64.kv"]; len(got) != 3 {
+		t.Fatalf("expected 3 accounts files, got %d: %v", len(got), got)
 	}
 	if got := groups["*-storage.0-64.kv"]; len(got) != 1 {
 		t.Fatalf("expected 1 version of storage, got %d: %v", len(got), got)
+	}
+}
+
+func TestReplaceVersionWithMask(t *testing.T) {
+	for _, tt := range []struct{ path, want string }{
+		{"v1.0-accounts.0-64.kv", "*-accounts.0-64.kv"},
+		{"v1-accounts.0-64.kv", "*-accounts.0-64.kv"},
+		{"v2-000000-000100-headers.idx", "*-000000-000100-headers.idx"},
+		{"v1-v1-v1.0.0-64.kv", "*-v1-v1.0.0-64.kv"},
+		{"v1.0-v1-v1.0.0-64.kv", "*-v1-v1.0.0-64.kv"},
+		{"v1.0/v1-old/v1-accounts.0-64.kv", "v1.0/v1-old/*-accounts.0-64.kv"},
+		{"v1.0-a.kv/v1.0-a.kv", "v1.0-a.kv/*-a.kv"},
+	} {
+		got, err := ReplaceVersionWithMask(filepath.FromSlash(tt.path))
+		if want := filepath.FromSlash(tt.want); err != nil || got != want {
+			t.Errorf("%q: got %q, %v, want %q", tt.path, got, err, want)
+		}
+	}
+	for _, path := range []string{"", "salt-blocks.txt", "accounts-v1.0.0-64.kv", "v1.-accounts.0-64.kv", "v1.0-dir/salt-blocks.txt"} {
+		if got, err := ReplaceVersionWithMask(filepath.FromSlash(path)); !errors.Is(err, ErrInvalidVersion) {
+			t.Errorf("%q: got %q, %v, want ErrInvalidVersion", path, got, err)
+		}
+	}
+}
+
+func TestMakeMaskedWithExtReplace(t *testing.T) {
+	for _, tt := range []struct{ path, newExt, want string }{
+		{"v1.0-code.0-16.kv", ".bt", "*-code.0-16.bt"},
+		{"v1-code.0-16.kv", ".kvei.torrent", "*-code.0-16.kvei.torrent"},
+		{"my.kv/v1-code.0-16.kv", ".bt", "my.kv/*-code.0-16.bt"},
+	} {
+		got := MakeMaskedWithExtReplace(filepath.FromSlash(tt.path), tt.newExt)
+		if want := filepath.FromSlash(tt.want); got != want {
+			t.Errorf("%q: got %q, want %q", tt.path, got, want)
+		}
 	}
 }
 

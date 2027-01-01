@@ -2041,7 +2041,7 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 			if segment.IsIndexed() {
 				return true
 			}
-			if t >= snaptype.MinCaplinStateEnum && t < snaptype.MaxCaplinEnum && hasWrongWordCount(segment) {
+			if snaptype.IsCaplinState(t) && hasWrongWordCount(segment) {
 				return true
 			}
 			// Skip if a merge/dump/another recovery is already building this

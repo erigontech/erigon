@@ -122,11 +122,9 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 	for i := range accounts {
 		hasAccounts[accounts[i].hashedKey[0]] = true
 	}
-	taskOf := make(map[[32]byte]int, len(storage))
 	var storageLeft [16]atomic.Int32
-	for i, task := range storage {
-		taskOf[task.addrHash] = i
-		storageLeft[task.addrHash[0]>>4].Add(1)
+	for i := range storage {
+		storageLeft[storage[i].addrHash[0]>>4].Add(1)
 	}
 	ready := make(chan int, 16)
 	for nib := range 16 {
@@ -157,12 +155,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 			return
 		}
 		storageRoot := empty.RootHash
-		if plan.entry.storageDirty {
-			task, ok := taskOf[hashAddressPath(plan.entry.hashedKey)]
-			if !ok {
-				plans[i].err = errNodeRecord
-				return
-			}
+		if task := plan.entry.storageIndex; task >= 0 {
 			storageRoot = storageRoots[task]
 			if !plan.found && plan.entry.update == nil && storageRoot == empty.RootHash {
 				plan.skip = true
@@ -174,7 +167,7 @@ func runScheduledPhases(ctx context.Context, rawCtx commitment.PatriciaContext, 
 			plans[i].err = updateErr
 			return
 		}
-		if !plan.entry.storageDirty && plan.found {
+		if plan.entry.storageIndex < 0 && plan.found {
 			copy(storageRoot[:], existingRoot)
 		}
 		at := i * accountLeafScratch
@@ -396,7 +389,7 @@ func (g graph) accountPlanFor(ctx commitment.PatriciaContext, root *node, entry 
 	case entry.update != nil && entry.update.Deleted():
 		plan.delete = found
 		plan.skip = !found
-	case !entry.storageDirty && entry.update == nil:
+	case entry.storageIndex < 0 && entry.update == nil:
 		plan.skip = true
 	}
 	return plan, nil
