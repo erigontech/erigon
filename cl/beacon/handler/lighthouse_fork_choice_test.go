@@ -32,16 +32,43 @@ import (
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
+	"github.com/erigontech/erigon/cl/fork"
 	"github.com/erigontech/erigon/cl/persistence/base_encoding"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/mock_services"
 	"github.com/erigontech/erigon/cl/phase1/forkchoice/public_keys_registry"
+	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/cl/utils/bls"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 )
+
+func forkChoiceFromAnchor(t *testing.T, handler *ApiHandler, fcu *mock_services.ForkChoiceStorageMock, anchor *state.CachingBeaconState) (*forkchoice.ForkChoiceStore, func(*cltypes.SignedBeaconBlock)) {
+	t.Helper()
+	graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Lighthouse: true})
+	require.NoError(t, err)
+	store, err := forkchoice.NewForkChoiceStore(handler.ethClock, anchor, nil, fcu.Pool, graph, beaconevents.NewEventEmitter(),
+		synced_data.NewSyncedDataManager(handler.beaconChainCfg, true), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
+	require.NoError(t, err)
+	return store, func(block *cltypes.SignedBeaconBlock) {
+		store.OnTick((anchor.GenesisTime() + block.Block.Slot*handler.beaconChainCfg.SecondsPerSlot) * 1000)
+		require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
+	}
+}
+
+func copyBlock(t *testing.T, handler *ApiHandler, block *cltypes.SignedBeaconBlock) *cltypes.SignedBeaconBlock {
+	t.Helper()
+	encoded, err := block.EncodeSSZ(nil)
+	require.NoError(t, err)
+	out := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, block.Version())
+	require.NoError(t, out.DecodeSSZ(encoded, int(block.Version())))
+	return out
+}
 
 // The test chain has a block in every slot from 65 to 160.
 func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testing.T) {
@@ -59,19 +86,9 @@ func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testin
 				return root
 			}
 
-			anchorSSZ, err := preState.EncodeSSZ(nil)
-			require.NoError(t, err)
 			anchor := state.New(handler.beaconChainCfg)
-			require.NoError(t, anchor.DecodeSSZ(anchorSSZ, int(preState.Version())))
-			graph, err := fork_graph.NewForkGraphDisk(anchor, nil, afero.NewMemMapFs(), beacon_router_configuration.RouterConfiguration{Lighthouse: true})
-			require.NoError(t, err)
-			store, err := forkchoice.NewForkChoiceStore(handler.ethClock, anchor, nil, fcu.Pool, graph, beaconevents.NewEventEmitter(),
-				synced_data.NewSyncedDataManager(handler.beaconChainCfg, true), nil, public_keys_registry.NewInMemoryPublicKeysRegistry(), nil, false, nil)
-			require.NoError(t, err)
-			importBlock := func(block *cltypes.SignedBeaconBlock) {
-				store.OnTick((anchor.GenesisTime() + block.Block.Slot*handler.beaconChainCfg.SecondsPerSlot) * 1000)
-				require.NoError(t, store.OnBlock(t.Context(), block, false, false, false))
-			}
+			require.NoError(t, preState.CopyInto(anchor))
+			store, importBlock := forkChoiceFromAnchor(t, handler, fcu, anchor)
 			for _, block := range chain[:votedSlot-firstSlot+1] {
 				importBlock(block)
 			}
@@ -125,15 +142,74 @@ func TestLighthouseValidatorInclusionForkChoiceMatchesHistoricalStates(t *testin
 
 			// A block without votes on another branch, imported last.
 			last := chain[len(chain)-1]
-			lastSSZ, err := last.EncodeSSZ(nil)
-			require.NoError(t, err)
-			sibling := cltypes.NewSignedBeaconBlock(handler.beaconChainCfg, last.Version())
-			require.NoError(t, sibling.DecodeSSZ(lastSSZ, int(last.Version())))
+			sibling := copyBlock(t, handler, last)
 			sibling.Block.Body.Attestations.Clear()
 			importBlock(sibling)
 			require.Equal(t, historical, get())
 		})
 	}
+}
+
+// The last block of the epoch adds a validator. A block on another branch without it has shorter participation lists.
+func TestLighthouseValidatorInclusionAfterAShorterListOnAnotherBranch(t *testing.T) {
+	const firstSlot, lastSlot = 65, 159
+	db, blocks, _, preState, _, handler, _, _, fcu, _ := setupTestingHandler(t, clparams.BellatrixVersion, log.New(), true)
+	anchor := state.New(handler.beaconChainCfg)
+	require.NoError(t, preState.CopyInto(anchor))
+	// One vote short of the majority: the vote of the last block makes its deposit valid.
+	eth1Data := &cltypes.Eth1Data{DepositCount: anchor.Eth1DepositIndex() + 1}
+	for range handler.beaconChainCfg.Eth1DataVotesLength() / 2 {
+		require.NoError(t, anchor.AddEth1DataVote(eth1Data))
+	}
+	store, importBlock := forkChoiceFromAnchor(t, handler, fcu, anchor)
+
+	chain := blocks[:lastSlot-firstSlot+1]
+	parent, err := anchor.BlockRoot()
+	require.NoError(t, err)
+	for _, block := range chain {
+		block.Block.Body.Attestations.Clear() // they vote for the old roots
+		block.Block.ParentRoot = parent
+		parent, err = block.Block.HashSSZ()
+		require.NoError(t, err)
+	}
+	last := chain[len(chain)-1]
+	sibling := copyBlock(t, handler, last)
+	last.Block.Body.Eth1Data = eth1Data
+	last.Block.Body.Deposits.Append(signedDeposit(t, handler.beaconChainCfg))
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chain {
+			if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}))
+	for _, block := range chain {
+		importBlock(block)
+	}
+	importBlock(sibling)
+
+	handler.forkchoiceStore = store
+	for _, path := range []string{"global", strconv.Itoa(preState.ValidatorLength())} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/lighthouse/validator_inclusion/4/"+path, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body)
+		require.NotContains(t, rec.Body.String(), `"data":null`) // the new validator exists
+	}
+}
+
+func signedDeposit(t *testing.T, cfg *clparams.BeaconChainConfig) *cltypes.Deposit {
+	t.Helper()
+	key, err := bls.NewPrivateKeyFromIKM(make([]byte, 32))
+	require.NoError(t, err)
+	data := &cltypes.DepositData{PubKey: common.Bytes48(bls.CompressPublicKey(key.PublicKey())), Amount: cfg.MaxEffectiveBalance}
+	domain, err := fork.ComputeDomain(cfg.DomainDeposit[:], utils.Uint32ToBytes4(uint32(cfg.GenesisForkVersion)), [32]byte{})
+	require.NoError(t, err)
+	message, err := data.MessageHash()
+	require.NoError(t, err)
+	root := crypto.Sha256(message[:], domain)
+	data.Signature = common.Bytes96(key.Sign(root[:]).Bytes())
+	return &cltypes.Deposit{Proof: solid.NewHashVector(cltypes.DepositProofLength), Data: data}
 }
 
 func TestLighthouseValidatorInclusionWithoutForkChoiceParticipation(t *testing.T) {

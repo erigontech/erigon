@@ -59,8 +59,8 @@ func (a *ApiHandler) findEpochRoot(tx kv.Tx, epoch uint64) (common.Hash, uint64,
 	return common.Hash{}, 0, beaconhttp.NewEndpointError(http.StatusNotFound, fmt.Errorf("no block found for epoch %d", epoch))
 }
 
-// inclusionStateFromForkChoice returns the state after the block with this root. Fork choice stores
-// participation by epoch, so its lists can come from a block on another branch.
+// inclusionStateFromForkChoice returns the state after the block with this root. Read the participation
+// from this state, because a block on another branch can overwrite the lists that fork choice stores by epoch.
 func (a *ApiHandler) inclusionStateFromForkChoice(root common.Hash) (*state.CachingBeaconState, error) {
 	st, err := a.stateAtBlockRoot(root)
 	if err != nil {
