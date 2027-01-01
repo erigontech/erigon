@@ -1508,3 +1508,117 @@ func TestBALHexTrieWarmupsByVariant(t *testing.T) {
 	require.True(t, balHexTrieWarmups(commitment.VariantHexPatriciaTrie))
 	require.False(t, balHexTrieWarmups(commitment.VariantCommitmentV3))
 }
+
+func TestSendersRecoverySenderWaitsForItsTx(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		txns := types.Transactions{
+			types.NewTransaction(0, common.Address{}, new(uint256.Int), 0, new(uint256.Int), nil),
+			types.NewTransaction(1, common.Address{}, new(uint256.Int), 0, new(uint256.Int), nil),
+		}
+		r := newSendersRecovery(len(txns))
+		got := make(chan accounts.Address, 1)
+		go func() {
+			sender, err := r.Sender(1)
+			if err == nil {
+				got <- sender
+			}
+			close(got)
+		}()
+		synctest.Wait()
+		require.Empty(t, got)
+
+		r.recovered(txns, 0, accounts.InternAddress(common.Address{1}))
+		synctest.Wait()
+		require.Empty(t, got, "a recovered tx does not release the waiters of another tx")
+
+		want := accounts.InternAddress(common.Address{2})
+		r.recovered(txns, 1, want)
+		require.Equal(t, want, <-got)
+		sender, ok := txns[1].GetSender()
+		require.True(t, ok, "the recovery sets the sender on the tx before it releases the waiters")
+		require.Equal(t, want, sender)
+	})
+}
+
+func TestSendersRecoveryFailureReleasesWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newSendersRecovery(2)
+		failed := make(chan error, 1)
+		go func() {
+			_, err := r.Sender(1)
+			failed <- err
+		}()
+		synctest.Wait()
+		require.Empty(t, failed)
+
+		recoveryErr := errors.New("bad signature")
+		r.finish(recoveryErr)
+		require.ErrorIs(t, <-failed, recoveryErr)
+	})
+}
+
+func TestSendersRecoverySendersAreVisibleToWaiters(t *testing.T) {
+	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	want := accounts.InternAddress(crypto.PubkeyToAddress(key.PublicKey))
+	txns := make(types.Transactions, 256)
+	for i := range txns {
+		txns[i], err = types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{Nonce: uint64(i), GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}, *signer, key)
+		require.NoError(t, err)
+	}
+	r := StartSendersRecovery(context.Background(), nil, signer, txns)
+	var wg sync.WaitGroup
+	senders := make([]accounts.Address, len(txns))
+	fromTx := make([]accounts.Address, len(txns))
+	for i := len(txns) - 1; i >= 0; i-- {
+		wg.Go(func() {
+			sender, err := r.Sender(i)
+			if err != nil {
+				return
+			}
+			senders[i] = sender
+			fromTx[i], _ = txns[i].GetSender()
+		})
+	}
+	wg.Wait()
+	for i := range txns {
+		require.Equal(t, want, senders[i], "tx %d", i)
+		require.Equal(t, want, fromTx[i], "tx %d", i)
+	}
+}
+
+func TestSendersRecoverySenderReportsTheBadTx(t *testing.T) {
+	signer := types.MakeSigner(chain.TestChainBerlinConfig, 1, 0)
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	signed := func(nonce uint64) types.Transaction {
+		txn, err := types.SignTx(&types.LegacyTx{CommonTx: types.CommonTx{Nonce: nonce, GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}, *signer, key)
+		require.NoError(t, err)
+		return txn
+	}
+	bad := &types.LegacyTx{CommonTx: types.CommonTx{Nonce: 1, GasLimit: 21_000}, GasPrice: *uint256.NewInt(1)}
+	r := StartSendersRecovery(context.Background(), nil, signer, types.Transactions{signed(0), bad, signed(2)})
+	_, err = r.Sender(1)
+	require.ErrorIs(t, err, rules.ErrInvalidBlock)
+	require.ErrorContains(t, err, bad.Hash().Hex()[2:])
+}
+
+func TestReadBlockWithSendersAcceptsTxsOfADeferredRecovery(t *testing.T) {
+	bra := NewBlockReadAheader()
+	header := &types.Header{Number: *uint256.NewInt(1)}
+	txns := []types.Transaction{types.NewTransaction(0, common.Address{}, new(uint256.Int), 0, new(uint256.Int), nil)}
+	blockHash := header.Hash()
+	bra.AddHeaderAndBody(context.Background(), nil, nil, header, &types.Body{Transactions: txns})
+	r := newSendersRecovery(len(txns))
+	bra.DeferSenders(blockHash, r)
+
+	_, ok := bra.ReadBlockWithSenders(blockHash)
+	require.True(t, ok, "execution takes the senders from the recovery that fills them")
+	require.Same(t, r, bra.DeferredSenders(blockHash))
+
+	taken, ok := bra.TakeDeferredSenders(blockHash)
+	require.True(t, ok)
+	require.Same(t, r, taken)
+	require.Nil(t, bra.DeferredSenders(blockHash))
+}
