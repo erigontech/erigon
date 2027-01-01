@@ -758,7 +758,9 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 		return ValidationResult{}, err
 	}
 	e.logger.Info("[np-phase] vc-pre-validate", "since", time.Since(npT0))
+	npTV := time.Now()
 	status, lvh, validationError, criticalError := e.forkValidator.ValidatePayload(ctx, doms, tx, header, body, revalidate, ensureReadAheadSuspended, e.logger)
+	e.logger.Info("[np-phase] vc-validate", "dur", time.Since(npTV))
 	if criticalError != nil {
 		return ValidationResult{}, criticalError
 	}

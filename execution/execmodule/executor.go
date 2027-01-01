@@ -577,7 +577,11 @@ func (pe *PipelineExecutor) ValidateBlock(sd *execctx.SharedDomains, tx kv.Tempo
 		return err
 	}
 
-	if err := stageloop.StateStep(chainReader, pe.engine, sd, tx, pe.validationSync, unwindPoint, headersChain, bodiesChain); err != nil {
+	npTS := time.Now()
+	pe.logger.Info("[np-phase] vb-enter")
+	err := stageloop.StateStep(chainReader, pe.engine, sd, tx, pe.validationSync, unwindPoint, headersChain, bodiesChain)
+	pe.logger.Info("[np-phase] state-step", "dur", time.Since(npTS))
+	if err != nil {
 		if errors.Is(err, stageloop.ErrStateStepHasMoreWork) {
 			pe.logger.Debug("Could not validate block", "err", err)
 		} else if !commonerrors.IsOnlyCanceled(err) {

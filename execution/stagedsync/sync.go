@@ -515,6 +515,9 @@ func (s *Sync) logRunStageDone(stageState *StageState, start time.Time) {
 	} else {
 		s.logger.Log(execLogLvl(s.mode == stages.ModeForkValidation, log.LvlDebug), fmt.Sprintf("[%s] DONE", logPrefix), "in", took)
 	}
+	if s.mode == stages.ModeForkValidation {
+		s.logger.Info("[np-phase] sync-stage", "id", stageState.ID, "took", took)
+	}
 	s.timings = append(s.timings, Timing{stage: stageState.ID, took: took})
 	s.metricsCache.stageRunDurationSummary(stageState.ID).Observe(took.Seconds())
 }

@@ -424,6 +424,9 @@ func SpawnExecuteBlocksStage(s *StageState, u Unwinder, doms *execctx.SharedDoma
 	if dbg.StagesOnlyBlocks {
 		return nil
 	}
+	if s.SyncMode() == stages.ModeForkValidation {
+		logger.Info("[np-phase] exec-stage-enter")
+	}
 
 	prevStageProgress, err := stageProgress(rwTx, cfg.db, stages.Senders)
 	if err != nil {

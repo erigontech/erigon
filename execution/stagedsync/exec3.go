@@ -167,6 +167,9 @@ func ExecV3(ctx context.Context,
 		}
 	}()
 	isForkValidation := syncMode == stages.ModeForkValidation
+	if isForkValidation {
+		logger.Info("[np-phase] exec3-enter")
+	}
 	isApplyingBlocks := syncMode == stages.ModeApplyingBlocks
 	hooks := cfg.vmConfig.Tracer
 	applyTx := rwTx
