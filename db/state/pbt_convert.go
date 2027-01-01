@@ -47,7 +47,7 @@ type PBinConvertOptions struct {
 	Resume            *PBinResumeOptions
 }
 
-type pbinConversionResumeStateReader struct {
+type pbinResumeStateReader struct {
 	at         *AggregatorRoTx
 	state      []byte
 	baseTxNum  uint64
@@ -55,11 +55,11 @@ type pbinConversionResumeStateReader struct {
 	stepSize   uint64
 }
 
-func (r *pbinConversionResumeStateReader) WithHistory() bool { return false }
+func (r *pbinResumeStateReader) WithHistory() bool { return false }
 
-func (r *pbinConversionResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
+func (r *pbinResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
 
-func (r *pbinConversionResumeStateReader) Read(domain kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
+func (r *pbinResumeStateReader) Read(domain kv.Domain, key []byte, stepSize uint64) ([]byte, kv.Step, error) {
 	if len(r.state) != 0 && (domain == kv.CommitmentDomain || domain == kv.CommitmentBinDomain) {
 		step := kv.Step((r.baseTxNum + 1) / stepSize)
 		if bytes.Equal(key, commitment.KeyCommitmentState) {
@@ -80,13 +80,13 @@ func (r *pbinConversionResumeStateReader) Read(domain kv.Domain, key []byte, ste
 	return bytes.Clone(value), kv.Step(endTxNum / r.stepSize), nil
 }
 
-func (r *pbinConversionResumeStateReader) Clone(kv.TemporalTx) commitmentdb.StateReader { return r }
+func (r *pbinResumeStateReader) Clone(kv.TemporalTx) commitmentdb.StateReader { return r }
 
-func (r *pbinConversionResumeStateReader) CloneForWorker(context.Context, kv.TemporalTx) commitmentdb.StateReader {
+func (r *pbinResumeStateReader) CloneForWorker(context.Context, kv.TemporalTx) commitmentdb.StateReader {
 	return r
 }
 
-func (r *pbinConversionResumeStateReader) BindsWorkerTx() bool { return false }
+func (r *pbinResumeStateReader) BindsWorkerTx() bool { return false }
 
 func PBinRootFromStream(hash eip8297.HashFn, stream func(func(PBinLeaf) error) error) (common.Hash, error) {
 	builder, err := eip8297.NewStreamRootBuilder(hash)
@@ -137,7 +137,7 @@ func ConvertPBin(ctx context.Context, opts PBinConvertOptions) (common.Hash, err
 		baseFiles := opts.TargetAggregator.BeginFilesRo()
 		defer baseFiles.Close()
 		limitTxNum := max(baseTxNum, opts.Resume.BaseStateEnd)
-		commitmentReader := commitmentdb.StateReader(&pbinConversionResumeStateReader{at: baseFiles, state: opts.Resume.BaseState, baseTxNum: baseTxNum, limitTxNum: limitTxNum, stepSize: opts.TargetAggregator.StepSize()})
+		commitmentReader := commitmentdb.StateReader(&pbinResumeStateReader{at: baseFiles, state: opts.Resume.BaseState, baseTxNum: baseTxNum, limitTxNum: limitTxNum, stepSize: opts.TargetAggregator.StepSize()})
 		plainReader := commitmentdb.NewLatestStateReader(opts.TargetTx, domains, commitmentdb.LatestStateReaderOptions{})
 		domains.GetCommitmentCtxForDomain(opts.TargetDomain).SetStateReader(commitmentdb.NewCommitmentSplitStateReader(
 			commitmentReader,

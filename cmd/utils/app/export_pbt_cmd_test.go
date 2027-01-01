@@ -81,21 +81,27 @@ func pbtExportHeader(root common.Hash) func(uint64) (*types.Header, error) {
 	}
 }
 
+func newPBTExportCommand(t *testing.T, dirs datadir.Dirs, outDir string, extra ...cli.Flag) *cli.Command {
+	t.Helper()
+	cmd := &cli.Command{Flags: []cli.Flag{
+		&cli.StringFlag{Name: utils.DataDirFlag.Name},
+		&cli.StringFlag{Name: "out"},
+	}}
+	cmd.Flags = append(cmd.Flags, extra...)
+	require.NoError(t, cmd.Set(utils.DataDirFlag.Name, dirs.DataDir))
+	require.NoError(t, cmd.Set("out", outDir))
+	return cmd
+}
+
 func TestRunExportPBTWritesStrictArtifacts(t *testing.T) {
-	selectPBTExportSuite(t)
-	db, root := newPBTExportDB(t)
-	tx, err := db.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer tx.Rollback()
+	tx, root := newPBTExportReadOnlyTx(t)
 	outDir := filepath.Join(t.TempDir(), "export")
 	var logs bytes.Buffer
 	logger := log.New()
 	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
-	require.NoError(t, RunExportPBT(t.Context(), tx, func(uint64) (*types.Header, error) {
-		return &types.Header{Root: root, Time: 10}, nil
-	}, outDir, logger))
+	require.NoError(t, RunExportPBT(t.Context(), tx, pbtExportHeader(root), outDir, logger))
 	require.Contains(t, logs.String(), `phase="snapshot readback" records=1`)
-	_, err = os.Stat(filepath.Join(outDir, pbtSnapshotFileName))
+	_, err := os.Stat(filepath.Join(outDir, pbtSnapshotFileName))
 	require.NoError(t, err, "the export must write the PBT snapshot")
 	preimages, err := os.ReadFile(filepath.Join(outDir, pbtPreimagesFileName))
 	require.NoError(t, err)
@@ -419,12 +425,7 @@ func TestDoExportPBTUsesFrozenBlockFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmpFile, nil, 0o644))
 	t.Setenv("TMPDIR", tmpFile)
 	outDir := filepath.Join(t.TempDir(), "export")
-	cmd := &cli.Command{Flags: []cli.Flag{
-		&cli.StringFlag{Name: utils.DataDirFlag.Name},
-		&cli.StringFlag{Name: "out"},
-	}}
-	require.NoError(t, cmd.Set(utils.DataDirFlag.Name, dirs.DataDir))
-	require.NoError(t, cmd.Set("out", outDir))
+	cmd := newPBTExportCommand(t, dirs, outDir)
 	require.NoError(t, doExportPBT(t.Context(), cmd))
 	require.FileExists(t, filepath.Join(outDir, pbtSnapshotFileName))
 }
@@ -436,13 +437,7 @@ func TestDoExportPreimagesUsesFrozenBlockFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(tmpFile, nil, 0o644))
 	t.Setenv("TMPDIR", tmpFile)
 	outDir := filepath.Join(t.TempDir(), "export")
-	cmd := &cli.Command{Flags: []cli.Flag{
-		&cli.StringFlag{Name: utils.DataDirFlag.Name},
-		&cli.StringFlag{Name: "out"},
-		&cli.StringFlag{Name: "tmpdir"},
-	}}
-	require.NoError(t, cmd.Set(utils.DataDirFlag.Name, dirs.DataDir))
-	require.NoError(t, cmd.Set("out", outDir))
+	cmd := newPBTExportCommand(t, dirs, outDir, &cli.StringFlag{Name: "tmpdir"})
 	require.NoError(t, cmd.Set("tmpdir", filepath.Join(t.TempDir(), "tmp")))
 	require.NoError(t, doExportPreimages(t.Context(), cmd))
 	require.FileExists(t, filepath.Join(outDir, pbtPreimagesFileName))

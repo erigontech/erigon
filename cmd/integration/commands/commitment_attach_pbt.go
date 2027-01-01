@@ -40,8 +40,6 @@ import (
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	dbtemporal "github.com/erigontech/erigon/db/kv/temporal"
 	"github.com/erigontech/erigon/db/rawdb"
-	"github.com/erigontech/erigon/db/snapshotsync/blocksnapshots"
-	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	"github.com/erigontech/erigon/db/snaptype"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
@@ -52,7 +50,6 @@ import (
 	"github.com/erigontech/erigon/execution/stagedsync/rawdbreset"
 	"github.com/erigontech/erigon/execution/stagedsync/stages"
 	"github.com/erigontech/erigon/node/debug"
-	"github.com/erigontech/erigon/node/ethconfig"
 )
 
 var (
@@ -678,15 +675,11 @@ func validatePBTAttachGenesis(ctx context.Context, nodeDirs, publishedDirs datad
 	}); err != nil {
 		return err
 	}
-	cfg := ethconfig.NewSnapCfg(false, true, true, chainName)
-	snapshots := blocksnapshots.NewRoSnapshots(cfg, publishedDirs.Snap, logger)
-	if err := snapshots.OpenFolder(); err != nil {
+	reader, view, closeReader, err := openPBTBlockSnapshots(publishedDirs, chainName, logger)
+	if err != nil {
 		return err
 	}
-	defer snapshots.Close()
-	view := snapshots.View()
-	defer view.Close()
-	reader := freezeblocks.NewBlockReader(snapshots)
+	defer closeReader()
 	genesis, err := reader.HeaderFromView(view, 0)
 	if err != nil {
 		return err
@@ -742,21 +735,8 @@ func validatePBTAttachPublishedPoint(ctx context.Context, dirs datadir.Dirs, set
 		{kv.CommitmentDomain, commitment.KeyCommitmentV3State},
 		{kv.CommitmentBinDomain, commitment.KeyCommitmentState},
 	}
-	for _, check := range checks {
-		value, found, start, end, err := at.DebugGetLatestFromFiles(check.domain, check.key, math.MaxUint64)
-		if err != nil {
-			return err
-		}
-		if !found || start > txNum || end <= txNum {
-			return fmt.Errorf("commitment attach-pbt: published %s state is not at conversion txNum %d", check.domain, txNum)
-		}
-		gotBlock, gotTx, err := check.decode(value)
-		if err != nil {
-			return fmt.Errorf("commitment attach-pbt: decode published %s state: %w", check.domain, err)
-		}
-		if gotBlock != blockNum || gotTx != txNum {
-			return fmt.Errorf("commitment attach-pbt: published %s state is (%d, %d), want (%d, %d)", check.domain, gotBlock, gotTx, blockNum, txNum)
-		}
+	if err := verifyPBTStateRecords(at, checks, blockNum, txNum, "commitment attach-pbt: published"); err != nil {
+		return err
 	}
 	return verifyPBTAttachPublishedBin(at, dirs, txNum, wantRoot, logger)
 }
@@ -963,10 +943,8 @@ func pbtAttachFiles(dirs datadir.Dirs) ([]pbtAttachFile, error) {
 	return pbtSnapshotFiles(dirs, func(domain kv.Domain) bool { return slices.Contains(pbtAttachDomains, domain) })
 }
 
-func pbtSnapshotFiles(dirs datadir.Dirs, include func(kv.Domain) bool) ([]pbtAttachFile, error) {
-	roots := []string{dirs.SnapDomain, dirs.SnapHistory, dirs.SnapIdx, dirs.SnapAccessors}
-	files := make([]pbtAttachFile, 0)
-	for _, root := range roots {
+func walkPBTSnapshotFiles(dirs datadir.Dirs, visit func(path string, parsed snaptype.FileInfo) error) error {
+	for _, root := range []string{dirs.SnapDomain, dirs.SnapHistory, dirs.SnapIdx, dirs.SnapAccessors} {
 		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				if errors.Is(walkErr, fs.ErrNotExist) {
@@ -981,19 +959,30 @@ func pbtSnapshotFiles(dirs datadir.Dirs, include func(kv.Domain) bool) ([]pbtAtt
 			if !ok {
 				return nil
 			}
-			domain, err := kv.String2Domain(parsed.TypeString)
-			if err != nil {
-				domain = kv.Domain(kv.MaxUint16)
-			}
-			if !include(domain) {
-				return nil
-			}
-			files = append(files, pbtAttachFile{path: path, domain: domain, from: parsed.From, to: parsed.To, data: filepath.Ext(path) == ".kv"})
-			return nil
+			return visit(path, parsed)
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
+	}
+	return nil
+}
+
+func pbtSnapshotFiles(dirs datadir.Dirs, include func(kv.Domain) bool) ([]pbtAttachFile, error) {
+	files := make([]pbtAttachFile, 0)
+	err := walkPBTSnapshotFiles(dirs, func(path string, parsed snaptype.FileInfo) error {
+		domain, err := kv.String2Domain(parsed.TypeString)
+		if err != nil {
+			domain = kv.Domain(kv.MaxUint16)
+		}
+		if !include(domain) {
+			return nil
+		}
+		files = append(files, pbtAttachFile{path: path, domain: domain, from: parsed.From, to: parsed.To, data: filepath.Ext(path) == ".kv"})
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return files, nil
 }

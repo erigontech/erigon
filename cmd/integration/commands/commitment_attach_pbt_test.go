@@ -220,22 +220,21 @@ func TestAdoptPBTFilesRemovesSupersededNodeFiles(t *testing.T) {
 
 func TestAdoptPBTFilesReplacesStateAndCommitmentFiles(t *testing.T) {
 	node, published := newPBTAttachFileTrees(t, true)
-	require.NoError(t, os.WriteFile(filepath.Join(node.SnapDomain, "v1.0-accounts.1-2.kv"), []byte("past"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(node.SnapDomain, "v1.0-receipt.2-3.kv"), []byte("past"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-receipt.2-3.v"), []byte("past"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-rcache.2-3.v"), []byte("past"), 0o644))
-	require.NoError(t, os.WriteFile(filepath.Join(node.SnapIdx, "v1.0-logtopics.2-3.ef"), []byte("past"), 0o644))
+	pastPaths := []string{
+		filepath.Join(node.SnapDomain, "v1.0-accounts.1-2.kv"),
+		filepath.Join(node.SnapDomain, "v1.0-receipt.2-3.kv"),
+		filepath.Join(node.SnapHistory, "v1.0-receipt.2-3.v"),
+		filepath.Join(node.SnapHistory, "v1.0-rcache.2-3.v"),
+		filepath.Join(node.SnapIdx, "v1.0-logtopics.2-3.ef"),
+	}
+	for _, path := range pastPaths {
+		require.NoError(t, os.WriteFile(path, []byte("past"), 0o644))
+	}
 	adoptPBTFilesForTest(t, node, published)
-	_, err := os.Stat(filepath.Join(node.SnapDomain, "v1.0-accounts.1-2.kv"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = os.Stat(filepath.Join(node.SnapDomain, "v1.0-receipt.2-3.kv"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = os.Stat(filepath.Join(node.SnapHistory, "v1.0-receipt.2-3.v"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = os.Stat(filepath.Join(node.SnapHistory, "v1.0-rcache.2-3.v"))
-	require.ErrorIs(t, err, os.ErrNotExist)
-	_, err = os.Stat(filepath.Join(node.SnapIdx, "v1.0-logtopics.2-3.ef"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+	for _, path := range pastPaths {
+		_, err := os.Stat(path)
+		require.ErrorIs(t, err, os.ErrNotExist, path)
+	}
 	for _, name := range []string{
 		"v1.0-accounts.0-1.kv",
 		"v1.0-storage.0-1.kv",
@@ -1260,29 +1259,25 @@ func newPBTAttachFileTrees(t *testing.T, both bool) (datadir.Dirs, datadir.Dirs)
 	t.Helper()
 	node := datadir.New(t.TempDir())
 	published := datadir.New(t.TempDir())
+	baseNames := []string{
+		"v1.0-accounts.0-1.kv",
+		"v1.0-storage.0-1.kv",
+		"v1.0-code.0-1.kv",
+		"v3.0-commitment.0-1.kv",
+	}
 	for _, dirs := range []*datadir.Dirs{&node, &published} {
 		require.NoError(t, os.MkdirAll(dirs.SnapDomain, 0o755))
-		for _, name := range []string{
-			"v1.0-accounts.0-1.kv",
-			"v1.0-storage.0-1.kv",
-			"v1.0-code.0-1.kv",
-			"v3.0-commitment.0-1.kv",
-		} {
+		for _, name := range baseNames {
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, name), []byte("node"), 0o644))
 		}
 		if both {
 			require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v1.0-commitment-bin.0-1.kv"), []byte("node"), 0o644))
 		}
 	}
-	for _, name := range []string{
-		"v1.0-accounts.0-1.kv",
-		"v1.0-storage.0-1.kv",
-		"v1.0-code.0-1.kv",
-		"v3.0-commitment.0-1.kv",
-		"v1.0-commitment-bin.0-1.kv",
-	} {
+	for _, name := range baseNames {
 		require.NoError(t, os.WriteFile(filepath.Join(published.SnapDomain, name), []byte("published"), 0o644))
 	}
+	require.NoError(t, os.WriteFile(filepath.Join(published.SnapDomain, "v1.0-commitment-bin.0-1.kv"), []byte("published"), 0o644))
 	releasePBTDatadirLock(t, node)
 	return node, published
 }

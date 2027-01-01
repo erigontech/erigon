@@ -177,6 +177,14 @@ func newPBTTestChain(t *testing.T, binary, dual bool) *execmoduletester.PBTAccep
 	return node
 }
 
+func newPBTHexTwoBlockChain(t *testing.T) *execmoduletester.PBTAcceptanceChain {
+	t.Helper()
+	node, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
+	require.NoError(t, err)
+	require.NoError(t, node.Tester.InsertChain(node.Chain.Slice(0, 2)))
+	return node
+}
+
 func replayPBTHexChain(t *testing.T, block uint64) *execmoduletester.PBTAcceptanceChain {
 	t.Helper()
 	node := newPBTTestChain(t, false, false)
@@ -270,198 +278,151 @@ func newPBTAttachFixture(t *testing.T, resetExecution bool) (*execmoduletester.P
 }
 
 func TestPBTAttachRejectsWithoutMutation(t *testing.T) {
-	for _, test := range []struct {
-		name           string
-		resetExecution bool
-		check          func(*testing.T, *execmoduletester.PBTAcceptanceChain, string)
-	}{
-		{
-			name:           "TestPBTAttachRejectsPublishedRootMismatchWithoutMutation",
-			resetExecution: true,
-			check: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) {
-				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) {
-					manifest.PBTRoot = common.Hash{0xaa}.Hex()
-				})
-				before := snapshotTree(t, node.Tester.Dirs.DataDir)
-				err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
-				require.ErrorContains(t, err, "published binary root record")
-				require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
-			},
-		},
-		{
-			name: "TestPBTAttachRejectsNodePBTStateMismatchWithoutMutation",
-			check: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) {
-				before := snapshotTree(t, node.Tester.Dirs.DataDir)
-				err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
-				require.ErrorContains(t, err, "node checkpoint is block")
-				require.NotContains(t, err.Error(), "stage_exec")
-				require.ErrorContains(t, err, "cannot be loaded by integration")
-				require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
-				resetPBTAcceptanceExecution(t, node)
-				require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
-			},
-		},
-		{
-			name:           "TestPBTAttachRejectsNodeCheckpointMismatchWithoutMutation",
-			resetExecution: true,
-			check: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) {
-				overwritePBTImportHexCheckpoint(t, node.Tester.Dirs.DataDir, 1, 6, 8)
-				before := snapshotTree(t, node.Tester.Dirs.DataDir)
-				err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, node.Tester.ChainConfig.ChainName, log.New())
-				require.ErrorContains(t, err, "behind conversion point")
-				require.ErrorContains(t, err, "txNum 6")
-				require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
-			},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			node, published := newPBTAttachFixture(t, test.resetExecution)
-			test.check(t, node, published)
+	t.Run("TestPBTAttachRejectsPublishedRootMismatchWithoutMutation", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) {
+			manifest.PBTRoot = common.Hash{0xaa}.Hex()
 		})
-	}
+		before := snapshotTree(t, node.Tester.Dirs.DataDir)
+		err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
+		require.ErrorContains(t, err, "published binary root record")
+		require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
+	})
+
+	t.Run("TestPBTAttachRejectsNodePBTStateMismatchWithoutMutation", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, false)
+		before := snapshotTree(t, node.Tester.Dirs.DataDir)
+		err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New())
+		require.ErrorContains(t, err, "node checkpoint is block")
+		require.NotContains(t, err.Error(), "stage_exec")
+		require.ErrorContains(t, err, "cannot be loaded by integration")
+		require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
+		resetPBTAcceptanceExecution(t, node)
+		require.NoError(t, attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, "", log.New()))
+	})
+
+	t.Run("TestPBTAttachRejectsNodeCheckpointMismatchWithoutMutation", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		overwritePBTImportHexCheckpoint(t, node.Tester.Dirs.DataDir, 1, 6, 8)
+		before := snapshotTree(t, node.Tester.Dirs.DataDir)
+		err := attachPBT(t.Context(), node.Tester.Dirs.DataDir, published, node.Tester.ChainConfig.ChainName, log.New())
+		require.ErrorContains(t, err, "behind conversion point")
+		require.ErrorContains(t, err, "txNum 6")
+		require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
+	})
 }
 
 func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		prepare func(*testing.T, *execmoduletester.PBTAcceptanceChain, string) (string, string)
-		want    string
-		hooks   pbtAttachHooks
-	}{
-		{
-			name: "overlapping datadirs",
-			prepare: func(_ *testing.T, node *execmoduletester.PBTAcceptanceChain, _ string) (string, string) {
-				return node.Tester.Dirs.DataDir, node.Tester.Dirs.DataDir
-			},
-			want: "overlaps node datadir",
-		},
-		{
-			name: "marker header root",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				marker := interruptPBTAttachAtMarker(t, node, published)
-				marker.HeaderRoot = common.Hash{0xaa}.Hex()
-				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "current header root",
-		},
-		{
-			name: "marker manifest digest",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				marker := interruptPBTAttachAtMarker(t, node, published)
-				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) {
-					manifest.PBTRoot = common.Hash{0xaa}.Hex()
-				})
-				require.NotEmpty(t, marker.ManifestBlake3)
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "published manifest digest",
-		},
-		{
-			name: "manifest point",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.Point.TxNum++ })
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "manifest point",
-		},
-		{
-			name: "manifest trie hash",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.TrieHash = "wrong" })
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "manifest trie_hash",
-		},
-		{
-			name: "marker node root",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				marker := interruptPBTAttachAtMarker(t, node, published)
-				marker.NodeHexRoot = common.Hash{0xaa}.Hex()
-				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "node hex root",
-		},
-		{
-			name: "marker conversion point",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				marker := interruptPBTAttachAtMarker(t, node, published)
-				require.NotNil(t, marker.Settings.ConversionTxNum)
-				conversionTx := *marker.Settings.ConversionTxNum + 1
-				marker.Settings.ConversionTxNum = &conversionTx
-				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "marker conversion point",
-		},
-		{
-			name: "header root",
-			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
-				require.NoError(t, err)
-				blockNum, _, ok, err := settings.ConversionPoint()
-				require.NoError(t, err)
-				require.True(t, ok)
-				db := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
-				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					hash, err := rawdb.ReadCanonicalHash(tx, blockNum)
-					if err != nil {
-						return err
-					}
-					header := rawdb.ReadHeader(tx, hash, blockNum)
-					if header == nil {
-						return errors.New("header is missing")
-					}
-					header.Root = common.Hash{0xaa}
-					if err := rawdb.WriteHeader(tx, header); err != nil {
-						return err
-					}
-					return rawdb.WriteCanonicalHash(tx, header.Hash(), blockNum)
-				}))
-				db.Close()
-				headerFiles, globErr := filepath.Glob(filepath.Join(node.Tester.Dirs.Snap, "*headers.seg"))
-				require.NoError(t, globErr)
-				for _, headerFile := range headerFiles {
-					require.NoError(t, dir.RemoveFile(headerFile))
-				}
-				reopened := execmoduletester.New(
-					t,
-					execmoduletester.WithExistingDataDir(node.Tester.Dirs),
-					execmoduletester.WithGenesisSpec(node.Genesis),
-					execmoduletester.WithKey(node.Key),
-					execmoduletester.WithStepSize(1),
-					execmoduletester.WithoutGenesisCommit(),
-				)
-				config := snapcfg.KnownCfgOrDevnet(node.Tester.ChainConfig.ChainName)
-				require.NoError(t, freezeblocks.DumpBlocks(t.Context(), 0, blockNum, node.Tester.ChainConfig, node.Tester.Dirs.Tmp, node.Tester.Dirs.Snap, reopened.DB, 1, log.LvlInfo, log.New(), reopened.BlockReader, config, nil))
-				reopened.Close()
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "differs from header root",
-		},
-		{
-			name: "published hex root missing",
-			prepare: func(_ *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
-				return node.Tester.Dirs.DataDir, published
-			},
-			want: "published hex root is missing",
-			hooks: pbtAttachHooks{hexRoot: func(context.Context, datadir.Dirs, *dbstate.ErigonDBSettings, uint64, uint64, log.Logger) (common.Hash, bool, error) {
-				return common.Hash{}, false, nil
-			}},
-		},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			node, published := newPBTAttachFixture(t, true)
-			nodePath, publishedPath := test.prepare(t, node, published)
-			before := snapshotTree(t, node.Tester.Dirs.DataDir)
-			hooks := test.hooks
-			hooks.genesis = pbtAttachNoGenesis
-			err := attachPBTWithHooks(t.Context(), nodePath, publishedPath, "", log.New(), hooks)
-			require.ErrorContains(t, err, test.want)
-			require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
-		})
+	refuse := func(t *testing.T, nodePath, publishedPath, want string, hooks pbtAttachHooks) {
+		t.Helper()
+		before := snapshotTree(t, nodePath)
+		hooks.genesis = pbtAttachNoGenesis
+		err := attachPBTWithHooks(t.Context(), nodePath, publishedPath, "", log.New(), hooks)
+		require.ErrorContains(t, err, want)
+		require.Equal(t, before, snapshotTree(t, nodePath))
 	}
+
+	t.Run("overlapping datadirs", func(t *testing.T) {
+		node, _ := newPBTAttachFixture(t, true)
+		refuse(t, node.Tester.Dirs.DataDir, node.Tester.Dirs.DataDir, "overlaps node datadir", pbtAttachHooks{})
+	})
+
+	t.Run("marker header root", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		marker := interruptPBTAttachAtMarker(t, node, published)
+		marker.HeaderRoot = common.Hash{0xaa}.Hex()
+		require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+		refuse(t, node.Tester.Dirs.DataDir, published, "current header root", pbtAttachHooks{})
+	})
+
+	t.Run("marker manifest digest", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		marker := interruptPBTAttachAtMarker(t, node, published)
+		rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.PBTRoot = common.Hash{0xaa}.Hex() })
+		require.NotEmpty(t, marker.ManifestBlake3)
+		refuse(t, node.Tester.Dirs.DataDir, published, "published manifest digest", pbtAttachHooks{})
+	})
+
+	t.Run("manifest point", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.Point.TxNum++ })
+		refuse(t, node.Tester.Dirs.DataDir, published, "manifest point", pbtAttachHooks{})
+	})
+
+	t.Run("manifest trie hash", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) { manifest.TrieHash = "wrong" })
+		refuse(t, node.Tester.Dirs.DataDir, published, "manifest trie_hash", pbtAttachHooks{})
+	})
+
+	t.Run("marker node root", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		marker := interruptPBTAttachAtMarker(t, node, published)
+		marker.NodeHexRoot = common.Hash{0xaa}.Hex()
+		require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+		refuse(t, node.Tester.Dirs.DataDir, published, "node hex root", pbtAttachHooks{})
+	})
+
+	t.Run("marker conversion point", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		marker := interruptPBTAttachAtMarker(t, node, published)
+		require.NotNil(t, marker.Settings.ConversionTxNum)
+		conversionTx := *marker.Settings.ConversionTxNum + 1
+		marker.Settings.ConversionTxNum = &conversionTx
+		require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+		refuse(t, node.Tester.Dirs.DataDir, published, "marker conversion point", pbtAttachHooks{})
+	})
+
+	t.Run("header root", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		settings, err := dbstate.ReadErigonDBSettings(datadir.Open(published))
+		require.NoError(t, err)
+		blockNum, _, ok, err := settings.ConversionPoint()
+		require.NoError(t, err)
+		require.True(t, ok)
+		db := dbCfg(dbcfg.ChainDB, node.Tester.Dirs.Chaindata).MustOpen()
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			hash, err := rawdb.ReadCanonicalHash(tx, blockNum)
+			if err != nil {
+				return err
+			}
+			header := rawdb.ReadHeader(tx, hash, blockNum)
+			if header == nil {
+				return errors.New("header is missing")
+			}
+			header.Root = common.Hash{0xaa}
+			if err := rawdb.WriteHeader(tx, header); err != nil {
+				return err
+			}
+			return rawdb.WriteCanonicalHash(tx, header.Hash(), blockNum)
+		}))
+		db.Close()
+		headerFiles, globErr := filepath.Glob(filepath.Join(node.Tester.Dirs.Snap, "*headers.seg"))
+		require.NoError(t, globErr)
+		for _, headerFile := range headerFiles {
+			require.NoError(t, dir.RemoveFile(headerFile))
+		}
+		reopened := execmoduletester.New(
+			t,
+			execmoduletester.WithExistingDataDir(node.Tester.Dirs),
+			execmoduletester.WithGenesisSpec(node.Genesis),
+			execmoduletester.WithKey(node.Key),
+			execmoduletester.WithStepSize(1),
+			execmoduletester.WithoutGenesisCommit(),
+		)
+		config := snapcfg.KnownCfgOrDevnet(node.Tester.ChainConfig.ChainName)
+		require.NoError(t, freezeblocks.DumpBlocks(t.Context(), 0, blockNum, node.Tester.ChainConfig, node.Tester.Dirs.Tmp, node.Tester.Dirs.Snap, reopened.DB, 1, log.LvlInfo, log.New(), reopened.BlockReader, config, nil))
+		reopened.Close()
+		refuse(t, node.Tester.Dirs.DataDir, published, "differs from header root", pbtAttachHooks{})
+	})
+
+	t.Run("published hex root missing", func(t *testing.T) {
+		node, published := newPBTAttachFixture(t, true)
+		hooks := pbtAttachHooks{hexRoot: func(context.Context, datadir.Dirs, *dbstate.ErigonDBSettings, uint64, uint64, log.Logger) (common.Hash, bool, error) {
+			return common.Hash{}, false, nil
+		}}
+		refuse(t, node.Tester.Dirs.DataDir, published, "published hex root is missing", hooks)
+	})
 }
 
 func TestPBTAttachRejectsPreCancunCheckpointWithoutMutation(t *testing.T) {

@@ -78,11 +78,7 @@ func newPBinStatelessFixture(t *testing.T) *pbinStatelessFixture {
 	}
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: reads})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for i := range paths {
-		result.Keys[i] = hexutil.Bytes(paths[i])
-		result.State[i] = hexutil.Bytes(blobs[i])
-	}
+	result := pbinWitnessResult(paths, blobs)
 	return &pbinStatelessFixture{address: address, slot: slot, root: root, result: result, context: ctx}
 }
 
@@ -119,12 +115,50 @@ func pbinStatelessWitnessForReads(t *testing.T, f *pbinStatelessFixture, reads .
 	t.Helper()
 	paths, blobs, _, err := pbtengine.NewTrie(f.context).Witness(context.Background(), f.root, eipWitness.PBinDriverInput{Reads: reads})
 	require.NoError(t, err)
+	return pbinWitnessResult(paths, blobs)
+}
+
+func pbinWitnessResult(paths, blobs [][]byte) *ExecutionWitnessResult {
 	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
 	for index := range paths {
 		result.Keys[index] = paths[index]
 		result.State[index] = blobs[index]
 	}
 	return result
+}
+
+func pbinStatelessWithdrawalInputs(t *testing.T, f *pbinStatelessFixture) (*ExecutionWitnessResult, *types.Block, common.Hash) {
+	t.Helper()
+	result := pbinStatelessWitnessForReads(t, f,
+		eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey),
+		eip8297.TreeKeyAccount(f.address[:], eip8297.CodeHashLeafKey),
+	)
+	post := newPBinWitnessInputContext()
+	post.Records = clonePBinWitnessInputRecords(f.context.Records)
+	balance := uint256.NewInt(7 + 3*common.GWei)
+	basic, err := eip8297.EncodeBasicData(1, balance, 0)
+	require.NoError(t, err)
+	postRoot, err := pbtengine.NewTrie(post).Process([]pbtengine.Op{{Key: eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey), Value: basic}})
+	require.NoError(t, err)
+	block := types.NewBlock(&types.Header{Root: postRoot, Number: *uint256.NewInt(1), Difficulty: uint256.Int{}, GasLimit: 30_000_000, Time: 1, BaseFee: uint256.NewInt(7)}, nil, nil, nil, []*types.Withdrawal{{Index: 0, Validator: 0, Address: f.address, Amount: 3}}, nil)
+	return result, block, postRoot
+}
+
+func pbinStatelessDelegationInputs(t *testing.T, address common.Address, delegation []byte) (*pbinStatelessFixture, [eip8297.ValueLength]byte) {
+	t.Helper()
+	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), 0)
+	require.NoError(t, err)
+	delegationValue := eip8297.EncodeDelegation(delegation)
+	entries := []pbtfixtures.Entry{
+		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
+		{Key: eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey), Value: delegationValue[:]},
+	}
+	ctx := newPBinWitnessInputContext()
+	root, err := pbtengine.NewTrie(ctx).Process(pbinStatelessEntriesToOps(entries))
+	require.NoError(t, err)
+	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
+	require.NoError(t, err)
+	return &pbinStatelessFixture{address: address, context: ctx, root: root, result: pbinWitnessResult(paths, blobs)}, basic
 }
 
 func TestPBinWitnessStatelessReplaysWrites(t *testing.T) {
@@ -155,18 +189,7 @@ func TestPBinWitnessStatelessReplaysWrites(t *testing.T) {
 
 func TestPBinWitnessStatelessReplaysWithdrawal(t *testing.T) {
 	f := newPBinStatelessFixture(t)
-	result := pbinStatelessWitnessForReads(t, f,
-		eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey),
-		eip8297.TreeKeyAccount(f.address[:], eip8297.CodeHashLeafKey),
-	)
-	post := newPBinWitnessInputContext()
-	post.Records = clonePBinWitnessInputRecords(f.context.Records)
-	balance := uint256.NewInt(7 + 3*common.GWei)
-	basic, err := eip8297.EncodeBasicData(1, balance, 0)
-	require.NoError(t, err)
-	postRoot, err := pbtengine.NewTrie(post).Process([]pbtengine.Op{{Key: eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey), Value: basic}})
-	require.NoError(t, err)
-	block := types.NewBlock(&types.Header{Root: postRoot, Number: *uint256.NewInt(1), Difficulty: uint256.Int{}, GasLimit: 30_000_000, Time: 1, BaseFee: uint256.NewInt(7)}, nil, nil, nil, []*types.Withdrawal{{Index: 0, Validator: 0, Address: f.address, Amount: 3}}, nil)
+	result, block, postRoot := pbinStatelessWithdrawalInputs(t, f)
 	engine := merge.New(ethash.NewFaker())
 	chainConfig := pbinStatelessChainConfig()
 	require.NoError(t, verifyPBinWitnessAgainstBlock(context.Background(), result, block, f.root, postRoot, chainConfig, engine))
@@ -175,20 +198,9 @@ func TestPBinWitnessStatelessReplaysWithdrawal(t *testing.T) {
 
 func TestPBinWitnessStatelessRejectsUnconsumedNode(t *testing.T) {
 	f := newPBinStatelessFixture(t)
-	result := pbinStatelessWitnessForReads(t, f,
-		eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey),
-		eip8297.TreeKeyAccount(f.address[:], eip8297.CodeHashLeafKey),
-	)
+	result, block, postRoot := pbinStatelessWithdrawalInputs(t, f)
 	result.Keys = append(result.Keys, hexutil.Bytes{0xff})
 	result.State = append(result.State, hexutil.Bytes{0x01})
-	post := newPBinWitnessInputContext()
-	post.Records = clonePBinWitnessInputRecords(f.context.Records)
-	balance := uint256.NewInt(7 + 3*common.GWei)
-	basic, err := eip8297.EncodeBasicData(1, balance, 0)
-	require.NoError(t, err)
-	postRoot, err := pbtengine.NewTrie(post).Process([]pbtengine.Op{{Key: eip8297.TreeKeyAccount(f.address[:], eip8297.BasicDataLeafKey), Value: basic}})
-	require.NoError(t, err)
-	block := types.NewBlock(&types.Header{Root: postRoot, Number: *uint256.NewInt(1), Difficulty: uint256.Int{}, GasLimit: 30_000_000, Time: 1, BaseFee: uint256.NewInt(7)}, nil, nil, nil, []*types.Withdrawal{{Index: 0, Validator: 0, Address: f.address, Amount: 3}}, nil)
 	engine := merge.New(ethash.NewFaker())
 	require.ErrorContains(t, verifyPBinWitnessAgainstBlock(context.Background(), result, block, f.root, postRoot, pbinStatelessChainConfig(), engine), "unconsumed node at path ff")
 }
@@ -208,11 +220,7 @@ func TestPBinWitnessStatelessWithdrawalUsesBasicCodeSize(t *testing.T) {
 	require.NoError(t, err)
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
+	result := pbinWitnessResult(paths, blobs)
 	postBasic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7+3*common.GWei), uint64(len(code)))
 	require.NoError(t, err)
 	postContext := newPBinWitnessInputContext()
@@ -228,25 +236,8 @@ func TestPBinWitnessStatelessDelegationUsesDesignatorCodeHash(t *testing.T) {
 	address := common.Address{0x64}
 	target := common.Address{0x65}
 	delegation := types.AddressToDelegation(accounts.InternAddress(target))
-	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), 0)
-	require.NoError(t, err)
-	delegationValue := eip8297.EncodeDelegation(delegation)
-	entries := []pbtfixtures.Entry{
-		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
-		{Key: eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey), Value: delegationValue[:]},
-	}
-	ctx := newPBinWitnessInputContext()
-	root, err := pbtengine.NewTrie(ctx).Process(pbinStatelessEntriesToOps(entries))
-	require.NoError(t, err)
-	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
-	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
-	stateless, err := newPBinWitnessStateless(result, root)
-	require.NoError(t, err)
+	f, _ := pbinStatelessDelegationInputs(t, address, delegation)
+	stateless := f.stateless(t)
 	account, err := stateless.ReadAccountData(accounts.InternAddress(address))
 	require.NoError(t, err)
 	require.Equal(t, accounts.InternCodeHash(crypto.Keccak256Hash(delegation)), account.CodeHash)
@@ -256,30 +247,13 @@ func TestPBinWitnessStatelessClearsDelegationToEmptyCodeHash(t *testing.T) {
 	address := common.Address{0x67}
 	target := common.Address{0x68}
 	delegation := types.AddressToDelegation(accounts.InternAddress(target))
-	basic, err := eip8297.EncodeBasicData(1, uint256.NewInt(7), 0)
-	require.NoError(t, err)
-	delegationValue := eip8297.EncodeDelegation(delegation)
-	entries := []pbtfixtures.Entry{
-		{Key: eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), Value: basic[:]},
-		{Key: eip8297.TreeKeyAccount(address[:], eip8297.DelegationLeafKey), Value: delegationValue[:]},
-	}
-	ctx := newPBinWitnessInputContext()
-	root, err := pbtengine.NewTrie(ctx).Process(pbinStatelessEntriesToOps(entries))
-	require.NoError(t, err)
-	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
-	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
-	stateless, err := newPBinWitnessStateless(result, root)
-	require.NoError(t, err)
+	f, basic := pbinStatelessDelegationInputs(t, address, delegation)
+	stateless := f.stateless(t)
 	require.NoError(t, stateless.UpdateAccountCode(accounts.InternAddress(address), 0, accounts.EmptyCodeHash, []byte{}))
 	got, err := stateless.Finalize(context.Background())
 	require.NoError(t, err)
 	post := newPBinWitnessInputContext()
-	post.Records = clonePBinWitnessInputRecords(ctx.Records)
+	post.Records = clonePBinWitnessInputRecords(f.context.Records)
 	emptyCodeHash := eip8297.CodeHashValue(common.Hash{})
 	cache := new(eip8297.DigestCache)
 	want, err := pbtengine.NewTrie(post).Process([]pbtengine.Op{
@@ -390,11 +364,7 @@ func TestPBinWitnessStatelessGenuineSystemAccessNeedsProof(t *testing.T) {
 	require.NoError(t, err)
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{eip8297.TreeKeyAccount(system[:], eip8297.BasicDataLeafKey), eip8297.TreeKeyAccount(system[:], eip8297.CodeHashLeafKey)}})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for i := range paths {
-		result.Keys[i] = paths[i]
-		result.State[i] = blobs[i]
-	}
+	result := pbinWitnessResult(paths, blobs)
 	stateless, err := newPBinWitnessStateless(result, root)
 	require.NoError(t, err)
 	account, err := stateless.ReadAccountData(params.SystemAddress)
@@ -449,11 +419,7 @@ func TestPBinWitnessStatelessCreateOverStorageNeedsProof(t *testing.T) {
 	}
 	paths, blobs, _, err := pbtengine.NewTrie(f.context).Witness(context.Background(), f.root, eipWitness.PBinDriverInput{Reads: reads})
 	require.NoError(t, err)
-	partial := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		partial.Keys[index] = paths[index]
-		partial.State[index] = blobs[index]
-	}
+	partial := pbinWitnessResult(paths, blobs)
 	stateless, err := newPBinWitnessStateless(partial, f.root)
 	require.NoError(t, err)
 	account, err := stateless.ReadAccountData(accounts.InternAddress(f.address))
@@ -470,11 +436,7 @@ func TestPBinWitnessStatelessFreshLifecycleSkipsStorageDelete(t *testing.T) {
 	codeHash := eip8297.CodeHashValue(common.Hash{})
 	paths, blobs, _, err := pbtengine.NewTrie(f.context).Witness(context.Background(), f.root, eipWitness.PBinDriverInput{Accounts: []eipWitness.PBinAccountUpdate{{Address: freshAddress[:], Values: map[byte][]byte{eip8297.BasicDataLeafKey: basic[:], eip8297.CodeHashLeafKey: codeHash[:]}}}})
 	require.NoError(t, err)
-	witness := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		witness.Keys[index] = paths[index]
-		witness.State[index] = blobs[index]
-	}
+	witness := pbinWitnessResult(paths, blobs)
 	stateless, err := newPBinWitnessStateless(witness, f.root)
 	require.NoError(t, err)
 	require.NoError(t, stateless.CreateContract(fresh))
@@ -485,11 +447,7 @@ func TestPBinWitnessStatelessEmptyAccessNeedsRoot(t *testing.T) {
 	f := newPBinStatelessFixture(t)
 	paths, blobs, _, err := pbtengine.NewTrie(f.context).Witness(context.Background(), f.root, eipWitness.PBinDriverInput{})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
+	result := pbinWitnessResult(paths, blobs)
 	header := &types.Header{Root: f.root, Number: *uint256.NewInt(1), Difficulty: uint256.Int{}, GasLimit: 30_000_000, BaseFee: uint256.NewInt(7)}
 	block := types.NewBlock(header, nil, nil, nil, nil, nil)
 	engine := merge.New(ethash.NewFaker())
@@ -521,11 +479,7 @@ func TestPBinWitnessStatelessMissingStorageForExistingEmptyAccountErrors(t *test
 	require.NoError(t, err)
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key}})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = hexutil.Bytes(blobs[index])
-	}
+	result := pbinWitnessResult(paths, blobs)
 	stateless, err := newPBinWitnessStateless(result, root)
 	require.NoError(t, err)
 	err = stateless.DeleteAccount(accounts.InternAddress(address), nil)
@@ -549,11 +503,7 @@ func TestPBinWitnessStatelessRejectsHeaderOnlyAccountWithoutIdentityLeaf(t *test
 		},
 	})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
+	result := pbinWitnessResult(paths, blobs)
 	stateless, err := newPBinWitnessStateless(result, root)
 	require.NoError(t, err)
 	require.ErrorContains(t, stateless.DeleteAccount(accounts.InternAddress(address), nil), "header data but no code-hash or delegation leaf", "an account without an identity leaf must fail closed")
@@ -636,11 +586,7 @@ func pbinSystemAddressWitness(t *testing.T, f *pbinStatelessFixture, system comm
 	require.NoError(t, err)
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{eip8297.TreeKeyAccount(system[:], eip8297.BasicDataLeafKey), eip8297.TreeKeyAccount(system[:], eip8297.CodeHashLeafKey)}})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-	for i := range paths {
-		result.Keys[i] = paths[i]
-		result.State[i] = blobs[i]
-	}
+	result := pbinWitnessResult(paths, blobs)
 	return result, root
 }
 
@@ -659,10 +605,7 @@ func pbinSystemContractWitness(t *testing.T, address common.Address) (*Execution
 	require.NoError(t, err)
 	paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(context.Background(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
 	require.NoError(t, err)
-	result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs)), Codes: []hexutil.Bytes{code}}
-	for index := range paths {
-		result.Keys[index] = paths[index]
-		result.State[index] = blobs[index]
-	}
+	result := pbinWitnessResult(paths, blobs)
+	result.Codes = []hexutil.Bytes{code}
 	return result, root
 }

@@ -55,20 +55,7 @@ func pbtExecutionWitnessAt(t *testing.T, api *DebugAPIImpl, m *execmoduletester.
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	block := pbtWitnessTestBlock(t, m, number)
-	var parentRoot, postRoot common.Hash
-	require.NoError(t, m.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		var err error
-		parent := rawdb.ReadHeaderByNumber(tx, number-1)
-		post := rawdb.ReadHeaderByNumber(tx, number)
-		require.NotNil(t, parent)
-		require.NotNil(t, post)
-		parentRoot, err = witnessAnchorForBlock(tx, parent, number-1, witnessTriePBT, m.ChainConfig)
-		if err != nil {
-			return err
-		}
-		postRoot, err = witnessAnchorForBlock(tx, post, number, witnessTriePBT, m.ChainConfig)
-		return err
-	}))
+	parentRoot, postRoot := pbtDualAnchors(t, m, number, witnessTriePBT)
 	require.NoError(t, verifyPBinWitnessAgainstBlock(t.Context(), result, block, parentRoot, postRoot, m.ChainConfig, m.Engine))
 	return result
 }

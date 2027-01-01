@@ -47,6 +47,23 @@ func newDualRebaseChain(t *testing.T, stepSize uint64) *execmoduletester.PBTAcce
 	return fixture
 }
 
+func rebaseStateAtTxNums(t *testing.T, fixture *execmoduletester.PBTAcceptanceChain) (uint64, map[uint64]map[string][]byte) {
+	t.Helper()
+	var lastTxNum uint64
+	want := make(map[uint64]map[string][]byte)
+	require.NoError(t, fixture.Tester.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
+		var err error
+		if _, lastTxNum, err = rawdbv3.TxNums.Last(tx); err != nil {
+			return err
+		}
+		for txNum := uint64(0); txNum <= lastTxNum; txNum++ {
+			want[txNum] = collectStateAt(t, tx, txNum)
+		}
+		return nil
+	}))
+	return lastTxNum, want
+}
+
 func TestStepRebaseIncreaseKeepsDualCommitment(t *testing.T) {
 	const stepSize, factor = uint64(1), uint64(10)
 	const newStepSize = stepSize * factor
@@ -66,18 +83,7 @@ func TestStepRebaseIncreaseKeepsDualCommitment(t *testing.T) {
 		return nil
 	}))
 	require.NotNil(t, want[top])
-	var lastTxNum uint64
-	wantState := make(map[uint64]map[string][]byte)
-	require.NoError(t, fixture.Tester.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		var err error
-		if _, lastTxNum, err = rawdbv3.TxNums.Last(tx); err != nil {
-			return err
-		}
-		for txNum := uint64(0); txNum <= lastTxNum; txNum++ {
-			wantState[txNum] = collectStateAt(t, tx, txNum)
-		}
-		return nil
-	}))
+	lastTxNum, wantState := rebaseStateAtTxNums(t, fixture)
 	buildMergedStateFiles(t, fixture)
 
 	settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
@@ -187,18 +193,7 @@ func TestStepRebaseIncreaseKeepsStoppedShadowBehind(t *testing.T) {
 	fixture := newDualRebaseChain(t, stepSize)
 	dirs := fixture.Tester.Dirs
 	top := fixture.Chain.TopBlock.NumberU64()
-	var lastTxNum uint64
-	wantState := make(map[uint64]map[string][]byte)
-	require.NoError(t, fixture.Tester.DB.ViewTemporal(t.Context(), func(tx kv.TemporalTx) error {
-		var err error
-		if _, lastTxNum, err = rawdbv3.TxNums.Last(tx); err != nil {
-			return err
-		}
-		for txNum := uint64(0); txNum <= lastTxNum; txNum++ {
-			wantState[txNum] = collectStateAt(t, tx, txNum)
-		}
-		return nil
-	}))
+	lastTxNum, wantState := rebaseStateAtTxNums(t, fixture)
 	buildMergedStateFiles(t, fixture)
 
 	chainDB := dbCfg(dbcfg.ChainDB, dirs.Chaindata).MustOpen()

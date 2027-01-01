@@ -149,7 +149,7 @@ func pbinResumeWalkRange(ctx context.Context, at *AggregatorRoTx, addressRange p
 		return err
 	}
 	defer cursors.close()
-	reader := &pbinResumeStateReader{at: at, sourceTxNum: opts.SourceTxNum, stepSize: at.StepSize()}
+	reader := &pbinResumeStateReader{at: at, limitTxNum: opts.SourceTxNum, stepSize: at.StepSize()}
 	for cursors[0].ok || cursors[1].ok || cursors[2].ok {
 		select {
 		case <-ctx.Done():
@@ -259,32 +259,3 @@ func pbinResumeCollectOp(collector *etl.Collector, op pbt.Op, stamp uint64) erro
 	copy(value[8:], op.Value[:])
 	return collector.Collect(op.Key, value[:])
 }
-
-type pbinResumeStateReader struct {
-	at          *AggregatorRoTx
-	sourceTxNum uint64
-	stepSize    uint64
-}
-
-func (r *pbinResumeStateReader) WithHistory() bool { return false }
-
-func (r *pbinResumeStateReader) CheckDataAvailable(kv.Domain, kv.Step) error { return nil }
-
-func (r *pbinResumeStateReader) Read(domain kv.Domain, key []byte, _ uint64) ([]byte, kv.Step, error) {
-	value, found, _, endTxNum, err := r.at.DebugGetLatestFromFiles(domain, key, r.sourceTxNum)
-	if err != nil {
-		return nil, 0, err
-	}
-	if !found {
-		return nil, 0, nil
-	}
-	return bytes.Clone(value), kv.Step(endTxNum / r.stepSize), nil
-}
-
-func (r *pbinResumeStateReader) Clone(kv.TemporalTx) commitmentdb.StateReader { return r }
-
-func (r *pbinResumeStateReader) CloneForWorker(context.Context, kv.TemporalTx) commitmentdb.StateReader {
-	return r
-}
-
-func (r *pbinResumeStateReader) BindsWorkerTx() bool { return false }

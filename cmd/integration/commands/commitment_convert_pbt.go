@@ -1406,6 +1406,26 @@ func (r pbtStateRecord) decode(value []byte) (uint64, uint64, error) {
 	return block, tx, nil
 }
 
+func verifyPBTStateRecords(at *dbstate.AggregatorRoTx, checks []pbtStateRecord, blockNum, txNum uint64, prefix string) error {
+	for _, check := range checks {
+		value, found, start, end, err := at.DebugGetLatestFromFiles(check.domain, check.key, ^uint64(0))
+		if err != nil {
+			return fmt.Errorf("%s %s state: %w", prefix, check.domain, err)
+		}
+		if !found || start > txNum || end <= txNum {
+			return fmt.Errorf("%s %s state is not at conversion txNum %d", prefix, check.domain, txNum)
+		}
+		block, tx, err := check.decode(value)
+		if err != nil {
+			return fmt.Errorf("%s %s state: %w", prefix, check.domain, err)
+		}
+		if block != blockNum || tx != txNum {
+			return fmt.Errorf("%s %s state is (%d, %d), want (%d, %d)", prefix, check.domain, block, tx, blockNum, txNum)
+		}
+	}
+	return nil
+}
+
 func verifyPBTOutputStateRecords(dirs datadir.Dirs, settings *dbstate.ErigonDBSettings, domain kv.Domain, point pbinConversionPoint) error {
 	configurePBTSourceVariant(settings)
 	agg, err := openPBTState(context.Background(), dirs, settings, nil, log.Root())
@@ -1419,23 +1439,7 @@ func verifyPBTOutputStateRecords(dirs datadir.Dirs, settings *dbstate.ErigonDBSe
 	if settings.TrieVariantName() == dbstate.TrieVariantHexBin {
 		checks = append(checks, pbtStateRecord{kv.CommitmentDomain, commitment.KeyCommitmentV3State})
 	}
-	for _, check := range checks {
-		value, found, start, end, getErr := at.DebugGetLatestFromFiles(check.domain, check.key, ^uint64(0))
-		if getErr != nil {
-			return fmt.Errorf("commitment convert-pbt: C-e %s state: %w", check.domain, getErr)
-		}
-		if !found || start > point.TxNum || end <= point.TxNum {
-			return fmt.Errorf("commitment convert-pbt: C-e %s state is not at conversion txNum %d", check.domain, point.TxNum)
-		}
-		block, tx, decodeErr := check.decode(value)
-		if decodeErr != nil {
-			return fmt.Errorf("commitment convert-pbt: C-e %s state: %w", check.domain, decodeErr)
-		}
-		if block != point.BlockNum || tx != point.TxNum {
-			return fmt.Errorf("commitment convert-pbt: C-e %s state is (%d, %d), want (%d, %d)", check.domain, block, tx, point.BlockNum, point.TxNum)
-		}
-	}
-	return nil
+	return verifyPBTStateRecords(at, checks, point.BlockNum, point.TxNum, "commitment convert-pbt: C-e")
 }
 
 func requirePBinSourceEndWithWorkers(ctx context.Context, agg *dbstate.Aggregator, endTxNum uint64, workers int, logger log.Logger) error {
@@ -1564,48 +1568,29 @@ func linkPBinDirectory(sourceDir, outputDir string, stepSize, endTxNum uint64, m
 }
 
 func removePBTInvisibleFiles(visibleRanges map[string]struct{}, sourceDirs, outputDirs datadir.Dirs) error {
-	for _, root := range []string{outputDirs.SnapDomain, outputDirs.SnapHistory, outputDirs.SnapIdx, outputDirs.SnapAccessors} {
-		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if errors.Is(walkErr, fs.ErrNotExist) {
-					return nil
-				}
-				return walkErr
-			}
-			if entry.IsDir() {
-				return nil
-			}
-			parsed, _, ok := snaptype.ParseFileName(root, entry.Name())
-			if !ok {
-				return nil
-			}
-			rel, err := filepath.Rel(outputDirs.Snap, path)
-			if err != nil {
-				return err
-			}
-			sourcePath := filepath.Join(sourceDirs.Snap, rel)
-			sourceInfo, err := os.Stat(sourcePath)
-			if errors.Is(err, fs.ErrNotExist) {
-				return nil
-			}
-			if err != nil {
-				return err
-			}
-			outputInfo, err := os.Stat(path)
-			if err != nil || !os.SameFile(sourceInfo, outputInfo) {
-				return nil
-			}
-			key := pbtSnapshotFileKey(pbtSnapshotFileFamily(rel), parsed.TypeString, parsed.From, parsed.To)
-			if _, ok := visibleRanges[key]; ok {
-				return nil
-			}
-			return dir.RemoveFile(path)
-		})
+	return walkPBTSnapshotFiles(outputDirs, func(path string, parsed snaptype.FileInfo) error {
+		rel, err := filepath.Rel(outputDirs.Snap, path)
 		if err != nil {
 			return err
 		}
-	}
-	return nil
+		sourcePath := filepath.Join(sourceDirs.Snap, rel)
+		sourceInfo, err := os.Stat(sourcePath)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		outputInfo, err := os.Stat(path)
+		if err != nil || !os.SameFile(sourceInfo, outputInfo) {
+			return nil
+		}
+		key := pbtSnapshotFileKey(pbtSnapshotFileFamily(rel), parsed.TypeString, parsed.From, parsed.To)
+		if _, ok := visibleRanges[key]; ok {
+			return nil
+		}
+		return dir.RemoveFile(path)
+	})
 }
 
 func validatePBTFileAccessors(dirs datadir.Dirs, scope, remedy string) error {

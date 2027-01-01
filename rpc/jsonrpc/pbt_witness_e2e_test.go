@@ -348,19 +348,25 @@ func pbtSystemAddressFixture(t *testing.T, runtime []byte) (*DebugAPIImpl, *exec
 	return api, m, caller
 }
 
-func TestPBinExecutionWitnessUserSystemAddressLogProof(t *testing.T) {
-	system := params.SystemAddress.Value()
-	runtime := append([]byte{0x73}, system[:]...)
-	runtime = append(runtime, 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xa0, 0x00)
-	api, m, _ := pbtSystemAddressFixture(t, runtime)
-	result := pbtExecutionWitnessAt(t, api, m, 2)
-	block := pbtWitnessTestBlock(t, m, 2)
-	parentRoot, postRoot := pbtDualAnchors(t, m, 2, witnessTriePBT)
+func requirePBTSystemAddressProof(t *testing.T, api *DebugAPIImpl, m *execmoduletester.ExecModuleTester, number uint64) (*ExecutionWitnessResult, *types.Block, common.Hash, common.Hash) {
+	t.Helper()
+	result := pbtExecutionWitnessAt(t, api, m, number)
+	block := pbtWitnessTestBlock(t, m, number)
+	parentRoot, postRoot := pbtDualAnchors(t, m, number, witnessTriePBT)
 	target := []byte{0x00, 0x10, 0x00, 0x4b}
 	index := slices.IndexFunc(result.Keys, func(path hexutil.Bytes) bool { return bytes.Equal(path, target) })
 	require.NotEqual(t, -1, index, "the system-address header group must be in the witness")
 	trimmed := pbtCorpusCloneWithout(result, index)
 	require.Error(t, verifyPBinWitnessAgainstBlock(t.Context(), trimmed, block, parentRoot, postRoot, m.ChainConfig, m.Engine))
+	return result, block, parentRoot, postRoot
+}
+
+func TestPBinExecutionWitnessUserSystemAddressLogProof(t *testing.T) {
+	system := params.SystemAddress.Value()
+	runtime := append([]byte{0x73}, system[:]...)
+	runtime = append(runtime, 0x31, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xa0, 0x00)
+	api, m, _ := pbtSystemAddressFixture(t, runtime)
+	result, block, parentRoot, postRoot := requirePBTSystemAddressProof(t, api, m, 2)
 
 	header := types.CopyHeader(block.HeaderNoCopy())
 	header.ReceiptHash[0] ^= 1
@@ -377,14 +383,7 @@ func TestPBinExecutionWitnessUserSystemAddressCodeSizeProof(t *testing.T) {
 	runtime := append([]byte{0x73}, system[:]...)
 	runtime = append(runtime, 0x3b, 0x50, 0x00)
 	api, m, _ := pbtSystemAddressFixture(t, runtime)
-	result := pbtExecutionWitnessAt(t, api, m, 2)
-	block := pbtWitnessTestBlock(t, m, 2)
-	parentRoot, postRoot := pbtDualAnchors(t, m, 2, witnessTriePBT)
-	target := []byte{0x00, 0x10, 0x00, 0x4b}
-	index := slices.IndexFunc(result.Keys, func(path hexutil.Bytes) bool { return bytes.Equal(path, target) })
-	require.NotEqual(t, -1, index, "the system-address header group must be in the witness")
-	trimmed := pbtCorpusCloneWithout(result, index)
-	require.Error(t, verifyPBinWitnessAgainstBlock(t.Context(), trimmed, block, parentRoot, postRoot, m.ChainConfig, m.Engine))
+	requirePBTSystemAddressProof(t, api, m, 2)
 }
 
 func TestPBinExecutionWitnessRejectsMissingSystemCodeDuringSystemCall(t *testing.T) {
@@ -429,14 +428,7 @@ func TestPBinExecutionWitnessDelegationToSystemAddressProof(t *testing.T) {
 	mpt, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(2)), nil, &mptName)
 	require.NoError(t, err)
 	require.False(t, slices.ContainsFunc(mpt.Keys, func(path hexutil.Bytes) bool { return bytes.Equal(path, system[:]) }), "MPT must retain v3 system-address access tracking")
-	result := pbtExecutionWitnessAt(t, api, m, 2)
-	block := pbtWitnessTestBlock(t, m, 2)
-	parentRoot, postRoot := pbtDualAnchors(t, m, 2, witnessTriePBT)
-	target := []byte{0x00, 0x10, 0x00, 0x4b}
-	index := slices.IndexFunc(result.Keys, func(path hexutil.Bytes) bool { return bytes.Equal(path, target) })
-	require.NotEqual(t, -1, index, "the system-address header group must be in the witness")
-	trimmed := pbtCorpusCloneWithout(result, index)
-	require.Error(t, verifyPBinWitnessAgainstBlock(t.Context(), trimmed, block, parentRoot, postRoot, m.ChainConfig, m.Engine))
+	requirePBTSystemAddressProof(t, api, m, 2)
 }
 
 func TestPBinExecutionWitnessAccessListOnlyDoesNotAddSystemProof(t *testing.T) {
@@ -795,11 +787,7 @@ func TestPBinWitnessCorruptCases(t *testing.T) {
 		require.NoError(t, err)
 		paths, blobs, _, err := pbtengine.NewTrie(ctx).Witness(t.Context(), root, eipWitness.PBinDriverInput{Reads: [][]byte{entries[0].Key, entries[1].Key}})
 		require.NoError(t, err)
-		result := &ExecutionWitnessResult{Keys: make([]hexutil.Bytes, len(paths)), State: make([]hexutil.Bytes, len(blobs))}
-		for index := range paths {
-			result.Keys[index] = paths[index]
-			result.State[index] = blobs[index]
-		}
+		result := pbinWitnessResult(paths, blobs)
 		stateless, err := newPBinWitnessStateless(result, root)
 		require.NoError(t, err)
 		_, err = stateless.ReadAccountCode(accounts.InternAddress(address))

@@ -61,9 +61,7 @@ func TestImportPBTUsesOnlySnapshotInput(t *testing.T) {
 
 func TestImportPBTReadsHexCheckpointFromDatabaseWhenFilesLag(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	fixture, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, fixture.Tester.InsertChain(fixture.Chain.Slice(0, 2)))
+	fixture := newPBTHexTwoBlockChain(t)
 	buildPBTAcceptanceFilesAt(t, fixture, 6)
 	settings, err := dbstate.ReadErigonDBSettings(fixture.Tester.Dirs)
 	require.NoError(t, err)
@@ -472,9 +470,7 @@ func TestImportPBTHexCheckpointMismatchRefusesProductionPath(t *testing.T) {
 
 func TestImportPBTReplacesConvertAndAttachWithFilesBeforeCheckpoint(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
+	source := newPBTHexTwoBlockChain(t)
 	buildPBTAcceptanceFilesAt(t, source, 6)
 	sourceDB := reopenPBTChain(t, source, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
@@ -729,9 +725,7 @@ func TestImportPBTRefusalsLeaveDatadirUnchanged(t *testing.T) {
 
 func TestImportPBTUsesFrozenBlockFiles(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	chain, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, chain.Tester.InsertChain(chain.Chain.Slice(0, 2)))
+	chain := newPBTHexTwoBlockChain(t)
 	buildPBTAcceptanceFiles(t, chain)
 	sourceDB := reopenPBTChain(t, chain, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3
@@ -796,9 +790,7 @@ func newPBTImportFixture(t *testing.T) pbtImportFixture {
 	t.Helper()
 	commitmentflags.Restore(t)
 	selectPBTHexCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
+	source := newPBTHexTwoBlockChain(t)
 	buildPBTAcceptanceFiles(t, source)
 	sourceDB := reopenPBTChain(t, source, 1, false)
 	statecfg.BinCommitmentHash = commitment.PBinHashBlake3

@@ -45,6 +45,20 @@ func newPBinRecordingState(inner state.StateReader) *RecordingState {
 	return rs
 }
 
+func pbinWitnessInputStorageReads(t *testing.T, address common.Address) (pbinWitnessInput, common.Hash) {
+	t.Helper()
+	slot := common.HexToHash("0x80")
+	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
+	rs := newPBinRecordingState(inner)
+	_, err := rs.ReadAccountData(accounts.InternAddress(address))
+	require.NoError(t, err)
+	_, _, err = rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
+	require.NoError(t, err)
+	got, err := buildPBinWitnessInput(rs)
+	require.NoError(t, err)
+	return got, slot
+}
+
 func TestPBinWitnessInputExcludesOverlayReads(t *testing.T) {
 	address := common.HexToAddress("0x4600000000000000000000000000000000000000")
 	original := &accounts.Account{Nonce: 1}
@@ -74,32 +88,14 @@ func TestPBinWitnessInputExcludesOverlayReads(t *testing.T) {
 
 func TestPBinWitnessInputKeepsSystemAddressSystemCallReads(t *testing.T) {
 	address := params.SystemAddress.Value()
-	slot := common.HexToHash("0x80")
-	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
-	rs := newPBinRecordingState(inner)
-	_, err := rs.ReadAccountData(accounts.InternAddress(address))
-	require.NoError(t, err)
-	_, _, err = rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
-	require.NoError(t, err)
-
-	got, err := buildPBinWitnessInput(rs)
-	require.NoError(t, err)
+	got, slot := pbinWitnessInputStorageReads(t, address)
 	require.Contains(t, got.Reads, eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey))
 	require.Contains(t, got.Reads, eip8297.TreeKeyStorage(address[:], slot[:]))
 }
 
 func TestPBinWitnessInputKeepsSystemContractReads(t *testing.T) {
 	address := params.HistoryStorageAddress.Value()
-	slot := common.HexToHash("0x80")
-	inner := &fakeStateReader{accounts: map[common.Address]*accounts.Account{address: {Nonce: 1}}}
-	rs := newPBinRecordingState(inner)
-	_, err := rs.ReadAccountData(accounts.InternAddress(address))
-	require.NoError(t, err)
-	_, _, err = rs.ReadAccountStorage(accounts.InternAddress(address), accounts.InternKey(slot))
-	require.NoError(t, err)
-
-	got, err := buildPBinWitnessInput(rs)
-	require.NoError(t, err)
+	got, slot := pbinWitnessInputStorageReads(t, address)
 	require.Contains(t, got.Reads, eip8297.TreeKeyAccount(address[:], eip8297.BasicDataLeafKey), "system contract reads must enter the pbt input")
 	require.Contains(t, got.Reads, eip8297.TreeKeyStorage(address[:], slot[:]), "system contract storage reads must enter the pbt input")
 }

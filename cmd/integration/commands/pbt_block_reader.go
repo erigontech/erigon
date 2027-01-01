@@ -49,6 +49,10 @@ func openPBTBlockReader(ctx context.Context, dirs datadir.Dirs, db kv.RoDB, logg
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return openPBTBlockSnapshots(dirs, chainName, logger)
+}
+
+func openPBTBlockSnapshots(dirs datadir.Dirs, chainName string, logger log.Logger) (*freezeblocks.BlockReader, *blocksnapshots.View, func(), error) {
 	cfg := ethconfig.NewSnapCfg(false, true, true, chainName)
 	snapshots := blocksnapshots.NewRoSnapshots(cfg, dirs.Snap, logger)
 	if err := snapshots.OpenFolder(); err != nil {

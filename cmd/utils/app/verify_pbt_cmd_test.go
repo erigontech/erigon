@@ -431,7 +431,7 @@ func runVerifyPBTTestCommandAtBlock(t *testing.T, anchor, snapshot, preimages st
 	return runVerifyPBTTestCommandAtBlockWithMax(t, anchor, snapshot, preimages, block, 0)
 }
 
-func runVerifyPBTTestCommandAtBlockWithMax(t *testing.T, anchor, snapshot, preimages string, block, maxCodeSize uint64) (error, string) {
+func newVerifyPBTCommand(t *testing.T, anchor, snapshot, preimages string, block, maxCodeSize uint64) *cli.Command {
 	t.Helper()
 	cmd := &cli.Command{Flags: []cli.Flag{
 		&cli.StringFlag{Name: utils.DataDirFlag.Name},
@@ -447,6 +447,12 @@ func runVerifyPBTTestCommandAtBlockWithMax(t *testing.T, anchor, snapshot, preim
 	if maxCodeSize != 0 {
 		require.NoError(t, cmd.Set("max-code-size", fmt.Sprint(maxCodeSize)))
 	}
+	return cmd
+}
+
+func runVerifyPBTTestCommandAtBlockWithMax(t *testing.T, anchor, snapshot, preimages string, block, maxCodeSize uint64) (error, string) {
+	t.Helper()
+	cmd := newVerifyPBTCommand(t, anchor, snapshot, preimages, block, maxCodeSize)
 	oldStderr := os.Stderr
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
@@ -472,12 +478,7 @@ func TestVerifyPBTUsesFrozenBlockFiles(t *testing.T) {
 	selectPBTExportSuite(t)
 	dirs := buildFrozenPBTExportDatadir(t)
 	outDir := filepath.Join(t.TempDir(), "export")
-	cmd := &cli.Command{Flags: []cli.Flag{
-		&cli.StringFlag{Name: utils.DataDirFlag.Name},
-		&cli.StringFlag{Name: "out"},
-	}}
-	require.NoError(t, cmd.Set(utils.DataDirFlag.Name, dirs.DataDir))
-	require.NoError(t, cmd.Set("out", outDir))
+	cmd := newPBTExportCommand(t, dirs, outDir)
 	require.NoError(t, doExportPBT(t.Context(), cmd))
 	require.NoError(t, verifyPBTFilesWithMaxCodeSize(t.Context(), dirs.DataDir,
 		filepath.Join(outDir, pbtSnapshotFileName),
@@ -535,7 +536,7 @@ func TestMeasureVerifyPBTStreamingMemory(t *testing.T) {
 	retained := func(count int) uint64 {
 		t.Helper()
 		snapshot, preimages, root := buildMeasuredPBT(t, count)
-		anchor := newMeasuredPBTAnchor(t, root)
+		anchor := newHiveVerifyAnchor(t, root)
 		base := verifyPBTLiveHeap()
 		require.NoError(t, verifyPBTFilesWithMaxCodeSize(t.Context(), anchor, snapshot, preimages, 0, params.MaxCodeSizeAmsterdam, ""))
 		used := verifyPBTLiveHeap()
@@ -621,23 +622,6 @@ func measuredMPTRoot(addresses []common.Address) common.Hash {
 	return accountsTrie.Hash()
 }
 
-func newMeasuredPBTAnchor(t *testing.T, root common.Hash) string {
-	t.Helper()
-	dirs := datadir.New(t.TempDir())
-	db := temporaltest.NewTestDB(t, dirs, temporaltest.WithOpenExisting())
-	tx, err := db.BeginTemporalRw(t.Context())
-	require.NoError(t, err)
-	t.Cleanup(tx.Rollback)
-	header := &types.Header{Number: *uint256.NewInt(0), Root: root}
-	genesis := header.Hash()
-	require.NoError(t, rawdb.WriteCanonicalHash(tx, genesis, 0))
-	require.NoError(t, rawdb.WriteChainConfig(tx, genesis, &chain.Config{ChainName: "mainnet"}))
-	require.NoError(t, rawdb.WriteHeader(tx, header))
-	require.NoError(t, tx.Commit())
-	db.Close()
-	return dirs.DataDir
-}
-
 func TestVerifyPBTCommandPrintsRejection(t *testing.T) {
 	manifest := readHivePBTManifest(t)
 	anchor := newHiveVerifyAnchor(t, common.HexToHash(manifest.Genesis.StateRoot))
@@ -647,31 +631,11 @@ func TestVerifyPBTCommandPrintsRejection(t *testing.T) {
 	require.NoError(t, err)
 	valid[len(valid)-1] ^= 1
 	require.NoError(t, os.WriteFile(snapshot, valid, 0o644))
-	preimages := filepath.Join(root, "valid", "preimages.bin")
-	oldStderr := os.Stderr
-	r, w, err := os.Pipe()
-	require.NoError(t, err)
-	os.Stderr = w
-	cmd := &cli.Command{Flags: []cli.Flag{
-		&cli.StringFlag{Name: utils.DataDirFlag.Name},
-		&cli.StringFlag{Name: "snapshot"},
-		&cli.StringFlag{Name: "preimages"},
-		&cli.Uint64Flag{Name: "block"},
-		&cli.Uint64Flag{Name: "max-code-size", Value: 64 * 1024},
-	}}
-	require.NoError(t, cmd.Set(utils.DataDirFlag.Name, anchor))
-	require.NoError(t, cmd.Set("snapshot", snapshot))
-	require.NoError(t, cmd.Set("preimages", preimages))
-	require.NoError(t, cmd.Set("block", "0"))
-	runErr := doVerifyPBT(t.Context(), cmd)
-	require.NoError(t, w.Close())
-	os.Stderr = oldStderr
-	stderr, err := io.ReadAll(r)
-	require.NoError(t, err)
+	runErr, stderr := runVerifyPBTTestCommand(t, anchor, snapshot, filepath.Join(root, "valid", "preimages.bin"))
 	var exitErr cli.ExitCoder
 	require.ErrorAs(t, runErr, &exitErr)
 	require.Equal(t, 1, exitErr.ExitCode())
-	require.Contains(t, string(stderr), "verify-pbt: artifact rejected")
+	require.Contains(t, stderr, "verify-pbt: artifact rejected")
 }
 
 func TestVerifyPBTCommandPrintsRejectionInFreshProcess(t *testing.T) {
@@ -750,17 +714,7 @@ func TestVerifyPBTCommandHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_VERIFY_PBT_HELPER") != "1" {
 		return
 	}
-	command := &cli.Command{Flags: []cli.Flag{
-		&cli.StringFlag{Name: utils.DataDirFlag.Name},
-		&cli.StringFlag{Name: "snapshot"},
-		&cli.StringFlag{Name: "preimages"},
-		&cli.Uint64Flag{Name: "block"},
-		&cli.Uint64Flag{Name: "max-code-size", Value: 64 * 1024},
-	}}
-	require.NoError(t, command.Set(utils.DataDirFlag.Name, os.Getenv("VERIFY_PBT_DATADIR")))
-	require.NoError(t, command.Set("snapshot", os.Getenv("VERIFY_PBT_SNAPSHOT")))
-	require.NoError(t, command.Set("preimages", os.Getenv("VERIFY_PBT_PREIMAGES")))
-	require.NoError(t, command.Set("block", "0"))
+	command := newVerifyPBTCommand(t, os.Getenv("VERIFY_PBT_DATADIR"), os.Getenv("VERIFY_PBT_SNAPSHOT"), os.Getenv("VERIFY_PBT_PREIMAGES"), 0, 0)
 	err := doVerifyPBT(t.Context(), command)
 	if err == nil {
 		os.Exit(0)

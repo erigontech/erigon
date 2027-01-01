@@ -1296,9 +1296,7 @@ func TestConvertPBTRefusesSourceFileEndAfterPoint(t *testing.T) {
 
 func TestConvertPBTUsesStateFilesWhenCommitmentFilesLag(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
+	source := newPBTHexTwoBlockChain(t)
 	source.Tester.Close()
 	lastTx := pbtAcceptanceLastTxNumRaw(t, source.Tester.Dirs.Chaindata)
 	buildPBTAcceptanceFilesAtWithMerge(t, source, lastTx, false)
@@ -1325,9 +1323,7 @@ func TestConvertPBTUsesStateFilesWhenCommitmentFilesLag(t *testing.T) {
 
 func TestConvertPBTRefusesCommitmentFileWithoutAccessor(t *testing.T) {
 	selectPBTHexCommandSuite(t)
-	source, err := execmoduletester.NewPBTAcceptanceChain(t, false, false)
-	require.NoError(t, err)
-	require.NoError(t, source.Tester.InsertChain(source.Chain.Slice(0, 2)))
+	source := newPBTHexTwoBlockChain(t)
 	source.Tester.Close()
 	lastTx := pbtAcceptanceLastTxNumRaw(t, source.Tester.Dirs.Chaindata)
 	buildPBTAcceptanceFilesAtWithMerge(t, source, lastTx, true)
@@ -1342,7 +1338,7 @@ func TestConvertPBTRefusesCommitmentFileWithoutAccessor(t *testing.T) {
 	}
 	output := filepath.Join(t.TempDir(), "output")
 	conversionStarted := false
-	err = convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New(), pbtConvertHooks{
+	err := convertPBTWithOptions(t.Context(), source.Tester.Dirs.DataDir, output, true, "", log.New(), pbtConvertHooks{
 		afterOutput: func() error {
 			conversionStarted = true
 			return nil
