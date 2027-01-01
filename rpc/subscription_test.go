@@ -941,15 +941,7 @@ func TestExpiredCallKeepsTheConnection(t *testing.T) {
 		logger := log.New()
 		logger.SetHandler(log.DiscardHandler())
 		server := newTestServer(logger)
-		client, err := newClient(t.Context(), func(ctx context.Context) (ServerCodec, error) {
-			if err := ctx.Err(); err != nil { // as a dialer does
-				return nil, err
-			}
-			clientConn, serverConn := net.Pipe()
-			go server.ServeCodec(NewCodec(serverConn))
-			return NewCodec(clientConn), nil
-		}, logger)
-		require.NoError(t, err)
+		client := DialInProc(server, logger)
 		defer client.Close()
 		inFlight := make(chan error, 1)
 		go func() { inFlight <- client.CallContext(t.Context(), nil, "test_sleep", 2*time.Second) }()
@@ -960,6 +952,7 @@ func TestExpiredCallKeepsTheConnection(t *testing.T) {
 		for range 100 { // the client can also see the deadline before it writes
 			require.ErrorIs(t, client.CallContext(expired, nil, "test_sleep", time.Duration(0)), context.DeadlineExceeded)
 		}
+		require.NoError(t, client.CallContext(t.Context(), nil, "test_sleep", time.Duration(0)))
 		require.NoError(t, <-inFlight)
 	})
 }

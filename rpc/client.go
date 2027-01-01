@@ -567,6 +567,9 @@ func (c *Client) send(ctx context.Context, op *requestOp, msg any) error {
 }
 
 func (c *Client) write(ctx context.Context, msg any, retry bool) error {
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded // a failed write drops the connection, which other calls may share
+	}
 	if c.writeConn == nil {
 		// The previous write failed. Try to establish a new connection.
 		if err := c.reconnect(ctx); err != nil {
