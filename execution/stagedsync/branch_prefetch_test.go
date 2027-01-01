@@ -221,6 +221,7 @@ func TestHandleBlockRequestQueuesBALWrites(t *testing.T) {
 }
 
 func TestComputeAheadReadsPrefetchedBranches(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
 	t.Cleanup(statecfg.SetCommitmentV3(true))
 	defer func(v bool) { dbg.BALDrivenCommitment = v }(dbg.BALDrivenCommitment)
 	defer func(v bool) { dbg.IgnoreBAL = v }(dbg.IgnoreBAL)
