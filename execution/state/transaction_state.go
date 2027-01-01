@@ -1782,8 +1782,15 @@ func (ts *TransactionState) SetStorage(addr accounts.Address, storage Storage) e
 		ts.writeCodeCells(addr, code, false)
 	}
 	// The own-createContract cell gives the account fresh storage and code: a slot or
-	// code without a newer cell reads empty, so the code is written again above. This is
-	// the folded-lifecycle form of the incarnation-cell wipe.
+	// code without a newer cell reads empty, so the code is written again above, and the
+	// nonce likewise — else a later read takes the marker for a newer creation and returns
+	// the pre-override nonce of an in-block creation record. This is the folded-lifecycle
+	// form of the incarnation-cell wipe.
+	nonce, err := ts.GetNonce(addr)
+	if err != nil {
+		return err
+	}
+	ts.recordWriteNonce(addr, nonce)
 	ts.recordWriteCreateContract(addr, true)
 	// The createContract cell does not hide a slot cell of an earlier transaction.
 	for _, key := range ts.blockState.StorageKeys(addr) {
