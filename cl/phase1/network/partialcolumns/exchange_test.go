@@ -337,9 +337,10 @@ func (n *testNode) state(column uint64, id peer.ID) (state *peerState) {
 }
 
 // told reports whether the node sent the peer its metadata for the column.
-func (n *testNode) told(column uint64, id peer.ID) bool {
+func (n *testNode) told(column uint64, id peer.ID) (told bool) {
 	state := n.state(column, id)
-	return state != nil && state.told != nil
+	n.run(func() { told = state != nil && state.told != nil })
+	return told
 }
 
 func (n *testNode) queuedBytes() int {
@@ -958,7 +959,9 @@ func TestExchangeServesOwnBlockBeforeImport(t *testing.T) {
 
 		a.run(func() { a.imported[testRoot] = block })
 		a.addBlock(testRoot, testSlot)
-		synctest.Wait()
+		wait(requestDelay - 1)
+		require.False(t, a.told(2, "b"), "the execution client can still have the blobs")
+		wait(1)
 		require.True(t, a.told(2, "b"))
 	})
 }

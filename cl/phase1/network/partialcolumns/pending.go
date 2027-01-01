@@ -168,7 +168,6 @@ func (x *exchange) startAssembly(info blockInfo) bool {
 	}
 	delete(x.blocks, dropped)
 	x.blocks[info.root] = &exchangedBlock{slot: info.slot, version: info.version, needed: info.needed}
-	time.AfterFunc(requestDelay, func() { x.updateBlock(info.root, false, true) })
 	return true
 }
 
@@ -180,7 +179,10 @@ func (x *exchange) updateBlock(root common.Hash, imported, requested bool) {
 	if b == nil || b.imported && b.requested {
 		return
 	}
-	b.imported = b.imported || imported
+	if imported && !b.imported {
+		b.imported = true
+		time.AfterFunc(requestDelay, func() { x.updateBlock(root, false, true) })
+	}
 	b.requested = b.requested || requested
 	if b.imported && b.requested {
 		x.markBlock(root, b)
