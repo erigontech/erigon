@@ -4398,16 +4398,56 @@ func beginRo(t testing.TB, db kv.RoDB) kv.Tx {
 	return tx
 }
 
+func testHashIndexedDomain(t *testing.T) (kv.RwDB, *Domain) {
+	t.Helper()
+	cfg := statecfg.Schema.RCacheDomain // as statecfg.EnableHistoricalRCache sets it
+	cfg.Hist.IiCfg.Enabled, cfg.Hist.HistoryDisabled, cfg.Hist.SnapshotsDisabled = true, false, false
+	db, d := testDbAndDomainOfStep(t, cfg, 16)
+	require.False(t, d.Accessors.Has(statecfg.AccessorBTree))
+	return db, d
+}
+
+func TestDomain_HashIndexedFileScanSkipsFileWithAllKeysBelowFrom(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	require := require.New(t)
+	db, d := testHashIndexedDomain(t)
+
+	tx, err := db.BeginRw(ctx)
+	require.NoError(err)
+	defer tx.Rollback()
+	dt := d.beginForTests()
+	writer := dt.NewWriter(db)
+	require.NoError(writer.PutWithPrev([]byte{0x01, 0x02, 0x05}, []byte{0xAA}, 1, nil))  // step 0
+	require.NoError(writer.PutWithPrev([]byte{0x01, 0x02, 0x01}, []byte{0xBB}, 17, nil)) // step 1
+	require.NoError(writer.Flush(ctx, tx))
+	writer.Close()
+	dt.Close()
+	for step := range kv.Step(2) {
+		require.NoError(d.collateBuildIntegrate(ctx, step, tx, background.NewProgressSet()))
+	}
+	require.NoError(tx.Commit())
+
+	dt = d.beginForTests()
+	defer dt.Close()
+	require.Len(dt.files, 2)
+
+	it, err := dt.DebugRangeLatestFromFiles([]byte{0x01, 0x02, 0x03}, nil, kv.Unlim)
+	require.NoError(err)
+	defer it.Close()
+	keys, vals, err := stream.ToArrayKV(it)
+	require.NoError(err)
+	require.Equal([][]byte{{0x01, 0x02, 0x05}}, keys)
+	require.Equal([][]byte{{0xAA}}, vals)
+}
+
 func TestDomain_HashIndexedFileScanReturnsErrorOnMissingValue(t *testing.T) {
 	t.Parallel()
 
 	ctx := t.Context()
 	require := require.New(t)
-
-	cfg := statecfg.Schema.RCacheDomain // as statecfg.EnableHistoricalRCache sets it
-	cfg.Hist.IiCfg.Enabled, cfg.Hist.HistoryDisabled, cfg.Hist.SnapshotsDisabled = true, false, false
-	db, d := testDbAndDomainOfStep(t, cfg, 16)
-	require.False(d.Accessors.Has(statecfg.AccessorBTree))
+	db, d := testHashIndexedDomain(t)
 	keys := [][]byte{{0x01, 0x02, 0x01}, {0x01, 0x02, 0x02}, {0x01, 0x02, 0x03}}
 
 	tx, err := db.BeginRw(ctx)
@@ -4456,5 +4496,10 @@ func TestDomain_HashIndexedFileScanReturnsErrorOnMissingValue(t *testing.T) {
 	require.ErrorContains(err, "val not found")
 
 	_, err = dt.DebugRangeLatestFromFiles(keys[len(keys)-1], nil, kv.Unlim)
+	require.ErrorContains(err, "val not found")
+
+	_, _, _, _, err = dt.getLatestFromFiles(keys[len(keys)-1], nil, kv.NoStepBound)
+	require.ErrorContains(err, "val not found")
+	_, _, err = dt.getLatestFromFilesValSize(keys[len(keys)-1], 0)
 	require.ErrorContains(err, "val not found")
 }

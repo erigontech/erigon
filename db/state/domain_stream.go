@@ -247,7 +247,6 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 	//     DB endTxNum    = 16, because db has step 2, and first txNum of step 2 is 16.
 	//     RAM endTxNum   = 17, because current tcurrent txNum is 17
 	heap.Init(hi.h)
-	var key, value []byte
 
 	// Initialize DB cursors (skip if filesOnly mode)
 	if !hi.filesOnly {
@@ -269,7 +268,7 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 				continue
 			}
 
-			key = btCursor.Key()
+			key := btCursor.Key()
 			if key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
 				val := btCursor.Value()
 				heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: key, val: val, btCursor: btCursor, endTxNum: txNum, reverse: true})
@@ -285,19 +284,19 @@ func (hi *DomainLatestIterFile) init(domainRoTx *DomainRoTx) error {
 
 			// Linear scan to find first key >= hi.from
 			for reader.HasNext() {
-				key, _ = reader.Next(nil)
+				key, _ := reader.Next(nil)
 				if !reader.HasNext() {
 					return fmt.Errorf("val not found for key %x in %s", key, reader.FileName())
 				}
-				if hi.from == nil || bytes.Compare(key, hi.from) >= 0 {
-					value, _ = reader.Next(nil)
-					break
+				if hi.from != nil && bytes.Compare(key, hi.from) < 0 {
+					reader.Skip() // skip value
+					continue
 				}
-				reader.Skip() // skip value
-			}
-
-			if key != nil && (hi.to == nil || bytes.Compare(key, hi.to) < 0) {
-				heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: bytes.Clone(key), val: bytes.Clone(value), kvReader: reader, endTxNum: txNum, reverse: true})
+				if hi.beforeTo(key) {
+					value, _ := reader.Next(nil)
+					heap.Push(hi.h, &CursorItem{t: FILE_CURSOR, key: bytes.Clone(key), val: bytes.Clone(value), kvReader: reader, endTxNum: txNum, reverse: true})
+				}
+				break
 			}
 		}
 	}

@@ -26,7 +26,8 @@ func TestNodeOfftPointsAtPivotKeys(t *testing.T) {
 		g := seg.NewReader(kv.MakeGetter(), compress)
 		reader := b.offt.Reader(g.Probe())
 		for i := range b.numNodes() {
-			cmp, _ := b.compareKey(g, b.nodeKey(i), b.nodeDi(i), &reader)
+			cmp, _, err := b.compareKey(g, b.nodeKey(i), b.nodeDi(i), &reader)
+			require.NoError(t, err)
 			require.Zerof(t, cmp, "pivot %d", i)
 		}
 		bt.Close()

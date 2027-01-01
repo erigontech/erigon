@@ -797,6 +797,9 @@ func (dt *DomainRoTx) getLatestFromFile(i int, filekey, buf []byte, hi, lo uint6
 		if g.MatchCmp(filekey) != 0 { // MPH false-positives protection
 			return nil, false, 0, nil
 		}
+		if !g.HasNext() {
+			return nil, false, 0, fmt.Errorf("val not found for key %x in %s", filekey, g.FileName())
+		}
 		v, _ := g.Next(buf[:0])
 		return v, true, 0, nil
 	}
@@ -823,6 +826,9 @@ func (dt *DomainRoTx) getLatestFromFileValSize(i int, filekey []byte, hi, lo uin
 		g.Reset(offset)
 		if g.MatchCmp(filekey) != 0 {
 			return 0, false, nil
+		}
+		if !g.HasNext() {
+			return 0, false, fmt.Errorf("val not found for key %x in %s", filekey, g.FileName())
 		}
 		return g.PeekSize(), true, nil
 	}
