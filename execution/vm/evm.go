@@ -497,9 +497,10 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 
 	// An account with code exists. A zero-value call changes nothing on a callee that is
 	// absent or not empty, and a callee absent before the block is one of these (see StaticCall).
+	zeroValueNoopIfAbsent := !isPrecompile && evm.chainRules.IsEIP161Enabled() && value.IsZero()
 	exist := code.Len() > 0
 	if !exist {
-		if !isPrecompile && evm.chainRules.IsEIP161Enabled() && value.IsZero() {
+		if zeroValueNoopIfAbsent {
 			exist, err = evm.intraBlockState.OriginExist(addr)
 		} else {
 			exist, err = evm.intraBlockState.Exist(addr)
@@ -514,7 +515,7 @@ func (evm *EVM) call(caller accounts.Address, addr accounts.Address, input []byt
 		// creating the account. This also preserves the EIP-4788
 		// beacon-root syscall's "no-op when not deployed" semantics at
 		// the fork-transition block, before the contract is deployed.
-		if !isPrecompile && evm.chainRules.IsEIP161Enabled() && value.IsZero() {
+		if zeroValueNoopIfAbsent {
 			return nil, gasRemaining, mdgas.MdGasUsage{}, nil
 		}
 		if err := evm.intraBlockState.CreateAccount(addr, false); err != nil {
