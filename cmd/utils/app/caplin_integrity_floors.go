@@ -55,8 +55,7 @@ func readCaplinIntegrityFloors(dirs datadir.Dirs, beaconCfg *clparams.BeaconChai
 		return caplinIntegrityFloors{}, fmt.Errorf("read Caplin retention: %w", err)
 	}
 	if retention == nil {
-		keepAll := clparams.CaplinRetention{Blocks: true, States: true, Sidecars: clparams.CaplinFloor{Archive: true}}
-		return caplinFloorsAt(keepAll, beaconCfg, 0, blobsFromSlot), nil
+		return caplinIntegrityFloors{blocksFromZero: true, blobs: blobsFromSlot, blobArchive: true}, nil
 	}
 	var currentSlot uint64
 	if !retention.Sidecars.Archive {

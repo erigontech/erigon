@@ -349,7 +349,7 @@ func checkCaplinBlobSnapshotCoverage(view *freezeblocks.CaplinView, beaconCfg *c
 		requiredTo = (beaconTo - 1) / snaptype.CaplinMergeLimit * snaptype.CaplinMergeLimit
 	}
 
-	floor := max(expectedFrom, blobsFromSlot)
+	floor := blobsFromSlot
 	if blobArchive {
 		floor = snaptype.FirstBlobSegmentStart(denebSlot, blobsFromSlot)
 	}

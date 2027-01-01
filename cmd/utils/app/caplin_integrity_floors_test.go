@@ -71,6 +71,9 @@ func TestCaplinFloorsAt(t *testing.T) {
 		})
 	}
 
+	beforeDeneb := caplinFloorsAt(clparams.CaplinRetention{}, &cfg, 0, 0)
+	require.Zero(t, beforeDeneb.blobs)
+
 	floors, err := readCaplinIntegrityFloors(datadir.New(t.TempDir()), nil, nil, archiveFrom, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobs: archiveFrom, blobArchive: true}, floors)
@@ -225,6 +228,16 @@ func TestCaplinArchiveDoesNotNeedGenesisTime(t *testing.T) {
 	}, 0, log.New())
 	require.NoError(t, err)
 	require.Equal(t, caplinIntegrityFloors{blocksFromZero: true, blobArchive: true}, floors)
+}
+
+func TestCaplinPrunedNodeRejectsUnreadableGenesis(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	writeIntegrityRetention(t, dirs, clparams.CaplinRetention{})
+
+	_, err := readCaplinIntegrityFloors(dirs, &clparams.MainnetBeaconConfig, func() (*uint64, error) {
+		return nil, os.ErrPermission
+	}, 0, log.New())
+	require.ErrorIs(t, err, os.ErrPermission)
 }
 
 func TestReadCaplinIntegrityFloorsGenesisTime(t *testing.T) {
