@@ -52,6 +52,10 @@ func IsCaplinType(t Enum) bool {
 	return t >= MinCaplinEnum && t < MaxCaplinEnum
 }
 
+func IsCaplinState(t Enum) bool {
+	return t >= MinCaplinStateEnum && t < MaxCaplinEnum
+}
+
 func IsCaplinBlockOrBlobFile(name string) bool {
 	return isFileOfType(name, BeaconBlocks.Enum(), BlobSidecars.Enum())
 }

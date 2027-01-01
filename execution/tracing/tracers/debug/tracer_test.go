@@ -87,6 +87,27 @@ func TestAccountRecording(t *testing.T) {
 	}
 }
 
+func TestDelegateReadForwardedWithEnter(t *testing.T) {
+	delegate := accounts.InternAddress([20]byte{1})
+	for _, enterDisabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enterDisabled=%t", enterDisabled), func(t *testing.T) {
+			var forwarded []accounts.Address
+			recorder := &Tracer{
+				recordOptions: RecordOptions{DisableOnEnterRecording: enterDisabled},
+				wrapped: &tracers.Tracer{Hooks: &tracing.Hooks{
+					OnDelegateRead: func(addr accounts.Address) { forwarded = append(forwarded, addr) },
+				}},
+			}
+			recorder.Hooks().OnDelegateRead(delegate)
+			if enterDisabled {
+				require.Empty(t, forwarded)
+			} else {
+				require.Equal(t, []accounts.Address{delegate}, forwarded)
+			}
+		})
+	}
+}
+
 func TestTxEndV2Recording(t *testing.T) {
 	usage := mdgas.TxnGasUsage{BlockExecutionGasUsed: 40, BlockStateGasUsed: 70, GasRefund: 10}
 	var calls int

@@ -97,6 +97,51 @@ func TestNewBlobHistoryDownloaderRequiresClock(t *testing.T) {
 	})
 }
 
+type heldBlobPeerClient struct {
+	staticBlobPeerClient
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (c heldBlobPeerClient) Peers() (uint64, error) {
+	close(c.entered)
+	<-c.release
+	return 0, nil
+}
+
+func TestBlobHistoryDownloaderStopWaitsForRunningPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		peers := heldBlobPeerClient{entered: make(chan struct{}), release: make(chan struct{})}
+		d := &BlobHistoryDownloader{
+			ctx:          ctx,
+			cancel:       cancel,
+			archiveBlobs: true,
+			rpc:          peers,
+			logger:       log.New(),
+		}
+
+		d.SetHeadSlot(10)
+		d.Start()
+		<-peers.entered
+
+		stopped := make(chan struct{})
+		go func() {
+			d.Stop()
+			close(stopped)
+		}()
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Error("Stop returned while the download pass was still running")
+		default:
+		}
+
+		close(peers.release)
+		<-stopped
+	})
+}
+
 // A historical fulu block whose PeerDAS data columns are served by no peer (older
 // than the network custody window) makes DownloadColumnsAndRecoverBlobs block until
 // its context is cancelled. Column recovery must be bounded per block so the archive

@@ -187,6 +187,10 @@ type (
 	// after the access charge succeeds.
 	AccountReadHook = func(addr accounts.Address)
 
+	// DelegateReadHook runs after a call frame loads its code from the EIP-7702 or
+	// EIP-7851 delegate of the called account, before the frame's enter hook.
+	DelegateReadHook = func(delegate accounts.Address)
+
 	// StorageAccessHook runs when protocol code reads or writes a storage slot
 	// without executing SLOAD or SSTORE. It runs after the charge for the
 	// access succeeds and before a write changes the slot.
@@ -242,6 +246,7 @@ type Hooks struct {
 	// State events
 	OnAccountAccess AccountAccessHook
 	OnAccountRead   AccountReadHook
+	OnDelegateRead  DelegateReadHook
 	OnStorageAccess StorageAccessHook
 	OnBalanceChange BalanceChangeHook
 	OnNonceChange   NonceChangeHook

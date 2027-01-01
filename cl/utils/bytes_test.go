@@ -81,6 +81,7 @@ func TestAppendSnappyDecodedWithLimit(t *testing.T) {
 	got, err := utils.AppendSnappyDecodedWithLimit([]byte{1, 2}, compressed, 100)
 	require.NoError(t, err)
 	require.Equal(t, want, got)
+	require.Equal(t, len(want), cap(got))
 
 	roomy := append(make([]byte, 0, 64), 1, 2)
 	got, err = utils.AppendSnappyDecodedWithLimit(roomy, compressed, 100)

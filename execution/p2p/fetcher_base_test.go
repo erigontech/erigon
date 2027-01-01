@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"math"
 	"math/big"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -1283,8 +1282,6 @@ type fetcherTest struct {
 	sentryClient         *direct.MockSentryClient
 	messageListener      *MessageListener
 	requestResponseMocks map[uint64]requestResponseMock
-	peerEventsSubsMu     sync.Mutex
-	peerEventsSubs       []chan *delayedMessage[*sentryproto.PeerEvent]
 }
 
 func (ft *fetcherTest) run(f func(ctx context.Context, t *testing.T)) {
@@ -1321,7 +1318,6 @@ func (ft *fetcherTest) mockSentryStreams(mocks ...requestResponseMock) {
 		AnyTimes()
 
 	ft.mockSentryInboundMessagesStream(mocks...)
-	ft.mockSentryPeerEventsStream()
 }
 
 func (ft *fetcherTest) mockSentryInboundMessagesStream(mocks ...requestResponseMock) {
@@ -1446,62 +1442,6 @@ func (ft *fetcherTest) mockSendMessageByIdForBodies(req *sentryproto.SendMessage
 	}
 
 	return mock, nil
-}
-
-func (ft *fetcherTest) mockSentryPeerEventsStream() {
-	ft.sentryClient.
-		EXPECT().
-		PeerEvents(gomock.Any(), gomock.Any(), gomock.Any()).
-		DoAndReturn(
-			func(
-				ctx context.Context,
-				request *sentryproto.PeerEventsRequest,
-				option ...grpc.CallOption,
-			) (grpc.ServerStreamingClient[sentryproto.PeerEvent], error) {
-				ft.peerEventsSubsMu.Lock()
-				defer ft.peerEventsSubsMu.Unlock()
-				peerEvents := make(chan *delayedMessage[*sentryproto.PeerEvent])
-				ft.peerEventsSubs = append(ft.peerEventsSubs, peerEvents)
-				return &mockSentryMessagesStream[*sentryproto.PeerEvent]{
-					ctx:    ft.ctx,
-					stream: peerEvents,
-				}, nil
-			},
-		).
-		AnyTimes()
-}
-
-func (ft *fetcherTest) simulateDefaultPeerEvents() {
-	ft.simulatePeerEvents([]*sentryproto.PeerEvent{
-		{
-			EventId: sentryproto.PeerEvent_Connect,
-			PeerId:  PeerIdFromUint64(1).H512(),
-		},
-		{
-			EventId: sentryproto.PeerEvent_Connect,
-			PeerId:  PeerIdFromUint64(2).H512(),
-		},
-	})
-}
-
-func (ft *fetcherTest) simulatePeerEvents(peerEvents []*sentryproto.PeerEvent) {
-	ft.peerEventsSubsMu.Lock()
-	defer ft.peerEventsSubsMu.Unlock()
-	for _, peerEvent := range peerEvents {
-		for _, peerEventsSub := range ft.peerEventsSubs {
-			ft.logger.Debug("simulating peer event", "peerId", PeerIdFromH512(peerEvent.PeerId), "eventId", peerEvent.EventId)
-			peerEventsSub <- &delayedMessage[*sentryproto.PeerEvent]{
-				message: peerEvent,
-			}
-			ft.logger.Debug("simulated peer event", "peerId", PeerIdFromH512(peerEvent.PeerId), "eventId", peerEvent.EventId)
-		}
-	}
-}
-
-func (ft *fetcherTest) peerEventsSubsCount() int {
-	ft.peerEventsSubsMu.Lock()
-	defer ft.peerEventsSubsMu.Unlock()
-	return len(ft.peerEventsSubs)
 }
 
 type requestResponseMock struct {
