@@ -22,6 +22,10 @@ Two flags control how long overlay operations can run:
 * `--rpc.overlay.getlogstimeout` — overall timeout for an `overlay_getLogs` call (default: `5m0s`)
 * `--rpc.overlay.replayblocktimeout` — per-block replay timeout within a `getLogs` call (default: `10s`)
 
+## Pruned history
+
+A request for blocks, receipts or state history outside the retention window fails with `4444` and the message `Pruned history unavailable: old data not available due to pruning: … available from block N`.
+
 ---
 
 ## Methods

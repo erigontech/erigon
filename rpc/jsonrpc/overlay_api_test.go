@@ -46,7 +46,6 @@ import (
 	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
 	"github.com/erigontech/erigon/execution/protocol/params"
-	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -1293,7 +1292,7 @@ func TestCallConstructorNeedsHistoryFromCreationTransaction(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 	_, err = newConstructorTestAPI(m, historyFloorDB{TemporalRoDB: m.DB, startTxNum: creationTxNum + 1}).CallConstructor(ctx, target, replacement)
-	require.ErrorIs(t, err, state.ErrPruned)
+	requirePrunedHistoryCode(t, err)
 }
 
 // A lookup entry that does not lead to the creation transaction in its block is rejected.

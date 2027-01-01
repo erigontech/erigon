@@ -268,7 +268,8 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 	return nil, ct.err
 }
 
-func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria, stateOverride *ethapi.StateOverrides, _ *chain.Rules) ([]*types.Log, error) {
+func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria, stateOverride *ethapi.StateOverrides, _ *chain.Rules) (_ []*types.Log, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	if err := crit.ValidateTopicPositions(); err != nil {
 		return nil, err
 	}
