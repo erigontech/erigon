@@ -1163,7 +1163,11 @@ func (f *ForkChoiceStore) ForkNodes() []ForkNode {
 		return cmp.Compare(a.Slot, b.Slot)
 	})
 	f.setValidity(forkNodes)
-	return forkNodes
+	// A prune does not hold f.mu, and the validity of a block that it removed in the meantime can be wrong.
+	return slices.DeleteFunc(forkNodes, func(node ForkNode) bool {
+		_, has := f.forkGraph.GetHeader(node.BlockRoot)
+		return !has
+	})
 }
 
 // setValidity sets the validity of each node's own payload, as the Beacon API names it. A Gloas block without
@@ -1176,10 +1180,13 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	for i := range forkNodes {
 		node := &forkNodes[i]
 		full := ForkChoiceNode{Root: node.BlockRoot, PayloadStatus: cltypes.PayloadStatusFull}
-		_, isGloas := f.executionHead(full)
+		hash, isGloas := f.executionHead(full)
+		// Another block of the slot can have the same bid, so look for a result of this block's own envelope.
+		_, hasResult := f.executionPayloadRoots[hash][node.BlockRoot]
+		hasEnvelope := isGloas && (hasResult || f.IsEnvelopeRejected(node.BlockRoot))
 		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
 		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
-		optimistic := f.IsRootOptimistic(node.BlockRoot) || (isGloas && f.IsNodeOptimistic(full))
+		optimistic := f.IsRootOptimistic(node.BlockRoot) || (hasEnvelope && f.IsNodeOptimistic(full))
 		root := node.BlockRoot
 		for {
 			if _, checked := invalid[root]; checked {
@@ -1200,7 +1207,7 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 		unchecked = unchecked[:0]
 
 		switch {
-		case chainInvalid, isGloas && f.fullPayloadInvalid(node.BlockRoot):
+		case chainInvalid, hasEnvelope && f.fullPayloadInvalid(node.BlockRoot):
 			// The block's own rejected payload is not recorded for its children: they can build on EMPTY.
 			node.Validity = "invalid"
 		case optimistic:
@@ -1223,7 +1230,7 @@ func (f *ForkChoiceStore) nodeInvalid(root common.Hash) bool {
 	if f.payloadExecutionHashInvalidated(root) {
 		return true
 	}
-	// Without a stored block this can be a Gloas anchor, where the root verdict is about its own payload.
+	// The checkpoint anchor has no stored block.
 	block, ok := f.forkGraph.GetBlock(root)
 	if !ok || block == nil || !hasInlinePayload(block) {
 		return false
