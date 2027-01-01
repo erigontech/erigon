@@ -146,18 +146,34 @@ func TestTxnDemotedToFullBaseFeePoolReturnsToPending(t *testing.T) {
 	require.Equal(t, PendingSubPool, pool.byHash[string(paying.IDHash[:])].currentSubPool)
 }
 
-func TestBaseFeeOverflowKeepsNonceChainHead(t *testing.T) {
-	_, pool, _, _ := newTestPool(t)
-	senders := []common.Address{{1}, {2}}
-	pool.baseFee.limit = 2
-	other, head, next := newTestTxnSlot(0, 0, 1, 50, 21_000), newTestTxnSlot(0, 0, 1, 10, 21_000), newTestTxnSlot(1, 0, 1, 90, 21_000)
-	other.IDHash[0], head.IDHash[0], next.IDHash[0] = 1, 2, 3
+func TestBaseFeeOverflowOnNonceChain(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		feeCaps [3]uint64
+		evicted int
+	}{
+		{name: "tail of the cheapest chain", feeCaps: [3]uint64{50, 10, 90}, evicted: 2},
+		{name: "cheapest transaction before a longer chain", feeCaps: [3]uint64{10, 90, 80}, evicted: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, pool, _, _ := newTestPool(t)
+			senders := []common.Address{{1}, {2}}
+			pool.baseFee.limit = 2
+			txns := make([]*TxnSlot, len(tc.feeCaps))
+			for i, nonce := range []uint64{0, 0, 1} {
+				txns[i] = newTestTxnSlot(nonce, 0, 1, tc.feeCaps[i], 21_000)
+				txns[i].IDHash[0] = byte(i + 1)
+			}
 
-	announceBaseFee(t, pool, 1, 100, senders...)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[0], other))
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.BaseFeePoolOverflow}, submitRemoteTxns(t, pool, senders[1], head, next))
-	require.Contains(t, pool.byHash, string(head.IDHash[:]))
-	require.Contains(t, pool.byHash, string(other.IDHash[:]))
+			announceBaseFee(t, pool, 1, 100, senders...)
+			submitRemoteTxns(t, pool, senders[0], txns[0])
+			submitRemoteTxns(t, pool, senders[1], txns[1], txns[2])
+			for i, txn := range txns {
+				_, kept := pool.byHash[string(txn.IDHash[:])]
+				require.Equal(t, i != tc.evicted, kept, "transaction %d", i)
+			}
+		})
+	}
 }
 
 func TestTotalCapacityEvictsLowestFeeCapBelowBaseFee(t *testing.T) {
