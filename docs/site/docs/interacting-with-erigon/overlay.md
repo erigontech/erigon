@@ -69,6 +69,8 @@ curl -X POST http://localhost:8545 \
 
 Blocks in the requested range are replayed concurrently (up to `runtime.NumCPU()` workers). Each block is independently replayed from the state at `blockNumber - 1`.
 
+A range whose `toBlock` is below its `fromBlock`, or whose `toBlock - fromBlock` is above `--rpc.blockrange.limit` (default `1000`), returns `-32602`, as in `eth_getLogs`.
+
 Without state overrides, replay preserves the original gas budgets and charges fees normally. With state overrides, blocks containing only ordinary transactions use the RPC gas allowance and skip gas-fee debits. This allows replacement code to use more gas and replay to continue when an override changes how a later transaction is funded.
 
 In this mode, replay can credit the transaction value to its recipient without debiting an underfunded sender. Gas refunds are also skipped, while tips are still credited to the block producer. These balance changes can affect later transactions and their logs.

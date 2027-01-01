@@ -711,6 +711,25 @@ func TestOverlayGetLogsRangePastHead(t *testing.T) {
 	require.EqualError(t, err, "block not found: 10")
 }
 
+// TestOverlayGetLogsRangeErrorsAreInvalidParams checks that a reversed range and a range over
+// --rpc.blockrange.limit return -32602, as in eth_getLogs.
+func TestOverlayGetLogsRangeErrorsAreInvalidParams(t *testing.T) {
+	setup, crit := newOverlayGetLogsSingleLogSetup(t)
+
+	reversed := crit
+	reversed.FromBlock, reversed.ToBlock = big.NewInt(2), big.NewInt(1)
+	_, err := setup.api.GetLogs(setup.m.Ctx, reversed, nil, nil)
+	require.EqualError(t, err, "end (1) < begin (2)")
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+
+	setup.api.blockRangeLimit = 1
+	overLimit := crit
+	overLimit.FromBlock, overLimit.ToBlock = big.NewInt(1), big.NewInt(3)
+	_, err = setup.api.GetLogs(setup.m.Ctx, overLimit, nil, nil)
+	require.ErrorContains(t, err, errExceedBlockRange)
+	requireErrorCode(t, err, rpc.ErrCodeInvalidParams)
+}
+
 // TestOverlayGetLogsRemoteBlockMissing checks that a block the backend no longer has is an error, not an empty answer.
 func TestOverlayGetLogsRemoteBlockMissing(t *testing.T) {
 	m := newLogsTestModule(t)

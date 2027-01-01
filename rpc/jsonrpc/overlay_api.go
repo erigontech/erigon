@@ -308,7 +308,7 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	}
 
 	if api.blockRangeLimit != 0 && (end-begin) > uint64(api.blockRangeLimit) {
-		return nil, fmt.Errorf("%s: %d", errExceedBlockRange, api.blockRangeLimit)
+		return nil, &rpc.InvalidParamsError{Message: fmt.Sprintf("%s: %d", errExceedBlockRange, api.blockRangeLimit)}
 	}
 
 	_, endHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(end)), tx, api.viewReader())
@@ -579,7 +579,7 @@ func getBeginEnd(ctx context.Context, tx kv.Tx, api *OverlayAPIImpl, crit filter
 	}
 
 	if end < begin {
-		return 0, 0, fmt.Errorf("end (%d) < begin (%d)", end, begin)
+		return 0, 0, &rpc.InvalidParamsError{Message: fmt.Sprintf("end (%d) < begin (%d)", end, begin)}
 	}
 	if end > roaring.MaxUint32 {
 		// Open-ended ranges use the forkchoice head visible to the caller's transaction.
