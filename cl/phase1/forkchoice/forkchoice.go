@@ -1202,10 +1202,11 @@ func (f *ForkChoiceStore) setValidity(forkNodes []ForkNode) {
 	for i := range forkNodes {
 		node := &forkNodes[i]
 		full := ForkChoiceNode{Root: node.BlockRoot, PayloadStatus: cltypes.PayloadStatusFull}
-		hash, isGloas := f.executionHead(full)
-		// Another block of the slot can have the same bid, so look for a result of this block's own envelope.
+		hash, _ := f.executionHead(full)
+		// Another block of the slot can have the same bid, so look for this block's own envelope. One that the
+		// execution client rejects is not stored, and the result of a stored one can be evicted.
 		_, hasResult := f.executionPayloadRoots[hash][node.BlockRoot]
-		hasEnvelope := isGloas && (hasResult || f.IsEnvelopeRejected(node.BlockRoot))
+		hasEnvelope := hasResult || f.HasEnvelope(node.BlockRoot) || f.IsEnvelopeRejected(node.BlockRoot)
 		// OnBlock can publish an INVALID verdict without f.mu, and the block is not optimistic from then on.
 		// Read this before the walk, so that a node is not valid between its optimistic and its invalid state.
 		optimistic := f.IsRootOptimistic(node.BlockRoot) || (hasEnvelope && f.IsNodeOptimistic(full))
