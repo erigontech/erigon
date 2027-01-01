@@ -23,6 +23,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -150,6 +151,52 @@ func TestReceiptsRemovalAfterLostAck(t *testing.T) {
 		}
 		testLostAckKeepsLaterRemovals(t, &f.receiptsRequestor, removals, func(r *remoteproto.ReceiptsFilterRequest) int { return len(r.TransactionHashes) })
 	})
+}
+
+// A logs stream that gets no ack must not hold back the receipts updates, and the other way round.
+func TestLogsAndReceiptsUpdatesAreIndependent(t *testing.T) {
+	for _, slow := range []string{"logs", "receipts"} {
+		t.Run(slow, func(t *testing.T) {
+			f := newTestFilters(t)
+			var removeLogs, removeReceipts []func() bool
+			for i := range 2 {
+				_, logsID, err := f.SubscribeLogs(8, filters.FilterCriteria{Addresses: []common.Address{{byte(i)}}}, ProtocolHTTP)
+				require.NoError(t, err)
+				_, receiptsID, err := f.SubscribeReceipts(8, filters.ReceiptsFilterCriteria{TransactionHashes: []common.Hash{{byte(i)}}})
+				require.NoError(t, err)
+				removeLogs = append(removeLogs, func() bool { return f.UnsubscribeLogs(logsID) })
+				removeReceipts = append(removeReceipts, func() bool { return f.UnsubscribeReceipts(receiptsID) })
+			}
+			resume := make(chan struct{})
+			defer close(resume)
+			sent := map[string]chan struct{}{"logs": make(chan struct{}, 4), "receipts": make(chan struct{}, 4)}
+			send := func(kind string) error {
+				sent[kind] <- struct{}{}
+				if kind == slow {
+					<-resume
+				}
+				return nil
+			}
+			f.logsRequestor.Store(func(*remoteproto.LogsFilterRequest) error { return send("logs") })
+			f.receiptsRequestor.Store(func(*remoteproto.ReceiptsFilterRequest) error { return send("receipts") })
+			waitSent := func(kind string) {
+				select {
+				case <-sent[kind]:
+				case <-time.After(10 * time.Second):
+					require.Fail(t, "no update", kind)
+				}
+			}
+			blocked, free, other := removeLogs, removeReceipts, "receipts"
+			if slow == "receipts" {
+				blocked, free, other = removeReceipts, removeLogs, "logs"
+			}
+			require.True(t, blocked[0]())
+			waitSent(slow)
+			require.True(t, blocked[1]()) // stays queued
+			require.True(t, free[0]())
+			waitSent(other)
+		})
+	}
 }
 
 // The last request must hold exactly the filters that are left, however subscribes and removals interleave.
