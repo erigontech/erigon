@@ -65,11 +65,10 @@ func (c *Compiler) Feed(ch <-chan token) {
 	for i := range ch {
 		switch i.typ {
 		case number:
-			num := math.MustParseBig256(i.text).Bytes()
-			if len(num) == 0 {
-				num = []byte{0}
+			// Compile reports a number that does not parse.
+			if num, ok := math.ParseBig256(i.text); ok {
+				c.pc += max(len(num.Bytes()), 1)
 			}
-			c.pc += len(num)
 		case stringValue:
 			c.pc += len(i.text) - 2
 		case element:
@@ -99,7 +98,10 @@ func (c *Compiler) Feed(ch <-chan token) {
 // compile is the second stage in the compile phase
 // which compiles the tokens to EVM instructions.
 func (c *Compiler) Compile() (string, []error) {
-	var errors []error
+	errors := c.checkOperands()
+	if len(errors) > 0 {
+		return "", errors
+	}
 	// continue looping over the tokens until
 	// the stack has been exhausted.
 	for c.pos < len(c.tokens) {
@@ -119,6 +121,25 @@ func (c *Compiler) Compile() (string, []error) {
 		}
 	}
 	return bin.String(), errors
+}
+
+// checkOperands finds the numbers and labels that have no value. The second pass
+// needs a value for each of them.
+func (c *Compiler) checkOperands() []error {
+	var errors []error
+	for _, t := range c.tokens {
+		switch t.typ {
+		case number:
+			if _, ok := math.ParseBig256(t.text); !ok {
+				errors = append(errors, fmt.Errorf("%d type error: invalid number %q", t.lineno, t.text))
+			}
+		case label:
+			if _, ok := c.labels[t.text]; !ok {
+				errors = append(errors, fmt.Errorf("%d type error: undefined label %q", t.lineno, t.text))
+			}
+		}
+	}
+	return errors
 }
 
 // next returns the next token and increments the
@@ -186,7 +207,7 @@ func (c *Compiler) compileElement(element token) error {
 			}
 		case stringValue:
 			// strings are quoted, remove them.
-			c.pushBin(rvalue.text[1 : len(rvalue.text)-2])
+			c.pushBin([]byte(rvalue.text[1 : len(rvalue.text)-1]))
 		case label:
 			c.pushBin(vm.PUSH4)
 			pos := big.NewInt(int64(c.labels[rvalue.text])).Bytes()

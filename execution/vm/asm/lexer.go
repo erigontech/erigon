@@ -227,7 +227,12 @@ func lexLine(l *lexer) stateFn {
 // lexComment parses the current position until the end
 // of the line and discards the text.
 func lexComment(l *lexer) stateFn {
-	l.acceptRunUntil('\n')
+	// The newline stays in the input, so that lexLine ends the line.
+	if i := strings.IndexByte(l.input[l.pos:], '\n'); i >= 0 {
+		l.pos += i
+	} else {
+		l.pos = len(l.input)
+	}
 	l.ignore()
 
 	return lexLine
