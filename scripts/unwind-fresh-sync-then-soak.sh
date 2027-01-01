@@ -38,7 +38,12 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/regime-plan.sh"
 
 DATADIR="${DATADIR:-/erigon/tmp/erigon-hoodi-soak.bkzAnZ}"
 REBUILD_STAGNATION_POLL_LIMIT="${REBUILD_STAGNATION_POLL_LIMIT:-24}"
-RPC="${RPC:-http://127.0.0.1:19545}"
+# PORT_BASE shifts every port this leg owns, the launcher's included, so a
+# second leg can run beside a campaign. Phase 0 frees its required ports by
+# killing whoever holds them, so a leg sharing ports with a running one takes
+# that node down; the offset is what keeps the two apart.
+export PORT_BASE="${PORT_BASE:-0}"
+RPC="${RPC:-http://127.0.0.1:$((19545 + PORT_BASE))}"
 LOG="${LOG:-/tmp/erigon-hoodi.log}"
 LAUNCH_CMD="${LAUNCH_CMD:-scripts/erigon-launch-hoodi-soak.sh}"
 SOAK_CMD="${SOAK_CMD:-scripts/unwind-soak.sh}"
@@ -369,7 +374,10 @@ fi
 # listening socket some time after it stops being a process, so right
 # after a preceding leg's cleanup the port is still bound with no pid
 # left to kill.
-REQUIRED_PORTS=(19545 19551 11590 43369 31503 4750 4751 8490 6260 9260)
+REQUIRED_PORTS=()
+for _p in 19545 19551 11590 43369 31503 4750 4751 8490 6260 9260; do
+    REQUIRED_PORTS+=($((_p + PORT_BASE)))
+done
 PORT_FREE_TIMEOUT_S="${PORT_FREE_TIMEOUT_S:-60}"
 
 # ports_held prints one "<port> <pid>" line per still-bound required
@@ -832,7 +840,7 @@ fi
 
 stage "Phase 4: run soak (iter=$ITER depths=$DEPTHS)"
 SOAK_OUT="/tmp/unwind-fresh-then-soak-$(date -u +%Y-%m-%dT%H%M%S).csv"
-SOAK_DRIVER_LOG="/tmp/unwind-fresh-then-soak-driver.log"
+SOAK_DRIVER_LOG="${SOAK_DRIVER_LOG:-/tmp/unwind-fresh-then-soak-driver.log}"
 set -o pipefail
 # The soak polls the consumer for liveness. Name it by pid: a bare
 # process-name match also sees the publisher, which outlives any crash.
