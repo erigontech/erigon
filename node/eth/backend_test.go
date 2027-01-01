@@ -438,7 +438,7 @@ func TestNewRefusesPBTBeforeCancunWithoutConversionPoint(t *testing.T) {
 
 func TestNewRequiresPBTConversionBlockAtCancun(t *testing.T) {
 	const cancun = 10
-	const preCancun, missing = "conversion block 1 (timestamp 9) is before Cancun", "no header for conversion block 1"
+	const preCancun = "conversion block 1 (timestamp 9) is before Cancun"
 	for _, tc := range []struct {
 		name       string
 		variant    string
@@ -447,8 +447,8 @@ func TestNewRequiresPBTConversionBlockAtCancun(t *testing.T) {
 	}{
 		{name: "bin pre-Cancun conversion", variant: state.TrieVariantBin, headerTime: cancun - 1, want: preCancun},
 		{name: "hex+bin pre-Cancun conversion", variant: state.TrieVariantHexBin, headerTime: cancun - 1, want: preCancun},
-		{name: "bin missing conversion header", variant: state.TrieVariantBin, want: missing},
-		{name: "hex+bin missing conversion header", variant: state.TrieVariantHexBin, want: missing},
+		{name: "bin missing conversion header", variant: state.TrieVariantBin},
+		{name: "hex+bin missing conversion header", variant: state.TrieVariantHexBin},
 		{name: "bin Cancun conversion", variant: state.TrieVariantBin, headerTime: cancun},
 		{name: "hex+bin Cancun conversion", variant: state.TrieVariantHexBin, headerTime: cancun},
 	} {

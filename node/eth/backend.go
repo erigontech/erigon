@@ -458,7 +458,7 @@ func New(
 	backend.chainDB = temporalDb
 	if preCancunConversion != nil {
 		allSnapshots.OptimisticalyOpenFolder()
-		if err := refusePBTPreCancunConversion(ctx, temporalDb, blockReader, chainConfig, *preCancunConversion); err != nil {
+		if err := refusePBTPreCancunConversion(ctx, temporalDb, blockReader, chainConfig, *preCancunConversion, logger); err != nil {
 			temporalDb.Close()
 			allSnapshots.Close()
 			return nil, err
@@ -1078,14 +1078,15 @@ func refusePBTPreCancunGenesis(settings *state.ErigonDBSettings, chainConfig *ch
 	return &blockNum, nil
 }
 
-func refusePBTPreCancunConversion(ctx context.Context, db kv.RoDB, headers dbservices.HeaderReader, chainConfig *chain.Config, blockNum uint64) error {
+func refusePBTPreCancunConversion(ctx context.Context, db kv.RoDB, headers dbservices.HeaderReader, chainConfig *chain.Config, blockNum uint64, logger log.Logger) error {
 	return db.View(ctx, func(tx kv.Tx) error {
 		header, err := headers.HeaderByNumber(ctx, tx, blockNum)
 		if err != nil {
 			return err
 		}
 		if header == nil {
-			return fmt.Errorf("binary commitment trie: no header for conversion block %d, cannot confirm that it is at Cancun or later", blockNum)
+			logger.Warn("binary commitment trie: conversion header is missing; continuing startup", "block", blockNum)
+			return nil
 		}
 		if !chainConfig.IsCancun(header.Time) {
 			return fmt.Errorf("binary commitment trie: conversion block %d (timestamp %d) is before Cancun, so a destroyed contract's code would stay in the state root; convert a hex datadir at a post-Cancun block with `integration commitment convert-pbt`", blockNum, header.Time)

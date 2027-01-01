@@ -123,11 +123,6 @@ func buildStepRebasePlan(dirs datadir.Dirs, settings *state.ErigonDBSettings, ne
 	if currentStepSize > newStepSize && currentStepSize%newStepSize != 0 {
 		return stepRebasePlan{}, fmt.Errorf("new step size must be divisible from %d", currentStepSize)
 	}
-	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		if _, ok := settings.FrozenAt(domain); ok {
-			return stepRebasePlan{}, fmt.Errorf("%s domain is frozen, its files cannot be rebased", domain)
-		}
-	}
 	if len(stoppedEnds) > 0 && !keepBlocks {
 		return stepRebasePlan{}, fmt.Errorf("a stopped commitment domain needs --keep-blocks: its stop marker is kept in chaindata")
 	}
@@ -296,11 +291,6 @@ func applyStepRebasePlan(ctx context.Context, dirs datadir.Dirs, plan stepRebase
 	}
 	if current.StepSize != plan.fromStepSize {
 		return fmt.Errorf("step size is %d, the plan was made at %d", current.StepSize, plan.fromStepSize)
-	}
-	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		if _, ok := current.FrozenAt(domain); ok {
-			return fmt.Errorf("%s domain is frozen, its files cannot be rebased", domain)
-		}
 	}
 	if plan.alignFactor != 0 {
 		if current.RefsInCommitmentBranches() {

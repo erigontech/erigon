@@ -190,7 +190,7 @@ func TestPBinDualSimulation(t *testing.T) {
 		}
 	})
 
-	t.Run("frozen_hex", func(t *testing.T) {
+	t.Run("stopped_hex", func(t *testing.T) {
 		cases := []struct {
 			name   string
 			base   rpc.BlockNumber
@@ -207,10 +207,7 @@ func TestPBinDualSimulation(t *testing.T) {
 			require.NoError(t, err)
 		}
 		_, state := readDualCommittedCommitmentState(t, t.Context(), m.DB)
-		_, txNum, _, err := commitment.DecodeCommitmentV3State(state)
-		require.NoError(t, err)
 		agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-		require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
 		require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 			return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentDomain)
 		}))
@@ -224,9 +221,6 @@ func TestPBinDualSimulation(t *testing.T) {
 		}
 		_, current := readDualCommittedCommitmentState(t, t.Context(), m.DB)
 		require.Equal(t, state, current)
-		frozenAt, frozen := agg.IsDomainFrozen(kv.CommitmentDomain)
-		require.True(t, frozen)
-		require.Equal(t, txNum, frozenAt)
 	})
 	assertPBinEngineIdentity(t, m.DB, kv.CommitmentBinDomain)
 }

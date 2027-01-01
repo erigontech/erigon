@@ -29,14 +29,13 @@ const (
 )
 
 type ErigonDBSettings struct {
-	StepSize                       uint64            `toml:"step_size"`
-	StepsInFrozenFile              uint64            `toml:"steps_in_frozen_file"`
-	ReferencesInCommitmentBranches *bool             `toml:"references_in_commitment_branches"`
-	TrieVariant                    *string           `toml:"trie_variant,omitempty"`
-	TrieHash                       *string           `toml:"trie_hash,omitempty"`
-	FrozenAtTxNum                  map[string]uint64 `toml:"frozen_at_txnum,omitempty"`
-	ConversionBlockNum             *uint64           `toml:"conversion_block,omitempty"`
-	ConversionTxNum                *uint64           `toml:"conversion_txnum,omitempty"`
+	StepSize                       uint64  `toml:"step_size"`
+	StepsInFrozenFile              uint64  `toml:"steps_in_frozen_file"`
+	ReferencesInCommitmentBranches *bool   `toml:"references_in_commitment_branches"`
+	TrieVariant                    *string `toml:"trie_variant,omitempty"`
+	TrieHash                       *string `toml:"trie_hash,omitempty"`
+	ConversionBlockNum             *uint64 `toml:"conversion_block,omitempty"`
+	ConversionTxNum                *uint64 `toml:"conversion_txnum,omitempty"`
 }
 
 // RefsInCommitmentBranches resolves the commitment "references in branches" regime,
@@ -63,14 +62,6 @@ func (s *ErigonDBSettings) TrieHashName() string {
 		return commitment.PBinHashKeccak
 	}
 	return *s.TrieHash
-}
-
-func (s *ErigonDBSettings) FrozenAt(domain kv.Domain) (uint64, bool) {
-	if s == nil || s.FrozenAtTxNum == nil {
-		return 0, false
-	}
-	txNum, ok := s.FrozenAtTxNum[domain.String()]
-	return txNum, ok
 }
 
 func (s *ErigonDBSettings) ConversionPoint() (blockNum, txNum uint64, ok bool, err error) {

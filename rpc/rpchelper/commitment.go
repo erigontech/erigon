@@ -90,7 +90,6 @@ func (r *CommitmentReplay) ComputeCustomCommitmentFromStateHistory(
 	} else if err != nil {
 		return nil, err
 	}
-	settings.FrozenAtTxNum = nil
 	agg, err := dbstate.New(replayDirs).Logger(r.logger).WithErigonDBSettings(settings).Open(ctx)
 	if err != nil {
 		return nil, err

@@ -44,104 +44,59 @@ func TestTranslateFeedBuildsBasicData(t *testing.T) {
 
 	ops, err := TranslateFeed(feed)
 	require.NoError(t, err)
-	require.Len(t, ops, 2)
+	require.Len(t, ops, 1)
 	require.Equal(t, eip8297.TreeKeyAccount(address, eip8297.BasicDataLeafKey), ops[0].Key)
-	require.Equal(t, eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey), ops[1].Key)
+	got, err := NewTrie(newTrieTestContext()).Process(ops)
+	require.NoError(t, err)
+	feed.Accounts[0].CodeWritten = true
+	want, err := NewTrie(newTrieTestContext()).ProcessFeed(feed)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
 
 func TestInsertWithMergeReportsMissingZeroBasicAsNew(t *testing.T) {
 	key := eip8297.TreeKeyAccount(common.Hex2Bytes("0000000000000000000000000000000000000001"), eip8297.BasicDataLeafKey)
-	existing, err := NewTrie(newTrieTestContext()).insertWithMerge(key, [eip8297.ValueLength]byte{}, &feedMerge{kind: mergeBasicData})
+	existing, err := NewTrie(newTrieTestContext()).insertWithMerge(key, [eip8297.ValueLength]byte{}, &feedMerge{})
 	require.NoError(t, err)
 	require.False(t, existing)
 }
 
-func TestTranslateFeedMergeOperationsCanBeProcessedInSingleOperationBatches(t *testing.T) {
-	address := common.Hex2Bytes("0000000000000000000000000000000000000001")
-	feed := &commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{{
-		Address: address,
-		Exists:  true,
-		Nonce:   7,
-		Balance: *uint256.NewInt(9),
-	}}}
-	ops, err := TranslateFeed(feed)
-	require.NoError(t, err)
-	incremental := NewTrie(newTrieTestContext())
-	for i := range ops {
-		_, err := incremental.Process([]Op{ops[i]})
-		require.NoError(t, err)
-	}
-	fresh := NewTrie(newTrieTestContext())
-	want, err := fresh.Process(ops)
-	require.NoError(t, err)
-	got, err := incremental.RootHash()
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-}
-
-func TestProcessFeedExistingMergeSplitAcrossParallelCallsPreservesDelegation(t *testing.T) {
-	address := common.Hex2Bytes("0000000000000000000000000000000000000011")
-	firstOps, updateOps := delegationMergeOps(t, address)
-	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	_, err := trie.Process(firstOps)
-	require.NoError(t, err)
-	_, err = trie.ProcessParallelContext(t.Context(), []Op{updateOps[0]}, 2)
-	require.NoError(t, err)
-	got, err := trie.ProcessParallelContext(t.Context(), []Op{updateOps[1]}, 2)
-	require.NoError(t, err)
-	freshCtx := newTrieTestContext()
-	fresh := NewTrie(freshCtx)
-	_, err = fresh.Process(firstOps)
-	require.NoError(t, err)
-	want, err := fresh.Process(updateOps)
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	require.Equal(t, freshCtx.records, ctx.records)
-}
-
-func TestProcessFeedExistingMergeSplitAtParallelBatchBoundary(t *testing.T) {
-	address := common.Hex2Bytes("0000000000000000000000000000000000000011")
-	firstOps, updateOps := delegationMergeOps(t, address)
-	other := feedAccount(common.Hex2Bytes("0000000000000000000000000000000000000010"))
-	otherOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{other}})
-	require.NoError(t, err)
-	batch := append(append([]Op{}, otherOps...), updateOps[0])
-	ctx := newTrieTestContext()
-	trie := NewTrie(ctx)
-	_, err = trie.Process(firstOps)
-	require.NoError(t, err)
-	_, err = trie.ProcessParallelContext(t.Context(), batch, 2)
-	require.NoError(t, err)
-	got, err := trie.ProcessParallelContext(t.Context(), []Op{updateOps[1]}, 2)
-	require.NoError(t, err)
-	freshCtx := newTrieTestContext()
-	fresh := NewTrie(freshCtx)
-	_, err = fresh.Process(firstOps)
-	require.NoError(t, err)
-	_, err = fresh.Process(batch)
-	require.NoError(t, err)
-	want, err := fresh.Process([]Op{updateOps[1]})
-	require.NoError(t, err)
-	require.Equal(t, want, got)
-	require.Equal(t, freshCtx.records, ctx.records)
-}
-
-func delegationMergeOps(t *testing.T, address []byte) ([]Op, []Op) {
-	t.Helper()
+func TestProcessParallelFeedPreservesDelegation(t *testing.T) {
+	delegatedAddress := common.Hex2Bytes("0000000000000000000000000000000000000011")
+	otherAddress := common.Hex2Bytes("0000000000000000000000000000000000000010")
 	delegation := append([]byte{0xef, 0x01, 0x00}, bytes.Repeat([]byte{0x07}, 20)...)
-	first := feedAccount(address)
+	first := feedAccount(delegatedAddress)
 	first.CodeWritten = true
 	first.Code = delegation
 	first.CodeHash = feedCode(delegation)
-	update := feedAccount(address)
-	update.Nonce = 2
-	update.CodeHash = first.CodeHash
-	firstOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first}})
+	other := feedAccount(otherAddress)
+	initialOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first, other}})
 	require.NoError(t, err)
-	updateOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{update}})
+	updatedDelegated := first
+	updatedDelegated.CodeWritten = false
+	updatedDelegated.Code = nil
+	updatedDelegated.Nonce = 2
+	updatedOther := other
+	updatedOther.Nonce = 3
+	updatedOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{updatedDelegated, updatedOther}})
 	require.NoError(t, err)
-	return firstOps, updateOps
+	first.Nonce = updatedDelegated.Nonce
+	updatedOther.CodeWritten = true
+	fullOps, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{first, updatedOther}})
+	require.NoError(t, err)
+	wantCtx := newTrieTestContext()
+	want, err := NewTrie(wantCtx).Process(fullOps)
+	require.NoError(t, err)
+	for _, workers := range []int{1, 2, 8} {
+		ctx := newTrieTestContext()
+		trie := NewTrie(ctx)
+		_, err = trie.Process(initialOps)
+		require.NoError(t, err)
+		got, err := trie.ProcessParallelContext(t.Context(), updatedOps, workers)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+		require.Equal(t, wantCtx.records, ctx.records)
+	}
 }
 
 func TestProcessFeedMergeSplitsExistingCodeHashLeaf(t *testing.T) {

@@ -45,7 +45,9 @@ Start PBT at or after Cancun. On an older chain, sync the hex node through
 Cancun, then make a full conversion. A PBT shadow replayed from
 pre-Cancun history can retain code chunks after the last holder dies, while a
 fresh conversion reads live code only. The roots can differ even when the
-conversion point is post-Cancun.
+conversion point is post-Cancun. On startup, a node that lacks the conversion
+header logs a warning and can start syncing. A known pre-Cancun conversion
+header still blocks startup.
 
 The producer and node must use the network's state salt and hash suite. Pass
 `--experimental.bin-commitment.hash=<suite>` to both `convert-pbt` and
@@ -136,7 +138,10 @@ Attach locks the node datadir and stages the replacement files under
 `snapshots`. It checks the manifest and tests that the staged files can be
 renamed into each destination directory before removing old files. The
 `--workers` flag limits digest workers. For a pre-fork attach, `--skip-verify`
-skips the file digest checks.
+skips the file digest checks. Attach and import reserve the snapshot directories
+`.attach-pbt-<number>` and `.import-pbt-<number>` for staging. Under the datadir
+lock, either command removes staging directories left by an interrupted run.
+Keep backups outside these directories.
 
 An interruption during the swap can leave a partial set of files. The
 in-progress marker blocks startup. Keep the marker and rerun
@@ -206,7 +211,7 @@ then run
 `COMMITMENT_V3=true erigon snapshots export-pbt --datadir=<datadir> --chain=<chain> --out=<export-dir> --experimental.bin-commitment.hash=<suite>`.
 Export defaults to BLAKE3 and has no block flag. `export-preimages` uses the same pin for a
 preimage-only operation. Export does not require restoring every shadow domain;
-a lagging or frozen shadow is not the pin.
+a lagging or stopped shadow is not the pin.
 
 Export checks the new files before replacing the previous set. It publishes
 `pbt-snapshot.meta.json` last. If `.pbt-export-backup` exists, another

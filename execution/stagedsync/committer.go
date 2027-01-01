@@ -1177,9 +1177,6 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 	if cc.domainStopped(canonicalDomain) {
 		return dualCommitmentResult{}, fmt.Errorf("commitment domain %s is stopped", canonicalDomain)
 	}
-	if cc.domainFrozenAfter(canonicalDomain, t.lastTxNum) {
-		return dualCommitmentResult{}, fmt.Errorf("commitment domain %s is frozen", canonicalDomain)
-	}
 	hexDefers := hexCtx.DeferCommitmentUpdates()
 	shadowDefers := shadowArm.ctx.DeferCommitmentUpdates()
 	hexCtx.SetDeferCommitmentUpdates(false)
@@ -1193,8 +1190,7 @@ func (cc *commitmentCalculator) computeDual(ctx context.Context, t commitTarget,
 	folds := make([]dualFoldResult, len(arms))
 	var wg sync.WaitGroup
 	for i, arm := range arms {
-		if cc.domainFrozenAfter(arm.ctx.CommitmentDomain(), t.lastTxNum) ||
-			(arm.ctx.CommitmentDomain() == shadowDomain && cc.domainStopped(shadowDomain)) {
+		if arm.ctx.CommitmentDomain() == shadowDomain && cc.domainStopped(shadowDomain) {
 			continue
 		}
 		wg.Go(func() {
@@ -1316,20 +1312,6 @@ func (cc *commitmentCalculator) canonicalCommitmentDomain(blockTime uint64) kv.D
 	return kv.CommitmentDomain
 }
 
-func (cc *commitmentCalculator) domainFrozenAfter(domain kv.Domain, txNum uint64) bool {
-	if cc.roTx == nil {
-		return false
-	}
-	p, ok := cc.roTx.AggTx().(interface {
-		IsDomainFrozen(kv.Domain) (uint64, bool)
-	})
-	if !ok {
-		return false
-	}
-	frozenAt, frozen := p.IsDomainFrozen(domain)
-	return frozen && txNum > frozenAt
-}
-
 func (cc *commitmentCalculator) stopShadowDomain(domain kv.Domain) {
 	if cc.shadowStopped == nil {
 		cc.shadowStopped = make(map[kv.Domain]bool)
@@ -1445,9 +1427,6 @@ func (cc *commitmentCalculator) isUnfrozenStepEdge(txNum uint64) bool {
 		return false
 	}
 	for _, domain := range cc.doms.CommitmentDomains() {
-		if cc.domainFrozenAfter(domain, txNum) {
-			continue
-		}
 		if cc.doms.IsUnfrozenStepEdge(cc.roTx, domain, txNum) {
 			return true
 		}

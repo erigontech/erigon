@@ -326,6 +326,7 @@ func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
 		name    string
 		prepare func(*testing.T, *execmoduletester.PBTAcceptanceChain, string) (string, string)
 		want    string
+		hooks   pbtAttachHooks
 	}{
 		{
 			name: "overlapping datadirs",
@@ -343,6 +344,18 @@ func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
 				return node.Tester.Dirs.DataDir, published
 			},
 			want: "current header root",
+		},
+		{
+			name: "marker manifest digest",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				marker := interruptPBTAttachAtMarker(t, node, published)
+				rewritePBTAttachManifest(t, published, func(manifest *dbstate.PBTManifest) {
+					manifest.PBTRoot = common.Hash{0xaa}.Hex()
+				})
+				require.NotEmpty(t, marker.ManifestBlake3)
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "published manifest digest",
 		},
 		{
 			name: "manifest point",
@@ -369,6 +382,18 @@ func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
 				return node.Tester.Dirs.DataDir, published
 			},
 			want: "node hex root",
+		},
+		{
+			name: "marker conversion point",
+			prepare: func(t *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				marker := interruptPBTAttachAtMarker(t, node, published)
+				require.NotNil(t, marker.Settings.ConversionTxNum)
+				conversionTx := *marker.Settings.ConversionTxNum + 1
+				marker.Settings.ConversionTxNum = &conversionTx
+				require.NoError(t, dbstate.WritePBTAttachMarker(node.Tester.Dirs, marker))
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "marker conversion point",
 		},
 		{
 			name: "header root",
@@ -415,12 +440,24 @@ func TestPBTAttachValidationGuardsWithoutMutation(t *testing.T) {
 			},
 			want: "differs from header root",
 		},
+		{
+			name: "published hex root missing",
+			prepare: func(_ *testing.T, node *execmoduletester.PBTAcceptanceChain, published string) (string, string) {
+				return node.Tester.Dirs.DataDir, published
+			},
+			want: "published hex root is missing",
+			hooks: pbtAttachHooks{hexRoot: func(context.Context, datadir.Dirs, *dbstate.ErigonDBSettings, uint64, uint64, log.Logger) (common.Hash, bool, error) {
+				return common.Hash{}, false, nil
+			}},
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			node, published := newPBTAttachFixture(t, true)
 			nodePath, publishedPath := test.prepare(t, node, published)
 			before := snapshotTree(t, node.Tester.Dirs.DataDir)
-			err := attachPBTWithHooks(t.Context(), nodePath, publishedPath, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis})
+			hooks := test.hooks
+			hooks.genesis = pbtAttachNoGenesis
+			err := attachPBTWithHooks(t.Context(), nodePath, publishedPath, "", log.New(), hooks)
 			require.ErrorContains(t, err, test.want)
 			require.Equal(t, before, snapshotTree(t, node.Tester.Dirs.DataDir))
 		})

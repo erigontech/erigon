@@ -302,7 +302,7 @@ func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers, gr
 	if err := t.beginDeferredRound(); err != nil {
 		return common.Hash{}, err
 	}
-	if t.ctx == nil || workers == 1 || len(ops) < 2 || mergeNeedsSerialBoundary(ops) {
+	if t.ctx == nil || workers == 1 || len(ops) < 2 {
 		return t.Process(ops)
 	}
 	if t.roundPending {
@@ -318,15 +318,4 @@ func (t *Trie) processParallelContext(ctx context.Context, ops []Op, workers, gr
 		t.ResetContext(t.ctx)
 	}
 	return hash, err
-}
-
-func mergeNeedsSerialBoundary(ops []Op) bool {
-	if len(ops) == 0 {
-		return false
-	}
-	if ops[0].merge != nil && ops[0].merge.kind == mergeCodeHash {
-		return true
-	}
-	last := ops[len(ops)-1].merge
-	return last != nil && last.kind == mergeBasicData
 }

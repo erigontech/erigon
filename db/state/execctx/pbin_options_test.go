@@ -359,74 +359,52 @@ func TestSharedDomainsDropsStoppedCommitmentPendingWrites(t *testing.T) {
 
 func TestSharedDomainsRestoresAfterShadowStopsAdvancing(t *testing.T) {
 	withDualCommitmentFlags(t)
-	for _, mode := range []string{"frozen", "stopped"} {
-		t.Run(mode, func(t *testing.T) {
-			db := newTestDb(t, 16)
-			tx, err := db.BeginTemporalRw(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
-			require.NoError(t, err)
-			defer sd.Close()
-			key := bytes.Repeat([]byte{0x11}, 20)
-			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, key, encAccount(1), 1, nil))
-			hexRoot, err := sd.ComputeCommitment(t.Context(), tx, true, 0, 1, "test", nil)
-			require.NoError(t, err)
-			hexRoot = bytes.Clone(hexRoot)
-			binCtx := sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
-			binCtx.GetUpdates().Close()
-			updates := commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash)
-			updates.TouchPlainKey(string(key), nil, nil)
-			binCtx.SetUpdates(updates)
-			_, err = binCtx.ComputeCommitment(t.Context(), tx, true, 0, 1, "test", nil)
-			require.NoError(t, err)
-			agg := tx.AggTx().(interface{ Agg() *dbstate.Aggregator }).Agg()
-			agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
-			if mode == "frozen" {
-				variant, hash := dbstate.TrieVariantHexBin, commitment.PBinHashSuiteName()
-				require.NoError(t, dbstate.WriteErigonDBSettings(tx.Debug().Dirs(), &dbstate.ErigonDBSettings{
-					StepSize: 16, StepsInFrozenFile: 8, TrieVariant: &variant, TrieHash: &hash,
-				}))
-				require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, 1))
-			} else {
-				agg.StopCommitmentDomain(kv.CommitmentDomain)
-			}
-			require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, key, encAccount(2), 3, encAccount(1)))
-			binCtx.GetUpdates().Close()
-			updates = commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash)
-			updates.TouchPlainKey(string(key), nil, nil)
-			binCtx.SetUpdates(updates)
-			binRoot, err := binCtx.ComputeCommitment(t.Context(), tx, true, 1, 3, "test", nil)
-			require.NoError(t, err)
-			binRoot = bytes.Clone(binRoot)
-			require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 1))
-			require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 3))
-			sd.SetTxNum(3)
-			require.NoError(t, sd.Commit(t.Context(), tx))
-			if mode == "frozen" {
-				require.NoError(t, agg.ReloadErigonDBSettings(true))
-			}
-
-			roTx, err := db.BeginTemporalRo(t.Context())
-			require.NoError(t, err)
-			defer roTx.Rollback()
-			restored, err := execctx.NewSharedDomains(t.Context(), roTx, log.New())
-			require.NoError(t, err)
-			defer restored.Close()
-			txNum, blockNum, err := restored.SeekCommitment(t.Context(), roTx)
-			require.NoError(t, err)
-			require.EqualValues(t, 3, txNum)
-			require.EqualValues(t, 1, blockNum)
-			root, err := restored.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
-			require.NoError(t, err)
-			require.Equal(t, binRoot, root)
-			if mode == "frozen" {
-				root, err = restored.GetCommitmentCtxForDomain(kv.CommitmentDomain).Trie().RootHash()
-				require.NoError(t, err)
-				require.Equal(t, hexRoot, root)
-			}
-		})
-	}
+	db := newTestDb(t, 16)
+	tx, err := db.BeginTemporalRw(t.Context())
+	require.NoError(t, err)
+	defer tx.Rollback()
+	sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer sd.Close()
+	key := bytes.Repeat([]byte{0x11}, 20)
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, key, encAccount(1), 1, nil))
+	_, err = sd.ComputeCommitment(t.Context(), tx, true, 0, 1, "test", nil)
+	require.NoError(t, err)
+	binCtx := sd.GetCommitmentCtxForDomain(kv.CommitmentBinDomain)
+	binCtx.GetUpdates().Close()
+	updates := commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash)
+	updates.TouchPlainKey(string(key), nil, nil)
+	binCtx.SetUpdates(updates)
+	_, err = binCtx.ComputeCommitment(t.Context(), tx, true, 0, 1, "test", nil)
+	require.NoError(t, err)
+	agg := tx.AggTx().(interface{ Agg() *dbstate.Aggregator }).Agg()
+	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+	require.NoError(t, sd.DomainPut(kv.AccountsDomain, tx, key, encAccount(2), 3, encAccount(1)))
+	binCtx.GetUpdates().Close()
+	updates = commitment.NewUpdates(commitment.ModeDirect, "", commitment.KeyToHexNibbleHash)
+	updates.TouchPlainKey(string(key), nil, nil)
+	binCtx.SetUpdates(updates)
+	binRoot, err := binCtx.ComputeCommitment(t.Context(), tx, true, 1, 3, "test", nil)
+	require.NoError(t, err)
+	binRoot = bytes.Clone(binRoot)
+	require.NoError(t, rawdbv3.TxNums.Append(tx, 0, 1))
+	require.NoError(t, rawdbv3.TxNums.Append(tx, 1, 3))
+	sd.SetTxNum(3)
+	require.NoError(t, sd.Commit(t.Context(), tx))
+	roTx, err := db.BeginTemporalRo(t.Context())
+	require.NoError(t, err)
+	defer roTx.Rollback()
+	restored, err := execctx.NewSharedDomains(t.Context(), roTx, log.New())
+	require.NoError(t, err)
+	defer restored.Close()
+	txNum, blockNum, err := restored.SeekCommitment(t.Context(), roTx)
+	require.NoError(t, err)
+	require.EqualValues(t, 3, txNum)
+	require.EqualValues(t, 1, blockNum)
+	root, err := restored.GetCommitmentCtxForDomain(kv.CommitmentBinDomain).Trie().RootHash()
+	require.NoError(t, err)
+	require.Equal(t, binRoot, root)
 }
 
 func TestPBinDeferredCommitmentMatchesInlineAfterFlush(t *testing.T) {
@@ -517,41 +495,6 @@ func TestEmptyShadowFoldBuffersState(t *testing.T) {
 			state, _, err = sd.GetLatest(domain, tx, key)
 			require.NoError(t, err)
 			require.NotEmpty(t, state)
-		})
-	}
-}
-
-func TestFrozenCommitmentRejectsBatchAndDelete(t *testing.T) {
-	withDualCommitmentFlags(t)
-	for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		t.Run(domain.String(), func(t *testing.T) {
-			tx, err := newTestDb(t, 16).BeginTemporalRw(t.Context())
-			require.NoError(t, err)
-			defer tx.Rollback()
-			sd, err := execctx.NewSharedDomains(t.Context(), tx, log.New(), execctx.WithCommitmentDomain(domain))
-			require.NoError(t, err)
-			defer sd.Close()
-			key, value := []byte{1}, []byte{2}
-			require.NoError(t, sd.DomainPut(domain, tx, key, value, 1, nil))
-			variant, hash := dbstate.TrieVariantHexBin, commitment.PBinHashSuiteName()
-			require.NoError(t, dbstate.WriteErigonDBSettings(tx.Debug().Dirs(), &dbstate.ErigonDBSettings{
-				StepSize: 16, StepsInFrozenFile: 8, TrieVariant: &variant, TrieHash: &hash,
-			}))
-			agg := tx.AggTx().(interface{ Agg() *dbstate.Aggregator }).Agg()
-			require.NoError(t, agg.FreezeDomain(domain, 1))
-			t.Run("batch", func(t *testing.T) {
-				deltas := [][]commitment.BranchDelta{{{Key: []byte{3}, Data: value}}}
-				require.ErrorContains(t, sd.PutCommitmentBranches(tx, deltas, 2, nil), "frozen")
-			})
-			t.Run("delete", func(t *testing.T) {
-				require.ErrorContains(t, sd.DomainDel(domain, tx, key, 2, value), "frozen")
-			})
-			got, _, err := sd.GetLatest(domain, tx, key)
-			require.NoError(t, err)
-			require.Equal(t, value, got)
-			got, _, err = sd.GetLatest(domain, tx, []byte{3})
-			require.NoError(t, err)
-			require.Empty(t, got)
 		})
 	}
 }

@@ -143,12 +143,7 @@ func (e *FeedOpEmitter) EmitAccount(account commitment.PBinFeedAccount, emit fun
 		}
 	} else {
 		if err := emit(Op{Key: basicKey, merge: &feedMerge{
-			kind: mergeBasicData, nonce: account.Nonce, balance: account.Balance, codeHash: account.CodeHash,
-		}}); err != nil {
-			return err
-		}
-		if err := emit(Op{Key: eip8297.TreeKeyAccount(address, eip8297.CodeHashLeafKey), merge: &feedMerge{
-			kind: mergeCodeHash, codeHash: account.CodeHash,
+			nonce: account.Nonce, balance: account.Balance, codeHash: account.CodeHash,
 		}}); err != nil {
 			return err
 		}

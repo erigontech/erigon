@@ -35,15 +35,7 @@ var (
 	errFeedCodeSize = errors.New("pbin: code size unavailable for non-empty code hash")
 )
 
-type mergeKind uint8
-
-const (
-	mergeBasicData mergeKind = iota + 1
-	mergeCodeHash
-)
-
 type feedMerge struct {
-	kind     mergeKind
 	nonce    uint64
 	balance  uint256.Int
 	codeHash common.Hash
@@ -51,24 +43,19 @@ type feedMerge struct {
 
 func (t *Trie) applyMerge(op Op) error {
 	merge := op.merge
-	switch merge.kind {
-	case mergeBasicData:
-		existing, err := t.insertWithMerge(op.Key, [eip8297.ValueLength]byte{}, merge)
-		t.pendingExistingBasic = nil
-		if existing && err == nil {
-			t.pendingExistingBasic = op.Key
-		}
-		return err
-	case mergeCodeHash:
-		pending := t.pendingExistingBasic
-		t.pendingExistingBasic = nil
-		if len(op.Key) > 0 && len(pending) == len(op.Key) && bytes.Equal(pending[:len(pending)-1], op.Key[:len(op.Key)-1]) {
-			return nil
-		}
-		return t.insert(op.Key, eip8297.CodeHashValue(merge.codeHash))
-	default:
-		return fmt.Errorf("unknown feed merge %d", merge.kind)
+	if len(op.Key) != eip8297.AccountKeyLength || op.Key[0] != eip8297.AccountZone || op.Key[len(op.Key)-1] != eip8297.BasicDataLeafKey {
+		return errInsertKey
 	}
+	existing, err := t.insertWithMerge(op.Key, [eip8297.ValueLength]byte{}, merge)
+	if err != nil || existing {
+		return err
+	}
+	if err := t.refreshRouting(); err != nil {
+		return err
+	}
+	codeHashKey := bytes.Clone(op.Key)
+	codeHashKey[len(codeHashKey)-1] = eip8297.CodeHashLeafKey
+	return t.insert(codeHashKey, eip8297.CodeHashValue(merge.codeHash))
 }
 
 func (t *Trie) mergeValue(merge *feedMerge, existing *Cell, key []byte) ([eip8297.ValueLength]byte, error) {

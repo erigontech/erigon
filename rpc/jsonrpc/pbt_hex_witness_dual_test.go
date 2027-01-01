@@ -29,7 +29,6 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/dbg"
 	"github.com/erigontech/erigon/common/hexutil"
-	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/rawdb"
 	dbstate "github.com/erigontech/erigon/db/state"
@@ -135,7 +134,7 @@ func TestPBinDualPostFlipProofAndWitnessRefuse(t *testing.T) {
 	}
 }
 
-func TestPBinFrozenHexHistoricalWitnessAndProof(t *testing.T) {
+func TestPBinStoppedHexHistoricalWitnessAndProof(t *testing.T) {
 	api, m := pbinWitnessFixture(t, 30)
 	ethAPI := newEthApiForTest(newBaseApiForTest(m), m.DB, nil, nil)
 	selector := rpc.BlockNumberOrHashWithNumber(2)
@@ -151,18 +150,14 @@ func TestPBinFrozenHexHistoricalWitnessAndProof(t *testing.T) {
 	require.Len(t, proofBefore.StorageProof, 1)
 
 	_, state := readDualCommittedCommitmentState(t, t.Context(), m.DB)
-	_, txNum, _, err := commitment.DecodeCommitmentV3State(state)
-	require.NoError(t, err)
 	agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-	require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
+	settingsPath := filepath.Join(m.Dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE)
+	settingsBefore, err := os.ReadFile(settingsPath)
+	require.NoError(t, err)
 	require.NoError(t, m.DB.Update(t.Context(), func(tx kv.RwTx) error {
 		return rawdb.WriteCommitmentDomainStopped(tx, kv.CommitmentDomain)
 	}))
 	agg.StopCommitmentDomain(kv.CommitmentDomain)
-	settingsPath := filepath.Join(m.Dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE)
-	frozenSettings, err := os.ReadFile(settingsPath)
-	require.NoError(t, err)
-
 	witnessAfter, err := newDebugApiForTest(m).ExecutionWitness(t.Context(), selector, nil, nil)
 	require.NoError(t, err)
 	ethWitnessAfter, err := ethAPI.GetWitness(t.Context(), selector)
@@ -180,22 +175,12 @@ func TestPBinFrozenHexHistoricalWitnessAndProof(t *testing.T) {
 	proofAfterJSON, err := json.Marshal(proofAfter)
 	require.NoError(t, err)
 	require.Equal(t, proofBeforeJSON, proofAfterJSON)
-	currentSettings, err := os.ReadFile(settingsPath)
+	settingsAfter, err := os.ReadFile(settingsPath)
 	require.NoError(t, err)
-	require.Equal(t, frozenSettings, currentSettings)
-	frozenAt, frozen := agg.IsDomainFrozen(kv.CommitmentDomain)
-	require.True(t, frozen)
-	require.Equal(t, txNum, frozenAt)
-
-	writeTx, err := m.DB.BeginTemporalRo(t.Context())
-	require.NoError(t, err)
-	defer writeTx.Rollback()
-	domains, err := execctx.NewSharedDomains(t.Context(), writeTx, log.New())
-	require.NoError(t, err)
-	defer domains.Close()
-	require.ErrorContains(t, domains.DomainPut(kv.CommitmentDomain, writeTx, []byte("branch"), []byte("value"), txNum+1, nil), "is frozen")
+	require.Equal(t, settingsBefore, settingsAfter)
 	_, currentState := readDualCommittedCommitmentState(t, t.Context(), m.DB)
 	require.Equal(t, state, currentState)
+	require.True(t, agg.CommitmentDomainStopped(kv.CommitmentDomain))
 }
 
 func TestDebugExecutionWitnessReportsPrunedCommitmentHistory(t *testing.T) {

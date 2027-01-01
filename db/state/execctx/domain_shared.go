@@ -634,9 +634,6 @@ func (sd *SharedDomains) applyPendingUpdate(tx kv.TemporalTx, upd *commitment.Pe
 func (sd *SharedDomains) PutCommitmentBranches(roTx kv.TemporalTx, parts [][]commitment.BranchDelta, txNum uint64, diff *kv.DomainDiff) error {
 	if batch, ok := sd.mem.(commitmentBranchBatchWriter); ok {
 		domain := sd.commitmentDomainValue()
-		if err := sd.ensureDomainWritable(roTx, domain); err != nil {
-			return err
-		}
 		return batch.PutOwnedCommitmentBranches(domain, parts, txNum, diff)
 	}
 	for _, part := range parts {
@@ -815,9 +812,6 @@ type commitmentBranchDiffWriter interface {
 // exactly one writer (the parallel commitment calculator), so this needs no
 // lock to stay race-free — see TemporalMemBatch.PutCommitmentBranchDiff.
 func (sd *SharedDomains) DomainPutCommitmentDiff(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, diff *kv.DomainDiff) error {
-	if err := sd.ensureDomainWritable(roTx, domain); err != nil {
-		return err
-	}
 	if v == nil {
 		return errors.New("DomainPutCommitmentDiff: trying to put nil value, not allowed")
 	}
@@ -833,9 +827,6 @@ func (sd *SharedDomains) DomainPutCommitmentDiff(domain kv.Domain, roTx kv.Tempo
 }
 
 func (sd *SharedDomains) DomainPutCommitmentDiffNoRead(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, diff *kv.DomainDiff) error {
-	if err := sd.ensureDomainWritable(roTx, domain); err != nil {
-		return err
-	}
 	if v == nil {
 		return errors.New("DomainPutCommitmentDiffNoRead: trying to put nil value, not allowed")
 	}
@@ -2167,9 +2158,6 @@ func (sd *SharedDomains) DomainPutOwned(domain kv.Domain, roTx kv.TemporalTx, k,
 }
 
 func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []byte, txNum uint64, prevVal []byte, put func(kv.Domain, string, []byte, uint64, []byte) error) error {
-	if err := sd.ensureDomainWritable(roTx, domain); err != nil {
-		return err
-	}
 	if v == nil {
 		return fmt.Errorf("DomainPut: %s, trying to put nil value. not allowed", domain)
 	}
@@ -2187,20 +2175,6 @@ func (sd *SharedDomains) domainPut(domain kv.Domain, roTx kv.TemporalTx, k, v []
 	// publishing it earlier could expose uncommitted, fork-specific state.
 
 	return put(domain, ks, v, txNum, prevVal)
-}
-
-func (sd *SharedDomains) ensureDomainWritable(tx kv.TemporalTx, domain kv.Domain) error {
-	if domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain {
-		return nil
-	}
-	if p, ok := tx.AggTx().(interface {
-		IsDomainFrozen(kv.Domain) (uint64, bool)
-	}); ok {
-		if frozenAt, frozen := p.IsDomainFrozen(domain); frozen {
-			return fmt.Errorf("DomainPut: %s is frozen at txnum %d", domain, frozenAt)
-		}
-	}
-	return nil
 }
 
 // resolvePrevVal runs DomainPut's shared prologue: touches ks for the
@@ -2235,9 +2209,6 @@ func (sd *SharedDomains) DeleteAccountNoCascade(tx kv.TemporalTx, k []byte, txNu
 }
 
 func (sd *SharedDomains) domainDel(domain kv.Domain, tx kv.TemporalTx, k []byte, txNum uint64, prevVal []byte, cascade bool) error {
-	if err := sd.ensureDomainWritable(tx, domain); err != nil {
-		return err
-	}
 	ks := string(k)
 	if !sd.disableInlineTouchKey {
 		sd.sdCtx.TouchKey(domain, ks, nil)

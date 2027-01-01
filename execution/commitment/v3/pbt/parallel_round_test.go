@@ -1138,10 +1138,11 @@ func TestPBinReviewEmptyDeclarationAcrossRounds(t *testing.T) {
 func TestPBinReviewPhaseHookPreservesCallerMerge(t *testing.T) {
 	ops, err := TranslateFeed(&commitment.PBinFeed{Accounts: []commitment.PBinFeedAccount{{Address: make([]byte, 20), Exists: true, Nonce: 7}}})
 	require.NoError(t, err)
+	ops = append(ops, Op{Key: parallelRoundKey(eip8297.CodeZone, 0x10, 1, 1), Value: testTrieValue(1)})
 	trie := NewTrie(newTrieTestContext())
 	var mutated bool
 	trie.hooks.phase = func(_ phaseTask, op *Op) error {
-		if op != nil && op.merge != nil && op.merge.kind == mergeBasicData {
+		if op != nil && op.merge != nil {
 			op.merge.nonce = 99
 			mutated = true
 		}

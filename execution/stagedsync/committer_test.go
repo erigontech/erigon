@@ -33,7 +33,6 @@ import (
 	"github.com/erigontech/erigon/common/empty"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/chain"
@@ -466,47 +465,6 @@ func TestCommitmentCalculatorCanonicalArmFollowsBlockTime(t *testing.T) {
 	require.Equal(t, kv.CommitmentDomain, cc.canonicalCommitmentDomain(9))
 	require.Equal(t, kv.CommitmentBinDomain, cc.canonicalCommitmentDomain(10))
 	require.Equal(t, kv.CommitmentBinDomain, cc.canonicalCommitmentDomain(11))
-}
-
-func TestCommitmentCalculatorFrozenShadowAndWrites(t *testing.T) {
-	db, tx, doms := dualCalculatorTest(t)
-	refs, variant, hash := true, dbstate.TrieVariantHexBin, commitment.PBinHashBlake3
-	settings := &dbstate.ErigonDBSettings{
-		StepSize:                       16,
-		StepsInFrozenFile:              8,
-		ReferencesInCommitmentBranches: &refs,
-		TrieVariant:                    &variant,
-		TrieHash:                       &hash,
-	}
-	require.NoError(t, dbstate.WriteErigonDBSettings(tx.Debug().Dirs(), settings))
-	aggProvider, ok := tx.AggTx().(interface{ Agg() *dbstate.Aggregator })
-	require.True(t, ok)
-	agg := aggProvider.Agg()
-	require.NoError(t, agg.ReloadErigonDBSettings(true))
-	require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, 10))
-
-	cc, _ := newAheadCalculator(t, doms, db, math.MaxUint64)
-	err := doms.DomainPut(kv.CommitmentDomain, tx, []byte("branch"), []byte("value"), 11, nil)
-	require.ErrorContains(t, err, "frozen at txnum 10")
-
-	activation := uint64(1)
-	cc.chainConfig.BinaryTrieTime = &activation
-	result := foldTestBAL(t, cc, commitTarget{blockNum: 1, blockHash: common.Hash{1}, lastTxNum: 11, blockTime: 1}, nonceBAL(common.Address{0x12}, 1))
-	require.NotEmpty(t, result.canonicalRoot)
-	_, _, ok = doms.GetLatestFromMemory(kv.CommitmentDomain, commitment.KeyCommitmentV3State)
-	require.False(t, ok)
-	_, _, ok = doms.GetLatestFromMemory(kv.CommitmentBinDomain, commitment.KeyCommitmentState)
-	require.True(t, ok)
-
-	var changeset [kv.DomainLen][]kv.DomainEntryDiff
-	unwinder, ok := tx.AggTx().(interface {
-		Unwind(context.Context, kv.RwTx, uint64, *[kv.DomainLen][]kv.DomainEntryDiff) error
-	})
-	require.True(t, ok)
-	err = unwinder.Unwind(t.Context(), tx, 9, &changeset)
-	require.ErrorContains(t, err, "would cross frozen domain commitment at txnum 10")
-	require.NoError(t, doms.Flush(t.Context(), tx))
-	assertPBinEngineIdentity(t, tx)
 }
 
 func TestCommitmentCalculatorCanonicalRootMismatch(t *testing.T) {

@@ -286,24 +286,6 @@ func TestExecutionWitnessMPTMissingShadowRoot(t *testing.T) {
 }
 
 func TestExecutionWitnessMPTAvailability(t *testing.T) {
-	t.Run("frozen", func(t *testing.T) {
-		api, m := pbinWitnessFixture(t, 30)
-		tx, err := m.DB.BeginTemporalRo(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
-		txNum, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, 2)
-		require.NoError(t, err)
-		agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-		require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, txNum))
-		mpt := "mpt"
-		result, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(3), nil, &mpt)
-		require.NoError(t, err)
-		require.NotEmpty(t, result.State)
-		result, err = api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(4), nil, &mpt)
-		require.ErrorContains(t, err, "mpt commitment is frozen")
-		require.Nil(t, result)
-	})
-
 	t.Run("bin-only", func(t *testing.T) {
 		api, _ := pbinWitnessFixture(t, 0)
 		mpt := "mpt"
@@ -314,26 +296,6 @@ func TestExecutionWitnessMPTAvailability(t *testing.T) {
 }
 
 func TestExecutionWitnessPBTAvailability(t *testing.T) {
-	t.Run("frozen", func(t *testing.T) {
-		api, m := pbinWitnessFixture(t, 20)
-
-		tx, err := m.DB.BeginTemporalRo(t.Context())
-		require.NoError(t, err)
-		defer tx.Rollback()
-		txNum, err := m.BlockReader.TxnumReader().Max(t.Context(), tx, 2)
-		require.NoError(t, err)
-		tx.Rollback()
-		agg := m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator)
-		require.NoError(t, agg.FreezeDomain(kv.CommitmentBinDomain, txNum))
-		pbt := "pbt"
-		result, err := api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(3), nil, &pbt)
-		require.NoError(t, err)
-		require.NotEmpty(t, result.State)
-		result, err = api.ExecutionWitness(t.Context(), rpc.BlockNumberOrHashWithNumber(4), nil, &pbt)
-		require.ErrorContains(t, err, "pbt commitment is frozen")
-		require.Nil(t, result)
-	})
-
 	t.Run("stopped", func(t *testing.T) {
 		t.Run("last parent served", func(t *testing.T) {
 			api, m := pbinWitnessFixture(t, 20)

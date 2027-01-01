@@ -538,6 +538,9 @@ func TestTrieArenaDropsOutlierChunksAfterResetContext(t *testing.T) {
 	trie.ResetContext(newTrieTestContext())
 	require.LessOrEqual(t, len(trie.rowChunks), 64)
 	require.LessOrEqual(t, len(trie.cellChunks), 64)
+	for _, row := range trie.routingRows[:cap(trie.routingRows)] {
+		require.Nil(t, row)
+	}
 	for _, chunk := range trie.rowChunks[arenaChunkLimit:cap(trie.rowChunks)] {
 		require.Nil(t, chunk)
 	}

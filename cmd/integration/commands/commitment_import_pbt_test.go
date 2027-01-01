@@ -78,7 +78,10 @@ func TestImportPBTReadsHexCheckpointFromDatabaseWhenFilesLag(t *testing.T) {
 func TestImportPBTEndToEndWhenFilesReachCheckpoint(t *testing.T) {
 	fixture := newPBTImportFixture(t)
 	before := snapshotTree(t, fixture.dataDir)
+	stale, err := os.MkdirTemp(datadir.Open(fixture.dataDir).Snap, pbtImportStagePrefix)
+	require.NoError(t, err)
 	require.NoError(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()))
+	require.NoDirExists(t, stale)
 	block, txNum := readPBTImportCheckpoint(t, fixture.dataDir)
 	require.Equal(t, uint64(2), block)
 	require.Equal(t, uint64(7), txNum)
@@ -721,20 +724,6 @@ func TestImportPBTRefusalsLeaveDatadirUnchanged(t *testing.T) {
 		require.ErrorContains(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()), "hash suite")
 		require.Equal(t, before, snapshotTree(t, fixture.dataDir))
 		statecfg.BinCommitmentHash = commitment.PBinHashBlake3
-	})
-
-	t.Run("frozen target", func(t *testing.T) {
-		dirs := datadir.Open(fixture.dataDir)
-		settings, settingsErr := dbstate.ReadErigonDBSettings(dirs)
-		require.NoError(t, settingsErr)
-		originalSettings, readErr := os.ReadFile(filepath.Join(dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE))
-		require.NoError(t, readErr)
-		settings.FrozenAtTxNum = map[string]uint64{kv.CommitmentDomain.String(): 7}
-		require.NoError(t, dbstate.WriteErigonDBSettings(dirs, settings))
-		before := snapshotTree(t, fixture.dataDir)
-		require.ErrorContains(t, importPBT(t.Context(), fixture.dataDir, fixture.snapshot, "", log.New()), "frozen")
-		require.Equal(t, before, snapshotTree(t, fixture.dataDir))
-		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, dbstate.ERIGONDB_SETTINGS_FILE), originalSettings, 0o644))
 	})
 }
 

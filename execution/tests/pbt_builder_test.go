@@ -27,12 +27,9 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/db/kv"
-	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/execution/builder"
 	"github.com/erigontech/erigon/execution/chain"
-	"github.com/erigontech/erigon/execution/commitment"
-	"github.com/erigontech/erigon/execution/commitment/commitmentdb"
 	"github.com/erigontech/erigon/execution/execmodule/execmoduletester"
 	"github.com/erigontech/erigon/execution/tests/blockgen"
 	"github.com/erigontech/erigon/execution/types"
@@ -81,32 +78,12 @@ func testPBTBuilderCanonicalCommitment(t *testing.T, dual bool) {
 	}
 	m := execmoduletester.New(t, options...)
 	parent := m.Genesis
-	cases := []string{"before_activation", "before_activation_again", "at_activation", "after_activation", "frozen_hex"}
+	cases := []string{"before_activation", "before_activation_again", "at_activation", "after_activation"}
 	if !dual {
 		cases = []string{"first_block", "second_block"}
 	}
 	for i, name := range cases {
 		if !t.Run(name, func(t *testing.T) {
-			if name == "frozen_hex" {
-				tx, err := m.DB.BeginTemporalRo(t.Context())
-				require.NoError(t, err)
-				defer tx.Rollback()
-				stateKey := commitment.KeyCommitmentState
-				value, _, err := tx.GetLatest(kv.CommitmentDomain, stateKey, kv.GetLatestOptions{})
-				require.NoError(t, err)
-				var txNum uint64
-				if dual {
-					stateKey = commitment.KeyCommitmentV3State
-					value, _, err = tx.GetLatest(kv.CommitmentDomain, stateKey, kv.GetLatestOptions{})
-					require.NoError(t, err)
-					_, txNum, _, err = commitment.DecodeCommitmentV3State(value)
-					require.NoError(t, err)
-				} else {
-					txNum, _ = commitmentdb.DecodeTxBlockNums(value)
-				}
-				require.NoError(t, m.DB.(dbstate.HasAgg).Agg().(*dbstate.Aggregator).FreezeDomain(kv.CommitmentDomain, txNum))
-				tx.Rollback()
-			}
 			txn, err := types.SignTx(types.NewTransaction(uint64(i), common.Address{1}, uint256.NewInt(1), 2_000_000, uint256.NewInt(0), nil), *types.LatestSignerForChainID(config.ChainID), key)
 			require.NoError(t, err)
 			txn.SetSender(accounts.InternAddress(from))

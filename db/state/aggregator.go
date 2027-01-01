@@ -89,7 +89,6 @@ type Aggregator struct {
 	ownCommitmentStopFile       bool
 	commitmentLifecycleRestored atomic.Bool
 	trieVariant                 string
-	frozenAtTxNum               atomic.Pointer[map[kv.Domain]uint64]
 	// visible is CoW field updated only by `recalcVisibleFiles`.
 	visible atomic.Pointer[aggregatorVisible]
 	// oldestVisible head of linked-list of visibleFiles objects (oldest still-have-reader object). Mutated only under dirtyFilesLock.
@@ -181,7 +180,6 @@ func newAggregator(ctx context.Context, dirs datadir.Dirs, logger log.Logger) (*
 	}
 	if settings, settingsErr := readErigonDBSettings(filepath.Join(dirs.Snap, ERIGONDB_SETTINGS_FILE)); settingsErr == nil {
 		a.trieVariant = settings.TrieVariantName()
-		a.setFrozenAtTxNums(settings.FrozenAtTxNum)
 	}
 	a.canonicalCommitment.Store(uint32(kv.CommitmentDomain))
 	empty := &aggregatorVisible{}
@@ -344,64 +342,6 @@ func (a *Aggregator) ClearStoppedCommitmentDomains() {
 	}
 }
 
-func (a *Aggregator) setFrozenAtTxNums(values map[string]uint64) {
-	if len(values) == 0 {
-		a.frozenAtTxNum.Store(nil)
-		return
-	}
-	limits := make(map[kv.Domain]uint64, len(values))
-	for name, txNum := range values {
-		domain, err := kv.String2Domain(name)
-		if err != nil || (domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain) {
-			continue
-		}
-		limits[domain] = txNum
-	}
-	a.frozenAtTxNum.Store(&limits)
-}
-
-func (a *Aggregator) IsDomainFrozen(domain kv.Domain) (uint64, bool) {
-	limits := a.frozenAtTxNum.Load()
-	if limits == nil {
-		return 0, false
-	}
-	txNum, frozen := (*limits)[domain]
-	return txNum, frozen
-}
-
-func (a *Aggregator) isDomainFrozen(domain kv.Domain) bool {
-	_, frozen := a.IsDomainFrozen(domain)
-	return frozen
-}
-
-func (a *Aggregator) FreezeDomain(domain kv.Domain, txNum uint64) error {
-	if domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain {
-		return fmt.Errorf("cannot freeze non-commitment domain %s", domain)
-	}
-	if a.d[domain] == nil {
-		return fmt.Errorf("commitment domain %s is not registered", domain)
-	}
-	settings, err := readErigonDBSettings(filepath.Join(a.dirs.Snap, ERIGONDB_SETTINGS_FILE))
-	if err != nil {
-		return err
-	}
-	if previous, ok := settings.FrozenAt(domain); ok {
-		if previous != txNum {
-			return fmt.Errorf("commitment domain %s is already frozen at txnum %d", domain, previous)
-		}
-		return nil
-	}
-	if settings.FrozenAtTxNum == nil {
-		settings.FrozenAtTxNum = make(map[string]uint64)
-	}
-	settings.FrozenAtTxNum[domain.String()] = txNum
-	if err := writeErigonDBSettings(filepath.Join(a.dirs.Snap, ERIGONDB_SETTINGS_FILE), settings); err != nil {
-		return err
-	}
-	a.setFrozenAtTxNums(settings.FrozenAtTxNum)
-	return nil
-}
-
 func (a *Aggregator) BinaryCommitmentDomain() (kv.Domain, bool) {
 	switch a.trieVariant {
 	case TrieVariantHexBin:
@@ -519,7 +459,6 @@ func (a *Aggregator) ReloadErigonDBSettings(noDownloader bool) error {
 	a.stepSize.Store(settings.StepSize)
 	a.stepsInFrozenFile.Store(settings.StepsInFrozenFile)
 	a.applyReferencesInCommitmentBranches(settings.RefsInCommitmentBranches())
-	a.setFrozenAtTxNums(settings.FrozenAtTxNum)
 
 	if a.configured && (settings.StepSize != oldStepSize || settings.StepsInFrozenFile != oldStepsInFrozenFile) {
 		a.logger.Info("erigondb stepSize changed, propagating to domains/IIs",
@@ -1330,7 +1269,7 @@ func (a *Aggregator) buildFiles(ctx context.Context, db kv.RoDB, step kv.Step, c
 	ac := a.BeginFilesRo()
 	defer ac.Close()
 	for id, d := range a.d {
-		if d == nil || !d.Enabled || a.isDomainFrozen(kv.Domain(id)) || a.CommitmentDomainStopped(kv.Domain(id)) {
+		if d == nil || !d.Enabled || a.CommitmentDomainStopped(kv.Domain(id)) {
 			continue
 		}
 		if onlyCommitment && kv.Domain(id) != kv.CommitmentDomain && kv.Domain(id) != kv.CommitmentBinDomain {
@@ -1533,9 +1472,6 @@ func (a *Aggregator) MergePBinRange(ctx context.Context, domain kv.Domain, from,
 	}
 	if domain != kv.CommitmentDomain && domain != kv.CommitmentBinDomain {
 		return fmt.Errorf("pbin merge: invalid domain %s", domain)
-	}
-	if a.isDomainFrozen(domain) {
-		return fmt.Errorf("pbin merge: commitment domain %s is frozen", domain)
 	}
 	if a.CommitmentDomainStopped(domain) {
 		return fmt.Errorf("pbin merge: commitment domain %s is stopped", domain)
@@ -2114,10 +2050,6 @@ func (at *AggregatorRoTx) CommitmentDomainStopped(domain kv.Domain) bool {
 	return at.a.CommitmentDomainStopped(domain)
 }
 
-func (at *AggregatorRoTx) IsDomainFrozen(domain kv.Domain) (uint64, bool) {
-	return at.a.IsDomainFrozen(domain)
-}
-
 func (at *AggregatorRoTx) CommitmentDomains() []kv.Domain {
 	return at.a.CommitmentDomains()
 }
@@ -2209,7 +2141,7 @@ func (a *Aggregator) FirstTxNumOfStep(step kv.Step) uint64 { // could have some 
 
 func (a *Aggregator) alignedDomain(id kv.Domain) bool {
 	d := a.d[id]
-	if d == nil || !d.Enabled || a.unalignedDomain[id] || a.isDomainFrozen(id) {
+	if d == nil || !d.Enabled || a.unalignedDomain[id] {
 		return false
 	}
 	return id != kv.CommitmentDomain && id != kv.CommitmentBinDomain || id == a.CanonicalCommitmentDomain()
@@ -2422,7 +2354,7 @@ func (at *AggregatorRoTx) findMergeRange(maxEndTxNum, stepSize, stepsInFrozenFil
 
 	r := &Ranges{}
 	// Account/storage must stay range-aligned with commitment whenever referencing is active.
-	commitmentMergeReferencing := !at.a.isDomainFrozen(kv.CommitmentDomain) && !at.a.CommitmentDomainStopped(kv.CommitmentDomain) &&
+	commitmentMergeReferencing := !at.a.CommitmentDomainStopped(kv.CommitmentDomain) &&
 		(at.a.referencesInCommitmentBranches() || at.commitmentVisibleFilesReferenced())
 	if commitmentMergeReferencing {
 		lmrAcc := at.d[kv.AccountsDomain].files.LatestMergedRange(stepSize)
@@ -2437,7 +2369,7 @@ func (at *AggregatorRoTx) findMergeRange(maxEndTxNum, stepSize, stepsInFrozenFil
 		}
 	}
 	for id, d := range at.d {
-		if d == nil || !d.d.Enabled || at.a.isDomainFrozen(kv.Domain(id)) || at.a.CommitmentDomainStopped(kv.Domain(id)) {
+		if d == nil || !d.d.Enabled || at.a.CommitmentDomainStopped(kv.Domain(id)) {
 			continue
 		}
 		r.domain[id] = d.findMergeRange(maxEndTxNum, domainMaxSpan, maxSpan)
@@ -2529,7 +2461,7 @@ func (at *AggregatorRoTx) mergeFiles(ctx context.Context, files *visibleFilesFor
 	accStorageMerged := new(sync.WaitGroup)
 
 	for id := range at.d {
-		if at.d[id] == nil || !at.d[id].d.Enabled || at.a.isDomainFrozen(kv.Domain(id)) || at.a.CommitmentDomainStopped(kv.Domain(id)) {
+		if at.d[id] == nil || !at.d[id].d.Enabled || at.a.CommitmentDomainStopped(kv.Domain(id)) {
 			continue
 		}
 		if !r.domain[id].any() {
@@ -2752,7 +2684,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 			lastIdInDB(db, a.d[kv.CodeDomain]),
 			lastIdInDB(db, a.d[kv.StorageDomain]))
 		for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-			if a.d[domain] != nil && !a.isDomainFrozen(domain) && !a.CommitmentDomainStopped(domain) {
+			if a.d[domain] != nil && !a.CommitmentDomainStopped(domain) {
 				lastInDB = max(lastInDB, lastIdInDB(db, a.d[domain]))
 			}
 		}
@@ -2830,7 +2762,7 @@ func (a *Aggregator) buildFilesInBackground(db kv.RoDB, toTxNum uint64, doMerge 
 		vis := a.visible.Load()
 		for _, domain := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
 			d := a.d[domain]
-			if d == nil || !d.Enabled || vis.d[domain] == nil || a.isDomainFrozen(domain) || a.CommitmentDomainStopped(domain) {
+			if d == nil || !d.Enabled || vis.d[domain] == nil || a.CommitmentDomainStopped(domain) {
 				continue
 			}
 			if end := vis.d[domain].files.EndTxNum(); end > 0 {
@@ -3449,9 +3381,6 @@ func (at *AggregatorRoTx) Unwind(ctx context.Context, tx kv.RwTx, txNumUnwindTo 
 	for idx, d := range at.d {
 		if d == nil {
 			continue
-		}
-		if frozenAt, frozen := at.a.IsDomainFrozen(kv.Domain(idx)); frozen && txNumUnwindTo < frozenAt {
-			return fmt.Errorf("unwind to txnum %d would cross frozen domain %s at txnum %d", txNumUnwindTo, kv.Domain(idx), frozenAt)
 		}
 		var expandBranch func([]byte, branch.BranchData, uint64, uint64) (branch.BranchData, error)
 		if kv.Domain(idx) == kv.CommitmentDomain {

@@ -142,6 +142,12 @@ func RunExportPBT(ctx context.Context, tx kv.TemporalTx, headerAt func(uint64) (
 }
 
 func runExportPBTWithTxNumReader(ctx context.Context, tx kv.TemporalTx, txNums rawdbv3.TxNumsReader, headerAt func(uint64) (*types.Header, error), outDir string, logger log.Logger, beforeReadback func(string) error) error {
+	backupDir := filepath.Join(outDir, pbtBackupDirName)
+	if _, err := os.Lstat(backupDir); err == nil {
+		return fmt.Errorf("export-pbt: publication active or interrupted at %s: %w", backupDir, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	pin, err := sharedExportPinWithTxNumReader(ctx, tx, headerAt, txNums, logger)
 	if err != nil {
 		return err

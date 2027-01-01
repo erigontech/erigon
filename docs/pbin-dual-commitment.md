@@ -9,8 +9,7 @@ The binary-only mode uses the existing commitment domain with the binary algorit
 `canonicalCommitmentDomain` in `execution/stagedsync/committer.go` selects the block's canonical
 domain from the chain schedule. It does not use the process-global variant flag. Before
 `binaryTrieTime`, hex is canonical and binary is shadow. At and after that time, binary is
-canonical and hex is shadow. A frozen hex domain remains readable but rejects writes and folds
-below its recorded freeze point.
+canonical and hex is shadow. A stopped hex domain remains readable for its retained history.
 
 `NewSharedDomains` in `db/state/execctx/domain_shared.go` constructs the dual pair as
 `VariantCommitmentV3` plus `VariantBinPatriciaTrie`. When it opens a hex+bin datadir,
@@ -69,15 +68,15 @@ Use `--keep-hex` for a hex+bin output; omit it for a post-fork bin-only output. 
 records the execution-committed bin root and conversion point, and validates the output before
 writing its settings.
 
-`erigondb.toml` records `trie_variant`, `trie_hash`, and per-domain freeze state. Changing the
+`erigondb.toml` records `trie_variant` and `trie_hash`. Changing the
 embedding or selected binary hash suite requires running `commitment convert-pbt` into a fresh
 binary datadir.
 
-## Frozen domains and RPC
+## Stopped domains and RPC
 
 No command freezes a commitment domain: the hex shadow stops on its own, as described above.
-If `erigondb.toml` already records `frozen_at_txnum` for a commitment domain, the node keeps that
-protection: it refuses writes to the domain and any unwind below the recorded transaction.
+If an earlier experimental build wrote `frozen_at_txnum`, rebuild the datadir or convert it
+into a fresh output datadir before use. Automatic stopped-domain markers remain supported.
 
 `debug_shadowStateRoot` reports the non-canonical root stored by
 `rawdb.WriteShadowStateRoot`. `debug_executionWitness` serves the requested trie through
@@ -85,7 +84,7 @@ protection: it refuses writes to the domain and any unwind below the recorded tr
 the trie canonical at the block, while `trie="mpt"` selects the v3 hex domain and `trie="pbt"`
 selects the binary domain. `witnessAnchorForBlock` uses the header root for the canonical trie and
 the shadow root for the other trie, and `checkWitnessAvailability` refuses missing, stopped,
-frozen, or pruned history without falling back to the other domain. The PBT response is verified
+or pruned history without falling back to the other domain. The PBT response is verified
 by `verifyPBinWitnessAgainstBlock` before it is served or cached. `eth_getProof` and
 `eth_getWitness` remain MPT-only through `APIImpl.getProof` and `APIImpl.GetWitness`: they serve
 pre-fork blocks when v3-hex history is retained, and refuse blocks whose canonical trie is binary.

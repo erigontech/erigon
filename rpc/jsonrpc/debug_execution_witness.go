@@ -1292,20 +1292,7 @@ func (api *DebugAPIImpl) checkWitnessAvailability(ctx context.Context, tx kv.Tem
 			return witnessAvailability{}, err
 		}
 	}
-	lifecycle, hasLifecycle := agg.(interface {
-		IsDomainFrozen(kv.Domain) (uint64, bool)
-		CommitmentDomainStopped(kv.Domain) bool
-	})
-	frozenAt, frozen := uint64(0), false
-	if hasLifecycle {
-		frozenAt, frozen = lifecycle.IsDomainFrozen(domain)
-	}
-	if settingsFrozenAt, settingsFrozen := settings.FrozenAt(domain); settingsFrozen {
-		frozenAt, frozen = settingsFrozenAt, true
-	}
-	if frozen && frozenAt < parentTxNum {
-		return witnessAvailability{}, fmt.Errorf("%s commitment is frozen before parent block %d at txnum %d", trieName, info.ParentNum, frozenAt)
-	}
+	lifecycle, hasLifecycle := agg.(interface{ CommitmentDomainStopped(kv.Domain) bool })
 	stopped, err := rawdb.ReadCommitmentDomainStopped(tx, domain)
 	if err != nil {
 		return witnessAvailability{}, err

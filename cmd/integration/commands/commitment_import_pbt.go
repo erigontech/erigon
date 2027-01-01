@@ -53,8 +53,6 @@ import (
 	"github.com/erigontech/erigon/node/debug"
 )
 
-const pbtImportStagePrefix = ".import-pbt-"
-
 var importPBTSnapshot string
 
 type pbtImportMeta struct {
@@ -110,6 +108,9 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 		return err
 	}
 	defer unlock()
+	if err := removePBTStagingDirs(dirs.Snap); err != nil {
+		return fmt.Errorf("commitment import-pbt: remove stale staging: %w", err)
+	}
 	meta, err := readPBTImportMeta(snapshotPath)
 	if err != nil {
 		return err
@@ -188,9 +189,6 @@ func importPBTWithHooks(ctx context.Context, dataDir, snapshotPath, chainName st
 	}
 	if settings.TrieVariantName() != dbstate.TrieVariantHex {
 		return fmt.Errorf("commitment import-pbt: target must be hex-only, got %s", settings.TrieVariantName())
-	}
-	if frozenAt, frozen := settings.FrozenAt(kv.CommitmentDomain); frozen {
-		return fmt.Errorf("commitment import-pbt: target domain %s is frozen at txNum %d", kv.CommitmentDomain, frozenAt)
 	}
 	if marker == nil {
 		if err := validatePBTImportNoBinFiles(dirs); err != nil {
@@ -688,7 +686,6 @@ func recoverPBTImportSettings(dirs datadir.Dirs, current *dbstate.ErigonDBSettin
 			StepSize:                       current.StepSize,
 			StepsInFrozenFile:              current.StepsInFrozenFile,
 			ReferencesInCommitmentBranches: current.ReferencesInCommitmentBranches,
-			FrozenAtTxNum:                  current.FrozenAtTxNum,
 			TrieVariant:                    &variant,
 		}
 	}

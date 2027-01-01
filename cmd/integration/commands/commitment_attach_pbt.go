@@ -65,7 +65,6 @@ type pbtAttachHooks struct {
 	step       func(string) error
 	genesis    func(context.Context, datadir.Dirs, datadir.Dirs, log.Logger) error
 	hexRoot    func(context.Context, datadir.Dirs, *dbstate.ErigonDBSettings, uint64, uint64, log.Logger) (common.Hash, bool, error)
-	afterCopy  func() error
 	skipVerify bool
 	workers    int
 }
@@ -158,6 +157,9 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 		return err
 	} else if nested {
 		return fmt.Errorf("commitment attach-pbt: published datadir %s overlaps node datadir %s", publishedDirs.DataDir, nodeDirs.DataDir)
+	}
+	if err := removePBTStagingDirs(nodeDirs.Snap); err != nil {
+		return fmt.Errorf("commitment attach-pbt: remove stale staging: %w", err)
 	}
 	publishedSettings, err := dbstate.ReadErigonDBSettings(publishedDirs)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -373,7 +375,6 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 		StepSize:                       publishedSettings.StepSize,
 		StepsInFrozenFile:              publishedSettings.StepsInFrozenFile,
 		ReferencesInCommitmentBranches: &refs,
-		FrozenAtTxNum:                  publishedSettings.FrozenAtTxNum,
 		TrieVariant:                    &variant,
 		TrieHash:                       &hash,
 		ConversionBlockNum:             &blockNum,
@@ -394,19 +395,7 @@ func attachPBTWithHooks(ctx context.Context, nodePath, publishedPath, chainName 
 	if err := hooks.step("marker"); err != nil {
 		return err
 	}
-	if err := adoptPBTFilesWithValidation(ctx, nodeDirs, publishedDirs, publishedSettings.StepSize, txNum, &manifest, manifestDigest, hooks.workers, hooks.skipVerify, logger); err != nil {
-		return err
-	}
-	if hooks.afterCopy != nil {
-		if err := hooks.afterCopy(); err != nil {
-			return err
-		}
-	}
-	if err := validatePBTAttachManifestFiles(ctx, manifest, nodeDirs, hooks.workers, hooks.skipVerify, logger, "attach destination manifest digest"); err != nil {
-		cleanupErr := removePBTAdoptedManifestFiles(nodeDirs)
-		if cleanupErr != nil {
-			return errors.Join(err, cleanupErr)
-		}
+	if err := adoptPBTFilesWithValidation(ctx, nodeDirs, publishedDirs, publishedSettings.StepSize, txNum, manifest, manifestDigest, hooks.workers, hooks.skipVerify, logger); err != nil {
 		return err
 	}
 	if err := hooks.step("swap"); err != nil {
@@ -499,17 +488,6 @@ func validatePBTAttachManifestFiles(ctx context.Context, manifest dbstate.PBTMan
 	})
 	progress.Done()
 	return err
-}
-
-func removePBTAdoptedManifestFiles(dirs datadir.Dirs) error {
-	if err := removePBTFiles(dirs, pbtAttachAdoptsFile); err != nil {
-		return err
-	}
-	path := filepath.Join(dirs.Snap, "pbt-manifest.toml")
-	if err := removePBTPath(path); err != nil {
-		return err
-	}
-	return fsyncPBTDirs(map[string]struct{}{dirs.Snap: {}})
 }
 
 func pbtAttachBlockEnd(ctx context.Context, dirs datadir.Dirs, blockNum, txNum uint64) (common.Hash, common.Hash, bool, bool, uint64, error) {
@@ -1070,7 +1048,7 @@ func pbtAttachFirstStepPastPoint(files []pbtAttachFile, stepSize, endTxNum uint6
 	return first, found
 }
 
-func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint64, manifest *dbstate.PBTManifest, expectedManifestDigest string, workers int, skipVerify bool, logger log.Logger) error {
+func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs datadir.Dirs, stepSize, endTxNum uint64, manifest dbstate.PBTManifest, expectedManifestDigest string, workers int, skipVerify bool, logger log.Logger) error {
 	publishedFiles, err := pbtAttachFiles(publishedDirs)
 	if err != nil {
 		return err
@@ -1079,7 +1057,7 @@ func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs da
 	if len(publishedFiles) == 0 {
 		return errors.New("commitment attach-pbt: published file list is empty")
 	}
-	stageRoot, err := os.MkdirTemp(nodeDirs.Snap, ".attach-pbt-")
+	stageRoot, err := os.MkdirTemp(nodeDirs.Snap, pbtAttachStagePrefix)
 	if err != nil {
 		return err
 	}
@@ -1096,17 +1074,7 @@ func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs da
 			adoptable++
 		}
 	}
-	manifestSrc := filepath.Join(publishedDirs.Snap, "pbt-manifest.toml")
-	_, manifestErr := os.Stat(manifestSrc)
-	if manifestErr != nil && !errors.Is(manifestErr, fs.ErrNotExist) {
-		return manifestErr
-	}
-	if manifest != nil && manifestErr != nil {
-		return errors.New("commitment attach-pbt: published pbt-manifest.toml disappeared during adoption")
-	}
-	if manifestErr == nil {
-		adoptable++
-	}
+	adoptable++
 	progress := dbstate.NewPBTProgress(dbstate.PBTProgressConfig{Phase: "attach adopt", Total: adoptable, TempDir: nodeDirs.Tmp})
 	defer progress.Done()
 	for _, file := range publishedFiles {
@@ -1134,30 +1102,22 @@ func adoptPBTFilesWithValidation(ctx context.Context, nodeDirs, publishedDirs da
 		progress.Add(1)
 		touched[filepath.Dir(dst)] = struct{}{}
 	}
-	if manifestErr == nil {
-		manifestDst := filepath.Join(stageDirs.Snap, "pbt-manifest.toml")
-		if err := linkOrCopyPBTFile(manifestSrc, manifestDst); err != nil {
-			return err
-		}
-		stagedPaths = append(stagedPaths, "pbt-manifest.toml")
-		touched[filepath.Dir(manifestDst)] = struct{}{}
-		progress.Add(1)
-	}
-	if err := verifyPBTAdoptionStaging(stageDirs.Snap, stagedPaths); err != nil {
+	manifestDst := filepath.Join(stageDirs.Snap, "pbt-manifest.toml")
+	if err := linkOrCopyPBTFile(filepath.Join(publishedDirs.Snap, "pbt-manifest.toml"), manifestDst); err != nil {
 		return err
 	}
-	if manifest != nil {
-		stagedManifestPath := filepath.Join(stageDirs.Snap, "pbt-manifest.toml")
-		stagedManifestDigest, err := dbstate.PBTManifestDigest(stagedManifestPath)
-		if err != nil {
-			return fmt.Errorf("commitment attach-pbt: staged manifest digest: %w", err)
-		}
-		if expectedManifestDigest != "" && stagedManifestDigest != expectedManifestDigest {
-			return fmt.Errorf("commitment attach-pbt: staged manifest digest %s differs from marker digest %s", stagedManifestDigest, expectedManifestDigest)
-		}
-		if err := validatePBTAttachManifestFiles(ctx, *manifest, stageDirs, workers, skipVerify, logger, "attach staged manifest digest"); err != nil {
-			return err
-		}
+	stagedPaths = append(stagedPaths, "pbt-manifest.toml")
+	touched[filepath.Dir(manifestDst)] = struct{}{}
+	progress.Add(1)
+	stagedManifestDigest, err := dbstate.PBTManifestDigest(manifestDst)
+	if err != nil {
+		return fmt.Errorf("commitment attach-pbt: staged manifest digest: %w", err)
+	}
+	if stagedManifestDigest != expectedManifestDigest {
+		return fmt.Errorf("commitment attach-pbt: staged manifest digest %s differs from marker digest %s", stagedManifestDigest, expectedManifestDigest)
+	}
+	if err := validatePBTAttachManifestFiles(ctx, manifest, stageDirs, workers, skipVerify, logger, "attach staged manifest digest"); err != nil {
+		return err
 	}
 	if err := fsyncPBTDirs(touched); err != nil {
 		return err
@@ -1214,27 +1174,6 @@ func verifyPBTAdoptionRenames(stageRoot string, targetDirs map[string]struct{}) 
 		}
 		if err := dir.RemoveFile(probePath); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-func verifyPBTAdoptionStaging(root string, paths []string) error {
-	if len(paths) == 0 {
-		return errors.New("commitment attach-pbt: staged file list is empty")
-	}
-	seen := make(map[string]struct{}, len(paths))
-	for _, rel := range paths {
-		if _, ok := seen[rel]; ok {
-			return fmt.Errorf("commitment attach-pbt: staged file %s is listed more than once", rel)
-		}
-		seen[rel] = struct{}{}
-		info, err := os.Stat(filepath.Join(root, rel))
-		if err != nil {
-			return fmt.Errorf("commitment attach-pbt: staged file %s: %w", rel, err)
-		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("commitment attach-pbt: staged path %s is not a regular file", rel)
 		}
 	}
 	return nil

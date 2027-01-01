@@ -86,10 +86,6 @@ func TestPBinDualCommitmentReplayGenesis(t *testing.T) {
 			var target []kv.Domain
 			if domain == kv.CommitmentBinDomain {
 				target = append(target, domain)
-				settings, err := dbstate.ResolveErigonDBSettings(replayDirs, log.New(), false)
-				require.NoError(t, err)
-				settings.FrozenAtTxNum = map[string]uint64{kv.CommitmentDomain.String(): 10}
-				require.NoError(t, dbstate.WriteErigonDBSettings(replayDirs, settings))
 			}
 			called := false
 			root, err := replay.ComputeCustomCommitmentFromStateHistory(t.Context(), tx, 0, func(_ context.Context, _ kv.TemporalTx, sd *execctx.SharedDomains) ([]byte, error) {
@@ -109,13 +105,7 @@ func TestPBinDualCommitmentReplayGenesis(t *testing.T) {
 			entries, err := os.ReadDir(replayDirs.Tmp)
 			require.NoError(t, err)
 			require.Empty(t, entries)
-			if domain == kv.CommitmentBinDomain {
-				settings, err := dbstate.ReadErigonDBSettings(replayDirs)
-				require.NoError(t, err)
-				frozenAt, frozen := settings.FrozenAt(kv.CommitmentDomain)
-				require.True(t, frozen)
-				require.Equal(t, uint64(10), frozenAt)
-			} else {
+			if domain != kv.CommitmentBinDomain {
 				_, err := dbstate.ReadErigonDBSettings(replayDirs)
 				require.ErrorIs(t, err, os.ErrNotExist)
 			}

@@ -318,117 +318,66 @@ func TestPBinStoppedShadowDoesNotMerge(t *testing.T) {
 	require.True(t, merges.domain[kv.AccountsDomain].values.needMerge)
 }
 
-func TestPBinFrozenHexReferencesSurviveStateMerge(t *testing.T) {
-	for _, stopped := range []bool{false, true} {
-		t.Run(map[bool]string{false: "frozen", true: "stopped"}[stopped], func(t *testing.T) {
-			db, agg := pbinDualAggregator(t)
-			agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
-			dirs := agg.Dirs()
-			generateStateFiles(t, dirs, []testFileRange{{0, 2}})
-			generateCommitmentFile(t, dirs, []testFileRange{{0, 2}})
-			generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 2}, {2, 4}})
-			account := bytes.Repeat([]byte{1}, 20)
-			storage := bytes.Repeat([]byte{2}, 52)
-			for name, key := range map[string][]byte{"accounts": account, "storage": storage} {
-				c, err := seg.NewCompressor(t.Context(), t.Name(), filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"), dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
-				require.NoError(t, err)
-				t.Cleanup(c.Close)
-				require.NoError(t, c.AddWord(key))
-				require.NoError(t, c.AddWord([]byte{3}))
-				require.NoError(t, c.Compress())
-				c.Close()
-			}
-			require.NoError(t, agg.OpenFolder(db))
-			if stopped {
-				agg.StopCommitmentDomain(kv.CommitmentDomain)
-			} else {
-				variant := TrieVariantHexBin
-				require.NoError(t, WriteErigonDBSettings(dirs, &ErigonDBSettings{TrieVariant: &variant}))
-				require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, 2*alignStepSize-1))
-			}
-			branch := v2branch.BranchData{0, 1, 0, 1, 6, 1, 0, 1, 0}
-			expected, err := branch.ReplacePlainKeys(nil, func(_ []byte, isStorage bool) ([]byte, error) {
-				if isStorage {
-					return storage, nil
-				}
-				return account, nil
-			})
-			require.NoError(t, err)
-			before := agg.BeginFilesRo()
-			require.EqualValues(t, 2*alignStepSize, before.TxNumsInFiles(kv.StateDomains(kv.CommitmentDomain)...))
-			expanded, err := before.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
-			require.NoError(t, err)
-			require.Equal(t, expected, expanded)
-			before.Close()
-
-			generateStateFiles(t, dirs, []testFileRange{{0, 4}})
-			require.NoError(t, agg.OpenFolder(db))
-			after := agg.BeginFilesRo()
-			defer after.Close()
-			require.EqualValues(t, 4*alignStepSize, after.d[kv.AccountsDomain].files.EndTxNum())
-			require.Len(t, after.d[kv.AccountsDomain].files, 1)
-			require.EqualValues(t, 2*alignStepSize, after.d[kv.CommitmentDomain].files.EndTxNum())
-			expanded, err = after.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
-			require.NoError(t, err)
-			require.Equal(t, expected, expanded)
-
-			agg.cleanAfterMerge(nil)
-			for _, name := range []string{"accounts", "storage"} {
-				require.FileExists(t, filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"))
-			}
-			if stopped {
-				generateCommitmentFile(t, dirs, []testFileRange{{0, 4}})
-				require.NoError(t, agg.OpenFolder(db))
-				agg.cleanAfterMerge(nil)
-				agg.cleanAfterMerge(nil)
-				expanded, err = after.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
-				require.NoError(t, err)
-				require.Equal(t, expected, expanded)
-				after.Close()
-				for _, name := range []string{"accounts", "storage"} {
-					_, err = os.Stat(filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"))
-					require.ErrorIs(t, err, os.ErrNotExist)
-				}
-			} else {
-				after.Close()
-				cfg := agg.d[kv.CommitmentBinDomain].DomainCfg
-				agg.Close()
-				reopened := NewTest(dirs).StepSize(alignStepSize).Logger(log.New()).MustOpen(t.Context())
-				t.Cleanup(reopened.Close)
-				require.NoError(t, reopened.RegisterDomain(cfg, reopened.savedSalt, dirs, log.New()))
-				reopened.EnableDomain(kv.CommitmentBinDomain)
-				reopened.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
-				require.NoError(t, reopened.OpenFolder(db))
-				frozenAt, frozen := reopened.IsDomainFrozen(kv.CommitmentDomain)
-				require.True(t, frozen)
-				require.EqualValues(t, 2*alignStepSize-1, frozenAt)
-				restored := reopened.BeginFilesRo()
-				defer restored.Close()
-				expanded, err = restored.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
-				require.NoError(t, err)
-				require.Equal(t, expected, expanded)
-			}
-		})
-	}
-}
-
-func TestPBinFrozenPlainHexDoesNotRetainStateFiles(t *testing.T) {
+func TestPBinStoppedHexReferencesSurviveStateMerge(t *testing.T) {
 	db, agg := pbinDualAggregator(t)
 	agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
 	dirs := agg.Dirs()
-	generateStateFiles(t, dirs, []testFileRange{{0, 1}})
-	generateCommitmentFile(t, dirs, []testFileRange{{0, 1}})
-	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 1}, {1, 2}})
-	require.NoError(t, agg.OpenFolder(db))
-	before := agg.BeginFilesRo()
-	require.EqualValues(t, alignStepSize, before.TxNumsInFiles(kv.StateDomains(kv.CommitmentBinDomain)...))
-	before.Close()
-	agg.setFrozenAtTxNums(map[string]uint64{kv.CommitmentDomain.String(): alignStepSize - 1})
 	generateStateFiles(t, dirs, []testFileRange{{0, 2}})
+	generateCommitmentFile(t, dirs, []testFileRange{{0, 2}})
+	generateDomainFiles(t, "commitment-bin", dirs, []testFileRange{{0, 2}, {2, 4}})
+	account := bytes.Repeat([]byte{1}, 20)
+	storage := bytes.Repeat([]byte{2}, 52)
+	for name, key := range map[string][]byte{"accounts": account, "storage": storage} {
+		c, err := seg.NewCompressor(t.Context(), t.Name(), filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"), dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+		require.NoError(t, err)
+		t.Cleanup(c.Close)
+		require.NoError(t, c.AddWord(key))
+		require.NoError(t, c.AddWord([]byte{3}))
+		require.NoError(t, c.Compress())
+		c.Close()
+	}
 	require.NoError(t, agg.OpenFolder(db))
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+	branch := v2branch.BranchData{0, 1, 0, 1, 6, 1, 0, 1, 0}
+	expected, err := branch.ReplacePlainKeys(nil, func(_ []byte, isStorage bool) ([]byte, error) {
+		if isStorage {
+			return storage, nil
+		}
+		return account, nil
+	})
+	require.NoError(t, err)
+	before := agg.BeginFilesRo()
+	require.EqualValues(t, 2*alignStepSize, before.TxNumsInFiles(kv.StateDomains(kv.CommitmentDomain)...))
+	expanded, err := before.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
+	require.NoError(t, err)
+	require.Equal(t, expected, expanded)
+	before.Close()
+
+	generateStateFiles(t, dirs, []testFileRange{{0, 4}})
+	require.NoError(t, agg.OpenFolder(db))
+	after := agg.BeginFilesRo()
+	defer after.Close()
+	require.EqualValues(t, 4*alignStepSize, after.d[kv.AccountsDomain].files.EndTxNum())
+	require.Len(t, after.d[kv.AccountsDomain].files, 1)
+	require.EqualValues(t, 2*alignStepSize, after.d[kv.CommitmentDomain].files.EndTxNum())
+	expanded, err = after.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
+	require.NoError(t, err)
+	require.Equal(t, expected, expanded)
+
 	agg.cleanAfterMerge(nil)
 	for _, name := range []string{"accounts", "storage"} {
-		_, err := os.Stat(filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-1.kv"))
+		require.FileExists(t, filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"))
+	}
+	generateCommitmentFile(t, dirs, []testFileRange{{0, 4}})
+	require.NoError(t, agg.OpenFolder(db))
+	agg.cleanAfterMerge(nil)
+	agg.cleanAfterMerge(nil)
+	expanded, err = after.replaceShortenedKeysInBranch([]byte{1}, branch, 0, 2*alignStepSize)
+	require.NoError(t, err)
+	require.Equal(t, expected, expanded)
+	after.Close()
+	for _, name := range []string{"accounts", "storage"} {
+		_, err = os.Stat(filepath.Join(dirs.SnapDomain, "v1.0-"+name+".0-2.kv"))
 		require.ErrorIs(t, err, os.ErrNotExist)
 	}
 }
@@ -454,7 +403,7 @@ func TestPBinDisabledDependenciesDoNotRetainFiles(t *testing.T) {
 }
 
 func TestPBinPrunePreservesCommitmentWithoutSnapshots(t *testing.T) {
-	for _, lifecycle := range []string{"frozen", "stopped", "live"} {
+	for _, lifecycle := range []string{"stopped", "live"} {
 		t.Run(lifecycle, func(t *testing.T) {
 			db, agg := pbinDualAggregator(t)
 			agg.SetCanonicalCommitmentDomain(kv.CommitmentBinDomain)
@@ -469,10 +418,7 @@ func TestPBinPrunePreservesCommitmentWithoutSnapshots(t *testing.T) {
 				return writer.Flush(t.Context(), tx)
 			}))
 			before.Close()
-			switch lifecycle {
-			case "frozen":
-				agg.setFrozenAtTxNums(map[string]uint64{kv.CommitmentDomain.String(): 1})
-			case "stopped":
+			if lifecycle == "stopped" {
 				agg.StopCommitmentDomain(kv.CommitmentDomain)
 			}
 			generateStateFiles(t, agg.Dirs(), []testFileRange{{0, 2}})

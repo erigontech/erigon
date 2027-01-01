@@ -179,95 +179,38 @@ func TestStepRebaseKeepBlocksFailsWithoutChaindata(t *testing.T) {
 
 func TestStepRebaseKeepsDatadirSettings(t *testing.T) {
 	commitmentflags.Restore(t)
-	for _, tc := range []struct {
-		name   string
-		frozen bool
-	}{
-		{name: "frozen", frozen: true},
-		{name: "unfrozen"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logger := log.New()
-			dirs := datadir.New(t.TempDir())
-			refs := false
-			variant := state.TrieVariantHexBin
-			hash := commitment.PBinHashBlake3
-			conversionBlock, conversionTxNum := uint64(5), uint64(37)
-			want := state.ErigonDBSettings{
-				StepSize:                       16,
-				StepsInFrozenFile:              4,
-				ReferencesInCommitmentBranches: &refs,
-				TrieVariant:                    &variant,
-				TrieHash:                       &hash,
-				ConversionBlockNum:             &conversionBlock,
-				ConversionTxNum:                &conversionTxNum,
-			}
-			if tc.frozen {
-				want.FrozenAtTxNum = map[string]uint64{kv.CommitmentDomain.String(): 64}
-			}
-			require.NoError(t, state.WriteErigonDBSettings(dirs, &want))
-			settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
-			require.NoError(t, err)
-			plan, err := buildStepRebasePlan(dirs, settings, 8, false, 0, nil, nil, logger)
-			if tc.frozen {
-				require.ErrorContains(t, err, "commitment domain is frozen")
-				return
-			}
-			require.NoError(t, err)
-			require.NoError(t, applyStepRebasePlan(context.Background(), dirs, plan, logger))
-			rebased, err := state.ReadErigonDBSettings(dirs)
-			require.NoError(t, err)
-			want.StepSize = 8
-			want.StepsInFrozenFile = 8
-			require.Equal(t, want, *rebased)
-		})
-	}
-}
-
-func TestStepRebaseApplyRefusesNewFrozenCommitment(t *testing.T) {
-	commitmentflags.Restore(t)
 	logger := log.New()
 	dirs := datadir.New(t.TempDir())
 	refs := false
 	variant := state.TrieVariantHexBin
 	hash := commitment.PBinHashBlake3
+	conversionBlock, conversionTxNum := uint64(5), uint64(37)
 	require.NoError(t, state.WriteErigonDBSettings(dirs, &state.ErigonDBSettings{
 		StepSize:                       16,
 		StepsInFrozenFile:              4,
 		ReferencesInCommitmentBranches: &refs,
 		TrieVariant:                    &variant,
 		TrieHash:                       &hash,
+		ConversionBlockNum:             &conversionBlock,
+		ConversionTxNum:                &conversionTxNum,
 	}))
-	_, err := state.GetStateIndicesSalt(dirs, true, logger)
-	require.NoError(t, err)
-	writeTestChaindata(t, dirs)
-	oldFile := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-2.kv")
-	newFile := filepath.Join(dirs.SnapDomain, "v1.0-accounts.0-4.kv")
-	writeTestFile(t, oldFile)
 	settings, err := state.ResolveErigonDBSettings(dirs, logger, true)
 	require.NoError(t, err)
 	plan, err := buildStepRebasePlan(dirs, settings, 8, false, 0, nil, nil, logger)
 	require.NoError(t, err)
-	frozen := *settings
-	frozen.FrozenAtTxNum = map[string]uint64{kv.CommitmentDomain.String(): 64}
-	require.NoError(t, state.WriteErigonDBSettings(dirs, &frozen))
-
-	err = applyStepRebasePlan(context.Background(), dirs, plan, logger)
-	require.ErrorContains(t, err, "commitment domain is frozen")
-	require.FileExists(t, filepath.Join(dirs.Chaindata, "mdbx.dat"))
-	require.FileExists(t, oldFile)
-	require.NoFileExists(t, newFile)
-	tx, err := openTestChaindata(t, dirs).BeginRo(context.Background())
+	require.NoError(t, applyStepRebasePlan(context.Background(), dirs, plan, logger))
+	rebased, err := state.ReadErigonDBSettings(dirs)
 	require.NoError(t, err)
-	defer tx.Rollback()
-	headerVal, err := tx.GetOne(kv.Headers, []byte("header-key"))
-	require.NoError(t, err)
-	require.Equal(t, []byte("header-val"), headerVal)
-	untouched, err := state.ReadErigonDBSettings(dirs)
-	require.NoError(t, err)
-	_, ok := untouched.FrozenAt(kv.CommitmentDomain)
-	require.True(t, ok)
-	require.Equal(t, uint64(16), untouched.StepSize)
+	want := state.ErigonDBSettings{
+		StepSize:                       8,
+		StepsInFrozenFile:              8,
+		ReferencesInCommitmentBranches: &refs,
+		TrieVariant:                    &variant,
+		TrieHash:                       &hash,
+		ConversionBlockNum:             &conversionBlock,
+		ConversionTxNum:                &conversionTxNum,
+	}
+	require.Equal(t, want, *rebased)
 }
 
 func hexV3RebaseDirs(t *testing.T) datadir.Dirs {

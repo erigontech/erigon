@@ -64,6 +64,19 @@ func validatePBTAttachFiles(node, published datadir.Dirs, stepSize, endTxNum uin
 	return validatePBTAttachLayout(pbtAttachVisibleFiles(files), published, stepSize, endTxNum, false)
 }
 
+func adoptPBTFilesForTest(t *testing.T, node, published datadir.Dirs) {
+	t.Helper()
+	sources, err := pbtAttachManifestSources(published)
+	require.NoError(t, err)
+	manifest, err := state.BuildPBTManifest(t.Context(), state.PBTManifestPoint{TxNum: 7}, "", "", "", false, sources, 1, nil)
+	require.NoError(t, err)
+	manifestPath := filepath.Join(published.Snap, "pbt-manifest.toml")
+	require.NoError(t, state.WritePBTManifest(manifestPath, manifest))
+	digest, err := state.PBTManifestDigest(manifestPath)
+	require.NoError(t, err)
+	require.NoError(t, adoptPBTFilesWithValidation(t.Context(), node, published, 8, 7, manifest, digest, 1, false, log.Root()))
+}
+
 func TestValidatePBTAttachFilesRequiresBothCommitmentDomains(t *testing.T) {
 	node, published := newPBTAttachFileTrees(t, true)
 	require.NoError(t, validatePBTAttachFiles(node, published, 8, 7))
@@ -198,7 +211,7 @@ func TestAdoptPBTFilesRemovesSupersededNodeFiles(t *testing.T) {
 	for _, name := range superseded {
 		require.NoError(t, os.WriteFile(filepath.Join(node.SnapDomain, name), []byte("node"), 0o644))
 	}
-	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
+	adoptPBTFilesForTest(t, node, published)
 	for _, name := range superseded {
 		_, err := os.Stat(filepath.Join(node.SnapDomain, name))
 		require.ErrorIs(t, err, os.ErrNotExist, name)
@@ -212,7 +225,7 @@ func TestAdoptPBTFilesReplacesStateAndCommitmentFiles(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-receipt.2-3.v"), []byte("past"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapHistory, "v1.0-rcache.2-3.v"), []byte("past"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(node.SnapIdx, "v1.0-logtopics.2-3.ef"), []byte("past"), 0o644))
-	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
+	adoptPBTFilesForTest(t, node, published)
 	_, err := os.Stat(filepath.Join(node.SnapDomain, "v1.0-accounts.1-2.kv"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 	_, err = os.Stat(filepath.Join(node.SnapDomain, "v1.0-receipt.2-3.kv"))
@@ -505,7 +518,7 @@ func TestAttachPBTSkipVerifyChecksRootsButSkipsDigests(t *testing.T) {
 	}
 }
 
-func TestAttachPBTRemovesCorruptedCopiedFile(t *testing.T) {
+func TestAttachPBTStageFailureBeforeSwap(t *testing.T) {
 	configurePBTAttachTest(t, "")
 	source, published, _ := publishPBTTestSource(t)
 	setExecutionProgress(t, source.Chaindata, 1)
@@ -515,18 +528,24 @@ func TestAttachPBTRemovesCorruptedCopiedFile(t *testing.T) {
 	rel, err := filepath.Rel(publishedDirs.Snap, sourcePath)
 	require.NoError(t, err)
 	destinationPath := filepath.Join(sourceDirs.Snap, rel)
-	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, afterCopy: func() error {
-		data, err := os.ReadFile(destinationPath)
+	before, err := os.ReadFile(destinationPath)
+	require.NoError(t, err)
+	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, step: func(step string) error {
+		if step != "marker" {
+			return nil
+		}
+		data, err := os.ReadFile(sourcePath)
 		if err != nil {
 			return err
 		}
 		data[0] ^= 1
-		return os.WriteFile(destinationPath, data, 0o644)
+		return dir.WriteFileAtomic(sourcePath, data, 0o644)
 	}}
 	err = attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), hooks)
 	require.ErrorContains(t, err, "digest mismatch")
-	_, statErr := os.Stat(destinationPath)
-	require.ErrorIs(t, statErr, os.ErrNotExist)
+	after, readErr := os.ReadFile(destinationPath)
+	require.NoError(t, readErr)
+	require.Equal(t, before, after)
 }
 
 func pbtAttachManifestStateFile(t *testing.T, published string) string {
@@ -1007,7 +1026,7 @@ func TestAdoptPBTFilesKeepsTorrentSidecarsWithBytes(t *testing.T) {
 	require.NoError(t, os.WriteFile(orphan+".torrent", []byte("orphan torrent"), 0o644))
 	require.NoError(t, os.WriteFile(publishedFile, []byte("new"), 0o644))
 	require.NoError(t, os.WriteFile(publishedFile+".torrent", []byte("new torrent"), 0o644))
-	require.NoError(t, adoptPBTFilesWithValidation(context.Background(), node, published, 8, 7, nil, "", 0, true, log.Root()))
+	adoptPBTFilesForTest(t, node, published)
 	got, err := os.ReadFile(nodeFile)
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), got)
@@ -1048,6 +1067,23 @@ func TestAttachPBTRetryAfterEachInterruptedStep(t *testing.T) {
 	}
 }
 
+func TestAttachPBTRetryRemovesStaleStaging(t *testing.T) {
+	configurePBTAttachTest(t, "")
+	source, published, _ := publishPBTTestSource(t)
+	setExecutionProgress(t, source.Chaindata, 1)
+	stale := filepath.Join(source.Snap, ".attach-pbt-123", "snapshots", "domain", "v1.0-accounts.0-1.kv")
+	require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o755))
+	require.NoError(t, os.WriteFile(stale, []byte("stale attach staging"), 0o644))
+	backup := filepath.Join(source.Snap, ".import-pbt-backup")
+	require.NoError(t, os.MkdirAll(backup, 0o755))
+
+	require.NoError(t, attachPBTWithHooks(t.Context(), source.DataDir, published, "", log.New(), pbtAttachHooks{genesis: pbtAttachNoGenesis}))
+	stages, err := filepath.Glob(filepath.Join(source.Snap, ".attach-pbt-*"))
+	require.NoError(t, err)
+	require.Empty(t, stages)
+	require.DirExists(t, backup)
+}
+
 func interruptPBTAttach(t *testing.T, source pbtConversionSource, published, at string) {
 	t.Helper()
 	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, step: func(step string) error {
@@ -1063,7 +1099,10 @@ func TestAttachPBTRetryAfterPartialSwap(t *testing.T) {
 	configurePBTAttachTest(t, "")
 	source, published, _ := publishPBTTestSource(t)
 	setExecutionProgress(t, source.Chaindata, 1)
-	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, afterCopy: func() error {
+	hooks := pbtAttachHooks{genesis: pbtAttachNoGenesis, step: func(step string) error {
+		if step != "swap" {
+			return nil
+		}
 		files, err := pbtAttachFiles(datadir.Open(source.DataDir))
 		require.NoError(t, err)
 		for _, file := range files {
@@ -1082,12 +1121,11 @@ func TestAdoptPBTFilesRequiresManifestDuringSwap(t *testing.T) {
 	configurePBTAttachTest(t, "")
 	node, published, _ := publishPBTTestSource(t)
 	manifestPath := filepath.Join(datadir.Open(published).Snap, "pbt-manifest.toml")
-	manifest, err := state.ReadPBTManifest(manifestPath)
-	require.NoError(t, err)
 	require.NoError(t, dir.RemoveFile(manifestPath))
 	before := snapshotTree(t, node.DataDir)
-	err = adoptPBTFilesWithValidation(context.Background(), datadir.Open(node.DataDir), datadir.Open(published), 8, 7, &manifest, "", 1, false, log.New())
-	require.ErrorContains(t, err, "manifest.toml disappeared")
+	err := adoptPBTFilesWithValidation(context.Background(), datadir.Open(node.DataDir), datadir.Open(published), 8, 7, state.PBTManifest{}, "", 1, false, log.New())
+	require.ErrorIs(t, err, fs.ErrNotExist)
+	require.ErrorContains(t, err, manifestPath)
 	require.Equal(t, before, snapshotTree(t, node.DataDir))
 }
 

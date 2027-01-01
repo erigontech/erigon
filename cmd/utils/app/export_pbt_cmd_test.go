@@ -249,7 +249,9 @@ func TestRunExportPBTRefusesExistingPublishDir(t *testing.T) {
 	outDir := t.TempDir()
 	require.NoError(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()))
 	backupDir := filepath.Join(outDir, ".pbt-export-backup")
-	require.NoError(t, os.Mkdir(backupDir, 0o755))
+	require.ErrorContains(t, runExportPBTWithReadbackHook(t.Context(), tx, headerAt, outDir, log.New(), func(string) error {
+		return os.Mkdir(backupDir, 0o755)
+	}), backupDir)
 	kept := map[string]string{
 		filepath.Join(backupDir, pbtSnapshotFileName): "interrupted snapshot",
 		filepath.Join(outDir, pbtSnapshotFileName):    "healthy snapshot",
@@ -260,7 +262,10 @@ func TestRunExportPBTRefusesExistingPublishDir(t *testing.T) {
 		require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 	}
 	refuse := func() {
-		require.ErrorContains(t, RunExportPBT(t.Context(), tx, headerAt, outDir, log.New()), backupDir)
+		require.ErrorContains(t, RunExportPBT(t.Context(), tx, func(block uint64) (*types.Header, error) {
+			t.Error("header lookup ran with an existing publish backup")
+			return headerAt(block)
+		}, outDir, log.New()), backupDir)
 		for path, content := range kept {
 			got, err := os.ReadFile(path)
 			require.NoError(t, err)

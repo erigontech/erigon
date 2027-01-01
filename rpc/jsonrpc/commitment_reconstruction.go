@@ -49,10 +49,6 @@ type commitmentReconstructionAgg struct {
 	*dbstate.AggregatorRoTx
 }
 
-func (*commitmentReconstructionAgg) IsDomainFrozen(kv.Domain) (uint64, bool) {
-	return 0, false
-}
-
 func (*commitmentReconstructionAgg) CommitmentDomainStopped(kv.Domain) bool {
 	return false
 }

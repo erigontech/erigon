@@ -90,33 +90,18 @@ func TestMergePBinRangeRejectsUnalignedAndUntiledRanges(t *testing.T) {
 	})
 }
 
-func TestMergePBinRangeRejectsFrozenAndStoppedDomains(t *testing.T) {
-	for _, test := range []struct {
-		name   string
-		freeze bool
-	}{
-		{name: "frozen", freeze: true},
-		{name: "stopped"},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			selectPBinBinOnlyHash(t)
-			db, agg := pbinResumeDB(t, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
-			convertPBinAt(t, db, agg, pbinLeafStreamStepSize)
-			before := agg.BeginFilesRo()
-			beforePaths := before.Files(kv.CommitmentDomain).Fullpaths()
-			before.Close()
-			if test.freeze {
-				require.NoError(t, state.WriteErigonDBSettings(agg.Dirs(), &state.ErigonDBSettings{StepSize: pbinLeafStreamStepSize, StepsInFrozenFile: 64}))
-				require.NoError(t, agg.FreezeDomain(kv.CommitmentDomain, 1))
-			} else {
-				agg.StopCommitmentDomain(kv.CommitmentDomain)
-			}
-			require.Error(t, agg.MergePBinRange(t.Context(), kv.CommitmentDomain, 0, pbinLeafStreamStepSize))
-			after := agg.BeginFilesRo()
-			require.Equal(t, beforePaths, after.Files(kv.CommitmentDomain).Fullpaths())
-			after.Close()
-		})
-	}
+func TestMergePBinRangeRejectsStoppedDomain(t *testing.T) {
+	selectPBinBinOnlyHash(t)
+	db, agg := pbinResumeDB(t, []pbinLeafStreamAccount{{address: pbinLeafStreamAddress(0x11), nonce: 1, balance: 1}})
+	convertPBinAt(t, db, agg, pbinLeafStreamStepSize)
+	before := agg.BeginFilesRo()
+	beforePaths := before.Files(kv.CommitmentDomain).Fullpaths()
+	before.Close()
+	agg.StopCommitmentDomain(kv.CommitmentDomain)
+	require.Error(t, agg.MergePBinRange(t.Context(), kv.CommitmentDomain, 0, pbinLeafStreamStepSize))
+	after := agg.BeginFilesRo()
+	require.Equal(t, beforePaths, after.Files(kv.CommitmentDomain).Fullpaths())
+	after.Close()
 }
 
 func TestMergePBinRangeKeepsSingleCoveringFile(t *testing.T) {

@@ -26,7 +26,6 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/config3"
 	"github.com/erigontech/erigon/db/datadir"
-	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/state/statecfg"
 	"github.com/erigontech/erigon/internal/commitmenttest/commitmentflags"
 )
@@ -241,49 +240,6 @@ func TestReconcileTrieVariantBinRefusesV3Hex(t *testing.T) {
 	statecfg.ExperimentalCommitmentV3 = true
 	err := reconcileTrieVariant(&ErigonDBSettings{TrieVariant: &variant, ReferencesInCommitmentBranches: &refs}, log.New())
 	require.ErrorContains(t, err, "v3-hex")
-}
-
-func TestErigonDBSettingsFrozenCommitmentRoundTrip(t *testing.T) {
-	t.Parallel()
-	path := filepath.Join(t.TempDir(), "erigondb.toml")
-	variant := TrieVariantHexBin
-	hash := "blake3"
-	settings := &ErigonDBSettings{
-		StepSize:          100,
-		StepsInFrozenFile: 8,
-		TrieVariant:       &variant,
-		TrieHash:          &hash,
-		FrozenAtTxNum: map[string]uint64{
-			kv.CommitmentDomain.String():    120,
-			kv.CommitmentBinDomain.String(): 240,
-		},
-	}
-	require.NoError(t, writeErigonDBSettings(path, settings))
-
-	got, err := readErigonDBSettings(path)
-	require.NoError(t, err)
-	require.Equal(t, uint64(120), got.FrozenAtTxNum[kv.CommitmentDomain.String()])
-	require.Equal(t, uint64(240), got.FrozenAtTxNum[kv.CommitmentBinDomain.String()])
-	frozenAt, frozen := got.FrozenAt(kv.CommitmentDomain)
-	require.True(t, frozen)
-	require.Equal(t, uint64(120), frozenAt)
-}
-
-func TestErigonDBSettingsFrozenCommitmentSurvivesAggregatorOpen(t *testing.T) {
-	dirs := datadir.New(t.TempDir())
-	variant := TrieVariantHex
-	settings := &ErigonDBSettings{
-		StepSize:          config3.DefaultStepSize,
-		StepsInFrozenFile: config3.DefaultStepsInFrozenFile,
-		TrieVariant:       &variant,
-		FrozenAtTxNum:     map[string]uint64{kv.CommitmentDomain.String(): 16},
-	}
-	require.NoError(t, WriteErigonDBSettings(dirs, settings))
-
-	agg := openTestAggForRefs(t, dirs, settings)
-	frozenAt, frozen := agg.IsDomainFrozen(kv.CommitmentDomain)
-	require.True(t, frozen)
-	require.Equal(t, uint64(16), frozenAt)
 }
 
 func TestErigonDBSettingsAbsentFieldUnmarshalsNil(t *testing.T) {

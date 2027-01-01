@@ -36,11 +36,6 @@ func (a *Aggregator) StepAlignedEnd(stepSize uint64) (end, stoppedEnd uint64, er
 	if a.CommitmentDomainStopped(kv.CommitmentDomain) {
 		return 0, 0, fmt.Errorf("%s domain is stopped, its files cannot be merged apart from accounts and storage", kv.CommitmentDomain)
 	}
-	for _, d := range []kv.Domain{kv.CommitmentDomain, kv.CommitmentBinDomain} {
-		if a.isDomainFrozen(d) {
-			return 0, 0, fmt.Errorf("%s domain is frozen, its files cannot be merged", d)
-		}
-	}
 	dirty := a.DebugBeginDirtyFilesRo()
 	defer dirty.Close()
 	at := a.BeginFilesRo()

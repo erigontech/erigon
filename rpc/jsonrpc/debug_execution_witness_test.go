@@ -1064,7 +1064,6 @@ func TestWitnessStatelessVerifyOnlyRunsUnderAssert(t *testing.T) {
 	dbg.AssertEnabled = false
 	require.NoError(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root(), common.Hash{}))
 
-	t.Setenv("ERIGON_WITNESS_NO_VERIFY", "true")
 	dbg.AssertEnabled = true
 	require.Error(t, api.verifyWitnessStateless(ctx, tx, bad, block, fullEngine, block.Root(), common.Hash{}),
 		"under the gate the stateless replay rejects a wrong witness")

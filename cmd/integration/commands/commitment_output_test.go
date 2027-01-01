@@ -127,6 +127,21 @@ func TestLinkSnapshotsSkipsCommitmentStopMarker(t *testing.T) {
 	require.FileExists(t, marker)
 }
 
+func TestLinkSnapshotsSkipsPBTStagingDirectories(t *testing.T) {
+	src := sourceDatadirFixture(t)
+	for _, prefix := range []string{".attach-pbt-123", ".import-pbt-123"} {
+		stale := filepath.Join(src.Snap, prefix, "snapshots", "domain", "v1.0-accounts.0-1.kv")
+		require.NoError(t, os.MkdirAll(filepath.Dir(stale), 0o755))
+		require.NoError(t, os.WriteFile(stale, []byte(prefix), 0o644))
+	}
+	out := datadir.New(t.TempDir())
+	_, err := linkSnapshotsExceptCommitment(src.Snap, out.Snap)
+	require.NoError(t, err)
+	for _, prefix := range []string{".attach-pbt-123", ".import-pbt-123"} {
+		require.NoFileExists(t, filepath.Join(out.Snap, prefix, "snapshots", "domain", "v1.0-accounts.0-1.kv"))
+	}
+}
+
 func TestLinkSnapshotsKeepsLinksAndRefusesForeignFile(t *testing.T) {
 	src := sourceDatadirFixture(t)
 	out := datadir.New(t.TempDir())

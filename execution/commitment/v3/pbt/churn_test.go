@@ -339,11 +339,9 @@ func mergeChurnBatches() ([][]Op, []Op) {
 	}
 	balance := uint256.Int{}
 	update := []Op{
-		{Key: eip8297.TreeKeyAccount(addresses[0], eip8297.BasicDataLeafKey), merge: &feedMerge{kind: mergeBasicData, nonce: 7, balance: balance, codeHash: common.Hash{}}},
-		{Key: eip8297.TreeKeyAccount(addresses[0], eip8297.CodeHashLeafKey), merge: &feedMerge{kind: mergeCodeHash, codeHash: common.Hash{}}},
-		{Key: eip8297.TreeKeyAccount(addresses[1], eip8297.BasicDataLeafKey), merge: &feedMerge{kind: mergeBasicData, balance: balance, codeHash: common.Hash{}}},
-		{Key: eip8297.TreeKeyAccount(addresses[1], eip8297.CodeHashLeafKey), merge: &feedMerge{kind: mergeCodeHash, codeHash: common.Hash{}}},
-		{Key: eip8297.TreeKeyAccount(addresses[2], eip8297.CodeHashLeafKey), merge: &feedMerge{kind: mergeCodeHash, codeHash: common.Hash{}}},
+		{Key: eip8297.TreeKeyAccount(addresses[0], eip8297.BasicDataLeafKey), merge: &feedMerge{nonce: 7, balance: balance, codeHash: common.Hash{}}},
+		{Key: eip8297.TreeKeyAccount(addresses[1], eip8297.BasicDataLeafKey), merge: &feedMerge{balance: balance, codeHash: common.Hash{}}},
+		{Key: eip8297.TreeKeyAccount(addresses[2], eip8297.BasicDataLeafKey), merge: &feedMerge{balance: balance, codeHash: common.Hash{}}},
 	}
 	sort.Slice(update, func(i, j int) bool { return bytes.Compare(update[i].Key, update[j].Key) < 0 })
 	basic, err := eip8297.EncodeBasicData(7, &balance, 0)

@@ -352,6 +352,41 @@ func linkSnapshotsExceptCommitment(srcRoot, dstRoot string) (int, error) {
 	return linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot, false)
 }
 
+const (
+	pbtAttachStagePrefix = ".attach-pbt-"
+	pbtImportStagePrefix = ".import-pbt-"
+)
+
+func removePBTStagingDirs(root string) error {
+	entries, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		suffix, ok := strings.CutPrefix(name, pbtAttachStagePrefix)
+		if !ok {
+			suffix, ok = strings.CutPrefix(name, pbtImportStagePrefix)
+		}
+		if !ok {
+			continue
+		}
+		if _, err := strconv.ParseUint(suffix, 10, 32); err != nil {
+			continue
+		}
+		if err := dir.RemoveAll(filepath.Join(root, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt bool) (int, error) {
 	linked := 0
 	err := filepath.WalkDir(srcRoot, func(p string, d os.DirEntry, err error) error {
@@ -367,7 +402,7 @@ func linkSnapshotsExceptCommitmentWithSalt(srcRoot, dstRoot string, preserveSalt
 			if rel == "." {
 				return nil
 			}
-			if strings.HasPrefix(rel, pbtImportStagePrefix) {
+			if strings.HasPrefix(rel, pbtAttachStagePrefix) || strings.HasPrefix(rel, pbtImportStagePrefix) {
 				return filepath.SkipDir
 			}
 			return os.MkdirAll(dst, 0o755)

@@ -82,7 +82,6 @@ type Trie struct {
 	bucketDirty           map[string][]byte
 	deltas                []commitment.BranchDelta
 	roundPrev             map[string][]byte
-	pendingExistingBasic  []byte
 	verifiedBucketKeys    map[string]struct{}
 	verifiedChains        map[string]verifiedChain
 	verifyProgress        func([]byte)
@@ -250,7 +249,7 @@ func (t *Trie) ResetContext(ctx commitment.PatriciaContext) {
 	if t.dirtyRows == nil {
 		t.dirtyRows = make(map[string]*rowNode)
 	}
-	t.routingRows = t.routingRows[:0]
+	t.routingRows = nil
 	if len(t.rowChunks) > arenaChunkLimit {
 		clear(t.rowChunks[arenaChunkLimit:])
 		t.rowChunks = t.rowChunks[:arenaChunkLimit]
@@ -275,7 +274,6 @@ func (t *Trie) ResetContext(ctx commitment.PatriciaContext) {
 	}
 	t.deltas = nil
 	t.roundPrev = nil
-	t.pendingExistingBasic = nil
 }
 
 func (t *Trie) rootRecordKey() []byte {
@@ -293,12 +291,6 @@ func (t *Trie) rootRecordPath() eip8297.Bitpath {
 }
 
 func (t *Trie) Process(ops []Op) (common.Hash, error) {
-	success := false
-	defer func() {
-		if !success {
-			t.pendingExistingBasic = nil
-		}
-	}()
 	if t.ctx == nil {
 		return common.Hash{}, fmt.Errorf("nil Patricia context")
 	}
@@ -306,11 +298,7 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 		return common.Hash{}, err
 	}
 	if t.roundPending {
-		pending := t.pendingExistingBasic
 		t.ResetContext(t.ctx)
-		if len(ops) != 0 {
-			t.pendingExistingBasic = pending
-		}
 	}
 	if err := validateOps(ops); err != nil {
 		return common.Hash{}, err
@@ -338,9 +326,6 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 		op.Key = bytes.Clone(op.Key)
 		if err := t.coreApply(&op); err != nil {
 			return common.Hash{}, err
-		}
-		if op.merge == nil {
-			t.pendingExistingBasic = nil
 		}
 		var err error
 		switch {
@@ -385,12 +370,7 @@ func (t *Trie) Process(ops []Op) (common.Hash, error) {
 	if t.deferBaseWrites() && len(t.deltas) != 0 {
 		t.keepDeferred([][]commitment.BranchDelta{slices.Clone(t.deltas)})
 	}
-	root, err := t.rootHash()
-	if err != nil {
-		return common.Hash{}, err
-	}
-	success = true
-	return root, nil
+	return t.rootHash()
 }
 
 func (t *Trie) RootHash() (common.Hash, error) {
