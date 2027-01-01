@@ -172,7 +172,7 @@ func TestFilters_InvertedBlockRangeIsRejected(t *testing.T) {
 		_, _, err := f.SubscribeLogs(10, criteria, protocol)
 		var invalidParams *rpc.InvalidParamsError
 		require.ErrorAs(t, err, &invalidParams)
-		require.Equal(t, "invalid block range params", invalidParams.Message)
+		require.Equal(t, ErrInvalidBlockRange, invalidParams.Message)
 	}
 }
 
