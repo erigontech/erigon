@@ -27,20 +27,13 @@ import (
 
 func announceTestBlock(t *testing.T, pool *TxPool, height, gasLimit uint64, accounts ...common.Address) {
 	t.Helper()
-	block := newBlockChangeForAccounts(common.Hash{byte(height)}, 0, accounts...)
-	block.ChangeBatch[0].BlockHeight = height
-	block.BlockGasLimit = gasLimit
-	require.NoError(t, pool.OnNewBlock(t.Context(), block, TxnSlots{}, TxnSlots{}, TxnSlots{}))
+	require.NoError(t, pool.OnNewBlock(t.Context(), gasLimitGuardBlock(height, gasLimit, 1, accounts...), TxnSlots{}, TxnSlots{}, TxnSlots{}))
 }
 
 func addTestTxn(t *testing.T, pool *TxPool, sender common.Address, id byte, txn *TxnSlot) *metaTxn {
 	t.Helper()
 	txn.IDHash[0] = id
-	var txns TxnSlots
-	txns.Append(txn, sender[:], true)
-	reasons, err := pool.AddLocalTxns(t.Context(), txns)
-	require.NoError(t, err)
-	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	require.Equal(t, txpoolcfg.Success, addLocalFrame(t, t.Context(), pool, sender, txn))
 	return pool.byHash[string(txn.IDHash[:])]
 }
 
