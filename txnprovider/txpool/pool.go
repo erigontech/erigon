@@ -2711,8 +2711,11 @@ func (p *TxPool) addLocked(mt *metaTxn, announcements *Announcements, cells blob
 
 func (p *TxPool) addQueued(mt *metaTxn, reason string) {
 	p.queued.Add(mt, reason, p.logger)
-	id := mt.TxnSlot.SenderID
-	p.sendersToRefreshUntil[id] = max(p.sendersToRefreshUntil[id], p.lastAnnouncedVersion)
+	p.refreshOnNextBlock(mt.TxnSlot.SenderID)
+}
+
+func (p *TxPool) refreshOnNextBlock(senderID uint64) {
+	p.sendersToRefreshUntil[senderID] = max(p.sendersToRefreshUntil[senderID], p.lastAnnouncedVersion)
 }
 
 // discardLocked removes the entry from the pool indexes and queues its database
@@ -2727,7 +2730,9 @@ func (p *TxPool) discardLocked(mt *metaTxn, reason txpoolcfg.DiscardReason) {
 	delete(p.byHash, hashStr)
 	p.deletedTxns = append(p.deletedTxns, mt)
 	p.all.delete(mt, reason, p.logger)
-	if !p.all.hasTxns(mt.TxnSlot.SenderID) {
+	if p.all.hasTxns(mt.TxnSlot.SenderID) {
+		p.refreshOnNextBlock(mt.TxnSlot.SenderID)
+	} else {
 		delete(p.sendersToRefreshUntil, mt.TxnSlot.SenderID)
 	}
 	p.discardReasonsLRU.Add(hashStr, reason)

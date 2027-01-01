@@ -390,7 +390,7 @@ func commitPoolTestStateVersion(t testing.TB, ctx context.Context, db kv.Tempora
 		version, err = rawdb.IncrementStateVersion(tx)
 		return err
 	}))
-	return version
+	return version + 1
 }
 
 func TestRestoredFramePromotesAfterAdmissionBeforeCommit(t *testing.T) {
