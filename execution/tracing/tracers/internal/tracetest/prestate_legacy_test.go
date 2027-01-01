@@ -31,6 +31,8 @@ import (
 	"github.com/erigontech/erigon/execution/protocol/params"
 	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
+	"github.com/erigontech/erigon/execution/tracing/tracers"
+	debugtracer "github.com/erigontech/erigon/execution/tracing/tracers/debug"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -101,6 +103,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 	empty := accounts.InternAddress(common.HexToAddress("0x3000"))
 	recipientCreates := accounts.InternAddress(types.CreateAddress(recipient.Value(), 1))
 	recipientCreates2 := accounts.InternAddress(types.CreateAddress2(recipient.Value(), common.Hash{}, accounts.InternCodeHash(crypto.Keccak256Hash([]byte{0}))))
+	recipientCreates2Empty := accounts.InternAddress(types.CreateAddress2(recipient.Value(), common.Hash{}, accounts.InternCodeHash(crypto.Keccak256Hash(nil))))
 	cancun := chain.AllProtocolChanges.Copy()
 	cancun.PragueTime, cancun.OsakaTime, cancun.AmsterdamTime = nil, nil, nil
 	verifier := accounts.InternAddress(types.FrameSecp256k1Verifier)
@@ -111,7 +114,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 		setup  func(t *testing.T, ts *state.TransactionState)
 		tx     func(t *testing.T) types.Transaction
 		read   []accounts.Address
-		sload  []accounts.Address // accounts whose slot 0 the tx reads
+		sload  map[accounts.Address]uint64 // slot 0 values the tx reads
 		absent []accounts.Address
 		fails  bool
 		config *chain.Config // Bogota when nil
@@ -161,7 +164,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			setup: delegateRecipient,
 			tx:    func(t *testing.T) types.Transaction { return legacyTx(recipient, 0) },
 			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
-			sload: []accounts.Address{recipient},
+			sload: map[accounts.Address]uint64{recipient: 0},
 		},
 		{
 			name: "a call to an account delegated to a funded account without code",
@@ -315,6 +318,16 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			read: []accounts.Address{sender, contract, recipient, recipientCreates2},
 		},
 		{
+			name: "a nested CREATE2 of empty init code far past memory runs out of state gas after it reads an empty destination",
+			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
+			setup: func(t *testing.T, ts *state.TransactionState) {
+				require.NoError(t, ts.SetCode(recipient, program.New().Push0().Push0().Push(1<<32).Push0().Op(vm.CREATE2).Bytes(), tracing.CodeChangeUnspecified))
+				require.NoError(t, ts.CreateAccount(recipientCreates2Empty, false))
+			},
+			tx:   func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
+			read: []accounts.Address{sender, contract, recipient, recipientCreates2Empty},
+		},
+		{
 			name: "a nested CREATE2 names more memory than its gas pays for",
 			code: program.New().Call(uint256.NewInt(32_100), recipient.Value(), 0, 0, 0, 0, 0).Bytes(),
 			setup: func(t *testing.T, ts *state.TransactionState) {
@@ -349,7 +362,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			},
 			tx:    func(t *testing.T) types.Transaction { return legacyTx(contract, 0) },
 			read:  []accounts.Address{sender, contract, recipient},
-			sload: []accounts.Address{recipient},
+			sload: map[accounts.Address]uint64{recipient: 5},
 		},
 		{
 			name: "CALL runs out of gas on the price of a cold delegation",
@@ -395,7 +408,7 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			setup: recipientSignsAt3,
 			tx:    func(t *testing.T) types.Transaction { return setCodeTx(recipient, sign(t, recipientKey, 3)) },
 			read:  []accounts.Address{sender, recipient, accounts.InternAddress(delegate)},
-			sload: []accounts.Address{recipient},
+			sload: map[accounts.Address]uint64{recipient: 0},
 		},
 		{
 			name:   "an authorization with a stale nonce installs no delegate",
@@ -428,12 +441,6 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 					tt.setup(t, ts)
 				}
 			})
-			slot0 := map[accounts.Address]common.Hash{}
-			for _, addr := range tt.sload {
-				value, err := ts.GetState(addr, accounts.InternKey(common.Hash{}))
-				require.NoError(t, err)
-				slot0[addr] = value.Bytes32()
-			}
 			before := map[accounts.Address]account{}
 			for _, addr := range tt.read {
 				balance, err := ts.GetBalance(addr)
@@ -459,9 +466,9 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			for _, addr := range tt.absent {
 				require.NotContains(t, pre, addr)
 			}
-			for addr, want := range slot0 {
+			for addr, want := range tt.sload {
 				require.Contains(t, pre[addr].Storage, common.Hash{}, "%x", addr)
-				require.Equal(t, want, pre[addr].Storage[common.Hash{}], "%x", addr)
+				require.Equal(t, common.Hash(uint256.NewInt(want).Bytes32()), pre[addr].Storage[common.Hash{}], "%x", addr)
 			}
 			for addr, want := range before {
 				got := pre[addr]
@@ -470,6 +477,32 @@ func TestPrestateTracerLegacyReadsSenderAndRecipientBeforeTheTx(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrestateTracerLegacyReadsDelegateUnderWrappers(t *testing.T) {
+	sender := accounts.InternAddress(common.HexToAddress("0x1000"))
+	authority := accounts.InternAddress(common.HexToAddress("0x2000"))
+	delegate := accounts.InternAddress(common.HexToAddress("0x3000"))
+	trace := func(t *testing.T, tracer *tracers.Tracer) json.RawMessage {
+		ts := state.New(state.NewNoopReader())
+		t.Cleanup(ts.Close)
+		require.NoError(t, ts.SetBalance(sender, *uint256.NewInt(1_000_000_000), tracing.BalanceChangeUnspecified))
+		require.NoError(t, ts.SetCode(authority, types.AddressToDelegation(delegate), tracing.CodeChangeUnspecified))
+		require.NoError(t, ts.SetCode(delegate, []byte{byte(vm.STOP)}, tracing.CodeChangeUnspecified))
+		tx := types.NewTransaction(0, authority.Value(), uint256.NewInt(0), 1_000_000, uint256.NewInt(10), nil)
+		tx.SetSender(sender)
+		return traceTransaction(t, ts, tx, sender, tracer, false)
+	}
+	t.Run("mux tracer", func(t *testing.T) {
+		var mux struct{ PrestateTracerLegacy prestateTrace }
+		require.NoError(t, json.Unmarshal(trace(t, newTracer(t, "muxTracer", `{"prestateTracerLegacy":{}}`)), &mux))
+		require.Contains(t, mux.PrestateTracerLegacy, delegate)
+	})
+	t.Run("debug tracer", func(t *testing.T) {
+		var pre prestateTrace
+		require.NoError(t, json.Unmarshal(trace(t, debugtracer.New(t.TempDir(), debugtracer.WithWrappedTracer(newTracer(t, "prestateTracerLegacy", "{}")))), &pre))
+		require.Contains(t, pre, delegate)
+	})
 }
 
 // committedState returns a state whose reads see the writes of seed as committed

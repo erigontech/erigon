@@ -166,7 +166,8 @@ type jsTracer struct {
 // but note that `enter` and `exit` always go together.
 // accountRead(addr, db, ctx) receives a byte-buffer address before a precompile
 // reads that account, after the account access gas is paid, and the EIP-7702 or
-// EIP-7851 delegate whose code a call frame runs, when the frame starts. ctx contains
+// EIP-7851 delegate a call frame loads its code from, when the frame starts, even if
+// the frame then fails before the code runs. ctx contains
 // the transaction context available so far; completion fields such as gasUsed are not set yet.
 // storageAccess(addr, slot, db, ctx) receives byte buffers for an account and one of its
 // storage slots when protocol code reads or writes the slot without executing SLOAD or
@@ -545,7 +546,7 @@ func (t *jsTracer) OnEnterV2(depth int, typ byte, from accounts.Address, to acco
 	}
 }
 
-// OnDelegateRead keeps the delegate until the frame enters, so accountRead sees the frame's context.
+// OnDelegateRead keeps the delegate until the frame enters, so a top-level delegate sees the ctx that onStart sets.
 func (t *jsTracer) OnDelegateRead(delegate accounts.Address) {
 	t.delegate = delegate
 }

@@ -65,13 +65,10 @@
 	// result is invoked when all the opcodes have been iterated over and returns
 	// the final result of the tracing.
 	result: function(ctx, db) {
-		var prestate = {};
-		for (var acc in this.prestate) {
-			if (!this.absent[acc]) {
-				prestate[acc] = this.prestate[acc];
-			}
+		for (var acc in this.absent) {
+			delete this.prestate[acc];
 		}
-		return prestate;
+		return this.prestate;
 	},
 
 	accountRead: function(addr, db, ctx) {
@@ -110,7 +107,7 @@
 				var end = offset + size
 				// Memory grows after the gas is paid: a faulted CREATE2 can name memory past the 1 MiB
 				// zero padding of memory.slice. Within it, the init code past memory reads as zeros.
-				if (faulted && end - log.memory.length() > 1024 * 1024) break;
+				if (faulted && size > 0 && end - log.memory.length() > 1024 * 1024) break;
 				this.lookupAccount(toContract2(from, log.stack.peek(3).toString(16), log.memory.slice(offset, end)), db);
 				break;
 			case "CALL": case "CALLCODE": case "DELEGATECALL": case "STATICCALL":

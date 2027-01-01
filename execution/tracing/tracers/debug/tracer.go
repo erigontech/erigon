@@ -405,7 +405,11 @@ func (t *Tracer) OnAccountRead(address accounts.Address) {
 	t.traces.Append(Trace{OnAccountRead: &OnAccountReadTrace{Address: address.Value()}})
 }
 
+// OnDelegateRead belongs to the enter event that follows it, so it is forwarded only with that event.
 func (t *Tracer) OnDelegateRead(delegate accounts.Address) {
+	if t.recordOptions.DisableOnEnterRecording {
+		return
+	}
 	if t.wrapped != nil && t.wrapped.Hooks != nil && t.wrapped.OnDelegateRead != nil {
 		t.wrapped.OnDelegateRead(delegate)
 	}
