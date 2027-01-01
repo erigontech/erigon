@@ -20,6 +20,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/holiman/uint256"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/common"
@@ -201,6 +202,18 @@ func TestTotalCapacityEvictsLowestFeeCapBelowBaseFee(t *testing.T) {
 
 	require.Len(t, pool.byHash, 2)
 	require.NotContains(t, pool.byHash, string(low.IDHash[:]))
+}
+
+func TestEvictionRanksParkedFrameAndBlobFeeBlockedTxnOneWay(t *testing.T) {
+	blob := newMetaTxn(newTestBlobTxnSlot(0, 1, 50, 100, 21_000), false, 0)
+	frame := newMetaTxn(framePoolSlot(t, common.Address{2}, 1, 200), false, 0)
+	blob.currentSubPool = BaseFeeSubPool
+	blob.minFeeCap, blob.minTip = *uint256.NewInt(100), 50
+	frame.minFeeCap, frame.minTip = *uint256.NewInt(200), 1
+	blob.subPool, frame.subPool = BaseFeePoolBits, BaseFeePoolBits
+
+	require.True(t, frame.worse(blob, *uint256.NewInt(1), 0), "the frame pays the lower tip")
+	require.False(t, blob.worse(frame, *uint256.NewInt(1), 0))
 }
 
 func announceBaseFee(t *testing.T, pool *TxPool, height, baseFee uint64, accounts ...common.Address) {
