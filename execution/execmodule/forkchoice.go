@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
 	"sync"
@@ -1299,21 +1298,22 @@ func (e *ExecModule) logHeadUpdated(blockHash common.Hash, fcuHeader *types.Head
 		if !e.syncCfg.ParallelStateFlushing {
 			totalTime += blockTimings[BlockTimingsFlushExtendingFork]
 		}
-		gasUsedMgas := float64(fcuHeader.GasUsed) / 1e6
-		mgasPerSec := gasUsedMgas / totalTime.Seconds()
-		metrics.ChainTipMgasPerSec.Add(mgasPerSec)
+		if totalTime > 0 {
+			gasUsedMgas := float64(fcuHeader.GasUsed) / 1e6
+			mgasPerSec := gasUsedMgas / totalTime.Seconds()
+			metrics.ChainTipMgasPerSec.Set(mgasPerSec)
 
-		const blockRange = 30 // ~1 hour
-		const alpha = 2.0 / (blockRange + 1)
+			const blockRange = 30 // ~1 hour
+			const alpha = 2.0 / (blockRange + 1)
 
-		// Gas-weighted EWMA: accumulate gas and time separately.
-		// Near-empty blocks contribute tiny values to both, so they barely move the ratio.
-		e.accumGasMgas = alpha*gasUsedMgas + (1-alpha)*e.accumGasMgas
-		e.accumTimeSec = alpha*totalTime.Seconds() + (1-alpha)*e.accumTimeSec
-		avgMgasSec := e.accumGasMgas / e.accumTimeSec
-		// if mgasPerSec or avgMgasSec are 0, Inf or -Inf, do not log it but dont return either
-		if mgasPerSec > 0 && mgasPerSec != math.Inf(1) && avgMgasSec > 0 && avgMgasSec != math.Inf(1) {
-			logArgs = append(logArgs, "mgas/s", fmt.Sprintf("%.2f", mgasPerSec), "avg mgas/s", fmt.Sprintf("%.2f", avgMgasSec))
+			// Gas-weighted EWMA: accumulate gas and time separately.
+			// Near-empty blocks contribute tiny values to both, so they barely move the ratio.
+			e.accumGasMgas = alpha*gasUsedMgas + (1-alpha)*e.accumGasMgas
+			e.accumTimeSec = alpha*totalTime.Seconds() + (1-alpha)*e.accumTimeSec
+			avgMgasSec := e.accumGasMgas / e.accumTimeSec
+			if mgasPerSec > 0 {
+				logArgs = append(logArgs, "mgas/s", fmt.Sprintf("%.2f", mgasPerSec), "avg mgas/s", fmt.Sprintf("%.2f", avgMgasSec))
+			}
 		}
 	}
 

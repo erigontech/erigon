@@ -23,7 +23,8 @@ import (
 	"github.com/erigontech/erigon/common/hexutil"
 )
 
-func (api *OtterscanAPIImpl) GetTransactionError(ctx context.Context, hash common.Hash) (hexutil.Bytes, error) {
+func (api *OtterscanAPIImpl) GetTransactionError(ctx context.Context, hash common.Hash) (_ hexutil.Bytes, err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	tx, err := api.db.BeginTemporalRo(ctx)
 	if err != nil {
 		return nil, err

@@ -62,8 +62,8 @@ func UpdatePrometheusDiskStats() error {
 	writeCount.SetUint64(counters.WriteCount)
 	readCount.SetUint64(counters.ReadCount)
 
-	writeBytes.SetUint64(counters.WriteBytes)
-	readBytes.SetUint64(counters.ReadBytes)
+	writeBytes.SetUint64(counters.DiskWriteBytes)
+	readBytes.SetUint64(counters.DiskReadBytes)
 
 	cgoCount.SetUint64(uint64(runtime.NumCgoCall()))
 
