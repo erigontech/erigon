@@ -22,6 +22,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -99,7 +100,7 @@ type MdbxOpts struct {
 
 	metrics bool
 
-	readaheadIfFits bool // Open clears NoReadahead if readaheadFits; libmdbx then applies its own RAM check
+	readaheadIfFits bool // Open sets NoReadahead unless readaheadFits; libmdbx then applies its own RAM check
 }
 
 const (
@@ -145,6 +146,7 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 			opts = opts.RemoveFlags(mdbx.NoReadahead)
 		case "false":
 		default:
+			opts = opts.RemoveFlags(mdbx.NoReadahead)
 			opts.readaheadIfFits = true
 		}
 		if dbg.MdbxNoSync {
@@ -250,23 +252,24 @@ func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
 
-// Flags may call f more than once while readahead is chosen automatically, so f must depend only on its
-// argument. The last call gets the current flags.
+// Flags calls f once. An f that sets NoReadahead turns off the automatic readahead choice.
 func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts {
-	if opts.readaheadIfFits {
-		keepsNoReadahead := f(opts.flags|mdbx.NoReadahead)&mdbx.NoReadahead != 0 && f(opts.flags&^mdbx.NoReadahead)&mdbx.NoReadahead == 0
-		opts.readaheadIfFits = keepsNoReadahead
-	}
-	opts.flags = f(opts.flags)
-	return opts
+	flags := f(opts.flags)
+	return opts.setFlags(flags, (flags^opts.flags)&mdbx.NoReadahead != 0)
 }
 
 func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {
-	return opts.Flags(func(f uint) uint { return f | flags })
+	return opts.setFlags(opts.flags|flags, flags&mdbx.NoReadahead != 0)
 }
 
 func (opts MdbxOpts) RemoveFlags(flags uint) MdbxOpts {
-	return opts.Flags(func(f uint) uint { return f &^ flags })
+	return opts.setFlags(opts.flags&^flags, flags&mdbx.NoReadahead != 0)
+}
+
+func (opts MdbxOpts) setFlags(flags uint, explicitReadahead bool) MdbxOpts {
+	opts.flags = flags
+	opts.readaheadIfFits = opts.readaheadIfFits && !explicitReadahead
+	return opts
 }
 
 func (opts MdbxOpts) boolToFlag(enabled bool, flag uint) MdbxOpts {
@@ -369,10 +372,11 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		return nil, err
 	}
 
-	exists, err := dir.FileExist(filepath.Join(opts.path, "mdbx.dat"))
-	if err != nil {
-		return nil, err
+	dat, statErr := os.Stat(filepath.Join(opts.path, "mdbx.dat"))
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return nil, statErr
 	}
+	exists := statErr == nil && dat.Mode().IsRegular()
 
 	if !opts.HasFlag(mdbx.Accede) && !exists {
 		if err := env.SetGeometry(-1, -1, int(opts.mapSize), int(opts.growthStep), opts.shrinkThreshold, int(opts.pageSize)); err != nil {
@@ -452,14 +456,10 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 	if opts.readaheadIfFits {
 		var dbSize uint64
 		if exists {
-			st, err := os.Stat(filepath.Join(opts.path, "mdbx.dat"))
-			if err != nil {
-				return nil, err
-			}
-			dbSize = uint64(st.Size())
+			dbSize = uint64(dat.Size())
 		}
-		if readaheadFits(dbSize, pageCacheMemory()) {
-			opts = opts.RemoveFlags(mdbx.NoReadahead)
+		if !readaheadFits(dbSize, pageCacheMemory()) {
+			opts.flags |= mdbx.NoReadahead
 		}
 	}
 
@@ -490,7 +490,7 @@ func (opts MdbxOpts) Open(ctx context.Context) (_ kv.RwDB, err error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w, label: %s", err, opts.label)
 		}
-		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize, "readahead", envFlags&mdbx.NoReadahead == 0)
+		opts.log.Info("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize, "readaheadAllowed", envFlags&mdbx.NoReadahead == 0)
 	} else {
 		opts.log.Debug("[db] open", "label", opts.label, "sizeLimit", opts.mapSize, "pageSize", opts.pageSize)
 	}

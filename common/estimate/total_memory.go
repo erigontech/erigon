@@ -31,7 +31,10 @@ var (
 
 var startupGoMemLimit = debug.SetMemoryLimit(-1)
 
-var cgroupsAncestorLimit = cgroupsAncestorMemoryLimit
+var (
+	cgroupsLeafLimit      = cgroupsMemoryLimit
+	cgroupsPageCacheLimit = cgroupsPageCacheMemoryLimit
+)
 
 // memoryBound folds the probes into the tightest one. A zero means the probe
 // failed, not a bound of zero, so it is skipped — otherwise an unreadable
@@ -66,13 +69,13 @@ func probeMemory() {
 		}
 
 		var cgroup uint64
-		if cgroupsMemLimit, err := cgroupsMemoryLimit(); err == nil {
+		if cgroupsMemLimit, err := cgroupsLeafLimit(); err == nil {
 			cgroup = cgroupsMemLimit
 		}
 
-		var cgroupAncestors uint64
-		if limit, err := cgroupsAncestorLimit(); err == nil {
-			cgroupAncestors = limit
+		var pageCacheCgroup uint64
+		if limit, err := cgroupsPageCacheLimit(cgroup); err == nil {
+			pageCacheCgroup = limit
 		}
 
 		var goMemLimit uint64
@@ -81,12 +84,6 @@ func probeMemory() {
 		}
 
 		totalMemoryCached = memoryBound(system, cgroup, goMemLimit)
-		// The cgroup v2 walk reads the process cgroup too, from the cgroup mount root; the cgroup probe does not
-		// take that root into account.
-		pageCacheCgroup := cgroupAncestors
-		if pageCacheCgroup == 0 {
-			pageCacheCgroup = cgroup
-		}
 		pageCacheMemoryCached = memoryBound(system, pageCacheCgroup)
 	})
 }

@@ -17,12 +17,15 @@
 package mdbx_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -62,18 +65,21 @@ func BaseCaseDB(t *testing.T) kv.RwDB {
 }
 
 func TestChaindataReadahead(t *testing.T) {
-	mdbx.SetPageCacheMemory(t, uint64(datasize.TB))
+	path := t.TempDir()
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen().Close()
+	mdbx.SetPageCacheMemory(t, 1) // the database does not fit
 	for _, test := range []struct {
 		value           string
 		wantNoReadahead bool
 	}{
-		{value: "", wantNoReadahead: false},
+		{value: "", wantNoReadahead: true},
 		{value: "false", wantNoReadahead: true},
 		{value: "true", wantNoReadahead: false},
 	} {
 		t.Run("CHAINDATA_READAHEAD="+test.value, func(t *testing.T) {
 			t.Setenv("CHAINDATA_READAHEAD", test.value)
-			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB).MustOpen()
+			db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
 			t.Cleanup(db.Close)
 			require.Equal(t, test.wantNoReadahead, envHasNoReadahead(t, db))
 		})
@@ -144,16 +150,52 @@ func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
 	}
 }
 
-func TestFlagsCallbackSeesTheFlags(t *testing.T) {
+func TestFlagsCallsFOnceWithTheFlags(t *testing.T) {
 	for _, value := range []string{"", "false"} {
 		t.Run("CHAINDATA_READAHEAD="+value, func(t *testing.T) {
 			t.Setenv("CHAINDATA_READAHEAD", value)
 			opts := mdbx.New(dbcfg.ChainDB, log.New())
-			var seen uint
-			opts.Flags(func(f uint) uint { seen = f; return f })
-			require.Equal(t, mdbx.OptsFlags(opts), seen)
+			var calls []uint
+			opts.Flags(func(f uint) uint { calls = append(calls, f); return f })
+			require.Equal(t, []uint{mdbx.OptsFlags(opts)}, calls)
 		})
 	}
+}
+
+// An Accede open takes the mode flags of a writer in another process: in-process, the second open fails.
+func TestChaindataOpenLogShowsTheAccededReadahead(t *testing.T) {
+	if path := os.Getenv("MDBX_TEST_FIRST_WRITER"); path != "" {
+		t.Setenv("CHAINDATA_READAHEAD", "false")
+		db := mdbx.New(dbcfg.ChainDB, log.New()).Path(path).MapSize(128 * datasize.MB).MustOpen()
+		defer db.Close()
+		fmt.Println("first writer open")
+		_, _ = io.ReadAll(os.Stdin) // hold the database until the parent closes stdin
+		return
+	}
+	path := t.TempDir()
+	firstWriter := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestChaindataOpenLogShowsTheAccededReadahead$")
+	firstWriter.Env = append(os.Environ(), "MDBX_TEST_FIRST_WRITER="+path)
+	stdin, err := firstWriter.StdinPipe()
+	require.NoError(t, err)
+	stdout, err := firstWriter.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, firstWriter.Start())
+	t.Cleanup(func() { stdin.Close(); _ = firstWriter.Wait() })
+	for lines := bufio.NewScanner(stdout); ; {
+		require.True(t, lines.Scan(), "the first writer exited before it opened the database")
+		if lines.Text() == "first writer open" {
+			break
+		}
+	}
+
+	t.Setenv("CHAINDATA_READAHEAD", "true")
+	var logs bytes.Buffer
+	logger := log.New()
+	logger.SetHandler(log.StreamHandler(&logs, log.LogfmtFormat()))
+	db := mdbx.New(dbcfg.ChainDB, logger).Path(path).Accede(true).MustOpen()
+	t.Cleanup(db.Close)
+	require.True(t, envHasNoReadahead(t, db), "an Accede writer takes the flags of the first writer")
+	require.Contains(t, logs.String(), "readaheadAllowed=false")
 }
 
 func TestReadaheadFits(t *testing.T) {

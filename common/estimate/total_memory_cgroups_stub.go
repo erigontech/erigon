@@ -26,6 +26,6 @@ func cgroupsMemoryLimit() (uint64, error) {
 	return 0, errors.New("cgroups not supported in this environment")
 }
 
-func cgroupsAncestorMemoryLimit() (uint64, error) {
-	return 0, errors.New("cgroups not supported in this environment")
+func cgroupsPageCacheMemoryLimit(leaf uint64) (uint64, error) {
+	return leaf, nil
 }

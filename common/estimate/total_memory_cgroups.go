@@ -124,11 +124,12 @@ func cgroupsV2MemoryLimit() (uint64, error) {
 	}
 }
 
-// cgroupsAncestorMemoryLimit is the lowest cgroup v2 memory.max or memory.high from the process cgroup up to
+// cgroupsPageCacheMemoryLimit is the lowest cgroup v2 memory.max or memory.high from the process cgroup up to
 // the mount root: a parent limit also caps every child, and the kernel reclaims page cache at memory.high too.
-func cgroupsAncestorMemoryLimit() (uint64, error) {
+// leaf is the cgroupsMemoryLimit result, the only cgroup limit with cgroup v1.
+func cgroupsPageCacheMemoryLimit(leaf uint64) (uint64, error) {
 	if cgroups.Mode() != cgroups.Unified {
-		return 0, errors.New("cgroup v2 is not the only hierarchy")
+		return leaf, nil
 	}
 	pid := os.Getpid()
 	group, err := cgroup2.PidGroupPath(pid)
@@ -139,16 +140,17 @@ func cgroupsAncestorMemoryLimit() (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return cgroupV2MemoryLimit(string(mountinfo), "/sys/fs/cgroup", group)
+	return cgroupV2MemoryLimit(string(mountinfo), "/sys/fs/cgroup", group, leaf)
 }
 
 // cgroupV2MemoryLimit walks from group up to the root of the cgroup2 mount at mountpoint. The mount can be
-// rooted at a subtree of the hierarchy, so group is first made relative to that root. A file that cannot be
-// read does not drop the limits read from the other files.
-func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
+// rooted at a subtree of the hierarchy, so group is first made relative to that root. leaf, read at
+// mountpoint+group, counts only when the mount shows the whole hierarchy: otherwise that path is another group.
+// A file that cannot be read does not drop the limits read from the other files or leaf.
+func cgroupV2MemoryLimit(mountinfo, mountpoint, group string, leaf uint64) (uint64, error) {
 	root := ""
 	for line := range strings.Lines(mountinfo) {
-		fields := strings.Fields(line)
+		fields := strings.Split(strings.TrimSuffix(line, "\n"), " ") // strings.Fields would also split at unescaped non-ASCII spaces
 		if sep := slices.Index(fields, "-"); sep > 4 && sep+1 < len(fields) && unescapeMountinfo(fields[4]) == mountpoint && fields[sep+1] == "cgroup2" {
 			root = unescapeMountinfo(fields[3])
 		}
@@ -161,7 +163,10 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 		return 0, fmt.Errorf("cgroup %s is outside the cgroup2 mount root %s", group, root)
 	}
 
-	limit, found := uint64(math.MaxUint64), false
+	limit := uint64(0) // memoryBound skips 0 as no limit found
+	if root == "/" {
+		limit = leaf
+	}
 	var readErr error
 	for dir := filepath.Join(mountpoint, rel); ; dir = filepath.Dir(dir) {
 		for _, file := range []string{"memory.max", "memory.high"} {
@@ -171,22 +176,21 @@ func cgroupV2MemoryLimit(mountinfo, mountpoint, group string) (uint64, error) {
 			case err != nil:
 				readErr = err
 			case strings.TrimSpace(string(raw)) == "max":
-				found = true
+				limit = memoryBound(limit, math.MaxUint64)
 			default:
 				v, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
 				if err != nil {
 					readErr = fmt.Errorf("cgroup2 %s in %s: %w", file, dir, err)
 					continue
 				}
-				found = true
-				limit = min(limit, max(v, 1)) // memoryBound skips 0 as a failed probe
+				limit = memoryBound(limit, max(v, 1)) // a limit of 0 must not read as no limit
 			}
 		}
 		if len(dir) <= len(mountpoint) {
 			break
 		}
 	}
-	if !found {
+	if limit == 0 {
 		return 0, errors.Join(fmt.Errorf("no cgroup2 memory limit from %s up to %s", group, mountpoint), readErr)
 	}
 	return limit, nil
