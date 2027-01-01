@@ -254,7 +254,10 @@ func lexLabel(l *lexer) stateFn {
 // It returns the lex text state function.
 func lexInsideString(l *lexer) stateFn {
 	if l.acceptRunUntil('"') {
+		// The token keeps the line of the opening quote.
+		newlines := strings.Count(l.blob(), "\n")
 		l.emit(stringValue)
+		l.lineno += newlines
 	}
 
 	return lexLine

@@ -36,6 +36,7 @@ func TestCompilerOperands(t *testing.T) {
 		{name: "jump-string-operand", src: "jump \"ab\"\nl:\npush @l\n", output: "6162565b6300000003"},
 		{name: "comment-after-instruction", src: "push 1 ;; c\npush 2\n", output: "60016002"},
 		{name: "line-number-after-comment", src: ";; c\npush\n", errs: []string{"1 syntax error: unexpected \n, expected number, string or label"}},
+		{name: "line-number-after-multiline-string", src: "push \"a\nb\"\npush\n", output: "62610a62", errs: []string{"2 syntax error: unexpected \n, expected number, string or label"}},
 		{name: "nul-in-comment", src: "push 1\n;; a\x00push 2\n", output: "6001"},
 		{name: "push-without-label-name", src: "push @\n", errs: []string{`0 type error: undefined label ""`}},
 		{name: "push-unknown-label", src: "push @nope\n", errs: []string{`0 type error: undefined label "nope"`}},
