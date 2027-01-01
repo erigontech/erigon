@@ -180,6 +180,9 @@ func (bra *BlockReadAheader) runHeavyTxns(ctx context.Context, db kv.TemporalRoD
 		runners.Go(func() error {
 			err := db.ViewTemporal(runCtx, func(tx kv.TemporalTx) error {
 				for i := int(next.Add(1) - 1); i < len(heavy); i = int(next.Add(1) - 1) {
+					if err := runCtx.Err(); err != nil {
+						return err
+					}
 					n, err := bra.runHeavyTxn(runCtx, tx, header, heavy[i], queue)
 					rounds.Add(int64(n))
 					if err != nil {

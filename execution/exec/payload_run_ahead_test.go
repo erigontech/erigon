@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"errors"
+	"io"
 	"math"
 	"sync/atomic"
 	"testing"
@@ -365,4 +366,28 @@ func TestRunAheadCancelStopsRunningTransaction(t *testing.T) {
 		return nil
 	}))
 	require.False(t, timer.Stop(), "the transaction must run until the cancel")
+}
+
+type unreadableTxn struct {
+	types.Transaction
+	onCopy func()
+}
+
+func (txn unreadableTxn) MarshalBinary(io.Writer) error {
+	txn.onCopy()
+	return errors.New("unreadable")
+}
+
+func TestRunAheadCancelStopsSkippedTransactions(t *testing.T) {
+	db, bra, _ := newRunAheadDB(t, slotLoopContracts())
+	header, body := runAheadPayload(t, 10_000_000)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	copies := 0
+	txn := unreadableTxn{Transaction: body.Transactions[0], onCopy: func() {
+		copies++
+		cancel()
+	}}
+	require.ErrorIs(t, bra.runHeavyTxns(ctx, db, header, types.Transactions{txn, txn, txn}, 1), context.Canceled)
+	require.Equal(t, 1, copies, "no transaction may start after the cancel")
 }
