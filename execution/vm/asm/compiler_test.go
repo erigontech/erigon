@@ -126,12 +126,36 @@ func TestCompilerRejectsUnknownCharacter(t *testing.T) {
 		{"jump ,\n", "0 syntax error: unexpected ," + atOperand},
 		{"push \"abc\n", "0 syntax error: unexpected \"abc\n" + atOperand},
 		{"push \"a\x00b\"\n", "0 syntax error: unexpected \"a\x00" + atOperand},
+		{"AD#D\n", "0 syntax error: unexpected #" + atLineEnd},
+		{"push 1\nfoo #\n", "1 syntax error: unexpected #" + atLineEnd},
+		{"12#\n", "0 syntax error: unexpected #" + atLineEnd},
+		{"push a#b\n", "0 syntax error: unexpected #" + atLineEnd},
 	} {
+		// A token with the same text but another type gives the same compile error.
+		if tokens := lexAll(test.src); tokens[len(tokens)-2].typ != invalidStatement {
+			t.Errorf("%q: the lexer gave no invalid statement: %v", test.src, tokens)
+		}
 		c := NewCompiler(false)
 		c.Feed(Lex([]byte(test.src), false))
 		output, errs := c.Compile()
 		if len(errs) != 1 || errs[0].Error() != test.err {
 			t.Errorf("%q: got bytecode %q and %d errors %q, want one error %q", test.src, output, len(errs), errs, test.err)
+		}
+	}
+}
+
+func TestCompilerKeepsErrorOfEarlierLine(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		src, first string
+	}{
+		{"foo\n#\n", "0 syntax error: unexpected foo, expected opcode"},
+		{"push\n#\n", "0 syntax error: unexpected \n, expected number, string or label"},
+	} {
+		c := NewCompiler(false)
+		c.Feed(Lex([]byte(test.src), false))
+		if _, errs := c.Compile(); len(errs) == 0 || errs[0].Error() != test.first {
+			t.Errorf("%q: got errors %q, want the first to be %q", test.src, errs, test.first)
 		}
 	}
 }
