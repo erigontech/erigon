@@ -24,6 +24,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -477,7 +478,7 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 	if !s.snapgen {
 		return nil
 	}
-	var private, stalled bool
+	var private bool
 	if !s.blocks {
 		var diskEnd uint64
 		var err error
@@ -495,35 +496,11 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 		}
 	}
 
-	var to, canonicalHead, progress uint64
+	var to, canonicalHead, progress, floor uint64
 	available := s.sn.BlocksAvailable()
 	from := available + 1
-	searchFirstRange := !s.blocks && available == 0
+	var searchFirstRange bool
 	if err := s.mainDB.View(s.ctx, func(roTx kv.Tx) error {
-		if searchFirstRange || private {
-			body, err := kv.FirstKey(roTx, kv.BeaconBlocks)
-			if err != nil || body == nil {
-				return err
-			}
-			firstBody := binary.BigEndian.Uint64(body)
-			if private {
-				progress, err = beacon_indicies.ReadLastBeaconSnapshot(roTx)
-				if err != nil {
-					return err
-				}
-				if firstBody > from {
-					if err := beacon_indicies.RangeBlockRoots(roTx, from, firstBody-1, func(uint64, common.Hash) bool {
-						stalled = true
-						return false
-					}); err != nil {
-						return err
-					}
-				}
-			}
-			if searchFirstRange || stalled {
-				from = firstBody
-			}
-		}
 		// read the finalized head
 		highest, err := beacon_indicies.ReadHighestFinalized(roTx)
 		if err != nil {
@@ -531,18 +508,34 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 		}
 		to = highest
 		canonicalHead, _, err = beacon_indicies.ReadCanonicalHead(roTx)
-		return err
+		if err != nil || s.blocks {
+			return err
+		}
+		floor = s.cfg.BlockPruneSlot(min(canonicalHead, s.currentSlot()), to)
+		searchFirstRange = available == 0 || floor > from
+		if !searchFirstRange {
+			if private {
+				progress, err = beacon_indicies.ReadLastBeaconSnapshot(roTx)
+			}
+			return err
+		}
+		body, err := kv.FirstKey(roTx, kv.BeaconBlocks)
+		if err != nil || body == nil {
+			to = 0
+			return err
+		}
+		from = max(binary.BigEndian.Uint64(body), floor+snaptype.CaplinMergeLimit-1)
+		return nil
 	}); err != nil {
 		return err
 	}
-	if stalled {
-		if err := s.removeBeaconFiles(func(f snaptype.FileInfo, _ bool) bool { return f.To <= available+1 }); err != nil {
+	if searchFirstRange && available != 0 {
+		if err := s.removeBeaconFiles(func(f snaptype.FileInfo, _ bool) bool { return f.To <= floor }, !private); err != nil {
 			return err
 		}
 		if err := s.sn.OpenFolder(); err != nil {
 			return err
 		}
-		searchFirstRange = true
 	} else if private && progress < available {
 		if err := s.pruneVisibleBlocks(available+1, available, syncDir); err != nil {
 			return err
@@ -601,9 +594,9 @@ func (s *Antiquary) antiquateWithSync(syncDir func(string) error) error {
 }
 
 func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool, syncDir func(string) error) error {
-	for from < to && to-from >= snaptype.CaplinMergeLimit {
+	for from+snaptype.CaplinMergeLimit <= to {
 		rangeFrom, rangeTo := from, from+snaptype.CaplinMergeLimit
-		err := s.dumpPrivateRange(rangeFrom, rangeTo, syncDir, s.dropBlockDownloads)
+		err := s.dumpPrivateRange(rangeFrom, rangeTo, syncDir)
 		if errors.Is(err, snapshotsync.ErrRangeBuildInProgress) || errors.Is(err, freezeblocks.ErrBeaconBlocksRangeWait) {
 			return nil
 		}
@@ -638,7 +631,7 @@ func (s *Antiquary) antiquatePrivate(from, to uint64, searchFirstRange bool, syn
 	return nil
 }
 
-func (s *Antiquary) dumpPrivateRange(from, to uint64, syncDir func(string) error, drop func(uint64, uint64) error) error {
+func (s *Antiquary) dumpPrivateRange(from, to uint64, syncDir func(string) error) error {
 	f := snaptype.BeaconBlocks.FileInfo(s.dirs.Snap, from, to)
 	if !s.sn.TryAcquireRange(f.Type.Enum(), from, to) {
 		return snapshotsync.ErrRangeBuildInProgress
@@ -648,23 +641,30 @@ func (s *Antiquary) dumpPrivateRange(from, to uint64, syncDir func(string) error
 		if err := writePrivateMarker(s.dirs, from); err != nil {
 			return fmt.Errorf("private Caplin marker: %w", err)
 		}
-		if err := drop(from, to); err != nil {
+		if err := s.dropBlockDownloads(from, to); err != nil {
 			return err
 		}
 		if err := s.removeBeaconFiles(func(info snaptype.FileInfo, torrent bool) bool {
 			return info.From == from && info.To == to && !info.Version.Greater(f.Version) && (info.Ext == ".idx" || torrent)
-		}); err != nil {
+		}, false); err != nil {
 			return err
 		}
 		if info, err := os.Stat(f.Path); err == nil && info.Mode().IsRegular() {
 			if err := dir.RemoveFile(f.Path); err != nil {
 				return err
 			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		held := false
+		s.sn.WalkDirtySegments(f.Type.Enum(), func(segment *snapshotsync.DirtySegment) bool {
+			held = segment.FileName() == f.Name()
+			return !held
+		})
+		if held {
 			if err := s.sn.OpenFolder(); err != nil {
 				return err
 			}
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
 		}
 		return syncDir(s.dirs.Snap)
 	}
@@ -685,12 +685,12 @@ func (s *Antiquary) reopenAndPruneBlocks(to uint64) error {
 
 func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, syncDir func(string) error) error {
 	view := s.sn.View()
-	defer view.Close()
 	segments := view.BeaconBlocks()
 	var from, reach uint64
 	if len(segments) != 0 {
 		from, reach = segments[0].From(), segments[len(segments)-1].To()
 	}
+	view.Close()
 	if reach < to {
 		s.logger.Warn("[Antiquary] Visible beacon segments do not reach the prune bound, prune skipped", "to", to, "segments", len(segments))
 		return nil
@@ -703,18 +703,30 @@ func (s *Antiquary) pruneVisibleBlocks(to, progress uint64, syncDir func(string)
 	return s.pruneBeaconBlocksAndWriteProgress(from, to, progress)
 }
 
-func (s *Antiquary) removeBeaconFiles(remove func(snaptype.FileInfo, bool) bool) error {
+func (s *Antiquary) removeBeaconFiles(remove func(snaptype.FileInfo, bool) bool, notifyDownloader bool) error {
 	entries, err := os.ReadDir(s.dirs.Snap)
 	if err != nil {
 		return err
 	}
+	var paths, names []string
 	for _, entry := range entries {
 		name, torrent := strings.CutSuffix(entry.Name(), ".torrent")
 		f, _, ok := snaptype.ParseFileName(s.dirs.Snap, name)
 		if entry.IsDir() || !ok || f.Type == nil || f.Type.Enum() != snaptype.CaplinEnums.BeaconBlocks || (f.Ext != ".seg" && f.Ext != ".idx") || !remove(f, torrent) {
 			continue
 		}
-		if err := dir.RemoveFile(filepath.Join(s.dirs.Snap, entry.Name())); err != nil && !errors.Is(err, os.ErrNotExist) {
+		paths = append(paths, filepath.Join(s.dirs.Snap, entry.Name()))
+		if notifyDownloader {
+			names = append(names, name)
+		}
+	}
+	if s.downloader != nil && len(names) != 0 {
+		if err := s.downloader.Delete(s.ctx, slices.Compact(names)); err != nil {
+			return err
+		}
+	}
+	for _, path := range paths {
+		if err := dir.RemoveFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

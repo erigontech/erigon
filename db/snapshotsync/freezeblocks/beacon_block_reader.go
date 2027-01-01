@@ -248,24 +248,20 @@ func (r *beaconSnapshotReader) ReadHeaderByRoot(ctx context.Context, tx kv.Tx, r
 	}
 
 	seg, frozen := view.BeaconBlocksSegment(*slot)
-	if !frozen {
-		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
-		return h, err
-	}
-	// Find canonical block
-	canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
-	if err != nil {
-		return nil, err
-	}
-	if canonicalBlockRoot != root {
+	if frozen {
+		canonicalBlockRoot, err := beacon_indicies.ReadCanonicalBlockRoot(tx, *slot)
+		if err != nil {
+			return nil, err
+		}
+		if canonicalBlockRoot == root {
+			h, _, _, err := r.sn.readHeader(seg, *slot, tx)
+			return h, err
+		}
 		if !r.sn.pruned {
 			return nil, nil
 		}
-		h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
-		return h, err
 	}
-
-	h, _, _, err := r.sn.readHeader(seg, *slot, tx)
+	h, _, err := beacon_indicies.ReadSignedHeaderByBlockRoot(tx, root)
 	return h, err
 }
 
