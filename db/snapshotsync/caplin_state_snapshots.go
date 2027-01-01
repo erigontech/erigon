@@ -850,11 +850,11 @@ func (s *CaplinStateSnapshots) DumpCaplinStateWithDelete(ctx context.Context, to
 				if cancelErr := ctx.Err(); cancelErr != nil {
 					return cancelErr
 				}
+				msg := "[Caplin] skipping incomplete state range, will retry after reconstruction"
 				if errors.Is(err, ErrMissingWord) {
-					logger.Warn("[Caplin] skipping state range, a segment that it needs is damaged: replace the segment and its index, then restart", "type", job.name, "from", job.from, "to", job.to, "err", err)
-				} else {
-					logger.Warn("[Caplin] skipping incomplete state range, will retry after reconstruction", "type", job.name, "from", job.from, "to", job.to, "err", err)
+					msg = "[Caplin] skipping state range, a segment that it needs is damaged: replace the segment and its index, then restart"
 				}
+				logger.Warn(msg, "type", job.name, "from", job.from, "to", job.to, "err", err)
 				continue
 			}
 			return err

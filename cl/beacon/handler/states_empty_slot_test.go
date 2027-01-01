@@ -24,7 +24,6 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -41,14 +40,11 @@ import (
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
-	"github.com/erigontech/erigon/common/dir"
 	"github.com/erigontech/erigon/common/length"
 	"github.com/erigontech/erigon/common/log/v3"
-	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
-	"github.com/erigontech/erigon/db/seg"
 	"github.com/erigontech/erigon/db/snapshotsync"
-	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/erigontech/erigon/db/snapshotsync/snapshotsynctest"
 )
 
 // emptySlotFixture serves a fixture chain and holds the state at one of its
@@ -621,39 +617,10 @@ func TestStateRootAtEmptySlotWithoutRecordedRoot(t *testing.T) {
 	}
 }
 
-// openShortStateSegment opens a segment of the table that lost its words from the slot after it was indexed.
-func openShortStateSegment(t *testing.T, table string, slot uint64, word []byte) *snapshotsync.CaplinStateSnapshots {
-	t.Helper()
-	const width = 1000
-	from := slot - slot%width
-	dirs, logger := datadir.New(t.TempDir()), log.New()
-	types := snapshotsync.SnapshotTypes{KeyValueGetters: map[string]snapshotsync.KeyValueGetter{
-		table: func(uint64) ([]byte, []byte, error) { return nil, word, nil },
-	}}
-	dumpDutiesSnapshots(t, dirs, types, from+width, width, logger).Close() // Windows cannot remove an open file
-	files, err := filepath.Glob(filepath.Join(dirs.SnapCaplin, fmt.Sprintf("*-%06d-%06d-*.seg", from/width, from/width+1)))
-	require.NoError(t, err)
-	require.Len(t, files, 1)
-	require.NoError(t, dir.RemoveFile(files[0]))
-	short, err := seg.NewCompressor(t.Context(), "test", files[0], dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
-	require.NoError(t, err)
-	defer short.Close()
-	for range slot - from {
-		require.NoError(t, short.AddWord(word))
-	}
-	require.NoError(t, short.Compress())
-	snapshots := snapshotsync.NewCaplinStateSnapshots(ethconfig.BlocksFreezing{}, dirs, types, logger)
-	t.Cleanup(snapshots.Close)
-	require.NoError(t, snapshots.OpenFolder())
-	_, err = snapshots.Get(table, slot)
-	require.ErrorIs(t, err, snapshotsync.ErrMissingWord)
-	return snapshots
-}
-
 func TestStateRootAtEmptySlotAfterAMissingSegmentWord(t *testing.T) {
 	const slot = 8320
 	f := newEmptySlotFixture(t, clparams.Phase0Version, slot)
-	f.handler.caplinStateSnapshots = openShortStateSegment(t, kv.StateRoot, slot, make([]byte, length.Hash))
+	f.handler.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, kv.StateRoot, slot, func(uint64) []byte { return make([]byte, length.Hash) })
 	require.NoError(t, f.handler.indiciesDB.Update(t.Context(), func(tx kv.RwTx) error {
 		return tx.Delete(kv.StateRoot, base_encoding.Encode64ToBytes4(slot))
 	}))
@@ -687,7 +654,7 @@ func TestStateReadsReportAMissingSegmentWordAsAServerError(t *testing.T) {
 			status, body := dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
 			require.Equal(t, http.StatusNotFound, status, body)
 
-			h.caplinStateSnapshots = openShortStateSegment(t, tc.table, tc.slot, []byte{1})
+			h.caplinStateSnapshots = snapshotsynctest.OpenShortStateSegment(t, tc.table, tc.slot, func(uint64) []byte { return []byte{1} })
 			status, body = dutiesSpecStatusRequest(t, h, tc.method, tc.path, tc.body)
 			require.Equal(t, http.StatusInternalServerError, status, body)
 			require.Contains(t, body, snapshotsync.ErrMissingWord.Error())
