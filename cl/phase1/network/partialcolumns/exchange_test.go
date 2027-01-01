@@ -214,14 +214,8 @@ func (n *testNode) importBlock(root common.Hash) {
 
 // offer gives the node a full column.
 func (n *testNode) offer(sidecar *cltypes.DataColumnSidecar) {
-	offerColumn(n.network.t, n.exchange, sidecar)
+	n.offerColumn(sidecar)
 	synctest.Wait()
-}
-
-func offerColumn(t *testing.T, x *exchange, sidecar *cltypes.DataColumnSidecar) {
-	encoded, err := sidecar.EncodeSSZ(nil)
-	require.NoError(t, err)
-	require.NoError(t, x.offerColumn(encoded, sidecar.Version()))
 }
 
 // testPrepare does what the data column service does for a partial sidecar without KZG.
@@ -588,6 +582,38 @@ func TestExchangeDoesNotResendQueuedCells(t *testing.T) {
 	})
 }
 
+// The first message was lost long ago. Another message to the same peer still waits in its queue.
+func TestExchangeResendsCellsWhileOthersAreQueued(t *testing.T) {
+	for _, lost := range []uint64{1, 2} {
+		synctest.Test(t, func(t *testing.T) {
+			n := newTestNetwork(t)
+			a := n.add("a", 1, 2)
+			a.openStream("b")
+			a.importBlock(testRoot)
+			a.run(func() { a.stalled = []*pubsub.RPC{} })
+			request := encodeTestMetadata(t, bits(testBlobs), bits(testBlobs, 0, 1, 2))
+			for _, column := range []uint64{1, 2} {
+				a.offer(testColumn(column))
+				require.NoError(t, a.receiveFrom("b", testTopic(column), testGroupID, request, nil))
+			}
+			sent := n.sentCells()
+			require.Equal(t, []string{"a>b 1:[0 1 2]", "a>b 2:[0 1 2]"}, sent)
+			a.run(func() {
+				for _, rpc := range a.stalled {
+					if rpc.Partial.GetTopicID() == testTopic(lost) {
+						sendTracer{a.exchange}.SendRPCCompleted(rpc, "b", 0)
+					}
+				}
+			})
+			wait(resendAfter)
+			for _, column := range []uint64{1, 2} {
+				require.NoError(t, a.receiveFrom("b", testTopic(column), testGroupID, request, nil))
+			}
+			require.Equal(t, append(sent, sent[lost-1]), n.sentCells())
+		})
+	}
+}
+
 func TestExchangeResendsLostColumnsTogether(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
@@ -892,7 +918,7 @@ func TestExchangeClosesStreamOfLostPeer(t *testing.T) {
 		a := newTestNetwork(t).add("a", 1)
 		for _, id := range []peer.ID{"b", lostPeer} {
 			a.openStream(id)
-			require.NotNil(t, a.outbound.reserve(id, 10))
+			require.NotNil(t, a.outbound.reserve(id, []byte{1}, 10))
 		}
 		wait(refreshInterval)
 		require.NotNil(t, a.outbound.stream("b"))
@@ -966,21 +992,30 @@ func TestExchangeServesOwnBlockBeforeImport(t *testing.T) {
 	})
 }
 
-func TestExchangeKeepsEarlyAnswerForOwnBlock(t *testing.T) {
+// The node publishes its own block with a custody of column 1. The import raises it to columns 1 and 2.
+func TestExchangeAddsColumnsAtImportOfOwnBlock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		n := newTestNetwork(t)
 		a, b := n.add("a", 1, 2), n.add("b", 1, 2)
 		n.connect(a, b)
-		a.published = a.imported
-		a.imported = make(map[common.Hash]blockInfo)
+		b.importBlock(testRoot)
+		b.offer(testColumn(2))
+		a.published = map[common.Hash]blockInfo{testRoot: testBlock(testRoot, testSlot, testBlobs, 1)}
+		block := a.imported[testRoot]
+		delete(a.imported, testRoot)
 		a.offer(testColumn(1))
-		require.NotNil(t, a.knownBlock(testRoot))
-		a.requestColumns(testRoot, testSlot) // the execution client answered before the import
+		a.requestColumns(testRoot, testSlot)
 		synctest.Wait()
-		require.False(t, a.told(2, "b"))
+		require.Equal(t, []uint64{1}, a.knownBlock(testRoot).needed)
+		require.ElementsMatch(t, []string{"a>b 1:[0 1 2]"}, n.sentCells())
+
+		a.run(func() { a.imported[testRoot] = block })
 		a.addBlock(testRoot, testSlot)
 		synctest.Wait()
-		require.True(t, a.told(2, "b"), "the node does not wait again")
+		require.Equal(t, []uint64{1, 2}, a.knownBlock(testRoot).needed)
+		require.Equal(t, []uint64{2}, a.completed, "the earlier end of the wait still counts")
+		require.Equal(t, []string{"a>b 1:[0 1 2]", "b>a 2:[0 1 2]"}, n.sentCells())
+		require.True(t, a.assembler.isComplete(testRoot, 1))
 	})
 }
 
@@ -1210,10 +1245,10 @@ func TestPeerStateUpdate(t *testing.T) {
 	require.Equal(t, bits(3, 2), p.requests)
 }
 
-func batchWrittenAt(now time.Time) *outboundBatch {
-	batch := &outboundBatch{}
-	batch.written.Store(&now)
-	return batch
+func messageWrittenAt(now time.Time) *outboundMessage {
+	m := &outboundMessage{}
+	m.written.Store(&now)
+	return m
 }
 
 func TestPeerStateResends(t *testing.T) {
@@ -1224,13 +1259,13 @@ func TestPeerStateResends(t *testing.T) {
 	require.Zero(t, p.wantedCells(column).Count())
 	p.update(bits(3), bits(3, 0), now)
 	require.Equal(t, bits(3, 0), p.wantedCells(column))
-	p.delivered(have, bits(3, 0), batchWrittenAt(now), now)
+	p.delivered(have, bits(3, 0), messageWrittenAt(now), now)
 	require.Zero(t, p.wantedCells(column).Count())
 
 	now = now.Add(resendAfter - 1)
 	p.update(bits(3), all, now)
 	require.Equal(t, bits(3, 1, 2), p.wantedCells(column))
-	p.delivered(have, bits(3, 1, 2), batchWrittenAt(now), now)
+	p.delivered(have, bits(3, 1, 2), messageWrittenAt(now), now)
 	require.Zero(t, p.wantedCells(column).Count())
 
 	now = now.Add(1)
@@ -1240,7 +1275,7 @@ func TestPeerStateResends(t *testing.T) {
 	require.Equal(t, bits(3, 0), p.wantedCells(column), "the other cells were sent just now")
 	for range maxResends {
 		require.Equal(t, bits(3, 0), p.wantedCells(column))
-		p.delivered(have, bits(3, 0), batchWrittenAt(now), now)
+		p.delivered(have, bits(3, 0), messageWrittenAt(now), now)
 		require.Zero(t, p.wantedCells(column).Count(), "only after the peer requests it again")
 		p.update(all, all, now)
 		p.update(bits(3, 1, 2), all, now)
@@ -1264,7 +1299,7 @@ func TestPeerStateIgnoresWrongLength(t *testing.T) {
 	now := time.Now()
 	p := &peerState{}
 	p.update(bits(3), bits(3, 0), now)
-	p.delivered(column.have(), bits(3, 0), batchWrittenAt(now), now)
+	p.delivered(column.have(), bits(3, 0), messageWrittenAt(now), now)
 	p.update(bits(4, 0, 1), bits(4, 0, 1, 2, 3), now)
 	require.Zero(t, p.wantedCells(column).Count())
 	require.False(t, p.offers(bits(3)))

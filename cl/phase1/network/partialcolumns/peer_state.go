@@ -44,8 +44,8 @@ const (
 var errNonCanonicalSSZ = errors.New("non-canonical SSZ")
 
 type sentCell struct {
-	batch *outboundBatch // with which it was sent the last time
-	times int
+	message *outboundMessage // the last one with the cell
+	times   int
 }
 
 // peerState is what the node knows about a peer for one column. It is only used on the pubsub loop. A bitlist has one
@@ -83,7 +83,7 @@ func (p *peerState) wantedCells(column *columnSnapshot) bitfield.Bitlist {
 			continue
 		}
 		if i < len(p.sent) && p.sent[i].times > 0 &&
-			(p.sent[i].times > maxResends || !p.sent[i].batch.writtenBefore(p.requestedAt.Add(-resendAfter))) {
+			(p.sent[i].times > maxResends || !p.sent[i].message.writtenBefore(p.requestedAt.Add(-resendAfter))) {
 			continue
 		}
 		wanted.SetBitAt(blob, true)
@@ -112,9 +112,9 @@ func (p *peerState) offers(have bitfield.Bitlist) bool {
 	return err == nil && !all
 }
 
-// delivered notes a message with the metadata and the given cells that is on its way to the peer. batch is nil without
+// delivered notes a message with the metadata and the given cells that is on its way to the peer. message is nil without
 // cells.
-func (p *peerState) delivered(have, cells bitfield.Bitlist, batch *outboundBatch, now time.Time) {
+func (p *peerState) delivered(have, cells bitfield.Bitlist, message *outboundMessage, now time.Time) {
 	if bytes.Equal(p.told, have) {
 		p.repeats++
 	}
@@ -123,7 +123,7 @@ func (p *peerState) delivered(have, cells bitfield.Bitlist, batch *outboundBatch
 		if p.sent == nil {
 			p.sent = make([]sentCell, cells.Len())
 		}
-		p.sent[blob] = sentCell{batch: batch, times: p.sent[blob].times + 1}
+		p.sent[blob] = sentCell{message: message, times: p.sent[blob].times + 1}
 	}
 }
 

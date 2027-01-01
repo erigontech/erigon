@@ -72,7 +72,7 @@ type blockInfo struct {
 	slot        uint64
 	version     clparams.StateVersion
 	commitments *solid.ListSSZ[*cltypes.KZGCommitment] // one for each blob
-	needed      []uint64                               // without duplicates; the assembler keeps the slice
+	needed      []uint64                               // without duplicates; the slice must not change later
 }
 
 // assembler collects the cells of the columns that the node needs, verifies them and hands over each complete column.
@@ -102,7 +102,7 @@ type block struct {
 	blockInfo
 	ctx  context.Context // done when the block is dropped
 	drop context.CancelFunc
-	// These fields are guarded by assembler.mu.
+	// These fields and needed are guarded by assembler.mu.
 	columns      map[uint64]*column
 	sources      map[string]*source
 	queuedCopies int                          // sum of source.copies
@@ -183,9 +183,9 @@ func maxVerifyCalls(cores int) int {
 	return 2
 }
 
-// addBlock starts the assembly of the block's columns. If there are too many blocks, it drops the oldest one, which can
-// be the new block itself. It returns the root of another block that it dropped, and false if the new block is not under
-// assembly afterwards.
+// addBlock starts the assembly of the block's columns. A block that is already under assembly gets the columns that it does
+// not have yet. If there are too many blocks, addBlock drops the oldest one, which can be the new block itself. It returns
+// the root of another block that it dropped, and false if the new block is not under assembly afterwards.
 func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	blobs := info.commitments.Len()
 	if blobs == 0 || len(info.needed) == 0 {
@@ -193,7 +193,8 @@ func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if _, ok := a.blocks[info.root]; ok {
+	if b, ok := a.blocks[info.root]; ok {
+		b.addColumns(info.needed)
 		return common.Hash{}, true
 	}
 	if len(a.blocks) >= maxBlocks {
@@ -211,25 +212,37 @@ func (a *assembler) addBlock(info blockInfo) (dropped common.Hash, ok bool) {
 		delete(a.blocks, oldest.root)
 		dropped = oldest.root
 	}
+	needed := info.needed
+	info.needed = nil // addColumns adds them
 	ctx, drop := context.WithCancel(a.ctx)
 	b := &block{
 		blockInfo: info,
 		ctx:       ctx,
 		drop:      drop,
-		columns:   make(map[uint64]*column, len(info.needed)),
+		columns:   make(map[uint64]*column, len(needed)),
 		sources:   make(map[string]*source),
-		budget:    verifyBudgetBase + verifyBudgetPerCell*len(info.needed)*blobs,
+		budget:    verifyBudgetBase,
 	}
-	for _, index := range info.needed {
+	b.addColumns(needed)
+	a.blocks[info.root] = b
+	return dropped, true
+}
+
+func (b *block) addColumns(needed []uint64) {
+	blobs := b.commitments.Len()
+	for _, index := range needed {
+		if b.columns[index] != nil {
+			continue
+		}
 		b.columns[index] = &column{
 			cells:   make([]*cltypes.Cell, blobs),
 			proofs:  make([]*cltypes.KZGProof, blobs),
 			queued:  make([][]queuedCell, blobs),
 			missing: blobs,
 		}
+		b.needed = append(b.needed, index)
+		b.budget += verifyBudgetPerCell * blobs
 	}
-	a.blocks[info.root] = b
-	return dropped, true
 }
 
 // snapshot returns false if the column is not under assembly.

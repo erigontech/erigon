@@ -167,7 +167,7 @@ func TestExchangeOverGossipsub(t *testing.T) {
 		for _, node := range []*gossipNode{a, b, c} {
 			node.addBlock(testRoot, testSlot)
 		}
-		offerColumn(t, a.exchange, column)
+		a.offerColumn(column)
 		wait(time.Second)
 		for _, node := range []*gossipNode{b, c} {
 			require.Len(t, node.completed, 1)
@@ -224,7 +224,7 @@ func TestPubsubCutsLongGroupID(t *testing.T) {
 		net := mocknet.New()
 		node := newGossipNode(t, net, block, true)
 		node.join()
-		_, stream := connectRaw(t, net, node, func(s network.Stream) { _, _ = io.Copy(io.Discard, s) })
+		_, stream := connectRaw(t, net, node, func(s network.Stream) { _, _ = io.Copy(io.Discard, s); _ = s.Close() })
 		topic, id := testTopic(1), make([]byte, 1000)
 		sendRaw(t, stream, &pubsub_pb.RPC{Partial: &pubsub_pb.PartialMessagesExtension{TopicID: &topic, GroupID: id}})
 		wait(time.Second)
@@ -245,7 +245,7 @@ func TestExchangeForgetsLostStreams(t *testing.T) {
 		node := newGossipNode(t, net, block, true)
 		node.join()
 		node.addBlock(testRoot, testSlot)
-		offerColumn(t, node.exchange, testColumn(1))
+		node.offerColumn(testColumn(1))
 		wait(time.Second)
 
 		// The loop is busy for a moment, so the new stream and its end are both ready when it continues.

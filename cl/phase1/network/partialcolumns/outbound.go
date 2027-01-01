@@ -31,8 +31,8 @@ const (
 	maxOutboundBytesPerPeer = 8 << 20 // about 190 full columns of 21 blobs
 )
 
-// outbound counts the bytes of the encoded cells that wait in the outbound queues of pubsub. After a peer reconnects, the
-// count can miss a message of the old stream.
+// outbound counts the bytes of the messages with cells that wait in the outbound queues of pubsub. After a peer reconnects,
+// the count can miss a message of the old stream.
 type outbound struct {
 	mu      sync.Mutex
 	streams map[peer.ID]*outboundStream
@@ -42,16 +42,18 @@ type outbound struct {
 // outboundStream identifies one outbound stream to a peer. Its fields are guarded by outbound.mu.
 type outboundStream struct {
 	bytes int
-	batch *outboundBatch // the last one, nil before the first cells
+	// By the first byte of the metadata, which is encoded again for each publish. A publish sends a peer one message at most.
+	queued map[*byte]*outboundMessage
 }
 
-// outboundBatch is the cells that were queued for a peer from one time without queued cells to the next.
-type outboundBatch struct {
-	written atomic.Pointer[time.Time] // nil while some of the cells are queued
+// outboundMessage is a message with cells for one peer.
+type outboundMessage struct {
+	size    int
+	written atomic.Pointer[time.Time] // nil while the message is queued
 }
 
-func (b *outboundBatch) writtenBefore(t time.Time) bool {
-	written := b.written.Load()
+func (m *outboundMessage) writtenBefore(t time.Time) bool {
+	written := m.written.Load()
 	return written != nil && !written.After(t)
 }
 
@@ -65,7 +67,7 @@ func (o *outbound) open(id peer.ID) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.drop(id)
-	o.streams[id] = &outboundStream{}
+	o.streams[id] = &outboundStream{queued: make(map[*byte]*outboundMessage)}
 }
 
 func (o *outbound) close(id peer.ID) {
@@ -110,35 +112,36 @@ func (o *outbound) stream(id peer.ID) *outboundStream {
 	return o.streams[id]
 }
 
-// reserve counts cells that are about to be queued for the peer. It returns nil if they are above a limit.
-func (o *outbound) reserve(id peer.ID, size int) *outboundBatch {
+// reserve counts a message that is about to be queued for the peer. It returns nil if the message is above a limit.
+func (o *outbound) reserve(id peer.ID, metadata []byte, size int) *outboundMessage {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.streams[id]
 	if s == nil || s.bytes+size > maxOutboundBytesPerPeer || o.bytes+size > maxOutboundBytes {
 		return nil
 	}
-	if s.bytes == 0 {
-		s.batch = &outboundBatch{}
-	}
+	m := &outboundMessage{size: size}
+	s.queued[&metadata[0]] = m
 	s.bytes += size
 	o.bytes += size
-	return s.batch
+	return m
 }
 
-// remove takes off cells that were written, or that were not queued after reserve.
-func (o *outbound) remove(id peer.ID, size int) {
+// remove takes off a message that was written, or that was not queued after reserve. It ignores other messages.
+func (o *outbound) remove(id peer.ID, metadata []byte) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	s := o.streams[id]
-	if s == nil || s.bytes == 0 {
+	if s == nil {
 		return
 	}
-	size = min(size, s.bytes)
-	s.bytes -= size
-	o.bytes -= size
-	if s.bytes == 0 {
-		now := time.Now()
-		s.batch.written.Store(&now)
+	m := s.queued[&metadata[0]]
+	if m == nil {
+		return
 	}
+	delete(s.queued, &metadata[0])
+	s.bytes -= m.size
+	o.bytes -= m.size
+	now := time.Now()
+	m.written.Store(&now)
 }

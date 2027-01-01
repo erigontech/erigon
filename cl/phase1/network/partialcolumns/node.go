@@ -81,7 +81,12 @@ func (n *Node) NeedsColumn(column uint64) bool {
 }
 
 func (n *Node) OfferColumn(encoded []byte, version clparams.StateVersion) error {
-	return n.exchange.offerColumn(encoded, version)
+	sidecar := &cltypes.DataColumnSidecar{}
+	if err := sidecar.DecodeSSZ(encoded, int(version)); err != nil {
+		return err
+	}
+	n.exchange.offerColumn(sidecar)
+	return nil
 }
 
 // RequestColumns is called when the execution client has no more columns of the block for the node.
