@@ -132,9 +132,7 @@ func requestMoreWithin(t *testing.T, downloader *ForwardBeaconDownloader) bool {
 }
 
 func TestForwardBeaconDownloaderReturnsAtScannedGloasTip(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	for _, currentSlot := range []uint64{11, 12, 50} {
 		t.Run(fmt.Sprint(currentSlot), func(t *testing.T) {
@@ -161,9 +159,7 @@ func TestForwardBeaconDownloaderReturnsAtScannedGloasTip(t *testing.T) {
 
 // The answer that brings the tip says nothing about the slots after it, so it does not report the tip.
 func TestForwardBeaconDownloaderNeedsEmptyAnswerAfterTip(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	tip := makeGloasBlock(10, hash(0xaa), common.Hash{})
 	downloader := NewForwardBeaconDownloader(t.Context(), nil, gloasFromGenesisConfig())
@@ -186,9 +182,7 @@ func TestForwardBeaconDownloaderNeedsEmptyAnswerAfterTip(t *testing.T) {
 // The scan already reached the current slot. One probe answers empty while another is still bringing the successor,
 // so RequestMore must wait for that probe instead of reporting the tip.
 func TestForwardBeaconDownloaderWaitsForProbeInFlightAfterEmptyAnswer(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	tip := makeGloasBlock(10, hash(0xaa), common.Hash{})
 	successor := makeGloasBlock(11, hash(0xbb), common.Hash{})
@@ -402,9 +396,7 @@ func TestForwardBeaconDownloaderKeepsHeldGloasTipWhenContextIsCancelled(t *testi
 }
 
 func TestForwardBeaconDownloaderKeepsPeersWhenContextIsCancelledDuringRequestMore(t *testing.T) {
-	previousInterval := forwardBeaconRequestInterval
-	forwardBeaconRequestInterval = time.Millisecond
-	t.Cleanup(func() { forwardBeaconRequestInterval = previousInterval })
+	fastForwardRequests(t)
 
 	for name, holdTip := range map[string]bool{"plain batch": false, "held tip": true} {
 		t.Run(name, func(t *testing.T) {
