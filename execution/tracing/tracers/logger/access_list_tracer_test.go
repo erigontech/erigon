@@ -25,6 +25,7 @@ import (
 
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/execution/protocol/mdgas"
+	"github.com/erigontech/erigon/execution/state"
 	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
@@ -322,4 +323,27 @@ func TestAccessListTracerSkipsAFaultedCreate2(t *testing.T) {
 	}
 	tracer.OnOpcodeV2(0, byte(vm.CREATE2), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, vm.ErrOutOfGas)
 	require.Empty(t, tracer.CreatedContracts())
+}
+
+func TestAccessListTracerSkipsAFaultedCreate(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	t.Cleanup(ts.Close)
+	tracer := NewAccessListTracer(nil, nil, ts)
+	scope := &testOpContext{address: accounts.InternAddress(addr), stack: []uint256.Int{{}, {}, {}}}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE), mdgas.MdGas{Execution: 100}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, vm.ErrOutOfGas)
+	require.Empty(t, tracer.CreatedContracts())
+	tracer.OnOpcodeV2(0, byte(vm.CREATE), mdgas.MdGas{Execution: 100_000}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, nil)
+	require.Contains(t, tracer.CreatedContracts(), types.CreateAddress(addr, 0))
+}
+
+func TestAccessListTracerEmptyCreate2AtOffset2Pow63(t *testing.T) {
+	tracer := NewAccessListTracer(nil, nil, nil)
+	salt := uint256.NewInt(7)
+	scope := &testOpContext{
+		address: accounts.InternAddress(addr),
+		// salt, size, offset, value
+		stack: []uint256.Int{*salt, {}, *new(uint256.Int).Lsh(uint256.NewInt(1), 63), {}},
+	}
+	tracer.OnOpcodeV2(0, byte(vm.CREATE2), mdgas.MdGas{Execution: 100_000}, mdgas.MdGasCost{Execution: 32000}, scope, nil, 1, nil)
+	require.Contains(t, tracer.CreatedContracts(), types.CreateAddress2(addr, salt.Bytes32(), accounts.EmptyCodeHash))
 }
