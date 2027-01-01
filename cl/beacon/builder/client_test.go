@@ -479,11 +479,13 @@ func TestRequestExecutionPayloadBidNoContent(t *testing.T) {
 	require.Nil(t, bid)
 }
 
+func waitForRequestCancellation(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
 func TestRequestExecutionPayloadBidEnforcesTimeout(t *testing.T) {
-	client := publicBuilderTestClient(mockRoundTripper(func(req *http.Request) (*http.Response, error) {
-		<-req.Context().Done()
-		return nil, req.Context().Err()
-	}))
+	client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
 	started := time.Now()
 	bid, err := client.RequestExecutionPayloadBid(context.Background(), "https://builder.example", 1, common.Hash{}, common.Hash{}, common.Bytes48{}, validBuilderRequestAuth(), 10*time.Millisecond)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -605,10 +607,7 @@ func TestSubmitBuilderPreferencesRejectsMissingAuth(t *testing.T) {
 func TestSubmitBuilderPreferencesHasBoundedTimeoutAndError(t *testing.T) {
 	request := &cltypes.BuilderPreferencesRequest{Preferences: &cltypes.BuilderPreferences{}, Auth: validBuilderRequestAuth()}
 	t.Run("timeout", func(t *testing.T) {
-		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		}))
+		client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
 		started := time.Now()
 		err := client.SubmitBuilderPreferences(context.Background(), "https://builder.example", common.Bytes48{}, request)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -1075,10 +1074,7 @@ func TestSubmitSignedBeaconBlockHasHotPathDeadline(t *testing.T) {
 func TestSubmitSignedBeaconBlockKeepsEarlierDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		block := cltypes.NewSignedBeaconBlock(&clparams.MainnetBeaconConfig, clparams.GloasVersion)
-		client := publicBuilderTestClient(mockRoundTripper(func(r *http.Request) (*http.Response, error) {
-			<-r.Context().Done()
-			return nil, r.Context().Err()
-		}))
+		client := publicBuilderTestClient(mockRoundTripper(waitForRequestCancellation))
 		ctx, cancel := context.WithTimeout(t.Context(), builderBeaconBlockTimeout/2)
 		defer cancel()
 
