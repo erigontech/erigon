@@ -240,6 +240,7 @@ func newWarmupEVM(ctx context.Context, tx kv.TemporalTx, reader dbservices.Canon
 }
 
 func applyWarmupMessage(ctx context.Context, evm *vm.EVM, ts *state.TransactionState, msg *types.Message, gp *protocol.GasPool) error {
+	ts.SetNoConflictDetection()
 	evm.Reset(protocol.NewEVMTxContext(msg), ts)
 	stop := context.AfterFunc(ctx, evm.Cancel)
 	// No engine: its service-transaction check runs a system call that evm.Cancel cannot stop.
@@ -321,7 +322,6 @@ func (bra *BlockReadAheader) warmMempoolTxns(
 				}
 				msg.SetCheckNonce(false)
 				ts.Reset()
-				ts.SetNoConflictDetection()
 				if txn.IsContractDeploy() {
 					if err := ts.SetNonce(msg.From(), txn.GetNonce(), tracing.NonceChangeUnspecified); err != nil {
 						return err

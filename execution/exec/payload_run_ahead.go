@@ -293,7 +293,6 @@ func (bra *BlockReadAheader) runHeavyTxn(ctx context.Context, tx kv.TemporalTx, 
 		asked := len(getter.asked)
 		getter.startRound()
 		ts.Reset()
-		ts.SetNoConflictDetection()
 		gp.Reset(header.GasLimit, txn.GetBlobGas())
 		if err := applyWarmupMessage(ctx, evm, ts, msg, gp); err != nil {
 			return rounds, err

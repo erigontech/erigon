@@ -36,7 +36,10 @@ import (
 	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/execution/cache"
 	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/protocol"
 	"github.com/erigontech/erigon/execution/protocol/params"
+	"github.com/erigontech/erigon/execution/state"
+	"github.com/erigontech/erigon/execution/tracing"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/execution/vm"
@@ -171,6 +174,26 @@ func warmPayload(t *testing.T, db kv.TemporalRoDB, bra *BlockReadAheader, gas ui
 	bra.WaitForWarmup(waitCtx)
 	require.NoError(t, waitCtx.Err(), "the warmup must end")
 	return body.Transactions[0]
+}
+
+func TestRunAheadCreatesAccountWithoutConflictRead(t *testing.T) {
+	ts := state.New(state.NewNoopReader())
+	defer ts.Close()
+	header := mempoolWarmupChild(&types.Header{GasLimit: runAheadMinGas})
+	config := chain.TestChainBerlinConfig
+	evm := newWarmupEVM(t.Context(), nil, nil, config, nil, header, ts)
+	txn := types.NewTransaction(0, mempoolWarmupTo, uint256.NewInt(1), runAheadMinGas, uint256.NewInt(1), nil)
+	txn.SetSender(accounts.InternAddress(mempoolWarmupFrom))
+	msg, err := txn.AsMessage(*types.MakeSigner(config, header.Number.Uint64(), header.Time), header.BaseFee, evm.ChainRules())
+	require.NoError(t, err)
+	require.NoError(t, ts.SetBalance(msg.From(), *uint256.NewInt(runAheadMinGas + 1), tracing.BalanceChangeUnspecified))
+
+	require.NoError(t, applyWarmupMessage(t.Context(), evm, ts, msg, protocol.NewGasPool(header.GasLimit, 0)))
+	_, created := ts.Writes().GetIncarnation(msg.To())
+	require.True(t, created)
+	reads := ts.Reads()
+	_, read := reads.GetIncarnation(msg.To())
+	require.False(t, read)
 }
 
 func TestRunAheadFindsColdKeysInOneRound(t *testing.T) {
