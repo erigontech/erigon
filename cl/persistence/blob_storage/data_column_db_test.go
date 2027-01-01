@@ -860,6 +860,40 @@ func TestDataColumnStoreCloseRejectsLateChanges(t *testing.T) {
 	})
 }
 
+func TestDataColumnStoreCloseWaitsForRemove(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const slot = batchTestSlot
+		root := common.Hash{1}
+		fs := newRenameHoldFs(t, afero.NewMemMapFs(), testPackFile(slot, root))
+		s := implOf(newBatchHarness(t, fs))
+
+		require.NoError(t, s.WriteColumnSidecarsBatch(t.Context(), root, batchTestSidecars(slot, 0, 1, 2)))
+		fs.armed.Store(true)
+
+		removed := make(chan error, 1)
+		go func() { removed <- s.RemoveColumnSidecars(t.Context(), slot, root, 0) }()
+		fs.waitForRename(t)
+
+		closed := make(chan struct{})
+		go func() {
+			s.Close()
+			close(closed)
+		}()
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("Close returned before the pack rename")
+		default:
+		}
+
+		fs.let()
+		require.NoError(t, <-removed)
+		<-closed
+		require.False(t, columnExists(t, s, slot, root, 0))
+		requireAllReadable(t, s, slot, root, 1, 2)
+	})
+}
+
 func TestDataColumnStoreConcurrentPrunesKeepTheHighestFloor(t *testing.T) {
 	storage := NewDataColumnStore(afero.NewMemMapFs(), globalBeaconConfig, beaconevents.NewEventEmitter())
 	start := make(chan struct{})
