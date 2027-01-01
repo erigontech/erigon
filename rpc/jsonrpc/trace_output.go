@@ -49,7 +49,6 @@ var (
 // slots of its own, so a request always gets to the end, even when others hold every waiting slot.
 type blockTraceOutput struct {
 	writerGone chan struct{}
-	waiting    chan struct{} // shared by all requests
 	inTurn     chan struct{}
 	txns       []txnTraceOutput
 }
@@ -90,7 +89,6 @@ func releaseTraceChunks(chunks []traceChunk) {
 func newBlockTraceOutput(txnCount int) *blockTraceOutput {
 	o := &blockTraceOutput{
 		writerGone: make(chan struct{}),
-		waiting:    waitingTraceSlots,
 		inTurn:     make(chan struct{}, turnTraceChunks),
 		txns:       make([]txnTraceOutput, txnCount),
 	}
@@ -135,11 +133,11 @@ func (t *txnTraceOutput) Write(p []byte) (int, error) {
 
 func (t *txnTraceOutput) acquireSlot() (chan struct{}, error) {
 	if taken, err := t.takeWaitingSlot(); taken || err != nil {
-		return t.block.waiting, err
+		return waitingTraceSlots, err
 	}
 	select {
-	case t.block.waiting <- struct{}{}:
-		return t.block.waiting, nil
+	case waitingTraceSlots <- struct{}{}:
+		return waitingTraceSlots, nil
 	case t.block.inTurn <- struct{}{}:
 		return t.block.inTurn, nil
 	case <-t.block.writerGone:
@@ -153,7 +151,7 @@ func (t *txnTraceOutput) takeWaitingSlot() (bool, error) {
 		defer t.timeout.Resume()
 	}
 	select {
-	case t.block.waiting <- struct{}{}:
+	case waitingTraceSlots <- struct{}{}:
 		return true, nil
 	case <-t.turn:
 		return false, nil

@@ -72,7 +72,7 @@ func TestBlockTraceOutputKeepsOrderUnderLimit(t *testing.T) {
 					require.True(t, out.writeTxn(t.Context(), i, stream))
 				}
 				stream.WriteArrayEnd()
-				require.Empty(t, out.waiting)
+				require.Empty(t, waitingTraceSlots)
 				require.Empty(t, out.inTurn)
 			})
 			have := stream.Buffer()
