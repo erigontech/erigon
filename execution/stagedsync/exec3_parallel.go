@@ -222,10 +222,19 @@ func (pe *parallelExecutor) ensureChangesetAccumulator(blockNum uint64, blockHas
 	if blockNum < pe.changesetWindowStart || blockNum == 0 || blockNum > pe.maxBlockNum {
 		return
 	}
-	if pe.currentChangeSet == nil || pe.currentChangeSetBlock != blockNum {
+	var prepared *changeset.StateChangeSet
+	pe.RLock()
+	if be, ok := pe.blockExecutors[blockNum]; ok {
+		prepared = be.changeset
+	}
+	pe.RUnlock()
+	if pe.currentChangeSet == nil || pe.currentChangeSetBlock != blockNum || (prepared != nil && pe.currentChangeSet != prepared) {
 		// A stale changeset for a different block was already saved by hash, so
 		// overwriting it here loses nothing.
-		pe.currentChangeSet = &changeset.StateChangeSet{}
+		pe.currentChangeSet = prepared
+		if pe.currentChangeSet == nil {
+			pe.currentChangeSet = &changeset.StateChangeSet{}
+		}
 		pe.currentChangeSetBlock = blockNum
 		pe.currentChangeSetHash = common.Hash{}
 	}
@@ -1206,6 +1215,7 @@ func (pe *parallelExecutor) processRequest(execRequest *execRequest, applyTx kv.
 			if !ok {
 				executor = newBlockExec(blockNum, execRequest.blockHash, execRequest.gasPool, execRequest.accessList, execRequest.consumers, execRequest.profile, execRequest.exhausted)
 				executor.balSidecar = execRequest.balSidecar
+				executor.changeset = execRequest.changeset
 				// Set the coinbase once, before any worker runs, so self-loop workers
 				// can read it during validation without racing the exec loop.
 				if h := t.BlockHeader(); h != nil {
@@ -1836,6 +1846,8 @@ type blockRequest struct {
 	lastTxNum  uint64
 	blockTime  uint64
 	bal        types.BlockAccessList
+	// changeset is this execution's fresh changeset for the block, shared with its execRequest.
+	changeset *changeset.StateChangeSet
 }
 
 // calcMode is the commitment calculator's per-block strategy.
@@ -2420,6 +2432,7 @@ type execRequest struct {
 	profile      bool
 	exhausted    *ErrLoopExhausted
 	balSidecar   *types.BlockAccessListSidecar
+	changeset    *changeset.StateChangeSet
 }
 
 type blockExecutor struct {
@@ -2427,6 +2440,7 @@ type blockExecutor struct {
 	blockNum   uint64
 	blockHash  common.Hash
 	balSidecar *types.BlockAccessListSidecar
+	changeset  *changeset.StateChangeSet
 
 	tasks   []*exec.TxTask
 	results []*execResult

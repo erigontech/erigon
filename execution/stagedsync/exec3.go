@@ -36,6 +36,7 @@ import (
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/rawdb/rawdbhelpers"
 	"github.com/erigontech/erigon/db/rawdb/rawtemporaldb"
+	"github.com/erigontech/erigon/db/state/changeset"
 	"github.com/erigontech/erigon/db/state/execctx"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol"
@@ -661,7 +662,9 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 			// txResult/blockResult stream and on its own channel. inputTxNum
 			// has been advanced past this block's tasks by the loop above,
 			// so inputTxNum-1 is the block's final txNum.
+			var blockChangeset *changeset.StateChangeSet
 			if blockRequests != nil {
+				blockChangeset = &changeset.StateChangeSet{}
 				select {
 				case blockRequests <- &blockRequest{
 					blockNum:   b.NumberU64(),
@@ -671,6 +674,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 					lastTxNum:  inputTxNum - 1,
 					blockTime:  header.Time,
 					bal:        dbBAL,
+					changeset:  blockChangeset,
 				}:
 				case <-ctx.Done():
 					return ctx.Err()
@@ -689,6 +693,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				profile:      false,
 				exhausted:    exhausted,
 				balSidecar:   b.BlockAccessListSidecar(),
+				changeset:    blockChangeset,
 			}:
 			case <-ctx.Done():
 				return ctx.Err()

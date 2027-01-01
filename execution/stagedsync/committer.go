@@ -594,7 +594,13 @@ func (cc *commitmentCalculator) handleBlockRequest(ctx context.Context, req *blo
 	if len(req.bal) > 0 && !dbg.IgnoreBAL && dbg.BALDrivenCommitment {
 		mode = calcModeBALDriven
 	}
-	cc.pending[req.blockNum] = &pendingBlock{req: req, mode: mode}
+	pb := &pendingBlock{req: req, mode: mode}
+	if req.changeset != nil && cc.ownsChangeset(req.blockNum) {
+		// The exec loop saves the same changeset, so compute-ahead need not wait for its first txResult.
+		cc.doms.SavePastChangesetAccumulator(req.blockHash, req.blockNum, req.changeset)
+		pb.txSeen = true
+	}
+	cc.pending[req.blockNum] = pb
 	cc.maybeComputeAhead(ctx, req.blockNum)
 }
 
