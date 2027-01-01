@@ -1622,3 +1622,29 @@ func TestReadBlockWithSendersAcceptsTxsOfADeferredRecovery(t *testing.T) {
 	require.Same(t, r, taken)
 	require.Nil(t, bra.DeferredSenders(blockHash))
 }
+
+func TestAddSendersRecoveryEvictsOnlyAFinishedRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bra := NewBlockReadAheader()
+		oldest := newSendersRecovery(1)
+		bra.AddSendersRecovery(common.Hash{0}, oldest)
+		for i := byte(1); i < 4; i++ {
+			bra.AddSendersRecovery(common.Hash{i}, newSendersRecovery(1))
+		}
+		added := make(chan struct{})
+		go func() {
+			bra.AddSendersRecovery(common.Hash{4}, newSendersRecovery(1))
+			close(added)
+		}()
+		synctest.Wait()
+		select {
+		case <-added:
+			t.Fatal("a running recovery left the cache: it still sets senders on txs that the senders stage may recover again")
+		default:
+		}
+		oldest.finish(nil)
+		<-added
+		_, ok := bra.TakeSendersRecovery(common.Hash{0})
+		require.False(t, ok)
+	})
+}
