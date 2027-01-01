@@ -774,6 +774,8 @@ func TestPostEnvelopeStoredArrival(t *testing.T) {
 func setMatchingBlobTransaction(t *testing.T, f *envelopeContentsFixture) {
 	t.Helper()
 	bid := f.forkchoice.Blocks[f.root].Block.Body.GetSignedExecutionPayloadBid().Message
+	bid.GasLimit = 30_000_000
+	f.signedEnvelope.Message.Payload.GasLimit = bid.GasLimit
 	tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
 	raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
 	require.NoError(t, err)

@@ -2790,6 +2790,11 @@ func TestExecutionPayloadServiceReversedEnqueue(t *testing.T) {
 			job, _ := service.pending.jobs.Load(key)
 			created := job.(*pendingJob[*pendingEnvelopeJob]).creationTime
 
+			if path == "signed" {
+				different := *e
+				different.Signature[0] ^= 1
+				fcu.RecordGossipEnvelope(&different)
+			}
 			// The first delivery was delayed before it reached the queue.
 			duplicate := *e
 			if path == "signed" {
@@ -2971,6 +2976,11 @@ func TestExecutionPayloadServiceLiveReadFailure(t *testing.T) {
 			s.now = func() time.Time { return deadline.Add(-time.Millisecond) }
 			require.ErrorIs(t, s.ProcessMessage(t.Context(), nil, env), ErrIgnore)
 			require.Equal(t, 1, reads)
+			if mode != "seen" {
+				token, claimErr := f.EnvelopeGossipAdmissions.TryClaim(root, 1)
+				require.NoError(t, claimErr, "a failed second lookup must release the seen admission")
+				f.EnvelopeGossipAdmissions.Finish(token, false)
+			}
 			if mode != "held on second lookup" {
 				require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 				s.pending.processPending(t.Context())
@@ -3096,7 +3106,6 @@ func TestDuplicateRetryNeedsMatchingBidAndStorage(t *testing.T) {
 	root := common.Hash{1}
 	block := newTestGloasBlock(100, 1)
 	env := newTestSignedEnvelope(100, root, 1)
-	f.Blocks[root] = block
 	now := time.Now()
 	s.retryLiveDuplicate(block, env, now)
 	require.Zero(t, s.pending.count.Load(), "the stored copy disappeared")
@@ -3106,4 +3115,32 @@ func TestDuplicateRetryNeedsMatchingBidAndStorage(t *testing.T) {
 	require.Zero(t, s.pending.count.Load(), "different bid")
 	require.False(t, s.handleDuplicate(block, env, now, true))
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, now.Add(time.Second)))
+}
+
+func TestHeldEnvelopeDuringReplayCooldown(t *testing.T) {
+	for _, match := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			s, f := newPendingEnvelopeTestService(t)
+			root := common.Hash{1}
+			env := newTestSignedEnvelope(100, root, 1)
+			deadline := time.Now()
+			_, err := s.queuePendingEnvelope(root, env, deadline.Add(-time.Millisecond))
+			require.NoError(t, err)
+			f.Blocks[root] = newTestGloasBlock(100, 1)
+			f.ValidateExecutionPayloadEnvelopeForGossipErr = forkchoice.ErrExecutionPayloadEnvelopeStateReplayFailed
+			s.pending.processPending(t.Context())
+			held := *env
+			if !match {
+				held.Signature[0] ^= 1
+			}
+			f.RecordGossipEnvelope(&held)
+			time.Sleep(pendingEnvelopeCheckInterval)
+			s.pending.processPending(t.Context())
+			require.Equal(t, match, f.ExecutionPayloadReceivedBefore(root, deadline))
+			require.False(t, f.HasEnvelope(root))
+			if !match {
+				require.Equal(t, int32(1), s.pending.count.Load())
+			}
+		})
+	}
 }

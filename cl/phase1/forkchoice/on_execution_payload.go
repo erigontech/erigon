@@ -1390,7 +1390,7 @@ func (f *ForkChoiceStore) RecordValidatedEnvelopeArrival(signed *cltypes.SignedE
 
 func (f *ForkChoiceStore) recordValidatedEnvelopeArrivalLocked(signed *cltypes.SignedExecutionPayloadEnvelope, receivedAt time.Time) {
 	root, payload := signed.Message.BeaconBlockRoot, signed.Message.Payload
-	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) {
+	if receivedAt.IsZero() || f.payloadInvalidatedLocked(root, payload.BlockHash) || f.executionHashMarkedInvalid(payload.ParentHash) || f.IsEnvelopeRejected(root) || f.cutOffByInvalidation(root) {
 		return
 	}
 	f.recordExecutionPayloadArrival(root, payload.SlotNumber, receivedAt)

@@ -6740,17 +6740,55 @@ func TestParkedEnvelopeWithInvalidParent(t *testing.T) {
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 }
 
+type receiptLockGraph struct {
+	*persistedEnvelopeForkGraph
+	check func()
+}
+
+func (g receiptLockGraph) IsEnvelopeRejected(root common.Hash) bool {
+	g.check()
+	return g.persistedEnvelopeForkGraph.IsEnvelopeRejected(root)
+}
+
 func TestValidatedReceiptRechecksUnderLock(t *testing.T) {
 	cfg, state, block, env := validAdmissionCancellationFixture(t)
 	root := env.Message.BeaconBlockRoot
-	f, _ := newParkedReceiptStore(t, cfg, state, block, root)
+	f, graph := newParkedReceiptStore(t, cfg, state, block, root)
+	checked := false
+	f.forkGraph = receiptLockGraph{graph, func() {
+		checked = true
+		if f.mu.TryLock() {
+			f.mu.Unlock()
+			t.Fatal("validation and receipt must share the fork-choice lock")
+		}
+	}}
 	deadline := time.Now()
 	f.RecordValidatedEnvelopeArrival(env, deadline)
-	// Invalidation can win after gossip checks the envelope but before recording it.
-	f.mu.Lock()
+	require.True(t, checked)
 	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
-	f.recordValidatedEnvelopeArrivalLocked(env, deadline.Add(-time.Millisecond))
-	f.mu.Unlock()
+	f.RecordValidatedEnvelopeArrival(env, deadline.Add(-time.Millisecond))
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Millisecond)))
+}
+
+func TestReceiptRejectsFullParent(t *testing.T) {
+	parent, child := common.Hash{1}, common.Hash{2}
+	for _, full := range []bool{false, true} {
+		f := newPayloadVoteTestStore(t, parent, true, false)
+		graph := newOptimisticTestGraph(f)
+		graph.addBlock(parent, &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: common.Hash{10}})
+		env := validIngressEnvelope(f.beaconCfg, child)
+		payload := env.Message.Payload
+		payload.BlockHash = common.Hash{12}
+		payload.ParentHash = common.Hash{10}
+		if full {
+			payload.ParentHash = common.Hash{11}
+		}
+		graph.addBlock(child, payload).Block.ParentRoot = parent
+		graph.rejectedEnvelopes[parent] = true
+		require.Equal(t, full, f.cutOffByInvalidation(child))
+		deadline := time.Now()
+		f.RecordKnownEnvelopeArrival(env, deadline.Add(-time.Millisecond))
+		require.Equal(t, !full, f.ExecutionPayloadReceivedBefore(child, deadline))
+	}
 }

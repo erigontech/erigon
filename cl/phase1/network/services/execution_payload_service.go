@@ -791,6 +791,13 @@ func (s *executionPayloadService) tryProcessPendingEnvelope(ctx context.Context,
 		retry := retryAt.(pendingEnvelopeLookupRetry)
 		// A stored copy ends a replay wait. A disk retry applies only while the copy is stored.
 		if retry.retryAt > time.Now().UnixNano() && retry.stateReplay != s.forkchoiceStore.HasEnvelope(key.blockRoot) {
+			// A held copy can prove timing while columns are missing.
+			// Keep the replay backoff and the job until import can proceed.
+			if retry.stateReplay {
+				if held, _ := s.forkchoiceStore.GetGossipEnvelope(key.blockRoot); held.Equal(job.envelope) {
+					s.forkchoiceStore.RecordKnownEnvelopeArrival(job.envelope, job.receivedAt)
+				}
+			}
 			job.processing.Store(false)
 			return pendingJobKeep
 		}
