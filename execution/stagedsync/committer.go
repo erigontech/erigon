@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"runtime/pprof"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/erigontech/erigon/common"
@@ -695,7 +697,9 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	// the step's commitment .kv lags its account/storage .kv. The per-tx BAL lets
 	// compute-ahead do this mid-block.
 	aCk0 := time.Now()
+	ruCk0 := npRusage()
 	after, err := cc.checkpointStepsFromBAL(ctx, req, vm, base)
+	ruCk1 := npRusage()
 	if err != nil {
 		fail(err)
 		return
@@ -704,6 +708,13 @@ func (cc *commitmentCalculator) computeBlockFromBAL(ctx context.Context, pb *pen
 	aR0 := time.Now()
 	rh, flushOwn, err := cc.computeRootFromBAL(ctx, req, vm, base, after, math.MaxUint32, targetOf(br))
 	aRoot = time.Since(aR0)
+	if logNpPhases {
+		ruR1 := npRusage()
+		cc.logger.Info("[np-phase] ahead-cpu", "blk", req.blockNum, "accounts", len(req.bal),
+			"ckptCpu", ruCk1.cpu-ruCk0.cpu, "ckptMajflt", ruCk1.majflt-ruCk0.majflt, "ckptMinflt", ruCk1.minflt-ruCk0.minflt,
+			"rootCpu", ruR1.cpu-ruCk1.cpu, "rootMajflt", ruR1.majflt-ruCk1.majflt, "rootMinflt", ruR1.minflt-ruCk1.minflt,
+			"gomaxprocs", runtime.GOMAXPROCS(0))
+	}
 	if err != nil {
 		fail(fmt.Errorf("BAL-driven compute-ahead block %d: %w", req.blockNum, err))
 		return
@@ -1258,3 +1269,14 @@ func (r *asOfStateReader) clone(tx kv.TemporalTx, workerCtx context.Context) com
 // BindsWorkerTx: CloneForWorker rebinds roTx and the domain reader to the handed
 // tx, so every read resolves on the worker's own tx and the fold need not serialize.
 func (r *asOfStateReader) BindsWorkerTx() bool { return true }
+
+type npRu struct {
+	cpu            time.Duration
+	majflt, minflt int64
+}
+
+func npRusage() npRu {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return npRu{cpu: time.Duration(ru.Utime.Nano() + ru.Stime.Nano()), majflt: ru.Majflt, minflt: ru.Minflt}
+}
