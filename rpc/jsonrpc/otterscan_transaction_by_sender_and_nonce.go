@@ -84,8 +84,8 @@ func (api *OtterscanAPIImpl) GetTransactionBySenderAndNonce(ctx context.Context,
 	var nonceTxnID uint64
 	var searchErr error
 
-	if nextTxnID == 0 {
-		nextTxnID = prevTxnID + 1
+	if nextTxnID < prevTxnID {
+		nextTxnID = prevTxnID
 	}
 	// Binary search in [prevTxnID, nextTxnID + 1] range; get first block where desired nonce appears
 	// can be replaced by full-scan over ttx.HistoryRange([prevTxnID, nextTxnID + 1])?
