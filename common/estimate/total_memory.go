@@ -73,7 +73,7 @@ func probeMemory() {
 			cgroup = cgroupsMemLimit
 		}
 
-		var pageCacheCgroup uint64
+		pageCacheCgroup := cgroup
 		if limit, err := cgroupsPageCacheLimit(cgroup); err == nil {
 			pageCacheCgroup = limit
 		}

@@ -153,7 +153,7 @@ func New(label kv.Label, log log.Logger) MdbxOpts {
 			opts = opts.SafeNoSync()
 		}
 		if dbg.MdbxNoSyncUnsafe {
-			opts = opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.UtterlyNoSync | mdbx.NoMetaSync })
+			opts.flags = opts.flags&^mdbx.Durable | mdbx.UtterlyNoSync | mdbx.NoMetaSync
 		}
 	}
 
@@ -196,14 +196,14 @@ func (opts MdbxOpts) SyncInCommitIfUnsyncedFor(d time.Duration) MdbxOpts {
 // SafeNoSync defers the sync to the poller. Mdbx keeps the last synced commit-point, so a crash
 // rolls back to it and never corrupts the file. It is the default; Durable opts out.
 func (opts MdbxOpts) SafeNoSync() MdbxOpts {
-	return opts.Flags(func(f uint) uint { return f&^mdbx.Durable | mdbx.SafeNoSync })
+	opts.flags = opts.flags&^mdbx.Durable | mdbx.SafeNoSync
+	return opts
 }
 
 // Durable syncs on every commit, undoing SafeNoSync.
 func (opts MdbxOpts) Durable() MdbxOpts {
-	return opts.Flags(func(f uint) uint {
-		return f&^(mdbx.UtterlyNoSync|mdbx.SafeNoSync|mdbx.NoMetaSync) | mdbx.Durable
-	})
+	opts.flags = opts.flags&^(mdbx.UtterlyNoSync|mdbx.SafeNoSync|mdbx.NoMetaSync) | mdbx.Durable
+	return opts
 }
 
 // resolveSync settles the sync mode once every option is in, so no setter order can leave a
@@ -216,7 +216,8 @@ func (opts MdbxOpts) resolveSync() MdbxOpts {
 	}
 	if opts.HasFlag(mdbx.Readonly) || opts.HasFlag(mdbx.Accede) {
 		opts.syncBytes, opts.pollerSyncPeriod = nil, 0
-		return opts.Flags(func(f uint) uint { return f &^ mdbx.SafeNoSync })
+		opts.flags &^= mdbx.SafeNoSync
+		return opts
 	}
 	if !opts.HasFlag(mdbx.SafeNoSync) {
 		return opts
@@ -252,10 +253,9 @@ func (opts MdbxOpts) utterlyNoSync() bool {
 	return opts.flags&(mdbx.UtterlyNoSync&^mdbx.SafeNoSync) != 0
 }
 
-// Flags calls f once. An f that sets NoReadahead turns off the automatic readahead choice.
+// Flags calls f once. Its NoReadahead bit replaces the automatic readahead choice.
 func (opts MdbxOpts) Flags(f func(uint) uint) MdbxOpts {
-	flags := f(opts.flags)
-	return opts.setFlags(flags, (flags^opts.flags)&mdbx.NoReadahead != 0)
+	return opts.setFlags(f(opts.flags), true)
 }
 
 func (opts MdbxOpts) AddFlags(flags uint) MdbxOpts {

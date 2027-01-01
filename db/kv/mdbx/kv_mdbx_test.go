@@ -150,6 +150,30 @@ func TestChaindataReadaheadExplicitFlagWins(t *testing.T) {
 	}
 }
 
+func TestChaindataReadaheadTooBigForMemory(t *testing.T) {
+	t.Setenv("CHAINDATA_READAHEAD", "")
+	mdbx.SetPageCacheMemory(t, 1)
+	for _, tc := range []struct {
+		name            string
+		set             func(mdbx.MdbxOpts) mdbx.MdbxOpts
+		wantNoReadahead bool
+	}{
+		{"RemoveFlags turns readahead on", func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.RemoveFlags(mdbxgo.NoReadahead) }, false},
+		{"Flags turns readahead on", func(o mdbx.MdbxOpts) mdbx.MdbxOpts {
+			return o.Flags(func(f uint) uint { return f &^ mdbxgo.NoReadahead })
+		}, false},
+		{"sync modes keep the automatic choice", func(o mdbx.MdbxOpts) mdbx.MdbxOpts { return o.Durable().SafeNoSync() }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := mdbx.New(dbcfg.ChainDB, log.New()).Path(t.TempDir()).MapSize(128 * datasize.MB)
+			opts.MustOpen().Close() // the automatic choice reads the size of an existing mdbx.dat
+			db := tc.set(opts).MustOpen()
+			t.Cleanup(db.Close)
+			require.Equal(t, tc.wantNoReadahead, envHasNoReadahead(t, db))
+		})
+	}
+}
+
 func TestFlagsCallsFOnceWithTheFlags(t *testing.T) {
 	for _, value := range []string{"", "false"} {
 		t.Run("CHAINDATA_READAHEAD="+value, func(t *testing.T) {
