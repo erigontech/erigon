@@ -1164,3 +1164,35 @@ func TestIncompletePeerIDKeepsStream(t *testing.T) {
 		require.Equal(t, []*PeerId{PeerIdFromUint64(1)}, tracker.ListPeers())
 	})
 }
+
+func TestPenaltyCapacityIsPerSentry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		test := newMessageListenerTest(t)
+		defer test.ctxCancel()
+		slow := direct.NewMockSentryClient(gomock.NewController(t))
+		release := make(chan struct{})
+		defer close(release)
+		slow.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				<-release
+				return &emptypb.Empty{}, nil
+			}).Times(maxPendingPenalties)
+		var calls atomic.Int32
+		test.sentryClient.EXPECT().PenalizePeer(gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+			func(context.Context, *sentryproto.PenalizePeerRequest, ...grpc.CallOption) (*emptypb.Empty, error) {
+				calls.Add(1)
+				return &emptypb.Empty{}, nil
+			}).Times(maxPendingPenalties + 2)
+		p := NewPeerPenalizer(libsentry.NewSentryMultiplexer([]sentryproto.SentryClient{slow, test.sentryClient}))
+		for i := range maxPendingPenalties {
+			p.penalizeAsync(test.ctx, PeerIdFromUint64(uint64(i)), test.logger)
+		}
+		synctest.Wait()
+		time.Sleep(penaltyTimeout)
+		synctest.Wait()
+		p.penalizeAsync(test.ctx, PeerIdFromUint64(maxPendingPenalties), test.logger)
+		synctest.Wait()
+		require.ErrorIs(t, p.Penalize(test.ctx, PeerIdFromUint64(maxPendingPenalties+1)), context.DeadlineExceeded)
+		require.Equal(t, int32(maxPendingPenalties+2), calls.Load())
+	})
+}

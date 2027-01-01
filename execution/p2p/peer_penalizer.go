@@ -18,11 +18,13 @@ package p2p
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/node/gointerfaces/sentryproto"
+	"github.com/erigontech/erigon/p2p/sentry/libsentry"
 )
 
 const penaltyTimeout = time.Second
@@ -31,16 +33,27 @@ const penaltyTimeout = time.Second
 const maxPendingPenalties = 64
 
 func NewPeerPenalizer(sentryClient sentryproto.SentryClient) *PeerPenalizer {
-	return &PeerPenalizer{sentryClient: sentryClient, slots: make(chan struct{}, maxPendingPenalties)}
+	sources := libsentry.Sources(sentryClient)
+	p := &PeerPenalizer{sources: make([]penaltySource, len(sources))}
+	for i, source := range sources {
+		p.sources[i].sentryClient = source
+		p.sources[i].slots = make(chan struct{}, maxPendingPenalties)
+	}
+	return p
 }
 
 type PeerPenalizer struct {
-	sentryClient sentryproto.SentryClient
-	slots        chan struct{}
-	async        sync.Map // PeerId to the current inbound kick
+	sources []penaltySource
+	async   sync.Map // PeerId to the current inbound kick
 }
 
-func (p *PeerPenalizer) kick(ctx context.Context, id PeerId) error {
+// A stalled direct RPC holds capacity only on its own sentry.
+type penaltySource struct {
+	sentryClient sentryproto.SentryClient
+	slots        chan struct{}
+}
+
+func (p *penaltySource) kick(ctx context.Context, id PeerId) error {
 	defer func() { <-p.slots }()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -52,6 +65,19 @@ func (p *PeerPenalizer) kick(ctx context.Context, id PeerId) error {
 func (p *PeerPenalizer) Penalize(ctx context.Context, peerId *PeerId) error {
 	ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
 	defer cancel()
+	if len(p.sources) == 1 {
+		return p.sources[0].penalize(ctx, *peerId)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, len(p.sources))
+	for i := range p.sources {
+		wg.Go(func() { errs[i] = p.sources[i].penalize(ctx, *peerId) })
+	}
+	wg.Wait()
+	return errors.Join(errs...)
+}
+
+func (p *penaltySource) penalize(ctx context.Context, id PeerId) error {
 	select {
 	case p.slots <- struct{}{}:
 	case <-ctx.Done():
@@ -59,7 +85,6 @@ func (p *PeerPenalizer) Penalize(ctx context.Context, peerId *PeerId) error {
 	}
 	// Each caller owns its deadline and can kick a replacement connection.
 	done := make(chan error, 1)
-	id := *peerId
 	go func() { done <- p.kick(ctx, id) }()
 	select {
 	case err := <-done:
@@ -75,19 +100,41 @@ func (p *PeerPenalizer) penalizeAsync(ctx context.Context, peerId *PeerId, logge
 	if _, loaded := p.async.LoadOrStore(id, token); loaded {
 		return
 	}
-	select {
-	case p.slots <- struct{}{}:
-	default:
+	// Coalesce a burst for this connection, but release each sentry's
+	// capacity as soon as its own call returns.
+	ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
+	done := make(chan struct{}, len(p.sources))
+	started := 0
+	for i := range p.sources {
+		source := &p.sources[i]
+		select {
+		case source.slots <- struct{}{}:
+		default:
+			logger.Debug("Too many pending peer penalties", "peerId", peerId, "source", i)
+			continue
+		}
+		started++
+		go func() {
+			if err := source.kick(ctx, id); err != nil {
+				logger.Debug("Peer penalty failed", "peerId", &id, "source", i, "err", err)
+			}
+			done <- struct{}{}
+		}()
+	}
+	if started == 0 {
+		cancel()
 		p.async.CompareAndDelete(id, token)
-		logger.Debug("Too many pending peer penalties", "peerId", peerId)
 		return
 	}
 	go func() {
-		defer p.async.CompareAndDelete(id, token)
-		ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
 		defer cancel()
-		if err := p.kick(ctx, id); err != nil {
-			logger.Debug("Peer penalty failed", "peerId", &id, "err", err)
+		defer p.async.CompareAndDelete(id, token)
+		for range started {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 }
