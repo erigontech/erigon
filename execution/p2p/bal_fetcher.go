@@ -323,21 +323,29 @@ func (f *balFetcher) fetchOnce(ctx context.Context, reqs []BALRequest, peerId *P
 }
 
 func (f *balFetcher) Penalize(ctx context.Context, peerIds []PeerId) {
-	var group errgroup.Group
-	group.SetLimit(maxPendingPenalties)
-	for _, peerId := range peerIds {
-		if ctx.Err() != nil {
-			break
-		}
-		group.Go(func() error {
-			f.logger.Debug("[p2p.bal] penalizing peer for bad BAL response", "peerId", &peerId)
-			if err := f.peerPenalizer.Penalize(ctx, &peerId); err != nil {
-				f.logger.Debug("[p2p.bal] failed to penalize peer", "peerId", &peerId, "err", err)
+	// A blocked source must not hold back the next wave on a healthy one.
+	var writers sync.WaitGroup
+	for i := range f.peerPenalizer.sources {
+		source := &f.peerPenalizer.sources[i]
+		writers.Go(func() {
+			var group errgroup.Group
+			group.SetLimit(maxPendingPenalties)
+			for _, peerId := range peerIds {
+				if ctx.Err() != nil {
+					break
+				}
+				group.Go(func() error {
+					f.logger.Debug("[p2p.bal] penalizing peer for bad BAL response", "peerId", &peerId, "source", i)
+					if err := source.penalize(ctx, peerId); err != nil {
+						f.logger.Debug("[p2p.bal] failed to penalize peer", "peerId", &peerId, "source", i, "err", err)
+					}
+					return nil
+				})
 			}
-			return nil
+			_ = group.Wait()
 		})
 	}
-	_ = group.Wait()
+	writers.Wait()
 }
 
 func filterBlockAccessLists(peerId *PeerId, requestId uint64) func(*DecodedInboundMessage[BlockAccessListsEnvelope]) bool {

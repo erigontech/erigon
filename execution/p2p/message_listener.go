@@ -179,7 +179,7 @@ func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTrac
 		if msg.EventId == sentryproto.PeerEvent_Connect {
 			// A kick can still be waiting on another sentry after this peer reconnects.
 			if ml.peerPenalizer != nil {
-				ml.peerPenalizer.async.Delete(*id)
+				ml.peerPenalizer.reconnected(*id)
 			}
 			pt.peerConnected(id)
 		} else {
@@ -311,10 +311,20 @@ func (ml *MessageListener) listenInboundMessages(ctx context.Context) {
 }
 
 func (ml *MessageListener) listenPeerEventsBackground(ctx context.Context) {
-	ml.listenPeerEvents(ctx, ml.sentryClient, "Background", func(_ context.Context, msg *sentryproto.PeerEvent) error {
-		ml.peerEventObservers.NotifySync(msg)
-		return nil
-	})
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, source := range libsentry.Sources(ml.sentryClient) {
+		wg.Go(func() {
+			ml.listenPeerEvents(ctx, source, "Background", func(_ context.Context, msg *sentryproto.PeerEvent) error {
+				// Plain observers have always received one callback at a time.
+				mu.Lock()
+				defer mu.Unlock()
+				ml.peerEventObservers.NotifySync(msg)
+				return nil
+			})
+		})
+	}
+	wg.Wait()
 }
 
 func (ml *MessageListener) listenPeerEvents(ctx context.Context, source sentryproto.SentryClient, suffix string, handler func(context.Context, *sentryproto.PeerEvent) error) {

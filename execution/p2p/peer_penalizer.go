@@ -44,13 +44,13 @@ func NewPeerPenalizer(sentryClient sentryproto.SentryClient) *PeerPenalizer {
 
 type PeerPenalizer struct {
 	sources []penaltySource
-	async   sync.Map // PeerId to the current inbound kick
 }
 
 // A stalled direct RPC holds capacity only on its own sentry.
 type penaltySource struct {
 	sentryClient sentryproto.SentryClient
 	slots        chan struct{}
+	async        sync.Map // PeerId to the current inbound kick on this sentry
 }
 
 func (p *penaltySource) kick(ctx context.Context, id PeerId) error {
@@ -63,8 +63,6 @@ func (p *penaltySource) kick(ctx context.Context, id PeerId) error {
 }
 
 func (p *PeerPenalizer) Penalize(ctx context.Context, peerId *PeerId) error {
-	ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
-	defer cancel()
 	if len(p.sources) == 1 {
 		return p.sources[0].penalize(ctx, *peerId)
 	}
@@ -78,6 +76,8 @@ func (p *PeerPenalizer) Penalize(ctx context.Context, peerId *PeerId) error {
 }
 
 func (p *penaltySource) penalize(ctx context.Context, id PeerId) error {
+	ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
+	defer cancel()
 	select {
 	case p.slots <- struct{}{}:
 	case <-ctx.Done():
@@ -94,47 +94,36 @@ func (p *penaltySource) penalize(ctx context.Context, id PeerId) error {
 	}
 }
 
-func (p *PeerPenalizer) penalizeAsync(ctx context.Context, peerId *PeerId, logger log.Logger) {
-	id := *peerId
-	token := new(byte)
-	if _, loaded := p.async.LoadOrStore(id, token); loaded {
-		return
+func (p *PeerPenalizer) reconnected(id PeerId) {
+	for i := range p.sources {
+		p.sources[i].async.Delete(id)
 	}
-	// Coalesce a burst for this connection, but release each sentry's
-	// capacity as soon as its own call returns.
-	ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
-	done := make(chan struct{}, len(p.sources))
-	started := 0
+}
+
+func (p *PeerPenalizer) penalizeAsync(ctx context.Context, peerId *PeerId, logger log.Logger) {
+	// Message and Connect events use independent streams. A finished kick
+	// must not stay pending just because another sentry is slow.
 	for i := range p.sources {
 		source := &p.sources[i]
+		id := *peerId
+		token := new(byte)
+		if _, loaded := source.async.LoadOrStore(id, token); loaded {
+			continue
+		}
 		select {
 		case source.slots <- struct{}{}:
 		default:
+			source.async.CompareAndDelete(id, token)
 			logger.Debug("Too many pending peer penalties", "peerId", peerId, "source", i)
 			continue
 		}
-		started++
 		go func() {
+			defer source.async.CompareAndDelete(id, token)
+			ctx, cancel := context.WithTimeout(ctx, penaltyTimeout)
+			defer cancel()
 			if err := source.kick(ctx, id); err != nil {
 				logger.Debug("Peer penalty failed", "peerId", &id, "source", i, "err", err)
 			}
-			done <- struct{}{}
 		}()
 	}
-	if started == 0 {
-		cancel()
-		p.async.CompareAndDelete(id, token)
-		return
-	}
-	go func() {
-		defer cancel()
-		defer p.async.CompareAndDelete(id, token)
-		for range started {
-			select {
-			case <-done:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
 }
