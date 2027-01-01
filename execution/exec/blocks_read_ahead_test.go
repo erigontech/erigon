@@ -1309,11 +1309,14 @@ func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
 		mmap.BatchPrefetch = false
 		logs := captureWarnings(t)
 		var begins atomic.Int64
-		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
 			if begins.Add(1) == 1 {
 				return nil, kv.ErrReadTxLimitExceeded
 			}
 			time.Sleep(time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, errors.New("database read failed")
 		}}
 
@@ -1327,11 +1330,14 @@ func TestBlockReadAheaderLogsCreditsErrorBesideFullReadPool(t *testing.T) {
 func TestWarmBALStateKeepsReadFailureOfASecondWorkerBesidePermitRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var begins atomic.Int64
-		db := &commitmentBeginFuncDB{begin: func(context.Context) (kv.Tx, error) {
+		db := &commitmentBeginFuncDB{begin: func(ctx context.Context) (kv.Tx, error) {
 			if begins.Add(1) == 1 {
 				return nil, kv.ErrReadTxLimitExceeded
 			}
 			time.Sleep(time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			return nil, errors.New("database read failed")
 		}}
 		bal := threeAccountChanges()
@@ -1340,7 +1346,7 @@ func TestWarmBALStateKeepsReadFailureOfASecondWorkerBesidePermitRefusal(t *testi
 		err := NewBlockReadAheader().warmBALState(t.Context(), db, bal, tasks, balCodeWarmupNone, nil, workers)
 
 		require.Equal(t, int64(2), begins.Load(), "each state worker begins one read transaction")
-		require.ErrorContains(t, firstFailure(err), "database read failed")
+		require.EqualError(t, err, "database read failed")
 	})
 }
 

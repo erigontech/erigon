@@ -188,7 +188,7 @@ func TestWarmBALCommitmentKeepsReadFailureJoinedWithPermitRefusal(t *testing.T) 
 
 	require.ErrorIs(t, err, kv.ErrReadTxLimitExceeded)
 	require.False(t, warmupSkipped(err))
-	require.ErrorIs(t, firstFailure(nil, err), readErr)
+	require.ErrorIs(t, err, readErr)
 }
 
 func TestWarmBALCommitmentCollectsWorkerFactoryErrors(t *testing.T) {
