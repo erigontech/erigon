@@ -2181,6 +2181,9 @@ func TestIntegrityCodeHashLatest(t *testing.T) {
 	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--failFast=false", "--seed", "1"})
 	require.ErrorIs(t, err, integrity.ErrIntegrity)
 	require.ErrorContains(t, err, "CodeHashLatest: found 2 problem(s)")
+
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--sample", "0.000001", "--seed", "1"})
+	require.NoError(t, err)
 }
 
 func TestIntegrityCommitmentKviChecksOffsetsByDefault(t *testing.T) {
