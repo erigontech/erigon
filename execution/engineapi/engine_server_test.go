@@ -888,6 +888,67 @@ func TestNewPayloadGasLimitRejectionReportsLatestValidAncestor(t *testing.T) {
 	})
 }
 
+// On Amsterdam, a payload over its gas limit whose block access list is only over the item limit that the gas limit
+// sets reports its latest valid ancestor. A list that is also malformed keeps a null latestValidHash.
+func TestNewPayloadV5GasLimitRejectionWithBlockAccessListOverItemLimit(t *testing.T) {
+	t.Parallel()
+
+	parent := makeParentHeader(1000)
+	parent.Number.SetUint64(1000)
+	parentHash := parent.Hash()
+	to := common.Address{0x1}
+	for _, test := range []struct {
+		name            string
+		bal             types.BlockAccessList
+		wantErr         string
+		wantLatestValid *common.Hash
+	}{
+		{name: "valid list", bal: types.BlockAccessList{{Address: common.Address{1}}}, wantErr: "gas limit reached: 1 transactions", wantLatestValid: &parentHash},
+		{name: "unsorted accounts", bal: types.BlockAccessList{{Address: common.Address{2}}, {Address: common.Address{1}}}, wantErr: "account addresses must be strictly increasing"},
+		{name: "index beyond the transactions", bal: types.BlockAccessList{{Address: common.Address{1}, BalanceChanges: []*types.BalanceChange{{Index: 3}}}}, wantErr: "exceeds len(transactions)+1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
+			raw, err := types.EncodeBlockAccessListBytes(test.bal)
+			require.NoError(t, err)
+			txs := types.Transactions{&types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21_000}}}
+			header := makeParentHeader(1001)
+			header.Number.SetUint64(1001)
+			header.ParentHash = parentHash
+			header.UncleHash = empty.UncleHash
+			header.GasLimit = 1 // no transaction fits, and no block access list item
+			header.TxHash = types.DeriveSha(txs)
+			withdrawals := types.Withdrawals{}
+			withdrawalsHash := types.DeriveSha(withdrawals)
+			header.WithdrawalsHash = &withdrawalsHash
+			header.BlobGasUsed = new(uint64)
+			header.ExcessBlobGas = new(uint64)
+			header.ParentBeaconBlockRoot = &common.Hash{}
+			header.RequestsHash = (types.FlatRequests{}).Hash()
+			balHash := crypto.Keccak256Hash(raw)
+			header.BlockAccessListHash = &balHash
+			header.SlotNumber = new(uint64)
+			block := types.NewBlockFromStorage(header.Hash(), header, txs, nil, withdrawals, nil)
+			payload, err := engine_types.ExecutionPayloadFromBlock(block)
+			require.NoError(t, err)
+			balBytes := hexutil.Bytes(raw)
+			payload.BlockAccessList = &balBytes
+
+			srv := newBlobValidationTestServer(t, allForksChainConfig(), &stubExecutionModule{
+				getHeaderFunc:   getHeaderReturning(parentHash, parent),
+				isValidatedFunc: func(hash common.Hash) bool { return hash == parentHash },
+			})
+			srv.test = true
+			status, err := srv.NewPayloadV5(t.Context(), payload, []common.Hash{}, header.ParentBeaconBlockRoot, []hexutil.Bytes{})
+			require.NoError(t, err)
+			require.Equal(t, engine_types.InvalidStatus, status.Status)
+			require.ErrorContains(t, status.ValidationError.Error(), test.wantErr)
+			require.Equal(t, test.wantLatestValid, status.LatestValidHash)
+		})
+	}
+}
+
 func TestNewPayloadOverBlobLimit(t *testing.T) {
 	t.Parallel()
 

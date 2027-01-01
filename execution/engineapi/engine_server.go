@@ -377,7 +377,7 @@ func (e *EngineServer) rejectBadBlock(ctx context.Context, blockHash, parentHash
 // misc.ErrMismatchBlobHashes as hashErr when their blob versioned hashes differ from a non-nil expected list. The
 // transactions are decoded one at a time, so memory in use stays bounded.
 func checkOverGasLimitTransactions(raw []hexutil.Bytes, expected []common.Hash) (hashErr, err error) {
-	var count int
+	var hashes []common.Hash
 	for _, transaction := range raw {
 		if types.TypedTransactionMarshalledAsRlpString(transaction) {
 			return nil, errTypedTxnAsRlpString
@@ -389,17 +389,22 @@ func checkOverGasLimitTransactions(raw []hexutil.Bytes, expected []common.Hash) 
 		if _, err := protocol.TransactionGasLimits(txn, false); err != nil {
 			return nil, err
 		}
-		for _, h := range txn.GetBlobHashes() {
-			if count < len(expected) && h != expected[count] {
-				hashErr = misc.ErrMismatchBlobHashes
-			}
-			count++
-		}
+		hashes = append(hashes, txn.GetBlobHashes()...)
 	}
-	if expected != nil && count != len(expected) {
+	if expected != nil && !slices.Equal(expected, hashes) {
 		hashErr = misc.ErrMismatchBlobHashes
 	}
 	return hashErr, nil
+}
+
+// validateBlockAccessListWithoutItemLimit runs the checks of a block access list for its block, except the item limit
+// that the block gas limit sets. Memory in use stays bounded by the size of raw.
+func validateBlockAccessListWithoutItemLimit(raw []byte, txCount int, bogota bool) error {
+	sidecar, err := types.DecodeBlockAccessListSidecarForBlock(raw, math.MaxUint64, txCount, bogota)
+	if err != nil {
+		return err
+	}
+	return sidecar.ValidateForBlock(math.MaxUint64, txCount, bogota)
 }
 
 func invalidPayloadStatus(err error) *engine_types.PayloadStatus {
@@ -622,6 +627,11 @@ func (e *EngineServer) newPayload(ctx context.Context, req *engine_types.Executi
 	}
 	if invalidTransactionStatus != nil {
 		return invalidTransactionStatus, nil
+	}
+	if blockAccessListErr != nil && gasLimitErr != nil {
+		// The gas limit also sets the item limit of the block access list. When the list is only over that limit,
+		// the gas limit rejection below reports the latest valid ancestor.
+		blockAccessListErr = validateBlockAccessListWithoutItemLimit(*req.BlockAccessList, len(req.Transactions), e.config.IsBogota(header.Time))
 	}
 	if blockAccessListErr != nil {
 		return invalidPayloadStatus(blockAccessListErr), nil

@@ -1518,7 +1518,8 @@ func zeroTypeByteLegacy(t *testing.T, txn types.Transaction) hexutil.Bytes {
 	return append(hexutil.Bytes{types.LegacyTxType}, buf.Bytes()...)
 }
 
-// An Amsterdam payload with too many transactions reports its parent only when its block access list is valid.
+// An Amsterdam payload with too many transactions reports its parent only when its block access list is valid, or
+// fails only the item limit of its gas limit.
 func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.T) {
 	const txCount = 3
 	to := common.Address{0x1}
@@ -1561,8 +1562,22 @@ func TestSSZRESTNewPayloadExcessTransactionsValidatesBlockAccessList(t *testing.
 		},
 		// Index 0 is the pre-execution change, so the last of the three transactions has index txCount.
 		{name: "change at the last transaction index", gasLimit: twoTransactions, bal: types.BlockAccessList{balance(0x2, txCount)}, wantErr: "gas limit reached", wantLatestValid: true},
-		// A list with more items than the gas limit allows is rejected on its own, with a null latestValidHash.
-		{name: "over the item limit", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "block access list too large"},
+		{name: "over the item limit only", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount-1), balance(0x3, txCount+1)}, wantErr: "gas limit reached", wantLatestValid: true},
+		{name: "over the item limit and unordered", gasLimit: 1, bal: types.BlockAccessList{balance(0x3, 1), balance(0x2, 1)}, wantErr: "account addresses must be strictly increasing"},
+		{name: "over the item limit and past the post-execution index", gasLimit: 1, bal: types.BlockAccessList{balance(0x2, txCount+2)}, wantErr: "exceeds len(transactions)+1"},
+		{
+			name:     "over the item limit with a slot read and changed",
+			gasLimit: 1,
+			bal: types.BlockAccessList{{
+				Address: common.Address{0x2},
+				StorageChanges: []types.SlotChanges{{
+					Slot:    accounts.InternKey(common.Hash{0x1}),
+					Changes: []*types.StorageChange{{Index: 1}},
+				}},
+				StorageReads: []common.Hash{{0x1}},
+			}},
+			wantErr: "in both changes and reads",
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			balBytes := encode(t, test.bal)
