@@ -4468,25 +4468,38 @@ func TestDomain_HashIndexedFileScanReturnsErrorOnMissingValue(t *testing.T) {
 	defer dt.Close()
 	require.Len(dt.files, 1)
 
-	// Copy the .kv file without the value of its last key.
 	src := dt.files[0].src.decompressor
 	r := d.dataReader(src)
 	r.Reset(0)
-	var lastKeyEnd, wordsLen uint64
+	var keyEnds []uint64
+	var wordsLen uint64
 	for r.HasNext() {
-		_, lastKeyEnd = r.Next(nil)
+		_, keyEnd := r.Next(nil)
+		keyEnds = append(keyEnds, keyEnd)
 		wordsLen, _ = r.Skip()
 	}
 	raw, err := os.ReadFile(src.FilePath())
 	require.NoError(err)
 	wordsStart := uint64(src.Size()) - wordsLen
-	truncatedPath := filepath.Join(t.TempDir(), src.FileName())
-	require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+lastKeyEnd], 0o600))
-	truncated, err := seg.NewDecompressor(truncatedPath)
-	require.NoError(err)
-	defer truncated.Close()
-	dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
+	// Reads go to a copy of the .kv file that ends after key i, without its value.
+	cutAfterKey := func(i int) {
+		truncatedPath := filepath.Join(t.TempDir(), src.FileName())
+		require.NoError(os.WriteFile(truncatedPath, raw[:wordsStart+keyEnds[i]], 0o600))
+		truncated, err := seg.NewDecompressor(truncatedPath)
+		require.NoError(err)
+		t.Cleanup(truncated.Close)
+		dt.dataReaders = []*seg.Reader{d.dataReader(truncated)}
+	}
 
+	cutAfterKey(0)
+	for _, k := range keys[1:] {
+		_, _, _, _, err = dt.getLatestFromFiles(k, nil, kv.NoStepBound)
+		require.ErrorContains(err, "key not found")
+		_, _, err = dt.getLatestFromFilesValSize(k, 0)
+		require.ErrorContains(err, "key not found")
+	}
+
+	cutAfterKey(len(keys) - 1)
 	it, err := dt.DebugRangeLatestFromFiles(nil, nil, kv.Unlim)
 	require.NoError(err)
 	defer it.Close()
