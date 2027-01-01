@@ -139,9 +139,52 @@ func TestTxnDemotedToFullBaseFeePoolReturnsToPending(t *testing.T) {
 	require.Equal(t, 1, pool.baseFee.Len())
 
 	announceBaseFee(t, pool, 3, 100, senders...)
+	require.NotContains(t, pool.byHash, string(low.IDHash[:]), "the overflow must drop the lower fee cap")
+	require.Contains(t, pool.byHash, string(paying.IDHash[:]))
+
 	announceBaseFee(t, pool, 4, 50, senders...)
-	require.Contains(t, pool.byHash, string(paying.IDHash[:]), "the overflow must drop the lower fee cap")
 	require.Equal(t, PendingSubPool, pool.byHash[string(paying.IDHash[:])].currentSubPool)
+}
+
+func TestBaseFeeOverflowKeepsNonceChainHead(t *testing.T) {
+	_, pool, _, _ := newTestPool(t)
+	senders := []common.Address{{1}, {2}}
+	pool.baseFee.limit = 2
+	other, head, next := newTestTxnSlot(0, 0, 1, 50, 21_000), newTestTxnSlot(0, 0, 1, 10, 21_000), newTestTxnSlot(1, 0, 1, 90, 21_000)
+	other.IDHash[0], head.IDHash[0], next.IDHash[0] = 1, 2, 3
+
+	announceBaseFee(t, pool, 1, 100, senders...)
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, submitRemoteTxns(t, pool, senders[0], other))
+	require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success, txpoolcfg.BaseFeePoolOverflow}, submitRemoteTxns(t, pool, senders[1], head, next))
+	require.Contains(t, pool.byHash, string(head.IDHash[:]))
+	require.Contains(t, pool.byHash, string(other.IDHash[:]))
+}
+
+func TestTotalCapacityEvictsLowestFeeCapBelowBaseFee(t *testing.T) {
+	ctx, pool, _ := framePoolEnv(t)
+	pool.ethBackend.(*frameValidationBackend).balance = common.Ether
+	senders := []common.Address{{1}, {2}, {3}}
+	low, ordinary, high := framePoolSlot(t, senders[0], 1, 10), newTestTxnSlot(0, 0, 1, 50, 21_000), framePoolSlot(t, senders[2], 1, 90)
+	ordinary.IDHash[0] = 1
+	for i, txn := range []*TxnSlot{low, ordinary, high} {
+		announceBaseFee(t, pool, uint64(i+1), 100, senders[i])
+		var txns TxnSlots
+		txns.Append(txn, senders[i][:], false)
+		reasons, err := pool.addNewTxns(ctx, txns, nil)
+		require.NoError(t, err)
+		require.Equal(t, []txpoolcfg.DiscardReason{txpoolcfg.Success}, reasons)
+	}
+	require.Equal(t, 3, pool.baseFee.Len())
+
+	pool.lock.Lock()
+	defer pool.lock.Unlock()
+	pool.parkFrameLocked(pool.byHash[string(low.IDHash[:])], "test")
+	pool.parkFrameLocked(pool.byHash[string(high.IDHash[:])], "test")
+	pool.pending.limit, pool.baseFee.limit, pool.queued.limit = 1, 1, 0
+	pool.enforceTotalCapacity(100)
+
+	require.Len(t, pool.byHash, 2)
+	require.NotContains(t, pool.byHash, string(low.IDHash[:]))
 }
 
 func announceBaseFee(t *testing.T, pool *TxPool, height, baseFee uint64, accounts ...common.Address) {

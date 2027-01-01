@@ -193,9 +193,9 @@ func (mt *metaTxn) worse(than *metaTxn, pendingBaseFee uint256.Int, expiryHorizo
 			if mtTip != thanTip {
 				return mtTip.Lt(&thanTip)
 			}
-			if mt.minFeeCap != than.minFeeCap {
-				return mt.minFeeCap.Lt(&than.minFeeCap)
-			}
+		}
+		if (mt.currentSubPool == PendingSubPool || subPool >= BaseFeePoolBits) && mt.minFeeCap != than.minFeeCap {
+			return mt.minFeeCap.Lt(&than.minFeeCap)
 		}
 		if mt.nonceDistance != than.nonceDistance {
 			return mt.nonceDistance > than.nonceDistance
