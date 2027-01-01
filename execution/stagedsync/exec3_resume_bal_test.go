@@ -531,6 +531,7 @@ func (fx *resumeBALFixture) exec(t *testing.T, block *types.Block, point resumeP
 // mid-block commit still has its EIP-7928 block access list checked against
 // the header, exactly like a block executed from its start.
 func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
+	disableExecGaugeReset()
 	fx := newResumeBALFixture(t)
 	phantom := fx.phantomAccountBlock(t)
 	droppedInit := fx.droppedInitWritesBlock(t)
@@ -555,16 +556,20 @@ func TestResumedBlockValidatesBlockAccessList(t *testing.T) {
 		{"before block end/phantom account", phantom, beforeBlockEnd, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			blocks := mxExecBlocks.GetValue()
 			verdict, err := fx.exec(t, tc.block, tc.point)
 			require.NoError(t, err)
 			if !tc.wantMismatch {
 				if verdict != nil {
 					t.Fatal(verdict)
 				}
+				require.Equal(t, blocks+1, mxExecBlocks.GetValue())
+				require.Equal(t, float64(len(tc.block.Transactions())), mxExecTxnPerBlock.GetValue())
 				return
 			}
 			require.NotNil(t, verdict)
 			require.ErrorContains(t, verdict, "block access list mismatch")
+			require.Equal(t, blocks, mxExecBlocks.GetValue())
 		})
 	}
 }

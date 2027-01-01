@@ -105,20 +105,34 @@ func TestExecV3ReusesWorkersOverARewoundState(t *testing.T) {
 }
 
 func TestExecV3ReusedWorkersAfterAnInvalidBlock(t *testing.T) {
-	r, fx := newReuseReplay(t)
-	valid := r.block
-	h := types.CopyHeader(valid.HeaderNoCopy())
-	h.GasUsed++
-	r.block = valid.WithSeal(h)
-	require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
-	workers := idleWorkers(r)
-	require.NotEmpty(t, workers)
+	disableExecGaugeReset()
+	for _, tc := range []struct {
+		name              string
+		workers, poolSize int
+	}{{"serial", 1, 1}, {"parallel", 4, 5}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, fx := newReuseReplay(t)
+			r.cfg.syncCfg.ExecWorkerCount = tc.workers
+			blocks, txs := mxExecBlocks.GetValue(), mxExecTxnPerBlock.GetValue()
+			valid := r.block
+			h := types.CopyHeader(valid.HeaderNoCopy())
+			h.GasUsed++
+			r.block = valid.WithSeal(h)
+			require.ErrorContains(t, runOnParent(t, r, fx), "gas used")
+			assert.Equal(t, blocks, mxExecBlocks.GetValue())
+			assert.Equal(t, txs, mxExecTxnPerBlock.GetValue())
+			workers := idleWorkers(r)
+			require.Len(t, workers, tc.poolSize)
 
-	r.block = valid
-	ranOnCached := takenDuringCall(t, r, nil)
-	require.NoError(t, runOnParent(t, r, fx))
-	require.True(t, ranOnCached(), "the call after an invalid block did not run on the cached workers")
-	require.True(t, slices.Equal(workers, idleWorkers(r)))
+			r.block = valid
+			ranOnCached := takenDuringCall(t, r, nil)
+			require.NoError(t, runOnParent(t, r, fx))
+			require.True(t, ranOnCached(), "the call after an invalid block did not run on the cached workers")
+			require.True(t, slices.Equal(workers, idleWorkers(r)))
+			require.Equal(t, blocks+1, mxExecBlocks.GetValue())
+			require.Equal(t, float64(len(valid.Transactions())), mxExecTxnPerBlock.GetValue())
+		})
+	}
 }
 
 func TestExecV3ReusedWorkersAfterACancelledCall(t *testing.T) {
