@@ -323,16 +323,21 @@ func (f *balFetcher) fetchOnce(ctx context.Context, reqs []BALRequest, peerId *P
 }
 
 func (f *balFetcher) Penalize(ctx context.Context, peerIds []PeerId) {
-	var wg sync.WaitGroup
+	var group errgroup.Group
+	group.SetLimit(maxPendingPenalties)
 	for _, peerId := range peerIds {
-		wg.Go(func() {
+		if ctx.Err() != nil {
+			break
+		}
+		group.Go(func() error {
 			f.logger.Debug("[p2p.bal] penalizing peer for bad BAL response", "peerId", &peerId)
 			if err := f.peerPenalizer.Penalize(ctx, &peerId); err != nil {
 				f.logger.Debug("[p2p.bal] failed to penalize peer", "peerId", &peerId, "err", err)
 			}
+			return nil
 		})
 	}
-	wg.Wait()
+	_ = group.Wait()
 }
 
 func filterBlockAccessLists(peerId *PeerId, requestId uint64) func(*DecodedInboundMessage[BlockAccessListsEnvelope]) bool {

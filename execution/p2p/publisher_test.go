@@ -151,10 +151,6 @@ func TestPublisher_PublishBlockRangeUpdate(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pt := newPublisherTest(t)
 		pt.start()
-		for i := uint64(1); i <= 3; i++ {
-			sendConnections(t, pt.peerEventStream, PeerIdFromUint64(i))
-		}
-
 		pt.sentryClient.EXPECT().
 			HandShake(gomock.Any(), gomock.Any(), gomock.Any()).
 			Return(&sentryproto.HandShakeReply{Protocol: sentryproto.Protocol_ETH69}, nil).

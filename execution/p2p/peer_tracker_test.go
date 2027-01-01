@@ -165,7 +165,6 @@ func TestPeerTrackerNewBlockHashesObserver(t *testing.T) {
 			},
 		})
 
-		synctest.Wait()
 		peerIds = peerTracker.ListPeersMayMissBlockHash(common.HexToHash("0x0"))
 		require.Len(t, peerIds, 1)
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])
@@ -194,7 +193,6 @@ func TestPeerTrackerNewBlocksObserver(t *testing.T) {
 			},
 		})
 
-		synctest.Wait()
 		peerIds = peerTracker.ListPeersMayMissBlockHash(header.Hash())
 		require.Len(t, peerIds, 1)
 		require.Equal(t, PeerIdFromUint64(1), peerIds[0])

@@ -19,6 +19,7 @@ package p2p
 import (
 	"context"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -57,6 +58,7 @@ type RegisterOpt func(*registerOptions)
 
 // WithReplayConnected reports the peers still connected through other sentries
 // before delivering the first valid event of a replacement stream.
+// The callback may keep the snapshot after it returns.
 func WithReplayConnected(ctx context.Context, reset func(map[PeerId]int)) RegisterOpt {
 	return func(opts *registerOptions) {
 		opts.ctx, opts.reset = ctx, reset
@@ -158,7 +160,15 @@ func (ml *MessageListener) RegisterPeerEventObserver(observer event.Observer[*se
 	}
 	ctx, cancel := context.WithCancel(options.ctx)
 	// A public callback can unregister itself, so it cannot wait for its own loop.
-	ml.trackPeerSources(ctx, new(sync.Mutex), options.reset, observer)
+	ml.trackPeerSources(ctx, new(sync.Mutex), func(counts map[PeerId]int) {
+		// Grace expiry runs outside the stream's panic handler.
+		defer func() {
+			if r := recover(); r != nil {
+				ml.logger.Warn("Peer reset callback panicked", "err", r)
+			}
+		}()
+		options.reset(maps.Clone(counts))
+	}, observer)
 	return UnregisterFunc(cancel)
 }
 
@@ -167,6 +177,10 @@ func (ml *MessageListener) RegisterPeerTracker(ctx context.Context, pt *PeerTrac
 	wait := ml.trackPeerSources(ctx, &pt.mu, pt.resetPeers, func(msg *sentryproto.PeerEvent) {
 		id := PeerIdFromH512(msg.PeerId)
 		if msg.EventId == sentryproto.PeerEvent_Connect {
+			// A kick can still be waiting on another sentry after this peer reconnects.
+			if ml.peerPenalizer != nil {
+				ml.peerPenalizer.async.Delete(*id)
+			}
 			pt.peerConnected(id)
 		} else {
 			pt.peerDisconnected(id)
