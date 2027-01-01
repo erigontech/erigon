@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,6 +32,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -46,6 +48,7 @@ import (
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
@@ -265,8 +268,24 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			runErr := make(chan error, 1)
+			type stores struct {
+				indexDB kv.RwDB
+				columns blob_storage.DataColumnStorage
+			}
+			started := make(chan stores, 1)
+			hold := make(chan struct{})
+			releaseWriter := sync.OnceFunc(func() { close(hold) })
+			defer releaseWriter()
 			go func() {
-				runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+				if !fromHistory {
+					runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+					return
+				}
+				runErr <- runCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1),
+					func(indexDB kv.RwDB, columns blob_storage.DataColumnStorage) {
+						started <- stores{indexDB, columns}
+						<-hold
+					})
 			}()
 
 			var gotTime uint64
@@ -328,8 +347,43 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 				_, err := os.Stat(retired)
 				return os.IsNotExist(err)
 			}, 5*time.Second, 10*time.Millisecond, "Caplin must resume pending bucket cleanup at startup")
-			cancel()
-			require.ErrorIs(t, <-runErr, context.Canceled)
+			if fromHistory {
+				var held stores
+				select {
+				case held = <-started:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "antiquary worker did not start")
+				}
+				removeColumns := func() error {
+					return held.columns.RemoveColumnSidecars(t.Context(), 1, common.Hash{1}, 0)
+				}
+				viewDB := func() error {
+					return held.indexDB.View(t.Context(), func(kv.Tx) error { return nil })
+				}
+				require.NoError(t, removeColumns())
+				require.NoError(t, viewDB())
+				cancel()
+				require.Eventually(t, func() bool {
+					return errors.Is(removeColumns(), io.ErrClosedPipe)
+				}, 30*time.Second, 10*time.Millisecond, "shutdown did not close the column storage")
+				select {
+				case err := <-runErr:
+					t.Fatalf("shutdown did not wait for the antiquary worker: %v", err)
+				case <-time.After(250 * time.Millisecond):
+				}
+				require.NoError(t, viewDB())
+				release, lockErr = dirs.TryCaplinFlock()
+				if release != nil {
+					release()
+				}
+				require.ErrorIs(t, lockErr, datadir.ErrDataDirLocked)
+				releaseWriter()
+				require.ErrorIs(t, <-runErr, context.Canceled)
+				require.Error(t, viewDB())
+			} else {
+				cancel()
+				require.ErrorIs(t, <-runErr, context.Canceled)
+			}
 			release, lockErr = dirs.TryCaplinFlock()
 			require.NoError(t, lockErr)
 			release()

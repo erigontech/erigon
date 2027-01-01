@@ -42,6 +42,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -106,6 +107,10 @@ func (r *cancelingBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, sl
 }
 
 func TestIncrementBeaconStateStopsBetweenSlots(t *testing.T) {
+	smallBuffers := etl.SmallSortableBuffers
+	etl.SmallSortableBuffers = etl.NewAllocator(&sync.Pool{New: func() any { return etl.NewSortableBuffer(1) }})
+	t.Cleanup(func() { etl.SmallSortableBuffers = smallBuffers })
+
 	for _, tc := range []struct {
 		name   string
 		rotate bool
@@ -118,7 +123,7 @@ func TestIncrementBeaconStateStopsBetweenSlots(t *testing.T) {
 			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			reader := &cancelingBlockReader{BeaconSnapshotReader: tests.LoadChain(blocks, db, t), cancel: cancel}
+			reader := &cancelingBlockReader{BeaconSnapshotReader: tests.LoadChain(blocks, db, t)}
 			syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
 			require.NoError(t, syncedData.OnHeadState(postState))
 			dirs := datadir.New(t.TempDir())
@@ -131,16 +136,25 @@ func TestIncrementBeaconStateStopsBetweenSlots(t *testing.T) {
 				a.maxSlotsPerCommit = blocks[1].Block.Slot - firstSlot
 			}
 			reader.cancelAt = cancelAt
+			spillPattern := filepath.Join(dirs.Tmp, "erigon-sortable-buf-*")
+			var spilled []string
+			var spillErr error
+			reader.cancel = func() {
+				spilled, spillErr = filepath.Glob(spillPattern)
+				cancel()
+			}
 
 			err := a.IncrementBeaconState(ctx, cancelAt+2)
 			require.Equal(t, int(cancelAt-firstSlot)+1, reader.reads)
 			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, spillErr)
+			require.NotEmpty(t, spilled)
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				progress, err := state_accessors.GetStateProcessingProgress(tx)
 				require.Equal(t, wantProgress, progress)
 				return err
 			}))
-			files, err := filepath.Glob(filepath.Join(dirs.Tmp, "erigon-sortable-buf-*"))
+			files, err := filepath.Glob(spillPattern)
 			require.NoError(t, err)
 			require.Empty(t, files)
 		})

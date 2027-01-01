@@ -240,9 +240,7 @@ func (s *Antiquary) Loop() error {
 
 	var states sync.WaitGroup
 	if s.states {
-		ctx, cancel := context.WithCancel(s.ctx)
-		states.Go(func() { s.loopStates(ctx) })
-		defer cancel()
+		states.Go(func() { s.loopStates(s.ctx) })
 	}
 	err = s.retirementLoop()
 	states.Wait()

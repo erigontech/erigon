@@ -251,6 +251,14 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
 	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
 ) error {
+	return runCaplinService(ctx, engine, config, dirs, eth1Getter, snDownloader, creds, snBuildSema, nil)
+}
+
+func runCaplinService(ctx context.Context, engine execution_client.ExecutionEngine, config clparams.CaplinConfig,
+	dirs datadir.Dirs, eth1Getter snapshot_format.ExecutionBlockReaderByNumber,
+	snDownloader dbservices.DownloaderClient, creds credentials.TransportCredentials, snBuildSema *semaphore.Weighted,
+	onAntiquaryStart func(kv.RwDB, blob_storage.DataColumnStorage),
+) error {
 	var networkConfig *clparams.NetworkConfig
 	var beaconConfig *clparams.BeaconChainConfig
 
@@ -678,6 +686,9 @@ func RunCaplinService(ctx context.Context, engine execution_client.ExecutionEngi
 	antiq := antiquary.NewAntiquary(ctx, blobStorage, genesisState, vTables, beaconConfig, dirs, snDownloader, indexDB, stateSnapshots, csn, rcsn, syncedDataManager, logger, config.Retention.States, config.Retention.Blocks, config.Retention.Sidecars.Archive, config.SnapshotGenerationEnabled, config.Retention.Sidecars.Slot, ethClock.GetCurrentSlot, snBuildSema)
 	// Create the antiquary
 	writer.Go(func() {
+		if onAntiquaryStart != nil {
+			onAntiquaryStart(indexDB, columnStorage)
+		}
 		for {
 			select {
 			case <-ctx.Done():
