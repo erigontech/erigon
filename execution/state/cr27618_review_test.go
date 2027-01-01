@@ -57,6 +57,16 @@ func TestCR27618CreateMissHasUnknownVersion(t *testing.T) {
 	require.Equal(t, UnknownDep, res.DepIdx())
 }
 
+func TestCR27618SupersededBitSurvivesMark(t *testing.T) {
+	c := &WriteCell[uint64]{}
+	c.setState(0, FlagEstimate)
+	c.state.Or(supersededCell)
+	c.setFlagUnlessDone(FlagValidated)
+	require.True(t, c.superseded())
+	_, out := c.mark(0, FlagDone)
+	require.Equal(t, markStale, out)
+}
+
 // A createContract record must re-version on an equal-value re-run, even without a destruct:
 // a field cell at the creation's own tx that the re-run abandoned must not stay version-matched
 // to a reader. This pins the createContract arm of flushCell's force-reversion (versionmap.go),

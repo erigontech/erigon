@@ -2901,7 +2901,7 @@ func (c *WriteCell[T]) setState(inc Incarnation, flag statusFlag) {
 }
 
 func markedState(old uint32, inc Incarnation, flag statusFlag) uint32 {
-	return packCellState(inc, flag) | old&seededCell
+	return packCellState(inc, flag) | old&(seededCell|supersededCell)
 }
 
 func (c *WriteCell[T]) setFlagUnlessDone(flag statusFlag) bool {
