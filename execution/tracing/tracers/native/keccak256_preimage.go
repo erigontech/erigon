@@ -99,6 +99,9 @@ func readKeccakPreimage(scope tracing.OpContext, err error) (preimage []byte, in
 		return nil, false, 0, false
 	}
 	offset, size := tracers.StackBack(stack, 0).Uint64(), tracers.StackBack(stack, 1).Uint64()
+	if size == 0 { // the EVM reads no memory for an empty range, whatever its offset
+		return nil, false, 0, true
+	}
 	memory := scope.MemoryData()
 	end := offset + size
 	if end >= offset && end <= uint64(len(memory)) {

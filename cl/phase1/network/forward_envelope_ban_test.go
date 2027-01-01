@@ -185,6 +185,7 @@ func mockBeaconAPIEnvelope(t *testing.T, envelopeBytes []byte) {
 }
 
 func TestForwardBeaconDownloaderBansPeerServingBadEnvelopeSignature(t *testing.T) {
+	fastForwardRequests(t)
 	for _, tc := range []struct {
 		name         string
 		mixed        bool

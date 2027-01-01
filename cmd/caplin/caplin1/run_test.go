@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -31,32 +32,46 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/antiquary/tests"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/clparams/initial_state"
 	"github.com/erigontech/erigon/cl/cltypes"
+	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
 	"github.com/erigontech/erigon/cl/persistence/genesisdb"
 	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/core/state/raw"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice/fork_graph"
 	"github.com/erigontech/erigon/cl/transition"
 	"github.com/erigontech/erigon/cl/utils"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/background"
 	"github.com/erigontech/erigon/common/crypto"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx"
+	"github.com/erigontech/erigon/db/seg"
+	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
+	"github.com/erigontech/erigon/db/snaptype"
+	"github.com/erigontech/erigon/db/version"
+	"github.com/erigontech/erigon/execution/chain"
+	"github.com/erigontech/erigon/execution/chain/networkname"
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
+	"github.com/erigontech/erigon/node/ethconfig"
 	"github.com/erigontech/erigon/p2p/enode"
 )
 
@@ -514,6 +529,30 @@ func anchorCaplinPastGenesis(t *testing.T, dirs datadir.Dirs, genesis *state.Cac
 }
 
 func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
+	const phaseKey = "ERIGON_TEST_CAPLIN_GENESIS_LOCK_PHASE"
+	if phase := os.Getenv(phaseKey); phase != "" {
+		caseDir := os.Getenv(caplinCaseDirKey)
+		require.NotEmpty(t, caseDir)
+		dirs := datadir.Open(caseDir)
+		ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
+		if phase == "busy" {
+			require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+			return
+		}
+		require.NoError(t, err)
+		defer writer.close()
+		_, _, writer.closeDBs, err = OpenCaplinDatabase(ctx, dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+		require.NoError(t, err)
+		return
+	}
+	runChild := func(t *testing.T, phase string) {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCaplinUsesStoredDevGenesisTime$", "-test.v", "-test.timeout=30s")
+		cmd.Env = append(os.Environ(), phaseKey+"="+phase)
+		out, err := cmd.CombinedOutput()
+		require.NoError(t, err, "%s", out)
+		require.Contains(t, string(out), "--- PASS: TestCaplinUsesStoredDevGenesisTime")
+	}
 	for _, fromHistory := range []bool{false, true} {
 		caplinStartCase(t, fmt.Sprintf("stored_genesis_time_from_history_%t", fromHistory), func(t *testing.T) {
 			dirs := datadir.New(os.Getenv(caplinCaseDirKey))
@@ -567,8 +606,25 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			runErr := make(chan error, 1)
+			type stores struct {
+				indexDB kv.RwDB
+				columns blob_storage.DataColumnStorage
+				graph   fork_graph.ForkGraph
+			}
+			started := make(chan stores, 1)
+			hold := make(chan struct{})
+			releaseWriter := sync.OnceFunc(func() { close(hold) })
+			defer releaseWriter()
 			go func() {
-				runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+				if !fromHistory {
+					runErr <- RunCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+					return
+				}
+				runErr <- runCaplinService(ctx, nil, config, dirs, nil, nil, nil, semaphore.NewWeighted(1),
+					func(indexDB kv.RwDB, columns blob_storage.DataColumnStorage, graph fork_graph.ForkGraph) {
+						started <- stores{indexDB, columns, graph}
+						<-hold
+					})
 			}()
 
 			var gotTime uint64
@@ -621,12 +677,58 @@ func TestCaplinUsesStoredDevGenesisTime(t *testing.T) {
 				gotTime = body.Data.GenesisTime
 			}, 90*time.Second, 100*time.Millisecond)
 			require.False(t, serviceExited, "Caplin exited before the API answered: %v", exited)
+			release, lockErr := dirs.TryCaplinFlock()
+			if release != nil {
+				release()
+			}
+			require.ErrorIs(t, lockErr, datadir.ErrDataDirLocked)
 			require.Eventually(t, func() bool {
 				_, err := os.Stat(retired)
 				return os.IsNotExist(err)
 			}, 5*time.Second, 10*time.Millisecond, "Caplin must resume pending bucket cleanup at startup")
-			cancel()
-			require.ErrorIs(t, <-runErr, context.Canceled)
+			if fromHistory {
+				var held stores
+				select {
+				case held = <-started:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "antiquary worker did not start")
+				}
+				removeColumns := func() error {
+					return held.columns.RemoveColumnSidecars(t.Context(), 1, common.Hash{1}, 0)
+				}
+				viewDB := func() error {
+					return held.indexDB.View(t.Context(), func(kv.Tx) error { return nil })
+				}
+				require.NoError(t, removeColumns())
+				require.NoError(t, viewDB())
+				cancel()
+				require.Eventually(t, func() bool {
+					return errors.Is(removeColumns(), io.ErrClosedPipe)
+				}, 30*time.Second, 10*time.Millisecond, "shutdown did not close the column storage")
+				select {
+				case err := <-runErr:
+					t.Fatalf("shutdown did not wait for the antiquary worker: %v", err)
+				case <-time.After(250 * time.Millisecond):
+				}
+				require.NoError(t, viewDB())
+				release, lockErr = dirs.TryCaplinFlock()
+				if release != nil {
+					release()
+				}
+				require.ErrorIs(t, lockErr, datadir.ErrDataDirLocked)
+				runChild(t, "busy")
+				releaseWriter()
+				require.ErrorIs(t, <-runErr, context.Canceled)
+				require.Error(t, viewDB())
+				require.ErrorIs(t, held.graph.DumpBeaconStateOnDisk(held.graph.AnchorRoot(), stored, true), io.ErrClosedPipe)
+				runChild(t, "reopen")
+			} else {
+				cancel()
+				require.ErrorIs(t, <-runErr, context.Canceled)
+			}
+			release, lockErr = dirs.TryCaplinFlock()
+			require.NoError(t, lockErr)
+			release()
 			require.Equal(t, storedTime, gotTime)
 		})
 	}
@@ -721,6 +823,117 @@ func TestRunCaplinServiceRefusesPQ(t *testing.T) {
 	files, err := os.ReadDir(dirs.DataDir)
 	require.NoError(t, err)
 	require.Empty(t, files)
+}
+
+func TestRunCaplinServiceWriterLock(t *testing.T) {
+	caplinStartCase(t, "shared_datadir", func(t *testing.T) {
+		dirs := datadir.New(t.TempDir())
+		unlock, err := dirs.TryFlock()
+		require.NoError(t, err)
+		defer unlock()
+
+		genesis := filepath.Join(dirs.CaplinGenesis, "genesis_state.ssz_snappy")
+		require.NoError(t, os.Mkdir(genesis, 0o700))
+		start := func() error {
+			cfg := clparams.CaplinConfig{NetworkId: chainspec.MainnetChainID}
+			return RunCaplinService(t.Context(), nil, cfg, dirs, nil, nil, nil, semaphore.NewWeighted(1))
+		}
+		release, err := dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		err = start()
+		release()
+		require.ErrorIs(t, err, datadir.ErrDataDirLocked)
+
+		var pathErr *os.PathError
+		require.ErrorAs(t, start(), &pathErr)
+		require.Equal(t, genesis, pathErr.Path)
+		release, err = dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		release()
+	})
+}
+
+func TestSnapshotWriterStopHoldsCaplinLockUntilWriterReturns(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	segment, _, ok := snaptype.ParseFileName(dirs.Snap, snaptype.BeaconBlocks.FileName(version.ZeroVersion, 0, 1000))
+	require.True(t, ok)
+	compressor, err := seg.NewCompressor(t.Context(), t.Name(), segment.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+	require.NoError(t, err)
+	defer compressor.Close()
+	for range 1000 {
+		require.NoError(t, compressor.AddWord(nil))
+	}
+	require.NoError(t, compressor.Compress())
+
+	synctest.Test(t, func(t *testing.T) {
+		sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: networkname.Mainnet}, &clparams.MainnetBeaconConfig, dirs, log.New())
+		defer sn.Close()
+		started, canceled, release, stopped := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
+		sn.SetIndexBuilder(snaptype.BeaconBlocks, snaptype.IndexBuilderFunc(func(ctx context.Context, _ snaptype.FileInfo, _ uint32, _ *chain.Config, _ string, _ *background.Progress, _ log.Lvl, _ log.Logger) error {
+			close(started)
+			<-ctx.Done()
+			close(canceled)
+			<-release
+			return ctx.Err()
+		}))
+
+		ctx, writer, err := lockCaplinWriter(t.Context(), dirs)
+		require.NoError(t, err)
+		antiq := antiquary.NewAntiquary(ctx, nil, nil, nil, &clparams.MainnetBeaconConfig, dirs, nil, nil, nil, sn, nil, nil, log.New(), false, true, false, true, 0, nil, nil)
+		var loopErr error
+		writer.Go(func() { loopErr = antiq.Loop() })
+		synctest.Wait()
+		select {
+		case <-started:
+		default:
+			close(release)
+			writer.close()
+			require.FailNow(t, "antiquary did not start the index builder")
+		}
+
+		go func() {
+			defer close(stopped)
+			writer.close()
+		}()
+		synctest.Wait()
+		select {
+		case <-canceled:
+		default:
+			assert.Fail(t, "shutdown did not cancel the index builder")
+		}
+		select {
+		case <-stopped:
+			assert.Fail(t, "shutdown returned while the index builder was running")
+		default:
+		}
+		unlock, err := dirs.TryCaplinFlock()
+		if err == nil {
+			unlock()
+		}
+		assert.ErrorIs(t, err, datadir.ErrDataDirLocked)
+
+		close(release)
+		<-stopped
+		assert.ErrorIs(t, loopErr, context.Canceled)
+		unlock, err = dirs.TryCaplinFlock()
+		require.NoError(t, err)
+		unlock()
+	})
+}
+
+func TestClosedCaplinDatabaseRefusesBlobFiles(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	_, blobStorage, closeDBs, err := OpenCaplinDatabase(t.Context(), dirs.CaplinIndexing, dirs.CaplinBlobs, false)
+	require.NoError(t, err)
+	closeDBs()
+
+	header := &cltypes.SignedBeaconBlockHeader{Header: &cltypes.BeaconBlockHeader{Slot: 1}}
+	sidecar := cltypes.NewBlobSidecar(0, &cltypes.Blob{}, common.Bytes48{}, common.Bytes48{}, header, solid.NewHashVector(cltypes.CommitmentBranchSize))
+	root := common.Hash{1}
+	require.Error(t, blobStorage.WriteBlobSidecars(t.Context(), root, []*cltypes.BlobSidecar{sidecar}))
+	exists, err := blobStorage.BlobSidecarExists(t.Context(), header.Header.Slot, root, sidecar.Index)
+	require.NoError(t, err)
+	require.False(t, exists, "closed Caplin database left a blob file")
 }
 
 func TestRunCaplinServiceRejectsUnknownNetwork(t *testing.T) {

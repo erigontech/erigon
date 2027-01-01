@@ -24,11 +24,17 @@ import (
 )
 
 var (
-	totalMemoryOnce   sync.Once
-	totalMemoryCached uint64
+	totalMemoryOnce       sync.Once
+	totalMemoryCached     uint64
+	pageCacheMemoryCached uint64
 )
 
 var startupGoMemLimit = debug.SetMemoryLimit(-1)
+
+var (
+	cgroupsLeafLimit      = cgroupsMemoryLimit
+	cgroupsPageCacheLimit = cgroupsPageCacheMemoryLimit
+)
 
 // memoryBound folds the probes into the tightest one. A zero means the probe
 // failed, not a bound of zero, so it is skipped — otherwise an unreadable
@@ -44,6 +50,18 @@ func memoryBound(bounds ...uint64) uint64 {
 }
 
 func TotalMemory() uint64 {
+	probeMemory()
+	return totalMemoryCached
+}
+
+// PageCacheMemory is the memory that can keep mmapped files in the page cache. Unlike TotalMemory, it ignores
+// GOMEMLIMIT, which limits only the Go runtime, and takes parent cgroup v2 limits, which cap the page cache too.
+func PageCacheMemory() uint64 {
+	probeMemory()
+	return pageCacheMemoryCached
+}
+
+func probeMemory() {
 	totalMemoryOnce.Do(func() {
 		var system uint64
 		if vm, err := mem.VirtualMemory(); err == nil {
@@ -51,8 +69,13 @@ func TotalMemory() uint64 {
 		}
 
 		var cgroup uint64
-		if cgroupsMemLimit, err := cgroupsMemoryLimit(); err == nil {
+		if cgroupsMemLimit, err := cgroupsLeafLimit(); err == nil {
 			cgroup = cgroupsMemLimit
+		}
+
+		var pageCacheCgroup uint64 // only the walk knows the mount root: with a subtree mount, cgroup is the limit of another group
+		if limit, err := cgroupsPageCacheLimit(cgroup); err == nil {
+			pageCacheCgroup = limit
 		}
 
 		var goMemLimit uint64
@@ -61,6 +84,6 @@ func TotalMemory() uint64 {
 		}
 
 		totalMemoryCached = memoryBound(system, cgroup, goMemLimit)
+		pageCacheMemoryCached = memoryBound(system, pageCacheCgroup)
 	})
-	return totalMemoryCached
 }

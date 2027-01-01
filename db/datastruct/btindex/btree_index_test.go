@@ -370,6 +370,65 @@ func TestBtIndex_SeekBeyondLast(t *testing.T) {
 	require.Nil(t, cur, "seek beyond last key must return (nil, nil)")
 }
 
+func TestBtIndex_ReadsReturnErrorOnKVEndingAfterKey(t *testing.T) {
+	t.Parallel()
+	tmp := t.TempDir()
+	logger := log.New()
+	compress := seg.CompressNone
+
+	kvPath := generateKV(t, tmp, 20, 10, 64, logger, compress)
+	keys, err := pivotKeysFromKV(kvPath)
+	require.NoError(t, err)
+	indexPath := strings.TrimSuffix(kvPath, ".kv") + ".bt"
+	buildBtreeIndexWithM(t, kvPath, indexPath, compress, 16, logger)
+	pastLast := append(bytes.Clone(keys[len(keys)-1]), 0xff)
+
+	for _, lastKept := range []int{0, len(keys) / 2, len(keys) - 1} {
+		kv, bt, err := OpenBtreeIndexAndDataFile(indexPath, kvEndingAfterKey(t, kvPath, compress, lastKept), compress)
+		require.NoError(t, err)
+		g := seg.NewReader(kv.MakeGetter(), compress)
+
+		for _, k := range keys[lastKept:] {
+			_, err = bt.Seek(g, k)
+			require.ErrorContains(t, err, "not found", "Seek %x", k)
+			_, _, _, _, err = bt.Get(k, nil, g)
+			require.ErrorContains(t, err, "not found", "Get %x", k)
+			_, _, err = bt.GetValSize(k, g)
+			require.ErrorContains(t, err, "not found", "GetValSize %x", k)
+		}
+		for _, k := range append(keys[:lastKept:lastKept], pastLast) { // may probe a missing pair, must not read past the end
+			_, _ = bt.Seek(g, k)
+			_, _, _, _, _ = bt.Get(k, nil, g)
+			_, _, _ = bt.GetValSize(k, g)
+		}
+		bt.Close()
+		kv.Close()
+	}
+}
+
+// kvEndingAfterKey copies the .kv file up to the end of key i: without its value and the pairs after it.
+func kvEndingAfterKey(t *testing.T, kvPath string, compress seg.FileCompression, i int) string {
+	t.Helper()
+	src, err := seg.NewDecompressor(kvPath)
+	require.NoError(t, err)
+	defer src.Close()
+	r := seg.NewReader(src.MakeGetter(), compress)
+	var keyEnd, wordsLen uint64
+	for d := 0; r.HasNext(); d++ {
+		_, end := r.Next(nil)
+		if d == i {
+			keyEnd = end
+		}
+		wordsLen, _ = r.Skip()
+	}
+	raw, err := os.ReadFile(kvPath)
+	require.NoError(t, err)
+	wordsStart := uint64(src.Size()) - wordsLen
+	path := filepath.Join(t.TempDir(), filepath.Base(kvPath))
+	require.NoError(t, os.WriteFile(path, raw[:wordsStart+keyEnd], 0o600))
+	return path
+}
+
 func TestFooter_EncodeDecodeRoundTrip(t *testing.T) {
 	f := Footer{
 		Meta:          Metadata{KeysCount: 12345, M: 256, EfOffset: 1 << 33}, // EfOffset > 4GiB: must be uint64

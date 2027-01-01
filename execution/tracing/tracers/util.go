@@ -41,9 +41,11 @@ var StateAccessOpcodes = tracing.NewOpcodeMask(
 	byte(vm.CREATE), byte(vm.CREATE2),
 )
 
-// GetMemoryCopyPadded returns offset + size as a new slice.
-// It zero-pads the slice if it extends beyond memory bounds.
+// GetMemoryCopyPadded returns a copy of m[offset:offset+size], zero-padded where it extends beyond memory.
 func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
+	if size == 0 { // the EVM reads no memory for an empty range, whatever its offset
+		return nil, nil
+	}
 	if offset < 0 || size < 0 {
 		return nil, errors.New("offset or size must not be negative")
 	}
@@ -54,7 +56,7 @@ func GetMemoryCopyPadded(m []byte, offset, size int64) ([]byte, error) {
 	if offset+size < length { // slice fully inside memory
 		return memoryCopy(m, offset, size), nil
 	}
-	paddingNeeded := offset + size - length
+	paddingNeeded := offset + size - max(length, offset)
 	if paddingNeeded > memoryPadLimit {
 		return nil, fmt.Errorf("reached limit for padding memory slice: %d", paddingNeeded)
 	}
