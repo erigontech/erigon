@@ -524,3 +524,20 @@ func requireServeEndsCleanly(t *testing.T, cancel context.CancelFunc, stopped <-
 		t.Fatal("Serve did not return after the caller cancelled")
 	}
 }
+
+func TestMissingConfigReleasesDatadir(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	stopped := serveWithEmbeddedCaplin(t, t.Context(), dirs, log.New(), func(c *ethconfig.Config) {
+		c.CaplinConfig.CustomConfigPath = filepath.Join(dirs.DataDir, "missing.yaml")
+		c.CaplinConfig.CustomGenesisStatePath = filepath.Join(dirs.DataDir, "genesis.ssz")
+	}, nil)
+	select {
+	case err := <-stopped:
+		require.ErrorContains(t, err, "missing.yaml")
+	case <-time.After(time.Minute):
+		t.Fatal("node setup did not return")
+	}
+	unlock, err := dirs.TryFlock()
+	require.NoError(t, err)
+	unlock()
+}
