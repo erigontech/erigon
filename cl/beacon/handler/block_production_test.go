@@ -2458,31 +2458,34 @@ func newBuilderHandoff(version clparams.StateVersion) (*ApiHandler, *cltypes.Sig
 }
 
 func TestForwardPublishedBlockToBuilderOnlyOnce(t *testing.T) {
-	handler, block := newBuilderHandoff(clparams.GloasVersion)
-	blockRoot, err := block.Block.HashSSZ()
-	require.NoError(t, err)
-	builderURL := "https://builder.example"
-	require.True(t, handler.builderRoutes.Add(blockRoot, builderURL))
+	synctest.Test(t, func(t *testing.T) {
+		handler, block := newBuilderHandoff(clparams.GloasVersion)
+		blockRoot, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		builderURL := "https://builder.example"
+		require.True(t, handler.builderRoutes.Add(blockRoot, builderURL))
 
-	ctrl := gomock.NewController(t)
-	builderClient := builder_mock.NewMockBuilderClient(ctrl)
-	forwardedCh := make(chan struct{})
-	release := make(chan struct{})
-	builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
-		func(context.Context, string, *cltypes.SignedBeaconBlock) error {
-			close(forwardedCh)
-			<-release
-			return nil
-		},
-	)
-	handler.builderClient = builderClient
+		ctrl := gomock.NewController(t)
+		builderClient := builder_mock.NewMockBuilderClient(ctrl)
+		forwardedCh := make(chan struct{})
+		release := make(chan struct{})
+		builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+			func(context.Context, string, *cltypes.SignedBeaconBlock) error {
+				close(forwardedCh)
+				<-release
+				return nil
+			},
+		)
+		handler.builderClient = builderClient
 
-	handler.forwardPublishedBlockToBuilder(builderURL, block)
-	requireClosedWithin(t, forwardedCh, time.Second, "signed block was not forwarded")
-	for range 32 {
 		handler.forwardPublishedBlockToBuilder(builderURL, block)
-	}
-	close(release)
+		requireClosedWithin(t, forwardedCh, time.Second, "signed block was not forwarded")
+		for range 32 {
+			handler.forwardPublishedBlockToBuilder(builderURL, block)
+		}
+		synctest.Wait()
+		close(release)
+	})
 }
 
 func TestForwardPublishedBlockTrustedReservationSupersedesUnboundClaim(t *testing.T) {
@@ -2584,6 +2587,41 @@ func TestForwardPublishedBlockToBuilderStopsAtPayloadDeadline(t *testing.T) {
 	}, time.Second, time.Millisecond)
 }
 
+func TestForwardPublishedBlockToBuilderCancelsAtPayloadDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler, block := newBuilderHandoff(clparams.GloasVersion)
+		handler.beaconChainCfg.SecondsPerSlot = 1
+		handler.beaconChainCfg.PayloadDueBps = 1000
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		builderURL := "https://builder.example"
+		require.True(t, handler.builderRoutes.Add(root, builderURL))
+		ctrl := gomock.NewController(t)
+		slotStart := time.Now().Add(-40 * time.Millisecond)
+		handler.ethClock = slotTimeClock{slotStart: slotStart}
+		var submitErr error
+		done := make(chan struct{})
+		builderClient := builder_mock.NewMockBuilderClient(ctrl)
+		builderClient.EXPECT().SubmitSignedBeaconBlock(gomock.Any(), builderURL, block).DoAndReturn(
+			func(ctx context.Context, _ string, _ *cltypes.SignedBeaconBlock) error {
+				select {
+				case <-ctx.Done():
+				case <-time.After(time.Second):
+				}
+				submitErr = ctx.Err()
+				close(done)
+				return submitErr
+			},
+		)
+		handler.builderClient = builderClient
+
+		handler.forwardPublishedBlockToBuilder(builderURL, block)
+		requireClosedWithin(t, done, 2*time.Second, "builder submission did not finish")
+		require.ErrorIs(t, submitErr, context.DeadlineExceeded)
+		require.Equal(t, slotStart.Add(100*time.Millisecond), time.Now())
+	})
+}
+
 func TestConfiguredBuilderReservationCancelsPreemptedUntrustedHandoff(t *testing.T) {
 	handler, block := newBuilderHandoff(clparams.GloasVersion)
 	handler.builderRoutes = newBuilderRouteStore(1, time.Minute, time.Now)
@@ -2644,20 +2682,12 @@ func TestForwardPublishedBlockToBuilderRetriesAfterFailure(t *testing.T) {
 		handler.builderClient = builderClient
 
 		handler.forwardPublishedBlockToBuilder(builderURL, block)
-		select {
-		case <-firstStarted:
-		case <-time.After(time.Second):
-			t.Fatal("first submission did not start")
-		}
+		requireClosedWithin(t, firstStarted, time.Second, "first submission did not start")
 		for range 32 {
 			handler.forwardPublishedBlockToBuilder(builderURL, block)
 		}
 		close(releaseFirst)
-		select {
-		case <-thirdDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("submission was not retained through repeated failure")
-		}
+		requireClosedWithin(t, thirdDone, 2*time.Second, "submission was not retained through repeated failure")
 	})
 }
 
@@ -2711,6 +2741,12 @@ func TestForwardPublishedBlockUnboundFailuresConsumeRouteBudget(t *testing.T) {
 		return route != nil && route.state == builderRouteSpent
 	}, time.Second, time.Millisecond)
 	handler.forwardPublishedBlockToBuilder(secondURL, block)
+	handler.builderRoutes.mu.Lock()
+	_, firstPresent := handler.builderRoutes.routes[builderRouteKey{root: root, url: firstURL}]
+	routeCount := len(handler.builderRoutes.routes)
+	handler.builderRoutes.mu.Unlock()
+	require.Equal(t, 1, routeCount)
+	require.True(t, firstPresent)
 	select {
 	case <-secondStarted:
 		t.Fatal("failed unbound forwarding did not consume the route budget")
