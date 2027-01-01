@@ -30,6 +30,8 @@ type Merger struct {
 	chainDB         kv.RoDB
 	logger          log.Logger
 	noFsync         bool // fsync is enabled by default, but tests can manually disable
+	uncompressed    bool
+	keepCovered     bool
 	snCfg           *snapcfg.Cfg
 }
 
@@ -265,7 +267,12 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 			}
 		}
 	}()
+	base := v.s.baseSegType
+	state := snaptype.IsCaplinState(base.Enum())
 	for _, r := range mergeRanges {
+		if state && (r.From()%snaptype.CaplinStateMergeLimit != 0 || r.To()-r.From() != snaptype.CaplinStateMergeLimit) {
+			continue
+		}
 		ok := true
 		for i, t := range snapTypes {
 			if !v.s.TryAcquireRange(t.Enum(), r.From(), r.To()) {
@@ -304,7 +311,6 @@ func (m *Merger) mergeInView(ctx context.Context, v *View, snapTypes []snaptype.
 		in = make(map[snaptype.Enum][]*DirtySegment)
 		out := make(map[snaptype.Enum][]*DirtySegment)
 		toMerge := m.filesByRange(v, snapTypes, r.From(), r.To())
-		base := v.s.baseSegType
 		hasBase := slices.ContainsFunc(snapTypes, func(t snaptype.Type) bool { return t.Enum() == base.Enum() })
 		if hasBase && len(toMerge[base.Enum()]) == 0 {
 			return fmt.Errorf("merger.Merge: no %s file inside %d-%d", base.Name(), r.From(), r.To())
@@ -461,7 +467,7 @@ func (m *Merger) integrateMergedDirtyFiles(snapshots *BaseRoSnapshots, in, out m
 		dirtySegments := snapshots.dirty[enum]
 		for _, newSeg := range newSegs {
 			dirtySegments.Set(newSeg)
-			if newSeg.frozen {
+			if newSeg.frozen && !m.keepCovered {
 				dirtySegments.Walk(func(items []*DirtySegment) bool {
 					for _, item := range items {
 						if item.frozen || item.from < newSeg.from || item.to > newSeg.to {
@@ -540,6 +546,10 @@ func (m *Merger) merge(ctx context.Context, toMerge []*DirtySegment, targetFile 
 	}
 	m.logger.Debug("[snapshots] merge", "file", targetFile.Name())
 
+	addWord := f.AddWord
+	if m.uncompressed {
+		addWord = f.AddUncompressedWord
+	}
 	for _, d := range cList {
 		if err := func() error {
 			view, err := d.OpenSequentialView()
@@ -550,7 +560,7 @@ func (m *Merger) merge(ctx context.Context, toMerge []*DirtySegment, targetFile 
 			g := view.MakeGetter()
 			for g.HasNext() {
 				word, _ = g.Next(word[:0])
-				if err := f.AddWord(word); err != nil {
+				if err := addWord(word); err != nil {
 					return err
 				}
 			}

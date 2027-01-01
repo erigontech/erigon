@@ -164,6 +164,18 @@ func TestFilters_LogsOutsideTheBlockRangeAreNotSent(t *testing.T) {
 	}
 }
 
+func TestFilters_InvertedBlockRangeIsRejected(t *testing.T) {
+	t.Parallel()
+	criteria := filters.FilterCriteria{FromBlock: big.NewInt(20), ToBlock: big.NewInt(10)}
+	for _, protocol := range []SubProtocol{ProtocolHTTP, ProtocolWS} {
+		f := New(t.Context(), FiltersConfig{}, nil, nil, nil, func() {}, log.New(), nil)
+		_, _, err := f.SubscribeLogs(10, criteria, protocol)
+		var invalidParams *rpc.InvalidParamsError
+		require.ErrorAs(t, err, &invalidParams)
+		require.Equal(t, ErrInvalidBlockRange, invalidParams.Message)
+	}
+}
+
 func TestFilters_SingleSubscription_EmptyTopicsInCriteria_OnlyTopicsSubscribedAreBroadcast(t *testing.T) {
 	t.Parallel()
 	config := FiltersConfig{}

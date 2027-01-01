@@ -613,6 +613,11 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		if currentContext == nil {
 			return
 		}
+		e.lock.Lock()
+		if e.currentContext == currentContext {
+			e.currentContext = nil
+		}
+		e.lock.Unlock()
 		if dispatcher := e.pipelineExecutor.Dispatcher(); dispatcher != nil {
 			dispatcher.PublishOverlay(nil)
 			if overlayPublished {
@@ -810,21 +815,31 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
 	}
 
+	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
+	const smallBlockJumpThreshold = 16
+	headNum := fcuHeader.Number.Uint64()
+	initialCycle := headNum > finishProgressBefore && headNum-finishProgressBefore > smallBlockJumpThreshold
+
 	mergeExtendingFork := blockHash == e.forkValidator.ExtendingForkHeadHash()
 	stateFlushingInParallel := mergeExtendingFork && e.syncCfg.ParallelStateFlushing
+	// unwindIfNeeded has installed the candidate chain. Reject inconsistent hashes
+	// before catch-up can execute or commit any batch, regardless of batch size.
+	checkBeforeRun := initialCycle || stateFlushingInParallel
+	if checkBeforeRun {
+		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+		if err != nil {
+			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
+		}
+		if !valid {
+			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+				Status: ExecutionStatusInvalidForkchoice,
+			}, false)
+			return nil
+		}
+	}
 	if mergeExtendingFork {
 		e.logger.Debug("[updateForkchoice] Fork choice update: flushing in-memory state (built by previous newPayload)")
 		if stateFlushingInParallel {
-			valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-			if err != nil {
-				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, false)
-			}
-			if !valid {
-				sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-					Status: ExecutionStatusInvalidForkchoice,
-				}, false)
-				return nil
-			}
 			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
 				LatestValidHash: blockHash,
 				Status:          ExecutionStatusSuccess,
@@ -837,12 +852,6 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 		}
 		rawdb.WriteHeadBlockHash(tx, blockHash)
 	}
-	// Run the forkchoice.
-	// TODO: rename initialCycle → atTip (inverted polarity) across stage/prune APIs.
-	const smallBlockJumpThreshold = 16
-	headNum := fcuHeader.Number.Uint64()
-	initialCycle := headNum > finishProgressBefore && headNum-finishProgressBefore > smallBlockJumpThreshold
-
 	tx, currentContext, err = e.pipelineExecutor.RunLoop(ctx, currentContext, tx, RunLoopConfig{
 		InitialCycle: initialCycle,
 		PruneFn: func(ctx context.Context, initialCycle bool, rwtx kv.TemporalRwTx, sd *execctx.SharedDomains) error {
@@ -999,16 +1008,18 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
 		}
 
-		valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
-		if err != nil {
-			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
-		}
-		if !valid {
-			sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
-				Status:          ExecutionStatusInvalidForkchoice,
-				LatestValidHash: common.Hash{},
-			}, stateFlushingInParallel)
-			return nil
+		if !checkBeforeRun {
+			valid, err := e.verifyForkchoiceHashes(ctx, tx, blockHash, finalizedHash, safeHash)
+			if err != nil {
+				return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
+			}
+			if !valid {
+				sendForkchoiceResultWithoutWaiting(outcomeCh, ForkChoiceResult{
+					Status:          ExecutionStatusInvalidForkchoice,
+					LatestValidHash: common.Hash{},
+				}, stateFlushingInParallel)
+				return nil
+			}
 		}
 		if err := truncateCanonicalAfter(tx, *headNumber); err != nil {
 			return sendForkchoiceErrorWithoutWaiting(e.logger, outcomeCh, err, stateFlushingInParallel)
@@ -1021,11 +1032,8 @@ func (e *ExecModule) updateForkChoice(ctx context.Context, originalBlockHash, sa
 
 		e.logHeadUpdated(blockHash, fcuHeader, txnum, "head updated", stateFlushingInParallel)
 
-		// Close the persistent SD (overlay was already flushed into rwTx at
-		// the start of updateForkChoice). Clear e.currentContext so InsertBlocks
-		// creates a fresh overlay for the next block cycle.
 		if hasOverlay {
-			e.closeModuleContext()
+			e.replaceModuleContext(currentContext)
 		}
 
 		// Dispatch notifications from the overlay before flush/commit; the semaphore

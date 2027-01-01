@@ -120,7 +120,8 @@ func TestResetStreamsLeaveRoomForTheNextRequests(t *testing.T) {
 		require.Eventually(t, func() bool {
 			c.rateLimiter.concurrencyMu.Lock()
 			defer c.rateLimiter.concurrencyMu.Unlock()
-			return c.rateLimiter.concurrency[key] == wantOpen
+			streams := c.rateLimiter.concurrency[key]
+			return streams != nil && streams.count == wantOpen
 		}, time.Second, time.Millisecond, "%d streams must wait for their tokens", wantOpen)
 		return streams
 	}

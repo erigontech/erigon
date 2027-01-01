@@ -486,6 +486,52 @@ func (fv *ForkValidator) LastValidationExecStageTiming() time.Duration {
 	return fv.executor.lastValidationExecStageTiming()
 }
 
+type overlayChangeDB struct {
+	kv.TemporalRwDB
+	beforeOpen func()
+}
+
+func (db overlayChangeDB) BeginTemporalRo(ctx context.Context) (kv.TemporalTx, error) {
+	db.beforeOpen()
+	return db.TemporalRwDB.BeginTemporalRo(ctx)
+}
+
+func TestBeginOverlayOrRoRechecksOverlayAfterOpen(t *testing.T) {
+	db := temporaltest.NewTestDB(t, datadir.New(t.TempDir()))
+	tx, sd := temporaltest.NewTestTxSD(t, db)
+	require.NoError(t, sd.InitBlockOverlay(tx))
+	next, err := execctx.NewSharedDomains(t.Context(), tx, log.New())
+	require.NoError(t, err)
+	defer next.Close()
+	require.NoError(t, next.InitBlockOverlay(tx))
+	want := common.Hash{1}
+	require.NoError(t, rawdb.WriteHeadHeaderHash(next.BlockOverlay(), want))
+	for _, tc := range []struct {
+		name string
+		next *execctx.SharedDomains
+		head common.Hash
+	}{
+		{"removed", nil, common.Hash{}},
+		{"replaced", next, want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &ExecModule{currentContext: sd}
+			opens := 0
+			e.db = overlayChangeDB{db, func() {
+				require.True(t, e.lock.TryLock(), "opening the database blocks overlay publication")
+				defer e.lock.Unlock()
+				opens++
+				e.currentContext = tc.next
+			}}
+			view, cleanup, err := e.beginOverlayOrRo(t.Context())
+			require.NoError(t, err)
+			defer cleanup()
+			require.Equal(t, 2, opens)
+			require.Equal(t, tc.head, rawdb.ReadHeadHeaderHash(view))
+		})
+	}
+}
+
 func TestBeginOverlayOrRoPanicReleasesLock(t *testing.T) {
 	e := &ExecModule{publishedSD: func() *execctx.SharedDomains { panic("boom") }}
 	require.Panics(t, func() { _, _, _ = e.beginOverlayOrRo(context.Background()) })

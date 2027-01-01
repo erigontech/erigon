@@ -659,7 +659,7 @@ func (api *BaseAPI) buildAccessedState(
 	header := block.HeaderNoCopy()
 
 	// Create EVM block context
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api._blockReader, chainConfig)
 	blockRules := blockCtx.Rules(chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, header.Time)
 
@@ -734,8 +734,6 @@ func (api *BaseAPI) buildAccessedState(
 
 	// Collect logs accumulated during transaction execution into a synthetic receipt
 	// so that Finalize can parse EIP-6110 deposit requests from them.
-	// Finalize only uses receipt.Logs from each receipt — it doesn't read Status, GasUsed, CumulativeGasUsed, or any other field. It just concatenates all logs
-	// into a flat slice and passes them to ParseDepositLogs.
 	allLogs := finState.Logs()
 	receipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
@@ -851,17 +849,17 @@ func (api *DebugAPIImpl) ExecutionWitness(ctx context.Context, blockNrOrHash rpc
 		return nil, errWitnessOutOfWindow
 	}
 
+	info, err := api.resolveWitnessBlock(ctx, tx, blockNrOrHash)
+	if err != nil {
+		return nil, err
+	}
+
 	commitmentHistoryEnabled, _, err := rawdb.ReadDBCommitmentHistoryEnabled(tx)
 	if err != nil {
 		return nil, err
 	}
 	if !commitmentHistoryEnabled {
-		return nil, fmt.Errorf("debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history")
-	}
-
-	info, err := api.resolveWitnessBlock(ctx, tx, blockNrOrHash)
-	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: debug_executionWitness requires commitment history: sync the node with --prune.include-commitment-history", state.ErrPruned)
 	}
 
 	build := func(ctx context.Context) (*ExecutionWitnessResult, error) {
@@ -1093,12 +1091,24 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	endTxNum := info.EndTxNum
 	parentNum := info.ParentNum
 
+	// Head-capture reads parent commitment from the pinned snapshot, not commitment
+	// history, so the history-availability check only applies to the durable path.
+	if hc == nil {
+		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
+		if err != nil {
+			return nil, err
+		}
+		if firstTxNumInBlock < commitmentStartingTxNum {
+			return nil, fmt.Errorf("%w: commitment history pruned: start %d, last tx: %d", state.ErrPruned, commitmentStartingTxNum, firstTxNumInBlock)
+		}
+	}
+
 	chainConfig, err := api.chainConfig(ctx, tx)
 	if err != nil {
 		return nil, err
 	}
 
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 
 	var parent commitmentdb.ParentState
 	if hc != nil && hc.records != nil {
@@ -1143,18 +1153,6 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 	}
 	expectedParentRoot = parentHeader.Root
 	log.Debug("expected parent root", "stateRoot", expectedParentRoot)
-
-	// Head-capture reads parent commitment from the pinned snapshot, not commitment
-	// history, so the history-availability check only applies to the durable path.
-	if hc == nil {
-		commitmentStartingTxNum, err := tx.Debug().HistoryStartFrom(kv.CommitmentDomain)
-		if err != nil {
-			return nil, err
-		}
-		if firstTxNumInBlock < commitmentStartingTxNum {
-			return nil, fmt.Errorf("commitment history pruned: start %d, last tx: %d", commitmentStartingTxNum, firstTxNumInBlock)
-		}
-	}
 
 	if accessed.isEmpty() { // nothing touched, return empty witness
 		return result, nil
@@ -1470,9 +1468,9 @@ func detectCollapseSiblings(
 	// for this block range.
 	if seekBlockNum != parentNum {
 		return nil, fmt.Errorf(
-			"debug_executionWitness: commitment trie for block %d is at block %d instead of parent %d; "+
+			"%w: commitment trie for block %d is at block %d instead of parent %d; "+
 				"commitment history may be pruned for this block range",
-			blockNum, seekBlockNum, parentNum,
+			state.ErrPruned, blockNum, seekBlockNum, parentNum,
 		)
 	}
 

@@ -119,10 +119,6 @@ func (f *ForkChoiceStore) startBlockImportOverlapLocked(block *cltypes.SignedBea
 		overlap.transitionDuration = time.Since(started)
 		if postState := segment.PostState(); postState != nil {
 			overlap.prepared = preparePostState(postState, clonedBlock.Block)
-			// Warm the hash caches that the addPending* calls read under f.mu at commit.
-			_, _ = postState.PendingConsolidations().HashSSZ()
-			_, _ = postState.PendingDeposits().HashSSZ()
-			_, _ = postState.PendingPartialWithdrawals().HashSSZ()
 		}
 		if f.blockImportPrepareHook != nil {
 			f.blockImportPrepareHook()

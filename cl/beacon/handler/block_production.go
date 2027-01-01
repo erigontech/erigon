@@ -838,6 +838,10 @@ func (a *ApiHandler) GetEthV1ValidatorAttestationData(
 		}
 	}
 
+	if err := a.refuseOptimisticBlock(attestationData.BeaconBlockRoot); err != nil {
+		return nil, err
+	}
+
 	// Cached data is shared across committees and keeps CommitteeIndex at zero.
 	// The API returns the requested index before Electra, leaves it zero in Electra
 	// and Fulu, and uses it to signal payload presence from Gloas.
@@ -2393,6 +2397,10 @@ func (a *ApiHandler) getBlockOperations(s *state.CachingBeaconState, targetSlot 
 	}
 AttLoop:
 	for _, slashing := range candidates {
+		// A pooled slashing may be checked against a state other than s, so its indices can be past this registry.
+		if !forkchoice.HasAttesterSlashingSigners(s, slashing) {
+			continue
+		}
 		idxs := slashing.Attestation_1.AttestingIndices
 		rawIdxs := []uint64{}
 		for i := 0; i < idxs.Length(); i++ {
@@ -2405,6 +2413,11 @@ AttLoop:
 				continue AttLoop
 			}
 			rawIdxs = append(rawIdxs, currentValidatorIndex)
+		}
+		for _, att := range []*cltypes.IndexedAttestation{slashing.Attestation_1, slashing.Attestation_2} {
+			if valid, err := state.IsValidIndexedAttestation(s, att); err != nil || !valid {
+				continue AttLoop
+			}
 		}
 		encoded, err := slashing.EncodeSSZ(nil)
 		if err != nil {
@@ -2434,6 +2447,13 @@ AttLoop:
 		}
 		v := s.ValidatorSet().Get(int(proposerIndex))
 		if !v.IsSlashable(targetSlot / a.beaconChainCfg.SlotsPerEpoch) {
+			continue
+		}
+		sigs, msgs, pubKeys, err := machine.ProposerSlashingSignatures(s, slashing)
+		if err != nil {
+			continue
+		}
+		if valid, err := bls.VerifyMultipleSignatures(sigs, msgs, pubKeys); err != nil || !valid {
 			continue
 		}
 		proposerSlashings.Append(slashing)
@@ -2790,7 +2810,7 @@ func validateBlindedBlockRequest(block *cltypes.SignedBlindedBeaconBlock, versio
 	return nil
 }
 
-func validateBuilderPayload(blockPayload *cltypes.Eth1Block, executionRequests *cltypes.ExecutionRequests, expectedVersion clparams.StateVersion) error {
+func validateBuilderPayload(blockPayload *cltypes.Eth1Block, expectedVersion clparams.StateVersion) error {
 	if blockPayload == nil {
 		return errors.New("builder returned nil execution payload")
 	}
@@ -2805,9 +2825,6 @@ func validateBuilderPayload(blockPayload *cltypes.Eth1Block, executionRequests *
 	}
 	if expectedVersion.AfterOrEqual(clparams.CapellaVersion) && blockPayload.Withdrawals == nil {
 		return errors.New("builder execution payload missing withdrawals")
-	}
-	if expectedVersion.AfterOrEqual(clparams.ElectraVersion) && executionRequests == nil {
-		return errors.New("builder response missing execution requests")
 	}
 	return nil
 }
@@ -2863,7 +2880,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		}
 	}
 	// submit and unblind the signedBlindedBlock
-	blockPayload, blobsBundle, executionRequests, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
+	blockPayload, blobsBundle, _, err := a.builderClient.SubmitBlindedBlocks(r.Context(), signedBlindedBlock)
 	if err != nil {
 		monitor.BlindedSubmissionError.Inc()
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
@@ -2874,7 +2891,7 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 		log.Info("Successfully submitted blinded block", "block_num", signedBlindedBlock.Block.Body.ExecutionPayload.BlockNumber, "api_version", apiVersion)
 		return beaconhttp.NewOKResponse(), nil
 	}
-	if err := validateBuilderPayload(blockPayload, executionRequests, version); err != nil {
+	if err := validateBuilderPayload(blockPayload, version); err != nil {
 		return nil, beaconhttp.NewEndpointError(http.StatusInternalServerError, err)
 	}
 
@@ -2942,10 +2959,6 @@ func (a *ApiHandler) publishBlindedBlocks(r *http.Request, apiVersion int) (*bea
 				})
 			}
 		}
-	}
-
-	if blockPayload.Version() >= clparams.ElectraVersion {
-		signedBlock.Block.Body.ExecutionRequests = executionRequests
 	}
 
 	// broadcast the block
@@ -3016,7 +3029,9 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	if contentType == "application/json" {
-		err = json.Unmarshal(body, block)
+		if err = json.Unmarshal(body, block); err == nil {
+			err = requireSignedBlock(body)
+		}
 	} else {
 		err = block.DecodeSSZ(body, int(version))
 	}
@@ -3024,6 +3039,21 @@ func (a *ApiHandler) parseRequestBeaconBlock(
 		return nil, err
 	}
 	return block, nil
+}
+
+// requireSignedBlock returns an error when the JSON has no signed_block. The decoder ignores unknown keys,
+// so a block sent without this wrapper would decode to an empty block.
+func requireSignedBlock(body []byte) error {
+	var request struct {
+		SignedBlock *struct{} `json:"signed_block"`
+	}
+	if err := json.Unmarshal(body, &request); err != nil {
+		return err
+	}
+	if request.SignedBlock == nil {
+		return errors.New("signed_block is missing or null")
+	}
+	return nil
 }
 
 // publishedBlockBodyLimit uses the larger JSON budget for JSON and SSZ bodies.

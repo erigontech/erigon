@@ -252,7 +252,7 @@ func TestForkNodesPreGloasInvalidJustifiedChain(t *testing.T) {
 			addPreGloasForkNodesTestBlock(f, graph, 14, siblingRoot, ancestorRoot, common.Hash{0xe4})
 			f.justifiedCheckpoint.Store(solid.Checkpoint{Root: justifiedRoot})
 			for _, leaf := range []common.Hash{childRoot, siblingRoot} {
-				f.accountWeights(map[common.Hash]uint64{leaf: 32}, f.weights, justifiedRoot, leaf)
+				f.accountWeights(map[common.Hash]uint64{leaf: 32}, f.weights, nil, justifiedRoot, leaf)
 			}
 			if test.setup != nil {
 				test.setup(f, graph)
@@ -301,7 +301,7 @@ func TestForkNodesPreGloasInvalidAnchorIsNotExported(t *testing.T) {
 			graph.missingJustified = map[common.Hash]bool{anchorRoot: true}
 			graph.missingFinalized = map[common.Hash]bool{anchorRoot: true}
 			f.justifiedCheckpoint.Store(solid.Checkpoint{Root: justifiedRoot})
-			f.accountWeights(map[common.Hash]uint64{siblingRoot: 32}, f.weights, justifiedRoot, siblingRoot)
+			f.accountWeights(map[common.Hash]uint64{siblingRoot: 32}, f.weights, nil, justifiedRoot, siblingRoot)
 			f.invalidatedExecutionPayloads.Store(common.Hash{0xe1}, &optimisticPayload{})
 			test.setup(f, graph)
 
@@ -543,7 +543,7 @@ func TestForkNodesDoesNotUseStoreCheckpointsForAncestorAnchor(t *testing.T) {
 	orphanRoot := common.Hash{0xcc}
 	addForkNodesTestBlock(f, graph, orphanRoot, anchorRoot, 65)
 	f.weights = make(map[common.Hash]uint64)
-	f.accountWeights(map[common.Hash]uint64{orphanRoot: 32}, f.weights, justifiedRoot, orphanRoot)
+	f.accountWeights(map[common.Hash]uint64{orphanRoot: 32}, f.weights, nil, justifiedRoot, orphanRoot)
 
 	require.Equal(t, []ForkNode{{
 		Slot: 65, BlockRoot: orphanRoot, ParentRoot: anchorRoot,

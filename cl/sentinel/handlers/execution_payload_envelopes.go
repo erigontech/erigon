@@ -75,7 +75,11 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRangeHandler(s network.St
 		return ssz_snappy.EncodeAndWrite(s, &emptyString{}, InvalidRequestPrefix)
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, int(min(req.Count, maxPayloads))-1)
+	if req.StartSlot > c.ethClock.GetCurrentSlot() {
+		return nil
+	}
+
+	limit, waited, err := c.startDBRequest(s, int(min(req.Count, maxPayloads))-1)
 	if err != nil {
 		return err
 	}
@@ -318,7 +322,7 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 		return nil
 	}
 
-	limit, waited, err := c.consumeRateLimit(s, req.Length()-1)
+	limit, waited, err := c.startDBRequest(s, req.Length()-1)
 	if err != nil {
 		return err
 	}
@@ -382,13 +386,28 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		slot, readErr := beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
-		if readErr != nil {
-			log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
-			return true
+		envelope, held := c.forkChoiceReader.GetGossipEnvelope(blockRoot)
+		var slot *uint64
+		var readErr error
+		if !held {
+			slot, readErr = beacon_indicies.ReadBlockSlotByBlockRoot(tx, blockRoot)
+			if readErr != nil {
+				log.Debug("failed to read block slot by root", "blockRoot", blockRoot, "error", readErr)
+				return true
+			}
+		}
+		if !held && c.forkChoiceReader.HasEnvelope(blockRoot) {
+			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
+			if readErr != nil {
+				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
+				return true
+			}
 		}
 		if slot == nil {
-			return true
+			if envelope == nil {
+				return true
+			}
+			slot = &envelope.Message.Payload.SlotNumber
 		}
 
 		// Only serve envelopes within the serve range
@@ -400,18 +419,8 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			return true
 		}
 
-		var envelope *cltypes.SignedExecutionPayloadEnvelope
-		if c.forkChoiceReader.HasEnvelope(blockRoot) {
-			envelope, readErr = c.forkChoiceReader.ReadEnvelopeFromDisk(blockRoot)
-			if readErr != nil {
-				log.Debug("failed to read envelope from disk", "blockRoot", blockRoot, "error", readErr)
-				return true
-			}
-		}
 		if envelope == nil {
-			if c.envelopeRebuilder != nil {
-				rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
-			}
+			rebuildCandidates = append(rebuildCandidates, rebuildCandidate{blockRoot: blockRoot, slot: *slot, epoch: epoch})
 			return true
 		}
 
@@ -435,23 +444,25 @@ func (c *ConsensusHandlers) executionPayloadEnvelopesByRootHandler(s network.Str
 			continue
 		}
 
-		prepared, err := c.envelopeRebuilder.Prepare(requestCtx, tx, candidate.slot, candidate.blockRoot)
-		if err != nil {
-			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
-			break
+		var envelope *cltypes.SignedExecutionPayloadEnvelope
+		if c.envelopeRebuilder != nil {
+			prepared, err := c.envelopeRebuilder.Prepare(requestCtx, tx, candidate.slot, candidate.blockRoot)
+			if err == nil && prepared != nil {
+				if c.responseBudgetSpent(start, count) {
+					break
+				}
+				envelope, err = c.tryRebuildEnvelope(requestCtx, peerID, prepared)
+			}
+			if err != nil {
+				log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
+				break
+			}
 		}
-		if prepared == nil {
+		if envelope == nil {
+			log.Debug("[Sentinel] execution payload envelope not served", "blockRoot", candidate.blockRoot, "peer", peerID)
 			continue
 		}
-		if c.responseBudgetSpent(start, count) {
-			break
-		}
-		envelope, err := c.tryRebuildEnvelope(requestCtx, peerID, prepared)
-		if err != nil {
-			log.Debug("failed to rebuild execution payload envelope", "blockRoot", candidate.blockRoot, "error", err)
-			break
-		}
-		if envelope != nil && !writeEnvelope(envelope, candidate.epoch) {
+		if !writeEnvelope(envelope, candidate.epoch) {
 			break
 		}
 	}

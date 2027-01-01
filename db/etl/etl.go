@@ -42,20 +42,17 @@ type (
 
 // NextKey generates the possible next key w/o changing the key length.
 // for [0x01, 0x01, 0x01] it will generate [0x01, 0x01, 0x02], etc
-func NextKey(key []byte) ([]byte, error) {
+func NextKey(dst, key []byte) ([]byte, error) {
 	if len(key) == 0 {
 		return key, errors.New("could not apply NextKey for the empty key")
 	}
-	nextKey := bytes.Clone(key)
-	for i := range slices.Backward(key) {
-		b := nextKey[i]
+	dst = append(dst[:0], key...)
+	for i, b := range slices.Backward(dst) {
 		if b < 0xFF {
-			nextKey[i] = b + 1
-			return nextKey, nil
+			dst[i] = b + 1
+			return dst, nil
 		}
-		if b == 0xFF {
-			nextKey[i] = 0
-		}
+		dst[i] = 0
 	}
 	return key, errors.New("overflow while applying NextKey")
 }

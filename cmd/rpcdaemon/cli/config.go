@@ -66,6 +66,7 @@ import (
 	"github.com/erigontech/erigon/db/snapshotsync/freezeblocks"
 	dbstate "github.com/erigontech/erigon/db/state"
 	"github.com/erigontech/erigon/db/state/stats"
+	"github.com/erigontech/erigon/db/version"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/protocol/rules"
 	"github.com/erigontech/erigon/execution/protocol/rules/aura"
@@ -476,7 +477,12 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 			allSnapshots.OptimisticalyOpenFolder()
 
 			allSnapshots.LogStat("remote")
-			_ = temporalDB.OpenStateSnapshots(ctx)
+			if err := temporalDB.OpenStateSnapshots(ctx); errors.Is(err, version.ErrVersionIsNotSupported) {
+				temporalDB.Close()
+				allSnapshots.Close()
+				_ = conn.Close()
+				return nil, nil, nil, nil, nil, nil, nil, nil, err
+			}
 
 			logSnapshotStats()
 		} else {
@@ -488,7 +494,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		onNewSnapshot = func() {
 			wg.Go(func() error {
 				// don't block events processing by network communication
-				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB, logSnapshotStats, logger, rootCancel)
+				reopenSnapshots(ctx, cfg.Dirs, allSnapshots, temporalDB.OpenStateSnapshots, logSnapshotStats, logger, rootCancel)
 				return nil
 			})
 		}
@@ -589,7 +595,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 	return db, eth, txPool, mining, stateCache, blockReader, engine, ff, err
 }
 
-func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, state *temporal.DB, logStats func(), logger log.Logger, stop context.CancelFunc) {
+func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapshots.RoSnapshots, openState func(context.Context) error, logStats func(), logger log.Logger, stop context.CancelFunc) {
 	logger.Info("on new snapshots triggered...")
 	if err := blocks.OpenFolder(); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
@@ -602,8 +608,11 @@ func reopenSnapshots(ctx context.Context, dirs datadir.Dirs, blocks *blocksnapsh
 		stop()
 		return
 	}
-	if err := state.OpenStateSnapshots(ctx); err != nil {
+	if err := openState(ctx); err != nil {
 		logger.Error("[snapshots] reopen", "err", err)
+		if errors.Is(err, version.ErrVersionIsNotSupported) {
+			stop()
+		}
 	} else {
 		logStats()
 	}
