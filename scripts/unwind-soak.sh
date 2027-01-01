@@ -36,6 +36,12 @@ OUT="${OUT:-$OUT_DEFAULT}"
 RECOVERY_WINDOW_BLOCKS=1000
 # shellcheck source=scripts/lib/sync-liveness.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/sync-liveness.sh"
+# shellcheck source=scripts/lib/unstable-process.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/unstable-process.sh"
+# shellcheck source=scripts/lib/consumer-restart.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/consumer-restart.sh"
+# shellcheck source=lib/regime-plan.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/regime-plan.sh"
 
 RECOVERY_TIMEOUT_SEC="${RECOVERY_TIMEOUT_SEC:-1800}"   # default 30 min; scenario 3 (mode_b/c/d) scales by depth via recovery_timeout_for_depth
 DL_CREDIT_MAX_SEC="${DL_CREDIT_MAX_SEC:-3600}"         # ceiling on CL-backfill credit, so the hard ceiling always eventually fires
@@ -46,6 +52,22 @@ SETHEAD_CALL_TIMEOUT_SEC="${SETHEAD_CALL_TIMEOUT_SEC:-1800}" # 30 min floor on t
 # with -32002 after about 2 min and we re-issue at once — or the node drops the
 # unwind between telling us to ask again and us asking.
 SETHEAD_LEASE_SEC="${SETHEAD_LEASE_SEC:-300}"
+
+# Interruptions this leg performs, as the "slot:kind" lines unstable_plan emits.
+# Empty is the default: the soak then runs exactly as it does without the flag,
+# so a campaign hunting a baseline defect can rule the disturbances out.
+# Re-read the regime bands before each unwind. The plan fixes which regime
+# an iteration runs; where inside it the target lands is drawn from the
+# layout as it stands, so a repeat aims at the files the earlier unwind
+# rebuilt rather than replaying the same block.
+REGIME_REMEASURE="${REGIME_REMEASURE:-0}"
+INTEGRATION_BIN="${INTEGRATION_BIN:-./build/bin/integration}"
+REGIME_SEED="${REGIME_SEED:-soak}"
+REGIME_CHAIN="${REGIME_CHAIN:-hoodi}"
+UNSTABLE_PLAN="${UNSTABLE_PLAN:-}"
+UNSTABLE_KILL_AFTER_SEC="${UNSTABLE_KILL_AFTER_SEC:-20}"
+UNSTABLE_RPC_READY_SEC="${UNSTABLE_RPC_READY_SEC:-900}"
+UNSTABLE_RECOVERY_SEC="${UNSTABLE_RECOVERY_SEC:-5400}"
 
 # Log lines that abort an iteration. The first group is a wedged or
 # halted node; "append with gap" is the txnum index refusing a head that
@@ -837,6 +859,130 @@ if [[ ! -s "$OUT" ]]; then
     echo "iter,phase,target,pre_head,post_head,duration_sec,error_count,note" > "$OUT"
 fi
 
+# unstable_restart <label> [drop] — a graceful stop and relaunch between
+# unwinds. With "drop" the chaindata goes too, so the node's own files alone
+# decide where execution resumes.
+unstable_restart() {
+    local label="$1" drop="${2:-}" floor_hex floor
+    floor_hex=$(eth_block_number)
+    if [[ "$floor_hex" == "null" || -z "$floor_hex" ]]; then
+        echo "  $label: no head to restart from"
+        return 1
+    fi
+    floor=$(hex_to_dec "$floor_hex")
+    echo "  $label: head before restart=$floor"
+    consumer_stop graceful || return 1
+    consumer_wait_rpc_down 180 || return 1
+    if [[ "$drop" == "drop" ]]; then
+        rm -rf "$DATADIR/chaindata"
+        echo "  $label: removed $DATADIR/chaindata"
+    fi
+    consumer_relaunch
+    consumer_wait_head_above "$floor" "$UNSTABLE_RECOVERY_SEC" "$label"
+}
+
+# scenario_kill_mid <phase> <iter> <depth> — SIGKILL the node with an unwind in
+# flight, then require it back past where it started. An unwind is two durable
+# acts and only the block half resumes, so the question here is whether the node
+# restarts at all; the mode's own verification runs afterwards on the node this
+# brought back.
+scenario_kill_mid() {
+    local phase=$1 iter=$2 depth=$3
+    local pre_head_hex pre_head target target_hex log_offset start_ts
+    local killed_head_hex killed_head sethead_pid post_head_hex
+    local duration errors spec_errors note rc=0
+    PHASE_RC=0
+    pre_head_hex=$(eth_block_number)
+    if [[ "$pre_head_hex" == "null" || -z "$pre_head_hex" ]]; then
+        echo "iter $iter $phase+kill: ABORT — eth_blockNumber returned null"
+        capture_diag "$iter" "$phase+kill" "no-head" "eth_blockNumber returned null"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    pre_head=$(hex_to_dec "$pre_head_hex")
+    target=$((pre_head - depth))
+    if [[ $target -lt 1 ]]; then
+        echo "iter $iter $phase+kill: ABORT — target $target below 1"
+        echo "$iter,$phase+kill,$target,$pre_head,,0,0,abort:target-too-low" >> "$OUT"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    target_hex=$(dec_to_hex "$target")
+    log_offset=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+    start_ts=$(date +%s)
+    echo "iter $iter $phase+kill: $(date +%T) pre_head=$pre_head depth=$depth target=$target ($target_hex) kill_after=${UNSTABLE_KILL_AFTER_SEC}s"
+
+    # No operation id: the lease exists so a lost reply can re-attach to the
+    # unwind the node owns, which is the opposite of what this measures.
+    curl -s --max-time "$SETHEAD_CALL_TIMEOUT_SEC" -X POST -H "Content-Type: application/json" \
+        --data "{\"jsonrpc\":\"2.0\",\"method\":\"debug_setHead\",\"params\":[\"$target_hex\"],\"id\":1}" \
+        "$RPC" >/dev/null 2>&1 &
+    sethead_pid=$!
+
+    sleep "$UNSTABLE_KILL_AFTER_SEC"
+    killed_head_hex=$(eth_block_number)
+    killed_head=$(hex_to_dec "${killed_head_hex:-0x0}")
+    echo "iter $iter $phase+kill: killing at $(date +%T) head=$killed_head"
+
+    if ! consumer_stop hard; then
+        rc=1
+    fi
+    wait "$sethead_pid" 2>/dev/null || true
+
+    consumer_relaunch
+    post_head_hex=""
+    local rpc_end=$(( $(date +%s) + UNSTABLE_RPC_READY_SEC ))
+    while [[ $(date +%s) -lt $rpc_end ]]; do
+        post_head_hex=$(eth_block_number)
+        [[ -n "$post_head_hex" && "$post_head_hex" != "null" ]] && break
+        sleep 5
+    done
+    if [[ -z "$post_head_hex" || "$post_head_hex" == "null" ]]; then
+        duration=$(( $(date +%s) - start_ts ))
+        echo "iter $iter $phase+kill: RPC did not return within ${UNSTABLE_RPC_READY_SEC}s"
+        echo "$iter,$phase+kill,$target,$pre_head,,$duration,0,fail:kill-rpc-timeout" >> "$OUT"
+        capture_diag "$iter" "$phase+kill" "kill-rpc-timeout" "no RPC after relaunch"
+        PHASE_RC=1
+        OVERALL_RC=1
+        return
+    fi
+    post_head=$(hex_to_dec "$post_head_hex")
+    echo "iter $iter $phase+kill: RPC back at $(date +%T) head=$post_head"
+
+    if ! consumer_wait_head_above "$((pre_head + 1))" "$UNSTABLE_RECOVERY_SEC" \
+        "iter $iter $phase+kill recovery"; then
+        rc=1
+    fi
+    post_head_hex=$(eth_block_number)
+    post_head=$(hex_to_dec "${post_head_hex:-0x0}")
+    PHASE_POST_HEAD=$post_head
+    duration=$(( $(date +%s) - start_ts ))
+
+    errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -cE "$FORBIDDEN_PATTERNS" || true)
+    spec_errors=$(tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -cE "$SPEC_FATAL_PATTERNS" || true)
+    note="ok"
+    if [[ $rc -ne 0 ]]; then
+        note="fail:kill-recovery"
+    fi
+    if [[ ${errors:-0} -gt 0 ]]; then
+        note="${note}+errors=${errors}"
+        rc=1
+    fi
+    if [[ ${spec_errors:-0} -gt 0 ]]; then
+        note="${note}+spec=${spec_errors}"
+        rc=1
+        tail -c +"$((log_offset + 1))" "$LOG" 2>/dev/null | grep -nE "$SPEC_FATAL_PATTERNS" | head -5 >&2 || true
+    fi
+    echo "$iter,$phase+kill,$target,$pre_head,$post_head,$duration,${errors:-0},$note" >> "$OUT"
+    echo "iter $iter $phase+kill: $note post_head=$post_head duration=${duration}s errors=${errors:-0}"
+    if [[ $rc -ne 0 ]]; then
+        PHASE_RC=1
+        OVERALL_RC=1
+    fi
+}
+
 echo "soak: rpc=$RPC log=$LOG iter=$ITER out=$OUT depths=$DEPTHS_CSV"
 echo "       scenario1_depth=$SCENARIO1_DEPTH scenario2_depth=$SCENARIO2_DEPTH stress=$STRESS_MODE snap_dir=$SNAP_DIR"
 echo
@@ -849,6 +995,71 @@ if [[ -n "${SNAPSHOT_BETWEEN_ITERS_DIR:-}" && -d "$SNAP_DIR" ]]; then
     cp -al "$SNAP_DIR"/. "$baseline_dst"/ 2>/dev/null || true
     echo "snapshot-between-iters: baseline captured to $baseline_dst"
 fi
+# regime_fresh_depth <regime> <iter> — a depth whose target is drawn from the
+# regime's band as it stands now. Fails when the regime has no band at this
+# moment, which regime 3 (the volatile range) legitimately does.
+regime_fresh_depth() {
+    local regime="$1" iter="$2" out band lo hi target head_hex head
+    out=$(mktemp)
+    if ! "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain="$REGIME_CHAIN" >"$out" 2>&1; then
+        rm -f "$out"
+        return 1
+    fi
+    band=$(regime_bands "$out" | awk -v r="$regime" '$1 == r { print $2, $3; exit }')
+    rm -f "$out"
+    [[ -z "$band" ]] && return 1
+    read -r lo hi <<< "$band"
+    target=$(regime_draw "$REGIME_SEED-iter-$iter" "$lo" "$hi") || return 1
+    head_hex=$(eth_block_number)
+    [[ "$head_hex" == "null" || -z "$head_hex" ]] && return 1
+    head=$(hex_to_dec "$head_hex")
+    [[ "$head" -le "$target" ]] && return 1
+    echo $((head - target))
+}
+
+# mode_for_depth <depth> — the mode a target this far below the head lands in,
+# read from the live bands rather than asserted. The changeset window is ~96
+# blocks, so a fixed 300 is not mode_a; calling it one overcounted mode_a by
+# half and hid the same number of mode_b runs.
+mode_for_depth() {
+    local depth="$1" out head_hex head target regime=""
+    head_hex=$(eth_block_number)
+    if [[ "$head_hex" == "null" || -z "$head_hex" ]]; then
+        echo mode_bcd
+        return
+    fi
+    head=$(hex_to_dec "$head_hex")
+    target=$((head - depth))
+    out=$(mktemp)
+    if "$INTEGRATION_BIN" regime-depths --datadir="$DATADIR" --chain="$REGIME_CHAIN" >"$out" 2>&1; then
+        regime=$(regime_classify "$out" "$target")
+    fi
+    rm -f "$out"
+    regime2mode "$regime"
+}
+
+# Leg-start probes. Scenario 1 is the preflight: a shallow unwind cheap enough
+# to catch a wedged node before the leg spends hours on deep regimes. Scenario
+# 2 aims just past the changeset window, a boundary the per-regime draws rarely
+# hit exactly. Running them once a leg rather than once an iteration stops two
+# fixed depths outnumbering every measured regime ten to one.
+if [[ "${SKIP_SCENARIOS_1_2:-0}" != "1" ]]; then
+    scenario_test "$(mode_for_depth "$SCENARIO1_DEPTH")" 0 "$SCENARIO1_DEPTH" \
+        "$SETHEAD_PREFLIGHT_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
+    if [[ $OVERALL_RC -ne 0 ]]; then
+        echo "leg: ABORTING — preflight probe (depth $SCENARIO1_DEPTH) regression"
+        ITER=0
+    fi
+    if [[ $OVERALL_RC -eq 0 ]]; then
+        scenario_test "$(mode_for_depth "$SCENARIO2_DEPTH")" 0 "$SCENARIO2_DEPTH" \
+            "$SETHEAD_CALL_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
+        if [[ $OVERALL_RC -ne 0 ]]; then
+            echo "leg: ABORTING — past-changeset probe (depth $SCENARIO2_DEPTH) regression"
+            ITER=0
+        fi
+    fi
+fi
+
 for ((i=1; i<=ITER; i++)); do
     DEPTH=${DEPTHS[$((i-1))]}
     # Regime for scenario 3 comes from Phase 3.5 (regime-depths). Absent
@@ -858,38 +1069,21 @@ for ((i=1; i<=ITER; i++)); do
         S3_REGIME=${REGIMES[$((i-1))]}
     fi
     S3_MODE=$(regime2mode "$S3_REGIME")
-
-    # SKIP_SCENARIOS_1_2=1 short-circuits past both mode-A scenarios
-    # straight to scenario 3. Used when hunting a scenario-3 failure
-    # (mode-B/C/D) without spending time on mode-A warmups whose success
-    # depends on external factors like Caplin peer availability.
-    if [[ "${SKIP_SCENARIOS_1_2:-0}" != "1" ]]; then
-        # Scenario 1: shallow depth (default 50) — target ~always in the
-        # retained changeset → mode-A code path (no unwind).
-        scenario_test mode_a "$i" "$SCENARIO1_DEPTH" \
-            "$SETHEAD_PREFLIGHT_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
-        if [[ $OVERALL_RC -ne 0 ]]; then
-            echo "iter $i: ABORTING — scenario 1 (mode_a) regression"
-            break
-        fi
-
-        # Scenario 2: SCENARIO2_DEPTH (default 300) — target still in the
-        # retained changeset → also mode-A. Kept as a separate row because
-        # the commitment-recompute step inside setHead can take as long as
-        # a genuine mode-B/C/D unwind when the pre/target span crosses a
-        # step boundary, so it uses the full setHead timeout budget rather
-        # than the preflight budget (iter-13 false-fail 2026-07 fix).
-        scenario_test mode_a "$i" "$SCENARIO2_DEPTH" \
-            "$SETHEAD_CALL_TIMEOUT_SEC" "$PREFLIGHT_RECOVERY_TIMEOUT_SEC" 1
-        if [[ $OVERALL_RC -ne 0 ]]; then
-            echo "iter $i: ABORTING — scenario 2 (mode_a, past-changeset baseline) regression"
-            break
+    if [[ "$REGIME_REMEASURE" == "1" && -n "$S3_REGIME" ]]; then
+        if S3_FRESH=$(regime_fresh_depth "$S3_REGIME" "$i"); then
+            echo "iter $i: regime=$S3_REGIME bands re-read, depth $DEPTH -> $S3_FRESH"
+            DEPTH=$S3_FRESH
+        else
+            # The planned depth was drawn against a layout that has since moved,
+            # so the mode it claims is no longer provable. Run it under the
+            # ambiguous label rather than record coverage we cannot stand behind.
+            echo "iter $i: regime=$S3_REGIME has no band now - keeping depth $DEPTH, label ambiguous"
+            S3_MODE=mode_bcd
         fi
     fi
 
-    # SKIP_SCENARIO_3=1 short-circuits after the two mode_a scenarios
-    # so the loop iterates only on the SetHead-mode-B path (scenario 2,
-    # depth ≥ retained changeset window). Used when narrowing to
+    # SKIP_SCENARIO_3=1 leaves the loop with nothing to do, so the leg runs
+    # only its two leg-start probes. Used when narrowing to
     # mode-B failures without spending time on mode-C/D regen paths.
     if [[ "${SKIP_SCENARIO_3:-0}" == "1" ]]; then
         continue
@@ -904,6 +1098,33 @@ for ((i=1; i<=ITER; i++)); do
     if [[ -n "${SCENARIO_3_MAX_ITER:-}" && "$i" -gt "$SCENARIO_3_MAX_ITER" ]]; then
         continue
     fi
+
+    # This iteration's slot in the plan. A kill-mid runs the crash and then
+    # falls through to the scenario below, so the mode is still verified in
+    # full on the node the crash brought back.
+    UNSTABLE_KIND=$(unstable_kind_for_slot "$UNSTABLE_PLAN" "$i")
+    case "$UNSTABLE_KIND" in
+        restart | restart-dropdb)
+            echo "iter $i: unstable plan — $UNSTABLE_KIND before $S3_MODE"
+            UNSTABLE_DROP=""
+            [[ "$UNSTABLE_KIND" == "restart-dropdb" ]] && UNSTABLE_DROP="drop"
+            if ! unstable_restart "iter $i $UNSTABLE_KIND" "$UNSTABLE_DROP"; then
+                echo "$i,$S3_MODE+$UNSTABLE_KIND,,,,0,0,fail:unstable-restart" >> "$OUT"
+                echo "iter $i: ABORTING — $UNSTABLE_KIND did not recover"
+                OVERALL_RC=1
+                break
+            fi
+            echo "$i,$S3_MODE+$UNSTABLE_KIND,,,,0,0,ok" >> "$OUT"
+            ;;
+        kill-mid)
+            echo "iter $i: unstable plan — kill-mid during $S3_MODE"
+            scenario_kill_mid "$S3_MODE" "$i" "$DEPTH"
+            if [[ $OVERALL_RC -ne 0 ]]; then
+                echo "iter $i: ABORTING — kill-mid recovery regression"
+                break
+            fi
+            ;;
+    esac
 
     # Scenario 3: regime-driven depth from Phase 3.5. Target may land
     # in changeset / MDBX / per-step file / merged file — the CSV label
