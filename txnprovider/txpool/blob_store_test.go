@@ -56,11 +56,15 @@ func TestBlobStoreAliasing(t *testing.T) {
 
 func TestBlobStoreRemoveDropsCells(t *testing.T) {
 	s := newBlobStore()
-	h, owner := common.Hash{0x42}, common.Hash{0xa}
+	h, owner, other := common.Hash{0x42}, common.Hash{0xa}, common.Hash{0xb}
 	s.put(h, owner, PoolBlobBundle{Blob: []byte("A"), Cells: &[goethkzg.CellsPerExtBlob]*goethkzg.Cell{}})
 
-	s.remove(common.Hash{0xb}, []common.Hash{h})
+	s.remove(other, []common.Hash{h})
 	require.Equal(t, 1, s.cells.Len(), "cells dropped by a txn that does not own the blob")
+
+	s.put(h, other, PoolBlobBundle{Blob: []byte("A")})
+	s.remove(other, []common.Hash{h})
+	require.NotNil(t, s.get([]common.Hash{h})[0].Cells, "cells dropped while another txn owns the blob")
 
 	s.remove(owner, []common.Hash{h})
 	require.Zero(t, s.cells.Len(), "cells kept after the owning txn left the pool")
