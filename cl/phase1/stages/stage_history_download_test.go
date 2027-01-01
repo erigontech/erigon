@@ -18,21 +18,37 @@ package stages
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	goethkzg "github.com/crate-crypto/go-eth-kzg"
+	"github.com/erigontech/erigon/cl/antiquary"
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/cltypes"
 	"github.com/erigontech/erigon/cl/cltypes/solid"
 	"github.com/erigontech/erigon/cl/persistence/beacon_indicies"
+	"github.com/erigontech/erigon/cl/persistence/blob_storage"
+	"github.com/erigontech/erigon/cl/phase1/core/state"
 	"github.com/erigontech/erigon/cl/phase1/envelope_history"
+	"github.com/erigontech/erigon/cl/phase1/execution_client/block_collector"
+	"github.com/erigontech/erigon/cl/phase1/forkchoice"
 	"github.com/erigontech/erigon/cl/phase1/network"
+	"github.com/erigontech/erigon/cl/rpc"
 	"github.com/erigontech/erigon/cl/utils/bls"
+	"github.com/erigontech/erigon/cl/utils/eth_clock"
 	"github.com/erigontech/erigon/common"
+	"github.com/erigontech/erigon/common/crypto/kzg"
 	"github.com/erigontech/erigon/common/hexutil"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
@@ -45,6 +61,7 @@ import (
 	"github.com/erigontech/erigon/execution/engineapi/engine_types"
 	"github.com/erigontech/erigon/execution/types"
 	"github.com/erigontech/erigon/node/ethconfig"
+	"github.com/spf13/afero"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,6 +105,184 @@ func TestBlobHistoryDownloadStartsOnlyAfterBlockHistoryFinishes(t *testing.T) {
 	require.NotNil(t, downloader.notify)
 }
 
+func historyAntiquary(t *testing.T, cfg *clparams.BeaconChainConfig, caplin clparams.CaplinConfig, genesis *state.CachingBeaconState) *antiquary.Antiquary {
+	t.Helper()
+	if genesis == nil {
+		genesis = state.New(cfg)
+		genesis.SetVersion(cfg.GetCurrentStateVersion(0))
+	}
+	r := caplin.Retention
+	return antiquary.NewAntiquary(t.Context(), nil, genesis, nil, cfg, datadir.Dirs{}, nil, nil, nil, nil, nil, nil, log.New(), r.States, r.Blocks, r.Sidecars.Archive, caplin.SnapshotGenerationEnabled, r.Sidecars.Slot, nil, nil)
+}
+
+func TestHistoryDownloadDoesNotEnableBlobSnapshotsForSidecarDistance(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sidecars   clparams.CaplinFloor
+		immediate  bool
+		wantNotify bool
+	}{
+		{"distance", clparams.CaplinFloor{Distance: 200_000}, false, false},
+		{"immediate", clparams.CaplinFloor{}, true, true},
+		{"archive", clparams.CaplinFloor{Archive: true}, false, true},
+		{"bounded archive", clparams.CaplinFloor{Archive: true, Slot: 9_000_000}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			beacon := &clparams.MainnetBeaconConfig
+			caplin := clparams.CaplinConfig{
+				Retention:                 clparams.CaplinRetention{Blocks: true, Sidecars: tc.sidecars},
+				ImmediateBlobsBackfilling: tc.immediate,
+				SnapshotGenerationEnabled: true,
+			}
+			blobs := &recordingBlobHistoryDownloader{}
+			require.NoError(t, SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg: beacon, caplinConfig: caplin, antiquary: historyAntiquary(t, beacon, caplin, nil),
+				downloader: &failingHistoryDownloader{finished: true}, blobDownloader: blobs, logger: log.New(),
+			}, t.Context(), log.New()))
+			require.True(t, blobs.started)
+			require.Equal(t, tc.wantNotify, blobs.notify != nil)
+		})
+	}
+}
+
+func TestBlobHistoryDownloaderStartsForASidecarDistance(t *testing.T) {
+	beacon := &clparams.MainnetBeaconConfig
+	clock := eth_clock.NewEthereumClock(0, common.Hash{}, beacon)
+	for _, tc := range []struct {
+		name      string
+		distance  uint64
+		immediate bool
+		wantStart bool
+	}{
+		{name: "default"},
+		{name: "distance above one window", distance: 300_000, wantStart: true},
+		{name: "immediate backfill", immediate: true, wantStart: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
+			caplin.Retention.Sidecars.Distance = tc.distance
+			cfg := ClStagesCfg(t.Context(), nil, nil, clock, beacon, nil, nil, nil, nil, nil, nil,
+				datadir.New(t.TempDir()), caplin, nil, nil, nil, nil, nil)
+			t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+
+			cfg.blobDownloader.Start()
+			require.Equal(t, tc.wantStart, cfg.blobDownloader.Running())
+			require.NoError(t, cfg.Close())
+			require.False(t, cfg.blobDownloader.Running())
+			cfg.blobDownloader.Start()
+			require.False(t, cfg.blobDownloader.Running())
+		})
+	}
+}
+
+type blobBackfillBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	slots  []uint64
+	blocks map[uint64]*cltypes.SignedBeaconBlock
+}
+
+func (r *blobBackfillBlockReader) ReadBeaconBlockBodyBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.slots = append(r.slots, slot)
+	return r.blocks[slot], nil
+}
+
+func (r *blobBackfillBlockReader) ReadBlindedBlockBySlot(_ context.Context, _ kv.Tx, slot uint64) (*cltypes.SignedBlindedBeaconBlock, error) {
+	return r.blocks[slot].Blinded()
+}
+
+func TestSidecarDistanceSkipsEndpointRequestsBelowTheBlobFloor(t *testing.T) {
+	const head = uint64(100)
+	beacon := clparams.MainnetBeaconConfig
+	beacon.AltairForkEpoch, beacon.BellatrixForkEpoch, beacon.CapellaForkEpoch = 0, 0, 0
+	beacon.DenebForkEpoch, beacon.ElectraForkEpoch, beacon.FuluForkEpoch = 0, 0, 1
+	beacon.MinEpochsForBlobSidecarsRequests = 2
+	beacon.MinEpochsForDataColumnSidecarsRequests = 2
+	clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-head*beacon.SecondsPerSlot, common.Hash{}, &beacon)
+	client := rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beacon, clock)
+	store := &forkchoice.ForkChoiceStore{}
+	store.SetSynced(true)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	dirs := datadir.New(t.TempDir())
+	snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beacon, dirs, log.New())
+	t.Cleanup(snapshots.Close)
+	blobs := blob_storage.NewBlobStore(db, afero.NewMemMapFs())
+	reader := &blobBackfillBlockReader{blocks: make(map[uint64]*cltypes.SignedBeaconBlock)}
+	commitment, err := kzg.Ctx().BlobToKZGCommitment(&goethkzg.Blob{}, 0)
+	require.NoError(t, err)
+	roots := make(map[uint64]common.Hash)
+	for _, slot := range []uint64{31, 32, 63} {
+		block := cltypes.NewSignedBeaconBlock(&beacon, beacon.GetCurrentStateVersion(slot/beacon.SlotsPerEpoch))
+		block.Block.Slot = slot
+		block.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+		block.GetBlobKzgCommitments().Append((*cltypes.KZGCommitment)(&commitment))
+		reader.blocks[slot] = block
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		roots[slot] = root
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.MarkRootCanonical(tx, slot, root)
+		}))
+	}
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.NotContains(t, r.URL.Path, roots[31].Hex())
+		if !strings.Contains(r.URL.Path, "/eth/v1/beacon/blobs/") {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		requests.Add(1)
+		if err := json.NewEncoder(w).Encode(map[string]any{"data": []*cltypes.Blob{{}}}); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	caplin := clparams.CaplinConfig{BlobsBackfillEndpoints: []string{srv.URL}}
+	caplin.Retention.Sidecars.Distance = 96
+	cfg := ClStagesCfg(t.Context(), client, nil, clock, &beacon, nil, nil, store, db, snapshots, reader,
+		dirs, caplin, nil, nil, blobs, nil, nil)
+	t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+	var completed atomic.Bool
+	startBlobHistoryDownload(true, cfg.blobDownloader, head, completed.Store)
+	require.Eventually(t, completed.Load, 10*time.Second, time.Millisecond)
+	require.Equal(t, int32(2), requests.Load(), "backfill completed")
+	for slot, root := range roots {
+		exists, err := blobs.BlobSidecarExists(t.Context(), slot, root, 0)
+		require.NoError(t, err)
+		require.Equal(t, slot >= 32, exists, "slot %d", slot)
+	}
+}
+
+func TestClStagesCfgBackfillsOneWindowForSidecarDistance(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const head = uint64(100)
+		beacon := clparams.MainnetBeaconConfig
+		beacon.DenebForkEpoch = 0
+		beacon.MinEpochsForBlobSidecarsRequests = 1
+		beacon.MinEpochsForDataColumnSidecarsRequests = 1
+		clock := eth_clock.NewEthereumClock(uint64(time.Now().Unix())-head*beacon.SecondsPerSlot, common.Hash{}, &beacon)
+		client := rpc.NewBeaconRpcP2P(t.Context(), &statusSentinel{}, &beacon, clock)
+		store := &forkchoice.ForkChoiceStore{}
+		store.SetSynced(true)
+		db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+		dirs := datadir.New(t.TempDir())
+		snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &beacon, dirs, log.New())
+		t.Cleanup(snapshots.Close)
+		reader := &blobBackfillBlockReader{}
+		var caplin clparams.CaplinConfig
+		caplin.Retention.Sidecars.Distance = 48
+		cfg := ClStagesCfg(t.Context(), client, nil, clock, &beacon, nil, nil, store, db, snapshots, reader,
+			dirs, caplin, nil, nil, nil, nil, nil)
+		t.Cleanup(func() { require.NoError(t, cfg.Close()) })
+
+		cfg.blobDownloader.SetHeadSlot(head)
+		cfg.blobDownloader.Start()
+		synctest.Wait()
+
+		require.NotEmpty(t, reader.slots)
+		require.Equal(t, beacon.BlobSidecarServeRangeStartSlot(head), slices.Min(reader.slots))
+	})
+}
+
 func TestBlobBackfillStartsAtCurrentHeadWhenAheadOfCheckpoint(t *testing.T) {
 	require.Equal(t, uint64(201), blobBackfillStartSlot(100, 200))
 	require.Equal(t, uint64(101), blobBackfillStartSlot(100, 50))
@@ -117,8 +312,10 @@ func (*failingHistoryDownloader) SetNeverSkip(bool)                            {
 func (*failingHistoryDownloader) SetOnNewBlock(network.OnNewBlock)             {}
 func (*failingHistoryDownloader) SetOnInitialGloasBlock(common.Hash, func(*cltypes.SignedBeaconBlock) error) {
 }
-func (*failingHistoryDownloader) SetSlotToDownload(uint64)  {}
-func (*failingHistoryDownloader) SetThrottle(time.Duration) {}
+func (*failingHistoryDownloader) SetSlotToDownload(uint64)                {}
+func (*failingHistoryDownloader) SetStoredBlockFloor(uint64, common.Hash) {}
+func (*failingHistoryDownloader) IsGenesisChild(common.Hash) bool         { return false }
+func (*failingHistoryDownloader) SetThrottle(time.Duration)               {}
 func (d *failingHistoryDownloader) GloasEnvelopeSignatureVerifiable(*cltypes.SignedBeaconBlock, *cltypes.SignedExecutionPayloadEnvelope) bool {
 	return d.gloasEnvelopeSignatureVerifiable
 }
@@ -354,7 +551,7 @@ func TestWriteDownloadedBlockWritesEnvelopeSignature(t *testing.T) {
 				}))
 			}
 			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-				return writeDownloadedBlock(tx, block, envelope, test.inSnapshots, test.verifiable)
+				return writeDownloadedBlock(tx, block, envelope, test.inSnapshots, test.verifiable, false)
 			}))
 			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
 				storedBlock, err := tx.GetOne(kv.BeaconBlocks, dbutils.BlockBodyKey(block.Block.Slot, blockRoot))
@@ -415,6 +612,578 @@ func TestHistoryDownloadEmptyGloasBlockStoresNoEnvelopeSignature(t *testing.T) {
 		require.False(t, found)
 		return nil
 	}))
+}
+
+type storedHistoryEngine struct{ testExecutionEngine }
+
+func (*storedHistoryEngine) HasBlock(context.Context, common.Hash) (bool, error) { return true, nil }
+
+func sidecarHistory(t *testing.T, version clparams.StateVersion, denseFrom, head uint64) (*clparams.BeaconChainConfig, []*cltypes.SignedBeaconBlock) {
+	t.Helper()
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 0, 0, 0, 0
+	if version == clparams.FuluVersion {
+		cfg.ElectraForkEpoch, cfg.FuluForkEpoch = 0, 0
+	}
+	cfg.MinEpochsForBlobSidecarsRequests = 4
+	cfg.MinEpochsForDataColumnSidecarsRequests = 4
+	cfg.InitializeForkSchedule()
+	blocks := make([]*cltypes.SignedBeaconBlock, head+1)
+	var parent common.Hash
+	for slot := uint64(0); slot <= head; slot++ {
+		if slot < denseFrom && slot%500 != 0 {
+			continue
+		}
+		block := cltypes.NewSignedBeaconBlock(&cfg, version)
+		block.Block.Slot, block.Block.ParentRoot = slot, parent
+		block.Block.Body.ExecutionPayload.BlockNumber = slot
+		block.Block.Body.ExecutionPayload.BlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(slot + 1))
+		root, err := block.Block.HashSSZ()
+		require.NoError(t, err)
+		parent = root
+		blocks[slot] = block
+	}
+	return &cfg, blocks
+}
+
+func runStoredHistory(t *testing.T, cfg *clparams.BeaconChainConfig, caplin clparams.CaplinConfig, db kv.RwDB, sn *freezeblocks.CaplinSnapshots, blocks []*cltypes.SignedBeaconBlock, insert bool) []ancestorRequest {
+	t.Helper()
+	return runHistoryWithPeer(t, StageHistoryReconstructionCfg{
+		beaconCfg: cfg, caplinConfig: caplin, indiciesDB: db, sn: sn,
+		engine: &storedHistoryEngine{testExecutionEngine{supportInsertion: insert}}, waitForAllRoutines: true,
+	}, blocks, 2*time.Second)
+}
+
+func runHistoryWithPeer(t *testing.T, stage StageHistoryReconstructionCfg, blocks []*cltypes.SignedBeaconBlock, timeout time.Duration) []ancestorRequest {
+	t.Helper()
+	var requests []ancestorRequest
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		cfg := stage.beaconCfg
+		clock := eth_clock.NewEthereumClock(0, common.Hash{}, cfg)
+		peer := &chainTipAncestorSentinel{t: t, clock: clock, cfg: cfg, serve: servingChain(0, blocks...)}
+		client := rpc.NewBeaconRpcP2P(ctx, forwardSyncAncestorSentinel{chainTipAncestorSentinel: peer}, cfg, clock)
+		d := network.NewBackwardBeaconDownloader(ctx, client, stage.sn, stage.engine, stage.indiciesDB, cfg)
+		head := blocks[len(blocks)-1].Block
+		root, err := head.HashSSZ()
+		require.NoError(t, err)
+		stage.downloader, stage.startingSlot, stage.startingRoot = d, head.Slot, root
+		if stage.antiquary == nil {
+			stage.antiquary = historyAntiquary(t, cfg, stage.caplinConfig, nil)
+		}
+		stage.blockReader = freezeblocks.NewBeaconSnapshotReader(stage.sn, nil, cfg)
+		stage.logger = log.New()
+		stage.backfillingThrottling = time.Second
+		err = SpawnStageHistoryDownload(stage, ctx, stage.logger)
+		synctest.Wait()
+		requests = peer.requests
+		assert.NoError(t, err, "progress %d, requests %d", d.Progress(), len(requests))
+		assert.True(t, d.Finished(), "progress %d, ranges %v", d.Progress(), requests)
+	})
+	return requests
+}
+
+func TestHistoryDownloadNeedsNoGenesisBlockForSidecars(t *testing.T) {
+	for _, version := range []clparams.StateVersion{clparams.DenebVersion, clparams.FuluVersion} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			cfg, chain := sidecarHistory(t, version, 0, 100)
+			require.Zero(t, cfg.BlobSidecarServeRangeStartSlot(100))
+			require.Zero(t, cfg.DataColumnSidecarServeRangeStartSlot(100))
+			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(sn.Close)
+			var caplin clparams.CaplinConfig
+			caplin.Retention.Sidecars.Distance = 128
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range chain[1:] {
+					if err := beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true); err != nil {
+						return err
+					}
+				}
+				return nil
+			}))
+			require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, chain[1:], true))
+		})
+	}
+}
+
+func TestHistoryDownloadFinishesWhenSlotOneIsEmpty(t *testing.T) {
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, 2, 100)
+	genesis := state.New(cfg)
+	genesis.SetVersion(clparams.DenebVersion)
+	bodyRoot, err := cltypes.NewBeaconBody(cfg, clparams.DenebVersion).HashSSZ()
+	require.NoError(t, err)
+	genesis.SetLatestBlockHeader(&cltypes.BeaconBlockHeader{BodyRoot: bodyRoot})
+	root, err := genesis.BlockRoot()
+	require.NoError(t, err)
+	for _, block := range chain[2:] {
+		block.Block.ParentRoot = root
+		root, err = block.Block.HashSSZ()
+		require.NoError(t, err)
+	}
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	for _, tc := range []struct {
+		name                                        string
+		storedGenesis, immediate, download, collect bool
+		want                                        int
+	}{
+		{name: "stored genesis", storedGenesis: true},
+		{name: "absent genesis"},
+		{name: "immediate backfill", immediate: true, want: 1},
+		{name: "download first block", download: true, want: 1},
+		{name: "collect first block", collect: true, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			if tc.storedGenesis {
+				require.NoError(t, writeGenesisBeaconBlock(t.Context(), &Cfg{state: genesis, beaconCfg: cfg, indiciesDB: db}))
+			}
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				require.NoError(t, beacon_indicies.MarkRootCanonical(tx, 1, common.Hash{1}))
+				if tc.storedGenesis {
+					got, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 0)
+					require.NoError(t, err)
+					require.Equal(t, chain[2].Block.ParentRoot, got)
+				}
+				for _, b := range chain[2:] {
+					if !tc.download || b.Block.Slot != 2 {
+						require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true))
+					}
+				}
+				return nil
+			}))
+			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
+			if !tc.immediate {
+				caplin.Retention.Sidecars.Distance = 128
+			}
+			stage := StageHistoryReconstructionCfg{
+				beaconCfg: cfg, caplinConfig: caplin, indiciesDB: db, sn: sn,
+				antiquary: historyAntiquary(t, cfg, caplin, genesis), waitForAllRoutines: false,
+				engine: &storedHistoryEngine{testExecutionEngine{supportInsertion: true}},
+			}
+			if tc.collect {
+				stage.engine = &testExecutionEngine{supportInsertion: true}
+				collector := block_collector.NewPersistentBlockCollector(log.New(), stage.engine, cfg, t.TempDir())
+				require.NotNil(t, collector)
+				t.Cleanup(func() { require.NoError(t, collector.Close()) })
+				stage.executionBlocksCollector = collector
+			}
+			requests := runHistoryWithPeer(t, stage, chain[2:], 6*time.Second)
+			t.Logf("requests %d", len(requests))
+			require.Len(t, requests, tc.want)
+			if !tc.immediate {
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 1)
+					require.NoError(t, err)
+					require.Zero(t, root)
+					return nil
+				}))
+			}
+			if tc.collect {
+				require.True(t, stage.executionBlocksCollector.HasBlock(2))
+			}
+		})
+	}
+}
+
+func TestHistoryDownloadFinishesAtAnEmptyGloasChildOfGenesis(t *testing.T) {
+	cfg, _, _, _, _ := validAnchorEnvelopeFixture(t, 1)
+	genesis := state.New(cfg)
+	genesis.SetVersion(clparams.GloasVersion)
+	root, err := genesis.BlockRoot()
+	require.NoError(t, err)
+	var blocks []*cltypes.SignedBeaconBlock
+	for slot := uint64(2); slot <= 3; slot++ {
+		b := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		b.Block.Slot, b.Block.ParentRoot = slot, root
+		b.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash = common.Hash{byte(slot)}
+		root, err = b.Block.HashSSZ()
+		require.NoError(t, err)
+		blocks = append(blocks, b)
+	}
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = cfg.MinSlotsForBlobsSidecarsRequest()
+	requests := runHistoryWithPeer(t, StageHistoryReconstructionCfg{
+		beaconCfg: cfg, caplinConfig: caplin, indiciesDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB), sn: sn,
+		antiquary: historyAntiquary(t, cfg, caplin, genesis), engine: &testExecutionEngine{supportInsertion: true},
+	}, blocks, 6*time.Second)
+	require.Len(t, requests, 1)
+
+	t.Run("deferred anchor", func(t *testing.T) {
+		db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			return beacon_indicies.MarkRootCanonical(tx, 1, common.Hash{1})
+		}))
+		requests := runHistoryWithPeer(t, StageHistoryReconstructionCfg{
+			beaconCfg: cfg, caplinConfig: caplin, indiciesDB: db, sn: sn,
+			antiquary: historyAntiquary(t, cfg, caplin, genesis), engine: &testExecutionEngine{supportInsertion: true},
+		}, blocks[:1], 6*time.Second)
+		require.Len(t, requests, 1)
+		require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+			root, err := beacon_indicies.ReadCanonicalBlockRoot(tx, 1)
+			require.NoError(t, err)
+			require.Zero(t, root)
+			root, err = beacon_indicies.ReadCanonicalBlockRoot(tx, 2)
+			require.NoError(t, err)
+			require.Equal(t, blocks[1].Block.ParentRoot, root)
+			return nil
+		}))
+	})
+}
+
+func TestHistoryDownloadUsesStoredGenesisWhenTheFirstBlockIsAboveTheFloor(t *testing.T) {
+	cfg := clparams.MainnetBeaconConfig
+	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch = 1, 1, 1, 1
+	cfg.InitializeForkSchedule()
+	genesis := cltypes.NewSignedBeaconBlock(&cfg, clparams.Phase0Version)
+	root, err := genesis.Block.HashSSZ()
+	require.NoError(t, err)
+	first := cltypes.NewSignedBeaconBlock(&cfg, clparams.DenebVersion)
+	first.Block.Slot, first.Block.ParentRoot = 33, root
+	first.Block.Body.ExecutionPayload.BlockNumber = 1
+	first.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+	require.Equal(t, uint64(32), cfg.BlobSidecarServeRangeStartSlot(first.Block.Slot))
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, genesis, true))
+		return beacon_indicies.WriteBeaconBlockAndIndicies(tx, first, true)
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 131_072
+	require.Empty(t, runStoredHistory(t, &cfg, caplin, db, sn, []*cltypes.SignedBeaconBlock{first}, true))
+}
+
+func TestHistoryDownloadCollectsMissingExecutionBlocksBelowTheSidecarFloor(t *testing.T) {
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, 0, 160)
+	floor := cfg.BlobSidecarServeRangeStartSlot(160)
+	require.Equal(t, uint64(32), floor)
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	engine := &testExecutionEngine{supportInsertion: true}
+	collector := block_collector.NewPersistentBlockCollector(log.New(), engine, cfg, t.TempDir())
+	require.NotNil(t, collector)
+	t.Cleanup(func() { require.NoError(t, collector.Close()) })
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chain[floor:] {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+			require.NoError(t, collector.AddBlock(block.Block))
+		}
+		return nil
+	}))
+	require.True(t, collector.HasBlock(floor))
+	require.False(t, collector.HasBlock(floor-1))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 128
+	runHistoryWithPeer(t, StageHistoryReconstructionCfg{
+		beaconCfg: cfg, caplinConfig: caplin, indiciesDB: db, sn: sn,
+		engine: engine, executionBlocksCollector: collector, waitForAllRoutines: true,
+	}, chain, 2*time.Second)
+	for slot := uint64(1); slot < floor; slot++ {
+		require.True(t, collector.HasBlock(slot), "missing execution block %d", slot)
+	}
+}
+
+func TestHistoryDownloadReusesCollectedBlocksBelowTheSidecarFloor(t *testing.T) {
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, 0, 960)
+	require.Equal(t, uint64(832), cfg.BlobSidecarServeRangeStartSlot(960))
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	for _, tc := range []struct {
+		distance uint64
+		want     int
+		other    bool
+	}{{0, 2, false}, {128, 1, false}, {128, 2, true}} {
+		t.Run(fmt.Sprintf("distance=%d/otherFork=%t", tc.distance, tc.other), func(t *testing.T) {
+			engine := &testExecutionEngine{supportInsertion: true}
+			collector := block_collector.NewPersistentBlockCollector(log.New(), engine, cfg, t.TempDir())
+			require.NotNil(t, collector)
+			t.Cleanup(func() { require.NoError(t, collector.Close()) })
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range chain[1:] {
+					require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+					require.NoError(t, collector.AddBlock(block.Block))
+				}
+				return nil
+			}))
+			if tc.other {
+				other := cltypes.NewBeaconBlock(cfg, clparams.DenebVersion)
+				other.Body.ExecutionPayload.BlockNumber = 832
+				other.Body.ExecutionPayload.BlockHash = common.Hash{1}
+				require.NoError(t, collector.AddBlock(other))
+			}
+			var caplin clparams.CaplinConfig
+			caplin.Retention.Sidecars.Distance = tc.distance
+			requests := runHistoryWithPeer(t, StageHistoryReconstructionCfg{
+				beaconCfg: cfg, caplinConfig: caplin, indiciesDB: db, sn: sn,
+				engine: engine, executionBlocksCollector: collector, waitForAllRoutines: true,
+			}, chain, 6*time.Second)
+			t.Logf("requests %d", len(requests))
+			require.Len(t, requests, tc.want)
+			require.True(t, collector.HasBlock(0))
+		})
+	}
+}
+
+func TestHistoryDownloadRestartsWithStoredBlocks(t *testing.T) {
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, 0, 400)
+	require.Equal(t, uint64(256), cfg.BlobSidecarServeRangeStartSlot(400))
+	sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(sn.Close)
+	for _, tc := range []struct {
+		name               string
+		distance           uint64
+		immediate, keepAll bool
+		peerFrom, missing  int
+		wantRequests       int
+	}{
+		{"default", 0, false, false, 104, 0, 1},
+		{"immediate", 0, true, false, 104, 0, 1},
+		{"distance", 192, false, false, 104, 0, 0},
+		{"distance with full peer", 192, false, false, 0, 0, 0},
+		{"missing inside window", 192, false, false, 104, 300, 1},
+		{"missing near head", 192, false, false, 104, 360, 1},
+		{"block archive", 192, false, true, 0, 0, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				for _, block := range chain[100:] {
+					if block.Block.Slot != uint64(tc.missing) {
+						require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+					}
+				}
+				return nil
+			}))
+			caplin := clparams.CaplinConfig{ImmediateBlobsBackfilling: tc.immediate}
+			caplin.Retention.Blocks = tc.keepAll
+			caplin.Retention.Sidecars.Distance = tc.distance
+			requests := runStoredHistory(t, cfg, caplin, db, sn, chain[tc.peerFrom:], true)
+			require.Len(t, requests, tc.wantRequests)
+			if tc.missing != 0 || tc.keepAll {
+				require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+					stored, err := freezeblocks.NewBeaconSnapshotReader(sn, nil, cfg).ReadBeaconBlockBodyBySlot(t.Context(), tx, uint64(tc.missing))
+					require.NoError(t, err)
+					require.NotNil(t, stored)
+					return nil
+				}))
+			}
+		})
+	}
+}
+
+func TestHistoryDownloadReusesStoredHeadWithoutExecutionHistory(t *testing.T) {
+	for _, insert := range []bool{false, true} {
+		t.Run(fmt.Sprintf("insertion=%t", insert), func(t *testing.T) {
+			cfg := &clparams.MainnetBeaconConfig
+			block := cltypes.NewSignedBeaconBlock(cfg, clparams.Phase0Version)
+			block.Block.Slot = 100
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true)
+			}))
+			sn := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(sn.Close)
+			var caplin clparams.CaplinConfig
+			caplin.Retention.Sidecars.Distance = 200_000
+			require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, []*cltypes.SignedBeaconBlock{block}, insert))
+		})
+	}
+}
+
+func TestHistoryDownloadReusesStoredBlocksBelowTheFirstSegment(t *testing.T) {
+	const head = 10_010
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, 9856, head)
+	floor := cfg.BlobSidecarServeRangeStartSlot(head)
+	require.Equal(t, uint64(9856), floor)
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chain[floor:] {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+		}
+		return nil
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 128
+	empty := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, cfg, datadir.New(t.TempDir()), log.New())
+	t.Cleanup(empty.Close)
+	require.Empty(t, runStoredHistory(t, cfg, caplin, db, empty, chain[floor:], true))
+	sn := historySegment(t, cfg, 10_000, func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		if slot <= head {
+			return chain[slot]
+		}
+		if slot%500 != 0 {
+			return nil
+		}
+		b := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+		b.Block.Slot, b.Block.ParentRoot = slot, parent
+		return b
+	})
+	require.Equal(t, uint64(19_999), sn.SegmentsMax())
+	require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, chain[floor:], true))
+}
+
+func TestHistoryDownloadReusesBlocksInSnapshots(t *testing.T) {
+	const end = snaptype.CaplinMergeLimit
+	const from = end - 160
+	cfg, chain := sidecarHistory(t, clparams.DenebVersion, from, end+63)
+	sn := historySegment(t, cfg, 0, func(slot uint64, _ common.Hash) *cltypes.SignedBeaconBlock {
+		return chain[slot]
+	})
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, block := range chain[from:end] {
+			header, _, _, err := sn.ReadHeader(block.Block.Slot, tx)
+			require.NoError(t, err)
+			require.Equal(t, block.SignedBeaconBlockHeader(), header)
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, block, true))
+		}
+		return beacon_indicies.PruneBlocks(tx, end)
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 192
+	for _, head := range []uint64{end + 63, end + 10, end - 1} {
+		t.Run(fmt.Sprint(head), func(t *testing.T) {
+			blocks := chain[from : head+1]
+			runStoredHistory(t, cfg, caplin, db, sn, blocks, true)
+			for _, req := range runStoredHistory(t, cfg, caplin, db, sn, blocks, true) {
+				require.GreaterOrEqual(t, req.start, uint64(end))
+			}
+		})
+	}
+	t.Run("different block at the same slot", func(t *testing.T) {
+		other := cltypes.NewSignedBeaconBlock(cfg, clparams.DenebVersion)
+		other.Block.Slot = end - 1
+		other.Block.ParentRoot = chain[end-1].Block.ParentRoot
+		other.Block.Body.ExecutionPayload.BlockNumber = end - 1
+		other.Block.Body.ExecutionPayload.BlockHash = common.Hash{1}
+		require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, other, false))
+			return beacon_indicies.PruneBlocks(tx, end)
+		}))
+		requests := runStoredHistory(t, cfg, caplin, db, sn, []*cltypes.SignedBeaconBlock{other}, true)
+		require.Len(t, requests, 1)
+		require.Equal(t, uint64(end), requests[0].start+requests[0].count)
+	})
+}
+
+func TestHistoryDownloadReusesAnEmptyGloasBlockInSnapshots(t *testing.T) {
+	const head = snaptype.CaplinMergeLimit - 1
+	cfg, _, _, _, _ := validAnchorEnvelopeFixture(t, 1)
+	cfg.MinEpochsForBlobSidecarsRequests = 1
+	floor := cfg.BlobSidecarServeRangeStartSlot(head)
+	var blocks []*cltypes.SignedBeaconBlock
+	sn := historySegment(t, cfg, 0, func(slot uint64, parent common.Hash) *cltypes.SignedBeaconBlock {
+		if slot%500 != 0 && slot != floor && slot != head-1 && slot != head {
+			return nil
+		}
+		b := cltypes.NewSignedBeaconBlock(cfg, clparams.GloasVersion)
+		b.Block.Slot, b.Block.ParentRoot = slot, parent
+		bid := b.Block.Body.GetSignedExecutionPayloadBid().Message
+		bid.BlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(slot))
+		if slot > floor {
+			bid.ParentBlockHash = common.BytesToHash(dbutils.EncodeBlockNumber(floor))
+		}
+		if slot >= floor {
+			blocks = append(blocks, b)
+		}
+		return b
+	})
+	db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+	require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+		for _, b := range blocks {
+			require.NoError(t, beacon_indicies.WriteBeaconBlockAndIndicies(tx, b, true))
+			if b.Block.Slot != head-1 {
+				root, err := b.Block.HashSSZ()
+				require.NoError(t, err)
+				require.NoError(t, beacon_indicies.WriteExecutionBlockNumber(tx, root, b.Block.Slot))
+				require.NoError(t, beacon_indicies.WriteExecutionBlockHash(tx, root, b.Block.Body.GetSignedExecutionPayloadBid().Message.BlockHash))
+			}
+		}
+		return beacon_indicies.PruneBlocks(tx, head+1)
+	}))
+	var caplin clparams.CaplinConfig
+	caplin.Retention.Sidecars.Distance = 200_000
+	require.Empty(t, runStoredHistory(t, cfg, caplin, db, sn, blocks[len(blocks)-1:], true))
+}
+
+type descendingHistoryDownloader struct {
+	failingHistoryDownloader
+	beaconCfg  *clparams.BeaconChainConfig
+	from       uint64
+	onBlock    network.OnNewBlock
+	finishedAt uint64
+}
+
+func (d *descendingHistoryDownloader) SetOnNewBlock(onBlock network.OnNewBlock) {
+	d.onBlock = onBlock
+}
+
+func (d *descendingHistoryDownloader) RequestMore(context.Context) error {
+	for slot := d.from; ; slot-- {
+		block := cltypes.NewSignedBeaconBlock(d.beaconCfg, clparams.DenebVersion)
+		block.Block.Slot = slot
+		finished, err := d.onBlock(block, nil)
+		if err != nil {
+			return err
+		}
+		if finished {
+			d.finishedAt = slot
+			return d.err
+		}
+	}
+}
+
+func TestHistoryDownloadFetchesOneWindowOfBlocksForSidecarDistance(t *testing.T) {
+	const start = uint64(100)
+	for _, tc := range []struct {
+		name                     string
+		blobEpochs, columnEpochs uint64
+		denebEpoch, fuluEpoch    uint64
+		distance, wantFloor      uint64
+	}{
+		{"equal to one window", 1, 1, 0, 0, 32, 64},
+		{"above one window", 1, 1, 0, 0, 90, 64},
+		{"longer blob window", 2, 1, 0, 0, 90, 32},
+		{"longer column window", 1, 2, 0, 0, 90, 64},
+		{"window reaches genesis", 4, 4, 0, 0, 128, 1},
+		{"before Fulu", 1, 1, 0, 1_000_000, 90, 64},
+		{"before Deneb", 1, 1, 4, 1_000_000, 90, start},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clparams.MainnetBeaconConfig
+			cfg.DenebForkEpoch, cfg.FuluForkEpoch = tc.denebEpoch, tc.fuluEpoch
+			cfg.MinEpochsForBlobSidecarsRequests = tc.blobEpochs
+			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columnEpochs
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			snapshots := freezeblocks.NewCaplinSnapshots(ethconfig.BlocksFreezing{ChainName: "mainnet"}, &cfg, datadir.New(t.TempDir()), log.New())
+			t.Cleanup(snapshots.Close)
+			stop := errors.New("stop after the backfill depth is reached")
+			downloader := &descendingHistoryDownloader{failingHistoryDownloader: failingHistoryDownloader{err: stop}, beaconCfg: &cfg, from: start}
+			caplin := clparams.CaplinConfig{Retention: clparams.CaplinRetention{Sidecars: clparams.CaplinFloor{Distance: tc.distance}}}
+
+			err := SpawnStageHistoryDownload(StageHistoryReconstructionCfg{
+				beaconCfg:    &cfg,
+				downloader:   downloader,
+				startingSlot: start,
+				indiciesDB:   db,
+				sn:           snapshots,
+				logger:       log.New(),
+				caplinConfig: caplin,
+				antiquary:    historyAntiquary(t, &cfg, caplin, nil),
+			}, t.Context(), log.New())
+
+			require.ErrorIs(t, err, stop)
+			require.Equal(t, tc.wantFloor, downloader.finishedAt)
+		})
+	}
 }
 
 type keyedHistoryDownloader struct {
@@ -933,7 +1702,7 @@ func TestWriteDownloadedBlockDeletesStaleCanonicalRootsAboveTheParent(t *testing
 			}))
 			for _, block := range []*cltypes.SignedBeaconBlock{child, parent} {
 				require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
-					return writeDownloadedBlock(tx, block, nil, false, false)
+					return writeDownloadedBlock(tx, block, nil, false, false, false)
 				}))
 			}
 

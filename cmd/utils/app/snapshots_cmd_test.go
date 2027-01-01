@@ -53,6 +53,7 @@ import (
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
 	"github.com/erigontech/erigon/db/kv/prune"
 	"github.com/erigontech/erigon/db/kv/rawdbv3"
+	"github.com/erigontech/erigon/db/kv/temporal/temporaltest"
 	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/db/recsplit"
 	"github.com/erigontech/erigon/db/seg"
@@ -68,6 +69,7 @@ import (
 	chainspec "github.com/erigontech/erigon/execution/chain/spec"
 	"github.com/erigontech/erigon/execution/rlp"
 	"github.com/erigontech/erigon/execution/types"
+	"github.com/erigontech/erigon/execution/types/accounts"
 	"github.com/erigontech/erigon/node/ethconfig"
 )
 
@@ -187,6 +189,56 @@ func TestSegDUMissingDatadirDoesNotCreate(t *testing.T) {
 	err := app.Run(t.Context(), []string{"erigon", "seg", "du", "--log.dir.disable", "--datadir", dataDir})
 	require.ErrorContains(t, err, "datadir does not exist")
 	require.NoDirExists(t, dataDir)
+}
+
+func TestSegLSDirectories(t *testing.T) {
+	if dir := os.Getenv("ERIGON_TEST_SEG_LS_DIR"); dir != "" {
+		app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+		args := []string{"erigon", "seg", "ls", "--datadir", dir}
+		if option := os.Getenv("ERIGON_TEST_SEG_LS_OPTION"); option != "" {
+			args = append(args, option)
+		}
+		_, statErr := os.Stat(dir)
+		err := app.Run(t.Context(), args)
+		if os.IsNotExist(statErr) {
+			require.ErrorContains(t, err, "datadir does not exist")
+		} else {
+			require.NoError(t, err)
+		}
+		return
+	}
+	for _, tc := range []struct {
+		name    string
+		option  string
+		missing bool
+	}{
+		{"missing", "--log.dir.disable", true},
+		{"missing with explicit file logging", "--log.dir.verbosity=error", true},
+		{"snapshots only", "", false},
+		{"explicit file logging", "--log.dir.verbosity=error", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs := datadir.Open(filepath.Join(t.TempDir(), "node"))
+			if !tc.missing {
+				require.NoError(t, os.MkdirAll(dirs.Snap, 0o755))
+			}
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestSegLSDirectories$")
+			cmd.Env = append(os.Environ(), "ERIGON_TEST_SEG_LS_DIR="+dirs.DataDir, "ERIGON_TEST_SEG_LS_OPTION="+tc.option)
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "%s", out)
+			if tc.missing {
+				require.NoDirExists(t, dirs.DataDir)
+				return
+			}
+			if tc.option == "" {
+				require.NoDirExists(t, filepath.Join(dirs.DataDir, "logs"))
+			} else {
+				require.FileExists(t, filepath.Join(dirs.DataDir, "logs", "erigon.log"))
+			}
+			require.NoDirExists(t, dirs.Chaindata)
+			require.NoDirExists(t, dirs.SnapDomain)
+		})
+	}
 }
 
 func TestSegLS_NoChaindata(t *testing.T) {
@@ -2099,6 +2151,78 @@ func TestIntegrityCacheSkipsLoadWhenTorrentPiecesAreSkipped(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestIntegrityCodeHashLatest(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+	settings, err := state.ResolveErigonDBSettings(dirs, log.New(), true)
+	require.NoError(t, err)
+	db, closeDB := openTestTemporalDB(t, dirs, settings)
+	writeChainMetadata(t, t.Context(), db, networkname.Mainnet, 1)
+	tx, domains := temporaltest.NewTestTxSD(t, db)
+	cleared := common.HexToAddress("0xc0")
+	missing := common.HexToAddress("0xe0")
+	delegate := common.HexToAddress("0xde")
+	code := append([]byte{0xef, 0x01, 0x00}, delegate[:]...)
+	acc := accounts.Account{Nonce: 2, CodeHash: accounts.EmptyCodeHash}
+	require.NoError(t, domains.DomainPut(kv.AccountsDomain, tx, cleared[:], accounts.SerialiseV3(&acc), 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, cleared[:], code, 1, nil))
+	require.NoError(t, domains.DomainPut(kv.CodeDomain, tx, missing[:], code, 1, nil))
+	require.NoError(t, domains.Flush(t.Context(), tx))
+	require.NoError(t, tx.Commit())
+	closeDB()
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--seed", "1"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "CodeHashLatest: account")
+
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--failFast=false", "--seed", "1"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "CodeHashLatest: found 2 problem(s)")
+
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CodeHashLatest", "--sample", "0.000001", "--seed", "1"})
+	require.NoError(t, err)
+}
+
+func TestIntegrityCommitmentKviChecksOffsetsByDefault(t *testing.T) {
+	t.Setenv("COMMITMENT_V3", "false")
+	t.Cleanup(statecfg.SetCommitmentV3(false))
+	dirs := datadir.New(t.TempDir())
+	logger := log.New()
+	chainDB := mdbx.New(dbcfg.ChainDB, logger).Path(dirs.Chaindata).MustOpen()
+	writeChainMetadata(t, t.Context(), chainDB, networkname.Mainnet, 1)
+	chainDB.Close()
+	for _, name := range []string{"salt-blocks.txt", "salt-state.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dirs.Snap, name), []byte{0, 0, 0, 1}, 0o644))
+	}
+
+	path := filepath.Join(dirs.SnapDomain, "v2.1-commitment.0-1.kv")
+	comp, err := seg.NewCompressor(t.Context(), t.Name(), path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, logger)
+	require.NoError(t, err)
+	defer comp.Close()
+	w := seg.NewWriter(comp, statecfg.Schema.CommitmentDomain.Compression)
+	for _, word := range [][]byte{{1}, {2}} {
+		_, err = w.Write(word)
+		require.NoError(t, err)
+	}
+	require.NoError(t, comp.Compress())
+	salt := uint32(1)
+	idx, err := recsplit.NewRecSplit(recsplit.RecSplitArgs{
+		KeyCount: 1, BucketSize: 10, LeafSize: 8, Salt: &salt, TmpDir: dirs.Tmp, IndexFile: path + "i",
+	}, logger)
+	require.NoError(t, err)
+	defer idx.Close()
+	require.NoError(t, idx.AddKey([]byte{1}, 1))
+	require.NoError(t, idx.Build(t.Context()))
+
+	app := &cli.Command{Name: "erigon", Commands: []*cli.Command{&snapshotCommand}}
+	err = app.Run(t.Context(), []string{"erigon", "seg", "integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "CommitmentKvi"})
+	require.ErrorIs(t, err, integrity.ErrIntegrity)
+	require.ErrorContains(t, err, "offset mismatch")
+}
+
 func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T) {
 	require.Contains(t, integrity.FastChecks, integrity.AccessorSalt)
 
@@ -2111,6 +2235,55 @@ func TestIntegrityAccessorSaltReportsAnAccessorBuiltWithAnotherSalt(t *testing.T
 	err := command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--log.dir.disable", "--check", "AccessorSalt", "--skip-check", "TorrentPieces"})
 	require.ErrorIs(t, err, integrity.ErrIntegrity)
 	require.ErrorContains(t, err, "v1.0-accounts.0-64.kvei")
+}
+
+func TestIntegrityCaplinBlobRetention(t *testing.T) {
+	const from = 9_000_000
+	for _, tc := range []struct {
+		name                string
+		chainSlot, fileSlot uint64
+	}{
+		{"first start", 0, from},
+		{"raised slot", from - snaptype.CaplinMergeLimit, from},
+		{"higher chaindata slot", from, from - snaptype.CaplinMergeLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dirs, db, closeDB := openRetireDatadir(t, networkname.Mainnet)
+			require.NoError(t, db.Update(t.Context(), func(tx kv.RwTx) error {
+				return rawdb.RaiseCaplinBlobsArchiveFromSlot(tx, tc.chainSlot)
+			}))
+			closeDB()
+
+			for _, typ := range []snaptype.Type{snaptype.BeaconBlocks, snaptype.BlobSidecars} {
+				info := typ.FileInfo(dirs.Snap, from, from+snaptype.CaplinMergeLimit)
+				c, err := seg.NewCompressor(t.Context(), t.Name(), info.Path, dirs.Tmp, seg.DefaultCfg, log.LvlDebug, log.New())
+				require.NoError(t, err)
+				t.Cleanup(c.Close)
+				for range snaptype.CaplinMergeLimit {
+					require.NoError(t, c.AddWord(nil))
+				}
+				require.NoError(t, c.Compress())
+				require.NoError(t, snapshotsync.BeaconSimpleIdx(t.Context(), info, 0, dirs.Tmp, &background.Progress{}, log.LvlDebug, log.New()))
+			}
+
+			check := func(name string) error {
+				command := cli.Command{Name: "integrity", Flags: snapshotCommand.Command("integrity").Flags, Action: doIntegrity}
+				return command.Run(t.Context(), []string{"integrity", "--datadir", dirs.DataDir, "--check", name})
+			}
+			if tc.chainSlot == 0 {
+				require.ErrorContains(t, check("CaplinBlobSidecars"), "missing blob snapshot coverage 8620000-9000000")
+			}
+			data, err := json.Marshal(clparams.CaplinRetention{Blocks: true, Sidecars: clparams.CaplinFloor{Archive: true, Slot: tc.fileSlot}})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), data, 0o600))
+			require.NoError(t, check("CaplinBlobSidecars"))
+			if tc.chainSlot == from {
+				require.NoError(t, os.WriteFile(dirs.CaplinRetentionPath(), []byte("{"), 0o600))
+				require.NoError(t, check("AccessorSalt"))
+				require.ErrorContains(t, check("CaplinBlobSidecars"), "retention.json")
+			}
+		})
+	}
 }
 
 func caplinIntegrityCommandWithGenesis(t *testing.T, chainName string) error {

@@ -3,7 +3,6 @@ package maphash
 import (
 	"sync"
 	"testing"
-	"unique"
 )
 
 func TestShardedLRUBasic(t *testing.T) {
@@ -589,64 +588,4 @@ func TestLRUConcurrentAccess(t *testing.T) {
 		})
 	}
 	wg.Wait()
-}
-
-// Comparison benchmarks: maphash.Map vs map[string] vs unique.Handle
-
-// StringMap is a simple map with string keys for comparison
-type StringMap[V any] struct {
-	m  map[string]V
-	mu sync.RWMutex
-}
-
-func NewStringMap[V any]() *StringMap[V] {
-	return &StringMap[V]{m: make(map[string]V)}
-}
-
-func (m *StringMap[V]) Get(key []byte) (V, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	v, ok := m.m[string(key)]
-	return v, ok
-}
-
-func (m *StringMap[V]) Set(key []byte, value V) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.m[string(key)] = value
-}
-
-// Benchmark Set operations
-
-// Benchmark Get operations
-
-// Benchmark Set with many keys (more realistic cache scenario)
-
-// Benchmark Get with many keys (more realistic cache scenario)
-
-// Benchmark concurrent access
-
-// UniqueHandleMap uses unique.Handle for string interning
-type UniqueHandleMap[V any] struct {
-	m  map[unique.Handle[string]]V
-	mu sync.RWMutex
-}
-
-func NewUniqueHandleMap[V any]() *UniqueHandleMap[V] {
-	return &UniqueHandleMap[V]{m: make(map[unique.Handle[string]]V)}
-}
-
-func (m *UniqueHandleMap[V]) Get(key []byte) (V, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	h := unique.Make(string(key))
-	v, ok := m.m[h]
-	return v, ok
-}
-
-func (m *UniqueHandleMap[V]) Set(key []byte, value V) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	h := unique.Make(string(key))
-	m.m[h] = value
 }

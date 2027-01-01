@@ -109,7 +109,11 @@ func TestProcessRewardsAndPenaltiesClampsEachDeltaSet(t *testing.T) {
 
 func newRewardsTestState(t testing.TB, validatorCount int) *state.CachingBeaconState {
 	t.Helper()
-	cfg := &clparams.MainnetBeaconConfig
+	return newRewardsTestStateWithConfig(t, &clparams.MainnetBeaconConfig, validatorCount)
+}
+
+func newRewardsTestStateWithConfig(t testing.TB, cfg *clparams.BeaconChainConfig, validatorCount int) *state.CachingBeaconState {
+	t.Helper()
 	s := state.New(cfg)
 	require.NoError(t, utils.DecodeSSZSnappy(s, startingEffectiveBalancesState, int(clparams.BellatrixVersion)))
 	for i := s.ValidatorLength(); i < validatorCount; i++ {

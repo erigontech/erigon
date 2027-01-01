@@ -49,6 +49,10 @@ type CaplinConfig struct {
 	AcceptAttesterSlashings bool
 	// Archive related config
 	Retention                 CaplinRetention
+	PruneFlagsSet             bool             `json:"-" toml:"-" yaml:"-"`
+	StoredRetention           *CaplinRetention `json:"-" toml:"-" yaml:"-"`
+	DeprecatedFlags           string           `json:"-" toml:"-" yaml:"-"`
+	AdvisedRetention          CaplinRetention  `json:"-" toml:"-" yaml:"-"`
 	ImmediateBlobsBackfilling bool
 	BlobPruningDisabled       bool
 	// BlobsBackfillEndpoints are beacon API endpoints the blob backfill asks for a block's blobs before peers;
@@ -57,8 +61,6 @@ type CaplinConfig struct {
 	BlobsBackfillEndpointWorkers int
 	SnapshotGenerationEnabled    bool
 	// ColumnKeepSlots is the number of slots to keep PeerDAS data column sidecars.
-	// Zero resolves to the active chain's spec window, MIN_EPOCHS_FOR_DATA_COLUMN_SIDECARS_REQUESTS *
-	// SLOTS_PER_EPOCH, which differs per chain because SLOTS_PER_EPOCH does.
 	// Increase for DA oracle nodes or rollups that need longer history; decrease only if disk is constrained
 	// and spec compliance for column serving is not required.
 	ColumnKeepSlots uint64
@@ -122,7 +124,7 @@ func (c CaplinConfig) IsDevnet() bool {
 }
 
 func (c CaplinConfig) IsArchivedMode() bool {
-	return c.Retention.Sidecars.Archive || c.ImmediateBlobsBackfilling
+	return c.Retention.Sidecars != (CaplinFloor{}) || c.ImmediateBlobsBackfilling
 }
 
 // SnapshotBlobsFromSlot is the cutoff for filtering blob snapshot downloads. The download filter
@@ -204,16 +206,19 @@ func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSl
 	if c.Retention.Sidecars.Archive {
 		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
 	}
-	return serveFloor
+	return c.Retention.Sidecars.DistanceFloor(currentSlot, serveFloor)
 }
 
 // ColumnRetentionFloor returns the lowest slot whose data column sidecars are kept at currentSlot.
 func (c CaplinConfig) ColumnRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
 	if c.ColumnKeepSlots == 0 {
-		return beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot)
+		return c.Retention.Sidecars.DistanceFloor(currentSlot, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	if currentSlot <= c.ColumnKeepSlots {
 		return 0
+	}
+	if c.ColumnKeepSlots >= beaconCfg.MinSlotsForDataColumnSidecarsRequests() {
+		return min(currentSlot-c.ColumnKeepSlots, beaconCfg.DataColumnSidecarServeRangeStartSlot(currentSlot))
 	}
 	return currentSlot - c.ColumnKeepSlots
 }
@@ -498,7 +503,7 @@ var CheckpointSyncEndpoints = map[NetworkType][]string{
 	},
 	chainspec.HoodiChainID: {
 		"https://checkpoint-sync.hoodi.ethpandaops.io/eth/v2/debug/beacon/states/finalized",
-		"https://hoodi-checkpoint-sync.attestant.io/eth/v2/debug/beacon/states/finalized",
+		"https://beaconstate-hoodi.chainsafe.io/eth/v2/debug/beacon/states/finalized",
 	},
 	chainspec.BloatnetNetworkID: {
 		"https://checkpoint-sync.perf-devnet-3.ethpandaops.io/eth/v2/debug/beacon/states/finalized",
@@ -517,9 +522,24 @@ func (b *BeaconChainConfig) MinEpochsForBlockRequests() uint64 {
 	return b.MinValidatorWithdrawabilityDelay + b.ChurnLimitQuotient/2
 }
 
+func (b *BeaconChainConfig) MinSlotsForBlockRequests() uint64 {
+	return b.SlotsPerEpoch * b.MinEpochsForBlockRequests()
+}
+
 // MinSlotsForBlobsSidecarsRequest returns the configured blob-serving window in slots.
 func (b *BeaconChainConfig) MinSlotsForBlobsSidecarsRequest() uint64 {
 	return b.MinEpochsForBlobSidecarsRequests * b.SlotsPerEpoch
+}
+
+func (b *BeaconChainConfig) MinSlotsForDataColumnSidecarsRequests() uint64 {
+	return b.MinEpochsForDataColumnSidecarsRequests * b.SlotsPerEpoch
+}
+
+func (b *BeaconChainConfig) DefaultSidecarWindowSlots() uint64 {
+	if b == nil {
+		return 0
+	}
+	return min(b.MinSlotsForBlobsSidecarsRequest(), b.MinSlotsForDataColumnSidecarsRequests())
 }
 
 // BlockServeRangeStartSlot returns the first slot in the mandatory block-serving range.

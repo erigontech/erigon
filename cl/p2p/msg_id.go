@@ -1,13 +1,15 @@
 package p2p
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 
 	pubsubpb "github.com/libp2p/go-libp2p-pubsub/pb"
 
 	"github.com/erigontech/erigon/cl/clparams"
 	"github.com/erigontech/erigon/cl/gossip"
-	"github.com/erigontech/erigon/cl/utils"
+	"github.com/erigontech/erigon/common/pool"
 )
 
 // Spec:BeaconConfig()
@@ -21,20 +23,33 @@ import (
 // + message.topic + snappy_decompress(message.data))[:20]. Otherwise, set message-id to the first 20 bytes of the SHA256 hash of the concatenation
 // of the following data: MESSAGE_DOMAIN_INVALID_SNAPPY, the length of the topic byte string (encoded as little-endian uint64),
 // the topic byte string, and the raw message data: i.e. SHA256(MESSAGE_DOMAIN_INVALID_SNAPPY + uint_to_bytes(uint64(len(message.topic))) + message.topic + message.data)[:20].
+//
+// A payload above the topic's size limit also uses MESSAGE_DOMAIN_INVALID_SNAPPY: it is rejected before its decoded
+// data is allocated (see gossip.MaxUncompressedSize and NetworkConfig.MaxCompressedPayloadSize).
 func MsgID(pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
-	topic := *pmsg.Topic
-	domain, payload := networkCfg.MessageDomainValidSnappy, pmsg.Data
-	if decoded, err := gossip.DecompressMessage(gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg); err != nil {
-		domain = networkCfg.MessageDomainInvalidSnappy
-	} else {
-		payload = decoded
+	buf := pool.GetBuffer()
+	defer pool.PutBuffer(buf)
+	return msgID(buf, pmsg, beaconCfg, networkCfg)
+}
+
+func msgID(buf *bytes.Buffer, pmsg *pubsubpb.Message, beaconCfg *clparams.BeaconChainConfig, networkCfg *clparams.NetworkConfig) string {
+	topic := pmsg.GetTopic()
+	preimage := append(buf.AvailableBuffer(), networkCfg.MessageDomainValidSnappy[:]...)
+	preimage = binary.LittleEndian.AppendUint64(preimage, uint64(len(topic)))
+	preimage = append(preimage, topic...)
+	preimage, err := gossip.AppendDecompressedMessage(preimage, gossip.ExtractTopicName(topic), pmsg.Data, beaconCfg, networkCfg)
+	if cap(preimage) <= pool.MaxBufferCap {
+		*buf = *bytes.NewBuffer(preimage[:0]) // keeps the grown capacity for the next message
 	}
-	h := sha256.New()
-	h.Write(domain[:])
-	h.Write(utils.Uint64ToLE(uint64(len(topic))))
-	h.Write([]byte(topic))
-	h.Write(payload)
-	sum := h.Sum(nil)
+	var sum [sha256.Size]byte
+	if err != nil {
+		copy(preimage, networkCfg.MessageDomainInvalidSnappy[:])
+		h := sha256.New()
+		h.Write(preimage)
+		h.Write(pmsg.Data)
+		return string(h.Sum(sum[:0])[:20])
+	}
+	sum = sha256.Sum256(preimage)
 	return string(sum[:20])
 }
 

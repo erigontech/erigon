@@ -659,7 +659,7 @@ func (api *BaseAPI) buildAccessedState(
 	header := block.HeaderNoCopy()
 
 	// Create EVM block context
-	blockCtx := transactions.NewEVMBlockContext(engine, header, true /* requireCanonical */, tx, api._blockReader, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, engine, header, tx, api._blockReader, chainConfig)
 	blockRules := blockCtx.Rules(chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, header.Time)
 
@@ -734,8 +734,6 @@ func (api *BaseAPI) buildAccessedState(
 
 	// Collect logs accumulated during transaction execution into a synthetic receipt
 	// so that Finalize can parse EIP-6110 deposit requests from them.
-	// Finalize only uses receipt.Logs from each receipt — it doesn't read Status, GasUsed, CumulativeGasUsed, or any other field. It just concatenates all logs
-	// into a flat slice and passes them to ParseDepositLogs.
 	allLogs := finState.Logs()
 	receipts := types.Receipts{&types.Receipt{Logs: allLogs}}
 
@@ -1110,7 +1108,7 @@ func (api *DebugAPIImpl) buildWitnessResult(ctx context.Context, tx kv.TemporalT
 		return nil, err
 	}
 
-	engine := api.engine()
+	engine := api.engineForReplay(ctx, tx, chainConfig)
 
 	var parent commitmentdb.ParentState
 	if hc != nil && hc.records != nil {

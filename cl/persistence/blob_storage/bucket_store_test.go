@@ -18,9 +18,11 @@ package blob_storage
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -29,9 +31,11 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/afero"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/erigontech/erigon/cl/beacon/beaconevents"
@@ -122,7 +126,7 @@ func TestBucketStorePruneBelowRemovesOnlyExpiredBuckets(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2", "3", "4")
 
-	require.NoError(t, b.pruneBetween(0, 3*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 3*subdivisionSlot))
 
 	require.Equal(t, []string{"3", "4"}, rootEntryNames(t, fs))
 }
@@ -132,7 +136,7 @@ func TestBucketStorePruneBelowKeepsTheBucketHoldingTheFloor(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2")
 
-	require.NoError(t, b.pruneBetween(0, 2*subdivisionSlot+4321))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot+4321))
 
 	require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
 }
@@ -143,8 +147,8 @@ func TestBucketStorePruneBelowIsIdempotent(t *testing.T) {
 	makeBuckets(t, fs, "0", "1", "2")
 	require.NoError(t, afero.WriteFile(fs, "2/kept", []byte("payload"), 0o644))
 
-	require.NoError(t, b.pruneBetween(0, 2*subdivisionSlot))
-	require.NoError(t, b.pruneBetween(0, 2*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot))
 
 	require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
 	content, err := afero.ReadFile(fs, "2/kept")
@@ -161,7 +165,7 @@ func TestBucketStorePruneBelowKeepsTheBlobDatabase(t *testing.T) {
 	require.NoError(t, afero.WriteFile(fs, "chaindata/mdbx.dat", []byte("database"), 0o644))
 	require.NoError(t, afero.WriteFile(fs, "5", []byte("not a bucket"), 0o644))
 
-	require.NoError(t, b.pruneBetween(0, 1000*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 1000*subdivisionSlot))
 
 	require.Equal(t, []string{" 7", "007", "0x", "12a", "5", "chaindata"}, rootEntryNames(t, fs))
 	content, err := afero.ReadFile(fs, "chaindata/mdbx.dat")
@@ -174,7 +178,7 @@ func TestBucketStorePruneBelowZeroRemovesNothing(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2")
 
-	require.NoError(t, b.pruneBetween(0, 0))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 0))
 
 	require.Equal(t, []string{"0", "1", "2"}, rootEntryNames(t, fs))
 	require.Zero(t, fs.count(opRemoveAll))
@@ -185,7 +189,7 @@ func TestBucketStorePruneBelowBelowOneBucketRemovesNothing(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0")
 
-	require.NoError(t, b.pruneBetween(0, subdivisionSlot-1))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, subdivisionSlot-1))
 
 	require.Equal(t, []string{"0"}, rootEntryNames(t, fs))
 }
@@ -194,7 +198,7 @@ func TestBucketStorePruneBelowPropagatesReaddirError(t *testing.T) {
 	fs := afero.NewBasePathFs(afero.NewOsFs(), filepath.Join(t.TempDir(), "missing-root"))
 	b := newBucketStore(t, fs)
 
-	require.ErrorIs(t, b.pruneBetween(0, 3*subdivisionSlot), ErrPruneNotStarted)
+	require.ErrorIs(t, b.pruneBetween(t.Context(), 0, 3*subdivisionSlot), ErrPruneNotStarted)
 	require.Zero(t, b.pruneFloor.Load())
 }
 
@@ -204,7 +208,7 @@ func TestBucketStorePruneBelowContinuesPastRemoveAllError(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2", "3")
 
-	require.ErrorIs(t, b.pruneBetween(0, 3*subdivisionSlot), errInducedFailure)
+	require.ErrorIs(t, b.pruneBetween(t.Context(), 0, 3*subdivisionSlot), errInducedFailure)
 
 	require.Equal(t, []string{"1", "3"}, rootEntryNames(t, fs))
 }
@@ -215,7 +219,7 @@ func TestBucketStorePruneBelowKeepsABucketWhoseRowsCouldNotBeDropped(t *testing.
 	b.dropRows = func([]common.Hash) error { return errInducedFailure }
 	makeBuckets(t, fs, "0", "1")
 
-	require.ErrorIs(t, b.pruneBetween(0, 2*subdivisionSlot), errInducedFailure)
+	require.ErrorIs(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot), errInducedFailure)
 
 	require.Equal(t, []string{"0", "1"}, rootEntryNames(t, fs), "the files are the only record of the roots to drop")
 }
@@ -226,7 +230,7 @@ func TestBucketStorePruneBelowKeepsABucketItCannotList(t *testing.T) {
 	b := newBucketStore(t, openFailingFs{Fs: mem, name: "0"})
 	b.dropRows = func([]common.Hash) error { return nil }
 
-	require.ErrorIs(t, b.pruneBetween(0, 2*subdivisionSlot), os.ErrPermission)
+	require.ErrorIs(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot), os.ErrPermission)
 
 	require.Equal(t, []string{"0"}, rootEntryNames(t, mem), "an unlisted bucket's roots would leak with it")
 }
@@ -254,9 +258,9 @@ func TestBucketStoreOverlappingPrunesBothSucceed(t *testing.T) {
 	var dropped [][]common.Hash
 	b.dropRows = func(roots []common.Hash) error { dropped = append(dropped, roots); return nil }
 	var inner error
-	fs.during = func() { inner = b.pruneBetween(0, subdivisionSlot) }
+	fs.during = func() { inner = b.pruneBetween(t.Context(), 0, subdivisionSlot) }
 
-	require.NoError(t, b.pruneBetween(0, subdivisionSlot), "the bucket the other prune removed counts as pruned")
+	require.NoError(t, b.pruneBetween(t.Context(), 0, subdivisionSlot), "the bucket the other prune removed counts as pruned")
 	require.NoError(t, inner)
 	require.Equal(t, [][]common.Hash{{{7}}}, dropped, "the inner prune drops the rows once")
 	require.Equal(t, []string{"1"}, rootEntryNames(t, mem))
@@ -267,11 +271,11 @@ func TestBucketStoreLowerPruneRetriesTheEstablishedFloor(t *testing.T) {
 	fs.failOn["1"] = errInducedFailure
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2")
-	require.ErrorIs(t, b.pruneBetween(0, 2*subdivisionSlot), errInducedFailure)
+	require.ErrorIs(t, b.pruneBetween(t.Context(), 0, 2*subdivisionSlot), errInducedFailure)
 	require.Equal(t, []string{"1", "2"}, rootEntryNames(t, fs))
 
 	delete(fs.failOn, "1")
-	require.NoError(t, b.pruneBetween(0, subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, subdivisionSlot))
 	require.Equal(t, []string{"2"}, rootEntryNames(t, fs))
 }
 
@@ -280,14 +284,14 @@ func TestBucketStorePruneBelowRemovesEachExpiredBucketOnce(t *testing.T) {
 	b := newBucketStore(t, fs)
 	makeBuckets(t, fs, "0", "1", "2", "7")
 
-	require.NoError(t, b.pruneBetween(0, 5*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 5*subdivisionSlot))
 
 	removed := fs.paths(opRemoveAll)
 	slices.Sort(removed)
 	require.Equal(t, []string{"0", "1", "2"}, removed)
 
 	fs.reset()
-	require.NoError(t, b.pruneBetween(0, 5*subdivisionSlot))
+	require.NoError(t, b.pruneBetween(t.Context(), 0, 5*subdivisionSlot))
 	require.Zero(t, fs.count(opRemoveAll))
 }
 
@@ -583,7 +587,7 @@ func TestFacadePruneRejectsAWriteIntoTheBucketItRemoves(t *testing.T) {
 	require.NoError(t, storage.WriteColumnSidecars(t.Context(), liveRoot, 0, createTestDataColumnSidecar(liveSlot, 0)))
 
 	pruneDone := make(chan error, 1)
-	go func() { pruneDone <- storage.PruneBelow(subdivisionSlot) }()
+	go func() { pruneDone <- storage.PruneBelow(t.Context(), subdivisionSlot) }()
 	<-fs.removeEntered
 
 	var streamed bytes.Buffer
@@ -598,6 +602,48 @@ func TestFacadePruneRejectsAWriteIntoTheBucketItRemoves(t *testing.T) {
 
 	close(fs.removeRelease)
 	require.NoError(t, <-pruneDone)
+}
+
+func TestFacadeCloseWaitsForARunningPruneAndRejectsLaterOnes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs := newPruneRaceFs(afero.NewMemMapFs())
+		fs.removePath = "0"
+		storage := NewDataColumnStore(fs, globalBeaconConfig, beaconevents.NewEventEmitter())
+
+		const retainedSlot = subdivisionSlot + 1
+		retainedRoot := common.Hash{2}
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), common.Hash{1}, 0, createTestDataColumnSidecar(1, 0)))
+		require.NoError(t, storage.WriteColumnSidecars(t.Context(), retainedRoot, 0, createTestDataColumnSidecar(retainedSlot, 0)))
+
+		pruneDone := make(chan error, 1)
+		go func() { pruneDone <- storage.PruneBelow(t.Context(), subdivisionSlot) }()
+		<-fs.removeEntered
+
+		closeDone := make(chan struct{})
+		go func() {
+			storage.Close()
+			close(closeDone)
+		}()
+		synctest.Wait()
+		select {
+		case <-closeDone:
+			assert.Fail(t, "Close returned while a prune was removing a bucket")
+		default:
+		}
+
+		close(fs.removeRelease)
+		require.NoError(t, <-pruneDone)
+		<-closeDone
+
+		err := storage.PruneBelow(t.Context(), 2*subdivisionSlot)
+		assert.ErrorIs(t, err, io.ErrClosedPipe)
+		assert.ErrorIs(t, err, ErrPruneNotStarted)
+		assert.Equal(t, uint64(subdivisionSlot), storage.pruneFloor.Load())
+		assert.Equal(t, []string{"1"}, rootEntryNames(t, fs))
+		exists, err := storage.ColumnSidecarExists(t.Context(), retainedSlot, retainedRoot, 0)
+		require.NoError(t, err)
+		assert.True(t, exists)
+	})
 }
 
 func TestFacadeWriteRacingPruneLeavesNoPartialFile(t *testing.T) {
@@ -640,7 +686,7 @@ func TestFacadeWriteRacingPruneLeavesNoPartialFile(t *testing.T) {
 			}
 
 			pruneDone := make(chan error, 1)
-			go func() { pruneDone <- storage.PruneBelow(subdivisionSlot) }()
+			go func() { pruneDone <- storage.PruneBelow(t.Context(), subdivisionSlot) }()
 
 			if tc.releaseWriteFirst {
 				close(fs.createRelease)
@@ -872,13 +918,13 @@ func TestBucketStoreWriteSurfacesAShortWriteFromTheFinalFlush(t *testing.T) {
 
 // holdsSidecar reads like a binary that predates packs: it sees only the files directly in the bucket.
 func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
-	f, err := b.fs.Open(dir)
+	f, err := afero.NewIOFS(b.fs).Open(dir)
 	if err != nil {
 		return false, err
 	}
 	defer f.Close()
 	for {
-		files, err := f.Readdir(listBatch)
+		files, err := f.(fs.ReadDirFile).ReadDir(listBatch)
 		if slices.ContainsFunc(files, isStoredSidecar) {
 			return true, nil
 		}
@@ -891,7 +937,7 @@ func (b *bucketStore) holdsSidecar(dir string) (bool, error) {
 	}
 }
 
-func (b *bucketStore) bucketStartIfHolds(dir string) (uint64, bool, error) {
+func (b *bucketStore) bucketStartIfHolds(_ context.Context, dir string) (uint64, bool, error) {
 	bucket, err := strconv.ParseUint(dir, 10, 64)
 	if err != nil {
 		return 0, false, err
@@ -904,7 +950,7 @@ func TestBucketStoreLowestStoredSlotSkipsEmptyBuckets(t *testing.T) {
 	fs := afero.NewMemMapFs()
 	b := newBucketStore(t, fs)
 
-	_, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	_, found, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.False(t, found)
 
@@ -915,7 +961,7 @@ func TestBucketStoreLowestStoredSlotSkipsEmptyBuckets(t *testing.T) {
 	require.NoError(t, afero.WriteFile(fs, "07/root_0", []byte{1}, 0o644))
 	require.NoError(t, afero.WriteFile(fs, "4", []byte{1}, 0o644))
 
-	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	slot, found, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(3*subdivisionSlot), slot)
@@ -929,12 +975,12 @@ func TestBucketStoreEarliestStoredSlotFindsSidecarBehindManyTempFiles(t *testing
 	for i := range 3 * listBatch {
 		require.NoError(t, afero.WriteFile(fs, fmt.Sprintf("4/a_%03d%s", i, tmpSuffix), []byte{1}, 0o644))
 	}
-	_, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	_, found, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.False(t, found)
 
 	require.NoError(t, afero.WriteFile(fs, "4/z_0", []byte{1}, 0o644))
-	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	slot, found, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(4*subdivisionSlot), slot)
@@ -959,7 +1005,7 @@ func TestBucketStoreEarliestStoredSlotSkipsAnUnreadableBucket(t *testing.T) {
 	require.NoError(t, afero.WriteFile(mem, "3/root_0", []byte{1}, 0o644))
 	b := newBucketStore(t, openFailingFs{Fs: mem, name: "2"})
 
-	slot, found, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	slot, found, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.Equal(t, uint64(3*subdivisionSlot), slot)
@@ -971,6 +1017,6 @@ func TestBucketStoreEarliestStoredSlotErrorsWhenTheOnlyBucketIsUnreadable(t *tes
 	require.NoError(t, afero.WriteFile(mem, "3/root_0", []byte{1}, 0o644))
 	b := newBucketStore(t, openFailingFs{Fs: mem, name: "3"})
 
-	_, _, err := b.earliestStoredSlot(b.bucketStartIfHolds)
+	_, _, err := b.earliestStoredSlot(t.Context(), b.bucketStartIfHolds)
 	require.ErrorIs(t, err, os.ErrPermission)
 }

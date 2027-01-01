@@ -21,9 +21,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -41,6 +43,7 @@ import (
 	"github.com/erigontech/erigon/common"
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/datadir"
+	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
@@ -64,6 +67,7 @@ func TestShouldBackoffHistoricalStateRead(t *testing.T) {
 		{name: "missing GLOAS data", err: historical_states_reader.ErrMissingGloasData, want: true},
 		{name: "missing history vector", err: historical_states_reader.ErrMissingHistoryVectorData, want: true},
 		{name: "missing randao mix", err: historical_states_reader.ErrRandaoMixUnavailable, want: true},
+		{name: "missing active set", err: historical_states_reader.ErrActiveIndiciesUnavailable, want: true},
 		{name: "corrupt queue diff", err: base_encoding.ErrCorruptQueueDiff, want: true},
 		{name: "history rebuild required", err: state_accessors.ErrHistoryRebuildRequired, want: true},
 		{name: "generic error", err: errors.New("read failed"), want: false},
@@ -85,6 +89,77 @@ func runTest(t *testing.T, blocks []*cltypes.SignedBeaconBlock, preState, postSt
 	vt := state_accessors.NewStaticValidatorTable()
 	a := NewAntiquary(ctx, nil, preState, vt, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, reader, sn, log.New(), true, true, true, false, 0, nil, nil)
 	require.NoError(t, a.IncrementBeaconState(ctx, blocks[len(blocks)-1].Block.Slot+33))
+}
+
+type cancelingBlockReader struct {
+	freezeblocks.BeaconSnapshotReader
+	cancel   context.CancelFunc
+	cancelAt uint64
+	reads    int
+}
+
+func (r *cancelingBlockReader) ReadBlockBySlot(ctx context.Context, tx kv.Tx, slot uint64) (*cltypes.SignedBeaconBlock, error) {
+	r.reads++
+	if slot < r.cancelAt {
+		return r.BeaconSnapshotReader.ReadBlockBySlot(ctx, tx, slot)
+	}
+	r.cancel()
+	return nil, nil
+}
+
+func TestIncrementBeaconStateStopsBetweenSlots(t *testing.T) {
+	smallBuffers := etl.SmallSortableBuffers
+	etl.SmallSortableBuffers = etl.NewAllocator(&sync.Pool{New: func() any { return etl.NewSortableBuffer(1) }})
+	t.Cleanup(func() { etl.SmallSortableBuffers = smallBuffers })
+
+	for _, tc := range []struct {
+		name   string
+		rotate bool
+	}{
+		{name: "first slot"},
+		{name: "after a batch rotation", rotate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blocks, preState, postState := tests.GetCapellaRandom()
+			db := mdbxtest.NewTestDB(t, dbcfg.ChainDB)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reader := &cancelingBlockReader{BeaconSnapshotReader: tests.LoadChain(blocks, db, t)}
+			syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+			require.NoError(t, syncedData.OnHeadState(postState))
+			dirs := datadir.New(t.TempDir())
+			a := NewAntiquary(ctx, nil, preState, state_accessors.NewStaticValidatorTable(), &clparams.MainnetBeaconConfig, dirs, nil, db, nil, nil, reader, syncedData, log.New(), true, true, true, false, 0, nil, nil)
+
+			firstSlot := preState.Slot() + 1
+			cancelAt, wantProgress := firstSlot, uint64(0)
+			if tc.rotate {
+				cancelAt, wantProgress = blocks[1].Block.Slot+1, blocks[0].Block.Slot
+				a.maxSlotsPerCommit = blocks[1].Block.Slot - firstSlot
+			}
+			reader.cancelAt = cancelAt
+			spillPattern := filepath.Join(dirs.Tmp, "erigon-sortable-buf-*")
+			var spilled []string
+			var spillErr error
+			reader.cancel = func() {
+				spilled, spillErr = filepath.Glob(spillPattern)
+				cancel()
+			}
+
+			err := a.IncrementBeaconState(ctx, cancelAt+2)
+			require.Equal(t, int(cancelAt-firstSlot)+1, reader.reads)
+			require.ErrorIs(t, err, context.Canceled)
+			require.NoError(t, spillErr)
+			require.NotEmpty(t, spilled)
+			require.NoError(t, db.View(t.Context(), func(tx kv.Tx) error {
+				progress, err := state_accessors.GetStateProcessingProgress(tx)
+				require.Equal(t, wantProgress, progress)
+				return err
+			}))
+			files, err := filepath.Glob(spillPattern)
+			require.NoError(t, err)
+			require.Empty(t, files)
+		})
+	}
 }
 
 func TestStateAntiquaryElectra(t *testing.T) {
@@ -188,6 +263,61 @@ func TestLoopStatesReconstructsFinalizedSlot(t *testing.T) {
 	}, 10*time.Second, 20*time.Millisecond)
 	require.NoError(t, viewErr)
 	require.Equal(t, finalized, progress)
+}
+
+type failingBeginRoDB struct {
+	kv.RwDB
+	reads  int
+	failAt int
+	err    error
+}
+
+func (d *failingBeginRoDB) BeginRo(ctx context.Context) (kv.Tx, error) {
+	d.reads++
+	if d.reads == d.failAt {
+		return nil, d.err
+	}
+	return d.RwDB.BeginRo(ctx)
+}
+
+func TestLoopStatesCancelDuringRetryDelay(t *testing.T) {
+	_, _, postState := tests.GetCapellaRandom()
+	db := &failingBeginRoDB{RwDB: mdbxtest.NewTestDB(t, dbcfg.ChainDB), failAt: 3, err: errors.New("injected state read failure")}
+	syncedData := synced_data.NewSyncedDataManager(&clparams.MainnetBeaconConfig, true)
+	require.NoError(t, syncedData.OnHeadState(postState))
+	a := NewAntiquary(t.Context(), nil, nil, nil, &clparams.MainnetBeaconConfig, datadir.New(t.TempDir()), nil, db, nil, nil, nil, syncedData, log.New(), true, true, true, false, 0, nil, nil)
+	a.sn = &freezeblocks.CaplinSnapshots{}
+	a.backfilled.Store(true)
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		start := time.Now()
+		done := make(chan struct{})
+		go func() {
+			a.loopStates(ctx)
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			<-done
+		}()
+		synctest.Wait()
+		require.NoError(t, db.Update(ctx, func(tx kv.RwTx) error {
+			return beacon_indicies.WriteHighestFinalized(tx, 1)
+		}))
+		time.Sleep(150 * time.Millisecond)
+		synctest.Wait()
+		require.Equal(t, db.failAt, db.reads)
+
+		cancel()
+		synctest.Wait()
+		select {
+		case <-done:
+		default:
+			t.Fatal("state loop did not exit during the retry delay")
+		}
+		require.Equal(t, 150*time.Millisecond, time.Since(start))
+	})
 }
 
 func TestIncrementToFinalizedOverAMissedEpochStart(t *testing.T) {

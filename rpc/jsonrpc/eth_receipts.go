@@ -49,7 +49,6 @@ const ErrBlockRangeIntoFuture = "block range extends beyond current head block"
 var errBlockRangeIntoFuture = &rpc.CustomError{Message: ErrBlockRangeIntoFuture, Code: rpc.ErrCodeInvalidParams}
 
 var (
-	errInvalidBlockRange               = "invalid block range params"
 	errExceedBlockRange                = "query block range exceeds server limit, narrow your filter"
 	errBlockHashWithRange              = "can't specify fromBlock/toBlock with blockHash"
 	errExceedLogResults                = "query returns too many logs, narrow your filter"
@@ -236,7 +235,7 @@ func (api *APIImpl) GetLogs(ctx context.Context, crit filters.FilterCriteria) (_
 	}
 
 	if end < begin {
-		return LogsResult{}, &rpc.CustomError{Message: errInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
+		return LogsResult{}, &rpc.CustomError{Message: rpchelper.ErrInvalidBlockRange, Code: rpc.ErrCodeInvalidParams}
 	}
 	if end > roaring.MaxUint32 {
 		latest, err := rpchelper.GetLatestBlockNumber(tx)
@@ -654,7 +653,8 @@ func (api *APIImpl) GetBlockReceipts(ctx context.Context, numberOrHash rpc.Block
 
 	blockNum, blockHash, _, err := rpchelper.GetCanonicalBlockNumber(ctx, numberOrHash, tx, api._blockReader)
 	if err != nil {
-		if errors.As(err, &rpc.BlockNotFoundErr{}) {
+		// A non-canonical block has no receipts: they are kept by canonical height only.
+		if errors.As(err, &rpc.BlockNotFoundErr{}) || !numberOrHash.RequireCanonical && errors.As(err, &rpchelper.NonCanonicalHashError{}) {
 			return nil, nil // waiting for spec: not error, see Geth and https://github.com/erigontech/erigon/issues/1645
 		}
 		return nil, err

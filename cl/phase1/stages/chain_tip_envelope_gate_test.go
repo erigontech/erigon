@@ -1038,6 +1038,10 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 			f.graph.parentState.SetLatestBlockHeader(&header)
 			bid := f.graph.parentState.GetLatestExecutionPayloadBid().Copy()
 			bid.Slot = test.blockSlot
+			if test.blockSlot == 0 {
+				bid.BlockHash = common.Hash{}
+				f.full.Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash = bid.BlockHash
+			}
 			f.graph.parentState.SetLatestExecutionPayloadBid(bid)
 			require.NoError(t, f.graph.parentState.SetSlot(test.stateSlot))
 			f.graph.current = store.AnchorRoot()
@@ -1052,7 +1056,9 @@ func TestAnchorWithoutEnvelopeNeedsNoFetch(t *testing.T) {
 				t.Error("the anchor has no envelope to recover")
 				return nil
 			}
-			require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, f.full))
+			for _, child := range []*cltypes.SignedBeaconBlock{f.empty, f.full} {
+				require.True(t, ensureAnchorEnvelopeForChild(t.Context(), store, recover, child))
+			}
 			require.NoError(t, ensureAnchorEnvelopeOnce(t.Context(), t.Context(), f.cfg, nil))
 
 			require.Zero(t, f.sentinel.calls)

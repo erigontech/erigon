@@ -900,6 +900,116 @@ func TestSnapshotBlobsFromSlotIgnoresCutoffUnderCustomConfig(t *testing.T) {
 	require.Zero(t, CaplinConfig{Retention: retention, CustomGenesisStatePath: "genesis.ssz"}.SnapshotBlobsFromSlot())
 }
 
+func TestCaplinRetentionMayChangeTo(t *testing.T) {
+	minimal := CaplinRetention{}
+	window := MainnetBeaconConfig.DefaultSidecarWindowSlots()
+	require.Equal(t, uint64(131_072), window)
+	sidecars := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Sidecars: CaplinFloor{Distance: slots}}
+	}
+	blocks := CaplinRetention{Blocks: true}
+	states := CaplinRetention{Blocks: true, States: true}
+	distance := func(slots uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Distance: slots}}
+	}
+	from := func(slot uint64) CaplinRetention {
+		return CaplinRetention{Blocks: true, Sidecars: CaplinFloor{Archive: true, Slot: slot}}
+	}
+	for _, tc := range []struct {
+		name          string
+		stored, asked CaplinRetention
+		allowed       bool
+	}{
+		{"same minimal", minimal, minimal, true},
+		{"minimal to one window", minimal, sidecars(window), true},
+		{"minimal beyond the window", minimal, sidecars(window + 1), false},
+		{"one window to minimal", sidecars(window), minimal, true},
+		{"reduce sidecar distance", sidecars(300_000), sidecars(200_000), true},
+		{"increase sidecar distance", sidecars(200_000), sidecars(300_000), false},
+		{"reduce stored distance to 150000", sidecars(200_000), sidecars(150_000), true},
+		{"increase stored distance by one slot", sidecars(200_000), sidecars(200_001), false},
+		{"add blocks", minimal, blocks, false},
+		{"drop blocks", blocks, minimal, true},
+		{"add states", blocks, states, false},
+		{"drop states", states, blocks, true},
+		{"trade states for sidecars", states, from(0), false},
+		{"trade sidecars for states", from(0), states, false},
+		{"window to distance", blocks, distance(window + 10), false},
+		{"distance to window", distance(window + 10), blocks, true},
+		{"window to fixed", blocks, from(10), false},
+		{"fixed to window", from(10), blocks, true},
+		{"same distance", distance(window + 10), distance(window + 10), true},
+		{"shorter distance", distance(window + 10), distance(window + 9), true},
+		{"longer distance", distance(window + 10), distance(window + 11), false},
+		{"same slot", from(10), from(10), true},
+		{"later slot", from(10), from(11), true},
+		{"earlier slot", from(10), from(9), false},
+		{"all to fixed", from(0), from(1), true},
+		{"fixed to all", from(1), from(0), false},
+		{"all to distance", from(0), distance(10), true},
+		{"distance to all", distance(10), from(0), false},
+		{"fixed to one window", from(9_000_000), distance(window), true},
+		{"fixed beyond one window", from(9_000_000), distance(window + 1), false},
+		{"distance to fixed", distance(10), from(11), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.allowed, tc.stored.MayChangeTo(tc.asked, window))
+		})
+	}
+}
+
+func TestCaplinRetentionSidecarWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		blobs, columns uint64
+	}{
+		{"shorter column window", 10, 5},
+		{"shorter blob window", 5, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := MainnetBeaconConfig
+			cfg.MinEpochsForBlobSidecarsRequests = tc.blobs
+			cfg.MinEpochsForDataColumnSidecarsRequests = tc.columns
+			window := cfg.DefaultSidecarWindowSlots()
+			require.Equal(t, uint64(160), window)
+			minimal := CaplinRetention{}
+			require.True(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 160}}, window))
+			require.False(t, minimal.MayChangeTo(CaplinRetention{Sidecars: CaplinFloor{Distance: 320}}, window))
+		})
+	}
+}
+
+func TestSidecarDistanceFloors(t *testing.T) {
+	const head = uint64(1_000_017)
+	forked := MainnetBeaconConfig
+	forked.DenebForkEpoch, forked.FuluForkEpoch = 0, 0
+	beforeDeneb := MainnetBeaconConfig
+	beforeDeneb.DenebForkEpoch, beforeDeneb.FuluForkEpoch = math.MaxUint64, math.MaxUint64
+	beforeFulu := MainnetBeaconConfig
+	beforeFulu.DenebForkEpoch, beforeFulu.FuluForkEpoch = 0, math.MaxUint64
+	window := forked.BlobSidecarServeRangeStartSlot(head)
+
+	for _, tc := range []struct {
+		name                 string
+		beacon               *BeaconChainConfig
+		distance             uint64
+		wantBlob, wantColumn uint64
+	}{
+		{"zero distance uses the serving window", &forked, 0, window, window},
+		{"above the window", &forked, 300_000, head - 300_000, head - 300_000},
+		{"equal to the window", &forked, forked.MinSlotsForBlobsSidecarsRequest(), window, window},
+		{"longer than the chain", &forked, 2_000_000, 0, 0},
+		{"before Deneb", &beforeDeneb, 300_000, 0, 0},
+		{"before Fulu", &beforeFulu, 300_000, head - 300_000, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			caplin := CaplinConfig{Retention: CaplinRetention{Sidecars: CaplinFloor{Distance: tc.distance}}}
+			require.Equal(t, tc.wantBlob, caplin.BlobRetentionFloor(tc.beacon, head), "blob floor")
+			require.Equal(t, tc.wantColumn, caplin.ColumnRetentionFloor(tc.beacon, head), "column floor")
+		})
+	}
+}
+
 func TestChiadoUsesTheGnosisPartialWithdrawalsSweep(t *testing.T) {
 	require.EqualValues(t, 6, chiadoConfig().MaxPendingPartialsPerWithdrawalsSweep)
 }
@@ -994,7 +1104,9 @@ func TestCaplinConfigColumnRetentionFloor(t *testing.T) {
 		head uint64
 		want uint64
 	}{
+		{name: "at the first Fulu slot", head: 100 * 16, want: 100 * 16},
 		{name: "unset uses the spec window", head: 5_000 * 16, want: specFloor},
+		{name: "one window inside an epoch", keep: 4_096 * 16, head: 5_000*16 + 7, want: specFloor},
 		{name: "head below keep", keep: 11, head: 10, want: 0},
 		{name: "head equals keep", keep: 11, head: 11, want: 0},
 		{name: "keep forever", keep: ^uint64(0), head: 11, want: 0},

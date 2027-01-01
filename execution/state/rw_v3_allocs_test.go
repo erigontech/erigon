@@ -654,7 +654,7 @@ func TestApplyGroupReset(t *testing.T) {
 			require.Equal(t, addrState{addr: addr}, *entry)
 			entry.code = []byte{1}
 			entry.storage = []foldedSlot{{prev: []byte{2}}}
-			entry.selfDestruct = true
+			entry.resetAccount = true
 		}
 		require.Len(t, group.byAddr, n)
 		for _, entry := range group.entries[:n] {

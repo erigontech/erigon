@@ -2036,6 +2036,9 @@ func (s *BaseRoSnapshots) claimIndexJobs() []indexJob {
 			if segment.IsIndexed() {
 				return true
 			}
+			if snaptype.IsCaplinState(t) && hasWrongWordCount(segment) {
+				return true
+			}
 			// Skip if a merge/dump/another recovery is already building this
 			// (type, range); otherwise claim it so we don't double-build.
 			from, to := segment.From(), segment.To()
@@ -2106,23 +2109,15 @@ func (s *BaseRoSnapshots) IndexMissed(ctx context.Context, logPrefix, tmpDir str
 
 	var ie error
 
-	go func() {
-		defer close(finish)
-		// g's task always returns nil; failures route through failedIndexes below.
-		_ = g.Wait()
+	// g's task always returns nil; failures route through failedIndexes below.
+	_ = g.Wait()
+	close(finish)
 
-		fmu.Lock()
-		for fname, err := range failedIndexes {
-			logger.Error(fmt.Sprintf("[%s] Indexing failed", logPrefix), "file", fname, "error", err)
-			ie = fmt.Errorf("%s: %w", fname, err) // report the last one anyway
-		}
-		fmu.Unlock()
-	}()
-
-	// Block main thread
-	select {
-	case <-finish:
-	case <-ctx.Done():
+	for fname, err := range failedIndexes {
+		logger.Error(fmt.Sprintf("[%s] Indexing failed", logPrefix), "file", fname, "error", err)
+		ie = fmt.Errorf("%s: %w", fname, err) // report the last one anyway
+	}
+	if ctx.Err() != nil {
 		return fmt.Errorf("can't build missed indices: %w", ctx.Err())
 	}
 	if ie != nil {

@@ -201,8 +201,7 @@ func (api *OverlayAPIImpl) CallConstructor(ctx context.Context, address common.A
 		return nil, fmt.Errorf("block %d(%x) not found", blockNum, block.Hash())
 	}
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, nil)
-	blockCtx := protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress, chainConfig)
+	blockCtx := transactions.NewEVMBlockContext(ctx, api.engine(), header, tx, api.viewReader(), chainConfig)
 	signer := types.MakeSigner(chainConfig, blockNum, block.Time())
 	rules := blockCtx.Rules(chainConfig)
 
@@ -312,6 +311,11 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 		return nil, fmt.Errorf("%s: %d", errExceedBlockRange, api.blockRangeLimit)
 	}
 
+	_, endHash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(end)), tx, api.viewReader())
+	if err != nil {
+		return nil, err
+	}
+
 	numBlocks := end - begin + 1
 	var (
 		results = make([]*blockReplayResult, numBlocks)
@@ -324,6 +328,16 @@ func (api *OverlayAPIImpl) GetLogs(ctx context.Context, crit filters.FilterCrite
 	}
 	if err != nil {
 		return nil, err
+	}
+	// Each worker replays in a view of its own. A block keeps its hash only while the blocks below it keep
+	// theirs, so the hash of the last block tells whether a view has the whole range.
+	for _, workerTx := range workerTxs {
+		if err := stillCanonical(workerTx, end, endHash); err != nil {
+			for _, tx := range workerTxs {
+				tx.Rollback()
+			}
+			return nil, err
+		}
 	}
 	jobs := make(chan *blockReplayTask, len(workerTxs))
 	for _, tx := range workerTxs {
@@ -447,14 +461,17 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 	overrideBlockHash = make(map[uint64]common.Hash)
 
 	blockNumber := rpc.BlockNumber(blockNum)
-	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api._blockReader)
+	blockNum, hash, _, err := rpchelper.GetBlockNumber(ctx, rpc.BlockNumberOrHash{BlockNumber: &blockNumber}, tx, api.viewReader())
 	if err != nil {
 		return nil, err
 	}
 
 	block, err := api.blockWithSenders(ctx, tx, hash, blockNum)
-	if err != nil || block == nil {
+	if err != nil {
 		return nil, err
+	}
+	if block == nil {
+		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
 	}
 
 	replayTransactions = block.Transactions()
@@ -462,15 +479,11 @@ func (api *OverlayAPIImpl) replayBlock(ctx context.Context, blockNum uint64, sta
 
 	header := block.HeaderNoCopy()
 
-	if header == nil {
-		return nil, fmt.Errorf("block %d(%x) not found", blockNum, hash)
-	}
-
 	timeout := api.OverlayReplayBlockTimeout
 	ctx, storeEVM, cleanup := setupEVMTimeout(ctx, timeout)
 	defer cleanup()
 
-	getHash := transactions.MakeBlockHashProvider(ctx, tx, api._blockReader, overrideBlockHash)
+	getHash := transactions.MakeBlockHashProvider(ctx, tx, api.viewReader(), overrideBlockHash)
 
 	blockCtx = protocol.NewEVMBlockContext(header, getHash, api.engine(), accounts.NilAddress, chainConfig)
 

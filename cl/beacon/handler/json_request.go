@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+
+	"github.com/erigontech/erigon/cl/beacon/beaconhttp"
 )
 
 // maxValidatorListRequestSize is the body limit of the endpoints that take a list of validators. It fits about
@@ -64,11 +66,31 @@ func readOptionalValidatorIDs(w http.ResponseWriter, r *http.Request) ([]string,
 	return ids, nil
 }
 
-func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, error) {
-	return decodeJSONList[T](w, r, limit, math.MaxUint64)
+func decodeValidatorObjectList[T any](w http.ResponseWriter, r *http.Request, limit int64) ([]*T, *beaconhttp.EndpointError) {
+	if media, err := requestContentType(r); err != nil || media != "application/json" {
+		return nil, beaconhttp.NewEndpointError(http.StatusUnsupportedMediaType, errors.New("expected application/json"))
+	}
+	list, err := decodeJSONList[T](w, r, limit, math.MaxUint64)
+	if err != nil {
+		return nil, beaconhttp.NewEndpointError(http.StatusBadRequest, err)
+	}
+	return list, nil
 }
 
 func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, maxItems uint64) ([]*T, error) {
+	return decodeJSONListWith(w, r, maxBytes, maxItems, func(dec *json.Decoder, index int) (*T, error) {
+		var item *T
+		if err := dec.Decode(&item); err != nil {
+			return nil, err
+		}
+		if item == nil {
+			return nil, nullElementError(index)
+		}
+		return item, nil
+	})
+}
+
+func decodeJSONListWith[T any](w http.ResponseWriter, r *http.Request, maxBytes int64, maxItems uint64, decode func(*json.Decoder, int) (T, error)) ([]T, error) {
 	body := limitedRequestBody(w, r, maxBytes)
 	dec := json.NewDecoder(body)
 	first, err := dec.Token()
@@ -78,20 +100,17 @@ func decodeJSONList[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 	if err != nil {
 		return nil, err
 	}
-	var list []*T
+	var list []T
 	switch first {
 	case json.Delim('['):
-		list = make([]*T, 0)
+		list = make([]T, 0)
 		for dec.More() {
 			if uint64(len(list)) >= maxItems {
 				return nil, jsonListErrorAtLimit(dec, body, maxItems, len(list) > 0)
 			}
-			var item *T
-			if err := dec.Decode(&item); err != nil {
+			item, err := decode(dec, len(list))
+			if err != nil {
 				return nil, err
-			}
-			if item == nil {
-				return nil, nullElementError(len(list))
 			}
 			list = append(list, item)
 		}

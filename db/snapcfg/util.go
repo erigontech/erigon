@@ -502,8 +502,7 @@ type Cfg struct {
 
 // Seedable - can seed it over Bittorrent network to other nodes
 func (c Cfg) Seedable(info snaptype.FileInfo) bool {
-	mergeLimit := c.MergeLimit(info.Type.Enum(), info.From)
-	return info.To-info.From == mergeLimit
+	return info.Len() == c.MergeLimit(info.Type.Enum(), info.From)
 }
 
 // IsFrozen - can't be merged to bigger files
@@ -516,10 +515,14 @@ func (c Cfg) MergeLimit(t snaptype.Enum, fromBlock uint64) uint64 {
 	// Caplin entries are skipped below and no core entry can match a caplin enum, so the
 	// scan is a no-op for these types — and IsFrozen calls this per segment opened.
 	if snaptype.IsCaplinType(t) {
-		if t == snaptype.CaplinEnums.BeaconBlocks {
+		switch {
+		case t == snaptype.CaplinEnums.BeaconBlocks:
 			return snaptype.Erigon2MergeLimit
+		case snaptype.IsCaplinState(t):
+			return snaptype.CaplinStateMergeLimit
+		default:
+			return snaptype.CaplinMergeLimit
 		}
-		return snaptype.CaplinMergeLimit
 	}
 
 	hasType := t == snaptype.MinCoreEnum
@@ -573,15 +576,18 @@ func MergeLimitFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) uint6
 	return cfg.MergeLimit(snapType, fromBlock)
 }
 
-var oldMergeSteps = append([]uint64{snaptype.Erigon2OldMergeLimit}, snaptype.MergeSteps...)
+var (
+	oldMergeSteps         = append([]uint64{snaptype.Erigon2OldMergeLimit}, snaptype.MergeSteps...)
+	caplinStateMergeSteps = []uint64{snaptype.CaplinStateMergeLimit}
+)
 
 func MergeStepsFromCfg(cfg *Cfg, snapType snaptype.Enum, fromBlock uint64) []uint64 {
-	mergeLimit := MergeLimitFromCfg(cfg, snapType, fromBlock)
-
-	if mergeLimit == snaptype.Erigon2OldMergeLimit {
+	if snaptype.IsCaplinState(snapType) {
+		return caplinStateMergeSteps
+	}
+	if MergeLimitFromCfg(cfg, snapType, fromBlock) == snaptype.Erigon2OldMergeLimit {
 		return oldMergeSteps
 	}
-
 	return snaptype.MergeSteps
 }
 

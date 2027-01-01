@@ -819,19 +819,95 @@ func TestSyncSnapshotsRefusesMixedCommitmentHistory(t *testing.T) {
 	t.Cleanup(func() { *cfg = previous })
 	cfg.Local = false
 	cfg.Preverified.Items = nil
-	for _, name := range []string{"domain/v2.2-commitment.0-16.kv", "domain/v2.0-accounts.0-16.kv", "history/v2.0-commitment.0-16.v", "history/v3.0-commitment.0-16.v", "accessor/v2.0-commitment.0-16.vi"} {
+	for _, name := range []string{"erigondb.toml", "domain/v2.2-commitment.0-16.kv", "domain/v2.0-accounts.0-16.kv", "history/v2.0-commitment.0-16.v", "history/v3.0-commitment.0-16.v", "accessor/v2.0-commitment.0-16.vi"} {
 		cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
 	}
-	for _, keep := range []bool{true, false} {
-		t.Run(fmt.Sprintf("commitment history=%t", keep), func(t *testing.T) {
+	prunedCommitment := prune.ArchiveMode
+	prunedCommitment.CommitmentHistory = prune.Distance(100_000)
+	for _, tc := range []struct {
+		name    string
+		headers bool
+		mode    prune.Mode
+		keep    bool
+		refuse  bool
+	}{
+		{name: "state with history", mode: prune.ArchiveMode, keep: true, refuse: true},
+		{name: "state without history", mode: prune.ArchiveMode},
+		{name: "headers with history", headers: true, mode: prune.ArchiveMode, keep: true, refuse: true},
+		{name: "headers without history", headers: true, mode: prune.ArchiveMode},
+		{name: "headers before history pruning", headers: true, mode: prune.FullMode, keep: true},
+		{name: "headers before commitment pruning", headers: true, mode: prunedCommitment, keep: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Cleanup(statecfg.SetCommitmentV3(false))
-			err := SyncSnapshots(t.Context(), "test", "test", false, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, &requestListDownloader{}, ethconfig.Sync{KeepExecutionProofs: keep}, 16, datadir.New(t.TempDir()))
-			if !keep {
+			downloader := &requestListDownloader{}
+			err := SyncSnapshots(t.Context(), "test", "test", tc.headers, clparams.CaplinRetention{}, BlobRetention{}, tc.mode, nil, &requestListBlockReader{}, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{KeepExecutionProofs: tc.keep}, 16, datadir.New(t.TempDir()))
+			if !tc.refuse {
 				require.NoError(t, err)
+				require.Contains(t, downloader.names, "erigondb.toml")
 				return
 			}
 			require.ErrorContains(t, err, "both v2 and v3 commitment history")
 			require.ErrorContains(t, err, "delete the chaindata folder and restart without `--prune.include-commitment-history`")
+			require.Empty(t, downloader.names)
+		})
+	}
+}
+
+func TestSyncSnapshotsChecksCommitmentBeforeHeaders(t *testing.T) {
+	cfg, ok := snapcfg.KnownCfg(networkname.Mainnet)
+	require.True(t, ok)
+	previous := *cfg
+	t.Cleanup(func() { *cfg = previous })
+	cfg.Local = false
+	for _, tc := range []struct {
+		name      string
+		v3        bool
+		disableE3 bool
+		toBlock   uint64
+		converted bool
+		extra     string
+		v3File    bool
+		refuse    string
+	}{
+		{name: "legacy manifest", v3: true, refuse: "no v3 commitment"},
+		{name: "code above converted tip", v3: true, converted: true, extra: "domain/v2.0-code.16-32.kv", refuse: "no v3 commitment"},
+		{name: "unused receipt cache", v3: true, converted: true, extra: "domain/v2.0-rcache.16-32.kv"},
+		{name: "state disabled", v3: true, disableE3: true},
+		{name: "need headers for the step limit", v3: true, toBlock: 42},
+		{name: "local conversion", v3: true, converted: true},
+		{name: "legacy trie"},
+		{name: "v3 manifest", v3File: true, refuse: "no matching legacy commitment for domain/v2.0-accounts.0-16.kv"},
+		{name: "v3 manifest with state disabled", v3File: true, disableE3: true},
+		{name: "v3 manifest with step limit", v3File: true, toBlock: 42},
+		{name: "v3 trie", v3File: true, v3: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(statecfg.SetCommitmentV3(tc.v3))
+			cfg.Preverified.Items = nil
+			commitment := "domain/v2.2-commitment.0-16.kv"
+			if tc.v3File {
+				commitment = "domain/v3.0-commitment.0-16.kv"
+			}
+			for _, name := range []string{"erigondb.toml", commitment, "domain/v2.0-accounts.0-16.kv", tc.extra} {
+				if name != "" {
+					cfg.Preverified.Items = append(cfg.Preverified.Items, snapcfg.PreverifiedItem{Name: name, Hash: strings.Repeat("0", 40)})
+				}
+			}
+			dirs := datadir.New(t.TempDir())
+			if tc.converted {
+				require.NoError(t, os.WriteFile(filepath.Join(dirs.SnapDomain, "v3.0-commitment.0-16.kv"), nil, 0o644))
+			}
+			downloader := &requestListDownloader{}
+			reader := &requestListBlockReader{freezing: ethconfig.BlocksFreezing{DisableDownloadE3: tc.disableE3}}
+			err := SyncSnapshots(t.Context(), "test", "header-chain", true, clparams.CaplinRetention{}, BlobRetention{}, prune.ArchiveMode, nil, reader, &chain.Config{ChainName: networkname.Mainnet}, downloader, ethconfig.Sync{SnapshotDownloadToBlock: tc.toBlock}, 16, dirs)
+			if tc.refuse != "" {
+				require.ErrorContains(t, err, tc.refuse)
+				require.Empty(t, downloader.names)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"erigondb.toml"}, downloader.names)
 		})
 	}
 }
@@ -876,6 +952,7 @@ func TestSyncSnapshotsCommitmentV3StateTip(t *testing.T) {
 		{name: "v3 on a datadir with a gap in its converted commitment", v3: true, localFiles: []string{"v3.0-commitment.0-16.kv", "v3.0-commitment.32-48.kv"}, wantFile: ".16-32."},
 		{name: "v3 off legacy only"},
 		{name: "v3 off with a v3-only range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v2.0-accounts.32-48.kv"}, wantFile: ".32-48."},
+		{name: "v3 off with an overlapping legacy file", extraFiles: []string{"domain/v2.2-commitment.32-64.kv", "domain/v3.0-commitment.32-48.kv", "domain/v3.0-commitment.48-64.kv", "domain/v2.0-accounts.32-48.kv"}, wantFile: "no matching legacy commitment for domain/v2.0-accounts.32-48.kv"},
 		{name: "v3 off with a v3-only range below a legacy range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v2.0-accounts.32-48.kv", "domain/v2.2-commitment.48-64.kv", "domain/v2.0-accounts.48-64.kv"}, wantFile: ".32-48."},
 		{name: "v3 off with v3 commitment split across one accounts range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v3.0-commitment.48-64.kv", "domain/v2.0-accounts.32-64.kv"}, wantFile: ".32-64."},
 		{name: "v3 off with v3 commitment split across one accounts range below a legacy range", extraFiles: []string{"domain/v3.0-commitment.32-48.kv", "domain/v3.0-commitment.48-64.kv", "domain/v2.0-accounts.32-64.kv", "domain/v2.2-commitment.64-80.kv", "domain/v2.0-accounts.64-80.kv"}, wantFile: ".32-64."},
