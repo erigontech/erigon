@@ -3145,7 +3145,7 @@ func (be *blockExecutor) staleReadSet(txIdx int, rs state.ReadSet) (stale bool, 
 // failure. It does NOT use the contiguous VersionTooEarly gate (inherently in-order,
 // would block every out-of-order tx); read stability for base reads is instead
 // enforced by the write-change re-validation in nextResult.
-var occTailValidate = dbg.EnvBool("OCC_TAIL_VALIDATE", true)
+var occTailValidate, occTailIndex = dbg.EnvBool("OCC_TAIL_VALIDATE", true), dbg.EnvBool("OCC_TAIL_INDEX", true)
 
 func (be *blockExecutor) runDepOrderValidation(pe *parallelExecutor, applyTx kv.TemporalTx, stateReader *state.StateReader) (*blockResult, error) {
 	// Run to a fixpoint: advancing the frontier at the end of a pass can unblock more
@@ -3251,10 +3251,12 @@ func (be *blockExecutor) nextResult(ctx context.Context, pe *parallelExecutor, r
 	txVersion := res.Version()
 
 	be.blockIO.RecordReads(txVersion, res.TxIn)
-	be.indexReads(tx, res.TxIn)
-	// This tx's writes just published; flag any successor that already read one of
-	// its cells for finalize-boundary re-validation.
-	be.markReadersDirty(tx, res.TxOut)
+	if occTailIndex {
+		be.indexReads(tx, res.TxIn)
+		// This tx's writes just published; flag any successor that already read one of
+		// its cells for finalize-boundary re-validation.
+		be.markReadersDirty(tx, res.TxOut)
+	}
 
 	if res.Version().Incarnation == 0 {
 		be.blockIO.RecordWrites(txVersion, res.TxOut)
