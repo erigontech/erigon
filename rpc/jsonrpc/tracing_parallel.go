@@ -17,6 +17,7 @@
 package jsonrpc
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"runtime"
@@ -65,16 +66,16 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			s := jsonstream.Get(txnOut)
 			defer jsonstream.Put(s)
 			defer func() {
-				// Once a part is out, the object must end, also after a panic.
-				if txnOut.started {
-					_ = s.ClosePending(0)
-					_ = s.Flush()
-					txnOut.finish()
+				// After a failure, also a panic, the object must still end if the writer may have sent a part of it.
+				if txnOut.finished || !txnOut.started || txnOut.discard() {
+					return
 				}
+				_ = s.ClosePending(0)
+				_ = s.Flush()
+				txnOut.finish()
 			}()
 			usages[txnIndex], err = api.writeTxnTrace(transactions.WithPausableTimeout(ctx, &txnOut.timeout), s, block, txnIndex, ts, blockCtx, rules, signer, config, chainConfig, nil, nil)
-			// A timed-out transaction ends the block trace. Its object, like that of a cancelled one, would only
-			// say so: the part still in s is written only when the client already has the start of the object.
+			// A timed-out transaction ends the block trace, so its object, like that of a cancelled one, is not needed.
 			if errors.Is(err, transactions.ErrTraceTimeout) {
 				return err
 			}
@@ -84,7 +85,12 @@ func (api *DebugAPIImpl) traceBlockParallel(ctx context.Context, tx kv.TemporalT
 			if err := ts.StateReadError(); err != nil {
 				return err
 			}
-			return s.Flush()
+			if err := s.Flush(); err != nil {
+				// The writer also leaves on a cancellation, which is then the error to report.
+				return cmp.Or(ctx.Err(), err)
+			}
+			txnOut.finish()
+			return nil
 		}, nil
 	})
 	if err != nil {

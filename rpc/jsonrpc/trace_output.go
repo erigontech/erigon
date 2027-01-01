@@ -166,6 +166,25 @@ func (t *txnTraceOutput) takeWaitingSlot() (bool, error) {
 	}
 }
 
+// discard drops the queued output of a failed transaction, as if it never started. It does nothing and
+// returns false once the turn has come: the writer may have sent a part already.
+func (t *txnTraceOutput) discard() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	select {
+	case <-t.turn:
+		return false
+	default:
+	}
+	releaseTraceChunks(t.chunks)
+	t.chunks = nil
+	select {
+	case <-t.ready:
+	default:
+	}
+	return true
+}
+
 func (t *txnTraceOutput) finish() {
 	t.mu.Lock()
 	t.finished = true
@@ -191,7 +210,9 @@ func (t *txnTraceOutput) take() (chunks []traceChunk, finished bool) {
 // written in block order. It returns false when the replay failed before the value started.
 func (o *blockTraceOutput) writeTxn(ctx context.Context, txnIndex int, stream *jsonstream.Stream) bool {
 	t := &o.txns[txnIndex]
+	t.mu.Lock()
 	close(t.turn)
+	t.mu.Unlock()
 	select {
 	case <-t.ready:
 	case <-ctx.Done():

@@ -60,23 +60,26 @@ func withReplayCPUs(t *testing.T, n int) {
 }
 
 // requireSameTraceOnAnyCores traces block 1 with one core and with 16 cores and requires
-// the same bytes, which it returns.
-func requireSameTraceOnAnyCores(t *testing.T, m *execmoduletester.ExecModuleTester, config func() *tracersConfig.TraceConfig) string {
-	api := newDebugApiForTest(m)
-	trace := func(cpus int) string {
+// the same bytes, which it returns. parallel tells which path the 16 cores must take.
+func requireSameTraceOnAnyCores(t *testing.T, m *execmoduletester.ExecModuleTester, parallel bool, config func() *tracersConfig.TraceConfig) string {
+	trace := func(cpus int, parallel bool) string {
 		withReplayCPUs(t, cpus)
+		db := newOpenTxCountingDB(t, m.DB)
+		api := newDebugApiForTest(m)
+		api.db = db
 		var buf bytes.Buffer
 		stream := jsonstream.New(&buf)
 		ctx, cancel := context.WithTimeout(m.Ctx, time.Minute)
 		defer cancel()
 		require.NoError(t, api.TraceBlockByNumber(ctx, rpc.BlockNumber(1), config(), stream))
 		require.NoError(t, stream.Flush())
+		require.Equal(t, parallel, len(db.txs) > 1, "cpus=%d: only replay workers open more read txs", cpus)
 		return buf.String()
 	}
-	sequential := trace(1)
-	parallel := trace(16)
-	require.Equal(t, sequential, parallel)
-	return parallel
+	want := trace(1, false)
+	got := trace(16, parallel)
+	require.Equal(t, want, got)
+	return got
 }
 
 // withWaitingTraceSlots gives this test n waiting slots of its own. In a synctest bubble it must be called inside it:
@@ -116,7 +119,7 @@ func TestTraceBlockParallelMatchesSequential(t *testing.T) {
 	}
 	for name, config := range configs {
 		t.Run(name, func(t *testing.T) {
-			requireSameTraceOnAnyCores(t, m, config)
+			requireSameTraceOnAnyCores(t, m, true, config)
 		})
 	}
 }
@@ -176,7 +179,7 @@ func TestTraceBlockParallelKeepsCarriedState(t *testing.T) {
 	}
 	for name, config := range configs {
 		t.Run(name, func(t *testing.T) {
-			requireSameTraceOnAnyCores(t, m, config)
+			requireSameTraceOnAnyCores(t, m, false, config)
 		})
 	}
 }
@@ -210,11 +213,7 @@ func TestTraceBlockParallelMatchesSequentialBeyondWindow(t *testing.T) {
 	m := createManyTxnsTestModule(t)
 	withReplayCPUs(t, 16)
 	require.Less(t, 2*debugTraceBlockWorkers(12), 12, "the window must be smaller than the block")
-	requireSameTraceOnAnyCores(t, m, withLogCallTracer)
-}
-
-func TestStructLoggerTracesTxnsInParallel(t *testing.T) {
-	require.True(t, canTraceTxnsInParallel(&tracersConfig.TraceConfig{}))
+	requireSameTraceOnAnyCores(t, m, true, withLogCallTracer)
 }
 
 // createCallsTestModule builds a one-block chain with one transaction per input, each a call to code.
@@ -264,18 +263,13 @@ func createLargeTraceTestModule(t *testing.T) (*execmoduletester.ExecModuleTeste
 	return createCallsTestModule(t, loop, inputs...)
 }
 
-func TestTraceBlockParallelMatchesSequentialOnLargeTraces(t *testing.T) {
-	m, _ := createLargeTraceTestModule(t)
-	requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig { return nil })
-}
-
 func TestTraceBlockParallelMatchesSequentialOnMemoryAndReturnData(t *testing.T) {
 	const identity = 4
 	code := program.New().Push(0).Op(vm.CALLDATALOAD).Push(0).Op(vm.MSTORE).
 		Call(nil, common.BytesToAddress([]byte{identity}), 0, 0, 32, 32, 32).Op(vm.POP).Return(0, 64).Bytes()
 	first, second := common.Hash{0x11, 31: 0x11}, common.Hash{0x22, 31: 0x22}
 	m, _ := createCallsTestModule(t, code, first[:], second[:])
-	got := requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig {
+	got := requireSameTraceOnAnyCores(t, m, true, func() *tracersConfig.TraceConfig {
 		return &tracersConfig.TraceConfig{LogConfig: &logger.LogConfig{EnableMemory: true, EnableReturnData: true}}
 	})
 	var traces []struct {
@@ -337,13 +331,13 @@ func TestTraceBlockReturnsReadError(t *testing.T) {
 	}{{kv.StorageDomain, 1}, {kv.StorageDomain, 16}, {kv.ReceiptDomain, 16}} {
 		withReplayCPUs(t, tc.cpus)
 		for name, config := range map[string]*tracersConfig.TraceConfig{"struct logger": nil, callTracer: {Tracer: &callTracer}} {
-			db := &openTxCountingDB{TemporalRoDB: m.DB, beforeHistoryRead: func(name kv.Domain, _ uint64) error {
+			db := newOpenTxCountingDB(t, m.DB)
+			db.beforeHistoryRead = func(name kv.Domain, _ uint64) error {
 				if name == tc.domain {
 					return errRead
 				}
 				return nil
-			}}
-			db.left.Store(100)
+			}
 			api := newDebugApiForTest(m)
 			api.db = db
 			err := api.TraceBlockByNumber(m.Ctx, rpc.BlockNumber(1), config, jsonstream.New(io.Discard))
@@ -361,8 +355,7 @@ func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 	for _, tc := range []struct{ cpus, slots, txnIndex int }{{1, 1, 11}, {16, 1, 11}, {16, 256, 1}} {
 		withReplayCPUs(t, tc.cpus)
 		goneAt := []byte(block.Transactions()[tc.txnIndex].Hash().Hex())
-		db := &openTxCountingDB{TemporalRoDB: m.DB}
-		db.left.Store(100)
+		db := newOpenTxCountingDB(t, m.DB)
 		api := newDebugApiForTest(m)
 		api.db = db
 		synctest.Test(t, func(t *testing.T) {
@@ -384,13 +377,17 @@ func TestTraceBlockStopsWhenClientIsGone(t *testing.T) {
 // request must still get its whole trace.
 func TestTraceBlockParallelSharesWaitingSlots(t *testing.T) {
 	m, _ := createLargeTraceTestModule(t)
-	want := requireSameTraceOnAnyCores(t, m, func() *tracersConfig.TraceConfig { return nil })
+	want := requireSameTraceOnAnyCores(t, m, true, func() *tracersConfig.TraceConfig { return nil })
 	api := newDebugApiForTest(m)
 	const slots = 4
 	synctest.Test(t, func(t *testing.T) {
 		withWaitingTraceSlots(t, slots)
 		resume := make(chan struct{})
 		var stalled sync.WaitGroup
+		defer func() {
+			close(resume)
+			stalled.Wait()
+		}()
 		for range 3 {
 			stalled.Go(func() {
 				stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
@@ -408,8 +405,6 @@ func TestTraceBlockParallelSharesWaitingSlots(t *testing.T) {
 		require.NoError(t, api.TraceBlockByNumber(t.Context(), rpc.BlockNumber(1), nil, stream))
 		require.NoError(t, stream.Flush())
 		require.True(t, want == got.String())
-		close(resume)
-		stalled.Wait()
 	})
 }
 
@@ -482,7 +477,8 @@ func TestTraceBlockParallelCancelInLastTransaction(t *testing.T) {
 	defer cancel()
 	lastWritten := make(chan struct{})
 	markWritten := sync.OnceFunc(func() { close(lastWritten) })
-	db := &openTxCountingDB{TemporalRoDB: m.DB, beforeHistoryRead: func(name kv.Domain, txNum uint64) error {
+	db := newOpenTxCountingDB(t, m.DB)
+	db.beforeHistoryRead = func(name kv.Domain, txNum uint64) error {
 		if name == kv.StorageDomain && txNum == lastTxNum {
 			select {
 			case <-lastWritten:
@@ -492,8 +488,7 @@ func TestTraceBlockParallelCancelInLastTransaction(t *testing.T) {
 			cancel()
 		}
 		return nil
-	}}
-	db.left.Store(100)
+	}
 	api.db = db
 	var got bytes.Buffer
 	stream := jsonstream.New(writerFunc(func(p []byte) (int, error) {
@@ -539,4 +534,35 @@ func TestTraceBlockParallelPanicKeepsValidJSON(t *testing.T) {
 			require.Equal(t, partWritten, len(traces) > 0)
 		})
 	}
+}
+
+// TestTraceBlockParallelFailureDoesNotWaitForTurn fails the second transaction when its queued output holds every
+// waiting slot and the first one still runs: it must end at once and give the slots back.
+func TestTraceBlockParallelFailureDoesNotWaitForTurn(t *testing.T) {
+	m := createClearSlotTestModule(t)
+	withReplayCPUs(t, 16)
+	useOpcodeCounter()
+	counter := "opcodeCounter"
+	synctest.Test(t, func(t *testing.T) {
+		const slots = 1
+		withWaitingTraceSlots(t, slots)
+		queued, held := 0, -1
+		ctx := withTraceResult(t.Context(), func(txnIndex int, s *jsonstream.Stream) {
+			if txnIndex == 0 {
+				synctest.Wait()
+				held = len(waitingTraceSlots)
+				s.WriteNil()
+				return
+			}
+			s.WriteString(strings.Repeat("a", jsonstream.FlushThreshold))
+			assert.NoError(t, s.Flush())
+			queued = len(waitingTraceSlots)
+			s.WriteString("b")
+			panic("test crash")
+		})
+		err := newDebugApiForTest(m).TraceBlockByNumber(ctx, rpc.BlockNumber(1), &tracersConfig.TraceConfig{Tracer: &counter}, jsonstream.New(io.Discard))
+		require.ErrorIs(t, err, errReplayWorkerPanic)
+		require.Equal(t, slots, queued)
+		require.Zero(t, held)
+	})
 }

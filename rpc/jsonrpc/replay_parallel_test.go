@@ -514,6 +514,14 @@ type openTxCountingDB struct {
 	beforeHistoryRead func(name kv.Domain, txNum uint64) error
 }
 
+// newOpenTxCountingDB wraps db without a tight tx limit, and rolls back leaked txs at the end of the test.
+func newOpenTxCountingDB(t *testing.T, db kv.TemporalRoDB) *openTxCountingDB {
+	counting := &openTxCountingDB{TemporalRoDB: db}
+	counting.left.Store(100)
+	t.Cleanup(counting.rollbackLeaked)
+	return counting
+}
+
 // rollbackLeaked rolls back the txs left open, so a failing test can still close the db.
 func (db *openTxCountingDB) rollbackLeaked() {
 	db.mu.Lock()

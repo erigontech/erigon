@@ -94,6 +94,10 @@ func (t *PausableTimeout) Resume() {
 		return
 	}
 	t.resumed = time.Now()
+	if t.timer != nil {
+		t.timer.Reset(t.left)
+		return
+	}
 	t.timer = time.AfterFunc(t.left, func() { t.cancel(context.DeadlineExceeded) })
 }
 

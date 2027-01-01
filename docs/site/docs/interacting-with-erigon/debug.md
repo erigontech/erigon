@@ -437,7 +437,7 @@ In a frame transaction (EIP-8141), only the root has `regularGasUsed`, and only 
 * An unknown block returns an error. A block hash that is known but not canonical returns `-32603`.
 * The genesis block cannot be traced: `genesis is not traceable`.
 * A block that is not executed yet returns `block N is not executed (last executed: M)`.
-* In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`. A transaction that reaches the trace timeout does: the request fails with `execution timeout`.
+* In `debug_traceBlockByNumber` and `debug_traceBlockByHash`, a transaction whose trace fails does not stop the block: its entry carries `error` instead of `result`, or next to a partial `result` if the tracer had already started to write it. A transaction that reaches the trace timeout does: the request fails with `execution timeout`.
 
 ### debug\_traceBlock
 
