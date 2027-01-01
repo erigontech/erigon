@@ -1912,6 +1912,7 @@ func TestForwardBeaconDownloaderNoProgressRestartsOverlap(t *testing.T) {
 }
 
 func TestForwardBeaconDownloaderMissingFirstEnvelopeRestartsOverlap(t *testing.T) {
+	fastForwardRequests(t)
 	const frontier = uint64(100)
 	overlap1 := makeGloasBlock(frontier-2, hash(0x91), common.Hash{})
 	overlap2 := makeGloasBlock(frontier-1, hash(0x92), common.Hash{})

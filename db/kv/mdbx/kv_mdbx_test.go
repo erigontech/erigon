@@ -1598,7 +1598,7 @@ func TestDeferredSyncLeavesATipSizedCommitUnsynced(t *testing.T) {
 }
 
 func TestDeferredSyncBoundsAWriterThatNeverReleasesTheLock(t *testing.T) {
-	period := time.Second
+	period := 100 * time.Millisecond
 	db := mdbx.New(dbcfg.TemporaryDB, log.Root()).Path(t.TempDir()).SafeNoSync().PollerSyncPeriod(time.Hour).SyncInCommitIfUnsyncedFor(period).
 		WithTableCfg(func(kv.TableCfg) kv.TableCfg { return kv.ChaindataTablesCfg }).MustOpen()
 	t.Cleanup(db.Close)
