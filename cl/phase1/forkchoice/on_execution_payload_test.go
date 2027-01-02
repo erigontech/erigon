@@ -1060,10 +1060,18 @@ func TestCutOffBlockHidesGossipEnvelope(t *testing.T) {
 					Payload:         &cltypes.Eth1Block{BlockHash: root, ParentHash: v.graph.blocks[root].Block.Body.GetSignedExecutionPayloadBid().Message.ParentBlockHash},
 				}})
 			}
-			requireGossipEnvelope(t, v.store, childRoot, true)
-			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
+			full, ok := v.store.GetGossipEnvelope(childRoot)
+			require.True(t, ok)
+			empty, ok := v.store.GetGossipEnvelope(emptyChildRoot)
+			require.True(t, ok)
 
 			tc.cutOff(v, parentRoot, childRoot)
+
+			deadline := time.Now()
+			v.store.RecordKnownEnvelopeArrival(full, deadline.Add(-time.Millisecond))
+			v.store.RecordKnownEnvelopeArrival(empty, deadline.Add(-time.Millisecond))
+			require.False(t, v.store.ExecutionPayloadReceivedBefore(childRoot, deadline))
+			require.True(t, v.store.ExecutionPayloadReceivedBefore(emptyChildRoot, deadline))
 
 			requireGossipEnvelope(t, v.store, childRoot, false)
 			requireGossipEnvelope(t, v.store, emptyChildRoot, true)
@@ -6759,36 +6767,28 @@ func TestValidatedReceiptRechecksUnderLock(t *testing.T) {
 		checked = true
 		if f.mu.TryLock() {
 			f.mu.Unlock()
-			t.Fatal("validation and receipt must share the fork-choice lock")
+			t.Error("validation must hold the fork-choice lock")
 		}
 	}}
 	deadline := time.Now()
-	f.RecordValidatedEnvelopeArrival(env, deadline)
+	done := make(chan struct{})
+	func() {
+		f.executionPayloadFirstSeenMu.Lock()
+		defer f.executionPayloadFirstSeenMu.Unlock()
+		go func() {
+			defer close(done)
+			f.RecordValidatedEnvelopeArrival(env, deadline)
+		}()
+		requireGoroutineBlockedIn(t, "RecordValidatedEnvelopeArrival", "recordExecutionPayloadArrival", "sync.Mutex.Lock")
+		if f.mu.TryLock() {
+			f.mu.Unlock()
+			t.Error("the receipt write must still hold the fork-choice lock")
+		}
+	}()
+	<-done
 	require.True(t, checked)
 	f.payloadStatusByRoot.Add(root, execution_client.PayloadStatusInvalidated)
 	f.RecordValidatedEnvelopeArrival(env, deadline.Add(-time.Millisecond))
 	require.False(t, f.ExecutionPayloadReceivedBefore(root, deadline))
 	require.True(t, f.ExecutionPayloadReceivedBefore(root, deadline.Add(time.Millisecond)))
-}
-
-func TestReceiptRejectsFullParent(t *testing.T) {
-	parent, child := common.Hash{1}, common.Hash{2}
-	for _, full := range []bool{false, true} {
-		f := newPayloadVoteTestStore(t, parent, true, false)
-		graph := newOptimisticTestGraph(f)
-		graph.addBlock(parent, &cltypes.Eth1Block{BlockHash: common.Hash{11}, ParentHash: common.Hash{10}})
-		env := validIngressEnvelope(f.beaconCfg, child)
-		payload := env.Message.Payload
-		payload.BlockHash = common.Hash{12}
-		payload.ParentHash = common.Hash{10}
-		if full {
-			payload.ParentHash = common.Hash{11}
-		}
-		graph.addBlock(child, payload).Block.ParentRoot = parent
-		graph.rejectedEnvelopes[parent] = true
-		require.Equal(t, full, f.cutOffByInvalidation(child))
-		deadline := time.Now()
-		f.RecordKnownEnvelopeArrival(env, deadline.Add(-time.Millisecond))
-		require.Equal(t, !full, f.ExecutionPayloadReceivedBefore(child, deadline))
-	}
 }

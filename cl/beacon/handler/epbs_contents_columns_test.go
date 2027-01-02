@@ -50,6 +50,7 @@ import (
 	"github.com/erigontech/erigon/common/log/v3"
 	"github.com/erigontech/erigon/db/kv/dbcfg"
 	"github.com/erigontech/erigon/db/kv/mdbx/mdbxtest"
+	"github.com/erigontech/erigon/execution/types"
 )
 
 type contentsEventKind string
@@ -178,6 +179,11 @@ func forkDigestOfEpoch(epoch uint64) common.Bytes4 {
 // slot is 0.
 func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envelopeContentsFixture {
 	t.Helper()
+	return newEnvelopeContentsFixtureWithTx(t, slot, blobCount, false)
+}
+
+func newEnvelopeContentsFixtureWithTx(t *testing.T, slot uint64, blobCount int, matchingTx bool) *envelopeContentsFixture {
+	t.Helper()
 	ctrl := gomock.NewController(t)
 	config := clparams.MainnetBeaconConfig
 	config.AltairForkEpoch, config.BellatrixForkEpoch = 1, 1
@@ -297,6 +303,18 @@ func newEnvelopeContentsFixture(t *testing.T, slot uint64, blobCount int) *envel
 		commitment := b.commitment
 		bid.BlobKzgCommitments.Append(&commitment)
 		bundles[i] = bundleOf(b)
+	}
+	if matchingTx {
+		bid.GasLimit = 30_000_000
+		payload.GasLimit = bid.GasLimit
+		tx := &types.BlobTx{DynamicFeeTransaction: types.DynamicFeeTransaction{CommonTx: types.CommonTx{GasLimit: 21000, To: &common.Address{1}}}, BlobVersionedHashes: bid.VersionedHashes()}
+		raw, err := types.MarshalTransactionsBinary(types.Transactions{tx})
+		require.NoError(t, err)
+		payload.Transactions = solid.NewProgressiveTransactionsSSZFromTransactions(raw)
+		requestsHash := cltypes.ComputeExecutionRequestHash(cltypes.GetExecutionRequestsList(cfg, executionRequests))
+		payload.BlockHash, err = payload.ComputeBlockHash(&block.Block.ParentRoot, requestsHash, nil)
+		require.NoError(t, err)
+		bid.BlockHash = payload.BlockHash
 	}
 	_, ok := handler.pendingBuilderPayloads.Add(slot, bid, &selfBuildPayload{Payload: payload, ExecutionRequests: executionRequests, BlobBundles: bundles})
 	require.True(t, ok)
