@@ -1529,7 +1529,7 @@ func (s *Ethereum) Start() error {
 }
 
 // Stop implements node.Service, terminating all internal goroutines used by the
-// Ethereum protocol. New also calls it on a half-built Ethereum.
+// Ethereum protocol. Any part may be nil.
 func (s *Ethereum) Stop() error {
 	s.caplinMu.Lock()
 	// Stop all the peer-related stuff first.

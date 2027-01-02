@@ -509,8 +509,6 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 				return nil
 			})
 		}
-		onNewSnapshot()
-		opened = append(opened, func() { _ = wg.Wait() })
 
 		stateCache = kvcache.NewSnapshotBatchCache()
 	}
@@ -578,6 +576,7 @@ func RemoteServices(ctx context.Context, cfg *httpcfg.HttpCfg, logger log.Logger
 		engine = remoteCE
 	}
 
+	onNewSnapshot()
 	subscribeToStateChangesLoop(ctx, remoteKvClient, stateCache)
 
 	go func() {
