@@ -140,7 +140,8 @@ func (api *DebugAPIImpl) GetRawBlockAccessList(ctx context.Context, numberOrHash
 }
 
 // SetHead implements debug_setHead. Rewinds the local chain to the specified block number.
-func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) error {
+func (api *DebugAPIImpl) SetHead(ctx context.Context, number hexutil.Uint64) (err error) {
+	defer func() { err = wrapPrunedHistory(err) }()
 	blockNum := number.Uint64()
 
 	tx, err := api.db.BeginTemporalRo(ctx)
