@@ -151,7 +151,7 @@ func TestSubscriptionsRequireFiltersAndNotifier(t *testing.T) {
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 
 	apis := map[string]*APIImpl{
 		"withFilters": newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil),
@@ -182,7 +182,7 @@ func TestNewFilters(t *testing.T) {
 	}
 	assert := assert.New(t)
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
@@ -218,7 +218,7 @@ func TestGetFilterLogsReturnsHistoricalLogs(t *testing.T) {
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
 	crit := filters.FilterCriteria{FromBlock: big.NewInt(10), ToBlock: big.NewInt(10)}
 
@@ -247,7 +247,7 @@ func TestGetFilterLogsDoesNotConsumeFilterChanges(t *testing.T) {
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
 	crit := filters.FilterCriteria{FromBlock: big.NewInt(10), ToBlock: big.NewInt(10)}
 
@@ -276,7 +276,7 @@ func TestGetFilterLogsReturnsInvalidParamsWhenStoredRangeExceedsLimit(t *testing
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	base := NewBaseApi(ff, stateCache, m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{
 		Dirs:            m.Dirs,
 		BlockRangeLimit: 1,
@@ -303,7 +303,7 @@ func TestGetFilterLogsAppliesLogQueryLimitAtPollTime(t *testing.T) {
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 
 	tests := []struct {
 		name       string
@@ -366,7 +366,7 @@ func TestGetFilterLogsDoesNotKeepFilterAlive(t *testing.T) {
 	config := rpchelper.DefaultFiltersConfig
 	config.RpcSubscriptionFiltersTimeout = 100 * time.Millisecond
 	ff := rpchelper.New(ctx, config, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
 	filterID, err := api.NewFilter(ctx, filters.FilterCriteria{
 		FromBlock: big.NewInt(10),
@@ -448,7 +448,7 @@ func TestBlockFilterGetFilterChangesInitiallyEmpty(t *testing.T) {
 	assert := assert.New(t)
 
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
@@ -476,7 +476,7 @@ func TestCompositeFiltersGetFilterChangesInitiallyEmpty(t *testing.T) {
 	assert := assert.New(t)
 
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
@@ -534,7 +534,7 @@ func TestPendingTxsFilterChangesReturnsAllBatches(t *testing.T) {
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, stateCache, m), m.DB, nil, nil)
 
 	ptf, err := api.NewPendingTransactionFilter(ctx)
@@ -572,7 +572,7 @@ func TestGetFilterChangesReturnsFilterNotFoundForUnknownID(t *testing.T) {
 	assert := assert.New(t)
 
 	m, _, _ := rpcdaemontest.CreateTestExecModule(t)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, execmoduletester.New(t))
 	mining := txpoolproto.NewMiningClient(conn)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, mining, func() {}, m.Log, nil)
@@ -588,7 +588,7 @@ func TestEthSubscribeTransactionReceiptsWithoutFilter(t *testing.T) {
 	m := execmoduletester.New(t)
 	ctx, conn := rpcdaemontest.CreateTestGrpcConn(t, m)
 	ff := rpchelper.New(ctx, rpchelper.DefaultFiltersConfig, nil, nil, txpoolproto.NewMiningClient(conn), func() {}, m.Log, nil)
-	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m), m.DB, nil, nil)
+	api := newEthApiForTest(newBaseApiWithFiltersForTest(ff, kvcache.NewSnapshotBatchCache(), m), m.DB, nil, nil)
 
 	server := rpc.NewServer(50, false, false, true, m.Log, 100)
 	require.NoError(t, server.RegisterName("eth", api))

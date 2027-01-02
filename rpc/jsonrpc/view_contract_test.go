@@ -81,7 +81,7 @@ func pendingTestAPIs(t *testing.T, withPending bool) (*APIImpl, *execmoduleteste
 		require.NotNil(t, ff.LastPendingBlock())
 	}
 
-	base := NewBaseApi(ff, kvcache.New(kvcache.DefaultCoherentConfig), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	base := NewBaseApi(ff, kvcache.NewSnapshotBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	return newEthApiForTest(base, m.DB, nil, nil), m, pendingNum
 }
 

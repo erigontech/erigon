@@ -221,7 +221,7 @@ func newPublishedOverlayTestBase(t *testing.T, m *execmoduletester.ExecModuleTes
 	events.PublishOverlay(doms)
 	t.Cleanup(func() { events.PublishOverlay(nil) })
 	ff := rpchelper.New(m.Ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, events)
-	stateCache := kvcache.New(kvcache.DefaultCoherentConfig)
+	stateCache := kvcache.NewSnapshotBatchCache()
 	return newBaseApiWithFiltersForTest(ff, stateCache, m), doms, events, overlayRoTx
 }
 
@@ -713,7 +713,7 @@ func newRemoteModeTestAPI(t *testing.T) (*BaseAPI, *execmoduletester.ExecModuleT
 	m := execmoduletester.New(t)
 	c := insertOverlayRaceChain(t, m)
 	ff := rpchelper.New(m.Ctx, rpchelper.DefaultFiltersConfig, nil, nil, nil, func() {}, m.Log, nil)
-	base := newBaseApiWithFiltersForTest(ff, kvcache.New(kvcache.DefaultCoherentConfig), m)
+	base := newBaseApiWithFiltersForTest(ff, kvcache.NewSnapshotBatchCache(), m)
 	return base, m, c.TopBlock.Header()
 }
 
@@ -823,7 +823,7 @@ func TestRawHeaderAndBlockReturnNullForPublishedPendingBlock(t *testing.T) {
 	require.NoError(t, err)
 	ff.HandlePendingBlock(&txpoolproto.OnPendingBlockReply{RplBlock: payload})
 
-	base := NewBaseApi(ff, kvcache.New(kvcache.DefaultCoherentConfig), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	base := NewBaseApi(ff, kvcache.NewSnapshotBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	base._blockReader = failBlockWithSendersReader{
 		FullBlockReader: base._blockReader,
 		err:             errors.New("pending selector reached block storage"),
@@ -856,7 +856,7 @@ func TestHeaderHelpersDoNotReturnPublishedPendingHeader(t *testing.T) {
 	require.NoError(t, err)
 	ff.HandlePendingBlock(&txpoolproto.OnPendingBlockReply{RplBlock: payload})
 
-	base := NewBaseApi(ff, kvcache.New(kvcache.DefaultCoherentConfig), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
+	base := NewBaseApi(ff, kvcache.NewSnapshotBatchCache(), m.BlockReader, m.Engine, &rpccfg.BaseApiConfig{Dirs: m.Dirs})
 	tx, err := m.DB.BeginTemporalRo(m.Ctx)
 	require.NoError(t, err)
 	defer tx.Rollback()
