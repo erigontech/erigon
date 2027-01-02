@@ -192,20 +192,16 @@ func (c CaplinConfig) RelayUrlExist() bool {
 	return c.MevRelayUrl != ""
 }
 
-func MinBlobRetentionFloor(fromSlot, serveFloor uint64) uint64 {
-	return min(fromSlot, serveFloor)
-}
-
 // BlobRetentionFloor returns the lowest slot whose blob sidecars are kept at currentSlot.
 // A bounded archive never drops below the spec serving window.
 func (c CaplinConfig) BlobRetentionFloor(beaconCfg *BeaconChainConfig, currentSlot uint64) uint64 {
 	if c.BlobPruningDisabled {
 		return 0
 	}
-	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
 	if c.Retention.Sidecars.Archive {
-		return MinBlobRetentionFloor(c.Retention.Sidecars.Slot, serveFloor)
+		return beaconCfg.BlobBackfillFloor(currentSlot, c.Retention.Sidecars)
 	}
+	serveFloor := beaconCfg.BlobSidecarServeRangeStartSlot(currentSlot)
 	return c.Retention.Sidecars.DistanceFloor(currentSlot, serveFloor)
 }
 
@@ -550,6 +546,14 @@ func (b *BeaconChainConfig) BlockServeRangeStartSlot(currentSlot uint64) uint64 
 // BlobSidecarServeRangeStartSlot returns the first slot in the mandatory blob-serving range.
 func (b *BeaconChainConfig) BlobSidecarServeRangeStartSlot(currentSlot uint64) uint64 {
 	return serveRangeStartSlot(currentSlot, b.SlotsPerEpoch, b.MinEpochsForBlobSidecarsRequests, b.DenebForkEpoch)
+}
+
+func (b *BeaconChainConfig) BlobBackfillFloor(currentSlot uint64, sidecars CaplinFloor) uint64 {
+	windowStart := b.BlobSidecarServeRangeStartSlot(currentSlot)
+	if sidecars.Archive {
+		return min(sidecars.Slot, windowStart)
+	}
+	return windowStart
 }
 
 // DataColumnSidecarServeRangeStartSlot returns the first slot in the mandatory data-column-serving range.

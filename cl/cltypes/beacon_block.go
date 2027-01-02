@@ -946,12 +946,16 @@ func (b *BeaconBody) MarshalJSON() ([]byte, error) {
 }
 
 func (b *BeaconBody) UnmarshalJSON(buf []byte) error {
+	// A JSON null clears the prepared body, so a duplicate key after it decodes into a new body without a config.
+	if b.beaconCfg == nil {
+		return errors.New("beacon body has no beacon config")
+	}
 	if err := checkBodyFields(buf, b.Version, false); err != nil {
 		return err
 	}
 	limits := beaconBodyLimitsForConfig(b.beaconCfg, b.Version)
 	ptcSize := clparams.MaxPtcSize
-	if b.beaconCfg != nil && b.beaconCfg.PtcSize > 0 {
+	if b.beaconCfg.PtcSize > 0 {
 		ptcSize = b.beaconCfg.PtcSize
 	}
 

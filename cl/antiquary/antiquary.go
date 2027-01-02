@@ -750,8 +750,8 @@ func (s *Antiquary) antiquateBlobs() error {
 	// perform blob antiquation if it is time to.
 	floor := uint64(0)
 	if s.blobsArchiveFromSlot > 0 {
-		serveFloor := s.cfg.BlobSidecarServeRangeStartSlot(s.currentSlot())
-		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, clparams.MinBlobRetentionFloor(s.blobsArchiveFromSlot, serveFloor))
+		backfillFloor := s.cfg.BlobBackfillFloor(s.currentSlot(), clparams.CaplinFloor{Archive: true, Slot: s.blobsArchiveFromSlot})
+		floor = max(s.cfg.DenebForkEpoch*s.cfg.SlotsPerEpoch, backfillFloor)
 	}
 	currentBlobsProgress, checkFrom, to, backlogTo, ok := nextBlobSegment(s.sn, s.cfg, s.blobsArchiveFromSlot, floor)
 	if !ok {

@@ -53,7 +53,7 @@ func TestOpSelfdestruct_PropagatesBalanceError(t *testing.T) {
 	// stale address instead of reading the stack.
 	scope.cacheGen++
 	benVal := beneficiary.Value()
-	scope.Stack.push(*new(uint256.Int).SetBytes(benVal[:]))
+	scope.Stack.push(new(uint256.Int).SetBytes(benVal[:]))
 
 	_, _, err := opSelfdestruct(0, evm, scope)
 	require.ErrorIs(t, err, boom)

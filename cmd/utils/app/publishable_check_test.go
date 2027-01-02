@@ -181,6 +181,12 @@ func Test_CheckStartFrom0(t *testing.T) {
 	require.Error(t, checkIfCaplinSnapshotsPublishable(dirs, false, nil))
 }
 
+func Test_CheckCaplinSnapshotsStartAtZero(t *testing.T) {
+	dirs := datadir.New(t.TempDir())
+	touchFiles(t, dirs, []snapRange{{10, 20}, {20, 30}})
+	require.ErrorContains(t, checkIfCaplinSnapshotsPublishable(dirs, true, nil), "snapshot file must start from 0")
+}
+
 func Test_CheckAllowedNonStartFrom0(t *testing.T) {
 	dirs := datadir.New(t.TempDir())
 	touchFiles(t, dirs, []snapRange{

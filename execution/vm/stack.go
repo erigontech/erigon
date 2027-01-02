@@ -45,7 +45,7 @@ type Stack struct {
 	top  int
 }
 
-func (st *Stack) push(d uint256.Int) { st.view().push(d) }
+func (st *Stack) push(d *uint256.Int) { st.view().push(d) }
 
 func (st *Stack) pushRef() *uint256.Int { return st.view().pushRef() }
 
@@ -96,9 +96,9 @@ type stackView struct {
 
 func (st *Stack) view() stackView { return stackView{data: st.data, s: st} }
 
-func (st stackView) push(d uint256.Int) {
+func (st stackView) push(d *uint256.Int) {
 	// NOTE push limit (1024) is checked in baseCheck
-	st.data[st.s.top] = d
+	st.data[st.s.top] = *d
 	st.s.top++
 }
 

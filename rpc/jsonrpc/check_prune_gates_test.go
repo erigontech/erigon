@@ -410,7 +410,7 @@ func TestIndexedStateReadRequiresTransactionBounds(t *testing.T) {
 					return api.AccountInfoAt(ctx, block, 0, testAddr)
 				}},
 				{"debug_storageRangeAt", func() (any, error) {
-					return api.StorageRangeAt(ctx, ref.hash, 0, testAddr, nil, 1)
+					return api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(ref.hash, true), 0, testAddr, nil, 1)
 				}},
 				{"debug_traceCall", func() (any, error) {
 					return streamedResult(func(stream *jsonstream.Stream) error {
@@ -526,7 +526,7 @@ func TestIndexedHistoryGateMatchesReader(t *testing.T) {
 			return api.AccountAt(ctx, block.Hash(), index, testAddr)
 		}},
 		{"storageRangeAt", math.MaxUint64 - 1, func(api *DebugAPIImpl, index uint64) (any, error) {
-			return api.StorageRangeAt(ctx, block.Hash(), index, storageAddr, nil, 1)
+			return api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true), index, storageAddr, nil, 1)
 		}},
 		{"traceCall", math.MaxUint64 - 1, func(api *DebugAPIImpl, index uint64) (any, error) {
 			ref := rpc.BlockNumberOrHashWithNumber(rpc.BlockNumber(block.NumberU64()))
@@ -926,7 +926,7 @@ func TestIndexedHistoryGateWithSnapshotMappings(t *testing.T) {
 			require.NoError(t, err, "snapshot mappings must admit a retained position without MDBX mappings")
 			require.NotNil(t, account)
 			require.EqualValues(t, 1, account.Nonce)
-			_, err = api.StorageRangeAt(ctx, block.Hash(), 1, testAddr, nil, 10)
+			_, err = api.StorageRangeAt(ctx, rpc.BlockNumberOrHashWithHash(block.Hash(), true), 1, testAddr, nil, 10)
 			require.NoError(t, err)
 			_, err = api.AccountAt(ctx, block.Hash(), 0, testAddr)
 			require.ErrorIs(t, err, state.ErrPruned)
