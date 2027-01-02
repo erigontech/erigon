@@ -22,7 +22,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1279,12 +1278,7 @@ func TestAggregateAndProofImmediateRetryReturnsAlreadySeenOnlyForSameAggregate(t
 
 func setupLateSeenAggregate(t *testing.T, version clparams.StateVersion) (*SignedAggregateAndProofForGossip, *state.CachingBeaconState, *aggregateAndProofServiceImpl, *lateBlockForkChoice) {
 	t.Helper()
-	cfg := clparams.MainnetBeaconConfig
-	cfg.AltairForkEpoch, cfg.BellatrixForkEpoch, cfg.CapellaForkEpoch, cfg.DenebForkEpoch, cfg.ElectraForkEpoch = 0, 0, 0, 0, 0
-	cfg.FuluForkEpoch, cfg.GloasForkEpoch = math.MaxUint64, math.MaxUint64
-	if version >= clparams.GloasVersion {
-		cfg.FuluForkEpoch, cfg.GloasForkEpoch = 0, 0
-	}
+	cfg := forkBoundaryConfig(version)
 	agg, s := getAggregateAndProofAndStateForVersion(t, version)
 	service, syncedData, fc := setupAggregateAndProofTestWithConfig(t, &cfg)
 	require.NoError(t, syncedData.OnHeadState(s))
@@ -1296,12 +1290,32 @@ func setupLateSeenAggregate(t *testing.T, version clparams.StateVersion) (*Signe
 	return agg, s, impl, forkChoice
 }
 
+// recordSeenAggregate records the aggregator of an Electra or later aggregate as seen with other bits. With
+// otherAggregator it records the bits of the aggregate instead, for another aggregator.
+func recordSeenAggregate(t *testing.T, service *aggregateAndProofServiceImpl, message *cltypes.AggregateAndProof, otherAggregator bool) {
+	t.Helper()
+	aggregate := message.Aggregate
+	aggregatorIndex := message.AggregatorIndex
+	seenData, bits := distinctAggregateBits()
+	if otherAggregator {
+		dataRoot, err := aggregate.Data.HashSSZ()
+		require.NoError(t, err)
+		aggregatorIndex++
+		seenData = seenAggregateData{root: dataRoot, committee: uint64(aggregate.CommitteeBits.GetOnIndices()[0])}
+		bits = aggregate.AggregationBits.Bytes()
+	}
+	require.NoError(t, service.seenAggreatorIndexes.add(seenAggregateIndex{epoch: aggregate.Data.Target.Epoch, index: aggregatorIndex},
+		common.Hash{0x81}, seenData, bits, false))
+}
+
 func TestAggregateAndProofSeenDuringCommitteeLookupIsIgnoredBeforeRejects(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		version    clparams.StateVersion
 		setup      func(t *testing.T, aggregate *solid.Attestation, s *state.CachingBeaconState, forkChoice *lateBlockForkChoice)
 		wantReject string
+		// otherAggregator records the bits for another aggregator instead of the aggregate's own one.
+		otherAggregator bool
 	}{
 		{
 			name:    "invalid signature before the target state build",
@@ -1337,6 +1351,15 @@ func TestAggregateAndProofSeenDuringCommitteeLookupIsIgnoredBeforeRejects(t *tes
 			},
 			wantReject: "does not match committee size",
 		},
+		{
+			name:    "bits covered by another aggregator and one aggregation bit more than the committee size",
+			version: clparams.ElectraVersion,
+			setup: func(_ *testing.T, aggregate *solid.Attestation, _ *state.CachingBeaconState, _ *lateBlockForkChoice) {
+				aggregate.AggregationBits = solid.BitlistFromBytes([]byte{1, 2}, 2048)
+			},
+			wantReject:      "does not match committee size",
+			otherAggregator: true,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			agg, s, service, forkChoice := setupLateSeenAggregate(t, tt.version)
@@ -1347,16 +1370,14 @@ func TestAggregateAndProofSeenDuringCommitteeLookupIsIgnoredBeforeRejects(t *tes
 			require.ErrorContains(t, err, tt.wantReject)
 			require.NotErrorIs(t, err, ErrIgnore)
 
-			forkChoice.onCommitteeLookup = func() {
-				seenData, bits := distinctAggregateBits()
-				require.NoError(t, service.seenAggreatorIndexes.add(seenAggregateIndex{
-					epoch: message.Aggregate.Data.Target.Epoch,
-					index: message.AggregatorIndex,
-				}, common.Hash{0x81}, seenData, bits, false))
+			wantErr := ErrAggregatorAlreadyKnown
+			if tt.otherAggregator {
+				wantErr = ErrAggregateAlreadyCovered
 			}
+			forkChoice.onCommitteeLookup = func() { recordSeenAggregate(t, service, message, tt.otherAggregator) }
 			err = service.ProcessMessage(t.Context(), nil, agg)
 			require.ErrorIs(t, err, ErrIgnore)
-			require.ErrorIs(t, err, ErrAggregatorAlreadyKnown)
+			require.ErrorIs(t, err, wantErr)
 		})
 	}
 }
@@ -2316,21 +2337,16 @@ func TestAggregateAndProofForLateBlockIsProcessedOnceBlockArrives(t *testing.T) 
 }
 
 func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
-	electraCfg := clparams.MainnetBeaconConfig
-	electraCfg.AltairForkEpoch = 0
-	electraCfg.BellatrixForkEpoch = 0
-	electraCfg.CapellaForkEpoch = 0
-	electraCfg.DenebForkEpoch = 0
-	electraCfg.ElectraForkEpoch = 0
-	electraCfg.FuluForkEpoch = math.MaxUint64
-	electraCfg.GloasForkEpoch = math.MaxUint64
-	gloasCfg := electraCfg
-	gloasCfg.FuluForkEpoch = 0
-	gloasCfg.GloasForkEpoch = 0
+	recordDuringVerification := func(record func()) {
+		record = sync.OnceFunc(record)
+		blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
+			record()
+			return false, nil
+		})
+	}
 
 	tests := []struct {
 		name    string
-		cfg     *clparams.BeaconChainConfig
 		version clparams.StateVersion
 		// committeeOutOfRange sets the committee bit to the first index past the committee count.
 		committeeOutOfRange bool
@@ -2340,7 +2356,7 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		invalidSignature bool
 		// aggregationBits replaces the default bits, which match the committee size.
 		aggregationBits []byte
-		// seen records the aggregate's bits as seen for its own aggregator or for the next one. A record from
+		// seen records the aggregate's own aggregator, or its bits for another aggregator. A record from
 		// onCommitteeLookup comes after the replay's own seen check.
 		seen         func(forkChoice *lateBlockForkChoice, ownAggregator, otherAggregator func())
 		beforeReplay func(*aggregateAndProofServiceImpl, *lateBlockForkChoice)
@@ -2351,7 +2367,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 	}{
 		{
 			name:                "committee index out of range",
-			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
 			wantErrContains:     "invalid committee index",
@@ -2359,7 +2374,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:                "already seen aggregator and committee index out of range",
-			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
 			seen:                func(_ *lateBlockForkChoice, ownAggregator, _ func()) { ownAggregator() },
@@ -2367,7 +2381,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:                "aggregator seen during the replay and committee index out of range",
-			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
 			seen: func(forkChoice *lateBlockForkChoice, ownAggregator, _ func()) {
@@ -2377,7 +2390,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:                "bits covered during the replay and committee index out of range",
-			cfg:                 &electraCfg,
 			version:             clparams.ElectraVersion,
 			committeeOutOfRange: true,
 			seen: func(forkChoice *lateBlockForkChoice, _, otherAggregator func()) {
@@ -2387,7 +2399,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:            "one aggregation bit more than the committee size",
-			cfg:             &electraCfg,
 			version:         clparams.ElectraVersion,
 			aggregationBits: []byte{1, 2},
 			wantErrContains: "does not match committee size",
@@ -2395,7 +2406,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:             "invalid signature",
-			cfg:              &electraCfg,
 			version:          clparams.ElectraVersion,
 			invalidSignature: true,
 			wantErr:          ErrInvalidBlsSignature,
@@ -2403,21 +2413,20 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:             "aggregator seen during the verification of an invalid signature",
-			cfg:              &electraCfg,
 			version:          clparams.ElectraVersion,
 			invalidSignature: true,
-			seen: func(_ *lateBlockForkChoice, ownAggregator, _ func()) {
-				record := sync.OnceFunc(ownAggregator)
-				blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) {
-					record()
-					return false, nil
-				})
-			},
-			wantErr: ErrAggregatorAlreadyKnown,
+			seen:             func(_ *lateBlockForkChoice, ownAggregator, _ func()) { recordDuringVerification(ownAggregator) },
+			wantErr:          ErrAggregatorAlreadyKnown,
+		},
+		{
+			name:             "bits covered during the verification of an invalid signature",
+			version:          clparams.ElectraVersion,
+			invalidSignature: true,
+			seen:             func(_ *lateBlockForkChoice, _, otherAggregator func()) { recordDuringVerification(otherAggregator) },
+			wantErr:          ErrAggregateAlreadyCovered,
 		},
 		{
 			name:            "payload index for a block from the same slot",
-			cfg:             &gloasCfg,
 			version:         clparams.GloasVersion,
 			payloadIndex:    true,
 			wantErrContains: "must be 0 when block.slot == aggregate.data.slot",
@@ -2425,7 +2434,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:         "already seen aggregator and payload index for a block from the same slot",
-			cfg:          &gloasCfg,
 			version:      clparams.GloasVersion,
 			payloadIndex: true,
 			seen:         func(_ *lateBlockForkChoice, ownAggregator, _ func()) { ownAggregator() },
@@ -2433,7 +2441,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:    "finalized checkpoint is not an ancestor",
-			cfg:     &electraCfg,
 			version: clparams.ElectraVersion,
 			beforeReplay: func(_ *aggregateAndProofServiceImpl, forkChoice *lateBlockForkChoice) {
 				forkChoice.FinalizedCheckpointVal = solid.Checkpoint{Root: common.Hash{9}, Epoch: forkChoice.FinalizedCheckpointVal.Epoch}
@@ -2442,7 +2449,6 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 		},
 		{
 			name:    "not synced",
-			cfg:     &electraCfg,
 			version: clparams.ElectraVersion,
 			beforeReplay: func(a *aggregateAndProofServiceImpl, _ *lateBlockForkChoice) {
 				a.syncedDataManager.UnsetHeadState()
@@ -2453,15 +2459,16 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			agg, s := getAggregateAndProofAndStateForVersion(t, tt.version)
-			require.Equal(t, tt.version, tt.cfg.GetCurrentStateVersion(s.Slot()/tt.cfg.SlotsPerEpoch))
+			cfg := forkBoundaryConfig(tt.version)
+			require.Equal(t, tt.version, cfg.GetCurrentStateVersion(s.Slot()/cfg.SlotsPerEpoch))
 			agg.Receiver = &sentinelproto.Peer{Pid: "sender"}
 			message := agg.SignedAggregateAndProof.Message
 			aggregate := message.Aggregate
 			data := aggregate.Data
 			if tt.committeeOutOfRange {
 				committeeCount := s.CommitteeCount(data.Target.Epoch)
-				require.Less(t, committeeCount, tt.cfg.MaxCommitteesPerSlot)
-				aggregate.CommitteeBits = solid.NewBitVector(int(tt.cfg.MaxCommitteesPerSlot))
+				require.Less(t, committeeCount, cfg.MaxCommitteesPerSlot)
+				aggregate.CommitteeBits = solid.NewBitVector(int(cfg.MaxCommitteesPerSlot))
 				require.NoError(t, aggregate.CommitteeBits.SetBitAt(int(committeeCount), true))
 			}
 			blockSlot := data.Slot - 1
@@ -2473,16 +2480,16 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 				aggregate.AggregationBits = solid.BitlistFromBytes(tt.aggregationBits, 2048)
 			}
 			if tt.invalidSignature {
-				setValidAggregateSelectionProof(t, tt.cfg, agg, s)
+				setValidAggregateSelectionProof(t, &cfg, agg, s)
 				saveSignatureGlobals(t)
 				blsVerifyMultipleSignatures = withoutDecompressed(func([][]byte, [][]byte, [][]byte) (bool, error) { return false, nil })
 			}
 
-			syncedData := synced_data.NewSyncedDataManager(tt.cfg, true)
+			syncedData := synced_data.NewSyncedDataManager(&cfg, true)
 			require.NoError(t, syncedData.OnHeadState(s))
 			forkChoiceMock := mock_services.NewForkChoiceStorageMock(t)
 			forkChoiceMock.FinalizedCheckpointVal = s.FinalizedCheckpoint()
-			forkChoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*tt.cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
+			forkChoiceMock.Ancestors[s.FinalizedCheckpoint().Epoch*cfg.SlotsPerEpoch] = forkchoice.ForkChoiceNode{Root: s.FinalizedCheckpoint().Root}
 			forkChoiceMock.Ancestors[data.Slot] = forkchoice.ForkChoiceNode{Root: data.Target.Root}
 			forkChoiceMock.Headers[data.BeaconBlockRoot] = &cltypes.BeaconBlockHeader{Slot: blockSlot}
 			forkChoice := &lateBlockForkChoice{ForkChoiceStorageMock: forkChoiceMock, root: data.BeaconBlockRoot}
@@ -2495,7 +2502,7 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			cancel()
 			// The clock stays at the aggregate's slot when the head state is unset.
-			service := NewAggregateAndProofService(ctx, syncedData, forkChoice, clockAtSlot(tt.cfg, s.Slot(), 0), tt.cfg,
+			service := NewAggregateAndProofService(ctx, syncedData, forkChoice, clockAtSlot(&cfg, s.Slot(), 0), &cfg,
 				aggregateTestNetworkConfig, opPool, true, verifier, false).(*aggregateAndProofServiceImpl)
 			service.test = !tt.invalidSignature
 
@@ -2503,18 +2510,11 @@ func TestReplayedAggregateBansSenderOnlyWhenRejected(t *testing.T) {
 			require.ErrorIs(t, err, ErrIgnore)
 			require.ErrorContains(t, err, "block not seen")
 
-			// The aggregate's own data and committee, so that the recorded bits cover it.
-			dataRoot, err := data.HashSSZ()
-			require.NoError(t, err)
-			seenData := seenAggregateData{root: dataRoot, committee: uint64(aggregate.CommitteeBits.GetOnIndices()[0])}
-			record := func(aggregatorIndex uint64) func() {
-				return func() {
-					require.NoError(t, service.seenAggreatorIndexes.add(seenAggregateIndex{epoch: data.Target.Epoch, index: aggregatorIndex},
-						common.Hash{0x81}, seenData, aggregate.AggregationBits.Bytes(), false))
-				}
+			record := func(otherAggregator bool) func() {
+				return func() { recordSeenAggregate(t, service, message, otherAggregator) }
 			}
 			if tt.seen != nil {
-				tt.seen(forkChoice, record(message.AggregatorIndex), record(message.AggregatorIndex+1))
+				tt.seen(forkChoice, record(false), record(true))
 			}
 			if tt.beforeReplay != nil {
 				tt.beforeReplay(service, forkChoice)
