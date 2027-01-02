@@ -564,3 +564,28 @@ func TestSendersRecoveryDoneIsTraceDuringForkValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestSendersLeavesARegisteredRecoveryToExecutionDuringForkValidation(t *testing.T) {
+	m := execmoduletester.New(t)
+	tx, err := m.DB.BeginRw(m.Ctx)
+	require.NoError(t, err)
+	defer tx.Rollback()
+	key, err := crypto.GenerateKey()
+	require.NoError(t, err)
+	hash, body := writeSignedBlock(t, tx, &types.Header{Number: *common.Num1}, key)
+	readAheader := exec.NewBlockReadAheader()
+	recovery := exec.StartSendersRecovery(m.Ctx, nil, types.MakeSigner(chain.TestChainBerlinConfig, 1, 0), body.Transactions)
+	readAheader.AddSendersRecovery(hash, recovery)
+	stageSync := stagedsync.New(ethconfig.Defaults.Sync, []*stagedsync.Stage{{ID: stages.Senders}}, nil, nil, log.New(), stages.ModeForkValidation)
+
+	cfg := stagedsync.StageSendersCfg(chain.TestChainBerlinConfig, false, t.TempDir(), m.BlockReader, readAheader)
+	require.NoError(t, stagedsync.SpawnRecoverSendersStage(cfg, &stagedsync.StageState{State: stageSync, ID: stages.Senders}, nil, tx, 1, m.Ctx, log.New()))
+
+	progress, err := stages.GetStageProgress(tx, stages.Senders)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), progress, "execution can start on the block")
+	require.Same(t, recovery, readAheader.DeferredSenders(hash))
+	has, err := m.BlockReader.HasSenders(m.Ctx, tx, hash, 1)
+	require.NoError(t, err)
+	require.False(t, has, "execution writes the senders after it used them")
+}

@@ -23,6 +23,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/holiman/uint256"
@@ -778,4 +779,30 @@ func TestHistoricalTraceFailsOnReadError(t *testing.T) {
 		worker.ResetTx(tx)
 		require.ErrorIs(t, worker.RunTxTask(task).Err, want)
 	}
+}
+
+func TestTxMessageWaitsForTheBlockRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		to := common.HexToAddress("0xbb")
+		unrecoverable := &types.LegacyTx{CommonTx: types.CommonTx{To: &to, GasLimit: 21000, V: *uint256.NewInt(27)}, GasPrice: *uint256.NewInt(1)}
+		r := newSendersRecovery(1)
+		task := &TxTask{BlockContext: &BlockContext{Header: &types.Header{}, Config: chain.TestChainBerlinConfig, Txs: types.Transactions{unrecoverable}, Senders: r}}
+		type result struct {
+			msg *types.Message
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			msg, err := task.TxMessage()
+			done <- result{msg, err}
+		}()
+		synctest.Wait()
+		require.Empty(t, done, "the task starts before the recovery of its tx ends")
+
+		sender := accounts.InternAddress(common.Address{0xaa})
+		r.recovered(types.Transactions{unrecoverable}, 0, sender)
+		res := <-done
+		require.NoError(t, res.err)
+		require.Equal(t, sender, res.msg.From(), "the task takes the recovered sender instead of recovering the signature again")
+	})
 }

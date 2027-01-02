@@ -638,6 +638,7 @@ func (te *txExecutor) executeBlocks(ctx context.Context, startBlockNum uint64, m
 				EvmBlockContext:  blockContext,
 				Withdrawals:      b.Withdrawals(),
 				HistoryExecution: lastFrozenTxNum > 0 && inputTxNum <= lastFrozenTxNum,
+				Senders:          te.cfg.readAheader.DeferredSenders(b.Hash()),
 				Config:           te.cfg.chainConfig,
 				Engine:           te.cfg.engine,
 				Hooks:            te.hooks,

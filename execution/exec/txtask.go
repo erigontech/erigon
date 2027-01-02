@@ -173,6 +173,8 @@ type BlockContext struct {
 	// HistoryExecution routes reads through the history reader (catch-up before the
 	// committed txNum) instead of the state reader.
 	HistoryExecution bool
+	// Senders, when set, may still be setting the senders on Txs: read them through TxSender.
+	Senders *SendersRecovery
 
 	Hooks  *tracing.Hooks
 	Config *chain.Config
@@ -255,6 +257,9 @@ func (t *TxTask) TxHash() common.Hash {
 func (t *TxTask) TxSender() (accounts.Address, error) {
 	if t.TxIndex < 0 || t.TxIndex >= len(t.Txs) {
 		return accounts.NilAddress, nil
+	}
+	if t.Senders != nil {
+		return t.Senders.Sender(t.TxIndex)
 	}
 	if sender, ok := t.Tx().GetSender(); ok {
 		return sender, nil

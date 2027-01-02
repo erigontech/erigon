@@ -37,7 +37,12 @@ type BlockReadAheader struct {
 	bodies  *lru.Cache[common.Hash, *types.Body]
 	bals    *lru.Cache[common.Hash, *types.BlockAccessListSidecar]
 
-	recoveries *lru.Cache[common.Hash, *SendersRecovery]
+	recoveries   *lru.Cache[common.Hash, *SendersRecovery]
+	recoveriesMu sync.Mutex // serializes AddSendersRecovery so that only it evicts
+	// deferred keeps the recoveries that one fork-validation run left to execution:
+	// execution writes their senders to the DB, so other blocks' recoveries must not evict them.
+	deferred   map[common.Hash]*SendersRecovery
+	deferredMu sync.Mutex
 	senders    *types.SenderCache
 
 	// The single permit belongs either to one warmup or to the code suspending
@@ -57,6 +62,8 @@ type BlockReadAheader struct {
 	stateCache *cache.StateCache
 }
 
+const sendersRecoveries = 4
+
 func NewBlockReadAheader() *BlockReadAheader {
 	headers, err := lru.New[common.Hash, *types.Header](4)
 	if err != nil {
@@ -70,12 +77,13 @@ func NewBlockReadAheader() *BlockReadAheader {
 	if err != nil {
 		panic(err)
 	}
-	recoveries, err := lru.New[common.Hash, *SendersRecovery](4)
+	recoveries, err := lru.New[common.Hash, *SendersRecovery](sendersRecoveries)
 	if err != nil {
 		panic(err)
 	}
 	return &BlockReadAheader{
 		recoveries: recoveries,
+		deferred:   map[common.Hash]*SendersRecovery{},
 		senders:    types.NodeSenderCache(),
 		headers:    headers,
 		bodies:     bodies,
@@ -282,9 +290,17 @@ func (bra *BlockReadAheader) WaitForWarmup(ctx context.Context) {
 	}
 }
 
+// SendersRecovery recovers the senders of a block's txs in the background. It sets each
+// sender on its tx, so a reader of tx senders must wait for the tx in Sender or for the
+// whole recovery in Wait.
 type SendersRecovery struct {
 	done     chan struct{}
 	senders  []accounts.Address
+	ready    []atomic.Bool
+	waiters  atomic.Int32
+	mu       sync.Mutex
+	wake     sync.Cond
+	finished bool
 	err      error
 	failedTx int
 }
@@ -297,21 +313,27 @@ type senderError struct {
 func (e *senderError) Error() string { return e.err.Error() }
 func (e *senderError) Unwrap() error { return e.err }
 
+// StartSendersRecovery leaves half of the CPUs to the execution that runs while it recovers.
 func StartSendersRecovery(ctx context.Context, senders *types.SenderCache, signer *types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, senders, func(int) *types.Signer { return signer }, txns)
+	return startSendersRecovery(ctx, senders, func(int) *types.Signer { return signer }, txns, max(1, secp256k1.NumOfContexts()/2))
 }
 
 func StartBatchSendersRecovery(ctx context.Context, senders *types.SenderCache, signers []*types.Signer, txns types.Transactions) *SendersRecovery {
-	return startSendersRecovery(ctx, senders, func(i int) *types.Signer { return signers[i] }, txns)
+	return startSendersRecovery(ctx, senders, func(i int) *types.Signer { return signers[i] }, txns, secp256k1.NumOfContexts())
 }
 
-func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signerOf func(int) *types.Signer, txns types.Transactions) *SendersRecovery {
-	r := &SendersRecovery{done: make(chan struct{}), senders: make([]accounts.Address, len(txns)), failedTx: -1}
+func newSendersRecovery(txns int) *SendersRecovery {
+	r := &SendersRecovery{done: make(chan struct{}), senders: make([]accounts.Address, txns), ready: make([]atomic.Bool, txns), failedTx: -1}
+	r.wake.L = &r.mu
+	return r
+}
+
+func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signerOf func(int) *types.Signer, txns types.Transactions, workers int) *SendersRecovery {
+	r := newSendersRecovery(len(txns))
 	go func() {
-		defer close(r.done)
 		var next atomic.Int64
 		group, groupCtx := errgroup.WithContext(ctx)
-		for w := range min(secp256k1.NumOfContexts(), len(txns)) {
+		for w := range min(workers, len(txns)) {
 			cryptoContext := secp256k1.ContextForThread(w)
 			group.Go(func() error {
 				for i := int(next.Add(1) - 1); i < len(txns); i = int(next.Add(1) - 1) {
@@ -322,17 +344,57 @@ func startSendersRecovery(ctx context.Context, senders *types.SenderCache, signe
 					if err != nil {
 						return &senderError{txIndex: i, err: fmt.Errorf("%w: error recovering sender for tx=%x, %w", rules.ErrInvalidBlock, txns[i].Hash(), err)}
 					}
-					r.senders[i] = from
+					r.recovered(txns, i, from)
 				}
 				return nil
 			})
 		}
-		r.err = group.Wait()
-		if se, ok := errors.AsType[*senderError](r.err); ok {
-			r.failedTx, r.err = se.txIndex, se.err
+		err := group.Wait()
+		if se, ok := errors.AsType[*senderError](err); ok {
+			r.failedTx, err = se.txIndex, se.err
 		}
+		r.finish(err)
 	}()
 	return r
+}
+
+func (r *SendersRecovery) recovered(txns types.Transactions, i int, from accounts.Address) {
+	txns[i].SetSender(from)
+	r.senders[i] = from
+	r.ready[i].Store(true)
+	if r.waiters.Load() > 0 {
+		r.mu.Lock()
+		r.wake.Broadcast()
+		r.mu.Unlock()
+	}
+}
+
+func (r *SendersRecovery) finish(err error) {
+	r.mu.Lock()
+	r.err, r.finished = err, true
+	r.wake.Broadcast()
+	r.mu.Unlock()
+	close(r.done)
+}
+
+// Sender waits until the sender of txns[i] is recovered and set on the tx, or the recovery ends.
+// It takes no context: the recovery always ends, as its own context bounds it.
+func (r *SendersRecovery) Sender(i int) (accounts.Address, error) {
+	if r.ready[i].Load() {
+		return r.senders[i], nil
+	}
+	r.waiters.Add(1)
+	r.mu.Lock()
+	for !r.ready[i].Load() && !r.finished {
+		r.wake.Wait()
+	}
+	err := r.err
+	r.mu.Unlock()
+	r.waiters.Add(-1)
+	if r.ready[i].Load() {
+		return r.senders[i], nil
+	}
+	return accounts.NilAddress, err
 }
 
 func (r *SendersRecovery) Wait(ctx context.Context) ([]accounts.Address, error) {
@@ -344,6 +406,20 @@ func (r *SendersRecovery) Wait(ctx context.Context) ([]accounts.Address, error) 
 	}
 }
 
+// Covers reports whether execution can take the senders of a block with txns txs from r:
+// r has one sender per tx and has not ended with an error other than an invalid signature.
+func (r *SendersRecovery) Covers(txns int) bool {
+	if len(r.senders) != txns {
+		return false
+	}
+	select {
+	case <-r.done:
+		return r.err == nil || errors.Is(r.err, rules.ErrInvalidBlock)
+	default:
+		return true
+	}
+}
+
 func (r *SendersRecovery) FailedTx() int {
 	return r.failedTx
 }
@@ -351,6 +427,14 @@ func (r *SendersRecovery) FailedTx() int {
 func (bra *BlockReadAheader) SenderCache() *types.SenderCache { return bra.senders }
 
 func (bra *BlockReadAheader) AddSendersRecovery(blockHash common.Hash, r *SendersRecovery) {
+	bra.recoveriesMu.Lock()
+	defer bra.recoveriesMu.Unlock()
+	// An evicted recovery may still set senders on txs that the senders stage recovers again.
+	if !bra.recoveries.Contains(blockHash) && bra.recoveries.Len() == sendersRecoveries {
+		if _, evicted, ok := bra.recoveries.RemoveOldest(); ok {
+			<-evicted.done
+		}
+	}
 	bra.recoveries.Add(blockHash, r)
 }
 
@@ -360,6 +444,32 @@ func (bra *BlockReadAheader) TakeSendersRecovery(blockHash common.Hash) (*Sender
 		bra.recoveries.Remove(blockHash)
 	}
 	return r, ok
+}
+
+func (bra *BlockReadAheader) DeferSenders(blockHash common.Hash, r *SendersRecovery) {
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	bra.deferred[blockHash] = r
+}
+
+func (bra *BlockReadAheader) DeferredSenders(blockHash common.Hash) *SendersRecovery {
+	if bra == nil {
+		return nil
+	}
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	return bra.deferred[blockHash]
+}
+
+// ReleaseDeferredSenders ends the fork-validation run that deferred recoveries. It waits for
+// each recovery, as it still sets senders on txs that other readers share.
+func (bra *BlockReadAheader) ReleaseDeferredSenders() {
+	bra.deferredMu.Lock()
+	defer bra.deferredMu.Unlock()
+	for hash, r := range bra.deferred {
+		<-r.done
+		delete(bra.deferred, hash)
+	}
 }
 
 func (bra *BlockReadAheader) AddBlockAccessList(blockHash common.Hash, bal *types.BlockAccessListSidecar) {
@@ -737,9 +847,15 @@ func (bra *BlockReadAheader) ReadBlockWithSenders(blockHash common.Hash) (*types
 	if body == nil || !ok {
 		return nil, false
 	}
-	for _, txn := range body.Transactions {
-		if _, ok := txn.GetSender(); !ok {
-			return nil, false
+	if bra.DeferredSenders(blockHash) == nil {
+		// A registered recovery still sets senders on these txs.
+		if r, ok := bra.recoveries.Peek(blockHash); ok {
+			<-r.done
+		}
+		for _, txn := range body.Transactions {
+			if _, ok := txn.GetSender(); !ok {
+				return nil, false
+			}
 		}
 	}
 	bal, _ := bra.bals.Get(blockHash)

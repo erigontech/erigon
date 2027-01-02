@@ -31,6 +31,7 @@ import (
 	"github.com/erigontech/erigon/db/etl"
 	"github.com/erigontech/erigon/db/kv"
 	"github.com/erigontech/erigon/db/kv/dbutils"
+	"github.com/erigontech/erigon/db/rawdb"
 	"github.com/erigontech/erigon/execution/chain"
 	"github.com/erigontech/erigon/execution/exec"
 	"github.com/erigontech/erigon/execution/protocol/rules"
@@ -139,7 +140,13 @@ func SpawnRecoverSendersStage(cfg SendersCfg, s *StageState, u Unwinder, tx kv.R
 			}
 		}
 
-		batch.add(cfg, header, blockHash, body, cached)
+		registered, _ := cfg.readAheader.TakeSendersRecovery(blockHash)
+		if s.SyncMode() == stages.ModeForkValidation && registered != nil && registered.Covers(len(body.Transactions)) {
+			// Execution takes each sender from the recovery as it is ready, then writes them.
+			cfg.readAheader.DeferSenders(blockHash, registered)
+			continue
+		}
+		batch.add(cfg, header, blockHash, body, cached, registered)
 		if len(batch.txns) >= sendersBatchTxs || len(batch.blocks) >= sendersBatchBlocks {
 			if bad, err = batch.flush(ctx, cfg.readAheader.SenderCache(), collectorSenders); err != nil {
 				return err
@@ -212,18 +219,17 @@ type sendersBatch struct {
 	signers []*types.Signer
 }
 
-func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Hash, body *types.Body, cached bool) {
+func (b *sendersBatch) add(cfg SendersCfg, header *types.Header, hash common.Hash, body *types.Body, cached bool, registered *exec.SendersRecovery) {
 	blk := sendersBlock{
-		number: header.Number.Uint64(),
-		hash:   hash,
-		signer: types.MakeSigner(cfg.chainConfig, header.Number.Uint64(), header.Time),
-		body:   body,
-		cached: cached,
-		first:  len(b.txns),
+		number:     header.Number.Uint64(),
+		hash:       hash,
+		signer:     types.MakeSigner(cfg.chainConfig, header.Number.Uint64(), header.Time),
+		body:       body,
+		cached:     cached,
+		registered: registered,
+		first:      len(b.txns),
 	}
-	if r, ok := cfg.readAheader.TakeSendersRecovery(hash); ok {
-		blk.registered = r
-	} else {
+	if registered == nil {
 		b.txns = append(b.txns, body.Transactions...)
 		for range body.Transactions {
 			b.signers = append(b.signers, blk.signer)
@@ -275,6 +281,28 @@ func (b *sendersBatch) flush(ctx context.Context, senderCache *types.SenderCache
 		return nil, batchErr
 	}
 	return nil, nil
+}
+
+// writeDeferredSenders writes the senders of the blocks in [from, to] whose recovery the senders stage left to execution.
+func writeDeferredSenders(ctx context.Context, tx kv.RwTx, readAheader *exec.BlockReadAheader, from, to uint64) error {
+	for blockNum := from; blockNum <= to; blockNum++ {
+		hash, err := rawdb.ReadCanonicalHash(tx, blockNum)
+		if err != nil {
+			return err
+		}
+		r := readAheader.DeferredSenders(hash)
+		if r == nil {
+			continue
+		}
+		senders, err := r.Wait(ctx)
+		if err != nil {
+			return err
+		}
+		if err := tx.Put(kv.Senders, dbutils.BlockBodyKey(blockNum, hash), sendersBytes(senders)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func sendersBytes(senders []accounts.Address) []byte {

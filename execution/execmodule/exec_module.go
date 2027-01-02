@@ -591,6 +591,7 @@ func (e *ExecModule) validateChain(ctx context.Context, block *types.Block, reva
 	blockHash, blockNumber := block.Hash(), block.NumberU64()
 	if e.readAheader != nil {
 		defer e.readAheader.CancelWarmup()
+		defer e.readAheader.ReleaseDeferredSenders()
 	}
 	e.hook.LastNewBlockSeen(blockNumber) // used by eth_syncing
 	e.currentContext.ResetPendingUpdates()
