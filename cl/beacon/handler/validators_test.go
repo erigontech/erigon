@@ -90,7 +90,9 @@ func TestValidatorsReplayStateOnce(t *testing.T) {
 		{http.MethodGet, slot + "/validators?id=0", "", http.StatusOK, ""},
 		{http.MethodPost, slot + "/validators", `{"ids":["0"]}`, http.StatusOK, ""},
 		{http.MethodGet, missing + "/validators/0", "", http.StatusNotFound, "could not find beacon state"},
-		{http.MethodGet, missing + "/validators", "", http.StatusInternalServerError, "state not found"},
+		{http.MethodGet, missing + "/validators", "", http.StatusNotFound, "could not find beacon state"},
+		{http.MethodGet, missing + "/validator_balances", "", http.StatusNotFound, "could not find beacon state"},
+		{http.MethodGet, missing + "/validator_identities", "", http.StatusNotFound, "could not find beacon state"},
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			counter.replays = 0
